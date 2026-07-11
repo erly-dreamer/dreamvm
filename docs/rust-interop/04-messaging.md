@@ -19,7 +19,8 @@ that truth instead of fighting it:
 #[term(untagged)]
 enum Inbound { Plan(PlanRoute), Ctl(PlannerMsg) }
 
-match fib.recv::<Inbound>()? {
+match fib.recv::<Inbound>() {           // recv returns Delivery directly --
+                                        // the open world is an arm, not an Err
     Delivery::Call { msg: Inbound::Plan(p), from } => { .. from.reply(env, r)? .. }
     Delivery::Cast(Inbound::Ctl(c))               => ..,
     Delivery::Info(other)                          => ..,
@@ -88,6 +89,15 @@ is already queued), removes THAT message only, leaves everything else
 in place, and does not disturb the interpreter's selective-receive
 position (`save_ptr`). Timeout arms a dedicated wheel kind and resolves
 as a typed `Err(Timeout)`.
+
+**Who consumes this seam** (authoritative statement in
+`03-env-and-suspend.md` "Who may suspend"): the fiber tier and the
+in-scheduler native-receive contexts -- the two places a caller parks
+on the mailbox-await machinery. The async and thread tiers never touch
+it: their `call` replies route through the channel-backed alias and
+they wait in their own idiom. `recv_refs` is a `Fiber` verb; the
+in-scheduler equivalent is the internal await outcome the substrate
+reserves.
 
 Why ref-only is the right v0.8 cut (adversarially re-derived, then
 verified against the shipped inbox):

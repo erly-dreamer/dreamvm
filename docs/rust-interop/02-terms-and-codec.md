@@ -44,9 +44,14 @@ pub trait DecodeRef<'a>: Sized {             // borrowed output -- zero-copy
     fn decode_ref(t: TermRef<'a>) -> Result<Self, ConvError>;
 }
 pub trait Encode {                           // ambient-arena construction
-    fn encode(&self) -> Term_;               // (boundary-internal result)
+    fn encode(&self, b: &mut TermBuilder);   // TermBuilder: opaque public sink
 }
 ```
+
+(`TermBuilder` is the opaque construction sink -- the internal term
+word never appears in a public signature, keeping the "no public bare
+term" rule airtight. Authors rarely call `encode` directly; it is
+invoked by `send`/`reply`/`call` and the derives.)
 
 - `Decode` produces owned values (`String`, `Vec<T>`, structs) and is
   the portable bound: a message handler generic over `Decode` runs
@@ -58,9 +63,12 @@ pub trait Encode {                           // ambient-arena construction
   not trait-geometry accident. (GAT-unified designs were evaluated and
   rejected: an output type that changes per tier just moves the
   portability problem into every handler body.)
-- Derives emit `Decode` + `Encode` always, and `DecodeRef` when every
-  field supports borrowing. One `#[derive(...)]` on one protocol type;
-  no parallel type for the boundary.
+- The canonical spelling on a protocol type is
+  `#[derive(Encode, Decode, DecodeRef)]` (list what you use;
+  `DecodeRef` compiles only when every field supports borrowing and
+  errors otherwise), with `#[term(...)]` as the attribute namespace
+  for shape overrides. One derive line on one protocol type; no
+  parallel type for the boundary.
 
 Encode-side honesty (a found defect to fix, not inherit): the current
 typed layer's `&[u8]` encode secretly copies. The codec makes the copy

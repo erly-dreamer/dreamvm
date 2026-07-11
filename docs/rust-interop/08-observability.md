@@ -43,7 +43,9 @@ without crashing, without special-casing, and without being lied to.
 - **`dream:blocking_pool_info/0`** -- in-flight dirty/offload count +
   pool size. Small, honest, and the one introspection surface the
   acceptance demo's cancellation beat actually depends on ("kill the
-  request, watch the pool free").
+  request, watch the pool free"). Unlike `rust_memory`, these counts
+  are REAL from day one -- derived from the trap seam's own in-flight
+  accounting -- never sentineled; the demo beat depends on that.
 
 ## State inspection: `#[derive(Inspect)]`
 
@@ -73,9 +75,12 @@ already practices.
 
 **Design goal carried forward from the boundary-precedent survey:**
 backtraces should LINK across the boundary -- a native crash's trace
-continuing into the BEAM frames that entered it (the coroutine library
-underpinning the fiber tier supports parent-stack linkage from the last
-resume point). The canonical native-boundary failure of other
+continuing into the BEAM frames that entered it. The coroutine library
+underpinning the fiber tier documents parent-stack backtrace linkage
+from the last resume point; that capability is NOT yet spike-verified
+(the fiber spike tested cancellation/panic/cost, not backtraces) --
+verify it during D3 before this doc claims it as shipped behavior. The
+canonical native-boundary failure of other
 ecosystems is observability that "feathers out" at the seam; DREAM
 treats cross-boundary attribution (backtraces, reduction accounting via
 substrate delta R3, watchdog naming the native type + function on a

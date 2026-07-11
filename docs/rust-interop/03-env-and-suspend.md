@@ -10,6 +10,11 @@ with a typestate parameter and a suspend surface.
 ```rust
 pub struct Env<'a, S = CanSuspend> { .. }    // S: sealed marker
 pub type BifEnv<'a> = Env<'a, NoSuspend>;
+// Shorthand: the shipped type is Env<'e, 'a, Proc> (two lifetimes +
+// the Proc generic whose cross-process verbs are BifProcess defaults;
+// substrate doc 1.7). This design elides 'e/Proc throughout and shows
+// only the lifetime + marker that carry the new semantics; the real
+// signature gains S as a fourth parameter.
 
 impl<'a, S> Env<'a, S> {                     // common surface, every context
     fn self_pid(&self) -> Pid;
@@ -18,10 +23,10 @@ impl<'a, S> Env<'a, S> {                     // common surface, every context
     fn exit(&mut self, ..);
     fn start_timer(&mut self, ..) -> Ref;    // + send_after / cancel_timer / read_timer
     fn charge(&mut self, n: u32); fn should_yield(&self) -> bool;
-    fn apply(&mut self, f: FunHandle, args: ..) -> Result<Term_, Exception>; // non-suspending re-entry
+    fn apply<T: Decode>(&mut self, f: FunHandle, args: ..) -> Result<T, Exception>; // non-suspending re-entry
 }
 
-impl<'a> Env<'a, CanSuspend> {               // fiber tier only
+impl<'a> Env<'a, CanSuspend> {               // suspendable contexts only
     fn call<R: Request>(&mut self, to: impl IntoDest, req: R) -> Result<R::Reply, CallError>;
     fn call_nb<R: Request>(&mut self, ..) -> PendingReply<R::Reply>;   // scatter half
     fn eval<T: Decode>(&mut self, mfa: Mfa, args: impl EncodeArgs) -> Result<T, EvalError>;
@@ -31,22 +36,77 @@ impl<'a> Env<'a, CanSuspend> {               // fiber tier only
 }
 ```
 
+**The canonical suspend-verb set** (stated once, used everywhere):
+`call`, `call_nb`, `eval`, `offload`, `sleep`, `checkpoint` -- the six
+methods of `impl Env<CanSuspend>` above. The receive verbs (`recv`,
+`recv_refs`, `try_recv`) are NOT `Env` methods; they live on the
+`Fiber` handle (below), because receiving consumes the mailbox, not
+the VM-effect capability. Any doc phrase like "the suspend verbs"
+means exactly this set.
+
 - A `#[bif]` body receives `&mut BifEnv` and **cannot name** a suspend
   verb -- misuse is a compile error (a sealed `IsSuspendable` bound with
   a `#[diagnostic::on_unimplemented]` message explains why: a BIF
   expresses waiting through its return value, never by parking). The
-  marker monomorphizes away; the `NoSuspend` pole is byte-for-byte the
-  shipped `Env`.
-- The suspend verbs are the fiber tier's product: each parks the fiber
-  (freeing the scheduler thread), registers its wake source, and
-  resumes with a typed result. Verb errors convert `Into<ExitReason>`
-  so `env.call(..)?` reads as "exit with this failure" -- the
-  let-it-crash default with zero ceremony.
+  marker monomorphizes away.
+- **What the `CanSuspend` pole carries (the honest delta).** The
+  `NoSuspend` pole is the shipped `Env` unchanged. The `CanSuspend`
+  pole is NOT free: it can only be constructed inside a suspendable
+  activation (a fiber body, or an in-scheduler native-receive context),
+  and it additionally carries the suspension seam -- for the fiber
+  tier, the coroutine yield handle its verbs use to park the stack and
+  return control to the scheduler; for the in-scheduler context, the
+  handle that produces the internal await outcome. Adding the marker
+  is the backward-compatible part; the `CanSuspend` pole's carrier is
+  new machinery, built with the fiber/await increments.
+- The suspend verbs each park the caller (freeing the scheduler
+  thread), register their wake source, and resume with a typed result.
+  Verb errors convert `Into<ExitReason>` so `env.call(..)?` reads as
+  "exit with this failure" -- the let-it-crash default with zero
+  ceremony.
 - `apply` exists on BOTH poles and on both it is the non-suspending
-  in-process re-entry: a callee that suspends raises the catchable
+  in-process re-entry (typed like `eval`: the result decodes to a
+  plain value): a callee that suspends raises the catchable
   `error:{inline_apply_suspended, MFA}` (substrate delta R6, shipped
   with the first inline consumer). Inline apply runs on YOUR process,
   YOUR reductions, YOUR fate -- capability does not change with tier.
+
+**Who may suspend (authoritative; other docs defer here).** The
+suspendable contexts are exactly two: the FIBER tier (parks its own
+stack) and the IN-SCHEDULER native-receive context (a specialist or
+HO-BIF continuation that parks via the internal await outcome). The
+async and thread tiers, and any off-VM `Node` caller, NEVER touch the
+native-await seam: their `call`/`eval` replies route through the
+channel-backed alias (substrate delta R1) and they wait in their own
+idiom (`.await` / blocking). One seam per physics: stacks park on the
+mailbox-await machinery; tasks and threads wait on channels.
+
+## The two handles: `Fiber`, `Env`, and `Delivery` (the ownership triangle)
+
+A fiber body receives ONE argument, `&mut Fiber`. Everything else
+derives from it, and the derivation is what makes the borrow law below
+check out rather than read as a double-borrow:
+
+```rust
+impl Fiber {
+    pub fn recv<T: Decode>(&mut self) -> Delivery<T>;            // consumes from the mailbox
+    pub fn recv_refs(&mut self, refs: &[Ref], d: Deadline) -> Result<Delivery<Raw>, RecvTimeout>;
+    pub fn try_recv<T: Decode>(&mut self) -> Option<Delivery<T>>;
+    pub fn env(&mut self) -> &mut Env<'_, CanSuspend>;           // disjoint reborrow
+}
+```
+
+- `Fiber` owns the mailbox verbs; `Env` (via `fib.env()`) owns the VM
+  effects and suspend verbs.
+- `Delivery<T>` is **fully owned**: `recv` REMOVES the message from
+  the inbox and moves its backing root into the `Delivery` value. It
+  borrows nothing from `Fiber` -- which is precisely why holding
+  `&Delivery` borrows while calling `fib.env().call(..)` compiles:
+  the `&mut Fiber` reborrow behind `env()` is disjoint from the owned
+  `Delivery` on your stack.
+- Examples in these docs write `fib.recv()` / `env.call()` freely;
+  `env` is always the `fib.env()` reborrow, never a second
+  independently-stored handle.
 
 This design is externally corroborated: it is the same shape the Python
 embedding ecosystem converged on after shipping the ambient version and
@@ -75,18 +135,31 @@ lifetime to its backing:
   ```
 
 - **Message-backed borrows** tie to the received `Delivery`, which OWNS
-  its message's detached off-heap backing (the send path detaches every
-  cross-process message; receive moves that root out of the inbox into
-  the `Delivery`). These borrows are sound across suspends -- no
-  collection moves detached storage -- and the borrow checker permits
-  them, because `&Delivery` does not conflict with `&mut Env`:
+  its message's off-heap backing (receive removes the message from the
+  inbox and moves its root into the `Delivery`). These borrows are
+  sound across suspends -- no collection moves detached storage -- and
+  the borrow checker permits them, because the owned `Delivery` does
+  not conflict with the `&mut Fiber` reborrow behind `env`:
 
   ```rust
-  let d = fib.recv::<Inbound>()?;       // Delivery owns its backing
-  let body: &[u8] = d.borrow()?;        // borrows &Delivery, not env
-  env.call(peer, Validate { .. })?;     // ok -- AND sound
+  let d = fib.recv::<Inbound>();        // Delivery owns its backing
+  let body: &[u8] = d.borrow()?;        // borrows &Delivery, not fib/env
+  fib.env().call(peer, Validate { .. })?;  // ok -- AND sound
   process(body);                        // still valid after resume
   ```
+
+**How the message backing becomes off-heap (the honest mechanism).**
+This is NOT universally true of the shipped tree and must not be
+assumed: today, only cross-scheduler deliveries are detached off-heap
+unconditionally; a same-scheduler local delivery is homed into the
+receiver's MOVABLE young region unless the receiver runs with OTP's
+`message_queue_data = off_heap` flag. The fiber tier therefore SETS
+that flag at spawn, as part of the tier contract -- OTP's own storage
+lever, shipped machinery, no new mechanism -- so every fiber delivery
+is off-heap by construction and the borrow above is sound. (The flag's
+OTP-documented trade -- allocate per message, never GC-scan the queue
+-- is usually a win for message-driven processes anyway.) Non-fiber
+tiers don't need it: they never hold borrows across suspends.
 
 The asymmetry is not API taste; it mirrors the runtime exactly. A
 process's own young heap is copying-collected, so a slot borrow held

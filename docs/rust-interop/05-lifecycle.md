@@ -125,28 +125,45 @@ gen_server successor idiom), not process migration. The opt-in mobility
 contract rides exactly those precedents: **the state moves, never the
 stack.**
 
+The contract has one concept and two tier-shaped faces (the state
+type's bounds are the whole contract: `Encode + Decode` so it can
+cross versions and nodes as a term; `Send` so the same-VM rung can
+move the Rust value directly):
+
 ```rust
+// Home-1 face: struct-shaped, for callback-style processes.
 pub trait Hibernate: Sized {
-    type State: Encode + Decode;              // map-shaped by convention
+    type State: Encode + Decode + Send;       // map-shaped by convention
     fn hibernate(self) -> Self::State;        // at a quiescent point
     fn resume(state: Self::State) -> Result<Self, ResumeError>;
 }
+
+// Fiber face: a mobile fiber is SPAWNED state-in/state-out; the
+// closure's return type carries the handoff. (The plain immobile
+// fiber keeps FnOnce(&mut Fiber) -> Result<(), ExitReason>.)
+pub enum Outcome<S> { Done,                   // exit normal
+                      Handoff(S) }            // yield state; runtime owns the move
+ProcessSpec::sync_mobile("planner",
+    |fib: &mut Fiber, state: PlannerState|
+        -> Result<Outcome<PlannerState>, ExitReason> { .. });
 ```
 
 - **Service tier (Home 1): nearly free.** A gen_server callback module
   holds no stack between callbacks BY CONSTRUCTION -- its callback
-  state IS the hibernatable state. Hibernate = encode + drop;
-  resume = init-with-state. This is the tier where mobility lands
-  first and cheapest.
-- **Fiber tier: opt-in shape.** A mobile fiber factors its loop as
-  state-in/state-out; a handoff request (observed at `recv`, like any
-  control message) is answered by RETURNING `Exit::Handoff(state)`
-  from the closure instead of continuing. The runtime then owns the
-  move; the stack is simply dropped (cancellation-unwinds-destructors
-  is spike-verified). Fibers that do not opt in stay pinned for life,
-  exactly as `01-tiers.md` documents. Reaching quiescence is the
-  author's obligation -- the same obligation `erlang:hibernate` has
-  always placed on BEAM code.
+  state IS the hibernatable state, and it implements `Hibernate`
+  directly. Hibernate = encode + drop; resume = init-with-state. This
+  is the tier where mobility lands first and cheapest.
+- **Fiber tier: opt-in shape.** A mobile fiber uses the
+  `sync_mobile` spawn: its loop is factored state-in/state-out, and a
+  handoff request (observed at `recv`, like any control message) is
+  answered by returning `Ok(Outcome::Handoff(state))` -- the typed
+  state rides the return value, which is why the mobile closure has
+  its own signature rather than overloading `ExitReason`. The runtime
+  then owns the move; the stack is simply dropped
+  (cancellation-unwinds-destructors is spike-verified). Fibers that do
+  not opt in stay pinned for life, exactly as `01-tiers.md` documents.
+  Reaching quiescence is the author's obligation -- the same
+  obligation `erlang:hibernate` has always placed on BEAM code.
 
 What the runtime does with a yielded state, by distance:
 

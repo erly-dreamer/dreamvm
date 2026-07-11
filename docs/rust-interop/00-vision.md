@@ -82,12 +82,13 @@ triggers fire.
 
 **v0.8:**
 
-1. **Processes** -- four homes for native code (BIF, in-scheduler
-   specialist, erly-hosted service, fiber), every one a real pid --
-   and, opt-in, MOBILE: hibernation + state handoff let a long-running
-   Rust server move across nodes during a rolling deploy, the way OTP
-   moves things -- state, never stacks (`01-tiers.md`,
-   `05-lifecycle.md`).
+1. **Processes** -- four process homes for native code (erly-hosted
+   service, fiber, async task, OS thread) plus the in-scheduler
+   specialist, every one a real pid; BIFs stay call-entry shapes, not
+   processes. And, opt-in (a stretch increment), processes are MOBILE:
+   hibernation + state handoff let a long-running Rust server move
+   across nodes during a rolling deploy, the way OTP moves things --
+   state, never stacks (`01-tiers.md`, `05-lifecycle.md`).
 2. **Typed messaging** -- one protocol definition serving Elixir
    callers, Rust callers, and tests alike (`02`, `04`).
 3. **Blocking-looking Rust** -- the fiber tier: suspend verbs, `!Send`

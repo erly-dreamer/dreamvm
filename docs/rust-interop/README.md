@@ -30,7 +30,7 @@ objects, no runtime translation layer.
 7. `06-imports.md` -- calling BEAM from Rust: the eval/call/inline
    ladder, `#[beam_module]` typed imports, validation, failure contract.
 8. `07-assembly.md` -- how native crates reach the operator's binary:
-   the build manifest, `dreamvm build`, trust posture, and the
+   the build manifest, `dream build`, trust posture, and the
    `dreamvm-test` facade.
 9. `08-observability.md` -- what `process_info`, observer, and the
    `dream:*` introspection surface say about native processes.

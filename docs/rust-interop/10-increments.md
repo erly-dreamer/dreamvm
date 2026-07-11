@@ -27,8 +27,10 @@ sequences them.
 - **A5 (CP) AwaitMailbox implementation.** The one new VM seam:
   `take_matching` scan (save_ptr-undisturbed) + watermark + removals
   counter; `AwaitTimeout` wheel kind; inhabit the reserved variant
-  (internal `MailboxAwait{refs, deadline}`); audit the two residual
-  wake sites onto `wake_eligible()`. Gate: the four-arrival kill-storm
+  (internal `MailboxAwait{refs, deadline}`); audit remaining bare
+  `== Waiting` wake flips onto `wake_eligible()` (at least the
+  `deliver_send` fast-path preflip, `table.rs:2290`; sweep for others
+  -- most sites already migrated). Gate: the four-arrival kill-storm
   test (DOWN / link EXIT / own timeout / plain send all resume it). [M]
 - **A6 (CP) Timer access.** Env timer verbs + the two substrate timer
   ops (no new event variant -- fired timers are ordinary messages);
@@ -51,10 +53,12 @@ sequences them.
   `BifTrap` author surface, `NativeOutcome` reclassified internal.
   Includes the audit for direct `NativeOutcome::` construction in bif
   crates (expected ~nil). [M]
-- **B4 The perf regression net.** Fast-entry preservation (B1),
-  decode/encode parity + zero-alloc assertions (B2/B3), full-entry cost
-  (B4) -- all writable against shipped code now; they become standing
-  gates before the public crate grows consumers. [S]
+- **B4 The perf regression net.** PG-FAST fast-entry preservation,
+  PG-DECODE/PG-ENCODE codec parity + zero-alloc assertions, PG-FULL
+  full-entry cost (the perf program's B1-B4, renamed here so gate ids
+  never collide with increment ids) -- all writable against shipped
+  code now; they become standing gates before the public crate grows
+  consumers. [S]
 - **B5 `dreamvm-test` facade.** Headless VM, `call`/`call_typed`/
   `decode`, protocol assertions, virtual clock, oracle replay. EARLY,
   so every subsequent increment dogfoods it. [M]
@@ -68,8 +72,12 @@ sequences them.
   Verified premise: cores exist + conformance passes; this is wiring +
   tests, not design. [M]
 - **C2 (CP) `Delivery` + `From` + `Request`/`ServiceClient` +
-  `recv_refs`.** The messaging surface over A5. Usable from the async
-  tier before the fiber tier exists. Includes the receive idioms
+  `recv_refs`.** The messaging surface. The `Delivery`/`Request`/
+  channel-alias half is usable from the async tier immediately; the
+  native-await half (over A5) is exercised by its v0.8-gating
+  consumer, the in-scheduler specialist (the async/thread tiers never
+  touch the await seam -- `03` "Who may suspend"); `recv_refs` itself
+  surfaces on the `Fiber` handle with D3. Includes the receive idioms
   (stash, priority-prefix, drain-at-shutdown) as documented patterns +
   examples. [M]
 - **C3 (CP) `eval` + the `Node` handle.** The eval helper (alias reply,
@@ -82,12 +90,17 @@ sequences them.
 - **C5 R6 + `#[import(inline)]`.** The catchable
   `{inline_apply_suspended, MFA}` fault landing WITH the first inline
   consumer; both-profiles test. [S]
-- **C6 Coverage wraps** (each independent, S): persistent_term (read
-  first), ETS facade, fun-handle apply exposure, `register`/`whereis`
-  verbs, runtime process flags, Logger bridge (log/tracing -> logger),
-  distribution wraps (remote send/monitor/nodeup-nodedown/pg; the two
-  genuine builds -- outbound remote-spawn verb, remote-name monitor --
-  ride the existing machinery). [S each]
+- **C6 Coverage wraps** (each independent): persistent_term read [XS];
+  fun-handle apply exposure [XS]; `register`/`whereis` verbs [S];
+  runtime process flags (trap_exit toggle, priority) [S]; Logger
+  bridge (log/tracing -> logger events, routed per the receiving
+  process's group leader) [S]; ETS facade [S-M] (typed table handle
+  over the bare-Term registry: open/insert/lookup/select over the
+  codec, ownership + heir semantics surfaced honestly); distribution
+  wraps [S-M] (remote send/monitor + nodeup/nodedown subscription +
+  pg join/members over the existing machinery; the two genuine builds
+  are the outbound remote-spawn verb and remote-name monitor). [sizes
+  inline]
 
 ## Phase D -- tiers
 
@@ -107,7 +120,7 @@ sequences them.
 
 ## Phase E -- assembly, observability, acceptance
 
-- **E1 (CP) Assembly.** `dream.build.toml` + `dreamvm build` (thin
+- **E1 (CP) Assembly.** `dream.build.toml` + `dream build` (thin
   generator, panic-abort refusal, lockfile, `build_info` stamp),
   runtime `verified_against` block + validation row, prebuilt-flavor
   posture doc. [M]

@@ -12,8 +12,10 @@ case read like a function call; validation and failure are BEAM-honest.
   is a typed error, never your crash; the helper is preemptible like
   any process. **This is the default.**
 - **`call`** -- gen_call to an EXISTING process (`04-messaging.md`).
-  From the fiber tier it parks via native selective receive; from
-  off-VM contexts replies route through a channel-backed alias.
+  From the suspendable contexts (fiber, in-scheduler) it parks via
+  native selective receive; from off-VM contexts (async, thread,
+  `Node`) replies route through a channel-backed alias (`03` "Who may
+  suspend" is authoritative).
 
 Plus the specialist: **inline `apply`** -- run the callee on YOUR
 process, your reductions, no hop at all. Opt-in per import site, with a

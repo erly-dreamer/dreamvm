@@ -37,8 +37,8 @@ handle_sys / terminate) and run it on DREAM's substrate transport. This
 is **wiring, not new design**: the cores (`erly-genserver-core`,
 `erly-supervisor-host-core`) exist, are substrate-generic, carry
 cross-substrate differential tests, and DREAM's `DreamSubstrateTx`
-already passes their conformance battery (six first-party hosts run
-this way in production today).
+already passes their conformance battery (seven first-party hosts run
+this way in production today, across eight supervised task spawns).
 
 Properties: runs as a tokio-side task with a real pid; reduction-fair
 by construction (never occupies a scheduler thread); pays slot-boundary
@@ -60,7 +60,7 @@ point and frees its scheduler thread:
 ProcessSpec::sync("planner", |fib: &mut Fiber| -> Result<(), ExitReason> {
     let mut arena = Arena::new();          // !Send scratch, a plain local
     loop {
-        match fib.recv::<Inbound>()? {     // parks the FIBER, not the thread
+        match fib.recv::<Inbound>() {      // parks the FIBER, not the thread
             Delivery::Call { msg, from } => {
                 let policy = rules::corridor_policy(fib.env(), zone)?; // suspends
                 from.reply(fib.env(), plan(&mut arena, msg, policy))?;
@@ -73,8 +73,11 @@ ProcessSpec::sync("planner", |fib: &mut Fiber| -> Result<(), ExitReason> {
 
 No `async`/`await`, no `Send` bounds, borrows across suspends governed
 by the borrow law (`03-env-and-suspend.md`), plain `?` error flow. The
-five suspend verbs (`recv`, `call`, `eval`, `offload`, `sleep`) each
-park the fiber and register a wake source; the scheduler thread moves on.
+suspend verbs (the canonical set lives in `03`) and the `Fiber` receive
+verbs each park the fiber and register a wake source; the scheduler
+thread moves on. Fiber processes run with OTP's
+`message_queue_data = off_heap` set at spawn -- part of the tier
+contract; it is what makes received-message borrows suspend-safe (`03`).
 
 Mechanically: a stackful coroutine wrapped as a trap future living in
 the process's existing trap slot; each poll resumes the fiber to its

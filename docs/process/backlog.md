@@ -166,7 +166,7 @@ one-sentence acceptance test in `docs/rust-interop/09-acceptance.md`.
 (13 docs, 2026-07-11):** vision + design law (`00`), the four process
 homes + the two-home rule (`01`), the codec + borrow law (`02`/`03`),
 messaging + `recv_refs` selective receive (`04`), lifecycle + the P2
-close (`05`), the import ladder (`06`), assembly + `dreamvm build`
+close (`05`), the import ladder (`06`), assembly + `dream build`
 (`07`), observability (`08`), the Tokenboard acceptance test (`09`),
 open questions with triggers (`open-questions.md`). Execution order,
 sizes, and dependencies live in **`10-increments.md`** -- the linear
@@ -195,7 +195,7 @@ list, in order:
    ceiling); D3 fiber (EXPERIMENTAL stability, sequenced last,
    non-gating for acceptance).
 5. **Phase E -- assembly + observability + acceptance:** E1
-   `dream.build.toml` + `dreamvm build` (CP); E2 Tier-0 registry
+   `dream.build.toml` + `dream build` (CP); E2 Tier-0 registry
    formalization; E3 observability surfaces; E4 `mix dream.build`
    sugar; E5 Tokenboard + the port guide + the acceptance run (CP).
 6. **Phase F -- stretch (v0.8/v0.9 boundary):** F1 hibernation +

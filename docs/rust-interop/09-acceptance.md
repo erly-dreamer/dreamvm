@@ -27,9 +27,14 @@ seam load-bearing:
    blocking-pool thread freed (`dream:blocking_pool_info/0`). The
    closure polls its cancel token at chunk boundaries -- cooperative,
    as documented, not magic.
-4. **Native gen_call round trip** -- the pool manager synchronously
-   calls a config server from inside a callback: the AwaitMailbox seam
-   (`recv_refs` + alias + deadline) doing real work.
+4. **Native gen_call round trip, both physics** -- (a) the Home-1 pool
+   manager synchronously calls a config server from inside a callback
+   via the CHANNEL-ALIAS path (R1 -- the off-VM waiting idiom); and
+   (b) an in-scheduler specialist (the latency-coupled config-cache
+   shape) makes the same call via the NATIVE AWAIT seam
+   (AwaitMailbox: ref-match + deadline) -- the one new VM seam doing
+   real gating work from its v0.8-gating consumer. (The fiber tier
+   also consumes this seam, but as element 8 it does not gate.)
 5. **Timers both ways** -- an `Env`-armed `send_after` on the Rust
    side; `{noreply, State, Timeout}` sugar on the erly-core side; one
    wheel underneath.
@@ -50,7 +55,7 @@ seam load-bearing:
   singleton recovers via distributed-application takeover; LiveView
   blips and recovers. (Node-local supervision is not overclaimed --
   both mechanisms are shown for what they are.)
-- **Native-crate upgrade.** `ex_tokenize` 1.2 -> 1.3: `dreamvm build`,
+- **Native-crate upgrade.** `ex_tokenize` 1.2 -> 1.3: `dream build`,
   rolling restart, the documented mixed-version window, `build_info`
   showing per-node roll progress.
 
@@ -58,14 +63,17 @@ seam load-bearing:
 
 1. **Differential.** Every touched surface keeps its ADR 0008 oracles
    green; no new exemptions beyond the cataloged deviations.
-2. **Perf.** The boundary's self-relative regression gates hold on the
-   tagging release: fast-entry preservation (B1), typed decode/encode
-   parity with hand-written code including zero-alloc borrows (B2/B3);
-   the trap round-trip + offload crossover numbers (B5) are published
-   and the demo's offload threshold cites them. Ported-surface budgets
-   (B7 class): crypto-class within 1.5x, jiffy-class within 2x of the
-   C NIF on real BEAM. Gates are self-relative regressions, never
-   DREAM-vs-C-BEAM micro ratios.
+2. **Perf.** Two distinct disciplines, named separately so they cannot
+   blur. GATES (self-relative regressions, hold on the tagging
+   release): PG-FAST fast-entry preservation, PG-DECODE/PG-ENCODE typed
+   codec parity with hand-written code including zero-alloc borrow
+   asserts (the perf program's B1/B2/B3). REPORTS (published numbers,
+   adjudicated -- never micro-ratio gates): PG-TRAP trap round-trip +
+   offload crossover (the demo's offload threshold cites it), and the
+   ported-surface budgets (crypto-class within 1.5x, jiffy-class
+   within 2x of the C NIF on real BEAM -- report-first per the
+   adopted backlog framing; a surface grossly over budget is a
+   no-surprises finding to fix, not a ratio gate to game).
 3. **Docs.** The rustler port guide ships as a real guide, validated by
    porting the demo's own crate; `dreamvm-test` + oracle replay are
    what the guide teaches.
@@ -77,8 +85,10 @@ seam load-bearing:
 ## Critical path (dependency-ordered)
 
 The slowest of these gates the tag: the AwaitMailbox implementation
-(the one new VM seam), R6 (with the first inline import), the erly-core
-wiring, `dreamvm build` + manifest, and the P2 exit-to-peers close.
+(the one new VM seam -- on the critical path because element 4(b)'s
+in-scheduler consumer gates, not because of the non-gating fiber
+tier), R6 (with the first inline import), the erly-core
+wiring, `dream build` + manifest, and the P2 exit-to-peers close.
 Everything else is parallelizable library/tooling work. Stage the demo
 accordingly: seams first (elements 1-6 on one node), survival beats
 second (3-node + kill + roll).

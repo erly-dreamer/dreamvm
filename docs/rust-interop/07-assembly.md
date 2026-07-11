@@ -9,7 +9,7 @@ runs -- declaratively, reviewably, and honestly.
 
 ## One mechanism, three faces
 
-**The spine: a build manifest + `dreamvm build`.**
+**The spine: a build manifest + `dream build`.**
 
 ```toml
 # dream.build.toml -- the BUILD-time manifest (NOT runtime config)
@@ -20,7 +20,7 @@ crates = [
 ]
 ```
 
-`dreamvm build` (1) generates a thin bin crate -- one `use <crate> as _;`
+`dream build` (1) generates a thin bin crate -- one `use <crate> as _;`
 per entry (link-time inventory registration does the rest) around
 `dreamvm_cli::run()` -- plus a Cargo.toml pinning `dreamvm-cli = "=X.Y.Z"`
 and the entries verbatim; (2) runs `cargo build --release`, emitting the
@@ -36,7 +36,7 @@ package metadata and drives the same generator -- the Elixir-native
 workflow face, shipped after the wrapper-package pattern is proven a
 couple of times.
 
-**The escape hatch: `dreamvm build --eject`** leaves the generated bin
+**The escape hatch: `dream build --eject`** leaves the generated bin
 crate on disk. A hand-maintained bin crate is ejected output, not a
 second mechanism.
 
@@ -51,7 +51,7 @@ parser, and mixing build-time trust declarations into it would cost the
 loud-typo discipline. Two homes:
 
 - **`dream.build.toml`** -- the `[native]` crate list and prebuilt
-  flavor config. Consumed by `dreamvm build` only.
+  flavor config. Consumed by `dream build` only.
 - **Runtime `dream.toml`** gains one small, genuinely-runtime block:
   `[native] verified_against` -- the boot-time two-sided version
   binding (the Rust crate was built against Elixir wrapper version X;
@@ -84,7 +84,7 @@ loud-typo discipline. Two homes:
   the wire; semantic skew is app-visible and app-owned. Documented with
   the standard mitigations (feature-flag gating, drain-then-roll), and
   `dream:build_info/0` shows per-node roll progress.
-- **CI honesty:** `dreamvm build` means the app's CI image gains rustup.
+- **CI honesty:** `dream build` means the app's CI image gains rustup.
   Teams that refuse stay on prebuilt flavors + pure-BEAM dependencies --
   a legitimate, documented tier, not a failure mode.
 
