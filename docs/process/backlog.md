@@ -525,7 +525,10 @@ means isolation is incomplete).
   internal `Duration::from_secs` caps against the contention factor,
   right-size wholesale (or extract the duplicated per-file
   run/run_bounded helpers into a shared contention-aware helper), so
-  the sweep stops tripping them one at a time.
+  the sweep stops tripping them one at a time. Fourth family member
+  found 2026-07-11: dream_net_kernel_start_diff (SLEEP-based races,
+  300ms/1500ms, not caps -- the audit should cover sleep-race
+  differentials too).
 
 # v0.9 -- DREAM-only high-value + pre-1.0 polish
 
