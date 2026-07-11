@@ -191,26 +191,37 @@ list, in order:
    the borrow law (CP); B2 codec coverage -- containers (demo-blocking)
    + bignum targets + `IoData` + encode-cost legibility (CP); B3
    typestate `Env` + `NativeOutcome` reclassified internal; B4 the
-   perf regression net (fast-entry / decode / encode gates); B5 the
-   `dreamvm-test` facade (early, dogfooded).
+   perf regression net (PG-* gates); B5 the `dreamvm-test` facade
+   (early, dogfooded; Peer multi-node API with its first cross-node
+   consumer); B6 term services (`OwnedTerm: Ord` universal order,
+   phash2, encode options, iovec output).
 3. **Phase C -- messaging + service + imports:** C1 erly-core wiring
-   (CP, verified wiring-not-design); C2 `Delivery`/`From`/`Request`/
+   (CP; + `handle_continue` extension + the auto_shutdown /
+   dynamic-children verify-debts); C2 `Delivery`/`From`/`Request`/
    `recv_refs` (CP); C3 `eval` + `Node` handle + the eval bench (CP);
    C4 typed imports + boot/reload validation (CP); C5 R6 +
    `#[import(inline)]`; C6 coverage wraps (persistent_term, ETS, fun
-   apply, register/whereis, process flags, Logger bridge, distribution
-   wraps).
-4. **Phase D -- tiers:** D1 async (CP); D2 thread (bounded pool +
-   ceiling); D3 fiber (EXPERIMENTAL stability, sequenced last,
-   non-gating for acceptance).
+   apply, register/whereis, process flags, group-leader-routed Logger
+   bridge, distribution wraps incl. remote native spawn, seq_trace
+   carry, `#[app_env]`, IntoDest global/via); C7 kernel events as
+   Delivery (signals / node topology / pg membership in the receive
+   loop).
+4. **Phase D -- tiers** (every spec carries the init handshake): D1
+   async (CP); D2 thread (bounded pool + ceiling); D3 fiber
+   (EXPERIMENTAL stability, sequenced last, non-gating for
+   acceptance).
 5. **Phase E -- assembly + observability + acceptance:** E1
    `dream.build.toml` + `dreamvm build` (CP); E2 Tier-0 registry
-   formalization; E3 observability surfaces; E4 `mix dream.build`
-   sugar; E5 Tokenboard + the port guide + the acceptance run (CP).
+   formalization; E3 observability surfaces (+ E3b the dreamvm:*
+   surface inventory + stability-tier enforcement); E4
+   `mix dream.build` sugar; E5 Tokenboard + the port guide + the
+   acceptance run (CP); E6 the lint pack (DVM-L0xx, `13-lints.md`);
+   E7 embedded mode (`Dream::start`, `14-embedding.md`).
 6. **Phase F -- stretch (v0.8/v0.9 boundary):** F1 hibernation +
-   handoff (opt-in mobility: same-VM rebalance, RAM-reclaim
-   hibernate, cross-node state handoff for rolling deploys --
-   `docs/rust-interop/05-lifecycle.md`; non-gating).
+   handoff (opt-in mobility with epoch-fenced durable writes --
+   `docs/rust-interop/05-lifecycle.md`; non-gating); F2 native memory
+   budgets (the `max_heap_size` analog over the counting-allocator
+   instrumentation).
 
 Five ADRs cut WITH their increments (architecture, selective receive,
 exit-interrupt narrowing, assembly+trust, fiber tier) -- listed in
