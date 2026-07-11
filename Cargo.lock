@@ -1544,6 +1544,7 @@ dependencies = [
  "dreamvm-error",
  "dreamvm-term",
  "erly-symbols",
+ "trybuild",
 ]
 
 [[package]]
@@ -1940,6 +1941,7 @@ dependencies = [
  "num-bigint",
  "num-traits",
  "stats_alloc",
+ "trybuild",
 ]
 
 [[package]]

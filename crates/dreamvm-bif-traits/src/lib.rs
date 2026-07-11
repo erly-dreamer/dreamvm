@@ -14,7 +14,8 @@ use dreamvm_term::Term;
 use erly_symbols::{Atom, Pid, Ref};
 
 mod env;
-pub use env::Env;
+pub mod pole;
+pub use env::{BifEnv, Env};
 
 /// A per-Scheduler view of the loaded-module export table queried by
 /// `erlang:function_exported/3`. Implemented by `dreamvm_bif_erlang::
@@ -455,7 +456,7 @@ mod tests {
         let node = "nonode@nohost".parse::<Atom>().unwrap();
         let mut mock = MockProcess::new();
         let mut ctx = ();
-        let mut env = Env::new(&mut mock, &mut ctx, Pid::new(node.clone(), 0, 0, 0));
+        let mut env = Env::new_bif(&mut mock, &mut ctx, Pid::new(node.clone(), 0, 0, 0));
 
         let dest = Term::int(0);
         assert!(

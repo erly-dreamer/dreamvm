@@ -29466,7 +29466,8 @@ mod tests {
         let (self_pid, linked, mref) = {
             let mut ctx =
                 ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
-            let mut env = dreamvm_bif_traits::Env::new(&mut process, &mut ctx, caller_erl.clone());
+            let mut env =
+                dreamvm_bif_traits::Env::new_bif(&mut process, &mut ctx, caller_erl.clone());
             let self_pid = env.self_pid();
             let linked = env.link(&target_erl);
             let mref = env.monitor(&target_erl);

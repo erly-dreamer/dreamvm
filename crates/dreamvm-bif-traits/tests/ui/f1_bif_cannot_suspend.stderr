@@ -1,0 +1,21 @@
+error[E0277]: a `#[bif]` body cannot suspend: `NoSuspend` is the non-suspending pole
+  --> tests/ui/f1_bif_cannot_suspend.rs:11:9
+   |
+11 |     env.__suspend_probe(); // ERROR: a BIF cannot suspend
+   |         ^^^^^^^^^^^^^^^ this verb parks the process, which a BIF must never do
+   |
+   = help: the trait `IsSuspendable` is not implemented for `NoSuspend`
+   = note: a BIF expresses waiting through its RETURN VALUE (the trap / await seam helpers), never by parking. Suspend verbs exist only on `Env<.., CanSuspend>` -- the fiber tier and the in-scheduler native-receive context (docs/rust-interop/03-env-and-suspend.md)
+help: the trait `IsSuspendable` is implemented for `CanSuspend`
+  --> src/pole.rs
+   |
+   | impl IsSuspendable for CanSuspend {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `Env::<'e, 'a, Proc, S>::__suspend_probe`
+  --> src/env.rs
+   |
+   |     pub fn __suspend_probe(&mut self)
+   |            --------------- required by a bound in this associated function
+   |     where
+   |         S: IsSuspendable,
+   |            ^^^^^^^^^^^^^ required by this bound in `Env::<'e, 'a, Proc, S>::__suspend_probe`

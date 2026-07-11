@@ -43,14 +43,23 @@ use dreamvm_term::Term;
 use erly_symbols::{Pid, Ref};
 
 use crate::BifProcess;
+use crate::pole::{CanSuspend, IsSuspendable, NoSuspend, Pole};
 
-/// The native-BIF call context. See the module doc for the design.
+/// The native call context. See the module doc for the design.
 ///
 /// `'e` is the call-duration borrow of the process + context; `'a` is the
 /// lifetime parameter of `Proc::Ctx<'a>` (the service handles it borrows),
 /// kept distinct from `'e` so the ctx borrow is `&'e mut Ctx<'a>`, never the
 /// invariant `&'a mut Ctx<'a>`.
-pub struct Env<'e, 'a, Proc: BifProcess> {
+///
+/// `S` is the suspend-capability typestate (v0.8 B3,
+/// [`crate::pole`]): [`CanSuspend`] (the default -- fiber tier /
+/// in-scheduler receive, phases C/D construct it) or [`NoSuspend`] (the
+/// `#[bif]` pole, via the [`BifEnv`] alias and [`Env::new_bif`]). The
+/// suspend verbs carry per-METHOD `where S: IsSuspendable` bounds -- the
+/// spike-verified encoding that keeps misuse an E0277 with a rendered
+/// diagnostic, never a terse E0599.
+pub struct Env<'e, 'a, Proc: BifProcess, S: Pole = CanSuspend> {
     /// Self-directed tier: reduction charging, exception recording, yield
     /// check, and `apply` re-entry.
     proc: &'e mut Proc,
@@ -62,13 +71,51 @@ pub struct Env<'e, 'a, Proc: BifProcess> {
     /// `wants_process = true` wrapper already holds this as `caller: &Pid`, so
     /// carrying an owned clone here costs a cheap interned-handle copy.
     caller: Pid,
+    /// The pole's suspension seam: type-level ABSENT (`()`) on `NoSuspend`,
+    /// the yield handle on `CanSuspend` (inhabited by phases C/D). Unified
+    /// with `'e` -- the carrier lives exactly as long as the activation's
+    /// `Env` borrow (the carrier-lifetime stress test proved the borrow law
+    /// identical under this encoding).
+    #[allow(dead_code)] // read by the suspend verbs (phase C/D); shape lands at B3
+    carrier: S::Carrier<'e>,
 }
 
-impl<'e, 'a, Proc: BifProcess> Env<'e, 'a, Proc> {
-    /// Construct from the exact parts a `wants_process` wrapper already holds.
+/// The `#[bif]` pole's `Env`: the non-suspending call context every BIF body
+/// receives. Naming a suspend verb through it is a compile error that
+/// explains itself (see [`crate::pole::IsSuspendable`]).
+pub type BifEnv<'e, 'a, Proc> = Env<'e, 'a, Proc, NoSuspend>;
+
+impl<'e, 'a, Proc: BifProcess> Env<'e, 'a, Proc, NoSuspend> {
+    /// Construct the `#[bif]` pole's `Env` from the exact parts a
+    /// `wants_process` wrapper already holds. The `NoSuspend` carrier is
+    /// `()`, so this is byte-identical to the pre-typestate constructor.
     #[inline]
-    pub fn new(proc: &'e mut Proc, ctx: &'e mut Proc::Ctx<'a>, caller: Pid) -> Self {
-        Env { proc, ctx, caller }
+    pub fn new_bif(proc: &'e mut Proc, ctx: &'e mut Proc::Ctx<'a>, caller: Pid) -> Self {
+        Env {
+            proc,
+            ctx,
+            caller,
+            carrier: (),
+        }
+    }
+}
+
+impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
+    /// TEST/TRIBUNAL SEAM (doc-hidden): the suspend-verb encoding probe.
+    ///
+    /// The real suspend verbs (`call`/`eval`/`offload`/`sleep`/`checkpoint`,
+    /// `03-env-and-suspend.md`) land with their substrate in phases C/D.
+    /// This probe pins their LOAD-BEARING ENCODING now -- a per-METHOD
+    /// `where S: IsSuspendable` bound on the generic impl -- so the promoted
+    /// tribunal case (a `#[bif]` body naming a suspend verb fails as E0277
+    /// with the `IsSuspendable` diagnostic rendered) guards the typestate
+    /// from B3 onward. Replaced by the first real verb; do not call.
+    #[doc(hidden)]
+    #[inline]
+    pub fn __suspend_probe(&mut self)
+    where
+        S: IsSuspendable,
+    {
     }
 
     // --- self-directed tier ----------------------------------------------

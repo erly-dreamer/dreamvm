@@ -537,6 +537,15 @@ impl ApplyFunContinuation {
 /// `Debug` is implemented manually because the `Trap` variant holds a boxed
 /// future that is not `Debug`. The type is deliberately NOT `Clone` -- see the
 /// note below the impls.
+///
+/// INTERPRETER-INTERNAL (v0.8 B3, ADR 0029): reclassified out of the
+/// author-facing surface. A native author's outcomes are `Result<Term,
+/// Exception>` bodies plus the trap/await seam helpers; the exhaustive
+/// dispatch protocol below is the runtime's own (`pub` remains for the
+/// cross-crate dispatch sites and first-party bif crates -- the visibility
+/// POSTURE is `pub(crate)`-equivalent, enforced by doc-hiding and the
+/// stability-tier registry (E3b), not by the module system).
+#[doc(hidden)]
 pub enum NativeOutcome {
     /// BIF produced a value normally.
     Return(dreamvm_term::Term),
