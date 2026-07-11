@@ -119,6 +119,11 @@ core_affinity = "0.8.3"
 dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-test-harness = { path = "../dreamvm-test-harness" }
+# v0.8 C2: the in-scheduler gen_call specialist proof (tests/gen_call_specialist.rs)
+# drives the messaging vocabulary (classify + ReplyTo wire) over the real A5
+# AwaitMailbox seam on a real Scheduler. Dev-dep only (layer-exempt).
+dreamvm-messaging = { path = "../dreamvm-messaging" }
+dreamvm-nif = { path = "../dreamvm-nif" }
 serde = { workspace = true }
 toml = { workspace = true }
 # Dynamic sni_fun end-to-end proof (tests/sni_fun_dynamic.rs): a real TLS client

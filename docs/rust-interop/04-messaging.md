@@ -247,3 +247,64 @@ propagates through a Rust planner into an Elixir twin and back,
 cross-node, with the native hops indistinguishable from BEAM hops.
 Nothing to opt into; carrying the token is part of what "a real BEAM
 process" means here.
+
+## C2 landed shape (2026-07-11)
+
+The vocabulary landed in the `dreamvm-messaging` crate (layer 5:
+`dreamvm-term` + `dreamvm-nif` + `dreamvm-bif-traits` + `dreamvm-error`)
+-- `Delivery` + `classify`, `ReplyTo`, `Request` + `#[derive(Request)]`,
+`Dest`/`IntoDest`, and the `gen_call_send` client wire helper. Three
+refinements against the shipped tree, recorded here as the authority:
+
+- **`Delivery::borrow` is `Option`, not `Result`.** Only the `Foreign`
+  arm carries a raw backing (`Down`/`Exit` reasons are already owned
+  `OffHeapTerm` slots, the decoded arms hold `T`), so there is no error
+  to report -- just arms with no raw backing. This refines `03`'s
+  "fallible" wording; the per-variant-`Msg<T>` alternative stays
+  rejected.
+
+- **The Foreign-call timeout choice.** A `{'$gen_call', From, Msg}`
+  whose inner `Msg` fails to decode classifies as `Foreign(whole
+  original term)` with the `ReplyTo` NOT extracted -- the caller's
+  monitor/alias fires its timeout, exactly as a BEAM `gen_server:call`
+  to a server that ignores the request times out. Never a partial
+  consume.
+
+- **The in-scheduler gen_call physics (plain-ref, not alias).** The
+  `04` sketch writes the modern alias-backed From (`{self, [alias|Ref]}`)
+  as the one gen_call idiom. For the IN-SCHEDULER specialist (the A5
+  `AwaitMailbox` consumer, this increment's gate), `gen_call_send`
+  emits OTP's **local-infinity plain-ref From** (`{self, Mref}`)
+  instead -- `gen.erl` `do_call/4` uses exactly this form for a local
+  call with `infinity` timeout, and its reply `{Mref, Reply}` is the
+  shape the shipped A5 `take_matching` scan matches (a bare ref at
+  tuple element 0). The alias form's reply `{[alias|Ref], Reply}`
+  buries the ref inside an improper list at element 0, which the
+  shipped scan does NOT probe, AND minting a routable alias needs an
+  `Env` alias verb that does not exist yet -- so the alias form is the
+  OFF-VM / tokio caller path (over the R1 channel-alias, C3), whose
+  reply routes through the channel, not the mailbox scan. `classify`
+  still accepts BOTH From shapes on the RECEIVE side (independent of
+  the scan), so an inbound alias-form call from a future off-VM caller
+  already unwraps correctly. If a future increment wants the alias
+  form to park in-scheduler, it must (a) add an alias-mint `Env` verb
+  and (b) widen `mailbox_await_ref_match` to probe inside `[alias|Ref]`
+  at element 0 -- both additive.
+
+`Dest`/`IntoDest` land the full grammar; `Dest::resolve` handles a pid
+and a local registered name (`whereis`) now, and reports
+`DestError::NeedsResolver` for `{name, node}` / `{global, _}` /
+`{via, _, _}` -- those route through `global:`/`M:whereis_name/1` via
+the non-suspending apply / `Node` handle, which lands with C3.
+
+Proofs: 16 unit tests in `dreamvm-messaging` (classify all arms + both
+From shapes, borrow, `ReplyTo::reply` both forms over a real `Env`,
+`gen_call_send`, `Dest`), the tribunal F3-positive (a `TermRef` from an
+owned `Delivery` held across the suspend probe compiles), and the
+end-to-end call-over-await proof on a real scheduler
+(`dreamvm-sched/tests/gen_call_specialist.rs`): a native client parks
+on the A5 seam, a server unwraps the request with `classify` and
+answers through the real `ReplyTo` wire, and the client resumes with a
+reply that decodes to the typed `Pong`. The gen_server-home typed
+service adoption (additive `Request`/`ReplyTo` example, not a rewire of
+erly's core classify) rides the host-runtime lane.

@@ -2121,6 +2121,8 @@ dependencies = [
  "dreamvm-ir",
  "dreamvm-loader",
  "dreamvm-logging",
+ "dreamvm-messaging",
+ "dreamvm-nif",
  "dreamvm-node-substrate",
  "dreamvm-persistent-term",
  "dreamvm-port",

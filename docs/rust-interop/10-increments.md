@@ -200,7 +200,27 @@ sequences them.
   `ServiceClient` into callback contexts (the callback tier's
   outbound-call spelling -- `01`). Includes the receive idioms (stash,
   priority-prefix, drain-at-shutdown) as documented patterns +
-  examples. [M]
+  examples. STATUS 2026-07-11: the CORE VOCABULARY LANDED (the
+  `dreamvm-messaging` crate: `Delivery` + `classify` accepting both
+  gen_call From shapes, POLE-GENERIC `ReplyTo::reply`, `Request` +
+  `#[derive(Request)]`, `Dest`/`IntoDest` + local resolver,
+  `gen_call_send`; 16 unit tests + tribunal F3-positive). The GATE MET:
+  the in-scheduler specialist call-over-A5-await proof is green on a
+  real scheduler (`dreamvm-sched/tests/gen_call_specialist.rs`) -- A5's
+  v0.8-gating consumer. Landed-shape adjudications in `04-messaging.md`
+  "C2 landed shape": (1) `Delivery::borrow` is `Option` not `Result`;
+  (2) the Foreign-inner-decode call times out caller-side; (3) the
+  in-scheduler `gen_call_send` emits OTP's local-infinity PLAIN-ref
+  From (A5's scan matches a bare ref at element 0) -- the alias form is
+  the OFF-VM/C3 path (needs an alias-mint `Env` verb + an `[alias|Ref]`
+  scan probe, both additive). REMAINDER (rides its tier): the
+  `ServiceClient` / channel-alias async half + threading a
+  `ServiceClient` into callbacks (C3's `Node`); `recv_refs` /
+  `recv_for` / `Flow::NoReplyTimeout` on the `Fiber` handle (D3);
+  `Dest` `{name,node}`/`{global,_}`/`{via,_,_}` resolution (C3
+  resolver); `const NAME` service-type work; the gen_server-home
+  typed-service adoption example (host-runtime, additive); the receive
+  idioms as runnable examples. [M]
 - **C3 (CP) `eval` + the `Node` handle.** The eval helper (alias reply,
   monitor, teardown -- R4), `Node::{send, call, eval, spawn}` + blocking
   twins, bounded ingress as its consumer. Ships WITH the eval bench;

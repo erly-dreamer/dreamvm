@@ -71,10 +71,24 @@ impl ReplyTo {
         env: &mut Env<'_, '_, P, S>,
         value: &impl Encode,
     ) -> Result<(), ReplyError> {
+        let (target, msg) = self.into_reply_message(value);
+        env.send(&target, msg).map_err(|_| ReplyError::BadTarget)
+    }
+
+    /// Build the reply's `(target, {Tag, Reply})` wire pair, consuming the
+    /// capability. The shared core of [`reply`](Self::reply) (which then just
+    /// `env.send`s the pair) -- and the seam an OFF-`Env` relay context uses
+    /// (the in-scheduler specialist proof drives the reply through this pair
+    /// against the real `ProcessTable`, since a scheduler test has no `Env`).
+    /// Doc-hidden: not a stable author-facing API; authors reply through
+    /// [`reply`](Self::reply).
+    #[doc(hidden)]
+    pub fn into_reply_message(self, value: &impl Encode) -> (Term, Term) {
         let reply_term = dreamvm_nif::encode_to_term(value);
-        let msg = Term::tuple2(self.tag_term(), reply_term);
-        env.send(&self.target_term(), msg)
-            .map_err(|_| ReplyError::BadTarget)
+        (
+            self.target_term(),
+            Term::tuple2(self.tag_term(), reply_term),
+        )
     }
 
     /// The reply TAG term placed at element 0 of `{Tag, Reply}`: a bare ref
