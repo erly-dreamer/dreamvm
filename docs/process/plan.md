@@ -106,14 +106,22 @@ IN FLIGHT: lane-c1 continues with the SUPERVISOR WIRING (the C1
 remainder; crash -> MonitorDown -> restart is its gate). NEW SDK
 increments from owner framing: C1b supervision-tree authoring sugar,
 C3b the dreamvm-native SDK crate, E3's Rust-facing introspection
-twin. **C2 SURFACE DESIGN DONE (fable)**: the signature sheet
-(c2-signature-sheet.md in the session scratchpad) realizes
-04-messaging against the landed tree -- the dreamvm-messaging
-concept crate (L5 DAG), Delivery's Option-borrow refinement, the
-Foreign-call-timeout choice, Dest/IntoDest with Env-provided
-global/via resolution, and the specialist call-over-A5-await proof
-as the gate. DISPATCHED to lane-c2 (slot-2). Two lanes out: c1
-(supervisor wiring), c2 (messaging build).
+twin. **C1 CLOSED + C2 LANDED (2026-07-11 night, both pushed).** C1: both
+cores wired + proven (gen_server home; supervisor with crash ->
+MonitorDown -> restart + start-failure-intensity gates), the
+SpawnChildRequest child-spawn seam (panic-proof at BOTH layers:
+init-level catch with init_it teardown + drain-level catch with
+CaughtDispatch + typed ChildSpawnError), erly with_pid on erly main,
+AND the drain_rust_host_signals substrate fix (native hosts' signal
+queues were never drained -- DOWNs/EXITs sat forever; every native
+host benefits). C2: the dreamvm-messaging vocabulary crate
+(Delivery/classify both From shapes/ReplyTo pole-generic/Request/
+Dest), #[derive(Request)], and the SPECIALIST PROOF -- call-over-
+A5-await end-to-end (A5's designated v0.8 consumer); the in-scheduler
+plain-Mref From shape adjudicated MORE OTP-faithful than the sheet's
+alias pin (gen.erl do_call verified). ZERO lanes out. NEXT: C3
+eval-protocol pinning FABLE-in-loop; C1b (supervision sugar) + C3b
+(the dreamvm-native SDK crate) now unblocked for lanes; then D1/D2.
 
 **Model routing (session orchestrator = fable).** Ceiling-or-horizon
 items stay in the orchestrator loop or go to fable subagents:
