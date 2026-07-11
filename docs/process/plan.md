@@ -254,28 +254,6 @@ dreamvm-docs got its post-v0.7 drift pass (commit in that repo).
 Surface when a chunk reaches them. Detail in `backlog.md`.
 (Dispatch/worktree landmines live in `orchestration.md`.)
 
-- **Dist-path exit to a trap-parked survivor may dodge the A2
-  interrupt.** The A2 review surfaced it: `classify_exit_signal`'s
-  trap_exit arm (dreamvm-process/src/signals.rs) converts an exit to
-  a mailbox message; the interp path runs it at the TARGET's own
-  drain (never TrapWaiting -- table.rs:5597 routes queued exits, so
-  A2's interrupt fires first). But `deliver_exit_signal_with_token`
-  is documented as the parked-case / DISTRIBUTION path -- if a
-  dist-inbound exit reaches a TrapWaiting trap_exit=true target
-  there, the EXIT becomes a mailbox message with NO pending signal
-  left, `has_pending_observable_exit` goes false, and the interrupt
-  path cannot see it: the survivor blocks in its never-resolving trap
-  with the EXIT sitting unread (the promptness gap through a side
-  door). The MAILBOX-AWAIT half is RESOLVED by A5's design (verified
-  at review): an awaiting process is wake_eligible, so the converted
-  EXIT wakes it, the slot-entry resolution drains + scans, and an
-  unmatched EXIT staying queued while the await continues is
-  BEAM-faithful selective-receive semantics -- an await IS a receive
-  boundary. The PENDING-TRAP half (a genuine async-I/O trap, not an
-  await) remains untraced: trace the dist inbound-exit route
-  end-to-end before trusting either way; pre-existing, not introduced
-  by A2.
-
 - **Bit-syntax non-ASCII correctness sweep.** The `Inspect.Reference`
   non-ASCII codepath + `json:decode` non-ASCII still want a bit-syntax
   correctness sweep against the `Repr::BitBinary` interpreter (probed
