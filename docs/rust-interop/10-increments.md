@@ -146,7 +146,21 @@ sequences them.
   passes `owner` explicitly, and the core always arms as self, so
   owner == self maps cleanly -- if a consumer ever needs
   owner != executing-process, the op grows an explicit owner param
-  then, not before. [M]
+  then, not before. STATUS 2026-07-11: the GEN_SERVER half LANDED
+  (erly handle_continue/init-returns-fast additive on erly main; the
+  push-only DreamSubstrateTx timer override A6 deliberately left for
+  its consumer -- arm-with-ref; spawn_gen_server: atomic pid+name
+  mint, init_it-faithful teardown, tokio drive loop over the erly
+  core, P2-supervised; roundtrip proof at the shipped wire-term seam
+  standard, the real-.beam gen_server:call differential rides E5).
+  SUPERVISOR EVIDENCE ADJUDICATED: NO GAP (significant/auto_shutdown
+  3 modes + both bad_combination guards + simple_one_for_one
+  rejections + dynamic children all present; citations spot-verified
+  vs supervisor.erl). REMAINDER: the supervisor-host drive-loop
+  wiring (M-sized focused follow-up at the gen_server home's tested
+  bar: crash -> MonitorDown -> restart proof); callback-triggered
+  {continue, C} from call/cast/info replies; exact exit-reason
+  forwarding into G::terminate. [M]
 - **C1b Supervision-tree authoring sugar.** The owner's ask
   (2026-07-11): first-class Rust-side tree DEFINITION over C1's
   supervisor core -- today supervision works but is authored on the
