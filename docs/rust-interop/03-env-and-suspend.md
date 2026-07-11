@@ -71,16 +71,21 @@ not accreted in code review.
   a `#[diagnostic::on_unimplemented]` message explains why: a BIF
   expresses waiting through its return value, never by parking). The
   marker monomorphizes away.
-- **What the `CanSuspend` pole carries (the honest delta).** The
-  `NoSuspend` pole is the shipped `Env` unchanged. The `CanSuspend`
-  pole is NOT free: it can only be constructed inside a suspendable
-  activation (a fiber body, or an in-scheduler native-receive context),
-  and it additionally carries the suspension seam -- for the fiber
-  tier, the coroutine yield handle its verbs use to park the stack and
-  return control to the scheduler; for the in-scheduler context, the
-  handle that produces the internal await outcome. Adding the marker
-  is the backward-compatible part; the `CanSuspend` pole's carrier is
-  new machinery, built with the fiber/await increments.
+- **What the `CanSuspend` pole carries (the honest delta,
+  spike-settled).** The `NoSuspend` pole is the shipped `Env`
+  unchanged. The `CanSuspend` pole is NOT free: it can only be
+  constructed inside a suspendable activation, and it carries the
+  suspension seam -- the coroutine yield handle (fiber) or the
+  internal-await producer (in-scheduler). The settled encoding is a
+  sealed `Pole` trait with a GAT carrier --
+  `NoSuspend::Carrier<'y> = ()`,
+  `CanSuspend::Carrier<'y> = Yielder<'y>` (a `&mut`-shaped, invariant
+  handle) -- so the carrier is type-level ABSENT on the `NoSuspend`
+  pole, and the suspend verbs park through it. The carrier-lifetime
+  stress test ran the full tribunal with a real invariant carrier in
+  place: green under BOTH lifetime encodings (unified with `'a`, or a
+  separate `'y`), and the borrow law's rejections unchanged. The
+  reason it is robust is a named invariant (below).
 - The suspend verbs each park the caller (freeing the scheduler
   thread), register their wake source, and resume with a typed result.
   Verb errors convert `Into<ExitReason>` so `env.call(..)?` reads as
@@ -127,18 +132,43 @@ impl Fiber {
   the `&mut Fiber` reborrow behind `env()` is disjoint from the owned
   `Delivery` on your stack. (`Delivery::borrow` is FALLIBLE --
   `Result<_, ConvError>` -- because the non-message variants (Signal,
-  NodeDown, Foreign...) have no borrowable body; borrow after or
-  instead of matching, and expect the `Err` arm on a whole-enum call.)
-- **Forwarding shims keep the common arms quiet** (spike-verified
-  sound: one internal reborrow, still disjoint from any owned
-  `Delivery`): `fib.call(..)` / `fib.send(..)` / `fib.eval(..)`
-  forward to `self.env().<verb>(..)`, so single-verb arms never spell
-  the bounce. Reach for explicit `fib.env()` when a callee takes the
-  handle itself (`from.reply(fib.env(), value)`, `#[import]` call
-  sites) -- env-passing is pervasive and consistent there; expect it.
-- Examples in these docs write `fib.recv()` / `env.call()` freely;
-  `env` is always the `fib.env()` reborrow (or a shim over it), never
-  a second independently-stored handle.
+  NodeDown...) have no borrowable body. The cure was prototyped and
+  REJECTED: moving the backing into per-variant `Msg<T>` wrappers
+  kills the fallibility but taxes the marquee one-arm
+  classify-and-destructure pattern with mandatory two-level matching
+  -- one fallible arm is cheaper. If the wart ever itches, the narrow
+  fix is scoping `borrow` to the raw-bearing arms, not wrapping every
+  payload.)
+- **`Fiber` derefs to its `Env`** (spike-adjudicated over forwarding
+  shims: zero duplicated surface, one language mechanism). `Fiber<'a>`
+  OWNS its `Env<'a, CanSuspend>` and implements `Deref`/`DerefMut` to
+  it, so `fib.call(..)` / `fib.send(..)` / `fib.sleep(..)` resolve by
+  auto-deref with no per-verb forwarding methods, and
+  `from.reply(fib, value)` coerces at the argument site. This is a
+  CONSCIOUS Deref-polymorphism call -- a fiber IS an env plus a
+  mailbox, and the whole `Env` surface is deliberately reachable
+  through it. Tribunal-verified: the deref borrow is exactly as
+  disjoint from an owned `Delivery` as the method form, and the
+  borrow-law rejections are unchanged. (D3 residual: if the real
+  coroutine integration ever forces `Env` to be re-derived per RESUME
+  rather than owned for the fiber's body, `Deref`-to-field becomes
+  inexpressible and per-verb shims are the fallback -- the
+  carrier-stress result says the body-scoped shape works.)
+- Examples in these docs write `fib.recv()` / `fib.call()` freely;
+  where they write `env`, it is the `&mut *fib` deref, never a second
+  independently-stored handle.
+
+**THE OWNED-DELIVERY INVARIANT (load-bearing; the carrier depends on
+it).** Everything above is sound because `recv` returns a `Delivery`
+that borrows NOTHING from the fiber or its `Env` -- it owns its
+detached backing outright. The carrier-stress test showed this is not
+just a design preference but the single fact the whole story rests on:
+an invariant `&mut`-shaped carrier inside `Env`, under any lifetime
+encoding, can never alias an owned `Delivery` -- but a future
+"zero-copy `Delivery`" that BORROWED from the fiber ('a-tied) would
+re-entangle them and break the marquee pattern. Any such proposal is
+therefore rejected by construction; the ui-test suite guards this with
+the carrier present.
 
 This design is externally corroborated: it is the same shape the Python
 embedding ecosystem converged on after shipping the ambient version and

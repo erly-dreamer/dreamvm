@@ -65,10 +65,14 @@ sequences them.
 - **B3 Typestate `Env`.** Marker param, sealed bound + diagnostic,
   `BifTrap` author surface, `NativeOutcome` reclassified internal.
   Includes the audit for direct `NativeOutcome::` construction in bif
-  crates (expected ~nil). ENCODING REQUIREMENT (spike-verified,
+  crates (expected ~nil). ENCODING REQUIREMENTS (spike-verified,
   `03`): suspend verbs carry per-METHOD `where S: IsSuspendable`
-  bounds on the generic impl -- the impl-block encoding silently
-  loses the on_unimplemented diagnostic (E0599 vs E0277). [M]
+  bounds on the generic impl (the impl-block encoding silently loses
+  the on_unimplemented diagnostic -- E0599 vs E0277); the pole carrier
+  is the sealed `Pole` GAT (`Carrier<'y>` = `()` / `Yielder<'y>`),
+  green under either lifetime encoding; `Fiber` OWNS its `Env` and
+  derefs to it; and the OWNED-DELIVERY INVARIANT is guarded by the
+  promoted ui-tests with the carrier present. [M]
 - **B4 The perf regression net.** PG-FAST fast-entry preservation,
   PG-DECODE/PG-ENCODE codec parity + zero-alloc assertions, PG-FULL
   full-entry cost (the perf program's B1-B4, renamed here so gate ids

@@ -47,14 +47,16 @@ on the trigger list.)
 ## Typed requests and replies
 
 ```rust
-pub trait Request: Encode { type Reply: Decode; }
+pub trait Request: Encode { type Reply: Encode + Decode; }
 ```
 
-(`Reply: Decode` is the CALLER's half of the bound; the server
-PRODUCES replies via `from.reply(env, value: impl Encode)` -- so reply
-types, like request types, derive BOTH: `#[derive(Encode, Decode)]` is
-the protocol-crate convention, spike-verified as what actually
-compiles.)
+(`Reply` demands BOTH bounds on the trait -- spike-adjudicated. A
+reply always goes on the wire (the server encodes it), so `Encode` is
+honest, not convenience; and putting it on the associated type lets a
+generic server -- `fn serve<R: Request>(.., reply: R::Reply)` --
+compile bound-free where the caller-half-only trait fails with a late
+E0277 at the reply site. Cost is nil: a reply the Rust side only ever
+decodes carries an unused derive.)
 
 One `Request` impl per call shape, defined once in the protocol crate,
 consumed by every caller: `env.call` (fiber), `ServiceClient::call`

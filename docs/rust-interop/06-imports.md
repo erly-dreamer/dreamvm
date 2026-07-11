@@ -21,34 +21,40 @@ Plus the specialist: **inline `apply`** -- run the callee on YOUR
 process, your reductions, no hop at all. Opt-in per import site, with a
 hard no-suspend contract (below).
 
-## The cost ladder (honest numbers, honest defaults)
+## The cost ladder (measured numbers, honest defaults)
 
-`eval`'s isolation is not free: per call it pays the resident-call hop
-PLUS process spawn/teardown. The measured resident gen_call hop is
-~90k instructions today; eval's floor sits above it (estimated 1.5-2.5x
-until the eval bench pins it -- the bench ships with the eval increment
-and its number goes in this doc, replacing the estimate). The ladder,
-cheapest first:
+`eval`'s isolation is CHEAP -- it is a different SHAPE than `call`,
+not that hop plus a spawn surcharge. Measured (min-of-7,
+instructions:u, boot-subtracted): the resident gen_call hop is ~94k
+instructions on DREAM (a full `gen_server:call`, ~8.7x OTP); eval's
+floor is ~74-83k (~7x OTP) -- **0.8-0.9x the resident hop, at or
+slightly below it** -- because spawn + apply + monitored-reply +
+teardown skips the gen_server/gen/sys framework layer the resident
+hop pays, and process spawn/teardown costs less than that layer. OTP
+shows the same ~1x relationship, so the finding is structural, not a
+DREAM artifact. Consequence: **choosing eval over call is never a
+performance decision** -- same order of magnitude everywhere; pick by
+SHAPE (isolated one-shot vs stateful server). Two honest line items on
+top of the in-VM floor for a Rust caller: the C4 copy-out of the reply
+(O(term size)) and the host-op drain latency -- small, named,
+off-the-hop-budget. The ladder, restated by what each rung is FOR:
 
-- **Rung 1 -- `#[import(inline)]`:** ~a function call. For PURE,
-  non-suspending hot functions (unit conversion, policy lookup).
-  Ships together with its fault contract (below) -- never before.
-- **Rung 2 -- served process + `call`:** no spawn per call. The right
-  home for hot STATEFUL callees: run the logic as a long-lived process
-  (either side of the boundary) and gen_call it.
+- **Rung 1 -- `#[import(inline)]`:** ~a function call -- the ONLY rung
+  that changes the order of magnitude. For PURE, non-suspending hot
+  functions (unit conversion, policy lookup). Ships together with its
+  fault contract (below) -- never before.
+- **Rung 2 -- served process + `call`:** for STATEFUL callees -- a
+  long-lived process (either side of the boundary) you gen_call. A
+  state decision, not a cost decision.
 - **Rung 0 -- `eval` (default):** crash-isolated, preemptible,
-  spawn-per-call. Right for cold/occasional imports: config loads,
-  setup paths, low-rate RPCs. The docs state the escalation rule
-  plainly: an eval-backed import on a hot path is a smell; above
-  the bench-pinned call-rate, move to Rung 1 or 2.
-- **Rung 3 -- pooled eval helpers: RESERVED, not built.** A supervised
-  warm-helper pool would collapse eval's spawn surcharge for the narrow
-  band (hot + suspending + not-naturally-a-server) Rungs 1/2 miss.
-  It waits for a consumer with evidence. (Note for the future
-  implementer: the alias/monitor-pooling rejection in the process-row
-  design does not forbid this -- that rejection is about reusing
-  ALIASES, a correctness hazard; a helper-process pool mints a fresh
-  alias per call.)
+  spawn-per-call, and measured to cost no more than a resident call.
+  Use it freely; profiling, not rate-of-call heuristics, is what
+  escalates an import off this rung.
+- **Rung 3 -- pooled eval helpers: RESERVED, and demoted by the
+  measurement.** With no spawn surcharge to collapse, pooling's only
+  remaining case is contention/latency shaping under extreme load --
+  evidence-gated harder than before. (The process-row alias-pooling
+  rejection still does not forbid it; a pool mints fresh aliases.)
 
 ## The macro ladder
 
