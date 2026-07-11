@@ -794,3 +794,28 @@ and enqueues it to `HostEvent.subscriber`'s mailbox.
   the latent "host name diverges from the coordinator's registered identity"
   footgun is the same one C4c's `PidGenerator` resolution owns (see
   `docs/crates/dreamvm-node.md` "Added at v0.5 C4c").
+
+## v0.8: the native service tier (C1 + C1b)
+
+- **`gen_server_host.rs` -- `spawn_gen_server<G>`** (C1): the default
+  service home. Atomic pid+name mint, `G::init` on the caller thread
+  (panic-caught -> the `init_it`-faithful teardown with a typed
+  truncated reason), a tokio drive loop threading mailbox terms
+  through the erly genserver core (classify / dispatch_event /
+  apply_outcome / dispatch_continue), receive/init timeouts over the
+  A6 substrate timer op, P2-supervised ({rust_panic, Msg} to peers).
+  Known bounds (documented in-module): mandatory name registration
+  (anonymous variant is a follow-up); shutdown reason is `shutdown`
+  (exact exit-reason forwarding is a follow-up).
+- **`gen_supervisor_host.rs` -- `spawn_supervisor`** (C1): the OTP
+  supervisor over erly-supervisor-host-core (adjudicated NO GAP vs
+  supervisor.erl) with the SpawnChildRequest child-spawn seam
+  (factories run on the scheduler under catch_unwind at BOTH layers),
+  restart-intensity accounting, `auto_shutdown` threaded (C1b).
+  simple_one_for_one dynamic-add is a follow-up.
+- **`supervisor_spec.rs` -- `SupervisorSpec` / `Child`** (C1b): the
+  authoring sugar. Typed child constructors (native gen_server /
+  nested supervisor / BEAM {M,F,A}), OTP-cited defaults + build-time
+  bad_combination rejection; lowers onto spawn_supervisor with no new
+  semantics. BEAM children + simple_one_for_one reject typed
+  NotYetSupported (riding C3 / the C1 follow-up).
