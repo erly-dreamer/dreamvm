@@ -1,0 +1,20 @@
+error[E0277]: `String` cannot be decoded as a borrow from a term
+ --> tests/ui/decoderef_owned_field.rs:6:10
+  |
+6 | #[derive(DecodeRef)]
+  |          ^^^^^^^^^ not a `DecodeRef` type
+  |
+  = note: `DecodeRef` is the zero-copy set (`&str`, `&[u8]`, and types whose fields all borrow); this type only produces owned values -- decode it with `Decode` instead
+help: the trait `DecodeRef<'_>` is not implemented for `String`
+      but it is implemented for `&str`
+ --> src/lib.rs
+  |
+  | impl<'a> DecodeRef<'a> for &'a str {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  = help: for that trait implementation, expected `&str`, found `String`
+note: required by a bound in `map_field_ref`
+ --> src/lib.rs
+  |
+  |     pub fn map_field_ref<'a, T: DecodeRef<'a>>(
+  |                                 ^^^^^^^^^^^^^ required by this bound in `map_field_ref`
+  = note: this error originates in the derive macro `DecodeRef` (in Nightly builds, run with -Z macro-backtrace for more info)

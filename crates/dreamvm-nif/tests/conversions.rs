@@ -122,6 +122,9 @@ struct Point {
     y: i64,
 }
 
+// `#[term(tuple)]` -> a TAGGED tuple `{pair, A, B}`; the tag defaults to
+// snake(TypeName). This is the frozen record shape (02): Erlang records are
+// tagged tuples, so a bare positional tuple is not a struct shape.
 #[derive(Debug, PartialEq, Decode, Encode)]
 #[term(tuple)]
 struct Pair {
@@ -129,8 +132,9 @@ struct Pair {
     b: u32,
 }
 
+// Explicit tag override: `{rgb, R, G, B}`.
 #[derive(Debug, PartialEq, Decode, Encode)]
-#[term(record = "rgb")]
+#[term(tuple, tag = "rgb")]
 struct Rgb {
     r: u8,
     g: u8,
@@ -188,7 +192,10 @@ fn struct_missing_key_is_missing_key_error() {
 fn struct_tuple_and_record_round_trip() {
     let pair = Pair { a: 1, b: 2 };
     let t = Pair { a: 1, b: 2 }.to_term();
-    assert_eq!(t.as_tuple().map(<[Term]>::len), Some(2));
+    // Tagged tuple: {pair, 1, 2} -- arity 3, slot 0 is the snake(TypeName) tag.
+    let elems = t.as_tuple().expect("tagged tuple");
+    assert_eq!(elems.len(), 3);
+    assert_eq!(elems[0].as_atom().map(|a| a.atom().as_str()), Some("pair"));
     assert_eq!(Pair::decode(TermRef::new(&t)), Ok(pair));
 
     let rgb = Rgb {
@@ -302,6 +309,150 @@ fn enum_unknown_tag_is_unknown_variant() {
     ]);
     assert_eq!(
         Msg::decode(TermRef::new(&bogus_tuple)),
+        Err(ConvError::UnknownVariant)
+    );
+}
+
+// --- Option<T> absent-key tolerance (the field-addition mechanism) ----------
+
+#[derive(Debug, PartialEq, Decode, Encode)]
+struct PointOpt {
+    x: i64,
+    label: Option<String>,
+}
+
+/// A stricter reader of the same wire shape: `label` is REQUIRED. Used to prove
+/// that a `None` OMITS the key (rather than writing a `nil` atom).
+#[derive(Debug, PartialEq, Decode)]
+struct RequiresLabel {
+    #[allow(dead_code)]
+    x: i64,
+    #[allow(dead_code)]
+    label: String,
+}
+
+fn atom_key(name: &str) -> Term {
+    Term::atom(erly_symbols::Atom::known(name))
+}
+
+#[test]
+fn option_field_absent_key_decodes_none() {
+    // A map the "older" producer built without `label`: the added field is None.
+    let map = Term::map_from_pairs(vec![(atom_key("x"), 7i64.to_term())]);
+    assert_eq!(
+        PointOpt::decode(TermRef::new(&map)),
+        Ok(PointOpt { x: 7, label: None })
+    );
+}
+
+#[test]
+fn option_field_present_key_decodes_some_inner() {
+    let map = Term::map_from_pairs(vec![
+        (atom_key("x"), 7i64.to_term()),
+        (atom_key("label"), "hi".to_owned().to_term()),
+    ]);
+    assert_eq!(
+        PointOpt::decode(TermRef::new(&map)),
+        Ok(PointOpt {
+            x: 7,
+            label: Some("hi".into()),
+        })
+    );
+}
+
+#[test]
+fn option_none_omits_the_key_on_encode() {
+    // Encoding `None` leaves the key OUT entirely (not a `nil` atom): a decoder
+    // that requires `label` sees a genuinely absent key.
+    let omitted = PointOpt { x: 7, label: None }.to_term();
+    assert_eq!(
+        RequiresLabel::decode(TermRef::new(&omitted)),
+        Err(ConvError::MissingKey { key: "label" })
+    );
+
+    // And `Some` round-trips through encode/decode.
+    let rt = PointOpt {
+        x: 1,
+        label: Some("origin".into()),
+    }
+    .to_term();
+    assert_eq!(
+        PointOpt::decode(TermRef::new(&rt)),
+        Ok(PointOpt {
+            x: 1,
+            label: Some("origin".into()),
+        })
+    );
+}
+
+// --- DecodeRef: zero-copy borrows, with a Copy scalar alongside -------------
+
+#[derive(Debug, PartialEq, DecodeRef)]
+struct BorrowedView<'a> {
+    name: &'a str,
+    blob: &'a [u8],
+    // A Copy scalar decodes owned; it satisfies DecodeRef for any lifetime, so
+    // a borrow struct can carry it next to its `&str`/`&[u8]` fields.
+    id: i64,
+}
+
+#[test]
+fn decode_ref_borrows_str_and_bytes_beside_a_scalar() {
+    let map = Term::map_from_pairs(vec![
+        (atom_key("name"), "neo".to_owned().to_term()),
+        (atom_key("blob"), vec![1u8, 2, 3].to_term()),
+        (atom_key("id"), 42i64.to_term()),
+    ]);
+    let view = BorrowedView::decode_ref(TermRef::new(&map)).expect("decode_ref");
+    assert_eq!(
+        view,
+        BorrowedView {
+            name: "neo",
+            blob: &[1, 2, 3],
+            id: 42,
+        }
+    );
+}
+
+// --- #[term(untagged)] decode-only union ------------------------------------
+
+#[derive(Debug, PartialEq, Decode, DecodeRef)]
+struct Route {
+    zone: i64,
+}
+
+#[derive(Debug, PartialEq, Decode, DecodeRef)]
+#[term(untagged)]
+enum Inbound {
+    Plan(Route), // map-shaped
+    Tick(i64),   // int-shaped
+}
+
+#[test]
+fn untagged_first_match_structural_decode() {
+    // A map structurally decodes as the first matching variant (Plan).
+    let map = Term::map_from_pairs(vec![(atom_key("zone"), 9i64.to_term())]);
+    assert_eq!(
+        Inbound::decode(TermRef::new(&map)),
+        Ok(Inbound::Plan(Route { zone: 9 }))
+    );
+    // ...and the borrowed derive walks the same first-match order.
+    assert_eq!(
+        Inbound::decode_ref(TermRef::new(&map)),
+        Ok(Inbound::Plan(Route { zone: 9 }))
+    );
+
+    // A bare int falls through to Tick.
+    assert_eq!(
+        Inbound::decode(TermRef::new(&42i64.to_term())),
+        Ok(Inbound::Tick(42))
+    );
+
+    // A term matching NO variant is the open-world case -> UnknownVariant (the
+    // messaging layer turns this into `Delivery::Foreign`; the derive only
+    // makes the decode fallible).
+    assert_eq!(
+        Inbound::decode(TermRef::new(&b"garbage".to_vec().to_term())),
         Err(ConvError::UnknownVariant)
     );
 }

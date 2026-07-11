@@ -63,7 +63,7 @@ use std::marker::PhantomData;
 use dreamvm_term::{ReprView, Term};
 
 #[cfg(feature = "derive")]
-pub use dreamvm_nif_derive::{Decode, Encode};
+pub use dreamvm_nif_derive::{Decode, DecodeRef, Encode};
 
 // NIF-3: the resource surface is part of the public NIF-author prelude. Re-export
 // it here so an author writes `use dreamvm_nif::{Resource, resource, OnOwnerDown};`.
@@ -347,6 +347,18 @@ macro_rules! impl_int {
             }
         }
 
+        // A Copy scalar owns its data and carries no borrow, so it satisfies
+        // `DecodeRef<'a>` for ANY `'a` -- decoding an owned copy. This is what
+        // lets a zero-copy `#[derive(DecodeRef)]` struct hold a scalar field
+        // alongside its `&str`/`&[u8]` borrows. `String`/`Vec<u8>` deliberately
+        // stay `Decode`-only: they allocate, so borrowing is `&str`/`&[u8]`.
+        impl<'a> DecodeRef<'a> for $t {
+            #[inline]
+            fn decode_ref(t: TermRef<'a>) -> Result<Self, ConvError> {
+                <Self as Decode>::decode(t)
+            }
+        }
+
         impl Encode for $t {
             #[inline]
             fn encode(&self, b: &mut TermBuilder) {
@@ -396,6 +408,13 @@ impl Decode for bool {
     }
 }
 
+impl<'a> DecodeRef<'a> for bool {
+    #[inline]
+    fn decode_ref(t: TermRef<'a>) -> Result<Self, ConvError> {
+        <Self as Decode>::decode(t)
+    }
+}
+
 impl Encode for bool {
     #[inline]
     fn encode(&self, b: &mut TermBuilder) {
@@ -417,6 +436,13 @@ impl Decode for f64 {
     }
 }
 
+impl<'a> DecodeRef<'a> for f64 {
+    #[inline]
+    fn decode_ref(t: TermRef<'a>) -> Result<Self, ConvError> {
+        <Self as Decode>::decode(t)
+    }
+}
+
 impl Encode for f64 {
     #[inline]
     fn encode(&self, b: &mut TermBuilder) {
@@ -433,6 +459,13 @@ impl Decode for f32 {
             .as_float()
             .map(|v| v as f32)
             .ok_or(ConvError::WrongType { expected: "float" })
+    }
+}
+
+impl<'a> DecodeRef<'a> for f32 {
+    #[inline]
+    fn decode_ref(t: TermRef<'a>) -> Result<Self, ConvError> {
+        <Self as Decode>::decode(t)
     }
 }
 
@@ -565,7 +598,7 @@ impl<T: ResourceState> Encode for Resource<T> {
 /// docs.
 #[doc(hidden)]
 pub mod __private {
-    use super::{ConvError, Decode, Encode, TermBuilder, TermRef};
+    use super::{ConvError, Decode, DecodeRef, Encode, TermBuilder, TermRef};
     use dreamvm_term::ReprView;
 
     /// Re-exported so derive-generated code needs only `dreamvm-nif` as a dep.
@@ -663,6 +696,59 @@ pub mod __private {
         }
     }
 
+    /// Decode an OPTIONAL map field (`Option<T>` -- the field-addition
+    /// mechanism): an absent key is `None`, a present key decodes its INNER
+    /// `T`. `T` here is the inner type; the derive infers it from the field's
+    /// `Option<T>`.
+    #[inline]
+    pub fn map_field_optional<T: Decode>(map: &Term, name: &str) -> Result<Option<T>, ConvError> {
+        match map_get(map, name) {
+            Some(v) => Ok(Some(T::decode(TermRef::new(v))?)),
+            None => Ok(None),
+        }
+    }
+
+    // --- borrowed (DecodeRef) counterparts of the map/tuple helpers ---
+    //
+    // Same lookups, threading the term's backing lifetime `'a` through so the
+    // decoded borrow aliases it. Split from the owned helpers rather than made
+    // generic over the trait because `Decode` and `DecodeRef<'a>` have
+    // different method signatures.
+
+    /// Decode a required map field by borrowing (`DecodeRef`).
+    #[inline]
+    pub fn map_field_ref<'a, T: DecodeRef<'a>>(
+        map: &'a Term,
+        name: &'static str,
+    ) -> Result<T, ConvError> {
+        let v = map_get(map, name).ok_or(ConvError::MissingKey { key: name })?;
+        T::decode_ref(TermRef::new(v))
+    }
+
+    /// Decode a `#[term(default)]` map field by borrowing, defaulting on absent.
+    #[inline]
+    pub fn map_field_or_default_ref<'a, T: DecodeRef<'a> + Default>(
+        map: &'a Term,
+        name: &'static str,
+    ) -> Result<T, ConvError> {
+        match map_get(map, name) {
+            Some(v) => T::decode_ref(TermRef::new(v)),
+            None => Ok(T::default()),
+        }
+    }
+
+    /// Decode an optional map field by borrowing (`Option<T>` tolerance).
+    #[inline]
+    pub fn map_field_optional_ref<'a, T: DecodeRef<'a>>(
+        map: &'a Term,
+        name: &str,
+    ) -> Result<Option<T>, ConvError> {
+        match map_get(map, name) {
+            Some(v) => Ok(Some(T::decode_ref(TermRef::new(v))?)),
+            None => Ok(None),
+        }
+    }
+
     /// Borrow a term's tuple elements, requiring an exact arity.
     #[inline]
     pub fn tuple_of_arity(t: &Term, arity: usize) -> Result<&[Term], ConvError> {
@@ -676,5 +762,12 @@ pub mod __private {
     #[inline]
     pub fn elem<T: Decode>(elems: &[Term], i: usize) -> Result<T, ConvError> {
         T::decode(TermRef::new(&elems[i]))
+    }
+
+    /// Decode the `i`th element of a borrowed tuple slice (`DecodeRef`),
+    /// aliasing the slice's backing lifetime.
+    #[inline]
+    pub fn elem_ref<'a, T: DecodeRef<'a>>(elems: &'a [Term], i: usize) -> Result<T, ConvError> {
+        T::decode_ref(TermRef::new(&elems[i]))
     }
 }

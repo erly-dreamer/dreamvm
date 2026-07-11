@@ -39,6 +39,9 @@ criterion = { workspace = true }
 # intact. Bench-only (dev-dependency): never linked into a library build. Zero
 # transitive dependencies.
 stats_alloc = "0.1"
+# The derive error-quality matrix (B1): compile-fail snapshots asserting misuse
+# of `#[derive(Decode/DecodeRef/Encode)]` fails with the documented message.
+trybuild = { workspace = true }
 
 [[bench]]
 name = "b2b3_conversion"

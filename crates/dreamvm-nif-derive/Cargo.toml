@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "The #[derive(FromTerm, IntoTerm)] container macros for dreamvm-nif: structs default map-shaped, enums default tagged-tuple, with #[term(...)] overrides. The macro arm of the NIF-2 conversion surface (ADR 0025)."
+description = "The #[derive(Decode, DecodeRef, Encode)] codec macros for dreamvm-nif: structs default map-shaped, enums default tagged-tuple, #[term(tuple, tag=..)] records, #[term(untagged)] decode-only unions, Option<T> field-addition tolerance. The macro arm of the v0.8 interop codec (ADR 0025 NIF-2)."
 
 [lib]
 proc-macro = true

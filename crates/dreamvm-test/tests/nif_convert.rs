@@ -15,6 +15,18 @@ struct Point {
     y: i64,
 }
 
+/// The SAME protocol as `Point`, evolved: a native author added an optional
+/// `label` field. The field-addition mechanism (an `Option<T>` map field
+/// decodes an absent key as `None`) means this reads the OLD `make_point/2`
+/// map -- which has no `label` -- unchanged. That is the customer-facing
+/// non-breaking-evolution story, proven against a genuine VM-built map.
+#[derive(Debug, PartialEq, Decode, Encode)]
+struct PointV2 {
+    x: i64,
+    y: i64,
+    label: Option<String>,
+}
+
 fn loaded_vm() -> Vm {
     let mut vm = Vm::headless();
     vm.load_beam(dreamvm_test_fixtures::fixture_bytes("nif_convert_fixture"))
@@ -71,6 +83,32 @@ fn derived_decode_reads_a_vm_constructed_map() {
 
     let point = Point::decode(TermRef::new(&map)).expect("derive decodes the VM map");
     assert_eq!(point, Point { x: 3, y: 4 });
+}
+
+/// Field addition is non-breaking: `PointV2` adds an optional `label`, yet it
+/// decodes the OLD `make_point/2` map (no `label`) as `label: None` -- against a
+/// real VM-tabled map, not a Rust-built one.
+#[test]
+fn added_option_field_tolerates_the_older_vm_map() {
+    let vm = loaded_vm();
+
+    let map = vm
+        .call(
+            "nif_convert_fixture",
+            "make_point",
+            &[3i64.to_term(), 4i64.to_term()],
+        )
+        .expect("make_point/2");
+
+    let point = PointV2::decode(TermRef::new(&map)).expect("derive tolerates the absent field");
+    assert_eq!(
+        point,
+        PointV2 {
+            x: 3,
+            y: 4,
+            label: None,
+        }
+    );
 }
 
 /// Encode a Rust struct with the derived `Encode` and hand it to Erlang,
