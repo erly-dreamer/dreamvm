@@ -83,8 +83,11 @@ triggers fire.
 **v0.8:**
 
 1. **Processes** -- four homes for native code (BIF, in-scheduler
-   specialist, erly-hosted service, fiber), every one a real pid
-   (`01-tiers.md`, `05-lifecycle.md`).
+   specialist, erly-hosted service, fiber), every one a real pid --
+   and, opt-in, MOBILE: hibernation + state handoff let a long-running
+   Rust server move across nodes during a rolling deploy, the way OTP
+   moves things -- state, never stacks (`01-tiers.md`,
+   `05-lifecycle.md`).
 2. **Typed messaging** -- one protocol definition serving Elixir
    callers, Rust callers, and tests alike (`02`, `04`).
 3. **Blocking-looking Rust** -- the fiber tier: suspend verbs, `!Send`
@@ -132,10 +135,12 @@ triggers fire.
 - **No sandbox claims for the native tiers.** Full-trust, review-what-
   you-compile. No capability-profile manifest field until something
   enforces it.
-- **Native processes are node-local.** A native process cannot migrate
-  across nodes (its code is in the binary); cross-node behavior routes
-  through messages and portable BEAM code. Stated now so it is a scope
-  boundary, not a field discovery.
+- **Native processes are node-local; only STATE moves.** A native
+  process's stack and code never migrate (the code is in the binary);
+  cross-node behavior routes through messages -- and, for opted-in
+  processes, through the hibernation/handoff contract
+  (`05-lifecycle.md`), which moves a state term the OTP-takeover way.
+  Stated now so it is a scope boundary, not a field discovery.
 - **No transparent preemption of native code.** Preemption requires
   safepoints arbitrary Rust does not have; OTP's own answer (cooperative
   yield + dirty schedulers) is the model. The scheduler-guarantee ladder

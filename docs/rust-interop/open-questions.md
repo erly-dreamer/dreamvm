@@ -71,9 +71,22 @@ design docs' "non-goals" instead.
   the erly supervisor core with no new seam capability. Trigger: a real
   consumer (until then, supervision of mixed trees roots on the BEAM
   side).
-- **`#[migrate]` typed state migration.** Belongs to an in-place-swap
-  tier (dev dlopen / WASM guests), where old state survives a code
-  change. Trigger: that tier's ADR.
+- **`#[migrate]`-style state upcasting.** Its real consumer turned out
+  to be HANDOFF, not in-place reload: a cross-node handoff during a
+  rolling deploy carries a state term across crate versions
+  (`05-lifecycle.md`). The map-shaped tolerance convention is the v1
+  answer; the typed upcast hook is designed WITH increment F1's
+  cross-node rung. Trigger: the first handoff consumer whose state
+  change field-tolerance cannot absorb.
+- **Handoff forwarding tail.** v1 loses in-flight messages to the old
+  pid exactly as OTP takeover does (BEAM-faithful). A bounded
+  forwarding window is buildable if field evidence shows real apps
+  bitten beyond what drain-before-yield covers. Trigger: that
+  evidence.
+- **Hibernate-for-RAM parity surface.** Whether the native
+  `Hibernate` rung 2 should also be reachable via the BEAM-visible
+  `erlang:hibernate`-adjacent tooling (so operators see one concept).
+  Trigger: the first large idle native fleet.
 
 ## Horizon interlocks (owned elsewhere, tracked here)
 

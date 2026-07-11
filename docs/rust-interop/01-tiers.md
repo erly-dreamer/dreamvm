@@ -96,7 +96,12 @@ consequences: fiber code must not stash VM/scheduler context in ambient
 thread-locals (there is no reason to -- state lives in locals and
 `Env`), and a pathological fleet of CPU-bound fibers cannot be
 load-balanced after spawn -- placement happens at spawn time only. Both
-are documented sharp edges of the tier, not surprises.
+are documented sharp edges of the tier, not surprises. The opt-in
+escape is the mobility contract (`05-lifecycle.md`): a fiber that
+implements `Hibernate` can be asked to yield its state at a quiescent
+point and be respawned on another scheduler (state moves by value; the
+stack is dropped, never moved) -- pinning stays absolute for the stack,
+while opted-in processes regain rebalanceability the BEAM way.
 
 **Stacks.** Reserve generously, commit lazily. Spike data: 1000 idle
 fibers with reserved stacks commit ~4 KB RSS each -- idle cost tracks

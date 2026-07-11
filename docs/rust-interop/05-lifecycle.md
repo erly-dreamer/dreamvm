@@ -113,6 +113,91 @@ access is in the v0.8 scope -- `10-increments.md`.) A `#[migrate]`-style
 typed state migration belongs to a future in-place-swap tier (dev
 reload / WASM), where old state actually survives a code change.
 
+## Hibernation and handoff (opt-in mobility)
+
+The pinning and node-locality rules say a native process's STACK never
+moves -- across threads (unsound: TLS, `!Send` locals) or across nodes
+(impossible: the code is in the binary). BEAM's own answer to both was
+never to move stacks either: `erlang:hibernate/3` DISCARDS the stack
+and keeps a continuation + state, and cross-node mobility in OTP has
+always been state handoff (distributed-application takeover, the
+gen_server successor idiom), not process migration. The opt-in mobility
+contract rides exactly those precedents: **the state moves, never the
+stack.**
+
+```rust
+pub trait Hibernate: Sized {
+    type State: Encode + Decode;              // map-shaped by convention
+    fn hibernate(self) -> Self::State;        // at a quiescent point
+    fn resume(state: Self::State) -> Result<Self, ResumeError>;
+}
+```
+
+- **Service tier (Home 1): nearly free.** A gen_server callback module
+  holds no stack between callbacks BY CONSTRUCTION -- its callback
+  state IS the hibernatable state. Hibernate = encode + drop;
+  resume = init-with-state. This is the tier where mobility lands
+  first and cheapest.
+- **Fiber tier: opt-in shape.** A mobile fiber factors its loop as
+  state-in/state-out; a handoff request (observed at `recv`, like any
+  control message) is answered by RETURNING `Exit::Handoff(state)`
+  from the closure instead of continuing. The runtime then owns the
+  move; the stack is simply dropped (cancellation-unwinds-destructors
+  is spike-verified). Fibers that do not opt in stay pinned for life,
+  exactly as `01-tiers.md` documents. Reaching quiescence is the
+  author's obligation -- the same obligation `erlang:hibernate` has
+  always placed on BEAM code.
+
+What the runtime does with a yielded state, by distance:
+
+1. **Same-VM rebalance (cross-scheduler).** No encoding at all:
+   `State: Send` moves by value; respawn the closure on the target
+   scheduler with the state. This is the opt-in escape from the
+   pinned-hot-fiber load-imbalance edge -- cheap enough for actual
+   rebalancing.
+2. **RAM reclaim (the classic hibernate).** Encode-or-hold the state,
+   drop the stack, park as a stub; resume on next message. The
+   BEAM-parity use (`erlang:hibernate`'s original purpose), relevant
+   for large idle fiber fleets.
+3. **Cross-node handoff (the rolling-deploy story).** The takeover
+   choreography, BEAM-faithful at every step: spawn the successor on
+   the target node in resuming mode; origin reaches quiescence and
+   yields its state term (canonical ETF across dist -- the encodings
+   were already wire-canonical); successor `resume(state)`; the
+   registered/global/pg identity re-registers to the successor; origin
+   exits `{shutdown, {handoff, Node}}` -- links and monitors fire with
+   a truthful reason, and in-flight messages to the OLD pid are lost
+   exactly as BEAM loses sends to any dead pid (name-addressed callers
+   re-resolve; pid-holding callers observe DOWN and retry, the same
+   contract every OTP takeover has). No forwarding tail at v1: OTP's
+   own takeover does not forward either, and the drain-before-yield
+   idiom covers the rest.
+
+**Version skew (the rolling-deploy wrinkle).** During a roll, origin
+runs crate v1.2 and target v1.3, so the state term crosses versions.
+The map-shaped state convention is the first line (field addition
+tolerant by construction); an optional `#[migrate(from = ..)]`-style
+upcast hook on `resume` is the second (this is where the deferred
+typed-state-migration idea finds its real consumer -- handoff, not
+in-place reload). The gate is honest: `build_info`/`verified_against`
+schema-checks the target before handing off, and a refused handoff
+FALLS BACK to the supervisor restart path (init-from-durable-state) --
+so opting in is strictly additive, never a new failure mode.
+
+**Perf honesty.** A handoff costs encode + transfer + respawn -- a
+large message send plus a spawn. That is seconds-irrelevant for its
+use cases (rolling deploys, drain-before-maintenance, RAM reclaim) and
+wrong for hot-path load balancing across nodes; the same-VM rung is
+the only one cheap enough to call rebalancing. Slower than moving
+native memory would be -- and the BEAM way: the OTP building blocks,
+supercharged, rather than a bespoke unsound migration.
+
+Design status: the contract shapes the state-trait surface now (it is
+why `Hibernate::State` reuses the codec and why the `Inspect` and
+`Hibernate` renderings must not diverge); the build lands as the
+post-acceptance stretch increment (`10-increments.md` F1), service
+tier first.
+
 ## The two-home rule, restated
 
 Service-shaped Rust runs erly-hosted (default); latency-coupled

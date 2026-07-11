@@ -124,6 +124,19 @@ sequences them.
   Staged: seams on one node first, then 3-node + survival beats. The
   port guide is validated by porting the demo's own crate. [M-L]
 
+## Phase F -- stretch (post-acceptance; v0.8/v0.9 boundary)
+
+- **F1 Hibernation + handoff (opt-in mobility).** The `Hibernate`
+  trait + the three rungs (`05-lifecycle.md`): same-VM rebalance,
+  RAM-reclaim hibernate, cross-node handoff with the
+  schema-check-then-fall-back-to-restart gate. Service tier first
+  (its callback state is already the hibernatable state), fiber
+  opt-in second. Non-gating for the acceptance test; the Tokenboard
+  handoff beat ("move the pool manager to the new node during the
+  roll, live") is the stretch demo if it lands in time. The
+  `#[migrate]`-style upcast hook designs WITH the cross-node rung.
+  [M]
+
 ## ADRs to cut
 
 1. **v0.8 interop architecture** -- the tier model + two-home rule +

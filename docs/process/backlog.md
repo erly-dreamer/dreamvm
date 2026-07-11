@@ -198,6 +198,10 @@ list, in order:
    `dream.build.toml` + `dreamvm build` (CP); E2 Tier-0 registry
    formalization; E3 observability surfaces; E4 `mix dream.build`
    sugar; E5 Tokenboard + the port guide + the acceptance run (CP).
+6. **Phase F -- stretch (v0.8/v0.9 boundary):** F1 hibernation +
+   handoff (opt-in mobility: same-VM rebalance, RAM-reclaim
+   hibernate, cross-node state handoff for rolling deploys --
+   `docs/rust-interop/05-lifecycle.md`; non-gating).
 
 Five ADRs cut WITH their increments (architecture, selective receive,
 exit-interrupt narrowing, assembly+trust, fiber tier) -- listed in
