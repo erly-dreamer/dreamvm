@@ -51,11 +51,12 @@ ADR 0007. See `docs/design/02-roadmap.md` for the milestone arc.
 
 ## Now
 
-**The v0.8 Rust<->BEAM interop design is COMPLETE and authoritative at
-`docs/rust-interop/` (13 docs, 2026-07-11). Execution starts at
-`docs/rust-interop/10-increments.md` Phase A (substrate closes: P2
-exit-to-peers A1 + dirty-cancel narrowing A2 first -- both small,
-both verified-designs).**
+**The v0.8 Rust<->BEAM interop design program is CLOSED and ratified:
+`docs/rust-interop/` (17 docs) + ADR 0029. Execution starts at
+`docs/rust-interop/10-increments.md` Phase A (A0 namespace rename, A1
+P2 exit-to-peers, A2 dirty-cancel narrowing first -- all small, all
+verified-designs). The compile-skeleton spike's signature deltas (if
+any) fold into B1/B3 before those increments start.**
 
 THE DESIGN PASS (2026-07-11, same day as the cut): full re-derivation
 -- ground-truth verification against the shipped tree, adversarial

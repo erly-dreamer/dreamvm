@@ -171,17 +171,20 @@ one-sentence acceptance test in `docs/rust-interop/09-acceptance.md`.
 
 ## 1. The interop buildout (the milestone spine)
 
-**The design is COMPLETE and authoritative at `docs/rust-interop/`
-(13 docs, 2026-07-11):** vision + design law (`00`), the four process
-homes + the two-home rule (`01`), the codec + borrow law (`02`/`03`),
-messaging + `recv_refs` selective receive (`04`), lifecycle + the P2
-close (`05`), the import ladder (`06`), assembly + `dreamvm build`
-(`07`), observability (`08`), the Tokenboard acceptance test (`09`),
-open questions with triggers (`open-questions.md`). Execution order,
-sizes, and dependencies live in **`10-increments.md`** -- the linear
-list, in order:
+**The design is COMPLETE, ratified (ADR 0029), and authoritative at
+`docs/rust-interop/` (17 docs, 2026-07-11):** vision + design law
+(`00`), the four process homes + the two-home rule (`01`), the codec +
+borrow law (`02`/`03`), messaging + `recv_refs` selective receive +
+kernel events (`04`), lifecycle + mobility + the P2 close (`05`), the
+import ladder (`06`), assembly + `dreamvm build` (`07`), observability
+(`08`), the Tokenboard acceptance test (`09`), the comparative
+onboarding docs (`11`/`12`), the lint ladder (`13`), embedded mode
+(`14`), open questions with triggers (`open-questions.md`). Execution
+order, sizes, and dependencies live in **`10-increments.md`** -- the
+linear list, in order:
 
-1. **Phase A -- substrate closes:** A1 P2 exit-to-peers (CP, small,
+1. **Phase A -- substrate closes:** A0 `dream:*` -> `dreamvm:*`
+   namespace rename; A1 P2 exit-to-peers (CP, small,
    design verified to file:line); A2 dirty-cancel narrowing
    (poll-once-before-drop + the OTP I/O-BIF-interrupt source check);
    A3 R1 alias widening; A4 R2 bounded ingress; A5 AwaitMailbox
