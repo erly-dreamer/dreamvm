@@ -6,8 +6,10 @@
 //! Regenerate the snapshots after an INTENTIONAL message change with
 //! `TRYBUILD=overwrite cargo test -p dreamvm-nif --test ui`.
 //!
-//! (The `#[beam_module]` / `#[import]` half of the spike's 9-case matrix lives
-//! with the imports macro in its own increment/crate, not here.)
+//! Both halves of the spike's 9-case matrix live here: the codec-derive cases
+//! (B1) and the 5 `#[beam_module]` / `#[import]` cases (C4 -- `import_async`,
+//! `import_receiver`, `import_unknown_option`, `import_inline_eval_conflict`,
+//! `beam_module_bad_string`).
 
 #[test]
 fn derive_error_quality() {

@@ -26,6 +26,10 @@ dreamvm-nif-derive = { path = "../dreamvm-nif-derive", optional = true }
 erly-symbols = { workspace = true }
 num-bigint = { workspace = true }
 num-traits = { workspace = true }
+# inventory (v0.8 C4): the `#[import]` macro submits each `BeamImportRegistration`
+# to a global set so boot/reload validation walks the whole registered import
+# surface with no init call -- the same collection mechanism `#[resource]` uses.
+inventory = { workspace = true }
 
 [dev-dependencies]
 # B2/B3 conversion regression net (NIF-2): decode/encode throughput PLUS a

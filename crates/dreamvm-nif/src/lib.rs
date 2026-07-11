@@ -93,6 +93,20 @@ pub use dreamvm_resources::{
 };
 pub use dreamvm_term::ResourceRef;
 
+// v0.8 C4: typed BEAM imports (calling Erlang/Elixir from Rust). The
+// `#[beam_module]` / `#[import]` macros generate over this surface.
+pub mod imports;
+pub use imports::{ImportError, ImportInfraError, NoError};
+// `#[beam_module]` consumes its whole `mod` body, so the inner `#[import]` /
+// `#[import(inline)]` is an inert helper it parses -- not a separate macro.
+#[cfg(feature = "derive")]
+pub use dreamvm_nif_derive::beam_module;
+
+/// Re-exported so `#[import]`-generated code needs only `dreamvm-nif` as a dep
+/// to submit its [`imports::BeamImportRegistration`] to the inventory set.
+#[doc(hidden)]
+pub use inventory;
+
 // ---------------------------------------------------------------------------
 // TermRef -- the borrowed view
 // ---------------------------------------------------------------------------

@@ -1,0 +1,161 @@
+//! `#[beam_module]` / `#[import]` end-to-end (v0.8 C4, `06-imports.md`).
+//!
+//! Proves the macro's generated surface against the runtime types WITHOUT a
+//! running VM: a `MockHost` stands in for the C3 `Node` / in-scheduler `Env`
+//! host (the real eval round-trip against a `.beam` module is the host-runtime
+//! test). What this pins:
+//!
+//! - the generated typed wrapper encodes args, invokes, and decodes the reply
+//!   into the declared Rust type (`arith::add(&host, 2, 3) -> Ok(5)`);
+//! - `#[import]` registrations reach the `inventory` set boot/reload validation
+//!   walks (both `add/2` and `double/1` are collected);
+//! - `validate_registered_imports` over the REAL inventory flags a missing
+//!   export and defers a not-yet-loaded module;
+//! - `revalidate_module` moves a target in and out of the dangling table;
+//! - the composite `ImportError`: an `undef` host surfaces `Eval(Undef)`.
+
+use dreamvm_nif::__private::Term;
+use dreamvm_nif::imports::{
+    BeamImportRegistration, ImportHost, ImportTargetStatus, dangling_imports, registered_imports,
+    revalidate_module, validate_registered_imports,
+};
+use dreamvm_nif::{ImportError, ImportInfraError, TermRef, beam_module, encode_to_term};
+
+// The imported surface: a bare `-> i64` (eval, Rung 0) and an inline import.
+// `add`'s signature has no `Result`, so its error type is the uninhabited
+// `NoError` -- only `ImportError::Eval` can occur.
+#[beam_module("arith")]
+mod arith {
+    #[import]
+    fn add(a: i64, b: i64) -> i64;
+
+    #[import(inline)]
+    fn double(x: i64) -> i64;
+}
+
+/// Stands in for a real call context: decodes the pre-encoded arg terms, runs
+/// the "MFA", and hands back the encoded outcome term.
+struct MockHost;
+
+impl ImportHost for MockHost {
+    fn invoke_import(
+        &self,
+        reg: &BeamImportRegistration,
+        args: &[Term],
+    ) -> Result<Term, ImportInfraError> {
+        match (reg.module, reg.function) {
+            ("arith", "add") => {
+                let a: i64 = TermRef::new(&args[0]).decode().unwrap();
+                let b: i64 = TermRef::new(&args[1]).decode().unwrap();
+                Ok(encode_to_term(&(a + b)))
+            }
+            ("arith", "double") => {
+                let x: i64 = TermRef::new(&args[0]).decode().unwrap();
+                Ok(encode_to_term(&(x * 2)))
+            }
+            _ => Err(ImportInfraError::Undef {
+                module: reg.module.to_string(),
+                function: reg.function.to_string(),
+                arity: reg.arity,
+            }),
+        }
+    }
+}
+
+/// A host that always reports the target as gone -- a stale reload dropped it.
+struct UndefHost;
+
+impl ImportHost for UndefHost {
+    fn invoke_import(
+        &self,
+        reg: &BeamImportRegistration,
+        _args: &[Term],
+    ) -> Result<Term, ImportInfraError> {
+        Err(ImportInfraError::Undef {
+            module: reg.module.to_string(),
+            function: reg.function.to_string(),
+            arity: reg.arity,
+        })
+    }
+}
+
+#[test]
+fn typed_import_round_trips_through_the_host() {
+    let host = MockHost;
+    // The generated wrapper encodes 2 and 3, invokes, and decodes the i64 reply.
+    assert_eq!(arith::add(&host, 2, 3).unwrap(), 5);
+    assert_eq!(arith::double(&host, 21).unwrap(), 42);
+}
+
+#[test]
+fn a_missing_target_surfaces_as_eval_undef() {
+    let host = UndefHost;
+    match arith::add(&host, 1, 1) {
+        Err(ImportError::Eval(ImportInfraError::Undef {
+            function, arity, ..
+        })) => {
+            assert_eq!(function, "add");
+            assert_eq!(arity, 2);
+        }
+        other => panic!("expected Eval(Undef), got {other:?}"),
+    }
+}
+
+#[test]
+fn imports_reach_the_inventory_set() {
+    let mut found: Vec<(&str, &str, u32, bool)> = registered_imports()
+        .filter(|r| r.module == "arith")
+        .map(|r| (r.module, r.function, r.arity, r.inline))
+        .collect();
+    found.sort();
+    assert_eq!(
+        found,
+        vec![("arith", "add", 2, false), ("arith", "double", 1, true)],
+        "both imports must be collected, with add=eval and double=inline"
+    );
+}
+
+#[test]
+fn boot_validation_walks_the_real_inventory() {
+    // Oracle: `arith:add/2` is exported, `arith:double/1` was dropped, and any
+    // other module (from a sibling test's imports, if linked) is not loaded.
+    let report = validate_registered_imports(|m, f, a| match (m, f, a) {
+        ("arith", "add", 2) => ImportTargetStatus::Ok,
+        ("arith", "double", 1) => ImportTargetStatus::MissingExport,
+        ("arith", _, _) => ImportTargetStatus::MissingExport,
+        _ => ImportTargetStatus::ModuleNotLoaded,
+    });
+    assert!(
+        report.should_fail_boot(),
+        "a loaded-but-missing arith:double/1 must fail boot"
+    );
+    assert!(
+        report.missing.iter().any(|r| r.function == "double"),
+        "double must be in the missing list"
+    );
+    // The dangling table now reflects the missing set.
+    assert!(dangling_imports().iter().any(|r| r.function == "double"));
+}
+
+#[test]
+fn reload_recheck_moves_a_target_in_and_out_of_dangling() {
+    // Start from a clean, all-exported baseline so the table is empty for arith.
+    validate_registered_imports(|_, _, _| ImportTargetStatus::Ok);
+    assert!(!dangling_imports().iter().any(|r| r.module == "arith"));
+
+    // A breaking reload of `arith` drops `double/1`: it lands in the table.
+    let now_dangling = revalidate_module("arith", |_, f, _| {
+        if f == "double" {
+            ImportTargetStatus::MissingExport
+        } else {
+            ImportTargetStatus::Ok
+        }
+    });
+    assert!(now_dangling.iter().any(|r| r.function == "double"));
+    assert!(dangling_imports().iter().any(|r| r.function == "double"));
+
+    // A fixing reload restores `double/1`: it leaves the table.
+    let now_dangling = revalidate_module("arith", |_, _, _| ImportTargetStatus::Ok);
+    assert!(now_dangling.is_empty());
+    assert!(!dangling_imports().iter().any(|r| r.function == "double"));
+}

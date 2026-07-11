@@ -1972,6 +1972,7 @@ dependencies = [
  "dreamvm-resources",
  "dreamvm-term",
  "erly-symbols",
+ "inventory",
  "num-bigint",
  "num-traits",
  "stats_alloc",

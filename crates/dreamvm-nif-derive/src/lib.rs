@@ -35,8 +35,8 @@ use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
 use syn::{
-    Data, DeriveInput, Fields, GenericParam, Ident, Lifetime, LifetimeParam, Type,
-    parse_macro_input, spanned::Spanned,
+    Data, DeriveInput, Fields, ForeignItemFn, GenericParam, Ident, Lifetime, LifetimeParam, LitStr,
+    ReturnType, Token, Type, Visibility, parse_macro_input, spanned::Spanned,
 };
 
 /// Parsed `#[term(...)]` options on a container, field, or variant. Not every
@@ -797,6 +797,269 @@ fn expand_resource(
                     <#ident as ::dreamvm_resources::NifResource>::live_count(),
                 ),
             }
+        }
+    })
+}
+
+// ===========================================================================
+// #[beam_module("Elixir.Mod")] + #[import] / #[import(inline)] (v0.8 C4)
+// ===========================================================================
+//
+// Turns a body-less Rust module of signatures into typed calls into a BEAM
+// MFA (`06-imports.md`). The frozen grammar (macro-spike, `02`/`06`):
+//
+// - Imports ALWAYS return `Result`: a bare `-> T` expands to
+//   `Result<T, ImportError<NoError>>` (`NoError` uninhabited). Uniform call
+//   sites beat saving one `?`; no bare-T form is offered.
+// - The generated module is `pub` and injects `use super::*;` so the signature
+//   types resolve where the author wrote them; `pub fn` wrappers by default.
+// - The body is extern-style items (body-less `fn` declarations), so it parses
+//   via `ForeignItemFn` (the foreign-item machinery), not as a normal module.
+// - `#[import(inline)]` and `eval` are mutually exclusive rungs.
+
+/// The attribute-macro input: `[pub] mod NAME { <ForeignItemFn>* }`.
+struct BeamModule {
+    vis: Visibility,
+    name: Ident,
+    fns: Vec<ForeignItemFn>,
+}
+
+impl syn::parse::Parse for BeamModule {
+    fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
+        let vis: Visibility = input.parse()?;
+        input.parse::<Token![mod]>()?;
+        let name: Ident = input.parse()?;
+        let content;
+        syn::braced!(content in input);
+        let mut fns = Vec::new();
+        while !content.is_empty() {
+            fns.push(content.parse::<ForeignItemFn>()?);
+        }
+        Ok(BeamModule { vis, name, fns })
+    }
+}
+
+fn validate_module_string(lit: &LitStr) -> syn::Result<()> {
+    if is_valid_module(&lit.value()) {
+        Ok(())
+    } else {
+        Err(syn::Error::new_spanned(
+            lit,
+            format!(
+                "invalid BEAM module name {:?}: expected an Elixir module \
+                 (`Elixir.Foo.Bar`) or a lowercase Erlang atom (`my_mod`)",
+                lit.value()
+            ),
+        ))
+    }
+}
+
+/// An Elixir module (`Elixir.Foo.Bar`, each segment upper-initial) or a
+/// lowercase Erlang atom (`my_mod`, `a@b`). The atoms are minted host-side, so a
+/// malformed name is caught at compile time, not at the first call.
+fn is_valid_module(s: &str) -> bool {
+    if s.is_empty() || s.contains(char::is_whitespace) {
+        return false;
+    }
+    if let Some(rest) = s.strip_prefix("Elixir.") {
+        if rest.is_empty() {
+            return false;
+        }
+        return rest.split('.').all(|seg| {
+            let mut cs = seg.chars();
+            matches!(cs.next(), Some(c) if c.is_ascii_uppercase())
+                && cs.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        });
+    }
+    let mut cs = s.chars();
+    matches!(cs.next(), Some(c) if c.is_ascii_lowercase())
+        && cs.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '@')
+}
+
+/// Parse `#[import]` / `#[import(inline)]`. Recognizes `inline` and `eval` (the
+/// two rungs) and rejects both-at-once and unknown options.
+fn parse_import_attr(attr: &syn::Attribute) -> syn::Result<bool> {
+    let mut inline = false;
+    let mut eval = false;
+    if matches!(attr.meta, syn::Meta::Path(_)) {
+        return Ok(false); // bare #[import] == eval (Rung 0)
+    }
+    attr.parse_nested_meta(|meta| {
+        if meta.path.is_ident("inline") {
+            inline = true;
+            Ok(())
+        } else if meta.path.is_ident("eval") {
+            eval = true;
+            Ok(())
+        } else {
+            Err(meta.error(
+                "unknown `#[import]` option; expected `inline` (Rung 1, \
+                 in-process apply) or nothing (Rung 0, eval-backed)",
+            ))
+        }
+    })?;
+    if inline && eval {
+        return Err(syn::Error::new_spanned(
+            attr,
+            "`inline` and `eval` are mutually exclusive import rungs: `inline` \
+             runs the callee on your stack (Rung 1), `eval` spawns a \
+             crash-isolated helper (Rung 0). Pick one.",
+        ));
+    }
+    Ok(inline)
+}
+
+fn check_import_signature(f: &ForeignItemFn) -> syn::Result<()> {
+    let sig = &f.sig;
+    if let Some(a) = &sig.asyncness {
+        return Err(syn::Error::new_spanned(
+            a,
+            "imported functions cannot be `async`: the eval/apply hop is \
+             driven by the runtime, not an async executor. Return a value; \
+             suspension is the runtime's job.",
+        ));
+    }
+    if let Some(rcv) = sig.receiver() {
+        return Err(syn::Error::new_spanned(
+            rcv,
+            "imported functions cannot take `self`: a BEAM import is a free \
+             MFA, not a method. Declare it as a free function.",
+        ));
+    }
+    if !sig.generics.params.is_empty() {
+        return Err(syn::Error::new_spanned(
+            &sig.generics,
+            "imported functions cannot be generic: the MFA arity must be known \
+             at registration time.",
+        ));
+    }
+    Ok(())
+}
+
+/// Split a return type into (`ok_type`, `err_type`). `Result<T, E>` -> `(T, E)`;
+/// a bare `T` -> `(T, ::dreamvm_nif::NoError)`; no return -> `((), NoError)`.
+fn split_import_return(ret: &ReturnType) -> (TokenStream2, TokenStream2) {
+    let no_err = quote!(::dreamvm_nif::NoError);
+    match ret {
+        ReturnType::Default => (quote!(()), no_err),
+        ReturnType::Type(_, ty) => {
+            if let Type::Path(tp) = ty.as_ref()
+                && let Some(seg) = tp.path.segments.last()
+                && seg.ident == "Result"
+                && let syn::PathArguments::AngleBracketed(args) = &seg.arguments
+            {
+                let types: Vec<&Type> = args
+                    .args
+                    .iter()
+                    .filter_map(|a| match a {
+                        syn::GenericArgument::Type(t) => Some(t),
+                        _ => None,
+                    })
+                    .collect();
+                if types.len() == 2 {
+                    let (ok, err) = (types[0], types[1]);
+                    return (quote!(#ok), quote!(#err));
+                }
+            }
+            (quote!(#ty), no_err)
+        }
+    }
+}
+
+/// `#[beam_module("Elixir.Mod")]` on a `mod` of `#[import]` signatures. See the
+/// section header for the frozen grammar.
+#[proc_macro_attribute]
+pub fn beam_module(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let lit = parse_macro_input!(attr as LitStr);
+    let module = parse_macro_input!(item as BeamModule);
+    expand_beam_module(lit, module)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+fn expand_beam_module(lit: LitStr, module: BeamModule) -> syn::Result<TokenStream2> {
+    validate_module_string(&lit)?;
+    let module_str = lit.value();
+    let mod_name = &module.name;
+    let mod_vis = &module.vis;
+
+    let mut items = Vec::new();
+    for f in &module.fns {
+        let import_attr = f
+            .attrs
+            .iter()
+            .find(|a| a.path().is_ident("import"))
+            .ok_or_else(|| {
+                syn::Error::new_spanned(
+                    &f.sig.ident,
+                    "every function inside `#[beam_module]` must carry `#[import]` \
+                     or `#[import(inline)]`",
+                )
+            })?;
+        let inline = parse_import_attr(import_attr)?;
+        check_import_signature(f)?;
+
+        let fn_name = &f.sig.ident;
+        let fn_str = fn_name.to_string();
+
+        let args: Vec<&syn::PatType> = f
+            .sig
+            .inputs
+            .iter()
+            .filter_map(|a| match a {
+                syn::FnArg::Typed(pt) => Some(pt),
+                syn::FnArg::Receiver(_) => None,
+            })
+            .collect();
+        let arity = args.len() as u32;
+        let arity_usize = args.len();
+
+        let arg_decls = args.iter().map(|pt| {
+            let pat = &pt.pat;
+            let ty = &pt.ty;
+            quote!( #pat: #ty )
+        });
+        let arg_encodes = args.iter().map(|pt| {
+            let pat = &pt.pat;
+            quote!( ::dreamvm_nif::__private::encode(&#pat) )
+        });
+
+        let (ok_ty, err_ty) = split_import_return(&f.sig.output);
+        let reg_name = format_ident!("{}_IMPORT", fn_str.to_uppercase());
+        let reg_init = quote! {
+            ::dreamvm_nif::imports::BeamImportRegistration {
+                module: #module_str,
+                function: #fn_str,
+                arity: #arity,
+                inline: #inline,
+            }
+        };
+
+        items.push(quote! {
+            #[allow(non_upper_case_globals)]
+            pub static #reg_name: ::dreamvm_nif::imports::BeamImportRegistration = #reg_init;
+
+            ::dreamvm_nif::inventory::submit! { #reg_init }
+
+            pub fn #fn_name<__H: ::dreamvm_nif::imports::ImportHost>(
+                host: &__H,
+                #(#arg_decls),*
+            ) -> ::core::result::Result<#ok_ty, ::dreamvm_nif::ImportError<#err_ty>> {
+                let __args: [::dreamvm_nif::__private::Term; #arity_usize] =
+                    [ #(#arg_encodes),* ];
+                ::dreamvm_nif::imports::invoke_and_decode(host, &#reg_name, &__args)
+            }
+        });
+    }
+
+    Ok(quote! {
+        #mod_vis mod #mod_name {
+            // Import the caller-scope types (Policy, RulesError, ..) the import
+            // signatures name.
+            #[allow(unused_imports)]
+            use super::*;
+
+            #(#items)*
         }
     })
 }
