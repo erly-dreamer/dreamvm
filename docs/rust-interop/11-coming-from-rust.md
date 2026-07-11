@@ -85,6 +85,28 @@ world as full citizens.
   and global names are LIVE: you can subscribe and get membership
   changes as messages instead of polling.
 
+## When to reach for Elixir anyway (even at perf parity)
+
+Four things stay on the BEAM-language side of the ledger no matter how
+fast the boundary gets, because they are LANGUAGE properties:
+
+1. **In-place hot reload** -- Erlang modules change while running,
+   against live state, cluster-wide. Your Rust rolls; their code
+   morphs. Put weekly-churn business logic there.
+2. **Uniform preemptability** -- Erlang has no loops, only calls, so
+   every path yields automatically; a bad handler CANNOT starve its
+   neighbors. Your fairness is structural + cooperative (real, and
+   auditable -- but a discipline). For code paths you cannot fully
+   review, their guarantee beats your discipline.
+3. **Live-ops interactivity** -- a production shell that evaluates
+   brand-new code against live state. You can inspect and trace a
+   Rust process; you cannot conjure new behavior into it.
+4. **Crash totality** -- NIF-free Erlang cannot corrupt anything or
+   kill the VM. Safe Rust is close; "close" is the difference.
+
+The corollary: at parity the hop cost is out of the equation entirely
+(`15-performance.md`), so this list IS the language decision.
+
 ## What you gain that Rust cannot give you
 
 Supervision trees; hibernation and state handoff (a process that MOVES

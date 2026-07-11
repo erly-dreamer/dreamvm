@@ -56,6 +56,11 @@ objects, no runtime translation layer.
 
 ## Relationship to the rest of the tree
 
+- `docs/why-dream.md` is the decision-maker-facing statement of the
+  whole argument (the two-layer problem, the measured decision rules,
+  the honest when-NOT cases) -- the doc to hand a CTO; this directory
+  is its engineering substantiation.
+
 - `docs/design/native-boundary-substrate.md` owns the AS-SHIPPED
   substrate description and the substrate delta map (R1-R6, the
   AwaitMailbox implementation spec, the P1-P7 panic-contract status).

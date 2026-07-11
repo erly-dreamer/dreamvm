@@ -2,6 +2,16 @@
 
 ## The premise
 
+Every serious backend is secretly two systems: a COORDINATION layer
+(connections, sessions, supervision, distribution -- where Erlang-class
+runtimes are the proven answer) and a COMPUTATION layer (parsing,
+crypto, media, storage engines -- where systems languages win by
+orders of magnitude). The industry glues them -- sidecars, gRPC seams,
+C NIFs -- and the glue is where the outages, the serialization tax,
+and the org friction concentrate. (The decision-maker-facing statement
+of this argument, with the honest when-NOT cases, is
+`docs/why-dream.md`.)
+
 Every runtime that hosts native code makes the same trade: the host gets
 speed, the native code loses the host's virtues. C NIFs on BEAM lose
 isolation (a segfault kills the node), fairness (a long NIF stalls a

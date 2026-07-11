@@ -171,6 +171,19 @@ legal; zero magic; bring-your-own-everything. The home for FFI-heavy
 code and blocking C libraries. The `Node` handle's `*_blocking` twins
 exist for exactly this tier.
 
+**The data-plane pattern (Homes 3/4 below the fabric).** For
+streaming/switch-shaped systems, the per-packet path should cross NO
+process hop at all -- a hop costs 2+ orders of magnitude even in raw
+tokio (`15-performance.md`). The blessed architecture: the CONTROL
+plane lives on the process fabric (Home 1 services or BEAM code --
+session setup, routing tables, orchestration), and the DATA plane runs
+as thread/async-tier pids whose packet loop never sends a message --
+sharing state with the control plane through ETS / persistent_term /
+atomics, and remaining supervised, introspectable, memory-budgeted
+citizens the whole time. This is the classic control/data split (how
+telecom switches were always built), with both halves finally in one
+node and one supervision tree.
+
 **Correctness bound:** the thread tier runs on a bounded pool with a
 hard ceiling and backpressure at spawn -- never thread-per-call. The
 cgo lesson is taken as design input: unbounded blocking-thread growth

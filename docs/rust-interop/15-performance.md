@@ -112,6 +112,46 @@ says fabric overhead falls below 10% of an RTT once the body exceeds
    isolation -- not speed. That is a legitimate reason; it is just
    not a latency reason.
 
+## The porting question (workload-shaped guidance)
+
+"Should we rewrite our Erlang system in Rust on DREAM?" -- the numbers
+answer by workload shape:
+
+- **Fabric-dominated systems** (messaging/presence/IoT: millions of
+  connections, microseconds of work per message) are the WORST rewrite
+  candidates. Their handlers sit far below the crossover, so Rust
+  bodies collect ~nothing -- while the rewrite surrenders in-place hot
+  reload and automatic preemptive fairness exactly where they matter
+  most. Port the classic hotspot shapes instead (codecs, crypto,
+  compression -- now safe, supervised, first-class), and MEASURE the
+  one sleeper win before dismissing a state port: memory density
+  (native session structs vs process heaps can be a multi-x RAM win,
+  and connection-bound fleets are RAM-budgeted, not CPU-budgeted).
+- **Data-plane systems** (streaming, media, switch-like): the per-unit
+  path should not cross ANY process hop -- M5 says even raw tokio pays
+  2.4 OOM per hop -- so the answer is not "Rust processes" but the
+  classic control/data split, finally in one runtime: control plane on
+  the process fabric (either language), data plane BELOW it as Rust
+  thread/async-tier pids whose packet path never hops (`01-tiers.md`),
+  sharing state through ETS/atomics. One node, one supervision tree,
+  one deploy -- instead of a BEAM node + a Rust service + a gRPC seam.
+- **The preemption trade, named honestly:** Erlang code is uniformly
+  preemptible BY CONSTRUCTION (no loops, only calls -- neighbors
+  cannot be starved, that bug class is unrepresentable); native-code
+  fairness is structural + cooperative (the ladder, `offload`,
+  checkpoints, the watchdog, DVM-L001/L003). The concern has the same
+  shape and the same canonical answer as NIFs-plus-dirty-schedulers on
+  OTP itself -- heavy bodies go to the blocking pool -- with the
+  improvement that `env.offload` is one verb and supervised. And Rust
+  returns a tail-latency gift BEAM cannot: NO GC inside the handler --
+  deterministic memory in the hot path is a p99.9 property per-process
+  GC still cannot offer.
+- **At parity** (the perf program's target), the crossover slides
+  toward zero and the language choice becomes purely about reload,
+  ops-interactivity, preemption-safety, and ecosystem -- the
+  `docs/why-dream.md` calculus, with hop cost fully out of the
+  picture.
+
 ## Measurement honesty (what these numbers are NOT)
 
 - **M2 is composed, not end-to-end measured**: caller-side of the

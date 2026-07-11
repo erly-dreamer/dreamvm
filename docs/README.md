@@ -9,6 +9,7 @@ index for the `docs/` tree.
 
 | Doc | What it covers |
 | --- | -------------- |
+| `docs/why-dream.md` | The decision-maker's doc: the two-runtime problem, the measured decision rules (language boundary sub-1-OOM; process fabric 2.5-3.3 OOM intrinsic; the ~tens-of-microseconds crossover), workload-shaped guidance, and the honest when-NOT cases. Start here if you are deciding, not installing. |
 | `docs/install.md` | How to install DREAM: `cargo install dreamvm-cli`, `mise install dream@0.6` (pending plugin), and the compat-binary tree install. Verification steps, common gotchas (cookie, OTP code path, headless-only mode). |
 | `docs/known-limitations.md` | Single-page summary of what is not yet supported. Read this before evaluating DREAM for a production use case. Organized by category: language features, OTP modules, distribution, observability, packaging, scheduler. |
 | `docs/beam-compat-matrix.md` | Granular per-module / per-function coverage table for the OTP stdlib and the Phoenix / Elixir stack. Status key: faithful / partial / stubbed / auto-loaded / unimplemented. |
