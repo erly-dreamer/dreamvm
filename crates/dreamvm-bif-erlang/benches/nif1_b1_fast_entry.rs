@@ -1,16 +1,23 @@
-// NIF-1 bench B1 -- fast-entry dispatch regression SKELETON.
+// NIF-1 boundary-perf bench -- the interop perf regression net's PG-FAST and
+// PG-FULL gate rows (docs/perf/experiments/interop-gates.md).
 //
 // The NIF-1 boundary work reshapes the pure-BIF wrapper into a two-entry
 // protocol (a fast bare-`Term` entry preserving today's codegen exactly + a
 // full `NativeOutcome` entry carrying trap/await/apply). The zero-added-cost
-// REQUIREMENT is that the fast entry's codegen does not regress. B1 is the
-// gate: run this bench A/B (old wrapper vs new fast entry), interleaved, on a
-// QUIET box; any measurable regression on any workload blocks the merge.
+// REQUIREMENT is that the fast entry's codegen does not regress. B1/PG-FAST is
+// the gate: run this bench A/B (old wrapper vs new fast entry), interleaved, on
+// a QUIET box; any measurable regression on any workload blocks the merge.
 //
-// This file lands the workloads only. It records NO verdict here: the box was
-// saturated with parallel builds when the prototype landed, so the real NIF-1
-// lane runs it on a quiet box and reads the numbers. The three workloads span
-// the argument shapes the fast entry must handle without regression:
+// `bench_full_entry` is the B4/PG-FULL row the design (nif-abi.md, "bench B1 +
+// B4 landing in the same commit family") always owed alongside B1 but never
+// landed: one FULL round trip per iteration -- the per-call `BifTable::lookup`
+// (MFA -> `BifRef`) PLUS the `dispatch` PG-FAST already measures. PG-FAST is the
+// entry-only cost with a pre-resolved ref; PG-FULL adds the lookup, so the pair
+// is apples-to-apples on the SAME BIF (`erlang:+/2`) and the gap between them is
+// the lookup's share of a cold call site.
+//
+// The three fast-entry workloads span the argument shapes the fast entry must
+// handle without regression:
 //
 //   plus       -- erlang:+/2. Constant-cost, two-fixnum args. The cheapest
 //                 possible body; the timed region is dominated by the ENTRY
@@ -108,5 +115,35 @@ fn bench_length(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_plus, bench_byte_size, bench_length);
+// PG-FULL: one full BIF dispatch round trip per iteration -- the per-call
+// `lookup` (MFA -> `BifRef`) plus the `dispatch` PG-FAST times with a
+// pre-resolved ref. Same BIF as `bench_plus` so PG-FULL minus PG-FAST is the
+// lookup's share of a cold call site (the interpreter caches the ref, so the
+// steady state is PG-FAST; PG-FULL bounds the first, uncached call).
+fn bench_full_entry(c: &mut Criterion) {
+    let bif_table = BifTable::new();
+    let args = [Term::from(42_i64), Term::from(1_i64)];
+
+    let mut group = c.benchmark_group("nif1_b1_fast_entry");
+    group.throughput(Throughput::Elements(ITERS));
+    group.bench_function("full_entry_lookup_dispatch_x1000", |b| {
+        b.iter(|| {
+            for _ in 0..ITERS {
+                let plus_ref = bif_table
+                    .lookup(black_box("erlang"), black_box("+"), black_box(2))
+                    .expect("erlang:+/2 must be registered");
+                let _ = bif_table.dispatch(plus_ref, black_box(&args));
+            }
+        });
+    });
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_plus,
+    bench_byte_size,
+    bench_length,
+    bench_full_entry
+);
 criterion_main!(benches);
