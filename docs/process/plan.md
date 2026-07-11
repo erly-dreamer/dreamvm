@@ -51,34 +51,37 @@ ADR 0007. See `docs/design/02-roadmap.md` for the milestone arc.
 
 ## Now
 
-**v0.7.0 SHIPPED (tag `v0.7.0`, 2026-07-11). Next: v0.8 (Rust<->BEAM
-interop + test-suite work). The parity-or-better perf completion
-continues v0.8-parallel / v0.9 per the ADR 0023 amendment.**
+**The v0.8 Rust<->BEAM interop design is COMPLETE and authoritative at
+`docs/rust-interop/` (13 docs, 2026-07-11). Execution starts at
+`docs/rust-interop/10-increments.md` Phase A (substrate closes: P2
+exit-to-peers A1 + dirty-cancel narrowing A2 first -- both small,
+both verified-designs).**
 
-THE CUT (`docs/perf/runs/v0.7-cut-2026-07-11.md`): the SHIP LIST
-delivered -- jemalloc default (ADR 0028 increment 1), ssl LISTEN-socket
-getopts parity (#68), relup restart fail-loud (#79), the `-epmd_module`
-advertised-creation seam (#80, erly `set_creation` + dream wire-up);
-#76 overflow intrinsics were already on main. Validation all green on
-the cut binary: workspace nextest 9743/0, doctests, `just acceptance`
-23 binaries / 0 failed, `bif-gap-sweep` at ZERO functional gaps (only
-out-of-domain `wxe_util:queue_cmd/16`). Re-baseline: compute board
-unchanged (fib 0.99, mutual 1.03, tailchain 0.60 ins), ring/gen_server
-slightly improved, etf/timer banked the jemalloc win. Six-of-nine wall
-rows faster than C BEAM; the ADR-0023-amended ship gate met.
+THE DESIGN PASS (2026-07-11, same day as the cut): full re-derivation
+-- ground-truth verification against the shipped tree, adversarial
+review of every major commitment (5 review lanes), an empirical
+corosensei spike that RETIRED the fiber tier's existence risk
+(cancellation-unwinds-destructors, panic-across-switch, ~ns round
+trips, lazy stacks -- spike kept at `~/dream-fiber-spike-disk`), and an
+external prior-art sweep (Rustler/Lunatic/PyO3/wasmtime/ractor/cgo).
+Key adjudications: typestate Env ADOPTED with the borrow law (borrow
+lifetime == backing lifetime; suspend == unique Env borrow -- closes
+the borrow-across-suspend UAF at compile time); NativeOutcome
+reclassified interpreter-internal; ref-only `recv_refs` selective
+receive (verified not-a-one-way-door); eval default with an honest
+cost ladder; fiber tier ships v0.8-EXPERIMENTAL sequenced after
+async/thread; erly-core wiring VERIFIED as wiring (cores exist +
+conformance passes); dirty-cancel deviation NARROWED
+(poll-once-before-drop); assembly manifest SPLIT from runtime
+dream.toml. Acceptance = the one-sentence Tokenboard test
+(`09-acceptance.md`). ADRs cut with their increments (5 listed in
+`10-increments.md`). dreamvm-docs got its post-v0.7 drift pass
+(commit in that repo, not pushed).
 
-NEXT (v0.8): the Rust<->BEAM interop program rests on the
-native-boundary substrate design (`docs/design/native-boundary-substrate.md`)
-+ the scout findings in memory (project_v08_interop_scout_findings).
-Daniel holds the interop detail; the fable window is reserved for it.
-The delegable v0.8-parallel PERF queue (designs precise, does NOT need
-fable): #75 Gate-2 A0 measurement gate, #69 unboxed match-context
-lattice / bs-inline, #77 Box-Process then increment B, #66 socket
-single-build. The design shelf (backlog "The hard-problem design
-shelf") carries the fully-worked designs; ADR 0023 amended (parity-or-
-better completion lands v0.8-parallel / v0.9). All four residual tasks
-audited 2026-07-11 as genuinely UNTOUCHED on main (only their design
-docs landed) -- not stale.
+v0.7.0 cut record: `docs/perf/runs/v0.7-cut-2026-07-11.md`. The
+delegable v0.8-parallel PERF queue (does NOT need fable): #75 Gate-2
+A0, #69 bs-inline, #77 Box-Process, #66 socket single-build -- all
+audited UNTOUCHED 2026-07-11; designs on the backlog's design shelf.
 
 OPERATIONAL RULES (hard-won today): target dirs NEVER on tmpfs (hard
 guards in both repos); prune idle slot targets before dispatching

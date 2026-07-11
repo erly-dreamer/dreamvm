@@ -1,0 +1,130 @@
+# 02 -- Terms and the codec: one derive surface, honest costs
+
+The conversion layer is ONE canonical, derive-driven codec. Protocol
+types are plain Rust structs and enums; derives compile them to
+canonical BEAM shapes; the same definition serves every tier, every
+caller, and the test facade. The ecosystem lesson driving this (from
+the most-cited pain in the incumbent Elixir<->Rust bridge): never force
+shadow/adapter types, and make every copy visible in a signature.
+
+## The view and ownership model
+
+```
+TermRef<'a>     -- THE borrowed view. Read-only, Copy, word-sized.
+                   'a == the lifetime of its BACKING:
+                     - a call slot / current heap  => borrows &'a Env
+                     - a received message          => borrows &'a Delivery
+                     - a detached term             => borrows &'a OwnedTerm
+OwnedTerm       -- owning, heap-independent (detached off-heap), Send.
+                   The only term shape that may cross threads or live
+                   across a suspend.
+```
+
+**The law: borrow lifetime == backing lifetime.** There is no public
+bare `Term` word in the interop API. A borrowed view is always
+`TermRef<'a>` (or a decoded borrow like `&'a [u8]` carrying the same
+lifetime), and its `'a` names the thing that keeps the bytes alive.
+This single rule is what makes the fiber tier sound (see
+`03-env-and-suspend.md`): slot-backed borrows are lifetime-invalidated
+by any suspend, while message-backed borrows survive suspends because
+their backing is detached storage no collection moves.
+
+(The VM-internal `Term(u64)` word continues to exist below the
+boundary; it is `Send` by auto-derivation and owning by convention --
+which is exactly why it is not exposed. The public surface exposes
+views and detached owners only.)
+
+## The decode/encode traits
+
+```rust
+pub trait Decode: Sized {                    // owned output -- tier-portable
+    fn decode(t: TermRef<'_>) -> Result<Self, ConvError>;
+}
+pub trait DecodeRef<'a>: Sized {             // borrowed output -- zero-copy
+    fn decode_ref(t: TermRef<'a>) -> Result<Self, ConvError>;
+}
+pub trait Encode {                           // ambient-arena construction
+    fn encode(&self) -> Term_;               // (boundary-internal result)
+}
+```
+
+- `Decode` produces owned values (`String`, `Vec<T>`, structs) and is
+  the portable bound: a message handler generic over `Decode` runs
+  unchanged on fiber, async, and thread tiers.
+- `DecodeRef<'a>` is the zero-copy fast path (`&'a str`, `&'a [u8]`)
+  and is honestly tier-bound: you can only borrow where a backing
+  exists. An async-tier handler that wants `&str` instead decodes
+  `String` -- the non-portability is a truthful ownership statement,
+  not trait-geometry accident. (GAT-unified designs were evaluated and
+  rejected: an output type that changes per tier just moves the
+  portability problem into every handler body.)
+- Derives emit `Decode` + `Encode` always, and `DecodeRef` when every
+  field supports borrowing. One `#[derive(...)]` on one protocol type;
+  no parallel type for the boundary.
+
+Encode-side honesty (a found defect to fix, not inherit): the current
+typed layer's `&[u8]` encode secretly copies. The codec makes the copy
+visible -- encoding borrowed bytes takes an explicit `.to_vec()` /
+`Bytes` handoff, or uses a binary-builder that owns its buffer. "Cost
+legible in the signature" applies to both directions.
+
+## Canonical shapes (frozen conventions)
+
+- **struct -> map** (default). Elixir structs are maps; map-shaped
+  protocols tolerate field addition. `#[term(tuple, tag = "point")]`
+  opts into record-style tagged tuples where the wire shape is fixed.
+- **enum -> tagged tuple / bare atom** (unit variants). This is what
+  idiomatic Erlang protocol messages already look like.
+- `#[term(untagged)]` -- a decode-ONLY union over structurally distinct
+  alternatives (protocol multiplexing). Decode-only because untagged
+  encoding is ambiguous by construction; see `04-messaging.md` for the
+  required open-world arm.
+- Encodings are canonical ETF-compatible shapes, so cross-node transit
+  is free and byte-faithful.
+
+## Identity and safety rules
+
+- **Atoms are never minted from decoded input.** Atom -> enum decode is
+  lookup-only (`existing_atom` semantics; unknown atom = decode error),
+  and `Encode` interns only the fixed variant-name set at registration.
+  Untrusted input cannot grow the atom table through the codec, by
+  construction. (OTP's own `enif_make_atom` is unbounded and its table
+  overflow is a hard VM crash -- this is a deliberate improvement.)
+- **`Mfa` resolves at call time**, so imports are hot-reload-aware.
+- Pids, refs, ports decode to opaque identity types; resources compare
+  by identity and never serialize (unchanged from the substrate).
+
+## Scalar and container coverage (v0.8 scope)
+
+The re-derivation audit found the shipped typed layer covers scalars
+and `Vec<u8>` only. v0.8 completes the set; the gaps below are sized
+in `10-increments.md`:
+
+- **Containers (the demo-blocking build):** `Vec<T>` <-> proper list,
+  tuples `(A, B, ...)`, `Option<T>` (none-atom convention documented),
+  `HashMap<K, V>`/`BTreeMap` <-> map. Without these a native function
+  cannot return `Vec<Token>` as an Erlang list; nothing else in the
+  story works around that.
+- **Bignums:** the term representation is already full arbitrary-
+  precision (the interpreter computes with `BigInt` today); the codec
+  adds `i128`/`u128`/`BigInt` targets so typed decode stops truncating
+  at word width. Small, and it retires a claimed correctness gap that
+  turned out to be a facade gap.
+- **iodata / charlists:** an `IoData` decode target that accepts
+  binary, charlist, or nested iolist and flattens via the existing
+  iolist machinery. Elixir passes iodata constantly; a codec that only
+  takes binaries fails idiomatic callers.
+- **Erlang funs:** received funs decode to a callable handle invoked
+  through `Env` (`apply` -- the substrate path already exists);
+  documented with the same cost/fault contract as inline imports.
+- Deferred (documented, with triggers): sub-binary/bit-level decode
+  targets; `#[term(untagged)]` structural-overlap lint (the first
+  ambiguous-union bug report triggers it).
+
+## The test facade sees the same types
+
+`dreamvm-test`'s `Vm::headless()` decodes with the same `Decode`
+implementations and speaks the same `Request` types as production code
+(`07-assembly.md`). One protocol definition: Elixir callers, Rust
+callers, differential oracles, and unit tests all consume it. That is
+the payoff of the one-codec rule.

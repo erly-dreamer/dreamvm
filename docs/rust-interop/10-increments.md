@@ -1,0 +1,148 @@
+# 10 -- Increments: the ordered buildout
+
+Sized (S < M < L), dependency-ordered, grouped into phases that can
+overlap where dependencies allow. The critical path to the acceptance
+test is marked CP. Substrate deltas (R1-R6, AwaitMailbox) are specified
+in `docs/design/native-boundary-substrate.md` Part 3; this doc
+sequences them.
+
+## Phase A -- substrate closes (small, unblock everything)
+
+- **A1 (CP) P2 exit-to-peers.** Widen the host-op terminate to carry an
+  exit reason; the supervising watcher translates a host-task panic
+  into a real `{rust_panic, Msg}` exit (links + monitors fire). Fix the
+  pg two-phase spawn (mint pid first). Acceptance: a killed host's
+  linked peer receives `{'EXIT', .., rust_panic}`. [S]
+- **A2 Dirty-cancel narrowing.** The exit-interrupt path polls the trap
+  future once before dropping: an already-completed dirty op delivers
+  its REAL result (homed); still-pending keeps `{error, closed}`.
+  Extract the shared resume helper. Also: verify against OTP source how
+  trapping I/O BIFs behave under exit-interrupt and correct the
+  deviation note's breadth if it over-claims. Update the deviation
+  catalog + ADR note. [S]
+- **A3 R1 alias widening** (`AliasTarget::{Pid, Channel}`) -- the reply
+  route for off-VM callers. [S]
+- **A4 R2 bounded external ingress** (bounded channel for external
+  handles into the host-op drain). [S-M]
+- **A5 (CP) AwaitMailbox implementation.** The one new VM seam:
+  `take_matching` scan (save_ptr-undisturbed) + watermark + removals
+  counter; `AwaitTimeout` wheel kind; inhabit the reserved variant
+  (internal `MailboxAwait{refs, deadline}`); audit the two residual
+  wake sites onto `wake_eligible()`. Gate: the four-arrival kill-storm
+  test (DOWN / link EXIT / own timeout / plain send all resume it). [M]
+- **A6 (CP) Timer access.** Env timer verbs + the two substrate timer
+  ops (no new event variant -- fired timers are ordinary messages);
+  align with the erly genserver-core `{noreply, State, Timeout}`
+  consumer before freezing. [S]
+- **A7 R3 drive instrumentation** (timing + reduction attribution on
+  the native drive pass; feeds the watchdog + `08`). [S]
+
+## Phase B -- codec + Env surface (the public crate is born)
+
+- **B1 (CP) `TermRef` + `Decode`/`DecodeRef`.** The view type, the two
+  traits (renamed from the shipped pair), derives emitting both, the
+  borrow law enforced (slot borrows block suspends). This is the
+  load-bearing type-system increment; get it reviewed hard. [M]
+- **B2 (CP) Codec coverage:** containers (`Vec<T>`, tuples, `Option`,
+  maps) -- the demo-blocking build -- plus bignum targets
+  (`i128`/`u128`/`BigInt`), the `IoData` decode target, and encode-side
+  copy legibility (`&[u8]` encode stops silently copying). [S-M]
+- **B3 Typestate `Env`.** Marker param, sealed bound + diagnostic,
+  `BifTrap` author surface, `NativeOutcome` reclassified internal.
+  Includes the audit for direct `NativeOutcome::` construction in bif
+  crates (expected ~nil). [M]
+- **B4 The perf regression net.** Fast-entry preservation (B1),
+  decode/encode parity + zero-alloc assertions (B2/B3), full-entry cost
+  (B4) -- all writable against shipped code now; they become standing
+  gates before the public crate grows consumers. [S]
+- **B5 `dreamvm-test` facade.** Headless VM, `call`/`call_typed`/
+  `decode`, protocol assertions, virtual clock, oracle replay. EARLY,
+  so every subsequent increment dogfoods it. [M]
+
+## Phase C -- messaging + service tier + imports
+
+- **C1 (CP) erly-core wiring.** `erly-genserver-core` +
+  `erly-supervisor-host-core` running on `DreamSubstrateTx` as the
+  default service home; the two-home rule ratified in docs; the
+  first-party host fleet migrates opportunistically, not in bulk.
+  Verified premise: cores exist + conformance passes; this is wiring +
+  tests, not design. [M]
+- **C2 (CP) `Delivery` + `From` + `Request`/`ServiceClient` +
+  `recv_refs`.** The messaging surface over A5. Usable from the async
+  tier before the fiber tier exists. Includes the receive idioms
+  (stash, priority-prefix, drain-at-shutdown) as documented patterns +
+  examples. [M]
+- **C3 (CP) `eval` + the `Node` handle.** The eval helper (alias reply,
+  monitor, teardown -- R4), `Node::{send, call, eval, spawn}` + blocking
+  twins, bounded ingress as its consumer. Ships WITH the eval bench;
+  its number replaces the estimate in `06-imports.md`. [M]
+- **C4 (CP) Typed imports.** `#[beam_module]`/`#[import]`,
+  `ImportError`, boot validation, reload re-check + stale-imports
+  table, STRICT mode flag. [M]
+- **C5 R6 + `#[import(inline)]`.** The catchable
+  `{inline_apply_suspended, MFA}` fault landing WITH the first inline
+  consumer; both-profiles test. [S]
+- **C6 Coverage wraps** (each independent, S): persistent_term (read
+  first), ETS facade, fun-handle apply exposure, `register`/`whereis`
+  verbs, runtime process flags, Logger bridge (log/tracing -> logger),
+  distribution wraps (remote send/monitor/nodeup-nodedown/pg; the two
+  genuine builds -- outbound remote-spawn verb, remote-name monitor --
+  ride the existing machinery). [S each]
+
+## Phase D -- tiers
+
+- **D1 (CP) Async tier.** `ProcessSpec::async_fn`, task-is-pid,
+  `reply_via`, spawn/exit plumbing. The capability-parity workhorse.
+  [M]
+- **D2 Thread tier.** `ProcessSpec::thread` on a bounded pool with a
+  hard ceiling + spawn backpressure (correctness bound); the blocking
+  twins get their canonical consumer. [S-M]
+- **D3 Fiber tier (experimental).** corosensei-as-trap-future, the
+  `&mut Fiber` handle, pinning + the non-stealable flag (R5), generous
+  default stacks + per-spec `stack_size` + debug red-zone probe, the
+  suspend verbs binding to A5/A6/C3. Ships at experimental stability;
+  the spike artifacts (~/dream-fiber-spike-disk) become its regression
+  seeds. NOT on the acceptance critical path (element 8 is
+  non-gating). [L]
+
+## Phase E -- assembly, observability, acceptance
+
+- **E1 (CP) Assembly.** `dream.build.toml` + `dreamvm build` (thin
+  generator, panic-abort refusal, lockfile, `build_info` stamp),
+  runtime `verified_against` block + validation row, prebuilt-flavor
+  posture doc. [M]
+- **E2 Tier-0 registry formalization.** Interception as registry data +
+  collision-at-boot + `verified_against` range (ADR 0025 decision 4
+  completed). [S]
+- **E3 Observability surfaces.** `process_info` native contract
+  (`undefined` current_function), `dream:native_info/0,1`,
+  `#[derive(Inspect)]` + sentinels, `dream:blocking_pool_info/0`,
+  crashdump enrichment (backtrace + state + build_info). [M]
+- **E4 `mix dream.build` sugar** -- after the wrapper pattern is proven
+  twice. [S]
+- **E5 (CP) Tokenboard + the port guide + the acceptance run.**
+  Staged: seams on one node first, then 3-node + survival beats. The
+  port guide is validated by porting the demo's own crate. [M-L]
+
+## ADRs to cut
+
+1. **v0.8 interop architecture** -- the tier model + two-home rule +
+   typestate Env + author-facing surfaces (NativeOutcome internal).
+   (Phase B/C entry.)
+2. **Native selective receive** -- ref-only `recv_refs`, the naming
+   reservation, the widen-later posture. (With A5.)
+3. **Exit-interrupt narrowing** -- amends the documented dirty-cancel
+   deviation with the poll-once rule. (With A2.)
+4. **Native assembly + trust** -- manifest split, compiled-in-only,
+   supply-chain v1 posture. (With E1.)
+5. **Fiber tier** -- corosensei dependency, pinning, stack posture,
+   experimental stability, the overflow-hardening ladder. (With D3.)
+
+## Backlog + roadmap mapping
+
+The backlog's v0.8 section replaces its placeholder with pointers to
+these increments; the test-suite work already there stays (it is v0.8
+scope but not this directory's). The horizon chapters keep their
+existing homes: WASM guest tier (CONTINGENT cross-ref -> v0.9 ADR),
+boot snapshot/serverless (CONTINGENT), AOT sidecars (v0.9), determinism
+invariant note (one-pager, cheap, referenced from `00-vision.md`).

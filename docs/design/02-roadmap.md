@@ -437,7 +437,11 @@ v0.9, we are where v0.9 says.
 - **v0.8 -- Erlang <-> Rust compatibility.** Rust-side support libraries for
   writing Rust that plays nice with the BEAM: call Elixir from Rust and vice
   versa, with full BEAM-feature support. The ergonomic layer over v0.7's
-  native-call boundary.
+  native-call boundary. **The full design lives at `docs/rust-interop/`**
+  (vision + design law, the four process homes, codec + borrow law,
+  messaging, lifecycle, imports, assembly, observability, the
+  one-sentence acceptance test, ordered increments) -- scoped as a
+  keystone capability, not a minimal QoL layer.
 - **v0.9 -- extended functionality beyond the BEAM.** DREAM doing what BEAM
   cannot while staying BEAM-compatible -- e.g. novel deployment targets
   (WASM / embedded / unikernel), speculative and future-valuable (NOT permanent

@@ -1,0 +1,89 @@
+# 08 -- Observability: native pids that never lie
+
+Principle: mirror the BEAM surface where the underlying data is real,
+extend under `dream:*` where it is not, and NEVER fabricate -- a marked
+sentinel beats a plausible lie. The existing ecosystem tooling
+(observer_cli, recon, etop -- all pure Erlang over `process_info` /
+`statistics` / `system_info`) must work on a node full of native pids
+without crashing, without special-casing, and without being lied to.
+
+## `process_info` on a native pid
+
+- REAL (the data exists): `message_queue_len`, `messages`, `links`,
+  `monitors`, `monitored_by`, `registered_name`, `trap_exit`,
+  `priority`, `group_leader`; `status` for in-scheduler processes
+  (honest sentinel for host-driven ones).
+- SCOPED: `memory` / `heap_size` / `stack_size` report the VM-tracked
+  portion only -- Rust-side state is system-heap and explicitly NOT
+  included (that number lives in `dream:native_info`, honestly labeled).
+- SENTINELED: `current_function` on a native pid is `undefined` -- the
+  in-contract value OTP itself uses when there is no meaningful current
+  function, which every tool already handles. (Not a fake MFA and not a
+  negative arity: `-1` violates the `arity()` type and trips typed
+  consumers.) The type identity lives where identity belongs:
+  `initial_call` = `{dream_native, TypeName, 0}`-shaped with a valid
+  arity, plus `dream:native_info/1`.
+- `dictionary` = `[]` (native code has no pdict; the shape stays a
+  proplist).
+- RULE: no `process_info` field ERRORS on a native pid. This surface is
+  additive/DREAM-only and never differentially compared against OTP.
+
+## `dream:native_info` -- the native-tier lens
+
+- `dream:native_info/1` -> `#{type, home => scheduler | host_runtime,
+  crate (name+version), rust_memory (bytes | unknown), pending => none |
+  trap | await, resources => [{TypeName, Count}]}`. `rust_memory` is
+  `unknown` at v1 (no per-process attribution on the system heap); an
+  opt-in counting-allocator build can upgrade it later, never by
+  default. Also lists currently-dangling native imports after a
+  breaking reload (`06-imports.md`).
+- `dream:native_info/0` enumerates native pids by type;
+  `dream:resource_info/1` reports live resource counts by type;
+  `dream:build_info/0` reports the native manifest (`07-assembly.md`).
+- **`dream:blocking_pool_info/0`** -- in-flight dirty/offload count +
+  pool size. Small, honest, and the one introspection surface the
+  acceptance demo's cancellation beat actually depends on ("kill the
+  request, watch the pool free").
+
+## State inspection: `#[derive(Inspect)]`
+
+One derive renders a process's Rust state as a map-shaped term on
+demand -- serving `dream_native:get_state/1` (the `:sys.get_state`
+analog), the crash dump, and any future frozen-process debugger from
+the same rendering. `#[inspect(redact(field))]` renders `'$redacted'`;
+no derive renders `'$opaque'`.
+
+Rendering runs WHERE the state lives -- a fiber answers at its next
+suspend point, a thread-tier process via control message, an async task
+on its runtime -- never by another thread poking `!Send` state. A busy
+process that does not reach a suspend within the timeout returns
+`'$busy'` (a deliberate softening of `:sys`'s exit-on-timeout: an
+introspection tool should degrade, not kill). All three sentinels are
+documented atoms: no lies, visibly.
+
+## Crash forensics
+
+The BEAM-visible exit reason stays terse (`{rust_panic, Msg}`, bounded)
+-- it fans out to every linked process. The crash DUMP carries the fat
+context: the captured Rust backtrace, the `Inspect`-rendered (redacted)
+state of the dying process, and the `build_info` manifest in every
+dump, so "which native crate versions was this node running" is never a
+forensic question. This is the same terse-reason / fat-dump split BEAM
+already practices.
+
+**Design goal carried forward from the boundary-precedent survey:**
+backtraces should LINK across the boundary -- a native crash's trace
+continuing into the BEAM frames that entered it (the coroutine library
+underpinning the fiber tier supports parent-stack linkage from the last
+resume point). The canonical native-boundary failure of other
+ecosystems is observability that "feathers out" at the seam; DREAM
+treats cross-boundary attribution (backtraces, reduction accounting via
+substrate delta R3, watchdog naming the native type + function on a
+long schedule) as part of the product, not tooling polish.
+
+## Out of scope (deliberate)
+
+Live native stack traces off the crash path; cross-node aggregated
+views; any write/control surface (this family is read-only); per-fiber
+live stack-depth metrics (the debug-build red-zone probe is a build
+tool, not a runtime surface).

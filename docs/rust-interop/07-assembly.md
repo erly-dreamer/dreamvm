@@ -1,0 +1,131 @@
+# 07 -- Assembly: how native crates reach the operator's binary
+
+The adoption story for the team that will never write Rust: a Phoenix
+team's mental model stays `mix deps.get` -> `mix release` -> deploy.
+Native code is COMPILED IN (ADR 0025: no dynamic loading in
+production), so the question this doc answers is how a third-party
+native crate's Rust half gets into the `dreamvm` binary an operator
+runs -- declaratively, reviewably, and honestly.
+
+## One mechanism, three faces
+
+**The spine: a build manifest + `dreamvm build`.**
+
+```toml
+# dream.build.toml -- the BUILD-time manifest (NOT runtime config)
+[native]
+crates = [
+  { name = "ex_tokenize_native", version = "1.3.0" },
+  { name = "acme_hsm",           git = "...", rev = "..." },
+]
+```
+
+`dreamvm build` (1) generates a thin bin crate -- one `use <crate> as _;`
+per entry (link-time inventory registration does the rest) around
+`dreamvm_cli::run()` -- plus a Cargo.toml pinning `dreamvm-cli = "=X.Y.Z"`
+and the entries verbatim; (2) runs `cargo build --release`, emitting the
+binary and a committed lockfile next to the manifest; (3) stamps
+`dream:build_info/0` with manifest + lockfile hashes so a running node
+answers "what natives do you carry" truthfully. It is a THIN generator:
+it shells out to cargo, never links it, and the produced binary is
+runtime-only. It lives in the `dream` CLI (one artifact, cargo-style),
+feature-gated if binary size ever argues.
+
+**The sugar (later): `mix dream.build`** derives the manifest from hex
+package metadata and drives the same generator -- the Elixir-native
+workflow face, shipped after the wrapper-package pattern is proven a
+couple of times.
+
+**The escape hatch: `dreamvm build --eject`** leaves the generated bin
+crate on disk. A hand-maintained bin crate is ejected output, not a
+second mechanism.
+
+**The complement: prebuilt first-party flavors.** Plain `dreamvm` stays
+downloadable; apps with no third-party natives never touch any of this.
+
+## Manifest placement (a deliberate split)
+
+The build manifest does NOT live in the runtime `dream.toml`: that file
+is boot-consumed VM configuration with a strict unknown-field-rejecting
+parser, and mixing build-time trust declarations into it would cost the
+loud-typo discipline. Two homes:
+
+- **`dream.build.toml`** -- the `[native]` crate list and prebuilt
+  flavor config. Consumed by `dreamvm build` only.
+- **Runtime `dream.toml`** gains one small, genuinely-runtime block:
+  `[native] verified_against` -- the boot-time two-sided version
+  binding (the Rust crate was built against Elixir wrapper version X;
+  boot warns on mismatch). It gets a validation row like every other
+  runtime key.
+
+## Trust posture (honest, v1)
+
+- **Explicit top-level only, never transitive.** Every `[native]` entry
+  is full-trust code compiled into the VM -- equivalent in kind to (and
+  strictly safer than) taking a C NIF dependency. The manifest IS the
+  security-review surface; transitive auto-inclusion would hide it.
+- **"You compile it, you trust it."** No sandbox claims (the sandboxed
+  tier is the WASM horizon chapter). No capability-profile field in the
+  manifest at v1: a parsed-but-unenforced security knob is a costume
+  that invites false confidence. The seam stays honest in CODE -- no
+  ambient authority outside `Env` -- so capability narrowing is
+  buildable later without an API break.
+- **Prebuilt flavors, v1 supply chain:** first-party-built only; a
+  small target matrix (gnu + musl published, cross-compile is cargo's
+  job); SHA256 per target shipped INSIDE the package (not on the
+  artifact host); a provenance pointer (source tag/commit per flavor);
+  and a force-build-from-source escape hatch that is NEVER optional --
+  it is the trust escape hatch. Signature/attestation infrastructure is
+  post-1.0.
+- **`panic = "abort"` is refused** by the generator (the panic contract
+  rides unwinding; `05-lifecycle.md`).
+- **Rolling upgrades:** a cluster runs mixed native-crate versions the
+  same way it runs mixed C-NIF versions on BEAM -- terms are terms on
+  the wire; semantic skew is app-visible and app-owned. Documented with
+  the standard mitigations (feature-flag gating, drain-then-roll), and
+  `dream:build_info/0` shows per-node roll progress.
+- **CI honesty:** `dreamvm build` means the app's CI image gains rustup.
+  Teams that refuse stay on prebuilt flavors + pure-BEAM dependencies --
+  a legitimate, documented tier, not a failure mode.
+
+## NIF-package interception (the same-package trick)
+
+A hex package that ships a C/Rust `.so` for stock BEAM can run on DREAM
+with ZERO package changes: the interception registry fake-oks the
+`load_nif` for declared `.so` basenames and routes the stub MFAs to
+compiled-in Rust kernels at dispatch. v0.8 formalizes what v0.7 shipped
+hand-wired: interception becomes REGISTRY DATA (package name, basenames,
+MFA->kernel table, `verified_against` range) declared by the native
+crate; collisions are boot-time errors; precedence stays baked at
+table-construction (never per-call -- the law from ADR 0025).
+
+This is the ecosystem-adoption wedge: the SAME hex package runs its
+`.so` on C BEAM and its Rust kernels on DREAM, and the Elixir wrapper
+never knows.
+
+## `dreamvm-test`: the out-of-tree test facade
+
+Third-party native crates test themselves without booting a cluster:
+
+- `Vm::headless()` -- minimal substrate (one scheduler, no
+  distribution, ms-class boot), BIF tables from the linked inventory.
+- `vm.call(m, f, args)` runs an MFA to completion, driving traps and
+  dirty offloads transparently; `vm.call_typed::<R: Request>()` speaks
+  the same protocol types as production; `vm.decode::<T>()` uses the
+  same codec.
+- `vm.load_beam(bytes)` accepts wrapper modules so Tier-0 interception
+  is testable end to end.
+- Protocol assertions (`assert_received`, `assert_no_message` at a
+  `drain()` quiescence point), a virtual clock (`advance_ms`), kill
+  (`vm.kill` runs the owner-down sweep), scripted responders
+  (`stub_server::<R>` -- a real process, not a mock of the VM), and
+  failing tests emit the same incident bundle production crashes get.
+- **Oracle replay:** `dreamvm_test::replay(vm, oracle.toml)` consumes
+  the workspace's committed-TOML differential format (ADR 0008). A
+  porting crate captures oracles from the ORIGINAL NIF on real BEAM
+  (a provided escript) and replays them against its Rust kernels -- the
+  same discipline first-party surfaces use, offered to the ecosystem.
+
+Ships EARLY (first-party surfaces dogfood it), because the rustler port
+guide (`09-acceptance.md` gate) is only credible if the testing story
+exists when the first external port begins.

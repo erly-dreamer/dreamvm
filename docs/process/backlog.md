@@ -571,10 +571,21 @@ Debugger / coverage completeness:
 
 # v0.8 -- Rust<->BEAM interop + test-suite work
 
-> **Interop QoL placeholder.** The Rust-side interop ergonomics and the "runs on
-> DREAM but not BEAM" novel surface fold in here later from the owner's large
-> out-of-backlog design set. No concrete bullets yet; the live v0.8 content below
-> is the test-suite work moved out of v0.7.
+> **The interop design is COMPLETE at `docs/rust-interop/` (2026-07-11,
+> 13 docs).** That directory is authoritative for the new-feature
+> buildout: vision + design law (`00`), the four process homes + the
+> two-home rule (`01`), the codec + borrow law (`02`/`03`), messaging +
+> `recv_refs` selective receive (`04`), lifecycle + the P2 close (`05`),
+> the import ladder (`06`), assembly + `dreamvm build` (`07`),
+> observability (`08`), the one-sentence Tokenboard acceptance test
+> (`09`), and the ordered, sized increments with their 5 ADRs (`10`).
+> Execution order and dependencies live in `10-increments.md` (Phase A
+> substrate closes -> B codec/Env -> C messaging/service/imports ->
+> D tiers [fiber = experimental, last] -> E assembly/observability/
+> acceptance). Open items with triggers: `docs/rust-interop/
+> open-questions.md`. The backlog below carries what that directory
+> deliberately does NOT: the test-suite program and (v0.8-parallel)
+> the perf residuals.
 
 ## TOP: acceptance-suite parallelism / developer velocity
 

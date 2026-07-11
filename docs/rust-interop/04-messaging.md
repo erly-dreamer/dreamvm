@@ -1,0 +1,142 @@
+# 04 -- Messaging: Delivery, typed requests, replies, selective receive
+
+## The mailbox stays untyped; typing happens at receive
+
+A BEAM mailbox is an open world: any process, in any language, can send
+any term to a pid, and `!` always succeeds. The receive contract tells
+that truth instead of fighting it:
+
+- The mailbox holds terms. There is no typed mailbox, no hybrid
+  encoding path, and no sender-side knowledge of what kind of process
+  is receiving (that property -- sender ignorance -- is what keeps
+  Elixir code Rust-unaware).
+- Typing happens exactly once, at receive, via the codec:
+  `recv::<Inbound>()` decodes into YOUR protocol enum and classifies
+  the OTP envelope in the same step.
+
+```rust
+#[derive(Decode, DecodeRef)]
+#[term(untagged)]
+enum Inbound { Plan(PlanRoute), Ctl(PlannerMsg) }
+
+match fib.recv::<Inbound>()? {
+    Delivery::Call { msg: Inbound::Plan(p), from } => { .. from.reply(env, r)? .. }
+    Delivery::Cast(Inbound::Ctl(c))               => ..,
+    Delivery::Info(other)                          => ..,
+    Delivery::Down(ref_, pid, reason)              => ..,
+    Delivery::Exit(pid, reason)                    => ..,
+    Delivery::Foreign(raw)                         => log_unexpected(raw),
+}
+```
+
+`Delivery<T>` unwraps the OTP envelopes (`'$gen_call'`, `'$gen_cast'`,
+DOWN, EXIT) exactly once -- an Elixir `GenServer.call` and a Rust-tier
+`.call()` land in the SAME match arm, which is the design law made
+visible.
+
+**The open-world arm is mandatory.** `Delivery::Foreign(OwnedTerm)`
+carries anything that decoded as none of your protocol. Receive-side
+"exhaustiveness" means *decode-closed* -- your protocol plus the open
+world -- never *wire-closed*; a derive that let you omit `Foreign`
+would be lying about what a mailbox is. (`#[term(untagged)]` unions are
+decode-only for the same reason, and first-match ambiguity between
+structurally overlapping variants is a documented footgun with a lint
+on the trigger list.)
+
+## Typed requests and replies
+
+```rust
+pub trait Request: Encode { type Reply: Decode; }
+```
+
+One `Request` impl per call shape, defined once in the protocol crate,
+consumed by every caller: `env.call` (fiber), `ServiceClient::call`
+(async, hyper-client feel), `Node::call` / `call_blocking` (external /
+thread), `Vm::call_typed` (tests) -- and by Elixir as a plain
+`GenServer.call`, since the encoding is an ordinary tagged term.
+
+**The reply capability is data.** `Delivery::Call` carries `From`
+(a typed reply port -- the receiver answers without knowing who asked
+or what language they speak): `from.reply(env, value)` in-VM,
+`from.reply_via(&node, value)` off-VM. Deferred reply = keep the
+`From` and answer later; no machinery. This is the alias-backed
+gen_call idiom on the wire (`{'$gen_call', {alias-From}, Msg}`), so
+late replies after a caller timeout drop silently, BEAM-faithfully.
+
+Server side, the same `Request` types arrive through the erly
+`GenServer` callbacks (Home 1) or `Delivery::Call` (fiber) -- one
+protocol definition end to end.
+
+## Selective receive: `recv_refs` (ref-set matching)
+
+The native analog of `receive ... after` is deliberately narrow in
+v0.8: **match by reference equality, at the fixed positions BEAM's own
+reply shapes put refs** (`{Ref, Reply}`, `{'DOWN', Ref, ..}`,
+`{timeout, Ref, ..}`), up to a small set of refs, with an optional
+deadline.
+
+```rust
+// scatter..
+let pending: Vec<PendingReply<Quote>> = peers.iter()
+    .map(|p| env.call_nb(p, GetQuote { .. })).collect();
+// ..gather
+let first = fib.recv_refs(&refs, Deadline::ms(500))?;
+```
+
+Semantics: parks until a message matching one of the refs arrives (or
+is already queued), removes THAT message only, leaves everything else
+in place, and does not disturb the interpreter's selective-receive
+position (`save_ptr`). Timeout arms a dedicated wheel kind and resolves
+as a typed `Err(Timeout)`.
+
+Why ref-only is the right v0.8 cut (adversarially re-derived, then
+verified against the shipped inbox):
+
+- Every native-receive consumer v0.8 actually creates is covered:
+  gen_call clients (reply ref + monitor ref -- the two-ref set),
+  monitors, timers, `receive..after`, scatter-gather (N refs), and
+  classified `recv` (take-first + match in the handler).
+- The patterns that look like they need shape-matching are covered by
+  BEAM's own idioms, which we document rather than re-invent:
+  *postponement* is a client-side stash (that is literally what
+  gen_statem's postpone is internally), and *priority/out-of-band*
+  delivery is the already-shipped EEP-76 priority-message mechanism --
+  a send-side property, orthogonal to receive matching.
+- No user code runs in the scheduler's inbox path. That invariant is a
+  trust boundary, not a capability limit, and it is the reason
+  predicates are excluded.
+
+**Provably not a one-way door.** The widen-later path was checked
+structurally: the reserved outcome variant is uninhabited (its payload
+is free to change until first inhabited); authors call verbs, never
+name the payload; the inbox scan machinery is matcher-agnostic (it
+already runs arbitrary internal predicates); and the wake path carries
+no matcher at all. A future structural-pattern matcher (a compiled,
+closed term-shape object -- still no user closures in the inbox path)
+slots into the identical scan as a purely additive verb. The one thing
+we must NOT spend now is the good name: **the ref verb is `recv_refs`;
+`recv_matching`/`recv_pattern` stay reserved** for the structural form
+if evidence ever forces it.
+
+## Receive idioms (documented, not primitives)
+
+- **Stash:** keep a `Vec<Delivery<T>>` of not-now messages, drain it on
+  state change. The gen_statem-postpone shape in five lines of user
+  code.
+- **Priority prefix:** EEP-76 priority sends jump the queue at the
+  send side; a take-first loop naturally drains them first. Nothing to
+  build.
+- **Drain-at-shutdown:** on terminate, loop `try_recv` + `recv_refs`
+  for known outstanding replies with a short deadline; anything else is
+  `Foreign` and logged.
+
+## Sending
+
+`env.send(dest, msg)` mirrors `!`: sending to a dead pid succeeds
+silently (BEAM semantics); `SendError` is reserved for structurally
+invalid targets. `IntoDest` covers `Pid`, registered names, and
+`(name, node)`. Off-process contexts send through `Node` (bounded
+ingress -- external producers get backpressure, they do not grow VM
+memory). Every cross-process message is detached at the boundary --
+which is exactly what makes `Delivery` borrows suspend-safe
+(`03-env-and-suspend.md`).
