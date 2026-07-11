@@ -455,6 +455,51 @@ impl TimerWheel {
         kind: DeliveryKind,
     ) -> ErlRef {
         let r = self.fresh_timer_ref();
+        self.start_abs_with_ref(r.clone(), deadline, dest, msg, kind);
+        r
+    }
+
+    /// Register a one-shot timer at `now + delay_ms` keyed by a **caller-supplied**
+    /// `ErlRef`, rather than a freshly-minted one.
+    ///
+    /// The push-only substrate seam ([`arm_native_timer_with_ref`] ->
+    /// `dreamvm_process::ProcessTable`) needs this: a tokio host task's
+    /// `NodeSubstrate::start_timer` must return the timer ref **synchronously**
+    /// (the erly gen_server receive-timeout stores it to match the fire and to
+    /// cancel on the next message), but the actual arming happens later, on the
+    /// scheduler thread, at the `HostOp` drain. So the substrate mints the ref
+    /// (the creation-0 local shape `local_ref` uses) and hands it here for the
+    /// drain to arm the wheel with -- the ref the host already returned is the
+    /// wheel key, so a subsequent [`cancel`](Self::cancel) by that ref matches.
+    ///
+    /// `r` must be unique (the substrate mints it from the global ref counter, so
+    /// it is); re-using a live ref would overwrite the earlier entry.
+    ///
+    /// [`arm_native_timer_with_ref`]: dreamvm-process (`ProcessTable`)
+    pub fn start_with_ref(
+        &mut self,
+        r: ErlRef,
+        now: u64,
+        delay_ms: u64,
+        dest: OffHeapTerm,
+        msg: OffHeapTerm,
+        kind: DeliveryKind,
+    ) {
+        let deadline = now.saturating_add(delay_ms);
+        self.start_abs_with_ref(r, deadline, dest, msg, kind);
+    }
+
+    /// Insert a timer entry keyed by `r` with an absolute deadline -- the shared
+    /// body of [`start_abs`](Self::start_abs) (fresh ref) and
+    /// [`start_with_ref`](Self::start_with_ref) (caller-supplied ref).
+    fn start_abs_with_ref(
+        &mut self,
+        r: ErlRef,
+        deadline: u64,
+        dest: OffHeapTerm,
+        msg: OffHeapTerm,
+        kind: DeliveryKind,
+    ) {
         self.entries.insert(
             r.clone(),
             TimerEntry {
@@ -469,9 +514,8 @@ impl TimerWheel {
         self.heap.push(Reverse(HeapSlot {
             deadline,
             seq,
-            timer_ref: r.clone(),
+            timer_ref: r,
         }));
-        r
     }
 
     /// Remaining milliseconds until the timer fires, or `None` if the ref is

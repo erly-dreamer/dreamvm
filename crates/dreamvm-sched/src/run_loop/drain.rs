@@ -2459,6 +2459,35 @@ impl Scheduler {
             HostOp::ApplyFunNative { token, fun, args } => {
                 self.apply_host_apply_fun_native(token, fun, args)
             }
+
+            // Arm a native timer in THIS scheduler's wheel keyed by the host-
+            // minted `ref_` (the push-only substrate timer op, v0.8 C1). The host
+            // already returned `ref_` synchronously to its caller (the erly
+            // gen_server receive-timeout), so arming the wheel with that same ref
+            // makes a later `CancelNativeTimer` by it match. A `BadTarget` (a
+            // remote dest) is dropped -- the host arms to a local self-pid, so
+            // this is the fail-loud guard, not an expected miss. `owner == dest`
+            // so no owner routing is needed (A6 wiring note).
+            HostOp::ArmNativeTimer {
+                ref_,
+                dest,
+                after_ms,
+                msg,
+                wrapped,
+            } => {
+                let dest_term = Term::pid(DreamPid::new(dest));
+                let _ = self
+                    .table
+                    .arm_native_timer_with_ref(ref_, &dest_term, after_ms, msg, wrapped);
+            }
+
+            // Cancel a native timer by the host-minted ref (push-only substrate
+            // `cancel_timer`). The remaining-ms read-back is discarded: the host's
+            // `cancel_timer` already returned `None` and its sole consumer drops a
+            // stale fire by ref.
+            HostOp::CancelNativeTimer { ref_ } => {
+                let _ = self.table.access_native_timer(&ref_, true);
+            }
         }
     }
 

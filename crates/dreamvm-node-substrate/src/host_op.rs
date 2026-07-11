@@ -315,6 +315,49 @@ pub enum HostOp {
         /// The args to apply the closure to, already DREAM-converted.
         args: Vec<DreamTerm>,
     },
+
+    /// Arm a native one-shot timer in the draining scheduler's wheel, keyed by
+    /// `ref_`, delivering `msg` to `dest` after `after_ms` ms
+    /// (`ProcessTable::arm_native_timer_with_ref`, v0.8 C1).
+    ///
+    /// The drain-side of the push-only substrate timer op: a tokio host task's
+    /// [`NodeSubstrate::start_timer`](erly_node_substrate::NodeSubstrate::start_timer)
+    /// mints `ref_` (the creation-0 `local_ref` shape) so it can return it
+    /// synchronously to the erly gen_server receive-timeout, and queues the
+    /// actual wheel arm here. `wrapped` selects the fire shape: `{timeout, Ref,
+    /// Msg}` (`true`, `start_timer`) or the bare `Msg` (`false`, `send_after`).
+    /// A fired timer is an ordinary message (no new drain path). `owner == dest`
+    /// for every current caller (the gen_server arms to self), so no owner is
+    /// threaded through the op (v0.8 A6 wiring note).
+    ArmNativeTimer {
+        /// The host-minted timer ref the wheel is keyed by (the ref the host
+        /// already returned to its caller, so [`Self::CancelNativeTimer`] by the
+        /// same ref matches).
+        ref_: Ref,
+        /// The local pid the fired timer message is delivered to.
+        dest: Pid,
+        /// Milliseconds until the timer fires.
+        after_ms: u64,
+        /// The already-DREAM-converted message term.
+        msg: DreamTerm,
+        /// `true` -> `{timeout, Ref, Msg}`; `false` -> bare `Msg`.
+        wrapped: bool,
+    },
+
+    /// Cancel the native timer keyed by `ref_` in the draining scheduler's wheel
+    /// (`ProcessTable::access_native_timer(ref_, cancel = true)`, v0.8 C1).
+    ///
+    /// The drain-side of the push-only substrate
+    /// [`NodeSubstrate::cancel_timer`](erly_node_substrate::NodeSubstrate::cancel_timer):
+    /// the host cannot read the remaining-ms synchronously (it never touches the
+    /// wheel), so its `cancel_timer` returns `None` and queues the real cancel
+    /// here. The sole consumer (the gen_server `TimeoutTimer`) discards the
+    /// remaining-ms and relies on the stale-fire-by-ref drop, so the async cancel
+    /// is faithful.
+    CancelNativeTimer {
+        /// The timer ref to cancel (the one [`Self::ArmNativeTimer`] armed).
+        ref_: Ref,
+    },
 }
 
 /// The target of a [`HostOp::Monitor`]: a pid or a local registered name.

@@ -48,7 +48,8 @@ use dreamvm_process::PidGenerator;
 use dreamvm_term::{Term as DreamTerm, next_ref_counter, ref_counter_words};
 use erly_etf::Term as EtfTerm;
 use erly_node_substrate::{
-    GenCallEnvelope, GenCallTag, LinkTarget, NodeSubstrate, SendTarget, SpawnOptions, SpawnResponse,
+    GenCallEnvelope, GenCallTag, LinkTarget, NodeSubstrate, SendTarget, SpawnOptions,
+    SpawnResponse, TimerError,
 };
 use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
 
@@ -565,6 +566,58 @@ impl NodeSubstrate for DreamSubstrateTx {
             function,
             args,
         })
+    }
+
+    fn start_timer(
+        &mut self,
+        owner: Pid,
+        dest: Pid,
+        after_ms: u64,
+        msg: EtfTerm,
+        wrapped: bool,
+    ) -> Result<Ref, TimerError<Self::Error>> {
+        // `owner` is unused: DREAM's wheel arms in the draining scheduler, and
+        // every current consumer (the erly gen_server `{noreply, State,
+        // Timeout}` receive-timeout) arms to SELF, so `owner == dest` and no
+        // owner routing is needed (v0.8 A6 wiring note, 10-increments.md C1). If
+        // a future consumer needs `owner != dest`, the op grows an explicit
+        // owner then, not before.
+        let _ = owner;
+        // Mint the ref synchronously (the creation-0 local shape `local_ref` /
+        // `monitor` use) so the caller has it NOW -- the gen_server stores it to
+        // match the fire and to cancel on the next message -- while the actual
+        // wheel arm is queued for the scheduler drain (push-only).
+        let msg = self.to_dream(&msg).map_err(TimerError::Substrate)?;
+        let counter = next_ref_counter();
+        let (lo, hi) = ref_counter_words(counter);
+        let ref_ = Ref::new(self.pid_gen.node().clone(), 0, &[lo, hi, 0])
+            .expect("3-word timer ref is always constructible");
+        self.push(HostOp::ArmNativeTimer {
+            ref_: ref_.clone(),
+            dest,
+            after_ms,
+            msg,
+            wrapped,
+        })
+        .map_err(TimerError::Substrate)?;
+        Ok(ref_)
+    }
+
+    fn cancel_timer(
+        &mut self,
+        owner: Pid,
+        r: &Ref,
+    ) -> Result<Option<u64>, TimerError<Self::Error>> {
+        // Push-only: the Tx never touches the wheel, so the remaining-ms is not
+        // knowable synchronously. Queue the real cancel for the drain and return
+        // `None` -- OTP's `cancel_timer` `false` shape (already-fired / unknown).
+        // The sole consumer, the gen_server `TimeoutTimer::cancel`, DISCARDS the
+        // read-back and drops a stale fire by ref, so the async cancel is
+        // faithful. `owner` is unused for the same reason as `start_timer`.
+        let _ = owner;
+        self.push(HostOp::CancelNativeTimer { ref_: r.clone() })
+            .map_err(TimerError::Substrate)?;
+        Ok(None)
     }
 }
 
