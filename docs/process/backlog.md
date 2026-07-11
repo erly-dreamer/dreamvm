@@ -267,10 +267,15 @@ shelf, with state:
   measured triggers: `docs/design/term-build-arena.md` + ADR 0028.
   The pooling allocator owns the residual (increment 1 = the
   jemalloc verification/flip).
-- **Native-boundary substrate** -- the trap/resume/yield/BifReturn
-  mental model + the `apply_fun`/`BifReturn` redesign (the flagged
-  design debt): `docs/design/native-boundary-substrate.md`. The v0.8
-  Rust<->BEAM interop FOUNDATION -- pays twice.
+- **Native-boundary substrate** -- LANDED
+  (`docs/design/native-boundary-substrate.md`). The shipped-boundary
+  mental model + the apply_fun redesign verdict (adopt the
+  CanSuspend/NoSuspend typestate Env for v0.8 -- a
+  backward-compatible widening) + the R1-R6/AwaitMailbox delta map
+  with co-owners. KEY CORRECTION: panic isolation already SHIPPED
+  (a RustProcess panic = {rust_panic,Msg} abnormal exit, VM
+  survives); the sole residual is P2 exit-to-peers. The v0.8
+  foundation is in better shape than the archaeology assumed.
 
 ## v0.7 Perf: the process-row program (waves 2+3 landed 2026-07-10)
 
