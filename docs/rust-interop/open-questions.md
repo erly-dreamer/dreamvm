@@ -208,7 +208,7 @@ remains sacrosanct; costume abstractions remain banned.
 - seq_trace token carry through the substrate send/reply path -- the
   one-line code check behind the C6 seq_trace increment (if the
   substrate already carries it, the increment is docs + tests).
-- Type-skeleton follow-ups (the spike at `~/dream-skeleton-spike-disk`
+- Type-skeleton follow-ups (the type-skeleton spike (`spikes/type-skeleton`)
   proved the public borrow story with a ZST CanSuspend marker; three
   things it could NOT prove): (a) when the fiber increment gives
   `CanSuspend` its REAL carrier (the yield handle), RE-RUN the spike's

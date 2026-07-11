@@ -51,6 +51,19 @@ with an ordinary `GenServer.call`.
 Use it for: pool managers, bridges, protocol servers, long-lived
 service logic. When in doubt, start here.
 
+Two callback-tier honesty notes from the ergonomics walk: (1) replying
+is a two-step (`from.reply(env, v)` then `Flow::NoReply`) rather than
+OTP's inline `{reply, R, State}` -- an accepted wrinkle, because the
+side-effect `ReplyTo` is precisely what makes per-request-variant
+typed replies work; and (2) OUTBOUND calls from a callback need a
+threaded `ServiceClient` handle -- a `NoSuspend` callback env
+deliberately has no call verb, so "call another service from
+handle_call" is served by the client handle + the defer discipline
+(`04`), and threading that handle into the callback context is a named
+C1/C2 design task, not an accident. Registered service types carry a
+`const NAME` (walk-adopted; `IntoDest` accepts it) so addressing is
+one source of truth instead of a stringly-typed whereis.
+
 ### Home 2 -- fiber (the headline: blocking-looking Rust)
 
 A closure running on a VM-owned stack that suspends at every waiting

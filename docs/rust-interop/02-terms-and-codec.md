@@ -67,8 +67,11 @@ invoked by `send`/`reply`/`call` and the derives.)
   `#[derive(Encode, Decode, DecodeRef)]` (list what you use;
   `DecodeRef` compiles only when every field supports borrowing and
   errors otherwise), with `#[term(...)]` as the attribute namespace
-  for shape overrides. One derive line on one protocol type; no
-  parallel type for the boundary.
+  for shape overrides. Call shapes add `Request` to the SAME cluster:
+  `#[derive(Encode, Decode, Request)] #[reply(Route)]` -- adopted for
+  consistency (all protocol metadata lives in one derive+attr line),
+  replacing the lone hand-written `impl Request` block. One derive
+  line on one protocol type; no parallel type for the boundary.
 
 Encode-side honesty (a found defect to fix, not inherit): the current
 typed layer's `&[u8]` encode secretly copies. The codec makes the copy

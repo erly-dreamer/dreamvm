@@ -1,0 +1,5 @@
+error: `#[term(untagged)]` is DECODE-ONLY: untagged encoding is ambiguous by construction (two variants can share a wire shape, so there is no way to pick one on the way out). Remove `Encode` from the derive list, or drop `#[term(untagged)]` and use a tagged enum if you need to encode.
+ --> tests/ui/untagged_encode.rs:6:6
+  |
+6 | enum Inbound {
+  |      ^^^^^^^

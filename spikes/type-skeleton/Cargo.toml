@@ -1,0 +1,16 @@
+[package]
+name = "dreamvm-native"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Throwaway compile-skeleton spike of the v0.8 Rust<->BEAM interop public API. Bodies are todo!(); this crate exists to make rustc review the type system."
+
+[dev-dependencies]
+trybuild = "=1.0.116"
+
+# The spike tests trait/borrow geometry, not codegen or runtime.
+[lib]
+doctest = false
+
+# Standalone: opt out of the parent dreamvm workspace.
+[workspace]

@@ -1,0 +1,5 @@
+error: `#[term(untagged)]` variants must be newtype (exactly one unnamed field), e.g. `Plan(PlanRoute)`: the wire term is decoded structurally into the inner type, so there is nothing to name.
+ --> tests/ui/untagged_named_variant.rs:8:5
+  |
+8 |     B { x: i64 },
+  |     ^

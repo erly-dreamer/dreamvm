@@ -120,6 +120,10 @@ Third-party native crates test themselves without booting a cluster:
   (`vm.kill` runs the owner-down sweep), scripted responders
   (`stub_server::<R>` -- a real process, not a mock of the VM), and
   failing tests emit the same incident bundle production crashes get.
+- **`#[dreamvm::test]`** (walk-adopted): the tokio::test-feel
+  attribute -- `#[dreamvm::test] fn t(vm: &Vm)` expands to a plain
+  `#[test]` wrapping `Vm::boot_test(|vm| ..)`, killing the per-test
+  `Vm::headless()` boilerplate. Low-risk expansion, proven shape.
 - **Peer nodes (multi-node native tests).** The OTP 25+ `peer` model,
   natively: `Peer::start()` boots a second dreamvm node whose lifetime
   is BOUND to the test process (leak-proof -- the peer dies with its

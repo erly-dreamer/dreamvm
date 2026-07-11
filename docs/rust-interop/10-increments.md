@@ -54,9 +54,9 @@ sequences them.
   traits (renamed from the shipped pair), derives emitting both, the
   borrow law enforced (slot borrows block suspends). This is the
   load-bearing type-system increment; get it reviewed hard. The
-  type-skeleton spike (`~/dream-skeleton-spike-disk`, 11/11 tribunal)
+  type-skeleton spike (`spikes/type-skeleton`, tribunal-guarded)
   seeds its ui-test suite: promote the P1-P6/F1-F5 trybuild cases
-  verbatim. The MACRO spike (`~/dream-macro-spike-disk`, working
+  verbatim. The MACRO spike (`spikes/macro-grammar`, working
   derives + 9-case error-quality matrix) seeds the derive
   implementation: its six frozen grammar rules (`02`/`06`), the
   Foreign adjudication (enforcement = `Delivery` + exhaustiveness; the
@@ -116,8 +116,14 @@ sequences them.
   native-await half (over A5) is exercised by its v0.8-gating
   consumer, the in-scheduler specialist (the async/thread tiers never
   touch the await seam -- `03` "Who may suspend"); `recv_refs` itself
-  surfaces on the `Fiber` handle with D3. Includes the receive idioms
-  (stash, priority-prefix, drain-at-shutdown) as documented patterns +
+  surfaces on the `Fiber` handle with D3. Walk-adopted surface rides
+  along: POLE-GENERIC `ReplyTo::reply` (a NoSuspend callback must
+  reply -- walk-caught fix), `recv_for`/`Flow::NoReplyTimeout` idle
+  timeouts, `#[derive(Request)]` + `#[reply(T)]`, `const NAME` on
+  service types, and the C1/C2 design task of threading a
+  `ServiceClient` into callback contexts (the callback tier's
+  outbound-call spelling -- `01`). Includes the receive idioms (stash,
+  priority-prefix, drain-at-shutdown) as documented patterns +
   examples. [M]
 - **C3 (CP) `eval` + the `Node` handle.** The eval helper (alias reply,
   monitor, teardown -- R4), `Node::{send, call, eval, spawn}` + blocking
@@ -171,7 +177,7 @@ no tier ships fire-and-forget spawn.
   `&mut Fiber` handle, pinning + the non-stealable flag (R5), generous
   default stacks + per-spec `stack_size` + debug red-zone probe, the
   suspend verbs binding to A5/A6/C3. Ships at experimental stability;
-  the spike artifacts (~/dream-fiber-spike-disk) become its regression
+  the spike artifacts (`spikes/fiber-corosensei`) become its regression
   seeds. NOT on the acceptance critical path (element 8 is
   non-gating). [L]
 

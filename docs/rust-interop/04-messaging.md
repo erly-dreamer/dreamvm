@@ -74,7 +74,11 @@ thread), `Vm::call_typed` (tests) -- and by Elixir as a plain
 (a typed reply port -- the receiver answers without knowing who asked
 or what language they speak): `from.reply(env, value)` in-VM,
 `from.reply_via(&node, value)` off-VM. Deferred reply = keep the
-`ReplyTo` and answer later; no machinery. On the wire this is the
+`ReplyTo` and answer later; no machinery. `reply` is POLE-GENERIC
+(`reply<S: Pole>(&mut Env<'_, S>, ..)`) -- replying is a SEND, not a
+suspend, so a Home-1 callback holding a `NoSuspend` env replies
+exactly like a fiber does (walk-caught fix; a suspend-gated reply
+would have been a compile wall on the callback tier). On the wire this is the
 alias-backed gen_call idiom (`{'$gen_call', {alias-From}, Msg}`), so
 late replies after a caller timeout drop silently, BEAM-faithfully.
 (Naming note: the type is `ReplyTo`, not the archive's `From` -- a
@@ -202,6 +206,12 @@ shapes.)
 
 ## Receive idioms (documented, not primitives)
 
+- **Idle timeout (the `{noreply, State, Timeout}` analog):** the fiber
+  spelling is `fib.recv_for(deadline) -> Result<Delivery<T>, Idle>` --
+  adjudicated over a defaulted `recv(Deadline)` argument because the
+  common `recv()` stays argument-free and the timeout is an explicit
+  `Err(Idle)` arm, not a sentinel value. The callback tier's spelling
+  is `Flow::NoReplyTimeout(ms)`. Both walk-verified.
 - **Stash:** keep a `Vec<Delivery<T>>` of not-now messages, drain it on
   state change. The gen_statem-postpone shape in five lines of user
   code.

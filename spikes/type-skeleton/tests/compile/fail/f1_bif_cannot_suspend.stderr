@@ -1,0 +1,22 @@
+error[E0277]: a `#[bif]` body cannot suspend
+  --> tests/compile/fail/f1_bif_cannot_suspend.rs:10:9
+   |
+10 |     env.call(peer, Validate { zone: 1 }); // ERROR: a BIF cannot suspend
+   |         ^^^^ this is a `BifEnv` (`Env<NoSuspend>`); it has no suspend verbs
+   |
+   = help: the trait `IsSuspendable` is not implemented for `NoSuspend`
+   = note: a BIF expresses waiting through its RETURN VALUE (a trap future), never by parking the scheduler thread.
+   = note: move suspending work (`call`/`eval`/`sleep`/...) into a fiber body or an in-scheduler native-receive context, whose `Env` is `CanSuspend`.
+help: the trait `IsSuspendable` is implemented for `CanSuspend`
+  --> src/lib.rs
+   |
+   | impl IsSuspendable for CanSuspend {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `Env::<'a, S>::call`
+  --> src/lib.rs
+   |
+   |     pub fn call<R: Request>(&mut self, to: impl IntoDest, req: R) -> Result<R::Reply, CallError>
+   |            ---- required by a bound in this associated function
+   |     where
+   |         S: IsSuspendable,
+   |            ^^^^^^^^^^^^^ required by this bound in `Env::<'a, S>::call`
