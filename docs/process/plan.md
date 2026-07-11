@@ -88,21 +88,24 @@ Option::Encode guard, C4's 5 import-matrix cases; sweep 9803/9803,
 pushed). IN FLIGHT: **B2 codec coverage** (opus lane, slot-2 --
 containers/bignums/IoData/encode-legibility + the improper-list
 hand-off; brief brief-lane-b2-codec-coverage.md; encode-legibility
-is its one STOP-permitted piece). B2 closes Phase B. Cap lifted to
-4 lanes: **wave 3 DISPATCHED** -- lane-c1 (slot-3, erly-core wiring;
-dual-repo via the erly POOL checkout, supervisor-semantics half is
-evidence-gathering for the orchestrator's adjudication), lane-c6
-(slot-4, the C1/C2/C3-independent wraps bundle: persistent_term read,
-fun-apply exposure, register/whereis, process flags, IntoDest
-global/via), lane-e2 (slot-1, Tier-0 registry formalization). Briefs
-in the session scratchpad. Mid-flight adjudication CONFIRMED for B2:
-Vec<T>=list (coherence-forced; the anti-shadow-type law picks it),
-owned binary = Bytes newtype (converges with encode-legibility;
-serde_bytes-precedented), String stays binary; riders: loud
-convention docs + a reserved DVM-L lint id for the Vec<u8> footgun.
-NEXT after these land: C2 surface design FABLE-in-loop per
-`orchestration.md` "v0.8 model assignment"; 04-messaging.md carries
-the ratified design to pin signatures from.
+is its one STOP-permitted piece). **PHASE B CLOSED** (B2 landed
+with the coherence-forced wire convention: Vec<T>=list, owned binary
+= Bytes, String=binary -- loud convention docs + DVM-L050 reserved;
+one fixture casualty caught by the sweep and retyped to Bytes).
+**Wave 3: C6's independent bundle + E2 LANDED and pushed** (C6:
+persistent_term read, typed register/whereis/unregister, process
+flags; IntoDest global/via MOVED to C2 per the lane's OTP finding.
+E2: interception-as-registry-data + collision/drift, the -vsn
+fingerprint realization, the native_info layering breadcrumb).
+IN FLIGHT: **lane-c1 only** (erly-core wiring; its erly branch
+c1-core-extensions lives on the SHARED live erly -- see
+orchestration.md "The erly topology"; supervisor-semantics evidence
+= orchestrator adjudication at landing). NEW SDK increments from
+owner framing: C1b supervision-tree authoring sugar, C3b the
+dreamvm-native SDK crate, E3's Rust-facing introspection twin.
+NEXT after C1: C2 surface design FABLE-in-loop (04-messaging.md
+pins signatures; inherits IntoDest global/via + the F2/F3 tribunal
+cases); then C1b/C3b/C3 per orchestration.md.
 
 **Model routing (session orchestrator = fable).** Ceiling-or-horizon
 items stay in the orchestrator loop or go to fable subagents:
