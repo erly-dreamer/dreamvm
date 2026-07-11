@@ -152,9 +152,14 @@ runtime default + lent handle; E7 inherits the seam). **C3 COMPLETE + PUSHED**
 fixed wire at ~3us hops; the two-mode HeadlessVm runtime E7 inherits
 verbatim; the LiveVm facade cluster closing B5's deferral; the one
 follow-on = the 06-imports instructions:u re-pin, a perf-stat task).
-ZERO lanes out. NEXT: the Phase-C fan-out -- C4 typed imports
-(+C5 R6-inline rider) and C2b typed callback boundary as lanes; C7
-behind them; then D1/D2; D3 fiber core = fable-in-loop.
+C3's final rider (the C3b scaffolding collapse -- dreamvm-native
+tests at ONE dev-dep) pushed with record 9886/9886 (main 5e4791d4).
+IN FLIGHT: **lane-c4** (typed imports + C5 R6-inline rider, slot-2)
+and **lane-c2b** (the typed callback boundary, slot-4) -- the
+Phase-C fan-out; briefs in the session scratchpad. NEXT on their
+landing: C7 (+ pg exit-route + C6 dist wraps) lanes; then D1/D2;
+D3 fiber core = fable-in-loop; then E-phase; E5 = fable
+orchestrates.
 =======
 in 10-increments). ZERO lanes out. **C3 EVAL HALF LANDED** (3 commits,
 fully tested, NOT yet pushed): `HostOp::{Eval,CancelEval}` + the
