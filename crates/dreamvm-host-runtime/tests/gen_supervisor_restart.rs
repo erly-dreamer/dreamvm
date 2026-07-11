@@ -32,7 +32,7 @@ use erly_etf::Term as EtfTerm;
 use erly_genserver_core::{CallReply, CastReply, GenServer, InfoReply};
 use erly_node_substrate::GenCallEnvelope;
 use erly_supervisor_host_core::{
-    ChildSpec, ChildType, Modules, RestartStrategy, RestartType, Shutdown,
+    AutoShutdown, ChildSpec, ChildType, Modules, RestartStrategy, RestartType, Shutdown,
 };
 use erly_symbols::{Atom, Pid as ErlPid};
 use tokio::runtime::Runtime;
@@ -136,6 +136,7 @@ fn one_for_one_supervisor_restarts_a_crashed_child() {
         RestartStrategy::OneForOne,
         5,
         60,
+        AutoShutdown::Never,
         vec![SupervisedChildSpec { spec, factory }],
         rt.handle(),
     );
@@ -212,6 +213,7 @@ fn supervisor_restarts_the_child_more_than_once() {
         RestartStrategy::OneForOne,
         5,
         60,
+        AutoShutdown::Never,
         vec![SupervisedChildSpec { spec, factory }],
         rt.handle(),
     );
@@ -333,6 +335,7 @@ fn repeated_restart_failure_counts_against_intensity_and_stops_the_supervisor() 
         RestartStrategy::OneForOne,
         2,
         60,
+        AutoShutdown::Never,
         vec![SupervisedChildSpec { spec, factory }],
         rt.handle(),
     );
@@ -417,6 +420,7 @@ fn a_panicking_child_factory_is_caught_not_a_scheduler_death() {
         RestartStrategy::OneForOne,
         2,
         60,
+        AutoShutdown::Never,
         vec![SupervisedChildSpec { spec, factory }],
         rt.handle(),
     );

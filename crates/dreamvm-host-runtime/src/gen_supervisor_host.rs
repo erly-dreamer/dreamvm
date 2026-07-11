@@ -56,7 +56,9 @@ use dreamvm_sched::{ChildSpawnError, Scheduler, SpawnChildRequest};
 use dreamvm_term::Term as DreamTerm;
 use erly_etf::Term as EtfTerm;
 use erly_node_substrate::{SubstrateEvent, try_from_down_object};
-use erly_supervisor_host_core::{ChildSpec, RestartStrategy, SupervisorHost, SupervisorHostError};
+use erly_supervisor_host_core::{
+    AutoShutdown, ChildSpec, RestartStrategy, SupervisorHost, SupervisorHostError,
+};
 use erly_symbols::{Atom, Pid as ErlPid};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -125,18 +127,21 @@ impl RustProcess for SupervisedSupervisor {
 /// `strategy` is `one_for_one` / `one_for_all` / `rest_for_one` (the named
 /// strategies; `simple_one_for_one` dynamic children are a follow-up).
 /// `max_restarts` / `max_seconds` are the OTP restart-intensity bounds.
-/// `children` are the initial children, started in order at spawn. `name`, if
-/// `Some`, registers the supervisor under that name.
+/// `auto_shutdown` is the OTP-24 `auto_shutdown` flag (`never` for the
+/// classic behaviour). `children` are the initial children, started in order at
+/// spawn. `name`, if `Some`, registers the supervisor under that name.
 ///
 /// The children are started asynchronously by the drive task (each through the
 /// scheduler spawn seam), so this returns as soon as the supervisor process is
 /// installed; a caller polling the scheduler drives the initial child spawns.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_supervisor(
     sched: &mut Scheduler,
     name: Option<Atom>,
     strategy: RestartStrategy,
     max_restarts: u32,
     max_seconds: u64,
+    auto_shutdown: AutoShutdown,
     children: Vec<SupervisedChildSpec>,
     runtime: &Handle,
 ) -> ErlPid {
@@ -183,6 +188,7 @@ pub fn spawn_supervisor(
             strategy,
             max_restarts,
             max_seconds,
+            auto_shutdown,
             children,
         ),
     );
@@ -359,6 +365,7 @@ async fn drive(
     strategy: RestartStrategy,
     max_restarts: u32,
     max_seconds: u64,
+    auto_shutdown: AutoShutdown,
     children: Vec<SupervisedChildSpec>,
 ) {
     // Keep the raw HostOp sender + a pid copy for the supervisor's own
@@ -375,6 +382,13 @@ async fn drive(
         max_restarts,
         max_seconds,
     );
+    // OTP-24 auto_shutdown flag. `set_auto_shutdown` only rejects
+    // simple_one_for_one (which this named-child seam never spawns), so a
+    // rejection here is a caller bug: log it and fall back to the OTP-default
+    // `never` rather than silently claiming a policy that did not take.
+    if let Err(e) = sup.set_auto_shutdown::<dreamvm_node_substrate::SubstrateError>(auto_shutdown) {
+        tracing::error!(error = %e, "supervisor: auto_shutdown rejected, staying never");
+    }
     let mut starters: HashMap<Atom, ChildFactory> = HashMap::new();
 
     // Initial starts, in order (through the scheduler spawn seam).

@@ -61,6 +61,7 @@ mod handle;
 mod io_host;
 mod net_kernel_host;
 mod supervise;
+mod supervisor_spec;
 mod task;
 
 // ADR 0015 C7: the code_server query host. `install_code_host` is the K-C C-4
@@ -87,6 +88,14 @@ pub use gen_server_host::{SupervisedGenServer, spawn_gen_server};
 pub use gen_supervisor_host::{
     ChildFactory, SupervisedChildSpec, SupervisedSupervisor, spawn_supervisor,
 };
+// v0.8 C1b: supervision-tree authoring sugar over the C1 machinery. The
+// `SupervisorSpec` builder + `Child` kinds, plus the OTP spec vocabulary
+// re-exported from `erly-supervisor-host-core` so the surface is self-contained
+// (curated into the C3b SDK prelude later).
+pub use erly_supervisor_host_core::{
+    AutoShutdown, ChildType, Modules, RestartStrategy, RestartType, Shutdown,
+};
+pub use supervisor_spec::{BeamMfa, Child, SpecError, SupervisorSpec};
 // ADR 0015 C10: the global_name_server local-registry host. `install_global_host`
 // is the K-C C-4 boot installer with the query hatch wired for the
 // dead-pid-frees-the-name liveness gate.
