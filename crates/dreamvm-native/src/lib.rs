@@ -136,7 +136,8 @@ pub mod process {
     //! handle (increment C3) in production -- the SDK re-exports the types so
     //! a factory closure can be spelled, but does not own VM construction.
     pub use dreamvm_host_runtime::{
-        ChildFactory, SupervisedChildSpec, spawn_gen_server, spawn_supervisor,
+        CallError, ChildFactory, EvalError, Node, SendError, SpawnError, SupervisedChildSpec,
+        spawn_gen_server, spawn_supervisor,
     };
     pub use dreamvm_sched::{ChildSpawnError, Scheduler};
     pub use erly_etf::Term as EtfTerm;

@@ -61,6 +61,14 @@ pub struct LiveVm {
 }
 
 impl LiveVm {
+    /// Boot a persistent VM with an EMPTY module set (no OTP, no `.beam`) --
+    /// enough for a native-only surface (a Rust gen_server + `Node` calls). The
+    /// convenience over `LiveVm::start(dreamvm::Vm::new())` so a consumer needs no
+    /// `dreamvm` dependency of its own.
+    pub fn headless() -> Self {
+        Self::start(dreamvm::Vm::new())
+    }
+
     /// Boot a persistent VM from a loaded [`dreamvm::Vm`], installing the message
     /// sink under a well-known registered name.
     pub fn start(vm: dreamvm::Vm) -> Self {

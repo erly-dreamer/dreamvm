@@ -1949,23 +1949,17 @@ dependencies = [
 name = "dreamvm-native"
 version = "0.6.0"
 dependencies = [
- "dreamvm-atom-table",
- "dreamvm-bif-erlang",
  "dreamvm-bif-traits",
  "dreamvm-host-runtime",
- "dreamvm-mailbox",
  "dreamvm-messaging",
  "dreamvm-nif",
- "dreamvm-process",
  "dreamvm-sched",
- "dreamvm-term",
  "dreamvm-test",
  "erly-etf",
  "erly-genserver-core",
  "erly-node-substrate",
  "erly-supervisor-host-core",
  "erly-symbols",
- "tokio",
 ]
 
 [[package]]

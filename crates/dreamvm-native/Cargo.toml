@@ -33,17 +33,12 @@ erly-symbols = { workspace = true }
 erly-supervisor-host-core = { workspace = true }
 
 [dev-dependencies]
-# The dev-dependency companion pointed at from the docs (the out-of-tree
-# embedded-VM facade).
+# The ONE dev-dependency: the out-of-tree embedded-VM facade. The end-to-end
+# smoke test boots a `LiveVm`, spawns the prelude-defined gen_server through the
+# `Node` handle, and calls it -- no raw `Scheduler` / `$gen_call` machinery, so
+# the manual harness deps (atom-table / bif-erlang / process / mailbox / term /
+# tokio) are gone. The "one dependency" promise now holds in the tests too.
 dreamvm-test = { path = "../dreamvm-test" }
-# The existing gen_server test machinery: boot a real Scheduler and drive the
-# `$gen_call` wire round trip (the same harness gen_server_roundtrip uses).
-dreamvm-atom-table = { path = "../dreamvm-atom-table" }
-dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
-dreamvm-process = { path = "../dreamvm-process" }
-dreamvm-mailbox = { path = "../dreamvm-mailbox" }
-dreamvm-term = { path = "../dreamvm-term" }
-tokio = { workspace = true }
 
 [lints]
 workspace = true

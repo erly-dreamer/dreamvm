@@ -115,15 +115,22 @@ Third-party native crates test themselves without booting a cluster:
   same codec.
 - `vm.load_beam(bytes)` accepts wrapper modules so Tier-0 interception
   is testable end to end.
-- Protocol assertions (`assert_received`, `assert_no_message` at a
-  `drain()` quiescence point) and kill (`vm.kill` runs the owner-down
-  sweep) -- these need a PERSISTENT scheduler, which the shipped `Vm`
-  (stateless per-call execution) does not expose; they land WITH the
-  persistent-headless-boot seam C3's `Node` handle requires anyway
-  (B5 adjudication -- the facade never re-implements boot wiring).
-  Scripted responders (`stub_server::<R>` -- a real process, not a
-  mock of the VM) follow C2's `Request`; failing tests emit the same
-  incident bundle production crashes get once E3's enrichment exists.
+- Protocol assertions (`assert_received` / `try_received` /
+  `assert_no_message` at a `drain()` quiescence point) and kill
+  (`kill(pid)` runs the owner-down sweep) -- **LANDED v0.8 C3 as
+  `dreamvm_test::LiveVm`.** These need a PERSISTENT scheduler, which the
+  stateless `Vm` (per-call execution) does not expose, so they land on
+  C3's persistent-headless-boot seam (`Vm::build_persistent_scheduler` +
+  `HeadlessVm`) that the `Node` handle requires anyway -- the facade
+  never re-implements boot wiring (B5 adjudication). `LiveVm::headless()`
+  boots it and installs a native message-SINK `RustProcess`; a term
+  delivered to the sink is forwarded to a channel the facade drains, so
+  the assertion is a plain receive rather than an off-thread mailbox
+  read. Scripted responders (`stub_server::<R>` -- a real process, not a
+  mock of the VM) following C2's `Request` remain a follow-on (a
+  Node-spawned gen_server already serves the same role today); failing
+  tests emit the same incident bundle production crashes get once E3's
+  enrichment exists.
 - A virtual clock (`advance_ms`) -- DEFERRED to the deterministic-sim
   time-model design (B5 adjudication): the shipped time source is an
   ambient `now_ms()` read at 15+ sites, and a piecemeal

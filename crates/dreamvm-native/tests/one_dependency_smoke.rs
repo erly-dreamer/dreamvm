@@ -10,13 +10,11 @@
 //!    prelude and nothing else.
 //!
 //! 2. `end_to_end` -- a `GenServer` service DEFINED with only prelude imports,
-//!    SPAWNED via the prelude's `spawn_gen_server`, and CALLED through a real
-//!    `gen_server:call` wire round trip. The scheduler bootstrap and the
-//!    `$gen_call` term construction are the EXISTING test machinery (the same
-//!    harness `dreamvm-host-runtime`'s `gen_server_roundtrip` uses) -- the
-//!    embedder's surface, pending the persistent-Vm / `Node` handle seam
-//!    (`docs/rust-interop/07-assembly.md`). The AUTHOR's code names nothing but
-//!    the prelude.
+//!    SPAWNED through the `Node` handle, and CALLED with `Node::call_blocking`.
+//!    The embedder's surface is now the persistent-Vm facade
+//!    (`dreamvm_test::LiveVm`, the ONE dev-dependency) + the prelude's `Node`:
+//!    no hand-rolled `Scheduler` bootstrap, no `$gen_call` term construction (the
+//!    v0.8 C3 collapse). The AUTHOR's code names nothing but the prelude.
 
 // ===========================================================================
 // Proof 1: the author surface is nameable from the prelude alone.
@@ -138,11 +136,18 @@ mod end_to_end {
         }
 
         fn handle_call(state: Self::State, envelope: GenCallEnvelope) -> CallReply<Self::State> {
+            // Requests arrive as the codec tagged-tuple shapes the `Get` / `Add`
+            // Request types encode to: `{get}` and `{add, N}`.
             match &envelope.request {
-                EtfTerm::Atom(a) if a.as_str() == "get" => CallReply::Reply {
-                    reply_term: EtfTerm::Integer(state as i32),
-                    state,
-                },
+                EtfTerm::Tuple(els)
+                    if els.len() == 1
+                        && matches!(&els[0], EtfTerm::Atom(a) if a.as_str() == "get") =>
+                {
+                    CallReply::Reply {
+                        reply_term: EtfTerm::Integer(state as i32),
+                        state,
+                    }
+                }
                 EtfTerm::Tuple(els)
                     if els.len() == 2
                         && matches!(&els[0], EtfTerm::Atom(a) if a.as_str() == "add") =>
@@ -174,127 +179,51 @@ mod end_to_end {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // The EXISTING test machinery (the embedder's surface): boot a real
-    // Scheduler and drive the `$gen_call` wire round trip. Not author surface.
-    // -----------------------------------------------------------------------
-    use std::time::Duration;
+    /// `{add, N}` -- the codec tagged tuple the `Counter` matches; reply `i64`.
+    #[derive(Encode, Decode, Request, Clone)]
+    #[term(tuple)]
+    #[reply(i64)]
+    struct Add {
+        n: i64,
+    }
 
-    use dreamvm_atom_table::AtomTable;
-    use dreamvm_bif_erlang::BifTable;
-    use dreamvm_mailbox::RecvResult;
-    use dreamvm_process::{ProcessStatus, RegName, SpawnOpts};
-    use dreamvm_term::{AtomIndex, ReprView, Term as DreamTerm};
-    use erly_symbols::Ref as ErlRef;
-    use tokio::runtime::Runtime;
-
-    const NODE: &str = "dream@127.0.0.1";
+    /// `{get}` -- the tag-only request; reply `i64`.
+    #[derive(Encode, Decode, Request, Clone)]
+    #[term(tuple)]
+    #[reply(i64)]
+    struct Get {}
 
     fn atom(s: &str) -> Atom {
         Atom::from_utf8(s.as_bytes()).expect("valid atom")
     }
 
-    fn atom_term(s: &str) -> DreamTerm {
-        DreamTerm::atom_indexed(AtomIndex::pack(atom(s), 0, 0))
-    }
-
-    fn runtime() -> Runtime {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("runtime builds")
-    }
-
-    fn whereis(sched: &Scheduler, name: &str) -> Pid {
-        match sched
-            .process_table()
-            .whereis_name(&AtomIndex::pack(atom(name), 0, 0))
-        {
-            Some(RegName::Pid(p)) => p,
-            other => panic!("{name} must resolve to a pid, got {other:?}"),
-        }
-    }
-
-    /// A `gen_server:call(server, request)` round trip; returns the int reply.
-    fn call_int(sched: &mut Scheduler, server: &Pid, request: DreamTerm, seq: u32) -> i64 {
-        let caller = sched.process_table_mut().spawn(SpawnOpts::default());
-        sched.process_table_mut().get_mut(&caller).unwrap().status = ProcessStatus::Waiting;
-        let mref = ErlRef::new(atom(NODE), 0, &[seq, 0, 0]).expect("ref");
-
-        // The exact `{'$gen_call', {Caller, Mref}, Request}` wire term.
-        let envelope = DreamTerm::tuple(vec![
-            atom_term("$gen_call"),
-            DreamTerm::tuple(vec![
-                DreamTerm::pid(dreamvm_term::Pid::new(caller.clone())),
-                DreamTerm::reference(dreamvm_term::Ref::new(mref.clone())),
-            ]),
-            request,
-        ]);
-        assert!(
-            sched.process_table_mut().send(server, envelope),
-            "gen_call must enqueue into the server's mailbox"
-        );
-
-        for _ in 0..400 {
-            let _ = sched.run_one();
-            let proc = sched
-                .process_table_mut()
-                .get_mut(&caller)
-                .expect("caller alive");
-            if let RecvResult::Consumed(msg) = proc.inbox.try_receive(|t| {
-                matches!(t.view(), ReprView::Tuple(p) if p.len() == 2
-                    && matches!(p[0].view(), ReprView::Ref(r) if r.inner() == &mref))
-            }) {
-                let ReprView::Tuple(pair) = msg.view() else {
-                    unreachable!("matched a 2-tuple")
-                };
-                return match pair[1].view() {
-                    ReprView::Int(n) => n,
-                    other => panic!("expected an integer reply, got {other:?}"),
-                };
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        panic!("reply never reached the caller");
-    }
-
+    // The embedder's surface, prelude + dreamvm-test only: boot a live VM, spawn
+    // the prelude-defined gen_server through the `Node` handle, and CALL it -- no
+    // hand-rolled `$gen_call` wire, no raw `Scheduler` drive. (`spawn_gen_server`
+    // is also blocking, so this stays a synchronous `#[test]`: the async surface
+    // is `Node::call` / `send`, exercised in `dreamvm-host-runtime`.)
     #[test]
     fn a_prelude_defined_gen_server_answers_a_real_gen_server_call() {
-        let rt = runtime();
-        let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+        let vm = dreamvm_test::LiveVm::headless();
+        let node = vm.node().clone();
 
-        // Spawn through the prelude's `spawn_gen_server`.
-        let pid =
-            spawn_gen_server::<Counter>(&mut sched, atom("counter"), EtfTerm::Nil, rt.handle())
-                .expect("spawn counter");
-        assert_eq!(
-            pid,
-            whereis(&sched, "counter"),
-            "the service registers under its name atomically"
-        );
+        node.spawn_gen_server::<Counter>(atom("counter"), EtfTerm::Nil)
+            .expect("spawn counter through the Node");
 
-        // {add, 5} -> 5, {add, 7} -> 12, get -> 12: a real call round trip.
+        // {add, 5} -> 5, {add, 7} -> 12, get -> 12: real call round trips, typed.
         assert_eq!(
-            call_int(
-                &mut sched,
-                &pid,
-                DreamTerm::tuple(vec![atom_term("add"), DreamTerm::from(5_i64)]),
-                1,
-            ),
-            5
+            node.call_blocking(atom("counter"), Add { n: 5 })
+                .expect("add 5"),
+            5_i64
         );
         assert_eq!(
-            call_int(
-                &mut sched,
-                &pid,
-                DreamTerm::tuple(vec![atom_term("add"), DreamTerm::from(7_i64)]),
-                2,
-            ),
-            12
+            node.call_blocking(atom("counter"), Add { n: 7 })
+                .expect("add 7"),
+            12_i64
         );
-        assert_eq!(call_int(&mut sched, &pid, atom_term("get"), 3), 12);
-
-        drop(rt);
+        assert_eq!(
+            node.call_blocking(atom("counter"), Get {}).expect("get"),
+            12_i64
+        );
     }
 }
