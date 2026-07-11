@@ -147,11 +147,14 @@ alias-form tags through the registry -- the late-reply hygiene
 divergence FIXED with both new tests; Node::call/send proven against
 real supervised servers over HeadlessVm). Runtime enabler
 ADJUDICATED from 14-embedding's ratified two-mode contract (own
-runtime default + lent handle; E7 inherits the seam). lane-c3
-continues task #40's remainder: the HeadlessVm runtime + spawn +
-measured Notify + resolver + facade cluster + bench. NEXT after C3
-completes: C2b/C4/C5/C7 lanes over its substrate; then D1/D2; D3
-fiber core = fable.
+runtime default + lent handle; E7 inherits the seam). **C3 COMPLETE + PUSHED**
+(the full off-VM surface: eval/call/send/spawn/resolve over the
+fixed wire at ~3us hops; the two-mode HeadlessVm runtime E7 inherits
+verbatim; the LiveVm facade cluster closing B5's deferral; the one
+follow-on = the 06-imports instructions:u re-pin, a perf-stat task).
+ZERO lanes out. NEXT: the Phase-C fan-out -- C4 typed imports
+(+C5 R6-inline rider) and C2b typed callback boundary as lanes; C7
+behind them; then D1/D2; D3 fiber core = fable-in-loop.
 =======
 in 10-increments). ZERO lanes out. **C3 EVAL HALF LANDED** (3 commits,
 fully tested, NOT yet pushed): `HostOp::{Eval,CancelEval}` + the
