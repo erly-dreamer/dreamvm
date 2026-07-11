@@ -660,6 +660,18 @@ means isolation is incomplete).
   JITMemoryProvider backlog item) for the AOT'd corpus. M-to-L after
   A1. Source->native-without-a-VM (the Lumen road) stays OUT:
   breaks hot-reload; BEAM-compat is non-negotiable.
+  BOOT-COST ANATOMY (steward adjudication 2026-07-11): the payoff
+  targets SHORT-LIVED invocations, not servers -- daemon boot is
+  already ~7x FASTER than OTP, but the tooling/CLI persona (Gleam
+  DIV-2: ~1.2s vs OTP ~0.1s per `erl -eval` spawn) is dominated by
+  interpreted boot-script execution + per-module disasm/lower, which
+  build-time AOT eliminates. AOT also MITIGATES A1's new
+  load-time-compile cost (Cranelift is slower than BeamAsm's
+  single-pass assembler). Binary size GROWS (native is 3-10x
+  bytecode, and bytecode/IR stays for the deopt/trace tier):
+  scope = AOT the BOOT SET first (~the modules the boot path
+  touches), mmap the native section so unused code costs file size
+  not RSS.
 - **[Deployment]** WASM / embedded / unikernel deployment targets -- a Rust BEAM VM could target these in the beyond-BEAM era; parked, not declined.
 - **[Stdlib]** Collapse the duplicated dist-leg sequence: `serve_on_demand_dist_step` (`daemon_cmd.rs`) inlines the same accept/flush/poll/disconnect legs as `run_until_signal`; extract a shared `serve_dist_step(node, scheduler)` when a clean acceptance gate (liveview + multi-node Phoenix) is available to re-validate the daemon loop. See `b1-net-kernel-start-on-demand-dist.md`.
 - **[Substrate]** Boot-driver "retry on Drained" special-case accretion: the synchronous boot driver (`boot_executor`/`drive_until_exit`) answers "quiescent vs waiting on external IO/timers" with an ad-hoc, growing retry-on-`Drained` list (trap futures, sockets, ports, receive-timer); a unified "any process parked on an unresolved external condition -> not done" predicate is cleaner. Cleanliness-only (not a bug). See `design-review-2026-06-15.md` #2.
