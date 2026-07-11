@@ -93,6 +93,66 @@ Everything else is parallelizable library/tooling work. Stage the demo
 accordingly: seams first (elements 1-6 on one node), survival beats
 second (3-node + kill + roll).
 
+## The showcase demo (non-gating): "Hello, Mike"
+
+Separate from the acceptance test: a remake of the Erlang-the-Movie
+phone-call scene, modernized so the crash lands in native code and
+the fix is still a live reload. This is the story demo -- it gates
+nothing, and it exists because it demonstrates the seam thesis in
+ninety seconds better than any document.
+
+The scene: Alice and Bob are on a video call through a DREAM node.
+Each stream's encoding runs in a Rust `HwEncoder` process
+(hardware-assisted -- VAAPI-class; an honest software fallback keeps
+the demo portable); audio runs through a SEPARATE process; an Elixir
+`CallSession` gen_server owns signaling and builds the encoder
+parameters. The bug is Elixir-side, and deliberately so -- parameter-
+building is churny session logic, which the seam puts on the
+reloadable side on purpose.
+
+1. Bob shares his screen. `CallSession` rebuilds encode params and
+   forwards the client-reported dimensions WITHOUT the align-to-even
+   fixup H.264 requires. The params are well-typed (`Decode` passes --
+   the type was fine) but semantically invalid (`height: 607`):
+   honest, because types catch what types can catch, and supervision
+   catches the rest.
+2. The encoder's hardware init rejects the odd dimension; the process
+   exits `{shutdown, {encoder_init, {invalid_dimensions, 1080, 607}}}`
+   -- a TYPED exit, not a mystery. The supervisor restarts it; the
+   restart pulls the same bad params from session state; a crash LOOP
+   begins, and crash-loop re-arming (`08`) brings the second crash up
+   with deeper diagnostics. Bob's video tile freezes.
+   **The audio keeps flowing. The call does not drop.** (Isolation is
+   the first punchline: on a NIF architecture this scene ends with a
+   dead node and two dropped calls.)
+3. Mike attaches iex to the LIVE node. The crash report is
+   proc_lib-shaped (`initial_call {dreamvm_native, HwEncoder, 0}`,
+   the `Inspect`-rendered state showing `last_params`, the stitched
+   trace with its `{dream_boundary, ...}` frame). He puts `:dbg` on
+   the freshly-restarted Rust pid and WATCHES the bad
+   `{set_params, %{width: 1080, height: 607}}` message arrive from
+   the `CallSession` pid -- message tracing on a native process, live.
+4. The bug is three lines in `CallSession.build_params/1`. Mike fixes
+   it, compiles, hot-loads the module on the running node. The next
+   parameter update flows through the fixed code; the supervisor's
+   next restart hands the encoder valid params; Bob's video resumes
+   mid-call. Alice: "you're back."
+5. The closing card writes itself: *the crash was in native code; the
+   fix was a live reload; the call outlived both.*
+
+What the demo is actually demonstrating, beat by beat: panic/exit
+isolation across the boundary (2), the observability chapter doing
+real forensic work (3), the seam thesis -- churny logic lives on the
+reloadable side, and the native side's job is to fail loudly, safely,
+and legibly (4). And the honest contrast belongs in the narration: had
+the bug been in the RUST half, the fix would have been a rolling
+restart with state handoff -- slower than a reload, faster than an
+outage, and the call still wouldn't drop.
+
+Builds after E3 + D1 (it needs the observability surfaces and a
+service-tier encoder); non-gating; the artifact is a recorded
+ninety-second screen capture plus the runnable repo.
+
 ## What is deliberately NOT in the test
 
 Grains/virtual actors, WASM plugins, deterministic sim, dev-mode
