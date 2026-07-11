@@ -75,13 +75,18 @@ scoped nextest override, verified under the reproducing conditions.
 **CONCURRENCY CAP (Daniel): max 2 subagent lanes** until quota
 pressure eases.
 
-NEXT: **B1+B3 (TermRef/Decode/DecodeRef + typestate Env -- the
-borrow-law core) IN THE ORCHESTRATOR LOOP** per the model routing
-(seeds: spikes/type-skeleton ui-tests promoted verbatim,
-spikes/macro-grammar derives + six frozen rules; B4's PG gates stand
-under it). Then B2 (+ the improper-list hand-off) gated on B1.
-Phase C after; C3 carries the persistent-headless-boot seam + the
-facade assertion cluster (B5 adjudication).
+**B1 TRAIT CORE + B3 LANDED AND PUSHED (2026-07-11 night, both
+fable-in-loop):** TermRef/Decode/DecodeRef/Encode/ConvError +
+visible-copy rule + syntactic #[bif] decode dispatch; typestate Env
+(S: Pole 4th param, BifEnv/new_bif, sealed GAT carrier, the
+E0277-diagnostic encoding trybuild-pinned by promoted tribunal F1+F5;
+F2/F3 ride C2's arg-slot surface). Sweeps 9794 + 9796 all-green.
+IN FLIGHT: the B1 derive-rework lane (opus, slot-1 -- DecodeRef
+derive, Option-tolerance, untagged, error matrix; completes B1).
+NEXT: B2 (opus lane; + the improper-list hand-off) once the derive
+lands; then Phase C -- C2 surface design is FABLE-in-loop per
+`orchestration.md` "v0.8 model assignment" (the full-arc fable/opus
+table lives there + in the READ-FIRST memory).
 
 **Model routing (session orchestrator = fable).** Ceiling-or-horizon
 items stay in the orchestrator loop or go to fable subagents:
