@@ -301,16 +301,17 @@ sequences them.
     wall** on the landed path (vs the ~1ms backstop the Notify
     eliminates). The `06-imports` 0.8-0.9x re-pin stays instructions:u vs
     the gen_call hop (counters-not-wall) -- a `perf stat` follow-on.
-  - **THE ONE REMAINING ITEM: the dreamvm-test facade cluster**
-    (`assert_received`/`assert_no_message`/`drain`/`vm.kill` over a
-    persistent boot). Not runtime functionality -- test ergonomics --
-    and a distinct, dep-adding chunk: `dreamvm-test` (which today wraps
-    only the stateless `dreamvm::Vm`) gains deps on host-runtime + sched
-    + rust-process, a persistent-`HeadlessVm` facade, and a test-process
-    SINK (a native `RustProcess` forwarding each received term to a
-    `std::sync::mpsc` the facade drains -- the off-thread mailbox read
-    `assert_received` needs; `drain` = quiesce-and-wait; `vm.kill` =
-    `HostOp::TerminateLocal`). Clean follow-on commit.
+  - **STATUS UPDATE 3: C3 COMPLETE.** The final items landed: (9) the
+    `HeadlessVm` two-mode runtime per the ratified `14-embedding.md`
+    contract (`spawn` owns a runtime; `spawn_with_handle` takes a lent
+    one -- the shape E7's `Dream::start` inherits); (10) the dreamvm-test
+    facade cluster (`dreamvm-test::LiveVm` -- `assert_received` /
+    `try_received` / `assert_no_message` / `drain` / `kill` over a
+    persistent boot + a native message-sink `RustProcess`). The whole C3
+    surface -- eval, call, send, spawn, resolver, the reply fix, the
+    persistent boot, the two runtime modes, the Notify+bench, the facade
+    -- is landed and tested. The only follow-on is the `06-imports`
+    instructions:u re-pin (a `perf stat` A/B, not a code change).
 - **C4 (CP) Typed imports.** `#[beam_module]`/`#[import]`,
   `ImportError`, boot validation, reload re-check + stale-imports
   table, STRICT mode flag. Rider from the B1 derive lane: 5 of the
