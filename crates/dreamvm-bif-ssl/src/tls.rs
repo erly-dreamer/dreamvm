@@ -65,11 +65,11 @@ use dreamvm_node_substrate::NativeCallbackHandle;
 use erly_etf::Term as EtfTerm;
 
 use crate::atoms::{
-    atom_badarg, atom_cacerts, atom_closed, atom_einval, atom_enoent, atom_error,
-    atom_fail_if_no_peer_cert, atom_incompatible, atom_no_cert, atom_no_cert_or_key_specified,
-    atom_no_runtime, atom_nooptions, atom_not_a_proplist, atom_notsup, atom_ok, atom_options,
-    atom_sni_fun, atom_sni_hosts, atom_socket_options, atom_timeout, atom_verify, atom_verify_none,
-    atom_verify_peer,
+    atom_badarg, atom_binary, atom_cacerts, atom_closed, atom_einval, atom_enoent, atom_error,
+    atom_fail_if_no_peer_cert, atom_incompatible, atom_list, atom_no_cert,
+    atom_no_cert_or_key_specified, atom_no_runtime, atom_nooptions, atom_not_a_proplist,
+    atom_notsup, atom_ok, atom_options, atom_sni_fun, atom_sni_hosts, atom_socket_options,
+    atom_timeout, atom_verify, atom_verify_none, atom_verify_peer,
 };
 use dreamvm_resources::async_bif;
 use dreamvm_resources::socket_delivery::{self, ActiveMode, SocketKind};
@@ -7539,25 +7539,37 @@ fn validate_opt_entry(opt: &Term) -> Option<Term> {
 #[dreamvm_bif_macro::bif(module = "ssl", name = "getopts", arity = 2, cost = 5)]
 pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Exception> {
     // Non-#sslsocket{} socket argument: no clause matches in OTP.
-    match socket_term.view() {
-        ReprView::Resource(_) => {}
+    let rref = match socket_term.view() {
+        ReprView::Resource(r) => r.clone(),
         _ => return Err(function_clause()),
+    };
+
+    // LISTEN socket: OTP routes `#sslsocket{}` listeners to `tls_socket:getopts/3`
+    // (`lib/ssl/src/tls_socket.erl:236`), which returns `{ok, EmulatedOpts ++
+    // SocketOpts}` -- a fundamentally different assembly from the connected path.
+    // A listen `ResourceRef` never appears in the connected-socket table (distinct
+    // registration paths produce distinct pointers), so this check is
+    // order-independent. See `getopts_listen`.
+    if let Some(listener_res) = lookup_tls_listener(&rref) {
+        return getopts_listen(&listener_res, &names_term);
     }
 
-    // Snapshot live socket state for kernel option reads.
-    let (active, socket_fd) = match socket_term.view() {
-        ReprView::Resource(r) => {
-            let res_opt = lookup_tls_socket(r);
-            let active = res_opt
-                .as_ref()
-                .and_then(|res| res.with_value(|ss| ss.delivery_id()).ok().flatten())
-                .and_then(socket_delivery::active_mode)
-                .unwrap_or(ActiveMode::Passive);
-            let fd = res_opt
-                .and_then(|res| res.with_value(|ss| ss.clone_inner().socket_fd.clone()).ok());
-            (active, fd)
-        }
-        _ => (ActiveMode::Passive, None),
+    // Connected socket: snapshot live state for the emulated `mode` / `active`
+    // reads and the socket-level kernel-option reads.
+    let (active, binary_mode, socket_fd) = {
+        let res_opt = lookup_tls_socket(&rref);
+        let active = res_opt
+            .as_ref()
+            .and_then(|res| res.with_value(|ss| ss.delivery_id()).ok().flatten())
+            .and_then(socket_delivery::active_mode)
+            .unwrap_or(ActiveMode::Passive);
+        let binary_mode = res_opt
+            .as_ref()
+            .and_then(|res| res.with_value(|ss| ss.binary_mode()).ok())
+            .unwrap_or(false);
+        let fd =
+            res_opt.and_then(|res| res.with_value(|ss| ss.clone_inner().socket_fd.clone()).ok());
+        (active, binary_mode, fd)
     };
 
     let mut pairs: Vec<Term> = Vec::new();
@@ -7566,8 +7578,8 @@ pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Except
         match current.view() {
             ReprView::Nil => break,
             ReprView::Cons(cell_h, cell_t) => {
-                match getopts_pair(cell_h, active, socket_fd.as_deref()) {
-                    Some(pair) => pairs.push(pair),
+                match classify_getopt(cell_h, active, binary_mode, socket_fd.as_deref()) {
+                    Some((_emulated, pair)) => pairs.push(pair),
                     None => {
                         return Ok(options_error(Term::tuple(vec![
                             Term::atom(atom_socket_options()),
@@ -7585,46 +7597,144 @@ pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Except
     // OTP's connected ssl socket returns getopts entries in REVERSE request
     // order: `ssl_gen_statem:get_socket_opts/7` head-conses each result onto an
     // accumulator and returns `{ok, Acc}` at the empty-list base case with no
-    // final `lists:reverse` (`lib/ssl/src/ssl_gen_statem.erl:1989`). Folding the
-    // request-order `pairs` forward with `cons` reproduces that reversal. This is
-    // ssl-specific: gen_tcp keeps request order (`inet_drv.c` `inet_fill_opts`
-    // fills the reply front-to-back) and lives in dreamvm-bif-inet, unaffected.
+    // final `lists:reverse` (`lib/ssl/src/ssl_gen_statem.erl:1989`). Emulated
+    // (mode/packet/active/header/packet_size) and socket-level keys are NOT
+    // segregated on the connected path -- they come back as one clean full
+    // reverse. Folding the request-order `pairs` forward with `cons` reproduces
+    // that. This is ssl-specific: gen_tcp keeps request order (`inet_drv.c`
+    // `inet_fill_opts` fills the reply front-to-back) in dreamvm-bif-inet.
     let list = pairs
         .into_iter()
         .fold(Term::nil(), |tail, head| Term::cons(head, tail));
     Ok(ok_tuple(list))
 }
 
-fn getopts_pair(
+/// `ssl:getopts/2` on a LISTEN socket -- OTP's `tls_socket:getopts/3`
+/// (`lib/ssl/src/tls_socket.erl:236`).
+///
+/// The listener path differs from the connected path in BOTH values and order:
+///
+/// * VALUES: emulated options (`mode`, `active`) come from the listen-time
+///   option tracker seeded at `ssl:listen/2` (`tls_socket:inherit_tracker/3` ->
+///   `do_set_emulated_opts`); `packet`/`header`/`packet_size` are the
+///   `default_inet_values/1` (`tls_socket.erl:296`) `0` defaults. Socket-level
+///   options (`nodelay`, `keepalive`, `recbuf`, `sndbuf`) are read live off the
+///   listen fd via `get_socket_opts/3` -> `inet:getopts`
+///   (`tls_socket.erl:507`). DREAM tracks `mode` (binary/list) and `active` on
+///   the listener; the connected path returned defaults for a listener because
+///   `lookup_tls_socket` never modelled listeners.
+///
+/// * ORDER: `{ok, EmulatedOpts ++ SocketOpts}` (`tls_socket.erl:243`).
+///   `split_options/2` (`tls_socket.erl:464`) walks the request head-first,
+///   prepending each name to its emulated-or-socket accumulator, so each
+///   subsequence emerges request-reversed; `get_emulated_opts/2` and
+///   `inet:getopts` both preserve that reversed order. Net result is
+///   `reverse(emulated-subseq) ++ reverse(socket-subseq)` -- emulated first,
+///   NOT the connected socket's single clean reverse.
+fn getopts_listen(res: &Resource<TlsListenerState>, names_term: &Term) -> Result<Term, Exception> {
+    let (binary_mode, active, fd) = res
+        .with_value(|ls| (ls.binary_mode(), ls.listen_active(), ls.dup_listen_fd()))
+        .unwrap_or((false, ActiveMode::Passive, None));
+
+    let mut emulated: Vec<Term> = Vec::new();
+    let mut socket: Vec<Term> = Vec::new();
+    let mut current = names_term;
+    loop {
+        match current.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(cell_h, cell_t) => {
+                match classify_getopt(cell_h, active, binary_mode, fd.as_ref()) {
+                    Some((true, pair)) => emulated.push(pair),
+                    Some((false, pair)) => socket.push(pair),
+                    None => {
+                        return Ok(options_error(Term::tuple(vec![
+                            Term::atom(atom_socket_options()),
+                            names_term.clone(),
+                            Term::atom(atom_einval()),
+                        ])));
+                    }
+                }
+                current = cell_t;
+            }
+            _ => return Err(function_clause()),
+        }
+    }
+
+    // `reverse(emulated) ++ reverse(socket)`: fold each request-order subsequence
+    // forward with `cons` (which reverses it), socket-tail first so the emulated
+    // group ends up in front. See the doc comment for the OTP derivation.
+    let list = socket
+        .into_iter()
+        .fold(Term::nil(), |tail, head| Term::cons(head, tail));
+    let list = emulated
+        .into_iter()
+        .fold(list, |tail, head| Term::cons(head, tail));
+    Ok(ok_tuple(list))
+}
+
+/// Compute a single `ssl:getopts/2` result pair and classify it as an EMULATED
+/// (ssl-level) option (`true`) or a socket-level option (`false`).
+///
+/// Both socket kinds share this value computation and split; they differ only
+/// in assembly (see `bif_getopts_2` for the connected clean-reverse and
+/// `getopts_listen` for the emulated-first interleave). The emulated set is
+/// `[mode, packet, active, header, packet_size]` per
+/// `tls_socket:emulated_options/1` (`lib/ssl/src/tls_socket.erl:282`, the
+/// gen_tcp-backed listener case).
+///
+/// `packet`/`header`/`packet_size` return OTP's `0` defaults (DREAM does not
+/// model setting them). `binary` is deliberately NOT a key -> `None` -> the
+/// caller emits `{error, {options, {socket_options, Names, einval}}}`, matching
+/// OTP's transport `getopts` error for an unsupported name.
+fn classify_getopt(
     name: &Term,
     active: ActiveMode,
+    binary_mode: bool,
     fd: Option<&std::os::unix::io::OwnedFd>,
-) -> Option<Term> {
+) -> Option<(bool, Term)> {
     let name_str = match name.view() {
         ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return None,
     };
 
-    let value: Term = match name_str.as_str() {
-        "active" => active_mode_term(active),
-        // NOTE: `binary` is NOT a valid getopts key for ssl either.  OTP returns
-        // `{error, {options, {socket_options, Names, einval}}}`.  Drop through to
-        // the `_ => return None` arm so the caller emits the correct error shape.
-        "packet" => Term::from(0i64),
-        "nodelay" => {
-            let val = fd.map(socket_get_nodelay).unwrap_or(false);
-            Term::atom(if val { atom_true() } else { atom_false() })
-        }
-        "keepalive" => {
-            let val = fd.map(socket_get_keepalive).unwrap_or(false);
-            Term::atom(if val { atom_true() } else { atom_false() })
-        }
-        "recbuf" => Term::from(fd.map(socket_get_recbuf).unwrap_or(4096) as i64),
-        "sndbuf" => Term::from(fd.map(socket_get_sndbuf).unwrap_or(4096) as i64),
+    let (emulated, value): (bool, Term) = match name_str.as_str() {
+        "mode" => (
+            true,
+            Term::atom(if binary_mode {
+                atom_binary()
+            } else {
+                atom_list()
+            }),
+        ),
+        "packet" => (true, Term::from(0i64)),
+        "active" => (true, active_mode_term(active)),
+        "header" => (true, Term::from(0i64)),
+        "packet_size" => (true, Term::from(0i64)),
+        "nodelay" => (
+            false,
+            bool_atom(fd.map(socket_get_nodelay).unwrap_or(false)),
+        ),
+        "keepalive" => (
+            false,
+            bool_atom(fd.map(socket_get_keepalive).unwrap_or(false)),
+        ),
+        "recbuf" => (
+            false,
+            Term::from(fd.map(socket_get_recbuf).unwrap_or(4096) as i64),
+        ),
+        "sndbuf" => (
+            false,
+            Term::from(fd.map(socket_get_sndbuf).unwrap_or(4096) as i64),
+        ),
         _ => return None,
     };
 
-    Some(Term::tuple(vec![name.clone(), value]))
+    Some((emulated, Term::tuple(vec![name.clone(), value])))
+}
+
+/// Render a boolean as OTP's `true` / `false` option atom.
+fn bool_atom(b: bool) -> Term {
+    Term::atom(if b { atom_true() } else { atom_false() })
 }
 
 /// Render an [`ActiveMode`] as OTP's `getopts` `active` term: `false` / `true`
@@ -8982,6 +9092,136 @@ mod tests {
         );
 
         let _ = t_close_1(server_rref_t);
+        let _ = t_close_1(listener_rref_t);
+    }
+
+    /// `ssl:getopts/2` on a LISTEN socket has a DIFFERENT order AND value model
+    /// from the connected socket. OTP routes it to `tls_socket:getopts/3`
+    /// (`lib/ssl/src/tls_socket.erl:236`), which returns
+    /// `{ok, EmulatedOpts ++ SocketOpts}` where `split_options/2`
+    /// (`tls_socket.erl:464`) prepends to each accumulator -- so the reply is
+    /// `reverse(emulated-subseq) ++ reverse(socket-subseq)`, emulated first,
+    /// NOT the connected socket's single clean reverse. Values come from the
+    /// listen-time emulated-option tracker (`mode`, `active`) plus the listen
+    /// fd's socket-level options (`recbuf`/`sndbuf`/`nodelay`/`keepalive`).
+    ///
+    /// Ground truth captured from OTP 29.0.1 (`ssl:listen(0, [.., binary,
+    /// {active, false}])` then `ssl:getopts/2`):
+    /// ```text
+    /// [recbuf,active,sndbuf,mode,nodelay]
+    ///   => [{mode,binary},{active,false},{nodelay,false},{sndbuf,_},{recbuf,_}]
+    /// [mode,recbuf,packet,sndbuf,active]
+    ///   => [{active,false},{packet,0},{mode,binary},{sndbuf,_},{recbuf,_}]
+    /// [active,mode,packet,header,packet_size]
+    ///   => [{packet_size,0},{header,0},{packet,0},{mode,binary},{active,false}]
+    /// ```
+    /// Before the listen-socket model landed, DREAM's `getopts/2` never looked a
+    /// listener up (`lookup_tls_socket` misses it), so it returned default
+    /// values in a flat reverse -- both the order and `mode`/`active` values
+    /// diverged.
+    #[test]
+    fn getopts_on_tls_listener_matches_otp_values_and_emulated_first_order() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("cert-listen-getopts", &cert_pem);
+        let key_path = write_temp_pem("key-listen-getopts", &key_pem);
+        // Mirror the OTP oracle: binary mode + {active, false} so the emulated
+        // values are deterministic (mode=binary, active=false).
+        let certfile = Term::tuple(vec![atom_term("certfile"), binary(cert_path.as_bytes())]);
+        let keyfile = Term::tuple(vec![atom_term("keyfile"), binary(key_path.as_bytes())]);
+        let active_false = Term::tuple(vec![atom_term("active"), atom_term("false")]);
+        let opts = list(vec![certfile, keyfile, atom_term("binary"), active_false]);
+
+        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let listener_rref_t = rref_term(&listen_result);
+
+        // getopts on the LISTEN socket directly -- no accept, no client needed.
+        let pairs = |names: Term| -> Vec<(String, Term)> {
+            let result = bif_getopts_2_inner(listener_rref_t.clone(), names)
+                .expect("getopts must not raise");
+            let l = match result.view() {
+                ReprView::Tuple(t) if t.len() == 2 && is_ok_atom(&t[0]) => t[1].clone(),
+                _ => panic!("expected {{ok, List}}, got {result:?}"),
+            };
+            list_to_vec(&l)
+                .iter()
+                .map(|p| match p.view() {
+                    ReprView::Tuple(kv) if kv.len() == 2 => (atom_str(&kv[0]), kv[1].clone()),
+                    other => panic!("expected {{Key, Val}} pair, got {other:?}"),
+                })
+                .collect()
+        };
+        let keys = |ps: &[(String, Term)]| ps.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>();
+        let val = |ps: &[(String, Term)], k: &str| -> Term {
+            ps.iter()
+                .find(|(n, _)| n == k)
+                .map(|(_, v)| v.clone())
+                .unwrap()
+        };
+        let is_int_gt0 = |t: &Term| matches!(t.view(), ReprView::Int(n) if n > 0);
+        let is_int0 = |t: &Term| matches!(t.view(), ReprView::Int(0));
+
+        // Case 1: recbuf,active,sndbuf,mode,nodelay
+        //   -> [{mode,binary},{active,false},{nodelay,false},{sndbuf,_},{recbuf,_}]
+        let p1 = pairs(list(vec![
+            atom_term("recbuf"),
+            atom_term("active"),
+            atom_term("sndbuf"),
+            atom_term("mode"),
+            atom_term("nodelay"),
+        ]));
+        assert_eq!(
+            keys(&p1),
+            vec!["mode", "active", "nodelay", "sndbuf", "recbuf"],
+            "listen getopts order must be reverse(emulated) ++ reverse(socket)"
+        );
+        assert_eq!(atom_str(&val(&p1, "mode")), "binary");
+        assert_eq!(atom_str(&val(&p1, "active")), "false");
+        assert_eq!(atom_str(&val(&p1, "nodelay")), "false");
+        assert!(
+            is_int_gt0(&val(&p1, "sndbuf")),
+            "sndbuf must be a live kernel value"
+        );
+        assert!(
+            is_int_gt0(&val(&p1, "recbuf")),
+            "recbuf must be a live kernel value"
+        );
+
+        // Case 2: mode,recbuf,packet,sndbuf,active
+        //   -> [{active,false},{packet,0},{mode,binary},{sndbuf,_},{recbuf,_}]
+        let p2 = pairs(list(vec![
+            atom_term("mode"),
+            atom_term("recbuf"),
+            atom_term("packet"),
+            atom_term("sndbuf"),
+            atom_term("active"),
+        ]));
+        assert_eq!(
+            keys(&p2),
+            vec!["active", "packet", "mode", "sndbuf", "recbuf"]
+        );
+        assert!(is_int0(&val(&p2, "packet")), "packet default is 0");
+
+        // Case 3: all emulated -> a clean reverse of the request, values at OTP defaults.
+        let p3 = pairs(list(vec![
+            atom_term("active"),
+            atom_term("mode"),
+            atom_term("packet"),
+            atom_term("header"),
+            atom_term("packet_size"),
+        ]));
+        assert_eq!(
+            keys(&p3),
+            vec!["packet_size", "header", "packet", "mode", "active"]
+        );
+        assert!(is_int0(&val(&p3, "header")), "header default is 0");
+        assert!(
+            is_int0(&val(&p3, "packet_size")),
+            "packet_size default is 0"
+        );
+
         let _ = t_close_1(listener_rref_t);
     }
 

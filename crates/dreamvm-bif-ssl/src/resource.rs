@@ -365,6 +365,19 @@ impl TlsListenerState {
         self.local_addr
     }
 
+    /// Dup the listen fd so `ssl:getopts/2` can read socket-level options
+    /// (`recbuf`, `sndbuf`, `nodelay`, `keepalive`) live off the listener,
+    /// mirroring the `socket_fd` dup a connected `TlsSocketState` keeps.
+    ///
+    /// OTP reads these off the listen socket via `inet:getopts` in
+    /// `tls_socket:get_socket_opts/3` (`lib/ssl/src/tls_socket.erl:507`).
+    /// Returns `None` if the listener has already been closed.
+    pub(crate) fn dup_listen_fd(&self) -> Option<OwnedFd> {
+        use std::os::unix::io::AsFd;
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref()?.as_fd().try_clone_to_owned().ok()
+    }
+
     /// Whether the listener was created in `binary` mode (`true`) or `list`
     /// mode (`false`). Inherited by accepted sockets.
     pub(crate) fn binary_mode(&self) -> bool {
