@@ -185,7 +185,14 @@ sequences them.
   invented policies); the embedded tier (14, E7 rung 1) is the
   forcing consumer -- an embedder has no Elixir side to author on.
   Lands after C1 proves the core wiring; surfaces through the C3b
-  SDK prelude. [S-M]
+  SDK prelude. LANDED 2026-07-11: builder (typed Child constructors
+  over a macro -- heterogeneous payloads justified it), OTP-cited
+  defaults/knobs, build-time bad_combination rejection, mixed
+  native+nested trees restart-proven; BEAM {M,F,A} children +
+  simple_one_for_one reject typed NotYetSupported (riding C3 / the
+  C1 dynamic-add follow-up); auto_shutdown wired through
+  spawn_supervisor (was hardcoded Never -- a validated significant
+  over a silent Never would have been silent divergence). [S-M]
 - **C2 (CP) `Delivery` + `ReplyTo` + `Request`/`ServiceClient` +
   `recv_refs`.** The messaging surface. The `Delivery`/`Request`/
   channel-alias half is usable from the async tier immediately; the
