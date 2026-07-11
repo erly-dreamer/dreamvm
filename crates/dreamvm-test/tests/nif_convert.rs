@@ -124,3 +124,28 @@ fn derived_encode_is_consumed_by_erlang() {
         .expect("sum_point/1 must accept the derived map");
     assert_eq!(sum, Term::from(42i64));
 }
+
+/// The container codec (v0.8 B2) against a REAL VM: `pairs/0` returns an
+/// Erlang list of `{Int, Binary}` tuples, decoded in one shot as owned
+/// `Vec<(i64, String)>` -- the demo-blocking "return a list of tuples" shape,
+/// proven against a genuine VM-built proper list (its cons spine and binaries
+/// constructed by bytecode, not by Rust).
+#[test]
+fn container_codec_decodes_a_vm_built_list_of_tuples() {
+    let vm = loaded_vm();
+
+    let list = vm
+        .call("nif_convert_fixture", "pairs", &[])
+        .expect("pairs/0");
+
+    let pairs: Vec<(i64, String)> =
+        Vec::<(i64, String)>::decode(TermRef::new(&list)).expect("decode Vec<(i64, String)>");
+    assert_eq!(
+        pairs,
+        vec![
+            (1, "one".to_string()),
+            (2, "two".to_string()),
+            (3, "three".to_string()),
+        ]
+    );
+}

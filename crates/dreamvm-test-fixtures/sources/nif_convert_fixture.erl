@@ -4,12 +4,17 @@
 %% builds a map the Erlang way, so the Rust `#[derive(FromTerm)]` map decode is
 %% tested against a genuine VM-constructed map (not one Rust built), and
 %% `sum_point/1` consumes a Rust-encoded map to prove the map SHAPE matches
-%% what Erlang expects.
+%% what Erlang expects. `pairs/0` returns a VM-built LIST of `{Int, Binary}`
+%% tuples so the Rust side decodes it as `Vec<(i64, String)>` -- the container
+%% codec (v0.8 B2) against a genuine VM-constructed proper list, not one Rust
+%% built.
 -module(nif_convert_fixture).
--export([echo/1, make_point/2, sum_point/1]).
+-export([echo/1, make_point/2, sum_point/1, pairs/0]).
 
 echo(X) -> X.
 
 make_point(X, Y) -> #{x => X, y => Y}.
 
 sum_point(#{x := X, y := Y}) -> X + Y.
+
+pairs() -> [{1, <<"one">>}, {2, <<"two">>}, {3, <<"three">>}].
