@@ -66,6 +66,8 @@ Status key:
 | `gen_event` | auto-loaded | Real OTP `gen_event.beam`. |
 | `proc_lib` | auto-loaded | Real OTP `proc_lib.beam`. Used by gen_server/supervisor start paths. |
 | `sys` | auto-loaded | Real OTP `sys.beam`. |
+| `release_handler` | partial | Real OTP `release_handler.beam`/`release_handler_1.beam` auto-loaded and run unmodified for the whole relup surface (R1-R7: code-swap BIFs, the `sys`-chain, `install_release`, the RELEASES lifecycle) -- see `docs/design/release-handling-and-dist-applications.md`. DREAM intercepts `install_release/1,2` up front to fail loud with `{error, no_erts_upgrade_path}` when the target release's `erts_vsn` differs from DREAM's own (no in-process ERTS swap is possible); a same-ERTS relup runs the real `.beam` end to end. `restart_emulator` is a clean halt (delegated to systemd/Docker/k8s), not C BEAM's in-process reboot-and-continue. See `docs/design/cluster-atomic-load.md` §3. |
+| `heart` | stubbed | DREAM withholds `-heart` from `init_args` (no external watchdog process to hand a command to), so the real `heart.beam` process never starts. `heart:set_cmd/1`, `get_cmd/0`, `clear_cmd/0` are intercepted as harmless no-ops (`ok` / `{ok, ""}`) rather than raising `badarg` against the unregistered `heart` name -- this is what real `release_handler.erl` calls on the way to both restart flavours. |
 
 ### I/O, file, and OS
 

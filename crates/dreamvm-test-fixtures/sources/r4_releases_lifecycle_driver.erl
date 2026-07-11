@@ -36,7 +36,7 @@
 %% Any divergence (a transition that produced the wrong status set) is caught by
 %% the harness diffing the bytes against C BEAM; a crash here is a substrate bug.
 -module(r4_releases_lifecycle_driver).
--export([run/1]).
+-export([run/1, rename_and_link_smoke/1]).
 
 %% The #release{} record mirrors release_handler.erl's -record(release, ...).
 %% We carry the 5 fields the writer serialises: name, vsn, erts_vsn, libs,
@@ -91,6 +91,30 @@ run(RelDir) ->
     B2 = write_and_read(RelDir, Releases3),
 
     {pass, [{set_unpacked, B0}, {make_permanent, B1}, {fallback, B2}]}.
+
+%% #79 v0.7 SHIP LIST (pure coverage): `file:rename/2` + `file:make_link/2`
+%% smoke check in a release-handler context.
+%%
+%% `file:rename/2` is not a hypothetical -- it is the exact mechanism real
+%% OTP's `write_releases_m/3` (`release_handler.erl:2620`) uses for the
+%% master-node atomic RELEASES update: write the new content to
+%% `RELEASES.change`, then `file:rename(Change, RelFile)` to swap it into
+%% place (the single-node `run/1` above goes straight through
+%% `file:write_file/2` instead, per its own doc comment on the
+%% `file_io_server` gap -- this smoke check exercises the rename step R4
+%% itself does not). `file:make_link/2` has no release_handler call site in
+%% OTP's sasl app; it is proven callable here purely for coverage, per the
+%% task's ask -- both BIFs already exist in `dreamvm-bif-file`, this just
+%% asserts they answer in the RELEASES-directory context release_handler
+%% code runs in.
+rename_and_link_smoke(RelDir) ->
+    ChangeFile = filename:join(RelDir, "RELEASES.change"),
+    RelFile = filename:join(RelDir, "RELEASES"),
+    LinkFile = filename:join(RelDir, "RELEASES.hardlink"),
+    ok = file:write_file(ChangeFile, <<"%% smoke\n[].\n">>),
+    RenameResult = file:rename(ChangeFile, RelFile),
+    LinkResult = file:make_link(RelFile, LinkFile),
+    {RenameResult, LinkResult}.
 
 %% Serialise the release list with the EXACT format release_handler's
 %% do_write_release/3 uses (release_handler.erl:2598):

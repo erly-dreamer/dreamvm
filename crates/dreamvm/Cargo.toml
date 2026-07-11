@@ -66,6 +66,11 @@ tokio = { workspace = true }
 [dev-dependencies]
 criterion = { workspace = true }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
+# #79 relup restart-instruction probe (crates/dreamvm/tests/release_restart_intercept_probe.rs):
+# stage a RELEASES registry entry via `dreamvm-config`'s `Releases::write` (the
+# same reader/writer `release_handler` itself would use) to exercise the
+# ERTS-mismatch fail-loud intercept without needing the full OTP toolchain.
+dreamvm-config = { path = "../dreamvm-config" }
 # TEST-ONLY (see the `unsafe-jit` feature note above): the leaf-JIT crate, wired
 # into the interpreter seam by `tests/jit_reload_invalidation.rs` when the crate's
 # `unsafe-jit` feature is on. A dev-only edge -- check-layers exempts dev-deps, so

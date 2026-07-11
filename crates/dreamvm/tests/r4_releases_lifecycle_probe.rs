@@ -405,3 +405,103 @@ fn r4_releases_file_bytes_match_c_beam_after_each_transition() {
 
     let _ = std::fs::remove_dir_all(&work);
 }
+
+/// #79 v0.7 SHIP LIST (pure coverage): `file:rename/2` + `file:make_link/2`
+/// are callable in a release-handler context. Real OTP's
+/// `write_releases_m/3` (`release_handler.erl:2620`) uses `file:rename/2`
+/// for the master-node atomic RELEASES swap (`RELEASES.change` ->
+/// `RELEASES`); this proves DREAM answers `ok` for that exact rename shape.
+/// `file:make_link/2` has no release_handler call site in OTP -- proven
+/// callable here purely for coverage, per the task ask. Both BIFs already
+/// exist in `dreamvm-bif-file`; this is a smoke check, not a new BIF.
+#[test]
+fn r4_rename_and_make_link_are_callable_in_release_handler_context() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!(
+            "skipping r4_rename_and_make_link_are_callable_in_release_handler_context: \
+             mise OTP 29.0.1 not installed. Run `mise install` to provision the pinned \
+             toolchain."
+        );
+        return;
+    };
+
+    let otp_ebins = collect_otp_ebin_dirs(&otp_root);
+    assert!(
+        !otp_ebins.is_empty(),
+        "expected ebin dirs under {}/lib",
+        otp_root.display()
+    );
+
+    let work = unique_tmpdir("r4-rename-link-smoke");
+    let rel_dir = work.join("releases");
+    std::fs::create_dir_all(&rel_dir).expect("mkdir releases dir");
+
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    for ebin in &otp_ebins {
+        sched.code_path_mut().add_pathz(ebin.clone());
+    }
+
+    let atoms = sched.arc_atom_table();
+    let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
+        .expect("kernel.app must be on code path");
+    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
+    drop(atoms);
+    let script = make_kernel_boot_script(packed_kernel);
+    BootExecutor::new(&mut sched)
+        .run(&script)
+        .expect("kernel boot must succeed before the rename/make_link smoke probe");
+
+    let driver_mod = preload_bytes(
+        &mut sched,
+        "r4_releases_lifecycle_driver",
+        dreamvm_test_fixtures::fixture_bytes("r4_releases_lifecycle_driver"),
+    );
+
+    let smoke_fn = sched
+        .atom_table()
+        .intern("rename_and_link_smoke")
+        .expect("intern rename_and_link_smoke");
+    let rel_dir_arg = charlist_from_str(rel_dir.to_str().expect("rel_dir path utf8"));
+
+    let result: Result<Term, String> = std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .name("r4-rename-link-smoke".into())
+            .stack_size(BEAM_INTERP_STACK_SIZE)
+            .spawn_scoped(s, || {
+                let entry = sched.spawn(
+                    driver_mod,
+                    EntryPoint {
+                        function: smoke_fn,
+                        args: vec![rel_dir_arg],
+                    },
+                    SpawnOpts::default(),
+                );
+                drive_to_exit(&mut sched, &entry)
+            })
+            .expect("spawn r4-rename-link-smoke thread")
+            .join()
+            .expect("r4-rename-link-smoke thread panicked")
+    });
+
+    let value = result.unwrap_or_else(|e| {
+        let _ = std::fs::remove_dir_all(&work);
+        panic!("rename_and_link_smoke/1 did not return cleanly: {e}");
+    });
+
+    // {RenameResult, LinkResult} -- both must be plain `ok`.
+    let ReprView::Tuple(top) = value.view() else {
+        let _ = std::fs::remove_dir_all(&work);
+        panic!("expected a {{RenameResult, LinkResult}} 2-tuple; got {value:?}");
+    };
+    assert_eq!(top.len(), 2, "expected a 2-tuple; got {value:?}");
+    match top[0].view() {
+        ReprView::Atom(a) if a.atom().as_str() == "ok" => {}
+        other => panic!("file:rename/2 must answer `ok` in this context; got {other:?}"),
+    }
+    match top[1].view() {
+        ReprView::Atom(a) if a.atom().as_str() == "ok" => {}
+        other => panic!("file:make_link/2 must answer `ok` in this context; got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&work);
+}

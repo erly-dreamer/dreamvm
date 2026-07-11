@@ -8,8 +8,8 @@
 
 otp_version      = "29.0.1"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-07-10T22:16:13Z"
-git_commit       = "69d49f3f4c7c5a89041ec6bc8865a575a9eab105"
+generated_at     = "2026-07-11T01:00:42Z"
+git_commit       = "811856ec675fe6bdc88317cb021d4c959359a55a"
 
 [sources]
 alloc_pressure_probe = "97c2e4bf3ab50d50e07c8655a86987b892ffade14778dd2e76f07688b0f221d8"
@@ -238,7 +238,7 @@ r3_relup_app = "031e2e6c321566e3e8cf21eb5a08c3f39c4a263aefeb483c8155ae87886f4238
 r3_relup_server = "67c6f943006b31147fbd1c712171167702dedf12d7fe4e6604e9092399e973e7"
 r3_relup_server_v2 = "8972f01ed7cf1ee64780da32b085043d653fb091bd130c819d4d99f1024e6e10"
 r3_relup_sup = "fa47b496e217e839941c98f758b5b1ecf4cb484c6013d919c05c65201afcfb4b"
-r4_releases_lifecycle_driver = "b2e2f6250795efbeafa900d6ff13fe38172b7132eaa61275096e5862ea497255"
+r4_releases_lifecycle_driver = "217664c842f8085d9fdef5359dc3d84152be50b162331a56ee3d4263add08acd"
 r5_dist_app = "d847da0a28d48047fa5979cb79b32ddcaa0d75380bac9db6db3be726ffcb137e"
 r5_dist_app_driver = "f0136f1ef87216bf735bd1c35ac8b04177b369cfe7827449296970dc8f70dbb8"
 r5_dist_app_server = "0daed17c3894d692de0c4ba7be6d0f0e83572b797705485ce8b8957ca6c58413"
@@ -252,6 +252,7 @@ rec_raise = "3078e45cf5661d9b41358324ec904162ac05e73da3053876de0bc7619dcdb162"
 rec_saved_y = "78b6ee52d55410ea94f3e1b4adae1aad15bd90ecf76222b2c3699fa81a88fabf"
 recv_marker_test = "e6e16362a03a981bc22b64cd2ba4f3b8adac1d4146d3cbf163aeca7b8224d4bc"
 ref_reply_match = "1a4c8260784a7fa35b14aa18c5a669f3f405b1f5e5f3f9d6e5b236448fa7a11e"
+release_restart_intercept_test = "66c42994edaf821a0f97d645571d43bae57c9357f3c4ac94499a407c68948c72"
 ring = "5e0ba30c66838d53e5d9bfe7537c075a84c5e90221cae7ffc6887aac3ec05f8e"
 run_queue_probe = "e800b659f198eb317370768f2cbfe5e5ba7b218efa648f49ea4c921c58d97e38"
 sb_bridge_cb = "7fbe6be14dc351384aee5733df2447a84082a832c04f9b23fe5b97712bfd06a5"

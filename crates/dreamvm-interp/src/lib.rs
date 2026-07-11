@@ -15646,6 +15646,118 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Some(self.finish_intercept_value(result, is_tail))
     }
 
+    /// Intercept `heart:set_cmd/1`, `heart:get_cmd/0`, `heart:clear_cmd/0`.
+    ///
+    /// DREAM withholds `-heart` from `init_args` (`dreamvm-cli`'s
+    /// `-heart` stub handling, `daemon_cmd.rs`): `heart:check_start_heart/0`
+    /// throws `no_heart` and the `heart` process never registers. Real OTP's
+    /// `heart:set_cmd/1` (`lib/kernel/src/heart.erl:211`) is `?MODULE !
+    /// {self(), set_cmd, Cmd}, wait()` -- sending to the unregistered `heart`
+    /// atom raises `badarg`. Both restart flavours in
+    /// `release_handler.erl::do_install_release/3` route through
+    /// `prepare_restart_new_emulator/6` -> `heart:set_cmd/1` (the up-front
+    /// `restart_new_emulator` branch at `:1724` AND the plain
+    /// `restart_emulator` branch at `:1754`), so without this intercept
+    /// EVERY relup that reaches a restart instruction crashes with a raw
+    /// `badarg` instead of DREAM's decided, documented behaviour
+    /// (`docs/design/cluster-atomic-load.md` §3): clean halt for
+    /// `restart_emulator`, `{error, no_erts_upgrade_path}` for
+    /// `restart_new_emulator` (the latter via
+    /// [`Self::try_intercept_release_handler_install`], which fails loud
+    /// before this point is ever reached). Since DREAM never runs a heart
+    /// watchdog, "remember this reboot command" is inherently a no-op --
+    /// answering `ok` (heart:set_cmd's own success shape) is honest, not a
+    /// stub: there is no heart process whose command could meaningfully be
+    /// set, read, or cleared.
+    fn try_intercept_heart(
+        &mut self,
+        module_name: &str,
+        func_name: &str,
+        arity: u32,
+        is_tail: bool,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        if module_name != "heart" {
+            return None;
+        }
+        let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
+        let result = match (func_name, arity) {
+            ("set_cmd", 1) => atom("ok"),
+            ("clear_cmd", 0) => atom("ok"),
+            ("get_cmd", 0) => Term::tuple(vec![atom("ok"), Term::nil()]),
+            _ => return None,
+        };
+        trace_call_ext_intercept(is_tail, module_name, func_name, arity);
+        Some(self.finish_intercept_value(result, is_tail))
+    }
+
+    /// Intercept `release_handler:install_release/1,2` to fail loud, up
+    /// front, when the target release requires a different ERTS than the
+    /// one DREAM runs.
+    ///
+    /// OTP's `do_install_release/3` (`release_handler.erl:1706`)
+    /// special-cases a relup script that OPENS with `restart_new_emulator`
+    /// (the only legal position per `release_handler_1:check_script/2`): it
+    /// builds a temporary release carrying the new erts/kernel/stdlib/sasl,
+    /// hands `heart` a new start command, and replies
+    /// `{continue_after_restart, Vsn, Descr}` before rebooting -- on the
+    /// assumption that the *next* process to come up is the new-ERTS
+    /// binary. DREAM has no such continuation: there is no second binary to
+    /// hand off to, no in-process emulator swap
+    /// (`docs/design/cluster-atomic-load.md` §3). Letting that reply
+    /// through would be a silent lie -- the node reboots as the *same*
+    /// DREAM binary, the relup script past `restart_new_emulator` never
+    /// runs, and the caller was told to expect a continuation that never
+    /// comes.
+    ///
+    /// DREAM's decided divergence: fail loud with `{error,
+    /// no_erts_upgrade_path}` before ever calling into the real
+    /// `release_handler.beam`, whenever the target release's `erts_vsn`
+    /// (read from the on-disk `RELEASES` registry -- the same registry
+    /// `release_handler` itself consults, via `dreamvm-config`'s
+    /// `Releases::read`) differs from [`pinned_erts_version`], the only
+    /// ERTS DREAM can ever report itself as running. A same-ERTS target
+    /// (the common case: app-level relups with at most a plain
+    /// `restart_emulator`) falls through to the real, unmodified
+    /// `release_handler.beam`, which -- combined with the
+    /// [`Self::try_intercept_heart`] no-op -- reaches `init:reboot/0` and
+    /// DREAM's existing clean-halt intercept.
+    ///
+    /// Returns `None` (falls through to the real `.beam`) whenever `Vsn`
+    /// is not a parseable string, `RELEASES` cannot be read, or `Vsn` is
+    /// not a known release -- those are real OTP error shapes
+    /// (`{error, {no_such_release, Vsn}}` etc.) the unmodified bytecode
+    /// already produces faithfully.
+    fn try_intercept_release_handler_install(
+        &mut self,
+        module_name: &str,
+        func_name: &str,
+        arity: u32,
+        is_tail: bool,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        if module_name != "release_handler"
+            || func_name != "install_release"
+            || !(arity == 1 || arity == 2)
+        {
+            return None;
+        }
+        let vsn = term_to_string(&self.process.x_regs[0])?;
+        let ctx = self.proc_ctx.as_deref()?;
+        let path_arc = ctx.code_path.clone();
+        let root = {
+            let path_guard = path_arc.as_deref().map(|rw| rw.read().unwrap());
+            resolve_dream_root(path_guard.as_deref())
+        };
+        let entries = dreamvm_config::Releases::read(std::path::Path::new(&root)).ok()?;
+        let target = entries.iter().find(|e| e.vsn == vsn)?;
+        if target.erts_vsn == pinned_erts_version() {
+            return None; // Same ERTS -- let the real release_handler.beam run.
+        }
+        let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
+        let error = Term::tuple(vec![atom("error"), atom("no_erts_upgrade_path")]);
+        trace_call_ext_intercept(is_tail, module_name, func_name, arity);
+        Some(self.finish_intercept_value(error, is_tail))
+    }
+
     /// Mirror the live `error_logger_format_depth` kernel-env value from
     /// `ac_tab` into the `dreamvm-logging` backend singleton that
     /// `error_logger:get_format_depth/0` and `error_logger:limit_term/1` read.
@@ -18585,6 +18697,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             arity,
             is_tail,
         ) {
+            return Handled(res);
+        }
+        // Must run before `release_handler.beam`'s `do_install_release` ever
+        // gets a chance to reach `heart:set_cmd/1` -- see the doc comment.
+        if let Some(res) =
+            self.try_intercept_release_handler_install(module_name, func_name, arity, is_tail)
+        {
+            return Handled(res);
+        }
+        if let Some(res) = self.try_intercept_heart(module_name, func_name, arity, is_tail) {
             return Handled(res);
         }
         if let Some(res) =

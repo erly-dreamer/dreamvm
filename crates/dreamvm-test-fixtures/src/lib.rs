@@ -1583,6 +1583,14 @@ static R3_RELUP_SERVER_V2_BEAM: &[u8] = include_bytes!("../fixtures/r3_relup_ser
 static R3_RELUP_SUP_BEAM: &[u8] = include_bytes!("../fixtures/r3_relup_sup.beam");
 static R3_RELUP_APP_BEAM: &[u8] = include_bytes!("../fixtures/r3_relup_app.beam");
 
+/// #79 v0.7 SHIP LIST: relup restart-instruction fail-loud probe -- proves
+/// `release_handler:install_release/1` answers `{error, no_erts_upgrade_path}`
+/// for an ERTS-mismatched target release, and `heart:set_cmd/1` (etc.) no
+/// longer crash with `badarg` now that DREAM never runs a `heart` process.
+/// Source: sources/release_restart_intercept_test.erl.
+static RELEASE_RESTART_INTERCEPT_TEST_BEAM: &[u8] =
+    include_bytes!("../fixtures/release_restart_intercept_test.beam");
+
 /// systools:make_script BUILD-side driver: runs `systools:make_script/2` over a
 /// `.rel` file and returns the generated `.script` term + `.boot` bytes for a
 /// byte-differential against C BEAM. Source: sources/systools_make_script_driver.erl.
@@ -2074,6 +2082,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "r3_relup_server_v2" => R3_RELUP_SERVER_V2_BEAM,
         "r3_relup_sup" => R3_RELUP_SUP_BEAM,
         "r3_relup_app" => R3_RELUP_APP_BEAM,
+        // #79 relup restart-instruction fail-loud probe.
+        "release_restart_intercept_test" => RELEASE_RESTART_INTERCEPT_TEST_BEAM,
         // systools BUILD-side (make_script / make_relup) drivers + relup app.
         "systools_make_script_driver" => SYSTOOLS_MAKE_SCRIPT_DRIVER_BEAM,
         "systools_make_relup_driver" => SYSTOOLS_MAKE_RELUP_DRIVER_BEAM,
@@ -2615,6 +2625,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "rec_saved_y",
         "recv_marker_test",
         "ref_reply_match",
+        "release_restart_intercept_test",
         "ring",
         "run_queue_probe",
         "select_arity_test",
