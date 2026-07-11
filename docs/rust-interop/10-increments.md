@@ -286,20 +286,31 @@ sequences them.
     the direct-wire alias gen_call (`HostOp::Call` registers the reply
     channel alias then sends the envelope), tested end-to-end against
     supervised gen_servers over `HeadlessVm`.
-  - **DEFERRED to a further C3 follow-on, gated on ONE enabler**:
-    `Node::spawn_gen_server`, the `{global,_}`/`{via,_,_}` resolver (via
-    `Mod:whereis_name` eval), the dreamvm-test facade cluster
-    (`assert_received`/`assert_no_message`/`drain`/`vm.kill`), and the
-    eval/call bench + the idle-wake `Notify` + the `06-imports.md`
-    re-pin. The shared enabler: `HeadlessVm` must run its scheduler
-    thread UNDER a tokio runtime (`Handle::enter()`). Today it drives
-    pure BEAM only, so a gen_server drive task has no runtime (spawn),
-    `do_park_for_io`'s `tokio::select` on an ingress `Notify` is
-    unreachable -- it falls back to the `thread::sleep` backstop, so the
-    `Notify` would not help latency and a wall bench is
-    backstop-dominated (and the re-pin should be instructions:u vs the
-    resident gen_call hop, the counters-not-wall discipline), and async
-    BIFs run inline. Landing the runtime enabler unblocks all four.
+  - **STATUS UPDATE 2: the runtime enabler + spawn + resolver + Notify +
+    bench ALSO LANDED.** The `HeadlessVm` runtime enabler (its scheduler
+    thread now enters a multi-thread tokio runtime, `shutdown_background`
+    teardown) unblocked the rest, all landed and tested: (6)
+    `Node::spawn_gen_server<G>` over the C1 `SpawnChildRequest` seam (the
+    drive task rides the VM's runtime via `Handle::current()`); (7) the
+    `{global,_}`/`{via,_,_}` resolver -- async `call`/`send` resolve to a
+    pid via `Mod:whereis_name` eval (tested against a real `whereis_name`
+    module); (8) the idle-wake `Notify` (`EvalHandle` pokes
+    `external_ingress_notify` after each push; `do_park_for_io` wakes on
+    it) + the criterion eval bench (`crates/dreamvm/benches/
+    eval_roundtrip.rs`) -- the full off-VM round-trip measures **~3 us
+    wall** on the landed path (vs the ~1ms backstop the Notify
+    eliminates). The `06-imports` 0.8-0.9x re-pin stays instructions:u vs
+    the gen_call hop (counters-not-wall) -- a `perf stat` follow-on.
+  - **THE ONE REMAINING ITEM: the dreamvm-test facade cluster**
+    (`assert_received`/`assert_no_message`/`drain`/`vm.kill` over a
+    persistent boot). Not runtime functionality -- test ergonomics --
+    and a distinct, dep-adding chunk: `dreamvm-test` (which today wraps
+    only the stateless `dreamvm::Vm`) gains deps on host-runtime + sched
+    + rust-process, a persistent-`HeadlessVm` facade, and a test-process
+    SINK (a native `RustProcess` forwarding each received term to a
+    `std::sync::mpsc` the facade drains -- the off-thread mailbox read
+    `assert_received` needs; `drain` = quiesce-and-wait; `vm.kill` =
+    `HostOp::TerminateLocal`). Clean follow-on commit.
 - **C4 (CP) Typed imports.** `#[beam_module]`/`#[import]`,
   `ImportError`, boot validation, reload re-check + stale-imports
   table, STRICT mode flag. Rider from the B1 derive lane: 5 of the
