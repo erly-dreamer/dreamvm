@@ -55,6 +55,16 @@ makes the sealed `IsSuspendable` bound's
 suspend...") actually appear. rustc-verified in the type-skeleton
 spike; the borrow story is identical under both.
 
+(B3 LANDED SHAPE, 2026-07-11: the typestate is on the REAL signature --
+`Env<'e, 'a, Proc, S: Pole = CanSuspend>` with
+`BifEnv<'e, 'a, Proc> = Env<.., NoSuspend>` constructed via
+`Env::new_bif` (carrier `()`, byte-identical); the sealed `Pole` GAT +
+`IsSuspendable` diagnostic live in `dreamvm-bif-traits::pole`. Until
+C2's first real verb lands, a doc-hidden `__suspend_probe` pins the
+method-level-bound encoding, and tribunal F1 is trybuild-promoted
+against it; F2/F3 ride C2's arg-slot surface, F5 is promoted in
+dreamvm-nif.)
+
 **The canonical suspend-verb set** (stated once, used everywhere):
 `call`, `call_nb`, `eval`, `offload`, `sleep`, `checkpoint` -- the six
 methods of `impl Env<CanSuspend>` above. The receive verbs (`recv`,

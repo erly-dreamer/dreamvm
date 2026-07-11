@@ -62,7 +62,11 @@ sequences them.
   Foreign adjudication (enforcement = `Delivery` + exhaustiveness; the
   derive only makes untagged decode fallible), and the
   `#[diagnostic::on_unimplemented]`-on-traits technique come with it.
-  [M]
+  STATUS 2026-07-11: the TRAIT CORE is landed (TermRef, the
+  Decode/DecodeRef/Encode split, ConvError, TermBuilder, visible-copy
+  encode rule, syntactic #[bif] decode dispatch, F5 promoted); the
+  derive rework (DecodeRef derive, Option-tolerance, untagged, the
+  error matrix) is in flight on its lane. [M]
 - **B2 (CP) Codec coverage:** containers (`Vec<T>`, tuples, `Option`,
   maps) -- the demo-blocking build -- plus bignum targets
   (`i128`/`u128`/`BigInt`), the `IoData` decode target, and encode-side
@@ -81,7 +85,12 @@ sequences them.
   is the sealed `Pole` GAT (`Carrier<'y>` = `()` / `Yielder<'y>`),
   green under either lifetime encoding; `Fiber` OWNS its `Env` and
   derefs to it; and the OWNED-DELIVERY INVARIANT is guarded by the
-  promoted ui-tests with the carrier present. [M]
+  promoted ui-tests with the carrier present. LANDED 2026-07-11: the
+  typestate skeleton on the real Env (S: Pole 4th param, BifEnv +
+  new_bif, sealed Pole GAT + IsSuspendable diagnostic, doc-hidden
+  __suspend_probe pinning the encoding, F1 trybuild-promoted,
+  NativeOutcome doc-hidden with construction audit clean); the
+  C-phase suspend verbs land into it. [M]
 - **B4 The perf regression net.** PG-FAST fast-entry preservation,
   PG-DECODE/PG-ENCODE codec parity + zero-alloc assertions, PG-FULL
   full-entry cost (the perf program's B1-B4, renamed here so gate ids

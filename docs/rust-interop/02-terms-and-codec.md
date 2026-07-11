@@ -48,6 +48,19 @@ pub trait Encode {                           // ambient-arena construction
 }
 ```
 
+(B1 LANDED SHAPE, 2026-07-11: the traits + `TermRef` + `TermBuilder` +
+`ConvError` live in `dreamvm-nif`, reworked in place from the shipped
+`FromTerm`/`IntoTerm` pair. Two doc-hidden internal seams exist below
+the public surface -- `TermRef::new/raw` and
+`encode_to_term`/`EncodeExt::to_term` -- for the dispatch layer, the
+derives, and first-party bif crates; they are not the public API. One
+cost note: an owned buffer (`Vec<u8>`/`String`) encoding under `&self`
+copies into the term arena -- the visible-copy rule killed the SILENT
+borrowed-bytes copy, and the owned-handoff refinement is B2's
+encode-legibility item. The `#[bif]` macro dispatches decode
+syntactically: reference-typed args via `DecodeRef`, owned via
+`Decode`.)
+
 (`TermBuilder` is the opaque construction sink -- the internal term
 word never appears in a public signature, keeping the "no public bare
 term" rule airtight. Authors rarely call `encode` directly; it is
