@@ -26,6 +26,10 @@ dreamvm-distribution = { path = "../dreamvm-distribution" }
 dreamvm-node-substrate = { path = "../dreamvm-node-substrate" }
 dreamvm-etf = { path = "../dreamvm-etf" }
 dreamvm-process = { path = "../dreamvm-process" }
+# v0.8 C3: the Node handle's typed surface. The codec (Encode/Decode/TermRef)
+# encodes eval args + decodes the reply into Rust values; `dreamvm-sched`
+# already depends on it, so the layer-8 -> codec edge is downward + acyclic.
+dreamvm-nif = { path = "../dreamvm-nif" }
 # Chain-A device drive: the FileDeviceDriver reads each file_io_server device
 # pid's ProcessTable mailbox (RecvResult) each slot and ships the messages to
 # the tokio drive task. Same-layer (5) / downward, no cycle.

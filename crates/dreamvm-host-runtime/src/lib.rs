@@ -60,6 +60,7 @@ mod global_host;
 mod handle;
 mod io_host;
 mod net_kernel_host;
+mod node;
 mod supervise;
 mod supervisor_spec;
 mod task;
@@ -108,6 +109,7 @@ pub use io_host::{DiscardSink, IoHostInbound, SupervisedIoHost, install_io_host}
 // (`dreamvm_node_substrate::NODEUP_FORWARD_SENTINEL` / `NODEDOWN_FORWARD_SENTINEL`)
 // so both sides share one contract.
 pub use net_kernel_host::{NetKernelHostInbound, SupervisedNetKernelHost, install_net_kernel_host};
+pub use node::{EvalError, Node};
 // Re-export the io sink trait + decoded request enum so consumers can supply a
 // device backend (ADR 0015 C8). `IoSink` is the renderer the io device hands
 // each decoded `IoRequest` to.

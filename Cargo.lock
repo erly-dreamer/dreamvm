@@ -1774,6 +1774,7 @@ dependencies = [
  "dreamvm-ir",
  "dreamvm-loader",
  "dreamvm-mailbox",
+ "dreamvm-nif",
  "dreamvm-node-substrate",
  "dreamvm-process",
  "dreamvm-resources",
