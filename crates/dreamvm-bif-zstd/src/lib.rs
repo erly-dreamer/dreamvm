@@ -82,7 +82,7 @@ use backend::{
 };
 use dreamvm_bif_macro::bif;
 use dreamvm_error::Exception;
-use dreamvm_nif::EncodeExt;
+use dreamvm_nif::{Bytes, EncodeExt};
 use dreamvm_resources::Resource;
 use dreamvm_resources::async_bif::owning_pid_attribution;
 use dreamvm_term::{Pid, ReprView, Term};
@@ -353,7 +353,7 @@ fn get_compress_parameter_nif(ctx: Term, key: Term) -> Result<Term, Exception> {
 )]
 fn load_compress_dictionary_nif(ctx: Term, dict: Term) -> Result<Term, Exception> {
     let ctx: Resource<CompressCtx> = decode(&ctx)?;
-    let dict: Vec<u8> = decode(&dict)?;
+    let dict: Bytes = decode(&dict)?; // owned binary (was Vec<u8>-as-binary; now the Bytes newtype, v0.8 B2)
     with_ctx_mut(&ctx, |c| {
         c.load_dictionary(&dict)
             .map(|_| ok())
@@ -471,7 +471,7 @@ fn get_decompress_parameter_nif(ctx: Term, key: Term) -> Result<Term, Exception>
 )]
 fn load_decompress_dictionary_nif(ctx: Term, dict: Term) -> Result<Term, Exception> {
     let ctx: Resource<DecompressCtx> = decode(&ctx)?;
-    let dict: Vec<u8> = decode(&dict)?;
+    let dict: Bytes = decode(&dict)?; // owned binary (was Vec<u8>-as-binary; now the Bytes newtype, v0.8 B2)
     with_ctx_mut(&ctx, |c| {
         c.load_dictionary(&dict)
             .map(|_| ok())
@@ -517,7 +517,7 @@ fn decompress_close_nif(ctx: Term) -> Result<Term, Exception> {
 
 #[bif(module = "zstd", name = "create_cdict_nif", arity = 2, cost = 100)]
 fn create_cdict_nif(dict: Term, level: Term) -> Result<Term, Exception> {
-    let dict: Vec<u8> = decode(&dict)?;
+    let dict: Bytes = decode(&dict)?; // owned binary (was Vec<u8>-as-binary; now the Bytes newtype, v0.8 B2)
     let level: i64 = decode(&level)?;
     let level = i32::try_from(level).map_err(|_| badarg())?;
     match backend::create_cdict(&dict, level) {
@@ -534,7 +534,7 @@ fn create_cdict_nif(dict: Term, level: Term) -> Result<Term, Exception> {
 
 #[bif(module = "zstd", name = "create_ddict_nif", arity = 1, cost = 100)]
 fn create_ddict_nif(dict: Term) -> Result<Term, Exception> {
-    let dict: Vec<u8> = decode(&dict)?;
+    let dict: Bytes = decode(&dict)?; // owned binary (was Vec<u8>-as-binary; now the Bytes newtype, v0.8 B2)
     match backend::create_ddict(&dict) {
         Some(ddict) => Ok(Resource::new_nif(ddict).to_term()),
         None => Ok(Term::tuple(vec![
@@ -570,7 +570,7 @@ fn get_dict_id_from_ddict_nif(dict: Term) -> Result<Term, Exception> {
 
 #[bif(module = "zstd", name = "getDictId_fromDict_nif", arity = 1, cost = 10)]
 fn get_dict_id_from_dict_nif(dict: Term) -> Result<Term, Exception> {
-    let dict: Vec<u8> = decode(&dict)?;
+    let dict: Bytes = decode(&dict)?; // owned binary (was Vec<u8>-as-binary; now the Bytes newtype, v0.8 B2)
     Ok(backend::dict_id_from_dict(&dict).to_term())
 }
 
