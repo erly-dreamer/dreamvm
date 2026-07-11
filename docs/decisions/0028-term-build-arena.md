@@ -1,6 +1,7 @@
-# 00XX: Term-build residual -- pooling allocator now, bump-build arena deferred
+# 0028: Term-build residual -- pooling allocator now, bump-build arena deferred
 
-Status: Proposed (number left as `00XX` for the integrator; next free is 0028)
+Status: Accepted. Increment 1 (jemalloc default flip) LANDED at the v0.7 cut
+(2026-07-11); option B (bump-build arena) remains measurement-gated / deferred.
 Date: 2026-07-11
 
 Relates to: ADR 0009 (feature-gated unsafe perf), ADR 0013 (narrow `Term`),
@@ -48,12 +49,15 @@ Term-rep program.** Grounds, measured (probe doc):
 
 Concretely:
 
-- **Increment 1 (now):** land the pooling allocator default (recommend jemalloc,
-  the RSS-conservative pick) behind the acceptance battery + the ADR 0021
-  necessary-FFI adjudication (a #42 decision). First cheap step: bank the ~17% on
-  jiffy/ETF decode under the flag. Ship the INDEPENDENT point wins #58b
-  (adopt-not-copy `Term::binary`, the inner-byte copy) and #66 (socket
-  single-build) on their own tracks -- they are not arena increments.
+- **Increment 1 (LANDED, v0.7 cut 2026-07-11):** `alloc-jemalloc` is now a
+  default feature of `dreamvm-cli` (the RSS-conservative pick), validated behind
+  the full acceptance battery on a clean box + the ADR 0021 necessary-FFI
+  adjudication (the #42/#73 decision; battery in
+  `docs/perf/runs/jemalloc-decision-2026-07-11.md`). It banks the term-churn rows
+  (jiffy -22%, etf -9%, timer -8% ins) at flat RSS; `alloc-mimalloc` stays the
+  opt-in for compile-heavy workflows. The INDEPENDENT point wins #58b
+  (adopt-not-copy `Term::binary`) and #66 (socket single-build) ride their own
+  tracks -- they are not arena increments and land v0.8-parallel / v0.9.
 - **Option B (deferred):** designed in `docs/design/term-build-arena.md`
   (ownership model, hybrid GC integration, arc-A rules, failure safety, the
   B0->B3 increments, gates). Built ONLY when a trigger fires.

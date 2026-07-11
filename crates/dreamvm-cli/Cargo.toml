@@ -125,7 +125,18 @@ tikv-jemallocator = { version = "0.6", optional = true }
 # `--no-default-features --features unsafe-arena,embedded-otp,embedded-elixir`
 # (a pure safe-Rust interpreter build, ~2-3% faster on PURE message-passing,
 # multiples slower on compute).
-default = ["unsafe-arena", "embedded-otp", "embedded-elixir", "unsafe-jit"]
+#
+# alloc-jemalloc is DEFAULT-ON as of the v0.7 cut (ADR 0028 increment 1): the
+# allocator IS the term-build-residual mechanism, and jemalloc's per-thread
+# heaps recycle the fixed-size boxed-term blocks on the rows the term-model
+# program targets (jiffy -22%, etf -9%, timer -8% ins; flat RSS). The decision
+# battery + the split-profile finding (mimalloc wins mix-compile at +RSS;
+# jemalloc wins the term-churn rows) is in
+# docs/perf/runs/jemalloc-decision-2026-07-11.md. mimalloc stays a supported
+# OPT-IN for compile-heavy workflows; enabling both is a compile_error.
+# Opt OUT of jemalloc with `--no-default-features --features
+# unsafe-arena,embedded-otp,embedded-elixir,unsafe-jit` (system allocator).
+default = ["unsafe-arena", "embedded-otp", "embedded-elixir", "unsafe-jit", "alloc-jemalloc"]
 # Forwards to `dreamvm/unsafe-arena`.
 unsafe-arena = ["dreamvm/unsafe-arena"]
 # S7 JIT live-wiring (ADR 0009; default OFF). Pulls in the Cranelift JIT
@@ -168,14 +179,18 @@ otp-interp-boot = []
 #   cargo build -p dreamvm-cli --features oom-hook
 # OTP reference: erts/emulator/beam/erl_alloc.c::erts_alloc_error.
 oom-hook = []
-# Global-allocator experiment (task #27; default OFF, mutually exclusive --
-# enabling both is a compile_error in main.rs). Swap the process allocator to a
-# per-thread pooling allocator to measure how much of the boxed-term alloc/free
-# churn (docs/perf/runs/msgcopy-alloc-2026-07-10.md) it captures without touching
-# the term layer. Build the variant with, e.g.:
-#   cargo build --release -p dreamvm-cli --features alloc-mimalloc
-# Adoption is a separate decision (ADR 0021 necessary-FFI + ADR 0009 evidence);
-# see docs/perf/runs/allocator-experiment-2026-07-10.md.
+# Global-allocator selection (mutually exclusive -- enabling both is a
+# compile_error in main.rs). Swaps the process allocator to a per-thread pooling
+# allocator that recycles the boxed-term alloc/free churn
+# (docs/perf/runs/msgcopy-alloc-2026-07-10.md) without touching the term layer.
+# alloc-jemalloc is now DEFAULT-ON (see the `default` block above; ADR 0028
+# increment 1, docs/perf/runs/jemalloc-decision-2026-07-11.md). alloc-mimalloc
+# is the OPT-IN alternative for compile-heavy workflows (its -7% on mix-compile
+# is real, at +5-14% RSS); build it with:
+#   cargo build --release -p dreamvm-cli --no-default-features \
+#     --features unsafe-arena,embedded-otp,embedded-elixir,unsafe-jit,alloc-mimalloc
+# Necessary-FFI adjudication ADR 0021; evidence bar ADR 0009; the experiment
+# history is docs/perf/runs/allocator-experiment-2026-07-10.md.
 alloc-mimalloc = ["dep:mimalloc"]
 alloc-jemalloc = ["dep:tikv-jemallocator"]
 

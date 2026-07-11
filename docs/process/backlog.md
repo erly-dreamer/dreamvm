@@ -423,13 +423,14 @@ REMAINING QUEUE (task list is authoritative; ranked):
   path): Cow/zero-copy flatten_iodata for contiguous binaries +
   adopt-not-copy Term::binary(Vec) (term-model adjacent, sequence with
   immediate-atoms; task #58).
-- Allocator flip: DECIDED NO-FLIP (final, 2026-07-10, under the
-  delegated flip authority): the owed mix-compile re-check REPRODUCED
-  mimalloc's -7.0% ins on that one macro row, but flat micro rows +
-  uniform +5-14% RSS + a C dep lose to it; `alloc-mimalloc` stays a
-  supported opt-in build flag for heavy-compile users. Evidence:
-  `eod-battery-2026-07-10.md`. Re-open only if a future term-model
-  change shifts the alloc profile materially.
+- Allocator default: jemalloc FLIPPED at the v0.7 cut (ADR 0028
+  increment 1, `jemalloc-decision-2026-07-11.md`). The earlier
+  2026-07-10 mimalloc NO-FLIP still holds for mimalloc (its -7.0% on
+  the one mix-compile macro row loses to +5-14% RSS); jemalloc wins a
+  DIFFERENT profile (the term-churn rows jiffy/etf/timer at flat RSS),
+  which is why it -- not mimalloc -- became the default. `alloc-mimalloc`
+  stays a supported opt-in for compile-heavy workflows; both are
+  mutually-exclusive build flags. No further allocator flip owed.
 
 Still queued behind wave 3:
 - **gen_server per-hop machinery**: the ~55K-instruction `$gen_call`
