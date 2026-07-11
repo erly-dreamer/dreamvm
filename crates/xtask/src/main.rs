@@ -559,6 +559,14 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // surface, deliberately BELOW dreamvm-bif-traits so the #[bif] macro may
         // later depend up onto it for argument conversion without a cycle.
         ("dreamvm-nif", 5),
+        // v0.8 C2: the native messaging vocabulary (Delivery / classify /
+        // ReplyTo / Request / Dest / IntoDest / gen_call wire helper). Deps:
+        // dreamvm-term (L4) + dreamvm-nif / dreamvm-bif-traits / dreamvm-error
+        // (all L5, same-layer DAG). Sits at L5 because it composes the codec
+        // (dreamvm-nif) with the call context (dreamvm-bif-traits) into the
+        // messaging surface every service tier (host-runtime, Node, SDK) wraps;
+        // the layer map's own comment anticipated upward-onto-nif edges.
+        ("dreamvm-messaging", 5),
         ("dreamvm-mailbox", 5),
         ("dreamvm-resources", 5),
         // ETF conversion + term_to_binary/binary_to_term codec. Deps:

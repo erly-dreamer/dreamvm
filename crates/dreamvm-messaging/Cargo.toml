@@ -1,0 +1,28 @@
+[package]
+name = "dreamvm-messaging"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "The native messaging vocabulary: Delivery, classify, ReplyTo, Request, Dest/IntoDest, and the gen_call client wire helper (v0.8 C2)."
+
+[dependencies]
+# Layer 4 (downward): term construction + identity wrappers (Pid/Ref) + OffHeapTerm.
+dreamvm-term = { path = "../dreamvm-term" }
+# Layer 5 (same-layer DAG): the typed conversion codec (Decode/Encode/TermRef).
+dreamvm-nif = { path = "../dreamvm-nif" }
+# Layer 5 (same-layer DAG): the native call context (Env + the suspend pole).
+dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
+# Layer 5 (same-layer DAG): Exception (ReplyError/GenCallError fold onto it).
+dreamvm-error = { path = "../dreamvm-error" }
+# Canonical identity types the Env boundary speaks (Pid/Ref/Atom).
+erly-symbols = { workspace = true }
+# `#[derive(Request)]` re-exported from here; proc-macro crate, not layer-mapped.
+dreamvm-nif-derive = { path = "../dreamvm-nif-derive" }
+
+[dev-dependencies]
+# The derive error-quality + F3 tribunal (compile-pass/-fail snapshots).
+trybuild = { workspace = true }
+
+[lints]
+workspace = true

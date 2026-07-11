@@ -1931,6 +1931,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "dreamvm-messaging"
+version = "0.6.0"
+dependencies = [
+ "dreamvm-bif-traits",
+ "dreamvm-error",
+ "dreamvm-nif",
+ "dreamvm-nif-derive",
+ "dreamvm-term",
+ "erly-symbols",
+ "trybuild",
+]
+
+[[package]]
 name = "dreamvm-nif"
 version = "0.6.0"
 dependencies = [

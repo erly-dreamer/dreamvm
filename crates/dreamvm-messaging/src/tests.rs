@@ -1,0 +1,426 @@
+//! Unit tests for the messaging vocabulary. They tell the story of the OTP
+//! wire protocol the crate speaks: a `$gen_call` envelope in, a typed
+//! `Delivery::Call` out, a `{Ref, Reply}` back on the wire.
+//!
+//! `ReplyTo::reply` and `gen_call_send` need an `Env`, so they run against a
+//! recording [`MockProc`] (a `BifProcess` that captures every `send` and mints
+//! a fixed monitor ref) -- the same harness pattern `dreamvm-bif-traits`'s own
+//! `Env` tests use. The end-to-end call-over-A5-await proof lives on a real
+//! scheduler in `dreamvm-sched/tests/gen_call_specialist.rs`.
+
+use dreamvm_bif_traits::{BifProcess, Env};
+use dreamvm_error::Exception;
+use dreamvm_nif::{Decode, Encode};
+use dreamvm_term::{OffHeapTerm, Pid as TermPid, Ref as TermRef, ReprView, Term};
+use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
+
+use crate::{Delivery, Dest, DestError, GenCallError, IntoDest, Request, classify, gen_call_send};
+
+// ---------------------------------------------------------------------------
+// Test protocol types.
+// ---------------------------------------------------------------------------
+
+#[derive(Encode, Decode, Request, PartialEq, Debug, Clone)]
+#[term(tuple)]
+#[reply(Pong)]
+struct Ping {
+    seq: u32,
+}
+
+#[derive(Encode, Decode, PartialEq, Debug, Clone)]
+#[term(tuple)]
+struct Pong {
+    seq: u32,
+}
+
+// ---------------------------------------------------------------------------
+// A recording BifProcess: captures every `send`, mints a fixed monitor ref,
+// and resolves a configured registered name.
+// ---------------------------------------------------------------------------
+
+struct MockProc {
+    sends: Vec<(Term, Term)>,
+    monitor_ref: Option<ErlRef>,
+    whereis: Option<ErlPid>,
+}
+
+impl MockProc {
+    fn new() -> Self {
+        Self {
+            sends: Vec::new(),
+            monitor_ref: Some(erl_ref(999)),
+            whereis: None,
+        }
+    }
+}
+
+impl BifProcess for MockProc {
+    type Ctx<'a> = ();
+
+    fn set_exception(&mut self, _exc: Exception) {}
+    fn charge_reductions(&mut self, _cost: u32) {}
+    fn apply_fun(
+        &mut self,
+        _fun_term: &Term,
+        _args: &[Term],
+        _ctx: Option<&mut ()>,
+    ) -> Result<Term, Exception> {
+        Ok(Term::nil())
+    }
+
+    fn send(&mut self, _ctx: &mut (), to: &Term, msg: Term) -> Result<(), Exception> {
+        self.sends.push((to.clone(), msg));
+        Ok(())
+    }
+
+    fn monitor(&mut self, _ctx: &mut (), _target: &ErlPid) -> Option<ErlRef> {
+        self.monitor_ref.clone()
+    }
+
+    fn whereis_name(&mut self, _ctx: &mut (), _name: &Atom) -> Option<ErlPid> {
+        self.whereis.clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Term-construction helpers.
+// ---------------------------------------------------------------------------
+
+fn node() -> Atom {
+    "nonode@nohost".parse().expect("node atom")
+}
+fn erl_pid(id: u32) -> ErlPid {
+    ErlPid::new(node(), id, 0, 0)
+}
+fn erl_ref(n: u32) -> ErlRef {
+    ErlRef::new(node(), 0, &[n]).expect("ref")
+}
+fn pid_term(id: u32) -> Term {
+    Term::pid(TermPid::new(erl_pid(id)))
+}
+fn ref_term(n: u32) -> Term {
+    Term::reference(TermRef::new(erl_ref(n)))
+}
+fn atom_term(s: &str) -> Term {
+    Term::atom(Atom::known(s))
+}
+
+/// `{'$gen_call', {FromPid, Tag}, Msg}` for a request `Ping{seq}`, with `Tag`
+/// the plain-ref (`alias = false`) or `[alias|Ref]` (`alias = true`) form.
+fn gen_call_term(from_id: u32, tag_ref: u32, seq: u32, alias: bool) -> Term {
+    let tag = if alias {
+        Term::cons(atom_term("alias"), ref_term(tag_ref))
+    } else {
+        ref_term(tag_ref)
+    };
+    let from = Term::tuple2(pid_term(from_id), tag);
+    let mut b = dreamvm_nif::TermBuilder::new();
+    Ping { seq }.encode(&mut b);
+    Term::tuple3(atom_term("$gen_call"), from, b.finish())
+}
+
+fn detach(t: &Term) -> OffHeapTerm {
+    OffHeapTerm::detach(t)
+}
+
+// ---------------------------------------------------------------------------
+// classify
+// ---------------------------------------------------------------------------
+
+#[test]
+fn classify_plain_ref_gen_call_is_a_call() {
+    let term = gen_call_term(5, 7, 42, false);
+    match classify::<Ping>(detach(&term)) {
+        Delivery::Call { msg, from: _ } => assert_eq!(msg, Ping { seq: 42 }),
+        _ => panic!("plain-ref $gen_call must classify as Call"),
+    }
+}
+
+#[test]
+fn classify_alias_ref_gen_call_is_a_call() {
+    // The OTP-24+ `[alias|Ref]` From shape (what modern GenServer.call emits).
+    let term = gen_call_term(5, 7, 99, true);
+    match classify::<Ping>(detach(&term)) {
+        Delivery::Call { msg, from: _ } => assert_eq!(msg, Ping { seq: 99 }),
+        _ => panic!("alias-form $gen_call must classify as Call"),
+    }
+}
+
+#[test]
+fn classify_gen_cast_is_a_cast() {
+    let mut b = dreamvm_nif::TermBuilder::new();
+    Ping { seq: 1 }.encode(&mut b);
+    let term = Term::tuple2(atom_term("$gen_cast"), b.finish());
+    match classify::<Ping>(detach(&term)) {
+        Delivery::Cast(msg) => assert_eq!(msg, Ping { seq: 1 }),
+        _ => panic!("$gen_cast must classify as Cast"),
+    }
+}
+
+#[test]
+fn classify_down_carries_ref_pid_reason() {
+    // {'DOWN', Ref, process, Pid, Reason}
+    let term = Term::tuple(vec![
+        atom_term("DOWN"),
+        ref_term(11),
+        atom_term("process"),
+        pid_term(9),
+        atom_term("boom"),
+    ]);
+    match classify::<Ping>(detach(&term)) {
+        Delivery::Down { mref, pid, reason } => {
+            assert_eq!(mref.inner(), &erl_ref(11));
+            assert_eq!(pid.inner(), &erl_pid(9));
+            assert!(
+                matches!(reason.as_term().view(), ReprView::Atom(a) if a.atom().as_str() == "boom")
+            );
+        }
+        _ => panic!("a process DOWN must classify as Down"),
+    }
+}
+
+#[test]
+fn classify_exit_carries_pid_reason() {
+    // {'EXIT', Pid, Reason}
+    let term = Term::tuple3(atom_term("EXIT"), pid_term(3), atom_term("shutdown"));
+    match classify::<Ping>(detach(&term)) {
+        Delivery::Exit { pid, reason } => {
+            assert_eq!(pid.inner(), &erl_pid(3));
+            assert!(
+                matches!(reason.as_term().view(), ReprView::Atom(a) if a.atom().as_str() == "shutdown")
+            );
+        }
+        _ => panic!("an EXIT must classify as Exit"),
+    }
+}
+
+#[test]
+fn classify_plain_message_that_decodes_is_info() {
+    // A bare `{ping, Seq}` (no envelope) that decodes as the protocol.
+    let mut b = dreamvm_nif::TermBuilder::new();
+    Ping { seq: 8 }.encode(&mut b);
+    match classify::<Ping>(detach(&b.finish())) {
+        Delivery::Info(msg) => assert_eq!(msg, Ping { seq: 8 }),
+        _ => panic!("a decodable non-envelope message must classify as Info"),
+    }
+}
+
+#[test]
+fn classify_undecodable_message_is_foreign_with_bytes_intact() {
+    // An atom cannot decode as Ping (a tuple): the open world, bytes intact.
+    let term = atom_term("surprise");
+    match classify::<Ping>(detach(&term)) {
+        Delivery::Foreign(raw) => {
+            assert!(
+                matches!(raw.as_term().view(), ReprView::Atom(a) if a.atom().as_str() == "surprise")
+            );
+        }
+        _ => panic!("a non-protocol term must classify as Foreign"),
+    }
+}
+
+#[test]
+fn classify_gen_call_with_undecodable_inner_is_foreign_reply_not_extracted() {
+    // A $gen_call whose inner Msg is not a Ping: the WHOLE term is Foreign and
+    // the ReplyTo is NOT extracted (an un-replied foreign call times out
+    // caller-side, BEAM-faithfully).
+    let from = Term::tuple2(pid_term(5), ref_term(7));
+    let term = Term::tuple3(atom_term("$gen_call"), from, atom_term("not_a_ping"));
+    assert!(
+        matches!(classify::<Ping>(detach(&term)), Delivery::Foreign(_)),
+        "a $gen_call with an undecodable inner Msg must be Foreign"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Delivery::borrow
+// ---------------------------------------------------------------------------
+
+#[test]
+fn borrow_is_some_only_for_foreign() {
+    let foreign = classify::<Ping>(detach(&atom_term("x")));
+    assert!(foreign.borrow().is_some(), "Foreign carries a raw backing");
+
+    let call = classify::<Ping>(detach(&gen_call_term(5, 7, 1, false)));
+    assert!(
+        call.borrow().is_none(),
+        "a decoded Call carries no raw backing"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// ReplyTo::reply  (pole-generic: runs against a NoSuspend BifEnv)
+// ---------------------------------------------------------------------------
+
+/// Extract the `from` ReplyTo out of a classified plain/alias `$gen_call`.
+fn reply_to(alias: bool) -> crate::ReplyTo {
+    match classify::<Ping>(detach(&gen_call_term(5, 7, 1, alias))) {
+        Delivery::Call { from, .. } => from,
+        _ => unreachable!("gen_call classifies as Call"),
+    }
+}
+
+#[test]
+fn reply_plain_form_sends_ref_reply_tuple_to_the_caller_pid() {
+    let mut mock = MockProc::new();
+    let mut ctx = ();
+    let from = reply_to(false);
+    {
+        let mut env = Env::new_bif(&mut mock, &mut ctx, erl_pid(1));
+        from.reply(&mut env, &Pong { seq: 1 }).expect("reply sends");
+    }
+    assert_eq!(mock.sends.len(), 1, "exactly one reply send");
+    let (to, msg) = &mock.sends[0];
+    // Plain form: send TARGET is the caller pid.
+    assert_eq!(to.as_pid().map(|p| p.inner()), Some(&erl_pid(5)));
+    // Message is `{Ref, Reply}` -- ref at element 0.
+    let ReprView::Tuple(elems) = msg.view() else {
+        panic!("reply msg is a 2-tuple");
+    };
+    assert!(matches!(elems[0].view(), ReprView::Ref(r) if r.inner() == &erl_ref(7)));
+    assert_eq!(
+        Pong::decode(dreamvm_nif::TermRef::new(&elems[1])).unwrap(),
+        Pong { seq: 1 }
+    );
+}
+
+#[test]
+fn reply_alias_form_sends_alias_tagged_tuple_to_the_alias_ref() {
+    let mut mock = MockProc::new();
+    let mut ctx = ();
+    let from = reply_to(true);
+    {
+        let mut env = Env::new_bif(&mut mock, &mut ctx, erl_pid(1));
+        from.reply(&mut env, &Pong { seq: 2 }).expect("reply sends");
+    }
+    let (to, msg) = &mock.sends[0];
+    // Alias form: send TARGET is the alias ref itself (routes to the owner).
+    assert!(matches!(to.view(), ReprView::Ref(r) if r.inner() == &erl_ref(7)));
+    // Message is `{[alias|Ref], Reply}`.
+    let ReprView::Tuple(elems) = msg.view() else {
+        panic!("reply msg is a 2-tuple");
+    };
+    let ReprView::Cons(head, tail) = elems[0].view() else {
+        panic!("alias tag is an improper list");
+    };
+    assert!(matches!(head.view(), ReprView::Atom(a) if a.atom().as_str() == "alias"));
+    assert!(matches!(tail.view(), ReprView::Ref(r) if r.inner() == &erl_ref(7)));
+}
+
+// ---------------------------------------------------------------------------
+// gen_call_send
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gen_call_send_emits_the_plain_ref_envelope_and_returns_the_ref() {
+    let mut mock = MockProc::new();
+    let mut ctx = ();
+    let server = erl_pid(20);
+    let refs = {
+        let mut env = Env::new_bif(&mut mock, &mut ctx, erl_pid(1));
+        gen_call_send(&mut env, &server, Ping { seq: 77 }).expect("call issued")
+    };
+    // Local-infinity: reply ref == monitor ref == the minted monitor ref.
+    assert_eq!(refs.reply, refs.monitor);
+    assert_eq!(refs.reply.inner(), &erl_ref(999));
+    assert_eq!(refs.watch().len(), 1, "one deduped watch ref");
+
+    // The envelope: {'$gen_call', {self, Ref}, {ping, 77}} sent to the server.
+    let (to, msg) = &mock.sends[0];
+    assert_eq!(to.as_pid().map(|p| p.inner()), Some(&erl_pid(20)));
+    let ReprView::Tuple(elems) = msg.view() else {
+        panic!("envelope is a 3-tuple");
+    };
+    assert!(matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "$gen_call"));
+    let ReprView::Tuple(from) = elems[1].view() else {
+        panic!("From is a 2-tuple");
+    };
+    assert_eq!(
+        from[0].as_pid().map(|p| p.inner()),
+        Some(&erl_pid(1)),
+        "From pid is self"
+    );
+    assert!(matches!(from[1].view(), ReprView::Ref(r) if r.inner() == &erl_ref(999)));
+    assert_eq!(
+        Ping::decode(dreamvm_nif::TermRef::new(&elems[2])).unwrap(),
+        Ping { seq: 77 }
+    );
+}
+
+#[test]
+fn gen_call_send_reports_no_proc_when_the_server_cannot_be_monitored() {
+    let mut mock = MockProc::new();
+    mock.monitor_ref = None; // a dead / non-local server
+    let mut ctx = ();
+    let mut env = Env::new_bif(&mut mock, &mut ctx, erl_pid(1));
+    assert!(matches!(
+        gen_call_send(&mut env, &erl_pid(20), Ping { seq: 1 }),
+        Err(GenCallError::NoProc),
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// Dest / IntoDest
+// ---------------------------------------------------------------------------
+
+#[test]
+fn into_dest_covers_the_unambiguous_shapes() {
+    assert!(matches!(TermPid::new(erl_pid(1)).into_dest(), Dest::Pid(_)));
+    assert!(matches!(
+        (&TermPid::new(erl_pid(1))).into_dest(),
+        Dest::Pid(_)
+    ));
+    assert!(matches!(Atom::known("srv").into_dest(), Dest::Name(_)));
+    assert!(matches!(
+        (Atom::known("srv"), Atom::known("n@h")).into_dest(),
+        Dest::NameOnNode(..)
+    ));
+}
+
+#[test]
+fn resolve_pid_is_itself_and_name_goes_through_whereis() {
+    let mut mock = MockProc::new();
+    mock.whereis = Some(erl_pid(42));
+    let mut ctx = ();
+    let mut env = Env::new_bif(&mut mock, &mut ctx, erl_pid(1));
+
+    let by_pid = Dest::Pid(TermPid::new(erl_pid(7)))
+        .resolve(&mut env)
+        .unwrap();
+    assert_eq!(by_pid.inner(), &erl_pid(7));
+
+    let by_name = Dest::Name(Atom::known("srv")).resolve(&mut env).unwrap();
+    assert_eq!(by_name.inner(), &erl_pid(42), "Name resolves via whereis");
+}
+
+#[test]
+fn resolve_unregistered_name_and_resolver_backed_dests_report_typed_errors() {
+    let mut mock = MockProc::new(); // whereis = None
+    let mut ctx = ();
+    let mut env = Env::new_bif(&mut mock, &mut ctx, erl_pid(1));
+
+    assert_eq!(
+        Dest::Name(Atom::known("gone")).resolve(&mut env),
+        Err(DestError::NotRegistered),
+    );
+    // {name, node} / {global, _} / {via, _, _} ride C3's resolver infra.
+    assert_eq!(
+        Dest::NameOnNode(Atom::known("s"), Atom::known("n@h")).resolve(&mut env),
+        Err(DestError::NeedsResolver),
+    );
+    assert_eq!(
+        Dest::Global(OffHeapTerm::detach(&atom_term("g"))).resolve(&mut env),
+        Err(DestError::NeedsResolver),
+    );
+    assert_eq!(
+        Dest::Via(Atom::known("m"), OffHeapTerm::detach(&atom_term("n"))).resolve(&mut env),
+        Err(DestError::NeedsResolver),
+    );
+}
+
+// Silence "unused Request bound" -- Ping's derived impl is exercised by
+// gen_call_send (R: Request), and this pins the associated type shape.
+#[allow(dead_code)]
+fn _request_assoc_type_is_pong(p: <Ping as Request>::Reply) -> Pong {
+    p
+}
