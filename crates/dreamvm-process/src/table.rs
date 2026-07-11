@@ -89,7 +89,7 @@ use dreamvm_term::{AtomIndex, Pid, ReprView, Term};
 use dreamvm_timer::TimerWheel;
 use erly_symbols::{Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
 
-use crate::alias_registry::SharedAliasRegistry;
+use crate::alias_registry::{CompletionSender, SharedAliasRegistry};
 use crate::live_set::SharedLiveSet;
 use crate::name_registry::SharedNameRegistry;
 use crate::pid_gen::PidGenerator;
@@ -2548,6 +2548,19 @@ impl ProcessTable {
                         is_prio,
                     ));
                 }
+                // R1 (v0.8): the ref is not a live *process* alias. It may be a
+                // *channel* alias -- the off-VM `call`/`eval` reply route -- so
+                // hand the (off-heap-copied) reply term to the waiting caller's
+                // channel and unregister. Taking the sender IS the unregister, so
+                // a late second reply falls through to the silent drop below. The
+                // Pid micro-path above is untouched: this cold arm only runs once
+                // `resolve_alias` has already answered "no live pid alias".
+                if let Some(sender) = self.take_channel_alias(&inner) {
+                    sender.send(detach_remote_msg(msg));
+                    return Ok(None);
+                }
+                // Genuinely unregistered (a deactivated reply tag, or a spent
+                // channel alias): BEAM drops a reply to a dead alias silently.
                 Ok(None)
             }
             _ => Err(SendError::BadTarget),
@@ -6296,6 +6309,30 @@ impl ProcessTable {
             .insert(alias, owner);
     }
 
+    /// Record an alias `ErlRef` -> a channel reply route in the node-global
+    /// alias table (v0.8 R1). Used by the off-VM `call`/`eval` path so a reply
+    /// sent to `alias` flows back to the waiting caller's channel instead of a
+    /// process mailbox. Channel aliases are never BEAM-visible.
+    pub fn insert_channel_alias(&mut self, alias: ErlRef, sender: CompletionSender) {
+        self.alias_table
+            .write()
+            .expect("alias registry poisoned")
+            .insert_channel(alias, sender);
+    }
+
+    /// Take the channel sender for `alias`, if it is a live *channel* alias,
+    /// unregistering it in the same step (v0.8 R1). A live `Pid` alias, or an
+    /// absent alias, is left untouched and answers `None` -- so the hot BEAM
+    /// send path (which resolves via [`Self::resolve_alias`]) never disturbs a
+    /// process alias here, and a late second reply to a spent channel alias
+    /// drops silently.
+    pub fn take_channel_alias(&mut self, alias: &ErlRef) -> Option<CompletionSender> {
+        self.alias_table
+            .write()
+            .expect("alias registry poisoned")
+            .take_channel(alias)
+    }
+
     /// Record an alias `ErlRef` -> owner `ErlPid` AND mark it a *priority alias*
     /// (EEP-76, `erlang:alias([priority])`). A `send(alias, Msg, [priority])`
     /// to it inserts the message ahead of ordinary mailbox traffic.
@@ -7637,6 +7674,67 @@ mod tests {
             }
             other => panic!("expected an AliasMsg signal, got {other:?}"),
         }
+    }
+
+    /// R1 (v0.8): a reply sent to a *channel* alias -- the off-VM `call`/`eval`
+    /// reply route -- is handed to the waiting caller's channel and the alias
+    /// unregisters in the same step. A second reply to the same alias then finds
+    /// nothing and drops silently, exactly like a reply to a deactivated BEAM
+    /// reply tag. The `Pid` send path
+    /// (`deliver_send_local_alias_ref_delivers_locally`) is untouched: this arm
+    /// only runs once `resolve_alias` has answered "no live pid alias".
+    #[test]
+    fn deliver_send_to_channel_alias_routes_reply_and_unregisters() {
+        use dreamvm_term::Ref as DreamRef;
+        use std::sync::{Arc, Mutex};
+
+        let mut t = table();
+        let caller = t.spawn(SpawnOpts::default());
+
+        let local_node = "nonode@nohost".parse::<Atom>().expect("valid atom");
+        let erl_ref = ErlRef::new(local_node, 0, &[9, 0, 0]).expect("valid ref");
+
+        // The scheduler / host layer would wrap its reply channel here; a test
+        // closure into a shared sink stands in for the caller's oneshot.
+        let sink: Arc<Mutex<Vec<Term>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink_w = Arc::clone(&sink);
+        t.insert_channel_alias(
+            erl_ref.clone(),
+            CompletionSender::new(move |term| sink_w.lock().expect("sink lock").push(term)),
+        );
+
+        let to = Term::reference(DreamRef::new(erl_ref.clone()));
+
+        // First reply: routes to the channel, no pid delivery, no dist queue.
+        let result = t.deliver_send(&caller, &to, &Term::from(88i64), false);
+        assert_eq!(result.unwrap(), None, "channel alias: no pid delivery");
+        assert_eq!(
+            *sink.lock().expect("sink lock"),
+            vec![Term::from(88i64)],
+            "the reply term reached the channel"
+        );
+        assert!(
+            t.take_pending_dist_sends().is_empty(),
+            "a local channel alias must not queue a dist send"
+        );
+        assert_eq!(
+            t.resolve_alias(&erl_ref),
+            None,
+            "delivering the reply unregistered the alias"
+        );
+
+        // Late second reply: the alias is spent, so it drops silently.
+        let again = t.deliver_send(&caller, &to, &Term::from(99i64), false);
+        assert_eq!(
+            again.unwrap(),
+            None,
+            "a late reply to a spent channel alias drops"
+        );
+        assert_eq!(
+            sink.lock().expect("sink lock").len(),
+            1,
+            "only the first reply was delivered"
+        );
     }
 
     /// Sending to a dead local alias (alias_table has no entry for the ref)

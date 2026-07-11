@@ -66,7 +66,7 @@ pub mod signal_queue;
 mod signals;
 mod table;
 
-pub use alias_registry::{AliasRegistry, SharedAliasRegistry};
+pub use alias_registry::{AliasRegistry, AliasTarget, CompletionSender, SharedAliasRegistry};
 pub use inbox::{Inbox, InboxEntry, StagedEntry};
 pub use live_set::{LiveSet, SharedLiveSet};
 pub use name_registry::{NameRegistry, SharedNameRegistry};
