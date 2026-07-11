@@ -51,30 +51,25 @@ ADR 0007. See `docs/design/02-roadmap.md` for the milestone arc.
 
 ## Now
 
-**v0.8 EXECUTION, Phase A (substrate closes).** The ordered buildout
-is `docs/rust-interop/10-increments.md`; substrate-delta specs are
-`docs/design/native-boundary-substrate.md` Part 3. **Wave 1 INTEGRATED
-on main (2026-07-11): A0, A2 (+ADR 0030, per-class deviation-note
-correction, wake_for_signal TrapWaiting arm), A3, A4 (+per-pass cap
-review fix), A6, A7 -- all reviewed, all increment-id commits.** Plus
-orchestrator fixups: system_info(allocator) atom -> dreamvm; C1/C3
-breadcrumbs in 10-increments (A6 owner==self mapping; channel-alias
-timeout-unregister obligation; bounded-lane idle-wake Notify); fixture
-hygiene (gen-fixtures --force; 4 stale pre-fingerprint beams
-regenerated, consumer suites green). **PHASE A CLOSED (2026-07-11 evening). A0-A7 all landed, reviewed,
-pushed.** A5 (AwaitMailbox, ADR 0031) landed as state-on-Process
-(mailbox_await + slot-entry resolution; the Trap(future) sketch was
-corrected in substrate 3.2 -- Send futures cannot borrow the Inbox);
-kill-storm gate green; the trap_exit-survivor semantics are
-BEAM-faithful selective receive (unmatched converted EXIT stays
-queued -- an await IS a receive boundary, resolving the A2-review
-landmine's A5 half). **Phase B: B4 + B5 + B6 also landed** (perf-gate
-net; test facade minus the adjudicated virtual-clock/persistent-VM
+**v0.8 EXECUTION. PHASE A CLOSED + PUSHED (2026-07-11 evening):
+A0-A7 all landed, reviewed, increment-id commits; final sweep
+9793/9793 + doctests + layers.** The ordered buildout is
+`docs/rust-interop/10-increments.md`; substrate-delta specs are
+`docs/design/native-boundary-substrate.md` Part 3. Headlines: A2 =
+ADR 0030 (poll-once exit-interrupt, per-class deviation correction);
+A5 = ADR 0031 (AwaitMailbox as STATE-on-Process -- Send futures
+cannot borrow the Inbox, substrate 3.2 corrected; kill-storm gate
+green; a trap_exit awaiter's observable exit resolves `interrupted`
+per the promptness contract -- the seam is never BEAM-observable, so
+ADR 0030's contract governs, not BEAM receive semantics; the EXIT
+stays buffered; route trace in ADR 0031 closed the dist-exit
+landmine). **Phase B: B4 + B5 + B6 also landed** (perf-gate net;
+test facade minus the adjudicated virtual-clock/persistent-VM
 deferrals; term services minus the adjudicated iovec/improper-list
 carve-outs -- every carve-out recorded in 10-increments/02/07/
-open-questions, nothing silently dropped). The full-sweep red was
-root-caused (NOT VM code): code_reload_diff's 40s internal subprocess
-cap under 30+ parallel differential siblings; caps right-sized +
+open-questions, nothing silently dropped). The recurring full-sweep
+red was root-caused (NOT VM code): code_reload_diff's 40s internal
+subprocess cap under parallel differential load; caps right-sized +
 scoped nextest override, verified under the reproducing conditions.
 
 **CONCURRENCY CAP (Daniel): max 2 subagent lanes** until quota
