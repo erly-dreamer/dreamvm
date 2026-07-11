@@ -23,7 +23,7 @@ world as full citizens.
 | You know (Rust)                   | The BEAM counterpart              | Stronger side + why |
 |-----------------------------------|-----------------------------------|---------------------|
 | `tokio::spawn` + `JoinHandle`     | `eval` (spawn+monitored reply)    | BEAM: crash-isolated, preemptible, supervisable by default |
-| `oneshot::Sender` (reply)         | `From` (the reply capability)     | BEAM: it is DATA -- stash it, send it across nodes, reply later |
+| `oneshot::Sender` (reply)         | `ReplyTo` (the reply capability)     | BEAM: it is DATA -- stash it, send it across nodes, reply later |
 | bounded `mpsc` + `Stream`         | mailbox + `{active,N}` credits    | EQUAL locally; BEAM's crosses the network |
 | `select!` over channels           | one mailbox, `Delivery` match     | BEAM: one queue for calls, casts, sockets, signals, cluster events |
 | `Atomic*` / `compare_exchange`    | `atomics` / `counters`            | EQUAL -- the rare exact 1:1; just use the Rust primitive |

@@ -208,3 +208,15 @@ remains sacrosanct; costume abstractions remain banned.
 - seq_trace token carry through the substrate send/reply path -- the
   one-line code check behind the C6 seq_trace increment (if the
   substrate already carries it, the increment is docs + tests).
+- Type-skeleton follow-ups (the spike at `~/dream-skeleton-spike-disk`
+  proved the public borrow story with a ZST CanSuspend marker; three
+  things it could NOT prove): (a) when the fiber increment gives
+  `CanSuspend` its REAL carrier (the yield handle), RE-RUN the spike's
+  P1/P3 cases -- an extra lifetime on `Env` is the likeliest thing to
+  silently break the disjoint-reborrow story; (b) the off-heap message
+  backing is a RUNTIME invariant (the `message_queue_data` tier
+  contract), not provable by the green matrix -- keep its runtime test;
+  (c) the mandatory-`Foreign`-arm and untagged-ambiguity properties
+  live in the DERIVE, which the spike hand-wrote around -- B1's derive
+  tests own them. The spike's pass/fail cases seed B1/B3's ui-test
+  suite (trybuild note: pass-case bodies stay in uncalled fns).

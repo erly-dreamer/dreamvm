@@ -53,7 +53,11 @@ sequences them.
 - **B1 (CP) `TermRef` + `Decode`/`DecodeRef`.** The view type, the two
   traits (renamed from the shipped pair), derives emitting both, the
   borrow law enforced (slot borrows block suspends). This is the
-  load-bearing type-system increment; get it reviewed hard. [M]
+  load-bearing type-system increment; get it reviewed hard. The
+  type-skeleton spike (`~/dream-skeleton-spike-disk`, 11/11 tribunal)
+  seeds its ui-test suite: promote the P1-P6/F1-F5 trybuild cases
+  verbatim; the derive additionally owns the mandatory-Foreign-arm +
+  untagged-ambiguity properties the spike hand-wrote around. [M]
 - **B2 (CP) Codec coverage:** containers (`Vec<T>`, tuples, `Option`,
   maps) -- the demo-blocking build -- plus bignum targets
   (`i128`/`u128`/`BigInt`), the `IoData` decode target, and encode-side
@@ -61,7 +65,10 @@ sequences them.
 - **B3 Typestate `Env`.** Marker param, sealed bound + diagnostic,
   `BifTrap` author surface, `NativeOutcome` reclassified internal.
   Includes the audit for direct `NativeOutcome::` construction in bif
-  crates (expected ~nil). [M]
+  crates (expected ~nil). ENCODING REQUIREMENT (spike-verified,
+  `03`): suspend verbs carry per-METHOD `where S: IsSuspendable`
+  bounds on the generic impl -- the impl-block encoding silently
+  loses the on_unimplemented diagnostic (E0599 vs E0277). [M]
 - **B4 The perf regression net.** PG-FAST fast-entry preservation,
   PG-DECODE/PG-ENCODE codec parity + zero-alloc assertions, PG-FULL
   full-entry cost (the perf program's B1-B4, renamed here so gate ids
@@ -94,7 +101,7 @@ sequences them.
   the supervisor core carries OTP-24 `significant`/`auto_shutdown`
   (3 modes) + dynamic children (simple_one_for_one/DynamicSupervisor
   shape) -- close any gap found (erly is ours). [M]
-- **C2 (CP) `Delivery` + `From` + `Request`/`ServiceClient` +
+- **C2 (CP) `Delivery` + `ReplyTo` + `Request`/`ServiceClient` +
   `recv_refs`.** The messaging surface. The `Delivery`/`Request`/
   channel-alias half is usable from the async tier immediately; the
   native-await half (over A5) is exercised by its v0.8-gating

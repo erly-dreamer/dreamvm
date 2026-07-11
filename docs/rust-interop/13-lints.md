@@ -123,8 +123,8 @@ Resources (`02`, substrate 1.8):
   the resource first. [B -- needs types]
 - **DVM-L043 await-call-holding-from** (warn). Awaiting/parking on an
   outbound `call` inside a callback or receive arm that holds an
-  un-replied `From` -- the reentrancy deadlock (`04-messaging.md`
-  "The defer discipline"). Blessed: `call_nb` + stash the `From`.
+  un-replied `ReplyTo` -- the reentrancy deadlock (`04-messaging.md`
+  "The defer discipline"). Blessed: `call_nb` + stash the `ReplyTo`.
   [A for the literal shapes; B for call-graph depth]
 
 The catalog is expected to grow from exactly three sources: review

@@ -28,15 +28,32 @@ impl<'a, S> Env<'a, S> {                     // common surface, every context
     fn apply<T: Decode>(&mut self, f: FunHandle, args: ..) -> Result<T, Exception>; // non-suspending re-entry
 }
 
-impl<'a> Env<'a, CanSuspend> {               // suspendable contexts only
-    fn call<R: Request>(&mut self, to: impl IntoDest, req: R) -> Result<R::Reply, CallError>;
-    fn call_nb<R: Request>(&mut self, ..) -> PendingReply<R::Reply>;   // scatter half
-    fn eval<T: Decode>(&mut self, mfa: Mfa, args: impl EncodeArgs) -> Result<T, EvalError>;
-    fn offload<T: Send>(&mut self, f: impl FnOnce(&CancelToken) -> T + Send) -> Result<T, EvalError>;
-    fn sleep(&mut self, ms: u64);
-    fn checkpoint(&mut self);                // voluntary yield point
+impl<'a, S> Env<'a, S> {                     // suspend verbs: METHOD-level bounds
+    fn call<R: Request>(&mut self, to: impl IntoDest, req: R)
+        -> Result<R::Reply, CallError>       where S: IsSuspendable;
+    fn call_nb<R: Request>(&mut self, ..)
+        -> PendingReply<R::Reply>            where S: IsSuspendable;  // scatter half
+    fn eval<T: Decode>(&mut self, mfa: Mfa, args: impl EncodeArgs)
+        -> Result<T, EvalError>              where S: IsSuspendable;
+    fn offload<T: Send>(&mut self, f: impl FnOnce(&CancelToken) -> T + Send)
+        -> Result<T, EvalError>              where S: IsSuspendable;
+    fn sleep(&mut self, ms: u64)             where S: IsSuspendable;
+    fn checkpoint(&mut self)                 where S: IsSuspendable;  // voluntary yield
 }
 ```
+
+**The encoding is load-bearing (spike-verified, do not "simplify").**
+The suspend verbs are declared on the GENERIC impl with a per-METHOD
+`where S: IsSuspendable` bound -- NOT on an `impl Env<'a, CanSuspend>`
+block. The two encodings are semantically equivalent but
+diagnostically opposite: an impl-block/concrete-type encoding fails
+misuse during METHOD RESOLUTION (a terse E0599 that never renders the
+diagnostic), while the method-level bound keeps the method resolvable
+so misuse fails as a PREDICATE OBLIGATION (E0277) -- which is what
+makes the sealed `IsSuspendable` bound's
+`#[diagnostic::on_unimplemented]` message ("a #[bif] body cannot
+suspend...") actually appear. rustc-verified in the type-skeleton
+spike; the borrow story is identical under both.
 
 **The canonical suspend-verb set** (stated once, used everywhere):
 `call`, `call_nb`, `eval`, `offload`, `sleep`, `checkpoint` -- the six
@@ -108,10 +125,20 @@ impl Fiber {
   borrows nothing from `Fiber` -- which is precisely why holding
   `&Delivery` borrows while calling `fib.env().call(..)` compiles:
   the `&mut Fiber` reborrow behind `env()` is disjoint from the owned
-  `Delivery` on your stack.
+  `Delivery` on your stack. (`Delivery::borrow` is FALLIBLE --
+  `Result<_, ConvError>` -- because the non-message variants (Signal,
+  NodeDown, Foreign...) have no borrowable body; borrow after or
+  instead of matching, and expect the `Err` arm on a whole-enum call.)
+- **Forwarding shims keep the common arms quiet** (spike-verified
+  sound: one internal reborrow, still disjoint from any owned
+  `Delivery`): `fib.call(..)` / `fib.send(..)` / `fib.eval(..)`
+  forward to `self.env().<verb>(..)`, so single-verb arms never spell
+  the bounce. Reach for explicit `fib.env()` when a callee takes the
+  handle itself (`from.reply(fib.env(), value)`, `#[import]` call
+  sites) -- env-passing is pervasive and consistent there; expect it.
 - Examples in these docs write `fib.recv()` / `env.call()` freely;
-  `env` is always the `fib.env()` reborrow, never a second
-  independently-stored handle.
+  `env` is always the `fib.env()` reborrow (or a shim over it), never
+  a second independently-stored handle.
 
 This design is externally corroborated: it is the same shape the Python
 embedding ecosystem converged on after shipping the ambient version and

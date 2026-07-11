@@ -50,34 +50,43 @@ on the trigger list.)
 pub trait Request: Encode { type Reply: Decode; }
 ```
 
+(`Reply: Decode` is the CALLER's half of the bound; the server
+PRODUCES replies via `from.reply(env, value: impl Encode)` -- so reply
+types, like request types, derive BOTH: `#[derive(Encode, Decode)]` is
+the protocol-crate convention, spike-verified as what actually
+compiles.)
+
 One `Request` impl per call shape, defined once in the protocol crate,
 consumed by every caller: `env.call` (fiber), `ServiceClient::call`
 (async, hyper-client feel), `Node::call` / `call_blocking` (external /
 thread), `Vm::call_typed` (tests) -- and by Elixir as a plain
 `GenServer.call`, since the encoding is an ordinary tagged term.
 
-**The reply capability is data.** `Delivery::Call` carries `From`
+**The reply capability is data.** `Delivery::Call` carries `ReplyTo`
 (a typed reply port -- the receiver answers without knowing who asked
 or what language they speak): `from.reply(env, value)` in-VM,
 `from.reply_via(&node, value)` off-VM. Deferred reply = keep the
-`From` and answer later; no machinery.
+`ReplyTo` and answer later; no machinery. On the wire this is the
+alias-backed gen_call idiom (`{'$gen_call', {alias-From}, Msg}`), so
+late replies after a caller timeout drop silently, BEAM-faithfully.
+(Naming note: the type is `ReplyTo`, not the archive's `From` -- a
+type named `From` shadows `core::convert::From` for every
+glob-importing user; spike-caught.)
 
 **The defer discipline (the reentrancy law).** Never BLOCK a callback
-on an outbound call while holding an un-replied `From`. If serving A's
+on an outbound call while holding an un-replied `ReplyTo`. If serving A's
 call requires calling B -- and B may (transitively) call back into you
 -- an awaited outbound call is the classic virtual-actor deadlock
 (Orleans-class: A waits on B, B waits on A's mailbox). BEAM's shape
 dissolves it and this design keeps it: fire the outbound work as a
-message (`call_nb` / spawn a task), STASH the `From`, return to the
+message (`call_nb` / spawn a task), STASH the `ReplyTo`, return to the
 receive loop, and reply when the answer arrives. The hazard is
 tier-independent: a fiber parked in `env.call` serves NO inbound
 deliveries while parked (ref-matching leaves them queued), so a cyclic
 call graph deadlocks there exactly as a Home-1 callback that `.await`s
 an outbound call does. gen_server authors know this law from BEAM
 ("never call yourself"); the typed surface does not repeal it.
-Lint DVM-L043 watches the syntactic cases. This is the alias-backed
-gen_call idiom on the wire (`{'$gen_call', {alias-From}, Msg}`), so
-late replies after a caller timeout drop silently, BEAM-faithfully.
+Lint DVM-L043 watches the syntactic cases.
 
 Server side, the same `Request` types arrive through the erly
 `GenServer` callbacks (Home 1) or `Delivery::Call` (fiber) -- one
