@@ -1,187 +1,283 @@
-# Why DREAM (and when not): the two-runtime problem
+# Why DREAM (and when not)
 
-Audience: a technical decision-maker -- a dev lead or CTO who will be
-accountable for the choice. This is not marketing; it includes the
-cases where DREAM is the wrong answer. Numbers cited here are measured
-(method + raw data: `docs/rust-interop/15-performance.md`).
+You probably know this meeting.
 
-## The problem you already have
+There's an Elixir app that does its job well. The team likes it, the
+uptime is boring in the best way, deploys are calm. And there's that
+one part of it, a codec, a scoring loop, a PDF renderer, that's eating
+a whole core and dragging the p99 around behind it. Someone says
+"let's write that bit in Rust." Everyone nods, because they're right.
 
-Every serious backend is secretly two systems:
+Then the meeting gets quieter, because now you're choosing your glue.
 
-- a **coordination layer** -- connections, sessions, routing,
-  supervision, cluster membership, graceful failure -- where
-  Erlang-class runtimes are the proven best answer (WhatsApp, Discord,
-  the telecom switches BEAM was built for);
-- a **computation layer** -- parsing, crypto, media, compression,
-  storage engines, numeric work -- where systems languages win by an
-  order of magnitude or more.
+You could write a NIF. Now a bug in the fast path doesn't crash a
+request, it crashes the node, and everyone on the team knows it, and
+that little C-shaped dread sits in the codebase forever. You could
+stand up a sidecar service. Now you have two deploys, two dashboards,
+a protobuf schema to keep in sync, and the next incident spans two
+systems and a network hop where there used to be a function call. You
+could shell out to a port and serialize everything twice. None of
+these are wrong. Teams ship all three every day. They're just taxes,
+and once you start paying them you never stop.
 
-The industry's standard answer is to run both and glue them: Elixir +
-a Rust sidecar over gRPC, or BEAM + C NIFs, or Go services fronting a
-C++ core. The glue is where the pain concentrates: a second deploy
-surface, a second observability stack, serialization at every seam,
-NIFs that can segfault the node, sidecars that turn one logical
-failure into a distributed-systems incident, and an org chart split
-along the RPC boundary.
+The same meeting happens in reverse in Rust shops, and it's almost
+funnier. The service is fast, and then it grows up. It needs to hold
+connections. It needs sessions, retries, backoff, a way to restart the
+piece that's stuck without restarting the piece that isn't. Somebody
+builds a supervisor out of tokio tasks and channels. Then a registry.
+Then a little message bus. Eighteen months later there's a hand-rolled,
+undocumented, slightly haunted OTP living in the repo, and nobody's on
+call for it happily.
 
-**DREAM is one VM where both layers are first-class citizens of the
-same process model.** It is a ground-up Rust implementation of a
-BEAM-compatible VM: your existing `.beam` files -- Erlang, Elixir,
-Gleam -- run with behavioral parity against OTP (differentially tested
-against the reference, byte-faithful on the wire), AND native Rust
-runs as *real processes* -- supervised, linked, monitored,
-introspectable pids in the same tree, speaking the same protocols. An
-Elixir `GenServer.call` cannot tell its target is Rust. That is a
-design law, not an aspiration.
+Here's the observation underneath both meetings: most serious backends
+are secretly two systems. There's a coordination layer, connections,
+routing, supervision, clustering, the part that has to stay up and
+degrade gracefully, and the Erlang runtime has been the best answer
+for that layer for decades; it's why the telecoms built it, and why
+WhatsApp and Discord reached for it. And there's a computation layer,
+parsing, crypto, media, storage engines, where a systems language wins
+by a margin nobody argues about. The industry's answer has always been
+to pick a runtime for one layer and bolt the other layer on, and the
+bolt is where the pain lives.
 
-## The two numbers that make the architecture decidable
+DREAM is one VM where both layers are native.
 
-Measured, order-of-magnitude framing (because that is the granularity
-that should drive structure):
+Concretely: it's a ground-up Rust implementation of the BEAM. Your
+existing `.beam` files run on it, compiled Erlang, Elixir, Gleam, with
+behavior checked continuously against real OTP, and a DREAM node joins
+a BEAM cluster like any other node. And Rust code runs *inside* it as
+real processes: supervised, linked, monitored, visible in observer,
+sitting in the same tree as your GenServers. When your Elixir code
+calls a Rust process, it writes a plain `GenServer.call`, and it
+genuinely cannot tell what language answered. That's not a slogan;
+it's a rule the test suite enforces.
 
-1. **Crossing the language boundary costs less than one order of
-   magnitude -- effectively nothing.** A call from Elixir to a Rust
-   server on DREAM costs about 0.6-0.7x the same call to an Elixir
-   server. Decision rule: *choose the language of a process body on
-   ergonomics and team fluency, never on hop cost.*
-2. **The process fabric itself costs 2.5-3.3 orders of magnitude over
-   a local function call -- on every runtime.** C BEAM's own
-   gen_server call is ~294x a function call; even raw Rust tokio
-   channels are ~231x. Message-passing concurrency costs the orders of
-   magnitude; DREAM did not add them and cannot remove them. Decision
-   rule: *use processes where you would use processes on any BEAM --
-   the calculus is unchanged.*
+## The part where we talk about cost
 
-And the crossover between the worlds: a Rust body is ~31x leaner than
-the same work in Erlang on C BEAM, so a Rust server on DREAM beats an
-Erlang server on C BEAM once handler work exceeds roughly *tens of
-microseconds per call* -- and loses below that, where the hop
-machinery dominates. (DREAM's fabric is currently within one order of
-C BEAM's and closing; the crossover moves toward zero as the perf
-program lands.)
+The reasonable first question about any boundary is what it costs, so
+we measured ours instead of guessing. The full method and the raw
+numbers live in `docs/rust-interop/15-performance.md`; here's what
+they mean.
 
-## What each side is genuinely best at
+Calling into Rust costs about what staying in Elixir costs. A call to
+a Rust server is the same order of thing as a call to an Elixir
+server, actually a touch cheaper, since the native side skips some
+interpreter work. Which frees you in a specific way: the language of
+any given process is an ergonomics decision, a team decision, a
+what-does-this-code-want-to-be decision. The hop doesn't care, so you
+don't have to.
 
-Keep the coordination layer BEAM-shaped because Erlang-class code has
-properties Rust cannot offer by construction:
+What *is* expensive is message passing itself, and here's the part
+worth internalizing: it's expensive everywhere. A gen_server round
+trip costs a few hundred function calls' worth of work on stock OTP.
+It costs about the same over raw tokio channels with no BEAM in
+sight. That's not overhead someone forgot to optimize, it's the price
+of the process model, and what it buys is isolation, fairness, and
+the ability to kill and restart things independently. DREAM doesn't
+change that math, which means your instincts about when something
+deserves to be a process carry over from any BEAM system, unchanged.
 
-- **In-place hot code reload** -- live modules updated against live
-  state, per module, cluster-wide. Rust code rolls (restart /
-  state-handoff); Erlang code *changes while running*.
-- **Uniform preemptability as a safety property** -- Erlang has no
-  loops, only calls, so every code path yields automatically; a
-  misbehaving handler *cannot* starve its neighbors. In Rust that
-  fairness is structural + cooperative (and DREAM makes it auditable),
-  but it is a discipline, not a guarantee.
-- **Live-ops interactivity** -- a shell into a production node that
-  can evaluate brand-new code against live state. Compiled languages
-  cannot conjure new behavior into a running system.
-- **Crash totality** -- NIF-free Erlang cannot corrupt shared state or
-  kill the VM, full stop.
+Put those two together and a tipping point falls out. When a request
+does almost no work, a lookup, a forward, a counter bump, the cost is
+all message-passing and the language of the handler is irrelevant.
+When a request does real work, and "real" starts around tens of
+microseconds, the Rust body starts winning, and the more work per
+request, the more it wins, because Rust simply does the same
+computation with far less machinery. Below the tipping point, don't
+bother. Above it, it's not close.
 
-Put the computation layer in Rust because it wins what BEAM cannot:
+## What Erlang is still better at
 
-- **~31x per unit of work**, and no GC pause inside the handler --
-  deterministic memory in the hot path is a p99.9 property.
-- **Memory density** -- native structs instead of boxed terms; for
-  connection-heavy fleets this can matter more than CPU (measure it).
-- **The crate ecosystem and compile-time protocols** -- the compiler
-  checks what dialyzer only advises.
+Suppose the performance conversation went perfectly and none of it
+mattered anymore. There are still four things you'd keep in Elixir,
+because they're properties of the language itself, and no boundary,
+however cheap, changes them.
 
-DREAM's contribution is that the seam between them stops being glue:
-same supervision tree, same pid fabric, sub-order-of-magnitude
-boundary, one observability surface (observer and recon work on Rust
-pids; crash reports arrive in the format your tooling already parses;
-causal tracing crosses the boundary automatically), and native code
-that is *strictly safer than C NIFs* -- a Rust panic is an isolated
-process crash with a supervisor restart, not a dead node.
+Hot code reload. An Erlang module can be replaced in a running
+system, against live state, across the cluster, while requests are in
+flight. Rust code rolls the way native code rolls: restart, redeploy.
+DREAM softens that with live state handoff during a roll, which is
+more than a NIF ever gave you, but it isn't the same thing as editing
+the rules of a running machine. Code that changes every week wants to
+be Elixir. Your product logic probably changes every week.
 
-## What this looks like for your workload
+Nobody can starve the scheduler. This one's subtle and it's my
+favorite. Erlang has no loops, only function calls, so every piece of
+Erlang code yields to the scheduler automatically, all the time, no
+matter who wrote it or how badly. A slow handler can't ruin latency
+for its neighbors; the bug isn't writable. Rust code on DREAM is fair
+by structure, the tiers are built so waiting always yields, and
+there's a linter and a watchdog for the rest, but at the end of the
+day it's a discipline. Erlang's version is a guarantee. For the code
+you wrote last month and reviewed carefully, the discipline is fine.
+For the code a contractor wrote two years ago, guarantees are lovely.
 
-- **Messaging / presence / IoT fleets** (millions of connections, tiny
-  per-message work): keep the connection fabric in Elixir -- it is
-  below the crossover, and hot reload + automatic fairness matter most
-  exactly here. Put codecs, crypto, and compression in Rust (the
-  classic NIF shapes, now safe), and *measure* the RAM win of native
-  session state -- density, not speed, is the sleeper benefit for this
-  shape.
-- **Streaming / media / switch-like systems**: the control plane rides
-  the process fabric; the data plane belongs *below* it -- Rust tasks
-  whose per-packet path never crosses a process hop (that hop costs
-  2+ orders even in pure Rust). This control/data split is the
-  architecture these systems always wanted (it is how telecom switches
-  were built); DREAM's new offer is both halves in one node, one
-  supervision tree, one deploy -- instead of an Erlang node, a Rust
-  service, and a gRPC seam between them.
-- **Phoenix product teams**: nothing changes -- `mix deps.get`,
-  `mix release`, your supervision tree. Native-backed hex packages are
-  *declared*, not vendored; the same package runs its `.so` on stock
-  BEAM and its compiled-in Rust kernels on DREAM with zero Elixir
-  changes. When your team writes its first Rust process, it is a child
-  spec.
-- **Compute-heavy services** (ETL, inference pre/post, image/video,
-  document processing): Rust bodies above the crossover beat C BEAM
-  outright while keeping OTP's operational model -- supervision,
-  clustering, rolling deploys with state handoff.
-- **Rust-first teams building distributed systems**: DREAM links into
-  your binary as a crate (the SQLite relationship): supervision,
-  clustering, hot-reloadable orchestration from `cargo add`, no
-  Erlang required on day one -- and Elixir available later as the
-  "hot layer" if live-ops interactivity earns its place.
+A shell into production. At 3am, you can attach to a live Erlang node
+and run code that didn't exist five minutes ago, against the actual
+state of the actual system. DREAM gives Rust processes honest
+introspection, observer shows them, crash reports look normal, you
+can read a process's state, but compiled code is compiled; you can't
+conjure new behavior into it from a shell. When you're debugging
+something truly weird in production, the Erlang side of your system
+is where you'll want the weirdness to live.
 
-## When DREAM is the wrong answer
+Crashes that can't spread. Pure Erlang code cannot corrupt shared
+memory or take down the VM. Full stop, by construction. A Rust panic
+on DREAM is caught and becomes an ordinary process crash, supervisor
+restarts it, the node shrugs, which is a massive upgrade over the C
+NIF story. But Rust, being a systems language, keeps a few escape
+hatches that Erlang simply doesn't have. For the code with the
+biggest blast radius, that difference is worth respecting.
 
-- **You only have one of the two layers.** A CRUD web app is happier
-  on plain Phoenix/OTP; a compute service with no
-  connection/coordination story is happier on plain Rust. DREAM earns
-  its keep where the two layers meet.
-- **Maturity risk is disqualifying for you.** DREAM is pre-1.0. OTP
-  has 25+ years of production hardening and a foundation behind it;
-  DREAM has a differential test suite against OTP and a young
-  codebase. The BEAM-compat posture caps the blast radius (your
-  `.beam` files remain portable -- you can walk back to stock OTP),
-  but a conservative org should treat DREAM as an engine swap you
-  pilot, not a default.
-- **Your fabric must be the fastest thing on earth today.** DREAM's
-  process fabric is currently behind C BEAM's (same order, single-digit
-  multiple, actively closing). If your workload is pure thin-message
-  fabric AND you have no computation layer, stock OTP is faster right
-  now.
-- **Hard real-time.** Neither BEAM nor DREAM is a hard-RT system, and
-  native-code fairness is cooperative -- a team that will not carry
-  that discipline (the linter helps; it does not absolve) should not
-  put latency-critical work in scheduler-resident native code.
-- **Your computation layer lives elsewhere** -- GPU kernels, the
-  Python ML ecosystem. DREAM's boundary is Rust<->BEAM; it does not
-  solve Python.
-- **Edges**: a pinned OTP version per release (deliberate, no silent
-  drift), no GUI (wx) support, and the honest known-limitations list
-  (`docs/known-limitations.md`).
+## What Rust is still better at
 
-## Adoption without a leap of faith
+This list is shorter, but it's the reason you're in this document.
 
-1. **Run what you have.** DREAM is a drop-in for your existing release
-   -- same `.beam`, same wire protocol, joins your existing C-BEAM
-   cluster as a peer. Pilot one node type; diff behavior and numbers.
-2. **Adopt one native crate.** A codec or crypto hotspot -- the same
-   hex package your app already uses, now compiled-in instead of a
-   `.so`. Rollback = redeploy on stock BEAM.
-3. **Write your first Rust process** when a workload crosses the
-   crossover -- it is a child spec in the tree you already operate.
-4. Reversibility is structural: the BEAM half of your system never
-   stops being portable. The only DREAM-specific asset you accumulate
-   is the native crates you chose to write -- which are ordinary Rust,
-   reusable outside DREAM if you leave.
+Raw computation, by a wide margin, that's the point. No garbage
+collector anywhere near your hot path, which is a tail-latency
+feature: the handler that never pauses to collect is the handler with
+the flat p99.9. Memory density, native structs instead of boxed
+terms, which matters enormously when you're holding a million
+sessions and your fleet is RAM-bound. The entire crates ecosystem.
+And types the compiler actually checks, so adding a message variant
+lights up every match statement that forgot about it, at compile time
+instead of in production.
 
-## The one-paragraph verdict
+The change DREAM makes is that none of this lives in "NIF territory"
+anymore, with the fear that phrase carries. A Rust process is a
+citizen. It has a pid. It has a supervisor. When it panics you get a
+crash report in the same format your tooling already parses, and if
+you give it a memory budget, a runaway allocation becomes a process
+restart instead of a dead node.
 
-If your system is one layer, use the runtime built for that layer. If
-it is two layers -- and most systems that matter are -- you are today
-paying a glue tax measured in deploy surfaces, incident complexity,
-serialization, and org friction. DREAM's proposition is that the two
-layers become one operational system: BEAM's coordination virtues and
-Rust's computational virtues, in one process model, with a measured,
-sub-order-of-magnitude seam and each side kept for exactly what it is
-best at. Where that describes your system, DREAM is not a compromise
-between two worlds -- it is the first runtime where you stop choosing.
+## What this looks like for a few real systems
+
+**The chat fleet.** Say you're running something WhatsApp-shaped:
+millions of connections, nearly all idle, and each message that does
+arrive needs a few microseconds of routing. Should you rewrite the
+handlers in Rust? No, and it's worth being clear about why not. Those
+handlers live below the tipping point, they're all message-passing
+and no work, so Rust buys you almost nothing there, and meanwhile
+this is exactly the system where Erlang's virtues are load-bearing:
+you reload routing logic on a live fleet, and no single bad handler
+can smear latency across a scheduler. Rewriting it would be trading
+away the things keeping you alive for a speedup you can't collect.
+What you do instead: move the codecs and the crypto into Rust
+processes, the parts that were always NIF-shaped, now safe. And then
+measure one unglamorous thing: session state as native Rust structs
+instead of Erlang terms can shrink your per-connection memory
+substantially, and fleets like this run out of RAM long before they
+run out of CPU. The boring win might be the big one.
+
+**The streaming server.** Here's a shape where the honest answer
+embarrasses every runtime: the per-packet path shouldn't cross a
+process boundary at all. Not an Erlang one, not a Rust one; the
+round trip is too expensive everywhere for something you do a
+million times a second. Systems like this have always wanted a
+split: a control plane that sets up sessions, negotiates, supervises,
+and a data plane that moves bytes and touches nothing else. The
+telecoms knew this, it's the architecture the BEAM was literally born
+into, except the data plane always had to live outside the VM, in
+hardware or C, on the far side of a boundary nobody loved. On DREAM
+the split lives in one node: the data plane is Rust tasks that never
+hop, feeding on shared tables, and the control plane sits above them
+in the same supervision tree, watching. One deploy. One place to
+look when it breaks. That's not a speedup, it's a whole seam of your
+architecture becoming ordinary.
+
+**The Phoenix team.** Maybe the most important story is the one where
+almost nothing happens. Your team runs Phoenix. Nobody writes Rust,
+nobody plans to. You add a dependency that happens to have a native
+backend, and instead of vendoring a `.so` that could kill your node,
+its Rust half is declared and compiled in, and the same hex package
+runs unmodified on stock BEAM and on DREAM. Your `mix deps.get` still
+works. Your release still builds. Months later, when one endpoint
+finally crosses the tipping point and someone on the team is curious
+about Rust, their first Rust process enters the codebase as a child
+spec in a supervision tree they already understand. Adoption looks
+like a Tuesday.
+
+**The Rust team.** And the mirror image: you're a Rust shop, your
+binary is your world, and you've started building the haunted OTP.
+DREAM links into your binary as a crate, roughly the relationship
+SQLite has with an app. `cargo add`, and your `main()` can host a
+supervision tree, restart strategies included, join a cluster, and
+hot-reload orchestration logic, without anyone learning Erlang on day
+one. If some part of the system later earns the live-ops treatment,
+the shell, the reload-while-running lifestyle, Elixir is right there,
+already inside your process, already supervised by your tree.
+
+## When you shouldn't use DREAM
+
+We'd rather you figure this out now than in month three, so here's
+the honest list.
+
+If your system only has one of the two layers, use the runtime built
+for it. A CRUD app with a database and some forms is happier on plain
+Phoenix; DREAM would add machinery it never uses. A pure compute
+service with no coordination story is happier on plain Rust and
+tokio. DREAM earns its keep where the layers meet. Where they don't,
+it's ceremony.
+
+If maturity risk is disqualifying for your org, that's a legitimate
+answer and we won't argue with it. DREAM is pre-1.0. OTP has
+twenty-five years of production scar tissue; DREAM has a serious
+differential test suite against it and a young codebase. The
+compatibility posture caps your downside, your `.beam` files never
+stop being ordinary BEAM code, so the road back to stock OTP stays
+open, but a conservative organization should treat this as an engine
+swap to pilot carefully, not a default to reach for.
+
+If your workload is pure thin-message fabric and nothing else, stock
+OTP is faster today, full stop. DREAM's process machinery is within
+shouting distance of C BEAM's and the gap is actively closing, but
+"closing" isn't "closed," and with no computation layer to win the
+difference back, you'd be paying it for nothing.
+
+If you need hard real-time, neither BEAM nor DREAM is that. And since
+fairness for native code is cooperative, a team that won't carry that
+discipline shouldn't put latency-critical work in scheduler-resident
+Rust. The linter helps. It doesn't absolve.
+
+And if your computation layer is really Python and GPUs, the boundary
+that's hurting you isn't the one DREAM solves.
+
+The smaller print, the pinned OTP version per release, no GUI
+support, the current gaps, lives in `docs/known-limitations.md`, and
+we keep that file honest on purpose.
+
+## Trying it without betting the company
+
+The pilot path is deliberately boring, because boring is what you
+want from an engine swap.
+
+Run something you already have. A DREAM node speaks the BEAM's wire
+protocol and runs your existing release, so it can join your existing
+cluster as one node type among many while stock OTP runs the rest.
+Diff the behavior. Diff the numbers. Nothing about this step commits
+you to anything.
+
+If that holds, adopt one native crate, ideally some codec you already
+depend on, where rolling back means redeploying on stock BEAM and
+nothing else. Then write your first Rust process when a workload
+actually crosses the tipping point, not before.
+
+The reversibility is structural rather than promised. The Elixir half
+of your system never becomes DREAM-specific; it's ordinary BEAM code
+on both sides of the decision. The only asset you accumulate that's
+particular to DREAM is the Rust crates you chose to write, and those
+are ordinary Rust, reusable anywhere, with or without us.
+
+## The short version
+
+If your system is one layer, use the runtime built for that layer,
+and don't let anyone, including us, talk you out of it. If it's two
+layers, and most systems that matter turn out to be, then you're
+already paying for the seam between them: in deploy surfaces, in
+incident scope, in serialization, in the way your org chart bends
+around an RPC boundary. DREAM's proposition is that the seam stops
+being infrastructure and becomes a function call: Erlang kept for
+what only Erlang does, Rust kept for what only Rust does, one process
+model underneath both, and a boundary cheap enough, measured, not
+promised, that where you draw the line depends on what your workload
+looks like, not on what your glue can tolerate.
