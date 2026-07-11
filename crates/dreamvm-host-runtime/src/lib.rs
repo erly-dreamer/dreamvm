@@ -58,6 +58,7 @@ mod gen_server_host;
 mod gen_supervisor_host;
 mod global_host;
 mod handle;
+mod headless;
 mod io_host;
 mod net_kernel_host;
 mod node;
@@ -108,6 +109,7 @@ pub use io_host::{DiscardSink, IoHostInbound, SupervisedIoHost, install_io_host}
 // `forward_node_event_to_net_kernel` producer must match live on the seam crate
 // (`dreamvm_node_substrate::NODEUP_FORWARD_SENTINEL` / `NODEDOWN_FORWARD_SENTINEL`)
 // so both sides share one contract.
+pub use headless::HeadlessVm;
 pub use net_kernel_host::{NetKernelHostInbound, SupervisedNetKernelHost, install_net_kernel_host};
 pub use node::{EvalError, Node};
 // Re-export the io sink trait + decoded request enum so consumers can supply a

@@ -14,15 +14,13 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::JoinHandle;
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_host_runtime::{EvalError, Node};
+use dreamvm_host_runtime::{EvalError, HeadlessVm};
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
-use dreamvm_sched::{RunResult, Scheduler};
+use dreamvm_sched::Scheduler;
 
 fn erlc_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
@@ -59,69 +57,28 @@ impl AtomLowerer for TableLowerer<'_> {
     }
 }
 
-/// A DREAM VM running on a background scheduler thread, with a `Node` handle into
-/// it. Dropping it stops the thread and joins.
-struct BackgroundVm {
-    node: Node,
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
-}
+/// Compile the probe, build a scheduler with it loaded, and boot it persistently
+/// via `HeadlessVm` -- the exact off-VM embedding shape (`HeadlessVm::spawn` is
+/// the productized form of this test's own harness).
+fn boot(dir: &Path, erlc: &Path) -> HeadlessVm {
+    let erl = dir.join("node_eval_probe.erl");
+    std::fs::write(&erl, PROBE_SRC).expect("write .erl");
+    let status = Command::new(erlc)
+        .arg("-o")
+        .arg(dir)
+        .arg(&erl)
+        .status()
+        .expect("spawn erlc");
+    assert!(status.success(), "erlc failed for node_eval_probe");
 
-impl BackgroundVm {
-    fn boot(dir: &Path, erlc: &Path) -> Self {
-        let erl = dir.join("node_eval_probe.erl");
-        std::fs::write(&erl, PROBE_SRC).expect("write .erl");
-        let status = Command::new(erlc)
-            .arg("-o")
-            .arg(dir)
-            .arg(&erl)
-            .status()
-            .expect("spawn erlc");
-        assert!(status.success(), "erlc failed for node_eval_probe");
+    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let bytes = std::fs::read(dir.join("node_eval_probe.beam")).expect("read .beam");
+    let repr = dreamvm_loader::parse_beam(&bytes).expect("parse .beam");
+    let module: DreamModule =
+        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower");
+    sched.register_module(Arc::new(module));
 
-        let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
-        let bytes = std::fs::read(dir.join("node_eval_probe.beam")).expect("read .beam");
-        let repr = dreamvm_loader::parse_beam(&bytes).expect("parse .beam");
-        let module: DreamModule =
-            lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower");
-        sched.register_module(Arc::new(module));
-
-        // Build the Node BEFORE the scheduler moves onto its thread (the handle
-        // clones the senders it needs off `&self`).
-        let node = Node::new(sched.eval_handle());
-
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_thread = Arc::clone(&stop);
-        let thread = std::thread::Builder::new()
-            .name("test-scheduler".into())
-            .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
-            .spawn(move || {
-                let mut sched = sched;
-                while !stop_thread.load(Ordering::Relaxed) {
-                    // Idle: park briefly so an arriving eval op wakes us within the
-                    // backstop rather than busy-spinning a core.
-                    if let RunResult::Drained = sched.run_one() {
-                        sched.park_for_io_public(1);
-                    }
-                }
-            })
-            .expect("spawn scheduler thread");
-
-        Self {
-            node,
-            stop,
-            thread: Some(thread),
-        }
-    }
-}
-
-impl Drop for BackgroundVm {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
-    }
+    HeadlessVm::spawn(sched)
 }
 
 #[test]
@@ -131,11 +88,11 @@ fn eval_blocking_runs_a_real_mfa_and_decodes_the_value() {
         return;
     };
     let dir = unique_tmpdir("blocking-value");
-    let vm = BackgroundVm::boot(&dir, &erlc);
+    let vm = boot(&dir, &erlc);
 
     // add(7, 35) == 42, evaluated off-VM and decoded into an i64.
     let result: i64 = vm
-        .node
+        .node()
         .eval_blocking("node_eval_probe", "add", &[7_i64, 35])
         .expect("eval add/2");
     assert_eq!(result, 42);
@@ -151,12 +108,12 @@ fn eval_blocking_surfaces_a_crash_as_a_typed_error() {
         return;
     };
     let dir = unique_tmpdir("blocking-crash");
-    let vm = BackgroundVm::boot(&dir, &erlc);
+    let vm = boot(&dir, &erlc);
 
     // boom() raises: the runner's {'EXIT', byebye} surfaces as EvalError::Crashed
     // through the same reply route.
     let outcome: Result<i64, EvalError> =
-        vm.node
+        vm.node()
             .eval_blocking("node_eval_probe", "boom", &[] as &[i64]);
     match outcome {
         Err(EvalError::Crashed { reason }) => {
@@ -179,10 +136,10 @@ async fn eval_async_runs_a_real_mfa_and_decodes_the_value() {
         return;
     };
     let dir = unique_tmpdir("async-value");
-    let vm = BackgroundVm::boot(&dir, &erlc);
+    let vm = boot(&dir, &erlc);
 
     let result: i64 = vm
-        .node
+        .node()
         .eval(
             "node_eval_probe",
             "add",
@@ -204,12 +161,12 @@ async fn eval_async_times_out_and_kills_a_stuck_runner() {
         return;
     };
     let dir = unique_tmpdir("async-timeout");
-    let vm = BackgroundVm::boot(&dir, &erlc);
+    let vm = boot(&dir, &erlc);
 
     // stuck() parks forever: the caller-owned timeout fires, cancels the runner,
     // and returns EvalError::Timeout.
     let outcome: Result<i64, EvalError> = vm
-        .node
+        .node()
         .eval(
             "node_eval_probe",
             "stuck",

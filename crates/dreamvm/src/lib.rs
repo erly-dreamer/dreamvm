@@ -762,6 +762,38 @@ impl Vm {
             other => VmError::SchedulerError(other.to_string()),
         })
     }
+
+    /// Build a scheduler seeded with this VM's boot state, ready to be driven
+    /// PERSISTENTLY (v0.8 C3).
+    ///
+    /// The [`Vm::run_scheduled`] boot wiring WITHOUT the entry spawn / run: a
+    /// fresh scheduler, this VM's code path (incl. the embedded-OTP byte source),
+    /// every loaded module registered for cross-module dispatch, and the OTP
+    /// logger ETS primed. The caller keeps the scheduler alive on a dedicated
+    /// thread (a `run_one` + idle-park loop) and hands off a `Node` -- that
+    /// persistent-boot wrapper lives in `dreamvm-host-runtime`
+    /// (`HeadlessVm::spawn`, layer 8, where `Node` lives), since a `Node` cannot
+    /// be named from this layer-7 crate. `&self` is untouched -- the scheduler is
+    /// seeded from clones, so a `Vm` can still serve stateless [`Vm::call`] and
+    /// can seed more than one persistent scheduler.
+    ///
+    /// The internal seam E7 (embedded mode) later promotes to `Dream::start`;
+    /// `#[doc(hidden)]` because it is the mechanics, not the embedding API.
+    #[doc(hidden)]
+    pub fn build_persistent_scheduler(&self) -> dreamvm_sched::Scheduler {
+        let mut sched = dreamvm_sched::Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            build_bif_table(),
+        );
+        if !self.code_path.is_empty() {
+            *sched.code_path_mut() = self.code_path.clone();
+        }
+        for (_, dream_mod) in self.modules.by_name.values() {
+            sched.register_module(std::sync::Arc::new(dream_mod.clone()));
+        }
+        sched.init_otp_logger_ets();
+        sched
+    }
 }
 
 impl Default for Vm {
