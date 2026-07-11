@@ -671,7 +671,19 @@ means isolation is incomplete).
   bytecode, and bytecode/IR stays for the deopt/trace tier):
   scope = AOT the BOOT SET first (~the modules the boot path
   touches), mmap the native section so unused code costs file size
-  not RSS.
+  not RSS. SIDECAR-ARCHIVE SHAPE (steward exploration 2026-07-11):
+  the AOT output need not link into the binary -- a loadable
+  archive per (stdlib-version, target), dlopen'd at start into the
+  same dispatch slots, makes version selection a RUNTIME flag. The
+  high-value form is APP-CODE sidecars (`dream build` emits a
+  native archive next to the release; pairs with release-handling +
+  the v0.8 [native] assembly), plus cheaper OTP-bump differentials
+  (two archives, one VM). HONEST GATE: multi-OTP-version support is
+  blocked by DREAM's BIF-semantics/opcode coupling to the pinned
+  version (a per-version compat layer = a real program, currently a
+  deliberate non-goal per no-silent-drift) -- AOT makes swapping
+  FAST, not CORRECT; bytecode swapping via DREAM_OTP_ROOT already
+  exists and is gated by the same validation coupling.
 - **[Deployment]** WASM / embedded / unikernel deployment targets -- a Rust BEAM VM could target these in the beyond-BEAM era; parked, not declined.
 - **[Stdlib]** Collapse the duplicated dist-leg sequence: `serve_on_demand_dist_step` (`daemon_cmd.rs`) inlines the same accept/flush/poll/disconnect legs as `run_until_signal`; extract a shared `serve_dist_step(node, scheduler)` when a clean acceptance gate (liveview + multi-node Phoenix) is available to re-validate the daemon loop. See `b1-net-kernel-start-on-demand-dist.md`.
 - **[Substrate]** Boot-driver "retry on Drained" special-case accretion: the synchronous boot driver (`boot_executor`/`drive_until_exit`) answers "quiescent vs waiting on external IO/timers" with an ad-hoc, growing retry-on-`Drained` list (trap futures, sockets, ports, receive-timer); a unified "any process parked on an unresolved external condition -> not done" predicate is cleaner. Cleanliness-only (not a bug). See `design-review-2026-06-15.md` #2.
