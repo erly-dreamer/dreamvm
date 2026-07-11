@@ -3161,33 +3161,45 @@ fn system_limit_exception() -> Exception {
     dreamvm_error::Exception::error(Term::atom(atom))
 }
 
-/// Cold fallback for the residual `apply_fun_inner` fault arms: a non-`Exception`
-/// `InterpError` (a `Trapped` / `WaitingForMessage` / `ApplyFunRequested` / ...
-/// control signal) escaped a SYNCHRONOUS nested `dispatch_loop` that drives a
-/// closure body. After the trap+resume migration (#54) every blocking /
-/// HO-shaped closure invocation routes through `setup_closure_entry` +
-/// `ApplyFunCall` and bypasses this synchronous re-entry, so no control signal
-/// should reach here -- the arm is structurally unreachable. `debug_assert!`
-/// makes a genuine escape loud in debug builds; the release fallback raises a
-/// typed `error:system_limit` rather than fabricating a non-OTP
-/// `apply_fun_interp_fault:<Debug>` atom (the "never silently lie" discipline).
+/// The catchable fault for a suspend inside an INLINE synchronous apply (R6,
+/// `native-boundary-substrate.md` Part 2.3, ADR 0029).
 ///
-/// OTP shape: when the C BEAM `apply_fun`/`apply_lambda` path
-/// (`erts/emulator/beam/beam_common.c`) cannot dispatch the fun it raises a
-/// catchable resource-exhaustion class -- `freason = SYSTEM_LIMIT` -- which is
-/// exactly the class `apply_fun`'s own depth guard already returns
-/// (`system_limit_exception`). A typed `system_limit` keeps a degraded-but-
-/// catchable, OTP-faithful shape on a path that should never execute.
+/// A non-`Exception` `InterpError` (a `Trapped` / `WaitingForMessage` /
+/// `AwaitingMailbox` / `ApplyFunRequested` control signal) escaping the
+/// SYNCHRONOUS nested `dispatch_loop` of `apply_fun_inner` means one thing: the
+/// applied fun tried to SUSPEND, but inline apply runs on the caller's own stack
+/// with nowhere to park. After the #54 trap+resume migration the bytecode HO
+/// path routes suspends through `setup_closure_entry` + `ApplyFunCall`, so the
+/// only way to reach here is the inline re-entry an `#[import(inline)]` (or a
+/// direct `Env::apply` on a suspending external fun) drives -- and for that path
+/// a suspend is a genuine, catchable USER error, not an interpreter invariant
+/// violation.
+///
+/// So this raises the distinct, matchable `error:{inline_apply_suspended, {M, F,
+/// A}}` naming the offending callee, in BOTH build profiles (no `debug_assert`
+/// panic in debug, no misleading `system_limit` in release). Marking an import
+/// `inline` is an assertion about the callee's behaviour; a routine refactor
+/// that makes the callee call a `receive`/GenServer turns into this error,
+/// pointing at exactly the import to demote to eval (Rung 0).
+///
+/// Content-addressed atoms (no interner) keep it safe on the off-slot resume
+/// path, exactly as `system_limit_exception` / `closed_dead` do.
 #[cold]
-fn apply_fun_interp_fault_fallback(err: &InterpError) -> Exception {
-    debug_assert!(
-        false,
-        "apply_fun_inner: non-Exception InterpError escaped a synchronous closure \
-         dispatch_loop -- every trapping/HO closure invocation must route through \
-         setup_closure_entry + ApplyFunCall (#54), so this is unreachable: {err:?}"
+fn inline_apply_suspended_exception(
+    module: &AtomIndex,
+    function: &AtomIndex,
+    arity: u32,
+) -> Exception {
+    let tag = Term::atom(
+        erly_symbols::Atom::from_utf8(b"inline_apply_suspended")
+            .expect("inline_apply_suspended is a valid atom"),
     );
-    let _ = err;
-    system_limit_exception()
+    let mfa = Term::tuple(vec![
+        Term::atom_indexed(module.clone()),
+        Term::atom_indexed(function.clone()),
+        Term::int(i64::from(arity)),
+    ]);
+    dreamvm_error::Exception::error(Term::tuple(vec![tag, mfa]))
 }
 
 fn with_synthetic_mfa_top_frame(
@@ -9132,7 +9144,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             self.y_top = saved_y_top;
             return result.map_err(|err| match err {
                 InterpError::Exception(exc) => exc,
-                ref other => apply_fun_interp_fault_fallback(other),
+                // A control signal escaping the synchronous re-entry means the
+                // applied fun tried to suspend on the caller's own stack (R6).
+                _ => inline_apply_suspended_exception(
+                    &closure.module,
+                    &closure.function,
+                    closure.arity,
+                ),
             });
         }
 
@@ -9377,17 +9395,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         result.map_err(|interp_err| match interp_err {
             InterpError::Exception(exc) => exc,
             // A non-Exception control signal escaping this synchronous closure
-            // dispatch_loop is an interpreter invariant violation, not user
-            // behaviour: as of the #54 trap+resume migration, a closure body that
-            // parks on receive or traps routes through setup_closure_entry +
-            // ApplyFunCall (the preemptible path), never the synchronous
-            // re-entry here, and exception unwinding respects the
-            // APPLY_FUN_RETURN_SENTINEL barrier (see `raise_exception`).
-            // `ModuleNotLoaded` is satisfied by the inline-load retry above and
-            // never reaches here. The cold fallback debug-asserts and degrades
-            // to a typed `error:system_limit` rather than fabricating a non-OTP
-            // `apply_fun_interp_fault:<Debug>` atom.
-            ref other => apply_fun_interp_fault_fallback(other),
+            // dispatch_loop means the applied fun tried to SUSPEND (parked on
+            // receive, trapped, or requested an HO re-entry) with nowhere to go:
+            // inline apply runs on the caller's own stack. The bytecode HO path
+            // routes suspends through setup_closure_entry + ApplyFunCall, so the
+            // only reach here is the inline re-entry an `#[import(inline)]` (or a
+            // direct `Env::apply` on a suspending external fun) drives -- where a
+            // suspend is a genuine, catchable user error (R6).
+            _ => {
+                inline_apply_suspended_exception(&closure.module, &closure.function, closure.arity)
+            }
         })
     }
 }
@@ -28534,6 +28551,55 @@ mod tests {
     use dreamvm_ir::{AtomLowerer, DreamModule, Instruction, Label, Operand, Register, lower};
     use dreamvm_loader::parse_beam;
     use dreamvm_term::{AtomIndex, FunClosure, ReprOwned, ReprView, Term};
+
+    // -----------------------------------------------------------------------
+    // R6 -- the inline-apply suspend fault (native-boundary-substrate 2.3)
+    // -----------------------------------------------------------------------
+
+    /// A suspend inside an inline synchronous apply raises the distinct,
+    /// catchable `error:{inline_apply_suspended, {M, F, A}}` naming the callee --
+    /// NOT a `debug_assert` panic and NOT a misleading `system_limit`. This unit
+    /// test pins the reason SHAPE and the error CLASS; because the fault path
+    /// carries no `debug_assert`, it behaves identically in debug and release
+    /// (the "both profiles" contract), which running this test in a debug build
+    /// demonstrates.
+    #[test]
+    fn inline_apply_suspend_raises_catchable_named_error() {
+        let at = AtomTable::default();
+        let m = at.intern("Elixir.Skutter.Rules").expect("intern module");
+        let f = at.intern("corridor_policy").expect("intern function");
+
+        let exc = inline_apply_suspended_exception(&m, &f, 1);
+
+        // Catchable `error` class -- a `catch`/`try` in the caller can match it.
+        assert_eq!(
+            exc.class,
+            dreamvm_error::Class::Error,
+            "inline_apply_suspended must be a catchable error, not exit/throw"
+        );
+
+        // `{inline_apply_suspended, {M, F, A}}`.
+        let expected = Term::tuple(vec![
+            Term::atom(erly_symbols::Atom::from_utf8(b"inline_apply_suspended").unwrap()),
+            Term::tuple(vec![
+                Term::atom_indexed(m.clone()),
+                Term::atom_indexed(f.clone()),
+                Term::int(1),
+            ]),
+        ]);
+        assert_eq!(
+            exc.value, expected,
+            "the reason must name the offending MFA so the author knows which \
+             import to demote off `inline`"
+        );
+
+        // It is emphatically NOT the old `system_limit` degradation.
+        let system_limit = Term::atom(erly_symbols::Atom::from_utf8(b"system_limit").unwrap());
+        assert_ne!(
+            exc.value, system_limit,
+            "R6 replaces the misleading `system_limit` fallback"
+        );
+    }
 
     // -----------------------------------------------------------------------
     // P6 -- interp dispatch guard (`with_caught_dispatch`)
