@@ -47,7 +47,11 @@ objects, no runtime translation layer.
 14. `14-embedding.md` -- DREAM as a crate: the inverse deployment
     (`Dream::start`, boot profiles, runtime-ownership modes, the
     adoption ladder).
-15. `open-questions.md` -- what is deliberately unresolved, each with
+15. `15-performance.md` -- measured boundary characteristics: the
+    two-tax model (language boundary sub-1-OOM; process fabric
+    2.5-3.3 OOM, intrinsic), the hop matrix, and the ~1k-iteration
+    crossover for Rust-server-vs-OTP-server.
+16. `open-questions.md` -- what is deliberately unresolved, each with
     its trigger.
 
 ## Relationship to the rest of the tree

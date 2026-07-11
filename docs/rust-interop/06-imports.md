@@ -37,7 +37,9 @@ performance decision** -- same order of magnitude everywhere; pick by
 SHAPE (isolated one-shot vs stateful server). Two honest line items on
 top of the in-VM floor for a Rust caller: the C4 copy-out of the reply
 (O(term size)) and the host-op drain latency -- small, named,
-off-the-hop-budget. The ladder, restated by what each rung is FOR:
+off-the-hop-budget. (The full boundary cost model, incl. the two-tax
+separation and the Rust-server-vs-OTP-server crossover, is
+`15-performance.md`.) The ladder, restated by what each rung is FOR:
 
 - **Rung 1 -- `#[import(inline)]`:** ~a function call -- the ONLY rung
   that changes the order of magnitude. For PURE, non-suspending hot
