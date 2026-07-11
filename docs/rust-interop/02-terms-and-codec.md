@@ -177,6 +177,11 @@ something the Rust ecosystem cannot express or gets subtly wrong:
   encode path offers the same: a term/iodata encode that yields
   `&[IoSlice]`-shaped output so a native function producing a large
   body feeds a vectored socket write instead of paying a flatten.
+  (B6 adjudication: DEFERRED to the refc-binary tracking work. The
+  shipped encoder is single-buffer and DREAM's binaries are all heap
+  binaries -- without refc/sub-binary segment boundaries a
+  multi-segment "iovec" is a single-segment costume delivering none
+  of the vectored-write value. Real trigger: refc-binary tracking.)
 
 Codec correctness rules the sweep sharpened:
 

@@ -66,7 +66,11 @@ sequences them.
 - **B2 (CP) Codec coverage:** containers (`Vec<T>`, tuples, `Option`,
   maps) -- the demo-blocking build -- plus bignum targets
   (`i128`/`u128`/`BigInt`), the `IoData` decode target, and encode-side
-  copy legibility (`&[u8]` encode stops silently copying). [S-M]
+  copy legibility (`&[u8]` encode stops silently copying). B6 hand-off
+  riding along: the improper-list reject rule (`[a|b]` -> a specific
+  typed decode error, never silent tail truncation) + its derive-level
+  test land HERE with `Vec<T>` (no list decode existed for B6 to
+  harden). [S-M]
 - **B3 Typestate `Env`.** Marker param, sealed bound + diagnostic,
   `BifTrap` author surface, `NativeOutcome` reclassified internal.
   Includes the audit for direct `NativeOutcome::` construction in bif
@@ -93,8 +97,10 @@ sequences them.
   byte-anchored to `erts_cmp_compound`, differential-tested vs
   `ordered_set` iteration + `lists:sort`) + `term_cmp_arith()`;
   `phash2`; encode-options struct (deterministic / compressed /
-  minor_version / local); iovec-shaped encode output; the
-  improper-list reject rule + a derive test. (`02` "Term services".)
+  minor_version / local). LANDED 2026-07-11 with two adjudicated
+  carve-outs: iovec-shaped encode deferred to the refc-binary
+  tracking trigger (`02` "Term services"); the improper-list reject
+  rule + derive test moved to B2 (where `Vec<T>` decode is born).
   [S-M]
 
 ## Phase C -- messaging + service tier + imports
