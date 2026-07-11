@@ -53,18 +53,23 @@ ADR 0007. See `docs/design/02-roadmap.md` for the milestone arc.
 
 **v0.8 EXECUTION, Phase A (substrate closes).** The ordered buildout
 is `docs/rust-interop/10-increments.md`; substrate-delta specs are
-`docs/design/native-boundary-substrate.md` Part 3. Wave 1 dispatched
-2026-07-11: slot-1 = A0+A3, slot-2 = A4, slot-3 = A6 (opus lanes,
-briefs in session scratchpad). **A7 LANDED on main** (DriveLedger +
-DriveRustProcess::type_name, reviewed + ff-merged). A2 semantics
-PINNED from OTP-29.0 source (three-class adjudication in the session
-scratchpad: dirty-NIF + yielding-BIF survivors get real results;
-message-driven I/O is uninterruptible in OTP -- the shipped deviation
-note over-claims for that class); A2 implementation next in the
-orchestrator loop (drain.rs now quiet). A5 impl plan pinned (wake
-consolidation VERIFIED COMPLETE in the shipped tree; Inbox lives in
-dreamvm-process/src/inbox.rs, not dreamvm-mailbox -- correct the
-substrate doc with A5). A1/A5 queued behind wave-1 integration.
+`docs/design/native-boundary-substrate.md` Part 3. **Wave 1 INTEGRATED
+on main (2026-07-11): A0, A2 (+ADR 0030, per-class deviation-note
+correction, wake_for_signal TrapWaiting arm), A3, A4 (+per-pass cap
+review fix), A6, A7 -- all reviewed, all increment-id commits.** Plus
+orchestrator fixups: system_info(allocator) atom -> dreamvm; C1/C3
+breadcrumbs in 10-increments (A6 owner==self mapping; channel-alias
+timeout-unregister obligation; bounded-lane idle-wake Notify); fixture
+hygiene (gen-fixtures --force; 4 stale pre-fingerprint beams
+regenerated, consumer suites green). IN FLIGHT: full-workspace
+preflight = the wave gate (push follows FAILED=0); A1 dispatched to an
+opus lane in slot-4 (brief: brief-lane-a1-p2-exit-to-peers.md in the
+session scratchpad). NEXT: A5 AwaitMailbox in the orchestrator loop
+(impl plan pinned in scratchpad: a5-awaitmailbox-impl-plan.md; wake
+consolidation VERIFIED COMPLETE; A2's resolve_ready_trap is the shared
+resolution tail; Inbox lives in dreamvm-process/src/inbox.rs, not
+dreamvm-mailbox -- correct the substrate doc with A5). Phase B briefs
+after A5+A1 land.
 
 **Model routing (session orchestrator = fable).** Ceiling-or-horizon
 items stay in the orchestrator loop or go to fable subagents:
