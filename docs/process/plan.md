@@ -61,15 +61,24 @@ orchestrator fixups: system_info(allocator) atom -> dreamvm; C1/C3
 breadcrumbs in 10-increments (A6 owner==self mapping; channel-alias
 timeout-unregister obligation; bounded-lane idle-wake Notify); fixture
 hygiene (gen-fixtures --force; 4 stale pre-fingerprint beams
-regenerated, consumer suites green). IN FLIGHT: full-workspace
-preflight = the wave gate (push follows FAILED=0); A1 dispatched to an
-opus lane in slot-4 (brief: brief-lane-a1-p2-exit-to-peers.md in the
-session scratchpad). NEXT: A5 AwaitMailbox in the orchestrator loop
-(impl plan pinned in scratchpad: a5-awaitmailbox-impl-plan.md; wake
-consolidation VERIFIED COMPLETE; A2's resolve_ready_trap is the shared
-resolution tail; Inbox lives in dreamvm-process/src/inbox.rs, not
-dreamvm-mailbox -- correct the substrate doc with A5). Phase B briefs
-after A5+A1 land.
+regenerated, consumer suites green). PUSHED through the A1+B4 batch:
+wave-1 gate was 9768 nextest + doctests + layers (two one-off load
+flakes each re-ran green isolated per the flake protocol). **A1
+LANDED** (P2 exit-to-peers: TerminateLocal reason widening +
+HostExitRoute on spawn_supervised, six hosts wired; pg's
+mint-pid-first + exit route routed to C7 -- no production install
+site today, verified). **B4 LANDED** (interop perf net: PG-FULL row +
+docs/perf/experiments/interop-gates.md registry; NIF-1/2 benches
+adopted as gates, alloc_borrow.rs documented as the CI zero-alloc
+gate). A2's fresh-eyes review returned LGTM post-integration; its
+dist-path exit observation is a Known-landmine below + an addendum in
+lane-a5's brief. IN FLIGHT: **A5 AwaitMailbox** (opus lane, slot-3;
+briefs + the authoritative state-on-Process mechanism decision in the
+session scratchpad: a5-awaitmailbox-impl-plan.md +
+brief-lane-a5-awaitmailbox.md; the kill-storm test is the gate;
+orchestrator reviews hard at integration). A5 closes Phase A. NEXT:
+B1+B3 (typestate Env + borrow-law core) IN THE ORCHESTRATOR LOOP per
+the model routing; B2/B5/B6 lane briefs after B1's traits exist.
 
 **Model routing (session orchestrator = fable).** Ceiling-or-horizon
 items stay in the orchestrator loop or go to fable subagents:
