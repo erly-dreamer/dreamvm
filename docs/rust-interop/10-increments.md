@@ -80,7 +80,17 @@ sequences them.
   OMITS the key on None by design (the symmetric partner of
   absent->None); a bare Option VALUE may still encode as nil via the
   container impl. Option-tolerance is map-only (tuple slots cannot be
-  omitted). [S-M]
+  omitted). STATUS 2026-07-11 LANDED: containers (`Vec<T>` list, tuples
+  1..8, `Option` nil-atom, `HashMap`/`BTreeMap`), bignums
+  (`i128`/`u128`/`BigInt`), `IoData` (decode-only, iterative flatten),
+  the improper-list reject (`ConvError::ImproperList`) + its derive-level
+  test, and the encode-legibility owned handoff (`Encode::encode_owned`
+  / `EncodeExt::into_term`). FORCED ADJUDICATION: the `Vec<u8>`-as-binary
+  carve-out is retired -- a blanket `Vec<T>` list impl and a `Vec<u8>`
+  binary impl are coherence-incompatible in stable Rust, so `Vec<T>` is
+  the list container and owned binary is the `Bytes` newtype (which also
+  carries the owned handoff); `dreamvm-bif-zstd`'s dict decode migrated
+  `Vec<u8>` -> `Bytes`. [S-M]
 - **B3 Typestate `Env`.** Marker param, sealed bound + diagnostic,
   `BifTrap` author surface, `NativeOutcome` reclassified internal.
   Includes the audit for direct `NativeOutcome::` construction in bif

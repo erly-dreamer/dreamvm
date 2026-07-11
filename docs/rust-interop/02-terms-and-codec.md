@@ -54,12 +54,15 @@ pub trait Encode {                           // ambient-arena construction
 the public surface -- `TermRef::new/raw` and
 `encode_to_term`/`EncodeExt::to_term` -- for the dispatch layer, the
 derives, and first-party bif crates; they are not the public API. One
-cost note: an owned buffer (`Vec<u8>`/`String`) encoding under `&self`
+cost note: an owned buffer (`Bytes`/`String`) encoding under `&self`
 copies into the term arena -- the visible-copy rule killed the SILENT
-borrowed-bytes copy, and the owned-handoff refinement is B2's
-encode-legibility item. The `#[bif]` macro dispatches decode
-syntactically: reference-typed args via `DecodeRef`, owned via
-`Decode`.)
+borrowed-bytes copy. B2 LANDED the owned-handoff refinement: a by-value
+`Encode::encode_owned(self)` seam (driven by `send`/`reply`/`call` when
+they own the payload, surfaced as `EncodeExt::into_term`) MOVES the
+buffer instead of cloning -- proven by the b2b3 bench asserting a
+strictly smaller alloc count than the `&self` path. The `#[bif]` macro
+dispatches decode syntactically: reference-typed args via `DecodeRef`,
+owned via `Decode`.)
 
 (`TermBuilder` is the opaque construction sink -- the internal term
 word never appears in a public signature, keeping the "no public bare
@@ -141,16 +144,41 @@ in `10-increments.md`:
   tuples `(A, B, ...)`, `Option<T>` (none-atom convention documented),
   `HashMap<K, V>`/`BTreeMap` <-> map. Without these a native function
   cannot return `Vec<Token>` as an Erlang list; nothing else in the
-  story works around that.
+  story works around that. (B2 LANDED, 2026-07-11. **The `Vec<u8>`
+  binary carve-out is retired:** a blanket `Vec<T>` proper-list impl and
+  the shipped `Vec<u8>`-as-binary impl cannot coexist in stable Rust --
+  `u8: Decode`, so the two overlap and there is no negative-bound /
+  specialization escape. Since the demo-blocking requirement is the
+  generic `Vec<T>` list, coherence FORCES the resolution: `Vec<T>` is
+  the list container -- a byte vector is a LIST of small integers -- and
+  owned binary is a dedicated `Bytes(Vec<u8>)` newtype, exactly the
+  `serde_bytes::ByteBuf` split. `String` stays a binary; `&[u8]`/`&str`
+  stay the borrowed-binary set. `Bytes` also carries the encode-side
+  owned handoff below. `Option<T>` here is the BARE-VALUE container --
+  `None` <-> the atom `nil` (matching Elixir's `nil`) -- distinct from a
+  derived struct FIELD `Option<T>`, which is the absent-key mechanism.
+  Map keys are DATA decoded via `Decode` -- any term, not just atoms.
+  `DecodeRef` is NOT implemented for `Vec<T>` / the maps / the bignum
+  targets: they own their output by construction, so the honest borrow
+  is at the element; tuples and `Option` DO borrow and carry it.)
 - **Bignums:** the term representation is already full arbitrary-
   precision (the interpreter computes with `BigInt` today); the codec
   adds `i128`/`u128`/`BigInt` targets so typed decode stops truncating
   at word width. Small, and it retires a claimed correctness gap that
-  turned out to be a facade gap.
+  turned out to be a facade gap. (B2 LANDED: `i128`/`u128` route through
+  the fixed-width narrow/`ToPrimitive` path; `BigInt` is the unbounded
+  `Decode`/`Encode` target. Encode demotes to an immediate smallint when
+  the value fits i61.)
 - **iodata / charlists:** an `IoData` decode target that accepts
   binary, charlist, or nested iolist and flattens via the existing
   iolist machinery. Elixir passes iodata constantly; a codec that only
-  takes binaries fails idiomatic callers.
+  takes binaries fails idiomatic callers. (B2 LANDED, decode-only. The
+  bif-erlang iolist walkers live ABOVE `dreamvm-nif`'s layer and each
+  reimplement the walk locally -- there is no lower primitive to reuse
+  -- so `IoData` flattens with its OWN iterative, explicit-work-stack
+  walk matching the OTP `iolist()` grammar byte-for-byte, including the
+  permitted binary tail. Iterative so a 10M-deep nest cannot overflow
+  the native stack.)
 - **Erlang funs:** received funs decode to a callable handle invoked
   through `Env` (`apply` -- the substrate path already exists);
   documented with the same cost/fault contract as inline imports.

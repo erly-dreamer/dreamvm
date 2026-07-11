@@ -55,7 +55,7 @@ Two corollaries carry most of the safety story:
    `Env`; a function that does not receive one cannot touch the VM.
    This is what keeps a future capability-narrowed or sandboxed tier
    buildable without an API break.
-2. **Cost is legible in the signature.** `&[u8]` borrows, `Vec<u8>`
+2. **Cost is legible in the signature.** `&[u8]` borrows, `Bytes`
    copies; `Term`-view borrows, `OwnedTerm` detaches; `#[import]`
    spawns a helper, `#[import(inline)]` runs on your reductions. An
    author can read the cost of a boundary crossing off its types.
