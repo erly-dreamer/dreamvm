@@ -172,7 +172,10 @@ fn main() {
     match args.next().as_deref() {
         Some("preflight") => exit_on_err(cmd_preflight()),
         Some("check-layers") => exit_on_err(cmd_check_layers()),
-        Some("gen-fixtures") => exit_on_err(fixtures::cmd_gen_fixtures()),
+        Some("gen-fixtures") => {
+            let force = args.any(|a| a == "--force");
+            exit_on_err(fixtures::cmd_gen_fixtures(force))
+        }
         Some("verify-fixtures") => exit_on_err(fixtures::cmd_verify_fixtures()),
         Some("verify-otp-fixtures") => exit_on_err(fixtures::cmd_verify_otp_fixtures()),
         Some("check-fixture-provenance") => exit_on_err(fixtures::cmd_check_fixture_provenance()),

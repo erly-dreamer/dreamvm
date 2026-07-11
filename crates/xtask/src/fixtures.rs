@@ -109,7 +109,7 @@ fn fixture_locations(workspace_root: &Path) -> Vec<FixtureLocation> {
     ]
 }
 
-pub fn cmd_gen_fixtures() -> Result<(), String> {
+pub fn cmd_gen_fixtures(force: bool) -> Result<(), String> {
     let start = Instant::now();
 
     if !mise_available() {
@@ -123,7 +123,7 @@ pub fn cmd_gen_fixtures() -> Result<(), String> {
 
     let mut compiled_total = 0usize;
     for loc in fixture_locations(&workspace_root) {
-        compiled_total += gen_one_location(&loc, &workspace_root, &otp_version)?;
+        compiled_total += gen_one_location(&loc, &workspace_root, &otp_version, force)?;
     }
 
     let elapsed = start.elapsed().as_secs_f32();
@@ -137,6 +137,7 @@ fn gen_one_location(
     loc: &FixtureLocation,
     workspace_root: &Path,
     otp_version: &str,
+    force: bool,
 ) -> Result<usize, String> {
     std::fs::create_dir_all(&loc.fixtures_dir)
         .map_err(|e| format!("creating fixtures dir {}: {e}", loc.fixtures_dir.display()))?;
@@ -282,8 +283,12 @@ fn gen_one_location(
     // A source-hash change, an OTP version change, or a compile-pipeline change
     // all require recompilation. A pure OTP/pipeline change with identical source
     // bytes still needs a full recompile (different compiler version or flags ->
-    // different .beam bytes).
-    let need_compile = hashes_changed || otp_changed || pipeline_changed;
+    // different .beam bytes). `--force` recompiles unconditionally: the skip
+    // logic trusts that committed bytes match the recorded pipeline, and blobs
+    // committed BEFORE the pipeline fingerprint existed can be stale without
+    // tripping any trigger (found the day a sibling source change recompiled a
+    // crate and rewrote three untouched fixtures).
+    let need_compile = force || hashes_changed || otp_changed || pipeline_changed;
     let provenance_stale = need_compile;
 
     let mut compiled = 0usize;
