@@ -156,11 +156,20 @@ sequences them.
   SUPERVISOR EVIDENCE ADJUDICATED: NO GAP (significant/auto_shutdown
   3 modes + both bad_combination guards + simple_one_for_one
   rejections + dynamic children all present; citations spot-verified
-  vs supervisor.erl). REMAINDER: the supervisor-host drive-loop
-  wiring (M-sized focused follow-up at the gen_server home's tested
-  bar: crash -> MonitorDown -> restart proof); callback-triggered
-  {continue, C} from call/cast/info replies; exact exit-reason
-  forwarding into G::terminate. [M]
+  vs supervisor.erl). **C1 CLOSED (2026-07-11 night):** the
+  supervisor half landed -- erly with_pid constructor (additive, erly
+  main); the SpawnChildRequest runtime child-spawn seam
+  (with_query-sibling round-trip; factories run under catch_unwind
+  BOTH at the drain and around G::init -- the P-family rule extended
+  to the seam, gate test proves start-failure-not-scheduler-death);
+  AND the load-bearing drain_rust_host_signals fix (native
+  RustProcesses run no bytecode, so nothing drained their signal
+  queues -- DOWNs/trapped EXITs sat forever; every native host
+  benefits). Crash -> MonitorDown -> restart proven, nothing mocked.
+  Bounded follow-ups: simple_one_for_one dynamic-add;
+  callback-triggered {continue, C} from call/cast/info replies; exact
+  exit-reason forwarding into G::terminate; typed StartError (String
+  today, internal seam). [M]
 - **C1b Supervision-tree authoring sugar.** The owner's ask
   (2026-07-11): first-class Rust-side tree DEFINITION over C1's
   supervisor core -- today supervision works but is authored on the
