@@ -93,7 +93,7 @@ pub mod messaging {
     //! / [`IntoDest`] are the OTP destination grammar; [`DestError`] /
     //! [`ReplyError`] are what you match on when they fail.
     pub use dreamvm_messaging::{
-        Delivery, Dest, DestError, IntoDest, ReplyError, ReplyTo, Request, classify,
+        Delivery, Dest, DestError, IntoDest, OffHeapTerm, ReplyError, ReplyTo, Request, classify,
     };
 }
 

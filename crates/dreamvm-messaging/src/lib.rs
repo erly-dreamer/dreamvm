@@ -51,6 +51,11 @@ pub use gen_call::{GenCallError, GenCallRefs, gen_call_send};
 pub use reply::{ReplyError, ReplyTo};
 pub use request::Request;
 
+/// The detached term backing [`Delivery::Foreign`] and the `Down`/`Exit`
+/// reasons expose. Re-exported so matching those arms needs no direct
+/// `dreamvm-term` dependency.
+pub use dreamvm_term::OffHeapTerm;
+
 /// `#[derive(Request)]` with `#[reply(T)]` -- emits `impl Request` naming the
 /// associated `Reply` type. Re-exported from `dreamvm-nif-derive` so a protocol
 /// crate needs only `dreamvm-messaging` in scope.

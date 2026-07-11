@@ -41,6 +41,7 @@ use erly_genserver_core::GenServer;
 use erly_symbols::{Atom, Pid, Ref};
 
 use crate::spawn_gen_server;
+use crate::typed_gen_server::{TypedAdapter, TypedGenServer};
 
 /// Why an [`Node::eval`] did not produce a decoded value.
 #[derive(Debug)]
@@ -347,6 +348,21 @@ impl Node {
             .recv()
             .map_err(|_| SpawnError::SchedulerGone)?
             .map_err(|e| SpawnError::Spawn(e.to_string()))
+    }
+
+    /// [`Node::spawn_gen_server`]'s typed twin (v0.8 C2b): spawn a
+    /// [`TypedGenServer`] whose callbacks receive decoded protocol values.
+    /// Same seam, same blocking contract -- `T` just runs through the
+    /// [`TypedAdapter`].
+    pub fn spawn_typed_gen_server<T>(
+        &self,
+        name: Atom,
+        init_args: EtfTerm,
+    ) -> Result<Pid, SpawnError>
+    where
+        T: TypedGenServer,
+    {
+        self.spawn_gen_server::<TypedAdapter<T>>(name, init_args)
     }
 }
 

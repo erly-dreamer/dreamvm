@@ -276,4 +276,23 @@ mod end_to_end {
             12_i64
         );
     }
+
+    // The typed twin over the SAME surface: the C2b service home reached
+    // through `Node::spawn_typed_gen_server`, called with the SAME `AddPair`
+    // `Request` type the service decodes -- one protocol definition end to end,
+    // prelude + dreamvm-test only.
+    #[test]
+    fn a_prelude_defined_typed_gen_server_answers_a_real_gen_server_call() {
+        let vm = dreamvm_test::LiveVm::headless();
+        let node = vm.node().clone();
+
+        node.spawn_typed_gen_server::<TypedCounter>(atom("typed_counter"), EtfTerm::Nil)
+            .expect("spawn typed counter through the Node");
+
+        assert_eq!(
+            node.call_blocking(atom("typed_counter"), AddPair { a: 20, b: 22 })
+                .expect("add pair"),
+            42_i64
+        );
+    }
 }
