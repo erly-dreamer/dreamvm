@@ -296,7 +296,22 @@ sequences them.
   reference. Lands WITH C2/C3 (the first author-visible messaging
   surfaces -- the one-dependency story matters from the first real
   consumer), grows with each phase. Pure assembly: no logic lives in
-  it, so it can never fork behavior. [S]
+  it, so it can never fork behavior. LANDED 2026-07-11: layer-10 top
+  crate, five tiered prelude modules, the one-dependency smoke gate
+  green, plus a compile-only author_surface guard (the prelude cannot
+  silently drop a symbol). Its route-don't-fix find is the named
+  increment below. [S]
+- **C2b The typed callback boundary (the SDK's two-term-worlds
+  close).** Found at C3b: the C1 GenServer callbacks speak
+  erly_etf::Term + GenCallEnvelope while codec/messaging speak
+  TermRef/Decode/Encode -- 04's "the same Request types arrive
+  through the erly GenServer callbacks" requires unifying them: a
+  typed callback adapter (decode the envelope's Msg via Request,
+  encode the reply) over the C1 home, so ONE protocol definition
+  serves Elixir callers, native callers, AND the service
+  implementation. Server-side twin of C2's caller half; the SDK's
+  process module re-exports both worlds honestly until this lands.
+  [S-M]
 - **C7 Kernel events as Delivery.** A1 hand-off riding along: the pg
   host is the ONE supervised host without the P2 exit-to-peers route
   -- its BEAM pid is minted caller-side AFTER its drive task starts
