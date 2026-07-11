@@ -740,7 +740,8 @@ fn exit_interrupt_abandons_pending_trap_with_error_closed() {
 /// A2 exception arm: a COMPLETED op that finished with an exception delivers
 /// that REAL exception at exit-interrupt time (mirroring
 /// `resume_completed_traps`' `Err` arm), not `{error, closed}`. The receiver
-/// dies with it -- observable as the uncaught-exception slot result\n/// (`RunResult::Exception`).
+/// dies with it -- observable as the uncaught-exception slot result
+/// (`RunResult::Exception`).
 #[test]
 fn exit_interrupt_delivers_completed_trap_exception() {
     let _g = trap_lock();

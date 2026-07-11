@@ -237,6 +237,24 @@ dreamvm-docs got its post-v0.7 drift pass (commit in that repo).
 Surface when a chunk reaches them. Detail in `backlog.md`.
 (Dispatch/worktree landmines live in `orchestration.md`.)
 
+- **Dist-path exit to a trap-parked survivor may dodge the A2
+  interrupt.** The A2 review surfaced it: `classify_exit_signal`'s
+  trap_exit arm (dreamvm-process/src/signals.rs) converts an exit to
+  a mailbox message; the interp path runs it at the TARGET's own
+  drain (never TrapWaiting -- table.rs:5597 routes queued exits, so
+  A2's interrupt fires first). But `deliver_exit_signal_with_token`
+  is documented as the parked-case / DISTRIBUTION path -- if a
+  dist-inbound exit reaches a TrapWaiting trap_exit=true target
+  there, the EXIT becomes a mailbox message with NO pending signal
+  left, `has_pending_observable_exit` goes false, and the interrupt
+  path cannot see it: the survivor blocks in its never-resolving trap
+  with the EXIT sitting unread (the promptness gap through a side
+  door). Also: that arm's `wake_eligible()` gate goes LIVE for
+  mailbox-awaiting processes once A5 inhabits `trap_wants_mailbox` --
+  verify the arm's interaction with `mailbox_await` at A5 review.
+  Trace the dist inbound-exit route end-to-end before trusting either
+  way; pre-existing, not introduced by A2.
+
 - **Bit-syntax non-ASCII correctness sweep.** The `Inspect.Reference`
   non-ASCII codepath + `json:decode` non-ASCII still want a bit-syntax
   correctness sweep against the `Repr::BitBinary` interpreter (probed
