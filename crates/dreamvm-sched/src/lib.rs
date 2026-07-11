@@ -5932,6 +5932,65 @@ mod tests {
         );
     }
 
+    /// The bounded external-ingress lane is capped at `EXTERNAL_INGRESS_BOUND`
+    /// ops per drain pass. An untrusted producer whose `send().await` completes
+    /// the instant the drain frees a permit could otherwise refill capacity as
+    /// fast as we empty it and extend a single slot without bound -- the
+    /// slot-time half of backpressure (memory is already bounded by the buffer).
+    /// The over-cap remainder stays buffered and drains on the next pass; the
+    /// first-party lane keeps its trusted drain-to-empty semantics.
+    ///
+    /// Asserts on the channel's residual length (not the mailbox), so it is
+    /// independent of what running the target process does with its messages.
+    #[test]
+    fn bounded_lane_is_capped_per_drain_pass() {
+        use crate::io::EXTERNAL_INGRESS_BOUND;
+        use dreamvm_node_substrate::{HostOp, SendDest};
+        use dreamvm_term::Term as DreamTerm;
+
+        let mut sched = make_scheduler_with_atom_table(AtomTable::default());
+
+        // A test channel WIDER than the cap so the whole over-cap burst buffers
+        // without any single send awaiting; the drain exercised is the real one.
+        let (tx, rx) = tokio::sync::mpsc::channel::<HostOp>(EXTERNAL_INGRESS_BOUND + 16);
+        sched.io.host_op_bounded_tx = tx;
+        sched.io.host_op_bounded_rx = rx;
+        sched
+            .io
+            .external_ingress_active
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+
+        let pid = spawn_waiting_pid(&mut sched);
+        let tx = sched.io.host_op_bounded_tx.clone();
+
+        // Stuff cap + overflow ops onto the bounded lane.
+        let overflow = 2usize;
+        for n in 0..(EXTERNAL_INGRESS_BOUND + overflow) {
+            tx.try_send(HostOp::Send {
+                from: pid.clone(),
+                dest: SendDest::LocalPid(pid.clone()),
+                msg: DreamTerm::int(n as i64),
+            })
+            .expect("widened test buffer holds the whole burst");
+        }
+
+        // One drain pass takes AT MOST the cap; the remainder is left buffered.
+        let _ = sched.run_one();
+        assert_eq!(
+            sched.io.host_op_bounded_rx.len(),
+            overflow,
+            "a single drain pass must leave the over-cap remainder buffered"
+        );
+
+        // The next pass drains the leftover (a dead target is a benign no-op).
+        let _ = sched.run_one();
+        assert_eq!(
+            sched.io.host_op_bounded_rx.len(),
+            0,
+            "the over-cap remainder must drain on the following pass"
+        );
+    }
+
     /// A producer past the bound AWAITS until the drain frees capacity -- the
     /// backpressure contract of the bounded external-ingress lane. A full
     /// buffer makes `Sender::send().await` park (it never blocks a scheduler

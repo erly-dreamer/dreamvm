@@ -2059,7 +2059,9 @@ impl Scheduler {
         // compute row -- takes the fast path below after a single relaxed atomic
         // load. This is the empty-drain-gate discipline (cf.
         // `SocketDeliveryRegistry`'s registered-count gate): the second lane
-        // adds no per-slot cost until something actually uses it.
+        // adds no per-slot cost until something actually uses it. Once active,
+        // the first-party lane still drains to empty; the untrusted external
+        // lane is capped per pass so it cannot extend a slot without bound.
         if self.io.external_ingress_active.load(Ordering::Relaxed) {
             self.drain_both_host_op_lanes();
             return;
@@ -2079,23 +2081,38 @@ impl Scheduler {
     /// Drain BOTH `HostOp` lanes -- the unbounded first-party lane and the
     /// bounded external-ingress lane -- once the external lane is active.
     ///
-    /// Round-robins one op from each lane per turn until both are empty, so a
-    /// busy first-party lane cannot starve external ingress (or vice versa)
-    /// within a slot; and because each lane is drained to empty every slot,
-    /// neither starves across slots. Draining the bounded lane frees its buffer
-    /// permits, so an external producer awaiting on a full channel
-    /// (`Sender::send().await`) is released here at the slot boundary. Both
-    /// `try_recv`s are non-blocking and need no tokio runtime, so this is sound
-    /// under the no-runtime boot-eval mode.
+    /// Round-robins one op from each lane per turn so a busy first-party lane
+    /// cannot starve external ingress (or vice versa) within a slot. The two
+    /// lanes have DIFFERENT stopping rules, matching their trust:
+    ///
+    /// - The first-party lane is trusted and drains **to empty**, exactly as
+    ///   the pre-A4 single-lane drain did.
+    /// - The external lane is capped at [`crate::io::EXTERNAL_INGRESS_BOUND`]
+    ///   ops **per pass**. An untrusted producer's `Sender::send().await`
+    ///   completes the instant the drain frees a buffer permit, so a fast
+    ///   producer could refill capacity as fast as we empty it and extend the
+    ///   pass without bound -- holding the MEMORY bound (the buffer) but not the
+    ///   SLOT-TIME bound BEAM processes depend on. Capping the external lane at
+    ///   one buffer-full per pass bounds slot time too: leftover stays buffered,
+    ///   producers stay awaiting, and the next slot picks it up.
+    ///
+    /// Draining the bounded lane frees its permits, so an external producer
+    /// awaiting on a full channel is released here at the slot boundary (up to
+    /// the per-pass cap). Both `try_recv`s are non-blocking and need no tokio
+    /// runtime, so this is sound under the no-runtime boot-eval mode.
     fn drain_both_host_op_lanes(&mut self) {
+        let mut external_taken = 0usize;
         loop {
             let mut progressed = false;
             if let Ok(op) = self.io.host_op_rx.try_recv() {
                 self.apply_host_op(op);
                 progressed = true;
             }
-            if let Ok(op) = self.io.host_op_bounded_rx.try_recv() {
+            if external_taken < crate::io::EXTERNAL_INGRESS_BOUND
+                && let Ok(op) = self.io.host_op_bounded_rx.try_recv()
+            {
                 self.apply_host_op(op);
+                external_taken += 1;
                 progressed = true;
             }
             if !progressed {

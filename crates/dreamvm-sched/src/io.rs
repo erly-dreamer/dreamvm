@@ -45,6 +45,18 @@ use crate::NoprocReply;
 /// AWAIT (`Sender::send().await`; it never blocks a scheduler thread and never
 /// drops), and the same slot-boundary drain frees capacity every slot.
 ///
+/// This value does double duty as the bound on BOTH axes an untrusted producer
+/// could push against:
+///
+/// - **Memory:** it is the channel's buffer capacity. A producer past the bound
+///   awaits rather than growing VM memory.
+/// - **Slot time:** it is also the per-pass drain cap (`drain_both_host_op_lanes`).
+///   Since an awaiting `send().await` completes the instant the drain frees a
+///   permit, an uncapped drain-to-empty would let a fast producer refill as fast
+///   as it drains and extend a single slot without bound. Capping the external
+///   lane at one buffer-full per pass keeps a slot's external-ingress work
+///   bounded; leftover stays buffered for the next slot.
+///
 /// 1024 is a burst absorber, not a tuning knob: the drain runs at every slot
 /// boundary (sub-millisecond under load), so the steady state keeps the buffer
 /// near empty and the bound only caps a burst that outruns a single drain. It
