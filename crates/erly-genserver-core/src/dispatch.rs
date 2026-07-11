@@ -25,7 +25,7 @@ use erly_node_substrate::{
 };
 use erly_symbols::{Atom, Pid};
 
-use crate::callback::{CallReply, CastReply, GenServer, InfoReply, SysReply};
+use crate::callback::{CallReply, CastReply, ContinueReply, GenServer, InfoReply, SysReply};
 use crate::error::GenServerError;
 use crate::timeout::Timeout;
 
@@ -297,6 +297,67 @@ pub fn dispatch_event<G: GenServer>(event: SubstrateEvent, state: G::State) -> O
             message,
         } => outcome_from_sys_reply(G::handle_sys(state, message), from_pid, tag),
         Dispatch::Ignore => Outcome::Continue(state),
+    }
+}
+
+/// What a drive loop should do after dispatching one continue through
+/// [`GenServer::handle_continue`] (or [`GenServer::init_continue`]).
+///
+/// The continue analogue of [`ApplyResult`]: a continue performs no reply I/O
+/// (it never answers a caller), so unlike [`apply_outcome`] there is nothing to
+/// send -- this is a pure classification of the [`ContinueReply`] the callback
+/// returned. A drive loop dispatches continues in a sub-loop, re-entering on
+/// [`Chain`](Self::Chain) until the state settles, and only then returns to the
+/// mailbox wait.
+pub enum ContinueApply<S> {
+    /// Return to the mailbox with this state (OTP `{noreply, State}`).
+    Done {
+        /// The next state.
+        state: S,
+    },
+    /// Return to the mailbox and arm a receive-timeout `after_ms` out
+    /// (OTP `{noreply, State, Timeout}`).
+    Timeout {
+        /// The next state.
+        state: S,
+        /// Milliseconds until the receive-timeout fires.
+        after_ms: u64,
+    },
+    /// Dispatch [`GenServer::handle_continue`] again with `cont` before touching
+    /// the mailbox (OTP `{noreply, State, {continue, Continue}}` chained from
+    /// `handle_continue`).
+    Chain {
+        /// The state to carry into the next continue.
+        state: S,
+        /// The continue instruction to dispatch next.
+        cont: Term,
+    },
+    /// Stop the server; `reason` goes to [`GenServer::terminate`].
+    Stop {
+        /// The exit reason.
+        reason: Term,
+        /// The final state to hand to [`GenServer::terminate`].
+        state: S,
+    },
+}
+
+/// Dispatch one continue instruction through [`GenServer::handle_continue`] and
+/// classify the result into a [`ContinueApply`].
+///
+/// The continue-path counterpart of [`dispatch_event`] + [`apply_outcome`]
+/// folded into one: `handle_continue` produces no reply, so no substrate I/O is
+/// needed and the whole step is pure. A drive loop calls this after
+/// [`GenServer::init_continue`] returns `Some`, or after a callback requested a
+/// continue, and loops on [`ContinueApply::Chain`] before returning to the
+/// mailbox. Pure: performs no I/O, touches no substrate.
+pub fn dispatch_continue<G: GenServer>(state: G::State, cont: Term) -> ContinueApply<G::State> {
+    match G::handle_continue(state, cont) {
+        ContinueReply::NoReply { state } => ContinueApply::Done { state },
+        ContinueReply::NoReplyTimeout { state, after_ms } => {
+            ContinueApply::Timeout { state, after_ms }
+        }
+        ContinueReply::Continue { state, cont } => ContinueApply::Chain { state, cont },
+        ContinueReply::Stop { reason, state } => ContinueApply::Stop { reason, state },
     }
 }
 

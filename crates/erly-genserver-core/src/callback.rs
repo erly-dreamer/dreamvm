@@ -174,6 +174,52 @@ pub enum SysReply<S> {
     },
 }
 
+/// The reply returned by [`GenServer::handle_continue`].
+///
+/// OTP's `handle_continue/2` (added in OTP 21, `gen_server.erl:1160-1179`) is
+/// invoked *immediately after* a callback returns `{..., {continue, Continue}}`
+/// -- before the process handles its next mailbox message. Its return shapes are
+/// the `noreply` family of `handle_cast` / `handle_info` **plus** the ability to
+/// chain a further `{continue, Continue}` (a continue may itself continue,
+/// `gen_server.erl:1173`). There is no `reply` shape: a continue never answers a
+/// caller directly (a deferred `gen_server:call` is answered later via the held
+/// envelope).
+pub enum ContinueReply<S> {
+    /// Continue with the new state; return to the mailbox
+    /// (OTP `{noreply, State}`).
+    NoReply {
+        /// The next state.
+        state: S,
+    },
+    /// Continue and arm a receive-timeout (OTP `{noreply, State, Timeout}`).
+    ///
+    /// `infinity` is the plain [`NoReply`](Self::NoReply) variant. See
+    /// [`Timeout`].
+    NoReplyTimeout {
+        /// The next state.
+        state: S,
+        /// Milliseconds until the receive-timeout fires.
+        after_ms: u64,
+    },
+    /// Chain another continue: run [`GenServer::handle_continue`] again with
+    /// `cont` before touching the mailbox (OTP `{noreply, State, {continue,
+    /// Continue}}` from within `handle_continue`, `gen_server.erl:1173`).
+    Continue {
+        /// The next state.
+        state: S,
+        /// The continue instruction to dispatch next.
+        cont: Term,
+    },
+    /// Stop the server. [`GenServer::terminate`] is called with `reason`
+    /// (OTP `{stop, Reason, State}`).
+    Stop {
+        /// The exit reason, delivered to [`GenServer::terminate`].
+        reason: Term,
+        /// The final state, delivered to [`GenServer::terminate`].
+        state: S,
+    },
+}
+
 /// Callback trait for a blocking gen_server-style process.
 ///
 /// Implement this trait and call [`spawn_genserver`](crate::spawn_genserver) to host the process.
@@ -228,6 +274,62 @@ pub trait GenServer: Send + 'static {
         Self: Sized,
     {
         Timeout::Infinity
+    }
+
+    /// The continue instruction to dispatch immediately after a successful
+    /// [`init`](Self::init) -- OTP's `init` return `{ok, State, {continue,
+    /// Continue}}` (`gen_server.erl:2247`).
+    ///
+    /// This is the **init-returns-fast** contract: `init` computes only what is
+    /// needed to establish identity + register the name, returns quickly, and
+    /// any heavy start-up work (opening connections, loading tables) runs in
+    /// [`handle_continue`](Self::handle_continue) *after* the pid is live and
+    /// callable -- so a supervisor's synchronous start is not blocked on the
+    /// heavy work, and the process can already answer `sys:get_state` while it
+    /// warms up.
+    ///
+    /// Default: `None` -- the `{ok, State}` shape, no init-time continue. Split
+    /// from [`init`](Self::init) rather than folded into its return for the same
+    /// reason as [`init_timeout`](Self::init_timeout): the common no-continue
+    /// `init` stays `Result<State, Term>`. If a continue *and* a timeout are
+    /// both returned by init, OTP dispatches the continue first (the timeout is
+    /// not armed until the continue chain settles); a drive loop honours that by
+    /// running the continue before arming [`init_timeout`](Self::init_timeout).
+    fn init_continue(_state: &Self::State) -> Option<Term>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
+    /// Handle a continue instruction (OTP's `handle_continue/2`, OTP 21+,
+    /// `gen_server.erl:1160-1179`).
+    ///
+    /// Invoked when [`init_continue`](Self::init_continue) returned `Some`, or a
+    /// callback returned a `{continue, Continue}` shape, or a previous
+    /// `handle_continue` chained a [`ContinueReply::Continue`]. It runs before
+    /// the process handles its next mailbox message, so a `gen_server:call` that
+    /// arrives during start-up waits in the mailbox until the continue chain
+    /// settles -- exactly OTP's ordering.
+    ///
+    /// The argument order follows this crate's state-first callback convention
+    /// (`handle_call` / `handle_cast` / `handle_info` all take `state` first),
+    /// not OTP's `(Continue, State)` order.
+    ///
+    /// Default: **stop loud**. OTP crashes a process that returns a continue but
+    /// does not export `handle_continue/2` (an `undef`); this default is the
+    /// typed analogue -- a server that returns a continue shape MUST override
+    /// this, and until it does the server stops with an explicit
+    /// `{bad_continue, Msg}` reason rather than silently dropping the deferred
+    /// work.
+    fn handle_continue(state: Self::State, msg: Term) -> ContinueReply<Self::State>
+    where
+        Self: Sized,
+    {
+        ContinueReply::Stop {
+            reason: Term::Tuple(vec![Term::Atom(erly_symbols::Atom::known("bad_continue")), msg]),
+            state,
+        }
     }
 
     /// Handle an inbound `gen_server:call` request.

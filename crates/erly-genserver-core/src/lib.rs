@@ -8,7 +8,11 @@
 //! The crate holds everything that is genuinely runtime-neutral:
 //!
 //! - The [`GenServer`] callback trait and reply enums
-//!   ([`CallReply`], [`CastReply`], [`InfoReply`], [`SysReply`]).
+//!   ([`CallReply`], [`CastReply`], [`InfoReply`], [`SysReply`],
+//!   [`ContinueReply`]).
+//! - [`dispatch_continue`] -- the OTP `handle_continue/2` step (the
+//!   init-returns-fast contract): dispatch a `{continue, Continue}` through
+//!   [`GenServer::handle_continue`] before the next mailbox message. Pure.
 //! - [`Outcome`] and [`ApplyResult`] -- the dispatch product and apply result.
 //! - [`GenServerError`] -- generic over the substrate error `E`.
 //! - [`classify`] -- the routing decision (which callback an event drives and
@@ -40,10 +44,10 @@ mod dispatch;
 mod error;
 mod timeout;
 
-pub use callback::{CallReply, CastReply, GenServer, InfoReply, SysReply};
+pub use callback::{CallReply, CastReply, ContinueReply, GenServer, InfoReply, SysReply};
 pub use dispatch::{
-    ApplyResult, Dispatch, Outcome, apply_outcome, classify, dispatch_event,
-    outcome_from_call_reply, outcome_from_cast_reply, outcome_from_info_reply,
+    ApplyResult, ContinueApply, Dispatch, Outcome, apply_outcome, classify, dispatch_continue,
+    dispatch_event, outcome_from_call_reply, outcome_from_cast_reply, outcome_from_info_reply,
     outcome_from_sys_reply, spawn_genserver,
 };
 pub use error::GenServerError;
