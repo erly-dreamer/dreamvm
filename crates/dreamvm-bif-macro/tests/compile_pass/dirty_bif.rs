@@ -6,7 +6,7 @@
 //! This exercises the load-bearing parts of the dirty expansion that no other
 //! fixture covers:
 //!
-//!   1. Owned-arg decode via `dreamvm_nif::Decode` (`Vec<u8>`, `i64`).
+//!   1. Owned-arg decode via `dreamvm_nif::Decode` (`Bytes`, `i64`).
 //!   2. The trailing `token: CancelToken` parameter threaded into the inner fn.
 //!   3. No fast `_bif` wrapper is emitted (a dirty BIF returns `Trap`).
 //!   4. The shim's `fn(&[Term]) -> NativeOutcome` signature.
@@ -18,6 +18,7 @@
 
 use dreamvm_bif_macro::bif;
 use dreamvm_error::{Exception, NativeOutcome};
+use dreamvm_nif::Bytes;
 use dreamvm_resources::cancel::CancelToken;
 use dreamvm_term::Term;
 
@@ -25,21 +26,23 @@ use dreamvm_term::Term;
 // Dirty BIF definitions
 // ---------------------------------------------------------------------------
 
-/// A dirty-CPU BIF: one owned `Vec<u8>` argument + the trailing cancel token.
+/// A dirty-CPU BIF: one owned `Bytes` argument + the trailing cancel token.
 /// The body checkpoints on the token (the whole point of the dirty class) and
-/// returns an owned binary.
+/// returns an owned binary. `Bytes` is the owned-binary decode target since
+/// the B2 wire convention (`Vec<u8>` decodes a LIST -- a binary argument
+/// typed `Vec<u8>` would be `badarg`).
 #[bif(module = "zstd", name = "compress", arity = 1, cost = 1, schedule = "dirty_cpu")]
-fn bif_compress(data: Vec<u8>, token: CancelToken) -> Result<Term, Exception> {
+fn bif_compress(data: Bytes, token: CancelToken) -> Result<Term, Exception> {
     if token.is_cancelled() {
         return Ok(Term::nil());
     }
-    Ok(Term::binary(data))
+    Ok(Term::binary(data.into_vec()))
 }
 
 /// A dirty-IO BIF with two owned args of different types, confirming the
 /// per-arg `Decode` decode selects each declared type independently.
 #[bif(module = "demo", name = "sink", arity = 2, cost = 1, schedule = "dirty_io")]
-fn bif_sink(payload: Vec<u8>, level: i64, _token: CancelToken) -> Result<Term, Exception> {
+fn bif_sink(payload: Bytes, level: i64, _token: CancelToken) -> Result<Term, Exception> {
     Ok(Term::int(payload.len() as i64 + level))
 }
 
