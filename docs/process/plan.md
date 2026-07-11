@@ -51,40 +51,40 @@ ADR 0007. See `docs/design/02-roadmap.md` for the milestone arc.
 
 ## Now
 
-**The v0.8 Rust<->BEAM interop design program is CLOSED and ratified:
-`docs/rust-interop/` (17 docs) + ADR 0029. Execution starts at
-`docs/rust-interop/10-increments.md` Phase A (A0 namespace rename, A1
-P2 exit-to-peers, A2 dirty-cancel narrowing first -- all small, all
-verified-designs). The compile-skeleton spike's signature deltas (if
-any) fold into B1/B3 before those increments start.**
+**v0.8 EXECUTION, Phase A (substrate closes).** The ordered buildout
+is `docs/rust-interop/10-increments.md`; substrate-delta specs are
+`docs/design/native-boundary-substrate.md` Part 3. Nothing in Phase A
+has started; first dispatch wave is A0/A3/A4/A6/A7 in parallel
+(mechanical, well-specified) with A1/A2/A5 held for deep lanes.
 
-THE DESIGN PASS (2026-07-11, same day as the cut): full re-derivation
--- ground-truth verification against the shipped tree, adversarial
-review of every major commitment (5 review lanes), an empirical
-corosensei spike that RETIRED the fiber tier's existence risk
-(cancellation-unwinds-destructors, panic-across-switch, ~ns round
-trips, lazy stacks -- spike kept at `~/dream-fiber-spike-disk`), and an
-external prior-art sweep (Rustler/Lunatic/PyO3/wasmtime/ractor/cgo).
-Key adjudications: typestate Env ADOPTED with the borrow law (borrow
-lifetime == backing lifetime; suspend == unique Env borrow -- closes
-the borrow-across-suspend UAF at compile time); NativeOutcome
-reclassified interpreter-internal; ref-only `recv_refs` selective
-receive (verified not-a-one-way-door); eval default with an honest
-cost ladder; fiber tier ships v0.8-EXPERIMENTAL sequenced after
-async/thread; erly-core wiring VERIFIED as wiring (cores exist +
-conformance passes); dirty-cancel deviation NARROWED
-(poll-once-before-drop); assembly manifest SPLIT from runtime
-dream.toml. Acceptance = the one-sentence Tokenboard test
-(`09-acceptance.md`). ADRs cut with their increments (5 listed in
-`10-increments.md`). dreamvm-docs got its post-v0.7 drift pass
-(commit in that repo, not pushed).
+**Model routing (session orchestrator = fable).** Ceiling-or-horizon
+items stay in the orchestrator loop or go to fable subagents:
+A5 AwaitMailbox (wake-gate hybrid + save_ptr-undisturbed scan +
+kill-storm gate), A2 dirty-cancel OTP-source semantics judgment,
+B1 borrow-law core + B3 typestate-Env integration (folding the frozen
+tribunal encoding into the real 4-param Env), D3's unsafe core +
+the !Send-coroutine-vs-Send-slot decision, C1's supervisor-semantics
+verification (significant/auto_shutdown), E5 acceptance assembly
+(long-horizon integration). Everything else routes to opus subagents
+(A0/A3/A4/A6/A7, B2/B4/B5/B6, C2-C7 bulk, D1/D2, E1-E4/E6/E7/E3b,
+F1/F2), with orchestrator review at integration for public-surface
+commitments. Sonnet for the purely mechanical (A0 rename class).
+
+**Compaction/session-survival protocol (standing, for all of v0.8
+execution).** Execution state never lives only in conversation:
+(1) this *Now* section names the in-flight increments + next wave,
+updated at every increment boundary; (2) each increment lands as
+gate-clean commit(s) whose message names the increment id, so git
+log alone reconstructs position; (3) the v0.8 READ-FIRST memory
+entry is updated at phase boundaries; (4) subagent briefs are
+persisted to files before dispatch, never prompt-only.
 
 v0.7.0 cut record: `docs/perf/runs/v0.7-cut-2026-07-11.md`. The
 delegable v0.8-parallel PERF queue (does NOT need fable): #75 Gate-2
 A0, #69 bs-inline, #77 Box-Process, #66 socket single-build -- all
 audited UNTOUCHED 2026-07-11; designs on the backlog's design shelf.
 
-OPERATIONAL RULES (hard-won today): target dirs NEVER on tmpfs (hard
+OPERATIONAL RULES (hard-won 2026-07-11): target dirs NEVER on tmpfs (hard
 guards in both repos); prune idle slot targets before dispatching
 worktree lanes; RUSTUP_TOOLCHAIN=1.94.0 in shells whose env predates
 the mise pin; tool-parented validation only (a host agent kills
@@ -188,19 +188,21 @@ or ADR-decided.)
 
 ## Last completed
 
-**The 2026-07-09 structural perf batch (pushed `..051474a8`).** The
-ideal-codegen study (`docs/perf/ideal/`), the codegen-fat lane
-(re-descend capacity elision + hardware overflow flags: mutual 1.98x
-FAIL -> 1.35x PASS, tailchain -17.7% instructions), the
-CurrentProcessSlot substrate (behavior-neutral, adversarially
-reviewed), the shim_store_bool cross-thread UAF fix (the ~20%
-mix-compile heap-corruption abort -> 0/20; arc-A class instance #4),
-the unsafe-jit opt-out build fix, status-row resizing + three new rigs
-(perf-counters.sh, perf-macro.sh, resized perf-throughput.sh), the
-zeek-branch distillation, and the full quiet-box re-baseline with the
-boot-contamination correction. Five evidence-backed rejects recorded.
-Two robustness bugs filed (sieve stack overflow open; mix-compile
-corruption fixed).
+**The v0.8 interop design program, CLOSED and ratified (2026-07-11,
+same day as the v0.7 cut).** `docs/rust-interop/` (17 docs) + ADR
+0029 + `docs/why-dream.md`. Full re-derivation: ground-truth
+verification against the shipped tree, adversarial review of every
+major commitment (5 review lanes), five empirical spike lanes kept
+in-repo under `spikes/` (type tribunal, macro grammar, fiber
+corosensei + scheduler integration, eval cost, boundary matrix), and
+an external prior-art sweep. Key adjudications: typestate Env ADOPTED
+with the borrow law; NativeOutcome interpreter-internal; ref-only
+`recv_refs`; eval-default cost ladder (measured 0.8-0.9x, estimate
+was wrong in direction); fiber tier v0.8-EXPERIMENTAL; dirty-cancel
+deviation NARROWED (poll-once-before-drop); assembly manifest SPLIT
+from runtime dream.toml. Acceptance = the one-sentence Tokenboard
+test + the non-gating "Hello, Mike" showcase (`09-acceptance.md`).
+dreamvm-docs got its post-v0.7 drift pass (commit in that repo).
 
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
