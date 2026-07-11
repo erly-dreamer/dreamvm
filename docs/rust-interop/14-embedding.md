@@ -65,6 +65,20 @@ drop it), `embedded-elixir`, distribution, and the JIT are features
 with documented size/boot costs. The default feature set matches the
 shipped binary's; the embedder's `Cargo.toml` is the knob.
 
+**The idle-cost contract (commitments E7 verifies and publishes):**
+an embedded DREAM that the host is not currently calling costs a
+MEMORY FLOOR and BINARY SIZE, never host-path performance. Concretely:
+no hooks in host code paths (nothing the host does routes through the
+VM unless it calls in); no global-allocator takeover (jemalloc is a
+CLI-binary default, not a library imposition -- the host's allocator
+choice stands); scheduler threads park when idle and `.schedulers(1)`
+is the floor; the process-fabric cost applies per call INTO the VM,
+not ambiently. This is what makes "adopt for 1% of the system and
+grow" an honest pitch (`docs/why-dream.md`): the un-adopted 99% runs
+at exactly plain-Rust speed. E7 publishes the measured floor per
+feature set (headless-no-OTP vs full embedded stdlib differ by tens
+of MB).
+
 ## The adoption ladder
 
 1. **Rung 1 -- embedded headless:** supervision + native processes +

@@ -203,21 +203,35 @@ DREAM links into your binary as a crate, roughly the relationship
 SQLite has with an app. `cargo add`, and your `main()` can host a
 supervision tree, restart strategies included, join a cluster, and
 hot-reload orchestration logic, without anyone learning Erlang on day
-one. If some part of the system later earns the live-ops treatment,
-the shell, the reload-while-running lifestyle, Elixir is right there,
-already inside your process, already supervised by your tree.
+one. And the cost structure matters here: nothing about your existing
+code slows down, because none of it touches the VM. You pay a memory
+floor and some binary size for the machinery you've linked, and the
+process-model costs apply only to the things you actually put on it.
+Which means you can start by supervising one flaky worker, one
+percent of the system, and grow from there at your own pace. If some
+part of the system later earns the live-ops treatment, the shell, the
+reload-while-running lifestyle, Elixir is right there, already inside
+your process, already supervised by your tree.
 
 ## When you shouldn't use DREAM
 
 We'd rather you figure this out now than in month three, so here's
 the honest list.
 
-If your system only has one of the two layers, use the runtime built
-for it. A CRUD app with a database and some forms is happier on plain
-Phoenix; DREAM would add machinery it never uses. A pure compute
-service with no coordination story is happier on plain Rust and
-tokio. DREAM earns its keep where the layers meet. Where they don't,
-it's ceremony.
+If your system only has one of the two layers, you don't *need*
+DREAM, and it's worth being clear-eyed about that. Worth being
+precise about, too, because "don't need" isn't "can't use." A pure
+Elixir app runs on DREAM as-is, it's a BEAM, and picks up some
+genuinely nice things along the way (a single static binary,
+sub-second cold boots), so the real question for that team is the
+maturity one below, not fit. And a pure Rust service doesn't have to
+choose anything at all: DREAM embeds as a crate, and until you call
+into it, it costs you a memory floor and some binary size, not
+performance, your code paths never touch it. So the honest framing
+isn't "wrong runtime," it's "thin upside, for now." A one-layer
+system won't collect DREAM's main prize, and a team that adopts it
+anyway should do so knowing they're buying an option on the second
+layer, not a benefit today.
 
 If maturity risk is disqualifying for your org, that's a legitimate
 answer and we won't argue with it. DREAM is pre-1.0. OTP has
@@ -270,9 +284,11 @@ are ordinary Rust, reusable anywhere, with or without us.
 
 ## The short version
 
-If your system is one layer, use the runtime built for that layer,
-and don't let anyone, including us, talk you out of it. If it's two
-layers, and most systems that matter turn out to be, then you're
+If your system is one layer, DREAM is an option you don't need yet,
+and holding that option is cheap: a pure BEAM app runs on it
+unchanged, a pure Rust app embeds it for a memory floor and nothing
+else. If it's two layers, and most systems that matter turn out to
+be, then you're
 already paying for the seam between them: in deploy surfaces, in
 incident scope, in serialization, in the way your org chart bends
 around an RPC boundary. DREAM's proposition is that the seam stops
