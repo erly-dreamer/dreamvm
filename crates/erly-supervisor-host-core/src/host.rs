@@ -224,6 +224,49 @@ impl<M> SupervisorHost<M> {
         })
     }
 
+    /// Create a `SupervisorHost` around a **pre-minted** self pid + mailbox,
+    /// rather than spawning one via the substrate.
+    ///
+    /// The counterpart of [`with_substrate`](Self::with_substrate) for a
+    /// consumer whose supervisor process is created OUTSIDE the substrate seam
+    /// and whose mailbox is driven by the consumer's own runtime -- e.g. DREAM,
+    /// where the supervisor is a `RustProcess` spawned on the scheduler (so it
+    /// has a real, driven trap-exit mailbox) and the `NodeSubstrate::spawn_local`
+    /// op only mints a bare pid with no process-table slot. The child monitors
+    /// this host installs are established FROM `self_pid`
+    /// ([`register_started_child`](Self::register_started_child) calls
+    /// `substrate.monitor(self_pid, child)`), so `self_pid` MUST be the pid whose
+    /// mailbox actually receives the resulting `MonitorDown` signals -- here, the
+    /// consumer's own supervisor-process pid, not a substrate-minted placeholder.
+    ///
+    /// `mailbox` is the associated `NodeSubstrate::Mailbox`; a consumer that
+    /// drives its supervisor mailbox out-of-band (DREAM reads it via its
+    /// RustProcess forwarding, not this handle) passes its placeholder mailbox
+    /// type. The supervisor traps exits by construction (OTP `supervisor` sets
+    /// `process_flag(trap_exit, true)`); the consumer is responsible for having
+    /// spawned `self_pid` with that flag set.
+    pub fn with_pid(
+        self_pid: Pid,
+        mailbox: M,
+        strategy: RestartStrategy,
+        max_restarts: u32,
+        max_seconds: u64,
+    ) -> Self {
+        Self {
+            self_pid,
+            mailbox,
+            strategy,
+            intensity: IntensityTracker::new(max_restarts, max_seconds),
+            children: Vec::new(),
+            monitor_map: HashMap::new(),
+            pending_redispatch: Vec::new(),
+            pending_termination: None,
+            auto_shutdown: AutoShutdown::Never,
+            events: Vec::new(),
+            pending_starts: VecDeque::new(),
+        }
+    }
+
     /// Set the automatic-shutdown policy (OTP 24+'s `auto_shutdown` flag).
     ///
     /// Rejects `AnySignificant` / `AllSignificant` on a `SimpleOneForOne`
