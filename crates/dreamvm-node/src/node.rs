@@ -1300,7 +1300,7 @@ impl DreamNode {
         // 3. Bind WITHOUT contacting epmd: the custom module owns discovery. The
         //    resolved port (0 = OS-ephemeral) is what register_node then records.
         let bind_addr = SocketAddr::new(listen_addr.ip(), bind_port);
-        let listener = server.bind_without_epmd(bind_addr).await?;
+        let mut listener = server.bind_without_epmd(bind_addr).await?;
         let port = listener.epmd_registered_port();
 
         // 4. register_node(Name, Port, Family) (REQUIRED): {ok, Creation}. A
@@ -1323,12 +1323,15 @@ impl DreamNode {
         })?;
 
         // Adopt the module-assigned creation as this incarnation's own -- OTP's
-        // `net_kernel:set_node(Node, Creation)`. This is the DREAM-side surface
-        // (`node_creation`, local-pid encode via `registered_identity`, the
-        // dialer's outbound `local_creation`). The erly acceptor's inbound-
-        // handshake-advertised creation stays at the bind-time placeholder
-        // (updating it needs an erly listener `set_creation` seam -- see the
-        // crate scope doc); pure-BEAM round-trips are unaffected.
+        // `net_kernel:set_node(Node, Creation)`. Stamp the listener FIRST, before
+        // it is stored / before anything can be accepted: `accept` clones the
+        // listener's local identity into each handshake, so every inbound peer
+        // from this point on advertises the registered creation instead of
+        // `bind_without_epmd`'s bind-time placeholder. Then propagate the same
+        // value to the rest of the DREAM-side surface (`node_creation`,
+        // local-pid encode via `registered_identity`, the dialer's outbound
+        // `local_creation`).
+        listener.set_creation(creation);
         self.epmd_module_creation = Some(creation);
         self.registered_identity = LocalNodeIdentity::new(self.local_name.as_str(), creation);
         self.dialer.set_creation(creation);
@@ -2118,6 +2121,19 @@ impl DreamNode {
     /// How the named peer joined the pool, or `None` if it is not connected.
     pub fn peer_direction(&self, peer_node: &str) -> Option<PeerDirection> {
         self.pool.get(peer_node).map(|p| p.direction)
+    }
+
+    /// The last-seen creation the named peer's handshake advertised, or `None`
+    /// if we have never connected to it.
+    ///
+    /// Populated by [`check_peer_restart`](Self::check_peer_restart) on every
+    /// fold into the pool (inbound or outbound), so this reflects the OTHER
+    /// side's advertised creation regardless of which direction connected --
+    /// e.g. dialing a peer whose listener registered via a custom
+    /// `-epmd_module` surfaces that peer's `register_node/3`-assigned creation
+    /// here, not a bind-time placeholder.
+    pub fn peer_creation(&self, peer_node: &str) -> Option<u32> {
+        self.peer_creations.get(peer_node).copied()
     }
 
     /// Record that local `watcher` monitors remote `target` (`ref_`) over the

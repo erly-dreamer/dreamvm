@@ -214,6 +214,17 @@ async fn custom_epmd_module_drives_listen_register_and_a_connect_round_trip() {
         node_b.nodes_connected().contains(&"a@127.0.0.1".to_owned()),
         "B's pool must hold the outbound connection to A"
     );
+    // The seam under test: A's INBOUND acceptor handshake must advertise the
+    // register_node-assigned creation (42), not bind_without_epmd's bind-time
+    // placeholder (1). B observes this as the creation A's handshake carried
+    // over the wire when B dialed in -- exactly the value a real peer's
+    // net_kernel would record for A.
+    assert_eq!(
+        node_b.peer_creation("a@127.0.0.1"),
+        Some(42),
+        "A's inbound handshake must advertise the register_node creation (42), \
+         not the no-EPMD bind-time placeholder"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

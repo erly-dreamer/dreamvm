@@ -318,12 +318,12 @@ impl From<TlsDistConnection> for DistTransport {
 /// contacted at all.
 ///
 /// The `creation` accessor returns the EPMD-assigned creation for the
-/// EPMD-registered arms, and a fixed placeholder (`1`) for the no-EPMD arms
-/// (no external service assigns a creation in that mode). The fixed creation is
+/// EPMD-registered arms, and for the no-EPMD arms a fixed placeholder (`1`,
 /// correct for a single-incarnation k8s container: creation distinguishes node
-/// restarts, and a fixed-port container is replaced, not restarted in place.
-/// (An OTP `epmd_module` whose `register_node/3` is a no-op behaves the same:
-/// nothing assigns a creation, so the module returns a static one.)
+/// restarts, and a fixed-port container is replaced, not restarted in place)
+/// UNLESS a custom `-epmd_module`'s `register_node/3` assigned a real one via
+/// [`set_creation`](Self::set_creation), in which case that value reads
+/// through.
 pub enum DistListenerHandle {
     /// A plaintext TCP listener, EPMD-registered (C1/C2).
     Plain(Box<DistListener>),
@@ -356,12 +356,14 @@ impl DistListenerHandle {
     /// identity so accepted connections advertise it; it is the creation a peer
     /// embeds in pids/ports/refs minted for this node.
     ///
-    /// For no-EPMD listeners (ERL_DIST_PORT mode) there is no external service to
-    /// assign a creation; this returns the fixed placeholder `1`. A fixed-port
-    /// container is typically replaced rather than restarted in place, so a
-    /// static creation is the correct single-incarnation value. (An OTP
-    /// `epmd_module` with a no-op `register_node/3` is in the same position:
-    /// nothing hands back a creation, so the module supplies a static one.)
+    /// For no-EPMD listeners (`ERL_DIST_PORT` mode) there is no external service
+    /// to assign a creation, so this reads the fixed bind-time placeholder `1`.
+    /// A fixed-port container is typically replaced rather than restarted in
+    /// place, so a static creation is the correct single-incarnation value.
+    /// A custom `-epmd_module`'s `register_node/3` is handled differently: it
+    /// DOES hand back a real creation, which the coordinator adopts via
+    /// [`set_creation`](Self::set_creation) -- this accessor then returns that
+    /// value instead of the placeholder.
     ///
     /// # OTP citation
     ///
@@ -374,9 +376,40 @@ impl DistListenerHandle {
         match self {
             DistListenerHandle::Plain(l) => l.creation(),
             DistListenerHandle::Tls(l) => l.creation(),
-            // No EPMD to assign a creation; use a static placeholder for
-            // DREAM's fixed-port mode (creation=1, single incarnation).
-            DistListenerHandle::PlainNoEpmd(_) | DistListenerHandle::TlsNoEpmd(_) => 1,
+            // Reads through to the placeholder (1) unless a custom
+            // `-epmd_module` stamped a registrar-assigned value via
+            // `set_creation`.
+            DistListenerHandle::PlainNoEpmd(l) => l.creation(),
+            DistListenerHandle::TlsNoEpmd(l) => l.creation(),
+        }
+    }
+
+    /// Adopt a registrar-assigned creation on the no-EPMD listener arms.
+    ///
+    /// The `-epmd_module` listen path uses this: after `Mod:register_node/3`
+    /// returns `{ok, Creation}`, the coordinator stamps it here so every
+    /// subsequently accepted inbound handshake advertises the registered
+    /// creation instead of `bind_without_epmd`'s bind-time placeholder,
+    /// matching what the EPMD-registered arms get for free at `bind` time.
+    /// Must be called before the first `accept`/`accept_with_timeout`: both
+    /// underlying no-EPMD listener types clone their local identity into each
+    /// accepted handshake, so a change after the first accept only affects
+    /// later connections.
+    ///
+    /// No-op on the EPMD-registered arms (`Plain`/`Tls`): `bind` already
+    /// adopted the EPMD `ALIVE2_X_RESP` creation into the acceptor identity,
+    /// so there is nothing left to stamp.
+    ///
+    /// # OTP citation
+    ///
+    /// `lib/kernel/src/net_kernel.erl` `set_node(Node, Creation)` adopts the
+    /// creation the EPMD callback (or the `-epmd_module` replacement)
+    /// returned; see [`Self::creation`] for the fuller citation.
+    pub fn set_creation(&mut self, creation: u32) {
+        match self {
+            DistListenerHandle::Plain(_) | DistListenerHandle::Tls(_) => {}
+            DistListenerHandle::PlainNoEpmd(l) => l.set_creation(creation),
+            DistListenerHandle::TlsNoEpmd(l) => l.set_creation(creation),
         }
     }
 

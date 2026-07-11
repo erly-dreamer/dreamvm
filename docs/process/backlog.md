@@ -593,12 +593,8 @@ export neither):
 COMMITTED v0.7 work -- standard/pinned OTP 29 SUCCEEDS here, so the old
 "fix-on-trigger / promote-per-consumer" framing is dropped. The `re`
 exotic-PCRE2 + newline residues closed under ADR 0027 (the `c-pcre2` feature
-shipped); the remaining items below carry substrate blockers (the erl_debugger
-xreg-saving stack-frame substrate, the custom-epmd advertised-creation seam).
-
-Networking / distribution (OTP 29 esock is default-on; OTP ships ssh) -- `[Network]`:
-
-- **[Dist]** `-epmd_module Mod` residual: the custom-module dispatch (start_link/register_node/port_please/address_please via the native-callback primitive) works for the boot listen/connect path, and the post-boot OUTBOUND-dial scheduler pump is wired (`maybe_pump_dial` at the serve-loop seed dials, reconnect, `wait_sync_nodes` barrier, and post-boot connect requests). SOLE remaining: the inbound-handshake ADVERTISED creation stays at the bind-time placeholder -- adopting the `register_node` creation there needs an erly `DistListenerNoEpmd::set_creation` seam (erly pool).
+shipped); the remaining item below carries a substrate blocker (the
+erl_debugger xreg-saving stack-frame substrate).
 
 Debugger / coverage completeness:
 
