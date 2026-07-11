@@ -10,7 +10,11 @@ case read like a function call; validation and failure are BEAM-honest.
   process (spawn + apply + monitored reply + teardown). Available from
   every context (fiber verb, `Node::eval`, blocking twin). Callee death
   is a typed error, never your crash; the helper is preemptible like
-  any process. **This is the default.**
+  any process. **This is the default.** (The off-VM half --
+  `Node::eval` / `eval_blocking` over `HostOp::Eval`'s alias-reply
+  runner -- LANDED v0.8 C3; the cost re-pin below is still the
+  spike-measured figure, its landed-path instructions:u confirmation is
+  owed with the eval bench -- see `10-increments.md` C3.)
 - **`call`** -- gen_call to an EXISTING process (`04-messaging.md`).
   From the suspendable contexts (fiber, in-scheduler) it parks via
   native selective receive; from off-VM contexts (async, thread,

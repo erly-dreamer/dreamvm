@@ -245,6 +245,50 @@ sequences them.
   (worst-case external-op latency is the <=10ms idle-park backstop)
   -- C3 wires one mirroring `socket_delivery_notify` if it wants
   sub-backstop latency. [M]
+  - **STATUS 2026-07-11: the EVAL HALF LANDED (fully tested).** Three
+    commits: (1) `HostOp::{Eval, CancelEval}` + the eval-runner alias
+    route in `dreamvm-sched`/`dreamvm-node-substrate` -- the runner is a
+    real transient BEAM process, the scheduler exit arm is the monitor
+    (fires on any exit, value or `{'EXIT', Reason}`), the reply routes
+    through a channel alias (A3/R1), the caller owns the timeout
+    (`CancelEval` unregisters the alias + kills the runner). The channel
+    alias IS explicitly unregistered on the timeout path (note 1 above,
+    honored). (2) `dreamvm-host-runtime::Node` -- `eval` (async, codec
+    args + timeout + cancel) and `eval_blocking` (thread tier). (3) the
+    persistent headless boot: `Vm::build_persistent_scheduler` (L7) +
+    `HeadlessVm::spawn` (L8, where `Node` lives). Tests: sched-level
+    eval round-trip / crash / timeout-kill / cancel-race-drop; Node-level
+    value / crash / async value / async timeout over `HeadlessVm`; the
+    full boot over the committed `arith` fixture.
+  - **Two spec-vs-tree resolutions (reported, not improvised).** (a) The
+    `CompletionSender` reply cannot ride the `Clone + Eq` `HostOp` wire
+    (a boxed `FnOnce`), exactly as `ApplyMfaNative`'s one-shot sender
+    cannot -- so `HostOp::Eval` carries the caller-minted alias ref and
+    the sender is handed off in a side registry keyed by it (the blessed
+    token-indirection the R4-precedent `ApplyMfa` itself uses). (b) The
+    persistent boot cannot live in the `dreamvm` crate "handing back a
+    `Node`": `Node` is in `dreamvm-host-runtime` (L8), above the dreamvm
+    crate (L7). Split: L7 returns a bare `Scheduler`, L8 pairs it with a
+    `Node` + drive thread.
+  - **DEFERRED to a C3 messaging-half follow-on** (named blockers, not
+    "no consumer yet"): `Node::{send, call, call_blocking,
+    spawn_gen_server}` + the `{global,_}`/`{via,_,_}` resolver; the
+    dreamvm-test facade cluster (`assert_received` / `assert_no_message`
+    / `drain` / `vm.kill`, which needs off-thread process introspection);
+    and the eval bench + the `06-imports.md` re-pin. `call` is blocked on
+    a server-side contradiction: `DreamSubstrateTx::reply_gen_call`
+    shortcuts a LOCAL caller's alias-form reply straight to the caller
+    pid (a direct mailbox enqueue), NOT through the channel alias -- so
+    an off-VM caller (channel alias, no caller process) never receives
+    its reply locally. Closing it needs `reply_gen_call` to route the
+    `[alias|Ref]` tag to the alias ref (OTP-faithfully: `gen:reply` does
+    `Alias ! {Tag, Reply}` regardless of local/remote), a change to the
+    shipped C1/C2 seam re-validated on its own, or a reply-collector
+    proxy. The eval bench is deferred WITH the idle-wake `Notify` (note 2
+    above): without the `Notify` the <=1ms idle-park backstop dominates a
+    wall-time eval measurement, and the `06-imports` re-pin should be
+    instructions:u vs the resident gen_call hop (the counters-not-wall
+    discipline) -- a rushed wall number would mislead.
 - **C4 (CP) Typed imports.** `#[beam_module]`/`#[import]`,
   `ImportError`, boot validation, reload re-check + stale-imports
   table, STRICT mode flag. Rider from the B1 derive lane: 5 of the

@@ -125,6 +125,7 @@ through; the dreamvm-native SDK crate: layer-10 prelude,
 one-dependency smoke gate, the author_surface compile guard). NEW
 increment from C3b's find: **C2b the typed callback boundary**
 (erly_etf callbacks vs TermRef codec -- the two-term-worlds close;
+<<<<<<< HEAD
 in 10-increments). **C3 PROTOCOL FABLE-PINNED + DISPATCHED** (c3-protocol-sheet.md in
 the session scratchpad): HostOp::Eval carrying the A3
 CompletionSender; one reply route for success AND crash
@@ -133,9 +134,35 @@ runner kill (erpc precedent); the ALIAS-form gen_call wire for
 off-VM (complementing C2's plain-Mref in-scheduler shape); Node in
 host-runtime; the persistent-headless boot as the internal seam E7
 wraps; B5's facade assertion cluster + C3b's scaffolding collapse
-land on it. ONE lane out (lane-c3, slot-2). NEXT after C3:
-C2b/C4/C5/C7 lanes over its substrate; then D1/D2; D3 fiber core =
-fable.
+land on it. **C3 EVAL HALF LANDED + PUSHED** (HostOp::Eval runner route with
+one reply channel for value+crash, CancelEval kill, Node::eval/
+eval_blocking, the persistent HeadlessVm boot seam -- L7/L8 split;
+two contradictions resolved with tree-blessed patterns).
+ADJUDICATED for the messaging half: reply_gen_call's local alias-form
+shortcut is a LIVE late-reply-hygiene divergence (gen:reply sends to
+the Alias regardless) -- fix the seam, not a proxy; re-validation bar
+= C1 roundtrip + C2 specialist + late-reply-drops +
+off-VM-channel-receives. lane-c3 continues (task #40: send/call/
+spawn/resolver + facade cluster + bench+Notify). NEXT after C3
+completes: C2b/C4/C5/C7 lanes over its substrate; then D1/D2; D3
+fiber core = fable.
+=======
+in 10-increments). ZERO lanes out. **C3 EVAL HALF LANDED** (3 commits,
+fully tested, NOT yet pushed): `HostOp::{Eval,CancelEval}` + the
+eval-runner channel-alias route (real transient runner, exit arm =
+monitor, caller-owned timeout kills + unregisters), `Node::eval` /
+`eval_blocking` (codec surface over `EvalHandle`), and the persistent
+headless boot (`Vm::build_persistent_scheduler` L7 + `HeadlessVm::spawn`
+L8 -- the layer-split resolution, since `Node` is L8 above the dreamvm
+L7 crate). DEFERRED as a C3 messaging-half follow-on (named blockers):
+`Node::{send,call,call_blocking,spawn}` + `{global,_}`/`{via,_,_}`
+resolver (call blocked on `reply_gen_call` routing a LOCAL alias-form
+reply to the caller pid, not the channel alias); the dreamvm-test facade
+cluster (needs off-thread introspection); the eval bench + `06-imports`
+re-pin (coupled with the idle-wake `Notify` -- else the backstop
+dominates a wall measurement; re-pin is instructions:u vs gen_call).
+THEN C2b/C4/C5/C7 lanes over C3's substrate; then D1/D2.
+>>>>>>> d2691fe8 (docs(rust-interop): C3 eval half + persistent boot landed; messaging half + bench deferred)
 
 **Model routing (session orchestrator = fable).** Ceiling-or-horizon
 items stay in the orchestrator loop or go to fable subagents:
