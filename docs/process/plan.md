@@ -142,8 +142,14 @@ ADJUDICATED for the messaging half: reply_gen_call's local alias-form
 shortcut is a LIVE late-reply-hygiene divergence (gen:reply sends to
 the Alias regardless) -- fix the seam, not a proxy; re-validation bar
 = C1 roundtrip + C2 specialist + late-reply-drops +
-off-VM-channel-receives. lane-c3 continues (task #40: send/call/
-spawn/resolver + facade cluster + bench+Notify). NEXT after C3
+off-VM-channel-receives. **REPLY-FIX + CALL/SEND LANDED + PUSHED** (reply_gen_call routes
+alias-form tags through the registry -- the late-reply hygiene
+divergence FIXED with both new tests; Node::call/send proven against
+real supervised servers over HeadlessVm). Runtime enabler
+ADJUDICATED from 14-embedding's ratified two-mode contract (own
+runtime default + lent handle; E7 inherits the seam). lane-c3
+continues task #40's remainder: the HeadlessVm runtime + spawn +
+measured Notify + resolver + facade cluster + bench. NEXT after C3
 completes: C2b/C4/C5/C7 lanes over its substrate; then D1/D2; D3
 fiber core = fable.
 =======
