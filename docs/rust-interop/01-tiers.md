@@ -100,7 +100,16 @@ fiber unwinds and runs destructors; a panic propagates cleanly across
 the stack switch (mapping to the `{rust_panic, Msg}` exit); the
 fiber-as-future shape works with a suspend/resume round trip measured
 in single-digit ns (release); coroutines are `!Send` by construction,
-so thread migration is type-forbidden.
+so thread migration is type-forbidden. And the COMPOSITION was proven
+against the real scheduler (`spikes/fiber-integration`): a fiber parked
+in the shipped trap slot frees its scheduler thread while siblings
+run, resumes through the normal trap path, runs its stack destructors
+under the real kill path, isolates its panics, and homes resume-built
+terms correctly under the copying-collector flip -- zero new VM seams;
+D3's four named work items are in `10-increments.md`. One timing note
+from the proof: the fiber body first executes at its first poll (one+
+slots after spawn installs the trap), so pre-first-suspend compute is
+charged in-slot then, not at spawn.
 
 **Pinning.** A fiber is pinned to its home scheduler for life, and the
 work-stealing path respects a non-stealable flag (substrate delta R5).

@@ -205,18 +205,24 @@ remains sacrosanct; costume abstractions remain banned.
   error/exit only). (C3/C4 carry this.)
 - The improper-list decode path rejects (never truncates) -- derive
   test (B2 carries this).
-- seq_trace token carry through the substrate send/reply path -- the
-  one-line code check behind the C6 seq_trace increment (if the
-  substrate already carries it, the increment is docs + tests).
-- Type-skeleton follow-ups (the type-skeleton spike (`spikes/type-skeleton`)
-  proved the public borrow story with a ZST CanSuspend marker; three
-  things it could NOT prove): (a) when the fiber increment gives
-  `CanSuspend` its REAL carrier (the yield handle), RE-RUN the spike's
-  P1/P3 cases -- an extra lifetime on `Env` is the likeliest thing to
-  silently break the disjoint-reborrow story; (b) the off-heap message
+- seq_trace token carry -- CHECKED (the fiber-integration spike):
+  in-scheduler native sends already carry + bump the sender's token
+  (the deliver path reads process flags), so fibers/specialists get
+  causal tracing free; the tokenless SYSTEM routes (timer-fire,
+  cross-scheduler timer ops) drop it by design. The remaining
+  REQUIREMENT (C6/A3): the R1 off-VM alias-channel reply path must
+  THREAD the caller's token or Node-caller replies lose trace
+  continuity.
+- Type-skeleton follow-ups (`spikes/type-skeleton`): (a) the
+  real-carrier re-run is RETIRED -- the E4 carrier stress threaded an
+  invariant `&mut`-shaped yield handle through the verbs and the full
+  tribunal stayed green under both lifetime encodings (the
+  owned-Delivery invariant is why; `03`); (b) the off-heap message
   backing is a RUNTIME invariant (the `message_queue_data` tier
-  contract), not provable by the green matrix -- keep its runtime test;
-  (c) the mandatory-`Foreign`-arm and untagged-ambiguity properties
-  live in the DERIVE, which the spike hand-wrote around -- B1's derive
-  tests own them. The spike's pass/fail cases seed B1/B3's ui-test
-  suite (trybuild note: pass-case bodies stay in uncalled fns).
+  contract -- the shipped `SpawnOpts` field, per the fiber-integration
+  check), not provable by the type matrix -- keep its runtime test;
+  (c) the untagged-ambiguity property lives in the DERIVE -- B1's
+  tests own it (the macro spike settled the Foreign question:
+  enforcement is `Delivery` + exhaustiveness, no derive rule). The
+  spike's pass/fail cases seed B1/B3's ui-test suite (trybuild note:
+  pass-case bodies stay in uncalled fns).

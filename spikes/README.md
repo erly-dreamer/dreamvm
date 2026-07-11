@@ -27,6 +27,16 @@ cargo test`) -- never let a target land in the repo or on tmpfs.
   resident hop). `.beam` artifacts are gitignored -- regenerate with
   the mise-pinned `erlc`; `results.txt` is the raw min-of-7 record.
   Seeds C3's committed bench.
+- `fiber-integration/` -- the composition proof: `fiber_trap_spike.rs`
+  is a dreamvm-sched integration test (apply `dev-dep.patch` to add
+  corosensei as a DEV-dependency, drop the test into
+  `crates/dreamvm-sched/tests/`) proving fiber-as-trap-future against
+  the REAL scheduler with zero new seams: suspend-frees-scheduler,
+  resume-via-trap-path, kill-runs-destructors, panic-isolation (incl.
+  the negative control), and #47 homing under the flip. Carries one
+  DELIBERATE `unsafe impl Send` (the D3 decision it exists to
+  surface) -- it does not pass the clippy gate and is not meant to.
+  D3's integration-test seed.
 - `type-skeleton/` -- the public-API skeleton + the trybuild tribunal
   (15 pass / 5 fail at close) that guards the borrow law, the
   typestate encoding (method-level bounds, the Pole GAT carrier), the

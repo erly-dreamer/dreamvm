@@ -176,10 +176,23 @@ no tier ships fire-and-forget spawn.
 - **D3 Fiber tier (experimental).** corosensei-as-trap-future, the
   `&mut Fiber` handle, pinning + the non-stealable flag (R5), generous
   default stacks + per-spec `stack_size` + debug red-zone probe, the
-  suspend verbs binding to A5/A6/C3. Ships at experimental stability;
-  the spike artifacts (`spikes/fiber-corosensei`) become its regression
-  seeds. NOT on the acceptance critical path (element 8 is
-  non-gating). [L]
+  suspend verbs binding to A5/A6/C3. COMPOSITION-PROVEN against the
+  real scheduler (spikes/fiber-integration: five proofs green incl.
+  under the arena flip, zero new seams) with four named work items:
+  (1) THE decision -- the `!Send` coroutine vs the `Send`-typed trap
+  slot (audited pinning-justified `unsafe impl Send` on a dedicated
+  fiber-future newtype per the ADR-0021 carve-out, vs a second
+  non-Send pinned slot on `Process`); (2) the fiber-future poll adds
+  its own catch_unwind (`resume_completed_traps` has none -- shipped
+  traps panic on tokio workers, fibers panic IN the poll); (3) timing
+  note: the body first runs at the first poll, one+ slots after
+  install (R3 charges pre-first-suspend compute there); (4) tests keep
+  a co-runner sibling alive. Fiber spawn passes the SHIPPED
+  `SpawnOpts.message_queue_data_off_heap` (the `03` tier contract
+  needs no new mechanism). Ships at experimental stability; the spike
+  artifacts (`spikes/fiber-corosensei`, `spikes/fiber-integration`)
+  are its regression seeds. NOT on the acceptance critical path
+  (element 8 is non-gating). [L]
 
 ## Phase E -- assembly, observability, acceptance
 
