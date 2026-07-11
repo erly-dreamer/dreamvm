@@ -97,9 +97,10 @@ second (3-node + kill + roll).
 
 A remake of the Erlang-the-Movie phone-call scene. The original works
 because it is mundane -- two people chatting while someone fixes the
-switch under them. Same here, except the call is video, the encoder is
-hardware-assisted Rust, and the bug is three lines of Elixir. Ninety
-seconds, recorded. The script:
+switch under them. Same here, except the call is video, the encoders
+are Rust, and the bug is in one of them. The point the scene makes is
+the honest one: you can't hot-fix native code, and you don't have to
+-- the layer above it is live. Ninety seconds, recorded. The script:
 
 ---
 
@@ -122,34 +123,37 @@ The audio doesn't so much as click.*
 **JOE:** Typical. Hang on, I'll ping Mike.
 
 *Cut to Mike. He attaches a shell to the running node. A crash report
-is already waiting for him: Joe's encoder process died -- and has been
-politely dying every few seconds since, each time the supervisor
-stands it back up. The reason line says why:*
+is waiting: Joe's encoder process died mid-frame -- and it keeps
+dying, every few seconds, each time the supervisor stands it back up.
+Same reason every time:*
 
 ```
-{encoder_init, {invalid_dimensions, 1080, 607}}
+{encoder_crash, vaapi_h264, keyframe_overflow}
 ```
 
-**MIKE** *(to himself)*: Six-oh-seven. That's an odd height. Hardware
-won't take odd.
+*Mike pulls up the dead process's last state. The parameters are
+fine. The input is fine. It dies in the same place on the same kind
+of frame, restart after restart. That's not bad input. That's a bug
+in the hardware encoder.*
 
-*He traces the fresh encoder process and watches the next message
-arrive -- there it is, the session server handing it width 1080,
-height 607, straight from the browser, unrounded. The bug isn't in
-the encoder at all. It's upstream, in Elixir, in the function that
-builds the parameters.*
+**MIKE** *(to himself)*: Can't fix that while they're talking.
+Don't have to.
 
-*Mike fixes the rounding, recompiles the one module, and loads it
-into the running node. No deploy. No restart. The supervisor was
-going to retry the encoder anyway; this time it gets even numbers.*
+*The encoder choice isn't Rust's decision -- it's session policy, in
+Elixir, and Elixir is live. Mike edits one line: screen-share
+streams stop preferring the VAAPI encoder and fall back to the
+software one. Recompile, load into the running node. No deploy.
+The supervisor was about to restart Joe's encoder anyway -- this
+time the session hands it the other codec.*
 
-*Joe's video tile blinks back on, screen-share and all.*
+*Joe's video blinks back on, screen-share and all.*
 
 **ROBERT:** There you are.
 
-**JOE:** What did you do?
+**JOE:** What happened?
 
-**MIKE** *(joining the call)*: Fixed it while you were talking.
+**MIKE** *(joining the call)*: Your encoder has a bug. You're on the
+spare. I'll fix the real one after lunch.
 
 **JOE:** Hello, Mike.
 
@@ -159,21 +163,24 @@ going to retry the encoder anyway; this time it gets even numbers.*
 
 *Closing card:*
 
-> The crash was in native code. The fix was a live reload.
-> The call never dropped.
+> The bug was in native code.
+> The mitigation was one line of Elixir, reloaded live.
+> The fix rolled out that afternoon. The call never dropped.
 
 Three things the scene shows without saying: a native encoder crash
 took down one process, not the node -- the audio ran through the whole
-incident; Mike debugged Rust from an Erlang shell, crash report to
-message trace, without knowing or caring where the language boundary
-was; and the bug lived on the Elixir side because that is where
-changeable logic belongs -- the side you can fix while the call is
-still up. (Had the bug been in the Rust half: rolling restart, state
-handoff, call still up -- slower than a reload, faster than an
-outage.)
+incident; Mike diagnosed a Rust bug from an Erlang shell, crash report
+to process state, without the language boundary getting in his way;
+and the system could be steered around a native fault in production
+because POLICY lives in the live layer -- which encoder to use was
+never the encoder's decision. The epilogue is part of the story: the
+fixed Rust crate rolls out that afternoon -- rolling restart, state
+handed off, and nobody on a call notices that either.
 
-Builds after E3 + D1; non-gating; the artifact is the recording plus
-the runnable repo.
+Builds after E3 + D1 (it wants two registered encoder processes --
+the hardware one and the software fallback -- which the demo needs
+anyway for machines without VAAPI); non-gating; the artifact is the
+recording plus the runnable repo.
 
 ## What is deliberately NOT in the test
 
