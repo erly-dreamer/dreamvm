@@ -65,6 +65,13 @@ documented atoms: no lies, visibly.
 
 ## Crash forensics
 
+**The proc_lib-shaped crash report.** A native process's abnormal exit
+routes through the SAME logger crash-report path OTP processes use --
+`initial_call` (`{dreamvm_native, Type, 0}`), ancestors, the reason --
+so recon, logger handlers, and every crash-report consumer see native
+crashes in the format they already parse. Small, and on-principle: an
+operator's tooling must not need a second format for the native tier.
+
 The BEAM-visible exit reason stays terse (`{rust_panic, Msg}`, bounded)
 -- it fans out to every linked process. The crash DUMP carries the fat
 context: the captured Rust backtrace, the `Inspect`-rendered (redacted)

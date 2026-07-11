@@ -23,6 +23,7 @@ impl<'a, S> Env<'a, S> {                     // common surface, every context
     fn exit(&mut self, ..);
     fn start_timer(&mut self, ..) -> Ref;    // + send_after / cancel_timer / read_timer
     fn monotonic_time(&self) -> Millis;      // + system_time -- time flows through Env
+    fn make_ref(&mut self) -> Ref;           // + unique_integer -- correlation IDs, VM-consistent
     fn charge(&mut self, n: u32); fn should_yield(&self) -> bool;
     fn apply<T: Decode>(&mut self, f: FunHandle, args: ..) -> Result<T, Exception>; // non-suspending re-entry
 }
@@ -216,7 +217,20 @@ randomness) through `Env`/substrate seams, never ambiently.** The
 verbs are trivial forwards today; they are what makes native code
 time-warp-correct now and sim-mockable later without an API break.
 (Utility crates doing their own internal timing are not the target --
-the rule governs time that reaches BEAM-visible behavior.)
+the rule governs time that reaches BEAM-visible behavior.) One
+documented hazard from OTP's time model: under multi-time-warp the
+system/monotonic OFFSET jumps -- native code must never cache
+`system_time - monotonic_time`; re-read through the verb (the offset
+is monitorable on the BEAM side, and the verb is always current).
+
+Two small identity verbs ride along: `make_ref()` and
+`unique_integer()` mint VM-consistent correlation IDs (every
+scatter-gather, dedup, and request-tagging pattern wants one; the
+substrate already mints both internally -- this only exposes them).
+And a precision note on exits: `Env::exit(pid, reason)` is
+`exit/2` -- an exit SIGNAL to a peer (trap_exit-able); exiting
+YOURSELF is the closure's `Err(ExitReason)` return, which is `exit/1`
+semantics. Two different verbs on BEAM; two different spellings here.
 
 ## What authors never see
 

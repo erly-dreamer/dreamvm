@@ -120,6 +120,14 @@ Third-party native crates test themselves without booting a cluster:
   (`vm.kill` runs the owner-down sweep), scripted responders
   (`stub_server::<R>` -- a real process, not a mock of the VM), and
   failing tests emit the same incident bundle production crashes get.
+- **Peer nodes (multi-node native tests).** The OTP 25+ `peer` model,
+  natively: `Peer::start()` boots a second dreamvm node whose lifetime
+  is BOUND to the test process (leak-proof -- the peer dies with its
+  owner), with I/O forwarded and `peer.call_typed::<R>()` speaking the
+  same `Request` types. This is how cross-node handoff, remote native
+  spawn, and the acceptance test's survival beats get honest tests
+  without external orchestration -- a multi-node story Rust test
+  harnesses simply do not have.
 - **Oracle replay:** `dreamvm_test::replay(vm, oracle.toml)` consumes
   the workspace's committed-TOML differential format (ADR 0008). A
   porting crate captures oracles from the ORIGINAL NIF on real BEAM

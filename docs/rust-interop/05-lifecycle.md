@@ -20,6 +20,19 @@ contract, native fleets span the cluster and move with deploys --
 Orleans-shaped operational reach from three small pieces, none of
 which is virtual-actor machinery.
 
+**The init handshake (proc_lib's contract, kept).** OTP's
+`proc_lib:start_link` BLOCKS the spawner until the child acks init
+success or reports a typed init failure -- it is what lets a
+supervisor distinguish "init failed" from "crashed immediately," and
+`:transient` restart semantics depend on it. Native specs keep the
+contract: a supervised spawn completes only when the process acks init
+(Home 1 gets this from the erly core's `init` protocol; fiber/async/
+thread specs carry an explicit init phase -- the closure's code before
+its first `recv`/loop entry, bounded by the spawner's init timeout,
+with failure surfacing as a typed init error to the supervisor, not a
+generic crash). This is a spec-level requirement on the D-phase
+increments, stated here so no tier ships fire-and-forget spawn.
+
 **The closure's return value IS the exit reason.**
 
 ```rust
@@ -227,6 +240,18 @@ in-place reload). The gate is honest: `build_info`/`verified_against`
 schema-checks the target before handing off, and a refused handoff
 FALLS BACK to the supervisor restart path (init-from-durable-state) --
 so opting in is strictly additive, never a new failure mode.
+
+**Scope boundary vs OTP's distributed applications.** The handoff
+contract is RUNTIME-DRIVEN peer handoff; it deliberately does NOT make
+a native process a distributed-application root. dist_ac's protocol
+(the application restarting on another node with
+`{takeover, Node}` / `{failover, Node}` start types) stays a BEAM-side
+concern: a native process participating in such an application is
+started by its (BEAM) application's supervision tree and recovers via
+init-from-durable-state; it does not receive StartType. If a real
+consumer ever needs a native dist-app root, surfacing StartType to
+native init is a small additive step -- named here so the gap is a
+decision, not an omission.
 
 **Perf honesty.** A handoff costs encode + transfer + respawn -- a
 large message send plus a spawn. That is seconds-irrelevant for its

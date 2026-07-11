@@ -38,7 +38,11 @@ objects, no runtime translation layer.
     gates.
 11. `10-increments.md` -- the ordered buildout: sized increments with
     dependencies and backlog mapping.
-12. `open-questions.md` -- what is deliberately unresolved, each with
+12. `11-coming-from-rust.md` / `12-coming-from-erlang.md` -- the
+    comparative onboarding docs: each audience's constructs mapped to
+    the other side, with the honest tensions broken out (state
+    machines, tail recursion, selective receive, hot reload).
+13. `open-questions.md` -- what is deliberately unresolved, each with
     its trigger.
 
 ## Relationship to the rest of the tree

@@ -65,8 +65,17 @@ sequences them.
   code now; they become standing gates before the public crate grows
   consumers. [S]
 - **B5 `dreamvm-test` facade.** Headless VM, `call`/`call_typed`/
-  `decode`, protocol assertions, virtual clock, oracle replay. EARLY,
+  `decode`, protocol assertions, virtual clock, oracle replay; the
+  `Peer` multi-node API (test-process-bound peer nodes, `07`) lands
+  with the first cross-node consumer (F1/C6-distribution tests). EARLY,
   so every subsequent increment dogfoods it. [M]
+- **B6 Term services.** `OwnedTerm: Ord` (universal EXACT order,
+  byte-anchored to `erts_cmp_compound`, differential-tested vs
+  `ordered_set` iteration + `lists:sort`) + `term_cmp_arith()`;
+  `phash2`; encode-options struct (deterministic / compressed /
+  minor_version / local); iovec-shaped encode output; the
+  improper-list reject rule + a derive test. (`02` "Term services".)
+  [S-M]
 
 ## Phase C -- messaging + service tier + imports
 
@@ -75,7 +84,12 @@ sequences them.
   default service home; the two-home rule ratified in docs; the
   first-party host fleet migrates opportunistically, not in bulk.
   Verified premise: cores exist + conformance passes; this is wiring +
-  tests, not design. [M]
+  tests, not design. PLUS the sweep's core extensions/verify-debts:
+  add `Continue(C)` + `handle_continue` to the genserver core (the
+  init-returns-fast contract, load-bearing for faithful ports); VERIFY
+  the supervisor core carries OTP-24 `significant`/`auto_shutdown`
+  (3 modes) + dynamic children (simple_one_for_one/DynamicSupervisor
+  shape) -- close any gap found (erly is ours). [M]
 - **C2 (CP) `Delivery` + `From` + `Request`/`ServiceClient` +
   `recv_refs`.** The messaging surface. The `Delivery`/`Request`/
   channel-alias half is usable from the async tier immediately; the
@@ -108,9 +122,24 @@ sequences them.
   NATIVE spawn -- `Node::spawn_on(peer, spec)` against the remote
   inventory, build_info-gated, `05-lifecycle.md`); seq_trace token
   carry+stamp on the Env send/call/eval/reply paths [S]
-  (`04-messaging.md`). [sizes inline]
+  (`04-messaging.md`); typed `#[app_env]` accessor (boot-validated
+  like imports -- config reads are boot-hot in every native init) [S];
+  `IntoDest` gains `{global, Name}` + via-tuples [XS]. [sizes inline]
+- **C7 Kernel events as Delivery.** The sweep's keystone: opt-in
+  `env.trap_signal(Sig)` / `env.monitor_nodes()` /
+  `env.pg_monitor(group)` feeding `Delivery::{Signal, NodeUp,
+  NodeDown, PgJoin, PgLeave}` -- OS signals, node topology, and pg
+  membership in the same receive loop as calls and casts
+  (`04-messaging.md` "The kernel is message-shaped"). Rides plumbing
+  the runtime owns (signal server, nodes monitor, pg monitor
+  protocol); each source opt-in; the multi_call scatter/gather helper
+  rides along. [M]
 
 ## Phase D -- tiers
+
+Every D-phase spec carries the init handshake (`05` "The init
+handshake"): a supervised spawn blocks on init ack/typed-failure --
+no tier ships fire-and-forget spawn.
 
 - **D1 (CP) Async tier.** `ProcessSpec::async_fn`, task-is-pid,
   `reply_via`, spawn/exit plumbing. The capability-parity workhorse.
@@ -138,8 +167,9 @@ sequences them.
 - **E3 Observability surfaces.** `process_info` native contract
   (`undefined` current_function), `dreamvm:native_info/0,1`,
   `#[derive(Inspect)]` + sentinels, `dreamvm:blocking_pool_info/0`,
-  crashdump enrichment (backtrace + state + build_info); VERIFY +
-  claim `erlang:trace/3` send/receive on native pids + the
+  crashdump enrichment (backtrace + state + build_info); the
+  proc_lib-shaped logger crash report for native abnormal exits;
+  VERIFY + claim `erlang:trace/3` send/receive on native pids + the
   `:sys.trace`-style Delivery log hook (`08`). [M]
 - **E4 `mix dream.build` sugar** -- after the wrapper pattern is proven
   twice. [S]

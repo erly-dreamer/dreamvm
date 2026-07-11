@@ -129,6 +129,62 @@ in `10-increments.md`:
   targets; `#[term(untagged)]` structural-overlap lint (the first
   ambiguous-union bug report triggers it).
 
+## Term services (the sweep's additive wins)
+
+Four narrow surfaces the OTP sweep promoted on design merit -- each is
+something the Rust ecosystem cannot express or gets subtly wrong:
+
+- **`OwnedTerm: Ord` -- the universal term order.** BEAM's
+  heterogeneous total order (numbers < atoms < refs < funs < ports <
+  pids < tuples < maps < nil < lists < binaries) is alien to Rust's
+  homogeneous `Ord` -- but `OwnedTerm` is one type, so DREAM can
+  implement it: `BTreeMap<OwnedTerm, V>`, `sort_by`, and range queries
+  that agree byte-for-byte with `ets:ordered_set` iteration. EXACT
+  (`=:=`-family) order only, source-anchored to `erts_cmp_compound`
+  and differentially tested against `ordered_set` + `lists:sort`
+  (this is the one comparator where silent divergence would poison
+  differential tests). The coercing arithmetic order (`==`) is an
+  explicit `term_cmp_arith()` -- never overloaded onto Rust operators.
+- **`phash2` from Rust.** OTP's portable hash is identical across
+  nodes, architectures, and versions; Rust's default hasher is
+  seed-randomized by design. Exposing `phash2` lets native code join
+  the SAME consistent-hash ring / sharding scheme as the BEAM half of
+  the cluster, byte-identically.
+- **Encode options (`term_to_binary`'s surface).** The codec's
+  external encoding gains an options struct: `deterministic` (canonical
+  map order -- required for hashing/signing encoded terms),
+  `compressed(0..9)`, `minor_version`, `local`. Canonical-by-default
+  stays; the options exist because real consumers (content addressing,
+  signatures) need the guarantees by name.
+- **iovec output (iodata without flattening).** OTP writes nested
+  iodata via `iolist_to_iovec` -- vectored IO, no flatten-copy. The
+  encode path offers the same: a term/iodata encode that yields
+  `&[IoSlice]`-shaped output so a native function producing a large
+  body feeds a vectored socket write instead of paying a flatten.
+
+Codec correctness rules the sweep sharpened:
+
+- **Improper lists** (`[a|b]`) cannot become `Vec<T>`: decode REJECTS
+  with a specific `ConvError` -- never a silent tail truncation.
+- **Opaque stdlib representations are not wire protocols.** `queue`,
+  `gb_trees`/`gb_sets`, `digraph` internals are private shapes; the
+  codec grows NO structural decoders for them (that would couple to
+  internals and violate the wire-protocol law). Their Rust
+  counterparts are `VecDeque`/`BTreeMap`/graph crates; encode a
+  conventional shape only where a BEAM caller expects one.
+- **Sub-binary retention** (the `referenced_byte_size` hazard): a
+  zero-copy `&[u8]` borrow -- like an Erlang sub-binary -- pins its
+  whole parent binary. The documented idiom: copy small slices out of
+  large parents you intend to release.
+- **Atomics/counters:** the one OTP surface with an EXACT Rust twin
+  (`AtomicI64` + SeqCst + `compare_exchange`). Native code uses the
+  Rust primitive directly; no codec surface needed.
+- **persistent_term cost model** (for the read facade's doc): `get` is
+  a lock-free zero-copy read (ArcSwap-feel); `put` copies the ENTIRE
+  key table and deleting/updating non-word terms triggers a global GC
+  that scans every process. Read-mostly by design -- never `put` in a
+  loop; writes stay on the BEAM side via eval.
+
 ## The test facade sees the same types
 
 `dreamvm-test`'s `Vm::headless()` decodes with the same `Decode`

@@ -4,6 +4,13 @@ Not a wish list: every entry names the evidence that would activate it.
 Items with no plausible trigger were rejected outright and live in the
 design docs' "non-goals" instead.
 
+Posture (owner directive, 2026-07-11): this runtime is built to the
+best-possible design, not consumer-gated -- "no consumer yet" is not by
+itself a reason to defer. Triggers below are therefore DESIGN-MERIT
+triggers (evidence the design would be better with it, or that the
+current answer is insufficient), not wait-for-a-user gates. Perf
+remains sacrosanct; costume abstractions remain banned.
+
 ## Receive / messaging
 
 - **Structural pattern matching in native receive.** `recv_refs` is
@@ -61,9 +68,38 @@ design docs' "non-goals" instead.
   `unknown` to real per-process native bytes; costs an opt-in allocator
   build. Trigger: an operator need the crash-dump manifest + type-level
   resource counts cannot serve.
-- **Native coverage of `:sys` beyond get_state** (`replace_state`,
-  `trace`, `handle_continue` analogs). Trigger: tooling that needs
-  them; `handle_sys` via the erly cores already answers the common set.
+- **Freeze / inspect / REPLACE live native state** (`:sys.suspend` +
+  `replace_state` over the suspend seam) -- the behaviours sweep's
+  top-ranked new superpower: Rust has NO way to pause a running
+  computation and swap its stack-local state from outside; DREAM's
+  suspend-point machinery can. The READ half already ships
+  (`Inspect`/get_state renders at a suspend point); suspend +
+  replace_state are the write half of the same machinery, and
+  `handle_sys` via the erly cores answers the common `:sys` set today.
+  Adjudicated a REAL direction on design merit; sequenced after the
+  fiber tier exists (it is the main beneficiary). Trigger: D3 landing.
+- **Distributed demand-driven backpressure (typed gen_stage-over-dist).**
+  Neither BEAM (gen_stage is untyped, library-level) nor Rust (bounded
+  channels are node-local) offers a TYPED demand-driven stream across
+  nodes; DREAM has the dist fabric + typed `Request`/`Delivery` +
+  bounded ingress -- all the parts. A genuinely differentiated v0.9
+  candidate; not v0.8 (the local story -- Rust bounded channels -- is
+  already strong, and the design should ship before it grows a
+  streams framework). Trigger: the v0.9 planning pass.
+- **Active-mode sockets as Delivery** (`{active, N}` credit-delivery of
+  framed socket data into the receive loop). The kernel sweep's
+  strongest comparative row: BETTER fit for the mailbox-process model
+  (one receive for data + control mail, framing + backpressure free),
+  honestly EQUAL-to-WORSE on raw throughput vs the async tier's tokio
+  idiom -- which is why it is not in the v0.8 core. Trigger: the first
+  fiber-tier network consumer whose shape wants it (protocol servers
+  reading framed messages), then design as `env.socket_active(sock, N)`
+  feeding `Delivery`.
+- **A thin `statem!` helper** (typed timer verbs with gen_statem's
+  exact cancellation semantics + an on-enter hook -- NOT an engine).
+  `12-coming-from-erlang.md` TENSION 2 carries the translation table;
+  the helper packages its three hazard-prone rows. Trigger: real
+  gen_statem ports hitting the timeout taxonomy in practice.
 - **Sub-binary / bit-level decode targets.** Niche; the binary/iodata
   set covers idiomatic traffic. Trigger: a real bitstring-protocol
   consumer.
@@ -117,3 +153,13 @@ design docs' "non-goals" instead.
 - observer_cli / recon smoke against a node full of native pids after
   E3 lands (the `undefined` current_function contract makes this
   boring; run it anyway).
+- The 3-class error model round trip: verify `Exception`/`EvalError`
+  PRESERVES the `error | exit | throw` class tag through eval, so
+  native code catching a BEAM raise can match what `try/catch` would
+  see. Emitting `throw` FROM Rust stays out (documented: native raises
+  error/exit only). (C3/C4 carry this.)
+- The improper-list decode path rejects (never truncates) -- derive
+  test (B2 carries this).
+- seq_trace token carry through the substrate send/reply path -- the
+  one-line code check behind the C6 seq_trace increment (if the
+  substrate already carries it, the increment is docs + tests).

@@ -128,6 +128,46 @@ we must NOT spend now is the good name: **the ref verb is `recv_refs`;
 `recv_matching`/`recv_pattern` stay reserved** for the structural form
 if evidence ever forces it.
 
+## The kernel is message-shaped: system events in the same receive
+
+The OTP-module sweep's unifying find: BEAM's kernel already converts
+three classes of async event into mailbox messages -- OS signals
+(`os:set_signal` routes SIGTERM/SIGHUP/USR1.. to a handler process),
+node topology (`net_kernel:monitor_nodes/2` delivers
+`{nodeup|nodedown, Node, Info}` with reasons), and pg group membership
+(`pg:monitor_scope` delivers an initial snapshot then join/leave
+deltas). DREAM's native processes are the first non-BEAM code that can
+consume that model natively, and `Delivery` is its natural home:
+
+```rust
+env.trap_signal(Sig::Term)?;            // opt-in, like trap_exit
+let topo = env.monitor_nodes()?;        // nodeup/nodedown as mail
+let ring = env.pg_monitor("workers")?;  // snapshot + live deltas
+
+match fib.recv::<Inbound>() {
+    Delivery::Signal(Sig::Term)        => drain_and_stop(),
+    Delivery::NodeDown(node, info)     => reroute(node, info.reason),
+    Delivery::PgLeave(group, pids)     => shrink_ring(pids),
+    Delivery::Call { msg, from }       => ..,
+    ..
+}
+```
+
+One receive loop for calls, casts, socket data, timers, OS signals,
+and cluster churn -- no self-pipes, no sidecar signal task, no
+membership poller. Each source is opt-in (the verbs above; nothing
+arrives unrequested), and each rides plumbing the runtime already owns
+(the signal server, the nodes monitor, pg's monitor protocol). For the
+Rust audience this is three of the ecosystem's worst papercuts --
+signal handling, cluster membership, group watching -- answered by one
+existing concept.
+
+(Active-mode sockets -- `{active, N}` credit-based delivery of
+`{packet, N}`-framed data as messages -- are the same shape and the
+natural fourth member; they are adjudicated in `open-questions.md`
+since the async tier's tokio idiom already covers raw throughput
+shapes.)
+
 ## Receive idioms (documented, not primitives)
 
 - **Stash:** keep a `Vec<Delivery<T>>` of not-now messages, drain it on
@@ -144,8 +184,11 @@ if evidence ever forces it.
 
 `env.send(dest, msg)` mirrors `!`: sending to a dead pid succeeds
 silently (BEAM semantics); `SendError` is reserved for structurally
-invalid targets. `IntoDest` covers `Pid`, registered names, and
-`(name, node)`. Off-process contexts send through `Node` (bounded
+invalid targets. `IntoDest` covers `Pid`, registered names,
+`(name, node)`, `{global, Name}`, and via-tuples (`{via, Mod, Name}`
+resolves through the via-module exactly as OTP's `gen` does) -- the
+full OTP destination grammar, so idiomatic Elixir addressing reaches
+native processes and vice versa. Off-process contexts send through `Node` (bounded
 ingress -- external producers get backpressure, they do not grow VM
 memory). Cross-process messages are copied into receiver-owned storage
 at the boundary (and, for fiber receivers, land off-heap by the tier's
