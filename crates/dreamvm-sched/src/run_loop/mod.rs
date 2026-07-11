@@ -4046,12 +4046,26 @@ impl Scheduler {
         // in flight, instead of blind-`thread::sleep`ing out `max_wait_ms` (the
         // persistent-TLS-acceptor liveness fix).
         let has_traps = self.has_pending_traps();
-        if (!self.io.port_table.is_empty() || multi_sched || has_sockets || has_traps)
+        // Off-VM external-ingress wakeup (v0.8 C3): when the bounded ingress lane
+        // is latched on, an off-VM producer pokes `external_ingress_notify` after
+        // pushing an eval/call/send op. Wake on it so the op drains within one
+        // loop trip instead of waiting out `max_wait_ms` -- the sub-backstop
+        // latency the `Node` handle needs.
+        let has_ext_ingress = self
+            .io
+            .external_ingress_active
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if (!self.io.port_table.is_empty()
+            || multi_sched
+            || has_sockets
+            || has_traps
+            || has_ext_ingress)
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
             let port_notify = Arc::clone(self.io.port_table.data_notify());
             let inbox_notify = Arc::clone(&self.io.sched_inbox_notify);
             let socket_notify = Arc::clone(&self.io.socket_delivery_notify);
+            let ingress_notify = Arc::clone(&self.io.external_ingress_notify);
             handle.block_on(async move {
                 let sleep = tokio::time::sleep(std::time::Duration::from_millis(max_wait_ms));
                 tokio::pin!(sleep);
@@ -4059,6 +4073,7 @@ impl Scheduler {
                     _ = port_notify.notified() => {}
                     _ = inbox_notify.notified() => {}
                     _ = socket_notify.notified() => {}
+                    _ = ingress_notify.notified() => {}
                     _ = &mut sleep => {}
                 }
             });

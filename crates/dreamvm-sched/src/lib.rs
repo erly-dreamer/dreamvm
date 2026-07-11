@@ -1847,6 +1847,7 @@ impl Scheduler {
             Arc::clone(&self.io.eval_pending),
             self.table.local_node().clone(),
             self.table.arc_pid_gen().next(),
+            Arc::clone(&self.io.external_ingress_notify),
         )
     }
 

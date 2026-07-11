@@ -19,11 +19,13 @@
 //!   over the OTP 24+ alias-form envelope, the reply routing back through the
 //!   channel alias (the `reply_gen_call` local-alias route).
 //! - [`Node::send`] -- fire-and-forget `!` (a gen_server sees it as
-//!   `handle_info`).
-//!
-//! `{global, _}` / `{via, _, _}` dests need an off-VM resolver (a follow-on) and
-//! return the destination-unresolved error; `spawn_gen_server` over the C1
-//! child-spawn seam also rides the follow-on.
+//!   `handle_info`). The async `call`/`send` resolve a `{global, Name}` /
+//!   `{via, Mod, Name}` dest to a pid via `Mod:whereis_name` eval; the blocking
+//!   `call_blocking` cannot await that eval, so those dests stay a typed
+//!   `UnresolvedDest` there.
+//! - [`Node::spawn_gen_server`] -- launch a native gen_server on the VM over the
+//!   C1 child-spawn seam and get its pid (blocking; the drive task rides the
+//!   VM's own runtime).
 
 use std::sync::mpsc::Sender as StdSender;
 use std::time::Duration;

@@ -130,6 +130,10 @@ name = "sched_contention"
 harness = false
 
 [[bench]]
+name = "eval_roundtrip"
+harness = false
+
+[[bench]]
 name = "cold_start"
 harness = false
 

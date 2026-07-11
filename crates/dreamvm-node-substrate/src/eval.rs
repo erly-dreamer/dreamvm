@@ -103,6 +103,7 @@ pub struct EvalHandle {
     pending: EvalPending,
     node: Atom,
     caller: Pid,
+    notify: Arc<tokio::sync::Notify>,
 }
 
 impl EvalHandle {
@@ -114,18 +115,30 @@ impl EvalHandle {
     /// inner `From` pid of a [`Self::request_call`] envelope. The alias carries
     /// the reply route, so this pid is only the send origin, never a reply
     /// target -- an honest "this came from outside the VM" identity.
+    ///
+    /// `notify` is the scheduler's idle-wake signal: the handle pokes it after
+    /// every push so an idle-parked scheduler drains the op within one loop trip
+    /// instead of waiting out the park backstop.
     pub fn new(
         ingress: tokio::sync::mpsc::Sender<HostOp>,
         pending: EvalPending,
         node: Atom,
         caller: Pid,
+        notify: Arc<tokio::sync::Notify>,
     ) -> Self {
         Self {
             ingress,
             pending,
             node,
             caller,
+            notify,
         }
+    }
+
+    /// Poke the scheduler's idle-wake signal after a push, so a parked scheduler
+    /// wakes and drains within one loop trip.
+    fn wake(&self) {
+        self.notify.notify_one();
     }
 
     /// The synthetic off-VM caller pid (the `From` this handle sends under).
@@ -159,7 +172,9 @@ impl EvalHandle {
         args: Vec<DreamTerm>,
     ) -> Result<(), EvalDispatchError> {
         let op = self.deposit(alias.clone(), reply, module, function, args);
-        self.ingress.send(op).await.map_err(|_| {
+        let result = self.ingress.send(op).await;
+        self.wake();
+        result.map_err(|_| {
             self.reclaim(&alias);
             EvalDispatchError::SchedulerGone
         })
@@ -177,7 +192,9 @@ impl EvalHandle {
         args: Vec<DreamTerm>,
     ) -> Result<(), EvalDispatchError> {
         let op = self.deposit(alias.clone(), reply, module, function, args);
-        self.ingress.try_send(op).map_err(|e| {
+        let result = self.ingress.try_send(op);
+        self.wake();
+        result.map_err(|e| {
             self.reclaim(&alias);
             match e {
                 tokio::sync::mpsc::error::TrySendError::Full(_) => EvalDispatchError::Full,
@@ -197,12 +214,14 @@ impl EvalHandle {
     pub async fn cancel(&self, alias: Ref) {
         self.reclaim(&alias);
         let _ = self.ingress.send(HostOp::CancelEval { alias }).await;
+        self.wake();
     }
 
     /// The non-blocking sibling of [`Self::cancel`].
     pub fn try_cancel(&self, alias: Ref) {
         self.reclaim(&alias);
         let _ = self.ingress.try_send(HostOp::CancelEval { alias });
+        self.wake();
     }
 
     /// Deposit `reply` under `alias`, then queue an off-VM `gen_call`: register
@@ -219,7 +238,9 @@ impl EvalHandle {
         envelope: DreamTerm,
     ) -> Result<(), EvalDispatchError> {
         let op = self.deposit_call(alias.clone(), reply, dest, envelope);
-        self.ingress.send(op).await.map_err(|_| {
+        let result = self.ingress.send(op).await;
+        self.wake();
+        result.map_err(|_| {
             self.reclaim(&alias);
             EvalDispatchError::SchedulerGone
         })
@@ -234,7 +255,9 @@ impl EvalHandle {
         envelope: DreamTerm,
     ) -> Result<(), EvalDispatchError> {
         let op = self.deposit_call(alias.clone(), reply, dest, envelope);
-        self.ingress.try_send(op).map_err(|e| {
+        let result = self.ingress.try_send(op);
+        self.wake();
+        result.map_err(|e| {
             self.reclaim(&alias);
             match e {
                 tokio::sync::mpsc::error::TrySendError::Full(_) => EvalDispatchError::Full,
@@ -248,30 +271,30 @@ impl EvalHandle {
     /// Send `msg` to `dest` from the synthetic off-VM caller (no reply). AWAITS
     /// ingress capacity (backpressure).
     pub async fn send(&self, dest: SendDest, msg: DreamTerm) -> Result<(), EvalDispatchError> {
-        self.ingress
+        let result = self
+            .ingress
             .send(HostOp::Send {
                 from: self.caller.clone(),
                 dest,
                 msg,
             })
-            .await
-            .map_err(|_| EvalDispatchError::SchedulerGone)
+            .await;
+        self.wake();
+        result.map_err(|_| EvalDispatchError::SchedulerGone)
     }
 
     /// The non-blocking sibling of [`Self::send`].
     pub fn try_send(&self, dest: SendDest, msg: DreamTerm) -> Result<(), EvalDispatchError> {
-        self.ingress
-            .try_send(HostOp::Send {
-                from: self.caller.clone(),
-                dest,
-                msg,
-            })
-            .map_err(|e| match e {
-                tokio::sync::mpsc::error::TrySendError::Full(_) => EvalDispatchError::Full,
-                tokio::sync::mpsc::error::TrySendError::Closed(_) => {
-                    EvalDispatchError::SchedulerGone
-                }
-            })
+        let result = self.ingress.try_send(HostOp::Send {
+            from: self.caller.clone(),
+            dest,
+            msg,
+        });
+        self.wake();
+        result.map_err(|e| match e {
+            tokio::sync::mpsc::error::TrySendError::Full(_) => EvalDispatchError::Full,
+            tokio::sync::mpsc::error::TrySendError::Closed(_) => EvalDispatchError::SchedulerGone,
+        })
     }
 
     /// Deposit the reply sender under `alias` and build the [`HostOp::Call`].

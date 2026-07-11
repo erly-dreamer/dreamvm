@@ -369,6 +369,14 @@ pub struct SchedulerIo {
     /// on the runner's exit (normal completion) or on cancel. Empty for every
     /// scheduler with no in-flight eval.
     pub eval_runners: HashMap<ErlRef, ErlPid>,
+
+    /// The idle-wake signal an off-VM producer pokes after pushing onto the
+    /// bounded external-ingress lane (v0.8 C3), so an idle-parked scheduler
+    /// (`do_park_for_io`) wakes and drains the op within one loop trip instead of
+    /// waiting out the `<=10ms` backstop. Mirrors [`Self::socket_delivery_notify`]
+    /// for the ingress lane; the [`EvalHandle`](dreamvm_node_substrate::EvalHandle)
+    /// fires it. Inert until the external-ingress lane is latched on.
+    pub external_ingress_notify: Arc<tokio::sync::Notify>,
 }
 
 /// A one-shot route recorded when a transient applier is spawned: on the
@@ -480,6 +488,7 @@ impl SchedulerIo {
             native_apply_token: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             eval_pending: Arc::new(std::sync::Mutex::new(HashMap::new())),
             eval_runners: HashMap::new(),
+            external_ingress_notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
 

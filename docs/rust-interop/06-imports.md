@@ -12,9 +12,15 @@ case read like a function call; validation and failure are BEAM-honest.
   is a typed error, never your crash; the helper is preemptible like
   any process. **This is the default.** (The off-VM half --
   `Node::eval` / `eval_blocking` over `HostOp::Eval`'s alias-reply
-  runner -- LANDED v0.8 C3; the cost re-pin below is still the
-  spike-measured figure, its landed-path instructions:u confirmation is
-  owed with the eval bench -- see `10-increments.md` C3.)
+  runner -- LANDED v0.8 C3, WITH the criterion eval bench
+  [`crates/dreamvm/benches/eval_roundtrip.rs`]: the full off-VM
+  round-trip -- ingress push + idle-wake `Notify` + alias register +
+  transient runner + `arith:add/2` + alias reply + decode -- measures
+  **~3 us wall** on the landed path. The 0.8-0.9x cost figure below is an
+  instructions:u ratio vs the resident gen_call hop (counters-not-wall);
+  re-pinning THAT number is a `perf stat` A/B of this workload vs
+  `gen_server_ping_pong`, a perf-harness follow-on -- not a criterion
+  wall number.)
 - **`call`** -- gen_call to an EXISTING process (`04-messaging.md`).
   From the suspendable contexts (fiber, in-scheduler) it parks via
   native selective receive; from off-VM contexts (async, thread,
