@@ -125,10 +125,17 @@ through; the dreamvm-native SDK crate: layer-10 prelude,
 one-dependency smoke gate, the author_surface compile guard). NEW
 increment from C3b's find: **C2b the typed callback boundary**
 (erly_etf callbacks vs TermRef codec -- the two-term-worlds close;
-in 10-increments). ZERO lanes out. NEXT: C3 eval-protocol pinning
-FABLE-in-loop (R4 helper, Node verbs, the persistent-headless seam
-+ facade assertions, channel-alias timeout-unregister); then
-C2b/C4/C5/C7 lanes over C3's substrate; then D1/D2.
+in 10-increments). **C3 PROTOCOL FABLE-PINNED + DISPATCHED** (c3-protocol-sheet.md in
+the session scratchpad): HostOp::Eval carrying the A3
+CompletionSender; one reply route for success AND crash
+(monitor-DOWN folds in); caller-owned timeouts via CancelEval +
+runner kill (erpc precedent); the ALIAS-form gen_call wire for
+off-VM (complementing C2's plain-Mref in-scheduler shape); Node in
+host-runtime; the persistent-headless boot as the internal seam E7
+wraps; B5's facade assertion cluster + C3b's scaffolding collapse
+land on it. ONE lane out (lane-c3, slot-2). NEXT after C3:
+C2b/C4/C5/C7 lanes over its substrate; then D1/D2; D3 fiber core =
+fable.
 
 **Model routing (session orchestrator = fable).** Ceiling-or-horizon
 items stay in the orchestrator loop or go to fable subagents:
