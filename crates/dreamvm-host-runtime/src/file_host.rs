@@ -504,13 +504,20 @@ impl DriveRustProcess for FileDeviceDriver {
         &self.supervisor_pid
     }
 
-    fn drive(&mut self, table: &mut ProcessTable) {
+    fn type_name(&self) -> &'static str {
+        // Diagnostic type key for the R3 drive ledger (`DriveRustProcess::type_name`).
+        std::any::type_name::<Self>()
+    }
+
+    fn drive(&mut self, table: &mut ProcessTable) -> u32 {
         self.apply_lifecycle(table);
 
         // Drain each live device pid's mailbox and ship every message to the
         // tokio drive task, where `handle_device_event` serves it. Forget a pid
         // the table no longer owns (the host `terminate_local`'d it on close /
-        // owner-DOWN and the scheduler reclaimed the slot).
+        // owner-DOWN and the scheduler reclaimed the slot). Count each forwarded
+        // message as the driver's reduction work for the R3 ledger.
+        let mut messages: u32 = 0;
         let mut still_live = Vec::with_capacity(self.devices.len());
         for pid in std::mem::take(&mut self.devices) {
             let Some(proc) = table.get_mut(&pid) else {
@@ -525,10 +532,12 @@ impl DriveRustProcess for FileDeviceDriver {
                     self.closed = true;
                     break;
                 }
+                messages = messages.saturating_add(1);
             }
             still_live.push(pid);
         }
         self.devices = still_live;
+        messages
     }
 
     fn is_closed(&self) -> bool {

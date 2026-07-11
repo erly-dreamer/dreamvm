@@ -96,20 +96,37 @@ pub trait DriveRustProcess: Send {
     /// The canonical PID of the supervised process.
     fn pid(&self) -> &ErlPid;
 
-    /// Flush all pending mailbox messages through the process's
-    /// `handle_message` (see [`RustProcessHost::drive`]).
+    /// A stable key naming the concrete `RustProcess` type this host drives.
     ///
-    /// Any reply terms a host returns inline are discarded: supervised erly
-    /// hosts reply via the `HostOp::Reply` channel the scheduler drains
-    /// separately, never via an inline `handle_message` return. Returning
-    /// `&mut self` keeps the trait object-safe while letting the impl mutate
-    /// its own state.
+    /// The scheduler's R3 drive instrumentation attributes timing and
+    /// reductions PER TYPE, and the observability tier's future watchdog names
+    /// a native TYPE (not just a pid) on a long schedule
+    /// (`docs/rust-interop/08-observability.md`, `native_info`'s `type` key).
+    /// Erasing to `Box<dyn DriveRustProcess>` throws away the concrete `T`, so
+    /// this method is how the drive path recovers it: the impl returns
+    /// [`std::any::type_name::<T>()`], a `&'static str` that is stable for the
+    /// process's lifetime and costs nothing to produce (a compile-time
+    /// constant). It is a diagnostic key, not a human-facing atom -- the E3
+    /// surfaces refine the presentation.
+    fn type_name(&self) -> &'static str;
+
+    /// Flush all pending mailbox messages through the process's
+    /// `handle_message` (see [`RustProcessHost::drive`]), returning the number
+    /// of messages dispatched this pass.
+    ///
+    /// The count is the native process's *reduction work* for this drive pass:
+    /// one mailbox-message dispatch is the native analog of the interpreter's
+    /// per-reduction unit, so the scheduler charges it against the R3 drive
+    /// ledger (feeding the later in-slot yield decision). Any reply terms a
+    /// host returns inline are discarded: supervised erly hosts reply via the
+    /// `HostOp::Reply` channel the scheduler drains separately, never via an
+    /// inline `handle_message` return.
     ///
     /// A panic in the host body is contained at the drive site (an abnormal
     /// `rust_panic` exit; see [`RustProcessHost::drive`]) and never unwinds
     /// into the scheduler thread. The panicked host exits, so the following
     /// [`Self::is_closed`] returns `true` and the scheduler reaps it.
-    fn drive(&mut self, table: &mut ProcessTable);
+    fn drive(&mut self, table: &mut ProcessTable) -> u32;
 
     /// Returns `true` if the wrapped resource has been closed (the process
     /// exited). The scheduler reaps closed hosts from its drive registry.
@@ -121,9 +138,16 @@ impl<T: RustProcess> DriveRustProcess for RustProcessHost<T> {
         RustProcessHost::pid(self)
     }
 
-    fn drive(&mut self, table: &mut ProcessTable) {
-        // Discard inline replies: supervised hosts reply over HostOp::Reply.
-        let _ = RustProcessHost::drive(self, table);
+    fn type_name(&self) -> &'static str {
+        // `T` is `'static`, so `type_name` is a compile-time constant string.
+        std::any::type_name::<T>()
+    }
+
+    fn drive(&mut self, table: &mut ProcessTable) -> u32 {
+        // Discard inline replies (supervised hosts reply over HostOp::Reply);
+        // keep the message count -- the reduction work the scheduler ledgers.
+        let (_replies, messages) = RustProcessHost::drive_counted(self, table);
+        messages
     }
 
     fn is_closed(&self) -> bool {
@@ -172,7 +196,21 @@ impl<T: RustProcess> RustProcessHost<T> {
     /// a programming error (driving a process after `exit()` was called), not a
     /// process-body fault, so it stays fail-loud.
     pub fn drive(&mut self, table: &mut ProcessTable) -> Vec<Term> {
+        self.drive_counted(table).0
+    }
+
+    /// Like [`Self::drive`], but also reports the number of mailbox messages
+    /// dispatched through `handle_message` this pass.
+    ///
+    /// The count is the native process's reduction work for the R3 drive
+    /// ledger: the scheduler charges one reduction per dispatched message (the
+    /// native analog of an interpreter reduction). A message is counted the
+    /// moment it is pulled from the mailbox, so a message whose `handle_message`
+    /// panics still counts -- it did a message's worth of work before the body
+    /// faulted and the process was torn down.
+    pub fn drive_counted(&mut self, table: &mut ProcessTable) -> (Vec<Term>, u32) {
         let mut replies = Vec::new();
+        let mut messages: u32 = 0;
 
         loop {
             // Drain one message from the process's mailbox.
@@ -186,6 +224,9 @@ impl<T: RustProcess> RustProcessHost<T> {
                     RecvResult::Suspend => break,
                 }
             };
+            // Charge the reduction the instant the message is pulled: a body
+            // that panics below still did this message's work.
+            messages = messages.saturating_add(1);
 
             // Dispatch to the RustProcess impl via the Mutex borrow.
             // `with_value_mut` was added to Resource<T> at B2 to support
@@ -226,7 +267,7 @@ impl<T: RustProcess> RustProcessHost<T> {
             }
         }
 
-        replies
+        (replies, messages)
     }
 
     /// Convert a caught `handle_message` panic into an abnormal process exit.
