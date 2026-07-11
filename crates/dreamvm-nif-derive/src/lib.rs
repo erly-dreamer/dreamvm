@@ -657,6 +657,66 @@ fn decode_untagged_body(
 }
 
 // ===========================================================================
+// #[derive(Request)] + #[reply(Type)] (v0.8 C2) -- the typed-request marker.
+// ===========================================================================
+
+/// Derive `dreamvm_messaging::Request`: mark a type as a typed synchronous
+/// request whose reply is the `#[reply(Type)]` type.
+///
+/// ```ignore
+/// #[derive(Encode)]
+/// #[reply(Pong)]
+/// struct Ping { seq: u32 }
+/// // expands to: impl Request for Ping { type Reply = Pong; }
+/// ```
+///
+/// `Request` itself requires `Self: Encode` and `Reply: Encode + Decode`
+/// (`04-messaging.md`); those bounds are the author's own derives -- this macro
+/// only writes the associated-type binding. The `Request` trait lives in
+/// `dreamvm-messaging`; the generated impl names it by path, so a protocol
+/// crate needs `dreamvm-messaging` in scope (it re-exports this derive).
+#[proc_macro_derive(Request, attributes(reply))]
+pub fn derive_request(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    expand_request(input)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+fn expand_request(input: DeriveInput) -> syn::Result<TokenStream2> {
+    let ident = &input.ident;
+
+    // Exactly one `#[reply(Type)]` names the associated reply type.
+    let mut reply_ty: Option<Type> = None;
+    for attr in &input.attrs {
+        if !attr.path().is_ident("reply") {
+            continue;
+        }
+        if reply_ty.is_some() {
+            return Err(syn::Error::new_spanned(
+                attr,
+                "duplicate `#[reply(...)]`: a request has exactly one reply type",
+            ));
+        }
+        reply_ty = Some(attr.parse_args::<Type>()?);
+    }
+    let reply_ty = reply_ty.ok_or_else(|| {
+        syn::Error::new_spanned(
+            ident,
+            "`#[derive(Request)]` requires `#[reply(ReplyType)]` naming the reply \
+             type, e.g. `#[reply(Pong)]`",
+        )
+    })?;
+
+    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
+    Ok(quote! {
+        impl #impl_generics ::dreamvm_messaging::Request for #ident #ty_generics #where_clause {
+            type Reply = #reply_ty;
+        }
+    })
+}
+
+// ===========================================================================
 // #[resource] / #[resource(name = "...")] (NIF-3) -- unchanged from B1 core.
 // ===========================================================================
 
