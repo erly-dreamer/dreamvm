@@ -107,6 +107,66 @@ impl std::ops::Deref for OffHeapTerm {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The universal EXACT term order (v0.8 B6 term services)
+// ---------------------------------------------------------------------------
+//
+// `OffHeapTerm` is the shipped owning, heap-independent term shape (the design's
+// `OwnedTerm` -- the B1 rename sweeps the name). Being ONE concrete type, it can
+// carry BEAM's heterogeneous total order as a real `Ord` impl, which the
+// VM-internal `Term(u64)` word cannot expose across the interop boundary. That
+// is what lets native code hold a `BTreeMap<OwnedTerm, V>` / `sort_by` / do range
+// queries whose iteration agrees byte-for-byte with `ets:ordered_set`.
+//
+// This is EXACT (`=:=`-family) order only. It delegates to the already
+// source-anchored `Term: Ord` (`erts/emulator/beam/utils.c` `erts_cmp_compound`,
+// `exact == 1`), so the same rank ladder and tie-breaks apply:
+//   numbers < atoms < refs < funs < ports < pids < tuples < maps < nil
+//           < lists < binaries
+// and the two well-known traps `Term: Ord` already handles are inherited intact:
+//   - the exact int-before-float tie-break on a numeric tie (`1` < `1.0`), which
+//     is what makes the order TOTAL (differs from the coercing operators -- use
+//     `cmp_arith` for `==`-family semantics);
+//   - map ordering by SIZE first, then keys, then values, where flatmap keys are
+//     compared in ATOM-INDEX order, not name order (`utils.c:1999`), and small
+//     (flatmap) vs large (hashmap) maps share this size-first rule.
+// The coercing arithmetic order (`==`) is the explicit [`OffHeapTerm::cmp_arith`]
+// below -- never overloaded onto these operators.
+
+impl PartialOrd for OffHeapTerm {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for OffHeapTerm {
+    /// The BEAM total term order (EXACT, `=:=`-family). Delegates to
+    /// [`Term::cmp`], which is source-anchored to `erts_cmp_compound`
+    /// (`exact == 1`); see the module note above for the rank ladder and the
+    /// int-before-float / flatmap-key-index traps it inherits.
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.cmp(&other.0)
+    }
+}
+
+impl OffHeapTerm {
+    /// The coercing ARITHMETIC comparison (`==`-family: the `<` / `=<` / `>=`
+    /// / `>` operators), where a numerically-equal integer and float compare
+    /// `Equal` (`1` and `1.0`). This is DELIBERATELY a named method, never the
+    /// `Ord`/`PartialOrd` operators: those carry the EXACT total order (see
+    /// [`Ord`] above), and silently overloading them onto the coercing order
+    /// would make `BTreeMap<OffHeapTerm, _>` disagree with `ets:ordered_set`.
+    ///
+    /// Delegates to [`Term::cmp_arith`] (`erts/emulator/beam/erl_arith.c`
+    /// `erl_lt`/`erl_ge`, `exact == 0`).
+    #[inline]
+    pub fn cmp_arith(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.cmp_arith(&other.0)
+    }
+}
+
 /// `OffHeapTerm == Term` so storage backends can compare a stored value against
 /// a raw term (e.g. ETS `delete_object` retain-by-equality) without unwrapping.
 impl PartialEq<Term> for OffHeapTerm {
@@ -149,5 +209,52 @@ mod tests {
         let off = OffHeapTerm::detach(&t);
         // Deref coercion: call a `Term` method straight on `&OffHeapTerm`.
         assert_eq!(*off, t);
+    }
+
+    use std::cmp::Ordering;
+
+    fn off(t: Term) -> OffHeapTerm {
+        OffHeapTerm::detach(&t)
+    }
+
+    /// The EXACT order (the `Ord` operators) puts a numerically-equal integer
+    /// BEFORE a float -- the int-before-float tie-break that keeps the order
+    /// total. This is the trap `lists:sort/1` (arithmetic) cannot express, so
+    /// the differential oracle in `tests/ord_oracle.rs` deliberately avoids
+    /// cross-type numeric ties and this pins the divergence directly.
+    #[test]
+    fn exact_order_puts_int_before_equal_float() {
+        assert_eq!(
+            off(Term::int(1)).cmp(&off(Term::float(1.0))),
+            Ordering::Less
+        );
+        assert_eq!(
+            off(Term::float(1.0)).cmp(&off(Term::int(1))),
+            Ordering::Greater
+        );
+        // ... while unequal cross-type numbers order by value, same as arith.
+        assert_eq!(
+            off(Term::int(1)).cmp(&off(Term::float(1.5))),
+            Ordering::Less
+        );
+    }
+
+    /// The coercing ARITHMETIC order (`cmp_arith`) treats the same
+    /// numerically-equal integer and float as `Equal` -- the `==`-family
+    /// semantics, never overloaded onto the `Ord` operators above.
+    #[test]
+    fn cmp_arith_treats_equal_int_and_float_as_equal() {
+        assert_eq!(
+            off(Term::int(1)).cmp_arith(&off(Term::float(1.0))),
+            Ordering::Equal
+        );
+        assert_eq!(
+            off(Term::float(1.0)).cmp_arith(&off(Term::int(1))),
+            Ordering::Equal
+        );
+        assert_eq!(
+            off(Term::int(2)).cmp_arith(&off(Term::float(1.0))),
+            Ordering::Greater
+        );
     }
 }
