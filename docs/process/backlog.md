@@ -198,19 +198,20 @@ PARITY/BEHAVIORAL -- remaining before cut:
   screams.)
 - SLH-DSA stays external-dep-blocked (pure-Rust `slh-dsa` crate
   pre-release; documented, not ship-blocking).
-- The **erly-consumption cluster** SPLIT (see the section note
-  below): hot-upgrade/`release_handler` is the ONE v0.7-keep
-  candidate (core drop-in behavior). ERLY IS OURS (steward
-  clarification 2026-07-11): Chain-A readiness is a WORK ITEM we
-  dispatch erly lanes for, not a wait-gate -- and NEITHER repo has
-  shipped to crate users, so no backcompat constraints exist in
-  erly either (right design wins). Assessment-first: size what
-  erly's release_handler/Chain-A actually needs, then dispatch the
-  erly work (isolated worktrees off erly main, green before merge).
-  The trace/profiling clients (fprof/eprof/msacc/cprof/cover ->
-  `dreamvm-bif-runtime-tools`) move to v0.8; dist-pool/net_kernel/
-  code-host/crashdump-swap move to v0.8/v0.9 per the erly-frontier
-  map.
+- The **erly-consumption cluster** -- ASSESSED 2026-07-11 (the
+  Chain-A scout): **hot-upgrade parity already LANDED in v0.6**
+  (R1-R7 green with non-ignored probes; R3 = the end-to-end
+  `install_release` differential; `erly-release`/`-relup`/`-appup`
+  complete on erly main and consumed). The "long pole" premise was
+  a stale doc. Remainder = the re-groomed [Hot-upgrade] cleanup
+  checklist below (S + S + trivial) + the epmd creation seam (S
+  erly method + S dream call; exact recipe in the scout report,
+  identity.rs:66 / listener.rs:280-424 / epmd_dispatch.rs:235) +
+  the now-EXECUTABLE 3-node rolling-upgrade smoke (research thread
+  #7, validation). The trace/profiling clients move to v0.8;
+  dist-pool/net_kernel/code-host/crashdump-swap move to v0.8/v0.9.
+  (Standing: erly is OURS, no backcompat in either repo; erly work
+  = isolated worktrees off erly main, green before merge.)
 - Cut validation mechanics (standing): full workspace + doctests +
   acceptance battery + differential sweeps + fixture provenance +
   a final `bif-gap-sweep`.
@@ -558,7 +559,22 @@ dreamvm builds. After an erly merge, update + rebuild dreamvm against it. Push e
 FIRST when authorized.
 
 - **[Stdlib-coverage]** `net_kernel:dflag_unicode_io/1` -- ERLY-OWNED (route to `erly-net-kernel-tokio`) if a distribution consumer surfaces it.
-- **[Hot-upgrade]** Release-handler dependencies + cluster semantics (gated on erly-owned `release_handler` / Chain A): add `file:rename/2`+`file:make_link/2` to the release-handler smoke list; document `code:atomic_load/1` cluster meaning (single-node atomic; cross-node needs `sync_nodes` or the DREAM 2PC path) and the DREAM-2PC-vs-`release_handler` division of labour (`docs/design/atomic_load-cluster-semantics.md`); `restart_emulator` in relup = clean shutdown in DREAM (fail loud on `restart_new_emulator` with `{error, no_erts_upgrade_path}`; no in-process restart loop -- rely on systemd/Docker).
+- **[Hot-upgrade]** RE-GROOMED 2026-07-11 (Chain-A scout): hot-upgrade
+  parity LANDED in v0.6 -- R1-R7 all green with committed NON-ignored
+  probes (R3 = a real end-to-end `install_release` differential vs
+  OTP), `erly-release`/`-relup`/`-appup` complete on erly main and
+  consumed. The old "gated on erly Chain A" framing was STALE. The
+  post-landing cleanup checklist (all small, DREAM-side): (1) the ONE
+  code gap -- `restart_new_emulator` must fail loud with
+  `{error, no_erts_upgrade_path}` and `restart_emulator` = clean halt
+  (delegate to systemd/Docker; the decision is documented, the string
+  exists in no code; size S, dreamvm-interp + daemon_cmd); (2) add
+  `file:rename/2`+`file:make_link/2` to a release-handler smoke check
+  (BIFs exist, R4 exercises the rename path; pure coverage, S);
+  (3) the `code:atomic_load/1` cluster-semantics doc is ALREADY
+  WRITTEN at `docs/design/cluster-atomic-load.md` (this entry's old
+  filename pointer was wrong). The 3-node rolling-upgrade SMOKE is
+  now executable (research thread #7, validation not build).
 - **[Erly-consume]** Net-new erly crates to consume (each names its wire-up location): `erly-dist-pool-tokio` (async multi-peer pool+reconnect+fan-out -> `dreamvm-node`, solves auto-reconnect + `DistInboxRouter`); `erly-trace-events`+`erly-tracer-client` -> new `dreamvm-trace`; `erly-fprof/eprof/msacc/cprof/cover` async clients -> new `dreamvm-bif-runtime-tools`; `erly-crashdump` (already wired as `dreamvm-logging::emit_text` round-trip oracle -- forward step is the `emit_text` -> `erly-crashdump-encode` swap, see below); `erly-process-info-tokio`+`erly-system-info-tokio`+`erly-persistent-term-tokio`+`erly-global-tokio` -> `dreamvm-host-runtime`; `erly-anchor-tokio` (peer cleanup-on-disconnect, tracing teardown); `erly-net-kernel-tokio` -> `dreamvm-node`; `erly-code-host-core` -> `dreamvm-host-runtime`/new `dreamvm-bif-code-host`.
 - **[Erly-consume]** Erly-side roadmap to track: `erly-io-lib` broken intra-doc links fail erly's `doc` preflight (`write.rs:36`, pre-existing) -- fix next erly session; `erly-etf` is erly's leading 1.0 candidate (`dreamvm-etf`+`-distribution`+`-bif-erlang`+`-loader` depend -- clean the thin wrappers before Hyrum's Law); `erly-sys` is the last unfinished ADR-0008 oracle (`sys:get_state`/`replace_state`/`get_status` depend); pick up `erly-code-blocking`/`erly-port-info-blocking` triplets when erly ships them rather than reinventing the codec.
 - **[Erly-consume]** NOT-to-consume guard (preempt future questions): `erly-*-blocking` variants (DREAM is tokio); `erly-genserver-*`/`erly-supervisor-host-*` (would bypass interp + break BEAM-compat); `erly-erl-ast`/`-rewrite`/`-core-erlang`/`-spec*`/`-types*` (static-analysis; only if Tier 2 JIT triggers); `erly-cluster*` full surface (control-plane, DREAM is a participant); `erly-mnesia`/`-dets`/`-disk-log`/`-ets-snapshot` (offline file readers).

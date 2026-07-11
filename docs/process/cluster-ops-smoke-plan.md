@@ -4,9 +4,12 @@ Research thread #7 from `backlog.md`: "Drive `release_handler` rolling upgrade
 across 3 nodes; net partition + heal; node drain; dynamic add/remove."
 
 Trigger stated in backlog: "after `release_handler` scaffolding lands."  That
-trigger has NOT fired -- `release_handler` is still ERLY-OWNED and its Chain A
-prerequisite (full `file_server_2` + AC proper boot) has not landed.  This doc
-plans the work so that execution can begin the moment the trigger is met.
+trigger HAS FIRED (verified 2026-07-11): the R-series landed R1-R7 with green
+non-ignored probes (R3 = the end-to-end `install_release` differential), AC
+proper boot / `get_supervised_procs` is in, and `erly-release` shipped on erly
+main.  The `file_server_2`-as-full-gen_server leg (KA-4) remains deferred but
+does NOT block: `release_handler` reaches the filesystem via the KA-3 native
+front door and R3/R4 pass without it.  This smoke plan is now EXECUTABLE.
 
 ---
 
