@@ -81,12 +81,18 @@ visible-copy rule + syntactic #[bif] decode dispatch; typestate Env
 (S: Pole 4th param, BifEnv/new_bif, sealed GAT carrier, the
 E0277-diagnostic encoding trybuild-pinned by promoted tribunal F1+F5;
 F2/F3 ride C2's arg-slot surface). Sweeps 9794 + 9796 all-green.
-IN FLIGHT: the B1 derive-rework lane (opus, slot-1 -- DecodeRef
-derive, Option-tolerance, untagged, error matrix; completes B1).
-NEXT: B2 (opus lane; + the improper-list hand-off) once the derive
-lands; then Phase C -- C2 surface design is FABLE-in-loop per
-`orchestration.md` "v0.8 model assignment" (the full-arc fable/opus
-table lives there + in the READ-FIRST memory).
+**B1 COMPLETE** (derive lane landed + integrated: DecodeRef derive,
+frozen tuple/tag grammar, Option key-omission tolerance, untagged
+unions, the 4-case codec error matrix; its riders recorded -- B2's
+Option::Encode guard, C4's 5 import-matrix cases; sweep 9803/9803,
+pushed). IN FLIGHT: **B2 codec coverage** (opus lane, slot-2 --
+containers/bignums/IoData/encode-legibility + the improper-list
+hand-off; brief brief-lane-b2-codec-coverage.md; encode-legibility
+is its one STOP-permitted piece). B2 closes Phase B. NEXT: Phase C
+opens with C2 surface design FABLE-in-loop per `orchestration.md`
+"v0.8 model assignment" (the full-arc fable/opus table lives there +
+in the READ-FIRST memory); 04-messaging.md carries the ratified C2
+design to pin signatures from.
 
 **Model routing (session orchestrator = fable).** Ceiling-or-horizon
 items stay in the orchestrator loop or go to fable subagents:
