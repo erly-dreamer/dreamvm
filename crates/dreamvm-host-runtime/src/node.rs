@@ -31,6 +31,7 @@ use std::sync::mpsc::Sender as StdSender;
 use std::time::Duration;
 
 use dreamvm_messaging::{Dest, DestError, IntoDest, Request};
+use dreamvm_nif::imports::{BeamImportRegistration, ImportHost, ImportInfraError};
 use dreamvm_nif::{Decode, Encode, TermRef, encode_owned_to_term, encode_to_term};
 use dreamvm_node_substrate::{EvalDispatchError, EvalHandle, SendDest};
 use dreamvm_process::CompletionSender;
@@ -186,6 +187,30 @@ impl Node {
 
         match rx.blocking_recv() {
             Ok(reply) => decode_reply::<T>(&reply),
+            Err(_closed) => Err(EvalError::Closed),
+        }
+    }
+
+    /// Blocking eval returning the RAW outcome term (the [`ImportHost`] seam,
+    /// v0.8 C4). Mirrors [`Self::eval_blocking`] but hands back the outcome
+    /// undecoded -- the generated `#[import]` wrapper owns the decode into its
+    /// declared Rust type. `args` are already-built (and detached) terms.
+    fn eval_blocking_outcome(
+        &self,
+        module: &str,
+        function: &str,
+        args: Vec<Term>,
+    ) -> Result<Term, EvalError> {
+        let alias = self.eval.mint_alias();
+        let (tx, rx) = tokio::sync::oneshot::channel::<Term>();
+        let sender = CompletionSender::new(move |term| {
+            let _ = tx.send(term);
+        });
+        self.eval
+            .try_request(alias, sender, mfa_atom(module), mfa_atom(function), args)
+            .map_err(EvalError::Dispatch)?;
+        match rx.blocking_recv() {
+            Ok(reply) => outcome_of(&reply),
             Err(_closed) => Err(EvalError::Closed),
         }
     }
@@ -492,6 +517,52 @@ fn decode_call_reply<T: Decode>(msg: &Term) -> Result<T, CallError> {
 /// atom table, so this is safe off any thread.
 fn mfa_atom(name: &str) -> Atom {
     name.parse::<Atom>().expect("valid MFA atom")
+}
+
+/// The off-VM host for typed BEAM imports (`06-imports.md`): a `Node` runs an
+/// `#[import]`'s MFA on a fresh crash-isolated runner and hands back the raw
+/// outcome. An off-VM `Node` has no caller PROCESS to run on, so it always
+/// evals (Rung 0) -- `reg.inline` is an in-VM optimization only an in-scheduler
+/// `Env` host can honor. The blocking eval means an import must be called off
+/// any tokio worker, exactly like [`Node::eval_blocking`].
+impl ImportHost for Node {
+    fn invoke_import(
+        &self,
+        reg: &BeamImportRegistration,
+        args: &[Term],
+    ) -> Result<Term, ImportInfraError> {
+        // Detach the wrapper-built arg terms off-heap before handing them to the
+        // scheduler thread (the boundary-detach discipline).
+        let detached: Vec<Term> = args
+            .iter()
+            .map(|t| OffHeapTerm::detach(t).into_term())
+            .collect();
+        self.eval_blocking_outcome(reg.module, reg.function, detached)
+            .map_err(|e| eval_error_to_infra(e, reg))
+    }
+}
+
+/// Map a `Node` eval failure onto the import-boundary error. A missing target
+/// raises `undef` inside the runner, arriving as an `{'EXIT', {undef, ..}}`
+/// crash -- recovered here to the BEAM-shaped [`ImportInfraError::Undef`] so a
+/// stale reload surfaces as `undef`, not a generic crash.
+fn eval_error_to_infra(e: EvalError, reg: &BeamImportRegistration) -> ImportInfraError {
+    match e {
+        EvalError::Timeout => ImportInfraError::Timeout,
+        EvalError::Crashed { reason } if reason.contains("undef") => ImportInfraError::Undef {
+            module: reg.module.to_string(),
+            function: reg.function.to_string(),
+            arity: reg.arity,
+        },
+        EvalError::Crashed { reason } => ImportInfraError::Crashed { reason },
+        EvalError::Dispatch(d) => ImportInfraError::Unreachable {
+            detail: d.to_string(),
+        },
+        EvalError::Closed => ImportInfraError::Unreachable {
+            detail: "eval reply channel closed with no value".to_string(),
+        },
+        EvalError::Decode(d) => ImportInfraError::Unreachable { detail: d },
+    }
 }
 
 /// Encode each arg through the codec and DETACH it off-heap, so the resulting

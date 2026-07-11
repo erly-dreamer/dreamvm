@@ -165,6 +165,24 @@ pub mod process {
     pub use erly_symbols::{Atom, Pid};
 }
 
+pub mod imports {
+    //! Calling BEAM from Rust: typed imports (from `dreamvm-nif`).
+    //!
+    //! **Stability: experimental.** The C4 import surface; the in-scheduler
+    //! `Env` host (inline apply) lands with its tier.
+    //!
+    //! [`macro@beam_module`] over a `mod` of `#[import]` / `#[import(inline)]`
+    //! signatures turns each into a typed call into a BEAM MFA -- eval-backed by
+    //! default (crash-isolated, `06-imports.md` rung 0), inline on the caller's
+    //! reductions with `#[import(inline)]` (rung 1). Every import returns
+    //! `Result<T, `[`ImportError`]`<E>>`; a bare `-> T` uses the uninhabited
+    //! [`NoError`], so only the infrastructure arm can occur. The call CONTEXT
+    //! is any [`ImportHost`](dreamvm_nif::imports::ImportHost) -- the C3
+    //! [`Node`](crate::process::Node) off-VM, later an in-scheduler `Env` host.
+    pub use dreamvm_nif::imports::{ImportInfraError, ImportTargetStatus};
+    pub use dreamvm_nif::{ImportError, NoError, beam_module};
+}
+
 pub mod resources {
     //! `!Send` Rust state behind a BEAM handle (via `dreamvm-nif`).
     //!
@@ -188,6 +206,7 @@ pub mod resources {
 pub mod prelude {
     pub use crate::codec::{BigInt, Bytes, ConvError, Decode, DecodeRef, Encode, IoData, TermRef};
     pub use crate::env::{BifEnv, CanSuspend, Env, IsSuspendable, NoSuspend, Pole};
+    pub use crate::imports::{ImportError, NoError, beam_module};
     pub use crate::messaging::{
         Delivery, Dest, DestError, IntoDest, ReplyError, ReplyTo, Request, classify,
     };
