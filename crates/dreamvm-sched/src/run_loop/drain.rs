@@ -2379,16 +2379,28 @@ impl Scheduler {
             requests.push(req);
         }
         for req in requests {
-            // The factory runs USER-ADJACENT code (a child's init) with
-            // `&mut Scheduler`. A panic must become a typed start failure to
-            // the waiting supervisor -- NEVER a scheduler-thread death (the
-            // P-family rule). Partial table state from an exotic mid-spawn
-            // panic is bounded by the supervisor's own teardown; the
-            // init-level catch in `spawn_gen_server` handles the dominant
-            // source with a proper unregister.
-            let result =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (req.factory)(self)))
-                    .unwrap_or_else(|_| Err("child factory panicked".to_owned()));
+            // Run the factory under catch_unwind: a panicking child factory is a
+            // child-START failure delivered to the waiting supervisor, NEVER a
+            // scheduler-thread death (the P-family rule -- the scheduler survives
+            // everything a child does, exactly as `RustProcessHost::drive`
+            // isolates a panicking process body). `AssertUnwindSafe` is sound for
+            // the same reason it is there: the panic tears the half-spawned child
+            // down and the scheduler continues; no observer sees a torn `T`. The
+            // `CaughtDispatch` guard tells the daemon panic hook this panic is
+            // being isolated, so it skips the VM-crash banner.
+            let factory = req.factory;
+            let result = {
+                let _caught = dreamvm_resources::CaughtDispatch::new();
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| factory(self)))
+            }
+            .unwrap_or_else(|payload| {
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .map(|s| (*s).to_owned())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "<non-string panic payload>".to_owned());
+                Err(format!("child factory panicked: {msg}").into())
+            });
             // A dropped reply receiver means the supervisor task already ended;
             // the spawned child (if any) is orphaned, which the supervisor's own
             // teardown reclaims. Benign no-op.

@@ -33,21 +33,36 @@ use crate::Scheduler;
 /// The spawn action a [`SpawnChildRequest`] carries: run once, on the scheduler
 /// thread, with `&mut Scheduler`, returning the spawned child's pid or a
 /// failure reason.
-pub type SpawnChildFactory = Box<dyn FnOnce(&mut Scheduler) -> Result<ErlPid, String> + Send>;
+pub type SpawnChildFactory =
+    Box<dyn FnOnce(&mut Scheduler) -> Result<ErlPid, ChildSpawnError> + Send>;
+
+/// The typed error a child factory can fail with.
+///
+/// Structurally identical to erly's `StartError` (`Box<dyn Error + Send +
+/// Sync>`), named locally so `dreamvm-sched` carries no
+/// `erly-supervisor-host-core` edge. A child `init` failure (OTP's `{error, _}`
+/// from a start function -- e.g. `spawn_gen_server`'s `init_it` teardown), a
+/// name collision, OR a PANIC in the factory all surface as one of these: they
+/// are child-START failures, NOT crashes, so the supervisor counts them against
+/// restart intensity and reports `ChildStartFailed` rather than treating them as
+/// a running child that died. The typed error (not a lossy `String`) is what
+/// lets that distinction, and any OTP-faithful reason term, flow back.
+pub type ChildSpawnError = Box<dyn std::error::Error + Send + Sync>;
 
 /// A request to spawn a supervised child process on the scheduler thread.
 ///
 /// The `factory` is invoked once, under `&mut Scheduler`, by
-/// [`Scheduler::drain_spawn_child_requests`]; its returned pid (or error reason)
-/// is sent back on `reply`. A supervisor's start / restart closure builds one of
-/// these (the factory calling `spawn_gen_server::<ChildG>`), pushes it onto the
-/// scheduler's `spawn_child_sender()`, and blocks on `reply`.
+/// [`Scheduler::drain_spawn_child_requests`] -- **inside a `catch_unwind`**, so a
+/// panicking factory becomes a child-start failure delivered on `reply`, never a
+/// scheduler-thread death (the P-family rule: the scheduler survives everything a
+/// child does). Its returned pid (or error) is sent back on `reply`. A
+/// supervisor's start / restart closure builds one of these (the factory calling
+/// `spawn_gen_server::<ChildG>`), pushes it onto the scheduler's
+/// `spawn_child_sender()`, and blocks on `reply`.
 pub struct SpawnChildRequest {
     /// The spawn action, run once on the scheduler thread with `&mut Scheduler`.
-    /// Returns the spawned child's pid, or a human-readable failure reason (an
-    /// `init` failure, a name collision) the supervisor turns into a
-    /// `ChildStartFailed` + a deferred retry.
     pub factory: SpawnChildFactory,
-    /// The one-shot reply channel the scheduler answers on.
-    pub reply: std::sync::mpsc::Sender<Result<ErlPid, String>>,
+    /// The one-shot reply channel the scheduler answers on (pid, or the typed
+    /// start failure -- an `init` error, a name collision, or a caught panic).
+    pub reply: std::sync::mpsc::Sender<Result<ErlPid, ChildSpawnError>>,
 }

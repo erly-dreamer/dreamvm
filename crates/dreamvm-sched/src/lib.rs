@@ -92,7 +92,7 @@ pub use environment::{BifDispatch, Environment};
 pub use io::SchedulerIo;
 pub use migration::MigratableProcess;
 pub use module_registry::ModuleRegistry;
-pub use spawn_child::{SpawnChildFactory, SpawnChildRequest};
+pub use spawn_child::{ChildSpawnError, SpawnChildFactory, SpawnChildRequest};
 // The native-callback-into-BEAM handle was RELOCATED to `dreamvm-node-substrate`
 // (Blocker A: `dreamvm-bif-ssl` cannot edge up to `dreamvm-sched`, but can reach
 // `dreamvm-node-substrate` same-layer). Re-exported here so

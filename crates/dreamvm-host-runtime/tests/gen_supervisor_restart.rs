@@ -118,7 +118,7 @@ fn one_for_one_supervisor_restarts_a_crashed_child() {
     let rt_handle = rt.handle().clone();
     let factory: ChildFactory = Arc::new(move |sched: &mut Scheduler| {
         spawn_gen_server::<Worker>(sched, atom("worker"), EtfTerm::Nil, &rt_handle)
-            .map_err(|e| format!("{e}"))
+            .map_err(|e| format!("{e}").into())
     });
 
     let spec = ChildSpec {
@@ -196,7 +196,7 @@ fn supervisor_restarts_the_child_more_than_once() {
     let rt_handle = rt.handle().clone();
     let factory: ChildFactory = Arc::new(move |sched: &mut Scheduler| {
         spawn_gen_server::<Worker>(sched, atom("worker2"), EtfTerm::Nil, &rt_handle)
-            .map_err(|e| format!("{e}"))
+            .map_err(|e| format!("{e}").into())
     });
     let spec = ChildSpec {
         id: atom("worker2"),
@@ -291,4 +291,163 @@ fn panicking_child_factory_is_a_start_failure_not_a_scheduler_death() {
             .is_ok(),
         "the scheduler must keep serving spawn requests after a factory panic"
     );
+}
+
+#[test]
+fn repeated_restart_failure_counts_against_intensity_and_stops_the_supervisor() {
+    // OTP: a start that returns {error, _} is NOT a crash -- it counts against
+    // restart intensity, and when intensity is exceeded the supervisor exits
+    // {shutdown, reached_max_restart_intensity}. A flaky child that starts once
+    // but fails every RESTART must, after its first crash, exhaust the (small)
+    // intensity and take the supervisor down with it.
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let rt = runtime();
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+
+    let rt_handle = rt.handle().clone();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_f = Arc::clone(&attempts);
+    let factory: ChildFactory = Arc::new(move |sched: &mut Scheduler| {
+        // First call (the initial start) succeeds; every restart fails.
+        if attempts_f.fetch_add(1, Ordering::Relaxed) == 0 {
+            spawn_gen_server::<Worker>(sched, atom("flaky"), EtfTerm::Nil, &rt_handle)
+                .map_err(|e| format!("{e}").into())
+        } else {
+            Err("flaky child refuses to restart".into())
+        }
+    });
+    let spec = ChildSpec {
+        id: atom("flaky"),
+        restart_type: RestartType::Permanent,
+        shutdown: Shutdown::BrutalKill,
+        child_type: ChildType::Worker,
+        modules: Modules::Dynamic,
+        significant: false,
+    };
+
+    // max_restarts = 2 in a 60s window: a couple of failed restarts exhaust it.
+    let sup_pid = spawn_supervisor(
+        &mut sched,
+        Some(atom("flaky_sup")),
+        RestartStrategy::OneForOne,
+        2,
+        60,
+        vec![SupervisedChildSpec { spec, factory }],
+        rt.handle(),
+    );
+
+    // The initial start (attempt 0) succeeds.
+    let pid1 = poll_until_pid(&mut sched, "flaky", |_| true, 400, "initial start");
+    for _ in 0..40 {
+        let _ = sched.run_one();
+        std::thread::sleep(Duration::from_millis(3));
+    }
+
+    // Crash it. The restart attempts all fail -> intensity exceeded -> the
+    // supervisor exits.
+    sched
+        .process_table_mut()
+        .exit_process(&pid1, ExitReason::Kill);
+
+    let mut stopped = false;
+    for _ in 0..400 {
+        let _ = sched.run_one();
+        std::thread::sleep(Duration::from_millis(5));
+        if whereis(&sched, "flaky_sup").is_none() && !sched.process_table().is_alive(&sup_pid) {
+            stopped = true;
+            break;
+        }
+    }
+    assert!(
+        stopped,
+        "the supervisor must exit once repeated restart failures exhaust its \
+         restart intensity"
+    );
+    assert!(
+        whereis(&sched, "flaky").is_none(),
+        "the flaky child must not be left running after the supervisor gave up"
+    );
+    // The factory was called more than once (the initial start + >=1 restart
+    // attempt) -- proving the failed restarts were actually attempted + counted.
+    assert!(
+        attempts.load(Ordering::Relaxed) >= 2,
+        "the supervisor must have attempted at least one restart before giving up"
+    );
+
+    drop(rt);
+}
+
+#[test]
+fn a_panicking_child_factory_is_caught_not_a_scheduler_death() {
+    // The P-family rule: the scheduler survives everything a child does. A child
+    // factory that PANICS (mid-spawn) must be caught in drain_spawn_child_requests
+    // and surfaced as a start FAILURE, never unwind into the scheduler thread and
+    // take the VM down. Proof: a factory that starts once then panics on every
+    // restart -- the scheduler thread must keep running run_one (we reach the
+    // assertions), and the supervisor gives up on intensity as with any start
+    // failure.
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let rt = runtime();
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+
+    let rt_handle = rt.handle().clone();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_f = Arc::clone(&attempts);
+    let factory: ChildFactory = Arc::new(move |sched: &mut Scheduler| {
+        if attempts_f.fetch_add(1, Ordering::Relaxed) == 0 {
+            spawn_gen_server::<Worker>(sched, atom("panicky"), EtfTerm::Nil, &rt_handle)
+                .map_err(|e| format!("{e}").into())
+        } else {
+            panic!("child factory boom (must be caught, not fatal)");
+        }
+    });
+    let spec = ChildSpec {
+        id: atom("panicky"),
+        restart_type: RestartType::Permanent,
+        shutdown: Shutdown::BrutalKill,
+        child_type: ChildType::Worker,
+        modules: Modules::Dynamic,
+        significant: false,
+    };
+    let sup_pid = spawn_supervisor(
+        &mut sched,
+        Some(atom("panicky_sup")),
+        RestartStrategy::OneForOne,
+        2,
+        60,
+        vec![SupervisedChildSpec { spec, factory }],
+        rt.handle(),
+    );
+
+    let pid1 = poll_until_pid(&mut sched, "panicky", |_| true, 400, "initial start");
+    for _ in 0..40 {
+        let _ = sched.run_one();
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    sched
+        .process_table_mut()
+        .exit_process(&pid1, ExitReason::Kill);
+
+    // The scheduler thread must survive the panicking factory (caught in the
+    // drain): if the panic escaped, this loop's run_one would abort the process.
+    let mut stopped = false;
+    for _ in 0..400 {
+        let _ = sched.run_one();
+        std::thread::sleep(Duration::from_millis(5));
+        if !sched.process_table().is_alive(&sup_pid) {
+            stopped = true;
+            break;
+        }
+    }
+    assert!(
+        stopped,
+        "the supervisor must give up after the panicking factory exhausts intensity"
+    );
+    // We are still running -- the scheduler survived the caught panic. Restart
+    // attempts (>= 1 panicking call) were made.
+    assert!(attempts.load(Ordering::Relaxed) >= 2);
+
+    drop(rt);
 }

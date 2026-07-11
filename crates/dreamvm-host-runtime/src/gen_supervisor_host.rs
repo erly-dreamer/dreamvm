@@ -52,7 +52,7 @@ use dreamvm_etf::dream_to_etf;
 use dreamvm_node_substrate::{DreamSubstrateTx, HostMailbox, HostOp};
 use dreamvm_process::{PidGenerator, SpawnOpts};
 use dreamvm_rust_process::{RustProcess, spawn_rust_process};
-use dreamvm_sched::{Scheduler, SpawnChildRequest};
+use dreamvm_sched::{ChildSpawnError, Scheduler, SpawnChildRequest};
 use dreamvm_term::Term as DreamTerm;
 use erly_etf::Term as EtfTerm;
 use erly_node_substrate::{SubstrateEvent, try_from_down_object};
@@ -62,13 +62,17 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 /// A factory that spawns one instance of a supervised child on the scheduler
-/// thread, returning its pid or a failure reason.
+/// thread, returning its pid or a **typed** start failure.
 ///
 /// Called once per (re)start -- for a gen_server child the body is
 /// `spawn_gen_server::<ChildG>(sched, name, args, &runtime)`. `Fn` (not
 /// `FnOnce`) so the supervisor can call it again on every restart; `Send + Sync`
-/// so it can ride the [`SpawnChildRequest`] to the scheduler thread.
-pub type ChildFactory = Arc<dyn Fn(&mut Scheduler) -> Result<ErlPid, String> + Send + Sync>;
+/// so it can ride the [`SpawnChildRequest`] to the scheduler thread. The error is
+/// [`ChildSpawnError`] (erly's `StartError` shape) so a child `init` failure --
+/// OTP's `{error, _}`, which counts against restart intensity and is NOT a crash
+/// -- flows back typed, not as a lossy string.
+pub type ChildFactory =
+    Arc<dyn Fn(&mut Scheduler) -> Result<ErlPid, ChildSpawnError> + Send + Sync>;
 
 /// A child of a [`spawn_supervisor`] tree: its OTP [`ChildSpec`] metadata plus
 /// the [`ChildFactory`] that (re)starts it.
@@ -195,7 +199,7 @@ pub fn spawn_supervisor(
 fn spawn_child_via_scheduler(
     spawn_child_tx: &StdSender<SpawnChildRequest>,
     factory: &ChildFactory,
-) -> Result<ErlPid, String> {
+) -> Result<ErlPid, ChildSpawnError> {
     let factory = Arc::clone(factory);
     let (reply_tx, reply_rx) = std::sync::mpsc::channel();
     let request = SpawnChildRequest {
@@ -203,24 +207,23 @@ fn spawn_child_via_scheduler(
         reply: reply_tx,
     };
     if spawn_child_tx.send(request).is_err() {
-        return Err("scheduler spawn-child channel closed".to_owned());
+        return Err("scheduler spawn-child channel closed".into());
     }
     reply_rx
         .recv()
-        .unwrap_or_else(|_| Err("scheduler dropped the spawn-child reply".to_owned()))
+        .unwrap_or_else(|_| Err("scheduler dropped the spawn-child reply".into()))
 }
 
-/// Map a spawn-seam failure reason to the core's `ChildStartFailed` (which
-/// schedules a deferred retry). `StartError` is `Box<dyn Error>`, so the reason
-/// string carries as the source.
+/// Map a typed spawn-seam failure to the core's `ChildStartFailed` (which
+/// schedules a deferred retry counted against restart intensity). The
+/// [`ChildSpawnError`] IS `StartError`'s `Box<dyn Error>` shape, so it carries as
+/// the `source` verbatim (a child `init` failure, a name collision, or a caught
+/// factory panic).
 fn start_failed(
     id: Atom,
-    reason: String,
+    reason: ChildSpawnError,
 ) -> SupervisorHostError<dreamvm_node_substrate::SubstrateError> {
-    SupervisorHostError::ChildStartFailed {
-        id,
-        source: reason.into(),
-    }
+    SupervisorHostError::ChildStartFailed { id, source: reason }
 }
 
 /// Drain every queued (re)start the core requested, spawning each child through
@@ -236,7 +239,7 @@ fn drain_pending_starts(
         let result = match starters.get(&id) {
             Some(factory) => spawn_child_via_scheduler(spawn_child_tx, factory)
                 .map_err(|reason| start_failed(id.clone(), reason)),
-            None => Err(start_failed(id.clone(), "no starter registered".to_owned())),
+            None => Err(start_failed(id.clone(), "no starter registered".into())),
         };
         // apply_start_result installs the monitor on success or schedules a
         // retry on failure; a Substrate error only fires on scheduler shutdown.
@@ -261,6 +264,52 @@ fn start_initial_child(
     sup.register_started_child(tx, spec, pid)?;
     drain_pending_starts(sup, tx, spawn_child_tx, starters);
     Ok(())
+}
+
+/// Drive the deferred retries of children whose (re)start FAILED, until they
+/// settle or the supervisor exceeds its restart intensity.
+///
+/// A failed start ([`start_failed`] -> `apply_start_result` Err) marks the child
+/// `restarting` and schedules a retry -- OTP's `{error, _}`-from-a-start is NOT a
+/// crash but a start failure that counts against restart intensity
+/// (`supervisor.erl` `try_again_restart` / `add_restart`). Each `drive_retries`
+/// pass records ONE restart against intensity and re-queues the restarting
+/// children; this loop re-attempts them until none remain OR `drive_retries`
+/// returns `Err(MaxRestartIntensityExceeded)`, at which point the supervisor must
+/// stop. The loop is bounded by intensity (it cannot spin forever). A real
+/// inter-retry delay (OTP arms a 0-or-more-ms timer) is a bounded follow-up; the
+/// intensity COUNT + the eventual stop are the load-bearing semantics.
+fn drive_retries_until_settled(
+    sup: &mut SupervisorHost<HostMailbox>,
+    tx: &mut DreamSubstrateTx,
+    spawn_child_tx: &StdSender<SpawnChildRequest>,
+    starters: &HashMap<Atom, ChildFactory>,
+) -> Result<(), SupervisorHostError<dreamvm_node_substrate::SubstrateError>> {
+    while sup.has_pending_retries() {
+        sup.drive_retries(tx)?;
+        drain_pending_starts(sup, tx, spawn_child_tx, starters);
+    }
+    Ok(())
+}
+
+/// Exit the supervisor process abnormally when it stops (restart intensity
+/// exceeded / `auto_shutdown`), OTP's `{shutdown, reached_max_restart_intensity}`
+/// exit, so its linked / monitoring peers see the reason. The drive task cannot
+/// hold `&mut Scheduler`, so it queues a [`HostOp::TerminateLocal`] the scheduler
+/// drain applies (the same exit path the P2 panic route uses).
+fn stop_supervisor(host_op_tx: &StdSender<HostOp>, supervisor_pid: &ErlPid) {
+    let reason = DreamTerm::tuple(vec![
+        DreamTerm::atom_indexed(dreamvm_term::AtomIndex::pack(Atom::known("shutdown"), 0, 0)),
+        DreamTerm::atom_indexed(dreamvm_term::AtomIndex::pack(
+            Atom::known("reached_max_restart_intensity"),
+            0,
+            0,
+        )),
+    ]);
+    let _ = host_op_tx.send(HostOp::TerminateLocal {
+        pid: supervisor_pid.clone(),
+        reason: Some(reason),
+    });
 }
 
 /// Decode one inbound mailbox term into the [`SubstrateEvent`] the supervisor
@@ -312,6 +361,12 @@ async fn drive(
     max_seconds: u64,
     children: Vec<SupervisedChildSpec>,
 ) {
+    // Keep the raw HostOp sender + a pid copy for the supervisor's own
+    // stop-exit (the drive task can't hold &mut Scheduler); `tx` consumes the
+    // sender, so clone before building it.
+    let stop_host_op_tx = host_op_tx.clone();
+    let sup_pid_for_stop = supervisor_pid.clone();
+
     let mut tx = DreamSubstrateTx::new(host_op_tx, Arc::clone(&pid_gen), Arc::clone(&atom_table));
     let mut sup = SupervisorHost::<HostMailbox>::with_pid(
         supervisor_pid,
@@ -335,6 +390,13 @@ async fn drive(
             tracing::error!(error = %e, "supervisor: initial child start failed");
         }
     }
+    // An initial start failure may have scheduled a retry; drive it. If the
+    // retries exhaust intensity before the first message, stop now.
+    if drive_retries_until_settled(&mut sup, &mut tx, &spawn_child_tx, &starters).is_err() {
+        tracing::warn!("supervisor: stopping at init (restart intensity exceeded)");
+        stop_supervisor(&stop_host_op_tx, &sup_pid_for_stop);
+        return;
+    }
     let _ = sup.take_events();
 
     while let Some(dream_term) = inbound_rx.recv().await {
@@ -344,23 +406,27 @@ async fn drive(
         let Some(event) = decode_supervisor_event(&etf) else {
             continue;
         };
-        match sup.handle_event(&mut tx, event) {
+        // A child DOWN either restarts (one_for_one), begins a group sequence
+        // (one_for_all / rest_for_one), or -- if a (re)start fails repeatedly and
+        // exhausts restart intensity -- stops the supervisor. `handle_event` Err
+        // is the immediate intensity / auto_shutdown stop; the retry drive is the
+        // deferred start-failure stop.
+        let stop = match sup.handle_event(&mut tx, event) {
             Ok(()) => {
-                // Drive the (re)starts the DOWN queued (a one_for_one restart, or
-                // the completion of a one_for_all / rest_for_one group sequence).
                 drain_pending_starts(&mut sup, &mut tx, &spawn_child_tx, &starters);
+                drive_retries_until_settled(&mut sup, &mut tx, &spawn_child_tx, &starters).is_err()
             }
-            Err(_) => {
-                // Restart intensity exceeded, or an auto_shutdown triggered: the
-                // supervisor stops. Ending the drive loop drops the inbound
-                // channel; the RustProcess exits on its next scheduler slot.
-                // (A full OTP teardown -- terminate every child on the way down --
-                // is a bounded follow-up; the crash->restart contract does not
-                // reach this arm.)
-                tracing::warn!("supervisor: stopping (restart intensity / auto_shutdown)");
-                break;
-            }
-        }
+            Err(_) => true,
+        };
         let _ = sup.take_events();
+        if stop {
+            // OTP: the supervisor exits {shutdown, reached_max_restart_intensity}.
+            // (A full teardown -- terminate every surviving child on the way down
+            // -- is a bounded follow-up; the exit signal + the intensity contract
+            // are what this closes.)
+            tracing::warn!("supervisor: stopping (restart intensity / auto_shutdown)");
+            stop_supervisor(&stop_host_op_tx, &sup_pid_for_stop);
+            return;
+        }
     }
 }
