@@ -243,6 +243,38 @@ async fn send_reaches_a_gen_server_as_handle_info() {
     drop(vm);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn headless_vm_borrows_the_host_runtime() {
+    // The `14-embedding.md` lent-runtime mode: the host owns the tokio runtime
+    // and DREAM's scheduler thread + drive tasks land on it via a Handle.
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    spawn_gen_server::<Sum>(
+        &mut sched,
+        atom("sum_lent"),
+        EtfTerm::Nil,
+        &tokio::runtime::Handle::current(),
+    )
+    .expect("spawn sum_lent");
+
+    // Lend the test's own runtime -- no runtime is owned by the VM.
+    let vm = HeadlessVm::spawn_with_handle(sched, tokio::runtime::Handle::current());
+
+    let reply: i64 = vm
+        .node()
+        .call(
+            atom("sum_lent"),
+            SumReq { a: 19, b: 23 },
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .expect("call over the borrowed runtime");
+    assert_eq!(reply, 42);
+
+    // Drop joins the scheduler thread but must NOT tear down the host runtime
+    // (the test framework owns it) -- no shutdown_background here.
+    drop(vm);
+}
+
 #[test]
 fn spawn_gen_server_through_the_node_then_call_it() {
     // No pre-spawn, no separate runtime: boot the VM, then spawn the gen_server

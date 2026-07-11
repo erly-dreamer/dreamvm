@@ -15,14 +15,23 @@
 //! `Scheduler`, layer 8 pairs it with a `Node` and a drive thread.
 //!
 //! This is the internal seam E7 (embedded mode) later promotes to
-//! `Dream::start`; it is the mechanics, not the embedding API. Single node,
+//! `Dream::start` -- E7 INHERITS this two-mode runtime shape verbatim; it adds
+//! the boot profiles + config surface, not a new runtime contract. Single node,
 //! single scheduler.
 //!
-//! The scheduler thread is ENTERED into a multi-thread tokio runtime the VM
-//! owns, so `Handle::current()` resolves on it: an async BIF invoked by eval'd
-//! code offloads (rather than running inline), and a `Node::spawn_gen_server`
-//! factory can launch its gen_server drive task -- the same wiring the daemon's
-//! `drive_scheduler` thread uses, minus distribution / EPMD / signals.
+//! The scheduler thread is ENTERED into a multi-thread tokio runtime so
+//! `Handle::current()` resolves on it: an async BIF invoked by eval'd code
+//! offloads (rather than running inline), and a `Node::spawn_gen_server` factory
+//! can launch its gen_server drive task -- the same wiring the daemon's
+//! `drive_scheduler` thread uses, minus distribution / EPMD / signals. The
+//! runtime follows `14-embedding.md`'s ratified TWO-MODE contract, both
+//! first-class:
+//!
+//! - [`HeadlessVm::spawn`] -- DREAM OWNS the runtime (default; zero assumptions
+//!   about the host; torn down at shutdown via `shutdown_background`).
+//! - [`HeadlessVm::spawn_with_handle`] -- the host LENDS a runtime via a
+//!   `tokio::runtime::Handle` (the embedded-in-an-async-app case; DREAM's tasks
+//!   land on the host's runtime, whose shutdown ordering must outlive this VM).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -52,13 +61,13 @@ pub struct HeadlessVm {
 impl HeadlessVm {
     /// Take a seeded scheduler (from `dreamvm::Vm::build_persistent_scheduler`)
     /// and keep it alive on a dedicated thread, handing back a handle carrying a
-    /// [`Node`] into it.
+    /// [`Node`] into it. DREAM OWNS its tokio runtime (the default mode of the
+    /// ratified two-mode embedding contract, `14-embedding.md`: zero assumptions
+    /// about the host).
     ///
     /// The `Node`'s senders are cloned off the scheduler BEFORE it moves onto its
     /// thread; the thread then owns it for the VM's lifetime.
-    pub fn spawn(mut scheduler: Scheduler) -> Self {
-        let node = Node::new(scheduler.eval_handle(), scheduler.spawn_child_sender());
-
+    pub fn spawn(scheduler: Scheduler) -> Self {
         // A multi-thread runtime the scheduler thread enters: async BIFs offload
         // onto it, and a spawned gen_server's drive task rides it.
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -67,6 +76,28 @@ impl HeadlessVm {
             .build()
             .expect("headless tokio runtime builds");
         let handle = runtime.handle().clone();
+        Self::spawn_inner(scheduler, handle, Some(runtime))
+    }
+
+    /// Take a seeded scheduler and drive it on a dedicated thread that enters a
+    /// LENT tokio runtime `handle` (the host-owns-the-runtime mode of the
+    /// `14-embedding.md` contract: `.tokio_handle(h)` -- DREAM's tasks land on the
+    /// host's runtime). The host's runtime + its shutdown ordering MUST outlive
+    /// this VM (`stop()`/`Drop` joins the scheduler thread but does NOT tear down
+    /// the lent runtime -- the host owns it).
+    pub fn spawn_with_handle(scheduler: Scheduler, handle: tokio::runtime::Handle) -> Self {
+        Self::spawn_inner(scheduler, handle, None)
+    }
+
+    /// Shared spine: clone the `Node`'s senders, then drive the scheduler on a
+    /// dedicated thread entered into `handle`. `owned_runtime` is `Some` only when
+    /// DREAM built the runtime (torn down at shutdown); `None` for a lent handle.
+    fn spawn_inner(
+        mut scheduler: Scheduler,
+        handle: tokio::runtime::Handle,
+        owned_runtime: Option<tokio::runtime::Runtime>,
+    ) -> Self {
+        let node = Node::new(scheduler.eval_handle(), scheduler.spawn_child_sender());
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop);
@@ -91,7 +122,7 @@ impl HeadlessVm {
             node,
             stop,
             thread: Some(thread),
-            runtime: Some(runtime),
+            runtime: owned_runtime,
         }
     }
 
