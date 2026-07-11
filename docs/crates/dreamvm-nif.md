@@ -297,7 +297,7 @@ relates to the BIF crates -- one surface, two crates).
   `#[resource]` attribute macro. The derives emit impls that call the
   `dreamvm_nif::__private` runtime helpers, so a consumer needs only
   `dreamvm-nif`. `#[resource]` (NIF-3) generates the `NifResource` counting
-  impl + a `ResourceTypeInfo` inventory submission for `dream:resource_info`;
+  impl + a `ResourceTypeInfo` inventory submission for `dreamvm:resource_info`;
   it emits `::dreamvm_resources::` paths (a resource author depends on
   `dreamvm-resources`), does not touch the type, and does not generate the
   owner-down hook (`OnOwnerDown` is a separate hand-written impl -- the serde

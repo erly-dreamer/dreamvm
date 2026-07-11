@@ -60,7 +60,7 @@ pub mod debugger;
 mod decode_packet;
 mod dispatch;
 mod dist_ctrl;
-mod dream_mod;
+mod dreamvm_mod;
 mod erl_debugger;
 mod erts_debug;
 mod erts_internal;

@@ -488,7 +488,7 @@ static NIF_CONVERT_FIXTURE_BEAM: &[u8] = include_bytes!("../fixtures/nif_convert
 
 // NIF-3 resource dogfood: echo/1 round-trips a Rust-built Resource<T> term
 // through real bytecode; resource_info/0,1 call the first-party
-// `dream:resource_info` observability BIFs so the native dispatch route is
+// `dreamvm:resource_info` observability BIFs so the native dispatch route is
 // exercised end-to-end (ADR 0025, NIF-3).
 static NIF_RESOURCE_FIXTURE_BEAM: &[u8] = include_bytes!("../fixtures/nif_resource_fixture.beam");
 

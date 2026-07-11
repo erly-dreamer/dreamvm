@@ -1,5 +1,5 @@
 //! NIF-3 dogfood: a `Resource<T>` term survives a real `.beam` round trip and
-//! decodes back typed, and `dream:resource_info` dispatches from Erlang -- both
+//! decodes back typed, and `dreamvm:resource_info` dispatches from Erlang -- both
 //! through a headless VM against `nif_resource_fixture.beam` (ADR 0008, 0025).
 //!
 //! This is the Term / VM leg of NIF-3; the lifecycle mechanics (owner-down,
@@ -10,7 +10,7 @@ use dreamvm_nif::{FromTerm, IntoTerm, Resource, resource, resource_info_all};
 use dreamvm_test::{Term, Vm};
 
 /// A first-party NIF resource, declared with the `#[resource]` attribute (which
-/// generates the `NifResource` counting impl + the `dream:resource_info`
+/// generates the `NifResource` counting impl + the `dreamvm:resource_info`
 /// registration -- dogfooding the macro).
 #[resource(name = "test_ticket")]
 struct Ticket {
@@ -70,8 +70,8 @@ fn wrong_typed_decode_of_resource_term_fails() {
     );
 }
 
-/// `dream:resource_info/0`, called from inside loaded bytecode, returns a map
-/// keyed by resource-type name -- proving the native `dream:*` BIF dispatch
+/// `dreamvm:resource_info/0`, called from inside loaded bytecode, returns a map
+/// keyed by resource-type name -- proving the native `dreamvm:*` BIF dispatch
 /// route resolves and the live count reflects a resource created in this
 /// process.
 #[test]
@@ -83,7 +83,7 @@ fn dream_resource_info_dispatches_and_reflects_live_count() {
 
     let info = vm
         .call("nif_resource_fixture", "resource_info", &[])
-        .expect("dream:resource_info/0 dispatches");
+        .expect("dreamvm:resource_info/0 dispatches");
     assert!(info.is_map(), "resource_info/0 returns a map, got {info:?}");
 
     // The Rust-side reader agrees the type is registered with a live instance;
@@ -100,7 +100,7 @@ fn dream_resource_info_dispatches_and_reflects_live_count() {
     );
 }
 
-/// `dream:resource_info/1` with a known type name returns its integer count;
+/// `dreamvm:resource_info/1` with a known type name returns its integer count;
 /// an unknown atom returns `undefined`; a non-atom argument is `badarg`.
 #[test]
 fn dream_resource_info_by_name() {

@@ -315,7 +315,7 @@ its own validated chunk, not bundled with an unrelated change.
   downcast via `FromTerm`, per-type `on_owner_down(&self, owner: Pid)` hook
   (fires during the owner's exit sweep BEFORE any GC force_close; both
   idempotent; `T::drop` may run on any thread -- no Env access from Drop),
-  `dream:resource_info/0,1` live counts. P3+P7 land here. Gate: B6 resource
+  `dreamvm:resource_info/0,1` live counts. P3+P7 land here. Gate: B6 resource
   contention (diagnostic -> guidance).
 - **NIF-4 (S/M)** dirty-scheduler mapping = DISCIPLINE, not substrate. The
   mechanism ships today (`trap_io(spawn_blocking(..))`).

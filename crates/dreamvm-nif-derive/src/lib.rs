@@ -92,12 +92,12 @@ pub fn derive_from_term(input: TokenStream) -> TokenStream {
 }
 
 /// `#[resource]` / `#[resource(name = "...")]`: mark a type as a NIF resource
-/// so it is counted by `dream:resource_info` (NIF-3).
+/// so it is counted by `dreamvm:resource_info` (NIF-3).
 ///
 /// Generates the mechanical [`NifResource`] impl -- the reported name (default:
 /// snake_case of the type ident; override with `name = "..."`) and a private
 /// per-type live-instance counter -- and submits a `ResourceTypeInfo` so the
-/// type shows up in `dream:resource_info/0` even at zero live instances. It does
+/// type shows up in `dreamvm:resource_info/0` even at zero live instances. It does
 /// **not** touch the type definition and does **not** generate owner-down
 /// behaviour: a resource that must clean up when its owner exits implements the
 /// separate [`OnOwnerDown`] trait by hand (its body is application logic, not

@@ -300,10 +300,10 @@ fn registry_all_entries_are_erlang_io_or_counters_module() {
                     // prim_buffer.erl declares these as NIF stubs. See
                     // `crate::prim_buffer`.
                     | "prim_buffer"
-                    // NIF-3: `dream:*` first-party observability BIFs
-                    // (`dream:resource_info/0,1`). Not an OTP module -- a purely
-                    // additive DREAM-native namespace. See `crate::dream_mod`.
-                    | "dream"
+                    // NIF-3: `dreamvm:*` first-party observability BIFs
+                    // (`dreamvm:resource_info/0,1`). Not an OTP module -- a purely
+                    // additive DREAM-native namespace. See `crate::dreamvm_mod`.
+                    | "dreamvm"
                     // dreamvm-bif-file BIFs (prim_file:*, file:*, erl_prim_loader:*)
                     // and its transitive dependency dreamvm-bif-inet (gen_tcp:*,
                     // gen_udp:*, inet:*, prim_inet:*) are now linked into this crate

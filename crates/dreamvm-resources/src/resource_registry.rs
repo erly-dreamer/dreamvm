@@ -89,7 +89,7 @@ impl ResourceOwnerRegistry {
 
     /// Prune dead weaks and drop empty owner entries. Not on any hot path;
     /// exposed for a periodic sweep / tests. The live-count observability comes
-    /// from `dream:resource_info`, so this is housekeeping only.
+    /// from `dreamvm:resource_info`, so this is housekeeping only.
     pub fn compact(&self) {
         if let Ok(mut map) = self.by_owner.lock() {
             map.retain(|_, hooks| {

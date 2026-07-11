@@ -1,5 +1,5 @@
 //! NIF-3 resource lifecycle: typed downcast, owner-down hook, poison (P3),
-//! drop-catch (P7), and `dream:resource_info` counting.
+//! drop-catch (P7), and `dreamvm:resource_info` counting.
 //!
 //! Constructed-input tests over the public `dreamvm-resources` surface -- the
 //! Term / VM leg (a resource surviving a real `.beam` round trip) lives in

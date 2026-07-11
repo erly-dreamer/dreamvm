@@ -53,7 +53,7 @@ pub(crate) struct ResourceInner<T: ResourceState> {
     value: Mutex<Option<T>>,
     /// Rust type name of `T`, stored for `ResourceError::TypeMismatch` messages.
     type_name: &'static str,
-    /// Live-instance counter for `dream:resource_info` (NIF-3), or `None` for a
+    /// Live-instance counter for `dreamvm:resource_info` (NIF-3), or `None` for a
     /// plain (non-NIF) resource created via [`Resource::new`]. When `Some`, it
     /// was incremented at construction and is decremented exactly once when this
     /// allocation is dropped -- so it tracks *live allocations*, not open-ness
@@ -358,7 +358,7 @@ impl<T: ResourceState> Resource<T> {
 }
 
 impl<T: NifResource> Resource<T> {
-    /// Create a NIF resource that participates in `dream:resource_info` live
+    /// Create a NIF resource that participates in `dreamvm:resource_info` live
     /// counts, without owner-down tracking.
     ///
     /// Use this for resources that need no owner-exit cleanup (pure in-memory
@@ -373,7 +373,7 @@ impl<T: NifResource> Resource<T> {
 }
 
 impl<T: OnOwnerDown> Resource<T> {
-    /// Create a NIF resource that is both counted (`dream:resource_info`) and
+    /// Create a NIF resource that is both counted (`dreamvm:resource_info`) and
     /// **owner-down tracked**: when the process that created it exits, its
     /// [`OnOwnerDown::on_owner_down`] hook fires during the exit sweep, before
     /// the GC force-close (NIF-3).

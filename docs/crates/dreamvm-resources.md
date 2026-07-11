@@ -127,7 +127,7 @@ becomes a priority.
   environment. See below.
 - `nif_resource` module (v0.7 NIF-3): the NIF resource lifecycle traits
   (`NifResource` counting marker + `OnOwnerDown` opt-in hook) and the
-  `dream:resource_info` type registry (`ResourceTypeInfo` + `inventory`,
+  `dreamvm:resource_info` type registry (`ResourceTypeInfo` + `inventory`,
   `resource_info_all`/`resource_info_one`). See below.
 - `resource_registry` module (v0.7 NIF-3): the per-VM owner-down registry
   (`ResourceOwnerRegistry`, `OwnerDownHook`) that fires a dying process's
@@ -316,7 +316,7 @@ NIF-3 layers the typed + lifecycle + observability surface on top of the generic
 
 - **Two lifecycle traits (the serde split).** `NifResource` (marker:
   `RESOURCE_NAME` + `live_count()`) is the mechanical, macro-generated impl that
-  makes a type *counted* by `dream:resource_info`. `OnOwnerDown: NifResource` is
+  makes a type *counted* by `dreamvm:resource_info`. `OnOwnerDown: NifResource` is
   the *opt-in, hand-written* behavioural trait carrying `on_owner_down(&self,
   owner: &Pid)`. A single trait impl cannot be part macro-generated (the count
   boilerplate) and part hand-written (the hook body), so they are split: the
@@ -330,7 +330,7 @@ NIF-3 layers the typed + lifecycle + observability surface on top of the generic
   `Drop` decrements it exactly once when the last handle drops -- so the count
   reads as *live allocations of the type* (OTP's "collected when the last handle
   drops"), not open-ness. Plain `Resource::new` sets it `None` (uncounted).
-  `dream:resource_info/0` returns `#{Name => Count}` over every registered type
+  `dreamvm:resource_info/0` returns `#{Name => Count}` over every registered type
   (types with zero live instances still appear -- link-time registration -- so
   the key set is stable for a before/after leak watch); `/1` returns one type's
   count by atom name, or `undefined`.
@@ -450,7 +450,7 @@ types for backwards-compat. `erly-symbols` supplies the canonical `Pid` the
 `async_bif`, `dist_inbox`, and inbox modules use (identity types live once in
 `erly-symbols`, ADR 0004). At v0.7 NIF-3, `inventory` was added: the
 `#[resource]` macro and hand-written NIF resource impls submit
-`ResourceTypeInfo` registrations collected at startup for `dream:resource_info`
+`ResourceTypeInfo` registrations collected at startup for `dreamvm:resource_info`
 (the same link-time mechanism the BIF registries use). `criterion` is a
 dev-dependency for the B6 contention rig. `loom` is a `cfg(loom)`-only dev
 dependency for the model-checking harness. No other DREAM-crate dependencies
