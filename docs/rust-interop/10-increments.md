@@ -147,6 +147,22 @@ sequences them.
   owner == self maps cleanly -- if a consumer ever needs
   owner != executing-process, the op grows an explicit owner param
   then, not before. [M]
+- **C1b Supervision-tree authoring sugar.** The owner's ask
+  (2026-07-11): first-class Rust-side tree DEFINITION over C1's
+  supervisor core -- today supervision works but is authored on the
+  BEAM side (05) or via the raw core API. The sugar: a
+  `SupervisorSpec` builder (or `children![..]`-style macro if the
+  builder reads worse) carrying OTP-faithful child specs (id,
+  restart: permanent/transient/temporary, shutdown: ms/brutal_kill/
+  infinity, type: worker/supervisor, significant), strategies
+  (one_for_one / one_for_all / rest_for_one + intensity/period),
+  and MIXED children in one tree: native `ProcessSpec`s beside BEAM
+  `{M,F,A}` children beside nested Rust-defined supervisors. Values
+  and semantics are OTP's exactly (cite supervisor.erl per knob; no
+  invented policies); the embedded tier (14, E7 rung 1) is the
+  forcing consumer -- an embedder has no Elixir side to author on.
+  Lands after C1 proves the core wiring; surfaces through the C3b
+  SDK prelude. [S-M]
 - **C2 (CP) `Delivery` + `ReplyTo` + `Request`/`ServiceClient` +
   `recv_refs`.** The messaging surface. The `Delivery`/`Request`/
   channel-alias half is usable from the async tier immediately; the

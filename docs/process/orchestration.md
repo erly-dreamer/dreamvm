@@ -175,6 +175,9 @@ lanes STOP on spec-vs-tree contradictions rather than improvising.
 - C3: FABLE pins the eval-helper protocol (R4 + the channel-alias
   timeout-unregister obligation); OPUS builds Node verbs + bench +
   the facade assertion cluster.
+- C1b (supervision-tree authoring sugar): OPUS (OTP-faithful
+  transcription of supervisor.erl semantics); FABLE reviews the
+  public builder surface.
 - C3b (the dreamvm-native SDK assembly crate): OPUS, small.
 - C4/C5/C6/C7: OPUS (fable reviews remote native spawn + the C7
   signal plumbing).
