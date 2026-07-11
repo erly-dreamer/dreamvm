@@ -72,8 +72,8 @@ red was root-caused (NOT VM code): code_reload_diff's 40s internal
 subprocess cap under parallel differential load; caps right-sized +
 scoped nextest override, verified under the reproducing conditions.
 
-**CONCURRENCY CAP (Daniel): max 2 subagent lanes** until quota
-pressure eases.
+**Concurrency: up to 4 lanes/worktrees** (the temporary 2-lane cap
+was lifted 2026-07-11 evening).
 
 **B1 TRAIT CORE + B3 LANDED AND PUSHED (2026-07-11 night, both
 fable-in-loop):** TermRef/Decode/DecodeRef/Encode/ConvError +
@@ -88,11 +88,21 @@ Option::Encode guard, C4's 5 import-matrix cases; sweep 9803/9803,
 pushed). IN FLIGHT: **B2 codec coverage** (opus lane, slot-2 --
 containers/bignums/IoData/encode-legibility + the improper-list
 hand-off; brief brief-lane-b2-codec-coverage.md; encode-legibility
-is its one STOP-permitted piece). B2 closes Phase B. NEXT: Phase C
-opens with C2 surface design FABLE-in-loop per `orchestration.md`
-"v0.8 model assignment" (the full-arc fable/opus table lives there +
-in the READ-FIRST memory); 04-messaging.md carries the ratified C2
-design to pin signatures from.
+is its one STOP-permitted piece). B2 closes Phase B. Cap lifted to
+4 lanes: **wave 3 DISPATCHED** -- lane-c1 (slot-3, erly-core wiring;
+dual-repo via the erly POOL checkout, supervisor-semantics half is
+evidence-gathering for the orchestrator's adjudication), lane-c6
+(slot-4, the C1/C2/C3-independent wraps bundle: persistent_term read,
+fun-apply exposure, register/whereis, process flags, IntoDest
+global/via), lane-e2 (slot-1, Tier-0 registry formalization). Briefs
+in the session scratchpad. Mid-flight adjudication CONFIRMED for B2:
+Vec<T>=list (coherence-forced; the anti-shadow-type law picks it),
+owned binary = Bytes newtype (converges with encode-legibility;
+serde_bytes-precedented), String stays binary; riders: loud
+convention docs + a reserved DVM-L lint id for the Vec<u8> footgun.
+NEXT after these land: C2 surface design FABLE-in-loop per
+`orchestration.md` "v0.8 model assignment"; 04-messaging.md carries
+the ratified design to pin signatures from.
 
 **Model routing (session orchestrator = fable).** Ceiling-or-horizon
 items stay in the orchestrator loop or go to fable subagents:

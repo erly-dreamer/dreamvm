@@ -188,5 +188,6 @@ lanes STOP on spec-vs-tree contradictions rather than improvising.
   owns the cross-node rung review. F2: OPUS after a fable pass on
   the attribution model.
 - Standing: ADR cuts fable-reviewed before commit; public-surface
-  commitments get fable integration review; concurrency cap = 2
-  lanes (owner-set 2026-07-11) until lifted.
+  commitments get fable integration review. Concurrency: up to 4
+  lanes/worktrees (the 2-lane cap of 2026-07-11 was lifted the same
+  evening).
