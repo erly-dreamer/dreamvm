@@ -1790,6 +1790,7 @@ dependencies = [
  "erly-node-substrate",
  "erly-node-tokio",
  "erly-pg-host-tokio",
+ "erly-supervisor-host-core",
  "erly-symbols",
  "futures-util",
  "tempfile",
@@ -2796,6 +2797,16 @@ dependencies = [
  "erly-symbols",
  "thiserror",
  "tokio",
+]
+
+[[package]]
+name = "erly-supervisor-host-core"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-node-substrate",
+ "erly-symbols",
+ "thiserror",
 ]
 
 [[package]]

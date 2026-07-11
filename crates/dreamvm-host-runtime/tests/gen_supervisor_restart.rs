@@ -1,0 +1,241 @@
+//! v0.8 C1 (supervisor half) proof: an OTP supervisor tree runs over DREAM's
+//! substrate and RESTARTS a crashed Rust gen_server child -- the
+//! crash -> MonitorDown -> restart contract, nothing mocked.
+//!
+//! The full seam against the REAL pieces:
+//!
+//! - a real `dreamvm_sched::Scheduler` owning a real `ProcessTable` (so the C2
+//!   `drain_host_ops`, the per-slot `drive_rust_hosts`, the monitor/DOWN signal
+//!   machinery, and the C1 `drain_spawn_child_requests` seam all run end to end);
+//! - the real `dreamvm_host_runtime::spawn_supervisor` + `spawn_gen_server`
+//!   install paths on a real tokio runtime;
+//! - the real `erly-supervisor-host-core` `SupervisorHost` restart logic driven
+//!   over `DreamSubstrateTx`.
+//!
+//! The scenario: a `one_for_one` supervisor starts a registered gen_server
+//! child; the test kills the child (an untrappable exit); the supervisor's
+//! monitor fires a `{'DOWN', ...}` into its mailbox; the drive loop feeds it to
+//! `handle_event`, which queues a restart; the restart spawns a FRESH child
+//! (through the scheduler spawn seam) registered under the same name with a NEW
+//! pid -- the observable restart.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_host_runtime::{ChildFactory, SupervisedChildSpec, spawn_gen_server, spawn_supervisor};
+use dreamvm_process::{ExitReason, RegName};
+use dreamvm_sched::Scheduler;
+use dreamvm_term::AtomIndex;
+use erly_etf::Term as EtfTerm;
+use erly_genserver_core::{CallReply, CastReply, GenServer, InfoReply};
+use erly_node_substrate::GenCallEnvelope;
+use erly_supervisor_host_core::{
+    ChildSpec, ChildType, Modules, RestartStrategy, RestartType, Shutdown,
+};
+use erly_symbols::{Atom, Pid as ErlPid};
+use tokio::runtime::Runtime;
+
+const NODE: &str = "dream@127.0.0.1";
+
+fn atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).expect("valid atom")
+}
+
+fn runtime() -> Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime builds")
+}
+
+/// A trivial supervised gen_server child; it just needs a live pid + name.
+struct Worker;
+
+impl GenServer for Worker {
+    type State = ();
+
+    fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
+        Ok(())
+    }
+
+    fn handle_call(state: Self::State, _envelope: GenCallEnvelope) -> CallReply<Self::State> {
+        CallReply::Reply {
+            reply_term: EtfTerm::Atom(atom("alive")),
+            state,
+        }
+    }
+
+    fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {
+        CastReply::Continue { state }
+    }
+
+    fn handle_info(state: Self::State, _msg: EtfTerm) -> InfoReply<Self::State> {
+        InfoReply::Continue { state }
+    }
+}
+
+/// Resolve `name` to its pid, or `None`.
+fn whereis(sched: &Scheduler, name: &str) -> Option<ErlPid> {
+    match sched
+        .process_table()
+        .whereis_name(&AtomIndex::pack(atom(name), 0, 0))
+    {
+        Some(RegName::Pid(p)) => Some(p),
+        _ => None,
+    }
+}
+
+/// Poll `run_one` until `name` resolves to a pid satisfying `accept`, or panic.
+fn poll_until_pid(
+    sched: &mut Scheduler,
+    name: &str,
+    accept: impl Fn(&ErlPid) -> bool,
+    tries: usize,
+    what: &str,
+) -> ErlPid {
+    for _ in 0..tries {
+        let _ = sched.run_one();
+        if let Some(pid) = whereis(sched, name)
+            && accept(&pid)
+        {
+            return pid;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("{what}: `{name}` never satisfied the predicate within {tries} slots");
+}
+
+#[test]
+fn one_for_one_supervisor_restarts_a_crashed_child() {
+    let rt = runtime();
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+
+    // The child factory: spawn a `Worker` gen_server registered as `worker`.
+    // Called once per (re)start, on the scheduler thread, via the spawn seam.
+    let rt_handle = rt.handle().clone();
+    let factory: ChildFactory = Arc::new(move |sched: &mut Scheduler| {
+        spawn_gen_server::<Worker>(sched, atom("worker"), EtfTerm::Nil, &rt_handle)
+            .map_err(|e| format!("{e}"))
+    });
+
+    let spec = ChildSpec {
+        id: atom("worker"),
+        restart_type: RestartType::Permanent,
+        shutdown: Shutdown::BrutalKill,
+        child_type: ChildType::Worker,
+        modules: Modules::Dynamic,
+        significant: false,
+    };
+
+    let sup_pid = spawn_supervisor(
+        &mut sched,
+        Some(atom("test_sup")),
+        RestartStrategy::OneForOne,
+        5,
+        60,
+        vec![SupervisedChildSpec { spec, factory }],
+        rt.handle(),
+    );
+    assert_eq!(
+        whereis(&sched, "test_sup"),
+        Some(sup_pid.clone()),
+        "the supervisor registers under its name"
+    );
+
+    // The initial child spawns through the seam.
+    let pid1 = poll_until_pid(&mut sched, "worker", |_| true, 400, "initial start");
+
+    // Let the supervisor's monitor (HostOp::Monitor, pushed by the drive task
+    // after the factory returned) drain before crashing the child.
+    for _ in 0..40 {
+        let _ = sched.run_one();
+        std::thread::sleep(Duration::from_millis(3));
+    }
+
+    // Crash the child: an untrappable kill reaps it and fires the supervisor's
+    // monitor DOWN (the child gen_server traps exits, so `Kill` -- not a plain
+    // abnormal reason -- is what actually takes it down).
+    sched
+        .process_table_mut()
+        .exit_process(&pid1, ExitReason::Kill);
+
+    // The supervisor observes the DOWN and restarts the child: a FRESH pid under
+    // the same name (the observable restart).
+    let pid2 = poll_until_pid(
+        &mut sched,
+        "worker",
+        |p| p != &pid1,
+        400,
+        "restart after crash",
+    );
+    assert_ne!(
+        pid1, pid2,
+        "the restarted child must be a new process, not the dead one"
+    );
+
+    // And it is genuinely a live, callable gen_server (not a stale registration):
+    // its mailbox exists and drives.
+    assert!(
+        sched.process_table().is_alive(&pid2),
+        "the restarted child must be alive"
+    );
+
+    drop(rt);
+}
+
+#[test]
+fn supervisor_restarts_the_child_more_than_once() {
+    // Two successive crashes both restart (within the intensity window), proving
+    // the monitor is re-installed on each restart (not just once).
+    let rt = runtime();
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+
+    let rt_handle = rt.handle().clone();
+    let factory: ChildFactory = Arc::new(move |sched: &mut Scheduler| {
+        spawn_gen_server::<Worker>(sched, atom("worker2"), EtfTerm::Nil, &rt_handle)
+            .map_err(|e| format!("{e}"))
+    });
+    let spec = ChildSpec {
+        id: atom("worker2"),
+        restart_type: RestartType::Permanent,
+        shutdown: Shutdown::BrutalKill,
+        child_type: ChildType::Worker,
+        modules: Modules::Dynamic,
+        significant: false,
+    };
+    let _sup = spawn_supervisor(
+        &mut sched,
+        None,
+        RestartStrategy::OneForOne,
+        5,
+        60,
+        vec![SupervisedChildSpec { spec, factory }],
+        rt.handle(),
+    );
+
+    let mut prev = poll_until_pid(&mut sched, "worker2", |_| true, 400, "initial start");
+    for round in 0..2 {
+        // Let the (re-installed) monitor drain before crashing this instance.
+        for _ in 0..40 {
+            let _ = sched.run_one();
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        sched
+            .process_table_mut()
+            .exit_process(&prev, ExitReason::Kill);
+        let next = poll_until_pid(
+            &mut sched,
+            "worker2",
+            |p| p != &prev,
+            400,
+            "restart after crash",
+        );
+        assert_ne!(prev, next, "round {round}: restart mints a new pid");
+        prev = next;
+    }
+
+    drop(rt);
+}
