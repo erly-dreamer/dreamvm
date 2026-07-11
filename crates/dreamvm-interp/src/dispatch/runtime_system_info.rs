@@ -1351,11 +1351,12 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
 
         // `allocator` -- OTP shape `{Allocator, Version, Features, Settings}`
         // (erl_bif_info.c::system_info_1 `am_allocator`). DREAM's allocator is
-        // not ERTS alloc_util, so we report an honest 4-tuple: a `dream`
-        // allocator name, an empty version, and no features/settings. The
-        // alloc-name list lives separately in `alloc_util_allocators`.
+        // not ERTS alloc_util, so we report an honest 4-tuple: a `dreamvm`
+        // allocator name (Erlang-visible names are `dreamvm` -- the A0 naming
+        // law), an empty version, and no features/settings. The alloc-name
+        // list lives separately in `alloc_util_allocators`.
         "allocator" => Some(tuple(vec![
-            atom("dream"),
+            atom("dreamvm"),
             Term::nil(),
             Term::nil(),
             Term::nil(),

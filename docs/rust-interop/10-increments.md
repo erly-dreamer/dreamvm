@@ -109,7 +109,13 @@ sequences them.
   init-returns-fast contract, load-bearing for faithful ports); VERIFY
   the supervisor core carries OTP-24 `significant`/`auto_shutdown`
   (3 modes) + dynamic children (simple_one_for_one/DynamicSupervisor
-  shape) -- close any gap found (erly is ours). [M]
+  shape) -- close any gap found (erly is ours). A6 wiring note: the
+  shipped `arm_native_timer`/`access_native_timer` ops use the
+  EXECUTING process as owner implicitly; erly's `NodeSubstrate`
+  passes `owner` explicitly, and the core always arms as self, so
+  owner == self maps cleanly -- if a consumer ever needs
+  owner != executing-process, the op grows an explicit owner param
+  then, not before. [M]
 - **C2 (CP) `Delivery` + `ReplyTo` + `Request`/`ServiceClient` +
   `recv_refs`.** The messaging surface. The `Delivery`/`Request`/
   channel-alias half is usable from the async tier immediately; the
@@ -128,7 +134,14 @@ sequences them.
 - **C3 (CP) `eval` + the `Node` handle.** The eval helper (alias reply,
   monitor, teardown -- R4), `Node::{send, call, eval, spawn}` + blocking
   twins, bounded ingress as its consumer. Ships WITH the eval bench;
-  its number replaces the estimate in `06-imports.md`. [M]
+  its number replaces the estimate in `06-imports.md`. Notes from the
+  A3/A4 substrate landings: (1) channel aliases have NO owner-exit
+  sweep -- the eval helper's timeout path MUST explicitly unregister
+  its channel alias or a timed-out caller leaks a registry entry;
+  (2) the bounded ingress lane has no idle-wake `Notify` yet
+  (worst-case external-op latency is the <=10ms idle-park backstop)
+  -- C3 wires one mirroring `socket_delivery_notify` if it wants
+  sub-backstop latency. [M]
 - **C4 (CP) Typed imports.** `#[beam_module]`/`#[import]`,
   `ImportError`, boot validation, reload re-check + stale-imports
   table, STRICT mode flag. [M]
