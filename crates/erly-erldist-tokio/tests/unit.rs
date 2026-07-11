@@ -258,6 +258,43 @@ async fn acceptor_accumulates_all_missing_mandatory_flags() {
     );
 }
 
+// A no-EPMD listener is bound with a placeholder creation (the caller
+// cannot reach a real EPMD). Under a custom `-epmd_module`, the module's
+// `register_node/3` returns the authoritative creation, which the dist layer
+// stamps via `set_creation` before the accept loop consumes `local`. This
+// verifies the stamp reaches the identity every accepted connection clones.
+#[tokio::test]
+async fn no_epmd_listener_adopts_registered_creation() {
+    const PLACEHOLDER_CREATION: u32 = 1;
+    const REGISTERED_CREATION: u32 = 0x0BAD_CAFE;
+
+    let local = HandshakeIdentity::new(
+        NodeName::parse("acceptor@127.0.0.1").expect("valid"),
+        PLACEHOLDER_CREATION,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    );
+    let bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("valid addr");
+
+    let mut listener = bind_without_epmd(&local, COOKIE, bind_addr, AcceptOptions::default())
+        .await
+        .expect("bind");
+
+    assert_eq!(
+        listener.creation(),
+        PLACEHOLDER_CREATION,
+        "before registration the listener advertises the bind-time placeholder"
+    );
+
+    listener.set_creation(REGISTERED_CREATION);
+
+    assert_eq!(
+        listener.creation(),
+        REGISTERED_CREATION,
+        "after -epmd_module register_node, inbound handshakes advertise the registered creation"
+    );
+}
+
 #[tokio::test]
 async fn acceptor_rejects_dynamic_name_without_assigner() {
     let local = HandshakeIdentity::new(

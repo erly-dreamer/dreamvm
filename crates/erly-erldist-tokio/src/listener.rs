@@ -351,6 +351,42 @@ impl DistListenerNoEpmd {
         self.accept_predicate = Arc::from(predicate);
     }
 
+    /// The creation counter every accepted connection will advertise.
+    ///
+    /// See [`DistListener::creation`] for the full role. On the no-EPMD path
+    /// the value starts as whatever [`bind_without_epmd`]'s caller supplied
+    /// (a bind-time placeholder when EPMD is managed externally); a custom
+    /// `-epmd_module` registration adopts the registrar's assigned creation
+    /// via [`set_creation`](Self::set_creation).
+    pub fn creation(&self) -> u32 {
+        self.local.creation()
+    }
+
+    /// Adopt the creation assigned by an external registrar.
+    ///
+    /// [`bind_without_epmd`] cannot reach a real EPMD, so the listener is
+    /// bound with a placeholder creation. When distribution runs under a
+    /// custom `-epmd_module`, the module's `register_node/3` returns the
+    /// authoritative `{ok, Creation}`; stamping it here makes every
+    /// subsequently-accepted inbound handshake advertise the registered
+    /// creation instead of the placeholder, matching the EPMD-backed
+    /// [`bind`] path (which adopts it internally at registration time).
+    ///
+    /// Must be called BEFORE the accept loop consumes `local` -- each
+    /// `accept*` clones `self.local` into the handshake, so a later change
+    /// only affects connections accepted after the call.
+    ///
+    /// # OTP citation
+    ///
+    /// `lib/kernel/src/net_kernel.erl` `set_node(Node, Creation)` adopts the
+    /// creation the EPMD callback (`erl_epmd:register_node/3`, or the
+    /// `-epmd_module` replacement) returned; `erts_internal:get_creation()`
+    /// then serves it to `dist_util:send_challenge` and the external term
+    /// encoder (`NEW_PID_EXT`).
+    pub fn set_creation(&mut self, creation: u32) {
+        self.local.set_creation(creation);
+    }
+
     /// Accept the next incoming connection.
     pub async fn accept(&mut self) -> Result<DistConnection, DistTokioError> {
         self.accept_handshake().await?.complete().await

@@ -1,2 +1,2 @@
-[alias]
-xtask = "run --quiet -p xtask --"
+[build]
+target-dir = "/home/devuser/erly-epmd-creation-disk"

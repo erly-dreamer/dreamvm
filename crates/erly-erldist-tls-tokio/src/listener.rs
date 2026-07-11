@@ -293,6 +293,24 @@ impl TlsDistListenerNoEpmd {
         self.actual_port
     }
 
+    /// The creation counter every accepted connection will advertise.
+    pub fn creation(&self) -> u32 {
+        self.local.creation()
+    }
+
+    /// Adopt the creation assigned by an external registrar.
+    ///
+    /// The TLS twin of [`DistListenerNoEpmd::set_creation`][twin]: when a
+    /// `-epmd_module` + TLS-dist node registers, stamp the registrar's
+    /// assigned creation so inbound handshakes advertise it rather than the
+    /// bind-time placeholder. Must be called before the accept loop clones
+    /// `local` into a handshake.
+    ///
+    /// [twin]: erly_erldist_tokio::DistListenerNoEpmd::set_creation
+    pub fn set_creation(&mut self, creation: u32) {
+        self.local.set_creation(creation);
+    }
+
     /// Accept the next incoming TLS distribution connection.
     pub async fn accept(&mut self) -> Result<TlsDistConnection, TlsDistTokioError> {
         let (tcp, peer_addr) = self
