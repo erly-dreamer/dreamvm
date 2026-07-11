@@ -107,7 +107,7 @@ pub(crate) fn flatten_iodata(term: &Term) -> Result<Cow<'_, [u8]>, Exception> {
         // its byte backing instead of copying it into a fresh `Vec` -- the term
         // outlives the BIF call, so the slice is valid for the whole body. This
         // mirrors `dreamvm-bif-jiffy`'s `decode_input_bytes` and the zero-copy
-        // `FromTerm for &[u8]` in `dreamvm-nif`. A non-byte-aligned bitstring is
+        // `DecodeRef for &[u8]` in `dreamvm-nif`. A non-byte-aligned bitstring is
         // `ReprView::BitBinary`, not `Binary`, so it correctly falls through to
         // `badarg` below (`iolist_to_binary/1` rejects it).
         ReprView::Binary(v) => Ok(Cow::Borrowed(v)),

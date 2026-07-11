@@ -562,7 +562,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
                     &pat_type.ty,
                     "a dirty BIF (schedule = \"dirty_*\") argument must be an OWNED type \
                      (e.g. `Vec<u8>`, `String`, `i64`): the value is decoded via \
-                     `dreamvm_nif::FromTerm` and moved onto the blocking pool, so a borrowed \
+                     `dreamvm_nif::Decode` and moved onto the blocking pool, so a borrowed \
                      parameter cannot cross the thread boundary. Take the owned type instead.",
                 ));
             }
@@ -1022,7 +1022,7 @@ fn build_shim_fn(
 /// cancellable trap. The generated shim:
 ///
 /// 1. Decodes each Erlang argument to its declared OWNED type via
-///    [`dreamvm_nif::FromTerm`] **on the scheduler thread**, before any thread
+///    [`dreamvm_nif::Decode`] **on the scheduler thread**, before any thread
 ///    handoff. A decode failure short-circuits to `error:badarg`. Owned values
 ///    (`Vec<u8>`, `String`, `i64`, ...) are `Send + 'static`, so they can cross
 ///    the thread boundary safely; borrowed parameters are rejected at
@@ -1053,16 +1053,32 @@ fn build_dirty_shim_fn(
     arity: u32,
     is_result: bool,
 ) -> TokenStream2 {
-    // Owned-arg decode, on the scheduler thread. The `#ty` annotation drives
-    // `FromTerm` impl selection; `TermError` folds to `error:badarg` via
-    // `From<TermError> for Exception`.
+    // Typed-arg decode, on the scheduler thread. The `#ty` annotation drives
+    // impl selection; `ConvError` folds to `error:badarg` via
+    // `From<ConvError> for Exception`. Trait dispatch is SYNTACTIC on the
+    // declared type (v0.8 B1's Decode/DecodeRef split): a reference type
+    // (`&[u8]`, `&str`) IS the zero-copy borrowed set and decodes via
+    // `DecodeRef`; every other type is owned and decodes via `Decode`.
     let arg_decodes: Vec<TokenStream2> = erlang_param_names
         .iter()
         .zip(erlang_param_types.iter())
         .enumerate()
         .map(|(i, (name, ty))| {
+            let decode_call = if matches!(ty, Type::Reference(_)) {
+                quote! {
+                    ::dreamvm_nif::DecodeRef::decode_ref(
+                        ::dreamvm_nif::TermRef::new(&args[#i]),
+                    )
+                }
+            } else {
+                quote! {
+                    ::dreamvm_nif::Decode::decode(
+                        ::dreamvm_nif::TermRef::new(&args[#i]),
+                    )
+                }
+            };
             quote! {
-                let #name: #ty = match ::dreamvm_nif::FromTerm::from_term(&args[#i]) {
+                let #name: #ty = match #decode_call {
                     ::std::result::Result::Ok(__v) => __v,
                     ::std::result::Result::Err(__e) => {
                         return ::dreamvm_error::NativeOutcome::Except(

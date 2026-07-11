@@ -483,7 +483,7 @@ static NESTED_HO_BIF_TEST_BEAM: &[u8] = include_bytes!("../fixtures/nested_ho_bi
 
 // NIF-2 typed-conversion dogfood: echo/1 round-trips any term; make_point/2
 // builds a map the Erlang way; sum_point/1 consumes a map. Lets dreamvm-nif's
-// FromTerm/IntoTerm dogfood a real VM round-trip (ADR 0025).
+// Decode/Encode dogfood a real VM round-trip (ADR 0025).
 static NIF_CONVERT_FIXTURE_BEAM: &[u8] = include_bytes!("../fixtures/nif_convert_fixture.beam");
 
 // NIF-3 resource dogfood: echo/1 round-trips a Rust-built Resource<T> term

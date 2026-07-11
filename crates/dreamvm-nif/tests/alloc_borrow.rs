@@ -9,14 +9,14 @@
 //! A borrow that pointed at a fresh copy would allocate AND fail this check, so
 //! pointer identity subsumes the allocation-count assertion.
 
-use dreamvm_nif::{FromTerm, IntoTerm};
+use dreamvm_nif::{Decode, DecodeRef, EncodeExt, TermRef};
 
 #[test]
 fn u8_slice_decode_aliases_the_source_backing() {
-    let term = b"the quick brown fox jumps".as_slice().into_term();
+    let term = b"the quick brown fox jumps".to_vec().to_term();
     let backing = term.as_binary().expect("binary term");
 
-    let decoded = <&[u8]>::from_term(&term).expect("binary decodes as &[u8]");
+    let decoded = <&[u8]>::decode_ref(TermRef::new(&term)).expect("binary decodes as &[u8]");
 
     assert_eq!(
         decoded.as_ptr(),
@@ -28,10 +28,10 @@ fn u8_slice_decode_aliases_the_source_backing() {
 
 #[test]
 fn str_decode_aliases_the_source_backing() {
-    let term = "utf8 payload with no copy".as_bytes().into_term();
+    let term = "utf8 payload with no copy".as_bytes().to_vec().to_term();
     let backing = term.as_binary().expect("binary term");
 
-    let decoded = <&str>::from_term(&term).expect("binary decodes as &str");
+    let decoded = <&str>::decode_ref(TermRef::new(&term)).expect("binary decodes as &str");
 
     assert_eq!(
         decoded.as_bytes().as_ptr(),
@@ -45,10 +45,10 @@ fn str_decode_aliases_the_source_backing() {
 fn owned_decode_copies_out_a_distinct_buffer() {
     // The contrast: the owned counterparts DO allocate a fresh buffer (they are
     // not part of the zero-copy set), so their pointer differs from the source.
-    let term = b"distinct backing".as_slice().into_term();
+    let term = b"distinct backing".to_vec().to_term();
     let backing = term.as_binary().expect("binary term");
 
-    let owned = Vec::<u8>::from_term(&term).expect("binary decodes as Vec<u8>");
+    let owned = Vec::<u8>::decode(TermRef::new(&term)).expect("binary decodes as Vec<u8>");
 
     assert_eq!(owned.as_slice(), backing);
     assert_ne!(

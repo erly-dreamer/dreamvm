@@ -35,7 +35,7 @@ use std::alloc::System;
 use std::hint::black_box;
 
 use criterion::{Criterion, Throughput};
-use dreamvm_nif::{FromTerm, IntoTerm};
+use dreamvm_nif::{Decode, DecodeRef, EncodeExt, TermRef};
 use dreamvm_term::Term;
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 
@@ -71,7 +71,7 @@ fn int_term() -> Term {
     Term::int(1_000_000)
 }
 fn bool_term() -> Term {
-    bool::into_term(true)
+    true.to_term()
 }
 fn float_term() -> Term {
     Term::float(12_345.5)
@@ -89,54 +89,54 @@ fn alloc_asserts() {
         let i = int_term();
         let bl = bool_term();
         let fl = float_term();
-        black_box(<&[u8]>::from_term(&b).unwrap());
-        black_box(<&str>::from_term(&s).unwrap());
-        black_box(Vec::<u8>::from_term(&b).unwrap());
-        black_box(String::from_term(&s).unwrap());
-        black_box(u64::from_term(&i).unwrap());
-        black_box(i64::from_term(&i).unwrap());
-        black_box(bool::from_term(&bl).unwrap());
-        black_box(f64::from_term(&fl).unwrap());
-        black_box(vec![1u8, 2, 3].into_term());
-        black_box(1_234_567_i64.into_term());
-        black_box("abc".into_term());
+        black_box(<&[u8]>::decode_ref(TermRef::new(&b)).unwrap());
+        black_box(<&str>::decode_ref(TermRef::new(&s)).unwrap());
+        black_box(Vec::<u8>::decode(TermRef::new(&b)).unwrap());
+        black_box(String::decode(TermRef::new(&s)).unwrap());
+        black_box(u64::decode(TermRef::new(&i)).unwrap());
+        black_box(i64::decode(TermRef::new(&i)).unwrap());
+        black_box(bool::decode(TermRef::new(&bl)).unwrap());
+        black_box(f64::decode(TermRef::new(&fl)).unwrap());
+        black_box(vec![1u8, 2, 3].to_term());
+        black_box(1_234_567_i64.to_term());
+        black_box("abc".to_owned().to_term());
     }
 
     // --- borrow decodes: the zero-copy invariant (EXACTLY ZERO allocs) ---
     let b = bin_term();
-    let (n, v) = count_allocs(|| <&[u8]>::from_term(&b).unwrap());
+    let (n, v) = count_allocs(|| <&[u8]>::decode_ref(TermRef::new(&b)).unwrap());
     assert_eq!(n, 0, "decode &[u8] must be zero-copy (0 allocs), got {n}");
     black_box(v);
 
     let s = str_term();
-    let (n, v) = count_allocs(|| <&str>::from_term(&s).unwrap());
+    let (n, v) = count_allocs(|| <&str>::decode_ref(TermRef::new(&s)).unwrap());
     assert_eq!(n, 0, "decode &str must be zero-copy (0 allocs), got {n}");
     black_box(v);
 
     // --- scalar decodes off immediates: also zero ---
     let i = int_term();
-    let (n, _) = count_allocs(|| u64::from_term(&i).unwrap());
+    let (n, _) = count_allocs(|| u64::decode(TermRef::new(&i)).unwrap());
     assert_eq!(n, 0, "decode u64 off a smallint must be 0 allocs, got {n}");
-    let (n, _) = count_allocs(|| i64::from_term(&i).unwrap());
+    let (n, _) = count_allocs(|| i64::decode(TermRef::new(&i)).unwrap());
     assert_eq!(n, 0, "decode i64 off a smallint must be 0 allocs, got {n}");
     let bl = bool_term();
-    let (n, _) = count_allocs(|| bool::from_term(&bl).unwrap());
+    let (n, _) = count_allocs(|| bool::decode(TermRef::new(&bl)).unwrap());
     assert_eq!(
         n, 0,
         "decode bool must be 0 allocs (content compare), got {n}"
     );
     let fl = float_term();
-    let (n, _) = count_allocs(|| f64::from_term(&fl).unwrap());
+    let (n, _) = count_allocs(|| f64::decode(TermRef::new(&fl)).unwrap());
     assert_eq!(n, 0, "decode f64 must be 0 allocs, got {n}");
 
     // --- owned decodes: exactly one owning copy, no hidden second buffer ---
-    let (n, v) = count_allocs(|| Vec::<u8>::from_term(&b).unwrap());
+    let (n, v) = count_allocs(|| Vec::<u8>::decode(TermRef::new(&b)).unwrap());
     assert_eq!(
         n, 1,
         "decode Vec<u8> must be exactly 1 alloc (the copy), got {n}"
     );
     black_box(v);
-    let (n, v) = count_allocs(|| String::from_term(&s).unwrap());
+    let (n, v) = count_allocs(|| String::decode(TermRef::new(&s)).unwrap());
     assert_eq!(
         n, 1,
         "decode String must be exactly 1 alloc (the copy), got {n}"
@@ -145,7 +145,7 @@ fn alloc_asserts() {
 
     // --- encodes: FIXED pinned counts (regression net, not a perf claim) ---
     // An immediate integer encodes with no heap term at all.
-    let (n, v) = count_allocs(|| 9_876_i64.into_term());
+    let (n, v) = count_allocs(|| 9_876_i64.to_term());
     assert_eq!(
         n, 0,
         "encode i64 (immediate smallint) must be 0 allocs, got {n}"
@@ -154,13 +154,13 @@ fn alloc_asserts() {
     // Encoding bytes builds a heap (arc) binary term. The exact count is pinned
     // to the current term model; an intentional change re-pins it here.
     let payload = vec![0u8; 256];
-    let (n, v) = count_allocs(|| payload.into_term());
+    let (n, v) = count_allocs(|| payload.to_term());
     assert_eq!(
         n, ENCODE_BYTES_ALLOCS,
         "encode Vec<u8> alloc count drifted: got {n}"
     );
     black_box(v);
-    let (n, v) = count_allocs(|| STR_INPUT.into_term());
+    let (n, v) = count_allocs(|| STR_INPUT.to_owned().to_term());
     assert_eq!(
         n, ENCODE_STR_ALLOCS,
         "encode &str alloc count drifted: got {n}"
@@ -187,19 +187,19 @@ fn bench_decode(c: &mut Criterion) {
     let mut g = c.benchmark_group("b2b3_decode");
     g.throughput(Throughput::Elements(1));
     g.bench_function("borrow_bytes", |bch| {
-        bch.iter(|| black_box(<&[u8]>::from_term(black_box(&b)).unwrap()))
+        bch.iter(|| black_box(<&[u8]>::decode_ref(TermRef::new(black_box(&b))).unwrap()))
     });
     g.bench_function("borrow_str", |bch| {
-        bch.iter(|| black_box(<&str>::from_term(black_box(&s)).unwrap()))
+        bch.iter(|| black_box(<&str>::decode_ref(TermRef::new(black_box(&s))).unwrap()))
     });
     g.bench_function("owned_vec", |bch| {
-        bch.iter(|| black_box(Vec::<u8>::from_term(black_box(&b)).unwrap()))
+        bch.iter(|| black_box(Vec::<u8>::decode(TermRef::new(black_box(&b))).unwrap()))
     });
     g.bench_function("owned_string", |bch| {
-        bch.iter(|| black_box(String::from_term(black_box(&s)).unwrap()))
+        bch.iter(|| black_box(String::decode(TermRef::new(black_box(&s))).unwrap()))
     });
     g.bench_function("scalar_u64", |bch| {
-        bch.iter(|| black_box(u64::from_term(black_box(&i)).unwrap()))
+        bch.iter(|| black_box(u64::decode(TermRef::new(black_box(&i))).unwrap()))
     });
     g.finish();
 }
@@ -210,10 +210,10 @@ fn bench_encode(c: &mut Criterion) {
     let mut g = c.benchmark_group("b2b3_encode");
     g.throughput(Throughput::Elements(1));
     g.bench_function("int_immediate", |bch| {
-        bch.iter(|| black_box(black_box(9_876_i64).into_term()))
+        bch.iter(|| black_box(black_box(9_876_i64).to_term()))
     });
     g.bench_function("bytes_arc", |bch| {
-        bch.iter(|| black_box(black_box(payload.clone()).into_term()))
+        bch.iter(|| black_box(black_box(payload.clone()).to_term()))
     });
     g.finish();
 }

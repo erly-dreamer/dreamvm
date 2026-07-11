@@ -553,7 +553,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("dreamvm-atom-table", 5),
         ("dreamvm-bif-traits", 5),
         ("dreamvm-error", 5),
-        // v0.7 NIF-2: the typed conversion layer (FromTerm/IntoTerm). Deps:
+        // v0.7 NIF-2: the typed conversion layer (Decode/Encode since v0.8 B1). Deps:
         // dreamvm-term (L4) + dreamvm-error (L5, same-layer DAG) + erly-symbols.
         // Env-free and process-tier-free -- the public NIF-author conversion
         // surface, deliberately BELOW dreamvm-bif-traits so the #[bif] macro may

@@ -1,4 +1,4 @@
-//! NIF-2 dogfood: round-trip `dreamvm-nif`'s `FromTerm`/`IntoTerm` through a
+//! NIF-2 dogfood: round-trip `dreamvm-nif`'s `Decode`/`Encode` through a
 //! REAL headless VM and a committed `.beam` fixture (ADR 0008, ADR 0025). No
 //! hand-built expected terms where a VM-built one proves more: `make_point/2`
 //! constructs the map in Erlang, so decoding it exercises the derive against a
@@ -6,10 +6,10 @@
 //!
 //! A native-crate author can read this as the worked conversion example.
 
-use dreamvm_nif::{FromTerm, IntoTerm};
+use dreamvm_nif::{Decode, DecodeRef, Encode, EncodeExt, TermRef};
 use dreamvm_test::{Term, Vm};
 
-#[derive(Debug, PartialEq, FromTerm, IntoTerm)]
+#[derive(Debug, PartialEq, Decode, Encode)]
 struct Point {
     x: i64,
     y: i64,
@@ -22,36 +22,39 @@ fn loaded_vm() -> Vm {
     vm
 }
 
-/// Encode a Rust value with `IntoTerm`, pass it through `echo/1`, decode the
-/// result with `FromTerm` -- the full boundary both ways over real bytecode.
+/// Encode a Rust value with `Encode`, pass it through `echo/1`, decode the
+/// result with `Decode` -- the full boundary both ways over real bytecode.
 #[test]
 fn scalar_and_binary_round_trip_through_echo() {
     let vm = loaded_vm();
 
-    let n = i64::from_term(
-        &vm.call(
-            "nif_convert_fixture",
-            "echo",
-            &[1_234_567_890i64.into_term()],
-        )
-        .expect("echo/1"),
-    )
+    let n = i64::decode(TermRef::new(
+        &vm.call("nif_convert_fixture", "echo", &[1_234_567_890i64.to_term()])
+            .expect("echo/1"),
+    ))
     .expect("decode i64");
     assert_eq!(n, 1_234_567_890);
 
     let got = vm
-        .call("nif_convert_fixture", "echo", &["hello nif".into_term()])
+        .call(
+            "nif_convert_fixture",
+            "echo",
+            &["hello nif".to_owned().to_term()],
+        )
         .expect("echo/1");
     // The VM handed back its own binary; decode it zero-copy as &str.
-    assert_eq!(<&str>::from_term(&got).expect("decode &str"), "hello nif");
     assert_eq!(
-        <&[u8]>::from_term(&got).expect("decode &[u8]"),
+        <&str>::decode_ref(TermRef::new(&got)).expect("decode &str"),
+        "hello nif"
+    );
+    assert_eq!(
+        <&[u8]>::decode_ref(TermRef::new(&got)).expect("decode &[u8]"),
         b"hello nif"
     );
 }
 
 /// Decode a map the Erlang side built (`make_point/2`) with the derived
-/// `FromTerm` -- proves the derive's map-key atom matching works against real
+/// `Decode` -- proves the derive's map-key atom matching works against real
 /// VM-tabled atoms, not just Rust-constructed ones.
 #[test]
 fn derived_decode_reads_a_vm_constructed_map() {
@@ -61,23 +64,23 @@ fn derived_decode_reads_a_vm_constructed_map() {
         .call(
             "nif_convert_fixture",
             "make_point",
-            &[3i64.into_term(), 4i64.into_term()],
+            &[3i64.to_term(), 4i64.to_term()],
         )
         .expect("make_point/2");
     assert!(map.is_map(), "Erlang built a map");
 
-    let point = Point::from_term(&map).expect("derive decodes the VM map");
+    let point = Point::decode(TermRef::new(&map)).expect("derive decodes the VM map");
     assert_eq!(point, Point { x: 3, y: 4 });
 }
 
-/// Encode a Rust struct with the derived `IntoTerm` and hand it to Erlang,
+/// Encode a Rust struct with the derived `Encode` and hand it to Erlang,
 /// which pattern-matches the map (`sum_point/1`) -- proves the encoded map
 /// SHAPE is what Erlang expects, closing the round trip from the other side.
 #[test]
 fn derived_encode_is_consumed_by_erlang() {
     let vm = loaded_vm();
 
-    let arg = Point { x: 20, y: 22 }.into_term();
+    let arg = Point { x: 20, y: 22 }.to_term();
     let sum = vm
         .call("nif_convert_fixture", "sum_point", &[arg])
         .expect("sum_point/1 must accept the derived map");

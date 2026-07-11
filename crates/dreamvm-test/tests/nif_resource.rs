@@ -6,7 +6,7 @@
 //! poison, drop-catch, counting) are constructed-input tested in
 //! `dreamvm-resources/tests/nif_resource_lifecycle.rs`.
 
-use dreamvm_nif::{FromTerm, IntoTerm, Resource, resource, resource_info_all};
+use dreamvm_nif::{Decode, EncodeExt, Resource, TermRef, resource, resource_info_all};
 use dreamvm_test::{Term, Vm};
 
 /// A first-party NIF resource, declared with the `#[resource]` attribute (which
@@ -32,7 +32,7 @@ fn resource_term_round_trips_through_bytecode_and_decodes_typed() {
     let vm = loaded_vm();
 
     let ticket = Resource::new_nif(Ticket { seat: 42 });
-    let term = ticket.clone().into_term();
+    let term = ticket.clone().to_term();
     assert!(term.is_resource(), "encoded to a resource term");
 
     let echoed = vm
@@ -43,7 +43,7 @@ fn resource_term_round_trips_through_bytecode_and_decodes_typed() {
         "the VM handed the resource back opaque"
     );
 
-    let decoded = Resource::<Ticket>::from_term(&echoed).expect("typed decode");
+    let decoded = Resource::<Ticket>::decode(TermRef::new(&echoed)).expect("typed decode");
     let seat = decoded.with_value(|t| t.seat).expect("resource live");
     assert_eq!(
         seat, 42,
@@ -52,7 +52,7 @@ fn resource_term_round_trips_through_bytecode_and_decodes_typed() {
 }
 
 /// Decoding a resource term to the wrong `T` is a clean `badarg`-class decode
-/// failure (`TermError`), never a wrong-typed handle.
+/// failure (`ConvError`), never a wrong-typed handle.
 #[test]
 fn wrong_typed_decode_of_resource_term_fails() {
     #[resource(name = "other_ticket")]
@@ -61,11 +61,11 @@ fn wrong_typed_decode_of_resource_term_fails() {
     let vm = loaded_vm();
     let res = Resource::new_nif(Ticket { seat: 1 });
     let echoed = vm
-        .call("nif_resource_fixture", "echo", &[res.into_term()])
+        .call("nif_resource_fixture", "echo", &[res.to_term()])
         .expect("echo/1");
 
     assert!(
-        Resource::<Other>::from_term(&echoed).is_err(),
+        Resource::<Other>::decode(TermRef::new(&echoed)).is_err(),
         "a Ticket resource term must not decode as an Other resource"
     );
 }
@@ -111,7 +111,7 @@ fn dream_resource_info_by_name() {
     let count = vm
         .call("nif_resource_fixture", "resource_info", &[name])
         .expect("resource_info/1 for a known type");
-    let n = i64::from_term(&count).expect("count is an integer");
+    let n = i64::decode(TermRef::new(&count)).expect("count is an integer");
     assert!(n >= 1, "known type has a live count, got {n}");
 
     let unknown = Term::atom(erly_symbols::Atom::known("definitely_not_a_resource"));
@@ -126,12 +126,8 @@ fn dream_resource_info_by_name() {
 
     // A non-atom argument is a caller type error.
     assert!(
-        vm.call(
-            "nif_resource_fixture",
-            "resource_info",
-            &[123i64.into_term()]
-        )
-        .is_err(),
+        vm.call("nif_resource_fixture", "resource_info", &[123i64.to_term()])
+            .is_err(),
         "a non-atom argument to resource_info/1 is badarg"
     );
 }

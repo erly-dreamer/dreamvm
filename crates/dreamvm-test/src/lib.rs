@@ -36,7 +36,7 @@ use dreamvm_code_server::{CodePath, CodePathSources};
 pub use dreamvm::{Term, VmError};
 /// The shipped codec traits, re-exported so an out-of-tree consumer depends
 /// only on `dreamvm-test` to build args and decode results.
-pub use dreamvm_nif::{FromTerm, IntoTerm};
+pub use dreamvm_nif::{ConvError, Decode, DecodeRef, Encode, TermRef};
 /// The `#[dreamvm_test::test]` attribute (see [`Vm::boot_test`]).
 pub use dreamvm_test_macro::test;
 
@@ -57,8 +57,8 @@ pub enum TestVmError {
     Vm(#[from] VmError),
 
     /// [`Vm::decode`] could not decode a term into the requested Rust type
-    /// (the shipped `FromTerm` codec reported a shape mismatch). The message is
-    /// the codec's own `TermError` rendering.
+    /// (the shipped `Decode` codec reported a shape mismatch). The message is
+    /// the codec's own `ConvError` rendering.
     #[error("decode error: {0}")]
     Decode(String),
 
@@ -204,19 +204,19 @@ impl Vm {
     }
 
     /// **Experimental (E3b tier).** Decode a [`Term`] into a Rust value `T`
-    /// through the shipped `dreamvm-nif` codec ([`FromTerm`]) -- the SAME
+    /// through the shipped `dreamvm-nif` codec ([`Decode`]) -- the SAME
     /// conversion a native `#[bif]` / import body uses, so a test decodes a
     /// VM-produced term exactly as production native code would.
     ///
-    /// A thin convenience over [`FromTerm::from_term`], surfaced on the VM so a
+    /// A thin convenience over [`Decode::decode`], surfaced on the VM so a
     /// consumer depends only on `dreamvm-test` for the round trip:
     /// `let p: Point = vm.decode(&vm.call("m", "f", &args)?)?;`.
     ///
     /// # Errors
     ///
     /// [`TestVmError::Decode`] when `term` does not match `T`'s shape.
-    pub fn decode<'a, T: FromTerm<'a>>(&self, term: &'a Term) -> Result<T, TestVmError> {
-        T::from_term(term).map_err(|e| TestVmError::Decode(e.to_string()))
+    pub fn decode<T: Decode>(&self, term: &Term) -> Result<T, TestVmError> {
+        T::decode(TermRef::new(term)).map_err(|e| TestVmError::Decode(e.to_string()))
     }
 
     /// **Experimental (E3b tier).** Boot a headless VM, hand it to `f`, and

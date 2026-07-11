@@ -1,4 +1,5 @@
-//! `#[derive(FromTerm, IntoTerm)]` for `dreamvm-nif` (ADR 0025, NIF-2).
+//! `#[derive(Decode, Encode)]` for `dreamvm-nif` (ADR 0025 NIF-2; renamed to
+//! the v0.8 codec trait names at increment B1).
 //!
 //! Container shapes:
 //!
@@ -71,9 +72,9 @@ fn to_snake_case(s: &str) -> String {
     out
 }
 
-/// Derive `IntoTerm`: encode this type into a `Term`. See the crate docs for
+/// Derive `Encode`: encode this type into the term sink. See the crate docs for
 /// the container/field/variant `#[term(...)]` options.
-#[proc_macro_derive(IntoTerm, attributes(term))]
+#[proc_macro_derive(Encode, attributes(term))]
 pub fn derive_into_term(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     expand_into_term(input)
@@ -81,9 +82,9 @@ pub fn derive_into_term(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Derive `FromTerm`: decode this type out of a borrowed `Term`. See the crate
+/// Derive `Decode`: decode this type out of a borrowed term view. See the crate
 /// docs for the container/field/variant `#[term(...)]` options.
-#[proc_macro_derive(FromTerm, attributes(term))]
+#[proc_macro_derive(Decode, attributes(term))]
 pub fn derive_from_term(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     expand_from_term(input)
@@ -187,15 +188,15 @@ fn expand_into_term(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream>
         Data::Union(_) => {
             return Err(syn::Error::new(
                 input.span(),
-                "FromTerm/IntoTerm cannot be derived for unions",
+                "Decode/Encode cannot be derived for unions",
             ));
         }
     };
 
     Ok(quote! {
-        impl #impl_generics ::dreamvm_nif::IntoTerm for #ident #ty_generics #where_clause {
-            fn into_term(self) -> ::dreamvm_nif::__private::Term {
-                #body
+        impl #impl_generics ::dreamvm_nif::Encode for #ident #ty_generics #where_clause {
+            fn encode(&self, __b: &mut ::dreamvm_nif::TermBuilder) {
+                __b.produce(#body)
             }
         }
     })
@@ -215,7 +216,7 @@ fn into_term_struct(
                 }
                 for f in &named.named {
                     let id = f.ident.as_ref().unwrap();
-                    elems.push(quote! { ::dreamvm_nif::__private::encode(self.#id) });
+                    elems.push(quote! { ::dreamvm_nif::__private::encode(&self.#id) });
                 }
                 Ok(quote! { ::dreamvm_nif::__private::tuple(::std::vec![ #(#elems),* ]) })
             } else {
@@ -227,7 +228,7 @@ fn into_term_struct(
                     pairs.push(quote! {
                         (
                             ::dreamvm_nif::__private::atom(#key),
-                            ::dreamvm_nif::__private::encode(self.#id),
+                            ::dreamvm_nif::__private::encode(&self.#id),
                         )
                     });
                 }
@@ -241,13 +242,13 @@ fn into_term_struct(
             }
             for (i, _) in unnamed.unnamed.iter().enumerate() {
                 let idx = syn::Index::from(i);
-                elems.push(quote! { ::dreamvm_nif::__private::encode(self.#idx) });
+                elems.push(quote! { ::dreamvm_nif::__private::encode(&self.#idx) });
             }
             Ok(quote! { ::dreamvm_nif::__private::tuple(::std::vec![ #(#elems),* ]) })
         }
         Fields::Unit => Err(syn::Error::new(
             fields.span(),
-            "IntoTerm on a unit struct is not supported; use an enum unit variant or a map",
+            "Encode on a unit struct is not supported; use an enum unit variant or a map",
         )),
     }
 }
@@ -321,16 +322,7 @@ fn into_term_enum(e: &syn::DataEnum) -> syn::Result<proc_macro2::TokenStream> {
 fn expand_from_term(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let ident = &input.ident;
     let container = parse_term_attrs(&input.attrs)?;
-
-    // Impl generics = the type's own generics plus a fresh decode lifetime.
-    let mut generics = input.generics.clone();
-    let lt = syn::Lifetime::new("'__t", proc_macro2::Span::call_site());
-    generics.params.insert(
-        0,
-        syn::GenericParam::Lifetime(syn::LifetimeParam::new(lt.clone())),
-    );
-    let (impl_generics, _, _) = generics.split_for_impl();
-    let (_, ty_generics, where_clause) = input.generics.split_for_impl();
+    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
 
     let body = match &input.data {
         Data::Struct(s) => from_term_struct(&container, &s.fields)?,
@@ -338,16 +330,17 @@ fn expand_from_term(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream>
         Data::Union(_) => {
             return Err(syn::Error::new(
                 input.span(),
-                "FromTerm/IntoTerm cannot be derived for unions",
+                "Decode/Encode cannot be derived for unions",
             ));
         }
     };
 
     Ok(quote! {
-        impl #impl_generics ::dreamvm_nif::FromTerm<#lt> for #ident #ty_generics #where_clause {
-            fn from_term(
-                term: & #lt ::dreamvm_nif::__private::Term,
-            ) -> ::core::result::Result<Self, ::dreamvm_nif::TermError> {
+        impl #impl_generics ::dreamvm_nif::Decode for #ident #ty_generics #where_clause {
+            fn decode(
+                __t: ::dreamvm_nif::TermRef<'_>,
+            ) -> ::core::result::Result<Self, ::dreamvm_nif::ConvError> {
+                let term: &::dreamvm_nif::__private::Term = __t.raw();
                 #body
             }
         }
@@ -369,7 +362,7 @@ fn from_term_struct(
                 let tag_check = container.record.as_ref().map(|tag| {
                     quote! {
                         if ::dreamvm_nif::__private::tag_name(&__elems[0]) != ::core::option::Option::Some(#tag) {
-                            return ::core::result::Result::Err(::dreamvm_nif::TermError::WrongType { expected: #tag });
+                            return ::core::result::Result::Err(::dreamvm_nif::ConvError::WrongType { expected: #tag });
                         }
                     }
                 });
@@ -408,7 +401,7 @@ fn from_term_struct(
             let tag_check = container.record.as_ref().map(|tag| {
                 quote! {
                     if ::dreamvm_nif::__private::tag_name(&__elems[0]) != ::core::option::Option::Some(#tag) {
-                        return ::core::result::Result::Err(::dreamvm_nif::TermError::WrongType { expected: #tag });
+                        return ::core::result::Result::Err(::dreamvm_nif::ConvError::WrongType { expected: #tag });
                     }
                 }
             });
@@ -514,6 +507,6 @@ fn from_term_enum(e: &syn::DataEnum) -> syn::Result<proc_macro2::TokenStream> {
                 _ => {}
             }
         }
-        ::core::result::Result::Err(::dreamvm_nif::TermError::UnknownVariant)
+        ::core::result::Result::Err(::dreamvm_nif::ConvError::UnknownVariant)
     })
 }

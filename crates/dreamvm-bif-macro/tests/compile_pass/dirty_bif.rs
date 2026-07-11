@@ -6,7 +6,7 @@
 //! This exercises the load-bearing parts of the dirty expansion that no other
 //! fixture covers:
 //!
-//!   1. Owned-arg decode via `dreamvm_nif::FromTerm` (`Vec<u8>`, `i64`).
+//!   1. Owned-arg decode via `dreamvm_nif::Decode` (`Vec<u8>`, `i64`).
 //!   2. The trailing `token: CancelToken` parameter threaded into the inner fn.
 //!   3. No fast `_bif` wrapper is emitted (a dirty BIF returns `Trap`).
 //!   4. The shim's `fn(&[Term]) -> NativeOutcome` signature.
@@ -37,7 +37,7 @@ fn bif_compress(data: Vec<u8>, token: CancelToken) -> Result<Term, Exception> {
 }
 
 /// A dirty-IO BIF with two owned args of different types, confirming the
-/// per-arg `FromTerm` decode selects each declared type independently.
+/// per-arg `Decode` decode selects each declared type independently.
 #[bif(module = "demo", name = "sink", arity = 2, cost = 1, schedule = "dirty_io")]
 fn bif_sink(payload: Vec<u8>, level: i64, _token: CancelToken) -> Result<Term, Exception> {
     Ok(Term::int(payload.len() as i64 + level))

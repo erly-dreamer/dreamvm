@@ -1,4 +1,4 @@
-error: a dirty BIF (schedule = "dirty_*") argument must be an OWNED type (e.g. `Vec<u8>`, `String`, `i64`): the value is decoded via `dreamvm_nif::FromTerm` and moved onto the blocking pool, so a borrowed parameter cannot cross the thread boundary. Take the owned type instead.
+error: a dirty BIF (schedule = "dirty_*") argument must be an OWNED type (e.g. `Vec<u8>`, `String`, `i64`): the value is decoded via `dreamvm_nif::Decode` and moved onto the blocking pool, so a borrowed parameter cannot cross the thread boundary. Take the owned type instead.
   --> tests/compile_fail/dirty_borrowed_param.rs:13:23
    |
 13 | fn bif_compress(data: &[u8], _token: CancelToken) -> Result<Term, Exception> {
