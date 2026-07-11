@@ -34,6 +34,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod eval;
 mod host_op;
 mod native_callback;
 mod query;
@@ -53,6 +54,7 @@ use erly_node_substrate::{
 };
 use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
 
+pub use eval::{EvalDispatchError, EvalHandle, EvalPending};
 pub use host_op::{HostOp, MonitorTarget as HostMonitorTarget, SendDest, SpawnReplyResponse};
 pub use native_callback::{
     NativeApplyPending, NativeCallbackError, NativeCallbackHandle,

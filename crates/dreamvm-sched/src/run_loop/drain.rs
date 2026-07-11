@@ -2661,6 +2661,86 @@ impl Scheduler {
             HostOp::CancelNativeTimer { ref_ } => {
                 let _ = self.table.access_native_timer(&ref_, true);
             }
+
+            // Off-VM `eval` (v0.8 C3, R4): register the channel alias and spawn a
+            // crash-isolated, BEAM-visible runner. See `apply_host_eval`.
+            HostOp::Eval {
+                alias,
+                module,
+                function,
+                args,
+            } => self.apply_host_eval(alias, module, function, args),
+
+            // Cancel a timed-out eval: unregister the alias and kill the runner.
+            // See `apply_host_cancel_eval`.
+            HostOp::CancelEval { alias } => self.apply_host_cancel_eval(alias),
+        }
+    }
+
+    /// Dispatch a [`HostOp::Eval`] (the off-VM `eval` primitive, v0.8 C3).
+    ///
+    /// Pops the [`CompletionSender`](dreamvm_process::CompletionSender) the
+    /// [`EvalHandle`](dreamvm_node_substrate::EvalHandle) deposited under `alias`
+    /// (a boxed `FnOnce` cannot ride the `Clone + Eq` `HostOp` wire), registers it
+    /// as a channel alias so the runner's outcome routes back to the off-VM
+    /// caller, then spawns the crash-isolated runner via the shared
+    /// [`Self::spawn_apply_trampoline`]. The runner is a REAL transient process:
+    /// its exit (any reason) is the monitor -- the scheduler exit arm routes
+    /// `{Ref, Outcome}` through the alias, `Outcome` being the return value or
+    /// `{'EXIT', Reason}` on a raise (OTP `catch`).
+    ///
+    /// A `None` from the deposit-pop means the caller cancelled before the drain
+    /// saw this op: nothing to register, nothing to spawn.
+    fn apply_host_eval(
+        &mut self,
+        alias: ErlRef,
+        module: erly_symbols::Atom,
+        function: erly_symbols::Atom,
+        args: Vec<Term>,
+    ) {
+        let sender = self.io.eval_pending.lock().unwrap().remove(&alias);
+        let Some(sender) = sender else {
+            // The caller cancelled before the drain: no reply route to register.
+            return;
+        };
+        // Register the channel alias (A3/R1): the runner's `{Ref, Outcome}` routes
+        // to this off-VM caller. Taking the sender later IS the unregister.
+        self.table.insert_channel_alias(alias.clone(), sender);
+
+        // Spawn the runner. On an unresolvable target `spawn_apply_trampoline`
+        // delivers `{'EXIT', undef}` SYNCHRONOUSLY through the just-registered
+        // EvalAlias route (taking the alias), and returns `None` -- so there is no
+        // runner to track. Otherwise record the runner pid so a `CancelEval` can
+        // kill it by alias.
+        if let Some(runner) = self.spawn_apply_trampoline(
+            module,
+            function,
+            args,
+            crate::io::ApplyResultRoute::EvalAlias {
+                alias: alias.clone(),
+            },
+        ) {
+            self.io.eval_runners.insert(alias, runner);
+        }
+    }
+
+    /// Dispatch a [`HostOp::CancelEval`] (the caller's eval timeout, v0.8 C3).
+    ///
+    /// Unregisters the channel alias (a late reply then hits a spent alias and
+    /// drops silently) and, if the runner is still alive, removes its transient
+    /// result route and kills it (`exit(runner, kill)`): an abandoned eval must
+    /// not run forever -- OTP's `erpc` kills the runner on timeout too. Also drops
+    /// any reply sender still in `eval_pending` (a cancel that raced ahead of the
+    /// `Eval` op's drain), which closes the caller's reply route.
+    fn apply_host_cancel_eval(&mut self, alias: ErlRef) {
+        let _ = self.table.take_channel_alias(&alias);
+        self.io.eval_pending.lock().unwrap().remove(&alias);
+        if let Some(runner) = self.io.eval_runners.remove(&alias) {
+            // Drop the runner's result route first so its teardown cannot try to
+            // deliver a (now-unregistered) reply, then reclaim the slot with an
+            // untrappable kill (`ExitReason::Kill` -> `killed`).
+            self.io.apply_result_routes.remove(&runner);
+            self.table.exit_process(&runner, ExitReason::Kill);
         }
     }
 
@@ -2821,7 +2901,7 @@ impl Scheduler {
         function: erly_symbols::Atom,
         args: Vec<Term>,
         route: crate::io::ApplyResultRoute,
-    ) {
+    ) -> Option<ErlPid> {
         let arity = args.len() as u32;
         let module_idx = AtomIndex::pack(module, 0, 0);
         let function_idx = AtomIndex::pack(function, 0, 0);
@@ -2853,7 +2933,7 @@ impl Scheduler {
         let Some(module_arc) = module_arc.filter(|_| resolvable) else {
             let undef = Term::tuple(vec![self.intern_atom("EXIT"), self.intern_atom("undef")]);
             self.deliver_apply_outcome(route, undef);
-            return;
+            return None;
         };
 
         // Spawn the transient applier and register its one-shot result route
@@ -2867,7 +2947,10 @@ impl Scheduler {
             },
             SpawnOpts::default(),
         );
-        self.io.apply_result_routes.insert(applier_pid, route);
+        self.io
+            .apply_result_routes
+            .insert(applier_pid.clone(), route);
+        Some(applier_pid)
     }
 
     /// Spawn the `enabled/3` stage of a custom `erl_tracer` module trace event.
@@ -3030,6 +3113,30 @@ impl Scheduler {
                 // The `erl_tracer` `trace/5` callback returns `ok`; OTP ignores
                 // it. Nothing to route.
             }
+            crate::io::ApplyResultRoute::EvalAlias { alias } => {
+                self.deliver_eval_outcome(alias, result);
+            }
+        }
+    }
+
+    /// Deliver an eval runner's outcome `{Ref, Outcome}` through its channel
+    /// alias to the waiting off-VM caller (v0.8 C3). Taking the channel alias IS
+    /// the unregister, so a runner that finishes after a `CancelEval` (which
+    /// already took the alias) drops silently -- BEAM-faithful reply-to-a-spent-
+    /// alias hygiene. Clears the `eval_runners` bookkeeping for a normally
+    /// completing runner (a no-op after a cancel already removed it).
+    ///
+    /// The reply term is detached off-heap before it crosses the channel to the
+    /// off-VM caller's thread (the boundary-detach discipline the alias
+    /// resolution point itself follows).
+    fn deliver_eval_outcome(&mut self, alias: ErlRef, result: Term) {
+        self.io.eval_runners.remove(&alias);
+        let alias_term = Term::reference(DreamRef::new(alias.clone()));
+        let reply = Term::tuple(vec![alias_term, result]);
+        #[cfg(feature = "unsafe-arena")]
+        let reply = reply.copy_into(&mut dreamvm_term::Arena::off_heap());
+        if let Some(sender) = self.table.take_channel_alias(&alias) {
+            sender.send(reply);
         }
     }
 

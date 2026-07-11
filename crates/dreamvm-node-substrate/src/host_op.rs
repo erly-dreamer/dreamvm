@@ -358,6 +358,54 @@ pub enum HostOp {
         /// The timer ref to cancel (the one [`Self::ArmNativeTimer`] armed).
         ref_: Ref,
     },
+
+    /// Evaluate `catch module:function(args)` on a fresh, crash-isolated,
+    /// BEAM-visible transient process and route the outcome back through the
+    /// off-VM channel alias `alias` (v0.8 C3, the R4 eval helper).
+    ///
+    /// This is the off-VM `eval` primitive backing [`Node::eval`]. It closes the
+    /// three [`Self::ApplyMfa`] gaps the eval design names: the reply routes to a
+    /// *channel alias* (not a device-mailbox token), the runner's crash is
+    /// captured through the *same* reply route (the scheduler exit arm is the
+    /// monitor -- it fires on any exit, normal value or `{'EXIT', Reason}`), and a
+    /// *fresh* alias per call means unlimited outstanding evals.
+    ///
+    /// `alias` is the caller-minted channel-alias ref (the creation-0 `local_ref`
+    /// shape, minted off-thread so the caller can also cancel by it). The
+    /// [`CompletionSender`](dreamvm_process::CompletionSender) the reply is handed
+    /// to cannot ride this `Clone + Eq` wire, so -- exactly as
+    /// [`Self::ApplyMfaNative`] hands its one-shot sender off under a token -- the
+    /// [`EvalHandle`](crate::EvalHandle) deposits it in the scheduler's eval
+    /// registry keyed by `alias` BEFORE pushing this op; the drain pops it back
+    /// out, registers the channel alias, and spawns the runner. The reply term is
+    /// `{Ref, Outcome}` where `Outcome` is the return value, or `{'EXIT', Reason}`
+    /// on a raise (OTP `catch` semantics; a crash and a legitimate `{'EXIT', _}`
+    /// return are indistinguishable, exactly as [`Self::ApplyMfaNative`]).
+    Eval {
+        /// The caller-minted channel-alias ref: the reply route AND the cancel
+        /// key. Correlates to the `CompletionSender` deposited in the eval
+        /// registry.
+        alias: Ref,
+        /// The module to apply, resolved at call time (hot-reload-aware).
+        module: Atom,
+        /// The function to apply.
+        function: Atom,
+        /// The args to apply, already DREAM-converted / detached.
+        args: Vec<DreamTerm>,
+    },
+
+    /// Cancel the eval keyed by the channel alias `alias` (v0.8 C3).
+    ///
+    /// The caller owns the eval timeout: on expiry it pushes this op, and the
+    /// drain unregisters the channel alias (a late reply then hits the
+    /// unregistered alias and drops silently -- BEAM-faithful reply-to-dead-alias
+    /// hygiene) and kills the runner (`exit(runner, kill)`). An abandoned eval
+    /// must not run forever -- OTP's `erpc` kills the runner on timeout too
+    /// (`erpc.erl` `execute_call` under the `{'DOWN', ..., timeout}` arm).
+    CancelEval {
+        /// The channel-alias ref the timed-out [`Self::Eval`] was keyed by.
+        alias: Ref,
+    },
 }
 
 /// The target of a [`HostOp::Monitor`]: a pid or a local registered name.

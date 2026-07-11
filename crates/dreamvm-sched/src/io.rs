@@ -21,14 +21,14 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver as MpscReceiver, Sender as MpscSender};
 
-use dreamvm_node_substrate::{HostOp, NativeApplyPending, SubstrateQuery};
+use dreamvm_node_substrate::{EvalPending, HostOp, NativeApplyPending, SubstrateQuery};
 use dreamvm_port::PortTable;
 use dreamvm_resources::cross_sched::{
     Channel, CrossSchedSignal, Receiver as CrossSchedReceiver, Sender as CrossSchedSender,
 };
 use dreamvm_resources::{DistInbox, DistInboxReceiver, DistInboxSender};
 use dreamvm_rust_process::DriveRustProcess;
-use erly_symbols::Pid as ErlPid;
+use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 
 use crate::NoprocReply;
 
@@ -351,6 +351,24 @@ pub struct SchedulerIo {
     /// [`SchedulerIo::native_apply_pending`] map. Threaded into
     /// [`NativeCallbackHandle::new`](dreamvm_node_substrate::NativeCallbackHandle::new).
     pub native_apply_token: Arc<std::sync::atomic::AtomicU64>,
+
+    /// Reply senders an off-VM eval caller ([`Node::eval`]) deposited while
+    /// awaiting a [`HostOp::Eval`], keyed on the caller-minted channel-alias ref.
+    ///
+    /// The [`EvalHandle`](dreamvm_node_substrate::EvalHandle) inserts a
+    /// `CompletionSender` here BEFORE pushing the `Eval` op; the drain pops it
+    /// back out (a boxed `FnOnce` sender cannot ride the `Clone + Eq` `HostOp`
+    /// wire, so the alias ref is the indirection) and registers it as a channel
+    /// alias. Shared `Arc` so the off-VM handle and the scheduler thread both
+    /// reach it. Empty for every scheduler with no eval consumer.
+    pub eval_pending: EvalPending,
+
+    /// The transient runner pid backing each in-flight eval, keyed by its
+    /// channel-alias ref, so [`HostOp::CancelEval`] can kill the runner by alias
+    /// (`exit(runner, kill)`). Populated when the eval runner is spawned, cleared
+    /// on the runner's exit (normal completion) or on cancel. Empty for every
+    /// scheduler with no in-flight eval.
+    pub eval_runners: HashMap<ErlRef, ErlPid>,
 }
 
 /// A one-shot route recorded when a transient applier is spawned: on the
@@ -384,6 +402,17 @@ pub enum ApplyResultRoute {
     /// A transient applier whose outcome is intentionally ignored: the
     /// `erl_tracer` `trace/5` callback returns `ok`, which OTP discards.
     Discard,
+    /// Off-VM `eval` ([`HostOp::Eval`]): route the runner's outcome `{Ref,
+    /// Outcome}` through the channel alias `alias` to the waiting off-VM caller
+    /// (v0.8 C3). `Outcome` is the return value, or `{'EXIT', Reason}` on a raise
+    /// (OTP `catch`). Delivering it takes (and thereby unregisters) the channel
+    /// alias, so a late reply after a cancel drops silently. `alias` also keys
+    /// the [`SchedulerIo::eval_runners`] bookkeeping cleared here.
+    EvalAlias {
+        /// The channel-alias ref the reply routes through AND the eval was keyed
+        /// by (`{Ref, Outcome}`'s `Ref`, and the `eval_runners` key).
+        alias: ErlRef,
+    },
 }
 
 /// The follow-on payload carried by [`ApplyResultRoute::ModuleTraceEnabled`]:
@@ -449,6 +478,8 @@ impl SchedulerIo {
             apply_result_routes: HashMap::new(),
             native_apply_pending: Arc::new(std::sync::Mutex::new(HashMap::new())),
             native_apply_token: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            eval_pending: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            eval_runners: HashMap::new(),
         }
     }
 

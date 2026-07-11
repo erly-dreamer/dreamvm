@@ -1827,6 +1827,28 @@ impl Scheduler {
         )
     }
 
+    /// An [`EvalHandle`] for the off-VM `eval` primitive (v0.8 C3): a `Node`
+    /// handle running `catch M:F(Args)` on a crash-isolated, BEAM-visible
+    /// transient process and receiving the outcome through a channel alias.
+    ///
+    /// Unlike [`Self::native_callback_handle`] (an ON-slot BIF site, one-shot
+    /// reply) this rides the BOUNDED external-ingress lane -- an off-VM producer
+    /// is untrusted, so calling this latches that lane ON exactly as
+    /// [`Self::host_op_bounded_sender`] does. The handle deposits its reply sender
+    /// in the shared [`SchedulerIo::eval_pending`] registry and the drain routes
+    /// the reply through the alias registry (the same reply substrate
+    /// `Node::call` uses). Clone it at wiring time and hand it to the `Node`.
+    pub fn eval_handle(&self) -> dreamvm_node_substrate::EvalHandle {
+        self.io
+            .external_ingress_active
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        dreamvm_node_substrate::EvalHandle::new(
+            self.io.host_op_bounded_tx.clone(),
+            Arc::clone(&self.io.eval_pending),
+            self.table.local_node().clone(),
+        )
+    }
+
     /// Install a supervised erly host so the scheduler drives its mailbox each
     /// slot (ADR 0015 host seam).
     ///
