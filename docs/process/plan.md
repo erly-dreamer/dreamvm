@@ -61,24 +61,32 @@ orchestrator fixups: system_info(allocator) atom -> dreamvm; C1/C3
 breadcrumbs in 10-increments (A6 owner==self mapping; channel-alias
 timeout-unregister obligation; bounded-lane idle-wake Notify); fixture
 hygiene (gen-fixtures --force; 4 stale pre-fingerprint beams
-regenerated, consumer suites green). PUSHED through the A1+B4 batch:
-wave-1 gate was 9768 nextest + doctests + layers (two one-off load
-flakes each re-ran green isolated per the flake protocol). **A1
-LANDED** (P2 exit-to-peers: TerminateLocal reason widening +
-HostExitRoute on spawn_supervised, six hosts wired; pg's
-mint-pid-first + exit route routed to C7 -- no production install
-site today, verified). **B4 LANDED** (interop perf net: PG-FULL row +
-docs/perf/experiments/interop-gates.md registry; NIF-1/2 benches
-adopted as gates, alloc_borrow.rs documented as the CI zero-alloc
-gate). A2's fresh-eyes review returned LGTM post-integration; its
-dist-path exit observation is a Known-landmine below + an addendum in
-lane-a5's brief. IN FLIGHT: **A5 AwaitMailbox** (opus lane, slot-3;
-briefs + the authoritative state-on-Process mechanism decision in the
-session scratchpad: a5-awaitmailbox-impl-plan.md +
-brief-lane-a5-awaitmailbox.md; the kill-storm test is the gate;
-orchestrator reviews hard at integration). A5 closes Phase A. NEXT:
-B1+B3 (typestate Env + borrow-law core) IN THE ORCHESTRATOR LOOP per
-the model routing; B2/B5/B6 lane briefs after B1's traits exist.
+regenerated, consumer suites green). **PHASE A CLOSED (2026-07-11 evening). A0-A7 all landed, reviewed,
+pushed.** A5 (AwaitMailbox, ADR 0031) landed as state-on-Process
+(mailbox_await + slot-entry resolution; the Trap(future) sketch was
+corrected in substrate 3.2 -- Send futures cannot borrow the Inbox);
+kill-storm gate green; the trap_exit-survivor semantics are
+BEAM-faithful selective receive (unmatched converted EXIT stays
+queued -- an await IS a receive boundary, resolving the A2-review
+landmine's A5 half). **Phase B: B4 + B5 + B6 also landed** (perf-gate
+net; test facade minus the adjudicated virtual-clock/persistent-VM
+deferrals; term services minus the adjudicated iovec/improper-list
+carve-outs -- every carve-out recorded in 10-increments/02/07/
+open-questions, nothing silently dropped). The full-sweep red was
+root-caused (NOT VM code): code_reload_diff's 40s internal subprocess
+cap under 30+ parallel differential siblings; caps right-sized +
+scoped nextest override, verified under the reproducing conditions.
+
+**CONCURRENCY CAP (Daniel): max 2 subagent lanes** until quota
+pressure eases.
+
+NEXT: **B1+B3 (TermRef/Decode/DecodeRef + typestate Env -- the
+borrow-law core) IN THE ORCHESTRATOR LOOP** per the model routing
+(seeds: spikes/type-skeleton ui-tests promoted verbatim,
+spikes/macro-grammar derives + six frozen rules; B4's PG gates stand
+under it). Then B2 (+ the improper-list hand-off) gated on B1.
+Phase C after; C3 carries the persistent-headless-boot seam + the
+facade assertion cluster (B5 adjudication).
 
 **Model routing (session orchestrator = fable).** Ceiling-or-horizon
 items stay in the orchestrator loop or go to fable subagents:
@@ -258,11 +266,15 @@ Surface when a chunk reaches them. Detail in `backlog.md`.
   left, `has_pending_observable_exit` goes false, and the interrupt
   path cannot see it: the survivor blocks in its never-resolving trap
   with the EXIT sitting unread (the promptness gap through a side
-  door). Also: that arm's `wake_eligible()` gate goes LIVE for
-  mailbox-awaiting processes once A5 inhabits `trap_wants_mailbox` --
-  verify the arm's interaction with `mailbox_await` at A5 review.
-  Trace the dist inbound-exit route end-to-end before trusting either
-  way; pre-existing, not introduced by A2.
+  door). The MAILBOX-AWAIT half is RESOLVED by A5's design (verified
+  at review): an awaiting process is wake_eligible, so the converted
+  EXIT wakes it, the slot-entry resolution drains + scans, and an
+  unmatched EXIT staying queued while the await continues is
+  BEAM-faithful selective-receive semantics -- an await IS a receive
+  boundary. The PENDING-TRAP half (a genuine async-I/O trap, not an
+  await) remains untraced: trace the dist inbound-exit route
+  end-to-end before trusting either way; pre-existing, not introduced
+  by A2.
 
 - **Bit-syntax non-ASCII correctness sweep.** The `Inspect.Reference`
   non-ASCII codepath + `json:decode` non-ASCII still want a bit-syntax
