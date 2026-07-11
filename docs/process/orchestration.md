@@ -195,3 +195,20 @@ lanes STOP on spec-vs-tree contradictions rather than improvising.
   commitments get fable integration review. Concurrency: up to 4
   lanes/worktrees (the 2-lane cap of 2026-07-11 was lifted the same
   evening).
+
+## The erly topology (corrected 2026-07-11, learned the hard way)
+
+`.claude/agent-pool/erly` is a SYMLINK to the live `~/projects/erly`
+-- there is ONE shared erly checkout for main and every slot worktree
+(every `../erly` path-dep resolves to it). Consequences:
+
+- An erly branch switch or commit is INSTANTLY live for every dreamvm
+  context. A non-fmt-clean erly commit breaks `just gate` everywhere
+  (fmt --check --all reaches the path dep).
+- Rules for any lane doing erly work: one feature branch, announced;
+  no branch switches mid-multi-lane; every erly commit fmt/clippy
+  clean AT the commit; changes additive so dreamvm main still builds.
+- Only ONE lane may do erly work at a time (the shared checkout is a
+  mutex by construction).
+- Integration order: erly branch -> erly main FIRST, then the
+  dreamvm-side commits that consume it.

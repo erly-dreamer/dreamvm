@@ -473,7 +473,11 @@ fn time_calendar_os_diff_matches_otp() {
     // --- Run on OTP 29.0.1 ---
     let mut otp_cmd = Command::new(otp_escript(&otp_root));
     otp_cmd.arg(&script);
-    let (otp_stdout, otp_stderr) = run(otp_cmd, Duration::from_secs(30)).expect("OTP escript run");
+    // Contention-tolerant caps (the code_reload_diff precedent): ~10s total in
+    // isolation, but full-workspace parallel sweeps slow subprocess differentials
+    // 3-4x -- a 30s cap tripped at 32s under the 2026-07-11 sweep. 10x-isolation
+    // headroom; the scoped nextest override keeps the harness cap above the sum.
+    let (otp_stdout, otp_stderr) = run(otp_cmd, Duration::from_secs(60)).expect("OTP escript run");
     if !otp_stderr.is_empty() {
         // Warnings from the deprecated `catch` form in OTP 29 go to stderr;
         // that is fine.  A non-empty stderr only warrants logging.
@@ -484,7 +488,7 @@ fn time_calendar_os_diff_matches_otp() {
     let mut dream_cmd = Command::new(dream_bin());
     dream_cmd.args(["escript", &script.to_string_lossy()]);
     let (dream_stdout, dream_stderr) =
-        run(dream_cmd, Duration::from_secs(30)).expect("DREAM escript run");
+        run(dream_cmd, Duration::from_secs(120)).expect("DREAM escript run");
     if !dream_stderr.is_empty() {
         eprintln!("[DREAM stderr] {dream_stderr}");
     }

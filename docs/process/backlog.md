@@ -516,6 +516,17 @@ means isolation is incomplete).
 - **[Multi-sched]** Test suite runs at N=2 (`DEBUG_TEST_PIN=2`), never high-N; a bug that only manifests at 16/32 schedulers wouldn't be caught. Worth a periodic `+S {8,16,32}` sweep of the key suites.
 - **[Multi-sched]** Flake-gate accumulation audit: periodically re-verify each `#[ignore]`d daemon-spawn/cluster test is a true contention flake, not a masked deterministic bug. Root fix = acceptance inter-test resource cleanup (under Test-infra).
 
+- **Subprocess-differential wall-cap class audit (test suite).** Two
+  differentials (code_reload, time_calendar_os) tripped their internal
+  30-40s subprocess caps under full-workspace parallel sweeps
+  (3-4x contention slowdown; both green isolated) and were
+  right-sized individually with 10x-isolation headroom + scoped
+  nextest overrides. The CLASS: audit every dreamvm-cli differential's
+  internal `Duration::from_secs` caps against the contention factor,
+  right-size wholesale (or extract the duplicated per-file
+  run/run_bounded helpers into a shared contention-aware helper), so
+  the sweep stops tripping them one at a time.
+
 # v0.9 -- DREAM-only high-value + pre-1.0 polish
 
 - **[Deployment/AOT]** BUILD-TIME AOT of the embedded stdlib + app
