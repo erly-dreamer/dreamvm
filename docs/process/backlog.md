@@ -522,10 +522,10 @@ above plus the Type-chunk / JIT dependency tracks.
 - **[Multi-sched/R6]** io-strand / reader-starvation under heavy N>1: the io-reply migration-strand leg can lose a trailing `io:format` line. RE-ASSESS: the serving steal-on orphan (same cross-sched-under-migration family) was root-caused to a spurious `noproc` DOWN for a live migrated monitor target and fixed by the directory-authoritative monitor route; verify with a focused N>1 io-strand test whether that fix also closes this trailing-line drop, or whether it is a distinct io-reply-strand routing issue. `docs/perf/experiments/serving-multisched-stall.md`.
 ## v0.7 OTP-feature parity via erly-crate consumption
 
-> **RE-BUCKETED 2026-07-11 (see the v0.7 SHIP LIST):** only
-> hot-upgrade/`release_handler` consumption remains a v0.7-keep
-> candidate (gated on erly Chain-A readiness -- steward check-in
-> required); the trace/profiling clients move to v0.8; the
+> **RE-BUCKETED 2026-07-11 (v0.7.0 shipped):** hot-upgrade/
+> `release_handler` consumption LANDED (parity in v0.6; the relup
+> restart fail-loud cleanup shipped in the v0.7 cut, #79). The
+> trace/profiling clients move to v0.8; the
 > dist-pool/net_kernel/code-host/crashdump items move to v0.8/v0.9.
 > The entries below stay as the WORK RECORD with their wire-up
 > pointers; the bucket tags above override their old v0.7 framing.
