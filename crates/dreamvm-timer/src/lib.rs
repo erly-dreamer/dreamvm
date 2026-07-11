@@ -134,6 +134,16 @@ pub enum DeliveryKind {
     /// `expire_timers` flips the target `Waiting -> Runnable` and the scheduler
     /// reads the stored resume IP off the process.
     ReceiveTimeout,
+    /// A native selective-receive (`NativeOutcome::AwaitMailbox`) deadline (v0.8
+    /// A5): deliver **no** message. On expiry, if the target is still
+    /// mailbox-awaiting WITH this exact timer ref recorded in its await state,
+    /// `expire_timers` sets the state's `timed_out` flag and wakes the process
+    /// (through `wake_eligible`, already trap-aware); slot-entry resolution then
+    /// writes the atom `timeout` into `X[0]`. Analogous to [`Self::ReceiveTimeout`]
+    /// but tracked by its OWN ref field on the await state (it must NOT ride
+    /// `receive_timer`), and left to the stale-ref guard rather than actively
+    /// cancelled -- a fired-late entry finds no matching await and no-ops.
+    AwaitTimeout,
 }
 
 /// A single registered timer.

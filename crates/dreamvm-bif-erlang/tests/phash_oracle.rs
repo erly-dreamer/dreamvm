@@ -93,6 +93,9 @@ fn phash(t: &Term, range: i64) -> i64 {
         dreamvm_error::NativeOutcome::Except(_) => {
             unreachable!("Except is surfaced via the outer Err, not this arm")
         }
+        dreamvm_error::NativeOutcome::AwaitMailbox(_) => {
+            unreachable!("AwaitMailbox unexpected in this test helper")
+        }
         dreamvm_error::NativeOutcome::Trap(_) => {
             unreachable!("phash/2 is non-trapping")
         }

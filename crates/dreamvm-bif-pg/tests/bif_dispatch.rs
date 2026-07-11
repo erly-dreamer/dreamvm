@@ -488,6 +488,9 @@ fn pg_bif_dispatch_which_groups_returns_group_list() {
         NativeOutcome::Return(t) => t,
         NativeOutcome::Except(exc) => panic!("off-slot dispatch raised: {exc:?}"),
         NativeOutcome::Trap(_) => panic!("off-slot dispatch must not return Trap"),
+        NativeOutcome::AwaitMailbox(_) => {
+            unreachable!("not an awaiting BIF -- AwaitMailbox is impossible here")
+        }
         NativeOutcome::ApplyFunCall { .. } => {
             unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
         }
@@ -543,6 +546,9 @@ fn pg_bif_dispatch_get_members_non_atom_scope_returns_empty() {
         NativeOutcome::Return(t) => t,
         NativeOutcome::Except(exc) => panic!("sync short-circuit raised: {exc:?}"),
         NativeOutcome::Trap(_) => panic!("sync short-circuit must not return Trap"),
+        NativeOutcome::AwaitMailbox(_) => {
+            unreachable!("not an awaiting BIF -- AwaitMailbox is impossible here")
+        }
         NativeOutcome::ApplyFunCall { .. } => {
             unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
         }
@@ -575,6 +581,9 @@ fn pg_bif_dispatch_get_local_members_non_atom_scope_returns_empty() {
         NativeOutcome::Return(t) => t,
         NativeOutcome::Except(exc) => panic!("sync short-circuit raised: {exc:?}"),
         NativeOutcome::Trap(_) => panic!("sync short-circuit must not return Trap"),
+        NativeOutcome::AwaitMailbox(_) => {
+            unreachable!("not an awaiting BIF -- AwaitMailbox is impossible here")
+        }
         NativeOutcome::ApplyFunCall { .. } => {
             unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
         }

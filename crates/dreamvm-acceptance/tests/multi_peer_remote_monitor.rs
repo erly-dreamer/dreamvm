@@ -836,6 +836,9 @@ async fn bif_monitor_2_round_trip_delivers_remote_down() {
         dreamvm_error::NativeOutcome::ApplyFunCall { .. } => {
             unreachable!("erlang:monitor/2 is not an HO BIF; ApplyFunCall is impossible here")
         }
+        dreamvm_error::NativeOutcome::AwaitMailbox(_) => {
+            unreachable!("erlang:monitor/2 does not await; AwaitMailbox is impossible here")
+        }
     };
 
     // The BIF must return a Ref term.

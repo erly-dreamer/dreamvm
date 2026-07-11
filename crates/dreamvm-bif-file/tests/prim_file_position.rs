@@ -79,6 +79,7 @@ fn expect_bif_term(br: NativeOutcome) -> Term {
         NativeOutcome::Except(exc) => panic!("unexpected NativeOutcome::Except: {exc:?}"),
         NativeOutcome::Trap(fut) => rt().block_on(fut).expect("trap future ok"),
         NativeOutcome::ApplyFunCall { .. } => panic!("unexpected ApplyFunCall"),
+        NativeOutcome::AwaitMailbox(_) => panic!("unexpected AwaitMailbox"),
     }
 }
 

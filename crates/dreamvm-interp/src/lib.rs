@@ -1970,6 +1970,41 @@ pub enum InterpError {
         result: dreamvm_term::Term,
     },
 
+    /// A native body returned `NativeOutcome::AwaitMailbox(spec)`: the process
+    /// parks awaiting a mailbox message carrying one of the watched refs (v0.8 A5).
+    ///
+    /// Analogous to [`Self::Trapped`] for async I/O, but the await is a STATE on
+    /// the process, not a boxed future (a `Send + 'static` future cannot borrow
+    /// the process's `Inbox`). The scheduler installs `spec` as
+    /// `Process::mailbox_await`, arms an `AwaitTimeout` wheel entry when the spec
+    /// carries a deadline, sets `trap_wants_mailbox`, sets `task.interp.ip =
+    /// resume_ip`, and re-enqueues the process Runnable so slot-entry resolution
+    /// scans the inbox once immediately (covering an already-queued match).
+    ///
+    /// `resume_ip` is the instruction AFTER the awaiting call -- the same offset a
+    /// synchronous BIF return would advance to, so on resolution the process
+    /// continues as if the await had returned its value directly.
+    #[error("process awaiting mailbox (resume ip: {resume_ip})")]
+    AwaitingMailbox {
+        /// Instruction pointer to resume at when the await resolves.
+        resume_ip: usize,
+        /// The watched refs + optional deadline the native body produced.
+        ///
+        /// Boxed to keep `InterpError` within clippy's `result_large_err`
+        /// budget (the inline `SmallVec<[Ref; 2]>` payload would otherwise grow
+        /// every `Err` arm across the interpreter), exactly as
+        /// [`Self::ApplyFunRequested`] boxes its continuation.
+        spec: Box<dreamvm_error::MailboxAwait>,
+    },
+
+    /// Slot-entry mailbox-await resolution found no match and no timeout -- a
+    /// spurious arrival wake (v0.8 A5). The `mailbox_await` state stays installed;
+    /// the scheduler simply re-parks the process `TrapWaiting` without re-arming
+    /// the timer or touching the state. Distinct from [`Self::AwaitingMailbox`]
+    /// (which INSTALLS state) so the re-park path never double-arms a timer.
+    #[error("process re-parking on unresolved mailbox await")]
+    MailboxAwaitContinue,
+
     /// The halt-caller process terminated at the `erlang:halt` site (GAP-12 /
     /// BEAM-compat halt-signal fix).
     ///
@@ -2533,6 +2568,20 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// later, unrelated resume. Checked at slot entry only -- the hot dispatch
     /// loop is untouched.
     pub terminate_on_resume: bool,
+
+    /// Hint: this process may have a native selective-receive
+    /// (`Process::mailbox_await`) parked (v0.8 A5).
+    ///
+    /// Set by `bif_await_mailbox_step` when the interp raises
+    /// [`InterpError::AwaitingMailbox`]; the scheduler then installs the table
+    /// `mailbox_await` state. Gates the slot-entry resolution scan so the common
+    /// (never-awaiting) slot pays only a ProcessImpl-local bool read -- no keyed
+    /// table lookup -- exactly like the `terminate_on_resume` / purge-scan
+    /// probes. A false positive (the exit-interrupt path resolved the await
+    /// scheduler-side) costs one lookup and self-clears; there is never a false
+    /// negative, because the flag is set before the state is installed and
+    /// cleared only on resolution.
+    pub mailbox_await_parked: bool,
 
     /// One-shot: on the next slot entry perform the
     /// [`APPLY_FUN_RETURN_SENTINEL`] return path with `x_regs[0]` as the closure
@@ -4144,6 +4193,9 @@ fn dispatch_erl_prim_loader(
                 // prim_file BIFs are synchronous-only; Trap is unreachable.
                 unreachable!("prim_file BIF returned Trap -- prim_file BIFs do not trap")
             }
+            NativeOutcome::AwaitMailbox(_) => {
+                unreachable!("prim_file BIF returned AwaitMailbox -- prim_file BIFs do not await")
+            }
             NativeOutcome::ApplyFunCall { .. } => {
                 // prim_file BIFs are synchronous-only; ApplyFunCall is unreachable.
                 unreachable!(
@@ -4414,6 +4466,9 @@ fn dispatch_file_bif(
             NativeOutcome::Return(t) => Ok(t),
             NativeOutcome::Trap(_) => {
                 unreachable!("prim_file BIF returned Trap -- prim_file BIFs are synchronous-only")
+            }
+            NativeOutcome::AwaitMailbox(_) => {
+                unreachable!("prim_file BIF returned AwaitMailbox -- prim_file BIFs do not await")
             }
             NativeOutcome::ApplyFunCall { .. } => {
                 unreachable!(
@@ -7792,6 +7847,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             fr_regs: Vec::new(),
             failed_autoload: None,
             terminate_on_resume: false,
+            mailbox_await_parked: false,
             resume_via_sentinel_return: false,
             hibernating: false,
             pending_apply_fun: Vec::new(),
@@ -8697,6 +8753,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     NativeOutcome::Trap(_) => {
                         unreachable!("persistent_term BIFs do not trap")
                     }
+                    NativeOutcome::AwaitMailbox(_) => {
+                        unreachable!("persistent_term BIFs do not await")
+                    }
                     NativeOutcome::ApplyFunCall { .. } => {
                         unreachable!("persistent_term BIFs are not HO BIFs")
                     }
@@ -8753,6 +8812,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                              trapping BIFs must be called via CallExt/Apply, not apply_fun_inner"
                         )
                     }
+                    NativeOutcome::AwaitMailbox(_) => {
+                        // apply_fun_inner is the synchronous re-entry (1.6); a
+                        // mailbox await cannot suspend it, exactly as Trap cannot.
+                        unreachable!(
+                            "BIF returned AwaitMailbox inside apply_fun_inner -- \
+                             awaiting BIFs must be called via CallExt/Apply, not apply_fun_inner"
+                        )
+                    }
                     NativeOutcome::ApplyFunCall { .. } => {
                         // apply_fun_inner runs synchronously; ApplyFunCall
                         // requires the scheduler to park and resume the closure.
@@ -8799,6 +8866,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     NativeOutcome::Trap(_) => unreachable!(
                         "process BIF returned Trap inside apply_fun_inner -- \
                          process BIFs do not trap (see the op_call_ext ProcessBif arm)"
+                    ),
+                    NativeOutcome::AwaitMailbox(_) => unreachable!(
+                        "process BIF returned AwaitMailbox inside apply_fun_inner -- \
+                         awaits route via CallExt/Apply, not the synchronous re-entry"
                     ),
                     NativeOutcome::ApplyFunCall { .. } => unreachable!(
                         "process BIF returned ApplyFunCall inside apply_fun_inner -- \
@@ -10691,6 +10762,59 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // drained on the next instruction, so it must never survive a slot
             // boundary onto an unrelated process.
             ctx.table.pending_self_signal_drain = false;
+        }
+
+        // v0.8 A5: resolve a native selective-receive (`Process::mailbox_await`)
+        // parked on this process before the slot body runs -- the same slot-entry
+        // point that drains a pending exception below. Gated by a ProcessImpl-
+        // local hint, so a non-awaiting slot pays only a bool read (no keyed
+        // table probe). A match writes `{ok, Msg}` and a fired deadline writes
+        // `timeout` into `x_regs[0]`, then falls through to the one-shots +
+        // dispatch loop at `resume_ip` exactly as a resolved trap does; a
+        // spurious arrival wake (no match, no timeout) re-parks via
+        // `MailboxAwaitContinue`, burning no slot body. The `{ok, Msg}` tuple is
+        // consed in this process's own arena (installed by the scheduler at slot
+        // entry), and the matched message already lives in this process's heap,
+        // so no cross-process homing is needed.
+        if self.process.mailbox_await_parked {
+            let fallback = self.process.pid.inner().clone();
+            // Drain pending signals FIRST so a monitor DOWN or a trapped link EXIT
+            // is converted to a matchable `{'DOWN', Ref, ..}` / `{'EXIT', ..}`
+            // mailbox message before the scan (the native selective receive matches
+            // on messages, and gen_call's monitor-alias idiom watches the DOWN's
+            // ref). An untrapped abnormal exit raises here, propagating link/monitor
+            // death to the awaiting native code instead of resolving. (`ingest_current`
+            // inside `drain_signals` falls back to the passed pid when no current
+            // process slot is installed.)
+            if let Some(ctx) = self.proc_ctx.as_deref_mut() {
+                drain_signals(ctx, &fallback)?;
+            }
+            let resolution = self
+                .proc_ctx
+                .as_deref_mut()
+                .and_then(|ctx| ctx.current_process_mut_or(&fallback))
+                .and_then(|proc| proc.resolve_mailbox_await());
+            match resolution {
+                Some(dreamvm_process::MailboxAwaitResolution::Matched(term)) => {
+                    self.process.mailbox_await_parked = false;
+                    self.process.x_regs[0] = term;
+                }
+                Some(dreamvm_process::MailboxAwaitResolution::TimedOut) => {
+                    self.process.mailbox_await_parked = false;
+                    self.process.x_regs[0] = Term::atom(
+                        "timeout"
+                            .parse::<erly_symbols::Atom>()
+                            .expect("static atom"),
+                    );
+                }
+                Some(dreamvm_process::MailboxAwaitResolution::StillWaiting) => {
+                    return Err(InterpError::MailboxAwaitContinue);
+                }
+                // No await actually installed (the exit-interrupt path resolved
+                // it scheduler-side, or the process is not table-resident): clear
+                // the stale hint and fall through.
+                None => self.process.mailbox_await_parked = false,
+            }
         }
 
         // Drain any exception that was stashed on the process before this slot
@@ -12903,6 +13027,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     None => self.trap_terminating_top_level(future),
                 }
             }
+            NativeOutcome::AwaitMailbox(spec) => {
+                // A `-nifs`-declared BIF reached via a LOCAL call that awaits a
+                // mailbox message: same tail-return shape as the Trap arm above,
+                // so route through the shared step (its tail branch pops the
+                // caller frame and parks `AwaitingMailbox` at the return IP).
+                self.bif_await_mailbox_step(spec, true)
+            }
             NativeOutcome::ApplyFunCall { cont } => {
                 // A higher-order NIF-intercepted BIF reached via a local
                 // call: this intercept is a tail-return shape (the `-nifs`
@@ -13648,6 +13779,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             NativeOutcome::Trap(_) => {
                 unreachable!("HO BIF resume hooks do not emit Trap")
+            }
+            NativeOutcome::AwaitMailbox(_) => {
+                unreachable!("HO BIF resume hooks do not emit AwaitMailbox")
             }
             NativeOutcome::Except(exc) => Err(InterpError::Exception(exc)),
         }
@@ -15336,6 +15470,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 NativeOutcome::Trap(_) => {
                     unreachable!("password-NIF BIFs are pure compute, never trap")
                 }
+                NativeOutcome::AwaitMailbox(_) => {
+                    unreachable!("password-NIF BIFs are pure compute, never await")
+                }
                 NativeOutcome::ApplyFunCall { .. } => {
                     unreachable!("password-NIF BIFs are not HO BIFs")
                 }
@@ -15422,6 +15559,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             NativeOutcome::Return(v) => self.finish_intercept_value(v, is_tail),
             NativeOutcome::Trap(_) => {
                 unreachable!("os_mon /proc-reader BIFs are synchronous, never trap")
+            }
+            NativeOutcome::AwaitMailbox(_) => {
+                unreachable!("os_mon /proc-reader BIFs are synchronous, never await")
             }
             NativeOutcome::ApplyFunCall { .. } => {
                 unreachable!("os_mon BIFs are not HO BIFs")
@@ -15532,6 +15672,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         resume_ip,
                         future: DebugFuture(future),
                     })
+                }
+                NativeOutcome::AwaitMailbox(_) => {
+                    unreachable!("file:pread/pwrite BIFs do not await")
                 }
                 NativeOutcome::ApplyFunCall { .. } => {
                     unreachable!("file:pread/pwrite BIFs are not HO BIFs")
@@ -16164,6 +16307,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             NativeOutcome::Trap(_) => {
                 unreachable!("gen_(tcp|udp):controlling_process/2 is synchronous, never traps")
             }
+            NativeOutcome::AwaitMailbox(_) => {
+                unreachable!("gen_(tcp|udp):controlling_process/2 is synchronous, never awaits")
+            }
             NativeOutcome::ApplyFunCall { .. } => {
                 unreachable!("gen_(tcp|udp):controlling_process/2 is not a HO BIF")
             }
@@ -16507,6 +16653,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     future: DebugFuture(future),
                 })
             }
+            Ok(dreamvm_error::NativeOutcome::AwaitMailbox(_)) => {
+                unreachable!("port BIFs do not await -- AwaitMailbox is impossible here")
+            }
             Ok(dreamvm_error::NativeOutcome::ApplyFunCall { .. }) => {
                 unreachable!("port BIFs are not HO BIFs -- ApplyFunCall is impossible here")
             }
@@ -16553,6 +16702,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             dreamvm_error::NativeOutcome::Return(v) => self.finish_intercept_value(v, is_tail),
             dreamvm_error::NativeOutcome::Trap(_) => {
                 unreachable!("persistent_term BIFs do not trap")
+            }
+            dreamvm_error::NativeOutcome::AwaitMailbox(_) => {
+                unreachable!("persistent_term BIFs do not await")
             }
             dreamvm_error::NativeOutcome::ApplyFunCall { .. } => {
                 unreachable!("persistent_term BIFs are not HO BIFs")
@@ -16941,6 +17093,24 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             Some(Err(InterpError::Trapped {
                                 resume_ip: self.process.ip,
                                 future: DebugFuture(future),
+                            }))
+                        }
+                    }
+                    NativeOutcome::AwaitMailbox(spec) => {
+                        // Mailbox await in apply_fun closure context; mirror the
+                        // Trap arm (tail is the same unsupported top-of-closure
+                        // shape, non-tail parks at the advanced IP).
+                        if is_tail {
+                            Some(Err(InterpError::UnsupportedInstruction {
+                                opcode: 0,
+                                name: "await_from_apply_closure_tail",
+                            }))
+                        } else {
+                            self.process.mailbox_await_parked = true;
+                            self.process.ip += 1;
+                            Some(Err(InterpError::AwaitingMailbox {
+                                resume_ip: self.process.ip,
+                                spec: Box::new(spec),
                             }))
                         }
                     }
@@ -18946,6 +19116,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         discard_pending_pdict_writes(self.process, ctx);
                         self.bif_trap_step(future, is_tail)
                     }
+                    NativeOutcome::AwaitMailbox(spec) => {
+                        let ctx = self.proc_ctx.as_mut().expect("checked above");
+                        discard_pending_pdict_writes(self.process, ctx);
+                        self.bif_await_mailbox_step(spec, is_tail)
+                    }
                     NativeOutcome::ApplyFunCall { cont } => {
                         let ctx = self.proc_ctx.as_mut().expect("checked above");
                         discard_pending_pdict_writes(self.process, ctx);
@@ -19282,6 +19457,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.advance_after_intercept(is_tail)
             }
             NativeOutcome::Trap(future) => self.bif_trap_step(future, is_tail),
+            NativeOutcome::AwaitMailbox(spec) => self.bif_await_mailbox_step(spec, is_tail),
             NativeOutcome::ApplyFunCall { cont } => self.bif_apply_fun_call_step(cont, is_tail),
             NativeOutcome::Except(exc) => Err(InterpError::Exception(
                 Self::maybe_wrap_apply_top_frame(site, exc, module_name, func_name, &args),
@@ -19453,6 +19629,94 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         self.ho_tail_apply_fun_call(cont)
     }
 
+    /// A BIF returned `AwaitMailbox(spec)`: park the process on a native
+    /// selective receive (v0.8 A5). The resume-IP computation MIRRORS
+    /// [`Self::bif_trap_step`] exactly (non-tail resumes at `ip + 1`; a tail call
+    /// pops the caller frame and resumes at its return IP, honouring the
+    /// `APPLY_FUN_RETURN_SENTINEL` sentinel / top-level edge cases). The only
+    /// difference is the parked payload: an `AwaitMailbox` spec (a state on the
+    /// process) rather than a `Trap` future. The `mailbox_await_parked` hint is
+    /// armed here so the next slot's entry scan fires without a table probe.
+    fn bif_await_mailbox_step(
+        &mut self,
+        spec: dreamvm_error::MailboxAwait,
+        is_tail: bool,
+    ) -> Result<DispatchStep, InterpError> {
+        self.process.mailbox_await_parked = true;
+        if !is_tail {
+            return Err(InterpError::AwaitingMailbox {
+                resume_ip: self.process.ip + 1,
+                spec: Box::new(spec),
+            });
+        }
+        match self.process.call_stack.pop() {
+            Some(frame) if frame.return_ip == APPLY_FUN_RETURN_SENTINEL => {
+                self.await_terminating_sentinel(frame, spec)
+            }
+            Some(frame) => {
+                self.process.y_top = frame.caller_y_top;
+                self.process.ip = frame.return_ip;
+                if let Some(cm) = frame.return_module {
+                    self.cur_module = cm;
+                }
+                Err(InterpError::AwaitingMailbox {
+                    resume_ip: self.process.ip,
+                    spec: Box::new(spec),
+                })
+            }
+            None => self.await_terminating_top_level(spec),
+        }
+    }
+
+    /// `AwaitMailbox` tail-called with an EMPTY call stack: the top-level-tail
+    /// termination shape (mirrors [`Self::trap_terminating_top_level`]). On
+    /// resolution the slot-entry scan writes `{ok, Msg}` / `timeout` into
+    /// `x_regs[0]`; the same one-shot the trap path arms then either terminates
+    /// the process with it or threads it back through the HO sentinel return.
+    fn await_terminating_top_level(
+        &mut self,
+        spec: dreamvm_error::MailboxAwait,
+    ) -> Result<DispatchStep, InterpError> {
+        if self.process.pending_apply_fun.is_empty() {
+            self.process.terminate_on_resume = true;
+        } else {
+            self.process.resume_via_sentinel_return = true;
+        }
+        Err(InterpError::AwaitingMailbox {
+            resume_ip: self.process.ip,
+            spec: Box::new(spec),
+        })
+    }
+
+    /// `AwaitMailbox` tail-called as the last expression of a closure body whose
+    /// return frame is the [`APPLY_FUN_RETURN_SENTINEL`] barrier (mirrors
+    /// [`Self::trap_terminating_sentinel`]): re-push the sentinel and arm the
+    /// sentinel-return one-shot so the resolved value reaches the correct terminal.
+    fn await_terminating_sentinel(
+        &mut self,
+        frame: ReturnFrame,
+        spec: dreamvm_error::MailboxAwait,
+    ) -> Result<DispatchStep, InterpError> {
+        self.process.call_stack.push(frame);
+        self.process.resume_via_sentinel_return = true;
+        Err(InterpError::AwaitingMailbox {
+            resume_ip: self.process.ip,
+            spec: Box::new(spec),
+        })
+    }
+
+    /// The [`InterpError::AwaitingMailbox`] park for a NON-tail await resuming at
+    /// `ip + 1` (v0.8 A5). Arms the slot-entry resolution hint. The direct-dispatch
+    /// arms (`op_gc_bif*`, `op_call_bif`, ...) that hard-code the `Trapped { ip+1 }`
+    /// shape mirror it through this so the park stays identical.
+    fn await_mailbox_nontail(&mut self, spec: dreamvm_error::MailboxAwait) -> InterpError {
+        self.process.mailbox_await_parked = true;
+        InterpError::AwaitingMailbox {
+            resume_ip: self.process.ip + 1,
+            spec: Box::new(spec),
+        }
+    }
+
     /// Finalize a higher-order BIF dispatch result (lists / maps / ETS-fold).
     /// Shared by the non-tail and tail forms via `is_tail`:
     /// - `Term`: honour `halt_caller`, store + advance (non-tail `ip += 1`,
@@ -19507,6 +19771,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 })
             }
             Ok(NativeOutcome::Trap(_)) => unreachable!("lists/maps/ETS HO BIFs do not trap"),
+            Ok(NativeOutcome::AwaitMailbox(_)) => {
+                unreachable!("lists/maps/ETS HO BIFs do not await")
+            }
             Ok(NativeOutcome::Except(exc)) => Err(InterpError::Exception(exc)),
             Err(exc) => Err(InterpError::Exception(exc)),
         }
@@ -20478,6 +20745,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     future: DebugFuture(future),
                 });
             }
+            NativeOutcome::AwaitMailbox(spec) => return Err(self.await_mailbox_nontail(spec)),
             NativeOutcome::ApplyFunCall { cont } => {
                 // gc_bif2 dispatches pure BIFs; no HO BIF emits ApplyFunCall
                 // here in chunks 1-3. Wire the arm so the match is exhaustive.
@@ -20573,6 +20841,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     future: DebugFuture(future),
                 });
             }
+            NativeOutcome::AwaitMailbox(spec) => return Err(self.await_mailbox_nontail(spec)),
             NativeOutcome::ApplyFunCall { cont } => {
                 return Err(InterpError::ApplyFunRequested {
                     closure_entry_ip: self.process.ip,
@@ -20641,6 +20910,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     future: DebugFuture(future),
                 });
             }
+            NativeOutcome::AwaitMailbox(spec) => return Err(self.await_mailbox_nontail(spec)),
             NativeOutcome::ApplyFunCall { cont } => {
                 return Err(InterpError::ApplyFunRequested {
                     closure_entry_ip: self.process.ip,
@@ -20752,6 +21022,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     future: DebugFuture(future),
                 });
             }
+            NativeOutcome::AwaitMailbox(spec) => return Err(self.await_mailbox_nontail(spec)),
             NativeOutcome::ApplyFunCall { cont } => {
                 return Err(InterpError::ApplyFunRequested {
                     closure_entry_ip: self.process.ip,
@@ -20825,6 +21096,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     future: DebugFuture(future),
                 });
             }
+            NativeOutcome::AwaitMailbox(spec) => return Err(self.await_mailbox_nontail(spec)),
             NativeOutcome::ApplyFunCall { cont } => {
                 return Err(InterpError::ApplyFunRequested {
                     closure_entry_ip: self.process.ip,
@@ -20881,6 +21153,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     future: DebugFuture(future),
                 });
             }
+            NativeOutcome::AwaitMailbox(spec) => return Err(self.await_mailbox_nontail(spec)),
             NativeOutcome::ApplyFunCall { cont } => {
                 return Err(InterpError::ApplyFunRequested {
                     closure_entry_ip: self.process.ip,
@@ -21226,6 +21499,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         future: DebugFuture(future),
                     });
                 }
+                NativeOutcome::AwaitMailbox(spec) => return Err(self.await_mailbox_nontail(spec)),
                 NativeOutcome::ApplyFunCall { cont } => {
                     return Err(InterpError::ApplyFunRequested {
                         closure_entry_ip: self.process.ip,
@@ -21262,6 +21536,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             resume_ip: self.process.ip + 1,
                             future: DebugFuture(future),
                         });
+                    }
+                    NativeOutcome::AwaitMailbox(spec) => {
+                        discard_pending_pdict_writes(self.process, ctx);
+                        return Err(self.await_mailbox_nontail(spec));
                     }
                     NativeOutcome::ApplyFunCall { cont } => {
                         discard_pending_pdict_writes(self.process, ctx);

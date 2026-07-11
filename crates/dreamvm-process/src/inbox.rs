@@ -50,7 +50,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use dreamvm_term::Term;
+use dreamvm_term::{Ref, ReprView, Term};
 
 use dreamvm_mailbox::{RecvResult, SweepAction, SweepRemoval};
 
@@ -58,6 +58,40 @@ use crate::process::{MsgToken, SeqTraceToken};
 use crate::signal_queue::{
     Signal, has_pending_observable_exit_over, is_high_priority, pending_fatal_exit_over,
 };
+
+/// The outcome of a native selective-receive scan ([`Inbox::take_matching`],
+/// v0.8 A5).
+#[derive(Debug)]
+pub enum TakeMatching {
+    /// A message matched a watched ref at its fixed reply position and was
+    /// removed from the inbox.
+    Matched(Term),
+    /// No message matched. `new_watermark` is the scan's end -- the steady-state
+    /// next scan starts here (unless the removals counter moved).
+    NoMatch {
+        /// Physical index the next scan should start from in steady state.
+        new_watermark: usize,
+    },
+}
+
+/// Ref-equality shape-probe for [`Inbox::take_matching`] (v0.8 A5).
+///
+/// Matches a message term against the watched refs at the fixed OTP reply
+/// positions: element 0 of a 2-tuple (`{Ref, Reply}` -- gen_call's reply), and
+/// element 1 of a 3-or-more-tuple (`{'DOWN', Ref, ..}` -- a monitor DOWN;
+/// `{timeout, Ref, Msg}` -- a `start_timer` timeout). Anything else never
+/// matches. No user predicate runs here.
+fn mailbox_await_ref_match(term: &Term, refs: &[Ref]) -> bool {
+    let ReprView::Tuple(elems) = term.view() else {
+        return false;
+    };
+    let pos = match elems.len() {
+        2 => 0,
+        n if n >= 3 => 1,
+        _ => return false,
+    };
+    matches!(elems[pos].view(), ReprView::Ref(r) if refs.contains(r))
+}
 
 // ---------------------------------------------------------------------------
 // InboxEntry
@@ -358,6 +392,19 @@ pub struct Inbox {
     /// it inserted. A debug reconciliation (`debug_assert_signal_floor`) runs
     /// in every scanner, mirroring the `signal_count` oracle.
     signal_floor: usize,
+    /// Monotone count of entries removed via [`Inbox::remove_entry`] (v0.8 A5).
+    ///
+    /// A native selective-receive (`NativeOutcome::AwaitMailbox`) holds a
+    /// physical-index WATERMARK on its await state (outside this inbox, so the
+    /// `remove_entry` save-pointer shift-adjust never reaches it). A removal
+    /// below that watermark would shift the entry it addresses, so the await
+    /// snapshots this counter and forces a conservative full re-scan whenever it
+    /// moved. Bumped in `remove_entry` -- the sole removal path a live await sees
+    /// (its own `take_matching` removal and the exit-interrupt poll-once both
+    /// route through it; a process's own bytecode `receive` cannot run while it
+    /// is parked on an await, so the direct message-consume paths never race a
+    /// live watermark).
+    removals: u64,
     /// The thread-safe outer staging buffer (ADR 0022): any sender on any
     /// scheduler stages into this; the owning scheduler folds it into `entries`
     /// via [`Inbox::ingest`] before each scan. STABLE across migration once
@@ -377,6 +424,7 @@ impl Inbox {
             message_count: 0,
             signal_count: 0,
             signal_floor: 0,
+            removals: 0,
             producer: OnceLock::new(),
         }
     }
@@ -660,6 +708,50 @@ impl Inbox {
         RecvResult::Suspend
     }
 
+    /// Monotone count of entries removed via [`Inbox::remove_entry`] since this
+    /// inbox was created (v0.8 A5). A mailbox-await snapshots this so a removal
+    /// below its watermark forces a conservative full re-scan.
+    pub fn removals(&self) -> u64 {
+        self.removals
+    }
+
+    /// Native selective-receive scan ([`crate::MailboxAwaitState`], v0.8 A5):
+    /// remove and return the first MESSAGE at or after `watermark` whose term
+    /// carries one of `refs` at the fixed OTP reply position, leaving every other
+    /// entry -- and the selective-receive `save_ptr` position -- in place.
+    ///
+    /// Unlike [`Inbox::try_receive`] this does NOT reset `save_ptr` to 0 on a
+    /// hit: it removes through [`Inbox::remove_entry`], whose only save-pointer
+    /// effect is the shift-adjust for a removal below it. A plain selective
+    /// receive in progress therefore keeps its position across an await removal.
+    /// Matching is ref-EQUALITY at fixed positions ONLY (no user predicates in
+    /// the scheduler inbox path): position 0 of a 2-tuple (`{Ref, Reply}`) and
+    /// position 1 of a 3-or-more-tuple (`{'DOWN', Ref, ..}`, `{timeout, Ref, ..}`).
+    ///
+    /// On no match, `new_watermark` is the current entry count -- the steady-state
+    /// next scan starts there (O(new arrivals)), unless the caller observes the
+    /// [`Inbox::removals`] counter moved and restarts from 0.
+    pub fn take_matching(&mut self, refs: &[Ref], watermark: usize) -> TakeMatching {
+        let start = watermark.min(self.entries.len());
+        for i in start..self.entries.len() {
+            if let InboxEntry::Message { term, .. } = &self.entries[i]
+                && mailbox_await_ref_match(term, refs)
+            {
+                let InboxEntry::Message { term, .. } = self.remove_entry(i) else {
+                    unreachable!("index matched Message above")
+                };
+                // `remove_entry` adjusts save_ptr / signal_floor / prio prefix and
+                // bumps `removals`, but (serving signal drains) does NOT touch the
+                // message count -- decrement it here for the message we removed.
+                self.message_count -= 1;
+                return TakeMatching::Matched(term);
+            }
+        }
+        TakeMatching::NoMatch {
+            new_watermark: self.entries.len(),
+        }
+    }
+
     /// Peek at the current selective-receive candidate message without removing
     /// it: the first message entry at or after the save pointer.
     ///
@@ -938,6 +1030,9 @@ impl Inbox {
     /// mailbox save pointer).
     fn remove_entry(&mut self, i: usize) -> InboxEntry {
         let entry = self.entries.remove(i).expect("index in-bounds");
+        // v0.8 A5: bump the removals counter so a live mailbox-await watermark
+        // (a physical index this shift-adjust does NOT reach) knows to re-scan.
+        self.removals = self.removals.wrapping_add(1);
         if i < self.save_ptr {
             self.save_ptr -= 1;
         }
@@ -1272,6 +1367,133 @@ mod tests {
             trace_token: None,
             priority: false,
         }
+    }
+
+    // -- native selective receive: `take_matching` (v0.8 A5) ----------------
+
+    fn ref_n(n: u32) -> Ref {
+        let node = "nonode@nohost".parse::<Atom>().expect("atom");
+        Ref::new(erly_symbols::Ref::new(node, 0, &[n]).expect("ref"))
+    }
+
+    fn atom(s: &str) -> Term {
+        Term::atom(s.parse::<Atom>().expect("atom"))
+    }
+
+    /// `{Ref, Reply}` -- the gen_call reply shape (ref at element 0).
+    fn reply_tuple(r: &Ref, v: i64) -> Term {
+        Term::tuple(vec![Term::reference(r.clone()), int(v)])
+    }
+
+    /// `{'DOWN', Ref, process, Obj, Info}` -- a monitor DOWN (ref at element 1).
+    fn down_tuple(r: &Ref) -> Term {
+        Term::tuple(vec![
+            atom("DOWN"),
+            Term::reference(r.clone()),
+            atom("process"),
+            int(0),
+            atom("noproc"),
+        ])
+    }
+
+    /// `{timeout, Ref, Msg}` -- a `start_timer` timeout (ref at element 1).
+    fn timeout_tuple(r: &Ref, v: i64) -> Term {
+        Term::tuple(vec![atom("timeout"), Term::reference(r.clone()), int(v)])
+    }
+
+    fn matched(m: TakeMatching) -> Term {
+        match m {
+            TakeMatching::Matched(t) => t,
+            TakeMatching::NoMatch { .. } => panic!("expected a match, got NoMatch"),
+        }
+    }
+
+    #[test]
+    fn take_matching_matches_reply_shape_at_element_zero() {
+        let mut ib = Inbox::new();
+        let r = ref_n(7);
+        ib.push_message(int(1), MsgToken::Undefined);
+        ib.push_message(reply_tuple(&r, 42), MsgToken::Undefined);
+        let got = matched(ib.take_matching(std::slice::from_ref(&r), 0));
+        assert_eq!(got, reply_tuple(&r, 42));
+        // The unrelated leading message is left in place.
+        assert_eq!(ib.message_len(), 1);
+        assert!(ib.peek_all().contains(&int(1)));
+    }
+
+    #[test]
+    fn take_matching_matches_down_and_timeout_shapes_at_element_one() {
+        let r = ref_n(3);
+        for msg in [down_tuple(&r), timeout_tuple(&r, 9)] {
+            let mut ib = Inbox::new();
+            ib.push_message(msg.clone(), MsgToken::Undefined);
+            let got = matched(ib.take_matching(std::slice::from_ref(&r), 0));
+            assert_eq!(got, msg);
+            assert!(ib.message_is_empty());
+        }
+    }
+
+    #[test]
+    fn take_matching_ref_equality_only_wrapped_non_watched_ref_does_not_match() {
+        // An `erlang:start_timer` message `{timeout, Ref, Msg}` for a NON-watched
+        // ref must NOT match -- ref-EQUALITY at the fixed position only.
+        let mut ib = Inbox::new();
+        let watched = ref_n(1);
+        let other = ref_n(2);
+        ib.push_message(timeout_tuple(&other, 5), MsgToken::Undefined);
+        match ib.take_matching(std::slice::from_ref(&watched), 0) {
+            TakeMatching::NoMatch { new_watermark } => assert_eq!(new_watermark, 1),
+            TakeMatching::Matched(t) => panic!("a non-watched ref matched: {t:?}"),
+        }
+        assert_eq!(ib.message_len(), 1, "the non-matching message stays queued");
+    }
+
+    #[test]
+    fn take_matching_does_not_reset_save_ptr() {
+        // A plain selective receive in progress (save_ptr advanced past two
+        // rejected leading messages) must keep its position across an await that
+        // removes a message BELOW it: `remove_entry` shift-adjusts the pointer by
+        // one, never resets it to 0 (unlike `try_receive`, which resets on a hit).
+        let mut ib = Inbox::new();
+        let r = ref_n(4);
+        ib.push_message(reply_tuple(&r, 2), MsgToken::Undefined); // index 0
+        ib.push_message(int(100), MsgToken::Undefined); // index 1
+        ib.push_message(int(200), MsgToken::Undefined); // index 2
+        // A selective receive scanned past the first two messages (now at 2).
+        ib.advance_save(); // 0 -> 1
+        ib.advance_save(); // 1 -> 2
+        assert_eq!(ib.save_ptr(), 2);
+        // The await removes the reply at index 0 (strictly below save_ptr).
+        let got = matched(ib.take_matching(std::slice::from_ref(&r), 0));
+        assert_eq!(got, reply_tuple(&r, 2));
+        // save_ptr shifted DOWN by one (still addressing `int(200)`), NOT reset.
+        assert_eq!(
+            ib.save_ptr(),
+            1,
+            "save_ptr shift-adjusted by one, not reset to 0"
+        );
+    }
+
+    #[test]
+    fn take_matching_watermark_skips_the_consumed_prefix_and_removals_bump() {
+        let mut ib = Inbox::new();
+        let r = ref_n(8);
+        ib.push_message(int(1), MsgToken::Undefined);
+        ib.push_message(int(2), MsgToken::Undefined);
+        // First scan from 0: no match, watermark advances to the end (2).
+        let removals0 = ib.removals();
+        let wm = match ib.take_matching(std::slice::from_ref(&r), 0) {
+            TakeMatching::NoMatch { new_watermark } => new_watermark,
+            TakeMatching::Matched(_) => panic!("unexpected match"),
+        };
+        assert_eq!(wm, 2);
+        assert_eq!(ib.removals(), removals0, "no removal on a miss");
+        // A matching reply arrives at the tail; scanning from the watermark finds
+        // it without re-visiting the consumed prefix.
+        ib.push_message(reply_tuple(&r, 7), MsgToken::Undefined); // index 2
+        let got = matched(ib.take_matching(std::slice::from_ref(&r), wm));
+        assert_eq!(got, reply_tuple(&r, 7));
+        assert_eq!(ib.removals(), removals0 + 1, "a match bumps removals");
     }
 
     // -- message FIFO + selective receive (parity with Mailbox) -------------

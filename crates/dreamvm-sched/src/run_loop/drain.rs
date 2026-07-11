@@ -4280,6 +4280,61 @@ impl Scheduler {
         let noop_waker = futures_util::task::noop_waker_ref();
         let mut noop_cx = std::task::Context::from_waker(noop_waker);
 
+        // v0.8 A5: a mailbox-awaiting process (`TrapWaiting` + `mailbox_await`,
+        // no `pending_trap`) interrupted by an exit signal. Poll-once analog of
+        // the trap path: scan the inbox ONCE -- a queued match delivers
+        // `{ok, Msg}` (and a concurrently-fired deadline delivers `timeout`);
+        // an unresolved await is abandoned with `X[0] = interrupted` (the
+        // documented A5-internal cancellation shape). Either way the process
+        // resumes, hits its next receive, and drains the exit signal there.
+        // Keeps A2's per-class reasoning: a resolvable await delivers its real
+        // result; only an unresolved one is abandoned for signal promptness.
+        let mailbox_result = {
+            let Some(proc) = self.table.get_mut(pid) else {
+                return;
+            };
+            if proc.mailbox_await.is_some() {
+                #[cfg(feature = "unsafe-arena")]
+                let region_ptr = proc.heap.young_region_ptr();
+                #[cfg(feature = "unsafe-arena")]
+                dreamvm_term::set_current_arena(region_ptr);
+                let resolution = proc.resolve_mailbox_await();
+                #[cfg(feature = "unsafe-arena")]
+                dreamvm_term::clear_current_arena();
+                let atom = |s: &[u8]| {
+                    Term::atom(erly_symbols::Atom::from_utf8(s).expect("static atom fits"))
+                };
+                let result = match resolution {
+                    Some(dreamvm_process::MailboxAwaitResolution::Matched(term)) => term,
+                    Some(dreamvm_process::MailboxAwaitResolution::TimedOut) => atom(b"timeout"),
+                    // StillWaiting (or a self-healed empty state): force-abandon.
+                    // `resolve_mailbox_await` left the state installed on
+                    // StillWaiting, so clear it here.
+                    _ => {
+                        proc.mailbox_await = None;
+                        proc.trap_wants_mailbox = false;
+                        atom(b"interrupted")
+                    }
+                };
+                proc.status = ProcessStatus::Runnable;
+                Some(result)
+            } else {
+                None
+            }
+        };
+        if let Some(result) = mailbox_result {
+            if let Some(task) = self.pool.get_task_mut(pid) {
+                task.interp.x_regs[0] = result;
+            }
+            self.sync_task_priority(pid);
+            tracing::trace!(
+                target: "dreamvm_sched::trap_resume",
+                "mailbox_await_interrupted_by_exit_signal",
+            );
+            self.pool.wake(pid.clone());
+            return;
+        }
+
         let Some(proc) = self.table.get_mut(pid) else {
             return;
         };
@@ -5004,6 +5059,7 @@ impl Scheduler {
             // return value is discarded (OTP-faithful for a spawn target).
             NativeOutcome::Return(_)
             | NativeOutcome::Trap(_)
+            | NativeOutcome::AwaitMailbox(_)
             | NativeOutcome::ApplyFunCall { .. } => ExitReason::Normal,
             NativeOutcome::Except(exc) => {
                 let reason = match exc.class {

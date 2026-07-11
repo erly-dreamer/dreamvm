@@ -922,8 +922,11 @@ pub fn port_command(
             // impossible here. Treat as a passthrough the same as Trap.
             unreachable!("port write BIF returned ApplyFunCall -- port BIFs are not HO BIFs")
         }
-        // Reserved (v0.8 native-process tier); uninhabited, cannot be built.
-        NativeOutcome::AwaitMailbox(reserved) => match *reserved {},
+        // The native selective-receive seam (v0.8 A5); port write BIFs never
+        // park on a mailbox, so this is architecturally impossible here.
+        NativeOutcome::AwaitMailbox(_) => {
+            unreachable!("port write BIF returned AwaitMailbox -- port BIFs do not await")
+        }
     }
 }
 
@@ -2539,6 +2542,9 @@ mod tests {
         match result.unwrap() {
             dreamvm_error::NativeOutcome::Return(t) => assert_eq!(t, atom_term("true")),
             dreamvm_error::NativeOutcome::Except(e) => panic!("unexpected raise: {e:?}"),
+            dreamvm_error::NativeOutcome::AwaitMailbox(_) => {
+                unreachable!("AwaitMailbox unexpected in this test helper")
+            }
             dreamvm_error::NativeOutcome::Trap(_) => {
                 panic!("expected NativeOutcome::Return off-slot, got Trap")
             }
@@ -3256,6 +3262,9 @@ mod tests {
         dreamvm_resources::async_bif::clear_current_pid();
 
         match result.expect("port_command must not raise in-slot") {
+            dreamvm_error::NativeOutcome::AwaitMailbox(_) => {
+                unreachable!("AwaitMailbox unexpected in this test helper")
+            }
             dreamvm_error::NativeOutcome::Trap(_) => {} // correct
             dreamvm_error::NativeOutcome::Except(e) => panic!("unexpected raise: {e:?}"),
             dreamvm_error::NativeOutcome::Return(t) => {
@@ -3284,6 +3293,9 @@ mod tests {
         match result.expect("port_command must succeed off-slot") {
             dreamvm_error::NativeOutcome::Return(_) => {} // correct
             dreamvm_error::NativeOutcome::Except(e) => panic!("unexpected raise: {e:?}"),
+            dreamvm_error::NativeOutcome::AwaitMailbox(_) => {
+                unreachable!("AwaitMailbox unexpected in this test helper")
+            }
             dreamvm_error::NativeOutcome::Trap(_) => {
                 panic!("expected NativeOutcome::Return off-slot, got NativeOutcome::Trap")
             }

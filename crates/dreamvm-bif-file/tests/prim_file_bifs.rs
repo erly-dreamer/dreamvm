@@ -33,6 +33,9 @@ fn expect_term(br: NativeOutcome) -> Term {
         NativeOutcome::Trap(_) => {
             panic!("unexpected NativeOutcome::Trap -- prim_file BIFs do not trap")
         }
+        NativeOutcome::AwaitMailbox(_) => {
+            unreachable!("prim_file BIFs do not await; AwaitMailbox is impossible")
+        }
         NativeOutcome::ApplyFunCall { .. } => {
             unreachable!("prim_file BIFs are not HO BIFs; ApplyFunCall is impossible")
         }

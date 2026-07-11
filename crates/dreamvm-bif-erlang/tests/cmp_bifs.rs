@@ -43,6 +43,9 @@ fn call(function: &str, arity: u32, args: &[Term]) -> Term {
     match (find_bif(function, arity).func)(args) {
         dreamvm_error::NativeOutcome::Return(t) => t,
         dreamvm_error::NativeOutcome::Except(e) => panic!("unexpected raise: {e:?}"),
+        dreamvm_error::NativeOutcome::AwaitMailbox(_) => {
+            unreachable!("AwaitMailbox unexpected in this test helper")
+        }
         dreamvm_error::NativeOutcome::Trap(_) => {
             unreachable!(
                 "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"

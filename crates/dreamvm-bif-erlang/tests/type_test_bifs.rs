@@ -52,6 +52,9 @@ fn call(function: &str, args: &[Term]) -> Term {
         dreamvm_error::NativeOutcome::ApplyFunCall { .. } => {
             unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
         }
+        dreamvm_error::NativeOutcome::AwaitMailbox(_) => {
+            unreachable!("not an awaiting BIF -- AwaitMailbox is impossible here")
+        }
     }
 }
 
@@ -61,6 +64,7 @@ fn call3(function: &str, args: &[Term]) -> Term {
         dreamvm_error::NativeOutcome::Except(e) => panic!("unexpected raise: {e:?}"),
         dreamvm_error::NativeOutcome::Trap(_) => unreachable!("unexpected Trap"),
         dreamvm_error::NativeOutcome::ApplyFunCall { .. } => unreachable!("not an HO BIF"),
+        dreamvm_error::NativeOutcome::AwaitMailbox(_) => unreachable!("not an awaiting BIF"),
     }
 }
 

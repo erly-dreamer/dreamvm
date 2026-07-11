@@ -1,0 +1,113 @@
+# 0031: Native selective receive (`AwaitMailbox`)
+
+Status: Accepted (implemented with increment A5)
+Date: 2026-07-11
+
+Relates to: ADR 0029 (the v0.8 interop architecture -- this is
+companion ADR 4 of its four), ADR 0025 (the native-call boundary that
+owns the `NativeOutcome` protocol), ADR 0030 (the exit-interrupt seam
+this reuses). Implements `docs/design/native-boundary-substrate.md`
+Part 3.2 (the reserved `AwaitMailbox` variant) and corrects its
+mechanism paragraph.
+
+## Context
+
+`NativeOutcome::AwaitMailbox` shipped as a RESERVED, uninhabited variant
+in NIF-1 (an empty `AwaitReserved` payload, discharged with
+`match reserved {}`): the one new VM seam v0.8's Rust<->BEAM interop layer
+needs so native code can park awaiting a mailbox message -- the substrate
+under the `CanSuspend` tier's `recv_refs` surface (`04-messaging.md`).
+The wake plumbing (`Process::wake_eligible()` + the `trap_wants_mailbox`
+bit) already shipped; the selective-receive IMPLEMENTATION was A5.
+
+The substrate doc's original sketch said the await "is `Trap(future)`
+where the future's per-slot poll scans the inbox." That cannot be
+literal: a `Trap` future is `Send + 'static` (`NativeOutcome::Trap`'s
+bound) and cannot borrow the process's `Inbox`, which the table owns and
+`resume_completed_traps` polls under a `&mut proc` borrow.
+
+The consumers that exist are gen_call (reply-ref + monitor-ref), monitors,
+and timers -- all three watch a REF at a fixed tuple position. None needs a
+general predicate, and running a user closure in the scheduler's inbox path
+would be a soundness and fairness hazard.
+
+## Decision
+
+**The await is a STATE on the process, not a boxed future.** Inhabit the
+reserved variant as `AwaitMailbox(MailboxAwait { refs: SmallVec<[Ref; 2]>,
+deadline_ms: Option<u64> })` (the compiler then surfaces every dispatch
+site that discharged the reserved arm; each mirrors its `Trap` arm --
+`unreachable!` where `Trap` was, a park where `Trap` parks). Matching is
+**ref-EQUALITY at fixed tuple positions ONLY**: element 0 of a 2-tuple
+(`{Ref, Reply}`), element 1 of a 3-or-more-tuple (`{'DOWN', Ref, ..}`,
+`{timeout, Ref, ..}`). No user predicate runs in the inbox path.
+
+**Two refs, not one** -- gen_call's monitor-alias idiom watches the
+reply-ref and the monitor-ref together; a `SmallVec<[Ref; 2]>` keeps the
+common case allocation-free. The `recv_refs` naming is reserved for the
+C2 surface; a general `recv_matching` is a widen-later posture, deferred
+until a real consumer forces it (a predicate-bearing surface would need a
+different, non-scheduler-path mechanism).
+
+**Mechanism, per the shipped seams:**
+
+- On `AwaitMailbox`, the dispatcher installs `Process::mailbox_await`
+  (the spec + a scan WATERMARK + a `removals` snapshot + `timed_out` + the
+  armed `AwaitTimeout` ref), arms an `AwaitTimeout` wheel entry when the
+  spec carries a deadline, sets `trap_wants_mailbox`, and re-enqueues the
+  process Runnable (via `InterpError::AwaitingMailbox`) so slot-entry
+  resolution runs once immediately (covering an already-queued match).
+- **Resolution at slot entry** (`Process::resolve_mailbox_await`, the same
+  point the dispatch loop drains a pending exception): drain signals first
+  (a monitor DOWN / trapped EXIT becomes a matchable message; an untrapped
+  abnormal exit propagates, terminating the awaiter -- link/monitor death
+  reaches native code), then scan from the watermark (a full re-scan first
+  if the `removals` counter moved). HIT -> `X[0] = {ok, Msg}`; MISS +
+  timed out -> `X[0] = timeout`; MISS + neither (a spurious arrival wake)
+  -> re-park `TrapWaiting` via `InterpError::MailboxAwaitContinue`, burning
+  no slot body.
+- The scan (`Inbox::take_matching`, a sibling of `try_receive`) removes the
+  match via the existing `remove_entry` and never REPOSITIONS `save_ptr`,
+  so a plain selective receive in progress keeps its position. The
+  watermark lives on the await state (outside the Inbox, so `remove_entry`'s
+  shift-adjust does not reach it); the `removals` counter forces a
+  conservative full re-scan on any concurrent removal.
+- **Waking rides the shipped machinery**: `trap_wants_mailbox` is already in
+  `wake_eligible()`, the predicate at the mailbox / signal / monitor / link /
+  timer wake sites -- no new wake site. `DeliveryKind::AwaitTimeout` (a new
+  wheel kind) fires no message; at expiry it sets the state's `timed_out`
+  flag under a STALE-REF GUARD (only when the still-parked await carries that
+  exact ref), so a resolved await's late-firing wheel entry no-ops.
+  Cancellation is LAZY via that guard (the wheel's own lazy-deletion model),
+  not an active cancel-on-origin.
+- **Exit-interrupt symmetry (ADR 0030)**: `interrupt_trap_with_exit_signal`
+  gains a mailbox arm symmetric with its `pending_trap` arm -- a queued match
+  delivers `{ok, Msg}`, otherwise the await is abandoned with `X[0] =
+  interrupted` (the documented A5-internal cancellation shape).
+
+`AwaitMailbox` is never BEAM-observable: BEAM has no native selective
+receive, and the messages `take_matching` removes are exactly those the
+equivalent Erlang `receive` would consume, so the differential suites are
+untouched.
+
+## Consequences
+
+- `NativeOutcome` never takes a breaking change for this tier -- the
+  reserved variant is now inhabited, as designed. `MailboxAwait` is boxed
+  where it rides `InterpError` (the `result_large_err` budget), and
+  `Process::mailbox_await` is `Option<Box<MailboxAwaitState>>` (an 8-byte
+  hot-record slot, the state allocated only when a rare await parks).
+- The kill-storm gate is GREEN (`dreamvm-sched/tests/mailbox_await.rs`): an
+  await resumed by (a) a monitor DOWN, (b) a linked abnormal EXIT (which
+  terminates the awaiter), (c) its own `AwaitTimeout`, and (d) a plain
+  watched send -- plus the spurious-wake re-park, the stale-timeout-inert,
+  and the unit-level `take_matching` proofs (save_ptr-undisturbed, watermark,
+  wrapped-non-watched-ref non-interference) in
+  `dreamvm-process/src/inbox.rs`.
+- The substrate doc 3.2 mechanism + `Inbox`-crate references are corrected
+  to the shipped shape (state-on-Process, `Inbox` in
+  `crates/dreamvm-process/src/inbox.rs`).
+- The JIT `bif` shims deopt to the interpreter on an `AwaitMailbox` return,
+  like `Trap` (a JIT'd shim cannot carry the await state across the C ABI);
+  structurally unreachable through real bytecode, defense-in-depth per
+  `resilience.md`.

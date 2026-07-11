@@ -15,6 +15,9 @@ fn expect_term(br: NativeOutcome) -> Term {
     match br {
         NativeOutcome::Return(t) => t,
         NativeOutcome::Except(e) => panic!("unexpected raise: {e:?}"),
+        NativeOutcome::AwaitMailbox(_) => {
+            unreachable!("AwaitMailbox unexpected in this test helper")
+        }
         NativeOutcome::Trap(_) => unreachable!("unexpected Trap"),
         NativeOutcome::ApplyFunCall { .. } => unreachable!("not an HO BIF"),
     }

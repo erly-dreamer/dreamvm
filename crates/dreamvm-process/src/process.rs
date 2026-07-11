@@ -38,6 +38,61 @@ use crate::inbox::Inbox;
 use crate::signal_queue::Signal;
 
 // ---------------------------------------------------------------------------
+// MailboxAwaitState -- the native selective-receive park state (v0.8 A5)
+// ---------------------------------------------------------------------------
+
+/// The per-process state a native selective receive
+/// (`NativeOutcome::AwaitMailbox`) parks on, installed on
+/// [`Process::mailbox_await`] (v0.8 A5).
+///
+/// The `watermark` lives HERE, outside the [`Inbox`], on purpose: the inbox's
+/// `remove_entry` shift-adjusts the selective-receive `save_ptr` when it removes
+/// an entry below it, and the await scan must NOT disturb that (a plain
+/// selective receive in progress keeps its position across an await). Keeping
+/// the watermark on the state means a removal below it does not silently shift
+/// it; the `removals` snapshot instead triggers a conservative full re-scan when
+/// it moved, which is correct regardless of where the removal landed.
+#[derive(Debug)]
+pub struct MailboxAwaitState {
+    /// The watched refs + optional deadline (the request as the native body
+    /// produced it).
+    pub spec: dreamvm_error::MailboxAwait,
+    /// Physical inbox index the next scan starts from -- messages before it were
+    /// already scanned and did not match. Reset to 0 (full re-scan) whenever the
+    /// inbox's `removals` counter moved since `removals_snapshot`.
+    pub watermark: usize,
+    /// The inbox `removals` counter as of the last scan. A move means an entry
+    /// was removed (a concurrent selective receive, a signal drain) and the
+    /// watermark's physical index may no longer address the same logical
+    /// position, so the next scan restarts from 0.
+    pub removals_snapshot: u64,
+    /// Set by an `AwaitTimeout` wheel fire (`expire_timers`) when this exact
+    /// timer's deadline elapses with the await still parked. Slot-entry
+    /// resolution reads it to resolve with the atom `timeout`.
+    pub timed_out: bool,
+    /// The armed `DeliveryKind::AwaitTimeout` wheel ref, or `None` for an
+    /// `infinity` await. The `expire_timers` stale-ref guard fires the timeout
+    /// ONLY when the still-parked await carries this exact ref, so a stale
+    /// tombstone from a resolved earlier await never corrupts a later one.
+    pub timeout_ref: Option<ErlRef>,
+}
+
+/// The outcome of one mailbox-await resolution scan
+/// ([`Process::resolve_mailbox_await`], v0.8 A5).
+#[derive(Debug)]
+pub enum MailboxAwaitResolution {
+    /// A watched message matched and was removed from the inbox; `X[0]` should
+    /// become `{ok, Msg}` (the A5-internal resolution shape).
+    Matched(Term),
+    /// The deadline fired with no match; `X[0]` should become the atom
+    /// `timeout`.
+    TimedOut,
+    /// No match and no timeout yet (a spurious arrival wake): the caller must
+    /// re-park `TrapWaiting`, leaving the state installed.
+    StillWaiting,
+}
+
+// ---------------------------------------------------------------------------
 // TrapFuture -- the per-process async-BIF completion slot
 // ---------------------------------------------------------------------------
 
@@ -2425,6 +2480,27 @@ pub struct Process {
     /// `docs/perf/experiments/nif-abi.md`.
     pub trap_wants_mailbox: bool,
 
+    /// The native selective-receive (`NativeOutcome::AwaitMailbox`) state this
+    /// process is parked on, or `None` (v0.8 A5).
+    ///
+    /// `Some` iff the process parked `TrapWaiting` with `trap_wants_mailbox`
+    /// set after a native body returned `NativeOutcome::AwaitMailbox`. It carries
+    /// the watched refs + optional deadline (the `MailboxAwait` spec), the scan
+    /// WATERMARK (a physical inbox index, kept OUTSIDE the `Inbox` so
+    /// `remove_entry`'s save-pointer shift-adjust does not reach it), the
+    /// `removals` snapshot that triggers a conservative full re-scan on any
+    /// concurrent removal, the `timed_out` flag an `AwaitTimeout` fire sets, and
+    /// the armed timer's ref (for the stale-ref guard). Cleared on resolution.
+    ///
+    /// See [`Process::resolve_mailbox_await`] and
+    /// `docs/design/native-boundary-substrate.md` 3.2.
+    ///
+    /// BOXED so the (rare) await state costs the hot `Process` record only an
+    /// 8-byte `Option<Box<..>>` slot -- the state is allocated at most once per
+    /// parked native await, off the per-spawn hot path (the
+    /// `process_hot_record_stays_compact` guard).
+    pub mailbox_await: Option<Box<MailboxAwaitState>>,
+
     /// In-flight higher-order BIF continuation stack (#54, #135).
     ///
     /// Non-empty iff `status == ProcessStatus::ApplyFunWaiting`. The ACTIVE
@@ -2606,6 +2682,65 @@ impl Process {
             || (matches!(self.status, ProcessStatus::TrapWaiting) && self.trap_wants_mailbox)
     }
 
+    /// Resolve this process's native selective-receive
+    /// ([`Self::mailbox_await`]) at slot entry (v0.8 A5).
+    ///
+    /// Returns `None` when no await is installed. Otherwise folds any staged
+    /// cross-scheduler arrivals and scans the inbox from the await's watermark
+    /// (a full re-scan first if the inbox `removals` counter moved since the last
+    /// scan):
+    ///
+    /// - [`MailboxAwaitResolution::Matched`] -- a watched message matched and was
+    ///   removed; the await state and `trap_wants_mailbox` are CLEARED, and the
+    ///   returned `{ok, Msg}` term is built in the running process's own arena
+    ///   (installed by the scheduler at slot entry). The armed `AwaitTimeout`
+    ///   wheel entry is left to the stale-ref guard in `expire_timers`: it fires
+    ///   late, finds no matching await, and no-ops.
+    /// - [`MailboxAwaitResolution::TimedOut`] -- no match but the deadline fired
+    ///   (`timed_out` set by the `AwaitTimeout` wheel arm); state + flag CLEARED.
+    /// - [`MailboxAwaitResolution::StillWaiting`] -- no match, no timeout (a
+    ///   spurious arrival wake); the state is left installed for a re-park.
+    ///
+    /// The scan never repositions `save_ptr` (it removes through
+    /// [`Inbox::take_matching`] -> [`Inbox::remove_entry`], whose only pointer
+    /// effect is a shift-adjust), so a plain selective receive in progress keeps
+    /// its position across an await.
+    pub fn resolve_mailbox_await(&mut self) -> Option<MailboxAwaitResolution> {
+        let mut state = self.mailbox_await.take()?;
+        // Fold staged cross-scheduler arrivals so the scan sees them (the same
+        // ingest a bytecode `receive` runs before scanning). Cheap when nothing
+        // is staged (a single relaxed atomic load).
+        self.inbox.ingest();
+        let removals_now = self.inbox.removals();
+        // A removal below the watermark shifted the entry it addresses; restart
+        // from 0 conservatively. Steady state (no removals) resumes at the
+        // watermark -- O(new arrivals).
+        let watermark = if removals_now == state.removals_snapshot {
+            state.watermark
+        } else {
+            0
+        };
+        match self.inbox.take_matching(&state.spec.refs, watermark) {
+            crate::inbox::TakeMatching::Matched(msg) => {
+                self.trap_wants_mailbox = false;
+                // `state` dropped (not restored) -> `mailbox_await` stays None.
+                let ok = Term::atom("ok".parse::<erly_symbols::Atom>().expect("static atom"));
+                Some(MailboxAwaitResolution::Matched(Term::tuple(vec![ok, msg])))
+            }
+            crate::inbox::TakeMatching::NoMatch { new_watermark } => {
+                state.watermark = new_watermark;
+                state.removals_snapshot = self.inbox.removals();
+                if state.timed_out {
+                    self.trap_wants_mailbox = false;
+                    Some(MailboxAwaitResolution::TimedOut)
+                } else {
+                    self.mailbox_await = Some(state);
+                    Some(MailboxAwaitResolution::StillWaiting)
+                }
+            }
+        }
+    }
+
     /// Allocate a new process in `Created` state with empty mailbox and empty
     /// link/monitor sets.
     ///
@@ -2681,6 +2816,7 @@ impl Process {
             group_leader: None,
             pending_trap: None,
             trap_wants_mailbox: false,
+            mailbox_await: None,
             pending_apply_fun: Vec::new(),
             initial_call: None,
             reductions: 0,

@@ -99,6 +99,9 @@ fn unwrap_bif_return(r: NativeOutcome) -> Term {
         NativeOutcome::Trap(_) => {
             unreachable!("zlib BIFs are synchronous; Trap is impossible here")
         }
+        NativeOutcome::AwaitMailbox(_) => {
+            unreachable!("AwaitMailbox unexpected in this test helper")
+        }
         NativeOutcome::ApplyFunCall { .. } => {
             unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
         }

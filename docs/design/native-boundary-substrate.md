@@ -796,16 +796,35 @@ No general predicates: user closures do not run in the scheduler's inbox
 path; ref-equality covers gen_call, monitors, and timers -- the three
 consumers that exist.
 
-**Mechanism.** It compiles onto the SHIPPED trap machinery: it is
-`Trap(future)` where the future's per-slot poll scans the inbox. The scan
-uses a sibling of the existing `Inbox::try_receive` -- a `take_matching`
-that walks + removes the match via the existing `remove_entry` (which
-already carries the `save_ptr`-shift-adjustment discipline) and never
-REPOSITIONS `save_ptr`, so it does not disturb the process's
-selective-receive position. A per-future WATERMARK (outside the Inbox, so
-`remove_entry`'s shift-adjustment does not reach it) keeps the scan
-O(new arrivals) in steady state; a monotonic `removals` counter on the
-Inbox triggers a conservative full re-scan on any concurrent removal.
+**Mechanism (as shipped, v0.8 A5).** The await is a STATE on the process
+(`Process::mailbox_await: Option<Box<MailboxAwaitState>>`), NOT a boxed
+`Trap(future)`. The original sketch here said "`Trap(future)` where the
+future's per-slot poll scans the inbox" -- that cannot be literal: a
+`Trap` future is `Send + 'static` (`NativeOutcome::Trap`'s bound) and so
+cannot borrow the process's `Inbox` (owned by the table, polled under a
+`&mut proc` borrow in `resume_completed_traps`). Inhabiting the reserved
+`NativeOutcome::AwaitMailbox(MailboxAwait)` variant surfaced every dispatch
+site that discharged the arm (the fold working as designed); each mirrors
+its `Trap` arm. On `AwaitMailbox`, the dispatcher installs the
+`MailboxAwaitState` (spec + watermark + removals snapshot + `timed_out` +
+the armed `AwaitTimeout` ref), sets `trap_wants_mailbox`, parks
+`TrapWaiting`, and RESOLVES at slot entry (`Process::resolve_mailbox_await`,
+the same place the dispatch loop drains a pending exception): a HIT writes
+`{ok, Msg}` into `X[0]`, a fired deadline writes `timeout`, and a spurious
+arrival wake (no match, no timeout) re-parks via an
+`InterpError::MailboxAwaitContinue`. The scan
+(`Inbox::take_matching`, a sibling of `Inbox::try_receive`) walks + removes
+the match via the existing `remove_entry` (which already carries the
+`save_ptr`-shift-adjustment discipline) and never REPOSITIONS `save_ptr`,
+so it does not disturb the process's selective-receive position. A
+per-state WATERMARK (outside the Inbox, so `remove_entry`'s shift-adjust
+does not reach it) keeps the scan O(new arrivals) in steady state; a
+monotonic `removals` counter on the Inbox triggers a conservative full
+re-scan on any concurrent removal. Signals are drained (DOWN / trapped EXIT
+-> mailbox message) at the same slot-entry point before the scan, so a
+monitor DOWN carrying the watched ref matches. `Inbox` (and `take_matching`)
+live in `crates/dreamvm-process/src/inbox.rs`, NOT in the `dreamvm-mailbox`
+crate an earlier sketch named.
 
 **Waking.** This is where the shipped state is BETTER than the
 archaeology feared. AwaitMailbox needs a hybrid: park as `TrapWaiting`
@@ -817,25 +836,37 @@ predicate at the mailbox / signal / monitor / link / owner wake sites)
 is the whole mechanism. The archaeology's warning that the `== Waiting`
 predicate is duplicated across ~8 sites and would regress one at a time
 is **substantially retired**: the consolidation landed in NIF-1
-checkpoint 1. The residual before the bit can be set: verify the
-timer-fire and boot-executor paths (a couple still test `status ==
-Waiting` directly) route through `wake_eligible()`, and add the timeout
-wheel-kind below. The kill-storm test still stands as the gate: an await
-woken by (a) a DOWN, (b) a link EXIT, (c) its own AwaitTimeout, (d) a
-plain send -- all four must resume it.
+checkpoint 1, and the A5 audit confirmed no functional bare `== Waiting`
+wake-flip remained (the `deliver_send` fast-path preflip deliberately falls
+through to the drain where `wake_eligible` is authoritative; the timer-fire
+arms already gate on it). The kill-storm test is the gate and is GREEN
+(`crates/dreamvm-sched/tests/mailbox_await.rs`): an await resumed by (a) a
+monitor DOWN carrying a watched ref, (b) a linked abnormal EXIT (which
+terminates the awaiter -- link semantics reach native code), (c) its own
+`AwaitTimeout` firing (`timeout`), and (d) a plain send whose term carries a
+watched ref (`{ok, Msg}`) -- all four resolve or propagate, never wedge.
 
-**Timeout.** `MailboxAwait.deadline` arms a new `DeliveryKind::AwaitTimeout`
-wheel entry (no message; at fire, if still mailbox-awaiting with that
-ref, set the future's timed-out flag and wake). Symmetric with
-`ReceiveTimeout` (same stale-ref guard, same migration handling) but with
-its own migration-tracked ref field for the cancel-on-origin /
-re-arm-on-destination dance, since `ReceiveTimeout` rides the
-`receive_timer` field. The scheduler's `next_deadline` / idle-park bounds
-cover it for free (same wheel).
+**Timeout.** `MailboxAwait.deadline_ms` arms a new
+`DeliveryKind::AwaitTimeout` wheel entry (no message; at fire, if the target
+is still mailbox-awaiting with that exact ref recorded on its await state,
+set the state's `timed_out` flag and wake through `wake_eligible`).
+The ref lives on the await state's OWN `timeout_ref` field, NOT
+`receive_timer` (which the bytecode `receive ... after` path owns).
+Cancellation is LAZY via the stale-ref guard: on resolution the await state
+(including `timeout_ref`) is cleared, so a wheel entry that fires late finds
+no matching await -- or a fresh await's freshly-minted ref -- and no-ops,
+exactly the wheel's own lazy-deletion model. The scheduler's `next_deadline`
+/ idle-park bounds cover it for free (same wheel).
 
-- Touches: `Inbox` (`take_matching` + `removals` counter) in
-  `dreamvm-mailbox`; the timer wheel (`AwaitTimeout` kind); the reserved
-  `NativeOutcome::AwaitMailbox` payload in `dreamvm-error`.
+- Touches (as shipped): `Inbox` (`take_matching` + `removals` counter) in
+  `crates/dreamvm-process/src/inbox.rs`; the timer wheel (`AwaitTimeout`
+  kind, `dreamvm-timer` + the `expire_timers` arm in `dreamvm-process`);
+  the now-inhabited `NativeOutcome::AwaitMailbox(MailboxAwait)` payload in
+  `dreamvm-error`; `Process::mailbox_await` state + `resolve_mailbox_await`
+  (`dreamvm-process`); the `AwaitingMailbox` / `MailboxAwaitContinue`
+  `InterpError` variants + slot-entry resolution (`dreamvm-interp`); the
+  scheduler park/re-park handlers + the exit-interrupt mailbox arm
+  (`dreamvm-sched`). ADR 0031.
 - Cliff: the wake-gate hybrid (the four-arrival kill-storm test) + the
   `save_ptr`-undisturbed scan.
 - Size: **medium** (scan + wheel kind + payload; the wake bit is one

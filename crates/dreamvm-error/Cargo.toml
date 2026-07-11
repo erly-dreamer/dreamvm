@@ -18,6 +18,7 @@ unsafe-arena = ["dreamvm-term/unsafe-arena"]
 dreamvm-term = { path = "../dreamvm-term" }
 erly-symbols = { workspace = true }
 inventory = { workspace = true }
+smallvec = { version = "1", features = ["union"] }
 
 [dev-dependencies]
 serde = { workspace = true }

@@ -66,6 +66,9 @@ fn unwrap_result(
             unreachable!("Except is surfaced via the outer Err, not this arm")
         }
         NativeOutcome::Trap(_) => unreachable!("no Trap from compute_key/generate_key"),
+        NativeOutcome::AwaitMailbox(_) => {
+            unreachable!("AwaitMailbox unexpected in this test helper")
+        }
         NativeOutcome::ApplyFunCall { .. } => unreachable!("no HO call here"),
     })
 }

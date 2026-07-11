@@ -530,7 +530,7 @@ impl ApplyFunContinuation {
 ///
 /// The author-facing protocol is four outcomes -- [`Return`](Self::Return) /
 /// [`Except`](Self::Except) / [`Trap`](Self::Trap) /
-/// [`AwaitMailbox`](Self::AwaitMailbox) (reserved). [`ApplyFunCall`](Self::ApplyFunCall)
+/// [`AwaitMailbox`](Self::AwaitMailbox). [`ApplyFunCall`](Self::ApplyFunCall)
 /// is an additional INTERNAL variant (the interpreter's higher-order-BIF resume
 /// mechanism), doc-hidden because no NIF author constructs it.
 ///
@@ -574,25 +574,56 @@ pub enum NativeOutcome {
         /// hook with the closure's result.
         cont: ApplyFunContinuation,
     },
-    /// RESERVED (v0.8 native-process tier): a native call that parks awaiting a
-    /// mailbox arrival. Named + documented now so `NativeOutcome` never takes a
-    /// breaking change when the tier lands; the wake plumbing
-    /// ([`crate`]-external `Process::wake_eligible()` + the `trap_wants_mailbox`
-    /// bit) already shipped in NIF-1 checkpoint 1. The payload is uninhabited,
-    /// so this variant CANNOT be constructed anywhere (including in this crate);
-    /// downstream code matches it as an unreachable arm but nothing can build
-    /// one until the tier fills it in.
-    AwaitMailbox(AwaitReserved),
+    /// The native selective-receive seam (v0.8 A5): a native call that parks
+    /// awaiting a mailbox message whose term carries one of the watched refs at
+    /// a fixed position. The dispatcher installs the [`MailboxAwait`] spec as
+    /// `Process::mailbox_await` state, sets `trap_wants_mailbox`, and parks the
+    /// caller `TrapWaiting`; the shipped wake machinery
+    /// ([`crate`]-external `Process::wake_eligible()` + `trap_wants_mailbox`,
+    /// NIF-1 checkpoint 1) covers the arrival wakes, and slot-entry resolution
+    /// scans the inbox and writes the matched message (or `timeout`) into
+    /// `X[0]`. The await is a STATE on the process, not a boxed future: a
+    /// `Send + 'static` trap future cannot borrow the process's `Inbox` (owned
+    /// by the table, polled under a `&mut proc` borrow), so the outer `Trap`
+    /// sketch cannot be literal for a mailbox scan. See
+    /// `docs/design/native-boundary-substrate.md` 3.2 and ADR 0031.
+    AwaitMailbox(MailboxAwait),
 }
 
-/// Uninhabited payload for the reserved [`NativeOutcome::AwaitMailbox`] variant.
+/// The native selective-receive request payload ([`NativeOutcome::AwaitMailbox`]).
 ///
-/// An empty enum has no values, so `NativeOutcome::AwaitMailbox` is impossible
-/// to construct until the v0.8 native-process tier replaces this with a real
-/// payload. A dispatch site discharges the arm with `match reserved {}` (an
-/// owned scrutinee) -- provably total, no runtime cost.
-#[derive(Debug)]
-pub enum AwaitReserved {}
+/// A native body returns this to park until an inbox MESSAGE whose term carries
+/// one of `refs` at a fixed position arrives (or is already queued). Matching is
+/// ref-EQUALITY at fixed tuple positions ONLY -- no user predicates run in the
+/// scheduler's inbox path. Two refs (not one) because gen_call's monitor-alias
+/// idiom watches the reply-ref and the monitor-ref together; OTP's reply shapes
+/// put the ref first in `{Ref, Reply}` and second in `{'DOWN', Ref, ..}` /
+/// `{timeout, Ref, ..}`, which is the fixed shape-probe the scan applies.
+#[derive(Debug, Clone)]
+pub struct MailboxAwait {
+    /// The refs to watch, by equality, at the fixed tuple positions. At most two
+    /// in every current consumer (reply-ref + monitor-ref); a `SmallVec` keeps
+    /// the common case allocation-free.
+    pub refs: smallvec::SmallVec<[dreamvm_term::Ref; 2]>,
+    /// Relative timeout in monotonic milliseconds, or `None` for `infinity`.
+    /// A deadline arms a `DeliveryKind::AwaitTimeout` wheel entry; on expiry the
+    /// await resolves with the atom `timeout` in `X[0]`.
+    pub deadline_ms: Option<u64>,
+}
+
+impl MailboxAwait {
+    /// Build a mailbox-await request watching `refs` with an optional relative
+    /// `deadline_ms` timeout. Convenience for native bodies and tests.
+    pub fn new(
+        refs: impl IntoIterator<Item = dreamvm_term::Ref>,
+        deadline_ms: Option<u64>,
+    ) -> Self {
+        Self {
+            refs: refs.into_iter().collect(),
+            deadline_ms,
+        }
+    }
+}
 
 impl From<dreamvm_term::Term> for NativeOutcome {
     fn from(t: dreamvm_term::Term) -> Self {
@@ -609,8 +640,7 @@ impl std::fmt::Debug for NativeOutcome {
             NativeOutcome::ApplyFunCall { cont } => {
                 f.debug_struct("ApplyFunCall").field("cont", cont).finish()
             }
-            // Uninhabited: never reached; the arm exists only for exhaustiveness.
-            NativeOutcome::AwaitMailbox(_) => f.write_str("AwaitMailbox(<reserved>)"),
+            NativeOutcome::AwaitMailbox(spec) => f.debug_tuple("AwaitMailbox").field(spec).finish(),
         }
     }
 }
@@ -619,7 +649,8 @@ impl std::fmt::Debug for NativeOutcome {
 /// equal iff their terms are equal. `Except` compares by exception equality.
 /// `Trap` is never equal to anything -- futures have no identity; equality
 /// would require polling. `ApplyFunCall` compares by continuation identity.
-/// `AwaitMailbox` is uninhabited and falls into the `_ => false` catch-all.
+/// `AwaitMailbox` never reports equal -- a parked request has no identity; it
+/// falls into the `_ => false` catch-all.
 impl PartialEq for NativeOutcome {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
@@ -656,6 +687,11 @@ impl NativeOutcome {
             }
             NativeOutcome::ApplyFunCall { .. } => {
                 panic!("NativeOutcome::into_sync_result called on an ApplyFunCall (HO) outcome")
+            }
+            NativeOutcome::AwaitMailbox(_) => {
+                panic!(
+                    "NativeOutcome::into_sync_result called on an AwaitMailbox (parking) outcome"
+                )
             }
         }
     }

@@ -1057,6 +1057,22 @@ mod shims_impl {
                 }
                 1
             }
+            NativeOutcome::AwaitMailbox(spec) => {
+                // Like Trap (above): a JIT'd shim cannot carry the mailbox-await
+                // state across the C ABI, so DEOPT to the interpreter, whose
+                // slot-entry resolution owns the await. Dropping `spec` is sound
+                // -- the interp re-run re-dispatches the BIF and re-parks
+                // identically. Structurally unreachable through real bytecode
+                // (awaiting BIFs are `call_ext`, never the `bif`/`gc_bif` opcodes
+                // these shims serve), so this is defense-in-depth (resilience.md:
+                // degrade to the interpreter, never panic the VM).
+                drop(spec);
+                // SAFETY: frame is valid.
+                unsafe {
+                    (*frame).status = JITFRAME_DEOPT;
+                }
+                1
+            }
             NativeOutcome::ApplyFunCall { .. } => {
                 unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
             }
@@ -1116,6 +1132,22 @@ mod shims_impl {
                 // `bif_may_trap`; this is defense-in-depth converting a would-be
                 // panic into a safe degrade.
                 drop(future);
+                // SAFETY: frame is valid.
+                unsafe {
+                    (*frame).status = JITFRAME_DEOPT;
+                }
+                1
+            }
+            NativeOutcome::AwaitMailbox(spec) => {
+                // Like Trap (above): a JIT'd shim cannot carry the mailbox-await
+                // state across the C ABI, so DEOPT to the interpreter, whose
+                // slot-entry resolution owns the await. Dropping `spec` is sound
+                // -- the interp re-run re-dispatches the BIF and re-parks
+                // identically. Structurally unreachable through real bytecode
+                // (awaiting BIFs are `call_ext`, never the `bif`/`gc_bif` opcodes
+                // these shims serve), so this is defense-in-depth (resilience.md:
+                // degrade to the interpreter, never panic the VM).
+                drop(spec);
                 // SAFETY: frame is valid.
                 unsafe {
                     (*frame).status = JITFRAME_DEOPT;

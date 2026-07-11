@@ -7816,6 +7816,9 @@ mod tests {
             NativeOutcome::ApplyFunCall { .. } => {
                 unreachable!("SSL BIFs are not HO BIFs; ApplyFunCall is impossible here")
             }
+            NativeOutcome::AwaitMailbox(_) => {
+                unreachable!("SSL BIFs do not await; AwaitMailbox is impossible here")
+            }
         }
     }
 
@@ -11163,6 +11166,9 @@ mod tests {
             NativeOutcome::ApplyFunCall { .. } => {
                 panic!("expected NativeOutcome::Trap in-slot, got ApplyFunCall")
             }
+            NativeOutcome::AwaitMailbox(_) => {
+                panic!("expected NativeOutcome::Trap in-slot, got AwaitMailbox")
+            }
         }
         let _ = t_close_1(listener_rref_t);
     }
@@ -11202,6 +11208,9 @@ mod tests {
             }
             NativeOutcome::ApplyFunCall { .. } => {
                 panic!("expected NativeOutcome::Trap in-slot, got ApplyFunCall")
+            }
+            NativeOutcome::AwaitMailbox(_) => {
+                panic!("expected NativeOutcome::Trap in-slot, got AwaitMailbox")
             }
         }
         let _ = t_close_1(listener_rref_t);

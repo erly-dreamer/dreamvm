@@ -6646,6 +6646,33 @@ impl ProcessTable {
                 }
                 continue;
             }
+            // A native selective-receive deadline (`NativeOutcome::AwaitMailbox`
+            // with a timeout, v0.8 A5): deliver NO message. Set the await state's
+            // `timed_out` flag and wake, so slot-entry resolution writes the atom
+            // `timeout` into X[0]. STALE-REF GUARD: fire ONLY when the target is
+            // still mailbox-awaiting WITH this exact timer ref recorded -- a
+            // resolved earlier await left its wheel entry as a lazy tombstone, and
+            // a later await mints a fresh ref, so a stale fire finds a mismatched
+            // (or absent) `timeout_ref` and no-ops. Mirrors the `ReceiveTimeout`
+            // stale-guard, but keyed on the await state's OWN ref field rather
+            // than `receive_timer`.
+            if kind == dreamvm_timer::DeliveryKind::AwaitTimeout {
+                let ReprView::Pid(p) = dest.view() else {
+                    continue;
+                };
+                let target = p.inner().clone();
+                if let Some(proc) = self.processes.get_mut(&target)
+                    && let Some(state) = proc.mailbox_await.as_mut()
+                    && state.timeout_ref.as_ref() == Some(&timer_ref)
+                {
+                    state.timed_out = true;
+                    if proc.wake_eligible() {
+                        proc.status = ProcessStatus::Runnable;
+                    }
+                    self.pending_wakeups.push(target);
+                }
+                continue;
+            }
             // Resolve the destination at FIRE time (matching OTP
             // `erl_hl_timer.c:1168` `erts_whereis_name_to_id`): a pid Term
             // targets that pid directly; an atom Term is a registered name
@@ -6674,6 +6701,9 @@ impl ProcessTable {
                 dreamvm_timer::DeliveryKind::ReceiveTimeout => unreachable!(
                     "ReceiveTimeout is handled before message delivery in expire_timers"
                 ),
+                dreamvm_timer::DeliveryKind::AwaitTimeout => {
+                    unreachable!("AwaitTimeout is handled before message delivery in expire_timers")
+                }
             };
             // Cross-scheduler timer delivery (multi-scheduler K-A cluster sweep):
             // the timer wheel is per-scheduler (the timer fires on whatever
@@ -6757,6 +6787,29 @@ impl ProcessTable {
             // destination wheel (the wheel entry itself is per-scheduler).
             proc.receive_timeout_deadline = Some(deadline);
         }
+    }
+
+    /// Arm a native selective-receive (`NativeOutcome::AwaitMailbox`) deadline
+    /// timer for `pid` and return its ref (v0.8 A5).
+    ///
+    /// Registers a [`dreamvm_timer::DeliveryKind::AwaitTimeout`] timer at
+    /// `deadline` (absolute monotonic ms) targeting `pid`. Unlike
+    /// [`Self::arm_receive_timer`] the ref is NOT stored on `receive_timer`
+    /// (which the bytecode `receive ... after` path owns): the caller records it
+    /// on the process's `mailbox_await` state's `timeout_ref`, which the
+    /// `expire_timers` `AwaitTimeout` arm consults for the stale-ref guard.
+    /// Returns `None` if the pid is not in the table.
+    pub fn arm_await_timeout(&mut self, pid: &ErlPid, deadline: u64) -> Option<ErlRef> {
+        let pid_term = Term::pid(self.processes.get(pid)?.pid.clone());
+        // The await timer carries no payload; `Term::nil()` is a placeholder the
+        // `AwaitTimeout` branch of `expire_timers` ignores. Both terms are
+        // immediates, so the off-heap detach the wheel requires is a word-copy.
+        Some(self.timers.start_abs(
+            deadline,
+            dreamvm_term::OffHeapTerm::detach(&pid_term),
+            dreamvm_term::OffHeapTerm::detach(&Term::nil()),
+            dreamvm_timer::DeliveryKind::AwaitTimeout,
+        ))
     }
 
     /// Cancel the receive-after timer armed for `pid`, if any (A4).

@@ -3228,6 +3228,52 @@ impl Scheduler {
                     self.pool.park(&erl_pid);
                     RunResult::Waiting(erl_pid)
                 }
+                Err(InterpError::AwaitingMailbox { resume_ip, spec }) => {
+                    // v0.8 A5: a native body returned `NativeOutcome::AwaitMailbox`.
+                    // Install the await STATE on the process (watermark 0 -- the
+                    // first slot-entry scan reads the whole inbox -- with the
+                    // current removals snapshot), arm an `AwaitTimeout` wheel entry
+                    // when the spec carries a deadline, set `trap_wants_mailbox`,
+                    // advance the interp ip past the awaiting call, and re-enqueue
+                    // the process Runnable. The re-enqueue (rather than a park)
+                    // gives it an IMMEDIATE resolution slot so an already-queued
+                    // match resolves without waiting for a fresh arrival; a miss
+                    // re-parks `TrapWaiting` via `MailboxAwaitContinue`. Subsequent
+                    // arrivals wake it through the shipped `wake_eligible` sites
+                    // (`trap_wants_mailbox` is in the predicate).
+                    let deadline = spec.deadline_ms.map(|ms| dreamvm_timer::now_ms() + ms);
+                    let timeout_ref =
+                        deadline.and_then(|d| self.table.arm_await_timeout(&erl_pid, d));
+                    if let Some(proc) = self.table.get_mut(&erl_pid) {
+                        let removals_snapshot = proc.inbox.removals();
+                        proc.mailbox_await = Some(Box::new(dreamvm_process::MailboxAwaitState {
+                            spec: *spec,
+                            watermark: 0,
+                            removals_snapshot,
+                            timed_out: false,
+                            timeout_ref,
+                        }));
+                        proc.trap_wants_mailbox = true;
+                        proc.status = ProcessStatus::Runnable;
+                    }
+                    if let Some(task) = self.pool.get_task_mut(&erl_pid) {
+                        task.interp.ip = resume_ip;
+                    }
+                    self.pool.reenqueue(erl_pid.clone());
+                    RunResult::Yielded(erl_pid)
+                }
+                Err(InterpError::MailboxAwaitContinue) => {
+                    // v0.8 A5: slot-entry resolution found no match and no timeout
+                    // (a spurious arrival wake). The `mailbox_await` state stays
+                    // installed; re-park `TrapWaiting` WITHOUT re-arming the timer.
+                    // The shipped `wake_eligible` sites (mailbox / signal / monitor
+                    // / link / `AwaitTimeout` fire) wake it again on the next event.
+                    if let Some(proc) = self.table.get_mut(&erl_pid) {
+                        proc.status = ProcessStatus::TrapWaiting;
+                    }
+                    self.pool.park(&erl_pid);
+                    RunResult::Waiting(erl_pid)
+                }
                 Err(InterpError::Hibernate {
                     resume_ip,
                     resume_args,

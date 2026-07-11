@@ -124,6 +124,9 @@ fn dispatch_add_returns_correct_result() {
         NativeOutcome::Except(_) => {
             unreachable!("Except is surfaced via the outer Err, not this arm")
         }
+        NativeOutcome::AwaitMailbox(_) => {
+            unreachable!("AwaitMailbox unexpected in this test helper")
+        }
         NativeOutcome::Trap(_) => unreachable!(
             "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
         ),
@@ -142,6 +145,9 @@ fn dispatch_sub_returns_correct_result() {
         NativeOutcome::Return(t) => t,
         NativeOutcome::Except(_) => {
             unreachable!("Except is surfaced via the outer Err, not this arm")
+        }
+        NativeOutcome::AwaitMailbox(_) => {
+            unreachable!("AwaitMailbox unexpected in this test helper")
         }
         NativeOutcome::Trap(_) => unreachable!(
             "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"

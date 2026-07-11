@@ -170,6 +170,9 @@ fn dispatch(table: &BifTable, module: &str, function: &str, args: &[Term]) -> Te
             "{module}:{function}/{arity} returned Trap in off-slot test -- \
              owning_pid_attribution() must be None here"
         ),
+        NativeOutcome::AwaitMailbox(_) => {
+            unreachable!("SSL BIFs do not await; AwaitMailbox is impossible")
+        }
         NativeOutcome::ApplyFunCall { .. } => {
             unreachable!("SSL BIFs are not HO BIFs; ApplyFunCall is impossible")
         }

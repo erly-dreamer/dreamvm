@@ -2443,6 +2443,7 @@ mod tests {
             NativeOutcome::Except(exc) => panic!("test got NativeOutcome::Except: {exc:?}"),
             NativeOutcome::Trap(_) => panic!("test got NativeOutcome::Trap on off-slot path"),
             NativeOutcome::ApplyFunCall { .. } => panic!("unexpected ApplyFunCall"),
+            NativeOutcome::AwaitMailbox(_) => panic!("unexpected AwaitMailbox"),
         }
     }
 
