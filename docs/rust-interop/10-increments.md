@@ -173,6 +173,10 @@ no tier ships fire-and-forget spawn.
   `:sys.trace`-style Delivery log hook (`08`). [M]
 - **E4 `mix dream.build` sugar** -- after the wrapper pattern is proven
   twice. [S]
+- **E6 The lint pack** (`13-lints.md`): the Tier-A syn-based scanner
+  in `dreamvm build`/`dreamvm lint` + the initial DVM-L0xx catalog +
+  `--explain` pages; warn-by-default, `--deny-lints` for CI. The
+  Tier-B Dylint pack follows on false-positive pressure. [S-M]
 - **E5 (CP) Tokenboard + the port guide + the acceptance run.**
   Staged: seams on one node first, then 3-node + survival beats. The
   port guide is validated by porting the demo's own crate. [M-L]
