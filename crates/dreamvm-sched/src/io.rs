@@ -18,6 +18,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver as MpscReceiver, Sender as MpscSender};
 
 use dreamvm_node_substrate::{HostOp, NativeApplyPending, SubstrateQuery};
@@ -30,6 +31,26 @@ use dreamvm_rust_process::DriveRustProcess;
 use erly_symbols::Pid as ErlPid;
 
 use crate::NoprocReply;
+
+/// Buffer bound for the external-ingress `HostOp` lane (v0.8 A4 / substrate R2).
+///
+/// The six trusted first-party hosts push onto the *unbounded* `std::sync::mpsc`
+/// lane ([`SchedulerIo::host_op_tx`]): they are compiled-in, self-throttling,
+/// and emit a bounded number of ops per served request, so unbounded growth is
+/// not a failure mode for them. An *external* off-VM producer (a `Node` handle
+/// over the v0.8 interop boundary, C3) is NOT trusted to self-throttle -- a
+/// runaway external caller must feel backpressure rather than grow VM memory
+/// without bound. Its ops therefore ride a *bounded* `tokio::sync::mpsc` lane
+/// ([`SchedulerIo::host_op_bounded_tx`]): a full buffer makes the async sender
+/// AWAIT (`Sender::send().await`; it never blocks a scheduler thread and never
+/// drops), and the same slot-boundary drain frees capacity every slot.
+///
+/// 1024 is a burst absorber, not a tuning knob: the drain runs at every slot
+/// boundary (sub-millisecond under load), so the steady state keeps the buffer
+/// near empty and the bound only caps a burst that outruns a single drain. It
+/// is a hard default here, deliberately NOT a config surface -- the knob lands
+/// with its C3 consumer if measurement ever shows one is wanted.
+pub const EXTERNAL_INGRESS_BOUND: usize = 1024;
 
 /// I/O glue bundled out of the `Scheduler` god-object.
 ///
@@ -101,6 +122,40 @@ pub struct SchedulerIo {
     /// the channel is empty, which is every current test (no host drives it
     /// until C3), so behaviour is byte-identical at N=1.
     pub host_op_rx: MpscReceiver<HostOp>,
+
+    /// External-ingress `HostOp` lane -- producer half (v0.8 A4 / substrate R2).
+    ///
+    /// The BOUNDED sibling of `host_op_tx`, handed to an OFF-VM / external
+    /// producer (the v0.8 `Node` handle, C3) that cannot be trusted to
+    /// self-throttle. A runaway producer AWAITS on a full buffer
+    /// (`Sender::send().await`) instead of growing VM memory, while the six
+    /// compiled-in first-party hosts keep the unbounded `host_op_tx`. The bound
+    /// is [`EXTERNAL_INGRESS_BOUND`]; see it for the trust rationale.
+    ///
+    /// Exposed via `Scheduler::host_op_bounded_sender`, which latches
+    /// `external_ingress_active` on so the drain only inspects this lane once an
+    /// external producer exists.
+    pub host_op_bounded_tx: tokio::sync::mpsc::Sender<HostOp>,
+
+    /// External-ingress `HostOp` lane -- consumer half (v0.8 A4 / substrate R2).
+    ///
+    /// Drained by the SAME `drain_host_ops` pass as `host_op_rx`, round-robined
+    /// with it so neither lane starves within a slot. `try_recv` is non-blocking
+    /// and needs no tokio runtime, so it is sound under the no-runtime boot-eval
+    /// mode too. Held here so the receiver outlives every external producer; a
+    /// producer pushing after scheduler shutdown gets the closed-channel error.
+    pub host_op_bounded_rx: tokio::sync::mpsc::Receiver<HostOp>,
+
+    /// Whether any external-ingress sender has been handed out (v0.8 A4).
+    ///
+    /// Latched on (false -> true, monotonic) by
+    /// `Scheduler::host_op_bounded_sender` the first time an external producer
+    /// is wired. `drain_host_ops` gates its inspection of the bounded lane on
+    /// this: until an external producer exists the bounded lane is provably
+    /// empty, so a first-party-only node -- and every compute row -- pays a
+    /// single relaxed atomic load and nothing more (the empty-drain-gate
+    /// discipline, cf. `SocketDeliveryRegistry`'s registered-count gate).
+    pub external_ingress_active: AtomicBool,
 
     /// Authoritative-read query channel -- producer half (ADR 0015 C10).
     ///
@@ -337,6 +392,8 @@ impl SchedulerIo {
     pub fn new() -> Self {
         let (dist_inbox_tx, dist_inbox_rx) = DistInbox::new();
         let (host_op_tx, host_op_rx) = std::sync::mpsc::channel();
+        let (host_op_bounded_tx, host_op_bounded_rx) =
+            tokio::sync::mpsc::channel(EXTERNAL_INGRESS_BOUND);
         let (query_tx, query_rx) = std::sync::mpsc::channel();
         let (sched_inbox_tx, sched_inbox_rx) = Channel::<CrossSchedSignal>::new();
         Self {
@@ -346,6 +403,9 @@ impl SchedulerIo {
             dist_inbox_notify: Arc::new(tokio::sync::Notify::new()),
             host_op_tx,
             host_op_rx,
+            host_op_bounded_tx,
+            host_op_bounded_rx,
+            external_ingress_active: AtomicBool::new(false),
             query_tx,
             query_rx,
             sched_inbox_tx,

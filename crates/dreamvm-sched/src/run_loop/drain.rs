@@ -5,6 +5,7 @@
 //! decomposition. See `docs/design/sched-decomposition.md` Phase 5.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use dreamvm_interp::{LatencyPolicy, ProcessImpl, SchedulingPolicy, process_has_live_frame_in_old};
 use dreamvm_ir::DreamModule;
@@ -2052,13 +2053,54 @@ impl Scheduler {
     /// is the single point the multi-scheduler series widens. Marked here so
     /// that series has one place to look.
     pub(super) fn drain_host_ops(&mut self) {
-        // try_recv loop: drains the channel without blocking. The receiver is
-        // owned by SchedulerIo, so it outlives every host task; a host pushing
-        // after scheduler shutdown gets the closed-channel error on its side.
-        // `try_recv` Err (Empty or Disconnected) both mean "nothing more to
-        // drain this slot", so the `while let Ok` exits the loop on either.
+        // External-ingress lane gate (v0.8 A4 / substrate R2). Until an external
+        // producer is handed a bounded sender (`host_op_bounded_sender`), that
+        // lane is provably empty, so a first-party-only node -- and every
+        // compute row -- takes the fast path below after a single relaxed atomic
+        // load. This is the empty-drain-gate discipline (cf.
+        // `SocketDeliveryRegistry`'s registered-count gate): the second lane
+        // adds no per-slot cost until something actually uses it.
+        if self.io.external_ingress_active.load(Ordering::Relaxed) {
+            self.drain_both_host_op_lanes();
+            return;
+        }
+
+        // First-party fast path: the unbounded std channel, drained byte-
+        // identically to pre-A4. The receiver is owned by SchedulerIo, so it
+        // outlives every host task; a host pushing after scheduler shutdown gets
+        // the closed-channel error on its side. `try_recv` Err (Empty or
+        // Disconnected) both mean "nothing more to drain this slot", so the
+        // `while let Ok` exits the loop on either.
         while let Ok(op) = self.io.host_op_rx.try_recv() {
             self.apply_host_op(op);
+        }
+    }
+
+    /// Drain BOTH `HostOp` lanes -- the unbounded first-party lane and the
+    /// bounded external-ingress lane -- once the external lane is active.
+    ///
+    /// Round-robins one op from each lane per turn until both are empty, so a
+    /// busy first-party lane cannot starve external ingress (or vice versa)
+    /// within a slot; and because each lane is drained to empty every slot,
+    /// neither starves across slots. Draining the bounded lane frees its buffer
+    /// permits, so an external producer awaiting on a full channel
+    /// (`Sender::send().await`) is released here at the slot boundary. Both
+    /// `try_recv`s are non-blocking and need no tokio runtime, so this is sound
+    /// under the no-runtime boot-eval mode.
+    fn drain_both_host_op_lanes(&mut self) {
+        loop {
+            let mut progressed = false;
+            if let Ok(op) = self.io.host_op_rx.try_recv() {
+                self.apply_host_op(op);
+                progressed = true;
+            }
+            if let Ok(op) = self.io.host_op_bounded_rx.try_recv() {
+                self.apply_host_op(op);
+                progressed = true;
+            }
+            if !progressed {
+                break;
+            }
         }
     }
 

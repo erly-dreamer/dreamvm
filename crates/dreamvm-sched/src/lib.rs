@@ -1769,6 +1769,30 @@ impl Scheduler {
         self.io.host_op_tx.clone()
     }
 
+    /// Clone the BOUNDED external-ingress `HostOp` sender (v0.8 A4 / substrate R2).
+    ///
+    /// The bounded sibling of [`Self::host_op_sender`]. Hand this to an OFF-VM /
+    /// external producer (the v0.8 `Node` handle, C3) that cannot be trusted to
+    /// self-throttle: its ops ride a bounded `tokio::sync::mpsc` lane, so a
+    /// runaway producer AWAITS on a full buffer (`Sender::send().await`) instead
+    /// of growing VM memory, while the six compiled-in first-party hosts keep the
+    /// unbounded [`Self::host_op_sender`] lane. Both lanes are drained by the same
+    /// `drain_host_ops` pass under `&mut ProcessTable`, round-robined so neither
+    /// starves. The bound is [`crate::io::EXTERNAL_INGRESS_BOUND`].
+    ///
+    /// Calling this latches the external-ingress lane ON: until the first
+    /// external sender is handed out the bounded lane is provably empty and the
+    /// drain skips it for a single relaxed atomic load, so a first-party-only
+    /// node pays nothing for the second lane.
+    pub fn host_op_bounded_sender(
+        &self,
+    ) -> tokio::sync::mpsc::Sender<dreamvm_node_substrate::HostOp> {
+        self.io
+            .external_ingress_active
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.io.host_op_bounded_tx.clone()
+    }
+
     /// A [`NativeCallbackHandle`] for the native-callback-into-BEAM primitive: a
     /// native Rust operation (a rustls TLS hook, the dist coordinator, a socket
     /// op) applies an Erlang fun/MFA on the VM and awaits the result.
@@ -5826,6 +5850,165 @@ mod tests {
         assert!(
             matches!(result, RunResult::Drained),
             "empty HostOp channel must not perturb the Drained outcome; got {result:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // External-ingress lane tests (v0.8 A4 / substrate R2)
+    // -----------------------------------------------------------------------
+
+    /// An op pushed onto the BOUNDED external-ingress lane drains and executes
+    /// under `run_one`, exactly as a first-party op does -- the substrate half
+    /// of v0.8 A4. Handing out the bounded sender latches the lane active, so
+    /// the drain's round-robin arm inspects it.
+    #[test]
+    fn external_ingress_lane_drains_and_executes() {
+        use dreamvm_node_substrate::{HostOp, SendDest};
+        use dreamvm_term::Term as DreamTerm;
+
+        let mut sched = make_scheduler_with_atom_table(AtomTable::default());
+        let pid = spawn_waiting_pid(&mut sched);
+
+        // `host_op_bounded_sender` latches external ingress on and returns the
+        // bounded producer half. `try_send` is under-capacity here, so it never
+        // blocks the test thread.
+        let tx = sched.host_op_bounded_sender();
+        tx.try_send(HostOp::Send {
+            from: pid.clone(),
+            dest: SendDest::LocalPid(pid.clone()),
+            msg: DreamTerm::int(42),
+        })
+        .expect("under-capacity send must not block");
+
+        let _ = sched.run_one();
+
+        let proc = sched.process_table().get(&pid).unwrap();
+        assert_eq!(
+            proc.inbox.message_len(),
+            1,
+            "an op on the bounded external-ingress lane must drain + deliver like a first-party op"
+        );
+    }
+
+    /// Both `HostOp` lanes drain in a single `run_one` once external ingress is
+    /// active: a first-party (unbounded) op and an external (bounded) op both
+    /// land after one pass, so neither lane starves the other. This also guards
+    /// that the first-party lane stays fully served under the round-robin arm
+    /// (v0.8 A4 test (c)/(d)).
+    #[test]
+    fn both_host_op_lanes_drain_in_one_pass() {
+        use dreamvm_node_substrate::{HostOp, SendDest};
+        use dreamvm_term::Term as DreamTerm;
+
+        let mut sched = make_scheduler_with_atom_table(AtomTable::default());
+        let pid = spawn_waiting_pid(&mut sched);
+
+        // Activate the bounded lane, then load BOTH lanes before draining.
+        let bounded = sched.host_op_bounded_sender();
+        let first_party = sched.host_op_sender();
+
+        first_party
+            .send(HostOp::Send {
+                from: pid.clone(),
+                dest: SendDest::LocalPid(pid.clone()),
+                msg: DreamTerm::int(1),
+            })
+            .expect("scheduler holds the first-party receiver");
+        bounded
+            .try_send(HostOp::Send {
+                from: pid.clone(),
+                dest: SendDest::LocalPid(pid.clone()),
+                msg: DreamTerm::int(2),
+            })
+            .expect("under-capacity send must not block");
+
+        let _ = sched.run_one();
+
+        let proc = sched.process_table().get(&pid).unwrap();
+        assert_eq!(
+            proc.inbox.message_len(),
+            2,
+            "one drain pass must service both the first-party and the external lane"
+        );
+    }
+
+    /// A producer past the bound AWAITS until the drain frees capacity -- the
+    /// backpressure contract of the bounded external-ingress lane. A full
+    /// buffer makes `Sender::send().await` park (it never blocks a scheduler
+    /// thread, never drops); `run_one`'s drain pulls the buffered op, freeing a
+    /// permit, and the parked send then resolves.
+    ///
+    /// A capacity-1 test channel (overriding the production bound) makes "past
+    /// the bound" a single extra op; the drain under test is the real one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn external_ingress_awaits_until_drained() {
+        use dreamvm_node_substrate::{HostOp, SendDest};
+        use dreamvm_term::Term as DreamTerm;
+        use std::sync::atomic::Ordering;
+        use tokio::sync::mpsc::error::TrySendError;
+
+        let mut sched = make_scheduler_with_atom_table(AtomTable::default());
+
+        // Shrink the bounded lane to capacity 1 so a single extra op exceeds
+        // the bound, then latch the lane active. Overriding the `pub` channel
+        // fields is legitimate test setup -- the drain exercised is the real
+        // `drain_host_ops`.
+        let (tx, rx) = tokio::sync::mpsc::channel::<HostOp>(1);
+        sched.io.host_op_bounded_tx = tx;
+        sched.io.host_op_bounded_rx = rx;
+        sched
+            .io
+            .external_ingress_active
+            .store(true, Ordering::Relaxed);
+
+        let pid = spawn_waiting_pid(&mut sched);
+        let tx = sched.io.host_op_bounded_tx.clone();
+
+        let op = |n: i64| HostOp::Send {
+            from: pid.clone(),
+            dest: SendDest::LocalPid(pid.clone()),
+            msg: DreamTerm::int(n),
+        };
+
+        // Fill the single buffer slot.
+        tx.send(op(1)).await.expect("first send fits the buffer");
+
+        // The bound now blocks: a non-awaiting attempt reports Full, proving a
+        // further producer would have to await rather than grow VM memory.
+        assert!(
+            matches!(tx.try_send(op(2)), Err(TrySendError::Full(_))),
+            "a full bounded lane must reject an over-bound try_send (send() would await)"
+        );
+
+        // Spawn the over-bound producer on `send().await`; it must PARK, not
+        // resolve, until the drain frees a permit.
+        let tx2 = tx.clone();
+        let op3 = op(3);
+        let producer = tokio::spawn(async move { tx2.send(op3).await });
+        tokio::task::yield_now().await;
+        assert!(
+            !producer.is_finished(),
+            "the over-bound producer must await while the buffer is full"
+        );
+
+        // Drain: `run_one` pulls the buffered op (freeing a permit).
+        let _ = sched.run_one();
+
+        // The parked producer now acquires the freed permit and resolves.
+        tokio::time::timeout(std::time::Duration::from_secs(1), producer)
+            .await
+            .expect("the awaiting producer must resolve within 1 s of the drain")
+            .expect("producer task must not panic")
+            .expect("send must succeed once a permit is freed");
+
+        // Both external ops (op(1) drained above, op(3) buffered by the resumed
+        // producer) reach the target across the two drains; op(2) was rejected.
+        let _ = sched.run_one();
+        let proc = sched.process_table().get(&pid).unwrap();
+        assert_eq!(
+            proc.inbox.message_len(),
+            2,
+            "both accepted external-ingress ops must be delivered once drained"
         );
     }
 
