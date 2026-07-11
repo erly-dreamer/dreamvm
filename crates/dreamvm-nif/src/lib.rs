@@ -606,9 +606,12 @@ impl<'a> DecodeRef<'a> for &'a str {
 /// An owned byte buffer that decodes from / encodes to a BEAM **binary**
 /// (`<<...>>`).
 ///
-/// The owned counterpart of the borrowed [`&[u8]`](DecodeRef) -- and distinct
-/// from `Vec<u8>`, which is the proper-LIST container (`[b0, b1, ...]`). This
-/// is the same split the Rust ecosystem draws with `serde_bytes::ByteBuf`: a
+/// **Reach for `Bytes` (or `&[u8]`) for binary data.** It is the owned
+/// counterpart of the borrowed [`&[u8]`](DecodeRef), and distinct from
+/// `Vec<u8>` -- which is the proper-LIST container (`[b0, b1, ...]`), so
+/// encoding a byte buffer as `Vec<u8>` yields a bloated list of integers, not
+/// a binary (the quiet footgun the reserved lint `DVM-L050` targets). This is
+/// the same split the Rust ecosystem draws with `serde_bytes::ByteBuf`: a
 /// vector of bytes is a sequence, a binary is its own type. `Bytes` also
 /// carries the encode-side owned handoff: its [`encode_owned`](Encode::encode_owned)
 /// MOVES the buffer into the term arena with no intermediate copy.
@@ -774,6 +777,14 @@ impl<T: Decode> Decode for Vec<T> {
     }
 }
 
+/// Encode `Vec<T>` as a proper list.
+///
+/// **FOOTGUN (`Vec<u8>`):** this encodes a byte vector as a LIST of small
+/// integers (`[104, 105, ...]`) -- one cons cell per byte -- NOT a binary.
+/// That is correct by the container rule but almost never what a byte buffer
+/// wants, and it fails *quietly-badly* (a valid but wrong-shaped, bloated
+/// term) rather than loudly. For binary data reach for [`Bytes`] (owned) or
+/// `&[u8]` (borrowed). Reserved lint: `DVM-L050` (`13-lints.md`).
 impl<T: Encode> Encode for Vec<T> {
     fn encode(&self, b: &mut TermBuilder) {
         // Build tail-first so the resulting cons spine is in element order.
