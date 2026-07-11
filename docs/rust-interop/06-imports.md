@@ -95,7 +95,7 @@ contract is BEAM-parity failure plus tooling OTP never had:
    registered import set for that module (a per-module subset -- cheap)
    after install. A now-missing target emits a loud warning and lands
    in a stale-imports table.
-3. **Introspection.** `dream:native_info` lists currently-dangling
+3. **Introspection.** `dreamvm:native_info` lists currently-dangling
    imports, so "will this reload break my native callers" is a
    queryable question, not a 3am discovery.
 4. **Runtime failure = `undef`.** If a stale import is called anyway,

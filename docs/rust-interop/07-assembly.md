@@ -9,7 +9,7 @@ runs -- declaratively, reviewably, and honestly.
 
 ## One mechanism, three faces
 
-**The spine: a build manifest + `dream build`.**
+**The spine: a build manifest + `dreamvm build`.**
 
 ```toml
 # dream.build.toml -- the BUILD-time manifest (NOT runtime config)
@@ -20,12 +20,12 @@ crates = [
 ]
 ```
 
-`dream build` (1) generates a thin bin crate -- one `use <crate> as _;`
+`dreamvm build` (1) generates a thin bin crate -- one `use <crate> as _;`
 per entry (link-time inventory registration does the rest) around
 `dreamvm_cli::run()` -- plus a Cargo.toml pinning `dreamvm-cli = "=X.Y.Z"`
 and the entries verbatim; (2) runs `cargo build --release`, emitting the
 binary and a committed lockfile next to the manifest; (3) stamps
-`dream:build_info/0` with manifest + lockfile hashes so a running node
+`dreamvm:build_info/0` with manifest + lockfile hashes so a running node
 answers "what natives do you carry" truthfully. It is a THIN generator:
 it shells out to cargo, never links it, and the produced binary is
 runtime-only. It lives in the `dream` CLI (one artifact, cargo-style),
@@ -36,7 +36,7 @@ package metadata and drives the same generator -- the Elixir-native
 workflow face, shipped after the wrapper-package pattern is proven a
 couple of times.
 
-**The escape hatch: `dream build --eject`** leaves the generated bin
+**The escape hatch: `dreamvm build --eject`** leaves the generated bin
 crate on disk. A hand-maintained bin crate is ejected output, not a
 second mechanism.
 
@@ -51,7 +51,7 @@ parser, and mixing build-time trust declarations into it would cost the
 loud-typo discipline. Two homes:
 
 - **`dream.build.toml`** -- the `[native]` crate list and prebuilt
-  flavor config. Consumed by `dream build` only.
+  flavor config. Consumed by `dreamvm build` only.
 - **Runtime `dream.toml`** gains one small, genuinely-runtime block:
   `[native] verified_against` -- the boot-time two-sided version
   binding (the Rust crate was built against Elixir wrapper version X;
@@ -83,8 +83,8 @@ loud-typo discipline. Two homes:
   same way it runs mixed C-NIF versions on BEAM -- terms are terms on
   the wire; semantic skew is app-visible and app-owned. Documented with
   the standard mitigations (feature-flag gating, drain-then-roll), and
-  `dream:build_info/0` shows per-node roll progress.
-- **CI honesty:** `dream build` means the app's CI image gains rustup.
+  `dreamvm:build_info/0` shows per-node roll progress.
+- **CI honesty:** `dreamvm build` means the app's CI image gains rustup.
   Teams that refuse stay on prebuilt flavors + pure-BEAM dependencies --
   a legitimate, documented tier, not a failure mode.
 

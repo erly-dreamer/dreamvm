@@ -30,10 +30,10 @@ objects, no runtime translation layer.
 7. `06-imports.md` -- calling BEAM from Rust: the eval/call/inline
    ladder, `#[beam_module]` typed imports, validation, failure contract.
 8. `07-assembly.md` -- how native crates reach the operator's binary:
-   the build manifest, `dream build`, trust posture, and the
+   the build manifest, `dreamvm build`, trust posture, and the
    `dreamvm-test` facade.
 9. `08-observability.md` -- what `process_info`, observer, and the
-   `dream:*` introspection surface say about native processes.
+   `dreamvm:*` introspection surface say about native processes.
 10. `09-acceptance.md` -- the one-sentence v0.8 acceptance test and its
     gates.
 11. `10-increments.md` -- the ordered buildout: sized increments with
@@ -54,6 +54,19 @@ objects, no runtime translation layer.
   feature surface (test-suite work, perf residuals, parity tail). The
   split is deliberate: this directory is the new-capability buildout;
   the backlog is the longer tail worked after it.
+
+## Naming (the rule, stated once)
+
+**Erlang-visible names and the binary are `dreamvm`** (`dreamvm`
+binary, `dreamvm build`, `dreamvm:*` BIF modules, `dreamvm_native:*`,
+`DreamVM.*` Elixir-side) -- a `dream` hex package already exists,
+so the `dream` namespace is not ours to take. **The runtime internals
+are DREAM** (Daniel's Rusty Erlang Abstract Machine) -- prose, design
+docs, `DREAM_*` env vars. Config FILES keep the shipped `dream.toml`
+family (a filename is not an Erlang-visible name). One shipped
+exception to migrate: the v0.7-era `dream:*` BIF module
+(`dream_mod.rs`) renames to `dreamvm:*` as an early increment --
+pre-1.0, no backcompat, zero perf cost.
 
 ## Provenance
 

@@ -8,6 +8,18 @@
 spawnable types happens via link-time inventory -- no init order, no
 manual wiring, name collisions fail at boot, loudly.
 
+**Remote native spawn (the homogeneous-cluster superpower).** BEAM can
+`spawn(Node, M, F, A)` because code loads anywhere; DREAM can promise
+something C BEAM cannot: in a DREAM cluster every node runs the same
+binary, so every native TYPE is identically compiled in on every node.
+`Node::spawn_on(peer, spec)` is a spawn request against the remote
+inventory, gated by the same `build_info` identity check the handoff
+uses (mixed-version roll window: schema-gate, refuse-with-reason,
+caller falls back). Combined with pg registration and the handoff
+contract, native fleets span the cluster and move with deploys --
+Orleans-shaped operational reach from three small pieces, none of
+which is virtual-actor machinery.
+
 **The closure's return value IS the exit reason.**
 
 ```rust
@@ -67,6 +79,21 @@ fiber guard-page overflow (v1 -- see the mitigation ladder in
 the fiber kill path than authors expect: **destructors must not panic**
 is documented at the tier, not buried in a footnote.
 
+**Native memory budgets (`max_heap_size` for Rust state) -- the opt-in
+that shrinks the second class.** BEAM's answer to a memory-runaway
+process is `max_heap_size`: the PROCESS dies, not the VM. The native
+analog rides the same counting-allocator instrumentation the
+observability design sketches for `rust_memory`: an opted-in process
+whose attributed native allocations exceed its declared budget is
+killed with a truthful `{memory_exceeded, Bytes}` exit through the
+normal path -- supervisor restarts it, VM survives. This converts the
+unbounded-allocation VM-fatal class into ordinary let-it-crash for
+every process that opts in. Enforcement is only as honest as
+attribution (per-process allocation tagging is straightforward for
+fiber/in-scheduler homes, subtler for shared tokio-side tasks -- the
+design work of increment F2); accounting is never default-on (the
+counting allocator is an opt-in build, per the observability doc).
+
 Build prerequisite: `panic = "unwind"`. The assembly generator refuses
 a manifest that sets `panic = "abort"`; embedded hosts carry the same
 requirement in their contract.
@@ -78,7 +105,7 @@ A native process is an ordinary child:
 ```elixir
 children = [
   SkutterWeb.Endpoint,
-  {DreamNative, type: :skutter_planner, restart: :permanent},
+  {DreamVM.Native, type: :skutter_planner, restart: :permanent},
   {Skutter.Fleet.Twin, []}
 ]
 Supervisor.init(children, strategy: :rest_for_one)

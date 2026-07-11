@@ -113,7 +113,7 @@ triggers fire.
   start plausible, and BEAM apps are idiomatically snapshot-tolerant
   (supervision + reconnect-on-crash IS the external-state fixup story).
   Backlog CONTINGENT; sequenced after the AOT boot-set work.
-- **AOT sidecar archives** -- `dream build` emitting a native archive
+- **AOT sidecar archives** -- `dreamvm build` emitting a native archive
   next to the release pairs naturally with the v0.8 assembly story.
   v0.9 deployment work.
 - **Deterministic simulation** -- the tiers are designed sim-aware (no

@@ -166,7 +166,7 @@ one-sentence acceptance test in `docs/rust-interop/09-acceptance.md`.
 (13 docs, 2026-07-11):** vision + design law (`00`), the four process
 homes + the two-home rule (`01`), the codec + borrow law (`02`/`03`),
 messaging + `recv_refs` selective receive (`04`), lifecycle + the P2
-close (`05`), the import ladder (`06`), assembly + `dream build`
+close (`05`), the import ladder (`06`), assembly + `dreamvm build`
 (`07`), observability (`08`), the Tokenboard acceptance test (`09`),
 open questions with triggers (`open-questions.md`). Execution order,
 sizes, and dependencies live in **`10-increments.md`** -- the linear
@@ -195,7 +195,7 @@ list, in order:
    ceiling); D3 fiber (EXPERIMENTAL stability, sequenced last,
    non-gating for acceptance).
 5. **Phase E -- assembly + observability + acceptance:** E1
-   `dream.build.toml` + `dream build` (CP); E2 Tier-0 registry
+   `dream.build.toml` + `dreamvm build` (CP); E2 Tier-0 registry
    formalization; E3 observability surfaces; E4 `mix dream.build`
    sugar; E5 Tokenboard + the port guide + the acceptance run (CP).
 6. **Phase F -- stretch (v0.8/v0.9 boundary):** F1 hibernation +
@@ -498,7 +498,7 @@ means isolation is incomplete).
 - **[Deployment/AOT]** BUILD-TIME AOT of the embedded stdlib + app
   `.beam` (steward-adjudicated direction, 2026-07-11): once Gate-2 A1
   (load-time module coverage over the code-index dispatch table)
-  lands, add a `dream build`-time producer that compiles the embedded
+  lands, add a `dreamvm build`-time producer that compiles the embedded
   corpus via `cranelift-object` into ordinary `.o` linked into the
   single binary, registering entries in the same dispatch slots at
   boot. Three-tier end state: build-time AOT (embedded+app) ->
@@ -525,7 +525,7 @@ means isolation is incomplete).
   the AOT output need not link into the binary -- a loadable
   archive per (stdlib-version, target), dlopen'd at start into the
   same dispatch slots, makes version selection a RUNTIME flag. The
-  high-value form is APP-CODE sidecars (`dream build` emits a
+  high-value form is APP-CODE sidecars (`dreamvm build` emits a
   native archive next to the release; pairs with release-handling +
   the v0.8 [native] assembly), plus cheaper OTP-bump differentials
   (two archives, one VM). HONEST GATE: multi-OTP-version support is

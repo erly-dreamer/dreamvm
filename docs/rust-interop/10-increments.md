@@ -8,6 +8,11 @@ sequences them.
 
 ## Phase A -- substrate closes (small, unblock everything)
 
+- **A0 Namespace rename.** The shipped `dream:*` BIF module
+  (`dream_mod.rs`) renames to `dreamvm:*` (hex `dream` package
+  collision; README "Naming"). Pre-1.0, no backcompat, zero perf
+  cost; every new `dreamvm:*` surface in this design lands under the
+  new name from the start. [XS]
 - **A1 (CP) P2 exit-to-peers.** Widen the host-op terminate to carry an
   exit reason; the supervising watcher translates a host-task panic
   into a real `{rust_panic, Msg}` exit (links + monitors fire). Fix the
@@ -98,9 +103,12 @@ sequences them.
   over the bare-Term registry: open/insert/lookup/select over the
   codec, ownership + heir semantics surfaced honestly); distribution
   wraps [S-M] (remote send/monitor + nodeup/nodedown subscription +
-  pg join/members over the existing machinery; the two genuine builds
-  are the outbound remote-spawn verb and remote-name monitor). [sizes
-  inline]
+  pg join/members over the existing machinery; the genuine builds are
+  the outbound remote-spawn verb, remote-name monitor, and remote
+  NATIVE spawn -- `Node::spawn_on(peer, spec)` against the remote
+  inventory, build_info-gated, `05-lifecycle.md`); seq_trace token
+  carry+stamp on the Env send/call/eval/reply paths [S]
+  (`04-messaging.md`). [sizes inline]
 
 ## Phase D -- tiers
 
@@ -120,7 +128,7 @@ sequences them.
 
 ## Phase E -- assembly, observability, acceptance
 
-- **E1 (CP) Assembly.** `dream.build.toml` + `dream build` (thin
+- **E1 (CP) Assembly.** `dream.build.toml` + `dreamvm build` (thin
   generator, panic-abort refusal, lockfile, `build_info` stamp),
   runtime `verified_against` block + validation row, prebuilt-flavor
   posture doc. [M]
@@ -128,9 +136,11 @@ sequences them.
   collision-at-boot + `verified_against` range (ADR 0025 decision 4
   completed). [S]
 - **E3 Observability surfaces.** `process_info` native contract
-  (`undefined` current_function), `dream:native_info/0,1`,
-  `#[derive(Inspect)]` + sentinels, `dream:blocking_pool_info/0`,
-  crashdump enrichment (backtrace + state + build_info). [M]
+  (`undefined` current_function), `dreamvm:native_info/0,1`,
+  `#[derive(Inspect)]` + sentinels, `dreamvm:blocking_pool_info/0`,
+  crashdump enrichment (backtrace + state + build_info); VERIFY +
+  claim `erlang:trace/3` send/receive on native pids + the
+  `:sys.trace`-style Delivery log hook (`08`). [M]
 - **E4 `mix dream.build` sugar** -- after the wrapper pattern is proven
   twice. [S]
 - **E5 (CP) Tokenboard + the port guide + the acceptance run.**
@@ -149,6 +159,14 @@ sequences them.
   roll, live") is the stretch demo if it lands in time. The
   `#[migrate]`-style upcast hook designs WITH the cross-node rung.
   [M]
+- **F2 Native memory budgets.** The `max_heap_size` analog for Rust
+  state (`05-lifecycle.md`): opt-in per-process allocation budget over
+  the counting-allocator instrumentation (shared with `rust_memory`
+  reporting), exceeded -> `{memory_exceeded, Bytes}` exit through the
+  normal path. Converts the unbounded-alloc VM-fatal class into
+  let-it-crash for opted-in processes. The attribution model
+  (per-process tagging across the four homes) is the design work;
+  accounting stays an opt-in build. [M]
 
 ## ADRs to cut
 

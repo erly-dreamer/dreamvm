@@ -147,6 +147,18 @@ silently (BEAM semantics); `SendError` is reserved for structurally
 invalid targets. `IntoDest` covers `Pid`, registered names, and
 `(name, node)`. Off-process contexts send through `Node` (bounded
 ingress -- external producers get backpressure, they do not grow VM
-memory). Every cross-process message is detached at the boundary --
-which is exactly what makes `Delivery` borrows suspend-safe
-(`03-env-and-suspend.md`).
+memory). Cross-process messages are copied into receiver-owned storage
+at the boundary (and, for fiber receivers, land off-heap by the tier's
+`message_queue_data` contract -- `03-env-and-suspend.md`).
+
+**seq_trace tokens propagate through native sends (superpower,
+OTP-native).** OTP's seq_trace is a message-borne token that follows
+causality across processes and nodes with zero app cooperation --
+distributed tracing the Rust ecosystem reconstructs painfully with
+span-context plumbing. `Env` carries the current token ambiently, and
+every `send` / `call` / `eval` / `reply` stamps it, exactly as BEAM
+code does implicitly -- so a request traced from a Phoenix controller
+propagates through a Rust planner into an Elixir twin and back,
+cross-node, with the native hops indistinguishable from BEAM hops.
+Nothing to opt into; carrying the token is part of what "a real BEAM
+process" means here.

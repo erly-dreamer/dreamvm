@@ -24,7 +24,7 @@ seam load-bearing:
    LiveView.
 3. **dirty_cpu + cancellation** -- large-doc tokenization offloads;
    the demo kills a request mid-offload and the dashboard shows the
-   blocking-pool thread freed (`dream:blocking_pool_info/0`). The
+   blocking-pool thread freed (`dreamvm:blocking_pool_info/0`). The
    closure polls its cancel token at chunk boundaries -- cooperative,
    as documented, not magic.
 4. **Native gen_call round trip, both physics** -- (a) the Home-1 pool
@@ -41,7 +41,7 @@ seam load-bearing:
 6. **Typed imports, both rungs** -- config lookup as an eval-backed
    `#[beam_module]` import with boot validation; one hot path on
    `#[import(inline)]`, exercising the R6 fault contract.
-7. **The observability panel** -- `dream:native_info/0`,
+7. **The observability panel** -- `dreamvm:native_info/0`,
    `resource_info/1`, `build_info/0` rendered LIVE in the dashboard:
    the VM introspecting its native tier IS a demo panel.
 8. **Fiber-tier presence** -- at least one process on the fiber tier
@@ -55,7 +55,7 @@ seam load-bearing:
   singleton recovers via distributed-application takeover; LiveView
   blips and recovers. (Node-local supervision is not overclaimed --
   both mechanisms are shown for what they are.)
-- **Native-crate upgrade.** `ex_tokenize` 1.2 -> 1.3: `dream build`,
+- **Native-crate upgrade.** `ex_tokenize` 1.2 -> 1.3: `dreamvm build`,
   rolling restart, the documented mixed-version window, `build_info`
   showing per-node roll progress.
 
@@ -77,7 +77,7 @@ seam load-bearing:
 3. **Docs.** The rustler port guide ships as a real guide, validated by
    porting the demo's own crate; `dreamvm-test` + oracle replay are
    what the guide teaches.
-4. **Surface governance.** Every public `dream:*` function and
+4. **Surface governance.** Every public `dreamvm:*` function and
    `dreamvm-native` API touched carries a stability tier
    (experimental / candidate / stable) from day one -- v0.8 is the
    moment external code starts depending on this surface.
@@ -88,7 +88,7 @@ The slowest of these gates the tag: the AwaitMailbox implementation
 (the one new VM seam -- on the critical path because element 4(b)'s
 in-scheduler consumer gates, not because of the non-gating fiber
 tier), R6 (with the first inline import), the erly-core
-wiring, `dream build` + manifest, and the P2 exit-to-peers close.
+wiring, `dreamvm build` + manifest, and the P2 exit-to-peers close.
 Everything else is parallelizable library/tooling work. Stage the demo
 accordingly: seams first (elements 1-6 on one node), survival beats
 second (3-node + kill + roll).

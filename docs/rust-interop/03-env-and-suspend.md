@@ -22,6 +22,7 @@ impl<'a, S> Env<'a, S> {                     // common surface, every context
     fn link(&mut self, ..); fn monitor(&mut self, ..) -> Ref; fn demonitor(&mut self, ..);
     fn exit(&mut self, ..);
     fn start_timer(&mut self, ..) -> Ref;    // + send_after / cancel_timer / read_timer
+    fn monotonic_time(&self) -> Millis;      // + system_time -- time flows through Env
     fn charge(&mut self, n: u32); fn should_yield(&self) -> bool;
     fn apply<T: Decode>(&mut self, f: FunHandle, args: ..) -> Result<T, Exception>; // non-suspending re-entry
 }
@@ -203,6 +204,19 @@ gen_server `{noreply, State, Timeout}` sugar):
   deadline arm of selective receive (`04-messaging.md`), backed by its
   own wheel kind (`AwaitTimeout`), symmetric with the interpreter's
   receive timer but migration-tracked independently.
+
+## Time flows through Env (the time-warp + sim rule)
+
+`Env::monotonic_time` / `system_time` are not conveniences -- they are
+the discipline. Native code that reads OS clocks directly is invisible
+to OTP's time-warp machinery (single-time-warp correctness) and
+poisons the deterministic-simulation horizon chapter. The rule, stated
+once: **native process code takes time (and, where it matters,
+randomness) through `Env`/substrate seams, never ambiently.** The
+verbs are trivial forwards today; they are what makes native code
+time-warp-correct now and sim-mockable later without an API break.
+(Utility crates doing their own internal timing are not the target --
+the rule governs time that reaches BEAM-visible behavior.)
 
 ## What authors never see
 
