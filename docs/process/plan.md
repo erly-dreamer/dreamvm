@@ -106,11 +106,14 @@ IN FLIGHT: lane-c1 continues with the SUPERVISOR WIRING (the C1
 remainder; crash -> MonitorDown -> restart is its gate). NEW SDK
 increments from owner framing: C1b supervision-tree authoring sugar,
 C3b the dreamvm-native SDK crate, E3's Rust-facing introspection
-twin. NOW IN THE ORCHESTRATOR LOOP: **C2 surface design** (fable per
-orchestration.md; 04-messaging.md pins the signatures; C2 inherits
-IntoDest global/via from C6's finding + tribunal F2/F3 promotion;
-its mechanical halves become opus briefs once signatures are
-pinned).
+twin. **C2 SURFACE DESIGN DONE (fable)**: the signature sheet
+(c2-signature-sheet.md in the session scratchpad) realizes
+04-messaging against the landed tree -- the dreamvm-messaging
+concept crate (L5 DAG), Delivery's Option-borrow refinement, the
+Foreign-call-timeout choice, Dest/IntoDest with Env-provided
+global/via resolution, and the specialist call-over-A5-await proof
+as the gate. DISPATCHED to lane-c2 (slot-2). Two lanes out: c1
+(supervisor wiring), c2 (messaging build).
 
 **Model routing (session orchestrator = fable).** Ceiling-or-horizon
 items stay in the orchestrator loop or go to fable subagents:
