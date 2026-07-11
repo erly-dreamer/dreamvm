@@ -200,12 +200,17 @@ PARITY/BEHAVIORAL -- remaining before cut:
   pre-release; documented, not ship-blocking).
 - The **erly-consumption cluster** SPLIT (see the section note
   below): hot-upgrade/`release_handler` is the ONE v0.7-keep
-  candidate (core drop-in behavior) gated on erly Chain-A readiness
-  -- it is THE potential long pole and needs a steward check-in on
-  erly state; the trace/profiling clients
-  (fprof/eprof/msacc/cprof/cover -> `dreamvm-bif-runtime-tools`)
-  move to v0.8; dist-pool/net_kernel/code-host/crashdump-swap move
-  to v0.8/v0.9 per the erly-frontier map.
+  candidate (core drop-in behavior). ERLY IS OURS (steward
+  clarification 2026-07-11): Chain-A readiness is a WORK ITEM we
+  dispatch erly lanes for, not a wait-gate -- and NEITHER repo has
+  shipped to crate users, so no backcompat constraints exist in
+  erly either (right design wins). Assessment-first: size what
+  erly's release_handler/Chain-A actually needs, then dispatch the
+  erly work (isolated worktrees off erly main, green before merge).
+  The trace/profiling clients (fprof/eprof/msacc/cprof/cover ->
+  `dreamvm-bif-runtime-tools`) move to v0.8; dist-pool/net_kernel/
+  code-host/crashdump-swap move to v0.8/v0.9 per the erly-frontier
+  map.
 - Cut validation mechanics (standing): full workspace + doctests +
   acceptance battery + differential sweeps + fixture provenance +
   a final `bif-gap-sweep`.
