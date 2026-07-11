@@ -10778,6 +10778,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // so no cross-process homing is needed.
         if self.process.mailbox_await_parked {
             let fallback = self.process.pid.inner().clone();
+            // OBSERVABLE-EXIT interrupt (the A5 promptness contract, extending A2's
+            // to the mailbox-await seam). Now that `trap_wants_mailbox` is live,
+            // `classify_exit_signal`'s trap arm flips a mailbox-awaiting survivor
+            // Runnable and its exit converts to a buffered `{'EXIT', ..}` message --
+            // which `take_matching` never matches, so an `infinity` await would
+            // otherwise re-park FOREVER with the exit unread. Probe for an
+            // observable pending exit BEFORE draining (an O(1) signal-count read):
+            // a NON-trap survivor dies in `drain_signals` below; a TRAP survivor's
+            // exit converts to a message and this flag resolves the await with the
+            // `interrupted` cancellation shape so the native code observes the exit
+            // and can shut down. All exit routes (local + dist `DOP_EXIT`) enqueue
+            // a `Signal::Exit`, so the signal-count probe catches every one -- there
+            // is no direct-`{'EXIT',..}`-message route to also scan for.
+            let observable_exit = self
+                .proc_ctx
+                .as_deref()
+                .and_then(|ctx| ctx.current_process_or(&fallback))
+                .map(|proc| proc.has_pending_observable_exit())
+                .unwrap_or(false);
             // Drain pending signals FIRST so a monitor DOWN or a trapped link EXIT
             // is converted to a matchable `{'DOWN', Ref, ..}` / `{'EXIT', ..}`
             // mailbox message before the scan (the native selective receive matches
@@ -10796,6 +10815,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .and_then(|proc| proc.resolve_mailbox_await());
             match resolution {
                 Some(dreamvm_process::MailboxAwaitResolution::Matched(term)) => {
+                    // A watched match WINS over a concurrent exit (deliver the reply).
                     self.process.mailbox_await_parked = false;
                     self.process.x_regs[0] = term;
                 }
@@ -10803,6 +10823,27 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     self.process.mailbox_await_parked = false;
                     self.process.x_regs[0] = Term::atom(
                         "timeout"
+                            .parse::<erly_symbols::Atom>()
+                            .expect("static atom"),
+                    );
+                }
+                Some(dreamvm_process::MailboxAwaitResolution::StillWaiting) if observable_exit => {
+                    // Trap-exit survivor: the exit converted to a buffered message.
+                    // Resolve `interrupted` (promptness) rather than re-park forever;
+                    // the `{'EXIT', ..}` message stays buffered for the native code
+                    // to drain. `resolve_mailbox_await` re-installed the state on
+                    // StillWaiting, so clear it here.
+                    if let Some(proc) = self
+                        .proc_ctx
+                        .as_deref_mut()
+                        .and_then(|ctx| ctx.current_process_mut_or(&fallback))
+                    {
+                        proc.mailbox_await = None;
+                        proc.trap_wants_mailbox = false;
+                    }
+                    self.process.mailbox_await_parked = false;
+                    self.process.x_regs[0] = Term::atom(
+                        "interrupted"
                             .parse::<erly_symbols::Atom>()
                             .expect("static atom"),
                     );

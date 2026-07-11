@@ -63,9 +63,24 @@ different, non-scheduler-path mechanism).
   abnormal exit propagates, terminating the awaiter -- link/monitor death
   reaches native code), then scan from the watermark (a full re-scan first
   if the `removals` counter moved). HIT -> `X[0] = {ok, Msg}`; MISS +
-  timed out -> `X[0] = timeout`; MISS + neither (a spurious arrival wake)
-  -> re-park `TrapWaiting` via `InterpError::MailboxAwaitContinue`, burning
-  no slot body.
+  timed out -> `X[0] = timeout`; MISS + an OBSERVABLE PENDING EXIT ->
+  `X[0] = interrupted` (see below); MISS + none of these (a genuine spurious
+  arrival wake) -> re-park `TrapWaiting` via
+  `InterpError::MailboxAwaitContinue`, burning no slot body.
+- **Observable-exit interrupt (promptness, extends ADR 0030 to this seam).**
+  Inhabiting `trap_wants_mailbox` makes `classify_exit_signal`'s trap arm
+  (`wake_eligible`-gated) LIVE for a mailbox-awaiting survivor: a `trap_exit`
+  awaiter's abnormal EXIT converts to a buffered `{'EXIT', ..}` message that
+  `take_matching` never ref-matches, so an `infinity` await would otherwise
+  re-park FOREVER with the exit unread. The resolution probes
+  `has_pending_observable_exit()` BEFORE draining (an O(1) signal-count read):
+  a non-trap survivor dies in the signal drain; a `trap_exit` survivor resolves
+  `interrupted` (leaving the `{'EXIT', ..}` buffered for the native code to
+  drain), so it observes the exit and can shut down. A watched match still
+  WINS over a concurrent exit. All exit routes -- local `exit_process` and dist
+  `DOP_EXIT` (`router.rs`) -- ENQUEUE a `Signal::Exit` (verified: no
+  direct-`{'EXIT', ..}`-message path exists), so the pre-drain signal probe
+  catches every route; no post-drain message scan is needed.
 - The scan (`Inbox::take_matching`, a sibling of `try_receive`) removes the
   match via the existing `remove_entry` and never REPOSITIONS `save_ptr`,
   so a plain selective receive in progress keeps its position. The
@@ -98,9 +113,11 @@ untouched.
   `Process::mailbox_await` is `Option<Box<MailboxAwaitState>>` (an 8-byte
   hot-record slot, the state allocated only when a rare await parks).
 - The kill-storm gate is GREEN (`dreamvm-sched/tests/mailbox_await.rs`): an
-  await resumed by (a) a monitor DOWN, (b) a linked abnormal EXIT (which
-  terminates the awaiter), (c) its own `AwaitTimeout`, and (d) a plain
-  watched send -- plus the spurious-wake re-park, the stale-timeout-inert,
+  await resumed by (a) a monitor DOWN, (b) a linked abnormal EXIT -- both the
+  non-trap route (terminates the awaiter) and the `trap_exit` route (resolves
+  `interrupted`, proving no re-park-forever) -- (c) its own `AwaitTimeout`, and
+  (d) a plain watched send -- plus the spurious-wake re-park, the
+  stale-timeout-inert,
   and the unit-level `take_matching` proofs (save_ptr-undisturbed, watermark,
   wrapped-non-watched-ref non-interference) in
   `dreamvm-process/src/inbox.rs`.

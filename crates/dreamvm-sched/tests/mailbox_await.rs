@@ -351,3 +351,41 @@ fn link_exit_terminates_the_awaiting_process() {
         "a linked abnormal EXIT must terminate the awaiting process, not wedge it on the await"
     );
 }
+
+/// (b), trap_exit variant -- the promptness fix. A `trap_exit` awaiter's linked
+/// abnormal EXIT converts to a buffered `{'EXIT', ..}` message that `take_matching`
+/// can't ref-match. Without the observable-exit interrupt an `infinity` await
+/// would re-park FOREVER with the exit unread; instead it resolves `interrupted`
+/// so the native code observes the exit and can shut down (the A5 promptness
+/// contract extending A2 to the mailbox-await seam). The pre-drain
+/// `has_pending_observable_exit()` probe catches the still-pending signal --
+/// `exit_process` enqueues a `Signal::Exit`, it is not synchronously converted.
+#[test]
+fn trap_exit_link_exit_interrupts_the_await() {
+    let (mut sched, pid) = spawn_awaiting(ref_term(&ref_n(13)), atom(b"nil"), atom(b"infinity"));
+
+    // The awaiter traps exits (a native supervisor-shaped process).
+    sched
+        .process_table_mut()
+        .get_mut(&pid)
+        .expect("awaiter resident")
+        .flags
+        .trap_exit = true;
+
+    let peer = sched.process_table_mut().spawn(SpawnOpts::default());
+    assert!(
+        sched.process_table_mut().link(&pid, &peer),
+        "link must register"
+    );
+    sched
+        .process_table_mut()
+        .exit_process(&peer, ExitReason::Abnormal(atom(b"boom")));
+
+    let (reason, val) = drive_until_exit(&mut sched, &pid, 200)
+        .expect("a trap_exit awaiter's link EXIT must resolve the await, not wedge it");
+    assert_eq!(reason, ExitReason::Normal);
+    assert!(
+        matches!(val.view(), ReprView::Atom(a) if a.atom().as_str() == "interrupted"),
+        "a trap_exit survivor's link EXIT must interrupt the await with `interrupted`, got {val:?}"
+    );
+}
