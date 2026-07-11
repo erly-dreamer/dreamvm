@@ -159,6 +159,16 @@ pub use process::{
 };
 pub use vm_registries::{VmRegistries, clear_current_vm, current_vm, set_current_vm};
 
+// v0.8 B6 term services: Rust-callable twins of the observability/codec BIFs,
+// exposed at the same layer as the BIF bodies they share machinery with (the
+// public interop crate re-exports these once it is born in B1). `phash2` lets
+// native code join the BEAM cluster's portable-hash ring; the encode surface
+// gives content-addressing / signing consumers the `term_to_binary` guarantees
+// by name.
+pub use dreamvm_etf::MinorVersion;
+pub use phash2::{phash2, phash2_range};
+pub use term_to_binary::{EncodeError, EncodeOptions, term_to_external};
+
 // Boot-time installer for the standard_io / standard_error default encoding
 // (`unicode` under a valid installed UTF-8 locale, else `latin1`). The daemon
 // probes the host locale codeset once at boot and calls this, mirroring

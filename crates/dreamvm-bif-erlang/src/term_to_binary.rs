@@ -390,6 +390,77 @@ fn compress_raw_etf(raw: &[u8], uncompressed_len: usize, level: u8) -> Option<Ve
 }
 
 // ---------------------------------------------------------------------------
+// Rust-callable encode-options surface (v0.8 B6 term services)
+// ---------------------------------------------------------------------------
+//
+// The codec's external encoding gains a named options struct so real consumers
+// -- content addressing, signatures -- can ask for the guarantees by name
+// instead of relying on the (in OTP: unspecified) plain map order. This is a
+// thin public adapter over the shipped `term_to_binary/2` machinery
+// ([`T2bOptions`] + [`encode_term`]); it re-uses the same encoder, so its bytes
+// are byte-identical to the BIF for the same options. Canonical-by-default
+// stays: DREAM's map encoding is already term-sorted, so `deterministic` changes
+// no output (it is validated and honoured as a documented guarantee, not a
+// transform).
+
+/// Options for the Rust-callable external-term encoder ([`term_to_external`]) --
+/// the design's `term_to_binary` options surface (`02` "Term services").
+#[derive(Debug, Clone, Default)]
+pub struct EncodeOptions {
+    /// Reproducible-across-runs encoding (OTP 26+ `deterministic`). DREAM's
+    /// encoder is already canonical (term-sorted map keys, no hash-seed
+    /// nondeterminism), so this is a validated guarantee, not a transform.
+    /// Mutually exclusive with `local` (OTP rule).
+    pub deterministic: bool,
+    /// Compression level. `None` or `Some(0)` emits the uncompressed form;
+    /// `Some(1..=9)` applies zlib deflate with the COMPRESSED_EXT framing,
+    /// falling back to uncompressed when that would not be smaller (OTP's
+    /// `erts_term_to_binary_simple` behaviour). Levels above 9 are clamped by
+    /// the underlying encoder's validation.
+    pub compressed: Option<u8>,
+    /// ETF atom/float tag set (`{minor_version, V}`): `V2` (default) emits
+    /// modern UTF-8 atoms + `NEW_FLOAT_EXT`; `V1`/`V0` emit the legacy tags
+    /// byte-for-byte with OTP.
+    pub minor_version: dreamvm_etf::MinorVersion,
+    /// Node-local encoding optimisation (OTP 26+ `local`). DREAM encodes
+    /// single-node terms identically to the portable form, so this is
+    /// accepted-and-validated only. Mutually exclusive with `deterministic`.
+    pub local: bool,
+}
+
+/// Why a [`term_to_external`] encode was rejected. Mirrors the BIF's `badarg`
+/// surface as a typed Rust error (a native caller gets a value, not an
+/// Erlang exception).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EncodeError {
+    /// `deterministic` and `local` were both set (OTP's
+    /// `parse_t2b_opts` mutual-exclusion: `if (deterministic && local) return
+    /// 0 /* badarg */;`).
+    DeterministicAndLocal,
+    /// The term could not be encoded to the external term format.
+    Encode,
+}
+
+/// Encode `term` to external-term-format bytes with `opts` -- the Rust-callable
+/// twin of `erlang:term_to_binary/2`, byte-identical for the same options.
+///
+/// A caller holding an [`dreamvm_term::OffHeapTerm`] (the design's `OwnedTerm`)
+/// passes it directly; it derefs to `&Term`.
+pub fn term_to_external(term: &Term, opts: &EncodeOptions) -> Result<Vec<u8>, EncodeError> {
+    // OTP's post-parse mutual-exclusion (see `check_t2b_option_combo`).
+    if opts.deterministic && opts.local {
+        return Err(EncodeError::DeterministicAndLocal);
+    }
+    let t2b = T2bOptions {
+        compression: opts.compressed,
+        deterministic: opts.deterministic,
+        local: opts.local,
+        minor_version: opts.minor_version,
+    };
+    encode_term(term, &t2b).map_err(|_| EncodeError::Encode)
+}
+
+// ---------------------------------------------------------------------------
 // BIFs
 // ---------------------------------------------------------------------------
 
@@ -975,6 +1046,85 @@ mod tests {
             plain_bytes, det_bytes,
             "DREAM's default map order is already canonical == [deterministic]"
         );
+    }
+
+    /// The Rust-callable [`term_to_external`] with `deterministic` must produce
+    /// the SAME bytes as the `term_to_binary/2 [deterministic]` BIF -- it shares
+    /// the encoder -- so it byte-matches OTP 29.0.1's canonical map order (the
+    /// golden pinned in `t2b_2_deterministic_matches_otp_canonical_map_order`).
+    #[test]
+    fn term_to_external_deterministic_matches_the_bif_and_otp() {
+        let m = Term::map_from_pairs(vec![
+            (atom("c"), Term::from(3i64)),
+            (atom("a"), Term::from(1i64)),
+            (atom("b"), Term::from(2i64)),
+        ]);
+        let otp_golden: &[u8] = &[
+            131, 116, 0, 0, 0, 3, // MAP_EXT, arity 3
+            119, 1, 97, 97, 1, // a => 1
+            119, 1, 98, 97, 2, // b => 2
+            119, 1, 99, 97, 3, // c => 3
+        ];
+        let opts = EncodeOptions {
+            deterministic: true,
+            ..EncodeOptions::default()
+        };
+        assert_eq!(
+            super::term_to_external(&m, &opts).unwrap(),
+            otp_golden,
+            "term_to_external([deterministic]) must byte-match OTP's canonical map order"
+        );
+
+        // Byte-identical to the BIF path on the same term/options.
+        let via_bif = bif_term_to_binary_1_inner(m).unwrap();
+        let ReprView::Binary(bif_bytes) = via_bif.view() else {
+            panic!("term_to_binary/1 must return a binary");
+        };
+        assert_eq!(
+            super::term_to_external(
+                &Term::map_from_pairs(vec![
+                    (atom("a"), Term::from(1i64)),
+                    (atom("b"), Term::from(2i64)),
+                    (atom("c"), Term::from(3i64)),
+                ]),
+                &opts
+            )
+            .unwrap(),
+            bif_bytes,
+            "the Rust encode surface shares the BIF encoder byte-for-byte"
+        );
+    }
+
+    /// `deterministic` and `local` together is rejected (OTP's mutual-exclusion),
+    /// surfaced as a typed Rust error rather than an Erlang `badarg`.
+    #[test]
+    fn term_to_external_rejects_deterministic_and_local() {
+        let opts = EncodeOptions {
+            deterministic: true,
+            local: true,
+            ..EncodeOptions::default()
+        };
+        assert_eq!(
+            super::term_to_external(&atom("x"), &opts),
+            Err(EncodeError::DeterministicAndLocal)
+        );
+    }
+
+    /// A compressed encode round-trips back through `binary_to_term` and carries
+    /// the COMPRESSED_EXT (80) tag for a compressible input.
+    #[test]
+    fn term_to_external_compressed_round_trips() {
+        let big: Vec<u8> = (0u8..=255).cycle().take(4096).collect();
+        let term = Term::binary(big);
+        let opts = EncodeOptions {
+            compressed: Some(6),
+            ..EncodeOptions::default()
+        };
+        let bytes = super::term_to_external(&term, &opts).unwrap();
+        assert_eq!(bytes[0], 131, "ETF version prefix");
+        assert_eq!(bytes[1], 80, "COMPRESSED_EXT tag for compressible input");
+        let out = bif_binary_to_term_1_inner(Term::binary(bytes)).unwrap();
+        assert_eq!(out, term, "compressed encode must round-trip");
     }
 
     // --- binary_to_term badarg on malformed bytes ---

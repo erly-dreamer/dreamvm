@@ -887,6 +887,95 @@ pub fn bif_phash2_2(term: Term, range: Term) -> Result<Term, Exception> {
     Ok(Term::from(final_hash as i64))
 }
 
+// ---------------------------------------------------------------------------
+// Rust-callable phash2 (v0.8 B6 term services)
+// ---------------------------------------------------------------------------
+//
+// OTP's portable hash is identical across nodes, architectures, and OTP
+// versions -- unlike Rust's default hasher, which is seed-randomised by design.
+// Exposing it as a plain Rust function lets native code join the SAME
+// consistent-hash / sharding ring as the BEAM half of the cluster,
+// byte-identically. These wrap the exact `make_hash2` core the BIFs use, so a
+// Rust caller and `erlang:phash2` on the same term always agree; the only
+// difference from the BIF is that a Rust caller is not a BEAM process, so no
+// reductions are charged.
+
+/// `erlang:phash2/1` as a Rust-callable service: the portable 32-bit
+/// `make_hash2` masked to `0 .. 2^27 - 1`. Byte-identical to the BIF.
+///
+/// A caller holding an [`dreamvm_term::OffHeapTerm`] (the design's `OwnedTerm`)
+/// passes it directly -- it derefs to `&Term`.
+pub fn phash2(term: &Term) -> u32 {
+    make_hash2(term) & ((1u32 << 27) - 1)
+}
+
+/// `erlang:phash2/2` as a Rust-callable service: the portable hash reduced
+/// modulo `range`. `range` must be in `1 ..= 2^32`; the special value `2^32`
+/// returns the full unreduced 32-bit hash. Returns `None` for an out-of-range
+/// `range` (`0` or `> 2^32`), which the BIF surfaces as `badarg`.
+pub fn phash2_range(term: &Term, range: u64) -> Option<u32> {
+    if range == 0 || range > (1u64 << 32) {
+        return None;
+    }
+    let hash = make_hash2(term);
+    Some(if range == (1u64 << 32) {
+        hash
+    } else {
+        (u64::from(hash) % range) as u32
+    })
+}
+
+#[cfg(test)]
+mod service_tests {
+    use super::*;
+    use dreamvm_error::NativeOutcome;
+
+    /// The Rust-callable `phash2` must be byte-identical to the `erlang:phash2/1`
+    /// BIF (which is itself pinned to OTP 29.0.1 in `tests/phash2_oracle.rs`), so
+    /// a native hash-ring participant lands in the same bucket as the BEAM half.
+    #[test]
+    fn service_phash2_matches_the_bif() {
+        let terms = [
+            Term::from(0i64),
+            Term::from(-3i64),
+            Term::from(1_000_000i64),
+            Term::float(2.5),
+            Term::atom(erly_symbols::Atom::from_utf8(b"hello").unwrap()),
+            Term::nil(),
+            Term::tuple(vec![Term::from(1i64), Term::from(2i64)]),
+            Term::binary(vec![1, 2, 3, 255, 0]),
+        ];
+        let bif1 = crate::BIF_REGISTRY
+            .iter()
+            .find(|b| b.module == "erlang" && b.function == "phash2" && b.arity == 1)
+            .expect("phash2/1 registered");
+        for t in &terms {
+            let NativeOutcome::Return(v) = (bif1.func)(std::slice::from_ref(t)) else {
+                panic!("phash2/1 did not return a value");
+            };
+            let ReprView::Int(bif_hash) = v.view() else {
+                panic!("phash2/1 returned non-int");
+            };
+            assert_eq!(
+                i64::from(phash2(t)),
+                bif_hash,
+                "Rust phash2 must equal the BIF for {t:?}"
+            );
+        }
+    }
+
+    /// `phash2_range` honours the `2^32` full-hash special case and rejects
+    /// out-of-range `range` (the BIF's `badarg`).
+    #[test]
+    fn service_phash2_range_special_cases() {
+        let t = Term::from(42i64);
+        assert_eq!(phash2_range(&t, 1u64 << 32), Some(make_hash2(&t)));
+        assert_eq!(phash2_range(&t, 1), Some(0));
+        assert_eq!(phash2_range(&t, 0), None);
+        assert_eq!(phash2_range(&t, (1u64 << 32) + 1), None);
+    }
+}
+
 // ===========================================================================
 // erlang:phash/2 -- the LEGACY portable hash (`make_hash`)
 // ===========================================================================
