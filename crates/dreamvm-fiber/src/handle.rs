@@ -1,0 +1,381 @@
+//! [`Fiber`] -- the fiber body's ONE argument, and the mailbox verbs it carries.
+//!
+//! A `ProcessSpec::sync` body receives `&mut Fiber` and nothing else (`03`'s
+//! ownership triangle). `Fiber` owns the RECEIVE verbs (receiving consumes the
+//! mailbox, not the VM-effect capability): [`recv`](Fiber::recv),
+//! [`try_recv`](Fiber::try_recv), [`recv_for`](Fiber::recv_for),
+//! [`recv_refs`](Fiber::recv_refs), and [`sleep`](Fiber::sleep). Each verb
+//! records its park [`Desire`] on the ambient per-poll channel, yields the
+//! coroutine, and reads the scheduler's resolution back off the channel on the
+//! next poll -- the resume protocol `channel.rs` documents.
+//!
+//! # The Env residual (03's sanctioned per-verb shim)
+//!
+//! `03-env-and-suspend.md` specifies `Fiber` deriving (`Deref`) to an owned
+//! `Env<CanSuspend>`, so `fib.send(..)` / `fib.call(..)` resolve by auto-deref.
+//! That shape needs `Env` to be constructible for the fiber's whole body life,
+//! but the LANDED resume machinery gives the coroutine body NO process access
+//! at any point -- resolution is entirely scheduler-side (`poll_fiber_trap`
+//! holds `&mut Process`; the coroutine only speaks the ambient channel). So an
+//! owned `Env` is not expressible on the landed seam, and this increment takes
+//! 03's OWN documented fallback: the receive verbs live directly on `Fiber` as
+//! per-verb shims over the channel, and the VM-EFFECT surface (`send`, `call`,
+//! `eval`, `monitor`, timers, `self_pid`) rides a follow-up increment once the
+//! fiber's capability-backed effect route is wired. Recorded in
+//! `docs/crates/dreamvm-fiber.md` and `docs/rust-interop/known-issues.md`.
+
+use corosensei::Yielder;
+use dreamvm_messaging::{Delivery, classify};
+use dreamvm_nif::Decode;
+use dreamvm_term::{OffHeapTerm, Ref, Term};
+
+use crate::channel::{self, Desire, Resume};
+
+/// A relative deadline for the deadline-bearing receive verbs
+/// ([`Fiber::recv_for`], [`Fiber::recv_refs`]).
+///
+/// `Deadline::ms(n)` waits at most `n` monotonic milliseconds; `Deadline::infinity()`
+/// never times out (the deadline-bearing verb then behaves like the plain
+/// [`recv`](Fiber::recv) / an infinite ref-await).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Deadline(Option<u64>);
+
+impl Deadline {
+    /// Wait at most `millis` monotonic milliseconds for a matching message.
+    pub fn ms(millis: u64) -> Self {
+        Self(Some(millis))
+    }
+
+    /// Never time out (`infinity`).
+    pub fn infinity() -> Self {
+        Self(None)
+    }
+
+    /// The relative timeout in ms, or `None` for `infinity` -- the shape the
+    /// [`Desire`] carries.
+    fn as_relative_ms(self) -> Option<u64> {
+        self.0
+    }
+}
+
+/// The deadline of a [`Fiber::recv_for`] / [`Fiber::recv_refs`] elapsed with no
+/// matching message. (A fiber's mailbox never "closes" -- the fiber IS the
+/// process -- so a timeout is the only non-delivery outcome, unlike the
+/// channel-backed async/thread tiers whose `RecvTimeout` also carries `Closed`.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecvTimeout;
+
+/// The fiber body's handle: its mailbox verbs.
+///
+/// Borrows the coroutine's [`Yielder`] for the body's whole life (the verbs
+/// park by yielding through it). Not `Send`, not `'static`: a `Fiber` lives
+/// only inside the coroutine stack, on the pinned scheduler thread.
+pub struct Fiber<'y> {
+    /// The coroutine yield handle: a suspend verb parks by `yielder.suspend(())`.
+    yielder: &'y Yielder<(), ()>,
+    /// Fired ONCE, at the first receive verb: the init-handshake ack (the body
+    /// reached its receive loop, so init is done -- `05-lifecycle.md`). `None`
+    /// for a fiber spawned without a handshake (the raw scheduler-test path).
+    /// A `sleep` does NOT fire it (a body sleeping during init is not yet
+    /// "ready"), which is what lets a finite init-timeout be observed.
+    on_init_ack: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl<'y> Fiber<'y> {
+    /// Wrap a coroutine yield handle as a `Fiber`. `on_init_ack` fires at the
+    /// first receive verb (the init-done ack); pass `None` for a fiber with no
+    /// init handshake. Called by [`FiberFuture::from_body`](crate::FiberFuture::from_body)
+    /// inside the coroutine, never by author code.
+    pub fn new(
+        yielder: &'y Yielder<(), ()>,
+        on_init_ack: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Self {
+        Self {
+            yielder,
+            on_init_ack,
+        }
+    }
+
+    /// Fire the init-ack once, on the first receive verb.
+    #[inline]
+    fn ack_init(&mut self) {
+        if let Some(ack) = self.on_init_ack.take() {
+            ack();
+        }
+    }
+
+    /// Park until the next message and classify it into a typed [`Delivery`]
+    /// (`infinity` receive-any -- the head of the queue, BEAM-faithful FIFO).
+    /// The first `recv` acks init.
+    pub fn recv<T: Decode>(&mut self) -> Delivery<T> {
+        self.ack_init();
+        channel::record_desire(Desire::MailboxAny { deadline_ms: None });
+        self.yielder.suspend(());
+        match channel::take_resume() {
+            Resume::Message(term) => classify::<T>(OffHeapTerm::detach(&term)),
+            other => unreachable!("recv resumed with {other:?}, expected Message"),
+        }
+    }
+
+    /// Take the head-of-queue message if one is available WITHOUT blocking for a
+    /// new one, else `None`. The first `try_recv` acks init.
+    ///
+    /// "Without blocking" is resolved at the next scheduler poll (the fiber
+    /// yields once so the poller can inspect the mailbox on its behalf -- the
+    /// body has no direct mailbox access): a zero-length deadline that resolves
+    /// to the head message if one is queued, or `None` otherwise. It never waits
+    /// for a message that is not already there.
+    pub fn try_recv<T: Decode>(&mut self) -> Option<Delivery<T>> {
+        self.ack_init();
+        channel::record_desire(Desire::MailboxAny {
+            deadline_ms: Some(0),
+        });
+        self.yielder.suspend(());
+        match channel::take_resume() {
+            Resume::Message(term) => Some(classify::<T>(OffHeapTerm::detach(&term))),
+            Resume::TimedOut => None,
+            other => unreachable!("try_recv resumed with {other:?}, expected Message | TimedOut"),
+        }
+    }
+
+    /// Park for at most `deadline` for the next message (the native
+    /// `receive .. after`), classified into a typed [`Delivery`], or
+    /// `Err(RecvTimeout)` if the deadline elapses first. The first `recv_for`
+    /// acks init.
+    pub fn recv_for<T: Decode>(&mut self, deadline: Deadline) -> Result<Delivery<T>, RecvTimeout> {
+        self.ack_init();
+        channel::record_desire(Desire::MailboxAny {
+            deadline_ms: deadline.as_relative_ms(),
+        });
+        self.yielder.suspend(());
+        match channel::take_resume() {
+            Resume::Message(term) => Ok(classify::<T>(OffHeapTerm::detach(&term))),
+            Resume::TimedOut => Err(RecvTimeout),
+            other => unreachable!("recv_for resumed with {other:?}, expected Message | TimedOut"),
+        }
+    }
+
+    /// Selective receive by reference equality (`04-messaging.md`): park until a
+    /// message carrying one of `refs` at a fixed OTP reply position arrives
+    /// (gen_call reply refs, monitor refs, timer refs), removing THAT message
+    /// only, or `Err(RecvTimeout)` on the deadline. The gather half of a
+    /// scatter-gather. The first `recv_refs` acks init.
+    ///
+    /// The A5 `{ok, Msg}` internal wrap is unwrapped scheduler-side, so the
+    /// delivered term is the bare matched message.
+    pub fn recv_refs<T: Decode>(
+        &mut self,
+        refs: &[Ref],
+        deadline: Deadline,
+    ) -> Result<Delivery<T>, RecvTimeout> {
+        self.ack_init();
+        channel::record_desire(Desire::MailboxRefs {
+            refs: refs.to_vec(),
+            deadline_ms: deadline.as_relative_ms(),
+        });
+        self.yielder.suspend(());
+        match channel::take_resume() {
+            Resume::Message(term) => Ok(classify::<T>(OffHeapTerm::detach(&term))),
+            Resume::TimedOut => Err(RecvTimeout),
+            other => unreachable!("recv_refs resumed with {other:?}, expected Message | TimedOut"),
+        }
+    }
+
+    /// Park for `ms` monotonic milliseconds (`03`'s `sleep` verb). Does NOT ack
+    /// init: a body sleeping before its receive loop is not yet "ready" (which
+    /// is what makes a finite init-timeout observable).
+    pub fn sleep(&mut self, ms: u64) {
+        channel::record_desire(Desire::SleepMs(ms));
+        self.yielder.suspend(());
+        match channel::take_resume() {
+            Resume::TimerFired => {}
+            other => unreachable!("sleep resumed with {other:?}, expected TimerFired"),
+        }
+    }
+}
+
+/// The normal-exit result term a `sync` body's `Ok(())` maps to. A fiber's exit
+/// REASON is `normal` regardless of the `X[0]` value the trap resolves to (a
+/// bytecode `Return` is a normal exit); this is the cosmetic placeholder.
+pub fn normal_result_term() -> Term {
+    Term::atom(erly_symbols::Atom::known("normal"))
+}
+
+#[cfg(test)]
+mod tests {
+    //! The verbs, driven through the SAME channel protocol the scheduler poll
+    //! wrap uses: install a resume, poll the future (which runs the coroutine
+    //! and the verb), read the park desire back out. A `FiberBuild` wraps each
+    //! body into a `FiberFuture`, so these prove the verb -> channel wiring end
+    //! to end without a scheduler.
+
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll};
+
+    use futures_util::task::noop_waker_ref;
+
+    use super::*;
+    use crate::future::{DEFAULT_STACK_BYTES, FiberBuild, FiberFuture, FiberOutcome};
+
+    /// Install `resume`, poll the future once, and return `(poll, desire)` --
+    /// mirrors the scheduler's `poll_fiber_trap` around a single poll.
+    fn poll_once(fut: &mut FiberFuture, resume: Resume) -> (Poll<FiberOutcome>, Option<Desire>) {
+        channel::install(resume);
+        let mut cx = Context::from_waker(noop_waker_ref());
+        let polled = Pin::new(fut).poll(&mut cx);
+        (polled, channel::take_down())
+    }
+
+    fn build(label: &str, on_init_ack: Option<Box<dyn FnOnce() + Send>>) -> FiberBuild {
+        FiberBuild {
+            label: label.to_owned(),
+            stack_bytes: DEFAULT_STACK_BYTES,
+            on_init_ack,
+            on_pre_ack_fault: None,
+        }
+    }
+
+    #[test]
+    fn recv_parks_on_mailbox_any_fires_init_ack_and_classifies() {
+        let acked = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&acked);
+        let mut fut = FiberFuture::from_body(
+            build(
+                "recv",
+                Some(Box::new(move || flag.store(true, Ordering::SeqCst))),
+            ),
+            |fib| -> FiberOutcome {
+                match fib.recv::<i64>() {
+                    Delivery::Info(7) => Ok(normal_result_term()),
+                    _other => panic!("expected Info(7)"),
+                }
+            },
+        )
+        .expect("stack alloc");
+
+        // First poll: the body runs to `recv`, which fires the ack and parks on
+        // MailboxAny (infinity).
+        let (p1, d1) = poll_once(&mut fut, Resume::Start);
+        assert!(matches!(p1, Poll::Pending));
+        assert!(matches!(d1, Some(Desire::MailboxAny { deadline_ms: None })));
+        assert!(acked.load(Ordering::SeqCst), "the first recv must ack init");
+
+        // Deliver a bare `7`: it classifies as Info and the body completes.
+        let (p2, d2) = poll_once(&mut fut, Resume::Message(Term::int(7)));
+        assert!(matches!(p2, Poll::Ready(Ok(_))));
+        assert!(d2.is_none());
+    }
+
+    #[test]
+    fn try_recv_maps_timeout_to_none_and_message_to_some() {
+        // Empty mailbox: the zero-deadline probe times out -> None.
+        let mut empty = FiberFuture::from_body(build("try_empty", None), |fib| -> FiberOutcome {
+            assert!(fib.try_recv::<i64>().is_none(), "empty try_recv is None");
+            Ok(normal_result_term())
+        })
+        .expect("stack alloc");
+        let (p1, d1) = poll_once(&mut empty, Resume::Start);
+        assert!(matches!(p1, Poll::Pending));
+        assert!(matches!(
+            d1,
+            Some(Desire::MailboxAny {
+                deadline_ms: Some(0)
+            })
+        ));
+        let (p2, _) = poll_once(&mut empty, Resume::TimedOut);
+        assert!(matches!(p2, Poll::Ready(Ok(_))));
+
+        // A queued message: try_recv yields Some.
+        let mut ready = FiberFuture::from_body(build("try_ready", None), |fib| -> FiberOutcome {
+            match fib.try_recv::<i64>() {
+                Some(Delivery::Info(9)) => Ok(normal_result_term()),
+                _other => panic!("expected Some(Info(9))"),
+            }
+        })
+        .expect("stack alloc");
+        let (r1, _) = poll_once(&mut ready, Resume::Start);
+        assert!(matches!(r1, Poll::Pending));
+        let (r2, _) = poll_once(&mut ready, Resume::Message(Term::int(9)));
+        assert!(matches!(r2, Poll::Ready(Ok(_))));
+    }
+
+    #[test]
+    fn recv_for_maps_the_deadline_arm_to_err_recv_timeout() {
+        let mut fut = FiberFuture::from_body(build("recv_for", None), |fib| -> FiberOutcome {
+            match fib.recv_for::<i64>(Deadline::ms(50)) {
+                Err(RecvTimeout) => Ok(normal_result_term()),
+                Ok(_) => panic!("expected a timeout"),
+            }
+        })
+        .expect("stack alloc");
+        let (p1, d1) = poll_once(&mut fut, Resume::Start);
+        assert!(matches!(p1, Poll::Pending));
+        assert!(matches!(
+            d1,
+            Some(Desire::MailboxAny {
+                deadline_ms: Some(50)
+            })
+        ));
+        let (p2, _) = poll_once(&mut fut, Resume::TimedOut);
+        assert!(matches!(p2, Poll::Ready(Ok(_))));
+    }
+
+    #[test]
+    fn recv_refs_records_the_watched_set_and_delivers_the_bare_match() {
+        let watched = Ref::new(
+            erly_symbols::Ref::new(erly_symbols::Atom::known("nonode@nohost"), 0, &[7])
+                .expect("valid ref"),
+        );
+        let for_body = watched.clone();
+        let mut fut =
+            FiberFuture::from_body(build("recv_refs", None), move |fib| -> FiberOutcome {
+                match fib.recv_refs::<i64>(std::slice::from_ref(&for_body), Deadline::ms(500)) {
+                    Ok(Delivery::Info(42)) => Ok(normal_result_term()),
+                    _other => panic!("expected Info(42)"),
+                }
+            })
+            .expect("stack alloc");
+        let (p1, d1) = poll_once(&mut fut, Resume::Start);
+        assert!(matches!(p1, Poll::Pending));
+        match d1 {
+            Some(Desire::MailboxRefs {
+                refs,
+                deadline_ms: Some(500),
+            }) => assert_eq!(refs, vec![watched]),
+            other => panic!("expected a MailboxRefs desire, got {other:?}"),
+        }
+        // The scheduler delivers the BARE reply (the {ok, _} A5 wrap already
+        // stripped): here a plain `42`.
+        let (p2, _) = poll_once(&mut fut, Resume::Message(Term::int(42)));
+        assert!(matches!(p2, Poll::Ready(Ok(_))));
+    }
+
+    #[test]
+    fn sleep_parks_on_the_timer_and_does_not_ack_init() {
+        let acked = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&acked);
+        let mut fut = FiberFuture::from_body(
+            build(
+                "sleeper",
+                Some(Box::new(move || flag.store(true, Ordering::SeqCst))),
+            ),
+            |fib| -> FiberOutcome {
+                fib.sleep(5);
+                Ok(normal_result_term())
+            },
+        )
+        .expect("stack alloc");
+        let (p1, d1) = poll_once(&mut fut, Resume::Start);
+        assert!(matches!(p1, Poll::Pending));
+        assert!(matches!(d1, Some(Desire::SleepMs(5))));
+        assert!(
+            !acked.load(Ordering::SeqCst),
+            "a sleep must NOT ack init (init is not done while sleeping)"
+        );
+        let (p2, _) = poll_once(&mut fut, Resume::TimerFired);
+        assert!(matches!(p2, Poll::Ready(Ok(_))));
+    }
+}

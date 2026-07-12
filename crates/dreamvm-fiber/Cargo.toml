@@ -19,6 +19,12 @@ dreamvm-error = { path = "../dreamvm-error" }
 # Layer 5 (same-layer DAG): the SHIPPED bounded {rust_panic, Msg} reason
 # builder (256B cap) the poll's catch_unwind arm uses.
 dreamvm-resources = { path = "../dreamvm-resources" }
+# Layer 5 (same-layer DAG): the messaging vocabulary the Fiber recv verbs
+# deliver -- Delivery<T> + classify (the OTP envelope unwrapped once).
+dreamvm-messaging = { path = "../dreamvm-messaging" }
+# Layer 5 (same-layer DAG): the typed-decode bound the recv verbs are generic
+# over (Delivery<T: Decode>).
+dreamvm-nif = { path = "../dreamvm-nif" }
 
 # The workspace default is `unsafe_code = "forbid"`. This crate carries ONE
 # audited `unsafe impl Send` (ADR 0033, `src/future.rs` module docs: the R5

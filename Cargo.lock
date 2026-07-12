@@ -1779,6 +1779,8 @@ version = "0.6.0"
 dependencies = [
  "corosensei",
  "dreamvm-error",
+ "dreamvm-messaging",
+ "dreamvm-nif",
  "dreamvm-resources",
  "dreamvm-term",
  "erly-symbols",

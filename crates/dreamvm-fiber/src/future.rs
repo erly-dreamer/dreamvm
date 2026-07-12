@@ -30,9 +30,18 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::thread::ThreadId;
 
+use corosensei::stack::DefaultStack;
 use corosensei::{Coroutine, CoroutineResult};
 use dreamvm_error::Exception;
 use dreamvm_term::Term;
+
+use crate::channel;
+use crate::handle::Fiber;
+
+/// The default fiber stack: 1 MiB, corosensei's own `DefaultStack` default
+/// (`spikes/fiber-corosensei` claim 4). `ProcessSpec::sync`'s `stack_size`
+/// builder overrides it.
+pub const DEFAULT_STACK_BYTES: usize = 1024 * 1024;
 
 /// What a fiber body's completion hands the trap seam: the ordinary trap
 /// outcome (`resolve_ready_trap` consumes it). `Ok(term)` is the fiber's
@@ -57,6 +66,30 @@ pub struct FiberFuture {
     pinned_to: Option<ThreadId>,
     /// The process label, for assertion messages only.
     label: String,
+    /// Fired ONCE if the body ends by a CAUGHT PANIC (the `poll` catch_unwind
+    /// arm): the init-handshake's pre-ack-fault hook. A pre-ack panic then
+    /// surfaces as a typed `InitFailed` to the spawner rather than a lost
+    /// child, mirroring `spawn_async`'s drive-boundary catch. Idempotent by the
+    /// latch it drives, so firing it on a POST-ack panic is a harmless no-op
+    /// (the abnormal exit reaches links/monitors regardless). `None` for a
+    /// fiber spawned without a handshake (the raw scheduler-test path).
+    on_pre_ack_fault: Option<Box<dyn FnOnce(String) + Send>>,
+}
+
+/// The knobs `ProcessSpec::sync`'s spawn factory sets when it wraps a body as a
+/// [`FiberFuture`] (via [`FiberFuture::from_body`]).
+pub struct FiberBuild {
+    /// The process label (the spec name), for panic/assertion messages.
+    pub label: String,
+    /// The coroutine stack size in bytes ([`DEFAULT_STACK_BYTES`] unless the
+    /// `stack_size` builder overrode it).
+    pub stack_bytes: usize,
+    /// Fired at the body's first receive verb (the init-done ack). See
+    /// [`Fiber`].
+    pub on_init_ack: Option<Box<dyn FnOnce() + Send>>,
+    /// Fired if the body ends by a caught panic (the pre-ack-fault hook). See
+    /// [`FiberFuture::on_pre_ack_fault`].
+    pub on_pre_ack_fault: Option<Box<dyn FnOnce(String) + Send>>,
 }
 
 // THE ONE UNSAFE (ADR 0033): sound under the R5 pin (polls) + the
@@ -65,14 +98,56 @@ pub struct FiberFuture {
 unsafe impl Send for FiberFuture {}
 
 impl FiberFuture {
-    /// Wrap a built coroutine as the trap future. `label` names the process
-    /// in assertion messages (the spec name).
+    /// Wrap an already-built coroutine as the trap future (the raw
+    /// scheduler-test path: no init handshake). `label` names the process in
+    /// assertion messages. Production spawns go through [`from_body`](Self::from_body).
     pub fn new(coroutine: FiberCoroutine, label: String) -> Self {
         Self {
             coroutine,
             pinned_to: None,
             label,
+            on_pre_ack_fault: None,
         }
+    }
+
+    /// Wrap a fiber BODY (`FnOnce(&mut Fiber) -> FiberOutcome`) as the trap
+    /// future: build its coroutine on a `stack_bytes` stack, and on the first
+    /// resume construct the [`Fiber`] handle (carrying the init-ack hook) and
+    /// run the body. Confines `corosensei` to this crate -- the host tier hands
+    /// in a plain body closure and never names the coroutine.
+    ///
+    /// The body itself maps its `Result<(), ExitReason>` onto a [`FiberOutcome`]
+    /// (host-side, since `ExitReason` is above this layer): `Ok` -> a normal
+    /// result term, `Err`/verb-error -> the exit exception. A panic inside the
+    /// body is caught by [`poll`](Future::poll) as `{rust_panic, Msg}` (and
+    /// fires [`on_pre_ack_fault`](Self::on_pre_ack_fault) if the init ack had
+    /// not yet fired).
+    ///
+    /// Fails only if the stack allocation fails (`DefaultStack::new`).
+    pub fn from_body<F>(build: FiberBuild, body: F) -> std::io::Result<Self>
+    where
+        F: FnOnce(&mut Fiber) -> FiberOutcome + Send + 'static,
+    {
+        let FiberBuild {
+            label,
+            stack_bytes,
+            on_init_ack,
+            on_pre_ack_fault,
+        } = build;
+        let stack = DefaultStack::new(stack_bytes)?;
+        let coroutine = Coroutine::with_stack(stack, move |yielder, ()| -> FiberOutcome {
+            // The first resume carries `Resume::Start` (no verb parked yet):
+            // consume it, then run the body with a Fiber over this yielder.
+            let _ = channel::take_resume();
+            let mut fiber = Fiber::new(yielder, on_init_ack);
+            body(&mut fiber)
+        });
+        Ok(Self {
+            coroutine,
+            pinned_to: None,
+            label,
+            on_pre_ack_fault,
+        })
     }
 
     #[inline]
@@ -120,6 +195,12 @@ impl Future for FiberFuture {
                     .map(|s| (*s).to_owned())
                     .or_else(|| payload.downcast_ref::<String>().cloned())
                     .unwrap_or_else(|| "non-string panic payload".to_owned());
+                // A pre-ack panic becomes a typed InitFailed to the spawner
+                // (idempotent by the latch, so a post-ack panic is a no-op here
+                // and reaches links/monitors via the abnormal exit instead).
+                if let Some(fault) = this.on_pre_ack_fault.take() {
+                    fault(format!("rust_panic: {msg}"));
+                }
                 // The SHIPPED bounded reason builder (256B cap -- every linked
                 // process receives it) + exit class: the reason propagates
                 // BARE ({rust_panic, Msg}, the host-watcher shape), where an

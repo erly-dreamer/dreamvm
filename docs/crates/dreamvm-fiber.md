@@ -94,6 +94,49 @@ denies unsafe.
 - The body first runs at the FIRST POLL, one+ slots after install;
   R3 charges pre-first-suspend compute there.
 
+## Public surface (D3 inc 5)
+
+The fiber body's ONE argument is `&mut Fiber` (`03`'s ownership
+triangle). `Fiber` owns the RECEIVE verbs, each a per-verb shim over
+the ambient channel (`record_desire` + `yielder.suspend` +
+`take_resume`):
+
+- `recv::<T>() -> Delivery<T>` -- infinity receive-any (head of queue,
+  classified via `dreamvm-messaging`).
+- `try_recv::<T>() -> Option<Delivery<T>>` -- the head message if one is
+  already queued (a zero-deadline probe: yields once so the poller can
+  inspect the mailbox, never waits for a new message).
+- `recv_for::<T>(Deadline) -> Result<Delivery<T>, RecvTimeout>` -- the
+  `receive .. after` deadline arm.
+- `recv_refs::<T>(&[Ref], Deadline) -> Result<Delivery<T>, RecvTimeout>`
+  -- selective receive by ref-equality (the scatter-gather gather half;
+  the A5 `{ok, Msg}` wrap is stripped scheduler-side).
+- `sleep(ms)` -- timer park.
+
+`FiberFuture::from_body(FiberBuild, body)` wraps a
+`FnOnce(&mut Fiber) -> FiberOutcome` body into the trap future (building
+the coroutine on a `stack_bytes` stack), so `corosensei` never leaves
+this crate -- the host tier hands in a plain closure. `FiberBuild`
+carries the init-ack hook (fired at the first receive verb) and the
+pre-ack-fault hook (fired if a caught panic ends the body), which
+`dreamvm-host-runtime`'s `ProcessSpec::sync` factory wires to the D1
+`AckLatch`.
+
+### The Env residual (03's sanctioned per-verb shim)
+
+`03` specifies `Fiber` deriving (`Deref`) to an owned `Env<CanSuspend>`
+so `fib.send(..)` / `fib.call(..)` resolve by auto-deref. That needs
+`Env` constructible for the fiber's whole body life, but the landed
+resume machinery gives the coroutine body NO process access at any
+point (resolution is entirely scheduler-side; the coroutine only
+speaks the ambient channel). An owned `Env` is therefore not
+expressible on the landed seam, so inc 5 takes 03's OWN documented
+fallback: the receive verbs live directly on `Fiber` as per-verb shims,
+and the VM-EFFECT surface (`send`, `call`, `eval`, `monitor`, timers,
+`self_pid`) rides a follow-up increment once the fiber's
+capability-backed effect route (a HostOp sender captured at spawn, like
+the tokio hosts) is wired. Tracked in `known-issues.md`.
+
 ## What this crate is NOT
 
 - Not the async/thread tiers (dreamvm-host-runtime `process_tier`):

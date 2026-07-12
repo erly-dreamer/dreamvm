@@ -158,6 +158,24 @@ defects and warts.
   lane; owner: a D3 follow-up increment before the tier drops its
   experimental banner]
 
+- **Fiber has no `Env`/effect surface yet (03's sanctioned shim
+  taken).** `03-env-and-suspend.md` specifies `Fiber` deriving to an
+  owned `Env<CanSuspend>` (so `fib.send`/`fib.call`/`fib.eval`/timers/
+  `self_pid` resolve by auto-deref). The landed resume machinery gives
+  the coroutine body NO process access at any point -- resolution is
+  entirely scheduler-side -- so an owned `Env` is inexpressible on the
+  seam, and D3 inc 5 took 03's OWN documented fallback: the RECEIVE
+  verbs (`recv`/`try_recv`/`recv_for`/`recv_refs`/`sleep`) live directly
+  on `Fiber` as per-verb channel shims, and the VM-EFFECT surface is
+  deferred. A fiber that must SEND/CALL/REPLY today routes through a
+  captured `Node` (`ReplyTo::reply_via`, exactly the async/thread-tier
+  idiom -- 03 "who may suspend"). Follow-up: wire the fiber's
+  capability-backed effect route (a HostOp sender + substrate handles
+  captured at spawn) and add the `Env<CanSuspend>` surface + the
+  scatter-gather `call`/`call_nb` verbs the C7 riders gate on. [from:
+  D3 inc-5 lane; owner: a D3 follow-up increment before the tier drops
+  its experimental banner]
+
 - **Fiber panic-path monitor-DOWN e2e gap (minor).** The inc-3 test
   observes the {rust_panic, Msg} abnormal exit via RunResult; the
   DOWN delivery to a monitoring peer rides the shipped monitor
