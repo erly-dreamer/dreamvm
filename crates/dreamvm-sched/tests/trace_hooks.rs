@@ -409,6 +409,193 @@ fn recv_trace_event_emitted() {
     }
 }
 
+/// Native Rust processes consume the same mailbox entries as bytecode
+/// processes, so `TRACE_RECEIVE` must fire at the shared removal boundary, not
+/// only at the interpreter's `RemoveMessage` opcode.
+#[test]
+fn recv_trace_event_emitted_for_native_process() {
+    use std::sync::Mutex;
+
+    use dreamvm_rust_process::{RustProcess, spawn_rust_process};
+
+    struct Recorder(Arc<Mutex<Vec<Term>>>);
+    impl RustProcess for Recorder {
+        fn handle_message(&mut self, msg: Term) -> Vec<Term> {
+            self.0.lock().expect("recorder lock").push(msg);
+            Vec::new()
+        }
+    }
+
+    let (mut sched, _module) = build_sched_with_trace_events();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (native_pid, host) = spawn_rust_process(
+        Recorder(Arc::clone(&seen)),
+        SpawnOpts::default(),
+        sched.process_table_mut(),
+    );
+    sched.install_rust_host(Box::new(host), "trace-recorder");
+    let tracer_pid = sched.process_table_mut().spawn(SpawnOpts::default());
+    {
+        let proc = sched
+            .process_table_mut()
+            .get_mut(&native_pid)
+            .expect("native process exists");
+        proc.flags.trace_flags |= trace_flags::TRACE_RECEIVE;
+        proc.flags.tracer = Some(tracer_pid.clone());
+    }
+
+    assert!(
+        sched.process_table_mut().send(&native_pid, Term::int(123)),
+        "message delivery to native process"
+    );
+    let _ = sched.run_one();
+
+    assert_eq!(
+        *seen.lock().expect("recorder lock"),
+        vec![Term::int(123)],
+        "native body receives the original term"
+    );
+    let events = sched
+        .process_table()
+        .get(&tracer_pid)
+        .expect("tracer exists")
+        .inbox
+        .peek_all();
+    assert!(
+        events.iter().any(|event| {
+            matches!(event.view(), ReprView::Tuple(e)
+            if e.len() == 4
+                && matches!(e[2].view(), ReprView::Atom(a)
+                    if a.atom().as_str() == "receive")
+                && matches!(e[3].view(), ReprView::Int(123)))
+        }),
+        "native receive trace event missing: {events:?}"
+    );
+}
+
+/// Native receive applies the full seq-trace token state carried by the
+/// message, rather than dropping it through the token-blind mailbox helper.
+#[test]
+fn native_receive_installs_and_resets_seq_trace_token() {
+    use dreamvm_process::{MsgToken, SeqTraceToken};
+    use dreamvm_rust_process::{RustProcess, spawn_rust_process};
+
+    struct Sink;
+    impl RustProcess for Sink {
+        fn handle_message(&mut self, _msg: Term) -> Vec<Term> {
+            Vec::new()
+        }
+    }
+
+    let (mut sched, _module) = build_sched_with_trace_events();
+    let (native_pid, host) =
+        spawn_rust_process(Sink, SpawnOpts::default(), sched.process_table_mut());
+    sched.install_rust_host(Box::new(host), "seq-trace-sink");
+    let tracer_pid = sched.process_table_mut().spawn(SpawnOpts::default());
+    let vm = sched.vm_registries();
+    assert!(
+        vm.system_seq_tracer
+            .write()
+            .expect("seq tracer registry")
+            .replace(tracer_pid.clone())
+            .is_none()
+    );
+
+    let arrived = SeqTraceToken {
+        label: Term::int(77),
+        serial_prev: 4,
+        serial_curr: 5,
+        recv: true,
+        ..SeqTraceToken::default()
+    };
+    assert!(sched.process_table_mut().send_msg_token_prio(
+        &native_pid,
+        &Term::int(1),
+        MsgToken::Token(Box::new(arrived)),
+        false,
+    ));
+    let _ = sched.run_one();
+
+    let installed = sched
+        .process_table()
+        .get(&native_pid)
+        .expect("native process exists")
+        .flags
+        .seq_trace_token
+        .as_ref()
+        .expect("receive installs token");
+    assert_eq!(installed.label, Term::int(77));
+    assert_eq!(installed.serial_prev, 5, "receive advances lastcnt");
+
+    let events = sched
+        .process_table()
+        .get(&tracer_pid)
+        .expect("seq tracer exists")
+        .inbox
+        .peek_all();
+    let event = events
+        .iter()
+        .find(|event| {
+            matches!(event.view(), ReprView::Tuple(top)
+                if top.len() >= 3
+                    && matches!(top[0].view(), ReprView::Atom(a)
+                        if a.atom().as_str() == "seq_trace")
+                    && matches!(top[1].view(), ReprView::Int(77)))
+        })
+        .unwrap_or_else(|| panic!("native seq receive event missing: {events:?}"));
+    let ReprView::Tuple(top) = event.view() else {
+        unreachable!()
+    };
+    let ReprView::Tuple(info) = top[2].view() else {
+        panic!("seq receive info is not a tuple: {event:?}")
+    };
+    let ReprView::Tuple(serial) = info[1].view() else {
+        panic!("seq receive serial is not a tuple: {event:?}")
+    };
+    assert!(
+        matches!(serial[0].view(), ReprView::Int(4))
+            && matches!(serial[1].view(), ReprView::Int(5)),
+        "event must use the token as arrived, before install rewrites lastcnt: {event:?}"
+    );
+
+    assert!(sched.process_table_mut().send_msg_token_prio(
+        &native_pid,
+        &Term::int(9),
+        MsgToken::Undefined,
+        false,
+    ));
+    let _ = sched.run_one();
+    let preserved = sched
+        .process_table()
+        .get(&native_pid)
+        .expect("native process exists")
+        .flags
+        .seq_trace_token
+        .as_ref()
+        .expect("undefined token preserves receiver state");
+    assert_eq!(preserved.label, Term::int(77));
+    assert_eq!(preserved.serial_prev, 5);
+
+    assert!(sched.process_table_mut().send_msg_token_prio(
+        &native_pid,
+        &Term::int(2),
+        MsgToken::Nil,
+        false,
+    ));
+    let _ = sched.run_one();
+    assert!(
+        sched
+            .process_table()
+            .get(&native_pid)
+            .expect("native process exists")
+            .flags
+            .seq_trace_token
+            .is_none(),
+        "an explicit MsgToken::Nil resets the native receiver token"
+    );
+    *vm.system_seq_tracer.write().expect("seq tracer registry") = None;
+}
+
 // ---------------------------------------------------------------------------
 // spawn trace: TRACE_PROCS (spawn event)
 // ---------------------------------------------------------------------------

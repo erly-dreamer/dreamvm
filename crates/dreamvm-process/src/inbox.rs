@@ -64,8 +64,14 @@ use crate::signal_queue::{
 #[derive(Debug)]
 pub enum TakeMatching {
     /// A message matched a watched ref at its fixed reply position and was
-    /// removed from the inbox.
-    Matched(Term),
+    /// removed from the inbox together with the seq-trace token carried by that
+    /// exact message entry.
+    Matched {
+        /// The consumed message term.
+        term: Term,
+        /// The three-state seq-trace token carried by this message entry.
+        token: MsgToken,
+    },
     /// No message matched. `new_watermark` is the scan's end -- the steady-state
     /// next scan starts here (unless the removals counter moved).
     NoMatch {
@@ -737,14 +743,14 @@ impl Inbox {
             if let InboxEntry::Message { term, .. } = &self.entries[i]
                 && mailbox_await_ref_match(term, refs)
             {
-                let InboxEntry::Message { term, .. } = self.remove_entry(i) else {
+                let InboxEntry::Message { term, token, .. } = self.remove_entry(i) else {
                     unreachable!("index matched Message above")
                 };
                 // `remove_entry` adjusts save_ptr / signal_floor / prio prefix and
                 // bumps `removals`, but (serving signal drains) does NOT touch the
                 // message count -- decrement it here for the message we removed.
                 self.message_count -= 1;
-                return TakeMatching::Matched(term);
+                return TakeMatching::Matched { term, token };
             }
         }
         TakeMatching::NoMatch {
@@ -1403,7 +1409,7 @@ mod tests {
 
     fn matched(m: TakeMatching) -> Term {
         match m {
-            TakeMatching::Matched(t) => t,
+            TakeMatching::Matched { term, .. } => term,
             TakeMatching::NoMatch { .. } => panic!("expected a match, got NoMatch"),
         }
     }
@@ -1443,7 +1449,9 @@ mod tests {
         ib.push_message(timeout_tuple(&other, 5), MsgToken::Undefined);
         match ib.take_matching(std::slice::from_ref(&watched), 0) {
             TakeMatching::NoMatch { new_watermark } => assert_eq!(new_watermark, 1),
-            TakeMatching::Matched(t) => panic!("a non-watched ref matched: {t:?}"),
+            TakeMatching::Matched { term, .. } => {
+                panic!("a non-watched ref matched: {term:?}")
+            }
         }
         assert_eq!(ib.message_len(), 1, "the non-matching message stays queued");
     }
@@ -1484,7 +1492,7 @@ mod tests {
         let removals0 = ib.removals();
         let wm = match ib.take_matching(std::slice::from_ref(&r), 0) {
             TakeMatching::NoMatch { new_watermark } => new_watermark,
-            TakeMatching::Matched(_) => panic!("unexpected match"),
+            TakeMatching::Matched { .. } => panic!("unexpected match"),
         };
         assert_eq!(wm, 2);
         assert_eq!(ib.removals(), removals0, "no removal on a miss");

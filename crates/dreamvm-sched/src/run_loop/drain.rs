@@ -11,7 +11,6 @@ use dreamvm_error::{Class as ExceptionClass, Exception, MailboxAwait};
 use dreamvm_fiber::{Desire, Resume};
 use dreamvm_interp::{LatencyPolicy, ProcessImpl, SchedulingPolicy, process_has_live_frame_in_old};
 use dreamvm_ir::DreamModule;
-use dreamvm_mailbox::RecvResult;
 use dreamvm_node_substrate::{HostMonitorTarget, HostOp, SendDest, SpawnReplyResponse};
 use dreamvm_port::PortMessage;
 use dreamvm_process::signal_queue::{Signal, down_message};
@@ -4757,14 +4756,15 @@ impl Scheduler {
                 // BEAM plain receive-any: take the HEAD of the queue (any
                 // shape), delivering the BARE term. A5's ref-scan cannot
                 // express this (ADR 0033, the D3 mailbox adjudication).
-                let proc = self.table.get_mut(pid)?;
-                match proc.inbox.try_receive(|_| true) {
-                    RecvResult::Consumed(term) => Some(Resume::Message(term)),
-                    RecvResult::Suspend => {
+                match dreamvm_rust_process::take_native_message(&mut self.table, pid) {
+                    Some(term) => Some(Resume::Message(term)),
+                    None => {
                         if deadline_ms.is_some_and(|d| now >= d) {
                             Some(Resume::TimedOut)
                         } else {
-                            proc.set_fiber_park(FiberPark::RecvAny { deadline_ms });
+                            self.table
+                                .get_mut(pid)?
+                                .set_fiber_park(FiberPark::RecvAny { deadline_ms });
                             None
                         }
                     }
@@ -4784,7 +4784,17 @@ impl Scheduler {
                 #[cfg(feature = "unsafe-arena")]
                 dreamvm_term::clear_current_arena();
                 match resolution {
-                    Some(MailboxAwaitResolution::Matched(reply)) => {
+                    Some(MailboxAwaitResolution::Matched {
+                        reply,
+                        message,
+                        token,
+                    }) => {
+                        dreamvm_bif_erlang::seq_trace::apply_native_receive_semantics(
+                            &mut self.table,
+                            pid,
+                            &message,
+                            token,
+                        );
                         Some(Resume::Message(unwrap_ok_reply(reply)))
                     }
                     Some(MailboxAwaitResolution::TimedOut) => Some(Resume::TimedOut),
@@ -4813,7 +4823,17 @@ impl Scheduler {
                     resolution
                 };
                 match resolution {
-                    Some(MailboxAwaitResolution::Matched(reply)) => {
+                    Some(MailboxAwaitResolution::Matched {
+                        reply,
+                        message,
+                        token,
+                    }) => {
+                        dreamvm_bif_erlang::seq_trace::apply_native_receive_semantics(
+                            &mut self.table,
+                            pid,
+                            &message,
+                            token,
+                        );
                         // OTP `gen:call` demonitors (with flush) once the reply
                         // lands, so a long-lived calling fiber leaks no monitors
                         // (and a racing DOWN is scrubbed). A `DOWN` match already
@@ -4875,17 +4895,29 @@ impl Scheduler {
                     dreamvm_term::clear_current_arena();
                     resolution
                 };
-                if let Some(MailboxAwaitResolution::Matched(reply)) = resolution
-                    && let Some((mref, matched)) = split_gen_call_match(&unwrap_ok_reply(reply))
-                    && let Some(pos) = pending.iter().position(|(r, _)| r == &mref)
+                if let Some(MailboxAwaitResolution::Matched {
+                    reply,
+                    message,
+                    token,
+                }) = resolution
                 {
-                    let (mref, server) = pending.remove(pos);
-                    match matched {
-                        // A DOWN already consumed the monitor.
-                        MultiMatch::Down => failed.push(server),
-                        MultiMatch::Reply(body) => {
-                            self.table.demonitor(pid, &server, &MonitorRef(mref), true);
-                            replies.push((server, dreamvm_term::OffHeapTerm::detach(&body)));
+                    dreamvm_bif_erlang::seq_trace::apply_native_receive_semantics(
+                        &mut self.table,
+                        pid,
+                        &message,
+                        token,
+                    );
+                    if let Some((mref, matched)) = split_gen_call_match(&unwrap_ok_reply(reply))
+                        && let Some(pos) = pending.iter().position(|(r, _)| r == &mref)
+                    {
+                        let (mref, server) = pending.remove(pos);
+                        match matched {
+                            // A DOWN already consumed the monitor.
+                            MultiMatch::Down => failed.push(server),
+                            MultiMatch::Reply(body) => {
+                                self.table.demonitor(pid, &server, &MonitorRef(mref), true);
+                                replies.push((server, dreamvm_term::OffHeapTerm::detach(&body)));
+                            }
                         }
                     }
                 }
@@ -5350,7 +5382,7 @@ impl Scheduler {
         // resumes, hits its next receive, and drains the exit signal there.
         // Keeps A2's per-class reasoning: a resolvable await delivers its real
         // result; only an unresolved one is abandoned for signal promptness.
-        let mailbox_result = {
+        let mailbox_resolution = {
             let Some(proc) = self.table.get_mut(pid) else {
                 return;
             };
@@ -5362,27 +5394,45 @@ impl Scheduler {
                 let resolution = proc.resolve_mailbox_await();
                 #[cfg(feature = "unsafe-arena")]
                 dreamvm_term::clear_current_arena();
-                let atom = |s: &[u8]| {
-                    Term::atom(erly_symbols::Atom::from_utf8(s).expect("static atom fits"))
-                };
-                let result = match resolution {
-                    Some(dreamvm_process::MailboxAwaitResolution::Matched(term)) => term,
-                    Some(dreamvm_process::MailboxAwaitResolution::TimedOut) => atom(b"timeout"),
-                    // StillWaiting (or a self-healed empty state): force-abandon.
-                    // `resolve_mailbox_await` left the state installed on
-                    // StillWaiting, so clear it here.
-                    _ => {
-                        proc.mailbox_await = None;
-                        proc.trap_wants_mailbox = false;
-                        atom(b"interrupted")
-                    }
-                };
-                proc.status = ProcessStatus::Runnable;
-                Some(result)
+                resolution
             } else {
                 None
             }
         };
+        let mailbox_result = mailbox_resolution.map(|resolution| {
+            let atom =
+                |s: &[u8]| Term::atom(erly_symbols::Atom::from_utf8(s).expect("static atom fits"));
+            let result = match resolution {
+                dreamvm_process::MailboxAwaitResolution::Matched {
+                    reply,
+                    message,
+                    token,
+                } => {
+                    dreamvm_bif_erlang::seq_trace::apply_native_receive_semantics(
+                        &mut self.table,
+                        pid,
+                        &message,
+                        token,
+                    );
+                    reply
+                }
+                dreamvm_process::MailboxAwaitResolution::TimedOut => atom(b"timeout"),
+                // StillWaiting (or a self-healed empty state): force-abandon.
+                // `resolve_mailbox_await` left the state installed on
+                // StillWaiting, so clear it here.
+                dreamvm_process::MailboxAwaitResolution::StillWaiting => {
+                    if let Some(proc) = self.table.get_mut(pid) {
+                        proc.mailbox_await = None;
+                        proc.trap_wants_mailbox = false;
+                    }
+                    atom(b"interrupted")
+                }
+            };
+            if let Some(proc) = self.table.get_mut(pid) {
+                proc.status = ProcessStatus::Runnable;
+            }
+            result
+        });
         if let Some(result) = mailbox_result {
             if let Some(task) = self.pool.get_task_mut(pid) {
                 task.interp.x_regs[0] = result;

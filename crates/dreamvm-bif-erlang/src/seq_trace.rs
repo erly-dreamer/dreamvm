@@ -37,7 +37,7 @@
 //! - `erts/emulator/beam/bif.c::seq_trace_2` + `seq_trace_info_1`.
 
 use dreamvm_error::Exception;
-use dreamvm_process::{ProcessTable, SeqTraceToken};
+use dreamvm_process::{MsgToken, ProcessTable, SeqTraceToken};
 use dreamvm_term::{Pid, ReprView, Term};
 use erly_symbols::{Atom, Pid as ErlPid};
 
@@ -629,6 +629,55 @@ pub fn emit_seq_trace_receive(
         Term::pid(Pid::new(receiver.clone())),
         msg,
     );
+}
+
+/// Apply the observable side effects of consuming one native-process mailbox
+/// message.
+///
+/// Bytecode receive performs this work in `remove_message`. Native Rust hosts,
+/// fibers, and mailbox-await consumers remove messages outside the interpreter,
+/// so they call this helper after removing the term and its inline [`MsgToken`]
+/// together. The order matches OTP and the interpreter path:
+///
+/// 1. emit the ordinary process `receive` trace for the consumed message;
+/// 2. preserve, reset, or install the receiver's sequential-trace token; and
+/// 3. for an installed token, emit the sequential `receive` event using the
+///    token fields as they arrived, before installation rewrites its clock.
+pub fn apply_native_receive_semantics(
+    table: &mut ProcessTable,
+    receiver: &ErlPid,
+    msg: &Term,
+    token: MsgToken,
+) {
+    use dreamvm_trace::flags::TRACE_RECEIVE;
+
+    let (trace_flags, tracer) = crate::trace::process_trace_pair(table, receiver);
+    if trace_flags & TRACE_RECEIVE != 0
+        && let Some(tracer) = tracer
+    {
+        crate::trace::emit_recv_event(table, receiver, &tracer, msg.clone());
+    }
+
+    let arrived = match token {
+        MsgToken::Undefined => None,
+        MsgToken::Nil => {
+            if let Some(proc) = table.get_mut(receiver) {
+                proc.reset_seq_trace_token();
+            }
+            None
+        }
+        MsgToken::Token(token) => {
+            let arrived = (*token).clone();
+            if let Some(proc) = table.get_mut(receiver) {
+                proc.apply_inbound_seq_trace_token(*token);
+            }
+            Some(arrived)
+        }
+    };
+
+    if let Some(token) = arrived {
+        emit_seq_trace_receive(table, &token, receiver, msg.clone());
+    }
 }
 
 #[cfg(test)]

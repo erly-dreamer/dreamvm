@@ -46,10 +46,6 @@ dreamvm-messaging = { path = "../dreamvm-messaging" }
 # bare-Term registry. dreamvm-ets is layer 7; this crate is layer 8, so the edge
 # is downward + acyclic (dreamvm-sched already depends on dreamvm-ets too).
 dreamvm-ets = { path = "../dreamvm-ets" }
-# Chain-A device drive: the FileDeviceDriver reads each file_io_server device
-# pid's ProcessTable mailbox (RecvResult) each slot and ships the messages to
-# the tokio drive task. Same-layer (5) / downward, no cycle.
-dreamvm-mailbox = { path = "../dreamvm-mailbox" }
 # The shared BEAM-triggered connect queue (`connect_queue`): the native
 # net_kernel host parks a `{connect, _, Node}` dial here, drained by the daemon
 # serve loop. Lives in dreamvm-resources (layer 5) so this host (8) and the BIF

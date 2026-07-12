@@ -1148,7 +1148,6 @@ dependencies = [
  "dreamvm-etf",
  "dreamvm-ets",
  "dreamvm-fiber",
- "dreamvm-mailbox",
  "dreamvm-messaging",
  "dreamvm-nif",
  "dreamvm-node-substrate",
@@ -1402,8 +1401,8 @@ name = "dreamvm-rust-process"
 version = "0.6.0"
 dependencies = [
  "dreamvm-atom-table",
+ "dreamvm-bif-erlang",
  "dreamvm-gc",
- "dreamvm-mailbox",
  "dreamvm-process",
  "dreamvm-resources",
  "dreamvm-term",

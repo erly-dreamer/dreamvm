@@ -134,10 +134,9 @@ use std::sync::mpsc::{Receiver as StdReceiver, TryRecvError, channel as std_chan
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_etf::dream_to_etf;
-use dreamvm_mailbox::RecvResult;
 use dreamvm_node_substrate::{DreamSubstrateTx, HostMailbox, HostOp};
 use dreamvm_process::{PidGenerator, Process, ProcessTable, SpawnOpts};
-use dreamvm_rust_process::{DriveRustProcess, spawn_rust_process};
+use dreamvm_rust_process::{DriveRustProcess, spawn_rust_process, take_native_message};
 use dreamvm_sched::Scheduler;
 use dreamvm_term::Term as DreamTerm;
 use erly_file_host_core::{FileHost, FileHostConfig, FileRoot};
@@ -529,11 +528,11 @@ impl DriveRustProcess for FileDeviceDriver {
         let mut messages: u32 = 0;
         let mut still_live = Vec::with_capacity(self.devices.len());
         for pid in std::mem::take(&mut self.devices) {
-            let Some(proc) = table.get_mut(&pid) else {
+            if table.get(&pid).is_none() {
                 // Slot gone (terminated): drop the pid.
                 continue;
-            };
-            while let RecvResult::Consumed(msg) = proc.inbox.try_receive(|_| true) {
+            }
+            while let Some(msg) = take_native_message(table, &pid) {
                 // A closed device_msg channel means the drive task ended; stop
                 // draining (the next slot's apply_lifecycle sees the disconnect
                 // and marks us closed).

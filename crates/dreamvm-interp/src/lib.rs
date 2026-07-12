@@ -11216,10 +11216,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .and_then(|ctx| ctx.current_process_mut_or(&fallback))
                 .and_then(|proc| proc.resolve_mailbox_await());
             match resolution {
-                Some(dreamvm_process::MailboxAwaitResolution::Matched(term)) => {
+                Some(dreamvm_process::MailboxAwaitResolution::Matched {
+                    reply,
+                    message,
+                    token,
+                }) => {
                     // A watched match WINS over a concurrent exit (deliver the reply).
+                    dreamvm_bif_erlang::seq_trace::apply_native_receive_semantics(
+                        self.proc_ctx
+                            .as_deref_mut()
+                            .expect("mailbox await requires a process context")
+                            .table,
+                        &fallback,
+                        &message,
+                        token,
+                    );
                     self.process.mailbox_await_parked = false;
-                    self.process.x_regs[0] = term;
+                    self.process.x_regs[0] = reply;
                 }
                 Some(dreamvm_process::MailboxAwaitResolution::TimedOut) => {
                     self.process.mailbox_await_parked = false;

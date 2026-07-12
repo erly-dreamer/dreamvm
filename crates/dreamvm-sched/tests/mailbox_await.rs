@@ -199,6 +199,102 @@ fn plain_send_of_watched_reply_resolves_the_await() {
     assert_ok_tuple_carrying(&val, &reply_ref);
 }
 
+/// A native mailbox-await removal retains the matched entry's seq-trace token
+/// and emits the receive event before the awaiting process resumes.
+#[test]
+fn watched_reply_applies_seq_trace_receive_semantics() {
+    use std::sync::{Mutex, OnceLock};
+
+    use dreamvm_process::{MsgToken, SeqTraceToken};
+
+    static SEQ_TRACE_GUARD: OnceLock<Mutex<()>> = OnceLock::new();
+    let _guard = SEQ_TRACE_GUARD
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .expect("seq trace guard");
+
+    let watched = ref_n(101);
+    let (mut sched, pid) = spawn_awaiting(ref_term(&watched), Term::nil(), atom(b"infinity"));
+    let tracer = sched.process_table_mut().spawn(SpawnOpts::default());
+    let vm = sched.vm_registries();
+    let previous = vm
+        .system_seq_tracer
+        .write()
+        .expect("seq tracer registry")
+        .replace(tracer.clone());
+    assert!(
+        previous.is_none(),
+        "test starts without a system seq tracer: {previous:?}"
+    );
+
+    // Put an unmatched token-bearing entry first. The selective receive must
+    // apply the token attached to the MATCHED second entry, not the queue head.
+    let leading_token = SeqTraceToken {
+        label: Term::int(11),
+        serial_prev: 0,
+        serial_curr: 1,
+        recv: true,
+        sender: Some(dreamvm_term::Pid::new(tracer.clone())),
+        ..SeqTraceToken::default()
+    };
+    assert!(sched.process_table_mut().send_msg_token_prio(
+        &pid,
+        &atom(b"not_the_watched_reply"),
+        MsgToken::Token(Box::new(leading_token)),
+        false,
+    ));
+
+    let reply = Term::tuple(vec![ref_term(&watched), atom(b"pong")]);
+    let token = SeqTraceToken {
+        label: Term::int(91),
+        serial_prev: 2,
+        serial_curr: 3,
+        recv: true,
+        sender: Some(dreamvm_term::Pid::new(tracer.clone())),
+        ..SeqTraceToken::default()
+    };
+    assert!(sched.process_table_mut().send_msg_token_prio(
+        &pid,
+        &reply,
+        MsgToken::Token(Box::new(token)),
+        false,
+    ));
+    // The low-level token-aware enqueue deliberately does not own scheduler
+    // wakeup policy. A trailing ordinary delivery flips the parked process
+    // runnable; it is unmatched and remains behind the watched reply.
+    assert!(
+        sched
+            .process_table_mut()
+            .deliver_routed(&pid, atom(b"wake"))
+    );
+
+    let (_reason, result) = drive_until_exit(&mut sched, &pid, 100)
+        .expect("awaiting process must resume from watched reply");
+    assert_ok_tuple_carrying(&result, &watched);
+
+    let events = sched
+        .process_table()
+        .get(&tracer)
+        .expect("tracer exists")
+        .inbox
+        .peek_all();
+    assert!(
+        events.iter().any(|event| {
+            matches!(event.view(), ReprView::Tuple(top)
+            if top.len() >= 3
+                && matches!(top[0].view(), ReprView::Atom(a)
+                    if a.atom().as_str() == "seq_trace")
+                && matches!(top[1].view(), ReprView::Int(91))
+                && matches!(top[2].view(), ReprView::Tuple(info)
+                    if matches!(info[0].view(), ReprView::Atom(a)
+                        if a.atom().as_str() == "receive")))
+        }),
+        "native await seq-trace receive event missing: {events:?}"
+    );
+
+    *vm.system_seq_tracer.write().expect("seq tracer registry") = None;
+}
+
 /// An unrelated message (no watched ref) must NOT resolve the await: the process
 /// re-parks `TrapWaiting` (a spurious wake), the message is buffered, and a later
 /// WATCHED message resolves it.

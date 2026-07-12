@@ -325,6 +325,15 @@ fn fiber_recv_any_resolves_on_message_arrival() {
         }
     });
     let fiber_pid = spawn_fiber(&mut sched, FiberFuture::new(coroutine, "receiver".into()));
+    let tracer_pid = sched.process_table_mut().spawn(SpawnOpts::default());
+    {
+        let proc = sched
+            .process_table_mut()
+            .get_mut(&fiber_pid)
+            .expect("fiber process exists");
+        proc.flags.trace_flags |= dreamvm_trace::flags::TRACE_RECEIVE;
+        proc.flags.tracer = Some(tracer_pid.clone());
+    }
 
     // Drive until parked on recv-any.
     let mut parked = false;
@@ -363,6 +372,23 @@ fn fiber_recv_any_resolves_on_message_arrival() {
     assert!(
         matches!(val.view(), ReprView::Atom(a) if a.atom().as_str() == "hello_fiber"),
         "fiber must echo the received message (bare term); got {val:?}"
+    );
+    let trace_events = sched
+        .process_table()
+        .get(&tracer_pid)
+        .expect("tracer exists")
+        .inbox
+        .peek_all();
+    assert!(
+        trace_events.iter().any(|event| {
+            matches!(event.view(), ReprView::Tuple(e)
+                if e.len() == 4
+                    && matches!(e[2].view(), ReprView::Atom(a)
+                        if a.atom().as_str() == "receive")
+                    && matches!(e[3].view(), ReprView::Atom(a)
+                        if a.atom().as_str() == "hello_fiber"))
+        }),
+        "fiber receive trace event missing: {trace_events:?}"
     );
 }
 

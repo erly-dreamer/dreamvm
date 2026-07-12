@@ -3,13 +3,31 @@
 use std::any::Any;
 use std::panic::AssertUnwindSafe;
 
-use dreamvm_mailbox::RecvResult;
 use dreamvm_process::{ExitReason, ProcessTable};
 use dreamvm_resources::Resource;
 use dreamvm_term::{ResourceRef, Term};
 use erly_symbols::Pid as ErlPid;
 
 use crate::trait_def::RustProcess;
+
+/// Remove the current message from a native process mailbox and apply the
+/// receive-side trace semantics shared with bytecode `remove_message`.
+///
+/// The term and its three-state seq-trace token are consumed from the same
+/// inbox entry. Ordinary receive tracing fires for every consumed message;
+/// sequential tracing then preserves, resets, or installs the receiver token
+/// and emits the token-carrying receive event when enabled.
+#[doc(hidden)]
+pub fn take_native_message(table: &mut ProcessTable, pid: &ErlPid) -> Option<Term> {
+    let (msg, token) = {
+        let proc = table.get_mut(pid)?;
+        let msg = proc.inbox.peek_current()?.clone();
+        let token = proc.consume_current_msg_token();
+        (msg, token)
+    };
+    dreamvm_bif_erlang::seq_trace::apply_native_receive_semantics(table, pid, &msg, token);
+    Some(msg)
+}
 
 // ---------------------------------------------------------------------------
 // RustProcessHost
@@ -214,15 +232,8 @@ impl<T: RustProcess> RustProcessHost<T> {
 
         loop {
             // Drain one message from the process's mailbox.
-            let msg = {
-                let proc = match table.get_mut(&self.pid) {
-                    Some(p) => p,
-                    None => break, // process was removed externally
-                };
-                match proc.inbox.try_receive(|_| true) {
-                    RecvResult::Consumed(m) => m,
-                    RecvResult::Suspend => break,
-                }
+            let Some(msg) = take_native_message(table, &self.pid) else {
+                break;
             };
             // Charge the reduction the instant the message is pulled: a body
             // that panics below still did this message's work.

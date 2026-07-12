@@ -83,8 +83,17 @@ pub struct MailboxAwaitState {
 #[derive(Debug)]
 pub enum MailboxAwaitResolution {
     /// A watched message matched and was removed from the inbox; `X[0]` should
-    /// become `{ok, Msg}` (the A5-internal resolution shape).
-    Matched(Term),
+    /// become `reply` (`{ok, Msg}`, the A5-internal resolution shape). `message`
+    /// and `token` are retained so the caller can apply the same receive tracing
+    /// and seq-trace semantics as the interpreter's `remove_message` opcode.
+    Matched {
+        /// The A5-internal `{ok, Msg}` result returned to the native caller.
+        reply: Term,
+        /// The bare consumed message, retained for receive trace events.
+        message: Term,
+        /// The three-state seq-trace token attached to the consumed entry.
+        token: MsgToken,
+    },
     /// The deadline fired with no match; `X[0]` should become the atom
     /// `timeout`.
     TimedOut,
@@ -2897,11 +2906,16 @@ impl Process {
             0
         };
         match self.inbox.take_matching(&state.spec.refs, watermark) {
-            crate::inbox::TakeMatching::Matched(msg) => {
+            crate::inbox::TakeMatching::Matched { term: msg, token } => {
                 self.trap_wants_mailbox = false;
                 // `state` dropped (not restored) -> `mailbox_await` stays None.
                 let ok = Term::atom("ok".parse::<erly_symbols::Atom>().expect("static atom"));
-                Some(MailboxAwaitResolution::Matched(Term::tuple(vec![ok, msg])))
+                let reply = Term::tuple(vec![ok, msg.clone()]);
+                Some(MailboxAwaitResolution::Matched {
+                    reply,
+                    message: msg,
+                    token,
+                })
             }
             crate::inbox::TakeMatching::NoMatch { new_watermark } => {
                 state.watermark = new_watermark;
