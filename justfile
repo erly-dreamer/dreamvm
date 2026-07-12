@@ -168,6 +168,12 @@ acceptance:
     RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test phoenix_features -- --test-threads=1
     RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test http2 -- --test-threads=1
     RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test live_dashboard_os_data -- --test-threads=1
+    # The v0.8 Tokenboard demo (docs/rust-interop/09-acceptance.md): the ported
+    # NIF package + dirty-CPU offload/cancellation (elements 1 + 3), and the Rust
+    # gen_server supervised from the Elixir tree (element 2). Both depend on the
+    # `mix compile` above -- they drive real LiveView handlers.
+    RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_seams -- --test-threads=1
+    RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_native_gen_server -- --test-threads=1
     # Daemon-spawn / OTP-oracle tests: gated #[ignore] in default cargo test to avoid
     # parallel-load flakes; run serially here under their own --test-threads=1.
     cargo test -p dreamvm-cli --test dream_erl_smoke -- --ignored --test-threads=1

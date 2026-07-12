@@ -483,11 +483,27 @@ defects and warts.
   on the generated crate cannot resolve `dreamvm-cli` from crates.io. No
   `dream.build.toml` exists anywhere in the tree and no integration test
   ever runs the generator, so this has never been exercised end-to-end. The
-  E5 demo's natives are therefore linked the way every in-tree BIF crate is
-  (a `crates/dreamvm` dependency + an explicit `BIF_REGISTRY` extend in
-  `build_bif_table`), which is exactly what the generated `use <crate> as
-  _;` would achieve -- but the generator path itself remains unproven.
-  [from: E5 Stage 1 lane; owner: E1]
+  E5 demo's native crate (`dreamvm-tokenboard`) is therefore linked by hand
+  at the same place the generator would link it -- `dreamvm-cli`, the
+  assembly crate, via a dependency plus an explicit `BIF_REGISTRY` extend in
+  `dreamvm_cli::build_bif_table` -- which is what the generated `use <crate>
+  as _;` achieves. Its inventory registrations (`#[bif]` bodies AND the
+  `register_native_typed_gen_server!` child type) reach the daemon from
+  there. The generator path itself remains unproven.
+  [from: E5 Stage 1 lane; updated: E5 Stage 1b; owner: E1]
+
+- **A native crate carrying SERVICES cannot sit below `dreamvm`.** Layer
+  fact worth stating once, because it decides where a native crate lives: a
+  crate that registers a native gen_server depends on `dreamvm-host-runtime`
+  (L8, for `TypedGenServer` + the registration macro), while the `dreamvm`
+  VM library is L7. So the VM library can never name such a crate, and every
+  native crate -- first-party demo or third-party -- must be linked at the
+  assembly layer (`dreamvm-cli`, L9) or above. This is not a limitation to
+  work around; it is the same shape `dreamvm build` already assumes. E5
+  Stage 1b moved `dreamvm-tokenboard` from L6 (a `crates/dreamvm` dep) to L9
+  (a `dreamvm-cli` dep) for exactly this reason. A native crate carrying
+  ONLY `#[bif]` bodies has no such constraint and may still sit low.
+  [from: E5 Stage 1b lane; owner: E1/E5]
 
 - **Tier-0 NIF interception has no registration API.**
   `NIF_INTERCEPTIONS` (`dreamvm-code-server/src/nif_interception.rs`) is a

@@ -36,6 +36,25 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
   Cancellation is COOPERATIVE, and the demo says so rather than implying magic:
   the native body polls a token at chunk boundaries. A native that never polled
   would run to completion no matter who killed it.
+
+  **Element 2 -- a Rust gen_server supervised from the Elixir tree.**
+  `:pool_manager` is written in Rust. Every call to it on this page is a plain
+  `GenServer.call/2`, and nothing in this module knows or could tell that the
+  process on the other end is not an Elixir `GenServer` -- which is the design
+  law the element exists to prove.
+
+  It is an ADMISSION GATE, not a readout: `start_job` must get a `{:reserved,
+  _}` from the Rust service before it spawns a tokenizer, and the service
+  answers `:at_capacity` once its capacity (supplied by the Elixir child spec,
+  see `DreamAcceptance.Application`) is taken. Delete the Rust service and this
+  page stops being able to start jobs at all. A panel that merely displayed
+  Rust-supplied numbers would be decoration; a gate that decides whether Elixir
+  code runs is a seam.
+
+  "Kill pool" kills the native process so the acceptance test can watch the
+  Elixir supervisor stand a fresh one back up. The proof that the restart is
+  real -- rather than a re-registration of the same process -- is the
+  incarnation counter in `:stats`, which the Rust service bumps in its `init`.
   """
 
   use Phoenix.LiveView
@@ -51,6 +70,12 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
 
   @impl true
   def mount(_params, _session, socket) do
+    # The dead render already calls the Rust gen_server: `:stats` on mount means a
+    # `GET /tokenboard` that returns 200 has ALREADY round-tripped through the
+    # native service under the Elixir supervisor. If the child spec had not
+    # started it, this is where the page would die.
+    {:stats, in_use, capacity, _admitted, incarnation} = GenServer.call(:pool_manager, :stats)
+
     {:ok,
      socket
      |> assign(
@@ -59,7 +84,10 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
        in_flight: 0,
        job_state: "idle",
        distinct: 0,
-       last_result: "none"
+       last_result: "none",
+       pool_in_use: in_use,
+       pool_capacity: capacity,
+       pool_incarnation: incarnation
      )}
   end
 
@@ -81,29 +109,48 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
 
   # Element 3: start a large tokenization job in a separate process.
   #
+  # ...but ONLY if the Rust pool manager admits it (element 2). This is a plain
+  # `GenServer.call/2` to a registered name; the fact that `:pool_manager` is a
+  # Rust process is invisible here, and the reply is what decides whether any
+  # Elixir code runs next. A refusal is not an error -- the manager is telling us
+  # its capacity is taken, and the honest thing is to not start the job.
+  #
   # The work runs in a spawned worker, not in this LiveView, for the same reason
   # it would on stock BEAM: a LiveView that blocks is a LiveView that stops
   # rendering. The worker is what the demo kills.
   @impl true
   def handle_event("start_job", %{"mb" => mb}, socket) do
     bytes = String.to_integer(mb) * 1024 * 1024
-    reps = div(bytes, byte_size(@filler))
-    parent = self()
 
-    {pid, _ref} =
-      spawn_monitor(fn ->
-        doc = :binary.copy(@filler, reps)
-        # The dirty-CPU native. This process parks on a trap while the blocking
-        # pool tokenizes; killing it here is what arms the cancel token.
-        freq = ExTokenize.term_frequency(doc)
-        send(parent, {:job_done, result_tag(freq), distinct_count(freq)})
-      end)
+    case GenServer.call(:pool_manager, {:reserve, bytes}) do
+      :at_capacity ->
+        {:reply, %{"started" => false, "reason" => "at_capacity"},
+         assign(socket, job_state: "refused")}
 
-    {:reply, %{"started" => true}, assign(socket, job_pid: pid, job_state: "running")}
+      {:reserved, in_use} ->
+        reps = div(bytes, byte_size(@filler))
+        parent = self()
+
+        {pid, _ref} =
+          spawn_monitor(fn ->
+            doc = :binary.copy(@filler, reps)
+            # The dirty-CPU native. This process parks on a trap while the
+            # blocking pool tokenizes; killing it here is what arms the cancel
+            # token.
+            freq = ExTokenize.term_frequency(doc)
+            send(parent, {:job_done, result_tag(freq), distinct_count(freq)})
+          end)
+
+        {:reply, %{"started" => true, "in_use" => in_use},
+         assign(socket, job_pid: pid, job_state: "running")}
+    end
   end
 
   # Kill the worker mid-offload. The pool thread is freed cooperatively: the
   # native notices its token at the next chunk boundary.
+  #
+  # The admission slot goes back to the Rust manager on the way out -- an
+  # ordinary `GenServer.call/2` again.
   @impl true
   def handle_event("cancel_job", _params, socket) do
     case socket.assigns[:job_pid] do
@@ -112,8 +159,64 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
 
       pid ->
         Process.exit(pid, :kill)
+        {:released, _in_use} = GenServer.call(:pool_manager, :release)
         {:reply, %{"cancelled" => true}, assign(socket, job_state: "cancelled")}
     end
+  end
+
+  # ==================================================================
+  # ELEMENT 2: the Rust gen_server, called exactly like an Elixir one.
+  # ==================================================================
+
+  # Read the manager's counters. The tuple match is itself an assertion: a Rust
+  # service replying with any other shape would raise MatchError right here.
+  #
+  # `incarnation` is bumped inside the Rust `init`, so it is the witness that a
+  # restart really re-ran `init` rather than the name simply resolving again.
+  @impl true
+  def handle_event("pool_stats", _params, socket) do
+    {:stats, in_use, capacity, admitted, incarnation} = GenServer.call(:pool_manager, :stats)
+
+    {:reply,
+     %{
+       "in_use" => in_use,
+       "capacity" => capacity,
+       "admitted" => admitted,
+       "incarnation" => incarnation,
+       "pid" => pool_pid()
+     }, assign(socket, pool_capacity: capacity, pool_incarnation: incarnation)}
+  end
+
+  # Take an admission slot without starting a job -- how the test drives the
+  # manager to its capacity and watches it refuse.
+  @impl true
+  def handle_event("pool_reserve", _params, socket) do
+    case GenServer.call(:pool_manager, {:reserve, 1}) do
+      {:reserved, in_use} -> {:reply, %{"admitted" => true, "in_use" => in_use}, socket}
+      :at_capacity -> {:reply, %{"admitted" => false}, socket}
+    end
+  end
+
+  # Kill the Rust process. The Elixir supervisor is linked to it (spawn_native is
+  # start_link-shaped), so this is the beat that proves the supervision is real:
+  # the tree must stand a fresh native service back up, unprompted.
+  @impl true
+  def handle_event("pool_kill", _params, socket) do
+    case Process.whereis(:pool_manager) do
+      nil ->
+        {:reply, %{"killed" => false}, socket}
+
+      pid ->
+        Process.exit(pid, :kill)
+        {:reply, %{"killed" => true, "was" => inspect(pid)}, socket}
+    end
+  end
+
+  # Who is registered as :pool_manager right now? The test polls this after the
+  # kill: a DIFFERENT pid means the supervisor restarted the child.
+  @impl true
+  def handle_event("pool_pid", _params, socket) do
+    {:reply, %{"pid" => pool_pid()}, socket}
   end
 
   # The VM introspecting its own native tier. `in_flight` is a REAL count of
@@ -156,6 +259,9 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
   # token, so it survives the caller being killed.
   @impl true
   def handle_info({:job_done, tag, distinct}, socket) do
+    # A job that finished on its own hands its admission slot back. (A KILLED
+    # worker never sends this, which is why `cancel_job` releases explicitly.)
+    {:released, _in_use} = GenServer.call(:pool_manager, :release)
     {:noreply, assign(socket, job_state: "done", distinct: distinct, last_result: tag)}
   end
 
@@ -175,11 +281,27 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
     <div id="tb-job">{@job_state}</div>
     <div id="tb-distinct">{@distinct}</div>
 
+    <div id="tb-pool-capacity">{@pool_capacity}</div>
+    <div id="tb-pool-incarnation">{@pool_incarnation}</div>
+
     <button id="tokenize" phx-click="tokenize_sample">tokenize</button>
     <button id="start-job" phx-click="start_job" phx-value-mb="48">start job</button>
     <button id="cancel-job" phx-click="cancel_job">cancel job</button>
     <button id="poll-pool" phx-click="poll_pool">poll pool</button>
+    <button id="pool-stats" phx-click="pool_stats">pool stats</button>
+    <button id="pool-reserve" phx-click="pool_reserve">reserve</button>
+    <button id="pool-kill" phx-click="pool_kill">kill pool</button>
+    <button id="pool-pid" phx-click="pool_pid">pool pid</button>
     """
+  end
+
+  # The registered native process, as a string the wire can carry. `nil` while a
+  # restart is in flight, which is a real state the test has to be able to see.
+  defp pool_pid do
+    case Process.whereis(:pool_manager) do
+      nil -> "none"
+      pid -> inspect(pid)
+    end
   end
 
   # A cancelled `term_frequency/1` returns the atom `:cancelled` rather than a
