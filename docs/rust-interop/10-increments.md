@@ -881,6 +881,14 @@ no tier ships fire-and-forget spawn.
   shipped (a named residual in `known-issues.md`: the transport landed, the
   `'$busy'`-softening client verb is owed). Listing it would be a
   fabrication.
+  GENERATE-DON'T-HAND-MAINTAIN, a reason discovered the hard way: when
+  the slot was reset mid-increment and the work recovered by
+  cherry-pick, the ONLY merge conflict was in the generated page --
+  and it resolved by REGENERATION, not by hand-merging. A generated
+  artifact cannot conflict in a way that requires judgment; it is
+  re-derived from the tree. That is an argument for generation beyond
+  drift-prevention.
+
 - **E5 (CP) Tokenboard + the port guide + the acceptance run.**
   Staged: seams on one node first, then 3-node + survival beats. The
   port guide is validated by porting the demo's own crate. [M-L]

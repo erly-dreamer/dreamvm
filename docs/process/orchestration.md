@@ -209,6 +209,12 @@ lanes STOP on spec-vs-tree contradictions rather than improvising.
   believe you released it: check `git -C <slot> log --oneline -3`
   against what you integrated, and check for recent file mtimes. A
   slot branch commit is NOT safe from `reset --hard`.
+- **RECOVERY (prevention will sometimes fail): a slot-branch commit is
+  not durable.** `reset --hard` destroys it, and only `git reflog`
+  still holds the objects. If a slot was reset while occupied:
+  `git -C <slot> reflog` -> find the pre-reset HEAD -> cherry-pick the
+  lane's commits onto the new tip. Do this BEFORE reusing the slot;
+  the reflog is the only copy.
 
 
 - The orchestrator names the slot EXPLICITLY in every lane brief.
