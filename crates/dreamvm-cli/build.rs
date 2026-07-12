@@ -7,6 +7,8 @@
 //!   - `embedded-elixir`: the pinned Elixir stdlib
 //!     (`lib/{elixir,eex,ex_unit,iex,logger,mix}/ebin` + each app's `priv`),
 //!     written to `$OUT_DIR/embedded_elixir.zip`.
+//!   - `embedded-source`: the DREAM and erly Cargo workspaces needed by
+//!     `dreamvm build`, written to `$OUT_DIR/embedded_source.zip`.
 //!
 //! The crate `include_bytes!`s each file so the resulting `dreamvm` binary is
 //! self-contained: it boots with no OTP install on disk and no `DREAM_OTP_ROOT`
@@ -59,6 +61,7 @@ fn main() {
 
     embed_otp();
     embed_elixir();
+    embed_source();
 }
 
 /// Static description of one embedded archive (the bits that differ between the
@@ -174,6 +177,142 @@ fn embed_elixir() {
     }
 
     write_embed(&ELIXIR, &root, &version);
+}
+
+/// Pack the unpublished DREAM + erly workspaces used by `dreamvm build`.
+///
+/// The generated application points Cargo at this extracted bundle with a
+/// relative path. That keeps an ejected project buildable after it is copied
+/// away from the checkout where the generator binary was compiled.
+fn embed_source() {
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR set by cargo"));
+    let output = out_dir.join("embedded_source.zip");
+    if std::env::var_os("CARGO_FEATURE_EMBEDDED_SOURCE").is_none() {
+        write_if_changed(&output, &[]);
+        return;
+    }
+
+    let dream_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("dreamvm-cli: cannot resolve the DREAM workspace root");
+    let erly_root = dream_root
+        .parent()
+        .expect("DREAM workspace has a parent")
+        .join("erly")
+        .canonicalize()
+        .unwrap_or_else(|error| {
+            panic!(
+                "dreamvm-cli: embedded-source requires the erly workspace beside DREAM: {} ({error})",
+                dream_root.parent().unwrap().join("erly").display()
+            )
+        });
+
+    let bytes = pack_source_workspaces(&dream_root, &erly_root).unwrap_or_else(|error| {
+        panic!("dreamvm-cli: failed to package distributable runtime sources: {error}")
+    });
+    write_if_changed(&output, &bytes);
+    emit_size_note("embedded-source", &output);
+}
+
+fn pack_source_workspaces(dream_root: &Path, erly_root: &Path) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+        let opts =
+            zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        add_source_workspace(&mut zip, dream_root, "dreamvm", opts)?;
+        add_source_workspace(&mut zip, erly_root, "erly", opts)?;
+        zip.finish()?;
+    }
+    Ok(buf)
+}
+
+fn add_source_workspace<W: std::io::Write + std::io::Seek>(
+    zip: &mut zip::ZipWriter<W>,
+    root: &Path,
+    archive_root: &str,
+    opts: zip::write::FileOptions,
+) -> std::io::Result<()> {
+    for name in [
+        "Cargo.toml",
+        "Cargo.lock",
+        "LICENSE",
+        "NOTICE",
+        "rust-toolchain.toml",
+    ] {
+        let path = root.join(name);
+        if path.is_file() {
+            add_source_file(zip, root, archive_root, &path, opts)?;
+        }
+    }
+    for name in ["mise.toml", "licenses", "crates"] {
+        let path = root.join(name);
+        if path.is_dir() {
+            add_source_tree(zip, root, archive_root, &path, opts)?;
+        } else if path.is_file() {
+            add_source_file(zip, root, archive_root, &path, opts)?;
+        }
+    }
+    Ok(())
+}
+
+fn add_source_tree<W: std::io::Write + std::io::Seek>(
+    zip: &mut zip::ZipWriter<W>,
+    root: &Path,
+    archive_root: &str,
+    dir: &Path,
+    opts: zip::write::FileOptions,
+) -> std::io::Result<()> {
+    for entry in sorted_dir(dir)? {
+        if entry.is_dir() {
+            if is_crate_development_dir(root, &entry) {
+                continue;
+            }
+            add_source_tree(zip, root, archive_root, &entry, opts)?;
+        } else if entry.is_file()
+            && entry.file_name().and_then(|name| name.to_str()) != Some("erl_crash.dump")
+        {
+            add_source_file(zip, root, archive_root, &entry, opts)?;
+        }
+    }
+    Ok(())
+}
+
+/// The embedded bundle is a compilation source distribution, not a developer
+/// checkout. Test suites, benches, examples, and fuzz corpora are intentionally
+/// left out; normal crate sources, fixtures, licenses, and build-script inputs
+/// remain.
+fn is_crate_development_dir(root: &Path, path: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(root) else {
+        return false;
+    };
+    let parts: Vec<_> = relative.components().collect();
+    if parts.len() != 3 || parts[0].as_os_str() != "crates" {
+        return false;
+    }
+    matches!(
+        parts[2].as_os_str().to_str(),
+        Some("tests" | "benches" | "examples" | "fuzz")
+    )
+}
+
+fn add_source_file<W: std::io::Write + std::io::Seek>(
+    zip: &mut zip::ZipWriter<W>,
+    root: &Path,
+    archive_root: &str,
+    file: &Path,
+    opts: zip::write::FileOptions,
+) -> std::io::Result<()> {
+    println!("cargo:rerun-if-changed={}", file.display());
+    let rel = file
+        .strip_prefix(root)
+        .expect("source file is under workspace root")
+        .to_string_lossy()
+        .replace('\\', "/");
+    zip.start_file(format!("{archive_root}/{rel}"), opts)?;
+    zip.write_all(&std::fs::read(file)?)?;
+    Ok(())
 }
 
 /// Pack `root` into `cfg`'s archive, short-circuiting when the cached zip's

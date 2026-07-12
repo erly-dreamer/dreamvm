@@ -89,7 +89,7 @@ impl CrateEntry {
     }
 
     /// The generated `Cargo.toml` dependency line body (right of `name = `).
-    fn cargo_dep_value(&self, manifest_dir: &Path) -> String {
+    fn cargo_dep_value(&self, manifest_dir: &Path, generated_dir: &Path) -> String {
         match (&self.version, &self.git, &self.path, &self.rev) {
             (Some(v), _, _, _) => format!("{{ version = {} }}", toml_string(v)),
             (None, Some(git), _, Some(rev)) => {
@@ -106,6 +106,7 @@ impl CrateEntry {
                 } else {
                     manifest_dir.join(path)
                 };
+                let path = relative_path(generated_dir, &path).unwrap_or(path);
                 format!("{{ path = {} }}", toml_string(&path.display().to_string()))
             }
             (None, None, None, _) => String::new(),
@@ -115,6 +116,27 @@ impl CrateEntry {
     fn rust_name(&self) -> String {
         self.name.replace('-', "_")
     }
+}
+
+fn relative_path(from: &Path, to: &Path) -> Option<PathBuf> {
+    let from: Vec<_> = from.components().collect();
+    let to: Vec<_> = to.components().collect();
+    let common = from
+        .iter()
+        .zip(&to)
+        .take_while(|(left, right)| left == right)
+        .count();
+    if common == 0 {
+        return None;
+    }
+    let mut relative = PathBuf::new();
+    for _ in common..from.len() {
+        relative.push("..");
+    }
+    for component in &to[common..] {
+        relative.push(component.as_os_str());
+    }
+    Some(relative)
 }
 
 /// A `dreamvm build` failure.
@@ -270,42 +292,94 @@ fn cli_version() -> &'static str {
 
 /// The `dreamvm-cli` dependency line the generated crate carries.
 ///
-/// **Why this is a PATH dep, not a bare registry pin.** `dreamvm-cli` is
-/// `publish = false` (the whole workspace is, pre-1.0) and exists on no
-/// registry, so a bare `dreamvm-cli = "=X.Y.Z"` is UNRESOLVABLE -- `cargo
-/// generate-lockfile` fails and `dreamvm build` cannot run at all. The
-/// generator therefore emits a path dep at the CLI source tree it was itself
-/// built from (`CARGO_MANIFEST_DIR`, baked in at compile time), carrying the
-/// exact `version` alongside so the ABI-lockstep intent survives: cargo
-/// honours the path for resolution and still verifies the version matches.
-///
-/// `DREAMVM_CLI_PATH` overrides it (a relocated or vendored checkout).
-///
-/// When DREAM publishes, this collapses back to the bare registry pin -- the
-/// version is already exact, so only the `path` key drops. Recorded in
-/// `07-assembly.md`.
+/// DREAM's crates are not published yet, so the distributed CLI carries a
+/// source bundle and extracts it into the generated project. The relative path
+/// is deliberate: `--eject` output can be copied or checked into another
+/// repository without retaining a path to the generator's build machine.
+/// Once the crates are published this becomes a bare exact registry pin.
 fn cli_dep_line() -> String {
-    let path =
-        std::env::var("DREAMVM_CLI_PATH").unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_owned());
     format!(
-        "dreamvm-cli = {{ version = \"={}\", path = \"{}\" }}\n",
-        cli_version(),
-        path.replace('\\', "\\\\").replace('"', "\\\"")
+        "dreamvm-cli = {{ version = \"={}\", path = \".dreamvm/source/dreamvm/crates/dreamvm-cli\", default-features = false, features = [\"unsafe-arena\", \"embedded-otp\", \"embedded-elixir\", \"unsafe-jit\", \"alloc-jemalloc\"] }}\n",
+        cli_version()
     )
+}
+
+static EMBEDDED_SOURCE_ZIP: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/embedded_source.zip"));
+
+fn materialize_runtime_source(crate_dir: &Path) -> Result<(), String> {
+    materialize_runtime_source_from(crate_dir, EMBEDDED_SOURCE_ZIP)
+}
+
+fn materialize_runtime_source_from(crate_dir: &Path, archive_bytes: &[u8]) -> Result<(), String> {
+    if archive_bytes.is_empty() {
+        return Err(
+            "this dreamvm executable was built without the `embedded-source` feature; install a distribution build that includes assembly sources"
+                .to_string(),
+        );
+    }
+
+    let source_dir = crate_dir.join(".dreamvm/source");
+    if source_dir.exists() {
+        std::fs::remove_dir_all(&source_dir).map_err(|error| {
+            format!(
+                "cannot replace bundled source directory {}: {error}",
+                source_dir.display()
+            )
+        })?;
+    }
+    std::fs::create_dir_all(&source_dir).map_err(|error| {
+        format!(
+            "cannot create bundled source directory {}: {error}",
+            source_dir.display()
+        )
+    })?;
+
+    let cursor = std::io::Cursor::new(archive_bytes);
+    let mut archive = zip::ZipArchive::new(cursor)
+        .map_err(|error| format!("invalid embedded source archive: {error}"))?;
+    for index in 0..archive.len() {
+        let mut entry = archive
+            .by_index(index)
+            .map_err(|error| format!("cannot read embedded source entry {index}: {error}"))?;
+        let relative = entry
+            .enclosed_name()
+            .ok_or_else(|| format!("unsafe path in embedded source archive: {}", entry.name()))?;
+        let output = source_dir.join(relative);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&output)
+                .map_err(|error| format!("cannot create {}: {error}", output.display()))?;
+            continue;
+        }
+        if let Some(parent) = output.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+        }
+        let mut file = std::fs::File::create(&output)
+            .map_err(|error| format!("cannot create {}: {error}", output.display()))?;
+        std::io::copy(&mut entry, &mut file)
+            .map_err(|error| format!("cannot extract {}: {error}", output.display()))?;
+    }
+    Ok(())
 }
 
 /// Generate the `Cargo.toml` for the thin bin crate.
 ///
 /// Pins `dreamvm-cli` to an exact `=X.Y.Z` (ABI lockstep with the generator),
-/// writes each native entry verbatim, and pins `panic = "unwind"` in the
-/// release profile so a workspace-inherited abort cannot apply.
-pub fn generate_cargo_toml(manifest: &BuildManifest, manifest_dir: &Path) -> String {
+/// writes registry and git native sources verbatim, rebases local paths
+/// relative to the generated crate, and pins `panic = "unwind"` in the release
+/// profile so a workspace-inherited abort cannot apply.
+pub fn generate_cargo_toml(
+    manifest: &BuildManifest,
+    manifest_dir: &Path,
+    generated_dir: &Path,
+) -> String {
     let mut deps = cli_dep_line();
     for entry in &manifest.native.crates {
         deps.push_str(&format!(
             "{} = {}\n",
             entry.name,
-            entry.cargo_dep_value(manifest_dir)
+            entry.cargo_dep_value(manifest_dir, generated_dir)
         ));
     }
     format!(
@@ -478,6 +552,10 @@ fn generate_and_build(
         eprintln!("dreamvm build: cannot create {}: {e}", src_dir.display());
         return Err(EXIT_BUILD_FAILED);
     }
+    if let Err(error) = materialize_runtime_source(crate_dir.path()) {
+        eprintln!("dreamvm build: cannot prepare distributable runtime sources: {error}");
+        return Err(EXIT_BUILD_FAILED);
+    }
 
     let manifest_dir = manifest_path
         .parent()
@@ -493,7 +571,7 @@ fn generate_and_build(
             })?
             .join(manifest_dir)
     };
-    let cargo_toml = generate_cargo_toml(manifest, &manifest_dir);
+    let cargo_toml = generate_cargo_toml(manifest, &manifest_dir, crate_dir.path());
     write_file(&crate_dir.path().join("Cargo.toml"), cargo_toml.as_bytes())?;
 
     // Phase 1: a placeholder main so `cargo generate-lockfile` can resolve.
@@ -759,8 +837,12 @@ mod tests {
         )
         .expect("local path manifest");
 
-        let toml = generate_cargo_toml(&manifest, Path::new("/srv/my_app"));
-        assert!(toml.contains("local-worker = { path = \"/srv/my_app/native/worker\" }"));
+        let toml = generate_cargo_toml(
+            &manifest,
+            Path::new("/srv/my_app"),
+            Path::new("/srv/my_app/build/dreamvm"),
+        );
+        assert!(toml.contains("local-worker = { path = \"../../native/worker\" }"));
         assert_eq!(
             manifest.native.crates[0].source_label(),
             "path:native/worker"
@@ -792,27 +874,140 @@ mod tests {
     #[test]
     fn generated_cargo_toml_pins_cli_and_natives_and_unwind() {
         let m = BuildManifest::parse(SAMPLE).unwrap();
-        let toml = generate_cargo_toml(&m, Path::new("/workspace"));
+        let toml = generate_cargo_toml(
+            &m,
+            Path::new("/workspace"),
+            Path::new("/workspace/build/dreamvm"),
+        );
         // Exact `=` pin on the CLI: the generated bin must match the generator.
-        // The CLI dep carries the exact version AND a path: the workspace is
-        // publish=false, so a bare registry pin is unresolvable and
-        // `cargo generate-lockfile` would fail (the E1 bug this pins).
+        // The CLI dep carries the exact version and the bundled relative path:
+        // the workspace is publish=false, so a bare registry pin cannot resolve.
         assert!(toml.contains(&format!("version = \"={}\"", env!("CARGO_PKG_VERSION"))));
         assert!(
             toml.contains("dreamvm-cli = { version ="),
             "the CLI dep must be a path dep carrying its exact version"
         );
         assert!(
-            toml.contains("path = \""),
-            "a publish=false CLI can only be resolved through a path dep"
+            toml.contains("path = \".dreamvm/source/"),
+            "an unpublished CLI must resolve through the bundled source"
         );
-        // Native entries verbatim.
+        assert!(toml.contains("default-features = false"));
+        assert!(
+            !toml.contains("\"embedded-source\""),
+            "assembled runtime binaries must not recursively carry assembly sources"
+        );
+        // Registry and git native entries verbatim.
         assert!(toml.contains("ex_tokenize_native = { version = \"1.3.0\" }"));
         assert!(toml.contains(
             "acme_hsm = { git = \"https://example.com/acme_hsm.git\", rev = \"abc123\" }"
         ));
         // The panic contract is pinned to unwinding.
         assert!(toml.contains("panic = \"unwind\""));
+    }
+
+    #[test]
+    fn generated_cargo_toml_is_not_tied_to_the_generators_checkout() {
+        let toml = generate_cargo_toml(
+            &BuildManifest::default(),
+            Path::new("/elsewhere/app"),
+            Path::new("/elsewhere/app/build/dreamvm"),
+        );
+        assert!(
+            !toml.contains(env!("CARGO_MANIFEST_DIR")),
+            "an ejected project must not retain the generator's source-checkout path"
+        );
+        assert!(
+            toml.contains(".dreamvm/source/dreamvm/crates/dreamvm-cli"),
+            "the CLI dependency must use the generated project's bundled source"
+        );
+    }
+
+    #[test]
+    fn missing_source_bundle_has_an_actionable_error() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let error = materialize_runtime_source_from(temp.path(), &[]).unwrap_err();
+        assert!(error.contains("without the `embedded-source` feature"));
+        assert!(error.contains("install a distribution build"));
+    }
+
+    /// Exercise the ejected project as an external Cargo consumer. The source
+    /// directory that generated it is removed before Cargo runs, so every path
+    /// needed by `cargo check` must travel inside the copied project.
+    #[test]
+    fn copied_away_generated_project_checks_with_bundled_sources() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let original_app = temp.path().join("original-app");
+        let generated = original_app.join("build/dreamvm");
+        let native = original_app.join("native/local-native");
+        let copied_app = temp.path().join("copied-app");
+        let copied = copied_app.join("build/dreamvm");
+        std::fs::create_dir_all(generated.join("src")).expect("generated src");
+        std::fs::create_dir_all(native.join("src")).expect("native src");
+        std::fs::write(
+            native.join("Cargo.toml"),
+            "[package]\nname = \"local-native\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .expect("native Cargo.toml");
+        std::fs::write(native.join("src/lib.rs"), "pub fn linked() {}\n").expect("native lib.rs");
+        materialize_runtime_source(&generated).expect("extract runtime source bundle");
+        let bundled_dream = generated.join(".dreamvm/source/dreamvm");
+        assert!(bundled_dream.join("LICENSE").is_file());
+        assert!(bundled_dream.join("NOTICE").is_file());
+        assert!(bundled_dream.join("rust-toolchain.toml").is_file());
+        assert!(bundled_dream.join("crates/dreamvm-cli/build.rs").is_file());
+        assert!(
+            !bundled_dream.join("crates/dreamvm-cli/tests").exists(),
+            "developer-only test trees must not inflate the compilation bundle"
+        );
+
+        let manifest = BuildManifest::parse(
+            "[native]\ncrates = [{ name = \"local-native\", path = \"native/local-native\" }]\n",
+        )
+        .expect("local native manifest");
+        std::fs::write(
+            generated.join("Cargo.toml"),
+            generate_cargo_toml(&manifest, &original_app, &generated),
+        )
+        .expect("generated Cargo.toml");
+        std::fs::write(
+            generated.join("src/main.rs"),
+            generate_main_rs(&manifest, "", ""),
+        )
+        .expect("generated main.rs");
+
+        copy_dir(&original_app, &copied_app);
+        std::fs::remove_dir_all(&original_app).expect("remove generator-side application");
+
+        let target = std::env::current_exe()
+            .expect("test executable")
+            .ancestors()
+            .nth(3)
+            .expect("Cargo target root")
+            .to_path_buf();
+        let output = std::process::Command::new("cargo")
+            .args(["check", "--offline"])
+            .current_dir(&copied)
+            .env("CARGO_TARGET_DIR", target)
+            .output()
+            .expect("run cargo check on copied project");
+        assert!(
+            output.status.success(),
+            "copied generated project must check without the original checkout:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn copy_dir(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).expect("copy destination");
+        for entry in std::fs::read_dir(from).expect("read copy source") {
+            let entry = entry.expect("copy source entry");
+            let destination = to.join(entry.file_name());
+            if entry.path().is_dir() {
+                copy_dir(&entry.path(), &destination);
+            } else {
+                std::fs::copy(entry.path(), destination).expect("copy source file");
+            }
+        }
     }
 
     #[test]
@@ -840,7 +1035,11 @@ mod tests {
         let m = BuildManifest::parse(SAMPLE).unwrap();
         let main = generate_main_rs(&m, "aa", "bb");
         syn::parse_file(&main).expect("generated main.rs must be valid Rust");
-        let toml = generate_cargo_toml(&m, Path::new("/workspace"));
+        let toml = generate_cargo_toml(
+            &m,
+            Path::new("/workspace"),
+            Path::new("/workspace/build/dreamvm"),
+        );
         toml::from_str::<toml::Value>(&toml).expect("generated Cargo.toml must be valid TOML");
     }
 
@@ -885,11 +1084,15 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(dir.join("src")).expect("mkdir");
+        materialize_runtime_source(&dir).expect("extract runtime source bundle");
 
         // A manifest with NO native crates: the CLI dep alone is what broke.
         let manifest = BuildManifest::default();
-        std::fs::write(dir.join("Cargo.toml"), generate_cargo_toml(&manifest, &dir))
-            .expect("write toml");
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            generate_cargo_toml(&manifest, &dir, &dir),
+        )
+        .expect("write toml");
         std::fs::write(dir.join("src/main.rs"), generate_main_rs(&manifest, "", ""))
             .expect("write main");
 

@@ -63,6 +63,28 @@ erl --version
 iex --version
 ```
 
+## Build a binary with native crates
+
+A default distribution build carries the unpublished DREAM and erly Cargo
+sources needed by `dreamvm build`. The generated project refers to those
+sources through `.dreamvm/source`, so `--eject` output can be copied or checked
+into another repository and built there without the original DREAM checkout.
+Local native crate paths remain relative to the application layout, so copy the
+application tree when it contains path-based native crates.
+
+```console
+dreamvm build --manifest dream.build.toml --eject build/dreamvm
+cp -a . /another/workspace/my-app
+cargo check --manifest-path /another/workspace/my-app/build/dreamvm/Cargo.toml
+```
+
+Assembly runs Cargo and currently recompiles the CLI, including its embedded
+OTP and Elixir archives. Install stable Rust and the `mise.toml`-pinned OTP and
+Elixir versions on the build host. Missing source packaging or toolchains fail
+with an explicit build error. The assembled application is runtime-only and
+does not carry another copy of the source bundle; use the installed distribution
+binary for subsequent assembly.
+
 These compatibility names do not constitute every file in a conventional OTP
 installation. Keep the pinned toolchain available when a build system needs an
 unlisted OTP utility.

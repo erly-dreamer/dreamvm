@@ -92,6 +92,9 @@ sha2 = { workspace = true }
 # `dreamvm build` generates the thin bin crate into a self-cleaning temp dir
 # (unless --eject names a path).
 tempfile = { workspace = true }
+# `dreamvm build` extracts the bundled unpublished DREAM + erly workspaces
+# into the generated Cargo project so ejected projects remain copyable.
+zip = { workspace = true }
 # `dreamvm lint` / the `dreamvm build` warn hook (E6, docs/rust-interop/13-lints.md):
 # the Tier-A footgun scanner parses each native `.rs` with `syn` and walks it with
 # the `visit` recursor. `span-locations` on `proc-macro2` turns node spans into the
@@ -160,7 +163,7 @@ tikv-jemallocator = { version = "0.6", optional = true }
 # OPT-IN for compile-heavy workflows; enabling both is a compile_error.
 # Opt OUT of jemalloc with `--no-default-features --features
 # unsafe-arena,embedded-otp,embedded-elixir,unsafe-jit` (system allocator).
-default = ["unsafe-arena", "embedded-otp", "embedded-elixir", "unsafe-jit", "alloc-jemalloc"]
+default = ["unsafe-arena", "embedded-otp", "embedded-elixir", "embedded-source", "unsafe-jit", "alloc-jemalloc"]
 # Forwards to `dreamvm/unsafe-arena`.
 unsafe-arena = ["dreamvm/unsafe-arena"]
 # S7 JIT live-wiring (ADR 0009; default OFF). Pulls in the Cranelift JIT
@@ -192,6 +195,10 @@ embedded-otp = []
 # Build with `--no-default-features` (or without this feature) to drop the
 # build-time Elixir dependency; such a build runs Elixir only with a disk install.
 embedded-elixir = []
+# Bundle the unpublished DREAM + erly Cargo sources required by `dreamvm build`.
+# Distribution builds keep this enabled. A custom minimal CLI may disable it,
+# in which case the build subcommand fails with an actionable error.
+embedded-source = []
 # Enable the OTP-interpreter boot path (loads application_controller.beam
 # instead of the Rust-AC stub). Off by default during the Chain A transition;
 # flip once the OTP AC gen_server boot is wired end-to-end.

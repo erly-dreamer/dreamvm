@@ -37,13 +37,19 @@ Cargo project's temporary directory.
 `dreamvm build` (1) generates a thin bin crate -- one `use <crate> as _;`
 per entry (link-time inventory registration does the rest) around
 `dreamvm_cli::run()` -- plus a Cargo.toml pinning `dreamvm-cli = "=X.Y.Z"`
-and the entries verbatim; (2) runs `cargo build --release`, emitting the
+and preserving registry/git entries while rebasing local paths relative to the
+generated crate; (2) extracts the unpublished DREAM and erly Cargo
+sources carried by the installed CLI into `.dreamvm/source` and uses a relative
+path dependency; (3) runs `cargo build --release`, emitting the
 binary as `dreamvm` beside the manifest and committing the resolved lockfile as
-`dream.build.lock`; (3) stamps
+`dream.build.lock`; (4) stamps
 `dreamvm:build_info/0` with manifest + lockfile hashes so a running node
 answers "what natives do you carry" truthfully. It is a THIN generator:
 it shells out to cargo, never links it, and the produced binary is
-runtime-only. It lives in the `dream` CLI (one artifact, cargo-style),
+runtime-only. Generated binaries omit the source bundle, so their build
+subcommand reports that a distribution build is required instead of recursively
+adding assembly sources to every application binary. The generator lives in
+the `dream` CLI (one artifact, cargo-style),
 feature-gated if binary size ever argues.
 
 Use `--output PATH` to choose another artifact path. `--eject DIR` also keeps
@@ -105,6 +111,14 @@ loud-typo discipline. Two homes:
 - **CI honesty:** `dreamvm build` means the app's CI image gains rustup.
   Teams that refuse stay on prebuilt flavors + pure-BEAM dependencies --
   a legitimate, documented tier, not a failure mode.
+
+Until DREAM's crates are published, assembly recompiles the CLI from its
+bundled sources. The build host therefore also needs the pinned OTP and Elixir
+toolchains used to create the embedded runtime archives. Missing toolchains fail
+in the CLI build script with the required version and setup command. Publishing
+the crates and prepacked runtime assets will replace this relative source
+dependency with the exact registry version without changing the generated
+application shape.
 
 ## NIF-package interception (the same-package trick)
 

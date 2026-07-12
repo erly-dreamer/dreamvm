@@ -42,6 +42,12 @@ Rust services can also be linked into a DREAM command-line binary and started
 from an Erlang or Elixir supervision tree. BEAM callers use ordinary
 `gen_server:call` messages; there is no second bridge protocol.
 
+The installed distribution CLI can assemble that binary with `dreamvm build`.
+Its ejected Cargo project carries relative, bundled sources while DREAM's crates
+remain unpublished, so the project can be copied away from the original source
+checkout and built normally. See the [assembly guide](docs/rust-interop/07-assembly.md)
+and [installation requirements](docs/install.md).
+
 ## Run BEAM code
 
 A default source build embeds the pinned OTP and Elixir module trees. Build it

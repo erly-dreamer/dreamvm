@@ -704,12 +704,18 @@ surface is still future work.
   Reads a `dream.build.toml` manifest (a strict `[native] crates` list),
   refuses `panic = "abort"`, emits a thin bin crate (one `use <crate> as _;`
   link line per entry around `dreamvm_cli::run()`, plus a `Cargo.toml`
-  pinning `dreamvm-cli` exact + the entries verbatim), resolves + commits
+  pinning `dreamvm-cli` exact, preserving registry/git entries, and rebasing
+  local native paths relative to the generated crate), resolves + commits
   the lockfile, hashes the manifest + lockfile, and stamps
   `dreamvm:build_info/0` via a generated `register_build_info` call. Shells
-  out to `cargo build --release`; never links cargo. `--eject` leaves the
-  generated crate on disk. Exit 2 for a manifest/usage error, 5 for a build
-  failure. Lives in `build_cmd`. After a successful build it runs the E6
+  out to `cargo build --release`; never links cargo. Because the workspace is
+  not published yet, distribution builds embed the DREAM + erly compilation
+  sources and extract them under the generated crate's `.dreamvm/source`.
+  The relative `dreamvm-cli` dependency makes `--eject` output portable across
+  directories and machines. Generated application binaries exclude that source
+  bundle and are runtime-only. Exit 2 for a manifest/usage error, 5 for a build
+  or missing-packaging-prerequisite failure. Lives in `build_cmd`. After a
+  successful build it runs the E6
   lint warn hook (below) over the named native crates' sources, located via
   `cargo metadata` -- warn-only, best-effort, never fails a build that
   compiled.

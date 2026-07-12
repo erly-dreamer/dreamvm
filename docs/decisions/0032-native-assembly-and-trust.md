@@ -97,7 +97,9 @@ The `mix dream.build` sugar (E4) and signature/attestation are out of E1.
   supply-chain story: because there is no dynamic loading, the manifest +
   lockfile + `build_info` hashes are a COMPLETE and honest description of
   the native surface a node carries.
-- A real end-to-end `dreamvm build` (an actual cargo build of the
-  generated crate against a published `dreamvm-cli` + native crates) is
-  gated on the pre-1.0 publish; E1 lands the generator + golden-output
-  tests, with the live build as a named residual.
+- Before the crates are published, distribution CLIs carry a compilation-only
+  DREAM + erly source bundle. Generated projects use it through a relative
+  `.dreamvm/source` path, so ejected output remains ordinary, copyable Cargo.
+  Application binaries omit the bundle and remain runtime-only. Publication
+  replaces the path dependency with the same exact registry version rather
+  than changing the assembly model.
