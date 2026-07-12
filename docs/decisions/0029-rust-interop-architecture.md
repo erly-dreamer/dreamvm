@@ -1,9 +1,6 @@
 # 0029: The v0.8 Rust<->BEAM interop architecture
 
-Status: Accepted (design ratified 2026-07-11; increments execute per
-`docs/rust-interop/10-increments.md`; the four companion ADRs -- native
-selective receive, exit-interrupt narrowing, native assembly + trust,
-the fiber tier -- cut WITH their increments).
+Status: Accepted
 Date: 2026-07-11
 
 Relates to: ADR 0025 (Rust-native NIF boundary -- the parent decision),

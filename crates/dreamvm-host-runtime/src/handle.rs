@@ -457,9 +457,8 @@ impl PgHostHandle {
 /// The scheduler drains this each slot via [`PgHostEvents::drain`] (the
 /// analogue of `dreamvm_resources::socket_delivery::drain`), converts each
 /// [`HostEvent`] to a DREAM term, and enqueues it into the subscriber's
-/// mailbox. That conversion + enqueue is part of the deferred D3-era pg unit
-/// (`10-increments.md` C7 STATUS), landing with the native pg host's
-/// headless-boot install and the `pg_monitor` verb.
+/// mailbox. That conversion and enqueue belong with the native pg host's
+/// headless-boot installation and the `pg_monitor` verb.
 pub struct PgHostEvents {
     rx: StdReceiver<HostEvent>,
 }
@@ -519,7 +518,7 @@ impl PgOutboundEvents {
 ///
 /// DREAM-side supervision (a supervisor monitoring THIS process, restarting it
 /// on crash) is standard `dreamvm-process` machinery once the pg host gets its
-/// production install. C7 (`10-increments.md`) did NOT wire that: the pg host
+/// production install. The pg host
 /// has zero production installs in either world (the booted daemon serves pg
 /// via loaded `pg.beam` bytecode), so the mint-first spawn + `HostExitRoute` +
 /// the `PgHostEvents` drain-and-enqueue defer as one unit to the D3 fiber-await

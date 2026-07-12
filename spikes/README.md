@@ -2,10 +2,9 @@
 
 Standalone, throwaway-grade projects that put design claims before an
 empirical tribunal (rustc, the perf rig) during the 2026-07-11 v0.8
-design program. They are NOT shipped code and NOT workspace members
-(each opts out of the parent workspace); they are kept because the
-increments in `docs/rust-interop/10-increments.md` seed from them and
-their tests guard decided invariants.
+design program. They are not shipped code or workspace members (each opts out
+of the parent workspace). Keep one only while it provides evidence or a useful
+regression seed that the maintained tests do not cover.
 
 **Build note:** these have their own Cargo projects. Build them with an
 out-of-repo target dir (`CARGO_TARGET_DIR=$HOME/dream-<spike>-disk

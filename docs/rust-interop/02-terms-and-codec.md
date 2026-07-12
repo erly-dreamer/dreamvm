@@ -133,11 +133,10 @@ legible in the signature" applies to both directions.
 - Pids, refs, ports decode to opaque identity types; resources compare
   by identity and never serialize (unchanged from the substrate).
 
-## Scalar and container coverage (v0.8 scope)
+## Scalar and container coverage
 
-The re-derivation audit found the shipped typed layer covers scalars
-and `Vec<u8>` only. v0.8 completes the set; the gaps below are sized
-in `10-increments.md`:
+The public codec covers the ordinary scalar and container shapes used at the
+boundary:
 
 - **Containers (the demo-blocking build):** `Vec<T>` <-> proper list,
   tuples `(A, B, ...)`, `Option<T>` (none-atom convention documented),

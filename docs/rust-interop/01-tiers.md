@@ -102,8 +102,7 @@ against the real scheduler (`spikes/fiber-integration`): a fiber parked
 in the shipped trap slot frees its scheduler thread while siblings
 run, resumes through the normal trap path, runs its stack destructors
 under the real kill path, isolates its panics, and homes resume-built
-terms correctly under the copying-collector flip -- zero new VM seams;
-D3's four named work items are in `10-increments.md`. One timing note
+terms correctly under the copying-collector flip -- zero new VM seams. One timing note
 from the proof: the fiber body first executes at its first poll (one+
 slots after spawn installs the trap), so pre-first-suspend compute is
 charged in-slot then, not at spawn.
@@ -147,10 +146,9 @@ suspend is detached (`OwnedTerm`). This is stated as a soundness
 checklist item, not a convention (a mainstream WASM runtime shipped
 exactly this bug: suspended fiber stacks invisible to the collector).
 
-Stability: the fiber tier ships in v0.8 at **experimental** stability
-tier, sequenced after the async/thread tiers (see `10-increments.md`);
-async + thread provide full capability parity, so the fiber tier's
-schedule risk is quarantined from the milestone's.
+The fiber tier remains experimental while its effect surface and event-driven
+wake behavior are incomplete. Async and thread homes are the alternatives when
+those limitations matter.
 
 ### Home 3 -- async task
 

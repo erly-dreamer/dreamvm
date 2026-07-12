@@ -1007,7 +1007,7 @@ fn is_nil_atom(t: &Term) -> bool {
 /// This is distinct from a derived struct FIELD `Option<T>`, which is the
 /// absent-KEY field-addition mechanism the derive handles (an absent map key
 /// -> `None`, `None` -> key OMITTED); that path is intentionally NOT routed
-/// through this container impl (`10-increments.md` B2 guard). A `Some` holding
+/// through this container impl. A `Some` holding
 /// a value that is itself the atom `nil` is the one ambiguous case -- avoid
 /// `Option<Atom>` over an atom that may be `nil`.
 impl<T: Decode> Decode for Option<T> {

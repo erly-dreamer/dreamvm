@@ -1,11 +1,6 @@
 # dreamvm-native
 
-Status: building (v0.8 C3b -- the SDK assembly crate: ONE dependency
-giving a native author the whole Erlang/OTP interop surface through a
-curated prelude, with a rustdoc onboarding front page and a stability
-tier per re-export module).
-Milestone: v0.8 C3b (`docs/rust-interop/10-increments.md`,
-`docs/rust-interop/11-coming-from-rust.md`).
+Status: active SDK facade
 Layer: 10 (a new TOP assembly layer; see
 `crates/xtask/src/main.rs::layer_map`).
 

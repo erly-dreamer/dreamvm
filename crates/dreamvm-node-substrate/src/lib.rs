@@ -654,7 +654,7 @@ impl NodeSubstrate for DreamSubstrateTx {
         // `owner` is unused: DREAM's wheel arms in the draining scheduler, and
         // every current consumer (the erly gen_server `{noreply, State,
         // Timeout}` receive-timeout) arms to SELF, so `owner == dest` and no
-        // owner routing is needed (v0.8 A6 wiring note, 10-increments.md C1). If
+        // owner routing is needed. If
         // a future consumer needs `owner != dest`, the op grows an explicit
         // owner then, not before.
         let _ = owner;

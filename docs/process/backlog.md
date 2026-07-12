@@ -55,8 +55,7 @@ Per `docs/stewardship/scope-and-completeness.md` + `docs/design/02-roadmap.md`
   v0.8-PARALLEL program below per the ADR 0023 amendment.
 
 - **v0.8 / Rust<->BEAM interop + test-suite work.** Three homes:
-  (a) the interop buildout -- design authoritative at
-  `docs/rust-interop/`, executed per its `10-increments.md`;
+  (a) the interop buildout -- design references at `docs/rust-interop/`;
   (b) the v0.8-PARALLEL perf-parity completion (delegable; designs on
   the shelf); and (c) ALL test-suite work -- test-suite improvements,
   test performance / parallelism, fuzzing, flake-gating, the loom
@@ -169,73 +168,15 @@ OTP 29 build SUCCEEDS** (`cargo xtask bif-gap-sweep` holds at zero;
 re-run on any OTP bump -- see Reference). v0.8's own bar is the
 one-sentence acceptance test in `docs/rust-interop/09-acceptance.md`.
 
-## 1. The interop buildout (the milestone spine)
+## 1. The interop buildout
 
-**The design is COMPLETE, ratified (ADR 0029), and authoritative at
-`docs/rust-interop/` (17 docs, 2026-07-11):** vision + design law
-(`00`), the four process homes + the two-home rule (`01`), the codec +
-borrow law (`02`/`03`), messaging + `recv_refs` selective receive +
-kernel events (`04`), lifecycle + mobility + the P2 close (`05`), the
-import ladder (`06`), assembly + `dreamvm build` (`07`), observability
-(`08`), the Tokenboard acceptance test (`09`), the comparative
-onboarding docs (`11`/`12`), the lint ladder (`13`), embedded mode
-(`14`), open questions with triggers (`open-questions.md`). Execution
-order, sizes, and dependencies live in **`10-increments.md`** -- the
-linear list, in order:
+ADR 0029 owns the durable architecture. The task guides and current design
+references live in `docs/rust-interop/`; executable behavior lives in the SDK,
+examples, and tests. Unfinished correctness and ergonomics work belongs in this
+backlog or `docs/rust-interop/known-issues.md`, not in a second chronological
+implementation plan.
 
-1. **Phase A -- substrate closes:** A0 `dream:*` -> `dreamvm:*`
-   namespace rename; A1 P2 exit-to-peers (CP, small,
-   design verified to file:line); A2 dirty-cancel narrowing
-   (poll-once-before-drop + the OTP I/O-BIF-interrupt source check);
-   A3 R1 alias widening; A4 R2 bounded ingress; A5 AwaitMailbox
-   implementation (CP -- the one new VM seam); A6 timer access (CP);
-   A7 R3 drive instrumentation.
-2. **Phase B -- codec + Env:** B1 `TermRef` + `Decode`/`DecodeRef` +
-   the borrow law (CP); B2 codec coverage -- containers (demo-blocking)
-   + bignum targets + `IoData` + encode-cost legibility (CP); B3
-   typestate `Env` + `NativeOutcome` reclassified internal; B4 the
-   perf regression net (PG-* gates); B5 the `dreamvm-test` facade
-   (early, dogfooded; Peer multi-node API with its first cross-node
-   consumer); B6 term services (`OwnedTerm: Ord` universal order,
-   phash2, encode options, iovec output).
-3. **Phase C -- messaging + service + imports:** C1 erly-core wiring
-   (CP; + `handle_continue` extension + the auto_shutdown /
-   dynamic-children verify-debts); C2 `Delivery`/`From`/`Request`/
-   `recv_refs` (CP); C3 `eval` + `Node` handle + the eval bench (CP);
-   C4 typed imports + boot/reload validation (CP); C5 R6 +
-   `#[import(inline)]`; C6 coverage wraps (persistent_term, ETS, fun
-   apply, register/whereis, process flags, group-leader-routed Logger
-   bridge, distribution wraps incl. remote native spawn, seq_trace
-   carry, `#[app_env]`, IntoDest global/via); C7 kernel events as
-   Delivery (signals / node topology / pg membership in the receive
-   loop).
-4. **Phase D -- tiers** (every spec carries the init handshake): D1
-   async (CP); D2 thread (bounded pool + ceiling); D3 fiber
-   (EXPERIMENTAL stability, sequenced last, non-gating for
-   acceptance).
-5. **Phase E -- assembly + observability + acceptance:** E1
-   `dream.build.toml` + `dreamvm build` (CP); E2 Tier-0 registry
-   formalization; E3 observability surfaces (+ E3b the dreamvm:*
-   surface inventory + stability-tier enforcement); E4
-   `mix dream.build` sugar; E5 Tokenboard + the port guide + the
-   acceptance run (CP); E6 the lint pack (DVM-L0xx, `13-lints.md`);
-   E7 embedded mode (`Dream::start`, `14-embedding.md`).
-6. **Phase F -- stretch (v0.8/v0.9 boundary):** F1 hibernation +
-   handoff (opt-in mobility with epoch-fenced durable writes --
-   `docs/rust-interop/05-lifecycle.md`; non-gating); F2 native memory
-   budgets (the `max_heap_size` analog over the counting-allocator
-   instrumentation).
-
-Five ADRs cut WITH their increments (architecture, selective receive,
-exit-interrupt narrowing, assembly+trust, fiber tier) -- listed in
-`10-increments.md`.
-
-**After the increment spine (owner directive, 2026-07-12):** the arc
-continues through (a) Phase F, (b) working DOWN
-`docs/rust-interop/known-issues.md` (the live register every lane
-exit-sweep feeds), and (c) the interop quality-of-life pass. QoL
-CANDIDATES (unstarted; add here as they occur -- the owner asked that
-these be documented as thought of):
+Current quality-of-life candidates:
 
 - A runnable `examples/` tree: the 11/12 coming-from guides' code as
   COMPILED examples (guides that drift from the compiler are worse
@@ -458,8 +399,7 @@ steward directive; executions land v0.8-parallel / v0.9). The shelf:
   decode/encode benches WITH allocation-count asserts (borrows == 0
   allocs) as the standing regression net; (c) B8 boot-scan (trivial).
   Size S-M; a single lane. CROSS-REF: the interop buildout's B4
-  increment + acceptance perf gate (`docs/rust-interop/10-increments.md`,
-  `09-acceptance.md`) adopt B1-B4 as standing gates -- build once,
+  acceptance perf gate (`docs/rust-interop/09-acceptance.md`) adopts B1-B4 as standing gates -- build once,
   serve both.
 
 - **Type-chunk plumbing residual** (design:

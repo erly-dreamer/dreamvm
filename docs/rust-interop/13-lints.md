@@ -157,11 +157,10 @@ conversations and is NOT in this catalog is a process failure.
   type-preventable (e.g. a future typestate makes L040 impossible),
   the lint retires.
 
-## Increment
+## Current implementation
 
-Lands as **E6** (`10-increments.md`): the Tier-A scanner + the initial
-catalog + `--explain` pages, wired into `dreamvm build` (warn) and CI
-(`--deny-lints`), sized S-M; the Tier-B Dylint pack follows as demand
-and false-positive pressure dictate. The catalog IDs are stable from
-day one -- they will appear in user conversations and must not
-renumber.
+`dreamvm lint` provides the source scanner, catalog, and `--explain` pages.
+`dreamvm build` runs the warning-level checks, and CI can promote findings with
+`--deny-lints`. Catalog IDs are stable because they appear in diagnostics and
+user configuration. A deeper compiler-integrated lint pack should be added
+only when real false-positive or call-graph evidence justifies it.
