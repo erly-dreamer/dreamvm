@@ -23,7 +23,7 @@ use std::marker::PhantomData;
 
 use dreamvm_etf::{dream_to_etf_for_format, dream_to_etf_unindexed, etf_to_dream_unindexed};
 use dreamvm_messaging::Request;
-use dreamvm_nif::{ConvError, Decode, Encode, TermRef, encode_to_term};
+use dreamvm_nif::{ConvError, Decode, Encode, Inspect, TermRef, encode_to_term};
 use dreamvm_term::Term as DreamTerm;
 use erly_etf::Term as EtfTerm;
 use erly_genserver_core::{CallReply, GenServer, GenServerError, SysReply, SystemMessage};
@@ -159,23 +159,16 @@ pub trait TypedGenServer: Send + Sized + 'static {
     /// leaves its caller waiting until its own timeout.
     fn handle_foreign(&mut self, term: TermRef<'_>) -> TypedAction;
 
-    /// Render this service's state as a map-shaped term for
-    /// `dreamvm_native:get_state/1` (and the crash dump) -- the E3 `:sys.get_state`
-    /// analog, rendered WHERE the state lives (in this drive task, synchronously).
+    /// Return the state value to render for `sys:get_state` and diagnostics.
     ///
-    /// Default: the `'$opaque'` sentinel (the state is not introspectable). A
-    /// service that derives [`Inspect`](dreamvm_nif::Inspect) for its state opts in
-    /// with a one-line override:
+    /// The default is opaque. A service whose state derives [`Inspect`] opts in
+    /// without naming DREAM's internal term type:
     ///
     /// ```ignore
-    /// fn inspect_state(&self) -> Term { self.state.inspect() }
+    /// fn inspect_state(&self) -> Option<&dyn Inspect> { Some(&self.state) }
     /// ```
-    ///
-    /// The override is manual because stable Rust cannot auto-detect an `Inspect`
-    /// impl at the generic render site (no `min_specialization`); the redaction /
-    /// map shape all come from the derive, only the opt-in wiring is by hand.
-    fn inspect_state(&self) -> DreamTerm {
-        DreamTerm::atom(Atom::known("$opaque"))
+    fn inspect_state(&self) -> Option<&dyn Inspect> {
+        None
     }
 
     /// Whether the service traps EXIT signals (default `true`, OTP's
@@ -250,7 +243,10 @@ impl<T: TypedGenServer> GenServer for TypedAdapter<T> {
         match message {
             // Render on the drive task, where the service state lives.
             SystemMessage::GetState => {
-                let rendered = state.inspect_state();
+                let rendered = state
+                    .inspect_state()
+                    .map(Inspect::inspect)
+                    .unwrap_or_else(|| DreamTerm::atom(Atom::known("$opaque")));
                 let ok_tuple = DreamTerm::tuple(vec![DreamTerm::atom(Atom::known("ok")), rendered]);
                 let reply_term = dream_to_etf_unindexed(&ok_tuple)
                     .unwrap_or_else(|_| dream_to_etf_for_format(&ok_tuple));

@@ -485,8 +485,10 @@ defects and warts.
 
 - **`inspect_state` is a one-line manual opt-in, not auto-wired from
   `#[derive(Inspect)]`.** `TypedGenServer::inspect_state` defaults to the
-  `'$opaque'` sentinel; a service whose `State` derives `Inspect` opts in
-  with `fn inspect_state(s) -> Term { s.inspect() }`. It cannot be
+  `'$opaque'` sentinel; a service with inspectable state opts in with
+  `fn inspect_state(&self) -> Option<&dyn Inspect> { Some(&self.state) }`.
+  The SDK facade can express this without exposing DREAM's internal term type.
+  It cannot be
   auto-wired because stable Rust cannot detect a trait impl at the generic
   render site (`TypedAdapter<T>` is monomorphized, but method resolution
   runs at type-check time with `T::State` abstract -- autoref

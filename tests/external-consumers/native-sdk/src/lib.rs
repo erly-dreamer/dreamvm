@@ -94,6 +94,7 @@ pub fn assert_public_error_contracts() {
     assert_error::<SpawnProcessError>();
 }
 
+#[derive(Inspect)]
 pub struct Counter {
     calls: u64,
 }
@@ -118,6 +119,10 @@ impl TypedGenServer for Counter {
 
     fn handle_foreign(&mut self, _term: TermRef<'_>) -> TypedAction {
         TypedAction::Continue
+    }
+
+    fn inspect_state(&self) -> Option<&dyn Inspect> {
+        Some(self)
     }
 }
 

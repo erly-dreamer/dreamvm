@@ -134,8 +134,8 @@ impl TypedGenServer for Session {
     }
 
     // The one-line opt-in: render the derived-Inspect state for get_state.
-    fn inspect_state(&self) -> DreamTerm {
-        self.state.inspect()
+    fn inspect_state(&self) -> Option<&dyn Inspect> {
+        Some(&self.state)
     }
 }
 
