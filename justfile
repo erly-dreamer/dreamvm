@@ -174,6 +174,10 @@ acceptance:
     # `mix compile` above -- they drive real LiveView handlers.
     RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_seams -- --test-threads=1
     RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_native_gen_server -- --test-threads=1
+    # Element 5: timers both ways -- an Env-armed `send_after` from a Rust BIF and
+    # the erly-core `{noreply, State, Timeout}` receive-timeout, on one wheel. Both
+    # counters move only when a timer FIRES.
+    RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_timers -- --test-threads=1
     # Element 7: the observability panel -- dreamvm:native_info / resource_info /
     # build_info rendered live, asserted against what the VM actually reports, with
     # the deliberate `unknown` sentinels asserted AS sentinels (08-observability.md).

@@ -307,6 +307,37 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
     {:reply, %{"pid" => pool_pid()}, socket}
   end
 
+  # ==================================================================
+  # ELEMENT 5: timers both ways -- one wheel underneath.
+  # ==================================================================
+
+  # Arm a reap timer FROM RUST. `ExTokenize.arm_reap/2` is a native body holding
+  # an `Env`; it calls the VM's own `send_after` verb, so `:reap` reaches the
+  # (also Rust) pool manager's mailbox off the ordinary BEAM timer wheel. Nothing
+  # on this page owns a timer, and no Rust thread is sleeping anywhere.
+  #
+  # The manager reclaims the leaked slot when it fires, and arms its OWN
+  # receive-timeout on the way out -- `{noreply, State, Timeout}` in the
+  # erly-core, the other direction of the same element. Both are observable
+  # through `:timers` below, and each counter only moves when a timer FIRES.
+  @impl true
+  def handle_event("arm_reap", %{"ms" => ms}, socket) do
+    delay = String.to_integer(ms)
+    ref = ExTokenize.arm_reap(:pool_manager, delay)
+
+    {:reply, %{"armed" => is_reference(ref), "ms" => delay}, socket}
+  end
+
+  # Read the timer counters. `reaped` moved only if the Rust-armed `send_after`
+  # actually delivered; `idle_timeouts` moved only if the erly-core
+  # receive-timeout actually fired.
+  @impl true
+  def handle_event("pool_timers", _params, socket) do
+    {:timers, reaped, idle_timeouts} = GenServer.call(:pool_manager, :timers)
+
+    {:reply, %{"reaped" => reaped, "idle_timeouts" => idle_timeouts}, socket}
+  end
+
   # The VM introspecting its own native tier. `in_flight` is a REAL count of
   # processes parked on an in-flight blocking trap, not a gauge we maintain.
   @impl true

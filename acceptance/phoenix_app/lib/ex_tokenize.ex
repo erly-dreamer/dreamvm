@@ -88,4 +88,19 @@ defmodule ExTokenize do
   simply finishing.
   """
   def cancelled_jobs, do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc """
+  Arm a reap timer against `dest`, firing `:reap` after `delay_ms`.
+
+  A NIF that arms a BEAM timer. On stock BEAM this is `enif_send` from a timer
+  the NIF owns; on DREAM the native body holds an `Env` and calls the VM's own
+  `send_after` verb, so the message rides the same timer wheel every
+  `erlang:send_after/3` rides. Returns the timer reference, so the caller can
+  `:erlang.cancel_timer/1` it like any other.
+
+  The pool manager treats `:reap` as "the slot you handed out was never given
+  back -- take it back", which is why this is a real API and not a demo hook:
+  without it, a crashed tokenizer leaks its admission slot forever.
+  """
+  def arm_reap(_dest, _delay_ms), do: :erlang.nif_error(:nif_not_loaded)
 end
