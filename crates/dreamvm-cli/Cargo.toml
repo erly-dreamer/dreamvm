@@ -92,6 +92,14 @@ sha2 = { workspace = true }
 # `dreamvm build` generates the thin bin crate into a self-cleaning temp dir
 # (unless --eject names a path).
 tempfile = { workspace = true }
+# `dreamvm lint` / the `dreamvm build` warn hook (E6, docs/rust-interop/13-lints.md):
+# the Tier-A footgun scanner parses each native `.rs` with `syn` and walks it with
+# the `visit` recursor. `span-locations` on `proc-macro2` turns node spans into the
+# file:line:col a finding reports. `serde_json` reads `cargo metadata` to locate a
+# manifest-named native crate's source tree for the post-build scan.
+syn = { workspace = true, features = ["visit"] }
+proc-macro2 = { workspace = true, features = ["span-locations"] }
+serde_json = { workspace = true }
 # Structured diagnostics for the daemon: tracing::warn!/info! on accepted-but-
 # not-yet-wired VM flags (`+P`, `+Q`, etc.) so the operator sees the flag was
 # received without bringing the node down (warn-and-continue policy).
@@ -221,9 +229,6 @@ dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-error = { path = "../dreamvm-error" }
 assert_cmd = { workspace = true }
 predicates = { workspace = true }
-# `dreamvm build` golden test: parse the generated main.rs to prove it is valid
-# Rust before the (unsandboxable) real cargo build would.
-syn = { workspace = true }
 # CB-5 embedded-EPMD discoverability test: query the daemon's self-hosted EPMD
 # over the real wire (PORT_PLEASE2 / NAMES) with the same client OTP nodes use.
 erly-epmd-tokio = { workspace = true }

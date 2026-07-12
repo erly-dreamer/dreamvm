@@ -398,12 +398,63 @@ fn generate_and_build(
 
     run_cargo(crate_dir.path(), &["build", "--release"])?;
 
+    // Tier-A lint warn hook (E6, docs/rust-interop/13-lints.md): scan each
+    // named native crate's source for the footgun catalog. Warn-only and
+    // best-effort -- a metadata/scan failure never fails a build that compiled.
+    let native_srcs = locate_native_sources(crate_dir.path(), manifest);
+    crate::lint_cmd::build_warn_scan(&native_srcs);
+
     eprintln!(
         "dreamvm build: ok -- {} native crate(s), lockfile committed to {}",
         manifest.native.crates.len(),
         committed_lock.display()
     );
     Ok(())
+}
+
+/// Locate the on-disk source directory of each manifest-named native crate via
+/// `cargo metadata` on the generated crate, so the lint warn hook can scan it.
+/// Best-effort: any failure (no cargo, bad JSON, a crate not in the graph)
+/// yields an empty list and the build proceeds unscanned rather than failing.
+fn locate_native_sources(crate_dir: &Path, manifest: &BuildManifest) -> Vec<(String, PathBuf)> {
+    let names: std::collections::HashSet<&str> = manifest
+        .native
+        .crates
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let output = std::process::Command::new("cargo")
+        .args(["metadata", "--format-version", "1"])
+        .current_dir(crate_dir)
+        .output();
+    let stdout = match output {
+        Ok(o) if o.status.success() => o.stdout,
+        _ => return Vec::new(),
+    };
+    let meta: serde_json::Value = match serde_json::from_slice(&stdout) {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+    let mut result = Vec::new();
+    if let Some(packages) = meta.get("packages").and_then(|p| p.as_array()) {
+        for pkg in packages {
+            let name = pkg.get("name").and_then(|n| n.as_str()).unwrap_or("");
+            if !names.contains(name) {
+                continue;
+            }
+            if let Some(dir) = pkg
+                .get("manifest_path")
+                .and_then(|m| m.as_str())
+                .and_then(|mp| Path::new(mp).parent())
+            {
+                result.push((name.to_string(), dir.to_path_buf()));
+            }
+        }
+    }
+    result
 }
 
 /// A generated-crate directory: either a caller-owned `--eject` path or a

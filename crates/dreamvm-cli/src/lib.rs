@@ -1076,6 +1076,10 @@ pub(crate) mod release_layout;
 // The `build` native-assembly generator (E1): parses dream.build.toml and
 // emits + compiles a thin bin crate linking the declared native crates.
 mod build_cmd;
+// The `lint` Tier-A footgun scanner (E6, docs/rust-interop/13-lints.md): the
+// syn-based DVM-L0xx catalog scanner behind `dreamvm lint` and the `dreamvm
+// build` warn hook. `pub(crate)` so `build_cmd` can call the warn hook.
+pub(crate) mod lint_cmd;
 // The `cluster` operator-probe subcommand (v0.5 Z1).
 mod cluster_cmd;
 // The `daemon` node-runner subcommand (v0.5 Z1): the long-lived process G1
@@ -1351,6 +1355,14 @@ enum Command {
     /// the resolved lockfile, and stamps `dreamvm:build_info/0` with the
     /// manifest + lockfile hashes. See `docs/rust-interop/07-assembly.md`.
     Build(build_cmd::BuildArgs),
+    /// Scan native crates for the DVM-L0xx footgun catalog (E6).
+    ///
+    /// The Tier-A syn scanner over the `.rs` sources at the given paths
+    /// (default: the current directory). Warn-by-default; `--deny-lints` exits
+    /// nonzero for CI; `--advisory` opts in the allow-by-default lints;
+    /// `--explain <ID>` / `--list` are catalog queries. Every lint cites its
+    /// design section. See `docs/rust-interop/13-lints.md`.
+    Lint(lint_cmd::LintArgs),
 }
 
 #[derive(Subcommand)]
@@ -1641,6 +1653,7 @@ pub fn run() -> ExitCode {
         Command::Mix { args } => daemon_cmd::run_as_erl_tool("mix", mix_erl_flags(args)),
         Command::Link(args) => link_cmd::run(&args),
         Command::Build(args) => build_cmd::run(args),
+        Command::Lint(args) => lint_cmd::run(args),
     }
 }
 

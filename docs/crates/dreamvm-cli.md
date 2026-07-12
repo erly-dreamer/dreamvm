@@ -706,7 +706,29 @@ surface is still future work.
   `dreamvm:build_info/0` via a generated `register_build_info` call. Shells
   out to `cargo build --release`; never links cargo. `--eject` leaves the
   generated crate on disk. Exit 2 for a manifest/usage error, 5 for a build
-  failure. Lives in `build_cmd`.
+  failure. Lives in `build_cmd`. After a successful build it runs the E6
+  lint warn hook (below) over the named native crates' sources, located via
+  `cargo metadata` -- warn-only, best-effort, never fails a build that
+  compiled.
+
+- **`dreamvm lint [PATH..] [--explain ID] [--list] [--deny-lints]
+  [--advisory]` (v0.8 E6).** The Tier-A footgun scanner
+  (`docs/rust-interop/13-lints.md`). A syn-based scan over the `.rs` sources
+  at the given paths (default `.`; a directory is walked for `*.rs`, skipping
+  `target/`/`.git/`/hidden) for the stable `DVM-L0xx` catalog: scope-anchored
+  syntactic rules (a blocking call in a fiber closure, a `panic!`/`unwrap` in a
+  `Drop` impl, `process::exit` in a native crate, a `*_blocking` twin in an
+  `async`/`#[bif]` body, an ambient-clock read in process code, and more).
+  Warn-by-default; `--deny-lints` turns findings into errors and exits 1 for
+  CI; `--advisory` opts in the allow-by-default lints; `--explain <ID>`
+  (accepts `DVM-L001`, `l1`, or a slug) and `--list` are catalog queries that
+  never scan. Item-level `#[allow(dreamvm::lNNN)]` (or `dreamvm::all`)
+  suppresses. Lints whose sound detection needs type information
+  (`DVM-L003/031/040/042/043`, and the reserved B2 footgun `DVM-L050`
+  `Vec<u8>`-encoded-as-list) are cataloged with stable IDs + explain pages but
+  are Tier-B: NOT emitted by the syntactic scanner, so no weak approximation
+  ships. Lives in `lint_cmd` (`catalog.rs` = the IDs + explain pages, `scan.rs`
+  = the syn rules).
 
 - **`dreamvm --version`** -- print the compiled-in package version
   and exit 0. Reports `dreamvm 0.0.0` during development; becomes

@@ -1,0 +1,803 @@
+//! The Tier-A syn scanner: parse a native `.rs` and walk it for the footgun
+//! shapes the catalog's `Tier::A` lints name (E6, `docs/rust-interop/13-lints.md`).
+//!
+//! The scan is deliberately syntactic and scope-anchored. A lint fires only
+//! when a distinctive call/macro/literal appears inside the scope its footgun
+//! lives in -- a `Drop` impl, a fiber closure, a loop, an `async`/`#[bif]` body.
+//! The compound condition (distinctive symbol AND anchoring scope) is what keeps
+//! the false-positive rate near zero, per the doc's warn-by-default discipline.
+//! Rules that would need type information to stay quiet are NOT here; they are
+//! cataloged as `Tier::B` (see `catalog.rs`).
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use proc_macro2::{Span, TokenTree};
+use syn::spanned::Spanned;
+use syn::visit::{self, Visit};
+
+/// One lint hit at a source location.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finding {
+    /// The catalog ID, e.g. `"DVM-L010"`.
+    pub lint_id: &'static str,
+    /// The file the hit is in.
+    pub file: PathBuf,
+    /// 1-based line.
+    pub line: usize,
+    /// 1-based column.
+    pub col: usize,
+    /// The specific symbol that tripped the rule (the finding detail).
+    pub message: String,
+}
+
+/// Parse `src` and return every Tier-A finding, with item-level
+/// `#[allow(dreamvm::lNNN)]` suppressions already applied.
+///
+/// A parse failure is surfaced to the caller (the scanner is only as good as
+/// `syn`'s parse; a file it cannot parse is reported, not silently dropped).
+pub fn scan_file(path: &Path, src: &str) -> Result<Vec<Finding>, syn::Error> {
+    let file = syn::parse_file(src)?;
+
+    // Pass 1: within-file name sets the rules key off (thread-local statics,
+    // eval-backed `#[import]` fns). Resolving these across files is a Tier-B
+    // concern; within one file a syntactic collect is exact.
+    let mut names = NameCollector::default();
+    names.visit_file(&file);
+
+    // Pass 2: the findings walk.
+    let mut scanner = Scanner::new(path, names);
+    scanner.visit_file(&file);
+    scanner
+        .findings
+        .sort_by(|a, b| (a.line, a.col, a.lint_id).cmp(&(b.line, b.col, b.lint_id)));
+    Ok(scanner.findings)
+}
+
+// ---------------------------------------------------------------------------
+// Pass 1: within-file name collection
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct NameCollector {
+    /// Static names declared in a `thread_local! { .. }` block (L002).
+    thread_locals: HashSet<String>,
+    /// Fn names carrying an eval-backed `#[import]` (no `inline`) attribute (L032).
+    import_fns: HashSet<String>,
+}
+
+impl<'ast> Visit<'ast> for NameCollector {
+    fn visit_macro(&mut self, m: &'ast syn::Macro) {
+        if m.path.is_ident("thread_local") {
+            // `static NAME: T = ..;` -- grab the ident after each `static`.
+            let mut want_name = false;
+            for tt in m.tokens.clone() {
+                match tt {
+                    TokenTree::Ident(id) if id == "static" => want_name = true,
+                    TokenTree::Ident(id) if want_name => {
+                        self.thread_locals.insert(id.to_string());
+                        want_name = false;
+                    }
+                    _ => want_name = false,
+                }
+            }
+        }
+        visit::visit_macro(self, m);
+    }
+
+    fn visit_item_fn(&mut self, i: &'ast syn::ItemFn) {
+        if is_eval_import(&i.attrs) {
+            self.import_fns.insert(i.sig.ident.to_string());
+        }
+        visit::visit_item_fn(self, i);
+    }
+
+    fn visit_impl_item_fn(&mut self, i: &'ast syn::ImplItemFn) {
+        if is_eval_import(&i.attrs) {
+            self.import_fns.insert(i.sig.ident.to_string());
+        }
+        visit::visit_impl_item_fn(self, i);
+    }
+}
+
+/// True for `#[import]` / `#[import(..)]` WITHOUT `inline` -- the eval-backed
+/// Rung 0. `#[import(inline)]` (Rung 1, in-process apply) is not the smell.
+fn is_eval_import(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|a| {
+        let is_import = a
+            .path()
+            .segments
+            .last()
+            .is_some_and(|s| s.ident == "import");
+        if !is_import {
+            return false;
+        }
+        // Reject the `inline` rung: scan the attribute tokens for the ident.
+        !attr_tokens_contain_ident(a, "inline")
+    })
+}
+
+fn attr_tokens_contain_ident(attr: &syn::Attribute, want: &str) -> bool {
+    if let syn::Meta::List(list) = &attr.meta {
+        list.tokens
+            .clone()
+            .into_iter()
+            .any(|tt| matches!(tt, TokenTree::Ident(id) if id == want))
+    } else {
+        false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pass 2: the findings scanner
+// ---------------------------------------------------------------------------
+
+struct Scanner {
+    path: PathBuf,
+    findings: Vec<Finding>,
+    names: NameCollector,
+    // Scope depth counters (nesting-safe): a rule fires when its anchor is > 0.
+    in_drop_impl: u32,
+    in_fiber: u32,
+    in_loop: u32,
+    in_async_fn: u32,
+    in_bif_fn: u32,
+    // Stack of suppression frames: each item that carries `#[allow(dreamvm::..)]`
+    // pushes the lowercase tokens (`"l010"`, or `"all"`) for its whole subtree.
+    suppressed: Vec<HashSet<String>>,
+}
+
+impl Scanner {
+    fn new(path: &Path, names: NameCollector) -> Self {
+        Scanner {
+            path: path.to_path_buf(),
+            findings: Vec::new(),
+            names,
+            in_drop_impl: 0,
+            in_fiber: 0,
+            in_loop: 0,
+            in_async_fn: 0,
+            in_bif_fn: 0,
+            suppressed: Vec::new(),
+        }
+    }
+
+    fn emit(&mut self, lint_id: &'static str, span: Span, message: impl Into<String>) {
+        if self.is_suppressed(lint_id) {
+            return;
+        }
+        let start = span.start();
+        self.findings.push(Finding {
+            lint_id,
+            file: self.path.clone(),
+            // proc-macro2 (span-locations) reports 1-based line, 0-based column.
+            line: start.line,
+            col: start.column + 1,
+            message: message.into(),
+        });
+    }
+
+    fn is_suppressed(&self, lint_id: &str) -> bool {
+        let tok = format!("l{}", &lint_id[5..]); // "DVM-L010" -> "l010"
+        self.suppressed
+            .iter()
+            .any(|frame| frame.contains(&tok) || frame.contains("all"))
+    }
+
+    /// Push the `#[allow(dreamvm::..)]` frame for an item; returns whether a
+    /// frame was pushed so the caller pops exactly once.
+    fn push_suppressions(&mut self, attrs: &[syn::Attribute]) {
+        self.suppressed.push(parse_suppressions(attrs));
+    }
+
+    fn pop_suppressions(&mut self) {
+        self.suppressed.pop();
+    }
+}
+
+impl<'ast> Visit<'ast> for Scanner {
+    // -- Items: suppression frames + scope flags ---------------------------
+
+    fn visit_item_impl(&mut self, i: &'ast syn::ItemImpl) {
+        self.push_suppressions(&i.attrs);
+        let is_drop = i
+            .trait_
+            .as_ref()
+            .and_then(|(_, path, _)| path.segments.last())
+            .is_some_and(|s| s.ident == "Drop");
+        if is_drop {
+            self.in_drop_impl += 1;
+        }
+        visit::visit_item_impl(self, i);
+        if is_drop {
+            self.in_drop_impl -= 1;
+        }
+        self.pop_suppressions();
+    }
+
+    fn visit_item_fn(&mut self, i: &'ast syn::ItemFn) {
+        self.push_suppressions(&i.attrs);
+        let is_async = i.sig.asyncness.is_some();
+        let is_bif = attrs_have_last(&i.attrs, "bif");
+        if is_async {
+            self.in_async_fn += 1;
+        }
+        if is_bif {
+            self.in_bif_fn += 1;
+        }
+        visit::visit_item_fn(self, i);
+        if is_async {
+            self.in_async_fn -= 1;
+        }
+        if is_bif {
+            self.in_bif_fn -= 1;
+        }
+        self.pop_suppressions();
+    }
+
+    fn visit_impl_item_fn(&mut self, i: &'ast syn::ImplItemFn) {
+        self.push_suppressions(&i.attrs);
+        let is_async = i.sig.asyncness.is_some();
+        let is_bif = attrs_have_last(&i.attrs, "bif");
+        if is_async {
+            self.in_async_fn += 1;
+        }
+        if is_bif {
+            self.in_bif_fn += 1;
+        }
+        visit::visit_impl_item_fn(self, i);
+        if is_async {
+            self.in_async_fn -= 1;
+        }
+        if is_bif {
+            self.in_bif_fn -= 1;
+        }
+        self.pop_suppressions();
+    }
+
+    fn visit_item_struct(&mut self, i: &'ast syn::ItemStruct) {
+        self.push_suppressions(&i.attrs);
+        visit::visit_item_struct(self, i);
+        self.pop_suppressions();
+    }
+
+    fn visit_item_enum(&mut self, i: &'ast syn::ItemEnum) {
+        self.push_suppressions(&i.attrs);
+        visit::visit_item_enum(self, i);
+        self.pop_suppressions();
+    }
+
+    fn visit_item_mod(&mut self, i: &'ast syn::ItemMod) {
+        self.push_suppressions(&i.attrs);
+        visit::visit_item_mod(self, i);
+        self.pop_suppressions();
+    }
+
+    // -- Loops -------------------------------------------------------------
+
+    fn visit_expr_loop(&mut self, i: &'ast syn::ExprLoop) {
+        self.in_loop += 1;
+        visit::visit_expr_loop(self, i);
+        self.in_loop -= 1;
+    }
+
+    fn visit_expr_for_loop(&mut self, i: &'ast syn::ExprForLoop) {
+        self.in_loop += 1;
+        visit::visit_expr_for_loop(self, i);
+        self.in_loop -= 1;
+    }
+
+    fn visit_expr_while(&mut self, i: &'ast syn::ExprWhile) {
+        self.in_loop += 1;
+        visit::visit_expr_while(self, i);
+        self.in_loop -= 1;
+    }
+
+    // -- Calls -------------------------------------------------------------
+
+    fn visit_expr_call(&mut self, c: &'ast syn::ExprCall) {
+        // Fiber entry: `ProcessSpec::sync(name, |env| { .. })` -- the closure
+        // argument is a fiber body. Mark the whole call so the body is scanned
+        // under `in_fiber` (the sibling name literal trips no fiber rule).
+        if let syn::Expr::Path(p) = &*c.func {
+            let last = p.path.segments.last();
+            let is_fiber_spawn = last
+                .is_some_and(|s| s.ident == "sync" || s.ident == "sync_mobile")
+                && c.args.iter().any(|a| matches!(a, syn::Expr::Closure(_)));
+            if is_fiber_spawn {
+                self.in_fiber += 1;
+                visit::visit_expr_call(self, c);
+                self.in_fiber -= 1;
+                return;
+            }
+
+            let segs = path_segments(&p.path);
+            self.check_call_path(&segs, p.path.span());
+        }
+        visit::visit_expr_call(self, c);
+    }
+
+    fn visit_expr_method_call(&mut self, m: &'ast syn::ExprMethodCall) {
+        let method = m.method.to_string();
+        let span = m.method.span();
+
+        // L001: `block_on` in a fiber body.
+        if self.in_fiber > 0 && method == "block_on" {
+            self.emit("DVM-L001", span, "block_on");
+        }
+        // L020: a `*_blocking` twin in an async / in-scheduler body.
+        if (self.in_async_fn > 0 || self.in_bif_fn > 0) && BLOCKING_TWINS.contains(&method.as_str())
+        {
+            self.emit("DVM-L020", span, method.clone());
+        }
+        // L041: an Env-effect verb from a Drop impl.
+        if self.in_drop_impl > 0 && ENV_EFFECT_VERBS.contains(&method.as_str()) {
+            self.emit("DVM-L041", span, method.clone());
+        }
+        // L010: unwrap/expect in a Drop impl.
+        if self.in_drop_impl > 0
+            && matches!(
+                method.as_str(),
+                "unwrap" | "expect" | "unwrap_err" | "expect_err"
+            )
+        {
+            self.emit("DVM-L010", span, format!("{method}()"));
+        }
+        visit::visit_expr_method_call(self, m);
+    }
+
+    // -- Paths (thread-local access) ---------------------------------------
+
+    fn visit_expr_path(&mut self, p: &'ast syn::ExprPath) {
+        if self.in_fiber > 0
+            && let Some(last) = p.path.segments.last()
+            && self.names.thread_locals.contains(&last.ident.to_string())
+        {
+            let name = last.ident.to_string();
+            self.emit(
+                "DVM-L002",
+                last.ident.span(),
+                format!("thread-local `{name}`"),
+            );
+        }
+        visit::visit_expr_path(self, p);
+    }
+
+    // -- Macros (panic family in Drop) -------------------------------------
+
+    fn visit_macro(&mut self, m: &'ast syn::Macro) {
+        if self.in_drop_impl > 0
+            && let Some(last) = m.path.segments.last()
+            && PANIC_MACROS.contains(&last.ident.to_string().as_str())
+        {
+            self.emit("DVM-L010", m.path.span(), format!("{}!", last.ident));
+        }
+        visit::visit_macro(self, m);
+    }
+
+    // -- String literals (persistent_term:put in a loop) -------------------
+
+    fn visit_lit_str(&mut self, s: &'ast syn::LitStr) {
+        if self.in_loop > 0 && s.value().contains("persistent_term:put") {
+            self.emit("DVM-L030", s.span(), "persistent_term:put");
+        }
+    }
+}
+
+impl Scanner {
+    /// Path-call rules: blocking I/O in a fiber, process-exit, spawn, ambient
+    /// clock, and eval-backed `#[import]` in a loop.
+    fn check_call_path(&mut self, segs: &[String], span: Span) {
+        let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+
+        // L001: known-blocking std/tokio paths inside a fiber body.
+        if self.in_fiber > 0 && is_blocking_path(&refs) {
+            self.emit("DVM-L001", span, refs.join("::"));
+        }
+        // L011: process-exit / abort anywhere in a native crate.
+        if is_process_exit_path(&refs) {
+            self.emit("DVM-L011", span, refs.join("::"));
+        }
+        // L012: bare thread::spawn / runtime creation.
+        if is_spawn_path(&refs) {
+            self.emit("DVM-L012", span, refs.join("::"));
+        }
+        // L021: ambient clock read in process code (fiber body or #[bif]).
+        if (self.in_fiber > 0 || self.in_bif_fn > 0) && is_ambient_clock_path(&refs) {
+            self.emit("DVM-L021", span, refs.join("::"));
+        }
+        // L032 (advisory): a call to a same-file eval-backed `#[import]` fn in a loop.
+        if self.in_loop > 0
+            && let [only] = refs.as_slice()
+            && self.names.import_fns.contains(*only)
+        {
+            self.emit("DVM-L032", span, format!("{only}()"));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Symbol tables + path helpers
+// ---------------------------------------------------------------------------
+
+/// Distinctive Env-effect verbs whose appearance in a `Drop` impl is the
+/// L041 smell. Deliberately excludes generic verbs (`send`, `call`, `cast`,
+/// `eval`, `sleep`) that collide with std/third-party method names -- those
+/// stay a Tier-B (typed) concern.
+const ENV_EFFECT_VERBS: &[&str] = &[
+    "offload",
+    "call_blocking",
+    "eval_blocking",
+    "send_blocking",
+    "call_nb",
+    "monotonic_time",
+    "system_time",
+    "checkpoint",
+];
+
+/// The blocking twins (L020). DREAM-distinctive, so name-matching is safe.
+const BLOCKING_TWINS: &[&str] = &[
+    "call_blocking",
+    "eval_blocking",
+    "send_blocking",
+    "multi_call_blocking",
+];
+
+/// The panic family (L010).
+const PANIC_MACROS: &[&str] = &[
+    "panic",
+    "unreachable",
+    "todo",
+    "unimplemented",
+    "assert",
+    "assert_eq",
+    "assert_ne",
+    "debug_assert",
+    "debug_assert_eq",
+    "debug_assert_ne",
+];
+
+fn path_segments(path: &syn::Path) -> Vec<String> {
+    path.segments.iter().map(|s| s.ident.to_string()).collect()
+}
+
+fn attrs_have_last(attrs: &[syn::Attribute], want: &str) -> bool {
+    attrs
+        .iter()
+        .any(|a| a.path().segments.last().is_some_and(|s| s.ident == want))
+}
+
+/// A consecutive-window match: does `segs` contain `pat` as a run?
+fn has_run(segs: &[&str], pat: &[&str]) -> bool {
+    if pat.is_empty() || segs.len() < pat.len() {
+        return false;
+    }
+    segs.windows(pat.len()).any(|w| w == pat)
+}
+
+fn last_two<'a>(segs: &'a [&str]) -> Option<(&'a str, &'a str)> {
+    match segs {
+        [.., a, b] => Some((*a, *b)),
+        _ => None,
+    }
+}
+
+/// std/tokio blocking calls (anchored on a `std`/`reqwest` prefix so a user's
+/// own `fs`/`net` module does not trip it).
+fn is_blocking_path(segs: &[&str]) -> bool {
+    has_run(segs, &["std", "fs"])
+        || has_run(segs, &["std", "net"])
+        || has_run(segs, &["std", "thread", "sleep"])
+        || has_run(segs, &["reqwest", "blocking"])
+        || last_two(segs) == Some(("Handle", "block_on"))
+}
+
+fn is_process_exit_path(segs: &[&str]) -> bool {
+    matches!(
+        last_two(segs),
+        Some(("process", "exit")) | Some(("process", "abort"))
+    ) || matches!(
+        last_two(segs),
+        Some(("libc", "exit")) | Some(("libc", "_exit"))
+    )
+}
+
+fn is_spawn_path(segs: &[&str]) -> bool {
+    last_two(segs) == Some(("thread", "spawn"))
+        || last_two(segs) == Some(("Runtime", "new"))
+        || matches!(
+            last_two(segs),
+            Some(("Builder", "new_multi_thread")) | Some(("Builder", "new_current_thread"))
+        )
+}
+
+fn is_ambient_clock_path(segs: &[&str]) -> bool {
+    matches!(
+        last_two(segs),
+        Some(("Instant", "now")) | Some(("SystemTime", "now"))
+    )
+}
+
+/// Collect the `dreamvm::lNNN` (and `dreamvm::all`) tokens from an item's
+/// `#[allow(..)]` attributes. The scanner respects them; whether rustc is also
+/// silent about the tool lint (register_tool on nightly, else a benign
+/// unknown-lint warning) is the user's toolchain concern.
+fn parse_suppressions(attrs: &[syn::Attribute]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for attr in attrs {
+        if !attr.path().is_ident("allow") {
+            continue;
+        }
+        let _ = attr.parse_nested_meta(|meta| {
+            let segs: Vec<String> = meta
+                .path
+                .segments
+                .iter()
+                .map(|s| s.ident.to_string())
+                .collect();
+            if segs.len() == 2 && segs[0] == "dreamvm" {
+                out.insert(segs[1].to_ascii_lowercase());
+            }
+            // Consume any `= value` / `(..)` payload so parsing continues.
+            Ok(())
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Sorted, deduped lint IDs the scanner emits for `src` (raw -- advisory
+    /// lints included, before the report-level filter).
+    fn ids(src: &str) -> Vec<&'static str> {
+        let mut v: Vec<&'static str> = scan_file(Path::new("t.rs"), src)
+            .expect("fixture parses")
+            .into_iter()
+            .map(|f| f.lint_id)
+            .collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    fn fires(src: &str, id: &str) -> bool {
+        ids(src).contains(&id)
+    }
+
+    #[test]
+    fn l001_blocking_call_in_fiber() {
+        let pos = r#"
+            fn go() {
+                ProcessSpec::sync("w", |env| { std::fs::read("x"); });
+            }
+        "#;
+        assert!(fires(pos, "DVM-L001"), "std::fs::read in a fiber must fire");
+        let pos_block_on = r#"
+            fn go() {
+                ProcessSpec::sync("w", |env| { handle.block_on(fut); });
+            }
+        "#;
+        assert!(
+            fires(pos_block_on, "DVM-L001"),
+            "block_on in a fiber must fire"
+        );
+        // Negative: the same call outside a fiber body.
+        let neg = r#"fn go() { std::fs::read("x"); }"#;
+        assert!(
+            !fires(neg, "DVM-L001"),
+            "blocking call outside a fiber must not fire"
+        );
+    }
+
+    #[test]
+    fn l002_thread_local_in_fiber() {
+        let pos = r#"
+            thread_local! { static COUNTER: std::cell::Cell<u32> = std::cell::Cell::new(0); }
+            fn go() {
+                ProcessSpec::sync("w", |env| { COUNTER.with(|c| c.get()); });
+            }
+        "#;
+        assert!(
+            fires(pos, "DVM-L002"),
+            "thread-local access in a fiber must fire"
+        );
+        let neg = r#"
+            thread_local! { static COUNTER: std::cell::Cell<u32> = std::cell::Cell::new(0); }
+            fn go() { COUNTER.with(|c| c.get()); }
+        "#;
+        assert!(
+            !fires(neg, "DVM-L002"),
+            "thread-local access outside a fiber must not fire"
+        );
+    }
+
+    #[test]
+    fn l010_panic_in_drop() {
+        let pos_panic = r#"struct R; impl Drop for R { fn drop(&mut self) { panic!("boom"); } }"#;
+        assert!(fires(pos_panic, "DVM-L010"), "panic! in Drop must fire");
+        let pos_unwrap =
+            r#"struct R{o:Option<u8>} impl Drop for R { fn drop(&mut self) { self.o.unwrap(); } }"#;
+        assert!(fires(pos_unwrap, "DVM-L010"), "unwrap in Drop must fire");
+        let neg = r#"fn f() { panic!("fine here"); let x: Option<u8> = None; x.unwrap(); }"#;
+        assert!(
+            !fires(neg, "DVM-L010"),
+            "panic/unwrap outside Drop must not fire"
+        );
+    }
+
+    #[test]
+    fn l011_process_exit_in_native() {
+        let pos = r#"fn f() { std::process::exit(1); }"#;
+        assert!(fires(pos, "DVM-L011"), "process::exit must fire");
+        // Negative: a local binding named `exit` is not a call to process::exit.
+        let neg = r#"fn f() { let exit = 3; let _ = exit; }"#;
+        assert!(!fires(neg, "DVM-L011"), "a local named exit must not fire");
+    }
+
+    #[test]
+    fn l012_spawn_outside_the_model() {
+        let pos = r#"fn f() { std::thread::spawn(|| {}); }"#;
+        assert!(fires(pos, "DVM-L012"), "thread::spawn must fire");
+        // Negative: a `.spawn()` method on some pool is not a bare thread::spawn.
+        let neg = r#"fn f(pool: P) { pool.spawn(|| {}); }"#;
+        assert!(!fires(neg, "DVM-L012"), "a .spawn() method must not fire");
+    }
+
+    #[test]
+    fn l020_blocking_twin_in_wrong_tier() {
+        let pos_async = r#"async fn f(env: E) { env.call_blocking(x); }"#;
+        assert!(
+            fires(pos_async, "DVM-L020"),
+            "call_blocking in async must fire"
+        );
+        let pos_bif = r#"#[bif] fn f(env: E) { env.eval_blocking(x); }"#;
+        assert!(
+            fires(pos_bif, "DVM-L020"),
+            "eval_blocking in a #[bif] must fire"
+        );
+        // Negative: the blocking twin on the thread tier (a plain sync fn) is fine.
+        let neg = r#"fn f(env: E) { env.call_blocking(x); }"#;
+        assert!(
+            !fires(neg, "DVM-L020"),
+            "call_blocking in a plain fn must not fire"
+        );
+    }
+
+    #[test]
+    fn l021_ambient_clock_in_process() {
+        let pos = r#"#[bif] fn f() { let _ = std::time::Instant::now(); }"#;
+        assert!(fires(pos, "DVM-L021"), "Instant::now in a #[bif] must fire");
+        let pos_fiber =
+            r#"fn g() { ProcessSpec::sync("w", |env| { let _ = SystemTime::now(); }); }"#;
+        assert!(
+            fires(pos_fiber, "DVM-L021"),
+            "SystemTime::now in a fiber must fire"
+        );
+        // Negative: a clock read in ordinary (non-process) helper code.
+        let neg = r#"fn f() { let _ = std::time::Instant::now(); }"#;
+        assert!(
+            !fires(neg, "DVM-L021"),
+            "clock read outside process code must not fire"
+        );
+    }
+
+    #[test]
+    fn l030_persistent_term_put_in_loop() {
+        let pos = r#"fn f(env: E) { for _ in 0..3 { env.eval("persistent_term:put(k, v)"); } }"#;
+        assert!(
+            fires(pos, "DVM-L030"),
+            "persistent_term:put in a loop must fire"
+        );
+        let neg = r#"fn f(env: E) { env.eval("persistent_term:put(k, v)"); }"#;
+        assert!(
+            !fires(neg, "DVM-L030"),
+            "persistent_term:put outside a loop must not fire"
+        );
+    }
+
+    #[test]
+    fn l032_hot_eval_import_advisory() {
+        let pos = r#"
+            #[import]
+            fn lookup(k: u32) -> u32 { 0 }
+            fn hot() { for k in 0..3u32 { let _ = lookup(k); } }
+        "#;
+        assert!(
+            fires(pos, "DVM-L032"),
+            "eval #[import] call in a loop must fire (raw)"
+        );
+        // Negative: #[import(inline)] is Rung 1, not eval-backed.
+        let neg_inline = r#"
+            #[import(inline)]
+            fn lookup(k: u32) -> u32 { 0 }
+            fn hot() { for k in 0..3u32 { let _ = lookup(k); } }
+        "#;
+        assert!(
+            !fires(neg_inline, "DVM-L032"),
+            "#[import(inline)] must not fire"
+        );
+        // Negative: the import called outside a loop.
+        let neg_flat = r#"
+            #[import]
+            fn lookup(k: u32) -> u32 { 0 }
+            fn once() { let _ = lookup(1); }
+        "#;
+        assert!(
+            !fires(neg_flat, "DVM-L032"),
+            "import call outside a loop must not fire"
+        );
+    }
+
+    #[test]
+    fn l041_env_from_drop() {
+        let pos = r#"struct R{env:E} impl Drop for R { fn drop(&mut self) { self.env.offload(|| {}); } }"#;
+        assert!(fires(pos, "DVM-L041"), "offload from Drop must fire");
+        // Negative: a generic verb (`send`) is deliberately NOT flagged (Tier-B).
+        let neg_generic =
+            r#"struct R{env:E} impl Drop for R { fn drop(&mut self) { self.env.send(m); } }"#;
+        assert!(
+            !fires(neg_generic, "DVM-L041"),
+            "generic send from Drop stays Tier-B"
+        );
+        // Negative: offload outside a Drop impl.
+        let neg = r#"fn f(env: E) { env.offload(|| {}); }"#;
+        assert!(
+            !fires(neg, "DVM-L041"),
+            "offload outside Drop must not fire"
+        );
+    }
+
+    #[test]
+    fn item_level_allow_suppresses() {
+        let control = r#"struct R; impl Drop for R { fn drop(&mut self) { panic!(); } }"#;
+        assert!(fires(control, "DVM-L010"), "control fires without an allow");
+
+        let suppressed = r#"
+            struct R;
+            #[allow(dreamvm::l010)]
+            impl Drop for R { fn drop(&mut self) { panic!(); } }
+        "#;
+        assert!(
+            !fires(suppressed, "DVM-L010"),
+            "#[allow(dreamvm::l010)] must suppress"
+        );
+
+        let all = r#"
+            struct R;
+            #[allow(dreamvm::all)]
+            impl Drop for R { fn drop(&mut self) { panic!(); } }
+        "#;
+        assert!(
+            !fires(all, "DVM-L010"),
+            "#[allow(dreamvm::all)] must suppress"
+        );
+
+        // A non-matching allow leaves the finding.
+        let other = r#"
+            struct R;
+            #[allow(dead_code)]
+            impl Drop for R { fn drop(&mut self) { panic!(); } }
+        "#;
+        assert!(
+            fires(other, "DVM-L010"),
+            "an unrelated allow must not suppress"
+        );
+    }
+
+    #[test]
+    fn findings_carry_a_source_location() {
+        let src = "struct R;\nimpl Drop for R { fn drop(&mut self) { panic!(); } }\n";
+        let f = scan_file(Path::new("t.rs"), src).unwrap();
+        let hit = f.iter().find(|f| f.lint_id == "DVM-L010").unwrap();
+        assert_eq!(hit.line, 2, "panic! is on line 2");
+        assert!(hit.col >= 1);
+    }
+
+    #[test]
+    fn a_parse_error_is_surfaced_not_swallowed() {
+        let bad = "fn f( {"; // not valid Rust
+        assert!(scan_file(Path::new("t.rs"), bad).is_err());
+    }
+}
