@@ -2283,6 +2283,26 @@ async fn run_node(
     let mut scheduler =
         Scheduler::with_node(atom_table, crate::build_bif_table(), config.node.as_deref());
 
+    // ADR 0033 (the fiber thread-pin invariant): the daemon drives BOOT slots
+    // inline on THIS thread and then, on the dist-less path, moves the whole
+    // `Scheduler` BY VALUE onto the `dreamvm-scheduler` thread
+    // (`drive_scheduler_until_signal`). A `FiberFuture` pins to the OS thread of
+    // its FIRST poll, so a fiber spawned during boot -- an ordinary
+    // `dreamvm:spawn_native` child in an application's supervision tree -- would
+    // pin HERE and then be resumed from the run-loop thread for the rest of its
+    // life. R5 pins a fiber to a *`Scheduler`*; soundness needs it pinned to a
+    // *`ThreadId`*, and those coincide only if a `Scheduler` never changes OS
+    // thread. This one does.
+    //
+    // So: defer fiber polls for the whole boot phase. Spawn and bootstrap run
+    // normally (the process parks `TrapWaiting` on its own body), but the
+    // coroutine is never resumed, so it stays un-started -- an empty stack,
+    // trivially safe to move. Every drive loop that takes final ownership calls
+    // `claim_fiber_home_thread()` on ITS thread, and the first poll (and the pin)
+    // lands there. The dist path never relocates, so its claim is a formality
+    // that just re-enables polling.
+    scheduler.set_defer_fiber_polls(true);
+
     // Collect application-environment tuples from parsed config (B2 consumer
     // path): `.app` env first (rung 1), then `sys.config` (rung 2) overriding
     // it. No ETS writes happen here -- the tuples are passed to `run_start_apps`
@@ -7524,6 +7544,17 @@ async fn drive_scheduler_until_signal(
             // it to its assigned logical CPU when a bind type (`+stbt` / `+sbt`)
             // is set; no-op when unbound.
             dreamvm_sched::affinity::bind_current_scheduler_thread(1);
+
+            // ADR 0033: THIS is the primary scheduler's final OS thread -- it was
+            // just moved here by value, and it lives and dies on this thread. Take
+            // fiber polling off the deferral `run_node` armed before boot: any
+            // fiber spawned during boot has been sitting `TrapWaiting` with an
+            // UN-STARTED coroutine, and its first poll now happens on this thread
+            // (the next `run_one` below reaches `resume_completed_traps`), pinning
+            // it here for good. Every later poll and its eventual drop run on this
+            // same thread, which is exactly what invariant 1 asserts.
+            scheduler.claim_fiber_home_thread();
+
             // Track whether we have already delivered teardown signals so we
             // call `begin_shutdown_drain` exactly once.
             let mut teardown_started = false;
@@ -8081,6 +8112,16 @@ async fn run_until_signal(
     use dreamvm_sched::RunResult;
     use std::time::{Duration, Instant};
     use tokio::task::JoinHandle;
+
+    // ADR 0033: the DISTRIBUTED serve loop drives `run_one` under
+    // `block_in_place` from inside `runtime.block_on(run_node(..))`, which polls
+    // on the CALLING thread -- the same thread boot ran on. So this scheduler is
+    // already on its final thread and never relocates. Release the boot-phase
+    // fiber deferral (`run_node` arms it unconditionally, because it is armed
+    // before the dist/non-dist branch is taken): from here a fiber spawned at
+    // boot takes its first poll on this thread, which is also the thread that
+    // spawned and will drop it.
+    scheduler.claim_fiber_home_thread();
 
     // Bound the number of reduction slots driven per loop iteration so the dist
     // poll + shutdown check stay responsive even under a busy BEAM workload. A

@@ -4525,6 +4525,31 @@ impl Scheduler {
             // flag read routes it and the plain I/O trap path below is
             // untouched (zero overhead on the non-fiber path).
             if matches!(self.table.get(&pid), Some(p) if p.flags.is_fiber) {
+                // ADR 0033 invariant 1: a `FiberFuture` pins to the thread of its
+                // FIRST poll. While this scheduler is deferring (it has been
+                // driven, but is not yet on the OS thread it will die on -- the
+                // daemon's boot phase), we must not take that first poll here: it
+                // would pin the coroutine to a thread the scheduler is about to
+                // leave. Leave the trap published and the process `TrapWaiting`;
+                // the poll happens on the first slot after
+                // `claim_fiber_home_thread`. An un-started coroutine has an empty
+                // stack, so the intervening move is trivially safe.
+                //
+                // `pids_with_pending_traps` DRAINS the publication index, so the
+                // skip must RE-PUBLISH -- exactly as `poll_fiber_trap`'s
+                // not-ready branch does. Dropping the candidate instead would
+                // strand the fiber permanently: nothing else re-publishes a trap
+                // that is already installed, so it would never be polled again.
+                if self.defer_fiber_polls {
+                    if self
+                        .table
+                        .get(&pid)
+                        .is_some_and(|p| p.pending_trap.is_some())
+                    {
+                        self.table.publish_pending_trap(&pid);
+                    }
+                    continue;
+                }
                 self.poll_fiber_trap(&pid);
                 continue;
             }

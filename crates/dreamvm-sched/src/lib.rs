@@ -724,6 +724,33 @@ pub struct Scheduler {
     /// node-global id/pid and are correctly shared via `Environment`.
     async_bif_vm_state: Arc<dreamvm_resources::async_bif::AsyncBifVmState>,
 
+    /// Whether this scheduler must NOT poll fiber traps yet (ADR 0033, the
+    /// fiber thread-pin invariant).
+    ///
+    /// A [`dreamvm_fiber::FiberFuture`] pins to the OS thread of its FIRST poll
+    /// and hard-asserts every later poll (and its drop) lands on that same
+    /// thread -- the machine-checkable invariant the crate's one
+    /// `unsafe impl Send` rests on. R5 pins a fiber to a *`Scheduler`*, which is
+    /// only the same claim if a `Scheduler` never changes OS thread. The daemon
+    /// violates that: it drives boot slots INLINE on the `block_on` thread and
+    /// THEN moves the whole `Scheduler` by value onto the `dreamvm-scheduler`
+    /// thread. A fiber spawned during boot would pin to the boot thread and be
+    /// resumed from the run-loop thread forever after.
+    ///
+    /// An UN-STARTED coroutine has an empty stack, so moving it is trivially
+    /// safe -- the invariant that actually has to hold is *the first poll
+    /// happens on the scheduler's final OS thread*. This flag buys that: while
+    /// set, `resume_completed_traps` SKIPS fiber processes entirely (they stay
+    /// `TrapWaiting`, their trap untouched), and the daemon clears it via
+    /// [`Self::claim_fiber_home_thread`] once the scheduler is on the thread it
+    /// will die on. The first poll then happens there and pins there.
+    ///
+    /// **Default `false`**: every other consumer (the embedding API, the
+    /// in-process tests, `dream run`/`escript`) constructs a `Scheduler` and
+    /// drives it on one thread for its whole life, so deferral would be pure
+    /// latency for them. Only a host that relocates its scheduler opts in.
+    defer_fiber_polls: bool,
+
     /// Per-scheduler native-drive ledger (substrate delta R3): timing +
     /// reduction attribution for the [`Self::drive_rust_hosts`] pass, keyed by
     /// native process type.
@@ -942,6 +969,10 @@ impl Scheduler {
             // never shared with a sibling. At N=1 there is no sibling, so this
             // is the only one and N=1 is byte-identical.
             async_bif_vm_state: Arc::new(dreamvm_resources::async_bif::AsyncBifVmState::new()),
+            // Fibers are pollable immediately: a scheduler that is driven on the
+            // thread that built it never relocates. A host that DOES relocate
+            // (the daemon) opts in via `set_defer_fiber_polls`.
+            defer_fiber_polls: false,
             drive_ledger: crate::drive_ledger::DriveLedger::default(),
         };
         sched.register_socket_delivery_waker();
@@ -1052,6 +1083,12 @@ impl Scheduler {
             // `Environment`) raced `current_pid` across the N slot threads and
             // mis-resolved the `controlling_process/2` owner-gate at N>1.
             async_bif_vm_state: Arc::new(dreamvm_resources::async_bif::AsyncBifVmState::new()),
+            // NOT inherited from the primary: a sibling is built and moved onto
+            // its own OS thread in one step, and is never driven before that
+            // move -- so its final thread IS the thread of its first poll. It
+            // needs no deferral, and inheriting the primary's boot-time `true`
+            // would strand a fiber spawned on a sibling.
+            defer_fiber_polls: false,
             drive_ledger: crate::drive_ledger::DriveLedger::default(),
         };
         sched.register_socket_delivery_waker();
@@ -2015,6 +2052,44 @@ impl Scheduler {
         // idempotent here. `&mut self` is kept for source-compat with those callers.
         self.steal_enabled
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Defer (or re-allow) fiber-trap polling on this scheduler -- ADR 0033's
+    /// fiber thread-pin invariant. See the `defer_fiber_polls` field doc for the
+    /// full rationale.
+    ///
+    /// A host that will MOVE this `Scheduler` onto a different OS thread after
+    /// driving it (the daemon: boot slots run inline on the `block_on` thread,
+    /// then the scheduler is moved by value onto `dreamvm-scheduler`) sets this
+    /// BEFORE the first slot and calls [`Self::claim_fiber_home_thread`] on the
+    /// final thread. In between, fiber processes are spawned and bootstrapped as
+    /// normal, but their coroutine is never resumed -- so it stays un-started
+    /// (empty stack) and the move is trivially safe.
+    ///
+    /// A fiber's BODY therefore does not run during a deferred phase. That is
+    /// visible only to code that spawns a fiber AND waits on it within that same
+    /// phase (a daemon boot script, or the synchronous `-eval` shim); an ordinary
+    /// supervised `dreamvm:spawn_native` child is unaffected, because the fiber
+    /// arm of the spawn seam does not await the body's init ack (it cannot -- it
+    /// runs on the very scheduler that would have to poll it).
+    pub fn set_defer_fiber_polls(&mut self, defer: bool) {
+        self.defer_fiber_polls = defer;
+    }
+
+    /// Declare that THIS OS thread is the scheduler's final home and re-allow
+    /// fiber polling -- the release half of [`Self::set_defer_fiber_polls`].
+    ///
+    /// Called from inside the drive loop, on the thread that will own the
+    /// scheduler for the rest of its life. Any fiber deferred through boot takes
+    /// its first poll here and pins here, which is exactly ADR 0033 invariant 1.
+    /// Idempotent, and a no-op on a scheduler that never deferred.
+    pub fn claim_fiber_home_thread(&mut self) {
+        self.defer_fiber_polls = false;
+    }
+
+    /// Whether fiber-trap polling is currently deferred on this scheduler.
+    pub fn fiber_polls_deferred(&self) -> bool {
+        self.defer_fiber_polls
     }
 
     /// A clone of the shared steal-enable gate (`Arc<AtomicBool>`), for a holder
