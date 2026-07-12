@@ -2280,11 +2280,8 @@ async fn run_node(
         }
         None => dreamvm_atom_table::AtomTable::default(),
     };
-    let mut scheduler = Scheduler::with_node(
-        atom_table,
-        dreamvm::build_bif_table(),
-        config.node.as_deref(),
-    );
+    let mut scheduler =
+        Scheduler::with_node(atom_table, crate::build_bif_table(), config.node.as_deref());
 
     // Collect application-environment tuples from parsed config (B2 consumer
     // path): `.app` env first (rung 1), then `sys.config` (rung 2) overriding
@@ -2496,6 +2493,34 @@ async fn run_node(
     if args.shell && args.eval_erlangrc {
         dreamvm_interp::arm_init_started_gate();
     }
+
+    // v0.8 (the reachability unblock): install the native child-spawn seam, which
+    // is what makes `dreamvm:spawn_native/2,3` -- and so every native-process
+    // substrate behind it (the gen_server / supervisor / async / thread homes) --
+    // reachable from BEAM code running in THIS daemon. Without it the substrates
+    // exist only for the Rust embedding API's own in-process Scheduler, and an
+    // Elixir app deployed here cannot put a Rust process in its supervision tree
+    // at all. The BIF answers `{error, notsup}` when this install has not run.
+    //
+    // It MUST precede `run_boot_script` / `run_start_apps`, and that ordering is
+    // load-bearing rather than tidy: an application's supervision tree is started
+    // BY those calls, and a native child spec (`{:dreamvm, :spawn_native, ...}`)
+    // is evaluated during the supervisor's own init. Installed after them, the
+    // seam exists but every supervised native child has already failed with
+    // `notsup` and taken its application down with it -- which is precisely what
+    // the Tokenboard acceptance demo hit. Supervision from the Elixir tree is the
+    // seam's PRIMARY consumer, so "installed at boot" has to mean "installed
+    // before BEAM code runs", not merely "before the daemon serves traffic".
+    //
+    // Unlike the native HOSTS installed further below (file_server_2, erpc, io,
+    // code_server, global), this install spawns no process and registers no name
+    // -- it only sets an `Arc<dyn NativeSpawner>` hook on the ProcessTable -- so
+    // it has no dependency on the kernel applications being up and nothing to
+    // gain from waiting.
+    dreamvm_host_runtime::install_native_spawner(
+        &mut scheduler,
+        &tokio::runtime::Handle::current(),
+    );
 
     // ADR 0012: the OTP path is canonical. Drive the `.boot`-script executor
     // when a boot file is configured; otherwise continue with lazy-load-only.
@@ -2729,17 +2754,10 @@ async fn run_node(
     // `install_native_code_host`.
     install_native_code_host(&mut scheduler);
 
-    // v0.8 (the reachability unblock): install the native child-spawn seam, which
-    // is what makes `dreamvm:spawn_native/2,3` -- and so every native-process
-    // substrate behind it (the gen_server / supervisor / async / thread homes) --
-    // reachable from BEAM code running in THIS daemon. Without it the substrates
-    // exist only for the Rust embedding API's own in-process Scheduler, and an
-    // Elixir app deployed here cannot put a Rust process in its supervision tree
-    // at all. The BIF answers `{error, notsup}` when this install has not run.
-    dreamvm_host_runtime::install_native_spawner(
-        &mut scheduler,
-        &tokio::runtime::Handle::current(),
-    );
+    // (The native child-spawn seam is installed much earlier -- before
+    // `run_boot_script` / `run_start_apps` -- because supervised native children
+    // are started by those calls. See the install site for why the ordering is
+    // load-bearing.)
 
     // K-C C-4 (b): install the global_name_server local-registry host as an
     // ADDITIVE presence. The query hatch is wired (the global host's liveness
@@ -12169,7 +12187,7 @@ mod tests {
     fn test_scheduler() -> dreamvm_sched::Scheduler {
         dreamvm_sched::Scheduler::with_node(
             dreamvm_atom_table::AtomTable::default(),
-            dreamvm::build_bif_table(),
+            crate::build_bif_table(),
             None,
         )
     }
@@ -14190,7 +14208,7 @@ port_please(_Name, _Ip) -> {{port, {PORT}, 6}}.
     fn bare_scheduler() -> dreamvm_sched::Scheduler {
         dreamvm_sched::Scheduler::with_node(
             dreamvm_atom_table::AtomTable::default(),
-            dreamvm::build_bif_table(),
+            crate::build_bif_table(),
             None,
         )
     }
