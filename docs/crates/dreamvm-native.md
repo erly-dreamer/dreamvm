@@ -86,23 +86,18 @@ does not pretend to own VM construction; the one-dependency story is
 about the AUTHORING surface (define your service + protocol types +
 codec), which is complete.
 
-## Two term worlds (closed by C2b)
+## Typed and raw services
 
-The C2b typed callback boundary unified the two worlds. `TypedGenServer`
-speaks the codec: `handle_call` receives a decoded `Request`, returns a
-typed reply the layer encodes back through the envelope; `handle_cast`
-/ `handle_info` receive decoded protocol values; a decode miss routes to
-the REQUIRED `handle_foreign` arm (the `Delivery::Foreign` open-world
-philosophy, server-side -- an undecodable message never crashes the
-service). One protocol definition serves an Elixir caller, a native
-`Node::call`, and the service impl end to end.
+`TypedGenServer` speaks the codec. Its callbacks receive decoded protocol
+values, update the service through `&mut self`, and return a typed reply or
+action. Rust callers pass a constructed service value to
+`spawn_typed_gen_server`. BEAM-spawnable services instead provide an explicit
+fallible init-term constructor when invoking
+`register_native_typed_gen_server!`.
 
-The raw `GenServer` layer (over `EtfTerm` / `GenCallEnvelope`) remains,
-ADDITIVE underneath: `spawn_typed_gen_server` is a thin adapter over
-`spawn_gen_server`, and a first-party host that wants zero-conversion
-term access uses the raw callbacks directly. The prelude re-exports both
-tiers honestly; the typed tier is the one an SDK author reaches for
-first.
+The raw `GenServer` layer remains available for direct `EtfTerm` and
+`GenCallEnvelope` access. Both layers use the same gen_server lifecycle and
+wire protocol.
 
 ## Layering
 

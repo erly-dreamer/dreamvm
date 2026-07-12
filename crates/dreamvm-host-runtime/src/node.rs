@@ -47,7 +47,7 @@ use crate::process_tier::{
     sync_spawn_factory, thread_spawn_factory,
 };
 use crate::spawn_gen_server;
-use crate::typed_gen_server::{TypedAdapter, TypedGenServer};
+use crate::typed_gen_server::TypedGenServer;
 
 /// Why an [`Node::eval`] did not produce a decoded value.
 #[derive(Debug)]
@@ -654,19 +654,37 @@ impl Node {
             .map_err(SpawnError::Spawn)
     }
 
-    /// [`Node::spawn_gen_server`]'s typed twin (v0.8 C2b): spawn a
-    /// [`TypedGenServer`] whose callbacks receive decoded protocol values.
-    /// Same seam, same blocking contract -- `T` just runs through the
-    /// [`TypedAdapter`].
-    pub fn spawn_typed_gen_server<T>(
-        &self,
-        name: Atom,
-        init_args: EtfTerm,
-    ) -> Result<Pid, SpawnError>
+    /// Spawn a [`TypedGenServer`] whose callbacks receive decoded protocol
+    /// values.
+    /// The caller constructs the service with ordinary Rust values before
+    /// spawning it. The spawn itself has the same blocking contract as
+    /// [`Node::spawn_gen_server`].
+    pub fn spawn_typed_gen_server<T>(&self, name: Atom, service: T) -> Result<Pid, SpawnError>
     where
         T: TypedGenServer,
     {
-        self.spawn_gen_server::<TypedAdapter<T>>(name, init_args)
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        let factory: SpawnChildFactory = Box::new(move |scheduler: &mut Scheduler| {
+            crate::spawn_typed_gen_server(
+                scheduler,
+                name,
+                service,
+                &tokio::runtime::Handle::current(),
+            )
+            .map_err(|e| -> ChildSpawnError {
+                format!("typed gen_server spawn failed: {e}").into()
+            })
+        });
+        self.spawn_child
+            .send(SpawnChildRequest {
+                factory,
+                reply: reply_tx,
+            })
+            .map_err(|_| SpawnError::SchedulerGone)?;
+        reply_rx
+            .recv()
+            .map_err(|_| SpawnError::SchedulerGone)?
+            .map_err(SpawnError::Spawn)
     }
 
     /// Spawn a Home 3 async-tier process (v0.8 D1): a tokio task that IS a pid.

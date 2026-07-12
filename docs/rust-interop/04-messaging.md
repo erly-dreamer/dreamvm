@@ -336,10 +336,13 @@ erly's core classify) rides the host-runtime lane.
 `TypedAction`, so state does not have to be passed into and back out of
 every callback.
 
-`spawn_typed_gen_server::<T>` adapts the service to the ordinary raw
-gen_server host. Elixir `GenServer.call/3`, Rust `Node::call`, and the
-service implementation can therefore share one protocol definition
-without changing the BEAM wire format. The raw `GenServer` API remains
+`spawn_typed_gen_server(name, service)` takes an already constructed Rust
+value and adapts it to the ordinary raw gen_server host. Elixir
+`GenServer.call/3`, Rust `Node::call`, and the service implementation can
+therefore share one protocol definition without changing the BEAM wire
+format. A service registered for BEAM child specs supplies an explicit
+fallible `EtfTerm -> T` constructor in
+`register_native_typed_gen_server!`. The raw `GenServer` API remains
 available when direct ETF access is useful.
 
 Messages outside the declared protocol go to the required

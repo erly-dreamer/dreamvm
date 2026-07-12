@@ -76,23 +76,41 @@ macro_rules! register_native_gen_server {
     };
 }
 
-/// Register a [`TypedGenServer`](crate::TypedGenServer) as a spawnable native
-/// child type -- the typed (C2b) twin of
-/// [`register_native_gen_server!`](crate::register_native_gen_server).
+/// Register a [`TypedGenServer`](crate::TypedGenServer) for BEAM child specs.
 ///
-/// Exactly as [`spawn_typed_gen_server`](crate::spawn_typed_gen_server) is a
-/// wrapper over `spawn_gen_server`, this hosts `$ty` through the
-/// [`TypedAdapter`](crate::TypedAdapter) so a service written against the codec
-/// registers without naming the adapter itself.
+/// The constructor receives the `EtfTerm` passed to `dreamvm:spawn_native/2,3`
+/// and returns the Rust service value or a BEAM error term. It must be a function
+/// item or non-capturing closure because the registration is collected at link
+/// time.
 ///
 /// ```ignore
-/// register_native_typed_gen_server!(pool_manager, PoolManager);
+/// register_native_typed_gen_server!(pool_manager, PoolManager, PoolManager::from_beam_args);
 /// // => :dreamvm.spawn_native(:pool_manager, InitArgs)
 /// ```
 #[macro_export]
 macro_rules! register_native_typed_gen_server {
-    ($name:ident, $ty:ty) => {
-        $crate::register_native_gen_server!($name, $crate::TypedAdapter<$ty>);
+    ($name:ident, $ty:ty, $constructor:expr) => {
+        $crate::inventory::submit! {
+            $crate::NativeChildType {
+                name: stringify!($name),
+                factory: |sched, name, init_args, rt| {
+                    $crate::spawn_registered_typed_gen_server::<$ty, _>(
+                        sched,
+                        name,
+                        init_args,
+                        rt,
+                        $constructor,
+                    )
+                    .map_err(|e| -> $crate::ChildSpawnError {
+                        format!(
+                            "{}: typed gen_server start failed: {e}",
+                            stringify!($name)
+                        )
+                        .into()
+                    })
+                },
+            }
+        }
     };
 }
 

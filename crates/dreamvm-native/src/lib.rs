@@ -177,7 +177,8 @@ pub mod process {
     //!
     //! ## Typed callbacks (reach for these first)
     //!
-    //! Implement [`TypedGenServer`] and call [`spawn_typed_gen_server`]: the
+    //! Implement [`TypedGenServer`], construct the service as an ordinary Rust
+    //! value, and pass it to [`spawn_typed_gen_server`]: the
     //! callbacks speak the [`codec`](crate::codec), not raw terms. `handle_call`
     //! receives a decoded [`Request`](crate::messaging::Request) and returns a
     //! [`TypedCallReply`]; `handle_cast` / `handle_info` receive decoded protocol

@@ -137,11 +137,23 @@ impl RustProcess for SupervisedGenServer {
 /// The returned `wiring` bundles the scheduler-side channels; a gen_server
 /// answers from its own state and never gates on an authoritative arbitrary-pid
 /// liveness read, so it is push-only (`wiring.query_tx` unused).
-fn boot_gen_server<G: GenServer>(
+fn boot_gen_server<G, F>(
     sched: &mut Scheduler,
     name: Atom,
-    init_args: EtfTerm,
-) -> Result<GenServerBoot<G::State>, GenServerError<SubstrateError>> {
+    init: F,
+) -> Result<GenServerBoot<G::State>, GenServerError<SubstrateError>>
+where
+    G: GenServer,
+    F: FnOnce() -> Result<G::State, EtfTerm>,
+{
+    // This hook is user code. Run it before allocating a process so a panic
+    // cannot leave an unreachable slot behind.
+    let trap_exit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(G::trap_exit)).map_err(
+        |payload| GenServerError::InitFailed {
+            reason: startup_panic_reason(payload),
+        },
+    )?;
+
     let (supervised, inbound) = SupervisedGenServer::new();
     let (supervisor_pid, host) =
         spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut());
@@ -150,7 +162,7 @@ fn boot_gen_server<G: GenServer>(
     // linked supervisor's exit does not kill the server on a peer's exit; honour
     // G::trap_exit (default true).
     if let Some(proc) = sched.process_table_mut().get_mut(&supervisor_pid) {
-        proc.flags.trap_exit = G::trap_exit();
+        proc.flags.trap_exit = trap_exit;
     }
 
     // Register the name atomically onto the (real, mailbox-backed) supervisor
@@ -187,22 +199,15 @@ fn boot_gen_server<G: GenServer>(
     // function runs ON THE SCHEDULER THREAD -- a panicking init must become a
     // typed start failure with the same teardown, never a scheduler death
     // (the P-family rule extended to the child-spawn seam).
-    let init_outcome =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| G::init(init_args)))
-            .unwrap_or_else(|payload| {
-                let msg = payload
-                    .downcast_ref::<&str>()
-                    .map(|s| (*s).to_owned())
-                    .or_else(|| payload.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "non-string panic payload".to_owned());
-                Err(erly_etf::Term::Binary(
-                    dreamvm_resources::truncate_panic_message(&format!("init panicked: {msg}"))
-                        .as_bytes()
-                        .to_vec(),
-                ))
-            });
-    let state = match init_outcome {
-        Ok(s) => s,
+    let startup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let state = init()?;
+        let init_timeout = G::init_timeout(&state);
+        let init_continue = G::init_continue(&state);
+        Ok((state, init_timeout, init_continue))
+    }))
+    .unwrap_or_else(|payload| Err(startup_panic_reason(payload)));
+    let (state, init_timeout, init_continue) = match startup {
+        Ok(startup) => startup,
         Err(reason) => {
             sched.process_table_mut().unregister_name(&name_idx);
             sched
@@ -211,9 +216,6 @@ fn boot_gen_server<G: GenServer>(
             return Err(GenServerError::InitFailed { reason });
         }
     };
-
-    let init_timeout = G::init_timeout(&state);
-    let init_continue = G::init_continue(&state);
 
     // Install the host so the scheduler drives its mailbox, then launch the
     // drive task. The inbound channel buffers, so ordering between the two is
@@ -236,6 +238,19 @@ fn boot_gen_server<G: GenServer>(
         init_timeout,
         init_continue,
     })
+}
+
+fn startup_panic_reason(payload: Box<dyn std::any::Any + Send>) -> EtfTerm {
+    let msg = payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "non-string panic payload".to_owned());
+    EtfTerm::Binary(
+        dreamvm_resources::truncate_panic_message(&format!("startup panicked: {msg}"))
+            .as_bytes()
+            .to_vec(),
+    )
 }
 
 /// Everything `boot_gen_server` produced: a live, registered, mailbox-backed pid
@@ -264,7 +279,38 @@ pub fn spawn_gen_server<G: GenServer>(
     init_args: EtfTerm,
     runtime: &Handle,
 ) -> Result<ErlPid, GenServerError<SubstrateError>> {
-    let boot = boot_gen_server::<G>(sched, name, init_args)?;
+    spawn_gen_server_with_init::<G, _>(sched, name, runtime, || G::init(init_args))
+}
+
+/// Spawn a gen_server from an already constructed callback state.
+///
+/// This is the Rust-owned initialization path used by typed services. The
+/// service still follows the normal registration and drive-task lifecycle; it
+/// simply does not decode a BEAM init term first.
+pub(crate) fn spawn_gen_server_with_state<G: GenServer>(
+    sched: &mut Scheduler,
+    name: Atom,
+    state: G::State,
+    runtime: &Handle,
+) -> Result<ErlPid, GenServerError<SubstrateError>> {
+    spawn_gen_server_with_init::<G, _>(sched, name, runtime, || Ok(state))
+}
+
+/// Spawn a gen_server with an explicit fallible state constructor.
+///
+/// The constructor runs after the pid is named, matching the raw host's init
+/// ordering. A returned error or panic removes the name and process slot.
+pub(crate) fn spawn_gen_server_with_init<G, F>(
+    sched: &mut Scheduler,
+    name: Atom,
+    runtime: &Handle,
+    init: F,
+) -> Result<ErlPid, GenServerError<SubstrateError>>
+where
+    G: GenServer,
+    F: FnOnce() -> Result<G::State, EtfTerm>,
+{
+    let boot = boot_gen_server::<G, _>(sched, name, init)?;
     let pid = boot.pid.clone();
     // P2 exit-to-peers: the supervisor pid was minted before the task starts, so
     // a callback panic exits it abnormally with `{rust_panic, Msg}`.
@@ -309,7 +355,7 @@ pub fn spawn_hibernating_gen_server<G: Hibernate>(
     runtime: &Handle,
     hibernate_after: HibernateAfter,
 ) -> Result<ErlPid, GenServerError<SubstrateError>> {
-    let boot = boot_gen_server::<G>(sched, name, init_args)?;
+    let boot = boot_gen_server::<G, _>(sched, name, || G::init(init_args))?;
     let pid = boot.pid.clone();
     let exit_route = Some(crate::supervise::HostExitRoute {
         pid: boot.pid.clone(),

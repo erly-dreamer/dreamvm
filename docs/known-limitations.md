@@ -83,8 +83,8 @@ The Rust SDK is active pre-1.0 work. Important current limits include:
   calls;
 - some eval, import, and process-start errors still render BEAM exception terms
   instead of preserving structured class and reason values;
-- typed services currently require raw ETF init arguments and one fixed call,
-  cast, and info protocol per service.
+- typed services currently support one fixed call, cast, and info protocol per
+  service.
 
 The maintainer-level [Rust interop issue register](rust-interop/known-issues.md)
 contains the detailed evidence. The public surface remains subject to redesign

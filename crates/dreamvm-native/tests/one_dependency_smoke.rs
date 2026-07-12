@@ -247,18 +247,12 @@ mod end_to_end {
         pub b: i64,
     }
 
-    pub struct TypedCounter {
-        _state: i64,
-    }
+    pub struct TypedCounter;
 
     impl TypedGenServer for TypedCounter {
         type Call = AddPair;
         type Cast = AddPair;
         type Info = AddPair;
-
-        fn init(_args: EtfTerm) -> Result<Self, EtfTerm> {
-            Ok(Self { _state: 0 })
-        }
 
         fn handle_call(&mut self, req: AddPair) -> TypedCallReply<i64> {
             TypedCallReply::Reply(req.a + req.b)
@@ -326,7 +320,7 @@ mod end_to_end {
         let vm = dreamvm_test::LiveVm::headless();
         let node = vm.node().clone();
 
-        node.spawn_typed_gen_server::<TypedCounter>(atom("typed_counter"), EtfTerm::Nil)
+        node.spawn_typed_gen_server(atom("typed_counter"), TypedCounter)
             .expect("spawn typed counter through the Node");
 
         assert_eq!(

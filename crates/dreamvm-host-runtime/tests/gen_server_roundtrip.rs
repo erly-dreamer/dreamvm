@@ -459,6 +459,222 @@ fn init_failure_tears_down_and_frees_the_name() {
     drop(rt);
 }
 
+#[test]
+fn trap_exit_panic_does_not_allocate_a_process_slot() {
+    struct TrapExitPanics;
+    impl GenServer for TrapExitPanics {
+        type State = ();
+
+        fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
+            Ok(())
+        }
+
+        fn trap_exit() -> bool {
+            panic!("trap_exit failed")
+        }
+
+        fn handle_call(state: Self::State, _e: GenCallEnvelope) -> CallReply<Self::State> {
+            CallReply::Reply {
+                reply_term: EtfTerm::Nil,
+                state,
+            }
+        }
+
+        fn handle_cast(state: Self::State, _m: EtfTerm) -> CastReply<Self::State> {
+            CastReply::Continue { state }
+        }
+
+        fn handle_info(state: Self::State, _m: EtfTerm) -> InfoReply<Self::State> {
+            InfoReply::Continue { state }
+        }
+    }
+
+    let rt = runtime();
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let slots_before = sched.process_table().len();
+
+    let result = spawn_gen_server::<TrapExitPanics>(
+        &mut sched,
+        atom("trap_exit_panics"),
+        EtfTerm::Nil,
+        rt.handle(),
+    );
+
+    assert!(
+        matches!(
+            &result,
+            Err(erly_genserver_core::GenServerError::InitFailed { .. })
+        ),
+        "a trap_exit panic must become an init failure, got {result:?}"
+    );
+    assert_eq!(
+        sched.process_table().len(),
+        slots_before,
+        "trap_exit runs before process allocation, so its panic cannot leak a slot"
+    );
+    assert!(
+        sched
+            .process_table()
+            .whereis_name(&AtomIndex::pack(atom("trap_exit_panics"), 0, 0))
+            .is_none(),
+        "a trap_exit panic must not register the requested name"
+    );
+
+    drop(rt);
+}
+
+#[test]
+fn init_timeout_panic_cleans_up_and_the_name_can_be_reused() {
+    struct InitTimeoutPanics;
+    impl GenServer for InitTimeoutPanics {
+        type State = ();
+
+        fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
+            Ok(())
+        }
+
+        fn init_timeout(_state: &Self::State) -> Timeout {
+            panic!("init_timeout failed")
+        }
+
+        fn handle_call(state: Self::State, _e: GenCallEnvelope) -> CallReply<Self::State> {
+            CallReply::Reply {
+                reply_term: EtfTerm::Nil,
+                state,
+            }
+        }
+
+        fn handle_cast(state: Self::State, _m: EtfTerm) -> CastReply<Self::State> {
+            CastReply::Continue { state }
+        }
+
+        fn handle_info(state: Self::State, _m: EtfTerm) -> InfoReply<Self::State> {
+            InfoReply::Continue { state }
+        }
+    }
+
+    let rt = runtime();
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let slots_before = sched.process_table().len();
+
+    let result = spawn_gen_server::<InitTimeoutPanics>(
+        &mut sched,
+        atom("startup_retry"),
+        EtfTerm::Nil,
+        rt.handle(),
+    );
+
+    assert!(
+        matches!(
+            &result,
+            Err(erly_genserver_core::GenServerError::InitFailed { .. })
+        ),
+        "an init_timeout panic must become an init failure, got {result:?}"
+    );
+    assert_eq!(
+        sched.process_table().len(),
+        slots_before,
+        "an init_timeout panic after registration must free the process slot"
+    );
+    assert!(
+        sched
+            .process_table()
+            .whereis_name(&AtomIndex::pack(atom("startup_retry"), 0, 0))
+            .is_none(),
+        "an init_timeout panic must unregister the name"
+    );
+
+    let retry =
+        spawn_gen_server::<Counter>(&mut sched, atom("startup_retry"), EtfTerm::Nil, rt.handle())
+            .expect("the cleaned-up name can be reused");
+    assert_eq!(retry, whereis(&sched, "startup_retry"));
+    assert_eq!(
+        sched.process_table().len(),
+        slots_before + 1,
+        "only the successful retry should occupy a process slot"
+    );
+
+    drop(rt);
+}
+
+#[test]
+fn init_continue_panic_cleans_up_and_the_name_can_be_reused() {
+    struct InitContinuePanics;
+    impl GenServer for InitContinuePanics {
+        type State = ();
+
+        fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
+            Ok(())
+        }
+
+        fn init_continue(_state: &Self::State) -> Option<EtfTerm> {
+            panic!("init_continue failed")
+        }
+
+        fn handle_call(state: Self::State, _e: GenCallEnvelope) -> CallReply<Self::State> {
+            CallReply::Reply {
+                reply_term: EtfTerm::Nil,
+                state,
+            }
+        }
+
+        fn handle_cast(state: Self::State, _m: EtfTerm) -> CastReply<Self::State> {
+            CastReply::Continue { state }
+        }
+
+        fn handle_info(state: Self::State, _m: EtfTerm) -> InfoReply<Self::State> {
+            InfoReply::Continue { state }
+        }
+    }
+
+    let rt = runtime();
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let slots_before = sched.process_table().len();
+
+    let result = spawn_gen_server::<InitContinuePanics>(
+        &mut sched,
+        atom("continue_retry"),
+        EtfTerm::Nil,
+        rt.handle(),
+    );
+
+    assert!(
+        matches!(
+            &result,
+            Err(erly_genserver_core::GenServerError::InitFailed { .. })
+        ),
+        "an init_continue panic must become an init failure, got {result:?}"
+    );
+    assert_eq!(
+        sched.process_table().len(),
+        slots_before,
+        "an init_continue panic after registration must free the process slot"
+    );
+    assert!(
+        sched
+            .process_table()
+            .whereis_name(&AtomIndex::pack(atom("continue_retry"), 0, 0))
+            .is_none(),
+        "an init_continue panic must unregister the name"
+    );
+
+    let retry = spawn_gen_server::<Counter>(
+        &mut sched,
+        atom("continue_retry"),
+        EtfTerm::Nil,
+        rt.handle(),
+    )
+    .expect("the cleaned-up name can be reused");
+    assert_eq!(retry, whereis(&sched, "continue_retry"));
+    assert_eq!(
+        sched.process_table().len(),
+        slots_before + 1,
+        "only the successful retry should occupy a process slot"
+    );
+
+    drop(rt);
+}
+
 /// The init receive-timeout leg: a server that returns `{ok, State, Timeout}`
 /// from init (via `init_timeout`) fires `timeout` to handle_info before any
 /// message.

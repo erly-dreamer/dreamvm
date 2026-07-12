@@ -165,17 +165,13 @@ pub struct PoolManager {
     idle_timeouts: i64,
 }
 
-impl TypedGenServer for PoolManager {
-    type Call = PoolCall;
-    type Cast = PoolCast;
-    type Info = PoolInfo;
-
+impl PoolManager {
     /// `args` is whatever the Elixir child spec passed as `spawn_native`'s init
     /// argument. An integer names the capacity; anything else takes the default
     /// -- an `init` that crashed on a surprising arg would just make the demo's
     /// supervisor thrash, and the honest OTP behaviour for a missing option is a
     /// default, not a crash.
-    fn init(args: EtfTerm) -> Result<Self, EtfTerm> {
+    fn from_beam_args(args: EtfTerm) -> Result<Self, EtfTerm> {
         let capacity = match args {
             EtfTerm::SmallInteger(n) => i64::from(n),
             EtfTerm::Integer(n) => i64::from(n),
@@ -195,6 +191,12 @@ impl TypedGenServer for PoolManager {
             idle_timeouts: 0,
         })
     }
+}
+
+impl TypedGenServer for PoolManager {
+    type Call = PoolCall;
+    type Cast = PoolCast;
+    type Info = PoolInfo;
 
     fn handle_call(&mut self, request: PoolCall) -> TypedCallReply<PoolReply> {
         match request {
@@ -276,7 +278,11 @@ impl TypedGenServer for PoolManager {
 
 // The one line that makes the service spawnable from BEAM. Collected at link
 // time -- no first-party VM source names `PoolManager`.
-dreamvm_host_runtime::register_native_typed_gen_server!(pool_manager, PoolManager);
+dreamvm_host_runtime::register_native_typed_gen_server!(
+    pool_manager,
+    PoolManager,
+    PoolManager::from_beam_args
+);
 
 #[cfg(test)]
 mod tests {
@@ -287,7 +293,7 @@ mod tests {
     /// refuse the third document.
     #[test]
     fn the_third_document_is_refused_at_a_capacity_of_two() {
-        let mut manager = PoolManager::init(EtfTerm::SmallInteger(2)).expect("init");
+        let mut manager = PoolManager::from_beam_args(EtfTerm::SmallInteger(2)).expect("init");
         assert_eq!(manager.capacity, 2, "capacity comes from the init argument");
 
         match manager.handle_call(PoolCall::Reserve(1)) {
@@ -319,7 +325,7 @@ mod tests {
     /// Releasing a slot re-opens the gate.
     #[test]
     fn releasing_a_slot_admits_the_next_document() {
-        let mut manager = PoolManager::init(EtfTerm::SmallInteger(1)).expect("init");
+        let mut manager = PoolManager::from_beam_args(EtfTerm::SmallInteger(1)).expect("init");
         match manager.handle_call(PoolCall::Reserve(1)) {
             TypedCallReply::ReplyTimeout { .. } => {}
             _ => unreachable!(),
@@ -344,8 +350,8 @@ mod tests {
     /// real rather than a re-registration of the same process.
     #[test]
     fn each_init_reports_a_fresh_incarnation() {
-        let first = PoolManager::init(EtfTerm::Nil).expect("init");
-        let second = PoolManager::init(EtfTerm::Nil).expect("init");
+        let first = PoolManager::from_beam_args(EtfTerm::Nil).expect("init");
+        let second = PoolManager::from_beam_args(EtfTerm::Nil).expect("init");
         assert!(
             second.incarnation > first.incarnation,
             "a restart must be observable: {} then {}",
@@ -362,7 +368,7 @@ mod tests {
     /// so `init` floors it at one rather than trusting the child spec blindly.
     #[test]
     fn a_zero_capacity_child_spec_is_floored_at_one() {
-        let state = PoolManager::init(EtfTerm::SmallInteger(0)).expect("init");
+        let state = PoolManager::from_beam_args(EtfTerm::SmallInteger(0)).expect("init");
         assert_eq!(state.capacity, 1);
     }
 
@@ -371,7 +377,7 @@ mod tests {
     /// `{noreply, State, Timeout}` sugar the element's other half is.
     #[test]
     fn a_reap_reclaims_the_leaked_slot_and_arms_the_receive_timeout() {
-        let mut manager = PoolManager::init(EtfTerm::SmallInteger(1)).expect("init");
+        let mut manager = PoolManager::from_beam_args(EtfTerm::SmallInteger(1)).expect("init");
         match manager.handle_call(PoolCall::Reserve(1)) {
             // An admitted document arms the timeout: `{reply, R, S, Timeout}`.
             TypedCallReply::ReplyTimeout {
@@ -399,7 +405,7 @@ mod tests {
     /// the daemon forever.
     #[test]
     fn a_fired_receive_timeout_is_counted_and_does_not_re_arm() {
-        let mut manager = PoolManager::init(EtfTerm::Nil).expect("init");
+        let mut manager = PoolManager::from_beam_args(EtfTerm::Nil).expect("init");
         match manager.handle_info(PoolInfo::Timeout) {
             TypedAction::Continue => {
                 assert_eq!(manager.idle_timeouts, 1);

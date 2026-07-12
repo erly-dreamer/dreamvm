@@ -22,10 +22,6 @@ impl TypedGenServer for Counter {
     type Cast = Increment;
     type Info = Increment;
 
-    fn init(_args: EtfTerm) -> Result<Self, EtfTerm> {
-        Ok(Self { value: 0 })
-    }
-
     fn handle_call(&mut self, request: Self::Call) -> TypedCallReply<Count> {
         self.value += request.by;
         TypedCallReply::Reply(Count { value: self.value })
@@ -55,7 +51,7 @@ fn run() -> Result<Count, Box<dyn std::error::Error>> {
 
     // The service receives a normal BEAM pid. That same value is accepted by
     // the typed call API without an adapter or internal VM identity type.
-    let pid = node.spawn_typed_gen_server::<Counter>(name, EtfTerm::Nil)?;
+    let pid = node.spawn_typed_gen_server(name, Counter { value: 0 })?;
     let count = node.call_blocking(pid, Increment { by: 42 })?;
 
     dream.stop();

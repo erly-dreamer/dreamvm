@@ -113,12 +113,6 @@ pub trait TypedGenServer: Send + Sized + 'static {
     /// The typed info protocol (decoded from a plain inbound message).
     type Info: Decode;
 
-    /// Initialise the service state from `args`. `Ok(state)` starts the loop;
-    /// `Err(reason)` aborts before it (the name is unregistered, the slot freed)
-    /// -- OTP's `gen_server:init_it/6`. Args stay `erly_etf::Term`: init args
-    /// arrive from BEAM `start_link` and are not part of the typed protocol.
-    fn init(args: EtfTerm) -> Result<Self, EtfTerm>;
-
     /// Answer a decoded synchronous request.
     fn handle_call(
         &mut self,
@@ -171,13 +165,15 @@ pub trait TypedGenServer: Send + Sized + 'static {
 /// Adapts a [`TypedGenServer`] to the raw [`GenServer`] host.
 ///
 /// This type is normally used through [`spawn_typed_gen_server`].
-pub struct TypedAdapter<T>(PhantomData<T>);
+pub(crate) struct TypedAdapter<T>(PhantomData<T>);
 
 impl<T: TypedGenServer> GenServer for TypedAdapter<T> {
     type State = T;
 
-    fn init(args: EtfTerm) -> Result<Self::State, EtfTerm> {
-        T::init(args)
+    fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
+        Err(EtfTerm::Atom(Atom::known(
+            "typed_service_requires_constructor",
+        )))
     }
 
     fn trap_exit() -> bool {
@@ -248,10 +244,38 @@ impl<T: TypedGenServer> GenServer for TypedAdapter<T> {
 pub fn spawn_typed_gen_server<T: TypedGenServer>(
     sched: &mut Scheduler,
     name: Atom,
-    init_args: EtfTerm,
+    service: T,
     runtime: &Handle,
 ) -> Result<ErlPid, GenServerError<SubstrateError>> {
-    crate::spawn_gen_server::<TypedAdapter<T>>(sched, name, init_args, runtime)
+    crate::gen_server_host::spawn_gen_server_with_state::<TypedAdapter<T>>(
+        sched, name, service, runtime,
+    )
+}
+
+/// Spawn a typed service from BEAM init arguments.
+///
+/// This is the implementation seam used by
+/// [`register_native_typed_gen_server!`](crate::register_native_typed_gen_server).
+/// Rust callers should construct `T` normally and use
+/// [`spawn_typed_gen_server`] instead.
+#[doc(hidden)]
+pub fn spawn_registered_typed_gen_server<T, F>(
+    sched: &mut Scheduler,
+    name: Atom,
+    init_args: EtfTerm,
+    runtime: &Handle,
+    constructor: F,
+) -> Result<ErlPid, GenServerError<SubstrateError>>
+where
+    T: TypedGenServer,
+    F: FnOnce(EtfTerm) -> Result<T, EtfTerm>,
+{
+    crate::gen_server_host::spawn_gen_server_with_init::<TypedAdapter<T>, _>(
+        sched,
+        name,
+        runtime,
+        || constructor(init_args),
+    )
 }
 
 /// Convert an inbound `erly_etf::Term` payload to a DREAM term for decoding.

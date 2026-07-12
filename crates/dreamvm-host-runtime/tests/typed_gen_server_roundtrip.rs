@@ -20,7 +20,7 @@ use std::time::Duration;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
-    CastReply, HeadlessVm, InfoReply, TypedAction, TypedAdapter, TypedCallReply, TypedGenServer,
+    HeadlessVm, TypedAction, TypedCallReply, TypedGenServer, spawn_registered_typed_gen_server,
     spawn_typed_gen_server,
 };
 use dreamvm_messaging::Request;
@@ -29,7 +29,6 @@ use dreamvm_process::{ProcessStatus, RegName, SpawnOpts};
 use dreamvm_sched::Scheduler;
 use dreamvm_term::{AtomIndex, ReprView, Term as DreamTerm};
 use erly_etf::Term as EtfTerm;
-use erly_genserver_core::GenServer;
 use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
 use tokio::runtime::Runtime;
 
@@ -82,10 +81,6 @@ impl TypedGenServer for Calc {
     type Cast = Add;
     type Info = Add;
 
-    fn init(_args: EtfTerm) -> Result<Self, EtfTerm> {
-        Ok(Self { foreign_count: 0 })
-    }
-
     fn handle_call(&mut self, req: Add) -> TypedCallReply<(i64, i64)> {
         TypedCallReply::Reply((req.a + req.b, self.foreign_count))
     }
@@ -130,15 +125,6 @@ impl TypedGenServer for Session {
     type Call = Add;
     type Cast = Add;
     type Info = Add;
-
-    fn init(_args: EtfTerm) -> Result<Self, EtfTerm> {
-        Ok(Self {
-            state: SessionState {
-                hits: 3,
-                token: 999,
-            },
-        })
-    }
 
     fn handle_call(&mut self, _req: Add) -> TypedCallReply<(i64, i64)> {
         TypedCallReply::Reply((self.state.hits, 0))
@@ -223,6 +209,13 @@ fn send_gen_call(
     );
 }
 
+fn send_message(sched: &mut Scheduler, server: &ErlPid, message: DreamTerm) {
+    assert!(
+        sched.process_table_mut().send(server, message),
+        "the message must enqueue into the server's mailbox"
+    );
+}
+
 /// Poll `run_one` until the caller's mailbox holds the `{Mref, Reply}` reply,
 /// returning the `Reply` element; or `None` after `tries` slots (no reply).
 fn poll_reply(
@@ -286,8 +279,13 @@ fn raw_wire_gen_call_reaches_the_typed_service() {
     let rt = runtime();
     let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
-    let pid = spawn_typed_gen_server::<Calc>(&mut sched, atom("calc"), EtfTerm::Nil, rt.handle())
-        .expect("spawn calc");
+    let pid = spawn_typed_gen_server(
+        &mut sched,
+        atom("calc"),
+        Calc { foreign_count: 0 },
+        rt.handle(),
+    )
+    .expect("spawn calc");
     assert_eq!(
         pid,
         whereis(&sched, "calc"),
@@ -318,8 +316,13 @@ fn garbage_call_routes_to_handle_foreign_without_crashing() {
     let rt = runtime();
     let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
-    let pid = spawn_typed_gen_server::<Calc>(&mut sched, atom("calc"), EtfTerm::Nil, rt.handle())
-        .expect("spawn calc");
+    let pid = spawn_typed_gen_server(
+        &mut sched,
+        atom("calc"),
+        Calc { foreign_count: 0 },
+        rt.handle(),
+    )
+    .expect("spawn calc");
 
     // A call whose payload decodes as no protocol (`{bogus, "nope"}`).
     let garbage = DreamTerm::tuple(vec![
@@ -362,23 +365,68 @@ fn garbage_call_routes_to_handle_foreign_without_crashing() {
 
 #[test]
 fn foreign_casts_and_info_messages_preserve_updated_state() {
-    let service = Calc { foreign_count: 0 };
-    let message = EtfTerm::Atom(atom("bogus"));
+    let rt = runtime();
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let pid = spawn_typed_gen_server(
+        &mut sched,
+        atom("calc"),
+        Calc { foreign_count: 0 },
+        rt.handle(),
+    )
+    .expect("spawn calc");
 
-    let service = match <TypedAdapter<Calc> as GenServer>::handle_cast(service, message.clone()) {
-        CastReply::Continue { state } => state,
-        _ => panic!("a foreign cast should be dropped without stopping the service"),
-    };
-    assert_eq!(service.foreign_count, 1);
+    send_message(
+        &mut sched,
+        &pid,
+        DreamTerm::tuple(vec![atom_term("$gen_cast"), atom_term("bogus")]),
+    );
+    send_message(&mut sched, &pid, atom_term("also_bogus"));
 
-    let service = match <TypedAdapter<Calc> as GenServer>::handle_info(service, message) {
-        InfoReply::Continue { state } => state,
-        _ => panic!("a foreign info message should be dropped without stopping the service"),
-    };
+    let caller = spawn_caller(&mut sched);
+    let mref = ErlRef::new(atom(NODE), 0, &[10, 0, 0]).expect("ref");
+    send_gen_call(&mut sched, &pid, &caller, &mref, add_request(2, 3));
+    let reply = poll_reply(&mut sched, &caller, &mref, 400).expect("the service still replies");
+    let (sum, foreign_count) = sum_and_foreign(&reply);
+    assert_eq!(sum, 5);
     assert_eq!(
-        service.foreign_count, 2,
+        foreign_count, 2,
         "mutations made by handle_foreign must survive the raw adapter"
     );
+
+    drop(rt);
+}
+
+#[test]
+fn beam_constructor_failures_leave_the_name_available_for_retry() {
+    let rt = runtime();
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let name = atom("calc");
+    let name_index = AtomIndex::pack(name.clone(), 0, 0);
+
+    let failed = spawn_registered_typed_gen_server::<Calc, _>(
+        &mut sched,
+        name.clone(),
+        EtfTerm::Nil,
+        rt.handle(),
+        |_| Err(EtfTerm::Atom(atom("bad_init"))),
+    );
+    assert!(failed.is_err());
+    assert!(sched.process_table().whereis_name(&name_index).is_none());
+
+    let panicked = spawn_registered_typed_gen_server::<Calc, _>(
+        &mut sched,
+        name.clone(),
+        EtfTerm::Nil,
+        rt.handle(),
+        |_| panic!("constructor exploded"),
+    );
+    assert!(panicked.is_err());
+    assert!(sched.process_table().whereis_name(&name_index).is_none());
+
+    spawn_typed_gen_server(&mut sched, name, Calc { foreign_count: 0 }, rt.handle())
+        .expect("the same name can be used after both failed starts");
+
+    drop(rt);
 }
 
 /// (a) A native `Node::call` speaks the SAME `Add` type the service is written
@@ -387,8 +435,13 @@ fn foreign_casts_and_info_messages_preserve_updated_state() {
 fn native_node_call_speaks_the_same_protocol() {
     let rt = runtime();
     let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
-    spawn_typed_gen_server::<Calc>(&mut sched, atom("calc"), EtfTerm::Nil, rt.handle())
-        .expect("spawn calc");
+    spawn_typed_gen_server(
+        &mut sched,
+        atom("calc"),
+        Calc { foreign_count: 0 },
+        rt.handle(),
+    )
+    .expect("spawn calc");
 
     let vm = HeadlessVm::spawn(sched);
 
@@ -425,9 +478,18 @@ fn sys_get_state_returns_the_inspect_rendered_state() {
     let rt = runtime();
     let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
-    let pid =
-        spawn_typed_gen_server::<Session>(&mut sched, atom("session"), EtfTerm::Nil, rt.handle())
-            .expect("spawn session");
+    let pid = spawn_typed_gen_server(
+        &mut sched,
+        atom("session"),
+        Session {
+            state: SessionState {
+                hits: 3,
+                token: 999,
+            },
+        },
+        rt.handle(),
+    )
+    .expect("spawn session");
 
     let caller = spawn_caller(&mut sched);
     let tag = ErlRef::new(atom(NODE), 0, &[9, 0, 0]).expect("ref");

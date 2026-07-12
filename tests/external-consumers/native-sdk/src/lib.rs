@@ -98,14 +98,16 @@ pub struct Counter {
     calls: u64,
 }
 
+impl Counter {
+    fn from_beam_args(_args: EtfTerm) -> Result<Self, EtfTerm> {
+        Ok(Self { calls: 0 })
+    }
+}
+
 impl TypedGenServer for Counter {
     type Call = Ping;
     type Cast = Ping;
     type Info = Ping;
-
-    fn init(_args: EtfTerm) -> Result<Self, EtfTerm> {
-        Ok(Self { calls: 0 })
-    }
 
     fn handle_call(&mut self, request: Self::Call) -> TypedCallReply<Pong> {
         self.calls += 1;
@@ -127,7 +129,7 @@ impl TypedGenServer for Counter {
     }
 }
 
-register_native_typed_gen_server!(native_sdk_counter, Counter);
+register_native_typed_gen_server!(native_sdk_counter, Counter, Counter::from_beam_args);
 
 pub struct Watcher;
 
