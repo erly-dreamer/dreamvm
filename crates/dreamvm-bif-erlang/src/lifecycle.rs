@@ -209,6 +209,20 @@ pub fn update_node_pool_on(
     }
 }
 
+/// The current connected-node snapshot (visible + hidden names), for the native
+/// `Env::monitor_nodes` verb (v0.8 C7).
+///
+/// The same eventually-consistent VM node pool `erlang:nodes(connected)` reads,
+/// pushed by the daemon after each `poll_all` cycle. Empty on a non-distributed
+/// / escript VM. `dreamvm-interp`'s `ProcessImpl::monitor_nodes` calls this
+/// (interp -> bif-erlang is an allowed dep) rather than re-plumbing the pool
+/// through a scheduler context slot.
+pub fn connected_node_names() -> Vec<String> {
+    let mut names = read_visible_peers_bif();
+    names.extend(read_hidden_peers_bif());
+    names
+}
+
 /// Read the current visible-peer snapshot (names only, for use by BIF implementations).
 pub(crate) fn read_visible_peers_bif() -> Vec<String> {
     current_or_fallback()

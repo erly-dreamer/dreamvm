@@ -8436,6 +8436,26 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         }
     }
 
+    fn monitor_nodes(&mut self, ctx: &mut ProcessBifCtx<'_>) -> Vec<erly_symbols::NodeName> {
+        // Subscribe first (the flag the nodeup/nodedown fan-out replays, plus
+        // the native NODES classifier bit), THEN snapshot -- the P4
+        // subscribe-then-snapshot order that admits a duplicate but never a gap.
+        if let Some(proc) = ctx.table.get_mut(self.pid.inner()) {
+            proc.flags
+                .monitor_nodes_subscribe(dreamvm_process::MonitorNodesOpts::NATIVE_FULL);
+            proc.flags.arm_kernel(dreamvm_bif_traits::KernelMask::NODES);
+        } else {
+            return Vec::new();
+        }
+        // The connected-node snapshot the VM node pool holds (what
+        // `erlang:nodes(connected)` reads). A name the pool cannot parse as a
+        // node atom is dropped rather than surfaced malformed.
+        dreamvm_bif_erlang::lifecycle::connected_node_names()
+            .iter()
+            .filter_map(|name| erly_symbols::NodeName::parse(name).ok())
+            .collect()
+    }
+
     fn setup_closure_entry(
         &mut self,
         fun_term: &Term,
@@ -29658,6 +29678,54 @@ mod tests {
                 .rare_opt()
                 .is_some_and(|r| r.monitors_out.contains_key(&mref)),
             "env.monitor must route to ProcessTable::monitor (monitors_out records the ref)"
+        );
+    }
+
+    // C7: the `monitor_nodes` Env verb routes through `ProcessImpl` to arm the
+    // node-topology subscription flag + the native NODES classifier bit on the
+    // real process, and returns the connected-node snapshot read from the VM
+    // node pool (subscribe-then-snapshot).
+    #[test]
+    fn monitor_nodes_verb_arms_flag_and_mask_and_snapshots_the_pool() {
+        use dreamvm_process::{MonitorNodesOpts, ProcessTable, SpawnOpts};
+
+        // Seed the VM node pool (what `erlang:nodes(connected)` reads); nextest's
+        // process-per-test isolation keeps this global from leaking across tests.
+        dreamvm_bif_erlang::lifecycle::update_node_pool(
+            vec![("worker@host".to_owned(), 1)],
+            vec![("hidden@host".to_owned(), 2)],
+        );
+
+        let atom_table = std::sync::Arc::new(make_atom_table());
+        let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
+        let caller_erl = process_table.spawn(SpawnOpts::default());
+        let process_bif_table = ProcessBifTable::new();
+        let mut process = Process::new(Pid::new(caller_erl.clone()));
+
+        let snapshot = {
+            let mut ctx =
+                ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+            let mut env =
+                dreamvm_bif_traits::Env::new_bif(&mut process, &mut ctx, caller_erl.clone());
+            env.monitor_nodes()
+        };
+
+        let flags = &process_table.get(&caller_erl).unwrap().flags;
+        assert!(
+            flags.monitor_nodes.contains(&MonitorNodesOpts::NATIVE_FULL),
+            "the verb records the full-info monitor_nodes subscription the fan-out replays"
+        );
+        assert!(
+            flags
+                .kernel_mask
+                .contains(dreamvm_bif_traits::KernelMask::NODES),
+            "the verb arms the NODES classifier bit"
+        );
+
+        let names: Vec<&str> = snapshot.iter().map(|n| n.as_str()).collect();
+        assert!(
+            names.contains(&"worker@host") && names.contains(&"hidden@host"),
+            "the snapshot carries both visible and hidden connected nodes: {names:?}"
         );
     }
 

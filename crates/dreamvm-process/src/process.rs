@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use arc_swap::ArcSwap;
 
+use dreamvm_bif_traits::KernelMask;
 use dreamvm_error::Exception;
 use dreamvm_gc::ProcessHeap;
 use dreamvm_term::{AtomIndex, Pid, ReprView, Term};
@@ -602,6 +603,20 @@ impl MonitorNodesOpts {
         reason: false,
     };
 
+    /// The subscription the native `Env::monitor_nodes` verb installs (v0.8 C7):
+    /// the legacy proplist Info form with every association visible
+    /// (`connection_id` + `node_type` for both visible and hidden peers +
+    /// `nodedown_reason`), so a native subscriber's `Delivery::NodeUp` /
+    /// `NodeDown` carries a fully-populated `NodeInfo`. Proplist (not map) form
+    /// because the native classifier decodes either but the proplist is the
+    /// legacy default; `node_type: All` so hidden nodes are also delivered.
+    pub const NATIVE_FULL: Self = Self {
+        info_map: false,
+        conn_id: true,
+        node_type: NodeTypeOpt::All,
+        reason: true,
+    };
+
     /// True when the whole opts bitmask is zero -- OTP's `!opts` test that
     /// selects the bare 2-tuple `{nodeup|nodedown, Node}` shape.
     ///
@@ -718,6 +733,20 @@ pub struct ProcessFlags {
     /// `erts/emulator/beam/bif.c::process_flag_2` `am_monitor_nodes` arm
     /// (prior-count return).
     pub monitor_nodes: Vec<MonitorNodesOpts>,
+
+    /// The kernel-event sources this process has opted into (v0.8 C7).
+    ///
+    /// One bit per source (OS signals / node topology / pg membership), set by
+    /// the native `Env` verbs (`trap_signal` / `monitor_nodes` / `pg_monitor`).
+    /// The native receive machinery reads it to decide whether a kernel wire
+    /// shape classifies as a [`dreamvm_bif_traits::KernelMask`]-gated
+    /// `Delivery` arm or falls through to the ordinary open-world path --
+    /// nothing arrives unrequested (`docs/rust-interop/04-messaging.md`).
+    ///
+    /// Distinct from `monitor_nodes` above: that vec carries the OTP
+    /// per-subscription Info-shape options the fan-out replays; this mask is the
+    /// native-side "is the NODES source armed at all" bit the classifier reads.
+    pub kernel_mask: KernelMask,
 
     /// Per-process trace flags set by `erlang:trace/3`.
     ///
@@ -1368,6 +1397,7 @@ impl Default for ProcessFlags {
             async_dist: false,
             sensitive: false,
             monitor_nodes: Vec::new(),
+            kernel_mask: KernelMask::EMPTY,
             trace_flags: 0,
             tracer: None,
             error_handler: None,
@@ -1420,6 +1450,17 @@ impl ProcessFlags {
             self.monitor_nodes.remove(idx);
         }
         prev
+    }
+
+    /// Arm a kernel-event source: set its [`KernelMask`] bit so the native
+    /// receive machinery classifies that source's wire shape (v0.8 C7).
+    pub fn arm_kernel(&mut self, source: KernelMask) {
+        self.kernel_mask = self.kernel_mask.with(source);
+    }
+
+    /// Disarm a kernel-event source: clear its [`KernelMask`] bit.
+    pub fn disarm_kernel(&mut self, source: KernelMask) {
+        self.kernel_mask = self.kernel_mask.without(source);
     }
 }
 

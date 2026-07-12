@@ -11,7 +11,7 @@
 
 use dreamvm_error::Exception;
 use dreamvm_term::Term;
-use erly_symbols::{Atom, Pid, Ref};
+use erly_symbols::{Atom, NodeName, Pid, Ref};
 
 mod env;
 mod kernel;
@@ -345,6 +345,18 @@ pub trait BifProcess {
         _priority: crate::Priority,
     ) -> crate::Priority {
         crate::Priority::Normal
+    }
+
+    /// Arm node-topology delivery for the executing process and return the
+    /// current connected-node snapshot (the substrate op backing
+    /// [`Env::monitor_nodes`], v0.8 C7). Default: empty (no scheduler context).
+    /// `ProcessImpl<P>` records the `monitor_nodes` subscription (full-info
+    /// form), sets the [`KernelMask::NODES`] bit, then snapshots the connected
+    /// nodes -- subscribe-then-snapshot, so a node that comes up in the race
+    /// appears in BOTH the snapshot and a delivered `nodeup` (a harmless
+    /// duplicate) but never in NEITHER (no gap).
+    fn monitor_nodes(&mut self, _ctx: &mut Self::Ctx<'_>) -> Vec<NodeName> {
+        Vec::new()
     }
 
     // NOTE: `spawn` is intentionally NOT a verb here. Native-process spawn

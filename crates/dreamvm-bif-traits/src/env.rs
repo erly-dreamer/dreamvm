@@ -40,7 +40,7 @@
 
 use dreamvm_error::Exception;
 use dreamvm_term::Term;
-use erly_symbols::{Atom, Pid, Ref};
+use erly_symbols::{Atom, NodeName, Pid, Ref};
 
 use crate::BifProcess;
 use crate::pole::{CanSuspend, IsSuspendable, NoSuspend, Pole};
@@ -355,5 +355,22 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
     #[inline]
     pub fn set_priority(&mut self, priority: Priority) -> Priority {
         self.proc.set_priority(&mut *self.ctx, priority)
+    }
+
+    // --- kernel-event subscriptions (C7) ---------------------------------
+
+    /// Subscribe the executing process to node topology, delivered as
+    /// [`KernelMask::NODES`]-gated `Delivery::NodeUp` / `NodeDown` messages, and
+    /// return the current connected-node snapshot (`net_kernel:monitor_nodes/2`
+    /// with the full-info options).
+    ///
+    /// Subscribe-then-snapshot: a node that connects during the call may appear
+    /// in both the returned snapshot and a delivered `nodeup` (a harmless
+    /// duplicate); none is ever missed. Idempotent at the mask level -- calling
+    /// twice arms the same bit -- but each call records a subscription, matching
+    /// OTP's per-call `monitor_nodes` semantics.
+    #[inline]
+    pub fn monitor_nodes(&mut self) -> Vec<NodeName> {
+        self.proc.monitor_nodes(&mut *self.ctx)
     }
 }
