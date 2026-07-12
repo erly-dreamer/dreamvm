@@ -1774,6 +1774,8 @@ dependencies = [
  "corosensei",
  "dreamvm-error",
  "dreamvm-term",
+ "erly-symbols",
+ "futures-util",
 ]
 
 [[package]]

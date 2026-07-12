@@ -1,0 +1,151 @@
+//! The ambient per-poll fiber channel (the resume protocol's transport).
+//!
+//! Mirrors the shipped per-poll ambient-arena mechanism (`#47`:
+//! `set_current_arena` before the poll, cleared after): the POLLER -- which
+//! holds `&mut Process` -- installs this thread-local channel around each
+//! poll of a fiber-carrying trap; the fiber's suspend verbs, running INSIDE
+//! that poll on the coroutine stack, read their completion payload from it
+//! and write their park DESIRE to it. The future itself never touches the
+//! `Process`; the poller applies the desire to process state after a
+//! `Pending` poll (ADR 0031 mailbox-await, timer arm, ...), exactly as A5's
+//! scheduler-side resolution already works.
+//!
+//! Plain `thread_local` + `RefCell`: fibers poll at slot cadence, so there
+//! is no perf case for raw pointers here, and the slot is empty except
+//! inside a fiber poll on the owning scheduler thread.
+
+use std::cell::RefCell;
+
+use dreamvm_term::Term;
+
+/// What the parked verb's completion delivers INTO a resume: the payload the
+/// scheduler resolved on the fiber's behalf while it was parked.
+#[derive(Debug)]
+pub enum Resume {
+    /// First poll: no verb is parked; the body (or its next segment) just runs.
+    Start,
+    /// A mailbox await resolved: the message the scheduler's slot-entry
+    /// `take_matching` removed from the inbox (ADR 0031), already detached
+    /// (the fiber tier spawns with `message_queue_data = off_heap`).
+    Message(Term),
+    /// A deadline-bearing await expired with no match.
+    TimedOut,
+    /// A timer (`sleep`) fired.
+    TimerFired,
+}
+
+/// What a suspending verb asks the POLLER to arm before parking: the park
+/// desire, applied to `Process` state by the code that holds `&mut Process`.
+#[derive(Debug)]
+pub enum Desire {
+    /// Park on the mailbox until any message arrives (the `recv` family;
+    /// the ref-scan + deadline forms are added with `recv_refs`).
+    MailboxAny,
+    /// Park until the timer fires (`sleep`).
+    SleepMs(u64),
+}
+
+thread_local! {
+    /// The per-poll slot. `None` outside a fiber poll; `Some` only between
+    /// the poller's install and clear on the owning scheduler thread.
+    static FIBER_CHANNEL: RefCell<Option<ChannelState>> = const { RefCell::new(None) };
+}
+
+#[derive(Debug)]
+struct ChannelState {
+    resume: Option<Resume>,
+    desire: Option<Desire>,
+}
+
+/// Poller side: install the channel with the resume payload for this poll.
+/// Call immediately before polling a fiber-carrying trap, on the owning
+/// scheduler thread. Panics if a channel is already installed (nested fiber
+/// polls cannot happen: one scheduler thread polls one trap at a time).
+pub fn install(resume: Resume) {
+    FIBER_CHANNEL.with(|c| {
+        let mut slot = c.borrow_mut();
+        assert!(
+            slot.is_none(),
+            "fiber channel already installed: nested fiber polls are impossible \
+             by construction (one scheduler thread, one trap poll at a time)"
+        );
+        *slot = Some(ChannelState {
+            resume: Some(resume),
+            desire: None,
+        });
+    });
+}
+
+/// Poller side: tear the channel down after the poll, returning the park
+/// desire the verb wrote (if the poll returned `Pending`). Always call in a
+/// matched pair with [`install`], including on the panic path (the caller
+/// wraps the poll in `catch_unwind` and clears in both arms).
+pub fn take_down() -> Option<Desire> {
+    FIBER_CHANNEL.with(|c| c.borrow_mut().take().and_then(|s| s.desire))
+}
+
+/// Verb side (inside the poll, on the coroutine stack; the `Fiber` handle
+/// consumes these -- public so the handle and the crate integration tests
+/// share one surface): take this resume's
+/// completion payload. Panics outside an installed channel -- a suspend verb
+/// running outside a fiber poll is a wiring bug, never user error.
+pub fn take_resume() -> Resume {
+    FIBER_CHANNEL.with(|c| {
+        c.borrow_mut()
+            .as_mut()
+            .expect("fiber verb ran outside an installed fiber channel")
+            .resume
+            .take()
+            .expect("resume payload already taken this poll")
+    })
+}
+
+/// Verb side: record the park desire for the poller to apply, then the verb
+/// yields. Panics outside an installed channel (wiring bug) or if a desire
+/// was already recorded this poll (one park per poll by construction).
+pub fn record_desire(desire: Desire) {
+    FIBER_CHANNEL.with(|c| {
+        let mut slot = c.borrow_mut();
+        let state = slot
+            .as_mut()
+            .expect("fiber verb ran outside an installed fiber channel");
+        assert!(
+            state.desire.is_none(),
+            "a park desire was already recorded this poll (one park per poll)"
+        );
+        state.desire = Some(desire);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_take_resume_record_desire_round_trip() {
+        install(Resume::Start);
+        assert!(matches!(take_resume(), Resume::Start));
+        record_desire(Desire::SleepMs(5));
+        let desire = take_down();
+        assert!(matches!(desire, Some(Desire::SleepMs(5))));
+        // The slot is empty again: a fresh install succeeds.
+        install(Resume::TimerFired);
+        assert!(matches!(take_resume(), Resume::TimerFired));
+        assert!(take_down().is_none(), "no desire recorded => None");
+    }
+
+    #[test]
+    fn a_completed_poll_leaves_no_desire() {
+        install(Resume::Message(Term::int(1)));
+        let _ = take_resume();
+        // The body completed without parking: no desire.
+        assert!(take_down().is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "already installed")]
+    fn nested_install_is_a_loud_bug() {
+        install(Resume::Start);
+        install(Resume::Start);
+    }
+}

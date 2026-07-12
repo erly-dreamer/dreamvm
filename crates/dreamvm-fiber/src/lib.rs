@@ -22,8 +22,14 @@
 //! AwaitMailbox, sleep -> timer, call -> gen_call + refs await, eval ->
 //! HostOp::Eval), the R5 pin, and the panic/kill paths.
 
-// The ONE unsafe this crate will carry is the pinning-justified
+// The ONE unsafe this crate carries is the pinning-justified
 // `unsafe impl Send` on the dedicated fiber-future newtype (ADR 0032),
-// scoped to its own module with debug thread-identity assertions. Until
-// that module lands, the crate denies unsafe outright.
+// scoped to `future.rs` (module-level `allow` with the audit in its
+// docs + debug thread-identity assertions). Everything else denies.
 #![deny(unsafe_code)]
+
+pub mod channel;
+pub mod future;
+
+pub use channel::{Desire, Resume};
+pub use future::{FiberFuture, FiberOutcome};
