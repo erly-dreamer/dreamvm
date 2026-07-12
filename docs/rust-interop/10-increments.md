@@ -445,6 +445,28 @@ sequences them.
   the runtime owns (signal server, nodes monitor, pg monitor
   protocol); each source opt-in; the multi_call scatter/gather helper
   rides along. [M]
+  STATUS 2026-07-12 PARTIAL (P1-P4 + P7 landed; pg + verb-await deferred).
+  Landed: the `Delivery::{Signal, NodeUp, NodeDown, PgJoin, PgLeave}`
+  vocabulary + `KernelMask` + `classify_with_kernel` (mask-gated: a kernel
+  shape classifies as its arm ONLY when the process armed that source; `Sig` /
+  `KernelMask` live in `dreamvm-bif-traits` so `ProcessFlags` and the Env verbs
+  can name them); `kernel_mask` on `ProcessFlags`; `Env::monitor_nodes()`
+  (arms NODES + full-info subscription + connected-node snapshot via a pub
+  `dreamvm_bif_erlang::lifecycle::connected_node_names`, no ctx slot);
+  `Env::trap_signal(Sig)` + the scheduler signal fan-out (subscriber registry +
+  pending-arm list on `ProcessTable`, `arm_signal_watcher` reusing the
+  `os:set_signal` producer, the drain delivering `{notify, Sig}` to native subs
+  alongside the unchanged `erl_signal_server` path); and `Node::multi_call`
+  (async scatter/gather over `Node::call`, single deadline, `(replies, failed)`).
+  Deferred to the Phase-D fiber-await tier: `pg_monitor` (returning the snapshot
+  synchronously needs the in-scheduler gen_call await -- the same primitive that
+  moved multi_call to the off-VM `Node::call` tier; the classify PG-delta path
+  is already done) and the scheduler-owned `PgHostEvents` drain. pg production
+  install is still absent in BOTH worlds (daemon serves pg via loaded
+  `pg.beam` bytecode -- VERIFIED: `bif-pg` is not a dep of cli/interp/sched;
+  headless would need the native host), so the P6 mint-first + `HostExitRoute`
+  restructure of `PgHostHandle::spawn` (closing A1) is bounded but touches only
+  test-only pg-host code and is held pending a pg install / the fiber tier. [M]
 
 ## Phase D -- tiers
 

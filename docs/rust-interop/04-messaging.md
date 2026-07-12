@@ -204,6 +204,21 @@ natural fourth member; they are adjudicated in `open-questions.md`
 since the async tier's tokio idiom already covers raw throughput
 shapes.)
 
+**C7 landed shape (2026-07-12).** Signals and node topology landed as above,
+with two refinements the illustration predates: `trap_signal` is infallible
+(`env.trap_signal(Sig)`, no `?` -- arming records the subscription and the
+scheduler arms the OS watcher; there is no verb-time failure), and `Sig` /
+`KernelMask` live in `dreamvm-bif-traits` (the lowest layer `ProcessFlags` and
+the Env verbs share) rather than in the messaging crate, which re-exports them.
+`pg_monitor` is DEFERRED to the Phase-D fiber-await tier: returning the group
+snapshot synchronously needs the in-scheduler gen_call await (the same
+primitive that lands `multi_call`'s in-scheduler form; the off-VM
+`Node::multi_call` shipped instead). The pg DELTA path is already live -- a
+native process armed via the PG mask classifies an incoming `{Ref, join|leave,
+Group, Pids}` as `Delivery::PgJoin`/`PgLeave` today; only the verb that issues
+the `{monitor, Group}` gen_call and awaits its snapshot waits on the fiber
+tier. See `10-increments.md` C7 STATUS.
+
 ## Receive idioms (documented, not primitives)
 
 - **Idle timeout (the `{noreply, State, Timeout}` analog):** the fiber
