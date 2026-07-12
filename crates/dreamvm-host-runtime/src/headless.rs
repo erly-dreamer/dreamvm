@@ -95,7 +95,15 @@ impl HeadlessVm {
     /// this VM (`stop()`/`Drop` joins the scheduler thread but does NOT tear down
     /// the lent runtime -- the host owns it).
     pub fn spawn_with_handle(scheduler: Scheduler, handle: tokio::runtime::Handle) -> Self {
-        Self::spawn_inner(scheduler, handle, None, DEFAULT_THREAD_CEILING)
+        Self::spawn_with_handle_and_thread_ceiling(scheduler, handle, DEFAULT_THREAD_CEILING)
+    }
+
+    pub(crate) fn spawn_with_handle_and_thread_ceiling(
+        scheduler: Scheduler,
+        handle: tokio::runtime::Handle,
+        thread_ceiling: usize,
+    ) -> Self {
+        Self::spawn_inner(scheduler, handle, None, thread_ceiling)
     }
 
     /// Shared spine: clone the `Node`'s senders, then drive the scheduler on a
@@ -151,7 +159,7 @@ impl HeadlessVm {
         self.stop_and_join();
     }
 
-    fn stop_and_join(&mut self) {
+    pub(crate) fn stop_and_join(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();

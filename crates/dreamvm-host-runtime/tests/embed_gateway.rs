@@ -15,7 +15,7 @@
 //! running scheduler thread, the two runtime-ownership modes both serve calls, and
 //! the one-`Dream`-per-process rule refuses a concurrent second boot.
 
-use dreamvm_host_runtime::{BootError, Dream, DreamConfig};
+use dreamvm_host_runtime::{BootError, Dream, DreamConfig, ProcessSpec, SpawnProcessError};
 use dreamvm_messaging::Request;
 use dreamvm_nif::{Decode, Encode};
 use erly_etf::Term as EtfTerm;
@@ -155,6 +155,52 @@ fn embedded_dream_on_a_lent_runtime_serves_a_call() {
     });
 }
 
+#[test]
+fn lent_runtime_honors_the_configured_thread_ceiling() {
+    let _vm = exclusive_vm();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("test runtime");
+
+    runtime.block_on(async {
+        let dream = Dream::start(
+            DreamConfig::headless()
+                .tokio_handle(tokio::runtime::Handle::current())
+                .thread_ceiling(1),
+        )
+        .expect("headless boot on a lent runtime");
+
+        tokio::task::spawn_blocking(move || {
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let first = ProcessSpec::thread(atom("first"), move |mut ctx| {
+                ctx.ready();
+                let _ = release_rx.recv();
+                Ok(())
+            });
+            dream
+                .node()
+                .spawn_thread(first)
+                .expect("first thread starts");
+
+            let overflow = ProcessSpec::thread(atom("overflow"), |mut ctx| {
+                ctx.ready();
+                Ok(())
+            });
+            assert!(matches!(
+                dream.node().spawn_thread(overflow),
+                Err(SpawnProcessError::PoolSaturated)
+            ));
+
+            release_tx.send(()).expect("release first thread");
+            dream.stop();
+        })
+        .await
+        .expect("blocking task joins");
+    });
+}
+
 /// Clean teardown: [`Dream::stop`] joins the scheduler thread synchronously, so
 /// no `dreamvm-headless` thread survives a start/stop round trip. Counting live
 /// threads by name is exact here -- the scheduler thread is deterministically
@@ -242,4 +288,56 @@ fn second_concurrent_start_is_refused_then_permitted_after_stop() {
     // Sequential start-after-stop is permitted.
     let second = Dream::start(DreamConfig::headless()).expect("boot after the first stopped");
     second.stop();
+}
+
+#[test]
+fn teardown_keeps_the_process_guard_until_the_scheduler_joins() {
+    let _vm = exclusive_vm();
+    let dream = Dream::start(DreamConfig::headless()).expect("first boot");
+    let node = dream.node().clone();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+    let blocker = ProcessSpec::sync(atom("teardown_blocker"), move |fiber| {
+        let _ = fiber.recv::<i64>();
+        entered_tx.send(()).expect("report scheduler entry");
+        release_rx.recv().expect("release scheduler");
+        Ok(())
+    });
+    let pid = node.spawn_sync(blocker).expect("spawn blocking fiber");
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("test runtime");
+    runtime
+        .block_on(node.send(pid, &1_i64))
+        .expect("wake blocking fiber");
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("fiber entered scheduler");
+
+    let teardown = std::thread::spawn(move || drop(dream));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
+    let mut overlapping = None;
+    while std::time::Instant::now() < deadline {
+        match Dream::start(DreamConfig::headless()) {
+            Err(BootError::AlreadyRunning) => std::thread::yield_now(),
+            Err(other) => panic!("unexpected boot error during teardown: {other:?}"),
+            Ok(second) => {
+                overlapping = Some(second);
+                break;
+            }
+        }
+    }
+
+    release_tx.send(()).expect("release scheduler");
+    teardown.join().expect("teardown thread joins");
+    if let Some(second) = overlapping {
+        second.stop();
+        panic!("a second Dream started before the first scheduler joined");
+    }
+
+    let next = Dream::start(DreamConfig::headless()).expect("boot after teardown");
+    next.stop();
 }

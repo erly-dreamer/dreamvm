@@ -1,10 +1,7 @@
-//! Embedded mode (v0.8 E7): DREAM as a crate a Rust binary links.
+//! Run a headless DREAM VM inside a Rust program.
 //!
-//! Every other interop chapter assumes consumer code compiles INTO the `dreamvm`
-//! binary. This one is the inverse deployment `14-embedding.md` ratifies: **DREAM
-//! links INTO a Rust binary the way SQLite links into an app.** The host owns
-//! `main()` and process lifetime; [`Dream`] is a value whose [`Dream::stop`] (and
-//! [`Drop`], as the loud fallback) runs the shutdown.
+//! The host owns `main()` and process lifetime. [`Dream`] owns the scheduler
+//! thread, and [`Dream::node`] provides the typed handle used to call into it.
 //!
 //! ```no_run
 //! use dreamvm_host_runtime::{Dream, DreamConfig};
@@ -16,53 +13,31 @@
 //!     // ... the host app runs; Rust processes spawn via `node.spawn_*`,
 //!     //     native gen_servers supervise, typed calls route ...
 //!
-//!     dream.stop(); // graceful: join the scheduler thread, tear the runtime down
+//!     dream.stop(); // join the scheduler thread and release the owned runtime
 //!     Ok(())
 //! }
 //! ```
 //!
-//! # What this promotes
+//! # Boot profile
 //!
-//! [`Dream::start`] is the production constructor: it composes the layer-7 boot
-//! wiring (`dreamvm::Vm::build_persistent_scheduler` -- code path, loaded modules,
-//! OTP logger ETS) with the layer-8 persistent wrapper ([`HeadlessVm`]) that keeps
-//! the scheduler alive on its own thread and hands back a [`Node`]. The mechanics
-//! are unchanged from `HeadlessVm`; embedding adds a config surface and lifecycle
-//! contract, not a new runtime.
+//! [`Dream::start`] currently supports the headless profile only: one scheduler,
+//! no distribution, EPMD, signal handling, or full OTP application boot. Add
+//! OTP-style library directories with [`DreamConfig::erl_libs`] when BEAM modules
+//! need to be loadable.
 //!
-//! # The two runtime-ownership modes (inherited verbatim from [`HeadlessVm`])
+//! # Runtime ownership
 //!
-//! Both first-class, chosen by whether the config carries a tokio handle:
+//! DREAM owns a Tokio runtime by default. A host may lend one with
+//! [`DreamConfig::tokio_handle`]; that runtime must outlive the [`Dream`]. DREAM
+//! does not replace the host's global allocator.
 //!
-//! - **DREAM owns its runtime** (default; [`DreamConfig::headless`] with no
-//!   handle): zero assumptions about the host, torn down at [`Dream::stop`].
-//! - **The host lends a runtime** ([`DreamConfig::tokio_handle`]): the
-//!   embedded-in-an-async-app case. DREAM's tasks land on the host's runtime,
-//!   whose shutdown ordering MUST outlive `stop()` (stated, not discovered).
+//! # Limits
 //!
-//! # The idle-cost contract
-//!
-//! An embedded DREAM the host is not currently calling costs a memory floor and
-//! binary size, never host-path performance: no hooks in host code paths (nothing
-//! the host does routes through the VM unless it calls in), and -- critically --
-//! **no global-allocator takeover**. This module lives in `dreamvm-host-runtime`
-//! (which sets no `#[global_allocator]`), NOT in `dreamvm-cli` (which does, as a
-//! *binary* default). The host's allocator choice stands. See the E7 report for
-//! the crate-home derivation.
-//!
-//! # Honest limits (v1)
-//!
-//! - **One [`Dream`] per process.** Per-VM statics (the atom registry,
-//!   persistent-term, immediate-atom table) make concurrent multi-instance a real
-//!   project, not a flag: a second [`Dream::start`] while one is live returns
-//!   [`BootError::AlreadyRunning`]. A sequential start-after-stop is permitted --
-//!   the statics are quiescent once the first `Dream` has stopped.
-//! - **Headless profile only, this increment.** [`DreamConfig::headless`] is the
-//!   "Lua mode": embedded logic + native supervision, no distribution, no EPMD.
-//!   The full-cluster-citizen profile (`DreamConfig::node`) needs the daemon's
-//!   distribution wiring, which the promoted headless seam deliberately excludes
-//!   (`headless.rs`: "minus distribution / EPMD / signal handling"). It is not
-//!   faked here; see the E7 report.
+//! - One [`Dream`] per process. A second live instance returns
+//!   [`BootError::AlreadyRunning`].
+//! - [`Dream::stop`] performs runtime teardown, not an OTP supervision-tree
+//!   shutdown. Stop application processes explicitly when termination callbacks
+//!   or child shutdown policies matter.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -70,31 +45,25 @@ use crate::headless::HeadlessVm;
 use crate::node::Node;
 use crate::process_tier::DEFAULT_THREAD_CEILING;
 
-/// Process-global guard enforcing the one-`Dream`-per-process rule. Set on a
-/// successful [`Dream::start`], cleared when the [`Dream`] is dropped (via
-/// [`Dream::stop`] or the fallback [`Drop`]). A concurrent second start observes
-/// `true` and is refused; a sequential start after the first has stopped succeeds.
+/// Process-global guard enforcing the one-`Dream`-per-process rule.
+///
+/// The guard remains set until the scheduler has stopped and joined. This keeps
+/// a racing [`Dream::start`] from overlapping with teardown of the previous VM.
 static DREAM_RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// Why an embedded [`Dream::start`] refused to boot.
 #[derive(Debug, thiserror::Error)]
 pub enum BootError {
-    /// The binary was compiled with `panic = "abort"`. The native-call contract
-    /// rides unwinding -- a Rust panic inside a `#[bif]` body or a native process
-    /// must unwind to the catch at the call boundary, not abort the whole VM
-    /// (05-lifecycle.md). This is the same refusal `dreamvm build` makes at
-    /// generation time, checked here at `Dream::start` for an embedder compiling
-    /// their own binary.
+    /// The binary was compiled with `panic = "abort"`. Native panic isolation
+    /// requires unwinding at the call boundary.
     #[error(
         "DREAM refuses to start under panic=abort: the native-call contract \
-         requires unwinding (05-lifecycle.md). Remove `-C panic=abort` from \
+         requires unwinding. Remove `-C panic=abort` from \
          RUSTFLAGS and set `panic = \"unwind\"` in your binary's release profile."
     )]
     PanicAbort,
 
-    /// A [`Dream`] is already running in this process. Per-VM statics make
-    /// concurrent multi-instance a real project, not a flag (14-embedding.md's
-    /// known-limitations posture); stop the live one first, or run a single VM.
+    /// A [`Dream`] is already running or shutting down in this process.
     #[error(
         "a DREAM VM is already running in this process (one Dream per process; \
          stop the live one before starting another)"
@@ -108,20 +77,14 @@ pub enum BootError {
     BootPanicked,
 }
 
-/// The boot profile: which substrate a [`Dream`] brings up.
-///
-/// Only the headless profile ships this increment. The full-cluster-citizen
-/// (`node`) profile is deliberately absent, not stubbed -- it needs distribution
-/// machinery the promoted headless seam excludes (see the module docs + E7 report).
+/// The boot profile used by a [`Dream`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BootProfile {
-    /// No distribution, no EPMD, minimal boot set: embedded logic + native
-    /// supervision only. The "Lua mode" (14-embedding.md rung 1).
+    /// One scheduler without distribution, EPMD, or signal handling.
     Headless,
 }
 
-/// Programmatic boot configuration for [`Dream::start`] -- the config STRUCT is
-/// the `dream.toml` schema reached in code (14-embedding.md).
+/// Programmatic boot configuration for [`Dream::start`].
 ///
 /// Construct a profile (`DreamConfig::headless()`), then layer knobs with the
 /// builder methods.
@@ -131,7 +94,7 @@ pub struct DreamConfig {
     /// A host-lent tokio runtime handle. `Some` selects the host-owns-the-runtime
     /// mode; `None` (default) makes DREAM own its runtime.
     tokio_handle: Option<tokio::runtime::Handle>,
-    /// The P6 thread-tier pool ceiling: the max concurrent
+    /// The thread-tier pool ceiling: the maximum number of concurrent
     /// [`Node::spawn_thread`] OS-thread processes before a spawn is refused.
     thread_ceiling: usize,
     /// `:`-separated OTP-style LIBRARY dirs (the `ERL_LIBS` rule). `None` (the
@@ -140,9 +103,7 @@ pub struct DreamConfig {
 }
 
 impl DreamConfig {
-    /// The headless profile: no distribution, no EPMD, an empty module set --
-    /// embedded logic + native supervision inside one Rust binary. Most embedders
-    /// start and stay here (14-embedding.md's adoption ladder, rung 1).
+    /// Start with one scheduler, no distribution or EPMD, and an empty code path.
     pub fn headless() -> Self {
         Self {
             profile: BootProfile::Headless,
@@ -154,10 +115,9 @@ impl DreamConfig {
 
     /// Put BEAM code on the embedded VM's code path.
     ///
-    /// **Without this, no BEAM module is resolvable at all** -- not `lists`, not
+    /// Without this, no BEAM module is resolvable -- not `lists`, not
     /// `gen_server`, not `erl_eval`. A bare [`DreamConfig::headless`] VM hosts
-    /// native Rust processes and nothing else, which is the right floor for the
-    /// "Lua mode" embedder but a surprise for anyone who expects to reach OTP.
+    /// native Rust processes and nothing else.
     ///
     /// `erl_libs` is a `:`-separated list of OTP-style LIBRARY directories -- the
     /// `ERL_LIBS` rule, where each entry holds `<app>/ebin` children. So an OTP
@@ -178,8 +138,8 @@ impl DreamConfig {
     /// ```
     ///
     /// Modules lazy-load from here on first reference, exactly as in the daemon.
-    /// This does NOT boot the application controller or any OTP application (see
-    /// the module docs): code becomes *reachable*, not *started*.
+    /// This does not boot the application controller or any OTP application.
+    /// Code becomes reachable, not started.
     pub fn erl_libs(mut self, erl_libs: impl Into<String>) -> Self {
         self.erl_libs = Some(erl_libs.into());
         self
@@ -189,8 +149,8 @@ impl DreamConfig {
     /// embedded-in-an-async-app case). DREAM's async work -- offloaded async BIFs,
     /// native gen_server drive tasks -- lands on `handle`'s runtime.
     ///
-    /// The host's runtime and its shutdown ordering MUST outlive the [`Dream`]:
-    /// [`Dream::stop`] joins the scheduler thread but does NOT tear down a lent
+    /// The host's runtime must outlive the [`Dream`]. [`Dream::stop`] joins the
+    /// scheduler thread but does not tear down a lent
     /// runtime (the host owns it).
     pub fn tokio_handle(mut self, handle: tokio::runtime::Handle) -> Self {
         self.tokio_handle = Some(handle);
@@ -226,8 +186,7 @@ impl Dream {
     /// - [`BootError::AlreadyRunning`] if another [`Dream`] is already live in
     ///   this process (one per process).
     pub fn start(config: DreamConfig) -> Result<Self, BootError> {
-        // The panic-strategy check is FIRST: it is a compile-time property of the
-        // binary, so a bad profile fails loud before any state is claimed.
+        // Check before claiming process-global state.
         check_panic_strategy(cfg!(panic = "abort"))?;
 
         // Claim the one-per-process guard. `compare_exchange` makes the check +
@@ -285,7 +244,11 @@ impl Dream {
 
         let vm = match &config.tokio_handle {
             // Host lends a runtime: DREAM's tasks ride the host's handle.
-            Some(handle) => HeadlessVm::spawn_with_handle(scheduler, handle.clone()),
+            Some(handle) => HeadlessVm::spawn_with_handle_and_thread_ceiling(
+                scheduler,
+                handle.clone(),
+                config.thread_ceiling,
+            ),
             // DREAM owns a runtime (default).
             None => HeadlessVm::spawn_with_thread_ceiling(scheduler, config.thread_ceiling),
         };
@@ -297,8 +260,12 @@ impl Dream {
         self.vm.node()
     }
 
-    /// Stop the VM gracefully: join the scheduler thread and (in the DREAM-owns
-    /// mode) tear down the runtime, then release the one-per-process guard.
+    /// Stop the scheduler thread and, when DREAM owns it, release the Tokio
+    /// runtime.
+    ///
+    /// This does not perform an OTP supervision-tree shutdown or guarantee that
+    /// process termination callbacks run. Stop application processes explicitly
+    /// before this call when those semantics matter.
     ///
     /// Consuming `self` runs the same teardown [`Drop`] would; calling `stop`
     /// makes the shutdown point explicit in the host's `main`.
@@ -310,9 +277,8 @@ impl Dream {
 
 impl Drop for Dream {
     fn drop(&mut self) {
-        // `self.vm`'s own `Drop` stops + joins the scheduler thread and tears down
-        // an owned runtime; it runs after this body. Release the process guard so a
-        // fresh `Dream::start` can succeed once this VM is gone.
+        // Finish teardown before permitting another process-global VM to start.
+        self.vm.stop_and_join();
         DREAM_RUNNING.store(false, Ordering::Release);
     }
 }
