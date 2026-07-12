@@ -215,10 +215,27 @@ nextest cap member. D3 STARTED: dreamvm-fiber scope doc + crate
 scaffold landed (corosensei 0.3.4, L5); THE decision + R5 wiring +
 the resume protocol (ambient per-poll fiber channel mirroring the
 #47 arena mechanism) are pinned in the session scratchpad
-d3-fiber-impl-plan.md. NEXT: **D3 FiberFuture core FABLE-IN-LOOP**
-carrying its riders (the pg D3-unit, fiber multi_call gather,
-inline-import e2e proof); then E-phase lanes; E5 = fable
-orchestrates.
+d3-fiber-impl-plan.md. D3 CORE LANDED IN-LOOP
+(increments 1-2 + spike-alignment fix, main 44ae12ab): the
+dreamvm-fiber crate (corosensei 0.3.4, L5), the ambient per-poll
+Resume/Desire channel, FiberFuture with THE audited unsafe impl Send
+(R5-pinned polls + home-thread drops, debug thread-stamps), panic ->
+shipped rust_panic_reason via Exception::exit; fiber EXIT semantics
+RESOLVED (a fiber process is a BEAM process whose synthetic entry
+calls a capture-free bootstrap BIF that traps into the FiberFuture --
+completion/crash exit through EXISTING bytecode paths, zero new
+resolution seams; spawn hand-off = pid-keyed one-shot registry).
+IN FLIGHT: **lane-d3a** (opus, slot-2): D3 increment 3 from the
+pinned plan (registry + bootstrap BIF + synthetic entry + the
+fiber-aware poll wrap gated on the fiber flag + spike-mirror
+integration tests); **lane-e1** (opus, slot-3): E1 assembly per
+07-assembly.md verbatim (dream.build.toml + thin generator +
+panic-abort refusal + build_info stamp + verified_against row; C4's
+residual (a) boot-validation wiring rides it). NEXT on their landing:
+fable reviews; D3 inc 4+ (R5 pin, spawn factory + Fiber verbs, ADR
+0032, the riders: pg D3-unit, fiber multi_call gather, inline-import
+proof); then the remaining E-phase lanes (E3+twin, E3b, E4, E6, E7);
+E5 = fable orchestrates.
 
 **Model routing (session orchestrator = fable).** Ceiling-or-horizon
 items stay in the orchestrator loop or go to fable subagents:
