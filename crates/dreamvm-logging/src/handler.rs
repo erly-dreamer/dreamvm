@@ -26,8 +26,6 @@
 //! consumer needs the process-isolation guarantee; the trait boundary is the
 //! seam for that.
 
-use std::sync::{OnceLock, RwLock};
-
 use crate::event::LogEvent;
 
 /// A consumer of log events beyond the default `tracing` bridge.
@@ -46,55 +44,24 @@ pub trait LogHandler: Send + Sync + 'static {
     fn handle(&self, event: &LogEvent);
 }
 
-/// The global additional-handler registry.
-fn registry() -> &'static RwLock<Vec<Box<dyn LogHandler>>> {
-    static REGISTRY: OnceLock<RwLock<Vec<Box<dyn LogHandler>>>> = OnceLock::new();
-    REGISTRY.get_or_init(|| RwLock::new(Vec::new()))
-}
-
 /// Register an additional handler (`logger:add_handler/3` /
 /// `error_logger:add_report_handler/1`).
 ///
 /// A handler with an id already present replaces the existing one, matching
 /// OTP's `add_handler` semantics (re-adding the same id updates the config).
 pub fn add_handler(handler: Box<dyn LogHandler>) {
-    let mut handlers = registry()
-        .write()
-        .expect("logger handler registry poisoned");
-    let id = handler.id().to_string();
-    if let Some(slot) = handlers.iter_mut().find(|h| h.id() == id) {
-        *slot = handler;
-    } else {
-        handlers.push(handler);
-    }
+    crate::backend::with_backend(|backend| backend.add_handler(handler));
 }
 
 /// Remove a handler by id (`logger:remove_handler/1`). Returns `true` if a
 /// handler was removed.
 pub fn remove_handler(id: &str) -> bool {
-    let mut handlers = registry()
-        .write()
-        .expect("logger handler registry poisoned");
-    let before = handlers.len();
-    handlers.retain(|h| h.id() != id);
-    handlers.len() != before
+    crate::backend::with_backend(|backend| backend.remove_handler(id))
 }
 
 /// The number of additional handlers currently registered.
 pub fn handler_count() -> usize {
-    registry()
-        .read()
-        .expect("logger handler registry poisoned")
-        .len()
-}
-
-/// Fan an event out to every registered additional handler. Called by
-/// `crate::backend::emit` after the default `tracing` bridge.
-pub(crate) fn dispatch(event: &LogEvent) {
-    let handlers = registry().read().expect("logger handler registry poisoned");
-    for handler in handlers.iter() {
-        handler.handle(event);
-    }
+    crate::backend::with_backend(crate::backend::Backend::handler_count)
 }
 
 #[cfg(test)]
@@ -103,17 +70,6 @@ mod tests {
     use crate::level::Level;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Mutex, MutexGuard};
-
-    // These tests mutate the process-global handler registry, so they cannot
-    // run concurrently: one test's `dispatch()` would otherwise observe the
-    // other's half-applied add/replace. Serialize them on a shared guard
-    // (recovering from poisoning so one panicking test doesn't fail the rest).
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
-
-    fn serialize() -> MutexGuard<'static, ()> {
-        TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
-    }
 
     struct Counting {
         id: String,
@@ -131,24 +87,22 @@ mod tests {
 
     #[test]
     fn add_dispatch_remove() {
-        let _guard = serialize();
         let count = Arc::new(AtomicUsize::new(0));
         add_handler(Box::new(Counting {
             id: "test-handler-add-dispatch".to_string(),
             count: count.clone(),
         }));
-        dispatch(&LogEvent::new(Level::Error, "x", Vec::new()));
+        crate::backend::emit(LogEvent::new(Level::Error, "x", Vec::new()));
         assert_eq!(count.load(Ordering::SeqCst), 1);
 
         assert!(remove_handler("test-handler-add-dispatch"));
-        dispatch(&LogEvent::new(Level::Error, "y", Vec::new()));
+        crate::backend::emit(LogEvent::new(Level::Error, "y", Vec::new()));
         // No further increments after removal.
         assert_eq!(count.load(Ordering::SeqCst), 1);
     }
 
     #[test]
     fn re_add_same_id_replaces() {
-        let _guard = serialize();
         let c1 = Arc::new(AtomicUsize::new(0));
         let c2 = Arc::new(AtomicUsize::new(0));
         add_handler(Box::new(Counting {
@@ -159,7 +113,7 @@ mod tests {
             id: "dup-id".to_string(),
             count: c2.clone(),
         }));
-        dispatch(&LogEvent::new(Level::Info, "z", Vec::new()));
+        crate::backend::emit(LogEvent::new(Level::Info, "z", Vec::new()));
         // Only the second (replacement) handler fires.
         assert_eq!(c1.load(Ordering::SeqCst), 0);
         assert_eq!(c2.load(Ordering::SeqCst), 1);

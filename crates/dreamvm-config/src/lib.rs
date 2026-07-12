@@ -57,13 +57,12 @@
 //!
 //! ## Logging configure seam
 //!
-//! The CLI/boot path applies logging config by calling
-//! `dreamvm_logging::configure(cfg.logging.ring_capacity, threshold)` at VM
-//! start, where `threshold` is `dreamvm_logging::Threshold::from_atom_name`
-//! parsed from the resolved level string. This crate does not depend on
+//! The CLI/boot path applies logging config to its explicit VM backend, where
+//! `threshold` is parsed from the resolved level string with
+//! `dreamvm_logging::Threshold::from_atom_name`. This crate does not depend on
 //! `dreamvm-logging` and owns no level->int mapping: it surfaces the capacity
 //! (`usize`) and the level string from [`VmConfig`]; the boot path owns the
-//! `configure` call and `dreamvm-logging` owns the single canonical
+//! backend configuration and `dreamvm-logging` owns the single canonical
 //! level->threshold mapping.
 //!
 //! ## Layer / dependencies

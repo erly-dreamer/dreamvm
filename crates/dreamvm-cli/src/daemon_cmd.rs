@@ -7,12 +7,11 @@
 //!    (`CLI flags > env > dream.toml > defaults`), reading an optional
 //!    `dream.toml` (`--config`) and projecting any OTP `vm.args`-style
 //!    forward-compat flags through `CliOverrides::from_vm_args`.
-//! 2. Initialises the logging backend from the resolved level
-//!    (`dreamvm_logging::configure` via `Threshold::from_atom_name`).
-//! 3. Boots a [`Scheduler`] (the VM substrate: it owns the `ProcessTable` the
+//! 2. Boots a [`Scheduler`] (the VM substrate: it owns the `ProcessTable` the
 //!    node routes incoming dist messages into, and the `ac_tab` the B2 seeders
-//!    write into) and seeds `sys.config` / `.app` env into that controller at
-//!    boot order via B2's `collect_daemon_env_tuples`.
+//!    write into), configures that VM's logging backend, and seeds `sys.config`
+//!    / `.app` env into that controller at boot order via B2's
+//!    `collect_daemon_env_tuples`.
 //! 4. Constructs a [`DreamNode`] from the resolved node name + cookie, enabling
 //!    TLS distribution (the C5 seam) when `dream.toml [dist]` carries TLS
 //!    material, and -- when a node name is configured -- `listen`s (binding a
@@ -52,6 +51,7 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use clap::Args;
 use dreamvm_bif_erlang as _;
@@ -1217,13 +1217,6 @@ fn run_inner(args: DaemonArgs) -> Result<u8, DaemonError> {
     //     discovered vm.args participates in the CliOverrides projection.
     let config = resolve_config(&args, release_layout.as_ref())?;
 
-    // 2. Configure logging from the resolved level. An unrecognised level keeps
-    //    the backend default rather than failing startup -- it is
-    //    operator-supplied config, not a hard invariant.
-    if let Some(threshold) = dreamvm_logging::Threshold::from_atom_name(&config.logging.level) {
-        dreamvm_logging::configure(config.logging.ring_capacity, threshold);
-    }
-
     // 2b. Install the tracing subscriber with the resolved output format.
     //     `DREAM_LOG_FORMAT=json` / `dream.toml [logging] format = "json"` select
     //     the JSON layer. Any other value (or absent) uses the default text layer.
@@ -1288,6 +1281,8 @@ fn run_inner(args: DaemonArgs) -> Result<u8, DaemonError> {
     let panic_dump_path = config.crashdump.path.clone();
     let panic_dump_seconds = config.crashdump.dump_seconds;
     let panic_dump_format = config.crashdump.format;
+    let panic_backend_slot = Arc::new(std::sync::OnceLock::new());
+    let hook_backend_slot = Arc::clone(&panic_backend_slot);
     std::panic::set_hook(Box::new(move |info| {
         let payload = info
             .payload()
@@ -1319,6 +1314,7 @@ fn run_inner(args: DaemonArgs) -> Result<u8, DaemonError> {
             &reason,
             None, // scheduler not safely accessible from panic hook
             None, // node not safely accessible from panic hook
+            hook_backend_slot.get().map(Arc::as_ref),
             panic_dump_path.as_deref(),
             panic_dump_seconds,
             panic_dump_format,
@@ -1459,7 +1455,7 @@ fn run_inner(args: DaemonArgs) -> Result<u8, DaemonError> {
         .build()
         .map_err(|e| DaemonError::load(format!("failed to build tokio runtime: {e}")))?;
 
-    let result = runtime.block_on(run_node(args, config, release_layout));
+    let result = runtime.block_on(run_node(args, config, release_layout, panic_backend_slot));
 
     // Fatal-boot teardown. A boot-apply failure (e.g. `dreamvm elixir` with no
     // Elixir install -> `elixir:start_cli/0` undef) short-circuits `run_node`
@@ -2264,6 +2260,7 @@ async fn run_node(
     args: DaemonArgs,
     config: VmConfig,
     release_layout: Option<crate::release_layout::ReleaseLayout>,
+    panic_backend_slot: Arc<std::sync::OnceLock<Arc<dreamvm_logging::Backend>>>,
 ) -> Result<u8, DaemonError> {
     // Effective vm.args path: CLI `--vm-args` wins; fall back to the
     // release-discovered vm.args (when a layout was found). This is the same
@@ -2348,6 +2345,14 @@ async fn run_node(
     };
     let mut scheduler =
         Scheduler::with_node(atom_table, crate::build_bif_table(), config.node.as_deref());
+    if let Some(threshold) = dreamvm_logging::Threshold::from_atom_name(&config.logging.level) {
+        scheduler
+            .logging_backend()
+            .configure(config.logging.ring_capacity, threshold);
+    }
+    panic_backend_slot
+        .set(scheduler.logging_backend())
+        .unwrap_or_else(|_| panic!("panic hook logging backend installed twice"));
 
     // ADR 0033 (the fiber thread-pin invariant): the daemon drives BOOT slots
     // inline on THIS thread and then, on the dist-less path, moves the whole
@@ -2528,6 +2533,7 @@ async fn run_node(
         config.crashdump.path.clone(),
         config.crashdump.dump_seconds,
         config.crashdump.format,
+        scheduler.logging_backend(),
     );
 
     // Boot-time SIGTERM watchdog: catch SIGTERM during the boot phase and
@@ -10310,6 +10316,7 @@ fn oom_hook_fn(layout: std::alloc::Layout) {
         "VM aborted: out of memory",
         None, // scheduler not safely accessible from OOM hook
         None, // node not safely accessible from OOM hook
+        None, // no allocation-safe VM backend handle is available here
         path,
         dump_seconds,
         dump_format,
@@ -10401,6 +10408,7 @@ pub fn write_crashdump_now(
     slogan: &str,
     scheduler: Option<&dreamvm_sched::Scheduler>,
     node: Option<&dreamvm_node::DreamNode>,
+    logging_backend: Option<&dreamvm_logging::Backend>,
     crashdump_path: Option<&std::path::Path>,
     erl_crash_dump_seconds: Option<u64>,
     format: dreamvm_config::CrashdumpFormat,
@@ -10448,8 +10456,11 @@ pub fn write_crashdump_now(
         format!("DREAM {} [dream-vm] [64-bit]", env!("CARGO_PKG_VERSION")),
     );
 
-    // Recent log ring buffer: the one section dreamvm-logging owns.
-    dump.capture_recent_log();
+    // Recent logs belong to the explicitly selected VM. A host-only crash
+    // before scheduler construction has no VM ring to capture.
+    if let Some(backend) = logging_backend {
+        dump.capture_recent_log_from(backend);
+    }
 
     // Native build manifest (E3 crash forensics): fold dreamvm:build_info/0 into
     // the dump so the fault report is self-describing about its native surface.
@@ -10681,6 +10692,7 @@ pub fn install_signal_handlers(
     crashdump_path: Option<std::path::PathBuf>,
     erl_crash_dump_seconds: Option<u64>,
     crashdump_format: dreamvm_config::CrashdumpFormat,
+    logging_backend: Arc<dreamvm_logging::Backend>,
 ) {
     use tokio::signal::unix::{SignalKind, signal};
 
@@ -10712,6 +10724,7 @@ pub fn install_signal_handlers(
                 "Received SIGUSR1",
                 None, // scheduler not safely accessible here (runs on drive thread)
                 None, // node similarly
+                Some(&logging_backend),
                 path_usr1.as_deref(),
                 secs_usr1,
                 crashdump_format,
@@ -10800,6 +10813,7 @@ pub fn install_signal_handlers(
     _crashdump_path: Option<std::path::PathBuf>,
     _erl_crash_dump_seconds: Option<u64>,
     _crashdump_format: dreamvm_config::CrashdumpFormat,
+    _logging_backend: Arc<dreamvm_logging::Backend>,
 ) {
 }
 
@@ -11920,6 +11934,7 @@ mod tests {
             "test: OOM hook smoke (ring-only)",
             None,
             None,
+            None,
             Some(&dump_path),
             None, // no time cap
             dreamvm_config::CrashdumpFormat::Both,
@@ -11932,6 +11947,41 @@ mod tests {
             meta.len() > 0,
             "crashdump file is empty; write_crashdump_now failed silently"
         );
+    }
+
+    #[test]
+    fn crashdump_uses_the_explicit_vm_logging_backend() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dump_path = dir.path().join("selected.cbor");
+        let selected = dreamvm_logging::Backend::default();
+        let other = dreamvm_logging::Backend::default();
+        selected.emit(dreamvm_logging::LogEvent::new(
+            dreamvm_logging::Level::Error,
+            "selected marker",
+            Vec::new(),
+        ));
+        other.emit(dreamvm_logging::LogEvent::new(
+            dreamvm_logging::Level::Error,
+            "other marker",
+            Vec::new(),
+        ));
+
+        write_crashdump_now(
+            "selected backend",
+            None,
+            None,
+            Some(&selected),
+            Some(&dump_path),
+            None,
+            dreamvm_config::CrashdumpFormat::Cbor,
+        );
+
+        let dump = dreamvm_logging::read_crashdump(
+            std::fs::File::open(&dump_path).expect("open crashdump"),
+        )
+        .expect("read crashdump");
+        assert_eq!(dump.recent_log.len(), 1);
+        assert_eq!(dump.recent_log[0].message, "selected marker");
     }
 
     /// `install_oom_hook` is callable with a path and does not panic.

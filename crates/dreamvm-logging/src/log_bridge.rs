@@ -14,15 +14,12 @@
 //! every event's metadata, and routes the default handler's output per that `gl`
 //! (the modern primary logger is otherwise node-global). A global `log::Log`
 //! callback has no `Env` and no `&ProcessTable`, so it cannot resolve that
-//! itself. Rather than give this low crate an upward dependency on the scheduler
-//! thread-locals + the process table, the bridge takes a [`ContextFn`] the
-//! INSTALLER supplies (the same abstract-closure shape the codec's boot
-//! validators use): the runtime that installs the bridge -- which CAN see the
-//! current-process slot and resolve its group leader -- hands in a closure that
-//! returns the `[("pid", ..), ("gl", ..)]` meta for whatever native process is
-//! running on this thread, or nothing when a pool thread logs with no running
-//! process. `tracing` -> logger is the natural follow-up (a `tracing` Layer over
-//! the identical `emit`); the `log` facade is the surface delivered here.
+//! itself. Rather than give this crate an upward scheduler dependency, the
+//! bridge takes a [`ContextFn`] supplied by the runtime. It returns both the
+//! owning VM's explicit backend and process metadata. A thread with no such
+//! context produces a host-level `tracing` event and does not touch a VM ring.
+
+use std::sync::Arc;
 
 use log::{Level as LogLevel, Log, Metadata, Record};
 
@@ -30,11 +27,19 @@ use crate::backend;
 use crate::event::LogEvent;
 use crate::level::Level;
 
-/// Resolves the emitting process's identity metadata at log time, supplied by
-/// the runtime that installs the bridge. Returns meta pairs appended to each
-/// event (e.g. `[("pid", "<0.42.0>"), ("gl", "<0.34.0>")]`), or empty when no
-/// native process context is active on the logging thread.
-pub type ContextFn = dyn Fn() -> Vec<(String, String)> + Send + Sync;
+/// Explicit VM routing context for one native log record.
+pub struct VmLogContext {
+    /// Backend belonging to the VM that owns the native work.
+    pub backend: Arc<crate::Backend>,
+    /// Process identity metadata appended to the event.
+    pub meta: Vec<(String, String)>,
+}
+
+/// Resolves the VM backend and process metadata at log time.
+///
+/// `None` means the record is a host event. It is forwarded to `tracing`, but
+/// not inserted into any VM ring or handler registry.
+pub type ContextFn = dyn Fn() -> Option<VmLogContext> + Send + Sync;
 
 /// The `log::Log` implementation forwarding Rust `log` records into the OTP
 /// logger event path.
@@ -74,7 +79,7 @@ fn map_level(level: LogLevel) -> Level {
 
 /// Build the `LogEvent` a record maps to, given the identity context (if any).
 /// Split out so the mapping is unit-testable without the process-global logger.
-pub fn event_for(record: &Record, context: Option<&ContextFn>) -> LogEvent {
+pub fn event_for(record: &Record, context: Option<&[(String, String)]>) -> LogEvent {
     let level = map_level(record.level());
     let module = record.module_path().unwrap_or_else(|| record.target());
 
@@ -87,27 +92,42 @@ pub fn event_for(record: &Record, context: Option<&ContextFn>) -> LogEvent {
     if let (Some(file), Some(line)) = (record.file(), record.line()) {
         meta.push(("file".to_owned(), format!("{file}:{line}")));
     }
-    if let Some(ctx) = context {
-        meta.extend(ctx());
+    if let Some(context) = context {
+        meta.extend_from_slice(context);
     }
     LogEvent::new(level, record.args().to_string(), meta)
 }
 
 impl Log for DreamLogBridge {
     fn enabled(&self, metadata: &Metadata) -> bool {
-        backend::allow(map_level(metadata.level()), Some(metadata.target()))
+        self.context
+            .as_ref()
+            .and_then(|context| context())
+            .is_none_or(|context| {
+                context
+                    .backend
+                    .allow(map_level(metadata.level()), Some(metadata.target()))
+            })
     }
 
     fn log(&self, record: &Record) {
         let level = map_level(record.level());
         let module = record.module_path().unwrap_or_else(|| record.target());
-        // The DREAM per-module threshold is the gate (the same one the BEAM
-        // logger events pass), not the `log` static max -- so a per-module
-        // config change takes effect without touching `log::set_max_level`.
-        if !backend::allow(level, Some(module)) {
-            return;
+        let context = self.context.as_ref().and_then(|context| context());
+        match context {
+            Some(context) => {
+                // The owning VM's per-module threshold is the gate. Async and
+                // native work must carry this explicit backend context.
+                if context.backend.allow(level, Some(module)) {
+                    context.backend.emit(event_for(record, Some(&context.meta)));
+                }
+            }
+            None => {
+                // Unscoped records are host diagnostics. Do not assign them to
+                // whichever VM happened to run most recently on this thread.
+                backend::emit_host(&event_for(record, None));
+            }
         }
-        backend::emit(event_for(record, self.context.as_deref()));
     }
 
     fn flush(&self) {}
@@ -176,25 +196,29 @@ mod tests {
 
     #[test]
     fn context_closure_stamps_process_identity() {
-        let ctx: Box<ContextFn> = Box::new(|| vec![("pid".to_owned(), "<0.42.0>".to_owned())]);
+        let meta = vec![("pid".to_owned(), "<0.42.0>".to_owned())];
         let args = format_args!("hi");
-        let ev = event_for(&record(LogLevel::Error, "m", &args), Some(ctx.as_ref()));
+        let ev = event_for(&record(LogLevel::Error, "m", &args), Some(&meta));
         assert!(ev.meta.iter().any(|(k, v)| k == "pid" && v == "<0.42.0>"));
     }
 
     #[test]
     fn logging_forwards_into_the_backend_ring() {
-        // Drive `Log::log` directly (no global install) and observe the event in
-        // the node-global ring -- proving native records reach the SAME pipeline
-        // the BEAM logger events do.
-        backend::set_primary_level(Threshold::Level(Level::Debug));
-        let bridge = DreamLogBridge::with_context(Box::new(|| {
-            vec![("pid".to_owned(), "<0.7.0>".to_owned())]
+        // Drive `Log::log` directly with an explicit VM backend and observe the
+        // event in that backend's ring.
+        let vm_backend = Arc::new(backend::Backend::default());
+        vm_backend.set_primary_level(Threshold::Level(Level::Debug));
+        let bridge_backend = Arc::clone(&vm_backend);
+        let bridge = DreamLogBridge::with_context(Box::new(move || {
+            Some(VmLogContext {
+                backend: Arc::clone(&bridge_backend),
+                meta: vec![("pid".to_owned(), "<0.7.0>".to_owned())],
+            })
         }));
         let args = format_args!("native hop {}", 3);
         bridge.log(&record(LogLevel::Error, "skutter::worker", &args));
 
-        let recent = backend::recent_events();
+        let recent = vm_backend.recent_events();
         let found = recent
             .iter()
             .rev()
@@ -208,5 +232,19 @@ mod tests {
                 .any(|(k, v)| k == "module" && v == "skutter::worker")
         );
         assert!(found.meta.iter().any(|(k, v)| k == "pid" && v == "<0.7.0>"));
+    }
+
+    #[test]
+    fn unscoped_record_stays_out_of_vm_backends() {
+        let bridge = DreamLogBridge::new();
+        let args = format_args!("host-only-marker-48c2");
+
+        bridge.log(&record(LogLevel::Error, "dreamvm::host", &args));
+
+        assert!(
+            !backend::recent_events()
+                .iter()
+                .any(|event| event.message == "host-only-marker-48c2")
+        );
     }
 }

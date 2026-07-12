@@ -38,9 +38,8 @@
 //! - [`event`] -- the rendered log-event model and `Term` -> event extraction.
 //! - [`ring`] -- the bounded in-memory ring buffer (read via
 //!   [`backend::recent_events`]).
-//! - [`backend`] -- the process-global singleton: level config, the ring buffer,
-//!   and the `tracing` bridge. The default handler is a direct callback on the
-//!   emitting thread (see [`backend`]).
+//! - [`backend`] -- per-VM level config, handlers, and ring buffer, plus the
+//!   bridge to the process-global `tracing` broker.
 //! - [`handler`] -- the additional-handler registry (the Rust `LogHandler` trait
 //!   fan-out for handlers added via the Rust API).
 //! - [`subscriber`] -- `tracing-subscriber` init (text/JSON, `DREAM_LOG` >
@@ -59,11 +58,9 @@
 //! ## Ring-buffer capacity / `VmConfig`
 //!
 //! Ring-buffer capacity is sourced from `dreamvm-config`'s `VmConfig`. The
-//! backend initialises with [`ring::DEFAULT_CAPACITY`] and exposes
-//! [`backend::configure`] as the seam the CLI/daemon call at VM start: both
-//! `dreamvm-cli` entry points apply the resolved config via
-//! `dreamvm_logging::configure(cfg.logging.ring_capacity, threshold)`. See the
-//! scope doc for the resolved wiring.
+//! Each scheduler owns a [`Backend`] initialised with
+//! [`ring::DEFAULT_CAPACITY`]. Composition roots configure that explicit
+//! backend before BEAM code runs.
 
 pub mod backend;
 pub mod bifs;
@@ -84,7 +81,7 @@ pub mod rolling;
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn};
 
 // Re-export the operator-facing surface: subscriber init, ring read, config.
-pub use backend::{configure, recent_events, set_format_depth, set_primary_level};
+pub use backend::{Backend, configure, recent_events, set_format_depth, set_primary_level};
 // The `+W` warning-map setter, threaded from `configure_vm_flags` at node boot.
 pub use bifs::{WarningMapMode, set_warning_map};
 // Re-export the crashdump surface (Z2): the model + writer/reader/JSON render
@@ -98,7 +95,7 @@ pub use event::LogEvent;
 pub use handler::{LogHandler, add_handler, remove_handler};
 pub use level::{Level, Threshold};
 // v0.8 C6: the Rust `log` crate -> OTP logger event bridge (native process logs).
-pub use log_bridge::{ContextFn, DreamLogBridge, install as install_log_bridge};
+pub use log_bridge::{ContextFn, DreamLogBridge, VmLogContext, install as install_log_bridge};
 // P5: crash-path-only backtrace capture, consumed by the daemon panic hook.
 pub use native_panic::capture_crash_backtrace;
 

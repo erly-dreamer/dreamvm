@@ -209,6 +209,10 @@ whether their command was accepted by a live task. `PgHostEvents` and
 - A host task's lifetime is tied to its `RustProcess`. Dropping the bridge
   closes the inbound channel. Host task panics are logged and, where a pid is
   available, converted to an abnormal process exit for links and monitors.
+- Host-task `tracing` events are host diagnostics and use the process-global
+  subscriber. A native `log` record enters a VM's handlers and recent-event
+  ring only when its bridge carries that VM's explicit logging backend through
+  `VmLogContext`; unscoped records are never assigned to a VM implicitly.
 - User callbacks that run during scheduler-owned spawn are protected with
   `catch_unwind`. The crate requires `panic = "unwind"`; embedded boot refuses
   `panic = "abort"`.

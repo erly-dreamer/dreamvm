@@ -17,7 +17,7 @@ use crate::event::LogEvent;
 /// `VmConfig`-driven capacity is the B2 integration point (see the crate-level
 /// docs); until `dreamvm-config` lands its `VmConfig`, the backend is
 /// constructed with this default and can be reconfigured via
-/// [`crate::backend::configure`].
+/// [`crate::Backend::configure`].
 pub const DEFAULT_CAPACITY: usize = 1024;
 
 /// A bounded FIFO of recent [`LogEvent`]s.

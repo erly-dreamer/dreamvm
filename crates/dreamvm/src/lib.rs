@@ -436,6 +436,8 @@ pub struct Vm {
     /// call (`dreamvm-cli/src/daemon_cmd.rs`), which wires `--pa`/`--pz`/
     /// `ERL_LIBS`/`dream.toml [code] paths` into the same scheduler field.
     code_path: dreamvm_code_server::CodePath,
+    /// Logging state shared by schedulers seeded from this VM facade.
+    logging_backend: std::sync::Arc<dreamvm_logging::Backend>,
 }
 
 impl Vm {
@@ -470,6 +472,7 @@ impl Vm {
             modules: ModuleStore::new(),
             runtime,
             code_path: dreamvm_code_server::CodePath::default(),
+            logging_backend: std::sync::Arc::new(dreamvm_logging::Backend::default()),
         }
     }
 
@@ -493,6 +496,12 @@ impl Vm {
     /// Replaces any previously-configured path in full.
     pub fn configure_code_path(&mut self, path: dreamvm_code_server::CodePath) {
         self.code_path = path;
+    }
+
+    /// Configure the backend of schedulers subsequently seeded by this VM.
+    #[doc(hidden)]
+    pub fn configure_logging(&mut self, capacity: usize, threshold: dreamvm_logging::Threshold) {
+        self.logging_backend.configure(capacity, threshold);
     }
 
     /// Load a `.beam` file into the module registry.
@@ -709,9 +718,10 @@ impl Vm {
         // packed integer), so atom indices from `self.atom_table` (used in the
         // loaded `DreamModule`) compare correctly against atoms interned into the
         // scheduler's fresh table.
-        let mut sched = dreamvm_sched::Scheduler::new(
+        let mut sched = dreamvm_sched::Scheduler::with_logging_backend(
             dreamvm_atom_table::AtomTable::default(),
             build_bif_table(),
+            std::sync::Arc::clone(&self.logging_backend),
         );
 
         // Wire the code search path so the scheduler's D1b auto-load hook can
@@ -789,9 +799,10 @@ impl Vm {
     /// `#[doc(hidden)]` because it is the mechanics, not the embedding API.
     #[doc(hidden)]
     pub fn build_persistent_scheduler(&self) -> dreamvm_sched::Scheduler {
-        let mut sched = dreamvm_sched::Scheduler::new(
+        let mut sched = dreamvm_sched::Scheduler::with_logging_backend(
             dreamvm_atom_table::AtomTable::default(),
             build_bif_table(),
+            std::sync::Arc::clone(&self.logging_backend),
         );
         if !self.code_path.is_empty() {
             *sched.code_path_mut() = self.code_path.clone();

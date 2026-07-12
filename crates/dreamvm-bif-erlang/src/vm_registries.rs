@@ -174,6 +174,11 @@ pub struct VmRegistries {
     /// installation; off-slot boot code receives an explicit clone.
     pub settings: Arc<dreamvm_resources::vm_settings::VmSettings>,
 
+    /// Higher-layer service handles attached by the scheduler composition
+    /// root. Kept beside scalar settings so one current-VM installation moves
+    /// both together.
+    pub services: Arc<dreamvm_resources::vm_services::VmServices>,
+
     /// The `erts_debug:breakpoint/2` reroute set: modules whose calls reroute
     /// to `error_handler:breakpoint/3`. Replaces `breakpoint.rs`'s
     /// `static REG: OnceLock<RwLock<HashSet<Atom>>>`. OTP source:
@@ -576,6 +581,7 @@ impl VmRegistries {
             disconnect_queue: std::sync::Mutex::new(Vec::new()),
             connect_state: Arc::new(dreamvm_resources::connect_queue::ConnectState::new()),
             settings: Arc::new(dreamvm_resources::vm_settings::VmSettings::new()),
+            services: Arc::new(dreamvm_resources::vm_services::VmServices::new()),
             breakpoints: RwLock::new(HashSet::new()),
             interpreted_count: AtomicUsize::new(0),
             debugger: RwLock::new(None),
@@ -686,7 +692,7 @@ thread_local! {
 /// clone -- each Scheduler holds its own and installs the same `Arc`
 /// every slot.
 pub fn set_current_vm(vm: Arc<VmRegistries>) {
-    dreamvm_resources::vm_settings::set_current(Arc::clone(&vm.settings));
+    dreamvm_resources::vm_settings::set_current(Arc::clone(&vm.settings), Arc::clone(&vm.services));
     CURRENT_VM.with(|c| *c.borrow_mut() = Some(vm));
 }
 
@@ -785,6 +791,10 @@ mod tests {
             &dreamvm_resources::vm_settings::current().expect("current settings A"),
             &a.settings
         ));
+        assert!(Arc::ptr_eq(
+            &dreamvm_resources::vm_settings::current_services().expect("current services A"),
+            &a.services
+        ));
 
         set_current_vm(Arc::clone(&b));
         assert!(Arc::ptr_eq(&current_vm().expect("current VM B"), &b));
@@ -792,9 +802,14 @@ mod tests {
             &dreamvm_resources::vm_settings::current().expect("current settings B"),
             &b.settings
         ));
+        assert!(Arc::ptr_eq(
+            &dreamvm_resources::vm_settings::current_services().expect("current services B"),
+            &b.services
+        ));
 
         clear_current_vm();
         assert!(current_vm().is_none());
         assert!(dreamvm_resources::vm_settings::current().is_none());
+        assert!(dreamvm_resources::vm_settings::current_services().is_none());
     }
 }

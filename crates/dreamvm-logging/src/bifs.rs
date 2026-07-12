@@ -581,7 +581,7 @@ mod tests {
     use super::*;
     use dreamvm_term::ReprView;
 
-    // Serialise the format_depth tests -- they mutate the global backend.
+    // Direct tests share the standalone scalar-settings fallback.
     use std::sync::Mutex as DepthMutex;
     static DEPTH_SERIAL: DepthMutex<()> = DepthMutex::new(());
 

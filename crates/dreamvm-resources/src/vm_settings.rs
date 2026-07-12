@@ -9,6 +9,8 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::vm_services::VmServices;
+
 /// Encoding reported by `file:native_name_encoding/0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -190,16 +192,23 @@ impl VmSettings {
     }
 }
 
+struct CurrentVm {
+    settings: Arc<VmSettings>,
+    services: Arc<VmServices>,
+}
+
 thread_local! {
-    static CURRENT: RefCell<Option<Arc<VmSettings>>> = const { RefCell::new(None) };
+    static CURRENT: RefCell<Option<CurrentVm>> = const { RefCell::new(None) };
 }
 
 static FALLBACK: OnceLock<Arc<VmSettings>> = OnceLock::new();
 
 /// Install the settings for the VM currently executing on this thread.
 #[doc(hidden)]
-pub fn set_current(settings: Arc<VmSettings>) {
-    CURRENT.with(|slot| *slot.borrow_mut() = Some(settings));
+pub fn set_current(settings: Arc<VmSettings>, services: Arc<VmServices>) {
+    CURRENT.with(|slot| {
+        *slot.borrow_mut() = Some(CurrentVm { settings, services });
+    });
 }
 
 /// Clear the current VM settings at the scheduler boundary.
@@ -215,7 +224,11 @@ pub fn clear_current() {
 #[must_use]
 pub fn current_or_fallback() -> Arc<VmSettings> {
     CURRENT
-        .with(|slot| slot.borrow().clone())
+        .with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .map(|current| Arc::clone(&current.settings))
+        })
         .unwrap_or_else(fallback)
 }
 
@@ -227,10 +240,21 @@ pub fn current_or_fallback() -> Arc<VmSettings> {
 pub fn with_current_or_fallback<R>(f: impl FnOnce(&VmSettings) -> R) -> R {
     CURRENT.with(|slot| {
         let current = slot.borrow();
-        match current.as_deref() {
-            Some(settings) => f(settings),
+        match current.as_ref() {
+            Some(current) => f(&current.settings),
             None => f(fallback_ref()),
         }
+    })
+}
+
+/// Borrow the service set installed for the current VM.
+///
+/// Unlike scalar BIF compatibility reads, services have no process-global
+/// fallback: an unscoped host thread does not belong to an arbitrary VM.
+pub fn with_current_services<R>(f: impl FnOnce(Option<&VmServices>) -> R) -> R {
+    CURRENT.with(|slot| {
+        let current = slot.borrow();
+        f(current.as_ref().map(|current| current.services.as_ref()))
     })
 }
 
@@ -238,7 +262,22 @@ pub fn with_current_or_fallback<R>(f: impl FnOnce(&VmSettings) -> R) -> R {
 #[doc(hidden)]
 #[must_use]
 pub fn current() -> Option<Arc<VmSettings>> {
-    CURRENT.with(|slot| slot.borrow().clone())
+    CURRENT.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|current| Arc::clone(&current.settings))
+    })
+}
+
+/// Return the installed service set, if any.
+#[doc(hidden)]
+#[must_use]
+pub fn current_services() -> Option<Arc<VmServices>> {
+    CURRENT.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|current| Arc::clone(&current.services))
+    })
 }
 
 fn fallback() -> Arc<VmSettings> {

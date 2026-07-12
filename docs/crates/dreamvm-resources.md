@@ -274,6 +274,15 @@ that call BIFs without a scheduler.
 The CLI seeds an explicit scheduler handle. Host standard file descriptors and
 the tracing subscriber do not live here; they remain process-wide brokers.
 
+## `vm_services` -- higher-layer per-VM service attachment
+
+`VmServices` provides the single-assignment logging-service slot carried beside
+`VmSettings` by `VmRegistries`. The slot is type-erased because the layer-5
+registry owner cannot name the layer-7 logging backend. Scheduler construction
+attaches one backend, and the existing current-VM installation exposes both
+settings and services together. This avoids a second logging-specific TLS and
+keeps unscoped host threads detached from every VM.
+
 ## `inet_async_inbox` / `os_signal_inbox` -- single-buffer event inboxes
 
 Two narrow MPSC buffers feeding the scheduler at slot entry.

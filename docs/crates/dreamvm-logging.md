@@ -77,6 +77,13 @@ DREAM maps `:logger` events onto the Rust `tracing` ecosystem. The `dream_log_ha
 translates each OTP event into a `tracing` event via `dream_internal:emit_log_event/1`,
 plus a small in-memory ring buffer for `dreamvm-cli` and the crashdump path (Z2).
 
+Each VM owns its primary and module thresholds, BEAM handler configurations,
+Rust additional handlers, and rendered-event ring. Scheduler slot entry exposes
+that backend through the same current-VM context as scalar settings. The
+process-global `tracing` subscriber and `log` facade remain host brokers. A
+native or asynchronous record enters a VM backend only when it carries an
+explicit `VmLogContext`; an unscoped host record goes to `tracing` only.
+
 The eight OTP levels map onto `tracing`'s five (`ERROR`, `WARN`, `INFO`,
 `DEBUG`, `TRACE`):
 
@@ -233,13 +240,10 @@ registry entries) are removed.
 
 ### Ring-buffer capacity / `VmConfig`
 
-The scope sources capacity from `dreamvm-config`'s `VmConfig`. The backend
-initialises with `ring::DEFAULT_CAPACITY` (1024) and exposes
-`backend::configure(capacity, primary)` as the seam the daemon calls at VM
-start. The knob is wired end-to-end: `dreamvm-config` resolves
-`logging.ring_capacity` into `VmConfig`, and both `dreamvm-cli` entry points
-(`main.rs`, `daemon_cmd.rs`) apply it via
-`dreamvm_logging::configure(cfg.logging.ring_capacity, threshold)` at VM start.
+The scope sources capacity from `dreamvm-config`'s `VmConfig`. Each scheduler
+backend starts with `ring::DEFAULT_CAPACITY` (1024). The daemon configures its
+explicit scheduler backend; `dream run` stores the resolved configuration on
+its `Vm` and applies it to the scheduler that executes the call.
 
 ### CBOR crashdump (Z2): schema, captured-vs-deferred, CLI seam
 
@@ -264,8 +268,8 @@ bounded today. Per-process fields mirror OTP's `=proc:<pid>` section
 **Captured vs deferred (engineering reason).** The writer lives at layer 7 and
 may not depend upward on the scheduler / process-table / ETS / `dreamvm-node`
 crates. The one section reachable from here without new plumbing is the log
-ring buffer (`CrashDump::capture_recent_log` -> `backend::recent_events`); it is
-populated.
+ring buffer (`CrashDump::capture_recent_log_from` with the scheduler's explicit
+backend); it is populated.
 
 **Live capture path landed (v0.6).** The v0.6 introspection chunk added
 snapshot accessors on the owning crates:
@@ -376,13 +380,13 @@ move. See `docs/crates/dreamvm-cli.md`.
       unwritable-path fallback, and a rotation roll -- plus env-free
       `open_log_file` + `rolling` unit tests. The run-path install is covered by
       `dreamvm-cli`'s `run_path_installs_tracing_subscriber_and_routes_to_dream_log_file`.
-- [x] In-memory bounded log ring buffer (`ring.rs`); capacity defaults to 1024,
-      with `backend::configure` wired to the resolved `VmConfig` by both
-      `dreamvm-cli` entry points (see above).
+- [x] In-memory bounded log ring buffer (`ring.rs`); capacity defaults to 1024
+      and belongs to one VM backend. Both CLI entry points configure their
+      explicit VM target.
 - [x] `gen_event` / additional-handler path exercised: `handler.rs`
       `LogHandler` registry (`add_handler`/`remove_handler`/fan-out), unit
-      tested end-to-end. (Implemented as an inline Rust trait registry, not a
-      spawned gen_event process -- see Dependencies.)
+      tested end-to-end. The registry belongs to one VM backend. It is an
+      inline Rust trait registry, not a spawned gen_event process.
 - [x] **(v0.5 Z3)** Differential oracle for the level dispatch:
       `tests/oracles/logger_oracle.toml` + `tests/logger_oracle.rs` pin the
       severity ordering against OTP's canonical `logger:compare_levels/2` and
@@ -407,7 +411,8 @@ move. See `docs/crates/dreamvm-cli.md`.
       `dream crashdump` CLI subcommand. Round-trip is the test spine (build ->
       CBOR -> read -> structural equality -> JSON key-field assertions), plus
       bad-magic / future-version / non-crashdump rejection and a real-binary CLI
-      integration test. The ring buffer (`backend::recent_events`) is populated;
+      integration test. The selected VM ring is populated through an explicit
+      backend handle;
       process/ETS/scheduler/node sections populated via v0.6 introspection
       accessors (see Z2 subsection above). `ModuleInfo` still empty (code-server
       snapshot deferred).

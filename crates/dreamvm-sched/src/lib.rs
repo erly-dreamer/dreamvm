@@ -813,7 +813,7 @@ impl Scheduler {
     /// classifies local pids correctly, and the dist wire encode does not
     /// silently rewrite every local pid).
     pub fn new(atom_table: AtomTable, bif_table: BifTable) -> Self {
-        Self::build(atom_table, bif_table, None)
+        Self::build(atom_table, bif_table, None, None)
     }
 
     /// Create a scheduler whose PID generator stamps `node_name` onto every
@@ -836,10 +836,25 @@ impl Scheduler {
     ///
     /// Reverts to the [`Scheduler::new`] default if `node_name` is `None`.
     pub fn with_node(atom_table: AtomTable, bif_table: BifTable, node_name: Option<&str>) -> Self {
-        Self::build(atom_table, bif_table, node_name)
+        Self::build(atom_table, bif_table, node_name, None)
     }
 
-    fn build(atom_table: AtomTable, mut bif_table: BifTable, node_name: Option<&str>) -> Self {
+    /// Construct a scheduler using a backend already owned by its VM facade.
+    #[doc(hidden)]
+    pub fn with_logging_backend(
+        atom_table: AtomTable,
+        bif_table: BifTable,
+        logging_backend: Arc<dreamvm_logging::Backend>,
+    ) -> Self {
+        Self::build(atom_table, bif_table, None, Some(logging_backend))
+    }
+
+    fn build(
+        atom_table: AtomTable,
+        mut bif_table: BifTable,
+        node_name: Option<&str>,
+        logging_backend: Option<Arc<dreamvm_logging::Backend>>,
+    ) -> Self {
         let atom_table = Arc::new(atom_table);
         let spawn_defaults = Arc::new(dreamvm_process::SpawnDefaultsStore::new());
         // Bake the fiber tier (v0.8 D3) into every scheduler: the bootstrap BIF
@@ -936,6 +951,7 @@ impl Scheduler {
             export_registry,
             EtsRegistry::new(),
             spawn_defaults,
+            logging_backend.unwrap_or_else(|| Arc::new(dreamvm_logging::Backend::default())),
         );
         let slot_context_cache = SlotContextCache::new(&env);
 
@@ -1158,6 +1174,11 @@ impl Scheduler {
     /// BEAM-visible scalar settings owned by this VM.
     pub fn vm_settings(&self) -> Arc<dreamvm_resources::vm_settings::VmSettings> {
         Arc::clone(&self.env.vm_registries.settings)
+    }
+
+    /// Structured logging backend owned by this VM.
+    pub fn logging_backend(&self) -> Arc<dreamvm_logging::Backend> {
+        Arc::clone(&self.env.logging_backend)
     }
 
     /// Clone this VM's process spawn-default store.

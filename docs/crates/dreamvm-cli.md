@@ -115,10 +115,11 @@ surface is still future work.
 - **`dreamvm daemon [OPTIONS] [-- ERL_FLAGS...]` (v0.5 Z1).** The
   long-lived node-runner mode -- the process G1 spawns x3 to form a
   cluster. Lifecycle: resolve `VmConfig` via B2's precedence chain
-  (`CLI > env > dream.toml > defaults`); initialise logging from the
-  resolved level (`dreamvm_logging::configure` + `Threshold::from_atom_name`);
-  boot a `dreamvm-sched::Scheduler` (the VM substrate that owns the
+  (`CLI > env > dream.toml > defaults`); boot a
+  `dreamvm-sched::Scheduler` (the VM substrate that owns the
   `ProcessTable` the node routes into and the `ac_tab` the seeders write);
+  configure that scheduler's logging backend from the resolved level and ring
+  capacity;
   seed `.app` env then `sys.config` into that controller at boot order via
   B2's `seed_app_env` / `seed_sys_config`;
   seed the `erl_prim_loader` loader config (`persistent_term:put(

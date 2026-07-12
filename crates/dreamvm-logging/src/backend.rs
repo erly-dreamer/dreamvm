@@ -1,16 +1,5 @@
-//! The global logger backend: level config, the ring buffer, the `allow/2`
-//! hot-gate, and the `tracing` bridge.
-//!
-//! ## Why a process-global singleton
-//!
-//! DREAM's BIF function-pointer type is `fn(&[Term]) -> Result<Term,
-//! Exception>` (see `dreamvm-bif-erlang::BifFn`): it carries no process or VM
-//! handle. The logger BIFs therefore cannot be handed a backend reference
-//! through their arguments; they must reach a shared one. This mirrors OTP
-//! exactly -- OTP's `logger` keeps its primary-level and per-module-level
-//! configuration in a `persistent_term` cache that `logger:allow/2` reads on
-//! the hot path (`logger_config.erl` `allow/2`), precisely so the gate does not
-//! need a process round-trip. DREAM's [`Backend`] is that cache.
+//! Per-VM logger backend: level config, handlers, the rendered-event ring, the
+//! `allow/2` hot-gate, and the process-global `tracing` broker bridge.
 //!
 //! ## Handler model (resolves the scope-doc open question)
 //!
@@ -23,15 +12,14 @@
 //! for the synchronous case. The `gen_event`-process path for *user-added*
 //! handlers is the additive extension; see `crate::handler`.
 
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{Mutex, RwLock};
 
 use crate::event::LogEvent;
 use crate::level::{Level, Threshold};
 use crate::ring::{DEFAULT_CAPACITY, RingBuffer};
 
-/// The process-global backend. Installed once at VM start (or lazily on first
-/// use with defaults).
-struct Backend {
+/// Mutable logging state belonging to one VM.
+pub struct Backend {
     /// The primary level threshold (the `allow/2` gate consults this when the
     /// emitting module has no per-module override).
     ///
@@ -47,61 +35,221 @@ struct Backend {
     handler_configs: RwLock<Vec<(String, Threshold)>>,
     /// The bounded ring buffer of recent rendered events.
     ring: Mutex<RingBuffer>,
+    /// Rust-side additional handlers attached to this VM.
+    handlers: RwLock<Vec<Box<dyn crate::handler::LogHandler>>>,
 }
 
 impl Backend {
-    fn new(capacity: usize) -> Self {
+    /// Construct a backend with OTP's default threshold and ring capacity.
+    #[must_use]
+    pub fn new(capacity: usize) -> Self {
         Backend {
             primary: RwLock::new(Threshold::default()),
             module_levels: RwLock::new(Vec::new()),
             handler_configs: RwLock::new(Vec::new()),
             ring: Mutex::new(RingBuffer::with_capacity(capacity)),
+            handlers: RwLock::new(Vec::new()),
         }
+    }
+
+    /// Configure this backend's ring capacity and primary threshold.
+    pub fn configure(&self, capacity: usize, primary: Threshold) {
+        *self.primary.write().expect("logger primary lock poisoned") = primary;
+        let mut ring = self.ring.lock().expect("logger ring lock poisoned");
+        if ring.capacity() != capacity.max(1) {
+            *ring = RingBuffer::with_capacity(capacity);
+        }
+    }
+
+    /// Set this VM's primary threshold.
+    pub fn set_primary_level(&self, level: Threshold) {
+        *self.primary.write().expect("logger primary lock poisoned") = level;
+    }
+
+    /// Return this VM's primary threshold.
+    #[must_use]
+    pub fn primary_level(&self) -> Threshold {
+        *self.primary.read().expect("logger primary lock poisoned")
+    }
+
+    /// Set a per-module threshold override.
+    pub fn set_module_level(&self, module: &str, level: Threshold) {
+        let mut mods = self
+            .module_levels
+            .write()
+            .expect("logger module-levels lock poisoned");
+        if let Some(entry) = mods.iter_mut().find(|(name, _)| name == module) {
+            entry.1 = level;
+        } else {
+            mods.push((module.to_string(), level));
+        }
+    }
+
+    /// Register or replace a BEAM handler configuration.
+    pub fn register_handler_config(&self, id: &str, level: Threshold) {
+        let mut handlers = self
+            .handler_configs
+            .write()
+            .expect("logger handler-configs lock poisoned");
+        if let Some(entry) = handlers.iter_mut().find(|(name, _)| name == id) {
+            entry.1 = level;
+        } else {
+            handlers.push((id.to_string(), level));
+        }
+    }
+
+    /// Return a BEAM handler's configured threshold.
+    #[must_use]
+    pub fn handler_config(&self, id: &str) -> Option<Threshold> {
+        self.handler_configs
+            .read()
+            .expect("logger handler-configs lock poisoned")
+            .iter()
+            .find(|(name, _)| name == id)
+            .map(|(_, threshold)| *threshold)
+    }
+
+    /// Remove a BEAM handler configuration.
+    pub fn unregister_handler_config(&self, id: &str) -> bool {
+        let mut handlers = self
+            .handler_configs
+            .write()
+            .expect("logger handler-configs lock poisoned");
+        let before = handlers.len();
+        handlers.retain(|(name, _)| name != id);
+        handlers.len() != before
+    }
+
+    /// Return whether `level` passes this VM's effective threshold.
+    #[must_use]
+    pub fn allow(&self, level: Level, module: Option<&str>) -> bool {
+        let threshold = module
+            .and_then(|module| {
+                self.module_levels
+                    .read()
+                    .expect("logger module-levels lock poisoned")
+                    .iter()
+                    .find(|(name, _)| name == module)
+                    .map(|(_, threshold)| *threshold)
+            })
+            .unwrap_or_else(|| self.primary_level());
+        threshold.allows(level)
+    }
+
+    /// Register or replace an additional Rust-side handler.
+    pub fn add_handler(&self, handler: Box<dyn crate::handler::LogHandler>) {
+        let mut handlers = self
+            .handlers
+            .write()
+            .expect("logger handler registry poisoned");
+        let id = handler.id().to_string();
+        if let Some(slot) = handlers.iter_mut().find(|candidate| candidate.id() == id) {
+            *slot = handler;
+        } else {
+            handlers.push(handler);
+        }
+    }
+
+    /// Remove an additional handler by id.
+    pub fn remove_handler(&self, id: &str) -> bool {
+        let mut handlers = self
+            .handlers
+            .write()
+            .expect("logger handler registry poisoned");
+        let before = handlers.len();
+        handlers.retain(|handler| handler.id() != id);
+        handlers.len() != before
+    }
+
+    /// Return the number of additional handlers attached to this VM.
+    #[must_use]
+    pub fn handler_count(&self) -> usize {
+        self.handlers
+            .read()
+            .expect("logger handler registry poisoned")
+            .len()
+    }
+
+    /// Emit an event through this VM's handlers, ring, and host broker.
+    pub fn emit(&self, event: LogEvent) {
+        bridge_to_tracing(&event);
+        {
+            let handlers = self
+                .handlers
+                .read()
+                .expect("logger handler registry poisoned");
+            for handler in handlers.iter() {
+                handler.handle(&event);
+            }
+        }
+        self.ring
+            .lock()
+            .expect("logger ring lock poisoned")
+            .push(event);
+    }
+
+    /// Snapshot recent events oldest-first.
+    #[must_use]
+    pub fn recent_events(&self) -> Vec<LogEvent> {
+        self.ring
+            .lock()
+            .expect("logger ring lock poisoned")
+            .snapshot()
+    }
+
+    /// Return the number of buffered events.
+    #[must_use]
+    pub fn buffered_count(&self) -> usize {
+        self.ring.lock().expect("logger ring lock poisoned").len()
     }
 }
 
-/// The single global backend. Lazily initialised with defaults so logger BIFs
-/// are usable even before an explicit [`configure`] call (matching OTP, where
-/// `logger` is always up).
-fn backend() -> &'static Backend {
-    static BACKEND: OnceLock<Backend> = OnceLock::new();
-    BACKEND.get_or_init(|| Backend::new(DEFAULT_CAPACITY))
+impl Default for Backend {
+    fn default() -> Self {
+        Self::new(DEFAULT_CAPACITY)
+    }
 }
 
-/// (Re)configure the backend's ring-buffer capacity and primary level.
+thread_local! {
+    static FALLBACK_BACKEND: Backend = Backend::default();
+}
+
+/// Run against the active VM backend, or the standalone-test fallback.
+pub(crate) fn with_backend<R>(f: impl FnOnce(&Backend) -> R) -> R {
+    let mut f = Some(f);
+    let current_result = dreamvm_resources::vm_settings::with_current_services(|services| {
+        services
+            .and_then(|services| services.logging::<Backend>())
+            .map(|backend| f.take().expect("backend callback consumed once")(backend))
+    });
+    match current_result {
+        Some(result) => result,
+        None => FALLBACK_BACKEND
+            .with(|backend| f.take().expect("backend callback available for fallback")(backend)),
+    }
+}
+
+/// (Re)configure the active VM backend's ring-buffer capacity and level.
 ///
 /// The B2 integration point: `dreamvm-config` will call this at VM start with
 /// the `VmConfig`-derived capacity and default level. Calling it after events
 /// have been buffered replaces the ring buffer (the prior contents are
 /// dropped), so it is intended for startup, not steady-state retuning.
 ///
-/// Returns `false` if the backend was already initialised with a *different*
-/// capacity via a prior `configure` or lazy init -- the ring buffer is then
-/// resized in place rather than the global being re-created (the global is a
-/// `OnceLock` and cannot be replaced).
+/// Reconfiguration replaces this VM's ring when the capacity changes, dropping
+/// its previously buffered events.
 pub fn configure(capacity: usize, primary: Threshold) {
-    let b = backend();
-    *b.primary.write().expect("logger primary lock poisoned") = primary;
-    let mut ring = b.ring.lock().expect("logger ring lock poisoned");
-    if ring.capacity() != capacity.max(1) {
-        *ring = RingBuffer::with_capacity(capacity);
-    }
+    with_backend(|backend| backend.configure(capacity, primary));
 }
 
 /// Set the primary level threshold (`logger:set_primary_config`'s level knob).
 pub fn set_primary_level(level: Threshold) {
-    *backend()
-        .primary
-        .write()
-        .expect("logger primary lock poisoned") = level;
+    with_backend(|backend| backend.set_primary_level(level));
 }
 
 /// The current primary level threshold.
 pub fn primary_level() -> Threshold {
-    *backend()
-        .primary
-        .read()
-        .expect("logger primary lock poisoned")
+    with_backend(Backend::primary_level)
 }
 
 /// Set a per-module level override (`logger:set_module_level/2`).
@@ -109,15 +257,7 @@ pub fn primary_level() -> Threshold {
 /// OTP source: `logger.erl:1195` `set_module_level/2`. A later set for the same
 /// module replaces the earlier one.
 pub fn set_module_level(module: &str, level: Threshold) {
-    let mut mods = backend()
-        .module_levels
-        .write()
-        .expect("logger module-levels lock poisoned");
-    if let Some(entry) = mods.iter_mut().find(|(m, _)| m == module) {
-        entry.1 = level;
-    } else {
-        mods.push((module.to_string(), level));
-    }
+    with_backend(|backend| backend.set_module_level(module, level));
 }
 
 /// Register (or replace) a handler config (`logger:add_handler/3`).
@@ -131,38 +271,18 @@ pub fn set_module_level(module: &str, level: Threshold) {
 ///
 /// OTP source: `logger.erl:849` `add_handler/3`.
 pub fn register_handler_config(id: &str, level: Threshold) {
-    let mut handlers = backend()
-        .handler_configs
-        .write()
-        .expect("logger handler-configs lock poisoned");
-    if let Some(entry) = handlers.iter_mut().find(|(h, _)| h == id) {
-        entry.1 = level;
-    } else {
-        handlers.push((id.to_string(), level));
-    }
+    with_backend(|backend| backend.register_handler_config(id, level));
 }
 
 /// Look up a registered handler's configured level (`logger:get_handler_config/1`).
 pub fn handler_config(id: &str) -> Option<Threshold> {
-    backend()
-        .handler_configs
-        .read()
-        .expect("logger handler-configs lock poisoned")
-        .iter()
-        .find(|(h, _)| h == id)
-        .map(|(_, t)| *t)
+    with_backend(|backend| backend.handler_config(id))
 }
 
 /// Remove a registered handler config (`logger:remove_handler/1`). Returns
 /// `true` if a handler with that id was present.
 pub fn unregister_handler_config(id: &str) -> bool {
-    let mut handlers = backend()
-        .handler_configs
-        .write()
-        .expect("logger handler-configs lock poisoned");
-    let before = handlers.len();
-    handlers.retain(|(h, _)| h != id);
-    handlers.len() != before
+    with_backend(|backend| backend.unregister_handler_config(id))
 }
 
 /// Set `error_logger_format_depth` on the VM active on this thread.
@@ -189,20 +309,6 @@ pub(crate) fn format_depth() -> Option<i64> {
     dreamvm_resources::vm_settings::with_current_or_fallback(|settings| settings.format_depth())
 }
 
-/// The effective threshold for a module: its override if set, else primary.
-fn effective_threshold(module: Option<&str>) -> Threshold {
-    if let Some(module) = module {
-        let mods = backend()
-            .module_levels
-            .read()
-            .expect("logger module-levels lock poisoned");
-        if let Some((_, t)) = mods.iter().find(|(m, _)| m == module) {
-            return *t;
-        }
-    }
-    primary_level()
-}
-
 /// The `logger:allow/2` hot-gate.
 ///
 /// Returns `true` iff an event at `level` from `module` would pass the
@@ -214,7 +320,7 @@ fn effective_threshold(module: Option<&str>) -> Threshold {
 /// OTP source: `logger.erl:596` `allow/2` -> `logger_config.erl` `allow/2`
 /// (`less_or_equal_level/2`).
 pub fn allow(level: Level, module: Option<&str>) -> bool {
-    effective_threshold(module).allows(level)
+    with_backend(|backend| backend.allow(level, module))
 }
 
 /// Emit an already-constructed [`LogEvent`]: push to the ring buffer and bridge
@@ -224,13 +330,7 @@ pub fn allow(level: Level, module: Option<&str>) -> bool {
 /// it (the gate runs before rendering, `emit` runs after). This split keeps the
 /// hot path honest: the expensive render only happens for events that passed.
 pub fn emit(event: LogEvent) {
-    bridge_to_tracing(&event);
-    crate::handler::dispatch(&event);
-    backend()
-        .ring
-        .lock()
-        .expect("logger ring lock poisoned")
-        .push(event);
+    with_backend(|backend| backend.emit(event));
 }
 
 /// A snapshot of the recent log events (oldest-first).
@@ -238,20 +338,12 @@ pub fn emit(event: LogEvent) {
 /// The crashdump path (Z2) and `dreamvm-cli` read this. Returns owned clones so
 /// the caller does not hold the ring lock.
 pub fn recent_events() -> Vec<LogEvent> {
-    backend()
-        .ring
-        .lock()
-        .expect("logger ring lock poisoned")
-        .snapshot()
+    with_backend(Backend::recent_events)
 }
 
 /// The number of events currently buffered.
 pub fn buffered_count() -> usize {
-    backend()
-        .ring
-        .lock()
-        .expect("logger ring lock poisoned")
-        .len()
+    with_backend(Backend::buffered_count)
 }
 
 /// Emit a `tracing` event for a log event, applying the 8 -> 5 level map and
@@ -288,6 +380,14 @@ fn bridge_to_tracing(event: &LogEvent) {
     }
 }
 
+/// Forward an unscoped host event only to the process-global tracing broker.
+///
+/// Host events without an explicit VM backend never enter a VM ring or handler
+/// registry.
+pub(crate) fn emit_host(event: &LogEvent) {
+    bridge_to_tracing(event);
+}
+
 /// Render flattened metadata pairs to a compact `k=v, k=v` string for the
 /// `otp.meta` tracing field.
 fn format_meta(meta: &[(String, String)]) -> String {
@@ -301,17 +401,11 @@ fn format_meta(meta: &[(String, String)]) -> String {
 mod tests {
     use super::*;
 
-    // The global backend is process-wide; the tests that mutate the primary
-    // level share a serialising lock so they do not race under `cargo test`'s
-    // parallel runner. Ring-buffer reads are relative to a baseline rather than
-    // absolute, so they are robust to interleaving with other test binaries.
-
-    use std::sync::Mutex as StdMutex2;
-    static CONFIG_SERIAL: StdMutex2<()> = StdMutex2::new(());
+    // Direct unit tests run without a scheduler and use a thread-local
+    // standalone compatibility backend.
 
     #[test]
     fn allow_uses_primary_threshold() {
-        let _g = CONFIG_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         set_primary_level(Threshold::Level(Level::Notice));
         assert!(allow(Level::Error, None));
         assert!(allow(Level::Notice, None));
@@ -321,7 +415,6 @@ mod tests {
 
     #[test]
     fn module_override_takes_precedence() {
-        let _g = CONFIG_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         set_primary_level(Threshold::Level(Level::Error));
         // Module set to debug: now info/debug from that module pass even though
         // primary is error.
@@ -340,8 +433,7 @@ mod tests {
 
     #[test]
     fn handler_config_register_query_unregister() {
-        // Unique id so this does not collide with handlers other tests register
-        // into the process-global registry.
+        // Unique id so this does not collide with fallback-backend tests.
         let id = "backend-unit-handler-cfg";
         assert!(handler_config(id).is_none(), "absent handler has no config");
         register_handler_config(id, Threshold::Level(Level::Warning));
@@ -359,11 +451,8 @@ mod tests {
 
     #[test]
     fn emit_appends_to_ring() {
-        // Use a unique marker so the assertion is find-based rather than a raw
-        // count: parallel tests may emit into the same process-global ring
-        // between the emit() call and a buffered_count() read, making a
-        // count-equality assert racy. The find proves the event landed in the
-        // ring without assuming exclusive ownership of the buffer.
+        // Use a unique marker because standalone tests share the compatibility
+        // ring when no current VM is installed.
         const MARKER: &str = "ring-test-marker-b9e2";
         emit(LogEvent::new(Level::Error, MARKER, Vec::new()));
         let found = recent_events().iter().any(|e| e.message == MARKER);

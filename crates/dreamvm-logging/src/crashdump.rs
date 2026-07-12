@@ -22,7 +22,9 @@
 //! VM-state introspection surface reachable from this crate (layer 7), which
 //! may not depend upward on the scheduler / process-table / ETS / distribution
 //! crates. The single piece reachable from here without new plumbing is the
-//! log ring buffer ([`crate::backend::recent_events`]). Every other section is
+//! selected VM's log ring
+//! ([`Backend::recent_events`](crate::Backend::recent_events)). Every other
+//! section is
 //! modelled as optional and is populated by whichever crate owns the relevant
 //! state once it grows a snapshot accessor (see the field docs and the scope
 //! doc `docs/crates/dreamvm-logging.md` for the per-field engineering reason).
@@ -183,8 +185,8 @@ pub struct CrashDump {
     pub memory: Option<MemoryStats>,
     /// The tail of the in-memory log ring buffer.
     ///
-    /// This is the one section reachable from `dreamvm-logging` today, via
-    /// [`crate::backend::recent_events`]. Not an OTP crash-dump section (OTP's
+    /// This is the one section reachable from `dreamvm-logging` today, via an
+    /// explicit [`crate::Backend`]. Not an OTP crash-dump section (OTP's
     /// equivalent is the SASL log on disk), but the most operationally useful
     /// content DREAM can capture without cross-crate plumbing -- the recent
     /// log lines leading up to the fault.
@@ -232,11 +234,21 @@ impl CrashDump {
         }
     }
 
-    /// Fill [`CrashDump::recent_log`] from the live log ring buffer
-    /// ([`crate::backend::recent_events`]). The one section this crate can
-    /// capture today without cross-crate introspection plumbing.
+    /// Fill `recent_log` from the current VM or standalone-test backend.
+    ///
+    /// Production capture sites should use [`Self::capture_recent_log_from`]
+    /// with their explicit scheduler backend.
     pub fn capture_recent_log(&mut self) {
         self.recent_log = crate::backend::recent_events()
+            .into_iter()
+            .map(LogEntry::from)
+            .collect();
+    }
+
+    /// Fill `recent_log` from an explicitly selected VM backend.
+    pub fn capture_recent_log_from(&mut self, backend: &crate::Backend) {
+        self.recent_log = backend
+            .recent_events()
             .into_iter()
             .map(LogEntry::from)
             .collect();
@@ -1142,26 +1154,13 @@ mod tests {
 
     #[test]
     fn capture_recent_log_mirrors_the_ring_snapshot() {
-        // `capture_recent_log` must read `backend::recent_events()` and map each
-        // `LogEvent` to a `LogEntry` faithfully. We assert the mapping against
-        // the live ring snapshot directly rather than emitting a fresh marker:
-        // the backend ring is process-global and `backend::emit` fires the
-        // `tracing` bridge, which would add `event!` callsite traffic that
-        // races a separate thread-local-subscriber capture test in `backend`.
-        // Mapping fidelity is the logic under test here; the ring-push path is
-        // covered by `backend::tests::emit_appends_to_ring`.
-        let snapshot = crate::backend::recent_events();
+        let backend = crate::Backend::default();
+        backend.emit(LogEvent::new(Level::Info, "dump marker", Vec::new()));
+        let snapshot = backend.recent_events();
         let mut dump = CrashDump::new("test", "now", "DREAM test");
-        dump.capture_recent_log();
+        dump.capture_recent_log_from(&backend);
 
-        // The capture is taken slightly after the snapshot, so it may contain
-        // additional events appended by concurrent test binaries; it must at
-        // least be a faithful superset-tail of the events present at snapshot
-        // time. Assert the mapping is exact for the snapshot's events.
-        assert!(
-            dump.recent_log.len() >= snapshot.len(),
-            "capture should hold at least the snapshot's events"
-        );
+        assert_eq!(dump.recent_log.len(), snapshot.len());
         for (event, entry) in snapshot.iter().zip(dump.recent_log.iter()) {
             assert_eq!(entry.level, event.level.atom_name());
             assert_eq!(entry.message, event.message);

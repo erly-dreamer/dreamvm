@@ -370,6 +370,11 @@ pub struct Environment {
     /// the VM-local state.
     pub vm_registries: Arc<VmRegistries>,
 
+    /// Per-VM structured logging backend. The same handle is attached to
+    /// `vm_registries.services`, allowing synchronous BIFs to resolve it from
+    /// the existing current-VM context without another thread-local source.
+    pub logging_backend: Arc<dreamvm_logging::Backend>,
+
     /// Per-VM socket-delivery registry (task #39e -- Phase 2).
     ///
     /// Holds the active-mode socket registration table that previously lived
@@ -590,6 +595,7 @@ impl Environment {
         export_registry: Arc<ExportRegistry>,
         ets_registry: EtsRegistry,
         spawn_defaults: Arc<SpawnDefaultsStore>,
+        logging_backend: Arc<dreamvm_logging::Backend>,
     ) -> Self {
         // Process-aware BIFs: `ProcessBifTable::new` collects the entire
         // `ProcessBifRegistration` inventory linked into this binary -- both
@@ -611,6 +617,14 @@ impl Environment {
             ets_ho_bif_table: EtsHoBifTable::new(),
             ssl_ho_bif_table: SslHoBifTable::new(),
         });
+        let vm_registries = Arc::new(VmRegistries::with_spawn_defaults(Arc::clone(
+            &spawn_defaults,
+        )));
+        vm_registries
+            .services
+            .install_logging(Arc::clone(&logging_backend))
+            .unwrap_or_else(|_| panic!("logging backend installed twice during VM construction"));
+
         Self {
             atom_table,
             bifs,
@@ -621,7 +635,8 @@ impl Environment {
             code_path: Arc::new(RwLock::new(CodePath::new())),
             persistent_term_table: Arc::new(PtTable::new()),
             spawn_defaults: Arc::clone(&spawn_defaults),
-            vm_registries: Arc::new(VmRegistries::with_spawn_defaults(spawn_defaults)),
+            vm_registries,
+            logging_backend,
             socket_delivery_registry: Arc::new(SocketDeliveryRegistry::new()),
             resource_owner_registry: Arc::new(ResourceOwnerRegistry::new()),
             inet_async_inbox: Arc::new(InetAsyncInbox::new()),

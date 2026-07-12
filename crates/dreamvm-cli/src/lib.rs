@@ -1933,12 +1933,6 @@ fn resolve_vm_config(
     };
     let cfg = resolve(&cli, &EnvOverrides::from_env(), &file, &VmFlags::default());
 
-    // Apply the resolved logging knobs to the backend (B3's configure seam).
-    // An unrecognised level keeps the backend default rather than failing the
-    // run -- the level string is operator-supplied config, not a hard invariant.
-    if let Some(threshold) = dreamvm_logging::Threshold::from_atom_name(&cfg.logging.level) {
-        dreamvm_logging::configure(cfg.logging.ring_capacity, threshold);
-    }
     Ok(cfg)
 }
 
@@ -2089,6 +2083,9 @@ fn cmd_run(
 
     // 5. Load and run.
     let mut vm = dreamvm::Vm::new();
+    if let Some(threshold) = dreamvm_logging::Threshold::from_atom_name(&vm_config.logging.level) {
+        vm.configure_logging(vm_config.logging.ring_capacity, threshold);
+    }
 
     if let Err(e) = vm.load(&resolved) {
         eprintln!("error: load failed for {}: {e}", resolved.display());
