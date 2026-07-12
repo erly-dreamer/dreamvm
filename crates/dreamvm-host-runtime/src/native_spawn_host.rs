@@ -295,12 +295,14 @@ impl NativeSpawner for SchedulerNativeSpawner {
         // this blocking task is the only thing that waits, and it is NOT the
         // scheduler thread.
         self.runtime.spawn_blocking(move || {
-            let reply = match reply_rx.recv() {
-                Ok(Ok(pid)) => Ok(pid),
-                Ok(Err(e)) => Err(e.to_string()),
-                Err(_) => Err("scheduler shut down before the child started".to_owned()),
-            };
-            let _ = out_tx.send(reply);
+            dreamvm_resources::blocking_pool::run_tracked(move || {
+                let reply = match reply_rx.recv() {
+                    Ok(Ok(pid)) => Ok(pid),
+                    Ok(Err(e)) => Err(e.to_string()),
+                    Err(_) => Err("scheduler shut down before the child started".to_owned()),
+                };
+                let _ = out_tx.send(reply);
+            });
         });
 
         Ok(out_rx)

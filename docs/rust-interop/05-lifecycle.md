@@ -174,8 +174,7 @@ supervised subtree inherits exactly that semantics, and spec changes
 take an explicit update, not a reload.) The migration
 story is **init-from-durable-state**: the process reconstructs from
 persistent_term / ETS / its supervisor's handoff in `init`, exactly as
-a restarted gen_server does. (This is why native persistent_term read
-access is in the v0.8 scope -- `10-increments.md`.) A `#[migrate]`-style
+a restarted gen_server does. A `#[migrate]`-style
 typed state migration belongs to a future in-place-swap tier (dev
 reload / WASM), where old state actually survives a code change.
 
@@ -380,10 +379,11 @@ POPULATION (`RuntimeMetrics::num_blocking_threads`), never its ceiling -- so the
 number was not merely untracked, it was unknowable from inside a process that did
 not build the runtime. The fix is to decide it rather than inherit it: the daemon
 boot sets `max_blocking_threads` and stamps the same binding, so `pool_size` is
-the runtime's real ceiling and cannot drift from it. `in_flight` is finally
-actionable, because it has a denominator. (An embedding host that built its own
-runtime still answers `unknown`, and that stays honest: it genuinely cannot find
-out.)
+the runtime's real ceiling and cannot drift from it. `in_flight` counts DREAM
+closures while they are actually running on blocking-pool threads, rather than
+counting every process parked on an async trap, so it is finally actionable and
+has a denominator. (An embedding host that built its own runtime still answers
+`unknown`, and that stays honest: it genuinely cannot find out.)
 
 **What cannot be counted from the VM: `rust_memory` and `resources`.** Both are
 the same question wearing two hats -- *what is inside this process's Rust state* --

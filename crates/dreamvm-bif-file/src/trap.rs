@@ -338,6 +338,10 @@ mod tests {
 
         async_bif::set_current_pid(test_pid());
         let outcome = trap_io_cancellable(move |_token| {
+            assert!(
+                dreamvm_resources::blocking_pool::blocking_pool_in_flight() >= 1,
+                "the blocking closure must be counted while it owns a pool thread"
+            );
             std::thread::sleep(Duration::from_millis(50));
             ok_term()
         })

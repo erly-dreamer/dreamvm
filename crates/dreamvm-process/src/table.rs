@@ -4565,15 +4565,15 @@ impl ProcessTable {
         self.processes.pids()
     }
 
-    /// The number of processes parked on an in-flight blocking/offload trap.
+    /// The number of processes parked with a pending trap future.
     ///
     /// Identified by `TrapWaiting` status AND a non-`None` `pending_trap` -- the
     /// same predicate `Scheduler::has_pending_traps` gates on. Derived by scan,
     /// deliberately NOT a maintained counter: a scan cannot fall out of sync
     /// with the several park/clear/reap sites, and the trap set is small.
-    /// O(n_processes), fine for the `dreamvm:blocking_pool_info/0` introspection
-    /// verb. This is a REAL count (never sentineled): the acceptance demo's
-    /// cancellation beat ("kill the request, watch the pool free") depends on it.
+    /// This includes async socket and TLS traps as well as blocking/offload work,
+    /// so it is scheduler bookkeeping rather than a blocking-pool utilization
+    /// metric. O(n_processes).
     pub fn pending_trap_count(&self) -> usize {
         self.iter_pids()
             .filter(|pid| {
@@ -6744,7 +6744,7 @@ impl ProcessTable {
     /// the wheel with it, so the host's [`Self::access_native_timer`] cancel by
     /// that same ref matches. `owner == self` maps cleanly (the gen_server always
     /// arms to self), so no owner routing is threaded through the op (v0.8 A6
-    /// wiring note in `10-increments.md` C1).
+    /// runtime's node-level subscriber cleanup path).
     pub fn arm_native_timer_with_ref(
         &mut self,
         timer_ref: ErlRef,
@@ -11243,11 +11243,10 @@ mod tests {
         );
     }
 
-    /// `pending_trap_count` counts exactly the processes parked on an in-flight
-    /// trap (status `TrapWaiting` + a live `pending_trap`) -- the real in-flight
-    /// gauge `dreamvm:blocking_pool_info/0` reports. A plain runnable process is
-    /// not counted; parking one bumps the count; a second untrapped process does
-    /// not.
+    /// `pending_trap_count` counts exactly the processes parked on any in-flight
+    /// trap (status `TrapWaiting` + a live `pending_trap`). A plain runnable
+    /// process is not counted; parking one bumps the count; a second untrapped
+    /// process does not.
     #[test]
     fn pending_trap_count_counts_only_trap_parked_processes() {
         let atoms = Arc::new(AtomTable::default());

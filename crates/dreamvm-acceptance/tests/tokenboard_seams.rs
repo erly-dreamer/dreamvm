@@ -54,12 +54,10 @@
 //! document is tokenized on the blocking pool rather than on a scheduler
 //! thread. The proof is three-part, and the middle part is the one that matters:
 //!
-//!   1. `dreamvm:blocking_pool_info/0` shows an ADDITIONAL parked trap while the
-//!      job runs. The count is `ProcessTable::pending_trap_count()`, which is
-//!      real but counts every process parked on ANY trap -- async socket reads
-//!      included -- so a Phoenix-serving daemon has a non-zero floor and the
-//!      demo asserts the DELTA, not an absolute. (Filed: the BIF is named for
-//!      the blocking pool but does not measure only the blocking pool.)
+//!   1. `dreamvm:blocking_pool_info/0` shows an additional active blocking-pool
+//!      closure while the job runs. Async socket and TLS traps do not contribute
+//!      to this count; the test still uses a before/after delta so unrelated
+//!      blocking work elsewhere in the node cannot make it flaky.
 //!   2. **The LiveView answers that poll AT ALL.** The poll is a round trip over
 //!      the same socket the job was started from, serviced by the scheduler
 //!      while a multi-megabyte tokenization is in flight. Had the native body
@@ -321,16 +319,9 @@ fn tokenboard_ported_nif_package_and_dirty_offload_with_cancellation() {
         // ELEMENT 3: dirty-CPU offload + cooperative cancellation.
         // ==================================================================
 
-        // Baseline. NOT asserted to be zero, and that is a finding rather than a
-        // convenience: `dreamvm:blocking_pool_info/0`'s `in_flight` is
-        // `ProcessTable::pending_trap_count()`, which counts every process parked
-        // on ANY pending trap -- async socket reads and TLS accepts included, not
-        // just blocking-pool offloads. A daemon serving Phoenix over TLS always
-        // has some of those parked, so the gauge has a non-zero floor and cannot,
-        // as shipped, answer "how many blocking-pool threads are busy".
-        //
-        // The demo therefore asserts the DELTA around the offload, which is the
-        // honest signal available from the shipped BIF. See the lane report.
+        // Take a baseline rather than assuming the whole node is otherwise idle.
+        // Async socket/TLS traps no longer inflate this gauge, but another genuine
+        // blocking closure may overlap the sample.
         let baseline = scrape_in_flight(&click(&mut ws, join_ref, &topic, "6", "poll_pool").await);
         eprintln!("tokenboard: in_flight baseline (idle daemon) = {baseline}");
 
@@ -368,7 +359,7 @@ fn tokenboard_ported_nif_package_and_dirty_offload_with_cancellation() {
         }
         assert!(
             peak > baseline,
-            "tokenboard: dreamvm:blocking_pool_info/0 must show an ADDITIONAL parked trap \
+            "tokenboard: dreamvm:blocking_pool_info/0 must show an ADDITIONAL blocking closure \
              while the 48MB tokenization runs (baseline {baseline}, peak {peak}). It did \
              not, which means the dirty-CPU body never offloaded -- it ran inline on the \
              scheduler thread. The offload gate needs BOTH the multi-thread daemon runtime \

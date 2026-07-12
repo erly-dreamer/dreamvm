@@ -171,7 +171,9 @@ async fn do_sendfile(
     // The actual I/O is blocking; run on the tokio blocking pool so we do not
     // stall the async runtime threads.
     let result = tokio::task::spawn_blocking(move || {
-        transfer_blocking(&file, &socket_fd, offset, byte_count)
+        dreamvm_resources::blocking_pool::run_tracked(move || {
+            transfer_blocking(&file, &socket_fd, offset, byte_count)
+        })
     })
     .await;
 

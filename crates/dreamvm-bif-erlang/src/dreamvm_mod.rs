@@ -120,11 +120,10 @@ pub fn bif_dreamvm_build_info_0() -> Result<Term, Exception> {
 ///
 /// Returns `#{in_flight => N, pool_size => S | unknown}`.
 ///
-/// `in_flight` is REAL from day one: the number of processes parked on an
-/// in-flight blocking/offload trap (`ProcessTable::pending_trap_count`), derived
-/// by scan and never sentineled. This is the one introspection surface the
-/// acceptance demo's cancellation beat depends on -- "kill the request, watch
-/// the pool free" is `in_flight` dropping.
+/// `in_flight` is the number of DREAM blocking/offload closures currently
+/// running on tokio blocking-pool threads. Accounting lives inside the blocking
+/// closures, so unrelated async traps do not inflate the count and cancellation
+/// releases the gauge only when the closure actually returns.
 ///
 /// `pool_size` is REAL on a DREAM daemon (v0.8 F2): the daemon boot sets the
 /// blocking pool's ceiling deliberately (`max_blocking_threads`) and stamps the
@@ -142,8 +141,7 @@ pub fn bif_dreamvm_build_info_0() -> Result<Term, Exception> {
 /// population as a size is the plausible lie `08-observability.md` forbids (it
 /// reads low on an idle node and climbs under load).
 ///
-/// Cost class: O(n_processes) scan -- a bounded introspection walk, not
-/// stop-the-world. Additive DREAM-native surface; pure-BEAM code never calls it.
+/// Cost class: O(1). Additive DREAM-native surface; pure-BEAM code never calls it.
 ///
 /// stability: experimental -- the map is still growing (the `08-observability.md`
 /// wait-profile fields are not in it yet), so the shape is not settled.
@@ -156,9 +154,9 @@ pub fn bif_dreamvm_build_info_0() -> Result<Term, Exception> {
 )]
 pub fn bif_dreamvm_blocking_pool_info_0(
     _caller: &Pid,
-    table: &mut ProcessTable,
+    _table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    let in_flight = table.pending_trap_count();
+    let in_flight = dreamvm_resources::blocking_pool::blocking_pool_in_flight();
     let pool_size = match dreamvm_resources::blocking_pool::blocking_pool_size() {
         Some(n) => Term::int(n as i64),
         None => atom("unknown"),
@@ -390,10 +388,9 @@ mod tests {
         }
     }
 
-    /// `blocking_pool_info/0` on a quiet table reports zero in-flight traps. The
-    /// real non-zero counting is proven in `dreamvm-process`'s
-    /// `pending_trap_count` test (where a real trap future can be installed);
-    /// this covers the BIF shape + delegation.
+    /// `blocking_pool_info/0` on a quiet pool reports zero active work. This
+    /// covers the BIF shape + delegation; `dreamvm-resources` proves the counter
+    /// rises and falls around a tracked closure.
     ///
     /// `pool_size` is `unknown` HERE, and that is the point of the assertion:
     /// nextest isolates each test in its own process, and this one builds no
@@ -417,12 +414,34 @@ mod tests {
         assert_eq!(
             map_get(&info, "in_flight"),
             Term::int(0),
-            "a quiet table has no in-flight traps"
+            "a quiet blocking pool has no in-flight work"
         );
         assert_eq!(
             map_get(&info, "pool_size"),
             atom("unknown"),
             "no runtime was built in this process, so no ceiling was stamped"
+        );
+    }
+
+    #[test]
+    fn blocking_pool_info_does_not_count_an_unrelated_pending_trap() {
+        use dreamvm_atom_table::AtomTable;
+        use dreamvm_process::SpawnOpts;
+        use std::sync::Arc;
+
+        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+        let caller = Pid::new(table.spawn(SpawnOpts::default()));
+        let socket_waiter = table.spawn(SpawnOpts::default());
+        let future: dreamvm_process::TrapFuture = Box::pin(async { Ok(Term::nil()) });
+        assert!(table.install_pending_trap(&socket_waiter, future));
+        assert_eq!(table.pending_trap_count(), 1, "the trap setup is real");
+
+        let info = bif_dreamvm_blocking_pool_info_0_inner(&caller, &mut table)
+            .expect("blocking_pool_info/0 never raises");
+        assert_eq!(
+            map_get(&info, "in_flight"),
+            Term::int(0),
+            "an async pending trap is not blocking-pool work"
         );
     }
 

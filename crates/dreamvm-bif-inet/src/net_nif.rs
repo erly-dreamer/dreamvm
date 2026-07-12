@@ -234,8 +234,12 @@ pub fn bif_pn_getaddrinfo_2(host: Term, service: Term) -> Result<NativeOutcome, 
         // GC-reclaimable rather than off-slot immortal. Bounded per lookup.
         Ok(_) => trap_io_build(
             async move {
-                tokio::task::spawn_blocking(move || getaddrinfo_blocking(host_arg, service_arg))
-                    .await
+                tokio::task::spawn_blocking(move || {
+                    dreamvm_resources::blocking_pool::run_tracked(move || {
+                        getaddrinfo_blocking(host_arg, service_arg)
+                    })
+                })
+                .await
             },
             |join_res| match join_res {
                 Ok(res) => encode_getaddrinfo(res),

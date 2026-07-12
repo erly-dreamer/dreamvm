@@ -49,7 +49,8 @@ without crashing, without special-casing, and without being lied to.
   acceptance demo's cancellation beat actually depends on ("kill the
   request, watch the pool free"). Unlike `rust_memory`, these counts
   are REAL -- never sentineled; the demo beat depends on that.
-  `in_flight` comes from the trap seam's own accounting. `pool_size` is
+  `in_flight` counts DREAM closures currently running on blocking-pool threads;
+  async socket/TLS traps are not included. `pool_size` is
   real because the daemon DECIDES the ceiling rather than inheriting
   tokio's implicit default and stamps the same binding it hands
   `max_blocking_threads` (v0.8 F2): tokio exposes only the pool's

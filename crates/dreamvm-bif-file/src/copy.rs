@@ -130,7 +130,10 @@ fn trap_io_copy(src: File, dst: File, limit: u64) -> Result<NativeOutcome, Excep
 
 /// Drive the actual copy on the tokio blocking pool.
 async fn do_copy(src: File, dst: File, limit: u64) -> Term {
-    let result = tokio::task::spawn_blocking(move || transfer_blocking(&src, &dst, limit)).await;
+    let result = tokio::task::spawn_blocking(move || {
+        dreamvm_resources::blocking_pool::run_tracked(move || transfer_blocking(&src, &dst, limit))
+    })
+    .await;
 
     match result {
         Ok(Ok(copied)) => ok_int(copied as i64),

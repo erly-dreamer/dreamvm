@@ -1344,7 +1344,9 @@ fn build_dirty_shim_fn(
                 let __handle = ::tokio::runtime::Handle::current();
                 let __token = ::dreamvm_resources::cancel::CancelToken::new();
                 let __closure_token = __token.clone();
-                let __join_handle = __handle.spawn_blocking(move || #spawn_call);
+                let __join_handle = __handle.spawn_blocking(move || {
+                    ::dreamvm_resources::blocking_pool::run_tracked(move || #spawn_call)
+                });
                 // Guard OUTSIDE the async block: captured at future creation,
                 // so a kill that drops the trap before it is ever polled
                 // still cancels the token.

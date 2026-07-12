@@ -111,14 +111,6 @@ defects and warts.
   reachability lane did NOT give C2 its first caller, and any note claiming
   otherwise is wrong. [from: lane-reach]
 
-- **`dreamvm:blocking_pool_info/0`'s `in_flight` does not measure the
-  blocking pool.** It is `pending_trap_count()` -- EVERY process on
-  ANY pending trap, socket reads included (a Phoenix daemon idles at
-  5). E3's "REAL in_flight counts" is true that the number is
-  unsentineled but over-claims WHAT is counted. Fix: filter the scan
-  to dirty/offload traps, or rename the key to say what it is.
-  [from: E5 Stage 1]
-
 - **Tier-0 interception has no registration API.** `NIF_INTERCEPTIONS`
   is a hardcoded static in `dreamvm-code-server`; adding a package
   means editing first-party VM source. 07-assembly's "declared by the
@@ -414,7 +406,7 @@ defects and warts.
   your reductions) -- worse than absent. Adjudicated (D3 inc 6): a fiber
   does NOT get synchronous apply; the fiber's in-process capability set
   is `call`/`eval`. The C5 `#[import(inline)]` end-to-end proof
-  (10-increments residual (d)) RETARGETS to the in-scheduler specialist
+  RETARGETS to the in-scheduler specialist
   home -- the other `CanSuspend` context, which holds a real `Env` and
   traverses the bytecode apply path where the R6
   `{inline_apply_suspended, MFA}` fault lives. `03`'s "apply exists on
@@ -465,8 +457,7 @@ defects and warts.
   render path is fully landed (handle_sys renders the `Inspect` map
   synchronously in the drive task; `sys:get_state` returns
   `{ok, RenderedMap}`). The fiber render arm is NOT, for a structural
-  reason: per ADR-0033 Decision 2 + the D3 inc-5 adjudication
-  (`10-increments.md`), the poller has NO access to the coroutine body or
+  reason: the poller has no access to the coroutine body or
   its state -- the ambient channel carries only a `Desire` out and a
   `Resume` in. So only the body can render (it alone holds `&self`), which
   needs a `Resume::RenderRequest` the body reads at each suspend verb AND
@@ -613,19 +604,6 @@ defects and warts.
   which is precisely why this is easy to miss. NOT fixed here: it is
   scheduler exit-signal semantics, not demo construction.
   [from: E5 Stage 1 lane; owner: the scheduler/trap increment]
-
-- **`dreamvm:blocking_pool_info/0`'s `in_flight` does not measure the
-  blocking pool.** It is `ProcessTable::pending_trap_count()`, which counts
-  every process parked on ANY pending trap -- async socket reads, TLS
-  accepts, file I/O -- not just blocking-pool offloads. A daemon serving
-  Phoenix over TLS reads a steady `in_flight` of 5 with zero native work in
-  flight, so the gauge has a non-zero floor and cannot answer the question
-  its name poses ("how many blocking-pool threads are busy"). The
-  acceptance demo therefore asserts the DELTA across an offload rather than
-  an absolute. E3's "REAL in_flight counts" claim is true about the count
-  being unsentineled, but over-claims what is being counted. Either rename
-  the key or filter the scan to offload traps.
-  [from: E5 Stage 1 lane; owner: E3 / the observability surface]
 
 - **WATCH: one unreproduced failure of the element-2 restart beat.** During
   E5 Stage 1b, `tokenboard_native_gen_server` failed ONCE, on a run that
