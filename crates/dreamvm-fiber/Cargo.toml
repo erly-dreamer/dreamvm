@@ -1,0 +1,18 @@
+[package]
+name = "dreamvm-fiber"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "The fiber process tier: corosensei-as-trap-future, the Fiber handle, and the suspend verbs (v0.8 D3, experimental)."
+
+[dependencies]
+# The stackful coroutine primitive (pin vendored from the verified spike).
+corosensei = "0.3.4"
+# Layer 4 (downward): term construction + OffHeapTerm.
+dreamvm-term = { path = "../dreamvm-term" }
+# Layer 5 (same-layer DAG): Exception + NativeOutcome (the trap outcome type).
+dreamvm-error = { path = "../dreamvm-error" }
+
+[lints]
+workspace = true

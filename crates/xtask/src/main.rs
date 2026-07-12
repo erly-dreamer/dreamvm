@@ -567,6 +567,13 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // messaging surface every service tier (host-runtime, Node, SDK) wraps;
         // the layer map's own comment anticipated upward-onto-nif edges.
         ("dreamvm-messaging", 5),
+        // v0.8 D3: the fiber process tier (corosensei-as-trap-future, the
+        // Fiber handle, the suspend verbs). Deps today: dreamvm-term (L4) +
+        // dreamvm-error (L5, same-layer DAG) + corosensei. Grows same-layer
+        // edges onto dreamvm-bif-traits / dreamvm-messaging as the verbs
+        // land (the scope doc names the full planned set); host-runtime (L8)
+        // wires the ProcessSpec::sync spawn factory above it.
+        ("dreamvm-fiber", 5),
         ("dreamvm-mailbox", 5),
         ("dreamvm-resources", 5),
         // ETF conversion + term_to_binary/binary_to_term codec. Deps:

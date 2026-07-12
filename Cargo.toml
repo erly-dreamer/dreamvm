@@ -28,6 +28,7 @@ members = [
     "crates/dreamvm-nif",
     "crates/dreamvm-nif-derive",
     "crates/dreamvm-messaging",
+    "crates/dreamvm-fiber",
     "crates/dreamvm-mailbox",
     "crates/dreamvm-resources",
     "crates/dreamvm-gc",
