@@ -34,148 +34,153 @@ additive). Erlang-visible names are `dreamvm*` by the naming law.
 | --- | --- | --- |
 | `dream_internal:emit_log_event/1` | `internal` | `dreamvm-logging` |
 | `dreamvm:blocking_pool_info/0` | `experimental` | `dreamvm-bif-erlang` |
-| `dreamvm:build_info/0` | `candidate` | `dreamvm-bif-erlang` |
+| `dreamvm:build_info/0` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm:native_info/0` | `experimental` | `dreamvm-interp` |
 | `dreamvm:native_info/1` | `experimental` | `dreamvm-interp` |
 | `dreamvm:resource_info/0` | `candidate` | `dreamvm-bif-erlang` |
 | `dreamvm:resource_info/1` | `candidate` | `dreamvm-bif-erlang` |
 | `dreamvm_dist:connect_node/1` | `internal` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface -- `dreamvm-native` (84 items, 9 modules)
+## The Rust SDK surface -- `dreamvm-native` (83 items, 9 modules)
 
 `dreamvm-native` is pure assembly: it defines nothing and re-exports the
 landed author surface, so the crate an item comes FROM is the subsystem
-that owns it. **P** marks the 76 items the curated `prelude` carries --
-glob that and you have named the whole author surface.
+that owns it.
+
+**The prelude is exactly the union of these modules -- a checked law, not a
+convention.** `use dreamvm_native::prelude::*` names every one of the
+83 items below, so there is no "in prelude?" column: the answer is
+always yes. Surface a module exports but the prelude omits would be
+unreachable by the documented path, which is the same as not shipping it --
+`cargo xtask surface-inventory` fails if the two ever diverge.
 
 ### `dreamvm_native::codec` -- tier `candidate` (9 items)
 
-| Item | Owning subsystem | Prelude |
-| --- | --- | --- |
-| `BigInt` | `dreamvm-nif` | P |
-| `Bytes` | `dreamvm-nif` | P |
-| `ConvError` | `dreamvm-nif` | P |
-| `Decode` | `dreamvm-nif` | P |
-| `DecodeRef` | `dreamvm-nif` | P |
-| `Encode` | `dreamvm-nif` | P |
-| `Inspect` | `dreamvm-nif` | P |
-| `IoData` | `dreamvm-nif` | P |
-| `TermRef` | `dreamvm-nif` | P |
+| Item | Owning subsystem |
+| --- | --- |
+| `BigInt` | `dreamvm-nif` |
+| `Bytes` | `dreamvm-nif` |
+| `ConvError` | `dreamvm-nif` |
+| `Decode` | `dreamvm-nif` |
+| `DecodeRef` | `dreamvm-nif` |
+| `Encode` | `dreamvm-nif` |
+| `Inspect` | `dreamvm-nif` |
+| `IoData` | `dreamvm-nif` |
+| `TermRef` | `dreamvm-nif` |
 
 ### `dreamvm_native::messaging` -- tier `experimental` (9 items)
 
-| Item | Owning subsystem | Prelude |
-| --- | --- | --- |
-| `Delivery` | `dreamvm-messaging` | P |
-| `Dest` | `dreamvm-messaging` | P |
-| `DestError` | `dreamvm-messaging` | P |
-| `IntoDest` | `dreamvm-messaging` | P |
-| `OffHeapTerm` | `dreamvm-messaging` |  |
-| `ReplyError` | `dreamvm-messaging` | P |
-| `ReplyTo` | `dreamvm-messaging` | P |
-| `Request` | `dreamvm-messaging` | P |
-| `classify` | `dreamvm-messaging` | P |
+| Item | Owning subsystem |
+| --- | --- |
+| `Delivery` | `dreamvm-messaging` |
+| `Dest` | `dreamvm-messaging` |
+| `DestError` | `dreamvm-messaging` |
+| `IntoDest` | `dreamvm-messaging` |
+| `OffHeapTerm` | `dreamvm-messaging` |
+| `ReplyError` | `dreamvm-messaging` |
+| `ReplyTo` | `dreamvm-messaging` |
+| `Request` | `dreamvm-messaging` |
+| `classify` | `dreamvm-messaging` |
 
 ### `dreamvm_native::env` -- tier `candidate` (6 items)
 
-| Item | Owning subsystem | Prelude |
-| --- | --- | --- |
-| `BifEnv` | `dreamvm-bif-traits` | P |
-| `CanSuspend` | `dreamvm-bif-traits` | P |
-| `Env` | `dreamvm-bif-traits` | P |
-| `IsSuspendable` | `dreamvm-bif-traits` | P |
-| `NoSuspend` | `dreamvm-bif-traits` | P |
-| `Pole` | `dreamvm-bif-traits` | P |
+| Item | Owning subsystem |
+| --- | --- |
+| `BifEnv` | `dreamvm-bif-traits` |
+| `CanSuspend` | `dreamvm-bif-traits` |
+| `Env` | `dreamvm-bif-traits` |
+| `IsSuspendable` | `dreamvm-bif-traits` |
+| `NoSuspend` | `dreamvm-bif-traits` |
+| `Pole` | `dreamvm-bif-traits` |
 
 ### `dreamvm_native::embed` -- tier `experimental` (3 items)
 
-| Item | Owning subsystem | Prelude |
-| --- | --- | --- |
-| `BootError` | `dreamvm-host-runtime` | P |
-| `Dream` | `dreamvm-host-runtime` | P |
-| `DreamConfig` | `dreamvm-host-runtime` | P |
+| Item | Owning subsystem |
+| --- | --- |
+| `BootError` | `dreamvm-host-runtime` |
+| `Dream` | `dreamvm-host-runtime` |
+| `DreamConfig` | `dreamvm-host-runtime` |
 
 ### `dreamvm_native::process` -- tier `experimental` (42 items)
 
-| Item | Owning subsystem | Prelude |
-| --- | --- | --- |
-| `AsyncCtx` | `dreamvm-host-runtime` | P |
-| `Atom` | `erly-symbols` | P |
-| `CallError` | `dreamvm-host-runtime` |  |
-| `CallReply` | `erly-genserver-core` | P |
-| `CastReply` | `erly-genserver-core` | P |
-| `ChildFactory` | `dreamvm-host-runtime` | P |
-| `ChildSpawnError` | `dreamvm-sched` | P |
-| `ChildSpec` | `erly-supervisor-host-core` | P |
-| `ContinueReply` | `erly-genserver-core` | P |
-| `Deadline` | `dreamvm-fiber` | P |
-| `EtfTerm` | `erly-etf` | P |
-| `EvalError` | `dreamvm-host-runtime` |  |
-| `ExitReason` | `dreamvm-host-runtime` | P |
-| `ExitReasonExt` | `dreamvm-host-runtime` | P |
-| `Fiber` | `dreamvm-fiber` | P |
-| `FiberRecvTimeout` | `dreamvm-fiber` | P |
-| `ForeignReply` | `dreamvm-host-runtime` | P |
-| `GenCallEnvelope` | `erly-node-substrate` | P |
-| `GenServer` | `erly-genserver-core` | P |
-| `GenServerError` | `erly-genserver-core` | P |
-| `InfoReply` | `erly-genserver-core` | P |
-| `Node` | `dreamvm-host-runtime` |  |
-| `Pid` | `erly-symbols` | P |
-| `ProcessSpec` | `dreamvm-host-runtime` | P |
-| `RecvTimeout` | `dreamvm-host-runtime` | P |
-| `RestartStrategy` | `erly-supervisor-host-core` | P |
-| `Scheduler` | `dreamvm-sched` | P |
-| `SendError` | `dreamvm-host-runtime` |  |
-| `SpawnError` | `dreamvm-host-runtime` |  |
-| `SpawnProcessError` | `dreamvm-host-runtime` | P |
-| `SupervisedChildSpec` | `dreamvm-host-runtime` | P |
-| `SysReply` | `erly-genserver-core` | P |
-| `SystemMessage` | `erly-genserver-core` | P |
-| `ThreadCtx` | `dreamvm-host-runtime` | P |
-| `Timeout` | `erly-genserver-core` | P |
-| `TimeoutTimer` | `erly-genserver-core` | P |
-| `TimerVerdict` | `erly-genserver-core` | P |
-| `TypedCallReply` | `dreamvm-host-runtime` | P |
-| `TypedGenServer` | `dreamvm-host-runtime` | P |
-| `spawn_gen_server` | `dreamvm-host-runtime` | P |
-| `spawn_supervisor` | `dreamvm-host-runtime` | P |
-| `spawn_typed_gen_server` | `dreamvm-host-runtime` | P |
+| Item | Owning subsystem |
+| --- | --- |
+| `AsyncCtx` | `dreamvm-host-runtime` |
+| `Atom` | `erly-symbols` |
+| `CallError` | `dreamvm-host-runtime` |
+| `CallReply` | `erly-genserver-core` |
+| `CastReply` | `erly-genserver-core` |
+| `ChildFactory` | `dreamvm-host-runtime` |
+| `ChildSpawnError` | `dreamvm-sched` |
+| `ChildSpec` | `erly-supervisor-host-core` |
+| `ContinueReply` | `erly-genserver-core` |
+| `Deadline` | `dreamvm-fiber` |
+| `EtfTerm` | `erly-etf` |
+| `EvalError` | `dreamvm-host-runtime` |
+| `ExitReason` | `dreamvm-host-runtime` |
+| `ExitReasonExt` | `dreamvm-host-runtime` |
+| `Fiber` | `dreamvm-fiber` |
+| `FiberRecvTimeout` | `dreamvm-fiber` |
+| `ForeignReply` | `dreamvm-host-runtime` |
+| `GenCallEnvelope` | `erly-node-substrate` |
+| `GenServer` | `erly-genserver-core` |
+| `GenServerError` | `erly-genserver-core` |
+| `InfoReply` | `erly-genserver-core` |
+| `Node` | `dreamvm-host-runtime` |
+| `Pid` | `erly-symbols` |
+| `ProcessSpec` | `dreamvm-host-runtime` |
+| `RecvTimeout` | `dreamvm-host-runtime` |
+| `RestartStrategy` | `erly-supervisor-host-core` |
+| `Scheduler` | `dreamvm-sched` |
+| `SendError` | `dreamvm-host-runtime` |
+| `SpawnError` | `dreamvm-host-runtime` |
+| `SpawnProcessError` | `dreamvm-host-runtime` |
+| `SupervisedChildSpec` | `dreamvm-host-runtime` |
+| `SysReply` | `erly-genserver-core` |
+| `SystemMessage` | `erly-genserver-core` |
+| `ThreadCtx` | `dreamvm-host-runtime` |
+| `Timeout` | `erly-genserver-core` |
+| `TimeoutTimer` | `erly-genserver-core` |
+| `TimerVerdict` | `erly-genserver-core` |
+| `TypedCallReply` | `dreamvm-host-runtime` |
+| `TypedGenServer` | `dreamvm-host-runtime` |
+| `spawn_gen_server` | `dreamvm-host-runtime` |
+| `spawn_supervisor` | `dreamvm-host-runtime` |
+| `spawn_typed_gen_server` | `dreamvm-host-runtime` |
 
-### `dreamvm_native::imports` -- tier `experimental` (5 items)
+### `dreamvm_native::imports` -- tier `experimental` (4 items)
 
-| Item | Owning subsystem | Prelude |
-| --- | --- | --- |
-| `ImportError` | `dreamvm-nif` | P |
-| `ImportInfraError` | `dreamvm-nif` |  |
-| `ImportTargetStatus` | `dreamvm-nif` |  |
-| `NoError` | `dreamvm-nif` | P |
-| `beam_module` | `dreamvm-nif` | P |
+| Item | Owning subsystem |
+| --- | --- |
+| `ImportError` | `dreamvm-nif` |
+| `ImportInfraError` | `dreamvm-nif` |
+| `NoError` | `dreamvm-nif` |
+| `beam_module` | `dreamvm-nif` |
 
 ### `dreamvm_native::config` -- tier `experimental` (3 items)
 
-| Item | Owning subsystem | Prelude |
-| --- | --- | --- |
-| `AppEnvError` | `dreamvm-nif` | P |
-| `AppEnvHost` | `dreamvm-nif` | P |
-| `app_env` | `dreamvm-nif` | P |
+| Item | Owning subsystem |
+| --- | --- |
+| `AppEnvError` | `dreamvm-nif` |
+| `AppEnvHost` | `dreamvm-nif` |
+| `app_env` | `dreamvm-nif` |
 
 ### `dreamvm_native::resources` -- tier `experimental` (3 items)
 
-| Item | Owning subsystem | Prelude |
-| --- | --- | --- |
-| `OnOwnerDown` | `dreamvm-nif` | P |
-| `Resource` | `dreamvm-nif` | P |
-| `resource` | `dreamvm-nif` | P |
+| Item | Owning subsystem |
+| --- | --- |
+| `OnOwnerDown` | `dreamvm-nif` |
+| `Resource` | `dreamvm-nif` |
+| `resource` | `dreamvm-nif` |
 
 ### `dreamvm_native::introspection` -- tier `experimental` (4 items)
 
-| Item | Owning subsystem | Prelude |
-| --- | --- | --- |
-| `MemoryStats` | `dreamvm-bif-traits` | P |
-| `ProcessSummary` | `dreamvm-bif-traits` | P |
-| `TypedTable` | `dreamvm-host-runtime` | P |
-| `TypedTableError` | `dreamvm-host-runtime` | P |
+| Item | Owning subsystem |
+| --- | --- |
+| `MemoryStats` | `dreamvm-bif-traits` |
+| `ProcessSummary` | `dreamvm-bif-traits` |
+| `TypedTable` | `dreamvm-host-runtime` |
+| `TypedTableError` | `dreamvm-host-runtime` |
 
 ## Enforcement
 
@@ -186,6 +191,13 @@ again if this page has drifted from the tree. The registry oracle closes
 the loop: every first-party verb in the BIF registries xtask links must
 also appear in the source scan, so a verb cannot hide from the tier gate
 by evading the parse.
+
+**The prelude law is enforced in both directions.** An item a tiered module
+exports but the prelude omits fails the check (unreachable surface); a
+prelude name no module exports fails it too (a name with no tier and no
+owner). This is the check that catches the gap a generator otherwise cannot
+see -- it can only render what `lib.rs` exports, so unexported surface is
+invisible to it.
 
 **Sealing is applied where an impl would be nonsense, and nowhere else.**
 A sealed trait cannot be implemented downstream. Two hold that seal today:

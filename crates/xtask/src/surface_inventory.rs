@@ -23,10 +23,17 @@
 //!    and it carries the tier inline.
 //!
 //! 3. **The Rust SDK surface** -- a `syn` parse of `dreamvm-native/src/lib.rs`:
-//!    each `pub mod`, the `**Stability: …**` tier in its header, the items it
-//!    re-exports, and which of them the `prelude` carries. `dreamvm-native` is
-//!    pure assembly (it defines nothing), so its re-export tree IS the author
-//!    surface and the crate each item comes from IS its owning subsystem.
+//!    each `pub mod`, the `**Stability: …**` tier in its header, and the items it
+//!    re-exports. `dreamvm-native` is pure assembly (it defines nothing), so its
+//!    re-export tree IS the author surface and the crate each item comes from IS
+//!    its owning subsystem.
+//!
+//!    The PRELUDE LAW is enforced here (`enforce_prelude_is_the_union`): the
+//!    prelude must be exactly the union of the tiered modules. A generator can
+//!    only render what `lib.rs` exports, so surface a module exposes but the
+//!    prelude omits is invisible both to the page and to an author following the
+//!    documented `use dreamvm_native::prelude::*` -- which is precisely the gap
+//!    the inventory exists to catch.
 //!
 //! ## The cross-check that keeps the parse honest
 //!
@@ -72,13 +79,13 @@ struct BeamVerb {
     home: String,
 }
 
-/// One re-exported item on the Rust SDK surface.
+/// One re-exported item on the Rust SDK surface. There is no `in_prelude` flag:
+/// the prelude LAW (see [`enforce_prelude_is_the_union`]) makes it always true.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct RustItem {
     name: String,
     /// The crate it is re-exported FROM -- the owning subsystem.
     origin: String,
-    in_prelude: bool,
 }
 
 /// An SDK module: a tier and the items under it.
@@ -363,6 +370,71 @@ fn cross_check_against_registry(scanned: &[BeamVerb]) -> Result<(), String> {
     Ok(())
 }
 
+/// THE PRELUDE LAW: the prelude is exactly the union of the tiered modules.
+///
+/// Not a convention -- a checked law. The generator can only render what
+/// `lib.rs` exports, so surface that a module exposes but the prelude omits is
+/// invisible to an author following the documented path (`use
+/// dreamvm_native::prelude::*`) AND invisible to any inventory built from the
+/// prelude. That gap is exactly what this page exists to catch, so it is caught
+/// here rather than recorded per-item.
+///
+/// Both directions fail: a module item missing from the prelude is unreachable
+/// surface; a prelude name no module exports is a name with no tier and no
+/// owning subsystem.
+fn enforce_prelude_is_the_union(
+    modules: &[SdkModule],
+    prelude: &BTreeSet<String>,
+) -> Result<(), String> {
+    let union: BTreeSet<&str> = modules
+        .iter()
+        .flat_map(|m| &m.items)
+        .map(|i| i.name.as_str())
+        .collect();
+
+    let unreachable: Vec<&str> = union
+        .iter()
+        .filter(|n| !prelude.contains(**n))
+        .copied()
+        .collect();
+    let untiered: Vec<&str> = prelude
+        .iter()
+        .map(String::as_str)
+        .filter(|n| !union.contains(n))
+        .collect();
+
+    if unreachable.is_empty() && untiered.is_empty() {
+        return Ok(());
+    }
+
+    let mut msg = String::from(
+        "the prelude is not the union of the tiered modules (dreamvm-native/src/lib.rs).\n\
+         The prelude LAW: every item a tiered module exports, the prelude carries -- and \
+         nothing else.\n",
+    );
+    if !unreachable.is_empty() {
+        let _ = write!(
+            msg,
+            "\n  EXPORTED BUT NOT IN THE PRELUDE ({}): {}\n  \
+             -> an author who globs the prelude cannot name these. Either add them to \
+             `prelude`, or drop them from the module if they are not author-facing.",
+            unreachable.len(),
+            unreachable.join(", ")
+        );
+    }
+    if !untiered.is_empty() {
+        let _ = write!(
+            msg,
+            "\n  IN THE PRELUDE BUT NO MODULE EXPORTS THEM ({}): {}\n  \
+             -> these carry no tier and no owning subsystem. Re-export them from the \
+             module that owns them.",
+            untiered.len(),
+            untiered.join(", ")
+        );
+    }
+    Err(msg)
+}
+
 // ---------------------------------------------------------------------------
 // Source 3: the SDK's re-export tree.
 // ---------------------------------------------------------------------------
@@ -404,11 +476,7 @@ fn scan_sdk_surface(root: &Path) -> Result<Vec<SdkModule>, String> {
         })?;
         let mut items: Vec<RustItem> = mod_reexports(m)
             .into_iter()
-            .map(|(origin, name)| RustItem {
-                in_prelude: prelude.contains(&name),
-                name,
-                origin,
-            })
+            .map(|(origin, name)| RustItem { name, origin })
             .collect();
         items.sort();
         modules.push(SdkModule { name, tier, items });
@@ -420,6 +488,7 @@ fn scan_sdk_surface(root: &Path) -> Result<Vec<SdkModule>, String> {
             path.display()
         ));
     }
+    enforce_prelude_is_the_union(&modules, &prelude)?;
     Ok(modules)
 }
 
@@ -543,13 +612,17 @@ fn render(verbs: &[BeamVerb], modules: &[SdkModule]) -> String {
         s,
         "`dreamvm-native` is pure assembly: it defines nothing and re-exports the\n\
          landed author surface, so the crate an item comes FROM is the subsystem\n\
-         that owns it. **P** marks the {} items the curated `prelude` carries --\n\
-         glob that and you have named the whole author surface.",
-        modules
-            .iter()
-            .flat_map(|m| &m.items)
-            .filter(|i| i.in_prelude)
-            .count()
+         that owns it."
+    );
+    let _ = writeln!(s);
+    let _ = writeln!(
+        s,
+        "**The prelude is exactly the union of these modules -- a checked law, not a\n\
+         convention.** `use dreamvm_native::prelude::*` names every one of the\n\
+         {sdk_items} items below, so there is no \"in prelude?\" column: the answer is\n\
+         always yes. Surface a module exports but the prelude omits would be\n\
+         unreachable by the documented path, which is the same as not shipping it --\n\
+         `cargo xtask surface-inventory` fails if the two ever diverge."
     );
     let _ = writeln!(s);
 
@@ -562,16 +635,10 @@ fn render(verbs: &[BeamVerb], modules: &[SdkModule]) -> String {
             m.items.len()
         );
         let _ = writeln!(s);
-        let _ = writeln!(s, "| Item | Owning subsystem | Prelude |");
-        let _ = writeln!(s, "| --- | --- | --- |");
+        let _ = writeln!(s, "| Item | Owning subsystem |");
+        let _ = writeln!(s, "| --- | --- |");
         for i in &m.items {
-            let _ = writeln!(
-                s,
-                "| `{}` | `{}` | {} |",
-                i.name,
-                i.origin.replace('_', "-"),
-                if i.in_prelude { "P" } else { "" }
-            );
+            let _ = writeln!(s, "| `{}` | `{}` |", i.name, i.origin.replace('_', "-"));
         }
         let _ = writeln!(s);
     }
@@ -588,6 +655,16 @@ fn render(verbs: &[BeamVerb], modules: &[SdkModule]) -> String {
          the loop: every first-party verb in the BIF registries xtask links must\n\
          also appear in the source scan, so a verb cannot hide from the tier gate\n\
          by evading the parse."
+    );
+    let _ = writeln!(s);
+    let _ = writeln!(
+        s,
+        "**The prelude law is enforced in both directions.** An item a tiered module\n\
+         exports but the prelude omits fails the check (unreachable surface); a\n\
+         prelude name no module exports fails it too (a name with no tier and no\n\
+         owner). This is the check that catches the gap a generator otherwise cannot\n\
+         see -- it can only render what `lib.rs` exports, so unexported surface is\n\
+         invisible to it."
     );
     let _ = writeln!(s);
     let _ = writeln!(
@@ -736,6 +813,52 @@ mod tests {
             bif_attr(&f.attrs),
             Some(("dreamvm".into(), "blocking_pool_info".into(), 0))
         );
+    }
+
+    fn module(items: &[&str]) -> SdkModule {
+        SdkModule {
+            name: "process".into(),
+            tier: "experimental".into(),
+            items: items
+                .iter()
+                .map(|n| RustItem {
+                    name: (*n).into(),
+                    origin: "dreamvm_host_runtime".into(),
+                })
+                .collect(),
+        }
+    }
+
+    fn names(ns: &[&str]) -> BTreeSet<String> {
+        ns.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    /// The law holds when the prelude carries exactly what the modules export.
+    #[test]
+    fn prelude_law_holds_when_prelude_is_the_union() {
+        let mods = vec![module(&["Node", "CallError"])];
+        assert!(enforce_prelude_is_the_union(&mods, &names(&["Node", "CallError"])).is_ok());
+    }
+
+    /// The gap that motivated the law: `Node` is exported by the `process` module
+    /// but missing from the prelude, so an author who globs the prelude -- the ONE
+    /// documented path -- cannot name the type they are told to spawn through.
+    #[test]
+    fn prelude_law_catches_surface_the_prelude_cannot_reach() {
+        let mods = vec![module(&["Node", "CallError"])];
+        let err = enforce_prelude_is_the_union(&mods, &names(&["CallError"])).unwrap_err();
+        assert!(err.contains("EXPORTED BUT NOT IN THE PRELUDE"), "{err}");
+        assert!(err.contains("Node"), "{err}");
+    }
+
+    /// And the other direction: a prelude name no module exports has no tier and
+    /// no owning subsystem, so the page could not render a row for it.
+    #[test]
+    fn prelude_law_catches_a_name_with_no_owning_module() {
+        let mods = vec![module(&["Node"])];
+        let err = enforce_prelude_is_the_union(&mods, &names(&["Node", "Ghost"])).unwrap_err();
+        assert!(err.contains("NO MODULE EXPORTS THEM"), "{err}");
+        assert!(err.contains("Ghost"), "{err}");
     }
 
     /// A rename reports the name the AUTHOR gets, not the upstream one: the SDK
