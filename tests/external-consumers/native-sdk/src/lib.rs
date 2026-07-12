@@ -108,6 +108,11 @@ pub fn assert_public_error_contracts() {
     assert_error::<SpawnProcessError>();
 }
 
+/// Prove the facade exposes the matchable embedded-shutdown outcome.
+pub fn shutdown_completed(outcome: ShutdownOutcome) -> bool {
+    matches!(outcome, ShutdownOutcome::Drained)
+}
+
 #[derive(Inspect)]
 pub struct Counter {
     calls: u64,

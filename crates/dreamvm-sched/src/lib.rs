@@ -149,6 +149,7 @@ pub const BEAM_INTERP_STACK_SIZE: usize = 16 * 1024 * 1024;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::VmRegistries;
@@ -2856,6 +2857,30 @@ impl Scheduler {
     ///     end, S#state.running), ...
     /// ```
     pub fn apply_kernel_shutdown_hooks(&mut self, shutdown_time_ms: &mut Option<u64>) {
+        let _ = self.apply_kernel_shutdown_hooks_inner(shutdown_time_ms, None);
+    }
+
+    /// Apply kernel shutdown hooks under the same wall-clock deadline as the
+    /// caller's subsequent drain.
+    ///
+    /// `started` is the beginning of the whole shutdown operation.
+    /// `fallback_ms` applies when neither the caller nor kernel environment set
+    /// `shutdown_time_ms`. Returns `false` if the deadline expires while the
+    /// optional `shutdown_func` is running.
+    pub fn apply_kernel_shutdown_hooks_bounded(
+        &mut self,
+        shutdown_time_ms: &mut Option<u64>,
+        started: Instant,
+        fallback_ms: u64,
+    ) -> bool {
+        self.apply_kernel_shutdown_hooks_inner(shutdown_time_ms, Some((started, fallback_ms)))
+    }
+
+    fn apply_kernel_shutdown_hooks_inner(
+        &mut self,
+        shutdown_time_ms: &mut Option<u64>,
+        bounded: Option<(Instant, u64)>,
+    ) -> bool {
         // 1. Read shutdown_timeout: if set as a positive integer, override the
         //    `-shutdown_time` CLI value.  OTP uses it as a per-app wait in the
         //    AC terminate foreach loop; here we apply it to the overall drain
@@ -2927,8 +2952,17 @@ impl Scheduler {
         };
 
         let Some((mod_name, fun_name)) = shutdown_func else {
-            return;
+            return true;
         };
+
+        let deadline = bounded.and_then(|(started, fallback_ms)| {
+            started.checked_add(Duration::from_millis(
+                shutdown_time_ms.unwrap_or(fallback_ms),
+            ))
+        });
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return false;
+        }
 
         tracing::info!(
             module = %mod_name,
@@ -2941,14 +2975,14 @@ impl Scheduler {
             Ok(idx) => idx,
             Err(_) => {
                 tracing::warn!("shutdown_func: atom table full; skipping {mod_name}:{fun_name}");
-                return;
+                return true;
             }
         };
         let fun_idx = match self.env.atom_table.intern(&fun_name) {
             Ok(idx) => idx,
             Err(_) => {
                 tracing::warn!("shutdown_func: atom table full; skipping {mod_name}:{fun_name}");
-                return;
+                return true;
             }
         };
 
@@ -2967,14 +3001,14 @@ impl Scheduler {
             Some(m) => (*m).clone(),
             None => {
                 tracing::warn!("shutdown_func: module {mod_name} not loaded; skipping hook");
-                return;
+                return true;
             }
         };
 
         // Build the `shutdown` atom argument (OTP passes `Reason`).
         let shutdown_arg = Term::atom_indexed(match self.env.atom_table.intern("shutdown") {
             Ok(a) => a,
-            Err(_) => return,
+            Err(_) => return true,
         });
 
         // Spawn Mod:Fun(shutdown).  Uses the same pattern as
@@ -2997,16 +3031,20 @@ impl Scheduler {
             match self.run_one() {
                 RunResult::Exited(pid, _, _) if pid == hook_pid => {
                     tracing::debug!("shutdown_func {mod_name}:{fun_name}/1 completed");
-                    return;
+                    return true;
                 }
-                RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => return,
+                RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => return true,
                 _ => {}
+            }
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return false;
             }
         }
         tracing::warn!(
             "shutdown_func {mod_name}:{fun_name}/1 did not complete within \
              {SHUTDOWN_FUNC_SLOT_BUDGET} slots; proceeding with drain"
         );
+        true
     }
 
     /// Enqueue `exit(Master, shutdown)` to every running application master,

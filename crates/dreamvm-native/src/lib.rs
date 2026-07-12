@@ -143,16 +143,17 @@ pub mod embed {
     //!
     //! **Stability: experimental.** The E7 rung-1 (headless) surface; the
     //! cluster-citizen `node()` profile rides the dist-in-headless follow-on
-    //! (the 10-increments E7 STATUS names it).
+    //! (see the embedding guide for the current profile limits).
     //!
     //! [`Dream::start`] boots a VM on your config ([`DreamConfig::headless`],
-    //! with `tokio_handle` / `thread_ceiling` builders), [`Dream::node`]
+    //! with `tokio_handle`, `thread_ceiling`, and `shutdown_timeout` builders), [`Dream::node`]
     //! hands you the typed [`Node`](crate::process::Node) door, and
-    //! [`Dream::stop`] tears down cleanly. The 14-embedding spelling
+    //! [`Dream::stop`] runs the bounded application drain and reports a
+    //! [`ShutdownOutcome`]. The 14-embedding spelling
     //! `dreamvm::Dream` resolves HERE (the SDK is the embedder's one
     //! dependency); the type's home crate is layering-derived
     //! (`docs/crates/dreamvm-host-runtime.md`).
-    pub use dreamvm_host_runtime::{BootError, Dream, DreamConfig};
+    pub use dreamvm_host_runtime::{BootError, Dream, DreamConfig, ShutdownOutcome};
 }
 
 pub mod process {
@@ -343,7 +344,7 @@ pub mod prelude {
         Inspect, IoData, OwnedTerm, TermBuilder, TermRef,
     };
     pub use crate::config::{AppEnvError, AppEnvHost, app_env};
-    pub use crate::embed::{BootError, Dream, DreamConfig};
+    pub use crate::embed::{BootError, Dream, DreamConfig, ShutdownOutcome};
     pub use crate::env::{BifEnv, CanSuspend, Env, IsSuspendable, NoSuspend, Pole};
     pub use crate::imports::{ImportError, beam_module};
     pub use crate::introspection::{MemoryStats, ProcessSummary, TypedTable, TypedTableError};

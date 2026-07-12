@@ -35,12 +35,35 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use dreamvm_sched::{RunResult, Scheduler};
 
 use crate::Node;
 use crate::process_tier::{DEFAULT_THREAD_CEILING, ThreadTierPool};
+
+/// Default upper bound for an explicit embedded shutdown drain.
+pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How an explicit embedded shutdown finished.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShutdownOutcome {
+    /// Kernel shutdown hooks ran and the scheduler reached a quiescent state.
+    Drained,
+    /// The configured deadline elapsed; remaining work was abandoned before
+    /// the scheduler thread was joined.
+    TimedOut,
+    /// The scheduler thread stopped before it could acknowledge the request.
+    SchedulerStopped,
+}
+
+struct ShutdownRequest {
+    started: Instant,
+    timeout: Option<Duration>,
+    reply: std::sync::mpsc::SyncSender<ShutdownOutcome>,
+}
 
 /// A DREAM VM running persistently on a dedicated scheduler thread, with a
 /// [`Node`] handle for off-VM callers.
@@ -50,6 +73,7 @@ use crate::process_tier::{DEFAULT_THREAD_CEILING, ThreadTierPool};
 pub struct HeadlessVm {
     node: Node,
     stop: Arc<AtomicBool>,
+    shutdown_tx: Sender<ShutdownRequest>,
     thread: Option<JoinHandle<()>>,
     /// The runtime the scheduler thread is entered into (async BIF offload +
     /// gen_server drive tasks). Kept alive for the VM's lifetime; torn down AFTER
@@ -123,6 +147,7 @@ impl HeadlessVm {
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop);
+        let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel::<ShutdownRequest>();
         let thread = std::thread::Builder::new()
             .name("dreamvm-headless".into())
             .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
@@ -131,6 +156,12 @@ impl HeadlessVm {
                 // thread (async-BIF offload; gen_server drive-task spawn).
                 let _guard = handle.enter();
                 while !stop_thread.load(Ordering::Relaxed) {
+                    if let Ok(request) = shutdown_rx.try_recv() {
+                        let outcome =
+                            drain_for_shutdown(&mut scheduler, request.started, request.timeout);
+                        let _ = request.reply.send(outcome);
+                        return;
+                    }
                     // Idle: park briefly so an arriving eval op wakes us within the
                     // backstop rather than busy-spinning a core.
                     if let RunResult::Drained = scheduler.run_one() {
@@ -143,6 +174,7 @@ impl HeadlessVm {
         Self {
             node,
             stop,
+            shutdown_tx,
             thread: Some(thread),
             runtime: owned_runtime,
         }
@@ -154,9 +186,33 @@ impl HeadlessVm {
         &self.node
     }
 
-    /// Stop the scheduler thread and join it. Idempotent with `Drop`.
-    pub fn shutdown(mut self) {
-        self.stop_and_join();
+    /// Run the bounded embedded shutdown drain, then join the scheduler thread.
+    pub fn shutdown(mut self) -> ShutdownOutcome {
+        self.shutdown_with_timeout(None)
+    }
+
+    pub(crate) fn shutdown_with_timeout(&mut self, timeout: Option<Duration>) -> ShutdownOutcome {
+        let Some(thread) = self.thread.take() else {
+            return ShutdownOutcome::SchedulerStopped;
+        };
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        if self
+            .shutdown_tx
+            .send(ShutdownRequest {
+                started: Instant::now(),
+                timeout,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            let _ = thread.join();
+            self.release_runtime();
+            return ShutdownOutcome::SchedulerStopped;
+        }
+        let outcome = reply_rx.recv().unwrap_or(ShutdownOutcome::SchedulerStopped);
+        let _ = thread.join();
+        self.release_runtime();
+        outcome
     }
 
     pub(crate) fn stop_and_join(&mut self) {
@@ -164,12 +220,50 @@ impl HeadlessVm {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+        self.release_runtime();
+    }
+
+    fn release_runtime(&mut self) {
         // Tear the runtime down AFTER the scheduler thread is joined (no drive
         // task references the scheduler now). `shutdown_background` is
         // non-blocking, so this is safe even when the VM is dropped from inside a
         // tokio task (a blocking `Runtime` drop would panic there).
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_background();
+        }
+    }
+}
+
+fn drain_for_shutdown(
+    scheduler: &mut Scheduler,
+    started: Instant,
+    requested: Option<Duration>,
+) -> ShutdownOutcome {
+    let mut timeout_ms = requested.map(|timeout| {
+        let millis = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+        if timeout.is_zero() { 0 } else { millis.max(1) }
+    });
+    let fallback_ms = u64::try_from(DEFAULT_SHUTDOWN_TIMEOUT.as_millis()).unwrap_or(u64::MAX);
+    let hooks_completed =
+        scheduler.apply_kernel_shutdown_hooks_bounded(&mut timeout_ms, started, fallback_ms);
+    scheduler.begin_shutdown_drain();
+    if !hooks_completed {
+        return ShutdownOutcome::TimedOut;
+    }
+
+    let timeout = timeout_ms
+        .map(Duration::from_millis)
+        .unwrap_or(DEFAULT_SHUTDOWN_TIMEOUT);
+    let deadline = started.checked_add(timeout);
+    loop {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return ShutdownOutcome::TimedOut;
+        }
+        match scheduler.run_one() {
+            RunResult::Drained | RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
+                return ShutdownOutcome::Drained;
+            }
+            _ => {}
         }
     }
 }

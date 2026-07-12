@@ -170,7 +170,7 @@ pub use io_host::{DiscardSink, IoHostInbound, SupervisedIoHost, install_io_host}
 // `forward_node_event_to_net_kernel` producer must match live on the seam crate
 // (`dreamvm_node_substrate::NODEUP_FORWARD_SENTINEL` / `NODEDOWN_FORWARD_SENTINEL`)
 // so both sides share one contract.
-pub use headless::HeadlessVm;
+pub use headless::{DEFAULT_SHUTDOWN_TIMEOUT, HeadlessVm, ShutdownOutcome};
 // Embedded mode (v0.8 E7): the public embedding surface -- DREAM as a crate a
 // Rust binary links, the way SQLite links into an app (14-embedding.md).
 pub use dreamvm_node_substrate::EvalDispatchError;

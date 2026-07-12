@@ -13,7 +13,8 @@
 //!     // ... the host app runs; Rust processes spawn via `node.spawn_*`,
 //!     //     native gen_servers supervise, typed calls route ...
 //!
-//!     dream.stop(); // join the scheduler thread and release the owned runtime
+//!     let outcome = dream.stop();
+//!     println!("DREAM stopped: {outcome:?}");
 //!     Ok(())
 //! }
 //! ```
@@ -35,13 +36,14 @@
 //!
 //! - One [`Dream`] per process. A second live instance returns
 //!   [`BootError::AlreadyRunning`].
-//! - [`Dream::stop`] performs runtime teardown, not an OTP supervision-tree
-//!   shutdown. Stop application processes explicitly when termination callbacks
-//!   or child shutdown policies matter.
+//! - [`Dream::stop`] drains registered application masters, but detached and
+//!   unsupervised processes are outside that contract.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use crate::headless::HeadlessVm;
+pub use crate::headless::ShutdownOutcome;
 use crate::node::Node;
 use crate::process_tier::DEFAULT_THREAD_CEILING;
 
@@ -108,6 +110,9 @@ pub struct DreamConfig {
     /// `:`-separated OTP-style LIBRARY dirs (the `ERL_LIBS` rule). `None` (the
     /// default) means an empty code path: no BEAM module is resolvable at all.
     erl_libs: Option<String>,
+    /// Explicit overall shutdown deadline. `None` lets the kernel
+    /// `shutdown_timeout` environment value win, then falls back to five seconds.
+    shutdown_timeout: Option<Duration>,
 }
 
 impl DreamConfig {
@@ -118,6 +123,7 @@ impl DreamConfig {
             tokio_handle: None,
             thread_ceiling: DEFAULT_THREAD_CEILING,
             erl_libs: None,
+            shutdown_timeout: None,
         }
     }
 
@@ -172,6 +178,17 @@ impl DreamConfig {
         self.thread_ceiling = ceiling;
         self
     }
+
+    /// Bound the graceful work performed by [`Dream::stop`].
+    ///
+    /// Without an explicit value, DREAM honors a positive kernel
+    /// `shutdown_timeout` setting and otherwise uses five seconds. A zero
+    /// duration requests immediate teardown and returns
+    /// [`ShutdownOutcome::TimedOut`].
+    pub fn shutdown_timeout(mut self, timeout: Duration) -> Self {
+        self.shutdown_timeout = Some(timeout);
+        self
+    }
 }
 
 /// A running, embedded DREAM VM.
@@ -182,6 +199,7 @@ impl DreamConfig {
 /// guard.
 pub struct Dream {
     vm: HeadlessVm,
+    shutdown_timeout: Option<Duration>,
 }
 
 impl Dream {
@@ -213,7 +231,10 @@ impl Dream {
             }
         };
 
-        Ok(Self { vm })
+        Ok(Self {
+            vm,
+            shutdown_timeout: config.shutdown_timeout,
+        })
     }
 
     /// Build the [`HeadlessVm`] for `config`'s profile + runtime-ownership mode.
@@ -281,18 +302,20 @@ impl Dream {
         self.vm.node()
     }
 
-    /// Stop the scheduler thread and, when DREAM owns it, release the Tokio
-    /// runtime.
+    /// Run a bounded graceful drain, join the scheduler thread, and release an
+    /// owned Tokio runtime.
     ///
-    /// This does not perform an OTP supervision-tree shutdown or guarantee that
-    /// process termination callbacks run. Stop application processes explicitly
-    /// before this call when those semantics matter.
+    /// The scheduler first applies the kernel `shutdown_func` and
+    /// `shutdown_timeout` hooks, then sends `shutdown` to registered application
+    /// masters and drives runnable work until it quiesces or the deadline
+    /// expires. [`ShutdownOutcome::TimedOut`] means remaining work was abandoned.
+    /// This is an application-master drain, not a promise that every detached or
+    /// unsupervised process ran a termination callback.
     ///
     /// Consuming `self` runs the same teardown [`Drop`] would; calling `stop`
     /// makes the shutdown point explicit in the host's `main`.
-    pub fn stop(self) {
-        // Dropping `self` fires `Drop`, which joins the scheduler thread (via
-        // `HeadlessVm`'s own `Drop`) and clears the guard.
+    pub fn stop(mut self) -> ShutdownOutcome {
+        self.vm.shutdown_with_timeout(self.shutdown_timeout)
     }
 }
 

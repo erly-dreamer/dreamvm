@@ -96,13 +96,34 @@ unbounded number of OS threads.
 
 ## Shutdown
 
-`Dream::stop` and `Drop` stop and join the scheduler thread. When DREAM owns the
-Tokio runtime, shutdown also releases it.
+`Dream::stop` performs a bounded application shutdown. It applies the kernel
+`shutdown_func` hook, honors kernel `shutdown_timeout` unless the host supplied
+`DreamConfig::shutdown_timeout`, sends `shutdown` to registered application
+masters, and drives the scheduler until it quiesces or the deadline expires.
+It returns `ShutdownOutcome::Drained` or `ShutdownOutcome::TimedOut`, then joins
+the scheduler thread and releases a DREAM-owned Tokio runtime.
+`ShutdownOutcome::SchedulerStopped` means the scheduler ended before it could
+acknowledge the shutdown request; callers should treat it as an unclean stop.
 
-This is currently a runtime teardown, not an OTP supervision shutdown. It does
-not walk the process tree, apply child shutdown timeouts, or guarantee that
-every termination callback runs. Applications that require those semantics
-must arrange their own orderly process shutdown before dropping `Dream`.
+The default deadline is five seconds. Configure it explicitly when the host has
+a tighter shutdown budget:
+
+```rust
+use std::time::Duration;
+use dreamvm_native::prelude::*;
+
+let dream = Dream::start(
+    DreamConfig::headless().shutdown_timeout(Duration::from_secs(2)),
+)?;
+// ...
+let outcome = dream.stop();
+```
+
+Dropping `Dream` remains an immediate teardown fallback. It joins the scheduler
+thread but does not run the graceful drain. Call `stop` when application-master
+shutdown and kernel hooks matter. Detached or unsupervised processes are not
+part of the application-master drain, and a timeout explicitly abandons any
+remaining work.
 
 ## Current limits
 
@@ -111,7 +132,8 @@ must arrange their own orderly process shutdown before dropping `Dream`.
 - One VM per host process.
 - External OTP/Elixir library directories are required for BEAM code.
 - Adding libraries does not start OTP or Elixir applications.
-- Graceful supervision-tree shutdown is not implemented by `Dream::stop`.
+- Shutdown drains registered application masters; detached processes remain the
+  host application's responsibility.
 - Embedded idle memory, binary-size, and CPU costs do not yet have a maintained
   release measurement.
 

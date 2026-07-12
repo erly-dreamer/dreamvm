@@ -57,6 +57,7 @@ use dreamvm_process::{ProcessStatus, SpawnOpts};
 use dreamvm_sched::StartType;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 use dreamvm_term::{AtomIndex, Term};
+use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
 // Test helpers
@@ -433,5 +434,61 @@ fn apply_kernel_shutdown_hooks_reads_shutdown_timeout() {
         deadline_b,
         Some(200),
         "shutdown_timeout env must not override an existing CLI deadline"
+    );
+}
+
+#[test]
+fn explicit_shutdown_deadline_bounds_a_nonreturning_shutdown_func() {
+    let mut sched = make_scheduler();
+    let module_name = sched
+        .atom_table()
+        .intern("wedged_shutdown_hook")
+        .expect("intern module");
+    let run = sched.atom_table().intern("run").expect("intern run");
+    let instructions = vec![
+        Instruction::Label { n: 1 },
+        Instruction::Jump { label: Label(1) },
+    ];
+    let mut labels = dreamvm_ir::LabelOffsets::new();
+    labels.insert(Label(1), 0);
+    let module = DreamModule::with_defaults(
+        module_name.clone(),
+        vec![FunctionIr {
+            name: run.clone(),
+            arity: 1,
+            entry: Label(1),
+        }],
+        instructions,
+        labels,
+    );
+    sched.register_module(std::sync::Arc::new(module));
+
+    {
+        let atoms = sched.arc_atom_table();
+        let key = Term::atom_indexed(atoms.intern("shutdown_func").expect("intern key"));
+        let value = Term::tuple(vec![
+            Term::atom_indexed(module_name),
+            Term::atom_indexed(run),
+        ]);
+        let (mut ctrl, ets_lock) = sched.application_env_mut();
+        ctrl.ac.set_env(
+            "kernel",
+            key,
+            value,
+            false,
+            &mut ets_lock.write().expect("ets registry lock poisoned"),
+            &atoms,
+        );
+    }
+
+    let started = Instant::now();
+    let mut timeout_ms = Some(2);
+    assert!(
+        !sched.apply_kernel_shutdown_hooks_bounded(&mut timeout_ms, started, 5_000),
+        "a nonreturning shutdown_func must time out"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "the explicit deadline must bound the hook's legacy slot budget"
     );
 }

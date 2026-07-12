@@ -15,7 +15,9 @@
 //! running scheduler thread, the two runtime-ownership modes both serve calls, and
 //! the one-`Dream`-per-process rule refuses a concurrent second boot.
 
-use dreamvm_host_runtime::{BootError, Dream, DreamConfig, ProcessSpec, SpawnProcessError};
+use dreamvm_host_runtime::{
+    BootError, Dream, DreamConfig, ProcessSpec, ShutdownOutcome, SpawnProcessError,
+};
 use dreamvm_messaging::Request;
 use dreamvm_nif::{Decode, Encode};
 use erly_etf::Term as EtfTerm;
@@ -115,7 +117,16 @@ fn embedded_dream_serves_a_native_gen_server_call_end_to_end() {
         .expect("call sum again");
     assert_eq!(again, 3);
 
-    dream.stop();
+    assert_eq!(dream.stop(), ShutdownOutcome::Drained);
+}
+
+#[test]
+fn explicit_zero_shutdown_budget_reports_timeout() {
+    let _vm = exclusive_vm();
+    let dream = Dream::start(DreamConfig::headless().shutdown_timeout(std::time::Duration::ZERO))
+        .expect("headless boot");
+
+    assert_eq!(dream.stop(), ShutdownOutcome::TimedOut);
 }
 
 /// The host-lends-a-runtime mode: DREAM's tasks ride the caller's tokio runtime
