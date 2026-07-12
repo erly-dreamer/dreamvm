@@ -253,22 +253,17 @@ these be documented as thought of):
 - A `docs/rust-interop/cookbook.md`: the receive idioms (stash,
   drain-at-shutdown), reply_via patterns, supervision-tree recipes
   that today live scattered in 04/05 prose.
-- **The test-helper ergonomics ladder (owner discussion 2026-07-12):**
-  (1) `vm.compile_erl/compile_ex(src)` in dreamvm-test -- ONE owner
-  for toolchain discovery (mise-pin first, PATH fallback,
-  skip-if-absent) + tempdirs + a content-hashed .beam cache under
-  target/ (N tests, one erlc invocation) -- kills the ~40-line
-  per-test-file ritual (source constant + hardcoded mise path +
-  tempdir + parse+lower+register) our own differential tests repeat;
-  (2) `erl_beam!`/`ex_beam!` proc-macros (dev-dep): compile the
-  inline source with the PINNED toolchain at RUST COMPILE TIME, embed
-  the .beam bytes, map erlc's line-numbered errors onto the macro
-  span -- the HEEx-grade experience (sigil-style raw string, NOT
-  token embedding: atoms/$char/comments fight the Rust lexer, HEEx
-  itself is a sigil); makes the BEAM toolchain a build-time dev
-  requirement, acceptable exactly where the differential discipline
-  already requires it; elixirc needs aggressive caching (startup
-  ~1s+) + multi-.beam output handling;
+- **The test-helper ergonomics ladder (owner discussion 2026-07-12).**
+  Rungs 1 / 13 / 15 LANDED (`dreamvm-test`: `compile_erl` / `load_erl` /
+  `eval_erl` / `eval_ex` + the `_with` binding forms, on both `Vm` and
+  `LiveVm`, over DREAM's OWN hosted OTP compiler -- no `erlc`, no
+  tempfiles). Rung 2 DECLINED (see below). What remains:
+  (2) ~~`erl_beam!`/`ex_beam!` compile-time proc-macros~~ -- **DECLINED,
+  not deferred.** A proc-macro cannot boot DREAM, and now that the
+  RUNTIME rung compiles inline source in-VM, a build-time macro would buy
+  only compile-time syntax errors over a clear runtime diagnostic, at the
+  cost of making the BEAM toolchain a build dependency. Revive only with
+  a fresh reason.
   (3) stub_server::<R>(vm, name, |req| ..) closure responders (named
   follow-on in 07; nearly free over the D1 async tier);
   (4) #[dreamvm_test::differential] -- one body run against BOTH VMs
@@ -280,7 +275,8 @@ these be documented as thought of):
   (7) `#[dreamvm_test::fixture("probe.erl")]` -- the file-based twin
   of the erl_beam! macro (compile an external .erl/.ex at build time,
   embed the bytes) for fixtures too big for inline sigils; pairs with
-  07's fixture-provenance conventions;
+  07's fixture-provenance conventions. RE-ADJUDICATE: the in-VM compiler
+  may cover this at runtime with no build-time step at all;
   (8) assert_delivery!-style matchers: pattern-assert on a Delivery
   with structured failure output (got-vs-expected arms, decoded
   payloads rendered), replacing hand-rolled matches!+panic chains;
@@ -292,45 +288,42 @@ these be documented as thought of):
   list diff) + wait-until-dead bounded sampling in driver scripts --
   the two class-audit improvements the known-issues register already
   names, restated here as the shared-harness work item;
-  (11) toolchain-discovery has ONE owner: today the pinned-erlc path
-  (~/.local/share/mise/...) is hardcoded per test file; rung (1)'s
-  discovery helper deletes every copy;
+  (11) toolchain-discovery has ONE owner -- HALF DONE. `dreamvm-test`
+  now owns it (`DREAM_OTP_ROOT` / `erl` on PATH; `DREAM_ELIXIR_ROOT` /
+  `elixir` on PATH; module bytes via `CodePath::read_module_bytes`).
+  The REMAINING work is the migration: our own test files still hardcode
+  `~/.local/share/mise/installs/erlang/29.0.1/bin/erlc` per file (e.g.
+  `dreamvm-host-runtime/tests/node_call.rs`, `dreamvm-bif-erlang/tests/
+  code_loading_bifs.rs`, the `dreamvm-cli` diffs). Delete every copy in
+  favour of the facade -- and, where the test only needs a loadable
+  module rather than erlc-exact bytes, delete the subprocess entirely in
+  favour of `vm.load_erl(..)`;
   (12) failing-test incident bundles: 07 already pins that facade
   test failures emit the same incident bundle production crashes get
   once E3's enrichment exists -- wire it when the stitched-trace
-  residual lands.
-  (13) **the eval rung (owner ask 2026-07-12)**: vm.eval_erl(src) /
-  vm.eval_ex(src) -- run an inline EXPRESSION (no module) against the
-  live VM via the landed Node::eval composed over
-  erl_scan/erl_parse/erl_eval:exprs (Erlang; the -eval path DREAM
-  already runs) / Code.eval_string (Elixir). Prerequisite: a
-  LiveVm::with_stdlib() boot profile over the embedded-OTP bundle
-  (~0.7s cold, cache per test binary) -- the minimal headless boot
-  has no stdlib to eval against;
-  (14) **ex_eval!/erl_eval! macros with typed bindings** -- the
-  HEEx-assigns analog and the round-trip killer feature: compile-time
-  syntax check under the pinned toolchain (Code.string_to_quoted /
-  erl_parse at Rust build time, span-mapped errors; Erlang bonus
-  rung: embed the parsed ABSTRACT FORMS as ETF and hand them to
-  erl_eval:exprs, zero runtime scan/parse), Rust values interpolated
-  IN as eval bindings via Encode, the result decoded OUT via Decode:
-  `let sum: i64 = ex_eval!(vm, "MyRustService.add(a, b)", a = 7,
-  b = 35)?` -- inline Elixir mid-test calling the Rust under test,
-  both boundaries typed. Calling-Rust-FROM-BEAM inline needs nothing
-  new beyond this: the Rust service is a registered process, the
-  snippet just GenServer.calls it.
-  (15) **the file-free sharpening (owner, 2026-07-12): BEAM compiles
-  IN MEMORY.** With the stdlib boot profile, vm.compile_erl/compile_ex
-  need NO external toolchain and NO files at test time: Erlang =
-  erl_scan/erl_parse -> compile:forms/2 -> code:load_binary (all
-  in-memory); Elixir = Code.compile_string. DREAM's own hosted
-  compiler does the work -- which doubles as differential coverage
-  (every such test exercises DREAM running the OTP compiler app).
-  The external PINNED toolchain remains only for the BUILD-TIME macro
-  rungs (compile-time checking cannot run DREAM) and for tests that
-  must match erlc-emitted bytecode byte-for-byte (fixture
-  provenance). Verify the embedded bundle carries the compiler app
-  (+ elixir compiler) when building the with_stdlib profile.
+  residual lands;
+  (14) **typed bindings** -- the RUNTIME half LANDED (`eval_erl_with` /
+  `eval_ex_with`: Rust values interpolated in via `Encode`, result decoded
+  out via `Decode`). The compile-time-syntax-checked MACRO half falls with
+  rung 2; what is left is the ABSTRACT-FORMS optimisation (embed parsed
+  forms as ETF so a hot eval skips scan/parse), which is a PERF idea for a
+  path that is explicitly not perf-sensitive -- do not build it without a
+  measured need.
+
+- **The `:elixir` application boot gap (found by the rung-15 work,
+  2026-07-12).** DREAM runs Elixir's EVALUATOR on a code-path-configured
+  VM (`Code.eval_string`: `Enum`, bindings, interpolation, pids, and a
+  `GenServer.call` straight into a native Rust gen_server). It does NOT
+  run `defmodule` / `Code.compile_string`: those read an `elixir_config`
+  ETS table that the **`:elixir` application** creates, and starting any
+  application needs an application controller
+  (`application:ensure_all_started(elixir)` -> `noproc` on
+  `application_controller`). A BOOT-PROFILE gap, not a capability gap.
+  The fix is an embedded/test boot profile that can start OTP
+  applications (kernel + stdlib + elixir). Sizeable enough to want its
+  own lane; "an embedded DREAM that cannot start OTP applications" is a
+  surprise, and the bar is no surprises.
+
 ## 2. v0.8-PARALLEL -- the perf-parity completion program
 
 Continues past the v0.7 tag per the ADR 0023 amendment (delegable;
