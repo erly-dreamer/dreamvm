@@ -27,5 +27,6 @@ pub(crate) mod runtime_erts_internal;
 pub(crate) mod runtime_match_spec;
 pub(crate) mod runtime_memory;
 pub(crate) mod runtime_module_info;
+pub(crate) mod runtime_native_info;
 pub(crate) mod runtime_statistics;
 pub(crate) mod runtime_system_info;

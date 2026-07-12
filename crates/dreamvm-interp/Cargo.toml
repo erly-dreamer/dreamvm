@@ -86,6 +86,11 @@ dreamvm-logging = { path = "../dreamvm-logging" }
 # `dreamvm_mailbox::SweepAction`. Downward edge (L7 -> L5); mailbox does not
 # depend on interp -- no cycle.
 dreamvm-mailbox = { path = "../dreamvm-mailbox" }
+# dreamvm:native_info/1 aggregates the native-import registry's dangling imports
+# (`dreamvm_nif::imports::dangling_imports`), which the E2 layering breadcrumb
+# notes is NOT discoverable from the code-server side. Downward edge (L7 -> L5);
+# dreamvm-nif depends only on term/error/resources -- no cycle.
+dreamvm-nif = { path = "../dreamvm-nif" }
 dreamvm-process = { path = "../dreamvm-process" }
 # dreamvm-resources (layer 5) hosts the K1 async-BIF trap registry: the
 # dispatch loop reads the trap-intent flag (`async_bif::take_pending_trap`)

@@ -7224,6 +7224,15 @@ fn runtime_bif_may_intercept(module_name: &str, func_name: &str, arity: u32) -> 
                 | ("halt", 1)
                 | ("halt", 2)
         ),
+        // `dreamvm:native_info/{0,1}` is homed here (layer 7) rather than in the
+        // layer-6 `dreamvm_mod` where its siblings live, because it aggregates
+        // two layer-7-reachable sources (the code server's observed NIF
+        // interceptions + the native-import registry's dangling imports) a
+        // layer-6 BIF body cannot see. Its `dreamvm:*` siblings (`resource_info`,
+        // `build_info`, `blocking_pool_info`) are NOT listed, so they fall
+        // through to the ordinary BIF-table dispatch. See
+        // `dispatch::runtime_native_info`.
+        "dreamvm" => matches!((func_name, arity), ("native_info", 0) | ("native_info", 1)),
         _ => false,
     }
 }
@@ -7242,6 +7251,13 @@ fn dispatch_runtime_bif(
         return dispatch::runtime_erts_internal::dispatch_erts_internal_bif(
             func_name, arity, args, ctx, caller_pid,
         );
+    }
+    // Route dreamvm:native_info/{0,1} to the layer-7 native-tier lens; every
+    // other dreamvm:* name returns None here and falls through to the layer-6
+    // `dreamvm_mod` BIF table (the gate in `runtime_bif_may_intercept` already
+    // filtered to native_info, so this branch only ever sees native_info).
+    if module_name == "dreamvm" {
+        return dispatch::runtime_native_info::dispatch(func_name, arity, args, ctx);
     }
     // erlang:alias/{0,1} and erlang:unalias/1 -- process-context BIFs that create
     // and deactivate message aliases. These are in PROCESS_BIF_REGISTRY but need
@@ -16324,7 +16340,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         arity: u32,
         is_tail: bool,
     ) -> Option<Result<DispatchStep, InterpError>> {
-        if module_name != "erlang" && module_name != "erts_internal" {
+        if module_name != "erlang" && module_name != "erts_internal" && module_name != "dreamvm" {
             return None;
         }
         if !runtime_bif_may_intercept(module_name, func_name, arity) {
@@ -28760,6 +28776,19 @@ mod tests {
         assert!(!runtime_bif_may_intercept("erlang", "monitor", 2));
         assert!(!runtime_bif_may_intercept("erlang", "demonitor", 2));
         assert!(!runtime_bif_may_intercept("lists", "reverse", 2));
+
+        // `dreamvm:native_info/{0,1}` is intercepted at layer 7 (it aggregates
+        // code-server + native-import data); its layer-6 `dreamvm_mod` siblings
+        // must NOT be, so they reach the ordinary BIF table.
+        assert!(runtime_bif_may_intercept("dreamvm", "native_info", 0));
+        assert!(runtime_bif_may_intercept("dreamvm", "native_info", 1));
+        assert!(!runtime_bif_may_intercept("dreamvm", "resource_info", 0));
+        assert!(!runtime_bif_may_intercept("dreamvm", "build_info", 0));
+        assert!(!runtime_bif_may_intercept(
+            "dreamvm",
+            "blocking_pool_info",
+            0
+        ));
     }
 
     /// The interp wraps every `#[bif]` dispatch that bypasses the
