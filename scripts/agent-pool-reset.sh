@@ -59,7 +59,17 @@ esac
 (
     cd "$slot_dir"
     git reset --hard "$slot_branch" >/dev/null
-    git clean -fdx --exclude=target --exclude=.cargo >/dev/null
+    # NOTE: --exclude=target protects an in-worktree target/ if one exists,
+    # which also means a mid-lane .cargo/config.toml clobber (observed: the
+    # dual-target anomaly, 2026-07-12) leaves its in-repo build detritus
+    # behind. Delete any in-worktree target at reset -- the redirected slot
+    # target is the only sanctioned one.
+    if [[ -d target ]]; then
+        echo "slot $slot: removing stray IN-WORKTREE target/ (the redirect was clobbered mid-lane)" >&2
+        find target -mindepth 1 -delete
+        rmdir target
+    fi
+    git clean -fdx --exclude=.cargo >/dev/null
     cat >.cargo/config.toml <<EOF
 # Per-slot build isolation. Do NOT commit this file.
 [build]
@@ -70,5 +80,26 @@ xtask = "run --quiet -p xtask --"
 EOF
     git update-index --assume-unchanged .cargo/config.toml
 )
+
+# btrfs reflink seeding: a freshly-pruned slot target cold-builds 40-60G.
+# The host FS is btrfs, so seed an EMPTY slot target from the main
+# checkout's warm target via reflink -- metadata-only copy, near-instant,
+# extents shared until divergence. Registry-dependency artifacts (the bulk
+# of a cold build: tokio/syn/cranelift/...) are path-independent and hit
+# across worktrees; workspace-member artifacts miss (absolute-path
+# fingerprints) and rebuild -- still the right trade. A slot target that
+# already has content keeps its own (better) incremental cache.
+main_target="$repo_root/target"
+if [[ -z "$(ls -A "$slot_target" 2>/dev/null)" && -d "$main_target/debug" ]]; then
+    if cp --reflink=always -a "$main_target/." "$slot_target/" 2>/dev/null; then
+        echo "slot $slot: target reflink-seeded from main's warm cache"
+    else
+        # Not btrfs / cross-device: skip loudly rather than fall back to a
+        # full physical copy (that would be slower than the cold build it
+        # tries to avoid).
+        echo "slot $slot: reflink seeding unavailable (non-btrfs or cross-device); cold cache" >&2
+        find "$slot_target" -mindepth 1 -delete 2>/dev/null || true
+    fi
+fi
 
 echo "slot $slot reset to main @ $main_sha (target-dir restored)"
