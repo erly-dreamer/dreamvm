@@ -8,7 +8,8 @@
 //! that calls `:erlang.load_nif/2`, and function bodies that are nothing but
 //! `:erlang.nif_error/1` stubs), plus a Rust half that supplies the real
 //! implementations. On stock BEAM the Rust half is a `.so`; on DREAM it is
-//! this crate, compiled into the VM binary (ADR 0025: no dynamic loading).
+//! this crate, compiled into a native assembly binary (ADR 0025: no dynamic
+//! loading). The stock `dreamvm` CLI does not carry demo code.
 //!
 //! That the Elixir side does not change IS the wedge the acceptance test
 //! exists to prove. The wrapper lives at
@@ -235,6 +236,30 @@ fn cancelled() -> Term {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linking_tokenboard_publishes_only_its_declared_native_surface() {
+        let mut child_types: Vec<_> = inventory::iter::<dreamvm_host_runtime::NativeChildType>()
+            .map(|registration| registration.name)
+            .collect();
+        child_types.sort_unstable();
+        assert_eq!(child_types, ["doc_watcher", "pool_manager"]);
+
+        let mut bifs: Vec<_> = inventory::iter::<dreamvm_error::BifRegistration>()
+            .filter(|registration| registration.module == "Elixir.ExTokenize")
+            .map(|registration| (registration.function, registration.arity))
+            .collect();
+        bifs.sort_unstable();
+        assert_eq!(
+            bifs,
+            [
+                ("cancelled_jobs", 0),
+                ("term_frequency", 1),
+                ("tokenize", 1),
+                ("version", 0),
+            ]
+        );
+    }
 
     #[test]
     fn the_1_2_rule_splits_on_whitespace_and_nothing_else() {

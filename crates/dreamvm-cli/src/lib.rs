@@ -59,44 +59,15 @@ pub fn register_build_info(info: BuildInfo) {
     dreamvm_resources::set_build_info(info);
 }
 
-/// The BIF table the shipped binary runs: the VM library's merged table
-/// (`dreamvm::build_bif_table`) plus the native crates THIS binary links.
+/// The BIF table the shipped binary runs: the VM library's first-party table.
 ///
-/// The split is a layer fact, not a preference. A native crate that carries
-/// services -- not just `#[bif]` bodies -- depends on `dreamvm-host-runtime` for
-/// `TypedGenServer` and the child-type registration macro, and host-runtime sits
-/// ABOVE the `dreamvm` VM library. So the VM library cannot name a native crate
-/// even in principle; the crate is linked at the ASSEMBLY layer, which is this
-/// one. That is exactly what `dreamvm build` does for a third-party crate: the
-/// bin it generates depends on `dreamvm-cli` plus the native crates, emits
-/// `use <crate> as _;`, and calls [`run`].
-///
-/// `dreamvm-tokenboard` (the acceptance demo's native crate, v0.8 E5) is the
-/// stock binary's one native crate. Its `#[bif]` bodies (`Elixir.ExTokenize:*`)
-/// reach the table below; its `pool_manager` service type registers itself into
-/// the link-time child-type registry that `dreamvm:spawn_native/2,3` reads, so
-/// an Elixir supervision tree in this daemon can start a Rust gen_server.
-///
-/// The explicit `extend` is the dead-strip defence every BIF crate gets --
-/// `BifTable::new()`'s inventory walk normally has them already, and `extend`
-/// skips duplicates -- and it doubles as the hard reference that keeps the
-/// crate's object files (and therefore its inventory submissions, the service
-/// registration among them) in the binary.
+/// Native crates belong to generated assembly binaries. `dreamvm build` emits
+/// one that depends on `dreamvm-cli` plus the manifest's native crates, keeps
+/// those crates linked with `use <crate> as _;`, stamps [`BuildInfo`], and calls
+/// [`run`]. The stock CLI intentionally links none, matching its unstamped
+/// `dreamvm:build_info/0` response.
 pub fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
-    let mut table = dreamvm::build_bif_table();
-
-    // --- Elixir.ExTokenize:* (dreamvm-tokenboard) ---
-    table.extend(dreamvm_tokenboard::BIF_REGISTRY.iter().map(|e| {
-        (
-            e.module,
-            e.function,
-            e.arity,
-            e.cost,
-            e.func as dreamvm_bif_erlang::BifFn,
-        )
-    }));
-
-    table
+    dreamvm::build_bif_table()
 }
 
 // ---------------------------------------------------------------------------
@@ -2426,6 +2397,28 @@ mod unit_tests {
     // remaining `Repr::` sites here are test-only match patterns (N3
     // exception). Import scoped to tests so module-top stays Repr-free.
     use dreamvm_term::ReprView;
+
+    #[test]
+    fn stock_cli_links_no_demo_native_surface() {
+        let table = build_bif_table();
+        assert!(
+            table.lookup("Elixir.ExTokenize", "version", 0).is_none(),
+            "the Tokenboard demo BIFs belong to an explicit native assembly"
+        );
+
+        let native_types: Vec<_> =
+            dreamvm_host_runtime::inventory::iter::<dreamvm_host_runtime::NativeChildType>()
+                .map(|registration| registration.name)
+                .collect();
+        assert!(
+            native_types.is_empty(),
+            "the stock CLI must not carry demo native child types: {native_types:?}"
+        );
+        assert!(
+            dreamvm_resources::build_info().is_none(),
+            "an unstamped stock CLI reports a non-generated build with no natives"
+        );
+    }
 
     // -- argv[0] basename extraction --
 

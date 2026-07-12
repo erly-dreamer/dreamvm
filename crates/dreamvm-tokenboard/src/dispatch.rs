@@ -1,11 +1,11 @@
 //! BIF registry for `dreamvm-tokenboard`.
 //!
-//! Mirrors `dreamvm-bif-zstd::dispatch`: a static [`BIF_REGISTRY`] slice that
-//! the top-level `dreamvm::build_bif_table` explicitly `extend()`s into the
-//! merged dispatch table. The `#[bif]` macro also emits an `inventory::submit!`
-//! per BIF, so `BifTable::new()` finds them once the crate is linked; the
-//! explicit extend defeats linker dead-stripping (nothing else references this
-//! crate) and is insert-or-skip, so the two mechanisms never double-register.
+//! The `#[bif]` macro emits an `inventory::submit!` per BIF, so the assembly's
+//! `BifTable::new()` finds these entries whenever this crate is deliberately
+//! linked. `dreamvm build` keeps each declared native crate linked from its
+//! generated `main`; the stock CLI does not name this demo crate. The static
+//! [`BIF_REGISTRY`] remains the crate-local manifest used by focused tests and
+//! explicit embedders.
 //!
 //! Every entry is an `Elixir.ExTokenize` MFA whose Elixir body is a bare
 //! `:erlang.nif_error/1` stub. A cross-module `call_ext` into one of these

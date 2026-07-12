@@ -1605,7 +1605,6 @@ dependencies = [
  "dreamvm-sched",
  "dreamvm-term",
  "dreamvm-test-fixtures",
- "dreamvm-tokenboard",
  "erly-app-resource",
  "erly-config",
  "erly-cookie",
