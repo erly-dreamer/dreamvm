@@ -319,6 +319,18 @@ these be documented as thought of):
   both boundaries typed. Calling-Rust-FROM-BEAM inline needs nothing
   new beyond this: the Rust service is a registered process, the
   snippet just GenServer.calls it.
+  (15) **the file-free sharpening (owner, 2026-07-12): BEAM compiles
+  IN MEMORY.** With the stdlib boot profile, vm.compile_erl/compile_ex
+  need NO external toolchain and NO files at test time: Erlang =
+  erl_scan/erl_parse -> compile:forms/2 -> code:load_binary (all
+  in-memory); Elixir = Code.compile_string. DREAM's own hosted
+  compiler does the work -- which doubles as differential coverage
+  (every such test exercises DREAM running the OTP compiler app).
+  The external PINNED toolchain remains only for the BUILD-TIME macro
+  rungs (compile-time checking cannot run DREAM) and for tests that
+  must match erlc-emitted bytecode byte-for-byte (fixture
+  provenance). Verify the embedded bundle carries the compiler app
+  (+ elixir compiler) when building the with_stdlib profile.
 
 ## 2. v0.8-PARALLEL -- the perf-parity completion program
 
