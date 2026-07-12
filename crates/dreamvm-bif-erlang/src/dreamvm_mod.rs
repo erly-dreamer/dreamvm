@@ -12,7 +12,7 @@
 //! `dreamvm:*`).
 
 use dreamvm_error::Exception;
-use dreamvm_resources::{resource_info_all, resource_info_one};
+use dreamvm_resources::{NativeCrate, build_info, resource_info_all, resource_info_one};
 use dreamvm_term::Term;
 use erly_symbols::Atom;
 
@@ -21,6 +21,14 @@ use erly_symbols::Atom;
 /// input), so it needs no atom table.
 fn atom(name: &str) -> Term {
     Term::atom(Atom::known(name))
+}
+
+/// A UTF-8 binary term from a Rust string. The `dreamvm:build_info/0` payload
+/// carries hashes, crate names, and version strings as binaries (the modern
+/// Elixir-facing convention) rather than charlists or atoms -- 64-char hex
+/// hashes have no business in the atom table.
+fn binary(s: &str) -> Term {
+    Term::binary(s.as_bytes().to_vec())
 }
 
 /// `dreamvm:resource_info/0` -- a map `#{TypeName => LiveCount}` over every
@@ -53,5 +61,98 @@ pub fn bif_dreamvm_resource_info_1(type_name: Term) -> Result<Term, Exception> {
     match resource_info_one(name.atom().as_str()) {
         Some(count) => Ok(Term::int(count as i64)),
         None => Ok(atom("undefined")),
+    }
+}
+
+/// `dreamvm:build_info/0` -- the truthful answer to "what native crates does
+/// this binary carry."
+///
+/// A binary built with `dreamvm build` (E1 assembly,
+/// `docs/rust-interop/07-assembly.md`) stamps the manifest + lockfile hashes
+/// and the compiled-in crate set into the process-wide build-info registry
+/// before the CLI runs; this BIF projects that registry as a map:
+///
+/// ```erlang
+/// #{generated => true,
+///   manifest_sha256 => <<"...">>,
+///   lockfile_sha256 => <<"...">>,
+///   natives => [#{name => <<"ex_tokenize_native">>, source => <<"1.3.0">>}]}
+/// ```
+///
+/// The plain downloadable `dreamvm` binary never ran the generator, so it
+/// reports `generated => false`, `undefined` hashes, and an empty native list
+/// -- there is genuinely nothing compiled in beyond the first-party surface.
+/// This is an additive DREAM-native surface (no OTP analogue to differentially
+/// match); pure-BEAM code never calls it.
+#[dreamvm_bif_macro::bif(module = "dreamvm", name = "build_info", arity = 0, cost = 1)]
+pub fn bif_dreamvm_build_info_0() -> Result<Term, Exception> {
+    let pairs = match build_info() {
+        None => vec![
+            (atom("generated"), atom("false")),
+            (atom("manifest_sha256"), atom("undefined")),
+            (atom("lockfile_sha256"), atom("undefined")),
+            (atom("natives"), Term::nil()),
+        ],
+        Some(info) => vec![
+            (atom("generated"), atom("true")),
+            (atom("manifest_sha256"), binary(&info.manifest_sha256)),
+            (atom("lockfile_sha256"), binary(&info.lockfile_sha256)),
+            (atom("natives"), native_list(&info.natives)),
+        ],
+    };
+    Ok(Term::map_from_pairs(pairs))
+}
+
+/// Build the `natives` list: a proper list of `#{name => B, source => B}` maps
+/// in manifest order. Folded from the tail so the emitted list preserves the
+/// declared order.
+fn native_list(natives: &[NativeCrate]) -> Term {
+    let mut list = Term::nil();
+    for nc in natives.iter().rev() {
+        let entry = Term::map_from_pairs(vec![
+            (atom("name"), binary(&nc.name)),
+            (atom("source"), binary(&nc.source)),
+        ]);
+        list = Term::cons(entry, list);
+    }
+    list
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_term::ReprView;
+
+    /// Look up `key` in a map term, returning its value.
+    fn map_get(map: &Term, key: &str) -> Term {
+        let wanted = atom(key);
+        match map.view() {
+            ReprView::Map(sm) => sm
+                .as_slice()
+                .iter()
+                .find(|(k, _)| *k == wanted)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_else(|| panic!("key {key:?} not in map")),
+            other => panic!("expected a map, got {other:?}"),
+        }
+    }
+
+    // nextest isolates each test in its own process, so the build-info registry
+    // is unstamped here: the BIF must report a plain, non-generated binary.
+    #[test]
+    fn build_info_reports_non_generated_binary_when_unstamped() {
+        let info = bif_dreamvm_build_info_0_inner().expect("build_info/0 never raises");
+        assert!(
+            map_get(&info, "generated") == atom("false"),
+            "an unstamped binary is not a `dreamvm build` output"
+        );
+        assert!(
+            map_get(&info, "manifest_sha256") == atom("undefined"),
+            "no manifest hash without a manifest"
+        );
+        assert!(
+            map_get(&info, "natives") == Term::nil(),
+            "nothing third-party is compiled in"
+        );
     }
 }
