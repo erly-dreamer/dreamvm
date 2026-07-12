@@ -23,6 +23,7 @@
 # `just acceptance-test <binary> [filter]` -- run one acceptance test binary
 #                     against freshly built runtime and Phoenix artifacts.
 # `just check-sdk-consumer` -- compile the standalone Rust consumer fixtures.
+# `just supervised-counter` -- assemble and test the Elixir supervision example.
 
 # Default recipe -- list recipes when `just` is invoked with no args.
 default:
@@ -82,6 +83,11 @@ lint:
 # manifests deliberately cannot see the root workspace's direct dependencies.
 check-sdk-consumer:
     cargo xtask check-sdk-consumer
+
+# Assemble the external-shaped Mix application and run its lifecycle test.
+# This is a slow example/release gate and intentionally stays out of `just gate`.
+supervised-counter:
+    cargo xtask check-supervised-counter
 
 # Run the full test suite.
 test:

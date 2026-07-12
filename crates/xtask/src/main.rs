@@ -181,6 +181,7 @@ fn main() {
     match args.next().as_deref() {
         Some("preflight") => exit_on_err(cmd_preflight()),
         Some("check-sdk-consumer") => exit_on_err(cmd_check_sdk_consumer()),
+        Some("check-supervised-counter") => exit_on_err(cmd_check_supervised_counter()),
         Some("check-layers") => exit_on_err(cmd_check_layers()),
         Some("gen-fixtures") => {
             let force = args.any(|a| a == "--force");
@@ -261,6 +262,7 @@ fn usage() {
     eprintln!("subcommands:");
     eprintln!("  preflight         run the full local CI sweep");
     eprintln!("  check-sdk-consumer compile and run external Rust SDK consumers");
+    eprintln!("  check-supervised-counter assemble and test the Elixir supervision example");
     eprintln!("  check-layers      enforce the layered-architecture rule");
     eprintln!("  gen-fixtures      recompile .beam fixtures via the mise-pinned OTP");
     eprintln!("  gen-bif-oracle     regenerate the BIF oracle from pinned OTP (full)");
@@ -418,6 +420,11 @@ fn cmd_preflight() -> Result<(), String> {
         (
             "external Rust consumers",
             &["xtask", "check-sdk-consumer"],
+            None,
+        ),
+        (
+            "supervised counter example",
+            &["xtask", "check-supervised-counter"],
             None,
         ),
         // The dreamvm-jit-cranelift execution path (execute_jit, shims) and
@@ -710,6 +717,126 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
     }
 
     eprintln!("check-sdk-consumer: ok");
+    Ok(())
+}
+
+fn cmd_check_supervised_counter() -> Result<(), String> {
+    let metadata = MetadataCommand::new()
+        .no_deps()
+        .exec()
+        .map_err(|error| format!("could not read workspace metadata: {error}"))?;
+    let root = std::path::PathBuf::from(metadata.workspace_root.as_str());
+    let example = root.join("examples/supervised-counter");
+
+    let facade_version = metadata
+        .packages
+        .iter()
+        .find(|package| package.name.as_str() == "dreamvm-native")
+        .map(|package| format!("={}", package.version))
+        .ok_or_else(|| "workspace has no dreamvm-native package".to_owned())?;
+    let native_manifest = std::fs::read_to_string(example.join("native/counter/Cargo.toml"))
+        .map_err(|error| format!("cannot read supervised-counter native manifest: {error}"))?;
+    let native_manifest: toml::Value = toml::from_str(&native_manifest)
+        .map_err(|error| format!("cannot parse supervised-counter native manifest: {error}"))?;
+    let dependencies = native_manifest
+        .get("dependencies")
+        .and_then(toml::Value::as_table)
+        .ok_or_else(|| "supervised-counter native crate has no dependencies".to_owned())?;
+    if dependencies.len() != 1
+        || dependencies
+            .get("dreamvm-native")
+            .and_then(toml::Value::as_str)
+            != Some(facade_version.as_str())
+    {
+        return Err(format!(
+            "supervised-counter native crate must depend only on dreamvm-native {facade_version}; found {dependencies:?}"
+        ));
+    }
+
+    let rust_format = Command::new("cargo")
+        .current_dir(&example)
+        .args([
+            "fmt",
+            "--manifest-path",
+            "native/counter/Cargo.toml",
+            "--",
+            "--check",
+        ])
+        .status()
+        .map_err(|error| format!("failed to check supervised-counter Rust formatting: {error}"))?;
+    if !rust_format.success() {
+        return Err("supervised-counter Rust formatting check failed".to_owned());
+    }
+
+    let elixir_format = Command::new("mise")
+        .current_dir(&example)
+        .args(["exec", "--", "mix", "format", "--check-formatted"])
+        .status()
+        .map_err(|error| {
+            format!("failed to check supervised-counter Elixir formatting: {error}")
+        })?;
+    if !elixir_format.success() {
+        return Err("supervised-counter Elixir formatting check failed".to_owned());
+    }
+
+    let cli_build = Command::new("cargo")
+        .current_dir(&root)
+        .args(["build", "-p", "dreamvm-cli"])
+        .status()
+        .map_err(|error| format!("failed to build the distribution CLI: {error}"))?;
+    if !cli_build.success() {
+        return Err(format!(
+            "distribution CLI build failed (exit {})",
+            cli_build.code().unwrap_or(-1)
+        ));
+    }
+
+    let dreamvm =
+        std::path::PathBuf::from(metadata.target_directory.as_str()).join("debug/dreamvm");
+    let assembly = Command::new(&dreamvm)
+        .current_dir(&example)
+        .args([
+            "build",
+            "--manifest",
+            "dream.build.toml",
+            "--eject",
+            "build/assembled",
+            "--output",
+            "build/bin/dreamvm",
+        ])
+        .status()
+        .map_err(|error| format!("failed to assemble supervised-counter: {error}"))?;
+    if !assembly.success() {
+        return Err(format!(
+            "supervised-counter assembly failed (exit {})",
+            assembly.code().unwrap_or(-1)
+        ));
+    }
+
+    let generated_manifest = std::fs::read_to_string(example.join("build/assembled/Cargo.toml"))
+        .map_err(|error| format!("cannot read generated supervised-counter manifest: {error}"))?;
+    if !generated_manifest
+        .contains("supervised-counter-native = { path = \"../../native/counter\" }")
+    {
+        return Err(
+            "supervised-counter's generated native dependency is not application-relative"
+                .to_owned(),
+        );
+    }
+
+    let tests = Command::new("mise")
+        .current_dir(&example)
+        .args(["exec", "--", "mix", "test", "--no-start"])
+        .status()
+        .map_err(|error| format!("failed to run supervised-counter Mix test: {error}"))?;
+    if !tests.success() {
+        return Err(format!(
+            "supervised-counter Mix test failed (exit {})",
+            tests.code().unwrap_or(-1)
+        ));
+    }
+
+    eprintln!("check-supervised-counter: ok");
     Ok(())
 }
 

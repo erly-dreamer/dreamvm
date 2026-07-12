@@ -42,6 +42,11 @@ Rust services can also be linked into a DREAM command-line binary and started
 from an Erlang or Elixir supervision tree. BEAM callers use ordinary
 `gen_server:call` messages; there is no second bridge protocol.
 
+The [supervised counter example](examples/supervised-counter/) is a normal Mix
+application that starts a typed Rust service as an OTP child. Its ExUnit test
+crashes that service, observes the supervisor replace it with a new pid and
+fresh state, then calls it again.
+
 The installed distribution CLI can assemble that binary with `dreamvm build`.
 Its ejected Cargo project carries relative, bundled sources while DREAM's crates
 remain unpublished, so the project can be copied away from the original source

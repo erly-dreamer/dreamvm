@@ -711,9 +711,13 @@ surface is still future work.
   not published yet, distribution builds embed the DREAM + erly compilation
   sources and extract them under the generated crate's `.dreamvm/source`.
   The relative `dreamvm-cli` dependency makes `--eject` output portable across
-  directories and machines. Generated application binaries exclude that source
-  bundle and are runtime-only. Exit 2 for a manifest/usage error, 5 for a build
-  or missing-packaging-prerequisite failure. Lives in `build_cmd`. After a
+  directories and machines. The generated crate isolates itself from ancestor
+  Cargo workspaces and patches the exact public `dreamvm-native` package to the
+  bundled facade until publication. The bundled workspace lock seeds the first
+  assembly; a committed `dream.build.lock` seeds later assemblies. Generated
+  application binaries exclude that source bundle and are runtime-only. Exit 2
+  for a manifest/usage error, 5 for a build or
+  missing-packaging-prerequisite failure. Lives in `build_cmd`. After a
   successful build it runs the E6
   lint warn hook (below) over the named native crates' sources, located via
   `cargo metadata` -- warn-only, best-effort, never fails a build that

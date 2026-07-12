@@ -40,7 +40,9 @@ per entry (link-time inventory registration does the rest) around
 and preserving registry/git entries while rebasing local paths relative to the
 generated crate; (2) extracts the unpublished DREAM and erly Cargo
 sources carried by the installed CLI into `.dreamvm/source` and uses a relative
-path dependency; (3) runs `cargo build --release`, emitting the
+path dependency; external native crates can name the exact `dreamvm-native`
+package normally, with the generator patching that facade to the bundled source
+until publication; (3) runs `cargo build --release`, emitting the
 binary as `dreamvm` beside the manifest and committing the resolved lockfile as
 `dream.build.lock`; (4) stamps
 `dreamvm:build_info/0` with manifest + lockfile hashes so a running node
@@ -53,7 +55,9 @@ the `dream` CLI (one artifact, cargo-style),
 feature-gated if binary size ever argues.
 
 Use `--output PATH` to choose another artifact path. `--eject DIR` also keeps
-the generated Cargo project for teams that want to maintain or inspect it.
+the generated Cargo project for teams that want to maintain or inspect it. The
+project declares its own Cargo workspace, so ejecting beneath another workspace
+does not accidentally inherit that workspace's package settings.
 
 **The sugar (later): `mix dream.build`** derives the manifest from hex
 package metadata and drives the same generator -- the Elixir-native

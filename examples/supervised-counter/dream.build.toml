@@ -1,0 +1,4 @@
+[native]
+crates = [
+  { name = "supervised-counter-native", path = "native/counter" },
+]

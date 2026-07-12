@@ -23,6 +23,8 @@ The durable design commitments are small:
 
 - The [native counter example](../../examples/native-counter/) is the smallest
   complete typed service and is executed by `just gate`.
+- The [supervised counter example](../../examples/supervised-counter/) assembles
+  a Mix application whose Elixir supervisor restarts a crashed Rust service.
 - [`dreamvm-native`](../../crates/dreamvm-native/src/lib.rs) is the
   one-dependency Rust SDK. Its crate and module rustdoc own the public API
   contract.
