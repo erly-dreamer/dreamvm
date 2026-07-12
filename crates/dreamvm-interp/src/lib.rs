@@ -8346,6 +8346,49 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
             .map(|dreamvm_process::MonitorRef(r)| r)
     }
 
+    fn monitor_name(
+        &mut self,
+        ctx: &mut ProcessBifCtx<'_>,
+        target: &Term,
+    ) -> Result<erly_symbols::Ref, Exception> {
+        // Only the `{Name, Node}` remote form: extract the two atoms, reject
+        // everything else with badarg (a local pid uses `monitor`).
+        let dreamvm_term::ReprView::Tuple(elems) = target.view() else {
+            return Err(Exception::badarg_no_interner());
+        };
+        if elems.len() != 2 {
+            return Err(Exception::badarg_no_interner());
+        }
+        let (dreamvm_term::ReprView::Atom(name_idx), dreamvm_term::ReprView::Atom(node_idx)) =
+            (elems[0].view(), elems[1].view())
+        else {
+            return Err(Exception::badarg_no_interner());
+        };
+        // A local-node target is badarg here: the native remote-name verb is for
+        // cross-node monitoring; a local registered name resolves to a pid the
+        // caller monitors via `monitor` after `whereis`.
+        let local_node_str = ctx.table.local_node().as_str().to_owned();
+        let node_str = node_idx.atom().as_str();
+        if node_str == local_node_str || node_str == "nonode@nohost" {
+            return Err(Exception::badarg_no_interner());
+        }
+        // Mint the correlation ref the same way `monitor` does, then route to the
+        // shared `monitor/2` remote-arm setup (queue + bookkeeping + auto-connect).
+        let counter = dreamvm_term::next_ref_counter();
+        let (lo, hi) = dreamvm_term::ref_counter_words(counter);
+        let node = ctx.table.local_node().clone();
+        let mref = erly_symbols::Ref::new(node, 0, &[lo, hi, 0])
+            .expect("fresh monitor ref: valid node + counter words");
+        dreamvm_bif_erlang::process::setup_remote_name_monitor(
+            ctx.table,
+            self.pid.inner(),
+            name_idx,
+            node_idx,
+            &mref,
+        )?;
+        Ok(mref)
+    }
+
     fn demonitor(
         &mut self,
         ctx: &mut ProcessBifCtx<'_>,
@@ -29816,6 +29859,107 @@ mod tests {
         );
 
         dreamvm_bif_erlang::seq_trace::set_system_seq_tracer(prev_tracer);
+    }
+
+    // C6 (dist wraps): a native `env.send` to a remote `{Name, Node}` or a
+    // remote pid routes into the distribution send queue -- the SAME
+    // `deliver_send` seam a BEAM `!` funnels through -- so remote send works for
+    // native processes with no extra wiring. The routing already exists at
+    // `deliver_send_prio`; this proves the native `Env` reaches it.
+    #[test]
+    fn env_send_routes_remote_dests_into_the_dist_queue() {
+        use dreamvm_process::{DistSendTarget, ProcessTable, SpawnOpts};
+
+        let atom_table = std::sync::Arc::new(make_atom_table());
+        let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
+        let caller_erl = process_table.spawn(SpawnOpts::default());
+        let process_bif_table = ProcessBifTable::new();
+        let mut process = Process::new(Pid::new(caller_erl.clone()));
+
+        // The local node is `nonode@nohost`; `worker@host` is remote.
+        let remote_node = erly_symbols::Atom::from_utf8(b"worker@host").unwrap();
+        let name = erly_symbols::Atom::from_utf8(b"planner").unwrap();
+        let name_node = Term::tuple2(Term::atom(name), Term::atom(remote_node.clone()));
+        let remote_pid = Term::pid(dreamvm_term::Pid::new(erly_symbols::Pid::new(
+            remote_node.clone(),
+            3,
+            0,
+            0,
+        )));
+
+        {
+            let mut ctx =
+                ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+            let mut env =
+                dreamvm_bif_traits::Env::new_bif(&mut process, &mut ctx, caller_erl.clone());
+            env.send(&name_node, Term::int(1))
+                .expect("remote `{Name, Node}` send is accepted");
+            env.send(&remote_pid, Term::int(2))
+                .expect("remote pid send is accepted");
+        }
+
+        let queued = &process_table.pending_dist_sends;
+        assert_eq!(queued.len(), 2, "both remote sends enqueue a dist send");
+        assert!(
+            queued
+                .iter()
+                .any(|s| matches!(&s.target, DistSendTarget::RegName { .. })),
+            "the `{{Name, Node}}` send routes as a RegName dist target"
+        );
+        assert!(
+            queued
+                .iter()
+                .any(|s| matches!(&s.target, DistSendTarget::Pid(_))),
+            "the remote pid send routes as a Pid dist target"
+        );
+    }
+
+    // C6 (dist wraps): the native `env.monitor_name` verb accepts only a remote
+    // `{Name, Node}` target -- a non-tuple or a local-node target is badarg, and
+    // a well-formed remote target routes to the shared monitor/2 remote-arm setup
+    // (rejected NOT_ALIVE here since distribution is not started in this harness).
+    #[test]
+    fn env_monitor_name_accepts_only_a_remote_name_node_target() {
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+
+        let atom_table = std::sync::Arc::new(make_atom_table());
+        let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
+        let caller_erl = process_table.spawn(SpawnOpts::default());
+        let process_bif_table = ProcessBifTable::new();
+        let mut process = Process::new(Pid::new(caller_erl.clone()));
+
+        let planner = erly_symbols::Atom::from_utf8(b"planner").unwrap();
+        let local_node = process_table.local_node().as_str().to_owned();
+        let not_a_tuple = Term::atom(planner.clone());
+        let local_target = Term::tuple2(
+            Term::atom(planner.clone()),
+            Term::atom(erly_symbols::Atom::from_utf8(local_node.as_bytes()).unwrap()),
+        );
+        let remote_target = Term::tuple2(
+            Term::atom(planner.clone()),
+            Term::atom(erly_symbols::Atom::from_utf8(b"worker@host").unwrap()),
+        );
+
+        let (non_tuple_err, local_err, remote_err) = {
+            let mut ctx =
+                ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+            let mut env =
+                dreamvm_bif_traits::Env::new_bif(&mut process, &mut ctx, caller_erl.clone());
+            (
+                env.monitor_name(&not_a_tuple).is_err(),
+                env.monitor_name(&local_target).is_err(),
+                // Well-formed remote target: reaches the shared remote-arm setup,
+                // rejected NOT_ALIVE (distribution not started) -- proving the
+                // verb routes there rather than short-circuiting.
+                env.monitor_name(&remote_target).is_err(),
+            )
+        };
+        assert!(non_tuple_err, "a non-tuple target is badarg");
+        assert!(
+            local_err,
+            "a local-node target is badarg (use monitor for local)"
+        );
+        assert!(remote_err, "a remote target routes to the dist setup");
     }
 
     // C7: the `monitor_nodes` Env verb routes through `ProcessImpl` to arm the

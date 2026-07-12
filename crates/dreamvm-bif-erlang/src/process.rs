@@ -3409,6 +3409,82 @@ fn bif_monitor_2(
     monitor_setup(caller, monitor_type, target, None, table)
 }
 
+/// Set up the cross-node `{Name, Node}` remote-monitor (the remote arm of
+/// `monitor/2,3`): queue the outbound name-target `DOP_MONITOR_P`, record the
+/// watcher-side bookkeeping (`monitors_out` placeholder + the `name_monitors_out`
+/// `{Name, Node}` DOWN-object override), and auto-connect the peer.
+///
+/// Shared by the `monitor/2,3` BIF and the native `Env::monitor_name` verb
+/// (v0.8 C6), so a native process monitors a remote registered name through the
+/// identical path a BEAM process does. The DOWN fold is ALREADY tier-shared: on
+/// the target's exit (or `noconnection`) the router stages a `Signal::Down` into
+/// the watcher's inbox, which a native process drains as a `{'DOWN', Ref,
+/// process, {Name, Node}, Reason}` message -- no extra native wiring.
+///
+/// `mref` is the caller-minted correlation ref. Returns `error:badarg` when the
+/// node is not distributed (OTP's `erts_dsig_prepare` `NOT_ALIVE` arm), first
+/// clearing any monitor tag stored under `mref` so a rejected setup leaks
+/// nothing.
+///
+/// OTP source: `erts/emulator/beam/bif.c` `monitor_2` -- the `is_external` /
+/// `erts_monitor_dist` path with the watched term set to the registered name.
+pub fn setup_remote_name_monitor(
+    table: &mut ProcessTable,
+    watcher: &ErlPid,
+    name_idx: &dreamvm_term::AtomIndex,
+    node_idx: &dreamvm_term::AtomIndex,
+    mref: &erly_symbols::Ref,
+) -> Result<(), Exception> {
+    // Distribution must be started. OTP's `erts_monitor` -> `erts_dsig_prepare`
+    // returns `ERTS_DSIG_PREP_NOT_ALIVE` when the node is not distributed, which
+    // the BIF maps to `BIF_ERROR(..., BADARG)`. So a remote-name monitor on a
+    // non-distributed node raises `error:badarg` -- it does NOT return a ref + a
+    // synchronous `noconnection` DOWN. Without this guard a non-distributed node
+    // queued a `PendingDistMonitor` the (absent) daemon never flushes, leaking a
+    // monitor that never fires.
+    if !crate::lifecycle::is_alive_override() {
+        table.monitor_tags.remove(mref);
+        return Err(Exception::badarg_no_interner());
+    }
+    // Cross-node name monitor: queue an outbound name-target `DOP_MONITOR_P` and
+    // record the watcher-side bookkeeping. The target pid is unknown locally (it
+    // lives on the remote node), so `target` carries a placeholder built from the
+    // remote node atom (the ref is the real key on both sides); `name_monitors_
+    // out[ref] = (Name, Node)` drives the `{Name, Node}` DOWN object.
+    let node_atom = node_idx.atom().clone();
+    let name_atom = name_idx.atom().clone();
+    let target_node = node_atom.as_str().to_string();
+    let placeholder_target = ErlPid::new(node_atom.clone(), 0, 0, 0);
+    table
+        .pending_dist_monitors
+        .push(dreamvm_process::PendingDistMonitor {
+            target_node,
+            watcher: watcher.clone(),
+            target: placeholder_target.clone(),
+            ref_: mref.clone(),
+            watched_name: Some(name_atom),
+        });
+    if let Some(caller_proc) = table.get_mut(watcher) {
+        let r = caller_proc.rare_mut();
+        // `monitors_out[ref]` lets `demonitor/1,2` find the monitor; the
+        // placeholder pid is the dist-demonitor target_node key.
+        r.monitors_out.insert(mref.clone(), placeholder_target);
+        // The name-override side-channel: the DOWN object is `{Name, Node}`, not
+        // the placeholder pid.
+        r.name_monitors_out
+            .insert(mref.clone(), (name_idx.clone(), node_idx.clone()));
+    }
+    // Auto-connect: monitoring `{Name, Node}` on a not-yet-connected node
+    // TRIGGERS the connection in OTP (`erts_monitor` -> `erts_dsig_prepare`
+    // initiates setup). DREAM's dist transport lives at layer 9, so enqueue the
+    // dial for the daemon serve loop (it dials BEFORE flushing this
+    // `PendingDistMonitor`, so the monitor rides a live link).
+    if !crate::lifecycle::is_node_connected_bif(node_atom.as_str()) {
+        crate::lifecycle::enqueue_auto_connect(node_atom.as_str());
+    }
+    Ok(())
+}
+
 /// Shared `monitor/2,3` setup. `tag` is the OTP 24+ `{tag, T}` custom DOWN tag
 /// (already off-heap-detached by the caller); `None` -> the default `'DOWN'`.
 ///
@@ -3534,63 +3610,11 @@ fn monitor_setup(
             let is_local = node_idx.atom().as_str() == local_node_str
                 || node_idx.atom().as_str() == "nonode@nohost";
             if !is_local {
-                // Distribution must be started. OTP's `erts_monitor` ->
-                // `erts_dsig_prepare` returns `ERTS_DSIG_PREP_NOT_ALIVE` when the
-                // node is not distributed, which the BIF maps to `BIF_ERROR(...,
-                // BADARG)`. So `monitor(process, {Name, RemoteNode})` on a
-                // non-distributed node raises `error:badarg` -- it does NOT return
-                // a ref + a synchronous `noconnection` DOWN (that is the
-                // *distributed*-but-unreachable behaviour). Without this guard a
-                // non-distributed escript queued a `PendingDistMonitor` the
-                // (absent) daemon never flushes, leaking a monitor that never
-                // fires. OTP source: `erts/emulator/beam/bif.c` `monitor_2` ->
-                // `erts_dsig_prepare` NOT_ALIVE arm.
-                if !crate::lifecycle::is_alive_override() {
-                    table.monitor_tags.remove(&mref);
-                    return Err(Exception::badarg_no_interner());
-                }
-                // Cross-node name monitor: queue an outbound name-target
-                // `DOP_MONITOR_P` and record the watcher-side bookkeeping. The
-                // target pid is unknown locally (it lives on the remote node),
-                // so `target` carries a placeholder built from the remote node
-                // atom (the ref is the real key on both sides); `name_monitors_
-                // out[ref] = (Name, Node)` drives the `{Name, Node}` DOWN object.
-                let node_atom = node_idx.atom().clone();
-                let name_atom = name_idx.atom().clone();
-                let target_node = node_atom.as_str().to_string();
-                let placeholder_target = ErlPid::new(node_atom.clone(), 0, 0, 0);
-                table
-                    .pending_dist_monitors
-                    .push(dreamvm_process::PendingDistMonitor {
-                        target_node,
-                        watcher: caller_erl.clone(),
-                        target: placeholder_target.clone(),
-                        ref_: mref.clone(),
-                        watched_name: Some(name_atom),
-                    });
-                if let Some(caller_proc) = table.get_mut(&caller_erl) {
-                    let r = caller_proc.rare_mut();
-                    // `monitors_out[ref]` lets `demonitor/1,2` find the monitor;
-                    // the placeholder pid is the dist-demonitor target_node key.
-                    r.monitors_out.insert(mref.clone(), placeholder_target);
-                    // The name-override side-channel: the DOWN object is
-                    // `{Name, Node}`, not the placeholder pid.
-                    r.name_monitors_out
-                        .insert(mref.clone(), (name_idx.clone(), node_idx.clone()));
-                }
-                // Auto-connect: monitoring `{Name, Node}` on a not-yet-connected
-                // node TRIGGERS the connection in OTP (`erts_monitor` ->
-                // `erts_dsig_prepare` initiates setup). DREAM's dist transport
-                // lives at layer 9, so enqueue the dial for the daemon serve loop
-                // (it dials BEFORE flushing this PendingDistMonitor, so the
-                // monitor rides a live link). This is the `gen:call({Name, Node},
-                // ...)` connect leg `net_adm:ping/1` depends on. Marking the node
-                // pending also lets the gen:call's subsequent `[noconnect]` send
-                // BUFFER onto the pending connection rather than drop (OTP's
-                // `[noconnect]`-on-a-pending-connection semantics).
-                if !crate::lifecycle::is_node_connected_bif(node_atom.as_str()) {
-                    crate::lifecycle::enqueue_auto_connect(node_atom.as_str());
-                }
+                // The cross-node `{Name, Node}` setup is shared with the native
+                // `Env::monitor_name` verb (v0.8 C6) via `setup_remote_name_monitor`
+                // so a native process monitors a remote registered name through the
+                // exact same queueing + bookkeeping + auto-connect this BIF uses.
+                setup_remote_name_monitor(table, &caller_erl, name_idx, node_idx, &mref)?;
                 return Ok(term_ref);
             }
             // Local: resolve the name the same way as the bare-atom path.
@@ -10659,6 +10683,80 @@ mod tests {
         fn drop(&mut self) {
             crate::vm_registries::clear_current_vm();
         }
+    }
+
+    // C6: the shared remote-name-monitor setup (called by both `monitor/2`'s
+    // remote arm and the native `Env::monitor_name` verb) queues the outbound
+    // name-target monitor and records the watcher-side `{Name, Node}` DOWN
+    // bookkeeping.
+    #[test]
+    fn setup_remote_name_monitor_queues_and_records_the_watcher_bookkeeping() {
+        let _guard = ConnectedPeerGuard::new("worker@host");
+        let mut pt = make_table();
+        let watcher = pt.spawn(dreamvm_process::SpawnOpts::default());
+
+        let name_term = Term::atom("planner".parse().unwrap());
+        let node_term = Term::atom("worker@host".parse().unwrap());
+        let (ReprView::Atom(name_idx), ReprView::Atom(node_idx)) =
+            (name_term.view(), node_term.view())
+        else {
+            unreachable!("both are atoms");
+        };
+        let mref = fresh_ref();
+
+        setup_remote_name_monitor(&mut pt, &watcher, name_idx, node_idx, &mref)
+            .expect("distribution is alive (ConnectedPeerGuard), so setup succeeds");
+
+        assert_eq!(
+            pt.pending_dist_monitors.len(),
+            1,
+            "one outbound monitor queued"
+        );
+        let pm = &pt.pending_dist_monitors[0];
+        assert_eq!(pm.target_node, "worker@host");
+        assert_eq!(pm.ref_, mref);
+        assert_eq!(
+            pm.watched_name.as_ref().map(|a| a.as_str()),
+            Some("planner"),
+            "the watched name drives the {{Name, Node}} DOWN object"
+        );
+
+        let watcher_proc = pt.get(&watcher).expect("watcher exists");
+        let rare = watcher_proc
+            .rare_opt()
+            .expect("bookkeeping created rare state");
+        assert!(
+            rare.monitors_out.contains_key(&mref),
+            "monitors_out records the ref for demonitor/1,2"
+        );
+        assert!(
+            rare.name_monitors_out.contains_key(&mref),
+            "name_monitors_out records the {{Name, Node}} override"
+        );
+    }
+
+    // C6: a remote-name monitor on a non-distributed node is `error:badarg`
+    // (OTP's NOT_ALIVE arm) and queues NOTHING -- no leaked monitor.
+    #[test]
+    fn setup_remote_name_monitor_on_a_non_distributed_node_is_badarg() {
+        let mut pt = make_table();
+        let watcher = pt.spawn(dreamvm_process::SpawnOpts::default());
+        let name_term = Term::atom("planner".parse().unwrap());
+        let node_term = Term::atom("worker@host".parse().unwrap());
+        let (ReprView::Atom(name_idx), ReprView::Atom(node_idx)) =
+            (name_term.view(), node_term.view())
+        else {
+            unreachable!("both are atoms");
+        };
+        let mref = fresh_ref();
+        assert!(
+            setup_remote_name_monitor(&mut pt, &watcher, name_idx, node_idx, &mref).is_err(),
+            "not-alive -> badarg"
+        );
+        assert!(
+            pt.pending_dist_monitors.is_empty(),
+            "a rejected setup leaks no queued monitor"
+        );
     }
 
     #[test]

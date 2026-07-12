@@ -226,6 +226,19 @@ pub trait BifProcess {
         None
     }
 
+    /// Monitor a remote registered name `{Name, Node}` (BEAM `monitor(process,
+    /// {Name, Node})` across nodes), minting and returning the correlation
+    /// `Ref` (the substrate op backing [`Env::monitor_name`], v0.8 C6). Default:
+    /// `error:badarg` (no scheduler context). `ProcessImpl<P>` mints the ref and
+    /// routes to the shared `monitor/2` remote-arm setup, so the `{'DOWN', Ref,
+    /// process, {Name, Node}, Reason}` folds into this process's mailbox on the
+    /// remote target's exit exactly as a BEAM monitor's does. `target` is the
+    /// `{Name, Node}` tuple; a non-tuple, or a `{Name, Node}` whose node is the
+    /// local node, is `error:badarg` (use [`Self::monitor`] for a local pid).
+    fn monitor_name(&mut self, _ctx: &mut Self::Ctx<'_>, _target: &Term) -> Result<Ref, Exception> {
+        Err(Exception::badarg_no_interner())
+    }
+
     /// Drop the monitor identified by `mref` on `target`. When `flush` is set,
     /// any already-queued `DOWN` for it is removed from the mailbox. Returns
     /// whether a live monitor was removed. Default `false`.

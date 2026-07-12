@@ -242,6 +242,19 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
         self.proc.monitor(&mut *self.ctx, target)
     }
 
+    /// Monitor a remote registered name `{Name, Node}` (BEAM `monitor(process,
+    /// {Name, Node})` across nodes), returning the correlation `Ref` (v0.8 C6).
+    /// The `{'DOWN', Ref, process, {Name, Node}, Reason}` folds into this
+    /// process's mailbox on the remote target's exit (or `noconnection`),
+    /// exactly as a BEAM monitor's does -- so a native process watches a remote
+    /// OTP process by name with no extra wiring. A non-tuple target, or a
+    /// `{Name, Node}` whose node is the local node, is `error:badarg` (use
+    /// [`Self::monitor`] for a local pid). Requires distribution to be started.
+    #[inline]
+    pub fn monitor_name(&mut self, target: &Term) -> Result<Ref, Exception> {
+        self.proc.monitor_name(&mut *self.ctx, target)
+    }
+
     /// Drop the monitor `mref` on `target`; `flush` also removes an
     /// already-queued `DOWN`. Returns whether a live monitor was removed.
     #[inline]
