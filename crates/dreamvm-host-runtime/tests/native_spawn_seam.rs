@@ -262,7 +262,7 @@ impl NativeFiber for Pinger {
     ) -> Result<(), dreamvm_process::ExitReason> {
         loop {
             if let Delivery::Call { msg: _, from } = fib.recv::<PingCall>() {
-                let _ = from.reply_via(&node, &PingReply::Pong);
+                let _ = from.reply_via(&node, PingReply::Pong);
             }
         }
     }

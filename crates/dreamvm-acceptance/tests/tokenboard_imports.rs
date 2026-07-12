@@ -32,7 +32,7 @@
 //! `receive`. An inline callee runs on the caller's own stack, so it has nowhere
 //! to park: the VM must raise the catchable, NAMED
 //! `error:{inline_apply_suspended, {M, F, A}}`, which the import host types as
-//! `ImportInfraError::InlineSuspended` and the native body reports as
+//! `ImportError::InlineSuspended` and the native body reports as
 //! `{:error, :inline_apply_suspended}`.
 //!
 //! The failure modes this rules out are the ones that matter: a scheduler thread

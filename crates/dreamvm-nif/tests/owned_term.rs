@@ -1,8 +1,9 @@
 //! Public ownership and ordering contracts for arbitrary BEAM terms.
 
 use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap};
 
-use dreamvm_nif::{Decode, Encode, OwnedTerm};
+use dreamvm_nif::{Decode, Encode, OwnedTerm, TermBuilder};
 
 #[derive(Debug, PartialEq, Eq, Encode, Decode)]
 #[term(tuple)]
@@ -12,6 +13,34 @@ struct Point {
 }
 
 fn assert_send<T: Send>() {}
+
+struct OwnedOnly(String);
+
+impl Encode for OwnedOnly {
+    fn encode(&self, _builder: &mut TermBuilder) {
+        panic!("borrowed encoding lost the owned handoff");
+    }
+
+    fn encode_owned(self, builder: &mut TermBuilder) {
+        self.0.encode_owned(builder);
+    }
+}
+
+#[derive(Encode)]
+enum NestedEvent {
+    Item(OwnedOnly),
+}
+
+#[derive(Encode)]
+struct NestedOwnedValues {
+    direct: OwnedOnly,
+    optional: Option<OwnedOnly>,
+    list: Vec<OwnedOnly>,
+    tuple: (OwnedOnly, OwnedOnly),
+    hash_map: HashMap<String, OwnedOnly>,
+    tree_map: BTreeMap<String, OwnedOnly>,
+    event: NestedEvent,
+}
 
 #[test]
 fn owned_term_round_trips_through_the_public_codec() {
@@ -31,4 +60,25 @@ fn owned_term_exposes_exact_and_arithmetic_order_separately() {
 
     assert_eq!(integer.cmp(&float), Ordering::Less);
     assert_eq!(integer.cmp_arith(&float), Ordering::Equal);
+}
+
+#[test]
+fn owned_encoding_composes_through_derives_and_containers() {
+    let mut hash_map = HashMap::new();
+    hash_map.insert("hash".to_owned(), OwnedOnly("value".to_owned()));
+    let mut tree_map = BTreeMap::new();
+    tree_map.insert("tree".to_owned(), OwnedOnly("value".to_owned()));
+
+    let _term = OwnedTerm::encode_owned(NestedOwnedValues {
+        direct: OwnedOnly("direct".to_owned()),
+        optional: Some(OwnedOnly("optional".to_owned())),
+        list: vec![OwnedOnly("list".to_owned())],
+        tuple: (
+            OwnedOnly("tuple-a".to_owned()),
+            OwnedOnly("tuple-b".to_owned()),
+        ),
+        hash_map,
+        tree_map,
+        event: NestedEvent::Item(OwnedOnly("event".to_owned())),
+    });
 }

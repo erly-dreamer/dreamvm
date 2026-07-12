@@ -337,7 +337,7 @@ async fn send_reaches_a_gen_server_as_handle_info() {
     // Three bare sends -> three handle_info bumps. FIFO on the bounded lane and in
     // the mailbox, so they precede the count call below.
     for _ in 0..3 {
-        node.send(atom("ic"), &Ping {}).await.expect("send ping");
+        node.send(atom("ic"), Ping {}).await.expect("send ping");
     }
 
     // A follow-up call observes the tally: the sends were delivered as info.

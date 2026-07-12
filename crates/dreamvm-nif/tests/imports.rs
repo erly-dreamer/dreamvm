@@ -12,25 +12,23 @@
 //! - `validate_registered_imports` over the REAL inventory flags a missing
 //!   export and defers a not-yet-loaded module;
 //! - `revalidate_module` moves a target in and out of the dangling table;
-//! - the composite `ImportError`: an `undef` host surfaces `Eval(Undef)`.
+//! - an `undef` host surfaces `ImportError::Undef`.
 
 use dreamvm_nif::__private::Term;
 use dreamvm_nif::imports::{
     BeamImportRegistration, ImportHost, ImportTargetStatus, dangling_imports, registered_imports,
     revalidate_module, validate_registered_imports,
 };
-use dreamvm_nif::{ImportError, ImportInfraError, TermRef, beam_module, encode_to_term};
+use dreamvm_nif::{ImportError, TermRef, beam_module, encode_to_term};
 
 // The imported surface: a bare `-> i64` (eval, Rung 0) and an inline import.
-// `add`'s signature has no `Result`, so its error type is the uninhabited
-// `NoError` -- only `ImportError::Eval` can occur.
 #[beam_module("arith")]
 mod arith {
     #[import]
-    fn add(a: i64, b: i64) -> i64;
+    pub(super) fn add(a: i64, b: i64) -> i64;
 
     #[import(inline)]
-    fn double(x: i64) -> i64;
+    pub(super) fn double(x: i64) -> i64;
 }
 
 /// Stands in for a real call context: decodes the pre-encoded arg terms, runs
@@ -42,7 +40,7 @@ impl ImportHost for MockHost {
         &self,
         reg: &BeamImportRegistration,
         args: &[Term],
-    ) -> Result<Term, ImportInfraError> {
+    ) -> Result<Term, ImportError> {
         match (reg.module, reg.function) {
             ("arith", "add") => {
                 let a: i64 = TermRef::new(&args[0]).decode().unwrap();
@@ -53,7 +51,7 @@ impl ImportHost for MockHost {
                 let x: i64 = TermRef::new(&args[0]).decode().unwrap();
                 Ok(encode_to_term(&(x * 2)))
             }
-            _ => Err(ImportInfraError::Undef {
+            _ => Err(ImportError::Undef {
                 module: reg.module.to_string(),
                 function: reg.function.to_string(),
                 arity: reg.arity,
@@ -70,8 +68,8 @@ impl ImportHost for UndefHost {
         &self,
         reg: &BeamImportRegistration,
         _args: &[Term],
-    ) -> Result<Term, ImportInfraError> {
-        Err(ImportInfraError::Undef {
+    ) -> Result<Term, ImportError> {
+        Err(ImportError::Undef {
             module: reg.module.to_string(),
             function: reg.function.to_string(),
             arity: reg.arity,
@@ -88,16 +86,16 @@ fn typed_import_round_trips_through_the_host() {
 }
 
 #[test]
-fn a_missing_target_surfaces_as_eval_undef() {
+fn a_missing_target_surfaces_as_undef() {
     let host = UndefHost;
     match arith::add(&host, 1, 1) {
-        Err(ImportError::Eval(ImportInfraError::Undef {
+        Err(ImportError::Undef {
             function, arity, ..
-        })) => {
+        }) => {
             assert_eq!(function, "add");
             assert_eq!(arity, 2);
         }
-        other => panic!("expected Eval(Undef), got {other:?}"),
+        other => panic!("expected Undef, got {other:?}"),
     }
 }
 

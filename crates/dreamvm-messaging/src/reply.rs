@@ -107,7 +107,7 @@ impl ReplyTo {
     pub fn reply<E: EnvOps + ?Sized>(
         self,
         env: &mut E,
-        value: &impl Encode,
+        value: impl Encode,
     ) -> Result<(), ReplyError> {
         let (target, msg) = self.into_reply_message(value);
         env.send(&target, msg).map_err(|_| ReplyError::BadTarget)
@@ -127,7 +127,7 @@ impl ReplyTo {
     /// The inversion mirrors C4's `ImportHost` exactly: this crate names the
     /// capability, the runtime implements it, so `dreamvm-messaging` gains no
     /// dependency on the runtime.
-    pub fn reply_via<H: ReplyHost>(self, host: &H, value: &impl Encode) -> Result<(), H::Error> {
+    pub fn reply_via<H: ReplyHost>(self, host: &H, value: impl Encode) -> Result<(), H::Error> {
         let (target, msg) = self.into_reply_message(value);
         host.deliver(target, msg)
     }
@@ -140,8 +140,8 @@ impl ReplyTo {
     /// Doc-hidden: not a stable author-facing API; authors reply through
     /// [`reply`](Self::reply).
     #[doc(hidden)]
-    pub fn into_reply_message(self, value: &impl Encode) -> (Term, Term) {
-        let reply_term = dreamvm_nif::encode_to_term(value);
+    pub fn into_reply_message(self, value: impl Encode) -> (Term, Term) {
+        let reply_term = dreamvm_nif::encode_owned_to_term(value);
         (
             self.target_term(),
             Term::tuple2(self.tag_term(), reply_term),

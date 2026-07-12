@@ -87,7 +87,7 @@ impl std::error::Error for AppEnvError {
 // ---------------------------------------------------------------------------
 
 /// The compile-time registration of one accessor: `{app, key, type_name}`. The
-/// `#[env]` macro emits one as a `pub static` (the accessor references it) and
+/// `#[env]` macro emits one as a private static (the accessor references it) and
 /// submits a copy to the [`inventory`] set so boot validation + `native_info`
 /// introspection walk the whole registered config surface with no init call.
 ///

@@ -16,10 +16,10 @@ use dreamvm_nif::{Encode, TermBuilder};
 #[dreamvm_nif::app_env("skutter")]
 mod config {
     #[env]
-    fn pool_size() -> u32;
+    pub(super) fn pool_size() -> u32;
 
     #[env("db_url")]
-    fn database() -> String;
+    pub(super) fn database() -> String;
 }
 
 // A test host standing in for the application controller: a static config map,

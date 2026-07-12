@@ -315,15 +315,12 @@ sequences them.
 - **C4 (CP) Typed imports.** `#[beam_module]`/`#[import]`,
   `ImportError`, boot validation, reload re-check + stale-imports
   table, STRICT mode flag. Rider from the B1 derive lane: 5 of the
-  macro-spike's 9 error-matrix cases target #[beam_module]/#[import]
-  (import_async, import_receiver, import_unknown_option,
-  import_inline_eval_conflict, beam_module_bad_string) -- transcribe
-  them as this increment's trybuild matrix; the other 4 landed with
-  the codec derive. [M]
-  STATUS 2026-07-12: LANDED. dreamvm-nif imports module (NoError /
-  ImportError<E> / ImportInfraError / BeamImportRegistration +
+  compile-fail cases target #[beam_module]/#[import] misuse; keep them
+  in the crate's trybuild matrix beside the codec diagnostics. [M]
+  STATUS 2026-07-12: LANDED. dreamvm-nif imports module (ImportError /
+  BeamImportRegistration +
   inventory / the doc-hidden ImportHost seam) + the derive macros +
-  the 5-case trybuild matrix; boot/reload validation over an abstract
+  the trybuild diagnostic matrix; boot/reload validation over an abstract
   exports oracle (validate_registered_imports, revalidate_module, the
   dangling-imports table, DREAM_STRICT_IMPORTS); Node implements
   ImportHost (eval rung, real-.beam round trip green). ADJUDICATED at
@@ -343,10 +340,7 @@ sequences them.
   consumer -- E1 assembly makes the inventory real, and proving the
   boot-phase ordering (validation must run after code loading can
   answer export queries) needs that consumer; wiring it blind risks a
-  wrong-phase no-op that LOOKS wired. (b) The business-error wire
-  protocol for ImportError::Business is deliberately unpinned (06
-  names no {ok,_}/{error,_} convention; inventing one here would
-  fork the design doc). (c) A live-reload end-to-end test needs a
+  wrong-phase no-op that LOOKS wired. (b) A live-reload end-to-end test needs a
   HeadlessVm reload API. (d) The inline-rung's in-process execution
   end-to-end rides an ENV-HOLDING author home -- RETARGETED (D3 inc 6
   adjudication) to the in-scheduler specialist (the fiber tier turned
@@ -851,7 +845,7 @@ no tier ships fire-and-forget spawn.
   public methods, so an author must name them to handle a Result),
   `OffHeapTerm` (`classify` -- already in the prelude -- TAKES one, and
   `Delivery`'s Exit/Down variants carry one as a public field),
-  `ImportInfraError` (the payload of `ImportError::Eval`). DROPPED 1:
+  `ImportError`. DROPPED 1:
   `ImportTargetStatus` is what an import-validation ORACLE returns, and
   `validate_registered_imports`'s doc says the caller supplying that oracle
   owns the code server -- the boot layer, never an author. The SDK never

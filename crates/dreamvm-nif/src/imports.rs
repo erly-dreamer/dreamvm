@@ -3,11 +3,9 @@
 //!
 //! The other direction of the boundary from the codec: the `#[beam_module]` /
 //! `#[import]` macros ([`dreamvm_nif_derive`]) turn a body-less Rust signature
-//! into a typed call into a BEAM MFA. Every import ALWAYS returns
-//! `Result<T, ImportError<E>>` (a bare `-> T` signature expands to
-//! `ImportError<`[`NoError`]`>`): the business error is matchable while one `?`
-//! also propagates the infrastructure error ([`ImportError::Eval`]) -- an
-//! `undef` after a stale reload, or the R6 inline-suspend fault.
+//! into a typed call into a BEAM MFA. Every import returns
+//! `Result<T, ImportError>` because the call boundary can fail even when the
+//! target's success value is otherwise infallible.
 //!
 //! This module is the runtime the generated code lands on:
 //!
@@ -30,80 +28,13 @@ use std::sync::{Mutex, OnceLock};
 use crate::__private::Term;
 use crate::{BeamException, ConvError};
 
-// ---------------------------------------------------------------------------
-// The uninhabited business error
-// ---------------------------------------------------------------------------
-
-/// The business-error type of an import whose Rust signature has no `Result`
-/// (a bare `-> T`): the domain error cannot happen, so it is UNINHABITED. The
-/// infrastructure error ([`ImportError::Eval`]) always can, which is why an
-/// import still returns a `Result`. `NoError` can never be constructed, so a
-/// `match` on `ImportError<NoError>` discharges the `Business` arm with
-/// `match e {}`.
-#[derive(Debug)]
-pub enum NoError {}
-
-impl std::fmt::Display for NoError {
-    fn fmt(&self, _f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match *self {}
-    }
-}
-
-impl std::error::Error for NoError {}
-
-// ---------------------------------------------------------------------------
-// ImportError + the infra error
-// ---------------------------------------------------------------------------
-
 /// Why a typed import did not produce its value.
 ///
-/// The composite that keeps DOMAIN errors matchable while one `?` also
-/// propagates INFRASTRUCTURE failure (`06-imports.md` "the composite error is
-/// load-bearing"). `Business(E)` is the imported function's own error type;
-/// [`Eval`](Self::Eval) is the boundary failure that any import can hit.
+/// This type describes the call boundary, not an application's reply protocol.
+/// A BEAM function that returns tagged success and error tuples should decode
+/// those tuples into a Rust enum; see [`macro@crate::beam_module`].
 #[derive(Debug)]
-pub enum ImportError<E> {
-    /// The imported function returned its own domain error. Matchable, so a
-    /// caller can handle a `RulesError` without unwrapping infrastructure.
-    Business(E),
-    /// The boundary failed: the target does not exist (`undef` on a stale
-    /// reload), the callee crashed, timed out, an `inline` callee suspended
-    /// (R6), or the reply did not decode.
-    Eval(ImportInfraError),
-}
-
-impl<E> From<ImportInfraError> for ImportError<E> {
-    #[inline]
-    fn from(e: ImportInfraError) -> Self {
-        ImportError::Eval(e)
-    }
-}
-
-impl<E: std::fmt::Display> std::fmt::Display for ImportError<E> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Business(error) => write!(f, "import returned a business error: {error}"),
-            Self::Eval(error) => write!(f, "import failed: {error}"),
-        }
-    }
-}
-
-impl<E: std::error::Error + 'static> std::error::Error for ImportError<E> {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Business(error) => Some(error),
-            Self::Eval(error) => Some(error),
-        }
-    }
-}
-
-/// The infrastructure (boundary) failure an import call can hit, independent of
-/// the imported function's own domain errors. BEAM-shaped where BEAM has a
-/// shape: a missing target is `undef` (not `badfun` -- that is reserved for
-/// stale captured fun VALUES), so a stale reload surfaces the ordinary
-/// `{undef, [{M,F,A,..}]}` the helper's apply raises.
-#[derive(Debug)]
-pub enum ImportInfraError {
+pub enum ImportError {
     /// The target `M:F/A` does not exist -- a stale reload dropped the export,
     /// or it was never exported. Surfaces the BEAM `undef` shape.
     Undef {
@@ -146,7 +77,7 @@ pub enum ImportInfraError {
     },
 }
 
-impl std::fmt::Display for ImportInfraError {
+impl std::fmt::Display for ImportError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Undef {
@@ -173,7 +104,7 @@ impl std::fmt::Display for ImportInfraError {
     }
 }
 
-impl std::error::Error for ImportInfraError {
+impl std::error::Error for ImportError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Raised(exception) => Some(exception),
@@ -184,10 +115,10 @@ impl std::error::Error for ImportInfraError {
     }
 }
 
-impl From<ConvError> for ImportInfraError {
+impl From<ConvError> for ImportError {
     #[inline]
     fn from(e: ConvError) -> Self {
-        ImportInfraError::Decode(e)
+        ImportError::Decode(e)
     }
 }
 
@@ -196,8 +127,8 @@ impl From<ConvError> for ImportInfraError {
 // ---------------------------------------------------------------------------
 
 /// The compile-time registration of one import: `{module, function, arity,
-/// inline}`. The `#[import]` macro emits one as a `pub static` (the call site
-/// references it) and submits a copy to the [`inventory`] set so boot / reload
+/// inline}`. The `#[import]` macro emits one as a private static (the generated
+/// wrapper references it) and submits a copy to the [`inventory`] set so boot / reload
 /// validation walks the whole registered surface with no init call.
 ///
 /// `module` / `function` are the atoms the BEAM side is addressed by, minted
@@ -245,22 +176,22 @@ pub trait ImportHost {
         &self,
         reg: &BeamImportRegistration,
         args: &[Term],
-    ) -> Result<Term, ImportInfraError>;
+    ) -> Result<Term, ImportError>;
 }
 
 /// The generated-code entry the `#[import]` macro emits its call through:
 /// invoke `reg` on `host`, then decode the outcome as `T`. Keeps the generated
 /// body one line and the `Term` seam out of the expansion. Not a stable API.
 #[doc(hidden)]
-pub fn invoke_and_decode<T: crate::Decode, H: ImportHost, E>(
+pub fn invoke_and_decode<T: crate::Decode, H: ImportHost>(
     host: &H,
     reg: &BeamImportRegistration,
     args: &[Term],
-) -> Result<T, ImportError<E>> {
+) -> Result<T, ImportError> {
     let outcome = host.invoke_import(reg, args)?;
     crate::TermRef::new(&outcome)
         .decode::<T>()
-        .map_err(|e| ImportError::Eval(ImportInfraError::Decode(e)))
+        .map_err(ImportError::Decode)
 }
 
 // ---------------------------------------------------------------------------

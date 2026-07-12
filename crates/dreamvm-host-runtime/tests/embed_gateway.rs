@@ -311,7 +311,7 @@ fn teardown_keeps_the_process_guard_until_the_scheduler_joins() {
         .build()
         .expect("test runtime");
     runtime
-        .block_on(node.send(pid, &1_i64))
+        .block_on(node.send(pid, 1_i64))
         .expect("wake blocking fiber");
     entered_rx
         .recv_timeout(std::time::Duration::from_secs(5))

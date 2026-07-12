@@ -32,7 +32,7 @@ use std::sync::mpsc::Sender as StdSender;
 use std::time::Duration;
 
 use dreamvm_messaging::{Dest, DestError, IntoDest, ReplyHost, Request};
-use dreamvm_nif::imports::{BeamImportRegistration, ImportHost, ImportInfraError};
+use dreamvm_nif::imports::{BeamImportRegistration, ImportError, ImportHost};
 use dreamvm_nif::{
     BeamException, ConvError, Decode, Encode, ExceptionClass, OwnedTerm, TermRef,
     encode_owned_to_term, encode_to_term,
@@ -570,12 +570,12 @@ impl Node {
     /// gen_server sees it as `handle_info`). `{global, _}` / `{via, _, _}` dests
     /// are resolved via `Mod:whereis_name` eval (bounded by
     /// [`Self::RESOLVE_TIMEOUT`]).
-    pub async fn send(&self, to: impl IntoDest, msg: &impl Encode) -> Result<(), SendError> {
+    pub async fn send(&self, to: impl IntoDest, msg: impl Encode) -> Result<(), SendError> {
+        let term = OffHeapTerm::detach(&encode_owned_to_term(msg)).into_term();
         let dest = self
             .resolve_dest(to.into_dest(), Self::RESOLVE_TIMEOUT)
             .await
             .map_err(SendError::Resolve)?;
-        let term = OffHeapTerm::detach(&encode_to_term(msg)).into_term();
         self.eval
             .send(dest, term)
             .await
@@ -1198,7 +1198,7 @@ impl ImportHost for Node {
         &self,
         reg: &BeamImportRegistration,
         args: &[Term],
-    ) -> Result<Term, ImportInfraError> {
+    ) -> Result<Term, ImportError> {
         // Detach the wrapper-built arg terms off-heap before handing them to the
         // scheduler thread (the boundary-detach discipline).
         let detached: Vec<Term> = args
@@ -1206,30 +1206,28 @@ impl ImportHost for Node {
             .map(|t| OffHeapTerm::detach(t).into_term())
             .collect();
         self.eval_blocking_detached_terms(reg.module, reg.function, detached)
-            .map_err(|error| eval_error_to_infra(error, reg))
+            .map_err(|error| eval_error_to_import(error, reg))
     }
 }
 
 /// Map a `Node` eval failure onto the import boundary. An `error:undef` whose
 /// first stack frame names the registered target is the stale-import case;
 /// deeper undef exceptions remain the callee's own failure.
-fn eval_error_to_infra(e: EvalError, reg: &BeamImportRegistration) -> ImportInfraError {
+fn eval_error_to_import(e: EvalError, reg: &BeamImportRegistration) -> ImportError {
     match e {
-        EvalError::Timeout => ImportInfraError::Timeout,
-        EvalError::Raised(exception) if undef_names_target(&exception, reg) => {
-            ImportInfraError::Undef {
-                module: reg.module.to_string(),
-                function: reg.function.to_string(),
-                arity: reg.arity,
-            }
-        }
-        EvalError::Raised(exception) => ImportInfraError::Raised(exception),
-        EvalError::Dispatch(source) => ImportInfraError::Dispatch {
+        EvalError::Timeout => ImportError::Timeout,
+        EvalError::Raised(exception) if undef_names_target(&exception, reg) => ImportError::Undef {
+            module: reg.module.to_string(),
+            function: reg.function.to_string(),
+            arity: reg.arity,
+        },
+        EvalError::Raised(exception) => ImportError::Raised(exception),
+        EvalError::Dispatch(source) => ImportError::Dispatch {
             source: Box::new(source),
         },
-        EvalError::Closed => ImportInfraError::Closed,
-        EvalError::Decode(error) => ImportInfraError::Decode(error),
-        EvalError::InvalidReply(detail) => ImportInfraError::InvalidReply { detail },
+        EvalError::Closed => ImportError::Closed,
+        EvalError::Decode(error) => ImportError::Decode(error),
+        EvalError::InvalidReply(detail) => ImportError::InvalidReply { detail },
     }
 }
 

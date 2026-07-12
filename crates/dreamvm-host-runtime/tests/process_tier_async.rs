@@ -63,7 +63,7 @@ fn async_tier_serves_a_call_via_reply_via() {
             match ctx.recv::<AddReq>().await {
                 None => return Ok(()),
                 Some(Delivery::Call { msg, from }) => {
-                    let _ = from.reply_via(&body_node, &(msg.a + msg.b));
+                    let _ = from.reply_via(&body_node, msg.a + msg.b);
                 }
                 Some(_) => {}
             }

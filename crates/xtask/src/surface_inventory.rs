@@ -543,8 +543,8 @@ fn mod_reexports(m: &syn::ItemMod) -> Vec<(String, String)> {
 }
 
 /// Flatten a use-tree into leaves, remembering the ROOT segment as the origin
-/// crate. `pub use dreamvm_nif::imports::{ImportInfraError}` -> ("dreamvm_nif",
-/// "ImportInfraError"); a `Rename` reports the name authors actually get.
+/// crate. `pub use dreamvm_nif::imports::{ImportError}` -> ("dreamvm_nif",
+/// "ImportError"); a `Rename` reports the name authors actually get.
 fn flatten_use(tree: &syn::UseTree, origin: Option<&str>, out: &mut Vec<(String, String)>) {
     match tree {
         syn::UseTree::Path(p) => {

@@ -264,7 +264,7 @@ fn expand_encode(input: DeriveInput, target: ExpansionTarget) -> syn::Result<Tok
     let body = match &input.data {
         Data::Struct(s) => encode_struct_body(&container, ident, &s.fields)?,
         Data::Enum(e) => {
-            let arms = encode_enum_body(e)?;
+            let arms = encode_enum_body(e, false)?;
             quote! { __b.produce(match self { #arms }) }
         }
         Data::Union(_) => {
@@ -273,6 +273,14 @@ fn expand_encode(input: DeriveInput, target: ExpansionTarget) -> syn::Result<Tok
                 "Encode cannot be derived for unions",
             ));
         }
+    };
+    let owned_body = match &input.data {
+        Data::Struct(s) => encode_struct_owned_body(&container, ident, &s.fields)?,
+        Data::Enum(e) => {
+            let arms = encode_enum_body(e, true)?;
+            quote! { __b.produce(match self { #arms }) }
+        }
+        Data::Union(_) => unreachable!("unions were rejected above"),
     };
 
     Ok(quote! {
@@ -283,6 +291,10 @@ fn expand_encode(input: DeriveInput, target: ExpansionTarget) -> syn::Result<Tok
             impl #impl_generics dreamvm_nif::Encode for #ident #ty_generics #where_clause {
                 fn encode(&self, __b: &mut dreamvm_nif::TermBuilder) {
                     #body
+                }
+
+                fn encode_owned(self, __b: &mut dreamvm_nif::TermBuilder) {
+                    #owned_body
                 }
             }
         };
@@ -339,6 +351,83 @@ fn encode_struct_body(
             }
         }
         Ok(quote! {
+            let mut __pairs: ::std::vec::Vec<(
+                dreamvm_nif::__private::Term,
+                dreamvm_nif::__private::Term,
+            )> = ::std::vec::Vec::new();
+            #(#pushes)*
+            __b.produce(dreamvm_nif::__private::map(__pairs))
+        })
+    }
+}
+
+fn encode_struct_owned_body(
+    container: &TermAttrs,
+    ident: &Ident,
+    fields: &Fields,
+) -> syn::Result<TokenStream2> {
+    let (destructure, bindings): (TokenStream2, Vec<Ident>) = match fields {
+        Fields::Named(named) => {
+            let ids = named
+                .named
+                .iter()
+                .map(|field| field.ident.clone().expect("named field"))
+                .collect::<Vec<_>>();
+            (quote! { let Self { #(#ids),* } = self; }, ids)
+        }
+        Fields::Unnamed(unnamed) => {
+            let ids = (0..unnamed.unnamed.len())
+                .map(|index| format_ident!("__f{index}"))
+                .collect::<Vec<_>>();
+            (quote! { let Self( #(#ids),* ) = self; }, ids)
+        }
+        Fields::Unit => (quote! {}, Vec::new()),
+    };
+
+    if is_tuple_shaped(container, fields) {
+        let tag = container
+            .tag
+            .clone()
+            .unwrap_or_else(|| to_snake_case(&ident.to_string()));
+        let elems = bindings
+            .iter()
+            .map(|binding| quote! { dreamvm_nif::__private::encode_owned(#binding) });
+        Ok(quote! {
+            #destructure
+            __b.produce(dreamvm_nif::__private::tuple(::std::vec![
+                dreamvm_nif::__private::atom(#tag),
+                #(#elems),*
+            ]))
+        })
+    } else {
+        let Fields::Named(named) = fields else {
+            unreachable!("non-tuple-shaped structs always have named fields")
+        };
+        let mut pushes = Vec::new();
+        for field in &named.named {
+            let id = field.ident.as_ref().expect("named field");
+            let attrs = parse_term_attrs(&field.attrs)?;
+            let key = attrs.rename.unwrap_or_else(|| id.to_string());
+            if option_inner(&field.ty).is_some() {
+                pushes.push(quote! {
+                    if let ::core::option::Option::Some(__v) = #id {
+                        __pairs.push((
+                            dreamvm_nif::__private::atom(#key),
+                            dreamvm_nif::__private::encode_owned(__v),
+                        ));
+                    }
+                });
+            } else {
+                pushes.push(quote! {
+                    __pairs.push((
+                        dreamvm_nif::__private::atom(#key),
+                        dreamvm_nif::__private::encode_owned(#id),
+                    ));
+                });
+            }
+        }
+        Ok(quote! {
+            #destructure
             let mut __pairs: ::std::vec::Vec<(
                 dreamvm_nif::__private::Term,
                 dreamvm_nif::__private::Term,
@@ -467,7 +556,12 @@ fn field_inspect_redacts(attrs: &[syn::Attribute]) -> syn::Result<bool> {
     Ok(redact)
 }
 
-fn encode_enum_body(e: &syn::DataEnum) -> syn::Result<TokenStream2> {
+fn encode_enum_body(e: &syn::DataEnum, owned: bool) -> syn::Result<TokenStream2> {
+    let encode = if owned {
+        format_ident!("encode_owned")
+    } else {
+        format_ident!("encode")
+    };
     let mut arms = Vec::new();
     for v in &e.variants {
         let vid = &v.ident;
@@ -488,7 +582,7 @@ fn encode_enum_body(e: &syn::DataEnum) -> syn::Result<TokenStream2> {
                 quote! {
                     Self::#vid( #(#binds),* ) => dreamvm_nif::__private::tuple(::std::vec![
                         dreamvm_nif::__private::atom(#tag),
-                        #( dreamvm_nif::__private::encode(#binds) ),*
+                        #( dreamvm_nif::__private::#encode(#binds) ),*
                     ]),
                 }
             }
@@ -502,7 +596,7 @@ fn encode_enum_body(e: &syn::DataEnum) -> syn::Result<TokenStream2> {
                     quote! {
                         Self::#vid { #(#ids),* } => dreamvm_nif::__private::tuple(::std::vec![
                             dreamvm_nif::__private::atom(#tag),
-                            #( dreamvm_nif::__private::encode(#ids) ),*
+                            #( dreamvm_nif::__private::#encode(#ids) ),*
                         ]),
                     }
                 } else {
@@ -514,7 +608,7 @@ fn encode_enum_body(e: &syn::DataEnum) -> syn::Result<TokenStream2> {
                         pairs.push(quote! {
                             (
                                 dreamvm_nif::__private::atom(#key),
-                                dreamvm_nif::__private::encode(#id),
+                                dreamvm_nif::__private::#encode(#id),
                             )
                         });
                     }
@@ -1084,17 +1178,19 @@ fn expand_resource(
 // Turns a body-less Rust module of signatures into typed calls into a BEAM
 // MFA (`06-imports.md`). The frozen grammar (macro-spike, `02`/`06`):
 //
-// - Imports ALWAYS return `Result`: a bare `-> T` expands to
-//   `Result<T, ImportError<NoError>>` (`NoError` uninhabited). Uniform call
-//   sites beat saving one `?`; no bare-T form is offered.
-// - The generated module is `pub` and injects `use super::*;` so the signature
-//   types resolve where the author wrote them; `pub fn` wrappers by default.
+// - Imports ALWAYS return `Result<T, ImportError>`. The declared return type is
+//   the BEAM function's success value; a Rust `Result<T, E>` declaration is
+//   rejected because there is no universal BEAM business-error wire shape.
+// - Module and function visibility are preserved. Documentation attributes are
+//   copied to the generated module and wrappers; implementation registrations
+//   stay private.
 // - The body is extern-style items (body-less `fn` declarations), so it parses
 //   via `ForeignItemFn` (the foreign-item machinery), not as a normal module.
 // - `#[import(inline)]` and `eval` are mutually exclusive rungs.
 
 /// The attribute-macro input: `[pub] mod NAME { <ForeignItemFn>* }`.
 struct BeamModule {
+    attrs: Vec<syn::Attribute>,
     vis: Visibility,
     name: Ident,
     fns: Vec<ForeignItemFn>,
@@ -1102,6 +1198,7 @@ struct BeamModule {
 
 impl syn::parse::Parse for BeamModule {
     fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
+        let attrs = input.call(syn::Attribute::parse_outer)?;
         let vis: Visibility = input.parse()?;
         input.parse::<Token![mod]>()?;
         let name: Ident = input.parse()?;
@@ -1111,7 +1208,12 @@ impl syn::parse::Parse for BeamModule {
         while !content.is_empty() {
             fns.push(content.parse::<ForeignItemFn>()?);
         }
-        Ok(BeamModule { vis, name, fns })
+        Ok(BeamModule {
+            attrs,
+            vis,
+            name,
+            fns,
+        })
     }
 }
 
@@ -1212,38 +1314,37 @@ fn check_import_signature(f: &ForeignItemFn) -> syn::Result<()> {
     Ok(())
 }
 
-/// Split a return type into (`ok_type`, `err_type`). `Result<T, E>` -> `(T, E)`;
-/// a bare `T` -> `(T, dreamvm_nif::NoError)`; no return -> `((), NoError)`.
-fn split_import_return(ret: &ReturnType) -> (TokenStream2, TokenStream2) {
-    let no_err = quote!(dreamvm_nif::NoError);
+/// Return the imported function's success type. A declared `Result<T, E>` is
+/// ambiguous at the BEAM boundary: `{:ok, value}` / `{:error, reason}` is a
+/// convention, not a VM-wide contract, so callers must model such replies as a
+/// concrete decodable enum instead.
+fn import_return_type(ret: &ReturnType) -> syn::Result<TokenStream2> {
     match ret {
-        ReturnType::Default => (quote!(()), no_err),
+        ReturnType::Default => Ok(quote!(())),
         ReturnType::Type(_, ty) => {
             if let Type::Path(tp) = ty.as_ref()
                 && let Some(seg) = tp.path.segments.last()
                 && seg.ident == "Result"
-                && let syn::PathArguments::AngleBracketed(args) = &seg.arguments
             {
-                let types: Vec<&Type> = args
-                    .args
-                    .iter()
-                    .filter_map(|a| match a {
-                        syn::GenericArgument::Type(t) => Some(t),
-                        _ => None,
-                    })
-                    .collect();
-                if types.len() == 2 {
-                    let (ok, err) = (types[0], types[1]);
-                    return (quote!(#ok), quote!(#err));
-                }
+                return Err(syn::Error::new_spanned(
+                    ty,
+                    "an import cannot declare `Result<T, E>`: BEAM has no universal \
+                     business-error wire shape. Declare the actual reply shape as a \
+                     decodable enum or struct; DREAM adds `ImportError` for boundary \
+                     failures.",
+                ));
             }
-            (quote!(#ty), no_err)
+            Ok(quote!(#ty))
         }
     }
 }
 
-/// `#[beam_module("Elixir.Mod")]` on a `mod` of `#[import]` signatures. See the
-/// section header for the frozen grammar.
+/// `#[beam_module("Elixir.Mod")]` on a `mod` of `#[import]` signatures.
+///
+/// The generated module and functions keep the visibility and documentation
+/// declared on their body-less Rust counterparts. Registration statics are
+/// private implementation details. See the section header for the frozen
+/// grammar.
 #[proc_macro_attribute]
 pub fn beam_module(attr: TokenStream, item: TokenStream) -> TokenStream {
     let lit = parse_macro_input!(attr as LitStr);
@@ -1271,6 +1372,7 @@ fn expand_beam_module(
     validate_module_string(&lit)?;
     let nif_path = sdk_component_path(SdkComponent::Nif, target);
     let module_str = lit.value();
+    let mod_attrs = &module.attrs;
     let mod_name = &module.name;
     let mod_vis = &module.vis;
 
@@ -1291,6 +1393,8 @@ fn expand_beam_module(
         check_import_signature(f)?;
 
         let fn_name = &f.sig.ident;
+        let fn_vis = &f.vis;
+        let fn_docs = f.attrs.iter().filter(|attr| attr.path().is_ident("doc"));
         let fn_str = fn_name.to_string();
 
         let args: Vec<&syn::PatType> = f
@@ -1312,10 +1416,10 @@ fn expand_beam_module(
         });
         let arg_encodes = args.iter().map(|pt| {
             let pat = &pt.pat;
-            quote!( dreamvm_nif::__private::encode(&#pat) )
+            quote!( dreamvm_nif::__private::encode_owned(#pat) )
         });
 
-        let (ok_ty, err_ty) = split_import_return(&f.sig.output);
+        let ok_ty = import_return_type(&f.sig.output)?;
         let reg_name = format_ident!("{}_IMPORT", fn_str.to_uppercase());
         let reg_init = quote! {
             dreamvm_nif::imports::BeamImportRegistration {
@@ -1328,14 +1432,15 @@ fn expand_beam_module(
 
         items.push(quote! {
             #[allow(non_upper_case_globals)]
-            pub static #reg_name: dreamvm_nif::imports::BeamImportRegistration = #reg_init;
+            static #reg_name: dreamvm_nif::imports::BeamImportRegistration = #reg_init;
 
             dreamvm_nif::inventory::submit! { #reg_init }
 
-            pub fn #fn_name<__H: dreamvm_nif::imports::ImportHost>(
+            #(#fn_docs)*
+            #fn_vis fn #fn_name<__H: dreamvm_nif::imports::ImportHost>(
                 host: &__H,
                 #(#arg_decls),*
-            ) -> ::core::result::Result<#ok_ty, dreamvm_nif::ImportError<#err_ty>> {
+            ) -> ::core::result::Result<#ok_ty, dreamvm_nif::ImportError> {
                 let __args: [dreamvm_nif::__private::Term; #arity_usize] =
                     [ #(#arg_encodes),* ];
                 dreamvm_nif::imports::invoke_and_decode(host, &#reg_name, &__args)
@@ -1344,6 +1449,7 @@ fn expand_beam_module(
     }
 
     Ok(quote! {
+        #(#mod_attrs)*
         #mod_vis mod #mod_name {
             // Import the caller-scope types (Policy, RulesError, ..) the import
             // signatures name.
@@ -1371,11 +1477,15 @@ fn expand_beam_module(
 //
 // Each accessor is body-less, takes no args (a config read has no arguments --
 // the KEY is the input), and declares its decoded type as a bare return type.
-// The expansion generates `pub fn NAME<H: AppEnvHost>(host: &H) -> Result<T,
-// AppEnvError>`. Like #[import] inside #[beam_module], #[env] is an inert helper
-// #[app_env] parses, not a separate proc-macro.
+// The expansion preserves each declaration's visibility and documentation,
+// adding the host parameter and `Result<T, AppEnvError>`. Like #[import] inside
+// #[beam_module], #[env] is an inert helper #[app_env] parses, not a separate
+// proc-macro.
 
 /// `#[app_env("app")]` on a `mod` of `#[env]` accessor signatures.
+///
+/// The generated module and accessors keep their declared visibility and
+/// documentation. Registration statics are private implementation details.
 #[proc_macro_attribute]
 pub fn app_env(attr: TokenStream, item: TokenStream) -> TokenStream {
     let lit = parse_macro_input!(attr as LitStr);
@@ -1498,6 +1608,7 @@ fn expand_app_env(
     validate_app_string(&lit)?;
     let nif_path = sdk_component_path(SdkComponent::Nif, target);
     let app_str = lit.value();
+    let mod_attrs = &module.attrs;
     let mod_name = &module.name;
     let mod_vis = &module.vis;
 
@@ -1515,6 +1626,8 @@ fn expand_app_env(
                 )
             })?;
         let fn_name = &f.sig.ident;
+        let fn_vis = &f.vis;
+        let fn_docs = f.attrs.iter().filter(|attr| attr.path().is_ident("doc"));
         let fn_str = fn_name.to_string();
         let key = parse_env_attr(env_attr, &fn_str)?;
         check_env_signature(f)?;
@@ -1532,11 +1645,12 @@ fn expand_app_env(
 
         items.push(quote! {
             #[allow(non_upper_case_globals)]
-            pub static #reg_name: dreamvm_nif::app_env::AppEnvRegistration = #reg_init;
+            static #reg_name: dreamvm_nif::app_env::AppEnvRegistration = #reg_init;
 
             dreamvm_nif::inventory::submit! { #reg_init }
 
-            pub fn #fn_name<__H: dreamvm_nif::app_env::AppEnvHost>(
+            #(#fn_docs)*
+            #fn_vis fn #fn_name<__H: dreamvm_nif::app_env::AppEnvHost>(
                 host: &__H,
             ) -> ::core::result::Result<#ty, dreamvm_nif::app_env::AppEnvError> {
                 dreamvm_nif::app_env::read_and_decode(host, &#reg_name)
@@ -1545,6 +1659,7 @@ fn expand_app_env(
     }
 
     Ok(quote! {
+        #(#mod_attrs)*
         #mod_vis mod #mod_name {
             #[allow(unused_imports)]
             use super::*;

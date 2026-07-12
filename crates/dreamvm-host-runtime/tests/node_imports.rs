@@ -15,7 +15,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::HeadlessVm;
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
-use dreamvm_nif::{ImportError, ImportInfraError, beam_module};
+use dreamvm_nif::{ImportError, beam_module};
 use dreamvm_sched::Scheduler;
 
 // The imported BEAM surface. `add/2` is exported by the fixture; `gone/1` is
@@ -27,16 +27,16 @@ use dreamvm_sched::Scheduler;
 #[beam_module("node_import_probe")]
 mod probe {
     #[import]
-    fn add(a: i64, b: i64) -> i64;
+    pub(super) fn add(a: i64, b: i64) -> i64;
 
     #[import]
-    fn gone(x: i64) -> i64;
+    pub(super) fn gone(x: i64) -> i64;
 
     #[import]
-    fn boom() -> i64;
+    pub(super) fn boom() -> i64;
 
     #[import]
-    fn deep_undef() -> i64;
+    pub(super) fn deep_undef() -> i64;
 }
 
 const PROBE_SRC: &str = "\
@@ -123,16 +123,15 @@ fn a_missing_export_surfaces_as_import_error_undef() {
     let vm = boot(&dir, &erlc);
 
     // node_import_probe:gone/1 is not exported: the runner raises undef, which
-    // surfaces through the composite error as Eval(Undef) -- the BEAM-shaped
-    // stale-target contract, one `?` away from a caller.
+    // surfaces as Undef -- the BEAM-shaped stale-target contract.
     match probe::gone(vm.node(), 1) {
-        Err(ImportError::Eval(ImportInfraError::Undef {
+        Err(ImportError::Undef {
             function, arity, ..
-        })) => {
+        }) => {
             assert_eq!(function, "gone");
             assert_eq!(arity, 1);
         }
-        other => panic!("expected Eval(Undef) for a missing export, got {other:?}"),
+        other => panic!("expected Undef for a missing export, got {other:?}"),
     }
 
     drop(vm);
@@ -151,14 +150,14 @@ fn a_crash_reason_containing_undefined_is_not_misclassified_as_undef() {
     // boom/0 raises {badmatch, undefined}. The target exists and ran, so this
     // is the callee's own exception, never a stale-target Undef.
     match probe::boom(vm.node()) {
-        Err(ImportError::Eval(ImportInfraError::Raised(exception))) => {
+        Err(ImportError::Raised(exception)) => {
             let reason = format!("{:?}", exception.reason);
             assert!(
                 reason.contains("badmatch"),
                 "the callee's own reason must survive: {reason}"
             );
         }
-        other => panic!("expected Eval(Raised) for a callee crash, got {other:?}"),
+        other => panic!("expected Raised for a callee crash, got {other:?}"),
     }
 
     drop(vm);
@@ -178,14 +177,14 @@ fn an_undef_deeper_in_the_callee_is_the_callees_crash_not_a_stale_target() {
     // names no_such_module_anywhere, not the import's own target, so the
     // structural classifier must report the callee's crash.
     match probe::deep_undef(vm.node()) {
-        Err(ImportError::Eval(ImportInfraError::Raised(exception))) => {
+        Err(ImportError::Raised(exception)) => {
             let stacktrace = format!("{:?}", exception.stacktrace);
             assert!(
                 stacktrace.contains("no_such_module_anywhere"),
                 "the deep undef's own culprit must survive in its stacktrace: {stacktrace}"
             );
         }
-        other => panic!("expected Eval(Raised) for a deep undef, got {other:?}"),
+        other => panic!("expected Raised for a deep undef, got {other:?}"),
     }
 
     drop(vm);

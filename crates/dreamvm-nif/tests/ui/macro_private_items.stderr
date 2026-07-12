@@ -1,0 +1,25 @@
+error[E0603]: function `hidden` is private
+  --> tests/ui/macro_private_items.rs:37:23
+   |
+37 |     let _ = beam_api::hidden(&Host);
+   |                       ^^^^^^ private function
+   |
+note: the function `hidden` is defined here
+  --> tests/ui/macro_private_items.rs:6:1
+   |
+ 6 | #[beam_module("macro_private_items")]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = note: this error originates in the attribute macro `beam_module` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0603]: function `hidden` is private
+  --> tests/ui/macro_private_items.rs:38:21
+   |
+38 |     let _ = config::hidden(&Host);
+   |                     ^^^^^^ private function
+   |
+note: the function `hidden` is defined here
+  --> tests/ui/macro_private_items.rs:12:1
+   |
+12 | #[app_env("macro_private_items")]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = note: this error originates in the attribute macro `app_env` (in Nightly builds, run with -Z macro-backtrace for more info)

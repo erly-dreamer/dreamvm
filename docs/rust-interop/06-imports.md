@@ -74,10 +74,10 @@ separation and the Rust-server-vs-OTP-server crossover, is
 #[beam_module("Elixir.Skutter.Rules")]
 mod rules {
     #[import]                                   // Rung 0: eval-backed
-    fn corridor_policy(zone: u32) -> Result<Policy, RulesError>;
+    pub(super) fn corridor_policy(zone: u32) -> Policy;
 
     #[import(inline)]                           // Rung 1: in-process apply
-    fn speed_limit(class: RobotClass) -> u32;
+    pub(super) fn speed_limit(class: RobotClass) -> u32;
 }
 // call site:
 let policy = rules::corridor_policy(env, zone)?;
@@ -92,32 +92,27 @@ Rust indistinguishably.
 Macro-spike-frozen grammar rules for L2 (each forced by prototyping,
 not taste):
 
-- **Imports ALWAYS return `Result`.** A bare `-> u32` signature
-  expands to `Result<u32, ImportError<NoError>>` (`NoError`
-  uninhabited: the business error cannot happen, the infrastructure
-  error -- `undef` on a stale reload, the inline fault -- always can).
+- **Imports always return `Result`.** A declared `-> u32` signature
+  expands to `Result<u32, ImportError>` because the call boundary can
+  fail (`undef`, a raised exception, timeout, or decode failure).
   Uniform call sites (`let x = m::f(env, a)?;`) beat saving one `?`;
-  no bare-T form is offered.
-- **The generated module is `pub` and sees its enclosing scope.** The
-  macro injects `use super::*;` (signature types live where the author
-  wrote them) and emits `pub fn` wrappers by default (narrower explicit
-  visibility respected). Both behaviors are invisible in the happy
-  path and documented here because they surprise exactly once.
+  no bare-`T` call form is offered.
+- **The declared return type is the actual BEAM reply shape.** A Rust
+  `Result<T, E>` declaration is rejected because BEAM has no universal
+  business-error protocol. If a function returns `{:ok, value}` or
+  `{:error, reason}`, model that protocol as a decodable enum. This keeps
+  application conventions separate from failures in the import boundary.
+- **Rust visibility and docs survive expansion.** The macro injects
+  `use super::*;`, so signature types resolve where the author wrote them. The
+  generated module and wrappers keep their declared visibility and doc
+  comments; nothing becomes public merely because it crosses into BEAM.
+  Registration statics remain private implementation details.
 - **Implementer note:** the body of `#[beam_module]` is extern-style
   items (body-less `fn` declarations) -- it parses via foreign-item
   machinery, not as a normal module.
 - `#[import(inline)]` and any future rung markers are mutually
   exclusive per import, enforced with an error that explains both
   rungs.
-
-**The composite error is load-bearing.** An imported
-`Result<T, E>`-returning function surfaces as
-`Result<T, ImportError<E>>`, where `ImportError::{Business(E),
-Eval(EvalError)}` keeps domain errors matchable while one `?`
-propagates both (and `From<ImportError<_>> for ExitReason` makes `?`
-the let-it-crash default in process bodies). A bare `Result` would
-force choosing between hiding infrastructure failures and un-matching
-domain ones.
 
 ## Validation: boot + reload, with an honest contract
 
@@ -139,7 +134,7 @@ contract is BEAM-parity failure plus tooling OTP never had:
    queryable question, not a 3am discovery.
 4. **Runtime failure = `undef`.** If a stale import is called anyway,
    the helper's apply raises the ordinary `{undef, [{M,F,A,..}]}` --
-   matchable, BEAM-shaped, surfaced as `ImportError::Eval`. (Precision
+   matchable, BEAM-shaped, surfaced as `ImportError::Undef`. (Precision
    matters here: the failure is `undef`, not `badfun`; `badfun` is
    reserved for stale captured fun VALUES, which the fun-handle path
    already reports faithfully.)

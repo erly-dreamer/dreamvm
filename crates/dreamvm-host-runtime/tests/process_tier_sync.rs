@@ -74,7 +74,7 @@ fn sync_tier_serves_a_call_via_reply_via() {
     let spec = ProcessSpec::fiber(atom("fib_adder"), move |fib| {
         loop {
             if let Delivery::Call { msg, from } = fib.recv::<AddReq>() {
-                let _ = from.reply_via(&body_node, &(msg.a + msg.b));
+                let _ = from.reply_via(&body_node, msg.a + msg.b);
             }
         }
     });

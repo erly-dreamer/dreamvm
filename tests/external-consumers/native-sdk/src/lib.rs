@@ -36,13 +36,13 @@ pub struct BorrowedLabel<'a> {
 #[beam_module("erlang")]
 pub mod beam {
     #[import]
-    fn length(value: Vec<u64>) -> u64;
+    pub fn length(value: Vec<u64>) -> u64;
 }
 
 #[app_env("native_sdk_consumer")]
 pub mod config {
     #[env]
-    fn pool_size() -> u64;
+    pub fn pool_size() -> u64;
 }
 
 #[resource(name = "native_sdk_consumer_cache")]
@@ -99,8 +99,7 @@ pub fn assert_public_error_contracts() {
     assert_error::<FiberCallError>();
     assert_error::<FiberRecvTimeout>();
     assert_error::<FiberUnroutableDest>();
-    assert_error::<ImportError<NoError>>();
-    assert_error::<ImportInfraError>();
+    assert_error::<ImportError>();
     assert_error::<RecvTimeout>();
     assert_error::<ReplyError>();
     assert_error::<ResolveError>();
@@ -209,16 +208,10 @@ mod tests {
         let conversion = ConvError::WrongType {
             expected: "integer",
         };
-        let import = ImportError::<NoError>::Eval(ImportInfraError::Decode(conversion));
-        let infrastructure = import.source().expect("import infrastructure source");
-        assert!(infrastructure.is::<ImportInfraError>());
-        assert!(
-            infrastructure
-                .source()
-                .is_some_and(|error| error.is::<ConvError>())
-        );
+        let import = ImportError::Decode(conversion);
+        assert!(import.source().is_some_and(|error| error.is::<ConvError>()));
 
-        let import_dispatch = ImportInfraError::Dispatch {
+        let import_dispatch = ImportError::Dispatch {
             source: Box::new(EvalDispatchError::Full),
         };
         assert!(

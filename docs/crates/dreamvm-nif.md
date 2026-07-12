@@ -100,10 +100,10 @@ seams. Registration validation is intended to run at boot and after module
 reloads; wiring those checks into production boot is tracked in the v0.8
 backlog.
 
-An import always returns `Result<T, ImportError<E>>`. `ImportError::Eval`
-describes boundary failures. `ImportError::Business` is reserved for a declared
-domain error, but the generated wire convention for that variant is not yet
-implemented and must not be advertised as working.
+An import always returns `Result<T, ImportError>`. The declared return type is
+the BEAM function's success value. `Result<T, E>` declarations are rejected
+because BEAM has no universal business-error wire format; model a function's
+actual tagged reply as a decodable enum instead.
 
 ## Dependencies and layering
 

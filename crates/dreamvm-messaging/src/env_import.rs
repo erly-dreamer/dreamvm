@@ -34,16 +34,16 @@
 //! tries to suspend (a `receive`, a trap) has nowhere to park, so the
 //! interpreter raises the catchable `error:{inline_apply_suspended, {M, F, A}}`.
 //! This host recognises that reason STRUCTURALLY and surfaces it as
-//! [`ImportInfraError::InlineSuspended`], so the Rust caller gets a typed
+//! [`ImportError::InlineSuspended`], so the Rust caller gets a typed
 //! "demote this import off `inline`" rather than an opaque crash. Likewise an
 //! `undef` (the target is not exported -- a stale reload dropped it) surfaces as
-//! [`ImportInfraError::Undef`], matched on the reason's SHAPE naming this
+//! [`ImportError::Undef`], matched on the reason's SHAPE naming this
 //! import's own target, never on a rendered string.
 
 use std::cell::RefCell;
 
 use dreamvm_error::Exception;
-use dreamvm_nif::imports::{BeamImportRegistration, ImportHost, ImportInfraError};
+use dreamvm_nif::imports::{BeamImportRegistration, ImportError, ImportHost};
 use dreamvm_nif::{BeamException, OwnedTerm};
 use dreamvm_term::{AtomIndex, FunClosure, FunKind, ReprView, Term};
 
@@ -84,7 +84,7 @@ impl ImportHost for EnvImportHost<'_> {
         &self,
         reg: &BeamImportRegistration,
         args: &[Term],
-    ) -> Result<Term, ImportInfraError> {
+    ) -> Result<Term, ImportError> {
         let fun = external_fun(reg);
         let outcome = self.env.borrow_mut().apply(&fun, args);
         match outcome {
@@ -119,18 +119,18 @@ fn external_fun(reg: &BeamImportRegistration) -> Term {
 /// `undef` deeper in its call chain is the callee's raised exception, not a
 /// stale import target, which is the same discipline `Node`'s import host
 /// applies.
-fn classify(exc: &Exception, reg: &BeamImportRegistration) -> ImportInfraError {
+fn classify(exc: &Exception, reg: &BeamImportRegistration) -> ImportError {
     if let Some(err) = inline_suspended(&exc.value, reg) {
         return err;
     }
     if undef_names_target(&exc.value, reg) {
-        return ImportInfraError::Undef {
+        return ImportError::Undef {
             module: reg.module.to_string(),
             function: reg.function.to_string(),
             arity: reg.arity,
         };
     }
-    ImportInfraError::Raised(beam_exception(exc))
+    ImportError::Raised(beam_exception(exc))
 }
 
 fn beam_exception(exc: &Exception) -> BeamException {
@@ -148,7 +148,7 @@ fn beam_exception(exc: &Exception) -> BeamException {
 
 /// `{inline_apply_suspended, {M, F, A}}` naming this import's target -- the R6
 /// fault: the callee tried to park while running on the caller's own stack.
-fn inline_suspended(reason: &Term, reg: &BeamImportRegistration) -> Option<ImportInfraError> {
+fn inline_suspended(reason: &Term, reg: &BeamImportRegistration) -> Option<ImportError> {
     let ReprView::Tuple(elems) = reason.view() else {
         return None;
     };
@@ -161,7 +161,7 @@ fn inline_suspended(reason: &Term, reg: &BeamImportRegistration) -> Option<Impor
     if mfa.len() != 3 || !is_atom(&mfa[0], reg.module) || !is_atom(&mfa[1], reg.function) {
         return None;
     }
-    Some(ImportInfraError::InlineSuspended {
+    Some(ImportError::InlineSuspended {
         module: reg.module.to_string(),
         function: reg.function.to_string(),
         arity: reg.arity,
@@ -239,7 +239,7 @@ mod tests {
         let exc = Exception::error(reason);
 
         match classify(&exc, &WEIGHT) {
-            ImportInfraError::InlineSuspended { function, .. } => assert_eq!(function, "weight"),
+            ImportError::InlineSuspended { function, .. } => assert_eq!(function, "weight"),
             other => panic!("R6 fault must be typed, got {other:?}"),
         }
     }
@@ -256,7 +256,7 @@ mod tests {
         ]);
         let reason = Term::tuple(vec![atom_term("undef"), Term::cons(frame, Term::nil())]);
         match classify(&Exception::error(reason), &WEIGHT) {
-            ImportInfraError::Undef { function, .. } => assert_eq!(function, "weight"),
+            ImportError::Undef { function, .. } => assert_eq!(function, "weight"),
             other => panic!("a missing target must be Undef, got {other:?}"),
         }
     }
@@ -274,7 +274,7 @@ mod tests {
         ]);
         let reason = Term::tuple(vec![atom_term("undef"), Term::cons(frame, Term::nil())]);
         match classify(&Exception::error(reason), &WEIGHT) {
-            ImportInfraError::Raised(_) => {}
+            ImportError::Raised(_) => {}
             other => panic!("a deeper undef is the CALLEE's crash, got {other:?}"),
         }
     }
@@ -283,7 +283,7 @@ mod tests {
     #[test]
     fn any_other_reason_is_a_crash() {
         match classify(&Exception::error(atom_term("badarith")), &WEIGHT) {
-            ImportInfraError::Raised(exception) => {
+            ImportError::Raised(exception) => {
                 assert!(format!("{:?}", exception.reason).contains("badarith"));
             }
             other => panic!("expected Raised, got {other:?}"),

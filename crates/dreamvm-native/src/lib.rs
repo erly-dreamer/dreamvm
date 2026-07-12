@@ -251,8 +251,7 @@ pub mod imports {
     //! signatures turns each into a typed call into a BEAM MFA -- eval-backed by
     //! default (crash-isolated, `06-imports.md` rung 0), inline on the caller's
     //! reductions with `#[import(inline)]` (rung 1). Every import returns
-    //! `Result<T, `[`ImportError`]`<E>>`; a bare `-> T` uses the uninhabited
-    //! [`NoError`], so only the infrastructure arm can occur. The call CONTEXT
+    //! `Result<T, `[`ImportError`]`>` because the boundary can fail. The call context
     //! is any [`ImportHost`](dreamvm_nif::imports::ImportHost) -- the C3
     //! [`Node`](crate::process::Node) off-VM, later an in-scheduler `Env` host.
     //!
@@ -260,8 +259,6 @@ pub mod imports {
     //! import-validation ORACLE returns, and the caller that supplies that oracle
     //! is the boot layer that owns the code server, never a native author.
     pub use dreamvm_nif::ImportError;
-    pub use dreamvm_nif::NoError;
-    pub use dreamvm_nif::imports::ImportInfraError;
     pub use dreamvm_nif_derive::native_beam_module as beam_module;
 }
 
@@ -348,7 +345,7 @@ pub mod prelude {
     pub use crate::config::{AppEnvError, AppEnvHost, app_env};
     pub use crate::embed::{BootError, Dream, DreamConfig};
     pub use crate::env::{BifEnv, CanSuspend, Env, IsSuspendable, NoSuspend, Pole};
-    pub use crate::imports::{ImportError, ImportInfraError, NoError, beam_module};
+    pub use crate::imports::{ImportError, beam_module};
     pub use crate::introspection::{MemoryStats, ProcessSummary, TypedTable, TypedTableError};
     pub use crate::messaging::{
         Delivery, Dest, DestError, IntoDest, OffHeapTerm, ReplyError, ReplyTo, Request, classify,

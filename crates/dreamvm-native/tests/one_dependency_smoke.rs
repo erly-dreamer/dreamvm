@@ -388,7 +388,7 @@ mod end_to_end {
                 match ctx.recv::<AddPair>().await {
                     None => return Ok(()),
                     Some(Delivery::Call { msg, from }) => {
-                        let _ = from.reply_via(&body_node, &(msg.a + msg.b));
+                        let _ = from.reply_via(&body_node, msg.a + msg.b);
                     }
                     Some(_) => {}
                 }

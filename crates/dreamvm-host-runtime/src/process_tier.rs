@@ -55,7 +55,7 @@ use dreamvm_fiber::{
 
 use crate::node::SpawnProcessError;
 use dreamvm_messaging::{Delivery, classify};
-use dreamvm_nif::{Decode, Encode, OwnedTerm, encode_to_term};
+use dreamvm_nif::{Decode, Encode, OwnedTerm};
 use dreamvm_node_substrate::HostOp;
 use dreamvm_process::{ExitReason, SpawnOpts};
 use dreamvm_rust_process::{RustProcess, spawn_rust_process};
@@ -115,13 +115,15 @@ pub trait ExitReasonExt: sealed_exit_reason::Sealed {
 
 impl ExitReasonExt for ExitReason {
     fn shutdown(reason: impl Encode) -> Self {
-        let inner = OffHeapTerm::detach(&encode_to_term(&reason)).into_term();
+        let inner = OffHeapTerm::detach(&dreamvm_nif::encode_owned_to_term(reason)).into_term();
         let tup = Term::tuple2(Term::atom(Atom::known("shutdown")), inner);
         ExitReason::Abnormal(OffHeapTerm::detach(&tup).into_term())
     }
 
     fn stop(reason: impl Encode) -> Self {
-        ExitReason::Abnormal(OffHeapTerm::detach(&encode_to_term(&reason)).into_term())
+        ExitReason::Abnormal(
+            OffHeapTerm::detach(&dreamvm_nif::encode_owned_to_term(reason)).into_term(),
+        )
     }
 }
 

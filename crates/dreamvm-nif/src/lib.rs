@@ -100,7 +100,7 @@ pub use dreamvm_term::ResourceRef;
 // v0.8 C4: typed BEAM imports (calling Erlang/Elixir from Rust). The
 // `#[beam_module]` / `#[import]` macros generate over this surface.
 pub mod imports;
-pub use imports::{ImportError, ImportInfraError, NoError};
+pub use imports::ImportError;
 // `#[beam_module]` consumes its whole `mod` body, so the inner `#[import]` /
 // `#[import(inline)]` is an inert helper it parses -- not a separate macro.
 #[cfg(feature = "derive")]
@@ -937,6 +937,14 @@ impl<T: Encode> Encode for Vec<T> {
         }
         b.produce(list)
     }
+
+    fn encode_owned(self, b: &mut TermBuilder) {
+        let mut list = Term::nil();
+        for elem in self.into_iter().rev() {
+            list = Term::cons(encode_owned_to_term(elem), list);
+        }
+        b.produce(list)
+    }
 }
 
 /// Tuples `(A,)`..`(A, .., H)` <-> Erlang tuples `{A}`..`{A, .., H}` of the
@@ -966,6 +974,10 @@ macro_rules! impl_tuple {
         impl<$($t: Encode),+> Encode for ($($t,)+) {
             fn encode(&self, b: &mut TermBuilder) {
                 b.produce(Term::tuple(::std::vec![ $( encode_to_term(&self.$idx) ),+ ]))
+            }
+
+            fn encode_owned(self, b: &mut TermBuilder) {
+                b.produce(Term::tuple(::std::vec![ $( encode_owned_to_term(self.$idx) ),+ ]))
             }
         }
     };
@@ -1090,6 +1102,14 @@ impl<K: Encode, V: Encode> Encode for HashMap<K, V> {
             .collect();
         b.produce(Term::map_from_pairs(pairs))
     }
+
+    fn encode_owned(self, b: &mut TermBuilder) {
+        let pairs = self
+            .into_iter()
+            .map(|(k, v)| (encode_owned_to_term(k), encode_owned_to_term(v)))
+            .collect();
+        b.produce(Term::map_from_pairs(pairs))
+    }
 }
 
 /// `BTreeMap<K, V>` <-> an Erlang map (the ordered-key sibling of the
@@ -1110,6 +1130,14 @@ impl<K: Encode, V: Encode> Encode for BTreeMap<K, V> {
         let pairs = self
             .iter()
             .map(|(k, v)| (encode_to_term(k), encode_to_term(v)))
+            .collect();
+        b.produce(Term::map_from_pairs(pairs))
+    }
+
+    fn encode_owned(self, b: &mut TermBuilder) {
+        let pairs = self
+            .into_iter()
+            .map(|(k, v)| (encode_owned_to_term(k), encode_owned_to_term(v)))
             .collect();
         b.produce(Term::map_from_pairs(pairs))
     }
@@ -1274,6 +1302,13 @@ pub mod __private {
         let mut b = TermBuilder::new();
         v.encode(&mut b);
         b.finish()
+    }
+
+    /// Encode an owned value to a bare term, preserving owned handoff through
+    /// derive-generated containers.
+    #[inline]
+    pub fn encode_owned<T: Encode>(v: T) -> Term {
+        super::encode_owned_to_term(v)
     }
 
     // --- inspect sentinels (E3) ---

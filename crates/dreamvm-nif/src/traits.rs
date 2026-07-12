@@ -48,14 +48,22 @@ pub trait Encode {
     /// Encode `self` into the sink. Implementations produce exactly one term.
     fn encode(&self, builder: &mut TermBuilder);
 
-    /// Encode by value. Buffer-owning types override this to move their storage
-    /// instead of cloning it through [`encode`](Self::encode).
+    /// Encode by value. Buffer-owning types move their storage, and composite
+    /// implementations forward ownership to their fields instead of cloning
+    /// through [`encode`](Self::encode).
     #[inline]
     fn encode_owned(self, builder: &mut TermBuilder)
     where
         Self: Sized,
     {
         self.encode(builder)
+    }
+}
+
+impl<T: Encode + ?Sized> Encode for &T {
+    #[inline]
+    fn encode(&self, builder: &mut TermBuilder) {
+        T::encode(*self, builder)
     }
 }
 

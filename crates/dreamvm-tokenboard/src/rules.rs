@@ -24,7 +24,7 @@
 //! a `receive` (or any trap) inside it is a genuine, catchable user error --
 //! `error:{inline_apply_suspended, {M, F, A}}` (substrate delta R6). The
 //! `EnvImportHost` recognises that reason structurally and hands the Rust caller
-//! [`ImportInfraError::InlineSuspended`], whose message says what to do about it
+//! [`ImportError::InlineSuspended`], whose message says what to do about it
 //! ("demote it off `inline`").
 //!
 //! [`score_suspending`] deliberately calls an Elixir function that DOES suspend
@@ -36,7 +36,7 @@ use dreamvm_bif_macro::bif;
 use dreamvm_bif_traits::EnvOps;
 use dreamvm_error::Exception;
 use dreamvm_messaging::EnvImportHost;
-use dreamvm_nif::{Bytes, ImportError, ImportInfraError, beam_module};
+use dreamvm_nif::{Bytes, ImportError, beam_module};
 use dreamvm_term::{ReprView, Term};
 
 // The scoring policy, in Elixir. Its Rust face is a body-less signature; the
@@ -46,16 +46,15 @@ use dreamvm_term::{ReprView, Term};
 // loop and must not pay a process hop per token. `weight/1` is the real policy;
 // `suspending_weight/1` blocks in a `receive` and exists to fire the R6 fault
 // (see `score_suspending`).
-//
-// (The doc comments live out here rather than on the items: `#[beam_module]`
-// parses the module body itself and expects bare signatures.)
 #[beam_module("Elixir.DreamAcceptance.Rules")]
 mod policy {
+    /// Score one token through the live Elixir policy.
     #[import(inline)]
-    fn weight(token: dreamvm_nif::Bytes) -> i64;
+    pub(super) fn weight(token: dreamvm_nif::Bytes) -> i64;
 
+    /// Exercise the inline-suspension error path.
     #[import(inline)]
-    fn suspending_weight(token: dreamvm_nif::Bytes) -> i64;
+    pub(super) fn suspending_weight(token: dreamvm_nif::Bytes) -> i64;
 }
 
 /// `ExTokenize.score/1` -- score a document by summing its tokens' weights.
@@ -103,7 +102,7 @@ fn score(env: &mut dyn EnvOps, doc: Term) -> Result<Term, Exception> {
 /// Identical to [`score`] except that it imports the Elixir weight function that
 /// blocks in a `receive`. An inline callee has nowhere to park, so the
 /// interpreter raises `error:{inline_apply_suspended, {M, F, A}}`, the host types
-/// it as [`ImportInfraError::InlineSuspended`], and this body re-raises it as the
+/// it as [`ImportError::InlineSuspended`], and this body re-raises it as the
 /// atom `inline_apply_suspended` so BEAM code (and the acceptance test) can see
 /// the contract fire.
 ///
@@ -129,7 +128,7 @@ fn score_suspending(env: &mut dyn EnvOps, doc: Term) -> Result<Term, Exception> 
     let host = EnvImportHost::new(env);
     match policy::suspending_weight(&host, token) {
         Ok(w) => Ok(Term::tuple2(atom("ok"), Term::int(w))),
-        Err(ImportError::Eval(ImportInfraError::InlineSuspended { .. })) => {
+        Err(ImportError::InlineSuspended { .. }) => {
             Ok(Term::tuple2(atom("error"), atom("inline_apply_suspended")))
         }
         Err(e) => Err(import_error_to_exception(&e)),
@@ -141,16 +140,13 @@ fn score_suspending(env: &mut dyn EnvOps, doc: Term) -> Result<Term, Exception> 
 /// Each infrastructure failure keeps its own name: a caller that gets `undef`
 /// knows a reload broke its import, and one that gets `inline_apply_suspended`
 /// knows to demote the import off `inline`. Flattening them all into `badarg`
-/// would throw away the entire point of the composite error type.
-fn import_error_to_exception<E>(e: &ImportError<E>) -> Exception {
+/// would throw away the useful detail carried by the import error.
+fn import_error_to_exception(e: &ImportError) -> Exception {
     let reason = match e {
-        ImportError::Business(_) => atom("import_failed"),
-        ImportError::Eval(ImportInfraError::Undef { .. }) => atom("undef"),
-        ImportError::Eval(ImportInfraError::InlineSuspended { .. }) => {
-            atom("inline_apply_suspended")
-        }
-        ImportError::Eval(ImportInfraError::Timeout) => atom("timeout"),
-        ImportError::Eval(_) => atom("import_failed"),
+        ImportError::Undef { .. } => atom("undef"),
+        ImportError::InlineSuspended { .. } => atom("inline_apply_suspended"),
+        ImportError::Timeout => atom("timeout"),
+        _ => atom("import_failed"),
     };
     Exception::error(reason)
 }

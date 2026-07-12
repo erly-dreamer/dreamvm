@@ -48,21 +48,20 @@ pub trait Encode {                           // ambient-arena construction
 }
 ```
 
-(B1 LANDED SHAPE, 2026-07-11: the traits + `TermRef` + `TermBuilder` +
-`ConvError` live in `dreamvm-nif`, reworked in place from the shipped
-`FromTerm`/`IntoTerm` pair. Two doc-hidden internal seams exist below
-the public surface -- `TermRef::new/raw` and
-`encode_to_term`/`EncodeExt::to_term` -- for the dispatch layer, the
-derives, and first-party bif crates; they are not the public API. One
-cost note: an owned buffer (`Bytes`/`String`) encoding under `&self`
-copies into the term arena -- the visible-copy rule killed the SILENT
-borrowed-bytes copy. B2 LANDED the owned-handoff refinement: a by-value
-`Encode::encode_owned(self)` seam (driven by `send`/`reply`/`call` when
-they own the payload, surfaced as `EncodeExt::into_term`) MOVES the
-buffer instead of cloning -- proven by the b2b3 bench asserting a
-strictly smaller alloc count than the `&self` path. The `#[bif]` macro
-dispatches decode syntactically: reference-typed args via `DecodeRef`,
-owned via `Decode`.)
+The traits, `TermRef`, `TermBuilder`, and `ConvError` live in
+`dreamvm-nif`. Internal term words stay behind doc-hidden helpers used by the
+derive macros and first-party runtime crates.
+
+Encoding through `&self` copies owned buffers such as `Bytes` and `String`.
+APIs that consume a payload, including send, reply, and call, use
+`Encode::encode_owned(self)` so those buffers can move into the term. The owned
+path composes through derived structs and enums, `Option`, lists, tuples, and
+maps; nesting a buffer does not silently turn the move back into a clone. The
+conversion benchmark keeps the allocation difference between borrowed and
+owned encoding visible.
+
+The `#[bif]` macro chooses the decode trait from the argument type: references
+use `DecodeRef`, while owned arguments use `Decode`.
 
 (`TermBuilder` is the opaque construction sink -- the internal term
 word never appears in a public signature, keeping the "no public bare

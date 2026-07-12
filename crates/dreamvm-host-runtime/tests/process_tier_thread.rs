@@ -60,7 +60,7 @@ fn thread_tier_serves_a_call_via_reply_via_with_blocking_recv() {
             match ctx.recv::<MulReq>() {
                 None => return Ok(()),
                 Some(Delivery::Call { msg, from }) => {
-                    let _ = from.reply_via(&body_node, &(msg.a * msg.b));
+                    let _ = from.reply_via(&body_node, msg.a * msg.b);
                 }
                 Some(_) => {}
             }
@@ -88,7 +88,7 @@ fn thread_tier_recv_timeout_idiom_does_real_blocking_work() {
         loop {
             match ctx.recv_timeout::<MulReq>(Duration::from_millis(25)) {
                 Ok(Delivery::Call { msg, from }) => {
-                    let _ = from.reply_via(&body_node, &(msg.a * msg.b));
+                    let _ = from.reply_via(&body_node, msg.a * msg.b);
                 }
                 Ok(_) => {}
                 Err(RecvTimeout::Timeout) => {

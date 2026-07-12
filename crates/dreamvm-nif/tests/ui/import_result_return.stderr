@@ -1,0 +1,5 @@
+error: an import cannot declare `Result<T, E>`: BEAM has no universal business-error wire shape. Declare the actual reply shape as a decodable enum or struct; DREAM adds `ImportError` for boundary failures.
+ --> tests/ui/import_result_return.rs:6:31
+  |
+6 |     fn lookup(key: String) -> Result<String, String>;
+  |                               ^^^^^^^^^^^^^^^^^^^^^^
