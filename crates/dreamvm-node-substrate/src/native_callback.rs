@@ -40,7 +40,8 @@
 //!   the `async` convenience over that.
 //! - The outcome mirrors OTP `catch module:function(args)`: the return value on
 //!   a normal return, or `{'EXIT', Reason}` on a raise. An unresolvable target
-//!   yields `{'EXIT', undef}`.
+//!   yields `{'EXIT', {undef, [{M, F, Args, []}]}}` (the OTP apply shape,
+//!   naming the target).
 //! - The caller `await`s OFF the scheduler thread (on its own tokio task), so no
 //!   scheduler thread ever blocks -- the resilience discipline (ADR 0012
 //!   amendment, `docs/stewardship/resilience.md`): never `block_on` a scheduler

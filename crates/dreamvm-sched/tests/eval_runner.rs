@@ -15,7 +15,7 @@
 //!
 //! - `eval_probe:add(7, 35)`      -> `42`               (value verbatim)
 //! - `catch eval_probe:boom()`    -> `{'EXIT', byebye}` (a raise, OTP catch)
-//! - an unresolvable target       -> `{'EXIT', undef}`  (OTP undef shape)
+//! - an unresolvable target       -> `{'EXIT', {undef, [{M, F, Args, []}]}}`
 //!
 //! A timed-out eval (`CancelEval`) unregisters the alias -- closing the caller's
 //! reply channel -- and kills the runner.
@@ -213,14 +213,27 @@ fn eval_of_an_unresolvable_target_routes_exit_undef() {
     let dir = unique_tmpdir("undef");
     let mut sched = scheduler_with_probe(&dir, &erlc);
 
-    // A function the probe does not export: {'EXIT', undef}.
+    // A function the probe does not export: the OTP apply shape
+    // `{'EXIT', {undef, [{M, F, Args, []} | _]}}` naming the target (the C4
+    // import boundary classifies a stale target from exactly this trace).
     let reply = eval(&mut sched, "does_not_exist", vec![]);
     match outcome(&reply).view() {
         ReprView::Tuple(elems) if elems.len() == 2 => {
             assert_eq!(as_atom(&elems[0]), "EXIT");
-            assert_eq!(as_atom(&elems[1]), "undef");
+            let ReprView::Tuple(reason) = elems[1].view() else {
+                panic!("expected {{undef, Trace}}, got {:?}", elems[1]);
+            };
+            assert_eq!(as_atom(&reason[0]), "undef");
+            let ReprView::Cons(frame, _) = reason[1].view() else {
+                panic!("expected a non-empty stacktrace, got {:?}", reason[1]);
+            };
+            let ReprView::Tuple(mfa) = frame.view() else {
+                panic!("expected an {{M, F, Args, []}} frame, got {frame:?}");
+            };
+            assert_eq!(as_atom(&mfa[0]), "eval_probe");
+            assert_eq!(as_atom(&mfa[1]), "does_not_exist");
         }
-        other => panic!("expected {{'EXIT', undef}}, got {other:?}"),
+        other => panic!("expected {{'EXIT', {{undef, Trace}}}}, got {other:?}"),
     }
 
     let _ = std::fs::remove_dir_all(&dir);

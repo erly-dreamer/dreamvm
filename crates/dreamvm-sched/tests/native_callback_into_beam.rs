@@ -15,7 +15,7 @@
 //!   - `native_cb_probe:add(7, 35)`  == `42`               (value verbatim)
 //!   - `native_cb_probe:tag(9)`      == `{ok, 9}`          (compound term)
 //!   - `catch native_cb_probe:boom()` == `{'EXIT', byebye}` (a raise, OTP catch)
-//!   - an unresolvable target        == `{'EXIT', undef}`  (OTP undef shape)
+//!   - an unresolvable target        == `{'EXIT', {undef, [{M, F, Args, []}]}}`
 //!
 //! Skips when the pinned `erlc` is absent (the differential fixtures cannot be
 //! generated), matching the repo's other erlc-gated tests.
@@ -216,14 +216,28 @@ fn native_callback_unresolvable_target_yields_exit_undef() {
     let dir = unique_tmpdir("undef");
     let mut sched = scheduler_with_probe(&dir, &erlc);
 
-    // A function the probe does not export: {'EXIT', undef}.
+    // A function the probe does not export: the OTP apply shape
+    // `{'EXIT', {undef, [{M, F, Args, []} | _]}}` naming the target.
     let result = native_apply(&mut sched, "does_not_exist", vec![]);
     match &result {
         EtfTerm::Tuple(elems) if elems.len() == 2 => {
             assert_eq!(as_atom(&elems[0]), "EXIT");
-            assert_eq!(as_atom(&elems[1]), "undef");
+            let EtfTerm::Tuple(reason) = &elems[1] else {
+                panic!("expected {{undef, Trace}}, got {:?}", elems[1]);
+            };
+            assert_eq!(as_atom(&reason[0]), "undef");
+            let EtfTerm::List { elements, .. } = &reason[1] else {
+                panic!("expected a stacktrace list, got {:?}", reason[1]);
+            };
+            let EtfTerm::Tuple(mfa) = &elements[0] else {
+                panic!(
+                    "expected an {{M, F, Args, []}} frame, got {:?}",
+                    elements[0]
+                );
+            };
+            assert_eq!(as_atom(&mfa[1]), "does_not_exist");
         }
-        other => panic!("expected {{'EXIT', undef}}, got {other:?}"),
+        other => panic!("expected {{'EXIT', {{undef, Trace}}}}, got {other:?}"),
     }
 
     let _ = std::fs::remove_dir_all(&dir);

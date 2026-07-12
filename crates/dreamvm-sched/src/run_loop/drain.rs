@@ -2957,7 +2957,12 @@ impl Scheduler {
                 .any(|f| f.name == function_idx && f.arity == arity)
         });
         let Some(module_arc) = module_arc.filter(|_| resolvable) else {
-            let undef = Term::tuple(vec![self.intern_atom("EXIT"), self.intern_atom("undef")]);
+            // OTP's apply of an absent M:F/arity raises `{undef, [{M, F, Args,
+            // []}]}` (the same shape the spawn path builds); `catch` wraps it as
+            // `{'EXIT', Reason}`. The trace names the target so a native caller
+            // (the C4 import boundary) can classify a stale target structurally.
+            let reason = self.build_undef_reason(&module_idx, &function_idx, &args);
+            let undef = Term::tuple(vec![self.intern_atom("EXIT"), reason]);
             self.deliver_apply_outcome(route, undef);
             return None;
         };

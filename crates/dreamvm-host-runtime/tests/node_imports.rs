@@ -20,6 +20,10 @@ use dreamvm_sched::Scheduler;
 
 // The imported BEAM surface. `add/2` is exported by the fixture; `gone/1` is
 // declared here but NOT exported by the module -- the stale-target case.
+// `boom/0` crashes with a reason CONTAINING the atom `undefined`, and
+// `deep_undef/0` hits an undef in a DIFFERENT module: both must classify as
+// Crashed, never as the import target's own Undef (the classifier is
+// structural, not a string match).
 #[beam_module("node_import_probe")]
 mod probe {
     #[import]
@@ -27,12 +31,20 @@ mod probe {
 
     #[import]
     fn gone(x: i64) -> i64;
+
+    #[import]
+    fn boom() -> i64;
+
+    #[import]
+    fn deep_undef() -> i64;
 }
 
 const PROBE_SRC: &str = "\
 -module(node_import_probe).
--export([add/2]).
+-export([add/2, boom/0, deep_undef/0]).
 add(A, B) -> A + B.
+boom() -> erlang:error({badmatch, undefined}).
+deep_undef() -> no_such_module_anywhere:huge_gaping_hole().
 ";
 
 fn erlc_path() -> Option<PathBuf> {
@@ -121,6 +133,58 @@ fn a_missing_export_surfaces_as_import_error_undef() {
             assert_eq!(arity, 1);
         }
         other => panic!("expected Eval(Undef) for a missing export, got {other:?}"),
+    }
+
+    drop(vm);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_crash_reason_containing_undefined_is_not_misclassified_as_undef() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skip: pinned erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("boom");
+    let vm = boot(&dir, &erlc);
+
+    // boom/0 raises {badmatch, undefined} -- the rendered reason CONTAINS the
+    // string "undef", but the target exists and ran, so this is the callee's
+    // own crash, never a stale-target Undef.
+    match probe::boom(vm.node()) {
+        Err(ImportError::Eval(ImportInfraError::Crashed { reason })) => {
+            assert!(
+                reason.contains("badmatch"),
+                "the callee's own reason must survive: {reason}"
+            );
+        }
+        other => panic!("expected Eval(Crashed) for a callee crash, got {other:?}"),
+    }
+
+    drop(vm);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_undef_deeper_in_the_callee_is_the_callees_crash_not_a_stale_target() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skip: pinned erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("deep-undef");
+    let vm = boot(&dir, &erlc);
+
+    // deep_undef/0 EXISTS and runs, then calls a missing module: the undef
+    // names no_such_module_anywhere, not the import's own target, so the
+    // structural classifier must report the callee's crash.
+    match probe::deep_undef(vm.node()) {
+        Err(ImportError::Eval(ImportInfraError::Crashed { reason })) => {
+            assert!(
+                reason.contains("no_such_module_anywhere"),
+                "the deep undef's own culprit must survive: {reason}"
+            );
+        }
+        other => panic!("expected Eval(Crashed) for a deep undef, got {other:?}"),
     }
 
     drop(vm);

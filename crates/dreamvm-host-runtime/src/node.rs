@@ -193,9 +193,11 @@ impl Node {
 
     /// Blocking eval returning the RAW outcome term (the [`ImportHost`] seam,
     /// v0.8 C4). Mirrors [`Self::eval_blocking`] but hands back the outcome
-    /// undecoded -- the generated `#[import]` wrapper owns the decode into its
-    /// declared Rust type. `args` are already-built (and detached) terms.
-    fn eval_blocking_outcome(
+    /// undecoded AND unclassified -- crash shapes included -- so the import
+    /// boundary can classify `undef` STRUCTURALLY from the reason term rather
+    /// than from a rendered string. `args` are already-built (and detached)
+    /// terms.
+    fn eval_blocking_raw(
         &self,
         module: &str,
         function: &str,
@@ -210,7 +212,7 @@ impl Node {
             .try_request(alias, sender, mfa_atom(module), mfa_atom(function), args)
             .map_err(EvalError::Dispatch)?;
         match rx.blocking_recv() {
-            Ok(reply) => outcome_of(&reply),
+            Ok(reply) => unwrap_reply(&reply),
             Err(_closed) => Err(EvalError::Closed),
         }
     }
@@ -537,23 +539,19 @@ impl ImportHost for Node {
             .iter()
             .map(|t| OffHeapTerm::detach(t).into_term())
             .collect();
-        self.eval_blocking_outcome(reg.module, reg.function, detached)
-            .map_err(|e| eval_error_to_infra(e, reg))
+        let outcome = self
+            .eval_blocking_raw(reg.module, reg.function, detached)
+            .map_err(eval_error_to_infra)?;
+        classify_import_outcome(outcome, reg)
     }
 }
 
-/// Map a `Node` eval failure onto the import-boundary error. A missing target
-/// raises `undef` inside the runner, arriving as an `{'EXIT', {undef, ..}}`
-/// crash -- recovered here to the BEAM-shaped [`ImportInfraError::Undef`] so a
-/// stale reload surfaces as `undef`, not a generic crash.
-fn eval_error_to_infra(e: EvalError, reg: &BeamImportRegistration) -> ImportInfraError {
+/// Map a `Node` eval TRANSPORT failure onto the import-boundary error. Crash
+/// shapes never take this path -- [`Node::eval_blocking_raw`] hands them back
+/// as terms for [`classify_import_outcome`] to classify structurally.
+fn eval_error_to_infra(e: EvalError) -> ImportInfraError {
     match e {
         EvalError::Timeout => ImportInfraError::Timeout,
-        EvalError::Crashed { reason } if reason.contains("undef") => ImportInfraError::Undef {
-            module: reg.module.to_string(),
-            function: reg.function.to_string(),
-            arity: reg.arity,
-        },
         EvalError::Crashed { reason } => ImportInfraError::Crashed { reason },
         EvalError::Dispatch(d) => ImportInfraError::Unreachable {
             detail: d.to_string(),
@@ -563,6 +561,63 @@ fn eval_error_to_infra(e: EvalError, reg: &BeamImportRegistration) -> ImportInfr
         },
         EvalError::Decode(d) => ImportInfraError::Unreachable { detail: d },
     }
+}
+
+/// Classify a raw import outcome: a non-crash term passes through for the
+/// generated wrapper to decode; an `{'EXIT', Reason}` crash becomes the
+/// BEAM-shaped boundary error. `undef` is recognized STRUCTURALLY -- the
+/// reason is `{undef, [{M, F, _, _} | _]}` naming the import's OWN target --
+/// never by string matching (`"undefined"` inside an unrelated reason must
+/// stay a [`ImportInfraError::Crashed`], and a callee that itself hit an
+/// `undef` deeper in its call chain is the callee's crash, not a stale
+/// import target).
+fn classify_import_outcome(
+    outcome: Term,
+    reg: &BeamImportRegistration,
+) -> Result<Term, ImportInfraError> {
+    let reason = {
+        let ReprView::Tuple(elems) = outcome.view() else {
+            return Ok(outcome);
+        };
+        if elems.len() != 2
+            || !matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "EXIT")
+        {
+            return Ok(outcome);
+        }
+        elems[1].clone()
+    };
+    if undef_names_target(&reason, reg) {
+        return Err(ImportInfraError::Undef {
+            module: reg.module.to_string(),
+            function: reg.function.to_string(),
+            arity: reg.arity,
+        });
+    }
+    Err(ImportInfraError::Crashed {
+        reason: format!("{reason:?}"),
+    })
+}
+
+/// Whether `reason` is `{undef, [{M, F, _ArgsOrArity, _} | _]}` with the head
+/// stacktrace entry naming the import's own target `M:F`.
+fn undef_names_target(reason: &Term, reg: &BeamImportRegistration) -> bool {
+    let ReprView::Tuple(parts) = reason.view() else {
+        return false;
+    };
+    if parts.len() != 2
+        || !matches!(parts[0].view(), ReprView::Atom(a) if a.atom().as_str() == "undef")
+    {
+        return false;
+    }
+    let ReprView::Cons(head, _tail) = parts[1].view() else {
+        return false;
+    };
+    let ReprView::Tuple(entry) = head.view() else {
+        return false;
+    };
+    entry.len() >= 3
+        && matches!(entry[0].view(), ReprView::Atom(m) if m.atom().as_str() == reg.module)
+        && matches!(entry[1].view(), ReprView::Atom(f) if f.atom().as_str() == reg.function)
 }
 
 /// Encode each arg through the codec and DETACH it off-heap, so the resulting
@@ -575,17 +630,21 @@ fn encode_args<A: Encode>(args: &[A]) -> Vec<Term> {
         .collect()
 }
 
+/// Unwrap a `{Ref, Outcome}` eval reply to its `Outcome` term, crash shapes
+/// included (the import boundary classifies those itself, structurally).
+fn unwrap_reply(reply: &Term) -> Result<Term, EvalError> {
+    match reply.view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => Ok(elems[1].clone()),
+        other => Err(EvalError::Decode(format!(
+            "eval reply was not {{Ref, Outcome}}: {other:?}"
+        ))),
+    }
+}
+
 /// Unwrap a `{Ref, Outcome}` eval reply to its `Outcome` term, mapping the
 /// `{'EXIT', Reason}` crash shape to [`EvalError::Crashed`].
 fn outcome_of(reply: &Term) -> Result<Term, EvalError> {
-    let outcome = match reply.view() {
-        ReprView::Tuple(elems) if elems.len() == 2 => elems[1].clone(),
-        other => {
-            return Err(EvalError::Decode(format!(
-                "eval reply was not {{Ref, Outcome}}: {other:?}"
-            )));
-        }
-    };
+    let outcome = unwrap_reply(reply)?;
     if let Some(reason) = exit_reason(&outcome) {
         return Err(EvalError::Crashed { reason });
     }

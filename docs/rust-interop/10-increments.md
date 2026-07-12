@@ -320,9 +320,46 @@ sequences them.
   import_inline_eval_conflict, beam_module_bad_string) -- transcribe
   them as this increment's trybuild matrix; the other 4 landed with
   the codec derive. [M]
+  STATUS 2026-07-12: LANDED. dreamvm-nif imports module (NoError /
+  ImportError<E> / ImportInfraError / BeamImportRegistration +
+  inventory / the doc-hidden ImportHost seam) + the derive macros +
+  the 5-case trybuild matrix; boot/reload validation over an abstract
+  exports oracle (validate_registered_imports, revalidate_module, the
+  dangling-imports table, DREAM_STRICT_IMPORTS); Node implements
+  ImportHost (eval rung, real-.beam round trip green). ADJUDICATED at
+  the wrapper seam: 06's uniform `rules::f(env, ..)` call site is not
+  realizable on landed seams (no in-scheduler Env::eval verb; no
+  Env-holding inline author home until Phase D), so the wrapper is
+  generic over ImportHost -- Node serves the eval rung today, a
+  future Env host drops in unchanged. Undef is classified
+  STRUCTURALLY at the boundary ({undef, [{M,F,_,_}|_]} naming the
+  import's own target; a reason merely containing "undefined" or a
+  deeper undef inside the callee stays Crashed), and the eval-apply
+  trampoline now mints the OTP undef shape (build_undef_reason)
+  instead of a bare atom. NAMED RESIDUALS (mechanism landed + tested;
+  invocation is the follow-up): (a) the daemon-boot call to
+  validate_registered_imports + the reload driver's revalidate_module
+  / STRICT-refuse wiring land with the first daemon-side #[import]
+  consumer -- E1 assembly makes the inventory real, and proving the
+  boot-phase ordering (validation must run after code loading can
+  answer export queries) needs that consumer; wiring it blind risks a
+  wrong-phase no-op that LOOKS wired. (b) The business-error wire
+  protocol for ImportError::Business is deliberately unpinned (06
+  names no {ok,_}/{error,_} convention; inventing one here would
+  fork the design doc). (c) A live-reload end-to-end test needs a
+  HeadlessVm reload API. (d) The inline-rung's in-process execution
+  end-to-end rides the Phase-D Env-holding author home.
 - **C5 R6 + `#[import(inline)]`.** The catchable
   `{inline_apply_suspended, MFA}` fault landing WITH the first inline
   consumer; both-profiles test. [S]
+  STATUS 2026-07-12: LANDED (the R6 half). The dormant
+  apply_fun_interp_fault_fallback (debug_assert + release
+  system_limit) is replaced by the catchable
+  error:{inline_apply_suspended, {M,F,A}} naming the offending
+  callee, identical in both profiles; both apply_fun_inner fault
+  sites carry the closure MFA. #[import(inline)] is macro-wired and
+  R6-guarded; its end-to-end execution proof rides residual (d)
+  above.
 - **C6 Coverage wraps** (each independent): persistent_term read [XS];
   fun-handle apply exposure [XS]; `register`/`whereis` verbs [S];
   runtime process flags (trap_exit toggle, priority) [S]; Logger
