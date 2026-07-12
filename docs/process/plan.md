@@ -272,29 +272,56 @@ verified+claimed; the interp-L7 native_info home APPROVED;
 residuals = the E3-completion brief). Named D3 tail (all
 registered): pg headless-host increment (3b), fiber eval verb,
 event-driven wake, monitor-DOWN e2e, D-tier arming-verb classify
-tripwire. **E3 CLOSED + THE QUALITY LOOP'S CROWN (2026-07-12 morning):**
-E3-completion landed (native_info on the interp-L7 home; the
-introspection twin over new SubstrateQuery variants with
-shared-structs-in-bif-traits non-divergence; derive(Inspect) +
-get_state over the real sys transport; fiber render arm = named
-residual on the deferred effect tier). The env-fragile CLASS AUDIT
-landed (9 members hardened/right-sized incl. 2 caught pre-emptively;
-the shared truncation-aware diff helper; wait-until-dead sampling;
-no-retries bar held) -- and its helper's FIRST OUTING caught a REAL
-substrate bug: the trap-seam TOCTOU (finish_slot_trap's intra-poll
-slot/is_finished window discarded real offload results under
-contention, synthesizing spurious {error,closed} -- dets laundered
-it to phantom eof and its corruption detectors flagged healthy
-files; ONE fix explains the whole mnesia flake family). FIXED
-(7c8d3fee: poll_slot re-check-after-finished, deterministic
-window-injection test, 96/96 reproducers) -- ALL offloaded I/O
-(socket/ssl/pg/prim_file) was exposed pre-fix; environmental-flake
-lore predating the fix is RETIRED. NEXT: E3b lane (stability tiers
--> reference page + sealed enforcement); **E5 = fable orchestrates**
-(the Tokenboard acceptance, 09-acceptance.md); Phase F (F1 fable
-semantics + F2); then the known-issues register + the QoL ladder
-(backlog section 1 -- the owner's test-ergonomics program: eval
-rung, file-free in-memory compile, erl_beam!/ex_eval! macros).
+tripwire. **THE REACHABILITY DAY (2026-07-12).** E3/E3b closed, the env-fragile
+class audit landed, and then E5 Stage 1 -- building the acceptance demo
+HONESTLY -- exposed the milestone's real state and two VM bugs:
+
+1. **THE REACHABILITY GAP (found, then CLOSED same day).** Every native
+   substrate v0.8 built was reachable ONLY from the Rust embedding API's
+   in-process Scheduler; the shipped daemon could not host a native
+   process at all (no spawn path, no retained handle, and NO `wants_env`
+   -- every `Env::new_bif` call site in the workspace was inside
+   `#[cfg(test)]`). Five of eight acceptance elements, INCLUDING the
+   gating one, were structurally impossible. CLOSED by lane-reach:
+   `wants_env` (the interp now builds a real `Env` at its process-BIF
+   dispatch site -- the FIRST production `Env` in the project's history;
+   forced to `dyn EnvOps` by the layer DAG, which is stronger: a body
+   that cannot NAME a suspend verb cannot misuse one), plus the daemon
+   native-spawn seam (inventory child-type registry +
+   `dreamvm:spawn_native/2,3` start_link-shaped + `native_types/0`,
+   installed at boot). Then E1's last mile: `dreamvm build`'s generated
+   crate could NEVER have resolved (registry pin vs publish=false); it
+   now does, with the `cargo generate-lockfile` test E1 shipped without.
+2. **BEAM-COMPAT VIOLATION, FIXED:** `exit(Pid, kill)` on a trap-parked
+   process RESUMED it with `{error, closed}` as the BIF's return value,
+   so its CONTINUATION ran (the demo's killed job `send`-ed to a
+   LiveView from beyond the grave). Both call sites gated on
+   `has_pending_observable_exit()`, which never distinguished
+   `ExitReason::Kill`. Fixed (59dc57e9): fatal signals apply the exit
+   immediately, no resume; the trappable poll-once path is preserved
+   exactly (a third test pins the fix does not over-reach).
+3. **The trap-seam TOCTOU, FIXED** (7c8d3fee): the shared slot+wake
+   discipline's intra-poll window discarded REAL offload results under
+   contention and synthesized spurious `{error, closed}` -- dets
+   laundered it to phantom `eof` and flagged HEALTHY files. ONE fix
+   explained the whole mnesia flake family. Found because the class
+   audit's truncation-aware diff helper captured the stderr.
+
+E5 Stage 1 LANDED elements 1+3 (ex_tokenize's byte-identical Elixir
+wrapper + dirty-CPU tokenizer with cooperative cancel, through a real
+Phoenix LiveView with observable in-flight counts) -- the first
+end-to-end native seam in a SHIPPED-SHAPE daemon.
+
+NEXT: **lane-e5s1b** (in flight): acceptance ELEMENT 2 -- a Rust
+gen_server supervised from the Elixir tree, GenServer.call'd from
+LiveView, with the supervisor-restart beat. Then E5 Stage 2
+(observability panel + fiber presence) and Stage 3 (3-node survival
+beats); the gate-evidence pack; Phase F; then the known-issues register
++ the QoL/test-ergonomics ladder (backlog section 1).
+
+PROCESS LESSON (durable): the readiness audit read increments as
+"landed" without asking REACHABLE FROM WHERE. A substrate proven only
+under an in-process test Scheduler is not shipped to the operator.
 
 **Model routing (session orchestrator = fable).** Ceiling-or-horizon
 items stay in the orchestrator loop or go to fable subagents:
