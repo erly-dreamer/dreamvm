@@ -8395,8 +8395,11 @@ async fn run_until_signal(
         //     ACK), and `notify_local_exit` reads the `dist_links` entry that
         //     `send_unlink` would otherwise remove first.
         flush_pending_dist_links(node, scheduler).await;
-        flush_pending_dist_sends(node, scheduler).await;
+        // A gen_call queues its process monitor before its request send. Keep
+        // that signal order on the wire so a fast remote exit/reply cannot race
+        // ahead of monitor installation.
         flush_pending_dist_monitors(node, scheduler).await;
+        flush_pending_dist_sends(node, scheduler).await;
         flush_pending_dist_demonitors(node, scheduler).await;
         flush_pending_dist_exits(node, scheduler).await;
         // Spawn-reply replies (which insert the connection-level
@@ -8960,8 +8963,8 @@ async fn serve_on_demand_dist_step(dist: &mut OnDemandDist, scheduler: &mut Sche
     // `erts_dsig_send_link` at dist.c:1453), and the spawn-reply-before-link-
     // exit ordering is load-bearing (see run_until_signal).
     flush_pending_dist_links(node, scheduler).await;
-    flush_pending_dist_sends(node, scheduler).await;
     flush_pending_dist_monitors(node, scheduler).await;
+    flush_pending_dist_sends(node, scheduler).await;
     flush_pending_dist_demonitors(node, scheduler).await;
     flush_pending_dist_exits(node, scheduler).await;
     flush_pending_dist_spawn_requests(node, scheduler).await;

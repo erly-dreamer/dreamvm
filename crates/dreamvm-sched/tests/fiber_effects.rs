@@ -29,7 +29,8 @@ use std::time::Duration;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_fiber::{
-    DEFAULT_STACK_BYTES, Deadline, Fiber, FiberBuild, FiberFuture, FiberOutcome, normal_result_term,
+    CallError, DEFAULT_STACK_BYTES, Deadline, Fiber, FiberBuild, FiberFuture, FiberOutcome,
+    normal_result_term,
 };
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_messaging::{Delivery, Request, classify};
@@ -270,6 +271,338 @@ fn fiber_remote_send_uses_the_distribution_queue() {
     let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
         .expect("the fiber resumes after queueing the send");
     assert_eq!(reason, ExitReason::Normal);
+}
+
+#[test]
+fn fiber_remote_call_uses_distribution_monitor_and_send_queues() {
+    let (mut sched, sibling_mod) = build_fiber_sched();
+    let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
+    let remote = erly_symbols::Pid::new(erly_symbols::Atom::known("peer@host"), 42, 0, 1);
+    let remote_for_fiber = remote.clone();
+
+    let fiber_pid = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("remote-call"), move |fib| {
+            let pong = fib
+                .call(remote_for_fiber, Ping { seq: 7 }, Deadline::infinity())
+                .expect("a concrete remote pid is a routable call target");
+            assert_eq!(pong, Pong { seq: 7 });
+            Ok(normal_result_term())
+        })
+        .expect("stack alloc"),
+    );
+
+    for _ in 0..20_000 {
+        let _ = sched.run_one();
+        if !sched.process_table().pending_dist_monitors.is_empty()
+            && !sched.process_table().pending_dist_sends.is_empty()
+        {
+            break;
+        }
+    }
+
+    let monitors = sched.process_table_mut().take_pending_dist_monitors();
+    assert_eq!(monitors.len(), 1, "one distributed monitor must be queued");
+    assert_eq!(monitors[0].watcher, fiber_pid);
+    assert_eq!(monitors[0].target, remote);
+
+    let sends = sched.process_table_mut().take_pending_dist_sends();
+    assert_eq!(
+        sends.len(),
+        1,
+        "one distributed request send must be queued"
+    );
+    assert_eq!(sends[0].from, fiber_pid);
+    assert!(
+        matches!(&sends[0].target, DistSendTarget::Pid(pid) if pid == &remote),
+        "the request must target the monitored remote pid"
+    );
+
+    let reply = Term::tuple2(
+        Term::reference(dreamvm_term::Ref::new(monitors[0].ref_.clone())),
+        dreamvm_nif::encode_owned_to_term(Pong { seq: 7 }),
+    );
+    assert!(
+        sched.process_table_mut().deliver_routed(&fiber_pid, reply),
+        "the correlated remote reply must reach the parked fiber"
+    );
+
+    let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
+        .expect("the remote call must resume on its reply");
+    assert_eq!(reason, ExitReason::Normal);
+    let demonitors = sched.process_table_mut().take_pending_dist_demonitors();
+    assert_eq!(demonitors.len(), 1, "reply cleanup must queue DEMONITOR_P");
+    assert_eq!(demonitors[0].target, remote);
+    assert_eq!(demonitors[0].ref_, monitors[0].ref_);
+}
+
+#[test]
+fn fiber_remote_call_timeout_cancels_unflushed_monitor_and_request() {
+    let (mut sched, sibling_mod) = build_fiber_sched();
+    let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
+    let remote = erly_symbols::Pid::new(erly_symbols::Atom::known("peer@host"), 43, 0, 1);
+
+    let fiber_pid = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("remote-timeout"), move |fib| {
+            assert!(matches!(
+                fib.call(remote, Ping { seq: 8 }, Deadline::ms(0)),
+                Err(CallError::Timeout)
+            ));
+            Ok(normal_result_term())
+        })
+        .expect("stack alloc"),
+    );
+
+    let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
+        .expect("the zero-deadline call must time out");
+    assert_eq!(reason, ExitReason::Normal);
+    assert!(
+        sched.process_table().pending_dist_monitors.is_empty(),
+        "an unflushed monitor must be removed on timeout"
+    );
+    assert!(
+        sched.process_table().pending_dist_sends.is_empty(),
+        "an unflushed request must be removed on timeout"
+    );
+    assert!(
+        sched.process_table().pending_dist_demonitors.is_empty(),
+        "a monitor that never reached distribution needs no DEMONITOR_P"
+    );
+}
+
+#[test]
+fn fiber_remote_call_timeout_after_flush_queues_demonitor_and_clears_monitor() {
+    let (mut sched, sibling_mod) = build_fiber_sched();
+    let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
+    let remote = erly_symbols::Pid::new(erly_symbols::Atom::known("peer@host"), 46, 0, 1);
+
+    let fiber_pid = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("remote-timeout-flushed"), move |fib| {
+            assert!(matches!(
+                fib.call(remote, Ping { seq: 11 }, Deadline::ms(0)),
+                Err(CallError::Timeout)
+            ));
+            // Stay alive after cleanup so the test can inspect monitors_out.
+            let _ = fib.recv::<u32>();
+            Ok(normal_result_term())
+        })
+        .expect("stack alloc"),
+    );
+
+    for _ in 0..20_000 {
+        let _ = sched.run_one();
+        if !sched.process_table().pending_dist_monitors.is_empty() {
+            break;
+        }
+    }
+    let monitor = sched
+        .process_table_mut()
+        .take_pending_dist_monitors()
+        .pop()
+        .expect("remote monitor queued");
+    assert_eq!(
+        sched.process_table_mut().take_pending_dist_sends().len(),
+        1,
+        "the request queue is drained with the monitor"
+    );
+
+    let mut parked_after_timeout = false;
+    for _ in 0..20_000 {
+        let _ = sched.run_one();
+        if sched.process_table().get(&fiber_pid).is_some_and(|proc| {
+            matches!(
+                proc.fiber_park(),
+                Some(dreamvm_process::FiberPark::RecvAny { .. })
+            )
+        }) {
+            parked_after_timeout = true;
+            break;
+        }
+    }
+    assert!(
+        parked_after_timeout,
+        "the fiber must continue after timeout"
+    );
+    let caller = sched
+        .process_table()
+        .get(&fiber_pid)
+        .expect("fiber remains alive");
+    assert!(
+        !caller
+            .rare_opt()
+            .is_some_and(|rare| rare.monitors_out.contains_key(&monitor.ref_)),
+        "timeout cleanup must remove the local monitors_out entry"
+    );
+    let demonitors = sched.process_table_mut().take_pending_dist_demonitors();
+    assert_eq!(demonitors.len(), 1, "one DEMONITOR_P must be queued");
+    assert_eq!(demonitors[0].ref_, monitor.ref_);
+}
+
+#[test]
+fn fiber_remote_call_noconnection_down_clears_without_redundant_demonitor() {
+    let (mut sched, sibling_mod) = build_fiber_sched();
+    let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
+    let remote = erly_symbols::Pid::new(erly_symbols::Atom::known("peer@host"), 44, 0, 1);
+    let remote_for_body = remote.clone();
+
+    let fiber_pid = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("remote-down"), move |fib| {
+            match fib.call(remote_for_body, Ping { seq: 9 }, Deadline::infinity()) {
+                Err(CallError::ServerDown(reason)) => assert!(
+                    matches!(reason.as_term().view(), ReprView::Atom(a) if a.atom().as_str() == "noconnection")
+                ),
+                other => panic!("expected noconnection ServerDown, got {other:?}"),
+            }
+            Ok(normal_result_term())
+        })
+        .expect("stack alloc"),
+    );
+
+    for _ in 0..20_000 {
+        let _ = sched.run_one();
+        if !sched.process_table().pending_dist_monitors.is_empty() {
+            break;
+        }
+    }
+    let monitor = sched
+        .process_table_mut()
+        .take_pending_dist_monitors()
+        .pop()
+        .expect("remote monitor queued");
+    let _request = sched.process_table_mut().take_pending_dist_sends();
+    let down = Term::tuple(vec![
+        atom_b(b"DOWN"),
+        Term::reference(dreamvm_term::Ref::new(monitor.ref_.clone())),
+        atom_b(b"process"),
+        Term::pid(DreamPid::new(remote)),
+        atom_b(b"noconnection"),
+    ]);
+    assert!(sched.process_table_mut().deliver_routed(&fiber_pid, down));
+
+    let (reason, _) =
+        drive_until_exit(&mut sched, &fiber_pid, 200_000).expect("the DOWN must resume the fiber");
+    assert_eq!(reason, ExitReason::Normal);
+    assert!(
+        sched.process_table().pending_dist_demonitors.is_empty(),
+        "a one-shot DOWN has already deactivated the remote monitor"
+    );
+}
+
+#[test]
+fn fiber_remote_call_surfaces_remote_exit_reason() {
+    let (mut sched, sibling_mod) = build_fiber_sched();
+    let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
+    let remote = erly_symbols::Pid::new(erly_symbols::Atom::known("peer@host"), 47, 0, 1);
+    let remote_for_body = remote.clone();
+
+    let fiber_pid = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("remote-exit"), move |fib| {
+            match fib.call(remote_for_body, Ping { seq: 12 }, Deadline::infinity()) {
+                Err(CallError::ServerDown(reason)) => assert!(
+                    matches!(reason.as_term().view(), ReprView::Atom(a) if a.atom().as_str() == "shutdown")
+                ),
+                other => panic!("expected remote ServerDown(shutdown), got {other:?}"),
+            }
+            Ok(normal_result_term())
+        })
+        .expect("stack alloc"),
+    );
+
+    for _ in 0..20_000 {
+        let _ = sched.run_one();
+        if !sched.process_table().pending_dist_monitors.is_empty() {
+            break;
+        }
+    }
+    let monitor = sched
+        .process_table_mut()
+        .take_pending_dist_monitors()
+        .pop()
+        .expect("remote monitor queued");
+    let _request = sched.process_table_mut().take_pending_dist_sends();
+    let down = Term::tuple(vec![
+        atom_b(b"DOWN"),
+        Term::reference(dreamvm_term::Ref::new(monitor.ref_)),
+        atom_b(b"process"),
+        Term::pid(DreamPid::new(remote)),
+        atom_b(b"shutdown"),
+    ]);
+    assert!(sched.process_table_mut().deliver_routed(&fiber_pid, down));
+
+    let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
+        .expect("the remote exit DOWN must resume the fiber");
+    assert_eq!(reason, ExitReason::Normal);
+}
+
+#[test]
+fn dropping_parked_remote_call_removes_unflushed_distribution_work() {
+    let (mut sched, sibling_mod) = build_fiber_sched();
+    let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
+    let remote = erly_symbols::Pid::new(erly_symbols::Atom::known("peer@host"), 45, 0, 1);
+
+    let fiber_pid = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("remote-drop"), move |fib| {
+            let _ = fib.call::<Ping>(remote, Ping { seq: 10 }, Deadline::infinity());
+            Ok(normal_result_term())
+        })
+        .expect("stack alloc"),
+    );
+    for _ in 0..20_000 {
+        let _ = sched.run_one();
+        if !sched.process_table().pending_dist_monitors.is_empty() {
+            break;
+        }
+    }
+    assert!(!sched.process_table().pending_dist_sends.is_empty());
+    sched
+        .process_table_mut()
+        .exit_process(&fiber_pid, ExitReason::Kill);
+    assert!(sched.process_table().pending_dist_monitors.is_empty());
+    assert!(sched.process_table().pending_dist_sends.is_empty());
+}
+
+#[test]
+fn dropping_parked_remote_call_after_flush_queues_demonitor() {
+    let (mut sched, sibling_mod) = build_fiber_sched();
+    let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
+    let remote = erly_symbols::Pid::new(erly_symbols::Atom::known("peer@host"), 48, 0, 1);
+
+    let fiber_pid = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("remote-drop-flushed"), move |fib| {
+            let _ = fib.call::<Ping>(remote, Ping { seq: 13 }, Deadline::infinity());
+            Ok(normal_result_term())
+        })
+        .expect("stack alloc"),
+    );
+    for _ in 0..20_000 {
+        let _ = sched.run_one();
+        if !sched.process_table().pending_dist_monitors.is_empty() {
+            break;
+        }
+    }
+    let monitor = sched
+        .process_table_mut()
+        .take_pending_dist_monitors()
+        .pop()
+        .expect("remote monitor queued");
+    assert_eq!(sched.process_table_mut().take_pending_dist_sends().len(), 1);
+
+    sched
+        .process_table_mut()
+        .exit_process(&fiber_pid, ExitReason::Kill);
+    assert!(
+        sched.process_table().get(&fiber_pid).is_none(),
+        "the dropped fiber leaves no parked caller"
+    );
+    let demonitors = sched.process_table_mut().take_pending_dist_demonitors();
+    assert_eq!(demonitors.len(), 1, "one DEMONITOR_P must be queued");
+    assert_eq!(demonitors[0].ref_, monitor.ref_);
 }
 
 /// Read the `$gen_call` envelope from `server`'s mailbox, and answer it to

@@ -351,7 +351,8 @@ defects and warts.
   verbs do -- each records an effect `Desire` and yields, and the poll
   wrap resolves it with the process's real VM access (D3 inc 6). LANDED:
   `self_pid` (cached), `send` (local and remote pids plus local names), the marquee
-  `call` (the gen_call wire-out -- mint ref, monitor, `{'$gen_call',
+  `call` (local or remote concrete pids plus local names; the gen_call wire-out
+  -- mint ref, monitor, `{'$gen_call',
   {self, Mref}, Req}` send, A5 reply await, post-reply demonitor -- all
   hand-rolled scheduler-side, exactly as `gen_call_send` would against an
   `Env`), `multi_call` (a scheduler-side scatter/gather; no standalone
@@ -370,8 +371,9 @@ defects and warts.
   `demonitor`/timers and `monitor_nodes`/`trap_signal` as standalone
   fiber verbs, and the Env-pole `reply` (03 keeps it out -- a fiber
   replies via a captured `Node`'s `ReplyTo::reply_via`). `multi_call`/
-  `pg_monitor` remain local pid/name-addressed via the plain-Mref scatter;
-  remote call monitoring and the resolver-addressed grammar are follow-ups.
+  `pg_monitor` remain local pid/name-addressed via the plain-Mref scatter.
+  Resolver-addressed `call` destinations (`{Name, Node}`, `global`, and `via`)
+  remain unavailable; use a concrete remote pid.
   The pg HEADLESS-host half
   (P6 mint-first + `HostExitRoute` + the persistent scheduler boot-install
   + the `PgHostEvents` drain + the A1 panic->exit closure) is CONFIRMED

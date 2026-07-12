@@ -58,14 +58,17 @@ Fiber processes also use off-heap message queues for the same ownership reason.
 - `sleep`;
 - a cached `self_pid` query;
 - fire-and-forget `send` to local or remote pids and local registered names;
-- typed local `call` and `multi_call`;
+- typed `call` to local or remote pids and local names;
+- typed local `multi_call`;
 - `pg_monitor`, including typed membership updates through `Delivery`.
 
 `send` hands remote pid delivery to the scheduler's normal distribution queue.
-Remote calls are not implemented yet because they also require distributed
-monitor and demonitor cleanup. Resolver-backed destinations such as
-`{global, Name}`, `{via, Module, Name}`, and `{Name, Node}` are also not
-available from a fiber.
+`call` uses the same distributed monitor, send, reply-correlation, and
+demonitor paths as BEAM code. A peer disconnect or remote process exit returns
+`CallError::ServerDown` with the owned BEAM reason; a deadline returns
+`CallError::Timeout`. Resolver-backed destinations such as `{global, Name}`,
+`{via, Module, Name}`, and `{Name, Node}` are not available from a fiber because
+the fiber surface cannot run their resolver contracts. Use a concrete pid.
 
 Standalone monitor, demonitor, eval, and node-monitoring methods remain
 missing. A fiber can answer a received call through a captured `Node` and
@@ -76,7 +79,9 @@ missing. A fiber can answer a received call through a captured `Node` and
 The body returns `Result<(), ExitReason>`. `Ok(())` exits normally; an error
 becomes the process exit reason. A panic is caught at the fiber boundary and
 becomes `{rust_panic, Message}`. Dropping a suspended fiber forces the coroutine
-to unwind so Rust destructors run.
+to unwind so Rust destructors run. An unflushed remote call is removed from the
+distribution monitor and request queues. Once sent, normal process-exit cleanup
+demonitors the remote target.
 
 The spawn handshake acknowledges initialization at the first receive operation
 or body completion. A panic or error before that point is returned to the
@@ -129,7 +134,8 @@ fibers or its own scheduler.
   ownership across suspension, panic conversion, and thread-affine drop.
 - `crates/dreamvm-sched/tests/fiber_integration.rs` covers bootstrap and process
   lifecycle on a real scheduler.
-- `crates/dreamvm-sched/tests/fiber_effects.rs` covers local calls, local and
-  remote sends, scatter/gather, and pg subscription behavior.
+- `crates/dreamvm-sched/tests/fiber_effects.rs` covers local and remote calls,
+  terminal-path monitor cleanup, local and remote sends, scatter/gather, and pg
+  subscription behavior.
 - Host-runtime process-tier tests cover spawn handshakes, timeouts, links,
   replies, and failure propagation through the public API.

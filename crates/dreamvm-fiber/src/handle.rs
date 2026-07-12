@@ -97,7 +97,7 @@ impl std::error::Error for RecvTimeout {}
 /// surface.
 ///
 /// [`Fiber::send`] accepts local and remote pids plus locally registered names.
-/// [`Fiber::call`] currently accepts local pids and locally registered names.
+/// [`Fiber::call`] accepts local or remote pids and locally registered names.
 /// Resolver-backed destinations (`{name, node}`, `{global, _}`, and
 /// `{via, _, _}`) are not available from a fiber yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,11 +114,11 @@ impl std::error::Error for UnroutableDest {}
 /// Why a [`Fiber::call`] did not return a reply.
 #[derive(Debug)]
 pub enum CallError {
-    /// The destination is not a local pid or locally registered name.
+    /// The destination is not a concrete pid or locally registered name.
     Unroutable(UnroutableDest),
-    /// The server was not a monitorable local process (`noproc`), or it exited
-    /// mid-call carrying `reason` (the gen_call `DOWN`). The reason term is
-    /// owned (detached off-heap).
+    /// The server could not be monitored (`noproc` or `noconnection`), or it
+    /// exited mid-call carrying `reason` (the gen_call `DOWN`). The reason term
+    /// is owned (detached off-heap).
     ServerDown(OffHeapTerm),
     /// The reply arrived but did not decode into `R::Reply` (a protocol
     /// mismatch -- the server answered a shape the caller does not expect).
@@ -355,7 +355,14 @@ impl<'y> Fiber<'y> {
     /// resolve scheduler-side, on the same A5 `mailbox_await` machinery
     /// `recv_refs` rides (ADR 0033). A dead / unmonitorable server is
     /// [`CallError::ServerDown`] (via the monitor `DOWN`), not a hang; the
-    /// deadline arm is [`CallError::Timeout`].
+    /// deadline arm is [`CallError::Timeout`]. For a remote pid, `noconnection`
+    /// and the remote exit reason are preserved in `ServerDown`.
+    ///
+    /// # Cancellation
+    ///
+    /// If the containing fiber is dropped while parked, an unflushed monitor
+    /// and request are removed together. After distribution has accepted the
+    /// call, ordinary process-exit cleanup sends the remote demonitor.
     pub fn call<R: Request>(
         &mut self,
         dest: impl IntoDest,
@@ -363,7 +370,7 @@ impl<'y> Fiber<'y> {
         deadline: Deadline,
     ) -> Result<R::Reply, CallError> {
         let server = self
-            .local_call_dest_to_term(dest.into_dest())
+            .call_dest_to_term(dest.into_dest())
             .map_err(CallError::Unroutable)?;
         let req = encode_owned_to_term(req);
         let reply = self.gen_call_raw(server, req, deadline)?;
@@ -518,12 +525,9 @@ impl<'y> Fiber<'y> {
         }
     }
 
-    fn local_call_dest_to_term(&mut self, dest: Dest) -> Result<Term, UnroutableDest> {
+    fn call_dest_to_term(&self, dest: Dest) -> Result<Term, UnroutableDest> {
         match dest {
-            Dest::Pid(pid) if pid.node() == self.self_pid().node() => {
-                Ok(Term::pid(DreamPid::new(pid)))
-            }
-            Dest::Pid(_) => Err(UnroutableDest),
+            Dest::Pid(pid) => Ok(Term::pid(DreamPid::new(pid))),
             Dest::Name(name) => Ok(Term::atom(name)),
             Dest::NameOnNode(..) | Dest::Global(_) | Dest::Via(..) => Err(UnroutableDest),
         }

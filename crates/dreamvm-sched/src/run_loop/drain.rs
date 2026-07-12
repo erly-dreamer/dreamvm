@@ -4839,13 +4839,19 @@ impl Scheduler {
                         // (and a racing DOWN is scrubbed). A `DOWN` match already
                         // consumed the monitor, so the flush is a harmless no-op
                         // there.
-                        self.table
-                            .demonitor(pid, &server, &MonitorRef(reply_ref), true);
-                        Some(gen_call_reply_outcome(unwrap_ok_reply(reply)))
+                        let reply = unwrap_ok_reply(reply);
+                        let monitor_fired = is_gen_call_down(&reply);
+                        self.cleanup_fiber_gen_call_monitor(
+                            pid,
+                            &server,
+                            reply_ref,
+                            true,
+                            !monitor_fired,
+                        );
+                        Some(gen_call_reply_outcome(reply))
                     }
                     Some(MailboxAwaitResolution::TimedOut) => {
-                        self.table
-                            .demonitor(pid, &server, &MonitorRef(reply_ref), true);
+                        self.cleanup_fiber_gen_call_monitor(pid, &server, reply_ref, true, true);
                         Some(Resume::TimedOut)
                     }
                     // Still waiting: re-park unchanged.
@@ -5025,9 +5031,10 @@ impl Scheduler {
     /// `dreamvm_messaging::gen_call_send` would against an `Env` (the poller has
     /// no `Env`, but it holds `&mut Scheduler`): mint the correlation ref,
     /// monitor `server_pid`, and send OTP's local-infinity plain-ref
-    /// `{'$gen_call', {caller, Mref}, Req}` envelope. Returns the correlation ref
-    /// (the reply tag / `DOWN` ref), or `None` if the server is not a monitorable
-    /// local process (nothing to await).
+    /// `{'$gen_call', {caller, Mref}, Req}` envelope. Remote pids use the same
+    /// pending distribution monitor/send queues as BEAM `monitor/2` and `!`.
+    /// Returns the correlation ref (the reply tag / `DOWN` ref), or `None` if a
+    /// local server is not monitorable (nothing to await).
     fn wire_out_gen_call(
         &mut self,
         caller: &ErlPid,
@@ -5038,7 +5045,27 @@ impl Scheduler {
         let (lo, hi) = dreamvm_term::ref_counter_words(counter);
         let node = self.table.local_node().clone();
         let mref = ErlRef::new(node, 0, &[lo, hi, 0]).expect("fresh monitor ref: valid words");
-        self.table.monitor(caller, server_pid, mref.clone())?;
+        let remote = server_pid.node() != self.table.local_node();
+        if remote {
+            let caller_proc = self.table.get_mut(caller)?;
+            caller_proc
+                .rare_mut()
+                .monitors_out
+                .insert(mref.clone(), server_pid.clone());
+            self.table.pending_dist_monitors.push(PendingDistMonitor {
+                target_node: server_pid.node().as_str().to_owned(),
+                watcher: caller.clone(),
+                target: server_pid.clone(),
+                ref_: mref.clone(),
+                watched_name: None,
+            });
+            // The per-VM connect state deduplicates this request and ignores an
+            // already-connected peer. The daemon drains it before the monitor
+            // and request queues.
+            dreamvm_bif_erlang::lifecycle::enqueue_auto_connect(server_pid.node().as_str());
+        } else {
+            self.table.monitor(caller, server_pid, mref.clone())?;
+        }
         // {'$gen_call', {self(), Mref}, Req}
         let from = Term::tuple2(
             Term::pid(DreamPid::new(caller.clone())),
@@ -5046,8 +5073,47 @@ impl Scheduler {
         );
         let gen_call = Term::atom(erly_symbols::Atom::known("$gen_call"));
         let envelope = Term::tuple3(gen_call, from, req);
-        self.table.send(server_pid, envelope);
+        if remote {
+            let target = Term::pid(DreamPid::new(server_pid.clone()));
+            // A concrete remote pid takes the ordinary distribution send path,
+            // preserving tracing and transport behavior. The monitor queue is
+            // appended first, matching `gen:call`'s monitor-before-send order.
+            let _ = self.table.deliver_send(caller, &target, &envelope, true);
+        } else {
+            self.table.send(server_pid, envelope);
+        }
         Some(mref)
+    }
+
+    /// Tear down one fiber call monitor. A live remote monitor needs an
+    /// outbound `DEMONITOR_P`; a matched remote `DOWN` is already one-shot and
+    /// only needs observer-side cleanup. Local calls stay on the ordinary table
+    /// demonitor path.
+    fn cleanup_fiber_gen_call_monitor(
+        &mut self,
+        caller: &ErlPid,
+        server: &ErlPid,
+        mref: ErlRef,
+        flush: bool,
+        notify_remote: bool,
+    ) {
+        let remote = server.node() != self.table.local_node();
+        let cancelled_before_flush = remote
+            && self
+                .table
+                .cancel_pending_dist_gen_call(caller, server, &mref);
+        if notify_remote && remote && !cancelled_before_flush {
+            self.table
+                .pending_dist_demonitors
+                .push(PendingDistDemonitor {
+                    target_node: server.node().as_str().to_owned(),
+                    watcher: caller.clone(),
+                    target: server.clone(),
+                    ref_: mref.clone(),
+                });
+        }
+        self.table
+            .demonitor(caller, server, &MonitorRef(mref), flush);
     }
 
     /// Install the A5 `mailbox_await` scan for `pid` watching exactly `refs` (no
@@ -5152,16 +5218,13 @@ impl Scheduler {
         }
     }
 
-    /// Resolve a fiber `send`/`call` destination term to a local pid, or `None`
-    /// if it is remote or names nothing live. The public fiber verbs reject
-    /// remote pids before recording a desire; the locality check here keeps the
-    /// scheduler boundary defensive.
+    /// Resolve a fiber `send`/`call` destination term to a concrete pid. Direct
+    /// pids may be local or remote; registered-name atoms are deliberately
+    /// local-only because this surface has no resolver for `{Name, Node}`,
+    /// `global`, or `via` destinations.
     fn resolve_fiber_dest(&self, dest: &Term) -> Option<ErlPid> {
         match dest.view() {
-            ReprView::Pid(p) if p.inner().node() == self.table.local_node() => {
-                Some(p.inner().clone())
-            }
-            ReprView::Pid(_) => None,
+            ReprView::Pid(p) => Some(p.inner().clone()),
             ReprView::Atom(a) => {
                 let idx = AtomIndex::pack(a.atom().clone(), 0, 0);
                 match self.table.whereis_name(&idx)? {
@@ -6256,6 +6319,15 @@ fn gen_call_reply_outcome(msg: Term) -> Resume {
     // Defensive: a ref-matched message of an unexpected shape -- hand it back as
     // the reply body rather than dropping it.
     Resume::Message(msg)
+}
+
+fn is_gen_call_down(msg: &Term) -> bool {
+    matches!(
+        msg.view(),
+        ReprView::Tuple(elems)
+            if elems.len() == 5
+                && matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "DOWN")
+    )
 }
 
 /// A `multi_call` gather match: which correlation ref answered, and how.

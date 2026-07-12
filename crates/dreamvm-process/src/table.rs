@@ -94,8 +94,8 @@ use crate::live_set::SharedLiveSet;
 use crate::name_registry::SharedNameRegistry;
 use crate::pid_gen::PidGenerator;
 use crate::process::{
-    ExitStatusReason, MsgToken, PendingIntrospect, Process, ProcessPriority, ProcessStatus,
-    SeqTraceToken, SpawnDefaultsStore, SpawnIntent, SpawnOpts, TrapFuture,
+    ExitStatusReason, FiberPark, MsgToken, PendingIntrospect, Process, ProcessPriority,
+    ProcessStatus, SeqTraceToken, SpawnDefaultsStore, SpawnIntent, SpawnOpts, TrapFuture,
     process_status_atom_name,
 };
 use crate::signal_queue::Signal;
@@ -430,6 +430,31 @@ fn detach_remote_msg(msg: &Term) -> Term {
     {
         msg.clone()
     }
+}
+
+fn pending_gen_call_matches(
+    send: &PendingDistSend,
+    caller: &ErlPid,
+    server: &ErlPid,
+    reply_ref: &ErlRef,
+) -> bool {
+    if send.from != *caller || !matches!(&send.target, DistSendTarget::Pid(pid) if pid == server) {
+        return false;
+    }
+    let ReprView::Tuple(envelope) = send.msg.view() else {
+        return false;
+    };
+    if envelope.len() != 3
+        || !matches!(envelope[0].view(), ReprView::Atom(a) if a.atom().as_str() == "$gen_call")
+    {
+        return false;
+    }
+    let ReprView::Tuple(from) = envelope[1].view() else {
+        return false;
+    };
+    from.len() == 2
+        && matches!(from[0].view(), ReprView::Pid(pid) if pid.inner() == caller)
+        && matches!(from[1].view(), ReprView::Ref(r) if r.inner() == reply_ref)
 }
 
 fn trace_send(caller: &ErlPid, to: &Term, local_node: &erly_symbols::Atom) {
@@ -2184,6 +2209,28 @@ impl ProcessTable {
     /// `local_monitors` table for later DOWN delivery.
     pub fn take_pending_dist_monitors(&mut self) -> Vec<PendingDistMonitor> {
         std::mem::take(&mut self.pending_dist_monitors)
+    }
+
+    /// Cancel a distributed gen_call that has not reached the daemon yet.
+    /// Returns `true` when the matching monitor was still pending and removes
+    /// both that monitor and its correlated request send. Once the monitor has
+    /// drained, the caller must use the ordinary distributed demonitor path.
+    pub fn cancel_pending_dist_gen_call(
+        &mut self,
+        caller: &ErlPid,
+        server: &ErlPid,
+        reply_ref: &ErlRef,
+    ) -> bool {
+        let before = self.pending_dist_monitors.len();
+        self.pending_dist_monitors.retain(|monitor| {
+            !(monitor.watcher == *caller && monitor.target == *server && monitor.ref_ == *reply_ref)
+        });
+        let removed = self.pending_dist_monitors.len() != before;
+        if removed {
+            self.pending_dist_sends
+                .retain(|send| !pending_gen_call_matches(send, caller, server, reply_ref));
+        }
+        removed
     }
 
     /// Drain accumulated `PendingDistDemonitor` entries. Daemon-side
@@ -5601,6 +5648,30 @@ impl ProcessTable {
     /// OTP citation: `erl_process.c::erts_continue_exit_process` -- the exit
     /// sequence walks the link set and monitor table in order.
     pub fn exit_process(&mut self, pid: &ErlPid, reason: ExitReason) {
+        // A fiber can be dropped while its remote gen_call is parked but before
+        // the daemon drains the monitor/request queues. Cancel those unsent
+        // halves together. Once the queues have drained, DreamNode's ordinary
+        // watcher-exit walk owns the distributed DEMONITOR_P cleanup instead.
+        let abandoned_remote_call = self.processes.get(pid).and_then(|proc| {
+            let FiberPark::GenCall { reply_ref, server } = proc.fiber_park()? else {
+                return None;
+            };
+            (server.node() != self.local_node()).then(|| (reply_ref.clone(), server.clone()))
+        });
+        if let Some((reply_ref, server)) = abandoned_remote_call
+            && !self.cancel_pending_dist_gen_call(pid, &server, &reply_ref)
+        {
+            // The setup already reached the daemon. Use the canonical
+            // distributed demonitor queue; the daemon removes the
+            // connection-side local-monitor entry and emits DEMONITOR_P.
+            self.pending_dist_demonitors.push(PendingDistDemonitor {
+                target_node: server.node().as_str().to_owned(),
+                watcher: pid.clone(),
+                target: server,
+                ref_: reply_ref,
+            });
+        }
+
         // Collect links and monitors before mutating other processes.
         let (
             links,
@@ -5700,10 +5771,10 @@ impl ProcessTable {
         // watcher; each target's monitors_in still references this
         // about-to-die pid. Drop those entries now so a later exit on the
         // target does not iterate a stale ref + dead-watcher tuple. The
-        // ProcessTable holds the canonical state for in-VM monitors; no
-        // dist DEMONITOR is needed for local-only refs (the remote-pid
-        // monitor path is separately tracked in DistConnection and is its
-        // own task -- see backlog "Implement dist monitor signal path").
+        // ProcessTable holds the canonical state for in-VM monitors. Remote
+        // origin monitors are connection-owned after their setup queue drains;
+        // the parked fiber-call case above queues its DEMONITOR_P explicitly,
+        // while DreamNode owns the general watcher-exit connection walk.
         for (ref_id, target_pid) in &monitors_out {
             if let Some(target_proc) = self.processes.get_mut(target_pid) {
                 target_proc

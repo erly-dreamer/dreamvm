@@ -3112,6 +3112,14 @@ impl DreamNode {
         // Local half: link/monitor propagation to local processes, name
         // cleanup, removal from the table.
         proc_table.exit_process(pid, reason);
+        // `exit_process` may have queued a DEMONITOR_P for a parked remote
+        // fiber call whose monitor setup already drained. This method performs
+        // the stronger synchronous connection-table watcher walk below, so
+        // discard queued entries for this dying watcher to avoid emitting the
+        // same demonitor twice.
+        proc_table
+            .pending_dist_demonitors
+            .retain(|entry| &entry.watcher != pid);
 
         // Distribution half: notify each pool peer that linked to / monitored
         // the dying process, then drop the per-connection entries. The reverse
