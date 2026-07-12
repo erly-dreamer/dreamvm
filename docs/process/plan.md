@@ -253,15 +253,29 @@ capture-then-fix loop): env.send unregistered-name badarg FIXED
 (parity bug), EvalHandle::node() FIXED, Sender-Sync probe-resolved,
 2 flake-class members registered + the leak-test convergence fix.
 OWNER DIRECTIVE: after the main batches -> Phase F -> the register
--> QoL (candidate list in backlog.md section 1). IN FLIGHT:
-**lane-d3b** (opus, slot-2): D3 inc 5 -- the fiber PUBLIC surface
-(Fiber handle + verbs over the landed channel [per-verb shims
-sanctioned if Deref-to-Env fights the capability-backed protocol],
-ProcessSpec::sync, Node::spawn_sync with the D1 handshake, SDK
-re-exports). NEXT: fable review + integrate d3b; the D3 riders (pg
-D3-unit, fiber multi_call gather, inline-import proof); the E3 brief
-(fable pins: process_info contract + the introspection twin);
-E3b/E4 lanes; E5 = fable orchestrates; then Phase F.
+-> QoL (candidate list in backlog.md section 1). **D3 INCS 5+6 LANDED
+(fiber tier functionally complete for v0.8):** inc 5 (lane-d3b:
+Fiber handle + recv/recv_for/recv_refs/sleep via 03's OWN
+per-verb-shim fallback -- the fiber is NOT Env-holding;
+ProcessSpec::sync + Node::spawn_sync + bake-in; replies =
+ReplyTo::reply_via, the designed idiom); inc 6 (lane-d3c:
+self_pid/send/call/multi_call/pg_monitor resolved poll-wrap-side per
+the ADR-0033 precedent -- the captured-tx float was correctly
+REJECTED on layering; the latent plain-classify gap fixed with the
+fiber KernelMask mirror; pg built against the VERIFIED OTP-29
+subscribe protocol after the lane's STOP caught the {monitor,Group}
+lore -- C7 STATUS corrected; ADJUDICATED: a fiber gets NO synchronous
+apply (03 carve-out, inline-import proof retargeted to the
+specialist)). E3 PARTIAL LANDED (lane-e3: initial_call funnel,
+blocking_pool_info real counts, build_info-in-crashdump, trace-send
+verified+claimed; the interp-L7 native_info home APPROVED;
+residuals = the E3-completion brief). Named D3 tail (all
+registered): pg headless-host increment (3b), fiber eval verb,
+event-driven wake, monitor-DOWN e2e, D-tier arming-verb classify
+tripwire. NEXT: E3-completion + E3b lanes; E5 = fable orchestrates;
+then Phase F; then the known-issues register + the QoL ladder
+(backlog section 1 -- incl. the owner's test-ergonomics program:
+eval rung, file-free in-memory compile, erl_beam!/ex_eval! macros).
 
 **Model routing (session orchestrator = fable).** Ceiling-or-horizon
 items stay in the orchestrator loop or go to fable subagents:
