@@ -228,10 +228,16 @@ resolution seams; spawn hand-off = pid-keyed one-shot registry).
 IN FLIGHT: **lane-d3a** (opus, slot-2): D3 increment 3 from the
 pinned plan (registry + bootstrap BIF + synthetic entry + the
 fiber-aware poll wrap gated on the fiber flag + spike-mirror
-integration tests); **lane-e1** (opus, slot-3): E1 assembly per
-07-assembly.md verbatim (dream.build.toml + thin generator +
-panic-abort refusal + build_info stamp + verified_against row; C4's
-residual (a) boot-validation wiring rides it). NEXT on their landing:
+integration tests); **E1 LANDED +
+INTEGRATED + PUSHED** (main 64eb314d, sweep 9983/9983): the
+dreamvm build thin generator (cli lib/bin split; panic-abort refused
+in every spelling), dream.build.toml strict manifest, dream.build.lock,
+dreamvm:build_info/0 (binaries-not-atoms hashes; generated flag),
+[native] verified_against validation row, ADR 0032
+native-assembly-and-trust (the D3 fiber ADR renumbered to 0033).
+C4's residual (a) STOP-verified as still consumer-gated (the daemon
+links no #[import] consumer -- wiring would be the no-op costume;
+the oracle-closure seam is signposted for the first consumer). NEXT on their landing:
 fable reviews; D3 inc 4+ (R5 pin, spawn factory + Fiber verbs, ADR
 0032, the riders: pg D3-unit, fiber multi_call gather, inline-import
 proof); then the remaining E-phase lanes (E3+twin, E3b, E4, E6, E7);
