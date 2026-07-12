@@ -54,6 +54,7 @@ mod break_info;
 pub mod controllers;
 pub mod drive_ledger;
 mod environment;
+pub mod fiber;
 mod io;
 pub mod migration;
 mod module_registry;

@@ -7,16 +7,18 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use dreamvm_error::Exception;
+use dreamvm_error::{Exception, MailboxAwait};
+use dreamvm_fiber::{Desire, Resume};
 use dreamvm_interp::{LatencyPolicy, ProcessImpl, SchedulingPolicy, process_has_live_frame_in_old};
 use dreamvm_ir::DreamModule;
+use dreamvm_mailbox::RecvResult;
 use dreamvm_node_substrate::{HostMonitorTarget, HostOp, SendDest, SpawnReplyResponse};
 use dreamvm_port::PortMessage;
 use dreamvm_process::signal_queue::{Signal, down_message};
 use dreamvm_process::{
-    DistSendTarget, ExitReason, MonitorRef, MsgToken, PendingDistDemonitor, PendingDistMonitor,
-    PendingDistSend, PendingDistSpawnReply, ProcessStatus, SeqTraceToken, SignalDispatch,
-    SpawnOpts,
+    DistSendTarget, ExitReason, FiberPark, MailboxAwaitResolution, MailboxAwaitState, MonitorRef,
+    MsgToken, PendingDistDemonitor, PendingDistMonitor, PendingDistSend, PendingDistSpawnReply,
+    ProcessStatus, SeqTraceToken, SignalDispatch, SpawnOpts,
 };
 use dreamvm_resources::cross_sched::CrossSchedSignal;
 use dreamvm_resources::{DistEvent, os_signal_inbox, socket_delivery};
@@ -4491,6 +4493,17 @@ impl Scheduler {
         let mut noop_cx = std::task::Context::from_waker(noop_waker);
 
         for pid in self.table.pids_with_pending_traps() {
+            // v0.8 D3: a FIBER's trap resumes through a dedicated branch -- it
+            // re-polls its `FiberFuture` under the ambient channel, gated by
+            // `fiber_park`, and applies its next park desire to `Process`
+            // state. `is_fiber` is set only on fiber processes, so this one
+            // flag read routes it and the plain I/O trap path below is
+            // untouched (zero overhead on the non-fiber path).
+            if matches!(self.table.get(&pid), Some(p) if p.flags.is_fiber) {
+                self.poll_fiber_trap(&pid);
+                continue;
+            }
+
             let Some(proc) = self.table.get_mut(&pid) else {
                 continue;
             };
@@ -4527,6 +4540,191 @@ impl Scheduler {
                 }
                 std::task::Poll::Ready(outcome) => {
                     self.resolve_ready_trap(&pid, outcome);
+                }
+            }
+        }
+    }
+
+    /// v0.8 D3: resume a FIBER's trap -- the fiber-aware branch of
+    /// [`Self::resume_completed_traps`].
+    ///
+    /// A fiber IS a `Process` whose whole execution is one `FiberFuture` in
+    /// `pending_trap`. Unlike an I/O trap it does not resolve off a side
+    /// channel; the scheduler OWNS resolution here. Before resuming the
+    /// coroutine we check whether the fiber's recorded [`FiberPark`] is
+    /// satisfied ([`Self::resolve_fiber_wake`]); if not, we keep the trap
+    /// published and return WITHOUT polling (the coroutine stays suspended at
+    /// its yield -- resuming it every slot would hand it a stale payload). When
+    /// it IS satisfied -- or on the first poll -- we install the ambient
+    /// channel with the resolved [`Resume`], poll the future (running the
+    /// body), and either apply its next park desire to `Process` state
+    /// (`Pending`) or resolve the completed body through the shared trap tail
+    /// (`Ready`), exactly as an I/O trap would.
+    fn poll_fiber_trap(&mut self, pid: &ErlPid) {
+        let resume = match self.resolve_fiber_wake(pid) {
+            Some(resume) => resume,
+            None => {
+                // Not ready (or the process vanished): keep it in the poll set
+                // while it is still parked, so a later slot re-checks readiness.
+                if self
+                    .table
+                    .get(pid)
+                    .is_some_and(|p| p.pending_trap.is_some())
+                {
+                    self.table.publish_pending_trap(pid);
+                }
+                return;
+            }
+        };
+
+        let (poll_result, desire) = {
+            let Some(proc) = self.table.get_mut(pid) else {
+                return;
+            };
+            // Same #47 arena discipline as the I/O trap path: a body that
+            // builds its result term during THIS poll cons-allocates into the
+            // resuming process's young region, not off-slot.
+            #[cfg(feature = "unsafe-arena")]
+            let region_ptr = proc.heap.young_region_ptr();
+            let Some(fut) = proc.pending_trap.as_mut() else {
+                return;
+            };
+            // The poller installs the ambient per-poll channel (the sibling of
+            // the #47 arena mechanism): the resume payload travels IN, the
+            // fiber's next park DESIRE travels OUT. The future never touches
+            // the `Process`.
+            dreamvm_fiber::channel::install(resume);
+            #[cfg(feature = "unsafe-arena")]
+            dreamvm_term::set_current_arena(region_ptr);
+            let noop_waker = futures_util::task::noop_waker_ref();
+            let mut noop_cx = std::task::Context::from_waker(noop_waker);
+            let poll_result = fut.as_mut().poll(&mut noop_cx);
+            #[cfg(feature = "unsafe-arena")]
+            dreamvm_term::clear_current_arena();
+            // Tear the channel down in a matched pair with `install`.
+            // `FiberFuture::poll` catches body panics (returning `Ready(Err)`),
+            // so the poll always returns normally and this always runs.
+            let desire = dreamvm_fiber::channel::take_down();
+            (poll_result, desire)
+        };
+
+        match poll_result {
+            std::task::Poll::Pending => {
+                let desire = desire.expect("a fiber that yields Pending must record a park desire");
+                self.apply_fiber_desire(pid, desire);
+                self.table.publish_pending_trap(pid);
+            }
+            std::task::Poll::Ready(outcome) => {
+                // The body returned (a result term, or a caught panic -> the
+                // {rust_panic, Msg} exit): `resolve_ready_trap` injects
+                // `X[0]`/the exception, the ip is the synthetic `Return`, and
+                // the process exits through the existing normal/abnormal paths.
+                self.resolve_ready_trap(pid, outcome);
+            }
+        }
+    }
+
+    /// Resolve whether a parked fiber's wake condition is satisfied: `Some`
+    /// with the [`Resume`] payload to hand the coroutine, or `None` to keep it
+    /// parked (the caller re-publishes). On the FIRST poll (no `fiber_park`
+    /// yet) returns `Resume::Start`. `None` also covers a vanished process.
+    fn resolve_fiber_wake(&mut self, pid: &ErlPid) -> Option<Resume> {
+        let proc = self.table.get_mut(pid)?;
+        let park = match proc.fiber_park.take() {
+            None => return Some(Resume::Start),
+            Some(park) => park,
+        };
+        let now = dreamvm_timer::now_ms();
+        match *park {
+            FiberPark::Sleep { deadline_ms } => {
+                if now >= deadline_ms {
+                    Some(Resume::TimerFired)
+                } else {
+                    proc.fiber_park = Some(park);
+                    None
+                }
+            }
+            FiberPark::RecvAny { deadline_ms } => {
+                // BEAM plain receive-any: take the HEAD of the queue (any
+                // shape), delivering the BARE term. A5's ref-scan cannot
+                // express this (ADR 0032, the D3 mailbox adjudication).
+                match proc.inbox.try_receive(|_| true) {
+                    RecvResult::Consumed(term) => Some(Resume::Message(term)),
+                    RecvResult::Suspend => {
+                        if deadline_ms.is_some_and(|d| now >= d) {
+                            Some(Resume::TimedOut)
+                        } else {
+                            proc.fiber_park = Some(park);
+                            None
+                        }
+                    }
+                }
+            }
+            FiberPark::RecvRefs => {
+                // Reuse the A5 machinery: the scan state lives on
+                // `mailbox_await`. The `{ok, Msg}` A5 resolution wrap is
+                // unwrapped here so the fiber's `recv_refs` verb delivers the
+                // bare reply its contract names.
+                #[cfg(feature = "unsafe-arena")]
+                let region_ptr = proc.heap.young_region_ptr();
+                #[cfg(feature = "unsafe-arena")]
+                dreamvm_term::set_current_arena(region_ptr);
+                let resolution = proc.resolve_mailbox_await();
+                #[cfg(feature = "unsafe-arena")]
+                dreamvm_term::clear_current_arena();
+                match resolution {
+                    Some(MailboxAwaitResolution::Matched(reply)) => {
+                        Some(Resume::Message(unwrap_ok_reply(reply)))
+                    }
+                    Some(MailboxAwaitResolution::TimedOut) => Some(Resume::TimedOut),
+                    // StillWaiting (state re-installed by resolve) or a
+                    // self-healed empty state: re-park.
+                    _ => {
+                        proc.fiber_park = Some(park);
+                        None
+                    }
+                }
+            }
+        }
+    }
+
+    /// Apply the park [`Desire`] a fiber body just yielded to `Process` state:
+    /// record the matching [`FiberPark`], and for `MailboxRefs` install the A5
+    /// `mailbox_await` state (arming its deadline timer) it resolves through.
+    fn apply_fiber_desire(&mut self, pid: &ErlPid, desire: Desire) {
+        let now = dreamvm_timer::now_ms();
+        match desire {
+            Desire::SleepMs(ms) => {
+                if let Some(proc) = self.table.get_mut(pid) {
+                    proc.fiber_park = Some(Box::new(FiberPark::Sleep {
+                        deadline_ms: now + ms,
+                    }));
+                }
+            }
+            Desire::MailboxAny { deadline_ms } => {
+                let deadline = deadline_ms.map(|ms| now + ms);
+                if let Some(proc) = self.table.get_mut(pid) {
+                    proc.fiber_park = Some(Box::new(FiberPark::RecvAny {
+                        deadline_ms: deadline,
+                    }));
+                }
+            }
+            Desire::MailboxRefs { refs, deadline_ms } => {
+                // Arm the deadline timer (borrows the table) before the state
+                // write. On fire, `expire_timers` sets the state's `timed_out`
+                // flag, which `resolve_mailbox_await` reads on the next poll.
+                let deadline = deadline_ms.map(|ms| now + ms);
+                let timeout_ref = deadline.and_then(|d| self.table.arm_await_timeout(pid, d));
+                if let Some(proc) = self.table.get_mut(pid) {
+                    let removals_snapshot = proc.inbox.removals();
+                    proc.mailbox_await = Some(Box::new(MailboxAwaitState {
+                        spec: MailboxAwait::new(refs, deadline_ms),
+                        watermark: 0,
+                        removals_snapshot,
+                        timed_out: false,
+                        timeout_ref,
+                    }));
+                    proc.fiber_park = Some(Box::new(FiberPark::RecvRefs));
                 }
             }
         }
@@ -5473,6 +5671,19 @@ impl Scheduler {
 /// `dreamvm_bif_inet::arm_pending_connect_active`, which arms the reader iff a
 /// mode was parked. Any other trap result (`{error, _}`, an accept/recv/send
 /// result, a non-tuple) carries no parked mode, so this is a cheap no-op.
+/// Unwrap the `{ok, Msg}` A5 resolution shape to the bare `Msg` (v0.8 D3).
+///
+/// `resolve_mailbox_await` always returns `Matched({ok, Msg})` (the A5-internal
+/// shape a bytecode `receive` consumes); a fiber's `recv_refs` verb delivers
+/// the reply itself, so the poll wrap unwraps it here. Anything not a 2-tuple
+/// passes through unchanged (defensive -- resolve always builds `{ok, Msg}`).
+fn unwrap_ok_reply(reply: Term) -> Term {
+    match reply.view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => elems[1].clone(),
+        _ => reply,
+    }
+}
+
 fn arm_connect_active_if_pending(result: &Term) {
     // Match `{ok, Socket}`; the Socket is the connected-socket resource term.
     let ReprView::Tuple(elems) = result.view() else {

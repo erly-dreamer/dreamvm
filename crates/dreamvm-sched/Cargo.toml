@@ -46,6 +46,14 @@ erly-app-resource = { workspace = true }
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-interp = { path = "../dreamvm-interp" }
 dreamvm-process = { path = "../dreamvm-process" }
+# v0.8 D3: the fiber tier (L5 -> L7 downward). The scheduler drives fiber
+# traps through the fiber-aware branch of resume_completed_traps: the ambient
+# per-poll channel (Desire/Resume), the FiberFuture trap, the bootstrap BIF +
+# pending-fiber registry, and the synthetic entry module.
+dreamvm-fiber = { path = "../dreamvm-fiber" }
+# The Inbox take-first primitive (RecvResult) the fiber recv-any arm resolves
+# through (head-of-queue FIFO).
+dreamvm-mailbox = { path = "../dreamvm-mailbox" }
 # dreamvm-trace (layer 5): the F_TRACE_* flag constants the scheduler-event
 # (running/exiting) + gc trace hooks test, and the SystemMonitorSnapshot type.
 # Downward edge (L7 -> L5).
@@ -116,6 +124,10 @@ dreamvm-persistent-term = { path = "../dreamvm-persistent-term" }
 core_affinity = "0.8.3"
 
 [dev-dependencies]
+# v0.8 D3: the fiber integration tests build raw coroutines (channel verbs +
+# yielder) and wrap them as FiberFuture, mirroring the fiber-integration spike
+# against the real Scheduler.
+corosensei = "0.3.4"
 dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-test-harness = { path = "../dreamvm-test-harness" }

@@ -1779,6 +1779,7 @@ dependencies = [
  "dreamvm-error",
  "dreamvm-resources",
  "dreamvm-term",
+ "erly-symbols",
  "futures-util",
 ]
 
@@ -2153,6 +2154,7 @@ name = "dreamvm-sched"
 version = "0.6.0"
 dependencies = [
  "core_affinity",
+ "corosensei",
  "criterion",
  "crossbeam-deque",
  "dreamvm-atom-table",
@@ -2166,11 +2168,13 @@ dependencies = [
  "dreamvm-error",
  "dreamvm-etf",
  "dreamvm-ets",
+ "dreamvm-fiber",
  "dreamvm-gc",
  "dreamvm-interp",
  "dreamvm-ir",
  "dreamvm-loader",
  "dreamvm-logging",
+ "dreamvm-mailbox",
  "dreamvm-messaging",
  "dreamvm-nif",
  "dreamvm-node-substrate",

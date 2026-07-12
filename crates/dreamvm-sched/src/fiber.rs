@@ -1,0 +1,149 @@
+//! Fiber-tier scheduler support (v0.8 D3): the synthetic entry module and the
+//! bootstrap-BIF registration that let a `FiberFuture` become a real BEAM
+//! process.
+//!
+//! A fiber process is an ordinary BEAM process whose SYNTHETIC entry
+//! (`dreamvm_fiber:boot/1`) calls the bootstrap BIF (`dreamvm_fiber:boot_trap/1`,
+//! [`dreamvm_fiber::fiber_bootstrap`]), which pops the deposited `FiberFuture`
+//! and returns it as `NativeOutcome::Trap` -- so the process parks
+//! `TrapWaiting` on its own body and exits through the SHIPPED bytecode-return
+//! path when the trap resolves (the composition the fiber-integration spike
+//! proved; ADR 0032). The scheduler drives the trap through the fiber-aware
+//! branch of `resume_completed_traps` (see `run_loop::drain`).
+//!
+//! Wiring order (the production spawn factory + the crate tests both follow it):
+//! 1. [`register_fiber_bif`] on the `BifTable` BEFORE `Scheduler::new`.
+//! 2. [`install_fiber_module`] after construction (needs the scheduler's atom
+//!    table) -- registers the synthetic module and returns it.
+//! 3. [`spawn_fiber`] per fiber: deposit + spawn on the synthetic module,
+//!    marking the process a fiber.
+
+use std::sync::Arc;
+
+use dreamvm_bif_erlang::{BifFn, BifTable};
+use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, LabelOffsets};
+use dreamvm_process::SpawnOpts;
+use dreamvm_term::Term;
+use erly_symbols::Pid as ErlPid;
+
+use crate::{EntryPoint, Scheduler};
+
+/// The synthetic module + BIF module name (Erlang-visible: `dreamvm_fiber`).
+pub const FIBER_MODULE: &str = "dreamvm_fiber";
+/// The synthetic bytecode entry function (`dreamvm_fiber:boot/1`).
+pub const FIBER_BOOT_FN: &str = "boot";
+/// The bootstrap BIF (`dreamvm_fiber:boot_trap/1`).
+pub const FIBER_BOOT_TRAP_FN: &str = "boot_trap";
+
+/// Register the fiber bootstrap BIF into `bif_table`. Call once, on the
+/// `BifTable` handed to [`Scheduler::new`] (the table is consumed by
+/// construction, so this cannot be deferred).
+pub fn register_fiber_bif(bif_table: &mut BifTable) {
+    bif_table.extend(std::iter::once((
+        FIBER_MODULE,
+        FIBER_BOOT_TRAP_FN,
+        1u32,
+        0u32,
+        dreamvm_fiber::fiber_bootstrap as BifFn,
+    )));
+}
+
+/// Build the synthetic `dreamvm_fiber:boot/1` module: its one function's body
+/// is `CallExt(dreamvm_fiber:boot_trap/1)` then `Return`. The entry argument
+/// (`X[0]`) is the deposit token; `boot_trap/1` reads it, pops the fiber, and
+/// traps. When the trap resolves, `X[0]` holds the fiber's result and `Return`
+/// exits the process through the existing normal/abnormal paths.
+///
+/// Atoms are interned against `sched`'s atom table so the `CallExt`'s module +
+/// function indices match what the dispatcher resolves at call time.
+fn build_fiber_module(sched: &Scheduler) -> DreamModule {
+    let atoms = sched.atom_table();
+    let mod_idx = atoms
+        .intern(FIBER_MODULE)
+        .expect("atom table cap: fiber module");
+    let boot_fn = atoms
+        .intern(FIBER_BOOT_FN)
+        .expect("atom table cap: fiber boot");
+    let boot_trap_fn = atoms
+        .intern(FIBER_BOOT_TRAP_FN)
+        .expect("atom table cap: fiber boot_trap");
+
+    let instructions = vec![
+        Instruction::Label { n: 1 },
+        Instruction::CallExt {
+            arity: 1,
+            dest: ExtFunc {
+                module: mod_idx.clone(),
+                function: boot_trap_fn,
+                arity: 1,
+                bif_slot: None,
+            },
+        },
+        Instruction::Return,
+    ];
+    let mut label_offsets = LabelOffsets::new();
+    label_offsets.insert(Label(1), 0);
+
+    DreamModule::with_defaults(
+        mod_idx,
+        vec![FunctionIr {
+            name: boot_fn,
+            arity: 1,
+            entry: Label(1),
+        }],
+        instructions,
+        label_offsets,
+    )
+}
+
+/// Build AND register the synthetic fiber module on `sched`, returning it for
+/// [`spawn_fiber`]. Call once after `Scheduler::new` (and after
+/// [`register_fiber_bif`] seeded the BIF table).
+pub fn install_fiber_module(sched: &mut Scheduler) -> DreamModule {
+    let module = build_fiber_module(sched);
+    sched.register_module(Arc::new(module.clone()));
+    module
+}
+
+/// Spawn `fiber` as a BEAM process on the synthetic `module` (from
+/// [`install_fiber_module`]), returning its pid.
+///
+/// Deposits the built `FiberFuture` under a one-shot token, spawns the process
+/// with that token as its entry argument, and marks it a fiber (so the
+/// scheduler drives its trap through the fiber-aware branch) with the
+/// `off_heap` message-queue mode the tier contract requires (03) so
+/// message-backed borrows stay sound across suspends.
+///
+/// Deposit runs on THIS thread; the fiber then runs on this scheduler (it is
+/// R5-pinned as a permanently-`TrapWaiting` process), so the bootstrap pops the
+/// deposit from the same thread-local registry.
+pub fn spawn_fiber(
+    sched: &mut Scheduler,
+    module: &DreamModule,
+    fiber: dreamvm_fiber::FiberFuture,
+) -> ErlPid {
+    let token = dreamvm_fiber::deposit_pending_fiber(fiber);
+    let boot_fn = sched
+        .atom_table()
+        .intern(FIBER_BOOT_FN)
+        .expect("atom table cap: fiber boot");
+    let pid = sched.spawn(
+        module.clone(),
+        EntryPoint {
+            function: boot_fn,
+            args: vec![Term::int(token as i64)],
+        },
+        SpawnOpts {
+            message_queue_data_off_heap: Some(true),
+            ..SpawnOpts::default()
+        },
+    );
+    if let Some(proc) = sched.process_table_mut().get_mut(&pid) {
+        proc.flags.is_fiber = true;
+        // Belt-and-braces R5 pin: a fiber is permanently TrapWaiting, so it is
+        // already non-migratable, but mark it explicitly for any future path
+        // that predicates on the flag rather than the status.
+        proc.flags.migration_pinned = true;
+    }
+    pid
+}

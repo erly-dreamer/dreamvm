@@ -1,0 +1,461 @@
+//! v0.8 D3: the fiber tier's scheduler integration, against the REAL machinery.
+//!
+//! Mirrors the five proofs of `spikes/fiber-integration/fiber_trap_spike.rs`,
+//! but drives the production seams this increment built: the token-keyed
+//! bootstrap registry + synthetic `dreamvm_fiber:boot/1` entry
+//! (`dreamvm_sched::fiber`), the fiber-aware branch of `resume_completed_traps`
+//! (the ambient channel + `fiber_park` gating), and the shared trap-resolution
+//! tail (bytecode-return exit). A fiber body is a raw corosensei coroutine that
+//! speaks the ambient channel directly (the ergonomic `Fiber` handle is a later
+//! increment); every proof keeps a CPU-bound co-runner sibling alive.
+//!
+//! Coverage:
+//! - `fiber_sleeps_scheduler_moves_on_then_resumes_with_heap_term`: park on a
+//!   sleep, the sibling runs during the park, resume builds + returns a heap term.
+//! - `killing_a_parked_fiber_runs_stack_destructors`: the real `exit_process`
+//!   kill path drops the trap and force-unwinds the suspended stack.
+//! - `fiber_body_panic_is_isolated_as_rust_panic_exit`: a body panic surfaces as
+//!   a `{rust_panic, Msg}` abnormal exit; the scheduler survives.
+//! - `fiber_recv_any_resolves_on_message_arrival`: a `MailboxAny` park resolved
+//!   by a real send (head-of-queue, bare term).
+//! - `fiber_recv_refs_resolves_on_watched_reply`: a `MailboxRefs` park resolved
+//!   through the A5 machinery, with the `{ok, Msg}` wrap unwrapped at the boundary.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use corosensei::Coroutine;
+use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_fiber::{Desire, FiberFuture, FiberOutcome, Resume, channel};
+use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_process::{ExitReason, FiberPark, ProcessStatus, SpawnOpts};
+use dreamvm_sched::fiber::{install_fiber_module, register_fiber_bif, spawn_fiber};
+use dreamvm_sched::{EntryPoint, InterpError, RunResult, Scheduler};
+use dreamvm_term::{AtomIndex, ReprView, Term};
+
+// ---------------------------------------------------------------------------
+// Harness
+// ---------------------------------------------------------------------------
+
+struct TableLowerer<'a>(&'a AtomTable);
+impl AtomLowerer for TableLowerer<'_> {
+    fn lower_atom(&self, atom: &erly_symbols::Atom) -> AtomIndex {
+        self.0.intern(atom.as_str()).expect("atom table cap")
+    }
+}
+
+/// A scheduler wired with fiber support (the bootstrap BIF + synthetic module)
+/// AND the real `fairness_balanced:spin/1` fixture loaded as the co-runner.
+/// Returns `(scheduler, fiber_module, sibling_module)`.
+fn build_fiber_sched() -> (Scheduler, DreamModule, DreamModule) {
+    let mut bif_table = BifTable::new();
+    register_fiber_bif(&mut bif_table);
+
+    let atom_table = AtomTable::default();
+    let bytes = dreamvm_test_fixtures::fixture_bytes("fairness_balanced");
+    let repr = dreamvm_loader::parse_beam(bytes).expect("parse beam");
+    let sibling: DreamModule =
+        lower(&repr, &TableLowerer(&atom_table), &bif_table).expect("lower fairness_balanced");
+
+    let mut sched = Scheduler::new(atom_table, bif_table);
+    sched.register_module(Arc::new(sibling.clone()));
+    let fiber_mod = install_fiber_module(&mut sched);
+    (sched, fiber_mod, sibling)
+}
+
+/// Spawn the CPU-bound `fairness_balanced:spin/1` sibling so the run queue stays
+/// non-empty and `resume_completed_traps` keeps polling the fiber's trap.
+fn spawn_sibling(sched: &mut Scheduler, sibling: &DreamModule, count: i64) -> erly_symbols::Pid {
+    let spin = sched.atom_table().intern("spin").expect("intern spin");
+    sched.spawn(
+        sibling.clone(),
+        EntryPoint {
+            function: spin,
+            args: vec![Term::int(count)],
+        },
+        SpawnOpts::default(),
+    )
+}
+
+fn atom(s: &[u8]) -> Term {
+    Term::atom(erly_symbols::Atom::from_utf8(s).expect("ascii atom"))
+}
+
+/// `{fiber_ok, 99}` -- a HEAP term (tuple + atom + small int) built INSIDE the
+/// coroutine body at resume, i.e. during the `resume_completed_traps` poll.
+fn fiber_ok_99() -> Term {
+    Term::tuple(vec![atom(b"fiber_ok"), Term::int(99)])
+}
+
+fn term_is_fiber_ok_99(t: &Term) -> bool {
+    let ReprView::Tuple(e) = t.view() else {
+        return false;
+    };
+    e.len() == 2
+        && matches!(e[0].view(), ReprView::Atom(a) if a.atom().as_str() == "fiber_ok")
+        && matches!(e[1].view(), ReprView::Int(99))
+}
+
+fn term_is_rust_panic(t: &Term) -> bool {
+    let ReprView::Tuple(e) = t.view() else {
+        return false;
+    };
+    e.len() == 2 && matches!(e[0].view(), ReprView::Atom(a) if a.atom().as_str() == "rust_panic")
+}
+
+fn ref_n(n: u32) -> erly_symbols::Ref {
+    let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("atom");
+    erly_symbols::Ref::new(node, 0, &[n]).expect("valid ref")
+}
+
+// ===========================================================================
+// (1) sleep-park-resume-complete: the scheduler moves on during the park, then
+//     the resume builds a heap term that survives to the exit value.
+// ===========================================================================
+#[test]
+fn fiber_sleeps_scheduler_moves_on_then_resumes_with_heap_term() {
+    let (mut sched, fiber_mod, sibling_mod) = build_fiber_sched();
+    let sibling = spawn_sibling(&mut sched, &sibling_mod, 2_000_000);
+
+    // compute -> sleep 5ms -> resume -> build {fiber_ok, 99} -> return.
+    let coroutine = Coroutine::new(|yielder, ()| -> FiberOutcome {
+        assert!(matches!(channel::take_resume(), Resume::Start));
+        channel::record_desire(Desire::SleepMs(5));
+        yielder.suspend(());
+        assert!(matches!(channel::take_resume(), Resume::TimerFired));
+        Ok(fiber_ok_99())
+    });
+    let fiber_pid = spawn_fiber(
+        &mut sched,
+        &fiber_mod,
+        FiberFuture::new(coroutine, "sleeper".into()),
+    );
+
+    let mut parked = false;
+    let mut sibling_slots_during_park = 0usize;
+    let mut exit_val: Option<Term> = None;
+
+    for _ in 0..200_000 {
+        if !parked
+            && sched
+                .process_table()
+                .get(&fiber_pid)
+                .is_some_and(|p| p.status == ProcessStatus::TrapWaiting && p.fiber_park.is_some())
+        {
+            parked = true;
+        }
+        match sched.run_one() {
+            RunResult::Exited(p, reason, val) if p == fiber_pid => {
+                assert!(
+                    matches!(reason, ExitReason::Normal),
+                    "fiber must exit normally; got {reason:?}"
+                );
+                exit_val = Some(val);
+                break;
+            }
+            RunResult::Yielded(p) | RunResult::Exited(p, _, _) if p == sibling => {
+                if parked && exit_val.is_none() {
+                    sibling_slots_during_park += 1;
+                }
+            }
+            RunResult::Drained => std::thread::sleep(Duration::from_millis(1)),
+            _ => {}
+        }
+    }
+
+    assert!(parked, "fiber never parked on the sleep");
+    assert!(
+        sibling_slots_during_park >= 2,
+        "scheduler did not move on: sibling ran {sibling_slots_during_park} slots during the park"
+    );
+    let val = exit_val.expect("fiber never exited");
+    assert!(
+        term_is_fiber_ok_99(&val),
+        "fiber result must be the heap term {{fiber_ok, 99}} built at resume; got {val:?}"
+    );
+}
+
+// ===========================================================================
+// (2) kill-mid-suspend: the real exit_process kill path drops pending_trap ->
+//     FiberFuture::Drop force-unwinds the suspended stack -> destructors run.
+// ===========================================================================
+static DROPS: AtomicUsize = AtomicUsize::new(0);
+static GUARD_ENTERED: AtomicBool = AtomicBool::new(false);
+
+struct DropProbe;
+impl Drop for DropProbe {
+    fn drop(&mut self) {
+        DROPS.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn killing_a_parked_fiber_runs_stack_destructors() {
+    DROPS.store(0, Ordering::SeqCst);
+    GUARD_ENTERED.store(false, Ordering::SeqCst);
+
+    let (mut sched, fiber_mod, sibling_mod) = build_fiber_sched();
+    let _sibling = spawn_sibling(&mut sched, &sibling_mod, 4_000_000);
+
+    // Park with a Drop-instrumented local live across the suspend.
+    let coroutine = Coroutine::new(|yielder, ()| -> FiberOutcome {
+        GUARD_ENTERED.store(true, Ordering::SeqCst);
+        let _guard = DropProbe;
+        let _ = channel::take_resume();
+        channel::record_desire(Desire::MailboxAny { deadline_ms: None });
+        yielder.suspend(());
+        unreachable!("the test kills the fiber while it is parked");
+    });
+    let fiber_pid = spawn_fiber(
+        &mut sched,
+        &fiber_mod,
+        FiberFuture::new(coroutine, "guarded".into()),
+    );
+
+    // Drive until the body has actually run (its DropProbe is live on the parked
+    // stack): merely installing the trap is not enough; the body first runs
+    // inside the first fiber poll, one or more slots later.
+    let mut ready = false;
+    for _ in 0..2_000 {
+        let _ = sched.run_one();
+        let entered = GUARD_ENTERED.load(Ordering::SeqCst);
+        let parked = sched
+            .process_table()
+            .get(&fiber_pid)
+            .is_some_and(|p| p.status == ProcessStatus::TrapWaiting && p.pending_trap.is_some());
+        if entered && parked {
+            ready = true;
+            break;
+        }
+    }
+    assert!(
+        ready,
+        "fiber body never ran while parked (guard not yet on the stack)"
+    );
+    assert_eq!(
+        DROPS.load(Ordering::SeqCst),
+        0,
+        "guard must still be alive on the parked fiber stack"
+    );
+
+    // THE REAL KILL PATH: exit_process removes the process, dropping its
+    // pending_trap -> the FiberFuture -> the corosensei coroutine. Dropping a
+    // suspended coroutine force-unwinds its stack, running the DropProbe.
+    sched
+        .process_table_mut()
+        .exit_process(&fiber_pid, ExitReason::Abnormal(atom(b"killed")));
+
+    assert!(
+        sched.process_table().get(&fiber_pid).is_none(),
+        "process must be gone after exit_process"
+    );
+    assert_eq!(
+        DROPS.load(Ordering::SeqCst),
+        1,
+        "killing the parked fiber must force-unwind its stack and run the DropProbe"
+    );
+}
+
+// ===========================================================================
+// (3) body-panic: FiberFuture::poll catches it -> {rust_panic, Msg} abnormal
+//     exit; the scheduler SURVIVES (the drive loop keeps running).
+// ===========================================================================
+#[test]
+fn fiber_body_panic_is_isolated_as_rust_panic_exit() {
+    let (mut sched, fiber_mod, sibling_mod) = build_fiber_sched();
+    let _sibling = spawn_sibling(&mut sched, &sibling_mod, 4_000_000);
+
+    // compute -> sleep 1ms -> resume -> panic.
+    let coroutine = Coroutine::new(|yielder, ()| -> FiberOutcome {
+        let _ = channel::take_resume();
+        channel::record_desire(Desire::SleepMs(1));
+        yielder.suspend(());
+        let _ = channel::take_resume();
+        panic!("smoke me a kipper");
+    });
+    let fiber_pid = spawn_fiber(
+        &mut sched,
+        &fiber_mod,
+        FiberFuture::new(coroutine, "panicky".into()),
+    );
+
+    // The abnormal exit reason -- observed either as the process exiting Abnormal
+    // (through the shared trap tail) or as the exception surfacing out of the
+    // slot. Either way, reaching here proves run_one did not itself unwind.
+    let mut reason_term: Option<Term> = None;
+    for _ in 0..200_000 {
+        match sched.run_one() {
+            RunResult::Exited(p, ExitReason::Abnormal(r), _) if p == fiber_pid => {
+                reason_term = Some(r);
+                break;
+            }
+            RunResult::Exited(p, reason, _) if p == fiber_pid => {
+                panic!("fiber panic must exit ABNORMALLY, got {reason:?}");
+            }
+            RunResult::Exception(p, InterpError::Exception(exc)) if p == fiber_pid => {
+                reason_term = Some(exc.value.clone());
+                break;
+            }
+            RunResult::Drained => std::thread::sleep(Duration::from_millis(1)),
+            _ => {}
+        }
+    }
+
+    let reason = reason_term.expect("fiber never exited with a reason");
+    assert!(
+        term_is_rust_panic(&reason),
+        "panic must surface as {{rust_panic, Msg}}; got {reason:?}"
+    );
+    assert!(
+        sched.process_table().get(&fiber_pid).is_none(),
+        "panicked fiber process must be gone from the table"
+    );
+}
+
+// ===========================================================================
+// (4) recv-any: a MailboxAny park resolved by a real message arrival. Head of
+//     queue, BARE term (the take-first arm, not A5's ref-scan).
+// ===========================================================================
+#[test]
+fn fiber_recv_any_resolves_on_message_arrival() {
+    let (mut sched, fiber_mod, sibling_mod) = build_fiber_sched();
+    let _sibling = spawn_sibling(&mut sched, &sibling_mod, 4_000_000);
+
+    let coroutine = Coroutine::new(|yielder, ()| -> FiberOutcome {
+        let _ = channel::take_resume();
+        channel::record_desire(Desire::MailboxAny { deadline_ms: None });
+        yielder.suspend(());
+        match channel::take_resume() {
+            Resume::Message(t) => Ok(t), // echo the received message as the result
+            other => panic!("expected a message, got {other:?}"),
+        }
+    });
+    let fiber_pid = spawn_fiber(
+        &mut sched,
+        &fiber_mod,
+        FiberFuture::new(coroutine, "receiver".into()),
+    );
+
+    // Drive until parked on recv-any.
+    let mut parked = false;
+    for _ in 0..2_000 {
+        let _ = sched.run_one();
+        if sched.process_table().get(&fiber_pid).is_some_and(|p| {
+            p.status == ProcessStatus::TrapWaiting
+                && matches!(p.fiber_park.as_deref(), Some(FiberPark::RecvAny { .. }))
+        }) {
+            parked = true;
+            break;
+        }
+    }
+    assert!(parked, "fiber never parked on recv-any");
+
+    // A real send lands in the fiber's mailbox.
+    let msg = atom(b"hello_fiber");
+    assert!(
+        sched.process_table_mut().deliver_routed(&fiber_pid, msg),
+        "send to the parked fiber must succeed"
+    );
+
+    let mut val: Option<Term> = None;
+    for _ in 0..200_000 {
+        match sched.run_one() {
+            RunResult::Exited(p, reason, v) if p == fiber_pid => {
+                assert!(matches!(reason, ExitReason::Normal), "got {reason:?}");
+                val = Some(v);
+                break;
+            }
+            RunResult::Drained => std::thread::sleep(Duration::from_millis(1)),
+            _ => {}
+        }
+    }
+    let val = val.expect("fiber never exited after the message arrived");
+    assert!(
+        matches!(val.view(), ReprView::Atom(a) if a.atom().as_str() == "hello_fiber"),
+        "fiber must echo the received message (bare term); got {val:?}"
+    );
+}
+
+// ===========================================================================
+// (5) recv-refs: a MailboxRefs park resolved through the A5 machinery on a
+//     watched reply, with the {ok, Msg} wrap unwrapped at the fiber boundary.
+// ===========================================================================
+#[test]
+fn fiber_recv_refs_resolves_on_watched_reply() {
+    let (mut sched, fiber_mod, sibling_mod) = build_fiber_sched();
+    let _sibling = spawn_sibling(&mut sched, &sibling_mod, 4_000_000);
+
+    let watched = ref_n(7);
+    let watched_for_body = watched.clone();
+    let coroutine = Coroutine::new(move |yielder, ()| -> FiberOutcome {
+        let _ = channel::take_resume();
+        channel::record_desire(Desire::MailboxRefs {
+            refs: vec![dreamvm_term::Ref::new(watched_for_body.clone())],
+            deadline_ms: None,
+        });
+        yielder.suspend(());
+        match channel::take_resume() {
+            // The bare reply -- the {ok, _} A5 wrapper is stripped by the wrap.
+            Resume::Message(reply) => Ok(reply),
+            other => panic!("expected the watched reply, got {other:?}"),
+        }
+    });
+    let fiber_pid = spawn_fiber(
+        &mut sched,
+        &fiber_mod,
+        FiberFuture::new(coroutine, "refs_receiver".into()),
+    );
+
+    // Drive until parked on recv-refs (its A5 mailbox_await state is installed).
+    let mut parked = false;
+    for _ in 0..2_000 {
+        let _ = sched.run_one();
+        if sched.process_table().get(&fiber_pid).is_some_and(|p| {
+            p.status == ProcessStatus::TrapWaiting
+                && matches!(p.fiber_park.as_deref(), Some(FiberPark::RecvRefs))
+                && p.mailbox_await.is_some()
+        }) {
+            parked = true;
+            break;
+        }
+    }
+    assert!(
+        parked,
+        "fiber never parked on recv-refs (mailbox_await not installed)"
+    );
+
+    // A reply carrying the watched ref at the fixed OTP reply position (element 0
+    // of a 2-tuple): {Ref, payload}.
+    let reply = Term::tuple(vec![
+        Term::reference(dreamvm_term::Ref::new(watched.clone())),
+        atom(b"pong"),
+    ]);
+    assert!(
+        sched.process_table_mut().deliver_routed(&fiber_pid, reply),
+        "the watched reply must be delivered"
+    );
+
+    let mut val: Option<Term> = None;
+    for _ in 0..200_000 {
+        match sched.run_one() {
+            RunResult::Exited(p, reason, v) if p == fiber_pid => {
+                assert!(matches!(reason, ExitReason::Normal), "got {reason:?}");
+                val = Some(v);
+                break;
+            }
+            RunResult::Drained => std::thread::sleep(Duration::from_millis(1)),
+            _ => {}
+        }
+    }
+    let val = val.expect("fiber never exited after the watched reply arrived");
+    // The delivered BARE reply {Ref, pong} -- NOT the {ok, {Ref, pong}} A5 wrap.
+    let ReprView::Tuple(e) = val.view() else {
+        panic!("fiber reply must be the bare {{Ref, pong}} tuple; got {val:?}");
+    };
+    assert!(
+        e.len() == 2 && matches!(e[0].view(), ReprView::Ref(r) if r.inner() == &watched),
+        "fiber reply must carry the watched ref at element 0 (bare, unwrapped); got {val:?}"
+    );
+}
