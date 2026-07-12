@@ -106,6 +106,13 @@ tokio-rustls = { workspace = true }
 # A dev-only edge (check-layers exempts dev-deps; the production graph is
 # unchanged -- only `dreamvm-cli` boots the host in production).
 dreamvm-host-runtime = { path = "../dreamvm-host-runtime" }
+# The acceptance Phoenix app supervises a NATIVE child (`:pool_manager`, the
+# Tokenboard demo's Rust gen_server -- v0.8 E5 element 2), so the in-process
+# harnesses that boot that app must link the crate registering the child type
+# and install the same native-spawn seam the daemon installs. Dev-only: in
+# production this crate is linked by `dreamvm-cli`, the assembly layer, and
+# `dreamvm` does not name it (it cannot -- see `dreamvm_cli::build_bif_table`).
+dreamvm-tokenboard = { path = "../dreamvm-tokenboard" }
 dreamvm-mailbox = { path = "../dreamvm-mailbox" }
 erly-file-host-core = { workspace = true }
 

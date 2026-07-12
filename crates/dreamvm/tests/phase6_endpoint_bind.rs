@@ -352,6 +352,19 @@ fn phase6_endpoint_binds_on_per_node_port() {
         .expect("tokio runtime for phase6 probe");
 
     let _guard = runtime.handle().enter();
+
+    // The acceptance app supervises a NATIVE child (`:pool_manager`, the
+    // Tokenboard demo's Rust gen_server -- v0.8 E5 element 2), so this
+    // in-process harness has to install the same native-spawn seam the daemon
+    // installs before boot. Without it `dreamvm:spawn_native/3` answers `notsup`,
+    // the supervisor fails to start the child, and `dream_acceptance` never comes
+    // up -- so the endpoint never binds and this probe fails for a reason that has
+    // nothing to do with endpoints. (`dreamvm_tokenboard` is linked as a dev-dep
+    // for its link-time child-type registration; `use ... as _` is the same
+    // spelling `dreamvm build` emits for a third-party native crate.)
+    use dreamvm_tokenboard as _;
+    dreamvm_host_runtime::install_native_spawner(&mut sched, runtime.handle());
+
     let outcome = BootExecutor::new(&mut sched).run(&script);
 
     if let Err(e) = outcome {

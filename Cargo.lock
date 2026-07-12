@@ -1157,6 +1157,7 @@ dependencies = [
  "dreamvm-sched",
  "dreamvm-term",
  "dreamvm-test-fixtures",
+ "dreamvm-tokenboard",
  "erly-etf",
  "erly-file-host-core",
  "erly-release",

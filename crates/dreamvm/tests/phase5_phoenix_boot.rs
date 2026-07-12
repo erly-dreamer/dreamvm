@@ -155,6 +155,23 @@ fn phase5_application_ensure_all_started_phoenix() {
     }
     let script = make_script(instructions);
 
+    // The acceptance app supervises a native child (`:pool_manager`, the
+    // Tokenboard demo's Rust gen_server -- v0.8 E5 element 2), so this in-process
+    // harness installs the same native-spawn seam the daemon does. Unlike the
+    // phase6 probes this test had no tokio runtime at all; it needs one now,
+    // because the spawn traps and the reply is bridged onto the runtime's
+    // blocking pool. Without the seam `dreamvm:spawn_native/3` answers `notsup`,
+    // the supervisor fails to start the child, and `dream_acceptance` -- which
+    // this probe exists to assert is RUNNING -- never comes up.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime for phase5 probe");
+    let handle = runtime.handle().clone();
+
+    use dreamvm_tokenboard as _;
+    dreamvm_host_runtime::install_native_spawner(&mut sched, &handle);
+
     // Chain A #36 keystone: run the boot driver on a scoped thread with
     // BEAM_INTERP_STACK_SIZE (matches phase6.3 pattern). The real OTP AC
     // path recurses deeper through apply_fun + Inspect.Algebra than the
@@ -163,7 +180,10 @@ fn phase5_application_ensure_all_started_phoenix() {
         std::thread::Builder::new()
             .name("phase5-bootexec".into())
             .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
-            .spawn_scoped(s, || BootExecutor::new(&mut sched).run(&script))
+            .spawn_scoped(s, || {
+                let _guard = handle.enter();
+                BootExecutor::new(&mut sched).run(&script)
+            })
             .expect("spawn phase5 boot driver thread")
             .join()
             .expect("phase5 boot driver thread panicked")
