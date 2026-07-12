@@ -134,6 +134,9 @@ pub struct DreamConfig {
     /// The P6 thread-tier pool ceiling: the max concurrent
     /// [`Node::spawn_thread`] OS-thread processes before a spawn is refused.
     thread_ceiling: usize,
+    /// `:`-separated OTP-style LIBRARY dirs (the `ERL_LIBS` rule). `None` (the
+    /// default) means an empty code path: no BEAM module is resolvable at all.
+    erl_libs: Option<String>,
 }
 
 impl DreamConfig {
@@ -145,7 +148,41 @@ impl DreamConfig {
             profile: BootProfile::Headless,
             tokio_handle: None,
             thread_ceiling: DEFAULT_THREAD_CEILING,
+            erl_libs: None,
         }
+    }
+
+    /// Put BEAM code on the embedded VM's code path.
+    ///
+    /// **Without this, no BEAM module is resolvable at all** -- not `lists`, not
+    /// `gen_server`, not `erl_eval`. A bare [`DreamConfig::headless`] VM hosts
+    /// native Rust processes and nothing else, which is the right floor for the
+    /// "Lua mode" embedder but a surprise for anyone who expects to reach OTP.
+    ///
+    /// `erl_libs` is a `:`-separated list of OTP-style LIBRARY directories -- the
+    /// `ERL_LIBS` rule, where each entry holds `<app>/ebin` children. So an OTP
+    /// install is `<root>/lib`, and Elixir rides the same path:
+    ///
+    /// ```no_run
+    /// # use dreamvm_host_runtime::{Dream, DreamConfig};
+    /// // OTP only: `lists`, `gen_server`, `compile`, `erl_eval` all resolve.
+    /// let dream = Dream::start(
+    ///     DreamConfig::headless().erl_libs("/usr/lib/erlang/lib"),
+    /// ).unwrap();
+    ///
+    /// // OTP + Elixir.
+    /// let dream = Dream::start(
+    ///     DreamConfig::headless().erl_libs("/usr/lib/erlang/lib:/usr/lib/elixir/lib"),
+    /// ).unwrap();
+    /// # let _ = dream;
+    /// ```
+    ///
+    /// Modules lazy-load from here on first reference, exactly as in the daemon.
+    /// This does NOT boot the application controller or any OTP application (see
+    /// the module docs): code becomes *reachable*, not *started*.
+    pub fn erl_libs(mut self, erl_libs: impl Into<String>) -> Self {
+        self.erl_libs = Some(erl_libs.into());
+        self
     }
 
     /// Lend DREAM the host's tokio runtime instead of DREAM building its own (the
@@ -224,9 +261,24 @@ impl Dream {
         // `Send` (HeadlessVm already moves it onto its drive thread), so it
         // returns across the join.
         let profile = config.profile;
+        let erl_libs = config.erl_libs.clone();
         let scheduler = std::thread::spawn(move || match profile {
-            // Headless: an empty VM (no OTP, no `.beam`), a minimal boot set.
-            BootProfile::Headless => dreamvm::Vm::new().build_persistent_scheduler(),
+            // Headless: a minimal boot set, and a code path only if the embedder
+            // asked for one (`DreamConfig::erl_libs`). Without it the module set
+            // is empty and no BEAM module resolves.
+            BootProfile::Headless => {
+                let mut vm = dreamvm::Vm::new();
+                if let Some(erl_libs) = erl_libs {
+                    // The code server's own ERL_LIBS rule: each library dir's
+                    // `<app>/ebin` children. One owner, no second lookup path.
+                    let sources = dreamvm_code_server::CodePathSources {
+                        erl_libs: Some(erl_libs),
+                        ..Default::default()
+                    };
+                    vm.configure_code_path(dreamvm_code_server::CodePath::from_sources(&sources));
+                }
+                vm.build_persistent_scheduler()
+            }
         })
         .join()
         .map_err(|_| BootError::BootPanicked)?;

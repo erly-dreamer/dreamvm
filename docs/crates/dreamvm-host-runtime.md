@@ -902,6 +902,35 @@ internal `HeadlessVm` mechanics to `Dream::start` / `DreamConfig` / `Dream::stop
 - **One `Dream` per process**: a process-global guard; a concurrent second
   `start` returns `BootError::AlreadyRunning`; a sequential start after `stop`
   succeeds (the per-VM statics are quiescent).
+- **`DreamConfig::erl_libs(..)` -- BEAM code on the embedded code path.**
+  Without it the embedded VM's module set is EMPTY: not `lists`, not
+  `gen_server.beam`, not `erl_eval` -- native Rust processes and nothing else.
+  That is the intended "Lua mode" floor, but it is a surprise for an embedder
+  who expects to reach OTP, so the knob is explicit: a `:`-separated list of
+  OTP-style LIBRARY dirs (the `ERL_LIBS` rule -- each entry holds `<app>/ebin`
+  children, so an OTP install is `<root>/lib`, and Elixir rides the same list).
+  Modules lazy-load from it exactly as in the daemon. It makes code *reachable*,
+  not *started*: no application controller, no OTP application, no `.boot`
+  script (see the Elixir note below).
+- **Runtime code definition works, in-process, with no toolchain.** With a code
+  path, an embedder can *write BEAM code into its own VM at runtime*: `erl_scan`
+  -> `erl_parse` -> `compile:forms/2` -> `erlang:load_module/2`, the OTP
+  compiler executing INSIDE DREAM, no `erlc` and no files -- and the module it
+  just defined can `gen_server:call` a native Rust gen_server registered on the
+  same VM. The whole round trip is pinned by
+  `tests/embed_runtime_compile.rs`. The heterogeneous term arguments this needs
+  (a token list, an options list) are why `Node::eval_blocking_terms` exists
+  alongside `Node::eval_blocking<T, A: Encode>`, which is generic over ONE arg
+  type and cannot express them.
+- **Elixir seam (measured).** DREAM runs Elixir's EVALUATOR on this profile --
+  `Code.eval_string`, including `Enum`, bindings, interpolation, and a
+  `GenServer.call` straight into a native Rust server. It does NOT run
+  `defmodule` / `Code.compile_string`: those read an `elixir_config` ETS table
+  that the **`:elixir` application** creates, and starting an application needs
+  an application controller this profile does not boot
+  (`application:ensure_all_started(elixir)` -> `noproc` on
+  `application_controller`). A BOOT-PROFILE gap, not a capability gap -- filed,
+  not worked around.
 - **Headless profile only.** `DreamConfig::headless()` (rung 1: embedded logic +
   native supervision, no distribution) is fully delivered. The full
   cluster-citizen profile (`DreamConfig::node(name, cookie)`, rung 2) and the
