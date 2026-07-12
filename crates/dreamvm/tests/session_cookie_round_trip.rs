@@ -416,6 +416,12 @@ fn session_cookie_round_trip_returns_200() {
     use dreamvm_tokenboard as _;
     dreamvm_host_runtime::install_native_spawner(&mut sched, &handle);
 
+    // ADR 0033: same shape as the daemon (boot on a scoped thread, then MOVE the
+    // `Scheduler` into the driver thread below), so the acceptance app's fiber
+    // child (`:doc_watcher`) must not take its first poll -- and therefore its
+    // thread pin -- during boot. The driver claims its home thread below.
+    sched.set_defer_fiber_polls(true);
+
     std::thread::scope(|s| {
         std::thread::Builder::new()
             .name("session-cookie-bootexec".into())
@@ -456,6 +462,9 @@ fn session_cookie_round_trip_returns_200() {
         .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
         .spawn(move || {
             let _guard = handle.enter();
+            // ADR 0033: the scheduler lives and dies on THIS thread from here;
+            // the supervised fiber's first poll happens here and pins here.
+            sched.claim_fiber_home_thread();
             while !stop_drive.load(std::sync::atomic::Ordering::Relaxed) {
                 for _ in 0..64 {
                     let _ = sched.run_one();

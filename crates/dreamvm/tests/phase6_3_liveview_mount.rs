@@ -327,6 +327,16 @@ fn phase6_3_get_root_returns_liveview_html() {
     use dreamvm_tokenboard as _;
     dreamvm_host_runtime::install_native_spawner(&mut sched, &handle);
 
+    // ADR 0033: this probe has the DAEMON's scheduler-threading shape -- it boots
+    // on a scoped `phase6_3-bootexec` thread and then MOVES the `Scheduler` by
+    // value into the `phase6_3-driver` thread below. The acceptance app's tree
+    // contains a fiber (`:doc_watcher`, element 8), and a fiber pins to the OS
+    // thread of its FIRST poll. Polling it during boot would pin it to the
+    // bootexec thread and every later poll would come from the driver thread --
+    // which the hard pin assert catches (it caught exactly this, here). Defer
+    // fiber polls across boot; the driver claims its home thread below.
+    sched.set_defer_fiber_polls(true);
+
     // Run the BootExecutor on a scoped thread with a 32 MiB stack. The
     // debug-build interpreter's Inspect.Algebra recursion through
     // apply_fun on the Rust stack exhausts the default 8 MiB during
@@ -389,6 +399,10 @@ fn phase6_3_get_root_returns_liveview_html() {
         .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
         .spawn(move || {
             let _guard = handle.enter();
+            // ADR 0033: the scheduler now lives (and will be dropped) on THIS
+            // thread. Release the boot-phase fiber deferral: the supervised
+            // fiber's first poll happens here and pins here.
+            sched.claim_fiber_home_thread();
             while !stop_drive.load(std::sync::atomic::Ordering::Relaxed) {
                 for _ in 0..64 {
                     let _ = sched.run_one();

@@ -172,6 +172,26 @@ fn phase5_application_ensure_all_started_phoenix() {
     use dreamvm_tokenboard as _;
     dreamvm_host_runtime::install_native_spawner(&mut sched, &handle);
 
+    // ADR 0033: this probe has NO stable fiber home thread, and that is
+    // structural, not an oversight. `sched` is a local owned by the TEST thread;
+    // the BootExecutor drives it from a scoped `phase5-bootexec` thread (borrowed,
+    // for the 32 MiB stack) and it is DROPPED back on the test thread at the end.
+    // So a fiber polled during boot would pin to the bootexec thread and then be
+    // force-unwound on the test thread at drop -- which the hard pin assert
+    // catches (it caught exactly this, here: "dropped on ThreadId(2) but is pinned
+    // to ThreadId(35)").
+    //
+    // The acceptance app's tree now contains a fiber (`:doc_watcher`, element 8),
+    // so this probe declines to poll fibers AT ALL: deferral stays on for the
+    // whole test. `dreamvm:spawn_native` does not await a fiber's init ack, so the
+    // child still starts, is named and is linked -- which is all this probe
+    // asserts (that `dream_acceptance` comes up). The fiber's body simply never
+    // runs, its coroutine stays un-started, and the drop is a no-op on any thread.
+    // Fiber EXECUTION is covered where it has a real home thread:
+    // `dreamvm-sched`'s `fiber_thread_pin` / `fiber_integration` tests and
+    // acceptance element 8 (`tokenboard_fiber_tier.rs`).
+    sched.set_defer_fiber_polls(true);
+
     // Chain A #36 keystone: run the boot driver on a scoped thread with
     // BEAM_INTERP_STACK_SIZE (matches phase6.3 pattern). The real OTP AC
     // path recurses deeper through apply_fun + Inspect.Algebra than the
