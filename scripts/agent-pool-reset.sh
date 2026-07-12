@@ -90,7 +90,11 @@ EOF
 # fingerprints) and rebuild -- still the right trade. A slot target that
 # already has content keeps its own (better) incremental cache.
 main_target="$repo_root/target"
-if [[ -z "$(ls -A "$slot_target" 2>/dev/null)" && -d "$main_target/debug" ]]; then
+# Cargo may leave this metadata file behind after a clean. It carries no build
+# artifacts and should not prevent an otherwise empty target from being seeded.
+slot_artifact="$(find "$slot_target" -mindepth 1 -maxdepth 1 ! -name .rustc_info.json -print -quit)"
+if [[ -z "$slot_artifact" && -d "$main_target/debug" ]]; then
+    rm -f "$slot_target/.rustc_info.json"
     if cp --reflink=always -a "$main_target/." "$slot_target/" 2>/dev/null; then
         echo "slot $slot: target reflink-seeded from main's warm cache"
     else
