@@ -276,7 +276,29 @@ these be documented as thought of):
   (5) proptest Arbitrary strategies for Encode types (the codec
   fuzzing on-ramp, v0.8 test-suite theme);
   (6) insta-style snapshots over #[derive(Inspect)]-rendered state
-  (post-E3).
+  (post-E3);
+  (7) `#[dreamvm_test::fixture("probe.erl")]` -- the file-based twin
+  of the erl_beam! macro (compile an external .erl/.ex at build time,
+  embed the bytes) for fixtures too big for inline sigils; pairs with
+  07's fixture-provenance conventions;
+  (8) assert_delivery!-style matchers: pattern-assert on a Delivery
+  with structured failure output (got-vs-expected arms, decoded
+  payloads rendered), replacing hand-rolled matches!+panic chains;
+  (9) trace-sequence assertions over the E3 hooks
+  (vm.trace(pid).assert_sequence([send, recv, ..]) once trace/3 on
+  native pids is fully claimed);
+  (10) differential-harness output quality: truncation-aware diff
+  verdicts ("DREAM run truncated" + captured stderr, never a bare
+  list diff) + wait-until-dead bounded sampling in driver scripts --
+  the two class-audit improvements the known-issues register already
+  names, restated here as the shared-harness work item;
+  (11) toolchain-discovery has ONE owner: today the pinned-erlc path
+  (~/.local/share/mise/...) is hardcoded per test file; rung (1)'s
+  discovery helper deletes every copy;
+  (12) failing-test incident bundles: 07 already pins that facade
+  test failures emit the same incident bundle production crashes get
+  once E3's enrichment exists -- wire it when the stitched-trace
+  residual lands.
 
 ## 2. v0.8-PARALLEL -- the perf-parity completion program
 
