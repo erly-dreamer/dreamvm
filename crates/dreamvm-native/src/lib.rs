@@ -241,6 +241,31 @@ pub mod resources {
     pub use dreamvm_nif::{OnOwnerDown, Resource, resource};
 }
 
+pub mod introspection {
+    //! Typed reads of the BEAM side from Rust -- the E3 introspection twin
+    //! (from `dreamvm-bif-traits` + `dreamvm-host-runtime`).
+    //!
+    //! **Stability: experimental.** The E3 observability surface; grows as more
+    //! typed reads land.
+    //!
+    //! Direct, typed reads with NO eval hop, in two caller contexts. On the
+    //! scheduler thread, an [`Env`](crate::env::Env) reads the authoritative
+    //! `ProcessTable` in place -- `env.registered()`, `env.nodes()`,
+    //! `env.process_summary(pid)`, `env.memory()`, all returning the typed
+    //! [`ProcessSummary`] / [`MemoryStats`] here. Off the VM, the same reads are
+    //! a stated `SubstrateQuery` round-trip on the host substrate handle (a
+    //! cross-process `process_info` is scheduler-owned state, so the honest form
+    //! is a round-trip, never a racy raw read). For ETS, [`TypedTable::size`] /
+    //! [`TypedTable::memory_words`] are the typed `ets:info` reads
+    //! ([`TypedTableError`] on a decode/registry failure).
+    //!
+    //! Honesty rule (`08-observability.md`): every field is REAL VM-tracked
+    //! state. Rust-side (system-heap) state is NOT here -- that lives in
+    //! `dreamvm:native_info`, honestly labelled.
+    pub use dreamvm_bif_traits::{MemoryStats, ProcessSummary};
+    pub use dreamvm_host_runtime::{TypedTable, TypedTableError};
+}
+
 /// The curated author prelude: `use dreamvm_native::prelude::*;`.
 ///
 /// Everything a native service author names, and nothing they do not. Glob it
@@ -254,6 +279,7 @@ pub mod prelude {
     pub use crate::embed::{BootError, Dream, DreamConfig};
     pub use crate::env::{BifEnv, CanSuspend, Env, IsSuspendable, NoSuspend, Pole};
     pub use crate::imports::{ImportError, NoError, beam_module};
+    pub use crate::introspection::{MemoryStats, ProcessSummary, TypedTable, TypedTableError};
     pub use crate::messaging::{
         Delivery, Dest, DestError, IntoDest, ReplyError, ReplyTo, Request, classify,
     };

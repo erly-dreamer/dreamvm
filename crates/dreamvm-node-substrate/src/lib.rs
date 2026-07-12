@@ -276,6 +276,54 @@ impl DreamSubstrateTx {
             }
         }
     }
+
+    // --- typed introspection reads (E3, the off-VM twin) -----------------
+    //
+    // Direct, typed reads of the BEAM side from off-VM Rust with no eval hop.
+    // Each is a stated `SubstrateQuery` round-trip to the scheduler drain (an
+    // off-VM caller is not on the scheduler thread, so it cannot read the
+    // authoritative `ProcessTable` in place -- the honest model per
+    // `08-observability.md`). They require the authoritative-read channel
+    // (`Self::with_query`); a push-only host (no channel) safe-degrades to an
+    // empty / `None` result, exactly as its `is_process_alive` degrades. The
+    // on-scheduler twin of each is a direct read on `dreamvm_bif_traits::Env`.
+
+    /// The node-global registered names (`erlang:registered/0`).
+    pub fn registered(&self) -> Vec<Atom> {
+        match &self.query_tx {
+            Some(tx) => query::query_registered(tx),
+            None => Vec::new(),
+        }
+    }
+
+    /// The currently connected nodes (`erlang:nodes/0`).
+    pub fn nodes(&self) -> Vec<erly_symbols::NodeName> {
+        match &self.query_tx {
+            Some(tx) => query::query_nodes(tx),
+            None => Vec::new(),
+        }
+    }
+
+    /// A typed `process_info`-shaped summary of `pid`, or `None` if it is not
+    /// live (or no authoritative channel is wired).
+    pub fn process_summary(&self, pid: &Pid) -> Option<dreamvm_bif_traits::ProcessSummary> {
+        match &self.query_tx {
+            Some(tx) => query::query_process_summary(tx, pid),
+            None => None,
+        }
+    }
+
+    /// The node-wide process-tier memory aggregates (`erlang:memory()`-shaped).
+    pub fn memory(&self) -> dreamvm_bif_traits::MemoryStats {
+        match &self.query_tx {
+            Some(tx) => query::query_memory(tx),
+            None => dreamvm_bif_traits::MemoryStats {
+                process_count: 0,
+                total_heap_words: 0,
+                total_message_queue_len: 0,
+            },
+        }
+    }
 }
 
 impl NodeSubstrate for DreamSubstrateTx {

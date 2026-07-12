@@ -2063,6 +2063,7 @@ version = "0.6.0"
 dependencies = [
  "dreamvm-atom-table",
  "dreamvm-bif-erlang",
+ "dreamvm-bif-traits",
  "dreamvm-etf",
  "dreamvm-mailbox",
  "dreamvm-process",

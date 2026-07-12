@@ -50,7 +50,7 @@
 
 use std::sync::mpsc::{Sender, channel};
 
-use erly_symbols::{Atom, Pid};
+use erly_symbols::{Atom, NodeName, Pid};
 
 /// Which ERTS break-menu state dump a [`SubstrateQuery::BreakInfo`] asks for.
 ///
@@ -181,6 +181,43 @@ pub enum SubstrateQuery {
         /// The one-shot reply channel: `true` if the target was alive.
         reply: Sender<bool>,
     },
+
+    // --- typed introspection reads (E3, the off-VM twin) ------------------
+    //
+    // The off-VM half of the introspection twin: an off-VM caller cannot read
+    // the scheduler-owned `ProcessTable` directly (it is not on the scheduler
+    // thread), so each read is a stated round-trip over this channel -- never a
+    // racy raw read. The on-scheduler `Env` twin of each reads the table in
+    // place (`dreamvm_bif_traits::Env`). The scheduler answers all four in
+    // `drain_substrate_queries` under its `&mut ProcessTable`.
+    /// The node-global registered names (`erlang:registered/0`).
+    Registered {
+        /// The one-shot reply channel the scheduler fills with the atoms.
+        reply: Sender<Vec<Atom>>,
+    },
+
+    /// The currently connected nodes (`erlang:nodes/0`).
+    Nodes {
+        /// The one-shot reply channel the scheduler fills with the node names.
+        reply: Sender<Vec<NodeName>>,
+    },
+
+    /// A typed `process_info`-shaped summary of `pid`, or `None` if not live.
+    ///
+    /// A cross-process `process_info` is scheduler-owned state (OTP itself traps
+    /// for it), so this is the honest round-trip form -- never a racy raw read.
+    ProcessSummary {
+        /// The process to summarise.
+        pid: Pid,
+        /// The one-shot reply channel the scheduler fills with the summary.
+        reply: Sender<Option<dreamvm_bif_traits::ProcessSummary>>,
+    },
+
+    /// The node-wide process-tier memory aggregates (`erlang:memory()`-shaped).
+    Memory {
+        /// The one-shot reply channel the scheduler fills with the aggregates.
+        reply: Sender<dreamvm_bif_traits::MemoryStats>,
+    },
 }
 
 /// Issue an authoritative `is_process_alive` round-trip: send the query, block
@@ -286,4 +323,59 @@ pub(crate) fn query_whereis(tx: &Sender<SubstrateQuery>, name: &Atom) -> Option<
         return None; // scheduler gone: name unresolvable
     }
     reply_rx.recv().unwrap_or(None)
+}
+
+/// Issue a `registered` round-trip. Empty on a dropped channel (scheduler
+/// shutting down): the honest safe-degrade for a registry enumeration.
+pub(crate) fn query_registered(tx: &Sender<SubstrateQuery>) -> Vec<Atom> {
+    let (reply, reply_rx) = channel::<Vec<Atom>>();
+    if tx.send(SubstrateQuery::Registered { reply }).is_err() {
+        return Vec::new();
+    }
+    reply_rx.recv().unwrap_or_default()
+}
+
+/// Issue a `nodes` round-trip. Empty on a dropped channel.
+pub(crate) fn query_nodes(tx: &Sender<SubstrateQuery>) -> Vec<NodeName> {
+    let (reply, reply_rx) = channel::<Vec<NodeName>>();
+    if tx.send(SubstrateQuery::Nodes { reply }).is_err() {
+        return Vec::new();
+    }
+    reply_rx.recv().unwrap_or_default()
+}
+
+/// Issue a `process_summary` round-trip. `None` on a dropped channel or a
+/// not-live pid.
+pub(crate) fn query_process_summary(
+    tx: &Sender<SubstrateQuery>,
+    pid: &Pid,
+) -> Option<dreamvm_bif_traits::ProcessSummary> {
+    let (reply, reply_rx) = channel::<Option<dreamvm_bif_traits::ProcessSummary>>();
+    if tx
+        .send(SubstrateQuery::ProcessSummary {
+            pid: pid.clone(),
+            reply,
+        })
+        .is_err()
+    {
+        return None;
+    }
+    reply_rx.recv().unwrap_or(None)
+}
+
+/// Issue a `memory` round-trip. Zeroed aggregates on a dropped channel.
+pub(crate) fn query_memory(tx: &Sender<SubstrateQuery>) -> dreamvm_bif_traits::MemoryStats {
+    let (reply, reply_rx) = channel::<dreamvm_bif_traits::MemoryStats>();
+    if tx.send(SubstrateQuery::Memory { reply }).is_err() {
+        return dreamvm_bif_traits::MemoryStats {
+            process_count: 0,
+            total_heap_words: 0,
+            total_message_queue_len: 0,
+        };
+    }
+    reply_rx.recv().unwrap_or(dreamvm_bif_traits::MemoryStats {
+        process_count: 0,
+        total_heap_words: 0,
+        total_message_queue_len: 0,
+    })
 }

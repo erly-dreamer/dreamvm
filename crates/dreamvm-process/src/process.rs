@@ -560,6 +560,26 @@ pub enum ProcessStatus {
     Exited,
 }
 
+/// The DREAM-honest lowercase atom name for a [`ProcessStatus`], used by the
+/// typed introspection twin ([`super::ProcessTable::process_summary`]). This is
+/// a DREAM-native surface (not the OTP-diffed `process_info(P, status)` BIF), so
+/// it names DREAM's real internal states rather than folding them onto the
+/// coarser OTP status set.
+pub fn process_status_atom_name(status: &ProcessStatus) -> &'static str {
+    match status {
+        ProcessStatus::Created => "created",
+        ProcessStatus::Runnable => "runnable",
+        ProcessStatus::Running => "running",
+        ProcessStatus::Waiting => "waiting",
+        ProcessStatus::TrapWaiting => "trap_waiting",
+        ProcessStatus::ApplyFunWaiting => "apply_fun_waiting",
+        ProcessStatus::Hibernated => "hibernated",
+        ProcessStatus::Suspended => "suspended",
+        ProcessStatus::Exiting(_) => "exiting",
+        ProcessStatus::Exited => "exited",
+    }
+}
+
 /// The reason carried in `ProcessStatus::Exiting`.
 ///
 /// Separate from `ExitReason` (the public API type) to keep the status

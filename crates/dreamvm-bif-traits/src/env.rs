@@ -44,6 +44,7 @@ use erly_symbols::{Atom, NodeName, Pid, Ref};
 
 use crate::BifProcess;
 use crate::pole::{CanSuspend, IsSuspendable, NoSuspend, Pole};
+use crate::{MemoryStats, ProcessSummary};
 
 /// Scheduler priority of a process (`erlang:process_flag(priority, _)`).
 ///
@@ -397,5 +398,41 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
     #[inline]
     pub fn trap_signal(&mut self, sig: crate::Sig) {
         self.proc.trap_signal(&mut *self.ctx, sig)
+    }
+
+    // --- typed introspection reads (E3, the Rust-facing twin) ------------
+    //
+    // Direct, typed reads of the BEAM side with no eval hop: the executing
+    // process is on the scheduler thread, so these read the authoritative
+    // `ProcessTable` in place. The off-VM twin of each (for a caller NOT on the
+    // scheduler) is a `SubstrateQuery` round-trip -- see
+    // `dreamvm_node_substrate::DreamSubstrateTx`.
+
+    /// The node-global registered names (`erlang:registered/0`), as the atoms
+    /// themselves rather than terms.
+    #[inline]
+    pub fn registered(&mut self) -> Vec<Atom> {
+        self.proc.registered(&mut *self.ctx)
+    }
+
+    /// The currently connected nodes (`erlang:nodes/0`). A PURE read: unlike
+    /// [`Self::monitor_nodes`] it arms no topology subscription.
+    #[inline]
+    pub fn nodes(&mut self) -> Vec<NodeName> {
+        self.proc.nodes(&mut *self.ctx)
+    }
+
+    /// A typed `process_info`-shaped summary of `pid`, or `None` if it is not
+    /// live. On-scheduler this is a direct read; the off-VM twin is a stated
+    /// round-trip (a cross-process `process_info` is scheduler-owned state).
+    #[inline]
+    pub fn process_summary(&mut self, pid: &Pid) -> Option<ProcessSummary> {
+        self.proc.process_summary(&mut *self.ctx, pid)
+    }
+
+    /// The node-wide process-tier memory aggregates (`erlang:memory()`-shaped).
+    #[inline]
+    pub fn memory(&mut self) -> MemoryStats {
+        self.proc.memory(&mut *self.ctx)
     }
 }

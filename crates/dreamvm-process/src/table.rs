@@ -95,7 +95,7 @@ use crate::name_registry::SharedNameRegistry;
 use crate::pid_gen::PidGenerator;
 use crate::process::{
     ExitStatusReason, MsgToken, PendingIntrospect, Process, ProcessPriority, ProcessStatus,
-    SeqTraceToken, SpawnIntent, SpawnOpts, TrapFuture,
+    SeqTraceToken, SpawnIntent, SpawnOpts, TrapFuture, process_status_atom_name,
 };
 use crate::signal_queue::Signal;
 use crate::signals::{ExitReason, MonitorRef, SignalDispatch};
@@ -6570,6 +6570,62 @@ impl ProcessTable {
             });
         }
         out
+    }
+
+    // -----------------------------------------------------------------------
+    // Typed introspection reads (E3, the Rust-facing twin)
+    // -----------------------------------------------------------------------
+
+    /// The node-global registered names as their atoms (`erlang:registered/0`).
+    /// The typed-read companion of [`Self::registered_names`], which returns the
+    /// in-VM packed indices.
+    pub fn registered_atoms(&self) -> Vec<erly_symbols::Atom> {
+        self.registered_names()
+            .iter()
+            .map(|idx| idx.atom().clone())
+            .collect()
+    }
+
+    /// A typed [`ProcessSummary`](dreamvm_bif_traits::ProcessSummary) of `pid`,
+    /// or `None` if it is not live -- the `process_info`-shaped read the
+    /// introspection twin projects in both the on-scheduler `Env` context and
+    /// the off-VM `SubstrateQuery` round-trip. Every field is real VM-tracked
+    /// state; Rust-side heap is NOT included (`dreamvm:native_info` owns that).
+    pub fn process_summary(&self, pid: &ErlPid) -> Option<dreamvm_bif_traits::ProcessSummary> {
+        let proc = self.processes.get(pid)?;
+        Some(dreamvm_bif_traits::ProcessSummary {
+            pid: pid.clone(),
+            registered_name: self.registered_name(pid),
+            status: process_status_atom_name(&proc.status),
+            message_queue_len: proc.inbox.message_len(),
+            heap_words: proc.heap.young_len() + proc.heap.old_len(),
+            reductions: proc.reductions,
+            initial_call: proc
+                .initial_call
+                .as_ref()
+                .map(|(m, f, a)| (m.atom().clone(), f.atom().clone(), *a)),
+            trap_exit: proc.flags.trap_exit,
+        })
+    }
+
+    /// Node-wide, process-tier memory aggregates
+    /// ([`MemoryStats`](dreamvm_bif_traits::MemoryStats)) -- the
+    /// `erlang:memory()`-shaped read of the introspection twin. An
+    /// O(n_processes) scan of the honestly-tracked per-process heap + mailbox;
+    /// broader allocator carriers are deliberately out (DREAM has no
+    /// `alloc_util` framework to attribute them).
+    pub fn memory_stats(&self) -> dreamvm_bif_traits::MemoryStats {
+        let mut total_heap_words = 0usize;
+        let mut total_message_queue_len = 0usize;
+        for (_pid, proc) in self.processes.iter() {
+            total_heap_words += proc.heap.young_len() + proc.heap.old_len();
+            total_message_queue_len += proc.inbox.message_len();
+        }
+        dreamvm_bif_traits::MemoryStats {
+            process_count: self.processes.len(),
+            total_heap_words,
+            total_message_queue_len,
+        }
     }
 
     // -----------------------------------------------------------------------

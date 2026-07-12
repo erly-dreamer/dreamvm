@@ -151,3 +151,81 @@ fn substrate_query_answers_authoritatively_when_snapshot_would_be_wrong() {
     ctl_tx.send(Ctl::Stop).expect("send stop");
     worker.join().expect("worker thread joins");
 }
+
+/// The E3 introspection twin's OFF-VM half: the typed `registered()` /
+/// `process_summary()` / `memory()` reads round-trip a `SubstrateQuery` to the
+/// scheduler drain and read the authoritative `ProcessTable` -- the same
+/// scheduler-worker harness as above (a synchronous round-trip needs the
+/// answering side on a different thread).
+#[test]
+fn introspection_twin_reads_the_authoritative_table_off_vm() {
+    let (setup_tx, setup_rx) = channel();
+    let (stop_tx, stop_rx) = channel::<()>();
+
+    let worker = std::thread::spawn(move || {
+        let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+        // Two live processes, one carrying a directly-registered name.
+        let named_pid = sched.process_table_mut().spawn(SpawnOpts::default());
+        let _other = sched.process_table_mut().spawn(SpawnOpts::default());
+        let name = Atom::from_utf8(b"summary_target").expect("valid atom");
+        let _ = sched
+            .process_table_mut()
+            .register_name(AtomIndex::pack(name.clone(), 0, 0), named_pid.clone());
+
+        setup_tx
+            .send((
+                sched.host_op_sender(),
+                sched.substrate_query_sender(),
+                sched.arc_pid_gen(),
+                sched.arc_atom_table(),
+                named_pid.clone(),
+                name,
+            ))
+            .expect("send setup");
+
+        loop {
+            sched.run_one();
+            match stop_rx.try_recv() {
+                Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+    });
+
+    let (host_op_tx, query_tx, pid_gen, atom_table, named_pid, name) =
+        setup_rx.recv().expect("scheduler setup");
+    let tx = DreamSubstrateTx::with_query(host_op_tx, query_tx, pid_gen, Arc::clone(&atom_table));
+
+    // registered(): the directly-registered name is visible (a push-only
+    // snapshot, holding only the host's OWN names, would miss it).
+    assert!(
+        tx.registered().contains(&name),
+        "the authoritative registered() must see a name registered by another producer"
+    );
+
+    // process_summary(pid): a typed lens on the named process -- real fields,
+    // the registered name resolved.
+    let summary = tx
+        .process_summary(&named_pid)
+        .expect("a live process has a summary");
+    assert_eq!(summary.pid, named_pid);
+    assert_eq!(summary.registered_name.as_ref(), Some(&name));
+    assert_eq!(
+        summary.message_queue_len, 0,
+        "a fresh process has an empty mailbox"
+    );
+
+    // memory(): node-wide aggregates -- at least our two spawned processes plus
+    // the scheduler's own system processes.
+    let mem = tx.memory();
+    assert!(
+        mem.process_count >= 2,
+        "memory() counts the live processes (got {})",
+        mem.process_count
+    );
+
+    stop_tx.send(()).expect("send stop");
+    worker.join().expect("worker thread joins");
+}

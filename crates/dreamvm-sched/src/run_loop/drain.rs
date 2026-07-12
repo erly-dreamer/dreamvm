@@ -2452,6 +2452,31 @@ impl Scheduler {
                     // `am_kill` from init). Reply whether the target was alive.
                     let _ = reply.send(self.kill_process_from_break(&pid));
                 }
+                // --- typed introspection reads (E3, the off-VM twin) --------
+                //
+                // An off-VM caller cannot read the scheduler-owned ProcessTable
+                // in place, so it round-trips here; we answer under `&mut self`
+                // on the scheduler thread. Each mirrors the on-scheduler `Env`
+                // read of the same name (`dreamvm_bif_traits::Env`), reading the
+                // SAME table / node-pool source so the two twins never diverge.
+                dreamvm_node_substrate::SubstrateQuery::Registered { reply } => {
+                    let _ = reply.send(self.table.registered_atoms());
+                }
+                dreamvm_node_substrate::SubstrateQuery::Nodes { reply } => {
+                    // The same connected-node snapshot `erlang:nodes/0` and the
+                    // Env `nodes()` read use; an unparseable name is dropped.
+                    let names = dreamvm_bif_erlang::lifecycle::connected_node_names()
+                        .iter()
+                        .filter_map(|n| erly_symbols::NodeName::parse(n).ok())
+                        .collect();
+                    let _ = reply.send(names);
+                }
+                dreamvm_node_substrate::SubstrateQuery::ProcessSummary { pid, reply } => {
+                    let _ = reply.send(self.table.process_summary(&pid));
+                }
+                dreamvm_node_substrate::SubstrateQuery::Memory { reply } => {
+                    let _ = reply.send(self.table.memory_stats());
+                }
             }
         }
     }

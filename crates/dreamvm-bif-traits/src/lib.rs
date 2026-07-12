@@ -14,9 +14,11 @@ use dreamvm_term::Term;
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 
 mod env;
+mod introspection;
 mod kernel;
 pub mod pole;
 pub use env::{BifEnv, Env, Priority, RegisterError};
+pub use introspection::{MemoryStats, ProcessSummary};
 pub use kernel::{KernelMask, Sig};
 
 /// A per-Scheduler view of the loaded-module export table queried by
@@ -379,6 +381,50 @@ pub trait BifProcess {
     /// signal's watcher (the same `os:set_signal` producer). Delivered signals
     /// then arrive as `{notify, SigAtom}` -> `Delivery::Signal(sig)`.
     fn trap_signal(&mut self, _ctx: &mut Self::Ctx<'_>, _sig: crate::Sig) {}
+
+    // --- typed introspection reads (E3, on-scheduler twin) ----------------
+    //
+    // Direct reads of the BEAM side from an on-scheduler `Env` -- no eval hop,
+    // no round-trip (the executing process IS on the scheduler thread, so it
+    // reads the authoritative `ProcessTable`). The off-VM twin of each rides the
+    // ADR-0015 `SubstrateQuery` channel instead (a stated round-trip). Defaults
+    // are empty (no scheduler context); `ProcessImpl<P>` reads `ProcessTable`.
+
+    /// The node-global registered names (`erlang:registered/0`), backing
+    /// [`Env::registered`]. Default empty; `ProcessImpl<P>` reads
+    /// `ProcessTable::registered_atoms`.
+    fn registered(&mut self, _ctx: &mut Self::Ctx<'_>) -> Vec<Atom> {
+        Vec::new()
+    }
+
+    /// The currently connected nodes (`erlang:nodes/0`), backing [`Env::nodes`].
+    /// Unlike [`Self::monitor_nodes`] this is a PURE read -- it arms no topology
+    /// subscription. Default empty; `ProcessImpl<P>` snapshots the node pool.
+    fn nodes(&mut self, _ctx: &mut Self::Ctx<'_>) -> Vec<NodeName> {
+        Vec::new()
+    }
+
+    /// A typed `process_info`-shaped summary of `pid`, or `None` if it is not
+    /// live, backing [`Env::process_summary`]. Default `None`; `ProcessImpl<P>`
+    /// reads `ProcessTable::process_summary`.
+    fn process_summary(
+        &mut self,
+        _ctx: &mut Self::Ctx<'_>,
+        _pid: &Pid,
+    ) -> Option<crate::ProcessSummary> {
+        None
+    }
+
+    /// The node-wide process-tier memory aggregates (`erlang:memory()`-shaped),
+    /// backing [`Env::memory`]. Default zeroed; `ProcessImpl<P>` reads
+    /// `ProcessTable::memory_stats`.
+    fn memory(&mut self, _ctx: &mut Self::Ctx<'_>) -> crate::MemoryStats {
+        crate::MemoryStats {
+            process_count: 0,
+            total_heap_words: 0,
+            total_message_queue_len: 0,
+        }
+    }
 
     // NOTE: `spawn` is intentionally NOT a verb here. Native-process spawn
     // semantics (MFA vs native closure, the run-queue-fairness question) are

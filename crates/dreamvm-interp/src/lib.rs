@@ -8578,6 +8578,33 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
             .collect()
     }
 
+    fn registered(&mut self, ctx: &mut ProcessBifCtx<'_>) -> Vec<erly_symbols::Atom> {
+        ctx.table.registered_atoms()
+    }
+
+    fn nodes(&mut self, _ctx: &mut ProcessBifCtx<'_>) -> Vec<erly_symbols::NodeName> {
+        // A PURE read (no topology subscription): the same connected-node
+        // snapshot `erlang:nodes/0` and `monitor_nodes` read, minus the
+        // subscribe step. A name the pool cannot parse as a node atom is dropped
+        // rather than surfaced malformed.
+        dreamvm_bif_erlang::lifecycle::connected_node_names()
+            .iter()
+            .filter_map(|name| erly_symbols::NodeName::parse(name).ok())
+            .collect()
+    }
+
+    fn process_summary(
+        &mut self,
+        ctx: &mut ProcessBifCtx<'_>,
+        pid: &erly_symbols::Pid,
+    ) -> Option<dreamvm_bif_traits::ProcessSummary> {
+        ctx.table.process_summary(pid)
+    }
+
+    fn memory(&mut self, ctx: &mut ProcessBifCtx<'_>) -> dreamvm_bif_traits::MemoryStats {
+        ctx.table.memory_stats()
+    }
+
     fn trap_signal(&mut self, ctx: &mut ProcessBifCtx<'_>, sig: dreamvm_bif_traits::Sig) {
         // Arm the SIGNALS classifier bit and route this signal's future events
         // to this pid. The scheduler arms the OS watcher (the tokio os:set_signal

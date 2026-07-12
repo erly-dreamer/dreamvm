@@ -150,6 +150,33 @@ where
         Ok(())
     }
 
+    /// The number of rows in the table (OTP `ets:info(Tab, size)`) -- the typed
+    /// "ets info" read of the E3 introspection twin. O(1): the registry tracks
+    /// the row count, no walk.
+    pub fn size(&self) -> Result<usize, TypedTableError> {
+        let item = self
+            .registry
+            .read()
+            .expect("ets registry lock poisoned")
+            .info_item(&self.tid.to_term(), &self.owner, "size")?;
+        TermRef::new(&item)
+            .decode::<usize>()
+            .map_err(TypedTableError::Decode)
+    }
+
+    /// The table's memory footprint in words (OTP `ets:info(Tab, memory)`) --
+    /// the VM-tracked ETS memory, honestly the same number `ets:info` reports.
+    pub fn memory_words(&self) -> Result<usize, TypedTableError> {
+        let item = self
+            .registry
+            .read()
+            .expect("ets registry lock poisoned")
+            .info_item(&self.tid.to_term(), &self.owner, "memory")?;
+        TermRef::new(&item)
+            .decode::<usize>()
+            .map_err(TypedTableError::Decode)
+    }
+
     /// Decode-then-filter select: walk the table, decode each `{Key, Value}` row,
     /// and keep the rows `predicate` accepts (OTP `ets:select/2`'s typed analog).
     ///

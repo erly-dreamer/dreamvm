@@ -140,6 +140,15 @@ mod author_surface {
     // The `#[resource]` attribute macro is re-exported too (proven by the glob
     // import compiling); applying it needs a full ResourceState type, which the
     // Phase-D resource tests own.
+
+    // --- introspection: the typed BEAM-side reads (E3). The `Env` verbs
+    //     (`registered` / `nodes` / `process_summary` / `memory`) are inherent
+    //     methods on the already-named `Env`; here we name their typed results
+    //     and the typed ETS-info handle. ---
+    type NamesProcessSummary = ProcessSummary;
+    type NamesMemoryStats = MemoryStats;
+    type NamesTypedTable<K, V> = TypedTable<K, V>;
+    type NamesTypedTableError = TypedTableError;
 }
 
 // ===========================================================================
