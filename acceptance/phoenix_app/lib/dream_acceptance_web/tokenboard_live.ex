@@ -55,6 +55,33 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
   Elixir supervisor stand a fresh one back up. The proof that the restart is
   real -- rather than a re-registration of the same process -- is the
   incarnation counter in `:stats`, which the Rust service bumps in its `init`.
+
+  **Element 7 -- the observability panel.** `dreamvm:native_info/0,1`,
+  `dreamvm:resource_info/0` and `dreamvm:build_info/0` rendered live: the VM
+  introspecting its own native tier IS a panel. It is not a mock dashboard over
+  numbers this module keeps -- every value below is read out of the running VM
+  at render time, and the panel shows the SAME native tier the rest of this page
+  is built on: the `:pool_manager` gen_server of element 2 appears in
+  `native_info`'s enumeration, and `ex_tokenize` (element 1) appears in its
+  `nif_interceptions` list.
+
+  The panel's law is HONESTY (`docs/rust-interop/08-observability.md`). Several
+  of these fields answer a marked sentinel rather than a number the VM does not
+  have:
+
+    * `rust_memory => unknown` -- there is no per-process system-heap
+      attribution.
+    * `resources => []` -- resource ownership is not attributed per-process
+      (the node-wide counts are `resource_info/0`'s).
+    * `pool_size => unknown` -- DREAM offloads onto tokio's default blocking
+      pool, which it neither configures nor counts.
+    * `generated => false` + `undefined` hashes -- this daemon is a plain
+      `cargo build` of `dreamvm`, not a `dreamvm build` output, so there is
+      genuinely no manifest provenance to report.
+
+  Rendering any of those as `0`, or as an empty cell (which reads as zero), is
+  the exact lie 08 exists to forbid, so [`honest/1`](`honest/1`) renders a
+  sentinel AS ITSELF and the acceptance test asserts that it did.
   """
 
   use Phoenix.LiveView
@@ -87,7 +114,11 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
        last_result: "none",
        pool_in_use: in_use,
        pool_capacity: capacity,
-       pool_incarnation: incarnation
+       pool_incarnation: incarnation,
+       # Element 7: the panel is populated on the DEAD render too, so a plain
+       # `GET /tokenboard` already carries the VM's own account of its native
+       # tier -- no WebSocket, no JS.
+       panel: native_panel()
      )}
   end
 
@@ -229,6 +260,20 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
     {:reply, %{"in_flight" => in_flight}, assign(socket, in_flight: in_flight)}
   end
 
+  # ==================================================================
+  # ELEMENT 7: the observability panel.
+  # ==================================================================
+
+  # Re-read the VM's native tier. Every click re-runs the BIFs, so the panel is
+  # LIVE state and not a boot-time snapshot -- which is what the acceptance test
+  # proves by killing `:pool_manager` and watching the enumeration follow the
+  # supervisor's replacement pid.
+  @impl true
+  def handle_event("native_panel", _params, socket) do
+    panel = native_panel()
+    {:reply, panel, assign(socket, panel: panel)}
+  end
+
   # Did the job finish on its own, or did we kill it mid-flight? The acceptance
   # test needs to tell those apart: a cancellation proof that silently passes
   # because the job had already completed would be proving nothing.
@@ -284,6 +329,30 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
     <div id="tb-pool-capacity">{@pool_capacity}</div>
     <div id="tb-pool-incarnation">{@pool_incarnation}</div>
 
+    <h2>native tier</h2>
+    <div id="tb-native-count">{length(@panel["natives"])}</div>
+    <div id="tb-native-types">{Enum.map_join(@panel["natives"], ",", & &1["type"])}</div>
+    <div id="tb-native-pids">{Enum.map_join(@panel["natives"], ",", & &1["pid"])}</div>
+    <div id="tb-native-home">{@panel["lens"]["home"]}</div>
+    <div id="tb-native-crate">{@panel["lens"]["crate"]["name"]}</div>
+    <div id="tb-native-crate-version">{@panel["lens"]["crate"]["version"]}</div>
+    <div id="tb-native-pending">{@panel["lens"]["pending"]}</div>
+    <div id="tb-nif-interceptions">{Enum.join(@panel["lens"]["nif_interceptions"], ",")}</div>
+    <div id="tb-dangling-imports">{@panel["lens"]["dangling_imports"]}</div>
+    <div id="tb-ex-tokenize-loaded">{to_string(@panel["ex_tokenize_loaded"])}</div>
+
+    <h2>honest sentinels -- the VM does not know these, and says so</h2>
+    <div id="tb-rust-memory">{@panel["lens"]["rust_memory"]}</div>
+    <div id="tb-native-resources">{@panel["lens"]["resources"]}</div>
+    <div id="tb-pool-size">{@panel["pool_size"]}</div>
+    <div id="tb-build-generated">{to_string(@panel["build"]["generated"])}</div>
+    <div id="tb-build-manifest">{@panel["build"]["manifest_sha256"]}</div>
+
+    <h2>resource types</h2>
+    <div id="tb-resource-types">
+      {Enum.map_join(@panel["resources"], ",", &"#{&1["type"]}=#{&1["live"]}")}
+    </div>
+
     <button id="tokenize" phx-click="tokenize_sample">tokenize</button>
     <button id="start-job" phx-click="start_job" phx-value-mb="48">start job</button>
     <button id="cancel-job" phx-click="cancel_job">cancel job</button>
@@ -292,8 +361,120 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
     <button id="pool-reserve" phx-click="pool_reserve">reserve</button>
     <button id="pool-kill" phx-click="pool_kill">kill pool</button>
     <button id="pool-pid" phx-click="pool_pid">pool pid</button>
+    <button id="native-panel" phx-click="native_panel">refresh native panel</button>
     """
   end
+
+  # ==================================================================
+  # ELEMENT 7: reading the VM's own account of its native tier.
+  # ==================================================================
+
+  # The whole panel, read fresh out of the running VM.
+  #
+  # Four `dreamvm:*` verbs, each answering a question no BEAM verb can:
+  #
+  #   * `native_info/0` -- WHICH pids are native, and what tier each is. Note it
+  #     is a PAGED enumeration (`{Page, Continuation}`, the `ets:select/1`
+  #     idiom); the demo's native tier fits in one page, and the panel says so
+  #     rather than pretending the verb is unpaged.
+  #   * `native_info(Pid)` -- the per-process lens: home, crate, pending state,
+  #     and the node-wide native-health aggregates (dangling imports, observed
+  #     NIF interceptions).
+  #   * `resource_info/0` -- live instance counts per registered NIF resource
+  #     type, node-wide.
+  #   * `build_info/0` -- what native crates this binary was assembled from.
+  #
+  # ...plus `blocking_pool_info/0`, which element 3 already leans on.
+  defp native_panel do
+    {natives, cont} = :dreamvm.native_info()
+    pool = Process.whereis(:pool_manager)
+    lens = if pool, do: :dreamvm.native_info(pool), else: :undefined
+    build = :dreamvm.build_info()
+    pool_info = :dreamvm.blocking_pool_info()
+
+    %{
+      "natives" =>
+        Enum.map(natives, fn {pid, type} ->
+          %{"pid" => inspect(pid), "type" => Atom.to_string(type)}
+        end),
+      # `$end_of_natives` means the whole native tier fit in this page.
+      "page_complete" => cont == :"$end_of_natives",
+      "pool_pid" => pool_pid(),
+      # `native_info/1` on the LiveView's OWN pid. It must answer `undefined`:
+      # this process is ordinary BEAM, and a lens that answered anything else
+      # would be enumerating processes rather than identifying native ones.
+      "self_is_native" => :dreamvm.native_info(self()) != :undefined,
+      "lens" => lens_panel(lens),
+      "resources" =>
+        Enum.map(:dreamvm.resource_info(), fn {type, live} ->
+          %{"type" => Atom.to_string(type), "live" => live}
+        end),
+      "build" => %{
+        "generated" => Map.fetch!(build, :generated),
+        "manifest_sha256" => honest(Map.fetch!(build, :manifest_sha256)),
+        "lockfile_sha256" => honest(Map.fetch!(build, :lockfile_sha256)),
+        "natives" => Enum.map(Map.fetch!(build, :natives), &honest_native_crate/1)
+      },
+      "in_flight" => Map.fetch!(pool_info, :in_flight),
+      "pool_size" => honest(Map.fetch!(pool_info, :pool_size)),
+      # Element 1's wrapper module, as the VM sees it. `DreamAcceptance.Application`
+      # loads it at boot precisely so its `@on_load` -- and therefore the
+      # `load_nif/2` fake-ok -- actually runs; this cell is where the panel says
+      # whether that happened, and it is what makes `nif_interceptions` non-empty.
+      "ex_tokenize_loaded" => :erlang.module_loaded(ExTokenize)
+    }
+  end
+
+  # The per-pid lens, with every sentinel field kept as the sentinel it is.
+  defp lens_panel(:undefined), do: %{"present" => false}
+
+  defp lens_panel(lens) do
+    %{
+      "present" => true,
+      "type" => honest(Map.fetch!(lens, :type)),
+      "home" => honest(Map.fetch!(lens, :home)),
+      "crate" => honest_crate(Map.fetch!(lens, :crate)),
+      # THE sentinel. `unknown` is not `0`, and the panel must not round it to
+      # one: DREAM does not attribute system-heap bytes per process, and saying
+      # "0 bytes of Rust memory" would be a fabrication with a plausible face.
+      "rust_memory" => honest(Map.fetch!(lens, :rust_memory)),
+      "pending" => honest(Map.fetch!(lens, :pending)),
+      # Also a sentinel, and a subtler one: `[]` here does NOT mean "holds no
+      # resources", it means "resource ownership is not attributed per-process".
+      # Rendering it as a count of zero would invent an attribution the VM does
+      # not perform, so it is labelled rather than counted.
+      "resources" => honest_resources(Map.fetch!(lens, :resources)),
+      "dangling_imports" => length(Map.fetch!(lens, :dangling_imports)),
+      # The panel's tie back to element 1: `ex_tokenize`'s `load_nif` was
+      # intercepted at load, and the VM remembers that it was.
+      "nif_interceptions" => Enum.map(Map.fetch!(lens, :nif_interceptions), &to_string/1)
+    }
+  end
+
+  # `crate => #{name => B, version => B}` for a known tier, or the atom
+  # `unknown` for a native type the VM does not recognise -- which the panel
+  # shows as `unknown` rather than guessing a crate name.
+  defp honest_crate(%{name: name, version: version}), do: %{"name" => name, "version" => version}
+  defp honest_crate(:unknown), do: %{"name" => "unknown", "version" => "unknown"}
+
+  defp honest_native_crate(%{name: name, source: source}),
+    do: %{"name" => to_string(name), "source" => to_string(source)}
+
+  # The honesty rule, in one function.
+  #
+  # A `dreamvm:*` introspection value is either a real number the VM tracks or a
+  # marked sentinel atom (`unknown` / `undefined`) standing in for a number it
+  # does NOT track. `honest/1` renders the sentinel as its own name, so the panel
+  # can never quietly show a plausible-looking figure where the VM has no answer.
+  # That is the design law of `08-observability.md`, and it is what the
+  # acceptance test asserts on the rendered page.
+  defp honest(v) when is_integer(v), do: Integer.to_string(v)
+  defp honest(v) when is_binary(v), do: v
+  defp honest(v) when is_atom(v), do: Atom.to_string(v)
+
+  # `resources => []` is a "not measured" sentinel, not a zero. Say so.
+  defp honest_resources([]), do: "[] (not attributed per-process)"
+  defp honest_resources(list), do: Enum.map_join(list, ",", &to_string/1)
 
   # The registered native process, as a string the wire can carry. `nil` while a
   # restart is in flight, which is a real state the test has to be able to see.

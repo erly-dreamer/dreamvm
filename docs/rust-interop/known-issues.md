@@ -446,6 +446,38 @@ defects and warts.
 
 ## E5 (Tokenboard acceptance) findings
 
+- **A BIF-backed module is never LOADED by being called -- so a ported NIF
+  package's `@on_load` never runs.** DREAM's loader resolves a cross-module
+  call to a BIF-backed MFA into a direct `BifRef` when it lowers the CALLER,
+  so `ExTokenize.version()` reaches its Rust body without `ex_tokenize.beam`
+  ever being read. Measured on a live daemon that had been tokenizing
+  happily: `erlang:module_loaded('Elixir.ExTokenize')` and
+  `code:is_loaded/1` both answered `false`. Two consequences, one of them a
+  parity divergence:
+  - **BEAM divergence.** On stock BEAM, calling an unloaded module traps to
+    `error_handler:undefined_function/3`, which loads it -- so after the
+    first call `code:is_loaded/1` answers `{file, _}`. On DREAM it answers
+    `false`, indefinitely. Anything that reasons about loadedness
+    (`Code.ensure_loaded?`, `function_exported?/3`, release tooling,
+    LiveDashboard's module list) sees a different world. NOT fixed here:
+    forcing a `.beam` load on every BIF-backed call is a loader/perf
+    decision well outside a demo lane.
+  - **The `load_nif/2` fake-ok was never exercised by the demo**, and
+    `tokenboard_seams.rs` claimed otherwise ("reaching a token proves the
+    `@on_load` committed"). It does not: the tokens come from the BifRef
+    dispatch and would arrive identically with the interception entry
+    deleted. Corrected in that file's docs. The demo now loads the wrapper
+    deliberately -- `Code.ensure_loaded!(ExTokenize)` in
+    `DreamAcceptance.Application.start/2` -- which DOES exercise it: a
+    dishonest `load_nif` would fail the `@on_load`, roll the module back,
+    and stop the app from starting.
+  - **Knock-on:** `dreamvm:native_info`'s `nif_interceptions` field is fed
+    by the code server's load-time observations, so on any node that merely
+    CALLS ported packages it stays `[]` -- which is what element 7's panel
+    showed until the boot-time load was added. The field is honest but, as
+    shipped, structurally near-unreachable.
+  [from: E5 Stage 2 lane; owner: the loader / E2]
+
 - **`exit(Pid, kill)` does NOT kill a process parked on a dirty-BIF trap;
   it RESUMES it.** Observed end-to-end by `tokenboard_seams.rs`: a worker
   parked on a `schedule = "dirty_cpu"` trap is killed with

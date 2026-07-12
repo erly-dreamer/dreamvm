@@ -174,6 +174,10 @@ acceptance:
     # `mix compile` above -- they drive real LiveView handlers.
     RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_seams -- --test-threads=1
     RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_native_gen_server -- --test-threads=1
+    # Element 7: the observability panel -- dreamvm:native_info / resource_info /
+    # build_info rendered live, asserted against what the VM actually reports, with
+    # the deliberate `unknown` sentinels asserted AS sentinels (08-observability.md).
+    RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_observability -- --test-threads=1
     # Daemon-spawn / OTP-oracle tests: gated #[ignore] in default cargo test to avoid
     # parallel-load flakes; run serially here under their own --test-threads=1.
     cargo test -p dreamvm-cli --test dream_erl_smoke -- --ignored --test-threads=1

@@ -16,6 +16,8 @@ defmodule DreamAcceptance.Application do
 
   @impl true
   def start(_type, _args) do
+    load_ported_nif_package()
+
     children = [
       {Phoenix.PubSub, name: DreamAcceptance.PubSub},
       # Telemetry hit counter -- starts before the endpoint so its handler is
@@ -32,6 +34,38 @@ defmodule DreamAcceptance.Application do
 
     opts = [strategy: :one_for_one, name: DreamAcceptance.Supervisor]
     Supervisor.start_link(children, opts)
+  end
+
+  # Load the `ex_tokenize` wrapper module -- acceptance element 1's OTHER half.
+  #
+  # `ex_tokenize` is intercepted by DREAM in TWO independent ways, and calling it
+  # only exercises ONE of them:
+  #
+  #   1. The **MFA dispatch**. Every `ExTokenize.f/N` is registered as a `#[bif]`,
+  #      and DREAM's loader resolves a cross-module call to a BIF-backed MFA into
+  #      a direct `BifRef` when it lowers the CALLER. So `ExTokenize.version()` in
+  #      TokenboardLive reaches the Rust body without ex_tokenize.beam ever being
+  #      read off the disk.
+  #
+  #   2. The **`load_nif/2` fake-ok**. The wrapper's `@on_load` calls
+  #      `:erlang.load_nif/2`; DREAM has no `.so`, so it answers `ok` for any
+  #      registered package rather than `{error, {load, not_supported}}` (which
+  #      would roll the module back, exactly as C BEAM treats a failed on_load).
+  #
+  # Because of (1), nothing in this app ever loads the module, so (2) never runs:
+  # `code:is_loaded('Elixir.ExTokenize')` is `false` on a DREAM node that has been
+  # happily tokenizing all day. (On stock BEAM the first call would lazily load
+  # the module via error_handler, so the two VMs genuinely differ here -- filed in
+  # docs/rust-interop/known-issues.md.)
+  #
+  # A real ported package IS loaded in practice (anything doing `apply/3`,
+  # `function_exported?/3` or a protocol dispatch loads it), so the demo loads it
+  # deliberately, at boot, and this line is LOAD-BEARING: `ensure_loaded!` raises
+  # if the module does not commit. Had DREAM answered `load_nif` honestly, the
+  # `@on_load` would fail, the load would roll back, and THE APP WOULD NOT START.
+  # That -- not the token list -- is what proves the fake-ok did its job.
+  defp load_ported_nif_package do
+    Code.ensure_loaded!(ExTokenize)
   end
 
   # The Tokenboard pool manager -- acceptance element 2
