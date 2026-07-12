@@ -84,6 +84,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod support;
+
 /// The `mise`-pinned OTP install root. `None` when not installed (CI without
 /// `mise install` skips rather than fails).
 fn mise_otp_root() -> Option<PathBuf> {
@@ -443,7 +445,7 @@ fn run_driver(
     script: &Path,
     mnesia_dir: &Path,
     otp_root: &Path,
-) -> Vec<String> {
+) -> (Vec<String>, String) {
     let out = Command::new(bin)
         .args(prefix_args)
         .arg(script)
@@ -452,7 +454,7 @@ fn run_driver(
         .env("RUST_LOG", "off")
         .output()
         .expect("spawn mnesia-deep driver");
-    String::from_utf8_lossy(&out.stdout)
+    let lines = String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter(|l| {
             l.split_once('|').is_some_and(|(tag, _)| {
@@ -463,7 +465,12 @@ fn run_driver(
             })
         })
         .map(|l| l.to_string())
-        .collect()
+        .collect();
+    // stderr is returned so a truncated DREAM run (fewer result rows than OTP)
+    // can be reported WITH the driver's error output -- the env-fragile
+    // self-truncation signature is diagnosable only if the stderr survives.
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    (lines, stderr)
 }
 
 /// Every deep mnesia operation in the driver produces a byte-identical result
@@ -488,7 +495,7 @@ fn dream_mnesia_deep_matches_otp() {
     // Sanity gate: OTP 29.0.1 must run the whole driver and emit a non-trivial
     // set of result lines. An empty result means the driver itself broke.
     let otp_dir = fresh_mnesia_dir("deep-otp");
-    let otp_lines = run_driver(
+    let (otp_lines, _) = run_driver(
         &otp_bin(&otp_root, "escript"),
         &[],
         &script,
@@ -505,16 +512,23 @@ fn dream_mnesia_deep_matches_otp() {
 
     // The contract: DREAM matches OTP line-for-line across the whole battery.
     let dream_dir = fresh_mnesia_dir("deep-dream");
-    let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &dream_dir, &otp_root);
+    let (dream_lines, dream_stderr) =
+        run_driver(&dream_bin(), &["escript"], &script, &dream_dir, &otp_root);
 
     let _ = std::fs::remove_file(&script);
     let _ = std::fs::remove_dir_all(&otp_dir);
     let _ = std::fs::remove_dir_all(&dream_dir);
 
-    assert_eq!(
-        dream_lines, otp_lines,
-        "DREAM mnesia deep-op result diverged from OTP 29.0.1 \
-         (a divergence routes into the DREAM ETS / dets / file / BIF layer, never mnesia.beam)"
+    // Truncation-aware: a DREAM run that emits fewer rows than OTP (a
+    // mnesia-internal timeout aborting a probe under extreme load, then the
+    // strict driver crashing) is reported as truncation + stderr, not a bare
+    // list diff mistaken for a semantic divergence. See known-issues.
+    support::assert_result_lines_match(
+        &dream_lines,
+        &otp_lines,
+        &dream_stderr,
+        "DREAM mnesia deep-op battery (a genuine divergence routes into the DREAM \
+         ETS / dets / file / BIF layer, never mnesia.beam)",
     );
 }
 
@@ -534,7 +548,7 @@ fn dream_mnesia_disc_persistence_matches_otp() {
 
     // OTP: phase 1 (write + stop) then phase 2 (cold restart + read) share a dir.
     let otp_dir = fresh_mnesia_dir("persist-otp");
-    let p1 = run_driver(
+    let (p1, _) = run_driver(
         &otp_bin(&otp_root, "escript"),
         &[],
         &phase1,
@@ -546,7 +560,7 @@ fn dream_mnesia_disc_persistence_matches_otp() {
         vec!["phase1_done|ok".to_string()],
         "sanity: OTP persistence phase 1 did not complete: {p1:?}"
     );
-    let otp_lines = run_driver(
+    let (otp_lines, _) = run_driver(
         &otp_bin(&otp_root, "escript"),
         &[],
         &phase2,
@@ -560,22 +574,25 @@ fn dream_mnesia_disc_persistence_matches_otp() {
 
     // DREAM: same two phases over its own dir.
     let dream_dir = fresh_mnesia_dir("persist-dream");
-    let d1 = run_driver(&dream_bin(), &["escript"], &phase1, &dream_dir, &otp_root);
+    let (d1, _) = run_driver(&dream_bin(), &["escript"], &phase1, &dream_dir, &otp_root);
     assert_eq!(
         d1,
         vec!["phase1_done|ok".to_string()],
         "DREAM persistence phase 1 did not complete (write to disc failed): {d1:?}"
     );
-    let dream_lines = run_driver(&dream_bin(), &["escript"], &phase2, &dream_dir, &otp_root);
+    let (dream_lines, dream_stderr) =
+        run_driver(&dream_bin(), &["escript"], &phase2, &dream_dir, &otp_root);
 
     let _ = std::fs::remove_file(&phase1);
     let _ = std::fs::remove_file(&phase2);
     let _ = std::fs::remove_dir_all(&otp_dir);
     let _ = std::fs::remove_dir_all(&dream_dir);
 
-    assert_eq!(
-        dream_lines, otp_lines,
-        "DREAM cold-restart load from disc diverged from OTP 29.0.1 \
-         (a divergence routes into the DREAM dets / disc_log / file BIF layer)"
+    support::assert_result_lines_match(
+        &dream_lines,
+        &otp_lines,
+        &dream_stderr,
+        "DREAM mnesia cold-restart load from disc \
+         (a genuine divergence routes into the DREAM dets / disc_log / file BIF layer)",
     );
 }

@@ -188,9 +188,87 @@ pub fn result_lines(output: &str) -> Vec<String> {
         .collect()
 }
 
+/// Assert two batteries of `tag|value` result lines match, but report a SHORTER
+/// DREAM side as a *truncation* (naming the cut point + printing the captured
+/// stderr) rather than an unreadable bare list diff.
+///
+/// A line-list differential can fail two very different ways: a genuine semantic
+/// divergence (same row count, different content) or a truncated DREAM
+/// transcript -- an internal timeout aborting mid-battery, the driver crashing
+/// on a strict match, or the process being killed under load. The second is the
+/// env-fragile self-truncation signature (see `.config/nextest.toml` and
+/// `docs/rust-interop/known-issues.md`); rendered as a plain `assert_eq!` it
+/// looks like an N-way list diff with no hint of the cause. This distinguishes
+/// them: when DREAM produced fewer rows, it names how many matched before the
+/// cut and prints DREAM's stderr, so a saturated-box failure is diagnosable at a
+/// glance instead of mistaken for a real divergence.
+pub fn assert_result_lines_match(
+    dream: &[String],
+    otp: &[String],
+    dream_stderr: &str,
+    context: &str,
+) {
+    if dream.len() < otp.len() {
+        let matched = dream.iter().zip(otp).take_while(|(d, o)| d == o).count();
+        let tail: Vec<&str> = {
+            let start = dream.len().saturating_sub(3);
+            dream[start..].iter().map(String::as_str).collect()
+        };
+        panic!(
+            "{context}: DREAM run truncated -- produced {} of {} result rows \
+             ({matched} matched before the cut). This is the env-fragile \
+             self-truncation signature, not necessarily a semantic divergence.\n\
+             --- last DREAM rows ---\n{}\n\
+             --- expected next OTP row ---\n{}\n\
+             --- DREAM stderr ---\n{}",
+            dream.len(),
+            otp.len(),
+            tail.join("\n"),
+            otp.get(dream.len()).map(String::as_str).unwrap_or("<none>"),
+            dream_stderr.trim(),
+        );
+    }
+    assert_eq!(
+        dream, otp,
+        "{context}: DREAM result diverged from OTP (equal-or-greater row count, \
+         so a genuine per-row divergence, not truncation)"
+    );
+}
+
 #[cfg(test)]
 mod tests {
-    use super::normalize_escript_module_names;
+    use super::{assert_result_lines_match, normalize_escript_module_names};
+
+    fn lines(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Equal, matching batteries pass.
+    #[test]
+    fn matching_lines_pass() {
+        let a = lines(&["ok|1", "ok|2", "ok|3"]);
+        assert_result_lines_match(&a, &a.clone(), "", "ctx");
+    }
+
+    /// A DREAM side truncated mid-battery is reported as truncation (the panic
+    /// message names the row counts + stderr), not a bare list diff.
+    #[test]
+    #[should_panic(expected = "DREAM run truncated -- produced 2 of 5")]
+    fn shorter_dream_reports_truncation_with_counts() {
+        let dream = lines(&["ok|1", "ok|2"]);
+        let otp = lines(&["ok|1", "ok|2", "ok|3", "ok|4", "ok|5"]);
+        assert_result_lines_match(&dream, &otp, "** exception: timeout", "ctx");
+    }
+
+    /// Same row count but a differing row is a genuine divergence, not
+    /// truncation -- it must still fail (via the assert_eq path).
+    #[test]
+    #[should_panic(expected = "diverged from OTP")]
+    fn equal_length_divergence_still_fails() {
+        let dream = lines(&["ok|1", "ok|9"]);
+        let otp = lines(&["ok|1", "ok|2"]);
+        assert_result_lines_match(&dream, &otp, "", "ctx");
+    }
 
     /// Two escript compiles of the SAME source produce DIFFERENT synthetic
     /// module names (the pid/random-suffix bits change between runs); the

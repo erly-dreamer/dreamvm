@@ -151,11 +151,19 @@ reason5 = receive do {:DOWN, ^r5, _, _, rs} -> rs after 500 -> :timeout end
 P.line("p5_down ||| " <> inspect(reason5))
 
 # 6. exit(OtherPid, normal) to a non-trapping OTHER process: ignored (survives).
-other = spawn(fn -> Process.sleep(150); send(:tc, :other_survived) end)
-Process.sleep(10)
+#    Prove survival by CONFIRMING the process still answers after the ignored
+#    exit signal, with a bounded wait -- not by sampling `alive?` at a fixed
+#    offset after fixed sleeps. The old sample-after-sleep form raced the
+#    scheduler under a saturated sweep (the driver read liveness before the
+#    signal had propagated); waiting for `other` to reply to a follow-up message
+#    converges instead of guessing an absolute timing window. If the normal exit
+#    had (wrongly) killed `other`, no reply arrives and survived=false catches
+#    the divergence. `after 3000` bounds a genuine hang.
+other = spawn(fn -> receive do :go -> send(:tc, :other_survived) after 3000 -> :ok end end)
 Process.exit(other, :normal)
-Process.sleep(20)
-P.line("other_alive ||| " <> inspect(Process.alive?(other)))
+send(other, :go)
+survived = receive do :other_survived -> true after 3000 -> false end
+P.line("other_survived_normal_exit ||| " <> inspect(survived))
 "#;
 
 #[test]

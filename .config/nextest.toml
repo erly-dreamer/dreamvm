@@ -116,3 +116,36 @@ slow-timeout = { period = "60s", terminate-after = 6 }
 [[profile.default.overrides]]
 filter = 'test(dream_mnesia_deep_matches_otp)'
 slow-timeout = { period = "60s", terminate-after = 6 }
+
+# elixir_concurrency + elixir_metaprogramming: the two heaviest Elixir escript
+# batteries (measured 2026-07-12 by the env-fragile class audit: 32.0s / 28.2s
+# isolated, ~103s / ~95s under a saturated full-workspace sweep). Their internal
+# DREAM wall caps were right-sized 120s -> 300s (~10x isolation; the old 120s
+# left only ~1.2x contended headroom and near-tripped). The internal caps stay
+# the real watchdog; 60s x 6 = 360s keeps the harness cap above the OTP+DREAM
+# internal-bound sum (30s+300s / 20s+300s).
+[[profile.default.overrides]]
+filter = 'test(elixir_concurrency_battery_matches_otp) | test(elixir_metaprogramming_battery_matches_otp)'
+slow-timeout = { period = "60s", terminate-after = 6 }
+
+# rebar3_compile_and_eunit: NEW member (2026-07-12 audit sweep: TIMED OUT at the
+# 180s HARD cap). Isolated it is only 6.8s, but it shells rebar3 -> escript ->
+# erlc as nested DREAM subprocess boots, so a saturated box inflates it ~26x --
+# past 180s. Its internal self-bounds (120s OTP + 300s DREAM, twice) never
+# tripped; the harness default fired first (the protocol_consolidation
+# signature). 60s x 8 = 480s (~70x isolation) is the effective whole-test
+# watchdog; the generous per-subprocess internal caps still bound one wedged
+# child.
+[[profile.default.overrides]]
+filter = 'test(dream_rebar3_compile_and_eunit_matches_otp)'
+slow-timeout = { period = "60s", terminate-after = 8 }
+
+# mix_project otp_zoo + eex: latent members hardened before they flaked
+# (2026-07-12 audit sweep: otp_zoo PASS 126s, eex PASS 90s). Both carry internal
+# DREAM caps at or above the 180s harness default (240s otp_zoo, 180s eex), so a
+# heavier box would hit the harness cap before the internal one -- the same
+# harness-fires-first trap. 60s x 8 = 480s keeps the harness cap above the
+# dominant internal sum (120s oracle + 240s DREAM).
+[[profile.default.overrides]]
+filter = 'test(dream_mix_test_otp_zoo_matches_oracle) | test(dream_mix_keeps_eex_on_code_path_matching_oracle)'
+slow-timeout = { period = "60s", terminate-after = 8 }

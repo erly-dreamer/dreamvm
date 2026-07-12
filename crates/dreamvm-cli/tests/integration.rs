@@ -907,7 +907,13 @@ fn peer_start_standard_io_round_trip_matches_otp() {
     );
     dreamvm_cli()
         .args(["erl", "-noshell", "-eval", &eval])
-        .timeout(std::time::Duration::from_secs(60))
+        // 1.0s isolated, but the round-trip boots a whole peer child node
+        // (wait_boot => 15000 alone) then handshakes + calls it. A saturated
+        // full-workspace sweep tripped the old 60s cap at 60.07s -- the child
+        // boot/handshake stretched past it under contention. 120s keeps the
+        // watchdog well clear of the 15s internal boot budget under load while
+        // still bounding a genuinely-wedged round-trip (env-fragile cap class).
+        .timeout(std::time::Duration::from_secs(120))
         .assert()
         .success()
         .stdout(predicate::str::contains("PEER_OK"))
