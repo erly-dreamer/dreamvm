@@ -113,6 +113,24 @@ pub mod env {
     pub use dreamvm_bif_traits::{BifEnv, Env};
 }
 
+pub mod embed {
+    //! Embedded mode: a DREAM VM inside YOUR binary (from
+    //! `dreamvm-host-runtime`; `docs/rust-interop/14-embedding.md`).
+    //!
+    //! **Stability: experimental.** The E7 rung-1 (headless) surface; the
+    //! cluster-citizen `node()` profile rides the dist-in-headless follow-on
+    //! (the 10-increments E7 STATUS names it).
+    //!
+    //! [`Dream::start`] boots a VM on your config ([`DreamConfig::headless`],
+    //! with `tokio_handle` / `thread_ceiling` builders), [`Dream::node`]
+    //! hands you the typed [`Node`](crate::process::Node) door, and
+    //! [`Dream::stop`] tears down cleanly. The 14-embedding spelling
+    //! `dreamvm::Dream` resolves HERE (the SDK is the embedder's one
+    //! dependency); the type's home crate is layering-derived
+    //! (`docs/crates/dreamvm-host-runtime.md`).
+    pub use dreamvm_host_runtime::{BootError, Dream, DreamConfig};
+}
+
 pub mod process {
     //! The process homes: supervised gen_server + supervisor (from
     //! `dreamvm-host-runtime` + the erly cores).
@@ -222,6 +240,7 @@ pub mod resources {
 /// and the `#[bif]` macro, not for you.
 pub mod prelude {
     pub use crate::codec::{BigInt, Bytes, ConvError, Decode, DecodeRef, Encode, IoData, TermRef};
+    pub use crate::embed::{BootError, Dream, DreamConfig};
     pub use crate::env::{BifEnv, CanSuspend, Env, IsSuspendable, NoSuspend, Pole};
     pub use crate::imports::{ImportError, NoError, beam_module};
     pub use crate::messaging::{

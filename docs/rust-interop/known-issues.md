@@ -164,6 +164,15 @@ defects and warts.
   machinery, separately tested but not asserted end-to-end from a
   fiber. Small test follow-up. [from: D3 inc-3 lane]
 
+- **`dreamvm-cli` sets `#[global_allocator]` in its LIB (lib.rs), not
+  its bin.** Harmless today (the lib's only consumers are the bin +
+  the E1-generated crates, both of which WANT jemalloc), but if that
+  lib ever becomes a public embedding surface, the allocator takeover
+  violates 14-embedding's contract ("a CLI-binary default, not a
+  library imposition") -- move it to main.rs then. E7's Dream was
+  homed in host-runtime partly to sidestep exactly this. [from: E7
+  exit report]
+
 ## Process quirks already institutionalized elsewhere
 
 Agent-orchestration lessons (name-collision routing, worktree-leak

@@ -698,6 +698,24 @@ no tier ships fire-and-forget spawn.
   one-instance rule), feature-gate documentation, a gateway-shaped
   example under test. Mostly API commitment + docs over existing
   machinery. [M]
+  STATUS 2026-07-12: LANDED (rung 1). Dream/DreamConfig/BootError in
+  dreamvm-host-runtime (crate home layering-derived: Dream needs
+  HeadlessVm+Node (L8), and dreamvm-cli's lib sets a global allocator
+  14-embedding forbids imposing -- the scope doc records the
+  derivation); the 14-embedding `dreamvm::Dream` spelling resolves
+  via the SDK (dreamvm_native::embed + prelude). DreamConfig::
+  headless() + tokio_handle + thread_ceiling; both runtime-ownership
+  modes proven end-to-end; panic=abort refused via cfg!(panic) (the
+  embedder-compiled-binary mechanism; E1's RUSTFLAGS scan is the
+  generator's); start/stop leak-proof (bounded wait-for-count);
+  second concurrent start refused then permitted after stop. NAMED
+  RESIDUALS (no-fake rule): DreamConfig::node() (cluster citizen)
+  rides dist-in-headless -- the promoted seam is headless-only;
+  .schedulers(n) rides the R6 multi-scheduler serving path; the
+  spec's DUAL idle-cost measurement (headless vs full-stdlib) rides
+  the node() profile (the contract itself -- no allocator takeover,
+  park-when-idle -- is honored structurally).
+
 - **E3b Surface inventory + tier enforcement.** The delivery mechanism
   for acceptance gate 4: ONE reference page listing every `dreamvm:*`
   export + `dreamvm-native` public item with its stability tier

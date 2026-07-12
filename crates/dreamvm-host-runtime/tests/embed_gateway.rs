@@ -186,10 +186,22 @@ fn start_stop_round_trip_leaks_no_scheduler_thread() {
         assert!(came_up, "the scheduler thread came up and is named");
 
         dream.stop();
-        assert_eq!(
-            headless_scheduler_threads(),
-            0,
-            "stop() joined the scheduler thread -- none leaked"
+        // Same physics as the come-up wait: `stop()` JOINED the thread (that
+        // part is deterministic), but its /proc entry can linger a few ms
+        // under load. Wait bounded for convergence to zero -- a REAL leak
+        // never converges, so the assertion still catches it.
+        let mut went_down = false;
+        for _ in 0..200 {
+            if headless_scheduler_threads() == 0 {
+                went_down = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            went_down,
+            "stop() joined the scheduler thread -- none leaked (count never \
+             converged to zero)"
         );
     }
 }

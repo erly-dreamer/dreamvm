@@ -124,6 +124,11 @@ mod author_surface {
     }
 
     // --- resources: the handle + the owner-down hook. ---
+    // E7: the embedded-mode gateway (rung 1, headless).
+    type NamesDream = Dream;
+    type NamesDreamConfig = DreamConfig;
+    type NamesBootError = BootError;
+
     type NamesResource<T> = Resource<T>;
     fn names_on_owner_down<T: OnOwnerDown>() {}
     // The `#[resource]` attribute macro is re-exported too (proven by the glob
