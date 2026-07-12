@@ -160,15 +160,32 @@ TypedAdapter over spawn_gen_server, SDK prelude re-exports; the
 integration riders closed two gaps -- OffHeapTerm re-exported from
 dreamvm-messaging, Node::spawn_typed_gen_server reaching the typed
 home from the Node/LiveVm surface; sweep 9890/9890, main 0d0b870b).
-IN FLIGHT: **lane-c4** (typed imports + C5 R6-inline rider, slot-2;
-C5 done, imports in progress) and **lane-c7** (kernel events as
-Delivery + the pg exit-route rider, slot-1; fable-pinned brief
-brief-lane-c7-kernel-events.md -- mask-gated additive
-classify_with_kernel, reuse of the monitor_nodes/os-signal/pg-host
-seams, pg mint-pid-first + HostExitRoute, multi_call helper). NEXT:
-C6 dist-wraps lane (held until c4 lands -- Node-surface overlap);
-then D1/D2; D3 fiber core = fable-in-loop; then E-phase; E5 = fable
-orchestrates.
+**C4 + C5 LANDED + INTEGRATED + PUSHED** (main 9a3283c1, sweep
+9906/9906): #[beam_module]/#[import] + imports runtime
+(NoError/ImportError/ImportInfraError, inventory, doc-hidden
+ImportHost seam), boot/reload validation over an abstract exports
+oracle, 5-case trybuild matrix; Node ImportHost (eval rung,
+real-.beam round trip); R6 catchable {inline_apply_suspended,MFA}
+both-profiles. Lane's ImportHost-generic resolution of 06's
+env-call-site contradiction ACCEPTED; named residuals in the C4
+STATUS note (boot-invocation rides the first daemon consumer at E1;
+business wire unpinned; live-reload e2e needs HeadlessVm reload;
+inline-rung e2e rides Phase D). Fable review fix landed on top:
+STRUCTURAL undef classification ({undef,[{M,F,_,_}|_]} naming the
+import's own target; substring match on rendered reasons
+misclassified {badmatch, undefined}-style crashes) + the eval-apply
+trampoline now mints the OTP undef shape via build_undef_reason.
+protocol_consolidation joined the subprocess-differential cap class
+(4th member, scoped nextest override). IN FLIGHT: **lane-c7**
+(kernel events, slot-1): keystone LANDED on its branch
+(Delivery::{Signal,NodeUp,NodeDown,PgJoin,PgLeave} + KernelMask +
+classify_with_kernel, 28/28); effect-path fork ADJUDICATED
+(per-source ProcessBifCtx slots over a bundled kernel-context;
+scheduler-side lazy signal arming; pg leg stays on the lane --
+pg_monitor's install IS pg's production path, ZERO install sites
+existed). NEXT: C6 dist-wraps lane (held until c7 lands -- shares
+the nodes/pg seams); D1/D2 lanes (D1 recon running); D3 fiber core =
+fable-in-loop; then E-phase; E5 = fable orchestrates.
 
 **Model routing (session orchestrator = fable).** Ceiling-or-horizon
 items stay in the orchestrator loop or go to fable subagents:
