@@ -3952,6 +3952,35 @@ mod tests {
         );
     }
 
+    /// D3 R5 (ADR 0033): a fiber-carrying process is NEVER migration-eligible.
+    /// The invariant is STRUCTURAL (a fiber is permanently `TrapWaiting`, which
+    /// `is_migratable` already pins -- the arm the test above covers), and the
+    /// spawn-set `migration_pinned` flag is the belt-and-braces second lock:
+    /// even a hypothetically-runnable fiber (a future refactor that changes the
+    /// trap-status shape) stays pinned by the flag ALONE. Both migration exits
+    /// (`grant_migration` pull + `try_push_rebalance` push) route through
+    /// `is_migratable`, so this predicate is the single gate the unsafe-Send
+    /// soundness invariant (1) rests on.
+    #[test]
+    fn a_fiber_process_is_never_migration_eligible_even_if_runnable() {
+        let _guard = spawn_defaults_guard();
+
+        // The real fiber shape: TrapWaiting + both flags (as spawn_fiber sets).
+        let mut fiber = Process::new(make_pid(), SpawnOpts::default());
+        fiber.status = ProcessStatus::TrapWaiting;
+        fiber.flags.is_fiber = true;
+        fiber.flags.migration_pinned = true;
+        assert!(!fiber.is_migratable(), "a parked fiber is pinned");
+
+        // Belt-and-braces: the flag alone pins, independent of trap status.
+        fiber.status = ProcessStatus::Runnable;
+        assert!(
+            !fiber.is_migratable(),
+            "migration_pinned must pin a fiber even if a future refactor \
+             makes it observable as Runnable (the R5 second lock)"
+        );
+    }
+
     // -----------------------------------------------------------------------
     // Layout guard: pin the hot-record footprint so a future field addition
     // lands in the right cluster.

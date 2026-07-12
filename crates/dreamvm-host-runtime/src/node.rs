@@ -668,7 +668,7 @@ impl ReplyHost for Node {
     type Error = SendError;
 
     fn deliver(&self, target: Term, msg: Term) -> Result<(), SendError> {
-        let dest = reply_target_to_send_dest(&target, self.eval.caller().node())?;
+        let dest = reply_target_to_send_dest(&target, self.eval.node())?;
         let term = OffHeapTerm::detach(&msg).into_term();
         self.eval.try_send(dest, term).map_err(SendError::Dispatch)
     }

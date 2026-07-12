@@ -146,6 +146,14 @@ impl EvalHandle {
         &self.caller
     }
 
+    /// The local node's name atom. Equivalent to `self.caller().node()` (the
+    /// synthetic off-VM caller pid is node-local by construction), named so a
+    /// locality check reads as what it means rather than the indirect
+    /// caller-pid spelling (the known-issues papercut from the D1 lane).
+    pub fn node(&self) -> &erly_symbols::Atom {
+        self.caller.node()
+    }
+
     /// Mint a fresh channel-alias ref for one eval: the reply route AND the
     /// cancel key. The creation-0 `local_ref` shape (`make_ref/0` / monitor /
     /// timer refs share the node-wide counter), stamped with the live node so it

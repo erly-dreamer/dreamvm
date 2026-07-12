@@ -42,12 +42,6 @@ defects and warts.
   compiler-error-quality note in 11-coming-from-rust is the cheap
   improvement. [from: C2b exit sweep]
 
-- **`EvalHandle` has no `node()` accessor.** The local-node atom is
-  reachable only as `handle.caller().node()` -- correct (the synthetic
-  caller pid is node-local by construction) but an indirect spelling
-  used by reply_via's locality check. One accessor removes the
-  head-scratcher. [from: D1 exit sweep]
-
 - **`CastReply`/`InfoReply` are reachable via two re-export paths**
   (`dreamvm_host_runtime::typed_gen_server` re-exports the
   erly-genserver-core types). Same item, two spellings; pre-1.0
