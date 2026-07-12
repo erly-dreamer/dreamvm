@@ -103,21 +103,65 @@ machine down with it.
 **Or the other direction: DREAM inside a Rust binary.** If you are a Rust
 shop that has started hand-rolling a supervisor out of tokio tasks and
 channels, you can link the real thing in as a crate, roughly the
-relationship SQLite has with an app:
+relationship SQLite has with an app. `cargo add`, and your `main()` hosts
+a BEAM:
 
 ```rust
 use dreamvm_native::embed::{Dream, DreamConfig};
+use dreamvm_native::prelude::*;
 
-let dream = Dream::start(DreamConfig::headless())?;
+fn main() -> anyhow::Result<()> {
+    // A BEAM, inside your binary. No install, no release, no sidecar.
+    let dream = Dream::start(DreamConfig::headless())?;
+    let node = dream.node();
 
-// main() now hosts a supervision tree, restart strategies included, and
-// can join a cluster. Your existing code paths never touch the VM, so
-// none of them slow down: you pay a memory floor and some binary size.
+    // Your Rust service, started under a real OTP supervisor. If it
+    // panics, the supervisor restarts it. That is the whole reason to
+    // be here.
+    node.start_supervised("pool_manager", pool_manager_spec())?;
 
-dream.stop();
+    // Now write some Elixir. At runtime. There is no file on disk, no
+    // erlc, no toolchain installed anywhere: DREAM hosts the Elixir
+    // compiler itself, so compiling a module is just a function call.
+    let source = r#"
+        defmodule Checkout do
+          def run(count) do
+            # And here is the trick. This Elixir is talking to a Rust
+            # process. It does not know that. It cannot know that.
+            {:ok, conn} = GenServer.call(:pool_manager, :checkout)
+
+            Enum.map(1..count, fn i -> Conn.query(conn, i) end)
+          end
+        end
+    "#;
+
+    // Code.compile_string/1 hands back [{module, bytecode}], and loads it.
+    let _loaded: Vec<(Atom, Bytes)> =
+        node.eval_blocking("Elixir.Code", "compile_string", &[source])?;
+
+    // Call the Elixir you just wrote, from Rust, with types on the
+    // boundary: the args are encoded, the reply is decoded, and a crash
+    // on the far side comes back as an Err, not as a dead process.
+    let rows: Vec<Row> = node.eval_blocking("Elixir.Checkout", "run", &[10])?;
+
+    println!("{} rows, via Elixir, via Rust, in one process", rows.len());
+
+    dream.stop();
+    Ok(())
+}
 ```
 
-You can start by supervising one flaky worker and grow from there.
+Read that path again, because it is the shape of the whole project. Rust
+hosts the VM. Rust writes Elixir into it at runtime, with nothing on disk.
+The Elixir calls back into a supervised Rust process, and the boundary is
+a `GenServer.call` in one direction and a typed `eval_blocking` in the
+other. It is one OS process, one deploy, one place to look when it breaks.
+
+Nothing about your existing Rust slows down, because none of it touches
+the VM: you pay a memory floor and some binary size for the machinery you
+linked, and the process-model costs apply only to the things you actually
+put on it. So you can start by supervising one flaky worker, and grow from
+there at your own pace.
 
 ## Status
 
