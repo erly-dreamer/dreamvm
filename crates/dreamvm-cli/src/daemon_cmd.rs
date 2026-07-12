@@ -2729,6 +2729,18 @@ async fn run_node(
     // `install_native_code_host`.
     install_native_code_host(&mut scheduler);
 
+    // v0.8 (the reachability unblock): install the native child-spawn seam, which
+    // is what makes `dreamvm:spawn_native/2,3` -- and so every native-process
+    // substrate behind it (the gen_server / supervisor / async / thread homes) --
+    // reachable from BEAM code running in THIS daemon. Without it the substrates
+    // exist only for the Rust embedding API's own in-process Scheduler, and an
+    // Elixir app deployed here cannot put a Rust process in its supervision tree
+    // at all. The BIF answers `{error, notsup}` when this install has not run.
+    dreamvm_host_runtime::install_native_spawner(
+        &mut scheduler,
+        &tokio::runtime::Handle::current(),
+    );
+
     // K-C C-4 (b): install the global_name_server local-registry host as an
     // ADDITIVE presence. The query hatch is wired (the global host's liveness
     // gate reads the authoritative ProcessTable). See `install_native_global_host`.

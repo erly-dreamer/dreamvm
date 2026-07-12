@@ -110,6 +110,7 @@
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use dreamvm_bif_macro::bif;
+use dreamvm_bif_traits::{EnvBifFn, EnvBifRegistration, EnvOps};
 use dreamvm_error::{Exception, NativeOutcome};
 // Cross-module `wants_process` shims (io / rand / trace / binary_to_term /
 // system_flag) are no longer imported here: the `#[bif]` macro now emits their
@@ -10223,6 +10224,20 @@ pub static PROCESS_BIF_REGISTRY: LazyLock<Vec<ProcessBifRegistration>> = LazyLoc
         .collect()
 });
 
+/// The collected `#[bif(wants_env = true)]` registrations -- the Env-holding
+/// pole of the process-context BIF surface.
+///
+/// A separate inventory from [`PROCESS_BIF_REGISTRY`] because the body
+/// signature differs (`&mut dyn EnvOps` in place of the `(&Pid, &mut
+/// ProcessTable)` pair), but folded into the SAME [`ProcessBifTable`] index
+/// space, immediately AFTER the process registrations. That ordering is
+/// load-bearing: `BifTable::extend_process_bif_resolver` assigns sentinel
+/// indices by registry offset, so appending (never interleaving) keeps every
+/// existing process-BIF slot index stable and gives each env BIF a slot the
+/// same resolver can hint.
+pub static ENV_BIF_REGISTRY: LazyLock<Vec<EnvBifRegistration>> =
+    LazyLock::new(|| inventory::iter::<EnvBifRegistration>().copied().collect());
+
 // ---------------------------------------------------------------------------
 // Hand-written process-BIF registrations
 // ---------------------------------------------------------------------------
@@ -10322,7 +10337,35 @@ inventory::submit! {
 #[derive(Clone, Copy)]
 struct ProcessBifSlot {
     cost: u32,
-    func: ProcessBifFn,
+    body: ProcessBifBody,
+}
+
+/// Which pole a process-context BIF's body belongs to.
+///
+/// Both poles need the executing process's identity and mutable node state;
+/// they differ in HOW they receive it. `Table` is the original
+/// `wants_process` shape (a `&Pid` and a raw `&mut ProcessTable`). `Env` is the
+/// `wants_env` shape: one erased [`EnvOps`](dreamvm_bif_traits::EnvOps) handle
+/// the interpreter builds from the executing process plus its `ProcessBifCtx`.
+///
+/// The interpreter branches on this to decide which borrow to hand the body --
+/// [`ProcessBifTable::kind`] answers in one load, no vtable and no lookup.
+#[derive(Clone, Copy)]
+enum ProcessBifBody {
+    Table(ProcessBifFn),
+    Env(EnvBifFn),
+}
+
+/// Which borrow a process-context BIF slot's body needs, as reported by
+/// [`ProcessBifTable::kind`]. The interpreter's dispatch site reads this BEFORE
+/// taking any borrow, then routes to [`ProcessBifTable::dispatch`] (the
+/// `ProcessTable` path) or [`ProcessBifTable::dispatch_env`] (the `Env` path).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessBifKind {
+    /// `#[bif(wants_process = true)]`: the body drives `&mut ProcessTable`.
+    Table,
+    /// `#[bif(wants_env = true)]`: the body drives `&mut dyn EnvOps`.
+    Env,
 }
 
 type ProcessBifArityIndex = HashMap<u32, usize>;
@@ -10359,7 +10402,10 @@ impl ProcessBifTable {
     /// aggregation is gone: `inventory` collects the whole binary's
     /// registrations).
     pub fn new() -> Self {
-        Self::from_registrations(PROCESS_BIF_REGISTRY.iter().copied())
+        Self::build(
+            PROCESS_BIF_REGISTRY.iter().copied(),
+            ENV_BIF_REGISTRY.iter().copied(),
+        )
     }
 
     /// Build the table from an explicit sequence of registrations.
@@ -10374,7 +10420,23 @@ impl ProcessBifTable {
     /// submission site). A cross-crate collision -- two crates both claiming one
     /// MFA -- is exactly what the two-origin message pinpoints; the old
     /// static-array path could only name the last writer.
+    #[cfg(test)]
     fn from_registrations(regs: impl IntoIterator<Item = ProcessBifRegistration>) -> Self {
+        Self::build(regs, std::iter::empty())
+    }
+
+    /// Build the table from both poles' registrations: the `wants_process`
+    /// bodies first, then the `wants_env` ones.
+    ///
+    /// The order is load-bearing -- see [`ENV_BIF_REGISTRY`]. Both poles share
+    /// ONE MFA namespace, so a `wants_env` BIF that claims an MFA a
+    /// `wants_process` BIF already owns is the same duplicate-registration
+    /// invariant violation as a collision within either pole, and panics with
+    /// both origins named.
+    fn build(
+        process_regs: impl IntoIterator<Item = ProcessBifRegistration>,
+        env_regs: impl IntoIterator<Item = EnvBifRegistration>,
+    ) -> Self {
         let mut table = Self {
             by_mfa: HashMap::default(),
             slots: Vec::new(),
@@ -10384,30 +10446,54 @@ impl ProcessBifTable {
         // because the hot dispatch path never needs it.
         let mut origins: HashMap<(&'static str, &'static str, u32), &'static str> =
             HashMap::default();
-        for reg in regs {
-            let key = (reg.module, reg.function, reg.arity);
+        let entries = process_regs
+            .into_iter()
+            .map(|reg| {
+                (
+                    (reg.module, reg.function, reg.arity),
+                    reg.cost,
+                    ProcessBifBody::Table(reg.func),
+                    reg.origin,
+                )
+            })
+            .chain(env_regs.into_iter().map(|reg| {
+                (
+                    (reg.module, reg.function, reg.arity),
+                    reg.cost,
+                    ProcessBifBody::Env(reg.func),
+                    reg.origin,
+                )
+            }));
+        for (key, cost, body, origin) in entries {
+            let (module, function, arity) = key;
             if let Some(first_origin) = origins.get(&key) {
                 panic!(
-                    "duplicate process BIF registration for {}:{}/{}: claimed by both \
-                     `{first_origin}` and `{}`",
-                    reg.module, reg.function, reg.arity, reg.origin,
+                    "duplicate process BIF registration for {module}:{function}/{arity}: \
+                     claimed by both `{first_origin}` and `{origin}`",
                 );
             }
-            origins.insert(key, reg.origin);
+            origins.insert(key, origin);
             let idx = table.slots.len();
             table
                 .by_mfa
-                .entry(reg.module)
+                .entry(module)
                 .or_default()
-                .entry(reg.function)
+                .entry(function)
                 .or_default()
-                .insert(reg.arity, idx);
-            table.slots.push(ProcessBifSlot {
-                cost: reg.cost,
-                func: reg.func,
-            });
+                .insert(arity, idx);
+            table.slots.push(ProcessBifSlot { cost, body });
         }
         table
+    }
+
+    /// Which borrow the body at `idx` needs. Read at the interpreter's dispatch
+    /// site BEFORE any borrow is taken, so the site can build an `Env` only for
+    /// the slots that want one. `None` for an out-of-range index.
+    pub fn kind(&self, idx: usize) -> Option<ProcessBifKind> {
+        self.slots.get(idx).map(|slot| match slot.body {
+            ProcessBifBody::Table(_) => ProcessBifKind::Table,
+            ProcessBifBody::Env(_) => ProcessBifKind::Env,
+        })
     }
 
     /// Look up a process BIF by MFA. Returns `Some(index)` on match.
@@ -10458,8 +10544,38 @@ impl ProcessBifTable {
                 self.slots.len()
             )
         });
-        let func = slot.func;
+        let ProcessBifBody::Table(func) = slot.body else {
+            panic!(
+                "ProcessBifTable::dispatch on an Env-pole slot ({idx}) -- the interpreter must \
+                 consult `kind` and route a `wants_env` body to `dispatch_env`"
+            );
+        };
         Self::dispatch_isolated(|| func(caller, args, table))
+    }
+
+    /// Dispatch an Env-holding (`wants_env`) process BIF by index.
+    ///
+    /// The `Env`-pole twin of [`Self::dispatch`]: same index space, same cost
+    /// accounting, same panic isolation -- the body just receives the erased
+    /// [`EnvOps`](dreamvm_bif_traits::EnvOps) handle instead of a raw
+    /// `&mut ProcessTable`. The caller (the interpreter) owns constructing the
+    /// `Env`, because only it can name the concrete `ProcessImpl` / `ProcessBifCtx`
+    /// pair the `Env` borrows.
+    pub fn dispatch_env(&self, idx: usize, env: &mut dyn EnvOps, args: &[Term]) -> NativeOutcome {
+        let slot = self.slots.get(idx).unwrap_or_else(|| {
+            panic!(
+                "ProcessBifTable index {} out of range (len {})",
+                idx,
+                self.slots.len()
+            )
+        });
+        let ProcessBifBody::Env(func) = slot.body else {
+            panic!(
+                "ProcessBifTable::dispatch_env on a Table-pole slot ({idx}) -- the interpreter \
+                 must consult `kind` and route a `wants_process` body to `dispatch`"
+            );
+        };
+        Self::dispatch_isolated(|| func(env, args))
     }
 
     /// Invoke a process-BIF body `call`, isolating a panic into a typed

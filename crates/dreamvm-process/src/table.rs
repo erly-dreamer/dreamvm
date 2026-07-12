@@ -53,7 +53,7 @@ use std::sync::Arc;
 use crate::inbox::StagedEntry;
 use crate::inbox_directory::InboxDirectory;
 use dreamvm_atom_table::AtomTable;
-use dreamvm_bif_traits::ExportLookup;
+use dreamvm_bif_traits::{ExportLookup, NativeSpawner};
 use dreamvm_mailbox::SweepAction;
 use dreamvm_resources::cross_sched::CrossSchedSignal;
 use dreamvm_resources::cross_sched::Sender as CrossSchedSenderT;
@@ -1624,6 +1624,12 @@ pub struct ProcessTable {
     /// Scheduler per process so this only mattered in multi-Vm test runs.
     export_lookup: Option<Arc<dyn ExportLookup>>,
 
+    /// This scheduler's native child-spawn seam (v0.8), installed at daemon boot
+    /// by `dreamvm-host-runtime`. `None` until then -- and on any node that
+    /// hosts no native processes, which is why `dreamvm:spawn_native` can answer
+    /// `notsup` instead of hanging.
+    native_spawner: Option<Arc<dyn NativeSpawner>>,
+
     /// Maximum number of simultaneously existing processes (`+P`).
     ///
     /// OTP default: 1 048 576 (2^20, `ERTS_DEFAULT_MAX_PROCESSES` in
@@ -1764,6 +1770,7 @@ impl ProcessTable {
             live_set: crate::live_set::new_shared(),
             timers: TimerWheel::new(),
             export_lookup: Some(Arc::new(EmptyExportLookup)),
+            native_spawner: None,
             max_processes: Self::DEFAULT_MAX_PROCESSES,
             cross_sched: None,
             inbox_directory: None,
@@ -1818,6 +1825,7 @@ impl ProcessTable {
             live_set: crate::live_set::new_shared(),
             timers,
             export_lookup: Some(Arc::new(EmptyExportLookup)),
+            native_spawner: None,
             max_processes: Self::DEFAULT_MAX_PROCESSES,
             cross_sched: None,
             inbox_directory: None,
@@ -1848,6 +1856,24 @@ impl ProcessTable {
     /// The installed export-lookup hook, if any.
     pub fn export_lookup(&self) -> Option<&Arc<dyn ExportLookup>> {
         self.export_lookup.as_ref()
+    }
+
+    /// Install this scheduler's native child-spawn seam (v0.8: the reachability
+    /// unblock). Called at daemon boot by `dreamvm-host-runtime`'s
+    /// `install_native_spawner`, alongside the other native-host installs.
+    ///
+    /// Per-table (not a process-wide static) for the same reason the export hook
+    /// is: the `SpawnChildRequest` sender belongs to ONE scheduler, and a BIF
+    /// must push to the scheduler it is running on. It also keeps two VMs in one
+    /// test process from spawning into each other.
+    pub fn set_native_spawner(&mut self, spawner: Arc<dyn NativeSpawner>) {
+        self.native_spawner = Some(spawner);
+    }
+
+    /// The installed native child-spawn seam, if any. `None` on a node that
+    /// hosts no native processes.
+    pub fn native_spawner(&self) -> Option<&Arc<dyn NativeSpawner>> {
+        self.native_spawner.as_ref()
     }
 
     /// Drain pending signal wakeups accumulated by BIF shims.

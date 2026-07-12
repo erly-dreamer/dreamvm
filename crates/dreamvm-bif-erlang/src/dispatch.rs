@@ -722,20 +722,23 @@ impl BifTable {
     /// corrupting state.
     ///
     /// Must be called at most once; panics in debug builds on duplicate MFA.
+    /// Both poles of the process-context surface are hinted here, in the SAME
+    /// order `ProcessBifTable::build` assigns slots: the `wants_process`
+    /// registrations first, the `wants_env` ones appended after. The sentinel's
+    /// offset IS the slot index, so the two walks must not diverge.
     pub fn extend_process_bif_resolver(&mut self) {
-        for (offset, entry) in crate::process::PROCESS_BIF_REGISTRY.iter().enumerate() {
-            let key = (
-                entry.module.to_string(),
-                entry.function.to_string(),
-                entry.arity,
-            );
+        let process = crate::process::PROCESS_BIF_REGISTRY
+            .iter()
+            .map(|e| (e.module, e.function, e.arity));
+        let env = crate::process::ENV_BIF_REGISTRY
+            .iter()
+            .map(|e| (e.module, e.function, e.arity));
+        for (offset, (module, function, arity)) in process.chain(env).enumerate() {
+            let key = (module.to_string(), function.to_string(), arity);
             let sentinel = BifRef::new(PROCESS_BIF_SENTINEL_BASE + offset as u32);
             assert!(
                 !self.process_resolver.contains_key(&key),
-                "duplicate process BIF resolver entry for {}:{}/{}",
-                entry.module,
-                entry.function,
-                entry.arity,
+                "duplicate process BIF resolver entry for {module}:{function}/{arity}",
             );
             self.process_resolver.insert(key, sentinel);
         }

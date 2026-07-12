@@ -24,7 +24,7 @@ SDK module that lands without a `stability:` tag fails the check.
 | `experimental` | Still growing. Expect the shape to move; pin a version if you depend on it. |
 | `internal` | VM plumbing, not an author surface. Reachable, but not for you -- the row names what to call instead. |
 
-## The BEAM-visible surface (8 verbs)
+## The BEAM-visible surface (11 verbs)
 
 First-party verbs, additive to OTP: pure-BEAM code never calls these, and
 no OTP analogue exists to differentially match (CLAUDE.md: extensions are
@@ -37,8 +37,11 @@ additive). Erlang-visible names are `dreamvm*` by the naming law.
 | `dreamvm:build_info/0` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm:native_info/0` | `experimental` | `dreamvm-interp` |
 | `dreamvm:native_info/1` | `experimental` | `dreamvm-interp` |
+| `dreamvm:native_types/0` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm:resource_info/0` | `candidate` | `dreamvm-bif-erlang` |
 | `dreamvm:resource_info/1` | `candidate` | `dreamvm-bif-erlang` |
+| `dreamvm:spawn_native/2` | `experimental` | `dreamvm-bif-erlang` |
+| `dreamvm:spawn_native/3` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_dist:connect_node/1` | `internal` | `dreamvm-bif-erlang` |
 
 ## The Rust SDK surface -- `dreamvm-native` (83 items, 9 modules)

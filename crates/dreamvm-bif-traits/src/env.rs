@@ -400,6 +400,22 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
         self.proc.trap_signal(&mut *self.ctx, sig)
     }
 
+    // --- native child spawn (the daemon seam) ----------------------------
+
+    /// The installed native child-spawn seam, or `None` on a node that hosts no
+    /// native processes.
+    ///
+    /// The handle `dreamvm:spawn_native/2,3` issues its request through. Handed
+    /// out rather than wrapped in a `spawn` verb because the request's reply is
+    /// a CHANNEL the caller traps over (a `#[bif]` cannot park, and the factory
+    /// only runs at the next scheduler slot boundary) -- so the awaiting half
+    /// belongs to the BIF, not to `Env`. See
+    /// [`NativeSpawner`](crate::NativeSpawner).
+    #[inline]
+    pub fn native_spawner(&mut self) -> Option<std::sync::Arc<dyn crate::NativeSpawner>> {
+        self.proc.native_spawner(&mut *self.ctx)
+    }
+
     // --- typed introspection reads (E3, the Rust-facing twin) ------------
     //
     // Direct, typed reads of the BEAM side with no eval hop: the executing

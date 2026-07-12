@@ -62,6 +62,7 @@ mod global_host;
 mod handle;
 mod headless;
 mod io_host;
+mod native_spawn_host;
 mod net_kernel_host;
 mod node;
 mod process_tier;
@@ -91,6 +92,14 @@ pub use file_host::{
 // v0.8 C1: the default service home -- spawn any `erly-genserver-core`
 // `GenServer` as a supervised DREAM service reachable by BEAM `gen_server:call`.
 pub use gen_server_host::{SupervisedGenServer, spawn_gen_server};
+// The reachability unblock (v0.8): the child-type registry + the daemon's
+// spawn seam that `dreamvm:spawn_native/2,3` reaches through `Env`.
+pub use native_spawn_host::{
+    NativeChildFactory, NativeChildType, SchedulerNativeSpawner, install_native_spawner,
+};
+// Re-exported for `register_native_gen_server!`'s expansion (the macro names it
+// through `$crate`, so a downstream native crate needs no `dreamvm-sched` edge).
+pub use dreamvm_sched::ChildSpawnError;
 // v0.8 C2b: the typed callback boundary -- one `Request` protocol serves Elixir
 // callers, native callers, and the service impl, over the C1 home (additive).
 pub use typed_gen_server::{

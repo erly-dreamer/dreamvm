@@ -14,12 +14,16 @@ use dreamvm_term::Term;
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 
 mod env;
+mod env_bif;
 mod introspection;
 mod kernel;
+mod native_spawn;
 pub mod pole;
 pub use env::{BifEnv, Env, Priority, RegisterError};
+pub use env_bif::{EnvBifFn, EnvBifRegistration, EnvOps};
 pub use introspection::{MemoryStats, ProcessSummary};
 pub use kernel::{KernelMask, Sig};
+pub use native_spawn::{NativeSpawnError, NativeSpawnReply, NativeSpawner};
 
 /// A per-Scheduler view of the loaded-module export table queried by
 /// `erlang:function_exported/3`. Implemented by `dreamvm_bif_erlang::
@@ -395,6 +399,19 @@ pub trait BifProcess {
     /// `ProcessTable::registered_atoms`.
     fn registered(&mut self, _ctx: &mut Self::Ctx<'_>) -> Vec<Atom> {
         Vec::new()
+    }
+
+    /// The installed native child-spawn seam, backing [`Env::native_spawner`].
+    ///
+    /// `None` when no native host was installed on this node -- which is the
+    /// honest answer for a plain BEAM node, and the reason `dreamvm:spawn_native`
+    /// raises `notsup` rather than hanging. `ProcessImpl<P>` reads the
+    /// `Arc<dyn NativeSpawner>` the daemon installed on `ProcessTable`.
+    fn native_spawner(
+        &mut self,
+        _ctx: &mut Self::Ctx<'_>,
+    ) -> Option<std::sync::Arc<dyn crate::NativeSpawner>> {
+        None
     }
 
     /// The currently connected nodes (`erlang:nodes/0`), backing [`Env::nodes`].

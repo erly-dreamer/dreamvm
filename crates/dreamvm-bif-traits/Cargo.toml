@@ -12,6 +12,13 @@ dreamvm-error = { path = "../dreamvm-error" }
 # Canonical Atom identity for the ExportLookup trait the BIF surface uses to
 # query loaded-module exports (per-Scheduler registry threaded via ProcessTable).
 erly-symbols = { workspace = true }
+# Link-time collection of `EnvBifRegistration` (the `wants_env` pole's registry),
+# the same mechanism `BifRegistration` / `ProcessBifRegistration` use.
+inventory = { workspace = true }
+# `oneshot` ONLY -- the native-spawn reply channel (a bare future, no reactor).
+# This is not a runtime-adapter edge (ADR 0002): no tokio runtime is constructed,
+# entered, or required to await it.
+tokio = { workspace = true }
 
 [lints]
 workspace = true

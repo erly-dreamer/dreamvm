@@ -11,7 +11,8 @@
 //! extension (CLAUDE.md: extensions are additive; pure-BEAM code never calls
 //! `dreamvm:*`).
 
-use dreamvm_error::Exception;
+use dreamvm_bif_traits::{EnvOps, NativeSpawnError};
+use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_process::ProcessTable;
 use dreamvm_resources::{NativeCrate, build_info, resource_info_all, resource_info_one};
 use dreamvm_term::{Pid, Term};
@@ -155,6 +156,192 @@ pub fn bif_dreamvm_blocking_pool_info_0(
         (atom("pool_size"), atom("unknown")),
     ];
     Ok(Term::map_from_pairs(pairs))
+}
+
+// ---------------------------------------------------------------------------
+// dreamvm:spawn_native -- the daemon's native-child front door (v0.8)
+// ---------------------------------------------------------------------------
+
+/// `dreamvm:native_types/0` -- every native child type this binary can spawn.
+///
+/// A list of atoms, the key set `dreamvm:spawn_native/2,3` accepts. Empty on a
+/// node with no native host installed (a plain `dreamvm` daemon with no
+/// compiled-in native crates), which is the honest answer, not an error.
+///
+/// stability: experimental
+#[dreamvm_bif_macro::bif(
+    module = "dreamvm",
+    name = "native_types",
+    arity = 0,
+    cost = 1,
+    wants_env = true
+)]
+pub fn bif_dreamvm_native_types_0(env: &mut dyn EnvOps) -> Result<Term, Exception> {
+    let Some(spawner) = env.native_spawner() else {
+        return Ok(Term::nil());
+    };
+    let mut list = Term::nil();
+    for ty in spawner.types().iter().rev() {
+        list = Term::cons(atom(ty), list);
+    }
+    Ok(list)
+}
+
+/// `dreamvm:spawn_native/2` -- start a native (Rust) child process, linked to
+/// the caller. `dreamvm:spawn_native/3` additionally registers a name.
+///
+/// ```erlang
+/// {ok, Pid} = dreamvm:spawn_native(my_planner, InitArgs).
+/// {ok, Pid} = dreamvm:spawn_native(my_planner, InitArgs, planner).
+/// ```
+///
+/// This is THE user-facing door onto every native-process substrate v0.8 built:
+/// before it, the gen_server / supervisor / async / thread homes were reachable
+/// only from the Rust embedding API's own in-process `Scheduler`, so an Elixir
+/// or Erlang app running in the shipped daemon could not put a Rust process in
+/// its supervision tree at all.
+///
+/// It is `start_link`-shaped on purpose -- the child is linked to the caller
+/// INSIDE the spawn factory, before the reply is sent -- so it drops straight
+/// into an OTP supervisor's child spec:
+///
+/// ```elixir
+/// %{id: :planner, start: {:dreamvm, :spawn_native, [:my_planner, [], :planner]}}
+/// ```
+///
+/// Errors follow the OTP start contract rather than raising: `{error,
+/// {already_started, Pid}}` on a name collision, `{error, Reason}` on an `init`
+/// failure. Two conditions DO raise, because they are caller bugs rather than
+/// start failures: a non-atom type (`badarg`), and an unknown type
+/// (`{unknown_native_type, Type, Known}` -- the message names every type the
+/// binary registers, because the cause is a typo or a native crate that was
+/// never linked in). A node with no native host installed answers `notsup`.
+///
+/// stability: experimental
+#[dreamvm_bif_macro::bif(
+    module = "dreamvm",
+    name = "spawn_native",
+    arity = 2,
+    cost = 100,
+    wants_env = true
+)]
+pub fn bif_dreamvm_spawn_native_2(
+    env: &mut dyn EnvOps,
+    native_type: Term,
+    init_args: Term,
+) -> Result<NativeOutcome, Exception> {
+    spawn_native(env, native_type, init_args, None)
+}
+
+/// `dreamvm:spawn_native/3` -- [`bif_dreamvm_spawn_native_2`] with a registered
+/// name, applied to the child atomically BEFORE its `init` runs (OTP's
+/// `gen:init_it` contract).
+///
+/// stability: experimental
+#[dreamvm_bif_macro::bif(
+    module = "dreamvm",
+    name = "spawn_native",
+    arity = 3,
+    cost = 100,
+    wants_env = true
+)]
+pub fn bif_dreamvm_spawn_native_3(
+    env: &mut dyn EnvOps,
+    native_type: Term,
+    init_args: Term,
+    name: Term,
+) -> Result<NativeOutcome, Exception> {
+    let name = name
+        .as_atom()
+        .ok_or_else(Exception::badarg_no_interner)?
+        .atom()
+        .clone();
+    spawn_native(env, native_type, init_args, Some(name))
+}
+
+/// The shared body of `spawn_native/2,3`.
+///
+/// The first production consumer of the `Env` facade: `self_pid` names the link
+/// target, `native_spawner` reaches the installed C1 seam, and (for the named
+/// form) `whereis` answers OTP's `{already_started, Pid}` before a request is
+/// ever issued.
+///
+/// Returns a TRAP, never a synchronous pid: the child factory needs
+/// `&mut Scheduler`, which only exists at a slot boundary, and this BIF is
+/// running INSIDE a slot. See `dreamvm_bif_traits::NativeSpawner`.
+fn spawn_native(
+    env: &mut dyn EnvOps,
+    native_type: Term,
+    init_args: Term,
+    name: Option<Atom>,
+) -> Result<NativeOutcome, Exception> {
+    let ty = native_type
+        .as_atom()
+        .ok_or_else(Exception::badarg_no_interner)?
+        .atom()
+        .as_str()
+        .to_owned();
+
+    let Some(spawner) = env.native_spawner() else {
+        return Ok(NativeOutcome::Return(error_tuple(atom("notsup"))));
+    };
+
+    // The name defaults to the TYPE atom: a native child type is a singleton
+    // service unless the caller says otherwise, which is what a supervision-tree
+    // entry wants. Two `spawn_native/2`s of one type therefore collide, exactly
+    // as two `start_link`s of a named gen_server do -- pass a name to /3 for
+    // multiple instances.
+    let name = name.unwrap_or_else(|| Atom::known(&ty));
+
+    // OTP's gen:init_it checks the name BEFORE starting anything. Answering here
+    // (rather than letting the factory's register fail) means a collision costs
+    // no spawn and no scheduler round-trip.
+    if let Some(existing) = env.whereis(&name) {
+        return Ok(NativeOutcome::Return(error_tuple(Term::tuple2(
+            atom("already_started"),
+            Term::pid(Pid::new(existing)),
+        ))));
+    }
+
+    let init_etf = crate::term_to_binary::encode_term(&init_args, &Default::default())?;
+    let link_to = env.self_pid();
+
+    let rx = match spawner.request_spawn(&ty, init_etf, Some(name), link_to) {
+        Ok(rx) => rx,
+        Err(NativeSpawnError::UnknownType { requested, known }) => {
+            let known_list = known
+                .iter()
+                .rev()
+                .fold(Term::nil(), |acc, k| Term::cons(atom(k), acc));
+            return Err(Exception::error(Term::tuple3(
+                atom("unknown_native_type"),
+                atom(&requested),
+                known_list,
+            )));
+        }
+        Err(NativeSpawnError::SchedulerGone) => {
+            return Ok(NativeOutcome::Return(error_tuple(atom("shutdown"))));
+        }
+    };
+
+    // Park the caller. The scheduler drains the request at its next slot
+    // boundary, runs the factory under `&mut Scheduler`, and answers here.
+    let fut: std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>,
+    > = Box::pin(async move {
+        Ok(match rx.await {
+            Ok(Ok(pid)) => Term::tuple2(atom("ok"), Term::pid(Pid::new(pid))),
+            Ok(Err(reason)) => error_tuple(Term::binary(reason.into_bytes())),
+            // The scheduler dropped the reply half: it is shutting down.
+            Err(_) => error_tuple(atom("shutdown")),
+        })
+    });
+    Ok(NativeOutcome::Trap(fut))
+}
+
+/// `{error, Reason}` -- the OTP start-function failure shape.
+fn error_tuple(reason: Term) -> Term {
+    Term::tuple2(atom("error"), reason)
 }
 
 /// Build the `natives` list: a proper list of `#{name => B, source => B}` maps

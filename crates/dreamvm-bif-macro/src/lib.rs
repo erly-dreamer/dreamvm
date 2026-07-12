@@ -304,6 +304,19 @@ struct BifArgs {
     /// through to the inner function. See the crate-level doc for the full
     /// generated shape.
     wants_process: bool,
+    /// When `true`, the user function's first parameter is
+    /// `env: &mut dyn dreamvm_bif_traits::EnvOps` -- the erased `Env` facade
+    /// (v0.8 B3 / the reachability unblock). The remaining `arity` parameters
+    /// are the Erlang-level arguments. This is the Env-holding BIF form: the
+    /// body reaches send / monitor / timers / registry / the messaging
+    /// vocabulary through one handle instead of driving `ProcessTable` by hand.
+    ///
+    /// The pole is `NoSuspend` by construction: `EnvOps` carries no suspend
+    /// verb, so a `#[bif]` body cannot park (`03-env-and-suspend.md`).
+    /// Mutually exclusive with `wants_process` (that form's `&mut ProcessTable`
+    /// is the same borrow the `Env` already holds) and with `dirty` (a dirty
+    /// body crosses a thread boundary and can borrow neither).
+    wants_env: bool,
     /// Dirty-scheduler class (NIF-4). `Normal` is the default in-scheduler BIF;
     /// `DirtyCpu` / `DirtyIo` offload the body to the tokio blocking pool behind
     /// a cancellable trap (see the crate-level "dirty BIF" doc). Currently the
@@ -340,6 +353,7 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
     let mut arity: Option<u32> = None;
     let mut cost: Option<CostExpr> = None;
     let mut wants_process: bool = false;
+    let mut wants_env: bool = false;
     let mut schedule: Schedule = Schedule::Normal;
 
     for meta in &metas {
@@ -405,6 +419,16 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
                             return Err(syn::Error::new_spanned(
                                 lit,
                                 "wants_process must be a bool literal (`true` or `false`)",
+                            ));
+                        }
+                    }
+                    "wants_env" => {
+                        if let Lit::Bool(b) = lit {
+                            wants_env = b.value();
+                        } else {
+                            return Err(syn::Error::new_spanned(
+                                lit,
+                                "wants_env must be a bool literal (`true` or `false`)",
                             ));
                         }
                     }
@@ -477,6 +501,7 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
         arity,
         cost,
         wants_process,
+        wants_env,
         schedule,
     })
 }
@@ -503,6 +528,27 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         ));
     }
 
+    // `wants_env` is the same borrow as `wants_process`, expressed through one
+    // handle instead of two loose halves, so the two forms are alternatives, not
+    // a combination. And a dirty body crosses a thread boundary, so it can hold
+    // neither.
+    if args.wants_env && args.wants_process {
+        return Err(syn::Error::new_spanned(
+            &user_fn.sig,
+            "#[bif(wants_env = true)] is incompatible with wants_process: the `Env` already \
+             holds the process and the table -- reach them through the env verbs, or use \
+             wants_process, not both",
+        ));
+    }
+    if args.wants_env && args.schedule.is_dirty() {
+        return Err(syn::Error::new_spanned(
+            &user_fn.sig,
+            "#[bif(schedule = \"dirty_*\")] is incompatible with wants_env: a dirty closure \
+             crosses a thread boundary and cannot borrow the `Env` -- it carries owned args \
+             + the cancel token only",
+        ));
+    }
+
     // Validate arity against the Rust function's parameter count.
     //
     // `wants_process = true`: the Rust function has `arity + 2` parameters --
@@ -517,7 +563,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
     let param_count = user_fn.sig.inputs.len() as u32;
     let expected_param_count = if args.wants_process {
         args.arity + 2
-    } else if args.schedule.is_dirty() {
+    } else if args.wants_env || args.schedule.is_dirty() {
         args.arity + 1
     } else {
         args.arity
@@ -527,6 +573,12 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
             format!(
                 "#[bif(arity = {}, wants_process = true)] but function has {} parameter(s) \
                  (expected {} = arity + 2: caller + {} Erlang arg(s) + table)",
+                args.arity, param_count, expected_param_count, args.arity
+            )
+        } else if args.wants_env {
+            format!(
+                "#[bif(arity = {}, wants_env = true)] but function has {} parameter(s) \
+                 (expected {} = arity + 1: env: &mut dyn EnvOps + {} Erlang arg(s))",
                 args.arity, param_count, expected_param_count, args.arity
             )
         } else if args.schedule.is_dirty() {
@@ -601,6 +653,13 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         let erlang: Vec<Ident> = all_param_names[1..1 + arity_usize].to_vec();
         let table = all_param_names[1 + arity_usize].clone();
         (Some(caller), erlang, Some(table), None)
+    } else if args.wants_env {
+        // `env` leads; the Erlang args follow. `caller_name` carries the `env`
+        // parameter's ident (it plays the same "context, not an Erlang arg"
+        // role the `wants_process` caller does).
+        let env = all_param_names[0].clone();
+        let erlang: Vec<Ident> = all_param_names[1..1 + arity_usize].to_vec();
+        (Some(env), erlang, None, None)
     } else if args.schedule.is_dirty() {
         let erlang: Vec<Ident> = all_param_names[..arity_usize].to_vec();
         let token = all_param_names[arity_usize].clone();
@@ -622,7 +681,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         })
         .collect();
 
-    let erlang_param_types: Vec<&Type> = if args.wants_process {
+    let erlang_param_types: Vec<&Type> = if args.wants_process || args.wants_env {
         all_param_types[1..1 + arity_usize].to_vec()
     } else if args.schedule.is_dirty() {
         all_param_types[..arity_usize].to_vec()
@@ -656,10 +715,14 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
     // (`is_bif_return`) cannot carry `Trap`/`ApplyFunCall` through a `-> Term`
     // signature, so it gets NO fast entry (it dispatches through the full shim);
     // this is what removes the old pool-wrapper panic-on-Trap/ApplyFunCall arms.
-    let wrapper_fn = if is_native_outcome || args.schedule.is_dirty() {
+    let wrapper_fn = if is_native_outcome || args.schedule.is_dirty() || args.wants_env {
         // A dirty BIF returns `Trap` from its shim (like a trapping BIF), so it
         // cannot carry the outcome through a bare-`Term` fast wrapper. No fast
         // entry -- it always dispatches through the full shim.
+        //
+        // A `wants_env` BIF likewise has no fast entry: the pool/JIT wrapper's
+        // `-> Term` signature carries no `Env`, and the `Env` is exactly what
+        // the body needs. It always dispatches through the process-BIF table.
         quote! {}
     } else if args.wants_process {
         let caller = caller_name
@@ -725,7 +788,18 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
     // surface for the whole MFA wiring. A dirty BIF gets a distinct shim that
     // decodes owned args, offloads to the blocking pool, and returns a
     // cancellable `Trap`.
-    let shim_fn = if args.schedule.is_dirty() {
+    let shim_fn = if args.wants_env {
+        build_env_shim_fn(
+            &shim_name,
+            &inner_name,
+            caller_name
+                .as_ref()
+                .expect("wants_env implies an env param"),
+            args.arity,
+            is_result,
+            is_native_outcome,
+        )
+    } else if args.schedule.is_dirty() {
         build_dirty_shim_fn(
             &shim_name,
             &inner_name,
@@ -772,7 +846,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
     // `fn(&[Term]) -> u32` shape the registry stores.
     let cost_is_dynamic = args.cost.is_dynamic();
     let cost_slice_fn_name = format_ident!("{}_cost_slice", orig_name);
-    let cost_slice_fn = if cost_is_dynamic && !args.wants_process {
+    let cost_slice_fn = if cost_is_dynamic && !args.wants_process && !args.wants_env {
         let cost_slice_args: Vec<TokenStream2> = (0..args.arity as usize)
             .map(|i| quote! { &args[#i] })
             .collect();
@@ -796,7 +870,31 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         quote! {}
     };
 
-    let inventory_submit = if args.wants_process {
+    let inventory_submit = if args.wants_env {
+        // Env-holding BIFs register against `dreamvm_bif_traits::
+        // EnvBifRegistration` -- a distinct inventory from the `wants_process`
+        // one because the body signature differs (`&mut dyn EnvOps` in place of
+        // the `(&Pid, &mut ProcessTable)` pair). `ProcessBifTable::new` folds
+        // both inventories into ONE index space, so lookup / cost / IR hinting
+        // do not care which pole a process-context BIF came from.
+        //
+        // Like `ProcessBifRegistration`, the entry carries a flat static cost:
+        // the table slot has no size-proportional fast path, so a dynamic
+        // `len(argN)` cost folds to the `0u32` fallback.
+        let static_cost_token = args.cost.to_static_cost_token();
+        quote! {
+            ::inventory::submit! {
+                ::dreamvm_bif_traits::EnvBifRegistration {
+                    module: #module_str,
+                    function: #bif_name_str,
+                    arity: #arity_val,
+                    cost: #static_cost_token,
+                    func: #shim_name,
+                    origin: ::core::module_path!(),
+                }
+            }
+        }
+    } else if args.wants_process {
         // Process-aware BIFs use `ProcessBifFn` (a `(&Pid, &[Term], &mut
         // ProcessTable)` signature) and are collected as
         // `ProcessBifRegistration` rather than the stateless `BifRegistration`.
@@ -1008,6 +1106,76 @@ fn build_shim_fn(
                 );
                 #inner_call
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Env-holding shim (`wants_env = true`)
+//
+// The `EnvBifFn` shape: `(&mut dyn EnvOps, &[Term]) -> NativeOutcome`. The
+// erased `Env` leads (the interpreter builds it at the dispatch site from the
+// executing process + its `ProcessBifCtx`), the Erlang args follow as an owned
+// slice -- owned rather than borrowed out of the x-registers because the `Env`
+// holds `&mut` of the process the register file lives in.
+// ---------------------------------------------------------------------------
+
+fn build_env_shim_fn(
+    shim_name: &Ident,
+    inner_name: &Ident,
+    env_name: &Ident,
+    arity: u32,
+    is_result: bool,
+    is_native_outcome: bool,
+) -> TokenStream2 {
+    let arg_indices: Vec<usize> = (0..arity as usize).collect();
+    let raw_call = quote! {
+        #inner_name(
+            #env_name,
+            #( args[#arg_indices].clone(), )*
+        )
+    };
+    let inner_call = if is_native_outcome {
+        quote! {
+            match #raw_call {
+                ::std::result::Result::Ok(__outcome) => __outcome,
+                ::std::result::Result::Err(__exc) => ::dreamvm_error::NativeOutcome::Except(__exc),
+            }
+        }
+    } else if is_result {
+        quote! {
+            match #raw_call {
+                ::std::result::Result::Ok(__t) => ::dreamvm_error::NativeOutcome::Return(__t),
+                ::std::result::Result::Err(__exc) => ::dreamvm_error::NativeOutcome::Except(__exc),
+            }
+        }
+    } else {
+        quote! { ::dreamvm_error::NativeOutcome::Return(#raw_call) }
+    };
+
+    quote! {
+        /// Per-registry shim (generated by `#[bif(wants_env = true)]`).
+        ///
+        /// Asserts arity, clones args out of the slice, and calls the inner
+        /// function with the `EnvBifFn` shape `ENV_BIF_REGISTRY` expects.
+        ///
+        /// Returns [`NativeOutcome`] directly (the outcome protocol folds the
+        /// error path into `Except`). An inner `Result<Term, Exception>` maps
+        /// `Ok`->`Return` / `Err`->`Except`; an inner
+        /// `Result<NativeOutcome, Exception>` forwards the `Ok` outcome and
+        /// maps `Err`->`Except`.
+        #[doc(hidden)]
+        pub fn #shim_name(
+            #env_name: &mut dyn ::dreamvm_bif_traits::EnvOps,
+            args: &[::dreamvm_term::Term],
+        ) -> ::dreamvm_error::NativeOutcome {
+            debug_assert_eq!(
+                args.len(),
+                #arity as usize,
+                "BIF {} called with wrong argument count",
+                stringify!(#shim_name),
+            );
+            #inner_call
         }
     }
 }

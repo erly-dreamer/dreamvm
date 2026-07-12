@@ -118,6 +118,7 @@ pub use process::{
     CANCEL_TIMER_COST,
     DEMONITOR1_COST,
     DEMONITOR2_COST,
+    ENV_BIF_REGISTRY,
     // OTP 29.0 exit_signal/{2,3} cost.
     EXIT_SIGNAL_COST,
     EXIT2_COST,
@@ -133,6 +134,7 @@ pub use process::{
     PROCESS_BIF_REGISTRY,
     PROCESS_FLAG_COST,
     PROCESS_INFO_COST,
+    ProcessBifKind,
     ProcessBifTable,
     // v0.4 name registry BIF costs.
     REGISTER_COST,

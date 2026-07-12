@@ -130,6 +130,10 @@ tracing = { workspace = true }
 tempfile = { workspace = true }
 
 [dev-dependencies]
+# The `wants_env` pole's end-to-end proof registers a test-only `#[bif]` into the
+# TEST binary's inventory and drives it through the real dispatch loop.
+dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
+inventory = { workspace = true }
 criterion = { workspace = true }
 num-bigint = { workspace = true }
 # Dev-only: the top-level `Vm` drives the multi-process scheduler + ETS
