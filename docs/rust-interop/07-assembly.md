@@ -24,12 +24,16 @@ crates = [
 per entry (link-time inventory registration does the rest) around
 `dreamvm_cli::run()` -- plus a Cargo.toml pinning `dreamvm-cli = "=X.Y.Z"`
 and the entries verbatim; (2) runs `cargo build --release`, emitting the
-binary and a committed lockfile next to the manifest; (3) stamps
+binary as `dreamvm` beside the manifest and committing the resolved lockfile as
+`dream.build.lock`; (3) stamps
 `dreamvm:build_info/0` with manifest + lockfile hashes so a running node
 answers "what natives do you carry" truthfully. It is a THIN generator:
 it shells out to cargo, never links it, and the produced binary is
 runtime-only. It lives in the `dream` CLI (one artifact, cargo-style),
 feature-gated if binary size ever argues.
+
+Use `--output PATH` to choose another artifact path. `--eject DIR` also keeps
+the generated Cargo project for teams that want to maintain or inspect it.
 
 **The sugar (later): `mix dream.build`** derives the manifest from hex
 package metadata and drives the same generator -- the Elixir-native

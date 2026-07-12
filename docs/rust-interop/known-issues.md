@@ -634,21 +634,6 @@ defects and warts.
   the key or filter the scan to offload traps.
   [from: E5 Stage 1 lane; owner: E3 / the observability surface]
 
-- **`dreamvm build` cannot resolve its own generated crate.** The bin crate
-  it emits pins `dreamvm-cli = "=<version>"` as a REGISTRY dependency, but
-  every workspace crate is `publish = false`, so `cargo generate-lockfile`
-  on the generated crate cannot resolve `dreamvm-cli` from crates.io. No
-  `dream.build.toml` exists anywhere in the tree and no integration test
-  ever runs the generator, so this has never been exercised end-to-end. The
-  E5 demo's native crate (`dreamvm-tokenboard`) is therefore linked by hand
-  at the same place the generator would link it -- `dreamvm-cli`, the
-  assembly crate, via a dependency plus an explicit `BIF_REGISTRY` extend in
-  `dreamvm_cli::build_bif_table` -- which is what the generated `use <crate>
-  as _;` achieves. Its inventory registrations (`#[bif]` bodies AND the
-  `register_native_typed_gen_server!` child type) reach the daemon from
-  there. The generator path itself remains unproven.
-  [from: E5 Stage 1 lane; updated: E5 Stage 1b; owner: E1]
-
 - **WATCH: one unreproduced failure of the element-2 restart beat.** During
   E5 Stage 1b, `tokenboard_native_gen_server` failed ONCE, on a run that
   raced a concurrent `cargo` rebuild. It got through every printed beat --

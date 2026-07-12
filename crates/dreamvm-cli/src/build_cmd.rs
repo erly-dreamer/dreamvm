@@ -1,5 +1,4 @@
-//! `dreamvm build` -- the thin native-assembly generator (E1 assembly,
-//! `docs/rust-interop/07-assembly.md`).
+//! Build a DREAM binary with native Rust crates linked into it.
 //!
 //! An operator who takes a third-party native crate declares it in a
 //! `dream.build.toml` manifest and runs `dreamvm build`. This generator:
@@ -10,14 +9,14 @@
 //! 3. emits a thin bin crate -- one `use <crate> as _;` link line per entry
 //!    around `dreamvm_cli::run()`, plus a `Cargo.toml` pinning
 //!    `dreamvm-cli = "=X.Y.Z"` and the entries verbatim;
-//! 4. runs `cargo generate-lockfile` + `cargo build --release`, committing the
-//!    resolved `Cargo.lock` beside the manifest;
+//! 4. runs `cargo generate-lockfile` and `cargo build --release`, copies the
+//!    binary to the requested output path, and commits the resolved lockfile
+//!    beside the manifest;
 //! 5. stamps `dreamvm:build_info/0` (via `register_build_info` in the generated
 //!    `main`) with the manifest + lockfile SHA-256 hashes so the running node
 //!    answers "what natives do you carry" truthfully.
 //!
-//! It is a THIN generator: it shells out to cargo, never links it, and the
-//! produced binary is runtime-only.
+//! The command shells out to Cargo rather than embedding it.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -317,6 +316,10 @@ pub struct BuildArgs {
     /// not a second mechanism).
     #[arg(long = "eject", value_name = "DIR")]
     eject: Option<PathBuf>,
+    /// Copy the assembled release binary to FILE. By default it is written as
+    /// `dreamvm` beside the build manifest.
+    #[arg(long = "output", value_name = "FILE")]
+    output: Option<PathBuf>,
 }
 
 /// Run the `dreamvm build` subcommand.
@@ -365,6 +368,7 @@ pub fn run(args: BuildArgs) -> ExitCode {
         &manifest_bytes,
         args.eject.as_deref(),
         &args.manifest,
+        args.output.as_deref(),
     ) {
         Ok(()) => ExitCode::from(EXIT_SUCCESS),
         Err(code) => ExitCode::from(code),
@@ -381,6 +385,7 @@ fn generate_and_build(
     manifest_bytes: &[u8],
     eject: Option<&Path>,
     manifest_path: &Path,
+    output: Option<&Path>,
 ) -> Result<(), u8> {
     let crate_dir = match resolve_crate_dir(eject) {
         Ok(d) => d,
@@ -422,7 +427,18 @@ fn generate_and_build(
     let stamped = generate_main_rs(manifest, &manifest_sha, &lockfile_sha);
     write_file(&src_dir.join("main.rs"), stamped.as_bytes())?;
 
-    run_cargo(crate_dir.path(), &["build", "--release"])?;
+    // Pin the generated crate's target directory so a caller-level
+    // CARGO_TARGET_DIR cannot move the artifact away from the path below.
+    run_cargo(
+        crate_dir.path(),
+        &["build", "--release", "--target-dir", "target"],
+    )?;
+
+    let built_binary = crate_dir.path().join("target/release/dreamvm");
+    let output = output
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| manifest_output_path(manifest_path));
+    publish_artifact(&built_binary, &output)?;
 
     // Tier-A lint warn hook (E6, docs/rust-interop/13-lints.md): scan each
     // named native crate's source for the footgun catalog. Warn-only and
@@ -431,10 +447,60 @@ fn generate_and_build(
     crate::lint_cmd::build_warn_scan(&native_srcs);
 
     eprintln!(
-        "dreamvm build: ok -- {} native crate(s), lockfile committed to {}",
+        "dreamvm build: ok -- {} native crate(s), binary written to {}, lockfile committed to {}",
         manifest.native.crates.len(),
+        output.display(),
         committed_lock.display()
     );
+    Ok(())
+}
+
+fn manifest_output_path(manifest_path: &Path) -> PathBuf {
+    manifest_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join("dreamvm")
+}
+
+fn publish_artifact(built_binary: &Path, output: &Path) -> Result<(), u8> {
+    let parent = output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|error| {
+        eprintln!(
+            "dreamvm build: cannot create output directory {}: {error}",
+            parent.display()
+        );
+        EXIT_BUILD_FAILED
+    })?;
+    let staged = tempfile::Builder::new()
+        .prefix(".dreamvm-build-")
+        .tempfile_in(parent)
+        .map_err(|error| {
+            eprintln!(
+                "dreamvm build: cannot stage binary in {}: {error}",
+                parent.display()
+            );
+            EXIT_BUILD_FAILED
+        })?;
+    std::fs::copy(built_binary, staged.path()).map_err(|error| {
+        eprintln!(
+            "dreamvm build: cannot stage assembled binary from {} for {}: {error}",
+            built_binary.display(),
+            output.display()
+        );
+        EXIT_BUILD_FAILED
+    })?;
+    staged.persist(output).map_err(|error| {
+        eprintln!(
+            "dreamvm build: cannot publish assembled binary to {}: {}",
+            output.display(),
+            error.error
+        );
+        EXIT_BUILD_FAILED
+    })?;
     Ok(())
 }
 
@@ -656,11 +722,36 @@ mod tests {
         toml::from_str::<toml::Value>(&toml).expect("generated Cargo.toml must be valid TOML");
     }
 
-    /// THE test E1 shipped without: the generated crate must actually RESOLVE.
-    /// `cargo generate-lockfile` is the cheapest honest proof -- it exercises
-    /// the dependency graph without a full compile. Before the path-dep fix
-    /// this failed outright (`dreamvm-cli` is publish=false and on no
-    /// registry), which is why `dreamvm build` could never have run.
+    #[test]
+    fn publishes_the_built_binary_to_the_requested_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let built = dir.path().join("target/release/dreamvm");
+        std::fs::create_dir_all(built.parent().unwrap()).expect("target dir");
+        std::fs::write(&built, b"assembled-dreamvm").expect("built binary");
+        let output = dir.path().join("dist/bin/dreamvm");
+
+        publish_artifact(&built, &output).expect("publish artifact");
+
+        assert_eq!(
+            std::fs::read(output).expect("published binary"),
+            b"assembled-dreamvm"
+        );
+    }
+
+    #[test]
+    fn default_output_lives_beside_the_manifest() {
+        assert_eq!(
+            manifest_output_path(Path::new("project/dream.build.toml")),
+            Path::new("project/dreamvm")
+        );
+        assert_eq!(
+            manifest_output_path(Path::new("dream.build.toml")),
+            Path::new("./dreamvm")
+        );
+    }
+
+    /// The generated crate must resolve its CLI dependency from a clean Cargo
+    /// project before an assembled binary can be built.
     #[test]
     fn the_generated_crate_resolves_with_cargo() {
         let dir = std::env::temp_dir().join(format!(
