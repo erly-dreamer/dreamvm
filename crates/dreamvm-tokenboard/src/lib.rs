@@ -63,9 +63,11 @@ use dreamvm_resources::cancel::CancelToken;
 use dreamvm_term::Term;
 
 pub mod dispatch;
+pub mod doc_watcher;
 pub mod pool_manager;
 
 pub use dispatch::{BIF_REGISTRY, BifEntry};
+pub use doc_watcher::{DocWatcher, WatchCall, WatchReply};
 pub use pool_manager::{PoolCall, PoolManager, PoolReply};
 
 /// The tokenization rule this build carries. Stage 3 rolls it to `"1.3.0"`

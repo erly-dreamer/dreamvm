@@ -50,19 +50,97 @@ invariants:
    that one predicate. Belt-and-braces: fiber spawn ALSO sets
    `flags.migration_pinned` (pins even a hypothetically-`Runnable`
    fiber) and `flags.is_fiber`. A test pins both arms.
+   **Amended 2026-07-12 -- see "Amendment: R5 pins a Scheduler, not a
+   thread" below. The R5 pin alone does NOT establish this.**
 2. **Drops happen on the pinned thread.** Exits route through the
    owning scheduler's drain (`exit_process` runs under that
    scheduler's `&mut`); the VM-halt teardown is the one documented
    exception, after sibling schedulers are joined.
 
-Both invariants carry DEBUG thread-identity assertions: the owning
-thread is stamped at first poll and asserted on every poll and in
-`Drop`. A tripped assertion is a scheduler invariant break, never user
-error.
+Both invariants carry thread-identity assertions: the owning thread is
+stamped at first poll and asserted on every poll and in `Drop`. A
+tripped assertion is a scheduler invariant break, never user error.
+(Originally `debug_assert`; promoted to a hard `assert!` -- see the
+amendment.)
 
-Rejecting (B): it trades one narrow, twice-locked, debug-asserted
+Rejecting (B): it trades one narrow, twice-locked, asserted
 assertion for a new cross-thread lifecycle protocol that reintroduces
 the same wrong-thread-drop hazard at shutdown anyway.
+
+### Amendment (2026-07-12): R5 pins a `Scheduler`, not a thread
+
+Invariant 1 as originally written does not hold, and the gap is not in
+the migration predicate -- R5 genuinely prevents stealing. **The gap is
+that a `Scheduler` can change OS thread.** The dist-less daemon does
+exactly that: it drives BOOT slots inline on the `block_on` thread
+(`run_boot_script` -> `BootExecutor` -> `scheduler.run_one()`), then
+moves the whole `Scheduler` BY VALUE onto a fresh `dreamvm-scheduler`
+thread (`drive_scheduler_until_signal` -> `std::thread::Builder::spawn(move
+|| ...)`). A fiber spawned during boot -- an ordinary
+`dreamvm:spawn_native` child in an application's supervision tree -- took
+its first poll on the boot thread, pinned there, and was then resumed
+from the run-loop thread for the rest of its life. R5 pins a process to
+a *`Scheduler`*; soundness needs it pinned to a *`ThreadId`*, and those
+coincide only if a `Scheduler` never changes OS thread. (The DIST path
+was safe by accident: it drives `run_one` under `block_in_place` from
+inside `runtime.block_on`, i.e. on one thread for the node's whole life.)
+
+**Was it UB?** Probably not, in practice, and the register should not
+claim otherwise. corosensei documents (`src/coroutine.rs`) that a
+suspended coroutine CAN be sent to another thread *if every value live
+on its stack at the suspend point is `Send`*; there is simply no way to
+express that in the type system, which is why `Coroutine` is `!Send` by
+construction. The scheduler relocation is a clean by-value move with a
+happens-before edge -- exactly what `Send` licenses. So the release
+daemon was very likely fine.
+
+**We keep the strong pin anyway.** A STACKFUL coroutine erases the check
+that makes async Rust's `Send` inference work: if a user's fiber body
+holds an `Rc` (or any `!Send` value) live across a park, nothing in the
+type system catches it, and the relocation becomes genuine UB. That is
+an unenforceable obligation on arbitrary user fiber bodies. So the tier
+takes the STRONG, machine-checkable invariant (thread-pinning) over the
+WEAK, unenforceable one (all live stack data is `Send`), and the
+`debug_assert` becomes a hard `assert!` -- a loud abort beats a silent
+wrong-thread resume in a release binary.
+
+**The mechanism that makes invariant 1 TRUE: deferred first poll.** An
+UN-STARTED coroutine has an EMPTY stack, so moving it is trivially safe.
+The invariant to establish is therefore not "never spawn a fiber at
+boot" but:
+
+> A fiber's FIRST poll must happen on the scheduler's final OS thread.
+
+- `Scheduler::set_defer_fiber_polls(bool)` (default `false`). While set,
+  `resume_completed_traps` SKIPS fiber processes: they stay
+  `TrapWaiting`, their trap installed and RE-PUBLISHED (the pending-trap
+  index is drain-once; a bare skip strands the fiber permanently).
+- `Scheduler::claim_fiber_home_thread()` clears it, and is called from
+  INSIDE the final drive loop -- so the first poll, and the pin, land on
+  the thread the scheduler lives and dies on.
+- The daemon opts in before boot and claims on both terminal paths. Every
+  other consumer (the embedding API, the in-process tests, `dream
+  run`/`escript`) drives a `Scheduler` on the thread that built it for
+  its whole life, and the default `false` keeps them byte-identical.
+
+**The residual, stated rather than hidden.** A fiber's BODY does not run
+during a deferred phase. `dreamvm:spawn_native` is unaffected -- the fiber
+arm does not await the body's init ack (it cannot: the factory runs ON the
+scheduler that would have to poll it), so a supervised fiber child starts
+and is simply idle until the drive loop takes over, a few milliseconds
+later. But code that spawns a fiber AND WAITS ON IT inside the daemon's
+synchronous `-eval`/`-s`/`-run` shim -- which runs on the boot thread,
+before the relocation -- will not get an answer during the shim. If that
+shim then halts the VM, the fiber never runs at all. Closing that means
+running boot on the scheduler's final thread, which is a daemon
+threading-model change, not a fiber change. Filed in
+`docs/rust-interop/known-issues.md`.
+
+Proof: `dreamvm-sched/tests/fiber_thread_pin.rs` holds both ends against
+the real scheduler (deferred fiber first-polls on the relocated thread;
+undeferred one reproduces the abort), and acceptance element 8
+(`tokenboard_fiber_tier.rs`) runs a boot-spawned, supervised fiber in a
+real DEBUG daemon.
 
 ## Decision 2: the resume protocol is an ambient per-poll channel
 
@@ -120,7 +198,13 @@ fibers panic IN the poll) and becomes `exit`-class
   receive/exit semantics.
 - The `is_migratable` predicate is now load-bearing for memory safety
   (not just scheduling correctness); any future migration path MUST
-  route through it. The debug thread-stamps are the tripwire.
+  route through it. The thread-stamps are the tripwire -- and they are
+  HARD asserts, so the tripwire fires in release too.
+- **A host that relocates its `Scheduler` between OS threads MUST defer
+  fiber polls across the move** (`set_defer_fiber_polls` /
+  `claim_fiber_home_thread`; see the amendment). Any new drive path that
+  takes final ownership of a scheduler has to claim its home thread, or a
+  boot-deferred fiber is stranded. Both existing daemon paths do.
 - The take-first arm is the precedent for further fiber park kinds
   (eval-completion, timer+refs combinations): a `FiberPark` variant +
   a readiness check in the fiber poll wrap, never a change to A5.

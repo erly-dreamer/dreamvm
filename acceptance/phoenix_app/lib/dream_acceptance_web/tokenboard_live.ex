@@ -103,10 +103,20 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
     # started it, this is where the page would die.
     {:stats, in_use, capacity, _admitted, incarnation} = GenServer.call(:pool_manager, :stats)
 
+    # Element 8: the SAME call shape, against a process on the FIBER tier -- a
+    # Rust coroutine, not a Rust gen_server. This line is deliberately
+    # indistinguishable from the one above it, because that is the whole claim.
+    {:stats, docs_seen, bytes_seen, sweeps, watch_incarnation} =
+      GenServer.call(:doc_watcher, :stats)
+
     {:ok,
      socket
      |> assign(
        version: ExTokenize.version(),
+       watch_docs: docs_seen,
+       watch_bytes: bytes_seen,
+       watch_sweeps: sweeps,
+       watch_incarnation: watch_incarnation,
        tokens: [],
        in_flight: 0,
        job_state: "idle",
@@ -216,6 +226,53 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
        "incarnation" => incarnation,
        "pid" => pool_pid()
      }, assign(socket, pool_capacity: capacity, pool_incarnation: incarnation)}
+  end
+
+  # ==================================================================
+  # ELEMENT 8 -- the fiber tier
+  # ==================================================================
+
+  # Read the doc watcher's counters, and optionally hand it a document first.
+  #
+  # `sweeps` is the load-bearing field. It is bumped by the fiber's own receive
+  # TIMEOUT, so it climbs only while the scheduler keeps resuming the coroutine
+  # over wall-clock time. A watcher that answered `:stats` but never swept would
+  # be a coroutine that runs exactly when poked and is dead in between -- and,
+  # historically, a boot-spawned fiber was worse than that: it pinned to the boot
+  # thread and was then resumed from the run-loop thread, which is why element 8
+  # was held back for a milestone. A climbing sweep count is that fix, observed
+  # from Elixir.
+  @impl true
+  def handle_event("watch_stats", params, socket) do
+    # `phx-value-*` attributes arrive as STRINGS from a real browser, so the
+    # cast is here rather than in the caller -- same shape as `start_job`'s "mb".
+    if bytes = params["note"] do
+      {:noted, _seen} = GenServer.call(:doc_watcher, {:note, String.to_integer(bytes)})
+    end
+
+    {:stats, docs, bytes_seen, sweeps, incarnation} = GenServer.call(:doc_watcher, :stats)
+
+    {:reply,
+     %{
+       "docs" => docs,
+       "bytes" => bytes_seen,
+       "sweeps" => sweeps,
+       "incarnation" => incarnation,
+       "pid" => watcher_pid()
+     },
+     assign(socket,
+       watch_docs: docs,
+       watch_bytes: bytes_seen,
+       watch_sweeps: sweeps,
+       watch_incarnation: incarnation
+     )}
+  end
+
+  defp watcher_pid do
+    case Process.whereis(:doc_watcher) do
+      nil -> "none"
+      pid -> inspect(pid)
+    end
   end
 
   # Take an admission slot without starting a job -- how the test drives the
@@ -328,6 +385,12 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
 
     <div id="tb-pool-capacity">{@pool_capacity}</div>
     <div id="tb-pool-incarnation">{@pool_incarnation}</div>
+
+    <h2>fiber tier (element 8, experimental)</h2>
+    <div id="tb-watch-docs">{@watch_docs}</div>
+    <div id="tb-watch-bytes">{@watch_bytes}</div>
+    <div id="tb-watch-sweeps">{@watch_sweeps}</div>
+    <div id="tb-watch-incarnation">{@watch_incarnation}</div>
 
     <h2>native tier</h2>
     <div id="tb-native-count">{length(@panel["natives"])}</div>

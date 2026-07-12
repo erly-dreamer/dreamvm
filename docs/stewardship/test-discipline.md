@@ -137,6 +137,25 @@ A bug fix without a test that would have caught it is incomplete.
 A test that would have passed without the fix is not a regression
 test.
 
+## Acceptance work runs against a DEBUG binary at least once
+
+A green acceptance run against the RELEASE binary proves less than it
+looks like it does: every `debug_assert!` in the VM is compiled out of
+it. An invariant guarded only in debug can be violated all day by a
+release daemon and the acceptance suite will report success.
+
+This is not hypothetical. The v0.8 fiber tier's thread-pin invariant
+(ADR 0033) was guarded by a `debug_assert!`. The acceptance element that
+first exercised a boot-spawned fiber came up GREEN end to end against the
+release daemon -- serving calls, suspending, answering, surviving a
+supervisor restart -- while resuming a coroutine from the wrong OS thread
+on every single poll.
+
+So: any tier-level or invariant-level acceptance work runs at least once
+against a debug daemon (`DREAM_CLI_BIN=<target>/debug/dreamvm`). And an
+invariant whose violation is UB-shaped gets a hard `assert!`, not a
+`debug_assert!` -- a loud abort in production beats a silent lie.
+
 ## Mocking
 
 Mocks are the explicit anti-pattern for any test that exercises

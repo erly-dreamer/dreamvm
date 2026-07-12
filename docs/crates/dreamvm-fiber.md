@@ -67,16 +67,36 @@ A corosensei coroutine is `!Send` BY CONSTRUCTION; the shipped trap
 slot requires `Send`. `FiberFuture` asserts `Send` in ONE small
 module, sound under two invariants:
 
-1. Polls happen on the pinned thread -- the R5 non-stealable pin,
-   enforced at both migration exits beside the scheduler-bound-I/O
-   pin (`grant_migration` + `try_push_rebalance`).
+1. Polls happen on the pinned thread. TWO mechanisms, and both are
+   needed:
+   - The R5 non-stealable pin, enforced at both migration exits beside
+     the scheduler-bound-I/O pin (`grant_migration` +
+     `try_push_rebalance`). This keeps a fiber on its owning
+     *`Scheduler`*.
+   - `Scheduler::set_defer_fiber_polls` keeps scheduler-affinity from
+     diverging from THREAD-affinity. R5's pin is only the same claim if
+     a `Scheduler` never changes OS thread -- and the daemon's does (it
+     drives boot inline, then moves the scheduler by value onto its own
+     thread). A relocating host defers fiber polls until it is on its
+     final thread, so the FIRST poll -- and the pin -- land there. An
+     un-started coroutine has an empty stack, so the move is safe.
+     See the ADR 0033 amendment.
 2. Drops happen on the pinned thread -- exits route through the
    owning scheduler's drain (the halt path is the one documented
    exception, after sibling threads are joined).
 
-Both carry DEBUG thread-identity assertions (stamped at first poll,
-asserted on every poll and in `Drop`). Everything else in the crate
+Both carry HARD thread-identity assertions (stamped at first poll,
+asserted on every poll and in `Drop`) -- not `debug_assert`: a
+wrong-thread resume that is compiled out of release is exactly the
+failure mode this tier cannot afford. Everything else in the crate
 denies unsafe.
+
+The strong pin is deliberate. corosensei documents that a suspended
+coroutine CAN move threads if every value live on its stack is `Send`,
+but a stackful coroutine erases the check that makes async Rust's `Send`
+inference work: an `Rc` held across a park in a user body would make a
+relocation UB and nothing would say so. Machine-checkable beats
+unenforceable.
 
 ## Tier contract (03)
 

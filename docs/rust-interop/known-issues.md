@@ -15,35 +15,32 @@ defects and warts.
 
 ## Bugs / parity divergences (fix; these are wrong, not just ugly)
 
-- **A fiber spawned at BOOT pins to the boot thread, then is polled from a
-  scheduler thread forever -- an R5 pin violation that was SILENT IN
-  RELEASE.** ADR 0033's `unsafe impl Send` rests on invariant 1: a
-  coroutine is only ever resumed on the thread it is pinned to. The pin is
-  stamped at FIRST POLL. Boot drives scheduler slots on the BOOT thread, so
-  a fiber spawned during boot takes its first poll there and pins to the
-  boot thread -- and every subsequent poll comes from a scheduler thread.
-  That is a wrong-thread resume of a thread-affine coroutine stack:
-  undefined behaviour. It was invisible because `assert_pinned_thread` was
-  a `debug_assert!`, compiled out of the release daemon that acceptance
-  runs against. [found: E5 Stage 2, which backed its working element-8 demo
-  out rather than ship a violation]
+- **A fiber spawned during the daemon's synchronous `-eval`/`-s`/`-run`
+  shim does not run until the serve loop takes over -- and never, if the
+  shim halts the VM.** The residual of the boot-thread pin fix (ADR 0033's
+  amendment). Fiber polls are DEFERRED across the daemon's boot phase,
+  because the dist-less daemon moves the whole `Scheduler` onto a new OS
+  thread after boot and a fiber pins to the thread of its FIRST poll. The
+  synchronous erl-shim runs on the boot thread, inside that deferred
+  window. So an `-eval` expression that spawns a fiber and then CALLS it
+  blocks until the drive loop starts -- and `dreamvm -eval '...' -s init
+  stop` halts before that ever happens.
 
-  MITIGATED, NOT FIXED (2026-07-12): the guard is now a HARD `assert!`
-  (`crates/dreamvm-fiber/src/future.rs`), so a wrong-thread poll aborts
-  loudly instead of silently invoking UB. All 19 fiber tests pass with it,
-  confirming no legitimate path crosses threads today -- the assert only
-  fires on the real defect. THE REAL FIX IS OWED: either the first poll
-  must be guaranteed to land on the owning scheduler thread (defer a
-  boot-spawned fiber's first poll into the run loop), or the pin must be
-  stamped at SPAWN from the owning scheduler's identity rather than
-  discovered at first poll. ADR 0033 needs the amendment either way --
-  invariant 1 as written does not actually hold, because "pinned at first
-  poll" is not the same claim as "pinned to the owning scheduler".
-  BLOCKS: acceptance element 8.
+  Not a regression in practice, and NOT on the supervised path:
+  `dreamvm:spawn_native` does not await a fiber's init ack (it cannot --
+  the factory runs on the scheduler that would have to poll the body), so
+  an ordinary supervised fiber child starts fine and is merely idle for the
+  few milliseconds until the drive loop claims its thread. Acceptance
+  element 8 proves that end to end. Only the boot-thread-synchronous shim
+  is affected, and BEFORE the fix that same shim path was worse: it ran the
+  fiber on the boot thread and then aborted (or silently mis-resumed) the
+  moment the drive loop touched it.
 
-  GOTCHA (institutionalize): acceptance tests that pass against the
-  RELEASE binary can hide `debug_assert`-guarded invariant breaks. Any
-  tier-level acceptance work must run at least once against a DEBUG daemon.
+  Closing it means running boot ON the scheduler's final OS thread, which
+  is a daemon threading-model change (the `std::thread` split exists
+  because driving the scheduler from the `block_on` thread starves mio --
+  see `drive_scheduler_until_signal`'s header), not a fiber change.
+  [from: lane-fiberpin; owner: the daemon / R6]
 
 - **THE REACHABILITY GAP: the two mechanisms LANDED; the last mile is
   E1's.** The `wants_env` BIF pole and the daemon native-spawn seam are in
@@ -508,49 +505,8 @@ defects and warts.
     shipped, structurally near-unreachable.
   [from: E5 Stage 2 lane; owner: the loader / E2]
 
-- **BLOCKER for acceptance element 8: a fiber spawned during BOOT is pinned
-  to the boot thread and then polled by a scheduler thread -- an R5 pin
-  violation that is SILENT in release.** This is what stopped element 8, and
-  it is a VM defect, not a demo one.
-
-  `FiberFuture::assert_pinned_thread` requires that a fiber be polled and
-  dropped on ONE thread (corosensei coroutine affinity; the guard names it an
-  "R5 invariant break in the scheduler"). It is a `debug_assert!`. Measured
-  on a real daemon booting an Elixir app whose supervision tree contains a
-  `dreamvm:spawn_native`'d fiber:
-
-  ```
-  fiber 'doc_watcher' polled on thread ThreadId(36) but is pinned to ThreadId(1)
-  fiber 'doc_watcher' dropped on thread ThreadId(36) but is pinned to ThreadId(1)
-  ```
-
-  The boot script drives scheduler slots on the BOOT thread, so a fiber
-  spawned from an app's `start/2` takes its first poll there and pins to it;
-  the run loop then polls it from a scheduler thread for the rest of its
-  life. In a **release** binary the `debug_assert` is compiled out and the
-  coroutine is simply resumed from the wrong OS thread, silently -- which is
-  how the element-8 demo came up GREEN end to end (it served plain
-  `GenServer.call`s, suspended inside its own callback, answered its parked
-  caller, and survived a supervisor restart) while violating the very
-  invariant the fiber tier rests on. The same shape breaks
-  `dreamvm::phase5_phoenix_boot` loudly, because that test is a debug build.
-
-  Why the shipped D3 tests never caught it: they spawn through
-  `Node::spawn_sync` into an ALREADY-RUNNING scheduler, so the first poll and
-  every later poll land on the same run-loop thread. Boot-time spawn is the
-  only route that crosses threads, and nothing spawned a fiber at boot until
-  element 8 tried to.
-
-  Closing it means the fiber's pin must survive the boot-thread -> run-loop
-  handoff (or fibers must not be polled by the boot executor at all). That is
-  scheduler/R5 work. Until then a fiber MUST NOT be placed in a BEAM
-  supervision tree started at boot; `register_native_fiber!` ships (the seam
-  is sound and tested) but has no in-tree consumer.
-  [from: E5 Stage 2 lane; owner: D3 / R5 / the scheduler]
-
 - **A fiber spawned from BEAM is spawn-shaped, not `start_link`-shaped: its
-  init handshake cannot be awaited.** Secondary to the pin blocker above, and
-  it will still be true once that is fixed. `spawn_native_fiber` runs its
+  init handshake cannot be awaited.** `spawn_native_fiber` runs its
   factory ON the scheduler thread, under `&mut Scheduler`, inside
   `drain_spawn_child_requests` -- and a fiber is polled BY that same
   scheduler. The body physically cannot reach its first receive verb until

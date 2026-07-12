@@ -178,6 +178,22 @@ acceptance:
     # build_info rendered live, asserted against what the VM actually reports, with
     # the deliberate `unknown` sentinels asserted AS sentinels (08-observability.md).
     RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_observability -- --test-threads=1
+    # Element 8 (EXPERIMENTAL, non-gating): the fiber tier -- a Rust coroutine in
+    # the Elixir supervision tree, answering plain GenServer.calls, with its sweep
+    # counter proving the scheduler keeps RESUMING it. Run this one against a DEBUG
+    # daemon at least once per change to the fiber tier or the daemon's scheduler
+    # threading:
+    #
+    #   cargo build -p dreamvm-cli   # debug
+    #   DREAM_CLI_BIN=<target>/debug/dreamvm RUSTFLAGS="--cfg acceptance" \
+    #     cargo test -p dreamvm-acceptance --test tokenboard_fiber_tier
+    #
+    # An earlier cut of this element came up GREEN in release while violating
+    # ADR 0033's thread-pin invariant, because the guard was a `debug_assert`
+    # compiled out of the release binary. The guard is a hard `assert!` now, but
+    # the lesson generalises: tier-level acceptance work runs against a debug
+    # daemon at least once.
+    RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_fiber_tier -- --test-threads=1
     # Daemon-spawn / OTP-oracle tests: gated #[ignore] in default cargo test to avoid
     # parallel-load flakes; run serially here under their own --test-threads=1.
     cargo test -p dreamvm-cli --test dream_erl_smoke -- --ignored --test-threads=1
