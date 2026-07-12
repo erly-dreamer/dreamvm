@@ -1063,3 +1063,185 @@ fn expand_beam_module(lit: LitStr, module: BeamModule) -> syn::Result<TokenStrea
         }
     })
 }
+
+// ---------------------------------------------------------------------------
+// #[app_env] -- typed application:get_env accessors (v0.8 C6)
+// ---------------------------------------------------------------------------
+//
+// The config twin of #[beam_module]. The grammar mirrors it:
+//
+//     #[app_env("skutter")]
+//     mod config {
+//         #[env]              fn pool_size() -> u32;    // key = function name
+//         #[env("db_url")]    fn database() -> String;  // explicit key
+//     }
+//
+// Each accessor is body-less, takes no args (a config read has no arguments --
+// the KEY is the input), and declares its decoded type as a bare return type.
+// The expansion generates `pub fn NAME<H: AppEnvHost>(host: &H) -> Result<T,
+// AppEnvError>`. Like #[import] inside #[beam_module], #[env] is an inert helper
+// #[app_env] parses, not a separate proc-macro.
+
+/// `#[app_env("app")]` on a `mod` of `#[env]` accessor signatures.
+#[proc_macro_attribute]
+pub fn app_env(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let lit = parse_macro_input!(attr as LitStr);
+    let module = parse_macro_input!(item as BeamModule);
+    expand_app_env(lit, module)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+fn validate_app_string(lit: &LitStr) -> syn::Result<()> {
+    if is_valid_atom(&lit.value()) {
+        Ok(())
+    } else {
+        Err(syn::Error::new_spanned(
+            lit,
+            format!(
+                "invalid application name {:?}: expected a lowercase Erlang atom \
+                 (`my_app`, `kernel`)",
+                lit.value()
+            ),
+        ))
+    }
+}
+
+/// A lowercase Erlang atom (`my_app`, `a@b`). An application name and an env
+/// key are both atoms, never an Elixir dotted module -- minted host-side, so a
+/// malformed name is caught at compile time, not at the first read.
+fn is_valid_atom(s: &str) -> bool {
+    let mut cs = s.chars();
+    matches!(cs.next(), Some(c) if c.is_ascii_lowercase())
+        && cs.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '@')
+}
+
+/// Parse `#[env]` (key = function name) or `#[env("key")]` (explicit key).
+fn parse_env_attr(attr: &syn::Attribute, fn_name: &str) -> syn::Result<String> {
+    match &attr.meta {
+        syn::Meta::Path(_) => Ok(fn_name.to_string()),
+        syn::Meta::List(_) => {
+            let key: LitStr = attr.parse_args()?;
+            if is_valid_atom(&key.value()) {
+                Ok(key.value())
+            } else {
+                Err(syn::Error::new_spanned(
+                    &key,
+                    format!(
+                        "invalid env key {:?}: expected a lowercase Erlang atom",
+                        key.value()
+                    ),
+                ))
+            }
+        }
+        syn::Meta::NameValue(nv) => Err(syn::Error::new_spanned(
+            nv,
+            "`#[env]` takes a key string (`#[env(\"key\")]`) or nothing (key = \
+             function name), not `name = value`",
+        )),
+    }
+}
+
+fn check_env_signature(f: &ForeignItemFn) -> syn::Result<()> {
+    let sig = &f.sig;
+    if let Some(a) = &sig.asyncness {
+        return Err(syn::Error::new_spanned(
+            a,
+            "app-env accessors cannot be `async`: a config read is a synchronous \
+             `application:get_env`.",
+        ));
+    }
+    if let Some(rcv) = sig.receiver() {
+        return Err(syn::Error::new_spanned(
+            rcv,
+            "app-env accessors cannot take `self`: declare a free function.",
+        ));
+    }
+    if !sig.generics.params.is_empty() {
+        return Err(syn::Error::new_spanned(
+            &sig.generics,
+            "app-env accessors cannot be generic.",
+        ));
+    }
+    if let Some(arg) = sig.inputs.iter().next() {
+        return Err(syn::Error::new_spanned(
+            arg,
+            "app-env accessors take no arguments: the config KEY is the input, \
+             declared on `#[env(\"key\")]` (or the function name). The generated \
+             accessor takes only the host.",
+        ));
+    }
+    Ok(())
+}
+
+/// The decoded value type of an accessor: a bare return type `-> T`. A missing
+/// return type is an error (a config read must produce a value to decode into).
+fn env_return_type(f: &ForeignItemFn) -> syn::Result<&Type> {
+    match &f.sig.output {
+        ReturnType::Type(_, ty) => Ok(ty),
+        ReturnType::Default => Err(syn::Error::new_spanned(
+            &f.sig,
+            "an app-env accessor must declare its decoded type (`-> u32`): the \
+             read has no meaning without a target type to decode into.",
+        )),
+    }
+}
+
+fn expand_app_env(lit: LitStr, module: BeamModule) -> syn::Result<TokenStream2> {
+    validate_app_string(&lit)?;
+    let app_str = lit.value();
+    let mod_name = &module.name;
+    let mod_vis = &module.vis;
+
+    let mut items = Vec::new();
+    for f in &module.fns {
+        let env_attr = f
+            .attrs
+            .iter()
+            .find(|a| a.path().is_ident("env"))
+            .ok_or_else(|| {
+                syn::Error::new_spanned(
+                    &f.sig.ident,
+                    "every function inside `#[app_env]` must carry `#[env]` or \
+                     `#[env(\"key\")]`",
+                )
+            })?;
+        let fn_name = &f.sig.ident;
+        let fn_str = fn_name.to_string();
+        let key = parse_env_attr(env_attr, &fn_str)?;
+        check_env_signature(f)?;
+        let ty = env_return_type(f)?;
+        let type_name = quote!(#ty).to_string();
+
+        let reg_name = format_ident!("{}_APP_ENV", fn_str.to_uppercase());
+        let reg_init = quote! {
+            ::dreamvm_nif::app_env::AppEnvRegistration {
+                app: #app_str,
+                key: #key,
+                type_name: #type_name,
+            }
+        };
+
+        items.push(quote! {
+            #[allow(non_upper_case_globals)]
+            pub static #reg_name: ::dreamvm_nif::app_env::AppEnvRegistration = #reg_init;
+
+            ::dreamvm_nif::inventory::submit! { #reg_init }
+
+            pub fn #fn_name<__H: ::dreamvm_nif::app_env::AppEnvHost>(
+                host: &__H,
+            ) -> ::core::result::Result<#ty, ::dreamvm_nif::app_env::AppEnvError> {
+                ::dreamvm_nif::app_env::read_and_decode(host, &#reg_name)
+            }
+        });
+    }
+
+    Ok(quote! {
+        #mod_vis mod #mod_name {
+            #[allow(unused_imports)]
+            use super::*;
+
+            #(#items)*
+        }
+    })
+}

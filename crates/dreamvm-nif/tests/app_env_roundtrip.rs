@@ -1,0 +1,121 @@
+//! v0.8 C6: the `#[app_env]` accessor end to end. The macro generates a typed,
+//! read-through accessor over a real `AppEnvHost`, submits its registration to
+//! the inventory, and the boot validator walks that inventory -- the config
+//! twin of the `#[beam_module]` / `#[import]` proof.
+
+use std::collections::HashMap;
+
+use dreamvm_nif::__private::Term;
+use dreamvm_nif::app_env::{
+    AppEnvError, AppEnvHost, AppEnvKeyStatus, registered_app_env, validate_registered_app_env,
+};
+use dreamvm_nif::{Encode, TermBuilder};
+
+// The author-facing surface: an application's config, one typed accessor per
+// key. `#[env]` uses the function name as the key; `#[env("db_url")]` overrides.
+#[dreamvm_nif::app_env("skutter")]
+mod config {
+    #[env]
+    fn pool_size() -> u32;
+
+    #[env("db_url")]
+    fn database() -> String;
+}
+
+// A test host standing in for the application controller: a static config map,
+// read-through on every `get_env`.
+struct MapHost(HashMap<(String, String), Term>);
+
+impl AppEnvHost for MapHost {
+    fn get_env(&self, app: &str, key: &str) -> Option<Term> {
+        self.0.get(&(app.to_owned(), key.to_owned())).cloned()
+    }
+}
+
+fn enc(v: &impl Encode) -> Term {
+    let mut b = TermBuilder::new();
+    v.encode(&mut b);
+    b.finish()
+}
+
+fn host(pairs: Vec<((&str, &str), Term)>) -> MapHost {
+    MapHost(
+        pairs
+            .into_iter()
+            .map(|((a, k), v)| ((a.to_owned(), k.to_owned()), v))
+            .collect(),
+    )
+}
+
+#[test]
+fn accessor_reads_through_and_decodes_typed() {
+    let h = host(vec![
+        (("skutter", "pool_size"), enc(&16u32)),
+        (("skutter", "db_url"), enc(&"postgres://db".to_owned())),
+    ]);
+    assert_eq!(config::pool_size(&h).unwrap(), 16u32);
+    assert_eq!(config::database(&h).unwrap(), "postgres://db");
+}
+
+#[test]
+fn an_unset_key_is_undefined_not_a_crash() {
+    let h = host(vec![]);
+    assert!(
+        matches!(
+            config::pool_size(&h),
+            Err(AppEnvError::Undefined { app, key }) if app == "skutter" && key == "pool_size"
+        ),
+        "an unset key reads as Undefined, naming the app + key"
+    );
+}
+
+#[test]
+fn a_wrong_typed_value_is_a_decode_error() {
+    // `pool_size` is declared `u32` but the stored value is a string.
+    let h = host(vec![(("skutter", "pool_size"), enc(&"sixteen".to_owned()))]);
+    assert!(matches!(config::pool_size(&h), Err(AppEnvError::Decode(_))));
+}
+
+#[test]
+fn the_macro_submits_registrations_to_the_inventory() {
+    let regs: Vec<_> = registered_app_env()
+        .filter(|r| r.app == "skutter")
+        .collect();
+    // Both accessors registered; the `#[env]` default keys off the function
+    // name, the explicit `#[env("db_url")]` overrides it.
+    assert!(
+        regs.iter()
+            .any(|r| r.key == "pool_size" && r.type_name == "u32"),
+        "the `#[env]` accessor registers under its function name"
+    );
+    assert!(
+        regs.iter()
+            .any(|r| r.key == "db_url" && r.type_name == "String"),
+        "the explicit `#[env(\"db_url\")]` key is registered"
+    );
+    assert!(
+        !regs.iter().any(|r| r.key == "database"),
+        "the explicit key REPLACES the function name -- `database` is not a key"
+    );
+}
+
+#[test]
+fn boot_validation_walks_the_real_inventory() {
+    // The oracle knows only `pool_size` is set; `db_url` is unset.
+    let report = validate_registered_app_env(|app, key| match (app, key) {
+        ("skutter", "pool_size") => AppEnvKeyStatus::Set,
+        ("skutter", _) => AppEnvKeyStatus::Unset,
+        // No other app's accessors exist in this test binary's inventory.
+        _ => AppEnvKeyStatus::Set,
+    });
+    // An unset key WARNS (is reported), it does not fail boot: there is no
+    // `should_fail_boot` on the app-env report, because `undefined` is legal.
+    assert!(
+        report.unset.iter().any(|r| r.key == "db_url"),
+        "the unset `db_url` is reported"
+    );
+    assert!(
+        !report.unset.iter().any(|r| r.key == "pool_size"),
+        "the set `pool_size` is not reported"
+    );
+}

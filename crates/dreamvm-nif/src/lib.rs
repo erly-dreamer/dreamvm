@@ -102,6 +102,16 @@ pub use imports::{ImportError, ImportInfraError, NoError};
 #[cfg(feature = "derive")]
 pub use dreamvm_nif_derive::beam_module;
 
+// v0.8 C6: typed `application:get_env` accessors (reading BEAM config from
+// Rust). The `#[app_env]` / `#[env]` macros generate over this surface, the
+// config twin of `#[beam_module]` / `#[import]`.
+pub mod app_env;
+pub use app_env::{AppEnvError, AppEnvHost};
+// `#[app_env]` consumes its whole `mod` body, so the inner `#[env]` is an inert
+// helper it parses -- not a separate macro (mirrors `#[import]`).
+#[cfg(feature = "derive")]
+pub use dreamvm_nif_derive::app_env;
+
 /// Re-exported so `#[import]`-generated code needs only `dreamvm-nif` as a dep
 /// to submit its [`imports::BeamImportRegistration`] to the inventory set.
 #[doc(hidden)]
