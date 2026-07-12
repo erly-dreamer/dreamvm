@@ -134,6 +134,8 @@ dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 # exempt from check-layers per ADR 0001.
 dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-ir = { path = "../dreamvm-ir" }
+dreamvm-error = { path = "../dreamvm-error" }
+dreamvm-mailbox = { path = "../dreamvm-mailbox" }
 # The process-home typestate contract: home-specific builders must stay absent
 # from specs for other homes.
 trybuild = { workspace = true }
