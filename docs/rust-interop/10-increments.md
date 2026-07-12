@@ -545,7 +545,12 @@ no tier ships fire-and-forget spawn.
   frees the permit / spawn ok). RESIDUAL (P3, named): supervisor-tree
   integration of D-tier children (`Child::async_fn` in `SupervisorSpec`)
   is blocked on the `ChildFactory` signature not carrying the init-ack
-  receiver -- a signature change, not improvised here.
+  receiver -- a signature change, not improvised here. WATCH-POINT
+  (exit-sweep find): `Node`'s only scheduler-mutating door is the
+  child-spawn seam (no host_op sender), so the init-timeout kill rides
+  a throwaway kill-factory; when the NEXT Node-driven lifecycle verb
+  lands (a public exit/2, demonitor, ...), decide host_op-door-on-Node
+  vs kill-factories deliberately instead of accreting.
 - **D3 Fiber tier (experimental).** corosensei-as-trap-future, the
   `&mut Fiber` handle, pinning + the non-stealable flag (R5), generous
   default stacks + per-spec `stack_size` + debug red-zone probe, the

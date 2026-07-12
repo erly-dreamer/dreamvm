@@ -37,7 +37,7 @@ increments, stated here so no tier ships fire-and-forget spawn.
 
 ```rust
 ProcessSpec::sync("signer", |fib| -> Result<(), ExitReason> {
-    let hsm = Hsm::connect().map_err(|_| ExitReason::shutdown("hsm_unavailable"))?;
+    let hsm = Hsm::connect().map_err(|_| ExitReason::shutdown("hsm_unavailable".to_owned()))?;
     ..
     Ok(())        // exit reason: normal
 })
