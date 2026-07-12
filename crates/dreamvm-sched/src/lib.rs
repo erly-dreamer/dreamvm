@@ -1883,7 +1883,31 @@ impl Scheduler {
     /// `SupervisedFileHost`, `spawn_rust_process` it, register the name, start
     /// the drive task, then `install_rust_host`) lives in `dreamvm-host-runtime`
     /// (layer 8), which knows both the host adapter and the `Scheduler`.
-    pub fn install_rust_host(&mut self, host: Box<dyn dreamvm_rust_process::DriveRustProcess>) {
+    ///
+    /// `native_type` is the E3 native-tier kind atom -- `"gen_server"`,
+    /// `"supervisor"`, `"async"`, `"thread"`, `"fiber"`, or a specific
+    /// system-host name. Installation is the moment a native host becomes a
+    /// scheduler-driven process, so it is where the native identity is stamped:
+    /// `process_info(Pid, initial_call)` then answers
+    /// `{dreamvm_native, TypeName, 0}` (`docs/rust-interop/08-observability.md`)
+    /// through the ordinary layer-6 `initial_call` arm, with no upward
+    /// dependency on the scheduler. A native process carries no BEAM spawn MFA,
+    /// so `initial_call` is `None` until this stamp; overwriting is
+    /// deliberately guarded to that case.
+    pub fn install_rust_host(
+        &mut self,
+        host: Box<dyn dreamvm_rust_process::DriveRustProcess>,
+        native_type: &'static str,
+    ) {
+        if let Some(proc) = self.table.get_mut(host.pid())
+            && proc.initial_call.is_none()
+        {
+            proc.initial_call = Some((
+                AtomIndex::pack(erly_symbols::Atom::known("dreamvm_native"), 0, 0),
+                AtomIndex::pack(erly_symbols::Atom::known(native_type), 0, 0),
+                0,
+            ));
+        }
         self.io.rust_hosts.push(host);
     }
 
@@ -6394,7 +6418,7 @@ mod tests {
             SpawnOpts::default(),
             sched.process_table_mut(),
         );
-        sched.install_rust_host(Box::new(host));
+        sched.install_rust_host(Box::new(host), "test");
 
         // Enqueue two messages into the host's mailbox (what a caller's send
         // does after resolving the host's registered name).
@@ -6442,7 +6466,7 @@ mod tests {
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
         let (host_pid, host) =
             spawn_rust_process(Sink, SpawnOpts::default(), sched.process_table_mut());
-        sched.install_rust_host(Box::new(host));
+        sched.install_rust_host(Box::new(host), "test");
 
         for n in 0..3 {
             assert!(
@@ -6507,8 +6531,8 @@ mod tests {
             spawn_rust_process(Alpha, SpawnOpts::default(), sched.process_table_mut());
         let (beta_pid, beta) =
             spawn_rust_process(Beta, SpawnOpts::default(), sched.process_table_mut());
-        sched.install_rust_host(Box::new(alpha));
-        sched.install_rust_host(Box::new(beta));
+        sched.install_rust_host(Box::new(alpha), "test");
+        sched.install_rust_host(Box::new(beta), "test");
 
         // Alpha gets one message, Beta gets two.
         assert!(

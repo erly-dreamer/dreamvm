@@ -86,7 +86,7 @@ impl LiveVm {
         let _ = scheduler
             .process_table_mut()
             .register_name(AtomIndex::pack(sink_name.clone(), 0, 0), sink_pid.clone());
-        scheduler.install_rust_host(Box::new(host));
+        scheduler.install_rust_host(Box::new(host), "test");
 
         // The kill path reaches the live scheduler off-thread through its
         // first-party HostOp lane.

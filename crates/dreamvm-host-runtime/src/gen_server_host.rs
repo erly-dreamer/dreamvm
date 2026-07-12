@@ -219,7 +219,7 @@ pub fn spawn_gen_server<G: GenServer>(
     // drive task. The inbound channel buffers, so ordering between the two is
     // immaterial: a call forwarded before the task is polling waits in the
     // channel.
-    sched.install_rust_host(Box::new(host));
+    sched.install_rust_host(Box::new(host), "gen_server");
 
     let wiring = SubstrateWiring {
         host_op_tx: sched.host_op_sender(),

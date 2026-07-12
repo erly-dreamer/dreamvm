@@ -183,7 +183,7 @@ pub fn spawn_supervisor(
         }
     }
 
-    sched.install_rust_host(Box::new(host));
+    sched.install_rust_host(Box::new(host), "supervisor");
 
     let host_op_tx = sched.host_op_sender();
     let spawn_child_tx = sched.spawn_child_sender();

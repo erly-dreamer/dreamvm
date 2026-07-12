@@ -368,10 +368,10 @@ pub fn install_file_server_2(
         runtime,
     );
 
-    sched.install_rust_host(Box::new(host));
+    sched.install_rust_host(Box::new(host), "file_server");
     // The device driver runs each slot alongside the supervisor: it owns the
     // device-pid mailbox creation + io_request routing the streaming path needs.
-    sched.install_rust_host(Box::new(device_driver));
+    sched.install_rust_host(Box::new(device_driver), "device_driver");
     supervisor_pid
 }
 

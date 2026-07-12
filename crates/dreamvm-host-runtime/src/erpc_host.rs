@@ -292,7 +292,7 @@ pub fn install_erpc_host(sched: &mut Scheduler, runtime: &Handle) -> (ErlPid, Er
         runtime,
     );
 
-    sched.install_rust_host(Box::new(host));
+    sched.install_rust_host(Box::new(host), "erpc");
     (supervisor_pid, handle)
 }
 

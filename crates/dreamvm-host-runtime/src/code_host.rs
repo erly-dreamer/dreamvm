@@ -325,7 +325,7 @@ pub fn install_code_host(sched: &mut Scheduler, runtime: &Handle) -> ErlPid {
         runtime,
     );
 
-    sched.install_rust_host(Box::new(host));
+    sched.install_rust_host(Box::new(host), "code_server");
     supervisor_pid
 }
 

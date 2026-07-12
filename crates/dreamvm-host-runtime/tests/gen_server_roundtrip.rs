@@ -510,6 +510,44 @@ fn init_timeout_fires_without_any_message() {
     drop(rt);
 }
 
+/// E3 native `process_info` contract: a real supervised gen_server home carries
+/// the native identity `initial_call = {dreamvm_native, gen_server, 0}`, stamped
+/// at `install_rust_host`. This is what makes `process_info(Pid, initial_call)`
+/// answer the native identity through the ordinary layer-6 arm (which reads
+/// `Process::initial_call`) instead of the `undefined` a native pid returned
+/// before -- so recon / observer_cli see the type identity, not a blank.
+#[test]
+fn a_gen_server_home_carries_the_native_initial_call() {
+    let rt = runtime();
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+
+    let pid = spawn_gen_server::<Counter>(&mut sched, atom("ident"), EtfTerm::Nil, rt.handle())
+        .expect("spawn counter");
+
+    let initial = sched
+        .process_table()
+        .get(&pid)
+        .expect("the spawned gen_server is in the table")
+        .initial_call
+        .clone()
+        .expect("a native gen_server home has a stamped initial_call, not None");
+
+    let (m, f, a) = initial;
+    assert_eq!(
+        m.atom().as_str(),
+        "dreamvm_native",
+        "the native identity module is the reserved dreamvm_native atom"
+    );
+    assert_eq!(
+        f.atom().as_str(),
+        "gen_server",
+        "the type name identifies the native home kind"
+    );
+    assert_eq!(a, 0, "the native identity MFA is arity 0 (a valid arity())");
+
+    drop(rt);
+}
+
 #[test]
 fn a_name_collision_fails_the_start_with_already_started() {
     let rt = runtime();

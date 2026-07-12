@@ -577,6 +577,7 @@ fn install_tier_bridge(
     name: &Atom,
     link_to_parent: &Option<ErlPid>,
     trap_exit: bool,
+    native_type: &'static str,
 ) -> Result<(ErlPid, StdSender<HostOp>), ChildSpawnError> {
     let (pid, host) = spawn_rust_process(bridge, SpawnOpts::default(), sched.process_table_mut());
     let name_idx = dreamvm_term::AtomIndex::pack(name.clone(), 0, 0);
@@ -600,7 +601,7 @@ fn install_tier_bridge(
     if let Some(parent) = link_to_parent {
         sched.process_table_mut().link(&pid, parent);
     }
-    sched.install_rust_host(Box::new(host));
+    sched.install_rust_host(Box::new(host), native_type);
     let host_op_tx = sched.host_op_sender();
     Ok((pid, host_op_tx))
 }
@@ -626,6 +627,7 @@ pub(crate) fn async_spawn_factory(
                 &name,
                 &link_to_parent,
                 trap_exit,
+                "async",
             )?;
             let ctx = AsyncCtx {
                 pid: pid.clone(),
@@ -705,6 +707,7 @@ pub(crate) fn thread_spawn_factory(
                 &name,
                 &link_to_parent,
                 trap_exit,
+                "thread",
             )?;
             let ctx = ThreadCtx {
                 pid: pid.clone(),

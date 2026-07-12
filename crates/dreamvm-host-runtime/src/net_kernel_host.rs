@@ -288,7 +288,7 @@ pub fn install_net_kernel_host(
         runtime,
     );
 
-    sched.install_rust_host(Box::new(host));
+    sched.install_rust_host(Box::new(host), "net_kernel");
     supervisor_pid
 }
 

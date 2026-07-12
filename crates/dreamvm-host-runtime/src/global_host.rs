@@ -237,7 +237,7 @@ pub fn install_global_host(sched: &mut Scheduler, runtime: &Handle) -> ErlPid {
         runtime,
     );
 
-    sched.install_rust_host(Box::new(host));
+    sched.install_rust_host(Box::new(host), "global");
     supervisor_pid
 }
 

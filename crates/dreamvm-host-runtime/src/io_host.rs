@@ -316,7 +316,7 @@ pub fn install_io_host(sched: &mut Scheduler, runtime: &Handle) -> ErlPid {
         runtime,
     );
 
-    sched.install_rust_host(Box::new(host));
+    sched.install_rust_host(Box::new(host), "io_server");
     supervisor_pid
 }
 
