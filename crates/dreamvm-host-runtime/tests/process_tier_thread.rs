@@ -104,11 +104,15 @@ fn thread_pool_saturates_at_the_ceiling_then_frees_on_exit() {
     let vm = vm_with_ceiling(1);
     let node = vm.node().clone();
 
-    // A hog: acks init immediately (so spawn returns), then holds its permit by
-    // sleeping ~250ms before exiting.
-    let hog = ProcessSpec::thread(atom("hog"), |mut ctx| {
+    // A hog: acks init immediately (so spawn returns), then holds its permit
+    // until the test explicitly releases it. An explicit gate (vs a fixed
+    // ~250ms sleep) means the saturation assertion below cannot race the hog's
+    // hold window under heavy oversubscription -- the permit is provably still
+    // held when `overflow` is spawned.
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let hog = ProcessSpec::thread(atom("hog"), move |mut ctx| {
         ctx.ready();
-        std::thread::sleep(Duration::from_millis(250));
+        let _ = release_rx.recv();
         Ok(())
     });
     node.spawn_thread(hog).expect("spawn the hog");
@@ -127,7 +131,8 @@ fn thread_pool_saturates_at_the_ceiling_then_frees_on_exit() {
         "spawning past the ceiling must be PoolSaturated"
     );
 
-    // After the hog exits its permit frees; a later spawn succeeds.
+    // Release the hog; its permit frees and a later spawn succeeds.
+    release_tx.send(()).expect("release the hog");
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut freed = false;
     while Instant::now() < deadline {
