@@ -176,16 +176,34 @@ import's own target; substring match on rendered reasons
 misclassified {badmatch, undefined}-style crashes) + the eval-apply
 trampoline now mints the OTP undef shape via build_undef_reason.
 protocol_consolidation joined the subprocess-differential cap class
-(4th member, scoped nextest override). IN FLIGHT: **lane-c7**
-(kernel events, slot-1): keystone LANDED on its branch
-(Delivery::{Signal,NodeUp,NodeDown,PgJoin,PgLeave} + KernelMask +
-classify_with_kernel, 28/28); effect-path fork ADJUDICATED
-(per-source ProcessBifCtx slots over a bundled kernel-context;
-scheduler-side lazy signal arming; pg leg stays on the lane --
-pg_monitor's install IS pg's production path, ZERO install sites
-existed). NEXT: C6 dist-wraps lane (held until c7 lands -- shares
-the nodes/pg seams); D1/D2 lanes (D1 recon running); D3 fiber core =
-fable-in-loop; then E-phase; E5 = fable orchestrates.
+(4th member, scoped nextest override). **PHASE C CLOSED + D1/D2
+LANDED (main 0d13a1b4, sweep 9937/9937, pushed).** C7: kernel events
+as Delivery -- Delivery::{Signal,NodeUp,NodeDown,PgJoin,PgLeave} +
+KernelMask + classify_with_kernel (mask-gated, classify untouched);
+Env::monitor_nodes (typed NodeInfo, subscribe-then-snapshot) +
+Env::trap_signal (scheduler-armed watcher reusing the os:set_signal
+producer; erl_signal_server unchanged); Node::multi_call +
+_blocking (per-tier physics ADJUDICATED: async alias-form now, the
+fiber plain-Mref/A5 gather rides D3). The pg leg (verb + events
+drain + P6 mint-first/HostExitRoute + headless install) DEFERRED as
+ONE D3-tier unit -- two verified facts: daemon pg = bytecode pg.beam
+(ordinary protocol serves native subscribers), pg host has ZERO
+production installs (the A1 trigger never fired). D1/D2: ProcessSpec
+async_fn/thread, task-is-pid over the C1 bridge, caller-side
+AckLatch init handshake (factory never blocks the scheduler),
+ReplyTo::reply_via over the new ReplyHost inversion, bounded
+ThreadTierPool (default 128, loud PoolSaturated). Fable review fix
+on top: name collisions now FAIL LOUDLY with {already_started, Pid}
+at ALL THREE spawn homes (tier + spawn_gen_server + spawn_supervisor
+-- the C1 swallowed-register defect the tier had copied);
+spawn_supervisor signature became Result. NAMED RESIDUALS on the
+STATUS notes: supervisor-tree D-tier children (ChildFactory
+signature), dream.toml thread-ceiling key, Node lifecycle-door
+watch-point. NEXT: C6 remainder lane (Logger bridge, ETS facade,
+dist wraps + remote native spawn [fable review], seq_trace carry,
+#[app_env]); **D3 fiber core = FABLE-IN-LOOP** carrying its riders
+(the pg D3-unit, fiber multi_call gather, inline-import e2e proof);
+then E-phase; E5 = fable orchestrates.
 
 **Model routing (session orchestrator = fable).** Ceiling-or-horizon
 items stay in the orchestrator loop or go to fable subagents:
