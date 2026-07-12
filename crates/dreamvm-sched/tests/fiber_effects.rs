@@ -129,11 +129,11 @@ fn fiber_call_wires_out_gen_call_and_resumes_with_typed_reply() {
     // A plain process with a mailbox: the gen_call server, whose reply the test
     // drives (mirroring the C2 specialist proof's server side).
     let server = sched.process_table_mut().spawn(SpawnOpts::default());
-    let server_dream = DreamPid::new(server.clone());
 
     // The client fiber: `fib.call` the server, assert the typed reply.
+    let server_for_client = server.clone();
     let body = move |fib: &mut Fiber| -> FiberOutcome {
-        match fib.call(server_dream, Ping { seq: 7 }, Deadline::infinity()) {
+        match fib.call(server_for_client, Ping { seq: 7 }, Deadline::infinity()) {
             Ok(pong) => {
                 assert_eq!(pong, Pong { seq: 7 }, "the typed reply decodes to Pong");
                 Ok(normal_result_term())
@@ -204,13 +204,13 @@ fn fiber_send_and_self_pid_effect_verbs() {
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
 
     let collector = sched.process_table_mut().spawn(SpawnOpts::default());
-    let collector_dream = DreamPid::new(collector.clone());
 
+    let collector_for_fiber = collector.clone();
     let body = move |fib: &mut Fiber| -> FiberOutcome {
         let p1 = fib.self_pid();
         let p2 = fib.self_pid(); // cached: must agree without a second resolve
         assert_eq!(p1, p2, "self_pid must be stable (cached after the first)");
-        fib.send(collector_dream, 42u32)
+        fib.send(collector_for_fiber, 42u32)
             .expect("send to a live pid routes");
         Ok(normal_result_term())
     };
@@ -265,7 +265,7 @@ fn fiber_multi_call_scatters_and_gathers_typed_replies() {
     // Two plain-process servers.
     let s1 = sched.process_table_mut().spawn(SpawnOpts::default());
     let s2 = sched.process_table_mut().spawn(SpawnOpts::default());
-    let servers = [DreamPid::new(s1.clone()), DreamPid::new(s2.clone())];
+    let servers = [s1.clone(), s2.clone()];
 
     let body = move |fib: &mut Fiber| -> FiberOutcome {
         let (replies, failed) = fib.multi_call(&servers, Ping { seq: 7 }, Deadline::infinity());
@@ -361,7 +361,7 @@ fn fiber_pg_monitor_subscribes_and_classifies_a_join_delta() {
             "the snapshot carries the one current member"
         );
         assert_eq!(
-            members[0].0, member_b,
+            members[0], member_b,
             "the member pid decodes from {{Ref,[Pids]}}"
         );
         // The next message is the join delta. It classifies as PgJoin ONLY
@@ -369,10 +369,7 @@ fn fiber_pg_monitor_subscribes_and_classifies_a_join_delta() {
         match fib.recv::<i64>() {
             Delivery::PgJoin { pids, .. } => {
                 assert_eq!(pids.len(), 1);
-                assert_eq!(
-                    pids[0].0, joiner_b,
-                    "the joiner pid classifies under PgJoin"
-                );
+                assert_eq!(pids[0], joiner_b, "the joiner pid classifies under PgJoin");
                 Ok(normal_result_term())
             }
             _ => panic!("the {{Ref, join, Group, Pids}} delta must classify as PgJoin"),

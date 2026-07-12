@@ -94,6 +94,29 @@ fn atom_round_trips_by_content() {
 }
 
 #[test]
+fn canonical_process_identities_round_trip() {
+    let node = erly_symbols::Atom::known("codec@host");
+    let pid = erly_symbols::Pid::new(node.clone(), 7, 3, 1);
+    let reference = erly_symbols::Ref::new(node.clone(), 1, &[11, 12, 13]).unwrap();
+    let port = erly_symbols::Port::new(node, 42, 1);
+
+    let pid_term = pid.to_term();
+    assert_eq!(erly_symbols::Pid::decode(TermRef::new(&pid_term)), Ok(pid));
+
+    let ref_term = reference.to_term();
+    assert_eq!(
+        erly_symbols::Ref::decode(TermRef::new(&ref_term)),
+        Ok(reference)
+    );
+
+    let port_term = port.to_term();
+    assert_eq!(
+        erly_symbols::Port::decode(TermRef::new(&port_term)),
+        Ok(port)
+    );
+}
+
+#[test]
 fn borrowing_set_round_trips() {
     let bin = Bytes(b"hello".to_vec()).to_term();
     assert_eq!(

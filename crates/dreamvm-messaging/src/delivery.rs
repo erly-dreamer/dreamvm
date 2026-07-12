@@ -2,8 +2,8 @@
 
 use dreamvm_bif_traits::{KernelMask, Sig};
 use dreamvm_nif::{Decode, TermRef};
-use dreamvm_term::{OffHeapTerm, Pid, Ref, ReprView, Term};
-use erly_symbols::Atom;
+use dreamvm_term::{OffHeapTerm, ReprView, Term};
+use erly_symbols::{Atom, Pid, Ref};
 
 use crate::kernel::NodeInfo;
 use crate::reply::ReplyTo;
@@ -248,7 +248,7 @@ fn decode_pid_list(list: &Term) -> Option<Vec<Pid>> {
         match cur.view() {
             ReprView::Nil => return Some(out),
             ReprView::Cons(head, tail) => {
-                out.push(head.as_pid()?.clone());
+                out.push(head.as_pid()?.inner().clone());
                 cur = tail;
             }
             _ => return None,
@@ -301,8 +301,8 @@ fn decide<T: Decode>(term: &Term) -> Decision<T> {
         (5, Some("DOWN")) if tag_name(&elems[2]) == Some("process") => {
             match (elems[1].as_reference(), elems[3].as_pid()) {
                 (Some(mref), Some(pid)) => Decision::Down {
-                    mref: mref.clone(),
-                    pid: pid.clone(),
+                    mref: mref.inner().clone(),
+                    pid: pid.inner().clone(),
                     reason: OffHeapTerm::detach(&elems[4]),
                 },
                 _ => info_or_foreign::<T>(term),
@@ -311,7 +311,7 @@ fn decide<T: Decode>(term: &Term) -> Decision<T> {
         // {'EXIT', Pid, Reason}: a trap_exit link exit.
         (3, Some("EXIT")) => match elems[1].as_pid() {
             Some(pid) => Decision::Exit {
-                pid: pid.clone(),
+                pid: pid.inner().clone(),
                 reason: OffHeapTerm::detach(&elems[2]),
             },
             None => info_or_foreign::<T>(term),

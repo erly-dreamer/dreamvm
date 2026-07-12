@@ -45,7 +45,8 @@ use corosensei::Yielder;
 use dreamvm_error::Exception;
 use dreamvm_messaging::{Delivery, Dest, IntoDest, KernelMask, Request, classify_with_kernel};
 use dreamvm_nif::{Decode, Encode, TermRef, encode_owned_to_term};
-use dreamvm_term::{OffHeapTerm, Pid, Ref, ReprView, Term};
+use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
+use erly_symbols::{Pid, Ref};
 
 use crate::channel::{self, Desire, Resume};
 use crate::future::FiberOutcome;
@@ -84,20 +85,20 @@ impl Deadline {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecvTimeout;
 
-/// A [`Fiber`] destination could not be routed by the effect surface's C2 cut.
+/// A [`Fiber`] destination could not be routed by its scheduler-side effect
+/// surface.
 ///
 /// [`Fiber::send`] and [`Fiber::call`] resolve a directly-addressable
-/// destination (a pid or a locally-registered name) scheduler-side; the
-/// resolver-backed grammar (`{name, node}` / `{global, _}` / `{via, _, _}`)
-/// needs the `global:`/`M:whereis_name/1` route that lands with the off-VM
-/// resolver, so it is a loud error here rather than a silent drop.
+/// destination (a local pid or locally registered name). Remote pids and the
+/// resolver-backed grammar (`{name, node}`, `{global, _}`, and `{via, _, _}`)
+/// return this error until the fiber effect surface supports distribution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnroutableDest;
 
 /// Why a [`Fiber::call`] did not return a reply.
 #[derive(Debug)]
 pub enum CallError {
-    /// The destination is not a pid or a locally-registered name
+    /// The destination is not a local pid or locally registered name
     /// ([`UnroutableDest`]).
     Unroutable,
     /// The server was not a monitorable local process (`noproc`), or it exited
@@ -237,7 +238,7 @@ impl<'y> Fiber<'y> {
     ) -> Result<Delivery<T>, RecvTimeout> {
         self.ack_init();
         channel::record_desire(Desire::MailboxRefs {
-            refs: refs.to_vec(),
+            refs: refs.iter().cloned().map(DreamRef::new).collect(),
             deadline_ms: deadline.as_relative_ms(),
         });
         self.yielder.suspend(());
@@ -277,6 +278,7 @@ impl<'y> Fiber<'y> {
         self.yielder.suspend(());
         match channel::take_resume() {
             Resume::SelfPid(pid) => {
+                let pid = pid.inner().clone();
                 self.self_pid_cache = Some(pid.clone());
                 pid
             }
@@ -291,10 +293,10 @@ impl<'y> Fiber<'y> {
     /// `&mut Scheduler`; the fiber parks one slot while it happens (the honest
     /// first-cut latency of the ambient-channel effect route -- a captured
     /// ingress sender would make `send` zero-yield, a named follow-up). Errors
-    /// only on a destination the C2 cut cannot route ([`UnroutableDest`]:
-    /// `{name, node}` / `{global, _}` / `{via, _, _}`).
+    /// only on a destination this surface cannot route ([`UnroutableDest`]:
+    /// a remote pid, `{name, node}`, `{global, _}`, or `{via, _, _}`).
     pub fn send(&mut self, dest: impl IntoDest, msg: impl Encode) -> Result<(), UnroutableDest> {
-        let dest = dest_to_term(dest.into_dest())?;
+        let dest = self.local_dest_to_term(dest.into_dest())?;
         let msg = encode_owned_to_term(msg);
         channel::record_desire(Desire::Send { dest, msg });
         self.yielder.suspend(());
@@ -320,8 +322,9 @@ impl<'y> Fiber<'y> {
         req: R,
         deadline: Deadline,
     ) -> Result<R::Reply, CallError> {
-        let server =
-            dest_to_term(dest.into_dest()).map_err(|UnroutableDest| CallError::Unroutable)?;
+        let server = self
+            .local_dest_to_term(dest.into_dest())
+            .map_err(|UnroutableDest| CallError::Unroutable)?;
         let req = encode_owned_to_term(req);
         let reply = self.gen_call_raw(server, req, deadline)?;
         TermRef::new(&reply)
@@ -365,15 +368,28 @@ impl<'y> Fiber<'y> {
     /// Returns `(replies, failed)`: `replies` pairs each answering server with
     /// its decoded `R::Reply` (arrival order); `failed` lists the servers that
     /// were unmonitorable (dead), died mid-call (a `DOWN`), missed the deadline,
-    /// or answered a shape that did not decode. `servers` are addressed by pid
-    /// (the plain-Mref scatter); the name/resolver grammar is a follow-up.
+    /// or answered a shape that did not decode. `servers` are addressed by
+    /// local pid (the plain-Mref scatter); remote pids are returned in
+    /// `failed` until the fiber effect surface supports distribution.
     pub fn multi_call<R: Request>(
         &mut self,
         servers: &[Pid],
         req: R,
         deadline: Deadline,
     ) -> (Vec<(Pid, R::Reply)>, Vec<Pid>) {
-        let servers = servers.iter().cloned().map(Term::pid).collect();
+        let local_node = self.self_pid().node().clone();
+        let mut failed_remote = Vec::new();
+        let servers = servers
+            .iter()
+            .filter_map(|pid| {
+                if pid.node() == &local_node {
+                    Some(Term::pid(DreamPid::new(pid.clone())))
+                } else {
+                    failed_remote.push(pid.clone());
+                    None
+                }
+            })
+            .collect();
         let req = encode_owned_to_term(req);
         channel::record_desire(Desire::MultiCall {
             servers,
@@ -384,15 +400,16 @@ impl<'y> Fiber<'y> {
         match channel::take_resume() {
             Resume::MultiCallDone { replies, failed } => {
                 let mut good = Vec::with_capacity(replies.len());
-                let mut bad = failed;
+                let mut bad: Vec<Pid> = failed.into_iter().map(|pid| pid.inner().clone()).collect();
+                bad.append(&mut failed_remote);
                 for (pid, reply) in replies {
                     // `reply` (an OffHeapTerm) owns its backing here on the stack,
                     // so the decode view is sound.
                     match TermRef::new(reply.as_term()).decode::<R::Reply>() {
-                        Ok(reply) => good.push((pid, reply)),
+                        Ok(reply) => good.push((pid.inner().clone(), reply)),
                         // A reply that does not decode is a failed call (the
                         // server answered a shape the caller does not expect).
-                        Err(_) => bad.push(pid),
+                        Err(_) => bad.push(pid.inner().clone()),
                     }
                 }
                 (good, bad)
@@ -449,6 +466,20 @@ impl<'y> Fiber<'y> {
             other => unreachable!("arm_pg_mask resumed with {other:?}, expected EffectDone"),
         }
     }
+
+    /// Lower a destination the fiber scheduler can route today. Fetching the
+    /// fiber's own pid on the first direct-pid use supplies the local node name
+    /// and is then cached.
+    fn local_dest_to_term(&mut self, dest: Dest) -> Result<Term, UnroutableDest> {
+        match dest {
+            Dest::Pid(pid) if pid.node() == self.self_pid().node() => {
+                Ok(Term::pid(DreamPid::new(pid)))
+            }
+            Dest::Pid(_) => Err(UnroutableDest),
+            Dest::Name(name) => Ok(Term::atom(name)),
+            Dest::NameOnNode(..) | Dest::Global(_) | Dest::Via(..) => Err(UnroutableDest),
+        }
+    }
 }
 
 /// Extract pg's `{Ref, [Pids]}` subscribe snapshot into the subscription ref +
@@ -479,18 +510,10 @@ fn pg_snapshot(reply: &Term) -> Option<(Ref, Vec<Pid>)> {
             _ => return None,
         }
     }
-    Some((sub.clone(), members))
-}
-
-/// Lower a [`Dest`] to the destination term the poller resolves: a pid term or a
-/// registered-name atom term. The resolver-backed grammar
-/// (`{name, node}`/`{global, _}`/`{via, _, _}`) is the C3 route and errors here.
-fn dest_to_term(dest: Dest) -> Result<Term, UnroutableDest> {
-    match dest {
-        Dest::Pid(pid) => Ok(Term::pid(pid)),
-        Dest::Name(name) => Ok(Term::atom(name)),
-        Dest::NameOnNode(..) | Dest::Global(_) | Dest::Via(..) => Err(UnroutableDest),
-    }
+    Some((
+        sub.inner().clone(),
+        members.into_iter().map(|pid| pid.inner().clone()).collect(),
+    ))
 }
 
 /// The normal-exit result term a `sync` body's `Ok(())` maps to. A fiber's exit
@@ -677,10 +700,8 @@ mod tests {
 
     #[test]
     fn recv_refs_records_the_watched_set_and_delivers_the_bare_match() {
-        let watched = Ref::new(
-            erly_symbols::Ref::new(erly_symbols::Atom::known("nonode@nohost"), 0, &[7])
-                .expect("valid ref"),
-        );
+        let watched = erly_symbols::Ref::new(erly_symbols::Atom::known("nonode@nohost"), 0, &[7])
+            .expect("valid ref");
         let for_body = watched.clone();
         let mut fut =
             FiberFuture::from_body(build("recv_refs", None), move |fib| -> FiberOutcome {
@@ -696,13 +717,35 @@ mod tests {
             Some(Desire::MailboxRefs {
                 refs,
                 deadline_ms: Some(500),
-            }) => assert_eq!(refs, vec![watched]),
+            }) => assert_eq!(refs, vec![DreamRef::new(watched)]),
             other => panic!("expected a MailboxRefs desire, got {other:?}"),
         }
         // The scheduler delivers the BARE reply (the {ok, _} A5 wrap already
         // stripped): here a plain `42`.
         let (p2, _) = poll_once(&mut fut, Resume::Message(Term::int(42)));
         assert!(matches!(p2, Poll::Ready(Ok(_))));
+    }
+
+    #[test]
+    fn remote_pid_is_rejected_before_a_send_desire_is_recorded() {
+        let local_pid = erly_symbols::Pid::new(erly_symbols::Atom::known("local@host"), 1, 0, 1);
+        let remote_pid = erly_symbols::Pid::new(erly_symbols::Atom::known("remote@host"), 2, 0, 1);
+        let mut fut = FiberFuture::from_body(build("remote_send", None), move |fib| {
+            assert_eq!(fib.send(remote_pid, 42_u64), Err(UnroutableDest));
+            Ok(normal_result_term())
+        })
+        .expect("stack alloc");
+
+        let (p1, d1) = poll_once(&mut fut, Resume::Start);
+        assert!(matches!(p1, Poll::Pending));
+        assert!(matches!(d1, Some(Desire::SelfPid)));
+
+        let (p2, d2) = poll_once(&mut fut, Resume::SelfPid(DreamPid::new(local_pid)));
+        assert!(matches!(p2, Poll::Ready(Ok(_))));
+        assert!(
+            d2.is_none(),
+            "a rejected remote pid must not reach the poller"
+        );
     }
 
     #[test]

@@ -24,7 +24,6 @@ use dreamvm_host_runtime::{ExitReason, ExitReasonExt, HeadlessVm, ProcessSpec, S
 use dreamvm_messaging::{Delivery, Request};
 use dreamvm_nif::{Decode, Encode};
 use dreamvm_sched::Scheduler;
-use dreamvm_term::Pid as DreamPid;
 use erly_symbols::Atom;
 
 const NODE: &str = "dream@127.0.0.1";
@@ -71,13 +70,13 @@ fn sync_tier_serves_a_call_via_reply_via() {
     let pid = node.spawn_sync(spec).expect("spawn fib_adder");
 
     let reply: i64 = node
-        .call_blocking(DreamPid::new(pid.clone()), AddReq { a: 20, b: 22 })
+        .call_blocking(pid.clone(), AddReq { a: 20, b: 22 })
         .expect("call fib_adder");
     assert_eq!(reply, 42);
 
     // A second call on the same live fiber (fresh alias each time).
     let again: i64 = node
-        .call_blocking(DreamPid::new(pid), AddReq { a: 1, b: 2 })
+        .call_blocking(pid, AddReq { a: 1, b: 2 })
         .expect("call fib_adder again");
     assert_eq!(again, 3);
 

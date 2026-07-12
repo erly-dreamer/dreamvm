@@ -410,7 +410,8 @@ impl Node {
         to: impl IntoDest,
         req: R,
     ) -> Result<R::Reply, CallError> {
-        let dest = dest_to_send_dest(to.into_dest()).map_err(CallError::UnresolvedDest)?;
+        let dest = dest_to_send_dest(to.into_dest(), self.eval.node())
+            .map_err(CallError::UnresolvedDest)?;
         let alias = self.eval.mint_alias();
         let envelope = build_gen_call_envelope(self.eval.caller(), &alias, req);
         let (tx, rx) = tokio::sync::oneshot::channel::<Term>();
@@ -493,7 +494,8 @@ impl Node {
         // paired with its reply receiver.
         let mut pending: Vec<(Dest, tokio::sync::oneshot::Receiver<Term>)> = Vec::new();
         for dest in dests {
-            let Ok(send_dest) = dest_to_send_dest(dest.clone().into_dest()) else {
+            let Ok(send_dest) = dest_to_send_dest(dest.clone().into_dest(), self.eval.node())
+            else {
                 failed.push(dest); // {global,_}/{via,_,_}: no blocking resolver
                 continue;
             };
@@ -568,16 +570,15 @@ impl Node {
     /// non-pid (`undefined`) is a resolution failure.
     async fn resolve_dest(&self, dest: Dest, timeout: Duration) -> Result<SendDest, String> {
         match dest {
-            Dest::Pid(pid) => Ok(SendDest::LocalPid(pid.inner().clone())),
+            Dest::Pid(pid) => Ok(pid_to_send_dest(pid, self.eval.node())),
             Dest::Name(name) => Ok(SendDest::LocalName(name)),
-            Dest::NameOnNode(name, node) => Ok(SendDest::RemoteName { node, name }),
+            Dest::NameOnNode(name, node) => Ok(name_to_send_dest(name, node, self.eval.node())),
             Dest::Global(name) => self.resolve_whereis("global", &name, timeout).await,
             Dest::Via(module, name) => self.resolve_whereis(module.as_str(), &name, timeout).await,
         }
     }
 
-    /// Eval `module:whereis_name(Name)` and map its pid result to a
-    /// `SendDest::LocalPid`.
+    /// Eval `module:whereis_name(Name)` and map its pid result by locality.
     async fn resolve_whereis(
         &self,
         module: &str,
@@ -594,7 +595,7 @@ impl Node {
             .await
             .map_err(|e| format!("{module}:whereis_name resolution failed: {e}"))?;
         match outcome.view() {
-            ReprView::Pid(pid) => Ok(SendDest::LocalPid(pid.inner().clone())),
+            ReprView::Pid(pid) => Ok(pid_to_send_dest(pid.inner().clone(), self.eval.node())),
             other => Err(format!("{module}:whereis_name returned no pid ({other:?})")),
         }
     }
@@ -861,12 +862,7 @@ impl ReplyHost for Node {
 /// [`SendDest`], keyed on locality exactly as `reply_gen_call` is.
 fn reply_target_to_send_dest(target: &Term, local_node: &Atom) -> Result<SendDest, SendError> {
     if let Some(pid) = target.as_pid() {
-        let p = pid.inner();
-        return Ok(if p.node() == local_node {
-            SendDest::LocalPid(p.clone())
-        } else {
-            SendDest::RemotePid(p.clone())
-        });
+        return Ok(pid_to_send_dest(pid.inner().clone(), local_node));
     }
     if let Some(r) = target.as_reference() {
         let alias = r.inner().clone();
@@ -1006,16 +1002,32 @@ impl std::fmt::Display for SendError {
 
 impl std::error::Error for SendError {}
 
-/// Map a resolved [`Dest`] onto the substrate's [`SendDest`] WITHOUT resolving
-/// `{global,_}`/`{via,_,_}` (the sync `call_blocking` path -- it cannot await the
-/// `whereis_name` eval, so those dests are rejected). A remote pid routes local
-/// today (single-node headless scope; cross-node send is a distribution
-/// follow-on).
-fn dest_to_send_dest(dest: Dest) -> Result<SendDest, DestError> {
+/// Classify a pid for the local mailbox or distribution path.
+fn pid_to_send_dest(pid: Pid, local_node: &Atom) -> SendDest {
+    if pid.node() == local_node {
+        SendDest::LocalPid(pid)
+    } else {
+        SendDest::RemotePid(pid)
+    }
+}
+
+/// Classify a registered name for the local registry or distribution path.
+fn name_to_send_dest(name: Atom, node: Atom, local_node: &Atom) -> SendDest {
+    if &node == local_node {
+        SendDest::LocalName(name)
+    } else {
+        SendDest::RemoteName { node, name }
+    }
+}
+
+/// Map a directly addressable [`Dest`] onto the substrate's [`SendDest`].
+/// `{global,_}` and `{via,_,_}` require async resolver calls and are rejected by
+/// the blocking path.
+fn dest_to_send_dest(dest: Dest, local_node: &Atom) -> Result<SendDest, DestError> {
     match dest {
-        Dest::Pid(pid) => Ok(SendDest::LocalPid(pid.inner().clone())),
+        Dest::Pid(pid) => Ok(pid_to_send_dest(pid, local_node)),
         Dest::Name(name) => Ok(SendDest::LocalName(name)),
-        Dest::NameOnNode(name, node) => Ok(SendDest::RemoteName { node, name }),
+        Dest::NameOnNode(name, node) => Ok(name_to_send_dest(name, node, local_node)),
         Dest::Global(_) | Dest::Via(..) => Err(DestError::NeedsResolver),
     }
 }
@@ -1225,5 +1237,53 @@ fn exit_reason(outcome: &Term) -> Option<String> {
     match elems[0].view() {
         ReprView::Atom(a) if a.atom().as_str() == "EXIT" => Some(format!("{:?}", elems[1])),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod destination_tests {
+    use super::*;
+
+    fn atom(value: &str) -> Atom {
+        Atom::from_utf8(value.as_bytes()).expect("valid atom")
+    }
+
+    fn pid(node: &str, id: u32) -> Pid {
+        Pid::new(atom(node), id, 0, 1)
+    }
+
+    #[test]
+    fn pid_destination_uses_locality() {
+        let local_node = atom("dream@127.0.0.1");
+        let local = pid(local_node.as_str(), 1);
+        let remote = pid("peer@127.0.0.1", 2);
+
+        assert_eq!(
+            pid_to_send_dest(local.clone(), &local_node),
+            SendDest::LocalPid(local)
+        );
+        assert_eq!(
+            pid_to_send_dest(remote.clone(), &local_node),
+            SendDest::RemotePid(remote)
+        );
+    }
+
+    #[test]
+    fn named_destination_uses_locality() {
+        let local_node = atom("dream@127.0.0.1");
+        let service = atom("service");
+        let remote_node = atom("peer@127.0.0.1");
+
+        assert_eq!(
+            name_to_send_dest(service.clone(), local_node.clone(), &local_node),
+            SendDest::LocalName(service.clone())
+        );
+        assert_eq!(
+            name_to_send_dest(service.clone(), remote_node.clone(), &local_node),
+            SendDest::RemoteName {
+                node: remote_node,
+                name: service,
+            }
+        );
     }
 }

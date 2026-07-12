@@ -372,8 +372,8 @@ fn spawn_gen_server_through_the_node_then_call_it() {
 
     let reply: i64 = vm
         .node()
-        .call_blocking(atom("sum2"), SumReq { a: 30, b: 12 })
-        .expect("call the node-spawned server");
+        .call_blocking(pid, SumReq { a: 30, b: 12 })
+        .expect("call the node-spawned pid directly");
     assert_eq!(reply, 42);
 
     drop(vm);

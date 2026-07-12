@@ -343,6 +343,55 @@ impl From<ConvError> for dreamvm_error::Exception {
     }
 }
 
+// --- canonical BEAM identities --------------------------------------------
+
+impl Decode for erly_symbols::Pid {
+    fn decode(term: TermRef<'_>) -> Result<Self, ConvError> {
+        term.raw()
+            .as_pid()
+            .map(|pid| pid.inner().clone())
+            .ok_or(ConvError::WrongType { expected: "pid" })
+    }
+}
+
+impl Encode for erly_symbols::Pid {
+    fn encode(&self, builder: &mut TermBuilder) {
+        builder.produce(Term::pid(dreamvm_term::Pid::new(self.clone())));
+    }
+}
+
+impl Decode for erly_symbols::Ref {
+    fn decode(term: TermRef<'_>) -> Result<Self, ConvError> {
+        term.raw()
+            .as_reference()
+            .map(|reference| reference.inner().clone())
+            .ok_or(ConvError::WrongType {
+                expected: "reference",
+            })
+    }
+}
+
+impl Encode for erly_symbols::Ref {
+    fn encode(&self, builder: &mut TermBuilder) {
+        builder.produce(Term::reference(dreamvm_term::Ref::new(self.clone())));
+    }
+}
+
+impl Decode for erly_symbols::Port {
+    fn decode(term: TermRef<'_>) -> Result<Self, ConvError> {
+        term.raw()
+            .as_port()
+            .map(|port| port.inner().clone())
+            .ok_or(ConvError::WrongType { expected: "port" })
+    }
+}
+
+impl Encode for erly_symbols::Port {
+    fn encode(&self, builder: &mut TermBuilder) {
+        builder.produce(Term::port(dreamvm_term::Port::new(self.clone())));
+    }
+}
+
 // --- integer scalars -------------------------------------------------------
 //
 // Decode routes through both integer reprs: `as_int` covers the i61 smallint

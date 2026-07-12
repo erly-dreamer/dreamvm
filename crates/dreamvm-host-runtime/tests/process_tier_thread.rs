@@ -15,7 +15,6 @@ use dreamvm_host_runtime::{
 use dreamvm_messaging::{Delivery, Request};
 use dreamvm_nif::{Decode, Encode};
 use dreamvm_sched::Scheduler;
-use dreamvm_term::Pid as DreamPid;
 use erly_symbols::Atom;
 
 const NODE: &str = "dream@127.0.0.1";
@@ -58,7 +57,7 @@ fn thread_tier_serves_a_call_via_reply_via_with_blocking_recv() {
 
     let pid = node.spawn_thread(spec).expect("spawn multiplier");
     let reply: i64 = node
-        .call_blocking(DreamPid::new(pid), MulReq { a: 6, b: 7 })
+        .call_blocking(pid, MulReq { a: 6, b: 7 })
         .expect("call multiplier");
     assert_eq!(reply, 42);
 
@@ -91,7 +90,7 @@ fn thread_tier_recv_timeout_idiom_does_real_blocking_work() {
 
     let pid = node.spawn_thread(spec).expect("spawn ticker");
     let reply: i64 = node
-        .call_blocking(DreamPid::new(pid), MulReq { a: 7, b: 3 })
+        .call_blocking(pid, MulReq { a: 7, b: 3 })
         .expect("call ticker");
     assert_eq!(reply, 21);
 

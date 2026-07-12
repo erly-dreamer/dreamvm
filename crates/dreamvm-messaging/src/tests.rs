@@ -172,8 +172,8 @@ fn classify_down_carries_ref_pid_reason() {
     ]);
     match classify::<Ping>(detach(&term)) {
         Delivery::Down { mref, pid, reason } => {
-            assert_eq!(mref.inner(), &erl_ref(11));
-            assert_eq!(pid.inner(), &erl_pid(9));
+            assert_eq!(mref, erl_ref(11));
+            assert_eq!(pid, erl_pid(9));
             assert!(
                 matches!(reason.as_term().view(), ReprView::Atom(a) if a.atom().as_str() == "boom")
             );
@@ -188,7 +188,7 @@ fn classify_exit_carries_pid_reason() {
     let term = Term::tuple3(atom_term("EXIT"), pid_term(3), atom_term("shutdown"));
     match classify::<Ping>(detach(&term)) {
         Delivery::Exit { pid, reason } => {
-            assert_eq!(pid.inner(), &erl_pid(3));
+            assert_eq!(pid, erl_pid(3));
             assert!(
                 matches!(reason.as_term().view(), ReprView::Atom(a) if a.atom().as_str() == "shutdown")
             );
@@ -368,11 +368,8 @@ fn gen_call_send_reports_no_proc_when_the_server_cannot_be_monitored() {
 
 #[test]
 fn into_dest_covers_the_unambiguous_shapes() {
-    assert!(matches!(TermPid::new(erl_pid(1)).into_dest(), Dest::Pid(_)));
-    assert!(matches!(
-        (&TermPid::new(erl_pid(1))).into_dest(),
-        Dest::Pid(_)
-    ));
+    assert!(matches!(erl_pid(1).into_dest(), Dest::Pid(_)));
+    assert!(matches!((&erl_pid(1)).into_dest(), Dest::Pid(_)));
     assert!(matches!(Atom::known("srv").into_dest(), Dest::Name(_)));
     assert!(matches!(
         (Atom::known("srv"), Atom::known("n@h")).into_dest(),
@@ -387,13 +384,11 @@ fn resolve_pid_is_itself_and_name_goes_through_whereis() {
     let mut ctx = ();
     let mut env = Env::new_bif(&mut mock, &mut ctx, erl_pid(1));
 
-    let by_pid = Dest::Pid(TermPid::new(erl_pid(7)))
-        .resolve(&mut env)
-        .unwrap();
-    assert_eq!(by_pid.inner(), &erl_pid(7));
+    let by_pid = Dest::Pid(erl_pid(7)).resolve(&mut env).unwrap();
+    assert_eq!(by_pid, erl_pid(7));
 
     let by_name = Dest::Name(Atom::known("srv")).resolve(&mut env).unwrap();
-    assert_eq!(by_name.inner(), &erl_pid(42), "Name resolves via whereis");
+    assert_eq!(by_name, erl_pid(42), "Name resolves via whereis");
 }
 
 #[test]

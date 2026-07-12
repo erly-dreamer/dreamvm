@@ -43,6 +43,35 @@ pub fn read_cache(resource: &Resource<Cache>) -> Result<(), ResourceError> {
 
 pub fn assert_resource_contract<T: ResourceState + NifResource>() {}
 
+#[derive(Clone, Debug, Decode, Encode)]
+pub struct ProcessIdentity {
+    pub pid: Pid,
+    pub reference: Ref,
+    pub port: Port,
+}
+
+pub fn spawned_pid_as_destination(pid: Pid) -> Dest {
+    pid.into_dest()
+}
+
+pub async fn send_to_spawned(node: &Node, pid: Pid, message: &Ping) -> Result<(), SendError> {
+    node.send(pid, message).await
+}
+
+pub fn exited_pid(delivery: Delivery<Ping>) -> Option<Pid> {
+    match delivery {
+        Delivery::Exit { pid, .. } => Some(pid),
+        _ => None,
+    }
+}
+
+pub fn monitor_ref(delivery: Delivery<Ping>) -> Option<Ref> {
+    match delivery {
+        Delivery::Down { mref, .. } => Some(mref),
+        _ => None,
+    }
+}
+
 pub struct Counter;
 
 impl TypedGenServer for Counter {

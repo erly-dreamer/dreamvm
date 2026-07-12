@@ -2,8 +2,8 @@
 //! context-provided resolution.
 
 use dreamvm_bif_traits::EnvOps;
-use dreamvm_term::{OffHeapTerm, Pid};
-use erly_symbols::Atom;
+use dreamvm_term::OffHeapTerm;
+use erly_symbols::{Atom, Pid};
 
 /// The full OTP send/call destination grammar -- so idiomatic Elixir addressing
 /// (a pid, a registered name, `{name, node}`, `{global, Name}`, a via-tuple)
@@ -78,27 +78,23 @@ impl IntoDest for (Atom, Atom) {
     }
 }
 
-/// Why a [`Dest`] could not be resolved to a live local pid.
+/// Why an environment-side [`Dest`] lookup could not produce a pid.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DestError {
     /// A registered name resolved to nothing (`whereis` returned `undefined`).
     NotRegistered,
-    /// The destination needs the C3 resolver infrastructure not present at C2:
-    /// a node-qualified `{name, node}`, `{global, _}`, or `{via, _, _}`
-    /// resolution goes through `global:/M:whereis_name/1` via the `Node` handle
-    /// / non-suspending apply, which lands with C3 (`10-increments.md`).
+    /// The destination needs the async resolver available through `Node`.
     NeedsResolver,
 }
 
 impl Dest {
-    /// Resolve this destination to a live LOCAL pid through the `Env` context.
+    /// Resolve a directly addressable destination through the `Env` context.
     ///
-    /// C2 resolves the directly-addressable cases -- a [`Pid`](Dest::Pid) is
-    /// itself, a [`Name`](Dest::Name) goes through `erlang:whereis/1`. The
-    /// resolver-backed cases ([`NameOnNode`](Dest::NameOnNode),
-    /// [`Global`](Dest::Global), [`Via`](Dest::Via)) route through
-    /// `global:/M:whereis_name/1` via the non-suspending apply / `Node` handle,
-    /// which lands with C3 -- they answer [`DestError::NeedsResolver`] here.
+    /// A [`Pid`](Dest::Pid) is returned unchanged, including a remote pid. A
+    /// local [`Name`](Dest::Name) goes through `erlang:whereis/1`.
+    /// [`NameOnNode`](Dest::NameOnNode), [`Global`](Dest::Global), and
+    /// [`Via`](Dest::Via) require the async resolver and return
+    /// [`DestError::NeedsResolver`] here.
     ///
     /// Generic over `E: EnvOps + ?Sized` for the same reason
     /// [`gen_call_send`](crate::gen_call_send) is: the one production
@@ -106,10 +102,7 @@ impl Dest {
     pub fn resolve<E: EnvOps + ?Sized>(&self, env: &mut E) -> Result<Pid, DestError> {
         match self {
             Dest::Pid(pid) => Ok(pid.clone()),
-            Dest::Name(name) => env
-                .whereis(name)
-                .map(Pid::new)
-                .ok_or(DestError::NotRegistered),
+            Dest::Name(name) => env.whereis(name).ok_or(DestError::NotRegistered),
             Dest::NameOnNode(..) | Dest::Global(_) | Dest::Via(..) => Err(DestError::NeedsResolver),
         }
     }

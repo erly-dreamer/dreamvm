@@ -5062,12 +5062,16 @@ impl Scheduler {
         }
     }
 
-    /// Resolve a fiber `send`/`call` destination term (a pid or a
-    /// locally-registered-name atom -- the C2 `Dest` cut the verb already
-    /// narrowed to) to a local pid, or `None` if it names nothing live.
+    /// Resolve a fiber `send`/`call` destination term to a local pid, or `None`
+    /// if it is remote or names nothing live. The public fiber verbs reject
+    /// remote pids before recording a desire; the locality check here keeps the
+    /// scheduler boundary defensive.
     fn resolve_fiber_dest(&self, dest: &Term) -> Option<ErlPid> {
         match dest.view() {
-            ReprView::Pid(p) => Some(p.0.clone()),
+            ReprView::Pid(p) if p.inner().node() == self.table.local_node() => {
+                Some(p.inner().clone())
+            }
+            ReprView::Pid(_) => None,
             ReprView::Atom(a) => {
                 let idx = AtomIndex::pack(a.atom().clone(), 0, 0);
                 match self.table.whereis_name(&idx)? {

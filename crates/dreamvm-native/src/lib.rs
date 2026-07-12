@@ -211,7 +211,8 @@ pub mod process {
     //! builds a tree from [`SupervisedChildSpec`]s ([`ChildSpec`] metadata +
     //! [`ChildFactory`], with the named [`RestartStrategy`]).
     //!
-    //! [`Atom`] / [`Pid`] are the identity types the host API speaks.
+    //! [`Atom`], [`NodeName`], [`Pid`], [`Port`], and [`Ref`] are the identity
+    //! types the host API speaks.
     //! [`Scheduler`] and [`ChildSpawnError`] appear in the spawn / factory
     //! signatures; a VM to spawn INTO comes from
     //! [`dreamvm-test`](https://docs.rs/dreamvm-test) in tests and the `Node`
@@ -239,7 +240,7 @@ pub mod process {
     };
     pub use erly_node_substrate::GenCallEnvelope;
     pub use erly_supervisor_host_core::{ChildSpec, RestartStrategy};
-    pub use erly_symbols::{Atom, Pid};
+    pub use erly_symbols::{Atom, NodeName, Pid, Port, Ref};
 }
 
 pub mod imports {
@@ -357,11 +358,12 @@ pub mod prelude {
         AsyncCtx, Atom, CallError, CallReply, CastReply, ChildFactory, ChildSpawnError, ChildSpec,
         ContinueReply, Deadline, EtfTerm, EvalError, ExitReason, ExitReasonExt, Fiber,
         FiberRecvTimeout, ForeignReply, GenCallEnvelope, GenServer, GenServerError, InfoReply,
-        NativeFiber, Node, Pid, ProcessSpec, RecvTimeout, RestartStrategy, Scheduler, SendError,
-        SpawnError, SpawnProcessError, SupervisedChildSpec, SysReply, SystemMessage, ThreadCtx,
-        Timeout, TimeoutTimer, TimerVerdict, TypedCallReply, TypedGenServer, register_native_fiber,
-        register_native_gen_server, register_native_typed_gen_server, spawn_gen_server,
-        spawn_supervisor, spawn_typed_gen_server,
+        NativeFiber, Node, NodeName, Pid, Port, ProcessSpec, RecvTimeout, Ref, RestartStrategy,
+        Scheduler, SendError, SpawnError, SpawnProcessError, SupervisedChildSpec, SysReply,
+        SystemMessage, ThreadCtx, Timeout, TimeoutTimer, TimerVerdict, TypedCallReply,
+        TypedGenServer, register_native_fiber, register_native_gen_server,
+        register_native_typed_gen_server, spawn_gen_server, spawn_supervisor,
+        spawn_typed_gen_server,
     };
     pub use crate::resources::{
         NifResource, OnOwnerDown, Resource, ResourceError, ResourceRef, ResourceState, resource,

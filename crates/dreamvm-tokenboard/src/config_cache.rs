@@ -119,7 +119,7 @@ fn config_fetch(
         .map_err(|_| noproc())?;
 
     // The SEND half of the round trip: monitor + `{'$gen_call', {self, Mref}, Req}`.
-    let refs = match gen_call_send(env, &server.0, ConfigCall::Get(key)) {
+    let refs = match gen_call_send(env, &server, ConfigCall::Get(key)) {
         Ok(refs) => refs,
         // The server died between `whereis` and the monitor: nothing to call and
         // no ref to await on -- the same `noproc` OTP raises for the same race.
