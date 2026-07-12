@@ -92,7 +92,10 @@ pub mod codec {
     //! renders a process's state as a map for `dreamvm_native:get_state/1` / the
     //! crash dump, with `#[inspect(redact)]` fields hidden behind `'$redacted'`.
     pub use dreamvm_nif::traits::{Decode, DecodeRef, Encode, Inspect};
-    pub use dreamvm_nif::{BigInt, Bytes, ConvError, IoData, OwnedTerm, TermBuilder, TermRef};
+    pub use dreamvm_nif::{
+        BeamException, BigInt, Bytes, ConvError, ExceptionClass, IoData, OwnedTerm, TermBuilder,
+        TermRef,
+    };
     pub use dreamvm_nif_derive::{
         NativeDecode as Decode, NativeDecodeRef as DecodeRef, NativeEncode as Encode,
         NativeInspect as Inspect,
@@ -339,8 +342,8 @@ pub mod introspection {
 /// the documented path, which is the same as not shipping it.
 pub mod prelude {
     pub use crate::codec::{
-        BigInt, Bytes, ConvError, Decode, DecodeRef, Encode, Inspect, IoData, OwnedTerm,
-        TermBuilder, TermRef,
+        BeamException, BigInt, Bytes, ConvError, Decode, DecodeRef, Encode, ExceptionClass,
+        Inspect, IoData, OwnedTerm, TermBuilder, TermRef,
     };
     pub use crate::config::{AppEnvError, AppEnvHost, app_env};
     pub use crate::embed::{BootError, Dream, DreamConfig};

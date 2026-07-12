@@ -22,7 +22,7 @@ use dreamvm_sched::Scheduler;
 // declared here but NOT exported by the module -- the stale-target case.
 // `boom/0` crashes with a reason CONTAINING the atom `undefined`, and
 // `deep_undef/0` hits an undef in a DIFFERENT module: both must classify as
-// Crashed, never as the import target's own Undef (the classifier is
+// Raised, never as the import target's own Undef (the classifier is
 // structural, not a string match).
 #[beam_module("node_import_probe")]
 mod probe {
@@ -148,17 +148,17 @@ fn a_crash_reason_containing_undefined_is_not_misclassified_as_undef() {
     let dir = unique_tmpdir("boom");
     let vm = boot(&dir, &erlc);
 
-    // boom/0 raises {badmatch, undefined} -- the rendered reason CONTAINS the
-    // string "undef", but the target exists and ran, so this is the callee's
-    // own crash, never a stale-target Undef.
+    // boom/0 raises {badmatch, undefined}. The target exists and ran, so this
+    // is the callee's own exception, never a stale-target Undef.
     match probe::boom(vm.node()) {
-        Err(ImportError::Eval(ImportInfraError::Crashed { reason })) => {
+        Err(ImportError::Eval(ImportInfraError::Raised(exception))) => {
+            let reason = format!("{:?}", exception.reason);
             assert!(
                 reason.contains("badmatch"),
                 "the callee's own reason must survive: {reason}"
             );
         }
-        other => panic!("expected Eval(Crashed) for a callee crash, got {other:?}"),
+        other => panic!("expected Eval(Raised) for a callee crash, got {other:?}"),
     }
 
     drop(vm);
@@ -178,13 +178,14 @@ fn an_undef_deeper_in_the_callee_is_the_callees_crash_not_a_stale_target() {
     // names no_such_module_anywhere, not the import's own target, so the
     // structural classifier must report the callee's crash.
     match probe::deep_undef(vm.node()) {
-        Err(ImportError::Eval(ImportInfraError::Crashed { reason })) => {
+        Err(ImportError::Eval(ImportInfraError::Raised(exception))) => {
+            let stacktrace = format!("{:?}", exception.stacktrace);
             assert!(
-                reason.contains("no_such_module_anywhere"),
-                "the deep undef's own culprit must survive: {reason}"
+                stacktrace.contains("no_such_module_anywhere"),
+                "the deep undef's own culprit must survive in its stacktrace: {stacktrace}"
             );
         }
-        other => panic!("expected Eval(Crashed) for a deep undef, got {other:?}"),
+        other => panic!("expected Eval(Raised) for a deep undef, got {other:?}"),
     }
 
     drop(vm);

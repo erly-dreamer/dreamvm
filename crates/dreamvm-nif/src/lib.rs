@@ -77,6 +77,8 @@ use std::marker::PhantomData;
 
 use dreamvm_term::{OffHeapTerm, ReprView, Term};
 
+pub use dreamvm_error::Class as ExceptionClass;
+
 /// Re-exported so a native crate can name the arbitrary-precision integer
 /// target without a direct `num-bigint` dependency (`i128`/`u128`/[`BigInt`]
 /// are the B2 bignum decode/encode set).
@@ -274,6 +276,30 @@ impl Encode for OwnedTerm {
         builder.produce(self.into_raw());
     }
 }
+
+/// A BEAM exception detached from the process that raised it.
+///
+/// The class and reason are preserved exactly. The stacktrace contains the
+/// runner's captured frames, or `[]` when the runtime has none. Both terms are
+/// owned so the exception can cross the scheduler boundary and outlive the
+/// runner process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BeamException {
+    /// Whether the runner raised an `error`, `exit`, or `throw`.
+    pub class: ExceptionClass,
+    /// The unmodified exception reason.
+    pub reason: OwnedTerm,
+    /// The materialised BEAM stacktrace, or `[]` when the exception has none.
+    pub stacktrace: OwnedTerm,
+}
+
+impl std::fmt::Display for BeamException {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{:?}", self.class.as_str(), self.reason)
+    }
+}
+
+impl std::error::Error for BeamException {}
 
 // ---------------------------------------------------------------------------
 // TermBuilder -- the opaque construction sink

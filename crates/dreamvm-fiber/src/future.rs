@@ -55,6 +55,7 @@ use std::thread::ThreadId;
 use corosensei::stack::DefaultStack;
 use corosensei::{Coroutine, CoroutineResult};
 use dreamvm_error::Exception;
+use dreamvm_nif::OwnedTerm;
 use dreamvm_term::Term;
 
 use crate::channel;
@@ -99,7 +100,7 @@ pub struct FiberFuture {
     /// latch it drives, so firing it on a POST-ack panic is a harmless no-op
     /// (the abnormal exit reaches links/monitors regardless). `None` for a
     /// fiber spawned without a handshake (the raw scheduler-test path).
-    on_pre_ack_fault: Option<Box<dyn FnOnce(String) + Send>>,
+    on_pre_ack_fault: Option<Box<dyn FnOnce(OwnedTerm) + Send>>,
 }
 
 /// The knobs `ProcessSpec::sync`'s spawn factory sets when it wraps a body as a
@@ -115,7 +116,7 @@ pub struct FiberBuild {
     pub on_init_ack: Option<Box<dyn FnOnce() + Send>>,
     /// Fired if the body ends by a caught panic (the pre-ack-fault hook). See
     /// [`FiberFuture::on_pre_ack_fault`].
-    pub on_pre_ack_fault: Option<Box<dyn FnOnce(String) + Send>>,
+    pub on_pre_ack_fault: Option<Box<dyn FnOnce(OwnedTerm) + Send>>,
 }
 
 // THE ONE UNSAFE (ADR 0033): sound under the R5 pin (polls) + the
@@ -233,18 +234,20 @@ impl Future for FiberFuture {
                     .map(|s| (*s).to_owned())
                     .or_else(|| payload.downcast_ref::<String>().cloned())
                     .unwrap_or_else(|| "non-string panic payload".to_owned());
+                // Build the bounded reason once so the spawner and process exit
+                // observe the exact same structured value.
+                let reason = OwnedTerm::from_raw(&dreamvm_resources::rust_panic_reason(&msg));
                 // A pre-ack panic becomes a typed InitFailed to the spawner
                 // (idempotent by the latch, so a post-ack panic is a no-op here
                 // and reaches links/monitors via the abnormal exit instead).
                 if let Some(fault) = this.on_pre_ack_fault.take() {
-                    fault(format!("rust_panic: {msg}"));
+                    fault(reason.clone());
                 }
                 // The SHIPPED bounded reason builder (256B cap -- every linked
                 // process receives it) + exit class: the reason propagates
                 // BARE ({rust_panic, Msg}, the host-watcher shape), where an
                 // error-class exception would wrap it in a stacktrace tuple.
-                let reason = dreamvm_resources::rust_panic_reason(&msg);
-                Poll::Ready(Err(Exception::exit(reason)))
+                Poll::Ready(Err(Exception::exit(reason.into_raw())))
             }
         }
     }
@@ -264,7 +267,14 @@ impl Drop for FiberFuture {
 mod tests {
     use super::*;
     use crate::channel::{self, Desire, Resume};
+    use dreamvm_nif::{Bytes, Decode};
     use futures_util::task::noop_waker_ref;
+
+    #[derive(Debug, PartialEq, Eq, Decode)]
+    #[term(tuple)]
+    struct RustPanic {
+        message: Bytes,
+    }
 
     fn poll_once(fut: &mut FiberFuture, resume: Resume) -> (Poll<FiberOutcome>, Option<Desire>) {
         channel::install(resume);
@@ -324,6 +334,35 @@ mod tests {
             other => panic!("expected Ready(Err(rust_panic)), got {other:?}"),
         }
         assert!(desire.is_none());
+    }
+
+    #[test]
+    fn a_body_panic_sends_the_structured_reason_to_the_pre_ack_hook() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let build = FiberBuild {
+            label: "panicky_init".to_owned(),
+            stack_bytes: DEFAULT_STACK_BYTES,
+            on_init_ack: None,
+            on_pre_ack_fault: Some(Box::new(move |reason| {
+                tx.send(reason).expect("capture pre-ack reason");
+            })),
+        };
+        let mut fut = FiberFuture::from_body(build, |_fiber| -> FiberOutcome {
+            panic!("smoke me another kipper");
+        })
+        .expect("fiber stack");
+
+        let (polled, desire) = poll_once(&mut fut, Resume::Start);
+        assert!(matches!(polled, Poll::Ready(Err(_))));
+        assert!(desire.is_none());
+
+        let reason = rx.recv().expect("pre-ack hook fired");
+        assert_eq!(
+            reason.decode::<RustPanic>(),
+            Ok(RustPanic {
+                message: Bytes(b"smoke me another kipper".to_vec())
+            })
+        );
     }
 
     /// Dropping a suspended fiber force-unwinds its stack: destructors run.

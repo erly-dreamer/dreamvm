@@ -44,6 +44,7 @@ use std::cell::RefCell;
 
 use dreamvm_error::Exception;
 use dreamvm_nif::imports::{BeamImportRegistration, ImportHost, ImportInfraError};
+use dreamvm_nif::{BeamException, OwnedTerm};
 use dreamvm_term::{AtomIndex, FunClosure, FunKind, ReprView, Term};
 
 use dreamvm_bif_traits::EnvOps;
@@ -115,7 +116,7 @@ fn external_fun(reg: &BeamImportRegistration) -> Term {
 ///
 /// Both special shapes are recognised STRUCTURALLY -- from the reason term, and
 /// only when it names THIS import's own target. A callee that itself hit an
-/// `undef` deeper in its call chain is the callee's crash (`Crashed`), not a
+/// `undef` deeper in its call chain is the callee's raised exception, not a
 /// stale import target, which is the same discipline `Node`'s import host
 /// applies.
 fn classify(exc: &Exception, reg: &BeamImportRegistration) -> ImportInfraError {
@@ -129,8 +130,19 @@ fn classify(exc: &Exception, reg: &BeamImportRegistration) -> ImportInfraError {
             arity: reg.arity,
         };
     }
-    ImportInfraError::Crashed {
-        reason: format!("{:?}", exc.value),
+    ImportInfraError::Raised(beam_exception(exc))
+}
+
+fn beam_exception(exc: &Exception) -> BeamException {
+    let stacktrace = exc
+        .captured_stack
+        .as_deref()
+        .cloned()
+        .unwrap_or_else(Term::nil);
+    BeamException {
+        class: exc.class,
+        reason: OwnedTerm::from_raw(&exc.value),
+        stacktrace: OwnedTerm::from_raw(&stacktrace),
     }
 }
 
@@ -262,7 +274,7 @@ mod tests {
         ]);
         let reason = Term::tuple(vec![atom_term("undef"), Term::cons(frame, Term::nil())]);
         match classify(&Exception::error(reason), &WEIGHT) {
-            ImportInfraError::Crashed { .. } => {}
+            ImportInfraError::Raised(_) => {}
             other => panic!("a deeper undef is the CALLEE's crash, got {other:?}"),
         }
     }
@@ -271,8 +283,10 @@ mod tests {
     #[test]
     fn any_other_reason_is_a_crash() {
         match classify(&Exception::error(atom_term("badarith")), &WEIGHT) {
-            ImportInfraError::Crashed { reason } => assert!(reason.contains("badarith")),
-            other => panic!("expected Crashed, got {other:?}"),
+            ImportInfraError::Raised(exception) => {
+                assert!(format!("{:?}", exception.reason).contains("badarith"));
+            }
+            other => panic!("expected Raised, got {other:?}"),
         }
     }
 }

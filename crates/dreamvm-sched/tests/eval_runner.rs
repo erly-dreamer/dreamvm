@@ -10,12 +10,11 @@
 //! `mise`-pinned OTP 29 `erlc`, run on a REAL `Scheduler` through the REAL
 //! `HostOp` drain + transient-runner machinery. Nothing is stubbed.
 //!
-//! The eval outcome mirrors `catch module:function(args)` -- the reply term is
-//! `{Ref, Outcome}` where `Outcome` is:
+//! The eval reply preserves returns and raised exceptions separately:
 //!
-//! - `eval_probe:add(7, 35)`      -> `42`               (value verbatim)
-//! - `catch eval_probe:boom()`    -> `{'EXIT', byebye}` (a raise, OTP catch)
-//! - an unresolvable target       -> `{'EXIT', {undef, [{M, F, Args, []}]}}`
+//! - `eval_probe:add(7, 35)` -> `{return, 42}`
+//! - `eval_probe:boom()` -> `{raise, exit, byebye, []}`
+//! - an unresolvable target -> `{raise, error, undef, [{M,F,Args,[]}]}`
 //!
 //! A timed-out eval (`CancelEval`) unregisters the alias -- closing the caller's
 //! reply channel -- and kills the runner.
@@ -61,9 +60,10 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
 // the same reply channel as a value.
 const PROBE_SRC: &str = "\
 -module(eval_probe).
--export([add/2, boom/0, stuck/0]).
+-export([add/2, boom/0, throwy/0, stuck/0]).
 add(A, B) -> A + B.
 boom() -> erlang:exit(byebye).
+throwy() -> erlang:throw(tossed).
 stuck() -> receive after infinity -> ok end.
 ";
 
@@ -176,13 +176,18 @@ fn eval_of_a_real_mfa_routes_the_value_through_the_alias() {
 
     // add(7, 35) == 42, evaluated on a fresh BEAM-visible runner off-VM.
     let reply = eval(&mut sched, "add", vec![Term::int(7), Term::int(35)]);
-    assert_eq!(as_int(&outcome(&reply)), 42, "eval of add/2 must return 42");
+    let wire = outcome(&reply);
+    let ReprView::Tuple(parts) = wire.view() else {
+        panic!("expected {{return, 42}}, got {wire:?}");
+    };
+    assert_eq!(as_atom(&parts[0]), "return");
+    assert_eq!(as_int(&parts[1]), 42, "eval of add/2 must return 42");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn eval_crash_routes_the_exit_shape_through_the_same_alias() {
+fn eval_raise_preserves_class_reason_and_stacktrace() {
     let Some(erlc) = erlc_path() else {
         eprintln!("skip: pinned erlc not installed");
         return;
@@ -190,22 +195,47 @@ fn eval_crash_routes_the_exit_shape_through_the_same_alias() {
     let dir = unique_tmpdir("crash");
     let mut sched = scheduler_with_probe(&dir, &erlc);
 
-    // catch eval_probe:boom() == {'EXIT', byebye}: the crash routes through the
-    // SAME reply channel as a value (one reply route, success or crash).
+    // `exit(byebye)` keeps its exception class and raw reason. Exit-class
+    // exceptions carry an empty stacktrace here.
     let reply = eval(&mut sched, "boom", vec![]);
     match outcome(&reply).view() {
-        ReprView::Tuple(elems) if elems.len() == 2 => {
-            assert_eq!(as_atom(&elems[0]), "EXIT");
-            assert_eq!(as_atom(&elems[1]), "byebye");
+        ReprView::Tuple(elems) if elems.len() == 4 => {
+            assert_eq!(as_atom(&elems[0]), "raise");
+            assert_eq!(as_atom(&elems[1]), "exit");
+            assert_eq!(as_atom(&elems[2]), "byebye");
+            assert!(matches!(elems[3].view(), ReprView::Nil));
         }
-        other => panic!("expected {{'EXIT', byebye}}, got {other:?}"),
+        other => panic!("expected {{raise, exit, byebye, []}}, got {other:?}"),
     }
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn eval_of_an_unresolvable_target_routes_exit_undef() {
+fn eval_throw_is_not_promoted_to_a_process_exit_error() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skip: pinned erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("throw");
+    let mut sched = scheduler_with_probe(&dir, &erlc);
+
+    let reply = eval(&mut sched, "throwy", vec![]);
+    match outcome(&reply).view() {
+        ReprView::Tuple(elems) if elems.len() == 4 => {
+            assert_eq!(as_atom(&elems[0]), "raise");
+            assert_eq!(as_atom(&elems[1]), "throw");
+            assert_eq!(as_atom(&elems[2]), "tossed");
+            assert!(matches!(elems[3].view(), ReprView::Cons(..)));
+        }
+        other => panic!("expected {{raise, throw, tossed, Trace}}, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn eval_of_an_unresolvable_target_routes_structured_undef() {
     let Some(erlc) = erlc_path() else {
         eprintln!("skip: pinned erlc not installed");
         return;
@@ -213,19 +243,16 @@ fn eval_of_an_unresolvable_target_routes_exit_undef() {
     let dir = unique_tmpdir("undef");
     let mut sched = scheduler_with_probe(&dir, &erlc);
 
-    // A function the probe does not export: the OTP apply shape
-    // `{'EXIT', {undef, [{M, F, Args, []} | _]}}` naming the target (the C4
-    // import boundary classifies a stale target from exactly this trace).
+    // A function the probe does not export: `error:undef` with a stacktrace
+    // naming the target, which imports classify structurally.
     let reply = eval(&mut sched, "does_not_exist", vec![]);
     match outcome(&reply).view() {
-        ReprView::Tuple(elems) if elems.len() == 2 => {
-            assert_eq!(as_atom(&elems[0]), "EXIT");
-            let ReprView::Tuple(reason) = elems[1].view() else {
-                panic!("expected {{undef, Trace}}, got {:?}", elems[1]);
-            };
-            assert_eq!(as_atom(&reason[0]), "undef");
-            let ReprView::Cons(frame, _) = reason[1].view() else {
-                panic!("expected a non-empty stacktrace, got {:?}", reason[1]);
+        ReprView::Tuple(elems) if elems.len() == 4 => {
+            assert_eq!(as_atom(&elems[0]), "raise");
+            assert_eq!(as_atom(&elems[1]), "error");
+            assert_eq!(as_atom(&elems[2]), "undef");
+            let ReprView::Cons(frame, _) = elems[3].view() else {
+                panic!("expected a non-empty stacktrace, got {:?}", elems[3]);
             };
             let ReprView::Tuple(mfa) = frame.view() else {
                 panic!("expected an {{M, F, Args, []}} frame, got {frame:?}");
@@ -233,7 +260,7 @@ fn eval_of_an_unresolvable_target_routes_exit_undef() {
             assert_eq!(as_atom(&mfa[0]), "eval_probe");
             assert_eq!(as_atom(&mfa[1]), "does_not_exist");
         }
-        other => panic!("expected {{'EXIT', {{undef, Trace}}}}, got {other:?}"),
+        other => panic!("expected {{raise, error, undef, Trace}}, got {other:?}"),
     }
 
     let _ = std::fs::remove_dir_all(&dir);

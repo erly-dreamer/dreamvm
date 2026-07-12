@@ -7,7 +7,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use dreamvm_error::{Exception, MailboxAwait};
+use dreamvm_error::{Class as ExceptionClass, Exception, MailboxAwait};
 use dreamvm_fiber::{Desire, Resume};
 use dreamvm_interp::{LatencyPolicy, ProcessImpl, SchedulingPolicy, process_has_live_frame_in_old};
 use dreamvm_ir::DreamModule;
@@ -2988,9 +2988,18 @@ impl Scheduler {
             // []}]}` (the same shape the spawn path builds); `catch` wraps it as
             // `{'EXIT', Reason}`. The trace names the target so a native caller
             // (the C4 import boundary) can classify a stale target structurally.
-            let reason = self.build_undef_reason(&module_idx, &function_idx, &args);
-            let undef = Term::tuple(vec![self.intern_atom("EXIT"), reason]);
-            self.deliver_apply_outcome(route, undef);
+            let (reason, stacktrace) =
+                self.build_undef_exception(&module_idx, &function_idx, &args);
+            match route {
+                crate::io::ApplyResultRoute::EvalAlias { alias } => {
+                    self.deliver_eval_raise(alias, ExceptionClass::Error, reason, stacktrace);
+                }
+                route => {
+                    let reason = Term::tuple(vec![reason, stacktrace]);
+                    let caught = Term::tuple(vec![self.intern_atom("EXIT"), reason]);
+                    self.deliver_apply_outcome(route, caught);
+                }
+            }
             return None;
         };
 
@@ -3172,7 +3181,36 @@ impl Scheduler {
                 // it. Nothing to route.
             }
             crate::io::ApplyResultRoute::EvalAlias { alias } => {
-                self.deliver_eval_outcome(alias, result);
+                self.deliver_eval_return(alias, result);
+            }
+        }
+    }
+
+    /// Route a transient applier's raised exception without first collapsing
+    /// it into OTP `catch`'s `{'EXIT', Reason}` shape. Eval callers receive the
+    /// class, reason, and stacktrace separately; legacy apply consumers retain
+    /// their existing catch-shaped result.
+    pub(super) fn route_transient_apply_exception(
+        &mut self,
+        pid: &ErlPid,
+        class: ExceptionClass,
+        reason: Term,
+        stacktrace: Term,
+        caught_reason: Term,
+    ) {
+        if self.io.apply_result_routes.is_empty() {
+            return;
+        }
+        let Some(route) = self.io.apply_result_routes.remove(pid) else {
+            return;
+        };
+        match route {
+            crate::io::ApplyResultRoute::EvalAlias { alias } => {
+                self.deliver_eval_raise(alias, class, reason, stacktrace);
+            }
+            route => {
+                let caught = Term::tuple(vec![self.intern_atom("EXIT"), caught_reason]);
+                self.deliver_apply_outcome(route, caught);
             }
         }
     }
@@ -3187,10 +3225,31 @@ impl Scheduler {
     /// The reply term is detached off-heap before it crosses the channel to the
     /// off-VM caller's thread (the boundary-detach discipline the alias
     /// resolution point itself follows).
-    fn deliver_eval_outcome(&mut self, alias: ErlRef, result: Term) {
+    fn deliver_eval_return(&mut self, alias: ErlRef, result: Term) {
+        let outcome = Term::tuple(vec![self.intern_atom("return"), result]);
+        self.deliver_eval_outcome(alias, outcome);
+    }
+
+    fn deliver_eval_raise(
+        &mut self,
+        alias: ErlRef,
+        class: ExceptionClass,
+        reason: Term,
+        stacktrace: Term,
+    ) {
+        let outcome = Term::tuple(vec![
+            self.intern_atom("raise"),
+            self.intern_atom(class.as_str()),
+            reason,
+            stacktrace,
+        ]);
+        self.deliver_eval_outcome(alias, outcome);
+    }
+
+    fn deliver_eval_outcome(&mut self, alias: ErlRef, outcome: Term) {
         self.io.eval_runners.remove(&alias);
         let alias_term = Term::reference(DreamRef::new(alias.clone()));
-        let reply = Term::tuple(vec![alias_term, result]);
+        let reply = Term::tuple(vec![alias_term, outcome]);
         #[cfg(feature = "unsafe-arena")]
         let reply = reply.copy_into(&mut dreamvm_term::Arena::off_heap());
         if let Some(sender) = self.table.take_channel_alias(&alias) {
@@ -5963,6 +6022,19 @@ impl Scheduler {
         function: &AtomIndex,
         args: &[dreamvm_term::Term],
     ) -> dreamvm_term::Term {
+        let (reason, stacktrace) = self.build_undef_exception(module, function, args);
+        dreamvm_term::Term::tuple(vec![reason, stacktrace])
+    }
+
+    /// Build the raw reason and stacktrace of `error:undef` separately. Eval's
+    /// typed wire preserves this split; process exit reasons join them through
+    /// [`Self::build_undef_reason`].
+    fn build_undef_exception(
+        &self,
+        module: &AtomIndex,
+        function: &AtomIndex,
+        args: &[dreamvm_term::Term],
+    ) -> (dreamvm_term::Term, dreamvm_term::Term) {
         // Proper list of the argument terms (right fold over cons, nil tail).
         let args_list = args
             .iter()
@@ -5986,7 +6058,7 @@ impl Scheduler {
                 .intern("undef")
                 .expect("atom table cap exceeded"),
         );
-        dreamvm_term::Term::tuple(vec![undef, stacktrace])
+        (undef, stacktrace)
     }
 
     /// Dispatch a spawn-target MFA that is a registered synchronous native BIF,

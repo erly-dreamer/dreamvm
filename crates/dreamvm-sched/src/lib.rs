@@ -1884,8 +1884,9 @@ impl Scheduler {
     }
 
     /// An [`EvalHandle`] for the off-VM `eval` primitive (v0.8 C3): a `Node`
-    /// handle running `catch M:F(Args)` on a crash-isolated, BEAM-visible
-    /// transient process and receiving the outcome through a channel alias.
+    /// handle running `M:F(Args)` on a crash-isolated, BEAM-visible transient
+    /// process and receiving a tagged return or raised exception through a
+    /// channel alias.
     ///
     /// Unlike [`Self::native_callback_handle`] (an ON-slot BIF site, one-shot
     /// reply) this rides the BOUNDED external-ingress lane -- an off-VM producer

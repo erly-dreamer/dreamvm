@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::__private::Term;
-use crate::ConvError;
+use crate::{BeamException, ConvError};
 
 // ---------------------------------------------------------------------------
 // The uninhabited business error
@@ -114,12 +114,9 @@ pub enum ImportInfraError {
         /// Target arity.
         arity: u32,
     },
-    /// The imported MFA raised: its outcome was `{'EXIT', Reason}` (OTP `catch`
-    /// semantics). `reason` is the rendered reason term.
-    Crashed {
-        /// The rendered `Reason`.
-        reason: String,
-    },
+    /// The imported MFA raised. Class, reason, and stacktrace are preserved as
+    /// BEAM values rather than flattened into a diagnostic string.
+    Raised(BeamException),
     /// An `#[import(inline)]` callee tried to suspend (called `receive`, trapped)
     /// while running on the caller's own stack -- the catchable R6 fault
     /// `error:{inline_apply_suspended, MFA}`. Demote the import to eval (Rung 0).
@@ -157,7 +154,7 @@ impl std::fmt::Display for ImportInfraError {
                 function,
                 arity,
             } => write!(f, "undef: {module}:{function}/{arity} is not exported"),
-            Self::Crashed { reason } => write!(f, "import crashed: {reason}"),
+            Self::Raised(exception) => write!(f, "import raised {exception}"),
             Self::InlineSuspended {
                 module,
                 function,
@@ -179,6 +176,7 @@ impl std::fmt::Display for ImportInfraError {
 impl std::error::Error for ImportInfraError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::Raised(exception) => Some(exception),
             Self::Decode(error) => Some(error),
             Self::Dispatch { source } => Some(source.as_ref()),
             _ => None,

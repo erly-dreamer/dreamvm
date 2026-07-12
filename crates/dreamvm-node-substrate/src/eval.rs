@@ -1,4 +1,4 @@
-//! The off-VM `eval` handle: run `catch M:F(Args)` on a fresh, crash-isolated,
+//! The off-VM `eval` handle: run `M:F(Args)` on a fresh, crash-isolated,
 //! BEAM-visible transient process and route the outcome back to an off-VM
 //! caller (v0.8 C3, the R4 eval helper).
 //!
@@ -23,9 +23,8 @@
 //!   device-mailbox token, so it is BEAM-honest reply hygiene (a late reply to a
 //!   spent alias drops silently, inherited from the alias registry).
 //! - **catch -> monitor.** The runner is a real transient process; the
-//!   scheduler's own exit arm is the monitor -- it fires on ANY exit (a normal
-//!   value or `{'EXIT', Reason}` on a raise, INCLUDING an untrappable kill),
-//!   captured through the same reply route. "One reply route, success or crash."
+//!   scheduler's own exit arm is the monitor -- it fires on ANY exit. Returns
+//!   and raises use distinct tagged outcomes on the same reply route.
 //! - **one-outstanding -> fresh alias.** Each eval mints a fresh alias ref +
 //!   fresh [`CompletionSender`], so unlimited evals are outstanding at once.
 //!
@@ -89,7 +88,7 @@ impl std::fmt::Display for EvalDispatchError {
 
 impl std::error::Error for EvalDispatchError {}
 
-/// A cloneable, `Send` handle an off-VM caller uses to run `catch M:F(Args)` on
+/// A cloneable, `Send` handle an off-VM caller uses to run `M:F(Args)` on
 /// the VM and receive the outcome through a channel alias. Obtain one from
 /// `Scheduler::eval_handle` (`dreamvm-sched` re-export).
 ///

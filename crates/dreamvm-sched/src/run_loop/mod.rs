@@ -3397,17 +3397,21 @@ impl Scheduler {
                     let is_normal_exit = exc.class == ExceptionClass::Exit
                         && matches!(reason_term.view(), ReprView::Atom(a)
                         if a.atom().as_str() == "normal");
-                    // KA-3 get_until trampoline: a transient file-device applier that
-                    // raised yields `{'EXIT', Reason}` under OTP `catch` (the device
-                    // maps that to `{error, Func}`). Deliver it before the heap dies;
-                    // a no-op for every other process.
-                    if !self.io.apply_result_routes.is_empty() {
-                        let exit_atom = Term::atom_indexed(
-                            self.env.atom_table.intern("EXIT").expect("atom table cap"),
-                        );
-                        let exit_result = Term::tuple(vec![exit_atom, reason_term.clone()]);
-                        self.route_transient_apply_result(&erl_pid, exit_result);
-                    }
+                    // Eval preserves the exception class/reason/stacktrace split.
+                    // The file-device and native-callback routes still receive
+                    // OTP `catch`'s `{'EXIT', Reason}` shape.
+                    let stacktrace = exc
+                        .captured_stack
+                        .as_deref()
+                        .cloned()
+                        .unwrap_or_else(Term::nil);
+                    self.route_transient_apply_exception(
+                        &erl_pid,
+                        exc.class,
+                        exc.value.clone(),
+                        stacktrace,
+                        reason_term.clone(),
+                    );
                     self.pool.remove_task(&erl_pid);
                     // Post-mortem #4: close ports owned by this process.
                     self.close_owned_ports(&erl_pid);

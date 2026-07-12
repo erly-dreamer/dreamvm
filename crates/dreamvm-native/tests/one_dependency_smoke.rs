@@ -47,6 +47,8 @@ mod author_surface {
     type NamesBytes = Bytes;
     type NamesTermRef<'a> = TermRef<'a>;
     type NamesOwnedTerm = OwnedTerm;
+    type NamesBeamException = BeamException;
+    type NamesExceptionClass = ExceptionClass;
     type NamesTermBuilder = TermBuilder;
     type NamesConvError = ConvError;
     type NamesBigInt = BigInt;

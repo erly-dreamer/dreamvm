@@ -22,7 +22,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_fiber::Deadline;
 use dreamvm_host_runtime::{ExitReason, ExitReasonExt, HeadlessVm, ProcessSpec, SpawnProcessError};
 use dreamvm_messaging::{Delivery, Request};
-use dreamvm_nif::{Decode, Encode};
+use dreamvm_nif::{Bytes, Decode, Encode};
 use dreamvm_sched::Scheduler;
 use erly_symbols::Atom;
 
@@ -45,6 +45,18 @@ fn booted_vm() -> HeadlessVm {
 struct AddReq {
     a: i64,
     b: i64,
+}
+
+#[derive(Debug, PartialEq, Eq, Decode)]
+#[term(tuple)]
+struct Shutdown {
+    reason: String,
+}
+
+#[derive(Debug, PartialEq, Eq, Decode)]
+#[term(tuple)]
+struct RustPanic {
+    message: Bytes,
 }
 
 // ===========================================================================
@@ -150,11 +162,15 @@ fn sync_init_err_before_ack_is_a_typed_init_failure() {
         Err(ExitReason::shutdown("boom".to_owned()))
     });
 
-    let outcome = node.spawn_sync(spec);
-    assert!(
-        matches!(outcome, Err(SpawnProcessError::InitFailed { .. })),
-        "an Err before ack must be InitFailed, got {outcome:?}"
-    );
+    match node.spawn_sync(spec) {
+        Err(SpawnProcessError::InitFailed { reason }) => assert_eq!(
+            reason.decode::<Shutdown>(),
+            Ok(Shutdown {
+                reason: "boom".to_owned()
+            })
+        ),
+        other => panic!("an Err before ack must be InitFailed, got {other:?}"),
+    }
     drop(vm);
 }
 
@@ -173,9 +189,11 @@ fn sync_init_panic_before_ack_is_a_typed_init_failure() {
 
     let outcome = node.spawn_sync(spec);
     match outcome {
-        Err(SpawnProcessError::InitFailed { reason }) => assert!(
-            reason.contains("rust_panic"),
-            "the init failure reason should name rust_panic, got {reason:?}"
+        Err(SpawnProcessError::InitFailed { reason }) => assert_eq!(
+            reason.decode::<RustPanic>(),
+            Ok(RustPanic {
+                message: Bytes(b"kaboom in fiber init".to_vec())
+            })
         ),
         other => panic!("a pre-ack panic must be InitFailed, got {other:?}"),
     }

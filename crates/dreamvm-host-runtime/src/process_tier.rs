@@ -55,7 +55,7 @@ use dreamvm_fiber::{
 
 use crate::node::SpawnProcessError;
 use dreamvm_messaging::{Delivery, classify};
-use dreamvm_nif::{Decode, Encode, encode_to_term};
+use dreamvm_nif::{Decode, Encode, OwnedTerm, encode_to_term};
 use dreamvm_node_substrate::HostOp;
 use dreamvm_process::{ExitReason, SpawnOpts};
 use dreamvm_rust_process::{RustProcess, spawn_rust_process};
@@ -124,16 +124,16 @@ impl ExitReasonExt for ExitReason {
     }
 }
 
-/// Render an [`ExitReason`] to the detached `Term` a
-/// [`HostOp::TerminateLocal`] carries as the abnormal reason. The two sentinels
-/// map to their message atoms (`normal` / `killed`); an abnormal term is
-/// detached so it is safe to cross the host-op hop to the scheduler thread.
-fn exit_reason_to_term(r: ExitReason) -> Term {
-    match r {
+/// Detach an [`ExitReason`] into the public owned term shared by the init-ACK
+/// and process-exit paths. The two sentinels map to their message atoms
+/// (`normal` / `killed`).
+fn exit_reason_to_owned(r: ExitReason) -> OwnedTerm {
+    let term = match r {
         ExitReason::Normal => Term::atom(Atom::known("normal")),
         ExitReason::Kill => Term::atom(Atom::known("killed")),
-        ExitReason::Abnormal(t) => OffHeapTerm::detach(&t).into_term(),
-    }
+        ExitReason::Abnormal(t) => t,
+    };
+    OwnedTerm::from_raw(&term)
 }
 
 // ---------------------------------------------------------------------------
@@ -147,8 +147,8 @@ pub(crate) enum InitAck {
     Ready,
     /// The body raised (or panicked) BEFORE acking init: a typed init failure,
     /// distinguished from a running child that crashed (`proc_lib`'s
-    /// init-failure-vs-crash distinction). `reason` is the rendered reason.
-    Failed(String),
+    /// init-failure-vs-crash distinction). `reason` is the exact BEAM reason.
+    Failed(OwnedTerm),
 }
 
 /// A fire-once latch over the init-ACK sender, shared between the ctx (which
@@ -350,11 +350,8 @@ fn finalize(
             None
         }
         Err(fault) => {
-            let (reason_term, rendered) = match fault {
-                TaskFault::Exit(r) => {
-                    let rendered = render_exit_reason(&r);
-                    (exit_reason_to_term(r), rendered)
-                }
+            let reason = match fault {
+                TaskFault::Exit(r) => exit_reason_to_owned(r),
                 TaskFault::Panic(msg) => {
                     // Loud, like the supervised host watcher: a native-process
                     // panic is never silent.
@@ -363,31 +360,19 @@ fn finalize(
                         payload = %msg,
                         "native tier process panicked; exiting {{rust_panic, Msg}}"
                     );
-                    (
-                        dreamvm_resources::rust_panic_reason(&msg),
-                        format!("rust_panic: {msg}"),
-                    )
+                    OwnedTerm::from_raw(&dreamvm_resources::rust_panic_reason(&msg))
                 }
             };
             // Pre-ack -> InitFailed to the spawner (no-op if already acked, i.e.
             // a post-ack fault, which instead reaches peers via the exit below).
-            latch.fire(InitAck::Failed(rendered));
-            Some(reason_term)
+            latch.fire(InitAck::Failed(reason.clone()));
+            Some(reason.into_raw())
         }
     };
     let _ = host_op_tx.send(HostOp::TerminateLocal {
         pid: pid.clone(),
         reason,
     });
-}
-
-/// Render an [`ExitReason`] to the string carried in [`InitAck::Failed`].
-fn render_exit_reason(r: &ExitReason) -> String {
-    match r {
-        ExitReason::Normal => "normal".to_owned(),
-        ExitReason::Kill => "killed".to_owned(),
-        ExitReason::Abnormal(t) => format!("{t:?}"),
-    }
 }
 
 /// Drive an async-tier body to completion inside its own tokio task, catching a
@@ -831,8 +816,9 @@ pub(crate) fn sync_spawn_factory(
                 // Pre-ack Err -> typed InitFailed (idempotent: a no-op if a
                 // receive verb already acked, i.e. a post-ack Err); the abnormal
                 // exit reaches links/monitors via the FiberOutcome::Err.
-                done_latch.fire(InitAck::Failed(render_exit_reason(&reason)));
-                exit_outcome(exit_reason_to_term(reason))
+                let reason = exit_reason_to_owned(reason);
+                done_latch.fire(InitAck::Failed(reason.clone()));
+                exit_outcome(reason.into_raw())
             }
         }
     })

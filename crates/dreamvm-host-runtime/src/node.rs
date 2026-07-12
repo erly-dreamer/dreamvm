@@ -34,7 +34,8 @@ use std::time::Duration;
 use dreamvm_messaging::{Dest, DestError, IntoDest, ReplyHost, Request};
 use dreamvm_nif::imports::{BeamImportRegistration, ImportHost, ImportInfraError};
 use dreamvm_nif::{
-    ConvError, Decode, Encode, OwnedTerm, TermRef, encode_owned_to_term, encode_to_term,
+    BeamException, ConvError, Decode, Encode, ExceptionClass, OwnedTerm, TermRef,
+    encode_owned_to_term, encode_to_term,
 };
 use dreamvm_node_substrate::{EvalDispatchError, EvalHandle, SendDest};
 use dreamvm_process::CompletionSender;
@@ -60,14 +61,9 @@ pub enum EvalError {
     /// The caller-supplied timeout elapsed before a reply arrived. The runner
     /// has been cancelled (killed).
     Timeout,
-    /// The MFA raised: the runner's outcome was `{'EXIT', Reason}` (OTP `catch`
-    /// semantics). `reason` is the rendered reason term. (A function that
-    /// legitimately RETURNS `{'EXIT', _}` is indistinguishable from a crash --
-    /// exactly OTP's `catch` ambiguity.)
-    Crashed {
-        /// The rendered `Reason` of the `{'EXIT', Reason}` outcome.
-        reason: String,
-    },
+    /// The MFA raised. Class, reason, and stacktrace are preserved as detached
+    /// BEAM values.
+    Raised(BeamException),
     /// The reply arrived but did not decode into the requested Rust type.
     Decode(ConvError),
     /// The VM reply did not have the protocol shape required by the operation.
@@ -82,7 +78,7 @@ impl std::fmt::Display for EvalError {
         match self {
             Self::Dispatch(e) => write!(f, "eval dispatch failed: {e}"),
             Self::Timeout => write!(f, "eval timed out (runner cancelled)"),
-            Self::Crashed { reason } => write!(f, "eval crashed: {reason}"),
+            Self::Raised(exception) => write!(f, "eval raised {exception}"),
             Self::Decode(error) => write!(f, "eval reply decode failed: {error}"),
             Self::InvalidReply(detail) => write!(f, "invalid eval reply: {detail}"),
             Self::Closed => write!(f, "eval reply channel closed with no value"),
@@ -94,6 +90,7 @@ impl std::error::Error for EvalError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Dispatch(error) => Some(error),
+            Self::Raised(exception) => Some(exception),
             Self::Decode(error) => Some(error),
             _ => None,
         }
@@ -131,7 +128,7 @@ impl Node {
     ///
     /// Backpressure-aware: awaits ingress capacity before the eval is queued. On
     /// timeout the runner is cancelled (killed) and [`EvalError::Timeout`] is
-    /// returned; a raise surfaces as [`EvalError::Crashed`].
+    /// returned; a raise surfaces as [`EvalError::Raised`].
     pub async fn eval<T: Decode, A: Encode>(
         &self,
         module: &str,
@@ -145,9 +142,8 @@ impl Node {
         T::decode(TermRef::new(&outcome)).map_err(EvalError::Decode)
     }
 
-    /// The eval flow returning the raw OUTCOME term (not decoded): mint alias,
-    /// request, await under `timeout`, and unwrap `{Ref, Outcome}` (mapping the
-    /// `{'EXIT', Reason}` crash shape to [`EvalError::Crashed`]). Backs both
+    /// The eval flow returning the raw success value (not decoded): mint alias,
+    /// request, await under `timeout`, and decode the tagged eval wire. Backs both
     /// [`Self::eval`] (which then decodes) and the `{global,_}`/`{via,_,_}`
     /// resolver (which inspects the outcome for a pid). Args are pre-built terms.
     async fn eval_outcome(
@@ -366,32 +362,6 @@ impl Node {
             EvalError::InvalidReply(format!("erlang:load_module/2 failed: {loaded:?}"))
         })?;
         Ok(name)
-    }
-
-    /// Blocking eval returning the RAW outcome term (the [`ImportHost`] seam,
-    /// v0.8 C4). Mirrors [`Self::eval_blocking`] but hands back the outcome
-    /// undecoded AND unclassified -- crash shapes included -- so the import
-    /// boundary can classify `undef` STRUCTURALLY from the reason term rather
-    /// than from a rendered string. `args` are already-built (and detached)
-    /// terms.
-    fn eval_blocking_raw(
-        &self,
-        module: &str,
-        function: &str,
-        args: Vec<Term>,
-    ) -> Result<Term, EvalError> {
-        let alias = self.eval.mint_alias();
-        let (tx, rx) = tokio::sync::oneshot::channel::<Term>();
-        let sender = CompletionSender::new(move |term| {
-            let _ = tx.send(term);
-        });
-        self.eval
-            .try_request(alias, sender, mfa_atom(module), mfa_atom(function), args)
-            .map_err(EvalError::Dispatch)?;
-        match rx.blocking_recv() {
-            Ok(reply) => unwrap_reply(&reply),
-            Err(_closed) => Err(EvalError::Closed),
-        }
     }
 
     /// `gen_call` an EXISTING process and decode its reply, awaiting for at most
@@ -944,11 +914,10 @@ pub enum SpawnProcessError {
     /// setup error building the process).
     Spawn(ChildSpawnError),
     /// The body raised or panicked BEFORE acking init: a typed init failure,
-    /// distinct from a running child that crashed. `reason` is the rendered
-    /// exit/panic reason.
+    /// distinct from a running child that crashed.
     InitFailed {
-        /// The rendered reason the body failed init with.
-        reason: String,
+        /// The exact BEAM reason the body failed init with.
+        reason: OwnedTerm,
     },
     /// The init timeout elapsed before the body acked. The pid has been killed.
     InitTimeout,
@@ -963,7 +932,7 @@ impl std::fmt::Display for SpawnProcessError {
         match self {
             Self::SchedulerGone => write!(f, "spawn scheduler channel closed"),
             Self::Spawn(error) => write!(f, "tier process spawn failed: {error}"),
-            Self::InitFailed { reason } => write!(f, "tier process init failed: {reason}"),
+            Self::InitFailed { reason } => write!(f, "tier process init failed: {reason:?}"),
             Self::InitTimeout => write!(f, "tier process init timed out (pid killed)"),
             Self::PoolSaturated => write!(f, "thread tier pool saturated"),
         }
@@ -1257,20 +1226,25 @@ impl ImportHost for Node {
             .iter()
             .map(|t| OffHeapTerm::detach(t).into_term())
             .collect();
-        let outcome = self
-            .eval_blocking_raw(reg.module, reg.function, detached)
-            .map_err(eval_error_to_infra)?;
-        classify_import_outcome(outcome, reg)
+        self.eval_blocking_detached_terms(reg.module, reg.function, detached)
+            .map_err(|error| eval_error_to_infra(error, reg))
     }
 }
 
-/// Map a `Node` eval TRANSPORT failure onto the import-boundary error. Crash
-/// shapes never take this path -- [`Node::eval_blocking_raw`] hands them back
-/// as terms for [`classify_import_outcome`] to classify structurally.
-fn eval_error_to_infra(e: EvalError) -> ImportInfraError {
+/// Map a `Node` eval failure onto the import boundary. An `error:undef` whose
+/// first stack frame names the registered target is the stale-import case;
+/// deeper undef exceptions remain the callee's own failure.
+fn eval_error_to_infra(e: EvalError, reg: &BeamImportRegistration) -> ImportInfraError {
     match e {
         EvalError::Timeout => ImportInfraError::Timeout,
-        EvalError::Crashed { reason } => ImportInfraError::Crashed { reason },
+        EvalError::Raised(exception) if undef_names_target(&exception, reg) => {
+            ImportInfraError::Undef {
+                module: reg.module.to_string(),
+                function: reg.function.to_string(),
+                arity: reg.arity,
+            }
+        }
+        EvalError::Raised(exception) => ImportInfraError::Raised(exception),
         EvalError::Dispatch(source) => ImportInfraError::Dispatch {
             source: Box::new(source),
         },
@@ -1280,53 +1254,16 @@ fn eval_error_to_infra(e: EvalError) -> ImportInfraError {
     }
 }
 
-/// Classify a raw import outcome: a non-crash term passes through for the
-/// generated wrapper to decode; an `{'EXIT', Reason}` crash becomes the
-/// BEAM-shaped boundary error. `undef` is recognized STRUCTURALLY -- the
-/// reason is `{undef, [{M, F, _, _} | _]}` naming the import's OWN target --
-/// never by string matching (`"undefined"` inside an unrelated reason must
-/// stay a [`ImportInfraError::Crashed`], and a callee that itself hit an
-/// `undef` deeper in its call chain is the callee's crash, not a stale
-/// import target).
-fn classify_import_outcome(
-    outcome: Term,
-    reg: &BeamImportRegistration,
-) -> Result<Term, ImportInfraError> {
-    let reason = {
-        let ReprView::Tuple(elems) = outcome.view() else {
-            return Ok(outcome);
-        };
-        if elems.len() != 2
-            || !matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "EXIT")
-        {
-            return Ok(outcome);
-        }
-        elems[1].clone()
-    };
-    if undef_names_target(&reason, reg) {
-        return Err(ImportInfraError::Undef {
-            module: reg.module.to_string(),
-            function: reg.function.to_string(),
-            arity: reg.arity,
-        });
-    }
-    Err(ImportInfraError::Crashed {
-        reason: format!("{reason:?}"),
-    })
-}
-
-/// Whether `reason` is `{undef, [{M, F, _ArgsOrArity, _} | _]}` with the head
-/// stacktrace entry naming the import's own target `M:F`.
-fn undef_names_target(reason: &Term, reg: &BeamImportRegistration) -> bool {
-    let ReprView::Tuple(parts) = reason.view() else {
-        return false;
-    };
-    if parts.len() != 2
-        || !matches!(parts[0].view(), ReprView::Atom(a) if a.atom().as_str() == "undef")
+/// Whether an exception is `error:undef` with a first stacktrace frame naming
+/// the import's own target `M:F`.
+fn undef_names_target(exception: &BeamException, reg: &BeamImportRegistration) -> bool {
+    if exception.class != ExceptionClass::Error
+        || !matches!(exception.reason.borrow().raw().view(), ReprView::Atom(a)
+            if a.atom().as_str() == "undef")
     {
         return false;
     }
-    let ReprView::Cons(head, _tail) = parts[1].view() else {
+    let ReprView::Cons(head, _tail) = exception.stacktrace.borrow().raw().view() else {
         return false;
     };
     let ReprView::Tuple(entry) = head.view() else {
@@ -1347,25 +1284,42 @@ fn encode_args<A: Encode>(args: &[A]) -> Vec<Term> {
         .collect()
 }
 
-/// Unwrap a `{Ref, Outcome}` eval reply to its `Outcome` term, crash shapes
-/// included (the import boundary classifies those itself, structurally).
-fn unwrap_reply(reply: &Term) -> Result<Term, EvalError> {
-    match reply.view() {
-        ReprView::Tuple(elems) if elems.len() == 2 => Ok(elems[1].clone()),
-        other => Err(EvalError::InvalidReply(format!(
-            "eval reply was not {{Ref, Outcome}}: {other:?}"
-        ))),
+/// Decode the internal eval wire: `{Ref, {return, Value}}` or
+/// `{Ref, {raise, Class, Reason, Stacktrace}}`.
+fn outcome_of(reply: &Term) -> Result<Term, EvalError> {
+    let ReprView::Tuple(outer) = reply.view() else {
+        return Err(invalid_eval_reply(reply));
+    };
+    if outer.len() != 2 {
+        return Err(invalid_eval_reply(reply));
+    }
+    let ReprView::Tuple(wire) = outer[1].view() else {
+        return Err(invalid_eval_reply(reply));
+    };
+    match wire {
+        [tag, value] if is_atom(tag, "return") => Ok(value.clone()),
+        [tag, class, reason, stacktrace] if is_atom(tag, "raise") => {
+            let class = match class.view() {
+                ReprView::Atom(atom) => match atom.atom().as_str() {
+                    "error" => ExceptionClass::Error,
+                    "exit" => ExceptionClass::Exit,
+                    "throw" => ExceptionClass::Throw,
+                    _ => return Err(invalid_eval_reply(reply)),
+                },
+                _ => return Err(invalid_eval_reply(reply)),
+            };
+            Err(EvalError::Raised(BeamException {
+                class,
+                reason: OwnedTerm::from_raw(reason),
+                stacktrace: OwnedTerm::from_raw(stacktrace),
+            }))
+        }
+        _ => Err(invalid_eval_reply(reply)),
     }
 }
 
-/// Unwrap a `{Ref, Outcome}` eval reply to its `Outcome` term, mapping the
-/// `{'EXIT', Reason}` crash shape to [`EvalError::Crashed`].
-fn outcome_of(reply: &Term) -> Result<Term, EvalError> {
-    let outcome = unwrap_reply(reply)?;
-    if let Some(reason) = exit_reason(&outcome) {
-        return Err(EvalError::Crashed { reason });
-    }
-    Ok(outcome)
+fn invalid_eval_reply(reply: &Term) -> EvalError {
+    EvalError::InvalidReply(format!("expected tagged eval reply, got {reply:?}"))
 }
 
 /// Unwrap + decode a `{Ref, Outcome}` eval reply into `T` (the blocking eval
@@ -1373,21 +1327,6 @@ fn outcome_of(reply: &Term) -> Result<Term, EvalError> {
 fn decode_reply<T: Decode>(reply: &Term) -> Result<T, EvalError> {
     let outcome = outcome_of(reply)?;
     T::decode(TermRef::new(&outcome)).map_err(EvalError::Decode)
-}
-
-/// If `outcome` is the OTP-`catch` crash shape `{'EXIT', Reason}`, render
-/// `Reason`; otherwise `None`.
-fn exit_reason(outcome: &Term) -> Option<String> {
-    let ReprView::Tuple(elems) = outcome.view() else {
-        return None;
-    };
-    if elems.len() != 2 {
-        return None;
-    }
-    match elems[0].view() {
-        ReprView::Atom(a) if a.atom().as_str() == "EXIT" => Some(format!("{:?}", elems[1])),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

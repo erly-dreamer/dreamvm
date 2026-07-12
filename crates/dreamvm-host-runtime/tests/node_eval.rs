@@ -20,7 +20,9 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{EvalError, HeadlessVm};
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_nif::ExceptionClass;
 use dreamvm_sched::Scheduler;
+use dreamvm_term::ReprView;
 
 fn erlc_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
@@ -46,7 +48,7 @@ const PROBE_SRC: &str = "\
 -module(node_eval_probe).
 -export([add/2, boom/0, stuck/0]).
 add(A, B) -> A + B.
-boom() -> erlang:exit(byebye).
+boom() -> erlang:error(byebye).
 stuck() -> receive after infinity -> ok end.
 ";
 
@@ -102,7 +104,7 @@ fn eval_blocking_runs_a_real_mfa_and_decodes_the_value() {
 }
 
 #[test]
-fn eval_blocking_surfaces_a_crash_as_a_typed_error() {
+fn eval_blocking_preserves_exception_class_reason_and_stacktrace() {
     let Some(erlc) = erlc_path() else {
         eprintln!("skip: pinned erlc not installed");
         return;
@@ -110,19 +112,25 @@ fn eval_blocking_surfaces_a_crash_as_a_typed_error() {
     let dir = unique_tmpdir("blocking-crash");
     let vm = boot(&dir, &erlc);
 
-    // boom() raises: the runner's {'EXIT', byebye} surfaces as EvalError::Crashed
-    // through the same reply route.
+    // boom() raises error:byebye. The public error retains all three BEAM
+    // exception fields rather than rendering the exit reason to a string.
     let outcome: Result<i64, EvalError> =
         vm.node()
             .eval_blocking("node_eval_probe", "boom", &[] as &[i64]);
     match outcome {
-        Err(EvalError::Crashed { reason }) => {
+        Err(EvalError::Raised(exception)) => {
+            assert_eq!(exception.class, ExceptionClass::Error);
+            let reason: erly_symbols::Atom = exception.reason.decode().expect("atom reason");
+            assert_eq!(reason.as_str(), "byebye");
             assert!(
-                reason.contains("byebye"),
-                "reason should name byebye: {reason}"
+                matches!(
+                    exception.stacktrace.borrow().raw().view(),
+                    ReprView::Cons(..)
+                ),
+                "error-class eval should preserve a non-empty stacktrace"
             );
         }
-        other => panic!("expected EvalError::Crashed, got {other:?}"),
+        other => panic!("expected EvalError::Raised, got {other:?}"),
     }
 
     drop(vm);

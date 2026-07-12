@@ -410,10 +410,9 @@ pub enum ApplyResultRoute {
     /// A transient applier whose outcome is intentionally ignored: the
     /// `erl_tracer` `trace/5` callback returns `ok`, which OTP discards.
     Discard,
-    /// Off-VM `eval` ([`HostOp::Eval`]): route the runner's outcome `{Ref,
-    /// Outcome}` through the channel alias `alias` to the waiting off-VM caller
-    /// (v0.8 C3). `Outcome` is the return value, or `{'EXIT', Reason}` on a raise
-    /// (OTP `catch`). Delivering it takes (and thereby unregisters) the channel
+    /// Off-VM `eval` ([`HostOp::Eval`]): route the runner's tagged return or
+    /// raised-exception outcome through the channel alias `alias` to the waiting
+    /// off-VM caller. Delivering it takes (and thereby unregisters) the channel
     /// alias, so a late reply after a cancel drops silently. `alias` also keys
     /// the [`SchedulerIo::eval_runners`] bookkeeping cleared here.
     EvalAlias {

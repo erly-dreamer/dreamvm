@@ -13,7 +13,7 @@ use dreamvm_host_runtime::{
     ExitReason, ExitReasonExt, HeadlessVm, ProcessSpec, RecvTimeout, SpawnProcessError,
 };
 use dreamvm_messaging::{Delivery, Request};
-use dreamvm_nif::{Decode, Encode};
+use dreamvm_nif::{Bytes, Decode, Encode};
 use dreamvm_sched::Scheduler;
 use erly_symbols::Atom;
 
@@ -34,6 +34,18 @@ fn vm_with_ceiling(ceiling: usize) -> HeadlessVm {
 struct MulReq {
     a: i64,
     b: i64,
+}
+
+#[derive(Debug, PartialEq, Eq, Encode, Decode)]
+#[term(tuple)]
+struct InitFailure {
+    code: u64,
+}
+
+#[derive(Debug, PartialEq, Eq, Decode)]
+#[term(tuple)]
+struct RustPanic {
+    message: Bytes,
 }
 
 #[test]
@@ -164,15 +176,35 @@ fn thread_body_err_before_ack_is_a_typed_init_failure() {
     // The exit contract holds on the thread tier too: an Err before ack is a
     // typed InitFailed (P3), and the permit is returned.
     let spec = ProcessSpec::thread(atom("bad_thread_init"), |_ctx| {
-        Err(ExitReason::stop("nope".to_owned()))
+        Err(ExitReason::stop(InitFailure { code: 42 }))
     });
-    assert!(
-        matches!(
-            node.spawn_thread(spec),
-            Err(SpawnProcessError::InitFailed { .. })
+    match node.spawn_thread(spec) {
+        Err(SpawnProcessError::InitFailed { reason }) => {
+            assert_eq!(reason.decode::<InitFailure>(), Ok(InitFailure { code: 42 }))
+        }
+        other => panic!("a thread body Err before ack must be InitFailed, got {other:?}"),
+    }
+
+    drop(vm);
+}
+
+#[test]
+fn thread_body_panic_before_ack_preserves_the_rust_panic_reason() {
+    let vm = vm_with_ceiling(4);
+    let node = vm.node().clone();
+
+    let spec = ProcessSpec::thread(atom("panic_thread_init"), |_ctx| {
+        panic!("kaboom in thread init");
+    });
+    match node.spawn_thread(spec) {
+        Err(SpawnProcessError::InitFailed { reason }) => assert_eq!(
+            reason.decode::<RustPanic>(),
+            Ok(RustPanic {
+                message: Bytes(b"kaboom in thread init".to_vec())
+            })
         ),
-        "a thread body Err before ack must be InitFailed"
-    );
+        other => panic!("a pre-ack thread panic must be InitFailed, got {other:?}"),
+    }
 
     drop(vm);
 }

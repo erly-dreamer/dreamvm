@@ -394,10 +394,10 @@ pub enum HostOp {
     /// [`Self::ApplyMfaNative`] hands its one-shot sender off under a token -- the
     /// [`EvalHandle`](crate::EvalHandle) deposits it in the scheduler's eval
     /// registry keyed by `alias` BEFORE pushing this op; the drain pops it back
-    /// out, registers the channel alias, and spawns the runner. The reply term is
-    /// `{Ref, Outcome}` where `Outcome` is the return value, or `{'EXIT', Reason}`
-    /// on a raise (OTP `catch` semantics; a crash and a legitimate `{'EXIT', _}`
-    /// return are indistinguishable, exactly as [`Self::ApplyMfaNative`]).
+    /// out, registers the channel alias, and spawns the runner. The reply is
+    /// `{Ref, {return, Value}}` or
+    /// `{Ref, {raise, Class, Reason, Stacktrace}}`; unlike OTP `catch`, a
+    /// legitimate `{'EXIT', _}` return is therefore not confused with a raise.
     Eval {
         /// The caller-minted channel-alias ref: the reply route AND the cancel
         /// key. Correlates to the `CompletionSender` deposited in the eval

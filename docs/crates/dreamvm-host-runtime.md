@@ -825,14 +825,13 @@ and enqueues it to `HostEvent.subscriber`'s mailbox.
 - **`node.rs` -- `Node`**: the off-VM caller's typed door into a
   running VM -- the ergonomic, `Encode`/`Decode` surface over the raw
   `Scheduler::eval_handle()` `EvalHandle`. Cheap-clone, `Send`.
-  - `Node::eval` (async): encodes the args through the codec, mints a
-    channel alias, awaits ingress capacity (the A4 bounded-lane
-    backpressure), then awaits the reply under a caller timeout,
-    cancelling + killing the runner on expiry. `Node::eval_blocking`
-    is the thread-tier twin (plain blocking receive, no timeout). Both
-    decode `{Ref, Outcome}` into the requested Rust type and map the
-    `{'EXIT', Reason}` OTP-`catch` crash shape to `EvalError::Crashed`
-    (the same value/crash ambiguity `HostOp::ApplyMfaNative` carries).
+  - `Node::eval` encodes arguments through the codec, awaits bounded
+    ingress capacity, and cancels the transient runner if the caller's
+    timeout expires. `Node::eval_blocking` is the blocking counterpart.
+    The internal reply distinguishes `{return, Value}` from
+    `{raise, Class, Reason, Stacktrace}`, so `EvalError::Raised` retains
+    the BEAM exception fields as detached values without confusing a
+    returned tuple for an exception.
   - `Node::call<R: Request>` / `call_blocking`: builds the OTP 24+
     alias-form `{'$gen_call', {From, [alias|Ref]}, encode(Req)}`
     envelope (`HostOp::Call` registers the reply channel alias then
@@ -857,19 +856,6 @@ and enqueues it to `HostEvent.subscriber`'s mailbox.
   (local -> `SendDest::LocalAliasRef` through the alias registry; remote
   -> dist `DOP_ALIAS_SEND`); a bare-Mref tag keeps its pid delivery (the
   C2-pinned in-scheduler `gen_server:call` shape, untouched).
-- **Deferred to a further C3 follow-on, gated on ONE enabler**:
-  `Node::spawn_gen_server`, the `{global,_}`/`{via,_,_}` resolver (via
-  `Mod:whereis_name` eval), the `dreamvm-test` facade cluster
-  (`assert_received`/`assert_no_message`/`drain`/`vm.kill`), and the
-  eval/call bench + the idle-wake `Notify` + the `06-imports` re-pin.
-  The shared enabler: `HeadlessVm` must run its scheduler thread UNDER a
-  tokio runtime (`Handle::enter()`). Today it drives pure BEAM only, so
-  a gen_server drive task has no runtime (spawn), `do_park_for_io`'s
-  `tokio::select` on an ingress `Notify` is unreachable (it falls back
-  to the `thread::sleep` backstop -- so the Notify would not help
-  latency, and a wall bench is backstop-dominated), and async BIFs run
-  inline. Landing the runtime enabler unblocks all four at once.
-
 ## v0.8: embedded mode -- `Dream`/`DreamConfig`/`stop` (E7)
 
 The public embedding surface (`14-embedding.md`): DREAM as a crate a Rust
