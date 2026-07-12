@@ -29,6 +29,19 @@ defects and warts.
   cannot `GenServer.call` one, and cannot reach `Node`/imports/timers.
   VERIFIED: zero `spawn_gen_server|install_rust_host` call sites in
   `dreamvm-cli`/`dreamvm`; `dreamvm_mod.rs` is 4 read-only BIFs.
+  - **CORRECTION (2026-07-12, orchestrator): the daemon DOES install
+    native hosts** -- `install_native_file_server_2` /
+    `install_native_erpc_host` / `install_native_io_host` /
+    `install_native_code_host` all run at daemon boot with
+    `&mut Scheduler` (daemon_cmd.rs ~2709). So the boot-time seam
+    EXISTS and works; what is missing is narrower and more precise:
+    (a) no USER-FACING spawn path (no native-spawn BIF, no
+    `DreamVM.Native` child-spec shim, no child-type registry), and
+    (b) the daemon retains no `Node`/`spawn_child_sender` handle after
+    boot, so nothing can spawn a native process AFTER startup. The
+    unblocking work is therefore an EXTENSION of a working pattern,
+    not a new bridge: register the C1 child-spawn seam at daemon boot,
+    expose it through a spawn BIF + the Elixir shim + a type registry.
   - **Corollary: the `Env` facade has NO production home.** `#[bif]`
     offers `wants_process` (-> `&Pid`, `&mut ProcessTable`) but no
     `wants_env`. EVERY `Env::new_bif` call site in the workspace is
