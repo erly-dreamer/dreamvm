@@ -433,9 +433,10 @@ impl ProcessSpec {
     /// A Home 3 async task that IS a pid: `|ctx| async move { .. }`. The body
     /// runs as a tokio task, waits on its mailbox with `ctx.recv().await`, and
     /// returns `Result<(), ExitReason>` (the closure's return value IS the exit
-    /// reason). `name` is the process label (watchdog attribution, and the OS
-    /// thread name for the thread tier); the process is addressed by the pid
-    /// [`Node::spawn_async`](crate::Node) returns.
+    /// reason). `name` is registered so the process is addressable by name
+    /// (`Node::call(name, ..)`) as well as by the pid
+    /// [`Node::spawn_async`](crate::Node) returns; it is also the watchdog label
+    /// and the OS thread name for the thread tier.
     pub fn async_fn<F, Fut>(name: Atom, body: F) -> Self
     where
         F: FnOnce(AsyncCtx) -> Fut + Send + 'static,
@@ -500,13 +501,21 @@ impl ProcessSpec {
 // The spawn factory (runs on the scheduler thread)
 // ---------------------------------------------------------------------------
 
-/// Mint the tier pid, set `trap_exit` + the optional parent link, install the
-/// bridge host so the scheduler drives its mailbox, and hand back the pid and
-/// the host-op sender. The shared scheduler-thread setup both tier factories run
-/// before launching their task/thread.
+/// Mint the tier pid, register its `name` for addressability, set `trap_exit` +
+/// the optional parent link, install the bridge host so the scheduler drives its
+/// mailbox, and hand back the pid and the host-op sender. The shared
+/// scheduler-thread setup both tier factories run before launching their
+/// task/thread.
+///
+/// The `name` is registered so a caller can address the process by name
+/// (`Node::call(name, ..)`), the same way `spawn_gen_server` registers its
+/// service name -- and, like it, a name collision is non-fatal (the process
+/// still runs, addressable by its pid), matching `gen_server:init_it`'s
+/// leniency.
 fn install_tier_bridge(
     sched: &mut Scheduler,
     bridge: TaskBridge,
+    name: &Atom,
     link_to_parent: &Option<ErlPid>,
     trap_exit: bool,
 ) -> (ErlPid, StdSender<HostOp>) {
@@ -517,6 +526,10 @@ fn install_tier_bridge(
     if let Some(parent) = link_to_parent {
         sched.process_table_mut().link(&pid, parent);
     }
+    let name_idx = dreamvm_term::AtomIndex::pack(name.clone(), 0, 0);
+    let _ = sched
+        .process_table_mut()
+        .register_name(name_idx, pid.clone());
     sched.install_rust_host(Box::new(host));
     let host_op_tx = sched.host_op_sender();
     (pid, host_op_tx)
@@ -540,6 +553,7 @@ pub(crate) fn async_spawn_factory(
             let (pid, host_op_tx) = install_tier_bridge(
                 sched,
                 TaskBridge::Async(inbound_tx),
+                &name,
                 &link_to_parent,
                 trap_exit,
             );
@@ -618,6 +632,7 @@ pub(crate) fn thread_spawn_factory(
             let (pid, host_op_tx) = install_tier_bridge(
                 sched,
                 TaskBridge::Thread(Mutex::new(inbound_tx)),
+                &name,
                 &link_to_parent,
                 trap_exit,
             );

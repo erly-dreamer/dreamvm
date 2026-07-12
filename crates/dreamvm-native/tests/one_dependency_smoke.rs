@@ -105,6 +105,21 @@ mod author_surface {
     type NamesChildSpawnError = ChildSpawnError;
     type NamesSupervisedChildSpec = SupervisedChildSpec;
 
+    // D1/D2: the async + thread process tiers (the bare, non-gen_server homes).
+    type NamesProcessSpec = ProcessSpec;
+    type NamesAsyncCtx = AsyncCtx;
+    type NamesThreadCtx = ThreadCtx;
+    type NamesRecvTimeout = RecvTimeout;
+    type NamesExitReason = ExitReason;
+    type NamesSpawnProcessError = SpawnProcessError;
+    fn names_exit_reason_ext<R: ExitReasonExt>() {}
+
+    fn names_tier_spawns() {
+        // The tier spawn entry points resolve through the prelude `Node`.
+        let _async = Node::spawn_async;
+        let _thread = Node::spawn_thread;
+    }
+
     fn names_spawn_entry_points() {
         // `spawn_supervisor` is a concrete fn item -- binding it proves the
         // symbol resolves through the prelude. (`spawn_gen_server` is exercised

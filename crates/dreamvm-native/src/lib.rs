@@ -117,8 +117,24 @@ pub mod process {
     //! The process homes: supervised gen_server + supervisor (from
     //! `dreamvm-host-runtime` + the erly cores).
     //!
-    //! **Stability: experimental.** The C1/C2b service home; the async / thread
-    //! / fiber tiers (Phase D) are still to come.
+    //! **Stability: experimental.** The C1/C2b service home + the D1/D2 async
+    //! and thread tiers; the fiber tier (D3) is still to come.
+    //!
+    //! ## The bare process tiers (async + thread)
+    //!
+    //! For a native process that is NOT gen_server-shaped -- an I/O fan-out loop,
+    //! a blocking-C-library driver -- reach for [`ProcessSpec`]. `async_fn` is a
+    //! Home 3 tokio task, `thread` a Home 4 bounded-pool OS thread; both IS a pid
+    //! with the full mailbox, links, monitors, and supervision. The body waits on
+    //! its mailbox ([`AsyncCtx`] / [`ThreadCtx`]: `recv` into a
+    //! [`Delivery`](crate::messaging::Delivery), the thread tier adding
+    //! [`recv_timeout`](ThreadCtx::recv_timeout) / [`RecvTimeout`]) and answers a
+    //! `Delivery::Call` off-`Env` via
+    //! [`reply_via`](crate::messaging::ReplyTo::reply_via) + a captured [`Node`].
+    //! The body returns `Result<(), `[`ExitReason`]`>` -- the closure's return IS
+    //! the exit reason ([`ExitReasonExt`] adds `shutdown`/`stop`). Spawn through
+    //! [`Node::spawn_async`] / [`Node::spawn_thread`] (a
+    //! [`SpawnProcessError`] on init failure / timeout / a saturated pool).
     //!
     //! ## Typed callbacks (reach for these first)
     //!
@@ -150,9 +166,10 @@ pub mod process {
     //! handle (increment C3) in production -- the SDK re-exports the types so
     //! a factory closure can be spelled, but does not own VM construction.
     pub use dreamvm_host_runtime::{
-        CallError, ChildFactory, EvalError, ForeignReply, Node, SendError, SpawnError,
-        SupervisedChildSpec, TypedCallReply, TypedGenServer, spawn_gen_server, spawn_supervisor,
-        spawn_typed_gen_server,
+        AsyncCtx, CallError, ChildFactory, EvalError, ExitReason, ExitReasonExt, ForeignReply,
+        Node, ProcessSpec, RecvTimeout, SendError, SpawnError, SpawnProcessError,
+        SupervisedChildSpec, ThreadCtx, TypedCallReply, TypedGenServer, spawn_gen_server,
+        spawn_supervisor, spawn_typed_gen_server,
     };
     pub use dreamvm_sched::{ChildSpawnError, Scheduler};
     pub use erly_etf::Term as EtfTerm;
@@ -211,10 +228,11 @@ pub mod prelude {
         Delivery, Dest, DestError, IntoDest, ReplyError, ReplyTo, Request, classify,
     };
     pub use crate::process::{
-        Atom, CallReply, CastReply, ChildFactory, ChildSpawnError, ChildSpec, ContinueReply,
-        EtfTerm, ForeignReply, GenCallEnvelope, GenServer, GenServerError, InfoReply, Pid,
-        RestartStrategy, Scheduler, SupervisedChildSpec, SysReply, SystemMessage, Timeout,
-        TimeoutTimer, TimerVerdict, TypedCallReply, TypedGenServer, spawn_gen_server,
+        Atom, AsyncCtx, CallReply, CastReply, ChildFactory, ChildSpawnError, ChildSpec,
+        ContinueReply, EtfTerm, ExitReason, ExitReasonExt, ForeignReply, GenCallEnvelope,
+        GenServer, GenServerError, InfoReply, Pid, ProcessSpec, RecvTimeout, RestartStrategy,
+        Scheduler, SpawnProcessError, SupervisedChildSpec, SysReply, SystemMessage, ThreadCtx,
+        Timeout, TimeoutTimer, TimerVerdict, TypedCallReply, TypedGenServer, spawn_gen_server,
         spawn_supervisor, spawn_typed_gen_server,
     };
     pub use crate::resources::{OnOwnerDown, Resource, resource};
