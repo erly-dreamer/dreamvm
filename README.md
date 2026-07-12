@@ -108,60 +108,67 @@ a BEAM:
 
 ```rust
 use dreamvm_native::embed::{Dream, DreamConfig};
-use dreamvm_native::prelude::*;
 
 fn main() -> anyhow::Result<()> {
     // A BEAM, inside your binary. No install, no release, no sidecar.
-    let dream = Dream::start(DreamConfig::headless())?;
+    let dream = Dream::start(DreamConfig::headless().code_path(otp_root()))?;
     let node = dream.node();
 
-    // Your Rust service, started under a real OTP supervisor. If it
-    // panics, the supervisor restarts it. That is the whole reason to
-    // be here.
-    node.start_supervised("pool_manager", pool_manager_spec())?;
+    // Your Rust service, under a real OTP supervisor. If it panics, the
+    // supervisor restarts it. That is the whole reason to be here.
+    node.spawn_gen_server::<PoolManager>("pool_manager", EtfTerm::Nil)?;
 
-    // Now write some Elixir. At runtime. There is no file on disk, no
-    // erlc, no toolchain installed anywhere: DREAM hosts the Elixir
-    // compiler itself, so compiling a module is just a function call.
-    let source = r#"
-        defmodule Checkout do
-          def run(count) do
-            # And here is the trick. This Elixir is talking to a Rust
-            # process. It does not know that. It cannot know that.
-            {:ok, conn} = GenServer.call(:pool_manager, :checkout)
+    // Compile a module and load it. At runtime. There is no file on disk,
+    // no erlc, and no toolchain installed anywhere on the machine: DREAM
+    // hosts the OTP compiler itself, so this is a function call.
+    node.compile_and_load(CHECKOUT_SRC)?;
 
-            Enum.map(1..count, fn i -> Conn.query(conn, i) end)
-          end
-        end
-    "#;
+    // Call what you just compiled, from Rust, with types on the boundary:
+    // args encoded, reply decoded, and a crash on the far side comes back
+    // as an Err rather than as a dead process.
+    let rows: Vec<Row> = node.eval_blocking("checkout", "run", &[10])?;
 
-    // Code.compile_string/1 hands back [{module, bytecode}], and loads it.
-    let _loaded: Vec<(Atom, Bytes)> =
-        node.eval_blocking("Elixir.Code", "compile_string", &[source])?;
-
-    // Call the Elixir you just wrote, from Rust, with types on the
-    // boundary: the args are encoded, the reply is decoded, and a crash
-    // on the far side comes back as an Err, not as a dead process.
-    let rows: Vec<Row> = node.eval_blocking("Elixir.Checkout", "run", &[10])?;
-
-    println!("{} rows, via Elixir, via Rust, in one process", rows.len());
+    println!("{} rows, via Erlang, via Rust, in one process", rows.len());
 
     dream.stop();
     Ok(())
 }
 ```
 
-Read that path again, because it is the shape of the whole project. Rust
-hosts the VM. Rust writes Elixir into it at runtime, with nothing on disk.
-The Elixir calls back into a supervised Rust process, and the boundary is
-a `GenServer.call` in one direction and a typed `eval_blocking` in the
-other. It is one OS process, one deploy, one place to look when it breaks.
+`CHECKOUT_SRC` is just source. Keep it in a `.erl` file, a `const`, or
+inline it in the Rust -- DREAM does not care, because nothing here goes
+through the filesystem:
 
-Nothing about your existing Rust slows down, because none of it touches
-the VM: you pay a memory floor and some binary size for the machinery you
-linked, and the process-model costs apply only to the things you actually
-put on it. So you can start by supervising one flaky worker, and grow from
-there at your own pace.
+```erlang
+-module(checkout).
+-export([run/1]).
+
+run(Count) ->
+    %% And here is the trick: this Erlang is talking to a Rust process.
+    %% It does not know that. It cannot know that.
+    {ok, Conn} = gen_server:call(pool_manager, checkout),
+    [conn:query(Conn, I) || I <- lists:seq(1, Count)].
+```
+
+Read that path again, because it is the shape of the whole project. Rust
+hosts the VM. Rust compiles a module into it at runtime, with nothing on
+disk. That module calls back into a supervised Rust process, and the
+boundary is a `gen_server:call` in one direction and a typed
+`eval_blocking` in the other. One OS process, one deploy, one place to look
+when it breaks.
+
+Elixir runs here too, and calls into Rust the same way -- `GenServer.call(:pool_manager, :checkout)`
+from an evaluated Elixir expression reaches the same native server. Defining
+an Elixir *module* at runtime additionally needs the `:elixir` application
+started, which the embedded profile does not currently boot; the Erlang path
+above has no such dependency. That seam is real and we would rather point at
+it than paper over it.
+
+Nothing about your existing Rust slows down, because none of it touches the
+VM: you pay a memory floor and some binary size for the machinery you linked,
+and the process-model costs apply only to the things you actually put on it.
+So you can start by supervising one flaky worker, and grow from there at your
+own pace.
 
 ## Status
 
