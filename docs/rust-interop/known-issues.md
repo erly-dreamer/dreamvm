@@ -143,6 +143,16 @@ defects and warts.
   driver should wait-until-dead bounded instead of sample-after-sleep
   -- the class audit owns it. [from: 2026-07-12 covering sweep]
 
+- **peer_start_standard_io: 7th env-fragile member** (2026-07-12):
+  1.0s isolated, FAILED at 60.07s under a saturated sweep -- the
+  suspiciously-round 60s points at an internal wall cap in the peer
+  boot/handshake tripping under contention (the code_reload class
+  signature). The CLASS AUDIT (backlog: right-size every internal
+  differential cap to 10x-isolation + scoped nextest overrides,
+  truncation-aware diffs, wait-until-dead sampling) is now PRIORITY
+  work: at 7 members, each saturated-box integration sweep pays a
+  coin-flip re-run. [from: the D3 inc-6 covering sweep]
+
 - **mnesia_deep truncates under extreme load (a NEW env-fragile
   symptom: self-truncation, not timeout).** On a box saturated by
   concurrent full sweeps, the DREAM escript exited after 9 of ~70
