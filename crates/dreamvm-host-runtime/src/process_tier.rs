@@ -49,6 +49,11 @@ use std::sync::mpsc::{Receiver as StdReceiver, RecvTimeoutError, Sender as StdSe
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use dreamvm_fiber::{
+    Fiber, FiberBuild, FiberFuture, FiberOutcome, exit_outcome, normal_result_term,
+};
+
+use crate::node::SpawnProcessError;
 use dreamvm_messaging::{Delivery, classify};
 use dreamvm_nif::{Decode, Encode, encode_to_term};
 use dreamvm_node_substrate::HostOp;
@@ -67,6 +72,13 @@ type AsyncBody = Box<
 
 /// A body's boxed blocking closure: `FnOnce(ThreadCtx) -> Result<(), ExitReason>`.
 type ThreadBody = Box<dyn FnOnce(ThreadCtx) -> Result<(), ExitReason> + Send>;
+
+/// A fiber body's boxed closure: `FnOnce(&mut Fiber) -> Result<(), ExitReason>`
+/// (Home 2). The body's ONE argument is `&mut Fiber` (03's ownership triangle);
+/// it waits on its mailbox with the `Fiber` receive verbs (`recv` / `recv_for`
+/// / `recv_refs` / `sleep`) and returns `Result<(), ExitReason>` -- the
+/// closure's return IS the exit reason, exactly like the async/thread tiers.
+type SyncBody = Box<dyn for<'y> FnOnce(&mut Fiber<'y>) -> Result<(), ExitReason> + Send>;
 
 // ---------------------------------------------------------------------------
 // ExitReason ergonomics (P1: build the mapping onto the existing type, do not
@@ -421,12 +433,17 @@ pub struct ProcessSpec {
     pub(crate) link_to_parent: Option<ErlPid>,
     pub(crate) trap_exit: bool,
     pub(crate) init_timeout: Option<Duration>,
+    /// The fiber (`sync`) coroutine stack size in bytes; `None` = the corosensei
+    /// default ([`DEFAULT_STACK_BYTES`], 1 MiB). Ignored by the async/thread
+    /// tiers (their stacks are tokio's / the OS's).
+    pub(crate) stack_bytes: Option<usize>,
 }
 
 /// The tier-specific body a [`ProcessSpec`] carries.
 pub(crate) enum SpecKind {
     Async(AsyncBody),
     Thread(ThreadBody),
+    Sync(SyncBody),
 }
 
 impl ProcessSpec {
@@ -448,6 +465,7 @@ impl ProcessSpec {
             link_to_parent: None,
             trap_exit: false,
             init_timeout: None,
+            stack_bytes: None,
         }
     }
 
@@ -469,7 +487,47 @@ impl ProcessSpec {
             link_to_parent: None,
             trap_exit: false,
             init_timeout: None,
+            stack_bytes: None,
         }
+    }
+
+    /// A Home 2 FIBER process that IS a pid (v0.8 D3): `|fib| { .. }`. The body
+    /// runs as blocking-STYLE Rust on a VM-owned coroutine stack, IN the
+    /// scheduler; it waits on its mailbox with the [`Fiber`] receive verbs
+    /// (`fib.recv()` / `recv_for` / `recv_refs` / `sleep`) and returns
+    /// `Result<(), ExitReason>` (the closure's return value IS the exit reason).
+    /// The home for latency-coupled receive loops that want a straight-line
+    /// stack rather than a callback state machine.
+    ///
+    /// `name` is registered so the process is addressable by name
+    /// (`Node::call(name, ..)`), the same as the async/thread tiers. Spawn
+    /// through [`Node::spawn_sync`](crate::Node). Builders: [`stack_size`](Self::stack_size),
+    /// [`link_to_parent`](Self::link_to_parent), [`trap_exit`](Self::trap_exit),
+    /// [`init_timeout`](Self::init_timeout).
+    ///
+    /// A fiber has NO `Env`/effect surface in this increment (03's sanctioned
+    /// shim -- see `docs/rust-interop/known-issues.md`): to SEND / REPLY, the
+    /// body routes through a captured [`Node`](crate::Node) (`ReplyTo::reply_via`),
+    /// exactly the async/thread-tier idiom.
+    pub fn sync<F>(name: Atom, body: F) -> Self
+    where
+        F: for<'y> FnOnce(&mut Fiber<'y>) -> Result<(), ExitReason> + Send + 'static,
+    {
+        Self {
+            name,
+            kind: SpecKind::Sync(Box::new(body)),
+            link_to_parent: None,
+            trap_exit: false,
+            init_timeout: None,
+            stack_bytes: None,
+        }
+    }
+
+    /// Set the fiber (`sync`) coroutine stack size in bytes (default
+    /// [`DEFAULT_STACK_BYTES`], 1 MiB). Ignored by the async/thread tiers.
+    pub fn stack_size(mut self, bytes: usize) -> Self {
+        self.stack_bytes = Some(bytes);
+        self
     }
 
     /// Link the spawned process to `parent` at spawn time, atomically (so a
@@ -690,4 +748,93 @@ fn finalize_thread(
         )),
     };
     finalize(mapped, latch, host_op_tx, pid, service);
+}
+
+// ---------------------------------------------------------------------------
+// The fiber tier (Home 2): a VM-owned coroutine stack that IS a pid (v0.8 D3)
+// ---------------------------------------------------------------------------
+
+/// Build the [`SpawnChildFactory`] for a fiber (`sync`) spawn.
+///
+/// The `FiberFuture` is built on the CALLER thread (wrapping the body's
+/// `Result<(), ExitReason>` into a [`FiberOutcome`] and firing the D1
+/// [`AckLatch`] at the right moments), then moved into the Send factory; it is
+/// first-polled + dropped on the scheduler thread, where the R5 pin +
+/// `unsafe impl Send` invariants hold. The init handshake mirrors the async
+/// tier exactly:
+///
+/// - the first receive verb fires `InitAck::Ready` (the body reached its
+///   receive loop -- `on_init_ack`);
+/// - a loop-less body's completion fires `Ready` (the wrapper's `Ok` arm);
+/// - a pre-ack `Err` fires `InitFailed` (the wrapper's `Err` arm; idempotent,
+///   so a post-ack `Err` is a no-op and reaches links/monitors via the exit);
+/// - a pre-ack caught panic fires `InitFailed` (`on_pre_ack_fault`, from
+///   `FiberFuture::poll`'s catch_unwind).
+///
+/// Fails only if the coroutine stack allocation fails.
+pub(crate) fn sync_spawn_factory(
+    body: SyncBody,
+    name: Atom,
+    link_to_parent: Option<ErlPid>,
+    trap_exit: bool,
+    stack_bytes: usize,
+    latch: AckLatch,
+) -> Result<SpawnChildFactory, SpawnProcessError> {
+    let service = name.as_str().to_owned();
+    let ack_hook = latch.clone();
+    let fault_hook = latch.clone();
+    let done_latch = latch;
+    let build = FiberBuild {
+        label: service,
+        stack_bytes,
+        on_init_ack: Some(Box::new(move || ack_hook.fire(InitAck::Ready))),
+        on_pre_ack_fault: Some(Box::new(move |msg| fault_hook.fire(InitAck::Failed(msg)))),
+    };
+    let fiber = FiberFuture::from_body(build, move |fib: &mut Fiber| -> FiberOutcome {
+        match body(fib) {
+            Ok(()) => {
+                // Completion acks init if no receive verb did (a loop-less body).
+                done_latch.fire(InitAck::Ready);
+                Ok(normal_result_term())
+            }
+            Err(reason) => {
+                // Pre-ack Err -> typed InitFailed (idempotent: a no-op if a
+                // receive verb already acked, i.e. a post-ack Err); the abnormal
+                // exit reaches links/monitors via the FiberOutcome::Err.
+                done_latch.fire(InitAck::Failed(render_exit_reason(&reason)));
+                exit_outcome(exit_reason_to_term(reason))
+            }
+        }
+    })
+    .map_err(|e| SpawnProcessError::Spawn(format!("fiber stack allocation failed: {e}")))?;
+
+    Ok(Box::new(
+        move |sched: &mut Scheduler| -> Result<ErlPid, ChildSpawnError> {
+            let name_idx = dreamvm_term::AtomIndex::pack(name.clone(), 0, 0);
+            // Loud name-collision guard BEFORE spawning (single-threaded on the
+            // scheduler thread, so no TOCTOU) -- the OTP {already_started, Pid}
+            // posture, so `call(name, ..)` never reaches a different process
+            // than the one this spawn returns. Pre-checking (rather than
+            // register-then-unwind) also avoids depositing an orphan fiber.
+            if let Some(holder) = sched.process_table().whereis_name(&name_idx) {
+                let who = match holder {
+                    dreamvm_process::RegName::Pid(p) => format!("{p:?}"),
+                    _ => "undefined".to_string(),
+                };
+                return Err(format!("{{already_started, {who}}}: name '{name}' is taken").into());
+            }
+            let pid = dreamvm_sched::fiber::spawn_fiber(sched, fiber);
+            // Register the name (cannot collide -- pre-checked) + apply the spec.
+            let _ = sched
+                .process_table_mut()
+                .register_name(name_idx, pid.clone());
+            if let Some(proc) = sched.process_table_mut().get_mut(&pid) {
+                proc.flags.trap_exit = trap_exit;
+            }
+            if let Some(parent) = &link_to_parent {
+                sched.process_table_mut().link(&pid, parent);
+            }
+            Ok(pid)
+        },
+    ))
 }

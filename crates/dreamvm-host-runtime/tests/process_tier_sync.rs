@@ -1,0 +1,241 @@
+//! End-to-end proofs of the fiber (`sync`) process tier (v0.8 D3, Home 2): a
+//! `ProcessSpec::sync` fiber that IS a pid, spawned off-VM through the `Node`,
+//! serving a `Node::call` from a straight-line receive loop, plus the
+//! init-handshake matrix (P3) and the exit contract. Nothing mocked: a real
+//! `HeadlessVm` scheduler thread, a real spawn through the C1
+//! `SpawnChildRequest` seam onto the baked-in fiber tier, a real corosensei
+//! coroutine polled by `resume_completed_traps`, and the alias-form gen_call
+//! reply routing back through the channel alias.
+//!
+//! FLAGGED (03's Env residual): a fiber has no `Env`/effect surface in this
+//! increment, so it answers a `Delivery::Call` off-`Env` through a captured
+//! `Node` (`ReplyTo::reply_via`) -- EXACTLY the async/thread-tier idiom. The
+//! reply routes onto the scheduler ingress from inside the poll (next-drain
+//! latency); the pole-generic `ReplyTo::reply` (over an `Env`) lands with the
+//! deferred fiber effect surface.
+
+use std::sync::mpsc::channel;
+use std::time::Duration;
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_fiber::Deadline;
+use dreamvm_host_runtime::{ExitReason, ExitReasonExt, HeadlessVm, ProcessSpec, SpawnProcessError};
+use dreamvm_messaging::{Delivery, Request};
+use dreamvm_nif::{Decode, Encode};
+use dreamvm_sched::Scheduler;
+use dreamvm_term::Pid as DreamPid;
+use erly_symbols::Atom;
+
+const NODE: &str = "dream@127.0.0.1";
+
+fn atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).expect("valid atom")
+}
+
+fn booted_vm() -> HeadlessVm {
+    let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    HeadlessVm::spawn(sched)
+}
+
+/// `{A, B}` -> `A + B` (the codec `#[term(tuple)]` tagged form). A native
+/// `.call()` and an Elixir `gen_server:call` both land in the one match arm.
+#[derive(Encode, Decode, Request, Clone)]
+#[term(tuple)]
+#[reply(i64)]
+struct AddReq {
+    a: i64,
+    b: i64,
+}
+
+// ===========================================================================
+// A fiber gen-loop serving Delivery::Call via ReplyTo (through a captured Node).
+// ===========================================================================
+#[test]
+fn sync_tier_serves_a_call_via_reply_via() {
+    let vm = booted_vm();
+    let node = vm.node().clone();
+    let body_node = node.clone();
+
+    // A straight-line fiber receive loop: recv a Delivery::Call, answer it
+    // off-Env through the captured Node. The first recv acks init, so spawn_sync
+    // returns as soon as the loop is live.
+    let spec = ProcessSpec::sync(atom("fib_adder"), move |fib| {
+        loop {
+            if let Delivery::Call { msg, from } = fib.recv::<AddReq>() {
+                let _ = from.reply_via(&body_node, &(msg.a + msg.b));
+            }
+        }
+    });
+
+    let pid = node.spawn_sync(spec).expect("spawn fib_adder");
+
+    let reply: i64 = node
+        .call_blocking(DreamPid::new(pid.clone()), AddReq { a: 20, b: 22 })
+        .expect("call fib_adder");
+    assert_eq!(reply, 42);
+
+    // A second call on the same live fiber (fresh alias each time).
+    let again: i64 = node
+        .call_blocking(DreamPid::new(pid), AddReq { a: 1, b: 2 })
+        .expect("call fib_adder again");
+    assert_eq!(again, 3);
+
+    drop(vm);
+}
+
+// ===========================================================================
+// recv_for: the deadline arm resolves as a typed timeout.
+// ===========================================================================
+#[test]
+fn sync_recv_for_times_out_when_no_message_arrives() {
+    let vm = booted_vm();
+    let node = vm.node().clone();
+    let (tx, rx) = channel::<&'static str>();
+
+    let spec = ProcessSpec::sync(atom("waiter"), move |fib| {
+        // No one sends: the 50ms deadline elapses -> Err(RecvTimeout).
+        match fib.recv_for::<i64>(Deadline::ms(50)) {
+            Err(_timeout) => {
+                let _ = tx.send("timeout");
+                Ok(())
+            }
+            Ok(_) => {
+                let _ = tx.send("unexpected_message");
+                Ok(())
+            }
+        }
+    });
+
+    node.spawn_sync(spec).expect("spawn waiter");
+    let outcome = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the fiber reported its recv_for outcome");
+    assert_eq!(outcome, "timeout", "recv_for must resolve to a timeout");
+    drop(vm);
+}
+
+// ===========================================================================
+// sleep: the fiber parks on the timer, resumes, and completes (completion acks).
+// ===========================================================================
+#[test]
+fn sync_sleep_parks_then_the_body_completes() {
+    let vm = booted_vm();
+    let node = vm.node().clone();
+    let (tx, rx) = channel::<()>();
+
+    // A sleep does NOT ack init, so spawn_sync blocks until the body COMPLETES
+    // (after the sleep) -- which is the completion ack.
+    let spec = ProcessSpec::sync(atom("napper"), move |fib| {
+        fib.sleep(20);
+        let _ = tx.send(());
+        Ok(())
+    });
+
+    node.spawn_sync(spec)
+        .expect("spawn napper (acked on completion)");
+    rx.recv_timeout(Duration::from_secs(5))
+        .expect("the fiber ran past its sleep and completed");
+    drop(vm);
+}
+
+// ===========================================================================
+// Init matrix: Err-before-ack is a typed init failure.
+// ===========================================================================
+#[test]
+fn sync_init_err_before_ack_is_a_typed_init_failure() {
+    let vm = booted_vm();
+    let node = vm.node().clone();
+
+    let spec = ProcessSpec::sync(atom("bad_init"), |_fib| {
+        Err(ExitReason::shutdown("boom".to_owned()))
+    });
+
+    let outcome = node.spawn_sync(spec);
+    assert!(
+        matches!(outcome, Err(SpawnProcessError::InitFailed { .. })),
+        "an Err before ack must be InitFailed, got {outcome:?}"
+    );
+    drop(vm);
+}
+
+// ===========================================================================
+// Init matrix: a panic before ack is caught at the poll boundary and becomes a
+// typed init failure (not a lost fiber, not a generic crash).
+// ===========================================================================
+#[test]
+fn sync_init_panic_before_ack_is_a_typed_init_failure() {
+    let vm = booted_vm();
+    let node = vm.node().clone();
+
+    let spec = ProcessSpec::sync(atom("panic_init"), |_fib| {
+        panic!("kaboom in fiber init");
+    });
+
+    let outcome = node.spawn_sync(spec);
+    match outcome {
+        Err(SpawnProcessError::InitFailed { reason }) => assert!(
+            reason.contains("rust_panic"),
+            "the init failure reason should name rust_panic, got {reason:?}"
+        ),
+        other => panic!("a pre-ack panic must be InitFailed, got {other:?}"),
+    }
+    drop(vm);
+}
+
+// ===========================================================================
+// Init matrix: a finite init timeout on a body that never acks (a long sleep
+// before its first recv) kills the pid and reports InitTimeout.
+// ===========================================================================
+#[test]
+fn sync_finite_init_timeout_kills_the_pid_and_reports_timeout() {
+    let vm = booted_vm();
+    let node = vm.node().clone();
+
+    // The body sleeps far past the window before its first receive verb; a sleep
+    // does NOT ack, and it parks (freeing the scheduler thread for the kill), so
+    // the finite init timeout fires cleanly.
+    let spec = ProcessSpec::sync(atom("slow_init"), |fib| {
+        fib.sleep(30_000);
+        Ok(())
+    })
+    .init_timeout(Duration::from_millis(150));
+
+    let outcome = node.spawn_sync(spec);
+    assert!(
+        matches!(outcome, Err(SpawnProcessError::InitTimeout)),
+        "a body that never acks within the window must be InitTimeout, got {outcome:?}"
+    );
+    drop(vm);
+}
+
+// ===========================================================================
+// A fiber name collision fails the spawn loudly (the OTP {already_started, Pid}
+// posture), BEFORE depositing a second fiber.
+// ===========================================================================
+#[test]
+fn a_fiber_name_collision_fails_the_spawn_loudly() {
+    let vm = booted_vm();
+    let node = vm.node().clone();
+
+    let looper = |name: &str| {
+        ProcessSpec::sync(atom(name), |fib| {
+            loop {
+                let _ = fib.recv::<i64>();
+            }
+        })
+    };
+
+    node.spawn_sync(looper("singleton_fiber"))
+        .expect("first spawn");
+
+    let outcome = node.spawn_sync(looper("singleton_fiber"));
+    match outcome {
+        Err(SpawnProcessError::Spawn(msg)) => assert!(
+            msg.contains("already_started"),
+            "the failure must carry already_started, got: {msg}"
+        ),
+        other => panic!("expected Spawn(already_started..), got {other:?}"),
+    }
+    drop(vm);
+}

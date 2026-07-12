@@ -44,7 +44,7 @@ use erly_symbols::{Atom, Pid, Ref};
 
 use crate::process_tier::{
     AckLatch, InitAck, ProcessSpec, SpecKind, ThreadTierPool, async_spawn_factory,
-    thread_spawn_factory,
+    sync_spawn_factory, thread_spawn_factory,
 };
 use crate::spawn_gen_server;
 use crate::typed_gen_server::{TypedAdapter, TypedGenServer};
@@ -545,6 +545,54 @@ impl Node {
                     "a thread-tier spec was passed to spawn_async; use spawn_thread".to_owned(),
                 ));
             }
+            SpecKind::Sync(_) => {
+                return Err(SpawnProcessError::Spawn(
+                    "a fiber (sync) spec was passed to spawn_async; use spawn_sync".to_owned(),
+                ));
+            }
+        };
+        let pid = self.run_spawn_factory(factory)?;
+        self.await_init(pid, ack_rx, init_timeout)
+    }
+
+    /// Spawn a Home 2 FIBER process (v0.8 D3): a VM-owned coroutine stack that
+    /// IS a pid, running blocking-STYLE Rust IN the scheduler. The body waits on
+    /// its mailbox with the [`Fiber`](dreamvm_fiber::Fiber) receive verbs
+    /// (`fib.recv()` / `recv_for` / `recv_refs` / `sleep`) and returns
+    /// `Result<(), ExitReason>` (the closure's return IS the exit reason).
+    ///
+    /// Blocking + the same init handshake (P3) and exit contract (P1/P5) as
+    /// [`spawn_async`](Self::spawn_async): the caller parks until the fiber acks
+    /// init (its first receive verb / completion), bounded by the spec's
+    /// [`init_timeout`](ProcessSpec::init_timeout); an `Err`/panic before the
+    /// ack is a typed [`SpawnProcessError::InitFailed`]. `stack_size` sets the
+    /// coroutine stack (default 1 MiB). Run it off any tokio worker (it blocks).
+    ///
+    /// A fiber has no `Env`/effect surface in this increment (03's sanctioned
+    /// shim): to SEND / REPLY, the body routes through a captured `Node`
+    /// (`ReplyTo::reply_via`), exactly the async/thread-tier idiom.
+    pub fn spawn_sync(&self, spec: ProcessSpec) -> Result<Pid, SpawnProcessError> {
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel::<InitAck>();
+        let latch = AckLatch::new(ack_tx);
+        let init_timeout = spec.init_timeout;
+        let stack_bytes = spec
+            .stack_bytes
+            .unwrap_or(dreamvm_fiber::DEFAULT_STACK_BYTES);
+        let factory = match spec.kind {
+            SpecKind::Sync(body) => sync_spawn_factory(
+                body,
+                spec.name,
+                spec.link_to_parent,
+                spec.trap_exit,
+                stack_bytes,
+                latch,
+            )?,
+            SpecKind::Async(_) | SpecKind::Thread(_) => {
+                return Err(SpawnProcessError::Spawn(
+                    "a non-fiber spec was passed to spawn_sync; use spawn_async / spawn_thread"
+                        .to_owned(),
+                ));
+            }
         };
         let pid = self.run_spawn_factory(factory)?;
         self.await_init(pid, ack_rx, init_timeout)
@@ -585,6 +633,11 @@ impl Node {
             SpecKind::Async(_) => {
                 return Err(SpawnProcessError::Spawn(
                     "an async-tier spec was passed to spawn_thread; use spawn_async".to_owned(),
+                ));
+            }
+            SpecKind::Sync(_) => {
+                return Err(SpawnProcessError::Spawn(
+                    "a fiber (sync) spec was passed to spawn_thread; use spawn_sync".to_owned(),
                 ));
             }
         };
