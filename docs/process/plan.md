@@ -199,11 +199,26 @@ at ALL THREE spawn homes (tier + spawn_gen_server + spawn_supervisor
 spawn_supervisor signature became Result. NAMED RESIDUALS on the
 STATUS notes: supervisor-tree D-tier children (ChildFactory
 signature), dream.toml thread-ceiling key, Node lifecycle-door
-watch-point. NEXT: C6 remainder lane (Logger bridge, ETS facade,
-dist wraps + remote native spawn [fable review], seq_trace carry,
-#[app_env]); **D3 fiber core = FABLE-IN-LOOP** carrying its riders
-(the pg D3-unit, fiber multi_call gather, inline-import e2e proof);
-then E-phase; E5 = fable orchestrates.
+watch-point. **C6 REMAINDER LANDED + PUSHED (main f8791273, sweep
+9963/9963):** seq_trace SEND on the native env.send seam
+(token+tracer-gated, mirrors both BEAM seams; call/eval/reply
+inherit via the shared send seam), boot-validated #[app_env]
+(read-through per OTP ac_tab semantics; daemon wiring rides E1 like
+C4's), the log->logger bridge (ContextFn keeps the low crate
+dep-free), the TypedTable ETS facade (host-runtime over L7 ets;
+select = honest decode-then-filter; native owner-down proven),
+narrowed dist wraps (remote send PROVEN, Env::monitor_name built
+over the extracted shared monitor arm; outbound spawn_request verb =
+focused follow-on; remote NATIVE spawn = post-E1, build_info-gated).
+Riders: MnesiaCore.* gitignored; mnesia_deep = 5th env-fragile
+nextest cap member. D3 STARTED: dreamvm-fiber scope doc + crate
+scaffold landed (corosensei 0.3.4, L5); THE decision + R5 wiring +
+the resume protocol (ambient per-poll fiber channel mirroring the
+#47 arena mechanism) are pinned in the session scratchpad
+d3-fiber-impl-plan.md. NEXT: **D3 FiberFuture core FABLE-IN-LOOP**
+carrying its riders (the pg D3-unit, fiber multi_call gather,
+inline-import e2e proof); then E-phase lanes; E5 = fable
+orchestrates.
 
 **Model routing (session orchestrator = fable).** Ceiling-or-horizon
 items stay in the orchestrator loop or go to fable subagents:
