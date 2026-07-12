@@ -4737,6 +4737,70 @@ impl Scheduler {
                     erly_symbols::Atom::from_utf8(b"noproc").expect("static ascii atom"),
                 )),
             }),
+            FiberPark::MultiCall {
+                mut pending,
+                mut replies,
+                mut failed,
+                deadline_abs,
+            } => {
+                // Shared-deadline check, per poll (like RecvAny -- no wheel timer):
+                // every still-pending server fails.
+                if deadline_abs.is_some_and(|d| now >= d) {
+                    for (mref, server) in pending.drain(..) {
+                        self.table.demonitor(pid, &server, &MonitorRef(mref), true);
+                        failed.push(server);
+                    }
+                }
+                if pending.is_empty() {
+                    return Some(build_multi_call_done(replies, failed));
+                }
+                // Drain the next matched reply / DOWN off the shared await.
+                let resolution = {
+                    let proc = self.table.get_mut(pid)?;
+                    #[cfg(feature = "unsafe-arena")]
+                    let region_ptr = proc.heap.young_region_ptr();
+                    #[cfg(feature = "unsafe-arena")]
+                    dreamvm_term::set_current_arena(region_ptr);
+                    let resolution = proc.resolve_mailbox_await();
+                    #[cfg(feature = "unsafe-arena")]
+                    dreamvm_term::clear_current_arena();
+                    resolution
+                };
+                if let Some(MailboxAwaitResolution::Matched(reply)) = resolution
+                    && let Some((mref, matched)) = split_gen_call_match(&unwrap_ok_reply(reply))
+                    && let Some(pos) = pending.iter().position(|(r, _)| r == &mref)
+                {
+                    let (mref, server) = pending.remove(pos);
+                    match matched {
+                        // A DOWN already consumed the monitor.
+                        MultiMatch::Down => failed.push(server),
+                        MultiMatch::Reply(body) => {
+                            self.table.demonitor(pid, &server, &MonitorRef(mref), true);
+                            replies.push((server, dreamvm_term::OffHeapTerm::detach(&body)));
+                        }
+                    }
+                }
+                if pending.is_empty() {
+                    Some(build_multi_call_done(replies, failed))
+                } else {
+                    // Re-arm the scan on the shrunk ref set (Matched cleared it) +
+                    // re-park; the deadline stays the same absolute instant.
+                    let refs = pending
+                        .iter()
+                        .map(|(r, _)| DreamRef::new(r.clone()))
+                        .collect();
+                    self.install_fiber_ref_await(pid, refs);
+                    self.table
+                        .get_mut(pid)?
+                        .set_fiber_park(FiberPark::MultiCall {
+                            pending,
+                            replies,
+                            failed,
+                            deadline_abs,
+                        });
+                    None
+                }
+            }
         }
     }
 
@@ -4799,17 +4863,64 @@ impl Scheduler {
                 req,
                 deadline_ms,
             } => self.apply_fiber_gen_call(pid, server, req, deadline_ms),
+            Desire::MultiCall {
+                servers,
+                req,
+                deadline_ms,
+            } => self.apply_fiber_multi_call(pid, servers, req, deadline_ms),
         }
     }
 
-    /// The gen_call wire-out for a fiber `call` (v0.8 D3), hand-rolled against
-    /// the `ProcessTable` exactly as `dreamvm_messaging::gen_call_send` would
-    /// against an `Env` (the poller has no `Env`, but it holds `&mut Scheduler`):
-    /// mint the correlation ref, monitor the server, send OTP's local-infinity
-    /// plain-ref `{'$gen_call', {self, Mref}, Req}` envelope, and arm the A5
-    /// await on `[Mref]` so [`Self::resolve_fiber_wake`] resolves the reply /
-    /// `DOWN` / deadline. A server that cannot be monitored parks
-    /// [`FiberDeliver::CallNoProc`] (resumes `CallFailed(noproc)`), never a hang.
+    /// The gen_call wire-out for a fiber `call`/`multi_call` (v0.8 D3),
+    /// hand-rolled against the `ProcessTable` exactly as
+    /// `dreamvm_messaging::gen_call_send` would against an `Env` (the poller has
+    /// no `Env`, but it holds `&mut Scheduler`): mint the correlation ref,
+    /// monitor `server_pid`, and send OTP's local-infinity plain-ref
+    /// `{'$gen_call', {caller, Mref}, Req}` envelope. Returns the correlation ref
+    /// (the reply tag / `DOWN` ref), or `None` if the server is not a monitorable
+    /// local process (nothing to await).
+    fn wire_out_gen_call(
+        &mut self,
+        caller: &ErlPid,
+        server_pid: &ErlPid,
+        req: Term,
+    ) -> Option<ErlRef> {
+        let counter = dreamvm_term::next_ref_counter();
+        let (lo, hi) = dreamvm_term::ref_counter_words(counter);
+        let node = self.table.local_node().clone();
+        let mref = ErlRef::new(node, 0, &[lo, hi, 0]).expect("fresh monitor ref: valid words");
+        self.table.monitor(caller, server_pid, mref.clone())?;
+        // {'$gen_call', {self(), Mref}, Req}
+        let from = Term::tuple2(
+            Term::pid(DreamPid::new(caller.clone())),
+            Term::reference(DreamRef::new(mref.clone())),
+        );
+        let gen_call = Term::atom(erly_symbols::Atom::known("$gen_call"));
+        let envelope = Term::tuple3(gen_call, from, req);
+        self.table.send(server_pid, envelope);
+        Some(mref)
+    }
+
+    /// Install the A5 `mailbox_await` scan for `pid` watching exactly `refs` (no
+    /// wheel timeout -- the fiber deadline arms are checked per poll in
+    /// [`Self::resolve_fiber_wake`], mirroring the `RecvAny` deadline).
+    fn install_fiber_ref_await(&mut self, pid: &ErlPid, refs: Vec<DreamRef>) {
+        if let Some(proc) = self.table.get_mut(pid) {
+            let removals_snapshot = proc.inbox.removals();
+            proc.mailbox_await = Some(Box::new(MailboxAwaitState {
+                spec: MailboxAwait::new(refs, None),
+                watermark: 0,
+                removals_snapshot,
+                timed_out: false,
+                timeout_ref: None,
+            }));
+        }
+    }
+
+    /// The single-server `call` wire-out + park (see [`Self::wire_out_gen_call`]).
+    /// A server that cannot be monitored parks [`FiberDeliver::CallNoProc`]
+    /// (resumes `CallFailed(noproc)`), never a hang. The reply / `DOWN` / deadline
+    /// resolve through [`Self::resolve_fiber_wake`]'s `GenCall` arm.
     fn apply_fiber_gen_call(
         &mut self,
         pid: &ErlPid,
@@ -4826,25 +4937,10 @@ impl Scheduler {
             park_noproc(&mut self.table);
             return;
         };
-        // Mint a fresh monitor ref (the same counter `make_ref/0` + the monitor
-        // BIF draw from) and establish the monitor -- both the reply tag and the
-        // DOWN route, OTP's local-infinity form.
-        let counter = dreamvm_term::next_ref_counter();
-        let (lo, hi) = dreamvm_term::ref_counter_words(counter);
-        let node = self.table.local_node().clone();
-        let mref = ErlRef::new(node, 0, &[lo, hi, 0]).expect("fresh monitor ref: valid words");
-        if self.table.monitor(pid, &server_pid, mref.clone()).is_none() {
+        let Some(mref) = self.wire_out_gen_call(pid, &server_pid, req) else {
             park_noproc(&mut self.table);
             return;
-        }
-        // {'$gen_call', {self(), Mref}, Req}
-        let from = Term::tuple2(
-            Term::pid(DreamPid::new(pid.clone())),
-            Term::reference(DreamRef::new(mref.clone())),
-        );
-        let gen_call = Term::atom(erly_symbols::Atom::known("$gen_call"));
-        let envelope = Term::tuple3(gen_call, from, req);
-        self.table.send(&server_pid, envelope);
+        };
         // Arm the deadline + the A5 await on the correlation ref, then park.
         let now = dreamvm_timer::now_ms();
         let deadline = deadline_ms.map(|ms| now + ms);
@@ -4861,6 +4957,48 @@ impl Scheduler {
             proc.set_fiber_park(FiberPark::GenCall {
                 reply_ref: mref,
                 server: server_pid,
+            });
+        }
+    }
+
+    /// The `multi_call` scatter (v0.8 D3): one gen_call wire-out per server, all
+    /// watched by a single A5 await, gathered scheduler-side across polls by
+    /// [`Self::resolve_fiber_wake`]'s `MultiCall` arm under one shared deadline.
+    /// Servers that cannot be monitored fail up front.
+    fn apply_fiber_multi_call(
+        &mut self,
+        pid: &ErlPid,
+        servers: Vec<Term>,
+        req: Term,
+        deadline_ms: Option<u64>,
+    ) {
+        let mut pending: Vec<(ErlRef, ErlPid)> = Vec::with_capacity(servers.len());
+        let mut failed: Vec<ErlPid> = Vec::new();
+        for server in servers {
+            // `multi_call` addresses servers by pid, so resolution never needs
+            // whereis -- an unresolvable term is skipped defensively.
+            let Some(server_pid) = self.resolve_fiber_dest(&server) else {
+                continue;
+            };
+            match self.wire_out_gen_call(pid, &server_pid, req.clone()) {
+                Some(mref) => pending.push((mref, server_pid)),
+                None => failed.push(server_pid),
+            }
+        }
+        let deadline_abs = deadline_ms.map(|ms| dreamvm_timer::now_ms() + ms);
+        let refs: Vec<DreamRef> = pending
+            .iter()
+            .map(|(r, _)| DreamRef::new(r.clone()))
+            .collect();
+        if !refs.is_empty() {
+            self.install_fiber_ref_await(pid, refs);
+        }
+        if let Some(proc) = self.table.get_mut(pid) {
+            proc.set_fiber_park(FiberPark::MultiCall {
+                pending,
+                replies: Vec::new(),
+                failed,
+                deadline_abs,
             });
         }
     }
@@ -5858,6 +5996,53 @@ fn gen_call_reply_outcome(msg: Term) -> Resume {
     // Defensive: a ref-matched message of an unexpected shape -- hand it back as
     // the reply body rather than dropping it.
     Resume::Message(msg)
+}
+
+/// A `multi_call` gather match: which correlation ref answered, and how.
+enum MultiMatch {
+    /// A gen_call reply `{Mref, Reply}` -- the bare `Reply` body.
+    Reply(Term),
+    /// A monitor `{'DOWN', Mref, ..}` -- the server died mid-call.
+    Down,
+}
+
+/// Split a `multi_call` gather match (the A5 `{ok, _}` wrap already stripped)
+/// into its correlation ref + [`MultiMatch`], so the gather can route it to the
+/// pending server. `None` for an unexpected shape (defensively ignored).
+fn split_gen_call_match(msg: &Term) -> Option<(ErlRef, MultiMatch)> {
+    let ReprView::Tuple(elems) = msg.view() else {
+        return None;
+    };
+    // {'DOWN', Ref, process, Server, Reason} -- ref at element 1.
+    if elems.len() == 5
+        && matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "DOWN")
+        && let ReprView::Ref(r) = elems[1].view()
+    {
+        return Some((r.inner().clone(), MultiMatch::Down));
+    }
+    // {Mref, Reply} -- ref at element 0.
+    if elems.len() == 2
+        && let ReprView::Ref(r) = elems[0].view()
+    {
+        return Some((r.inner().clone(), MultiMatch::Reply(elems[1].clone())));
+    }
+    None
+}
+
+/// Build the `multi_call` completion resume: map the detached replies + failures
+/// to their term-level pids (the replies stay [`dreamvm_term::OffHeapTerm`] so
+/// their backing survives the resume hand-off into the verb).
+fn build_multi_call_done(
+    replies: Vec<(ErlPid, dreamvm_term::OffHeapTerm)>,
+    failed: Vec<ErlPid>,
+) -> Resume {
+    Resume::MultiCallDone {
+        replies: replies
+            .into_iter()
+            .map(|(p, t)| (DreamPid::new(p), t))
+            .collect(),
+        failed: failed.into_iter().map(DreamPid::new).collect(),
+    }
 }
 
 fn arm_connect_active_if_pending(result: &Term) {

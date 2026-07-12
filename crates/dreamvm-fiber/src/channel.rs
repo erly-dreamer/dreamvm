@@ -16,7 +16,7 @@
 
 use std::cell::RefCell;
 
-use dreamvm_term::{Pid, Ref, Term};
+use dreamvm_term::{OffHeapTerm, Pid, Ref, Term};
 
 /// What the parked verb's completion delivers INTO a resume: the payload the
 /// scheduler resolved on the fiber's behalf while it was parked.
@@ -45,6 +45,20 @@ pub enum Resume {
     /// (`noproc`) or died mid-call (a `DOWN` reason). The verb maps this to
     /// `CallError`.
     CallFailed(Term),
+    /// A `multi_call` scatter/gather finished: the poller accumulated every
+    /// reply and failure over the shared deadline (`gen_server:multi_call`
+    /// shape). `replies` carries each answering server + its bare reply term
+    /// (the verb decodes `R::Reply`); `failed` carries the servers that were
+    /// unmonitorable, died, or did not answer in time.
+    MultiCallDone {
+        /// `(server, detached bare reply term)` per answered call, in arrival
+        /// order. The reply is carried as an [`OffHeapTerm`] so its backing
+        /// survives the multi-slot gather AND the resume hand-off -- the verb
+        /// decodes `R::Reply` from it while it still owns it.
+        replies: Vec<(Pid, OffHeapTerm)>,
+        /// Servers with no usable reply (noproc / `DOWN` / deadline).
+        failed: Vec<Pid>,
+    },
 }
 
 /// What a suspending verb asks the POLLER to arm before parking: the park
@@ -109,6 +123,19 @@ pub enum Desire {
         /// The already-encoded request term (the `Req` of the envelope).
         req: Term,
         /// Relative reply timeout in monotonic ms, or `None` for `infinity`.
+        deadline_ms: Option<u64>,
+    },
+    /// `multi_call`: scatter the SAME `req` to every server (each its own
+    /// gen_call wire-out) and gather all replies scheduler-side under one shared
+    /// `deadline_ms`. Resolves to [`Resume::MultiCallDone`]. The gather rides the
+    /// same A5 machinery `GenCall` does, over the whole ref set, accumulating
+    /// across polls.
+    MultiCall {
+        /// The servers: pid terms or registered-name atom terms.
+        servers: Vec<Term>,
+        /// The already-encoded request term, sent to every server.
+        req: Term,
+        /// Shared relative deadline in monotonic ms, or `None` for `infinity`.
         deadline_ms: Option<u64>,
     },
 }

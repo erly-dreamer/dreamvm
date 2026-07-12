@@ -21,7 +21,8 @@
 //! the SAME per-verb-shim shape the receive verbs do: each records an effect
 //! [`Desire`] and yields, and the poll wrap resolves it with the process's real
 //! VM access. This increment lands [`self_pid`](Fiber::self_pid),
-//! [`send`](Fiber::send), and [`call`](Fiber::call) (the C7 riders' gate); the
+//! [`send`](Fiber::send), [`call`](Fiber::call), and the
+//! [`multi_call`](Fiber::multi_call) scatter/gather (the C7 riders' gate); the
 //! rest of the surface (`eval`, `monitor`, timers, `reply`) is still deferred
 //! (`docs/rust-interop/known-issues.md`). A fiber still REPLIES through a
 //! captured `Node` (`ReplyTo::reply_via`) -- `03` keeps the Env-pole `reply`
@@ -310,6 +311,51 @@ impl<'y> Fiber<'y> {
             other => unreachable!(
                 "call resumed with {other:?}, expected Message | CallFailed | TimedOut"
             ),
+        }
+    }
+
+    /// Scatter `req` to every server and gather all replies under one shared
+    /// `deadline` -- the `gen_server:multi_call` shape (a C7 rider).
+    ///
+    /// Each server gets its own gen_call wire-out ([`call`](Self::call)'s
+    /// machinery, N-wide); the gather rides the same A5 await, accumulated
+    /// scheduler-side across polls, and demonitors each server as it answers.
+    /// Returns `(replies, failed)`: `replies` pairs each answering server with
+    /// its decoded `R::Reply` (arrival order); `failed` lists the servers that
+    /// were unmonitorable (dead), died mid-call (a `DOWN`), missed the deadline,
+    /// or answered a shape that did not decode. `servers` are addressed by pid
+    /// (the plain-Mref scatter); the name/resolver grammar is a follow-up.
+    pub fn multi_call<R: Request>(
+        &mut self,
+        servers: &[Pid],
+        req: R,
+        deadline: Deadline,
+    ) -> (Vec<(Pid, R::Reply)>, Vec<Pid>) {
+        let servers = servers.iter().cloned().map(Term::pid).collect();
+        let req = encode_owned_to_term(req);
+        channel::record_desire(Desire::MultiCall {
+            servers,
+            req,
+            deadline_ms: deadline.as_relative_ms(),
+        });
+        self.yielder.suspend(());
+        match channel::take_resume() {
+            Resume::MultiCallDone { replies, failed } => {
+                let mut good = Vec::with_capacity(replies.len());
+                let mut bad = failed;
+                for (pid, reply) in replies {
+                    // `reply` (an OffHeapTerm) owns its backing here on the stack,
+                    // so the decode view is sound.
+                    match TermRef::new(reply.as_term()).decode::<R::Reply>() {
+                        Ok(reply) => good.push((pid, reply)),
+                        // A reply that does not decode is a failed call (the
+                        // server answered a shape the caller does not expect).
+                        Err(_) => bad.push(pid),
+                    }
+                }
+                (good, bad)
+            }
+            other => unreachable!("multi_call resumed with {other:?}, expected MultiCallDone"),
         }
     }
 }

@@ -148,6 +148,26 @@ pub enum FiberPark {
     /// resume on the next poll with the carried outcome (`self_pid`, a
     /// completed `send`, or a `call` that could not even monitor its server).
     Deliver(FiberDeliver),
+    /// `multi_call`: the poller's scatter/gather accumulator. The scatter wired
+    /// out one gen_call per server (arming the A5 await on every `pending` ref);
+    /// each poll drains one more matched reply / `DOWN` off that await into
+    /// `replies` / `failed`, re-arming on the shrinking `pending` set, until it
+    /// is empty (or the shared deadline fires -- the remaining `pending` then all
+    /// fail). Replies are held detached off-heap so they survive the multi-slot
+    /// gather regardless of GC.
+    MultiCall {
+        /// Servers still awaited, by correlation ref (the reply tag / `DOWN`
+        /// ref). Drained as each answers.
+        pending: Vec<(ErlRef, ErlPid)>,
+        /// Answered servers + their (detached) bare reply term, in arrival order.
+        replies: Vec<(ErlPid, dreamvm_term::OffHeapTerm)>,
+        /// Servers that failed up front (unmonitorable) or via `DOWN` / deadline.
+        failed: Vec<ErlPid>,
+        /// Absolute monotonic-ms deadline shared by the whole gather, or `None`
+        /// for `infinity`. Checked per poll (like [`RecvAny`](Self::RecvAny)); on
+        /// expiry every still-`pending` server fails.
+        deadline_abs: Option<u64>,
+    },
 }
 
 /// The resolved outcome of a non-await fiber effect, carried by

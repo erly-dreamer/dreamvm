@@ -228,3 +228,80 @@ fn fiber_send_and_self_pid_effect_verbs() {
         "fib.send delivered the message; got {got:?}"
     );
 }
+
+/// Read the `$gen_call` envelope from `server`'s mailbox, and answer it to
+/// `client` through the REAL ReplyTo wire (`{Mref, Pong}`).
+fn answer(sched: &mut Scheduler, server: &erly_symbols::Pid, client: &erly_symbols::Pid, seq: u32) {
+    let envelope = sched
+        .process_table()
+        .get(server)
+        .and_then(|p| p.inbox.peek_all().first().cloned())
+        .expect("the server received a $gen_call envelope");
+    let from = match classify::<Ping>(OffHeapTerm::detach(&envelope)) {
+        Delivery::Call { msg, from } => {
+            assert_eq!(msg, Ping { seq: 7 });
+            from
+        }
+        _ => panic!("the scattered request must classify as Delivery::Call"),
+    };
+    let (_target, reply_msg) = from.into_reply_message(&Pong { seq });
+    assert!(
+        sched.process_table_mut().deliver_routed(client, reply_msg),
+        "the reply must reach the gathering fiber"
+    );
+}
+
+#[test]
+fn fiber_multi_call_scatters_and_gathers_typed_replies() {
+    let (mut sched, sibling_mod) = build_fiber_sched();
+    let _sibling = spawn_sibling(&mut sched, &sibling_mod, 12_000_000);
+
+    // Two plain-process servers.
+    let s1 = sched.process_table_mut().spawn(SpawnOpts::default());
+    let s2 = sched.process_table_mut().spawn(SpawnOpts::default());
+    let servers = [DreamPid::new(s1.clone()), DreamPid::new(s2.clone())];
+
+    let body = move |fib: &mut Fiber| -> FiberOutcome {
+        let (replies, failed) = fib.multi_call(&servers, Ping { seq: 7 }, Deadline::infinity());
+        assert!(failed.is_empty(), "both servers answered: {failed:?}");
+        assert_eq!(replies.len(), 2, "one reply per server");
+        assert!(
+            replies.iter().all(|(_, pong)| *pong == Pong { seq: 7 }),
+            "every gathered reply decodes to the typed Pong"
+        );
+        Ok(normal_result_term())
+    };
+    let client = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("multi"), body).expect("stack alloc"),
+    );
+
+    // Drive until BOTH servers have their scattered envelope.
+    let mut scattered = false;
+    for _ in 0..40_000 {
+        let _ = sched.run_one();
+        let has = |s: &erly_symbols::Pid| {
+            sched
+                .process_table()
+                .get(s)
+                .is_some_and(|p| !p.inbox.peek_all().is_empty())
+        };
+        if has(&s1) && has(&s2) {
+            scattered = true;
+            break;
+        }
+    }
+    assert!(scattered, "the scatter never reached both servers");
+
+    // Answer both; the fiber gathers them across polls.
+    answer(&mut sched, &s1, &client, 7);
+    answer(&mut sched, &s2, &client, 7);
+
+    let (reason, _val) = drive_until_exit(&mut sched, &client, 200_000)
+        .expect("the fiber must complete once both replies arrive");
+    assert_eq!(
+        reason,
+        ExitReason::Normal,
+        "multi_call gathered both typed replies"
+    );
+}

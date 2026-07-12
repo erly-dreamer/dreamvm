@@ -193,8 +193,12 @@ defects and warts.
   STILL DEFERRED: `eval` (needs the C3 `HostOp::Eval` + a FiberPark
   eval-completion arm), `monitor`/`demonitor`/timers as standalone
   verbs, and the Env-pole `reply` (03 keeps it out -- a fiber replies
-  via a captured `Node`'s `ReplyTo::reply_via`). The `call_nb` scatter
-  half is the piece the fiber `multi_call` gathers over.
+  via a captured `Node`'s `ReplyTo::reply_via`). `multi_call` LANDED
+  (D3 inc 6) as a scheduler-side scatter/gather -- no standalone
+  `call_nb` verb; the poller wires out one gen_call per server and
+  accumulates the whole ref set across polls under one shared deadline.
+  It is pid-addressed (the plain-Mref scatter); a name/resolver-addressed
+  scatter is the follow-up.
   [from: D3 inc-6 lane; owner: a D3 follow-up before the tier drops its
   experimental banner]
 
