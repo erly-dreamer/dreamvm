@@ -190,6 +190,15 @@ pub struct CrashDump {
     /// log lines leading up to the fault.
     #[serde(default)]
     pub recent_log: Vec<LogEntry>,
+    /// The native build manifest (E3 crash forensics).
+    ///
+    /// A DREAM-native section: the `dreamvm:build_info/0` manifest folded into
+    /// the dump so "which native crate versions was this node running" is never
+    /// a forensic question. `None` until the capture site (which can reach the
+    /// layer-5 build-info registry) fills it; every native crash dump carries it
+    /// from E3 on.
+    #[serde(default)]
+    pub build_info: Option<BuildInfoSection>,
 }
 
 impl CrashDump {
@@ -219,6 +228,7 @@ impl CrashDump {
             ports: Vec::new(),
             memory: None,
             recent_log: Vec::new(),
+            build_info: None,
         }
     }
 
@@ -318,6 +328,44 @@ pub struct ModuleInfo {
     pub current_size_bytes: Option<u64>,
     /// Old (not-yet-purged) code size in bytes, if any (OTP "Old size").
     pub old_size_bytes: Option<u64>,
+}
+
+/// A single native crate compiled into the binary (name + source version).
+///
+/// Mirrors `dreamvm_resources::NativeCrate`; a plain data twin so
+/// `dreamvm-logging` carries no dependency on `dreamvm-resources` (the manifest
+/// lives at layer 5 and is copied in at the capture site, like every other
+/// crashdump section).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NativeCrateEntry {
+    /// The crate name (e.g. `ex_tokenize_native`).
+    pub name: String,
+    /// The dependency source spec (a version or path).
+    pub source: String,
+}
+
+/// The native build manifest -- "which native crate versions was this node
+/// running", answered at the crash site instead of being a forensic question.
+///
+/// A DREAM-native crashdump section (no OTP `=` analogue): the same manifest
+/// `dreamvm:build_info/0` reports, folded into the dump so a fault report is
+/// self-describing about its native surface. `generated` is `false` for a plain
+/// downloadable `dreamvm` (nothing third-party compiled in); `true` for a
+/// `dreamvm build` output, which then carries the manifest/lockfile hashes and
+/// the crate list. Flows into the CBOR dump and the `dream crashdump` JSON view;
+/// it is not part of the fixed OTP `crashdump_viewer` text schema.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BuildInfoSection {
+    /// Whether this binary was produced by `dreamvm build` (E1 assembly).
+    pub generated: bool,
+    /// The SHA-256 of the generated Cargo manifest, if generated.
+    pub manifest_sha256: Option<String>,
+    /// The SHA-256 of the generated lockfile, if generated.
+    pub lockfile_sha256: Option<String>,
+    /// The compiled-in native crates in manifest order (empty when not
+    /// generated).
+    #[serde(default)]
+    pub natives: Vec<NativeCrateEntry>,
 }
 
 /// ETS table summary.
@@ -980,6 +1028,35 @@ mod tests {
 
         let back = read_crashdump(buf.as_slice()).expect("read");
         assert_eq!(back, dump, "round-tripped dump must equal the original");
+    }
+
+    #[test]
+    fn build_info_section_round_trips_and_renders() {
+        // The E3 native manifest: a generated binary's build_info survives the
+        // CBOR round trip and its crate names surface in the `dream crashdump`
+        // JSON view -- "which native crate versions was this node running".
+        let mut dump = representative_dump();
+        dump.build_info = Some(BuildInfoSection {
+            generated: true,
+            manifest_sha256: Some("deadbeef".to_string()),
+            lockfile_sha256: Some("cafef00d".to_string()),
+            natives: vec![NativeCrateEntry {
+                name: "ex_tokenize_native".to_string(),
+                source: "1.3.0".to_string(),
+            }],
+        });
+
+        let mut buf = Vec::new();
+        write_crashdump(&dump, &mut buf).expect("write");
+        let back = read_crashdump(buf.as_slice()).expect("read");
+        assert_eq!(
+            back.build_info, dump.build_info,
+            "the native build manifest must survive the CBOR round trip"
+        );
+
+        let json = crashdump_to_json(&dump);
+        assert!(json.contains("ex_tokenize_native"), "{json}");
+        assert!(json.contains("deadbeef"), "{json}");
     }
 
     #[test]

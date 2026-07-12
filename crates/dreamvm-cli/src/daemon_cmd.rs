@@ -10281,6 +10281,33 @@ pub fn write_crashdump_now(
     // Recent log ring buffer: the one section dreamvm-logging owns.
     dump.capture_recent_log();
 
+    // Native build manifest (E3 crash forensics): fold dreamvm:build_info/0 into
+    // the dump so the fault report is self-describing about its native surface.
+    // The registry lives at layer 5 and is reachable here (not from
+    // dreamvm-logging), so the section is populated at the capture site like
+    // every other. A plain downloadable binary reports `generated => false`.
+    dump.build_info = Some(match dreamvm_resources::build_info() {
+        Some(bi) => dreamvm_logging::crashdump::BuildInfoSection {
+            generated: true,
+            manifest_sha256: Some(bi.manifest_sha256.clone()),
+            lockfile_sha256: Some(bi.lockfile_sha256.clone()),
+            natives: bi
+                .natives
+                .iter()
+                .map(|nc| dreamvm_logging::crashdump::NativeCrateEntry {
+                    name: nc.name.clone(),
+                    source: nc.source.clone(),
+                })
+                .collect(),
+        },
+        None => dreamvm_logging::crashdump::BuildInfoSection {
+            generated: false,
+            manifest_sha256: None,
+            lockfile_sha256: None,
+            natives: Vec::new(),
+        },
+    });
+
     // Check deadline before heavier introspection.
     if deadline
         .map(|d| std::time::Instant::now() >= d)
