@@ -299,6 +299,26 @@ these be documented as thought of):
   test failures emit the same incident bundle production crashes get
   once E3's enrichment exists -- wire it when the stitched-trace
   residual lands.
+  (13) **the eval rung (owner ask 2026-07-12)**: vm.eval_erl(src) /
+  vm.eval_ex(src) -- run an inline EXPRESSION (no module) against the
+  live VM via the landed Node::eval composed over
+  erl_scan/erl_parse/erl_eval:exprs (Erlang; the -eval path DREAM
+  already runs) / Code.eval_string (Elixir). Prerequisite: a
+  LiveVm::with_stdlib() boot profile over the embedded-OTP bundle
+  (~0.7s cold, cache per test binary) -- the minimal headless boot
+  has no stdlib to eval against;
+  (14) **ex_eval!/erl_eval! macros with typed bindings** -- the
+  HEEx-assigns analog and the round-trip killer feature: compile-time
+  syntax check under the pinned toolchain (Code.string_to_quoted /
+  erl_parse at Rust build time, span-mapped errors; Erlang bonus
+  rung: embed the parsed ABSTRACT FORMS as ETF and hand them to
+  erl_eval:exprs, zero runtime scan/parse), Rust values interpolated
+  IN as eval bindings via Encode, the result decoded OUT via Decode:
+  `let sum: i64 = ex_eval!(vm, "MyRustService.add(a, b)", a = 7,
+  b = 35)?` -- inline Elixir mid-test calling the Rust under test,
+  both boundaries typed. Calling-Rust-FROM-BEAM inline needs nothing
+  new beyond this: the Rust service is a registered process, the
+  snippet just GenServer.calls it.
 
 ## 2. v0.8-PARALLEL -- the perf-parity completion program
 
