@@ -29,7 +29,15 @@ defects and warts.
   the case_clause originates from a DREAM BIF/dets behavior that
   diverges under contention. [severity: parity bug, load-only;
   owner: lane-dets-race investigating; found by the differential
-  suite doing exactly its job]
+  suite doing exactly its job. ROOT-CAUSE POINTER (3rd occurrence,
+  stderr captured by the helper): {"Tab copier iteration failed",
+  {{bad_object, slot_objects}, "...doc.DAT"}} -- DREAM's dets layer
+  corrupts or mis-reads slot objects on a .DAT under contention; the
+  tab-copier machinery underlies BOTH symptoms. PUSH EXCEPTION
+  (recorded): integration pushes proceed while sweeps red ONLY on
+  this registered pre-existing bug's known symptoms in the mnesia
+  family (each occurrence's evidence forwarded to the lane); any
+  OTHER red still gates.]
 
 - **seq_trace receive-side token application is missing for Rust-tier
   processes.** The SEND event + token stamping landed (C6); the token
