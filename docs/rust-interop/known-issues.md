@@ -24,13 +24,6 @@ defects and warts.
   pole. The await seam as shipped is a *call-through*, not a *suspend-and-resume*,
   and the docs should say so. [from: E5 element 4b]
 
-- **`validate_registered_imports` has NO caller**, so `dreamvm:native_info`'s
-  `dangling_imports` is structurally `0` -- it reports health it never checks.
-  Either wire it into daemon boot (an honest boot-time validation) or stop
-  publishing the field. Publishing an unchecked `0` is the worst of both.
-  [from: E5 element 6]
-
-
 - **A fiber spawned during the daemon's synchronous `-eval`/`-s`/`-run`
   shim does not run until the serve loop takes over -- and never, if the
   shim halts the VM.** The residual of the boot-thread pin fix (ADR 0033's
@@ -381,7 +374,7 @@ defects and warts.
   and the effect verbs take the same per-verb-shim shape the receive
   verbs do -- each records an effect `Desire` and yields, and the poll
   wrap resolves it with the process's real VM access (D3 inc 6). LANDED:
-  `self_pid` (cached), `send` (the full `Dest` pid/name cut), the marquee
+  `self_pid` (cached), `send` (local and remote pids plus local names), the marquee
   `call` (the gen_call wire-out -- mint ref, monitor, `{'$gen_call',
   {self, Mref}, Req}` send, A5 reply await, post-reply demonitor -- all
   hand-rolled scheduler-side, exactly as `gen_call_send` would against an
@@ -401,8 +394,9 @@ defects and warts.
   `demonitor`/timers and `monitor_nodes`/`trap_signal` as standalone
   fiber verbs, and the Env-pole `reply` (03 keeps it out -- a fiber
   replies via a captured `Node`'s `ReplyTo::reply_via`). `multi_call`/
-  `pg_monitor` are pid/name-addressed via the plain-Mref scatter; the
-  resolver-addressed grammar is the follow-up. The pg HEADLESS-host half
+  `pg_monitor` remain local pid/name-addressed via the plain-Mref scatter;
+  remote call monitoring and the resolver-addressed grammar are follow-ups.
+  The pg HEADLESS-host half
   (P6 mint-first + `HostExitRoute` + the persistent-headless boot-install
   + the `PgHostEvents` drain + the A1 panic->exit closure) is CONFIRMED
   its own increment, not this rider.

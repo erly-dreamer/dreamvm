@@ -96,10 +96,10 @@ impl std::error::Error for RecvTimeout {}
 /// A [`Fiber`] destination could not be routed by its scheduler-side effect
 /// surface.
 ///
-/// [`Fiber::send`] and [`Fiber::call`] resolve a directly-addressable
-/// destination (a local pid or locally registered name). Remote pids and the
-/// resolver-backed grammar (`{name, node}`, `{global, _}`, and `{via, _, _}`)
-/// return this error until the fiber effect surface supports distribution.
+/// [`Fiber::send`] accepts local and remote pids plus locally registered names.
+/// [`Fiber::call`] currently accepts local pids and locally registered names.
+/// Resolver-backed destinations (`{name, node}`, `{global, _}`, and
+/// `{via, _, _}`) are not available from a fiber yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnroutableDest;
 
@@ -114,8 +114,7 @@ impl std::error::Error for UnroutableDest {}
 /// Why a [`Fiber::call`] did not return a reply.
 #[derive(Debug)]
 pub enum CallError {
-    /// The destination is not a local pid or locally registered name
-    /// ([`UnroutableDest`]).
+    /// The destination is not a local pid or locally registered name.
     Unroutable(UnroutableDest),
     /// The server was not a monitorable local process (`noproc`), or it exited
     /// mid-call carrying `reason` (the gen_call `DOWN`). The reason term is
@@ -334,9 +333,10 @@ impl<'y> Fiber<'y> {
     /// first-cut latency of the ambient-channel effect route -- a captured
     /// ingress sender would make `send` zero-yield, a named follow-up). Errors
     /// only on a destination this surface cannot route ([`UnroutableDest`]:
-    /// a remote pid, `{name, node}`, `{global, _}`, or `{via, _, _}`).
+    /// `{name, node}`, `{global, _}`, or `{via, _, _}`). Local and remote pids
+    /// use the same API; the scheduler hands remote delivery to distribution.
     pub fn send(&mut self, dest: impl IntoDest, msg: impl Encode) -> Result<(), UnroutableDest> {
-        let dest = self.local_dest_to_term(dest.into_dest())?;
+        let dest = self.send_dest_to_term(dest.into_dest())?;
         let msg = encode_owned_to_term(msg);
         channel::record_desire(Desire::Send { dest, msg });
         self.yielder.suspend(());
@@ -363,7 +363,7 @@ impl<'y> Fiber<'y> {
         deadline: Deadline,
     ) -> Result<R::Reply, CallError> {
         let server = self
-            .local_dest_to_term(dest.into_dest())
+            .local_call_dest_to_term(dest.into_dest())
             .map_err(CallError::Unroutable)?;
         let req = encode_owned_to_term(req);
         let reply = self.gen_call_raw(server, req, deadline)?;
@@ -510,7 +510,15 @@ impl<'y> Fiber<'y> {
     /// Lower a destination the fiber scheduler can route today. Fetching the
     /// fiber's own pid on the first direct-pid use supplies the local node name
     /// and is then cached.
-    fn local_dest_to_term(&mut self, dest: Dest) -> Result<Term, UnroutableDest> {
+    fn send_dest_to_term(&self, dest: Dest) -> Result<Term, UnroutableDest> {
+        match dest {
+            Dest::Pid(pid) => Ok(Term::pid(DreamPid::new(pid))),
+            Dest::Name(name) => Ok(Term::atom(name)),
+            Dest::NameOnNode(..) | Dest::Global(_) | Dest::Via(..) => Err(UnroutableDest),
+        }
+    }
+
+    fn local_call_dest_to_term(&mut self, dest: Dest) -> Result<Term, UnroutableDest> {
         match dest {
             Dest::Pid(pid) if pid.node() == self.self_pid().node() => {
                 Ok(Term::pid(DreamPid::new(pid)))
@@ -767,25 +775,28 @@ mod tests {
     }
 
     #[test]
-    fn remote_pid_is_rejected_before_a_send_desire_is_recorded() {
-        let local_pid = erly_symbols::Pid::new(erly_symbols::Atom::known("local@host"), 1, 0, 1);
+    fn remote_pid_records_a_send_desire_for_the_scheduler() {
         let remote_pid = erly_symbols::Pid::new(erly_symbols::Atom::known("remote@host"), 2, 0, 1);
+        let expected = remote_pid.clone();
         let mut fut = FiberFuture::from_body(build("remote_send", None), move |fib| {
-            assert_eq!(fib.send(remote_pid, 42_u64), Err(UnroutableDest));
+            fib.send(remote_pid, 42_u64)
+                .expect("remote pid is routable");
             Ok(normal_result_term())
         })
         .expect("stack alloc");
 
         let (p1, d1) = poll_once(&mut fut, Resume::Start);
         assert!(matches!(p1, Poll::Pending));
-        assert!(matches!(d1, Some(Desire::SelfPid)));
+        match d1 {
+            Some(Desire::Send { dest, msg }) => {
+                assert_eq!(dest.as_pid().map(|pid| pid.inner()), Some(&expected));
+                assert!(matches!(msg.view(), ReprView::Int(42)));
+            }
+            other => panic!("expected a remote Send desire, got {other:?}"),
+        }
 
-        let (p2, d2) = poll_once(&mut fut, Resume::SelfPid(DreamPid::new(local_pid)));
+        let (p2, _) = poll_once(&mut fut, Resume::EffectDone);
         assert!(matches!(p2, Poll::Ready(Ok(_))));
-        assert!(
-            d2.is_none(),
-            "a rejected remote pid must not reach the poller"
-        );
     }
 
     #[test]

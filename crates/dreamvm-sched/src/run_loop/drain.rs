@@ -4967,11 +4967,10 @@ impl Scheduler {
                 }
             }
             Desire::Send { dest, msg } => {
-                // BEAM `!`: deliver to a live local target, drop silently for a
-                // dead pid / unregistered name. Either way the fiber resumes.
-                if let Some(target) = self.resolve_fiber_dest(&dest) {
-                    self.table.send(&target, msg);
-                }
+                // Use the ordinary process send primitive so local routing,
+                // remote distribution, wakeups, and seq-trace token handling
+                // stay identical to a BEAM process executing `!`.
+                let _ = self.table.deliver_send(pid, &dest, &msg, true);
                 if let Some(proc) = self.table.get_mut(pid) {
                     proc.set_fiber_park(FiberPark::Deliver(FiberDeliver::EffectDone));
                 }

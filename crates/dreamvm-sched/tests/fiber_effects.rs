@@ -34,7 +34,7 @@ use dreamvm_fiber::{
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_messaging::{Delivery, Request, classify};
 use dreamvm_nif::{Decode, Encode};
-use dreamvm_process::{ExitReason, SpawnOpts};
+use dreamvm_process::{DistSendTarget, ExitReason, SpawnOpts};
 use dreamvm_sched::fiber::spawn_fiber;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, ReprView, Term};
@@ -233,6 +233,43 @@ fn fiber_send_and_self_pid_effect_verbs() {
         matches!(got.view(), ReprView::Int(42)),
         "fib.send delivered the message; got {got:?}"
     );
+}
+
+#[test]
+fn fiber_remote_send_uses_the_distribution_queue() {
+    let (mut sched, sibling_mod) = build_fiber_sched();
+    let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
+    let remote = erly_symbols::Pid::new(erly_symbols::Atom::known("peer@host"), 42, 0, 1);
+    let remote_for_fiber = remote.clone();
+
+    let fiber_pid = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("remote-send"), move |fib| {
+            fib.send(remote_for_fiber, 42_u32)
+                .expect("a remote pid is a routable send target");
+            Ok(normal_result_term())
+        })
+        .expect("stack alloc"),
+    );
+
+    for _ in 0..20_000 {
+        let _ = sched.run_one();
+        if !sched.process_table().pending_dist_sends.is_empty() {
+            break;
+        }
+    }
+    let pending = sched.process_table_mut().take_pending_dist_sends();
+    assert_eq!(pending.len(), 1, "one remote send must be queued");
+    assert_eq!(pending[0].from, fiber_pid);
+    assert!(
+        matches!(&pending[0].target, DistSendTarget::Pid(pid) if pid == &remote),
+        "the distribution target must preserve the remote pid"
+    );
+    assert!(matches!(pending[0].msg.view(), ReprView::Int(42)));
+
+    let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
+        .expect("the fiber resumes after queueing the send");
+    assert_eq!(reason, ExitReason::Normal);
 }
 
 /// Read the `$gen_call` envelope from `server`'s mailbox, and answer it to
