@@ -178,6 +178,10 @@ acceptance:
     # A5 native-await seam, answered by an ordinary Elixir GenServer. A5's
     # v0.8-gating consumer.
     RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_native_gen_call -- --test-threads=1
+    # Element 6: typed imports -- a native hot path calling live Elixir policy on
+    # the INLINE rung (Rung 1), and the R6 fault contract firing when an inline
+    # callee suspends.
+    RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_imports -- --test-threads=1
     # Element 5: timers both ways -- an Env-armed `send_after` from a Rust BIF and
     # the erly-core `{noreply, State, Timeout}` receive-timeout, on one wheel. Both
     # counters move only when a timer FIRES.

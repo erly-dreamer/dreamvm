@@ -66,6 +66,7 @@ pub mod config_cache;
 pub mod dispatch;
 pub mod doc_watcher;
 pub mod pool_manager;
+pub mod rules;
 pub mod timers;
 
 pub use config_cache::ConfigCall;

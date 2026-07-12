@@ -38,6 +38,7 @@ extern crate self as dreamvm_messaging;
 
 mod delivery;
 mod dest;
+mod env_import;
 mod gen_call;
 mod kernel;
 mod reply;
@@ -48,6 +49,7 @@ mod tests;
 
 pub use delivery::{Delivery, classify, classify_with_kernel};
 pub use dest::{Dest, DestError, IntoDest};
+pub use env_import::EnvImportHost;
 pub use gen_call::{GenCallError, GenCallRefs, gen_call_send};
 pub use kernel::{NodeDownReason, NodeInfo, NodeType};
 pub use reply::{ReplyError, ReplyHost, ReplyTo};

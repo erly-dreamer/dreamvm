@@ -308,6 +308,34 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
   end
 
   # ==================================================================
+  # ELEMENT 6: typed imports -- the native hot path calls LIVE Elixir policy.
+  # ==================================================================
+
+  # `ExTokenize.score/1` tokenizes natively and then calls
+  # `DreamAcceptance.Rules.weight/1` once per token through an
+  # `#[import(inline)]`: the Elixir callee runs on the caller's own process and
+  # reductions, with no process hop. The scoring RULE is policy and lives in
+  # Elixir (reloadable on a running node); the loop that applies it thousands of
+  # times is Rust. A stock-BEAM NIF cannot call back into Elixir at all.
+  @impl true
+  def handle_event("score", _params, socket) do
+    {:reply, %{"score" => ExTokenize.score(@sample)}, socket}
+  end
+
+  # The R6 fault contract, fired rather than described. The imported Elixir body
+  # SUSPENDS (blocks in a receive), and an inline callee runs on the caller's own
+  # stack with nowhere to park -- so the VM must raise the catchable, NAMED
+  # `inline_apply_suspended` rather than deadlocking a scheduler or killing the
+  # caller with an opaque reason.
+  @impl true
+  def handle_event("score_suspending", _params, socket) do
+    case ExTokenize.score_suspending("parseHTTPResponse") do
+      {:error, :inline_apply_suspended} -> {:reply, %{"faulted" => true}, socket}
+      {:ok, w} -> {:reply, %{"faulted" => false, "weight" => w}, socket}
+    end
+  end
+
+  # ==================================================================
   # ELEMENT 4(b): the in-scheduler specialist -- a native gen_call over the
   # NATIVE AWAIT seam.
   # ==================================================================

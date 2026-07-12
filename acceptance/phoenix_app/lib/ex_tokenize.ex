@@ -124,4 +124,25 @@ defmodule ExTokenize do
   `receive`-based call.
   """
   def config_fetch(_key, _timeout_ms), do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc """
+  Score a document: tokenize it, then sum its tokens' weights under the LIVE
+  Elixir scoring policy (`DreamAcceptance.Rules.weight/1`).
+
+  A NIF that calls back into Elixir, once per token, on the caller's own
+  reductions -- no process hop, no scheduling dance. A stock-BEAM NIF cannot do
+  this; DREAM's typed imports can, and this is the hot path that uses one.
+  """
+  def score(_doc), do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc """
+  The R6 fault probe: score a token through an inline import whose Elixir body
+  SUSPENDS (it blocks in a `receive`).
+
+  An inline callee runs on the caller's own stack and has nowhere to park, so the
+  VM raises the catchable `{:inline_apply_suspended, {m, f, a}}` and this returns
+  `{:error, :inline_apply_suspended}`. The contract is that the fault is NAMED
+  and CATCHABLE -- not a deadlock, not an opaque kill.
+  """
+  def score_suspending(_token), do: :erlang.nif_error(:nif_not_loaded)
 end
