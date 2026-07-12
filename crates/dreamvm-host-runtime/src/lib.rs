@@ -69,6 +69,7 @@ mod headless;
 mod hibernate;
 mod io_host;
 mod native_spawn_host;
+mod native_validation;
 mod net_kernel_host;
 mod node;
 mod process_tier;
@@ -128,6 +129,8 @@ pub use native_spawn_host::{
     NativeChildFactory, NativeChildType, NativeFiber, SchedulerNativeSpawner,
     install_native_spawner, spawn_native_fiber,
 };
+#[doc(hidden)]
+pub use native_validation::{NativeBootReport, validate_native_registrations};
 // The fiber-tier author surface. `NativeFiber::run` names `Fiber` in its own
 // signature, so a native crate cannot implement the trait without it -- re-export
 // rather than force every consumer to carry a `dreamvm-fiber` edge. (Fiber's

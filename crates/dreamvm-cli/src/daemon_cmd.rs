@@ -1145,6 +1145,46 @@ impl DaemonError {
     }
 }
 
+fn validate_native_boot_registrations(scheduler: &mut Scheduler) -> Result<(), DaemonError> {
+    let report = dreamvm_host_runtime::validate_native_registrations(scheduler);
+
+    for reg in &report.imports.deferred {
+        tracing::warn!(
+            target = %format!("{}:{}/{}", reg.module, reg.function, reg.arity),
+            "native import target module is not loaded yet; validation deferred"
+        );
+    }
+    for reg in &report.app_env.unset {
+        tracing::warn!(
+            app = reg.app,
+            key = reg.key,
+            "native app-env accessor names an unset key"
+        );
+    }
+    for reg in &report.app_env.deferred {
+        tracing::warn!(
+            app = reg.app,
+            key = reg.key,
+            "native app-env application is not loaded yet; validation deferred"
+        );
+    }
+
+    if report.imports.should_fail_boot() {
+        let targets = report
+            .imports
+            .missing
+            .iter()
+            .map(|reg| format!("{}:{}/{}", reg.module, reg.function, reg.arity))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(DaemonError::load(format!(
+            "native imports refer to missing exports in loaded modules: {targets}"
+        )));
+    }
+
+    Ok(())
+}
+
 fn run_inner(args: DaemonArgs) -> Result<u8, DaemonError> {
     // 0. Expand any -args_file tokens in the trailing erl_flags before any flag
     //    interpretation. OTP's erlexec.c::initial_argv_massage does this before
@@ -2809,6 +2849,13 @@ async fn run_node(
     // ADDITIVE presence. The query hatch is wired (the global host's liveness
     // gate reads the authoritative ProcessTable). See `install_native_global_host`.
     install_native_global_host(&mut scheduler);
+
+    // The linked Rust inventory is complete before main, but its targets are not
+    // meaningful until OTP boot has loaded the configured applications and code.
+    // Validate here, after boot/start_apps and before advertising readiness.
+    // Targets in modules/apps that load lazily remain deferred; a loaded module
+    // missing an imported export is a configuration error and stops boot.
+    validate_native_boot_registrations(&mut scheduler)?;
 
     // Boot complete: hand SIGTERM off from the boot watchdog (exit-immediately
     // semantics) to `wait_for_shutdown` inside `drive_scheduler_until_signal`,

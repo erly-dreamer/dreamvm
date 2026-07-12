@@ -75,6 +75,14 @@ pub enum BootError {
     /// unwinds cleanly and releases the one-per-process guard.
     #[error("DREAM boot panicked before the VM came up")]
     BootPanicked,
+
+    /// A typed import names a loaded BEAM module which does not export the
+    /// declared function and arity.
+    #[error("DREAM boot found missing native import targets: {targets}")]
+    MissingNativeImports {
+        /// Comma-separated `module:function/arity` targets which were absent.
+        targets: String,
+    },
 }
 
 /// The boot profile used by a [`Dream`].
@@ -221,7 +229,7 @@ impl Dream {
         // returns across the join.
         let profile = config.profile;
         let erl_libs = config.erl_libs.clone();
-        let scheduler = std::thread::spawn(move || match profile {
+        let mut scheduler = std::thread::spawn(move || match profile {
             // Headless: a minimal boot set, and a code path only if the embedder
             // asked for one (`DreamConfig::erl_libs`). Without it the module set
             // is empty and no BEAM module resolves.
@@ -241,6 +249,19 @@ impl Dream {
         })
         .join()
         .map_err(|_| BootError::BootPanicked)?;
+
+        let validation = crate::validate_native_registrations(&mut scheduler);
+        if validation.imports.should_fail_boot() {
+            return Err(BootError::MissingNativeImports {
+                targets: validation
+                    .imports
+                    .missing
+                    .iter()
+                    .map(|reg| format!("{}:{}/{}", reg.module, reg.function, reg.arity))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            });
+        }
 
         let vm = match &config.tokio_handle {
             // Host lends a runtime: DREAM's tasks ride the host's handle.

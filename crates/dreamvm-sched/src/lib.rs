@@ -1524,6 +1524,70 @@ impl Scheduler {
         Arc::clone(self.env.modules.read().unwrap().dispatch_table())
     }
 
+    /// Report whether `module:function/arity` is currently callable.
+    ///
+    /// `Some(true)` means the target is a native BIF or an exported function in
+    /// a loaded module. `Some(false)` means the module is loaded but does not
+    /// export the target. `None` means the module has not been loaded yet.
+    ///
+    /// This is the read-only composition seam used by boot-time native-import
+    /// validation. It deliberately follows the scheduler's complete dispatch
+    /// surface rather than consulting only the bytecode module table: an import
+    /// of `erlang:self/0`, `ets:lookup/2`, or another native target is callable
+    /// even though no ordinary `DreamModule` owns that implementation.
+    pub fn export_status(&self, module: &str, function: &str, arity: u32) -> Option<bool> {
+        let bifs = &self.env.bifs;
+        let is_native = bifs
+            .process_bif_table
+            .lookup(module, function, arity)
+            .is_some()
+            || bifs
+                .bif_table
+                .lookup(module, function, arity)
+                .is_some_and(|bif_ref| bifs.bif_table.entry_view(bif_ref).is_some())
+            || bifs
+                .lists_ho_bif_table
+                .lookup(module, function, arity)
+                .is_some()
+            || bifs
+                .maps_ho_bif_table
+                .lookup(module, function, arity)
+                .is_some()
+            || (module == "ets"
+                && (bifs.ets_bif_table.lookup(function, arity).is_some()
+                    || bifs.ets_ho_bif_table.lookup(function, arity).is_some()))
+            || bifs
+                .ssl_ho_bif_table
+                .lookup(module, function, arity)
+                .is_some();
+        if is_native {
+            return Some(true);
+        }
+
+        let modules = self.module_table();
+        if let Some(loaded) = modules
+            .values()
+            .find(|loaded| loaded.name.atom().as_str() == module)
+        {
+            let exported = if loaded.metadata.exports.is_empty() {
+                loaded
+                    .functions
+                    .iter()
+                    .any(|f| f.name.atom().as_str() == function && f.arity == arity)
+            } else {
+                loaded
+                    .metadata
+                    .exports
+                    .iter()
+                    .any(|(f, a)| f.atom().as_str() == function && *a == arity)
+            };
+            return Some(exported);
+        }
+
+        let module_atom = erly_symbols::Atom::from_utf8(module.as_bytes()).ok()?;
+        self.code_server().is_loaded(&module_atom).then_some(false)
+    }
+
     /// Render a one-line-per-process snapshot of every live process in the
     /// scheduler: `pid=N [name=...] status=... module=... ip=N mbox=N`.
     ///
