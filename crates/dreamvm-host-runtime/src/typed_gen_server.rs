@@ -64,7 +64,7 @@ use dreamvm_messaging::Request;
 use dreamvm_nif::{Decode, Encode, TermRef, encode_to_term};
 use dreamvm_term::Term as DreamTerm;
 use erly_etf::Term as EtfTerm;
-use erly_genserver_core::{CallReply, GenServer, GenServerError};
+use erly_genserver_core::{CallReply, GenServer, GenServerError, SysReply, SystemMessage};
 use erly_node_substrate::GenCallEnvelope;
 use erly_symbols::{Atom, Pid as ErlPid};
 use tokio::runtime::Handle;
@@ -210,6 +210,25 @@ pub trait TypedGenServer: Send + 'static {
     /// un-replied whatever this returns.
     fn handle_foreign(state: Self::State, term: TermRef<'_>) -> ForeignReply<Self::State>;
 
+    /// Render this service's state as a map-shaped term for
+    /// `dreamvm_native:get_state/1` (and the crash dump) -- the E3 `:sys.get_state`
+    /// analog, rendered WHERE the state lives (in this drive task, synchronously).
+    ///
+    /// Default: the `'$opaque'` sentinel (the state is not introspectable). A
+    /// service whose `State` derives [`Inspect`](dreamvm_nif::Inspect) opts in
+    /// with a one-line override:
+    ///
+    /// ```ignore
+    /// fn inspect_state(state: &Self::State) -> Term { state.inspect() }
+    /// ```
+    ///
+    /// The override is manual because stable Rust cannot auto-detect an `Inspect`
+    /// impl at the generic render site (no `min_specialization`); the redaction /
+    /// map shape all come from the derive, only the opt-in wiring is by hand.
+    fn inspect_state(_state: &Self::State) -> DreamTerm {
+        DreamTerm::atom(Atom::known("$opaque"))
+    }
+
     /// Whether the service traps EXIT signals (default `true`, OTP's
     /// `proc_lib`-spawned gen_server semantics).
     fn trap_exit() -> bool {
@@ -278,6 +297,24 @@ impl<T: TypedGenServer> GenServer for TypedAdapter<T> {
                 ForeignReply::Continue { state } => InfoReply::Continue { state },
                 ForeignReply::Stop { reason, state } => InfoReply::Stop { reason, state },
             },
+        }
+    }
+
+    fn handle_sys(state: Self::State, message: SystemMessage) -> SysReply<Self::State> {
+        match message {
+            // `sys:get_state` / `dreamvm_native:get_state` (E3): render T's state
+            // WHERE it lives -- synchronously, in this drive task -- via the
+            // service's Inspect hook, replying the OTP-verbatim `{ok, State}`.
+            SystemMessage::GetState => {
+                let rendered = T::inspect_state(&state);
+                let ok_tuple = DreamTerm::tuple(vec![DreamTerm::atom(Atom::known("ok")), rendered]);
+                let reply_term = dream_to_etf_unindexed(&ok_tuple)
+                    .unwrap_or_else(|_| dream_to_etf_for_format(&ok_tuple));
+                SysReply::Reply { reply_term, state }
+            }
+            // Every other sys command keeps the C1 default (Ignore -> the peer's
+            // `sys:` call times out), unchanged by this override.
+            _ => SysReply::Ignore { state },
         }
     }
 }

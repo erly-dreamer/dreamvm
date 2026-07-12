@@ -54,6 +54,15 @@ mod author_surface {
     type NamesIoData = IoData;
     fn names_decode_ref<'a, T: DecodeRef<'a>>() {}
 
+    // E3: the Inspect derive + trait (state -> map for get_state / crash dump).
+    #[derive(Inspect)]
+    struct Rendered {
+        n: u32,
+        #[inspect(redact)]
+        secret: u32,
+    }
+    fn names_inspect<T: Inspect>() {}
+
     // --- messaging: the Request derive + reply assoc, the destination /
     //     delivery / reply-capability vocabulary. ---
     #[derive(Encode, Decode, Request, PartialEq, Debug, Clone)]

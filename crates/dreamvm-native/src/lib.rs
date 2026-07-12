@@ -77,7 +77,13 @@ pub mod codec {
     //! decode). [`TermRef`] is the borrowed view a [`DecodeRef`] reads without
     //! copying; [`BigInt`] carries arbitrary-precision integers; [`ConvError`]
     //! is the decode-failure reason.
-    pub use dreamvm_nif::{BigInt, Bytes, ConvError, Decode, DecodeRef, Encode, IoData, TermRef};
+    //!
+    //! [`Inspect`] (`#[derive(Inspect)]`) is the observability sibling: it
+    //! renders a process's state as a map for `dreamvm_native:get_state/1` / the
+    //! crash dump, with `#[inspect(redact)]` fields hidden behind `'$redacted'`.
+    pub use dreamvm_nif::{
+        BigInt, Bytes, ConvError, Decode, DecodeRef, Encode, Inspect, IoData, TermRef,
+    };
 }
 
 pub mod messaging {
@@ -275,7 +281,9 @@ pub mod introspection {
 /// `ExportLookup`) -- are deliberately absent; they are seams for the runtime
 /// and the `#[bif]` macro, not for you.
 pub mod prelude {
-    pub use crate::codec::{BigInt, Bytes, ConvError, Decode, DecodeRef, Encode, IoData, TermRef};
+    pub use crate::codec::{
+        BigInt, Bytes, ConvError, Decode, DecodeRef, Encode, Inspect, IoData, TermRef,
+    };
     pub use crate::embed::{BootError, Dream, DreamConfig};
     pub use crate::env::{BifEnv, CanSuspend, Env, IsSuspendable, NoSuspend, Pole};
     pub use crate::imports::{ImportError, NoError, beam_module};

@@ -255,6 +255,108 @@ fn encode_struct_body(
     }
 }
 
+// ===========================================================================
+// #[derive(Inspect)]
+// ===========================================================================
+
+/// Derive `Inspect`: render this struct's state as a map-shaped term for
+/// `dreamvm_native:get_state/1` / the crash dump (v0.8 E3). Each named field
+/// renders `field => value` (the value via its `Encode`); a field marked
+/// `#[inspect(redact)]` renders `field => '$redacted'` instead. Structs only --
+/// process state is a struct, and a map needs field names.
+#[proc_macro_derive(Inspect, attributes(inspect))]
+pub fn derive_inspect(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    expand_inspect(input)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+fn expand_inspect(input: DeriveInput) -> syn::Result<TokenStream2> {
+    let ident = &input.ident;
+
+    let fields = match &input.data {
+        Data::Struct(s) => &s.fields,
+        _ => {
+            return Err(syn::Error::new(
+                input.span(),
+                "Inspect can only be derived for structs (process state is a \
+                 struct; a map render needs named fields)",
+            ));
+        }
+    };
+
+    // The map render needs field names.
+    let named = match fields {
+        Fields::Named(n) => &n.named,
+        _ => {
+            return Err(syn::Error::new_spanned(
+                ident,
+                "Inspect requires a struct with NAMED fields (the map keys are \
+                 the field names)",
+            ));
+        }
+    };
+
+    // Non-redacted fields render via `Encode`, so bound the type params with it.
+    let mut generics = input.generics.clone();
+    bound_type_params(&mut generics, &quote!(::dreamvm_nif::Encode));
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+
+    let mut pushes = Vec::new();
+    for f in named {
+        let id = f.ident.as_ref().expect("named field has an ident");
+        let key = id.to_string();
+        if field_inspect_redacts(&f.attrs)? {
+            pushes.push(quote! {
+                __pairs.push((
+                    ::dreamvm_nif::__private::atom(#key),
+                    ::dreamvm_nif::__private::redacted(),
+                ));
+            });
+        } else {
+            pushes.push(quote! {
+                __pairs.push((
+                    ::dreamvm_nif::__private::atom(#key),
+                    ::dreamvm_nif::__private::encode(&self.#id),
+                ));
+            });
+        }
+    }
+
+    Ok(quote! {
+        impl #impl_generics ::dreamvm_nif::Inspect for #ident #ty_generics #where_clause {
+            fn inspect(&self) -> ::dreamvm_nif::__private::Term {
+                let mut __pairs: ::std::vec::Vec<(
+                    ::dreamvm_nif::__private::Term,
+                    ::dreamvm_nif::__private::Term,
+                )> = ::std::vec::Vec::new();
+                #(#pushes)*
+                ::dreamvm_nif::__private::map(__pairs)
+            }
+        }
+    })
+}
+
+/// Whether a field carries `#[inspect(redact)]`.
+fn field_inspect_redacts(attrs: &[syn::Attribute]) -> syn::Result<bool> {
+    let mut redact = false;
+    for attr in attrs {
+        if !attr.path().is_ident("inspect") {
+            continue;
+        }
+        attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("redact") {
+                redact = true;
+                Ok(())
+            } else {
+                Err(meta.error("unknown `#[inspect(...)]` option; expected `redact`"))
+            }
+        })?;
+    }
+    Ok(redact)
+}
+
 fn encode_enum_body(e: &syn::DataEnum) -> syn::Result<TokenStream2> {
     let mut arms = Vec::new();
     for v in &e.variants {

@@ -283,6 +283,51 @@ defects and warts.
   the template) or armed events silently classify as Foreign. [from:
   D3 inc-6 integration review]
 
+- **`get_state` for a FIBER's state is not expressible on the landed
+  D3 seam (STOP-reported, not forced).** The gen_server / typed-gen_server
+  render path is fully landed (handle_sys renders the `Inspect` map
+  synchronously in the drive task; `sys:get_state` returns
+  `{ok, RenderedMap}`). The fiber render arm is NOT, for a structural
+  reason: per ADR-0033 Decision 2 + the D3 inc-5 adjudication
+  (`10-increments.md`), the poller has NO access to the coroutine body or
+  its state -- the ambient channel carries only a `Desire` out and a
+  `Resume` in. So only the body can render (it alone holds `&self`), which
+  needs a `Resume::RenderRequest` the body reads at each suspend verb AND
+  a `Desire::RenderedState(Term)` it emits -- exactly the DEFERRED fiber
+  VM-effect surface (the "VM-EFFECT surface DEFERRED to a follow-up"
+  entry). A fiber `get_state` rides that tier, returning `'$busy'` when the
+  fiber does not reach a suspend within the timeout. [from: E3-completion
+  lane; owner: the fiber VM-effect tier]
+
+- **`inspect_state` is a one-line manual opt-in, not auto-wired from
+  `#[derive(Inspect)]`.** `TypedGenServer::inspect_state` defaults to the
+  `'$opaque'` sentinel; a service whose `State` derives `Inspect` opts in
+  with `fn inspect_state(s) -> Term { s.inspect() }`. It cannot be
+  auto-wired because stable Rust cannot detect a trait impl at the generic
+  render site (`TypedAdapter<T>` is monomorphized, but method resolution
+  runs at type-check time with `T::State` abstract -- autoref
+  specialization through a generic helper always resolves to the fallback,
+  verified). A `TypeId`-keyed `inventory` registry emitted by the derive
+  (render fn looked up by the concrete state's `TypeId`, `'$opaque'` when
+  absent) would auto-wire it on stable; deferred as disproportionate to
+  the one-line override. [from: E3-completion lane]
+
+- **`dreamvm_native:get_state/1` DREAM-native BEAM verb: transport landed,
+  the client wrapper is a bounded follow-up.** The RENDER path is complete
+  and tested -- OTP `sys:get_state/1` already works against a native typed
+  gen_server (handle_sys answers `GetState` with the `Inspect` `{ok, Map}`),
+  so the introspection is reachable today. The DREAM-native
+  `dreamvm_native:get_state/1` verb's ONLY delta is the `'$busy'`-on-timeout
+  softening (`sys:get_state` EXITS on timeout; the verb degrades). That is a
+  client-side trapping BIF -- send `{system, {alias, Ref}, get_state}` and
+  await `{Ref, {ok, State}}` over the A5 `AwaitMailbox` seam with a
+  deadline, `'$busy'` on expiry -- which rides the in-scheduler gen_call /
+  A5 trap tier (the C2 specialist machinery). Not landed here: a new
+  trapping BIF with alias-reply + timeout is disproportionate to this pass,
+  and a rushed one risks a runaway restart loop. Cost class when it lands:
+  a control round trip + timeout. [from: E3-completion lane; owner: a
+  bounded get_state-verb increment]
+
 ## Process quirks already institutionalized elsewhere
 
 Agent-orchestration lessons (name-collision routing, worktree-leak

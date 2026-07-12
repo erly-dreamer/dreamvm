@@ -750,12 +750,22 @@ no tier ships fire-and-forget spawn.
   log hook -- filed in `known-issues.md` (the recv event fires only from
   the interp's `op_remove_message`; native receivers need an
   `emit_recv_event` marshalled from the scheduler-thread drive path, since
-  the async/thread tiers recv off-thread). (d) `#[derive(Inspect)]` +
-  `dreamvm_native:get_state/1` + the stitched cross-language crash trace
-  (tier 1) -- both FULLY greenfield (no Inspect trait/derive, no
-  `dreamvm_native` Erlang module, no boundary-marker term exist yet); the
-  `get_state` control-message seam is the `$gen_call` round trip
-  (`Delivery::Call{from: ReplyTo}` -> `handle_call` -> `reply_gen_call`).
+  the async/thread tiers recv off-thread). (d) the stitched cross-language
+  crash trace (tier 1) stays greenfield (no boundary-marker term yet).
+  E3-COMPLETION LANDED the rest of (a)+(b)+the Inspect half of (d):
+  `dreamvm:native_info/0,1` on the interp-L7 home (the full 08 shape +
+  bounded enumeration + the two-source dangling-imports aggregation); the
+  Rust-facing introspection twin (Env on-scheduler verbs + typed
+  SubstrateQuery variants + the SDK `introspection` module); and
+  `#[derive(Inspect)]` + the render path (`TypedGenServer::inspect_state` +
+  `TypedAdapter::handle_sys(GetState)` -> `{ok, Inspect-map}`, so
+  `sys:get_state` returns the rendered state). NAMED RESIDUALS (in
+  `known-issues.md`): the `dreamvm_native:get_state/1` DREAM-native verb (the
+  `'$busy'`-softening client trap BIF -- transport landed, wrapper is a
+  bounded follow-up); the FIBER render arm (STOP-reported: not expressible on
+  the landed D3 no-process-access resume seam per ADR-0033 Decision 2);
+  `inspect_state`'s one-line manual opt-in (stable Rust cannot auto-detect
+  `Inspect` at the generic render site).
   LAYERING-HOME PROPOSAL (the flagged E2 review item): `dreamvm-bif-erlang`
   is L6 and can reach `dreamvm-nif` (L5, `dangling_imports`) +
   `dreamvm-resources` (L5, `build_info`/`resource_info`) downward, but NOT

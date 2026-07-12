@@ -24,7 +24,7 @@ use dreamvm_host_runtime::{
     spawn_typed_gen_server,
 };
 use dreamvm_messaging::Request;
-use dreamvm_nif::{Decode, Encode, TermRef};
+use dreamvm_nif::{Decode, Encode, Inspect, TermRef};
 use dreamvm_process::{ProcessStatus, RegName, SpawnOpts};
 use dreamvm_sched::Scheduler;
 use dreamvm_term::{AtomIndex, ReprView, Term as DreamTerm};
@@ -105,6 +105,78 @@ impl TypedGenServer for Calc {
     fn handle_foreign(state: Self::State, _term: TermRef<'_>) -> ForeignReply<Self::State> {
         ForeignReply::Continue { state: state + 1 }
     }
+}
+
+// ===========================================================================
+// E3: a service whose state renders for get_state (Inspect + inspect_state).
+// ===========================================================================
+
+/// A session state that derives `Inspect`: `hits` renders, `token` is redacted
+/// (a secret an introspection tool must never surface).
+#[derive(Encode, Inspect, Clone)]
+struct SessionState {
+    hits: i64,
+    #[inspect(redact)]
+    token: i64,
+}
+
+/// A typed service that OPTS IN to `dreamvm_native:get_state` by overriding
+/// `inspect_state` to render its `Inspect` state.
+struct Session;
+
+impl TypedGenServer for Session {
+    type State = SessionState;
+    type Call = Add;
+    type Cast = Add;
+    type Info = Add;
+
+    fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
+        Ok(SessionState {
+            hits: 3,
+            token: 999,
+        })
+    }
+
+    fn handle_call(state: Self::State, _req: Add) -> TypedCallReply<(i64, i64), Self::State> {
+        TypedCallReply::Reply {
+            reply: (state.hits, 0),
+            state,
+        }
+    }
+
+    fn handle_cast(state: Self::State, _msg: Add) -> CastReply<Self::State> {
+        CastReply::Continue { state }
+    }
+
+    fn handle_info(state: Self::State, _msg: Add) -> InfoReply<Self::State> {
+        InfoReply::Continue { state }
+    }
+
+    fn handle_foreign(state: Self::State, _term: TermRef<'_>) -> ForeignReply<Self::State> {
+        ForeignReply::Continue { state }
+    }
+
+    // The one-line opt-in: render the derived-Inspect state for get_state.
+    fn inspect_state(state: &Self::State) -> DreamTerm {
+        state.inspect()
+    }
+}
+
+/// Enqueue `{system, {Caller, Tag}, get_state}` -- the exact wire term
+/// `sys:get_state` (and `dreamvm_native:get_state`) put on the target's mailbox.
+fn send_sys_get_state(sched: &mut Scheduler, server: &ErlPid, caller: &ErlPid, tag: &ErlRef) {
+    let envelope = DreamTerm::tuple(vec![
+        atom_term("system"),
+        DreamTerm::tuple(vec![
+            DreamTerm::pid(dreamvm_term::Pid::new(caller.clone())),
+            DreamTerm::reference(dreamvm_term::Ref::new(tag.clone())),
+        ]),
+        atom_term("get_state"),
+    ]);
+    assert!(
+        sched.process_table_mut().send(server, envelope),
+        "the sys get_state message must enqueue into the server's mailbox"
+    );
 }
 
 // ===========================================================================
@@ -319,5 +391,57 @@ fn native_node_call_speaks_the_same_protocol() {
     assert_eq!(again, 101);
 
     drop(vm);
+    drop(rt);
+}
+
+/// E3: a `sys:get_state`-shaped round trip against a native typed gen_server
+/// returns `{ok, State}` where State is the `Inspect`-rendered map -- rendered
+/// WHERE the state lives (synchronously in the drive task's handle_sys), with
+/// the `#[inspect(redact)]` field replaced by `'$redacted'`. This is the
+/// transport `dreamvm_native:get_state/1` rides.
+#[test]
+fn sys_get_state_returns_the_inspect_rendered_state() {
+    let rt = runtime();
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+
+    let pid =
+        spawn_typed_gen_server::<Session>(&mut sched, atom("session"), EtfTerm::Nil, rt.handle())
+            .expect("spawn session");
+
+    let caller = spawn_caller(&mut sched);
+    let tag = ErlRef::new(atom(NODE), 0, &[9, 0, 0]).expect("ref");
+    send_sys_get_state(&mut sched, &pid, &caller, &tag);
+
+    let reply = poll_reply(&mut sched, &caller, &tag, 400).expect("a get_state reply arrives");
+
+    // reply = {ok, #{hits => 3, token => '$redacted'}}
+    let ReprView::Tuple(ok_pair) = reply.view() else {
+        panic!("expected {{ok, Map}}, got {:?}", reply.view())
+    };
+    assert_eq!(ok_pair.len(), 2);
+    assert!(
+        matches!(ok_pair[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
+        "the sys reply is OTP-verbatim {{ok, State}}"
+    );
+    let map = &ok_pair[1];
+    let get = |key: &str| match map.view() {
+        ReprView::Map(sm) => sm
+            .as_slice()
+            .iter()
+            .find(|(k, _)| matches!(k.view(), ReprView::Atom(a) if a.atom().as_str() == key))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| panic!("key {key} not in rendered state")),
+        other => panic!("expected a map, got {other:?}"),
+    };
+    assert_eq!(
+        get("hits"),
+        DreamTerm::from(3_i64),
+        "a plain field renders its value"
+    );
+    assert!(
+        matches!(get("token").view(), ReprView::Atom(a) if a.atom().as_str() == "$redacted"),
+        "a #[inspect(redact)] field never surfaces its value"
+    );
+
     drop(rt);
 }

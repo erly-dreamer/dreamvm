@@ -81,7 +81,7 @@ use dreamvm_term::{ReprView, Term};
 pub use num_bigint::BigInt;
 
 #[cfg(feature = "derive")]
-pub use dreamvm_nif_derive::{Decode, DecodeRef, Encode};
+pub use dreamvm_nif_derive::{Decode, DecodeRef, Encode, Inspect};
 
 // NIF-3: the resource surface is part of the public NIF-author prelude. Re-export
 // it here so an author writes `use dreamvm_nif::{Resource, resource, OnOwnerDown};`.
@@ -341,6 +341,23 @@ pub trait Encode {
     {
         self.encode(b)
     }
+}
+
+/// Render a value's state as a map-shaped BEAM term on demand (v0.8 E3,
+/// `08-observability.md`) -- serving `dreamvm_native:get_state/1`, the crash
+/// dump, and any future frozen-process debugger from ONE rendering.
+///
+/// `#[derive(Inspect)]` renders a struct as `#{field => value}`, each value via
+/// its [`Encode`]; a field marked `#[inspect(redact)]` renders as the atom
+/// `'$redacted'` instead of its value. A service state that does NOT derive
+/// `Inspect` renders as the atom `'$opaque'` at the get_state boundary (the
+/// default of the service's `inspect_state` render hook -- stable Rust cannot
+/// auto-detect a trait impl at the generic render site, so opting a service into
+/// get_state is a one-line `inspect_state` override calling `self.inspect()`).
+/// All three sentinels are documented atoms: no lies, visibly.
+pub trait Inspect {
+    /// Render this value as a map-shaped term.
+    fn inspect(&self) -> Term;
 }
 
 /// Why a decode failed.
@@ -1153,6 +1170,23 @@ pub mod __private {
         let mut b = TermBuilder::new();
         v.encode(&mut b);
         b.finish()
+    }
+
+    // --- inspect sentinels (E3) ---
+
+    /// The `'$redacted'` field sentinel (emitted by the `Inspect` derive for an
+    /// `#[inspect(redact)]` field).
+    #[inline]
+    pub fn redacted() -> Term {
+        atom("$redacted")
+    }
+
+    /// The `'$opaque'` fallback sentinel: a process state that does not derive
+    /// `Inspect` renders as this atom at the get_state boundary (the default of
+    /// the service's `inspect_state` render hook).
+    #[inline]
+    pub fn opaque() -> Term {
+        atom("$opaque")
     }
 
     // --- decode helpers ---
