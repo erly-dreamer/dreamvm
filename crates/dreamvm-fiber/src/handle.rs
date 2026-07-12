@@ -25,11 +25,13 @@
 //! `docs/crates/dreamvm-fiber.md` and `docs/rust-interop/known-issues.md`.
 
 use corosensei::Yielder;
+use dreamvm_error::Exception;
 use dreamvm_messaging::{Delivery, classify};
 use dreamvm_nif::Decode;
 use dreamvm_term::{OffHeapTerm, Ref, Term};
 
 use crate::channel::{self, Desire, Resume};
+use crate::future::FiberOutcome;
 
 /// A relative deadline for the deadline-bearing receive verbs
 /// ([`Fiber::recv_for`], [`Fiber::recv_refs`]).
@@ -201,6 +203,16 @@ pub fn normal_result_term() -> Term {
     Term::atom(erly_symbols::Atom::known("normal"))
 }
 
+/// The abnormal-exit [`FiberOutcome`] a `sync` body's `Err(reason)` maps to:
+/// `Err(Exception::exit(reason_term))`. `reason_term` is the exit reason as a
+/// term (the host tier maps its `ExitReason` to a term, since `ExitReason`
+/// lives above this layer). `exit`-class, so the reason propagates BARE (the
+/// supervisor/link-propagation shape), where an `error`-class exception would
+/// wrap it in a stacktrace tuple.
+pub fn exit_outcome(reason_term: Term) -> FiberOutcome {
+    Err(Exception::exit(reason_term))
+}
+
 #[cfg(test)]
 mod tests {
     //! The verbs, driven through the SAME channel protocol the scheduler poll
@@ -236,6 +248,49 @@ mod tests {
             on_init_ack,
             on_pre_ack_fault: None,
         }
+    }
+
+    /// The GC-roots invariant (`03`): everything a suspended fiber's stack holds
+    /// across a suspend is OWNED (a detached `Delivery`/`OffHeapTerm`), never a
+    /// collectable heap reference. Here a `Delivery` recv'd BEFORE a sleep is
+    /// borrowed AFTER the resume -- its detached backing is intact across the
+    /// park, which is the invariant's directly observable form (a moving
+    /// collector would have invalidated a heap-rooted term).
+    #[test]
+    fn an_owned_delivery_survives_a_suspend() {
+        use dreamvm_term::ReprView;
+        let kept = || Term::atom(erly_symbols::Atom::known("kept"));
+        let mut fut = FiberFuture::from_body(build("survivor", None), |fib| -> FiberOutcome {
+            // A bare atom does not decode as i64 -> the owned Foreign arm.
+            let held = fib.recv::<i64>();
+            // SUSPEND while still holding `held` on the stack.
+            fib.sleep(1);
+            // After the resume, the owned Delivery is still valid.
+            match held {
+                Delivery::Foreign(t) => {
+                    assert!(
+                        matches!(t.as_term().view(), ReprView::Atom(a) if a.atom().as_str() == "kept"),
+                        "the held Foreign delivery must survive the suspend intact"
+                    );
+                    Ok(normal_result_term())
+                }
+                _ => panic!("a bare atom must classify as Foreign for T=i64"),
+            }
+        })
+        .expect("stack alloc");
+
+        let (p1, _) = poll_once(&mut fut, Resume::Start);
+        assert!(matches!(p1, Poll::Pending), "parks on recv");
+        // Deliver the atom; recv returns the owned Foreign, then the body sleeps.
+        let (p2, d2) = poll_once(&mut fut, Resume::Message(kept()));
+        assert!(
+            matches!(p2, Poll::Pending),
+            "parks on the sleep, holding `held`"
+        );
+        assert!(matches!(d2, Some(Desire::SleepMs(1))));
+        // Timer fires; the body borrows `held` AFTER the resume and completes.
+        let (p3, _) = poll_once(&mut fut, Resume::TimerFired);
+        assert!(matches!(p3, Poll::Ready(Ok(_))));
     }
 
     #[test]
