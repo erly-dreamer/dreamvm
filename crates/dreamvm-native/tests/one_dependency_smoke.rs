@@ -144,6 +144,10 @@ mod author_surface {
     type NamesDreamConfig = DreamConfig;
     type NamesBootError = BootError;
 
+    // C6: the typed BEAM-config surface (the imports' config twin).
+    type NamesAppEnvError = AppEnvError;
+    fn names_app_env_host<H: AppEnvHost>() {}
+
     type NamesResource<T> = Resource<T>;
     fn names_on_owner_down<T: OnOwnerDown>() {}
     // The `#[resource]` attribute macro is re-exported too (proven by the glob

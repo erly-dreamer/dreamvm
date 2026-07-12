@@ -235,6 +235,24 @@ pub mod imports {
     pub use dreamvm_nif::{ImportError, NoError, beam_module};
 }
 
+pub mod config {
+    //! Typed BEAM application config from Rust (from `dreamvm-nif`).
+    //!
+    //! **Stability: experimental.** The C6 `#[app_env]` surface; its
+    //! boot-validation wiring lands with the first daemon-side consumer (the
+    //! same consumer gate C4's imports carry).
+    //!
+    //! [`macro@app_env`] over a `mod` of `#[env]` signatures turns each into a
+    //! typed `application:get_env` accessor -- the config twin of
+    //! `#[beam_module]` / `#[import]` ([`imports`](crate::imports)). Reads are
+    //! read-through (OTP's `ac_tab` is live, so a snapshot cache would hide a
+    //! post-init `set_env`); [`AppEnvError`] is what a missing key or a decode
+    //! failure surfaces as, and [`AppEnvHost`] is the read seam a call context
+    //! implements.
+    pub use dreamvm_nif::app_env;
+    pub use dreamvm_nif::{AppEnvError, AppEnvHost};
+}
+
 pub mod resources {
     //! `!Send` Rust state behind a BEAM handle (via `dreamvm-nif`).
     //!
@@ -284,6 +302,7 @@ pub mod prelude {
     pub use crate::codec::{
         BigInt, Bytes, ConvError, Decode, DecodeRef, Encode, Inspect, IoData, TermRef,
     };
+    pub use crate::config::{AppEnvError, AppEnvHost, app_env};
     pub use crate::embed::{BootError, Dream, DreamConfig};
     pub use crate::env::{BifEnv, CanSuspend, Env, IsSuspendable, NoSuspend, Pole};
     pub use crate::imports::{ImportError, NoError, beam_module};

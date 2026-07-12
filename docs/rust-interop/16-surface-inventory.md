@@ -41,11 +41,11 @@ additive). Erlang-visible names are `dreamvm*` by the naming law.
 | `dreamvm:resource_info/1` | `candidate` | `dreamvm-bif-erlang` |
 | `dreamvm_dist:connect_node/1` | `internal` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface -- `dreamvm-native` (81 items, 8 modules)
+## The Rust SDK surface -- `dreamvm-native` (84 items, 9 modules)
 
 `dreamvm-native` is pure assembly: it defines nothing and re-exports the
 landed author surface, so the crate an item comes FROM is the subsystem
-that owns it. **P** marks the 73 items the curated `prelude` carries --
+that owns it. **P** marks the 76 items the curated `prelude` carries --
 glob that and you have named the whole author surface.
 
 ### `dreamvm_native::codec` -- tier `candidate` (9 items)
@@ -151,6 +151,14 @@ glob that and you have named the whole author surface.
 | `ImportTargetStatus` | `dreamvm-nif` |  |
 | `NoError` | `dreamvm-nif` | P |
 | `beam_module` | `dreamvm-nif` | P |
+
+### `dreamvm_native::config` -- tier `experimental` (3 items)
+
+| Item | Owning subsystem | Prelude |
+| --- | --- | --- |
+| `AppEnvError` | `dreamvm-nif` | P |
+| `AppEnvHost` | `dreamvm-nif` | P |
+| `app_env` | `dreamvm-nif` | P |
 
 ### `dreamvm_native::resources` -- tier `experimental` (3 items)
 
