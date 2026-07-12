@@ -157,41 +157,7 @@ pub fn read_meminfo() -> io::Result<MemInfo> {
 /// in order; OTP names column 3 `kernel`, column 5 `io_wait`, etc.). Trailing
 /// `guest`/`guest_nice` columns are ignored, exactly as the C `sscanf` ignores
 /// them. All fields are jiffy (USER_HZ tick) counters since boot.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct CpuStat {
-    /// CPU index (`cpuN`).
-    pub id: u64,
-    /// `user` jiffies (busy).
-    pub user: u64,
-    /// `nice` jiffies (busy -- OTP `nice_user`).
-    pub nice_user: u64,
-    /// `system` jiffies (busy -- OTP `kernel`).
-    pub kernel: u64,
-    /// `idle` jiffies (non-busy).
-    pub idle: u64,
-    /// `iowait` jiffies (non-busy -- OTP `wait`).
-    pub io_wait: u64,
-    /// `irq` jiffies (busy -- OTP `hard_irq`).
-    pub hard_irq: u64,
-    /// `softirq` jiffies (busy -- OTP `soft_irq`).
-    pub soft_irq: u64,
-    /// `steal` jiffies (non-busy).
-    pub steal: u64,
-}
-
-impl CpuStat {
-    /// Sum of busy jiffies: `user + nice_user + kernel + hard_irq + soft_irq`
-    /// (`cpu_sup.erl::port_receive_cpu_util_entries` classes these as busy).
-    pub fn busy(&self) -> u64 {
-        self.user + self.nice_user + self.kernel + self.hard_irq + self.soft_irq
-    }
-
-    /// Sum of non-busy jiffies: `idle + io_wait + steal`
-    /// (`port_receive_cpu_util_entries` classes `wait`/`idle`/`steal` non-busy).
-    pub fn non_busy(&self) -> u64 {
-        self.idle + self.io_wait + self.steal
-    }
-}
+pub use dreamvm_resources::os_monitor::CpuCounters as CpuStat;
 
 /// Parse the per-CPU (`cpuN ...`) lines of `/proc/stat`.
 ///
@@ -376,9 +342,9 @@ btime 1700000000
         assert_eq!(c0.soft_irq, 8);
         assert_eq!(c0.steal, 1);
         // busy = user+nice+system+irq+softirq = 60+10+25+3+8 = 106
-        assert_eq!(c0.busy(), 106);
+        assert_eq!(crate::util::busy_jiffies(&c0), 106);
         // non_busy = idle+iowait+steal = 4500+15+1 = 4516
-        assert_eq!(c0.non_busy(), 4516);
+        assert_eq!(crate::util::non_busy_jiffies(&c0), 4516);
     }
 
     #[test]

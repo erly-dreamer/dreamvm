@@ -50,6 +50,8 @@ Depends downward on:
 - `dreamvm-error` (layer 5) -- `Exception`, `BifReturn`, `BifFn`.
 - `dreamvm-bif-traits` (layer 5) -- `BifRef`, `BifResolver`.
 - `dreamvm-bif-macro` (layer 5) -- the `#[bif]` attribute macro (ADR 0003).
+- `dreamvm-resources` (layer 5) -- typed CPU counters and baseline access
+  through the existing current-VM context.
 - `erly-symbols` + `inventory` -- required by the `#[bif]` macro expansion.
 
 ## Public surface
@@ -91,12 +93,10 @@ Landed (O-2..O-5):
   jiffy counters (`cpu_sup.erl::cpu_util_diff/2` + `cpu_util_rel/3`;
   busy = user+nice_user+kernel+hard_irq+soft_irq, non_busy =
   wait+idle+steal). `util/0` returns the bare `Busy` percentage. The
-  previous-sample state is globally keyed for v0.6 (a single
-  process-wide `Mutex<Option<Vec<CpuStat>>>` in `src/util.rs`): a
-  `#[bif]` body does not carry the caller pid, DREAM is single-tenant,
-  and the realistic callers (dashboard / Prometheus pollers) poll on a
-  fixed interval, so a shared previous-sample yields a meaningful
-  "since the last poll" delta. The first call diffs against an empty
+  previous-sample state belongs to the current VM's typed `OsMonitorState`. A
+  `#[bif]` body does not carry the caller pid, so callers within that VM
+  share one delta window; independent VMs do not affect each other. The
+  first call diffs against an empty
   snapshot (since-boot, OTP's documented garbage first value). The
   detailed state-list order matches OTP's prepend order exactly:
   busy `[soft_irq, hard_irq, kernel, nice_user, user]`, non_busy
@@ -234,6 +234,10 @@ anti-pattern). Two tiers:
   -- the same bytes a real OTP node's parser would consume yield the
   same terms, no fabricated shape because the values are recomputed from
   a fixed input.
+- **VM isolation** (`dreamvm-sched/tests/vm_os_mon_isolation.rs`): two
+  schedulers consume alternating parsed CPU-counter snapshots with different
+  first-sample values and delta windows. Dropping one scheduler and creating a
+  replacement proves the old baseline is not retained.
 - **Invariant-range** (`tests/os_mon_dispatch.rs`): drives the live
   registered MFAs on the host. Load/memory values drift, so these pin
   the SHAPE and invariant RANGES, not exact equality: `avg1` is a
@@ -253,17 +257,11 @@ anti-pattern). Two tiers:
 
 ## Known deviations from OTP
 
-- **`cpu_sup:util` previous-sample state is globally keyed, not
-  per-caller.** OTP's `cpu_sup` keeps the previous `/proc/stat`
-  snapshot per calling pid (an `erlang:monitor`'d table). A `#[bif]`
-  body does not carry the caller pid, so DREAM keys a single
-  process-wide previous sample. DREAM is single-tenant and the
-  realistic callers (dashboard / Prometheus pollers) poll on a fixed
-  interval, so the shared delta is meaningful; per-caller isolation is
-  a multi-tenant concern (out of v0.6 scope). If two unrelated callers
-  interleave `util` calls they share the delta window -- benign for the
-  polling workload. Revisited via a `wants_process` BIF + pid-keyed map
-  only if a multi-tenant requirement lands (`src/util.rs` keying note).
+- **`cpu_sup:util` is keyed per VM, not per caller.** OTP's `cpu_sup` keeps
+  the previous `/proc/stat` snapshot per calling pid in a monitored table.
+  DREAM's native BIF lacks caller context, so callers within one VM share that
+  VM's `OsMonitorState`. Independent VMs have separate first-sample and delta
+  windows. Full parity requires a process-aware BIF and pid-keyed sampler.
 
 ## Out of scope
 

@@ -7,33 +7,17 @@
 //! (`cpu_sup.erl::measurement_server_loop`'s `{?util, ...}` clause, the
 //! `{Client, Monitor, NewCpuUtil}` list in `#internal.util`).
 //!
-//! ## Delta-state keying decision (v0.6)
-//!
-//! DREAM intercepts the public-API MFA *below* the gen_server, and a `#[bif]`
-//! body does not carry the calling pid. We therefore key the previous-sample
-//! state **globally** (a single process-wide `Mutex<Option<Vec<CpuStat>>>`),
-//! not per-caller. The design doc (`docs/design/os-mon.md`,
-//! "Stateful surface") explicitly sanctions this for v0.6: DREAM is
-//! single-tenant, the dashboard / Prometheus pollers are the realistic callers
-//! and they poll on a fixed interval, so a single shared previous-sample
-//! yields a meaningful "since the last poll" delta. The OTP semantic that the
-//! *first* call returns "since boot, regard as garbage" is preserved -- the
-//! first call after VM start (empty state) diffs against zero. Per-caller
-//! isolation is a multi-tenant concern, which is out of v0.6 scope; if a
-//! future multi-tenant requirement lands, the key becomes the caller pid via
-//! a `wants_process` BIF and this module's `Snapshot` map grows a pid key.
+//! DREAM intercepts the public MFA below `cpu_sup`, so it currently shares one
+//! baseline among callers within a VM rather than keying by caller pid. Each VM
+//! owns an independent [`dreamvm_resources::os_monitor::OsMonitorState`]. The
+//! first call against that state diffs against zero, preserving OTP's
+//! documented garbage-first value.
 //!
 //! The diff + percentage math is a direct port of `cpu_util_diff/2` +
 //! `cpu_util_rel/3` (`cpu_sup.erl`): busy = user+nice_user+kernel+hard_irq+
 //! soft_irq, non_busy = wait(io_wait)+idle+steal.
 
-use std::sync::Mutex;
-
 use crate::proc::{self, CpuStat};
-
-/// The process-wide previous `/proc/stat` per-CPU snapshot (see module docs for
-/// the global-keying decision). `None` until the first `util` call.
-static PREV_SNAPSHOT: Mutex<Option<Vec<CpuStat>>> = Mutex::new(None);
 
 /// A busy/non-busy state share, named like OTP's `util_state()` atoms.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -104,6 +88,16 @@ pub fn diff(new: &[CpuStat], old: &[CpuStat]) -> Vec<CpuDelta> {
 
 fn state_sum(states: &[(&'static str, u64)]) -> u64 {
     states.iter().map(|(_, v)| *v).sum()
+}
+
+#[cfg(test)]
+pub(crate) fn busy_jiffies(cpu: &CpuStat) -> u64 {
+    cpu.user + cpu.nice_user + cpu.kernel + cpu.hard_irq + cpu.soft_irq
+}
+
+#[cfg(test)]
+pub(crate) fn non_busy_jiffies(cpu: &CpuStat) -> u64 {
+    cpu.idle + cpu.io_wait + cpu.steal
 }
 
 /// A computed `util_desc()` = `{Cpus, Busy, NonBusy, []}`. `Cpus` is either the
@@ -280,7 +274,7 @@ pub fn util_rel(new: &[CpuStat], old: &[CpuStat], detailed: bool, per_cpu: bool)
     }
 }
 
-/// Read `/proc/stat`, diff against the global previous snapshot, update it, and
+/// Read `/proc/stat`, diff against the current VM's previous snapshot, and
 /// return the utilization result. The first call after VM start diffs against
 /// an empty old snapshot ("since boot" -- OTP's documented garbage first value).
 ///
@@ -291,11 +285,19 @@ pub fn sample(detailed: bool, per_cpu: bool) -> Option<UtilResult> {
         return None;
     }
     let new = proc::read_proc_stat().ok()?;
-    let mut guard = PREV_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
-    let old = guard.take().unwrap_or_default();
-    let result = util_rel(&new, &old, detailed, per_cpu);
-    *guard = Some(new);
-    Some(result)
+    Some(sample_snapshot(new, detailed, per_cpu))
+}
+
+/// Sample a supplied `/proc/stat` parse result through the current VM state.
+///
+/// This follows the same baseline transition as [`sample`] without depending
+/// on host timing.
+pub fn sample_snapshot(new: Vec<CpuStat>, detailed: bool, per_cpu: bool) -> UtilResult {
+    dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
+        let new = std::sync::Arc::<[CpuStat]>::from(new);
+        let old = state.replace_cpu_snapshot(new.clone());
+        util_rel(&new, &old, detailed, per_cpu)
+    })
 }
 
 #[cfg(test)]
@@ -310,6 +312,33 @@ mod tests {
             idle,
             ..CpuStat::default()
         }
+    }
+
+    fn sampled_busy(user: u64, idle: u64) -> f64 {
+        let UtilResult::One(desc) = sample_snapshot(vec![cpu(0, user, 0, idle)], false, false)
+        else {
+            panic!("aggregate sample must return one descriptor")
+        };
+        let UtilValue::Summed(value) = desc.busy else {
+            panic!("plain aggregate must return a summed busy value")
+        };
+        value
+    }
+
+    #[test]
+    fn standalone_sampling_fallback_is_thread_local() {
+        let first_thread = std::thread::spawn(|| {
+            assert!((sampled_busy(100, 900) - 10.0).abs() < 1e-9);
+            assert!((sampled_busy(200, 1_800) - 10.0).abs() < 1e-9);
+        });
+        first_thread.join().expect("first sampler thread succeeds");
+
+        let second_thread = std::thread::spawn(|| {
+            assert!((sampled_busy(800, 200) - 80.0).abs() < 1e-9);
+        });
+        second_thread
+            .join()
+            .expect("second sampler thread succeeds");
     }
 
     #[test]

@@ -274,6 +274,17 @@ that call BIFs without a scheduler.
 The CLI seeds an explicit scheduler handle. Host standard file descriptors and
 the tracing subscriber do not live here; they remain process-wide brokers.
 
+## `os_monitor` -- typed per-VM counter baseline
+
+`OsMonitorState` owns the previous CPU-counter snapshot used for delta
+sampling. `CpuCounters` is the sans-I/O data model shared with the OS-monitor
+BIF crate. Host reads, parsing, and OTP percentage policy stay above this
+foundation layer. `VmRegistries` owns an `Arc` to the state and carries it
+through the existing typed current-VM context, providing isolation without
+another thread-local registry or a type-erased service-locator slot.
+Direct no-scheduler tests use a thread-local standalone state; production BIFs
+resolve the `Arc` installed for the active VM.
+
 ## `vm_services` -- higher-layer per-VM service attachment
 
 `VmServices` provides the single-assignment logging-service slot carried beside

@@ -61,6 +61,7 @@ pub mod http_delivery;
 pub mod inet_async_inbox;
 pub mod native_panic;
 mod nif_resource;
+pub mod os_monitor;
 pub mod os_signal_inbox;
 mod resource;
 mod resource_ref;

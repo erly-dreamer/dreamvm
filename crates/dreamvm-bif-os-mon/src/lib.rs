@@ -18,8 +18,7 @@
 //!   `/proc/loadavg`; `cpu_sup:nprocs/0` -> the loadavg `/`-denominator.
 //! - `cpu_sup:util/0,1` -> `{Cpus, Busy, NonBusy, []}` (and the `detailed` /
 //!   `per_cpu` variants) computed as a delta over `/proc/stat` per-CPU jiffy
-//!   counters (`crate::util`; the previous sample is globally keyed for v0.6 --
-//!   see that module's keying decision).
+//!   counters (`crate::util`; each VM owns an independent previous sample).
 //! - `memsup:get_system_memory_data/0` -> the `[{atom(), bytes}]` proplist
 //!   from `/proc/meminfo`; `memsup:get_memory_data/0` ->
 //!   `{Total, Allocated, undefined}`; `memsup:get_os_wordsize/0` -> 64.
@@ -62,4 +61,6 @@ pub use proc::{
     CpuStat, LoadAvg, MemInfo, parse_loadavg, parse_meminfo, parse_proc_stat, read_loadavg,
     read_meminfo, read_proc_stat, sunify,
 };
-pub use util::{UtilResult, sample as sample_util, util_rel};
+pub use util::{
+    UtilResult, UtilValue, sample as sample_util, sample_snapshot as sample_util_snapshot, util_rel,
+};

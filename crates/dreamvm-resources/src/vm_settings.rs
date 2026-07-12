@@ -195,32 +195,47 @@ impl VmSettings {
 struct CurrentVm {
     settings: Arc<VmSettings>,
     services: Arc<VmServices>,
+    os_monitor: Arc<crate::os_monitor::OsMonitorState>,
 }
 
 thread_local! {
     static CURRENT: RefCell<Option<CurrentVm>> = const { RefCell::new(None) };
+    static STANDALONE_OS_MONITOR: crate::os_monitor::OsMonitorState =
+        crate::os_monitor::OsMonitorState::default();
 }
 
 static FALLBACK: OnceLock<Arc<VmSettings>> = OnceLock::new();
 
-/// Install the settings for the VM currently executing on this thread.
+/// Install the context for the VM currently executing on this thread.
+///
+/// The context carries scalar settings, attached higher-layer services, and
+/// typed OS-monitor state.
 #[doc(hidden)]
-pub fn set_current(settings: Arc<VmSettings>, services: Arc<VmServices>) {
+pub fn set_current(
+    settings: Arc<VmSettings>,
+    services: Arc<VmServices>,
+    os_monitor: Arc<crate::os_monitor::OsMonitorState>,
+) {
     CURRENT.with(|slot| {
-        *slot.borrow_mut() = Some(CurrentVm { settings, services });
+        *slot.borrow_mut() = Some(CurrentVm {
+            settings,
+            services,
+            os_monitor,
+        });
     });
 }
 
-/// Clear the current VM settings at the scheduler boundary.
+/// Clear the current VM context at the scheduler boundary.
 #[doc(hidden)]
 pub fn clear_current() {
     CURRENT.with(|slot| *slot.borrow_mut() = None);
 }
 
-/// Return the current VM settings.
+/// Return the current VM's scalar settings.
 ///
-/// Direct unit tests that invoke BIFs without a scheduler share a fallback
-/// instance. Production boot and scheduler paths use explicit per-VM handles.
+/// Direct unit tests that invoke scalar-setting BIFs without a scheduler share
+/// a process-wide settings fallback. Production boot and scheduler paths use
+/// explicit per-VM handles.
 #[must_use]
 pub fn current_or_fallback() -> Arc<VmSettings> {
     CURRENT
@@ -232,11 +247,12 @@ pub fn current_or_fallback() -> Arc<VmSettings> {
         .unwrap_or_else(fallback)
 }
 
-/// Borrow the current VM settings without cloning its `Arc`.
+/// Borrow the current VM's scalar settings without cloning its `Arc`.
 ///
 /// This is the synchronous BIF read path. `VmRegistries::set_current_vm` is the
 /// sole production installer, keeping this lower-layer slot synchronized with
-/// the BIF registry slot. The fallback exists for direct standalone tests.
+/// the BIF registry slot. Only scalar settings use the process-wide fallback;
+/// it exists for direct standalone tests.
 pub fn with_current_or_fallback<R>(f: impl FnOnce(&VmSettings) -> R) -> R {
     CURRENT.with(|slot| {
         let current = slot.borrow();
@@ -256,6 +272,26 @@ pub fn with_current_services<R>(f: impl FnOnce(Option<&VmServices>) -> R) -> R {
         let current = slot.borrow();
         f(current.as_ref().map(|current| current.services.as_ref()))
     })
+}
+
+/// Borrow the OS-monitor state installed for the current VM.
+///
+/// Direct unit tests without a scheduler use a typed per-thread fallback.
+pub fn with_current_os_monitor<R>(f: impl FnOnce(&crate::os_monitor::OsMonitorState) -> R) -> R {
+    let mut f = Some(f);
+    let current_result = CURRENT.with(|slot| {
+        let current = slot.borrow();
+        current.as_ref().map(|current| {
+            f.take().expect("OS-monitor callback consumed once")(&current.os_monitor)
+        })
+    });
+    match current_result {
+        Some(result) => result,
+        None => STANDALONE_OS_MONITOR.with(|state| {
+            f.take()
+                .expect("OS-monitor callback available for standalone call")(state)
+        }),
+    }
 }
 
 /// Return the installed settings handle, if any.

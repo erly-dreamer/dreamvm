@@ -173,6 +173,10 @@ pub struct VmRegistries {
     /// environment. Synchronous BIFs reach this handle through the current-VM
     /// installation; off-slot boot code receives an explicit clone.
     pub settings: Arc<dreamvm_resources::vm_settings::VmSettings>,
+    /// CPU-counter sampling history owned by this VM. Synchronous BIFs borrow
+    /// it through the current-VM context; future async samplers must capture
+    /// an explicit clone rather than relying on scheduler-thread context.
+    pub os_monitor: Arc<dreamvm_resources::os_monitor::OsMonitorState>,
 
     /// Higher-layer service handles attached by the scheduler composition
     /// root. Kept beside scalar settings so one current-VM installation moves
@@ -581,6 +585,7 @@ impl VmRegistries {
             disconnect_queue: std::sync::Mutex::new(Vec::new()),
             connect_state: Arc::new(dreamvm_resources::connect_queue::ConnectState::new()),
             settings: Arc::new(dreamvm_resources::vm_settings::VmSettings::new()),
+            os_monitor: Arc::new(dreamvm_resources::os_monitor::OsMonitorState::default()),
             services: Arc::new(dreamvm_resources::vm_services::VmServices::new()),
             breakpoints: RwLock::new(HashSet::new()),
             interpreted_count: AtomicUsize::new(0),
@@ -692,7 +697,11 @@ thread_local! {
 /// clone -- each Scheduler holds its own and installs the same `Arc`
 /// every slot.
 pub fn set_current_vm(vm: Arc<VmRegistries>) {
-    dreamvm_resources::vm_settings::set_current(Arc::clone(&vm.settings), Arc::clone(&vm.services));
+    dreamvm_resources::vm_settings::set_current(
+        Arc::clone(&vm.settings),
+        Arc::clone(&vm.services),
+        Arc::clone(&vm.os_monitor),
+    );
     CURRENT_VM.with(|c| *c.borrow_mut() = Some(vm));
 }
 

@@ -208,21 +208,17 @@ matches how `application_controller` is intercepted rather than run.
 either are unreachable (we intercept the public API above them) or run
 fine on DREAM as-is if some path reaches them.
 
-#### Stateful surface: cpu_sup:util per-client deltas
+#### Stateful surface: cpu_sup:util deltas
 
-`util/1` is the one stateful call (per-caller delta against the previous
-`/proc/stat` snapshot). The native backend keeps a small per-caller map
-keyed by the calling pid (the same key OTP uses -- it monitors `Client`),
-storing the last raw `/proc/stat` per-CPU counters. On each `util` call it
-reads `/proc/stat`, diffs against that pid's stored snapshot (first call
--> "since boot", matching OTP's documented garbage-first-value), updates
-the snapshot, and computes the `cpu_util_rel`-equivalent percentages. The
-backend prunes entries when the calling process dies (it can hook the same
-process-exit path DREAM already has, or lazily evict on a bounded LRU --
-single-tenant, so a bounded map is sufficient; this is not multi-tenant
-hardening). The diff/percentage math is a direct port of `cpu_util_diff/2`
-+ `cpu_util_rel/3` (`cpu_sup.erl`) -- busy = user+nice_user+kernel+
-hard_irq+soft_irq, non_busy = wait+idle+steal.
+`util/1` is the one stateful call. Each VM's typed `OsMonitorState` holds its
+previous CPU-counter snapshot. On each call the BIF reads `/proc/stat`, diffs
+against that VM's stored snapshot (first call -> "since boot", matching OTP's
+documented garbage-first-value), updates the snapshot, and computes the
+`cpu_util_rel`-equivalent percentages. OTP keys this state by calling pid;
+DREAM currently shares it among callers within one VM because the native BIF
+does not carry caller context. The diff/percentage math is a direct port of
+`cpu_util_diff/2` + `cpu_util_rel/3` (`cpu_sup.erl`) -- busy =
+user+nice_user+kernel+hard_irq+soft_irq, non_busy = wait+idle+steal.
 
 ### Decision 2: new crate `dreamvm-bif-os-mon` (ADR 0005 scope doc first)
 
@@ -308,7 +304,7 @@ Drive the registered public-API MFA; assert these shapes.
   are `[{State, Share}]` lists (`user`/`nice_user`/`kernel`/`hard_irq`/
   `soft_irq` busy; `wait`/`idle`/`steal` non-busy). `per_cpu`: a list with
   one tuple per CPU, `Cpus` = the CPU index. Percentages are deltas since
-  the caller's previous `util` call.
+  the current VM's previous `util` call.
 
 ### memsup -- the proplist contract
 

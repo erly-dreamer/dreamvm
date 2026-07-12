@@ -465,7 +465,7 @@ fn util_result_term(r: &UtilResult) -> Term {
 /// `cpu_sup:util() -> number()` -- the busy percentage of the `{all, Busy, _, _}`
 /// descriptor `util([])` returns (`cpu_sup.erl::util/0`). On a read failure
 /// returns `0` (the `Busy` of `dummy_reply`). Delta since the previous `util`
-/// call (see `crate::util` for the global-keying decision).
+/// call within the current VM (see `crate::util`).
 #[dreamvm_bif_macro::bif(module = "cpu_sup", name = "util", arity = 0, cost = 20)]
 pub fn bif_cpu_sup_util_0() -> Result<Term, Exception> {
     match util::sample(false, false) {
