@@ -48,6 +48,24 @@ const NATIVE_INFO_PAGE: usize = 256;
 /// `native_info/0` starts the walk, `native_info(Continuation)` resumes it.
 const CONT_TAG: &str = "$dreamvm_native_info_cont";
 
+/// The `dreamvm:*` names this layer-7 lens owns, each with its stability tier.
+///
+/// This is the SINGLE SOURCE OF TRUTH for the interception, not a mirror of it:
+/// [`super::super::runtime_bif_may_intercept`] answers from this table, so a
+/// name absent here is not intercepted at all. `cargo xtask surface-inventory`
+/// reads the same table to render the E3b surface page -- an interception can
+/// therefore never ship without a tier, and the page can never drift from the
+/// gate.
+///
+/// The tiers carry the `09-acceptance.md` gate-4 vocabulary
+/// (experimental / candidate / stable); `native_info` is `experimental` because
+/// its paged-continuation shape is one release old and its per-process
+/// descriptor is still growing (`08-observability.md`).
+pub(crate) const INTERCEPTS: &[(&str, u32, &str)] = &[
+    ("native_info", 0, "experimental"),
+    ("native_info", 1, "experimental"),
+];
+
 /// An untabled atom from a first-party name. The names here are compile-time
 /// registry data (bounded by the native type set), never user input, so they
 /// need no interner -- the same posture as `dreamvm_mod`'s helper.

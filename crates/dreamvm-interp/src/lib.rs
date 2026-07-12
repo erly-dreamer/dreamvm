@@ -7232,7 +7232,9 @@ fn runtime_bif_may_intercept(module_name: &str, func_name: &str, arity: u32) -> 
         // `build_info`, `blocking_pool_info`) are NOT listed, so they fall
         // through to the ordinary BIF-table dispatch. See
         // `dispatch::runtime_native_info`.
-        "dreamvm" => matches!((func_name, arity), ("native_info", 0) | ("native_info", 1)),
+        "dreamvm" => dispatch::runtime_native_info::INTERCEPTS
+            .iter()
+            .any(|&(name, ar, _tier)| name == func_name && ar == arity),
         _ => false,
     }
 }
