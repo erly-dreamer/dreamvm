@@ -90,7 +90,11 @@ pub fn bif_dreamvm_resource_info_1(type_name: Term) -> Result<Term, Exception> {
 /// This is an additive DREAM-native surface (no OTP analogue to differentially
 /// match); pure-BEAM code never calls it.
 ///
-/// stability: candidate
+/// stability: experimental -- ADR 0032 records that this map's wire format
+/// (`generated` / `manifest_sha256` / `lockfile_sha256` / `natives`) was pinned
+/// by E1 as cargo/Elixir-facing precedent where the design chapter left it
+/// unpinned, and is "pre-1.0 and revisable". A format under review is not a
+/// settled shape.
 #[dreamvm_bif_macro::bif(module = "dreamvm", name = "build_info", arity = 0, cost = 1)]
 pub fn bif_dreamvm_build_info_0() -> Result<Term, Exception> {
     let pairs = match build_info() {

@@ -54,9 +54,12 @@
 //!
 //! The whole v0.8 interop surface is pre-1.0 and unshipped, so nothing here
 //! is `stable` yet. Each re-export module's header names its tier:
-//! `candidate` (settled) or `experimental` (still growing). The tiers are
-//! documentation today; increment E3b turns them into the reference page and
-//! the sealed-trait enforcement.
+//! `candidate` (settled) or `experimental` (still growing).
+//!
+//! The tiers are CHECKED, not decorative (E3b): `cargo xtask surface-inventory`
+//! parses these headers to render `docs/rust-interop/16-surface-inventory.md`
+//! and fails the gate if a module ships untiered, if the page drifts, or if the
+//! [`prelude`] ever stops being exactly the union of the modules below.
 //!
 //! This crate is **pure assembly**: it defines nothing and re-exports the
 //! landed author surface. No behaviour lives here, so it can never fork it.
@@ -231,8 +234,13 @@ pub mod imports {
     //! [`NoError`], so only the infrastructure arm can occur. The call CONTEXT
     //! is any [`ImportHost`](dreamvm_nif::imports::ImportHost) -- the C3
     //! [`Node`](crate::process::Node) off-VM, later an in-scheduler `Env` host.
-    pub use dreamvm_nif::imports::{ImportInfraError, ImportTargetStatus};
-    pub use dreamvm_nif::{ImportError, NoError, beam_module};
+    //!
+    //! `ImportTargetStatus` is deliberately NOT re-exported: it is the answer an
+    //! import-validation ORACLE returns, and the caller that supplies that oracle
+    //! is the boot layer that owns the code server, never a native author.
+    pub use dreamvm_nif::ImportError;
+    pub use dreamvm_nif::imports::ImportInfraError;
+    pub use dreamvm_nif::{NoError, beam_module};
 }
 
 pub mod config {
@@ -298,6 +306,13 @@ pub mod introspection {
 /// and the runtime-implementor traits (`BifProcess` / `SchedulingPolicy` /
 /// `ExportLookup`) -- are deliberately absent; they are seams for the runtime
 /// and the `#[bif]` macro, not for you.
+///
+/// The prelude is exactly the UNION of the tiered modules above -- a law, not a
+/// convention: `cargo xtask surface-inventory` fails if the two ever diverge.
+/// The re-export modules organise the surface by subsystem and carry its tiers;
+/// the prelude is the one glob that names all of it. An item exported by a
+/// module but missing here would be surface an author cannot reach by following
+/// the documented path, which is the same as not shipping it.
 pub mod prelude {
     pub use crate::codec::{
         BigInt, Bytes, ConvError, Decode, DecodeRef, Encode, Inspect, IoData, TermRef,
@@ -305,18 +320,19 @@ pub mod prelude {
     pub use crate::config::{AppEnvError, AppEnvHost, app_env};
     pub use crate::embed::{BootError, Dream, DreamConfig};
     pub use crate::env::{BifEnv, CanSuspend, Env, IsSuspendable, NoSuspend, Pole};
-    pub use crate::imports::{ImportError, NoError, beam_module};
+    pub use crate::imports::{ImportError, ImportInfraError, NoError, beam_module};
     pub use crate::introspection::{MemoryStats, ProcessSummary, TypedTable, TypedTableError};
     pub use crate::messaging::{
-        Delivery, Dest, DestError, IntoDest, ReplyError, ReplyTo, Request, classify,
+        Delivery, Dest, DestError, IntoDest, OffHeapTerm, ReplyError, ReplyTo, Request, classify,
     };
     pub use crate::process::{
-        AsyncCtx, Atom, CallReply, CastReply, ChildFactory, ChildSpawnError, ChildSpec,
-        ContinueReply, Deadline, EtfTerm, ExitReason, ExitReasonExt, Fiber, FiberRecvTimeout,
-        ForeignReply, GenCallEnvelope, GenServer, GenServerError, InfoReply, Pid, ProcessSpec,
-        RecvTimeout, RestartStrategy, Scheduler, SpawnProcessError, SupervisedChildSpec, SysReply,
-        SystemMessage, ThreadCtx, Timeout, TimeoutTimer, TimerVerdict, TypedCallReply,
-        TypedGenServer, spawn_gen_server, spawn_supervisor, spawn_typed_gen_server,
+        AsyncCtx, Atom, CallError, CallReply, CastReply, ChildFactory, ChildSpawnError, ChildSpec,
+        ContinueReply, Deadline, EtfTerm, EvalError, ExitReason, ExitReasonExt, Fiber,
+        FiberRecvTimeout, ForeignReply, GenCallEnvelope, GenServer, GenServerError, InfoReply,
+        Node, Pid, ProcessSpec, RecvTimeout, RestartStrategy, Scheduler, SendError, SpawnError,
+        SpawnProcessError, SupervisedChildSpec, SysReply, SystemMessage, ThreadCtx, Timeout,
+        TimeoutTimer, TimerVerdict, TypedCallReply, TypedGenServer, spawn_gen_server,
+        spawn_supervisor, spawn_typed_gen_server,
     };
     pub use crate::resources::{OnOwnerDown, Resource, resource};
 }
