@@ -95,8 +95,15 @@ pub use gen_server_host::{SupervisedGenServer, spawn_gen_server};
 // The reachability unblock (v0.8): the child-type registry + the daemon's
 // spawn seam that `dreamvm:spawn_native/2,3` reaches through `Env`.
 pub use native_spawn_host::{
-    NativeChildFactory, NativeChildType, SchedulerNativeSpawner, install_native_spawner,
+    NativeChildFactory, NativeChildType, NativeFiber, SchedulerNativeSpawner,
+    install_native_spawner, spawn_native_fiber,
 };
+// The fiber-tier author surface. `NativeFiber::run` names `Fiber` in its own
+// signature, so a native crate cannot implement the trait without it -- re-export
+// rather than force every consumer to carry a `dreamvm-fiber` edge. (Fiber's
+// `RecvTimeout` is deliberately NOT re-exported: `process_tier`'s same-named type
+// is the channel-tier one, which also carries a `Closed` arm.)
+pub use dreamvm_fiber::{Deadline, Fiber};
 // Re-exported for `register_native_gen_server!`'s expansion (the macro names it
 // through `$crate`, so a downstream native crate needs no `dreamvm-sched` edge).
 pub use dreamvm_sched::ChildSpawnError;

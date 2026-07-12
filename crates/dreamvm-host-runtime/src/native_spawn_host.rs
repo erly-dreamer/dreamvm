@@ -96,6 +96,123 @@ macro_rules! register_native_typed_gen_server {
     };
 }
 
+// ---------------------------------------------------------------------------
+// The FIBER arm of the registry (v0.8 E5, acceptance element 8)
+// ---------------------------------------------------------------------------
+
+/// A fiber-tier (Home 2) service that BEAM code can spawn by name, the way
+/// [`register_native_gen_server!`](crate::register_native_gen_server) makes a
+/// gen_server spawnable.
+///
+/// The body is blocking-STYLE straight-line Rust on a VM-owned coroutine stack,
+/// polled IN the scheduler: it waits on its mailbox with the [`Fiber`] receive
+/// verbs and returns `Result<(), ExitReason>` (the return value IS the exit
+/// reason). It is handed a [`Node`] because a fiber has no `Env` in this
+/// increment, so it answers a `Delivery::Call` off-`Env` through
+/// `ReplyTo::reply_via` -- exactly the async/thread-tier idiom
+/// (`process_tier_sync.rs`).
+///
+/// `init_args` is the term the `dreamvm:spawn_native/2,3` caller passed, i.e.
+/// whatever the Elixir child spec named -- the same argument a `GenServer`'s
+/// `init/1` would receive.
+///
+/// **The tier is EXPERIMENTAL** (`09-acceptance.md` element 8 does not gate),
+/// and its spawn contract is weaker than the gen_server arm's in one stated way:
+/// see [`spawn_native_fiber`].
+pub trait NativeFiber: 'static {
+    /// The fiber body. Runs until it returns; a returned `Err(reason)` is an
+    /// abnormal exit that reaches links and monitors.
+    fn run(
+        fib: &mut dreamvm_fiber::Fiber<'_>,
+        node: crate::Node,
+        init_args: EtfTerm,
+    ) -> Result<(), dreamvm_process::ExitReason>;
+}
+
+/// Spawn a [`NativeFiber`] as a registered, linked native child -- the factory
+/// behind [`register_native_fiber!`](crate::register_native_fiber).
+///
+/// ## Why this does NOT await the init handshake
+///
+/// `Node::spawn_sync` (the off-VM route) blocks the caller until the body's
+/// first receive verb acks init, so it can answer `InitFailed` / `InitTimeout`.
+/// This factory CANNOT: it runs ON the scheduler thread, under `&mut Scheduler`,
+/// inside `drain_spawn_child_requests` -- and a fiber is polled BY that same
+/// scheduler. The body physically cannot reach its first `recv` until this
+/// function returns and the run loop resumes, so awaiting the ack here is a
+/// guaranteed deadlock, not a missing feature.
+///
+/// The consequence is a stated deviation from the gen_server arm, which runs
+/// `init` inline and can therefore fail the start: a fiber's
+/// `dreamvm:spawn_native` answers `{ok, Pid}` as soon as the pid exists, is
+/// named, and is linked. A body that dies before its first receive surfaces as
+/// an ordinary EXIT on that link an instant later -- so a supervisor sees a
+/// child that started and immediately crashed, rather than a start that failed.
+/// Filed in `docs/rust-interop/known-issues.md`.
+pub fn spawn_native_fiber<F: NativeFiber>(
+    sched: &mut Scheduler,
+    name: Atom,
+    init_args: EtfTerm,
+    _runtime: &Handle,
+) -> Result<ErlPid, ChildSpawnError> {
+    // The fiber's reply route. A fiber has no `Env`, so it answers a gen_call
+    // through a captured `Node` -- whose `deliver` is a NON-BLOCKING `try_send`
+    // onto the scheduler ingress, which is what makes it legal to call from a
+    // body running on the scheduler thread.
+    //
+    // The thread-tier pool is a fresh default-ceiling semaphore rather than a
+    // shared one: the daemon installs no thread tier, and a fiber cannot spawn
+    // into one anyway (`Node::spawn_thread` blocks its caller, and this caller is
+    // the scheduler). It exists to satisfy `Node`'s constructor, and nothing on
+    // the fiber path takes a permit from it.
+    let node = crate::Node::new(
+        sched.eval_handle(),
+        sched.spawn_child_sender(),
+        crate::ThreadTierPool::new(crate::DEFAULT_THREAD_CEILING),
+    );
+
+    // The init-ack latch fires into a dropped receiver (see above: nobody can
+    // wait for it here). `AckLatch::fire` is a no-op when the receiver is gone,
+    // so this is inert rather than an error path.
+    let (ack_tx, _ack_rx) = std::sync::mpsc::channel();
+    let factory = crate::process_tier::sync_spawn_factory(
+        Box::new(move |fib: &mut dreamvm_fiber::Fiber<'_>| F::run(fib, node, init_args)),
+        name,
+        // The C1 seam links the child to the caller itself, after the factory
+        // returns, so the spec adds no link of its own.
+        None,
+        false,
+        dreamvm_fiber::DEFAULT_STACK_BYTES,
+        crate::process_tier::AckLatch::new(ack_tx),
+    )
+    .map_err(|e| -> ChildSpawnError { format!("fiber spawn failed: {e}").into() })?;
+
+    factory(sched)
+}
+
+/// Register a [`NativeFiber`] as a spawnable native child type -- the fiber-tier
+/// twin of [`register_native_gen_server!`](crate::register_native_gen_server).
+///
+/// ```ignore
+/// register_native_fiber!(doc_watcher, DocWatcher);
+/// // => :dreamvm.spawn_native(:doc_watcher, InitArgs)
+/// ```
+///
+/// Experimental: the fiber tier does not gate v0.8 (`09-acceptance.md`).
+#[macro_export]
+macro_rules! register_native_fiber {
+    ($name:ident, $ty:ty) => {
+        ::inventory::submit! {
+            $crate::NativeChildType {
+                name: stringify!($name),
+                factory: |sched, name, init_args, rt| {
+                    $crate::spawn_native_fiber::<$ty>(sched, name, init_args, rt)
+                },
+            }
+        }
+    };
+}
+
 /// The installed [`NativeSpawner`]: the scheduler's `SpawnChildRequest` sender
 /// plus the runtime handle the spawned host's drive task rides.
 ///

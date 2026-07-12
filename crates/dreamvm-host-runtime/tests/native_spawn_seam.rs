@@ -24,8 +24,12 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_host_runtime::{install_native_spawner, register_native_gen_server};
+use dreamvm_host_runtime::{
+    NativeFiber, install_native_spawner, register_native_fiber, register_native_gen_server,
+};
 use dreamvm_mailbox::RecvResult;
+use dreamvm_messaging::{Delivery, Request};
+use dreamvm_nif::{Decode, Encode};
 use dreamvm_process::{ProcessStatus, RegName, SpawnOpts};
 use dreamvm_sched::Scheduler;
 use dreamvm_term::{AtomIndex, ReprView, Term as DreamTerm};
@@ -230,6 +234,170 @@ fn spawn_native_seam_starts_a_registered_linked_callable_rust_gen_server() {
         reply,
         DreamTerm::atom(atom("pong")),
         "the Rust gen_server spawned through the daemon seam answers real calls"
+    );
+
+    drop(rt);
+}
+
+// ===========================================================================
+// The FIBER arm of the same seam (v0.8 E5, acceptance element 8).
+//
+// `register_native_fiber!` publishes a Home-2 coroutine into the SAME registry
+// the gen_server arm uses, so `dreamvm:spawn_native` reaches both. The tier is
+// experimental and element 8 does not gate, but the registration + spawn arm is
+// ordinary machinery and is tested like it.
+// ===========================================================================
+
+/// A fiber that answers `ping` with `pong` from a straight-line receive loop --
+/// deliberately the same behaviour as `Planner` above, so the test proves the
+/// TIER is different while the observable is identical (which is the point of the
+/// element: from BEAM, you cannot tell).
+struct Pinger;
+
+impl NativeFiber for Pinger {
+    fn run(
+        fib: &mut dreamvm_host_runtime::Fiber<'_>,
+        node: dreamvm_host_runtime::Node,
+        _init_args: EtfTerm,
+    ) -> Result<(), dreamvm_process::ExitReason> {
+        loop {
+            if let Delivery::Call { msg: _, from } = fib.recv::<PingCall>() {
+                let _ = from.reply_via(&node, &PingReply::Pong);
+            }
+        }
+    }
+}
+
+/// `ping` -> `pong`, through the codec. A unit VARIANT encodes as a bare atom, so
+/// the wire shape is the identical `$gen_call` the gen_server arm answers.
+#[derive(Encode, Decode, Request, Clone)]
+#[reply(PingReply)]
+enum PingCall {
+    Ping,
+}
+
+#[derive(Encode, Decode, Clone)]
+enum PingReply {
+    Pong,
+}
+
+register_native_fiber!(pinger, Pinger);
+
+/// The fiber arm end to end: link-time registration -> the erased hook -> the C1
+/// seam -> a registered, LINKED, callable pid whose body is a coroutine.
+#[test]
+fn spawn_native_seam_starts_a_registered_linked_callable_rust_fiber() {
+    let rt = runtime();
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    install_native_spawner(&mut sched, rt.handle());
+
+    let spawner = Arc::clone(
+        sched
+            .process_table()
+            .native_spawner()
+            .expect("the hook the BIF reads through"),
+    );
+    assert!(
+        spawner.types().iter().any(|t| t == "pinger"),
+        "register_native_fiber! must publish the fiber type into the SAME link-time \
+         registry the gen_server arm uses -- that shared registry is what makes \
+         dreamvm:spawn_native tier-agnostic. got {:?}",
+        spawner.types()
+    );
+
+    let caller = sched.process_table_mut().spawn(SpawnOpts::default());
+    let rx = spawner
+        .request_spawn(
+            "pinger",
+            vec![131, 106],
+            Some(atom("pinger")),
+            caller.clone(),
+        )
+        .expect("a registered fiber type issues a request");
+
+    let pid = pump_until(&mut sched, 400, |s| whereis(s, "pinger"))
+        .expect("the drained factory must spawn and register the fiber");
+
+    let replied = rt
+        .block_on(async { tokio::time::timeout(std::time::Duration::from_secs(5), rx).await })
+        .expect("the reply must arrive")
+        .expect("the oneshot must not be dropped")
+        .expect("the fiber must start");
+    assert_eq!(replied, pid, "the seam hands back the pid it registered");
+
+    // The VM knows it is a FIBER, not a host-runtime task. This flag is what
+    // `dreamvm:native_info` types the process from, so it is the load-bearing
+    // difference between this test and the gen_server one above.
+    assert!(
+        sched
+            .process_table()
+            .get(&pid)
+            .expect("fiber alive")
+            .flags
+            .is_fiber,
+        "the spawned process must be on the FIBER tier -- otherwise element 8 is just \
+         a second gen_server wearing the word `fiber`"
+    );
+
+    // start_link semantics: the C1 seam links the child to its caller inside the
+    // factory, the same for both tiers.
+    assert!(
+        sched
+            .process_table()
+            .get(&caller)
+            .expect("caller alive")
+            .rare_opt()
+            .is_some_and(|r| r.links.contains(&pid)),
+        "the fiber must be linked to its caller, exactly as the gen_server arm is"
+    );
+
+    // ...and it answers a real `$gen_call` from its straight-line receive loop.
+    let client = sched.process_table_mut().spawn(SpawnOpts::default());
+    sched
+        .process_table_mut()
+        .get_mut(&client)
+        .expect("client alive")
+        .status = ProcessStatus::Waiting;
+    let mref = ErlRef::new(atom(NODE), 0, &[9, 0, 0]).expect("ref");
+
+    let envelope = DreamTerm::tuple(vec![
+        DreamTerm::atom(atom("$gen_call")),
+        DreamTerm::tuple(vec![
+            DreamTerm::pid(dreamvm_term::Pid::new(client.clone())),
+            DreamTerm::reference(dreamvm_term::Ref::new(mref.clone())),
+        ]),
+        DreamTerm::atom(atom("ping")),
+    ]);
+    assert!(
+        sched.process_table_mut().send(&pid, envelope),
+        "the fiber takes a gen_call"
+    );
+
+    let reply = pump_until(&mut sched, 400, |s| {
+        let proc = s
+            .process_table_mut()
+            .get_mut(&client)
+            .expect("client alive");
+        match proc.inbox.try_receive(|t| {
+            matches!(t.view(), ReprView::Tuple(p) if p.len() == 2
+                && matches!(p[0].view(), ReprView::Ref(r) if r.inner() == &mref))
+        }) {
+            RecvResult::Consumed(msg) => {
+                let ReprView::Tuple(pair) = msg.view() else {
+                    unreachable!("matched a 2-tuple")
+                };
+                Some(pair[1].clone())
+            }
+            _ => None,
+        }
+    })
+    .expect("the spawned fiber must answer the gen_call from its receive loop");
+
+    assert_eq!(
+        reply,
+        DreamTerm::atom(atom("pong")),
+        "a fiber spawned through the daemon seam answers a $gen_call exactly as the \
+         gen_server tier does -- the caller cannot tell them apart"
     );
 
     drop(rt);
