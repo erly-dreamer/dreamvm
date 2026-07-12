@@ -253,6 +253,30 @@ these be documented as thought of):
 - A `docs/rust-interop/cookbook.md`: the receive idioms (stash,
   drain-at-shutdown), reply_via patterns, supervision-tree recipes
   that today live scattered in 04/05 prose.
+- **The test-helper ergonomics ladder (owner discussion 2026-07-12):**
+  (1) `vm.compile_erl/compile_ex(src)` in dreamvm-test -- ONE owner
+  for toolchain discovery (mise-pin first, PATH fallback,
+  skip-if-absent) + tempdirs + a content-hashed .beam cache under
+  target/ (N tests, one erlc invocation) -- kills the ~40-line
+  per-test-file ritual (source constant + hardcoded mise path +
+  tempdir + parse+lower+register) our own differential tests repeat;
+  (2) `erl_beam!`/`ex_beam!` proc-macros (dev-dep): compile the
+  inline source with the PINNED toolchain at RUST COMPILE TIME, embed
+  the .beam bytes, map erlc's line-numbered errors onto the macro
+  span -- the HEEx-grade experience (sigil-style raw string, NOT
+  token embedding: atoms/$char/comments fight the Rust lexer, HEEx
+  itself is a sigil); makes the BEAM toolchain a build-time dev
+  requirement, acceptable exactly where the differential discipline
+  already requires it; elixirc needs aggressive caching (startup
+  ~1s+) + multi-.beam output handling;
+  (3) stub_server::<R>(vm, name, |req| ..) closure responders (named
+  follow-on in 07; nearly free over the D1 async tier);
+  (4) #[dreamvm_test::differential] -- one body run against BOTH VMs
+  and diffed (our discipline packaged for third parties);
+  (5) proptest Arbitrary strategies for Encode types (the codec
+  fuzzing on-ramp, v0.8 test-suite theme);
+  (6) insta-style snapshots over #[derive(Inspect)]-rendered state
+  (post-E3).
 
 ## 2. v0.8-PARALLEL -- the perf-parity completion program
 
