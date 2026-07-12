@@ -74,6 +74,8 @@ becomes a priority.
 - `dist_inbox` module (v0.5): the distribution-event inbox plus the
   `DistInboxRouter` that fans node-up / node-down / message events out to the
   schedulers. See below.
+- `connect_queue` module: the owned per-VM `ConnectState` used by BIF and native
+  `net_kernel` producers and by the distribution driver. See below.
 - `cross_sched` module (multi-scheduler R1, v0.6): the cross-scheduler signal
   payload `CrossSchedSignal` (the transport envelope for a send/signal to a
   process owned by another scheduler: `Send`, `Link`, `Unlink`, `Monitor`,
@@ -241,6 +243,21 @@ carries the pid-affinity routing shape that multi-scheduler v0.6 needs.
 Same layer-placement reasoning as `socket_delivery`: the producer (the
 distribution crate) and the consumer (the scheduler) both reach down to this
 L5 inbox, neither up to the other. Sans-IO.
+
+## `connect_queue` -- per-VM outbound connect state
+
+`ConnectState` owns the bounded outbound-connect request queue, the set of
+peers with an auto-connect in flight, and the dropped-request counter. Each VM
+holds one `Arc<ConnectState>` through `VmRegistries`. Lifecycle BIFs use the
+current VM's handle, the native `net_kernel` host captures an explicit clone,
+and the daemon drains the handle cloned from its target scheduler. Draining or
+resolving one VM therefore cannot consume another VM's request, even when both
+are connecting to the same peer name.
+
+The module remains sans-IO. `ConnectReq` carries an optional type-erased reply
+callback; the layer that owns the caller supplies either its Tokio oneshot or
+its substrate reply path. The distribution driver invokes that callback after
+the dial completes.
 
 ## `inet_async_inbox` / `os_signal_inbox` -- single-buffer event inboxes
 

@@ -30,8 +30,8 @@
 //! while letting each producer correlate the result however it must.
 
 use std::collections::HashSet;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
 
 /// Hard cap on the number of BEAM-triggered connect requests that may sit
 /// undrained in the queue at once (resilience bound, item #203).
@@ -43,18 +43,10 @@ use std::sync::{Mutex, OnceLock};
 /// near this many distinct dials pending simultaneously -- OTP nodes number in
 /// the tens-to-hundreds -- so a legitimate workload never touches the cap.
 ///
-/// The over-cap policy is defined in [`push_connect_req`]: a request that
+/// The over-cap policy is defined in [`ConnectState::push`]: a request that
 /// arrives while the queue is full is DROPPED (reject-newest), and the drop is
 /// safe for both request shapes -- see that function's docs.
 pub const CONNECT_QUEUE_CAP: usize = 1024;
-
-/// Count of connect requests dropped because the queue was at [`CONNECT_QUEUE_CAP`].
-///
-/// Process-global, monotonic, `Relaxed` -- the same advisory-counter shape as
-/// [`crate::socket_io_accounting`]. A non-zero value means the connect queue hit
-/// its resilience bound at least once; observability / tests read it via
-/// [`connect_queue_dropped`].
-static CONNECT_QUEUE_DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// A type-erased reply for a BEAM-triggered connect.
 ///
@@ -78,127 +70,133 @@ pub struct ConnectReq {
     pub reply: Option<ConnectReply>,
 }
 
-/// Pending connect requests, drained by the daemon serve loop.
+/// Per-VM outbound-connect request and response state.
 ///
-/// Seeded lazily; only drained by the daemon. Mirrors the disconnect queue's
-/// `OnceLock<Mutex<Vec>>` shape (`std`-only, no tokio).
-fn connect_queue() -> &'static Mutex<Vec<ConnectReq>> {
-    static QUEUE: OnceLock<Mutex<Vec<ConnectReq>>> = OnceLock::new();
-    QUEUE.get_or_init(|| Mutex::new(Vec::new()))
+/// A VM owns one shared `Arc<ConnectState>`. Scheduler-thread BIF producers,
+/// native host tasks, and the daemon distribution driver all use that same
+/// explicit handle. Keeping the queue, pending-node set, and drop counter in
+/// one owner prevents one in-process VM from draining or resolving another
+/// VM's requests.
+pub struct ConnectState {
+    queue: Mutex<Vec<ConnectReq>>,
+    pending_nodes: Mutex<HashSet<String>>,
+    dropped: AtomicU64,
 }
 
-/// Nodes with an auto-connect in flight (queued but not yet resolved by the
-/// daemon).
-///
-/// Two jobs:
-/// 1. Dedupe: a second reference to the same disconnected node does not enqueue
-///    a redundant dial while one is already pending.
-/// 2. `[noconnect]` buffering: while a node is in this set, an
-///    `erlang:send/3 [noconnect]` to it buffers (queues a pending dist send)
-///    instead of returning the atom `noconnect` -- OTP's "buffer onto a
-///    connection being set up" semantics the `gen:call` path relies on. Cleared
-///    by the daemon once the dial resolves.
-fn pending_connect_nodes() -> &'static Mutex<HashSet<String>> {
-    static SET: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    SET.get_or_init(|| Mutex::new(HashSet::new()))
+impl Default for ConnectState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
-/// Push a connect request onto the queue for the daemon serve loop to drain.
-///
-/// No liveness gate here (that belongs at the producer's front door); the daemon
-/// dials each entry and the dial fails gracefully if distribution is not up.
-///
-/// # Over-cap policy (resilience bound, item #203)
-///
-/// The queue is capped at [`CONNECT_QUEUE_CAP`]. When a request arrives while
-/// the queue is already at the cap it is DROPPED (reject-newest) and
-/// [`CONNECT_QUEUE_DROPPED`] is bumped. Reject-newest is chosen because both
-/// request shapes degrade gracefully when dropped -- no hang, no wire
-/// corruption:
-///
-/// - A `connect_node/1` request (`reply: Some(_)`) owns the `tokio::oneshot`
-///   sender inside its reply closure. Dropping the `ConnectReq` drops that
-///   closure, which drops the sender, which closes the caller's receiver -- the
-///   BIF trap's `rx.await.unwrap_or(false)` then resolves the call to `false`.
-///   The caller gets a definitive "could not connect" under overload rather
-///   than blocking forever. We deliberately do NOT invoke the reply inline: it
-///   must run on the daemon serve-loop thread, not on this producer thread.
-/// - An auto-connect (`reply: None`) is best-effort. Dropping it means no dial
-///   right now, but the caller has already marked the node pending
-///   ([`mark_connect_pending`]); left as-is the dedup set would wedge (the
-///   daemon never drains it, so it is never cleared, so a future reference
-///   never re-queues). So a dropped auto-connect clears its pending mark here,
-///   letting the next reference re-trigger the dial once the queue drains.
-///
-/// The producer thread never blocks and the reply is never called cross-thread,
-/// so this cannot deadlock regardless of whether the caller runs under the
-/// multi-thread daemon or the synchronous no-runtime path.
-pub fn push_connect_req(req: ConnectReq) {
-    if let Ok(mut q) = connect_queue().lock() {
-        if q.len() >= CONNECT_QUEUE_CAP {
-            CONNECT_QUEUE_DROPPED.fetch_add(1, Ordering::Relaxed);
-            // Drop `req` (below). For an auto-connect, clear the pending mark so
-            // the dedup set does not wedge; a reply-bearing request needs no
-            // cleanup -- dropping its closure closes the caller's oneshot.
-            if req.reply.is_none() {
-                drop(q); // release the queue lock before taking the pending lock
-                clear_connect_pending(&req.node);
-            }
-            return;
+impl ConnectState {
+    /// Construct empty state for one VM.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            queue: Mutex::new(Vec::new()),
+            pending_nodes: Mutex::new(HashSet::new()),
+            dropped: AtomicU64::new(0),
         }
-        q.push(req);
     }
-}
 
-/// The number of connect requests dropped because the queue was at
-/// [`CONNECT_QUEUE_CAP`]. Monotonic; a non-zero value means the resilience bound
-/// tripped at least once.
-pub fn connect_queue_dropped() -> u64 {
-    CONNECT_QUEUE_DROPPED.load(Ordering::Relaxed)
-}
-
-/// The current number of undrained connect requests. Always `<= CONNECT_QUEUE_CAP`.
-pub fn connect_queue_depth() -> usize {
-    connect_queue().lock().map(|q| q.len()).unwrap_or(0)
-}
-
-/// Drain all pending connect requests for the daemon serve loop to process.
-///
-/// Returns the drained requests; the daemon dials each via `DreamNode::connect`
-/// and invokes any `reply` callback with the outcome.
-pub fn drain_connect_reqs() -> Vec<ConnectReq> {
-    if let Ok(mut q) = connect_queue().lock() {
-        std::mem::take(&mut *q)
-    } else {
-        Vec::new()
+    /// Push a connect request onto the queue for the daemon serve loop to drain.
+    ///
+    /// No liveness gate here (that belongs at the producer's front door); the daemon
+    /// dials each entry and the dial fails gracefully if distribution is not up.
+    ///
+    /// # Over-cap policy (resilience bound, item #203)
+    ///
+    /// The queue is capped at [`CONNECT_QUEUE_CAP`]. When a request arrives while
+    /// the queue is already at the cap it is DROPPED (reject-newest) and
+    /// the state's dropped counter is bumped. Reject-newest is chosen because both
+    /// request shapes degrade gracefully when dropped -- no hang, no wire
+    /// corruption:
+    ///
+    /// - A `connect_node/1` request (`reply: Some(_)`) owns the `tokio::oneshot`
+    ///   sender inside its reply closure. Dropping the `ConnectReq` drops that
+    ///   closure, which drops the sender, which closes the caller's receiver -- the
+    ///   BIF trap's `rx.await.unwrap_or(false)` then resolves the call to `false`.
+    ///   The caller gets a definitive "could not connect" under overload rather
+    ///   than blocking forever. We deliberately do NOT invoke the reply inline: it
+    ///   must run on the daemon serve-loop thread, not on this producer thread.
+    /// - An auto-connect (`reply: None`) is best-effort. Dropping it means no dial
+    ///   right now, but the caller has already marked the node pending
+    ///   ([`ConnectState::mark_pending`]); left as-is the dedup set would wedge (the
+    ///   daemon never drains it, so it is never cleared, so a future reference
+    ///   never re-queues). So a dropped auto-connect clears its pending mark here,
+    ///   letting the next reference re-trigger the dial once the queue drains.
+    ///
+    /// The producer thread never blocks and the reply is never called cross-thread,
+    /// so this cannot deadlock regardless of whether the caller runs under the
+    /// multi-thread daemon or the synchronous no-runtime path.
+    pub fn push(&self, req: ConnectReq) {
+        if let Ok(mut q) = self.queue.lock() {
+            if q.len() >= CONNECT_QUEUE_CAP {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                // Drop `req` (below). For an auto-connect, clear the pending mark so
+                // the dedup set does not wedge; a reply-bearing request needs no
+                // cleanup -- dropping its closure closes the caller's oneshot.
+                if req.reply.is_none() {
+                    drop(q); // release the queue lock before taking the pending lock
+                    self.clear_pending(&req.node);
+                }
+                return;
+            }
+            q.push(req);
+        }
     }
-}
 
-/// Mark an auto-connect to `node` pending. Returns `true` if it was newly
-/// inserted (the caller should enqueue the dial), `false` if one is already in
-/// flight (dedupe) or the lock is poisoned.
-pub fn mark_connect_pending(node: &str) -> bool {
-    if let Ok(mut pending) = pending_connect_nodes().lock() {
-        pending.insert(node.to_owned())
-    } else {
-        false
+    /// The number of connect requests dropped because the queue was at
+    /// [`CONNECT_QUEUE_CAP`]. Monotonic; a non-zero value means the resilience bound
+    /// tripped at least once.
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
     }
-}
 
-/// Whether an auto-connect to `node` is currently in flight (the node is in the
-/// pending set). Drives `erlang:send/3 [noconnect]`'s buffer-vs-drop decision.
-pub fn is_connect_pending(node: &str) -> bool {
-    pending_connect_nodes()
-        .lock()
-        .map(|s| s.contains(node))
-        .unwrap_or(false)
-}
+    /// The current number of undrained connect requests. Always `<= CONNECT_QUEUE_CAP`.
+    pub fn depth(&self) -> usize {
+        self.queue.lock().map(|q| q.len()).unwrap_or(0)
+    }
 
-/// Clear `node` from the pending-auto-connect set (the daemon calls this once a
-/// dial resolves, success or failure).
-pub fn clear_connect_pending(node: &str) {
-    if let Ok(mut pending) = pending_connect_nodes().lock() {
-        pending.remove(node);
+    /// Drain all pending connect requests for the daemon serve loop to process.
+    ///
+    /// Returns the drained requests; the daemon dials each via `DreamNode::connect`
+    /// and invokes any `reply` callback with the outcome.
+    pub fn drain(&self) -> Vec<ConnectReq> {
+        if let Ok(mut q) = self.queue.lock() {
+            std::mem::take(&mut *q)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Mark an auto-connect to `node` pending. Returns `true` if it was newly
+    /// inserted (the caller should enqueue the dial), `false` if one is already in
+    /// flight (dedupe) or the lock is poisoned.
+    pub fn mark_pending(&self, node: &str) -> bool {
+        if let Ok(mut pending) = self.pending_nodes.lock() {
+            pending.insert(node.to_owned())
+        } else {
+            false
+        }
+    }
+
+    /// Whether an auto-connect to `node` is currently in flight (the node is in the
+    /// pending set). Drives `erlang:send/3 [noconnect]`'s buffer-vs-drop decision.
+    pub fn is_pending(&self, node: &str) -> bool {
+        self.pending_nodes
+            .lock()
+            .map(|s| s.contains(node))
+            .unwrap_or(false)
+    }
+
+    /// Clear `node` from the pending-auto-connect set (the daemon calls this once a
+    /// dial resolves, success or failure).
+    pub fn clear_pending(&self, node: &str) {
+        if let Ok(mut pending) = self.pending_nodes.lock() {
+            pending.remove(node);
+        }
     }
 }
 
@@ -208,27 +206,66 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    /// Serializes the tests that mutate the process-global connect queue in
-    /// bulk. The queue is a `OnceLock<Mutex<Vec>>` shared by every test thread
-    /// in this process, so a flood test asserting an exact depth/drop count
-    /// would race a concurrent drain. Tests that push or drain many entries lock
-    /// this first; the poisoned guard is recovered because a panicking sibling
-    /// must not wedge the rest.
-    static TEST_SERIAL: Mutex<()> = Mutex::new(());
+    #[test]
+    fn independent_states_can_queue_the_same_peer_without_cross_drain() {
+        let a = ConnectState::new();
+        let b = ConnectState::new();
+        let peer = "same-peer@host";
+
+        assert!(a.mark_pending(peer));
+        assert!(b.mark_pending(peer));
+        a.push(ConnectReq {
+            node: peer.to_owned(),
+            reply: None,
+        });
+        b.push(ConnectReq {
+            node: peer.to_owned(),
+            reply: None,
+        });
+
+        let drained_a = a.drain();
+        assert_eq!(drained_a.len(), 1);
+        assert_eq!(drained_a[0].node, peer);
+        assert_eq!(a.depth(), 0);
+        assert_eq!(b.depth(), 1, "draining A must not consume B's request");
+        assert!(b.is_pending(peer), "A's drain must not resolve B's peer");
+    }
+
+    #[test]
+    fn only_the_drained_state_fires_its_reply() {
+        let a = ConnectState::new();
+        let b = ConnectState::new();
+        let fired_a = Arc::new(AtomicBool::new(false));
+        let fired_b = Arc::new(AtomicBool::new(false));
+
+        for (state, fired) in [(&a, &fired_a), (&b, &fired_b)] {
+            let fired = Arc::clone(fired);
+            state.push(ConnectReq {
+                node: "same-peer@host".to_owned(),
+                reply: Some(Box::new(move |_| fired.store(true, Ordering::SeqCst))),
+            });
+        }
+
+        let req = a.drain().pop().expect("A request");
+        (req.reply.expect("A reply"))(true);
+        assert!(fired_a.load(Ordering::SeqCst));
+        assert!(!fired_b.load(Ordering::SeqCst));
+        assert_eq!(b.depth(), 1);
+    }
 
     #[test]
     fn push_then_drain_returns_request_and_invokes_reply() {
-        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let state = ConnectState::new();
         let answered = Arc::new(AtomicBool::new(false));
         let a = Arc::clone(&answered);
-        push_connect_req(ConnectReq {
+        state.push(ConnectReq {
             node: "drainme@host".to_owned(),
             reply: Some(Box::new(move |connected| {
                 a.store(connected, Ordering::SeqCst)
             })),
         });
 
-        let drained = drain_connect_reqs();
+        let drained = state.drain();
         let mine: Vec<_> = drained
             .into_iter()
             .filter(|r| r.node == "drainme@host")
@@ -236,9 +273,7 @@ mod tests {
         assert_eq!(mine.len(), 1, "the pushed request must drain exactly once");
         // A second drain is empty for our node (mem::take cleared it).
         assert!(
-            !drain_connect_reqs()
-                .iter()
-                .any(|r| r.node == "drainme@host"),
+            !state.drain().iter().any(|r| r.node == "drainme@host"),
             "drain must consume the queue"
         );
 
@@ -252,25 +287,21 @@ mod tests {
 
     #[test]
     fn mark_pending_dedupes_until_cleared() {
-        // Use a unique node name so the global set is not polluted by siblings.
+        let state = ConnectState::new();
         let node = "dedupe_unique_node@host";
-        clear_connect_pending(node);
-        assert!(mark_connect_pending(node), "first mark is newly inserted");
-        assert!(is_connect_pending(node), "node is now pending");
+        assert!(state.mark_pending(node), "first mark is newly inserted");
+        assert!(state.is_pending(node), "node is now pending");
         assert!(
-            !mark_connect_pending(node),
+            !state.mark_pending(node),
             "second mark while pending dedupes to false"
         );
-        clear_connect_pending(node);
+        state.clear_pending(node);
+        assert!(!state.is_pending(node), "cleared node is no longer pending");
         assert!(
-            !is_connect_pending(node),
-            "cleared node is no longer pending"
-        );
-        assert!(
-            mark_connect_pending(node),
+            state.mark_pending(node),
             "after clear, a fresh mark inserts again"
         );
-        clear_connect_pending(node);
+        state.clear_pending(node);
     }
 
     /// A reply closure captures this guard; its `Drop` counts how many reply
@@ -291,17 +322,15 @@ mod tests {
     /// invoked). The test completing at all is the no-deadlock proof.
     #[test]
     fn queue_bound_holds_under_flood_and_counts_drops() {
-        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        // Start from a known-empty queue.
-        let _ = drain_connect_reqs();
+        let state = ConnectState::new();
 
         const OVERFLOW: usize = 256;
         let released = Arc::new(AtomicUsize::new(0));
-        let dropped_before = connect_queue_dropped();
+        let dropped_before = state.dropped();
 
         for i in 0..(CONNECT_QUEUE_CAP + OVERFLOW) {
             let guard = DropCounter(Arc::clone(&released));
-            push_connect_req(ConnectReq {
+            state.push(ConnectReq {
                 node: format!("flood-{i}@host"),
                 // The closure captures `guard`; dropping the closure drops it.
                 reply: Some(Box::new(move |_connected| {
@@ -312,18 +341,18 @@ mod tests {
 
         // The bound: the queue never exceeds the cap, no matter how much we push.
         assert!(
-            connect_queue_depth() <= CONNECT_QUEUE_CAP,
+            state.depth() <= CONNECT_QUEUE_CAP,
             "queue depth {} must not exceed cap {CONNECT_QUEUE_CAP}",
-            connect_queue_depth()
+            state.depth()
         );
         // Serialized + no daemon draining, so the counts are exact.
         assert_eq!(
-            connect_queue_depth(),
+            state.depth(),
             CONNECT_QUEUE_CAP,
             "queue fills exactly to the cap"
         );
         assert_eq!(
-            connect_queue_dropped() - dropped_before,
+            state.dropped() - dropped_before,
             OVERFLOW as u64,
             "every over-cap push is counted as a drop"
         );
@@ -334,7 +363,7 @@ mod tests {
         );
 
         // Draining releases the retained CAP requests' reply closures too.
-        let drained = drain_connect_reqs();
+        let drained = state.drain();
         assert_eq!(
             drained.len(),
             CONNECT_QUEUE_CAP,
@@ -352,12 +381,11 @@ mod tests {
     /// the dedup set does not wedge -- a later reference can re-trigger the dial.
     #[test]
     fn dropped_auto_connect_clears_pending_mark() {
-        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = drain_connect_reqs();
+        let state = ConnectState::new();
 
         // Fill the queue to the cap with reply-bearing fillers.
         for i in 0..CONNECT_QUEUE_CAP {
-            push_connect_req(ConnectReq {
+            state.push(ConnectReq {
                 node: format!("filler-{i}@host"),
                 reply: Some(Box::new(|_| {})),
             });
@@ -366,21 +394,20 @@ mod tests {
         // Mirror `enqueue_auto_connect`: mark pending, then enqueue a reply-less
         // request. It is rejected (queue full) and must clear its own mark.
         let node = "auto_drop_unique@host";
-        clear_connect_pending(node);
         assert!(
-            mark_connect_pending(node),
+            state.mark_pending(node),
             "auto-connect marks the node pending"
         );
-        push_connect_req(ConnectReq {
+        state.push(ConnectReq {
             node: node.to_owned(),
             reply: None,
         });
         assert!(
-            !is_connect_pending(node),
+            !state.is_pending(node),
             "a dropped auto-connect must clear its pending mark so it can re-trigger"
         );
 
-        let _ = drain_connect_reqs();
-        clear_connect_pending(node);
+        let _ = state.drain();
+        state.clear_pending(node);
     }
 }

@@ -1076,13 +1076,13 @@ pub fn drain_disconnect_requests_on(
 // BEAM-triggered outbound connect (net_kernel:connect_node/1 + auto-connect)
 // ---------------------------------------------------------------------------
 
-// The connect-queue STATE lives in `dreamvm-resources` (layer 5) so BOTH this
+// The connect-state TYPE lives in `dreamvm-resources` (layer 5) so BOTH this
 // BIF surface (the `dreamvm_dist:connect_node/1` trap + the auto-connect hook)
 // AND the native `net_kernel` host (`dreamvm-host-runtime`, layer 8) reach it
 // without a new upward dep edge. The functions below stay here as the
 // liveness-gated front doors (`is_alive_override` is this crate's state) and as
 // the public names the daemon + BIF callers already use; they delegate to the
-// shared queue. `ConnectReq` is re-exported so `dreamvm_bif_erlang::ConnectReq`
+// per-VM state. `ConnectReq` is re-exported so `dreamvm_bif_erlang::ConnectReq`
 // keeps resolving for the daemon serve loop.
 pub use dreamvm_resources::connect_queue::ConnectReq;
 
@@ -1102,7 +1102,7 @@ pub fn request_connect_node(node_name: &str) -> Option<tokio::sync::oneshot::Rec
         return None;
     }
     let (tx, rx) = tokio::sync::oneshot::channel();
-    dreamvm_resources::connect_queue::push_connect_req(ConnectReq {
+    current_or_fallback().connect_state.push(ConnectReq {
         node: node_name.to_owned(),
         reply: Some(Box::new(move |connected| {
             let _ = tx.send(connected);
@@ -1124,10 +1124,11 @@ pub fn enqueue_auto_connect(node_name: &str) {
     }
     // Dedupe on the pending set; `mark_connect_pending` returns false if already
     // present (or the lock is poisoned).
-    if !dreamvm_resources::connect_queue::mark_connect_pending(node_name) {
+    let vm = current_or_fallback();
+    if !vm.connect_state.mark_pending(node_name) {
         return;
     }
-    dreamvm_resources::connect_queue::push_connect_req(ConnectReq {
+    vm.connect_state.push(ConnectReq {
         node: node_name.to_owned(),
         reply: None,
     });
@@ -1140,21 +1141,25 @@ pub fn enqueue_auto_connect(node_name: &str) {
 /// node whose connection is being set up buffers rather than returning the atom
 /// `noconnect`.
 pub(crate) fn is_connect_pending(node_name: &str) -> bool {
-    dreamvm_resources::connect_queue::is_connect_pending(node_name)
+    current_or_fallback().connect_state.is_pending(node_name)
 }
 
-/// Clear `node_name` from the pending-auto-connect set (the daemon calls this
-/// once a dial resolves, success or failure).
-pub fn clear_connect_pending(node_name: &str) {
-    dreamvm_resources::connect_queue::clear_connect_pending(node_name);
+/// Clear a pending auto-connect in an explicitly selected VM.
+pub fn clear_connect_pending_on(
+    state: &dreamvm_resources::connect_queue::ConnectState,
+    node_name: &str,
+) {
+    state.clear_pending(node_name);
 }
 
-/// Drain all pending connect requests for the daemon serve loop to process.
+/// Drain connect requests from an explicitly selected VM.
 ///
-/// Returns the drained requests; the daemon dials each via `DreamNode::connect`
-/// and invokes any `reply` callback with the outcome.
-pub fn drain_connect_requests() -> Vec<ConnectReq> {
-    dreamvm_resources::connect_queue::drain_connect_reqs()
+/// The daemon runs off-slot and must pass the state cloned from its scheduler;
+/// using the thread-local fallback here would target unrelated default state.
+pub fn drain_connect_requests_on(
+    state: &dreamvm_resources::connect_queue::ConnectState,
+) -> Vec<ConnectReq> {
+    state.drain()
 }
 
 /// `dreamvm_dist:connect_node(Node) -> boolean()` -- the BEAM-triggered outbound
@@ -1755,6 +1760,31 @@ mod tests {
             set_is_alive_override(alive);
             f();
         });
+    }
+
+    #[test]
+    fn connect_requests_follow_the_current_vm_state() {
+        let vm_a = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
+        let vm_b = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
+        seed_node_alive(&vm_a, true);
+        seed_node_alive(&vm_b, true);
+
+        crate::vm_registries::set_current_vm(std::sync::Arc::clone(&vm_a));
+        let mut waiter_a = request_connect_node("same-peer@host").expect("A request");
+        crate::vm_registries::set_current_vm(std::sync::Arc::clone(&vm_b));
+        let mut waiter_b = request_connect_node("same-peer@host").expect("B request");
+        crate::vm_registries::clear_current_vm();
+
+        let request_a = drain_connect_requests_on(&vm_a.connect_state)
+            .pop()
+            .expect("A queued request");
+        (request_a.reply.expect("A reply"))(true);
+        assert_eq!(waiter_a.try_recv(), Ok(true));
+        assert!(matches!(
+            waiter_b.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        assert_eq!(vm_b.connect_state.depth(), 1);
     }
 
     #[test]

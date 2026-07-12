@@ -23,6 +23,7 @@
 //! 3. `apply_dist_events([NodeDown{peer}])` -> symmetric `{nodedown, peer}`.
 //! 4. A `nodename` gen_call -> the node name (the state-query surface).
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
@@ -30,6 +31,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{SubstrateWiring, SupervisedNetKernelHost};
 use dreamvm_process::{ProcessStatus, RegName, SpawnOpts};
 use dreamvm_resources::DistEvent;
+use dreamvm_resources::connect_queue::ConnectReq;
 use dreamvm_rust_process::spawn_rust_process;
 use dreamvm_sched::Scheduler;
 use dreamvm_term::{AtomIndex, ReprView, Term as DreamTerm};
@@ -56,6 +58,39 @@ fn runtime() -> Runtime {
         .enable_all()
         .build()
         .expect("runtime builds")
+}
+
+#[test]
+fn schedulers_isolate_connect_state_and_waiters() {
+    let sched_a = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let sched_b = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let state_a = sched_a.connect_state();
+    let state_b = sched_b.connect_state();
+    assert!(!Arc::ptr_eq(&state_a, &state_b));
+
+    let (tx_a, mut rx_a) = tokio::sync::oneshot::channel();
+    let (tx_b, mut rx_b) = tokio::sync::oneshot::channel();
+    state_a.push(ConnectReq {
+        node: PEER.to_owned(),
+        reply: Some(Box::new(move |connected| {
+            let _ = tx_a.send(connected);
+        })),
+    });
+    state_b.push(ConnectReq {
+        node: PEER.to_owned(),
+        reply: Some(Box::new(move |connected| {
+            let _ = tx_b.send(connected);
+        })),
+    });
+
+    let request_a = state_a.drain().pop().expect("scheduler A request");
+    (request_a.reply.expect("scheduler A reply"))(true);
+    assert_eq!(rx_a.try_recv(), Ok(true));
+    assert!(matches!(
+        rx_b.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    assert_eq!(state_b.depth(), 1);
 }
 
 /// Build `{'$gen_call', {CallerPid, Mref}, Request}` and send it to net_kernel.
@@ -157,7 +192,7 @@ fn node_event_forwards_to_net_kernel_monitor_nodes_subscriber() {
     let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
     // Spawn the supervisor RustProcess to get the pid net_kernel resolves to.
-    let (supervised, inbound) = SupervisedNetKernelHost::new();
+    let (supervised, inbound) = SupervisedNetKernelHost::new(sched.connect_state());
     let (supervisor_pid, mut host) =
         spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut());
 
@@ -253,7 +288,7 @@ fn nodename_gen_call_returns_the_node_name() {
     let rt = runtime();
     let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
-    let (supervised, inbound) = SupervisedNetKernelHost::new();
+    let (supervised, inbound) = SupervisedNetKernelHost::new(sched.connect_state());
     let (supervisor_pid, mut host) =
         spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut());
     SupervisedNetKernelHost::start(

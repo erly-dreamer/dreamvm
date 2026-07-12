@@ -181,6 +181,10 @@ The lower-level `Supervised*Host` and `*Inbound` types exist for runtime
 assembly and focused integration tests. Normal service authors should not need
 to construct those pairs.
 
+The net_kernel host captures the scheduler's per-VM `ConnectState` when its
+drive task starts. Its asynchronous connect replies remain attached to that
+state; another scheduler or daemon driver cannot drain them.
+
 `PgHostHandle` is a separate compatibility bridge around
 `erly-pg-host-tokio`. One task owns independent registries for lazily-created
 pg scopes. Query methods return host outcomes; peer-control methods report only

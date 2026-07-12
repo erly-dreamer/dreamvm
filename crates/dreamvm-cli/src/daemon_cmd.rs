@@ -9458,7 +9458,8 @@ fn halt_from_break(code: i32) -> ! {
 /// OTP source: `lib/kernel/src/net_kernel.erl` `setup/5` (the dial the
 /// `{connect, _, Node}` handle_call drives).
 async fn drain_beam_connect_requests(node: &mut DreamNode, scheduler: &mut Scheduler) {
-    for req in dreamvm_bif_erlang::drain_connect_requests() {
+    let connect_state = scheduler.connect_state();
+    for req in dreamvm_bif_erlang::lifecycle::drain_connect_requests_on(&connect_state) {
         let connected = if node.is_connected(&req.node) {
             true
         } else {
@@ -9483,7 +9484,7 @@ async fn drain_beam_connect_requests(node: &mut DreamNode, scheduler: &mut Sched
             }
         };
         // Stop buffering `[noconnect]` sends to this node now the dial resolved.
-        dreamvm_bif_erlang::clear_connect_pending(&req.node);
+        dreamvm_bif_erlang::lifecycle::clear_connect_pending_on(&connect_state, &req.node);
         if let Some(reply) = req.reply {
             // Invoke the producer's reply callback with the `connect_node/1`
             // boolean. The BIF trap's callback forwards onto its `tokio::oneshot`

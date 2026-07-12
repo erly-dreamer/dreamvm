@@ -1137,6 +1137,14 @@ impl Scheduler {
         Arc::clone(&self.env.vm_registries)
     }
 
+    /// Per-VM outbound distribution connect state.
+    ///
+    /// Off-scheduler producers and the distribution driver clone this handle;
+    /// scheduler-thread BIFs reach the same state through `VmRegistries`.
+    pub fn connect_state(&self) -> Arc<dreamvm_resources::connect_queue::ConnectState> {
+        Arc::clone(&self.env.vm_registries.connect_state)
+    }
+
     /// Per-VM socket-delivery registry (task #39e -- Phase 2).
     ///
     /// Exposed for tests that want to assert cross-VM isolation by

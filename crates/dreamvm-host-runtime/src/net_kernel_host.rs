@@ -68,7 +68,7 @@
 //!
 //! LANDED (connection control): `{connect, _Type, Node}` -- the
 //! `net_kernel:connect_node/1` front door. The host parks an outbound dial on
-//! the shared connect queue (`dreamvm_resources::connect_queue`) and replies
+//! its VM's connect state (`dreamvm_resources::connect_queue`) and replies
 //! `true`/`false` ASYNC once the daemon serve loop resolves it, exactly as the
 //! `dreamvm_dist:connect_node/1` BIF trap does. This is what lets an interactive
 //! `dream erl -sname` / scripted-boot (Elixir/iex/release) node -- where THIS
@@ -97,7 +97,7 @@ use dreamvm_node_substrate::{
     DreamSubstrateTx, HostOp, NODEDOWN_FORWARD_SENTINEL, NODEUP_FORWARD_SENTINEL,
 };
 use dreamvm_process::{PidGenerator, SpawnOpts};
-use dreamvm_resources::connect_queue::{ConnectReq, push_connect_req};
+use dreamvm_resources::connect_queue::{ConnectReq, ConnectState};
 use dreamvm_rust_process::spawn_rust_process;
 use dreamvm_sched::Scheduler;
 use dreamvm_term::Term as DreamTerm;
@@ -136,6 +136,7 @@ pub struct SupervisedNetKernelHost {
 /// [`SupervisedNetKernelHost::start`].
 pub struct NetKernelHostInbound {
     rx: UnboundedReceiver<DreamTerm>,
+    connect_state: Arc<ConnectState>,
 }
 
 impl SupervisedNetKernelHost {
@@ -145,11 +146,15 @@ impl SupervisedNetKernelHost {
     /// No tokio task runs yet: the supervisor pid is not known until
     /// `spawn_rust_process` registers the returned `RustProcess`. Call
     /// [`Self::start`] with that pid + the returned [`NetKernelHostInbound`] to
-    /// launch the drive task.
+    /// launch the drive task. `connect_state` must come from the scheduler that
+    /// will own the host; the inbound half carries it into the async task.
     #[must_use]
-    pub fn new() -> (Self, NetKernelHostInbound) {
+    pub fn new(connect_state: Arc<ConnectState>) -> (Self, NetKernelHostInbound) {
         let (inbound_tx, rx) = unbounded_channel::<DreamTerm>();
-        (Self { inbound_tx }, NetKernelHostInbound { rx })
+        (
+            Self { inbound_tx },
+            NetKernelHostInbound { rx, connect_state },
+        )
     }
 
     /// Register `net_kernel -> supervisor_pid` and launch the drive task.
@@ -169,7 +174,8 @@ impl SupervisedNetKernelHost {
     /// SECONDS (OTP's default is 60); the `ticktime` gen_server reply scales it to
     /// MILLISECONDS, since `net_kernel:get_net_ticktime/0` divides the reply by
     /// 1000 (see `serve`). `longnames` records whether this node uses long names
-    /// (the `get_state` `name_domain` + the `longnames` reply).
+    /// (the `get_state` `name_domain` + the `longnames` reply). The per-VM
+    /// connect state supplied to [`Self::new`] is captured by the async task.
     pub fn start(
         supervisor_pid: ErlPid,
         inbound: NetKernelHostInbound,
@@ -212,7 +218,14 @@ impl SupervisedNetKernelHost {
             runtime,
             "net_kernel",
             exit_route,
-            drive(inbound.rx, host_op_tx, pid_gen, atom_table, config),
+            drive(
+                inbound.rx,
+                host_op_tx,
+                pid_gen,
+                atom_table,
+                config,
+                inbound.connect_state,
+            ),
         );
     }
 }
@@ -250,7 +263,7 @@ impl dreamvm_rust_process::RustProcess for SupervisedNetKernelHost {
 /// The host is additive: it registers `net_kernel` and answers the read-only
 /// state-query protocol (`nodename` / `get_state` / `ticktime` / `longnames`).
 /// It serves ONE connection-control call -- `{connect, _, Node}` (outbound dial,
-/// parked on the shared connect queue and answered async); the remaining control
+/// parked on this VM's connect queue and answered async); the remaining control
 /// calls (`{disconnect, Node}` / tick management) stay on the existing Rust dist
 /// path and are replied `{error, not_supported}` via the host -- explicit, never
 /// silent.
@@ -267,7 +280,7 @@ pub fn install_net_kernel_host(
     longnames: bool,
     runtime: &Handle,
 ) -> ErlPid {
-    let (supervised, inbound) = SupervisedNetKernelHost::new();
+    let (supervised, inbound) = SupervisedNetKernelHost::new(sched.connect_state());
     let (supervisor_pid, host) =
         spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut());
 
@@ -340,6 +353,7 @@ async fn drive(
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
     config: NetKernelConfig,
+    connect_state: Arc<ConnectState>,
 ) {
     let mut tx = DreamSubstrateTx::new(
         host_op_tx.clone(),
@@ -370,12 +384,19 @@ async fn drive(
             // Connection control: `{connect, _Type, Node}` -- the
             // `net_kernel:connect_node/1` front door. DREAM owns the dist
             // transport outside this gen_server, so this cannot be answered from
-            // our snapshot: park an outbound dial on the shared connect queue and
+            // our snapshot: park an outbound dial on this VM's connect queue and
             // reply `true`/`false` ASYNC once the daemon serve loop resolves it
             // (mirrors the `dreamvm_dist:connect_node/1` BIF trap). The read-only
             // state queries below still answer synchronously.
             if let Some(node) = connect_request_node(&envelope.request) {
-                spawn_connect_reply(&host_op_tx, &pid_gen, &atom_table, &envelope, node);
+                spawn_connect_reply(
+                    &connect_state,
+                    &host_op_tx,
+                    &pid_gen,
+                    &atom_table,
+                    &envelope,
+                    node,
+                );
                 continue;
             }
             let reply = serve(&mut state, &config, &envelope);
@@ -411,7 +432,7 @@ fn connect_request_node(request: &EtfTerm) -> Option<String> {
     Some(node.as_str().to_owned())
 }
 
-/// Park a `{connect, _, Node}` dial on the shared connect queue and spawn a task
+/// Park a `{connect, _, Node}` dial on this VM's connect queue and spawn a task
 /// that replies `true`/`false` to the `'$gen_call'` once the daemon serve loop
 /// resolves it.
 ///
@@ -425,6 +446,7 @@ fn connect_request_node(request: &EtfTerm) -> Option<String> {
 /// (`drain_beam_connect_requests` -> `DreamNode::connect`), so the dial rides
 /// the existing interactive/daemon drain with no new wiring.
 fn spawn_connect_reply(
+    connect_state: &Arc<ConnectState>,
     host_op_tx: &StdSender<HostOp>,
     pid_gen: &Arc<PidGenerator>,
     atom_table: &Arc<AtomTable>,
@@ -432,7 +454,7 @@ fn spawn_connect_reply(
     node: String,
 ) {
     let (otx, orx) = tokio::sync::oneshot::channel::<bool>();
-    push_connect_req(ConnectReq {
+    connect_state.push(ConnectReq {
         node,
         reply: Some(Box::new(move |connected| {
             let _ = otx.send(connected);

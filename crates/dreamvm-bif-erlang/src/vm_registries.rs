@@ -159,6 +159,12 @@ pub struct VmRegistries {
     /// `static QUEUE: OnceLock<Mutex<Vec<String>>>` in `disconnect_queue`.
     pub(crate) disconnect_queue: std::sync::Mutex<Vec<String>>,
 
+    /// Per-VM outbound distribution connect queue, pending-node set, and
+    /// overload counter. Producers and the distribution driver share this
+    /// explicit handle so another VM in the same process cannot consume or
+    /// resolve its requests.
+    pub connect_state: Arc<dreamvm_resources::connect_queue::ConnectState>,
+
     /// The `erts_debug:breakpoint/2` reroute set: modules whose calls reroute
     /// to `error_handler:breakpoint/3`. Replaces `breakpoint.rs`'s
     /// `static REG: OnceLock<RwLock<HashSet<Atom>>>`. OTP source:
@@ -553,6 +559,7 @@ impl VmRegistries {
             node_flags: RwLock::new(crate::lifecycle::NodeFlags::default()),
             node_flag_queue: std::sync::Mutex::new(Vec::new()),
             disconnect_queue: std::sync::Mutex::new(Vec::new()),
+            connect_state: Arc::new(dreamvm_resources::connect_queue::ConnectState::new()),
             breakpoints: RwLock::new(HashSet::new()),
             interpreted_count: AtomicUsize::new(0),
             debugger: RwLock::new(None),

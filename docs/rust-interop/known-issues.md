@@ -124,7 +124,7 @@ defects and warts.
 
 - **Multiple persistent VMs in one Rust process are not isolated yet.** Most
   scheduler state is per VM, but several BEAM-visible settings, logging and
-  import diagnostics, distribution queues, signal delivery, statistics
+  import diagnostics, signal delivery, statistics
   baselines, I/O metrics, and TLS cache state remain process-global. Separate
   `nonode@nohost` instances can also mint indistinguishable pid identities if a
   Rust caller passes a pid between VM handles. Keep `Dream` to one live instance
