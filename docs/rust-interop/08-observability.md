@@ -33,10 +33,14 @@ without crashing, without special-casing, and without being lied to.
 - `dreamvm:native_info/1` -> `#{type, home => scheduler | host_runtime,
   crate (name+version), rust_memory (bytes | unknown), pending => none |
   trap | await, resources => [{TypeName, Count}]}`. `rust_memory` is
-  `unknown` at v1 (no per-process attribution on the system heap); an
-  opt-in counting-allocator build can upgrade it later, never by
-  default. Also lists currently-dangling native imports after a
-  breaking reload (`06-imports.md`).
+  `unknown` at v1, and `resources` is `[]`. Both are the SAME question --
+  what is inside this process's Rust state -- and the VM cannot see inside
+  it: a native process's state is Rust values, not BEAM terms. The three
+  ways to get a number, their prices, and why the self-report from where
+  the state lives is the one that fits DREAM (and why the memory-budget
+  kill needs the expensive one) are worked out in `05-lifecycle.md`'s
+  "Native memory" section. Also lists currently-dangling native imports
+  after a breaking reload (`06-imports.md`).
 - `dreamvm:native_info/0` enumerates native pids by type;
   `dreamvm:resource_info/1` reports live resource counts by type;
   `dreamvm:build_info/0` reports the native manifest (`07-assembly.md`).
@@ -44,8 +48,16 @@ without crashing, without special-casing, and without being lied to.
   pool size. Small, honest, and the one introspection surface the
   acceptance demo's cancellation beat actually depends on ("kill the
   request, watch the pool free"). Unlike `rust_memory`, these counts
-  are REAL from day one -- derived from the trap seam's own in-flight
-  accounting -- never sentineled; the demo beat depends on that.
+  are REAL -- never sentineled; the demo beat depends on that.
+  `in_flight` comes from the trap seam's own accounting. `pool_size` is
+  real because the daemon DECIDES the ceiling rather than inheriting
+  tokio's implicit default and stamps the same binding it hands
+  `max_blocking_threads` (v0.8 F2): tokio exposes only the pool's
+  momentary POPULATION, never its ceiling, so a process that did not
+  build the runtime cannot find out -- and reporting a population as a
+  size is precisely the plausible lie this document forbids (it reads low
+  on an idle node and climbs under load). An embedding host that built
+  its own runtime still answers `unknown`, honestly.
 
 ## The verb contract: costs, bounds, one API
 

@@ -300,11 +300,147 @@ the only one cheap enough to call rebalancing. Slower than moving
 native memory would be -- and the BEAM way: the OTP building blocks,
 supercharged, rather than a bespoke unsound migration.
 
-Design status: the contract shapes the state-trait surface now (it is
-why `Hibernate::State` reuses the codec and why the `Inspect` and
-`Hibernate` renderings must not diverge); the build lands as the
-post-acceptance stretch increment (`10-increments.md` F1), service
-tier first.
+## What F1 actually established (BUILT -- v0.8)
+
+The design above was written before the tiers were measured. Building it moved
+three things from opinion to fact; they are recorded here because they change
+what the remaining rungs are for.
+
+**1. The BEAM half of a native hibernate is a NO-OP, and that is now a
+measurement.** A native process's messages are `off_heap` (forced at
+`spawn_rust_process`), so its BEAM-side heap holds exactly zero cells no matter
+how much traffic it consumes. There is no BEAM-side memory for a hibernate to
+reclaim -- not "a little", none. (That flag is not a tuning choice: it closed a
+real unbounded leak. A native process runs no bytecode, so it never reaches the
+interpreter's slot-boundary GC -- DREAM's only collection point -- and under the
+default `on_heap` residency every message copied into its young region stayed
+there forever. Measured before the fix: 5000 messages consumed, mailbox empty,
+200_000 cells retained, on every native pid on the node.)
+
+So a native hibernate is ENTIRELY about the Rust state. That is the half no
+BEAM-level hibernate has ever been able to reach, and it is the half that
+matters.
+
+**2. Rung 1 (same-VM rebalance) is a FIBER-ONLY problem.** A service-tier process
+is a tokio task on a work-stealing runtime: it is already rebalanced across
+threads, continuously, by tokio, without anyone asking. The rung exists solely to
+unpin a hot FIBER (R5-pinned to its scheduler for the life of the process). It is
+not a service-tier feature that happens to land there first; it is a fiber
+feature, and it does not exist for the tier that shipped first.
+
+**3. Hibernate is UNREPRESENTABLE for the fiber tier as fibers are shaped today,
+and the reason is structural.** A fiber's state is not a value the runtime can
+ask for -- it is spread across a live coroutine stack (locals, borrows, the
+suspend point itself). "Hibernate" means "discard the stack, keep a small
+continuation", and a live Rust stack cannot be reduced to a continuation: there
+is no `hibernate(self)` to call, because there is no `self` -- the state IS the
+stack frames. The only sound way to discard that stack is to unwind it, which is
+cancellation, not hibernation.
+
+This is why `05-lifecycle.md` proposed `sync_mobile` (state-in / state-out) for
+the fiber tier: it does not hibernate the fiber, it FORBIDS the fiber from
+holding un-yieldable state, by making the loop's state an explicit value that
+crosses the closure boundary. That is the honest shape, and it is a fiber-crate
+change (`ProcessSpec::sync_mobile` + the runtime's respawn-with-state), not a
+lifecycle-doc change. Not built here (the fiber crate is another lane's
+territory); named here so the gap is a decision, not an omission.
+
+**What shipped (rung 2, service tier).** `dreamvm_host_runtime::{Hibernate,
+HibernateAfter, spawn_hibernating_gen_server}`: at a quiescent point the working
+state is traded for a dormant one and dropped (Rust frees its allocations), the
+process parks on its mailbox, and the next message rebuilds it. `HibernateAfter`
+is OTP's `hibernate_after` option and keeps its rule -- the idle deadline lives
+on the `infinity` loop only (`gen_server.erl:2320-2325`); a server with a
+receive-timeout armed is not idle. A failed `resume` exits through the ordinary
+path, so the supervisor restarts it. Opt-in, additive, invisible to a pure-BEAM
+observer.
+
+**The one thing rung 2 cannot yet spell.** OTP has two ways to hibernate a
+gen_server: the `hibernate_after` OPTION (built) and the `hibernate` ACTION
+returned from a callback -- `{noreply, State, hibernate}` (not built). The action
+rides the same slot as the receive-timeout in OTP's return tuple, whose Rust home
+is `erly_genserver_core::Timeout`. That enum lives in erly and is shared by every
+erly substrate, so a `Timeout::Hibernate` variant is erly's call, not DREAM's --
+and inventing a DREAM-only side channel for it would fork the behaviour layer
+that ADR 0012 exists to keep single. It is one additive variant; it belongs in an
+erly increment.
+
+**Rung 3 (cross-node handoff) is unbuilt and unchanged.** Nothing learned above
+weakens it; the choreography, the version-skew gate, and the epoch fencing stand
+as designed. It needs remote native spawn + the epoch-fenced write path, which is
+a program, not an increment.
+
+## Native memory: what can be counted, and what cannot (F2)
+
+`native_info/1` reports `rust_memory => unknown` and `resources => []`. The
+question F2 asks is whether those can become real. The answer is not the same for
+both halves of it, and the honest version is worth stating plainly.
+
+**What became real: `pool_size`.** It was `unknown` because DREAM offloaded onto
+tokio's implicit default blocking pool. Tokio exposes that pool's momentary
+POPULATION (`RuntimeMetrics::num_blocking_threads`), never its ceiling -- so the
+number was not merely untracked, it was unknowable from inside a process that did
+not build the runtime. The fix is to decide it rather than inherit it: the daemon
+boot sets `max_blocking_threads` and stamps the same binding, so `pool_size` is
+the runtime's real ceiling and cannot drift from it. `in_flight` is finally
+actionable, because it has a denominator. (An embedding host that built its own
+runtime still answers `unknown`, and that stays honest: it genuinely cannot find
+out.)
+
+**What cannot be counted from the VM: `rust_memory` and `resources`.** Both are
+the same question wearing two hats -- *what is inside this process's Rust state* --
+and the VM cannot see inside it. A native process's state is Rust values, not
+BEAM terms; nothing the process table holds describes it.
+
+There are exactly three ways to get a number, and each has a real price:
+
+1. **A tagging global allocator.** Record the owner IN each allocation (a header),
+   read the owner from a thread-local set around each native callback, and
+   increment/decrement a per-process counter on alloc/dealloc. This is the only
+   design that produces a truthful always-on byte count, because it is the only
+   one where the FREE finds the same counter the ALLOC incremented -- and a free
+   can happen on a different thread, later, in a different process's callback.
+   The price is paid by the whole VM, not by the processes that opted in: a header
+   on EVERY allocation in the binary (interpreter, scheduler, tokio internals --
+   30-100% overhead on small allocations) plus atomics on the hottest path there
+   is. It also carries a semantic wart that must be stated rather than papered
+   over: attribution is by ALLOCATING CONTEXT, not by ownership, so a buffer
+   allocated by process A and moved into process B's state stays billed to A
+   forever. For the common case (a server builds its own state) the two coincide;
+   for anything that hands structures around, they do not. This is why the
+   accounting build can only ever be non-default -- which is what
+   `08-observability.md` already said, now with the cost worked out. It needs its
+   own ADR (it is a global-allocator change, and it interacts with the jemalloc
+   default of ADR 0028) and a perf lane to hold it to its evidence.
+2. **jemalloc arenas.** DREAM defaults to jemalloc, which can bind an arena per
+   THREAD and report per-arena `stats.allocated`. But the service / async tiers
+   share tokio worker threads across many processes, so an arena is not a process.
+   It maps cleanly onto exactly one tier -- `thread` (one OS thread per process) --
+   the least-used one. Not a general answer; noted so it is not rediscovered.
+3. **Self-report from where the state lives.** The state answers for itself:
+   `fn rust_memory(&self) -> usize` on the state, rendered at the process's next
+   quiescent point. Zero cost when nobody asks, no allocator tax, no cross-thread
+   attribution puzzle -- and it answers the question an operator actually has
+   ("how big is this server's state"), rather than the one the allocator can
+   answer ("what did this callback allocate and not free"). It is a self-report,
+   so it is only as good as the author's impl -- but it cannot lie BY
+   CONSTRUCTION, and it degrades to the honest sentinel for anyone who does not
+   implement it.
+
+The third is the one that fits DREAM, and it is not a new seam: it is exactly the
+`Inspect` / `dreamvm_native:get_state/1` seam (`08-observability.md`) -- rendering
+runs WHERE the state lives, never by another thread poking `!Send` state, with a
+`'$busy'` sentinel for a process that does not reach a suspend point. `resources`
+falls out of the same mechanism for the same reason: a resource held in Rust state
+is not a term the VM can see, so the only pid that can count it is the pid that
+holds it.
+
+**The memory-budget kill (`{memory_exceeded, Bytes}`) needs design 1, and only
+design 1.** A budget must catch the runaway allocation the author did not intend
+-- which is precisely the allocation a self-report does not know about. So the
+budget rides the tagging build or it does not exist; it cannot be bolted onto the
+self-report. That is the honest dependency, and it is why the budget is not part
+of what shipped: it is downstream of an ADR that has not been written.
 
 ## The two-home rule, restated
 

@@ -895,24 +895,39 @@ no tier ships fire-and-forget spawn.
 
 ## Phase F -- stretch (post-acceptance; v0.8/v0.9 boundary)
 
-- **F1 Hibernation + handoff (opt-in mobility).** The `Hibernate`
-  trait + the three rungs (`05-lifecycle.md`): same-VM rebalance,
-  RAM-reclaim hibernate, cross-node handoff with the
-  schema-check-then-fall-back-to-restart gate. Service tier first
-  (its callback state is already the hibernatable state), fiber
-  opt-in second. Non-gating for the acceptance test; the Tokenboard
-  handoff beat ("move the pool manager to the new node during the
-  roll, live") is the stretch demo if it lands in time. The
-  `#[migrate]`-style upcast hook designs WITH the cross-node rung.
-  [M]
-- **F2 Native memory budgets.** The `max_heap_size` analog for Rust
-  state (`05-lifecycle.md`): opt-in per-process allocation budget over
-  the counting-allocator instrumentation (shared with `rust_memory`
-  reporting), exceeded -> `{memory_exceeded, Bytes}` exit through the
-  normal path. Converts the unbounded-alloc VM-fatal class into
-  let-it-crash for opted-in processes. The attribution model
-  (per-process tagging across the four homes) is the design work;
-  accounting stays an opt-in build. [M]
+**Status: BUILT, with two named carve-outs.** The semantics turned out to
+need pinning against the tree before the code could be right, and the
+pinning changed the shape of both increments. The pins live in
+`05-lifecycle.md` ("What F1 actually established" + "Native memory");
+this is the scoreboard.
+
+- **F1 Hibernation + handoff.** SHIPPED: rung 2 (RAM reclaim) for the
+  service tier -- `Hibernate` + `HibernateAfter` +
+  `spawn_hibernating_gen_server`. Three findings reshaped the rest:
+  (a) the BEAM half of a native hibernate is a measured NO-OP (a native
+  pid's messages are off-heap, so its heap holds zero cells) -- a native
+  hibernate is entirely about the RUST state; (b) rung 1 (same-VM
+  rebalance) is a FIBER-only problem, since a service-tier process is a
+  tokio task that work-stealing already rebalances; (c) hibernate is
+  UNREPRESENTABLE for the fiber tier as fibers are shaped today -- a live
+  coroutine stack cannot be reduced to a continuation, so `sync_mobile`
+  (state-in/state-out) is the honest shape, and it is a fiber-crate
+  change. CARVE-OUTS: the callback-returned `hibernate` ACTION needs a
+  `Timeout::Hibernate` variant in `erly-genserver-core` (erly's call, one
+  additive variant); rung 3 (cross-node handoff) is unbuilt and unchanged.
+- **F2 Native memory budgets.** The real memory bug was not the budget:
+  every native process LEAKED its BEAM-side heap without bound (no GC
+  point on the native drive path + `on_heap` message copies). Fixed by
+  forcing OTP's `off_heap` message residency at `spawn_rust_process`.
+  `pool_size` became REAL (the daemon decides the offload ceiling and
+  stamps it). `rust_memory` + `resources` are pinned as one question the
+  VM CANNOT answer from outside -- the three attribution designs are
+  costed in `05-lifecycle.md`, and the self-report from where the state
+  lives is the one that fits. The `{memory_exceeded, Bytes}` budget kill
+  is downstream of the tagging-allocator design, which needs its own ADR
+  (global-allocator change; interacts with ADR 0028's jemalloc default)
+  and a perf lane -- NOT shipped, and named as a dependency rather than a
+  deferral.
 
 ## ADRs to cut
 
