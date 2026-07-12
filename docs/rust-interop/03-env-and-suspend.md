@@ -101,12 +101,18 @@ not accreted in code review.
   Verb errors convert `Into<ExitReason>` so `env.call(..)?` reads as
   "exit with this failure" -- the let-it-crash default with zero
   ceremony.
-- `apply` exists on BOTH poles and on both it is the non-suspending
-  in-process re-entry (typed like `eval`: the result decodes to a
+- `apply` exists on BOTH poles WHERE AN ENV EXISTS and on both it is
+  the non-suspending in-process re-entry (typed like `eval`: the result decodes to a
   plain value): a callee that suspends raises the catchable
   `error:{inline_apply_suspended, MFA}` (substrate delta R6, shipped
   with the first inline consumer). Inline apply runs on YOUR process,
   YOUR reductions, YOUR fate -- capability does not change with tier.
+  CARVE-OUT (D3 inc 6 adjudication): the FIBER tier gets NO apply --
+  apply's contract is the physics of an in-interp execution frame,
+  which a coroutine-parked-as-trap structurally lacks; a park+resume
+  Desire would be eval wearing apply's name. The fiber's in-process
+  capability set is call/eval; the CanSuspend contexts that reach
+  apply are the Env-holding ones (the in-scheduler specialist).
 
 **Who may suspend (authoritative; other docs defer here).** The
 suspendable contexts are exactly two: the FIBER tier (parks its own

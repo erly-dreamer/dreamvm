@@ -261,6 +261,16 @@ defects and warts.
   homed in host-runtime partly to sidestep exactly this. [from: E7
   exit report]
 
+- **async/thread ctx.recv uses PLAIN classify -- correct today,
+  a tripwire tomorrow.** Those ctxs have no kernel-arming verbs, so
+  no kernel event can be subscribed and plain classify is exactly
+  right ("nothing arrives unrequested"). The moment D-tier arming
+  verbs land (trap_signal/monitor_nodes/pg_monitor on
+  AsyncCtx/ThreadCtx), their recv paths need the fiber-style
+  KernelMask mirror + classify_with_kernel (the inc-6 fiber fix is
+  the template) or armed events silently classify as Foreign. [from:
+  D3 inc-6 integration review]
+
 ## Process quirks already institutionalized elsewhere
 
 Agent-orchestration lessons (name-collision routing, worktree-leak

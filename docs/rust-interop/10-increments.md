@@ -348,7 +348,9 @@ sequences them.
   names no {ok,_}/{error,_} convention; inventing one here would
   fork the design doc). (c) A live-reload end-to-end test needs a
   HeadlessVm reload API. (d) The inline-rung's in-process execution
-  end-to-end rides the Phase-D Env-holding author home.
+  end-to-end rides an ENV-HOLDING author home -- RETARGETED (D3 inc 6
+  adjudication) to the in-scheduler specialist (the fiber tier turned
+  out non-Env-holding and gets no synchronous apply; 03's carve-out).
 - **C5 R6 + `#[import(inline)]`.** The catchable
   `{inline_apply_suspended, MFA}` fault landing WITH the first inline
   consumer; both-profiles test. [S]
@@ -519,7 +521,7 @@ sequences them.
     group snapshot synchronously needs that in-scheduler await; the classify
     PG-delta path is ALREADY LANDED, so a native process armed with the PG bit
     already classifies an incoming `{Ref, join|leave, Group, Pids}` -- only the
-    verb that issues the `{monitor, Group}` gen_call and awaits its snapshot
+    verb that issues the `{subscribe, {group, Group}} (VERIFIED OTP-29: pg is a data_publisher gen_server -- pg.erl:214/331/556, data_publisher.erl:153; the pre-refactor {subscribe, {group, Group}} term was wrong)` gen_call and awaits its snapshot
     waits on the tier.
   - the P6 mint-first + `HostExitRoute` restructure of `PgHostHandle::spawn`,
     AND the native pg host's boot-install at the persistent-headless seam.
