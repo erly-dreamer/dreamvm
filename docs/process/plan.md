@@ -272,10 +272,29 @@ verified+claimed; the interp-L7 native_info home APPROVED;
 residuals = the E3-completion brief). Named D3 tail (all
 registered): pg headless-host increment (3b), fiber eval verb,
 event-driven wake, monitor-DOWN e2e, D-tier arming-verb classify
-tripwire. NEXT: E3-completion + E3b lanes; E5 = fable orchestrates;
-then Phase F; then the known-issues register + the QoL ladder
-(backlog section 1 -- incl. the owner's test-ergonomics program:
-eval rung, file-free in-memory compile, erl_beam!/ex_eval! macros).
+tripwire. **E3 CLOSED + THE QUALITY LOOP'S CROWN (2026-07-12 morning):**
+E3-completion landed (native_info on the interp-L7 home; the
+introspection twin over new SubstrateQuery variants with
+shared-structs-in-bif-traits non-divergence; derive(Inspect) +
+get_state over the real sys transport; fiber render arm = named
+residual on the deferred effect tier). The env-fragile CLASS AUDIT
+landed (9 members hardened/right-sized incl. 2 caught pre-emptively;
+the shared truncation-aware diff helper; wait-until-dead sampling;
+no-retries bar held) -- and its helper's FIRST OUTING caught a REAL
+substrate bug: the trap-seam TOCTOU (finish_slot_trap's intra-poll
+slot/is_finished window discarded real offload results under
+contention, synthesizing spurious {error,closed} -- dets laundered
+it to phantom eof and its corruption detectors flagged healthy
+files; ONE fix explains the whole mnesia flake family). FIXED
+(7c8d3fee: poll_slot re-check-after-finished, deterministic
+window-injection test, 96/96 reproducers) -- ALL offloaded I/O
+(socket/ssl/pg/prim_file) was exposed pre-fix; environmental-flake
+lore predating the fix is RETIRED. NEXT: E3b lane (stability tiers
+-> reference page + sealed enforcement); **E5 = fable orchestrates**
+(the Tokenboard acceptance, 09-acceptance.md); Phase F (F1 fable
+semantics + F2); then the known-issues register + the QoL ladder
+(backlog section 1 -- the owner's test-ergonomics program: eval
+rung, file-free in-memory compile, erl_beam!/ex_eval! macros).
 
 **Model routing (session orchestrator = fable).** Ceiling-or-horizon
 items stay in the orchestrator loop or go to fable subagents:
