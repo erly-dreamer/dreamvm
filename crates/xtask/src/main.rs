@@ -773,7 +773,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // dreamvm-error (L5, same-layer DAG) + corosensei. Grows same-layer
         // edges onto dreamvm-bif-traits / dreamvm-messaging as the verbs
         // land (the scope doc names the full planned set); host-runtime (L8)
-        // wires the ProcessSpec::sync spawn factory above it.
+        // wires the ProcessSpec::fiber spawn factory above it.
         ("dreamvm-fiber", 5),
         ("dreamvm-mailbox", 5),
         ("dreamvm-resources", 5),

@@ -1,6 +1,6 @@
 //! [`Fiber`] -- the fiber body's ONE argument, and the mailbox verbs it carries.
 //!
-//! A `ProcessSpec::sync` body receives `&mut Fiber` and nothing else (`03`'s
+//! A `ProcessSpec::fiber` body receives `&mut Fiber` and nothing else (`03`'s
 //! ownership triangle). `Fiber` owns the RECEIVE verbs (receiving consumes the
 //! mailbox, not the VM-effect capability): [`recv`](Fiber::recv),
 //! [`try_recv`](Fiber::try_recv), [`recv_for`](Fiber::recv_for),

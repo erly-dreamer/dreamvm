@@ -1,0 +1,8 @@
+error[E0599]: no method named `stack_size` found for struct `ProcessSpec<AsyncTask>` in the current scope
+ --> tests/ui/process_spec/async_stack_size.rs:7:18
+  |
+7 |     let _ = spec.stack_size(64 * 1024);
+  |                  ^^^^^^^^^^ method not found in `ProcessSpec<AsyncTask>`
+  |
+  = note: the method was found for
+          - `ProcessSpec<dreamvm_host_runtime::home::Fiber>`

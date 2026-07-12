@@ -32,7 +32,7 @@ and the design-doc section that justifies it.
   Zero extra installs (Phoenix teams never see it; Rust authors get it
   free with the build), fast, and precise enough for the majority of
   the catalog (the patterns below are mostly literal call-paths inside
-  recognizable scopes -- a `ProcessSpec::sync` closure, a `Drop` impl,
+  recognizable scopes -- a `ProcessSpec::fiber` closure, a `Drop` impl,
   an `#[import]` call inside a `loop`). Warn-by-default;
   `--deny-lints` for CI; `#[allow(dreamvm::lxxx)]`-style opt-outs at
   the item level (an attribute the scanner respects).
@@ -55,9 +55,9 @@ Fiber / suspension (`01`, `03`):
 - **DVM-L001 blocking-call-in-fiber** (warn). A known-blocking call
   (`std::fs::*`, `std::net::*`, `std::thread::sleep`,
   `reqwest::blocking`, `Handle::block_on`, ...) lexically inside a
-  `ProcessSpec::sync`/`sync_mobile` closure. Blessed: `env.offload`
-  (I/O, CPU) or `env.sleep`. This is the Loom lesson -- invisible
-  carrier-blocking -- as a lint. [Tier A; Tier B adds call-graph depth]
+  `ProcessSpec::fiber` closure. Move blocking work to
+  `ProcessSpec::thread` or use the runtime's offload path. [Tier A;
+  Tier B adds call-graph depth]
 - **DVM-L002 thread-local-in-fiber** (warn). `thread_local!` access
   inside a fiber body. Blessed: locals + `Env`. (Pinning makes this
   safe-but-pointless today; it is the one discipline that keeps the

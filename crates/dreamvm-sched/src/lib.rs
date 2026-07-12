@@ -845,7 +845,7 @@ impl Scheduler {
         // (below). The synthetic `dreamvm_fiber:boot/1` module is installed after
         // construction (it needs the built atom table + module registry);
         // `fiber::spawn_fiber` then retrieves it from the registry, so
-        // `Node::spawn_sync` works against any booted VM with no extra wiring.
+        // `Node::spawn_process` works against any booted VM with no extra wiring.
         crate::fiber::register_fiber_bif(&mut bif_table);
         let export_registry = Arc::new(ExportRegistry::new());
         let mut table = match node_name {

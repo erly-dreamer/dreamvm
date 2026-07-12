@@ -99,7 +99,7 @@ mod author_surface {
     type NamesPid = Pid;
 
     // D1/D2: the async + thread process tiers (the bare, non-gen_server homes).
-    type NamesProcessSpec = ProcessSpec;
+    type NamesProcessSpec<H> = ProcessSpec<H>;
     type NamesAsyncCtx = AsyncCtx;
     type NamesThreadCtx = ThreadCtx;
     type NamesRecvTimeout = RecvTimeout;
@@ -307,6 +307,20 @@ mod end_to_end {
         Atom::from_utf8(s.as_bytes()).expect("valid atom")
     }
 
+    /// Compile-only proof that every process home is constructible and
+    /// spawnable through the public one-dependency prelude. Runtime behavior is
+    /// exercised in `dreamvm-host-runtime`'s home-specific suites.
+    #[allow(dead_code)]
+    fn every_process_home_uses_spawn_process(node: &Node) {
+        let async_task = ProcessSpec::async_task(atom("async_home"), |_ctx| async { Ok(()) });
+        let thread = ProcessSpec::thread(atom("thread_home"), |_ctx| Ok(()));
+        let fiber = ProcessSpec::fiber(atom("fiber_home"), |_fiber| Ok(())).stack_size(64 * 1024);
+
+        let _ = node.spawn_process(async_task);
+        let _ = node.spawn_process(thread);
+        let _ = node.spawn_process(fiber);
+    }
+
     // The embedder's surface, prelude + dreamvm-test only: boot a live VM, spawn
     // the prelude-defined gen_server through the `Node` handle, and CALL it -- no
     // hand-rolled `$gen_call` wire, no raw `Scheduler` drive. (`spawn_gen_server`
@@ -359,9 +373,9 @@ mod end_to_end {
         );
     }
 
-    // The D1 async tier reached one-dependency-only: a `ProcessSpec::async_fn`
+    // The D1 async tier reached one-dependency-only: a `ProcessSpec::async_task`
     // process DEFINED with prelude imports (its body answers a `Delivery::Call`
-    // via `reply_via`), SPAWNED through `Node::spawn_async`, and CALLED by its
+    // via `reply_via`), SPAWNED through `Node::spawn_process`, and CALLED by its
     // registered name. Mirrors the TypedCounter proof for the bare-tier home.
     #[test]
     fn a_prelude_defined_async_tier_process_answers_a_call() {
@@ -369,7 +383,7 @@ mod end_to_end {
         let node = vm.node().clone();
         let body_node = node.clone();
 
-        let spec = ProcessSpec::async_fn(atom("echo_adder"), move |mut ctx| async move {
+        let spec = ProcessSpec::async_task(atom("echo_adder"), move |mut ctx| async move {
             loop {
                 match ctx.recv::<AddPair>().await {
                     None => return Ok(()),
@@ -380,7 +394,7 @@ mod end_to_end {
                 }
             }
         });
-        node.spawn_async(spec)
+        node.spawn_process(spec)
             .expect("spawn echo_adder through the Node");
 
         assert_eq!(

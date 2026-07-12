@@ -2,9 +2,11 @@
 
 ## Spawn
 
-`ProcessSpec::{sync, async_fn, thread}` + the in-scheduler registration
-(`01-tiers.md`) all mint real pids in one name registry. Builders:
-`stack_size` (fiber), `link_to_parent`, `trap_exit`. Registration of
+`ProcessSpec::{fiber, async_task, thread}` and the in-scheduler registration
+(`01-tiers.md`) all mint real pids in one name registry. Pass every typed spec
+to `Node::spawn_process`; the home cannot be mismatched at runtime. Common
+builders include `link_to_parent`, `trap_exit`, and `init_timeout`.
+`stack_size` exists only on fiber specs. Registration of
 spawnable types happens via link-time inventory -- no init order, no
 manual wiring, name collisions fail at boot, loudly.
 
@@ -36,11 +38,12 @@ increments, stated here so no tier ships fire-and-forget spawn.
 **The closure's return value IS the exit reason.**
 
 ```rust
-ProcessSpec::sync("signer", |fib| -> Result<(), ExitReason> {
+let spec = ProcessSpec::fiber("signer".parse()?, |fib| -> Result<(), ExitReason> {
     let hsm = Hsm::connect().map_err(|_| ExitReason::shutdown("hsm_unavailable".to_owned()))?;
     ..
     Ok(())        // exit reason: normal
-})
+});
+node.spawn_process(spec)?;
 ```
 
 `Ok(_)` exits `normal`; `Err(reason)` exits with that reason (and the
@@ -201,14 +204,10 @@ pub trait Hibernate: Sized {
     fn resume(state: Self::State) -> Result<Self, ResumeError>;
 }
 
-// Fiber face: a mobile fiber is SPAWNED state-in/state-out; the
-// closure's return type carries the handoff. (The plain immobile
-// fiber keeps FnOnce(&mut Fiber) -> Result<(), ExitReason>.)
+// A future mobile-fiber API would make state explicit at the closure
+// boundary. The current fiber API remains pinned and returns ExitReason.
 pub enum Outcome<S> { Done,                   // exit normal
                       Handoff(S) }            // yield state; runtime owns the move
-ProcessSpec::sync_mobile("planner",
-    |fib: &mut Fiber, state: PlannerState|
-        -> Result<Outcome<PlannerState>, ExitReason> { .. });
 ```
 
 - **Service tier (Home 1): nearly free.** A gen_server callback module
@@ -217,8 +216,9 @@ ProcessSpec::sync_mobile("planner",
   directly. Hibernate = encode + drop; resume = init-with-state. This
   is the tier where mobility lands first and cheapest.
 - **Fiber tier: opt-in shape.** A mobile fiber uses the
-  `sync_mobile` spawn: its loop is factored state-in/state-out, and a
-  handoff request (observed at `recv`, like any control message) is
+  state-in/state-out spawn shape: its loop is factored around an explicit
+  state value, and a handoff request (observed at `recv`, like any control
+  message) is
   answered by returning `Ok(Outcome::Handoff(state))` -- the typed
   state rides the return value, which is why the mobile closure has
   its own signature rather than overloading `ExitReason`. The runtime
@@ -337,13 +337,11 @@ is no `hibernate(self)` to call, because there is no `self` -- the state IS the
 stack frames. The only sound way to discard that stack is to unwind it, which is
 cancellation, not hibernation.
 
-This is why `05-lifecycle.md` proposed `sync_mobile` (state-in / state-out) for
-the fiber tier: it does not hibernate the fiber, it FORBIDS the fiber from
+This is why a future state-in/state-out API is required for
+the fiber tier: it would not hibernate the fiber; it would prevent it from
 holding un-yieldable state, by making the loop's state an explicit value that
 crosses the closure boundary. That is the honest shape, and it is a fiber-crate
-change (`ProcessSpec::sync_mobile` + the runtime's respawn-with-state), not a
-lifecycle-doc change. Not built here (the fiber crate is another lane's
-territory); named here so the gap is a decision, not an omission.
+change plus runtime respawn-with-state support. It is not a public API today.
 
 **What shipped (rung 2, service tier).** `dreamvm_host_runtime::{Hibernate,
 HibernateAfter, spawn_hibernating_gen_server}`: at a quiescent point the working

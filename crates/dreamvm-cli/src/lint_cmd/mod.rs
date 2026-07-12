@@ -341,7 +341,7 @@ mod tests {
             async fn a(env: E) { env.eval_blocking(x); }
             fn spawn_it() { std::thread::spawn(|| {}); std::process::exit(1); }
             fn go() {
-                ProcessSpec::sync("w", |env| {
+                ProcessSpec::fiber("w", |env| {
                     std::fs::read("x");
                     for _ in 0..3 { env.eval("persistent_term:put(k,v)"); }
                 });

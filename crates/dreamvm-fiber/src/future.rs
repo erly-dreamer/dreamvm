@@ -62,7 +62,7 @@ use crate::channel;
 use crate::handle::Fiber;
 
 /// The default fiber stack: 1 MiB, corosensei's own `DefaultStack` default
-/// (`spikes/fiber-corosensei` claim 4). `ProcessSpec::sync`'s `stack_size`
+/// (`spikes/fiber-corosensei` claim 4). `ProcessSpec::fiber`'s `stack_size`
 /// builder overrides it.
 pub const DEFAULT_STACK_BYTES: usize = 1024 * 1024;
 
@@ -96,14 +96,14 @@ pub struct FiberFuture {
     /// Fired ONCE if the body ends by a CAUGHT PANIC (the `poll` catch_unwind
     /// arm): the init-handshake's pre-ack-fault hook. A pre-ack panic then
     /// surfaces as a typed `InitFailed` to the spawner rather than a lost
-    /// child, mirroring `spawn_async`'s drive-boundary catch. Idempotent by the
+    /// child, mirroring the async home's drive-boundary catch. Idempotent by the
     /// latch it drives, so firing it on a POST-ack panic is a harmless no-op
     /// (the abnormal exit reaches links/monitors regardless). `None` for a
     /// fiber spawned without a handshake (the raw scheduler-test path).
     on_pre_ack_fault: Option<Box<dyn FnOnce(OwnedTerm) + Send>>,
 }
 
-/// The knobs `ProcessSpec::sync`'s spawn factory sets when it wraps a body as a
+/// The knobs `ProcessSpec::fiber`'s spawn factory sets when it wraps a body as a
 /// [`FiberFuture`] (via [`FiberFuture::from_body`]).
 pub struct FiberBuild {
     /// The process label (the spec name), for panic/assertion messages.

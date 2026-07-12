@@ -181,7 +181,7 @@ fn lent_runtime_honors_the_configured_thread_ceiling() {
             });
             dream
                 .node()
-                .spawn_thread(first)
+                .spawn_process(first)
                 .expect("first thread starts");
 
             let overflow = ProcessSpec::thread(atom("overflow"), |mut ctx| {
@@ -189,7 +189,7 @@ fn lent_runtime_honors_the_configured_thread_ceiling() {
                 Ok(())
             });
             assert!(matches!(
-                dream.node().spawn_thread(overflow),
+                dream.node().spawn_process(overflow),
                 Err(SpawnProcessError::PoolSaturated)
             ));
 
@@ -298,13 +298,13 @@ fn teardown_keeps_the_process_guard_until_the_scheduler_joins() {
     let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
 
-    let blocker = ProcessSpec::sync(atom("teardown_blocker"), move |fiber| {
+    let blocker = ProcessSpec::fiber(atom("teardown_blocker"), move |fiber| {
         let _ = fiber.recv::<i64>();
         entered_tx.send(()).expect("report scheduler entry");
         release_rx.recv().expect("release scheduler");
         Ok(())
     });
-    let pid = node.spawn_sync(blocker).expect("spawn blocking fiber");
+    let pid = node.spawn_process(blocker).expect("spawn blocking fiber");
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

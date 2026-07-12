@@ -65,7 +65,7 @@ dreamvm-resources = { path = "../dreamvm-resources" }
 # Scheduler it installs into.
 dreamvm-sched = { path = "../dreamvm-sched" }
 # The fiber tier (v0.8 D3): the Fiber handle + FiberFuture::from_body the
-# ProcessSpec::sync factory wraps a body into.
+# ProcessSpec::fiber factory wraps a body into.
 dreamvm-fiber = { path = "../dreamvm-fiber" }
 # ADR 0015 C4 code-host install: `install_code_host` snapshots the loaded
 # module set (LoadedFilename / source_path) from the Scheduler's CodeServer to
@@ -134,6 +134,9 @@ dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 # exempt from check-layers per ADR 0001.
 dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-ir = { path = "../dreamvm-ir" }
+# The process-home typestate contract: home-specific builders must stay absent
+# from specs for other homes.
+trybuild = { workspace = true }
 
 [lints]
 workspace = true

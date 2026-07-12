@@ -557,10 +557,10 @@ Every D-phase spec carries the init handshake (`05` "The init
 handshake"): a supervised spawn blocks on init ack/typed-failure --
 no tier ships fire-and-forget spawn.
 
-- **D1 (CP) Async tier.** `ProcessSpec::async_fn`, task-is-pid,
+- **D1 (CP) Async tier.** `ProcessSpec::async_task`, task-is-pid,
   `reply_via`, spawn/exit plumbing. The capability-parity workhorse.
   [M]
-  STATUS 2026-07-12: LANDED. `ProcessSpec::async_fn` (host-runtime
+  STATUS 2026-07-12: LANDED. `ProcessSpec::async_task` (host-runtime
   `process_tier`) spawns a tokio task that IS a pid over the C1
   gen_server bridge shape (a `TaskBridge` RustProcess forwarding mailbox
   terms; `AsyncCtx::recv` classifies into `Delivery`). Replies go off-Env
@@ -569,7 +569,7 @@ no tier ships fire-and-forget spawn.
   gains no runtime edge; the `Node` route matches `reply_gen_call`'s
   alias-vs-pid split). Init handshake (P3): the SpawnChildRequest factory
   returns the pid immediately and a caller-side `AckLatch` carries init
-  success back to `Node::spawn_async`, which blocks under the init
+  success back to `Node::spawn_process`, which blocks under the init
   timeout (default infinity); ack fires at first recv / `ctx.ready()` /
   completion; Err/panic-before-ack is a typed `InitFailed`, a finite
   timeout is `InitTimeout` (pid killed). Exit contract (P1/P5): the
@@ -631,9 +631,9 @@ no tier ships fire-and-forget spawn.
   the receive verbs (`recv`/`try_recv`/`recv_for`/`recv_refs`/`sleep`)
   as per-verb channel shims; `FiberFuture::from_body` (confines
   corosensei, wraps a body + the init-ack/pre-ack-fault hooks);
-  `ProcessSpec::sync` + `stack_size`/`link_to_parent`/`trap_exit`; the
+  `ProcessSpec::fiber` + `stack_size`/`link_to_parent`/`trap_exit`; the
   fiber tier BAKED INTO every `Scheduler` at construction (bootstrap BIF
-  + synthetic module) so `Node::spawn_sync` works against any booted VM;
+  + synthetic module) so `Node::spawn_process` works against any booted VM;
   the D1 `AckLatch` init handshake (ack at first recv / completion,
   Err/panic-before-ack -> InitFailed, finite timeout -> InitTimeout +
   kill) mirrored exactly; SDK re-exports (`Fiber`/`Deadline`/

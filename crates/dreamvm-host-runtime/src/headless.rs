@@ -73,7 +73,7 @@ impl HeadlessVm {
     }
 
     /// [`spawn`](Self::spawn) with an explicit thread-tier pool ceiling (P6): the
-    /// maximum number of concurrent [`Node::spawn_thread`](crate::Node) OS-thread
+    /// maximum number of concurrent [`Node::spawn_process`](crate::Node) OS-thread
     /// processes before a spawn returns `PoolSaturated`. The default
     /// ([`spawn`](Self::spawn)) is `128`.
     pub fn spawn_with_thread_ceiling(scheduler: Scheduler, thread_ceiling: usize) -> Self {

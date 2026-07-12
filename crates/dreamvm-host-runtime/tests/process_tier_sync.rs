@@ -1,5 +1,5 @@
 //! End-to-end proofs of the fiber (`sync`) process tier (v0.8 D3, Home 2): a
-//! `ProcessSpec::sync` fiber that IS a pid, spawned off-VM through the `Node`,
+//! `ProcessSpec::fiber` fiber that IS a pid, spawned off-VM through the `Node`,
 //! serving a `Node::call` from a straight-line receive loop, plus the
 //! init-handshake matrix (P3) and the exit contract. Nothing mocked: a real
 //! `HeadlessVm` scheduler thread, a real spawn through the C1
@@ -69,9 +69,9 @@ fn sync_tier_serves_a_call_via_reply_via() {
     let body_node = node.clone();
 
     // A straight-line fiber receive loop: recv a Delivery::Call, answer it
-    // off-Env through the captured Node. The first recv acks init, so spawn_sync
+    // off-Env through the captured Node. The first recv acks init, so spawning
     // returns as soon as the loop is live.
-    let spec = ProcessSpec::sync(atom("fib_adder"), move |fib| {
+    let spec = ProcessSpec::fiber(atom("fib_adder"), move |fib| {
         loop {
             if let Delivery::Call { msg, from } = fib.recv::<AddReq>() {
                 let _ = from.reply_via(&body_node, &(msg.a + msg.b));
@@ -79,7 +79,7 @@ fn sync_tier_serves_a_call_via_reply_via() {
         }
     });
 
-    let pid = node.spawn_sync(spec).expect("spawn fib_adder");
+    let pid = node.spawn_process(spec).expect("spawn fib_adder");
 
     let reply: i64 = node
         .call_blocking(pid.clone(), AddReq { a: 20, b: 22 })
@@ -104,7 +104,7 @@ fn sync_recv_for_times_out_when_no_message_arrives() {
     let node = vm.node().clone();
     let (tx, rx) = channel::<&'static str>();
 
-    let spec = ProcessSpec::sync(atom("waiter"), move |fib| {
+    let spec = ProcessSpec::fiber(atom("waiter"), move |fib| {
         // No one sends: the 50ms deadline elapses -> Err(RecvTimeout).
         match fib.recv_for::<i64>(Deadline::ms(50)) {
             Err(_timeout) => {
@@ -118,7 +118,7 @@ fn sync_recv_for_times_out_when_no_message_arrives() {
         }
     });
 
-    node.spawn_sync(spec).expect("spawn waiter");
+    node.spawn_process(spec).expect("spawn waiter");
     let outcome = rx
         .recv_timeout(Duration::from_secs(5))
         .expect("the fiber reported its recv_for outcome");
@@ -135,15 +135,15 @@ fn sync_sleep_parks_then_the_body_completes() {
     let node = vm.node().clone();
     let (tx, rx) = channel::<()>();
 
-    // A sleep does NOT ack init, so spawn_sync blocks until the body COMPLETES
+    // A sleep does NOT ack init, so spawn_process blocks until the body COMPLETES
     // (after the sleep) -- which is the completion ack.
-    let spec = ProcessSpec::sync(atom("napper"), move |fib| {
+    let spec = ProcessSpec::fiber(atom("napper"), move |fib| {
         fib.sleep(20);
         let _ = tx.send(());
         Ok(())
     });
 
-    node.spawn_sync(spec)
+    node.spawn_process(spec)
         .expect("spawn napper (acked on completion)");
     rx.recv_timeout(Duration::from_secs(5))
         .expect("the fiber ran past its sleep and completed");
@@ -158,11 +158,11 @@ fn sync_init_err_before_ack_is_a_typed_init_failure() {
     let vm = booted_vm();
     let node = vm.node().clone();
 
-    let spec = ProcessSpec::sync(atom("bad_init"), |_fib| {
+    let spec = ProcessSpec::fiber(atom("bad_init"), |_fib| {
         Err(ExitReason::shutdown("boom".to_owned()))
     });
 
-    match node.spawn_sync(spec) {
+    match node.spawn_process(spec) {
         Err(SpawnProcessError::InitFailed { reason }) => assert_eq!(
             reason.decode::<Shutdown>(),
             Ok(Shutdown {
@@ -183,11 +183,11 @@ fn sync_init_panic_before_ack_is_a_typed_init_failure() {
     let vm = booted_vm();
     let node = vm.node().clone();
 
-    let spec = ProcessSpec::sync(atom("panic_init"), |_fib| {
+    let spec = ProcessSpec::fiber(atom("panic_init"), |_fib| {
         panic!("kaboom in fiber init");
     });
 
-    let outcome = node.spawn_sync(spec);
+    let outcome = node.spawn_process(spec);
     match outcome {
         Err(SpawnProcessError::InitFailed { reason }) => assert_eq!(
             reason.decode::<RustPanic>(),
@@ -212,13 +212,13 @@ fn sync_finite_init_timeout_kills_the_pid_and_reports_timeout() {
     // The body sleeps far past the window before its first receive verb; a sleep
     // does NOT ack, and it parks (freeing the scheduler thread for the kill), so
     // the finite init timeout fires cleanly.
-    let spec = ProcessSpec::sync(atom("slow_init"), |fib| {
+    let spec = ProcessSpec::fiber(atom("slow_init"), |fib| {
         fib.sleep(30_000);
         Ok(())
     })
     .init_timeout(Duration::from_millis(150));
 
-    let outcome = node.spawn_sync(spec);
+    let outcome = node.spawn_process(spec);
     assert!(
         matches!(outcome, Err(SpawnProcessError::InitTimeout)),
         "a body that never acks within the window must be InitTimeout, got {outcome:?}"
@@ -236,17 +236,17 @@ fn a_fiber_name_collision_fails_the_spawn_loudly() {
     let node = vm.node().clone();
 
     let looper = |name: &str| {
-        ProcessSpec::sync(atom(name), |fib| {
+        ProcessSpec::fiber(atom(name), |fib| {
             loop {
                 let _ = fib.recv::<i64>();
             }
         })
     };
 
-    node.spawn_sync(looper("singleton_fiber"))
+    node.spawn_process(looper("singleton_fiber"))
         .expect("first spawn");
 
-    let outcome = node.spawn_sync(looper("singleton_fiber"));
+    let outcome = node.spawn_process(looper("singleton_fiber"));
     match outcome {
         Err(SpawnProcessError::Spawn(error)) => assert!(
             error.to_string().contains("already_started"),

@@ -73,7 +73,7 @@ pub const CATALOG: &[LintDef] = &[
         doc: "01-tiers.md, 03-env-and-suspend.md",
         explain: "\
 A carrier thread runs many fibers. A blocking std/tokio call inside a\n\
-`ProcessSpec::sync`/`sync_mobile` closure freezes that carrier -- and every\n\
+`ProcessSpec::fiber` closure freezes that carrier -- and every\n\
 other fiber it hosts -- for the duration. This is the Loom lesson: invisible\n\
 carrier-blocking, made visible.\n\
 \n\

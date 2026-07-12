@@ -77,6 +77,29 @@ mod supervisor_spec;
 mod task;
 mod typed_gen_server;
 
+/// Process-home marker payloads inferred by [`ProcessSpec`] constructors.
+///
+/// These types have a public path so compiler diagnostics never expose a
+/// private implementation module. Authors normally do not name them.
+#[doc(hidden)]
+pub mod home {
+    /// A Tokio task process (Home 3).
+    pub struct AsyncTask {
+        pub(crate) body: crate::process_tier::AsyncBody,
+    }
+
+    /// A bounded-pool OS thread process (Home 4).
+    pub struct Thread {
+        pub(crate) body: crate::process_tier::ThreadBody,
+    }
+
+    /// A VM-owned stackful fiber process (Home 2).
+    pub struct Fiber {
+        pub(crate) body: crate::process_tier::FiberBody,
+        pub(crate) stack_bytes: Option<usize>,
+    }
+}
+
 // ADR 0015 C7: the code_server query host. `install_code_host` is the K-C C-4
 // 4-step boot installer (bare-VM path only; no-collide guard at the daemon call
 // site). The struct exports are for the existing round-trip test.
@@ -151,7 +174,7 @@ pub use dreamvm_node_substrate::EvalDispatchError;
 pub use embed::{BootError, Dream, DreamConfig};
 pub use net_kernel_host::{NetKernelHostInbound, SupervisedNetKernelHost, install_net_kernel_host};
 pub use node::{
-    CallError, EvalError, Node, ResolveError, SendError, SpawnError, SpawnProcessError,
+    CallError, EvalError, Node, ProcessHome, ResolveError, SendError, SpawnError, SpawnProcessError,
 };
 // v0.8 D1/D2: the async + thread process tiers (Home 3 / Home 4). A native
 // closure that IS a pid, waiting on its mailbox off the VM's suspend seam.

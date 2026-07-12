@@ -89,10 +89,10 @@ the VM stops.
 
 ## Thread-tier limit
 
-`DreamConfig::thread_ceiling(n)` limits concurrent `Node::spawn_thread`
-processes. A spawn beyond the limit returns
-`SpawnProcessError::PoolSaturated` instead of creating an unbounded number of
-OS threads.
+`DreamConfig::thread_ceiling(n)` limits concurrent
+`Node::spawn_process(ProcessSpec::thread(...))` processes. A spawn beyond the
+limit returns `SpawnProcessError::PoolSaturated` instead of creating an
+unbounded number of OS threads.
 
 ## Shutdown
 

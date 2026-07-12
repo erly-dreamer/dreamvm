@@ -296,13 +296,12 @@ impl<'ast> Visit<'ast> for Scanner {
     // -- Calls -------------------------------------------------------------
 
     fn visit_expr_call(&mut self, c: &'ast syn::ExprCall) {
-        // Fiber entry: `ProcessSpec::sync(name, |env| { .. })` -- the closure
+        // Fiber entry: `ProcessSpec::fiber(name, |env| { .. })` -- the closure
         // argument is a fiber body. Mark the whole call so the body is scanned
         // under `in_fiber` (the sibling name literal trips no fiber rule).
         if let syn::Expr::Path(p) = &*c.func {
             let last = p.path.segments.last();
-            let is_fiber_spawn = last
-                .is_some_and(|s| s.ident == "sync" || s.ident == "sync_mobile")
+            let is_fiber_spawn = last.is_some_and(|s| s.ident == "fiber")
                 && c.args.iter().any(|a| matches!(a, syn::Expr::Closure(_)));
             if is_fiber_spawn {
                 self.in_fiber += 1;
@@ -570,13 +569,13 @@ mod tests {
     fn l001_blocking_call_in_fiber() {
         let pos = r#"
             fn go() {
-                ProcessSpec::sync("w", |env| { std::fs::read("x"); });
+                ProcessSpec::fiber("w", |env| { std::fs::read("x"); });
             }
         "#;
         assert!(fires(pos, "DVM-L001"), "std::fs::read in a fiber must fire");
         let pos_block_on = r#"
             fn go() {
-                ProcessSpec::sync("w", |env| { handle.block_on(fut); });
+                ProcessSpec::fiber("w", |env| { handle.block_on(fut); });
             }
         "#;
         assert!(
@@ -596,7 +595,7 @@ mod tests {
         let pos = r#"
             thread_local! { static COUNTER: std::cell::Cell<u32> = std::cell::Cell::new(0); }
             fn go() {
-                ProcessSpec::sync("w", |env| { COUNTER.with(|c| c.get()); });
+                ProcessSpec::fiber("w", |env| { COUNTER.with(|c| c.get()); });
             }
         "#;
         assert!(
@@ -670,7 +669,7 @@ mod tests {
         let pos = r#"#[bif] fn f() { let _ = std::time::Instant::now(); }"#;
         assert!(fires(pos, "DVM-L021"), "Instant::now in a #[bif] must fire");
         let pos_fiber =
-            r#"fn g() { ProcessSpec::sync("w", |env| { let _ = SystemTime::now(); }); }"#;
+            r#"fn g() { ProcessSpec::fiber("w", |env| { let _ = SystemTime::now(); }); }"#;
         assert!(
             fires(pos_fiber, "DVM-L021"),
             "SystemTime::now in a fiber must fire"

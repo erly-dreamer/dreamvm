@@ -67,7 +67,7 @@ fn thread_tier_serves_a_call_via_reply_via_with_blocking_recv() {
         }
     });
 
-    let pid = node.spawn_thread(spec).expect("spawn multiplier");
+    let pid = node.spawn_process(spec).expect("spawn multiplier");
     let reply: i64 = node
         .call_blocking(pid, MulReq { a: 6, b: 7 })
         .expect("call multiplier");
@@ -100,7 +100,7 @@ fn thread_tier_recv_timeout_idiom_does_real_blocking_work() {
         }
     });
 
-    let pid = node.spawn_thread(spec).expect("spawn ticker");
+    let pid = node.spawn_process(spec).expect("spawn ticker");
     let reply: i64 = node
         .call_blocking(pid, MulReq { a: 7, b: 3 })
         .expect("call ticker");
@@ -126,7 +126,7 @@ fn thread_pool_saturates_at_the_ceiling_then_frees_on_exit() {
         let _ = release_rx.recv();
         Ok(())
     });
-    node.spawn_thread(hog).expect("spawn the hog");
+    node.spawn_process(hog).expect("spawn the hog");
 
     // A second spawn while the hog holds the only permit: a loud PoolSaturated,
     // not silent queueing.
@@ -136,7 +136,7 @@ fn thread_pool_saturates_at_the_ceiling_then_frees_on_exit() {
     });
     assert!(
         matches!(
-            node.spawn_thread(overflow),
+            node.spawn_process(overflow),
             Err(SpawnProcessError::PoolSaturated)
         ),
         "spawning past the ceiling must be PoolSaturated"
@@ -151,7 +151,7 @@ fn thread_pool_saturates_at_the_ceiling_then_frees_on_exit() {
             ctx.ready();
             Ok(())
         });
-        match node.spawn_thread(after) {
+        match node.spawn_process(after) {
             Ok(_) => {
                 freed = true;
                 break;
@@ -178,7 +178,7 @@ fn thread_body_err_before_ack_is_a_typed_init_failure() {
     let spec = ProcessSpec::thread(atom("bad_thread_init"), |_ctx| {
         Err(ExitReason::stop(InitFailure { code: 42 }))
     });
-    match node.spawn_thread(spec) {
+    match node.spawn_process(spec) {
         Err(SpawnProcessError::InitFailed { reason }) => {
             assert_eq!(reason.decode::<InitFailure>(), Ok(InitFailure { code: 42 }))
         }
@@ -196,7 +196,7 @@ fn thread_body_panic_before_ack_preserves_the_rust_panic_reason() {
     let spec = ProcessSpec::thread(atom("panic_thread_init"), |_ctx| {
         panic!("kaboom in thread init");
     });
-    match node.spawn_thread(spec) {
+    match node.spawn_process(spec) {
         Err(SpawnProcessError::InitFailed { reason }) => assert_eq!(
             reason.decode::<RustPanic>(),
             Ok(RustPanic {

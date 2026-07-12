@@ -1,0 +1,8 @@
+error[E0599]: no method named `stack_size` found for struct `ProcessSpec<dreamvm_host_runtime::home::Thread>` in the current scope
+ --> tests/ui/process_spec/thread_stack_size.rs:7:18
+  |
+7 |     let _ = spec.stack_size(64 * 1024);
+  |                  ^^^^^^^^^^ method not found in `ProcessSpec<dreamvm_host_runtime::home::Thread>`
+  |
+  = note: the method was found for
+          - `ProcessSpec<dreamvm_host_runtime::home::Fiber>`

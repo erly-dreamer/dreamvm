@@ -95,7 +95,7 @@ pub struct DreamConfig {
     /// mode; `None` (default) makes DREAM own its runtime.
     tokio_handle: Option<tokio::runtime::Handle>,
     /// The thread-tier pool ceiling: the maximum number of concurrent
-    /// [`Node::spawn_thread`] OS-thread processes before a spawn is refused.
+    /// [`Node::spawn_process`] OS-thread processes before a spawn is refused.
     thread_ceiling: usize,
     /// `:`-separated OTP-style LIBRARY dirs (the `ERL_LIBS` rule). `None` (the
     /// default) means an empty code path: no BEAM module is resolvable at all.
@@ -158,7 +158,7 @@ impl DreamConfig {
     }
 
     /// Set the thread-tier pool ceiling (default [`DEFAULT_THREAD_CEILING`]): the
-    /// maximum number of concurrent OS-thread ([`Node::spawn_thread`]) processes
+    /// maximum number of concurrent OS-thread ([`Node::spawn_process`]) processes
     /// before a spawn returns `PoolSaturated`.
     pub fn thread_ceiling(mut self, ceiling: usize) -> Self {
         self.thread_ceiling = ceiling;

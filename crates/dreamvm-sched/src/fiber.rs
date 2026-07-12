@@ -118,7 +118,7 @@ pub fn install_fiber_module(sched: &mut Scheduler) -> DreamModule {
 /// R5-pinned as a permanently-`TrapWaiting` process), so the bootstrap pops the
 /// deposit from the same thread-local registry. The synthetic module is
 /// retrieved from the registry rather than passed in, so an off-VM caller
-/// (`Node::spawn_sync`) whose factory holds only `&mut Scheduler` can spawn a
+/// (`Node::spawn_process`) whose factory holds only `&mut Scheduler` can spawn a
 /// fiber with no module reference to thread through.
 pub fn spawn_fiber(sched: &mut Scheduler, fiber: dreamvm_fiber::FiberFuture) -> ErlPid {
     let module = installed_fiber_module(sched);

@@ -1,7 +1,7 @@
 # 01 -- Tiers: where native code runs
 
 One substrate, four process homes, two call-entry shapes. The homes
-differ in exactly one load-bearing dimension -- **who owns the stack**
+differ mainly in **who owns the stack**
 (VM / tokio / OS / none) -- and everything else (pid, mailbox, links,
 monitors, supervision, introspection) is identical by construction.
 Teams pick a home per process type, not per project.
@@ -70,18 +70,15 @@ A closure running on a VM-owned stack that suspends at every waiting
 point and frees its scheduler thread:
 
 ```rust
-ProcessSpec::sync("planner", |fib: &mut Fiber| -> Result<(), ExitReason> {
-    let mut arena = Arena::new();          // !Send scratch, a plain local
+let spec = ProcessSpec::fiber("planner".parse()?, |fib| -> Result<(), ExitReason> {
     loop {
-        match fib.recv::<Inbound>() {      // parks the FIBER, not the thread
-            Delivery::Call { msg, from } => {
-                let policy = rules::corridor_policy(fib.env(), zone)?; // suspends
-                from.reply(fib.env(), plan(&mut arena, msg, policy))?;
-            }
-            ...
+        match fib.recv::<Inbound>() { // parks the fiber, not the thread
+            Delivery::Foreign(_) => continue,
+            _ => return Ok(()),
         }
     }
-})
+});
+node.spawn_process(spec)?;
 ```
 
 No `async`/`await`, no `Send` bounds, borrows across suspends governed
@@ -157,7 +154,7 @@ schedule risk is quarantined from the milestone's.
 
 ### Home 3 -- async task
 
-`ProcessSpec::async_fn`: a tokio task that IS a pid. Any async crate
+`ProcessSpec::async_task`: a Tokio task that is also a pid. Any async crate
 works; fairness is free (it never occupies a scheduler thread); the
 cost is slot-boundary latency and async coloring. This is the natural
 home for I/O-fan-out shapes (socket ingest, HTTP clients) and for teams

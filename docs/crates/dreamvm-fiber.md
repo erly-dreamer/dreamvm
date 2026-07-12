@@ -2,7 +2,7 @@
 
 Status: building (v0.8 D3 -- the fiber tier: corosensei-as-trap-future,
 the `Fiber` handle, the suspend verbs). Consumed by
-`dreamvm-host-runtime` (the `ProcessSpec::sync` spawn factory) and the
+`dreamvm-host-runtime` (the `ProcessSpec::fiber` spawn factory) and the
 SDK (`dreamvm-native` re-exports). Experimental stability; NOT on the
 acceptance critical path (10-increments D3: element 8 non-gating).
 Milestone: v0.8 D3 (`docs/rust-interop/01-tiers.md` Home 2,
@@ -139,7 +139,7 @@ the coroutine on a `stack_bytes` stack), so `corosensei` never leaves
 this crate -- the host tier hands in a plain closure. `FiberBuild`
 carries the init-ack hook (fired at the first receive verb) and the
 pre-ack-fault hook (fired if a caught panic ends the body), which
-`dreamvm-host-runtime`'s `ProcessSpec::sync` factory wires to the D1
+`dreamvm-host-runtime`'s `ProcessSpec::fiber` factory wires to the D1
 `AckLatch`.
 
 ### The Env residual (03's sanctioned per-verb shim)

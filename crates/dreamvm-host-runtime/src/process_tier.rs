@@ -23,7 +23,7 @@
 //! [`SpawnChildRequest`](dreamvm_sched::SpawnChildRequest) seam), so it must
 //! never block on the task's init. It mints the pid, sets flags + links, installs
 //! the host, spawns the task, and returns the pid immediately. The init-ACK
-//! travels a separate caller-side channel: [`Node::spawn_async`](crate::Node)
+//! travels a separate caller-side channel: [`Node::spawn_process`](crate::Node)
 //! (off the scheduler) blocks on it under the init timeout, and the tier's ctx
 //! fires it at whichever comes first -- the body's first [`AsyncCtx::recv`],
 //! an explicit [`AsyncCtx::ready`], or body completion. A body `Err`/panic
@@ -66,19 +66,20 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// A body's boxed async closure: `FnOnce(AsyncCtx) -> impl Future`.
-type AsyncBody = Box<
+pub(crate) type AsyncBody = Box<
     dyn FnOnce(AsyncCtx) -> Pin<Box<dyn Future<Output = Result<(), ExitReason>> + Send>> + Send,
 >;
 
 /// A body's boxed blocking closure: `FnOnce(ThreadCtx) -> Result<(), ExitReason>`.
-type ThreadBody = Box<dyn FnOnce(ThreadCtx) -> Result<(), ExitReason> + Send>;
+pub(crate) type ThreadBody = Box<dyn FnOnce(ThreadCtx) -> Result<(), ExitReason> + Send>;
 
 /// A fiber body's boxed closure: `FnOnce(&mut Fiber) -> Result<(), ExitReason>`
 /// (Home 2). The body's ONE argument is `&mut Fiber` (03's ownership triangle);
 /// it waits on its mailbox with the `Fiber` receive verbs (`recv` / `recv_for`
 /// / `recv_refs` / `sleep`) and returns `Result<(), ExitReason>` -- the
 /// closure's return IS the exit reason, exactly like the async/thread tiers.
-type SyncBody = Box<dyn for<'y> FnOnce(&mut Fiber<'y>) -> Result<(), ExitReason> + Send>;
+pub(crate) type FiberBody =
+    Box<dyn for<'y> FnOnce(&mut Fiber<'y>) -> Result<(), ExitReason> + Send>;
 
 // ---------------------------------------------------------------------------
 // ExitReason ergonomics (P1: build the mapping onto the existing type, do not
@@ -429,56 +430,46 @@ fn payload_string(payload: Box<dyn std::any::Any + Send>) -> String {
 // The spec
 // ---------------------------------------------------------------------------
 
-/// A local spawn spec for a native tier process (v0.8 D1/D2). Built with
-/// [`ProcessSpec::async_fn`] (Home 3) and consumed by
-/// [`Node::spawn_async`](crate::Node); the thread tier (Home 4) rides the same
-/// spec + handshake (D2). Builders: [`link_to_parent`](Self::link_to_parent),
-/// [`trap_exit`](Self::trap_exit), [`init_timeout`](Self::init_timeout).
+/// A local spawn spec for a native process home.
 ///
-/// Local closure specs only: registering spawnable TYPES for remote spawn is the
-/// C6-dist increment's business, not here.
-pub struct ProcessSpec {
+/// The home type is inferred from [`ProcessSpec::async_task`],
+/// [`ProcessSpec::thread`], or [`ProcessSpec::fiber`]. It makes home-specific
+/// options compile-time facts: only a fiber spec has [`stack_size`](Self::stack_size),
+/// and every spec is started through [`Node::spawn_process`](crate::Node::spawn_process)
+/// without repeating the home at the call site.
+pub struct ProcessSpec<H> {
     pub(crate) name: Atom,
-    pub(crate) kind: SpecKind,
+    pub(crate) home: H,
     pub(crate) link_to_parent: Option<ErlPid>,
     pub(crate) trap_exit: bool,
     pub(crate) init_timeout: Option<Duration>,
-    /// The fiber (`sync`) coroutine stack size in bytes; `None` = the corosensei
-    /// default ([`DEFAULT_STACK_BYTES`], 1 MiB). Ignored by the async/thread
-    /// tiers (their stacks are tokio's / the OS's).
-    pub(crate) stack_bytes: Option<usize>,
 }
 
-/// The tier-specific body a [`ProcessSpec`] carries.
-pub(crate) enum SpecKind {
-    Async(AsyncBody),
-    Thread(ThreadBody),
-    Sync(SyncBody),
-}
-
-impl ProcessSpec {
+impl ProcessSpec<crate::home::AsyncTask> {
     /// A Home 3 async task that IS a pid: `|ctx| async move { .. }`. The body
     /// runs as a tokio task, waits on its mailbox with `ctx.recv().await`, and
     /// returns `Result<(), ExitReason>` (the closure's return value IS the exit
     /// reason). `name` is registered so the process is addressable by name
     /// (`Node::call(name, ..)`) as well as by the pid
-    /// [`Node::spawn_async`](crate::Node) returns; it is also the watchdog label
-    /// and the OS thread name for the thread tier.
-    pub fn async_fn<F, Fut>(name: Atom, body: F) -> Self
+    /// [`Node::spawn_process`](crate::Node::spawn_process) returns.
+    pub fn async_task<F, Fut>(name: Atom, body: F) -> Self
     where
         F: FnOnce(AsyncCtx) -> Fut + Send + 'static,
         Fut: Future<Output = Result<(), ExitReason>> + Send + 'static,
     {
         Self {
             name,
-            kind: SpecKind::Async(Box::new(move |ctx| Box::pin(body(ctx)))),
+            home: crate::home::AsyncTask {
+                body: Box::new(move |ctx| Box::pin(body(ctx))),
+            },
             link_to_parent: None,
             trap_exit: false,
             init_timeout: None,
-            stack_bytes: None,
         }
     }
+}
 
+impl ProcessSpec<crate::home::Thread> {
     /// A Home 4 OS-thread process that IS a pid: `|ctx| { .. }`. The body runs
     /// on a real, named OS thread from the bounded thread-tier pool (genuine
     /// blocking is legal), waits on its mailbox with `ctx.recv()` /
@@ -493,14 +484,17 @@ impl ProcessSpec {
     {
         Self {
             name,
-            kind: SpecKind::Thread(Box::new(body)),
+            home: crate::home::Thread {
+                body: Box::new(body),
+            },
             link_to_parent: None,
             trap_exit: false,
             init_timeout: None,
-            stack_bytes: None,
         }
     }
+}
 
+impl ProcessSpec<crate::home::Fiber> {
     /// A Home 2 FIBER process that IS a pid (v0.8 D3): `|fib| { .. }`. The body
     /// runs as blocking-STYLE Rust on a VM-owned coroutine stack, IN the
     /// scheduler; it waits on its mailbox with the [`Fiber`] receive verbs
@@ -511,7 +505,7 @@ impl ProcessSpec {
     ///
     /// `name` is registered so the process is addressable by name
     /// (`Node::call(name, ..)`), the same as the async/thread tiers. Spawn
-    /// through [`Node::spawn_sync`](crate::Node). Builders: [`stack_size`](Self::stack_size),
+    /// through [`Node::spawn_process`](crate::Node::spawn_process). Builders: [`stack_size`](Self::stack_size),
     /// [`link_to_parent`](Self::link_to_parent), [`trap_exit`](Self::trap_exit),
     /// [`init_timeout`](Self::init_timeout).
     ///
@@ -521,27 +515,31 @@ impl ProcessSpec {
     /// through a captured [`Node`](crate::Node) (`ReplyTo::reply_via`) -- 03
     /// keeps the Env-pole `reply` out; `eval`/`monitor`/timers are still
     /// deferred (`docs/rust-interop/known-issues.md`).
-    pub fn sync<F>(name: Atom, body: F) -> Self
+    pub fn fiber<F>(name: Atom, body: F) -> Self
     where
         F: for<'y> FnOnce(&mut Fiber<'y>) -> Result<(), ExitReason> + Send + 'static,
     {
         Self {
             name,
-            kind: SpecKind::Sync(Box::new(body)),
+            home: crate::home::Fiber {
+                body: Box::new(body),
+                stack_bytes: None,
+            },
             link_to_parent: None,
             trap_exit: false,
             init_timeout: None,
-            stack_bytes: None,
         }
     }
 
-    /// Set the fiber (`sync`) coroutine stack size in bytes (default
-    /// [`DEFAULT_STACK_BYTES`], 1 MiB). Ignored by the async/thread tiers.
+    /// Set the fiber coroutine stack size in bytes (default
+    /// [`DEFAULT_STACK_BYTES`], 1 MiB).
     pub fn stack_size(mut self, bytes: usize) -> Self {
-        self.stack_bytes = Some(bytes);
+        self.home.stack_bytes = Some(bytes);
         self
     }
+}
 
+impl<H> ProcessSpec<H> {
     /// Link the spawned process to `parent` at spawn time, atomically (so a
     /// crash either way propagates from the first instant, as `spawn_link` does).
     pub fn link_to_parent(mut self, parent: ErlPid) -> Self {
@@ -788,7 +786,7 @@ fn finalize_thread(
 ///
 /// Fails only if the coroutine stack allocation fails.
 pub(crate) fn sync_spawn_factory(
-    body: SyncBody,
+    body: FiberBody,
     name: Atom,
     link_to_parent: Option<ErlPid>,
     trap_exit: bool,

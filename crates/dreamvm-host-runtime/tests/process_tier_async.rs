@@ -1,5 +1,5 @@
 //! End-to-end proofs of the async process tier (v0.8 D1, Home 3): a
-//! `ProcessSpec::async_fn` task that IS a pid, spawned off-VM through the `Node`,
+//! `ProcessSpec::async_task` task that IS a pid, spawned off-VM through the `Node`,
 //! answering a `Node::call` via `reply_via`, plus the init-handshake matrix
 //! (P3). The full seam, nothing mocked: a real `HeadlessVm` scheduler thread, a
 //! real spawn through the C1 `SpawnChildRequest` seam, a real tokio drive task,
@@ -56,9 +56,9 @@ fn async_tier_serves_a_call_via_reply_via() {
     let body_node = node.clone();
 
     // An async task that IS a pid: recv a Delivery::Call, answer it off-Env
-    // through the Node handle. The first recv acks init, so spawn_async returns
+    // through the Node handle. The first recv acks init, so spawn_process returns
     // as soon as the loop is live.
-    let spec = ProcessSpec::async_fn(atom("adder"), move |mut ctx| async move {
+    let spec = ProcessSpec::async_task(atom("adder"), move |mut ctx| async move {
         loop {
             match ctx.recv::<AddReq>().await {
                 None => return Ok(()),
@@ -70,7 +70,7 @@ fn async_tier_serves_a_call_via_reply_via() {
         }
     });
 
-    let pid = node.spawn_async(spec).expect("spawn adder");
+    let pid = node.spawn_process(spec).expect("spawn adder");
 
     let reply: i64 = node
         .call_blocking(pid.clone(), AddReq { a: 20, b: 22 })
@@ -93,7 +93,7 @@ fn init_ack_on_ready_for_a_loopless_body() {
 
     // A body that never recvs: it acks explicitly with ready(), then parks. The
     // spawn must return Ok because ready() fired the ack.
-    let spec = ProcessSpec::async_fn(atom("ready_only"), move |mut ctx| async move {
+    let spec = ProcessSpec::async_task(atom("ready_only"), move |mut ctx| async move {
         ctx.ready();
         // Park forever; the test tears the VM down. (recv would also ack, so we
         // avoid it to prove ready() alone unblocks the spawner.)
@@ -101,7 +101,7 @@ fn init_ack_on_ready_for_a_loopless_body() {
         Ok(())
     });
 
-    let pid = node.spawn_async(spec).expect("spawn acked via ready()");
+    let pid = node.spawn_process(spec).expect("spawn acked via ready()");
     assert_eq!(pid.node().as_str(), NODE);
     drop(vm);
 }
@@ -113,9 +113,11 @@ fn init_ack_on_completion_for_a_fire_and_forget_body() {
 
     // A body that completes immediately without recv/ready: completion acks init,
     // then the process exits normal. The spawn still returns Ok.
-    let spec = ProcessSpec::async_fn(atom("fire_forget"), move |_ctx| async move { Ok(()) });
+    let spec = ProcessSpec::async_task(atom("fire_forget"), move |_ctx| async move { Ok(()) });
 
-    let pid = node.spawn_async(spec).expect("spawn acked via completion");
+    let pid = node
+        .spawn_process(spec)
+        .expect("spawn acked via completion");
     assert_eq!(pid.node().as_str(), NODE);
     drop(vm);
 }
@@ -126,11 +128,11 @@ fn init_err_before_ack_is_a_typed_init_failure() {
     let node = vm.node().clone();
 
     // The body raises before acking: a typed InitFailed, NOT a generic crash.
-    let spec = ProcessSpec::async_fn(atom("bad_init"), move |_ctx| async move {
+    let spec = ProcessSpec::async_task(atom("bad_init"), move |_ctx| async move {
         Err(ExitReason::shutdown("boom".to_owned()))
     });
 
-    match node.spawn_async(spec) {
+    match node.spawn_process(spec) {
         Err(SpawnProcessError::InitFailed { reason }) => assert_eq!(
             reason.decode::<Shutdown>(),
             Ok(Shutdown {
@@ -150,13 +152,13 @@ fn init_panic_before_ack_is_a_typed_init_failure() {
     // A panic before ack is caught at the drive boundary and surfaces as
     // InitFailed with the rust_panic reason -- not a lost task, not a generic
     // crash.
-    let spec = ProcessSpec::async_fn(atom("panic_init"), move |_ctx| async move {
+    let spec = ProcessSpec::async_task(atom("panic_init"), move |_ctx| async move {
         panic!("kaboom in init");
         #[allow(unreachable_code)]
         Ok(())
     });
 
-    let outcome = node.spawn_async(spec);
+    let outcome = node.spawn_process(spec);
     match outcome {
         Err(SpawnProcessError::InitFailed { reason }) => assert_eq!(
             reason.decode::<RustPanic>(),
@@ -178,7 +180,7 @@ fn trapping_peer_observes_a_linked_exit_as_delivery_exit() {
     // A trapping observer: on a linked EXIT it reads Delivery::Exit from its
     // mailbox (the signal folded in by drain_rust_host_signals), records the
     // reason, and returns. This is the P5 exit contract's trapping arm.
-    let obs_spec = ProcessSpec::async_fn(atom("observer"), move |mut ctx| async move {
+    let obs_spec = ProcessSpec::async_task(atom("observer"), move |mut ctx| async move {
         loop {
             match ctx.recv::<i64>().await {
                 None => return Ok(()),
@@ -191,16 +193,16 @@ fn trapping_peer_observes_a_linked_exit_as_delivery_exit() {
         }
     })
     .trap_exit(true);
-    let observer = node.spawn_async(obs_spec).expect("spawn observer");
+    let observer = node.spawn_process(obs_spec).expect("spawn observer");
 
     // A worker linked to the observer: it acks init, then exits abnormally
     // post-ack. The abnormal exit propagates to the linked trapping observer.
-    let worker_spec = ProcessSpec::async_fn(atom("worker"), move |mut ctx| async move {
+    let worker_spec = ProcessSpec::async_task(atom("worker"), move |mut ctx| async move {
         ctx.ready();
         Err(ExitReason::shutdown("worker_done".to_owned()))
     })
     .link_to_parent(observer.clone());
-    node.spawn_async(worker_spec).expect("spawn worker");
+    node.spawn_process(worker_spec).expect("spawn worker");
 
     let seen = rx
         .recv_timeout(Duration::from_secs(5))
@@ -220,13 +222,13 @@ fn finite_init_timeout_kills_the_pid_and_reports_timeout() {
 
     // A body that neither recvs, readies, nor completes within the window: the
     // spawner's finite init timeout fires, kills the pid, and returns InitTimeout.
-    let spec = ProcessSpec::async_fn(atom("slow_init"), move |_ctx| async move {
+    let spec = ProcessSpec::async_task(atom("slow_init"), move |_ctx| async move {
         tokio::time::sleep(Duration::from_secs(30)).await;
         Ok(())
     })
     .init_timeout(Duration::from_millis(150));
 
-    let outcome = node.spawn_async(spec);
+    let outcome = node.spawn_process(spec);
     assert!(
         matches!(outcome, Err(SpawnProcessError::InitTimeout)),
         "a body that never acks within the window must be InitTimeout, got {outcome:?}"
@@ -247,14 +249,14 @@ fn a_tier_name_collision_fails_the_spawn_loudly() {
         }
     };
 
-    node.spawn_async(ProcessSpec::async_fn(atom("singleton"), looper))
+    node.spawn_process(ProcessSpec::async_task(atom("singleton"), looper))
         .expect("first spawn");
 
     // The second spawn under the same name must FAIL loudly (the OTP
     // {already_started, Pid} posture) -- a silently unregistered process
     // would let call(name, ..) reach a different process than the one
     // this spawn returned.
-    let outcome = node.spawn_async(ProcessSpec::async_fn(atom("singleton"), looper));
+    let outcome = node.spawn_process(ProcessSpec::async_task(atom("singleton"), looper));
     match outcome {
         Err(SpawnProcessError::Spawn(error)) => {
             assert!(

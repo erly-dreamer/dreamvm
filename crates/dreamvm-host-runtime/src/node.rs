@@ -45,9 +45,10 @@ use erly_etf::Term as EtfTerm;
 use erly_genserver_core::{GenServer, GenServerError};
 use erly_symbols::{Atom, Pid, Ref};
 
+use crate::home;
 use crate::process_tier::{
-    AckLatch, InitAck, ProcessSpec, SpecKind, ThreadTierPool, async_spawn_factory,
-    sync_spawn_factory, thread_spawn_factory,
+    AckLatch, InitAck, ProcessSpec, ThreadTierPool, async_spawn_factory, sync_spawn_factory,
+    thread_spawn_factory,
 };
 use crate::spawn_gen_server;
 use crate::typed_gen_server::TypedGenServer;
@@ -103,6 +104,25 @@ pub struct Node {
     eval: EvalHandle,
     spawn_child: StdSender<SpawnChildRequest>,
     thread_pool: Arc<ThreadTierPool>,
+}
+
+mod sealed_process_home {
+    pub trait Sealed {}
+
+    impl Sealed for crate::home::AsyncTask {}
+    impl Sealed for crate::home::Thread {}
+    impl Sealed for crate::home::Fiber {}
+}
+
+/// Dispatches a typed [`ProcessSpec`] to its process home.
+///
+/// This trait is sealed and implemented by DREAM's three home types. Authors
+/// select an implementation through a `ProcessSpec` constructor and normally
+/// never name the trait directly.
+#[doc(hidden)]
+pub trait ProcessHome: sealed_process_home::Sealed + Sized {
+    #[doc(hidden)]
+    fn spawn(node: &Node, spec: ProcessSpec<Self>) -> Result<Pid, SpawnProcessError>;
 }
 
 impl Node {
@@ -617,7 +637,8 @@ impl Node {
     /// the VM's own runtime (`Handle::current()` on the entered scheduler thread).
     ///
     /// Blocking: the caller parks until the scheduler runs the factory and
-    /// replies. A setup operation, not a hot path; run it off any tokio worker.
+    /// replies. This is a blocking setup operation; call it outside a Tokio
+    /// worker or use `tokio::task::spawn_blocking`.
     pub fn spawn_gen_server<G>(&self, name: Atom, init_args: EtfTerm) -> Result<Pid, SpawnError>
     where
         G: GenServer + 'static,
@@ -675,129 +696,22 @@ impl Node {
             .map_err(map_gen_server_spawn_error)
     }
 
-    /// Spawn a Home 3 async-tier process (v0.8 D1): a tokio task that IS a pid.
-    /// Returns its pid once init is acked (P3 handshake). The `spec`'s body runs
-    /// as a task on the VM's runtime, waits on its mailbox with `ctx.recv()`, and
-    /// answers a `Delivery::Call` via `from.reply_via(&node, value)`.
+    /// Spawn a typed native process spec in its selected home.
     ///
-    /// Blocking: the caller parks until the scheduler runs the spawn factory AND
-    /// the body acks init (its first `recv` / `ready` / completion), bounded by
-    /// the spec's [`init_timeout`](ProcessSpec::init_timeout) (default infinity).
-    /// A body that raises or panics before acking is a typed
-    /// [`SpawnProcessError::InitFailed`], distinct from a running child that
-    /// crashed. Run it off any tokio worker (it blocks).
-    pub fn spawn_async(&self, spec: ProcessSpec) -> Result<Pid, SpawnProcessError> {
-        let (ack_tx, ack_rx) = std::sync::mpsc::channel::<InitAck>();
-        let latch = AckLatch::new(ack_tx);
-        let init_timeout = spec.init_timeout;
-        let factory = match spec.kind {
-            SpecKind::Async(body) => {
-                async_spawn_factory(body, spec.name, spec.link_to_parent, spec.trap_exit, latch)
-            }
-            SpecKind::Thread(_) => {
-                return Err(SpawnProcessError::Spawn(
-                    "a thread-tier spec was passed to spawn_async; use spawn_thread".into(),
-                ));
-            }
-            SpecKind::Sync(_) => {
-                return Err(SpawnProcessError::Spawn(
-                    "a fiber (sync) spec was passed to spawn_async; use spawn_sync".into(),
-                ));
-            }
-        };
-        let pid = self.run_spawn_factory(factory)?;
-        self.await_init(pid, ack_rx, init_timeout)
-    }
-
-    /// Spawn a Home 2 FIBER process (v0.8 D3): a VM-owned coroutine stack that
-    /// IS a pid, running blocking-STYLE Rust IN the scheduler. The body waits on
-    /// its mailbox with the [`Fiber`](dreamvm_fiber::Fiber) receive verbs
-    /// (`fib.recv()` / `recv_for` / `recv_refs` / `sleep`) and returns
-    /// `Result<(), ExitReason>` (the closure's return IS the exit reason).
+    /// The constructor chooses the home at compile time: [`ProcessSpec::fiber`]
+    /// runs on a VM-owned stack, [`ProcessSpec::async_task`] on Tokio, and
+    /// [`ProcessSpec::thread`] on the bounded OS-thread pool. The caller does
+    /// not repeat that choice here, so a spec cannot be sent to the wrong home.
     ///
-    /// Blocking + the same init handshake (P3) and exit contract (P1/P5) as
-    /// [`spawn_async`](Self::spawn_async): the caller parks until the fiber acks
-    /// init (its first receive verb / completion), bounded by the spec's
-    /// [`init_timeout`](ProcessSpec::init_timeout); an `Err`/panic before the
-    /// ack is a typed [`SpawnProcessError::InitFailed`]. `stack_size` sets the
-    /// coroutine stack (default 1 MiB). Run it off any tokio worker (it blocks).
-    ///
-    /// The fiber body reaches VM effects through the `Fiber` handle: the receive
-    /// verbs plus `self_pid` / `send` / `call` (D3 inc 6). To REPLY it routes
-    /// through a captured `Node` (`ReplyTo::reply_via`); `eval`/`monitor`/timers
-    /// are still deferred (`docs/rust-interop/known-issues.md`).
-    pub fn spawn_sync(&self, spec: ProcessSpec) -> Result<Pid, SpawnProcessError> {
-        let (ack_tx, ack_rx) = std::sync::mpsc::channel::<InitAck>();
-        let latch = AckLatch::new(ack_tx);
-        let init_timeout = spec.init_timeout;
-        let stack_bytes = spec
-            .stack_bytes
-            .unwrap_or(dreamvm_fiber::DEFAULT_STACK_BYTES);
-        let factory = match spec.kind {
-            SpecKind::Sync(body) => sync_spawn_factory(
-                body,
-                spec.name,
-                spec.link_to_parent,
-                spec.trap_exit,
-                stack_bytes,
-                latch,
-            )?,
-            SpecKind::Async(_) | SpecKind::Thread(_) => {
-                return Err(SpawnProcessError::Spawn(
-                    "a non-fiber spec was passed to spawn_sync; use spawn_async / spawn_thread"
-                        .into(),
-                ));
-            }
-        };
-        let pid = self.run_spawn_factory(factory)?;
-        self.await_init(pid, ack_rx, init_timeout)
-    }
-
-    /// Spawn a Home 4 thread-tier process (v0.8 D2): a bounded-pool OS thread
-    /// that IS a pid. Genuine blocking is legal in the body (the home for
-    /// FFI-heavy / blocking-C code); it waits on its mailbox with `ctx.recv()` /
-    /// `ctx.recv_timeout(..)`.
-    ///
-    /// Backpressure at spawn (P6, the correctness bound): a permit is taken from
-    /// the shared [`ThreadTierPool`](crate::ThreadTierPool) BEFORE the OS thread
-    /// is created; spawning past the ceiling returns
-    /// [`SpawnProcessError::PoolSaturated`] immediately -- never thread-per-call,
-    /// never silent queueing. The permit is returned when the thread exits.
-    ///
-    /// Blocking + the same init handshake (P3) and exit contract (P1/P5) as
-    /// [`spawn_async`](Self::spawn_async). Run it off any tokio worker.
-    pub fn spawn_thread(&self, spec: ProcessSpec) -> Result<Pid, SpawnProcessError> {
-        // Acquire the pool permit up front so a saturated pool fails fast, before
-        // any scheduler round-trip (the loud correctness bound).
-        let permit = self
-            .thread_pool
-            .try_acquire()
-            .ok_or(SpawnProcessError::PoolSaturated)?;
-        let (ack_tx, ack_rx) = std::sync::mpsc::channel::<InitAck>();
-        let latch = AckLatch::new(ack_tx);
-        let init_timeout = spec.init_timeout;
-        let factory = match spec.kind {
-            SpecKind::Thread(body) => thread_spawn_factory(
-                body,
-                spec.name,
-                spec.link_to_parent,
-                spec.trap_exit,
-                latch,
-                permit,
-            ),
-            SpecKind::Async(_) => {
-                return Err(SpawnProcessError::Spawn(
-                    "an async-tier spec was passed to spawn_thread; use spawn_async".into(),
-                ));
-            }
-            SpecKind::Sync(_) => {
-                return Err(SpawnProcessError::Spawn(
-                    "a fiber (sync) spec was passed to spawn_thread; use spawn_sync".into(),
-                ));
-            }
-        };
-        let pid = self.run_spawn_factory(factory)?;
-        self.await_init(pid, ack_rx, init_timeout)
+    /// Blocking setup: this parks until the scheduler installs the process and
+    /// its body acknowledges init, bounded by the spec's `init_timeout` when
+    /// configured. Call it outside a Tokio worker or use
+    /// `tokio::task::spawn_blocking`.
+    pub fn spawn_process<H: ProcessHome>(
+        &self,
+        spec: ProcessSpec<H>,
+    ) -> Result<Pid, SpawnProcessError> {
+        H::spawn(self, spec)
     }
 
     /// Push a built spawn factory through the C1 [`SpawnChildRequest`] seam and
@@ -866,6 +780,72 @@ impl Node {
     }
 }
 
+impl ProcessHome for home::AsyncTask {
+    fn spawn(node: &Node, spec: ProcessSpec<Self>) -> Result<Pid, SpawnProcessError> {
+        let ProcessSpec {
+            name,
+            home,
+            link_to_parent,
+            trap_exit,
+            init_timeout,
+        } = spec;
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel::<InitAck>();
+        let latch = AckLatch::new(ack_tx);
+        let factory = async_spawn_factory(home.body, name, link_to_parent, trap_exit, latch);
+        let pid = node.run_spawn_factory(factory)?;
+        node.await_init(pid, ack_rx, init_timeout)
+    }
+}
+
+impl ProcessHome for home::Thread {
+    fn spawn(node: &Node, spec: ProcessSpec<Self>) -> Result<Pid, SpawnProcessError> {
+        let permit = node
+            .thread_pool
+            .try_acquire()
+            .ok_or(SpawnProcessError::PoolSaturated)?;
+        let ProcessSpec {
+            name,
+            home,
+            link_to_parent,
+            trap_exit,
+            init_timeout,
+        } = spec;
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel::<InitAck>();
+        let latch = AckLatch::new(ack_tx);
+        let factory =
+            thread_spawn_factory(home.body, name, link_to_parent, trap_exit, latch, permit);
+        let pid = node.run_spawn_factory(factory)?;
+        node.await_init(pid, ack_rx, init_timeout)
+    }
+}
+
+impl ProcessHome for home::Fiber {
+    fn spawn(node: &Node, spec: ProcessSpec<Self>) -> Result<Pid, SpawnProcessError> {
+        let ProcessSpec {
+            name,
+            home,
+            link_to_parent,
+            trap_exit,
+            init_timeout,
+        } = spec;
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel::<InitAck>();
+        let latch = AckLatch::new(ack_tx);
+        let stack_bytes = home
+            .stack_bytes
+            .unwrap_or(dreamvm_fiber::DEFAULT_STACK_BYTES);
+        let factory = sync_spawn_factory(
+            home.body,
+            name,
+            link_to_parent,
+            trap_exit,
+            stack_bytes,
+            latch,
+        )?;
+        let pid = node.run_spawn_factory(factory)?;
+        node.await_init(pid, ack_rx, init_timeout)
+    }
+}
+
 /// The runtime side of the [`ReplyHost`] inversion (v0.8 D1): a `Node` delivers
 /// an off-`Env` tier reply. Routes `target` by shape, matching
 /// `reply_gen_call`'s alias-vs-pid split -- a pid target is a local/remote
@@ -903,8 +883,7 @@ fn reply_target_to_send_dest(target: &Term, local_node: &Atom) -> Result<SendDes
     Err(SendError::BadReplyTarget)
 }
 
-/// Why a [`Node::spawn_async`] (or the thread-tier twin) did not produce a live
-/// process (v0.8 D1/D2).
+/// Why [`Node::spawn_process`] did not produce a live process.
 #[derive(Debug)]
 pub enum SpawnProcessError {
     /// The scheduler's child-spawn channel is closed, or it dropped the reply

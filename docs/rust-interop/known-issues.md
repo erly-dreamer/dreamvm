@@ -257,13 +257,12 @@ defects and warts.
   taxes every allocation in the binary. It needs its OWN ADR and a perf lane.
   Named as a DEPENDENCY, not a deferral. [from: Phase F]
 
-- **UNREPRESENTABLE: hibernation for the fiber tier.** A fiber's state IS its
-  live coroutine stack; there is no `hibernate(self)` because there is no `self`.
-  The only sound way to discard that stack is to unwind it -- which is
-  cancellation, not hibernation. `sync_mobile` does not hibernate a fiber; it
-  FORBIDS the fiber from holding un-yieldable state. Recorded as a pin, not a
-  gap: this one is not going to be built, and that is the correct answer.
-  [from: Phase F]
+- **Fiber hibernation cannot preserve a live stack.** A fiber's state lives on
+  its coroutine stack; there is no `hibernate(self)` value to extract. The only
+  sound way to discard that stack is to unwind it, which is
+  cancellation, not hibernation. A future movable-state fiber API would not
+  hibernate the stack; it would require state to cross the closure boundary as
+  an ordinary value.
 
 ## Accepted-with-reservations design points (revisit triggers named)
 
@@ -597,7 +596,7 @@ defects and warts.
   body that dies before its first receive surfaces as an EXIT on the link an
   instant later, so a supervisor sees a child that started and immediately
   crashed rather than a start that failed -- an OTP `init/1` contract
-  deviation, scoped to an experimental tier. `Node::spawn_sync` (off-VM) is
+  deviation, scoped to an experimental tier. `Node::spawn_process` (off-VM) is
   unaffected: it is not on the scheduler thread, so it awaits the ack
   normally. Closing this needs the scheduler to hold the spawn reply open
   across a poll, which is a run-loop change.

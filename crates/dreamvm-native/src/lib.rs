@@ -166,9 +166,9 @@ pub mod process {
     //!
     //! For a native process that is NOT gen_server-shaped -- an I/O fan-out loop,
     //! a blocking-C-library driver, a latency-coupled receive loop -- reach for
-    //! [`ProcessSpec`]. `async_fn` is a Home 3 tokio task, `thread` a Home 4
-    //! bounded-pool OS thread, `sync` a Home 2 VM-owned FIBER (a coroutine stack
-    //! that runs IN the scheduler); each IS a pid with the full mailbox, links,
+    //! [`ProcessSpec`]. `async_task` is a Home 3 Tokio task, `thread` a Home 4
+    //! bounded-pool OS thread, and `fiber` a Home 2 VM-owned coroutine stack
+    //! running in the scheduler; each IS a pid with the full mailbox, links,
     //! monitors, and supervision. The async/thread body waits on its mailbox
     //! ([`AsyncCtx`] / [`ThreadCtx`]: `recv` into a
     //! [`Delivery`](crate::messaging::Delivery), the thread tier adding
@@ -180,9 +180,9 @@ pub mod process {
     //! [`reply_via`](crate::messaging::ReplyTo::reply_via) + a captured [`Node`]
     //! (the fiber has no `Env`/effect surface in this increment). The body
     //! returns `Result<(), `[`ExitReason`]`>` -- the closure's return IS the exit
-    //! reason ([`ExitReasonExt`] adds `shutdown`/`stop`). Spawn through
-    //! [`Node::spawn_async`] / [`Node::spawn_thread`] / [`Node::spawn_sync`] (a
-    //! [`SpawnProcessError`] on init failure / timeout / a saturated pool).
+    //! reason ([`ExitReasonExt`] adds `shutdown`/`stop`). Every typed spec is
+    //! passed to [`Node::spawn_process`], which reports a [`SpawnProcessError`]
+    //! on init failure, timeout, or a saturated thread pool.
     //!
     //! ## Typed callbacks (reach for these first)
     //!

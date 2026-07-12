@@ -152,7 +152,7 @@ pub trait NativeFiber: 'static {
 ///
 /// ## Why this does NOT await the init handshake
 ///
-/// `Node::spawn_sync` (the off-VM route) blocks the caller until the body's
+/// `Node::spawn_process` (the off-VM route) blocks the caller until the body's
 /// first receive verb acks init, so it can answer `InitFailed` / `InitTimeout`.
 /// This factory CANNOT: it runs ON the scheduler thread, under `&mut Scheduler`,
 /// inside `drain_spawn_child_requests` -- and a fiber is polled BY that same
@@ -180,7 +180,7 @@ pub fn spawn_native_fiber<F: NativeFiber>(
     //
     // The thread-tier pool is a fresh default-ceiling semaphore rather than a
     // shared one: the daemon installs no thread tier, and a fiber cannot spawn
-    // into one anyway (`Node::spawn_thread` blocks its caller, and this caller is
+    // into one anyway (`Node::spawn_process` blocks its caller, and this caller is
     // the scheduler). It exists to satisfy `Node`'s constructor, and nothing on
     // the fiber path takes a permit from it.
     let node = crate::Node::new(
