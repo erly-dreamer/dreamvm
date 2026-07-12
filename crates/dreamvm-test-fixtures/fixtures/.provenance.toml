@@ -8,8 +8,8 @@
 
 otp_version      = "29.0.1"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-07-11T18:47:05Z"
-git_commit       = "80d7157e3dc0435f6f82e90c6e9268737f6c9a0a"
+generated_at     = "2026-07-12T13:22:18Z"
+git_commit       = "3c0d29b5aa02de181154d29f695164bf2994c0de"
 
 [sources]
 alloc_pressure_probe = "97c2e4bf3ab50d50e07c8655a86987b892ffade14778dd2e76f07688b0f221d8"
@@ -161,6 +161,7 @@ gss_sup = "2e32b4bdc76325733c2e122e7192e77da390dd4d20a2a376e10aedceadfa3cf1"
 gss_worker = "ed62359efe7fd0f1939a818edd6b588dbce6239319c539a9dd08ab0844ef26bd"
 gss_worker_named = "4c353bd7febe2b045b56e8563fbc3adad86199929cb92da440dd61b829cdc90b"
 guards = "78930d2b025fa984430df35db3445ef01d8db987b7b106b24f4dd1acb88e563a"
+hibernate_reclaim = "2162ab2739cbd3c8d29b11b1ca48b0bcc1c7c5bf3d4136e506c0fd67954bd941"
 ho_bif_oracle = "526f0f5af76b36ac4b20f541153ec9dc08ac1dec4c670ac93451626d3a74242e"
 ho_bif_oracle_ext = "0ef6c90a0b4e4b642ab4c5890ca86e3f72e6ccfa527f2220b21d6f8d967f2a97"
 ho_bif_preempt = "868595919b0c2258b44196d86d0e8e884a5cea72ba60abd9b027e163591e0e13"

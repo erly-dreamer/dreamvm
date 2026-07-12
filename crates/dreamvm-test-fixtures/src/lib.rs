@@ -937,6 +937,19 @@ static STATEM_CALL_TIMEOUT_ASYNC_BEAM: &[u8] =
 static STATEM_HIBERNATE_SLOTS_BEAM: &[u8] =
     include_bytes!("../fixtures/statem_hibernate_slots.beam");
 
+/// Hibernation's two load-bearing duties, self-asserted against OTP 29 for BOTH
+/// `erlang:hibernate/0` (the OTP-28+ `i_hibernate` instruction) and
+/// `erlang:hibernate/3` (the BIF): the full-sweep SHRINK
+/// (`erts_garbage_collect_hibernate`, `erl_gc.c:973` -- BEAM-visible through
+/// `process_info(P, total_heap_size)`), and the NON-EMPTY-MAILBOX GUARD
+/// (`erts_hibernate` skips the GC and stays runnable when anything is already
+/// queued, `beam_common.c:1568`). DREAM did neither for `hibernate/0` and
+/// neither guard for `hibernate/3`: idle `gen_server`s reclaimed nothing (OTP
+/// 29's `gen_server:loop_hibernate` calls `erlang:hibernate/0`), and a hibernate
+/// with a queued message parked FOREVER -- the message was already delivered, so
+/// no wake was coming. `probe/0` returns `ok` only if all four arms hold.
+static HIBERNATE_RECLAIM_BEAM: &[u8] = include_bytes!("../fixtures/hibernate_reclaim.beam");
+
 /// gen_statem composed stress probe: a state_timeout that fires WHILE events
 /// sit postponed (the postpones are keep_state, so the deadline survives), then
 /// those postponed events re-deliver across a repeat_state re-entry. Pins the
@@ -1951,6 +1964,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "phx_channel_stress" => PHX_CHANNEL_STRESS_BEAM,
         "statem_call_timeout_async" => STATEM_CALL_TIMEOUT_ASYNC_BEAM,
         "statem_hibernate_slots" => STATEM_HIBERNATE_SLOTS_BEAM,
+        "hibernate_reclaim" => HIBERNATE_RECLAIM_BEAM,
         "statem_state_timeout_postpone" => STATEM_STATE_TIMEOUT_POSTPONE_BEAM,
         "apply_intercept_dispatch_test" => APPLY_INTERCEPT_DISPATCH_TEST_BEAM,
         // v0.4 A1d receive-marker opcode-coverage fixture.
@@ -2520,6 +2534,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "gen_event_probe",
         "groups_SUITE",
         "guards",
+        "hibernate_reclaim",
         "ho_bif_oracle",
         "ho_bif_oracle_ext",
         "ho_bif_preempt",

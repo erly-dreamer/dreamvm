@@ -1878,6 +1878,33 @@ pub enum InterpError {
         resume_args: Vec<Term>,
     },
 
+    /// The process called `erlang:hibernate/0` (OTP 28+): it GC-shrinks the
+    /// heap and becomes message-driven, but -- unlike
+    /// [`Self::Hibernate`] -- it KEEPS its call stack and RETURNS `ok` to its
+    /// caller at `resume_ip` when a message arrives.
+    ///
+    /// OTP: `erlang:hibernate/0` is not a BIF; the loader rewrites the remote
+    /// call into the `i_hibernate` instruction (`emu/ops.tab:896-898`), whose
+    /// body (`emu/trace_instrs.tab:123-135`) calls the SAME
+    /// `erts_hibernate(c_p, reg, 0)` that `hibernate/3` uses -- so the heap
+    /// shrink is identical -- then sets the continuation to
+    /// `$NEXT_INSTRUCTION` with `arg_reg[0] = am_ok` and the stack untouched.
+    /// `erts_hibernate` (`beam_common.c:1568`) roots the live stack through
+    /// `garbage_collect_hibernate` (`erl_gc.c:973`, which copies
+    /// `STACK_START(p) - STACK_TOP(p)`), so the scheduler must hand it the
+    /// FULL rootset, not just the (empty) resume args.
+    ///
+    /// The scheduler's job: (1) if the mailbox is non-empty, skip the GC and
+    /// stay runnable (OTP's `if (!erts_proc_sig_fetch(c_p))` guard); (2)
+    /// otherwise full-sweep with the complete rootset, park `Waiting`, and
+    /// resume at `resume_ip` on the next message.
+    #[error("process hibernating in place (resume ip: {resume_ip})")]
+    HibernateInPlace {
+        /// The instruction after the `erlang:hibernate/0` call: `x_regs[0]`
+        /// already holds the `ok` return value.
+        resume_ip: usize,
+    },
+
     /// A cross-module call/apply targeted a module that is not in the
     /// `module_table`: the auto-load hook (D1b). This is NOT a fault and NOT yet
     /// `undef`; it is the interpreter's analogue of OTP's
@@ -18462,9 +18489,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         match dest_arity {
             0 => {
+                // OTP 28+ `erlang:hibernate/0` (`i_hibernate`, `emu/ops.tab:896`)
+                // runs the SAME `erts_hibernate` as `hibernate/3` -- the heap is
+                // full-swept and shrunk -- and only then parks, resuming at the
+                // next instruction with `ok` in x0 and the call stack intact.
+                // Parking without the shrink (the old `DispatchStep::Wait`) made
+                // every `gen_server` hibernate (OTP 29's `gen_server:loop_hibernate`
+                // calls `erlang:hibernate/0`) reclaim exactly nothing, and parked
+                // unconditionally -- wedging a process whose mailbox was already
+                // non-empty. `HibernateInPlace` carries both duties to the
+                // scheduler, which owns the heap.
                 self.process.x_regs[0] =
                     Term::atom(erly_symbols::Atom::from_utf8(b"ok").expect("ok is a valid atom"));
-                Some(Ok(DispatchStep::Wait {
+                self.save_dispatch_module();
+                Some(Err(InterpError::HibernateInPlace {
                     resume_ip: self.process.ip + 1,
                 }))
             }

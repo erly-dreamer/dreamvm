@@ -3283,108 +3283,29 @@ impl Scheduler {
                     resume_ip,
                     resume_args,
                 }) => {
-                    // The process called `erlang:hibernate/3`. The interpreter has
-                    // already discarded the call stack and set up the resume context
-                    // (`x_regs[0..arity]` = args, `ip` = the MFA entry,
-                    // `dispatch_module` = the resume module). Two scheduler steps
-                    // remain:
-                    //
-                    //   1. The hibernate full-sweep GC: collapse both heap
-                    //      generations to the minimal footprint, rooting the resume
-                    //      args so the MFA's arguments survive (OTP
-                    //      `erts_garbage_collect_hibernate` full-sweeps with
-                    //      `p->arg_reg[0..arity]` as roots, `erl_gc.c`). `ProcessHeap`
-                    //      lives on the `Process` (not the interpreter `Task`), so the
-                    //      shrink happens here.
-                    //   2. Park as `Waiting` and record `resume_ip` = the MFA entry.
-                    //
-                    // Parking as `Waiting` (not the distinct `Hibernated` status)
-                    // reuses the existing message/signal wake machinery verbatim:
-                    // OTP does not expose a separate "hibernated" process status to
-                    // Erlang (`process_info(Pid, status)` reports `waiting` for a
-                    // hibernating process), so this is BEAM-faithful and avoids
-                    // teaching every `== Waiting` wake gate about a second parked
-                    // state. On the next message the process is woken Waiting ->
-                    // Runnable and re-enters at the MFA entry with the collapsed
-                    // stack -- it never returns to the hibernate caller.
-                    //
-                    // Under the flip `resume_args` is unused (we root from the live
-                    // `x_regs` slots instead -- see below); the canonical resume args
-                    // already live in `x_regs`.
-                    #[cfg(feature = "unsafe-arena")]
-                    let _ = &resume_args;
-                    // Under the C4 flip the resume context's cons cells are
-                    // arena-resident in the process's region, so the hibernate
-                    // full-sweep MUST root from the live interpreter state
-                    // (`x_regs`, the canonical resume args, + the full rootset) and
-                    // rewrite those slots in place -- rooting a throwaway value copy
-                    // of `resume_args` would leave `x_regs` dangling after the
-                    // region is reclaimed (the same reason the main GC point roots
-                    // from slots, not value clones). Under flip-OFF the snapshot
-                    // value-API is behaviour-identical, so we keep it there.
-                    #[cfg(feature = "unsafe-arena")]
-                    {
-                        let (proc, pending_dist_roots) =
-                            self.table.get_mut_with_pending_dist_roots(&erl_pid);
-                        let task = self.pool.get_task_mut(&erl_pid);
-                        if let (Some(proc), Some(task)) = (proc, task) {
-                            let hook = ForceCloseResourceDropHook;
-                            let x_end = task.interp.x_regs.len();
-                            let mut roots = dreamvm_gc::Rootset::with_capacity(
-                                x_end + task.interp.y_stack.len() + pending_dist_roots.len() + 4,
-                            );
-                            roots.extend(task.interp.x_regs.iter_mut());
-                            roots.extend(task.interp.y_stack.iter_mut());
-                            for (k, v) in task.interp.pdict.iter_mut() {
-                                roots.push(k);
-                                roots.push(v);
-                            }
-                            roots.push(&mut task.interp.caught_stacktrace);
-                            roots.extend(proc.inbox.roots_mut());
-                            // Dist-churn UAF fix: root the table-global outbound-dist
-                            // terms across the hibernate full-sweep too (a process can
-                            // `! RemotePid` then `hibernate`). Same rationale as the
-                            // slot-boundary GC above.
-                            roots.extend(pending_dist_roots);
-                            // K3 residual: hibernate full-sweep charges reductions.
-                            // OTP `erts_garbage_collect_hibernate` (`erl_gc.c:1100-1101`)
-                            // calls `BUMP_REDS(p, gc_cost(final_size, final_size))`.
-                            // `hibernate_reduction_cost` reproduces that formula over
-                            // `total_kept` (the DREAM analogue of `final_size`).
-                            let stats = proc.heap.hibernate_roots(&mut roots, Some(&hook));
-                            let hib_reds = stats.hibernate_reduction_cost();
-                            if hib_reds > 0 {
-                                let scaled = (hib_reds as u64).saturating_mul(
-                                    LatencyPolicy::COST_MULTIPLIER_NUMERATOR as u64,
-                                ) / LatencyPolicy::COST_MULTIPLIER_DENOMINATOR as u64;
-                                proc.reductions = proc.reductions.saturating_add(scaled);
-                            }
-                            proc.status = ProcessStatus::Waiting;
-                        }
-                    }
-                    #[cfg(not(feature = "unsafe-arena"))]
-                    if let Some(proc) = self.table.get_mut(&erl_pid) {
-                        let hook = ForceCloseResourceDropHook;
-                        // K3 residual: hibernate full-sweep charges reductions.
-                        // OTP `erts_garbage_collect_hibernate` (`erl_gc.c:1100-1101`)
-                        // calls `BUMP_REDS(p, gc_cost(final_size, final_size))`.
-                        // `hibernate_reduction_cost` reproduces that formula over
-                        // `total_kept` (the DREAM analogue of `final_size`).
-                        let stats = proc.heap.hibernate(&resume_args, Some(&hook));
-                        let hib_reds = stats.hibernate_reduction_cost();
-                        if hib_reds > 0 {
-                            let scaled = (hib_reds as u64)
-                                .saturating_mul(LatencyPolicy::COST_MULTIPLIER_NUMERATOR as u64)
-                                / LatencyPolicy::COST_MULTIPLIER_DENOMINATOR as u64;
-                            proc.reductions = proc.reductions.saturating_add(scaled);
-                        }
-                        proc.status = ProcessStatus::Waiting;
-                    }
-                    if let Some(task) = self.pool.get_task_mut(&erl_pid) {
-                        task.interp.ip = resume_ip;
-                    }
-                    self.pool.park(&erl_pid);
-                    RunResult::Waiting(erl_pid)
+                    // `erlang:hibernate/3`. The interpreter already discarded the
+                    // call stack and set up the resume context (`x_regs[0..arity]`
+                    // = args, `dispatch_module` = the resume module); `resume_ip`
+                    // is the `Module:Function/arity` entry. `resume_args` are the
+                    // same terms `x_regs` now holds -- the rootset is built from
+                    // the LIVE `x_regs` slots (see `hibernate_park`), so the value
+                    // copy is not a root -- only its LENGTH is load-bearing, as
+                    // OTP's `p->arity`.
+                    let live_x = resume_args.len();
+                    drop(resume_args);
+                    self.hibernate_park(&erl_pid, resume_ip, live_x)
+                }
+                Err(InterpError::HibernateInPlace { resume_ip }) => {
+                    // `erlang:hibernate/0` (OTP 28+). Same `erts_hibernate` as
+                    // `hibernate/3` -- full-sweep + shrink + park -- but the call
+                    // stack SURVIVES and the process resumes at `resume_ip` (the
+                    // instruction after the call) with `ok` already in `x_regs[0]`.
+                    // The shared rootset in `hibernate_park` roots `y_stack`, which
+                    // is exactly what OTP's `garbage_collect_hibernate` does when it
+                    // copies the live stack (`erl_gc.c:1013`). OTP's `i_hibernate`
+                    // sets `c_p->arity = 1` (the `ok` in `arg_reg[0]`), so exactly
+                    // one X register is live.
+                    self.hibernate_park(&erl_pid, resume_ip, 1)
                 }
                 Err(InterpError::Exception(exc)) => {
                     // Uncaught-exception trace: surfaces class + reason + first
@@ -3860,6 +3781,132 @@ impl Scheduler {
             );
         }
         parked
+    }
+
+    /// The shared `erlang:hibernate/{0,3}` scheduler step: OTP's
+    /// `erts_hibernate` (`beam_common.c:1568`).
+    ///
+    /// The interpreter has already prepared the resume context (for
+    /// `hibernate/3`: stack discarded, `x_regs` = the MFA args, `resume_ip` =
+    /// the MFA entry; for `hibernate/0`: stack intact, `x_regs[0]` = `ok`,
+    /// `resume_ip` = the instruction after the call). The heap lives on the
+    /// `Process`, so the shrink happens here, and it happens the same way for
+    /// both spellings -- `i_hibernate` (`emu/trace_instrs.tab:123`) calls the
+    /// very same `erts_hibernate`.
+    ///
+    /// Two OTP behaviours this reproduces, both of which DREAM previously
+    /// omitted:
+    ///
+    /// 1. **The non-empty-mailbox guard.** `erts_hibernate` runs the shrink only
+    ///    `if (!erts_proc_sig_fetch(c_p))`; with anything already queued it
+    ///    leaves `ERTS_PSFLG_ACTIVE` set, so the process is rescheduled at once
+    ///    and runs its continuation. Parking unconditionally (what DREAM did)
+    ///    WEDGED such a process: the message was already delivered, so no
+    ///    later wake-on-send was ever going to arrive. Differentially observed
+    ///    -- OTP resumed, DREAM hung -- for both arities.
+    /// 2. **The full-sweep roots the LIVE state, not a value copy.** OTP roots
+    ///    `p->arg_reg[0..arity]` plus the whole rootset that
+    ///    `garbage_collect_hibernate` walks (stack, dictionary, message queue --
+    ///    `erl_gc.c:973`). Rooting a throwaway `Vec<Term>` copy of the resume
+    ///    args instead would leave the live `x_regs` / `y_stack` slots dangling
+    ///    under the copying collector, which is why the rootset is built from
+    ///    `&mut` slots exactly as the slot-boundary GC builds it.
+    ///
+    /// `live_x` is how many X registers carry the resume context -- `arity` for
+    /// `hibernate/3` (the expanded `Args`), `1` for `hibernate/0` (the `ok`
+    /// return value). OTP's hibernate roots exactly `p->arg_reg[0..p->arity]`;
+    /// every X register above that is dead by the BEAM calling convention (live
+    /// values were spilled to Y). DREAM's X bank is a fixed array that the GC
+    /// otherwise roots WHOLE, so hibernate must clear the tail explicitly --
+    /// otherwise a stale multi-megabyte term left in `x5` survives the very
+    /// full-sweep whose entire purpose is to drop it, and the process hibernates
+    /// holding the garbage it went to sleep to release.
+    ///
+    /// Returns the [`RunResult`] for the slot: `Yielded` when the guard applies
+    /// (runnable, re-enqueued), `Waiting` when the process parked.
+    fn hibernate_park(&mut self, erl_pid: &ErlPid, resume_ip: usize, live_x: usize) -> RunResult {
+        // The resume point is where the process re-enters either way.
+        if let Some(task) = self.pool.get_task_mut(erl_pid) {
+            task.interp.ip = resume_ip;
+        }
+
+        // OTP's `if (!erts_proc_sig_fetch(c_p))` guard: a fetch folds pending
+        // signals into the message queue, so "already has something to see" is
+        // queued messages OR pending signals.
+        let has_work = self
+            .table
+            .get(erl_pid)
+            .map(|p| !p.inbox.message_is_empty() || p.has_pending_signals())
+            .unwrap_or(false);
+        if has_work {
+            if let Some(proc) = self.table.get_mut(erl_pid) {
+                proc.status = ProcessStatus::Runnable;
+            }
+            self.sync_task_priority(erl_pid);
+            self.pool.reenqueue(erl_pid.clone());
+            return RunResult::Yielded(erl_pid.clone());
+        }
+
+        {
+            let (proc, pending_dist_roots) = self.table.get_mut_with_pending_dist_roots(erl_pid);
+            let task = self.pool.get_task_mut(erl_pid);
+            if let (Some(proc), Some(task)) = (proc, task) {
+                let hook = ForceCloseResourceDropHook;
+                // Drop the dead tail of the X bank (see `live_x`) so the sweep
+                // can actually reclaim it.
+                for x in task.interp.x_regs.iter_mut().skip(live_x) {
+                    *x = Term::nil();
+                }
+                let mut roots = dreamvm_gc::Rootset::with_capacity(
+                    task.interp.x_regs.len()
+                        + task.interp.y_stack.len()
+                        + pending_dist_roots.len()
+                        + 4,
+                );
+                roots.extend(task.interp.x_regs.iter_mut());
+                // `hibernate/3` discarded the stack, so this is empty there;
+                // `hibernate/0` KEEPS it, and OTP's hibernate sweep copies the
+                // live stack (`erl_gc.c:1013`), so it must be rooted.
+                roots.extend(task.interp.y_stack.iter_mut());
+                for (k, v) in task.interp.pdict.iter_mut() {
+                    roots.push(k);
+                    roots.push(v);
+                }
+                roots.push(&mut task.interp.caught_stacktrace);
+                roots.extend(proc.inbox.roots_mut());
+                // Dist-churn UAF fix: a process can `! RemotePid` then hibernate,
+                // leaving the payload queued for a daemon-loop drain that has not
+                // run yet. Same rationale as the slot-boundary GC.
+                roots.extend(pending_dist_roots);
+
+                // K3 residual: the hibernate full-sweep charges reductions. OTP
+                // `erts_garbage_collect_hibernate` (`erl_gc.c:1098-1102`) calls
+                // `BUMP_REDS(p, gc_cost(final_size, final_size))`;
+                // `hibernate_reduction_cost` reproduces that over `total_kept`.
+                let stats = proc.heap.hibernate_roots(&mut roots, Some(&hook));
+                let hib_reds = stats.hibernate_reduction_cost();
+                if hib_reds > 0 {
+                    let scaled = (hib_reds as u64)
+                        .saturating_mul(LatencyPolicy::COST_MULTIPLIER_NUMERATOR as u64)
+                        / LatencyPolicy::COST_MULTIPLIER_DENOMINATOR as u64;
+                    proc.reductions = proc.reductions.saturating_add(scaled);
+                }
+                // Parked as `Waiting`, not a distinct `Hibernated` status: OTP
+                // exposes no separate hibernated status to Erlang
+                // (`process_info(Pid, status)` answers `waiting`), and reusing
+                // `Waiting` reuses the message/signal wake machinery verbatim.
+                proc.status = ProcessStatus::Waiting;
+            }
+        }
+
+        self.pool.park(erl_pid);
+        // Signal-arrived-while-running race, exactly as the `WaitingForMessage`
+        // arm handles it: a signal can land during the tail of this slot, after
+        // the guard above read an empty queue.
+        if self.unpark_if_pending_signals(erl_pid) {
+            return RunResult::Yielded(erl_pid.clone());
+        }
+        RunResult::Waiting(erl_pid.clone())
     }
 
     /// Arm a tokio task that fires the daemon's idle-wake `Notify` after

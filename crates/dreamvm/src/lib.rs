@@ -2950,6 +2950,43 @@ mod tests {
     }
 
     #[test]
+    fn hibernate_reclaims_the_heap_and_never_wedges_on_a_queued_message() {
+        // The two duties `erts_hibernate` (`beam_common.c:1568`) owes the caller,
+        // for BOTH spellings -- `erlang:hibernate/3` (the BIF) and
+        // `erlang:hibernate/0` (the OTP-28+ `i_hibernate` instruction, which
+        // calls the very same `erts_hibernate`):
+        //
+        //   1. THE SHRINK -- the full-sweep through
+        //      `erts_garbage_collect_hibernate` (`erl_gc.c:973`). DREAM's
+        //      `hibernate/0` did not do it AT ALL, so an idle process reclaimed
+        //      nothing. This is not a nicety: OTP 29's `gen_server:loop_hibernate`
+        //      (`gen_server.erl:2337`) calls `erlang:hibernate/0`, so EVERY idle
+        //      `{noreply, State, hibernate}` server -- every Phoenix channel,
+        //      every idle LiveView -- held its whole working set forever.
+        //
+        //   2. THE NON-EMPTY-MAILBOX GUARD -- OTP shrinks only
+        //      `if (!erts_proc_sig_fetch(c_p))` and otherwise stays runnable.
+        //      DREAM parked unconditionally, and a park with a message ALREADY
+        //      in the mailbox is a permanent wedge (the send that would have
+        //      woken it has already happened). Both arities hung; both now
+        //      resume.
+        //
+        // The fixture self-asserts against OTP 29.0.1 (verified green there) and
+        // is deliberately OTP-module-free, so it runs on a bare VM.
+        let mut vm = Vm::new();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("hibernate_reclaim"))
+            .expect("hibernate_reclaim.beam must load");
+        let result = vm
+            .run_scheduled("hibernate_reclaim", "probe", &[])
+            .expect("hibernate_reclaim:probe/0 must complete without error");
+        assert!(
+            matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
+            "hibernate_reclaim:probe/0 must return `ok` (it returns `ok` only if the \
+             shrink AND the non-empty-mailbox guard hold for hibernate/0 AND /3); got {result:?}"
+        );
+    }
+
+    #[test]
     fn statem_call_timeout_async_call_timeout_and_req_resp_match_otp() {
         // call-timeout-mid-processing + the async request/response surface.
         //
