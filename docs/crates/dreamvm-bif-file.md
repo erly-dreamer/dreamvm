@@ -200,21 +200,12 @@ The resolution chain (matching OTP exactly):
   `PRIMITIVE_UTF8_CHECK` branch). `utf8` on a UTF-8 Linux locale, `latin1`
   otherwise. Defaults to `utf8` when no locale variable is set.
 
-`dreamvm-config` parses the flag into a `FilenameEncoding` and the daemon's
-`configure_vm_flags` installs the resolved value via
-`dreamvm_bif_file::set_native_name_encoding` (a process-global, mirroring how
-ERTS keeps the encoding in one static). For `+fnl`/`+fnu` it installs the
-concrete value; for `+fna` and the no-flag case it leaves the override unset
-so the BIF runs the locale probe -- byte-identical to today's behaviour, so
-the default is unchanged (BEAM-compat, ADR 0008).
-
-**Residual (parsed, not honored): the `w|i|e` warning-mode suffix.** OTP's
-`+fnu{w|i|e}` / `+fna{w|i|e}` suffix selects how *wrongly-coded* filenames are
-reported (warn / ignore / error) -- a separate channel from the encoding. The
-suffix is parsed (so the flag is recognised, not warned-as-unknown) and
-discarded; DREAM does not yet surface the wrongly-coded-name warning channel
-(see the `list_dir/1` undecodable-name skip residual below). The base encoding
-`native_name_encoding/0` reports is fully honored.
+`dreamvm-config` parses the flags and the daemon installs both policies on the
+target scheduler's per-VM `VmSettings`. For `+fnl`/`+fnu` it installs the
+concrete encoding; for `+fna` and the no-flag case it leaves the override unset
+so the BIF runs the locale probe. The `w|i|e` suffix selects warn-and-skip,
+silent skip, or `{error, {no_translation, RawName}}` for an undecodable entry.
+Two VMs in one process may use different policies.
 
 ### `{time, bogus}` badarg parity + chrono removal
 

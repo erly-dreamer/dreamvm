@@ -76,6 +76,8 @@ becomes a priority.
   schedulers. See below.
 - `connect_queue` module: the owned per-VM `ConnectState` used by BIF and native
   `net_kernel` producers and by the distribution driver. See below.
+- `vm_settings` module: VM-owned scalar policies shared by synchronous BIF
+  crates. See below.
 - `cross_sched` module (multi-scheduler R1, v0.6): the cross-scheduler signal
   payload `CrossSchedSignal` (the transport envelope for a send/signal to a
   process owned by another scheduler: `Send`, `Link`, `Unlink`, `Monitor`,
@@ -258,6 +260,19 @@ The module remains sans-IO. `ConnectReq` carries an optional type-erased reply
 callback; the layer that owns the caller supplies either its Tokio oneshot or
 its substrate reply path. The distribution driver invokes that callback after
 the dial completes.
+
+## `vm_settings` -- BEAM-visible scalar policies
+
+`VmSettings` owns filename encoding and warning behavior, standard-I/O
+encoding, printable range, legacy warning mapping, and error-logger format
+depth. `VmRegistries` owns one `Arc<VmSettings>` and synchronizes the settings
+thread-local whenever it installs or clears the current VM. BIF readers use a
+borrowed closure accessor, avoiding an atomic `Arc` refcount operation on the
+formatting hot path. The process-wide fallback is only for standalone tests
+that call BIFs without a scheduler.
+
+The CLI seeds an explicit scheduler handle. Host standard file descriptors and
+the tracing subscriber do not live here; they remain process-wide brokers.
 
 ## `inet_async_inbox` / `os_signal_inbox` -- single-buffer event inboxes
 

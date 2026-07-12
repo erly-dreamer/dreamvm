@@ -404,7 +404,7 @@ pub fn format_to_string(format: &Term, args: &Term) -> Result<String, Exception>
 /// `~p`/`~P` always format as Latin-1 regardless. erly-io-lib does that routing
 /// internally, so DREAM just hands it the resolved range. Splitting this out
 /// keeps the range an explicit input the differential tests can pin without
-/// touching the process-global.
+/// touching VM state.
 fn render_with_range(
     format: &Term,
     args: &Term,
@@ -476,75 +476,65 @@ enum OutputEncoding {
 // how `dreamvm-bif-file::set_native_name_encoding` installs the `+fn*`-resolved
 // filename encoding. When the daemon installs nothing (unit tests, an
 // unresolved probe) the default stays `latin1` -- the conservative OTP value
-// for the POSIX / no-locale case.
-use std::sync::atomic::{AtomicU8, Ordering};
-
-const STDIO_DEFAULT_LATIN1: u8 = 0;
-const STDIO_DEFAULT_UNICODE: u8 = 1;
-static STDIO_DEFAULT_ENCODING: AtomicU8 = AtomicU8::new(STDIO_DEFAULT_LATIN1);
+// for the POSIX / no-locale case. The policy lives on the current VM's
+// `VmSettings`; the underlying host file descriptors remain process-wide.
 
 /// Install the boot-resolved standard_io / standard_error default encoding.
 ///
-/// Called once on the daemon boot path after the host locale codeset is probed
-/// (see `dreamvm-cli`'s boot-time locale resolution). `unicode` is installed
-/// only when the active, *installed* locale's codeset is UTF-8 -- matching OTP's
-/// `prim_tty:unicode/1` gate. Idempotent and safe to call before scheduler
-/// threads spawn.
+/// This compatibility setter serves standalone callers and direct BIF tests;
+/// the live daemon seeds its target scheduler's VM settings explicitly.
+/// `unicode` is installed only when the active, *installed* locale's codeset is
+/// UTF-8, matching OTP's `prim_tty:unicode/1` gate.
 pub fn set_stdio_default_encoding_unicode(unicode: bool) {
-    STDIO_DEFAULT_ENCODING.store(
-        if unicode {
-            STDIO_DEFAULT_UNICODE
+    use dreamvm_resources::vm_settings::StdioEncoding;
+    dreamvm_resources::vm_settings::with_current_or_fallback(|settings| {
+        settings.set_stdio_encoding(if unicode {
+            StdioEncoding::Unicode
         } else {
-            STDIO_DEFAULT_LATIN1
-        },
-        Ordering::Relaxed,
-    );
+            StdioEncoding::Latin1
+        });
+    });
 }
 
 // Node-wide printable-character range (`+pc latin1|unicode`), surfaced by
 // `io:printable_range/0` and consulted by the `~tp`/`~tP` string-vs-list
 // heuristic. OTP fixes this once at boot from the `+pc` emulator flag and
 // defaults to `latin1` (`erts/emulator/beam/erl_init.c`). DREAM's BIFs are pure
-// functions with no boot-config handle, so the resolved range lives in this
-// process-global the daemon sets at boot -- mirroring `STDIO_DEFAULT_ENCODING`
-// above and `dreamvm-bif-file::set_native_name_encoding`.
-const PRINTABLE_RANGE_LATIN1: u8 = 0;
-const PRINTABLE_RANGE_UNICODE: u8 = 1;
-static PRINTABLE_RANGE: AtomicU8 = AtomicU8::new(PRINTABLE_RANGE_LATIN1);
+// functions that resolve the current VM's `VmSettings`, shared by all
+// schedulers in that VM.
 
 /// Install the boot-resolved printable range (`+pc latin1|unicode`).
 ///
-/// Called once on the daemon boot path after the `+pc` flag is parsed. `unicode`
-/// widens the `~tp`/`~tP` printable-list heuristic to the full Unicode set;
-/// `latin1` (the OTP default, and the value when no `+pc` flag is given) keeps
-/// it Latin-1. Idempotent and safe to call before scheduler threads spawn.
+/// This compatibility setter serves standalone callers and direct BIF tests;
+/// the live daemon seeds its target scheduler's VM settings explicitly.
+/// `unicode` widens the `~tp`/`~tP` printable-list heuristic to the full Unicode
+/// set; `latin1` keeps it Latin-1.
 pub fn set_printable_range_unicode(unicode: bool) {
-    PRINTABLE_RANGE.store(
-        if unicode {
-            PRINTABLE_RANGE_UNICODE
+    use dreamvm_resources::vm_settings::PrintableRange as VmPrintableRange;
+    dreamvm_resources::vm_settings::with_current_or_fallback(|settings| {
+        settings.set_printable_range(if unicode {
+            VmPrintableRange::Unicode
         } else {
-            PRINTABLE_RANGE_LATIN1
-        },
-        Ordering::Relaxed,
-    );
+            VmPrintableRange::Latin1
+        });
+    });
 }
 
-/// The node-wide printable range. `Latin1` until the daemon installs a `+pc
-/// unicode` resolution (the OTP default).
+/// The current VM's printable range. `Latin1` until its boot path installs a
+/// `+pc unicode` resolution.
 fn host_printable_range() -> PrintableRange {
-    match PRINTABLE_RANGE.load(Ordering::Relaxed) {
-        PRINTABLE_RANGE_UNICODE => PrintableRange::Unicode,
-        _ => PrintableRange::Latin1,
+    match dreamvm_resources::vm_settings::with_current_or_fallback(|s| s.printable_range()) {
+        dreamvm_resources::vm_settings::PrintableRange::Unicode => PrintableRange::Unicode,
+        dreamvm_resources::vm_settings::PrintableRange::Latin1 => PrintableRange::Latin1,
     }
 }
 
-/// The boot-installed standard_io / standard_error default encoding. `latin1`
-/// until the daemon installs the locale-resolved value (the OTP default for the
-/// POSIX / no-locale / unresolved case).
+/// The current VM's standard_io / standard_error default encoding. `latin1`
+/// until its boot path installs the locale-resolved value.
 fn stdio_default_encoding() -> OutputEncoding {
-    match STDIO_DEFAULT_ENCODING.load(Ordering::Relaxed) {
-        STDIO_DEFAULT_UNICODE => OutputEncoding::Unicode,
-        _ => OutputEncoding::Latin1,
+    match dreamvm_resources::vm_settings::with_current_or_fallback(|s| s.stdio_encoding()) {
+        dreamvm_resources::vm_settings::StdioEncoding::Unicode => OutputEncoding::Unicode,
+        dreamvm_resources::vm_settings::StdioEncoding::Latin1 => OutputEncoding::Latin1,
     }
 }
 
@@ -1512,9 +1502,8 @@ pub fn bif_io_put_chars_1(
 /// governs the `~tp`/`~tP` string-vs-list detection (`io_lib:printable_list/1`)
 /// and `Elixir.Inspect.Algebra`.
 ///
-/// DREAM wires the `+pc` flag through the node-wide [`host_printable_range`]
-/// global the daemon installs at boot ([`set_printable_range_unicode`]); the BIF
-/// reports it. With no `+pc` flag the global stays `latin1`, keeping `~p` output
+/// DREAM wires the `+pc` flag through the current VM's settings; the BIF reports
+/// it through [`host_printable_range`]. With no `+pc` flag it stays `latin1`, keeping `~p` output
 /// (logs, error reports, crash dumps) byte-for-byte OTP-faithful.
 #[dreamvm_bif_macro::bif(module = "io", name = "printable_range", arity = 0, cost = 1)]
 pub fn bif_io_printable_range_0() -> Result<Term, Exception> {
@@ -2546,17 +2535,16 @@ mod tests {
         format_to_string(&estr(f), &elist(args))
     }
 
-    /// Render under an explicit host [`PrintableRange`], bypassing the
-    /// process-global. Lets the `+pc` differential tests pin both ranges without
+    /// Render under an explicit host [`PrintableRange`], bypassing VM settings.
+    /// Lets the `+pc` differential tests pin both ranges without
     /// mutating shared state (and thus without serialising against other tests).
     fn fmt_range(f: &str, args: Vec<Term>, range: PrintableRange) -> Result<String, Exception> {
         render_with_range(&estr(f), &elist(args), range)
     }
 
-    // Serialises the tests that read or write the node-wide `PRINTABLE_RANGE`
-    // global. Without it, a test that flips the range to `unicode` could race a
-    // sibling asserting the `latin1` default on another thread. Range-independent
-    // formatting tests (ASCII, integers) do not touch the global and need no
+    // Serialises direct tests that read or write the standalone fallback
+    // settings. Production schedulers each install their own VM handle.
+    // Range-independent formatting tests do not touch the fallback and need no
     // lock. `into_inner` shrugs off a poisoned lock so one panicking test does
     // not cascade-fail the rest (the original panic is the real signal).
     static RANGE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -2775,18 +2763,18 @@ mod tests {
     }
 
     #[test]
-    fn printable_range_global_round_trip() {
-        // The node-wide global drives both `io:printable_range/0` and the
-        // wired `format_to_string` path (what the BIF bodies call). Set unicode,
-        // assert it surfaces, restore latin1 before releasing the lock so the
-        // default-asserting siblings see `latin1`.
+    fn printable_range_current_vm_round_trip() {
+        // The current VM setting drives both `io:printable_range/0` and the
+        // wired `format_to_string` path (what the BIF bodies call). Standalone
+        // tests share the fallback setting, so restore latin1 before releasing
+        // the lock and avoid disturbing default-asserting siblings.
         let _guard = lock_range();
         let greek = || elist(vec![Term::from(945i64), Term::from(946i64)]);
 
         set_printable_range_unicode(true);
         assert_eq!(bif_io_printable_range_0_inner().unwrap(), atom("unicode"));
         assert_eq!(fmt("~tp", vec![greek()]).unwrap(), "\"\u{3b1}\u{3b2}\"");
-        // Plain ~p still ignores the range under the unicode global.
+        // Plain ~p still ignores the range under the Unicode VM setting.
         assert_eq!(fmt("~p", vec![greek()]).unwrap(), "[945,946]");
 
         set_printable_range_unicode(false);

@@ -1250,6 +1250,7 @@ dependencies = [
  "dreamvm-bif-traits",
  "dreamvm-code-server",
  "dreamvm-error",
+ "dreamvm-resources",
  "dreamvm-term",
  "erly-crashdump",
  "erly-crashdump-encode",

@@ -169,6 +169,11 @@ pub struct VmRegistries {
     /// resolve its requests.
     pub connect_state: Arc<dreamvm_resources::connect_queue::ConnectState>,
 
+    /// BEAM-visible scalar policies fixed at boot or refreshed from application
+    /// environment. Synchronous BIFs reach this handle through the current-VM
+    /// installation; off-slot boot code receives an explicit clone.
+    pub settings: Arc<dreamvm_resources::vm_settings::VmSettings>,
+
     /// The `erts_debug:breakpoint/2` reroute set: modules whose calls reroute
     /// to `error_handler:breakpoint/3`. Replaces `breakpoint.rs`'s
     /// `static REG: OnceLock<RwLock<HashSet<Atom>>>`. OTP source:
@@ -570,6 +575,7 @@ impl VmRegistries {
             node_flag_queue: std::sync::Mutex::new(Vec::new()),
             disconnect_queue: std::sync::Mutex::new(Vec::new()),
             connect_state: Arc::new(dreamvm_resources::connect_queue::ConnectState::new()),
+            settings: Arc::new(dreamvm_resources::vm_settings::VmSettings::new()),
             breakpoints: RwLock::new(HashSet::new()),
             interpreted_count: AtomicUsize::new(0),
             debugger: RwLock::new(None),
@@ -680,6 +686,7 @@ thread_local! {
 /// clone -- each Scheduler holds its own and installs the same `Arc`
 /// every slot.
 pub fn set_current_vm(vm: Arc<VmRegistries>) {
+    dreamvm_resources::vm_settings::set_current(Arc::clone(&vm.settings));
     CURRENT_VM.with(|c| *c.borrow_mut() = Some(vm));
 }
 
@@ -690,6 +697,7 @@ pub fn set_current_vm(vm: Arc<VmRegistries>) {
 /// off-slot BIF readers fall back to [`fallback_registries`].
 pub fn clear_current_vm() {
     CURRENT_VM.with(|c| *c.borrow_mut() = None);
+    dreamvm_resources::vm_settings::clear_current();
 }
 
 /// The slot-scoped per-VM registries, if a scheduler slot is currently
@@ -760,4 +768,33 @@ pub fn with_current_or_fallback<R>(f: impl FnOnce(&VmRegistries) -> R) -> R {
 /// not share it.
 pub fn spawn_defaults_snapshot() -> dreamvm_process::SpawnDefaults {
     with_current_or_fallback(|vm| vm.spawn_defaults.get())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_and_scalar_settings_slots_move_together() {
+        let a = Arc::new(VmRegistries::new());
+        let b = Arc::new(VmRegistries::new());
+
+        set_current_vm(Arc::clone(&a));
+        assert!(Arc::ptr_eq(&current_vm().expect("current VM A"), &a));
+        assert!(Arc::ptr_eq(
+            &dreamvm_resources::vm_settings::current().expect("current settings A"),
+            &a.settings
+        ));
+
+        set_current_vm(Arc::clone(&b));
+        assert!(Arc::ptr_eq(&current_vm().expect("current VM B"), &b));
+        assert!(Arc::ptr_eq(
+            &dreamvm_resources::vm_settings::current().expect("current settings B"),
+            &b.settings
+        ));
+
+        clear_current_vm();
+        assert!(current_vm().is_none());
+        assert!(dreamvm_resources::vm_settings::current().is_none());
+    }
 }

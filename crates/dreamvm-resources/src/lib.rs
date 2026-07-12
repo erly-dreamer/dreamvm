@@ -67,6 +67,7 @@ mod resource_ref;
 pub mod resource_registry;
 pub mod socket_delivery;
 pub mod socket_io_accounting;
+pub mod vm_settings;
 
 pub use build_info::{BuildInfo, NativeCrate, build_info, set_build_info};
 pub use cancel::{CancelOnDrop, CancelToken};

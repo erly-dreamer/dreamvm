@@ -16390,7 +16390,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     /// Mirror the live `error_logger_format_depth` kernel-env value from
-    /// `ac_tab` into the `dreamvm-logging` backend singleton that
+    /// `ac_tab` into the current VM's scalar settings, read by
     /// `error_logger:get_format_depth/0` and `error_logger:limit_term/1` read.
     ///
     /// OTP reads this env *live* on every crash report --
@@ -16408,14 +16408,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// `application:set_env(kernel, error_logger_format_depth, N)` takes effect
     /// on the next report. DREAM serves both as native BIFs in `dreamvm-logging`
     /// (they run even when `error_logger.beam` is not loaded), and the `BifFn`
-    /// calling convention carries no ETS handle, so the reader consults a
-    /// process-global singleton. The live env lives in the `ac_tab` ETS table,
+    /// calling convention carries no ETS handle, so the reader consults the
+    /// scheduler-installed settings handle. The live env lives in the `ac_tab` ETS table,
     /// reachable from this (interp) layer but not from `dreamvm-logging`. This
     /// refresh -- run just before either reader dispatches -- pushes the current
-    /// `ac_tab` value into that singleton so the read reflects it.
+    /// `ac_tab` value into that VM's settings so the read reflects it.
     ///
     /// When `ac_tab` is absent (no application_controller booted; unit-test
-    /// paths) the singleton is left at its boot-seeded value: the CLI seeds it
+    /// paths) the setting is left at its boot-seeded value: the CLI seeds it
     /// from `sys.config` at boot, so the pre-AC / no-AC read is already correct.
     ///
     /// The clamp (`max(10, Depth)`) and the `unlimited` (`None`) mapping are

@@ -152,7 +152,7 @@ pub fn bif_dream_internal_emit_log_event_1(log_event: Term) -> Result<Term, Exce
 /// `error_logger:get_format_depth/0` -> `unlimited | pos_integer()`.
 ///
 /// Reads the `error_logger_format_depth` kernel-env value from the
-/// process-global backend (seeded at boot by the CLI after consuming
+/// current VM settings (seeded at boot by the CLI after consuming
 /// `sys.config`).  Applies OTP's exact clamp: when the env value is an
 /// integer, return `max(10, Depth)`; when absent or non-integer, return the
 /// atom `unlimited`.
@@ -168,8 +168,8 @@ pub fn bif_dream_internal_emit_log_event_1(log_event: Term) -> Result<Term, Exce
 ///
 /// DREAM reads from `backend::format_depth()` rather than `application:get_env`
 /// directly because the `BifFn` calling convention carries no ETS / process
-/// handle.  The boot path (CLI) pushes the kernel-env value into the backend
-/// singleton immediately after seeding `sys.config`, so the BIF sees the live
+/// handle. The boot path seeds the target scheduler's settings immediately
+/// after consuming `sys.config`, so the BIF sees the live
 /// value for any user configuration and `unlimited` before the env is set
 /// (the OTP default).
 #[dreamvm_bif_macro::bif(
@@ -511,34 +511,18 @@ mod limit {
     }
 }
 
-/// The node-wide `error_logger` warning-map mode, set from the `+W` emulator
-/// flag at node boot and read back by `error_logger:warning_map/0`. Mirrors
-/// OTP's `erts_error_logger_warnings` C global (`erl_init.c`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WarningMapMode {
-    /// `+W w` / default -- warnings stay `warning`.
-    Warning,
-    /// `+W i` -- warnings are mapped to `info`.
-    Info,
-    /// `+W e` -- warnings are mapped to `error`.
-    Error,
-}
+/// The current VM's `error_logger` warning-map mode, set from the `+W` emulator
+/// flag at VM boot and read back by `error_logger:warning_map/0`.
+pub use dreamvm_resources::vm_settings::WarningMapMode;
 
-/// Process-global warning-map mode. `0` = `warning` (OTP default), `1` =
-/// `info`, `2` = `error`. Set once at node boot from `+W`; default `warning`
-/// matches `erts_error_logger_warnings = am_warning`.
-static WARNING_MAP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-/// Install the `+W` warning-map mode so `error_logger:warning_map/0` reports it.
-/// Called once at node boot (`configure_vm_flags`). Without a `+W` flag the
-/// default (`warning`) is left untouched.
+/// Compatibility setter for standalone callers and direct BIF tests.
+///
+/// The CLI boot path writes its explicit target scheduler's settings directly.
+/// Without a `+W` flag the default (`warning`) is left untouched.
 pub fn set_warning_map(mode: WarningMapMode) {
-    let code = match mode {
-        WarningMapMode::Warning => 0,
-        WarningMapMode::Info => 1,
-        WarningMapMode::Error => 2,
-    };
-    WARNING_MAP.store(code, std::sync::atomic::Ordering::Relaxed);
+    dreamvm_resources::vm_settings::with_current_or_fallback(|settings| {
+        settings.set_warning_map(mode);
+    });
 }
 
 /// `error_logger:warning_map/0` -> `warning` | `info` | `error`.
@@ -550,19 +534,20 @@ pub fn set_warning_map(mode: WarningMapMode) {
 /// emulator flag (`erts/emulator/beam/erl_init.c::erl_start` `case 'W'`),
 /// defaulting to `am_warning` (`erl_init.c:1352`).
 ///
-/// DREAM threads the parsed `+W` flag into [`set_warning_map`] at node boot
-/// (`configure_vm_flags`); this reads it back. With no `+W` the default is
-/// `warning`.
+/// DREAM stores the parsed `+W` flag in the target VM's settings at boot; this
+/// reads it back. With no `+W` the default is `warning`.
 ///
 /// Called by `error_logger:maybe_map_warnings/3` (`error_logger.erl:332`)
 /// when a warning-level event is routed through the legacy gen_event path:
 /// `+W e` makes warnings render as `error` reports, `+W i` as `info`.
 #[dreamvm_bif_macro::bif(module = "error_logger", name = "warning_map", arity = 0, cost = 1)]
 pub fn bif_error_logger_warning_map_0() -> Result<Term, Exception> {
-    let name: &[u8] = match WARNING_MAP.load(std::sync::atomic::Ordering::Relaxed) {
-        1 => b"info",
-        2 => b"error",
-        _ => b"warning",
+    let name: &[u8] = match dreamvm_resources::vm_settings::with_current_or_fallback(|settings| {
+        settings.warning_map()
+    }) {
+        WarningMapMode::Info => b"info",
+        WarningMapMode::Error => b"error",
+        WarningMapMode::Warning => b"warning",
     };
     Ok(Term::atom(Atom::from_utf8(name).expect("static atom")))
 }
@@ -949,8 +934,8 @@ mod tests {
     ///
     /// OTP `erl_init.c:1352` sets the default to `am_warning`; `+W <w|i|e>`
     /// (`erl_init.c` `case 'W'`) maps it to `warning`/`info`/`error`, returned
-    /// by `erl_bif_info.c:4327`. Single test (shared process-global state) that
-    /// restores the default so no sibling test observes a stale mode.
+    /// by `erl_bif_info.c:4327`. This direct test uses the standalone fallback
+    /// settings and restores its default.
     #[test]
     fn warning_map_tracks_plus_w_flag() {
         assert_eq!(warning_map_atom(), "warning", "default is warning (no +W)");

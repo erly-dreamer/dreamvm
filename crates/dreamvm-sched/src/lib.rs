@@ -1155,6 +1155,11 @@ impl Scheduler {
         Arc::clone(&self.env.vm_registries.connect_state)
     }
 
+    /// BEAM-visible scalar settings owned by this VM.
+    pub fn vm_settings(&self) -> Arc<dreamvm_resources::vm_settings::VmSettings> {
+        Arc::clone(&self.env.vm_registries.settings)
+    }
+
     /// Clone this VM's process spawn-default store.
     pub fn spawn_defaults_store(&self) -> Arc<dreamvm_process::SpawnDefaultsStore> {
         Arc::clone(&self.env.spawn_defaults)

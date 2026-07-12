@@ -125,7 +125,8 @@ defects and warts.
 - **Multiple persistent VMs in one Rust process are not isolated yet.** Most
   scheduler state is per VM, and process spawn defaults are now isolated across
   runtime-owned `SpawnDefaultsStore` instances. Distribution connect queues are
-  also per VM. Other BEAM-visible settings, logging and import diagnostics,
+  also per VM. Filename/stdio/printable and legacy error-logger policies are
+  per VM as well. Other system flags, the logging backend and import diagnostics,
   signal delivery, statistics baselines, I/O metrics, and TLS cache state
   remain process-global. Separate
   `nonode@nohost` instances can also mint indistinguishable pid identities if a

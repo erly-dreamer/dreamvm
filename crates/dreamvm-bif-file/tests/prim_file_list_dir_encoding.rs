@@ -16,7 +16,7 @@
 //! per BYTE (`[195, 169]`), not collapsed to the single code point `233` -- the
 //! ERTS `+fnl` `erts_bin_bytes_to_list` path.
 //!
-//! `set_native_name_encoding` is a process-global, so the whole encoding
+//! These direct BIF calls use the standalone fallback settings, so the encoding
 //! lifecycle runs inside one serial test to keep ordering deterministic without
 //! a mutex (mirrors `native_name_encoding.rs`). The test is Unix-only: it needs
 //! a raw non-UTF-8 byte name, which only the Unix `OsStrExt` bytes path can
@@ -232,7 +232,7 @@ fn list_dir_honours_the_filename_encoding_for_undecodable_names() {
         );
     }
 
-    // Restore the process-global defaults for any sibling test ordering.
+    // Restore fallback defaults for any sibling test ordering.
     set_filename_warning_mode(None);
     set_native_name_encoding(None);
 }

@@ -47,12 +47,6 @@ struct Backend {
     handler_configs: RwLock<Vec<(String, Threshold)>>,
     /// The bounded ring buffer of recent rendered events.
     ring: Mutex<RingBuffer>,
-    /// The kernel `error_logger_format_depth` env value, seeded at boot by the
-    /// CLI after reading `sys.config`.  `None` = `unlimited` (the OTP default).
-    /// OTP applies `max(10, Depth)` when the value is an integer.
-    ///
-    /// OTP source: `lib/kernel/src/error_logger.erl:get_format_depth/0`.
-    format_depth: Mutex<Option<i64>>,
 }
 
 impl Backend {
@@ -62,7 +56,6 @@ impl Backend {
             module_levels: RwLock::new(Vec::new()),
             handler_configs: RwLock::new(Vec::new()),
             ring: Mutex::new(RingBuffer::with_capacity(capacity)),
-            format_depth: Mutex::new(None),
         }
     }
 }
@@ -172,20 +165,19 @@ pub fn unregister_handler_config(id: &str) -> bool {
     handlers.len() != before
 }
 
-/// Push the `error_logger_format_depth` kernel-env value into the global backend.
+/// Set `error_logger_format_depth` on the VM active on this thread.
 ///
-/// Called by the CLI boot path after reading the `kernel` app env from
-/// `sys.config`.  Pass `Some(d)` when the env key is present and is an
-/// integer; pass `None` when it is absent or non-integer (the OTP default
-/// `unlimited` case).
+/// Compatibility setter for callers already executing in a current-VM slot.
+/// The CLI boot path writes its explicit target scheduler's settings directly.
+/// Pass `Some(d)` when the env key is present and is an integer; pass `None`
+/// when it is absent or non-integer (the OTP default `unlimited` case).
 ///
 /// OTP source: `lib/kernel/src/error_logger.erl:get_format_depth/0` -- reads
 /// `application:get_env(kernel, error_logger_format_depth, unlimited)`.
 pub fn set_format_depth(depth: Option<i64>) {
-    *backend()
-        .format_depth
-        .lock()
-        .expect("logger format_depth lock poisoned") = depth;
+    dreamvm_resources::vm_settings::with_current_or_fallback(|settings| {
+        settings.set_format_depth(depth);
+    });
 }
 
 /// The current `error_logger_format_depth` setting.
@@ -194,10 +186,7 @@ pub fn set_format_depth(depth: Option<i64>) {
 /// in OTP terms).  A `Some(d)` value has already been clamped by the boot path
 /// to `max(10, d)` per OTP's `error_logger.erl:get_format_depth/0`.
 pub(crate) fn format_depth() -> Option<i64> {
-    *backend()
-        .format_depth
-        .lock()
-        .expect("logger format_depth lock poisoned")
+    dreamvm_resources::vm_settings::with_current_or_fallback(|settings| settings.format_depth())
 }
 
 /// The effective threshold for a module: its override if set, else primary.

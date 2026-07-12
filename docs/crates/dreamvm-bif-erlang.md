@@ -724,8 +724,10 @@ default `+pc latin1`, `~tp` (the `t`/unicode modifier) is also latin1 because
 its `io_lib_pretty` clause defers to `io:printable_range/0`. The detection had
 been over-eager (any valid Unicode codepoint rendered as a string); fixed to
 the latin1 default. `io:printable_range/0` returns `latin1` to match (no `+pc`
-flag is wired -- a `+pc unicode` runtime flag is a follow-up; the
-latin1-vs-unicode predicate split is already in place in `erly-io-lib`).
+flag). `+pc unicode` switches the current VM's policy to Unicode without
+affecting another VM in the same process. Standard I/O's locale-resolved
+encoding is stored alongside it; the actual host file descriptors remain
+process-wide.
 
 **Not retired in this chunk.** `dreamvm-term::float_fmt` still backs the
 `Display for Term` impl (`Term::fmt -> display_term -> float_fmt::format_float`).

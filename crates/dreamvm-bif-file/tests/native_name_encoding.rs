@@ -3,9 +3,8 @@
 //!
 //! The BIF is exercised through `BIF_REGISTRY` (the real registered surface),
 //! and the override is driven through the public `set_native_name_encoding`
-//! API the daemon boot path calls. The override is a process-global, so the
-//! whole precedence lifecycle runs inside a single serial test to keep the
-//! ordering deterministic without a mutex.
+//! API retained for standalone BIF tests. Live schedulers use their VM-owned
+//! settings handle; this test drives the fallback lifecycle in one test.
 
 use dreamvm_bif_file::{BIF_REGISTRY, BifEntry, NativeNameEncoding, set_native_name_encoding};
 use dreamvm_error::NativeOutcome;

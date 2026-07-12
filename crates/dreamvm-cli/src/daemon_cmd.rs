@@ -2433,7 +2433,7 @@ async fn run_node(
     // `None` keeps the OTP default `unlimited`.
     // OTP source: `lib/kernel/src/error_logger.erl::get_format_depth/0`.
     let format_depth = extract_format_depth_config(&args, release_layout.as_ref());
-    dreamvm_logging::set_format_depth(format_depth);
+    scheduler.vm_settings().set_format_depth(format_depth);
     if let Some(d) = format_depth {
         tracing::info!(
             error_logger_format_depth = d,
@@ -5361,6 +5361,7 @@ fn configure_vm_flags(
         flags: collected_flags,
     };
     let (vm_flags, unknown) = parse_vm_flags(&synthetic);
+    let settings = scheduler.vm_settings();
 
     // Warn (or fail in strict mode) on unrecognised `+` flags before applying.
     // In normal mode each unknown flag is logged at WARN and the node keeps
@@ -5445,11 +5446,11 @@ fn configure_vm_flags(
     if let Some(w) = vm_flags.warning_map {
         use dreamvm_config::WarningMap;
         let mode = match w {
-            WarningMap::Warning => dreamvm_logging::WarningMapMode::Warning,
-            WarningMap::Info => dreamvm_logging::WarningMapMode::Info,
-            WarningMap::Error => dreamvm_logging::WarningMapMode::Error,
+            WarningMap::Warning => dreamvm_resources::vm_settings::WarningMapMode::Warning,
+            WarningMap::Info => dreamvm_resources::vm_settings::WarningMapMode::Info,
+            WarningMap::Error => dreamvm_resources::vm_settings::WarningMapMode::Error,
         };
-        dreamvm_logging::set_warning_map(mode);
+        settings.set_warning_map(mode);
         tracing::info!(warning_map = ?w, "+W: error_logger warning-map mode set");
     }
 
@@ -5464,21 +5465,21 @@ fn configure_vm_flags(
     // OTP's `ERL_FILENAME_UNKNOWN` auto path.
     match vm_flags.filename_encoding {
         Some(dreamvm_config::FilenameEncoding::Latin1) => {
-            dreamvm_bif_file::set_native_name_encoding(Some(
-                dreamvm_bif_file::NativeNameEncoding::Latin1,
+            settings.set_native_name_encoding(Some(
+                dreamvm_resources::vm_settings::NativeNameEncoding::Latin1,
             ));
             tracing::info!("+fnl: filename encoding set to latin1");
         }
         Some(dreamvm_config::FilenameEncoding::Utf8) => {
-            dreamvm_bif_file::set_native_name_encoding(Some(
-                dreamvm_bif_file::NativeNameEncoding::Utf8,
+            settings.set_native_name_encoding(Some(
+                dreamvm_resources::vm_settings::NativeNameEncoding::Utf8,
             ));
             tracing::info!("+fnu: filename encoding set to utf8");
         }
         Some(dreamvm_config::FilenameEncoding::Auto) => {
             // Leave the override unset: native_name_encoding/0 falls back to the
             // locale probe, OTP's ERL_FILENAME_UNKNOWN auto resolution.
-            dreamvm_bif_file::set_native_name_encoding(None);
+            settings.set_native_name_encoding(None);
             tracing::info!("+fna: filename encoding auto (locale-detected)");
         }
         None => {}
@@ -5494,20 +5495,20 @@ fn configure_vm_flags(
     // unchanged.
     match vm_flags.filename_warning_mode {
         Some(dreamvm_config::FilenameWarningMode::Warning) => {
-            dreamvm_bif_file::set_filename_warning_mode(Some(
-                dreamvm_bif_file::FilenameWarningMode::Warning,
+            settings.set_filename_warning_mode(Some(
+                dreamvm_resources::vm_settings::FilenameWarningMode::Warning,
             ));
             tracing::info!("+fn.w: filename warning mode set to warning (skip)");
         }
         Some(dreamvm_config::FilenameWarningMode::Ignore) => {
-            dreamvm_bif_file::set_filename_warning_mode(Some(
-                dreamvm_bif_file::FilenameWarningMode::Ignore,
+            settings.set_filename_warning_mode(Some(
+                dreamvm_resources::vm_settings::FilenameWarningMode::Ignore,
             ));
             tracing::info!("+fn.i: filename warning mode set to ignore (silent skip)");
         }
         Some(dreamvm_config::FilenameWarningMode::Error) => {
-            dreamvm_bif_file::set_filename_warning_mode(Some(
-                dreamvm_bif_file::FilenameWarningMode::Error,
+            settings.set_filename_warning_mode(Some(
+                dreamvm_resources::vm_settings::FilenameWarningMode::Error,
             ));
             tracing::info!("+fn.e: filename warning mode set to error (no_translation)");
         }
@@ -5521,11 +5522,11 @@ fn configure_vm_flags(
     // `~p` output (logs, crash reports) is byte-for-byte OTP-faithful.
     match vm_flags.printable_range {
         Some(dreamvm_config::PrintableRange::Unicode) => {
-            dreamvm_bif_erlang::set_printable_range_unicode(true);
+            settings.set_printable_range(dreamvm_resources::vm_settings::PrintableRange::Unicode);
             tracing::info!("+pc unicode: printable range set to unicode");
         }
         Some(dreamvm_config::PrintableRange::Latin1) => {
-            dreamvm_bif_erlang::set_printable_range_unicode(false);
+            settings.set_printable_range(dreamvm_resources::vm_settings::PrintableRange::Latin1);
             tracing::info!("+pc latin1: printable range set to latin1");
         }
         None => {}
@@ -5558,7 +5559,11 @@ fn configure_vm_flags(
     let stdio_unicode = host_locale_codeset_is_utf8();
     // (1) Rust BIF-intercept fast path (io:format/1,2 to a self-GL, getopts
     //     defaults computed Rust-side).
-    dreamvm_bif_erlang::set_stdio_default_encoding_unicode(stdio_unicode);
+    settings.set_stdio_encoding(if stdio_unicode {
+        dreamvm_resources::vm_settings::StdioEncoding::Unicode
+    } else {
+        dreamvm_resources::vm_settings::StdioEncoding::Latin1
+    });
     // (2) The headless `dreamvm_user_io` io_server (the `-noshell` standard_io /
     //     standard_error / user server) reads its default encoding from this
     //     persistent_term at start -- the same Rust->Erlang boot seam the loader
@@ -13596,6 +13601,7 @@ mod tests {
         let mut args = bare_daemon_args();
         args.erl_flags = vec!["+fnl".to_string()];
         let mut sched = test_scheduler();
+        dreamvm_bif_erlang::set_current_vm(sched.vm_registries());
         configure_vm_flags(&mut sched, &args, None).expect("+fnl must apply cleanly");
         assert_eq!(report(), "latin1", "+fnl must make the BIF report latin1");
 
@@ -13605,18 +13611,17 @@ mod tests {
         configure_vm_flags(&mut sched, &args, None).expect("+fnu must apply cleanly");
         assert_eq!(report(), "utf8", "+fnu must make the BIF report utf8");
 
-        // Restore the process-global so sibling tests see the default.
-        dreamvm_bif_file::set_native_name_encoding(None);
+        dreamvm_bif_erlang::clear_current_vm();
     }
 
     /// L3: a `sys.config` setting `error_logger_format_depth` drives the boot
-    /// wiring (`extract_format_depth_config` + `dreamvm_logging::set_format_depth`)
+    /// wiring (`extract_format_depth_config` + per-VM settings seed)
     /// so the registered `error_logger:get_format_depth/0` BIF reports the
     /// configured (clamped) value instead of the OTP default `unlimited`.
     ///
     /// OTP: `error_logger:get_format_depth/0` reads
     /// `application:get_env(kernel, error_logger_format_depth, unlimited)` and
-    /// returns `max(10, Depth)`; DREAM seeds the depth into the logging backend
+    /// returns `max(10, Depth)`; DREAM seeds the depth into the VM settings
     /// at boot and the BIF applies the clamp. This drives the real BIF through
     /// its registry after the boot wiring runs.
     #[test]
@@ -13650,11 +13655,14 @@ mod tests {
 
         let mut args = bare_daemon_args();
         args.sys_config = vec![cfg_path];
+        let sched = test_scheduler();
+        let settings = sched.vm_settings();
+        dreamvm_bif_erlang::set_current_vm(sched.vm_registries());
 
         // Boot wiring: extract from sys.config + push into the backend.
         let depth = extract_format_depth_config(&args, None);
         assert_eq!(depth, Some(30), "config value must be extracted");
-        dreamvm_logging::set_format_depth(depth);
+        settings.set_format_depth(depth);
         assert_eq!(
             report(),
             "30",
@@ -13666,20 +13674,19 @@ mod tests {
         std::fs::write(&cfg_lo, b"[{kernel, [{error_logger_format_depth, 3}]}].").unwrap();
         let mut args_lo = bare_daemon_args();
         args_lo.sys_config = vec![cfg_lo];
-        dreamvm_logging::set_format_depth(extract_format_depth_config(&args_lo, None));
+        settings.set_format_depth(extract_format_depth_config(&args_lo, None));
         assert_eq!(report(), "10", "depth below 10 must clamp to the OTP floor");
 
         // No setting -> backend default `unlimited`.
         let args_none = bare_daemon_args();
-        dreamvm_logging::set_format_depth(extract_format_depth_config(&args_none, None));
+        settings.set_format_depth(extract_format_depth_config(&args_none, None));
         assert_eq!(
             report(),
             "unlimited",
             "absent error_logger_format_depth must leave the OTP default"
         );
 
-        // Restore the process-global so sibling tests see the default.
-        dreamvm_logging::set_format_depth(None);
+        dreamvm_bif_erlang::clear_current_vm();
     }
 
     /// Unknown `+` flags produce a warn-and-continue (not an error) from

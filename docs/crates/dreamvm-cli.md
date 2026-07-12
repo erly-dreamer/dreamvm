@@ -338,11 +338,10 @@ surface is still future work.
   caller that enforces the boot-time wait.)
 
   **`error_logger_format_depth` boot wiring (v0.6).** When `sys.config`
-  carries kernel `error_logger_format_depth`, the daemon pushes the value into
-  the `dreamvm-logging` backend at boot (`extract_format_depth_config` reads it
+  carries kernel `error_logger_format_depth`, the daemon writes the value to
+  the target scheduler's `VmSettings` at boot (`extract_format_depth_config` reads it
   from the resolved sys.config sources with the same precedence as
-  `extract_sync_nodes_config`; `dreamvm_logging::set_format_depth` seeds the
-  backend singleton). The `error_logger:get_format_depth/0` BIF then reports
+  `extract_sync_nodes_config`). The `error_logger:get_format_depth/0` BIF then reports
   the configured depth -- it applies OTP's `max(10, Depth)` clamp, so an
   integer below 10 reports 10. An absent or non-integer value leaves the OTP
   default `unlimited` (OTP does not `throw` here, unlike the `sync_nodes_*`
