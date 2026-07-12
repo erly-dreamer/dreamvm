@@ -5634,6 +5634,23 @@ fn run_boot_script(
     env_tuples: &[EnvTuple],
 ) -> Result<(), DaemonError> {
     use dreamvm_code_server::parse_boot_script;
+
+    // BOOT-ORDER GUARD (v0.8 E5 Stage 1b): the native spawner MUST be installed
+    // before ANY BEAM code runs. A supervised native child (`{:dreamvm,
+    // :spawn_native, [...]}` in an Elixir tree) is evaluated during the
+    // supervisor's own init, which happens inside this function -- so an
+    // installer placed after it (as the seam originally was, sitting with the
+    // other native hosts ~200 lines below) makes EVERY supervised native child
+    // fail `notsup`, while every unit test that drives `Scheduler` directly
+    // still passes. Assert the invariant here rather than trusting comment
+    // discipline: "installed at boot" has to mean "installed before BEAM code
+    // runs."
+    debug_assert!(
+        scheduler.process_table().native_spawner().is_some(),
+        "install_native_spawner must run BEFORE run_boot_script -- a supervised \
+         native child is evaluated during its supervisor's init and would fail \
+         `notsup`"
+    );
     use dreamvm_sched::BootExecutor;
 
     let Some(raw) = &args.boot else {
