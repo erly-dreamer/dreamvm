@@ -509,30 +509,42 @@ impl ProcessSpec {
 ///
 /// The `name` is registered so a caller can address the process by name
 /// (`Node::call(name, ..)`), the same way `spawn_gen_server` registers its
-/// service name -- and, like it, a name collision is non-fatal (the process
-/// still runs, addressable by its pid), matching `gen_server:init_it`'s
-/// leniency.
+/// service name. A collision FAILS the spawn loudly (the minted pid is torn
+/// down) -- OTP's `{already_started, Pid}` posture: a silently unregistered
+/// process would let `call(name, ..)` reach a DIFFERENT process than the one
+/// just spawned.
 fn install_tier_bridge(
     sched: &mut Scheduler,
     bridge: TaskBridge,
     name: &Atom,
     link_to_parent: &Option<ErlPid>,
     trap_exit: bool,
-) -> (ErlPid, StdSender<HostOp>) {
+) -> Result<(ErlPid, StdSender<HostOp>), ChildSpawnError> {
     let (pid, host) = spawn_rust_process(bridge, SpawnOpts::default(), sched.process_table_mut());
+    let name_idx = dreamvm_term::AtomIndex::pack(name.clone(), 0, 0);
+    if sched
+        .process_table_mut()
+        .register_name(name_idx.clone(), pid.clone())
+        .is_err()
+    {
+        let holder = match sched.process_table().whereis_name(&name_idx) {
+            Some(dreamvm_process::RegName::Pid(p)) => format!("{p:?}"),
+            _ => "undefined".to_string(),
+        };
+        sched
+            .process_table_mut()
+            .exit_process(&pid, dreamvm_process::ExitReason::Normal);
+        return Err(format!("{{already_started, {holder}}}: name '{name}' is taken").into());
+    }
     if let Some(proc) = sched.process_table_mut().get_mut(&pid) {
         proc.flags.trap_exit = trap_exit;
     }
     if let Some(parent) = link_to_parent {
         sched.process_table_mut().link(&pid, parent);
     }
-    let name_idx = dreamvm_term::AtomIndex::pack(name.clone(), 0, 0);
-    let _ = sched
-        .process_table_mut()
-        .register_name(name_idx, pid.clone());
     sched.install_rust_host(Box::new(host));
     let host_op_tx = sched.host_op_sender();
-    (pid, host_op_tx)
+    Ok((pid, host_op_tx))
 }
 
 /// Build the [`SpawnChildFactory`] for an async-tier spawn: it mints the pid,
@@ -556,7 +568,7 @@ pub(crate) fn async_spawn_factory(
                 &name,
                 &link_to_parent,
                 trap_exit,
-            );
+            )?;
             let ctx = AsyncCtx {
                 pid: pid.clone(),
                 inbound: inbound_rx,
@@ -635,7 +647,7 @@ pub(crate) fn thread_spawn_factory(
                 &name,
                 &link_to_parent,
                 trap_exit,
-            );
+            )?;
             let ctx = ThreadCtx {
                 pid: pid.clone(),
                 inbound: inbound_rx,

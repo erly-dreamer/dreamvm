@@ -218,3 +218,36 @@ fn finite_init_timeout_kills_the_pid_and_reports_timeout() {
     );
     drop(vm);
 }
+
+#[test]
+fn a_tier_name_collision_fails_the_spawn_loudly() {
+    let vm = booted_vm();
+    let node = vm.node().clone();
+
+    let looper = |mut ctx: dreamvm_host_runtime::AsyncCtx| async move {
+        loop {
+            if ctx.recv::<AddReq>().await.is_none() {
+                return Ok(());
+            }
+        }
+    };
+
+    node.spawn_async(ProcessSpec::async_fn(atom("singleton"), looper))
+        .expect("first spawn");
+
+    // The second spawn under the same name must FAIL loudly (the OTP
+    // {already_started, Pid} posture) -- a silently unregistered process
+    // would let call(name, ..) reach a different process than the one
+    // this spawn returned.
+    let outcome = node.spawn_async(ProcessSpec::async_fn(atom("singleton"), looper));
+    match outcome {
+        Err(SpawnProcessError::Spawn(msg)) => {
+            assert!(
+                msg.contains("already_started"),
+                "the failure must carry already_started, got: {msg}"
+            );
+        }
+        other => panic!("expected Spawn(already_started..), got {other:?}"),
+    }
+    drop(vm);
+}

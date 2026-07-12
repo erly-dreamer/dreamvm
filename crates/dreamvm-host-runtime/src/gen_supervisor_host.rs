@@ -49,12 +49,13 @@ use std::sync::mpsc::Sender as StdSender;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_etf::dream_to_etf;
-use dreamvm_node_substrate::{DreamSubstrateTx, HostMailbox, HostOp};
+use dreamvm_node_substrate::{DreamSubstrateTx, HostMailbox, HostOp, SubstrateError};
 use dreamvm_process::{PidGenerator, SpawnOpts};
 use dreamvm_rust_process::{RustProcess, spawn_rust_process};
 use dreamvm_sched::{ChildSpawnError, Scheduler, SpawnChildRequest};
 use dreamvm_term::Term as DreamTerm;
 use erly_etf::Term as EtfTerm;
+use erly_genserver_core::GenServerError;
 use erly_node_substrate::{SubstrateEvent, try_from_down_object};
 use erly_supervisor_host_core::{
     AutoShutdown, ChildSpec, RestartStrategy, SupervisorHost, SupervisorHostError,
@@ -134,6 +135,10 @@ impl RustProcess for SupervisedSupervisor {
 /// The children are started asynchronously by the drive task (each through the
 /// scheduler spawn seam), so this returns as soon as the supervisor process is
 /// installed; a caller polling the scheduler drives the initial child spawns.
+///
+/// A `name` collision fails the start with the OTP `{already_started, Pid}`
+/// reason (the minted pid is torn down) -- a silently unregistered supervisor
+/// would let callers-by-name reach the OLD process.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_supervisor(
     sched: &mut Scheduler,
@@ -144,7 +149,7 @@ pub fn spawn_supervisor(
     auto_shutdown: AutoShutdown,
     children: Vec<SupervisedChildSpec>,
     runtime: &Handle,
-) -> ErlPid {
+) -> Result<ErlPid, GenServerError<SubstrateError>> {
     let (supervised, inbound) = SupervisedSupervisor::new();
     let (supervisor_pid, host) =
         spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut());
@@ -157,9 +162,25 @@ pub fn spawn_supervisor(
 
     if let Some(name) = name {
         let name_idx = dreamvm_term::AtomIndex::pack(name, 0, 0);
-        let _ = sched
+        if sched
             .process_table_mut()
-            .register_name(name_idx, supervisor_pid.clone());
+            .register_name(name_idx.clone(), supervisor_pid.clone())
+            .is_err()
+        {
+            let holder = match sched.process_table().whereis_name(&name_idx) {
+                Some(dreamvm_process::RegName::Pid(p)) => erly_etf::Term::Pid(p.clone()),
+                _ => erly_etf::Term::Atom(Atom::known("undefined")),
+            };
+            sched
+                .process_table_mut()
+                .exit_process(&supervisor_pid, dreamvm_process::ExitReason::Normal);
+            return Err(GenServerError::InitFailed {
+                reason: erly_etf::Term::Tuple(vec![
+                    erly_etf::Term::Atom(Atom::known("already_started")),
+                    holder,
+                ]),
+            });
+        }
     }
 
     sched.install_rust_host(Box::new(host));
@@ -193,7 +214,7 @@ pub fn spawn_supervisor(
         ),
     );
 
-    supervisor_pid
+    Ok(supervisor_pid)
 }
 
 /// Spawn one child on the scheduler thread via the [`SpawnChildRequest`]

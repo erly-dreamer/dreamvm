@@ -154,11 +154,30 @@ pub fn spawn_gen_server<G: GenServer>(
     }
 
     // Register the name atomically onto the (real, mailbox-backed) supervisor
-    // pid BEFORE init, so no peer can race a `gen_server:call` to the name.
+    // pid BEFORE init, so no peer can race a `gen_server:call` to the name. A
+    // collision FAILS the start as OTP's gen:init_it does -- init_ack carries
+    // {error, {already_started, Pid}} without running init; a silently
+    // unregistered server would let callers-by-name reach the OLD process.
     let name_idx = dreamvm_term::AtomIndex::pack(name.clone(), 0, 0);
-    let _ = sched
+    if sched
         .process_table_mut()
-        .register_name(name_idx.clone(), supervisor_pid.clone());
+        .register_name(name_idx.clone(), supervisor_pid.clone())
+        .is_err()
+    {
+        let holder = match sched.process_table().whereis_name(&name_idx) {
+            Some(dreamvm_process::RegName::Pid(p)) => erly_etf::Term::Pid(p.clone()),
+            _ => erly_etf::Term::Atom(Atom::known("undefined")),
+        };
+        sched
+            .process_table_mut()
+            .exit_process(&supervisor_pid, dreamvm_process::ExitReason::Normal);
+        return Err(GenServerError::InitFailed {
+            reason: erly_etf::Term::Tuple(vec![
+                erly_etf::Term::Atom(Atom::known("already_started")),
+                holder,
+            ]),
+        });
+    }
 
     // Run init on the caller's thread (the core's documented simplification --
     // a BYO substrate has no proc_lib pid handshake). On failure, tear the

@@ -509,3 +509,40 @@ fn init_timeout_fires_without_any_message() {
     );
     drop(rt);
 }
+
+#[test]
+fn a_name_collision_fails_the_start_with_already_started() {
+    let rt = runtime();
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+
+    let first = spawn_gen_server::<Counter>(&mut sched, atom("taken"), EtfTerm::Nil, rt.handle())
+        .expect("first start");
+
+    // OTP: gen:init_it registers and acks {error, {already_started, Pid}}
+    // without running init. The FIRST server must keep its registration --
+    // a silently unregistered second server would let callers-by-name reach
+    // the old process while holding the new pid.
+    let second = spawn_gen_server::<Counter>(&mut sched, atom("taken"), EtfTerm::Nil, rt.handle());
+    match second {
+        Err(erly_genserver_core::GenServerError::InitFailed { reason }) => {
+            let erly_etf::Term::Tuple(parts) = &reason else {
+                panic!("expected {{already_started, Pid}}, got {reason:?}");
+            };
+            assert!(
+                matches!(&parts[0], erly_etf::Term::Atom(a) if a.as_str() == "already_started"),
+                "reason must be already_started-tagged, got {reason:?}"
+            );
+            assert!(
+                matches!(&parts[1], erly_etf::Term::Pid(p) if *p == first),
+                "the reason must name the FIRST holder, got {reason:?}"
+            );
+        }
+        other => panic!("expected InitFailed(already_started), got {other:?}"),
+    }
+    assert_eq!(
+        first,
+        whereis(&sched, "taken"),
+        "the first server keeps its registration"
+    );
+    drop(rt);
+}

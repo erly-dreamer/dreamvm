@@ -139,7 +139,8 @@ fn one_for_one_supervisor_restarts_a_crashed_child() {
         AutoShutdown::Never,
         vec![SupervisedChildSpec { spec, factory }],
         rt.handle(),
-    );
+    )
+    .expect("supervisor starts");
     assert_eq!(
         whereis(&sched, "test_sup"),
         Some(sup_pid.clone()),
@@ -216,7 +217,8 @@ fn supervisor_restarts_the_child_more_than_once() {
         AutoShutdown::Never,
         vec![SupervisedChildSpec { spec, factory }],
         rt.handle(),
-    );
+    )
+    .expect("supervisor starts");
 
     let mut prev = poll_until_pid(&mut sched, "worker2", |_| true, 400, "initial start");
     for round in 0..2 {
@@ -338,7 +340,8 @@ fn repeated_restart_failure_counts_against_intensity_and_stops_the_supervisor() 
         AutoShutdown::Never,
         vec![SupervisedChildSpec { spec, factory }],
         rt.handle(),
-    );
+    )
+    .expect("supervisor starts");
 
     // The initial start (attempt 0) succeeds.
     let pid1 = poll_until_pid(&mut sched, "flaky", |_| true, 400, "initial start");
@@ -423,7 +426,8 @@ fn a_panicking_child_factory_is_caught_not_a_scheduler_death() {
         AutoShutdown::Never,
         vec![SupervisedChildSpec { spec, factory }],
         rt.handle(),
-    );
+    )
+    .expect("supervisor starts");
 
     let pid1 = poll_until_pid(&mut sched, "panicky", |_| true, 400, "initial start");
     for _ in 0..40 {

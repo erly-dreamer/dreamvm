@@ -99,6 +99,13 @@ pub enum SpecError {
         /// The child id that carried the BEAM start.
         id: Atom,
     },
+    /// The validated tree failed to START -- today only a supervisor name
+    /// collision (the OTP `{already_started, Pid}` posture). `reason` is the
+    /// rendered start-failure reason.
+    StartFailed {
+        /// The rendered start-failure reason.
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for SpecError {
@@ -122,6 +129,9 @@ impl std::fmt::Display for SpecError {
                     f,
                     "simple_one_for_one dynamic children are not yet supported"
                 )
+            }
+            SpecError::StartFailed { reason } => {
+                write!(f, "supervisor tree failed to start: {reason}")
             }
             SpecError::BeamChildNotYetSupported { id } => write!(
                 f,
@@ -432,7 +442,7 @@ impl SupervisorSpec {
     pub fn start(self, sched: &mut Scheduler, runtime: &Handle) -> Result<ErlPid, SpecError> {
         self.validate()?;
         let children = self.lower_children(runtime);
-        Ok(spawn_supervisor(
+        spawn_supervisor(
             sched,
             self.name.clone(),
             self.strategy,
@@ -441,7 +451,10 @@ impl SupervisorSpec {
             self.auto_shutdown,
             children,
             runtime,
-        ))
+        )
+        .map_err(|e| SpecError::StartFailed {
+            reason: format!("{e:?}"),
+        })
     }
 
     /// Lower each [`Child`] to a C1 [`SupervisedChildSpec`] against `runtime`.
@@ -479,7 +492,7 @@ impl ChildSource {
 fn nested_factory(spec: SupervisorSpec, runtime: Handle) -> ChildFactory {
     Arc::new(move |sched: &mut Scheduler| {
         let children = spec.lower_children(&runtime);
-        Ok(spawn_supervisor(
+        spawn_supervisor(
             sched,
             spec.name.clone(),
             spec.strategy,
@@ -488,7 +501,8 @@ fn nested_factory(spec: SupervisorSpec, runtime: Handle) -> ChildFactory {
             spec.auto_shutdown,
             children,
             &runtime,
-        ))
+        )
+        .map_err(|e| -> ChildSpawnError { format!("nested supervisor start failed: {e:?}").into() })
     })
 }
 
