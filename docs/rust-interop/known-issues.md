@@ -115,6 +115,14 @@ defects and warts.
   .config/nextest.toml) is the related, distinct phenomenon for
   subprocess differentials. [from: D1 exit sweep + the sweep history]
 
+- **self_exit_signal samples before propagation under load** (a
+  promptness-shaped flake, 6th observed env-fragile member): one row
+  (`other_alive`) read true on DREAM under a saturated sweep because
+  the driver sampled liveness before the exit signal propagated;
+  every semantic row matched, and it passes isolated (6.9s). The
+  driver should wait-until-dead bounded instead of sample-after-sleep
+  -- the class audit owns it. [from: 2026-07-12 covering sweep]
+
 - **mnesia_deep truncates under extreme load (a NEW env-fragile
   symptom: self-truncation, not timeout).** On a box saturated by
   concurrent full sweeps, the DREAM escript exited after 9 of ~70
