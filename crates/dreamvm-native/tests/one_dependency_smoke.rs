@@ -114,6 +114,12 @@ mod author_surface {
     type NamesSpawnProcessError = SpawnProcessError;
     fn names_exit_reason_ext<R: ExitReasonExt>() {}
 
+    // D3: the fiber (`sync`) tier -- the body handle + its deadline / timeout
+    // types (the receive verbs are inherent methods on `Fiber`).
+    type NamesFiber<'y> = Fiber<'y>;
+    type NamesDeadline = Deadline;
+    type NamesFiberRecvTimeout = FiberRecvTimeout;
+
     fn names_spawn_entry_points() {
         // `spawn_supervisor` is a concrete fn item -- binding it proves the
         // symbol resolves through the prelude. (`spawn_gen_server` is exercised

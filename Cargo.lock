@@ -1806,6 +1806,7 @@ dependencies = [
  "dreamvm-distribution",
  "dreamvm-etf",
  "dreamvm-ets",
+ "dreamvm-fiber",
  "dreamvm-ir",
  "dreamvm-loader",
  "dreamvm-mailbox",
@@ -1986,6 +1987,7 @@ name = "dreamvm-native"
 version = "0.6.0"
 dependencies = [
  "dreamvm-bif-traits",
+ "dreamvm-fiber",
  "dreamvm-host-runtime",
  "dreamvm-messaging",
  "dreamvm-nif",

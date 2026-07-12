@@ -138,20 +138,26 @@ pub mod process {
     //! **Stability: experimental.** The C1/C2b service home + the D1/D2 async
     //! and thread tiers; the fiber tier (D3) is still to come.
     //!
-    //! ## The bare process tiers (async + thread)
+    //! ## The bare process tiers (async + thread + fiber)
     //!
     //! For a native process that is NOT gen_server-shaped -- an I/O fan-out loop,
-    //! a blocking-C-library driver -- reach for [`ProcessSpec`]. `async_fn` is a
-    //! Home 3 tokio task, `thread` a Home 4 bounded-pool OS thread; both IS a pid
-    //! with the full mailbox, links, monitors, and supervision. The body waits on
-    //! its mailbox ([`AsyncCtx`] / [`ThreadCtx`]: `recv` into a
+    //! a blocking-C-library driver, a latency-coupled receive loop -- reach for
+    //! [`ProcessSpec`]. `async_fn` is a Home 3 tokio task, `thread` a Home 4
+    //! bounded-pool OS thread, `sync` a Home 2 VM-owned FIBER (a coroutine stack
+    //! that runs IN the scheduler); each IS a pid with the full mailbox, links,
+    //! monitors, and supervision. The async/thread body waits on its mailbox
+    //! ([`AsyncCtx`] / [`ThreadCtx`]: `recv` into a
     //! [`Delivery`](crate::messaging::Delivery), the thread tier adding
-    //! [`recv_timeout`](ThreadCtx::recv_timeout) / [`RecvTimeout`]) and answers a
+    //! [`recv_timeout`](ThreadCtx::recv_timeout) / [`RecvTimeout`]); the fiber
+    //! body's ONE argument is [`Fiber`], with straight-line receive verbs
+    //! (`fib.recv()` / [`recv_for`](Fiber::recv_for) with a [`Deadline`] /
+    //! `recv_refs` / `sleep`) instead of a callback state machine. All answer a
     //! `Delivery::Call` off-`Env` via
-    //! [`reply_via`](crate::messaging::ReplyTo::reply_via) + a captured [`Node`].
-    //! The body returns `Result<(), `[`ExitReason`]`>` -- the closure's return IS
-    //! the exit reason ([`ExitReasonExt`] adds `shutdown`/`stop`). Spawn through
-    //! [`Node::spawn_async`] / [`Node::spawn_thread`] (a
+    //! [`reply_via`](crate::messaging::ReplyTo::reply_via) + a captured [`Node`]
+    //! (the fiber has no `Env`/effect surface in this increment). The body
+    //! returns `Result<(), `[`ExitReason`]`>` -- the closure's return IS the exit
+    //! reason ([`ExitReasonExt`] adds `shutdown`/`stop`). Spawn through
+    //! [`Node::spawn_async`] / [`Node::spawn_thread`] / [`Node::spawn_sync`] (a
     //! [`SpawnProcessError`] on init failure / timeout / a saturated pool).
     //!
     //! ## Typed callbacks (reach for these first)
@@ -189,6 +195,11 @@ pub mod process {
         SupervisedChildSpec, ThreadCtx, TypedCallReply, TypedGenServer, spawn_gen_server,
         spawn_supervisor, spawn_typed_gen_server,
     };
+    // The fiber (`sync`) tier's body handle + verbs (v0.8 D3). The fiber's own
+    // receive-timeout is re-exported as `FiberRecvTimeout` to disambiguate from
+    // the thread tier's channel-backed `RecvTimeout` (which also carries
+    // `Closed` -- a fiber's mailbox never closes, so its timeout is unit).
+    pub use dreamvm_fiber::{Deadline, Fiber, RecvTimeout as FiberRecvTimeout};
     pub use dreamvm_sched::{ChildSpawnError, Scheduler};
     pub use erly_etf::Term as EtfTerm;
     pub use erly_genserver_core::{
@@ -248,11 +259,11 @@ pub mod prelude {
     };
     pub use crate::process::{
         AsyncCtx, Atom, CallReply, CastReply, ChildFactory, ChildSpawnError, ChildSpec,
-        ContinueReply, EtfTerm, ExitReason, ExitReasonExt, ForeignReply, GenCallEnvelope,
-        GenServer, GenServerError, InfoReply, Pid, ProcessSpec, RecvTimeout, RestartStrategy,
-        Scheduler, SpawnProcessError, SupervisedChildSpec, SysReply, SystemMessage, ThreadCtx,
-        Timeout, TimeoutTimer, TimerVerdict, TypedCallReply, TypedGenServer, spawn_gen_server,
-        spawn_supervisor, spawn_typed_gen_server,
+        ContinueReply, Deadline, EtfTerm, ExitReason, ExitReasonExt, Fiber, FiberRecvTimeout,
+        ForeignReply, GenCallEnvelope, GenServer, GenServerError, InfoReply, Pid, ProcessSpec,
+        RecvTimeout, RestartStrategy, Scheduler, SpawnProcessError, SupervisedChildSpec, SysReply,
+        SystemMessage, ThreadCtx, Timeout, TimeoutTimer, TimerVerdict, TypedCallReply,
+        TypedGenServer, spawn_gen_server, spawn_supervisor, spawn_typed_gen_server,
     };
     pub use crate::resources::{OnOwnerDown, Resource, resource};
 }

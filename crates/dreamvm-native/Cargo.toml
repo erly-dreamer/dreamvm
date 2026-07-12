@@ -16,6 +16,8 @@ dreamvm-messaging = { path = "../dreamvm-messaging" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 # The process homes: spawn_gen_server + spawn_supervisor (L8, downward).
 dreamvm-host-runtime = { path = "../dreamvm-host-runtime" }
+# The fiber tier's body handle + verbs (v0.8 D3): Fiber / Deadline / RecvTimeout.
+dreamvm-fiber = { path = "../dreamvm-fiber" }
 # The Scheduler + ChildSpawnError a spawn call / ChildFactory signature names
 # (L7, downward). The SDK re-exports them so a factory closure can be spelled;
 # VM construction stays the embedder's (dreamvm-test / the C3 Node handle).

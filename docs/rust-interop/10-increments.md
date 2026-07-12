@@ -616,6 +616,33 @@ no tier ships fire-and-forget spawn.
   artifacts (`spikes/fiber-corosensei`, `spikes/fiber-integration`)
   are its regression seeds. NOT on the acceptance critical path
   (element 8 is non-gating). [L]
+  STATUS 2026-07-12 (incs 1-5 LANDED): the crate core (channel/
+  FiberFuture/registry, THE audited `unsafe impl Send`), the scheduler
+  poll integration (`poll_fiber_trap` + the ambient channel + the R5
+  pin at both migration exits + ADR 0033's mailbox-await arms), and the
+  PUBLIC SURFACE (inc 5) all ship. Inc 5: the `&mut Fiber` handle with
+  the receive verbs (`recv`/`try_recv`/`recv_for`/`recv_refs`/`sleep`)
+  as per-verb channel shims; `FiberFuture::from_body` (confines
+  corosensei, wraps a body + the init-ack/pre-ack-fault hooks);
+  `ProcessSpec::sync` + `stack_size`/`link_to_parent`/`trap_exit`; the
+  fiber tier BAKED INTO every `Scheduler` at construction (bootstrap BIF
+  + synthetic module) so `Node::spawn_sync` works against any booted VM;
+  the D1 `AckLatch` init handshake (ack at first recv / completion,
+  Err/panic-before-ack -> InitFailed, finite timeout -> InitTimeout +
+  kill) mirrored exactly; SDK re-exports (`Fiber`/`Deadline`/
+  `FiberRecvTimeout`) + the ln guard extended. e2e proofs (7) incl. a
+  fiber gen-loop serving `Delivery::Call` via `reply_via`, the init
+  matrix, and the GC-roots invariant (an owned `Delivery` survives a
+  suspend). ADJUDICATION (03's OWN sanctioned fallback, taken): the
+  landed resume seam gives the coroutine body no process access, so an
+  owned `Env<CanSuspend>` is inexpressible -- the receive verbs are
+  per-verb shims and the VM-EFFECT surface (`send`/`call`/`eval`/
+  monitor/timers/`self_pid`) is DEFERRED to a follow-up (a fiber
+  SENDS/REPLIES today through a captured `Node`, the async/thread-tier
+  idiom). Filed in `known-issues.md`. Residuals still owed on the tier:
+  the `stack_size` red-zone debug probe, the pg D3 unit + the
+  scatter-gather `call`/`call_nb` verbs the C7 riders gate on, and the
+  event-driven fiber wake (known-issues busy-poll entry).
 
 ## Phase E -- assembly, observability, acceptance
 
