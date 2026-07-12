@@ -94,6 +94,42 @@ pub enum MailboxAwaitResolution {
 }
 
 // ---------------------------------------------------------------------------
+// FiberPark -- what a suspended fiber (v0.8 D3) waits on across trap polls
+// ---------------------------------------------------------------------------
+
+/// The wake condition a suspended fiber is parked on, stored on
+/// [`Process::fiber_park`] (v0.8 D3).
+///
+/// A fiber IS a `Process` whose entire execution is one `FiberFuture` in
+/// `pending_trap`; it resumes by RE-POLLING that future, not by running
+/// bytecode. So the scheduler's fiber poll wrap owns resolution: after a fiber
+/// body yields a park `Desire`, the wrap records the matching `FiberPark` here,
+/// and before the next poll checks whether the condition is satisfied --
+/// resuming the coroutine (with the resolved payload) only then. Deadlines are
+/// stored ABSOLUTE (monotonic ms), resolved from the relative `Desire` at park
+/// time.
+#[derive(Debug)]
+pub enum FiberPark {
+    /// `sleep`: resume once monotonic `now_ms` reaches `deadline_ms`.
+    Sleep {
+        /// Absolute monotonic-ms deadline to resume at.
+        deadline_ms: u64,
+    },
+    /// `recv` (any message): resume with the HEAD-of-queue message
+    /// (`Inbox::try_receive`, bare term), or time out once `deadline_ms` (if
+    /// any) elapses.
+    RecvAny {
+        /// Absolute monotonic-ms timeout, or `None` for an `infinity` recv.
+        deadline_ms: Option<u64>,
+    },
+    /// `recv_refs`: the watched-ref await. The scan state (refs, watermark,
+    /// deadline, timer ref) lives on [`Process::mailbox_await`], reusing the A5
+    /// machinery ([`Process::resolve_mailbox_await`]); this variant is the
+    /// marker that routes the poll wrap there.
+    RecvRefs,
+}
+
+// ---------------------------------------------------------------------------
 // TrapFuture -- the per-process async-BIF completion slot
 // ---------------------------------------------------------------------------
 
@@ -970,6 +1006,19 @@ pub struct ProcessFlags {
     /// siblings (the K-A parallel-compute win). No OTP analogue (OTP's init/boot
     /// process is likewise scheduler-stable); inert at N=1 (no migration path).
     pub migration_pinned: bool,
+
+    /// This process is a FIBER (v0.8 D3): its entire execution is one
+    /// `FiberFuture` in `pending_trap`, and the scheduler resumes it through
+    /// the fiber-aware branch of `resume_completed_traps` (reading
+    /// `Process::fiber_park`), never through the bytecode dispatch loop.
+    ///
+    /// Gates that branch with ZERO overhead on the non-fiber trap path (a
+    /// bool read), and marks the process as the R5 fiber pin. (The R5
+    /// "never migrate a fiber" invariant is already structural -- a fiber is
+    /// permanently `TrapWaiting`, so `is_migratable()` returns false and a
+    /// steal candidate drawn from a run queue is never a fiber; this flag
+    /// plus `migration_pinned` are belt-and-braces.)
+    pub is_fiber: bool,
 }
 
 /// Per-process seq_trace token state.
@@ -1419,6 +1468,7 @@ impl Default for ProcessFlags {
             msgq_mon_high: false,
             msgq_mon_low: false,
             migration_pinned: false,
+            is_fiber: false,
         }
     }
 }
@@ -2542,6 +2592,25 @@ pub struct Process {
     /// `process_hot_record_stays_compact` guard).
     pub mailbox_await: Option<Box<MailboxAwaitState>>,
 
+    /// The park state a suspended FIBER (v0.8 D3) is waiting on across trap
+    /// polls, or `None` when the fiber is not parked (first poll, or between
+    /// resume and its next suspend). `Some` only on a fiber process
+    /// (`flags.is_fiber`).
+    ///
+    /// A fiber lives entirely in `pending_trap` and resumes by RE-POLLING that
+    /// future, never by running bytecode -- so its park cannot ride the
+    /// bytecode-receive machinery (`receive_timer`, the interp's slot-entry
+    /// `mailbox_await` resolution). The scheduler's fiber poll wrap sets this
+    /// after a fiber body yields a `Desire`, and consults it before the next
+    /// poll to decide whether the wake condition is satisfied. `RecvRefs`
+    /// reuses `mailbox_await` for its scan state; the other forms are
+    /// self-contained here. See [`FiberPark`] and `docs/crates/dreamvm-fiber.md`.
+    ///
+    /// BOXED (like `mailbox_await`) so the hot `Process` record pays only an
+    /// 8-byte slot; allocated at most once per fiber park, off the per-spawn
+    /// hot path (the `process_hot_record_stays_compact` guard).
+    pub fiber_park: Option<Box<FiberPark>>,
+
     /// In-flight higher-order BIF continuation stack (#54, #135).
     ///
     /// Non-empty iff `status == ProcessStatus::ApplyFunWaiting`. The ACTIVE
@@ -2858,6 +2927,7 @@ impl Process {
             pending_trap: None,
             trap_wants_mailbox: false,
             mailbox_await: None,
+            fiber_park: None,
             pending_apply_fun: Vec::new(),
             initial_call: None,
             reductions: 0,

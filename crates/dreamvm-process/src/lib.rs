@@ -72,7 +72,7 @@ pub use live_set::{LiveSet, SharedLiveSet};
 pub use name_registry::{NameRegistry, SharedNameRegistry};
 pub use pid_gen::PidGenerator;
 pub use process::{
-    CodePin, DebugFuture, ExitStatusReason, GcInfoSnapshot, MailboxAwaitResolution,
+    CodePin, DebugFuture, ExitStatusReason, FiberPark, GcInfoSnapshot, MailboxAwaitResolution,
     MailboxAwaitState, MonitorNodesOpts, MsgToken, NodeTypeOpt, PendingApplyFun, PendingIntrospect,
     PendingPurgeScan, Process, ProcessFlags, ProcessPriority, ProcessStatus, PurgeReturnShape,
     SeqTraceToken, SpawnDefaults, SpawnIntent, SpawnOpts, TrapFuture, WaitSignal,
