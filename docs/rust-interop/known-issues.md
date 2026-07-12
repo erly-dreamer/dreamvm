@@ -15,6 +15,22 @@ defects and warts.
 
 ## Bugs / parity divergences (fix; these are wrong, not just ugly)
 
+- **LOAD-REVEALED PARITY BUG: mnesia change_table_copy_type
+  ram_copies -> disc_only_copies aborts {aborted, case_clause} on
+  DREAM under CPU contention** (OTP: {atomic, ok}); the follow-up
+  probe confirms the table stayed ram_copies. Caught by the
+  truncation-aware helper's first real outing (2026-07-12
+  E3-completion re-sweep): equal row counts, ONE divergent pair
+  (cy_to_dets / cy_storage_dets) in dream_mnesia_deep_matches_otp.
+  Passes isolated and passed dozens of prior sweeps -- a timing
+  race in DREAM's ETS / dets / file layer that the ram->dets
+  conversion path trips only under load. This is a REAL correctness
+  bug, not an env-fragile test: mnesia.beam is real OTP bytecode, so
+  the case_clause originates from a DREAM BIF/dets behavior that
+  diverges under contention. [severity: parity bug, load-only;
+  owner: lane-dets-race investigating; found by the differential
+  suite doing exactly its job]
+
 - **seq_trace receive-side token application is missing for Rust-tier
   processes.** The SEND event + token stamping landed (C6); the token
   is delivered into the inbox entry but `try_receive` drops it, and the
