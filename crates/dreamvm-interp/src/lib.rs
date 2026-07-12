@@ -19184,6 +19184,31 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let trace_label = site.trace_label();
         use MfaDispatchOutcome::{FallThrough, Handled};
 
+        // A native implementation is not permission to skip the module's load
+        // transaction. OTP NIF modules become callable only after their BEAM
+        // wrapper has loaded and its on_load hook has committed the NIF. DREAM
+        // registers those native functions in the BIF table ahead of time, so
+        // without this gate the first call could jump straight to Rust and
+        // silently skip on_load (including any application side effects).
+        //
+        // Genuine emulator BIFs are different: their exports exist without a
+        // wrapper load. Preloaded modules have the same property. Native-only
+        // DREAM modules with no BEAM file also retain their existing behavior;
+        // there is no load transaction to run.
+        if let Some((target_module, target_function, autoload_possible)) =
+            self.native_target_needs_autoload(module_name, func_name, arity)
+        {
+            return Handled(self.signal_autoload(
+                trace_label,
+                target_module,
+                target_function,
+                arity,
+                Term::int(arity as i64),
+                autoload_possible,
+                is_tail,
+            ));
+        }
+
         // Some call_ext targets are statically-known plain BIFs with no
         // interpreter intercept ahead of them. `erlang:++/2` is the hot one:
         // OTP emits ordinary list append as `call_ext erlang:++/2`, and the
@@ -19792,6 +19817,56 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // above; the process-BIF / HO / ETS arms need a ctx. Everything that
         // remains is user-module / autoload, which differs per site.
         FallThrough
+    }
+
+    /// Return the interned target when a native-backed MFA must first load its
+    /// BEAM wrapper. See [`Self::dispatch_resolved_mfa`].
+    fn native_target_needs_autoload(
+        &self,
+        module_name: &str,
+        function_name: &str,
+        arity: u32,
+    ) -> Option<(AtomIndex, AtomIndex, bool)> {
+        if module_name == "erlang" || is_genuine_otp_bif(module_name, function_name, arity) {
+            return None;
+        }
+
+        let ctx = self.proc_ctx.as_ref()?;
+        let modules = ctx.module_table.as_ref()?;
+        let module = ctx
+            .atom_table
+            .intern(module_name)
+            .expect("an MFA module atom is already interned");
+
+        // The staged on_load process may call back into its own module even
+        // though that module is intentionally absent from the public table.
+        if self.cur_module.name == module || modules.contains_key(&module) {
+            return None;
+        }
+
+        if ctx
+            .code_server
+            .as_ref()
+            .is_some_and(|server| server.lock().unwrap().is_preloaded(module.atom()))
+        {
+            return None;
+        }
+
+        // Do not turn native-only DREAM modules into undef. Only a resolvable
+        // wrapper creates an OTP load/on_load obligation.
+        let wrapper_exists = ctx
+            .code_path
+            .as_ref()
+            .is_some_and(|path| path.read().unwrap().which(module.atom()).is_some());
+        if !wrapper_exists {
+            return None;
+        }
+
+        let function = ctx
+            .atom_table
+            .intern(function_name)
+            .expect("an MFA function atom is already interned");
+        Some((module, function, ctx.code_server.is_some()))
     }
 
     fn static_bif_preempts_intercepts(module_name: &str, func_name: &str, arity: u32) -> bool {

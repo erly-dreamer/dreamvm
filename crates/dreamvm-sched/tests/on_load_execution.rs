@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+use dreamvm_error::NativeOutcome;
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
@@ -209,6 +210,88 @@ run(Mod) -> Mod:answer().
     assert!(
         stored.is_some(),
         "on_load side effect must be visible after auto-load"
+    );
+}
+
+fn native_answer(_args: &[Term]) -> NativeOutcome {
+    NativeOutcome::Return(Term::int(42))
+}
+
+/// A native-backed export must not make its BEAM wrapper optional. The wrapper
+/// owns the module load transaction and its `on_load` side effects; the native
+/// implementation becomes callable only after that transaction commits.
+#[test]
+fn native_backed_call_loads_wrapper_and_runs_on_load_first() {
+    let erlc = match erlc_path() {
+        Some(path) => path,
+        None => {
+            eprintln!("skipped: mise erlc 29.0.1 not found");
+            return;
+        }
+    };
+
+    let dir = unique_tmpdir("native_backed_on_load");
+    let wrapper_src = r#"-module(native_on_load).
+-export([answer/0, init/0]).
+-on_load(init/0).
+init() -> persistent_term:put(native_on_load_key, on_load_ran), ok.
+answer() -> erlang:nif_error(nif_not_loaded).
+"#;
+    let driver_src = r#"-module(native_on_load_driver).
+-export([run/0]).
+run() -> native_on_load:answer().
+"#;
+    let wrapper_erl = dir.join("native_on_load.erl");
+    let driver_erl = dir.join("native_on_load_driver.erl");
+    std::fs::write(&wrapper_erl, wrapper_src).expect("write wrapper .erl");
+    std::fs::write(&driver_erl, driver_src).expect("write driver .erl");
+    let status = std::process::Command::new(&erlc)
+        .arg("-o")
+        .arg(&dir)
+        .arg(&wrapper_erl)
+        .arg(&driver_erl)
+        .status()
+        .expect("spawn erlc");
+    assert!(status.success(), "erlc failed for native on_load fixture");
+
+    let mut bif_table = bif_table_with_persistent_term();
+    bif_table.extend([(
+        "native_on_load",
+        "answer",
+        0,
+        1,
+        native_answer as dreamvm_error::BifFn,
+    )]);
+    let mut sched = Scheduler::new(AtomTable::default(), bif_table.clone());
+    sched.code_path_mut().add_pathz(dir.clone());
+
+    let driver_bytes =
+        std::fs::read(dir.join("native_on_load_driver.beam")).expect("read driver beam");
+    let driver_repr = dreamvm_loader::parse_beam(&driver_bytes).expect("parse driver");
+    let driver_module: DreamModule =
+        lower(&driver_repr, &TableLowerer(sched.atom_table()), &bif_table).expect("lower driver");
+    sched.register_module(Arc::new(driver_module.clone()));
+
+    let run = sched.atom_table().intern("run").expect("intern run");
+    let entry_pid = sched.spawn(
+        driver_module,
+        EntryPoint {
+            function: run,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+
+    assert_eq!(drive_to_exit(&mut sched, &entry_pid), Term::int(42));
+
+    let key = Term::atom(erly_symbols::Atom::from_utf8(b"native_on_load_key").expect("atom"));
+    let stored = dreamvm_persistent_term::diag_get(&key, sched.persistent_term_table());
+    assert_eq!(
+        stored,
+        Some(Term::atom(
+            erly_symbols::Atom::from_utf8(b"on_load_ran").expect("atom")
+        )),
+        "the wrapper's on_load side effect must happen before native dispatch"
     );
 }
 
