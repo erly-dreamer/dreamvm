@@ -516,7 +516,12 @@ no tier ships fire-and-forget spawn.
   note: production throttles the feature-drain block (dist/hostops/
   rust-hosts/substrate) to every 64th slot, so the R3 DriveLedger's
   per-type wall is SAMPLED, not continuous -- fine for a watchdog;
-  `native_info` presentation must not imply continuous timing. [M]
+  `native_info` presentation must not imply continuous timing. C4
+  breadcrumb: `dreamvm:native_info` must AGGREGATE two read seams --
+  the code server's `observed_nif_interceptions()` (registry.rs) AND
+  `dreamvm_nif::imports::dangling_imports()` (the stale-imports
+  table); the latter is not discoverable from the code-server side.
+  [M]
 - **E4 `mix dream.build` sugar** -- after the wrapper pattern is proven
   twice. [S]
 - **E6 The lint pack** (`13-lints.md`): the Tier-A syn-based scanner
