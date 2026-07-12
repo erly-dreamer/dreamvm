@@ -19864,6 +19864,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return None;
         }
 
+        // This gate protects native-backed exports whose Rust implementation
+        // is registered before their BEAM wrapper loads. Ordinary runtime
+        // intercepts also pass through `dispatch_resolved_mfa`, but they are
+        // emulator services rather than native wrapper implementations. In
+        // particular, forcing `code:ensure_loaded/1` to autoload `code.beam`
+        // here bypasses the code-loading intercept that boot depends on.
+        self.bif_table.lookup(module_name, function_name, arity)?;
+
         let ctx = self.proc_ctx.as_ref()?;
         let modules = ctx.module_table.as_ref()?;
         let module = ctx

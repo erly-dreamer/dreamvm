@@ -12,7 +12,7 @@ use dreamvm_error::NativeOutcome;
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::Term;
+use dreamvm_term::{ReprView, Term};
 
 struct TableLowerer<'a>(&'a AtomTable);
 impl AtomLowerer for TableLowerer<'_> {
@@ -215,6 +215,92 @@ run(Mod) -> Mod:answer().
 
 fn native_answer(_args: &[Term]) -> NativeOutcome {
     NativeOutcome::Return(Term::int(42))
+}
+
+/// Runtime intercepts are emulator services, not native-backed wrapper calls.
+/// A resolvable `code.beam` must not make `code:ensure_loaded/1` autoload that
+/// wrapper before DREAM's code-loading intercept has a chance to run.
+#[test]
+fn runtime_intercept_precedes_unrelated_wrapper_autoload() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipped: mise erlc 29.0.1 not found");
+        return;
+    };
+
+    let dir = unique_tmpdir("intercept_before_wrapper");
+    let sources = [
+        (
+            "code",
+            "-module(code).\n-export([marker/0]).\nmarker() -> wrapper_ran.\n",
+        ),
+        (
+            "intercept_target",
+            "-module(intercept_target).\n-export([answer/0]).\nanswer() -> 42.\n",
+        ),
+        (
+            "intercept_driver",
+            "-module(intercept_driver).\n-export([run/0]).\n\
+             run() -> code:ensure_loaded(intercept_target).\n",
+        ),
+    ];
+    for (name, source) in sources {
+        let path = dir.join(format!("{name}.erl"));
+        std::fs::write(&path, source).expect("write fixture source");
+        let status = std::process::Command::new(&erlc)
+            .arg("-o")
+            .arg(&dir)
+            .arg(&path)
+            .status()
+            .expect("spawn erlc");
+        assert!(status.success(), "erlc failed for {name}");
+    }
+
+    let mut sched = sched_with_code_path(&dir);
+    let driver_bytes = std::fs::read(dir.join("intercept_driver.beam")).expect("read driver");
+    let driver_repr = dreamvm_loader::parse_beam(&driver_bytes).expect("parse driver");
+    let driver_module: DreamModule = lower(
+        &driver_repr,
+        &TableLowerer(sched.atom_table()),
+        &BifTable::new(),
+    )
+    .expect("lower driver");
+    sched.register_module(Arc::new(driver_module.clone()));
+
+    let run = sched.atom_table().intern("run").expect("intern run");
+    let entry_pid = sched.spawn(
+        driver_module,
+        EntryPoint {
+            function: run,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+    let result = drive_to_exit(&mut sched, &entry_pid);
+
+    let ReprView::Tuple(parts) = result.view() else {
+        panic!("code:ensure_loaded/1 must return {{module, Module}}, got {result:?}");
+    };
+    assert_eq!(parts.len(), 2);
+    assert_eq!(
+        parts[0].as_atom().map(|a| a.atom().as_str()),
+        Some("module")
+    );
+    assert_eq!(
+        parts[1].as_atom().map(|a| a.atom().as_str()),
+        Some("intercept_target")
+    );
+    assert!(
+        sched
+            .code_server()
+            .is_loaded(&erly_symbols::Atom::from_utf8(b"intercept_target").unwrap()),
+        "the runtime intercept must load the requested module"
+    );
+    assert!(
+        !sched
+            .code_server()
+            .is_loaded(&erly_symbols::Atom::from_utf8(b"code").unwrap()),
+        "the unrelated wrapper must not load before the runtime intercept"
+    );
 }
 
 /// A native-backed export must not make its BEAM wrapper optional. The wrapper
