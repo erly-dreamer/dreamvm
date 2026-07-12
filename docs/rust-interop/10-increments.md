@@ -816,30 +816,58 @@ no tier ships fire-and-forget spawn.
   (sealed traits / `#[non_exhaustive]` markers carrying `stability:`
   doc tags for the internal tier). Without this, the tier gate has no
   artifact. [S]
-  STATUS 2026-07-12: LANDED. `16-surface-inventory.md` -- 8 BEAM verbs, 81
-  SDK items across 8 modules (73 in the prelude), every one tiered.
+  STATUS 2026-07-12: LANDED. `16-surface-inventory.md` -- 8 BEAM verbs, 80
+  SDK items across 8 modules, every one tiered and every one in the prelude.
   GENERATED, not hand-written: `cargo xtask surface-inventory` renders it
   from the `#[bif]` attributes + their new `stability:` doc tags, the
   interp's new `INTERCEPTS` const (now the single source of truth that
   `runtime_bif_may_intercept` itself answers from), and the SDK's re-export
   tree; without `--write` it verifies the committed page instead. Wired into
-  `just gate` + preflight beside check-compat-matrix. It bites two ways
-  (both probed): an untagged first-party verb / SDK module fails the check,
-  and a drifted page fails it. A registry oracle cross-checks the scan
-  against the BIF registries xtask links, so a verb cannot evade the tier
-  gate by evading the parse.
+  `just gate` + preflight beside check-compat-matrix. It bites three ways
+  (all probed): an untagged first-party verb / SDK module fails the check, a
+  drifted page fails it, and a prelude that is not the union fails it. A
+  registry oracle cross-checks the scan against the BIF registries xtask
+  links, so a verb cannot evade the tier gate by evading the parse.
+  THE PRELUDE LAW IS ENFORCED, not recorded: the prelude must be exactly the
+  union of the tiered modules, checked both directions (an exported item the
+  prelude omits = unreachable surface; a prelude name no module exports = a
+  name with no tier and no owner). A generator can only render what `lib.rs`
+  exports, so unexported surface is invisible to it -- which is precisely the
+  gap the inventory must catch, and a per-item "in prelude?" column would
+  merely have noted it. It immediately found 8 real gaps (below), which is
+  the argument for the law.
+  THE 8 PRELUDE GAPS IT FOUND, each verified against the tree, not trusted:
+  KEPT 7 as genuinely author-facing -- `Node` (the C3 typed door; the SDK's
+  own author_surface test said "the prelude's `Node`" while `Node` was not in
+  it), `CallError`/`EvalError`/`SendError`/`SpawnError` (returned by Node's
+  public methods, so an author must name them to handle a Result),
+  `OffHeapTerm` (`classify` -- already in the prelude -- TAKES one, and
+  `Delivery`'s Exit/Down variants carry one as a public field),
+  `ImportInfraError` (the payload of `ImportError::Eval`). DROPPED 1:
+  `ImportTargetStatus` is what an import-validation ORACLE returns, and
+  `validate_registered_imports`'s doc says the caller supplying that oracle
+  owns the code server -- the boot layer, never an author. The SDK never
+  re-exported that function, so the type had no author-facing consumer: dead
+  surface, deleted rather than blessed.
+  BUILD_INFO RETIERED candidate -> experimental: ADR 0032 records its wire
+  format as pinned by E1 as cargo/Elixir-facing precedent where the design
+  chapter left it open, and "pre-1.0 and revisable". A format under review is
+  not a settled shape.
   TIER VOCABULARY: gate 4's `experimental` / `candidate` / `stable` PLUS
   `internal` -- `dreamvm_dist:connect_node/1` and
   `dream_internal:emit_log_event/1` are VM plumbing behind OTP-shaped
   surrogates, and an honest fourth tier beats forcing them into an
   author-facing one they do not hold. Nothing holds `stable` (pre-1.0,
   unshipped), and the page says so.
-  ADR 0007 COLLISION -- RESOLVED, NOT SWEPT: the spec's `#[non_exhaustive]`
-  half is deliberately NOT applied. ADR 0007 puts API hardening in the 1.0
-  sweep, and pre-1.0 DREAM has no backcompat obligation to harden against --
-  it would buy nothing and cost every author a wildcard arm. Enforcement is
-  therefore the TIER-MARKING convention (now machine-checked) plus sealing
-  where a downstream impl is genuinely nonsense. Sealing audit: `Pole` /
+  ADR 0007 COLLISION -- RESOLVED, NOT SWEPT. **This increment DELIBERATELY
+  DEVIATES from its own text above: `#[non_exhaustive]` is NOT added. Do not
+  "fix" this.** ADR 0007 puts API hardening in the 1.0 sweep, pre-1.0 DREAM
+  has no backcompat obligation to harden against, and `Delivery` already
+  records the same choice -- so it would buy nothing and cost every author a
+  wildcard arm. The enforcement convention is therefore SEALED TRAITS +
+  `#[doc(hidden)]` + `stability:` TAGS (the tags now machine-checked), with
+  sealing applied only where a downstream impl is genuinely nonsense.
+  Sealing audit: `Pole` /
   `IsSuspendable` were ALREADY sealed (the closed pole set); `ExitReasonExt`
   is newly sealed (sugar over one concrete type, never consumed
   generically). Every other author-facing trait -- Encode, Decode, DecodeRef,
