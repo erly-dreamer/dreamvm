@@ -114,10 +114,10 @@ pub use dreamvm_fiber::{Deadline, Fiber};
 // Re-exported for `register_native_gen_server!`'s expansion (the macro names it
 // through `$crate`, so a downstream native crate needs no `dreamvm-sched` edge).
 pub use dreamvm_sched::ChildSpawnError;
-// v0.8 C2b: the typed callback boundary -- one `Request` protocol serves Elixir
-// callers, native callers, and the service impl, over the C1 home (additive).
+// Typed services use the codec while retaining the raw gen_server lifecycle and
+// wire protocol.
 pub use typed_gen_server::{
-    CastReply, ForeignReply, InfoReply, TypedAdapter, TypedCallReply, TypedGenServer,
+    CastReply, InfoReply, TypedAction, TypedAdapter, TypedCallReply, TypedGenServer,
     spawn_typed_gen_server,
 };
 // v0.8 C1 (supervisor half): run an OTP supervisor tree over Rust gen_server

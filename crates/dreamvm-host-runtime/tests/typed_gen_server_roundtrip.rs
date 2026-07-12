@@ -20,7 +20,7 @@ use std::time::Duration;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
-    CastReply, ForeignReply, HeadlessVm, InfoReply, TypedCallReply, TypedGenServer,
+    CastReply, HeadlessVm, InfoReply, TypedAction, TypedAdapter, TypedCallReply, TypedGenServer,
     spawn_typed_gen_server,
 };
 use dreamvm_messaging::Request;
@@ -29,6 +29,7 @@ use dreamvm_process::{ProcessStatus, RegName, SpawnOpts};
 use dreamvm_sched::Scheduler;
 use dreamvm_term::{AtomIndex, ReprView, Term as DreamTerm};
 use erly_etf::Term as EtfTerm;
+use erly_genserver_core::GenServer;
 use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
 use tokio::runtime::Runtime;
 
@@ -71,39 +72,38 @@ struct Add {
 
 /// The typed service, written against `Add` through the codec -- no
 /// `erly_etf::Term` in the callback bodies. State is the running foreign tally.
-struct Calc;
+struct Calc {
+    foreign_count: i64,
+}
 
 impl TypedGenServer for Calc {
-    type State = i64;
     type Call = Add;
     // No cast / info protocol: everything that is not an `Add` call is foreign.
     type Cast = Add;
     type Info = Add;
 
-    fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
-        Ok(0)
+    fn init(_args: EtfTerm) -> Result<Self, EtfTerm> {
+        Ok(Self { foreign_count: 0 })
     }
 
-    fn handle_call(state: Self::State, req: Add) -> TypedCallReply<(i64, i64), Self::State> {
-        TypedCallReply::Reply {
-            reply: (req.a + req.b, state),
-            state,
-        }
+    fn handle_call(&mut self, req: Add) -> TypedCallReply<(i64, i64)> {
+        TypedCallReply::Reply((req.a + req.b, self.foreign_count))
     }
 
-    fn handle_cast(state: Self::State, _msg: Add) -> CastReply<Self::State> {
-        CastReply::Continue { state }
+    fn handle_cast(&mut self, _msg: Add) -> TypedAction {
+        TypedAction::Continue
     }
 
-    fn handle_info(state: Self::State, _msg: Add) -> InfoReply<Self::State> {
-        InfoReply::Continue { state }
+    fn handle_info(&mut self, _msg: Add) -> TypedAction {
+        TypedAction::Continue
     }
 
     /// The REQUIRED open-world arm: a term that decoded as none of the protocol.
     /// Absorb it (bump the tally) and continue -- never crash. A foreign CALL is
     /// left un-replied whatever we return here.
-    fn handle_foreign(state: Self::State, _term: TermRef<'_>) -> ForeignReply<Self::State> {
-        ForeignReply::Continue { state: state + 1 }
+    fn handle_foreign(&mut self, _term: TermRef<'_>) -> TypedAction {
+        self.foreign_count += 1;
+        TypedAction::Continue
     }
 }
 
@@ -122,43 +122,43 @@ struct SessionState {
 
 /// A typed service that OPTS IN to `dreamvm_native:get_state` by overriding
 /// `inspect_state` to render its `Inspect` state.
-struct Session;
+struct Session {
+    state: SessionState,
+}
 
 impl TypedGenServer for Session {
-    type State = SessionState;
     type Call = Add;
     type Cast = Add;
     type Info = Add;
 
-    fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
-        Ok(SessionState {
-            hits: 3,
-            token: 999,
+    fn init(_args: EtfTerm) -> Result<Self, EtfTerm> {
+        Ok(Self {
+            state: SessionState {
+                hits: 3,
+                token: 999,
+            },
         })
     }
 
-    fn handle_call(state: Self::State, _req: Add) -> TypedCallReply<(i64, i64), Self::State> {
-        TypedCallReply::Reply {
-            reply: (state.hits, 0),
-            state,
-        }
+    fn handle_call(&mut self, _req: Add) -> TypedCallReply<(i64, i64)> {
+        TypedCallReply::Reply((self.state.hits, 0))
     }
 
-    fn handle_cast(state: Self::State, _msg: Add) -> CastReply<Self::State> {
-        CastReply::Continue { state }
+    fn handle_cast(&mut self, _msg: Add) -> TypedAction {
+        TypedAction::Continue
     }
 
-    fn handle_info(state: Self::State, _msg: Add) -> InfoReply<Self::State> {
-        InfoReply::Continue { state }
+    fn handle_info(&mut self, _msg: Add) -> TypedAction {
+        TypedAction::Continue
     }
 
-    fn handle_foreign(state: Self::State, _term: TermRef<'_>) -> ForeignReply<Self::State> {
-        ForeignReply::Continue { state }
+    fn handle_foreign(&mut self, _term: TermRef<'_>) -> TypedAction {
+        TypedAction::Continue
     }
 
     // The one-line opt-in: render the derived-Inspect state for get_state.
-    fn inspect_state(state: &Self::State) -> DreamTerm {
-        state.inspect()
+    fn inspect_state(&self) -> DreamTerm {
+        self.state.inspect()
     }
 }
 
@@ -358,6 +358,27 @@ fn garbage_call_routes_to_handle_foreign_without_crashing() {
     );
 
     drop(rt);
+}
+
+#[test]
+fn foreign_casts_and_info_messages_preserve_updated_state() {
+    let service = Calc { foreign_count: 0 };
+    let message = EtfTerm::Atom(atom("bogus"));
+
+    let service = match <TypedAdapter<Calc> as GenServer>::handle_cast(service, message.clone()) {
+        CastReply::Continue { state } => state,
+        _ => panic!("a foreign cast should be dropped without stopping the service"),
+    };
+    assert_eq!(service.foreign_count, 1);
+
+    let service = match <TypedAdapter<Calc> as GenServer>::handle_info(service, message) {
+        InfoReply::Continue { state } => state,
+        _ => panic!("a foreign info message should be dropped without stopping the service"),
+    };
+    assert_eq!(
+        service.foreign_count, 2,
+        "mutations made by handle_foreign must survive the raw adapter"
+    );
 }
 
 /// (a) A native `Node::call` speaks the SAME `Add` type the service is written

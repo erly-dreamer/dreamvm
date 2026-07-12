@@ -33,7 +33,7 @@ through `dreamvm_native::prelude::*`:
   / `IsSuspendable` traits).
 - **process homes** (from `dreamvm-host-runtime` + the erly cores):
   the TYPED callback surface (`TypedGenServer` + `spawn_typed_gen_server`,
-  the `TypedCallReply` / `ForeignReply` reply enums -- C2b, the surface
+  `TypedCallReply` and `TypedAction`, the surface
   most authors reach for), the raw `GenServer` behaviour trait and its
   reply enums (`CallReply` / `CastReply` / `InfoReply` / `ContinueReply`
   / `SysReply`) with `spawn_gen_server` underneath, `spawn_supervisor`,

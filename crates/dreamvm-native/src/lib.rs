@@ -181,12 +181,14 @@ pub mod process {
     //! callbacks speak the [`codec`](crate::codec), not raw terms. `handle_call`
     //! receives a decoded [`Request`](crate::messaging::Request) and returns a
     //! [`TypedCallReply`]; `handle_cast` / `handle_info` receive decoded protocol
-    //! values; the REQUIRED [`handle_foreign`](TypedGenServer::handle_foreign)
-    //! arm absorbs the open world without crashing the service. One protocol
-    //! definition serves an Elixir caller, a native `Node::call`, AND the service
-    //! -- end to end (v0.8 C2b closed the two-term-worlds gap).
+    //! values. The service owns its state, so callbacks update it through
+    //! `&mut self` and return only a [`TypedCallReply`] or [`TypedAction`]. The
+    //! required [`handle_foreign`](TypedGenServer::handle_foreign) callback sets
+    //! the policy for messages outside the declared protocol. One protocol
+    //! definition can serve an Elixir caller, a native `Node::call`, and the
+    //! service itself.
     //!
-    //! ## Raw callbacks (the additive layer underneath)
+    //! ## Raw callbacks
     //!
     //! [`spawn_typed_gen_server`] is a thin adapter over [`spawn_gen_server`],
     //! which hosts the raw [`GenServer`] callbacks directly -- returning
@@ -207,8 +209,8 @@ pub mod process {
     //! a factory closure can be spelled, but does not own VM construction.
     pub use dreamvm_host_runtime::{
         AsyncCtx, CallError, ChildFactory, EvalDispatchError, EvalError, ExitReason, ExitReasonExt,
-        ForeignReply, NativeFiber, Node, ProcessSpec, RecvTimeout, ResolveError, SendError,
-        SpawnError, SpawnProcessError, SupervisedChildSpec, ThreadCtx, TypedCallReply,
+        NativeFiber, Node, ProcessSpec, RecvTimeout, ResolveError, SendError, SpawnError,
+        SpawnProcessError, SupervisedChildSpec, ThreadCtx, TypedAction, TypedCallReply,
         TypedGenServer, spawn_gen_server, spawn_supervisor, spawn_typed_gen_server,
     };
     pub use dreamvm_host_runtime::{
@@ -347,13 +349,13 @@ pub mod prelude {
     pub use crate::process::{
         AsyncCtx, Atom, CallError, CallReply, CastReply, ChildFactory, ChildSpawnError, ChildSpec,
         ContinueReply, Deadline, EtfTerm, EvalDispatchError, EvalError, ExitReason, ExitReasonExt,
-        Fiber, FiberCallError, FiberRecvTimeout, FiberUnroutableDest, ForeignReply,
-        GenCallEnvelope, GenServer, GenServerError, InfoReply, NativeFiber, Node, NodeName, Pid,
-        Port, ProcessSpec, RecvTimeout, Ref, ResolveError, RestartStrategy, Scheduler, SendError,
-        SpawnError, SpawnProcessError, SupervisedChildSpec, SysReply, SystemMessage, ThreadCtx,
-        Timeout, TimeoutTimer, TimerVerdict, TypedCallReply, TypedGenServer, register_native_fiber,
-        register_native_gen_server, register_native_typed_gen_server, spawn_gen_server,
-        spawn_supervisor, spawn_typed_gen_server,
+        Fiber, FiberCallError, FiberRecvTimeout, FiberUnroutableDest, GenCallEnvelope, GenServer,
+        GenServerError, InfoReply, NativeFiber, Node, NodeName, Pid, Port, ProcessSpec,
+        RecvTimeout, Ref, ResolveError, RestartStrategy, Scheduler, SendError, SpawnError,
+        SpawnProcessError, SupervisedChildSpec, SysReply, SystemMessage, ThreadCtx, Timeout,
+        TimeoutTimer, TimerVerdict, TypedAction, TypedCallReply, TypedGenServer,
+        register_native_fiber, register_native_gen_server, register_native_typed_gen_server,
+        spawn_gen_server, spawn_supervisor, spawn_typed_gen_server,
     };
     pub use crate::resources::{
         NifResource, OnOwnerDown, Resource, ResourceError, ResourceRef, ResourceState, resource,

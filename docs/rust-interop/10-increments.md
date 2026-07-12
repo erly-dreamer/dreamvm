@@ -475,6 +475,9 @@ sequences them.
   note collapsed in the SDK scope doc + module docs. Proof:
   `typed_gen_server_roundtrip.rs` (native `Node::call` + raw-wire
   `$gen_call` + garbage-to-`handle_foreign`, one `Add` type end to end).
+  The service object now owns its state; callbacks use `&mut self` and
+  return `TypedCallReply<R::Reply>` or `TypedAction` without threading
+  state through every reply.
   [S-M]
 - **C7 Kernel events as Delivery.** The sweep's keystone: opt-in
   `env.trap_signal(Sig)` / `env.monitor_nodes()` /

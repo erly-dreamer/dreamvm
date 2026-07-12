@@ -127,7 +127,6 @@ unreachable by the documented path, which is the same as not shipping it --
 | `FiberCallError` | `dreamvm-fiber` |
 | `FiberRecvTimeout` | `dreamvm-fiber` |
 | `FiberUnroutableDest` | `dreamvm-fiber` |
-| `ForeignReply` | `dreamvm-host-runtime` |
 | `GenCallEnvelope` | `erly-node-substrate` |
 | `GenServer` | `erly-genserver-core` |
 | `GenServerError` | `erly-genserver-core` |
@@ -153,6 +152,7 @@ unreachable by the documented path, which is the same as not shipping it --
 | `Timeout` | `erly-genserver-core` |
 | `TimeoutTimer` | `erly-genserver-core` |
 | `TimerVerdict` | `erly-genserver-core` |
+| `TypedAction` | `dreamvm-host-runtime` |
 | `TypedCallReply` | `dreamvm-host-runtime` |
 | `TypedGenServer` | `dreamvm-host-runtime` |
 | `register_native_fiber` | `dreamvm-host-runtime` |

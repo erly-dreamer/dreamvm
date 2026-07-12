@@ -97,8 +97,8 @@ mod author_surface {
     type NamesSysReply<S> = SysReply<S>;
     // C2b: the typed callback boundary (the two-term-worlds close).
     fn names_typed_gen_server<T: TypedGenServer>() {}
-    type NamesTypedCallReply<R, S> = TypedCallReply<R, S>;
-    type NamesForeignReply<S> = ForeignReply<S>;
+    type NamesTypedCallReply<R> = TypedCallReply<R>;
+    type NamesTypedAction = TypedAction;
     type NamesTimeout = Timeout;
     type NamesTimeoutTimer = TimeoutTimer;
     type NamesTimerVerdict = TimerVerdict;
@@ -247,35 +247,33 @@ mod end_to_end {
         pub b: i64,
     }
 
-    pub struct TypedCounter;
+    pub struct TypedCounter {
+        _state: i64,
+    }
 
     impl TypedGenServer for TypedCounter {
-        type State = i64;
         type Call = AddPair;
         type Cast = AddPair;
         type Info = AddPair;
 
-        fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
-            Ok(0)
+        fn init(_args: EtfTerm) -> Result<Self, EtfTerm> {
+            Ok(Self { _state: 0 })
         }
 
-        fn handle_call(state: Self::State, req: AddPair) -> TypedCallReply<i64, Self::State> {
-            TypedCallReply::Reply {
-                reply: req.a + req.b,
-                state,
-            }
+        fn handle_call(&mut self, req: AddPair) -> TypedCallReply<i64> {
+            TypedCallReply::Reply(req.a + req.b)
         }
 
-        fn handle_cast(state: Self::State, _msg: AddPair) -> CastReply<Self::State> {
-            CastReply::Continue { state }
+        fn handle_cast(&mut self, _msg: AddPair) -> TypedAction {
+            TypedAction::Continue
         }
 
-        fn handle_info(state: Self::State, _msg: AddPair) -> InfoReply<Self::State> {
-            InfoReply::Continue { state }
+        fn handle_info(&mut self, _msg: AddPair) -> TypedAction {
+            TypedAction::Continue
         }
 
-        fn handle_foreign(state: Self::State, _term: TermRef<'_>) -> ForeignReply<Self::State> {
-            ForeignReply::Continue { state }
+        fn handle_foreign(&mut self, _term: TermRef<'_>) -> TypedAction {
+            TypedAction::Continue
         }
     }
 

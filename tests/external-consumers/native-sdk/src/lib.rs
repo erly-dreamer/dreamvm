@@ -94,37 +94,36 @@ pub fn assert_public_error_contracts() {
     assert_error::<SpawnProcessError>();
 }
 
-pub struct Counter;
+pub struct Counter {
+    calls: u64,
+}
 
 impl TypedGenServer for Counter {
-    type State = u64;
     type Call = Ping;
     type Cast = Ping;
     type Info = Ping;
 
-    fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
-        Ok(0)
+    fn init(_args: EtfTerm) -> Result<Self, EtfTerm> {
+        Ok(Self { calls: 0 })
     }
 
-    fn handle_call(state: Self::State, request: Self::Call) -> TypedCallReply<Pong, Self::State> {
-        TypedCallReply::Reply {
-            reply: Pong {
-                sequence: request.sequence,
-            },
-            state: state + 1,
-        }
+    fn handle_call(&mut self, request: Self::Call) -> TypedCallReply<Pong> {
+        self.calls += 1;
+        TypedCallReply::Reply(Pong {
+            sequence: request.sequence,
+        })
     }
 
-    fn handle_cast(state: Self::State, _msg: Self::Cast) -> CastReply<Self::State> {
-        CastReply::Continue { state }
+    fn handle_cast(&mut self, _msg: Self::Cast) -> TypedAction {
+        TypedAction::Continue
     }
 
-    fn handle_info(state: Self::State, _msg: Self::Info) -> InfoReply<Self::State> {
-        InfoReply::Continue { state }
+    fn handle_info(&mut self, _msg: Self::Info) -> TypedAction {
+        TypedAction::Continue
     }
 
-    fn handle_foreign(state: Self::State, _term: TermRef<'_>) -> ForeignReply<Self::State> {
-        ForeignReply::Continue { state }
+    fn handle_foreign(&mut self, _term: TermRef<'_>) -> TypedAction {
+        TypedAction::Continue
     }
 }
 
@@ -154,12 +153,17 @@ mod tests {
     #[test]
     fn public_errors_preserve_available_sources() {
         let eval = EvalError::Dispatch(EvalDispatchError::Full);
-        assert!(eval.source().is_some_and(|error| error.is::<EvalDispatchError>()));
+        assert!(
+            eval.source()
+                .is_some_and(|error| error.is::<EvalDispatchError>())
+        );
 
         let call = CallError::UnresolvedDest(DestError::NeedsResolver);
         assert!(call.source().is_some_and(|error| error.is::<DestError>()));
 
-        let decode = EvalError::Decode(ConvError::WrongType { expected: "integer" });
+        let decode = EvalError::Decode(ConvError::WrongType {
+            expected: "integer",
+        });
         assert!(decode.source().is_some_and(|error| error.is::<ConvError>()));
 
         let fiber_decode = FiberCallError::Decode(ConvError::WrongType { expected: "tuple" });
@@ -173,7 +177,11 @@ mod tests {
             module: "global".to_owned(),
             source: EvalError::Dispatch(EvalDispatchError::Full),
         };
-        assert!(resolve.source().is_some_and(|error| error.is::<EvalError>()));
+        assert!(
+            resolve
+                .source()
+                .is_some_and(|error| error.is::<EvalError>())
+        );
 
         let spawn = SpawnError::Spawn(Box::new(std::io::Error::other("child init failed")));
         assert!(
@@ -182,11 +190,17 @@ mod tests {
                 .is_some_and(|error| error.is::<std::io::Error>())
         );
 
-        let conversion = ConvError::WrongType { expected: "integer" };
+        let conversion = ConvError::WrongType {
+            expected: "integer",
+        };
         let import = ImportError::<NoError>::Eval(ImportInfraError::Decode(conversion));
         let infrastructure = import.source().expect("import infrastructure source");
         assert!(infrastructure.is::<ImportInfraError>());
-        assert!(infrastructure.source().is_some_and(|error| error.is::<ConvError>()));
+        assert!(
+            infrastructure
+                .source()
+                .is_some_and(|error| error.is::<ConvError>())
+        );
 
         let import_dispatch = ImportInfraError::Dispatch {
             source: Box::new(EvalDispatchError::Full),

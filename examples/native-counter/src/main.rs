@@ -13,40 +13,36 @@ struct Count {
     value: u64,
 }
 
-struct Counter;
+struct Counter {
+    value: u64,
+}
 
 impl TypedGenServer for Counter {
-    type State = u64;
     type Call = Increment;
     type Cast = Increment;
     type Info = Increment;
 
-    fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
-        Ok(0)
+    fn init(_args: EtfTerm) -> Result<Self, EtfTerm> {
+        Ok(Self { value: 0 })
     }
 
-    fn handle_call(state: Self::State, request: Self::Call) -> TypedCallReply<Count, Self::State> {
-        let value = state + request.by;
-        TypedCallReply::Reply {
-            reply: Count { value },
-            state: value,
-        }
+    fn handle_call(&mut self, request: Self::Call) -> TypedCallReply<Count> {
+        self.value += request.by;
+        TypedCallReply::Reply(Count { value: self.value })
     }
 
-    fn handle_cast(state: Self::State, request: Self::Cast) -> CastReply<Self::State> {
-        CastReply::Continue {
-            state: state + request.by,
-        }
+    fn handle_cast(&mut self, request: Self::Cast) -> TypedAction {
+        self.value += request.by;
+        TypedAction::Continue
     }
 
-    fn handle_info(state: Self::State, request: Self::Info) -> InfoReply<Self::State> {
-        InfoReply::Continue {
-            state: state + request.by,
-        }
+    fn handle_info(&mut self, request: Self::Info) -> TypedAction {
+        self.value += request.by;
+        TypedAction::Continue
     }
 
-    fn handle_foreign(state: Self::State, _term: TermRef<'_>) -> ForeignReply<Self::State> {
-        ForeignReply::Continue { state }
+    fn handle_foreign(&mut self, _term: TermRef<'_>) -> TypedAction {
+        TypedAction::Continue
     }
 }
 

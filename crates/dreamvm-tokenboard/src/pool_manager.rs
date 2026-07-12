@@ -56,7 +56,7 @@
 
 use std::sync::atomic::{AtomicI64, Ordering};
 
-use dreamvm_host_runtime::{CastReply, ForeignReply, InfoReply, TypedCallReply, TypedGenServer};
+use dreamvm_host_runtime::{TypedAction, TypedCallReply, TypedGenServer};
 use dreamvm_messaging::Request;
 use dreamvm_nif::{Decode, Encode, TermRef};
 use erly_etf::Term as EtfTerm;
@@ -148,8 +148,8 @@ pub enum PoolInfo {
     Timeout,
 }
 
-/// The service state.
-pub struct PoolState {
+/// The Tokenboard pool manager.
+pub struct PoolManager {
     /// Admission slots, from the Elixir child spec's init argument.
     capacity: i64,
     /// Slots currently taken.
@@ -165,11 +165,7 @@ pub struct PoolState {
     idle_timeouts: i64,
 }
 
-/// The Tokenboard pool manager.
-pub struct PoolManager;
-
 impl TypedGenServer for PoolManager {
-    type State = PoolState;
     type Call = PoolCall;
     type Cast = PoolCast;
     type Info = PoolInfo;
@@ -179,7 +175,7 @@ impl TypedGenServer for PoolManager {
     /// -- an `init` that crashed on a surprising arg would just make the demo's
     /// supervisor thrash, and the honest OTP behaviour for a missing option is a
     /// default, not a crash.
-    fn init(args: EtfTerm) -> Result<Self::State, EtfTerm> {
+    fn init(args: EtfTerm) -> Result<Self, EtfTerm> {
         let capacity = match args {
             EtfTerm::SmallInteger(n) => i64::from(n),
             EtfTerm::Integer(n) => i64::from(n),
@@ -190,7 +186,7 @@ impl TypedGenServer for PoolManager {
         // first start is incarnation 1.
         let incarnation = INCARNATIONS.fetch_add(1, Ordering::Relaxed) + 1;
 
-        Ok(PoolState {
+        Ok(Self {
             capacity: capacity.max(1),
             in_use: 0,
             jobs_admitted: 0,
@@ -200,96 +196,72 @@ impl TypedGenServer for PoolManager {
         })
     }
 
-    fn handle_call(
-        state: Self::State,
-        request: PoolCall,
-    ) -> TypedCallReply<PoolReply, Self::State> {
+    fn handle_call(&mut self, request: PoolCall) -> TypedCallReply<PoolReply> {
         match request {
             // The admission gate. A refusal is a REPLY, not an exception: the
             // caller is not wrong to ask, and OTP services answer "no" rather
             // than killing their caller for asking at a busy moment.
-            PoolCall::Reserve(_bytes) if state.in_use >= state.capacity => TypedCallReply::Reply {
-                reply: PoolReply::AtCapacity,
-                state,
-            },
+            PoolCall::Reserve(_bytes) if self.in_use >= self.capacity => {
+                TypedCallReply::Reply(PoolReply::AtCapacity)
+            }
             // An admitted document arms the service's receive-timeout: OTP's
             // `{reply, R, S, Timeout}`. A slot is out in the world now, so the
             // service wants to notice if the world goes quiet.
             PoolCall::Reserve(_bytes) => {
-                let state = PoolState {
-                    in_use: state.in_use + 1,
-                    jobs_admitted: state.jobs_admitted + 1,
-                    ..state
-                };
+                self.in_use += 1;
+                self.jobs_admitted += 1;
                 TypedCallReply::ReplyTimeout {
-                    reply: PoolReply::Reserved(state.in_use),
-                    state,
+                    reply: PoolReply::Reserved(self.in_use),
                     after_ms: IDLE_TIMEOUT_MS,
                 }
             }
             PoolCall::Release => {
-                let state = PoolState {
-                    in_use: (state.in_use - 1).max(0),
-                    ..state
-                };
-                TypedCallReply::Reply {
-                    reply: PoolReply::Released(state.in_use),
-                    state,
-                }
+                self.in_use = (self.in_use - 1).max(0);
+                TypedCallReply::Reply(PoolReply::Released(self.in_use))
             }
-            PoolCall::Stats => TypedCallReply::Reply {
-                reply: PoolReply::Stats(
-                    state.in_use,
-                    state.capacity,
-                    state.jobs_admitted,
-                    state.incarnation,
-                ),
-                state,
-            },
-            PoolCall::Timers => TypedCallReply::Reply {
-                reply: PoolReply::Timers(state.reaped, state.idle_timeouts),
-                state,
-            },
+            PoolCall::Stats => TypedCallReply::Reply(PoolReply::Stats(
+                self.in_use,
+                self.capacity,
+                self.jobs_admitted,
+                self.incarnation,
+            )),
+            PoolCall::Timers => {
+                TypedCallReply::Reply(PoolReply::Timers(self.reaped, self.idle_timeouts))
+            }
         }
     }
 
-    fn handle_cast(state: Self::State, msg: PoolCast) -> CastReply<Self::State> {
+    fn handle_cast(&mut self, msg: PoolCast) -> TypedAction {
         let PoolCast::Reset = msg;
-        CastReply::Continue {
-            state: PoolState {
-                in_use: 0,
-                jobs_admitted: 0,
-                ..state
-            },
-        }
+        self.in_use = 0;
+        self.jobs_admitted = 0;
+        TypedAction::Continue
     }
 
     /// Both arms of acceptance element 5 arrive here as ordinary messages.
-    fn handle_info(state: Self::State, msg: PoolInfo) -> InfoReply<Self::State> {
+    fn handle_info(&mut self, msg: PoolInfo) -> TypedAction {
         match msg {
-            PoolInfo::Ping => InfoReply::Continue { state },
+            PoolInfo::Ping => TypedAction::Continue,
 
             // Direction 1: a RUST-armed `Env::send_after` fired. Take the leaked
             // slot back, and arm the receive-timeout on the way out --
-            // `InfoReply::ContinueTimeout` IS OTP's `{noreply, State, Timeout}`.
-            PoolInfo::Reap => InfoReply::ContinueTimeout {
-                state: PoolState {
-                    in_use: (state.in_use - 1).max(0),
-                    reaped: state.reaped + 1,
-                    ..state
-                },
-                after_ms: IDLE_TIMEOUT_MS,
-            },
+            // `TypedAction::ContinueTimeout` IS OTP's
+            // `{noreply, State, Timeout}`.
+            PoolInfo::Reap => {
+                self.in_use = (self.in_use - 1).max(0);
+                self.reaped += 1;
+                TypedAction::ContinueTimeout {
+                    after_ms: IDLE_TIMEOUT_MS,
+                }
+            }
 
             // Direction 2: the receive-timeout fired. Count it and do NOT re-arm
             // -- a self-rearming timeout would leave a 10 Hz heartbeat running in
             // the daemon forever, which is not what the demo is showing.
-            PoolInfo::Timeout => InfoReply::Continue {
-                state: PoolState {
-                    idle_timeouts: state.idle_timeouts + 1,
-                    ..state
-                },
-            },
+            PoolInfo::Timeout => {
+                self.idle_timeouts += 1;
+                TypedAction::Continue
+            }
         }
     }
 
@@ -297,8 +269,8 @@ impl TypedGenServer for PoolManager {
     /// unexpected reached its mailbox, so absorb and continue -- BEAM-faithful,
     /// and the same choice a `handle_info(_, state) -> {noreply, state}` catch-all
     /// makes in Elixir.
-    fn handle_foreign(state: Self::State, _term: TermRef<'_>) -> ForeignReply<Self::State> {
-        ForeignReply::Continue { state }
+    fn handle_foreign(&mut self, _term: TermRef<'_>) -> TypedAction {
+        TypedAction::Continue
     }
 }
 
@@ -315,38 +287,31 @@ mod tests {
     /// refuse the third document.
     #[test]
     fn the_third_document_is_refused_at_a_capacity_of_two() {
-        let state = PoolManager::init(EtfTerm::SmallInteger(2)).expect("init");
-        assert_eq!(state.capacity, 2, "capacity comes from the init argument");
+        let mut manager = PoolManager::init(EtfTerm::SmallInteger(2)).expect("init");
+        assert_eq!(manager.capacity, 2, "capacity comes from the init argument");
 
-        let state = match PoolManager::handle_call(state, PoolCall::Reserve(1)) {
+        match manager.handle_call(PoolCall::Reserve(1)) {
             TypedCallReply::ReplyTimeout {
                 reply: PoolReply::Reserved(n),
-                state,
                 ..
             } => {
                 assert_eq!(n, 1);
-                state
             }
             _ => panic!("the first document must be admitted"),
-        };
+        }
 
-        let state = match PoolManager::handle_call(state, PoolCall::Reserve(1)) {
+        match manager.handle_call(PoolCall::Reserve(1)) {
             TypedCallReply::ReplyTimeout {
                 reply: PoolReply::Reserved(n),
-                state,
                 ..
             } => {
                 assert_eq!(n, 2);
-                state
             }
             _ => panic!("the second document must be admitted"),
-        };
+        }
 
-        match PoolManager::handle_call(state, PoolCall::Reserve(1)) {
-            TypedCallReply::Reply {
-                reply: PoolReply::AtCapacity,
-                ..
-            } => {}
+        match manager.handle_call(PoolCall::Reserve(1)) {
+            TypedCallReply::Reply(PoolReply::AtCapacity) => {}
             _ => panic!("the third document must be REFUSED -- the gate is the seam"),
         }
     }
@@ -354,22 +319,18 @@ mod tests {
     /// Releasing a slot re-opens the gate.
     #[test]
     fn releasing_a_slot_admits_the_next_document() {
-        let state = PoolManager::init(EtfTerm::SmallInteger(1)).expect("init");
-        let state = match PoolManager::handle_call(state, PoolCall::Reserve(1)) {
-            TypedCallReply::ReplyTimeout { state, .. } => state,
+        let mut manager = PoolManager::init(EtfTerm::SmallInteger(1)).expect("init");
+        match manager.handle_call(PoolCall::Reserve(1)) {
+            TypedCallReply::ReplyTimeout { .. } => {}
             _ => unreachable!(),
-        };
-        let state = match PoolManager::handle_call(state, PoolCall::Release) {
-            TypedCallReply::Reply {
-                reply: PoolReply::Released(n),
-                state,
-            } => {
+        }
+        match manager.handle_call(PoolCall::Release) {
+            TypedCallReply::Reply(PoolReply::Released(n)) => {
                 assert_eq!(n, 0, "the slot came back");
-                state
             }
             _ => panic!("release must answer"),
-        };
-        match PoolManager::handle_call(state, PoolCall::Reserve(1)) {
+        }
+        match manager.handle_call(PoolCall::Reserve(1)) {
             TypedCallReply::ReplyTimeout {
                 reply: PoolReply::Reserved(_),
                 ..
@@ -410,25 +371,23 @@ mod tests {
     /// `{noreply, State, Timeout}` sugar the element's other half is.
     #[test]
     fn a_reap_reclaims_the_leaked_slot_and_arms_the_receive_timeout() {
-        let state = PoolManager::init(EtfTerm::SmallInteger(1)).expect("init");
-        let state = match PoolManager::handle_call(state, PoolCall::Reserve(1)) {
+        let mut manager = PoolManager::init(EtfTerm::SmallInteger(1)).expect("init");
+        match manager.handle_call(PoolCall::Reserve(1)) {
             // An admitted document arms the timeout: `{reply, R, S, Timeout}`.
             TypedCallReply::ReplyTimeout {
                 reply: PoolReply::Reserved(_),
-                state,
                 after_ms,
             } => {
                 assert_eq!(after_ms, IDLE_TIMEOUT_MS);
-                state
             }
             _ => panic!("an admitted reserve must arm the receive-timeout"),
-        };
-        assert_eq!(state.in_use, 1, "the slot is out in the world");
+        }
+        assert_eq!(manager.in_use, 1, "the slot is out in the world");
 
-        match PoolManager::handle_info(state, PoolInfo::Reap) {
-            InfoReply::ContinueTimeout { state, after_ms } => {
-                assert_eq!(state.in_use, 0, "the reap timer took the slot back");
-                assert_eq!(state.reaped, 1);
+        match manager.handle_info(PoolInfo::Reap) {
+            TypedAction::ContinueTimeout { after_ms } => {
+                assert_eq!(manager.in_use, 0, "the reap timer took the slot back");
+                assert_eq!(manager.reaped, 1);
                 assert_eq!(after_ms, IDLE_TIMEOUT_MS);
             }
             _ => panic!("a reap must reclaim the slot and re-arm the timeout"),
@@ -440,15 +399,12 @@ mod tests {
     /// the daemon forever.
     #[test]
     fn a_fired_receive_timeout_is_counted_and_does_not_re_arm() {
-        let state = PoolManager::init(EtfTerm::Nil).expect("init");
-        match PoolManager::handle_info(state, PoolInfo::Timeout) {
-            InfoReply::Continue { state } => {
-                assert_eq!(state.idle_timeouts, 1);
-                match PoolManager::handle_call(state, PoolCall::Timers) {
-                    TypedCallReply::Reply {
-                        reply: PoolReply::Timers(reaped, idle),
-                        ..
-                    } => {
+        let mut manager = PoolManager::init(EtfTerm::Nil).expect("init");
+        match manager.handle_info(PoolInfo::Timeout) {
+            TypedAction::Continue => {
+                assert_eq!(manager.idle_timeouts, 1);
+                match manager.handle_call(PoolCall::Timers) {
+                    TypedCallReply::Reply(PoolReply::Timers(reaped, idle)) => {
                         assert_eq!((reaped, idle), (0, 1), "counters report what FIRED");
                     }
                     _ => panic!("`:timers` must answer"),
