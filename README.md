@@ -188,14 +188,65 @@ The pinned reference toolchain is OTP 29.0.1, Elixir 1.20, Gleam 1.15.
 
 ## Try it
 
+Build the binary:
+
 ```sh
 cargo build --release -p dreamvm-cli
+alias dreamvm=./target/release/dreamvm
+```
 
-./target/release/dreamvm run \
-    crates/dreamvm-test-fixtures/fixtures/factorial.beam \
-    factorial:fact/1 20
+Write some Erlang:
+
+```erlang
+% factorial.erl
+-module(factorial).
+-export([fact/1]).
+
+fact(0) -> 1;
+fact(N) -> N * fact(N - 1).
+```
+
+Compile it and run it. DREAM is not just a runtime you feed bytecode to:
+it carries the compiler, so it takes you from source to a running node
+without a separate OTP install anywhere on the machine.
+
+```sh
+dreamvm erlc factorial.erl                 # -> factorial.beam
+dreamvm run factorial.beam factorial:fact/1 20
 # 2432902008176640000
 ```
+
+Elixir works the same way, and the shell is the one you already know:
+
+```sh
+dreamvm elixirc lib/my_app.ex
+dreamvm iex -S mix                         # or: dreamvm mix phx.server
+```
+
+Those are the real tools, not lookalikes -- `erlc`, `elixirc`, `iex`,
+`mix`, `escript`, `dialyzer`, `ct_run` -- running against DREAM instead of
+the C BEAM.
+
+### Becoming the toolchain
+
+You do not have to prefix anything, either. `dreamvm` is one binary that
+dispatches on the name it is called by, so it can stand in for the OTP
+toolchain wholesale:
+
+```sh
+dreamvm link ~/.local/bin     # erl, erlc, escript, ct_run, dialyzer,
+                              # typer, elixir, elixirc, iex, mix -> dreamvm
+export PATH=~/.local/bin:$PATH
+
+mix test                      # your Makefiles, your CI, your rebar config,
+make                          # your muscle memory. Nothing knows.
+```
+
+Now the existing build tooling in a project you did not write compiles and
+runs on DREAM without being told. That is the pilot in one line: point
+`PATH` at it, run what you already have, diff the behaviour and the
+numbers against stock OTP, and change nothing else. Point `PATH` back to
+undo it.
 
 `docs/install.md` covers the real install paths: cargo, the mise plugin,
 and the compat binary.
