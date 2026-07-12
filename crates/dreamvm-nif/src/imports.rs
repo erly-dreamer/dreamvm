@@ -135,10 +135,16 @@ pub enum ImportInfraError {
     Timeout,
     /// The reply arrived but did not decode into the requested Rust type.
     Decode(ConvError),
-    /// The call could not be dispatched onto the VM, or the reply channel closed
-    /// with no value (the VM shut down mid-call). `detail` is a rendered cause.
-    Unreachable {
-        /// A rendered cause for the dispatch / channel failure.
+    /// The call could not be dispatched onto the VM.
+    Dispatch {
+        /// The runtime's dispatch error.
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+    /// The reply channel closed with no value because the VM stopped mid-call.
+    Closed,
+    /// The runtime returned a reply with an invalid transport shape.
+    InvalidReply {
+        /// The unexpected shape, rendered for diagnostics.
         detail: String,
     },
 }
@@ -163,7 +169,9 @@ impl std::fmt::Display for ImportInfraError {
             ),
             Self::Timeout => f.write_str("import timed out"),
             Self::Decode(e) => write!(f, "import reply decode failed: {e}"),
-            Self::Unreachable { detail } => write!(f, "import unreachable: {detail}"),
+            Self::Dispatch { source } => write!(f, "import dispatch failed: {source}"),
+            Self::Closed => f.write_str("import reply channel closed with no value"),
+            Self::InvalidReply { detail } => write!(f, "invalid import reply: {detail}"),
         }
     }
 }
@@ -172,6 +180,7 @@ impl std::error::Error for ImportInfraError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Decode(error) => Some(error),
+            Self::Dispatch { source } => Some(source.as_ref()),
             _ => None,
         }
     }

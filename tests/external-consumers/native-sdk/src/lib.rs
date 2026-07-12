@@ -88,6 +88,7 @@ pub fn assert_public_error_contracts() {
     assert_error::<ImportInfraError>();
     assert_error::<RecvTimeout>();
     assert_error::<ReplyError>();
+    assert_error::<ResolveError>();
     assert_error::<SendError>();
     assert_error::<SpawnError>();
     assert_error::<SpawnProcessError>();
@@ -158,10 +159,35 @@ mod tests {
         let call = CallError::UnresolvedDest(DestError::NeedsResolver);
         assert!(call.source().is_some_and(|error| error.is::<DestError>()));
 
+        let decode = EvalError::Decode(ConvError::WrongType { expected: "integer" });
+        assert!(decode.source().is_some_and(|error| error.is::<ConvError>()));
+
+        let resolve = ResolveError::Eval {
+            module: "global".to_owned(),
+            source: EvalError::Dispatch(EvalDispatchError::Full),
+        };
+        assert!(resolve.source().is_some_and(|error| error.is::<EvalError>()));
+
+        let spawn = SpawnError::Spawn(Box::new(std::io::Error::other("child init failed")));
+        assert!(
+            spawn
+                .source()
+                .is_some_and(|error| error.is::<std::io::Error>())
+        );
+
         let conversion = ConvError::WrongType { expected: "integer" };
         let import = ImportError::<NoError>::Eval(ImportInfraError::Decode(conversion));
         let infrastructure = import.source().expect("import infrastructure source");
         assert!(infrastructure.is::<ImportInfraError>());
         assert!(infrastructure.source().is_some_and(|error| error.is::<ConvError>()));
+
+        let import_dispatch = ImportInfraError::Dispatch {
+            source: Box::new(EvalDispatchError::Full),
+        };
+        assert!(
+            import_dispatch
+                .source()
+                .is_some_and(|error| error.is::<EvalDispatchError>())
+        );
     }
 }

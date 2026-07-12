@@ -33,7 +33,7 @@ use std::time::Duration;
 
 use dreamvm_messaging::{Dest, DestError, IntoDest, ReplyHost, Request};
 use dreamvm_nif::imports::{BeamImportRegistration, ImportHost, ImportInfraError};
-use dreamvm_nif::{Decode, Encode, TermRef, encode_owned_to_term, encode_to_term};
+use dreamvm_nif::{ConvError, Decode, Encode, TermRef, encode_owned_to_term, encode_to_term};
 use dreamvm_node_substrate::{EvalDispatchError, EvalHandle, SendDest};
 use dreamvm_process::CompletionSender;
 use dreamvm_sched::{ChildSpawnError, Scheduler, SpawnChildFactory, SpawnChildRequest};
@@ -67,7 +67,9 @@ pub enum EvalError {
         reason: String,
     },
     /// The reply arrived but did not decode into the requested Rust type.
-    Decode(String),
+    Decode(ConvError),
+    /// The VM reply did not have the protocol shape required by the operation.
+    InvalidReply(String),
     /// The reply channel closed with no value: the VM shut down mid-eval, or the
     /// eval was cancelled from elsewhere.
     Closed,
@@ -79,7 +81,8 @@ impl std::fmt::Display for EvalError {
             Self::Dispatch(e) => write!(f, "eval dispatch failed: {e}"),
             Self::Timeout => write!(f, "eval timed out (runner cancelled)"),
             Self::Crashed { reason } => write!(f, "eval crashed: {reason}"),
-            Self::Decode(msg) => write!(f, "eval reply decode failed: {msg}"),
+            Self::Decode(error) => write!(f, "eval reply decode failed: {error}"),
+            Self::InvalidReply(detail) => write!(f, "invalid eval reply: {detail}"),
             Self::Closed => write!(f, "eval reply channel closed with no value"),
         }
     }
@@ -89,6 +92,7 @@ impl std::error::Error for EvalError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Dispatch(error) => Some(error),
+            Self::Decode(error) => Some(error),
             _ => None,
         }
     }
@@ -136,7 +140,7 @@ impl Node {
         let outcome = self
             .eval_outcome(module, function, encode_args(args), timeout)
             .await?;
-        T::decode(TermRef::new(&outcome)).map_err(|e| EvalError::Decode(e.to_string()))
+        T::decode(TermRef::new(&outcome)).map_err(EvalError::Decode)
     }
 
     /// The eval flow returning the raw OUTCOME term (not decoded): mint alias,
@@ -277,7 +281,7 @@ impl Node {
     /// image. It is for source you have in hand, at runtime.
     pub fn compile_and_load(&self, src: &str) -> Result<String, EvalError> {
         fn decode_err(what: &str, got: &Term) -> EvalError {
-            EvalError::Decode(format!("{what}: unexpected {got:?}"))
+            EvalError::InvalidReply(format!("{what}: unexpected {got:?}"))
         }
         fn erl_list(items: Vec<Term>) -> Term {
             items
@@ -325,8 +329,9 @@ impl Node {
         // `{ok, Module, Beam}`, or `{error, Errors, Warnings}` carrying the
         // compiler's own diagnostics -- far more use than a flattened string,
         // so surface them rather than swallowing them.
-        let module = elem(&compiled, "ok", 1, "compile:forms/2")
-            .map_err(|_| EvalError::Decode(format!("compile:forms/2 failed: {compiled:?}")))?;
+        let module = elem(&compiled, "ok", 1, "compile:forms/2").map_err(|_| {
+            EvalError::InvalidReply(format!("compile:forms/2 failed: {compiled:?}"))
+        })?;
         let beam = elem(&compiled, "ok", 2, "compile:forms/2")?;
         let name = match module.view() {
             dreamvm_term::ReprView::Atom(a) => a.atom().as_str().to_string(),
@@ -337,8 +342,9 @@ impl Node {
         // prepared-code handle on `is_reference/1` (erlang.erl:7513, per
         // `-opaque prepared_code() :: reference()` at erlang.erl:394).
         let loaded = self.eval_blocking_terms("erlang", "load_module", vec![module, beam])?;
-        elem(&loaded, "module", 1, "erlang:load_module/2")
-            .map_err(|_| EvalError::Decode(format!("erlang:load_module/2 failed: {loaded:?}")))?;
+        elem(&loaded, "module", 1, "erlang:load_module/2").map_err(|_| {
+            EvalError::InvalidReply(format!("erlang:load_module/2 failed: {loaded:?}"))
+        })?;
         Ok(name)
     }
 
@@ -575,7 +581,7 @@ impl Node {
     /// `global:whereis_name(Name)` / `Mod:whereis_name(Name)` eval (the off-VM
     /// resolver -- resolution IS eval by definition). A registry that returns a
     /// non-pid (`undefined`) is a resolution failure.
-    async fn resolve_dest(&self, dest: Dest, timeout: Duration) -> Result<SendDest, String> {
+    async fn resolve_dest(&self, dest: Dest, timeout: Duration) -> Result<SendDest, ResolveError> {
         match dest {
             Dest::Pid(pid) => Ok(pid_to_send_dest(pid, self.eval.node())),
             Dest::Name(name) => Ok(SendDest::LocalName(name)),
@@ -591,7 +597,7 @@ impl Node {
         module: &str,
         name: &OffHeapTerm,
         timeout: Duration,
-    ) -> Result<SendDest, String> {
+    ) -> Result<SendDest, ResolveError> {
         let outcome = self
             .eval_outcome(
                 module,
@@ -600,10 +606,16 @@ impl Node {
                 timeout,
             )
             .await
-            .map_err(|e| format!("{module}:whereis_name resolution failed: {e}"))?;
+            .map_err(|source| ResolveError::Eval {
+                module: module.to_owned(),
+                source,
+            })?;
         match outcome.view() {
             ReprView::Pid(pid) => Ok(pid_to_send_dest(pid.inner().clone(), self.eval.node())),
-            other => Err(format!("{module}:whereis_name returned no pid ({other:?})")),
+            other => Err(ResolveError::NotPid {
+                module: module.to_owned(),
+                returned: format!("{other:?}"),
+            }),
         }
     }
 
@@ -639,7 +651,7 @@ impl Node {
         reply_rx
             .recv()
             .map_err(|_| SpawnError::SchedulerGone)?
-            .map_err(|e| SpawnError::Spawn(e.to_string()))
+            .map_err(SpawnError::Spawn)
     }
 
     /// [`Node::spawn_gen_server`]'s typed twin (v0.8 C2b): spawn a
@@ -678,12 +690,12 @@ impl Node {
             }
             SpecKind::Thread(_) => {
                 return Err(SpawnProcessError::Spawn(
-                    "a thread-tier spec was passed to spawn_async; use spawn_thread".to_owned(),
+                    "a thread-tier spec was passed to spawn_async; use spawn_thread".into(),
                 ));
             }
             SpecKind::Sync(_) => {
                 return Err(SpawnProcessError::Spawn(
-                    "a fiber (sync) spec was passed to spawn_async; use spawn_sync".to_owned(),
+                    "a fiber (sync) spec was passed to spawn_async; use spawn_sync".into(),
                 ));
             }
         };
@@ -727,7 +739,7 @@ impl Node {
             SpecKind::Async(_) | SpecKind::Thread(_) => {
                 return Err(SpawnProcessError::Spawn(
                     "a non-fiber spec was passed to spawn_sync; use spawn_async / spawn_thread"
-                        .to_owned(),
+                        .into(),
                 ));
             }
         };
@@ -769,12 +781,12 @@ impl Node {
             ),
             SpecKind::Async(_) => {
                 return Err(SpawnProcessError::Spawn(
-                    "an async-tier spec was passed to spawn_thread; use spawn_async".to_owned(),
+                    "an async-tier spec was passed to spawn_thread; use spawn_async".into(),
                 ));
             }
             SpecKind::Sync(_) => {
                 return Err(SpawnProcessError::Spawn(
-                    "a fiber (sync) spec was passed to spawn_thread; use spawn_sync".to_owned(),
+                    "a fiber (sync) spec was passed to spawn_thread; use spawn_sync".into(),
                 ));
             }
         };
@@ -796,7 +808,7 @@ impl Node {
         reply_rx
             .recv()
             .map_err(|_| SpawnProcessError::SchedulerGone)?
-            .map_err(|e| SpawnProcessError::Spawn(e.to_string()))
+            .map_err(SpawnProcessError::Spawn)
     }
 
     /// Block on the init handshake for a just-spawned tier process (P3): wait for
@@ -894,7 +906,7 @@ pub enum SpawnProcessError {
     SchedulerGone,
     /// The spawn factory failed on the scheduler thread (a caught panic, or a
     /// setup error building the process).
-    Spawn(String),
+    Spawn(ChildSpawnError),
     /// The body raised or panicked BEFORE acking init: a typed init failure,
     /// distinct from a running child that crashed. `reason` is the rendered
     /// exit/panic reason.
@@ -914,7 +926,7 @@ impl std::fmt::Display for SpawnProcessError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::SchedulerGone => write!(f, "spawn scheduler channel closed"),
-            Self::Spawn(msg) => write!(f, "tier process spawn failed: {msg}"),
+            Self::Spawn(error) => write!(f, "tier process spawn failed: {error}"),
             Self::InitFailed { reason } => write!(f, "tier process init failed: {reason}"),
             Self::InitTimeout => write!(f, "tier process init timed out (pid killed)"),
             Self::PoolSaturated => write!(f, "thread tier pool saturated"),
@@ -922,7 +934,14 @@ impl std::fmt::Display for SpawnProcessError {
     }
 }
 
-impl std::error::Error for SpawnProcessError {}
+impl std::error::Error for SpawnProcessError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Spawn(error) => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+}
 
 /// Why a [`Node::spawn_gen_server`] failed.
 #[derive(Debug)]
@@ -931,19 +950,67 @@ pub enum SpawnError {
     /// (the VM is gone).
     SchedulerGone,
     /// The spawn ran but failed (init raised, name already registered, ...).
-    Spawn(String),
+    Spawn(ChildSpawnError),
 }
 
 impl std::fmt::Display for SpawnError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::SchedulerGone => write!(f, "spawn scheduler channel closed"),
-            Self::Spawn(msg) => write!(f, "gen_server spawn failed: {msg}"),
+            Self::Spawn(error) => write!(f, "gen_server spawn failed: {error}"),
         }
     }
 }
 
-impl std::error::Error for SpawnError {}
+impl std::error::Error for SpawnError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Spawn(error) => Some(error.as_ref()),
+            Self::SchedulerGone => None,
+        }
+    }
+}
+
+/// Why a `{global, _}` or `{via, _, _}` destination could not be resolved.
+#[derive(Debug)]
+pub enum ResolveError {
+    /// Calling the destination registry's `whereis_name/1` failed.
+    Eval {
+        /// Registry module (`global` or the requested `via` module).
+        module: String,
+        /// The eval failure.
+        source: EvalError,
+    },
+    /// The registry returned a value other than a pid.
+    NotPid {
+        /// Registry module (`global` or the requested `via` module).
+        module: String,
+        /// The returned value, rendered for diagnostics.
+        returned: String,
+    },
+}
+
+impl std::fmt::Display for ResolveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Eval { module, source } => {
+                write!(f, "{module}:whereis_name/1 failed: {source}")
+            }
+            Self::NotPid { module, returned } => {
+                write!(f, "{module}:whereis_name/1 returned {returned}, not a pid")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ResolveError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Eval { source, .. } => Some(source),
+            Self::NotPid { .. } => None,
+        }
+    }
+}
 
 /// Why a [`Node::call`] did not produce a decoded reply.
 #[derive(Debug)]
@@ -956,12 +1023,14 @@ pub enum CallError {
     /// The reply channel closed with no value (the VM shut down mid-call).
     Closed,
     /// The reply did not decode into the requested reply type.
-    Decode(String),
+    Decode(ConvError),
+    /// The reply did not have the `{Tag, Reply}` gen-call shape.
+    InvalidReply(String),
     /// A `{global,_}`/`{via,_,_}` dest could not be resolved to a pid (the
     /// `whereis_name` eval failed, or returned a non-pid). The blocking twin
     /// `call_blocking` reports these dests as [`Self::UnresolvedDest`] instead
     /// (it cannot await the resolver).
-    Resolve(String),
+    Resolve(ResolveError),
     /// The blocking-twin path was handed a `{global,_}`/`{via,_,_}` dest, which
     /// only the async `call` resolves.
     UnresolvedDest(DestError),
@@ -973,8 +1042,9 @@ impl std::fmt::Display for CallError {
             Self::Dispatch(e) => write!(f, "call dispatch failed: {e}"),
             Self::Timeout => write!(f, "call timed out"),
             Self::Closed => write!(f, "call reply channel closed with no value"),
-            Self::Decode(msg) => write!(f, "call reply decode failed: {msg}"),
-            Self::Resolve(msg) => write!(f, "call destination resolution failed: {msg}"),
+            Self::Decode(error) => write!(f, "call reply decode failed: {error}"),
+            Self::InvalidReply(detail) => write!(f, "invalid call reply: {detail}"),
+            Self::Resolve(error) => write!(f, "call destination resolution failed: {error}"),
             Self::UnresolvedDest(e) => write!(f, "call destination unresolved: {e}"),
         }
     }
@@ -984,6 +1054,8 @@ impl std::error::Error for CallError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Dispatch(error) => Some(error),
+            Self::Decode(error) => Some(error),
+            Self::Resolve(error) => Some(error),
             Self::UnresolvedDest(error) => Some(error),
             _ => None,
         }
@@ -996,7 +1068,7 @@ pub enum SendError {
     /// The send could not be queued onto the VM's ingress lane.
     Dispatch(EvalDispatchError),
     /// A `{global,_}`/`{via,_,_}` dest could not be resolved to a pid.
-    Resolve(String),
+    Resolve(ResolveError),
     /// A `reply_via` target term was neither a pid nor an alias ref (a
     /// structurally invalid reply target -- unreachable for a `ReplyTo` built by
     /// `classify`, kept honest for the trait's open surface).
@@ -1007,7 +1079,7 @@ impl std::fmt::Display for SendError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Dispatch(e) => write!(f, "send dispatch failed: {e}"),
-            Self::Resolve(msg) => write!(f, "send destination resolution failed: {msg}"),
+            Self::Resolve(error) => write!(f, "send destination resolution failed: {error}"),
             Self::BadReplyTarget => {
                 write!(f, "reply_via target was neither a pid nor an alias ref")
             }
@@ -1019,6 +1091,7 @@ impl std::error::Error for SendError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Dispatch(error) => Some(error),
+            Self::Resolve(error) => Some(error),
             _ => None,
         }
     }
@@ -1076,12 +1149,12 @@ fn decode_call_reply<T: Decode>(msg: &Term) -> Result<T, CallError> {
     let reply = match msg.view() {
         ReprView::Tuple(elems) if elems.len() == 2 => elems[1].clone(),
         other => {
-            return Err(CallError::Decode(format!(
+            return Err(CallError::InvalidReply(format!(
                 "gen_call reply was not {{Tag, Reply}}: {other:?}"
             )));
         }
     };
-    T::decode(TermRef::new(&reply)).map_err(|e| CallError::Decode(e.to_string()))
+    T::decode(TermRef::new(&reply)).map_err(CallError::Decode)
 }
 
 /// Intern an MFA atom. `Atom` interning is content-addressed and needs no VM
@@ -1142,13 +1215,12 @@ fn eval_error_to_infra(e: EvalError) -> ImportInfraError {
     match e {
         EvalError::Timeout => ImportInfraError::Timeout,
         EvalError::Crashed { reason } => ImportInfraError::Crashed { reason },
-        EvalError::Dispatch(d) => ImportInfraError::Unreachable {
-            detail: d.to_string(),
+        EvalError::Dispatch(source) => ImportInfraError::Dispatch {
+            source: Box::new(source),
         },
-        EvalError::Closed => ImportInfraError::Unreachable {
-            detail: "eval reply channel closed with no value".to_string(),
-        },
-        EvalError::Decode(d) => ImportInfraError::Unreachable { detail: d },
+        EvalError::Closed => ImportInfraError::Closed,
+        EvalError::Decode(error) => ImportInfraError::Decode(error),
+        EvalError::InvalidReply(detail) => ImportInfraError::InvalidReply { detail },
     }
 }
 
@@ -1224,7 +1296,7 @@ fn encode_args<A: Encode>(args: &[A]) -> Vec<Term> {
 fn unwrap_reply(reply: &Term) -> Result<Term, EvalError> {
     match reply.view() {
         ReprView::Tuple(elems) if elems.len() == 2 => Ok(elems[1].clone()),
-        other => Err(EvalError::Decode(format!(
+        other => Err(EvalError::InvalidReply(format!(
             "eval reply was not {{Ref, Outcome}}: {other:?}"
         ))),
     }
@@ -1244,7 +1316,7 @@ fn outcome_of(reply: &Term) -> Result<Term, EvalError> {
 /// path; the async path uses [`outcome_of`] then decodes).
 fn decode_reply<T: Decode>(reply: &Term) -> Result<T, EvalError> {
     let outcome = outcome_of(reply)?;
-    T::decode(TermRef::new(&outcome)).map_err(|e| EvalError::Decode(e.to_string()))
+    T::decode(TermRef::new(&outcome)).map_err(EvalError::Decode)
 }
 
 /// If `outcome` is the OTP-`catch` crash shape `{'EXIT', Reason}`, render

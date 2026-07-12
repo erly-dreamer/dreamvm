@@ -240,10 +240,10 @@ fn a_tier_name_collision_fails_the_spawn_loudly() {
     // this spawn returned.
     let outcome = node.spawn_async(ProcessSpec::async_fn(atom("singleton"), looper));
     match outcome {
-        Err(SpawnProcessError::Spawn(msg)) => {
+        Err(SpawnProcessError::Spawn(error)) => {
             assert!(
-                msg.contains("already_started"),
-                "the failure must carry already_started, got: {msg}"
+                error.to_string().contains("already_started"),
+                "the failure must carry already_started, got: {error}"
             );
         }
         other => panic!("expected Spawn(already_started..), got {other:?}"),

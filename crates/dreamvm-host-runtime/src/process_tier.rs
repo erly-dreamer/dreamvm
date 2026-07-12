@@ -836,7 +836,7 @@ pub(crate) fn sync_spawn_factory(
             }
         }
     })
-    .map_err(|e| SpawnProcessError::Spawn(format!("fiber stack allocation failed: {e}")))?;
+    .map_err(|e| SpawnProcessError::Spawn(format!("fiber stack allocation failed: {e}").into()))?;
 
     Ok(Box::new(
         move |sched: &mut Scheduler| -> Result<ErlPid, ChildSpawnError> {

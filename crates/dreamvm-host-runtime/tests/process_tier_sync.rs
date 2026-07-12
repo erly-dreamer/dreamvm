@@ -230,9 +230,9 @@ fn a_fiber_name_collision_fails_the_spawn_loudly() {
 
     let outcome = node.spawn_sync(looper("singleton_fiber"));
     match outcome {
-        Err(SpawnProcessError::Spawn(msg)) => assert!(
-            msg.contains("already_started"),
-            "the failure must carry already_started, got: {msg}"
+        Err(SpawnProcessError::Spawn(error)) => assert!(
+            error.to_string().contains("already_started"),
+            "the failure must carry already_started, got: {error}"
         ),
         other => panic!("expected Spawn(already_started..), got {other:?}"),
     }
