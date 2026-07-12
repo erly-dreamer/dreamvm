@@ -8282,10 +8282,43 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
     }
 
     fn send(&mut self, ctx: &mut ProcessBifCtx<'_>, to: &Term, msg: Term) -> Result<(), Exception> {
-        ctx.table
+        let delivered = ctx
+            .table
             .deliver_send(self.pid.inner(), to, &msg, true)
-            .map(|_| ())
-            .map_err(|_| Exception::badarg_no_interner())
+            .map_err(|_| Exception::badarg_no_interner())?;
+
+        // Seq_trace SEND event for the native `env.send` seam. `deliver_send`
+        // has already advanced the sender's token serial (OTP's
+        // `seq_trace_update_serial`), so emit AFTER delivery, gated on the
+        // system seq tracer + the token's `send` flag inside the helper. This
+        // mirrors the two BEAM send seams that carry the identical guard --
+        // `op_send` (the `!` operator) and the `erlang:send/2,3` BIF
+        // (`route_send` in dreamvm-bif-erlang) -- so a native `env.send` (and
+        // the `reply` / `gen_call_send` that ride it) is indistinguishable from
+        // a BEAM send to a seq_trace tracer: the token propagates AND the SEND
+        // event fires. Before this, the native boundary stamped the token into
+        // the receiver's mailbox but dropped the SEND event the two BEAM seams
+        // emit. OTP: `bif.c::do_send` -> `seq_trace_output(..., SEQ_TRACE_SEND,
+        // ...)`.
+        let caller_pid = self.pid.inner().clone();
+        if let Some(token) = ctx
+            .table
+            .get(&caller_pid)
+            .and_then(|p| p.flags.seq_trace_token.clone())
+        {
+            let receiver = match &delivered {
+                Some(target_pid) => Term::pid(dreamvm_term::Pid::new(target_pid.clone())),
+                None => to.clone(),
+            };
+            dreamvm_bif_erlang::seq_trace::emit_seq_trace_send(
+                ctx.table,
+                &token,
+                &caller_pid,
+                receiver,
+                msg.clone(),
+            );
+        }
+        Ok(())
     }
 
     fn link(&mut self, ctx: &mut ProcessBifCtx<'_>, target: &erly_symbols::Pid) -> bool {
@@ -29694,6 +29727,95 @@ mod tests {
                 .is_some_and(|r| r.monitors_out.contains_key(&mref)),
             "env.monitor must route to ProcessTable::monitor (monitors_out records the ref)"
         );
+    }
+
+    // C6 (seq_trace): the native `env.send` seam emits the seq_trace SEND event
+    // with the caller's ambient token -- the same `{seq_trace, Label, {send,
+    // {Lastcnt, Serial}, Sender, Receiver, Msg}}` event `op_send` and the
+    // `erlang:send/2,3` BIF emit -- so a native send is indistinguishable from a
+    // BEAM send to a system seq tracer (token propagates AND the event fires).
+    #[test]
+    fn env_send_emits_the_seq_trace_send_event_with_the_callers_token() {
+        use dreamvm_process::{ProcessTable, SeqTraceToken, SpawnOpts};
+
+        let atom_table = std::sync::Arc::new(make_atom_table());
+        let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
+        let caller_erl = process_table.spawn(SpawnOpts::default());
+        let receiver_erl = process_table.spawn(SpawnOpts::default());
+        let tracer_erl = process_table.spawn(SpawnOpts::default());
+        let process_bif_table = ProcessBifTable::new();
+        let mut process = Process::new(Pid::new(caller_erl.clone()));
+
+        // Arm the caller's token (label 42, send flag on) on the TABLE entry:
+        // both `deliver_send` and the emit read `table.get(caller).flags`.
+        process_table
+            .get_mut(&caller_erl)
+            .unwrap()
+            .flags
+            .seq_trace_token = Some(SeqTraceToken {
+            label: Term::int(42),
+            send: true,
+            ..SeqTraceToken::default()
+        });
+        // Set the VM-global system seq tracer (nextest isolates this per test).
+        let prev_tracer =
+            dreamvm_bif_erlang::seq_trace::set_system_seq_tracer(Some(tracer_erl.clone()));
+
+        let to = Term::pid(dreamvm_term::Pid::new(receiver_erl.clone()));
+        {
+            let mut ctx =
+                ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+            let mut env =
+                dreamvm_bif_traits::Env::new_bif(&mut process, &mut ctx, caller_erl.clone());
+            env.send(&to, Term::int(99)).expect("env.send delivers");
+        }
+
+        // The tracer's mailbox holds exactly one event:
+        //   {seq_trace, 42, {send, {0, 1}, CallerPid, ReceiverPid, 99}}
+        let events = process_table.get(&tracer_erl).unwrap().inbox.peek_all();
+        assert_eq!(events.len(), 1, "exactly one seq_trace SEND event");
+        let ev = &events[0];
+        let dreamvm_term::ReprView::Tuple(top) = ev.view() else {
+            panic!("event not a tuple: {ev:?}");
+        };
+        assert_eq!(top.len(), 3, "no-timestamp form is a 3-tuple");
+        assert!(
+            matches!(top[0].view(), dreamvm_term::ReprView::Atom(a) if a.atom().as_str() == "seq_trace"),
+            "tag is seq_trace"
+        );
+        assert!(
+            matches!(top[1].view(), dreamvm_term::ReprView::Int(42)),
+            "label = 42"
+        );
+        let dreamvm_term::ReprView::Tuple(info) = top[2].view() else {
+            panic!("info not a tuple");
+        };
+        assert_eq!(info.len(), 5, "info is the 5-tuple");
+        assert!(
+            matches!(info[0].view(), dreamvm_term::ReprView::Atom(a) if a.atom().as_str() == "send"),
+            "event type = send"
+        );
+        let dreamvm_term::ReprView::Tuple(ser) = info[1].view() else {
+            panic!("serial not a tuple");
+        };
+        assert!(
+            matches!(ser[0].view(), dreamvm_term::ReprView::Int(0)),
+            "lastcnt = 0"
+        );
+        assert!(
+            matches!(ser[1].view(), dreamvm_term::ReprView::Int(1)),
+            "serial = 1 after the first send"
+        );
+        assert!(
+            matches!(info[3].view(), dreamvm_term::ReprView::Pid(_)),
+            "receiver pid slot"
+        );
+        assert!(
+            matches!(info[4].view(), dreamvm_term::ReprView::Int(99)),
+            "message payload"
+        );
+
+        dreamvm_bif_erlang::seq_trace::set_system_seq_tracer(prev_tracer);
     }
 
     // C7: the `monitor_nodes` Env verb routes through `ProcessImpl` to arm the
