@@ -45,6 +45,7 @@
 
 pub mod alias_trace;
 pub mod async_bif;
+pub mod build_info;
 pub mod cancel;
 pub mod connect_queue;
 pub mod cross_sched;
@@ -66,6 +67,7 @@ pub mod resource_registry;
 pub mod socket_delivery;
 pub mod socket_io_accounting;
 
+pub use build_info::{BuildInfo, NativeCrate, build_info, set_build_info};
 pub use cancel::{CancelOnDrop, CancelToken};
 pub use cross_sched::{
     Channel, CrossSchedSignal, IntrospectItems, IntrospectReply, Receiver, Sender, StagedToken,
