@@ -3264,6 +3264,22 @@ impl Process {
         self.inbox.has_pending_observable_exit(self.flags.trap_exit)
     }
 
+    /// Whether a queued exit signal would TERMINATE this process at its next
+    /// drain (as opposed to merely being observed as an `{'EXIT', ..}` message
+    /// under `trap_exit`). The narrower half of
+    /// [`Self::has_pending_observable_exit`]: a direct `exit(Pid, kill)`
+    /// bypasses `trap_exit` and is always fatal; an abnormal exit is fatal only
+    /// when not trapped.
+    ///
+    /// The trap-interrupt path (`interrupt_trap_with_exit_signal`) uses this to
+    /// tell a FATAL signal from a trappable one: OTP's kill is unconditional
+    /// and untrappable -- no further user code runs in the target -- so a
+    /// trap-parked process taking a fatal signal must DIE, never resume into
+    /// its continuation. See [`crate::inbox::Inbox::pending_fatal_exit`].
+    pub fn has_pending_fatal_exit(&self) -> bool {
+        self.inbox.pending_fatal_exit(self.flags.trap_exit)
+    }
+
     /// Snapshot the layer-6 GC counters for
     /// `process_info(Pid, garbage_collection_info)` (observability O4c).
     ///

@@ -5175,6 +5175,82 @@ impl Scheduler {
     /// heap-independent `Box`-RAII terms, so the abandon result is safe to hand
     /// to the resuming process under the C4 flip without an arena copy.
     pub(crate) fn interrupt_trap_with_exit_signal(&mut self, pid: &ErlPid) {
+        // BEAM-COMPAT (the non-negotiable axis): a FATAL signal -- a direct
+        // `exit(Pid, kill)` (unconditional, untrappable) or an abnormal exit to
+        // a non-trapping process -- terminates the target with NO further user
+        // code. It must NOT take the poll-once-and-resume path below: resuming
+        // hands the abandoned trap's `{error, closed}` back as the BIF's RETURN
+        // VALUE, and the process then runs its CONTINUATION (the code after the
+        // call) before finally dying at its next receive. OTP runs nothing.
+        //
+        // So: drop the trap and let the signal drain kill the process. The
+        // poll-once resume below is for TRAPPABLE exits only, where the process
+        // legitimately survives to see an `{'EXIT', ..}` message and the
+        // promptness deviation (substrate 1.5 / ADR 0030) applies.
+        //
+        // Found by the E5 acceptance demo: a `kill` mid-dirty-BIF resumed the
+        // victim, which then `send`-ed to a LiveView from beyond the grave.
+        if self
+            .table
+            .get(pid)
+            .is_some_and(|p| p.has_pending_fatal_exit())
+        {
+            // Drop the parked op: the process is dying and a result has no one
+            // left to receive it. Do NOT resume it -- resuming would re-enter
+            // the interpreter AFTER the trapping call and run the continuation.
+            if let Some(proc) = self.table.get_mut(pid) {
+                proc.pending_trap = None;
+                proc.mailbox_await = None;
+                proc.trap_wants_mailbox = false;
+            }
+            // Apply the fatal exit HERE, from the signal itself, so no bytecode
+            // can execute between the signal and the death. Non-fatal signals
+            // queued ahead of it are consumed in order (they are inert for a
+            // dying process: a `normal` exit to a non-trapping owner, a monitor
+            // bookkeeping op); the FIRST fatal one terminates.
+            let trap_exit = self
+                .table
+                .get(pid)
+                .map(|p| p.flags.trap_exit)
+                .unwrap_or(false);
+            while let Some(signal) = self.table.get_mut(pid).and_then(|p| p.next_signal()) {
+                if let dreamvm_process::Signal::Exit {
+                    reason,
+                    link_exit,
+                    normal_kills,
+                    ..
+                } = signal
+                {
+                    let fatal = match &reason {
+                        dreamvm_process::ExitReason::Normal => normal_kills && !trap_exit,
+                        dreamvm_process::ExitReason::Abnormal(_) => !trap_exit,
+                        dreamvm_process::ExitReason::Kill => !link_exit || !trap_exit,
+                    };
+                    if fatal {
+                        // `kill` becomes the observable reason `killed` for
+                        // links/monitors, exactly as OTP does.
+                        let applied = match reason {
+                            dreamvm_process::ExitReason::Kill => {
+                                dreamvm_process::ExitReason::Abnormal(Term::atom(
+                                    erly_symbols::Atom::from_utf8(b"killed").expect("static atom"),
+                                ))
+                            }
+                            other => other,
+                        };
+                        tracing::trace!(
+                            target: "dreamvm_sched::trap_resume",
+                            "fatal_exit_killed_trap_parked_process_without_resuming",
+                        );
+                        self.table.exit_process(pid, applied);
+                        return;
+                    }
+                }
+            }
+            // Unreachable in practice (`has_pending_fatal_exit` just said one is
+            // queued), but if the queue changed under us, fall through to the
+            // ordinary resume path rather than stranding the process.
+        }
+
         let noop_waker = futures_util::task::noop_waker_ref();
         let mut noop_cx = std::task::Context::from_waker(noop_waker);
 

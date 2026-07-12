@@ -15,33 +15,6 @@ defects and warts.
 
 ## Bugs / parity divergences (fix; these are wrong, not just ugly)
 
-- **BEAM-COMPAT VIOLATION: `exit(Pid, kill)` does NOT kill a
-  trap-parked process -- it RESUMES it, and its continuation RUNS.**
-  On OTP, `kill` is unconditional and untrappable: no further user
-  code executes in the target. On DREAM, a process parked on a trap
-  (a dirty BIF, socket read, any offload) that receives an
-  unconditional `kill` is routed through
-  `interrupt_trap_with_exit_signal`, which polls the trap once,
-  abandons it with `{error, closed}` as the BIF's RETURN VALUE, sets
-  the process Runnable, and lets it resume -- so the code AFTER the
-  BIF call executes (in the E5 demo, a `send/2` that reached the
-  LiveView) before the exit is finally taken at the next receive.
-  ROOT CAUSE (verified): both call sites gate on
-  `has_pending_observable_exit()`, which folds `trap_exit` into
-  observability but NEVER distinguishes `ExitReason::Kill` -- a kill
-  and a trappable exit take the identical resume path
-  (drain.rs ~190 + sched/lib.rs ~2680). ADR 0030's own comment at
-  that site says "a non-trapping process dies at signal handling even
-  mid-op" -- the code does not do that. The `{error, closed}`
-  promptness deviation was designed for TRAPPABLE exits to survivors;
-  applying it to an unconditional kill of an ordinary process is a
-  different and louder thing. FIX SHAPE: the interrupt path must
-  branch on Kill -- kill the process outright (drop the trap, no
-  resume, no continuation), keeping the poll-once resume ONLY for
-  trappable/observable exits. Cooperative cancellation is unaffected,
-  which is exactly why this hid. [severity: BEAM-compat violation --
-  the non-negotiable axis; found by E5 Stage 1, 2026-07-12]
-
 - **THE REACHABILITY GAP (milestone-level; found by E5 Stage 1,
   2026-07-12).** Every native-process substrate v0.8 built (C1/C2/C2b
   gen_server homes, C3 `Node`, D1/D2/D3 tiers, C4 imports, A6 timers)
