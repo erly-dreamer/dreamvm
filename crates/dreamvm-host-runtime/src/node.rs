@@ -299,6 +299,46 @@ impl Node {
         }
     }
 
+    /// `gen_server:multi_call` (v0.8 C7): send the same `req` to every dest,
+    /// gather the replies under a SINGLE shared deadline, and return
+    /// `(replies, failed)` -- `(Vec<(Dest, R::Reply)>, Vec<Dest>)`.
+    ///
+    /// Each dest is called through the ordinary [`Self::call`] machinery (its
+    /// own alias + reply route), and the calls are awaited concurrently against
+    /// one `timeout`-derived deadline rather than N independent ones -- so a slow
+    /// server does not extend the wall time past `timeout`. A dest that does not
+    /// reply in time, or whose call errors (dispatch / decode / unresolved),
+    /// lands in `failed`; the OTP `multi_call` shape where `BadNodes` are the
+    /// non-repliers. No new scheduler state -- pure scatter/gather over `call`.
+    ///
+    /// `req` is cloned once per dest, so `R: Clone`.
+    pub async fn multi_call<R: Request + Clone>(
+        &self,
+        dests: Vec<Dest>,
+        req: R,
+        timeout: Duration,
+    ) -> (Vec<(Dest, R::Reply)>, Vec<Dest>) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let calls = dests.into_iter().map(|dest| {
+            let req = req.clone();
+            async move {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let result = self.call(dest.clone(), req, remaining).await;
+                (dest, result)
+            }
+        });
+
+        let mut replies = Vec::new();
+        let mut failed = Vec::new();
+        for (dest, result) in futures_util::future::join_all(calls).await {
+            match result {
+                Ok(reply) => replies.push((dest, reply)),
+                Err(_) => failed.push(dest),
+            }
+        }
+        (replies, failed)
+    }
+
     /// Send `msg` to `to` (no reply), awaiting ingress capacity (v0.8 C3). The
     /// fire-and-forget BEAM `!`: a bare send lands in the target's mailbox (a
     /// gen_server sees it as `handle_info`). `{global, _}` / `{via, _, _}` dests

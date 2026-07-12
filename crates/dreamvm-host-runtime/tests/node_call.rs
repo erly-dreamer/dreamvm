@@ -164,6 +164,57 @@ fn call_blocking_reaches_a_supervised_gen_server_over_the_alias_wire() {
     drop(rt);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multi_call_scatters_and_gathers_partial_results() {
+    // Two live `Sum` servers plus one absent name: multi_call answers with both
+    // replies and reports the absent dest as a non-replier (the OTP multi_call
+    // shape). A single shared deadline bounds the whole gather.
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    for name in ["sum_a", "sum_b"] {
+        spawn_gen_server::<Sum>(
+            &mut sched,
+            atom(name),
+            EtfTerm::Nil,
+            &tokio::runtime::Handle::current(),
+        )
+        .expect("spawn sum");
+    }
+    let vm = HeadlessVm::spawn(sched);
+    let node = vm.node().clone();
+
+    let dests = vec![
+        Dest::Name(atom("sum_a")),
+        Dest::Name(atom("sum_b")),
+        Dest::Name(atom("nonexistent")),
+    ];
+    let (replies, failed) = node
+        .multi_call(
+            dests,
+            SumReq { a: 20, b: 22 },
+            std::time::Duration::from_secs(2),
+        )
+        .await;
+
+    assert_eq!(replies.len(), 2, "both live servers replied");
+    assert!(
+        replies.iter().all(|(_, r)| *r == 42),
+        "each Sum answered 20 + 22"
+    );
+    let replied: Vec<&str> = replies
+        .iter()
+        .map(|(d, _)| match d {
+            Dest::Name(a) => a.as_str(),
+            _ => "?",
+        })
+        .collect();
+    assert!(replied.contains(&"sum_a") && replied.contains(&"sum_b"));
+
+    assert_eq!(failed.len(), 1, "the absent dest is the only non-replier");
+    assert!(matches!(&failed[0], Dest::Name(a) if a.as_str() == "nonexistent"));
+
+    drop(vm);
+}
+
 /// Counts the info messages it receives; answers `count` with the tally.
 struct InfoCounter;
 

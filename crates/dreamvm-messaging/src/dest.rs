@@ -16,6 +16,10 @@ use erly_symbols::Atom;
 /// `gen` does). This grammar is NOT baked into the term-level `!` send path
 /// (C6's finding: `!` does not resolve `{global,_}`/`{via,_,_}` -- doing so
 /// would be a BEAM divergence; that is `gen`'s job).
+///
+/// `Clone` so a scatter caller ([`Node::multi_call`](../dreamvm_host_runtime/index.html))
+/// can address the same dest it also returns in its result.
+#[derive(Clone)]
 pub enum Dest {
     /// A process id -- resolves to itself.
     Pid(Pid),
