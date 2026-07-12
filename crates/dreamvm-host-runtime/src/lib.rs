@@ -62,6 +62,7 @@ mod headless;
 mod io_host;
 mod net_kernel_host;
 mod node;
+mod process_tier;
 mod supervise;
 mod supervisor_spec;
 mod task;
@@ -118,7 +119,13 @@ pub use io_host::{DiscardSink, IoHostInbound, SupervisedIoHost, install_io_host}
 // so both sides share one contract.
 pub use headless::HeadlessVm;
 pub use net_kernel_host::{NetKernelHostInbound, SupervisedNetKernelHost, install_net_kernel_host};
-pub use node::{CallError, EvalError, Node, SendError, SpawnError};
+pub use node::{CallError, EvalError, Node, SendError, SpawnError, SpawnProcessError};
+// v0.8 D1/D2: the async + thread process tiers (Home 3 / Home 4). A native
+// closure that IS a pid, waiting on its mailbox off the VM's suspend seam.
+pub use process_tier::{AsyncCtx, ExitReasonExt, ProcessSpec};
+// Re-export the process `ExitReason` a tier body returns (`Result<(), ExitReason>`),
+// so authors reach it (and `ExitReasonExt`'s ergonomic constructors) from here.
+pub use dreamvm_process::ExitReason;
 // Re-export the io sink trait + decoded request enum so consumers can supply a
 // device backend (ADR 0015 C8). `IoSink` is the renderer the io device hands
 // each decoded `IoRequest` to.

@@ -30,7 +30,7 @@
 use std::sync::mpsc::Sender as StdSender;
 use std::time::Duration;
 
-use dreamvm_messaging::{Dest, DestError, IntoDest, Request};
+use dreamvm_messaging::{Dest, DestError, IntoDest, ReplyHost, Request};
 use dreamvm_nif::imports::{BeamImportRegistration, ImportHost, ImportInfraError};
 use dreamvm_nif::{Decode, Encode, TermRef, encode_owned_to_term, encode_to_term};
 use dreamvm_node_substrate::{EvalDispatchError, EvalHandle, SendDest};
@@ -41,6 +41,7 @@ use erly_etf::Term as EtfTerm;
 use erly_genserver_core::GenServer;
 use erly_symbols::{Atom, Pid, Ref};
 
+use crate::process_tier::{AckLatch, InitAck, ProcessSpec, SpecKind, async_spawn_factory};
 use crate::spawn_gen_server;
 use crate::typed_gen_server::{TypedAdapter, TypedGenServer};
 
@@ -391,7 +392,177 @@ impl Node {
     {
         self.spawn_gen_server::<TypedAdapter<T>>(name, init_args)
     }
+
+    /// Spawn a Home 3 async-tier process (v0.8 D1): a tokio task that IS a pid.
+    /// Returns its pid once init is acked (P3 handshake). The `spec`'s body runs
+    /// as a task on the VM's runtime, waits on its mailbox with `ctx.recv()`, and
+    /// answers a `Delivery::Call` via `from.reply_via(&node, value)`.
+    ///
+    /// Blocking: the caller parks until the scheduler runs the spawn factory AND
+    /// the body acks init (its first `recv` / `ready` / completion), bounded by
+    /// the spec's [`init_timeout`](ProcessSpec::init_timeout) (default infinity).
+    /// A body that raises or panics before acking is a typed
+    /// [`SpawnProcessError::InitFailed`], distinct from a running child that
+    /// crashed. Run it off any tokio worker (it blocks).
+    pub fn spawn_async(&self, spec: ProcessSpec) -> Result<Pid, SpawnProcessError> {
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel::<InitAck>();
+        let latch = AckLatch::new(ack_tx);
+        let init_timeout = spec.init_timeout;
+        let factory = match spec.kind {
+            SpecKind::Async(body) => {
+                async_spawn_factory(body, spec.name, spec.link_to_parent, spec.trap_exit, latch)
+            }
+        };
+        let pid = self.run_spawn_factory(factory)?;
+        self.await_init(pid, ack_rx, init_timeout)
+    }
+
+    /// Push a built spawn factory through the C1 [`SpawnChildRequest`] seam and
+    /// block for the minted pid (the fast half of a tier spawn: the factory
+    /// returns the pid immediately, never blocking on init).
+    fn run_spawn_factory(&self, factory: SpawnChildFactory) -> Result<Pid, SpawnProcessError> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        self.spawn_child
+            .send(SpawnChildRequest {
+                factory,
+                reply: reply_tx,
+            })
+            .map_err(|_| SpawnProcessError::SchedulerGone)?;
+        reply_rx
+            .recv()
+            .map_err(|_| SpawnProcessError::SchedulerGone)?
+            .map_err(|e| SpawnProcessError::Spawn(e.to_string()))
+    }
+
+    /// Block on the init handshake for a just-spawned tier process (P3): wait for
+    /// the body's `InitAck` under `init_timeout`. A finite timeout expiring kills
+    /// the pid and returns [`SpawnProcessError::InitTimeout`].
+    fn await_init(
+        &self,
+        pid: Pid,
+        ack_rx: std::sync::mpsc::Receiver<InitAck>,
+        init_timeout: Option<Duration>,
+    ) -> Result<Pid, SpawnProcessError> {
+        let ack = match init_timeout {
+            None => ack_rx
+                .recv()
+                .map_err(|_| SpawnProcessError::SchedulerGone)?,
+            Some(dur) => match ack_rx.recv_timeout(dur) {
+                Ok(ack) => ack,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    self.kill_pid(pid);
+                    return Err(SpawnProcessError::InitTimeout);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(SpawnProcessError::SchedulerGone);
+                }
+            },
+        };
+        match ack {
+            InitAck::Ready => Ok(pid),
+            InitAck::Failed(reason) => Err(SpawnProcessError::InitFailed { reason }),
+        }
+    }
+
+    /// Kill a pid through the child-spawn seam (the only scheduler-mutating door
+    /// a `Node` holds): a factory that `exit_process`es it with `kill`. Used on
+    /// an init-timeout so an abandoned, still-initialising task does not linger.
+    fn kill_pid(&self, pid: Pid) {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        let factory: SpawnChildFactory = Box::new(move |sched: &mut Scheduler| {
+            sched
+                .process_table_mut()
+                .exit_process(&pid, dreamvm_process::ExitReason::Kill);
+            Ok(pid.clone())
+        });
+        let _ = self.spawn_child.send(SpawnChildRequest {
+            factory,
+            reply: reply_tx,
+        });
+        let _ = reply_rx.recv();
+    }
 }
+
+/// The runtime side of the [`ReplyHost`] inversion (v0.8 D1): a `Node` delivers
+/// an off-`Env` tier reply. Routes `target` by shape, matching
+/// `reply_gen_call`'s alias-vs-pid split -- a pid target is a local/remote
+/// mailbox send, an alias-ref target routes through the local (or peer) alias
+/// registry so the OTP 24+ deactivate-on-timeout hygiene holds (a late reply to
+/// a spent alias drops BEAM-faithfully).
+impl ReplyHost for Node {
+    type Error = SendError;
+
+    fn deliver(&self, target: Term, msg: Term) -> Result<(), SendError> {
+        let dest = reply_target_to_send_dest(&target, self.eval.caller().node())?;
+        let term = OffHeapTerm::detach(&msg).into_term();
+        self.eval.try_send(dest, term).map_err(SendError::Dispatch)
+    }
+}
+
+/// Map a `reply_via` target term (a pid or an alias ref, per
+/// [`ReplyTo::into_reply_message`](dreamvm_messaging::ReplyTo)) to the substrate
+/// [`SendDest`], keyed on locality exactly as `reply_gen_call` is.
+fn reply_target_to_send_dest(target: &Term, local_node: &Atom) -> Result<SendDest, SendError> {
+    if let Some(pid) = target.as_pid() {
+        let p = pid.inner();
+        return Ok(if p.node() == local_node {
+            SendDest::LocalPid(p.clone())
+        } else {
+            SendDest::RemotePid(p.clone())
+        });
+    }
+    if let Some(r) = target.as_reference() {
+        let alias = r.inner().clone();
+        return Ok(if alias.node() == local_node {
+            SendDest::LocalAliasRef { alias_ref: alias }
+        } else {
+            SendDest::AliasRef {
+                peer_node: alias.node().clone(),
+                alias_ref: alias,
+            }
+        });
+    }
+    Err(SendError::BadReplyTarget)
+}
+
+/// Why a [`Node::spawn_async`] (or the thread-tier twin) did not produce a live
+/// process (v0.8 D1/D2).
+#[derive(Debug)]
+pub enum SpawnProcessError {
+    /// The scheduler's child-spawn channel is closed, or it dropped the reply
+    /// (the VM is gone).
+    SchedulerGone,
+    /// The spawn factory failed on the scheduler thread (a caught panic, or a
+    /// setup error building the process).
+    Spawn(String),
+    /// The body raised or panicked BEFORE acking init: a typed init failure,
+    /// distinct from a running child that crashed. `reason` is the rendered
+    /// exit/panic reason.
+    InitFailed {
+        /// The rendered reason the body failed init with.
+        reason: String,
+    },
+    /// The init timeout elapsed before the body acked. The pid has been killed.
+    InitTimeout,
+    /// The thread-tier pool is at its ceiling: no permit was free to spawn the
+    /// OS thread (a loud correctness bound -- never silent queueing). Retry after
+    /// a thread-tier process exits and returns its permit.
+    PoolSaturated,
+}
+
+impl std::fmt::Display for SpawnProcessError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SchedulerGone => write!(f, "spawn scheduler channel closed"),
+            Self::Spawn(msg) => write!(f, "tier process spawn failed: {msg}"),
+            Self::InitFailed { reason } => write!(f, "tier process init failed: {reason}"),
+            Self::InitTimeout => write!(f, "tier process init timed out (pid killed)"),
+            Self::PoolSaturated => write!(f, "thread tier pool saturated"),
+        }
+    }
+}
+
+impl std::error::Error for SpawnProcessError {}
 
 /// Why a [`Node::spawn_gen_server`] failed.
 #[derive(Debug)]
@@ -458,6 +629,10 @@ pub enum SendError {
     Dispatch(EvalDispatchError),
     /// A `{global,_}`/`{via,_,_}` dest could not be resolved to a pid.
     Resolve(String),
+    /// A `reply_via` target term was neither a pid nor an alias ref (a
+    /// structurally invalid reply target -- unreachable for a `ReplyTo` built by
+    /// `classify`, kept honest for the trait's open surface).
+    BadReplyTarget,
 }
 
 impl std::fmt::Display for SendError {
@@ -465,6 +640,9 @@ impl std::fmt::Display for SendError {
         match self {
             Self::Dispatch(e) => write!(f, "send dispatch failed: {e}"),
             Self::Resolve(msg) => write!(f, "send destination resolution failed: {msg}"),
+            Self::BadReplyTarget => {
+                write!(f, "reply_via target was neither a pid nor an alias ref")
+            }
         }
     }
 }

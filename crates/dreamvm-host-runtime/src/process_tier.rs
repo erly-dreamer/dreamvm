@@ -1,0 +1,454 @@
+//! The async and thread process tiers (v0.8 D1/D2, `docs/rust-interop/01-tiers.md`
+//! Home 3 + Home 4): a tokio task, or a bounded-pool OS thread, that IS a pid.
+//!
+//! Both tiers share one physics: they NEVER touch the native-await (A5/fiber)
+//! seam -- they wait on a channel, and answer a `Delivery::Call` off `Env` via
+//! [`ReplyTo::reply_via`](dreamvm_messaging::ReplyTo::reply_via) through the
+//! `Node` handle (`03-env-and-suspend.md`, "Who may suspend"). The stack lives
+//! on tokio (async) or the OS (thread); everything else -- pid, mailbox, links,
+//! monitors, supervision, the init handshake, the exit contract -- is identical
+//! to every other process home by construction.
+//!
+//! # The shape (reuses the C1 gen_server bridge verbatim)
+//!
+//! A spawned tier process is a [`SupervisedGenServer`](crate::gen_server_host)-shaped
+//! bridge: a [`RustProcess`] whose state is one channel sender. The scheduler
+//! drives its mailbox; [`handle_message`](RustProcess::handle_message) forwards
+//! each inbound term to the tier's own task/thread verbatim; `Drop` closes the
+//! channel, so a torn-down pid's task observes `recv() -> None` and returns.
+//!
+//! # The init handshake (P3, the scheduler-safety law)
+//!
+//! The spawn factory runs ON the scheduler thread (via the C1
+//! [`SpawnChildRequest`](dreamvm_sched::SpawnChildRequest) seam), so it must
+//! never block on the task's init. It mints the pid, sets flags + links, installs
+//! the host, spawns the task, and returns the pid immediately. The init-ACK
+//! travels a separate caller-side channel: [`Node::spawn_async`](crate::Node)
+//! (off the scheduler) blocks on it under the init timeout, and the tier's ctx
+//! fires it at whichever comes first -- the body's first [`AsyncCtx::recv`],
+//! an explicit [`AsyncCtx::ready`], or body completion. A body `Err`/panic
+//! BEFORE the ack becomes a typed init failure to the spawner (the pid torn
+//! down), distinguishing "init failed" from "crashed immediately" exactly as
+//! `proc_lib:start_link` does.
+//!
+//! # The exit contract (P1/P5)
+//!
+//! A body returns `Result<(), ExitReason>`: `Ok` exits `normal`, `Err(reason)`
+//! exits with that reason, a panic exits `{rust_panic, Msg}` -- the closure's
+//! return value IS the exit reason (`05-lifecycle.md`). A trapping tier process
+//! reads [`Delivery::Exit`](dreamvm_messaging::Delivery::Exit) from its mailbox;
+//! a non-trapping one is torn down VM-side and its channel closes, so the body's
+//! `recv()` returns `None` and it must return promptly (its cleanup runs; the
+//! exit reason is already applied). `trap_exit` defaults FALSE (the OTP process
+//! default; the gen_server's `true` is its own home's choice).
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Mutex;
+use std::sync::mpsc::Sender as StdSender;
+use std::time::Duration;
+
+use dreamvm_messaging::{Delivery, classify};
+use dreamvm_nif::{Decode, Encode, encode_to_term};
+use dreamvm_node_substrate::HostOp;
+use dreamvm_process::{ExitReason, SpawnOpts};
+use dreamvm_rust_process::{RustProcess, spawn_rust_process};
+use dreamvm_sched::{ChildSpawnError, Scheduler, SpawnChildFactory};
+use dreamvm_term::{OffHeapTerm, Term};
+use erly_symbols::{Atom, Pid as ErlPid};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+
+/// A body's boxed async closure: `FnOnce(AsyncCtx) -> impl Future`.
+type AsyncBody = Box<
+    dyn FnOnce(AsyncCtx) -> Pin<Box<dyn Future<Output = Result<(), ExitReason>> + Send>> + Send,
+>;
+
+// ---------------------------------------------------------------------------
+// ExitReason ergonomics (P1: build the mapping onto the existing type, do not
+// fork it)
+// ---------------------------------------------------------------------------
+
+/// Ergonomic [`ExitReason`] constructors for tier bodies. `ExitReason` lives in
+/// `dreamvm-process` (identity is not forked, ADR 0004-in-spirit); this adds the
+/// `05-lifecycle.md` spellings (`ExitReason::shutdown("x")`) as an extension
+/// trait, so a body reads `Err(ExitReason::shutdown(..))` with the trait in
+/// scope.
+pub trait ExitReasonExt {
+    /// `{shutdown, Reason}` -- the supervisor-honoured graceful stop
+    /// (`:transient` restart reads it exactly as an Elixir child's).
+    fn shutdown(reason: impl Encode) -> Self;
+    /// An arbitrary abnormal reason term (the general let-it-crash exit).
+    fn stop(reason: impl Encode) -> Self;
+}
+
+impl ExitReasonExt for ExitReason {
+    fn shutdown(reason: impl Encode) -> Self {
+        let inner = OffHeapTerm::detach(&encode_to_term(&reason)).into_term();
+        let tup = Term::tuple2(Term::atom(Atom::known("shutdown")), inner);
+        ExitReason::Abnormal(OffHeapTerm::detach(&tup).into_term())
+    }
+
+    fn stop(reason: impl Encode) -> Self {
+        ExitReason::Abnormal(OffHeapTerm::detach(&encode_to_term(&reason)).into_term())
+    }
+}
+
+/// Render an [`ExitReason`] to the detached `Term` a
+/// [`HostOp::TerminateLocal`] carries as the abnormal reason. The two sentinels
+/// map to their message atoms (`normal` / `killed`); an abnormal term is
+/// detached so it is safe to cross the host-op hop to the scheduler thread.
+fn exit_reason_to_term(r: ExitReason) -> Term {
+    match r {
+        ExitReason::Normal => Term::atom(Atom::known("normal")),
+        ExitReason::Kill => Term::atom(Atom::known("killed")),
+        ExitReason::Abnormal(t) => OffHeapTerm::detach(&t).into_term(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The init handshake
+// ---------------------------------------------------------------------------
+
+/// The init-ACK a tier body sends its spawner (P3). Fires exactly once.
+pub(crate) enum InitAck {
+    /// Init succeeded: the body reached its first `recv` / called `ready` /
+    /// completed. The spawner returns the pid.
+    Ready,
+    /// The body raised (or panicked) BEFORE acking init: a typed init failure,
+    /// distinguished from a running child that crashed (`proc_lib`'s
+    /// init-failure-vs-crash distinction). `reason` is the rendered reason.
+    Failed(String),
+}
+
+/// A fire-once latch over the init-ACK sender, shared between the ctx (which
+/// fires `Ready` on first recv / ready) and the drive finalizer (which fires
+/// `Ready` on completion or `Failed` on a pre-ack fault). Sending is a no-op
+/// after the first fire.
+#[derive(Clone)]
+pub(crate) struct AckLatch(std::sync::Arc<Mutex<Option<StdSender<InitAck>>>>);
+
+impl AckLatch {
+    pub(crate) fn new(tx: StdSender<InitAck>) -> Self {
+        Self(std::sync::Arc::new(Mutex::new(Some(tx))))
+    }
+
+    /// Fire the ACK if it has not fired yet; a no-op otherwise.
+    fn fire(&self, ack: InitAck) {
+        if let Some(tx) = self.0.lock().expect("ack latch poisoned").take() {
+            let _ = tx.send(ack);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The task-is-pid bridge (the C1 gen_server shape)
+// ---------------------------------------------------------------------------
+
+/// The `RustProcess` whose pid IS the tier process: it holds one channel sender
+/// to the tier's task/thread and forwards each inbound mailbox term verbatim.
+/// On exit `Drop` closes the channel, ending the body's receive loop.
+///
+/// The async tier's tokio sender is `Send + Sync`; the thread tier's
+/// `std::sync::mpsc::Sender` (D2) is only `Send`, so it rides a `Mutex` to
+/// satisfy the `RustProcess: Sync` bound (the send is a low-frequency mailbox
+/// forward, not a hot path).
+enum TaskBridge {
+    Async(UnboundedSender<Term>),
+}
+
+impl RustProcess for TaskBridge {
+    fn handle_message(&mut self, msg: Term) -> Vec<Term> {
+        match self {
+            // A send failure means the task already ended; drop the message (the
+            // same fail-quiet the gen_server bridge uses).
+            TaskBridge::Async(tx) => {
+                let _ = tx.send(msg);
+            }
+        }
+        Vec::new()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The async ctx
+// ---------------------------------------------------------------------------
+
+/// The handle an async-tier body receives: its pid, its mailbox, and the init
+/// ack. The async tier waits on the channel (`.await`); it never suspends
+/// through the VM, so it has no `Env` and no suspend verbs -- replies go through
+/// [`ReplyTo::reply_via`](dreamvm_messaging::ReplyTo::reply_via) + a captured
+/// `Node`.
+pub struct AsyncCtx {
+    pid: ErlPid,
+    inbound: UnboundedReceiver<Term>,
+    ack: AckLatch,
+}
+
+impl AsyncCtx {
+    /// This process's pid.
+    pub fn self_pid(&self) -> ErlPid {
+        self.pid.clone()
+    }
+
+    /// Explicitly ack init success for a loop-less body (one that never calls
+    /// [`recv`](Self::recv) before doing its work). Idempotent.
+    pub fn ready(&mut self) {
+        self.ack.fire(InitAck::Ready);
+    }
+
+    /// Await the next message, classified into a typed [`Delivery`]. The first
+    /// call acks init success (P3). Returns `None` when the mailbox channel
+    /// closes -- the pid was torn down VM-side (a non-trapping exit, or VM
+    /// shutdown); the body must return promptly.
+    ///
+    /// There is no `recv_for`: compose a receive-timeout with
+    /// `tokio::time::timeout(dur, ctx.recv())` (the async idiom; the thread tier
+    /// composes [`ThreadCtx::recv_timeout`]).
+    pub async fn recv<T: Decode>(&mut self) -> Option<Delivery<T>> {
+        self.ack.fire(InitAck::Ready);
+        let raw = self.inbound.recv().await?;
+        Some(classify::<T>(OffHeapTerm::detach(&raw)))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The async drive + finalize
+// ---------------------------------------------------------------------------
+
+/// A tier body's terminal fault (an `Err` return or a caught panic), carried to
+/// [`finalize`].
+enum TaskFault {
+    Exit(ExitReason),
+    Panic(String),
+}
+
+/// Apply a body's outcome: fire the init ack (completion or pre-ack failure) and
+/// push the terminating [`HostOp`] so the pid exits with the BEAM-faithful
+/// reason (`Ok` -> `normal`; a fault -> abnormal, propagated to links/monitors).
+fn finalize(
+    outcome: Result<(), TaskFault>,
+    latch: &AckLatch,
+    host_op_tx: &StdSender<HostOp>,
+    pid: &ErlPid,
+    service: &str,
+) {
+    let reason = match outcome {
+        Ok(()) => {
+            // Completion acks init success (the loop-less-body case) if no recv
+            // fired it first; then a clean `normal` teardown.
+            latch.fire(InitAck::Ready);
+            None
+        }
+        Err(fault) => {
+            let (reason_term, rendered) = match fault {
+                TaskFault::Exit(r) => {
+                    let rendered = render_exit_reason(&r);
+                    (exit_reason_to_term(r), rendered)
+                }
+                TaskFault::Panic(msg) => {
+                    // Loud, like the supervised host watcher: a native-process
+                    // panic is never silent.
+                    tracing::error!(
+                        service,
+                        payload = %msg,
+                        "native tier process panicked; exiting {{rust_panic, Msg}}"
+                    );
+                    (
+                        dreamvm_resources::rust_panic_reason(&msg),
+                        format!("rust_panic: {msg}"),
+                    )
+                }
+            };
+            // Pre-ack -> InitFailed to the spawner (no-op if already acked, i.e.
+            // a post-ack fault, which instead reaches peers via the exit below).
+            latch.fire(InitAck::Failed(rendered));
+            Some(reason_term)
+        }
+    };
+    let _ = host_op_tx.send(HostOp::TerminateLocal {
+        pid: pid.clone(),
+        reason,
+    });
+}
+
+/// Render an [`ExitReason`] to the string carried in [`InitAck::Failed`].
+fn render_exit_reason(r: &ExitReason) -> String {
+    match r {
+        ExitReason::Normal => "normal".to_owned(),
+        ExitReason::Kill => "killed".to_owned(),
+        ExitReason::Abnormal(t) => format!("{t:?}"),
+    }
+}
+
+/// Drive an async-tier body to completion inside its own tokio task, catching a
+/// panic (a `JoinError`) so it becomes the `{rust_panic, Msg}` exit rather than
+/// aborting a worker (the tier's own catch, since `resume_completed_traps` has
+/// none). Runtime-shutdown cancellation is quiet.
+async fn drive_async(
+    fut: Pin<Box<dyn Future<Output = Result<(), ExitReason>> + Send>>,
+    latch: AckLatch,
+    host_op_tx: StdSender<HostOp>,
+    pid: ErlPid,
+    service: String,
+) {
+    let inner = tokio::spawn(fut);
+    match inner.await {
+        Ok(Ok(())) => finalize(Ok(()), &latch, &host_op_tx, &pid, &service),
+        Ok(Err(reason)) => finalize(
+            Err(TaskFault::Exit(reason)),
+            &latch,
+            &host_op_tx,
+            &pid,
+            &service,
+        ),
+        Err(join_err) if join_err.is_panic() => {
+            let msg =
+                dreamvm_resources::truncate_panic_message(&payload_string(join_err.into_panic()))
+                    .to_owned();
+            finalize(
+                Err(TaskFault::Panic(msg)),
+                &latch,
+                &host_op_tx,
+                &pid,
+                &service,
+            );
+        }
+        // Cancelled (runtime shutdown): not a fault. The pid teardown rides the
+        // scheduler shutdown.
+        Err(_cancelled) => {}
+    }
+}
+
+/// Render a caught panic payload to a `String` (mirrors `supervise::payload_string`).
+fn payload_string(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "<non-string panic payload>".to_owned()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The spec
+// ---------------------------------------------------------------------------
+
+/// A local spawn spec for a native tier process (v0.8 D1/D2). Built with
+/// [`ProcessSpec::async_fn`] (Home 3) and consumed by
+/// [`Node::spawn_async`](crate::Node); the thread tier (Home 4) rides the same
+/// spec + handshake (D2). Builders: [`link_to_parent`](Self::link_to_parent),
+/// [`trap_exit`](Self::trap_exit), [`init_timeout`](Self::init_timeout).
+///
+/// Local closure specs only: registering spawnable TYPES for remote spawn is the
+/// C6-dist increment's business, not here.
+pub struct ProcessSpec {
+    pub(crate) name: Atom,
+    pub(crate) kind: SpecKind,
+    pub(crate) link_to_parent: Option<ErlPid>,
+    pub(crate) trap_exit: bool,
+    pub(crate) init_timeout: Option<Duration>,
+}
+
+/// The tier-specific body a [`ProcessSpec`] carries.
+pub(crate) enum SpecKind {
+    Async(AsyncBody),
+}
+
+impl ProcessSpec {
+    /// A Home 3 async task that IS a pid: `|ctx| async move { .. }`. The body
+    /// runs as a tokio task, waits on its mailbox with `ctx.recv().await`, and
+    /// returns `Result<(), ExitReason>` (the closure's return value IS the exit
+    /// reason). `name` is the process label (watchdog attribution, and the OS
+    /// thread name for the thread tier); the process is addressed by the pid
+    /// [`Node::spawn_async`](crate::Node) returns.
+    pub fn async_fn<F, Fut>(name: Atom, body: F) -> Self
+    where
+        F: FnOnce(AsyncCtx) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(), ExitReason>> + Send + 'static,
+    {
+        Self {
+            name,
+            kind: SpecKind::Async(Box::new(move |ctx| Box::pin(body(ctx)))),
+            link_to_parent: None,
+            trap_exit: false,
+            init_timeout: None,
+        }
+    }
+
+    /// Link the spawned process to `parent` at spawn time, atomically (so a
+    /// crash either way propagates from the first instant, as `spawn_link` does).
+    pub fn link_to_parent(mut self, parent: ErlPid) -> Self {
+        self.link_to_parent = Some(parent);
+        self
+    }
+
+    /// Set `trap_exit` (default `false`, the OTP process default). A trapping
+    /// process reads [`Delivery::Exit`](dreamvm_messaging::Delivery::Exit) from
+    /// its mailbox instead of dying on a linked peer's exit.
+    pub fn trap_exit(mut self, trap: bool) -> Self {
+        self.trap_exit = trap;
+        self
+    }
+
+    /// Bound the init handshake: the spawner waits at most `timeout` for the
+    /// body to ack init. Default: infinity (matching `proc_lib:start_link`). On
+    /// a finite timeout expiring the process is killed and the spawn returns a
+    /// typed init timeout.
+    pub fn init_timeout(mut self, timeout: Duration) -> Self {
+        self.init_timeout = Some(timeout);
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The spawn factory (runs on the scheduler thread)
+// ---------------------------------------------------------------------------
+
+/// Build the [`SpawnChildFactory`] for an async-tier spawn: it mints the pid,
+/// sets flags + links, installs the bridge host, spawns the drive task on the
+/// VM's runtime, and returns the pid immediately (P3: the scheduler-thread
+/// factory never blocks on init). The `latch` (built caller-side) carries the
+/// init ack back to the spawner.
+pub(crate) fn async_spawn_factory(
+    body: AsyncBody,
+    name: Atom,
+    link_to_parent: Option<ErlPid>,
+    trap_exit: bool,
+    latch: AckLatch,
+) -> SpawnChildFactory {
+    Box::new(
+        move |sched: &mut Scheduler| -> Result<ErlPid, ChildSpawnError> {
+            let (inbound_tx, inbound_rx) = unbounded_channel::<Term>();
+            let bridge = TaskBridge::Async(inbound_tx);
+            let (pid, host) =
+                spawn_rust_process(bridge, SpawnOpts::default(), sched.process_table_mut());
+
+            if let Some(proc) = sched.process_table_mut().get_mut(&pid) {
+                proc.flags.trap_exit = trap_exit;
+            }
+            if let Some(parent) = &link_to_parent {
+                sched.process_table_mut().link(&pid, parent);
+            }
+            sched.install_rust_host(Box::new(host));
+
+            let host_op_tx = sched.host_op_sender();
+            let ctx = AsyncCtx {
+                pid: pid.clone(),
+                inbound: inbound_rx,
+                ack: latch.clone(),
+            };
+            let fut = body(ctx);
+            // The drive task rides the VM's own runtime (Handle::current() resolves
+            // on the entered scheduler thread, exactly as spawn_gen_server relies on).
+            tokio::runtime::Handle::current().spawn(drive_async(
+                fut,
+                latch.clone(),
+                host_op_tx,
+                pid.clone(),
+                name.as_str().to_owned(),
+            ));
+            Ok(pid)
+        },
+    )
+}
