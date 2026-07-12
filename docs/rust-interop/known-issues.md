@@ -15,30 +15,6 @@ defects and warts.
 
 ## Bugs / parity divergences (fix; these are wrong, not just ugly)
 
-- **LOAD-REVEALED PARITY BUG: mnesia change_table_copy_type
-  ram_copies -> disc_only_copies aborts {aborted, case_clause} on
-  DREAM under CPU contention** (OTP: {atomic, ok}); the follow-up
-  probe confirms the table stayed ram_copies. Caught by the
-  truncation-aware helper's first real outing (2026-07-12
-  E3-completion re-sweep): equal row counts, ONE divergent pair
-  (cy_to_dets / cy_storage_dets) in dream_mnesia_deep_matches_otp.
-  Passes isolated and passed dozens of prior sweeps -- a timing
-  race in DREAM's ETS / dets / file layer that the ram->dets
-  conversion path trips only under load. This is a REAL correctness
-  bug, not an env-fragile test: mnesia.beam is real OTP bytecode, so
-  the case_clause originates from a DREAM BIF/dets behavior that
-  diverges under contention. [severity: parity bug, load-only;
-  owner: lane-dets-race investigating; found by the differential
-  suite doing exactly its job. ROOT-CAUSE POINTER (3rd occurrence,
-  stderr captured by the helper): {"Tab copier iteration failed",
-  {{bad_object, slot_objects}, "...doc.DAT"}} -- DREAM's dets layer
-  corrupts or mis-reads slot objects on a .DAT under contention; the
-  tab-copier machinery underlies BOTH symptoms. PUSH EXCEPTION
-  (recorded): integration pushes proceed while sweeps red ONLY on
-  this registered pre-existing bug's known symptoms in the mnesia
-  family (each occurrence's evidence forwarded to the lane); any
-  OTHER red still gates.]
-
 - **seq_trace receive-side token application is missing for Rust-tier
   processes.** The SEND event + token stamping landed (C6); the token
   is delivered into the inbox entry but `try_receive` drops it, and the
@@ -362,6 +338,17 @@ defects and warts.
   startup-death root cause (suspected mnesia-boot-internal timeout
   under load, the family signature). [from: the E3-completion
   covering sweep]
+
+- **Prior "known dets flake" lore is RETIRED** (2026-07-12): the
+  trap-seam TOCTOU fix (spurious {error, closed} from the shared
+  slot+wake discipline discarding real results under contention)
+  retroactively explains the dets-family intermittents previously
+  written off as environmental (dets_probe on the C7 sweep, the
+  mnesia startup deaths, premature_eof/file_error shapes). The seam
+  serves socket/ssl/pg/prim_file, so ANY offloaded I/O could return
+  a spurious close under load pre-fix. If an old flake note
+  attributes a dets/socket intermittent to "environment", re-examine
+  before trusting it. [the landed-fixes-invalidate-prior-caps rule]
 
 ## Process quirks already institutionalized elsewhere
 

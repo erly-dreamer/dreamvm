@@ -96,6 +96,41 @@ fn store_and_wake<T>(slot: &Arc<Mutex<Option<T>>>, wake: &SocketDeliveryWaker, d
     wake.wake();
 }
 
+/// The outcome of one trap poll: a filled slot, a genuinely dead producer, or
+/// still-in-flight. Factored out of the poll_fn so the intra-poll race between
+/// the slot read and the producer-finished check is unit-testable ([`poll_slot`]).
+enum SlotPoll<T> {
+    Ready(T),
+    Dead,
+    Pending,
+}
+
+/// Decide a trap poll off the slot and the producer's finished-ness.
+///
+/// The subtlety is the RE-CHECK on the finished branch. The producer stores its
+/// result into `slot` and releases the lock BEFORE it returns (see
+/// [`store_and_wake`]), so `is_finished() == true` happens-after that store. If
+/// the first `slot` read missed (the store landed in the window between it and
+/// the `is_finished` call within this same poll), the re-check under the same
+/// lock is guaranteed to observe the stored result. Without the re-check that
+/// intra-poll window resolves a completed producer via the dead arm and DISCARDS
+/// its real result -- a spurious `{error, closed}` that only surfaces under the
+/// scheduling contention that can wedge the poll thread between the two checks.
+/// The dead arm therefore fires only for a producer that finished WITHOUT ever
+/// filling the slot (a genuine panic / abort).
+fn poll_slot<T>(slot: &Mutex<Option<T>>, is_finished: impl Fn() -> bool) -> SlotPoll<T> {
+    if let Some(data) = slot.lock().expect("trap slot poisoned").take() {
+        return SlotPoll::Ready(data);
+    }
+    if is_finished() {
+        if let Some(data) = slot.lock().expect("trap slot poisoned").take() {
+            return SlotPoll::Ready(data);
+        }
+        return SlotPoll::Dead;
+    }
+    SlotPoll::Pending
+}
+
 /// Build the trap future that resolves off `slot` (the anti-latch core).
 ///
 /// `build` maps the slot payload into the resume term and runs HERE -- inside
@@ -127,27 +162,30 @@ where
         // This mirrors the pre-consolidation `let _guard = guard;` an async
         // block held across the await point.
         let _keep_guard = &guard;
-        if let Some(data) = slot.lock().expect("trap slot poisoned").take() {
-            let build = build.take().expect("trap build consumed twice");
-            return Poll::Ready(build(data));
+        match poll_slot(&slot, || join_handle.is_finished()) {
+            SlotPoll::Ready(data) => {
+                let build = build.take().expect("trap build consumed twice");
+                Poll::Ready(build(data))
+            }
+            SlotPoll::Dead => {
+                // A producer that finished without ever filling the slot: it
+                // panicked or was aborted. Distinguish this from a real socket
+                // close / RPC error only by the loud trace -- `dead()`
+                // synthesises the SAME `{error,closed}` (or `badarg`) a genuine
+                // peer close yields, so a spawned recv/send task that PANICS
+                // mid-stream is otherwise indistinguishable from an orderly
+                // close in user code. The trace makes a masked task-death
+                // greppable (the TLS-bulk `{error,closed}` intermittent, task
+                // #56, is exactly this shape if a reader task dies mid-stream).
+                tracing::warn!(
+                    target: "dreamvm_resources::trap",
+                    "trap task ended without filling its result slot (panic/abort); \
+                     resolving via the dead arm -- this masquerades as a close/badarg"
+                );
+                Poll::Ready(dead())
+            }
+            SlotPoll::Pending => Poll::Pending,
         }
-        // Task ended without filling the slot: it panicked or was aborted.
-        if join_handle.is_finished() {
-            // Distinguish this from a real socket close / RPC error: `dead()`
-            // synthesises the SAME `{error,closed}` (or `badarg`) a genuine peer
-            // close yields, so a spawned recv/send task that PANICS mid-stream
-            // is otherwise indistinguishable from an orderly close in user code.
-            // Emit a loud trace when the arm fires so a masked task-death is
-            // greppable (the TLS-bulk `{error,closed}` intermittent, task #56,
-            // is exactly this shape if a reader task ever dies mid-30-MB stream).
-            tracing::warn!(
-                target: "dreamvm_resources::trap",
-                "trap task ended without filling its result slot (panic/abort); \
-                 resolving via the dead arm -- this masquerades as a close/badarg"
-            );
-            return Poll::Ready(dead());
-        }
-        Poll::Pending
     }));
     NativeOutcome::Trap(trap)
 }
@@ -369,6 +407,56 @@ mod tests {
             NativeOutcome::Return(t) => assert_eq!(t, ok_atom()),
             other => panic!("expected synchronous Return off-slot, got {other:?}"),
         }
+    }
+
+    /// The intra-poll race: a producer that stores its result and finishes in
+    /// the window BETWEEN the slot read and the `is_finished` check of a single
+    /// poll must resolve to that result, never the dead arm.
+    ///
+    /// This is the mnesia-under-load parity bug (dets `change_table_copy_type`
+    /// aborting `{aborted, case_clause}` / `{file_error, closed}` under a
+    /// saturated sweep): the producer never panicked -- its `{ok, _}` was stored
+    /// but discarded because the poll observed `is_finished()` true after a
+    /// missed slot read. The `is_finished` closure below reproduces that window
+    /// deterministically: it stores the result (exactly as `store_and_wake`
+    /// does, before the task returns) and THEN reports finished, modelling a
+    /// producer whose store landed after the first read but before this check.
+    /// Without the re-check, `poll_slot` returns `Dead`; with it, `Ready`.
+    #[test]
+    fn intra_poll_store_then_finish_is_not_the_dead_arm() {
+        let slot: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
+        let store = Arc::clone(&slot);
+
+        // First slot read misses (still None); the finished check then observes
+        // the store that the producer performed in the intervening window.
+        let decision = poll_slot(&slot, || {
+            *store.lock().expect("slot") = Some(42);
+            true
+        });
+
+        assert!(
+            matches!(decision, SlotPoll::Ready(42)),
+            "a producer that stored its result before finishing must resolve to \
+             that result, not the {{error, closed}} dead arm"
+        );
+    }
+
+    /// A producer that finishes without ever filling the slot (a genuine
+    /// panic / abort) still takes the dead arm.
+    #[test]
+    fn finished_with_empty_slot_is_the_dead_arm() {
+        let slot: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
+        assert!(
+            matches!(poll_slot(&slot, || true), SlotPoll::Dead),
+            "an empty slot on a finished producer is a real task death"
+        );
+    }
+
+    /// An in-flight producer (slot empty, not finished) stays pending.
+    #[test]
+    fn empty_slot_unfinished_is_pending() {
+        let slot: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
+        assert!(matches!(poll_slot(&slot, || false), SlotPoll::Pending));
     }
 
     /// The `dead` arm surfaces when the spawned task panics without filling the
