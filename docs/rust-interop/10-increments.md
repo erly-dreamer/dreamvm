@@ -386,6 +386,51 @@ sequences them.
   (bif-traits -> nif would be a new cross-crate seam, not a wrap).
   Native register/unregister procs-trace events ride E3.
   [sizes inline]
+  STATUS 2026-07-12: the C6 REMAINDER LANDED (5 items).
+  (1) seq_trace token carry+stamp: the native `env.send` seam
+  (`ProcessImpl::send`) now emits the seq_trace SEND event with the
+  caller's ambient token, mirroring `op_send` + the `erlang:send/2,3`
+  BIF (`route_send`) -- so a native send (and the `reply` /
+  `gen_call_send` that ride it) is indistinguishable from a BEAM send
+  to a system seq tracer (the token already propagated via
+  `deliver_send`; only the event emission was missing). RESIDUAL:
+  RECEIVE-side token application for a Rust-tier process (so causality
+  carries THROUGH a native process's receive->send) -- the token is
+  delivered into the inbox entry today, but the drive loop drops it on
+  `try_receive`; applying it needs a token-returning inbox receive, and
+  emitting the native RECEIVE event needs bif-erlang (above the
+  rust-process layer). Named, not the brief's send/call/eval/reply
+  scope.
+  (2) typed `#[app_env]` accessors: `dreamvm-nif::app_env` +
+  `#[app_env]`/`#[env]` derive -- the config twin of C4 imports
+  (inventory + `AppEnvHost` read seam + `validate_registered_app_env`
+  over the abstract oracle). READ-THROUGH decided (OTP `get_env` reads
+  `ac_tab` live; no snapshot cache). RESIDUAL (mirrors C4's import
+  residual): a real `AppEnvHost` impl + the daemon-boot validation call
+  land with the first daemon-side consumer at E1.
+  (3) Logger bridge: `dreamvm-logging::log_bridge` -- a `log::Log` that
+  forwards Rust `log` records into the OTP logger event path
+  (`backend::emit`) with `module`/source metadata + a caller-supplied
+  `ContextFn` for pid/gl identity (keeps the low crate free of an
+  upward dep). RESIDUAL: the installer's `ContextFn` wiring (reads the
+  current-process slot + resolves gl) lands with the native-process
+  runtime assembly; `tracing`->logger is the noted follow-up.
+  (4) ETS facade: `dreamvm-host-runtime::TypedTable<K,V>` over the
+  bare-Term registry (codec-typed open/insert/lookup/delete +
+  `select_where` decode-then-filter). Ownership surfaced honestly
+  (table dies with owner); the owner-down sweep is proven to cover
+  native (ErlPid-keyed) pids. `select` typed match-spec pushdown is the
+  named future increment. host-runtime(8)->ets(7) is a legal downward
+  edge.
+  (5) dist wraps NARROWED: remote send proven (native `env.send`
+  already dist-routes `{Name,Node}` + remote pid); remote-name monitor
+  BUILT (`Env::monitor_name` over the extracted shared
+  `setup_remote_name_monitor`; DOWN fold was already tier-shared).
+  NAMED RESIDUAL: the outbound remote-spawn verb (the `spawn_request`
+  wire + BIF queueing exist; a native `env.spawn_request` factors the
+  intricate BIF like the monitor arm and awaits the reply via
+  `recv_refs`). Remote NATIVE spawn stays deferred post-E1 (build_info
+  gate).
 - **C3b The SDK crate (`dreamvm-native`).** The owner's framing
   (2026-07-11): everything this design builds IS an Erlang/OTP
   interop SDK -- so it ships as one. A thin assembly crate,
