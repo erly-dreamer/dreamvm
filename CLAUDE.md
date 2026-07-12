@@ -43,9 +43,8 @@ contained; no external doc-repo cross-references.
 After this file, read `docs/process/bootstrap.md` for current-state
 orientation: project posture, the implementation-buildout state,
 environment prerequisites, and pointers into the rest of the doc tree.
-Then `docs/process/loop.md` for the working loop (question-driven
-reflection, routing to durable destinations) and `docs/process/plan.md`
-for the current *Now* item.
+Then `docs/process/loop.md` for the working loop and
+`docs/process/plan.md` for the current direction.
 
 The crate map (per-crate scope docs at `docs/crates/`) covers the
 shipped tree across v0.1-v0.5: foundation (`dreamvm-term`,
@@ -198,7 +197,7 @@ For execution (most sessions):
 2. `docs/process/bootstrap.md` -- current state, environment prereqs,
    pointers into the doc tree.
 3. `docs/process/loop.md` -- the working loop. Then
-   `docs/process/plan.md` for the current *Now* item.
+   `docs/process/plan.md` for the current direction.
 4. The scope doc for the crate you are touching:
    `docs/crates/<name>.md`.
 

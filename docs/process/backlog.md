@@ -1,8 +1,8 @@
 # DREAM backlog
 
-The durable v0.8-and-beyond queue. The rolling plan -- *Now* plus the
-immediately-next item -- lives in `plan.md`; this doc holds everything queued
-behind it. Forward-looking only: no tombstones, no "done"/"CLOSED" records --
+The durable v0.8-and-beyond queue. [plan.md](plan.md) names the current
+direction; this document owns queued work. Forward-looking only: no tombstones,
+no "done" or "CLOSED" records --
 git history + the design/ADR docs carry the past (the milestone arc lives in
 `docs/design/02-roadmap.md`; current release state in `docs/perf/status.md`).
 
@@ -556,7 +556,8 @@ The workspace half of this landed: `just preflight` now runs the workspace
 test stage under `cargo-nextest` (parallel across cores, bounded by the
 `.config/nextest.toml` slow-timeout; doctests still go through
 `cargo test --doc`). `cargo-nextest` is a build prerequisite
-(`cargo install cargo-nextest` / `cargo binstall cargo-nextest`; see CLAUDE.md).
+(`cargo install cargo-nextest` / `cargo binstall cargo-nextest`; see
+[AGENTS.md](../../AGENTS.md)).
 The open half is the ACCEPTANCE suite, which still runs via the serial
 `just acceptance` justfile recipe.
 

@@ -1,128 +1,65 @@
-# Bootstrap: orienting a fresh agent
+# Repository orientation
 
-The entry point for a new agent picking up DREAM. Read this first
-after `CLAUDE.md`. It points at the rest of the doc tree; it does
-not duplicate it.
+This page helps a maintainer resume work without relying on an earlier session.
+Read [AGENTS.md](../../AGENTS.md) first for the project contract, build commands,
+and common pitfalls.
 
-## Project posture in one paragraph
+## Project posture
 
-DREAM is a Rust BEAM-compatible VM built on top of erly's
-foundation crates. The compatibility contract is non-negotiable:
-`.beam` files DREAM loads produce behaviourally-equivalent results
-to C BEAM on the same inputs, with additive extensions only.
-Layered architecture enforced by `cargo xtask check-layers`;
-identity types defined once in `erly-symbols`; real `.beam`
-fixtures plus differential testing against the pinned OTP version.
-Pre-1.0; right design wins; no backcompat shims; dead variants get
-deleted. Read `CLAUDE.md` for the full posture, disciplines, and
-common pitfalls.
+DREAM is a Rust implementation of a BEAM-compatible virtual machine built on
+erly foundation crates. Compatibility is the default: a `.beam` file should
+observe the same behavior on DREAM and the pinned OTP release unless a feature
+is explicitly documented as an additive DREAM extension.
 
-## Current state
+The main engineering constraints are:
 
-Lives in `docs/process/plan.md` (the current *Now* item and phase
-detail) and `docs/design/02-roadmap.md` (the milestone arc). Read
-those rather than trusting any snapshot here -- a state summary in
-a bootstrap doc is stale the day after it is written.
+- layered dependencies checked by `cargo xtask check-layers`;
+- canonical atom, pid, port, and reference identities from `erly-symbols`;
+- real `.beam` fixtures for bytecode execution tests;
+- differential testing where behavior must match OTP;
+- safe Rust by default, with benchmarked and feature-gated exceptions;
+- no public API compatibility shims before 1.0 when a cleaner design is
+  available.
 
-## Continuity: the process is the context-loss insurance
+The stewardship documents under [`docs/stewardship/`](../stewardship/) explain
+the reasoning and boundaries in more detail.
 
-All durable state lives in the docs, never in a session: `plan.md`
-(in flight), `backlog.md` (queued), per-crate scope docs (per-crate
-detail), ADRs (decisions). If the loop is followed -- findings
-routed, plan updated, work committed at chunk boundaries -- any
-agent can pick up cold from where the last one stopped. Two
-consequences:
+## Resume current work
 
-- Never rush, trim scope, or skip reflection because context is
-  running low. Land the current unit cleanly; the next session
-  continues from the plan.
-- Leaving the work in a resumable state is part of the work
-  (loop Q13), not an extra.
+- Inspect `git status --short`, the current diff, and recent commits. Preserve
+  unfamiliar worktree changes.
+- Read [plan.md](plan.md) for the active project direction.
+- Read the relevant [crate scope document](../crates/) before changing a crate.
+- Consult [backlog.md](backlog.md) when selecting or placing durable unfinished
+  work.
+- Read relevant [ADRs](../decisions/) when a design boundary is involved.
+- Verify any status claim against current code and tests before acting on it.
 
-## Environment setup
+`plan.md` is intentionally brief. Git owns chronology, ADRs own decisions, and
+the backlog or crate scope documents own unfinished work. Do not reconstruct a
+session log in the plan.
 
-A fresh agent needs the following before driving implementation:
+## Environment
 
-- **BEAM toolchain.** Run `mise install` once in the repo root.
-  `mise.toml` pins Erlang, Elixir, Gleam versions; differential
-  tests, fixture compilation, and oracle generation all run
-  against these. `mise current` verifies what is active.
-- **Reference sources.** Clone `erlang/otp` at full depth to
-  `~/github/erlang/otp/` -- cited throughout for design decisions
-  and oracle authoring (no fabrication from memory). Elixir and
-  Gleam sources at `~/github/elixir-lang/elixir/` and
-  `~/github/gleam-lang/gleam/` serve the same role for their
-  surfaces.
-- **erly checkout.** DREAM consumes erly via path dependency at
-  `../erly/`. Make sure that checkout is present and at the
-  intended commit before building.
-- **Rust toolchain.** Standard `rustup` install; `Cargo.toml`
-  pins edition 2024 and MSRV 1.85. No nightly features in use.
-- **`just`.** Install via package manager. `just gate` is the
-  pre-commit gate; `just preflight` is the pre-push gate.
+- Run `mise install` for the Erlang, Elixir, and Gleam versions pinned in
+  `mise.toml`. Use `mise current` to inspect the active versions.
+- Keep the erly checkout available at `../erly/`; DREAM uses path dependencies
+  during development.
+- OTP source used for compatibility research lives at
+  `~/github/erlang/otp/`. Verify behavior there rather than relying on memory.
+- Install `just` and `cargo-nextest`. The canonical checks are `just gate` for
+  routine commits and `just preflight` for a full local CI pass.
+- Verify that Cargo's target directory is on disk rather than the RAM-backed
+  `/tmp`; [AGENTS.md](../../AGENTS.md) documents worktree isolation.
 
-## How to make progress
+## Find the right documentation
 
-1. Read `CLAUDE.md` end-to-end (project posture, disciplines,
-   pitfalls).
-2. Read `docs/process/loop.md` (the working loop -- short, read
-   it whole).
-3. Read `docs/process/plan.md` for the current *Now* item.
-4. Pick the work: the *Now* item if continuing in-flight, or the
-   next *Up next* item if *Now* has reached its definition of
-   done.
-5. Read the relevant per-crate scope doc(s) in `docs/crates/`.
-6. Implement, test, commit per the loop.
-7. After each chunk, dispatch a fresh-eyes review per loop Q10.
+- [Documentation index](../README.md): task and audience routes.
+- [Architecture](../design/01-architecture.md): crate layers and ownership.
+- [Roadmap](../design/02-roadmap.md): milestone direction.
+- [Rust interop](../rust-interop/README.md): native SDK and Rust/BEAM boundary.
+- [Working loop](loop.md): implement, verify, route findings, and commit.
+- [Orchestration](orchestration.md): parallel worktree and integration rules.
 
-Most sessions execute the loop directly. A session driving multiple
-chunks through subagents additionally follows
-`docs/process/orchestration.md` -- the outer loop covering dispatch,
-supervision, integration, and the main-checkout invariant. The
-inner loop still governs each unit of work.
-
-## Reading order
-
-Required:
-
-- `CLAUDE.md` -- project bootstrap, disciplines, pitfalls.
-- `docs/process/loop.md` -- working loop, reflection questions,
-  routing table.
-- `docs/process/plan.md` -- current state, *Now* / *Up next* /
-  *Recent discoveries* / *Open questions*.
-- `docs/process/backlog.md` -- the durable queue behind *Now*
-  (cross-cutting work + per-crate survey pointers + standing
-  background threads). Consulted when choosing the next item, not
-  needed for orientation.
-- `docs/process/smoke-test-discipline.md` -- the validation
-  pattern from the design-exploration arc; applicable to chunky
-  implementation milestones too.
-
-When dispatching subagents:
-
-- `docs/process/orchestration.md` -- dispatch, supervision, and
-  integration protocol.
-
-When designing or implementing a specific crate:
-
-- `docs/crates/<name>.md` -- the per-crate scope doc.
-- `docs/decisions/` -- the relevant ADRs (linked from the scope
-  doc).
-- `docs/stewardship/` -- the axis-specific doc when an axis is in
-  play.
-- `docs/design/01-architecture.md` -- the layer map and crate
-  tiering.
-- `docs/design/02-roadmap.md` -- the milestone-by-milestone arc.
-
-For recent activity:
-
-- `git log --oneline -50`.
-
-## Re-grounding
-
-Context fades during long sessions or after compaction. When you
-catch yourself unsure about a type signature, a convention, or why
-a decision was made, re-read the relevant doc rather than guessing.
-A few seconds of re-reading prevents expensive mistakes. The same
-applies to churn: if you are circling a problem without progress,
-stop, research until you have clarity of direction, then resume.
+When context becomes uncertain, re-read the owning source, scope document, or
+ADR. A quick check is cheaper than carrying a guessed invariant into code.
