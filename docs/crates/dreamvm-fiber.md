@@ -26,10 +26,36 @@ scheduler's `resume_completed_traps` -- the composition proven by
   verbs (`recv`/`try_recv`/`recv_refs`) and `Deref`s to its
   `Env<CanSuspend>` (03's ownership triangle), so the whole Env
   surface is reachable through it.
-- The suspend verbs bind to shipped seams: `recv*` -> A5 AwaitMailbox
-  (ADR 0031), `sleep` -> the timer wake, `call` -> `gen_call_send`
-  (plain-Mref) + A5 refs await, `eval` -> the C3 HostOp::Eval
-  completion wake.
+- The suspend verbs bind to shipped seams. The mailbox family splits in
+  TWO by construction (ADR 0032, the D3 mailbox adjudication):
+  - `recv` / `try_recv` (any message) -> `Desire::MailboxAny` -> a
+    take-FIRST resolution (`Inbox::try_receive`, head-of-queue FIFO)
+    delivering the BARE term. A5's `mailbox_await` is ref-SELECTIVE and
+    cannot express recv-any, so this is a distinct arm beside it.
+  - `recv_refs` / the gen_call reply await -> `Desire::MailboxRefs` ->
+    the A5 AwaitMailbox machinery (`take_matching`, ADR 0031), with the
+    `{ok, Msg}` A5 wrap unwrapped at the fiber boundary.
+  `sleep` -> `Desire::SleepMs` -> the timer/deadline; `call` ->
+  `gen_call_send` (plain-Mref) + a `MailboxRefs` await; `eval` -> the C3
+  HostOp::Eval completion wake.
+
+## Spawn bootstrap (the exit story rides bytecode)
+
+A fiber process is an ordinary BEAM process whose SYNTHETIC entry
+(`dreamvm_fiber:boot/1`) calls the capture-free bootstrap BIF
+(`registry::fiber_bootstrap`), which pops the built `FiberFuture` from
+a one-shot thread-local registry and returns it as the trap future --
+so the process parks `TrapWaiting` on its own body and exits through
+the SHIPPED normal/abnormal paths (the trap resolves, `X[0]` holds the
+result, `Return` runs, the process exits). No new resolution seam.
+
+Because a `BifFn` receives only its arguments (never the caller pid),
+the spawn factory deposits the fiber under a one-shot integer `token`
+and the synthetic entry passes that token AS ITS ARGUMENT; the
+bootstrap reads `args[0]` and pops the matching fiber. The registry is
+`thread_local`: a `FiberFuture` is thread-affine (the ADR-0032 `unsafe
+impl Send` is sound only while it never changes threads), and deposit +
+take both run on the owning scheduler thread.
 - The resume protocol: the coroutine's resume INPUT carries the
   per-poll activation context; `Fiber`'s interior is refreshed
   through the yield/resume exchange, so the body-scoped handle never

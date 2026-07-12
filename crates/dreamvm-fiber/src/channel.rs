@@ -16,7 +16,7 @@
 
 use std::cell::RefCell;
 
-use dreamvm_term::Term;
+use dreamvm_term::{Ref, Term};
 
 /// What the parked verb's completion delivers INTO a resume: the payload the
 /// scheduler resolved on the fiber's behalf while it was parked.
@@ -36,11 +36,38 @@ pub enum Resume {
 
 /// What a suspending verb asks the POLLER to arm before parking: the park
 /// desire, applied to `Process` state by the code that holds `&mut Process`.
+///
+/// Two mailbox forms, resolved by DIFFERENT shipped seams (ADR 0032, the D3
+/// mailbox adjudication):
+///
+/// - [`MailboxAny`](Self::MailboxAny) -- the plain `receive Msg -> Msg end`:
+///   take the HEAD of the queue regardless of shape. Resolved scheduler-side
+///   by `Inbox::try_receive` (head-of-queue FIFO), delivering the BARE term.
+///   A5's `mailbox_await` is ref-SELECTIVE by construction and cannot express
+///   this, so this is a distinct take-first resolution arm beside it.
+/// - [`MailboxRefs`](Self::MailboxRefs) -- `recv_refs` / the gen_call reply
+///   await: take the first message carrying one of `refs` at the fixed OTP
+///   reply position. Maps 1:1 onto the A5 `MailboxAwait` machinery
+///   (`take_matching`); the `{ok, Msg}` A5 wrap is unwrapped at the fiber
+///   boundary so the verb delivers the bare reply.
 #[derive(Debug)]
 pub enum Desire {
-    /// Park on the mailbox until any message arrives (the `recv` family;
-    /// the ref-scan + deadline forms are added with `recv_refs`).
-    MailboxAny,
+    /// Park on the mailbox until ANY message arrives (head of queue).
+    MailboxAny {
+        /// Relative timeout in monotonic milliseconds, or `None` for an
+        /// `infinity` `recv`. `Some(ms)` is a `recv_for` resolving to
+        /// [`Resume::TimedOut`].
+        deadline_ms: Option<u64>,
+    },
+    /// Park until a message carrying one of `refs` at the fixed reply position
+    /// arrives (`recv_refs`, the gen_call reply await). `deadline_ms` is a
+    /// relative timeout resolving to [`Resume::TimedOut`].
+    MailboxRefs {
+        /// The watched refs, by equality at the fixed OTP reply positions.
+        refs: Vec<Ref>,
+        /// Relative timeout in monotonic milliseconds, or `None` for `infinity`.
+        deadline_ms: Option<u64>,
+    },
     /// Park until the timer fires (`sleep`).
     SleepMs(u64),
 }

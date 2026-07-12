@@ -30,6 +30,8 @@
 
 pub mod channel;
 pub mod future;
+pub mod registry;
 
 pub use channel::{Desire, Resume};
 pub use future::{FiberFuture, FiberOutcome};
+pub use registry::{deposit_pending_fiber, fiber_bootstrap, take_pending_fiber};

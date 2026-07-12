@@ -9,6 +9,9 @@ description = "The fiber process tier: corosensei-as-trap-future, the Fiber hand
 [dependencies]
 # The stackful coroutine primitive (pin vendored from the verified spike).
 corosensei = "0.3.4"
+# The canonical identity types (Atom) the bootstrap BIF builds error reasons
+# from -- wrapped, never forked (ADR 0004).
+erly-symbols = { workspace = true }
 # Layer 4 (downward): term construction + OffHeapTerm.
 dreamvm-term = { path = "../dreamvm-term" }
 # Layer 5 (same-layer DAG): Exception + NativeOutcome (the trap outcome type).

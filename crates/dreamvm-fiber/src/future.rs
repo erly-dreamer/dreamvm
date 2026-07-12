@@ -222,7 +222,7 @@ mod tests {
         let coroutine = FiberCoroutine::new(|yielder, ()| {
             let _probe = Probe;
             let _ = channel::take_resume();
-            channel::record_desire(Desire::MailboxAny);
+            channel::record_desire(Desire::MailboxAny { deadline_ms: None });
             yielder.suspend(());
             unreachable!("the test drops the fiber while suspended");
         });
