@@ -95,7 +95,8 @@ use crate::name_registry::SharedNameRegistry;
 use crate::pid_gen::PidGenerator;
 use crate::process::{
     ExitStatusReason, MsgToken, PendingIntrospect, Process, ProcessPriority, ProcessStatus,
-    SeqTraceToken, SpawnIntent, SpawnOpts, TrapFuture, process_status_atom_name,
+    SeqTraceToken, SpawnDefaultsStore, SpawnIntent, SpawnOpts, TrapFuture,
+    process_status_atom_name,
 };
 use crate::signal_queue::Signal;
 use crate::signals::{ExitReason, MonitorRef, SignalDispatch};
@@ -1290,6 +1291,11 @@ pub struct ProcessTable {
     /// (`intern(&self)` takes `&self`), so the `Arc` is sufficient without
     /// any additional lock wrapper.
     atom_table: Arc<AtomTable>,
+    /// Defaults applied to processes spawned by this table.
+    ///
+    /// Every table shard in one VM holds the same `Arc`; standalone tables and
+    /// independently built VMs receive a fresh store.
+    spawn_defaults: Arc<SpawnDefaultsStore>,
     /// Pending wakeups accumulated by process BIF shims and monitor notifications.
     ///
     /// Both signal-triggered wakeups (exit/DOWN signals from BIF shims) and
@@ -1742,10 +1748,19 @@ impl ProcessTable {
     /// Create an empty process table with a local PID generator (same as
     /// [`Self::with_pid_gen`] with `PidGenerator::local()`).
     pub fn new(atom_table: Arc<AtomTable>) -> Self {
+        Self::new_with_spawn_defaults(atom_table, Arc::new(SpawnDefaultsStore::new()))
+    }
+
+    /// Create an empty process table with an explicit VM-owned defaults store.
+    pub fn new_with_spawn_defaults(
+        atom_table: Arc<AtomTable>,
+        spawn_defaults: Arc<SpawnDefaultsStore>,
+    ) -> Self {
         Self {
             processes: LocalPidMap::new(),
             pid_gen: Arc::new(PidGenerator::local()),
             atom_table,
+            spawn_defaults,
             pending_wakeups: Vec::new(),
             signal_subscribers: HashMap::new(),
             pending_signal_arms: Vec::new(),
@@ -1796,11 +1811,25 @@ impl ProcessTable {
     /// counter the table spawns from (ADR 0015 C6). The timer wheel still
     /// inherits the generator's node atom so timer refs carry the live name.
     pub fn with_arc_pid_gen(pid_gen: Arc<PidGenerator>, atom_table: Arc<AtomTable>) -> Self {
+        Self::with_arc_pid_gen_and_spawn_defaults(
+            pid_gen,
+            atom_table,
+            Arc::new(SpawnDefaultsStore::new()),
+        )
+    }
+
+    /// Create a table with shared PID and VM-owned spawn-default state.
+    pub fn with_arc_pid_gen_and_spawn_defaults(
+        pid_gen: Arc<PidGenerator>,
+        atom_table: Arc<AtomTable>,
+        spawn_defaults: Arc<SpawnDefaultsStore>,
+    ) -> Self {
         let timers = TimerWheel::with_node(pid_gen.node().clone());
         Self {
             processes: LocalPidMap::new(),
             pid_gen,
             atom_table,
+            spawn_defaults,
             pending_wakeups: Vec::new(),
             signal_subscribers: HashMap::new(),
             pending_signal_arms: Vec::new(),
@@ -2245,6 +2274,11 @@ impl ProcessTable {
     /// signatures.
     pub fn atom_table(&self) -> &AtomTable {
         &self.atom_table
+    }
+
+    /// The VM-owned defaults used by subsequent spawns on this table.
+    pub fn spawn_defaults(&self) -> &SpawnDefaultsStore {
+        &self.spawn_defaults
     }
 
     /// Re-intern an atom through this table so its packed index resolves via
@@ -3994,7 +4028,8 @@ impl ProcessTable {
 
         let erl_pid = self.pid_gen.next();
         let pid = Pid::new(erl_pid.clone());
-        let mut process = Process::new(pid, opts);
+        let defaults = self.spawn_defaults.get();
+        let mut process = Process::new_with_defaults(pid, opts, &defaults);
         process.parent = parent.clone();
         process.status = ProcessStatus::Runnable;
 

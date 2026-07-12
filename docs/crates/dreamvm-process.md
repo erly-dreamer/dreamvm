@@ -1,7 +1,7 @@
 # dreamvm-process
 
 Status: ready
-Milestone: v0.2 (grew at v0.3 E2: signal queue separation); v0.4 (G1c monitor-ref re-key, G1f link wakeups, G2-main rename); v0.5 K1 (ProcessStatus::TrapWaiting -- distinct blocking-BIF trap-park state); post-v0.5 (Process.pending_trap + TrapFuture alias for the trap-state-on-process refactor; monitors_out two-half cleanup invariant documented); v0.6 (Process.initial_call for process_info initial_call key; signal queue fixes: HashSet->BTreeSet for links, Signal::Down through queue, kill priority two-queue, SignalQueue::flush_down_signal; Chain B trace flags: ProcessFlags::trace_flags + tracer + trace_flags module); v0.6 process-model batch (async unlink: Signal::UnlinkAck + links_unlinking + next_unlink_id; ExitStatusReason exported; process_flag real semantics: error_handler/max_heap_size/fullsweep_after/min_bin_vheap_size/message_queue_data on ProcessFlags); v0.6 audit pass (scope-doc resync to live code; SpawnDefaults-mutating tests serialised via a test-local mutex to kill a parallel-run race; oracle DOWN/demonitor-flush entries rewired through the live ProcessTable::exit_process signal-queue path)
+Milestone: v0.2 (grew at v0.3 E2: signal queue separation); v0.4 (G1c monitor-ref re-key, G1f link wakeups, G2-main rename); v0.5 K1 (ProcessStatus::TrapWaiting -- distinct blocking-BIF trap-park state); post-v0.5 (Process.pending_trap + TrapFuture alias for the trap-state-on-process refactor; monitors_out two-half cleanup invariant documented); v0.6 (Process.initial_call for process_info initial_call key; signal queue fixes: HashSet->BTreeSet for links, Signal::Down through queue, kill priority two-queue, SignalQueue::flush_down_signal; Chain B trace flags: ProcessFlags::trace_flags + tracer + trace_flags module); v0.6 process-model batch (async unlink: Signal::UnlinkAck + links_unlinking + next_unlink_id; ExitStatusReason exported; process_flag real semantics: error_handler/max_heap_size/fullsweep_after/min_bin_vheap_size/message_queue_data on ProcessFlags)
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -659,66 +659,34 @@ cost, where a handle is semantically required for every live process
 published into the inbox directory; measure that with a multi-scheduler
 spawn profile rather than the sans-io `Process::new` loop.
 
-### SpawnDefaults lock-free read path (2026-07-06)
+### Per-VM spawn defaults
 
-`SpawnDefaults` (the VM-wide spawn defaults: `fullsweep_after`,
-`min_heap_size`, `min_bin_vheap_size`, `backtrace_depth`, the
-`max_heap_size` quartet) is read once per `Process::new` (the sans-io
-spine of every `spawn/1,2,3`) and written only by
-`erlang:system_flag/2`. The read-heavy / rare-write profile made the
-prior `Mutex<SpawnDefaults>` (a `Mutex::lock` per spawn, profiled as
-the single biggest spawn cost after the Process-struct hoist) the
-classic lock-free fit.
+`SpawnDefaultsStore` owns the defaults changed by
+`erlang:system_flag/2`: `fullsweep_after`, `min_heap_size`,
+`min_bin_vheap_size`, `backtrace_depth`, and the `max_heap_size` fields.
+Every `ProcessTable` shard in one VM shares the same `Arc` store. A
+separately built VM receives a different store, so changing one runtime
+does not alter another runtime's subsequent spawns, `system_info` values,
+or stacktrace depth.
 
-The store is now `OnceLock<ArcSwap<SpawnDefaults>>` (the `arc-swap`
-crate). Readers go through a per-thread `arc_swap::cache::Cache`:
-`SpawnDefaults::get` revalidates the cache with one `Relaxed` pointer
-compare against the published `ArcSwap`, then clones out the small
-snapshot -- no `Mutex`, no refcount inc/dec on the hot path. Writers
-(`SpawnDefaults::with_mut`) take a separate `SPAWN_DEFAULTS_WRITE_LOCK`
-(serialising writers so concurrent `system_flag` calls can't lose
-updates), then publish a fresh `Arc` via `store`, which each thread's
-cache picks up on its next `get`. The `get` / `with_mut` signatures are
-unchanged, so every call site (`Process::new`, the `system_info`
-GC-defaults read side, the `stdlib.rs` `system_flag` write side, the
-interp `cap_provided_stacktrace` read) is byte-identical; the win is
-confined to the definition site.
+The store publishes complete immutable snapshots through `ArcSwap`.
+Writers serialize the clone-mutate-publish sequence with a mutex; readers
+never take it. A thread-local read cache records the store's unique id and
+generation alongside the snapshot. The id check is important: a host thread
+may drive one VM and later another, and must not reuse the first VM's cached
+defaults. A completed write increments the generation, so the next read on
+every scheduler refreshes its cache.
 
-`get()` / `with_mut()` signatures are stable by design so this and any
-future read-path change stays localised.
+The `spawn_defaults_concurrent_get_vs_with_mut_never_tears` test checks
+coherent snapshots under concurrent readers and writers. Scheduler tests
+also prove sibling tables share a store, independent schedulers do not, and
+concurrent independent mutation plus spawn does not cross-contaminate.
 
-Cross-scheduler correctness (ADR 0014): a reader observes either the
-pre- or post-publish snapshot in full -- never a torn read across
-fields -- because the whole `SpawnDefaults` is immutable behind the
-published `Arc`. Each scheduler thread carries its own cache, so a
-`get` on one thread never serialises against a `get` on another. A
-`system_flag` write becomes visible to a scheduler on its next spawn
-(one-slot visibility lag at most), matching OTP's "affects subsequently
-spawned processes" semantics. The `spawn_defaults_concurrent_get_vs_
-with_mut_never_tears` test exercises exactly this race (4 reader
-threads + 2 writer threads, correlated-pair writes + correlated-pair
-read checks) under both the default and `--features unsafe-arena`
-builds.
-
-Measurement (powersave governor, so relative A/B only, needs quiet-host
-verification): the isolated read path (`benches/spawn_footprint.rs`
-`spawn_defaults_get/read`) drops from ~9-10 ns (`Mutex::lock` + clone)
-to ~5.6-6.1 ns (cache revalidate + clone), a ~38-40% per-`get` cut. The
-whole-`Process::new` cost (~220 ns/elem, dominated by heap alloc + field
-zeroing) is within noise of unchanged on this microbench -- the
-isolated read-path bench is the directional signal. Two arc-swap
-primitives were measured and rejected: `load_full()` (~17 ns, refcount
-inc/dec, SLOWER than uncontended Mutex) and `load()` Guard (~10 ns,
-parity with Mutex). The cache is strictly better than both and scales
-to N>1 schedulers (where a Mutex would serialise every spawn).
-
-The measured-null caveat the perf-campaign playbook names applies here:
-at single-scheduler N=1 the cache win is small in absolute terms (a few
-ns per spawn); the lock-free conversion's real payoff is that it removes
-the ONE global lock that would have serialised spawns across all
-schedulers once N>1 lands. The per-spawn lock-acquire cost (even
-uncontended) is the target the cache removes; it does so whether or not
-there is live contention.
+The isolated `spawn_defaults_get/read` benchmark measures the steady cached
+read at about 0.93 ns on the development host. An uncached instance-owned
+`ArcSwap::load` measured about 9.27 ns in the same run. Keeping the cache
+therefore preserves the spawn hot path while the store id closes cross-VM
+cache reuse.
 
 ### Live-set sharded read path (2026-07-06)
 
@@ -817,10 +785,7 @@ pressure across N fresh processes), a deeper lever than the token slot.
 - **Constructed-input tests** in `src/`:
   - `pid_gen`: PID uniqueness and monotonicity.
   - `process`: fresh-process field invariants; `SpawnDefaults`
-    inheritance. The `SpawnDefaults`-mutating tests share a test-local
-    `Mutex` (`spawn_defaults_guard`) because `Process::new` reads the
-    process-global `SPAWN_DEFAULTS`; without serialisation a sibling write
-    races the read under the parallel `--workspace` run.
+    inheritance and coherent concurrent `SpawnDefaultsStore` snapshots.
   - `signals`: link/unlink, monitor/demonitor, exit delivery
     (all routing cases + kill), process_flag, hibernate.
   - `signal_queue`: typed-signal push/pop/drain ordering.

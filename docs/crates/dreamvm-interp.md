@@ -351,7 +351,9 @@ residual:
   the caught (X[2]) and uncaught (`captured_stack`) paths INSTEAD of rebuilding
   from the live stack, matching OTP `raise_3` storing the trace as
   `c_p->ftrace` (`bif.c:1634`). Wrappers that catch + re-raise with a doctored
-  trace are preserved. Tests:
+  trace are preserved. The cap comes from the slot-scoped VM's
+  `SpawnDefaultsStore`; two runtimes can therefore use different depths on the
+  same host thread without sharing cached state. Tests:
   `fixture_stacktrace_carries_file_and_line` (file+line pinned to the
   OTP-29.0.1 oracle) and
   `fixture_raise_3_preserves_supplied_stacktrace_verbatim`, both over the real

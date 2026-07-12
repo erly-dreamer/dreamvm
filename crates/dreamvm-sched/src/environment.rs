@@ -50,6 +50,7 @@ use dreamvm_code_server::{CodePath, CodeServer};
 use dreamvm_config::BootMode;
 use dreamvm_ets::{EtsBifTable, EtsHoBifTable, EtsRegistry};
 use dreamvm_persistent_term::PersistentTermTable as PtTable;
+use dreamvm_process::SpawnDefaultsStore;
 use dreamvm_resources::ResourceOwnerRegistry;
 use dreamvm_resources::cross_sched::MigrationOverride;
 use dreamvm_resources::inet_async_inbox::InetAsyncInbox;
@@ -352,6 +353,12 @@ pub struct Environment {
     /// Per-VM persistent-term store (Chain S Phase 1).
     pub persistent_term_table: Arc<PtTable>,
 
+    /// Process defaults changed by `erlang:system_flag/2` in this VM.
+    ///
+    /// Process-table shards and [`VmRegistries`] hold clones of this exact
+    /// `Arc`, joining spawn-time application with stacktrace construction.
+    pub spawn_defaults: Arc<SpawnDefaultsStore>,
+
     /// Per-VM lifecycle + trace registries (task #39 -- Phase 1.5).
     ///
     /// Holds the cookie store, `is_alive` override, live-node atom, and
@@ -582,6 +589,7 @@ impl Environment {
         >,
         export_registry: Arc<ExportRegistry>,
         ets_registry: EtsRegistry,
+        spawn_defaults: Arc<SpawnDefaultsStore>,
     ) -> Self {
         // Process-aware BIFs: `ProcessBifTable::new` collects the entire
         // `ProcessBifRegistration` inventory linked into this binary -- both
@@ -612,7 +620,8 @@ impl Environment {
             code_server: Arc::new(Mutex::new(CodeServer::new())),
             code_path: Arc::new(RwLock::new(CodePath::new())),
             persistent_term_table: Arc::new(PtTable::new()),
-            vm_registries: Arc::new(VmRegistries::new()),
+            spawn_defaults: Arc::clone(&spawn_defaults),
+            vm_registries: Arc::new(VmRegistries::with_spawn_defaults(spawn_defaults)),
             socket_delivery_registry: Arc::new(SocketDeliveryRegistry::new()),
             resource_owner_registry: Arc::new(ResourceOwnerRegistry::new()),
             inet_async_inbox: Arc::new(InetAsyncInbox::new()),

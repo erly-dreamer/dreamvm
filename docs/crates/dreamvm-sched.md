@@ -1072,7 +1072,10 @@ per-slot: `ets_registry: Arc<RwLock<EtsRegistry>>` (directory lock; data
 ops use per-table locks), `code_server: Arc<Mutex<CodeServer>>` (load/purge
 serialised), `code_path: Arc<RwLock<CodePath>>` (read-mostly),
 `modules: RwLock<ModuleRegistry>` (snapshot-clone the dispatch `Arc<HashMap>`),
-with the frozen BIF tables behind `bifs: Arc<BifDispatch>` (no lock).
+and `spawn_defaults: Arc<SpawnDefaultsStore>` (shared by every process-table
+shard and the slot-scoped VM registries), with the frozen BIF tables behind
+`bifs: Arc<BifDispatch>` (no lock). Independently built schedulers receive
+different spawn-default stores; `new_sibling` shares its parent's store.
 
 **Global lock ordering** (deadlock-avoidance invariant):
 

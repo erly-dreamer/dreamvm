@@ -871,7 +871,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // OTP source: `erl_bif_info.c::system_info_1` `am_run_queues`.
         "run_queues" => Some(Term::from(1_i64)),
 
-        // GC tuning defaults -- read from the VM-wide SpawnDefaults store so
+        // GC tuning defaults -- read from this VM's SpawnDefaultsStore so
         // that `erlang:system_flag(Flag, Val)` mutations are reflected here.
         //
         // OTP: `erl_bif_info.c::system_info_1`:
@@ -882,21 +882,21 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // OTP defaults: `H_DEFAULT_SIZE = 233` (`erl_init.c`),
         // `MAX_FULLSWEEP_AFTER = u16::MAX`, `H_DEFAULT_MIN_BIN_VHEAP_SIZE = 46422`.
         "min_heap_size" => {
-            let d = dreamvm_process::SpawnDefaults::get();
+            let d = ctx.table.spawn_defaults().get();
             Some(tuple(vec![
                 atom("min_heap_size"),
                 Term::from(d.min_heap_size as i64),
             ]))
         }
         "fullsweep_after" => {
-            let d = dreamvm_process::SpawnDefaults::get();
+            let d = ctx.table.spawn_defaults().get();
             Some(tuple(vec![
                 atom("fullsweep_after"),
                 Term::from(d.fullsweep_after as i64),
             ]))
         }
         "min_bin_vheap_size" => {
-            let d = dreamvm_process::SpawnDefaults::get();
+            let d = ctx.table.spawn_defaults().get();
             Some(tuple(vec![
                 atom("min_bin_vheap_size"),
                 Term::from(d.min_bin_vheap_size as i64),
@@ -922,10 +922,10 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // `max_heap_size` here is the BARE integer system default (0 = unlimited),
         // NOT the per-process 4-key map. OTP uses `make_small(H_MAX_SIZE)`.
         "garbage_collection" => {
-            let d = dreamvm_process::SpawnDefaults::get();
+            let d = ctx.table.spawn_defaults().get();
             let pair = |k: &str, v: i64| tuple(vec![atom(k), Term::from(v)]);
             let pairs = vec![
-                pair("max_heap_size", 0_i64),
+                pair("max_heap_size", d.max_heap_size as i64),
                 pair("min_bin_vheap_size", d.min_bin_vheap_size as i64),
                 pair("min_heap_size", d.min_heap_size as i64),
                 pair("fullsweep_after", d.fullsweep_after as i64),
@@ -1687,12 +1687,58 @@ mod tests {
 
     /// Call `system_info_value(key)` with a minimal test ctx.
     fn si(key: &str) -> Option<Term> {
+        si_on(Arc::new(dreamvm_process::SpawnDefaultsStore::new()), key)
+    }
+
+    fn si_on(spawn_defaults: Arc<dreamvm_process::SpawnDefaultsStore>, key: &str) -> Option<Term> {
         let atom_table = Arc::new(make_atom_table());
-        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let mut process_table =
+            ProcessTable::new_with_spawn_defaults(Arc::clone(&atom_table), spawn_defaults);
         let _pid_erl = process_table.spawn(SpawnOpts::default());
         let process_bif_table = ProcessBifTable::new();
         let ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
         super::system_info_value(key, &ctx)
+    }
+
+    #[test]
+    fn spawn_default_system_info_is_isolated_per_vm() {
+        let a = Arc::new(dreamvm_process::SpawnDefaultsStore::new());
+        let b = Arc::new(dreamvm_process::SpawnDefaultsStore::new());
+        a.with_mut(|defaults| defaults.min_heap_size = 777);
+
+        let a_value = si_on(Arc::clone(&a), "min_heap_size").unwrap();
+        let b_value = si_on(Arc::clone(&b), "min_heap_size").unwrap();
+
+        let ReprView::Tuple(a_pair) = a_value.view() else {
+            panic!("min_heap_size must be a tuple")
+        };
+        let ReprView::Tuple(b_pair) = b_value.view() else {
+            panic!("min_heap_size must be a tuple")
+        };
+        assert_eq!(a_pair[1], Term::from(777_i64));
+        assert_eq!(
+            b_pair[1],
+            Term::from(dreamvm_process::SpawnDefaults::default().min_heap_size as i64)
+        );
+    }
+
+    #[test]
+    fn garbage_collection_info_reports_current_max_heap_size() {
+        let store = Arc::new(dreamvm_process::SpawnDefaultsStore::new());
+        store.with_mut(|defaults| defaults.max_heap_size = 10_000);
+
+        let value = si_on(store, "garbage_collection").unwrap();
+        let ReprView::Cons(head, _) = value.view() else {
+            panic!("garbage_collection must be a non-empty list")
+        };
+        let ReprView::Tuple(pair) = head.view() else {
+            panic!("garbage_collection entries must be tuples")
+        };
+        assert!(matches!(
+            pair[0].view(),
+            ReprView::Atom(a) if a.atom().as_str() == "max_heap_size"
+        ));
+        assert_eq!(pair[1], Term::from(10_000_i64));
     }
 
     #[test]

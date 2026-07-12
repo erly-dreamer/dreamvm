@@ -123,12 +123,14 @@ defects and warts.
   the honest shape. [from: E5 Stage 1]
 
 - **Multiple persistent VMs in one Rust process are not isolated yet.** Most
-  scheduler state is per VM, but several BEAM-visible settings, logging and
-  import diagnostics, signal delivery, statistics
-  baselines, I/O metrics, and TLS cache state remain process-global. Separate
+  scheduler state is per VM, and process spawn defaults are now isolated across
+  runtime-owned `SpawnDefaultsStore` instances. Distribution connect queues are
+  also per VM. Other BEAM-visible settings, logging and import diagnostics,
+  signal delivery, statistics baselines, I/O metrics, and TLS cache state
+  remain process-global. Separate
   `nonode@nohost` instances can also mint indistinguishable pid identities if a
   Rust caller passes a pid between VM handles. Keep `Dream` to one live instance
-  until two-runtime isolation tests cover these boundaries.
+  until two-runtime isolation tests cover the remaining boundaries.
 
 - **Embedded local clustering has no reusable runtime driver.** The stock CLI
   application currently owns node identity, EPMD/listener setup, distribution

@@ -59,6 +59,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
+use dreamvm_process::SpawnDefaultsStore;
 use dreamvm_trace::registry::SessionMap;
 
 /// Cookie store: VM-wide default + per-node overrides.
@@ -91,6 +92,9 @@ pub struct ModuleTracer {
 /// The per-VM states migrated from `lifecycle.rs` + `trace.rs` statics
 /// to per-Scheduler ownership.
 pub struct VmRegistries {
+    /// Defaults applied to processes spawned by this VM and the stacktrace
+    /// depth consulted while its scheduler slot is active.
+    pub spawn_defaults: Arc<SpawnDefaultsStore>,
     /// Cookie store consulted by `erlang:get_cookie/{0,1}` and written by
     /// `erlang:set_cookie/{1,2}`. Replaces `lifecycle.rs`'s `cookie_store()`
     /// `OnceLock<RwLock<CookieStore>>`.
@@ -549,7 +553,13 @@ pub type RunQueueObserver = Arc<dyn Fn() -> Vec<(u64, bool)> + Send + Sync>;
 impl VmRegistries {
     /// Create an empty per-VM registry set.
     pub fn new() -> Self {
+        Self::with_spawn_defaults(Arc::new(SpawnDefaultsStore::new()))
+    }
+
+    /// Create registries around an explicitly owned spawn-default store.
+    pub fn with_spawn_defaults(spawn_defaults: Arc<SpawnDefaultsStore>) -> Self {
         Self {
+            spawn_defaults,
             cookies: RwLock::new(CookieStore::default()),
             is_alive: std::sync::atomic::AtomicBool::new(false),
             live_node: RwLock::new(None),
@@ -741,4 +751,13 @@ pub fn with_current_or_fallback<R>(f: impl FnOnce(&VmRegistries) -> R) -> R {
         Some(vm) => f(vm),
         None => f(fallback_registries()),
     })
+}
+
+/// Snapshot the current VM's process spawn defaults.
+///
+/// Scheduler slots always resolve through `CURRENT_VM`. The fallback preserves
+/// standalone interpreter tests that construct no scheduler; live runtimes do
+/// not share it.
+pub fn spawn_defaults_snapshot() -> dreamvm_process::SpawnDefaults {
+    with_current_or_fallback(|vm| vm.spawn_defaults.get())
 }

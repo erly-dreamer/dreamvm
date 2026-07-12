@@ -1248,7 +1248,7 @@ pub fn bif_system_flag_2(
                     //   ? ((Uint16)-1) : ((Uint16)n)`.
                     let n = term_to_non_neg_integer(&value)?;
                     let clamped = n.min(u16::MAX as i64) as u32;
-                    let prev = dreamvm_process::SpawnDefaults::with_mut(|d| {
+                    let prev = table.spawn_defaults().with_mut(|d| {
                         let old = d.fullsweep_after;
                         d.fullsweep_after = clamped;
                         old
@@ -1258,7 +1258,7 @@ pub fn bif_system_flag_2(
 
                 "min_heap_size" => {
                     let n = term_to_non_neg_integer(&value)?;
-                    let prev = dreamvm_process::SpawnDefaults::with_mut(|d| {
+                    let prev = table.spawn_defaults().with_mut(|d| {
                         let old = d.min_heap_size;
                         d.min_heap_size = n as usize;
                         old
@@ -1268,7 +1268,7 @@ pub fn bif_system_flag_2(
 
                 "min_bin_vheap_size" => {
                     let n = term_to_non_neg_integer(&value)?;
-                    let prev = dreamvm_process::SpawnDefaults::with_mut(|d| {
+                    let prev = table.spawn_defaults().with_mut(|d| {
                         let old = d.min_bin_vheap_size;
                         d.min_bin_vheap_size = n as usize;
                         old
@@ -1281,7 +1281,7 @@ pub fn bif_system_flag_2(
                     const MAX_BACKTRACE_SIZE: usize = 128;
                     let n = term_to_non_neg_integer(&value)?;
                     let capped = (n as usize).min(MAX_BACKTRACE_SIZE);
-                    let prev = dreamvm_process::SpawnDefaults::with_mut(|d| {
+                    let prev = table.spawn_defaults().with_mut(|d| {
                         let old = d.backtrace_depth;
                         d.backtrace_depth = capped;
                         old
@@ -1310,12 +1310,12 @@ pub fn bif_system_flag_2(
                 "max_heap_size" => {
                     let (new_size, new_kill, new_log, new_incl) = parse_max_heap_size(&value)?;
                     // H_MIN_SIZE floor: the current VM-wide min_heap_size default.
-                    let h_min = dreamvm_process::SpawnDefaults::get().min_heap_size;
+                    let h_min = table.spawn_defaults().get().min_heap_size;
                     if new_size != 0 && new_size < h_min {
                         return Err(Exception::badarg_no_interner());
                     }
                     let (prev_size, prev_kill, prev_log, prev_incl) =
-                        dreamvm_process::SpawnDefaults::with_mut(|d| {
+                        table.spawn_defaults().with_mut(|d| {
                             let prev = (
                                 d.max_heap_size,
                                 d.max_heap_size_kill,
@@ -6991,9 +6991,22 @@ mod phase4_iter_tests {
     /// caller pid + table so the existing pure-flag tests keep their
     /// two-argument call shape.
     fn sysflag(flag: Term, value: Term) -> Result<Term, Exception> {
+        sysflag_on(
+            std::sync::Arc::new(dreamvm_process::SpawnDefaultsStore::new()),
+            flag,
+            value,
+        )
+    }
+
+    fn sysflag_on(
+        spawn_defaults: std::sync::Arc<dreamvm_process::SpawnDefaultsStore>,
+        flag: Term,
+        value: Term,
+    ) -> Result<Term, Exception> {
         use std::sync::Arc;
         let atom_table = Arc::new(dreamvm_atom_table::AtomTable::default());
-        let mut table = dreamvm_process::ProcessTable::new(atom_table);
+        let mut table =
+            dreamvm_process::ProcessTable::new_with_spawn_defaults(atom_table, spawn_defaults);
         let pid = table.spawn(dreamvm_process::SpawnOpts::default());
         bif_system_flag_2_inner(&dreamvm_term::Pid::new(pid), flag, value, &mut table)
     }
@@ -8210,31 +8223,22 @@ mod phase4_iter_tests {
     //   (a) returns the prior value on set, and
     //   (b) accepts valid values and rejects invalid ones with badarg.
     //
-    // GC-defaults flags (fullsweep_after, min_heap_size, min_bin_vheap_size,
-    // backtrace_depth) write through SpawnDefaults, which is process-global.
-    // Tests restore the original value to avoid interfering with concurrent
-    // test runs.
+    // GC-default flags write through an explicit per-VM store. Tests retain a
+    // handle across calls so return-prior semantics are exercised without
+    // sharing state with sibling tests.
     //
     // OTP source: erts/emulator/beam/bif.c::system_flag_2.
-
-    // SpawnDefaults lives in `dreamvm-process` (layer 5) and is still
-    // process-global (not on `VmRegistries`); tests that mutate it must
-    // serialise under `cargo test`'s thread-per-test model. Dedicated lock
-    // (mirrors `SPAWN_DEFAULTS_LOCK` in `dreamvm-sched`'s
-    // `erlang_runtime_bifs` tests); removed once SpawnDefaults is per-VM.
-    static SPAWN_DEFAULTS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     // -- fullsweep_after --
 
     #[test]
     fn system_flag_fullsweep_after_returns_prior_and_clamps() {
-        // Read the current default so we can restore it.
-        let _g = SPAWN_DEFAULTS_LOCK.lock().unwrap();
-        let original = dreamvm_process::SpawnDefaults::get().fullsweep_after;
+        let store = std::sync::Arc::new(dreamvm_process::SpawnDefaultsStore::new());
+        let original = store.get().fullsweep_after;
 
         // Set a known value; prior must equal the original.
         let a1 = atom("fullsweep_after");
-        let prior = sysflag(a1.clone(), Term::int(42)).unwrap();
+        let prior = sysflag_on(std::sync::Arc::clone(&store), a1.clone(), Term::int(42)).unwrap();
         assert_eq!(
             prior,
             Term::int(original as i64),
@@ -8242,21 +8246,23 @@ mod phase4_iter_tests {
         );
 
         // A second set must return the value we just wrote.
-        let prior2 = sysflag(a1.clone(), Term::int(100)).unwrap();
+        let prior2 = sysflag_on(std::sync::Arc::clone(&store), a1.clone(), Term::int(100)).unwrap();
         assert_eq!(prior2, Term::int(42), "prior != 42 on second set");
 
         // Values beyond u16::MAX are clamped to u16::MAX (65535).
-        let prior3 = sysflag(a1.clone(), Term::int(999_999)).unwrap();
+        let prior3 = sysflag_on(
+            std::sync::Arc::clone(&store),
+            a1.clone(),
+            Term::int(999_999),
+        )
+        .unwrap();
         assert_eq!(prior3, Term::int(100), "prior != 100 on third set");
-        let after_clamp = dreamvm_process::SpawnDefaults::get().fullsweep_after;
+        let after_clamp = store.get().fullsweep_after;
         assert_eq!(
             after_clamp,
             u16::MAX as u32,
             "large value was not clamped to u16::MAX"
         );
-
-        // Restore.
-        let _ = sysflag(a1, Term::int(original as i64));
     }
 
     #[test]
@@ -8269,22 +8275,19 @@ mod phase4_iter_tests {
 
     #[test]
     fn system_flag_min_heap_size_returns_prior() {
-        let _g = SPAWN_DEFAULTS_LOCK.lock().unwrap();
-        let original = dreamvm_process::SpawnDefaults::get().min_heap_size;
+        let store = std::sync::Arc::new(dreamvm_process::SpawnDefaultsStore::new());
+        let original = store.get().min_heap_size;
         let a = atom("min_heap_size");
 
-        let prior = sysflag(a.clone(), Term::int(512)).unwrap();
+        let prior = sysflag_on(std::sync::Arc::clone(&store), a.clone(), Term::int(512)).unwrap();
         assert_eq!(
             prior,
             Term::int(original as i64),
             "prior must equal original"
         );
 
-        let prior2 = sysflag(a.clone(), Term::int(1024)).unwrap();
+        let prior2 = sysflag_on(store, a.clone(), Term::int(1024)).unwrap();
         assert_eq!(prior2, Term::int(512), "prior must be 512 after first set");
-
-        // Restore.
-        let _ = sysflag(a, Term::int(original as i64));
     }
 
     #[test]
@@ -8293,26 +8296,53 @@ mod phase4_iter_tests {
         assert!(r.is_err(), "negative min_heap_size must be badarg");
     }
 
+    #[test]
+    fn system_flag_and_subsequent_spawn_are_isolated_per_vm() {
+        let a = std::sync::Arc::new(dreamvm_process::SpawnDefaultsStore::new());
+        let b = std::sync::Arc::new(dreamvm_process::SpawnDefaultsStore::new());
+        let default_min = dreamvm_process::SpawnDefaults::default().min_heap_size;
+
+        let prior = sysflag_on(
+            std::sync::Arc::clone(&a),
+            atom("min_heap_size"),
+            Term::int(777),
+        )
+        .unwrap();
+        assert_eq!(prior, Term::int(default_min as i64));
+        assert_eq!(a.get().min_heap_size, 777);
+        assert_eq!(b.get().min_heap_size, default_min);
+
+        let atoms_a = std::sync::Arc::new(dreamvm_atom_table::AtomTable::default());
+        let atoms_b = std::sync::Arc::new(dreamvm_atom_table::AtomTable::default());
+        let mut table_a = dreamvm_process::ProcessTable::new_with_spawn_defaults(atoms_a, a);
+        let mut table_b = dreamvm_process::ProcessTable::new_with_spawn_defaults(atoms_b, b);
+        let pid_a = table_a.spawn(dreamvm_process::SpawnOpts::default());
+        let pid_b = table_b.spawn(dreamvm_process::SpawnOpts::default());
+
+        assert_eq!(table_a.get(&pid_a).unwrap().flags.min_heap_size, 777);
+        assert_eq!(
+            table_b.get(&pid_b).unwrap().flags.min_heap_size,
+            default_min
+        );
+    }
+
     // -- min_bin_vheap_size --
 
     #[test]
     fn system_flag_min_bin_vheap_size_returns_prior() {
-        let _g = SPAWN_DEFAULTS_LOCK.lock().unwrap();
-        let original = dreamvm_process::SpawnDefaults::get().min_bin_vheap_size;
+        let store = std::sync::Arc::new(dreamvm_process::SpawnDefaultsStore::new());
+        let original = store.get().min_bin_vheap_size;
         let a = atom("min_bin_vheap_size");
 
-        let prior = sysflag(a.clone(), Term::int(256)).unwrap();
+        let prior = sysflag_on(std::sync::Arc::clone(&store), a.clone(), Term::int(256)).unwrap();
         assert_eq!(
             prior,
             Term::int(original as i64),
             "prior must equal original"
         );
 
-        let prior2 = sysflag(a.clone(), Term::int(512)).unwrap();
+        let prior2 = sysflag_on(store, a.clone(), Term::int(512)).unwrap();
         assert_eq!(prior2, Term::int(256), "prior must be 256 after first set");
-
-        // Restore.
-        let _ = sysflag(a, Term::int(original as i64));
     }
 
     #[test]
@@ -8325,11 +8355,11 @@ mod phase4_iter_tests {
 
     #[test]
     fn system_flag_backtrace_depth_returns_prior_and_caps_at_128() {
-        let _g = SPAWN_DEFAULTS_LOCK.lock().unwrap();
-        let original = dreamvm_process::SpawnDefaults::get().backtrace_depth;
+        let store = std::sync::Arc::new(dreamvm_process::SpawnDefaultsStore::new());
+        let original = store.get().backtrace_depth;
         let a = atom("backtrace_depth");
 
-        let prior = sysflag(a.clone(), Term::int(16)).unwrap();
+        let prior = sysflag_on(std::sync::Arc::clone(&store), a.clone(), Term::int(16)).unwrap();
         assert_eq!(
             prior,
             Term::int(original as i64),
@@ -8337,13 +8367,10 @@ mod phase4_iter_tests {
         );
 
         // Values above 128 (MAX_BACKTRACE_SIZE) must be capped.
-        let prior2 = sysflag(a.clone(), Term::int(200)).unwrap();
+        let prior2 = sysflag_on(std::sync::Arc::clone(&store), a.clone(), Term::int(200)).unwrap();
         assert_eq!(prior2, Term::int(16), "prior must be 16");
-        let after_cap = dreamvm_process::SpawnDefaults::get().backtrace_depth;
+        let after_cap = store.get().backtrace_depth;
         assert_eq!(after_cap, 128, "depth above 128 must be capped at 128");
-
-        // Restore.
-        let _ = sysflag(a, Term::int(original as i64));
     }
 
     #[test]
@@ -8375,15 +8402,13 @@ mod phase4_iter_tests {
 
     #[test]
     fn system_flag_max_heap_size_stores_and_returns_prior_map() {
-        let _g = SPAWN_DEFAULTS_LOCK.lock().unwrap();
+        let store = std::sync::Arc::new(dreamvm_process::SpawnDefaultsStore::new());
         // Integer + map forms exercised sequentially in one test: they write the
-        // same process-global SpawnDefaults fields, so keeping them in a single
-        // test (as the other GC-defaults tests do per-field) avoids cross-test
-        // races on the shared global.
-        let orig = dreamvm_process::SpawnDefaults::get();
+        // same store fields, so keeping them in one test makes the state
+        // transition easy to read.
         // Normalise to the OTP VM default so the first prior is deterministic
         // regardless of ordering effects from other tests on the shared global.
-        dreamvm_process::SpawnDefaults::with_mut(|d| {
+        store.with_mut(|d| {
             d.max_heap_size = 0;
             d.max_heap_size_kill = true;
             d.max_heap_size_error_logger = true;
@@ -8393,7 +8418,8 @@ mod phase4_iter_tests {
 
         // Integer form: prior is the VM default map (size 0, kill+log on, incl
         // off), byte-matching OTP 29.0.1's default prior value.
-        let prior = sysflag(a.clone(), Term::int(10_000)).unwrap();
+        let prior =
+            sysflag_on(std::sync::Arc::clone(&store), a.clone(), Term::int(10_000)).unwrap();
         assert_eq!(
             prior,
             mhs_map(0, true, true, false),
@@ -8402,7 +8428,7 @@ mod phase4_iter_tests {
 
         // The stored size is reflected on the next set (integer form resets
         // kill/error_logger to true).
-        let prior2 = sysflag(a.clone(), Term::int(0)).unwrap();
+        let prior2 = sysflag_on(std::sync::Arc::clone(&store), a.clone(), Term::int(0)).unwrap();
         assert_eq!(
             prior2,
             mhs_map(10_000, true, true, false),
@@ -8415,16 +8441,13 @@ mod phase4_iter_tests {
             (atom("kill"), atom("false")),
             (atom("error_logger"), atom("true")),
         ]);
-        let _ = sysflag(a.clone(), map_val).unwrap();
-        let prior3 = sysflag(a.clone(), Term::int(0)).unwrap();
+        let _ = sysflag_on(std::sync::Arc::clone(&store), a.clone(), map_val).unwrap();
+        let prior3 = sysflag_on(store, a.clone(), Term::int(0)).unwrap();
         assert_eq!(
             prior3,
             mhs_map(20_000, false, true, false),
             "map form must store size + kill/error_logger flags"
         );
-
-        // Restore the VM-global default.
-        dreamvm_process::SpawnDefaults::with_mut(|d| *d = orig);
     }
 
     #[test]

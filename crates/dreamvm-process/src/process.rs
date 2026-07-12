@@ -23,7 +23,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
 
@@ -1674,33 +1674,11 @@ pub struct SpawnOpts {
 // SpawnDefaults -- VM-wide spawn defaults written by erlang:system_flag/2
 // ---------------------------------------------------------------------------
 
-/// VM-wide defaults applied to every newly-spawned process.
+/// Defaults applied to processes spawned by one VM.
 ///
-/// `erlang:system_flag(Flag, Value)` writes to this store; `Process::new`
-/// reads from it to initialise the per-process `ProcessFlags` fields.
-///
-/// The store is a global `OnceLock<ArcSwap<SpawnDefaults>>`.  All reads go
-/// through `SpawnDefaults::get`, which is LOCK-FREE: one atomic-acquire load
-/// followed by a `Clone` of the small, `Copy`-shaped snapshot out from behind
-/// the shared `Arc`.  All writes go through `SpawnDefaults::with_mut`, which
-/// takes a write-side `Mutex` (to serialise writers so concurrent
-/// `system_flag` calls can't lose updates), then load-clone-mutate-store a
-/// fresh `Arc`.  The read-heavy / rare-write profile -- one `get` per spawn,
-/// a `with_mut` only when a process mutates VM-wide flags -- is the classic
-/// lock-free fit, so the per-spawn cost is now an atomic load + memcpy
-/// instead of a `Mutex::lock`.
-///
-/// Cross-scheduler correctness (ADR 0014): every reader observes either the
-/// pre- or post-write snapshot in full -- never a torn read across fields --
-/// because the whole `SpawnDefaults` is immutable behind the published `Arc`.
-/// A `Release` store on the write side pairs with the `Acquire` load on the
-/// read side, so a write becomes visible to subsequent readers on every
-/// scheduler.
-///
-/// When per-VM isolation lands (#39 Phase 2) this global will migrate to a
-/// per-`Vm` field.  Until then, a single OnceLock is consistent with the
-/// pattern already used for `persistent_term::STORE` and the other two
-/// `system_flag` globals in the interpreter.
+/// A [`SpawnDefaultsStore`] owns the live snapshot. Every process table shard
+/// in one VM shares that store, while independently constructed VMs own
+/// different stores.
 ///
 /// OTP source: `erts/emulator/beam/bif.c::system_flag_2` stores into
 /// `erts_max_gen_gcs`, `H_MIN_SIZE`, `BIN_VH_MIN_SIZE`,
@@ -1782,89 +1760,89 @@ impl Default for SpawnDefaults {
     }
 }
 
-/// The process-global spawn-defaults store.
+/// Mutable spawn defaults for one VM.
 ///
-/// Initialised to `SpawnDefaults::default()` on first access.  Readers load
-/// the published `Arc` lock-free via a per-thread [`arc_swap::cache::Cache`]
-/// (one `Relaxed` pointer revalidation per read; a full load only when a
-/// writer published a new `Arc`); writers publish a fresh `Arc` under
-/// [`SPAWN_DEFAULTS_WRITE_LOCK`].
-static SPAWN_DEFAULTS: OnceLock<ArcSwap<SpawnDefaults>> = OnceLock::new();
-
-/// Serialises writers so two concurrent `with_mut` calls can't lose updates.
-///
-/// Without this, two writers would each `load`-`clone` the same original,
-/// mutate their private copy, and the second `store` would overwrite the
-/// first.  Readers (`get`) NEVER touch this lock -- the per-spawn read path
-/// stays lock-free.  The write path is rare (only `erlang:system_flag/2`),
-/// so a `Mutex` here is the right shape.
-static SPAWN_DEFAULTS_WRITE_LOCK: Mutex<()> = Mutex::new(());
-
-fn spawn_defaults_store() -> &'static ArcSwap<SpawnDefaults> {
-    SPAWN_DEFAULTS.get_or_init(|| ArcSwap::from_pointee(SpawnDefaults::default()))
+/// Reads take an atomic snapshot and never acquire the writer lock. Writers
+/// clone and publish the complete value while holding a small mutex, so two
+/// concurrent `system_flag/2` calls cannot lose each other's changes and a
+/// spawning scheduler never observes a mixture of old and new fields.
+pub struct SpawnDefaultsStore {
+    id: u64,
+    current: ArcSwap<SpawnDefaults>,
+    generation: AtomicU64,
+    writer: Mutex<()>,
 }
 
-// Per-thread cache of the published `SpawnDefaults` `Arc`.
-//
-// Each read of `SpawnDefaults::get` revalidates the cache with a single
-// `Relaxed` atomic pointer compare against the published `ArcSwap`; on a
-// match (the overwhelming common case -- writers are `system_flag`, rare)
-// the cached snapshot is cloned out with no refcount inc/dec and no lock.
-// On a mismatch (a writer published a new `Arc` since this thread's last
-// read) one `load_full` refreshes the cache.  This is the arc-swap-
-// recommended read-heavy pattern (its docs measure 10-25x over `load`),
-// and it is also multi-scheduler-correct by construction: each scheduler
-// thread carries its own cache, so a `get` on one thread never blocks or
-// serialises against a `get` on another.  Visibility lag is one slot at
-// most -- a `system_flag` write is picked up by a scheduler on its next
-// `get`, matching OTP's "affects subsequently spawned processes" semantics.
-// (A regular `//` block because the `thread_local!` macro does not propagate
-// doc comments.)
+struct SpawnDefaultsCache {
+    store_id: u64,
+    generation: u64,
+    snapshot: Arc<SpawnDefaults>,
+}
+
 thread_local! {
-    static SPAWN_DEFAULTS_CACHE:
-        std::cell::RefCell<arc_swap::cache::Cache<&'static ArcSwap<SpawnDefaults>, Arc<SpawnDefaults>>> =
-        std::cell::RefCell::new(arc_swap::cache::Cache::new(spawn_defaults_store()));
+    // This is a read cache, not a VM-state access channel. The store id and
+    // generation prevent a scheduler thread that drives a different VM later
+    // from reusing the prior VM's snapshot.
+    static SPAWN_DEFAULTS_CACHE: std::cell::RefCell<Option<SpawnDefaultsCache>> =
+        const { std::cell::RefCell::new(None) };
 }
 
-impl SpawnDefaults {
-    /// Read a snapshot of the current spawn defaults.
-    ///
-    /// LOCK-FREE and (in the common case) NEARLY ATOMIC-COST: the per-thread
-    /// [`Cache`] revalidates with one `Relaxed` pointer compare against the
-    /// published `ArcSwap`, then clones out the small `SpawnDefaults`.  No
-    /// `Mutex`, no refcount inc/dec on the hot path.  The returned value is
-    /// a CONSISTENT snapshot -- never a torn read across fields -- because
-    /// the whole struct is immutable behind the published `Arc`.  Call sites
-    /// are unchanged from the prior `Mutex`-backed form (returns an owned
-    /// `SpawnDefaults`), so the win is confined to this definition site.
-    pub fn get() -> SpawnDefaults {
+impl SpawnDefaultsStore {
+    /// Create a store with OTP's default process settings.
+    pub fn new() -> Self {
+        static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
+        Self {
+            id: NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed),
+            current: ArcSwap::from_pointee(SpawnDefaults::default()),
+            generation: AtomicU64::new(0),
+            writer: Mutex::new(()),
+        }
+    }
+
+    /// Read one coherent snapshot without taking the writer lock.
+    #[inline]
+    pub fn get(&self) -> SpawnDefaults {
+        let generation = self.generation.load(Ordering::Acquire);
         SPAWN_DEFAULTS_CACHE.with(|cache| {
-            let mut guard = cache.borrow_mut();
-            let arc = guard.load();
-            SpawnDefaults::clone(&**arc)
+            let mut cache = cache.borrow_mut();
+            if let Some(cached) = cache.as_ref()
+                && cached.store_id == self.id
+                && cached.generation == generation
+            {
+                return cached.snapshot.as_ref().clone();
+            }
+
+            let (snapshot, observed_generation) = loop {
+                let before = self.generation.load(Ordering::Acquire);
+                let snapshot = self.current.load_full();
+                let after = self.generation.load(Ordering::Acquire);
+                if before == after {
+                    break (snapshot, after);
+                }
+            };
+            *cache = Some(SpawnDefaultsCache {
+                store_id: self.id,
+                generation: observed_generation,
+                snapshot: Arc::clone(&snapshot),
+            });
+            snapshot.as_ref().clone()
         })
     }
 
-    /// Mutate the spawn defaults under the write-side lock and publish the
-    /// result.
-    ///
-    /// Takes [`SPAWN_DEFAULTS_WRITE_LOCK`] (serialising writers), loads +
-    /// clones the current snapshot, hands `&mut` to the closure, then
-    /// publishes the mutated copy via a single `Release` store of a fresh
-    /// `Arc<SpawnDefaults>`.  Subsequent `get` calls observe the new values
-    /// in full (each thread's [`Cache`] revalidates against the new pointer
-    /// on its next read).  Typical usage: swap one field and return its old
-    /// value.
-    pub fn with_mut<T, F: FnOnce(&mut SpawnDefaults) -> T>(f: F) -> T {
-        let _write_guard = SPAWN_DEFAULTS_WRITE_LOCK
-            .lock()
-            .expect("SPAWN_DEFAULTS_WRITE_LOCK poisoned");
-        // Writers are rare; `load_full()` is fine here (the owned Arc gives a
-        // stable handle to clone from while we mutate a private copy).
-        let mut snapshot = spawn_defaults_store().load_full().as_ref().clone();
-        let ret = f(&mut snapshot);
-        spawn_defaults_store().store(Arc::new(snapshot));
-        ret
+    /// Mutate and publish one coherent snapshot.
+    pub fn with_mut<T>(&self, f: impl FnOnce(&mut SpawnDefaults) -> T) -> T {
+        let _writer = self.writer.lock().expect("spawn-defaults writer poisoned");
+        let mut snapshot = self.current.load_full().as_ref().clone();
+        let result = f(&mut snapshot);
+        self.current.store(Arc::new(snapshot));
+        self.generation.fetch_add(1, Ordering::Release);
+        result
+    }
+}
+
+impl Default for SpawnDefaultsStore {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -2939,10 +2917,16 @@ impl Process {
     /// 2. Adding a link entry if spawned via `spawn_link`.
     /// 3. Transitioning status to `Runnable` and enqueuing on the scheduler.
     pub fn new(pid: Pid, opts: SpawnOpts) -> Self {
-        // Read the VM-wide spawn defaults so that a prior
-        // `erlang:system_flag(min_heap_size, N)` is honoured by all
-        // subsequent spawns, matching OTP's `H_MIN_SIZE` behaviour.
-        let defaults = SpawnDefaults::get();
+        Self::new_with_defaults(pid, opts, &SpawnDefaults::default())
+    }
+
+    /// Allocate a process using a snapshot from its owning VM.
+    ///
+    /// Runtime process creation goes through [`crate::ProcessTable`], which
+    /// supplies the current snapshot from that VM's [`SpawnDefaultsStore`].
+    /// [`Self::new`] remains useful for standalone constructed processes and
+    /// applies the ordinary OTP defaults.
+    pub fn new_with_defaults(pid: Pid, opts: SpawnOpts, defaults: &SpawnDefaults) -> Self {
         let initial_heap = opts.min_heap_size.unwrap_or(defaults.min_heap_size);
         // Per-spawn `fullsweep_after` takes precedence over the VM-wide default.
         //
@@ -3657,23 +3641,6 @@ mod tests {
         Pid::new(pid_gen.next())
     }
 
-    /// Serialises every test that touches the process-global `SPAWN_DEFAULTS`.
-    ///
-    /// `Process::new` reads the global defaults (`min_heap_size`,
-    /// `fullsweep_after`, `min_bin_vheap_size`), so a test that mutates the
-    /// global and then asserts on a freshly-spawned process races any sibling
-    /// that mutates the same global between the write and the `Process::new`
-    /// read. Save/restore alone cannot close that window. Holding this guard
-    /// for the duration of each such test makes the full `--workspace`
-    /// parallel run deterministic. A poisoned lock from a panicking sibling
-    /// test must not cascade, so recover the guard either way.
-    fn spawn_defaults_guard() -> std::sync::MutexGuard<'static, ()> {
-        static SPAWN_DEFAULTS_TEST_LOCK: Mutex<()> = Mutex::new(());
-        SPAWN_DEFAULTS_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
     #[test]
     fn new_process_has_empty_mailbox() {
         let p = Process::new(make_pid(), SpawnOpts::default());
@@ -3789,29 +3756,26 @@ mod tests {
         );
     }
 
-    /// `SpawnDefaults::with_mut` changes the global and `get` reads it back.
+    /// Store mutation publishes a new snapshot and returns the closure result.
     #[test]
     fn spawn_defaults_with_mut_and_get_round_trip() {
-        let _guard = spawn_defaults_guard();
-        let orig = SpawnDefaults::get();
+        let store = SpawnDefaultsStore::new();
+        let original = store.get();
 
-        let returned = SpawnDefaults::with_mut(|d| {
+        let returned = store.with_mut(|d| {
             let old = d.min_heap_size;
             d.min_heap_size = 1024;
             old
         });
         assert_eq!(
-            returned, orig.min_heap_size,
+            returned, original.min_heap_size,
             "with_mut must return the old value"
         );
-        let after = SpawnDefaults::get();
+        let after = store.get();
         assert_eq!(
             after.min_heap_size, 1024,
             "get must reflect the mutated value"
         );
-
-        // Restore.
-        SpawnDefaults::with_mut(|d| d.min_heap_size = orig.min_heap_size);
     }
 
     /// Multi-scheduler snapshot consistency: concurrent `with_mut` writers
@@ -3828,17 +3792,11 @@ mod tests {
     /// under the racing writers; the `ArcSwap`-published snapshot passes by
     /// construction.
     ///
-    /// This is the highest-signal check for the lock-free conversion: it
-    /// exercises exactly the cross-scheduler race the conversion's
-    /// correctness argument hinges on (ADR 0014: N schedulers each calling
-    /// `Process::new` -> `SpawnDefaults::get` while another mutates VM-wide
-    /// flags). The `spawn_defaults_guard` isolates this test's mutations
-    /// from sibling SpawnDefaults-mutating tests; the test's OWN threads run
-    /// concurrently among themselves.
+    /// This exercises the cross-scheduler race: readers and writers share one
+    /// store but never share a process table.
     #[test]
     fn spawn_defaults_concurrent_get_vs_with_mut_never_tears() {
-        let _guard = spawn_defaults_guard();
-        let orig = SpawnDefaults::get();
+        let store = Arc::new(SpawnDefaultsStore::new());
 
         // Seed a CORRELATED initial snapshot (min_heap_size == fullsweep_after)
         // before any worker starts. The OTP defaults (233 / u16::MAX) are not
@@ -3846,7 +3804,7 @@ mod tests {
         // reader checks the pair -- we need the pre-write baseline to satisfy
         // the same invariant so a reader racing the first write has a valid
         // correlated snapshot to observe.
-        SpawnDefaults::with_mut(|d| {
+        store.with_mut(|d| {
             d.min_heap_size = 300;
             d.fullsweep_after = 300;
         });
@@ -3863,9 +3821,10 @@ mod tests {
 
         for _ in 0..READERS {
             let readers_hit = std::sync::Arc::clone(&readers_hit);
+            let store = Arc::clone(&store);
             handles.push(std::thread::spawn(move || {
                 for _ in 0..ITERS {
-                    let d = SpawnDefaults::get();
+                    let d = store.get();
                     // The correlation invariant: a published snapshot always
                     // carries matching min_heap_size / fullsweep_after (every
                     // writer below -- and the seed above -- sets them
@@ -3880,13 +3839,14 @@ mod tests {
             }));
         }
         for w in 0..WRITERS {
+            let store = Arc::clone(&store);
             handles.push(std::thread::spawn(move || {
                 // Distinct correlated V per writer, cycled so each write
                 // publishes a fresh pair.
                 let vs = [300_u32, 400, 500, 600];
                 for i in 0..ITERS {
                     let v = vs[(w + i) % vs.len()] as usize;
-                    SpawnDefaults::with_mut(|d| {
+                    store.with_mut(|d| {
                         d.min_heap_size = v;
                         d.fullsweep_after = v as u32;
                     });
@@ -3905,55 +3865,42 @@ mod tests {
         );
         // Final state is still a consistent (correlated) snapshot -- the last
         // writer's pair landed together, no torn publish.
-        let final_d = SpawnDefaults::get();
+        let final_d = store.get();
         assert_eq!(
             final_d.min_heap_size as u32, final_d.fullsweep_after,
             "final SpawnDefaults snapshot must be correlated after concurrent writes"
         );
-
-        // Restore the global so sibling tests observe the OTP defaults.
-        SpawnDefaults::with_mut(|d| {
-            d.min_heap_size = orig.min_heap_size;
-            d.fullsweep_after = orig.fullsweep_after;
-        });
     }
 
     /// A `Process::new` call picks up the active `SpawnDefaults` when
     /// `SpawnOpts::min_heap_size` is `None`.
     #[test]
     fn process_new_inherits_spawn_defaults_min_heap_size() {
-        let _guard = spawn_defaults_guard();
-        let orig_min = SpawnDefaults::get().min_heap_size;
+        let store = SpawnDefaultsStore::new();
+        store.with_mut(|d| d.min_heap_size = 777);
 
-        SpawnDefaults::with_mut(|d| d.min_heap_size = 777);
-
-        let p = Process::new(make_pid(), SpawnOpts::default());
+        let p = Process::new_with_defaults(make_pid(), SpawnOpts::default(), &store.get());
         assert_eq!(
             p.flags.min_heap_size, 777,
             "Process::new must use the active SpawnDefaults min_heap_size"
         );
-
-        SpawnDefaults::with_mut(|d| d.min_heap_size = orig_min);
     }
 
     /// `SpawnOpts::min_heap_size` overrides the VM-wide default when `Some`.
     #[test]
     fn spawn_opts_min_heap_size_overrides_spawn_defaults() {
-        let _guard = spawn_defaults_guard();
-        let orig_min = SpawnDefaults::get().min_heap_size;
-        SpawnDefaults::with_mut(|d| d.min_heap_size = 777);
+        let store = SpawnDefaultsStore::new();
+        store.with_mut(|d| d.min_heap_size = 777);
 
         let opts = SpawnOpts {
             min_heap_size: Some(512),
             ..Default::default()
         };
-        let p = Process::new(make_pid(), opts);
+        let p = Process::new_with_defaults(make_pid(), opts, &store.get());
         assert_eq!(
             p.flags.min_heap_size, 512,
-            "SpawnOpts::min_heap_size must override the global spawn default"
+            "SpawnOpts::min_heap_size must override the VM spawn default"
         );
-
-        SpawnDefaults::with_mut(|d| d.min_heap_size = orig_min);
     }
 
     // -----------------------------------------------------------------------
@@ -3969,19 +3916,14 @@ mod tests {
     /// `max_minor_gcs` at the GC default (`u16::MAX`).
     #[test]
     fn process_new_default_fullsweep_leaves_heap_at_gc_default() {
-        let _guard = spawn_defaults_guard();
-        // Ensure the global is at the default sentinel.
-        let orig = SpawnDefaults::get().fullsweep_after;
-        SpawnDefaults::with_mut(|d| d.fullsweep_after = u16::MAX as u32);
+        let store = SpawnDefaultsStore::new();
 
-        let p = Process::new(make_pid(), SpawnOpts::default());
+        let p = Process::new_with_defaults(make_pid(), SpawnOpts::default(), &store.get());
         assert_eq!(
             p.heap.max_minor_gcs(),
             u16::MAX,
             "heap max_minor_gcs must remain u16::MAX when SpawnDefaults is at sentinel"
         );
-
-        SpawnDefaults::with_mut(|d| d.fullsweep_after = orig);
     }
 
     /// When `system_flag(fullsweep_after, N)` has been called with a
@@ -3993,11 +3935,10 @@ mod tests {
     /// so->max_gen_gcs`).
     #[test]
     fn process_new_inherits_fullsweep_after_from_spawn_defaults() {
-        let _guard = spawn_defaults_guard();
-        let orig = SpawnDefaults::get().fullsweep_after;
-        SpawnDefaults::with_mut(|d| d.fullsweep_after = 5);
+        let store = SpawnDefaultsStore::new();
+        store.with_mut(|d| d.fullsweep_after = 5);
 
-        let p = Process::new(make_pid(), SpawnOpts::default());
+        let p = Process::new_with_defaults(make_pid(), SpawnOpts::default(), &store.get());
         assert_eq!(
             p.heap.max_minor_gcs(),
             5,
@@ -4008,8 +3949,6 @@ mod tests {
             Some(5),
             "flags.fullsweep_after must also reflect the default"
         );
-
-        SpawnDefaults::with_mut(|d| d.fullsweep_after = orig);
     }
 
     /// M1 migration eligibility: an ordinary runnable process is migratable; a
@@ -4018,8 +3957,6 @@ mod tests {
     /// in-flight-request constraints).
     #[test]
     fn is_migratable_pins_system_trap_and_introspect_processes() {
-        let _guard = spawn_defaults_guard();
-
         let mut p = Process::new(make_pid(), SpawnOpts::default());
         p.status = ProcessStatus::Runnable;
         assert!(
@@ -4069,8 +4006,6 @@ mod tests {
     /// soundness invariant (1) rests on.
     #[test]
     fn a_fiber_process_is_never_migration_eligible_even_if_runnable() {
-        let _guard = spawn_defaults_guard();
-
         // The real fiber shape: TrapWaiting + both flags (as spawn_fiber sets).
         let mut fiber = Process::new(make_pid(), SpawnOpts::default());
         fiber.status = ProcessStatus::TrapWaiting;

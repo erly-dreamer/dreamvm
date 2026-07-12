@@ -841,6 +841,7 @@ impl Scheduler {
 
     fn build(atom_table: AtomTable, mut bif_table: BifTable, node_name: Option<&str>) -> Self {
         let atom_table = Arc::new(atom_table);
+        let spawn_defaults = Arc::new(dreamvm_process::SpawnDefaultsStore::new());
         // Bake the fiber tier (v0.8 D3) into every scheduler: the bootstrap BIF
         // must be seeded BEFORE the table is frozen into the dispatch structures
         // (below). The synthetic `dreamvm_fiber:boot/1` module is installed after
@@ -854,12 +855,16 @@ impl Scheduler {
                 let node = name
                     .parse::<erly_symbols::Atom>()
                     .expect("node name is a valid atom");
-                ProcessTable::with_pid_gen(
-                    dreamvm_process::PidGenerator::new(node),
+                ProcessTable::with_arc_pid_gen_and_spawn_defaults(
+                    Arc::new(dreamvm_process::PidGenerator::new(node)),
                     Arc::clone(&atom_table),
+                    Arc::clone(&spawn_defaults),
                 )
             }
-            None => ProcessTable::new(Arc::clone(&atom_table)),
+            None => ProcessTable::new_with_spawn_defaults(
+                Arc::clone(&atom_table),
+                Arc::clone(&spawn_defaults),
+            ),
         };
         // Hook the registry up so `erlang:function_exported/3` answers
         // through this Scheduler's view rather than a process-wide static
@@ -930,6 +935,7 @@ impl Scheduler {
             dispatch_table,
             export_registry,
             EtsRegistry::new(),
+            spawn_defaults,
         );
         let slot_context_cache = SlotContextCache::new(&env);
 
@@ -1012,7 +1018,11 @@ impl Scheduler {
         let slot_context_cache = SlotContextCache::new(&env);
         let pid_gen = self.table.arc_pid_gen();
         let atom_table = Arc::clone(&env.atom_table);
-        let mut table = ProcessTable::with_arc_pid_gen(pid_gen, Arc::clone(&atom_table));
+        let mut table = ProcessTable::with_arc_pid_gen_and_spawn_defaults(
+            pid_gen,
+            Arc::clone(&atom_table),
+            Arc::clone(&env.spawn_defaults),
+        );
         if let Some(lookup) = self.table.export_lookup() {
             table.set_export_lookup(Arc::clone(lookup));
         }
@@ -1143,6 +1153,11 @@ impl Scheduler {
     /// scheduler-thread BIFs reach the same state through `VmRegistries`.
     pub fn connect_state(&self) -> Arc<dreamvm_resources::connect_queue::ConnectState> {
         Arc::clone(&self.env.vm_registries.connect_state)
+    }
+
+    /// Clone this VM's process spawn-default store.
+    pub fn spawn_defaults_store(&self) -> Arc<dreamvm_process::SpawnDefaultsStore> {
+        Arc::clone(&self.env.spawn_defaults)
     }
 
     /// Per-VM socket-delivery registry (task #39e -- Phase 2).

@@ -484,8 +484,12 @@ impl FileDeviceDriver {
                     // it is unique and node-valid; `install_migrated` seats a
                     // bare `Process` at exactly that pid.
                     if !table.owns(&pid) {
-                        let process =
-                            Process::new(dreamvm_term::Pid::new(pid.clone()), SpawnOpts::default());
+                        let defaults = table.spawn_defaults().get();
+                        let process = Process::new_with_defaults(
+                            dreamvm_term::Pid::new(pid.clone()),
+                            SpawnOpts::default(),
+                            &defaults,
+                        );
                         table.install_migrated(pid.clone(), process);
                     }
                     if !self.devices.contains(&pid) {

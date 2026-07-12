@@ -1734,6 +1734,14 @@ Implemented in `system_info_value` in `dreamvm-interp/src/lib.rs`:
 
 Test coverage: `erlang_system_info_v06_keys_have_correct_shapes`.
 
+The process-default flags (`fullsweep_after`, `min_heap_size`,
+`min_bin_vheap_size`, `backtrace_depth`, and `max_heap_size`) mutate the
+calling table's VM-owned `SpawnDefaultsStore`. The same store supplies
+subsequent spawns and the `system_info` GC-default readers. Sibling scheduler
+tables share it; independent runtimes do not. `system_info(garbage_collection)`
+reports the current integer `max_heap_size`, matching OTP after a runtime
+`system_flag(max_heap_size, N)` change.
+
 ### New infrastructure
 
 - `EtsRegistry::table_count() -> usize` added in `crates/dreamvm-ets/src/registry.rs`.

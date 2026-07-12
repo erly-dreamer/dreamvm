@@ -27556,7 +27556,7 @@ fn prepend_file_line(m: &DreamModule, ip: usize, base_loc: Term) -> Term {
 /// non-list or improper tail is returned unchanged -- the caller already owns
 /// the badarg decision.
 fn cap_provided_stacktrace(trace: &Term) -> Term {
-    let raw_cap = dreamvm_process::SpawnDefaults::get().backtrace_depth;
+    let raw_cap = dreamvm_bif_erlang::vm_registries::spawn_defaults_snapshot().backtrace_depth;
     // OTP keeps at least one frame even when backtrace_depth is 0, for
     // consistency with auto-generated traces (`bif.c:1619-1625`).
     let cap = raw_cap.max(1);
@@ -27602,7 +27602,7 @@ fn build_stacktrace_term(
     // `Exception::omit_raise_site_frame`.
     omit_raise_site_frame: bool,
 ) -> Term {
-    // Read the backtrace depth cap from the VM-wide SpawnDefaults so that
+    // Read the backtrace depth cap from the current VM's SpawnDefaultsStore so
     // `erlang:system_flag(backtrace_depth, N)` takes effect on subsequent
     // exceptions. OTP keeps at least one frame even when backtrace_depth is
     // 0 (`save_stacktrace`, `beam_common.c`: `max_depth = MAX(erts_backtrace_
@@ -27610,7 +27610,9 @@ fn build_stacktrace_term(
     // is never counted against the cap) -- mirrors the same floor
     // `cap_provided_stacktrace` already applies to a caller-supplied
     // `raise/3` trace.
-    let cap = dreamvm_process::SpawnDefaults::get().backtrace_depth.max(1);
+    let cap = dreamvm_bif_erlang::vm_registries::spawn_defaults_snapshot()
+        .backtrace_depth
+        .max(1);
     let mut frames: Vec<Term> = Vec::with_capacity(cap);
 
     // Helper: emit one {M, F, A, Loc} tuple for the given module + ip.
@@ -33560,6 +33562,63 @@ mod tests {
             8,
             "OTP DEFAULT_BACKTRACE_SIZE is 8 (error.h:207); verified live on OTP 28.3"
         );
+    }
+
+    #[test]
+    fn stacktrace_depth_is_isolated_per_vm() {
+        use dreamvm_ir::FunctionIr;
+        use std::sync::Arc;
+
+        struct CurrentVmGuard;
+        impl Drop for CurrentVmGuard {
+            fn drop(&mut self) {
+                dreamvm_bif_erlang::vm_registries::clear_current_vm();
+            }
+        }
+
+        fn trace_len(depth: usize) -> usize {
+            let store = Arc::new(dreamvm_process::SpawnDefaultsStore::new());
+            store.with_mut(|defaults| defaults.backtrace_depth = depth);
+            let vm = Arc::new(dreamvm_bif_erlang::VmRegistries::with_spawn_defaults(store));
+            dreamvm_bif_erlang::vm_registries::set_current_vm(vm);
+            let _guard = CurrentVmGuard;
+
+            let atom_table = make_atom_table();
+            let mod_name = atom_table.intern("isolated_trace").unwrap();
+            let fn_name = atom_table.intern("f").unwrap();
+            let mut label_offsets = dreamvm_ir::LabelOffsets::new();
+            label_offsets.insert(Label(1), 0usize);
+            let module = DreamModule::with_defaults(
+                mod_name,
+                vec![FunctionIr {
+                    name: fn_name,
+                    arity: 0,
+                    entry: Label(1),
+                }],
+                vec![Instruction::Label { n: 1 }, Instruction::Return],
+                label_offsets,
+            );
+            let call_stack: Vec<ReturnFrame> = (0..20)
+                .map(|_| ReturnFrame {
+                    return_ip: 0,
+                    return_module: None,
+                    caller_y_top: 0,
+                    return_trace: None,
+                })
+                .collect();
+            let trace = build_stacktrace_term(&module, 0, &call_stack, None, None, None, false);
+
+            let mut count = 0;
+            let mut cur = &trace;
+            while let ReprView::Cons(_, tail) = cur.view() {
+                count += 1;
+                cur = tail;
+            }
+            count
+        }
+
+        assert_eq!(trace_len(2), 2);
+        assert_eq!(trace_len(5), 5);
     }
 
     // -----------------------------------------------------------------------

@@ -8,7 +8,6 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
@@ -16,10 +15,6 @@ use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 use dreamvm_term::{ReprOwned, ReprView, Term};
-
-// Serialise tests that mutate `SpawnDefaults` so concurrent test threads
-// do not observe each other's interim state.
-static SPAWN_DEFAULTS_LOCK: Mutex<()> = Mutex::new(());
 
 fn erlc_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
@@ -1774,9 +1769,6 @@ fn system_info_dist_buf_busy_limit_default_is_otp_default() {
 /// `erlang:system_flag(fullsweep_after, N)` returns the previous value and
 /// the subsequent `erlang:system_info(fullsweep_after)` reflects the new one.
 ///
-/// The Erlang fixture resets the flag to the original before returning so
-/// the global state is clean for other tests.
-///
 /// OTP source: `bif.c::system_flag_2` `am_fullsweep_after` arm.
 #[test]
 fn system_flag_fullsweep_after_round_trips_and_system_info_reflects_it() {
@@ -1784,9 +1776,6 @@ fn system_flag_fullsweep_after_round_trips_and_system_info_reflects_it() {
         eprintln!("skipping: mise OTP 29.0.1 not installed");
         return;
     };
-    let _guard = SPAWN_DEFAULTS_LOCK
-        .lock()
-        .expect("SPAWN_DEFAULTS_LOCK poisoned");
     let dir = unique_tmpdir("sys-flag-fsa");
 
     // OTP: `system_info(fullsweep_after)` returns `{fullsweep_after, N}`.
@@ -1834,9 +1823,6 @@ fn system_flag_min_heap_size_round_trips_and_system_info_reflects_it() {
         eprintln!("skipping: mise OTP 29.0.1 not installed");
         return;
     };
-    let _guard = SPAWN_DEFAULTS_LOCK
-        .lock()
-        .expect("SPAWN_DEFAULTS_LOCK poisoned");
     let dir = unique_tmpdir("sys-flag-mhs");
 
     // OTP: `system_info(min_heap_size)` returns `{min_heap_size, N}`.
@@ -1874,6 +1860,43 @@ fn system_flag_min_heap_size_round_trips_and_system_info_reflects_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `system_info(garbage_collection)` reports the current max-heap default,
+/// not a hardcoded zero.
+///
+/// OTP 29.0.1 after `system_flag(max_heap_size, 10000)` returns a list headed
+/// by `{max_heap_size,10000}`.
+#[test]
+fn system_flag_max_heap_size_updates_garbage_collection_info() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("sys-flag-max-heap-gc-info");
+
+    compile(
+        &erlc,
+        &dir,
+        "sys_flag_max_heap_gc_info",
+        "-module(sys_flag_max_heap_gc_info).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             Old = erlang:system_flag(max_heap_size, 10000),\n\
+             {max_heap_size, New} = lists:keyfind(max_heap_size, 1,\n\
+                                                  erlang:system_info(garbage_collection)),\n\
+             erlang:system_flag(max_heap_size, Old),\n\
+             {maps:get(size, Old), New}.\n",
+    );
+
+    let value = drive_caller(&dir, "sys_flag_max_heap_gc_info");
+    let ReprView::Tuple(pair) = value.view() else {
+        panic!("expected 2-tuple, got {value:?}");
+    };
+    assert_eq!(pair[0], Term::from(0_i64));
+    assert_eq!(pair[1], Term::from(10_000_i64));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `erlang:system_flag(backtrace_depth, N)` returns the previous value;
 /// reading back via a second `system_flag/2` returns the value just set.
 /// `system_info(backtrace_depth)` is NOT a valid OTP key (raises badarg) --
@@ -1886,9 +1909,6 @@ fn system_flag_backtrace_depth_round_trips_and_system_info_reflects_it() {
         eprintln!("skipping: mise OTP 29.0.1 not installed");
         return;
     };
-    let _guard = SPAWN_DEFAULTS_LOCK
-        .lock()
-        .expect("SPAWN_DEFAULTS_LOCK poisoned");
     let dir = unique_tmpdir("sys-flag-btd");
 
     // `backtrace_depth` is read back via a SECOND `system_flag/2` (which
