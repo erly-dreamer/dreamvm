@@ -328,6 +328,17 @@ defects and warts.
   a control round trip + timeout. [from: E3-completion lane; owner: a
   bounded get_state-verb increment]
 
+- **mnesia_frag: 8th env-fragile member observed post-audit**
+  (2026-07-12 E3-completion sweep): DREAM escript died AT STARTUP
+  under saturation (EMPTY output vs OTP's ~60 rows; passes isolated
+  11.6s). The shared truncation-aware helper is now applied (it was
+  on deep + disc_persistence only), so the NEXT occurrence reports
+  "DREAM run truncated (0 of N)" + the captured stderr instead of a
+  blind bare diff -- the stderr is the investigative payload for the
+  startup-death root cause (suspected mnesia-boot-internal timeout
+  under load, the family signature). [from: the E3-completion
+  covering sweep]
+
 ## Process quirks already institutionalized elsewhere
 
 Agent-orchestration lessons (name-collision routing, worktree-leak

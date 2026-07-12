@@ -70,6 +70,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod support;
+
 /// The `mise`-pinned OTP install root. `None` when not installed (CI without
 /// `mise install` skips rather than fails).
 fn mise_otp_root() -> Option<PathBuf> {
@@ -304,7 +306,7 @@ fn run_driver(
     script: &Path,
     mnesia_dir: &Path,
     otp_root: &Path,
-) -> Vec<String> {
+) -> (Vec<String>, String) {
     let out = Command::new(bin)
         .args(prefix_args)
         .arg(script)
@@ -313,7 +315,7 @@ fn run_driver(
         .env("RUST_LOG", "off")
         .output()
         .expect("spawn mnesia-frag driver");
-    String::from_utf8_lossy(&out.stdout)
+    let lines = String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter(|l| {
             l.split_once('|').is_some_and(|(tag, _)| {
@@ -324,7 +326,8 @@ fn run_driver(
             })
         })
         .map(|l| l.to_string())
-        .collect()
+        .collect();
+    (lines, String::from_utf8_lossy(&out.stderr).into_owned())
 }
 
 /// Every fragmented-table operation in the driver produces a byte-identical
@@ -350,7 +353,7 @@ fn dream_mnesia_frag_matches_otp() {
     // Sanity gate: OTP 29.0.1 must run the whole driver and emit a non-trivial
     // set of result lines. An empty result means the driver itself broke.
     let otp_dir = fresh_mnesia_dir("frag-otp");
-    let otp_lines = run_driver(
+    let (otp_lines, _otp_stderr) = run_driver(
         &otp_bin(&otp_root, "escript"),
         &[],
         &script,
@@ -367,15 +370,22 @@ fn dream_mnesia_frag_matches_otp() {
 
     // The contract: DREAM matches OTP line-for-line across the whole battery.
     let dream_dir = fresh_mnesia_dir("frag-dream");
-    let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &dream_dir, &otp_root);
+    let (dream_lines, dream_stderr) =
+        run_driver(&dream_bin(), &["escript"], &script, &dream_dir, &otp_root);
 
     let _ = std::fs::remove_file(&script);
     let _ = std::fs::remove_dir_all(&otp_dir);
     let _ = std::fs::remove_dir_all(&dream_dir);
 
-    assert_eq!(
-        dream_lines, otp_lines,
-        "DREAM mnesia fragmented-table result diverged from OTP 29.0.1 \
-         (a divergence routes into the DREAM ETS / dets / phash2 / BIF layer, never mnesia_frag.beam)"
+    // Truncation-aware compare (the shared audit helper): a short/empty DREAM
+    // side reports "DREAM run truncated" + the captured stderr -- the
+    // 2026-07-12 saturated-sweep failure was EMPTY dream output (the escript
+    // died at startup under load) and a bare list diff said nothing useful.
+    support::assert_result_lines_match(
+        &dream_lines,
+        &otp_lines,
+        &dream_stderr,
+        "DREAM mnesia fragmented-table battery (a genuine divergence routes into \
+         the DREAM ETS / dets / phash2 / BIF layer, never mnesia_frag.beam)",
     );
 }
