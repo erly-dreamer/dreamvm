@@ -33,6 +33,10 @@ dreamvm-nif = { path = "../dreamvm-nif" }
 # v0.8 C3: Node::send/call speak the messaging vocabulary (IntoDest/Dest,
 # Request + its Reply). `dreamvm-sched` already depends on it -- downward + acyclic.
 dreamvm-messaging = { path = "../dreamvm-messaging" }
+# v0.8 C6: the typed ETS table facade composes the codec (dreamvm-nif) with the
+# bare-Term registry. dreamvm-ets is layer 7; this crate is layer 8, so the edge
+# is downward + acyclic (dreamvm-sched already depends on dreamvm-ets too).
+dreamvm-ets = { path = "../dreamvm-ets" }
 # Chain-A device drive: the FileDeviceDriver reads each file_io_server device
 # pid's ProcessTable mailbox (RecvResult) each slot and ships the messages to
 # the tokio drive task. Same-layer (5) / downward, no cycle.

@@ -53,6 +53,7 @@ mod code_host;
 mod command;
 mod erpc_host;
 mod error;
+mod ets_table;
 mod file_host;
 mod gen_server_host;
 mod gen_supervisor_host;
@@ -81,6 +82,8 @@ pub use erpc_host::{
     ErpcCall, ErpcHostHandle, ErpcHostInbound, SupervisedErpcHost, install_erpc_host,
 };
 pub use error::HostRuntimeError;
+// v0.8 C6: the typed ETS table facade (codec over the bare-Term registry).
+pub use ets_table::{TypedTable, TypedTableError};
 pub use file_host::{
     FileDeviceDriver, FileHostInbound, SubstrateWiring, SupervisedFileHost, install_file_server_2,
 };
