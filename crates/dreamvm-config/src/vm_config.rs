@@ -16,6 +16,7 @@
 //! per-field first-`Some` fold over `[cli, env, file]`, falling back to the
 //! built-in default.
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -142,6 +143,23 @@ impl EpmdMode {
 pub struct SecurityConfig {
     /// How to handle a missing `~/.erlang.cookie`. Default: `AutoMint`.
     pub cookie_mode: CookieMode,
+}
+
+/// Resolved `[native]` runtime knobs from `dream.toml`.
+///
+/// The build-time crate manifest lives in `dream.build.toml`, NOT here (E1
+/// assembly, `docs/rust-interop/07-assembly.md`): mixing build-time trust
+/// declarations into the boot-consumed runtime config would cost the
+/// loud-typo discipline. The one genuinely-runtime `[native]` knob is
+/// `verified_against` -- the two-sided version binding recording which Elixir
+/// wrapper version each compiled-in native crate was built against, so a boot
+/// consumer can warn when the running wrapper app has drifted.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NativeConfig {
+    /// `wrapper_package => version_built_against`, in sorted order. Empty when
+    /// the `[native.verified_against]` table is absent -- the common case for a
+    /// binary with no third-party natives.
+    pub verified_against: BTreeMap<String, String>,
 }
 
 /// Resolved TLS knobs from the `[tls]` table in `dream.toml`.
@@ -327,6 +345,10 @@ pub struct VmConfig {
     /// before starting the emulator. `None` for each field when the corresponding
     /// variable was not set in the process environment.
     pub release: ReleaseConfig,
+
+    /// `[native]` runtime knobs: the `verified_against` two-sided version
+    /// binding. Empty for a binary with no third-party natives.
+    pub native: NativeConfig,
 }
 
 /// Logging knobs. Seeds `dreamvm-logging::configure(capacity, level)` at boot.
@@ -1334,6 +1356,30 @@ pub struct DreamToml {
     pub security: SecurityTable,
     /// `[tls]` table.
     pub tls: TlsTable,
+    /// `[native]` table.
+    pub native: NativeTable,
+}
+
+/// `[native]` table: the runtime half of the native-assembly manifest split.
+///
+/// The build-time crate list lives in `dream.build.toml`; the only knob here
+/// is the boot-time version binding.
+///
+/// ```toml
+/// [native.verified_against]
+/// ex_tokenize = "1.3.0"
+/// acme_hsm = "0.9.2"
+/// ```
+///
+/// Each key is a wrapper-package name; each value is the version the
+/// compiled-in native crate was built against. A boot consumer compares these
+/// to the running wrapper apps and warns on drift (the mismatch is app-visible
+/// and app-owned; DREAM only surfaces it).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct NativeTable {
+    /// `[native.verified_against]` sub-table: `package = "version"` entries.
+    pub verified_against: BTreeMap<String, String>,
 }
 
 /// `[health]` table: HTTP health probe for k8s deployments.
@@ -1599,6 +1645,11 @@ pub enum ConfigError {
         "invalid_configuration: either -epmd_module or kernel epmd_module should be specified, not both"
     )]
     EpmdModuleConflict,
+    /// A `[native.verified_against]` entry had an empty package name or an empty
+    /// version string. A blank version silently defeats the drift check, so it
+    /// is a loud parse-time error rather than a mismatch that never fires.
+    #[error("dream.toml [native.verified_against]: {0}")]
+    BadVerifiedAgainst(String),
 }
 
 impl DreamToml {
@@ -1664,6 +1715,21 @@ impl DreamToml {
             && CookieMode::parse_mode(mode).is_none()
         {
             return Err(ConfigError::BadCookieMode(mode.clone()));
+        }
+        // Validate [native.verified_against] eagerly: an empty package name or
+        // an empty version defeats the drift check silently, so it is a loud
+        // parse-time error rather than a binding that never fires.
+        for (pkg, version) in &parsed.native.verified_against {
+            if pkg.trim().is_empty() {
+                return Err(ConfigError::BadVerifiedAgainst(
+                    "package name must not be empty".to_string(),
+                ));
+            }
+            if version.trim().is_empty() {
+                return Err(ConfigError::BadVerifiedAgainst(format!(
+                    "version for {pkg:?} must not be empty"
+                )));
+            }
         }
         Ok(parsed)
     }
@@ -2347,6 +2413,12 @@ pub fn resolve(
         tls: TlsConfig {
             stapling: file.tls.stapling,
         },
+        // [native] table: file rung only. The verified_against binding is a
+        // build-provenance knob the operator sets alongside the manifest, not
+        // an operator runtime switch. Validated at parse time.
+        native: NativeConfig {
+            verified_against: file.native.verified_against.clone(),
+        },
     }
 }
 
@@ -2603,6 +2675,72 @@ mod tests {
         // A typo'd knob must be a parse error, not a silently-ignored setting.
         let err = DreamToml::parse("noad = \"oops\"\n").unwrap_err();
         assert!(matches!(err, ConfigError::Toml(_)));
+    }
+
+    #[test]
+    fn native_verified_against_parses_and_resolves() {
+        let toml = r#"
+            [native.verified_against]
+            ex_tokenize = "1.3.0"
+            acme_hsm = "0.9.2"
+        "#;
+        let parsed = DreamToml::parse(toml).expect("parses");
+        assert_eq!(
+            parsed
+                .native
+                .verified_against
+                .get("ex_tokenize")
+                .map(String::as_str),
+            Some("1.3.0")
+        );
+        assert_eq!(
+            parsed
+                .native
+                .verified_against
+                .get("acme_hsm")
+                .map(String::as_str),
+            Some("0.9.2")
+        );
+
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &parsed,
+            &VmFlags::default(),
+        );
+        assert_eq!(
+            cfg.native
+                .verified_against
+                .get("ex_tokenize")
+                .map(String::as_str),
+            Some("1.3.0")
+        );
+    }
+
+    #[test]
+    fn native_unknown_key_is_a_loud_error() {
+        // The [native] table split is strict too: only verified_against is a
+        // runtime knob; the crate list belongs in dream.build.toml.
+        let err = DreamToml::parse("[native]\ncrates = []\n").unwrap_err();
+        assert!(matches!(err, ConfigError::Toml(_)));
+    }
+
+    #[test]
+    fn native_empty_version_is_a_loud_error() {
+        // A blank version silently defeats the drift check -- reject it loud.
+        let err = DreamToml::parse("[native.verified_against]\nex_tokenize = \"\"\n").unwrap_err();
+        assert!(matches!(err, ConfigError::BadVerifiedAgainst(_)));
+    }
+
+    #[test]
+    fn native_absent_defaults_to_empty() {
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &DreamToml::default(),
+            &VmFlags::default(),
+        );
+        assert!(cfg.native.verified_against.is_empty());
     }
 
     #[test]
