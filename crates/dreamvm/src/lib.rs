@@ -146,6 +146,22 @@ pub fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
         )
     }));
 
+    // --- Elixir.ExTokenize:* (the Tokenboard acceptance demo's ported NIF
+    // package -- v0.8 E5). A demo crate, but it reaches the dispatch table by
+    // exactly the route a third-party native crate does: `dreamvm build` emits
+    // `use <crate> as _;` and link-time inventory registration does the rest.
+    // The explicit extend here is the same dead-strip defence every other BIF
+    // crate gets.
+    table.extend(dreamvm_tokenboard::BIF_REGISTRY.iter().map(|e| {
+        (
+            e.module,
+            e.function,
+            e.arity,
+            e.cost,
+            e.func as dreamvm_bif_erlang::BifFn,
+        )
+    }));
+
     // --- persistent_term:* ---
     table.extend(dreamvm_persistent_term::BIF_REGISTRY.iter().map(|e| {
         (

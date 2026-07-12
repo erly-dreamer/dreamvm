@@ -177,6 +177,24 @@ pub static NIF_INTERCEPTIONS: &[NifInterception] = &[
             max: "29.0.1",
         },
     },
+    // The Tokenboard acceptance demo's ported NIF package (v0.8 E5). Unlike the
+    // four above it is not a real hex package -- it is the demo's own wrapper,
+    // written to the hex SHAPE (`@on_load` -> `:erlang.load_nif/2`, bodies that
+    // are bare `:erlang.nif_error/1` stubs) precisely so that the acceptance
+    // test proves the wedge on a package whose Elixir source is byte-identical
+    // to what stock BEAM would run. Its Rust half is `dreamvm-tokenboard`.
+    NifInterception {
+        package: "ex_tokenize",
+        modules: &["Elixir.ExTokenize"],
+        so_basename: "ex_tokenize",
+        native_impl: "dreamvm-tokenboard",
+        fake_load: FakeLoad::AlreadyLoaded,
+        verified_against: VerifiedAgainst {
+            provenance: "demo ex_tokenize 1.2.0",
+            min: "1.2.0",
+            max: "1.2.0",
+        },
+    },
 ];
 
 /// All registered interceptions -- the E3 `native_info` read seam.
@@ -304,7 +322,10 @@ mod tests {
             .map(|i| i.so_basename)
             .collect();
         already.sort_unstable();
-        assert_eq!(already, ["argon2_nif", "bcrypt_nif", "crypto", "zstd"]);
+        assert_eq!(
+            already,
+            ["argon2_nif", "bcrypt_nif", "crypto", "ex_tokenize", "zstd"]
+        );
 
         let reload: Vec<&str> = NIF_INTERCEPTIONS
             .iter()

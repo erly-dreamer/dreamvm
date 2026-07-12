@@ -1157,6 +1157,7 @@ dependencies = [
  "dreamvm-sched",
  "dreamvm-term",
  "dreamvm-test-fixtures",
+ "dreamvm-tokenboard",
  "erly-etf",
  "erly-file-host-core",
  "erly-release",
@@ -2294,6 +2295,21 @@ version = "0.6.0"
 dependencies = [
  "dreamvm-term",
  "erly-symbols",
+]
+
+[[package]]
+name = "dreamvm-tokenboard"
+version = "0.6.0"
+dependencies = [
+ "dreamvm-bif-macro",
+ "dreamvm-bif-traits",
+ "dreamvm-error",
+ "dreamvm-nif",
+ "dreamvm-resources",
+ "dreamvm-term",
+ "erly-symbols",
+ "inventory",
+ "tokio",
 ]
 
 [[package]]

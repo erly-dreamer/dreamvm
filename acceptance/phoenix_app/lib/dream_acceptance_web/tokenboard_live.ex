@@ -1,0 +1,197 @@
+defmodule DreamAcceptanceWeb.TokenboardLive do
+  @moduledoc """
+  Tokenboard -- the v0.8 acceptance demo's front (`docs/rust-interop/09-acceptance.md`).
+
+  A dashboard over a document-tokenizing pipeline whose tokenizer is the
+  `ex_tokenize` ported NIF package. Throwaway-quality by design: the artifact is
+  the passing test (`crates/dreamvm-acceptance/tests/tokenboard_seams.rs`), not a
+  product.
+
+  ## The seams this page makes load-bearing
+
+  **Element 1 -- the ported NIF package.** Every token on this page comes from
+  `ExTokenize`, whose Elixir source is byte-identical to what would run on stock
+  BEAM (`@on_load` + `:erlang.nif_error/1` stubs) and whose Rust half is
+  compiled into the VM. `@sample` deliberately contains a camelCase identifier,
+  because that is the token the 1.2 -> 1.3 crate roll changes its mind about.
+
+  **Element 3 -- dirty-CPU offload + cancellation.** "Start job" spawns a
+  process that tokenizes a multi-megabyte document. `ExTokenize.term_frequency/1`
+  is a dirty-CPU native, so that work lands on the blocking pool rather than a
+  scheduler thread.
+
+  Two things follow, and the acceptance test asserts both:
+
+    * **This page stays responsive while the job runs.** Polling the pool
+      mid-job round-trips over the same LiveView socket the job was started
+      from. If the tokenizer ran on the scheduler, that click would stall behind
+      it. Responsiveness under load is not decoration here -- it IS the proof
+      that the offload happened.
+    * **Cancelling frees the pool thread.** "Cancel job" kills the worker.
+      DREAM drops the trap future, which drops the cancel guard, which flips the
+      worker's token; the tokenizer notices at its next 64 KiB chunk boundary
+      and bails. `dreamvm:blocking_pool_info/0` reports the real in-flight count
+      falling back to zero.
+
+  Cancellation is COOPERATIVE, and the demo says so rather than implying magic:
+  the native body polls a token at chunk boundaries. A native that never polled
+  would run to completion no matter who killed it.
+  """
+
+  use Phoenix.LiveView
+
+  # Deliberately contains `parseHTTPResponse`: under the 1.2 rule that is ONE
+  # token. The 1.3 roll splits camelCase, so this line is where the mixed-version
+  # window becomes visible on screen instead of in a log.
+  @sample "the quick brown fox parseHTTPResponse jumps over the lazy dog"
+
+  # One repetition of the filler line. `:binary.copy/2` builds the big document
+  # at C speed, so generating it is not what the demo is timing.
+  @filler "the quick brown fox jumps over the lazy dog parseHTTPResponse "
+
+  @impl true
+  def mount(_params, _session, socket) do
+    {:ok,
+     socket
+     |> assign(
+       version: ExTokenize.version(),
+       tokens: [],
+       in_flight: 0,
+       job_state: "idle",
+       distinct: 0,
+       last_result: "none"
+     )}
+  end
+
+  # Element 1: tokenize a small document through the NIF wrapper. The rendered
+  # token list is what the 1.2 -> 1.3 roll visibly changes.
+  #
+  # The handlers below reply with an explicit map as well as assigning, so the
+  # acceptance test can assert on named JSON keys in the `phx_reply` instead of
+  # reverse-engineering which positional slot of the rendered diff a value
+  # landed in. The page still renders every value -- the reply is for the test's
+  # benefit, the render is for the demo's.
+  @impl true
+  def handle_event("tokenize_sample", _params, socket) do
+    tokens = ExTokenize.tokenize(@sample)
+
+    {:reply, %{"tokens" => tokens, "version" => socket.assigns.version},
+     assign(socket, tokens: tokens)}
+  end
+
+  # Element 3: start a large tokenization job in a separate process.
+  #
+  # The work runs in a spawned worker, not in this LiveView, for the same reason
+  # it would on stock BEAM: a LiveView that blocks is a LiveView that stops
+  # rendering. The worker is what the demo kills.
+  @impl true
+  def handle_event("start_job", %{"mb" => mb}, socket) do
+    bytes = String.to_integer(mb) * 1024 * 1024
+    reps = div(bytes, byte_size(@filler))
+    parent = self()
+
+    {pid, _ref} =
+      spawn_monitor(fn ->
+        doc = :binary.copy(@filler, reps)
+        # The dirty-CPU native. This process parks on a trap while the blocking
+        # pool tokenizes; killing it here is what arms the cancel token.
+        freq = ExTokenize.term_frequency(doc)
+        send(parent, {:job_done, result_tag(freq), distinct_count(freq)})
+      end)
+
+    {:reply, %{"started" => true}, assign(socket, job_pid: pid, job_state: "running")}
+  end
+
+  # Kill the worker mid-offload. The pool thread is freed cooperatively: the
+  # native notices its token at the next chunk boundary.
+  @impl true
+  def handle_event("cancel_job", _params, socket) do
+    case socket.assigns[:job_pid] do
+      nil ->
+        {:reply, %{"cancelled" => false}, socket}
+
+      pid ->
+        Process.exit(pid, :kill)
+        {:reply, %{"cancelled" => true}, assign(socket, job_state: "cancelled")}
+    end
+  end
+
+  # The VM introspecting its own native tier. `in_flight` is a REAL count of
+  # processes parked on an in-flight blocking trap, not a gauge we maintain.
+  @impl true
+  def handle_event("poll_pool", _params, socket) do
+    info = :dreamvm.blocking_pool_info()
+    in_flight = Map.get(info, :in_flight, -1)
+
+    {:reply, %{"in_flight" => in_flight}, assign(socket, in_flight: in_flight)}
+  end
+
+  # Did the job finish on its own, or did we kill it mid-flight? The acceptance
+  # test needs to tell those apart: a cancellation proof that silently passes
+  # because the job had already completed would be proving nothing.
+  #
+  # `distinct` is only ever set by the `:job_done` message, which a killed
+  # worker never sends. So `distinct == 0` after a cancel is the evidence that
+  # the tokenization really was interrupted.
+  @impl true
+  def handle_event("job_status", _params, socket) do
+    {:reply,
+     %{
+       "job_state" => socket.assigns.job_state,
+       "distinct" => socket.assigns.distinct,
+       "last_result" => socket.assigns.last_result,
+       "cancelled_jobs" => ExTokenize.cancelled_jobs()
+     }, socket}
+  end
+
+  # `last_result` is the SHAPE the native handed back:
+  #
+  #   * "map"       -- it tokenized the whole document.
+  #   * "other"     -- the caller was KILLED while parked on the trap, so it
+  #                    resumed with the interrupt's own `{:error, :closed}` and
+  #                    never saw what the native returned.
+  #
+  # Which is why the cancellation proof reads `ExTokenize.cancelled_jobs/0`
+  # instead: the counter is bumped INSIDE the native body when it observes its
+  # token, so it survives the caller being killed.
+  @impl true
+  def handle_info({:job_done, tag, distinct}, socket) do
+    {:noreply, assign(socket, job_state: "done", distinct: distinct, last_result: tag)}
+  end
+
+  # A cancelled worker's DOWN. Expected -- cancellation is how the demo ends the
+  # job, so this is not an error path.
+  @impl true
+  def handle_info({:DOWN, _ref, :process, _pid, _reason}, socket) do
+    {:noreply, socket}
+  end
+
+  @impl true
+  def render(assigns) do
+    ~H"""
+    <div id="tb-version">{@version}</div>
+    <div id="tb-tokens">{Enum.join(@tokens, "|")}</div>
+    <div id="tb-inflight">{@in_flight}</div>
+    <div id="tb-job">{@job_state}</div>
+    <div id="tb-distinct">{@distinct}</div>
+
+    <button id="tokenize" phx-click="tokenize_sample">tokenize</button>
+    <button id="start-job" phx-click="start_job" phx-value-mb="48">start job</button>
+    <button id="cancel-job" phx-click="cancel_job">cancel job</button>
+    <button id="poll-pool" phx-click="poll_pool">poll pool</button>
+    """
+  end
+
+  # A cancelled `term_frequency/1` returns the atom `:cancelled` rather than a
+  # map -- the caller is being killed and the value goes nowhere, but the demo
+  # should not pretend it got a result.
+  defp distinct_count(freq) when is_map(freq), do: map_size(freq)
+  defp distinct_count(_), do: 0
+
+  # `:cancelled` is the atom ex_tokenize's native body returns when it notices
+  # its cancel token at a chunk boundary. Nothing else produces it, which is
+  # what makes it usable as proof.
+  defp result_tag(freq) when is_map(freq), do: "map"
+  defp result_tag(:cancelled), do: "cancelled"
+  defp result_tag(_), do: "other"
+end

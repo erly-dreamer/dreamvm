@@ -1,0 +1,91 @@
+defmodule ExTokenize do
+  @moduledoc """
+  `ex_tokenize` 1.2 -- a NIF-backed document tokenizer.
+
+  ## This file is the wedge
+
+  Every line below is what a real hex package's NIF wrapper looks like on stock
+  BEAM: an `@on_load` hook that calls `:erlang.load_nif/2` against a `.so` in
+  `priv/`, and function bodies that are nothing but `:erlang.nif_error/1`
+  stubs, which run only if the NIF failed to load.
+
+  **Nothing in this file is DREAM-aware, and that is the entire point.** On
+  stock BEAM, `load_nif` loads `priv/ex_tokenize.so` and the stubs are
+  replaced. On DREAM there is no `.so` to load (ADR 0025: native code is
+  compiled into the VM, never dlopened); instead:
+
+    * `erlang:load_nif/2` is answered `:ok` for this package's `.so` basename,
+      because `ex_tokenize` is registered in DREAM's NIF-interception registry
+      (`dreamvm-code-server`'s `nif_interception.rs`). Without that entry the
+      call would return the honest `{:error, {:load, :not_supported}}` and this
+      module would be rolled back as `undef`, exactly as C BEAM treats a failed
+      `on_load`.
+    * The MFAs below resolve to native Rust bodies (`dreamvm-tokenboard`) when
+      the loader lowers a cross-module call into them, so the `nif_error` stubs
+      are never reached.
+
+  If this module ever needed a DREAM-specific branch, the acceptance test it
+  backs would be proving nothing.
+
+  ## The 1.2 tokenization rule
+
+  Tokens are separated by ASCII whitespace and nothing else. In particular a
+  camelCase identifier is ONE token: `"parseHTTPResponse"` tokenizes to
+  `["parseHTTPResponse"]`.
+
+  Version 1.3 additionally splits camelCase boundaries, so the same input
+  tokenizes to `["parse", "HTTP", "Response"]`. The acceptance demo rolls 1.2 ->
+  1.3 across a live cluster, and this rule is the thing the dashboard visibly
+  changes its mind about mid-roll.
+  """
+
+  @on_load :load_nif
+
+  @doc false
+  def load_nif do
+    :ex_tokenize
+    |> nif_path()
+    |> :erlang.load_nif(0)
+  end
+
+  # The package's `.so` lives in its own `priv/`. The demo's wrapper is compiled
+  # into the acceptance app rather than shipped as a separate hex package, so it
+  # reads that app's `priv/` -- the BASENAME (`ex_tokenize`) is what DREAM's
+  # interception registry and a stock-BEAM dlopen both key on.
+  defp nif_path(_app) do
+    :filename.join(:code.priv_dir(:dream_acceptance), ~c"ex_tokenize")
+  end
+
+  @doc """
+  Split a document into a list of token binaries under the 1.2 rule.
+
+  Native (dirty-CPU on DREAM): a document is however large the caller says it
+  is, so the body runs off the scheduler thread.
+  """
+  def tokenize(_doc), do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc """
+  Token -> occurrence count over a document, case-folded.
+
+  This is the heavy call: compute scales with the document, but the result is
+  small (a map of distinct terms), so a multi-megabyte request does not also
+  mint millions of terms on the caller's heap.
+  """
+  def term_frequency(_doc), do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc "The tokenization rule this node's native half carries."
+  def version, do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc """
+  How many tokenizations have ABANDONED their document after seeing a cancel
+  token flip, since boot.
+
+  The demo's instrumentation rather than a real package API. It exists because a
+  cancelled body's return value never reaches BEAM -- killing the caller
+  abandons the trap, so the caller resumes with the interrupt's own error rather
+  than anything the native produced. Without this counter, "the blocking-pool
+  thread was freed" cannot be attributed to cancellation rather than to the job
+  simply finishing.
+  """
+  def cancelled_jobs, do: :erlang.nif_error(:nif_not_loaded)
+end

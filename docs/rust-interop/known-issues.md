@@ -418,6 +418,61 @@ defects and warts.
   and needs the `.erl` shim's `.beam` fixture regenerated, which is a
   deliberate increment, not a drive-by in a docs lane. [E3b exit sweep]
 
+## E5 (Tokenboard acceptance) findings
+
+- **`exit(Pid, kill)` does NOT kill a process parked on a dirty-BIF trap;
+  it RESUMES it.** Observed end-to-end by `tokenboard_seams.rs`: a worker
+  parked on a `schedule = "dirty_cpu"` trap is killed with
+  `Process.exit(pid, :kill)`. The scheduler's
+  `interrupt_trap_with_exit_signal` abandons the pending trap and the
+  process resumes with the interrupt's `{error, closed}` as the BIF's
+  return value -- then runs its CONTINUATION (in the demo, a `send/2` that
+  reached the LiveView) before exiting. On OTP, `exit(Pid, kill)` is
+  unconditional and untrappable: no further user code runs in the target.
+  The `{error, closed}` deviation is documented in `dreamvm-bif-file`'s
+  `trap.rs` for FILE ops with `trap_exit` survivors, but it is applying to
+  an unconditional `:kill` of an ordinary (non-trapping) process, which is
+  a different and louder thing. Cooperative cancellation itself is
+  unaffected (the token still flips and the pool thread is still freed),
+  which is precisely why this is easy to miss. NOT fixed here: it is
+  scheduler exit-signal semantics, not demo construction.
+  [from: E5 Stage 1 lane; owner: the scheduler/trap increment]
+
+- **`dreamvm:blocking_pool_info/0`'s `in_flight` does not measure the
+  blocking pool.** It is `ProcessTable::pending_trap_count()`, which counts
+  every process parked on ANY pending trap -- async socket reads, TLS
+  accepts, file I/O -- not just blocking-pool offloads. A daemon serving
+  Phoenix over TLS reads a steady `in_flight` of 5 with zero native work in
+  flight, so the gauge has a non-zero floor and cannot answer the question
+  its name poses ("how many blocking-pool threads are busy"). The
+  acceptance demo therefore asserts the DELTA across an offload rather than
+  an absolute. E3's "REAL in_flight counts" claim is true about the count
+  being unsentineled, but over-claims what is being counted. Either rename
+  the key or filter the scan to offload traps.
+  [from: E5 Stage 1 lane; owner: E3 / the observability surface]
+
+- **`dreamvm build` cannot resolve its own generated crate.** The bin crate
+  it emits pins `dreamvm-cli = "=<version>"` as a REGISTRY dependency, but
+  every workspace crate is `publish = false`, so `cargo generate-lockfile`
+  on the generated crate cannot resolve `dreamvm-cli` from crates.io. No
+  `dream.build.toml` exists anywhere in the tree and no integration test
+  ever runs the generator, so this has never been exercised end-to-end. The
+  E5 demo's natives are therefore linked the way every in-tree BIF crate is
+  (a `crates/dreamvm` dependency + an explicit `BIF_REGISTRY` extend in
+  `build_bif_table`), which is exactly what the generated `use <crate> as
+  _;` would achieve -- but the generator path itself remains unproven.
+  [from: E5 Stage 1 lane; owner: E1]
+
+- **Tier-0 NIF interception has no registration API.**
+  `NIF_INTERCEPTIONS` (`dreamvm-code-server/src/nif_interception.rs`) is a
+  hardcoded `static` slice with a test asserting its exact shipped set. A
+  native crate cannot declare its own interception, so `07-assembly.md`'s
+  "declared by the native crate" over-states what ships: adding a package
+  means editing first-party VM source. `ex_tokenize` was added that way.
+  The MFA-dispatch half needs no entry (the loader resolves any MFA in the
+  `BifTable`); only the `load_nif` fake-ok does.
+  [from: E5 Stage 1 lane; owner: E2]
+
 ## Process quirks already institutionalized elsewhere
 
 Agent-orchestration lessons (name-collision routing, worktree-leak

@@ -624,6 +624,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("dreamvm-persistent-term", 6),
         ("dreamvm-bif-crypto", 6),
         ("dreamvm-bif-zstd", 6),
+        ("dreamvm-tokenboard", 6),
         ("dreamvm-bif-jiffy", 6),
         // v0.5 Phase 1: prim_file:* + erl_prim_loader:read_file/1 BIFs.
         ("dreamvm-bif-file", 6),

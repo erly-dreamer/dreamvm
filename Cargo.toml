@@ -42,6 +42,7 @@ members = [
     "crates/dreamvm-port",
     "crates/dreamvm-bif-crypto",
     "crates/dreamvm-bif-zstd",
+    "crates/dreamvm-tokenboard",
     "crates/dreamvm-bif-jiffy",
     "crates/dreamvm-distribution",
     "crates/dreamvm-etf",

@@ -40,6 +40,7 @@ dreamvm-bif-asn1 = { path = "../dreamvm-bif-asn1" }
 dreamvm-code-server = { path = "../dreamvm-code-server" }
 dreamvm-bif-crypto = { path = "../dreamvm-bif-crypto" }
 dreamvm-bif-zstd = { path = "../dreamvm-bif-zstd" }
+dreamvm-tokenboard = { path = "../dreamvm-tokenboard" }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 dreamvm-bif-file = { path = "../dreamvm-bif-file" }
 dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }

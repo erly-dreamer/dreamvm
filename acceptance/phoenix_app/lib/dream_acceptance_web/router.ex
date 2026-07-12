@@ -38,6 +38,10 @@ defmodule DreamAcceptanceWeb.Router do
     pipe_through :browser
 
     live "/", PageLive, :index
+
+    # The v0.8 Tokenboard acceptance demo (docs/rust-interop/09-acceptance.md).
+    # Driven by crates/dreamvm-acceptance/tests/tokenboard_seams.rs.
+    live "/tokenboard", TokenboardLive, :index
   end
 
   # Phoenix LiveDashboard. The OS-data page (`/dashboard/os_mon`) renders the
