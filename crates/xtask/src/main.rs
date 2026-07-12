@@ -140,6 +140,12 @@
 //!   entry), stale rows (matrix claims native BIFs but none are registered),
 //!   and status mismatches (matrix says `auto-loaded`/`unimplemented` but
 //!   native BIFs exist). Wired into `just gate`.
+//! - `surface-inventory [--write]` -- the v0.8 E3b tier gate. Renders
+//!   `docs/rust-interop/16-surface-inventory.md` from the shipped surface (the
+//!   `#[bif]` attributes + their `stability:` tags, the interpreter's
+//!   `INTERCEPTS` table, and `dreamvm-native`'s re-export tree) and, without
+//!   `--write`, fails if the committed page has drifted or if any first-party
+//!   verb / SDK module ships untiered.
 //! - `prune-worktrees`      -- remove stale `.claude/worktrees/agent-*`
 //!   worktrees and their `/tmp/dream-wt-*` build caches. Default strategy:
 //!   merged-into-main detection (zero unmerged commits). Optional TTL mode via
@@ -166,6 +172,7 @@ mod fixtures;
 mod install;
 mod oracle;
 mod prune_worktrees;
+mod surface_inventory;
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -214,6 +221,10 @@ fn main() {
         }
         Some("check-compat-matrix") => exit_on_err(check_compat_matrix::cmd_check_compat_matrix()),
         Some("check-shim-callers") => exit_on_err(check_shim_callers::cmd_check_shim_callers()),
+        Some("surface-inventory") => {
+            let write = args.any(|a| a == "--write");
+            exit_on_err(surface_inventory::cmd_surface_inventory(write))
+        }
         Some("prune-worktrees") => {
             let remaining: Vec<String> = args.collect();
             exit_on_err(prune_worktrees::cmd_prune_worktrees(&remaining))
@@ -310,6 +321,11 @@ fn usage() {
     eprintln!(
         "  check-compat-matrix   cross-check docs/beam-compat-matrix.md against the BIF \
          inventory; reports missing/stale rows and status mismatches; fast-fail gate"
+    );
+    eprintln!(
+        "  surface-inventory     render/verify docs/rust-interop/16-surface-inventory.md; \
+         fails if a first-party verb or SDK module is untiered, or the page drifted \
+         (--write to regenerate)"
     );
     eprintln!(
         "  prune-worktrees       remove stale .claude/worktrees/agent-* worktrees + \
@@ -468,6 +484,11 @@ fn cmd_preflight() -> Result<(), String> {
         (
             "xtask check-compat-matrix",
             &["xtask", "check-compat-matrix"],
+            None,
+        ),
+        (
+            "xtask surface-inventory",
+            &["xtask", "surface-inventory"],
             None,
         ),
         (

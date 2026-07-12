@@ -25,7 +25,7 @@
 default:
     @just --list
 
-# Fast pre-commit gate: fmt-check + clippy + check-layers + check-bif-duplicates + check-shim-callers + check-compat-matrix + check-fixture-provenance + check-trace-oracle.
+# Fast pre-commit gate: fmt-check + clippy + check-layers + check-bif-duplicates + check-shim-callers + check-compat-matrix + surface-inventory + check-fixture-provenance + check-trace-oracle.
 gate:
     cargo fmt --check --all
     cargo clippy --workspace --all-targets -- -D warnings
@@ -33,6 +33,7 @@ gate:
     cargo xtask check-bif-duplicates
     cargo xtask check-shim-callers
     cargo xtask check-compat-matrix
+    cargo xtask surface-inventory
     cargo xtask check-fixture-provenance
     cargo xtask check-trace-oracle
 
