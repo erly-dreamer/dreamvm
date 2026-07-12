@@ -13,6 +13,9 @@ dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-nif = { path = "../dreamvm-nif" }
+dreamvm-host-runtime = { path = "../dreamvm-host-runtime" }
+dreamvm-messaging = { path = "../dreamvm-messaging" }
+erly-etf = { workspace = true }
 erly-symbols = { workspace = true }
 inventory = { workspace = true }
 tokio = { workspace = true }

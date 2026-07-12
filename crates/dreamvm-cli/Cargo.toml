@@ -20,6 +20,11 @@ path = "src/main.rs"
 
 [dependencies]
 dreamvm = { path = "../dreamvm" }
+# The acceptance demo's native crate (v0.8 E5). Linked HERE, at the assembly
+# layer, because that is where `dreamvm build` links a native crate -- and
+# because a native crate carrying services depends on dreamvm-host-runtime,
+# which sits above the `dreamvm` VM library. See `build_bif_table`.
+dreamvm-tokenboard = { path = "../dreamvm-tokenboard" }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 # Filename-encoding override (+fnl/+fnu/+fna): the boot path installs the

@@ -59,6 +59,46 @@ pub fn register_build_info(info: BuildInfo) {
     dreamvm_resources::set_build_info(info);
 }
 
+/// The BIF table the shipped binary runs: the VM library's merged table
+/// (`dreamvm::build_bif_table`) plus the native crates THIS binary links.
+///
+/// The split is a layer fact, not a preference. A native crate that carries
+/// services -- not just `#[bif]` bodies -- depends on `dreamvm-host-runtime` for
+/// `TypedGenServer` and the child-type registration macro, and host-runtime sits
+/// ABOVE the `dreamvm` VM library. So the VM library cannot name a native crate
+/// even in principle; the crate is linked at the ASSEMBLY layer, which is this
+/// one. That is exactly what `dreamvm build` does for a third-party crate: the
+/// bin it generates depends on `dreamvm-cli` plus the native crates, emits
+/// `use <crate> as _;`, and calls [`run`].
+///
+/// `dreamvm-tokenboard` (the acceptance demo's native crate, v0.8 E5) is the
+/// stock binary's one native crate. Its `#[bif]` bodies (`Elixir.ExTokenize:*`)
+/// reach the table below; its `pool_manager` service type registers itself into
+/// the link-time child-type registry that `dreamvm:spawn_native/2,3` reads, so
+/// an Elixir supervision tree in this daemon can start a Rust gen_server.
+///
+/// The explicit `extend` is the dead-strip defence every BIF crate gets --
+/// `BifTable::new()`'s inventory walk normally has them already, and `extend`
+/// skips duplicates -- and it doubles as the hard reference that keeps the
+/// crate's object files (and therefore its inventory submissions, the service
+/// registration among them) in the binary.
+pub fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
+    let mut table = dreamvm::build_bif_table();
+
+    // --- Elixir.ExTokenize:* (dreamvm-tokenboard) ---
+    table.extend(dreamvm_tokenboard::BIF_REGISTRY.iter().map(|e| {
+        (
+            e.module,
+            e.function,
+            e.arity,
+            e.cost,
+            e.func as dreamvm_bif_erlang::BifFn,
+        )
+    }));
+
+    table
+}
+
 // ---------------------------------------------------------------------------
 // argv[0]-aware OTP-compat dispatch
 // ---------------------------------------------------------------------------
@@ -2307,7 +2347,7 @@ fn cmd_inspect_ir(beam_file: PathBuf, mfa: &str) -> ExitCode {
 
     // Use the full merged BIF table so IR lowering recognises every native BIF,
     // not just the built-in `erlang:*` set. Mirrors the daemon-path BIF table.
-    let bif_table = dreamvm::build_bif_table();
+    let bif_table = build_bif_table();
 
     let dream_module =
         match dreamvm_ir::lower(&module_repr, &IrAtomLowerer(&atom_table), &bif_table) {

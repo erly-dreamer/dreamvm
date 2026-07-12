@@ -96,6 +96,14 @@ pub use dreamvm_term::{AtomIndex, ReprView, Term};
 ///   intercepted in the dispatch loop ahead of the BIF table.
 /// - **`application_controller:*`.** ADR 0012: the Rust intercept is removed;
 ///   the real OTP `application_controller.beam` runs in the interpreter.
+/// - **Native crates' BIFs** (v0.8). A native crate is linked at the ASSEMBLY
+///   layer, not by the VM library: `dreamvm build` emits a bin crate that
+///   depends on `dreamvm-cli` plus the native crates and does nothing else, and
+///   `BifTable::new()`'s inventory walk collects their `#[bif]`s from there.
+///   `dreamvm` cannot name them even in principle -- a native crate carrying
+///   services depends on `dreamvm-host-runtime`, which sits ABOVE this crate.
+///   The shipped daemon's own native crate (`dreamvm-tokenboard`, the
+///   acceptance demo) is therefore linked by `dreamvm_cli::build_bif_table`.
 pub fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
     // BifTable::new() walks inventory::iter() to collect erlang:* BIFs and all
     // other BIFs submitted by #[bif] in linked crates. extend() silently skips
@@ -137,22 +145,6 @@ pub fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
 
     // --- zstd:* (NIF-5, dirty_cpu) ---
     table.extend(dreamvm_bif_zstd::BIF_REGISTRY.iter().map(|e| {
-        (
-            e.module,
-            e.function,
-            e.arity,
-            e.cost,
-            e.func as dreamvm_bif_erlang::BifFn,
-        )
-    }));
-
-    // --- Elixir.ExTokenize:* (the Tokenboard acceptance demo's ported NIF
-    // package -- v0.8 E5). A demo crate, but it reaches the dispatch table by
-    // exactly the route a third-party native crate does: `dreamvm build` emits
-    // `use <crate> as _;` and link-time inventory registration does the rest.
-    // The explicit extend here is the same dead-strip defence every other BIF
-    // crate gets.
-    table.extend(dreamvm_tokenboard::BIF_REGISTRY.iter().map(|e| {
         (
             e.module,
             e.function,

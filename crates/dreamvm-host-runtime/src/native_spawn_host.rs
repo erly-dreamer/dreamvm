@@ -76,6 +76,26 @@ macro_rules! register_native_gen_server {
     };
 }
 
+/// Register a [`TypedGenServer`](crate::TypedGenServer) as a spawnable native
+/// child type -- the typed (C2b) twin of
+/// [`register_native_gen_server!`](crate::register_native_gen_server).
+///
+/// Exactly as [`spawn_typed_gen_server`](crate::spawn_typed_gen_server) is a
+/// wrapper over `spawn_gen_server`, this hosts `$ty` through the
+/// [`TypedAdapter`](crate::TypedAdapter) so a service written against the codec
+/// registers without naming the adapter itself.
+///
+/// ```ignore
+/// register_native_typed_gen_server!(pool_manager, PoolManager);
+/// // => :dreamvm.spawn_native(:pool_manager, InitArgs)
+/// ```
+#[macro_export]
+macro_rules! register_native_typed_gen_server {
+    ($name:ident, $ty:ty) => {
+        $crate::register_native_gen_server!($name, $crate::TypedAdapter<$ty>);
+    };
+}
+
 /// The installed [`NativeSpawner`]: the scheduler's `SpawnChildRequest` sender
 /// plus the runtime handle the spawned host's drive task rides.
 ///
