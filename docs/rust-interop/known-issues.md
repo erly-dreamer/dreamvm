@@ -128,46 +128,48 @@ defects and warts.
   is nextest (CLAUDE.md names it); this entry exists so the day
   someone adds a doctest-with-state, the failure is recognizable.
 
-- **Two timing-sensitive D2 tests** (`thread_pool_saturates`,
-  `finite_init_timeout`) are the named first suspects if CI ever
-  flakes under heavy oversubscription -- generous margins, real
-  wall-clock. The env-fragile nextest cap class (5 members, see
-  .config/nextest.toml) is the related, distinct phenomenon for
-  subprocess differentials. [from: D1 exit sweep + the sweep history]
+- **`finite_init_timeout` (D2) is a named first suspect if CI ever
+  flakes under heavy oversubscription** -- but the audit (2026-07-12)
+  found it already convergence-shaped: it asserts a spawn returns
+  `InitTimeout` when the body never acks, which load can only delay,
+  never invert. Its sibling `thread_pool_saturates` DID carry a
+  timing race (a fixed 250ms permit-hold before the PoolSaturated
+  assertion) and was hardened to an explicit release channel. The
+  env-fragile subprocess-differential cap class is the related,
+  distinct phenomenon (see the class summary below + .config/nextest.toml).
 
-- **self_exit_signal samples before propagation under load** (a
-  promptness-shaped flake, 6th observed env-fragile member): one row
-  (`other_alive`) read true on DREAM under a saturated sweep because
-  the driver sampled liveness before the exit signal propagated;
-  every semantic row matched, and it passes isolated (6.9s). The
-  driver should wait-until-dead bounded instead of sample-after-sleep
-  -- the class audit owns it. [from: 2026-07-12 covering sweep]
+- **mnesia driver scripts crash on a mnesia-internal abort instead of
+  tagging it as a row.** Under extreme load a mnesia op can abort
+  (an internal timeout); the strict `{atomic,_}` match in the driver
+  then crashes, truncating the transcript. The class audit landed the
+  DIAGNOSIS half -- `support::assert_result_lines_match` now reports a
+  shorter DREAM side as "DREAM run truncated (N of M rows)" + stderr
+  rather than a bare list diff (applied to `mnesia_deep` +
+  `mnesia_disc_persistence`). Still open: the driver scripts could tag
+  aborts AS rows so a load-induced abort compares equal instead of
+  vanishing. Meta-lesson (unchanged): integration sweeps racing
+  multiple LANE sweeps on one box is the contention source; serialize
+  when a red looks load-shaped. [from: 2026-07-12 integration sweeps]
 
-- **peer_start_standard_io: 7th env-fragile member** (2026-07-12):
-  1.0s isolated, FAILED at 60.07s under a saturated sweep -- the
-  suspiciously-round 60s points at an internal wall cap in the peer
-  boot/handshake tripping under contention (the code_reload class
-  signature). The CLASS AUDIT (backlog: right-size every internal
-  differential cap to 10x-isolation + scoped nextest overrides,
-  truncation-aware diffs, wait-until-dead sampling) is now PRIORITY
-  work: at 7 members, each saturated-box integration sweep pays a
-  coin-flip re-run. [from: the D3 inc-6 covering sweep]
-
-- **mnesia_deep truncates under extreme load (a NEW env-fragile
-  symptom: self-truncation, not timeout).** On a box saturated by
-  concurrent full sweeps, the DREAM escript exited after 9 of ~70
-  rows -- consistent with a mnesia-internal timeout aborting an op,
-  the driver script's strict {atomic,_} match crashing, and a
-  truncated transcript failing the diff. No harness cap is involved
-  (Command::output() is unbounded); passes isolated (15.4s).
-  Improvements for the class audit: (a) the diff assertion should
-  detect truncation (right longer than left => report "DREAM run
-  truncated" + captured stderr, not a bare list diff); (b) driver
-  scripts could tag aborts as rows instead of crashing. ALSO: the
-  meta-lesson -- integration sweeps racing multiple LANE sweeps on
-  one box is the contention source; serialize when a red looks
-  load-shaped. [from: 2026-07-12 integration sweeps; the class audit
-  backlog item owns the fix]
+- **Env-fragile subprocess-differential cap class -- audit complete
+  (2026-07-12).** The systematic audit right-sized every internal
+  differential wall cap toward ~10x-isolation and added scoped nextest
+  overrides wherever `isolation x 10` (or an existing internal cap)
+  exceeds the 180s harness default, so the internal caps stay the real
+  watchdog and the harness only backstops a true hang. Members closed:
+  `code_reload`, `time_calendar`, `plug_crypto_pubsub`,
+  `protocol_consolidation`, `mnesia_deep` (pre-existing overrides);
+  `elixir_concurrency` + `elixir_metaprogramming` (internal DREAM caps
+  120s->300s after measuring 32s/28s isolated vs ~103s/~95s contended,
+  + overrides); `self_exit_signal` (fixed-offset `alive?` sample ->
+  bounded wait-for-survival); `peer_start_standard_io` (round-trip
+  `.timeout` 60s->120s); `rebar3_compile_and_eunit` (NEW: TIMED OUT at
+  the 180s hard cap -- 6.8s isolated but ~26x-inflated by nested DREAM
+  subprocess boots; override added); `mix_project` otp_zoo + eex
+  (latent: internal caps at/above the 180s default; overrides added).
+  Discipline held: NO retries (failure = bug); the fixes make the
+  tests honest under load, not retried-until-green. The class detail
+  now lives in .config/nextest.toml's per-override comments.
 
 - **`std::sync::mpsc::Sender` IS `Sync` (probe-verified on the pinned
   toolchain)** -- the D2 thread bridge's `Mutex<Sender>` is dead
@@ -286,5 +288,6 @@ defects and warts.
 Agent-orchestration lessons (name-collision routing, worktree-leak
 masking, pipe-masked exit codes) live in the operator memory, not
 here -- they are about how the work is run, not about the interop
-surface. The env-fragile differential cap class lives in
-.config/nextest.toml comments + the backlog audit item.
+surface. The env-fragile differential cap class was audited to
+completion 2026-07-12 (see the Latent-couplings entry above); its
+per-test detail lives in .config/nextest.toml's override comments.
