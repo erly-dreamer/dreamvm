@@ -308,6 +308,78 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
   end
 
   # ==================================================================
+  # ELEMENT 4(b): the in-scheduler specialist -- a native gen_call over the
+  # NATIVE AWAIT seam.
+  # ==================================================================
+
+  # `ExTokenize.config_fetch/2` is a native BIF that runs ON the scheduler
+  # thread. It sends OTP's local-infinity `$gen_call` envelope to
+  # `:config_server` -- an ORDINARY Elixir GenServer, which has no idea its
+  # caller is Rust -- and then parks THIS process on its mailbox watching the
+  # correlation ref, with a deadline. The VM resumes us with the matched reply
+  # (`{:ok, {ref, value}}`) or `:timeout`.
+  #
+  # Two things are deliberately visible rather than hidden:
+  #
+  #   * The correlation ref comes back in the tuple. A native await resolves into
+  #     the CALLER's return value -- there is no hook that re-enters the Rust body
+  #     with the reply -- so the native cannot strip the wire tag. It also cannot
+  #     demonitor, which is why we do that here. Both are the same root gap, and
+  #     the demo states it rather than papering over it with an Elixir wrapper
+  #     that pretends the shape is prettier than it is.
+  #
+  #   * `"black_hole"` is a key the config server accepts and never answers, so
+  #     the DEADLINE arm of the seam is exercised by an honest never-reply rather
+  #     than by killing the server (which would prove the monitor's DOWN instead).
+  @impl true
+  def handle_event("config_fetch", %{"key" => key, "ms" => ms}, socket) do
+    {:reply, await_config(key, String.to_integer(ms)), socket}
+  end
+
+  # The same call, made from a JOB PROCESS rather than from this LiveView's own
+  # process -- which is what the tokenizer path would do anyway (a per-request
+  # worker asks for the config, the dashboard renders the answer).
+  #
+  # It is also, today, the only shape in which the seam's DEADLINE arm is sound:
+  # a timed-out await resumed inside a `proc_lib` gen_server process raises
+  # `badarg` instead of resolving `:timeout` (see the module note below and the
+  # acceptance test). Keeping BOTH events is deliberate -- the broken one is what
+  # the ignored regression test drives, and deleting it would hide the defect.
+  @impl true
+  def handle_event("config_fetch_job", %{"key" => key, "ms" => ms}, socket) do
+    parent = self()
+    delay = String.to_integer(ms)
+
+    spawn(fn -> send(parent, {:config_reply, await_config(key, delay)}) end)
+
+    reply =
+      receive do
+        {:config_reply, r} -> r
+      after
+        10_000 -> %{"stalled" => true}
+      end
+
+    {:reply, reply, socket}
+  end
+
+  # The native await, and what its two resolutions mean.
+  #
+  # `{:ok, {ref, value}}` -- the config server answered. The correlation ref is
+  # ALSO the monitor ref (OTP's local-infinity `gen:do_call/4` uses one for both),
+  # and a native await has no resume hook to demonitor from, so the caller owns
+  # the cleanup. `:timeout` -- the deadline elapsed.
+  defp await_config(key, delay_ms) do
+    case ExTokenize.config_fetch(key, delay_ms) do
+      {:ok, {ref, value}} when is_reference(ref) ->
+        Process.demonitor(ref, [:flush])
+        %{"value" => value, "awaited" => true}
+
+      :timeout ->
+        %{"timed_out" => true}
+    end
+  end
+
+  # ==================================================================
   # ELEMENT 5: timers both ways -- one wheel underneath.
   # ==================================================================
 

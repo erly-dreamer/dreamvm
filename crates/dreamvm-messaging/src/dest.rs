@@ -1,8 +1,7 @@
 //! [`Dest`] / [`IntoDest`] -- the full OTP destination grammar, and its
 //! context-provided resolution.
 
-use dreamvm_bif_traits::pole::Pole;
-use dreamvm_bif_traits::{BifProcess, Env};
+use dreamvm_bif_traits::EnvOps;
 use dreamvm_term::{OffHeapTerm, Pid};
 use erly_symbols::Atom;
 
@@ -100,10 +99,11 @@ impl Dest {
     /// [`Global`](Dest::Global), [`Via`](Dest::Via)) route through
     /// `global:/M:whereis_name/1` via the non-suspending apply / `Node` handle,
     /// which lands with C3 -- they answer [`DestError::NeedsResolver`] here.
-    pub fn resolve<P: BifProcess, S: Pole>(
-        &self,
-        env: &mut Env<'_, '_, P, S>,
-    ) -> Result<Pid, DestError> {
+    ///
+    /// Generic over `E: EnvOps + ?Sized` for the same reason
+    /// [`gen_call_send`](crate::gen_call_send) is: the one production
+    /// `Env`-holder is a `#[bif(wants_env)]` body holding `&mut dyn EnvOps`.
+    pub fn resolve<E: EnvOps + ?Sized>(&self, env: &mut E) -> Result<Pid, DestError> {
         match self {
             Dest::Pid(pid) => Ok(pid.clone()),
             Dest::Name(name) => env

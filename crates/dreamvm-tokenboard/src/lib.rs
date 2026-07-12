@@ -62,11 +62,13 @@ use dreamvm_nif::Bytes;
 use dreamvm_resources::cancel::CancelToken;
 use dreamvm_term::Term;
 
+pub mod config_cache;
 pub mod dispatch;
 pub mod doc_watcher;
 pub mod pool_manager;
 pub mod timers;
 
+pub use config_cache::ConfigCall;
 pub use dispatch::{BIF_REGISTRY, BifEntry};
 pub use doc_watcher::{DocWatcher, WatchCall, WatchReply};
 pub use pool_manager::{IDLE_TIMEOUT_MS, PoolCall, PoolManager, PoolReply};

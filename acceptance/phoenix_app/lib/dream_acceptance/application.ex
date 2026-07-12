@@ -27,6 +27,10 @@ defmodule DreamAcceptance.Application do
       # mixed-workload endpoint; starts before the endpoint so the table
       # exists before any request can touch it.
       DreamAcceptance.WorkTable,
+      # The config server the native tier calls (acceptance element 4). An
+      # ordinary Elixir GenServer, started before the pool manager because the
+      # manager's callbacks call it.
+      DreamAcceptance.ConfigServer,
       pool_manager_spec(),
       doc_watcher_spec(),
       DreamAcceptanceWeb.Presence,

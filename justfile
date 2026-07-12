@@ -174,6 +174,10 @@ acceptance:
     # `mix compile` above -- they drive real LiveView handlers.
     RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_seams -- --test-threads=1
     RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_native_gen_server -- --test-threads=1
+    # Element 4(b): the in-scheduler specialist -- a native gen_call parked on the
+    # A5 native-await seam, answered by an ordinary Elixir GenServer. A5's
+    # v0.8-gating consumer.
+    RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_native_gen_call -- --test-threads=1
     # Element 5: timers both ways -- an Env-armed `send_after` from a Rust BIF and
     # the erly-core `{noreply, State, Timeout}` receive-timeout, on one wheel. Both
     # counters move only when a timer FIRES.

@@ -103,4 +103,25 @@ defmodule ExTokenize do
   without it, a crashed tokenizer leaks its admission slot forever.
   """
   def arm_reap(_dest, _delay_ms), do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc """
+  Fetch a config value from `:config_server`, synchronously, from inside the
+  native call itself.
+
+  A NIF that makes a `gen_server` call and WAITS for the answer. On DREAM the
+  native body sends OTP's local-infinity `$gen_call` envelope and then parks the
+  calling process on its mailbox watching the correlation reference, with a
+  deadline -- the VM's native-await seam. No scheduler thread is blocked, and no
+  other message in the mailbox is disturbed.
+
+  Returns `{:ok, {ref, value}}` on a reply, or `:timeout` when `timeout_ms`
+  elapses first. `timeout_ms` may also be `:infinity`.
+
+  **The caller owns the reference.** It is both the reply tag and the monitor
+  reference (OTP's local-infinity `gen:do_call/4` uses one ref for both), and a
+  native await has no resume hook to demonitor it from -- so the caller must
+  `Process.demonitor(ref, [:flush])`, exactly as it would after a hand-rolled
+  `receive`-based call.
+  """
+  def config_fetch(_key, _timeout_ms), do: :erlang.nif_error(:nif_not_loaded)
 end

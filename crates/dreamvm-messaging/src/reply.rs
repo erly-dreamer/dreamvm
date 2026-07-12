@@ -1,7 +1,6 @@
 //! [`ReplyTo`] -- the typed reply capability (DATA, not a connection).
 
-use dreamvm_bif_traits::pole::Pole;
-use dreamvm_bif_traits::{BifProcess, Env};
+use dreamvm_bif_traits::EnvOps;
 use dreamvm_nif::Encode;
 use dreamvm_term::{Pid, Ref, ReprView, Term};
 
@@ -87,9 +86,17 @@ impl ReplyTo {
     /// On the wire this sends `{Tag, Reply}` -- to the caller pid for the plain
     /// form, or to the alias ref (which routes to the owner) for the alias form
     /// (`gen.erl` `reply/2`, lines 549-554).
-    pub fn reply<P: BifProcess, S: Pole>(
+    ///
+    /// Generic over `E: EnvOps + ?Sized` (not the concrete `Env`) for the reason
+    /// [`gen_call_send`](crate::gen_call_send) is: the only production
+    /// `Env`-holder is a `#[bif(wants_env)]` body, which holds `&mut dyn EnvOps`.
+    /// A concrete `Env` still satisfies the bound, so both poles keep ONE
+    /// spelling -- and the pole law is preserved by ABSENCE (the trait carries no
+    /// suspend verb), which is what makes replying-from-a-NoSuspend-callback
+    /// type-check without weakening anything.
+    pub fn reply<E: EnvOps + ?Sized>(
         self,
-        env: &mut Env<'_, '_, P, S>,
+        env: &mut E,
         value: &impl Encode,
     ) -> Result<(), ReplyError> {
         let (target, msg) = self.into_reply_message(value);

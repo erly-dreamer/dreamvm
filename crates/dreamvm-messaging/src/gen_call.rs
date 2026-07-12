@@ -1,7 +1,6 @@
 //! [`gen_call_send`] -- the internal gen_call CLIENT wire helper the tiers wrap.
 
-use dreamvm_bif_traits::pole::Pole;
-use dreamvm_bif_traits::{BifProcess, Env};
+use dreamvm_bif_traits::EnvOps;
 use dreamvm_term::{Pid as TermPid, Ref as TermRef, Term};
 
 use crate::request::Request;
@@ -54,8 +53,17 @@ pub enum GenCallError {
 /// OFF-VM caller path over the R1 channel-alias, C3; it needs an alias-mint
 /// `Env` verb and an A5 scan that probes inside `[alias|Ref]`, neither of which
 /// the shipped in-scheduler seam provides -- see the crate doc.)
-pub fn gen_call_send<P: BifProcess, S: Pole, R: Request>(
-    env: &mut Env<'_, '_, P, S>,
+/// The `Env` is taken as `&mut E where E: EnvOps + ?Sized`, not as a concrete
+/// `&mut Env<..>`: the ONLY production `Env`-holder is a `#[bif(wants_env)]`
+/// body, which holds the object-safe erasure `&mut dyn EnvOps` (the layer DAG
+/// forces it -- see `dreamvm-bif-traits`'s `env_bif` module). A vocabulary
+/// generic over the concrete `Env` would therefore be unreachable from the one
+/// context that can call it. `?Sized` is what admits `dyn EnvOps`; a concrete
+/// `Env` still satisfies the bound through its blanket `EnvOps` impl, so the
+/// in-scheduler specialist and a future `CanSuspend` fiber body share ONE
+/// spelling.
+pub fn gen_call_send<E: EnvOps + ?Sized, R: Request>(
+    env: &mut E,
     server: &erly_symbols::Pid,
     req: R,
 ) -> Result<GenCallRefs, GenCallError> {
