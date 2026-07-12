@@ -492,6 +492,24 @@ defects and warts.
   there. The generator path itself remains unproven.
   [from: E5 Stage 1 lane; updated: E5 Stage 1b; owner: E1]
 
+- **WATCH: one unreproduced failure of the element-2 restart beat.** During
+  E5 Stage 1b, `tokenboard_native_gen_server` failed ONCE, on a run that
+  raced a concurrent `cargo` rebuild. It got through every printed beat --
+  including the supervisor restart and the `incarnation` 1 -> 2 check -- and
+  failed on the LAST assertion, the post-restart `pool_reserve`. It did not
+  reproduce in ~25 subsequent runs, six of them under saturating CPU load,
+  and no panic message was captured, so this is a lead rather than a
+  diagnosis. The plausible mechanism, worth checking if it recurs: a native
+  gen_server's name is registered atomically BEFORE `init` (the BIF relies on
+  this for `{already_started, Pid}`), but its mailbox is drained by a tokio
+  drive task. A caller that resolves the fresh name and calls immediately
+  could, in principle, land a `$gen_call` before that task is scheduled --
+  and a `GenServer.call` that waits out its 5s timeout crashes the caller.
+  If real, this is a substrate race (registration visible before the service
+  is consuming), not a demo bug; the fix would be to register only once the
+  drive task is live. Do NOT paper over it in the test with a retry.
+  [from: E5 Stage 1b lane; owner: C1/C2b]
+
 - **A native crate carrying SERVICES cannot sit below `dreamvm`.** Layer
   fact worth stating once, because it decides where a native crate lives: a
   crate that registers a native gen_server depends on `dreamvm-host-runtime`
