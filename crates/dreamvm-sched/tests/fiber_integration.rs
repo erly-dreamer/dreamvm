@@ -142,7 +142,7 @@ fn fiber_sleeps_scheduler_moves_on_then_resumes_with_heap_term() {
             && sched
                 .process_table()
                 .get(&fiber_pid)
-                .is_some_and(|p| p.status == ProcessStatus::TrapWaiting && p.fiber_park.is_some())
+                .is_some_and(|p| p.status == ProcessStatus::TrapWaiting && p.fiber_park().is_some())
         {
             parked = true;
         }
@@ -344,7 +344,7 @@ fn fiber_recv_any_resolves_on_message_arrival() {
         let _ = sched.run_one();
         if sched.process_table().get(&fiber_pid).is_some_and(|p| {
             p.status == ProcessStatus::TrapWaiting
-                && matches!(p.fiber_park.as_deref(), Some(FiberPark::RecvAny { .. }))
+                && matches!(p.fiber_park(), Some(FiberPark::RecvAny { .. }))
         }) {
             parked = true;
             break;
@@ -414,7 +414,7 @@ fn fiber_recv_refs_resolves_on_watched_reply() {
         let _ = sched.run_one();
         if sched.process_table().get(&fiber_pid).is_some_and(|p| {
             p.status == ProcessStatus::TrapWaiting
-                && matches!(p.fiber_park.as_deref(), Some(FiberPark::RecvRefs))
+                && matches!(p.fiber_park(), Some(FiberPark::RecvRefs))
                 && p.mailbox_await.is_some()
         }) {
             parked = true;

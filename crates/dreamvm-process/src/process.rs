@@ -2345,6 +2345,15 @@ pub struct ProcessRareState {
     /// `process_info` / `check_process_code` from its own slot or saved state.
     /// Kept cold so migration and spawn do not carry an empty `Vec` per process.
     pub pending_introspect: Vec<PendingIntrospect>,
+
+    /// The park state a suspended FIBER (v0.8 D3) is waiting on across trap
+    /// polls, or `None`. `Some` only on a fiber process (`flags.is_fiber`),
+    /// which is a rare subset -- so it lives in the cold cluster and does not
+    /// tax the hot `Process` record. Accessed through
+    /// [`Process::fiber_park`] / [`Process::set_fiber_park`] /
+    /// [`Process::take_fiber_park`]. See [`FiberPark`] and
+    /// `docs/crates/dreamvm-fiber.md`.
+    pub fiber_park: Option<FiberPark>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2591,25 +2600,6 @@ pub struct Process {
     /// parked native await, off the per-spawn hot path (the
     /// `process_hot_record_stays_compact` guard).
     pub mailbox_await: Option<Box<MailboxAwaitState>>,
-
-    /// The park state a suspended FIBER (v0.8 D3) is waiting on across trap
-    /// polls, or `None` when the fiber is not parked (first poll, or between
-    /// resume and its next suspend). `Some` only on a fiber process
-    /// (`flags.is_fiber`).
-    ///
-    /// A fiber lives entirely in `pending_trap` and resumes by RE-POLLING that
-    /// future, never by running bytecode -- so its park cannot ride the
-    /// bytecode-receive machinery (`receive_timer`, the interp's slot-entry
-    /// `mailbox_await` resolution). The scheduler's fiber poll wrap sets this
-    /// after a fiber body yields a `Desire`, and consults it before the next
-    /// poll to decide whether the wake condition is satisfied. `RecvRefs`
-    /// reuses `mailbox_await` for its scan state; the other forms are
-    /// self-contained here. See [`FiberPark`] and `docs/crates/dreamvm-fiber.md`.
-    ///
-    /// BOXED (like `mailbox_await`) so the hot `Process` record pays only an
-    /// 8-byte slot; allocated at most once per fiber park, off the per-spawn
-    /// hot path (the `process_hot_record_stays_compact` guard).
-    pub fiber_park: Option<Box<FiberPark>>,
 
     /// In-flight higher-order BIF continuation stack (#54, #135).
     ///
@@ -2927,7 +2917,6 @@ impl Process {
             pending_trap: None,
             trap_wants_mailbox: false,
             mailbox_await: None,
-            fiber_park: None,
             pending_apply_fun: Vec::new(),
             initial_call: None,
             reductions: 0,
@@ -2987,6 +2976,28 @@ impl Process {
     #[inline]
     pub fn pending_pdict_writes_mut(&mut self) -> &mut Vec<(Term, Term)> {
         &mut self.rare_mut().pending_pdict_writes
+    }
+
+    /// The fiber park state, without materialising the cold cluster (v0.8 D3).
+    /// `None` for every non-fiber process (and for a fiber not currently
+    /// parked). See [`FiberPark`] and [`ProcessRareState::fiber_park`].
+    #[inline]
+    pub fn fiber_park(&self) -> Option<&FiberPark> {
+        self.rare_opt().and_then(|r| r.fiber_park.as_ref())
+    }
+
+    /// Take (removing) the fiber park state without materialising the cold
+    /// cluster (v0.8 D3).
+    #[inline]
+    pub fn take_fiber_park(&mut self) -> Option<FiberPark> {
+        self.rare_opt_mut().and_then(|r| r.fiber_park.take())
+    }
+
+    /// Record the fiber park state, materialising the cold cluster (a fiber is
+    /// already a rare process, so the one-time allocation is off any hot path).
+    #[inline]
+    pub fn set_fiber_park(&mut self, park: FiberPark) {
+        self.rare_mut().fiber_park = Some(park);
     }
 
     /// Read-only view of deferred pdict writes without materialising the cold

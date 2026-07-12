@@ -4630,17 +4630,17 @@ impl Scheduler {
     /// yet) returns `Resume::Start`. `None` also covers a vanished process.
     fn resolve_fiber_wake(&mut self, pid: &ErlPid) -> Option<Resume> {
         let proc = self.table.get_mut(pid)?;
-        let park = match proc.fiber_park.take() {
+        let park = match proc.take_fiber_park() {
             None => return Some(Resume::Start),
             Some(park) => park,
         };
         let now = dreamvm_timer::now_ms();
-        match *park {
+        match park {
             FiberPark::Sleep { deadline_ms } => {
                 if now >= deadline_ms {
                     Some(Resume::TimerFired)
                 } else {
-                    proc.fiber_park = Some(park);
+                    proc.set_fiber_park(FiberPark::Sleep { deadline_ms });
                     None
                 }
             }
@@ -4654,7 +4654,7 @@ impl Scheduler {
                         if deadline_ms.is_some_and(|d| now >= d) {
                             Some(Resume::TimedOut)
                         } else {
-                            proc.fiber_park = Some(park);
+                            proc.set_fiber_park(FiberPark::RecvAny { deadline_ms });
                             None
                         }
                     }
@@ -4680,7 +4680,7 @@ impl Scheduler {
                     // StillWaiting (state re-installed by resolve) or a
                     // self-healed empty state: re-park.
                     _ => {
-                        proc.fiber_park = Some(park);
+                        proc.set_fiber_park(FiberPark::RecvRefs);
                         None
                     }
                 }
@@ -4696,17 +4696,17 @@ impl Scheduler {
         match desire {
             Desire::SleepMs(ms) => {
                 if let Some(proc) = self.table.get_mut(pid) {
-                    proc.fiber_park = Some(Box::new(FiberPark::Sleep {
+                    proc.set_fiber_park(FiberPark::Sleep {
                         deadline_ms: now + ms,
-                    }));
+                    });
                 }
             }
             Desire::MailboxAny { deadline_ms } => {
                 let deadline = deadline_ms.map(|ms| now + ms);
                 if let Some(proc) = self.table.get_mut(pid) {
-                    proc.fiber_park = Some(Box::new(FiberPark::RecvAny {
+                    proc.set_fiber_park(FiberPark::RecvAny {
                         deadline_ms: deadline,
-                    }));
+                    });
                 }
             }
             Desire::MailboxRefs { refs, deadline_ms } => {
@@ -4724,7 +4724,7 @@ impl Scheduler {
                         timed_out: false,
                         timeout_ref,
                     }));
-                    proc.fiber_park = Some(Box::new(FiberPark::RecvRefs));
+                    proc.set_fiber_park(FiberPark::RecvRefs);
                 }
             }
         }
