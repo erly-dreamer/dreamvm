@@ -251,19 +251,11 @@ mod end_to_end {
 
     impl TypedGenServer for TypedCounter {
         type Call = AddPair;
-        type Cast = AddPair;
-        type Info = AddPair;
+        type Cast = NoMessage;
+        type Info = NoMessage;
 
         fn handle_call(&mut self, req: AddPair) -> TypedCallReply<i64> {
             TypedCallReply::Reply(req.a + req.b)
-        }
-
-        fn handle_cast(&mut self, _msg: AddPair) -> TypedAction {
-            TypedAction::Continue
-        }
-
-        fn handle_info(&mut self, _msg: AddPair) -> TypedAction {
-            TypedAction::Continue
         }
 
         fn handle_foreign(&mut self, _term: TermRef<'_>) -> TypedAction {

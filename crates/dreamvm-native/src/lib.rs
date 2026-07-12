@@ -210,8 +210,8 @@ pub mod process {
     //! a factory closure can be spelled, but does not own VM construction.
     pub use dreamvm_host_runtime::{
         AsyncCtx, CallError, ChildFactory, EvalDispatchError, EvalError, ExitReason, ExitReasonExt,
-        NativeFiber, Node, ProcessSpec, RecvTimeout, ResolveError, SendError, SpawnError,
-        SpawnProcessError, SupervisedChildSpec, ThreadCtx, TypedAction, TypedCallReply,
+        NativeFiber, NoMessage, Node, ProcessSpec, RecvTimeout, ResolveError, SendError,
+        SpawnError, SpawnProcessError, SupervisedChildSpec, ThreadCtx, TypedAction, TypedCallReply,
         TypedGenServer, spawn_gen_server, spawn_supervisor, spawn_typed_gen_server,
     };
     pub use dreamvm_host_runtime::{
@@ -351,7 +351,7 @@ pub mod prelude {
         AsyncCtx, Atom, CallError, CallReply, CastReply, ChildFactory, ChildSpawnError, ChildSpec,
         ContinueReply, Deadline, EtfTerm, EvalDispatchError, EvalError, ExitReason, ExitReasonExt,
         Fiber, FiberCallError, FiberRecvTimeout, FiberUnroutableDest, GenCallEnvelope, GenServer,
-        GenServerError, InfoReply, NativeFiber, Node, NodeName, Pid, Port, ProcessSpec,
+        GenServerError, InfoReply, NativeFiber, NoMessage, Node, NodeName, Pid, Port, ProcessSpec,
         RecvTimeout, Ref, ResolveError, RestartStrategy, Scheduler, SendError, SpawnError,
         SpawnProcessError, SupervisedChildSpec, SysReply, SystemMessage, ThreadCtx, Timeout,
         TimeoutTimer, TimerVerdict, TypedAction, TypedCallReply, TypedGenServer,

@@ -20,8 +20,8 @@ use std::time::Duration;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
-    HeadlessVm, TypedAction, TypedCallReply, TypedGenServer, spawn_registered_typed_gen_server,
-    spawn_typed_gen_server,
+    HeadlessVm, NoMessage, TypedAction, TypedCallReply, TypedGenServer,
+    spawn_registered_typed_gen_server, spawn_typed_gen_server,
 };
 use dreamvm_messaging::Request;
 use dreamvm_nif::{Decode, Encode, Inspect, TermRef};
@@ -77,20 +77,11 @@ struct Calc {
 
 impl TypedGenServer for Calc {
     type Call = Add;
-    // No cast / info protocol: everything that is not an `Add` call is foreign.
-    type Cast = Add;
-    type Info = Add;
+    type Cast = NoMessage;
+    type Info = NoMessage;
 
     fn handle_call(&mut self, req: Add) -> TypedCallReply<(i64, i64)> {
         TypedCallReply::Reply((req.a + req.b, self.foreign_count))
-    }
-
-    fn handle_cast(&mut self, _msg: Add) -> TypedAction {
-        TypedAction::Continue
-    }
-
-    fn handle_info(&mut self, _msg: Add) -> TypedAction {
-        TypedAction::Continue
     }
 
     /// The REQUIRED open-world arm: a term that decoded as none of the protocol.

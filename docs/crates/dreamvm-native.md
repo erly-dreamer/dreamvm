@@ -93,7 +93,8 @@ values, update the service through `&mut self`, and return a typed reply or
 action. Rust callers pass a constructed service value to
 `spawn_typed_gen_server`. BEAM-spawnable services instead provide an explicit
 fallible init-term constructor when invoking
-`register_native_typed_gen_server!`.
+`register_native_typed_gen_server!`. A call-only service uses `NoMessage` for
+its cast and info protocols and omits those callbacks.
 
 The raw `GenServer` layer remains available for direct `EtfTerm` and
 `GenCallEnvelope` access. Both layers use the same gen_server lifecycle and

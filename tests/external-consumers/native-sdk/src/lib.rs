@@ -106,22 +106,14 @@ impl Counter {
 
 impl TypedGenServer for Counter {
     type Call = Ping;
-    type Cast = Ping;
-    type Info = Ping;
+    type Cast = NoMessage;
+    type Info = NoMessage;
 
     fn handle_call(&mut self, request: Self::Call) -> TypedCallReply<Pong> {
         self.calls += 1;
         TypedCallReply::Reply(Pong {
             sequence: request.sequence,
         })
-    }
-
-    fn handle_cast(&mut self, _msg: Self::Cast) -> TypedAction {
-        TypedAction::Continue
-    }
-
-    fn handle_info(&mut self, _msg: Self::Info) -> TypedAction {
-        TypedAction::Continue
     }
 
     fn handle_foreign(&mut self, _term: TermRef<'_>) -> TypedAction {

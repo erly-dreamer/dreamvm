@@ -23,7 +23,7 @@ use std::marker::PhantomData;
 
 use dreamvm_etf::{dream_to_etf_for_format, dream_to_etf_unindexed, etf_to_dream_unindexed};
 use dreamvm_messaging::Request;
-use dreamvm_nif::{Decode, Encode, TermRef, encode_to_term};
+use dreamvm_nif::{ConvError, Decode, Encode, TermRef, encode_to_term};
 use dreamvm_term::Term as DreamTerm;
 use erly_etf::Term as EtfTerm;
 use erly_genserver_core::{CallReply, GenServer, GenServerError, SysReply, SystemMessage};
@@ -95,6 +95,22 @@ pub enum TypedAction {
     },
 }
 
+/// A protocol with no valid messages.
+///
+/// Use this as [`TypedGenServer::Cast`] or [`TypedGenServer::Info`] when a
+/// service does not support that channel. Every term fails to decode and is
+/// passed to [`TypedGenServer::handle_foreign`].
+#[derive(Debug)]
+pub enum NoMessage {}
+
+impl Decode for NoMessage {
+    fn decode(_term: TermRef<'_>) -> Result<Self, ConvError> {
+        Err(ConvError::WrongType {
+            expected: "no message",
+        })
+    }
+}
+
 /// A Rust service with the lifecycle and wire protocol of a BEAM gen_server.
 ///
 /// The service value owns its state. Callbacks mutate it through `&mut self`,
@@ -120,10 +136,20 @@ pub trait TypedGenServer: Send + Sized + 'static {
     ) -> TypedCallReply<<Self::Call as Request>::Reply>;
 
     /// Handle a decoded cast (fire-and-forget).
-    fn handle_cast(&mut self, msg: Self::Cast) -> TypedAction;
+    ///
+    /// The default drops the cast. Call-only services can pair it with
+    /// [`NoMessage`] so this method is never reached.
+    fn handle_cast(&mut self, _msg: Self::Cast) -> TypedAction {
+        TypedAction::Continue
+    }
 
     /// Handle a decoded info message.
-    fn handle_info(&mut self, msg: Self::Info) -> TypedAction;
+    ///
+    /// The default drops the message. Call-only services can pair it with
+    /// [`NoMessage`] so this method is never reached.
+    fn handle_info(&mut self, _msg: Self::Info) -> TypedAction {
+        TypedAction::Continue
+    }
 
     /// Handle a term that did not decode as this service's protocol.
     ///

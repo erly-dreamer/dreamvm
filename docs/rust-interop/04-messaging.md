@@ -352,6 +352,10 @@ info message drops that message and keeps the service alive. Stop
 reasons remain raw `EtfTerm` values because BEAM exit reasons are an
 open term shape.
 
+Call-only services use `NoMessage` for their `Cast` and `Info` types.
+Those channels then route directly to `handle_foreign`, and the unused
+typed callback methods can be omitted.
+
 Typed deferred replies are not available yet. The adapter also pays an
 extra DREAM-to-ETF-to-DREAM conversion before codec decoding. Use the
 raw host for deferred replies or when that conversion matters.

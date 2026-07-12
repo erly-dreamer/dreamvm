@@ -19,22 +19,12 @@ struct Counter {
 
 impl TypedGenServer for Counter {
     type Call = Increment;
-    type Cast = Increment;
-    type Info = Increment;
+    type Cast = NoMessage;
+    type Info = NoMessage;
 
     fn handle_call(&mut self, request: Self::Call) -> TypedCallReply<Count> {
         self.value += request.by;
         TypedCallReply::Reply(Count { value: self.value })
-    }
-
-    fn handle_cast(&mut self, request: Self::Cast) -> TypedAction {
-        self.value += request.by;
-        TypedAction::Continue
-    }
-
-    fn handle_info(&mut self, request: Self::Info) -> TypedAction {
-        self.value += request.by;
-        TypedAction::Continue
     }
 
     fn handle_foreign(&mut self, _term: TermRef<'_>) -> TypedAction {
