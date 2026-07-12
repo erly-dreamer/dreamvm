@@ -1,10 +1,11 @@
 //! [`Delivery<T>`] and [`classify`] -- the OTP envelope unwrapped exactly once.
 
+use dreamvm_bif_traits::{KernelMask, Sig};
 use dreamvm_nif::{Decode, TermRef};
 use dreamvm_term::{OffHeapTerm, Pid, Ref, ReprView, Term};
 use erly_symbols::Atom;
 
-use crate::kernel::{KernelMask, NodeInfo, Sig};
+use crate::kernel::NodeInfo;
 use crate::reply::ReplyTo;
 
 /// A received message, with its OTP envelope unwrapped exactly once.

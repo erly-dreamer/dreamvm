@@ -49,9 +49,14 @@ mod tests;
 pub use delivery::{Delivery, classify, classify_with_kernel};
 pub use dest::{Dest, DestError, IntoDest};
 pub use gen_call::{GenCallError, GenCallRefs, gen_call_send};
-pub use kernel::{KernelMask, NodeDownReason, NodeInfo, NodeType, Sig};
+pub use kernel::{NodeDownReason, NodeInfo, NodeType};
 pub use reply::{ReplyError, ReplyHost, ReplyTo};
 pub use request::Request;
+
+/// The kernel-subscription vocabulary the `Env` verbs take and `ProcessFlags`
+/// stores, re-exported from `dreamvm-bif-traits` (its home layer) so a native
+/// author reaches it through `dreamvm-messaging` like the rest of the surface.
+pub use dreamvm_bif_traits::{KernelMask, Sig};
 
 /// The detached term backing [`Delivery::Foreign`] and the `Down`/`Exit`
 /// reasons expose. Re-exported so matching those arms needs no direct

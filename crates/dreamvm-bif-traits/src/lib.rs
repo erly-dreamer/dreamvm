@@ -14,8 +14,10 @@ use dreamvm_term::Term;
 use erly_symbols::{Atom, Pid, Ref};
 
 mod env;
+mod kernel;
 pub mod pole;
 pub use env::{BifEnv, Env, Priority, RegisterError};
+pub use kernel::{KernelMask, Sig};
 
 /// A per-Scheduler view of the loaded-module export table queried by
 /// `erlang:function_exported/3`. Implemented by `dreamvm_bif_erlang::
