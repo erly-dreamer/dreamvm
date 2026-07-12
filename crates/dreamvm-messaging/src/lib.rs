@@ -48,7 +48,7 @@ mod tests;
 pub use delivery::{Delivery, classify};
 pub use dest::{Dest, DestError, IntoDest};
 pub use gen_call::{GenCallError, GenCallRefs, gen_call_send};
-pub use reply::{ReplyError, ReplyTo};
+pub use reply::{ReplyError, ReplyHost, ReplyTo};
 pub use request::Request;
 
 /// The detached term backing [`Delivery::Foreign`] and the `Down`/`Exit`

@@ -28,6 +28,27 @@ pub struct ReplyTo {
     alias: bool,
 }
 
+/// The off-`Env` reply-delivery seam (v0.8 D1): the runtime capability
+/// [`ReplyTo::reply_via`] hands its built `{Tag, Reply}` pair to.
+///
+/// Inverts the dependency the way C4's `ImportHost` does -- `dreamvm-messaging`
+/// names the capability, the runtime (`dreamvm-host-runtime`'s `Node`)
+/// implements it -- so this crate never depends on the runtime. The `Node`
+/// impl routes `target` by shape, matching `reply_gen_call`'s alias-vs-pid
+/// split: a pid target is a local/remote mailbox send, an alias-ref target
+/// routes through the local (or peer) alias registry.
+pub trait ReplyHost {
+    /// Why a delivery failed (the host's own transport error).
+    type Error;
+
+    /// Deliver the pre-built reply `msg` to `target`. `target` is a pid term
+    /// (plain-ref reply form -> the caller's mailbox) or an alias-ref term
+    /// (OTP 24+ alias form -> the alias registry, which reaches a live pid
+    /// alias's owner or an off-VM caller's reply channel, or drops a spent
+    /// alias BEAM-faithfully).
+    fn deliver(&self, target: Term, msg: Term) -> Result<(), Self::Error>;
+}
+
 /// Why [`ReplyTo::reply`] could not deliver.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplyError {
@@ -73,6 +94,25 @@ impl ReplyTo {
     ) -> Result<(), ReplyError> {
         let (target, msg) = self.into_reply_message(value);
         env.send(&target, msg).map_err(|_| ReplyError::BadTarget)
+    }
+
+    /// Answer off `Env`, through a runtime [`ReplyHost`] (v0.8 D1,
+    /// `04-messaging.md`'s `from.reply_via(&node, value)`).
+    ///
+    /// The async and thread tiers never touch the `Env`/suspend seam -- they
+    /// wait on channels and have no `Env` -- so they cannot use
+    /// [`reply`](Self::reply). `reply_via` builds the SAME `{Tag, Reply}` wire
+    /// pair [`reply`](Self::reply) does (via [`into_reply_message`](Self::into_reply_message))
+    /// and hands the `(target, msg)` to a host that owns VM delivery -- the C3
+    /// `Node`. Consumes `self`: one reply per capability, a late reply dropping
+    /// BEAM-faithfully because the alias/monitor is spent caller-side, not here.
+    ///
+    /// The inversion mirrors C4's `ImportHost` exactly: this crate names the
+    /// capability, the runtime implements it, so `dreamvm-messaging` gains no
+    /// dependency on the runtime.
+    pub fn reply_via<H: ReplyHost>(self, host: &H, value: &impl Encode) -> Result<(), H::Error> {
+        let (target, msg) = self.into_reply_message(value);
+        host.deliver(target, msg)
     }
 
     /// Build the reply's `(target, {Tag, Reply})` wire pair, consuming the
