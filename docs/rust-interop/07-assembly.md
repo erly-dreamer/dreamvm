@@ -2,10 +2,10 @@
 
 The adoption story for the team that will never write Rust: a Phoenix
 team's mental model stays `mix deps.get` -> `mix release` -> deploy.
-Native code is COMPILED IN (ADR 0025: no dynamic loading in
+Native code is compiled into the application (ADR 0025: no dynamic loading in
 production), so the question this doc answers is how a third-party
 native crate's Rust half gets into the `dreamvm` binary an operator
-runs -- declaratively, reviewably, and honestly.
+runs from a checked manifest.
 
 ## One mechanism, three faces
 
@@ -19,7 +19,7 @@ Adding native Rust code changes the application assembly, not the VM model.
 `dreamvm build` generates the same small command application with the selected
 native crates linked into it.
 
-**The spine: a build manifest + `dreamvm build`.**
+The common path is a build manifest plus `dreamvm build`:
 
 ```toml
 # dream.build.toml -- the BUILD-time manifest (NOT runtime config)
@@ -44,8 +44,8 @@ path dependency; (3) runs `cargo build --release`, emitting the
 binary as `dreamvm` beside the manifest and committing the resolved lockfile as
 `dream.build.lock`; (4) stamps
 `dreamvm:build_info/0` with manifest + lockfile hashes so a running node
-answers "what natives do you carry" truthfully. It is a THIN generator:
-it shells out to cargo, never links it, and the produced binary is
+records the native inputs used to assemble that node. The generator shells out
+to Cargo rather than embedding it, and the produced binary is
 runtime-only. Generated binaries omit the source bundle, so their build
 subcommand reports that a distribution build is required instead of recursively
 adding assembly sources to every application binary. The generator lives in
@@ -71,8 +71,8 @@ downloadable; apps with no third-party natives never touch any of this.
 
 The build manifest does NOT live in the runtime `dream.toml`: that file
 is boot-consumed VM configuration with a strict unknown-field-rejecting
-parser, and mixing build-time trust declarations into it would cost the
-loud-typo discipline. Two homes:
+parser. Keeping build inputs separate preserves strict validation for both
+files:
 
 - **`dream.build.toml`** -- the `[native]` crate list and prebuilt
   flavor config. Consumed by `dreamvm build` only.
@@ -82,25 +82,23 @@ loud-typo discipline. Two homes:
   boot warns on mismatch). It gets a validation row like every other
   runtime key.
 
-## Trust posture (honest, v1)
+## Trust model
 
 - **Explicit top-level only, never transitive.** Every `[native]` entry
-  is full-trust code compiled into the VM -- equivalent in kind to (and
-  strictly safer than) taking a C NIF dependency. The manifest IS the
+  is full-trust code compiled into the VM, like taking a C NIF dependency. The
+  manifest is the
   security-review surface; transitive auto-inclusion would hide it.
 - **"You compile it, you trust it."** No sandbox claims (the sandboxed
   tier is the WASM horizon chapter). No capability-profile field in the
-  manifest at v1: a parsed-but-unenforced security knob is a costume
-  that invites false confidence. The seam stays honest in CODE -- no
-  ambient authority outside `Env` -- so capability narrowing is
+  manifest at v1 because an unenforced security field would mislead users.
+  Native entry points receive capabilities through `Env`, so narrowing them is
   buildable later without an API break.
 - **Prebuilt flavors, v1 supply chain:** first-party-built only; a
   small target matrix (gnu + musl published, cross-compile is cargo's
   job); SHA256 per target shipped INSIDE the package (not on the
   artifact host); a provenance pointer (source tag/commit per flavor);
-  and a force-build-from-source escape hatch that is NEVER optional --
-  it is the trust escape hatch. Signature/attestation infrastructure is
-  post-1.0.
+  and a force-build-from-source option. Signature and attestation
+  infrastructure is post-1.0.
 - **`panic = "abort"` is refused** by the generator (the panic contract
   rides unwinding; `05-lifecycle.md`).
 - **Rolling upgrades:** a cluster runs mixed native-crate versions the
@@ -108,9 +106,9 @@ loud-typo discipline. Two homes:
   the wire; semantic skew is app-visible and app-owned. Documented with
   the standard mitigations (feature-flag gating, drain-then-roll), and
   `dreamvm:build_info/0` shows per-node roll progress.
-- **CI honesty:** `dreamvm build` means the app's CI image gains rustup.
-  Teams that refuse stay on prebuilt flavors + pure-BEAM dependencies --
-  a legitimate, documented tier, not a failure mode.
+- **CI requirements:** `dreamvm build` requires Rust in the application's CI
+  image. Teams that do not build Rust can use prebuilt flavors and pure-BEAM
+  dependencies.
 
 Until DREAM's crates are published, assembly recompiles the CLI from its
 bundled sources. The build host therefore also needs the pinned OTP and Elixir
@@ -168,7 +166,8 @@ Third-party native crates test themselves without booting a cluster:
   ambient `now_ms()` read at 15+ sites, and a piecemeal
   scheduler-field clock would under-deliver (idle-park bounds, tokio
   time in trap futures, and inet deadlines still read real time)
-  while committing a load-bearing seam the sim horizon chapter owns.
+  while committing a runtime clock abstraction before the simulation design is
+  settled.
   Facade tests drive real short timers until that design lands. See
   `open-questions.md`.
 - **`#[dreamvm_test::test]`** (walk-adopted; shipped): the
@@ -182,7 +181,7 @@ Third-party native crates test themselves without booting a cluster:
   is BOUND to the test process (leak-proof -- the peer dies with its
   owner), with I/O forwarded and `peer.call_typed::<R>()` speaking the
   same `Request` types. This is how cross-node handoff, remote native
-  spawn, and the acceptance test's survival beats get honest tests
+  spawn, and the acceptance test's survival behavior gets direct coverage
   without external orchestration -- a multi-node story Rust test
   harnesses simply do not have.
 - **Oracle replay:** `dreamvm_test::replay(vm, module, function,
