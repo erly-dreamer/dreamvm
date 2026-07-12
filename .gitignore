@@ -3,6 +3,7 @@
 Cargo.lock.bak
 .DS_Store
 erl_crash.dump
+MnesiaCore.*
 # trybuild scratch dirs (regenerated per test run)
 **/wip/
 
