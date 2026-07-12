@@ -16,9 +16,9 @@ use dreamvm_node_substrate::{HostMonitorTarget, HostOp, SendDest, SpawnReplyResp
 use dreamvm_port::PortMessage;
 use dreamvm_process::signal_queue::{Signal, down_message};
 use dreamvm_process::{
-    DistSendTarget, ExitReason, FiberPark, MailboxAwaitResolution, MailboxAwaitState, MonitorRef,
-    MsgToken, PendingDistDemonitor, PendingDistMonitor, PendingDistSend, PendingDistSpawnReply,
-    ProcessStatus, SeqTraceToken, SignalDispatch, SpawnOpts,
+    DistSendTarget, ExitReason, FiberDeliver, FiberPark, MailboxAwaitResolution, MailboxAwaitState,
+    MonitorRef, MsgToken, PendingDistDemonitor, PendingDistMonitor, PendingDistSend,
+    PendingDistSpawnReply, ProcessStatus, RegName, SeqTraceToken, SignalDispatch, SpawnOpts,
 };
 use dreamvm_resources::cross_sched::CrossSchedSignal;
 use dreamvm_resources::{DistEvent, os_signal_inbox, socket_delivery};
@@ -4629,14 +4629,14 @@ impl Scheduler {
     /// parked (the caller re-publishes). On the FIRST poll (no `fiber_park`
     /// yet) returns `Resume::Start`. `None` also covers a vanished process.
     fn resolve_fiber_wake(&mut self, pid: &ErlPid) -> Option<Resume> {
-        let proc = self.table.get_mut(pid)?;
-        let park = match proc.take_fiber_park() {
+        let park = match self.table.get_mut(pid)?.take_fiber_park() {
             None => return Some(Resume::Start),
             Some(park) => park,
         };
         let now = dreamvm_timer::now_ms();
         match park {
             FiberPark::Sleep { deadline_ms } => {
+                let proc = self.table.get_mut(pid)?;
                 if now >= deadline_ms {
                     Some(Resume::TimerFired)
                 } else {
@@ -4648,6 +4648,7 @@ impl Scheduler {
                 // BEAM plain receive-any: take the HEAD of the queue (any
                 // shape), delivering the BARE term. A5's ref-scan cannot
                 // express this (ADR 0033, the D3 mailbox adjudication).
+                let proc = self.table.get_mut(pid)?;
                 match proc.inbox.try_receive(|_| true) {
                     RecvResult::Consumed(term) => Some(Resume::Message(term)),
                     RecvResult::Suspend => {
@@ -4665,6 +4666,7 @@ impl Scheduler {
                 // `mailbox_await`. The `{ok, Msg}` A5 resolution wrap is
                 // unwrapped here so the fiber's `recv_refs` verb delivers the
                 // bare reply its contract names.
+                let proc = self.table.get_mut(pid)?;
                 #[cfg(feature = "unsafe-arena")]
                 let region_ptr = proc.heap.young_region_ptr();
                 #[cfg(feature = "unsafe-arena")]
@@ -4685,6 +4687,56 @@ impl Scheduler {
                     }
                 }
             }
+            FiberPark::GenCall { reply_ref, server } => {
+                // Same A5 machinery as RecvRefs, but the matched term is a
+                // gen_call reply or a monitor DOWN (the poller armed the await on
+                // the single correlation ref at wire-out). Interpret it into a
+                // typed call outcome rather than delivering it bare.
+                let resolution = {
+                    let proc = self.table.get_mut(pid)?;
+                    #[cfg(feature = "unsafe-arena")]
+                    let region_ptr = proc.heap.young_region_ptr();
+                    #[cfg(feature = "unsafe-arena")]
+                    dreamvm_term::set_current_arena(region_ptr);
+                    let resolution = proc.resolve_mailbox_await();
+                    #[cfg(feature = "unsafe-arena")]
+                    dreamvm_term::clear_current_arena();
+                    resolution
+                };
+                match resolution {
+                    Some(MailboxAwaitResolution::Matched(reply)) => {
+                        // OTP `gen:call` demonitors (with flush) once the reply
+                        // lands, so a long-lived calling fiber leaks no monitors
+                        // (and a racing DOWN is scrubbed). A `DOWN` match already
+                        // consumed the monitor, so the flush is a harmless no-op
+                        // there.
+                        self.table
+                            .demonitor(pid, &server, &MonitorRef(reply_ref), true);
+                        Some(gen_call_reply_outcome(unwrap_ok_reply(reply)))
+                    }
+                    Some(MailboxAwaitResolution::TimedOut) => {
+                        self.table
+                            .demonitor(pid, &server, &MonitorRef(reply_ref), true);
+                        Some(Resume::TimedOut)
+                    }
+                    // Still waiting: re-park unchanged.
+                    _ => {
+                        self.table
+                            .get_mut(pid)?
+                            .set_fiber_park(FiberPark::GenCall { reply_ref, server });
+                        None
+                    }
+                }
+            }
+            FiberPark::Deliver(deliver) => Some(match deliver {
+                // A non-await effect resolved scheduler-side while the fiber
+                // parked one slot: resume with its outcome.
+                FiberDeliver::EffectDone => Resume::EffectDone,
+                FiberDeliver::SelfPid(pid) => Resume::SelfPid(DreamPid::new(pid)),
+                FiberDeliver::CallNoProc => Resume::CallFailed(Term::atom(
+                    erly_symbols::Atom::from_utf8(b"noproc").expect("static ascii atom"),
+                )),
+            }),
         }
     }
 
@@ -4727,6 +4779,106 @@ impl Scheduler {
                     proc.set_fiber_park(FiberPark::RecvRefs);
                 }
             }
+            Desire::SelfPid => {
+                if let Some(proc) = self.table.get_mut(pid) {
+                    proc.set_fiber_park(FiberPark::Deliver(FiberDeliver::SelfPid(pid.clone())));
+                }
+            }
+            Desire::Send { dest, msg } => {
+                // BEAM `!`: deliver to a live local target, drop silently for a
+                // dead pid / unregistered name. Either way the fiber resumes.
+                if let Some(target) = self.resolve_fiber_dest(&dest) {
+                    self.table.send(&target, msg);
+                }
+                if let Some(proc) = self.table.get_mut(pid) {
+                    proc.set_fiber_park(FiberPark::Deliver(FiberDeliver::EffectDone));
+                }
+            }
+            Desire::GenCall {
+                server,
+                req,
+                deadline_ms,
+            } => self.apply_fiber_gen_call(pid, server, req, deadline_ms),
+        }
+    }
+
+    /// The gen_call wire-out for a fiber `call` (v0.8 D3), hand-rolled against
+    /// the `ProcessTable` exactly as `dreamvm_messaging::gen_call_send` would
+    /// against an `Env` (the poller has no `Env`, but it holds `&mut Scheduler`):
+    /// mint the correlation ref, monitor the server, send OTP's local-infinity
+    /// plain-ref `{'$gen_call', {self, Mref}, Req}` envelope, and arm the A5
+    /// await on `[Mref]` so [`Self::resolve_fiber_wake`] resolves the reply /
+    /// `DOWN` / deadline. A server that cannot be monitored parks
+    /// [`FiberDeliver::CallNoProc`] (resumes `CallFailed(noproc)`), never a hang.
+    fn apply_fiber_gen_call(
+        &mut self,
+        pid: &ErlPid,
+        server: Term,
+        req: Term,
+        deadline_ms: Option<u64>,
+    ) {
+        let park_noproc = |table: &mut dreamvm_process::ProcessTable| {
+            if let Some(proc) = table.get_mut(pid) {
+                proc.set_fiber_park(FiberPark::Deliver(FiberDeliver::CallNoProc));
+            }
+        };
+        let Some(server_pid) = self.resolve_fiber_dest(&server) else {
+            park_noproc(&mut self.table);
+            return;
+        };
+        // Mint a fresh monitor ref (the same counter `make_ref/0` + the monitor
+        // BIF draw from) and establish the monitor -- both the reply tag and the
+        // DOWN route, OTP's local-infinity form.
+        let counter = dreamvm_term::next_ref_counter();
+        let (lo, hi) = dreamvm_term::ref_counter_words(counter);
+        let node = self.table.local_node().clone();
+        let mref = ErlRef::new(node, 0, &[lo, hi, 0]).expect("fresh monitor ref: valid words");
+        if self.table.monitor(pid, &server_pid, mref.clone()).is_none() {
+            park_noproc(&mut self.table);
+            return;
+        }
+        // {'$gen_call', {self(), Mref}, Req}
+        let from = Term::tuple2(
+            Term::pid(DreamPid::new(pid.clone())),
+            Term::reference(DreamRef::new(mref.clone())),
+        );
+        let gen_call = Term::atom(erly_symbols::Atom::known("$gen_call"));
+        let envelope = Term::tuple3(gen_call, from, req);
+        self.table.send(&server_pid, envelope);
+        // Arm the deadline + the A5 await on the correlation ref, then park.
+        let now = dreamvm_timer::now_ms();
+        let deadline = deadline_ms.map(|ms| now + ms);
+        let timeout_ref = deadline.and_then(|d| self.table.arm_await_timeout(pid, d));
+        if let Some(proc) = self.table.get_mut(pid) {
+            let removals_snapshot = proc.inbox.removals();
+            proc.mailbox_await = Some(Box::new(MailboxAwaitState {
+                spec: MailboxAwait::new(vec![DreamRef::new(mref.clone())], deadline_ms),
+                watermark: 0,
+                removals_snapshot,
+                timed_out: false,
+                timeout_ref,
+            }));
+            proc.set_fiber_park(FiberPark::GenCall {
+                reply_ref: mref,
+                server: server_pid,
+            });
+        }
+    }
+
+    /// Resolve a fiber `send`/`call` destination term (a pid or a
+    /// locally-registered-name atom -- the C2 `Dest` cut the verb already
+    /// narrowed to) to a local pid, or `None` if it names nothing live.
+    fn resolve_fiber_dest(&self, dest: &Term) -> Option<ErlPid> {
+        match dest.view() {
+            ReprView::Pid(p) => Some(p.0.clone()),
+            ReprView::Atom(a) => {
+                let idx = AtomIndex::pack(a.atom().clone(), 0, 0);
+                match self.table.whereis_name(&idx)? {
+                    RegName::Pid(p) => Some(p),
+                    _ => None,
+                }
+            }
+            _ => None,
         }
     }
 
@@ -5682,6 +5834,30 @@ fn unwrap_ok_reply(reply: Term) -> Term {
         ReprView::Tuple(elems) if elems.len() == 2 => elems[1].clone(),
         _ => reply,
     }
+}
+
+/// Interpret a fiber `call`'s matched mailbox message (the A5 `{ok, _}` wrap
+/// already stripped) into the typed resume the `call` verb decodes: a gen_call
+/// reply `{Mref, Reply}` -> [`Resume::Message`] carrying the bare `Reply`; a
+/// monitor `{'DOWN', Mref, process, Server, Reason}` -> [`Resume::CallFailed`]
+/// carrying `Reason` (the server died mid-call). The correlation ref already
+/// gated the match, so position -- not ref equality -- distinguishes the two.
+fn gen_call_reply_outcome(msg: Term) -> Resume {
+    if let ReprView::Tuple(elems) = msg.view() {
+        // {'DOWN', Ref, process, Server, Reason}
+        if elems.len() == 5
+            && matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "DOWN")
+        {
+            return Resume::CallFailed(elems[4].clone());
+        }
+        // {Mref, Reply}
+        if elems.len() == 2 {
+            return Resume::Message(elems[1].clone());
+        }
+    }
+    // Defensive: a ref-matched message of an unexpected shape -- hand it back as
+    // the reply body rather than dropping it.
+    Resume::Message(msg)
 }
 
 fn arm_connect_active_if_pending(result: &Term) {

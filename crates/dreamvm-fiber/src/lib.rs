@@ -35,5 +35,7 @@ pub mod registry;
 
 pub use channel::{Desire, Resume};
 pub use future::{DEFAULT_STACK_BYTES, FiberBuild, FiberFuture, FiberOutcome};
-pub use handle::{Deadline, Fiber, RecvTimeout, exit_outcome, normal_result_term};
+pub use handle::{
+    CallError, Deadline, Fiber, RecvTimeout, UnroutableDest, exit_outcome, normal_result_term,
+};
 pub use registry::{deposit_pending_fiber, fiber_bootstrap, take_pending_fiber};

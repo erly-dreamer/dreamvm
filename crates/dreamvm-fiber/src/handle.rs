@@ -9,7 +9,7 @@
 //! coroutine, and reads the scheduler's resolution back off the channel on the
 //! next poll -- the resume protocol `channel.rs` documents.
 //!
-//! # The Env residual (03's sanctioned per-verb shim)
+//! # The effect surface (03's verbs, resolved scheduler-side)
 //!
 //! `03-env-and-suspend.md` specifies `Fiber` deriving (`Deref`) to an owned
 //! `Env<CanSuspend>`, so `fib.send(..)` / `fib.call(..)` resolve by auto-deref.
@@ -17,18 +17,27 @@
 //! but the LANDED resume machinery gives the coroutine body NO process access
 //! at any point -- resolution is entirely scheduler-side (`poll_fiber_trap`
 //! holds `&mut Process`; the coroutine only speaks the ambient channel). So an
-//! owned `Env` is not expressible on the landed seam, and this increment takes
-//! 03's OWN documented fallback: the receive verbs live directly on `Fiber` as
-//! per-verb shims over the channel, and the VM-EFFECT surface (`send`, `call`,
-//! `eval`, `monitor`, timers, `self_pid`) rides a follow-up increment once the
-//! fiber's capability-backed effect route is wired. Recorded in
-//! `docs/crates/dreamvm-fiber.md` and `docs/rust-interop/known-issues.md`.
+//! owned `Env` is not expressible on the landed seam, and the effect verbs take
+//! the SAME per-verb-shim shape the receive verbs do: each records an effect
+//! [`Desire`] and yields, and the poll wrap resolves it with the process's real
+//! VM access. This increment lands [`self_pid`](Fiber::self_pid),
+//! [`send`](Fiber::send), and [`call`](Fiber::call) (the C7 riders' gate); the
+//! rest of the surface (`eval`, `monitor`, timers, `reply`) is still deferred
+//! (`docs/rust-interop/known-issues.md`). A fiber still REPLIES through a
+//! captured `Node` (`ReplyTo::reply_via`) -- `03` keeps the Env-pole `reply`
+//! out.
+//!
+//! Effect-verb latency is honest: `send` and `self_pid` are non-suspending in
+//! BEAM, but here they park the fiber ONE slot (the poller applies the effect,
+//! then resumes on the next poll). `call` must park regardless (it awaits a
+//! reply), so its wire-out folds into the same park at no extra cost. A
+//! captured-ingress zero-yield route for `send` is a named follow-up.
 
 use corosensei::Yielder;
 use dreamvm_error::Exception;
-use dreamvm_messaging::{Delivery, classify};
-use dreamvm_nif::Decode;
-use dreamvm_term::{OffHeapTerm, Ref, Term};
+use dreamvm_messaging::{Delivery, Dest, IntoDest, Request, classify};
+use dreamvm_nif::{Decode, Encode, TermRef, encode_owned_to_term};
+use dreamvm_term::{OffHeapTerm, Pid, Ref, Term};
 
 use crate::channel::{self, Desire, Resume};
 use crate::future::FiberOutcome;
@@ -67,6 +76,33 @@ impl Deadline {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecvTimeout;
 
+/// A [`Fiber`] destination could not be routed by the effect surface's C2 cut.
+///
+/// [`Fiber::send`] and [`Fiber::call`] resolve a directly-addressable
+/// destination (a pid or a locally-registered name) scheduler-side; the
+/// resolver-backed grammar (`{name, node}` / `{global, _}` / `{via, _, _}`)
+/// needs the `global:`/`M:whereis_name/1` route that lands with the off-VM
+/// resolver, so it is a loud error here rather than a silent drop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnroutableDest;
+
+/// Why a [`Fiber::call`] did not return a reply.
+#[derive(Debug)]
+pub enum CallError {
+    /// The destination is not a pid or a locally-registered name
+    /// ([`UnroutableDest`]).
+    Unroutable,
+    /// The server was not a monitorable local process (`noproc`), or it exited
+    /// mid-call carrying `reason` (the gen_call `DOWN`). The reason term is
+    /// owned (detached off-heap).
+    ServerDown(OffHeapTerm),
+    /// The reply arrived but did not decode into `R::Reply` (a protocol
+    /// mismatch -- the server answered a shape the caller does not expect).
+    Decode,
+    /// The reply deadline elapsed with no reply and no `DOWN`.
+    Timeout,
+}
+
 /// The fiber body's handle: its mailbox verbs.
 ///
 /// Borrows the coroutine's [`Yielder`] for the body's whole life (the verbs
@@ -81,6 +117,9 @@ pub struct Fiber<'y> {
     /// A `sleep` does NOT fire it (a body sleeping during init is not yet
     /// "ready"), which is what lets a finite init-timeout be observed.
     on_init_ack: Option<Box<dyn FnOnce() + Send>>,
+    /// The fiber's own pid, cached after the first [`self_pid`](Fiber::self_pid)
+    /// query (the poller resolves it once; subsequent queries are free).
+    self_pid_cache: Option<Pid>,
 }
 
 impl<'y> Fiber<'y> {
@@ -95,6 +134,7 @@ impl<'y> Fiber<'y> {
         Self {
             yielder,
             on_init_ack,
+            self_pid_cache: None,
         }
     }
 
@@ -193,6 +233,95 @@ impl<'y> Fiber<'y> {
             Resume::TimerFired => {}
             other => unreachable!("sleep resumed with {other:?}, expected TimerFired"),
         }
+    }
+
+    /// This fiber's own pid (`03`'s `self_pid` Env verb).
+    ///
+    /// The landed resume seam gives the coroutine body no process access, so the
+    /// pid is resolved scheduler-side (the poller knows the pid it polls by) and
+    /// cached: the FIRST call parks one slot to fetch it; every later call is
+    /// free.
+    pub fn self_pid(&mut self) -> Pid {
+        if let Some(pid) = &self.self_pid_cache {
+            return pid.clone();
+        }
+        channel::record_desire(Desire::SelfPid);
+        self.yielder.suspend(());
+        match channel::take_resume() {
+            Resume::SelfPid(pid) => {
+                self.self_pid_cache = Some(pid.clone());
+                pid
+            }
+            other => unreachable!("self_pid resumed with {other:?}, expected SelfPid"),
+        }
+    }
+
+    /// Send `msg` to `dest` (`03`/`04`'s `send` Env verb; OTP `!`).
+    ///
+    /// Fire-and-forget: sending to a dead pid succeeds silently (BEAM
+    /// semantics). The effect is resolved scheduler-side under the poller's
+    /// `&mut Scheduler`; the fiber parks one slot while it happens (the honest
+    /// first-cut latency of the ambient-channel effect route -- a captured
+    /// ingress sender would make `send` zero-yield, a named follow-up). Errors
+    /// only on a destination the C2 cut cannot route ([`UnroutableDest`]:
+    /// `{name, node}` / `{global, _}` / `{via, _, _}`).
+    pub fn send(&mut self, dest: impl IntoDest, msg: impl Encode) -> Result<(), UnroutableDest> {
+        let dest = dest_to_term(dest.into_dest())?;
+        let msg = encode_owned_to_term(msg);
+        channel::record_desire(Desire::Send { dest, msg });
+        self.yielder.suspend(());
+        match channel::take_resume() {
+            Resume::EffectDone => Ok(()),
+            other => unreachable!("send resumed with {other:?}, expected EffectDone"),
+        }
+    }
+
+    /// Issue a typed gen_call to `dest` and park for the typed reply (`03`'s
+    /// `call` Env verb; the fiber twin of `gen_server:call`).
+    ///
+    /// The gen_call wire-out (mint the correlation ref, monitor the server, send
+    /// the `{'$gen_call', {self, Mref}, Req}` envelope -- OTP's local-infinity
+    /// plain-ref From, the C2 in-scheduler adjudication) and the reply await both
+    /// resolve scheduler-side, on the same A5 `mailbox_await` machinery
+    /// `recv_refs` rides (ADR 0033). A dead / unmonitorable server is
+    /// [`CallError::ServerDown`] (via the monitor `DOWN`), not a hang; the
+    /// deadline arm is [`CallError::Timeout`].
+    pub fn call<R: Request>(
+        &mut self,
+        dest: impl IntoDest,
+        req: R,
+        deadline: Deadline,
+    ) -> Result<R::Reply, CallError> {
+        let server =
+            dest_to_term(dest.into_dest()).map_err(|UnroutableDest| CallError::Unroutable)?;
+        let req = encode_owned_to_term(req);
+        channel::record_desire(Desire::GenCall {
+            server,
+            req,
+            deadline_ms: deadline.as_relative_ms(),
+        });
+        self.yielder.suspend(());
+        match channel::take_resume() {
+            Resume::Message(reply) => TermRef::new(&reply)
+                .decode::<R::Reply>()
+                .map_err(|_| CallError::Decode),
+            Resume::CallFailed(reason) => Err(CallError::ServerDown(OffHeapTerm::detach(&reason))),
+            Resume::TimedOut => Err(CallError::Timeout),
+            other => unreachable!(
+                "call resumed with {other:?}, expected Message | CallFailed | TimedOut"
+            ),
+        }
+    }
+}
+
+/// Lower a [`Dest`] to the destination term the poller resolves: a pid term or a
+/// registered-name atom term. The resolver-backed grammar
+/// (`{name, node}`/`{global, _}`/`{via, _, _}`) is the C3 route and errors here.
+fn dest_to_term(dest: Dest) -> Result<Term, UnroutableDest> {
+    match dest {
+        Dest::Pid(pid) => Ok(Term::pid(pid)),
+        Dest::Name(name) => Ok(Term::atom(name)),
+        Dest::NameOnNode(..) | Dest::Global(_) | Dest::Via(..) => Err(UnroutableDest),
     }
 }
 

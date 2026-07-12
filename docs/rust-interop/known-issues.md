@@ -178,23 +178,37 @@ defects and warts.
   lane; owner: a D3 follow-up increment before the tier drops its
   experimental banner]
 
-- **Fiber has no `Env`/effect surface yet (03's sanctioned shim
-  taken).** `03-env-and-suspend.md` specifies `Fiber` deriving to an
-  owned `Env<CanSuspend>` (so `fib.send`/`fib.call`/`fib.eval`/timers/
-  `self_pid` resolve by auto-deref). The landed resume machinery gives
-  the coroutine body NO process access at any point -- resolution is
-  entirely scheduler-side -- so an owned `Env` is inexpressible on the
-  seam, and D3 inc 5 took 03's OWN documented fallback: the RECEIVE
-  verbs (`recv`/`try_recv`/`recv_for`/`recv_refs`/`sleep`) live directly
-  on `Fiber` as per-verb channel shims, and the VM-EFFECT surface is
-  deferred. A fiber that must SEND/CALL/REPLY today routes through a
-  captured `Node` (`ReplyTo::reply_via`, exactly the async/thread-tier
-  idiom -- 03 "who may suspend"). Follow-up: wire the fiber's
-  capability-backed effect route (a HostOp sender + substrate handles
-  captured at spawn) and add the `Env<CanSuspend>` surface + the
-  scatter-gather `call`/`call_nb` verbs the C7 riders gate on. [from:
-  D3 inc-5 lane; owner: a D3 follow-up increment before the tier drops
-  its experimental banner]
+- **Fiber effect surface is PARTIAL (`self_pid`/`send`/`call` landed;
+  `eval`/`monitor`/timers/`reply` still deferred).** `03` specifies
+  `Fiber` deriving to an owned `Env<CanSuspend>`; the landed resume
+  machinery gives the coroutine body NO process access, so an owned
+  `Env` is inexpressible on the seam and the effect verbs take the same
+  per-verb-shim shape the receive verbs do -- each records an effect
+  `Desire` and yields, and the poll wrap resolves it with the process's
+  real VM access (D3 inc 6). LANDED: `self_pid` (cached), `send` (the
+  full `Dest` pid/name cut), and the marquee `call` (the gen_call
+  wire-out -- mint ref, monitor, `{'$gen_call', {self, Mref}, Req}`
+  send, A5 reply await, post-reply demonitor -- all hand-rolled
+  scheduler-side, exactly as `gen_call_send` would against an `Env`).
+  STILL DEFERRED: `eval` (needs the C3 `HostOp::Eval` + a FiberPark
+  eval-completion arm), `monitor`/`demonitor`/timers as standalone
+  verbs, and the Env-pole `reply` (03 keeps it out -- a fiber replies
+  via a captured `Node`'s `ReplyTo::reply_via`). The `call_nb` scatter
+  half is the piece the fiber `multi_call` gathers over.
+  [from: D3 inc-6 lane; owner: a D3 follow-up before the tier drops its
+  experimental banner]
+
+- **Fiber `send`/`self_pid` cost a one-slot park (effect-route
+  latency).** They are non-suspending in BEAM, but the ambient-channel
+  effect route makes them yield: the verb records its `Desire`, the
+  poller applies the effect under `&mut Scheduler`, and the fiber
+  resumes on the NEXT poll. `call` parks regardless (it awaits), so its
+  wire-out folds in for free -- but a `send`-heavy fiber pays a
+  scheduler round-trip per send. The zero-yield cure is a captured
+  ingress `Sender<HostOp>` (a `Send { from, dest, msg }` enqueue at
+  next-drain latency, no coroutine yield), which needs a dependency
+  inversion so `dreamvm-fiber` stays below `dreamvm-node-substrate`.
+  [from: D3 inc-6 lane; owner: a bounded fiber-throughput follow-up]
 
 - **Fiber panic-path monitor-DOWN e2e gap (minor).** The inc-3 test
   observes the {rust_panic, Msg} abnormal exit via RunResult; the

@@ -127,6 +127,42 @@ pub enum FiberPark {
     /// machinery ([`Process::resolve_mailbox_await`]); this variant is the
     /// marker that routes the poll wrap there.
     RecvRefs,
+    /// `call`: the gen_call reply await (v0.8 D3 effect surface). Like
+    /// [`RecvRefs`](Self::RecvRefs) the scan state lives on
+    /// [`Process::mailbox_await`] (the poller armed it on `[reply_ref]` at
+    /// wire-out), but the poll wrap interprets the matched term as a gen_call
+    /// reply vs a monitor `DOWN` rather than delivering it bare: `reply_ref`
+    /// (the correlation ref, both the reply tag AND the `DOWN` ref in OTP's
+    /// local-infinity form) is how it tells the `{Ref, Reply}` reply from the
+    /// `{'DOWN', Ref, ..}` failure.
+    GenCall {
+        /// The gen_call correlation ref: the reply tag and the monitor `DOWN`
+        /// ref (equal in the local-infinity plain-ref From).
+        reply_ref: ErlRef,
+        /// The monitored server, so the poll wrap can demonitor (with flush)
+        /// once the reply lands -- OTP `gen:call`'s post-reply cleanup, without
+        /// which a long-lived calling fiber would leak a monitor per call.
+        server: ErlPid,
+    },
+    /// An effect that resolved scheduler-side while the fiber parked one slot:
+    /// resume on the next poll with the carried outcome (`self_pid`, a
+    /// completed `send`, or a `call` that could not even monitor its server).
+    Deliver(FiberDeliver),
+}
+
+/// The resolved outcome of a non-await fiber effect, carried by
+/// [`FiberPark::Deliver`] across the one-slot park the ambient-channel effect
+/// route costs. The scheduler's fiber poll wrap maps each arm to the matching
+/// `dreamvm_fiber::Resume` when it resumes the coroutine.
+#[derive(Debug)]
+pub enum FiberDeliver {
+    /// A `send` completed (`Resume::EffectDone`).
+    EffectDone,
+    /// A `self_pid` query resolved to this pid (`Resume::SelfPid`).
+    SelfPid(ErlPid),
+    /// A `call`'s server was not a monitorable local process
+    /// (`Resume::CallFailed(noproc)`).
+    CallNoProc,
 }
 
 // ---------------------------------------------------------------------------

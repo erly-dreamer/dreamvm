@@ -16,7 +16,7 @@
 
 use std::cell::RefCell;
 
-use dreamvm_term::{Ref, Term};
+use dreamvm_term::{Pid, Ref, Term};
 
 /// What the parked verb's completion delivers INTO a resume: the payload the
 /// scheduler resolved on the fiber's behalf while it was parked.
@@ -32,6 +32,19 @@ pub enum Resume {
     TimedOut,
     /// A timer (`sleep`) fired.
     TimerFired,
+    /// A non-value VM effect (`send`) completed: the fiber resumes and
+    /// continues (the effect-surface counterpart of `Message`, carrying no
+    /// payload). The effect took place scheduler-side while the fiber was
+    /// parked one slot -- the honest first-cut latency of routing effects
+    /// through the ambient channel rather than a captured ingress sender.
+    EffectDone,
+    /// A `self_pid` query resolved: the fiber's own pid, which the poller knows
+    /// (it polls by pid). Cached on the `Fiber` after the first query.
+    SelfPid(Pid),
+    /// A `call` failed before a reply arrived: the server was not monitorable
+    /// (`noproc`) or died mid-call (a `DOWN` reason). The verb maps this to
+    /// `CallError`.
+    CallFailed(Term),
 }
 
 /// What a suspending verb asks the POLLER to arm before parking: the park
@@ -70,6 +83,34 @@ pub enum Desire {
     },
     /// Park until the timer fires (`sleep`).
     SleepMs(u64),
+    /// `self_pid`: ask the poller (which knows the pid it polls by) for this
+    /// fiber's own pid. Resolves to [`Resume::SelfPid`] on the next poll.
+    SelfPid,
+    /// `send`: hand a fire-and-forget message out. The poller resolves `dest`
+    /// (a pid term or a locally-registered-name atom) and delivers `msg` under
+    /// its `&mut Scheduler`, then resumes with [`Resume::EffectDone`]. Both
+    /// terms are already encoded by the verb.
+    Send {
+        /// The destination: a pid term or a registered-name atom term.
+        dest: Term,
+        /// The already-encoded message term.
+        msg: Term,
+    },
+    /// `call`: the gen_call client wire-out + reply await, resolved
+    /// scheduler-side. The poller mints a monitor ref, monitors `server`, sends
+    /// the `{'$gen_call', {self, Mref}, req}` envelope (OTP local-infinity
+    /// plain-ref From -- the C2 in-scheduler adjudication), and parks the fiber
+    /// on the reply/`DOWN` ref. Resolves to [`Resume::Message`] (the bare
+    /// reply), [`Resume::CallFailed`] (the server died / is not monitorable), or
+    /// [`Resume::TimedOut`].
+    GenCall {
+        /// The server: a pid term or a registered-name atom term.
+        server: Term,
+        /// The already-encoded request term (the `Req` of the envelope).
+        req: Term,
+        /// Relative reply timeout in monotonic ms, or `None` for `infinity`.
+        deadline_ms: Option<u64>,
+    },
 }
 
 thread_local! {

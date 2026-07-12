@@ -568,9 +568,10 @@ impl Node {
     /// ack is a typed [`SpawnProcessError::InitFailed`]. `stack_size` sets the
     /// coroutine stack (default 1 MiB). Run it off any tokio worker (it blocks).
     ///
-    /// A fiber has no `Env`/effect surface in this increment (03's sanctioned
-    /// shim): to SEND / REPLY, the body routes through a captured `Node`
-    /// (`ReplyTo::reply_via`), exactly the async/thread-tier idiom.
+    /// The fiber body reaches VM effects through the `Fiber` handle: the receive
+    /// verbs plus `self_pid` / `send` / `call` (D3 inc 6). To REPLY it routes
+    /// through a captured `Node` (`ReplyTo::reply_via`); `eval`/`monitor`/timers
+    /// are still deferred (`docs/rust-interop/known-issues.md`).
     pub fn spawn_sync(&self, spec: ProcessSpec) -> Result<Pid, SpawnProcessError> {
         let (ack_tx, ack_rx) = std::sync::mpsc::channel::<InitAck>();
         let latch = AckLatch::new(ack_tx);
