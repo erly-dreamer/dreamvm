@@ -713,6 +713,59 @@ no tier ships fire-and-forget spawn.
   `dreamvm_nif::imports::dangling_imports()` (the stale-imports
   table); the latter is not discoverable from the code-server side.
   [M]
+  STATUS 2026-07-12: PARTIAL (4 surfaces landed, 4 residual).
+  LANDED: (1) `process_info` native contract -- native homes now carry
+  `initial_call = {dreamvm_native, TypeName, 0}` stamped at
+  `install_rust_host` (the single scheduler-side funnel; TypeName =
+  gen_server / supervisor / async / thread / fiber + the system-host
+  roles). Every other field already answered without error for a native
+  pid (`current_function => undefined`, `dictionary => []` are the
+  documented sentinels), so the no-field-errors RULE holds by
+  construction. (2) `build_info` in the crash dump -- `CrashDump` carries
+  a `BuildInfoSection`, populated at the daemon capture tier (layer 9,
+  where the layer-5 registry is reachable), flowing into the CBOR dump +
+  `dream crashdump` JSON view (not the fixed OTP viewer text schema, which
+  has no `=` slot for a DREAM-native section). (3) `erlang:trace/3` SEND
+  on native pids -- VERIFIED + CLAIMED (target-agnostic; the send hook is
+  on the sender's `send` op before the shared `deliver_send`). (4)
+  `dreamvm:blocking_pool_info/0` -- the acceptance-demo cancellation
+  surface: `in_flight` is a REAL derived scan
+  (`ProcessTable::pending_trap_count`); `pool_size => unknown` honestly
+  (no configured/tracked blocking-pool cap yet).
+  RESIDUAL (named, not stubbed): (a) `dreamvm:native_info/0,1` -- the full
+  shape (per-pid enumeration via the scheduler's `rust_hosts` registry;
+  the `home => scheduler | host_runtime` + per-process `crate`/`resources`
+  fields; the two-source aggregation of `observed_nif_interceptions()` +
+  `dangling_imports()`) needs the L7 interp home (see the layering-home
+  note below) and a richer per-process native descriptor than the
+  `initial_call` stamp. (b) The RUST-FACING introspection twin -- the
+  seams exist (`Env::whereis`/`monitor_nodes` on-scheduler in
+  `dreamvm-bif-traits`; the `SubstrateQuery` channel off-VM in
+  `dreamvm-node-substrate`); owed work is the SDK re-export surface +
+  prelude + guard + the typed process_info/ets/nodes `SubstrateQuery`
+  variants (only `IsProcessAlive`/`Whereis`/rendered `BreakInfo` exist).
+  (c) `erlang:trace/3` RECEIVE on native pids + the `:sys.trace` Delivery
+  log hook -- filed in `known-issues.md` (the recv event fires only from
+  the interp's `op_remove_message`; native receivers need an
+  `emit_recv_event` marshalled from the scheduler-thread drive path, since
+  the async/thread tiers recv off-thread). (d) `#[derive(Inspect)]` +
+  `dreamvm_native:get_state/1` + the stitched cross-language crash trace
+  (tier 1) -- both FULLY greenfield (no Inspect trait/derive, no
+  `dreamvm_native` Erlang module, no boundary-marker term exist yet); the
+  `get_state` control-message seam is the `$gen_call` round trip
+  (`Delivery::Call{from: ReplyTo}` -> `handle_call` -> `reply_gen_call`).
+  LAYERING-HOME PROPOSAL (the flagged E2 review item): `dreamvm-bif-erlang`
+  is L6 and can reach `dreamvm-nif` (L5, `dangling_imports`) +
+  `dreamvm-resources` (L5, `build_info`/`resource_info`) downward, but NOT
+  `dreamvm-code-server` (L7, `observed_nif_interceptions`) nor
+  `dreamvm-sched` (L7, `rust_hosts` enumeration) upward. So the parts of
+  `native_info/*` that need L7 data must be homed as interpreter-level
+  runtime-BIF interceptions in `dreamvm-interp` (L7), exactly where
+  `dispatch/runtime_system_info.rs` already implements `erlang:system_info/1`
+  over code-server + scheduler snapshots. `resource_info`/`build_info`/
+  `blocking_pool_info` stay in `dreamvm-bif-erlang` (L6) -- they need only
+  L5/L6 data. This split mirrors the existing system_info precedent; no new
+  crate, no layer violation.
 - **E4 `mix dream.build` sugar** -- after the wrapper pattern is proven
   twice. [S]
 - **E6 The lint pack** (`13-lints.md`): the Tier-A syn-based scanner
