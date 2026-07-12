@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "The #[derive(Decode, DecodeRef, Encode)] codec macros for dreamvm-nif: structs default map-shaped, enums default tagged-tuple, #[term(tuple, tag=..)] records, #[term(untagged)] decode-only unions, Option<T> field-addition tolerance. The macro arm of the v0.8 interop codec (ADR 0025 NIF-2)."
+description = "Derive macros for DREAM's Rust-to-BEAM codec, messaging, resources, imports, and application config"
 
 [lib]
 proc-macro = true
@@ -13,6 +13,7 @@ proc-macro = true
 syn = { workspace = true }
 quote = { workspace = true }
 proc-macro2 = { workspace = true }
+proc-macro-crate = { workspace = true }
 
 [lints]
 workspace = true

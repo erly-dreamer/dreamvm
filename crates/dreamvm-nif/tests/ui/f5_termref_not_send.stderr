@@ -6,7 +6,7 @@ error[E0277]: `*const ()` cannot be sent between threads safely
    |     |
    |     required by a bound introduced by this call
    |
-   = help: within `TermRef<'_>`, the trait `Send` is not implemented for `*const ()`
+   = help: within `TermRef<'_>`, the trait `std::marker::Send` is not implemented for `*const ()`
 note: required because it appears within the type `PhantomData<*const ()>`
   --> $RUST/core/src/marker.rs
 note: required because it appears within the type `TermRef<'_>`

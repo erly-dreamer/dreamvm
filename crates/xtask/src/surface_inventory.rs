@@ -23,10 +23,10 @@
 //!    and it carries the tier inline.
 //!
 //! 3. **The Rust SDK surface** -- a `syn` parse of `dreamvm-native/src/lib.rs`:
-//!    each `pub mod`, the `**Stability: …**` tier in its header, and the items it
-//!    re-exports. `dreamvm-native` is pure assembly (it defines nothing), so its
+//!    each author-facing `pub mod`, the `**Stability: …**` tier in its header, and the items it
+//!    re-exports. `dreamvm-native`'s author surface is pure assembly, so its
 //!    re-export tree IS the author surface and the crate each item comes from IS
-//!    its owning subsystem.
+//!    its owning subsystem. Doc-hidden macro plumbing is excluded.
 //!
 //!    The PRELUDE LAW is enforced here (`enforce_prelude_is_the_union`): the
 //!    prelude must be exactly the union of the tiered modules. A generator can
@@ -48,7 +48,7 @@
 //! scan alone (no registry oracle behind it). Everything under `dreamvm:*` and
 //! `dreamvm_dist:*` lives in `dreamvm-bif-erlang`, which IS linked.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -81,7 +81,7 @@ struct BeamVerb {
 
 /// One re-exported item on the Rust SDK surface. There is no `in_prelude` flag:
 /// the prelude LAW (see [`enforce_prelude_is_the_union`]) makes it always true.
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct RustItem {
     name: String,
     /// The crate it is re-exported FROM -- the owning subsystem.
@@ -462,7 +462,10 @@ fn scan_sdk_surface(root: &Path) -> Result<Vec<SdkModule>, String> {
     let mut modules = Vec::new();
     for item in &parsed.items {
         let syn::Item::Mod(m) = item else { continue };
-        if m.ident == "prelude" || !matches!(m.vis, syn::Visibility::Public(_)) {
+        if m.ident == "prelude"
+            || !matches!(m.vis, syn::Visibility::Public(_))
+            || is_doc_hidden(&m.attrs)
+        {
             continue;
         }
         let name = m.ident.to_string();
@@ -474,10 +477,14 @@ fn scan_sdk_surface(root: &Path) -> Result<Vec<SdkModule>, String> {
                 TIERS.join(" | ")
             )
         })?;
-        let mut items: Vec<RustItem> = mod_reexports(m)
+        let exported: Vec<RustItem> = mod_reexports(m)
             .into_iter()
             .map(|(origin, name)| RustItem { name, origin })
             .collect();
+        // A trait and its derive macro intentionally share one author-facing
+        // name. The inventory counts names, not Rust namespaces; retain the
+        // runtime subsystem as owner when both are present.
+        let mut items = deduplicate_sdk_items(exported);
         items.sort();
         modules.push(SdkModule { name, tier, items });
     }
@@ -490,6 +497,30 @@ fn scan_sdk_surface(root: &Path) -> Result<Vec<SdkModule>, String> {
     }
     enforce_prelude_is_the_union(&modules, &prelude)?;
     Ok(modules)
+}
+
+fn deduplicate_sdk_items(exported: Vec<RustItem>) -> Vec<RustItem> {
+    let mut by_name: BTreeMap<String, RustItem> = BTreeMap::new();
+    for item in exported {
+        by_name
+            .entry(item.name.clone())
+            .and_modify(|current| {
+                if current.origin.ends_with("_derive") && !item.origin.ends_with("_derive") {
+                    *current = item.clone();
+                }
+            })
+            .or_insert(item);
+    }
+    by_name.into_values().collect()
+}
+
+fn is_doc_hidden(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path().is_ident("doc")
+            && attr
+                .parse_args::<syn::Ident>()
+                .is_ok_and(|ident| ident == "hidden")
+    })
 }
 
 /// Every `(origin_crate, exported_name)` a module's `pub use` statements carry.
@@ -610,9 +641,9 @@ fn render(verbs: &[BeamVerb], modules: &[SdkModule]) -> String {
     let _ = writeln!(s);
     let _ = writeln!(
         s,
-        "`dreamvm-native` is pure assembly: it defines nothing and re-exports the\n\
-         landed author surface, so the crate an item comes FROM is the subsystem\n\
-         that owns it."
+        "`dreamvm-native` assembles its author surface from re-exports, so the\n\
+         crate an item comes FROM is the subsystem that owns it. Doc-hidden\n\
+         macro plumbing is not part of this inventory."
     );
     let _ = writeln!(s);
     let _ = writeln!(
@@ -775,6 +806,36 @@ mod tests {
             fn f() {}
         };
         assert_eq!(doc_tier(&bif.attrs).as_deref(), Some("experimental"));
+    }
+
+    #[test]
+    fn doc_hidden_modules_are_not_author_surface() {
+        let module: syn::ItemMod = syn::parse_quote! {
+            #[doc(hidden)]
+            pub mod __private {}
+        };
+        assert!(is_doc_hidden(&module.attrs));
+    }
+
+    #[test]
+    fn trait_and_derive_macro_count_as_one_sdk_name() {
+        let items = deduplicate_sdk_items(vec![
+            RustItem {
+                name: "Encode".to_owned(),
+                origin: "dreamvm_nif_derive".to_owned(),
+            },
+            RustItem {
+                name: "Encode".to_owned(),
+                origin: "dreamvm_nif".to_owned(),
+            },
+        ]);
+        assert_eq!(
+            items,
+            vec![RustItem {
+                name: "Encode".to_owned(),
+                origin: "dreamvm_nif".to_owned(),
+            }]
+        );
     }
 
     /// An untagged verb is not silently tiered -- it has NO tier, which is what

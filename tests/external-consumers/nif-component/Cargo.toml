@@ -1,0 +1,8 @@
+[package]
+name = "nif-component-consumer"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+codec = { package = "dreamvm-nif", path = "../../../crates/dreamvm-nif" }

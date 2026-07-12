@@ -4,12 +4,16 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "The DREAM native SDK: ONE dependency giving a Rust author the whole Erlang/OTP interop surface -- codec, messaging, Env/poles, and the gen_server/supervisor process homes -- through a curated prelude (v0.8 C3b)."
+description = "DREAM's Rust SDK for terms, messaging, native processes, supervision, and embedding"
 
 [dependencies]
 # The typed conversion codec (TermRef / Decode / DecodeRef / Encode + derives /
 # Bytes / ConvError / BigInt / IoData) and the resource re-exports.
 dreamvm-nif = { path = "../dreamvm-nif" }
+# Facade-specific macro entry points. They generate paths through
+# `dreamvm-native` explicitly, so dev or target dependencies cannot redirect
+# expansions to an unavailable component crate.
+dreamvm-nif-derive = { path = "../dreamvm-nif-derive" }
 # The messaging vocabulary (Delivery / classify / ReplyTo / Request / Dest).
 dreamvm-messaging = { path = "../dreamvm-messaging" }
 # The native call context (Env + BifEnv + the suspend poles).

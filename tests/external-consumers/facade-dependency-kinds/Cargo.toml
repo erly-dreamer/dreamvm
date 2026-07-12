@@ -1,0 +1,11 @@
+[package]
+name = "facade-dependency-kinds"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+sdk = { package = "dreamvm-native", path = "../../../crates/dreamvm-native" }
+
+[dev-dependencies]
+codec = { package = "dreamvm-nif", path = "../../../crates/dreamvm-nif" }

@@ -45,6 +45,11 @@ static CACHE_DROPS: AtomicUsize = AtomicUsize::new(0);
 /// Fires when a dormant state is rebuilt into a working one.
 static RESUMES: AtomicUsize = AtomicUsize::new(0);
 
+fn exclusive_counters() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid atom")
 }
@@ -250,6 +255,7 @@ fn idle_for(sched: &mut Scheduler, ms: u64) {
 /// a no-op wearing a costume. Both are excluded here.
 #[test]
 fn an_idle_service_sheds_its_working_set_and_serves_the_next_call_from_a_rebuilt_one() {
+    let _counters = exclusive_counters();
     CACHE_DROPS.store(0, Ordering::SeqCst);
     RESUMES.store(0, Ordering::SeqCst);
 
@@ -310,6 +316,7 @@ fn an_idle_service_sheds_its_working_set_and_serves_the_next_call_from_a_rebuilt
 /// plumb the policy straight through from config without branching.
 #[test]
 fn hibernate_after_never_means_never() {
+    let _counters = exclusive_counters();
     CACHE_DROPS.store(0, Ordering::SeqCst);
     RESUMES.store(0, Ordering::SeqCst);
 

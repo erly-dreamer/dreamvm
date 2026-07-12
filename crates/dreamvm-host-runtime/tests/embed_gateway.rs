@@ -23,6 +23,11 @@ use erly_genserver_core::{CallReply, CastReply, GenServer, InfoReply};
 use erly_node_substrate::GenCallEnvelope;
 use erly_symbols::Atom;
 
+fn exclusive_vm() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid atom")
 }
@@ -87,6 +92,7 @@ struct SumReq {
 /// serve a typed call end-to-end, stop -- entirely through the `Dream` surface.
 #[test]
 fn embedded_dream_serves_a_native_gen_server_call_end_to_end() {
+    let _vm = exclusive_vm();
     let dream = Dream::start(DreamConfig::headless()).expect("headless boot");
 
     // Spawn the service on the running VM off the caller thread, through the Node.
@@ -114,30 +120,39 @@ fn embedded_dream_serves_a_native_gen_server_call_end_to_end() {
 
 /// The host-lends-a-runtime mode: DREAM's tasks ride the caller's tokio runtime
 /// (`.tokio_handle(...)`) instead of DREAM building its own. Same call, served.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn embedded_dream_on_a_lent_runtime_serves_a_call() {
-    let dream =
-        Dream::start(DreamConfig::headless().tokio_handle(tokio::runtime::Handle::current()))
-            .expect("headless boot on a lent runtime");
+#[test]
+fn embedded_dream_on_a_lent_runtime_serves_a_call() {
+    let _vm = exclusive_vm();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("test runtime");
 
-    // Spawning + call_blocking park the calling thread, so run them off the async
-    // worker via spawn_blocking (the lent runtime keeps driving the VM meanwhile).
-    let reply = tokio::task::spawn_blocking(move || {
-        dream
-            .node()
-            .spawn_gen_server::<Sum>(atom("sum"), EtfTerm::Nil)
-            .expect("spawn sum");
-        let r: i64 = dream
-            .node()
-            .call_blocking(atom("sum"), SumReq { a: 40, b: 2 })
-            .expect("call sum");
-        dream.stop();
-        r
-    })
-    .await
-    .expect("blocking task joins");
+    runtime.block_on(async {
+        let dream =
+            Dream::start(DreamConfig::headless().tokio_handle(tokio::runtime::Handle::current()))
+                .expect("headless boot on a lent runtime");
 
-    assert_eq!(reply, 42);
+        // Spawning + call_blocking park the calling thread, so run them off the
+        // async worker while the lent runtime keeps driving the VM.
+        let reply = tokio::task::spawn_blocking(move || {
+            dream
+                .node()
+                .spawn_gen_server::<Sum>(atom("sum"), EtfTerm::Nil)
+                .expect("spawn sum");
+            let reply: i64 = dream
+                .node()
+                .call_blocking(atom("sum"), SumReq { a: 40, b: 2 })
+                .expect("call sum");
+            dream.stop();
+            reply
+        })
+        .await
+        .expect("blocking task joins");
+
+        assert_eq!(reply, 42);
+    });
 }
 
 /// Clean teardown: [`Dream::stop`] joins the scheduler thread synchronously, so
@@ -147,6 +162,8 @@ async fn embedded_dream_on_a_lent_runtime_serves_a_call() {
 #[cfg(target_os = "linux")]
 #[test]
 fn start_stop_round_trip_leaks_no_scheduler_thread() {
+    let _vm = exclusive_vm();
+
     fn headless_scheduler_threads() -> usize {
         // Linux caps a thread's `comm` at 15 chars, so the "dreamvm-headless"
         // thread name (16) is stored truncated to "dreamvm-headles".
@@ -211,6 +228,7 @@ fn start_stop_round_trip_leaks_no_scheduler_thread() {
 /// succeeds (the per-VM statics are quiescent again).
 #[test]
 fn second_concurrent_start_is_refused_then_permitted_after_stop() {
+    let _vm = exclusive_vm();
     let first = Dream::start(DreamConfig::headless()).expect("first boot");
 
     match Dream::start(DreamConfig::headless()) {

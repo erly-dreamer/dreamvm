@@ -62,7 +62,7 @@ inventory::collect!(NativeChildType);
 #[macro_export]
 macro_rules! register_native_gen_server {
     ($name:ident, $ty:ty) => {
-        ::inventory::submit! {
+        $crate::inventory::submit! {
             $crate::NativeChildType {
                 name: stringify!($name),
                 factory: |sched, name, init_args, rt| {
@@ -202,7 +202,7 @@ pub fn spawn_native_fiber<F: NativeFiber>(
 #[macro_export]
 macro_rules! register_native_fiber {
     ($name:ident, $ty:ty) => {
-        ::inventory::submit! {
+        $crate::inventory::submit! {
             $crate::NativeChildType {
                 name: stringify!($name),
                 factory: |sched, name, init_args, rt| {

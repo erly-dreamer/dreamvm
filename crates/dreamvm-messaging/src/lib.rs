@@ -69,3 +69,9 @@ pub use dreamvm_term::OffHeapTerm;
 /// associated `Reply` type. Re-exported from `dreamvm-nif-derive` so a protocol
 /// crate needs only `dreamvm-messaging` in scope.
 pub use dreamvm_nif_derive::Request;
+
+/// Trait-only path for facades that provide their own derive expansion.
+#[doc(hidden)]
+pub mod traits {
+    pub use super::request::Request;
+}

@@ -1,9 +1,8 @@
 # DREAM task runner
 #
-# `just gate`      -- fast pre-commit check. Covers the gates that
-#                     have actually failed post-commit: fmt-check,
-#                     clippy `-D warnings`, and the layer rule.
-#                     Run before every commit.
+# `just gate`      -- fast pre-commit check: formatting, clippy, architecture
+#                     and generated-surface checks, fixture provenance, trace
+#                     oracle, and the standalone Rust consumers.
 # `just check`     -- gate + fast tests (lib + integration). Catches
 #                     test regressions on the local-commit workflow
 #                     without the full preflight overhead (~10s).
@@ -11,8 +10,9 @@
 #                     nextest + doctests (cargo-nextest required), and
 #                     the full `just gate` integrity set (check-layers,
 #                     check-bif-duplicates, check-shim-callers,
-#                     check-compat-matrix, check-fixture-provenance). Run
-#                     before push or when in doubt. Delegates to
+#                     check-compat-matrix, surface inventory, fixture and trace
+#                     checks, and the external Rust consumers). Run before push
+#                     or when in doubt. Delegates to
 #                     `cargo xtask preflight`.
 # `just plt-check`: explicit release/nightly full DREAM-built PLT
 #                     dialyzer check. Too slow for routine preflight.
@@ -22,12 +22,13 @@
 # `just lint`      -- clippy `-D warnings` only (subset of `just gate`).
 # `just acceptance-test <binary> [filter]` -- run one acceptance test binary
 #                     against freshly built runtime and Phoenix artifacts.
+# `just check-sdk-consumer` -- compile the standalone Rust consumer fixtures.
 
 # Default recipe -- list recipes when `just` is invoked with no args.
 default:
     @just --list
 
-# Fast pre-commit gate: fmt-check + clippy + check-layers + check-bif-duplicates + check-shim-callers + check-compat-matrix + surface-inventory + check-fixture-provenance + check-trace-oracle.
+# Fast pre-commit gate. Keep this list in sync with xtask preflight.
 gate:
     cargo fmt --check --all
     cargo clippy --workspace --all-targets -- -D warnings
@@ -38,6 +39,7 @@ gate:
     cargo xtask surface-inventory
     cargo xtask check-fixture-provenance
     cargo xtask check-trace-oracle
+    cargo xtask check-sdk-consumer
 
 # Pre-commit + fast tests. Adds `cargo test --lib --tests` to `just gate`
 # so a BIF / registry / IR change that breaks an existing unit or integration
@@ -48,8 +50,7 @@ check: gate
     cargo test --workspace --lib --tests --quiet
 
 # Full local CI sweep: fmt-check, build, clippy, nextest + doctests, and the
-# full `just gate` integrity set (check-layers + check-bif-duplicates +
-# check-shim-callers + check-compat-matrix + check-fixture-provenance).
+# full `just gate` integrity set.
 # Requires cargo-nextest (`cargo install cargo-nextest`); see CLAUDE.md.
 preflight:
     cargo xtask preflight
@@ -76,6 +77,11 @@ fmt-check:
 # Clippy `-D warnings` only.
 lint:
     cargo clippy --workspace --all-targets -- -D warnings
+
+# Compile true external consumers. Their manifests deliberately cannot see the
+# root workspace's direct dependencies.
+check-sdk-consumer:
+    cargo xtask check-sdk-consumer
 
 # Run the full test suite.
 test:

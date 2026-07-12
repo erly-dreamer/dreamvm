@@ -1,0 +1,98 @@
+use sdk::prelude::*;
+
+#[derive(Clone, Debug, Decode, Encode, Request)]
+#[term(tuple)]
+#[reply(Pong)]
+pub struct Ping {
+    pub sequence: u64,
+}
+
+#[derive(Clone, Debug, Decode, Encode, Inspect)]
+#[term(tuple)]
+pub struct Pong {
+    pub sequence: u64,
+}
+
+#[derive(Debug, DecodeRef)]
+pub struct BorrowedLabel<'a> {
+    pub label: &'a str,
+}
+
+#[beam_module("erlang")]
+pub mod beam {
+    #[import]
+    fn length(value: Vec<u64>) -> u64;
+}
+
+#[app_env("native_sdk_consumer")]
+pub mod config {
+    #[env]
+    fn pool_size() -> u64;
+}
+
+#[resource(name = "native_sdk_consumer_cache")]
+pub struct Cache;
+
+pub fn erase_cache(resource: &Resource<Cache>) -> ResourceRef {
+    resource.as_resource_ref()
+}
+
+pub fn read_cache(resource: &Resource<Cache>) -> Result<(), ResourceError> {
+    resource.with_value(|_| ())
+}
+
+pub fn assert_resource_contract<T: ResourceState + NifResource>() {}
+
+pub struct Counter;
+
+impl TypedGenServer for Counter {
+    type State = u64;
+    type Call = Ping;
+    type Cast = Ping;
+    type Info = Ping;
+
+    fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
+        Ok(0)
+    }
+
+    fn handle_call(state: Self::State, request: Self::Call) -> TypedCallReply<Pong, Self::State> {
+        TypedCallReply::Reply {
+            reply: Pong {
+                sequence: request.sequence,
+            },
+            state: state + 1,
+        }
+    }
+
+    fn handle_cast(state: Self::State, _msg: Self::Cast) -> CastReply<Self::State> {
+        CastReply::Continue { state }
+    }
+
+    fn handle_info(state: Self::State, _msg: Self::Info) -> InfoReply<Self::State> {
+        InfoReply::Continue { state }
+    }
+
+    fn handle_foreign(state: Self::State, _term: TermRef<'_>) -> ForeignReply<Self::State> {
+        ForeignReply::Continue { state }
+    }
+}
+
+register_native_typed_gen_server!(native_sdk_counter, Counter);
+
+pub struct Watcher;
+
+impl NativeFiber for Watcher {
+    fn run(_fiber: &mut Fiber<'_>, _node: Node, _init_args: EtfTerm) -> Result<(), ExitReason> {
+        Ok(())
+    }
+}
+
+register_native_fiber!(native_sdk_watcher, Watcher);
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn test_facade_is_reachable() {
+        let _constructor = dreamvm_test::Vm::headless;
+    }
+}

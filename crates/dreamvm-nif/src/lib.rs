@@ -69,6 +69,8 @@
 //! cannot coexist). Bignum targets are `i128`/`u128`/[`BigInt`]; [`IoData`]
 //! is the decode-only iodata/iolist flatten target.
 
+extern crate self as dreamvm_nif;
+
 use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash;
 use std::marker::PhantomData;
@@ -116,6 +118,10 @@ pub use dreamvm_nif_derive::app_env;
 /// to submit its [`imports::BeamImportRegistration`] to the inventory set.
 #[doc(hidden)]
 pub use inventory;
+
+#[doc(hidden)]
+pub mod traits;
+pub use traits::{Decode, DecodeRef, Encode, Inspect};
 
 // ---------------------------------------------------------------------------
 // TermRef -- the borrowed view
@@ -275,90 +281,6 @@ impl<T: Encode + ?Sized> EncodeExt for T {}
 // ---------------------------------------------------------------------------
 // The traits
 // ---------------------------------------------------------------------------
-
-/// Decode an OWNED Rust value out of a [`TermRef`].
-///
-/// The tier-portable bound: owned outputs (`String`, `Vec<T>`, structs)
-/// carry no borrow, so a handler generic over `Decode` runs unchanged on
-/// the fiber, async, and thread tiers. Decode is pure: it reads the term,
-/// allocates only the owned value, and never grows the atom table.
-#[diagnostic::on_unimplemented(
-    message = "`{Self}` cannot be decoded from a term",
-    label = "not a `Decode` type",
-    note = "derive it with `#[derive(Decode)]`, or decode a type that already \
-            implements `Decode` (scalars, `String`, `Vec<u8>`, atoms, resources)"
-)]
-pub trait Decode: Sized {
-    /// Decode `t`, or report why it did not match this type.
-    fn decode(t: TermRef<'_>) -> Result<Self, ConvError>;
-}
-
-/// Decode a BORROWED value out of a [`TermRef`] -- the zero-copy fast path.
-///
-/// `'a` is the term's backing lifetime; a borrowing impl (`&'a [u8]`,
-/// `&'a str`) aliases the term's byte backing with **zero copy**. Honestly
-/// tier-bound: you can only borrow where a backing exists, and a borrow
-/// from a call slot cannot cross a suspend (the borrow law).
-#[diagnostic::on_unimplemented(
-    message = "`{Self}` cannot be decoded as a borrow from a term",
-    label = "not a `DecodeRef` type",
-    note = "`DecodeRef` is the zero-copy set (`&str`, `&[u8]`, and types whose \
-            fields all borrow); this type only produces owned values -- decode \
-            it with `Decode` instead"
-)]
-pub trait DecodeRef<'a>: Sized {
-    /// Decode `t` as a borrow of its backing, or report why it did not
-    /// match this type.
-    fn decode_ref(t: TermRef<'a>) -> Result<Self, ConvError>;
-}
-
-/// Encode a Rust value into the opaque [`TermBuilder`] sink.
-///
-/// Invoked by `send`/`reply`/`call` and the derives; authors rarely call it
-/// directly. Encoding allocates through the ambient per-slot arena.
-#[diagnostic::on_unimplemented(
-    message = "`{Self}` cannot be encoded into a term",
-    label = "not an `Encode` type",
-    note = "derive it with `#[derive(Encode)]`. Borrowed bytes (`&[u8]`, `&str`) \
-            are deliberately not encodable -- the copy must be visible: pass an \
-            owned `Vec<u8>` / `String` (`.to_vec()` / `.to_owned()`)"
-)]
-pub trait Encode {
-    /// Encode `self` into the sink. Must produce exactly one term.
-    fn encode(&self, b: &mut TermBuilder);
-
-    /// Encode `self` BY VALUE, consuming it. The owned-handoff seam
-    /// (`02-terms-and-codec.md`, B2 encode-legibility): an owned buffer type
-    /// (`Bytes`, `String`) overrides this to MOVE its storage into the term
-    /// arena instead of cloning under the `&self` [`encode`](Self::encode).
-    /// The default forwards to `encode` (correct for every type; the copy is
-    /// simply not elided), so a type opts into the move only when it owns a
-    /// buffer worth moving.
-    #[inline]
-    fn encode_owned(self, b: &mut TermBuilder)
-    where
-        Self: Sized,
-    {
-        self.encode(b)
-    }
-}
-
-/// Render a value's state as a map-shaped BEAM term on demand (v0.8 E3,
-/// `08-observability.md`) -- serving `dreamvm_native:get_state/1`, the crash
-/// dump, and any future frozen-process debugger from ONE rendering.
-///
-/// `#[derive(Inspect)]` renders a struct as `#{field => value}`, each value via
-/// its [`Encode`]; a field marked `#[inspect(redact)]` renders as the atom
-/// `'$redacted'` instead of its value. A service state that does NOT derive
-/// `Inspect` renders as the atom `'$opaque'` at the get_state boundary (the
-/// default of the service's `inspect_state` render hook -- stable Rust cannot
-/// auto-detect a trait impl at the generic render site, so opting a service into
-/// get_state is a one-line `inspect_state` override calling `self.inspect()`).
-/// All three sentinels are documented atoms: no lies, visibly.
-pub trait Inspect {
-    /// Render this value as a map-shaped term.
-    fn inspect(&self) -> Term;
-}
 
 /// Why a decode failed.
 ///
@@ -1143,6 +1065,8 @@ pub mod __private {
     use super::{ConvError, Decode, DecodeRef, Encode, TermBuilder, TermRef};
     use dreamvm_term::ReprView;
 
+    /// Re-exported for `#[resource]` when the macro comes through a facade.
+    pub use dreamvm_resources as resources;
     /// Re-exported so derive-generated code needs only `dreamvm-nif` as a dep.
     pub use dreamvm_term::Term;
 

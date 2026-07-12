@@ -6,7 +6,9 @@
 //!   cfg-gated harnesses the default clippy never compiles), test, the JIT
 //!   `unsafe-jit` stages, and the full `just gate` integrity set (check-layers,
 //!   check-bif-duplicates, check-shim-callers, check-compat-matrix,
-//!   check-fixture-provenance).
+//!   surface-inventory, fixture/oracle checks, and the external Rust consumers).
+//! - `check-sdk-consumer` -- compile the standalone crate that exercises
+//!   `dreamvm-native` with no direct dependencies on implementation crates.
 //! - `check-layers`       -- enforce the layered-architecture rule (ADR 0001).
 //! - `gen-fixtures`       -- recompile `.beam` fixtures from sources under
 //!   `crates/dreamvm-test-fixtures/sources/` via the mise-pinned OTP toolchain
@@ -178,6 +180,7 @@ fn main() {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("preflight") => exit_on_err(cmd_preflight()),
+        Some("check-sdk-consumer") => exit_on_err(cmd_check_sdk_consumer()),
         Some("check-layers") => exit_on_err(cmd_check_layers()),
         Some("gen-fixtures") => {
             let force = args.any(|a| a == "--force");
@@ -257,6 +260,7 @@ fn usage() {
     eprintln!();
     eprintln!("subcommands:");
     eprintln!("  preflight         run the full local CI sweep");
+    eprintln!("  check-sdk-consumer compile the standalone Rust consumer fixtures");
     eprintln!("  check-layers      enforce the layered-architecture rule");
     eprintln!("  gen-fixtures      recompile .beam fixtures via the mise-pinned OTP");
     eprintln!("  gen-bif-oracle     regenerate the BIF oracle from pinned OTP (full)");
@@ -411,6 +415,11 @@ fn cmd_preflight() -> Result<(), String> {
         // perf cost worth chasing.
         ("test (nextest)", &["nextest", "run", "--workspace"], None),
         ("doctest", &["test", "--workspace", "--doc"], None),
+        (
+            "external Rust consumers",
+            &["xtask", "check-sdk-consumer"],
+            None,
+        ),
         // The dreamvm-jit-cranelift execution path (execute_jit, shims) and
         // its interp-vs-JIT equivalence tests sit behind the `unsafe-jit`
         // feature, which is off by default (ADR 0009). The workspace stages
@@ -530,6 +539,137 @@ fn cmd_preflight() -> Result<(), String> {
         "preflight: all required gates green ({:.1}s total)",
         total_start.elapsed().as_secs_f32()
     );
+    Ok(())
+}
+
+fn cmd_check_sdk_consumer() -> Result<(), String> {
+    let root = MetadataCommand::new()
+        .no_deps()
+        .exec()
+        .map_err(|error| format!("could not read workspace metadata: {error}"))?;
+    let manifest = root
+        .workspace_root
+        .join("tests/external-consumers/Cargo.toml");
+
+    let fixture = MetadataCommand::new()
+        .manifest_path(&manifest)
+        .no_deps()
+        .exec()
+        .map_err(|error| format!("could not read external consumer metadata: {error}"))?;
+    let native = fixture
+        .packages
+        .iter()
+        .find(|package| package.name.as_str() == "native-sdk-consumer")
+        .ok_or_else(|| "external consumers must include native-sdk-consumer".to_owned())?;
+    let nif = fixture
+        .packages
+        .iter()
+        .find(|package| package.name.as_str() == "nif-component-consumer")
+        .ok_or_else(|| "external consumers must include nif-component-consumer".to_owned())?;
+    let dependency_kinds = fixture
+        .packages
+        .iter()
+        .find(|package| package.name.as_str() == "facade-dependency-kinds")
+        .ok_or_else(|| "external consumers must include facade-dependency-kinds".to_owned())?;
+
+    let dependencies = |package: &cargo_metadata::Package| {
+        package
+            .dependencies
+            .iter()
+            .map(|dependency| (dependency.name.to_string(), dependency.kind))
+            .collect::<HashSet<_>>()
+    };
+    let native_dependencies = dependencies(native);
+    let expected_native = HashSet::from([
+        ("dreamvm-native".to_owned(), DependencyKind::Normal),
+        ("dreamvm-test".to_owned(), DependencyKind::Development),
+    ]);
+    if native_dependencies != expected_native {
+        return Err(format!(
+            "native SDK consumer dependencies must be exactly dreamvm-native plus the dreamvm-test dev dependency; found {native_dependencies:?}"
+        ));
+    }
+    if native
+        .dependencies
+        .iter()
+        .find(|dependency| dependency.name == "dreamvm-native")
+        .and_then(|dependency| dependency.rename.as_deref())
+        != Some("sdk")
+    {
+        return Err("native SDK fixture must exercise a renamed facade dependency".to_owned());
+    }
+    let nif_dependencies = dependencies(nif);
+    let expected_nif = HashSet::from([("dreamvm-nif".to_owned(), DependencyKind::Normal)]);
+    if nif_dependencies != expected_nif {
+        return Err(format!(
+            "NIF component consumer must depend only on dreamvm-nif; found {nif_dependencies:?}"
+        ));
+    }
+    if nif
+        .dependencies
+        .iter()
+        .find(|dependency| dependency.name == "dreamvm-nif")
+        .and_then(|dependency| dependency.rename.as_deref())
+        != Some("codec")
+    {
+        return Err("NIF fixture must exercise a renamed component dependency".to_owned());
+    }
+
+    let kind_dependencies = dependencies(dependency_kinds);
+    let expected_kinds = HashSet::from([
+        ("dreamvm-native".to_owned(), DependencyKind::Normal),
+        ("dreamvm-nif".to_owned(), DependencyKind::Development),
+    ]);
+    if kind_dependencies != expected_kinds {
+        return Err(format!(
+            "dependency-kind fixture must pair the normal facade with a dev-only component; found {kind_dependencies:?}"
+        ));
+    }
+
+    // Compile this library without dev dependencies first. The fixture exists
+    // to catch macros accidentally resolving through its dev-only component.
+    let normal_build = Command::new("cargo")
+        .current_dir(&root.workspace_root)
+        .env("CARGO_TARGET_DIR", root.target_directory.as_str())
+        .args([
+            "check",
+            "--frozen",
+            "--manifest-path",
+            manifest.as_str(),
+            "-p",
+            "facade-dependency-kinds",
+            "--lib",
+        ])
+        .status()
+        .map_err(|error| format!("failed to check normal facade dependencies: {error}"))?;
+    if !normal_build.success() {
+        return Err(format!(
+            "normal facade dependency check failed (exit {})",
+            normal_build.code().unwrap_or(-1)
+        ));
+    }
+
+    let status = Command::new("cargo")
+        .current_dir(&root.workspace_root)
+        .env("CARGO_TARGET_DIR", root.target_directory.as_str())
+        .args([
+            "test",
+            "--frozen",
+            "--manifest-path",
+            manifest.as_str(),
+            "--workspace",
+            "--all-targets",
+        ])
+        .status()
+        .map_err(|error| format!("failed to run external consumer check: {error}"))?;
+    if !status.success() {
+        return Err(format!(
+            "external consumer check failed (exit {})",
+            status.code().unwrap_or(-1)
+        ));
+    }
+
+    eprintln!("check-sdk-consumer: ok");
     Ok(())
 }
 

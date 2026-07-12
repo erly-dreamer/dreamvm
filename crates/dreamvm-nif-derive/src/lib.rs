@@ -32,12 +32,90 @@
 //! invariant holds in generated code exactly as in the hand impls.
 
 use proc_macro::TokenStream;
+use proc_macro_crate::{FoundCrate, crate_name};
 use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
 use syn::{
     Data, DeriveInput, Fields, ForeignItemFn, GenericParam, Ident, Lifetime, LifetimeParam, LitStr,
     ReturnType, Token, Type, Visibility, parse_macro_input, spanned::Spanned,
 };
+
+#[derive(Clone, Copy)]
+enum SdkComponent {
+    Nif,
+    Messaging,
+    Resources,
+}
+
+#[derive(Clone, Copy)]
+enum ExpansionTarget {
+    Component,
+    NativeFacade,
+}
+
+/// Resolve a generated-code path through `dreamvm-native` when the caller uses
+/// the SDK facade, falling back to the component crate for direct consumers.
+/// `proc-macro-crate` also preserves Cargo dependency renames.
+fn sdk_component_path(component: SdkComponent, target: ExpansionTarget) -> TokenStream2 {
+    if matches!(target, ExpansionTarget::NativeFacade) {
+        let facade = crate_name("dreamvm-native")
+            .map(|found| found_crate_path(found, "dreamvm_native"))
+            .unwrap_or_else(|_| quote!(::dreamvm_native));
+        return match component {
+            SdkComponent::Nif => quote!(#facade::__private::nif),
+            SdkComponent::Messaging => quote!(#facade::__private::messaging),
+            SdkComponent::Resources => quote!(#facade::__private::resources),
+        };
+    }
+
+    let direct = match component {
+        SdkComponent::Nif => crate_name("dreamvm-nif")
+            .ok()
+            .map(|found| found_crate_path(found, "dreamvm_nif")),
+        SdkComponent::Messaging => crate_name("dreamvm-messaging")
+            .ok()
+            .map(|found| found_crate_path(found, "dreamvm_messaging")),
+        // `#[resource]` is re-exported by dreamvm-nif, which owns the supported
+        // component facade for resources.
+        SdkComponent::Resources => crate_name("dreamvm-nif")
+            .ok()
+            .map(|found| {
+                let nif = found_crate_path(found, "dreamvm_nif");
+                quote!(#nif::__private::resources)
+            })
+            .or_else(|| {
+                crate_name("dreamvm-resources")
+                    .ok()
+                    .map(|found| found_crate_path(found, "dreamvm_resources"))
+            }),
+    };
+    if let Some(direct) = direct {
+        return direct;
+    }
+
+    let (package, canonical) = match component {
+        SdkComponent::Nif => ("dreamvm-nif", "dreamvm_nif"),
+        SdkComponent::Messaging => ("dreamvm-messaging", "dreamvm_messaging"),
+        SdkComponent::Resources => ("dreamvm-resources", "dreamvm_resources"),
+    };
+    crate_name(package)
+        .map(|found| found_crate_path(found, canonical))
+        .unwrap_or_else(|_| {
+            let ident = Ident::new(canonical, Span::call_site());
+            quote!(::#ident)
+        })
+}
+
+fn found_crate_path(found: FoundCrate, canonical: &str) -> TokenStream2 {
+    let name = match found {
+        // Integration tests of a package are separate crates, so `crate` is
+        // wrong there. Each component crate exposes its canonical self alias.
+        FoundCrate::Itself => canonical.to_owned(),
+        FoundCrate::Name(name) => name,
+    };
+    let ident = Ident::new(&name, Span::call_site());
+    quote!(::#ident)
+}
 
 /// Parsed `#[term(...)]` options on a container, field, or variant. Not every
 /// option is meaningful in every position; the expansion reads the ones it
@@ -118,7 +196,7 @@ fn option_inner(ty: &Type) -> Option<&Type> {
 
 /// Add `T: <trait>` to every type param so a generic protocol type
 /// (`Envelope<T>`) derives without the author repeating the bound. `trait_toks`
-/// is e.g. `::dreamvm_nif::Encode` (or `DecodeRef<'a>`).
+/// is e.g. `dreamvm_nif::Encode` (or `DecodeRef<'a>`).
 fn bound_type_params(generics: &mut syn::Generics, trait_toks: &TokenStream2) {
     let idents: Vec<Ident> = generics.type_params().map(|tp| tp.ident.clone()).collect();
     if idents.is_empty() {
@@ -148,14 +226,25 @@ fn is_tuple_shaped(container: &TermAttrs, fields: &Fields) -> bool {
 #[proc_macro_derive(Encode, attributes(term))]
 pub fn derive_encode(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
-    expand_encode(input)
+    expand_encode(input, ExpansionTarget::Component)
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }
 
-fn expand_encode(input: DeriveInput) -> syn::Result<TokenStream2> {
+#[doc(hidden)]
+#[allow(non_snake_case)]
+#[proc_macro_derive(NativeEncode, attributes(term))]
+pub fn derive_native_encode(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    expand_encode(input, ExpansionTarget::NativeFacade)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+fn expand_encode(input: DeriveInput, target: ExpansionTarget) -> syn::Result<TokenStream2> {
     let ident = &input.ident;
     let container = parse_term_attrs(&input.attrs)?;
+    let nif_path = sdk_component_path(SdkComponent::Nif, target);
 
     if container.untagged {
         return Err(syn::Error::new_spanned(
@@ -169,7 +258,7 @@ fn expand_encode(input: DeriveInput) -> syn::Result<TokenStream2> {
     }
 
     let mut generics = input.generics.clone();
-    bound_type_params(&mut generics, &quote!(::dreamvm_nif::Encode));
+    bound_type_params(&mut generics, &quote!(dreamvm_nif::Encode));
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
 
     let body = match &input.data {
@@ -187,11 +276,16 @@ fn expand_encode(input: DeriveInput) -> syn::Result<TokenStream2> {
     };
 
     Ok(quote! {
-        impl #impl_generics ::dreamvm_nif::Encode for #ident #ty_generics #where_clause {
-            fn encode(&self, __b: &mut ::dreamvm_nif::TermBuilder) {
-                #body
+        const _: () = {
+            #[allow(unused_imports)]
+            use #nif_path as dreamvm_nif;
+
+            impl #impl_generics dreamvm_nif::Encode for #ident #ty_generics #where_clause {
+                fn encode(&self, __b: &mut dreamvm_nif::TermBuilder) {
+                    #body
+                }
             }
-        }
+        };
     })
 }
 
@@ -206,7 +300,7 @@ fn encode_struct_body(
             .tag
             .clone()
             .unwrap_or_else(|| to_snake_case(&ident.to_string()));
-        let mut elems = vec![quote! { ::dreamvm_nif::__private::atom(#tag) }];
+        let mut elems = vec![quote! { dreamvm_nif::__private::atom(#tag) }];
         for (i, f) in fields.iter().enumerate() {
             let access = match &f.ident {
                 Some(id) => quote!(&self.#id),
@@ -215,9 +309,9 @@ fn encode_struct_body(
                     quote!(&self.#idx)
                 }
             };
-            elems.push(quote! { ::dreamvm_nif::__private::encode(#access) });
+            elems.push(quote! { dreamvm_nif::__private::encode(#access) });
         }
-        Ok(quote! { __b.produce(::dreamvm_nif::__private::tuple(::std::vec![ #(#elems),* ])) })
+        Ok(quote! { __b.produce(dreamvm_nif::__private::tuple(::std::vec![ #(#elems),* ])) })
     } else {
         // struct -> map (default), with Option-field key omission.
         let mut pushes = Vec::new();
@@ -230,27 +324,27 @@ fn encode_struct_body(
                 pushes.push(quote! {
                     if let ::core::option::Option::Some(__v) = &self.#id {
                         __pairs.push((
-                            ::dreamvm_nif::__private::atom(#key),
-                            ::dreamvm_nif::__private::encode(__v),
+                            dreamvm_nif::__private::atom(#key),
+                            dreamvm_nif::__private::encode(__v),
                         ));
                     }
                 });
             } else {
                 pushes.push(quote! {
                     __pairs.push((
-                        ::dreamvm_nif::__private::atom(#key),
-                        ::dreamvm_nif::__private::encode(&self.#id),
+                        dreamvm_nif::__private::atom(#key),
+                        dreamvm_nif::__private::encode(&self.#id),
                     ));
                 });
             }
         }
         Ok(quote! {
             let mut __pairs: ::std::vec::Vec<(
-                ::dreamvm_nif::__private::Term,
-                ::dreamvm_nif::__private::Term,
+                dreamvm_nif::__private::Term,
+                dreamvm_nif::__private::Term,
             )> = ::std::vec::Vec::new();
             #(#pushes)*
-            __b.produce(::dreamvm_nif::__private::map(__pairs))
+            __b.produce(dreamvm_nif::__private::map(__pairs))
         })
     }
 }
@@ -267,13 +361,24 @@ fn encode_struct_body(
 #[proc_macro_derive(Inspect, attributes(inspect))]
 pub fn derive_inspect(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
-    expand_inspect(input)
+    expand_inspect(input, ExpansionTarget::Component)
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }
 
-fn expand_inspect(input: DeriveInput) -> syn::Result<TokenStream2> {
+#[doc(hidden)]
+#[allow(non_snake_case)]
+#[proc_macro_derive(NativeInspect, attributes(inspect))]
+pub fn derive_native_inspect(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    expand_inspect(input, ExpansionTarget::NativeFacade)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+fn expand_inspect(input: DeriveInput, target: ExpansionTarget) -> syn::Result<TokenStream2> {
     let ident = &input.ident;
+    let nif_path = sdk_component_path(SdkComponent::Nif, target);
 
     let fields = match &input.data {
         Data::Struct(s) => &s.fields,
@@ -300,7 +405,7 @@ fn expand_inspect(input: DeriveInput) -> syn::Result<TokenStream2> {
 
     // Non-redacted fields render via `Encode`, so bound the type params with it.
     let mut generics = input.generics.clone();
-    bound_type_params(&mut generics, &quote!(::dreamvm_nif::Encode));
+    bound_type_params(&mut generics, &quote!(dreamvm_nif::Encode));
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
 
     let mut pushes = Vec::new();
@@ -310,31 +415,36 @@ fn expand_inspect(input: DeriveInput) -> syn::Result<TokenStream2> {
         if field_inspect_redacts(&f.attrs)? {
             pushes.push(quote! {
                 __pairs.push((
-                    ::dreamvm_nif::__private::atom(#key),
-                    ::dreamvm_nif::__private::redacted(),
+                    dreamvm_nif::__private::atom(#key),
+                    dreamvm_nif::__private::redacted(),
                 ));
             });
         } else {
             pushes.push(quote! {
                 __pairs.push((
-                    ::dreamvm_nif::__private::atom(#key),
-                    ::dreamvm_nif::__private::encode(&self.#id),
+                    dreamvm_nif::__private::atom(#key),
+                    dreamvm_nif::__private::encode(&self.#id),
                 ));
             });
         }
     }
 
     Ok(quote! {
-        impl #impl_generics ::dreamvm_nif::Inspect for #ident #ty_generics #where_clause {
-            fn inspect(&self) -> ::dreamvm_nif::__private::Term {
-                let mut __pairs: ::std::vec::Vec<(
-                    ::dreamvm_nif::__private::Term,
-                    ::dreamvm_nif::__private::Term,
-                )> = ::std::vec::Vec::new();
-                #(#pushes)*
-                ::dreamvm_nif::__private::map(__pairs)
+        const _: () = {
+            #[allow(unused_imports)]
+            use #nif_path as dreamvm_nif;
+
+            impl #impl_generics dreamvm_nif::Inspect for #ident #ty_generics #where_clause {
+                fn inspect(&self) -> dreamvm_nif::__private::Term {
+                    let mut __pairs: ::std::vec::Vec<(
+                        dreamvm_nif::__private::Term,
+                        dreamvm_nif::__private::Term,
+                    )> = ::std::vec::Vec::new();
+                    #(#pushes)*
+                    dreamvm_nif::__private::map(__pairs)
+                }
             }
-        }
+        };
     })
 }
 
@@ -369,16 +479,16 @@ fn encode_enum_body(e: &syn::DataEnum) -> syn::Result<TokenStream2> {
 
         let arm = match &v.fields {
             Fields::Unit => quote! {
-                Self::#vid => ::dreamvm_nif::__private::atom(#tag),
+                Self::#vid => dreamvm_nif::__private::atom(#tag),
             },
             Fields::Unnamed(unnamed) => {
                 let binds: Vec<_> = (0..unnamed.unnamed.len())
                     .map(|i| format_ident!("__f{i}"))
                     .collect();
                 quote! {
-                    Self::#vid( #(#binds),* ) => ::dreamvm_nif::__private::tuple(::std::vec![
-                        ::dreamvm_nif::__private::atom(#tag),
-                        #( ::dreamvm_nif::__private::encode(#binds) ),*
+                    Self::#vid( #(#binds),* ) => dreamvm_nif::__private::tuple(::std::vec![
+                        dreamvm_nif::__private::atom(#tag),
+                        #( dreamvm_nif::__private::encode(#binds) ),*
                     ]),
                 }
             }
@@ -390,9 +500,9 @@ fn encode_enum_body(e: &syn::DataEnum) -> syn::Result<TokenStream2> {
                     .collect();
                 if vattrs.tuple {
                     quote! {
-                        Self::#vid { #(#ids),* } => ::dreamvm_nif::__private::tuple(::std::vec![
-                            ::dreamvm_nif::__private::atom(#tag),
-                            #( ::dreamvm_nif::__private::encode(#ids) ),*
+                        Self::#vid { #(#ids),* } => dreamvm_nif::__private::tuple(::std::vec![
+                            dreamvm_nif::__private::atom(#tag),
+                            #( dreamvm_nif::__private::encode(#ids) ),*
                         ]),
                     }
                 } else {
@@ -403,15 +513,15 @@ fn encode_enum_body(e: &syn::DataEnum) -> syn::Result<TokenStream2> {
                         let key = fattrs.rename.unwrap_or_else(|| id.to_string());
                         pairs.push(quote! {
                             (
-                                ::dreamvm_nif::__private::atom(#key),
-                                ::dreamvm_nif::__private::encode(#id),
+                                dreamvm_nif::__private::atom(#key),
+                                dreamvm_nif::__private::encode(#id),
                             )
                         });
                     }
                     quote! {
-                        Self::#vid { #(#ids),* } => ::dreamvm_nif::__private::tuple(::std::vec![
-                            ::dreamvm_nif::__private::atom(#tag),
-                            ::dreamvm_nif::__private::map(::std::vec![ #(#pairs),* ]),
+                        Self::#vid { #(#ids),* } => dreamvm_nif::__private::tuple(::std::vec![
+                            dreamvm_nif::__private::atom(#tag),
+                            dreamvm_nif::__private::map(::std::vec![ #(#pairs),* ]),
                         ]),
                     }
                 }
@@ -468,8 +578,8 @@ impl Mode {
     /// newtype payloads call the field type's decode directly).
     fn field_decode(self, ty: &Type, src: TokenStream2) -> TokenStream2 {
         match self {
-            Mode::Owned => quote!( <#ty as ::dreamvm_nif::Decode>::decode(#src) ),
-            Mode::Ref => quote!( <#ty as ::dreamvm_nif::DecodeRef>::decode_ref(#src) ),
+            Mode::Owned => quote!( <#ty as dreamvm_nif::Decode>::decode(#src) ),
+            Mode::Ref => quote!( <#ty as dreamvm_nif::DecodeRef>::decode_ref(#src) ),
         }
     }
 }
@@ -478,7 +588,17 @@ impl Mode {
 #[proc_macro_derive(Decode, attributes(term))]
 pub fn derive_decode(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
-    expand_decode(input, Mode::Owned)
+    expand_decode(input, Mode::Owned, ExpansionTarget::Component)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+#[doc(hidden)]
+#[allow(non_snake_case)]
+#[proc_macro_derive(NativeDecode, attributes(term))]
+pub fn derive_native_decode(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    expand_decode(input, Mode::Owned, ExpansionTarget::NativeFacade)
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }
@@ -489,14 +609,29 @@ pub fn derive_decode(input: TokenStream) -> TokenStream {
 #[proc_macro_derive(DecodeRef, attributes(term))]
 pub fn derive_decode_ref(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
-    expand_decode(input, Mode::Ref)
+    expand_decode(input, Mode::Ref, ExpansionTarget::Component)
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }
 
-fn expand_decode(input: DeriveInput, mode: Mode) -> syn::Result<TokenStream2> {
+#[doc(hidden)]
+#[allow(non_snake_case)]
+#[proc_macro_derive(NativeDecodeRef, attributes(term))]
+pub fn derive_native_decode_ref(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    expand_decode(input, Mode::Ref, ExpansionTarget::NativeFacade)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+fn expand_decode(
+    input: DeriveInput,
+    mode: Mode,
+    target: ExpansionTarget,
+) -> syn::Result<TokenStream2> {
     let ident = &input.ident;
     let container = parse_term_attrs(&input.attrs)?;
+    let nif_path = sdk_component_path(SdkComponent::Nif, target);
 
     // The source lifetime for DecodeRef: reuse the type's own (`Borrowed<'a>`
     // -> `impl<'a> DecodeRef<'a> for Borrowed<'a>`) or inject a fresh one.
@@ -512,8 +647,8 @@ fn expand_decode(input: DeriveInput, mode: Mode) -> syn::Result<TokenStream2> {
             .insert(0, GenericParam::Lifetime(LifetimeParam::new(life.clone())));
     }
     let trait_path = match mode {
-        Mode::Owned => quote!(::dreamvm_nif::Decode),
-        Mode::Ref => quote!(::dreamvm_nif::DecodeRef<#life>),
+        Mode::Owned => quote!(dreamvm_nif::Decode),
+        Mode::Ref => quote!(dreamvm_nif::DecodeRef<#life>),
     };
     bound_type_params(&mut impl_generics_src, &trait_path);
 
@@ -524,8 +659,8 @@ fn expand_decode(input: DeriveInput, mode: Mode) -> syn::Result<TokenStream2> {
         Mode::Ref => quote!(decode_ref),
     };
     let arg_ty = match mode {
-        Mode::Owned => quote!(::dreamvm_nif::TermRef<'_>),
-        Mode::Ref => quote!(::dreamvm_nif::TermRef<#life>),
+        Mode::Owned => quote!(dreamvm_nif::TermRef<'_>),
+        Mode::Ref => quote!(dreamvm_nif::TermRef<#life>),
     };
 
     let body = match &input.data {
@@ -546,14 +681,19 @@ fn expand_decode(input: DeriveInput, mode: Mode) -> syn::Result<TokenStream2> {
     };
 
     Ok(quote! {
-        impl #impl_generics #trait_path for #ident #ty_generics #where_clause {
-            fn #method(
-                __t: #arg_ty,
-            ) -> ::core::result::Result<Self, ::dreamvm_nif::ConvError> {
-                let __term: &::dreamvm_nif::__private::Term = __t.raw();
-                #body
+        const _: () = {
+            #[allow(unused_imports)]
+            use #nif_path as dreamvm_nif;
+
+            impl #impl_generics #trait_path for #ident #ty_generics #where_clause {
+                fn #method(
+                    __t: #arg_ty,
+                ) -> ::core::result::Result<Self, dreamvm_nif::ConvError> {
+                    let __term: &dreamvm_nif::__private::Term = __t.raw();
+                    #body
+                }
             }
-        }
+        };
     })
 }
 
@@ -574,7 +714,7 @@ fn decode_struct_body(
         let mut inits = Vec::new();
         for (i, f) in fields.iter().enumerate() {
             let pos = i + 1;
-            let dec = quote! { ::dreamvm_nif::__private::#elem_helper(__elems, #pos)? };
+            let dec = quote! { dreamvm_nif::__private::#elem_helper(__elems, #pos)? };
             match &f.ident {
                 Some(id) => inits.push(quote!( #id: #dec )),
                 None => inits.push(dec),
@@ -586,12 +726,12 @@ fn decode_struct_body(
             quote!( Self( #(#inits),* ) )
         };
         Ok(quote! {
-            let __elems = ::dreamvm_nif::__private::tuple_of_arity(__term, #arity)?;
-            if ::dreamvm_nif::__private::tag_name(&__elems[0])
+            let __elems = dreamvm_nif::__private::tuple_of_arity(__term, #arity)?;
+            if dreamvm_nif::__private::tag_name(&__elems[0])
                 != ::core::option::Option::Some(#tag)
             {
                 return ::core::result::Result::Err(
-                    ::dreamvm_nif::ConvError::WrongType { expected: #tag },
+                    dreamvm_nif::ConvError::WrongType { expected: #tag },
                 );
             }
             ::core::result::Result::Ok(#ctor)
@@ -605,13 +745,13 @@ fn decode_struct_body(
             let key = attrs.rename.unwrap_or_else(|| id.to_string());
             let getter = if option_inner(&f.ty).is_some() {
                 let helper = mode.opt_helper();
-                quote! { ::dreamvm_nif::__private::#helper(__term, #key)? }
+                quote! { dreamvm_nif::__private::#helper(__term, #key)? }
             } else if attrs.default {
                 let helper = mode.default_helper();
-                quote! { ::dreamvm_nif::__private::#helper(__term, #key)? }
+                quote! { dreamvm_nif::__private::#helper(__term, #key)? }
             } else {
                 let helper = mode.req_helper();
-                quote! { ::dreamvm_nif::__private::#helper(__term, #key)? }
+                quote! { dreamvm_nif::__private::#helper(__term, #key)? }
             };
             inits.push(quote!( #id: #getter ));
         }
@@ -646,12 +786,12 @@ fn decode_enum_body(
                 let arity = n + 1;
                 let inits = (0..n).map(|i| {
                     let idx = i + 1;
-                    quote! { ::dreamvm_nif::__private::#elem_helper(__elems, #idx)? }
+                    quote! { dreamvm_nif::__private::#elem_helper(__elems, #idx)? }
                 });
                 tuple_arms.push(quote! {
                     #tag => {
                         let __elems =
-                            ::dreamvm_nif::__private::tuple_of_arity(__term, #arity)?;
+                            dreamvm_nif::__private::tuple_of_arity(__term, #arity)?;
                         return ::core::result::Result::Ok(Self::#vid( #(#inits),* ));
                     }
                 });
@@ -663,12 +803,12 @@ fn decode_enum_body(
                     let inits = named.named.iter().enumerate().map(|(i, f)| {
                         let id = f.ident.as_ref().unwrap();
                         let idx = i + 1;
-                        quote! { #id: ::dreamvm_nif::__private::#elem_helper(__elems, #idx)? }
+                        quote! { #id: dreamvm_nif::__private::#elem_helper(__elems, #idx)? }
                     });
                     tuple_arms.push(quote! {
                         #tag => {
                             let __elems =
-                                ::dreamvm_nif::__private::tuple_of_arity(__term, #arity)?;
+                                dreamvm_nif::__private::tuple_of_arity(__term, #arity)?;
                             return ::core::result::Result::Ok(Self::#vid { #(#inits),* });
                         }
                     });
@@ -679,16 +819,16 @@ fn decode_enum_body(
                         let fattrs = parse_term_attrs(&f.attrs)?;
                         let key = fattrs.rename.unwrap_or_else(|| id.to_string());
                         let getter = if fattrs.default {
-                            quote! { ::dreamvm_nif::__private::#default_helper(__payload, #key)? }
+                            quote! { dreamvm_nif::__private::#default_helper(__payload, #key)? }
                         } else {
-                            quote! { ::dreamvm_nif::__private::#req_helper(__payload, #key)? }
+                            quote! { dreamvm_nif::__private::#req_helper(__payload, #key)? }
                         };
                         inits.push(quote!( #id: #getter ));
                     }
                     tuple_arms.push(quote! {
                         #tag => {
                             let __elems =
-                                ::dreamvm_nif::__private::tuple_of_arity(__term, 2usize)?;
+                                dreamvm_nif::__private::tuple_of_arity(__term, 2usize)?;
                             let __payload = &__elems[1];
                             return ::core::result::Result::Ok(Self::#vid { #(#inits),* });
                         }
@@ -701,7 +841,7 @@ fn decode_enum_body(
     Ok(quote! {
         // Unit variants arrive as a bare atom.
         if let ::core::option::Option::Some(__tag) =
-            ::dreamvm_nif::__private::tag_name(__term)
+            dreamvm_nif::__private::tag_name(__term)
         {
             match __tag {
                 #(#unit_arms)*
@@ -710,14 +850,14 @@ fn decode_enum_body(
         }
         // Non-unit variants arrive as {tag, ..}.
         if let ::core::option::Option::Some(__tag) =
-            ::dreamvm_nif::__private::tuple_tag(__term)
+            dreamvm_nif::__private::tuple_tag(__term)
         {
             match __tag {
                 #(#tuple_arms)*
                 _ => {}
             }
         }
-        ::core::result::Result::Err(::dreamvm_nif::ConvError::UnknownVariant)
+        ::core::result::Result::Err(dreamvm_nif::ConvError::UnknownVariant)
     })
 }
 
@@ -754,7 +894,7 @@ fn decode_untagged_body(
     }
     Ok(quote! {
         #(#tries)*
-        ::core::result::Result::Err(::dreamvm_nif::ConvError::UnknownVariant)
+        ::core::result::Result::Err(dreamvm_nif::ConvError::UnknownVariant)
     })
 }
 
@@ -774,19 +914,30 @@ fn decode_untagged_body(
 ///
 /// `Request` itself requires `Self: Encode` and `Reply: Encode + Decode`
 /// (`04-messaging.md`); those bounds are the author's own derives -- this macro
-/// only writes the associated-type binding. The `Request` trait lives in
-/// `dreamvm-messaging`; the generated impl names it by path, so a protocol
-/// crate needs `dreamvm-messaging` in scope (it re-exports this derive).
+/// only writes the associated-type binding. Generated code resolves through
+/// `dreamvm-native` when the derive comes from the SDK facade, or through
+/// `dreamvm-messaging` for callers using the component crate directly.
 #[proc_macro_derive(Request, attributes(reply))]
 pub fn derive_request(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
-    expand_request(input)
+    expand_request(input, ExpansionTarget::Component)
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }
 
-fn expand_request(input: DeriveInput) -> syn::Result<TokenStream2> {
+#[doc(hidden)]
+#[allow(non_snake_case)]
+#[proc_macro_derive(NativeRequest, attributes(reply))]
+pub fn derive_native_request(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    expand_request(input, ExpansionTarget::NativeFacade)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+fn expand_request(input: DeriveInput, target: ExpansionTarget) -> syn::Result<TokenStream2> {
     let ident = &input.ident;
+    let messaging_path = sdk_component_path(SdkComponent::Messaging, target);
 
     // Exactly one `#[reply(Type)]` names the associated reply type.
     let mut reply_ty: Option<Type> = None;
@@ -812,9 +963,14 @@ fn expand_request(input: DeriveInput) -> syn::Result<TokenStream2> {
 
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     Ok(quote! {
-        impl #impl_generics ::dreamvm_messaging::Request for #ident #ty_generics #where_clause {
-            type Reply = #reply_ty;
-        }
+        const _: () = {
+            #[allow(unused_imports)]
+            use #messaging_path as dreamvm_messaging;
+
+            impl #impl_generics dreamvm_messaging::Request for #ident #ty_generics #where_clause {
+                type Reply = #reply_ty;
+            }
+        };
     })
 }
 
@@ -834,8 +990,9 @@ fn expand_request(input: DeriveInput) -> syn::Result<TokenStream2> {
 /// separate [`OnOwnerDown`] trait by hand (its body is application logic, not
 /// boilerplate) and is created via `Resource::new_owned`.
 ///
-/// Requires `dreamvm-resources` in scope (the emitted impl names
-/// `::dreamvm_resources::...`); resource-holding BIF crates already depend on it.
+/// Generated code resolves through `dreamvm-native` when the attribute comes
+/// from the SDK facade. Component-crate users can continue to depend on
+/// `dreamvm-resources` directly.
 ///
 /// [`NifResource`]: ../dreamvm_resources/trait.NifResource.html
 /// [`OnOwnerDown`]: ../dreamvm_resources/trait.OnOwnerDown.html
@@ -843,7 +1000,17 @@ fn expand_request(input: DeriveInput) -> syn::Result<TokenStream2> {
 pub fn resource(attr: TokenStream, item: TokenStream) -> TokenStream {
     let input = parse_macro_input!(item as DeriveInput);
     let args = proc_macro2::TokenStream::from(attr);
-    expand_resource(input, args)
+    expand_resource(input, args, ExpansionTarget::Component)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+#[doc(hidden)]
+#[proc_macro_attribute]
+pub fn native_resource(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(item as DeriveInput);
+    let args = proc_macro2::TokenStream::from(attr);
+    expand_resource(input, args, ExpansionTarget::NativeFacade)
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }
@@ -851,6 +1018,7 @@ pub fn resource(attr: TokenStream, item: TokenStream) -> TokenStream {
 fn expand_resource(
     input: DeriveInput,
     args: proc_macro2::TokenStream,
+    target: ExpansionTarget,
 ) -> syn::Result<proc_macro2::TokenStream> {
     let ident = &input.ident;
 
@@ -878,28 +1046,34 @@ fn expand_resource(
         syn::parse::Parser::parse2(parser, args)?;
     }
     let name = name.unwrap_or_else(|| to_snake_case(&ident.to_string()));
+    let resources_path = sdk_component_path(SdkComponent::Resources, target);
 
     Ok(quote! {
         // Re-emit the type unchanged.
         #input
 
-        impl ::dreamvm_resources::NifResource for #ident {
-            const RESOURCE_NAME: &'static str = #name;
-            fn live_count() -> &'static ::std::sync::atomic::AtomicUsize {
-                static COUNT: ::std::sync::atomic::AtomicUsize =
-                    ::std::sync::atomic::AtomicUsize::new(0);
-                &COUNT
-            }
-        }
+        const _: () = {
+            #[allow(unused_imports)]
+            use #resources_path as dreamvm_resources;
 
-        ::dreamvm_resources::inventory::submit! {
-            ::dreamvm_resources::ResourceTypeInfo {
-                name: #name,
-                live: || ::dreamvm_resources::load_count(
-                    <#ident as ::dreamvm_resources::NifResource>::live_count(),
-                ),
+            impl dreamvm_resources::NifResource for #ident {
+                const RESOURCE_NAME: &'static str = #name;
+                fn live_count() -> &'static ::std::sync::atomic::AtomicUsize {
+                    static COUNT: ::std::sync::atomic::AtomicUsize =
+                        ::std::sync::atomic::AtomicUsize::new(0);
+                    &COUNT
+                }
             }
-        }
+
+            dreamvm_resources::inventory::submit! {
+                dreamvm_resources::ResourceTypeInfo {
+                    name: #name,
+                    live: || dreamvm_resources::load_count(
+                        <#ident as dreamvm_resources::NifResource>::live_count(),
+                    ),
+                }
+            }
+        };
     })
 }
 
@@ -1039,9 +1213,9 @@ fn check_import_signature(f: &ForeignItemFn) -> syn::Result<()> {
 }
 
 /// Split a return type into (`ok_type`, `err_type`). `Result<T, E>` -> `(T, E)`;
-/// a bare `T` -> `(T, ::dreamvm_nif::NoError)`; no return -> `((), NoError)`.
+/// a bare `T` -> `(T, dreamvm_nif::NoError)`; no return -> `((), NoError)`.
 fn split_import_return(ret: &ReturnType) -> (TokenStream2, TokenStream2) {
-    let no_err = quote!(::dreamvm_nif::NoError);
+    let no_err = quote!(dreamvm_nif::NoError);
     match ret {
         ReturnType::Default => (quote!(()), no_err),
         ReturnType::Type(_, ty) => {
@@ -1074,13 +1248,28 @@ fn split_import_return(ret: &ReturnType) -> (TokenStream2, TokenStream2) {
 pub fn beam_module(attr: TokenStream, item: TokenStream) -> TokenStream {
     let lit = parse_macro_input!(attr as LitStr);
     let module = parse_macro_input!(item as BeamModule);
-    expand_beam_module(lit, module)
+    expand_beam_module(lit, module, ExpansionTarget::Component)
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }
 
-fn expand_beam_module(lit: LitStr, module: BeamModule) -> syn::Result<TokenStream2> {
+#[doc(hidden)]
+#[proc_macro_attribute]
+pub fn native_beam_module(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let lit = parse_macro_input!(attr as LitStr);
+    let module = parse_macro_input!(item as BeamModule);
+    expand_beam_module(lit, module, ExpansionTarget::NativeFacade)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+fn expand_beam_module(
+    lit: LitStr,
+    module: BeamModule,
+    target: ExpansionTarget,
+) -> syn::Result<TokenStream2> {
     validate_module_string(&lit)?;
+    let nif_path = sdk_component_path(SdkComponent::Nif, target);
     let module_str = lit.value();
     let mod_name = &module.name;
     let mod_vis = &module.vis;
@@ -1123,13 +1312,13 @@ fn expand_beam_module(lit: LitStr, module: BeamModule) -> syn::Result<TokenStrea
         });
         let arg_encodes = args.iter().map(|pt| {
             let pat = &pt.pat;
-            quote!( ::dreamvm_nif::__private::encode(&#pat) )
+            quote!( dreamvm_nif::__private::encode(&#pat) )
         });
 
         let (ok_ty, err_ty) = split_import_return(&f.sig.output);
         let reg_name = format_ident!("{}_IMPORT", fn_str.to_uppercase());
         let reg_init = quote! {
-            ::dreamvm_nif::imports::BeamImportRegistration {
+            dreamvm_nif::imports::BeamImportRegistration {
                 module: #module_str,
                 function: #fn_str,
                 arity: #arity,
@@ -1139,17 +1328,17 @@ fn expand_beam_module(lit: LitStr, module: BeamModule) -> syn::Result<TokenStrea
 
         items.push(quote! {
             #[allow(non_upper_case_globals)]
-            pub static #reg_name: ::dreamvm_nif::imports::BeamImportRegistration = #reg_init;
+            pub static #reg_name: dreamvm_nif::imports::BeamImportRegistration = #reg_init;
 
-            ::dreamvm_nif::inventory::submit! { #reg_init }
+            dreamvm_nif::inventory::submit! { #reg_init }
 
-            pub fn #fn_name<__H: ::dreamvm_nif::imports::ImportHost>(
+            pub fn #fn_name<__H: dreamvm_nif::imports::ImportHost>(
                 host: &__H,
                 #(#arg_decls),*
-            ) -> ::core::result::Result<#ok_ty, ::dreamvm_nif::ImportError<#err_ty>> {
-                let __args: [::dreamvm_nif::__private::Term; #arity_usize] =
+            ) -> ::core::result::Result<#ok_ty, dreamvm_nif::ImportError<#err_ty>> {
+                let __args: [dreamvm_nif::__private::Term; #arity_usize] =
                     [ #(#arg_encodes),* ];
-                ::dreamvm_nif::imports::invoke_and_decode(host, &#reg_name, &__args)
+                dreamvm_nif::imports::invoke_and_decode(host, &#reg_name, &__args)
             }
         });
     }
@@ -1160,6 +1349,8 @@ fn expand_beam_module(lit: LitStr, module: BeamModule) -> syn::Result<TokenStrea
             // signatures name.
             #[allow(unused_imports)]
             use super::*;
+            #[allow(unused_imports)]
+            use #nif_path as dreamvm_nif;
 
             #(#items)*
         }
@@ -1189,7 +1380,17 @@ fn expand_beam_module(lit: LitStr, module: BeamModule) -> syn::Result<TokenStrea
 pub fn app_env(attr: TokenStream, item: TokenStream) -> TokenStream {
     let lit = parse_macro_input!(attr as LitStr);
     let module = parse_macro_input!(item as BeamModule);
-    expand_app_env(lit, module)
+    expand_app_env(lit, module, ExpansionTarget::Component)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+#[doc(hidden)]
+#[proc_macro_attribute]
+pub fn native_app_env(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let lit = parse_macro_input!(attr as LitStr);
+    let module = parse_macro_input!(item as BeamModule);
+    expand_app_env(lit, module, ExpansionTarget::NativeFacade)
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }
@@ -1289,8 +1490,13 @@ fn env_return_type(f: &ForeignItemFn) -> syn::Result<&Type> {
     }
 }
 
-fn expand_app_env(lit: LitStr, module: BeamModule) -> syn::Result<TokenStream2> {
+fn expand_app_env(
+    lit: LitStr,
+    module: BeamModule,
+    target: ExpansionTarget,
+) -> syn::Result<TokenStream2> {
     validate_app_string(&lit)?;
+    let nif_path = sdk_component_path(SdkComponent::Nif, target);
     let app_str = lit.value();
     let mod_name = &module.name;
     let mod_vis = &module.vis;
@@ -1317,7 +1523,7 @@ fn expand_app_env(lit: LitStr, module: BeamModule) -> syn::Result<TokenStream2> 
 
         let reg_name = format_ident!("{}_APP_ENV", fn_str.to_uppercase());
         let reg_init = quote! {
-            ::dreamvm_nif::app_env::AppEnvRegistration {
+            dreamvm_nif::app_env::AppEnvRegistration {
                 app: #app_str,
                 key: #key,
                 type_name: #type_name,
@@ -1326,14 +1532,14 @@ fn expand_app_env(lit: LitStr, module: BeamModule) -> syn::Result<TokenStream2> 
 
         items.push(quote! {
             #[allow(non_upper_case_globals)]
-            pub static #reg_name: ::dreamvm_nif::app_env::AppEnvRegistration = #reg_init;
+            pub static #reg_name: dreamvm_nif::app_env::AppEnvRegistration = #reg_init;
 
-            ::dreamvm_nif::inventory::submit! { #reg_init }
+            dreamvm_nif::inventory::submit! { #reg_init }
 
-            pub fn #fn_name<__H: ::dreamvm_nif::app_env::AppEnvHost>(
+            pub fn #fn_name<__H: dreamvm_nif::app_env::AppEnvHost>(
                 host: &__H,
-            ) -> ::core::result::Result<#ty, ::dreamvm_nif::app_env::AppEnvError> {
-                ::dreamvm_nif::app_env::read_and_decode(host, &#reg_name)
+            ) -> ::core::result::Result<#ty, dreamvm_nif::app_env::AppEnvError> {
+                dreamvm_nif::app_env::read_and_decode(host, &#reg_name)
             }
         });
     }
@@ -1342,6 +1548,8 @@ fn expand_app_env(lit: LitStr, module: BeamModule) -> syn::Result<TokenStream2> 
         #mod_vis mod #mod_name {
             #[allow(unused_imports)]
             use super::*;
+            #[allow(unused_imports)]
+            use #nif_path as dreamvm_nif;
 
             #(#items)*
         }

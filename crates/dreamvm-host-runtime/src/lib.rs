@@ -49,6 +49,11 @@
 
 #![forbid(unsafe_code)]
 
+// Registration macros expand through `$crate`, so downstream SDK users do not
+// need to depend on inventory themselves.
+#[doc(hidden)]
+pub use inventory;
+
 mod code_host;
 mod command;
 mod embed;

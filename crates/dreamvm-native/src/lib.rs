@@ -40,8 +40,8 @@
 //!    [`spawn_supervisor`]. Reachable from BEAM by an ordinary `gen_server:call`
 //!    to its registered name. The raw [`GenServer`] callbacks (over `EtfTerm`)
 //!    sit underneath for zero-conversion hosts. See [`process`].
-//! 5. **Own external state safely.** A [`Resource`] wraps `!Send` Rust state
-//!    behind a BEAM handle with an [`OnOwnerDown`] cleanup hook. See
+//! 5. **Own external state safely.** A [`Resource`] wraps `Send + Sync` Rust
+//!    state behind a BEAM handle with an [`OnOwnerDown`] cleanup hook. See
 //!    [`resources`].
 //!
 //! ## Testing
@@ -61,12 +61,26 @@
 //! and fails the gate if a module ships untiered, if the page drifts, or if the
 //! [`prelude`] ever stops being exactly the union of the modules below.
 //!
-//! This crate is **pure assembly**: it defines nothing and re-exports the
-//! landed author surface. No behaviour lives here, so it can never fork it.
+//! The author surface is **pure assembly**: this crate re-exports the APIs owned
+//! by the component crates. Its only private module provides stable paths for
+//! generated code; no runtime behaviour lives here.
 //!
 //! [`dreamvm-test`]: https://docs.rs/dreamvm-test
 
 #![forbid(unsafe_code)]
+
+extern crate self as dreamvm_native;
+
+/// Implementation paths used by macros re-exported through this facade.
+///
+/// These are deliberately not part of the author API. Keeping them here lets
+/// generated code honor the SDK's one-dependency contract.
+#[doc(hidden)]
+pub mod __private {
+    pub use dreamvm_messaging as messaging;
+    pub use dreamvm_nif as nif;
+    pub use dreamvm_nif::__private::resources;
+}
 
 pub mod codec {
     //! Terms and the typed codec (from `dreamvm-nif`).
@@ -84,8 +98,11 @@ pub mod codec {
     //! [`Inspect`] (`#[derive(Inspect)]`) is the observability sibling: it
     //! renders a process's state as a map for `dreamvm_native:get_state/1` / the
     //! crash dump, with `#[inspect(redact)]` fields hidden behind `'$redacted'`.
-    pub use dreamvm_nif::{
-        BigInt, Bytes, ConvError, Decode, DecodeRef, Encode, Inspect, IoData, TermRef,
+    pub use dreamvm_nif::traits::{Decode, DecodeRef, Encode, Inspect};
+    pub use dreamvm_nif::{BigInt, Bytes, ConvError, IoData, TermRef};
+    pub use dreamvm_nif_derive::{
+        NativeDecode as Decode, NativeDecodeRef as DecodeRef, NativeEncode as Encode,
+        NativeInspect as Inspect,
     };
 }
 
@@ -101,9 +118,11 @@ pub mod messaging {
     //! call shape once; [`ReplyTo`] is the reply capability as DATA. [`Dest`]
     //! / [`IntoDest`] are the OTP destination grammar; [`DestError`] /
     //! [`ReplyError`] are what you match on when they fail.
+    pub use dreamvm_messaging::traits::Request;
     pub use dreamvm_messaging::{
-        Delivery, Dest, DestError, IntoDest, OffHeapTerm, ReplyError, ReplyTo, Request, classify,
+        Delivery, Dest, DestError, IntoDest, OffHeapTerm, ReplyError, ReplyTo, classify,
     };
+    pub use dreamvm_nif_derive::NativeRequest as Request;
 }
 
 pub mod env {
@@ -144,8 +163,8 @@ pub mod process {
     //! The process homes: supervised gen_server + supervisor (from
     //! `dreamvm-host-runtime` + the erly cores).
     //!
-    //! **Stability: experimental.** The C1/C2b service home + the D1/D2 async
-    //! and thread tiers; the fiber tier (D3) is still to come.
+    //! **Stability: experimental.** The typed and raw service homes plus the
+    //! async, thread, and fiber process tiers are available and still evolving.
     //!
     //! ## The bare process tiers (async + thread + fiber)
     //!
@@ -200,9 +219,12 @@ pub mod process {
     //! a factory closure can be spelled, but does not own VM construction.
     pub use dreamvm_host_runtime::{
         AsyncCtx, CallError, ChildFactory, EvalError, ExitReason, ExitReasonExt, ForeignReply,
-        Node, ProcessSpec, RecvTimeout, SendError, SpawnError, SpawnProcessError,
+        NativeFiber, Node, ProcessSpec, RecvTimeout, SendError, SpawnError, SpawnProcessError,
         SupervisedChildSpec, ThreadCtx, TypedCallReply, TypedGenServer, spawn_gen_server,
         spawn_supervisor, spawn_typed_gen_server,
+    };
+    pub use dreamvm_host_runtime::{
+        register_native_fiber, register_native_gen_server, register_native_typed_gen_server,
     };
     // The fiber (`sync`) tier's body handle + verbs (v0.8 D3). The fiber's own
     // receive-timeout is re-exported as `FiberRecvTimeout` to disambiguate from
@@ -239,8 +261,9 @@ pub mod imports {
     //! import-validation ORACLE returns, and the caller that supplies that oracle
     //! is the boot layer that owns the code server, never a native author.
     pub use dreamvm_nif::ImportError;
+    pub use dreamvm_nif::NoError;
     pub use dreamvm_nif::imports::ImportInfraError;
-    pub use dreamvm_nif::{NoError, beam_module};
+    pub use dreamvm_nif_derive::native_beam_module as beam_module;
 }
 
 pub mod config {
@@ -257,20 +280,25 @@ pub mod config {
     //! post-init `set_env`); [`AppEnvError`] is what a missing key or a decode
     //! failure surfaces as, and [`AppEnvHost`] is the read seam a call context
     //! implements.
-    pub use dreamvm_nif::app_env;
     pub use dreamvm_nif::{AppEnvError, AppEnvHost};
+    pub use dreamvm_nif_derive::native_app_env as app_env;
 }
 
 pub mod resources {
-    //! `!Send` Rust state behind a BEAM handle (via `dreamvm-nif`).
+    //! Shared Rust state behind a BEAM handle (via `dreamvm-nif`).
     //!
     //! **Stability: experimental.** The resource surface grows with the
     //! Phase D tiers.
     //!
-    //! A [`Resource`] wraps external Rust state; the [`macro@resource`]
-    //! attribute registers the type, and [`OnOwnerDown`] is the cleanup hook
-    //! that fires when the owning process exits.
-    pub use dreamvm_nif::{OnOwnerDown, Resource, resource};
+    //! A [`Resource`] wraps `Send + Sync + 'static` state. The
+    //! [`macro@resource`] attribute implements [`NifResource`], and
+    //! [`OnOwnerDown`] is the cleanup hook that fires when the owning process
+    //! exits. [`ResourceRef`] is the type-erased handle stored in a BEAM term;
+    //! [`ResourceError`] reports closed, poisoned, and mismatched handles.
+    pub use dreamvm_nif::{
+        NifResource, OnOwnerDown, Resource, ResourceError, ResourceRef, ResourceState,
+    };
+    pub use dreamvm_nif_derive::native_resource as resource;
 }
 
 pub mod introspection {
@@ -329,10 +357,13 @@ pub mod prelude {
         AsyncCtx, Atom, CallError, CallReply, CastReply, ChildFactory, ChildSpawnError, ChildSpec,
         ContinueReply, Deadline, EtfTerm, EvalError, ExitReason, ExitReasonExt, Fiber,
         FiberRecvTimeout, ForeignReply, GenCallEnvelope, GenServer, GenServerError, InfoReply,
-        Node, Pid, ProcessSpec, RecvTimeout, RestartStrategy, Scheduler, SendError, SpawnError,
-        SpawnProcessError, SupervisedChildSpec, SysReply, SystemMessage, ThreadCtx, Timeout,
-        TimeoutTimer, TimerVerdict, TypedCallReply, TypedGenServer, spawn_gen_server,
+        NativeFiber, Node, Pid, ProcessSpec, RecvTimeout, RestartStrategy, Scheduler, SendError,
+        SpawnError, SpawnProcessError, SupervisedChildSpec, SysReply, SystemMessage, ThreadCtx,
+        Timeout, TimeoutTimer, TimerVerdict, TypedCallReply, TypedGenServer, register_native_fiber,
+        register_native_gen_server, register_native_typed_gen_server, spawn_gen_server,
         spawn_supervisor, spawn_typed_gen_server,
     };
-    pub use crate::resources::{OnOwnerDown, Resource, resource};
+    pub use crate::resources::{
+        NifResource, OnOwnerDown, Resource, ResourceError, ResourceRef, ResourceState, resource,
+    };
 }

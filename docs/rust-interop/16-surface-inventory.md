@@ -44,15 +44,15 @@ additive). Erlang-visible names are `dreamvm*` by the naming law.
 | `dreamvm:spawn_native/3` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_dist:connect_node/1` | `internal` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface -- `dreamvm-native` (83 items, 9 modules)
+## The Rust SDK surface -- `dreamvm-native` (91 items, 9 modules)
 
-`dreamvm-native` is pure assembly: it defines nothing and re-exports the
-landed author surface, so the crate an item comes FROM is the subsystem
-that owns it.
+`dreamvm-native` assembles its author surface from re-exports, so the
+crate an item comes FROM is the subsystem that owns it. Doc-hidden
+macro plumbing is not part of this inventory.
 
 **The prelude is exactly the union of these modules -- a checked law, not a
 convention.** `use dreamvm_native::prelude::*` names every one of the
-83 items below, so there is no "in prelude?" column: the answer is
+91 items below, so there is no "in prelude?" column: the answer is
 always yes. Surface a module exports but the prelude omits would be
 unreachable by the documented path, which is the same as not shipping it --
 `cargo xtask surface-inventory` fails if the two ever diverge.
@@ -104,7 +104,7 @@ unreachable by the documented path, which is the same as not shipping it --
 | `Dream` | `dreamvm-host-runtime` |
 | `DreamConfig` | `dreamvm-host-runtime` |
 
-### `dreamvm_native::process` -- tier `experimental` (42 items)
+### `dreamvm_native::process` -- tier `experimental` (46 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -129,6 +129,7 @@ unreachable by the documented path, which is the same as not shipping it --
 | `GenServer` | `erly-genserver-core` |
 | `GenServerError` | `erly-genserver-core` |
 | `InfoReply` | `erly-genserver-core` |
+| `NativeFiber` | `dreamvm-host-runtime` |
 | `Node` | `dreamvm-host-runtime` |
 | `Pid` | `erly-symbols` |
 | `ProcessSpec` | `dreamvm-host-runtime` |
@@ -147,6 +148,9 @@ unreachable by the documented path, which is the same as not shipping it --
 | `TimerVerdict` | `erly-genserver-core` |
 | `TypedCallReply` | `dreamvm-host-runtime` |
 | `TypedGenServer` | `dreamvm-host-runtime` |
+| `register_native_fiber` | `dreamvm-host-runtime` |
+| `register_native_gen_server` | `dreamvm-host-runtime` |
+| `register_native_typed_gen_server` | `dreamvm-host-runtime` |
 | `spawn_gen_server` | `dreamvm-host-runtime` |
 | `spawn_supervisor` | `dreamvm-host-runtime` |
 | `spawn_typed_gen_server` | `dreamvm-host-runtime` |
@@ -158,7 +162,7 @@ unreachable by the documented path, which is the same as not shipping it --
 | `ImportError` | `dreamvm-nif` |
 | `ImportInfraError` | `dreamvm-nif` |
 | `NoError` | `dreamvm-nif` |
-| `beam_module` | `dreamvm-nif` |
+| `beam_module` | `dreamvm-nif-derive` |
 
 ### `dreamvm_native::config` -- tier `experimental` (3 items)
 
@@ -166,15 +170,19 @@ unreachable by the documented path, which is the same as not shipping it --
 | --- | --- |
 | `AppEnvError` | `dreamvm-nif` |
 | `AppEnvHost` | `dreamvm-nif` |
-| `app_env` | `dreamvm-nif` |
+| `app_env` | `dreamvm-nif-derive` |
 
-### `dreamvm_native::resources` -- tier `experimental` (3 items)
+### `dreamvm_native::resources` -- tier `experimental` (7 items)
 
 | Item | Owning subsystem |
 | --- | --- |
+| `NifResource` | `dreamvm-nif` |
 | `OnOwnerDown` | `dreamvm-nif` |
 | `Resource` | `dreamvm-nif` |
-| `resource` | `dreamvm-nif` |
+| `ResourceError` | `dreamvm-nif` |
+| `ResourceRef` | `dreamvm-nif` |
+| `ResourceState` | `dreamvm-nif` |
+| `resource` | `dreamvm-nif-derive` |
 
 ### `dreamvm_native::introspection` -- tier `experimental` (4 items)
 

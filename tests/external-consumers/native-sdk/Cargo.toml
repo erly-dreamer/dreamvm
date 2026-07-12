@@ -1,0 +1,11 @@
+[package]
+name = "native-sdk-consumer"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+sdk = { package = "dreamvm-native", path = "../../../crates/dreamvm-native" }
+
+[dev-dependencies]
+dreamvm-test = { path = "../../../crates/dreamvm-test" }

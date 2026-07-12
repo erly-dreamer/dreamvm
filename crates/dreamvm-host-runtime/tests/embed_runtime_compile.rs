@@ -29,6 +29,11 @@ use erly_genserver_core::{CallReply, CastReply, GenServer, InfoReply};
 use erly_node_substrate::GenCallEnvelope;
 use erly_symbols::Atom;
 
+fn exclusive_vm() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 // ---------------------------------------------------------------------------
 // 2. The embedded business logic: a native Rust gen_server.
 // ---------------------------------------------------------------------------
@@ -220,6 +225,7 @@ fn a_rust_binary_writes_erlang_into_its_embedded_vm_and_the_erlang_calls_rust_ba
         eprintln!("SKIP: no OTP root (set DREAM_OTP_ROOT or put `erl` on PATH)");
         return;
     };
+    let _vm = exclusive_vm();
 
     // 1. Boot the embedded VM WITH a code path. Without `erl_libs` the module
     //    set is empty and not even `lists` resolves -- native processes only.
@@ -257,6 +263,7 @@ fn a_rust_binary_writes_erlang_into_its_embedded_vm_and_the_erlang_calls_rust_ba
 /// if you do not know it, so it is pinned here.
 #[test]
 fn headless_without_erl_libs_reaches_no_beam_module() {
+    let _vm = exclusive_vm();
     let dream = Dream::start(DreamConfig::headless()).expect("embedded DREAM boots");
     let node = dream.node();
 
@@ -281,6 +288,7 @@ fn compile_and_load_is_the_whole_round_trip_in_one_call() {
         eprintln!("SKIP: no OTP root");
         return;
     };
+    let _vm = exclusive_vm();
 
     let dream = Dream::start(
         DreamConfig::headless().erl_libs(otp.join("lib").to_string_lossy().into_owned()),
@@ -319,6 +327,7 @@ fn compile_and_load_surfaces_compiler_errors() {
         eprintln!("SKIP: no OTP root");
         return;
     };
+    let _vm = exclusive_vm();
 
     let dream = Dream::start(
         DreamConfig::headless().erl_libs(otp.join("lib").to_string_lossy().into_owned()),
