@@ -196,6 +196,22 @@ lanes STOP on spec-vs-tree contradictions rather than improvising.
   lanes/worktrees (the 2-lane cap of 2026-07-11 was lifted the same
   evening).
 
+## Slot assignment (hard rules)
+
+- The orchestrator names the slot EXPLICITLY in every lane brief.
+  A brief that omits the slot is a defective brief -- the agent must
+  ASK and WAIT, never self-assign.
+- **Occupancy is invisible by inspection.** A live lane holding only
+  UNTRACKED files shows "0 commits ahead of main, clean status" --
+  identical to an idle slot. Never infer freedom from `git status`.
+- Never `git reset --hard` a pool slot you were not assigned. (A
+  stray agent did exactly this on 2026-07-12 against a live lane; the
+  lane's work survived only because its edits were untracked at that
+  instant.)
+- An agent that finds itself in the MAIN checkout stops immediately
+  and reports: main is the integration checkout and races the
+  orchestrator's cherry-picks and sweeps.
+
 ## The erly topology (corrected 2026-07-11, learned the hard way)
 
 `.claude/agent-pool/erly` is a SYMLINK to the live `~/projects/erly`
