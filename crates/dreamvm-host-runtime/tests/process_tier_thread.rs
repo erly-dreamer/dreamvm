@@ -1,0 +1,174 @@
+//! End-to-end proofs of the thread process tier (v0.8 D2, Home 4): a
+//! `ProcessSpec::thread` OS-thread process that IS a pid, answering a
+//! `Node::call_blocking` via `reply_via` (genuine blocking in the body), the
+//! `recv_timeout` idiom doing real blocking work, and the bounded-pool
+//! saturation backpressure (P6). Real seams throughout: a `HeadlessVm`, the C1
+//! spawn seam, a real OS thread per process, and the alias-form gen_call reply.
+
+use std::time::{Duration, Instant};
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_host_runtime::{
+    ExitReason, ExitReasonExt, HeadlessVm, ProcessSpec, RecvTimeout, SpawnProcessError,
+};
+use dreamvm_messaging::{Delivery, Request};
+use dreamvm_nif::{Decode, Encode};
+use dreamvm_sched::Scheduler;
+use dreamvm_term::Pid as DreamPid;
+use erly_symbols::Atom;
+
+const NODE: &str = "dream@127.0.0.1";
+
+fn atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).expect("valid atom")
+}
+
+fn vm_with_ceiling(ceiling: usize) -> HeadlessVm {
+    let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    HeadlessVm::spawn_with_thread_ceiling(sched, ceiling)
+}
+
+#[derive(Encode, Decode, Request, Clone)]
+#[term(tuple)]
+#[reply(i64)]
+struct MulReq {
+    a: i64,
+    b: i64,
+}
+
+#[test]
+fn thread_tier_serves_a_call_via_reply_via_with_blocking_recv() {
+    let vm = vm_with_ceiling(4);
+    let node = vm.node().clone();
+    let body_node = node.clone();
+
+    // An OS-thread process: block on recv(), answer the Delivery::Call off-Env.
+    let spec = ProcessSpec::thread(atom("multiplier"), move |mut ctx| {
+        loop {
+            match ctx.recv::<MulReq>() {
+                None => return Ok(()),
+                Some(Delivery::Call { msg, from }) => {
+                    let _ = from.reply_via(&body_node, &(msg.a * msg.b));
+                }
+                Some(_) => {}
+            }
+        }
+    });
+
+    let pid = node.spawn_thread(spec).expect("spawn multiplier");
+    let reply: i64 = node
+        .call_blocking(DreamPid::new(pid), MulReq { a: 6, b: 7 })
+        .expect("call multiplier");
+    assert_eq!(reply, 42);
+
+    drop(vm);
+}
+
+#[test]
+fn thread_tier_recv_timeout_idiom_does_real_blocking_work() {
+    let vm = vm_with_ceiling(4);
+    let node = vm.node().clone();
+    let body_node = node.clone();
+
+    // The recv_timeout idiom: wake periodically to do real blocking work
+    // (std::thread::sleep) and still answer a call when one arrives.
+    let spec = ProcessSpec::thread(atom("ticker"), move |mut ctx| {
+        loop {
+            match ctx.recv_timeout::<MulReq>(Duration::from_millis(25)) {
+                Ok(Delivery::Call { msg, from }) => {
+                    let _ = from.reply_via(&body_node, &(msg.a * msg.b));
+                }
+                Ok(_) => {}
+                Err(RecvTimeout::Timeout) => {
+                    // Genuine blocking work is legal on this tier.
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(RecvTimeout::Closed) => return Ok(()),
+            }
+        }
+    });
+
+    let pid = node.spawn_thread(spec).expect("spawn ticker");
+    let reply: i64 = node
+        .call_blocking(DreamPid::new(pid), MulReq { a: 7, b: 3 })
+        .expect("call ticker");
+    assert_eq!(reply, 21);
+
+    drop(vm);
+}
+
+#[test]
+fn thread_pool_saturates_at_the_ceiling_then_frees_on_exit() {
+    // Ceiling of 1: one thread-tier process at a time.
+    let vm = vm_with_ceiling(1);
+    let node = vm.node().clone();
+
+    // A hog: acks init immediately (so spawn returns), then holds its permit by
+    // sleeping ~250ms before exiting.
+    let hog = ProcessSpec::thread(atom("hog"), |mut ctx| {
+        ctx.ready();
+        std::thread::sleep(Duration::from_millis(250));
+        Ok(())
+    });
+    node.spawn_thread(hog).expect("spawn the hog");
+
+    // A second spawn while the hog holds the only permit: a loud PoolSaturated,
+    // not silent queueing.
+    let overflow = ProcessSpec::thread(atom("overflow"), |mut ctx| {
+        ctx.ready();
+        Ok(())
+    });
+    assert!(
+        matches!(
+            node.spawn_thread(overflow),
+            Err(SpawnProcessError::PoolSaturated)
+        ),
+        "spawning past the ceiling must be PoolSaturated"
+    );
+
+    // After the hog exits its permit frees; a later spawn succeeds.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut freed = false;
+    while Instant::now() < deadline {
+        let after = ProcessSpec::thread(atom("after"), |mut ctx| {
+            ctx.ready();
+            Ok(())
+        });
+        match node.spawn_thread(after) {
+            Ok(_) => {
+                freed = true;
+                break;
+            }
+            Err(SpawnProcessError::PoolSaturated) => std::thread::sleep(Duration::from_millis(20)),
+            Err(other) => panic!("unexpected spawn error: {other:?}"),
+        }
+    }
+    assert!(
+        freed,
+        "a thread-tier slot should free after the hog exits, letting a spawn succeed"
+    );
+
+    drop(vm);
+}
+
+#[test]
+fn thread_body_err_before_ack_is_a_typed_init_failure() {
+    let vm = vm_with_ceiling(4);
+    let node = vm.node().clone();
+
+    // The exit contract holds on the thread tier too: an Err before ack is a
+    // typed InitFailed (P3), and the permit is returned.
+    let spec = ProcessSpec::thread(atom("bad_thread_init"), |_ctx| {
+        Err(ExitReason::stop("nope".to_owned()))
+    });
+    assert!(
+        matches!(
+            node.spawn_thread(spec),
+            Err(SpawnProcessError::InitFailed { .. })
+        ),
+        "a thread body Err before ack must be InitFailed"
+    );
+
+    drop(vm);
+}

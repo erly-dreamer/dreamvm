@@ -122,7 +122,10 @@ pub use net_kernel_host::{NetKernelHostInbound, SupervisedNetKernelHost, install
 pub use node::{CallError, EvalError, Node, SendError, SpawnError, SpawnProcessError};
 // v0.8 D1/D2: the async + thread process tiers (Home 3 / Home 4). A native
 // closure that IS a pid, waiting on its mailbox off the VM's suspend seam.
-pub use process_tier::{AsyncCtx, ExitReasonExt, ProcessSpec};
+pub use process_tier::{
+    AsyncCtx, DEFAULT_THREAD_CEILING, ExitReasonExt, ProcessSpec, RecvTimeout, ThreadCtx,
+    ThreadTierPool,
+};
 // Re-export the process `ExitReason` a tier body returns (`Result<(), ExitReason>`),
 // so authors reach it (and `ExitReasonExt`'s ergonomic constructors) from here.
 pub use dreamvm_process::ExitReason;

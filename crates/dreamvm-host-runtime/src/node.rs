@@ -27,6 +27,7 @@
 //!   C1 child-spawn seam and get its pid (blocking; the drive task rides the
 //!   VM's own runtime).
 
+use std::sync::Arc;
 use std::sync::mpsc::Sender as StdSender;
 use std::time::Duration;
 
@@ -41,7 +42,10 @@ use erly_etf::Term as EtfTerm;
 use erly_genserver_core::GenServer;
 use erly_symbols::{Atom, Pid, Ref};
 
-use crate::process_tier::{AckLatch, InitAck, ProcessSpec, SpecKind, async_spawn_factory};
+use crate::process_tier::{
+    AckLatch, InitAck, ProcessSpec, SpecKind, ThreadTierPool, async_spawn_factory,
+    thread_spawn_factory,
+};
 use crate::spawn_gen_server;
 use crate::typed_gen_server::{TypedAdapter, TypedGenServer};
 
@@ -88,14 +92,25 @@ impl std::error::Error for EvalError {}
 pub struct Node {
     eval: EvalHandle,
     spawn_child: StdSender<SpawnChildRequest>,
+    thread_pool: Arc<ThreadTierPool>,
 }
 
 impl Node {
-    /// Wrap a scheduler's [`EvalHandle`] + child-spawn sender as a typed `Node`.
-    /// The persistent headless boot (and any embedder) builds this from
-    /// `Scheduler::eval_handle` + `Scheduler::spawn_child_sender`.
-    pub fn new(eval: EvalHandle, spawn_child: StdSender<SpawnChildRequest>) -> Self {
-        Self { eval, spawn_child }
+    /// Wrap a scheduler's [`EvalHandle`] + child-spawn sender as a typed `Node`,
+    /// sharing `thread_pool` (the bounded thread-tier ceiling) across every
+    /// clone. The persistent headless boot (and any embedder) builds this from
+    /// `Scheduler::eval_handle` + `Scheduler::spawn_child_sender` + a
+    /// [`ThreadTierPool`](crate::ThreadTierPool).
+    pub fn new(
+        eval: EvalHandle,
+        spawn_child: StdSender<SpawnChildRequest>,
+        thread_pool: Arc<ThreadTierPool>,
+    ) -> Self {
+        Self {
+            eval,
+            spawn_child,
+            thread_pool,
+        }
     }
 
     /// Run `module:function(args)` on a fresh crash-isolated runner and decode
@@ -411,6 +426,53 @@ impl Node {
         let factory = match spec.kind {
             SpecKind::Async(body) => {
                 async_spawn_factory(body, spec.name, spec.link_to_parent, spec.trap_exit, latch)
+            }
+            SpecKind::Thread(_) => {
+                return Err(SpawnProcessError::Spawn(
+                    "a thread-tier spec was passed to spawn_async; use spawn_thread".to_owned(),
+                ));
+            }
+        };
+        let pid = self.run_spawn_factory(factory)?;
+        self.await_init(pid, ack_rx, init_timeout)
+    }
+
+    /// Spawn a Home 4 thread-tier process (v0.8 D2): a bounded-pool OS thread
+    /// that IS a pid. Genuine blocking is legal in the body (the home for
+    /// FFI-heavy / blocking-C code); it waits on its mailbox with `ctx.recv()` /
+    /// `ctx.recv_timeout(..)`.
+    ///
+    /// Backpressure at spawn (P6, the correctness bound): a permit is taken from
+    /// the shared [`ThreadTierPool`](crate::ThreadTierPool) BEFORE the OS thread
+    /// is created; spawning past the ceiling returns
+    /// [`SpawnProcessError::PoolSaturated`] immediately -- never thread-per-call,
+    /// never silent queueing. The permit is returned when the thread exits.
+    ///
+    /// Blocking + the same init handshake (P3) and exit contract (P1/P5) as
+    /// [`spawn_async`](Self::spawn_async). Run it off any tokio worker.
+    pub fn spawn_thread(&self, spec: ProcessSpec) -> Result<Pid, SpawnProcessError> {
+        // Acquire the pool permit up front so a saturated pool fails fast, before
+        // any scheduler round-trip (the loud correctness bound).
+        let permit = self
+            .thread_pool
+            .try_acquire()
+            .ok_or(SpawnProcessError::PoolSaturated)?;
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel::<InitAck>();
+        let latch = AckLatch::new(ack_tx);
+        let init_timeout = spec.init_timeout;
+        let factory = match spec.kind {
+            SpecKind::Thread(body) => thread_spawn_factory(
+                body,
+                spec.name,
+                spec.link_to_parent,
+                spec.trap_exit,
+                latch,
+                permit,
+            ),
+            SpecKind::Async(_) => {
+                return Err(SpawnProcessError::Spawn(
+                    "an async-tier spec was passed to spawn_thread; use spawn_async".to_owned(),
+                ));
             }
         };
         let pid = self.run_spawn_factory(factory)?;

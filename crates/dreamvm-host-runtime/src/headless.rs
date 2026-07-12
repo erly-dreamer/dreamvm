@@ -40,6 +40,7 @@ use std::thread::JoinHandle;
 use dreamvm_sched::{RunResult, Scheduler};
 
 use crate::Node;
+use crate::process_tier::{DEFAULT_THREAD_CEILING, ThreadTierPool};
 
 /// A DREAM VM running persistently on a dedicated scheduler thread, with a
 /// [`Node`] handle for off-VM callers.
@@ -68,6 +69,14 @@ impl HeadlessVm {
     /// The `Node`'s senders are cloned off the scheduler BEFORE it moves onto its
     /// thread; the thread then owns it for the VM's lifetime.
     pub fn spawn(scheduler: Scheduler) -> Self {
+        Self::spawn_with_thread_ceiling(scheduler, DEFAULT_THREAD_CEILING)
+    }
+
+    /// [`spawn`](Self::spawn) with an explicit thread-tier pool ceiling (P6): the
+    /// maximum number of concurrent [`Node::spawn_thread`](crate::Node) OS-thread
+    /// processes before a spawn returns `PoolSaturated`. The default
+    /// ([`spawn`](Self::spawn)) is `128`.
+    pub fn spawn_with_thread_ceiling(scheduler: Scheduler, thread_ceiling: usize) -> Self {
         // A multi-thread runtime the scheduler thread enters: async BIFs offload
         // onto it, and a spawned gen_server's drive task rides it.
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -76,7 +85,7 @@ impl HeadlessVm {
             .build()
             .expect("headless tokio runtime builds");
         let handle = runtime.handle().clone();
-        Self::spawn_inner(scheduler, handle, Some(runtime))
+        Self::spawn_inner(scheduler, handle, Some(runtime), thread_ceiling)
     }
 
     /// Take a seeded scheduler and drive it on a dedicated thread that enters a
@@ -86,7 +95,7 @@ impl HeadlessVm {
     /// this VM (`stop()`/`Drop` joins the scheduler thread but does NOT tear down
     /// the lent runtime -- the host owns it).
     pub fn spawn_with_handle(scheduler: Scheduler, handle: tokio::runtime::Handle) -> Self {
-        Self::spawn_inner(scheduler, handle, None)
+        Self::spawn_inner(scheduler, handle, None, DEFAULT_THREAD_CEILING)
     }
 
     /// Shared spine: clone the `Node`'s senders, then drive the scheduler on a
@@ -96,8 +105,13 @@ impl HeadlessVm {
         mut scheduler: Scheduler,
         handle: tokio::runtime::Handle,
         owned_runtime: Option<tokio::runtime::Runtime>,
+        thread_ceiling: usize,
     ) -> Self {
-        let node = Node::new(scheduler.eval_handle(), scheduler.spawn_child_sender());
+        let node = Node::new(
+            scheduler.eval_handle(),
+            scheduler.spawn_child_sender(),
+            ThreadTierPool::new(thread_ceiling),
+        );
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop);

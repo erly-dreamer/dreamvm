@@ -43,9 +43,10 @@
 //! default; the gen_server's `true` is its own home's choice).
 
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
-use std::sync::Mutex;
-use std::sync::mpsc::Sender as StdSender;
+use std::sync::mpsc::{Receiver as StdReceiver, RecvTimeoutError, Sender as StdSender};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dreamvm_messaging::{Delivery, classify};
@@ -57,11 +58,15 @@ use dreamvm_sched::{ChildSpawnError, Scheduler, SpawnChildFactory};
 use dreamvm_term::{OffHeapTerm, Term};
 use erly_symbols::{Atom, Pid as ErlPid};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// A body's boxed async closure: `FnOnce(AsyncCtx) -> impl Future`.
 type AsyncBody = Box<
     dyn FnOnce(AsyncCtx) -> Pin<Box<dyn Future<Output = Result<(), ExitReason>> + Send>> + Send,
 >;
+
+/// A body's boxed blocking closure: `FnOnce(ThreadCtx) -> Result<(), ExitReason>`.
+type ThreadBody = Box<dyn FnOnce(ThreadCtx) -> Result<(), ExitReason> + Send>;
 
 // ---------------------------------------------------------------------------
 // ExitReason ergonomics (P1: build the mapping onto the existing type, do not
@@ -154,15 +159,21 @@ impl AckLatch {
 /// forward, not a hot path).
 enum TaskBridge {
     Async(UnboundedSender<Term>),
+    Thread(Mutex<StdSender<Term>>),
 }
 
 impl RustProcess for TaskBridge {
     fn handle_message(&mut self, msg: Term) -> Vec<Term> {
+        // A send failure means the task/thread already ended; drop the message
+        // (the same fail-quiet the gen_server bridge uses).
         match self {
-            // A send failure means the task already ended; drop the message (the
-            // same fail-quiet the gen_server bridge uses).
             TaskBridge::Async(tx) => {
                 let _ = tx.send(msg);
+            }
+            TaskBridge::Thread(tx) => {
+                // `handle_message` holds `&mut self`, so reach the sender through
+                // the mutable borrow without locking.
+                let _ = tx.get_mut().expect("thread bridge poisoned").send(msg);
             }
         }
         Vec::new()
@@ -208,6 +219,68 @@ impl AsyncCtx {
         self.ack.fire(InitAck::Ready);
         let raw = self.inbound.recv().await?;
         Some(classify::<T>(OffHeapTerm::detach(&raw)))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The thread ctx
+// ---------------------------------------------------------------------------
+
+/// Why a [`ThreadCtx::recv_timeout`] returned no message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecvTimeout {
+    /// The deadline elapsed with the mailbox empty.
+    Timeout,
+    /// The mailbox channel closed -- the pid was torn down VM-side. The body
+    /// must return promptly (the same signal as [`ThreadCtx::recv`] -> `None`).
+    Closed,
+}
+
+/// The handle a thread-tier body receives: its pid, its mailbox, and the init
+/// ack. The thread tier waits on the channel by BLOCKING the OS thread (genuine
+/// blocking is legal here); it never suspends through the VM, so it has no `Env`
+/// -- replies go through [`ReplyTo::reply_via`](dreamvm_messaging::ReplyTo::reply_via)
+/// + a captured `Node`.
+pub struct ThreadCtx {
+    pid: ErlPid,
+    inbound: StdReceiver<Term>,
+    ack: AckLatch,
+}
+
+impl ThreadCtx {
+    /// This process's pid.
+    pub fn self_pid(&self) -> ErlPid {
+        self.pid.clone()
+    }
+
+    /// Explicitly ack init success for a loop-less body. Idempotent.
+    pub fn ready(&mut self) {
+        self.ack.fire(InitAck::Ready);
+    }
+
+    /// Block until the next message, classified into a typed [`Delivery`]. The
+    /// first call acks init success (P3). Returns `None` when the mailbox
+    /// channel closes -- the pid was torn down VM-side; the body must return
+    /// promptly.
+    pub fn recv<T: Decode>(&mut self) -> Option<Delivery<T>> {
+        self.ack.fire(InitAck::Ready);
+        let raw = self.inbound.recv().ok()?;
+        Some(classify::<T>(OffHeapTerm::detach(&raw)))
+    }
+
+    /// Block for at most `timeout` for the next message (the thread-tier
+    /// receive-timeout idiom -- there is no `recv_for` verb; the async tier
+    /// composes `tokio::time::timeout` instead). The first call acks init.
+    pub fn recv_timeout<T: Decode>(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Delivery<T>, RecvTimeout> {
+        self.ack.fire(InitAck::Ready);
+        match self.inbound.recv_timeout(timeout) {
+            Ok(raw) => Ok(classify::<T>(OffHeapTerm::detach(&raw))),
+            Err(RecvTimeoutError::Timeout) => Err(RecvTimeout::Timeout),
+            Err(RecvTimeoutError::Disconnected) => Err(RecvTimeout::Closed),
+        }
     }
 }
 
@@ -353,6 +426,7 @@ pub struct ProcessSpec {
 /// The tier-specific body a [`ProcessSpec`] carries.
 pub(crate) enum SpecKind {
     Async(AsyncBody),
+    Thread(ThreadBody),
 }
 
 impl ProcessSpec {
@@ -370,6 +444,27 @@ impl ProcessSpec {
         Self {
             name,
             kind: SpecKind::Async(Box::new(move |ctx| Box::pin(body(ctx)))),
+            link_to_parent: None,
+            trap_exit: false,
+            init_timeout: None,
+        }
+    }
+
+    /// A Home 4 OS-thread process that IS a pid: `|ctx| { .. }`. The body runs
+    /// on a real, named OS thread from the bounded thread-tier pool (genuine
+    /// blocking is legal), waits on its mailbox with `ctx.recv()` /
+    /// `ctx.recv_timeout(..)`, and returns `Result<(), ExitReason>`. The home for
+    /// FFI-heavy and blocking-C-library code; `Node::*_blocking` are its call
+    /// twins. Spawning past the pool ceiling is a loud
+    /// [`SpawnProcessError::PoolSaturated`](crate::SpawnProcessError), never
+    /// thread-per-call.
+    pub fn thread<F>(name: Atom, body: F) -> Self
+    where
+        F: FnOnce(ThreadCtx) -> Result<(), ExitReason> + Send + 'static,
+    {
+        Self {
+            name,
+            kind: SpecKind::Thread(Box::new(body)),
             link_to_parent: None,
             trap_exit: false,
             init_timeout: None,
@@ -405,6 +500,28 @@ impl ProcessSpec {
 // The spawn factory (runs on the scheduler thread)
 // ---------------------------------------------------------------------------
 
+/// Mint the tier pid, set `trap_exit` + the optional parent link, install the
+/// bridge host so the scheduler drives its mailbox, and hand back the pid and
+/// the host-op sender. The shared scheduler-thread setup both tier factories run
+/// before launching their task/thread.
+fn install_tier_bridge(
+    sched: &mut Scheduler,
+    bridge: TaskBridge,
+    link_to_parent: &Option<ErlPid>,
+    trap_exit: bool,
+) -> (ErlPid, StdSender<HostOp>) {
+    let (pid, host) = spawn_rust_process(bridge, SpawnOpts::default(), sched.process_table_mut());
+    if let Some(proc) = sched.process_table_mut().get_mut(&pid) {
+        proc.flags.trap_exit = trap_exit;
+    }
+    if let Some(parent) = link_to_parent {
+        sched.process_table_mut().link(&pid, parent);
+    }
+    sched.install_rust_host(Box::new(host));
+    let host_op_tx = sched.host_op_sender();
+    (pid, host_op_tx)
+}
+
 /// Build the [`SpawnChildFactory`] for an async-tier spawn: it mints the pid,
 /// sets flags + links, installs the bridge host, spawns the drive task on the
 /// VM's runtime, and returns the pid immediately (P3: the scheduler-thread
@@ -420,19 +537,12 @@ pub(crate) fn async_spawn_factory(
     Box::new(
         move |sched: &mut Scheduler| -> Result<ErlPid, ChildSpawnError> {
             let (inbound_tx, inbound_rx) = unbounded_channel::<Term>();
-            let bridge = TaskBridge::Async(inbound_tx);
-            let (pid, host) =
-                spawn_rust_process(bridge, SpawnOpts::default(), sched.process_table_mut());
-
-            if let Some(proc) = sched.process_table_mut().get_mut(&pid) {
-                proc.flags.trap_exit = trap_exit;
-            }
-            if let Some(parent) = &link_to_parent {
-                sched.process_table_mut().link(&pid, parent);
-            }
-            sched.install_rust_host(Box::new(host));
-
-            let host_op_tx = sched.host_op_sender();
+            let (pid, host_op_tx) = install_tier_bridge(
+                sched,
+                TaskBridge::Async(inbound_tx),
+                &link_to_parent,
+                trap_exit,
+            );
             let ctx = AsyncCtx {
                 pid: pid.clone(),
                 inbound: inbound_rx,
@@ -451,4 +561,106 @@ pub(crate) fn async_spawn_factory(
             Ok(pid)
         },
     )
+}
+
+// ---------------------------------------------------------------------------
+// The thread tier (Home 4): a bounded OS-thread pool (P6)
+// ---------------------------------------------------------------------------
+
+/// The bounded thread-tier pool (P6). One named OS thread PER thread-tier
+/// process under a hard ceiling of permits: the tier hosts long-lived processes,
+/// so "never thread-per-call" forbids per-message threads, not per-process ones.
+/// A spawn past the ceiling is a loud [`SpawnProcessError::PoolSaturated`](crate::SpawnProcessError)
+/// -- no silent queueing. A thread's permit is returned when it exits.
+///
+/// The ceiling is programmatic (a `HeadlessVm` / spawn-surface parameter,
+/// default [`DEFAULT_THREAD_CEILING`]); the `dream.toml` config key is a named
+/// residual for the config-validation increment.
+pub struct ThreadTierPool {
+    permits: Arc<Semaphore>,
+}
+
+/// The default thread-tier ceiling when the embedder names none.
+pub const DEFAULT_THREAD_CEILING: usize = 128;
+
+impl ThreadTierPool {
+    /// A pool with `ceiling` concurrent thread-tier processes.
+    pub fn new(ceiling: usize) -> Arc<Self> {
+        Arc::new(Self {
+            permits: Arc::new(Semaphore::new(ceiling)),
+        })
+    }
+
+    /// Take one permit without blocking, or `None` if the pool is at its
+    /// ceiling. The permit is held for the OS thread's whole life and dropped
+    /// (returned) when it exits.
+    pub(crate) fn try_acquire(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.permits).try_acquire_owned().ok()
+    }
+}
+
+/// Build the [`SpawnChildFactory`] for a thread-tier spawn: it mints the pid,
+/// sets flags + links, installs the bridge host, spawns the named OS thread
+/// carrying the pool `permit`, and returns the pid immediately (P3). The thread
+/// blocks on its mailbox; on exit it returns the permit (drops it) and pushes
+/// the terminating host-op.
+pub(crate) fn thread_spawn_factory(
+    body: ThreadBody,
+    name: Atom,
+    link_to_parent: Option<ErlPid>,
+    trap_exit: bool,
+    latch: AckLatch,
+    permit: OwnedSemaphorePermit,
+) -> SpawnChildFactory {
+    Box::new(
+        move |sched: &mut Scheduler| -> Result<ErlPid, ChildSpawnError> {
+            let (inbound_tx, inbound_rx) = std::sync::mpsc::channel::<Term>();
+            let (pid, host_op_tx) = install_tier_bridge(
+                sched,
+                TaskBridge::Thread(Mutex::new(inbound_tx)),
+                &link_to_parent,
+                trap_exit,
+            );
+            let ctx = ThreadCtx {
+                pid: pid.clone(),
+                inbound: inbound_rx,
+                ack: latch.clone(),
+            };
+            let service = name.as_str().to_owned();
+            let thread_pid = pid.clone();
+            std::thread::Builder::new()
+                .name(service.clone())
+                .spawn(move || {
+                    // The permit lives for the whole thread; dropping it here
+                    // (on any exit path) returns it to the pool.
+                    let _permit = permit;
+                    let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| body(ctx)));
+                    finalize_thread(outcome, &latch, &host_op_tx, &thread_pid, &service);
+                })
+                .map_err(|e| -> ChildSpawnError {
+                    format!("thread-tier OS thread spawn failed: {e}").into()
+                })?;
+            Ok(pid)
+        },
+    )
+}
+
+/// Apply a thread body's outcome (its `catch_unwind` result), mapping a caught
+/// panic to the `{rust_panic, Msg}` fault, then delegating to [`finalize`] --
+/// the same init-ack + terminating-host-op contract as the async tier.
+fn finalize_thread(
+    outcome: std::thread::Result<Result<(), ExitReason>>,
+    latch: &AckLatch,
+    host_op_tx: &StdSender<HostOp>,
+    pid: &ErlPid,
+    service: &str,
+) {
+    let mapped = match outcome {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(reason)) => Err(TaskFault::Exit(reason)),
+        Err(payload) => Err(TaskFault::Panic(
+            dreamvm_resources::truncate_panic_message(&payload_string(payload)).to_owned(),
+        )),
+    };
+    finalize(mapped, latch, host_op_tx, pid, service);
 }
