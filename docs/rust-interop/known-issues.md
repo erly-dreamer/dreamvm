@@ -94,14 +94,6 @@ defects and warts.
   was never buildable as written; a dirty `#[bif]` called from BEAM is
   the honest shape. [from: E5 Stage 1]
 
-- **`dreamvm build` cannot actually run.** The generated bin crate
-  pins `dreamvm-cli = "=X.Y.Z"` as a REGISTRY dependency while every
-  workspace crate is `publish = false`, so `cargo generate-lockfile`
-  cannot resolve it. No `dream.build.toml` exists anywhere in the
-  tree and there are zero integration tests: E1 shipped its generator
-  untested against a real build. [from: E5 Stage 1; blocks the
-  acceptance test's native-crate-upgrade survival beat]
-
 - **seq_trace receive-side token application is missing for Rust-tier
   processes.** The SEND event + token stamping landed (C6); the token
   is delivered into the inbox entry but `try_receive` drops it, and the

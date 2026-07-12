@@ -194,13 +194,39 @@ fn cli_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
+/// The `dreamvm-cli` dependency line the generated crate carries.
+///
+/// **Why this is a PATH dep, not a bare registry pin.** `dreamvm-cli` is
+/// `publish = false` (the whole workspace is, pre-1.0) and exists on no
+/// registry, so a bare `dreamvm-cli = "=X.Y.Z"` is UNRESOLVABLE -- `cargo
+/// generate-lockfile` fails and `dreamvm build` cannot run at all. The
+/// generator therefore emits a path dep at the CLI source tree it was itself
+/// built from (`CARGO_MANIFEST_DIR`, baked in at compile time), carrying the
+/// exact `version` alongside so the ABI-lockstep intent survives: cargo
+/// honours the path for resolution and still verifies the version matches.
+///
+/// `DREAMVM_CLI_PATH` overrides it (a relocated or vendored checkout).
+///
+/// When DREAM publishes, this collapses back to the bare registry pin -- the
+/// version is already exact, so only the `path` key drops. Recorded in
+/// `07-assembly.md`.
+fn cli_dep_line() -> String {
+    let path =
+        std::env::var("DREAMVM_CLI_PATH").unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_owned());
+    format!(
+        "dreamvm-cli = {{ version = \"={}\", path = \"{}\" }}\n",
+        cli_version(),
+        path.replace('\\', "\\\\").replace('"', "\\\"")
+    )
+}
+
 /// Generate the `Cargo.toml` for the thin bin crate.
 ///
 /// Pins `dreamvm-cli` to an exact `=X.Y.Z` (ABI lockstep with the generator),
 /// writes each native entry verbatim, and pins `panic = "unwind"` in the
 /// release profile so a workspace-inherited abort cannot apply.
 pub fn generate_cargo_toml(manifest: &BuildManifest) -> String {
-    let mut deps = format!("dreamvm-cli = \"={}\"\n", cli_version());
+    let mut deps = cli_dep_line();
     for entry in &manifest.native.crates {
         deps.push_str(&format!("{} = {}\n", entry.name, entry.cargo_dep_value()));
     }
@@ -580,7 +606,18 @@ mod tests {
         let m = BuildManifest::parse(SAMPLE).unwrap();
         let toml = generate_cargo_toml(&m);
         // Exact `=` pin on the CLI: the generated bin must match the generator.
-        assert!(toml.contains(&format!("dreamvm-cli = \"={}\"", env!("CARGO_PKG_VERSION"))));
+        // The CLI dep carries the exact version AND a path: the workspace is
+        // publish=false, so a bare registry pin is unresolvable and
+        // `cargo generate-lockfile` would fail (the E1 bug this pins).
+        assert!(toml.contains(&format!("version = \"={}\"", env!("CARGO_PKG_VERSION"))));
+        assert!(
+            toml.contains("dreamvm-cli = { version ="),
+            "the CLI dep must be a path dep carrying its exact version"
+        );
+        assert!(
+            toml.contains("path = \""),
+            "a publish=false CLI can only be resolved through a path dep"
+        );
         // Native entries verbatim.
         assert!(toml.contains("ex_tokenize_native = { version = \"1.3.0\" }"));
         assert!(toml.contains(
@@ -617,5 +654,47 @@ mod tests {
         syn::parse_file(&main).expect("generated main.rs must be valid Rust");
         let toml = generate_cargo_toml(&m);
         toml::from_str::<toml::Value>(&toml).expect("generated Cargo.toml must be valid TOML");
+    }
+
+    /// THE test E1 shipped without: the generated crate must actually RESOLVE.
+    /// `cargo generate-lockfile` is the cheapest honest proof -- it exercises
+    /// the dependency graph without a full compile. Before the path-dep fix
+    /// this failed outright (`dreamvm-cli` is publish=false and on no
+    /// registry), which is why `dreamvm build` could never have run.
+    #[test]
+    fn the_generated_crate_resolves_with_cargo() {
+        let dir = std::env::temp_dir().join(format!(
+            "dreamvm-build-resolve-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("src")).expect("mkdir");
+
+        // A manifest with NO native crates: the CLI dep alone is what broke.
+        let manifest = BuildManifest::default();
+        std::fs::write(dir.join("Cargo.toml"), generate_cargo_toml(&manifest)).expect("write toml");
+        std::fs::write(dir.join("src/main.rs"), generate_main_rs(&manifest, "", ""))
+            .expect("write main");
+
+        let out = std::process::Command::new("cargo")
+            .arg("generate-lockfile")
+            .current_dir(&dir)
+            .output()
+            .expect("spawn cargo");
+
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "the generated crate must resolve; `cargo generate-lockfile` failed:\n{stderr}"
+        );
+        assert!(
+            dir.join("Cargo.lock").is_file(),
+            "a lockfile must be produced"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
