@@ -816,8 +816,11 @@ no tier ships fire-and-forget spawn.
   (sealed traits / `#[non_exhaustive]` markers carrying `stability:`
   doc tags for the internal tier). Without this, the tier gate has no
   artifact. [S]
-  STATUS 2026-07-12: LANDED. `16-surface-inventory.md` -- 8 BEAM verbs, 80
-  SDK items across 8 modules, every one tiered and every one in the prelude.
+  STATUS 2026-07-12: LANDED. `16-surface-inventory.md` -- 8 BEAM verbs, 83
+  SDK items across 9 modules, every one tiered and every one in the prelude.
+  (The gate earned its keep on contact: the C6 lane's `config` module reached
+  the SDK because the inventory refused to render a surface `lib.rs` did not
+  export -- E3b's first catch, landed by that lane.)
   GENERATED, not hand-written: `cargo xtask surface-inventory` renders it
   from the `#[bif]` attributes + their new `stability:` doc tags, the
   interp's new `INTERCEPTS` const (now the single source of truth that
