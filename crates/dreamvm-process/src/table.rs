@@ -4539,6 +4539,26 @@ impl ProcessTable {
         self.processes.pids()
     }
 
+    /// The number of processes parked on an in-flight blocking/offload trap.
+    ///
+    /// Identified by `TrapWaiting` status AND a non-`None` `pending_trap` -- the
+    /// same predicate `Scheduler::has_pending_traps` gates on. Derived by scan,
+    /// deliberately NOT a maintained counter: a scan cannot fall out of sync
+    /// with the several park/clear/reap sites, and the trap set is small.
+    /// O(n_processes), fine for the `dreamvm:blocking_pool_info/0` introspection
+    /// verb. This is a REAL count (never sentineled): the acceptance demo's
+    /// cancellation beat ("kill the request, watch the pool free") depends on it.
+    pub fn pending_trap_count(&self) -> usize {
+        self.iter_pids()
+            .filter(|pid| {
+                self.processes
+                    .get(pid)
+                    .map(|p| p.status == ProcessStatus::TrapWaiting && p.pending_trap.is_some())
+                    .unwrap_or(false)
+            })
+            .count()
+    }
+
     /// Install a child process's spawn intent and publish it to the scheduler.
     pub fn set_spawn_intent(&mut self, pid: &ErlPid, intent: SpawnIntent) -> bool {
         let Some(proc) = self.processes.get_mut(pid) else {
@@ -11138,6 +11158,44 @@ mod tests {
             proc.status,
             ProcessStatus::TrapWaiting,
             "the trap-parked status is untouched by the refused pack"
+        );
+    }
+
+    /// `pending_trap_count` counts exactly the processes parked on an in-flight
+    /// trap (status `TrapWaiting` + a live `pending_trap`) -- the real in-flight
+    /// gauge `dreamvm:blocking_pool_info/0` reports. A plain runnable process is
+    /// not counted; parking one bumps the count; a second untrapped process does
+    /// not.
+    #[test]
+    fn pending_trap_count_counts_only_trap_parked_processes() {
+        let atoms = Arc::new(AtomTable::default());
+        let mut table = ProcessTable::new(atoms);
+
+        let idle = table.spawn(SpawnOpts::default());
+        let worker = table.spawn(SpawnOpts::default());
+        assert_eq!(
+            table.pending_trap_count(),
+            0,
+            "no process is trap-parked yet"
+        );
+
+        let fut: crate::process::TrapFuture = Box::pin(async { Ok(Term::nil()) });
+        assert!(table.install_pending_trap(&worker, fut));
+        assert_eq!(
+            table.pending_trap_count(),
+            1,
+            "parking `worker` on a trap makes the in-flight count 1"
+        );
+
+        // The idle process (Runnable, no pending_trap) is not counted.
+        assert!(
+            table.get(&idle).unwrap().pending_trap.is_none(),
+            "the idle process is genuinely untrapped"
+        );
+        assert_eq!(
+            table.pending_trap_count(),
+            1,
+            "an untrapped process does not inflate the in-flight count"
         );
     }
 

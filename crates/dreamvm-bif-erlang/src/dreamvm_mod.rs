@@ -12,8 +12,9 @@
 //! `dreamvm:*`).
 
 use dreamvm_error::Exception;
+use dreamvm_process::ProcessTable;
 use dreamvm_resources::{NativeCrate, build_info, resource_info_all, resource_info_one};
-use dreamvm_term::Term;
+use dreamvm_term::{Pid, Term};
 use erly_symbols::Atom;
 
 /// An untabled, content-addressed atom term from a first-party name. No interner
@@ -103,6 +104,45 @@ pub fn bif_dreamvm_build_info_0() -> Result<Term, Exception> {
     Ok(Term::map_from_pairs(pairs))
 }
 
+/// `dreamvm:blocking_pool_info/0` -- the in-flight dirty/offload trap count and
+/// the offload pool size.
+///
+/// Returns `#{in_flight => N, pool_size => S | unknown}`.
+///
+/// `in_flight` is REAL from day one: the number of processes parked on an
+/// in-flight blocking/offload trap (`ProcessTable::pending_trap_count`), derived
+/// by scan and never sentineled. This is the one introspection surface the
+/// acceptance demo's cancellation beat depends on -- "kill the request, watch
+/// the pool free" is `in_flight` dropping.
+///
+/// `pool_size` is the configured blocking/offload pool cap. It is the atom
+/// `unknown` at v1: DREAM offloads to tokio's default blocking pool, which it
+/// neither configures (`max_blocking_threads`) nor tracks, so there is no honest
+/// number to report -- a marked sentinel beats a plausible lie, exactly as
+/// `rust_memory` is `unknown` in `native_info`. It becomes a real value when a
+/// deliberate pool cap is set and stamped.
+///
+/// Cost class: O(n_processes) scan -- a bounded introspection walk, not
+/// stop-the-world. Additive DREAM-native surface; pure-BEAM code never calls it.
+#[dreamvm_bif_macro::bif(
+    module = "dreamvm",
+    name = "blocking_pool_info",
+    arity = 0,
+    cost = 2,
+    wants_process = true
+)]
+pub fn bif_dreamvm_blocking_pool_info_0(
+    _caller: &Pid,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    let in_flight = table.pending_trap_count();
+    let pairs = vec![
+        (atom("in_flight"), Term::int(in_flight as i64)),
+        (atom("pool_size"), atom("unknown")),
+    ];
+    Ok(Term::map_from_pairs(pairs))
+}
+
 /// Build the `natives` list: a proper list of `#{name => B, source => B}` maps
 /// in manifest order. Folded from the tail so the emitted list preserves the
 /// declared order.
@@ -135,6 +175,33 @@ mod tests {
                 .unwrap_or_else(|| panic!("key {key:?} not in map")),
             other => panic!("expected a map, got {other:?}"),
         }
+    }
+
+    /// `blocking_pool_info/0` on a quiet table reports zero in-flight traps and
+    /// the honest `unknown` pool-size sentinel. The real non-zero counting is
+    /// proven in `dreamvm-process`'s `pending_trap_count` test (where a real
+    /// trap future can be installed); this covers the BIF shape + delegation.
+    #[test]
+    fn blocking_pool_info_reports_zero_in_flight_and_unknown_pool_size() {
+        use dreamvm_atom_table::AtomTable;
+        use dreamvm_process::SpawnOpts;
+        use std::sync::Arc;
+
+        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+        let caller = Pid::new(table.spawn(SpawnOpts::default()));
+
+        let info = bif_dreamvm_blocking_pool_info_0_inner(&caller, &mut table)
+            .expect("blocking_pool_info/0 never raises");
+        assert_eq!(
+            map_get(&info, "in_flight"),
+            Term::int(0),
+            "a quiet table has no in-flight traps"
+        );
+        assert_eq!(
+            map_get(&info, "pool_size"),
+            atom("unknown"),
+            "the pool cap is an honest sentinel until deliberately configured"
+        );
     }
 
     // nextest isolates each test in its own process, so the build-info registry
