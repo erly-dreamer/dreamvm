@@ -51,6 +51,7 @@
 
 mod code_host;
 mod command;
+mod embed;
 mod erpc_host;
 mod error;
 mod ets_table;
@@ -121,6 +122,9 @@ pub use io_host::{DiscardSink, IoHostInbound, SupervisedIoHost, install_io_host}
 // (`dreamvm_node_substrate::NODEUP_FORWARD_SENTINEL` / `NODEDOWN_FORWARD_SENTINEL`)
 // so both sides share one contract.
 pub use headless::HeadlessVm;
+// Embedded mode (v0.8 E7): the public embedding surface -- DREAM as a crate a
+// Rust binary links, the way SQLite links into an app (14-embedding.md).
+pub use embed::{BootError, Dream, DreamConfig};
 pub use net_kernel_host::{NetKernelHostInbound, SupervisedNetKernelHost, install_net_kernel_host};
 pub use node::{CallError, EvalError, Node, SendError, SpawnError, SpawnProcessError};
 // v0.8 D1/D2: the async + thread process tiers (Home 3 / Home 4). A native

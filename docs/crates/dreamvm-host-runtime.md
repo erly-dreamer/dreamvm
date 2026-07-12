@@ -869,3 +869,46 @@ and enqueues it to `HostEvent.subscriber`'s mailbox.
   to the `thread::sleep` backstop -- so the Notify would not help
   latency, and a wall bench is backstop-dominated), and async BIFs run
   inline. Landing the runtime enabler unblocks all four at once.
+
+## v0.8: embedded mode -- `Dream`/`DreamConfig`/`stop` (E7)
+
+The public embedding surface (`14-embedding.md`): DREAM as a crate a Rust
+binary links, the way SQLite links into an app. `embed.rs` promotes the
+internal `HeadlessVm` mechanics to `Dream::start` / `DreamConfig` / `Dream::stop`.
+
+- **Crate home = here (layer 8), not `dreamvm` (7) or `dreamvm-cli` (9).**
+  `Dream::start` composes the layer-7 boot wiring
+  (`dreamvm::Vm::build_persistent_scheduler`) with the layer-8 `HeadlessVm`
+  wrapper + `Node`. It cannot live in `dreamvm` (7): a `Node` cannot be named
+  from layer 7 (the same reason `HeadlessVm` is here). It deliberately does NOT
+  live in `dreamvm-cli` (9): that crate sets a `#[global_allocator]` in its
+  LIB, and `14-embedding.md`'s idle-cost contract forbids a library allocator
+  imposition on the embedder ("jemalloc is a CLI-binary default, not a library
+  imposition -- the host's allocator choice stands"). This crate sets no global
+  allocator. The new prod edge `dreamvm-host-runtime (8) -> dreamvm (7)` is
+  downward; `dreamvm`'s reciprocal dep is DEV-only, so the graph is acyclic in
+  production and check-layers stays green.
+- **The two runtime-ownership modes** are inherited verbatim from `HeadlessVm`:
+  DREAM owns its runtime (default) or the host lends one via
+  `DreamConfig::tokio_handle(h)`. `Dream::start` builds the transient
+  `dreamvm::Vm` on a dedicated thread so the `Vm`'s (unused) current-thread
+  tokio runtime is dropped OFF any caller async context -- `start` is a
+  first-class call from an embedder's async `main`, and dropping a tokio
+  `Runtime` in an async context panics.
+- **panic=unwind boot check**: `Dream::start` refuses `panic = "abort"` via
+  `cfg!(panic = "abort")` (a whole-binary codegen property, so an embedder
+  building `-C panic=abort` compiles this crate with it too) -- the same refusal
+  `dreamvm build` makes, at start time for an embedder's own build.
+- **One `Dream` per process**: a process-global guard; a concurrent second
+  `start` returns `BootError::AlreadyRunning`; a sequential start after `stop`
+  succeeds (the per-VM statics are quiescent).
+- **Headless profile only.** `DreamConfig::headless()` (rung 1: embedded logic +
+  native supervision, no distribution) is fully delivered. The full
+  cluster-citizen profile (`DreamConfig::node(name, cookie)`, rung 2) and the
+  `schedulers(n)` knob are NOT shipped: they need the daemon's distribution /
+  multi-scheduler-serving machinery, which the promoted headless seam excludes
+  (`headless.rs`: "minus distribution / EPMD / signal handling"). Not stubbed;
+  routed to a follow-on when that machinery is promoted. The feature-gate
+  footprint documentation + the idle-cost floor publication (headless-no-OTP vs
+  full embedded stdlib) ride that same follow-on, since half the comparison is
+  the OTP profile.

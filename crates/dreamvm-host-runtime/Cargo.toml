@@ -7,6 +7,15 @@ license.workspace = true
 description = "Supervised erly-pg-host-tokio adapter for DREAM (pg integration Option A) (v0.5 C6)"
 
 [dependencies]
+# Embedded mode (v0.8 E7): `Dream::start`/`DreamConfig`/`stop` promote the
+# headless boot to the public embedding surface. The boot WIRING (build the
+# seeded `Scheduler` from the code path + loaded modules + OTP logger ETS) lives
+# in the `dreamvm` VM facade (layer 7); this crate (layer 8) pairs that
+# scheduler with a `Node` in `HeadlessVm`, so the composition of the two -- which
+# is `Dream::start` -- lands here. The edge is DOWNWARD (8 -> 7) and acyclic in
+# the production graph: `dreamvm`'s reciprocal dep on this crate is DEV-only
+# (benches/tests), which cargo permits and check-layers exempts.
+dreamvm = { path = "../dreamvm" }
 # The RustProcess trait whose lifecycle owns the host task (start/shutdown).
 dreamvm-rust-process = { path = "../dreamvm-rust-process" }
 # Term: the RustProcess::handle_message signature surface.
