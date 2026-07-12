@@ -225,23 +225,43 @@ RESOLVED (a fiber process is a BEAM process whose synthetic entry
 calls a capture-free bootstrap BIF that traps into the FiberFuture --
 completion/crash exit through EXISTING bytecode paths, zero new
 resolution seams; spawn hand-off = pid-keyed one-shot registry).
-IN FLIGHT: **lane-d3a** (opus, slot-2): D3 increment 3 from the
-pinned plan (registry + bootstrap BIF + synthetic entry + the
-fiber-aware poll wrap gated on the fiber flag + spike-mirror
-integration tests); **E1 LANDED +
-INTEGRATED + PUSHED** (main 64eb314d, sweep 9983/9983): the
+**E1 LANDED + PUSHED** (main 64eb314d, sweep 9983/9983): the
 dreamvm build thin generator (cli lib/bin split; panic-abort refused
 in every spelling), dream.build.toml strict manifest, dream.build.lock,
-dreamvm:build_info/0 (binaries-not-atoms hashes; generated flag),
-[native] verified_against validation row, ADR 0032
-native-assembly-and-trust (the D3 fiber ADR renumbered to 0033).
-C4's residual (a) STOP-verified as still consumer-gated (the daemon
-links no #[import] consumer -- wiring would be the no-op costume;
-the oracle-closure seam is signposted for the first consumer). NEXT on their landing:
-fable reviews; D3 inc 4+ (R5 pin, spawn factory + Fiber verbs, ADR
-0032, the riders: pg D3-unit, fiber multi_call gather, inline-import
-proof); then the remaining E-phase lanes (E3+twin, E3b, E4, E6, E7);
-E5 = fable orchestrates.
+dreamvm:build_info/0 (binaries-not-atoms hashes), [native]
+verified_against row, ADR 0032 native-assembly-and-trust; C4's
+residual (a) STOP-verified as still consumer-gated.
+**D3 THROUGH INC 4 + E6 + E7 LANDED (2026-07-12 morning):** inc 3
+(lane-d3a: token-keyed bootstrap registry + synthetic entry + the
+fiber-aware poll wrap with BOTH park arms -- the take-first RecvAny
+arm ADJUDICATED as a substrate delta beside ADR 0031 after the
+lane's STOP proved A5 is ref-selective by construction; 5
+spike-mirror proofs; the sweep caught a Process-size regression,
+fixed to the rare cluster); inc 4 (R5 verified STRUCTURAL: both
+migration exits route through is_migratable; test pins both arms
+incl. the belt-and-braces flag); **ADR 0033 CUT** (unsafe-Send
+option A + the ambient resume channel + the park arms +
+bytecode-riding exits; is_migratable is now load-bearing for MEMORY
+SAFETY). E6 lint pack (10/16 Tier-A, enforced scanner invariant;
+L043 Tier-B by FP discipline). E7 embedded rung 1
+(Dream/DreamConfig/BootError in host-runtime, layering+allocator-
+derived home; the dreamvm::Dream spelling resolves via the NEW
+dreamvm_native::embed module; node()/schedulers()/dual-idle-cost =
+named no-fake residuals). **KNOWN-ISSUES REGISTER LIVE**
+(docs/rust-interop/known-issues.md, the owner-directed
+capture-then-fix loop): env.send unregistered-name badarg FIXED
+(parity bug), EvalHandle::node() FIXED, Sender-Sync probe-resolved,
+2 flake-class members registered + the leak-test convergence fix.
+OWNER DIRECTIVE: after the main batches -> Phase F -> the register
+-> QoL (candidate list in backlog.md section 1). IN FLIGHT:
+**lane-d3b** (opus, slot-2): D3 inc 5 -- the fiber PUBLIC surface
+(Fiber handle + verbs over the landed channel [per-verb shims
+sanctioned if Deref-to-Env fights the capability-backed protocol],
+ProcessSpec::sync, Node::spawn_sync with the D1 handshake, SDK
+re-exports). NEXT: fable review + integrate d3b; the D3 riders (pg
+D3-unit, fiber multi_call gather, inline-import proof); the E3 brief
+(fable pins: process_info contract + the introspection twin);
+E3b/E4 lanes; E5 = fable orchestrates; then Phase F.
 
 **Model routing (session orchestrator = fable).** Ceiling-or-horizon
 items stay in the orchestrator loop or go to fable subagents:
