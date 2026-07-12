@@ -121,11 +121,27 @@ A native process is an ordinary child:
 ```elixir
 children = [
   SkutterWeb.Endpoint,
-  {DreamVM.Native, type: :skutter_planner, restart: :permanent},
+  # The SHIPPED spelling: `dreamvm:spawn_native/3` is start_link-shaped,
+  # so a native process is an ordinary MFA child spec -- no shim, no
+  # package dependency, and it works in a stock daemon today.
+  %{id: :skutter_planner,
+    start: {:dreamvm, :spawn_native, [:skutter_planner, [], :skutter_planner]},
+    restart: :permanent},
   {Skutter.Fleet.Twin, []}
 ]
 Supervisor.init(children, strategy: :rest_for_one)
 ```
+
+The `{DreamVM.Native, type: :skutter_planner}` sugar above it is
+DEFERRED, not dropped: it is a two-line `child_spec/1` wrapper around
+exactly the MFA above, and it needs a home -- DREAM ships NO
+Elixir-facing package today (verified 2026-07-12: every `.ex` in the
+tree is a test fixture or the acceptance demo). Shipping one is a
+PACKAGING decision (hex name, versioning, release coupling), not an
+interop one, so the interop layer stands on the MFA spelling and the
+sugar rides whenever/if DREAM ships an Elixir package. Nothing is
+blocked by its absence: restart strategies, shutdown escalation, and
+intensity limits all work on the MFA child spec.
 
 Restart strategies, shutdown escalation, intensity limits -- all the
 supervisor's, unchanged; the native process participates through the
