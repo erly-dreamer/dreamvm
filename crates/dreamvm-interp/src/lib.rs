@@ -17307,7 +17307,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             None,
             None,
         ) {
-            MfaDispatchOutcome::Handled(step) => Some(step),
+            MfaDispatchOutcome::Handled(step) => {
+                // A native-backed target whose BEAM wrapper has not loaded yet
+                // signals autoload from inside the shared MFA funnel. The
+                // scheduler re-runs THIS erlang:apply/3 instruction, so restore
+                // its input register shape rather than leaving the expanded
+                // target arguments splatted over M/F/Args. Without this, a
+                // one-argument call retries as Arg:F(Args) (for example,
+                // code:ensure_loaded(gen_server) became
+                // gen_server:ensure_loaded(gen_server)).
+                if matches!(step, Err(InterpError::ModuleNotLoaded { .. })) {
+                    self.process.x_regs[0] = apply_m;
+                    self.process.x_regs[1] = apply_f;
+                    self.process.x_regs[2] = apply_a;
+                }
+                Some(step)
+            }
             MfaDispatchOutcome::FallThrough => {
                 // Not an intercept / BIF: user-module dispatch or autoload.
                 if !target_module_present {
@@ -17485,7 +17500,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     None,
                     None,
                 ) {
-                    MfaDispatchOutcome::Handled(step) => return Some(step),
+                    MfaDispatchOutcome::Handled(step) => {
+                        if matches!(step, Err(InterpError::ModuleNotLoaded { .. })) {
+                            self.restore_dynamic_apply_args(saved);
+                        }
+                        return Some(step);
+                    }
                     MfaDispatchOutcome::FallThrough => {
                         self.restore_dynamic_apply_args(saved);
                     }
@@ -31312,6 +31332,190 @@ mod tests {
             Term::from(1234i64),
             "env[0] must not be written into the fun register before autoload"
         );
+    }
+
+    #[test]
+    fn apply3_autoload_preserves_module_function_and_args_before_retry() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_code_server::{CodePath, CodeServer};
+        use dreamvm_ir::{ExtFunc, FunctionIr};
+        use dreamvm_process::ProcessTable;
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex, RwLock};
+
+        let atom_table = Arc::new(make_atom_table());
+        let caller_mod = atom_table.intern("apply3_retry_caller").unwrap();
+        let caller_fun = atom_table.intern("run").unwrap();
+        let erlang = atom_table.intern("erlang").unwrap();
+        let apply = atom_table.intern("apply").unwrap();
+        let target_mod = atom_table.intern("apply3_retry_target").unwrap();
+        let target_fun = atom_table.intern("serve").unwrap();
+        let target_arg = Term::atom_indexed(atom_table.intern("payload").unwrap());
+        let target_args = Term::cons(target_arg.clone(), Term::nil());
+
+        let instructions = vec![
+            Instruction::Label { n: 1 },
+            Instruction::Move {
+                src: Operand::Literal(Term::atom_indexed(target_mod.clone())),
+                dst: Register::X(0),
+            },
+            Instruction::Move {
+                src: Operand::Literal(Term::atom_indexed(target_fun.clone())),
+                dst: Register::X(1),
+            },
+            Instruction::Move {
+                src: Operand::Literal(target_args.clone()),
+                dst: Register::X(2),
+            },
+            Instruction::CallExt {
+                arity: 3,
+                dest: ExtFunc {
+                    module: erlang,
+                    function: apply,
+                    arity: 3,
+                    bif_slot: None,
+                },
+            },
+            Instruction::Return,
+        ];
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
+        label_offsets.insert(Label(1), 0);
+        let module = DreamModule::with_defaults(
+            caller_mod,
+            vec![FunctionIr {
+                name: caller_fun,
+                arity: 0,
+                entry: Label(1),
+            }],
+            instructions,
+            label_offsets,
+        );
+
+        let wrapper_dir = tempfile::tempdir().unwrap();
+        std::fs::write(wrapper_dir.path().join("apply3_retry_target.beam"), []).unwrap();
+        let process_bif_table = ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let mut ctx =
+            ProcessBifCtx::for_test(&mut process_table, &process_bif_table, atom_table.as_ref());
+        ctx.module_table = Some(Arc::new(HashMap::new()));
+        ctx.code_server = Some(Arc::new(Mutex::new(CodeServer::new())));
+        ctx.code_path = Some(Arc::new(RwLock::new(CodePath::from_dirs([wrapper_dir
+            .path()
+            .to_path_buf()]))));
+
+        let bif_table = BifTable::new();
+        let mut process = make_process();
+        let err = run(&mut process, &module, &bif_table, Some(&mut ctx)).unwrap_err();
+
+        assert!(
+            matches!(
+                err,
+                InterpError::ModuleNotLoaded {
+                    ref module,
+                    resume_ip: 4
+                } if module == &target_mod
+            ),
+            "apply/3 target should request autoload at the original call site, got {err:?}"
+        );
+        assert_eq!(process.x_regs[0], Term::atom_indexed(target_mod));
+        assert_eq!(process.x_regs[1], Term::atom_indexed(target_fun));
+        assert_eq!(process.x_regs[2], target_args);
+    }
+
+    #[test]
+    fn apply2_autoload_preserves_fun_and_args_before_retry() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_code_server::{CodePath, CodeServer};
+        use dreamvm_ir::{ExtFunc, FunctionIr};
+        use dreamvm_process::ProcessTable;
+        use dreamvm_term::FunKind;
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex, RwLock};
+
+        let atom_table = Arc::new(make_atom_table());
+        let caller_mod = atom_table.intern("apply2_retry_caller").unwrap();
+        let caller_fun = atom_table.intern("run").unwrap();
+        let erlang = atom_table.intern("erlang").unwrap();
+        let apply = atom_table.intern("apply").unwrap();
+        let target_mod = atom_table.intern("apply2_retry_target").unwrap();
+        let target_fun = atom_table.intern("serve").unwrap();
+        let target_arg = Term::atom_indexed(atom_table.intern("payload").unwrap());
+        let target_args = Term::cons(target_arg, Term::nil());
+        let external_fun = Term::fun(FunClosure {
+            module: target_mod.clone(),
+            function: target_fun,
+            arity: 1,
+            fun_label: u32::MAX,
+            env: Vec::new(),
+            index: 0,
+            old_uniq: 0,
+            new_uniq: None,
+            kind: FunKind::External,
+            creator: None,
+        });
+
+        let instructions = vec![
+            Instruction::Label { n: 1 },
+            Instruction::Move {
+                src: Operand::Literal(external_fun.clone()),
+                dst: Register::X(0),
+            },
+            Instruction::Move {
+                src: Operand::Literal(target_args.clone()),
+                dst: Register::X(1),
+            },
+            Instruction::CallExt {
+                arity: 2,
+                dest: ExtFunc {
+                    module: erlang,
+                    function: apply,
+                    arity: 2,
+                    bif_slot: None,
+                },
+            },
+            Instruction::Return,
+        ];
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
+        label_offsets.insert(Label(1), 0);
+        let module = DreamModule::with_defaults(
+            caller_mod,
+            vec![FunctionIr {
+                name: caller_fun,
+                arity: 0,
+                entry: Label(1),
+            }],
+            instructions,
+            label_offsets,
+        );
+
+        let wrapper_dir = tempfile::tempdir().unwrap();
+        std::fs::write(wrapper_dir.path().join("apply2_retry_target.beam"), []).unwrap();
+        let process_bif_table = ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let mut ctx =
+            ProcessBifCtx::for_test(&mut process_table, &process_bif_table, atom_table.as_ref());
+        ctx.module_table = Some(Arc::new(HashMap::new()));
+        ctx.code_server = Some(Arc::new(Mutex::new(CodeServer::new())));
+        ctx.code_path = Some(Arc::new(RwLock::new(CodePath::from_dirs([wrapper_dir
+            .path()
+            .to_path_buf()]))));
+
+        let bif_table = BifTable::new();
+        let mut process = make_process();
+        let err = run(&mut process, &module, &bif_table, Some(&mut ctx)).unwrap_err();
+
+        assert!(
+            matches!(
+                err,
+                InterpError::ModuleNotLoaded {
+                    ref module,
+                    resume_ip: 3
+                } if module == &target_mod
+            ),
+            "apply/2 target should request autoload at the original call site, got {err:?}"
+        );
+        assert_eq!(process.x_regs[0], external_fun);
+        assert_eq!(process.x_regs[1], target_args);
     }
 
     /// An index AT or beyond the logical register count is genuinely out of

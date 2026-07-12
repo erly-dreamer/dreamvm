@@ -671,7 +671,7 @@ pub(crate) fn async_spawn_factory(
 /// A spawn past the ceiling is a loud [`SpawnProcessError::PoolSaturated`](crate::SpawnProcessError)
 /// -- no silent queueing. A thread's permit is returned when it exits.
 ///
-/// The ceiling is programmatic (a `HeadlessVm` / spawn-surface parameter,
+/// The ceiling is programmatic (a `SchedulerRuntime` / spawn-surface parameter,
 /// default [`DEFAULT_THREAD_CEILING`]); the `dream.toml` config key is a named
 /// residual for the config-validation increment.
 pub struct ThreadTierPool {

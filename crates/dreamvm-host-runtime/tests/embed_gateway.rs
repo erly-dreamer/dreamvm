@@ -2,10 +2,10 @@
 //!
 //! The whole `14-embedding.md` product frame, exercised through the PUBLIC
 //! embedding surface only -- `Dream::start` / `DreamConfig` / `Dream::node` /
-//! `Dream::stop`, no `HeadlessVm`, no raw `Scheduler`. This is what a Rust binary
+//! `Dream::stop`, no `SchedulerRuntime`, no raw `Scheduler`. This is what a Rust binary
 //! that links DREAM "the way SQLite links into an app" actually writes:
 //!
-//! 1. Boot the headless VM (rung 1: embedded logic + native supervision, no
+//! 1. Boot the embedded VM (rung 1: embedded logic + native supervision, no
 //!    distribution) from a Rust `main`.
 //! 2. Spawn a native gen_server on the running VM through the `Node`.
 //! 3. Serve a typed call end-to-end, off the VM thread, and decode the reply.
@@ -95,7 +95,7 @@ struct SumReq {
 #[test]
 fn embedded_dream_serves_a_native_gen_server_call_end_to_end() {
     let _vm = exclusive_vm();
-    let dream = Dream::start(DreamConfig::headless()).expect("headless boot");
+    let dream = Dream::start(DreamConfig::new()).expect("embedded boot");
 
     // Spawn the service on the running VM off the caller thread, through the Node.
     dream
@@ -123,8 +123,8 @@ fn embedded_dream_serves_a_native_gen_server_call_end_to_end() {
 #[test]
 fn explicit_zero_shutdown_budget_reports_timeout() {
     let _vm = exclusive_vm();
-    let dream = Dream::start(DreamConfig::headless().shutdown_timeout(std::time::Duration::ZERO))
-        .expect("headless boot");
+    let dream = Dream::start(DreamConfig::new().shutdown_timeout(std::time::Duration::ZERO))
+        .expect("embedded boot");
 
     assert_eq!(dream.stop(), ShutdownOutcome::TimedOut);
 }
@@ -142,8 +142,8 @@ fn embedded_dream_on_a_lent_runtime_serves_a_call() {
 
     runtime.block_on(async {
         let dream =
-            Dream::start(DreamConfig::headless().tokio_handle(tokio::runtime::Handle::current()))
-                .expect("headless boot on a lent runtime");
+            Dream::start(DreamConfig::new().tokio_handle(tokio::runtime::Handle::current()))
+                .expect("embedded boot on a lent runtime");
 
         // Spawning + call_blocking park the calling thread, so run them off the
         // async worker while the lent runtime keeps driving the VM.
@@ -177,11 +177,11 @@ fn lent_runtime_honors_the_configured_thread_ceiling() {
 
     runtime.block_on(async {
         let dream = Dream::start(
-            DreamConfig::headless()
+            DreamConfig::new()
                 .tokio_handle(tokio::runtime::Handle::current())
                 .thread_ceiling(1),
         )
-        .expect("headless boot on a lent runtime");
+        .expect("embedded boot on a lent runtime");
 
         tokio::task::spawn_blocking(move || {
             let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
@@ -213,7 +213,7 @@ fn lent_runtime_honors_the_configured_thread_ceiling() {
 }
 
 /// Clean teardown: [`Dream::stop`] joins the scheduler thread synchronously, so
-/// no `dreamvm-headless` thread survives a start/stop round trip. Counting live
+/// no `dreamvm-scheduler` thread survives a start/stop round trip. Counting live
 /// threads by name is exact here -- the scheduler thread is deterministically
 /// joined (unlike the owned runtime's workers, which tear down in the background).
 #[cfg(target_os = "linux")]
@@ -221,10 +221,10 @@ fn lent_runtime_honors_the_configured_thread_ceiling() {
 fn start_stop_round_trip_leaks_no_scheduler_thread() {
     let _vm = exclusive_vm();
 
-    fn headless_scheduler_threads() -> usize {
-        // Linux caps a thread's `comm` at 15 chars, so the "dreamvm-headless"
-        // thread name (16) is stored truncated to "dreamvm-headles".
-        const COMM: &str = "dreamvm-headles";
+    fn scheduler_threads() -> usize {
+        // Linux caps a thread's `comm` at 15 chars, so the thread name is
+        // stored without its final two characters.
+        const COMM: &str = "dreamvm-schedul";
         let Ok(entries) = std::fs::read_dir("/proc/self/task") else {
             return 0;
         };
@@ -239,19 +239,19 @@ fn start_stop_round_trip_leaks_no_scheduler_thread() {
     }
 
     assert_eq!(
-        headless_scheduler_threads(),
+        scheduler_threads(),
         0,
         "no scheduler thread should exist before boot"
     );
 
     for _ in 0..3 {
-        let dream = Dream::start(DreamConfig::headless()).expect("boot");
+        let dream = Dream::start(DreamConfig::new()).expect("boot");
         // The scheduler thread sets its name shortly after spawn; wait bounded for
         // it to appear (the naming races `start`'s return, but the join at stop is
         // deterministic).
         let mut came_up = false;
         for _ in 0..200 {
-            if headless_scheduler_threads() == 1 {
+            if scheduler_threads() == 1 {
                 came_up = true;
                 break;
             }
@@ -266,7 +266,7 @@ fn start_stop_round_trip_leaks_no_scheduler_thread() {
         // never converges, so the assertion still catches it.
         let mut went_down = false;
         for _ in 0..200 {
-            if headless_scheduler_threads() == 0 {
+            if scheduler_threads() == 0 {
                 went_down = true;
                 break;
             }
@@ -286,9 +286,9 @@ fn start_stop_round_trip_leaks_no_scheduler_thread() {
 #[test]
 fn second_concurrent_start_is_refused_then_permitted_after_stop() {
     let _vm = exclusive_vm();
-    let first = Dream::start(DreamConfig::headless()).expect("first boot");
+    let first = Dream::start(DreamConfig::new()).expect("first boot");
 
-    match Dream::start(DreamConfig::headless()) {
+    match Dream::start(DreamConfig::new()) {
         Err(BootError::AlreadyRunning) => {}
         Err(other) => panic!("expected AlreadyRunning, got a different BootError: {other:?}"),
         Ok(_) => panic!("a second concurrent Dream::start must be refused, but it succeeded"),
@@ -297,14 +297,14 @@ fn second_concurrent_start_is_refused_then_permitted_after_stop() {
     first.stop();
 
     // Sequential start-after-stop is permitted.
-    let second = Dream::start(DreamConfig::headless()).expect("boot after the first stopped");
+    let second = Dream::start(DreamConfig::new()).expect("boot after the first stopped");
     second.stop();
 }
 
 #[test]
 fn teardown_keeps_the_process_guard_until_the_scheduler_joins() {
     let _vm = exclusive_vm();
-    let dream = Dream::start(DreamConfig::headless()).expect("first boot");
+    let dream = Dream::start(DreamConfig::new()).expect("first boot");
     let node = dream.node().clone();
     let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
@@ -332,7 +332,7 @@ fn teardown_keeps_the_process_guard_until_the_scheduler_joins() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
     let mut overlapping = None;
     while std::time::Instant::now() < deadline {
-        match Dream::start(DreamConfig::headless()) {
+        match Dream::start(DreamConfig::new()) {
             Err(BootError::AlreadyRunning) => std::thread::yield_now(),
             Err(other) => panic!("unexpected boot error during teardown: {other:?}"),
             Ok(second) => {
@@ -349,6 +349,6 @@ fn teardown_keeps_the_process_guard_until_the_scheduler_joins() {
         panic!("a second Dream started before the first scheduler joined");
     }
 
-    let next = Dream::start(DreamConfig::headless()).expect("boot after teardown");
+    let next = Dream::start(DreamConfig::new()).expect("boot after teardown");
     next.stop();
 }

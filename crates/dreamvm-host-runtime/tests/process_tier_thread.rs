@@ -2,7 +2,7 @@
 //! `ProcessSpec::thread` OS-thread process that IS a pid, answering a
 //! `Node::call_blocking` via `reply_via` (genuine blocking in the body), the
 //! `recv_timeout` idiom doing real blocking work, and the bounded-pool
-//! saturation backpressure (P6). Real seams throughout: a `HeadlessVm`, the C1
+//! saturation backpressure (P6). Real seams throughout: a `SchedulerRuntime`, the C1
 //! spawn seam, a real OS thread per process, and the alias-form gen_call reply.
 
 use std::time::{Duration, Instant};
@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
-    ExitReason, ExitReasonExt, HeadlessVm, ProcessSpec, RecvTimeout, SpawnProcessError,
+    ExitReason, ExitReasonExt, ProcessSpec, RecvTimeout, SchedulerRuntime, SpawnProcessError,
 };
 use dreamvm_messaging::{Delivery, Request};
 use dreamvm_nif::{Bytes, Decode, Encode};
@@ -23,9 +23,9 @@ fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid atom")
 }
 
-fn vm_with_ceiling(ceiling: usize) -> HeadlessVm {
+fn vm_with_ceiling(ceiling: usize) -> SchedulerRuntime {
     let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
-    HeadlessVm::spawn_with_thread_ceiling(sched, ceiling)
+    SchedulerRuntime::spawn_with_thread_ceiling(sched, ceiling)
 }
 
 #[derive(Encode, Decode, Request, Clone)]

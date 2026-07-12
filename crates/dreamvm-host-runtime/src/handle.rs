@@ -458,7 +458,7 @@ impl PgHostHandle {
 /// analogue of `dreamvm_resources::socket_delivery::drain`), converts each
 /// [`HostEvent`] to a DREAM term, and enqueues it into the subscriber's
 /// mailbox. That conversion and enqueue belong with the native pg host's
-/// headless-boot installation and the `pg_monitor` verb.
+/// scheduler-runtime installation and the `pg_monitor` verb.
 pub struct PgHostEvents {
     rx: StdReceiver<HostEvent>,
 }

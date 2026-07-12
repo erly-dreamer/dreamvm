@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_error::NativeOutcome;
-use dreamvm_host_runtime::{HeadlessVm, ShutdownOutcome};
+use dreamvm_host_runtime::{SchedulerRuntime, ShutdownOutcome};
 use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, LabelOffsets};
 use dreamvm_sched::Scheduler;
 use dreamvm_term::Term;
@@ -85,10 +85,10 @@ fn explicit_shutdown_runs_the_kernel_hook_before_joining() {
         );
     }
 
-    let vm = HeadlessVm::spawn(scheduler);
+    let vm = SchedulerRuntime::spawn(scheduler);
     assert_eq!(vm.shutdown(), ShutdownOutcome::Drained);
     assert!(
         SHUTDOWN_HOOK_RAN.load(Ordering::Acquire),
-        "HeadlessVm must apply kernel shutdown hooks before joining"
+        "SchedulerRuntime must apply kernel shutdown hooks before joining"
     );
 }

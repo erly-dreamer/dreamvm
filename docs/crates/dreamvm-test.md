@@ -17,7 +17,7 @@ experimental items to move pre-1.0.
 ## What this crate is
 
 The public embedded-VM facade: a small, honest surface a crate *outside*
-this workspace can add to its own `[dev-dependencies]` to boot a headless
+this workspace can add to its own `[dev-dependencies]` to boot a minimal
 DREAM VM inside its tests, apply an MFA, and replay a committed
 differential oracle against the result. It is the out-of-tree test story
 for native crates -- it lands ahead of the NIF track so the first NIF
@@ -37,7 +37,8 @@ the oracle format -- it is composition, not reimplementation.
 - **`pub struct Vm`** -- the facade. Wraps a `dreamvm::Vm` and nothing
   else. Constructed in one of two modes:
 
-  - **`Vm::headless() -> Vm`** -- a booted, minimal VM. Delegates to
+  - **`Vm::new() -> Vm`** -- a booted, minimal VM. `Default` is equivalent.
+    Delegates to
     `dreamvm::Vm::new()`: an empty module registry, the standard BIF
     inventory, no shell, no distribution, no code path. **No OTP is
     loaded and none is resolvable**, so a `gen_server` / `lists:*` /
@@ -45,7 +46,7 @@ the oracle format -- it is composition, not reimplementation.
     self-contained module (or a native/NIF surface) whose bytecode does
     not reach into OTP.
 
-  - **`Vm::headless_with_otp() -> Result<Vm, TestVmError>`** -- the same
+  - **`Vm::with_otp() -> Result<Vm, TestVmError>`** -- the same
     minimal VM, plus an OTP code path so standard-library and OTP
     behaviour modules (`lists`, `maps`, `gen_server`, `proc_lib`, ...)
     lazy-load on first cross-module reference. The OTP root is resolved
@@ -59,16 +60,16 @@ the oracle format -- it is composition, not reimplementation.
     explicit form: point the code path at a named OTP root's
     `lib/*/ebin` set, skipping discovery. Returns
     `TestVmError::EmptyOtpRoot` when the root has no `lib/*/ebin`
-    directories. `headless_with_otp` is this composed with discovery.
+    directories. `with_otp` is this composed with discovery.
 
-  - **`Vm::headless_with_elixir() -> Result<Vm, TestVmError>`** -- the
-    `_with_otp` path plus Elixir's `lib/*/ebin` set on the same ERL_LIBS
+  - **`Vm::with_elixir() -> Result<Vm, TestVmError>`** -- the
+    `with_otp` path plus Elixir's `lib/*/ebin` set on the same ERL_LIBS
     code path, so `Elixir.*` modules resolve and `eval_ex` works. Elixir
     is discovered from `DREAM_ELIXIR_ROOT`, else the `elixir` on `PATH`
     (asked for `:code.lib_dir(:elixir)`); `TestVmError::NoElixirRoot`
     when neither resolves. One discovery owner, same shape as OTP's.
 
-  The `_with_otp` contract is deliberately narrow: it makes OTP
+  The `with_otp` contract is deliberately narrow: it makes OTP
   *modules* resolvable via the scheduler's lazy-load hook. It does **not**
   boot the application controller, the kernel supervision tree, or a
   `.boot` script -- a consumer that needs a *running* `gen_server` starts
@@ -143,16 +144,16 @@ the oracle format -- it is composition, not reimplementation.
   later renames `FromTerm`/`IntoTerm` to `Decode`/`Encode`, at which point
   this follows).
 
-- **`Vm::boot_test(f) -> R`** (experimental) -- boot a headless VM, hand it
+- **`Vm::boot_test(f) -> R`** (experimental) -- boot a minimal VM, hand it
   to `f: FnOnce(&mut Vm) -> R`, return `f`'s result. The expansion target
-  of the `#[dreamvm_test::test]` attribute; the VM is `Vm::headless()`
+  of the `#[dreamvm_test::test]` attribute; the VM is `Vm::new()`
   (no OTP).
 
 - **`#[dreamvm_test::test]`** (experimental) -- the `tokio::test`-feel
   attribute (owned by the `dreamvm-test-macro` proc-macro crate,
   re-exported here as `dreamvm_test::test`). `#[dreamvm_test::test] fn
   t(vm: &mut Vm) { .. }` expands to a plain `#[test]` wrapping
-  `Vm::boot_test(|vm| { .. })`, killing the per-test `Vm::headless()`
+  `Vm::boot_test(|vm| { .. })`, killing the per-test `Vm::new()`
   boilerplate. See `docs/crates/dreamvm-test-macro.md` for the naming
   reconciliation (`dreamvm::test`/`&Vm` in the doc sketch -> the shipped
   `dreamvm_test::test`/`&mut Vm`).
@@ -162,7 +163,7 @@ the oracle format -- it is composition, not reimplementation.
   and return the result term. Delegates to `dreamvm::Vm::run_scheduled`:
   the scheduler path handles both straight-line functions (e.g.
   `factorial:fact/1`) and process-bearing ones (`spawn`/`send`/`receive`),
-  and -- crucially for `_with_otp` mode -- it is the path that lazy-loads
+  and -- crucially for `with_otp` mode -- it is the path that lazy-loads
   cross-module callees from the configured code path. (The synchronous
   single-process `dreamvm::Vm::call` does not lazy-load, so it is not the
   facade's execution path.)
@@ -247,8 +248,9 @@ Recorded here so the next increment picks it up deliberately, not by surprise.
   `LiveVm`).** The B5 STOP was "the shipped `dreamvm::Vm` exposes no
   persistent-scheduler handle / mailbox reader / kill entry point." C3 built
   that seam (`dreamvm::Vm::build_persistent_scheduler` L7 +
-  `dreamvm_host_runtime::HeadlessVm` L8), so the cluster lands on it:
-  - `LiveVm::start(dreamvm::Vm)` boots a persistent `HeadlessVm` and installs a
+  `dreamvm_host_runtime::SchedulerRuntime` L8), so the cluster lands on it:
+  - `LiveVm::new()` (also `Default`) boots an empty persistent VM;
+    `LiveVm::start(dreamvm::Vm)` boots one from a prepared VM. Both install a
     native message-SINK `RustProcess` under a well-known name; every term the
     sink receives is detached off-heap and forwarded to a channel the facade
     drains -- turning the off-thread mailbox read into a plain channel receive
@@ -298,12 +300,12 @@ Recorded here so the next increment picks it up deliberately, not by surprise.
   harness (a harness change, not a facade one) or duplicating a parser
   here (forbidden). Lands when the harness promotes the extended shape to
   its shared surface.
-- **A running-OTP boot mode.** `headless_with_otp` makes OTP modules
+- **A running-OTP boot mode.** `with_otp` makes OTP modules
   *resolvable* but does not boot the application controller / kernel
   supervision tree. *Engineering reason:* the full boot path lives in
   `dreamvm-cli`'s daemon command (layer 9, binary). Exposing a reusable
   in-process "boot the kernel" entry point is a `dreamvm`-crate concern;
-  when that lands, the facade gains a `headless_booted()` mode that
+  when that lands, the facade gains a `with_booted_otp()` mode that
   composes it. Until then the honest floor is module-resolution, and a
   consumer starts the servers it needs itself.
 - **A single-process (`Vm::call`) execution mode.** The facade drives
@@ -353,18 +355,18 @@ fixture set is a documented follow-on (see Open questions).
 The crate's own integration test (`tests/embedded_vm.rs`) is written as
 the story a third-party native-crate author reads top to bottom:
 
-1. **Headless call of a real committed fixture** -- load the committed
+- **Minimal VM call of a real committed fixture** -- load the committed
    `factorial.beam` bytes, call `factorial:fact/1`, assert the value. Real
-   bytecode, no mocks (ADR 0008 spine). Written with `#[dreamvm_test::test]`
-   -- the dogfood that proves the attribute drops the `Vm::headless()` line.
-1b. **`decode` round trip** -- also `#[dreamvm_test::test]`: call
+   bytecode, no mocks. Written with `#[dreamvm_test::test]`, so the example
+   also checks that the attribute supplies the VM.
+- **`decode` round trip** -- also `#[dreamvm_test::test]`: call
    `factorial:fact/1` and `vm.decode::<i64>` the result, exercising the
    shipped `FromTerm` codec end to end (the round trip a typed import runs).
-2. **Oracle replay** -- boot headless, load the same fixture, and
+- **Oracle replay** -- boot a minimal VM, load the same fixture, and
    `replay` a small committed oracle
    (`tests/oracles/factorial_oracle.toml`, the base `OracleFile` shape)
    through the harness's parser/assertion path, proving the reuse wiring.
-3. **`headless_with_otp` lazy-load** -- resolve the OTP code path, load a
+- **`with_otp` lazy-load** -- resolve the OTP code path, load a
    committed fixture (`sieve`) whose body calls an OTP callee
    (`lists:seq/2`), and assert `sieve:run/1`'s result. This is the
    realistic shape: the *entry* module is one you loaded; its cross-module
@@ -390,7 +392,7 @@ sans-io discipline.
 
 - `Vm`, `TestVmError` public and documented with rustdoc (this crate is
   its own documentation for out-of-tree users).
-- `Vm::headless`, `headless_with_otp`, `with_otp_root`, `load`,
+- `Vm::new`, `with_otp`, `with_otp_root`, `load`,
   `load_beam`, `call` implemented as thin delegations to `dreamvm::Vm`;
   `decode` / `boot_test` / `#[dreamvm_test::test]` added in B5 over the
   shipped codec + a proc-macro home, marked experimental.
@@ -398,7 +400,7 @@ sans-io discipline.
   no oracle-format code is duplicated.
 - Registered in `layer_excluded_crates`; `cargo xtask check-layers`
   passes; the "every crate mapped or excluded" coverage test passes.
-- Integration test boots headless, calls a committed real fixture, and
+- Integration test boots a minimal VM, calls a committed real fixture, and
   replays a committed oracle; green under the default feature set.
 - Scope doc (this file) lands in the same commit as the crate.
 
@@ -412,7 +414,7 @@ sans-io discipline.
   depend on would keep the single source of truth while dropping the
   fixture weight. Deferred: it is a harness refactor, and v1 favours
   reuse-in-place over a new crate.
-- **A `headless_booted()` mode.** Once an in-process "boot the OTP kernel
+- **A `with_booted_otp()` mode.** Once an in-process "boot the OTP kernel
   + application controller" entry point exists on `dreamvm::Vm` (today it
   lives only in the CLI daemon path), the facade should expose it so
   consumers can test against running OTP servers. Blocked on that

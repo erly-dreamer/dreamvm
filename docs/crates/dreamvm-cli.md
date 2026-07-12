@@ -19,10 +19,13 @@ Layer: 9 (see `crates/xtask/src/main.rs::layer_map`; moved from 8 -- post-mortem
 
 ## What this crate is
 
-The `dreamvm-cli` binary crate. Sits at the top of the stack and
-realizes the first-90-days success criterion: `dreamvm run
-factorial.beam factorial:fact/1 20` prints `2432902008176640000`. The
-command surface as of v0.5:
+`dreamvm-cli` is a reusable command library plus the stock `dreamvm` binary.
+The binary is a small Rust application with no custom native crates; it delegates
+to the same `dreamvm_cli::run` entry point generated application binaries use.
+Another Rust application may expose all of these commands, a subset, or its own
+interface without changing the VM itself.
+
+The command surface includes:
 
 - `run` (v0.1) -- load a `.beam` file (or resolve a module on the code
   path) and call an exported function.

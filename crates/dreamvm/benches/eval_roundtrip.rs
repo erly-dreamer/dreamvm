@@ -1,7 +1,7 @@
 // Criterion benchmark: the off-VM `Node::eval` round-trip on the LANDED path
 // (v0.8 C3).
 //
-// Workload: a persistent `HeadlessVm` with the `arith` fixture loaded; the bench
+// Workload: a persistent `SchedulerRuntime` with the `arith` fixture loaded; the bench
 // thread (the off-VM caller) drives `Node::eval_blocking("arith", "add", [a, b])`
 // while the scheduler thread runs the eval. Each iteration exercises the whole
 // eval seam:
@@ -24,15 +24,15 @@ use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use dreamvm::Vm;
-use dreamvm_host_runtime::HeadlessVm;
+use dreamvm_host_runtime::SchedulerRuntime;
 
 fn bench_eval_roundtrip(c: &mut Criterion) {
     let mut vm = Vm::new();
     vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("arith"))
         .expect("arith.beam must load");
     let scheduler = vm.build_persistent_scheduler();
-    let headless = HeadlessVm::spawn(scheduler);
-    let node = headless.node().clone();
+    let runtime = SchedulerRuntime::spawn(scheduler);
+    let node = runtime.node().clone();
 
     c.bench_function("eval_roundtrip/arith_add", |b| {
         b.iter(|| {
@@ -43,7 +43,7 @@ fn bench_eval_roundtrip(c: &mut Criterion) {
         });
     });
 
-    drop(headless);
+    drop(runtime);
 }
 
 criterion_group!(benches, bench_eval_roundtrip);

@@ -122,32 +122,20 @@ defects and warts.
   was never buildable as written; a dirty `#[bif]` called from BEAM is
   the honest shape. [from: E5 Stage 1]
 
-- **seq_trace receive-side token application is missing for Rust-tier
-  processes.** The SEND event + token stamping landed (C6); the token
-  is delivered into the inbox entry but `try_receive` drops it, and the
-  native RECEIVE event needs machinery above the rust-process layer. A
-  traced request's chain breaks at a native RECEIVER. [severity:
-  observability gap; owner: named C6 residual, likely rides E3]
+- **Multiple persistent VMs in one Rust process are not isolated yet.** Most
+  scheduler state is per VM, but several BEAM-visible settings, logging and
+  import diagnostics, distribution queues, signal delivery, statistics
+  baselines, I/O metrics, and TLS cache state remain process-global. Separate
+  `nonode@nohost` instances can also mint indistinguishable pid identities if a
+  Rust caller passes a pid between VM handles. Keep `Dream` to one live instance
+  until two-runtime isolation tests cover these boundaries.
 
-- **`erlang:trace/3` `receive` event is missing for native pids.** The
-  SEND side is verified target-agnostic and CLAIMED (E3:
-  `send_trace_fires_when_the_target_is_a_native_process` in
-  `dreamvm-sched/tests/trace_hooks.rs` -- the hook fires on the sender's
-  `send` opcode before the shared `deliver_send`). The RECEIVE side is
-  interp-only: `emit_recv_event` fires from the interpreter's
-  `op_remove_message` (`dreamvm-interp/src/lib.rs`), which native
-  receivers never run. A native process's message CONSUMPTION therefore
-  produces no `{trace, Pid, receive, Msg}`. The recv seams are the native
-  drive/recv sites (`RustProcessHost::drive_counted` in
-  `dreamvm-rust-process/src/host.rs`; the tier recv points in
-  `process_tier.rs` at `classify`); the honest fix routes an
-  `emit_recv_event` from the SCHEDULER-THREAD drive path (the async/thread
-  tiers recv off-thread, so a correct hook must marshal the event back to
-  a table-holding context, not emit cross-thread). The `:sys.trace`-style
-  "log every Delivery in/out" hook shares this seam (the single choke
-  point is `Delivery::classify` in `dreamvm-messaging/src/delivery.rs`).
-  [severity: observability gap; owner: E3 residual, pairs with the
-  seq_trace receive-side entry above]
+- **Embedded local clustering has no reusable runtime driver.** The stock CLI
+  application currently owns node identity, EPMD/listener setup, distribution
+  queue draining, polling, reconnect, and shutdown. `DreamConfig` cannot compose
+  a named distributed node, and `SchedulerRuntime` cannot co-drive `DreamNode`.
+  Move this orchestration behind host-runtime before exposing in-process local
+  clusters or reusable `myapp node` command behavior.
 
 - **C1 non-trap teardown loses the exact exit reason at the
   RustProcess boundary.** A non-trapping native process killed by an
@@ -160,16 +148,10 @@ defects and warts.
 
 ## API papercuts (address opportunistically; each is small)
 
-- **`#[beam_module]` cannot parse a doc comment on its `mod` item** ("expected
-  `mod`"), so an imported module's prose has to live outside the macro. [from:
-  E5 element 6]
-
 - **`LiveVm` has no `code_server` process**, so `code:load_binary/3` `badarg`s
   there. `erlang:load_module/2` is self-contained and works, which is what
   `Node::compile_and_load` uses. Fine as-is, but it will surprise someone.
   [from: the test-ergonomics lane]
-
-
 - **`Request` lives in `dreamvm-messaging` while `Encode`/`Decode`
   live in `dreamvm-nif`.** Authors working against raw crates (not the
   SDK prelude) reflexively import `Request` from the wrong crate. The
@@ -389,7 +371,7 @@ defects and warts.
   `pg_monitor` remain local pid/name-addressed via the plain-Mref scatter;
   remote call monitoring and the resolver-addressed grammar are follow-ups.
   The pg HEADLESS-host half
-  (P6 mint-first + `HostExitRoute` + the persistent-headless boot-install
+  (P6 mint-first + `HostExitRoute` + the persistent scheduler boot-install
   + the `PgHostEvents` drain + the A1 panic->exit closure) is CONFIRMED
   its own increment, not this rider.
   [from: D3 inc-6 lane; owner: a D3 follow-up before the tier drops its

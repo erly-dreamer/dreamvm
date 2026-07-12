@@ -780,7 +780,7 @@ impl Vm {
     /// logger ETS primed. The caller keeps the scheduler alive on a dedicated
     /// thread (a `run_one` + idle-park loop) and hands off a `Node` -- that
     /// persistent-boot wrapper lives in `dreamvm-host-runtime`
-    /// (`HeadlessVm::spawn`, layer 8, where `Node` lives), since a `Node` cannot
+    /// (`SchedulerRuntime::spawn`, layer 8, where `Node` lives), since a `Node` cannot
     /// be named from this layer-7 crate. `&self` is untouched -- the scheduler is
     /// seeded from clones, so a `Vm` can still serve stateless [`Vm::call`] and
     /// can seed more than one persistent scheduler.
@@ -3637,7 +3637,7 @@ mod tests {
 
     #[test]
     fn configure_code_path_enables_lazy_cross_module_resolution() {
-        // This is the failing-test-first version of the D1b headless-runner fix.
+        // This is the failing-test-first version of the persistent-runner fix.
         //
         // Load ONLY ping_pong_bench.beam (the entry module). Do NOT pre-load
         // g1_counter, gen_server, gen, proc_lib, or any OTP stack module.

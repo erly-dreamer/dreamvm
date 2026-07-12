@@ -1,4 +1,4 @@
-//! The out-of-tree embedding story, top to bottom: boot a headless VM, call a
+//! The out-of-tree embedding story, top to bottom: boot a minimal VM, call a
 //! real committed `.beam` fixture, replay a committed oracle, and (when an OTP
 //! toolchain is present) resolve the standard library. A third-party native /
 //! NIF crate author can read this file as the worked example.
@@ -15,14 +15,14 @@ fn factorial_oracle_path() -> String {
     .to_string()
 }
 
-/// Boot headless, load the committed `factorial.beam`, call `factorial:fact/1`.
+/// Boot a minimal VM, load the committed `factorial.beam`, call `factorial:fact/1`.
 /// Real bytecode, no mocks (ADR 0008 spine).
 ///
 /// Dogfood of `#[dreamvm_test::test]`: the attribute hands the body a fresh
-/// `&mut Vm`, so the `let mut vm = Vm::headless();` line disappears. This is the
+/// `&mut Vm`, so the `let mut vm = Vm::new();` line disappears. This is the
 /// same test as the plain `#[test]` form, minus the boilerplate.
 #[dreamvm_test::test]
-fn headless_calls_a_real_beam_fixture(vm: &mut Vm) {
+fn minimal_vm_calls_a_real_beam_fixture(vm: &mut Vm) {
     vm.load_beam(dreamvm_test_fixtures::fixture_bytes("factorial"))
         .expect("factorial.beam must load");
 
@@ -52,7 +52,7 @@ fn decode_reads_a_call_result_as_a_rust_type(vm: &mut Vm) {
 /// proving the reuse wiring end to end.
 #[test]
 fn replays_a_committed_oracle_term_for_term() {
-    let mut vm = Vm::headless();
+    let mut vm = Vm::new();
     vm.load_beam(dreamvm_test_fixtures::fixture_bytes("factorial"))
         .expect("factorial.beam must load");
 
@@ -63,7 +63,7 @@ fn replays_a_committed_oracle_term_for_term() {
 /// An unknown module surfaces as a typed `VmError`, not a panic.
 #[test]
 fn calling_an_unloaded_module_is_a_typed_error() {
-    let vm = Vm::headless();
+    let vm = Vm::default();
     let err = vm
         .call("no_such_module_xyz", "go", &[])
         .expect_err("an unloaded module must be an error");
@@ -75,16 +75,16 @@ fn calling_an_unloaded_module_is_a_typed_error() {
 
 /// The realistic `_with_otp` shape: load your own module, and its OTP callee
 /// lazy-loads from the resolved code path. `sieve:run/1` calls `lists:seq/2`;
-/// under `headless()` that would `undef`, but with OTP on the path `lists.beam`
+/// under `new()` that would `undef`, but with OTP on the path `lists.beam`
 /// resolves on first reference. Self-skips cleanly on a box without an OTP
 /// toolchain.
 #[test]
-fn headless_with_otp_lazy_loads_an_otp_callee_or_skips() {
-    let mut vm = match Vm::headless_with_otp() {
+fn with_otp_lazy_loads_an_otp_callee_or_skips() {
+    let mut vm = match Vm::with_otp() {
         Ok(vm) => vm,
         Err(TestVmError::NoOtpRoot) => {
             eprintln!(
-                "SKIP headless_with_otp_lazy_loads_an_otp_callee_or_skips: no OTP \
+                "SKIP with_otp_lazy_loads_an_otp_callee_or_skips: no OTP \
                  toolchain (set DREAM_OTP_ROOT or put `erl` on PATH)"
             );
             return;

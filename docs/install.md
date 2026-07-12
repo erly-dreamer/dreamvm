@@ -95,7 +95,7 @@ mechanisms:
 - `ERL_LIBS` for OTP-style library directories;
 - `[code].paths` in `dream.toml`.
 
-The embedded Rust API is different: `DreamConfig::headless()` starts with an
+The embedded Rust API is different: `DreamConfig::new()` starts with an
 empty code path. Use `DreamConfig::erl_libs(...)` when an embedded host needs
 BEAM modules. See [the embedding guide](rust-interop/14-embedding.md).
 

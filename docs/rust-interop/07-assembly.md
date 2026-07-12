@@ -9,6 +9,16 @@ runs -- declaratively, reviewably, and honestly.
 
 ## One mechanism, three faces
 
+The distributed `dreamvm` executable is an ordinary Rust application assembled
+with the stock VM and no custom native crates. `dreamvm-cli` provides reusable
+command behavior; its three-line binary target simply calls that library. An
+application can expose the same commands, choose a subset such as `myapp iex`,
+or provide an entirely different interface.
+
+Adding native Rust code changes the application assembly, not the VM model.
+`dreamvm build` generates the same small command application with the selected
+native crates linked into it.
+
 **The spine: a build manifest + `dreamvm build`.**
 
 ```toml
@@ -115,7 +125,7 @@ never knows.
 
 Third-party native crates test themselves without booting a cluster:
 
-- `Vm::headless()` -- minimal substrate (one scheduler, no
+- `Vm::new()` -- minimal substrate (one scheduler, no
   distribution, ms-class boot), BIF tables from the linked inventory.
 - `vm.call(m, f, args)` runs an MFA to completion, driving traps and
   dirty offloads transparently; `vm.call_typed::<R: Request>()` speaks
@@ -128,9 +138,9 @@ Third-party native crates test themselves without booting a cluster:
   (`kill(pid)` runs the owner-down sweep) -- **LANDED v0.8 C3 as
   `dreamvm_test::LiveVm`.** These need a PERSISTENT scheduler, which the
   stateless `Vm` (per-call execution) does not expose, so they land on
-  C3's persistent-headless-boot seam (`Vm::build_persistent_scheduler` +
-  `HeadlessVm`) that the `Node` handle requires anyway -- the facade
-  never re-implements boot wiring (B5 adjudication). `LiveVm::headless()`
+  the persistent scheduler seam (`Vm::build_persistent_scheduler` +
+  `SchedulerRuntime`) that the `Node` handle requires anyway -- the facade
+  never re-implements boot wiring. `LiveVm::new()`
   boots it and installs a native message-SINK `RustProcess`; a term
   delivered to the sink is forwarded to a channel the facade drains, so
   the assertion is a plain receive rather than an off-thread mailbox
@@ -150,7 +160,7 @@ Third-party native crates test themselves without booting a cluster:
 - **`#[dreamvm_test::test]`** (walk-adopted; shipped): the
   tokio::test-feel attribute -- `#[dreamvm_test::test] fn t(vm: &mut
   Vm)` expands to a plain `#[test]` wrapping `Vm::boot_test(|vm| ..)`,
-  killing the per-test `Vm::headless()` boilerplate. (Reconciled from
+  removing the per-test `Vm::new()` boilerplate. (Reconciled from
   the sketch's `#[dreamvm::test]`/`&Vm`: attributes need a proc-macro
   crate, and `.beam` loading needs `&mut`.)
 - **Peer nodes (multi-node native tests).** The OTP 25+ `peer` model,

@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_host_runtime::HeadlessVm;
+use dreamvm_host_runtime::SchedulerRuntime;
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_nif::{ImportError, beam_module};
 use dreamvm_sched::Scheduler;
@@ -74,7 +74,7 @@ impl AtomLowerer for TableLowerer<'_> {
     }
 }
 
-fn boot(dir: &Path, erlc: &Path) -> HeadlessVm {
+fn boot(dir: &Path, erlc: &Path) -> SchedulerRuntime {
     let erl = dir.join("node_import_probe.erl");
     std::fs::write(&erl, PROBE_SRC).expect("write .erl");
     let status = Command::new(erlc)
@@ -92,7 +92,7 @@ fn boot(dir: &Path, erlc: &Path) -> HeadlessVm {
         lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower");
     sched.register_module(Arc::new(module));
 
-    HeadlessVm::spawn(sched)
+    SchedulerRuntime::spawn(sched)
 }
 
 #[test]

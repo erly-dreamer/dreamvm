@@ -233,10 +233,9 @@ fn a_rust_binary_writes_erlang_into_its_embedded_vm_and_the_erlang_calls_rust_ba
 
     // 1. Boot the embedded VM WITH a code path. Without `erl_libs` the module
     //    set is empty and not even `lists` resolves -- native processes only.
-    let dream = Dream::start(
-        DreamConfig::headless().erl_libs(otp.join("lib").to_string_lossy().into_owned()),
-    )
-    .expect("embedded DREAM boots");
+    let dream =
+        Dream::start(DreamConfig::new().erl_libs(otp.join("lib").to_string_lossy().into_owned()))
+            .expect("embedded DREAM boots");
     let node = dream.node();
 
     // 2. The Rust service, registered under a name BEAM code can reach.
@@ -261,20 +260,20 @@ fn a_rust_binary_writes_erlang_into_its_embedded_vm_and_the_erlang_calls_rust_ba
     dream.stop();
 }
 
-/// The floor this makes explicit: a bare `DreamConfig::headless()` (no
+/// The floor this makes explicit: a bare `DreamConfig::new()` (no
 /// `erl_libs`) can reach NO BEAM module at all -- not `lists`, not `erl_scan`.
 /// Native processes only. That is the intended "Lua mode", but it is a surprise
 /// if you do not know it, so it is pinned here.
 #[test]
-fn headless_without_erl_libs_reaches_no_beam_module() {
+fn default_config_without_erl_libs_reaches_no_beam_module() {
     let _vm = exclusive_vm();
-    let dream = Dream::start(DreamConfig::headless()).expect("embedded DREAM boots");
+    let dream = Dream::start(DreamConfig::new()).expect("embedded DREAM boots");
     let node = dream.node();
 
     let outcome: Result<i64, _> = node.eval_blocking("lists", "sum", &[vec![1i64, 2, 3]]);
     assert!(
         outcome.is_err(),
-        "a headless VM with no erl_libs must not resolve `lists` (got {outcome:?})"
+        "a embedded VM with no erl_libs must not resolve `lists` (got {outcome:?})"
     );
 
     dream.stop();
@@ -294,10 +293,9 @@ fn compile_and_load_is_the_whole_round_trip_in_one_call() {
     };
     let _vm = exclusive_vm();
 
-    let dream = Dream::start(
-        DreamConfig::headless().erl_libs(otp.join("lib").to_string_lossy().into_owned()),
-    )
-    .expect("embedded DREAM boots with a code path");
+    let dream =
+        Dream::start(DreamConfig::new().erl_libs(otp.join("lib").to_string_lossy().into_owned()))
+            .expect("embedded DREAM boots with a code path");
     let node = dream.node();
 
     node.spawn_gen_server::<Adder>("adder".parse().unwrap(), EtfTerm::Nil)
@@ -333,10 +331,9 @@ fn compile_and_load_surfaces_compiler_errors() {
     };
     let _vm = exclusive_vm();
 
-    let dream = Dream::start(
-        DreamConfig::headless().erl_libs(otp.join("lib").to_string_lossy().into_owned()),
-    )
-    .expect("embedded DREAM boots");
+    let dream =
+        Dream::start(DreamConfig::new().erl_libs(otp.join("lib").to_string_lossy().into_owned()))
+            .expect("embedded DREAM boots");
     let node = dream.node();
 
     let err = node

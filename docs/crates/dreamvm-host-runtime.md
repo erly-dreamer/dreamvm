@@ -10,7 +10,7 @@ Layer: 8 (`crates/xtask/src/main.rs::layer_map`)
 Rust code that participates in the VM. It turns lower-level process, mailbox,
 codec, and erly host primitives into:
 
-- an embeddable headless VM and an off-VM `Node` handle;
+- the `Dream` embedding facade and an off-VM `Node` handle;
 - supervised Rust services with ordinary BEAM pids and mailboxes;
 - fiber, Tokio-task, and bounded OS-thread process homes;
 - typed gen_server, messaging, and ETS conveniences;
@@ -67,13 +67,13 @@ cooperate through the fiber receive, sleep, send, and call operations.
 
 ### Embedding and the `Node` handle
 
-- `Dream::start(DreamConfig::headless())` starts one persistent scheduler on a
+- `Dream::start(DreamConfig::new())` starts one persistent scheduler on a
   dedicated thread. DREAM may own its Tokio runtime or borrow a handle supplied
   with `DreamConfig::tokio_handle`.
 - `DreamConfig::erl_libs` adds OTP-style library roots to the lazy-load code
   path. It makes modules reachable; it does not start OTP applications.
 - `DreamConfig::thread_ceiling` bounds concurrent thread-home processes.
-- `HeadlessVm` is the lower-level wrapper for callers that already have a
+- `SchedulerRuntime` is the lower-level wrapper for callers that already have a
   seeded `Scheduler`.
 - `Node::eval` and `Node::eval_blocking` execute an MFA on a transient,
   crash-isolated process. Raised exceptions retain class, reason, and
@@ -216,11 +216,11 @@ whether their command was accepted by a live task. `PgHostEvents` and
 
 ## Current limitations
 
-- Embedded mode is headless: one scheduler, no distribution, EPMD, signal
-  handling, application controller, boot script, or automatic OTP application
-  startup. Only one `Dream` may be live in a process. `Dream::stop` joins the
-  scheduler thread and releases a DREAM-owned runtime; it is not an OTP
-  supervision-tree shutdown.
+- `DreamConfig` currently starts one local scheduler; it does not configure
+  distribution, EPMD, signal handling, an application controller, a boot
+  script, or automatic OTP application startup. Only one `Dream` may be live
+  in a process. `Dream::stop` drains registered application masters under a
+  deadline, joins the scheduler, and releases a DREAM-owned runtime.
 - `Node::*_blocking` methods must run off Tokio worker threads.
   `eval_blocking` and `call_blocking` have no caller timeout;
   `multi_call_blocking` uses one shared deadline. Blocking call and multi-call

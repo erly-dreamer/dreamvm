@@ -2,7 +2,7 @@
 //! `ProcessSpec::fiber` fiber that IS a pid, spawned off-VM through the `Node`,
 //! serving a `Node::call` from a straight-line receive loop, plus the
 //! init-handshake matrix (P3) and the exit contract. Nothing mocked: a real
-//! `HeadlessVm` scheduler thread, a real spawn through the C1
+//! `SchedulerRuntime` scheduler thread, a real spawn through the C1
 //! `SpawnChildRequest` seam onto the baked-in fiber tier, a real corosensei
 //! coroutine polled by `resume_completed_traps`, and the alias-form gen_call
 //! reply routing back through the channel alias.
@@ -20,7 +20,9 @@ use std::time::Duration;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_fiber::Deadline;
-use dreamvm_host_runtime::{ExitReason, ExitReasonExt, HeadlessVm, ProcessSpec, SpawnProcessError};
+use dreamvm_host_runtime::{
+    ExitReason, ExitReasonExt, ProcessSpec, SchedulerRuntime, SpawnProcessError,
+};
 use dreamvm_messaging::{Delivery, Request};
 use dreamvm_nif::{Bytes, Decode, Encode};
 use dreamvm_sched::Scheduler;
@@ -32,9 +34,9 @@ fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid atom")
 }
 
-fn booted_vm() -> HeadlessVm {
+fn booted_vm() -> SchedulerRuntime {
     let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
-    HeadlessVm::spawn(sched)
+    SchedulerRuntime::spawn(sched)
 }
 
 /// `{A, B}` -> `A + B` (the codec `#[term(tuple)]` tagged form). A native

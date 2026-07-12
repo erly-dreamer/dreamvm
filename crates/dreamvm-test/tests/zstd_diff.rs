@@ -15,7 +15,7 @@
 //!
 //! The cross-impl halves shell out to the `mise.toml`-pinned OTP `erl`; they
 //! SKIP (not fail) when no OTP install is found, mirroring the other
-//! `headless_with_otp` tests.
+//! `with_otp` tests.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -35,9 +35,9 @@ fn payloads() -> Vec<Vec<u8>> {
 
 fn vm_with_probe() -> Option<Vm> {
     // zstd:* dispatch is native-BIF-wins over the loaded `zstd.beam`, so the
-    // module must be present (as it is in any real system). headless_with_otp
+    // module must be present (as it is in any real system). with_otp
     // makes OTP's zstd.beam resolvable; SKIP when no OTP install is found.
-    let mut vm = Vm::headless_with_otp().ok()?;
+    let mut vm = Vm::with_otp().ok()?;
     vm.load_beam(dreamvm_test_fixtures::fixture_bytes("zstd_probe"))
         .expect("zstd_probe.beam must load");
     Some(vm)

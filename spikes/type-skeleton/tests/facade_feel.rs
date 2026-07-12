@@ -1,4 +1,4 @@
-//! tests/facade_feel.rs -- feel the Vm::headless test facade (07-assembly), with
+//! tests/facade_feel.rs -- feel the Vm::new test facade (07-assembly), with
 //! the adopted sugar applied: S3 (the boot_test expansion target that a
 //! #[dreamvm::test] attribute lowers to) and S6 (NAME consts instead of string
 //! literals). Tests are #[ignore]d: skeleton bodies are todo!(), so they compile
@@ -17,11 +17,11 @@ impl Pricer {
     const NAME: &'static str = "pricer";
 }
 
-// S3 RAW form: `let vm = Vm::headless();` boilerplate at the top of each test.
+// S3 RAW form: `let vm = Vm::new();` boilerplate at the top of each test.
 #[test]
 #[ignore = "skeleton: bodies are todo!(), compile-only"]
 fn validate_accepts_low_zones_raw() {
-    let vm = Vm::headless(); // <- the friction S3 removes
+    let vm = Vm::new(); // <- the friction S3 removes
     let _srv = vm.stub_server::<Validate, _>(Twin::NAME, |v| v.zone < 100);
     let ok: bool = vm.call_typed(Twin::NAME, Validate { zone: 7 }).unwrap();
     assert!(ok);
@@ -29,7 +29,7 @@ fn validate_accepts_low_zones_raw() {
 }
 
 // S3 SUGARED form: what `#[dreamvm::test] fn t(vm: &Vm) { .. }` expands to --
-// no Vm::headless() line; `vm` is injected. (The attribute would generate the
+// no Vm::new() line; `vm` is injected. (The attribute would generate the
 // #[test] wrapper; here we spell the expansion by hand to feel the shape.)
 #[test]
 #[ignore = "skeleton: bodies are todo!(), compile-only"]

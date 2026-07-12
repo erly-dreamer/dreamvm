@@ -788,7 +788,7 @@ pub trait Service: Sized + Send + 'static {
 }
 
 // ===========================================================================
-// Test facade -- Vm::headless (07-assembly.md). Same Decode/Request types as
+// Test facade -- Vm::new (07-assembly.md). Same Decode/Request types as
 // production; signatures only.
 // ===========================================================================
 
@@ -827,7 +827,7 @@ impl Vm {
     /// S3 (ADOPT): the expansion target for a `#[dreamvm::test]` attribute.
     /// `#[dreamvm::test] fn t(vm: &Vm) { .. }` lowers to
     /// `#[test] fn t() { Vm::boot_test(|vm| { .. }) }` -- the tokio::test
-    /// pattern, removing the `let vm = Vm::headless();` line from every test.
+    /// pattern, removing the `let vm = Vm::new();` line from every test.
     pub fn boot_test(body: impl FnOnce(&Vm)) {
         todo!()
     }

@@ -1,6 +1,6 @@
 //! NIF-3 dogfood: a `Resource<T>` term survives a real `.beam` round trip and
 //! decodes back typed, and `dreamvm:resource_info` dispatches from Erlang -- both
-//! through a headless VM against `nif_resource_fixture.beam` (ADR 0008, 0025).
+//! through a minimal VM against `nif_resource_fixture.beam` (ADR 0008, 0025).
 //!
 //! This is the Term / VM leg of NIF-3; the lifecycle mechanics (owner-down,
 //! poison, drop-catch, counting) are constructed-input tested in
@@ -18,7 +18,7 @@ struct Ticket {
 }
 
 fn loaded_vm() -> Vm {
-    let mut vm = Vm::headless();
+    let mut vm = Vm::new();
     vm.load_beam(dreamvm_test_fixtures::fixture_bytes("nif_resource_fixture"))
         .expect("nif_resource_fixture.beam must load");
     vm

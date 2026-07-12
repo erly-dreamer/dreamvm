@@ -128,7 +128,7 @@ pub trait ProcessHome: sealed_process_home::Sealed + Sized {
 impl Node {
     /// Wrap a scheduler's [`EvalHandle`] + child-spawn sender as a typed `Node`,
     /// sharing `thread_pool` (the bounded thread-tier ceiling) across every
-    /// clone. The persistent headless boot (and any embedder) builds this from
+    /// clone. The persistent embedded boot (and any embedder) builds this from
     /// `Scheduler::eval_handle` + `Scheduler::spawn_child_sender` + a
     /// [`ThreadTierPool`](crate::ThreadTierPool).
     pub fn new(

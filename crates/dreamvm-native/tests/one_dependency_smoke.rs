@@ -114,7 +114,7 @@ mod author_surface {
     type NamesFiberRecvTimeout = FiberRecvTimeout;
 
     // --- resources: the handle + the owner-down hook. ---
-    // E7: the embedded-mode gateway (rung 1, headless).
+    // The embedded VM gateway is available from the one-dependency facade.
     type NamesDream = Dream;
     type NamesDreamConfig = DreamConfig;
     type NamesBootError = BootError;
@@ -328,7 +328,7 @@ mod end_to_end {
     // is `Node::call` / `send`, exercised in `dreamvm-host-runtime`.)
     #[test]
     fn a_prelude_defined_gen_server_answers_a_real_gen_server_call() {
-        let vm = dreamvm_test::LiveVm::headless();
+        let vm = dreamvm_test::LiveVm::new();
         let node = vm.node().clone();
 
         node.spawn_gen_server::<Counter>(atom("counter"), EtfTerm::Nil)
@@ -355,7 +355,7 @@ mod end_to_end {
     // Request types with different replies route through the prelude alone.
     #[test]
     fn a_prelude_defined_typed_gen_server_answers_a_real_gen_server_call() {
-        let vm = dreamvm_test::LiveVm::headless();
+        let vm = dreamvm_test::LiveVm::new();
         let node = vm.node().clone();
 
         node.spawn_typed_gen_server(atom("typed_counter"), TypedCounter { total: 0 })
@@ -379,7 +379,7 @@ mod end_to_end {
     // registered name. Mirrors the TypedCounter proof for the bare-tier home.
     #[test]
     fn a_prelude_defined_async_tier_process_answers_a_call() {
-        let vm = dreamvm_test::LiveVm::headless();
+        let vm = dreamvm_test::LiveVm::new();
         let node = vm.node().clone();
         let body_node = node.clone();
 

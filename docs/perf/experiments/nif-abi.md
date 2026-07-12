@@ -309,7 +309,7 @@ its own validated chunk, not bundled with an unrelated change.
   decoded input (lookup-only; unknown atom = badarg -- untrusted input cannot
   grow the atom table). Gates: B2/B3 decode/encode parity vs hand-written
   `view()` matches + allocation-count asserts (borrows = 0 allocs).
-  Ship the `dreamvm-test` embedded-VM facade (`Vm::headless()` + call +
+  Ship the `dreamvm-test` embedded-VM facade (`Vm::new()` + call +
   oracle replay) alongside so first-party surfaces dogfood it.
 - **NIF-3 (M)** resources round two: `#[resource]` + typed `Resource<T>`
   downcast via `FromTerm`, per-type `on_owner_down(&self, owner: Pid)` hook

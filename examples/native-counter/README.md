@@ -5,7 +5,7 @@ the smallest complete native process journey:
 
 - define a request and its reply type;
 - implement a typed gen server;
-- start a headless VM;
+- start DREAM inside the Rust application;
 - spawn the service and receive its pid;
 - make a typed call through the public `dreamvm-native` facade.
 

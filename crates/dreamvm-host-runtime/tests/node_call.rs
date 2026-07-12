@@ -5,7 +5,7 @@
 //!
 //! The full seam, nothing mocked: a real `spawn_gen_server` install (mint pid +
 //! register name + init + tokio drive task) on a real multi-thread runtime; the
-//! scheduler kept alive on its own thread via `HeadlessVm` (so `call_blocking`
+//! scheduler kept alive on its own thread via `SchedulerRuntime` (so `call_blocking`
 //! can block the test thread while the VM makes progress); a `Node` building the
 //! OTP 24+ `{'$gen_call', {From, [alias | Ref]}, Req}` envelope, the server
 //! answering via its ordinary `gen:reply`, and the alias-tagged reply routing
@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_host_runtime::{CallError, HeadlessVm, SpawnError, spawn_gen_server};
+use dreamvm_host_runtime::{CallError, SchedulerRuntime, SpawnError, spawn_gen_server};
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_messaging::{Dest, Request};
 use dreamvm_nif::{Decode, Encode};
@@ -77,7 +77,7 @@ fn int_of(t: &EtfTerm) -> i64 {
 }
 
 /// A multi-thread runtime so the gen_server drive task makes progress while the
-/// `HeadlessVm` thread drives `run_one`.
+/// `SchedulerRuntime` thread drives `run_one`.
 fn runtime() -> Runtime {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -171,7 +171,7 @@ fn call_blocking_reaches_a_supervised_gen_server_over_the_alias_wire() {
     let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
     spawn_gen_server::<Sum>(&mut sched, atom("sum"), EtfTerm::Nil, rt.handle()).expect("spawn sum");
 
-    let vm = HeadlessVm::spawn(sched);
+    let vm = SchedulerRuntime::spawn(sched);
 
     // The off-VM caller gen_calls the server by name and decodes the i64 reply,
     // which routed back through the channel alias.
@@ -207,7 +207,7 @@ async fn multi_call_scatters_and_gathers_partial_results() {
         )
         .expect("spawn sum");
     }
-    let vm = HeadlessVm::spawn(sched);
+    let vm = SchedulerRuntime::spawn(sched);
     let node = vm.node().clone();
 
     let dests = vec![
@@ -246,13 +246,13 @@ async fn multi_call_scatters_and_gathers_partial_results() {
 #[test]
 fn multi_call_blocking_gathers_partial_results_off_the_worker() {
     // The thread-tier twin: same scatter/gather from a non-async thread while the
-    // VM drives replies on the HeadlessVm thread.
+    // VM drives replies on the SchedulerRuntime thread.
     let rt = runtime();
     let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
     for name in ["msum_a", "msum_b"] {
         spawn_gen_server::<Sum>(&mut sched, atom(name), EtfTerm::Nil, rt.handle()).expect("spawn");
     }
-    let vm = HeadlessVm::spawn(sched);
+    let vm = SchedulerRuntime::spawn(sched);
 
     let (replies, failed): (Vec<(Dest, i64)>, Vec<Dest>) = vm.node().multi_call_blocking(
         vec![
@@ -323,7 +323,7 @@ struct Ping {}
 async fn send_reaches_a_gen_server_as_handle_info() {
     let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
     // The gen_server drive task rides the test's own runtime; the scheduler runs
-    // on the HeadlessVm thread.
+    // on the SchedulerRuntime thread.
     spawn_gen_server::<InfoCounter>(
         &mut sched,
         atom("ic"),
@@ -331,7 +331,7 @@ async fn send_reaches_a_gen_server_as_handle_info() {
         &tokio::runtime::Handle::current(),
     )
     .expect("spawn info counter");
-    let vm = HeadlessVm::spawn(sched);
+    let vm = SchedulerRuntime::spawn(sched);
     let node = vm.node().clone();
 
     // Three bare sends -> three handle_info bumps. FIFO on the bounded lane and in
@@ -347,13 +347,13 @@ async fn send_reaches_a_gen_server_as_handle_info() {
         .expect("count call");
     assert_eq!(count, 3, "each Node::send arrived as a handle_info");
 
-    // HeadlessVm shuts its runtime down with shutdown_background (non-blocking),
+    // SchedulerRuntime shuts its runtime down with shutdown_background (non-blocking),
     // so dropping it from inside this tokio task is safe.
     drop(vm);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn headless_vm_borrows_the_host_runtime() {
+async fn embedded_runtime_borrows_the_host_runtime() {
     // The `14-embedding.md` lent-runtime mode: the host owns the tokio runtime
     // and DREAM's scheduler thread + drive tasks land on it via a Handle.
     let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
@@ -366,7 +366,7 @@ async fn headless_vm_borrows_the_host_runtime() {
     .expect("spawn sum_lent");
 
     // Lend the test's own runtime -- no runtime is owned by the VM.
-    let vm = HeadlessVm::spawn_with_handle(sched, tokio::runtime::Handle::current());
+    let vm = SchedulerRuntime::spawn_with_handle(sched, tokio::runtime::Handle::current());
 
     let reply: i64 = vm
         .node()
@@ -390,7 +390,7 @@ fn spawn_gen_server_through_the_node_then_call_it() {
     // OFF-VM through the Node (its drive task rides the VM's own runtime), and
     // call it -- the whole service lifecycle driven from outside the VM.
     let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
-    let vm = HeadlessVm::spawn(sched);
+    let vm = SchedulerRuntime::spawn(sched);
 
     let pid = vm
         .node()
@@ -410,7 +410,7 @@ fn spawn_gen_server_through_the_node_then_call_it() {
 #[test]
 fn node_spawn_preserves_the_gen_server_init_reason() {
     let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
-    let vm = HeadlessVm::spawn(sched);
+    let vm = SchedulerRuntime::spawn(sched);
 
     let result = vm
         .node()
@@ -468,7 +468,7 @@ async fn call_resolves_a_via_dest_through_whereis_name() {
     )
     .expect("spawn sum_svc");
 
-    let vm = HeadlessVm::spawn(sched);
+    let vm = SchedulerRuntime::spawn(sched);
 
     // {via, via_reg, sum_svc}: the resolver evals via_reg:whereis_name(sum_svc)
     // -> the server pid, then the call reaches it.
@@ -491,7 +491,7 @@ async fn call_resolves_a_via_dest_through_whereis_name() {
 fn call_to_an_unresolved_global_dest_is_a_typed_error() {
     let rt = runtime();
     let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
-    let vm = HeadlessVm::spawn(sched);
+    let vm = SchedulerRuntime::spawn(sched);
 
     // `{global, Name}` needs an off-VM resolver (a follow-on) -- a typed error,
     // not a hang.

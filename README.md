@@ -14,11 +14,12 @@ OTP 29.0.1.
 
 ## Run a typed Rust service
 
-The [native counter example](examples/native-counter/) starts a headless DREAM
-VM, spawns a typed Rust gen server, and calls it through the public SDK:
+The [native counter example](examples/native-counter/) starts DREAM inside a
+Rust application, spawns a typed Rust gen server, and calls it through the
+public SDK:
 
 ```rust
-let dream = Dream::start(DreamConfig::headless())?;
+let dream = Dream::start(DreamConfig::new())?;
 let node = dream.node();
 
 let pid = node.spawn_typed_gen_server(name, Counter { value: 0 })?;

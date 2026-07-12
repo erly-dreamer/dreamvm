@@ -1,7 +1,7 @@
 //! v0.8 C2b proof: the two-term-worlds close. ONE `Request` protocol type,
 //! `Add`, serves all three audiences at once --
 //!
-//! - (a) a native `Node::call` (the Rust caller tier, over `HeadlessVm`);
+//! - (a) a native `Node::call` (the Rust caller tier, over `SchedulerRuntime`);
 //! - (b) a raw wire `{'$gen_call', {From, Mref}, {add, A, B}}` -- the exact
 //!   shape an Elixir `GenServer.call` puts on the wire (the C1 seam standard);
 //! - (c) a garbage call, which routes to the REQUIRED `handle_foreign` arm
@@ -20,7 +20,7 @@ use std::time::Duration;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
-    HandleCall, HeadlessVm, NoMessage, TypedAction, TypedCallReply, TypedGenServer, calls,
+    HandleCall, NoMessage, SchedulerRuntime, TypedAction, TypedCallReply, TypedGenServer, calls,
     spawn_registered_typed_gen_server, spawn_typed_gen_server,
 };
 use dreamvm_messaging::Request;
@@ -466,7 +466,7 @@ fn native_node_call_speaks_the_same_protocol() {
     )
     .expect("spawn calc");
 
-    let vm = HeadlessVm::spawn(sched);
+    let vm = SchedulerRuntime::spawn(sched);
 
     // The off-VM caller builds `Add` (the same type `Calc::Call` decodes) and
     // gets back the typed `(i64, i64)` reply.

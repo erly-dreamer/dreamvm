@@ -1,6 +1,6 @@
 //! End-to-end proof of the `Node` handle's `eval` surface against a REAL VM
 //! running on a background scheduler thread -- the shape an off-VM embedder
-//! (the persistent headless boot, a tokio service) uses.
+//! (the persistent embedded boot, a tokio service) uses.
 //!
 //! The scheduler runs on its own thread (a stripped-down `drive_scheduler`
 //! loop: `run_one` + idle-park, no distribution / signals). The test thread is
@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_host_runtime::{EvalError, HeadlessVm};
+use dreamvm_host_runtime::{EvalError, SchedulerRuntime};
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_nif::ExceptionClass;
 use dreamvm_sched::Scheduler;
@@ -60,9 +60,9 @@ impl AtomLowerer for TableLowerer<'_> {
 }
 
 /// Compile the probe, build a scheduler with it loaded, and boot it persistently
-/// via `HeadlessVm` -- the exact off-VM embedding shape (`HeadlessVm::spawn` is
+/// via `SchedulerRuntime` -- the exact off-VM embedding shape (`SchedulerRuntime::spawn` is
 /// the productized form of this test's own harness).
-fn boot(dir: &Path, erlc: &Path) -> HeadlessVm {
+fn boot(dir: &Path, erlc: &Path) -> SchedulerRuntime {
     let erl = dir.join("node_eval_probe.erl");
     std::fs::write(&erl, PROBE_SRC).expect("write .erl");
     let status = Command::new(erlc)
@@ -80,7 +80,7 @@ fn boot(dir: &Path, erlc: &Path) -> HeadlessVm {
         lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower");
     sched.register_module(Arc::new(module));
 
-    HeadlessVm::spawn(sched)
+    SchedulerRuntime::spawn(sched)
 }
 
 #[test]

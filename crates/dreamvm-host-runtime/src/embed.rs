@@ -1,4 +1,4 @@
-//! Run a headless DREAM VM inside a Rust program.
+//! Run DREAM inside a Rust program.
 //!
 //! The host owns `main()` and process lifetime. [`Dream`] owns the scheduler
 //! thread, and [`Dream::node`] provides the typed handle used to call into it.
@@ -7,7 +7,7 @@
 //! use dreamvm_host_runtime::{Dream, DreamConfig};
 //!
 //! fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     let dream = Dream::start(DreamConfig::headless())?;
+//!     let dream = Dream::start(DreamConfig::new())?;
 //!     let _node = dream.node(); // the same `Node` handle the off-VM callers use
 //!
 //!     // ... the host app runs; Rust processes spawn via `node.spawn_*`,
@@ -19,12 +19,10 @@
 //! }
 //! ```
 //!
-//! # Boot profile
-//!
-//! [`Dream::start`] currently supports the headless profile only: one scheduler,
-//! no distribution, EPMD, signal handling, or full OTP application boot. Add
-//! OTP-style library directories with [`DreamConfig::erl_libs`] when BEAM modules
-//! need to be loadable.
+//! [`DreamConfig::new`] starts one local scheduler with an empty BEAM code path.
+//! Add OTP-style library directories with [`DreamConfig::erl_libs`] when BEAM
+//! modules need to be loadable. Distribution, EPMD, signal handling, and full
+//! OTP application boot are not installed implicitly.
 //!
 //! # Runtime ownership
 //!
@@ -42,10 +40,10 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use crate::headless::HeadlessVm;
-pub use crate::headless::ShutdownOutcome;
 use crate::node::Node;
 use crate::process_tier::DEFAULT_THREAD_CEILING;
+use crate::scheduler_runtime::SchedulerRuntime;
+pub use crate::scheduler_runtime::ShutdownOutcome;
 
 /// Process-global guard enforcing the one-`Dream`-per-process rule.
 ///
@@ -87,20 +85,13 @@ pub enum BootError {
     },
 }
 
-/// The boot profile used by a [`Dream`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BootProfile {
-    /// One scheduler without distribution, EPMD, or signal handling.
-    Headless,
-}
-
 /// Programmatic boot configuration for [`Dream::start`].
 ///
-/// Construct a profile (`DreamConfig::headless()`), then layer knobs with the
-/// builder methods.
+/// [`DreamConfig::new`] starts with one local scheduler and an empty BEAM code
+/// path. Builder methods add the host runtime, code path, process limits, and
+/// shutdown policy the application needs.
 #[derive(Clone)]
 pub struct DreamConfig {
-    profile: BootProfile,
     /// A host-lent tokio runtime handle. `Some` selects the host-owns-the-runtime
     /// mode; `None` (default) makes DREAM own its runtime.
     tokio_handle: Option<tokio::runtime::Handle>,
@@ -116,10 +107,13 @@ pub struct DreamConfig {
 }
 
 impl DreamConfig {
-    /// Start with one scheduler, no distribution or EPMD, and an empty code path.
-    pub fn headless() -> Self {
+    /// Configure one local scheduler with an empty BEAM code path.
+    ///
+    /// DREAM owns the Tokio runtime unless [`Self::tokio_handle`] supplies one.
+    /// No distribution, EPMD client, signal handler, or BEAM library path is
+    /// installed implicitly.
+    pub fn new() -> Self {
         Self {
-            profile: BootProfile::Headless,
             tokio_handle: None,
             thread_ceiling: DEFAULT_THREAD_CEILING,
             erl_libs: None,
@@ -130,7 +124,7 @@ impl DreamConfig {
     /// Put BEAM code on the embedded VM's code path.
     ///
     /// Without this, no BEAM module is resolvable -- not `lists`, not
-    /// `gen_server`, not `erl_eval`. A bare [`DreamConfig::headless`] VM hosts
+    /// `gen_server`, not `erl_eval`. A bare [`DreamConfig::new`] VM hosts
     /// native Rust processes and nothing else.
     ///
     /// `erl_libs` is a `:`-separated list of OTP-style LIBRARY directories -- the
@@ -141,12 +135,12 @@ impl DreamConfig {
     /// # use dreamvm_host_runtime::{Dream, DreamConfig};
     /// // OTP only: `lists`, `gen_server`, `compile`, `erl_eval` all resolve.
     /// let dream = Dream::start(
-    ///     DreamConfig::headless().erl_libs("/usr/lib/erlang/lib"),
+    ///     DreamConfig::new().erl_libs("/usr/lib/erlang/lib"),
     /// ).unwrap();
     ///
     /// // OTP + Elixir.
     /// let dream = Dream::start(
-    ///     DreamConfig::headless().erl_libs("/usr/lib/erlang/lib:/usr/lib/elixir/lib"),
+    ///     DreamConfig::new().erl_libs("/usr/lib/erlang/lib:/usr/lib/elixir/lib"),
     /// ).unwrap();
     /// # let _ = dream;
     /// ```
@@ -191,6 +185,12 @@ impl DreamConfig {
     }
 }
 
+impl Default for DreamConfig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// A running, embedded DREAM VM.
 ///
 /// Obtained from [`Dream::start`]. Hand [`Dream::node`] clones to as many host
@@ -198,7 +198,7 @@ impl DreamConfig {
 /// [`Dream::stop`]) stops the scheduler thread and clears the one-per-process
 /// guard.
 pub struct Dream {
-    vm: HeadlessVm,
+    runtime: SchedulerRuntime,
     shutdown_timeout: Option<Duration>,
 }
 
@@ -223,8 +223,8 @@ impl Dream {
 
         // From here on any early return MUST release the guard, or a failed start
         // would wedge the process. Build under a guard-releasing closure.
-        let vm = match Self::boot(&config) {
-            Ok(vm) => vm,
+        let runtime = match Self::boot(&config) {
+            Ok(runtime) => runtime,
             Err(e) => {
                 DREAM_RUNNING.store(false, Ordering::Release);
                 return Err(e);
@@ -232,13 +232,13 @@ impl Dream {
         };
 
         Ok(Self {
-            vm,
+            runtime,
             shutdown_timeout: config.shutdown_timeout,
         })
     }
 
-    /// Build the [`HeadlessVm`] for `config`'s profile + runtime-ownership mode.
-    fn boot(config: &DreamConfig) -> Result<HeadlessVm, BootError> {
+    /// Build the [`SchedulerRuntime`] for the requested runtime-ownership mode.
+    fn boot(config: &DreamConfig) -> Result<SchedulerRuntime, BootError> {
         // Seed the scheduler on a dedicated thread. The transient `dreamvm::Vm`
         // owns a current-thread tokio runtime it does NOT use for this path
         // (`build_persistent_scheduler` only reads the code path + modules), but
@@ -246,27 +246,21 @@ impl Dream {
         // `Dream::start` is a first-class call from an embedder's async `main`
         // (the lent-runtime mode). Constructing AND dropping the `Vm` on its own
         // thread keeps that drop off any caller's async context. `Scheduler` is
-        // `Send` (HeadlessVm already moves it onto its drive thread), so it
+        // `Send` (SchedulerRuntime already moves it onto its drive thread), so it
         // returns across the join.
-        let profile = config.profile;
         let erl_libs = config.erl_libs.clone();
-        let mut scheduler = std::thread::spawn(move || match profile {
-            // Headless: a minimal boot set, and a code path only if the embedder
-            // asked for one (`DreamConfig::erl_libs`). Without it the module set
-            // is empty and no BEAM module resolves.
-            BootProfile::Headless => {
-                let mut vm = dreamvm::Vm::new();
-                if let Some(erl_libs) = erl_libs {
-                    // The code server's own ERL_LIBS rule: each library dir's
-                    // `<app>/ebin` children. One owner, no second lookup path.
-                    let sources = dreamvm_code_server::CodePathSources {
-                        erl_libs: Some(erl_libs),
-                        ..Default::default()
-                    };
-                    vm.configure_code_path(dreamvm_code_server::CodePath::from_sources(&sources));
-                }
-                vm.build_persistent_scheduler()
+        let mut scheduler = std::thread::spawn(move || {
+            let mut vm = dreamvm::Vm::new();
+            if let Some(erl_libs) = erl_libs {
+                // The code server owns the ERL_LIBS rule: each library dir's
+                // `<app>/ebin` children. Do not fork that lookup here.
+                let sources = dreamvm_code_server::CodePathSources {
+                    erl_libs: Some(erl_libs),
+                    ..Default::default()
+                };
+                vm.configure_code_path(dreamvm_code_server::CodePath::from_sources(&sources));
             }
+            vm.build_persistent_scheduler()
         })
         .join()
         .map_err(|_| BootError::BootPanicked)?;
@@ -284,22 +278,22 @@ impl Dream {
             });
         }
 
-        let vm = match &config.tokio_handle {
+        let runtime = match &config.tokio_handle {
             // Host lends a runtime: DREAM's tasks ride the host's handle.
-            Some(handle) => HeadlessVm::spawn_with_handle_and_thread_ceiling(
+            Some(handle) => SchedulerRuntime::spawn_with_handle_and_thread_ceiling(
                 scheduler,
                 handle.clone(),
                 config.thread_ceiling,
             ),
             // DREAM owns a runtime (default).
-            None => HeadlessVm::spawn_with_thread_ceiling(scheduler, config.thread_ceiling),
+            None => SchedulerRuntime::spawn_with_thread_ceiling(scheduler, config.thread_ceiling),
         };
-        Ok(vm)
+        Ok(runtime)
     }
 
     /// The [`Node`] handle into the running VM. Cheap to clone.
     pub fn node(&self) -> &Node {
-        self.vm.node()
+        self.runtime.node()
     }
 
     /// Run a bounded graceful drain, join the scheduler thread, and release an
@@ -315,14 +309,14 @@ impl Dream {
     /// Consuming `self` runs the same teardown [`Drop`] would; calling `stop`
     /// makes the shutdown point explicit in the host's `main`.
     pub fn stop(mut self) -> ShutdownOutcome {
-        self.vm.shutdown_with_timeout(self.shutdown_timeout)
+        self.runtime.shutdown_with_timeout(self.shutdown_timeout)
     }
 }
 
 impl Drop for Dream {
     fn drop(&mut self) {
         // Finish teardown before permitting another process-global VM to start.
-        self.vm.stop_and_join();
+        self.runtime.stop_and_join();
         DREAM_RUNNING.store(false, Ordering::Release);
     }
 }

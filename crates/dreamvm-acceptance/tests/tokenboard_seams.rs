@@ -80,7 +80,7 @@
 //! physics, the Env-armed timer, and the typed-import rungs -- are NOT in this
 //! file, because they are not reachable from a `dreamvm` daemon on the landed
 //! tree. Those substrates exist only on the Rust embedding API
-//! (`HeadlessVm` / `Node`), which builds its own `Scheduler` in-process and is a
+//! (`SchedulerRuntime` / `Node`), which builds its own `Scheduler` in-process and is a
 //! different VM instance from the daemon that serves Phoenix. The daemon never
 //! installs a native host, exposes no native-spawn BIF, and hands no `#[bif]` an
 //! `Env`. Asserting them here would have required building those seams, which is

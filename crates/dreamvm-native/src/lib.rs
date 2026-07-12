@@ -30,7 +30,7 @@
 //! - [`process`] provides typed services plus async, scheduler-fiber, and
 //!   bounded OS-thread process homes. Runtime-host integration is under
 //!   [`host`].
-//! - [`embed`] runs a headless DREAM VM inside a Rust program.
+//! - [`embed`] runs DREAM inside a Rust program.
 //! - [`imports`] calls BEAM functions through typed Rust declarations.
 //! - [`config`] reads BEAM application environment values.
 //! - [`resources`] stores shared Rust state behind BEAM resource handles.
@@ -44,7 +44,7 @@
 //!
 //! ## Testing
 //!
-//! [`dreamvm-test`] is the companion development dependency for headless VM
+//! [`dreamvm-test`] is the companion development dependency for VM
 //! tests, real `.beam` fixtures, and differential oracles.
 //!
 //! ## Stability
@@ -141,11 +141,10 @@ pub mod embed {
     //! Embedded mode: a DREAM VM inside YOUR binary (from
     //! `dreamvm-host-runtime`; `docs/rust-interop/14-embedding.md`).
     //!
-    //! **Stability: experimental.** The E7 rung-1 (headless) surface; the
-    //! cluster-citizen `node()` profile rides the dist-in-headless follow-on
-    //! (see the embedding guide for the current profile limits).
+    //! **Stability: experimental.** See the embedding guide for the current
+    //! single-node limits.
     //!
-    //! [`Dream::start`] boots a VM on your config ([`DreamConfig::headless`],
+    //! [`Dream::start`] boots a VM on your config ([`DreamConfig::new`],
     //! with `tokio_handle`, `thread_ceiling`, and `shutdown_timeout` builders), [`Dream::node`]
     //! hands you the typed [`Node`](crate::process::Node) door, and
     //! [`Dream::stop`] runs the bounded application drain and reports a

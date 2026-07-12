@@ -5,7 +5,7 @@
 //! The stateless [`Vm`](crate::Vm) (a throwaway scheduler per `call`) cannot
 //! answer "did this process receive that message?" -- there is no live mailbox
 //! to read. [`LiveVm`] boots a persistent
-//! [`HeadlessVm`](dreamvm_host_runtime::HeadlessVm) and installs a native
+//! [`SchedulerRuntime`](dreamvm_host_runtime::SchedulerRuntime) and installs a native
 //! message-SINK process: every term delivered to the sink's mailbox is detached
 //! off-heap and forwarded to a channel the facade drains. That turns an
 //! off-thread mailbox read (which the sink pid's real mailbox would need) into a
@@ -21,7 +21,7 @@
 use std::sync::mpsc::{Receiver as StdReceiver, Sender as StdSender};
 use std::time::Duration;
 
-use dreamvm_host_runtime::{HeadlessVm, Node};
+use dreamvm_host_runtime::{Node, SchedulerRuntime};
 use dreamvm_nif::{Decode, OwnedTerm, TermRef};
 use dreamvm_node_substrate::HostOp;
 use dreamvm_process::SpawnOpts;
@@ -51,28 +51,35 @@ impl RustProcess for MessageSink {
 
 /// A live, persistent DREAM VM with the facade's assertion cluster.
 ///
-/// Dropping it stops the VM (see [`HeadlessVm`]).
+/// Dropping it stops the VM (see [`SchedulerRuntime`]).
 pub struct LiveVm {
-    vm: HeadlessVm,
+    vm: SchedulerRuntime,
     sink_rx: StdReceiver<OffHeapTerm>,
     sink_name: Atom,
     sink_pid: Pid,
     host_op_tx: StdSender<HostOp>,
 }
 
+impl Default for LiveVm {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl LiveVm {
     /// Boot a persistent VM with an EMPTY module set (no OTP, no `.beam`) --
     /// enough for a native-only surface (a Rust gen_server + `Node` calls). The
-    /// convenience over `LiveVm::start(dreamvm::Vm::new())` so a consumer needs no
-    /// `dreamvm` dependency of its own.
-    pub fn headless() -> Self {
+    /// convenient form of `LiveVm::start(dreamvm::Vm::new())`, so a consumer
+    /// needs no `dreamvm` dependency of its own. [`Default::default`] is
+    /// equivalent.
+    pub fn new() -> Self {
         Self::start(dreamvm::Vm::new())
     }
 
     /// Boot a persistent VM with an OTP code path -- the stdlib profile the
     /// inline-source helpers need ([`LiveVm::eval_erl`], [`LiveVm::load_erl`]).
     ///
-    /// Same OTP-root discovery as [`Vm::headless_with_otp`](crate::Vm::headless_with_otp)
+    /// Same OTP-root discovery as [`Vm::with_otp`](crate::Vm::with_otp)
     /// (`DREAM_OTP_ROOT`, else the `erl` on `PATH`), and the same self-skip
     /// contract: [`TestVmError::NoOtpRoot`](crate::TestVmError::NoOtpRoot) on a
     /// box with no toolchain.
@@ -85,7 +92,7 @@ impl LiveVm {
     /// [`TestVmError::NoOtpRoot`](crate::TestVmError::NoOtpRoot) /
     /// [`TestVmError::EmptyOtpRoot`](crate::TestVmError::EmptyOtpRoot).
     pub fn with_otp() -> Result<Self, crate::TestVmError> {
-        let vm = crate::Vm::headless_with_otp()?;
+        let vm = crate::Vm::with_otp()?;
         Ok(Self::start(vm.into_inner()))
     }
 
@@ -98,7 +105,7 @@ impl LiveVm {
     /// [`TestVmError::NoOtpRoot`](crate::TestVmError::NoOtpRoot) /
     /// [`TestVmError::NoElixirRoot`](crate::TestVmError::NoElixirRoot).
     pub fn with_elixir() -> Result<Self, crate::TestVmError> {
-        let vm = crate::Vm::headless_with_elixir()?;
+        let vm = crate::Vm::with_elixir()?;
         Ok(Self::start(vm.into_inner()))
     }
 
@@ -125,7 +132,7 @@ impl LiveVm {
         // first-party HostOp lane.
         let host_op_tx = scheduler.host_op_sender();
 
-        let vm = HeadlessVm::spawn(scheduler);
+        let vm = SchedulerRuntime::spawn(scheduler);
         Self {
             vm,
             sink_rx,
@@ -313,6 +320,6 @@ impl crate::source::TermCall for LiveCall<'_> {
             .node()
             .eval_blocking_terms(module, function, args)
             .map(OwnedTerm::into_raw)
-            .map_err(|e| crate::TestVmError::Eval(e.to_string()))
+            .map_err(crate::TestVmError::Eval)
     }
 }

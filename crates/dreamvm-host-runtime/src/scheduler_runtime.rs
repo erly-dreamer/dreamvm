@@ -1,37 +1,9 @@
-//! The persistent headless boot (v0.8 C3): a running scheduler owned by a
-//! dedicated thread, handing back a [`Node`] and a shutdown handle.
+//! Drives a seeded DREAM scheduler on a dedicated thread.
 //!
-//! A [`Node`] is meaningless against the stateless per-call `dreamvm::Vm::call`
-//! path (each builds a throwaway scheduler and drops it): off-VM `eval` needs a
-//! scheduler that stays ALIVE to drain the ingress and run the runner.
-//! [`HeadlessVm::spawn`] takes a scheduler seeded by
-//! `dreamvm::Vm::build_persistent_scheduler` (the boot wiring -- code path,
-//! modules, logger ETS) and keeps it alive on its own thread driving `run_one`
-//! + idle-park, minus distribution / EPMD / signal handling.
-//!
-//! Layer note: the boot WIRING lives in the `dreamvm` crate (layer 7, it owns
-//! module loading), but the persistent WRAPPER lives here (layer 8) because a
-//! `Node` cannot be named from layer 7. The two compose: layer 7 builds the
-//! `Scheduler`, layer 8 pairs it with a `Node` and a drive thread.
-//!
-//! This is the internal seam E7 (embedded mode) later promotes to
-//! `Dream::start` -- E7 INHERITS this two-mode runtime shape verbatim; it adds
-//! the boot profiles + config surface, not a new runtime contract. Single node,
-//! single scheduler.
-//!
-//! The scheduler thread is ENTERED into a multi-thread tokio runtime so
-//! `Handle::current()` resolves on it: an async BIF invoked by eval'd code
-//! offloads (rather than running inline), and a `Node::spawn_gen_server` factory
-//! can launch its gen_server drive task -- the same wiring the daemon's
-//! `drive_scheduler` thread uses, minus distribution / EPMD / signals. The
-//! runtime follows `14-embedding.md`'s ratified TWO-MODE contract, both
-//! first-class:
-//!
-//! - [`HeadlessVm::spawn`] -- DREAM OWNS the runtime (default; zero assumptions
-//!   about the host; torn down at shutdown via `shutdown_background`).
-//! - [`HeadlessVm::spawn_with_handle`] -- the host LENDS a runtime via a
-//!   `tokio::runtime::Handle` (the embedded-in-an-async-app case; DREAM's tasks
-//!   land on the host's runtime, whose shutdown ordering must outlive this VM).
+//! [`SchedulerRuntime`] pairs the scheduler with the [`Node`] handle used by
+//! off-VM callers. It can own a Tokio runtime or borrow one supplied by the host.
+//! Application authors normally use `Dream`; this module is the lower-level
+//! bridge used by runtime assembly and `dreamvm-test`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -65,12 +37,17 @@ struct ShutdownRequest {
     reply: std::sync::mpsc::SyncSender<ShutdownOutcome>,
 }
 
-/// A DREAM VM running persistently on a dedicated scheduler thread, with a
-/// [`Node`] handle for off-VM callers.
+/// A scheduler running on a dedicated thread, with a [`Node`] handle for
+/// off-VM callers.
 ///
-/// Dropping it (or calling [`HeadlessVm::shutdown`]) stops the scheduler thread
-/// and joins it.
-pub struct HeadlessVm {
+/// Dropping it stops and joins the scheduler thread. [`Self::shutdown`] first
+/// attempts the bounded application drain.
+///
+/// This is an inter-crate runtime seam, not the supported application facade.
+/// Use `Dream` from `dreamvm-native`. This type does not enforce `Dream`'s
+/// one-live-instance guard, and multiple instances are not yet an isolation
+/// contract.
+pub struct SchedulerRuntime {
     node: Node,
     stop: Arc<AtomicBool>,
     shutdown_tx: Sender<ShutdownRequest>,
@@ -83,12 +60,9 @@ pub struct HeadlessVm {
     runtime: Option<tokio::runtime::Runtime>,
 }
 
-impl HeadlessVm {
-    /// Take a seeded scheduler (from `dreamvm::Vm::build_persistent_scheduler`)
-    /// and keep it alive on a dedicated thread, handing back a handle carrying a
-    /// [`Node`] into it. DREAM OWNS its tokio runtime (the default mode of the
-    /// ratified two-mode embedding contract, `14-embedding.md`: zero assumptions
-    /// about the host).
+impl SchedulerRuntime {
+    /// Run a seeded scheduler on a dedicated thread with a DREAM-owned Tokio
+    /// runtime.
     ///
     /// The `Node`'s senders are cloned off the scheduler BEFORE it moves onto its
     /// thread; the thread then owns it for the VM's lifetime.
@@ -107,17 +81,13 @@ impl HeadlessVm {
             .worker_threads(2)
             .enable_all()
             .build()
-            .expect("headless tokio runtime builds");
+            .expect("scheduler tokio runtime builds");
         let handle = runtime.handle().clone();
         Self::spawn_inner(scheduler, handle, Some(runtime), thread_ceiling)
     }
 
-    /// Take a seeded scheduler and drive it on a dedicated thread that enters a
-    /// LENT tokio runtime `handle` (the host-owns-the-runtime mode of the
-    /// `14-embedding.md` contract: `.tokio_handle(h)` -- DREAM's tasks land on the
-    /// host's runtime). The host's runtime + its shutdown ordering MUST outlive
-    /// this VM (`stop()`/`Drop` joins the scheduler thread but does NOT tear down
-    /// the lent runtime -- the host owns it).
+    /// Run a seeded scheduler on a dedicated thread using the host's Tokio
+    /// runtime. The host runtime must outlive this value.
     pub fn spawn_with_handle(scheduler: Scheduler, handle: tokio::runtime::Handle) -> Self {
         Self::spawn_with_handle_and_thread_ceiling(scheduler, handle, DEFAULT_THREAD_CEILING)
     }
@@ -149,7 +119,7 @@ impl HeadlessVm {
         let stop_thread = Arc::clone(&stop);
         let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel::<ShutdownRequest>();
         let thread = std::thread::Builder::new()
-            .name("dreamvm-headless".into())
+            .name("dreamvm-scheduler".into())
             .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
             .spawn(move || {
                 // Enter the runtime so `Handle::current()` resolves on this
@@ -169,7 +139,7 @@ impl HeadlessVm {
                     }
                 }
             })
-            .expect("spawn headless scheduler thread");
+            .expect("spawn scheduler thread");
 
         Self {
             node,
@@ -268,7 +238,7 @@ fn drain_for_shutdown(
     }
 }
 
-impl Drop for HeadlessVm {
+impl Drop for SchedulerRuntime {
     fn drop(&mut self) {
         self.stop_and_join();
     }

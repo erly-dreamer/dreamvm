@@ -1,17 +1,17 @@
 # Embedding DREAM in a Rust program
 
-`Dream` runs a headless DREAM VM inside a Rust process and gives the host a
-cloneable `Node` handle. Use it when a Rust application needs native DREAM
-processes or wants to load and call BEAM modules without starting the `dreamvm`
-command-line program.
+`Dream` runs the VM inside a Rust application and gives the application a
+cloneable `Node` handle. The application decides whether to expose a service,
+its own command-line interface, DREAM's reusable command helpers, or no command
+interface at all.
 
-## Start a headless VM
+## Start DREAM
 
 ```rust,no_run
 use dreamvm_native::prelude::*;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let dream = Dream::start(DreamConfig::headless())?;
+    let dream = Dream::start(DreamConfig::new())?;
     let node = dream.node().clone();
 
     // Spawn native processes or call code through `node`.
@@ -21,8 +21,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-The headless profile runs one scheduler on a dedicated thread. It does not
-start distribution, EPMD, signal handling, or a full OTP boot sequence.
+The default configuration runs one local scheduler on a dedicated thread with
+an empty BEAM code path. It does not start distribution, EPMD, signal handling,
+or a full OTP boot sequence.
 
 Only one `Dream` may run in a process at a time. Starting a second instance
 returns `BootError::AlreadyRunning`. The host binary must use
@@ -31,15 +32,15 @@ panic isolation depends on unwinding.
 
 ## Make BEAM modules available
 
-A bare headless VM has an empty code path. Add OTP-style library directories
-with `erl_libs` before calling Erlang or Elixir modules:
+Add OTP-style library directories with `erl_libs` before calling Erlang or
+Elixir modules:
 
 ```rust,no_run
 use dreamvm_native::prelude::*;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dream = Dream::start(
-        DreamConfig::headless().erl_libs("/usr/lib/erlang/lib"),
+        DreamConfig::new().erl_libs("/usr/lib/erlang/lib"),
     )?;
 
     let total: i64 = dream
@@ -57,8 +58,8 @@ with `ebin` children. DREAM does not currently bundle these libraries for the
 embedding API.
 
 Adding a code path makes modules loadable; it does not boot the OTP application
-controller or start applications. Elixir features that depend on a normal
-application boot are therefore not available in the headless profile yet.
+controller or start applications. Features that depend on a normal application
+boot are therefore not available yet.
 
 ## Runtime ownership
 
@@ -75,7 +76,7 @@ use dreamvm_native::prelude::*;
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dream = Dream::start(
-        DreamConfig::headless().tokio_handle(tokio::runtime::Handle::current()),
+        DreamConfig::new().tokio_handle(tokio::runtime::Handle::current()),
     )?;
 
     // The lent runtime must outlive `dream`.
@@ -113,7 +114,7 @@ use std::time::Duration;
 use dreamvm_native::prelude::*;
 
 let dream = Dream::start(
-    DreamConfig::headless().shutdown_timeout(Duration::from_secs(2)),
+    DreamConfig::new().shutdown_timeout(Duration::from_secs(2)),
 )?;
 // ...
 let outcome = dream.stop();
@@ -127,8 +128,8 @@ remaining work.
 
 ## Current limits
 
-- Headless, single-node operation only. There is no embedded distributed-node
-  profile yet.
+- Embedded operation is currently single-node; distribution is not configured
+  through `DreamConfig` yet.
 - One VM per host process.
 - External OTP/Elixir library directories are required for BEAM code.
 - Adding libraries does not start OTP or Elixir applications.

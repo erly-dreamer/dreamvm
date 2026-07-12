@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "Public embedded-VM test facade: boot a headless DREAM VM, apply an MFA, replay a committed differential oracle -- the out-of-tree test story for native crates"
+description = "Public embedded-VM test facade: boot a DREAM VM, apply an MFA, and replay a committed differential oracle"
 
 [dependencies]
 dreamvm = { path = "../dreamvm" }
@@ -21,10 +21,9 @@ dreamvm-test-macro = { path = "../dreamvm-test-macro" }
 # the follow-on that would split the parser into a leaf crate so this
 # normal dependency stops dragging the fixture set into consumer graphs.
 dreamvm-test-harness = { path = "../dreamvm-test-harness" }
-# v0.8 C3: the persistent-VM facade cluster (assert_received / drain / kill).
-# `dreamvm-test` is layer-excluded (a test-support crate), so these edges are
-# exempt from check-layers. The facade boots a persistent `HeadlessVm`, spawns a
-# native message-sink `RustProcess`, and reaches the live scheduler for kills.
+# The persistent test facade uses the runtime driver, a native message sink,
+# and the scheduler's host-operation channel. Test-support crates are excluded
+# from the production layer graph.
 dreamvm-host-runtime = { path = "../dreamvm-host-runtime" }
 dreamvm-sched = { path = "../dreamvm-sched" }
 dreamvm-rust-process = { path = "../dreamvm-rust-process" }

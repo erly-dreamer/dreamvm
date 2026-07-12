@@ -19,7 +19,7 @@
 //! 7. The Elixir boundary, asserted rather than assumed: `defmodule` needs the
 //!    `:elixir` application started, which this facade does not do.
 
-use dreamvm_test::{LiveVm, Term, TestVmError, Vm};
+use dreamvm_test::{EvalError, LiveVm, Term, TestVmError, Vm};
 use erly_etf::Term as EtfTerm;
 use erly_genserver_core::{CallReply, CastReply, GenServer, InfoReply};
 use erly_node_substrate::GenCallEnvelope;
@@ -28,7 +28,7 @@ use erly_node_substrate::GenCallEnvelope;
 /// suite still runs on a box with no OTP.
 macro_rules! vm_or_skip {
     () => {
-        match Vm::headless_with_otp() {
+        match Vm::with_otp() {
             Ok(vm) => vm,
             Err(TestVmError::NoOtpRoot) => {
                 eprintln!("SKIP: no OTP root");
@@ -331,6 +331,11 @@ fn inline_erlang_gen_server_calls_a_native_rust_server() {
         .spawn_gen_server::<Adder>("adder".parse().unwrap(), EtfTerm::Nil)
         .expect("spawn the native gen_server");
 
+    let registered = vm
+        .eval_erl("erlang:whereis(adder).")
+        .expect("the native server is registered in the live VM");
+    assert!(registered.is_pid(), "registered adder pid: {registered:?}");
+
     let sum = vm
         .eval_erl("gen_server:call(adder, {add, 2, 40}).")
         .expect("inline gen_server:call into the Rust server");
@@ -416,13 +421,13 @@ fn erlang_load_module_returns_the_module_tuple() {
 /// mysterious `undef`.
 #[test]
 fn inline_source_without_otp_says_so() {
-    let mut vm = Vm::headless();
+    let mut vm = Vm::new();
     let err = vm.compile_erl(ADDER).expect_err("no OTP on the code path");
     assert!(
         matches!(err, TestVmError::ModuleNotOnCodePath(ref m) if m == "erl_scan"),
         "expected ModuleNotOnCodePath(erl_scan), got: {err:?}"
     );
-    assert!(err.to_string().contains("Vm::headless_with_otp"));
+    assert!(err.to_string().contains("Vm::with_otp"));
 }
 
 // ---------------------------------------------------------------------------
@@ -435,7 +440,7 @@ fn inline_source_without_otp_says_so() {
 /// `Enum`, bindings, string interpolation, a real pid.
 #[test]
 fn dream_evaluates_inline_elixir_expressions() {
-    let mut vm = match Vm::headless_with_elixir() {
+    let mut vm = match Vm::with_elixir() {
         Ok(vm) => vm,
         Err(TestVmError::NoOtpRoot) | Err(TestVmError::NoElixirRoot) => {
             eprintln!("SKIP: no OTP/Elixir toolchain");
@@ -503,9 +508,13 @@ fn elixir_module_definition_needs_an_application_controller() {
     let err = vm
         .eval_ex("defmodule Probe do\n  def go, do: :ok\nend")
         .expect_err("defmodule needs the :elixir application started");
-    let msg = err.to_string();
+    let TestVmError::Eval(EvalError::Raised(exception)) = &err else {
+        panic!("expected a raised BEAM exception, got: {err:?}");
+    };
+    let reason: erly_symbols::Atom = exception.reason.decode().expect("atom reason");
+    assert_eq!(reason.as_str(), "badarg");
     assert!(
-        msg.contains("elixir_config"),
-        "expected the elixir_config ETS badarg (the missing-application signal), got: {msg}"
+        format!("{:?}", exception.stacktrace).contains("elixir_config"),
+        "expected the stacktrace to identify the missing elixir_config table: {exception:?}"
     );
 }

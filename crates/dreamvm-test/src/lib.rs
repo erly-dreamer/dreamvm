@@ -1,6 +1,6 @@
 //! `dreamvm-test`: a public embedded-VM facade for out-of-tree tests.
 //!
-//! Add this crate to your `[dev-dependencies]` to boot a headless DREAM VM
+//! Add this crate to your `[dev-dependencies]` to boot a minimal DREAM VM
 //! inside your own tests, apply an MFA against a `.beam` module, and replay a
 //! committed differential oracle against the result -- without wiring up the
 //! CLI, a daemon, or a distribution stack.
@@ -17,13 +17,13 @@
 //!
 //! // Minimal: no OTP. Good for a self-contained module or a native surface
 //! // whose bytecode does not reach into the standard library.
-//! let mut vm = Vm::headless();
+//! let mut vm = Vm::new();
 //! vm.load("factorial.beam").unwrap();
 //! let n = vm.call("factorial", "fact", &[Term::from(10i64)]).unwrap();
 //!
 //! // With OTP: `lists` / `maps` / `gen_server` / `proc_lib` lazy-load on first
 //! // reference. Resolves an OTP root from `DREAM_OTP_ROOT` or the `erl` on PATH.
-//! if let Ok(vm) = Vm::headless_with_otp() {
+//! if let Ok(vm) = Vm::with_otp() {
 //!     let xs = vm.call("lists", "seq", &[Term::from(1i64), Term::from(5i64)]).unwrap();
 //!     let _ = xs;
 //! }
@@ -37,6 +37,8 @@ mod live;
 pub mod source;
 
 pub use dreamvm::{Term, VmError};
+/// Structured failure from an eval performed through [`LiveVm`].
+pub use dreamvm_host_runtime::EvalError;
 /// The shipped codec traits, re-exported so an out-of-tree consumer depends
 /// only on `dreamvm-test` to build args and decode results.
 pub use dreamvm_nif::{ConvError, Decode, DecodeRef, Encode, TermRef};
@@ -71,7 +73,7 @@ pub enum TestVmError {
     #[error("decode error: {0}")]
     Decode(String),
 
-    /// [`Vm::headless_with_otp`] found no OTP install: `DREAM_OTP_ROOT` is
+    /// [`Vm::with_otp`] found no OTP install: `DREAM_OTP_ROOT` is
     /// unset and no usable `erl` answered `code:root_dir()` on `PATH`. A
     /// consumer without an OTP toolchain can match this variant to self-skip
     /// its OTP-dependent tests.
@@ -85,7 +87,7 @@ pub enum TestVmError {
     #[error("OTP root {0} has no lib/*/ebin directories")]
     EmptyOtpRoot(PathBuf),
 
-    /// [`Vm::headless_with_elixir`] found no Elixir install: `DREAM_ELIXIR_ROOT`
+    /// [`Vm::with_elixir`] found no Elixir install: `DREAM_ELIXIR_ROOT`
     /// is unset and no usable `elixir` answered on `PATH`. Match this variant to
     /// self-skip Elixir-dependent tests.
     #[error(
@@ -102,10 +104,10 @@ pub enum TestVmError {
     #[error("oracle parse error: {0}")]
     OracleParse(String),
 
-    /// An eval against a running [`LiveVm`] failed (the VM is gone, or the
-    /// expression raised -- the `Node`'s own `EvalError` rendering).
+    /// An eval against a running [`LiveVm`] failed. The structured error keeps
+    /// raised exception class, reason, and stacktrace available to the test.
     #[error("eval error: {0}")]
-    Eval(String),
+    Eval(#[from] EvalError),
 
     /// Inline Erlang source did not scan / parse. The message is the reporting
     /// OTP module's own `format_error/1` text, prefixed with the location.
@@ -123,11 +125,10 @@ pub enum TestVmError {
 
     /// An OTP module the inline-source pipeline needs (`erl_scan`, `erl_parse`,
     /// `compile`, `erl_eval`) is not reachable on this VM's code path. Boot with
-    /// [`Vm::headless_with_otp`] / [`Vm::with_otp_root`] rather than
-    /// [`Vm::headless`].
+    /// [`Vm::with_otp`] / [`Vm::with_otp_root`] rather than [`Vm::new`].
     #[error(
         "module {0} is not on the VM's code path: the inline-source helpers need \
-         an OTP code path (boot with Vm::headless_with_otp / Vm::with_otp_root)"
+         an OTP code path (boot with Vm::with_otp / Vm::with_otp_root)"
     )]
     ModuleNotOnCodePath(String),
 
@@ -147,10 +148,10 @@ pub enum TestVmError {
 // Vm facade
 // ---------------------------------------------------------------------------
 
-/// A headless embedded DREAM VM.
+/// An embedded DREAM VM for tests.
 ///
-/// Wraps a [`dreamvm::Vm`]. Construct with [`Vm::headless`] (no OTP) or
-/// [`Vm::headless_with_otp`] / [`Vm::with_otp_root`] (OTP modules resolvable),
+/// Wraps a [`dreamvm::Vm`]. Construct with [`Vm::new`] (no OTP) or
+/// [`Vm::with_otp`] / [`Vm::with_otp_root`] (OTP modules resolvable),
 /// load `.beam` modules, then drive calls with [`Vm::call`].
 pub struct Vm {
     inner: dreamvm::Vm,
@@ -163,6 +164,12 @@ pub struct Vm {
     entry_modules: std::collections::HashSet<String>,
 }
 
+impl Default for Vm {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Vm {
     /// Boot a minimal VM: empty module registry, the standard BIF inventory,
     /// no shell, no distribution, no code path.
@@ -170,8 +177,8 @@ impl Vm {
     /// **No OTP is loaded and none is resolvable.** A `gen_server` / `lists:*`
     /// / `proc_lib` call `undef`s. Use this for a self-contained module (or a
     /// native/NIF surface) whose bytecode does not reach into OTP. For OTP
-    /// module resolution use [`Vm::headless_with_otp`].
-    pub fn headless() -> Self {
+    /// module resolution use [`Vm::with_otp`]. [`Default::default`] is equivalent.
+    pub fn new() -> Self {
         Self {
             inner: dreamvm::Vm::new(),
             code_path: CodePath::default(),
@@ -201,12 +208,12 @@ impl Vm {
     /// It does **not** boot the application controller, the kernel supervision
     /// tree, or a `.boot` script -- to test against a *running* `gen_server`,
     /// start it inside your own test process.
-    pub fn headless_with_otp() -> Result<Self, TestVmError> {
+    pub fn with_otp() -> Result<Self, TestVmError> {
         let root = resolve_otp_root().ok_or(TestVmError::NoOtpRoot)?;
         Self::with_otp_root(root)
     }
 
-    /// [`Vm::headless_with_otp`] plus Elixir's `lib/*/ebin` set, so `Elixir.*`
+    /// [`Vm::with_otp`] plus Elixir's `lib/*/ebin` set, so `Elixir.*`
     /// modules resolve and [`Vm::eval_ex`] works.
     ///
     /// The Elixir root is resolved from `DREAM_ELIXIR_ROOT` (an Elixir install
@@ -217,7 +224,7 @@ impl Vm {
     ///
     /// [`TestVmError::NoOtpRoot`] (no OTP) or [`TestVmError::NoElixirRoot`]
     /// (OTP but no Elixir). Match either to self-skip.
-    pub fn headless_with_elixir() -> Result<Self, TestVmError> {
+    pub fn with_elixir() -> Result<Self, TestVmError> {
         let otp = resolve_otp_root().ok_or(TestVmError::NoOtpRoot)?;
         let elixir_libs = resolve_elixir_libs().ok_or(TestVmError::NoElixirRoot)?;
         // ERL_LIBS is a `:`-separated list of LIBRARY dirs (each holding
@@ -248,7 +255,7 @@ impl Vm {
     /// Boot a minimal VM with the OTP code path pointed at an explicit `root`'s
     /// `lib/*/ebin` set, skipping discovery.
     ///
-    /// [`Vm::headless_with_otp`] is this composed with root discovery. Same
+    /// [`Vm::with_otp`] is this composed with root discovery. Same
     /// module-resolution contract; see its docs.
     ///
     /// # Errors
@@ -318,18 +325,18 @@ impl Vm {
         T::decode(TermRef::new(term)).map_err(|e| TestVmError::Decode(e.to_string()))
     }
 
-    /// **Experimental (E3b tier).** Boot a headless VM, hand it to `f`, and
+    /// **Experimental (E3b tier).** Boot a minimal VM, hand it to `f`, and
     /// return `f`'s result.
     ///
     /// This is the expansion target of the [`macro@test`] attribute:
     /// `#[dreamvm_test::test] fn t(vm: &mut Vm) { .. }` becomes a plain
     /// `#[test]` wrapping `Vm::boot_test(|vm| { .. })`, killing the per-test
-    /// `let mut vm = Vm::headless();` boilerplate.
+    /// `let mut vm = Vm::new();` boilerplate.
     ///
-    /// The VM is [`Vm::headless`] (no OTP). A body that needs OTP modules boots
-    /// its own via [`Vm::headless_with_otp`] and does not use the attribute.
+    /// The VM is [`Vm::new`] (no OTP). A body that needs OTP modules boots its
+    /// own via [`Vm::with_otp`] and does not use the attribute.
     pub fn boot_test<R>(f: impl FnOnce(&mut Vm) -> R) -> R {
-        let mut vm = Vm::headless();
+        let mut vm = Vm::new();
         f(&mut vm)
     }
 
@@ -367,7 +374,7 @@ impl Vm {
     ///
     /// ```no_run
     /// # use dreamvm_test::Vm;
-    /// let mut vm = Vm::headless_with_otp().unwrap();
+    /// let mut vm = Vm::with_otp().unwrap();
     /// let m = vm.compile_erl("-module(probe).\n-export([go/0]).\ngo() -> ok.\n").unwrap();
     /// assert_eq!(m.module, "probe");
     /// ```
@@ -380,7 +387,7 @@ impl Vm {
     /// (ADR 0008) or the committed `.beam` fixture spine -- those keep coming
     /// from the real pinned `erlc`.
     ///
-    /// Requires an OTP code path ([`Vm::headless_with_otp`] /
+    /// Requires an OTP code path ([`Vm::with_otp`] /
     /// [`Vm::with_otp_root`]).
     ///
     /// # Errors
@@ -397,7 +404,7 @@ impl Vm {
     ///
     /// ```no_run
     /// # use dreamvm_test::{Term, Vm};
-    /// let mut vm = Vm::headless_with_otp().unwrap();
+    /// let mut vm = Vm::with_otp().unwrap();
     /// vm.load_erl("-module(adder).\n-export([add/2]).\nadd(A, B) -> A + B.\n").unwrap();
     /// let sum = vm.call("adder", "add", &[Term::int(2), Term::int(3)]).unwrap();
     /// assert_eq!(sum, Term::int(5));
@@ -418,7 +425,7 @@ impl Vm {
     ///
     /// ```no_run
     /// # use dreamvm_test::{Term, Vm};
-    /// let mut vm = Vm::headless_with_otp().unwrap();
+    /// let mut vm = Vm::with_otp().unwrap();
     /// let v = vm.eval_erl("lists:sum([1, 2, 3]).").unwrap();
     /// assert_eq!(v, Term::int(6));
     /// ```
@@ -442,7 +449,7 @@ impl Vm {
     ///
     /// ```no_run
     /// # use dreamvm_test::{Term, Vm};
-    /// let mut vm = Vm::headless_with_otp().unwrap();
+    /// let mut vm = Vm::with_otp().unwrap();
     /// let v = vm
     ///     .eval_erl_with("lists:sum(Xs).", &[("Xs", Term::cons(Term::int(41), Term::cons(Term::int(1), Term::nil())))])
     ///     .unwrap();
@@ -461,11 +468,11 @@ impl Vm {
     }
 
     /// Evaluate an inline **Elixir** expression against this VM through DREAM's
-    /// hosted `Code.eval_string/2`. Requires [`Vm::headless_with_elixir`].
+    /// hosted `Code.eval_string/2`. Requires [`Vm::with_elixir`].
     ///
     /// ```no_run
     /// # use dreamvm_test::{Term, Vm};
-    /// let mut vm = Vm::headless_with_elixir().unwrap();
+    /// let mut vm = Vm::with_elixir().unwrap();
     /// assert_eq!(vm.eval_ex("Enum.sum([1, 2, 3])").unwrap(), Term::int(6));
     /// ```
     ///
@@ -496,7 +503,7 @@ impl Vm {
     ///
     /// ```no_run
     /// # use dreamvm_test::{Term, Vm};
-    /// let mut vm = Vm::headless_with_elixir().unwrap();
+    /// let mut vm = Vm::with_elixir().unwrap();
     /// let v = vm.eval_ex_with("x + 2", &[("x", Term::int(40))]).unwrap();
     /// assert_eq!(v, Term::int(42));
     /// ```

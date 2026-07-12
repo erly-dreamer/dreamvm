@@ -1,5 +1,5 @@
 //! NIF-2 dogfood: round-trip `dreamvm-nif`'s `Decode`/`Encode` through a
-//! REAL headless VM and a committed `.beam` fixture (ADR 0008, ADR 0025). No
+//! real minimal VM and a committed `.beam` fixture (ADR 0008, ADR 0025). No
 //! hand-built expected terms where a VM-built one proves more: `make_point/2`
 //! constructs the map in Erlang, so decoding it exercises the derive against a
 //! genuine VM-constructed term (its atoms tabled by the loader, not by Rust).
@@ -28,7 +28,7 @@ struct PointV2 {
 }
 
 fn loaded_vm() -> Vm {
-    let mut vm = Vm::headless();
+    let mut vm = Vm::new();
     vm.load_beam(dreamvm_test_fixtures::fixture_bytes("nif_convert_fixture"))
         .expect("nif_convert_fixture.beam must load");
     vm

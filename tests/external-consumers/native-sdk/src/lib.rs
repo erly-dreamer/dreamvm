@@ -167,7 +167,11 @@ mod tests {
 
     #[test]
     fn test_facade_is_reachable() {
-        let _constructor = dreamvm_test::Vm::headless;
+        let _constructor = dreamvm_test::Vm::new;
+        let _minimal: dreamvm_test::Vm = Default::default();
+        fn assert_error<E: std::error::Error>() {}
+        assert_error::<dreamvm_test::TestVmError>();
+        let _structured_eval: Option<dreamvm_test::EvalError> = None;
     }
 
     #[test]

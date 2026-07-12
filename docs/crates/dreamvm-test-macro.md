@@ -26,7 +26,7 @@ instead of the hand-rolled
 ```rust
 #[test]
 fn my_test() {
-    let mut vm = Vm::headless();
+    let mut vm = Vm::new();
     vm.load_beam(BYTES).unwrap();
     assert_eq!(vm.call("m", "f", &[]).unwrap(), Term::from(42i64));
 }
@@ -54,7 +54,7 @@ VM state, and no execution path -- the expansion delegates entirely to
   `boot_test`), so only the binding pattern carries through.
 
 - **Diagnostics.** A clear `compile_error!` for the three misuse shapes:
-  attribute arguments (there are none), `async fn` (the headless VM owns its
+  attribute arguments (there are none), `async fn` (the test VM owns its
   own runtime and drives synchronously), and a signature that is not exactly
   one simple VM binding.
 
@@ -106,5 +106,5 @@ the consumer's crate, not a link edge), so it introduces no layer edge.
 - Registered in the workspace members and `layer_excluded_crates`;
   `cargo xtask check-layers` and the coverage test pass.
 - The happy path is exercised by `dreamvm-test`'s `embedded_vm.rs`
-  (`headless_calls_a_real_beam_fixture`, `decode_reads_a_call_result_as_a_rust_type`).
+  (`minimal_vm_calls_a_real_beam_fixture`, `decode_reads_a_call_result_as_a_rust_type`).
 - Scope doc (this file) lands in the same commit as the crate.

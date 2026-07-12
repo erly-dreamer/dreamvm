@@ -20,7 +20,7 @@ fn rt() -> Runtime {
 
 #[test]
 fn assert_received_reads_a_message_and_assert_no_message_confirms_quiet() {
-    let vm = LiveVm::start(dreamvm::Vm::new());
+    let vm = LiveVm::default();
     let node = vm.node().clone();
     let rt = rt();
 

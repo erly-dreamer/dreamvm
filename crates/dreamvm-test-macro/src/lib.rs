@@ -2,7 +2,7 @@
 //!
 //! **Experimental (E3b tier).** The one macro of the `dreamvm-test` facade
 //! (v0.8 B5): a `tokio::test`-feel attribute that hands the test body a fresh
-//! headless VM. It expands
+//! minimal VM. It expands
 //!
 //! ```ignore
 //! #[dreamvm_test::test]
@@ -24,7 +24,7 @@
 //! }
 //! ```
 //!
-//! killing the per-test `let mut vm = Vm::headless();` boilerplate. Low-risk,
+//! killing the per-test `let mut vm = Vm::new();` boilerplate. Low-risk,
 //! proven shape (07-assembly.md); re-exported as `dreamvm_test::test`, so a
 //! consumer never names this crate directly.
 //!
@@ -59,7 +59,7 @@ fn expand(func: ItemFn) -> Result<proc_macro2::TokenStream, syn::Error> {
     if sig.asyncness.is_some() {
         return Err(syn::Error::new(
             sig.fn_token.span(),
-            "#[dreamvm_test::test] does not support `async fn`; the headless VM \
+            "#[dreamvm_test::test] does not support `async fn`; the test VM \
              owns its own runtime and drives calls synchronously",
         ));
     }

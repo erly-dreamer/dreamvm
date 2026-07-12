@@ -14,7 +14,7 @@ mod imports {
 
 #[test]
 fn embedded_boot_rejects_an_import_missing_from_a_loaded_module() {
-    match Dream::start(DreamConfig::headless()) {
+    match Dream::start(DreamConfig::new()) {
         Err(BootError::MissingNativeImports { targets }) => {
             assert_eq!(targets, "dreamvm_boot_driver:absent/0");
         }

@@ -265,7 +265,7 @@ Codec correctness rules the sweep sharpened:
 
 ## The test facade sees the same types
 
-`dreamvm-test`'s `Vm::headless()` decodes with the same `Decode`
+`dreamvm-test`'s `Vm::new()` decodes with the same `Decode`
 implementations and speaks the same `Request` types as production code
 (`07-assembly.md`). One protocol definition: Elixir callers, Rust
 callers, differential oracles, and unit tests all consume it. That is

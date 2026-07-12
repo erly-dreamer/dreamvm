@@ -1,7 +1,7 @@
 //! End-to-end proofs of the async process tier (v0.8 D1, Home 3): a
 //! `ProcessSpec::async_task` task that IS a pid, spawned off-VM through the `Node`,
 //! answering a `Node::call` via `reply_via`, plus the init-handshake matrix
-//! (P3). The full seam, nothing mocked: a real `HeadlessVm` scheduler thread, a
+//! (P3). The full seam, nothing mocked: a real `SchedulerRuntime` scheduler thread, a
 //! real spawn through the C1 `SpawnChildRequest` seam, a real tokio drive task,
 //! and the alias-form gen_call reply routing back through the channel alias.
 
@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_host_runtime::{ExitReason, ExitReasonExt, HeadlessVm, ProcessSpec, SpawnProcessError};
+use dreamvm_host_runtime::{
+    ExitReason, ExitReasonExt, ProcessSpec, SchedulerRuntime, SpawnProcessError,
+};
 use dreamvm_messaging::{Delivery, Request};
 use dreamvm_nif::{Bytes, Decode, Encode};
 use dreamvm_sched::Scheduler;
@@ -21,9 +23,9 @@ fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid atom")
 }
 
-fn booted_vm() -> HeadlessVm {
+fn booted_vm() -> SchedulerRuntime {
     let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
-    HeadlessVm::spawn(sched)
+    SchedulerRuntime::spawn(sched)
 }
 
 /// `{A, B}` -> `A + B`. The codec `#[term(tuple)]` tagged form `{add_req, A, B}`,

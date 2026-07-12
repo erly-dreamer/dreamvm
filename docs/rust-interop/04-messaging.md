@@ -358,7 +358,7 @@ raw host for deferred replies or when that conversion matters.
 
 Proofs: `dreamvm-host-runtime/tests/typed_gen_server_roundtrip.rs` --
 `Add` and `GetForeignCount` keep distinct reply types while serving (a) a
-native `Node::call` over `HeadlessVm`,
+native `Node::call` over `SchedulerRuntime`,
 (b) a raw wire `{'$gen_call', {From, Mref}, {add, A, B}}` (the Elixir
 stand-in, hand-built to prove a non-Rust caller reaches the typed
 service), and (c) a garbage call routing to `handle_foreign` un-replied

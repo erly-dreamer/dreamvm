@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "The #[dreamvm_test::test] attribute for dreamvm-test: expands a `fn t(vm: &mut Vm)` into a plain #[test] wrapping Vm::boot_test, killing the per-test headless-boot boilerplate (v0.8 B5)."
+description = "The #[dreamvm_test::test] attribute: wraps a test body with a fresh dreamvm-test VM"
 
 [lib]
 proc-macro = true

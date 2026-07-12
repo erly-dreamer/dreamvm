@@ -52,9 +52,9 @@ impl HandleCall<Get> for Counter {
 }
 
 fn run() -> Result<(Count, CurrentCount), Box<dyn std::error::Error>> {
-    // The headless profile is enough for native processes; no OTP code path is
-    // needed until the application calls a BEAM module.
-    let dream = Dream::start(DreamConfig::headless())?;
+    // Native processes need no OTP code path. Add one only when the application
+    // calls BEAM modules.
+    let dream = Dream::start(DreamConfig::new())?;
     let node = dream.node();
     let name = Atom::from_utf8(b"counter").expect("counter is a valid atom");
 
