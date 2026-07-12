@@ -15,6 +15,36 @@ defects and warts.
 
 ## Bugs / parity divergences (fix; these are wrong, not just ugly)
 
+- **A fiber spawned at BOOT pins to the boot thread, then is polled from a
+  scheduler thread forever -- an R5 pin violation that was SILENT IN
+  RELEASE.** ADR 0033's `unsafe impl Send` rests on invariant 1: a
+  coroutine is only ever resumed on the thread it is pinned to. The pin is
+  stamped at FIRST POLL. Boot drives scheduler slots on the BOOT thread, so
+  a fiber spawned during boot takes its first poll there and pins to the
+  boot thread -- and every subsequent poll comes from a scheduler thread.
+  That is a wrong-thread resume of a thread-affine coroutine stack:
+  undefined behaviour. It was invisible because `assert_pinned_thread` was
+  a `debug_assert!`, compiled out of the release daemon that acceptance
+  runs against. [found: E5 Stage 2, which backed its working element-8 demo
+  out rather than ship a violation]
+
+  MITIGATED, NOT FIXED (2026-07-12): the guard is now a HARD `assert!`
+  (`crates/dreamvm-fiber/src/future.rs`), so a wrong-thread poll aborts
+  loudly instead of silently invoking UB. All 19 fiber tests pass with it,
+  confirming no legitimate path crosses threads today -- the assert only
+  fires on the real defect. THE REAL FIX IS OWED: either the first poll
+  must be guaranteed to land on the owning scheduler thread (defer a
+  boot-spawned fiber's first poll into the run loop), or the pin must be
+  stamped at SPAWN from the owning scheduler's identity rather than
+  discovered at first poll. ADR 0033 needs the amendment either way --
+  invariant 1 as written does not actually hold, because "pinned at first
+  poll" is not the same claim as "pinned to the owning scheduler".
+  BLOCKS: acceptance element 8.
+
+  GOTCHA (institutionalize): acceptance tests that pass against the
+  RELEASE binary can hide `debug_assert`-guarded invariant breaks. Any
+  tier-level acceptance work must run at least once against a DEBUG daemon.
+
 - **THE REACHABILITY GAP: the two mechanisms LANDED; the last mile is
   E1's.** The `wants_env` BIF pole and the daemon native-spawn seam are in
   (`dreamvm:spawn_native/2,3`, `dreamvm:native_types/0`, the

@@ -155,7 +155,18 @@ impl FiberFuture {
         let here = std::thread::current().id();
         match self.pinned_to {
             None => self.pinned_to = Some(here),
-            Some(pinned) => debug_assert!(
+            // HARD assert, not `debug_assert`: this guards the soundness of the
+            // crate's ONE `unsafe impl Send` (ADR 0033 invariant 1). A
+            // wrong-thread poll resumes a thread-affine coroutine stack from
+            // the wrong OS thread -- undefined behaviour, and SILENT in a
+            // release build if this is compiled out. A loud abort is strictly
+            // better than UB. (E5 Stage 2 found a real breach: a fiber spawned
+            // during BOOT takes its first poll on the boot thread and pins
+            // there, then the run loop polls it from a scheduler thread
+            // forever after -- invisible in release. See the known-issues
+            // entry; the boot-spawn path is the defect, this assert is the
+            // net.)
+            Some(pinned) => assert!(
                 pinned == here,
                 "fiber '{}' {} on thread {:?} but is pinned to {:?} -- an R5 \
                  invariant break in the scheduler (steal/migration/exit \
