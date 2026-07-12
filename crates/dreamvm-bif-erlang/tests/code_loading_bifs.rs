@@ -197,29 +197,35 @@ fn has_prepared_code_on_load_badarg_on_non_tuple() {
 }
 
 #[test]
-fn has_prepared_code_on_load_badarg_on_wrong_sentinel() {
+fn has_prepared_code_on_load_badarg_on_a_non_reference() {
     let entry = find_bif("has_prepared_code_on_load", 1);
-    // Tuple of length 3 but wrong sentinel atom in slot 0.
+    // Anything that is not a prepared-code reference must badarg -- including
+    // the tuple shape DREAM's handle used to be.
     let handle = Term::tuple(vec![
-        atom_term("wrong_sentinel"),
+        atom_term("$dream_prepared_code"),
         atom_term("foo"),
         binary(vec![]),
     ]);
     let result = (entry.func)(&[handle]);
     assert!(
         result.into_sync_result().is_err(),
-        "has_prepared_code_on_load on wrong sentinel must badarg"
+        "has_prepared_code_on_load on a non-reference must badarg"
     );
 }
 
+/// A reference that names no live prepared-code entry (never prepared, or
+/// already spent by `finish_loading/1`) is `badarg`, not a silent success.
 #[test]
-fn has_prepared_code_on_load_badarg_on_wrong_length_tuple() {
+fn has_prepared_code_on_load_badarg_on_an_unknown_reference() {
+    let make_ref = find_bif("make_ref", 0);
+    let stale = expect_term((make_ref.func)(&[]));
+    assert!(stale.is_reference());
+
     let entry = find_bif("has_prepared_code_on_load", 1);
-    let handle = Term::tuple(vec![atom_term("$dream_prepared_code"), atom_term("foo")]);
-    let result = (entry.func)(&[handle]);
+    let result = (entry.func)(&[stale]);
     assert!(
         result.into_sync_result().is_err(),
-        "has_prepared_code_on_load on wrong-length tuple must badarg"
+        "has_prepared_code_on_load on an unknown reference must badarg"
     );
 }
 
@@ -227,8 +233,16 @@ fn has_prepared_code_on_load_badarg_on_wrong_length_tuple() {
 // Happy paths -- require erlc
 // ---------------------------------------------------------------------------
 
+/// `prepare_loading/2` hands back a REFERENCE -- OTP's `prepared_code()` type.
+///
+/// OTP: `-opaque prepared_code() :: reference()` (`erlang.erl:394`), and
+/// `erlang.erl`'s own `load_module/2` GUARDS on it (`Prep when
+/// erlang:is_reference(Prep)`, `erlang.erl:7513`). DREAM used to return a
+/// `{'$dream_prepared_code', Mod, Beam}` tuple, so `erlang:load_module/2` --
+/// running real OTP bytecode -- raised `case_clause` where C BEAM returns
+/// `{module, Mod}`.
 #[test]
-fn prepare_loading_on_valid_beam_returns_sentinel_tuple() {
+fn prepare_loading_on_valid_beam_returns_a_reference() {
     let Some(erlc) = erlc_path() else {
         eprintln!("skipping: mise OTP 29.0.1 not installed");
         return;
@@ -245,27 +259,19 @@ fn prepare_loading_on_valid_beam_returns_sentinel_tuple() {
     let result = (entry.func)(&[atom_term("pl_test_mod"), binary(bytes)]);
     let handle = expect_term(result);
 
-    // Shape: {'$dream_prepared_code', pl_test_mod, <<...>>}
-    let ReprView::Tuple(elems) = handle.view() else {
-        panic!("prepare_loading must return a 3-tuple, got {handle:?}");
-    };
-    assert_eq!(elems.len(), 3, "handle tuple must have 3 elements");
-    match elems[0].view() {
-        ReprView::Atom(a) => assert_eq!(
-            a.atom().as_str(),
-            "$dream_prepared_code",
-            "slot 0 must be the sentinel atom"
-        ),
-        _ => panic!("slot 0 must be an atom, got {:?}", elems[0]),
-    }
-    match elems[1].view() {
-        ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "pl_test_mod"),
-        _ => panic!("slot 1 must be the module atom"),
-    }
-    match elems[2].view() {
-        ReprView::Binary(_) => {} // the BEAM bytes
-        _ => panic!("slot 2 must be a binary"),
-    }
+    assert!(
+        handle.is_reference(),
+        "prepare_loading must return a reference (OTP's prepared_code()), got {handle:?}"
+    );
+
+    // The handle names the stashed image: has_prepared_code_on_load/1 reads it.
+    let on_load = find_bif("has_prepared_code_on_load", 1);
+    let answer = expect_term((on_load.func)(&[handle]));
+    assert_eq!(
+        answer,
+        atom_term("false"),
+        "pl_test_mod declares no on_load hook"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

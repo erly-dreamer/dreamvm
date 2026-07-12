@@ -124,32 +124,24 @@ pub(crate) fn module_info_answer(
     }
 }
 
-/// Extract the BEAM bytes and module atom from a `{'$dream_prepared_code', Mod,
-/// Binary}` handle produced by `erlang:prepare_loading/2`.
+/// CONSUME the prepared-code REFERENCE `erlang:prepare_loading/2` returned,
+/// yielding the validated image it names.
 ///
-/// Returns `(bytes, module_atom)` on success. Returns `Err(())` on shape mismatch;
-/// the caller maps this to `badarg`.
+/// The handle is a reference (OTP: `-opaque prepared_code() :: reference()`), and
+/// the loader state lives in `dreamvm_bif_erlang::prepared_code` -- the same
+/// shape as OTP's magic ref onto an `erts_alloc_loader_state` allocation. The
+/// load spends it, exactly as OTP's `finish_loading` spends its loader state.
+///
+/// Returns `(bytes, module_atom)` on success. `Err(())` if the term is not a
+/// reference or names no live entry (a double `finish_loading` on one handle);
+/// the caller maps that to `badarg`.
 pub(crate) fn extract_prepared_code_bytes(
     handle: &Term,
 ) -> Result<(Vec<u8>, erly_symbols::Atom), ()> {
-    let ReprView::Tuple(elems) = handle.view() else {
+    let ReprView::Ref(r) = handle.view() else {
         return Err(());
     };
-    if elems.len() != 3 {
-        return Err(());
-    }
-    let ReprView::Atom(sentinel) = elems[0].view() else {
-        return Err(());
-    };
-    if sentinel.atom().as_str() != "$dream_prepared_code" {
-        return Err(());
-    }
-    let ReprView::Atom(mod_atom_idx) = elems[1].view() else {
-        return Err(());
-    };
-    let mod_atom = mod_atom_idx.atom().clone();
-    match elems[2].view() {
-        ReprView::Binary(b) => Ok((b.to_vec(), mod_atom)),
-        _ => Err(()),
-    }
+    dreamvm_bif_erlang::prepared_code::take(r.inner())
+        .map(|(module, beam)| (beam, module))
+        .ok_or(())
 }

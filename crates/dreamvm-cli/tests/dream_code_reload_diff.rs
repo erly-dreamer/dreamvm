@@ -166,6 +166,18 @@ defmodule Cp do
 end
 [{Cp, _}] = Code.compile_string("defmodule Cp do\n def v, do: 2\nend")
 B.p("code_purge.bool", :code.purge(Cp))
+
+# Gap 4: the prepared-code handle IS A REFERENCE.
+#
+# OTP declares `-opaque prepared_code() :: reference()` (erlang.erl:394), and
+# erlang:load_module/2 -- which is OTP BYTECODE, not a BIF -- guards on exactly
+# that: `Prep when erlang:is_reference(Prep)` (erlang.erl:7513). DREAM returned a
+# `{'$dream_prepared_code', Mod, Beam}` TUPLE, so erlang:load_module/2 raised
+# case_clause on DREAM where C BEAM returns {module, Mod}.
+[{Lm, lm_bin}] = Code.compile_string("defmodule Lm do\n def v, do: 1\nend")
+B.p("prepare_loading.is_ref", is_reference(:erlang.prepare_loading(Lm, lm_bin)))
+B.p("load_module.ret", :erlang.load_module(Lm, lm_bin))
+B.p("load_module.v", Lm.v())
 "#;
 
 #[test]
@@ -235,6 +247,14 @@ fn code_reload_matches_otp() {
             .stdout
             .contains("finish.not_purged => {:not_purged, [Np]}"),
         "unexpected OTP finish_loading shape:\n{}",
+        reference.stdout
+    );
+    assert!(
+        reference.stdout.contains("prepare_loading.is_ref => true")
+            && reference
+                .stdout
+                .contains("load_module.ret => {:module, Lm}"),
+        "unexpected OTP prepared-code contract (erlang.erl:394 / :7513):\n{}",
         reference.stdout
     );
 

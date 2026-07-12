@@ -1614,11 +1614,14 @@ pub fn bif_erts_internal_breakpoint(
 /// Validates that the .beam bytes are structurally loadable for `Module`,
 /// and returns an opaque `PreparedCode` handle on success.
 ///
-/// DREAM representation: the handle is the sentinel tuple
-/// `{'$dream_prepared_code', Module, Code}`, identical to what
-/// `erlang:prepare_loading/2` already uses.  That tuple is round-trippable
-/// through the term heap and is recognised by `erlang:has_prepared_code_on_load/1`
-/// and `erlang:finish_loading/1`.
+/// DREAM representation: a REFERENCE naming a validated image in the
+/// [`prepared_code`](crate::prepared_code) registry -- OTP's own contract
+/// (`-opaque prepared_code() :: reference()`, `erlang.erl:394`), which OTP's
+/// `erlang.erl` guards on (`load_module/2`'s `Prep when
+/// erlang:is_reference(Prep)`).
+///
+/// Shares one implementation with `erlang:prepare_loading/2` so the two entry
+/// points cannot drift.
 ///
 /// Returns `{error, badfile}` (no raise) on parse failure.  OTP returns
 /// `{error, {Module, Reason}}` with a more detailed reason atom; `badfile`
@@ -1636,28 +1639,7 @@ pub fn bif_erts_internal_breakpoint(
     cost = 10
 )]
 pub fn bif_erts_internal_prepare_loading(module: Term, code: Term) -> Result<Term, Exception> {
-    // First arg must be an atom (the module name).
-    if !matches!(module.view(), ReprView::Atom(_)) {
-        return Err(Exception::badarg_no_interner());
-    }
-    // Second arg must be a binary (the .beam bytes).
-    let bytes = match code.view() {
-        ReprView::Binary(b) => b.to_vec(),
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-
-    // Validate by parsing.  A failure here is not raised -- OTP contract is
-    // `{error, badfile}`.
-    if dreamvm_loader::parse_beam(&bytes).is_err() {
-        let badfile = atom_named("badfile");
-        return Ok(Term::tuple(vec![atom_named("error"), badfile]));
-    }
-
-    // Return the opaque sentinel tuple.  Same shape as erlang:prepare_loading/2
-    // so that has_prepared_code_on_load/1 and finish_loading/1 can consume it
-    // from either call path.
-    let sentinel = atom_named("$dream_prepared_code");
-    Ok(Term::tuple(vec![sentinel, module, code]))
+    crate::stdlib::prepare_loading_impl(&module, &code)
 }
 
 // ---------------------------------------------------------------------------
@@ -3651,27 +3633,30 @@ mod tests {
 
     // ---- erts_internal:prepare_loading/2 (task #113) ----
 
-    /// prepare_loading with valid .beam bytes returns an opaque sentinel tuple,
-    /// not an error.
+    /// prepare_loading with valid .beam bytes returns a REFERENCE handle.
+    ///
+    /// Not a detail: OTP's `prepared_code()` IS a reference
+    /// (`erlang.erl:394`), and OTP's own `erlang.erl` guards on it --
+    /// `load_module/2` matches `Prep when erlang:is_reference(Prep)`
+    /// (`erlang.erl:7513`). DREAM used to hand back a
+    /// `{'$dream_prepared_code', Mod, Beam}` tuple, which made
+    /// `erlang:load_module/2` `case_clause` where C BEAM returns
+    /// `{module, Mod}`. The reference is the contract; keep it.
     #[test]
-    fn prepare_loading_valid_beam_returns_handle() {
+    fn prepare_loading_valid_beam_returns_a_reference_handle() {
         let mod_name = atom_named("factorial");
         let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
         let beam_term = Term::binary(bytes.to_vec());
         let r = bif_erts_internal_prepare_loading_inner(mod_name, beam_term).unwrap();
-        // Must NOT be {error, _}.
-        if let ReprView::Tuple(elems) = r.view() {
-            assert_ne!(
-                elems.first(),
-                Some(&atom_named("error")),
-                "prepare_loading with valid .beam must not return {{error, _}}"
-            );
-            // Must be the sentinel tuple with 3 elements.
-            assert_eq!(elems.len(), 3, "handle must be a 3-tuple");
-            assert_eq!(elems[0], atom_named("$dream_prepared_code"));
-        } else {
-            panic!("prepare_loading must return a tuple, got {:?}", r);
-        }
+        assert!(
+            r.is_reference(),
+            "prepare_loading must return a reference (OTP's prepared_code()), got {r:?}"
+        );
+
+        // And the handle names the stashed image: `has_prepared_code_on_load/1`
+        // reads it back (factorial has no on_load hook).
+        let has_on_load = crate::stdlib::bif_has_prepared_code_on_load_inner(r).unwrap();
+        assert_eq!(has_on_load, atom_named("false"));
     }
 
     /// prepare_loading with garbage bytes returns {error, badfile}.
