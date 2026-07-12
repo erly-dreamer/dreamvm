@@ -166,8 +166,14 @@ fn fiber_sleeps_scheduler_moves_on_then_resumes_with_heap_term() {
     }
 
     assert!(parked, "fiber never parked on the sleep");
+    // The non-blocking claim needs AT LEAST ONE sibling slot during the park
+    // (a scheduler blocked by the parked fiber gives it ZERO). Requiring >=2
+    // coupled SLOT COUNT to WALL TIME: under full-sweep CPU starvation the
+    // wall-clock sleep deadline expires before the sibling's second slot and
+    // the stronger assertion flakes (caught on the 2026-07-12 integration
+    // sweep; passes isolated).
     assert!(
-        sibling_slots_during_park >= 2,
+        sibling_slots_during_park >= 1,
         "scheduler did not move on: sibling ran {sibling_slots_during_park} slots during the park"
     );
     let val = exit_val.expect("fiber never exited");
