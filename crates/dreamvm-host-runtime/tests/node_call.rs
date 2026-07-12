@@ -215,6 +215,36 @@ async fn multi_call_scatters_and_gathers_partial_results() {
     drop(vm);
 }
 
+#[test]
+fn multi_call_blocking_gathers_partial_results_off_the_worker() {
+    // The thread-tier twin: same scatter/gather from a non-async thread while the
+    // VM drives replies on the HeadlessVm thread.
+    let rt = runtime();
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    for name in ["msum_a", "msum_b"] {
+        spawn_gen_server::<Sum>(&mut sched, atom(name), EtfTerm::Nil, rt.handle()).expect("spawn");
+    }
+    let vm = HeadlessVm::spawn(sched);
+
+    let (replies, failed): (Vec<(Dest, i64)>, Vec<Dest>) = vm.node().multi_call_blocking(
+        vec![
+            Dest::Name(atom("msum_a")),
+            Dest::Name(atom("msum_b")),
+            Dest::Name(atom("gone")),
+        ],
+        SumReq { a: 20, b: 22 },
+        std::time::Duration::from_secs(2),
+    );
+
+    assert_eq!(replies.len(), 2, "both live servers replied");
+    assert!(replies.iter().all(|(_, r)| *r == 42));
+    assert_eq!(failed.len(), 1, "the absent dest is the sole non-replier");
+    assert!(matches!(&failed[0], Dest::Name(a) if a.as_str() == "gone"));
+
+    drop(vm);
+    drop(rt);
+}
+
 /// Counts the info messages it receives; answers `count` with the tally.
 struct InfoCounter;
 

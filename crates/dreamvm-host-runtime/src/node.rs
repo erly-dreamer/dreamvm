@@ -339,6 +339,79 @@ impl Node {
         (replies, failed)
     }
 
+    /// The thread-tier twin of [`Self::multi_call`]: scatter the same `req` to
+    /// every dest and gather the replies from the calling thread, bounded by a
+    /// single shared `timeout`. Must run OFF any tokio worker (like
+    /// [`Self::call_blocking`]).
+    ///
+    /// Runtime-free, mirroring `call_blocking`: it issues each request through
+    /// the non-blocking ingress lane, then polls the reply channels against one
+    /// deadline (the VM drives each reply from its own thread). A dest that does
+    /// not reply by the deadline, whose call errors, or that needs the off-VM
+    /// resolver (`{global,_}`/`{via,_,_}`) lands in `failed`; dropping its
+    /// receiver drops any late reply, exactly as [`Self::call`]'s alias cancel.
+    pub fn multi_call_blocking<R: Request + Clone>(
+        &self,
+        dests: Vec<Dest>,
+        req: R,
+        timeout: Duration,
+    ) -> (Vec<(Dest, R::Reply)>, Vec<Dest>) {
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let mut replies = Vec::new();
+        let mut failed = Vec::new();
+
+        // Scatter: sync-resolve + non-blocking send per dest, keeping each dest
+        // paired with its reply receiver.
+        let mut pending: Vec<(Dest, tokio::sync::oneshot::Receiver<Term>)> = Vec::new();
+        for dest in dests {
+            let Ok(send_dest) = dest_to_send_dest(dest.clone().into_dest()) else {
+                failed.push(dest); // {global,_}/{via,_,_}: no blocking resolver
+                continue;
+            };
+            let alias = self.eval.mint_alias();
+            let envelope = build_gen_call_envelope(self.eval.caller(), &alias, req.clone());
+            let (tx, rx) = tokio::sync::oneshot::channel::<Term>();
+            let sender = CompletionSender::new(move |term| {
+                let _ = tx.send(term);
+            });
+            match self
+                .eval
+                .try_request_call(alias, sender, send_dest, envelope)
+            {
+                Ok(()) => pending.push((dest, rx)),
+                Err(_) => failed.push(dest),
+            }
+        }
+
+        // Gather: poll every receiver against one deadline.
+        let deadline = std::time::Instant::now() + timeout;
+        while !pending.is_empty() {
+            let mut still = Vec::with_capacity(pending.len());
+            for (dest, mut rx) in pending.drain(..) {
+                match rx.try_recv() {
+                    Ok(term) => match decode_call_reply::<R::Reply>(&term) {
+                        Ok(reply) => replies.push((dest, reply)),
+                        Err(_) => failed.push(dest),
+                    },
+                    Err(TryRecvError::Empty) => still.push((dest, rx)),
+                    Err(TryRecvError::Closed) => failed.push(dest),
+                }
+            }
+            pending = still;
+            if pending.is_empty() {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                failed.extend(pending.drain(..).map(|(dest, _rx)| dest));
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        (replies, failed)
+    }
+
     /// Send `msg` to `to` (no reply), awaiting ingress capacity (v0.8 C3). The
     /// fire-and-forget BEAM `!`: a bare send lands in the target's mailbox (a
     /// gen_server sees it as `handle_info`). `{global, _}` / `{via, _, _}` dests
