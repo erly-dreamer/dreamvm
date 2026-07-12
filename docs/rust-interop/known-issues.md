@@ -134,6 +134,22 @@ defects and warts.
   .config/nextest.toml) is the related, distinct phenomenon for
   subprocess differentials. [from: D1 exit sweep + the sweep history]
 
+- **mnesia_deep truncates under extreme load (a NEW env-fragile
+  symptom: self-truncation, not timeout).** On a box saturated by
+  concurrent full sweeps, the DREAM escript exited after 9 of ~70
+  rows -- consistent with a mnesia-internal timeout aborting an op,
+  the driver script's strict {atomic,_} match crashing, and a
+  truncated transcript failing the diff. No harness cap is involved
+  (Command::output() is unbounded); passes isolated (15.4s).
+  Improvements for the class audit: (a) the diff assertion should
+  detect truncation (right longer than left => report "DREAM run
+  truncated" + captured stderr, not a bare list diff); (b) driver
+  scripts could tag aborts as rows instead of crashing. ALSO: the
+  meta-lesson -- integration sweeps racing multiple LANE sweeps on
+  one box is the contention source; serialize when a red looks
+  load-shaped. [from: 2026-07-12 integration sweeps; the class audit
+  backlog item owns the fix]
+
 - **`std::sync::mpsc::Sender` IS `Sync` (probe-verified on the pinned
   toolchain)** -- the D2 thread bridge's `Mutex<Sender>` is dead
   weight. The mechanical simplification (drop the Mutex in
