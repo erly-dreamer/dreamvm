@@ -4187,7 +4187,7 @@ impl Scheduler {
     /// (`tcp_message`/`tcp_closed_message`/`tcp_error_message`/
     /// `packet_passive_message`); ports -- `erts/emulator/beam/io.c`
     /// `deliver_read_message`.
-    pub(super) fn deliver_async_io_messages(&mut self) {
+    pub(crate) fn deliver_async_io_messages(&mut self) {
         // Multi-scheduler correctness: the socket-delivery registry and the
         // inet_async inbox are per-VM (shared across the N scheduler threads),
         // but every socket-owning / accept-awaiting process lives in exactly
@@ -4365,6 +4365,15 @@ impl Scheduler {
         // If `erl_signal_server` is not yet registered (early boot or no kernel
         // app), the messages are silently dropped -- matching OTP's own guard
         // in `signal_notify_requested` (`erts_whereis_name_to_id` check).
+        // Arm any OS-signal watchers requested by native `Env::trap_signal`
+        // subscriptions (v0.8 C7). The scheduler owns the tokio `Handle`; the
+        // interpreter slot that ran the verb does not, so the verb recorded the
+        // request and we arm the same `os:set_signal` producer here. Idempotent
+        // per signal (each watcher is `OnceLock`-gated). The pending list is
+        // empty on the overwhelming common slot (a cheap `mem::take`).
+        for sig_name in self.table.take_pending_signal_arms() {
+            dreamvm_bif_erlang::arm_signal_watcher(&sig_name);
+        }
         if os_signal_inbox::has_pending() {
             for event in os_signal_inbox::drain() {
                 // Intern the signal atom name (e.g. "sigwinch") into the VM atom table.
@@ -4377,22 +4386,35 @@ impl Scheduler {
                         idx
                     }
                 };
-                // Resolve `erl_signal_server` by name. The process is registered
-                // during kernel app startup; drop silently if not yet up.
-                let Some(server_name_idx) = self.env.atom_table.by_name("erl_signal_server") else {
-                    continue;
-                };
-                let Some(dreamvm_process::RegName::Pid(server_pid)) =
-                    self.table.whereis_name(&server_name_idx)
-                else {
-                    continue;
-                };
-                // Deliver `{notify, SignalAtom}` - matches OTP's `{notify, type}` shape.
-                let msg = Term::tuple(vec![
-                    self.intern_atom("notify"),
-                    Term::atom_indexed(signal_atom_idx),
-                ]);
-                self.deliver_to_mailbox(&server_pid, msg);
+                // `erl_signal_server` (BEAM-compat, UNCHANGED): `{notify, type}`
+                // to the registered process, silently dropped if not yet up
+                // (early boot / no kernel app) -- OTP's own
+                // `erts_whereis_name_to_id` guard.
+                if let Some(server_name_idx) = self.env.atom_table.by_name("erl_signal_server")
+                    && let Some(dreamvm_process::RegName::Pid(server_pid)) =
+                        self.table.whereis_name(&server_name_idx)
+                {
+                    let msg = Term::tuple(vec![
+                        self.intern_atom("notify"),
+                        Term::atom_indexed(signal_atom_idx.clone()),
+                    ]);
+                    self.deliver_to_mailbox(&server_pid, msg);
+                }
+                // Native `Env::trap_signal` subscribers (v0.8 C7): the SAME
+                // `{notify, SigAtom}` term the classifier maps to
+                // `Delivery::Signal`. A subscriber no longer in the table is a
+                // dead subscriber and is pruned (P3).
+                for sub in self.table.signal_subscribers_for(&event.signal_name) {
+                    if self.table.get(&sub).is_some() {
+                        let msg = Term::tuple(vec![
+                            self.intern_atom("notify"),
+                            Term::atom_indexed(signal_atom_idx.clone()),
+                        ]);
+                        self.deliver_to_mailbox(&sub, msg);
+                    } else {
+                        self.table.prune_signal_subscriber(&event.signal_name, &sub);
+                    }
+                }
             }
         }
 

@@ -4979,6 +4979,65 @@ mod tests {
         }
     }
 
+    /// C7 signals leg: the OS-signal drain fans `{notify, SigAtom}` out to native
+    /// `Env::trap_signal` subscribers (in addition to the unchanged
+    /// `erl_signal_server` delivery), and services the watcher-arm request.
+    ///
+    /// Drives the drain against a directly-injected `os_signal_inbox` event (no
+    /// real OS signal), so it is deterministic; the verb that arms the state is
+    /// unit-tested in `dreamvm-interp`.
+    #[test]
+    fn signal_drain_fans_out_to_native_trap_signal_subscribers() {
+        use dreamvm_process::SpawnOpts;
+        use dreamvm_resources::os_signal_inbox;
+
+        let atom_table = AtomTable::default();
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+
+        // Arm a subscriber exactly as `Env::trap_signal(Sig::Winch)` does.
+        let sub = sched.process_table_mut().spawn(SpawnOpts::default());
+        sched
+            .process_table_mut()
+            .get_mut(&sub)
+            .unwrap()
+            .flags
+            .arm_kernel(dreamvm_messaging::KernelMask::SIGNALS);
+        sched
+            .process_table_mut()
+            .subscribe_signal(sub.clone(), "sigwinch");
+        sched.process_table_mut().take_pending_wakeups();
+
+        // The OS watcher would push the signal name; inject it and run the drain.
+        os_signal_inbox::push("sigwinch".to_string());
+        sched.deliver_async_io_messages();
+
+        let proc = sched.process_table().get(&sub).unwrap();
+        assert_eq!(
+            proc.inbox.message_len(),
+            1,
+            "the trap_signal subscriber must receive one {{notify, sigwinch}} message"
+        );
+        match proc.inbox.peek_all()[0].view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                let notify_idx = sched.env.atom_table().intern("notify").unwrap();
+                let sig_idx = sched.env.atom_table().intern("sigwinch").unwrap();
+                assert!(
+                    matches!(elems[0].view(), ReprView::Atom(i) if *i == notify_idx),
+                    "first element must be `notify`"
+                );
+                assert!(
+                    matches!(elems[1].view(), ReprView::Atom(i) if *i == sig_idx),
+                    "second element must be the signal atom"
+                );
+            }
+            other => panic!("expected {{notify, Sig}} 2-tuple; got {other:?}"),
+        }
+        assert!(
+            !sched.process_table().has_pending_signal_arms(),
+            "the drain serviced (drained) the watcher-arm request"
+        );
+    }
+
     /// A `monitor_nodes` MAP-option subscriber
     /// (`net_kernel:monitor_nodes(true, #{connection_id => true})`, which is
     /// what OTP 29's `global_name_server` uses) must receive a MAP-shaped

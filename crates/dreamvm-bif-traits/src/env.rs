@@ -373,4 +373,16 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
     pub fn monitor_nodes(&mut self) -> Vec<NodeName> {
         self.proc.monitor_nodes(&mut *self.ctx)
     }
+
+    /// Trap an OS signal, delivered as a [`KernelMask::SIGNALS`](crate::KernelMask)-gated
+    /// `Delivery::Signal(sig)` message (`os:set_signal(Sig, handle)`).
+    ///
+    /// Like OTP, arming `handle` changes the VM-wide disposition for that signal
+    /// (the same producer feeds `erl_signal_server` AND every native
+    /// subscriber). `Sig::Stop` / `Sig::Info` are accepted but never delivered
+    /// (uncatchable / non-portable), matching `os:set_signal`.
+    #[inline]
+    pub fn trap_signal(&mut self, sig: crate::Sig) {
+        self.proc.trap_signal(&mut *self.ctx, sig)
+    }
 }

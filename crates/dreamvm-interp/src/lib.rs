@@ -8456,6 +8456,21 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
             .collect()
     }
 
+    fn trap_signal(&mut self, ctx: &mut ProcessBifCtx<'_>, sig: dreamvm_bif_traits::Sig) {
+        // Arm the SIGNALS classifier bit and route this signal's future events
+        // to this pid. The scheduler arms the OS watcher (the tokio os:set_signal
+        // producer) from the pending-arm request `subscribe_signal` records --
+        // the interpreter layer owns no runtime to spawn it here.
+        let pid = self.pid.inner().clone();
+        match ctx.table.get_mut(&pid) {
+            Some(proc) => proc
+                .flags
+                .arm_kernel(dreamvm_bif_traits::KernelMask::SIGNALS),
+            None => return,
+        }
+        ctx.table.subscribe_signal(pid, sig.atom_name());
+    }
+
     fn setup_closure_entry(
         &mut self,
         fun_term: &Term,
@@ -29726,6 +29741,46 @@ mod tests {
         assert!(
             names.contains(&"worker@host") && names.contains(&"hidden@host"),
             "the snapshot carries both visible and hidden connected nodes: {names:?}"
+        );
+    }
+
+    // C7: the `trap_signal` Env verb routes through `ProcessImpl` to arm the
+    // SIGNALS classifier bit, record the process as a subscriber of the signal,
+    // and request that the scheduler arm the OS watcher.
+    #[test]
+    fn trap_signal_verb_arms_the_mask_and_records_the_subscriber() {
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+
+        let atom_table = std::sync::Arc::new(make_atom_table());
+        let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
+        let caller_erl = process_table.spawn(SpawnOpts::default());
+        let process_bif_table = ProcessBifTable::new();
+        let mut process = Process::new(Pid::new(caller_erl.clone()));
+
+        {
+            let mut ctx =
+                ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+            let mut env =
+                dreamvm_bif_traits::Env::new_bif(&mut process, &mut ctx, caller_erl.clone());
+            env.trap_signal(dreamvm_bif_traits::Sig::Winch);
+        }
+
+        let flags = &process_table.get(&caller_erl).unwrap().flags;
+        assert!(
+            flags
+                .kernel_mask
+                .contains(dreamvm_bif_traits::KernelMask::SIGNALS),
+            "trap_signal arms the SIGNALS classifier bit"
+        );
+        assert!(
+            process_table
+                .signal_subscribers_for("sigwinch")
+                .contains(&caller_erl),
+            "the caller is recorded as a subscriber of sigwinch"
+        );
+        assert!(
+            process_table.has_pending_signal_arms(),
+            "the scheduler is asked to arm the sigwinch watcher"
         );
     }
 

@@ -107,6 +107,8 @@ pub use lifecycle::{
     get_default_cookie, parse_halt_options, parse_halt_status, request_net_kernel_start,
     update_node_pool,
 };
+/// The scheduler-callable OS-signal watcher arming (v0.8 C7 `Env::trap_signal`).
+pub use stdlib::arm_signal_watcher;
 // The process-aware BIF registration types live in `dreamvm-process` (shared
 // with `dreamvm-bif-ssl`, which cannot depend on this crate). Re-exported here
 // for backward compatibility with downstream consumers that referenced

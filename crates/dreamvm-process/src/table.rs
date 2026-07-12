@@ -1309,6 +1309,25 @@ pub struct ProcessTable {
     /// the scheduler can call `pool.wake(pid)` at the end of the time-slot.
     pub pending_wakeups: Vec<ErlPid>,
 
+    /// Native processes subscribed to each OS signal (`Env::trap_signal`, v0.8
+    /// C7), keyed by the OTP signal atom name (e.g. `"sigterm"`).
+    ///
+    /// The scheduler's signal drain fans each `{notify, SigAtom}` event out to
+    /// these pids (in addition to the unchanged `erl_signal_server` delivery),
+    /// pruning a pid whose mailbox delivery fails (a dead subscriber). Empty for
+    /// the common case (no native signal subscriber), so the per-table cost is
+    /// one empty `HashMap`.
+    signal_subscribers: HashMap<String, Vec<ErlPid>>,
+
+    /// OS signal names whose tokio watcher the scheduler must arm (v0.8 C7).
+    ///
+    /// `Env::trap_signal` cannot spawn the watcher itself (the interpreter layer
+    /// owns no tokio runtime), so it records the signal here; the scheduler
+    /// drains this and arms the watcher via the same `os:set_signal` producer
+    /// machinery, where the tokio `Handle` lives. Drained to empty each time the
+    /// scheduler services it, so it never busy-loops the fast-resume gate.
+    pending_signal_arms: Vec<String>,
+
     /// PIDs that may have scheduler-side pending work.
     ///
     /// OTP wakes schedulers by publishing process signals at the mutation site;
@@ -1722,6 +1741,8 @@ impl ProcessTable {
             pid_gen: Arc::new(PidGenerator::local()),
             atom_table,
             pending_wakeups: Vec::new(),
+            signal_subscribers: HashMap::new(),
+            pending_signal_arms: Vec::new(),
             pending_work: PendingWorkIndex::default(),
             dist_port_suspends: HashMap::new(),
             pending_self_gc: false,
@@ -1774,6 +1795,8 @@ impl ProcessTable {
             pid_gen,
             atom_table,
             pending_wakeups: Vec::new(),
+            signal_subscribers: HashMap::new(),
+            pending_signal_arms: Vec::new(),
             pending_work: PendingWorkIndex::default(),
             dist_port_suspends: HashMap::new(),
             pending_self_gc: false,
@@ -1833,6 +1856,56 @@ impl ProcessTable {
     /// shim-produced wakeups into `ProcessBifCtx::signal_wakeups`.
     pub fn take_pending_wakeups(&mut self) -> Vec<ErlPid> {
         std::mem::take(&mut self.pending_wakeups)
+    }
+
+    /// Record a native process's `Env::trap_signal(Sig)` subscription (v0.8 C7):
+    /// route the OS signal `sig_name` to `pid`, and request that the scheduler
+    /// arm the signal's watcher. Idempotent per (pid, signal).
+    pub fn subscribe_signal(&mut self, pid: ErlPid, sig_name: &str) {
+        let subs = self
+            .signal_subscribers
+            .entry(sig_name.to_owned())
+            .or_default();
+        if !subs.contains(&pid) {
+            subs.push(pid);
+        }
+        // The scheduler dedups the arm via the watcher's own `OnceLock`, but
+        // avoid queueing an arm for a signal already known to have subscribers.
+        if !self.pending_signal_arms.iter().any(|n| n == sig_name) {
+            self.pending_signal_arms.push(sig_name.to_owned());
+        }
+    }
+
+    /// Whether the scheduler has OS-signal watchers to arm (v0.8 C7). Cheap
+    /// enough to sit in the fast-resume gate; `true` forces a normal slot so the
+    /// arm is serviced.
+    pub fn has_pending_signal_arms(&self) -> bool {
+        !self.pending_signal_arms.is_empty()
+    }
+
+    /// Take the pending signal-arm requests (the scheduler arms each watcher).
+    pub fn take_pending_signal_arms(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_signal_arms)
+    }
+
+    /// The native pids subscribed to `sig_name` (v0.8 C7), for the signal drain
+    /// fan-out. Empty when no native process trapped the signal.
+    pub fn signal_subscribers_for(&self, sig_name: &str) -> Vec<ErlPid> {
+        self.signal_subscribers
+            .get(sig_name)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Drop `pid` from `sig_name`'s subscriber list after a failed delivery (a
+    /// dead subscriber, v0.8 C7).
+    pub fn prune_signal_subscriber(&mut self, sig_name: &str, pid: &ErlPid) {
+        if let Some(subs) = self.signal_subscribers.get_mut(sig_name) {
+            subs.retain(|p| p != pid);
+            if subs.is_empty() {
+                self.signal_subscribers.remove(sig_name);
+            }
+        }
     }
 
     /// Return a drained wakeups buffer to `pending_wakeups` so its heap

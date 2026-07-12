@@ -6074,6 +6074,31 @@ pub fn bif_os_set_signal_2(signal: Term, handler: Term) -> Result<Term, Exceptio
 /// `sigstop` is not watchable (the kernel never delivers it to a handler);
 /// `siginfo` is Linux-only (not available on all Unix targets). Both are
 /// accepted by the BIF but silently produce no watcher.
+/// Arm the OS-signal watcher for `sig_name` from the scheduler (v0.8 C7,
+/// `Env::trap_signal`): the same producer machinery `os:set_signal(Sig, handle)`
+/// uses, exposed for the scheduler to call when a native process subscribes to a
+/// signal (the interpreter layer owns no tokio runtime; the scheduler does).
+///
+/// Idempotent -- each signal's watcher is `OnceLock`-gated -- so re-arming an
+/// already-armed signal is a cheap no-op. `sigstop` / `siginfo` (and every
+/// non-Unix target) produce no watcher, exactly as `os:set_signal` does.
+#[cfg(unix)]
+pub fn arm_signal_watcher(sig_name: &str) {
+    // The watcher is a tokio task; with no runtime in context (a synchronous
+    // unit-test drain) there is nothing to spawn onto, so short-circuit rather
+    // than panic. A production scheduler drain always runs under the daemon
+    // runtime, so this only affects tests.
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    spawn_signal_watcher(sig_name);
+}
+
+/// Non-Unix stub: no OS-signal watchers, matching `os:set_signal`'s own
+/// non-Unix behaviour.
+#[cfg(not(unix))]
+pub fn arm_signal_watcher(_sig_name: &str) {}
+
 #[cfg(unix)]
 fn spawn_signal_watcher(sig_name: &str) {
     use dreamvm_resources::os_signal_inbox;

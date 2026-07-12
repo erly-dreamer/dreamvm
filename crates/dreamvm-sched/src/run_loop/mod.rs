@@ -625,6 +625,10 @@ impl Scheduler {
         if self.table.has_due_timer()
             || !self.table.pending_wakeups.is_empty()
             || self.table.has_pending_trap_candidates()
+            // A native `Env::trap_signal` subscription needs its OS watcher armed
+            // by the next normal slot's signal drain (v0.8 C7); block fast-resume
+            // until it is (the list drains to empty on that slot, so no busy loop).
+            || self.table.has_pending_signal_arms()
         {
             return false;
         }

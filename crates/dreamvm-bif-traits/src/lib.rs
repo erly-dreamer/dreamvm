@@ -359,6 +359,14 @@ pub trait BifProcess {
         Vec::new()
     }
 
+    /// Trap an OS signal for the executing process (the substrate op backing
+    /// [`Env::trap_signal`], v0.8 C7). Default: no-op (no scheduler context).
+    /// `ProcessImpl<P>` sets the [`KernelMask::SIGNALS`] bit and records the
+    /// process as a subscriber of `sig`, requesting the scheduler arm the
+    /// signal's watcher (the same `os:set_signal` producer). Delivered signals
+    /// then arrive as `{notify, SigAtom}` -> `Delivery::Signal(sig)`.
+    fn trap_signal(&mut self, _ctx: &mut Self::Ctx<'_>, _sig: crate::Sig) {}
+
     // NOTE: `spawn` is intentionally NOT a verb here. Native-process spawn
     // semantics (MFA vs native closure, the run-queue-fairness question) are
     // owned by the NativeProcess process-tier chunk (substrate change #3 in
