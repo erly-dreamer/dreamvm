@@ -2,7 +2,9 @@
 
 use dreamvm_nif::{Decode, TermRef};
 use dreamvm_term::{OffHeapTerm, Pid, Ref, ReprView, Term};
+use erly_symbols::Atom;
 
+use crate::kernel::{KernelMask, NodeInfo, Sig};
 use crate::reply::ReplyTo;
 
 /// A received message, with its OTP envelope unwrapped exactly once.
@@ -18,11 +20,13 @@ use crate::reply::ReplyTo;
 /// therefore carries NO catch-all variant (adding one would double-model the
 /// open world).
 ///
-/// C7 adds `Signal`/`NodeUp`/`NodeDown`/`PgJoin`/`PgLeave` later. Pre-1.0,
-/// additive variants are deliberately compile-visible to exhaustive matches
-/// (the open world is MATCHED, never silently grown), so this enum carries no
-/// `#[non_exhaustive]` (ADR 0007; and it would break the
-/// Foreign-enforcement-by-exhaustiveness law).
+/// The kernel-event arms (`Signal`/`NodeUp`/`NodeDown`/`PgJoin`/`PgLeave`) are
+/// produced by [`classify_with_kernel`] only when the receiving process has
+/// armed the matching [`KernelMask`] source (C7,
+/// `04-messaging.md`). Pre-1.0, additive variants are deliberately
+/// compile-visible to exhaustive matches (the open world is MATCHED, never
+/// silently grown), so this enum carries no `#[non_exhaustive]` (ADR 0007; and
+/// it would break the Foreign-enforcement-by-exhaustiveness law).
 pub enum Delivery<T> {
     /// A `{'$gen_call', {FromPid, Tag}, Msg}` -- a synchronous request. `msg`
     /// is the decoded protocol value; `from` is the typed reply capability.
@@ -52,6 +56,41 @@ pub enum Delivery<T> {
         pid: Pid,
         /// The exit reason (owned, detached off-heap).
         reason: OffHeapTerm,
+    },
+    /// An OS signal the process trapped via `env.trap_signal` (the kernel
+    /// `{notify, SigAtom}`). Only produced under [`KernelMask::SIGNALS`].
+    Signal(Sig),
+    /// A monitored node came up (`{nodeup, Node}` / `{nodeup, Node, Info}`).
+    /// Only produced under [`KernelMask::NODES`].
+    NodeUp {
+        /// The node that came up.
+        node: Atom,
+        /// The decoded topology info (all-`None` for a bare `{nodeup, Node}`).
+        info: NodeInfo,
+    },
+    /// A monitored node went down (`{nodedown, Node}` / `{nodedown, Node,
+    /// Info}`). Only produced under [`KernelMask::NODES`].
+    NodeDown {
+        /// The node that went down.
+        node: Atom,
+        /// The decoded topology info, including `reason` when present.
+        info: NodeInfo,
+    },
+    /// Members joined a monitored pg group (`{Ref, join, Group, Pids}`). Only
+    /// produced under [`KernelMask::PG`].
+    PgJoin {
+        /// The group (any term; owned off-heap).
+        group: OffHeapTerm,
+        /// The pids that joined.
+        pids: Vec<Pid>,
+    },
+    /// Members left a monitored pg group (`{Ref, leave, Group, Pids}`). Only
+    /// produced under [`KernelMask::PG`].
+    PgLeave {
+        /// The group (any term; owned off-heap).
+        group: OffHeapTerm,
+        /// The pids that left.
+        pids: Vec<Pid>,
     },
     /// The open world: a term that decoded as none of your protocol, its
     /// ORIGINAL bytes intact (never partially consumed).
@@ -107,6 +146,112 @@ pub fn classify<T: Decode>(msg: OffHeapTerm) -> Delivery<T> {
         Decision::Down { mref, pid, reason } => Delivery::Down { mref, pid, reason },
         Decision::Exit { pid, reason } => Delivery::Exit { pid, reason },
         Decision::Foreign => Delivery::Foreign(msg),
+    }
+}
+
+/// [`classify`] with kernel-event recognition gated by `mask` (C7,
+/// `04-messaging.md` "The kernel is message-shaped").
+///
+/// When a source's [`KernelMask`] bit is set, the matching wire shape is
+/// recognised BEFORE the protocol decode and yields its kernel arm:
+///
+/// - [`SIGNALS`](KernelMask::SIGNALS): `{notify, SigAtom}` ->
+///   [`Signal`](Delivery::Signal).
+/// - [`NODES`](KernelMask::NODES): `{nodeup|nodedown, Node[, Info]}` ->
+///   [`NodeUp`](Delivery::NodeUp) / [`NodeDown`](Delivery::NodeDown).
+/// - [`PG`](KernelMask::PG): `{Ref, join|leave, Group, Pids}` ->
+///   [`PgJoin`](Delivery::PgJoin) / [`PgLeave`](Delivery::PgLeave)
+///   (`pg.erl` `notify/5`).
+///
+/// A shape whose source bit is NOT set falls through to [`classify`] unchanged
+/// -- so a user protocol carrying a `{nodeup, X}`-shaped `Info` term is only
+/// ever misread as a kernel event if the process actually opted into that
+/// source. `classify(msg)` is exactly `classify_with_kernel(msg,
+/// KernelMask::EMPTY)`.
+pub fn classify_with_kernel<T: Decode>(msg: OffHeapTerm, mask: KernelMask) -> Delivery<T> {
+    // Kernel arms are decided from a borrow and carry only OWNED values (Sig,
+    // detached refs/pids/terms), so a miss leaves `msg` untouched to hand to
+    // `classify`, which then MOVEs it into `Foreign` as usual.
+    if !mask.is_empty()
+        && let Some(kernel) = decide_kernel::<T>(msg.as_term(), mask)
+    {
+        return kernel;
+    }
+    classify(msg)
+}
+
+/// Recognise a kernel-event wire shape gated by `mask`, or `None` to fall
+/// through to [`classify`]. Borrow-only: produces owned/detached values.
+fn decide_kernel<T>(term: &Term, mask: KernelMask) -> Option<Delivery<T>> {
+    let ReprView::Tuple(elems) = term.view() else {
+        return None;
+    };
+
+    // Signals: {notify, SigAtom}.
+    if mask.contains(KernelMask::SIGNALS)
+        && elems.len() == 2
+        && tag_name(&elems[0]) == Some("notify")
+        && let Some(sig) = elems[1]
+            .as_atom()
+            .and_then(|a| Sig::from_atom_name(a.atom().as_str()))
+    {
+        return Some(Delivery::Signal(sig));
+    }
+
+    // Node topology: {nodeup|nodedown, Node} or {..., Node, Info}.
+    if mask.contains(KernelMask::NODES) && (elems.len() == 2 || elems.len() == 3) {
+        let down = match tag_name(&elems[0]) {
+            Some("nodeup") => false,
+            Some("nodedown") => true,
+            _ => return None,
+        };
+        let node = elems[1].as_atom()?.atom().clone();
+        let info = if elems.len() == 3 {
+            NodeInfo::decode(&elems[2])
+        } else {
+            NodeInfo::default()
+        };
+        return Some(if down {
+            Delivery::NodeDown { node, info }
+        } else {
+            Delivery::NodeUp { node, info }
+        });
+    }
+
+    // pg membership: {Ref, join|leave, Group, Pids}.
+    if mask.contains(KernelMask::PG) && elems.len() == 4 && elems[0].as_reference().is_some() {
+        let join = match tag_name(&elems[1]) {
+            Some("join") => true,
+            Some("leave") => false,
+            _ => return None,
+        };
+        let group = OffHeapTerm::detach(&elems[2]);
+        let pids = decode_pid_list(&elems[3])?;
+        return Some(if join {
+            Delivery::PgJoin { group, pids }
+        } else {
+            Delivery::PgLeave { group, pids }
+        });
+    }
+
+    None
+}
+
+/// Decode a proper list of pids (`[Pid, ..]`), or `None` if any element is not
+/// a pid or the list is improper -- in which case the message is not the pg
+/// shape we thought and falls through to [`classify`].
+fn decode_pid_list(list: &Term) -> Option<Vec<Pid>> {
+    let mut out = Vec::new();
+    let mut cur = list;
+    loop {
+        match cur.view() {
+            ReprView::Nil => return Some(out),
+            ReprView::Cons(head, tail) => {
+                out.push(head.as_pid()?.clone());
+                cur = tail;
+            }
+            _ => return None,
+        }
     }
 }
 

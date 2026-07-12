@@ -14,7 +14,10 @@ use dreamvm_nif::{Decode, Encode};
 use dreamvm_term::{OffHeapTerm, Pid as TermPid, Ref as TermRef, ReprView, Term};
 use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
 
-use crate::{Delivery, Dest, DestError, GenCallError, IntoDest, Request, classify, gen_call_send};
+use crate::{
+    Delivery, Dest, DestError, GenCallError, IntoDest, KernelMask, NodeDownReason, NodeType,
+    Request, Sig, classify, classify_with_kernel, gen_call_send,
+};
 
 // ---------------------------------------------------------------------------
 // Test protocol types.
@@ -423,4 +426,186 @@ fn resolve_unregistered_name_and_resolver_backed_dests_report_typed_errors() {
 #[allow(dead_code)]
 fn _request_assoc_type_is_pong(p: <Ping as Request>::Reply) -> Pong {
     p
+}
+
+// ---------------------------------------------------------------------------
+// classify_with_kernel -- kernel events as Delivery (C7). Each source is
+// recognised ONLY when its KernelMask bit is set; an unsubscribed process sees
+// the same shape as ordinary Info/Foreign ("nothing arrives unrequested").
+// ---------------------------------------------------------------------------
+
+/// A proplist `[{K, V}, ..]` from `(key_atom, value)` pairs.
+fn proplist(pairs: Vec<(&str, Term)>) -> Term {
+    let mut list = Term::nil();
+    for (k, v) in pairs.into_iter().rev() {
+        list = Term::cons(Term::tuple2(atom_term(k), v), list);
+    }
+    list
+}
+
+#[test]
+fn signal_notify_classifies_as_signal_when_armed() {
+    let term = Term::tuple2(atom_term("notify"), atom_term("sigterm"));
+    match classify_with_kernel::<Ping>(detach(&term), KernelMask::SIGNALS) {
+        Delivery::Signal(sig) => assert_eq!(sig, Sig::Term),
+        _ => panic!("expected Signal(Term)"),
+    }
+}
+
+#[test]
+fn signal_shape_is_foreign_when_not_armed() {
+    // The keystone P1 gating case: the exact `{notify, sigterm}` shape, with no
+    // SIGNALS bit, falls through to the ordinary open-world path -- it is NOT a
+    // Signal, because the process never opted in.
+    let term = Term::tuple2(atom_term("notify"), atom_term("sigterm"));
+    assert!(matches!(
+        classify_with_kernel::<Ping>(detach(&term), KernelMask::EMPTY),
+        Delivery::Foreign(_)
+    ));
+    // classify() is exactly the empty-mask form.
+    assert!(matches!(
+        classify::<Ping>(detach(&term)),
+        Delivery::Foreign(_)
+    ));
+}
+
+#[test]
+fn unknown_signal_atom_falls_through() {
+    // `{notify, sigfoo}` under SIGNALS is not a recognised signal -> Foreign.
+    let term = Term::tuple2(atom_term("notify"), atom_term("sigfoo"));
+    assert!(matches!(
+        classify_with_kernel::<Ping>(detach(&term), KernelMask::SIGNALS),
+        Delivery::Foreign(_)
+    ));
+}
+
+#[test]
+fn nodeup_with_info_decodes_connection_id_and_type() {
+    let info = proplist(vec![
+        ("connection_id", Term::from(7_i64)),
+        ("node_type", atom_term("visible")),
+    ]);
+    let term = Term::tuple(vec![atom_term("nodeup"), atom_term("worker@h"), info]);
+    match classify_with_kernel::<Ping>(detach(&term), KernelMask::NODES) {
+        Delivery::NodeUp { node, info } => {
+            assert_eq!(node.as_str(), "worker@h");
+            assert_eq!(info.connection_id, Some(7));
+            assert!(matches!(info.node_type, Some(NodeType::Visible)));
+            assert!(info.reason.is_none());
+        }
+        _ => panic!("expected NodeUp"),
+    }
+}
+
+#[test]
+fn bare_nodeup_decodes_to_default_info() {
+    let term = Term::tuple2(atom_term("nodeup"), atom_term("worker@h"));
+    match classify_with_kernel::<Ping>(detach(&term), KernelMask::NODES) {
+        Delivery::NodeUp { node, info } => {
+            assert_eq!(node.as_str(), "worker@h");
+            assert!(info.connection_id.is_none());
+            assert!(info.node_type.is_none());
+        }
+        _ => panic!("expected NodeUp"),
+    }
+}
+
+#[test]
+fn nodedown_carries_typed_reason() {
+    let info = proplist(vec![
+        ("node_type", atom_term("hidden")),
+        ("nodedown_reason", atom_term("connection_closed")),
+    ]);
+    let term = Term::tuple(vec![atom_term("nodedown"), atom_term("worker@h"), info]);
+    match classify_with_kernel::<Ping>(detach(&term), KernelMask::NODES) {
+        Delivery::NodeDown { node, info } => {
+            assert_eq!(node.as_str(), "worker@h");
+            assert!(matches!(info.node_type, Some(NodeType::Hidden)));
+            assert!(matches!(
+                info.reason,
+                Some(NodeDownReason::ConnectionClosed)
+            ));
+        }
+        _ => panic!("expected NodeDown"),
+    }
+}
+
+#[test]
+fn unknown_nodedown_reason_is_foreign_reason() {
+    let info = proplist(vec![("nodedown_reason", atom_term("something_new"))]);
+    let term = Term::tuple(vec![atom_term("nodedown"), atom_term("worker@h"), info]);
+    match classify_with_kernel::<Ping>(detach(&term), KernelMask::NODES) {
+        Delivery::NodeDown { info, .. } => {
+            assert!(matches!(info.reason, Some(NodeDownReason::Foreign(_))));
+        }
+        _ => panic!("expected NodeDown"),
+    }
+}
+
+#[test]
+fn nodeup_shape_is_foreign_when_not_armed() {
+    // The P1 mask-gating case for nodes: a hand-sent `{nodeup, x}` with no NODES
+    // bit is ordinary Info/Foreign, not a NodeUp.
+    let term = Term::tuple2(atom_term("nodeup"), atom_term("worker@h"));
+    assert!(matches!(
+        classify_with_kernel::<Ping>(detach(&term), KernelMask::EMPTY),
+        Delivery::Foreign(_)
+    ));
+}
+
+#[test]
+fn pg_join_and_leave_classify_when_armed() {
+    let pids = Term::cons(pid_term(1), Term::cons(pid_term(2), Term::nil()));
+    let join = Term::tuple(vec![
+        ref_term(5),
+        atom_term("join"),
+        atom_term("workers"),
+        pids.clone(),
+    ]);
+    match classify_with_kernel::<Ping>(detach(&join), KernelMask::PG) {
+        Delivery::PgJoin { group, pids } => {
+            assert_eq!(
+                group.as_term().as_atom().unwrap().atom().as_str(),
+                "workers"
+            );
+            assert_eq!(pids.len(), 2);
+        }
+        _ => panic!("expected PgJoin"),
+    }
+
+    let leave = Term::tuple(vec![
+        ref_term(5),
+        atom_term("leave"),
+        atom_term("workers"),
+        Term::cons(pid_term(1), Term::nil()),
+    ]);
+    match classify_with_kernel::<Ping>(detach(&leave), KernelMask::PG) {
+        Delivery::PgLeave { pids, .. } => assert_eq!(pids.len(), 1),
+        _ => panic!("expected PgLeave"),
+    }
+}
+
+#[test]
+fn pg_shape_is_foreign_when_not_armed() {
+    let join = Term::tuple(vec![
+        ref_term(5),
+        atom_term("join"),
+        atom_term("workers"),
+        Term::cons(pid_term(1), Term::nil()),
+    ]);
+    assert!(matches!(
+        classify_with_kernel::<Ping>(detach(&join), KernelMask::EMPTY),
+        Delivery::Foreign(_)
+    ));
+}
+
+#[test]
+fn gen_call_still_classifies_under_a_kernel_mask() {
+    // A kernel mask does not shadow the ordinary envelopes: an armed process
+    // still sees its $gen_call as a Call.
+    let mask = KernelMask::SIGNALS | KernelMask::NODES | KernelMask::PG;
+    match classify_with_kernel::<Ping>(detach(&gen_call_term(1, 2, 42, false)), mask) {
+        Delivery::Call { msg, .. } => assert_eq!(msg, Ping { seq: 42 }),
+        _ => panic!("expected Call"),
+    }
 }
