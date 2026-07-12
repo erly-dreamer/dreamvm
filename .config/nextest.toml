@@ -108,3 +108,11 @@ slow-timeout = { period = "60s", terminate-after = 6 }
 [[profile.default.overrides]]
 filter = 'test(dream_protocol_consolidation_matches_otp)'
 slow-timeout = { period = "60s", terminate-after = 6 }
+
+# mnesia_deep: fifth member of the cap class (2026-07-12 C6 sweep: 16.1s
+# isolated, >11x under full-sweep contention landed it right at the 180s
+# hard cap). It carries NO internal wall bounds, so nextest is its only
+# watchdog: 60s x 6 = 360s (~22x isolation headroom, the class posture).
+[[profile.default.overrides]]
+filter = 'test(dream_mnesia_deep_matches_otp)'
+slow-timeout = { period = "60s", terminate-after = 6 }
