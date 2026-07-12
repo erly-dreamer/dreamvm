@@ -13,8 +13,9 @@ corosensei = "0.3.4"
 dreamvm-term = { path = "../dreamvm-term" }
 # Layer 5 (same-layer DAG): Exception + NativeOutcome (the trap outcome type).
 dreamvm-error = { path = "../dreamvm-error" }
-# Canonical identity types (the rust_panic atom mint).
-erly-symbols = { workspace = true }
+# Layer 5 (same-layer DAG): the SHIPPED bounded {rust_panic, Msg} reason
+# builder (256B cap) the poll's catch_unwind arm uses.
+dreamvm-resources = { path = "../dreamvm-resources" }
 
 # The workspace default is `unsafe_code = "forbid"`. This crate carries ONE
 # audited `unsafe impl Send` (ADR 0032, `src/future.rs` module docs: the R5

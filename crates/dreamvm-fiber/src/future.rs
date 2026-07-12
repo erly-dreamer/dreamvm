@@ -120,7 +120,12 @@ impl Future for FiberFuture {
                     .map(|s| (*s).to_owned())
                     .or_else(|| payload.downcast_ref::<String>().cloned())
                     .unwrap_or_else(|| "non-string panic payload".to_owned());
-                Poll::Ready(Err(rust_panic_exception(&msg)))
+                // The SHIPPED bounded reason builder (256B cap -- every linked
+                // process receives it) + exit class: the reason propagates
+                // BARE ({rust_panic, Msg}, the host-watcher shape), where an
+                // error-class exception would wrap it in a stacktrace tuple.
+                let reason = dreamvm_resources::rust_panic_reason(&msg);
+                Poll::Ready(Err(Exception::exit(reason)))
             }
         }
     }
@@ -134,18 +139,6 @@ impl Drop for FiberFuture {
         // destructors run (spike-verified).
         self.assert_pinned_thread("dropped");
     }
-}
-
-/// Build the `{rust_panic, Msg}`-shaped exception for a body panic, with the
-/// message bounded (the same cap discipline as the host-runtime watcher --
-/// every linked process receives the reason).
-fn rust_panic_exception(msg: &str) -> Exception {
-    let tag = Term::atom(
-        erly_symbols::Atom::from_utf8(b"rust_panic").expect("rust_panic is a valid atom"),
-    );
-    let capped: String = msg.chars().take(256).collect();
-    let reason = Term::tuple(vec![tag, Term::binary(capped.into_bytes())]);
-    Exception::error(reason)
 }
 
 #[cfg(test)]
