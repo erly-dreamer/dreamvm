@@ -952,6 +952,9 @@ pub struct ProcessBifCtx<'a> {
     pub halt_caller: bool,
     /// Per-VM persistent-term store (Chain S Phase 1).
     pub persistent_term_table: Option<Arc<PersistentTermTable>>,
+    /// Native-import diagnostics for this VM. Code loads update this state and
+    /// `dreamvm:native_info` reads the same handle.
+    pub native_imports: Option<Arc<dreamvm_nif::imports::NativeImportState>>,
     /// Per-VM scheduler configuration (Chain S Phase 1).
     pub scheduler_info: Option<SchedulerInfo>,
 }
@@ -1389,6 +1392,7 @@ impl<'a> ProcessBifCtx<'a> {
             halt_request: None,
             halt_caller: false,
             persistent_term_table: None,
+            native_imports: None,
             scheduler_info: None,
         }
     }
@@ -5214,8 +5218,12 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                     // Mirror the freshly-loaded module into ctx.module_table and
                     // ctx.loaded_modules so same-slot dispatch resolves without
                     // waiting for the auto-load hook on the next slot.
-                    if let Some(dm) = server.lookup_current(&m) {
-                        splice_and_track_loaded(ctx, dm);
+                    let loaded = server.lookup_current(&m);
+                    drop(server_guard);
+                    if let Some(dm) = loaded
+                        && let Err(error) = splice_and_track_loaded(ctx, dm)
+                    {
+                        return Some(Ok(native_import_load_error(&error)));
                     }
                     Some(Ok(tuple(vec![atom("module"), args[0].clone()])))
                 }
@@ -5282,6 +5290,10 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 Ok(dm) => dm,
                 Err(_) => return Some(Ok(tuple(vec![atom("error"), atom("badfile")]))),
             };
+            let import_missing = match check_ctx_native_imports(ctx, &dream_module) {
+                Ok(missing) => missing,
+                Err(error) => return Some(Ok(native_import_load_error(&error))),
+            };
             let server_arc = ctx.code_server.clone();
             let mut server_guard = server_arc.as_deref().map(|mu| mu.lock().unwrap());
             let server = server_guard.as_deref_mut().unwrap();
@@ -5302,8 +5314,10 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 server.set_source_path(&m, p);
             }
             // Mirror into the dispatch table.
-            if let Some(dm) = server.lookup_current(&m) {
-                splice_and_track_loaded(ctx, dm);
+            let loaded = server.lookup_current(&m);
+            drop(server_guard);
+            if let Some(dm) = loaded {
+                splice_and_track_prevalidated(ctx, dm, &import_missing);
             }
             Some(Ok(tuple(vec![atom("module"), args[0].clone()])))
         }
@@ -5375,8 +5389,15 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 let path = path_guard.as_deref().unwrap();
                 match server.ensure_loaded(m, path, lower) {
                     Ok(_) => {
-                        if let Some(dm) = server.lookup_current(m) {
-                            splice_and_track_loaded(ctx, dm);
+                        let loaded = server.lookup_current(m);
+                        drop(server_guard);
+                        if let Some(dm) = loaded
+                            && let Err(error) = splice_and_track_loaded(ctx, dm)
+                        {
+                            errors.push(Term::tuple(vec![
+                                Term::atom(m.clone()),
+                                native_import_violation_reason(&error),
+                            ]));
                         }
                     }
                     Err(dreamvm_code_server::CodeServerError::NoFile(_)) => {
@@ -5772,6 +5793,10 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             if module_is_sticky(ctx, &module_atom_val) {
                 return Some(Ok(tuple(vec![atom("error"), atom("sticky_directory")])));
             }
+            let import_missing = match check_ctx_native_imports(ctx, &dream_module) {
+                Ok(missing) => missing,
+                Err(error) => return Some(Ok(native_import_load_error(&error))),
+            };
             let server_arc = ctx.code_server.clone();
             let mut server_guard = server_arc.as_deref().map(|mu| mu.lock().unwrap());
             let server = server_guard.as_deref_mut().unwrap();
@@ -5780,8 +5805,10 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             {
                 return Some(Ok(tuple(vec![atom("error"), atom("not_purged")])));
             }
-            if let Some(dm) = server.lookup_current(&module_atom_val) {
-                splice_and_track_loaded(ctx, dm);
+            let loaded = server.lookup_current(&module_atom_val);
+            drop(server_guard);
+            if let Some(dm) = loaded {
+                splice_and_track_prevalidated(ctx, dm, &import_missing);
             }
             Some(Ok(tuple(vec![atom("module"), Term::atom(module_atom_val)])))
         }
@@ -6076,6 +6103,10 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             if module_is_sticky(ctx, &m) {
                 return Some(Ok(tuple(vec![atom("error"), atom("sticky_directory")])));
             }
+            let import_missing = match check_ctx_native_imports(ctx, &dream_module) {
+                Ok(missing) => missing,
+                Err(error) => return Some(Ok(native_import_load_error(&error))),
+            };
             let server_arc = ctx.code_server.clone();
             let mut server_guard = server_arc.as_deref().map(|mu| mu.lock().unwrap());
             let server = server_guard.as_deref_mut().unwrap();
@@ -6096,8 +6127,10 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             // reports `File` (not `preloaded`). OTP stores this verbatim.
             server.set_loaded_filename(&m, recorded_filename);
             // Mirror into module_table snapshot so same-slot dispatch works.
-            if let Some(dm) = server.lookup_current(&m) {
-                splice_and_track_loaded(ctx, dm);
+            let loaded = server.lookup_current(&m);
+            drop(server_guard);
+            if let Some(dm) = loaded {
+                splice_and_track_prevalidated(ctx, dm, &import_missing);
             }
             Some(Ok(tuple(vec![atom("module"), args[0].clone()])))
         }
@@ -6324,11 +6357,21 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 }
             }
 
+            // Strict native-import validation belongs to the atomic preflight:
+            // reject the entire batch before any generation becomes visible.
+            let mut import_diagnostics = Vec::with_capacity(prepared.len());
+            for (_, dm, _) in &prepared {
+                match check_ctx_native_imports(ctx, dm) {
+                    Ok(missing) => import_diagnostics.push(missing),
+                    Err(error) => return Some(Ok(native_import_load_error(&error))),
+                }
+            }
+
             // Stage 5: commit. The stage-4 precheck is exhaustive in the
             // single-scheduler flow, so every load must succeed; a
             // NotPurged here is an invariant violation, not an operational
             // error.
-            for (m, dm, repr) in prepared {
+            for ((m, dm, repr), missing) in prepared.into_iter().zip(import_diagnostics) {
                 let server_arc = ctx.code_server.clone();
                 let mut server_guard = server_arc.as_deref().map(|mu| mu.lock().unwrap());
                 let server = server_guard.as_deref_mut().unwrap();
@@ -6339,8 +6382,10 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 );
                 // Mirror into the module_table snapshot so same-slot dispatch
                 // works (the load_binary arm does the same).
-                if let Some(dm) = server.lookup_current(&m) {
-                    splice_and_track_loaded(ctx, dm);
+                let loaded = server.lookup_current(&m);
+                drop(server_guard);
+                if let Some(dm) = loaded {
+                    splice_and_track_prevalidated(ctx, dm, &missing);
                 }
             }
             Some(Ok(atom("ok")))
@@ -8791,11 +8836,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         };
                         match loaded {
                             Ok(Some(dm)) => {
-                                splice_autoloaded_module(
+                                if let Err(error) = splice_autoloaded_module(
                                     &mut self.module_table,
                                     ctx,
                                     Arc::clone(&dm),
-                                );
+                                ) {
+                                    tracing::error!(%error, "strict native import validation rejected autoload");
+                                    return Ok(None);
+                                }
                                 dm
                             }
                             // Module not loadable -- let the sync path raise.
@@ -8873,11 +8921,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         };
                         match loaded {
                             Ok(Some(dm)) => {
-                                splice_autoloaded_module(
+                                if let Err(error) = splice_autoloaded_module(
                                     &mut self.module_table,
                                     ctx,
                                     Arc::clone(&dm),
-                                );
+                                ) {
+                                    tracing::error!(%error, "strict native import validation rejected autoload");
+                                    return Err(dreamvm_error::Exception::badfun_no_interner(
+                                        fun_term.clone(),
+                                    ));
+                                }
                                 dm
                             }
                             Ok(None) | Err(()) => {
@@ -9258,11 +9311,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         };
                         match loaded {
                             Ok(Some(dm)) => {
-                                splice_autoloaded_module(
+                                if let Err(error) = splice_autoloaded_module(
                                     &mut self.module_table,
                                     ctx.as_deref_mut(),
                                     Arc::clone(&dm),
-                                );
+                                ) {
+                                    tracing::error!(%error, "strict native import validation rejected autoload");
+                                    return Err(dreamvm_error::Exception::badfun_no_interner(
+                                        fun_term.clone(),
+                                    ));
+                                }
                                 dm
                             }
                             Ok(None) | Err(()) => {
@@ -9343,11 +9401,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         };
                         match loaded {
                             Ok(Some(dm)) => {
-                                splice_autoloaded_module(
+                                if let Err(error) = splice_autoloaded_module(
                                     &mut self.module_table,
                                     ctx.as_deref_mut(),
                                     Arc::clone(&dm),
-                                );
+                                ) {
+                                    tracing::error!(%error, "strict native import validation rejected autoload");
+                                    self.failed_autoload = Some(missing);
+                                }
                             }
                             Ok(None) | Err(()) => {
                                 self.failed_autoload = Some(missing);
@@ -9430,11 +9491,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         };
                         match loaded {
                             Ok(Some(dm)) => {
-                                splice_autoloaded_module(
+                                if let Err(error) = splice_autoloaded_module(
                                     &mut self.module_table,
                                     ctx.as_deref_mut(),
                                     Arc::clone(&dm),
-                                );
+                                ) {
+                                    tracing::error!(%error, "strict native import validation rejected autoload");
+                                    return Err(dreamvm_error::Exception::badfun_no_interner(
+                                        fun_term.clone(),
+                                    ));
+                                }
                                 dm
                             }
                             Ok(None) | Err(()) => {
@@ -9578,11 +9644,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                             // Splice into the inner loop's module tables (the
                             // ctx-path reads `ctx.module_table`; the no-ctx path
                             // and closure resolution read `process.module_table`).
-                            splice_autoloaded_module(
+                            if let Err(error) = splice_autoloaded_module(
                                 &mut self.module_table,
                                 ctx.as_deref_mut(),
                                 Arc::clone(&dm),
-                            );
+                            ) {
+                                tracing::error!(%error, "strict native import validation rejected autoload");
+                                self.failed_autoload = Some(missing);
+                            }
                         }
                         Ok(None) | Err(()) => {
                             // Unresolvable / failed load: arm the undef-on-retry
@@ -9836,7 +9905,53 @@ fn module_is_sticky(ctx: &ProcessBifCtx<'_>, m: &erly_symbols::Atom) -> bool {
     in_module_table || in_code_server
 }
 
-fn splice_and_track_loaded(ctx: &mut ProcessBifCtx<'_>, dm: Arc<DreamModule>) {
+fn splice_and_track_loaded(
+    ctx: &mut ProcessBifCtx<'_>,
+    dm: Arc<DreamModule>,
+) -> Result<(), dreamvm_nif::imports::StrictImportViolation> {
+    let missing = if let Some(state) = ctx.native_imports.as_deref() {
+        match check_native_imports_for_module(state, &dm) {
+            Ok(missing) => missing,
+            Err(error) => {
+                if let Some(server) = ctx.code_server.as_deref() {
+                    use dreamvm_code_server::purger::{OnLoadResult, PurgerState};
+                    PurgerState::new().finish_after_on_load(
+                        dm.name.atom(),
+                        OnLoadResult::Fail(error.to_string()),
+                        &mut server.lock().expect("code server lock poisoned"),
+                    );
+                }
+                return Err(error);
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    splice_and_track_prevalidated(ctx, dm, &missing);
+    Ok(())
+}
+
+fn splice_and_track_prevalidated(
+    ctx: &mut ProcessBifCtx<'_>,
+    dm: Arc<DreamModule>,
+    missing: &[&'static dreamvm_nif::imports::BeamImportRegistration],
+) {
+    if let Some(state) = ctx.native_imports.as_deref() {
+        let module_name = dm.name.atom().as_str();
+        state.record_module_reload(module_name, missing);
+        if !missing.is_empty() {
+            let targets = missing
+                .iter()
+                .map(|reg| format!("{}:{}/{}", reg.module, reg.function, reg.arity))
+                .collect::<Vec<_>>()
+                .join(", ");
+            tracing::warn!(
+                module = module_name,
+                targets,
+                "loaded module breaks native imports"
+            );
+        }
+    }
     splice_module_table(&mut ctx.module_table, Arc::clone(&dm));
     // Register exports on the per-Scheduler `function_exported?/3` lookup
     // table immediately, so a same-slot caller chain that does
@@ -9883,6 +9998,73 @@ fn splice_and_track_loaded(ctx: &mut ProcessBifCtx<'_>, dm: Arc<DreamModule>) {
     ctx.loaded_modules.push(dm);
 }
 
+fn check_native_imports_for_module(
+    state: &dreamvm_nif::imports::NativeImportState,
+    dm: &DreamModule,
+) -> Result<
+    Vec<&'static dreamvm_nif::imports::BeamImportRegistration>,
+    dreamvm_nif::imports::StrictImportViolation,
+> {
+    state.check_module_reload(dm.name.atom().as_str(), |_, function, arity| {
+        native_import_status(dm, function, arity)
+    })
+}
+
+fn check_ctx_native_imports(
+    ctx: &ProcessBifCtx<'_>,
+    dm: &DreamModule,
+) -> Result<
+    Vec<&'static dreamvm_nif::imports::BeamImportRegistration>,
+    dreamvm_nif::imports::StrictImportViolation,
+> {
+    ctx.native_imports
+        .as_deref()
+        .map(|state| check_native_imports_for_module(state, dm))
+        .unwrap_or_else(|| Ok(Vec::new()))
+}
+
+fn native_import_status(
+    dm: &DreamModule,
+    function: &str,
+    arity: u32,
+) -> dreamvm_nif::imports::ImportTargetStatus {
+    if dm
+        .metadata
+        .exports
+        .iter()
+        .any(|(export, export_arity)| export.atom().as_str() == function && *export_arity == arity)
+    {
+        dreamvm_nif::imports::ImportTargetStatus::Ok
+    } else {
+        dreamvm_nif::imports::ImportTargetStatus::MissingExport
+    }
+}
+
+fn native_import_load_error(error: &dreamvm_nif::imports::StrictImportViolation) -> Term {
+    Term::tuple(vec![
+        Term::atom(erly_symbols::Atom::known("error")),
+        native_import_violation_reason(error),
+    ])
+}
+
+fn native_import_violation_reason(error: &dreamvm_nif::imports::StrictImportViolation) -> Term {
+    let mut targets = Term::nil();
+    for reg in error.missing.iter().rev() {
+        targets = Term::cons(
+            Term::tuple(vec![
+                Term::atom(erly_symbols::Atom::known(reg.module)),
+                Term::atom(erly_symbols::Atom::known(reg.function)),
+                Term::int(reg.arity as i64),
+            ]),
+            targets,
+        );
+    }
+    Term::tuple(vec![
+        Term::atom(erly_symbols::Atom::known("native_imports")),
+        targets,
+    ])
+}
+
 /// Splice a freshly-autoloaded module into the running process's
 /// `module_table` snapshot *and* (when a dispatch ctx is available) into
 /// the ctx via [`splice_and_track_loaded`]. The autoload-during-dispatch
@@ -9893,11 +10075,12 @@ fn splice_autoloaded_module(
     self_module_table: &mut Option<Arc<std::collections::HashMap<AtomIndex, Arc<DreamModule>>>>,
     ctx: Option<&mut ProcessBifCtx<'_>>,
     dm: Arc<DreamModule>,
-) {
-    splice_module_table(self_module_table, Arc::clone(&dm));
+) -> Result<(), dreamvm_nif::imports::StrictImportViolation> {
     if let Some(c) = ctx {
-        splice_and_track_loaded(c, dm);
+        splice_and_track_loaded(c, Arc::clone(&dm))?;
     }
+    splice_module_table(self_module_table, dm);
+    Ok(())
 }
 
 /// Reduction cost for `erlang:apply/2`.

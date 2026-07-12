@@ -96,9 +96,12 @@ the atom table.
 
 The import and application-environment modules collect macro registrations at
 link time. Runtime hosts implement the doc-hidden `ImportHost` and `AppEnvHost`
-seams. Registration validation is intended to run at boot and after module
-reloads; wiring those checks into production boot is tracked in the v0.8
-backlog.
+seams. The immutable import inventory is process-wide; every VM owns a separate
+`NativeImportState` for strict posture and dangling-import diagnostics. Boot
+validates through the target scheduler, and every module visibility path
+(explicit load, autoload, atomic load, and reload) revalidates that VM's state.
+`DREAM_STRICT_IMPORTS` is sampled once when the VM environment is constructed;
+changing it later cannot mutate another or already-running VM.
 
 An import always returns `Result<T, ImportError>`. The declared return type is
 the BEAM function's success value. `Result<T, E>` declarations are rejected

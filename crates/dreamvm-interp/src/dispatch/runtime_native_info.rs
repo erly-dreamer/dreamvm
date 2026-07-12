@@ -154,13 +154,18 @@ fn native_pending(proc: &Process) -> &'static str {
     }
 }
 
-/// The node-wide dangling native imports (`dreamvm_nif::imports::dangling_imports`)
-/// as `[#{module => B, function => B, arity => N}]`. Populated after a breaking
+/// This VM's dangling native imports as
+/// `[#{module => B, function => B, arity => N}]`. Populated after a breaking
 /// reload leaves a `#[import]` target absent (`06-imports.md`); empty on a
 /// healthy node.
-fn dangling_imports_term() -> Term {
+fn dangling_imports_term(ctx: &ProcessBifCtx<'_>) -> Term {
     let mut list = Term::nil();
-    for reg in dreamvm_nif::imports::dangling_imports().into_iter().rev() {
+    let dangling = ctx
+        .native_imports
+        .as_deref()
+        .map(|state| state.dangling_imports())
+        .unwrap_or_default();
+    for reg in dangling.into_iter().rev() {
         let entry = Term::map_from_pairs(vec![
             (atom("module"), binary(reg.module)),
             (atom("function"), binary(reg.function)),
@@ -260,7 +265,7 @@ fn pid_lens(ctx: &ProcessBifCtx<'_>, pid: &ErlPid) -> Term {
         // The two-source node-wide native-health aggregation (the C4
         // breadcrumb): surfaced on the native lens because "which native imports
         // are broken" is exactly the question a native pid's failing call raises.
-        (atom("dangling_imports"), dangling_imports_term()),
+        (atom("dangling_imports"), dangling_imports_term(ctx)),
         (atom("nif_interceptions"), nif_interceptions_term(ctx)),
     ])
 }
@@ -319,6 +324,15 @@ mod tests {
     use dreamvm_process::{ProcessTable, SpawnOpts};
     use dreamvm_term::{AtomIndex, Pid, ReprView};
     use std::sync::Arc;
+
+    inventory::submit! {
+        dreamvm_nif::imports::BeamImportRegistration {
+            module: "native_info_isolation_target",
+            function: "required",
+            arity: 1,
+            inline: false,
+        }
+    }
 
     /// Stamp `pid`'s `initial_call` to `{dreamvm_native, TypeName, 0}` -- the
     /// same shape `Scheduler::install_rust_host` writes for a host tier.
@@ -456,6 +470,25 @@ mod tests {
         let ctx = ProcessBifCtx::for_test(&mut table, &bt, &atoms);
         let res = dispatch("native_info", 1, &[Term::int(42)], &ctx).unwrap();
         assert!(res.is_err(), "an integer is not a pid or a continuation");
+    }
+
+    #[test]
+    fn dangling_import_lens_reads_only_the_active_vm_state() {
+        let atoms = Arc::new(AtomTable::default());
+        let mut table = ProcessTable::new(Arc::clone(&atoms));
+        let bt = ProcessBifTable::new();
+        let state_a = Arc::new(dreamvm_nif::imports::NativeImportState::new(false));
+        let state_b = Arc::new(dreamvm_nif::imports::NativeImportState::new(false));
+        state_a.revalidate_module("native_info_isolation_target", |_, _, _| {
+            dreamvm_nif::imports::ImportTargetStatus::MissingExport
+        });
+
+        let mut ctx = ProcessBifCtx::for_test(&mut table, &bt, &atoms);
+        ctx.native_imports = Some(state_a);
+        assert_ne!(dangling_imports_term(&ctx), Term::nil());
+
+        ctx.native_imports = Some(state_b);
+        assert_eq!(dangling_imports_term(&ctx), Term::nil());
     }
 
     /// A native set larger than one page is walked via the continuation the

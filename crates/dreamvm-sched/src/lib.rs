@@ -1186,6 +1186,11 @@ impl Scheduler {
         Arc::clone(&self.env.spawn_defaults)
     }
 
+    /// Clone this VM's native-import diagnostics and strict-mode state.
+    pub fn native_import_state(&self) -> Arc<dreamvm_nif::imports::NativeImportState> {
+        Arc::clone(&self.env.native_imports)
+    }
+
     /// Per-VM socket-delivery registry (task #39e -- Phase 2).
     ///
     /// Exposed for tests that want to assert cross-VM isolation by
@@ -1526,11 +1531,54 @@ impl Scheduler {
     /// Acquires the `modules` write lock for the duration of the swap (Chunk 5
     /// of `docs/design/scheduler-environment-decomposition.md`).
     pub fn register_module(&mut self, module: Arc<DreamModule>) {
+        if let Err(error) = self.try_register_module(module) {
+            tracing::error!(error = %error, "module rejected by strict native import validation");
+        }
+    }
+
+    /// Register a loaded module after revalidating this VM's linked imports.
+    /// Strict mode returns structured context and leaves the dispatch table on
+    /// its prior generation.
+    pub fn try_register_module(
+        &mut self,
+        module: Arc<DreamModule>,
+    ) -> Result<(), dreamvm_nif::imports::StrictImportViolation> {
+        let module_name = module.name.atom().as_str();
+        let missing =
+            self.env
+                .native_imports
+                .validate_module_reload(module_name, |_, function, arity| {
+                    if module
+                        .metadata
+                        .exports
+                        .iter()
+                        .any(|(export, export_arity)| {
+                            export.atom().as_str() == function && *export_arity == arity
+                        })
+                    {
+                        dreamvm_nif::imports::ImportTargetStatus::Ok
+                    } else {
+                        dreamvm_nif::imports::ImportTargetStatus::MissingExport
+                    }
+                })?;
+        if !missing.is_empty() {
+            let targets = missing
+                .iter()
+                .map(|reg| format!("{}:{}/{}", reg.module, reg.function, reg.arity))
+                .collect::<Vec<_>>()
+                .join(", ");
+            tracing::warn!(
+                module = module_name,
+                targets,
+                "loaded module breaks native imports"
+            );
+        }
         let mut guard = self.env.modules.write().unwrap();
         guard.register(module);
         self.env
             .module_generation
             .fetch_add(1, std::sync::atomic::Ordering::Release);
+        Ok(())
     }
 
     /// Look up a registered module by name in the dispatch registry, cloning the

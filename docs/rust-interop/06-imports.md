@@ -142,7 +142,13 @@ contract is BEAM-parity failure plus tooling OTP never had:
 Default posture is WARN on a breaking reload -- refusing would diverge
 from BEAM reload semantics and can brick a legitimate rolling deploy
 where the caller updates in the same wave. A STRICT mode (config/CI
-flag) refuses instead, for teams that want the gate.
+flag) refuses instead, for teams that want the gate. This posture and
+the stale-import table belong to one VM, not the host process: two VMs
+in one application may use different strict settings and their
+`native_info` results cannot leak across the boundary. The
+`DREAM_STRICT_IMPORTS` default is read when each VM is constructed.
+Strict rejection happens before the candidate generation is visible
+and returns the rejected module plus the complete missing-MFA list.
 
 ## The inline fault contract (R6)
 

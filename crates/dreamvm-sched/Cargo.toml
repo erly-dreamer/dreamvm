@@ -118,6 +118,8 @@ tokio = { workspace = true }
 # dead in production until chunk 5 wires trap_io. Already a workspace dep.
 futures-util = { workspace = true }
 dreamvm-persistent-term = { path = "../dreamvm-persistent-term" }
+# Per-VM native-import diagnostics owned by Environment.
+dreamvm-nif = { path = "../dreamvm-nif" }
 # #158 `+stbt` / `+sbt`: real OS affinity binding of scheduler threads to logical
 # CPUs (`affinity` module). Leaf external crate -- no layer edge. Safe wrapper
 # over sched_setaffinity / SetThreadAffinityMask; no `unsafe` in DREAM's use.
@@ -136,7 +138,6 @@ dreamvm-test-harness = { path = "../dreamvm-test-harness" }
 # drives the messaging vocabulary (classify + ReplyTo wire) over the real A5
 # AwaitMailbox seam on a real Scheduler. Dev-dep only (layer-exempt).
 dreamvm-messaging = { path = "../dreamvm-messaging" }
-dreamvm-nif = { path = "../dreamvm-nif" }
 serde = { workspace = true }
 toml = { workspace = true }
 # Dynamic sni_fun end-to-end proof (tests/sni_fun_dynamic.rs): a real TLS client

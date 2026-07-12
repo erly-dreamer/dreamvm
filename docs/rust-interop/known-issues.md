@@ -286,13 +286,11 @@ defects and warts.
 
 ## Latent couplings (tripwires, not defects)
 
-- **Process-global statics assume nextest (process-per-test).** Three
-  known members: the C4 dangling-imports table + STRICT flag, and
-  E1's build-info OnceLock (both lanes flagged it independently; the
-  tests carry in-place comments). Plain `cargo test` or a doctest
-  that stamps shared state would flip assertions. The repo standard
-  is nextest (CLAUDE.md names it); this entry exists so the day
-  someone adds a doctest-with-state, the failure is recognizable.
+- **The build-info OnceLock assumes nextest (process-per-test).** A plain
+  `cargo test` or doctest that stamps that shared state could flip assertions.
+  The C4 dangling-import table and strict flag no longer share this coupling:
+  both are owned per VM. The repo standard is nextest; this entry remains so a
+  future doctest-with-state failure is recognizable.
 
 - **`finite_init_timeout` (D2) is a named first suspect if CI ever
   flakes under heavy oversubscription** -- but the audit (2026-07-12)

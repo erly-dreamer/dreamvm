@@ -26,6 +26,24 @@ use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 use dreamvm_term::{ReprView, Term};
 
+dreamvm_nif::inventory::submit! {
+    dreamvm_nif::imports::BeamImportRegistration {
+        module: "strict_reload_target",
+        function: "required",
+        arity: 0,
+        inline: false,
+    }
+}
+
+dreamvm_nif::inventory::submit! {
+    dreamvm_nif::imports::BeamImportRegistration {
+        module: "strict_ensure_target",
+        function: "required",
+        arity: 0,
+        inline: false,
+    }
+}
+
 fn erlc_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
     let erlc = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1/bin/erlc");
@@ -66,7 +84,12 @@ impl AtomLowerer for TableLowerer<'_> {
 }
 
 fn drive_caller(dir: &Path, caller: &str) -> Term {
+    drive_caller_with(dir, caller, |_| {})
+}
+
+fn drive_caller_with(dir: &Path, caller: &str, configure: impl FnOnce(&mut Scheduler)) -> Term {
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    configure(&mut sched);
     sched.code_path_mut().add_pathz(dir.to_path_buf());
 
     let bytes = std::fs::read(dir.join(format!("{caller}.beam"))).expect("read caller .beam");
@@ -95,6 +118,133 @@ fn drive_caller(dir: &Path, caller: &str) -> Term {
         }
     }
     panic!("entry did not reach a terminal state in 4000 slots")
+}
+
+#[test]
+fn strict_load_binary_rejection_keeps_the_good_generation_everywhere() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("strict-load-binary");
+
+    compile(
+        &erlc,
+        &dir,
+        "strict_reload_target",
+        "-module(strict_reload_target).\n\
+         -export([required/0, version/0]).\n\
+         required() -> ok.\n\
+         version() -> good.\n",
+    );
+    let good = std::fs::read(dir.join("strict_reload_target.beam")).expect("read good beam");
+    compile(
+        &erlc,
+        &dir,
+        "strict_reload_target",
+        "-module(strict_reload_target).\n\
+         -export([version/0]).\n\
+         version() -> bad.\n",
+    );
+    let bad = std::fs::read(dir.join("strict_reload_target.beam")).expect("read bad beam");
+    let binary = |bytes: &[u8]| {
+        bytes
+            .iter()
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let caller_src = format!(
+        "-module(strict_reload_caller).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             Good = <<{}>>,\n\
+             Bad = <<{}>>,\n\
+             {{module, strict_reload_target}} =\n\
+                 code:load_binary(strict_reload_target, good, Good),\n\
+             Rejected = code:load_binary(strict_reload_target, bad, Bad),\n\
+             {{Rejected, strict_reload_target:version(),\n\
+               erlang:check_old_code(strict_reload_target)}}.\n",
+        binary(&good),
+        binary(&bad),
+    );
+    compile(&erlc, &dir, "strict_reload_caller", &caller_src);
+
+    let value = drive_caller_with(&dir, "strict_reload_caller", |sched| {
+        sched.native_import_state().set_strict_imports(true);
+    });
+    let expected = Term::tuple(vec![
+        Term::tuple(vec![
+            Term::atom(erly_symbols::Atom::known("error")),
+            Term::tuple(vec![
+                Term::atom(erly_symbols::Atom::known("native_imports")),
+                Term::cons(
+                    Term::tuple(vec![
+                        Term::atom(erly_symbols::Atom::known("strict_reload_target")),
+                        Term::atom(erly_symbols::Atom::known("required")),
+                        Term::int(0),
+                    ]),
+                    Term::nil(),
+                ),
+            ]),
+        ]),
+        Term::atom(erly_symbols::Atom::known("good")),
+        Term::atom(erly_symbols::Atom::known("false")),
+    ]);
+    assert_eq!(value, expected);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn strict_ensure_loaded_rejection_removes_the_candidate_from_every_registry() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("strict-ensure-loaded");
+    compile(
+        &erlc,
+        &dir,
+        "strict_ensure_target",
+        "-module(strict_ensure_target).\n\
+         -export([wrong/0]).\n\
+         wrong() -> bad.\n",
+    );
+    compile(
+        &erlc,
+        &dir,
+        "strict_ensure_caller",
+        "-module(strict_ensure_caller).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             Rejected = code:ensure_loaded(strict_ensure_target),\n\
+             {Rejected, erlang:module_loaded(strict_ensure_target)}.\n",
+    );
+
+    let value = drive_caller_with(&dir, "strict_ensure_caller", |sched| {
+        sched.native_import_state().set_strict_imports(true);
+    });
+    let expected = Term::tuple(vec![
+        Term::tuple(vec![
+            Term::atom(erly_symbols::Atom::known("error")),
+            Term::tuple(vec![
+                Term::atom(erly_symbols::Atom::known("native_imports")),
+                Term::cons(
+                    Term::tuple(vec![
+                        Term::atom(erly_symbols::Atom::known("strict_ensure_target")),
+                        Term::atom(erly_symbols::Atom::known("required")),
+                        Term::int(0),
+                    ]),
+                    Term::nil(),
+                ),
+            ]),
+        ]),
+        Term::atom(erly_symbols::Atom::known("false")),
+    ]);
+    assert_eq!(value, expected);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Full pipeline: prepare -> has_on_load -> finish -> module_loaded.

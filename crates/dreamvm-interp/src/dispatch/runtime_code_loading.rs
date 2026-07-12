@@ -352,9 +352,38 @@ pub(crate) fn dispatch_code_loading_bif(
                 return Some(Ok(Term::tuple(vec![atom("not_purged"), mod_list])));
             }
 
+            // Validate the complete batch before the code-server commit. Strict
+            // rejection is atomic and reports every broken MFA for the rejected
+            // module; ordinary loader errors retain their OTP precedence.
+            let mut import_diagnostics = Vec::new();
+            if let Some(state) = ctx.native_imports.as_deref() {
+                for (dm, _) in &lowered {
+                    match crate::check_native_imports_for_module(state, dm) {
+                        Ok(missing) => {
+                            import_diagnostics.push((dm.name.atom().as_str().to_owned(), missing));
+                        }
+                        Err(error) => {
+                            let entry = Term::tuple(vec![
+                                Term::atom(dm.name.atom().clone()),
+                                crate::native_import_violation_reason(&error),
+                            ]);
+                            return Some(Ok(Term::tuple(vec![
+                                atom("error"),
+                                Term::cons(entry, Term::nil()),
+                            ])));
+                        }
+                    }
+                }
+            }
+
             // All modules can load -- commit to CodeServer atomically.
             for (dm, repr) in lowered {
                 server.load_module(Arc::new(dm), Arc::new(repr));
+            }
+            if let Some(state) = ctx.native_imports.as_deref() {
+                for (module, missing) in import_diagnostics {
+                    state.record_module_reload(&module, &missing);
+                }
             }
 
             Some(Ok(atom("ok")))
@@ -403,6 +432,17 @@ pub(crate) fn dispatch_code_loading_bif(
                     OnLoadResult::Fail("finish_after_on_load(Mod, false)".to_string())
                 };
                 PurgerState::new().finish_after_on_load(&mod_atom, result, &mut server_guard);
+                if let Some(state) = ctx.native_imports.as_deref() {
+                    if let Some(dm) = server_guard.lookup_current(&mod_atom) {
+                        state.revalidate_module(mod_atom.as_str(), |_, function, arity| {
+                            crate::native_import_status(&dm, function, arity)
+                        });
+                    } else {
+                        state.revalidate_module(mod_atom.as_str(), |_, _, _| {
+                            dreamvm_nif::imports::ImportTargetStatus::ModuleNotLoaded
+                        });
+                    }
+                }
             }
             Some(Ok(atom("ok")))
         }

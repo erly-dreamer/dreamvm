@@ -16,8 +16,7 @@
 
 use dreamvm_nif::__private::Term;
 use dreamvm_nif::imports::{
-    BeamImportRegistration, ImportHost, ImportTargetStatus, dangling_imports, registered_imports,
-    revalidate_module, validate_registered_imports,
+    BeamImportRegistration, ImportHost, ImportTargetStatus, NativeImportState, registered_imports,
 };
 use dreamvm_nif::{ImportError, TermRef, beam_module, encode_to_term};
 
@@ -115,9 +114,10 @@ fn imports_reach_the_inventory_set() {
 
 #[test]
 fn boot_validation_walks_the_real_inventory() {
+    let state = NativeImportState::new(false);
     // Oracle: `arith:add/2` is exported, `arith:double/1` was dropped, and any
     // other module (from a sibling test's imports, if linked) is not loaded.
-    let report = validate_registered_imports(|m, f, a| match (m, f, a) {
+    let report = state.validate_registered_imports(|m, f, a| match (m, f, a) {
         ("arith", "add", 2) => ImportTargetStatus::Ok,
         ("arith", "double", 1) => ImportTargetStatus::MissingExport,
         ("arith", _, _) => ImportTargetStatus::MissingExport,
@@ -132,17 +132,23 @@ fn boot_validation_walks_the_real_inventory() {
         "double must be in the missing list"
     );
     // The dangling table now reflects the missing set.
-    assert!(dangling_imports().iter().any(|r| r.function == "double"));
+    assert!(
+        state
+            .dangling_imports()
+            .iter()
+            .any(|r| r.function == "double")
+    );
 }
 
 #[test]
 fn reload_recheck_moves_a_target_in_and_out_of_dangling() {
+    let state = NativeImportState::new(false);
     // Start from a clean, all-exported baseline so the table is empty for arith.
-    validate_registered_imports(|_, _, _| ImportTargetStatus::Ok);
-    assert!(!dangling_imports().iter().any(|r| r.module == "arith"));
+    state.validate_registered_imports(|_, _, _| ImportTargetStatus::Ok);
+    assert!(!state.dangling_imports().iter().any(|r| r.module == "arith"));
 
     // A breaking reload of `arith` drops `double/1`: it lands in the table.
-    let now_dangling = revalidate_module("arith", |_, f, _| {
+    let now_dangling = state.revalidate_module("arith", |_, f, _| {
         if f == "double" {
             ImportTargetStatus::MissingExport
         } else {
@@ -150,10 +156,43 @@ fn reload_recheck_moves_a_target_in_and_out_of_dangling() {
         }
     });
     assert!(now_dangling.iter().any(|r| r.function == "double"));
-    assert!(dangling_imports().iter().any(|r| r.function == "double"));
+    assert!(
+        state
+            .dangling_imports()
+            .iter()
+            .any(|r| r.function == "double")
+    );
 
     // A fixing reload restores `double/1`: it leaves the table.
-    let now_dangling = revalidate_module("arith", |_, _, _| ImportTargetStatus::Ok);
+    let now_dangling = state.revalidate_module("arith", |_, _, _| ImportTargetStatus::Ok);
     assert!(now_dangling.is_empty());
-    assert!(!dangling_imports().iter().any(|r| r.function == "double"));
+    assert!(
+        !state
+            .dangling_imports()
+            .iter()
+            .any(|r| r.function == "double")
+    );
+}
+
+#[test]
+fn diagnostics_and_strict_mode_are_isolated_between_vm_states() {
+    let vm_a = NativeImportState::new(true);
+    let vm_b = NativeImportState::new(false);
+
+    vm_a.revalidate_module("arith", |_, f, _| {
+        if f == "double" {
+            ImportTargetStatus::MissingExport
+        } else {
+            ImportTargetStatus::Ok
+        }
+    });
+
+    assert!(vm_a.strict_imports());
+    assert!(!vm_b.strict_imports());
+    assert!(
+        vm_a.dangling_imports()
+            .iter()
+            .any(|r| r.function == "double")
+    );
+    assert!(vm_b.dangling_imports().is_empty());
 }

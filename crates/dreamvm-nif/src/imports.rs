@@ -17,13 +17,12 @@
 //!   in-scheduler `Env` host) implements: it runs the MFA and hands back the raw
 //!   outcome term. Kept `Term`-typed and `#[doc(hidden)]` (an implementor seam,
 //!   like `BifProcess`); authors never name it.
-//! - The boot + reload validation contract ([`validate_registered_imports`],
-//!   [`revalidate_module`], the [dangling-imports table](dangling_imports),
-//!   [`set_strict_imports`]) -- BEAM-parity failure (a reload can drop an
-//!   export; callers get `undef` at call time) plus the tooling OTP never had.
+//! - [`NativeImportState`] -- one VM's boot/reload diagnostics and strict-mode
+//!   posture. The link-time registration inventory remains process-wide and
+//!   immutable; mutable validation results never do.
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
 
 use crate::__private::Term;
 use crate::{BeamException, ConvError};
@@ -224,6 +223,178 @@ pub struct ImportBootReport {
     pub deferred: Vec<&'static BeamImportRegistration>,
 }
 
+/// A strict import-validation failure for one module load.
+///
+/// The attempted module generation is not made visible. `missing` names every
+/// linked Rust import that generation would break, giving loaders enough
+/// structure to render an actionable error or build a BEAM error term.
+#[derive(Debug, Clone)]
+pub struct StrictImportViolation {
+    /// Module whose attempted generation failed validation.
+    pub module: String,
+    /// Imported exports absent from the attempted generation.
+    pub missing: Vec<&'static BeamImportRegistration>,
+}
+
+impl std::fmt::Display for StrictImportViolation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "strict native import validation rejected {}: ",
+            self.module
+        )?;
+        for (index, reg) in self.missing.iter().enumerate() {
+            if index > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{}:{}/{}", reg.module, reg.function, reg.arity)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for StrictImportViolation {}
+
+/// Mutable native-import diagnostics owned by one VM.
+///
+/// Registration records are immutable link-time inventory entries. This state
+/// stores only the VM-dependent result of checking those records against one
+/// code server, plus that VM's strict reload posture.
+pub struct NativeImportState {
+    dangling: Mutex<Vec<&'static BeamImportRegistration>>,
+    strict: AtomicBool,
+}
+
+impl NativeImportState {
+    /// Construct empty diagnostics with an explicit strict-mode posture.
+    pub fn new(strict: bool) -> Self {
+        Self {
+            dangling: Mutex::new(Vec::new()),
+            strict: AtomicBool::new(strict),
+        }
+    }
+
+    /// Construct a VM's state from `DREAM_STRICT_IMPORTS` (`1` or `true`).
+    ///
+    /// Call once while constructing the VM. Later environment changes do not
+    /// mutate an existing runtime.
+    pub fn from_env() -> Self {
+        let strict = std::env::var("DREAM_STRICT_IMPORTS")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        Self::new(strict)
+    }
+
+    /// Validate every linked import against this VM's export oracle.
+    pub fn validate_registered_imports(
+        &self,
+        oracle: impl Fn(&str, &str, u32) -> ImportTargetStatus,
+    ) -> ImportBootReport {
+        let mut report = ImportBootReport::default();
+        let mut dangling = Vec::new();
+        for reg in registered_imports() {
+            match oracle(reg.module, reg.function, reg.arity) {
+                ImportTargetStatus::Ok => {}
+                ImportTargetStatus::MissingExport => {
+                    report.missing.push(reg);
+                    dangling.push(reg);
+                }
+                ImportTargetStatus::ModuleNotLoaded => report.deferred.push(reg),
+            }
+        }
+        *self.dangling.lock().expect("native import state poisoned") = dangling;
+        report
+    }
+
+    /// Revalidate imports targeting `module` and update this VM's diagnostics.
+    pub fn revalidate_module(
+        &self,
+        module: &str,
+        oracle: impl Fn(&str, &str, u32) -> ImportTargetStatus,
+    ) -> Vec<&'static BeamImportRegistration> {
+        let now_dangling = missing_for_module(module, oracle);
+        self.replace_module_diagnostics(module, &now_dangling);
+        now_dangling
+    }
+
+    /// Validate an attempted module generation under this VM's strict posture.
+    ///
+    /// Strict rejection leaves existing diagnostics unchanged because the old
+    /// generation remains active. Warn-mode accepts the generation and updates
+    /// diagnostics to describe it.
+    pub fn validate_module_reload(
+        &self,
+        module: &str,
+        oracle: impl Fn(&str, &str, u32) -> ImportTargetStatus,
+    ) -> Result<Vec<&'static BeamImportRegistration>, StrictImportViolation> {
+        let now_dangling = self.check_module_reload(module, oracle)?;
+        self.record_module_reload(module, &now_dangling);
+        Ok(now_dangling)
+    }
+
+    /// Check an attempted generation without changing diagnostics.
+    ///
+    /// Batch loaders use this for every member before committing any member,
+    /// then call [`Self::record_module_reload`] after the batch is accepted.
+    pub fn check_module_reload(
+        &self,
+        module: &str,
+        oracle: impl Fn(&str, &str, u32) -> ImportTargetStatus,
+    ) -> Result<Vec<&'static BeamImportRegistration>, StrictImportViolation> {
+        let now_dangling = missing_for_module(module, oracle);
+        if self.strict_imports() && !now_dangling.is_empty() {
+            return Err(StrictImportViolation {
+                module: module.to_owned(),
+                missing: now_dangling,
+            });
+        }
+        Ok(now_dangling)
+    }
+
+    /// Record diagnostics for a generation already accepted by a batch load.
+    pub fn record_module_reload(
+        &self,
+        module: &str,
+        now_dangling: &[&'static BeamImportRegistration],
+    ) {
+        self.replace_module_diagnostics(module, now_dangling);
+    }
+
+    /// Imports currently missing from loaded modules in this VM.
+    pub fn dangling_imports(&self) -> Vec<&'static BeamImportRegistration> {
+        self.dangling
+            .lock()
+            .expect("native import state poisoned")
+            .clone()
+    }
+
+    /// Set this VM's strict reload posture.
+    pub fn set_strict_imports(&self, on: bool) {
+        self.strict.store(on, Ordering::Relaxed);
+    }
+
+    /// Whether this VM refuses a module generation that breaks a linked import.
+    pub fn strict_imports(&self) -> bool {
+        self.strict.load(Ordering::Relaxed)
+    }
+
+    fn replace_module_diagnostics(
+        &self,
+        module: &str,
+        now_dangling: &[&'static BeamImportRegistration],
+    ) {
+        let mut table = self.dangling.lock().expect("native import state poisoned");
+        table.retain(|reg| reg.module != module);
+        table.extend(now_dangling.iter().copied());
+    }
+}
+
+impl Default for NativeImportState {
+    fn default() -> Self {
+        Self::new(false)
+    }
+}
+
 impl ImportBootReport {
     /// Whether boot should FAIL: there is at least one target in a LOADED module
     /// that is missing (`06-imports.md` boot check).
@@ -241,40 +412,11 @@ impl ImportBootReport {
 /// report's `missing` list (boot fails); a `deferred` (module-not-loaded) target
 /// is warned and re-checked at its first load. On return the dangling table
 /// reflects exactly the loaded-but-missing set.
-pub fn validate_registered_imports(
-    oracle: impl Fn(&str, &str, u32) -> ImportTargetStatus,
-) -> ImportBootReport {
-    let mut report = ImportBootReport::default();
-    let mut dangling = Vec::new();
-    for reg in registered_imports() {
-        match oracle(reg.module, reg.function, reg.arity) {
-            ImportTargetStatus::Ok => {}
-            ImportTargetStatus::MissingExport => {
-                report.missing.push(reg);
-                dangling.push(reg);
-            }
-            ImportTargetStatus::ModuleNotLoaded => report.deferred.push(reg),
-        }
-    }
-    *dangling_table().lock().unwrap() = dangling;
-    report
-}
-
-/// Re-check the registered imports that TARGET `module` after it (re)loads (the
-/// per-module reload re-check, `06-imports.md`). Cheap: only imports naming
-/// `module` are touched. Returns the now-dangling subset (loaded-but-missing)
-/// and updates the dangling table: a now-present target is removed, a now-missing
-/// one added.
-///
-/// The caller decides the posture from the return value + [`strict_imports`]:
-/// WARN (default -- a rolling deploy may update the caller in the same wave) or
-/// REFUSE (strict). This function does neither; it only reports and records.
-pub fn revalidate_module(
+fn missing_for_module(
     module: &str,
     oracle: impl Fn(&str, &str, u32) -> ImportTargetStatus,
 ) -> Vec<&'static BeamImportRegistration> {
     let mut now_dangling = Vec::new();
-    let mut table = dangling_table().lock().unwrap();
     for reg in registered_imports() {
         if reg.module != module {
             continue;
@@ -283,60 +425,11 @@ pub fn revalidate_module(
             oracle(reg.module, reg.function, reg.arity),
             ImportTargetStatus::MissingExport
         );
-        let in_table = table.iter().any(|r| same_target(r, reg));
         if missing {
             now_dangling.push(reg);
-            if !in_table {
-                table.push(reg);
-            }
-        } else if in_table {
-            table.retain(|r| !same_target(r, reg));
         }
     }
     now_dangling
-}
-
-/// The imports whose target is CURRENTLY missing (loaded-but-absent) -- the
-/// stale-imports table. The `dreamvm:native_info` read seam: "will this reload
-/// break my native callers" is a queryable question, not a 3am discovery.
-pub fn dangling_imports() -> Vec<&'static BeamImportRegistration> {
-    dangling_table().lock().unwrap().clone()
-}
-
-fn dangling_table() -> &'static Mutex<Vec<&'static BeamImportRegistration>> {
-    static TABLE: OnceLock<Mutex<Vec<&'static BeamImportRegistration>>> = OnceLock::new();
-    TABLE.get_or_init(|| Mutex::new(Vec::new()))
-}
-
-fn same_target(a: &BeamImportRegistration, b: &BeamImportRegistration) -> bool {
-    a.module == b.module && a.function == b.function && a.arity == b.arity
-}
-
-// ---------------------------------------------------------------------------
-// STRICT mode
-// ---------------------------------------------------------------------------
-
-fn strict_flag() -> &'static AtomicBool {
-    static STRICT: OnceLock<AtomicBool> = OnceLock::new();
-    STRICT.get_or_init(|| {
-        // Seed from the environment so a CI/config flag needs no code change.
-        let on = std::env::var("DREAM_STRICT_IMPORTS")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
-        AtomicBool::new(on)
-    })
-}
-
-/// Set the STRICT-imports posture: when `true`, a breaking reload (a now-missing
-/// import target) is REFUSED rather than warned (`06-imports.md`). Default is
-/// WARN, seeded from `DREAM_STRICT_IMPORTS` (`1`/`true`).
-pub fn set_strict_imports(on: bool) {
-    strict_flag().store(on, Ordering::Relaxed);
-}
-
-/// Whether STRICT-imports mode is on (refuse a breaking reload vs warn).
-pub fn strict_imports() -> bool {
-    strict_flag().load(Ordering::Relaxed)
 }
 
 #[cfg(test)]
@@ -438,21 +531,20 @@ mod tests {
 
     #[test]
     fn dangling_table_round_trips_add_and_clear() {
-        // Directly exercise the shared table primitive the reload path drives.
-        *dangling_table().lock().unwrap() = vec![&RULES_POLICY];
-        assert_eq!(dangling_imports().len(), 1);
-        assert_eq!(dangling_imports()[0].function, "corridor_policy");
-        dangling_table().lock().unwrap().clear();
-        assert!(dangling_imports().is_empty());
+        let state = NativeImportState::new(false);
+        state.replace_module_diagnostics(RULES_POLICY.module, &[&RULES_POLICY]);
+        assert_eq!(state.dangling_imports().len(), 1);
+        assert_eq!(state.dangling_imports()[0].function, "corridor_policy");
+        state.replace_module_diagnostics(RULES_POLICY.module, &[]);
+        assert!(state.dangling_imports().is_empty());
     }
 
     #[test]
     fn strict_flag_toggles() {
-        let prior = strict_imports();
-        set_strict_imports(true);
-        assert!(strict_imports());
-        set_strict_imports(false);
-        assert!(!strict_imports());
-        set_strict_imports(prior);
+        let state = NativeImportState::new(false);
+        state.set_strict_imports(true);
+        assert!(state.strict_imports());
+        state.set_strict_imports(false);
+        assert!(!state.strict_imports());
     }
 }

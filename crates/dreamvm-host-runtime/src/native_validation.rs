@@ -1,7 +1,7 @@
 //! Boot-time validation for statically registered Rust/BEAM imports and app env.
 
 use dreamvm_nif::app_env::{AppEnvBootReport, AppEnvKeyStatus, validate_registered_app_env};
-use dreamvm_nif::imports::{ImportBootReport, ImportTargetStatus, validate_registered_imports};
+use dreamvm_nif::imports::{ImportBootReport, ImportTargetStatus};
 use dreamvm_sched::Scheduler;
 use dreamvm_term::{ReprView, Term};
 
@@ -24,13 +24,15 @@ pub struct NativeBootReport {
 /// This function only observes boot state. Module-load revalidation remains the
 /// code server's responsibility.
 pub fn validate_native_registrations(scheduler: &mut Scheduler) -> NativeBootReport {
-    let imports = validate_registered_imports(|module, function, arity| {
-        match scheduler.export_status(module, function, arity) {
-            Some(true) => ImportTargetStatus::Ok,
-            Some(false) => ImportTargetStatus::MissingExport,
-            None => ImportTargetStatus::ModuleNotLoaded,
-        }
-    });
+    let import_state = scheduler.native_import_state();
+    let imports =
+        import_state.validate_registered_imports(|module, function, arity| {
+            match scheduler.export_status(module, function, arity) {
+                Some(true) => ImportTargetStatus::Ok,
+                Some(false) => ImportTargetStatus::MissingExport,
+                None => ImportTargetStatus::ModuleNotLoaded,
+            }
+        });
 
     // Keep one consistent ac_tab snapshot for the inventory walk. The scheduler
     // always owns an inert controller placeholder, so a readable caller pid is

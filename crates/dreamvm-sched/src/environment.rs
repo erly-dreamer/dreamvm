@@ -49,6 +49,7 @@ use dreamvm_bif_ssl::SslHoBifTable;
 use dreamvm_code_server::{CodePath, CodeServer};
 use dreamvm_config::BootMode;
 use dreamvm_ets::{EtsBifTable, EtsHoBifTable, EtsRegistry};
+use dreamvm_nif::imports::NativeImportState;
 use dreamvm_persistent_term::PersistentTermTable as PtTable;
 use dreamvm_process::SpawnDefaultsStore;
 use dreamvm_resources::ResourceOwnerRegistry;
@@ -359,6 +360,12 @@ pub struct Environment {
     /// `Arc`, joining spawn-time application with stacktrace construction.
     pub spawn_defaults: Arc<SpawnDefaultsStore>,
 
+    /// Per-VM diagnostics and strict posture for linked native imports.
+    ///
+    /// The registration inventory is immutable process-wide data; validation
+    /// results depend on this VM's loaded modules and therefore live here.
+    pub native_imports: Arc<NativeImportState>,
+
     /// Per-VM lifecycle + trace registries (task #39 -- Phase 1.5).
     ///
     /// Holds the cookie store, `is_alive` override, live-node atom, and
@@ -635,6 +642,7 @@ impl Environment {
             code_path: Arc::new(RwLock::new(CodePath::new())),
             persistent_term_table: Arc::new(PtTable::new()),
             spawn_defaults: Arc::clone(&spawn_defaults),
+            native_imports: Arc::new(NativeImportState::from_env()),
             vm_registries,
             logging_backend,
             socket_delivery_registry: Arc::new(SocketDeliveryRegistry::new()),

@@ -1389,6 +1389,7 @@ impl Scheduler {
                     // halt site; the interp intercept consumes it within the slot.
                     halt_caller: false,
                     persistent_term_table: Some(Arc::clone(&self.env.persistent_term_table)),
+                    native_imports: Some(Arc::clone(&self.env.native_imports)),
                     running_slot: Some(running_slot),
                     scheduler_info: Some(SchedulerInfo {
                         // R5: the scheduler count is sourced from the runtime

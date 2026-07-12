@@ -72,7 +72,7 @@ impl Scheduler {
                 if let Some(dm) = already_dm
                     && not_in_dispatch
                 {
-                    self.register_module(dm);
+                    self.register_import_validated_module(&erl_atom, dm)?;
                 }
                 Ok(true)
             }
@@ -112,7 +112,7 @@ impl Scheduler {
                                 .unwrap()
                                 .lookup_current(&erl_atom);
                             if let Some(dm) = ok_dm {
-                                self.register_module(dm);
+                                self.register_import_validated_module(&erl_atom, dm)?;
                             }
                             Ok(true)
                         }
@@ -158,13 +158,32 @@ impl Scheduler {
                         .unwrap()
                         .lookup_current(&erl_atom);
                     if let Some(dm) = noload_dm {
-                        self.register_module(dm);
+                        self.register_import_validated_module(&erl_atom, dm)?;
                     }
                     Ok(true)
                 }
             }
             Err(dreamvm_code_server::CodeServerError::NoFile(_)) => Ok(false),
             Err(other) => Err(other.to_string()),
+        }
+    }
+
+    fn register_import_validated_module(
+        &mut self,
+        module_name: &erly_symbols::Atom,
+        module: Arc<dreamvm_ir::DreamModule>,
+    ) -> Result<(), String> {
+        match self.try_register_module(module) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                use dreamvm_code_server::purger::{OnLoadResult, PurgerState};
+                PurgerState::new().finish_after_on_load(
+                    module_name,
+                    OnLoadResult::Fail(error.to_string()),
+                    &mut self.env.code_server.lock().unwrap(),
+                );
+                Err(error.to_string())
+            }
         }
     }
 
