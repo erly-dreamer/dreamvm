@@ -116,14 +116,16 @@ impl std::error::Error for UnroutableDest {}
 pub enum CallError {
     /// The destination is not a local pid or locally registered name
     /// ([`UnroutableDest`]).
-    Unroutable,
+    Unroutable(UnroutableDest),
     /// The server was not a monitorable local process (`noproc`), or it exited
     /// mid-call carrying `reason` (the gen_call `DOWN`). The reason term is
     /// owned (detached off-heap).
     ServerDown(OffHeapTerm),
     /// The reply arrived but did not decode into `R::Reply` (a protocol
     /// mismatch -- the server answered a shape the caller does not expect).
-    Decode,
+    Decode(dreamvm_nif::ConvError),
+    /// The reply did not have the protocol shape required by the operation.
+    InvalidReply,
     /// The reply deadline elapsed with no reply and no `DOWN`.
     Timeout,
 }
@@ -131,15 +133,24 @@ pub enum CallError {
 impl std::fmt::Display for CallError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Unroutable => f.write_str("call destination is not routable from a fiber"),
+            Self::Unroutable(error) => write!(f, "call destination is not routable: {error}"),
             Self::ServerDown(reason) => write!(f, "call server exited: {reason:?}"),
-            Self::Decode => f.write_str("call reply did not match the expected protocol"),
+            Self::Decode(error) => write!(f, "call reply decode failed: {error}"),
+            Self::InvalidReply => f.write_str("call reply had an invalid protocol shape"),
             Self::Timeout => f.write_str("call timed out"),
         }
     }
 }
 
-impl std::error::Error for CallError {}
+impl std::error::Error for CallError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Unroutable(error) => Some(error),
+            Self::Decode(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 /// The fiber body's handle: its mailbox verbs.
 ///
@@ -353,12 +364,12 @@ impl<'y> Fiber<'y> {
     ) -> Result<R::Reply, CallError> {
         let server = self
             .local_dest_to_term(dest.into_dest())
-            .map_err(|UnroutableDest| CallError::Unroutable)?;
+            .map_err(CallError::Unroutable)?;
         let req = encode_owned_to_term(req);
         let reply = self.gen_call_raw(server, req, deadline)?;
         TermRef::new(&reply)
             .decode::<R::Reply>()
-            .map_err(|_| CallError::Decode)
+            .map_err(CallError::Decode)
     }
 
     /// The raw gen_call: wire out to `server` (a pid or registered-name atom
@@ -482,7 +493,7 @@ impl<'y> Fiber<'y> {
             Term::tuple2(group_tag, encode_owned_to_term(group)),
         );
         let reply = self.gen_call_raw(Term::atom(scope), req, deadline)?;
-        pg_snapshot(&reply).ok_or(CallError::Decode)
+        pg_snapshot(&reply).ok_or(CallError::InvalidReply)
     }
 
     /// Arm the PG kernel-mask bit for this fiber (parks one slot). Private:
@@ -513,7 +524,7 @@ impl<'y> Fiber<'y> {
 
 /// Extract pg's `{Ref, [Pids]}` subscribe snapshot into the subscription ref +
 /// the member pids. `None` on any unexpected shape (routes to
-/// [`CallError::Decode`]).
+/// [`CallError::InvalidReply`]).
 fn pg_snapshot(reply: &Term) -> Option<(Ref, Vec<Pid>)> {
     let ReprView::Tuple(elems) = reply.view() else {
         return None;

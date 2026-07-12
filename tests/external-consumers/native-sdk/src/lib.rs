@@ -162,6 +162,13 @@ mod tests {
         let decode = EvalError::Decode(ConvError::WrongType { expected: "integer" });
         assert!(decode.source().is_some_and(|error| error.is::<ConvError>()));
 
+        let fiber_decode = FiberCallError::Decode(ConvError::WrongType { expected: "tuple" });
+        assert!(
+            fiber_decode
+                .source()
+                .is_some_and(|error| error.is::<ConvError>())
+        );
+
         let resolve = ResolveError::Eval {
             module: "global".to_owned(),
             source: EvalError::Dispatch(EvalDispatchError::Full),
