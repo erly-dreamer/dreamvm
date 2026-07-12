@@ -22,6 +22,26 @@ defects and warts.
   traced request's chain breaks at a native RECEIVER. [severity:
   observability gap; owner: named C6 residual, likely rides E3]
 
+- **`erlang:trace/3` `receive` event is missing for native pids.** The
+  SEND side is verified target-agnostic and CLAIMED (E3:
+  `send_trace_fires_when_the_target_is_a_native_process` in
+  `dreamvm-sched/tests/trace_hooks.rs` -- the hook fires on the sender's
+  `send` opcode before the shared `deliver_send`). The RECEIVE side is
+  interp-only: `emit_recv_event` fires from the interpreter's
+  `op_remove_message` (`dreamvm-interp/src/lib.rs`), which native
+  receivers never run. A native process's message CONSUMPTION therefore
+  produces no `{trace, Pid, receive, Msg}`. The recv seams are the native
+  drive/recv sites (`RustProcessHost::drive_counted` in
+  `dreamvm-rust-process/src/host.rs`; the tier recv points in
+  `process_tier.rs` at `classify`); the honest fix routes an
+  `emit_recv_event` from the SCHEDULER-THREAD drive path (the async/thread
+  tiers recv off-thread, so a correct hook must marshal the event back to
+  a table-holding context, not emit cross-thread). The `:sys.trace`-style
+  "log every Delivery in/out" hook shares this seam (the single choke
+  point is `Delivery::classify` in `dreamvm-messaging/src/delivery.rs`).
+  [severity: observability gap; owner: E3 residual, pairs with the
+  seq_trace receive-side entry above]
+
 - **C1 non-trap teardown loses the exact exit reason at the
   RustProcess boundary.** A non-trapping native process killed by an
   exit signal observes only channel-close; the reason is applied

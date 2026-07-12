@@ -162,20 +162,31 @@ bridge routes through it -- raw `println!`/stderr from native code does
 NOT follow group-leader redirection (it is host stdout); the bridge is
 the blessed path for output that should behave like BEAM IO.
 
-## The operator's existing tools work (verify, then claim loudly)
+## The operator's existing tools work (verified, then claimed loudly)
 
-Two mechanisms are expected to be nearly free because native processes
-share the BEAM seams by construction; both are verified as part of the
-observability increment and then claimed as product:
+Two mechanisms are nearly free because native processes share the BEAM
+seams by construction; both were probed as part of the E3 observability
+increment:
 
-- **`erlang:trace/3` send/receive flags on native pids.** Message
-  tracing observes the mailbox seams, which native processes share
-  with BEAM processes -- `:dbg` on a Rust pid's message flow should
-  work with zero native-specific machinery (verify; add the recv-side
-  hook if one intercept is missing). The `:sys.trace`-style variant
-  (log every `Delivery` in/out) is a trivial recv-path hook with high
-  demo value: attach `:dbg` from a remote shell and watch a Rust
-  process's messages.
+- **`erlang:trace/3` `send` on native pids -- VERIFIED and CLAIMED.**
+  Message tracing observes the mailbox seams, which native processes
+  share with BEAM processes. The `send` hook fires on the SENDER's
+  `send` opcode, before the shared `deliver_send`, so it is
+  target-agnostic: `:dbg` on a message flow INTO a Rust pid works with
+  zero native-specific machinery. Proven by
+  `send_trace_fires_when_the_target_is_a_native_process`
+  (`dreamvm-sched/tests/trace_hooks.rs`): a bytecode sender with
+  `TRACE_SEND` at a native host produces `{trace, From, send, Msg,
+  NativePid}`.
+- **`erlang:trace/3` `receive` on native pids -- NOT YET (known
+  issue).** The receive event is emitted from the interpreter's
+  `op_remove_message`, which native receivers never run, so a native
+  process's message CONSUMPTION currently produces no `receive` event.
+  The `:sys.trace`-style variant (log every `Delivery` in/out) shares
+  the same missing recv-path seam. Both are filed in `known-issues.md`
+  with the drive-path hook seam (the honest fix routes an
+  `emit_recv_event` from the scheduler-thread drive path, since the
+  async/thread tiers recv off-thread).
 - **seq_trace continuity** (`04-messaging.md`): the token crosses the
   boundary invisibly, so seq-trace-based causal tooling sees one
   system.

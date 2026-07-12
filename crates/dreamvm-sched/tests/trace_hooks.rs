@@ -234,6 +234,106 @@ fn send_trace_event_emitted() {
     }
 }
 
+/// E3 verify-then-claim: `erlang:trace/3` `send` observes a message sent to a
+/// NATIVE Rust process with zero native-specific machinery. The send-trace hook
+/// fires on the SENDER's `send` opcode, before the shared `deliver_send`, so it
+/// is target-agnostic: whether the destination is a bytecode process or a native
+/// host pid, `{trace, From, send, Msg, To}` is emitted identically. This is the
+/// observability claim `08-observability.md` makes ("message tracing observes the
+/// mailbox seams, which native processes share with BEAM processes") -- proven,
+/// not assumed.
+///
+/// Setup: a native `Echo` host is the send TARGET; a bytecode sender with
+/// `TRACE_SEND` runs `trace_events:send_msg/2` at the native pid; a raw
+/// (never-scheduled) tracer accumulates the event. The `To` element must be the
+/// native pid.
+#[test]
+fn send_trace_fires_when_the_target_is_a_native_process() {
+    use dreamvm_rust_process::{RustProcess, spawn_rust_process};
+
+    /// A trivial native process; it only needs to exist as a send target.
+    struct Echo;
+    impl RustProcess for Echo {
+        fn handle_message(&mut self, msg: Term) -> Vec<Term> {
+            vec![msg]
+        }
+    }
+
+    let (mut sched, module) = build_sched_with_trace_events();
+
+    // The native host: a real pid in the same table, installed as a
+    // scheduler-driven native process.
+    let (native_pid, native_host) =
+        spawn_rust_process(Echo, SpawnOpts::default(), sched.process_table_mut());
+    sched.install_rust_host(Box::new(native_host), "test");
+    let native_term = Term::pid(dreamvm_term::Pid::new(native_pid.clone()));
+
+    // A raw tracer: never scheduled, so its mailbox accumulates the send event.
+    let tracer_pid = sched.process_table_mut().spawn(SpawnOpts::default());
+
+    // The bytecode sender targets the NATIVE pid.
+    let send_fn = sched.atom_table().intern("send_msg").expect("intern");
+    let sender_pid = sched.spawn(
+        module,
+        EntryPoint {
+            function: send_fn,
+            args: vec![native_term, Term::int(42)],
+        },
+        SpawnOpts::default(),
+    );
+    {
+        let proc = sched
+            .process_table_mut()
+            .get_mut(&sender_pid)
+            .expect("sender exists");
+        proc.flags.trace_flags |= trace_flags::TRACE_SEND;
+        proc.flags.tracer = Some(tracer_pid.clone());
+    }
+
+    // Drive until the sender exits; the send trace fires synchronously in its
+    // send opcode, so the event is in the raw tracer's mailbox by then.
+    for _ in 0..5_000 {
+        match sched.run_one() {
+            RunResult::Exited(pid, _, _) if pid == sender_pid => break,
+            RunResult::Exception(pid, err) if pid == sender_pid => {
+                panic!("sender raised exception: {err:?}");
+            }
+            _ => {}
+        }
+    }
+
+    let messages = sched
+        .process_table()
+        .get(&tracer_pid)
+        .expect("tracer exists")
+        .inbox
+        .peek_all();
+
+    let send_event = messages
+        .iter()
+        .find(|m| {
+            matches!(m.view(), ReprView::Tuple(e) if e.len() == 5
+                && matches!(e[2].view(), ReprView::Atom(a) if a.atom().as_str() == "send"))
+        })
+        .unwrap_or_else(|| {
+            panic!("a send trace event to the native pid must reach the tracer; got {messages:?}")
+        });
+
+    let ReprView::Tuple(elems) = send_event.view() else {
+        unreachable!("matched a 5-tuple")
+    };
+    assert!(
+        matches!(elems[3].view(), ReprView::Int(42)),
+        "the traced message payload must be 42; got {:?}",
+        elems[3]
+    );
+    assert!(
+        matches!(elems[4].view(), ReprView::Pid(p) if p.inner() == &native_pid),
+        "the send-trace `To` element must be the native pid; got {:?}",
+        elems[4]
+    );
+}
+
 // ---------------------------------------------------------------------------
 // recv trace: TRACE_RECEIVE
 // ---------------------------------------------------------------------------
