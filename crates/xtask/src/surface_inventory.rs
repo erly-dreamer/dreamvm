@@ -29,7 +29,7 @@
 //!    its owning subsystem. Doc-hidden macro plumbing is excluded.
 //!
 //!    The PRELUDE LAW is enforced here (`enforce_prelude_is_the_union`): the
-//!    prelude must be exactly the union of the tiered modules. A generator can
+//!    prelude must be exactly the union of non-internal modules. A generator can
 //!    only render what `lib.rs` exports, so surface a module exposes but the
 //!    prelude omits is invisible both to the page and to an author following the
 //!    documented `use dreamvm_native::prelude::*` -- which is precisely the gap
@@ -370,7 +370,7 @@ fn cross_check_against_registry(scanned: &[BeamVerb]) -> Result<(), String> {
     Ok(())
 }
 
-/// THE PRELUDE LAW: the prelude is exactly the union of the tiered modules.
+/// THE PRELUDE LAW: the prelude is exactly the union of non-internal modules.
 ///
 /// Not a convention -- a checked law. The generator can only render what
 /// `lib.rs` exports, so surface that a module exposes but the prelude omits is
@@ -379,15 +379,17 @@ fn cross_check_against_registry(scanned: &[BeamVerb]) -> Result<(), String> {
 /// prelude. That gap is exactly what this page exists to catch, so it is caught
 /// here rather than recorded per-item.
 ///
-/// Both directions fail: a module item missing from the prelude is unreachable
-/// surface; a prelude name no module exports is a name with no tier and no
-/// owning subsystem.
+/// Internal modules remain explicitly reachable but do not pollute the default
+/// application import. Both directions otherwise fail: an author item missing
+/// from the prelude is unreachable surface; a prelude name no author module
+/// exports has no tier or owning subsystem.
 fn enforce_prelude_is_the_union(
     modules: &[SdkModule],
     prelude: &BTreeSet<String>,
 ) -> Result<(), String> {
     let union: BTreeSet<&str> = modules
         .iter()
+        .filter(|m| m.tier != "internal")
         .flat_map(|m| &m.items)
         .map(|i| i.name.as_str())
         .collect();
@@ -408,9 +410,10 @@ fn enforce_prelude_is_the_union(
     }
 
     let mut msg = String::from(
-        "the prelude is not the union of the tiered modules (dreamvm-native/src/lib.rs).\n\
-         The prelude LAW: every item a tiered module exports, the prelude carries -- and \
-         nothing else.\n",
+        "the prelude is not the union of the non-internal modules \
+         (dreamvm-native/src/lib.rs).\n\
+         The prelude LAW: every item an author module exports, the prelude carries -- and \
+         nothing else. Internal modules require an explicit import.\n",
     );
     if !unreachable.is_empty() {
         let _ = write!(
@@ -572,6 +575,11 @@ fn flatten_use(tree: &syn::UseTree, origin: Option<&str>, out: &mut Vec<(String,
 fn render(verbs: &[BeamVerb], modules: &[SdkModule]) -> String {
     let mut s = String::new();
     let sdk_items: usize = modules.iter().map(|m| m.items.len()).sum();
+    let prelude_items: usize = modules
+        .iter()
+        .filter(|m| m.tier != "internal")
+        .map(|m| m.items.len())
+        .sum();
 
     let _ = writeln!(s, "{BANNER}");
     let _ = writeln!(s);
@@ -648,12 +656,11 @@ fn render(verbs: &[BeamVerb], modules: &[SdkModule]) -> String {
     let _ = writeln!(s);
     let _ = writeln!(
         s,
-        "**The prelude is exactly the union of these modules -- a checked law, not a\n\
-         convention.** `use dreamvm_native::prelude::*` names every one of the\n\
-         {sdk_items} items below, so there is no \"in prelude?\" column: the answer is\n\
-         always yes. Surface a module exports but the prelude omits would be\n\
-         unreachable by the documented path, which is the same as not shipping it --\n\
-         `cargo xtask surface-inventory` fails if the two ever diverge."
+        "**The prelude is exactly the union of the non-internal modules -- a checked\n\
+         law, not a convention.** `use dreamvm_native::prelude::*` names the\n\
+         {prelude_items} ordinary author items below. Internal modules remain available\n\
+         through explicit imports. `cargo xtask surface-inventory` fails if either set\n\
+         drifts."
     );
     let _ = writeln!(s);
 
@@ -894,11 +901,21 @@ mod tests {
         ns.iter().map(|s| (*s).to_string()).collect()
     }
 
-    /// The law holds when the prelude carries exactly what the modules export.
+    /// The law holds when the prelude carries exactly what author modules export.
     #[test]
     fn prelude_law_holds_when_prelude_is_the_union() {
         let mods = vec![module(&["Node", "CallError"])];
         assert!(enforce_prelude_is_the_union(&mods, &names(&["Node", "CallError"])).is_ok());
+    }
+
+    #[test]
+    fn prelude_law_keeps_internal_modules_explicit() {
+        let author = module(&["Node"]);
+        let mut host = module(&["Scheduler", "spawn_gen_server"]);
+        host.name = "host".into();
+        host.tier = "internal".into();
+
+        assert!(enforce_prelude_is_the_union(&[author, host], &names(&["Node"])).is_ok());
     }
 
     /// The gap that motivated the law: `Node` is exported by the `process` module

@@ -31,17 +31,11 @@ through `dreamvm_native::prelude::*`:
 - **env** (from `dreamvm-bif-traits`): `Env`, `BifEnv`, and the
   suspend poles (`CanSuspend` / `NoSuspend`, and the governing `Pole`
   / `IsSuspendable` traits).
-- **process homes** (from `dreamvm-host-runtime` + the erly cores):
-  the TYPED callback surface (`TypedGenServer` + `spawn_typed_gen_server`,
-  `calls!`, `HandleCall`, `TypedCallReply`, and `TypedAction`, the surface
-  most authors reach for), the raw `GenServer` behaviour trait and its
-  reply enums (`CallReply` / `CastReply` / `InfoReply` / `ContinueReply`
-  / `SysReply`) with `spawn_gen_server` underneath, `spawn_supervisor`,
-  `GenServerError`, the receive-timeout leg (`Timeout` / `TimeoutTimer` /
-  `TimerVerdict`), `SystemMessage`, `GenCallEnvelope`, the supervisor
-  spec vocabulary (`ChildSpec` / `RestartStrategy` / `ChildFactory` /
-  `SupervisedChildSpec` / `ChildSpawnError`), and the identity + term
-  types the C1 host API speaks (`Atom`, `Pid`, `EtfTerm`).
+- **process homes** (from `dreamvm-host-runtime`): `Node`,
+  `TypedGenServer`, `calls!`, `HandleCall`, `TypedCallReply`, and
+  `TypedAction`, plus the async, fiber, and bounded-thread process APIs.
+  Scheduler-level gen_server and supervisor integration is available through
+  the explicit `dreamvm_native::host` namespace, not the prelude.
 - **resources** (via `dreamvm-nif`'s re-exports): `Resource`, the
   `#[resource]` attribute macro, `OnOwnerDown`.
 
@@ -70,21 +64,13 @@ runtime-implementor traits (`BifProcess`, `SchedulingPolicy`,
 `ExportLookup`) stay out -- they are seams for the runtime and the
 `#[bif]` macro, not for a service author.
 
-## The embedding boundary (a deliberate curation edge)
+## The low-level host boundary
 
-`spawn_gen_server` / `spawn_supervisor` are the C1-era spawn API, and
-they take a raw `&mut Scheduler` (the supervisor's `ChildFactory` is
-literally `Fn(&mut Scheduler) -> Result<Pid, ChildSpawnError>`). That
-scheduler/runtime bootstrap is the EMBEDDER's surface, not the
-service author's: in a test it comes from `dreamvm-test`, and in
-production it will come from the `Node` handle (C3) once the
-persistent-headless-boot seam lands (`docs/rust-interop/07-assembly.md`,
-"protocol assertions ... land WITH the persistent-headless-boot
-seam"). `Scheduler` and `ChildSpawnError` are re-exported (a
-`ChildFactory`'s signature cannot be NAMED without them), but the SDK
-does not pretend to own VM construction; the one-dependency story is
-about the AUTHORING surface (define your service + protocol types +
-codec), which is complete.
+Normal applications spawn services through `Node`. Free spawn functions that
+take `&mut Scheduler` and a Tokio runtime handle live under
+`dreamvm_native::host`, alongside the complete callback and supervisor
+vocabulary their signatures require. This keeps runtime-host machinery
+available without suggesting it is the ordinary application path.
 
 ## Typed and raw services
 
@@ -92,14 +78,14 @@ codec), which is complete.
 values, update the service through `&mut self`, and return a typed reply or
 action. `calls![Get, Put]` and one `HandleCall<R>` implementation per request
 preserve each request's associated reply type. Rust callers pass a constructed
-service value to `spawn_typed_gen_server`. BEAM-spawnable services instead
+service value to `Node::spawn_typed_gen_server`. BEAM-spawnable services instead
 provide an explicit fallible init-term constructor when invoking
 `register_native_typed_gen_server!`. A call-only service uses `NoMessage` for
 its cast and info protocols and omits those callbacks.
 
-The raw `GenServer` layer remains available for direct `EtfTerm` and
-`GenCallEnvelope` access. Both layers use the same gen_server lifecycle and
-wire protocol.
+The `host::GenServer` layer remains available for direct `EtfTerm` and
+`GenCallEnvelope` access. Both layers use the same gen_server lifecycle and wire
+protocol.
 
 ## Layering
 

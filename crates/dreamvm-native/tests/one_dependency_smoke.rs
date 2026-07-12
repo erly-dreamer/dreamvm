@@ -1,20 +1,17 @@
-//! C3b one-dependency proof: a native author reaches the WHOLE surface through
-//! a single `dreamvm-native` dependency.
+//! One-dependency proof for the Rust SDK.
 //!
 //! Two proofs:
 //!
-//! 1. `author_surface` -- every author-facing type / trait / derive / spawn
-//!    entry point is NAMED using ONLY `dreamvm_native::prelude`. If the curated
-//!    prelude ever drops a piece an author needs, this stops compiling. This is
-//!    the true "one dependency is enough" gate: the module glob-imports the
-//!    prelude and nothing else.
+//! 1. `author_surface` names the ordinary application surface using only
+//!    `dreamvm_native::prelude`. `raw_surface` separately proves the explicit
+//!    scheduler-level namespace is complete.
 //!
-//! 2. `end_to_end` -- a `GenServer` service DEFINED with only prelude imports,
-//!    SPAWNED through the `Node` handle, and CALLED with `Node::call_blocking`.
+//! 2. `end_to_end` spawns typed, raw, and async services through `Node` and
+//!    calls them with `Node::call_blocking`.
 //!    The embedder's surface is now the persistent-Vm facade
 //!    (`dreamvm_test::LiveVm`, the ONE dev-dependency) + the prelude's `Node`:
 //!    no hand-rolled `Scheduler` bootstrap, no `$gen_call` term construction (the
-//!    v0.8 C3 collapse). The AUTHOR's code names nothing but the prelude.
+//!    v0.8 C3 collapse).
 
 // ===========================================================================
 // Proof 1: the author surface is nameable from the prelude alone.
@@ -87,34 +84,15 @@ mod author_surface {
     fn names_pole<S: Pole>() {}
     fn names_is_suspendable<S: IsSuspendable>() {}
 
-    // --- process homes: the gen_server + supervisor spawn surface and its
-    //     companion types (the erly cores the C1 host API speaks). ---
-    type NamesGenServerError<E> = GenServerError<E>;
-    type NamesCallReply<S> = CallReply<S>;
-    type NamesCastReply<S> = CastReply<S>;
-    type NamesInfoReply<S> = InfoReply<S>;
-    type NamesContinueReply<S> = ContinueReply<S>;
-    type NamesSysReply<S> = SysReply<S>;
-    // C2b: the typed callback boundary (the two-term-worlds close).
+    // --- typed services and native process homes. ---
     fn names_typed_gen_server<T: TypedGenServer>() {}
     fn names_typed_call_handler<R: Request, T: HandleCall<R>>() {}
     type NamesTypedCalls = calls![super::end_to_end::AddPair, super::end_to_end::ReadTotal];
     type NamesTypedCallReply<R> = TypedCallReply<R>;
     type NamesTypedAction = TypedAction;
-    type NamesTimeout = Timeout;
-    type NamesTimeoutTimer = TimeoutTimer;
-    type NamesTimerVerdict = TimerVerdict;
-    type NamesSystemMessage = SystemMessage;
-    type NamesGenCallEnvelope = GenCallEnvelope;
     type NamesEtfTerm = EtfTerm;
     type NamesAtom = Atom;
     type NamesPid = Pid;
-    type NamesScheduler = Scheduler;
-    type NamesChildSpec = ChildSpec;
-    type NamesRestartStrategy = RestartStrategy;
-    type NamesChildFactory = ChildFactory;
-    type NamesChildSpawnError = ChildSpawnError;
-    type NamesSupervisedChildSpec = SupervisedChildSpec;
 
     // D1/D2: the async + thread process tiers (the bare, non-gen_server homes).
     type NamesProcessSpec = ProcessSpec;
@@ -130,15 +108,6 @@ mod author_surface {
     type NamesFiber<'y> = Fiber<'y>;
     type NamesDeadline = Deadline;
     type NamesFiberRecvTimeout = FiberRecvTimeout;
-
-    fn names_spawn_entry_points() {
-        // `spawn_supervisor` is a concrete fn item -- binding it proves the
-        // symbol resolves through the prelude. (`spawn_gen_server` is exercised
-        // for real in `end_to_end` below.)
-        let _sup = spawn_supervisor;
-        let _gs = spawn_gen_server::<super::end_to_end::Counter>;
-        let _tgs = spawn_typed_gen_server::<super::end_to_end::TypedCounter>;
-    }
 
     // --- resources: the handle + the owner-down hook. ---
     // E7: the embedded-mode gateway (rung 1, headless).
@@ -166,11 +135,51 @@ mod author_surface {
     type NamesTypedTableError = TypedTableError;
 }
 
+// Low-level host integration remains complete, but requires an explicit import
+// instead of arriving through the ordinary author prelude.
+mod raw_surface {
+    #![allow(dead_code, unused_imports, type_alias_bounds)]
+
+    use dreamvm_native::host::*;
+
+    type NamesGenServerError<E> = GenServerError<E>;
+    type NamesCallReply<S> = CallReply<S>;
+    type NamesCastReply<S> = CastReply<S>;
+    type NamesInfoReply<S> = InfoReply<S>;
+    type NamesContinueReply<S> = ContinueReply<S>;
+    type NamesSysReply<S> = SysReply<S>;
+    type NamesTimeout = Timeout;
+    type NamesTimeoutTimer = TimeoutTimer;
+    type NamesTimerVerdict = TimerVerdict;
+    type NamesSystemMessage = SystemMessage;
+    type NamesGenCallEnvelope = GenCallEnvelope;
+    type NamesScheduler = Scheduler;
+    type NamesChildSpec = ChildSpec;
+    type NamesRestartStrategy = RestartStrategy;
+    type NamesRestartType = RestartType;
+    type NamesShutdown = Shutdown;
+    type NamesChildType = ChildType;
+    type NamesModules = Modules;
+    type NamesAutoShutdown = AutoShutdown;
+    type NamesChildFactory = ChildFactory;
+    type NamesChildSpawnError = ChildSpawnError;
+    type NamesSupervisedChildSpec = SupervisedChildSpec;
+    type NamesSupervisorSpec = SupervisorSpec;
+
+    fn names_spawn_entry_points() {
+        let _sup = spawn_supervisor;
+        let _gs = spawn_gen_server::<super::end_to_end::Counter>;
+        let _tgs = spawn_typed_gen_server::<super::end_to_end::TypedCounter>;
+    }
+}
+
 // ===========================================================================
 // Proof 2: define + spawn + call a gen_server, author code prelude-only.
 // ===========================================================================
 mod end_to_end {
-    // The AUTHOR's imports: only the prelude.
+    // Typed services use the ordinary prelude. The raw callback proof opts in
+    // to the scheduler-level namespace explicitly.
+    use dreamvm_native::host::*;
     use dreamvm_native::prelude::*;
 
     /// A counter service: `get` -> current value, `{add, N}` -> new value.
