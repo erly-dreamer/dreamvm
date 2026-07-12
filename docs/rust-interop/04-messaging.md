@@ -330,11 +330,11 @@ erly's core classify) rides the host-runtime lane.
 ## Typed services
 
 `dreamvm-host-runtime::TypedGenServer` lets a Rust service use the same
-`Request` protocol as its callers. The service value owns its state;
-`handle_call`, `handle_cast`, and `handle_info` update it through
-`&mut self`. Callbacks return `TypedCallReply<R::Reply>` or
-`TypedAction`, so state does not have to be passed into and back out of
-every callback.
+request types as its callers. The service lists its calls with one type or
+`calls![Get, Put]`, then implements `HandleCall<R>` for each request. Every
+handler returns `TypedCallReply<R::Reply>`, so different operations retain
+their own reply types. The service value owns its state and callbacks update
+it through `&mut self`.
 
 `spawn_typed_gen_server(name, service)` takes an already constructed Rust
 value and adapts it to the ordinary raw gen_server host. Elixir
@@ -360,8 +360,9 @@ Typed deferred replies are not available yet. The adapter also pays an
 extra DREAM-to-ETF-to-DREAM conversion before codec decoding. Use the
 raw host for deferred replies or when that conversion matters.
 
-Proofs: `dreamvm-host-runtime/tests/typed_gen_server_roundtrip.rs` -- ONE
-`Add` protocol type serving (a) a native `Node::call` over `HeadlessVm`,
+Proofs: `dreamvm-host-runtime/tests/typed_gen_server_roundtrip.rs` --
+`Add` and `GetForeignCount` keep distinct reply types while serving (a) a
+native `Node::call` over `HeadlessVm`,
 (b) a raw wire `{'$gen_call', {From, Mref}, {add, A, B}}` (the Elixir
 stand-in, hand-built to prove a non-Rust caller reaches the typed
 service), and (c) a garbage call routing to `handle_foreign` un-replied

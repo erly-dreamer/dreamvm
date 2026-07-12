@@ -106,16 +106,9 @@ impl Counter {
 }
 
 impl TypedGenServer for Counter {
-    type Call = Ping;
+    type Calls = calls![Ping];
     type Cast = NoMessage;
     type Info = NoMessage;
-
-    fn handle_call(&mut self, request: Self::Call) -> TypedCallReply<Pong> {
-        self.calls += 1;
-        TypedCallReply::Reply(Pong {
-            sequence: request.sequence,
-        })
-    }
 
     fn handle_foreign(&mut self, _term: TermRef<'_>) -> TypedAction {
         TypedAction::Continue
@@ -123,6 +116,15 @@ impl TypedGenServer for Counter {
 
     fn inspect_state(&self) -> Option<&dyn Inspect> {
         Some(self)
+    }
+}
+
+impl HandleCall<Ping> for Counter {
+    fn handle_call(&mut self, request: Ping) -> TypedCallReply<Pong> {
+        self.calls += 1;
+        TypedCallReply::Reply(Pong {
+            sequence: request.sequence,
+        })
     }
 }
 

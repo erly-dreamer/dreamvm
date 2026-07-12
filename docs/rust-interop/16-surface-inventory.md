@@ -44,7 +44,7 @@ additive). Erlang-visible names are `dreamvm*` by the naming law.
 | `dreamvm:spawn_native/3` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_dist:connect_node/1` | `internal` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface -- `dreamvm-native` (99 items, 9 modules)
+## The Rust SDK surface -- `dreamvm-native` (101 items, 9 modules)
 
 `dreamvm-native` assembles its author surface from re-exports, so the
 crate an item comes FROM is the subsystem that owns it. Doc-hidden
@@ -52,7 +52,7 @@ macro plumbing is not part of this inventory.
 
 **The prelude is exactly the union of these modules -- a checked law, not a
 convention.** `use dreamvm_native::prelude::*` names every one of the
-99 items below, so there is no "in prelude?" column: the answer is
+101 items below, so there is no "in prelude?" column: the answer is
 always yes. Surface a module exports but the prelude omits would be
 unreachable by the documented path, which is the same as not shipping it --
 `cargo xtask surface-inventory` fails if the two ever diverge.
@@ -104,7 +104,7 @@ unreachable by the documented path, which is the same as not shipping it --
 | `Dream` | `dreamvm-host-runtime` |
 | `DreamConfig` | `dreamvm-host-runtime` |
 
-### `dreamvm_native::process` -- tier `experimental` (54 items)
+### `dreamvm_native::process` -- tier `experimental` (56 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -130,6 +130,7 @@ unreachable by the documented path, which is the same as not shipping it --
 | `GenCallEnvelope` | `erly-node-substrate` |
 | `GenServer` | `erly-genserver-core` |
 | `GenServerError` | `erly-genserver-core` |
+| `HandleCall` | `dreamvm-host-runtime` |
 | `InfoReply` | `erly-genserver-core` |
 | `NativeFiber` | `dreamvm-host-runtime` |
 | `NoMessage` | `dreamvm-host-runtime` |
@@ -156,6 +157,7 @@ unreachable by the documented path, which is the same as not shipping it --
 | `TypedAction` | `dreamvm-host-runtime` |
 | `TypedCallReply` | `dreamvm-host-runtime` |
 | `TypedGenServer` | `dreamvm-host-runtime` |
+| `calls` | `dreamvm-host-runtime` |
 | `register_native_fiber` | `dreamvm-host-runtime` |
 | `register_native_gen_server` | `dreamvm-host-runtime` |
 | `register_native_typed_gen_server` | `dreamvm-host-runtime` |

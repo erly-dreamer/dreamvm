@@ -463,8 +463,9 @@ sequences them.
   implementation. Server-side twin of C2's caller half; the SDK's
   process module re-exports both worlds honestly until this lands.
   STATUS 2026-07-11 LANDED: `dreamvm-host-runtime::typed_gen_server` --
-  `TypedGenServer` (decoded `handle_call` -> `TypedCallReply<R::Reply>`,
-  decoded `handle_cast` / `handle_info`, the REQUIRED `handle_foreign`
+  `TypedGenServer` (`calls![...]` + per-request `HandleCall<R>` ->
+  `TypedCallReply<R::Reply>`, decoded `handle_cast` / `handle_info`, the
+  REQUIRED `handle_foreign`
   open-world arm) + `spawn_typed_gen_server` as a thin `TypedAdapter<T>:
   GenServer` adapter over C1's `spawn_gen_server` (ADDITIVE; raw layer
   intact). Foreign call left un-replied via `CallReply::Defer`
@@ -474,7 +475,8 @@ sequences them.
   SDK prelude with the author-surface guard extended; the two-worlds
   note collapsed in the SDK scope doc + module docs. Proof:
   `typed_gen_server_roundtrip.rs` (native `Node::call` + raw-wire
-  `$gen_call` + garbage-to-`handle_foreign`, one `Add` type end to end).
+  `$gen_call` + garbage-to-`handle_foreign`, including request-specific reply
+  types).
   The service object now owns its state; callbacks use `&mut self` and
   return `TypedCallReply<R::Reply>` or `TypedAction` without threading
   state through every reply.

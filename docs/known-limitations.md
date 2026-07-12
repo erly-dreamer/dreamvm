@@ -82,9 +82,7 @@ The Rust SDK is active pre-1.0 work. Important current limits include:
 - scheduler fibers reject remote pids instead of routing distributed sends and
   calls;
 - some eval, import, and process-start errors still render BEAM exception terms
-  instead of preserving structured class and reason values;
-- every call variant in a typed service currently shares one reply type;
-  request-specific replies are not available yet.
+  instead of preserving structured class and reason values.
 
 The maintainer-level [Rust interop issue register](rust-interop/known-issues.md)
 contains the detailed evidence. The public surface remains subject to redesign

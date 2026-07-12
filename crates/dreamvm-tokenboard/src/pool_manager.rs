@@ -56,7 +56,7 @@
 
 use std::sync::atomic::{AtomicI64, Ordering};
 
-use dreamvm_host_runtime::{TypedAction, TypedCallReply, TypedGenServer};
+use dreamvm_host_runtime::{HandleCall, TypedAction, TypedCallReply, TypedGenServer};
 use dreamvm_messaging::Request;
 use dreamvm_nif::{Decode, Encode, TermRef};
 use erly_etf::Term as EtfTerm;
@@ -194,44 +194,9 @@ impl PoolManager {
 }
 
 impl TypedGenServer for PoolManager {
-    type Call = PoolCall;
+    type Calls = PoolCall;
     type Cast = PoolCast;
     type Info = PoolInfo;
-
-    fn handle_call(&mut self, request: PoolCall) -> TypedCallReply<PoolReply> {
-        match request {
-            // The admission gate. A refusal is a REPLY, not an exception: the
-            // caller is not wrong to ask, and OTP services answer "no" rather
-            // than killing their caller for asking at a busy moment.
-            PoolCall::Reserve(_bytes) if self.in_use >= self.capacity => {
-                TypedCallReply::Reply(PoolReply::AtCapacity)
-            }
-            // An admitted document arms the service's receive-timeout: OTP's
-            // `{reply, R, S, Timeout}`. A slot is out in the world now, so the
-            // service wants to notice if the world goes quiet.
-            PoolCall::Reserve(_bytes) => {
-                self.in_use += 1;
-                self.jobs_admitted += 1;
-                TypedCallReply::ReplyTimeout {
-                    reply: PoolReply::Reserved(self.in_use),
-                    after_ms: IDLE_TIMEOUT_MS,
-                }
-            }
-            PoolCall::Release => {
-                self.in_use = (self.in_use - 1).max(0);
-                TypedCallReply::Reply(PoolReply::Released(self.in_use))
-            }
-            PoolCall::Stats => TypedCallReply::Reply(PoolReply::Stats(
-                self.in_use,
-                self.capacity,
-                self.jobs_admitted,
-                self.incarnation,
-            )),
-            PoolCall::Timers => {
-                TypedCallReply::Reply(PoolReply::Timers(self.reaped, self.idle_timeouts))
-            }
-        }
-    }
 
     fn handle_cast(&mut self, msg: PoolCast) -> TypedAction {
         let PoolCast::Reset = msg;
@@ -273,6 +238,43 @@ impl TypedGenServer for PoolManager {
     /// makes in Elixir.
     fn handle_foreign(&mut self, _term: TermRef<'_>) -> TypedAction {
         TypedAction::Continue
+    }
+}
+
+impl HandleCall<PoolCall> for PoolManager {
+    fn handle_call(&mut self, request: PoolCall) -> TypedCallReply<PoolReply> {
+        match request {
+            // The admission gate. A refusal is a REPLY, not an exception: the
+            // caller is not wrong to ask, and OTP services answer "no" rather
+            // than killing their caller for asking at a busy moment.
+            PoolCall::Reserve(_bytes) if self.in_use >= self.capacity => {
+                TypedCallReply::Reply(PoolReply::AtCapacity)
+            }
+            // An admitted document arms the service's receive-timeout: OTP's
+            // `{reply, R, S, Timeout}`. A slot is out in the world now, so the
+            // service wants to notice if the world goes quiet.
+            PoolCall::Reserve(_bytes) => {
+                self.in_use += 1;
+                self.jobs_admitted += 1;
+                TypedCallReply::ReplyTimeout {
+                    reply: PoolReply::Reserved(self.in_use),
+                    after_ms: IDLE_TIMEOUT_MS,
+                }
+            }
+            PoolCall::Release => {
+                self.in_use = (self.in_use - 1).max(0);
+                TypedCallReply::Reply(PoolReply::Released(self.in_use))
+            }
+            PoolCall::Stats => TypedCallReply::Reply(PoolReply::Stats(
+                self.in_use,
+                self.capacity,
+                self.jobs_admitted,
+                self.incarnation,
+            )),
+            PoolCall::Timers => {
+                TypedCallReply::Reply(PoolReply::Timers(self.reaped, self.idle_timeouts))
+            }
+        }
     }
 }
 

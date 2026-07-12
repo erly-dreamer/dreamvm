@@ -33,7 +33,7 @@ through `dreamvm_native::prelude::*`:
   / `IsSuspendable` traits).
 - **process homes** (from `dreamvm-host-runtime` + the erly cores):
   the TYPED callback surface (`TypedGenServer` + `spawn_typed_gen_server`,
-  `TypedCallReply` and `TypedAction`, the surface
+  `calls!`, `HandleCall`, `TypedCallReply`, and `TypedAction`, the surface
   most authors reach for), the raw `GenServer` behaviour trait and its
   reply enums (`CallReply` / `CastReply` / `InfoReply` / `ContinueReply`
   / `SysReply`) with `spawn_gen_server` underneath, `spawn_supervisor`,
@@ -90,9 +90,10 @@ codec), which is complete.
 
 `TypedGenServer` speaks the codec. Its callbacks receive decoded protocol
 values, update the service through `&mut self`, and return a typed reply or
-action. Rust callers pass a constructed service value to
-`spawn_typed_gen_server`. BEAM-spawnable services instead provide an explicit
-fallible init-term constructor when invoking
+action. `calls![Get, Put]` and one `HandleCall<R>` implementation per request
+preserve each request's associated reply type. Rust callers pass a constructed
+service value to `spawn_typed_gen_server`. BEAM-spawnable services instead
+provide an explicit fallible init-term constructor when invoking
 `register_native_typed_gen_server!`. A call-only service uses `NoMessage` for
 its cast and info protocols and omits those callbacks.
 

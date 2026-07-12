@@ -20,7 +20,7 @@ use std::time::Duration;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
-    HeadlessVm, NoMessage, TypedAction, TypedCallReply, TypedGenServer,
+    HandleCall, HeadlessVm, NoMessage, TypedAction, TypedCallReply, TypedGenServer, calls,
     spawn_registered_typed_gen_server, spawn_typed_gen_server,
 };
 use dreamvm_messaging::Request;
@@ -69,6 +69,11 @@ struct Add {
     b: i64,
 }
 
+#[derive(Encode, Decode, Request, Clone)]
+#[term(tuple)]
+#[reply(i64)]
+struct GetForeignCount;
+
 /// The typed service, written against `Add` through the codec -- no
 /// `erly_etf::Term` in the callback bodies. State is the running foreign tally.
 struct Calc {
@@ -76,20 +81,25 @@ struct Calc {
 }
 
 impl TypedGenServer for Calc {
-    type Call = Add;
+    type Calls = calls![Add, GetForeignCount];
     type Cast = NoMessage;
     type Info = NoMessage;
 
-    fn handle_call(&mut self, req: Add) -> TypedCallReply<(i64, i64)> {
-        TypedCallReply::Reply((req.a + req.b, self.foreign_count))
-    }
-
-    /// The REQUIRED open-world arm: a term that decoded as none of the protocol.
-    /// Absorb it (bump the tally) and continue -- never crash. A foreign CALL is
-    /// left un-replied whatever we return here.
     fn handle_foreign(&mut self, _term: TermRef<'_>) -> TypedAction {
         self.foreign_count += 1;
         TypedAction::Continue
+    }
+}
+
+impl HandleCall<Add> for Calc {
+    fn handle_call(&mut self, req: Add) -> TypedCallReply<(i64, i64)> {
+        TypedCallReply::Reply((req.a + req.b, self.foreign_count))
+    }
+}
+
+impl HandleCall<GetForeignCount> for Calc {
+    fn handle_call(&mut self, _request: GetForeignCount) -> TypedCallReply<i64> {
+        TypedCallReply::Reply(self.foreign_count)
     }
 }
 
@@ -113,13 +123,9 @@ struct Session {
 }
 
 impl TypedGenServer for Session {
-    type Call = Add;
+    type Calls = Add;
     type Cast = Add;
     type Info = Add;
-
-    fn handle_call(&mut self, _req: Add) -> TypedCallReply<(i64, i64)> {
-        TypedCallReply::Reply((self.state.hits, 0))
-    }
 
     fn handle_cast(&mut self, _msg: Add) -> TypedAction {
         TypedAction::Continue
@@ -136,6 +142,12 @@ impl TypedGenServer for Session {
     // The one-line opt-in: render the derived-Inspect state for get_state.
     fn inspect_state(&self) -> Option<&dyn Inspect> {
         Some(&self.state)
+    }
+}
+
+impl HandleCall<Add> for Session {
+    fn handle_call(&mut self, _req: Add) -> TypedCallReply<(i64, i64)> {
+        TypedCallReply::Reply((self.state.hits, 0))
     }
 }
 
@@ -246,6 +258,10 @@ fn add_request(a: i64, b: i64) -> DreamTerm {
     ])
 }
 
+fn foreign_count_request() -> DreamTerm {
+    DreamTerm::tuple(vec![atom_term("get_foreign_count")])
+}
+
 /// Extract the `Sum` and `ForeignSoFar` from a `{Sum, Foreign}` reply tuple.
 fn sum_and_foreign(reply: &DreamTerm) -> (i64, i64) {
     let ReprView::Tuple(p) = reply.view() else {
@@ -294,6 +310,22 @@ fn raw_wire_gen_call_reaches_the_typed_service() {
         "the typed handle_call decoded {{add,20,22}} and summed"
     );
     assert_eq!(foreign, 0, "no foreign message seen yet");
+
+    let count_caller = spawn_caller(&mut sched);
+    let count_ref = ErlRef::new(atom(NODE), 0, &[2, 0, 0]).expect("ref");
+    send_gen_call(
+        &mut sched,
+        &pid,
+        &count_caller,
+        &count_ref,
+        foreign_count_request(),
+    );
+    let count = poll_reply(&mut sched, &count_caller, &count_ref, 400)
+        .expect("the second request type reaches the same service");
+    assert!(
+        matches!(count.view(), ReprView::Int(0)),
+        "the second route keeps its distinct integer reply"
+    );
 
     drop(rt);
 }
@@ -454,6 +486,12 @@ fn native_node_call_speaks_the_same_protocol() {
         .call_blocking(atom("calc"), Add { a: 100, b: 1 })
         .expect("second native call");
     assert_eq!(again, 101);
+
+    let foreign_count: i64 = vm
+        .node()
+        .call_blocking(atom("calc"), GetForeignCount)
+        .expect("a second request type with a distinct reply");
+    assert_eq!(foreign_count, 0);
 
     drop(vm);
     drop(rt);

@@ -720,10 +720,10 @@ fn decode_struct_body(
                 None => inits.push(dec),
             }
         }
-        let ctor = if matches!(fields, Fields::Named(_)) {
-            quote!( Self { #(#inits),* } )
-        } else {
-            quote!( Self( #(#inits),* ) )
+        let ctor = match fields {
+            Fields::Named(_) => quote!( Self { #(#inits),* } ),
+            Fields::Unnamed(_) => quote!( Self( #(#inits),* ) ),
+            Fields::Unit => quote!(Self),
         };
         Ok(quote! {
             let __elems = dreamvm_nif::__private::tuple_of_arity(__term, #arity)?;

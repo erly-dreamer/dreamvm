@@ -3,12 +3,19 @@ use dreamvm_native::prelude::*;
 #[derive(Clone, Debug, Decode, Encode, Request)]
 #[term(tuple)]
 #[reply(Count)]
-enum CounterRequest {
-    #[term(tuple)]
-    Increment {
-        by: u64,
-    },
-    Get,
+struct Increment {
+    by: u64,
+}
+
+#[derive(Clone, Debug, Decode, Encode, Request)]
+#[term(tuple)]
+#[reply(CurrentCount)]
+struct Get;
+
+#[derive(Clone, Debug, Decode, Encode, PartialEq, Eq)]
+#[term(tuple)]
+struct CurrentCount {
+    value: u64,
 }
 
 #[derive(Clone, Debug, Decode, Encode, PartialEq, Eq)]
@@ -22,24 +29,29 @@ struct Counter {
 }
 
 impl TypedGenServer for Counter {
-    type Call = CounterRequest;
+    type Calls = calls![Increment, Get];
     type Cast = NoMessage;
     type Info = NoMessage;
-
-    fn handle_call(&mut self, request: Self::Call) -> TypedCallReply<Count> {
-        match request {
-            CounterRequest::Increment { by } => self.value += by,
-            CounterRequest::Get => {}
-        }
-        TypedCallReply::Reply(Count { value: self.value })
-    }
 
     fn handle_foreign(&mut self, _term: TermRef<'_>) -> TypedAction {
         TypedAction::Continue
     }
 }
 
-fn run() -> Result<(Count, Count), Box<dyn std::error::Error>> {
+impl HandleCall<Increment> for Counter {
+    fn handle_call(&mut self, request: Increment) -> TypedCallReply<Count> {
+        self.value += request.by;
+        TypedCallReply::Reply(Count { value: self.value })
+    }
+}
+
+impl HandleCall<Get> for Counter {
+    fn handle_call(&mut self, _request: Get) -> TypedCallReply<CurrentCount> {
+        TypedCallReply::Reply(CurrentCount { value: self.value })
+    }
+}
+
+fn run() -> Result<(Count, CurrentCount), Box<dyn std::error::Error>> {
     // The headless profile is enough for native processes; no OTP code path is
     // needed until the application calls a BEAM module.
     let dream = Dream::start(DreamConfig::headless())?;
@@ -49,8 +61,8 @@ fn run() -> Result<(Count, Count), Box<dyn std::error::Error>> {
     // The service receives a normal BEAM pid. That same value is accepted by
     // the typed call API without an adapter or internal VM identity type.
     let pid = node.spawn_typed_gen_server(name, Counter { value: 0 })?;
-    let incremented = node.call_blocking(pid.clone(), CounterRequest::Increment { by: 42 })?;
-    let current = node.call_blocking(pid, CounterRequest::Get)?;
+    let incremented = node.call_blocking(pid.clone(), Increment { by: 42 })?;
+    let current = node.call_blocking(pid, Get)?;
 
     dream.stop();
     Ok((incremented, current))
@@ -70,7 +82,7 @@ mod tests {
     fn typed_counter_runs_through_the_public_sdk() {
         assert_eq!(
             run().expect("example runs"),
-            (Count { value: 42 }, Count { value: 42 })
+            (Count { value: 42 }, CurrentCount { value: 42 })
         );
     }
 }

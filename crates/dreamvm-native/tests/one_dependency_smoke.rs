@@ -97,6 +97,8 @@ mod author_surface {
     type NamesSysReply<S> = SysReply<S>;
     // C2b: the typed callback boundary (the two-term-worlds close).
     fn names_typed_gen_server<T: TypedGenServer>() {}
+    fn names_typed_call_handler<R: Request, T: HandleCall<R>>() {}
+    type NamesTypedCalls = calls![super::end_to_end::AddPair, super::end_to_end::ReadTotal];
     type NamesTypedCallReply<R> = TypedCallReply<R>;
     type NamesTypedAction = TypedAction;
     type NamesTimeout = Timeout;
@@ -234,11 +236,7 @@ mod end_to_end {
         n: i64,
     }
 
-    /// The C2b typed twin's protocol, written with NOTHING but the prelude:
-    /// `AddPair` is one `Request` protocol; `handle_call` receives the decoded
-    /// value and returns a typed reply; the REQUIRED `handle_foreign` arm
-    /// absorbs the open world. Proves the two-term-worlds close is reachable
-    /// one-dependency-only.
+    /// One operation in the typed service's call set. Its reply is an integer.
     #[derive(Encode, Decode, Request, Clone)]
     #[term(tuple)]
     #[reply(i64)]
@@ -247,19 +245,42 @@ mod end_to_end {
         pub b: i64,
     }
 
-    pub struct TypedCounter;
+    /// A second operation with a different reply type.
+    #[derive(Encode, Decode, Request, Clone)]
+    #[term(tuple)]
+    #[reply(Total)]
+    pub struct ReadTotal;
+
+    #[derive(Encode, Decode, PartialEq, Debug, Clone)]
+    pub struct Total {
+        pub value: i64,
+    }
+
+    pub struct TypedCounter {
+        total: i64,
+    }
 
     impl TypedGenServer for TypedCounter {
-        type Call = AddPair;
+        type Calls = calls![AddPair, ReadTotal];
         type Cast = NoMessage;
         type Info = NoMessage;
 
-        fn handle_call(&mut self, req: AddPair) -> TypedCallReply<i64> {
-            TypedCallReply::Reply(req.a + req.b)
-        }
-
         fn handle_foreign(&mut self, _term: TermRef<'_>) -> TypedAction {
             TypedAction::Continue
+        }
+    }
+
+    impl HandleCall<AddPair> for TypedCounter {
+        fn handle_call(&mut self, req: AddPair) -> TypedCallReply<i64> {
+            let sum = req.a + req.b;
+            self.total += sum;
+            TypedCallReply::Reply(sum)
+        }
+    }
+
+    impl HandleCall<ReadTotal> for TypedCounter {
+        fn handle_call(&mut self, _req: ReadTotal) -> TypedCallReply<Total> {
+            TypedCallReply::Reply(Total { value: self.total })
         }
     }
 
@@ -303,22 +324,25 @@ mod end_to_end {
         );
     }
 
-    // The typed twin over the SAME surface: the C2b service home reached
-    // through `Node::spawn_typed_gen_server`, called with the SAME `AddPair`
-    // `Request` type the service decodes -- one protocol definition end to end,
-    // prelude + dreamvm-test only.
+    // The typed twin over the same surface. Its call set proves that two
+    // Request types with different replies route through the prelude alone.
     #[test]
     fn a_prelude_defined_typed_gen_server_answers_a_real_gen_server_call() {
         let vm = dreamvm_test::LiveVm::headless();
         let node = vm.node().clone();
 
-        node.spawn_typed_gen_server(atom("typed_counter"), TypedCounter)
+        node.spawn_typed_gen_server(atom("typed_counter"), TypedCounter { total: 0 })
             .expect("spawn typed counter through the Node");
 
         assert_eq!(
             node.call_blocking(atom("typed_counter"), AddPair { a: 20, b: 22 })
                 .expect("add pair"),
             42_i64
+        );
+        assert_eq!(
+            node.call_blocking(atom("typed_counter"), ReadTotal)
+                .expect("read total"),
+            Total { value: 42 }
         );
     }
 

@@ -117,8 +117,8 @@ pub use dreamvm_sched::ChildSpawnError;
 // Typed services use the codec while retaining the raw gen_server lifecycle and
 // wire protocol.
 pub use typed_gen_server::{
-    CastReply, InfoReply, NoMessage, TypedAction, TypedCallReply, TypedGenServer,
-    spawn_registered_typed_gen_server, spawn_typed_gen_server,
+    CallCons, CallSet, CastReply, HandleCall, InfoReply, NoMessage, TypedAction, TypedCallReply,
+    TypedGenServer, spawn_registered_typed_gen_server, spawn_typed_gen_server,
 };
 // v0.8 C1 (supervisor half): run an OTP supervisor tree over Rust gen_server
 // services via the scheduler child-spawn seam.

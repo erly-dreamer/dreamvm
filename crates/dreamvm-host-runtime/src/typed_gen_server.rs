@@ -111,6 +111,93 @@ impl Decode for NoMessage {
     }
 }
 
+/// Handles one synchronous request type for a typed service.
+///
+/// Implement this trait once for each request listed in
+/// [`TypedGenServer::Calls`]. Keeping handlers separate preserves the
+/// request-to-reply relationship expressed by [`Request::Reply`].
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` does not handle `{R}`",
+    label = "missing request handler",
+    note = "implement `HandleCall<{R}>` or remove `{R}` from the service's `calls![...]` list"
+)]
+pub trait HandleCall<R: Request> {
+    /// Handle `request` and choose the reply action.
+    fn handle_call(&mut self, request: R) -> TypedCallReply<R::Reply>;
+}
+
+/// Dispatches a decoded call set for a typed service.
+///
+/// This is public only so [`calls!`] can build call sets across crate
+/// boundaries. Service authors normally name it only through
+/// [`TypedGenServer::Calls`].
+#[doc(hidden)]
+pub trait CallSet<S> {
+    /// Return the raw reply for a matched request, or the untouched service when
+    /// no request type matched.
+    fn dispatch(state: S, term: TermRef<'_>) -> Result<CallReply<S>, S>;
+}
+
+/// One request followed by the remaining request set.
+#[doc(hidden)]
+#[allow(dead_code)] // Type-level list node; it is named but never constructed.
+pub struct CallCons<Head, Tail>(PhantomData<(Head, Tail)>);
+
+impl<S, R> CallSet<S> for R
+where
+    R: Request + Decode,
+    S: HandleCall<R>,
+{
+    fn dispatch(mut state: S, term: TermRef<'_>) -> Result<CallReply<S>, S> {
+        let request = match R::decode(term) {
+            Ok(request) => request,
+            Err(_) => return Err(state),
+        };
+        let reply = <S as HandleCall<R>>::handle_call(&mut state, request);
+        Ok(encode_call_reply(reply, state))
+    }
+}
+
+impl<S, Head, Tail> CallSet<S> for CallCons<Head, Tail>
+where
+    Head: Request + Decode,
+    S: HandleCall<Head>,
+    Tail: CallSet<S>,
+{
+    fn dispatch(mut state: S, term: TermRef<'_>) -> Result<CallReply<S>, S> {
+        match Head::decode(term) {
+            Ok(request) => {
+                let reply = <S as HandleCall<Head>>::handle_call(&mut state, request);
+                Ok(encode_call_reply(reply, state))
+            }
+            Err(_) => Tail::dispatch(state, term),
+        }
+    }
+}
+
+impl<S> CallSet<S> for NoMessage {
+    fn dispatch(state: S, _term: TermRef<'_>) -> Result<CallReply<S>, S> {
+        Err(state)
+    }
+}
+
+/// Build the request set handled by a [`TypedGenServer`].
+///
+/// Requests are tried in declaration order. Prefer wire shapes that cannot
+/// decode as one another, just as with an untagged enum.
+#[macro_export]
+macro_rules! calls {
+    () => {
+        $crate::NoMessage
+    };
+    ($only:ty $(,)?) => {
+        $only
+    };
+    ($head:ty, $($tail:ty),+ $(,)?) => {
+        $crate::CallCons<$head, $crate::calls![$($tail),+]>
+    };
+}
+
 /// A Rust service with the lifecycle and wire protocol of a BEAM gen_server.
 ///
 /// The service value owns its state. Callbacks mutate it through `&mut self`,
@@ -118,22 +205,17 @@ impl Decode for NoMessage {
 /// next. Implement the trait and call [`spawn_typed_gen_server`] to register the
 /// service under a real pid.
 pub trait TypedGenServer: Send + Sized + 'static {
-    /// The typed request protocol this service answers. [`Request`] supplies the
-    /// [`Reply`](Request::Reply) type the layer encodes back; [`Decode`] decodes
-    /// the inbound `$gen_call` payload.
-    type Call: Request + Decode;
+    /// The request types this service answers.
+    ///
+    /// Use a single request type directly or [`calls![A, B]`](calls) for
+    /// several. Implement [`HandleCall<R>`] for every listed request.
+    type Calls: CallSet<Self>;
 
     /// The typed cast protocol (decoded from the `$gen_cast` payload).
     type Cast: Decode;
 
     /// The typed info protocol (decoded from a plain inbound message).
     type Info: Decode;
-
-    /// Answer a decoded synchronous request.
-    fn handle_call(
-        &mut self,
-        request: Self::Call,
-    ) -> TypedCallReply<<Self::Call as Request>::Reply>;
 
     /// Handle a decoded cast (fire-and-forget).
     ///
@@ -203,23 +285,25 @@ impl<T: TypedGenServer> GenServer for TypedAdapter<T> {
         state.terminate(reason);
     }
 
-    fn handle_call(mut state: Self::State, envelope: GenCallEnvelope) -> CallReply<Self::State> {
+    fn handle_call(state: Self::State, envelope: GenCallEnvelope) -> CallReply<Self::State> {
         // Convert the ETF request back to a DREAM term, then decode it once at
         // the typed boundary.
         let request = to_dream(&envelope.request);
-        match <T::Call as Decode>::decode(TermRef::new(&request)) {
-            Ok(req) => encode_call_reply(T::handle_call(&mut state, req), state),
-            // A foreign call is deliberately unanswered. Keeping its envelope
-            // deferred preserves the caller's monitor or alias until timeout.
-            Err(_) => match T::handle_foreign(&mut state, TermRef::new(&request)) {
-                TypedAction::Continue => CallReply::Defer { envelope, state },
-                TypedAction::ContinueTimeout { after_ms } => CallReply::DeferTimeout {
-                    envelope,
-                    state,
-                    after_ms,
-                },
-                TypedAction::Stop { reason } => CallReply::StopNoReply { reason, state },
-            },
+        match T::Calls::dispatch(state, TermRef::new(&request)) {
+            Ok(reply) => reply,
+            Err(mut state) => {
+                // A foreign call is deliberately unanswered. Keeping its envelope
+                // deferred preserves the caller's monitor or alias until timeout.
+                match T::handle_foreign(&mut state, TermRef::new(&request)) {
+                    TypedAction::Continue => CallReply::Defer { envelope, state },
+                    TypedAction::ContinueTimeout { after_ms } => CallReply::DeferTimeout {
+                        envelope,
+                        state,
+                        after_ms,
+                    },
+                    TypedAction::Stop { reason } => CallReply::StopNoReply { reason, state },
+                }
+            }
         }
     }
 
