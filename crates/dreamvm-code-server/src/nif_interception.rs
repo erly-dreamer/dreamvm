@@ -142,6 +142,18 @@ pub static NIF_INTERCEPTIONS: &[NifInterception] = &[
         },
     },
     NifInterception {
+        package: "asn1",
+        modules: &["asn1rt_nif"],
+        so_basename: "asn1rt_nif",
+        native_impl: "dreamvm-bif-asn1",
+        fake_load: FakeLoad::AlreadyLoaded,
+        verified_against: VerifiedAgainst {
+            provenance: "OTP 29.0.1",
+            min: "29.0.1",
+            max: "29.0.1",
+        },
+    },
+    NifInterception {
         package: "bcrypt_elixir",
         modules: &["Elixir.Bcrypt.Base"],
         so_basename: "bcrypt_nif",
@@ -178,7 +190,7 @@ pub static NIF_INTERCEPTIONS: &[NifInterception] = &[
         },
     },
     // The Tokenboard acceptance demo's ported NIF package (v0.8 E5). Unlike the
-    // four above it is not a real hex package -- it is the demo's own wrapper,
+    // OTP and Hex packages above, it is the demo's own wrapper,
     // written to the hex SHAPE (`@on_load` -> `:erlang.load_nif/2`, bodies that
     // are bare `:erlang.nif_error/1` stubs) precisely so that the acceptance
     // test proves the wedge on a package whose Elixir source is byte-identical
@@ -324,7 +336,14 @@ mod tests {
         already.sort_unstable();
         assert_eq!(
             already,
-            ["argon2_nif", "bcrypt_nif", "crypto", "ex_tokenize", "zstd"]
+            [
+                "argon2_nif",
+                "asn1rt_nif",
+                "bcrypt_nif",
+                "crypto",
+                "ex_tokenize",
+                "zstd"
+            ]
         );
 
         let reload: Vec<&str> = NIF_INTERCEPTIONS
