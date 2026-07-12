@@ -100,6 +100,13 @@ pub enum Desire {
     /// `self_pid`: ask the poller (which knows the pid it polls by) for this
     /// fiber's own pid. Resolves to [`Resume::SelfPid`] on the next poll.
     SelfPid,
+    /// `pg_monitor` setup: arm the process's PG kernel-mask bit so subsequent
+    /// `{Ref, join|leave, Group, Pids}` deltas classify as
+    /// `Delivery::PgJoin`/`PgLeave` (the C7 mask-gated classify). Resolves to
+    /// [`Resume::EffectDone`]; the `{subscribe, ..}` gen_call rides a separate
+    /// [`GenCall`](Self::GenCall) after it (so deltas from subscription onward
+    /// are already recognised).
+    ArmPgMask,
     /// `send`: hand a fire-and-forget message out. The poller resolves `dest`
     /// (a pid term or a locally-registered-name atom) and delivers `msg` under
     /// its `&mut Scheduler`, then resumes with [`Resume::EffectDone`]. Both

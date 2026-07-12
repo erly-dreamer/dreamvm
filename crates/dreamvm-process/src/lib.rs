@@ -67,6 +67,11 @@ mod signals;
 mod table;
 
 pub use alias_registry::{AliasRegistry, AliasTarget, CompletionSender, SharedAliasRegistry};
+// Re-exported: `KernelMask` is already part of the public API via the
+// `ProcessFlags::kernel_mask` field; naming the PG/NODES/SIGNALS bits (e.g. from
+// the scheduler's fiber effect arms) should not require a `dreamvm-bif-traits`
+// edge on every consumer.
+pub use dreamvm_bif_traits::KernelMask;
 pub use inbox::{Inbox, InboxEntry, StagedEntry, TakeMatching};
 pub use live_set::{LiveSet, SharedLiveSet};
 pub use name_registry::{NameRegistry, SharedNameRegistry};

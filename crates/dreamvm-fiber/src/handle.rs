@@ -21,12 +21,19 @@
 //! the SAME per-verb-shim shape the receive verbs do: each records an effect
 //! [`Desire`] and yields, and the poll wrap resolves it with the process's real
 //! VM access. This increment lands [`self_pid`](Fiber::self_pid),
-//! [`send`](Fiber::send), [`call`](Fiber::call), and the
-//! [`multi_call`](Fiber::multi_call) scatter/gather (the C7 riders' gate); the
-//! rest of the surface (`eval`, `monitor`, timers, `reply`) is still deferred
+//! [`send`](Fiber::send), [`call`](Fiber::call), the
+//! [`multi_call`](Fiber::multi_call) scatter/gather, and
+//! [`pg_monitor`](Fiber::pg_monitor) (the C7 riders' gate); the rest of the
+//! surface (`eval`, `monitor`, timers, `reply`) is still deferred
 //! (`docs/rust-interop/known-issues.md`). A fiber still REPLIES through a
 //! captured `Node` (`ReplyTo::reply_via`) -- `03` keeps the Env-pole `reply`
 //! out.
+//!
+//! The RECEIVE verbs classify WITH this fiber's kernel-event mask
+//! (`classify_with_kernel`), so once [`pg_monitor`](Fiber::pg_monitor) arms
+//! `KernelMask::PG` a `{Ref, join|leave, Group, Pids}` delta becomes
+//! [`Delivery::PgJoin`]/`PgLeave` rather than `Foreign`. The mask is mirrored
+//! fiber-local (only this fiber's own verbs arm it).
 //!
 //! Effect-verb latency is honest: `send` and `self_pid` are non-suspending in
 //! BEAM, but here they park the fiber ONE slot (the poller applies the effect,
@@ -36,9 +43,9 @@
 
 use corosensei::Yielder;
 use dreamvm_error::Exception;
-use dreamvm_messaging::{Delivery, Dest, IntoDest, Request, classify};
+use dreamvm_messaging::{Delivery, Dest, IntoDest, KernelMask, Request, classify_with_kernel};
 use dreamvm_nif::{Decode, Encode, TermRef, encode_owned_to_term};
-use dreamvm_term::{OffHeapTerm, Pid, Ref, Term};
+use dreamvm_term::{OffHeapTerm, Pid, Ref, ReprView, Term};
 
 use crate::channel::{self, Desire, Resume};
 use crate::future::FiberOutcome;
@@ -121,6 +128,14 @@ pub struct Fiber<'y> {
     /// The fiber's own pid, cached after the first [`self_pid`](Fiber::self_pid)
     /// query (the poller resolves it once; subsequent queries are free).
     self_pid_cache: Option<Pid>,
+    /// This fiber's kernel-event subscription mask, mirrored fiber-local (the
+    /// poller sets the matching bit on `ProcessFlags` when the arming Desire
+    /// resolves). The receive verbs classify WITH it, so a `{Ref, join, Group,
+    /// Pids}` pg delta becomes [`Delivery::PgJoin`] once
+    /// [`pg_monitor`](Fiber::pg_monitor) armed [`KernelMask::PG`] -- not
+    /// `Foreign`. Only fiber verbs arm this fiber's mask, so the local mirror is
+    /// authoritative for classification.
+    kernel_mask: KernelMask,
 }
 
 impl<'y> Fiber<'y> {
@@ -136,6 +151,7 @@ impl<'y> Fiber<'y> {
             yielder,
             on_init_ack,
             self_pid_cache: None,
+            kernel_mask: KernelMask::EMPTY,
         }
     }
 
@@ -155,7 +171,9 @@ impl<'y> Fiber<'y> {
         channel::record_desire(Desire::MailboxAny { deadline_ms: None });
         self.yielder.suspend(());
         match channel::take_resume() {
-            Resume::Message(term) => classify::<T>(OffHeapTerm::detach(&term)),
+            Resume::Message(term) => {
+                classify_with_kernel::<T>(OffHeapTerm::detach(&term), self.kernel_mask)
+            }
             other => unreachable!("recv resumed with {other:?}, expected Message"),
         }
     }
@@ -175,7 +193,10 @@ impl<'y> Fiber<'y> {
         });
         self.yielder.suspend(());
         match channel::take_resume() {
-            Resume::Message(term) => Some(classify::<T>(OffHeapTerm::detach(&term))),
+            Resume::Message(term) => Some(classify_with_kernel::<T>(
+                OffHeapTerm::detach(&term),
+                self.kernel_mask,
+            )),
             Resume::TimedOut => None,
             other => unreachable!("try_recv resumed with {other:?}, expected Message | TimedOut"),
         }
@@ -192,7 +213,10 @@ impl<'y> Fiber<'y> {
         });
         self.yielder.suspend(());
         match channel::take_resume() {
-            Resume::Message(term) => Ok(classify::<T>(OffHeapTerm::detach(&term))),
+            Resume::Message(term) => Ok(classify_with_kernel::<T>(
+                OffHeapTerm::detach(&term),
+                self.kernel_mask,
+            )),
             Resume::TimedOut => Err(RecvTimeout),
             other => unreachable!("recv_for resumed with {other:?}, expected Message | TimedOut"),
         }
@@ -218,7 +242,10 @@ impl<'y> Fiber<'y> {
         });
         self.yielder.suspend(());
         match channel::take_resume() {
-            Resume::Message(term) => Ok(classify::<T>(OffHeapTerm::detach(&term))),
+            Resume::Message(term) => Ok(classify_with_kernel::<T>(
+                OffHeapTerm::detach(&term),
+                self.kernel_mask,
+            )),
             Resume::TimedOut => Err(RecvTimeout),
             other => unreachable!("recv_refs resumed with {other:?}, expected Message | TimedOut"),
         }
@@ -296,6 +323,23 @@ impl<'y> Fiber<'y> {
         let server =
             dest_to_term(dest.into_dest()).map_err(|UnroutableDest| CallError::Unroutable)?;
         let req = encode_owned_to_term(req);
+        let reply = self.gen_call_raw(server, req, deadline)?;
+        TermRef::new(&reply)
+            .decode::<R::Reply>()
+            .map_err(|_| CallError::Decode)
+    }
+
+    /// The raw gen_call: wire out to `server` (a pid or registered-name atom
+    /// term) and park for the BARE reply term (the `{Mref, Reply}` unwrap already
+    /// done scheduler-side). Shared by [`call`](Self::call) (which decodes it) and
+    /// [`pg_monitor`](Self::pg_monitor) (which inspects the `{Ref, [Pids]}`
+    /// snapshot). `server`/`req` are already lowered to terms.
+    fn gen_call_raw(
+        &mut self,
+        server: Term,
+        req: Term,
+        deadline: Deadline,
+    ) -> Result<Term, CallError> {
         channel::record_desire(Desire::GenCall {
             server,
             req,
@@ -303,9 +347,7 @@ impl<'y> Fiber<'y> {
         });
         self.yielder.suspend(());
         match channel::take_resume() {
-            Resume::Message(reply) => TermRef::new(&reply)
-                .decode::<R::Reply>()
-                .map_err(|_| CallError::Decode),
+            Resume::Message(reply) => Ok(reply),
             Resume::CallFailed(reason) => Err(CallError::ServerDown(OffHeapTerm::detach(&reason))),
             Resume::TimedOut => Err(CallError::Timeout),
             other => unreachable!(
@@ -358,6 +400,86 @@ impl<'y> Fiber<'y> {
             other => unreachable!("multi_call resumed with {other:?}, expected MultiCallDone"),
         }
     }
+
+    /// Subscribe to pg group membership (`pg:monitor(Scope, Group)`) -- a C7
+    /// rider. Returns the subscription `Ref` (correlates the delta stream) and
+    /// the group's current members.
+    ///
+    /// Arms this fiber's PG kernel-mask bit FIRST (so subsequent
+    /// `{Ref, join|leave, Group, Pids}` deltas classify as
+    /// [`Delivery::PgJoin`](dreamvm_messaging::Delivery::PgJoin) /
+    /// `PgLeave` -- the landed C7 mask-gated classify), then gen_calls the
+    /// registered `scope` process with OTP-29's real protocol and returns its
+    /// snapshot.
+    ///
+    /// OTP-29 wire (cited, `~/github/erlang/otp` @ OTP-29.0): the pg scope
+    /// process is a `data_publisher` gen_server (`pg.erl:214` ->
+    /// `data_publisher:start_link(Scope, pg)`); `pg:monitor(Scope, Group)` is
+    /// `data_publisher:subscribe(Scope, {group, Group})` (`pg.erl:331`) =
+    /// `gen_server:call(Scope, {subscribe, {group, Group}}, infinity)`
+    /// (`data_publisher.erl:153`), replying `{Ref, [Pids]}` (`pg.erl:556`
+    /// `new_subscription({group, Group}, _) -> get_members(Scope, Group)`). NOT
+    /// the pre-OTP-25 `{monitor, Group}` shape. Deltas ride
+    /// `erlang:send(Pid, {Ref, join, Group, Pids})` (`pg.erl:644`).
+    pub fn pg_monitor(
+        &mut self,
+        scope: erly_symbols::Atom,
+        group: impl Encode,
+        deadline: Deadline,
+    ) -> Result<(Ref, Vec<Pid>), CallError> {
+        self.arm_pg_mask();
+        // {subscribe, {group, Group}}
+        let subscribe = Term::atom(erly_symbols::Atom::known("subscribe"));
+        let group_tag = Term::atom(erly_symbols::Atom::known("group"));
+        let req = Term::tuple2(
+            subscribe,
+            Term::tuple2(group_tag, encode_owned_to_term(group)),
+        );
+        let reply = self.gen_call_raw(Term::atom(scope), req, deadline)?;
+        pg_snapshot(&reply).ok_or(CallError::Decode)
+    }
+
+    /// Arm the PG kernel-mask bit for this fiber (parks one slot). Private:
+    /// [`pg_monitor`](Self::pg_monitor) is the only arming path today.
+    fn arm_pg_mask(&mut self) {
+        channel::record_desire(Desire::ArmPgMask);
+        self.yielder.suspend(());
+        match channel::take_resume() {
+            Resume::EffectDone => self.kernel_mask = self.kernel_mask.with(KernelMask::PG),
+            other => unreachable!("arm_pg_mask resumed with {other:?}, expected EffectDone"),
+        }
+    }
+}
+
+/// Extract pg's `{Ref, [Pids]}` subscribe snapshot into the subscription ref +
+/// the member pids. `None` on any unexpected shape (routes to
+/// [`CallError::Decode`]).
+fn pg_snapshot(reply: &Term) -> Option<(Ref, Vec<Pid>)> {
+    let ReprView::Tuple(elems) = reply.view() else {
+        return None;
+    };
+    if elems.len() != 2 {
+        return None;
+    }
+    let ReprView::Ref(sub) = elems[0].view() else {
+        return None;
+    };
+    let mut members = Vec::new();
+    let mut cursor = elems[1].clone();
+    loop {
+        match cursor.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(head, tail) => {
+                let ReprView::Pid(p) = head.view() else {
+                    return None;
+                };
+                members.push(p.clone());
+                cursor = tail.clone();
+            }
+            _ => return None,
+        }
+    }
+    Some((sub.clone(), members))
 }
 
 /// Lower a [`Dest`] to the destination term the poller resolves: a pid term or a

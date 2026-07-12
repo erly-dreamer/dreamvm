@@ -178,29 +178,61 @@ defects and warts.
   lane; owner: a D3 follow-up increment before the tier drops its
   experimental banner]
 
-- **Fiber effect surface is PARTIAL (`self_pid`/`send`/`call` landed;
-  `eval`/`monitor`/timers/`reply` still deferred).** `03` specifies
-  `Fiber` deriving to an owned `Env<CanSuspend>`; the landed resume
-  machinery gives the coroutine body NO process access, so an owned
-  `Env` is inexpressible on the seam and the effect verbs take the same
-  per-verb-shim shape the receive verbs do -- each records an effect
-  `Desire` and yields, and the poll wrap resolves it with the process's
-  real VM access (D3 inc 6). LANDED: `self_pid` (cached), `send` (the
-  full `Dest` pid/name cut), and the marquee `call` (the gen_call
-  wire-out -- mint ref, monitor, `{'$gen_call', {self, Mref}, Req}`
-  send, A5 reply await, post-reply demonitor -- all hand-rolled
-  scheduler-side, exactly as `gen_call_send` would against an `Env`).
-  STILL DEFERRED: `eval` (needs the C3 `HostOp::Eval` + a FiberPark
-  eval-completion arm), `monitor`/`demonitor`/timers as standalone
-  verbs, and the Env-pole `reply` (03 keeps it out -- a fiber replies
-  via a captured `Node`'s `ReplyTo::reply_via`). `multi_call` LANDED
-  (D3 inc 6) as a scheduler-side scatter/gather -- no standalone
-  `call_nb` verb; the poller wires out one gen_call per server and
-  accumulates the whole ref set across polls under one shared deadline.
-  It is pid-addressed (the plain-Mref scatter); a name/resolver-addressed
-  scatter is the follow-up.
+- **Fiber effect surface is PARTIAL (`self_pid`/`send`/`call`/
+  `multi_call`/`pg_monitor` landed; `eval`/`monitor`/timers/`reply`
+  still deferred).** `03` specifies `Fiber` deriving to an owned
+  `Env<CanSuspend>`; the landed resume machinery gives the coroutine
+  body NO process access, so an owned `Env` is inexpressible on the seam
+  and the effect verbs take the same per-verb-shim shape the receive
+  verbs do -- each records an effect `Desire` and yields, and the poll
+  wrap resolves it with the process's real VM access (D3 inc 6). LANDED:
+  `self_pid` (cached), `send` (the full `Dest` pid/name cut), the marquee
+  `call` (the gen_call wire-out -- mint ref, monitor, `{'$gen_call',
+  {self, Mref}, Req}` send, A5 reply await, post-reply demonitor -- all
+  hand-rolled scheduler-side, exactly as `gen_call_send` would against an
+  `Env`), `multi_call` (a scheduler-side scatter/gather; no standalone
+  `call_nb` -- the poller wires out one gen_call per server and
+  accumulates the whole ref set across polls under one shared deadline),
+  and `pg_monitor` (arm the PG kernel mask + `call` the registered
+  data_publisher scope with OTP-29's real `{subscribe, {group, Group}}`
+  protocol -- NOT the pre-OTP-25 `{monitor, Group}` the design prose
+  assumed -- decoding the `{Ref, [Pids]}` snapshot; deltas classify as
+  `PgJoin`/`PgLeave`). As part of `pg_monitor`, the fiber RECEIVE verbs
+  are now mask-aware (`classify_with_kernel` with a fiber-local
+  `KernelMask` mirror, armed by the fiber's own verbs) -- previously they
+  used plain `classify`, so NO kernel event (Signal/NodeUp/PgJoin) could
+  ever classify for a fiber. STILL DEFERRED: `eval` (needs the C3
+  `HostOp::Eval` + a FiberPark eval-completion arm), `monitor`/
+  `demonitor`/timers and `monitor_nodes`/`trap_signal` as standalone
+  fiber verbs, and the Env-pole `reply` (03 keeps it out -- a fiber
+  replies via a captured `Node`'s `ReplyTo::reply_via`). `multi_call`/
+  `pg_monitor` are pid/name-addressed via the plain-Mref scatter; the
+  resolver-addressed grammar is the follow-up. The pg HEADLESS-host half
+  (P6 mint-first + `HostExitRoute` + the persistent-headless boot-install
+  + the `PgHostEvents` drain + the A1 panic->exit closure) is CONFIRMED
+  its own increment, not this rider.
   [from: D3 inc-6 lane; owner: a D3 follow-up before the tier drops its
   experimental banner]
+
+- **`apply`/inline-import has NO fiber home (retargets to the
+  in-scheduler specialist).** `Env::apply` is a synchronous in-interp
+  re-entry (`proc.apply_fun(fun, args, ctx)` -- the callee on YOUR
+  bytecode stack, YOUR reductions, value inline). A fiber body is a
+  coroutine parked as a trap: it has no in-interp execution frame, and
+  the poll wrap holds `&mut Scheduler`/`&mut Process` but not the
+  `BifProcess`+`ProcessBifCtx` context `apply_fun` needs. Making it a
+  park+resume Desire would be `eval` wearing `apply`'s name (async, off
+  your reductions) -- worse than absent. Adjudicated (D3 inc 6): a fiber
+  does NOT get synchronous apply; the fiber's in-process capability set
+  is `call`/`eval`. The C5 `#[import(inline)]` end-to-end proof
+  (10-increments residual (d)) RETARGETS to the in-scheduler specialist
+  home -- the other `CanSuspend` context, which holds a real `Env` and
+  traverses the bytecode apply path where the R6
+  `{inline_apply_suspended, MFA}` fault lives. `03`'s "apply exists on
+  both poles" needs the carve-out (the pole reaches apply only where an
+  `Env` exists -- specialist, not the coroutine tier); the integrator
+  folds the doc correction.
+  [from: D3 inc-6 lane; owner: the in-scheduler specialist increment]
 
 - **Fiber `send`/`self_pid` cost a one-slot park (effect-route
   latency).** They are non-suspending in BEAM, but the ambient-channel

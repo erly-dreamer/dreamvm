@@ -16,6 +16,12 @@
 //!   fiber's own pid (the poller's `self`).
 //! - `fiber_send_and_self_pid_effect_verbs`: `fib.self_pid` resolves + caches
 //!   (two calls agree), and `fib.send` routes a message to a live collector.
+//! - `fiber_multi_call_scatters_and_gathers_typed_replies`: `fib.multi_call`
+//!   scatters to two servers and gathers both typed `Pong` replies across polls.
+//! - `fiber_pg_monitor_subscribes_and_classifies_a_join_delta`: `fib.pg_monitor`
+//!   issues OTP-29's real `{subscribe, {group, Group}}` gen_call, decodes the
+//!   `{Ref, [Pids]}` snapshot, and a later `{Ref, join, Group, Pids}` delta
+//!   classifies as `Delivery::PgJoin` (the armed PG kernel mask).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -303,5 +309,159 @@ fn fiber_multi_call_scatters_and_gathers_typed_replies() {
         reason,
         ExitReason::Normal,
         "multi_call gathered both typed replies"
+    );
+}
+
+fn atom_b(s: &[u8]) -> Term {
+    Term::atom(erly_symbols::Atom::from_utf8(s).expect("ascii atom"))
+}
+
+fn fresh_ref(n: u32) -> (Term, erly_symbols::Ref) {
+    let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("node atom");
+    let r = erly_symbols::Ref::new(node, 0, &[n]).expect("valid ref");
+    (Term::reference(dreamvm_term::Ref::new(r.clone())), r)
+}
+
+fn pid_list(pid: &erly_symbols::Pid) -> Term {
+    Term::cons(Term::pid(DreamPid::new(pid.clone())), Term::nil())
+}
+
+#[test]
+fn fiber_pg_monitor_subscribes_and_classifies_a_join_delta() {
+    let (mut sched, sibling_mod) = build_fiber_sched();
+    let _sibling = spawn_sibling(&mut sched, &sibling_mod, 12_000_000);
+
+    // A plain process standing in for the pg scope `data_publisher` gen_server,
+    // registered under the scope name so pg_monitor resolves it by whereis.
+    let scope_name = erly_symbols::Atom::from_utf8(b"pg").expect("atom");
+    let scope = sched.process_table_mut().spawn(SpawnOpts::default());
+    sched
+        .process_table_mut()
+        .register_name(AtomIndex::pack(scope_name.clone(), 0, 0), scope.clone())
+        .expect("register the scope name");
+
+    // One current member (in the snapshot) + a later joiner.
+    let member = sched.process_table_mut().spawn(SpawnOpts::default());
+    let joiner = sched.process_table_mut().spawn(SpawnOpts::default());
+    let group = erly_symbols::Atom::from_utf8(b"workers").expect("atom");
+
+    let (member_b, joiner_b, scope_b, group_b) = (
+        member.clone(),
+        joiner.clone(),
+        scope_name.clone(),
+        group.clone(),
+    );
+    let body = move |fib: &mut Fiber| -> FiberOutcome {
+        let (_sub, members) = fib
+            .pg_monitor(scope_b, group_b, Deadline::infinity())
+            .expect("pg_monitor returns the snapshot");
+        assert_eq!(
+            members.len(),
+            1,
+            "the snapshot carries the one current member"
+        );
+        assert_eq!(
+            members[0].0, member_b,
+            "the member pid decodes from {{Ref,[Pids]}}"
+        );
+        // The next message is the join delta. It classifies as PgJoin ONLY
+        // because pg_monitor armed the PG kernel mask (plain classify -> Foreign).
+        match fib.recv::<i64>() {
+            Delivery::PgJoin { pids, .. } => {
+                assert_eq!(pids.len(), 1);
+                assert_eq!(
+                    pids[0].0, joiner_b,
+                    "the joiner pid classifies under PgJoin"
+                );
+                Ok(normal_result_term())
+            }
+            _ => panic!("the {{Ref, join, Group, Pids}} delta must classify as PgJoin"),
+        }
+    };
+    let fiber = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("pg"), body).expect("stack alloc"),
+    );
+
+    // Drive until the scope receives the subscribe gen_call.
+    let mut envelope = None;
+    for _ in 0..40_000 {
+        let _ = sched.run_one();
+        if let Some(t) = sched
+            .process_table()
+            .get(&scope)
+            .and_then(|p| p.inbox.peek_all().first().cloned())
+        {
+            envelope = Some(t);
+            break;
+        }
+    }
+    let envelope = envelope.expect("pg_monitor's subscribe never reached the scope");
+
+    // Assert the EXACT OTP-29 request wire: {'$gen_call', {Fiber, Mref},
+    // {subscribe, {group, workers}}} -- NOT the pre-OTP-25 {monitor, Group}.
+    let ReprView::Tuple(e) = envelope.view() else {
+        panic!("gen_call envelope tuple")
+    };
+    assert_eq!(e.len(), 3);
+    assert!(matches!(e[0].view(), ReprView::Atom(a) if a.atom().as_str() == "$gen_call"));
+    let ReprView::Tuple(req) = e[2].view() else {
+        panic!("request must be a tuple")
+    };
+    assert!(matches!(req[0].view(), ReprView::Atom(a) if a.atom().as_str() == "subscribe"));
+    let ReprView::Tuple(inner) = req[1].view() else {
+        panic!("subscription must be {{group, Group}}")
+    };
+    assert!(matches!(inner[0].view(), ReprView::Atom(a) if a.atom().as_str() == "group"));
+    assert!(matches!(inner[1].view(), ReprView::Atom(a) if a.atom().as_str() == "workers"));
+    // Mref = From (e[1]) element 1.
+    let ReprView::Tuple(from) = e[1].view() else {
+        panic!("From tuple")
+    };
+    let mref = from[1].clone();
+
+    // Answer the gen_call: {Mref, {SubRef, [member]}} (the data_publisher reply).
+    let (sub_ref_term, sub_ref) = fresh_ref(7);
+    let snapshot = Term::tuple2(sub_ref_term, pid_list(&member));
+    let reply_wire = Term::tuple2(mref, snapshot);
+    assert!(
+        sched.process_table_mut().deliver_routed(&fiber, reply_wire),
+        "the subscribe reply must reach the fiber"
+    );
+
+    // Drive until pg_monitor returned and the fiber parked on recv-any.
+    let mut parked = false;
+    for _ in 0..40_000 {
+        let _ = sched.run_one();
+        if sched.process_table().get(&fiber).is_some_and(|p| {
+            matches!(
+                p.fiber_park(),
+                Some(dreamvm_process::FiberPark::RecvAny { .. })
+            )
+        }) {
+            parked = true;
+            break;
+        }
+    }
+    assert!(parked, "the fiber never parked on recv after pg_monitor");
+
+    // A join delta {SubRef, join, workers, [joiner]} -- an ordinary send.
+    let delta = Term::tuple(vec![
+        Term::reference(dreamvm_term::Ref::new(sub_ref)),
+        atom_b(b"join"),
+        atom_b(b"workers"),
+        pid_list(&joiner),
+    ]);
+    assert!(
+        sched.process_table_mut().deliver_routed(&fiber, delta),
+        "the join delta must reach the fiber"
+    );
+
+    let (reason, _val) =
+        drive_until_exit(&mut sched, &fiber, 200_000).expect("the fiber must complete");
+    assert_eq!(
+        reason,
+        ExitReason::Normal,
+        "pg_monitor snapshot + PgJoin classify both held"
     );
 }

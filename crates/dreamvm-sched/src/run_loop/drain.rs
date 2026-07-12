@@ -4848,6 +4848,15 @@ impl Scheduler {
                     proc.set_fiber_park(FiberPark::Deliver(FiberDeliver::SelfPid(pid.clone())));
                 }
             }
+            Desire::ArmPgMask => {
+                // Arm the PG kernel-mask bit so this fiber's later
+                // `{Ref, join|leave, Group, Pids}` sends classify as PgJoin/PgLeave
+                // (the same `arm_kernel` C7's `monitor_nodes`/`trap_signal` use).
+                if let Some(proc) = self.table.get_mut(pid) {
+                    proc.flags.arm_kernel(dreamvm_process::KernelMask::PG);
+                    proc.set_fiber_park(FiberPark::Deliver(FiberDeliver::EffectDone));
+                }
+            }
             Desire::Send { dest, msg } => {
                 // BEAM `!`: deliver to a live local target, drop silently for a
                 // dead pid / unregistered name. Either way the fiber resumes.
