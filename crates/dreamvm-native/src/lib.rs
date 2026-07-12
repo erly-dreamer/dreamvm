@@ -228,7 +228,7 @@ pub mod prelude {
         Delivery, Dest, DestError, IntoDest, ReplyError, ReplyTo, Request, classify,
     };
     pub use crate::process::{
-        Atom, AsyncCtx, CallReply, CastReply, ChildFactory, ChildSpawnError, ChildSpec,
+        AsyncCtx, Atom, CallReply, CastReply, ChildFactory, ChildSpawnError, ChildSpec,
         ContinueReply, EtfTerm, ExitReason, ExitReasonExt, ForeignReply, GenCallEnvelope,
         GenServer, GenServerError, InfoReply, Pid, ProcessSpec, RecvTimeout, RestartStrategy,
         Scheduler, SpawnProcessError, SupervisedChildSpec, SysReply, SystemMessage, ThreadCtx,

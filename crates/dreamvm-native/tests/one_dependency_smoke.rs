@@ -114,12 +114,6 @@ mod author_surface {
     type NamesSpawnProcessError = SpawnProcessError;
     fn names_exit_reason_ext<R: ExitReasonExt>() {}
 
-    fn names_tier_spawns() {
-        // The tier spawn entry points resolve through the prelude `Node`.
-        let _async = Node::spawn_async;
-        let _thread = Node::spawn_thread;
-    }
-
     fn names_spawn_entry_points() {
         // `spawn_supervisor` is a concrete fn item -- binding it proves the
         // symbol resolves through the prelude. (`spawn_gen_server` is exercised
@@ -307,6 +301,37 @@ mod end_to_end {
         assert_eq!(
             node.call_blocking(atom("typed_counter"), AddPair { a: 20, b: 22 })
                 .expect("add pair"),
+            42_i64
+        );
+    }
+
+    // The D1 async tier reached one-dependency-only: a `ProcessSpec::async_fn`
+    // process DEFINED with prelude imports (its body answers a `Delivery::Call`
+    // via `reply_via`), SPAWNED through `Node::spawn_async`, and CALLED by its
+    // registered name. Mirrors the TypedCounter proof for the bare-tier home.
+    #[test]
+    fn a_prelude_defined_async_tier_process_answers_a_call() {
+        let vm = dreamvm_test::LiveVm::headless();
+        let node = vm.node().clone();
+        let body_node = node.clone();
+
+        let spec = ProcessSpec::async_fn(atom("echo_adder"), move |mut ctx| async move {
+            loop {
+                match ctx.recv::<AddPair>().await {
+                    None => return Ok(()),
+                    Some(Delivery::Call { msg, from }) => {
+                        let _ = from.reply_via(&body_node, &(msg.a + msg.b));
+                    }
+                    Some(_) => {}
+                }
+            }
+        });
+        node.spawn_async(spec)
+            .expect("spawn echo_adder through the Node");
+
+        assert_eq!(
+            node.call_blocking(atom("echo_adder"), AddPair { a: 19, b: 23 })
+                .expect("call the async-tier process"),
             42_i64
         );
     }

@@ -455,9 +455,44 @@ no tier ships fire-and-forget spawn.
 - **D1 (CP) Async tier.** `ProcessSpec::async_fn`, task-is-pid,
   `reply_via`, spawn/exit plumbing. The capability-parity workhorse.
   [M]
+  STATUS 2026-07-12: LANDED. `ProcessSpec::async_fn` (host-runtime
+  `process_tier`) spawns a tokio task that IS a pid over the C1
+  gen_server bridge shape (a `TaskBridge` RustProcess forwarding mailbox
+  terms; `AsyncCtx::recv` classifies into `Delivery`). Replies go off-Env
+  via `ReplyTo::reply_via` + a new `ReplyHost` trait (messaging names it,
+  `Node` implements it -- the C4 `ImportHost` inversion, so messaging
+  gains no runtime edge; the `Node` route matches `reply_gen_call`'s
+  alias-vs-pid split). Init handshake (P3): the SpawnChildRequest factory
+  returns the pid immediately and a caller-side `AckLatch` carries init
+  success back to `Node::spawn_async`, which blocks under the init
+  timeout (default infinity); ack fires at first recv / `ctx.ready()` /
+  completion; Err/panic-before-ack is a typed `InitFailed`, a finite
+  timeout is `InitTimeout` (pid killed). Exit contract (P1/P5): the
+  closure's `Result` IS the exit reason via `HostOp::TerminateLocal`
+  (Ok -> normal, Err -> that reason, panic -> `{rust_panic, Msg}` caught
+  at the drive boundary); a trapping peer reads `Delivery::Exit`. Name is
+  registered for addressability. `ExitReasonExt` adds `shutdown`/`stop`
+  onto the existing `ExitReason`. Tests: reply_via round trip, the full
+  init matrix, a trapping-peer linked-exit observation.
 - **D2 Thread tier.** `ProcessSpec::thread` on a bounded pool with a
   hard ceiling + spawn backpressure (correctness bound); the blocking
   twins get their canonical consumer. [S-M]
+  STATUS 2026-07-12: LANDED. `ProcessSpec::thread` spawns a named OS
+  thread on D1's handshake + exit plumbing; `ThreadCtx` blocks on
+  `recv()` / `recv_timeout()` (the thread-tier receive-timeout idiom --
+  no `recv_for` verb). The bounded `ThreadTierPool` (P6): semaphore
+  permits, one per process, hard ceiling (programmatic, default 128;
+  `HeadlessVm::spawn_with_thread_ceiling` overrides -- the `dream.toml`
+  key stays a named residual for the config-validation increment); a
+  permit is taken before the OS thread is created and returned on exit,
+  and a spawn past the ceiling is a loud, immediate `PoolSaturated`. The
+  `Node::*_blocking` call twins are the tier's canonical consumer. Tests:
+  the blocking-recv reply_via round trip, the recv_timeout idiom, and
+  pool saturation (ceiling 1 -> spawn ok / spawn `PoolSaturated` / exit
+  frees the permit / spawn ok). RESIDUAL (P3, named): supervisor-tree
+  integration of D-tier children (`Child::async_fn` in `SupervisorSpec`)
+  is blocked on the `ChildFactory` signature not carrying the init-ack
+  receiver -- a signature change, not improvised here.
 - **D3 Fiber tier (experimental).** corosensei-as-trap-future, the
   `&mut Fiber` handle, pinning + the non-stealable flag (R5), generous
   default stacks + per-spec `stack_size` + debug red-zone probe, the
