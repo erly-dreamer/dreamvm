@@ -222,10 +222,13 @@ tier. See `10-increments.md` C7 STATUS.
 ## Receive idioms (documented, not primitives)
 
 - **Idle timeout (the `{noreply, State, Timeout}` analog):** the fiber
-  spelling is `fib.recv_for(deadline) -> Result<Delivery<T>, Idle>` --
-  adjudicated over a defaulted `recv(Deadline)` argument because the
-  common `recv()` stays argument-free and the timeout is an explicit
-  `Err(Idle)` arm, not a sentinel value. The callback tier's spelling
+  spelling is `fib.recv_for(deadline) -> Result<Delivery<T>,
+  RecvTimeout>` -- adjudicated over a defaulted `recv(Deadline)`
+  argument because the common `recv()` stays argument-free and the
+  timeout is an explicit `Err(RecvTimeout)` arm, not a sentinel value.
+  (The landed D3 spelling; a fiber mailbox never closes, so the error
+  is a unit struct -- the SDK aliases it `FiberRecvTimeout` beside the
+  thread tier's two-variant `RecvTimeout`.) The callback tier's spelling
   is `Flow::NoReplyTimeout(ms)`. Both walk-verified.
 - **Stash:** keep a `Vec<Delivery<T>>` of not-now messages, drain it on
   state change. The gen_statem-postpone shape in five lines of user
