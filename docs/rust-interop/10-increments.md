@@ -623,6 +623,32 @@ no tier ships fire-and-forget spawn.
   generator, panic-abort refusal, lockfile, `build_info` stamp),
   runtime `verified_against` block + validation row, prebuilt-flavor
   posture doc. [M]
+  STATUS 2026-07-12: LANDED. The `dream.build.toml` manifest parser +
+  the `dreamvm build` thin generator (emits the bin crate's Cargo.toml
+  pinning `dreamvm-cli ="=X.Y.Z"` + entries verbatim + the `main.rs`
+  link lines + `register_build_info` stamp, resolves + commits the
+  lockfile, hashes both, shells out to `cargo build --release`), the
+  `panic = "abort"` refusal (generated profile pins unwind + a RUSTFLAGS
+  scan), the process-wide build-info registry (`dreamvm-resources`) +
+  `dreamvm:build_info/0` BIF, the runtime `dream.toml [native]
+  verified_against` strict block + validation row, and ADR 0032. The
+  CLI is now a `dreamvm_cli` library exposing `run()` behind a
+  three-line binary shim (the generator's delegation seam; all 648 CLI
+  tests pass unchanged). NAMED RESIDUALS: (a) a live end-to-end
+  `dreamvm build` (a real cargo build of the generated crate) is gated
+  on the pre-1.0 publish + registry access -- unsandboxable here; the
+  generator-output golden tests (Cargo.toml + main.rs parsed back
+  through toml/syn) stand in. (b) The C4 residual (a) daemon-boot
+  `validate_registered_imports` call is NOT wired: `registered_imports()`
+  is a LINK-TIME inventory, empty in the first-party daemon (which links
+  no `#[import]` consumer), so a boot call would iterate an empty set --
+  the exact wrong-phase no-op that LOOKS wired the C4 STATUS warns
+  against. It becomes real (and the phase provable) only in a build that
+  links an `#[import]` consumer; the seam is `validate_registered_imports`
+  + the daemon boot's post-code-load point, owed to the first such
+  consumer. Reported, not wired blind. (c) The generated-Cargo.toml
+  shape + `build_info` wire format were pinned by cargo/Elixir-facing
+  precedent (spec left them open) -- flagged for review in ADR 0032.
 - **E2 Tier-0 registry formalization.** LANDED 2026-07-11:
   interception as registry data (dreamvm-code-server
   `nif_interception.rs`) + collision-at-boot announce/record +
