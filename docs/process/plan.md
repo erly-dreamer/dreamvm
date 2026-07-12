@@ -1,27 +1,29 @@
 # Current work
 
-DREAM v0.8 is focused on making Rust and BEAM code pleasant to use together.
-The goal is a coherent public SDK, real examples, strong acceptance coverage,
-and documentation written for developers rather than for the implementation
-history.
-
 ## Now
 
-- Normalize the public identity and error types. Values returned by one SDK
-  operation should pass directly to the next without adapters or hidden crate
-  imports.
-- Continue auditing the Rust surface for missing sugar, needless complexity,
-  leaky internals, and behavior that lacks an end-to-end test.
-- Replace internal-facing Rust interop documentation with concise guides and
-  examples that compile in CI.
+DREAM is finishing the v0.8 Rust interoperability work. The current goals are:
 
-The durable work queue is in [backlog.md](backlog.md). Known Rust interop gaps
-are in [known-issues.md](../rust-interop/known-issues.md). The working restart
-kit and omission list live in `~/dreamvm-v0.8-finish-line/`; they are working
-notes, not project history or an authoritative specification.
+- a small, coherent `dreamvm-native` SDK whose APIs compose from an external
+  project;
+- correct Rust and BEAM process behavior at real runtime boundaries;
+- buildable examples for the main ways developers use DREAM;
+- concise public and maintainer documentation that describes the current
+  project rather than its construction history;
+- release checks that fail when required behavior or prerequisites are absent.
+
+The working restart kit and omission list live in
+`~/dreamvm-v0.8-finish-line/`. They are session memory, not an authoritative
+specification. The code, tests, ADRs, and maintained documentation in this
+repository remain authoritative.
 
 ## Baseline
 
-v0.7 is shipped. The external `dreamvm-native` consumer fixture now enforces
-the one-dependency SDK contract in `just gate`. Continue with `just gate` for
-routine commits and `just preflight` for the full local CI sweep.
+v0.7.0 is tagged. The normal `just gate` now includes an external consumer
+workspace that verifies the one-dependency SDK facade. Canonical process
+identities compose across spawn, messaging, codecs, `Node`, and `Fiber`, and
+public SDK errors use standard Rust error contracts with inspectable sources.
+
+Use `just gate` before routine commits and `just preflight` at integration and
+release checkpoints. The durable milestone queue remains in
+[backlog.md](backlog.md).

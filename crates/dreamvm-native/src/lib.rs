@@ -1,69 +1,56 @@
-//! # dreamvm-native -- the DREAM native SDK
+//! The public Rust SDK for running Rust code as part of a DREAM node.
 //!
-//! One dependency, the whole Erlang/OTP interop surface. If you are a Rust
-//! developer meeting DREAM, this crate is your front door: add it to
-//! `[dependencies]`, add [`dreamvm-test`] to `[dev-dependencies]`, and reach
-//! everything through the [`prelude`].
+//! Add this crate as the only runtime dependency for native services. It
+//! re-exports the codec, messaging, process, embedding, import, configuration,
+//! resource, and introspection APIs through [`prelude`].
 //!
 //! ```
 //! use dreamvm_native::prelude::*;
+//!
+//! #[derive(Clone, Encode, Decode, Request)]
+//! #[term(tuple)]
+//! #[reply(i64)]
+//! struct Add {
+//!     left: i64,
+//!     right: i64,
+//! }
 //! ```
 //!
-//! DREAM lets you keep Rust -- your types, your crates, your `?` -- while your
-//! code lives as a full BEAM citizen: a process with a pid you can link,
-//! monitor, and supervise, a mailbox that carries calls, casts, signals, and
-//! cluster events, and let-it-crash failure that a supervisor recovers. The
-//! long-form orientation is `docs/rust-interop/11-coming-from-rust.md`; this
-//! page is the map, not the territory -- it points at the guides rather than
-//! duplicating them.
+//! The derived [`Request`](crate::messaging::Request) defines the request term
+//! and its reply type once. The same protocol can be used by a Rust
+//! [`Node`](crate::process::Node), a native service, or an Erlang/Elixir caller.
 //!
-//! ## The surface, in five moves
+//! ## Choose an API
 //!
-//! 1. **Your types are protocols.** Put `#[derive(Encode, Decode)]` on the
-//!    structs and enums you would have written anyway; structs become maps,
-//!    enums become tagged tuples -- idiomatic on the Elixir side with zero
-//!    schema. Byte buffers want [`Bytes`], not `Vec<u8>` (which is a LIST).
-//!    See [`codec`].
-//! 2. **Define a request once.** `#[derive(Request)]` with `#[reply(T)]`
-//!    names one call shape every caller tier speaks; a [`Delivery`] match arm
-//!    handles a native `.call()` and an Elixir `GenServer.call` the same way,
-//!    and a [`ReplyTo`] is DATA you can stash and answer later. See
-//!    [`messaging`].
-//! 3. **Your call context is [`Env`].** The one privileged seam -- sends,
-//!    monitors, registration, the suspend verbs -- typed by a pole so the
-//!    compiler knows whether you may suspend ([`CanSuspend`]) or not
-//!    ([`NoSuspend`], the `#[bif]` pole). See [`env`].
-//! 4. **Run as a supervised service.** Implement the [`TypedGenServer`]
-//!    callbacks -- `handle_call` receives a decoded request and returns a typed
-//!    reply, so ONE protocol serves an Elixir caller, a native `Node::call`, and
-//!    the service alike -- and call [`spawn_typed_gen_server`]; build a tree with
-//!    [`spawn_supervisor`]. Reachable from BEAM by an ordinary `gen_server:call`
-//!    to its registered name. The raw [`GenServer`] callbacks (over `EtfTerm`)
-//!    sit underneath for zero-conversion hosts. See [`process`].
-//! 5. **Own external state safely.** A [`Resource`] wraps `Send + Sync` Rust
-//!    state behind a BEAM handle with an [`OnOwnerDown`] cleanup hook. See
-//!    [`resources`].
+//! - [`codec`] converts Rust values to and from BEAM terms. Use
+//!   [`Bytes`](crate::codec::Bytes) for binaries; `Vec<u8>` encodes as a BEAM
+//!   list.
+//! - [`messaging`] provides typed requests, destinations, deliveries, and reply
+//!   capabilities.
+//! - [`process`] provides the typed gen server, raw gen server, async task,
+//!   scheduler fiber, and bounded OS-thread process homes.
+//! - [`embed`] runs a headless DREAM VM inside a Rust program.
+//! - [`imports`] calls BEAM functions through typed Rust declarations.
+//! - [`config`] reads BEAM application environment values.
+//! - [`resources`] stores shared Rust state behind BEAM resource handles.
+//! - [`introspection`] reads process, memory, and ETS information.
+//! - [`mod@env`] is the capability-bearing call context used by in-VM native
+//!   code.
+//!
+//! Use [`process::TypedGenServer`] for request/reply services. Use
+//! [`process::ProcessSpec`] when the work is better expressed as a receive loop,
+//! async task, or blocking thread. The process module documents the tradeoffs.
 //!
 //! ## Testing
 //!
-//! [`dreamvm-test`] is the dev-dependency companion: boot a headless VM in
-//! your own tests, load `.beam` fixtures, and replay differential oracles --
-//! no cluster, no daemon. See `docs/rust-interop/07-assembly.md`.
+//! [`dreamvm-test`] is the companion development dependency for headless VM
+//! tests, real `.beam` fixtures, and differential oracles.
 //!
 //! ## Stability
 //!
-//! The whole v0.8 interop surface is pre-1.0 and unshipped, so nothing here
-//! is `stable` yet. Each re-export module's header names its tier:
-//! `candidate` (settled) or `experimental` (still growing).
-//!
-//! The tiers are CHECKED, not decorative (E3b): `cargo xtask surface-inventory`
-//! parses these headers to render `docs/rust-interop/16-surface-inventory.md`
-//! and fails the gate if a module ships untiered, if the page drifts, or if the
-//! [`prelude`] ever stops being exactly the union of the modules below.
-//!
-//! The author surface is **pure assembly**: this crate re-exports the APIs owned
-//! by the component crates. Its only private module provides stable paths for
-//! generated code; no runtime behaviour lives here.
+//! DREAM is pre-1.0. Module pages label API groups as `candidate` or
+//! `experimental`; both may still change before 1.0. The generated SDK surface
+//! inventory and the external-consumer workspace are checked by `just gate`.
 //!
 //! [`dreamvm-test`]: https://docs.rs/dreamvm-test
 

@@ -270,10 +270,9 @@ Recorded here so the next increment picks it up deliberately, not by surprise.
   `dreamvm_timer::now_ms()` is a process-global `OnceLock<Instant>` epoch read
   ambiently at 15+ sites across `dreamvm-sched` / `dreamvm-process` /
   `dreamvm-interp`; there is no injection seam. A new clock trait / injected
-  time source at the scheduler boundary is exactly the sim-determinism seam
-  03-env-and-suspend.md frames as "time-warp-correct now and sim-mockable
-  LATER" and 00-vision.md's horizon chapter owns. It is not a facade decision;
-  reported to the orchestrator for adjudication (see the B5 report).
+  time source at the scheduler boundary is required before a test facade can
+  advance time deterministically. This remains scheduler work, not a facade
+  helper.
 
 - **`call_typed::<R: Request>` + `stub_server::<R>`.** *Engineering reason:*
   both need C2's `Request` trait, which does not exist yet. A costume trait

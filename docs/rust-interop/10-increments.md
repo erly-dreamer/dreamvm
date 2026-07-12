@@ -950,4 +950,4 @@ these increments; the test-suite work already there stays (it is v0.8
 scope but not this directory's). The horizon chapters keep their
 existing homes: WASM guest tier (CONTINGENT cross-ref -> v0.9 ADR),
 boot snapshot/serverless (CONTINGENT), AOT sidecars (v0.9), determinism
-invariant note (one-pager, cheap, referenced from `00-vision.md`).
+invariant note (one-pager, cheap).
