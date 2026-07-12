@@ -254,6 +254,10 @@ fn run_bounded(mut cmd: Command, label: &str) -> Vec<u8> {
     if let Some(mut o) = child.stdout.take() {
         let _ = o.read_to_end(&mut buf);
     }
+    if let Some(mut e) = child.stderr.take() {
+        buf.extend_from_slice(b"\n--- stderr ---\n");
+        let _ = e.read_to_end(&mut buf);
+    }
     buf
 }
 
@@ -273,13 +277,15 @@ fn mix_release_embedded_boots_on_dream() {
     let rel = build_release(work.path(), &otp_root, &elixir_root);
     let lib = rel.root.join("lib");
 
-    let otp = relboot_lines(&boot_on_otp(&rel, &otp_root, &lib));
-    let dream = relboot_lines(&boot_on_dream(&rel, &otp_root, &lib));
+    let otp_output = boot_on_otp(&rel, &otp_root, &lib);
+    let dream_output = boot_on_dream(&rel, &otp_root, &lib);
+    let otp = relboot_lines(&otp_output);
+    let dream = relboot_lines(&dream_output);
 
     // A no-output OTP run means the oracle itself is broken (env/build wrong).
     assert!(
         !otp.is_empty(),
-        "OTP oracle produced no RELBOOT: lines -- the probe/build is broken"
+        "OTP oracle produced no RELBOOT: lines -- the probe/build is broken:\n{otp_output}"
     );
     // A no-output DREAM run means the release did not boot far enough to run the
     // app's start/2 -- the RED state before the `$RELEASE_LIB` boot-var fix
@@ -288,7 +294,7 @@ fn mix_release_embedded_boots_on_dream() {
         !dream.is_empty(),
         "dream daemon --boot produced NO RELBOOT: lines -- the embedded release \
          did not boot (the {{path,Dirs}} $RELEASE_LIB code path was not applied, \
-         so the Elixir/Config.Provider ebins never reached the code path)"
+         so the Elixir/Config.Provider ebins never reached the code path):\n{dream_output}"
     );
 
     // Headline pins: the runtime config applied, and the module call worked.
