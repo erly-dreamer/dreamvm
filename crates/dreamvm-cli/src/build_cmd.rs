@@ -53,7 +53,7 @@ pub struct NativeSection {
 }
 
 /// One native crate declaration. Exactly one source must be given: a registry
-/// `version`, OR a `git` URL (with an optional `rev`).
+/// `version`, a `git` URL, or a local `path`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CrateEntry {
@@ -67,6 +67,9 @@ pub struct CrateEntry {
     /// A git source URL, mutually exclusive with `version`.
     #[serde(default)]
     pub git: Option<String>,
+    /// A local crate directory, relative to `dream.build.toml` unless absolute.
+    #[serde(default)]
+    pub path: Option<PathBuf>,
     /// A git revision to pin (only meaningful with `git`).
     #[serde(default)]
     pub rev: Option<String>,
@@ -76,22 +79,41 @@ impl CrateEntry {
     /// The human-readable provenance string stamped into `dreamvm:build_info/0`:
     /// the version requirement, or a `git:<url>[#<rev>]` pin.
     fn source_label(&self) -> String {
-        match (&self.version, &self.git, &self.rev) {
-            (Some(v), _, _) => v.clone(),
-            (None, Some(git), Some(rev)) => format!("git:{git}#{rev}"),
-            (None, Some(git), None) => format!("git:{git}"),
-            (None, None, _) => String::new(),
+        match (&self.version, &self.git, &self.path, &self.rev) {
+            (Some(v), _, _, _) => v.clone(),
+            (None, Some(git), _, Some(rev)) => format!("git:{git}#{rev}"),
+            (None, Some(git), _, None) => format!("git:{git}"),
+            (None, None, Some(path), _) => format!("path:{}", path.display()),
+            (None, None, None, _) => String::new(),
         }
     }
 
     /// The generated `Cargo.toml` dependency line body (right of `name = `).
-    fn cargo_dep_value(&self) -> String {
-        match (&self.version, &self.git, &self.rev) {
-            (Some(v), _, _) => format!("{{ version = \"{v}\" }}"),
-            (None, Some(git), Some(rev)) => format!("{{ git = \"{git}\", rev = \"{rev}\" }}"),
-            (None, Some(git), None) => format!("{{ git = \"{git}\" }}"),
-            (None, None, _) => String::new(),
+    fn cargo_dep_value(&self, manifest_dir: &Path) -> String {
+        match (&self.version, &self.git, &self.path, &self.rev) {
+            (Some(v), _, _, _) => format!("{{ version = {} }}", toml_string(v)),
+            (None, Some(git), _, Some(rev)) => {
+                format!(
+                    "{{ git = {}, rev = {} }}",
+                    toml_string(git),
+                    toml_string(rev)
+                )
+            }
+            (None, Some(git), _, None) => format!("{{ git = {} }}", toml_string(git)),
+            (None, None, Some(path), _) => {
+                let path = if path.is_absolute() {
+                    path.clone()
+                } else {
+                    manifest_dir.join(path)
+                };
+                format!("{{ path = {} }}", toml_string(&path.display().to_string()))
+            }
+            (None, None, None, _) => String::new(),
         }
+    }
+
+    fn rust_name(&self) -> String {
+        self.name.replace('-', "_")
     }
 }
 
@@ -101,7 +123,7 @@ pub enum BuildError {
     /// The manifest did not parse or carried an unknown key.
     #[error("dream.build.toml parse error: {0}")]
     Toml(#[from] toml::de::Error),
-    /// A `[native] crates` entry named no source, or named two.
+    /// A `[native] crates` entry has an invalid source declaration.
     #[error("dream.build.toml [native]: {0}")]
     BadEntry(String),
     /// The build environment forces `panic = "abort"`, which breaks the native
@@ -117,7 +139,7 @@ pub enum BuildError {
 
 impl BuildManifest {
     /// Parse + validate a `dream.build.toml`. Every entry must name exactly one
-    /// source (a `version` or a `git` URL).
+    /// source.
     pub fn parse(text: &str) -> Result<Self, BuildError> {
         let manifest: BuildManifest = toml::from_str(text)?;
         for entry in &manifest.native.crates {
@@ -126,20 +148,69 @@ impl BuildManifest {
                     "a crate entry has an empty name".to_string(),
                 ));
             }
-            match (entry.version.is_some(), entry.git.is_some()) {
-                (true, false) | (false, true) => {}
-                (false, false) => {
+            let source_count = usize::from(entry.version.is_some())
+                + usize::from(entry.git.is_some())
+                + usize::from(entry.path.is_some());
+            match source_count {
+                1 => {}
+                0 => {
                     return Err(BuildError::BadEntry(format!(
-                        "{:?} names no source (need a `version` or a `git` URL)",
+                        "{:?} names no source (need `version`, `git`, or `path`)",
                         entry.name
                     )));
                 }
-                (true, true) => {
+                _ => {
                     return Err(BuildError::BadEntry(format!(
-                        "{:?} names both `version` and `git` (pick one)",
+                        "{:?} names multiple sources (pick one of `version`, `git`, or `path`)",
                         entry.name
                     )));
                 }
+            }
+            if entry.rev.is_some() && entry.git.is_none() {
+                return Err(BuildError::BadEntry(format!(
+                    "{:?} sets `rev` without a `git` source",
+                    entry.name
+                )));
+            }
+            if entry
+                .version
+                .as_ref()
+                .is_some_and(|value| value.trim().is_empty())
+            {
+                return Err(BuildError::BadEntry(format!(
+                    "{:?} has an empty `version`",
+                    entry.name
+                )));
+            }
+            if entry
+                .git
+                .as_ref()
+                .is_some_and(|value| value.trim().is_empty())
+            {
+                return Err(BuildError::BadEntry(format!(
+                    "{:?} has an empty `git` URL",
+                    entry.name
+                )));
+            }
+            if entry
+                .path
+                .as_ref()
+                .is_some_and(|value| value.as_os_str().is_empty())
+            {
+                return Err(BuildError::BadEntry(format!(
+                    "{:?} has an empty `path`",
+                    entry.name
+                )));
+            }
+            if entry
+                .rev
+                .as_ref()
+                .is_some_and(|value| value.trim().is_empty())
+            {
+                return Err(BuildError::BadEntry(format!(
+                    "{:?} has an empty `rev`",
+                    entry.name
+                )));
             }
         }
         Ok(manifest)
@@ -187,6 +258,10 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 // Code generation (pure -- the golden-test surface)
 // ---------------------------------------------------------------------------
 
+fn toml_string(value: &str) -> String {
+    toml::Value::String(value.to_owned()).to_string()
+}
+
 /// The `dreamvm-cli` version the generated crate pins. The generated bin MUST
 /// link the SAME CLI the generator ships, so this is an exact `=` pin.
 fn cli_version() -> &'static str {
@@ -224,10 +299,14 @@ fn cli_dep_line() -> String {
 /// Pins `dreamvm-cli` to an exact `=X.Y.Z` (ABI lockstep with the generator),
 /// writes each native entry verbatim, and pins `panic = "unwind"` in the
 /// release profile so a workspace-inherited abort cannot apply.
-pub fn generate_cargo_toml(manifest: &BuildManifest) -> String {
+pub fn generate_cargo_toml(manifest: &BuildManifest, manifest_dir: &Path) -> String {
     let mut deps = cli_dep_line();
     for entry in &manifest.native.crates {
-        deps.push_str(&format!("{} = {}\n", entry.name, entry.cargo_dep_value()));
+        deps.push_str(&format!(
+            "{} = {}\n",
+            entry.name,
+            entry.cargo_dep_value(manifest_dir)
+        ));
     }
     format!(
         "# GENERATED by `dreamvm build` -- do not edit.\n\
@@ -266,7 +345,7 @@ pub fn generate_main_rs(
     let mut uses = String::new();
     for entry in &manifest.native.crates {
         // Link the crate purely for its inventory/`#[bif]` registrations.
-        uses.push_str(&format!("use {} as _;\n", entry.name));
+        uses.push_str(&format!("use {} as _;\n", entry.rust_name()));
     }
 
     let mut natives = String::new();
@@ -400,7 +479,21 @@ fn generate_and_build(
         return Err(EXIT_BUILD_FAILED);
     }
 
-    let cargo_toml = generate_cargo_toml(manifest);
+    let manifest_dir = manifest_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let manifest_dir = if manifest_dir.is_absolute() {
+        manifest_dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| {
+                eprintln!("dreamvm build: cannot resolve the current directory: {error}");
+                EXIT_BUILD_FAILED
+            })?
+            .join(manifest_dir)
+    };
+    let cargo_toml = generate_cargo_toml(manifest, &manifest_dir);
     write_file(&crate_dir.path().join("Cargo.toml"), cargo_toml.as_bytes())?;
 
     // Phase 1: a placeholder main so `cargo generate-lockfile` can resolve.
@@ -646,6 +739,35 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(both, BuildError::BadEntry(_)));
+
+        let stray_rev = BuildManifest::parse(
+            "[native]\ncrates = [{ name = \"x\", version = \"1.0\", rev = \"abc\" }]\n",
+        )
+        .unwrap_err();
+        assert!(matches!(stray_rev, BuildError::BadEntry(_)));
+
+        let empty_path =
+            BuildManifest::parse("[native]\ncrates = [{ name = \"x\", path = \"\" }]\n")
+                .unwrap_err();
+        assert!(matches!(empty_path, BuildError::BadEntry(_)));
+    }
+
+    #[test]
+    fn local_path_sources_are_resolved_from_the_build_manifest() {
+        let manifest = BuildManifest::parse(
+            "[native]\ncrates = [{ name = \"local-worker\", path = \"native/worker\" }]\n",
+        )
+        .expect("local path manifest");
+
+        let toml = generate_cargo_toml(&manifest, Path::new("/srv/my_app"));
+        assert!(toml.contains("local-worker = { path = \"/srv/my_app/native/worker\" }"));
+        assert_eq!(
+            manifest.native.crates[0].source_label(),
+            "path:native/worker"
+        );
+
+        let main = generate_main_rs(&manifest, "aa", "bb");
+        assert!(main.contains("use local_worker as _;"));
     }
 
     #[test]
@@ -670,7 +792,7 @@ mod tests {
     #[test]
     fn generated_cargo_toml_pins_cli_and_natives_and_unwind() {
         let m = BuildManifest::parse(SAMPLE).unwrap();
-        let toml = generate_cargo_toml(&m);
+        let toml = generate_cargo_toml(&m, Path::new("/workspace"));
         // Exact `=` pin on the CLI: the generated bin must match the generator.
         // The CLI dep carries the exact version AND a path: the workspace is
         // publish=false, so a bare registry pin is unresolvable and
@@ -718,7 +840,7 @@ mod tests {
         let m = BuildManifest::parse(SAMPLE).unwrap();
         let main = generate_main_rs(&m, "aa", "bb");
         syn::parse_file(&main).expect("generated main.rs must be valid Rust");
-        let toml = generate_cargo_toml(&m);
+        let toml = generate_cargo_toml(&m, Path::new("/workspace"));
         toml::from_str::<toml::Value>(&toml).expect("generated Cargo.toml must be valid TOML");
     }
 
@@ -766,7 +888,8 @@ mod tests {
 
         // A manifest with NO native crates: the CLI dep alone is what broke.
         let manifest = BuildManifest::default();
-        std::fs::write(dir.join("Cargo.toml"), generate_cargo_toml(&manifest)).expect("write toml");
+        std::fs::write(dir.join("Cargo.toml"), generate_cargo_toml(&manifest, &dir))
+            .expect("write toml");
         std::fs::write(dir.join("src/main.rs"), generate_main_rs(&manifest, "", ""))
             .expect("write main");
 

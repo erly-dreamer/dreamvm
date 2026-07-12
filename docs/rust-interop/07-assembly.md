@@ -17,8 +17,12 @@ runs -- declaratively, reviewably, and honestly.
 crates = [
   { name = "ex_tokenize_native", version = "1.3.0" },
   { name = "acme_hsm",           git = "...", rev = "..." },
+  { name = "my_app_native",      path = "native/my_app_native" },
 ]
 ```
+
+Local paths are resolved relative to `dream.build.toml`, not the generated
+Cargo project's temporary directory.
 
 `dreamvm build` (1) generates a thin bin crate -- one `use <crate> as _;`
 per entry (link-time inventory registration does the rest) around
