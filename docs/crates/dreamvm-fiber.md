@@ -35,7 +35,7 @@ scheduler's `resume_completed_traps` -- the composition proven by
   through the yield/resume exchange, so the body-scoped handle never
   outlives a poll's process borrow.
 
-## The one unsafe (audited; ADR 0032)
+## The one unsafe (audited; ADR 0033)
 
 A corosensei coroutine is `!Send` BY CONSTRUCTION; the shipped trap
 slot requires `Send`. `FiberFuture` asserts `Send` in ONE small

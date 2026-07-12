@@ -1,5 +1,5 @@
 //! `FiberFuture` -- the corosensei coroutine wrapped as the shipped trap
-//! future, and the crate's ONE `unsafe impl Send` (ADR 0032).
+//! future, and the crate's ONE `unsafe impl Send` (ADR 0033).
 //!
 //! # The Send assertion and why it is sound
 //!
@@ -59,7 +59,7 @@ pub struct FiberFuture {
     label: String,
 }
 
-// THE ONE UNSAFE (ADR 0032): sound under the R5 pin (polls) + the
+// THE ONE UNSAFE (ADR 0033): sound under the R5 pin (polls) + the
 // home-thread exit routing (drops), both debug-asserted below. See the
 // module docs for the full audit shape.
 unsafe impl Send for FiberFuture {}

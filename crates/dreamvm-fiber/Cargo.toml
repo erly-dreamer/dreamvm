@@ -18,7 +18,7 @@ dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-resources = { path = "../dreamvm-resources" }
 
 # The workspace default is `unsafe_code = "forbid"`. This crate carries ONE
-# audited `unsafe impl Send` (ADR 0032, `src/future.rs` module docs: the R5
+# audited `unsafe impl Send` (ADR 0033, `src/future.rs` module docs: the R5
 # pin + home-thread drops, debug thread-stamped), so -- like dreamvm-term's
 # kernels -- it inlines the workspace rust lints and relaxes `unsafe_code`
 # to "deny", letting that one module `#[allow]` it. No other module may.

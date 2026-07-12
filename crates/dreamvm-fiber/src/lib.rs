@@ -23,7 +23,7 @@
 //! HostOp::Eval), the R5 pin, and the panic/kill paths.
 
 // The ONE unsafe this crate carries is the pinning-justified
-// `unsafe impl Send` on the dedicated fiber-future newtype (ADR 0032),
+// `unsafe impl Send` on the dedicated fiber-future newtype (ADR 0033),
 // scoped to `future.rs` (module-level `allow` with the audit in its
 // docs + debug thread-identity assertions). Everything else denies.
 #![deny(unsafe_code)]
