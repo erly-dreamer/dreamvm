@@ -61,6 +61,7 @@ mod gen_supervisor_host;
 mod global_host;
 mod handle;
 mod headless;
+mod hibernate;
 mod io_host;
 mod native_spawn_host;
 mod net_kernel_host;
@@ -91,7 +92,8 @@ pub use file_host::{
 };
 // v0.8 C1: the default service home -- spawn any `erly-genserver-core`
 // `GenServer` as a supervised DREAM service reachable by BEAM `gen_server:call`.
-pub use gen_server_host::{SupervisedGenServer, spawn_gen_server};
+pub use gen_server_host::{SupervisedGenServer, spawn_gen_server, spawn_hibernating_gen_server};
+pub use hibernate::{Hibernate, HibernateAfter};
 // The reachability unblock (v0.8): the child-type registry + the daemon's
 // spawn seam that `dreamvm:spawn_native/2,3` reaches through `Env`.
 pub use native_spawn_host::{

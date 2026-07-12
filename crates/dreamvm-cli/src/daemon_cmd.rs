@@ -67,6 +67,21 @@ use dreamvm_sched::Scheduler;
 use crate::health_probe::{ReadyFlag, serve as serve_health_probe};
 use crate::{EXIT_LOAD_ERROR, EXIT_SUCCESS, EXIT_USAGE};
 
+/// The ceiling on the dirty/offload trap pool -- tokio's blocking pool, where
+/// every `#[bif(flavor = dirty_cpu | dirty_io)]` body and every `spawn_blocking`
+/// trap runs (v0.8 F2).
+///
+/// This is tokio's own default (512), adopted DELIBERATELY rather than inherited
+/// implicitly. The number is unchanged; what changes is that DREAM now KNOWS it,
+/// so `dreamvm:blocking_pool_info/0` can answer `pool_size` with a real value
+/// instead of the `unknown` sentinel -- and an operator watching `in_flight`
+/// against it can see how close a node is to saturating the pool, which was
+/// unanswerable while the denominator was a shrug.
+///
+/// It is a ceiling, not a reservation: tokio spawns blocking threads on demand
+/// and reaps them after an idle timeout, so an idle node holds none of these.
+const BLOCKING_POOL_SIZE: usize = 512;
+
 /// True when this process is an interactive-shell boot (`dream erl` /
 /// `daemon --shell`). Set once at the top of [`run_inner`], before any
 /// banner is printed; read by [`daemon_note!`] / [`daemon_enote!`].
@@ -1389,6 +1404,17 @@ fn run_inner(args: DaemonArgs) -> Result<u8, DaemonError> {
             "+A: tokio worker thread count set"
         );
     }
+    // The dirty/offload trap pool (v0.8 F2). DREAM used to leave this to tokio's
+    // implicit default, which meant `dreamvm:blocking_pool_info/0` could only
+    // answer `pool_size => unknown`: tokio exposes the pool's momentary
+    // POPULATION through `RuntimeMetrics`, never its ceiling, and reporting a
+    // population as a size is the plausible lie `08-observability.md` forbids
+    // (it reads low on an idle node and climbs under load). Setting the ceiling
+    // deliberately and stamping the SAME value makes the answer real -- and the
+    // stamp cannot drift from the runtime, because both read this one binding.
+    rt_builder.max_blocking_threads(BLOCKING_POOL_SIZE);
+    dreamvm_resources::blocking_pool::stamp_blocking_pool_size(BLOCKING_POOL_SIZE);
+
     let runtime = rt_builder
         .build()
         .map_err(|e| DaemonError::load(format!("failed to build tokio runtime: {e}")))?;

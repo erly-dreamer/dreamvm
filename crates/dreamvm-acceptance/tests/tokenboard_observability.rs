@@ -42,8 +42,12 @@
 //!   * `resources => []` -- resource ownership is not attributed per-process
 //!     (the node-wide counts live in `resource_info/0`, which the panel also
 //!     shows, so the honest answer is available -- just not per-pid).
-//!   * `pool_size => unknown` -- DREAM offloads onto tokio's default blocking
-//!     pool, which it neither configures nor counts.
+//!
+//! `pool_size` USED to be on that list and no longer is (v0.8 F2): the daemon now
+//! sets the blocking pool's ceiling deliberately and stamps the same value, so the
+//! panel renders a real number. It is asserted here as one, because the honesty
+//! law cuts both ways -- a sentinel standing where the VM DOES have an answer is
+//! just as much a lie about what the VM knows.
 //!   * `build_info` -> `generated => false`, `undefined` hashes -- this daemon is
 //!     a plain `cargo build -p dreamvm-cli`, not a `dreamvm build` output, so
 //!     there is genuinely no manifest provenance to report. (Stage 3's crate roll
@@ -221,10 +225,12 @@ fn the_observability_panel_renders_the_real_native_tier_and_its_honest_sentinels
 
         let pool_size = scrape_div(&html, "tb-pool-size");
         assert_eq!(
-            pool_size, "unknown",
-            "panel: `blocking_pool_info`'s `pool_size` must render as `unknown` -- \
-             DREAM offloads onto tokio's DEFAULT blocking pool, whose cap it neither \
-             sets nor reads. got: {pool_size:?}"
+            pool_size, "512",
+            "panel: `blocking_pool_info`'s `pool_size` must render the daemon's REAL \
+             offload-pool ceiling (v0.8 F2). The daemon sets `max_blocking_threads` \
+             deliberately and stamps that same value, so this cell is no longer a \
+             sentinel -- and it must not regress to one, because `in_flight` is only \
+             actionable against a denominator. got: {pool_size:?}"
         );
 
         let native_resources = scrape_div(&html, "tb-native-resources");
