@@ -198,6 +198,19 @@ lanes STOP on spec-vs-tree contradictions rather than improvising.
 
 ## Slot assignment (hard rules)
 
+- **A lane is not released until it CONFIRMS it is done.** The
+  orchestrator's "released; stand down" is a REQUEST, not a fact --
+  the lane may still be executing follow-up rulings from that same
+  message. Wait for the lane's confirmation before treating its slot
+  as free. (2026-07-12: an orchestrator reset a slot on the strength
+  of its own release message and destroyed COMMITTED work that the
+  lane was still producing in response to that message's rulings.)
+- **Verify the slot is idle before resetting it**, even when you
+  believe you released it: check `git -C <slot> log --oneline -3`
+  against what you integrated, and check for recent file mtimes. A
+  slot branch commit is NOT safe from `reset --hard`.
+
+
 - The orchestrator names the slot EXPLICITLY in every lane brief.
   A brief that omits the slot is a defective brief -- the agent must
   ASK and WAIT, never self-assign.
