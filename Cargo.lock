@@ -1793,6 +1793,7 @@ dependencies = [
  "dreamvm-code-server",
  "dreamvm-distribution",
  "dreamvm-etf",
+ "dreamvm-ets",
  "dreamvm-ir",
  "dreamvm-loader",
  "dreamvm-mailbox",
