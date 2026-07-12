@@ -53,6 +53,12 @@ objects, no runtime translation layer.
     crossover for Rust-server-vs-OTP-server.
 16. `open-questions.md` -- what is deliberately unresolved, each with
     its trigger.
+17. `known-issues.md` -- the LIVE register of bugs, parity quirks, API
+    papercuts, and accepted-with-reservations design points that lane
+    exit-sweeps and integration reviews surface. Part of the
+    integration loop: unfixed findings land there, fixed entries are
+    deleted. (open-questions = undecided; known-issues = known and
+    not yet right.)
 
 ## Relationship to the rest of the tree
 

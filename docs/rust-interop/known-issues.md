@@ -1,0 +1,150 @@
+# Known issues, quirks, and things that don't feel right yet
+
+The live register for everything lane exit-sweeps and integration
+reviews surface that is NOT yet fixed: bugs, parity quirks, API
+papercuts, design warts we accepted with reservations, and latent
+couplings. Each entry names its severity, where it came from, and what
+addresses it. Fixed entries are DELETED (the git log is the history --
+the backlog's no-tombstone rule applies here too).
+
+This file is part of the integration loop: when a lane's exit sweep
+reports a finding that is not fixed on the spot, it lands HERE, not
+only in the lane's transcript. `open-questions.md` holds genuinely
+undecided design questions; this file holds known-and-accepted-for-now
+defects and warts.
+
+## Bugs / parity divergences (fix; these are wrong, not just ugly)
+
+- **`env.send` to an unregistered bare-atom name silently returns
+  `Ok`.** OTP's `!` raises `badarg` for an unregistered name; DREAM's
+  `op_send`/`route_send` match that, but the native `BifProcess::send`
+  seam does not -- a native sender cannot observe the mistake. 04's own
+  contract ("`SendError` is reserved for structurally invalid targets";
+  silent success is only for DEAD PIDS) says this should be an error.
+  Found independently by the C6 lane (route-don't-fix) and implicated
+  in the C4 review. Fix: the bare-atom-dest arm of the native send
+  resolves-or-errors like `route_send`; native `Dest`-based sends
+  already resolve names first, so the blast radius is the raw-atom
+  path. [severity: parity divergence; owner: a focused fix after the
+  in-flight D3 scheduler work lands -- it touches `ProcessImpl::send`]
+
+- **seq_trace receive-side token application is missing for Rust-tier
+  processes.** The SEND event + token stamping landed (C6); the token
+  is delivered into the inbox entry but `try_receive` drops it, and the
+  native RECEIVE event needs machinery above the rust-process layer. A
+  traced request's chain breaks at a native RECEIVER. [severity:
+  observability gap; owner: named C6 residual, likely rides E3]
+
+- **C1 non-trap teardown loses the exact exit reason at the
+  RustProcess boundary.** A non-trapping native process killed by an
+  exit signal observes only channel-close; the reason is applied
+  VM-side but the task body cannot see it (gen_server_host.rs notes
+  the reason-sentinel follow-up). Accepted for D1/D2 (the trapping
+  path carries the reason via Delivery::Exit); still a wart for
+  cleanup-that-wants-the-reason. [severity: API gap; owner: bounded
+  follow-up, revisit when a real consumer needs the reason]
+
+## API papercuts (address opportunistically; each is small)
+
+- **`Request` lives in `dreamvm-messaging` while `Encode`/`Decode`
+  live in `dreamvm-nif`.** Authors working against raw crates (not the
+  SDK prelude) reflexively import `Request` from the wrong crate. The
+  layering is correct; the ergonomics sting. Candidates: re-export
+  `Request` from `dreamvm-nif`? No -- wrong direction (nif is below
+  messaging). The SDK prelude is the sanctioned cure; a
+  compiler-error-quality note in 11-coming-from-rust is the cheap
+  improvement. [from: C2b exit sweep]
+
+- **`EvalHandle` has no `node()` accessor.** The local-node atom is
+  reachable only as `handle.caller().node()` -- correct (the synthetic
+  caller pid is node-local by construction) but an indirect spelling
+  used by reply_via's locality check. One accessor removes the
+  head-scratcher. [from: D1 exit sweep]
+
+- **`CastReply`/`InfoReply` are reachable via two re-export paths**
+  (`dreamvm_host_runtime::typed_gen_server` re-exports the
+  erly-genserver-core types). Same item, two spellings; pre-1.0
+  polish (v0.9 crate-splitting pass). [from: C2b exit sweep]
+
+- **The typed gen_server layer leans on the doc-hidden
+  `encode_to_term` seam** (as dreamvm-messaging's reply.rs already
+  did). Consistent precedent, but the typed layer's correctness now
+  depends on an internal seam staying stable -- if that seam ever
+  tightens, both consumers move together. [from: C2b exit sweep;
+  watch-point, no action until the seam changes]
+
+- **`Node` has no host_op door.** Its only scheduler-mutating channel
+  is the child-spawn seam, so the D1 init-timeout kill rides a
+  throwaway kill-factory. Decide door-vs-factories deliberately when
+  the NEXT Node lifecycle verb lands (exit/2, demonitor, ...) --
+  recorded as a D2 STATUS watch-point; repeated here because it is
+  easy to accrete past. [from: D1 exit sweep]
+
+## Accepted-with-reservations design points (revisit triggers named)
+
+- **`Delivery::borrow` is fallible** (`Result<_, ConvError>`) because
+  the kernel-event variants have no borrowable body. The prototyped
+  cure (per-variant `Msg<T>` wrappers) taxed the marquee
+  classify-and-destructure pattern and was REJECTED; if the wart
+  itches in practice, the narrow fix is scoping `borrow` to the
+  raw-bearing arms (03 records the adjudication). [revisit: author
+  feedback post-first-external-consumer]
+
+- **A foreign `$gen_call` (undecodable inner Msg) classifies as
+  `Foreign` with the WHOLE term -- the ReplyTo is not extracted, so
+  the caller times out.** BEAM-faithful (an unhandled call times out
+  there too) and deliberate; but a server that WANTS to reply
+  `{error, unknown}` to garbage cannot, because the capability was
+  never split out. [revisit: if a real service needs
+  answer-the-unanswerable, add a classify variant carrying (ReplyTo,
+  Foreign) -- additive]
+
+- **ETS facade `select_where` is honest O(n) decode-then-filter.**
+  Typed match-spec pushdown needs a Rust-predicate -> match-spec-AST
+  builder that does not exist. The honesty is documented at the API;
+  the wart is the performance cliff versus native ets:select.
+  [revisit: E3-era or first perf complaint; C6 STATUS names it]
+
+- **The typed gen_server pays a DREAM->ETF->DREAM conversion round
+  trip** (the price of staying additive over the C1 erly-term
+  boundary). One codec decode, not a double-decode; eliminating it
+  forks the drive loop. [revisit: v0.8-parallel perf pass; 04 records
+  it]
+
+- **`dreamvm:build_info/0` hash fields are binaries, natives list is
+  maps** -- chosen for atom-table hygiene (64-char hex must not intern).
+  Fine, but it means pattern-matching on the BEAM side uses binaries
+  where an Elixir dev might expect atoms/strings; the 12-coming-from-
+  erlang guide should show the match shape. [from: E1 review; doc task]
+
+## Latent couplings (tripwires, not defects)
+
+- **Process-global statics assume nextest (process-per-test).** Three
+  known members: the C4 dangling-imports table + STRICT flag, and
+  E1's build-info OnceLock (both lanes flagged it independently; the
+  tests carry in-place comments). Plain `cargo test` or a doctest
+  that stamps shared state would flip assertions. The repo standard
+  is nextest (CLAUDE.md names it); this entry exists so the day
+  someone adds a doctest-with-state, the failure is recognizable.
+
+- **Two timing-sensitive D2 tests** (`thread_pool_saturates`,
+  `finite_init_timeout`) are the named first suspects if CI ever
+  flakes under heavy oversubscription -- generous margins, real
+  wall-clock. The env-fragile nextest cap class (5 members, see
+  .config/nextest.toml) is the related, distinct phenomenon for
+  subprocess differentials. [from: D1 exit sweep + the sweep history]
+
+- **`std::sync::mpsc::Sender: Sync` uncertainty.** The D2 thread
+  bridge wraps its Sender in a Mutex to satisfy `RustProcess: Sync`
+  without verifying whether the post-1.67 rewrite made Sender Sync.
+  Harmless (get_mut, no contention); if Sender IS Sync the Mutex is
+  dead weight. One doc lookup + possible simplification. [from: D1
+  exit sweep]
+
+## Process quirks already institutionalized elsewhere
+
+Agent-orchestration lessons (name-collision routing, worktree-leak
+masking, pipe-masked exit codes) live in the operator memory, not
+here -- they are about how the work is run, not about the interop
+surface. The env-fragile differential cap class lives in
+.config/nextest.toml comments + the backlog audit item.
