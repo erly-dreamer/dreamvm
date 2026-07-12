@@ -15,6 +15,41 @@ defects and warts.
 
 ## Bugs / parity divergences (fix; these are wrong, not just ugly)
 
+- **An A5 deadline resolved inside a `proc_lib` gen_server raises `badarg`
+  instead of `timeout`.** The same `config_fetch("black_hole", 300)` resolves
+  `:timeout` correctly in a plain spawned process, and the sched-level unit
+  test is green, so the timeout machinery is not broken in general. Not a
+  race: 300ms and 3000ms both fail. The tell: before the demo wrapped it in a
+  `try`, the crash's stacktrace carried `{proc_lib, wake_up, 3}` as its TOP
+  frame -- impossible above `view_handle_event` -- so **the process resumed at
+  the wrong IP**.
+  WHERE TO LOOK (the lane's diagnosis, not yet confirmed by a fix): the wakeup
+  drain (`dreamvm-sched/src/run_loop/drain.rs`) calls `resume_after_timeout(&pid)`
+  on EVERY wakeup, overwriting `task.interp.ip` with the process's
+  `receive_timed_out` resume IP; and the `AwaitTimeout` arm of `expire_timers`
+  (`dreamvm-process/src/table.rs`) pushes the awaiting pid onto that same
+  `pending_wakeups` path. A gen_server has a `receive ... after` loop; a freshly
+  spawned process does not -- which is exactly the asymmetry the symptom shows.
+  A regression test asserting the CORRECT behaviour is committed `#[ignore]`d
+  (`crates/dreamvm-acceptance/tests/tokenboard_native_gen_call.rs`): un-ignore it
+  to work the fix. [from: E5 element 4b]
+
+- **A BIF-tier native await has no RESUME.** `AwaitMailbox` resolves into the
+  CALLER's `X[0]`, so the awaiting native body never sees its own reply. It
+  therefore cannot decode a typed `Reply`, cannot populate a cache, cannot strip
+  the wire tag (`{ok, {Mref, Value}}` reaches BEAM verbatim), and **cannot
+  demonitor** -- the BEAM caller must. Consequence: 09-acceptance's "config-CACHE"
+  shape is NOT buildable at the BIF tier at all; it needs the `CanSuspend` (fiber)
+  pole. The await seam as shipped is a *call-through*, not a *suspend-and-resume*,
+  and the docs should say so. [from: E5 element 4b]
+
+- **`validate_registered_imports` has NO caller**, so `dreamvm:native_info`'s
+  `dangling_imports` is structurally `0` -- it reports health it never checks.
+  Either wire it into daemon boot (an honest boot-time validation) or stop
+  publishing the field. Publishing an unchecked `0` is the worst of both.
+  [from: E5 element 6]
+
+
 - **A fiber spawned during the daemon's synchronous `-eval`/`-s`/`-run`
   shim does not run until the serve loop takes over -- and never, if the
   shim halts the VM.** The residual of the boot-thread pin fix (ADR 0033's
@@ -159,6 +194,16 @@ defects and warts.
 
 ## API papercuts (address opportunistically; each is small)
 
+- **`#[beam_module]` cannot parse a doc comment on its `mod` item** ("expected
+  `mod`"), so an imported module's prose has to live outside the macro. [from:
+  E5 element 6]
+
+- **`LiveVm` has no `code_server` process**, so `code:load_binary/3` `badarg`s
+  there. `erlang:load_module/2` is self-contained and works, which is what
+  `Node::compile_and_load` uses. Fine as-is, but it will surprise someone.
+  [from: the test-ergonomics lane]
+
+
 - **`Request` lives in `dreamvm-messaging` while `Encode`/`Decode`
   live in `dreamvm-nif`.** Authors working against raw crates (not the
   SDK prelude) reflexively import `Request` from the wrong crate. The
@@ -186,6 +231,58 @@ defects and warts.
   the NEXT Node lifecycle verb lands (exit/2, demonitor, ...) --
   recorded as a D2 STATUS watch-point; repeated here because it is
   easy to accrete past. [from: D1 exit sweep]
+
+## Missing mechanisms (not defects -- seams we have not built yet)
+
+- **A Home-1 (`TypedGenServer`) callback cannot obtain a `Node`.** The callbacks
+  are static `(state, request)` and `init(args: EtfTerm)` is handed no `Node`, so
+  a service-tier native process cannot call BEAM back out. This BLOCKS acceptance
+  element 4a. The physics 4a wants is right (a channel-alias reply bypasses the
+  blocked drive loop; a mailbox reply would deadlock it) -- there is simply no
+  seam to reach it. THE WAY IN, already demonstrated by the fiber arm:
+  `spawn_native_fiber` builds a `Node` from `sched` inside the factory. So add
+  `TypedGenServer::init_with_node(node, args)` (defaulting to `init(args)`) and
+  split `spawn_gen_server` so a pre-built state can be handed to the drive loop;
+  the callback then blocks via `tokio::task::block_in_place(|| node.call_blocking(..))`.
+  That last step -- BLOCKING INSIDE THE C1 DRIVE TASK -- is a real design
+  decision and wants an explicit adjudication, not a drive-by commit.
+  [from: E5 element 4a]
+
+- **The `:elixir` application never boots, so `defmodule` / `Code.compile_string`
+  cannot work.** Elixir's EVALUATOR runs fine on DREAM (`Enum`, bindings,
+  interpolation, pids, and a `GenServer.call` straight into a native Rust
+  server, all measured green). But `defmodule` reads an `elixir_config` ETS table
+  that the **`:elixir` application** creates, and starting an application needs an
+  application controller that no profile boots
+  (`application:ensure_all_started(elixir)` -> `noproc` in
+  `gen_server:call(application_controller, ..)`).
+  This is a BOOT-PROFILE gap, NOT a DREAM capability gap -- DREAM demonstrably
+  runs Elixir's compiler machinery. It deserves its own lane: "an embedded DREAM
+  that cannot start OTP applications" is a surprise, and NO SURPRISES is the bar.
+  The Erlang path (`compile:forms` + `erlang:load_module`, i.e.
+  `Node::compile_and_load`) has no such dependency and is proven end to end.
+  [from: the test-ergonomics lane]
+
+- **`Timeout::Hibernate` is missing from `erly-genserver-core`.** A
+  callback-returned `hibernate` action (`{noreply, State, hibernate}`) rides the
+  receive-timeout slot, whose Rust home is erly's shared enum. One additive
+  variant. **erly's call, not DREAM's** -- needs an erly worktree (never edit
+  erly in place under running dreamvm agents). [from: Phase F]
+
+- **The `{memory_exceeded, Bytes}` budget kill needs a tagging allocator, and
+  only that.** A budget must catch the allocation the author did NOT intend,
+  which is precisely what a self-report cannot know about. This is a
+  global-allocator change; it interacts with ADR 0028's jemalloc default and
+  taxes every allocation in the binary. It needs its OWN ADR and a perf lane.
+  Named as a DEPENDENCY, not a deferral. [from: Phase F]
+
+- **UNREPRESENTABLE: hibernation for the fiber tier.** A fiber's state IS its
+  live coroutine stack; there is no `hibernate(self)` because there is no `self`.
+  The only sound way to discard that stack is to unwind it -- which is
+  cancellation, not hibernation. `sync_mobile` does not hibernate a fiber; it
+  FORBIDS the fiber from holding un-yieldable state. Recorded as a pin, not a
+  gap: this one is not going to be built, and that is the correct answer.
+  [from: Phase F]
 
 ## Accepted-with-reservations design points (revisit triggers named)
 
