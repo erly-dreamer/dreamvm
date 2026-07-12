@@ -15,6 +15,7 @@ dreamvm-term = { path = "../dreamvm-term" }
 erly-etf = { workspace = true }
 erly-symbols = { workspace = true }
 inventory = { workspace = true }
+log = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 # CBOR crashdump (Z2): serde model + ciborium writer/reader + JSON render for

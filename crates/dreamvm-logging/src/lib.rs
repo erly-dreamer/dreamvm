@@ -73,6 +73,7 @@ pub mod dispatch;
 pub mod event;
 pub mod handler;
 pub mod level;
+pub mod log_bridge;
 pub mod native_panic;
 pub mod report;
 pub mod ring;
@@ -96,6 +97,8 @@ pub use crashdump::{
 pub use event::LogEvent;
 pub use handler::{LogHandler, add_handler, remove_handler};
 pub use level::{Level, Threshold};
+// v0.8 C6: the Rust `log` crate -> OTP logger event bridge (native process logs).
+pub use log_bridge::{ContextFn, DreamLogBridge, install as install_log_bridge};
 // P5: crash-path-only backtrace capture, consumed by the daemon panic hook.
 pub use native_panic::capture_crash_backtrace;
 

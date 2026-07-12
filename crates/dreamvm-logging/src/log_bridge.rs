@@ -1,0 +1,212 @@
+//! Rust `log` crate -> OTP logger events (v0.8 C6).
+//!
+//! Native code that logs through the `log` facade -- `log::info!` in a native
+//! process body, and any Rust dependency that logs via `log` -- has its records
+//! forwarded into DREAM's OTP logger event path: the SAME [`crate::backend::emit`]
+//! pipeline `dream_log_handler` feeds BEAM `logger:log` events into. So a native
+//! process's logs land in the ring buffer, the `tracing` bridge, and every
+//! registered handler exactly like a BEAM process's do, carrying `module` and
+//! process-identity metadata.
+//!
+//! ## Process identity without an upward dependency
+//!
+//! OTP's logger stamps the emitting process's `pid` and group leader (`gl`) into
+//! every event's metadata, and routes the default handler's output per that `gl`
+//! (the modern primary logger is otherwise node-global). A global `log::Log`
+//! callback has no `Env` and no `&ProcessTable`, so it cannot resolve that
+//! itself. Rather than give this low crate an upward dependency on the scheduler
+//! thread-locals + the process table, the bridge takes a [`ContextFn`] the
+//! INSTALLER supplies (the same abstract-closure shape the codec's boot
+//! validators use): the runtime that installs the bridge -- which CAN see the
+//! current-process slot and resolve its group leader -- hands in a closure that
+//! returns the `[("pid", ..), ("gl", ..)]` meta for whatever native process is
+//! running on this thread, or nothing when a pool thread logs with no running
+//! process. `tracing` -> logger is the natural follow-up (a `tracing` Layer over
+//! the identical `emit`); the `log` facade is the surface delivered here.
+
+use log::{Level as LogLevel, Log, Metadata, Record};
+
+use crate::backend;
+use crate::event::LogEvent;
+use crate::level::Level;
+
+/// Resolves the emitting process's identity metadata at log time, supplied by
+/// the runtime that installs the bridge. Returns meta pairs appended to each
+/// event (e.g. `[("pid", "<0.42.0>"), ("gl", "<0.34.0>")]`), or empty when no
+/// native process context is active on the logging thread.
+pub type ContextFn = dyn Fn() -> Vec<(String, String)> + Send + Sync;
+
+/// The `log::Log` implementation forwarding Rust `log` records into the OTP
+/// logger event path.
+#[derive(Default)]
+pub struct DreamLogBridge {
+    context: Option<Box<ContextFn>>,
+}
+
+impl DreamLogBridge {
+    /// A bridge with no process-identity context: events carry `module` +
+    /// source-location metadata only. Suitable for logs from threads with no
+    /// running BEAM process.
+    pub fn new() -> Self {
+        Self { context: None }
+    }
+
+    /// A bridge that stamps process-identity metadata from `context` onto every
+    /// event -- the installer supplies the closure that reads the current
+    /// process and resolves its group leader.
+    pub fn with_context(context: Box<ContextFn>) -> Self {
+        Self {
+            context: Some(context),
+        }
+    }
+}
+
+/// Map a `log` level to the OTP severity. `log` has no `trace` in OTP's scheme,
+/// so it folds to the lowest OTP level, `debug`.
+fn map_level(level: LogLevel) -> Level {
+    match level {
+        LogLevel::Error => Level::Error,
+        LogLevel::Warn => Level::Warning,
+        LogLevel::Info => Level::Info,
+        LogLevel::Debug | LogLevel::Trace => Level::Debug,
+    }
+}
+
+/// Build the `LogEvent` a record maps to, given the identity context (if any).
+/// Split out so the mapping is unit-testable without the process-global logger.
+pub fn event_for(record: &Record, context: Option<&ContextFn>) -> LogEvent {
+    let level = map_level(record.level());
+    let module = record.module_path().unwrap_or_else(|| record.target());
+
+    let mut meta: Vec<(String, String)> = vec![("module".to_owned(), module.to_owned())];
+    // `target` defaults to the module path; only record it when it diverges
+    // (an explicit `target:` on the log macro).
+    if record.target() != module {
+        meta.push(("target".to_owned(), record.target().to_owned()));
+    }
+    if let (Some(file), Some(line)) = (record.file(), record.line()) {
+        meta.push(("file".to_owned(), format!("{file}:{line}")));
+    }
+    if let Some(ctx) = context {
+        meta.extend(ctx());
+    }
+    LogEvent::new(level, record.args().to_string(), meta)
+}
+
+impl Log for DreamLogBridge {
+    fn enabled(&self, metadata: &Metadata) -> bool {
+        backend::allow(map_level(metadata.level()), Some(metadata.target()))
+    }
+
+    fn log(&self, record: &Record) {
+        let level = map_level(record.level());
+        let module = record.module_path().unwrap_or_else(|| record.target());
+        // The DREAM per-module threshold is the gate (the same one the BEAM
+        // logger events pass), not the `log` static max -- so a per-module
+        // config change takes effect without touching `log::set_max_level`.
+        if !backend::allow(level, Some(module)) {
+            return;
+        }
+        backend::emit(event_for(record, self.context.as_deref()));
+    }
+
+    fn flush(&self) {}
+}
+
+/// Install `bridge` as the process-global `log` logger and open the static
+/// `log` max level all the way (the DREAM `allow` gate is the single source of
+/// truth). Fails if a global logger is already installed -- `log` allows exactly
+/// one per process.
+pub fn install(bridge: DreamLogBridge) -> Result<(), log::SetLoggerError> {
+    log::set_boxed_logger(Box::new(bridge))?;
+    log::set_max_level(log::LevelFilter::Trace);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend;
+    use crate::level::{Level, Threshold};
+
+    // Build a `log::Record` the way the `log` macros do, so the mapping is
+    // exercised on a real record without installing the process-global logger.
+    fn record<'a>(
+        level: LogLevel,
+        module: &'a str,
+        args: &'a std::fmt::Arguments<'a>,
+    ) -> Record<'a> {
+        Record::builder()
+            .level(level)
+            .target(module)
+            .module_path(Some(module))
+            .file(Some("planner.rs"))
+            .line(Some(12))
+            .args(*args)
+            .build()
+    }
+
+    #[test]
+    fn maps_log_levels_to_otp_severities() {
+        assert_eq!(map_level(LogLevel::Error), Level::Error);
+        assert_eq!(map_level(LogLevel::Warn), Level::Warning);
+        assert_eq!(map_level(LogLevel::Info), Level::Info);
+        assert_eq!(map_level(LogLevel::Debug), Level::Debug);
+        // OTP has no `trace`; it folds to the lowest level.
+        assert_eq!(map_level(LogLevel::Trace), Level::Debug);
+    }
+
+    #[test]
+    fn event_carries_module_and_source_metadata() {
+        let args = format_args!("planning route {}", 7);
+        let ev = event_for(&record(LogLevel::Info, "skutter::planner", &args), None);
+        assert_eq!(ev.level, Level::Info);
+        assert_eq!(ev.message, "planning route 7");
+        assert!(
+            ev.meta
+                .iter()
+                .any(|(k, v)| k == "module" && v == "skutter::planner")
+        );
+        assert!(
+            ev.meta
+                .iter()
+                .any(|(k, v)| k == "file" && v == "planner.rs:12")
+        );
+    }
+
+    #[test]
+    fn context_closure_stamps_process_identity() {
+        let ctx: Box<ContextFn> = Box::new(|| vec![("pid".to_owned(), "<0.42.0>".to_owned())]);
+        let args = format_args!("hi");
+        let ev = event_for(&record(LogLevel::Error, "m", &args), Some(ctx.as_ref()));
+        assert!(ev.meta.iter().any(|(k, v)| k == "pid" && v == "<0.42.0>"));
+    }
+
+    #[test]
+    fn logging_forwards_into_the_backend_ring() {
+        // Drive `Log::log` directly (no global install) and observe the event in
+        // the node-global ring -- proving native records reach the SAME pipeline
+        // the BEAM logger events do.
+        backend::set_primary_level(Threshold::Level(Level::Debug));
+        let bridge = DreamLogBridge::with_context(Box::new(|| {
+            vec![("pid".to_owned(), "<0.7.0>".to_owned())]
+        }));
+        let args = format_args!("native hop {}", 3);
+        bridge.log(&record(LogLevel::Error, "skutter::worker", &args));
+
+        let recent = backend::recent_events();
+        let found = recent
+            .iter()
+            .rev()
+            .find(|e| e.message == "native hop 3")
+            .expect("the native log record reached the backend ring");
+        assert_eq!(found.level, Level::Error);
+        assert!(
+            found
+                .meta
+                .iter()
+                .any(|(k, v)| k == "module" && v == "skutter::worker")
+        );
+        assert!(found.meta.iter().any(|(k, v)| k == "pid" && v == "<0.7.0>"));
+    }
+}

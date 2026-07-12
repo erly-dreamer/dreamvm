@@ -1940,6 +1940,7 @@ dependencies = [
  "erly-etf",
  "erly-symbols",
  "inventory",
+ "log",
  "serde",
  "serde_json",
  "toml 0.8.23",
