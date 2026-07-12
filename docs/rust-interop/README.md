@@ -21,6 +21,8 @@ The durable design commitments are small:
 
 ## Current entry points
 
+- The [native counter example](../../examples/native-counter/) is the smallest
+  complete typed service and is executed by `just gate`.
 - [`dreamvm-native`](../../crates/dreamvm-native/src/lib.rs) is the
   one-dependency Rust SDK. Its crate and module rustdoc own the public API
   contract.

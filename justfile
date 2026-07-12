@@ -78,8 +78,8 @@ fmt-check:
 lint:
     cargo clippy --workspace --all-targets -- -D warnings
 
-# Compile true external consumers. Their manifests deliberately cannot see the
-# root workspace's direct dependencies.
+# Compile true external consumers and run the standalone SDK example. Their
+# manifests deliberately cannot see the root workspace's direct dependencies.
 check-sdk-consumer:
     cargo xtask check-sdk-consumer
 

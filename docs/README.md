@@ -5,6 +5,7 @@ example.
 
 ## Build with Rust and BEAM
 
+- [Run the native counter example](../examples/native-counter/)
 - [Rust and BEAM interoperability](rust-interop/README.md)
 - [Coming from Rust](rust-interop/11-coming-from-rust.md)
 - [Coming from Erlang or Elixir](rust-interop/12-coming-from-erlang.md)

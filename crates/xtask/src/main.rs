@@ -7,7 +7,7 @@
 //!   `unsafe-jit` stages, and the full `just gate` integrity set (check-layers,
 //!   check-bif-duplicates, check-shim-callers, check-compat-matrix,
 //!   surface-inventory, fixture/oracle checks, and the external Rust consumers).
-//! - `check-sdk-consumer` -- compile the standalone crate that exercises
+//! - `check-sdk-consumer` -- compile the standalone projects that exercise
 //!   `dreamvm-native` with no direct dependencies on implementation crates.
 //! - `check-layers`       -- enforce the layered-architecture rule (ADR 0001).
 //! - `gen-fixtures`       -- recompile `.beam` fixtures from sources under
@@ -260,7 +260,7 @@ fn usage() {
     eprintln!();
     eprintln!("subcommands:");
     eprintln!("  preflight         run the full local CI sweep");
-    eprintln!("  check-sdk-consumer compile the standalone Rust consumer fixtures");
+    eprintln!("  check-sdk-consumer compile and run external Rust SDK consumers");
     eprintln!("  check-layers      enforce the layered-architecture rule");
     eprintln!("  gen-fixtures      recompile .beam fixtures via the mise-pinned OTP");
     eprintln!("  gen-bif-oracle     regenerate the BIF oracle from pinned OTP (full)");
@@ -550,6 +550,9 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
     let manifest = root
         .workspace_root
         .join("tests/external-consumers/Cargo.toml");
+    let example_manifest = root
+        .workspace_root
+        .join("examples/native-counter/Cargo.toml");
 
     let fixture = MetadataCommand::new()
         .manifest_path(&manifest)
@@ -626,6 +629,24 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
         ));
     }
 
+    let example = MetadataCommand::new()
+        .manifest_path(&example_manifest)
+        .no_deps()
+        .exec()
+        .map_err(|error| format!("could not read native-counter metadata: {error}"))?;
+    let example_package = example
+        .packages
+        .iter()
+        .find(|package| package.name.as_str() == "dreamvm-native-counter-example")
+        .ok_or_else(|| "examples must include dreamvm-native-counter-example".to_owned())?;
+    let example_dependencies = dependencies(example_package);
+    let expected_example = HashSet::from([("dreamvm-native".to_owned(), DependencyKind::Normal)]);
+    if example_dependencies != expected_example {
+        return Err(format!(
+            "native-counter must depend only on dreamvm-native; found {example_dependencies:?}"
+        ));
+    }
+
     // Compile this library without dev dependencies first. The fixture exists
     // to catch macros accidentally resolving through its dev-only component.
     let normal_build = Command::new("cargo")
@@ -666,6 +687,25 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
         return Err(format!(
             "external consumer check failed (exit {})",
             status.code().unwrap_or(-1)
+        ));
+    }
+
+    let example_status = Command::new("cargo")
+        .current_dir(&root.workspace_root)
+        .env("CARGO_TARGET_DIR", root.target_directory.as_str())
+        .args([
+            "test",
+            "--frozen",
+            "--manifest-path",
+            example_manifest.as_str(),
+            "--all-targets",
+        ])
+        .status()
+        .map_err(|error| format!("failed to run native-counter example: {error}"))?;
+    if !example_status.success() {
+        return Err(format!(
+            "native-counter example failed (exit {})",
+            example_status.code().unwrap_or(-1)
         ));
     }
 
