@@ -6,6 +6,14 @@ publish.workspace = true
 license.workspace = true
 description = "The DREAM command-line entry point: run a .beam, the erl-style daemon node-runner, the interactive erl shell, cluster/doctor probes, and crashdump inspection"
 
+# The bulk of the CLI is a library so `dreamvm build` (E1 assembly,
+# docs/rust-interop/07-assembly.md) can generate a thin bin crate that links
+# the operator's declared native crates and delegates to `dreamvm_cli::run()`.
+# The `dreamvm` binary itself is a three-line shim over the same entry point.
+[lib]
+name = "dreamvm_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "dreamvm"
 path = "src/main.rs"
@@ -76,6 +84,14 @@ erly-cookie = { workspace = true }
 erly-etf = { workspace = true }
 erly-symbols = { workspace = true }
 clap = { workspace = true }
+# `dreamvm build` (E1): parse dream.build.toml, emit the generated bin crate's
+# Cargo.toml, and hash the manifest + lockfile for dreamvm:build_info/0.
+toml = { workspace = true }
+serde = { workspace = true }
+sha2 = { workspace = true }
+# `dreamvm build` generates the thin bin crate into a self-cleaning temp dir
+# (unless --eject names a path).
+tempfile = { workspace = true }
 # Structured diagnostics for the daemon: tracing::warn!/info! on accepted-but-
 # not-yet-wired VM flags (`+P`, `+Q`, etc.) so the operator sees the flag was
 # received without bringing the node down (warn-and-continue policy).
@@ -205,8 +221,9 @@ dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-error = { path = "../dreamvm-error" }
 assert_cmd = { workspace = true }
 predicates = { workspace = true }
-# args_file chaining tests: create temp vm.args files on disk.
-tempfile = { workspace = true }
+# `dreamvm build` golden test: parse the generated main.rs to prove it is valid
+# Rust before the (unsandboxable) real cargo build would.
+syn = { workspace = true }
 # CB-5 embedded-EPMD discoverability test: query the daemon's self-hosted EPMD
 # over the real wire (PORT_PLEASE2 / NAMES) with the same client OTP nodes use.
 erly-epmd-tokio = { workspace = true }

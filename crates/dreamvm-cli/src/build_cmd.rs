@@ -1,0 +1,570 @@
+//! `dreamvm build` -- the thin native-assembly generator (E1 assembly,
+//! `docs/rust-interop/07-assembly.md`).
+//!
+//! An operator who takes a third-party native crate declares it in a
+//! `dream.build.toml` manifest and runs `dreamvm build`. This generator:
+//!
+//! 1. parses the manifest (a strict `[native] crates` list);
+//! 2. refuses `panic = "abort"` (the native panic contract rides unwinding --
+//!    `05-lifecycle.md`);
+//! 3. emits a thin bin crate -- one `use <crate> as _;` link line per entry
+//!    around `dreamvm_cli::run()`, plus a `Cargo.toml` pinning
+//!    `dreamvm-cli = "=X.Y.Z"` and the entries verbatim;
+//! 4. runs `cargo generate-lockfile` + `cargo build --release`, committing the
+//!    resolved `Cargo.lock` beside the manifest;
+//! 5. stamps `dreamvm:build_info/0` (via `register_build_info` in the generated
+//!    `main`) with the manifest + lockfile SHA-256 hashes so the running node
+//!    answers "what natives do you carry" truthfully.
+//!
+//! It is a THIN generator: it shells out to cargo, never links it, and the
+//! produced binary is runtime-only.
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+use crate::{EXIT_SUCCESS, EXIT_USAGE};
+
+/// Exit 5: the generated `cargo build` failed (a native crate did not compile,
+/// or the toolchain is missing). Distinct from a manifest/usage error (2) so CI
+/// can tell "you wrote the manifest wrong" from "the build broke."
+const EXIT_BUILD_FAILED: u8 = 5;
+
+// ---------------------------------------------------------------------------
+// The build manifest (dream.build.toml)
+// ---------------------------------------------------------------------------
+
+/// The parsed `dream.build.toml`. Strict: an unknown top-level key is a loud
+/// error, pointing a confused operator at the runtime/`dream.toml` split.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct BuildManifest {
+    /// The `[native]` section.
+    pub native: NativeSection,
+}
+
+/// The `[native]` section: the crate list to compile in.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct NativeSection {
+    /// `crates = [ { name = "...", version = "..." }, ... ]`.
+    pub crates: Vec<CrateEntry>,
+}
+
+/// One native crate declaration. Exactly one source must be given: a registry
+/// `version`, OR a `git` URL (with an optional `rev`).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CrateEntry {
+    /// The crate name (the Rust crate that carries the `#[bif]`/inventory
+    /// registrations linked in via `use <name> as _;`).
+    pub name: String,
+    /// A registry version requirement (`"1.3.0"`), written to the generated
+    /// `Cargo.toml` verbatim.
+    #[serde(default)]
+    pub version: Option<String>,
+    /// A git source URL, mutually exclusive with `version`.
+    #[serde(default)]
+    pub git: Option<String>,
+    /// A git revision to pin (only meaningful with `git`).
+    #[serde(default)]
+    pub rev: Option<String>,
+}
+
+impl CrateEntry {
+    /// The human-readable provenance string stamped into `dreamvm:build_info/0`:
+    /// the version requirement, or a `git:<url>[#<rev>]` pin.
+    fn source_label(&self) -> String {
+        match (&self.version, &self.git, &self.rev) {
+            (Some(v), _, _) => v.clone(),
+            (None, Some(git), Some(rev)) => format!("git:{git}#{rev}"),
+            (None, Some(git), None) => format!("git:{git}"),
+            (None, None, _) => String::new(),
+        }
+    }
+
+    /// The generated `Cargo.toml` dependency line body (right of `name = `).
+    fn cargo_dep_value(&self) -> String {
+        match (&self.version, &self.git, &self.rev) {
+            (Some(v), _, _) => format!("{{ version = \"{v}\" }}"),
+            (None, Some(git), Some(rev)) => format!("{{ git = \"{git}\", rev = \"{rev}\" }}"),
+            (None, Some(git), None) => format!("{{ git = \"{git}\" }}"),
+            (None, None, _) => String::new(),
+        }
+    }
+}
+
+/// A `dreamvm build` failure.
+#[derive(Debug, thiserror::Error)]
+pub enum BuildError {
+    /// The manifest did not parse or carried an unknown key.
+    #[error("dream.build.toml parse error: {0}")]
+    Toml(#[from] toml::de::Error),
+    /// A `[native] crates` entry named no source, or named two.
+    #[error("dream.build.toml [native]: {0}")]
+    BadEntry(String),
+    /// The build environment forces `panic = "abort"`, which breaks the native
+    /// panic contract (a Rust panic must unwind to the catch at the call
+    /// boundary, not abort the whole VM).
+    #[error(
+        "dreamvm build refuses panic=abort: {0}\n\
+         the native panic contract requires unwinding (05-lifecycle.md); \
+         remove `-C panic=abort` from RUSTFLAGS / your cargo profile"
+    )]
+    PanicAbort(String),
+}
+
+impl BuildManifest {
+    /// Parse + validate a `dream.build.toml`. Every entry must name exactly one
+    /// source (a `version` or a `git` URL).
+    pub fn parse(text: &str) -> Result<Self, BuildError> {
+        let manifest: BuildManifest = toml::from_str(text)?;
+        for entry in &manifest.native.crates {
+            if entry.name.trim().is_empty() {
+                return Err(BuildError::BadEntry(
+                    "a crate entry has an empty name".to_string(),
+                ));
+            }
+            match (entry.version.is_some(), entry.git.is_some()) {
+                (true, false) | (false, true) => {}
+                (false, false) => {
+                    return Err(BuildError::BadEntry(format!(
+                        "{:?} names no source (need a `version` or a `git` URL)",
+                        entry.name
+                    )));
+                }
+                (true, true) => {
+                    return Err(BuildError::BadEntry(format!(
+                        "{:?} names both `version` and `git` (pick one)",
+                        entry.name
+                    )));
+                }
+            }
+        }
+        Ok(manifest)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// panic=abort refusal
+// ---------------------------------------------------------------------------
+
+/// Refuse a build environment that forces `panic = "abort"`.
+///
+/// The generated `Cargo.toml` pins `panic = "unwind"` in its release profile,
+/// but a `-C panic=abort` in `RUSTFLAGS` / `CARGO_BUILD_RUSTFLAGS` overrides
+/// the profile, so it is checked explicitly. `rustflags` is the concatenation
+/// of those env vars (empty when neither is set).
+pub fn refuse_panic_abort(rustflags: &str) -> Result<(), BuildError> {
+    // Match `panic=abort` and `panic="abort"`, with or without surrounding
+    // whitespace: `-C panic=abort`, `-Cpanic="abort"`.
+    let normalized: String = rustflags.chars().filter(|c| !c.is_whitespace()).collect();
+    if normalized.contains("panic=abort") || normalized.contains("panic=\"abort\"") {
+        return Err(BuildError::PanicAbort(format!(
+            "found in RUSTFLAGS/CARGO_BUILD_RUSTFLAGS: {rustflags:?}"
+        )));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Hashing
+// ---------------------------------------------------------------------------
+
+/// Lowercase-hex SHA-256 of `bytes` -- the manifest / lockfile provenance
+/// stamp.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Code generation (pure -- the golden-test surface)
+// ---------------------------------------------------------------------------
+
+/// The `dreamvm-cli` version the generated crate pins. The generated bin MUST
+/// link the SAME CLI the generator ships, so this is an exact `=` pin.
+fn cli_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+/// Generate the `Cargo.toml` for the thin bin crate.
+///
+/// Pins `dreamvm-cli` to an exact `=X.Y.Z` (ABI lockstep with the generator),
+/// writes each native entry verbatim, and pins `panic = "unwind"` in the
+/// release profile so a workspace-inherited abort cannot apply.
+pub fn generate_cargo_toml(manifest: &BuildManifest) -> String {
+    let mut deps = format!("dreamvm-cli = \"={}\"\n", cli_version());
+    for entry in &manifest.native.crates {
+        deps.push_str(&format!("{} = {}\n", entry.name, entry.cargo_dep_value()));
+    }
+    format!(
+        "# GENERATED by `dreamvm build` -- do not edit.\n\
+         # Regenerate from dream.build.toml. See docs/rust-interop/07-assembly.md.\n\
+         [package]\n\
+         name = \"dreamvm-assembled\"\n\
+         version = \"0.0.0\"\n\
+         edition = \"2024\"\n\
+         publish = false\n\
+         \n\
+         [[bin]]\n\
+         name = \"dreamvm\"\n\
+         path = \"src/main.rs\"\n\
+         \n\
+         [dependencies]\n\
+         {deps}\n\
+         # The native panic contract rides unwinding (05-lifecycle.md); pinned\n\
+         # explicitly so a workspace-inherited `panic = \"abort\"` cannot apply.\n\
+         [profile.release]\n\
+         panic = \"unwind\"\n"
+    )
+}
+
+/// Generate `src/main.rs` for the thin bin crate: the `use <crate> as _;` link
+/// lines, the `register_build_info` stamp, and the delegation to
+/// `dreamvm_cli::run()`.
+///
+/// `manifest_sha256` / `lockfile_sha256` are computed by the orchestrator after
+/// the lockfile is resolved and threaded in here so the running binary reports
+/// its own provenance.
+pub fn generate_main_rs(
+    manifest: &BuildManifest,
+    manifest_sha256: &str,
+    lockfile_sha256: &str,
+) -> String {
+    let mut uses = String::new();
+    for entry in &manifest.native.crates {
+        // Link the crate purely for its inventory/`#[bif]` registrations.
+        uses.push_str(&format!("use {} as _;\n", entry.name));
+    }
+
+    let mut natives = String::new();
+    for entry in &manifest.native.crates {
+        natives.push_str(&format!(
+            "        dreamvm_cli::NativeCrate {{ name: {:?}.to_string(), source: {:?}.to_string() }},\n",
+            entry.name,
+            entry.source_label()
+        ));
+    }
+
+    format!(
+        "//! GENERATED by `dreamvm build` -- do not edit.\n\
+         //! Regenerate from dream.build.toml. See docs/rust-interop/07-assembly.md.\n\
+         \n\
+         {uses}\n\
+         fn main() -> std::process::ExitCode {{\n\
+         \x20   dreamvm_cli::register_build_info(dreamvm_cli::BuildInfo {{\n\
+         \x20       manifest_sha256: {manifest_sha256:?}.to_string(),\n\
+         \x20       lockfile_sha256: {lockfile_sha256:?}.to_string(),\n\
+         \x20       natives: vec![\n\
+         {natives}\
+         \x20       ],\n\
+         \x20   }});\n\
+         \x20   dreamvm_cli::run()\n\
+         }}\n"
+    )
+}
+
+// ---------------------------------------------------------------------------
+// The subcommand (orchestration -- IO + cargo shell-out)
+// ---------------------------------------------------------------------------
+
+/// `dreamvm build` arguments.
+#[derive(Debug, clap::Args)]
+pub struct BuildArgs {
+    /// The build manifest. Default: `dream.build.toml` in the current
+    /// directory.
+    #[arg(
+        long = "manifest",
+        value_name = "FILE",
+        default_value = "dream.build.toml"
+    )]
+    manifest: PathBuf,
+    /// Leave the generated bin crate on disk at DIR instead of a temp dir (the
+    /// `--eject` escape hatch: a hand-maintained bin crate is ejected output,
+    /// not a second mechanism).
+    #[arg(long = "eject", value_name = "DIR")]
+    eject: Option<PathBuf>,
+}
+
+/// Run the `dreamvm build` subcommand.
+pub fn run(args: BuildArgs) -> ExitCode {
+    let manifest_bytes = match std::fs::read(&args.manifest) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!(
+                "dreamvm build: cannot read {}: {e}",
+                args.manifest.display()
+            );
+            return ExitCode::from(EXIT_USAGE);
+        }
+    };
+    let manifest_text = match std::str::from_utf8(&manifest_bytes) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!(
+                "dreamvm build: {} is not UTF-8: {e}",
+                args.manifest.display()
+            );
+            return ExitCode::from(EXIT_USAGE);
+        }
+    };
+    let manifest = match BuildManifest::parse(manifest_text) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("dreamvm build: {e}");
+            return ExitCode::from(EXIT_USAGE);
+        }
+    };
+
+    // panic=abort refusal: check the effective RUSTFLAGS before generating.
+    let rustflags = [
+        std::env::var("RUSTFLAGS").unwrap_or_default(),
+        std::env::var("CARGO_BUILD_RUSTFLAGS").unwrap_or_default(),
+    ]
+    .join(" ");
+    if let Err(e) = refuse_panic_abort(&rustflags) {
+        eprintln!("dreamvm build: {e}");
+        return ExitCode::from(EXIT_USAGE);
+    }
+
+    match generate_and_build(
+        &manifest,
+        &manifest_bytes,
+        args.eject.as_deref(),
+        &args.manifest,
+    ) {
+        Ok(()) => ExitCode::from(EXIT_SUCCESS),
+        Err(code) => ExitCode::from(code),
+    }
+}
+
+/// Emit the crate, resolve the lockfile, re-emit `main.rs` with the hashes, run
+/// the release build, and commit the lockfile beside the manifest.
+///
+/// The cargo shell-outs are the non-thin-generator's only privilege: it never
+/// links cargo, it drives it. Returns the exit code to surface on failure.
+fn generate_and_build(
+    manifest: &BuildManifest,
+    manifest_bytes: &[u8],
+    eject: Option<&Path>,
+    manifest_path: &Path,
+) -> Result<(), u8> {
+    let crate_dir = match resolve_crate_dir(eject) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("dreamvm build: {e}");
+            return Err(EXIT_BUILD_FAILED);
+        }
+    };
+    let src_dir = crate_dir.path().join("src");
+    if let Err(e) = std::fs::create_dir_all(&src_dir) {
+        eprintln!("dreamvm build: cannot create {}: {e}", src_dir.display());
+        return Err(EXIT_BUILD_FAILED);
+    }
+
+    let cargo_toml = generate_cargo_toml(manifest);
+    write_file(&crate_dir.path().join("Cargo.toml"), cargo_toml.as_bytes())?;
+
+    // Phase 1: a placeholder main so `cargo generate-lockfile` can resolve.
+    let manifest_sha = sha256_hex(manifest_bytes);
+    let placeholder = generate_main_rs(manifest, &manifest_sha, "pending");
+    write_file(&src_dir.join("main.rs"), placeholder.as_bytes())?;
+
+    run_cargo(crate_dir.path(), &["generate-lockfile"])?;
+
+    // Commit the resolved lockfile beside the manifest and hash it.
+    let lockfile_src = crate_dir.path().join("Cargo.lock");
+    let lockfile_bytes = match std::fs::read(&lockfile_src) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("dreamvm build: cargo produced no Cargo.lock: {e}");
+            return Err(EXIT_BUILD_FAILED);
+        }
+    };
+    let committed_lock = manifest_path.with_file_name("dream.build.lock");
+    write_file(&committed_lock, &lockfile_bytes)?;
+    let lockfile_sha = sha256_hex(&lockfile_bytes);
+
+    // Phase 2: re-emit main.rs with both hashes now known, then build.
+    let stamped = generate_main_rs(manifest, &manifest_sha, &lockfile_sha);
+    write_file(&src_dir.join("main.rs"), stamped.as_bytes())?;
+
+    run_cargo(crate_dir.path(), &["build", "--release"])?;
+
+    eprintln!(
+        "dreamvm build: ok -- {} native crate(s), lockfile committed to {}",
+        manifest.native.crates.len(),
+        committed_lock.display()
+    );
+    Ok(())
+}
+
+/// A generated-crate directory: either a caller-owned `--eject` path or a
+/// self-cleaning temp dir.
+enum CrateDir {
+    Ejected(PathBuf),
+    Temp(tempfile::TempDir),
+}
+
+impl CrateDir {
+    fn path(&self) -> &Path {
+        match self {
+            CrateDir::Ejected(p) => p,
+            CrateDir::Temp(t) => t.path(),
+        }
+    }
+}
+
+fn resolve_crate_dir(eject: Option<&Path>) -> std::io::Result<CrateDir> {
+    match eject {
+        Some(dir) => {
+            std::fs::create_dir_all(dir)?;
+            Ok(CrateDir::Ejected(dir.to_path_buf()))
+        }
+        None => Ok(CrateDir::Temp(tempfile::tempdir()?)),
+    }
+}
+
+fn write_file(path: &Path, bytes: &[u8]) -> Result<(), u8> {
+    std::fs::write(path, bytes).map_err(|e| {
+        eprintln!("dreamvm build: cannot write {}: {e}", path.display());
+        EXIT_BUILD_FAILED
+    })
+}
+
+/// Shell out to cargo in `dir`. The generator never links cargo -- it drives
+/// it, streaming cargo's own diagnostics to the operator's stderr.
+fn run_cargo(dir: &Path, args: &[&str]) -> Result<(), u8> {
+    let status = std::process::Command::new("cargo")
+        .args(args)
+        .current_dir(dir)
+        .status();
+    match status {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => {
+            eprintln!("dreamvm build: `cargo {}` failed with {s}", args.join(" "));
+            Err(EXIT_BUILD_FAILED)
+        }
+        Err(e) => {
+            eprintln!(
+                "dreamvm build: cannot run `cargo {}` (is the Rust toolchain installed?): {e}",
+                args.join(" ")
+            );
+            Err(EXIT_BUILD_FAILED)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = r#"
+        [native]
+        crates = [
+          { name = "ex_tokenize_native", version = "1.3.0" },
+          { name = "acme_hsm", git = "https://example.com/acme_hsm.git", rev = "abc123" },
+        ]
+    "#;
+
+    #[test]
+    fn manifest_parses_both_source_shapes() {
+        let m = BuildManifest::parse(SAMPLE).expect("parses");
+        assert_eq!(m.native.crates.len(), 2);
+        assert_eq!(m.native.crates[0].name, "ex_tokenize_native");
+        assert_eq!(m.native.crates[0].source_label(), "1.3.0");
+        assert_eq!(
+            m.native.crates[1].source_label(),
+            "git:https://example.com/acme_hsm.git#abc123"
+        );
+    }
+
+    #[test]
+    fn manifest_unknown_key_is_a_loud_error() {
+        // A build-time key in the wrong file (or a typo) fails loud.
+        let err = BuildManifest::parse("[native]\nverified_against = {}\n").unwrap_err();
+        assert!(matches!(err, BuildError::Toml(_)));
+    }
+
+    #[test]
+    fn manifest_entry_needs_exactly_one_source() {
+        let none = BuildManifest::parse("[native]\ncrates = [{ name = \"x\" }]\n").unwrap_err();
+        assert!(matches!(none, BuildError::BadEntry(_)));
+
+        let both = BuildManifest::parse(
+            "[native]\ncrates = [{ name = \"x\", version = \"1.0\", git = \"g\" }]\n",
+        )
+        .unwrap_err();
+        assert!(matches!(both, BuildError::BadEntry(_)));
+    }
+
+    #[test]
+    fn panic_abort_is_refused_in_any_spelling() {
+        assert!(refuse_panic_abort("-C panic=abort").is_err());
+        assert!(refuse_panic_abort("-Cpanic=\"abort\"").is_err());
+        assert!(refuse_panic_abort("--cfg foo -C panic=abort -C opt-level=3").is_err());
+        // The healthy cases pass.
+        assert!(refuse_panic_abort("").is_ok());
+        assert!(refuse_panic_abort("-C panic=unwind").is_ok());
+        assert!(refuse_panic_abort("-C target-cpu=native").is_ok());
+    }
+
+    #[test]
+    fn sha256_matches_the_known_empty_vector() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    #[test]
+    fn generated_cargo_toml_pins_cli_and_natives_and_unwind() {
+        let m = BuildManifest::parse(SAMPLE).unwrap();
+        let toml = generate_cargo_toml(&m);
+        // Exact `=` pin on the CLI: the generated bin must match the generator.
+        assert!(toml.contains(&format!("dreamvm-cli = \"={}\"", env!("CARGO_PKG_VERSION"))));
+        // Native entries verbatim.
+        assert!(toml.contains("ex_tokenize_native = { version = \"1.3.0\" }"));
+        assert!(toml.contains(
+            "acme_hsm = { git = \"https://example.com/acme_hsm.git\", rev = \"abc123\" }"
+        ));
+        // The panic contract is pinned to unwinding.
+        assert!(toml.contains("panic = \"unwind\""));
+    }
+
+    #[test]
+    fn generated_main_links_natives_and_stamps_build_info() {
+        let m = BuildManifest::parse(SAMPLE).unwrap();
+        let main = generate_main_rs(&m, "aa11", "bb22");
+        // One link line per native crate, purely for its inventory registration.
+        assert!(main.contains("use ex_tokenize_native as _;"));
+        assert!(main.contains("use acme_hsm as _;"));
+        // The provenance stamp carries the hashes and the source labels.
+        assert!(main.contains("manifest_sha256: \"aa11\".to_string()"));
+        assert!(main.contains("lockfile_sha256: \"bb22\".to_string()"));
+        assert!(main.contains(
+            "dreamvm_cli::NativeCrate { name: \"ex_tokenize_native\".to_string(), source: \"1.3.0\".to_string() }"
+        ));
+        // Delegation to the shared entry point closes the generated main.
+        assert!(main.contains("dreamvm_cli::run()"));
+    }
+
+    #[test]
+    fn generated_main_compiles_as_a_token_stream() {
+        // A cheap guard that the emitted source is at least syntactically valid
+        // Rust -- catches a stray brace / quote in the generator before the
+        // (unsandboxable) real cargo build would.
+        let m = BuildManifest::parse(SAMPLE).unwrap();
+        let main = generate_main_rs(&m, "aa", "bb");
+        syn::parse_file(&main).expect("generated main.rs must be valid Rust");
+        let toml = generate_cargo_toml(&m);
+        toml::from_str::<toml::Value>(&toml).expect("generated Cargo.toml must be valid TOML");
+    }
+}
