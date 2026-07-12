@@ -105,8 +105,8 @@ pub fn install_fiber_module(sched: &mut Scheduler) -> DreamModule {
     module
 }
 
-/// Spawn `fiber` as a BEAM process on the synthetic `module` (from
-/// [`install_fiber_module`]), returning its pid.
+/// Spawn `fiber` as a BEAM process on the synthetic fiber module (installed at
+/// scheduler construction), returning its pid.
 ///
 /// Deposits the built `FiberFuture` under a one-shot token, spawns the process
 /// with that token as its entry argument, and marks it a fiber (so the
@@ -116,19 +116,19 @@ pub fn install_fiber_module(sched: &mut Scheduler) -> DreamModule {
 ///
 /// Deposit runs on THIS thread; the fiber then runs on this scheduler (it is
 /// R5-pinned as a permanently-`TrapWaiting` process), so the bootstrap pops the
-/// deposit from the same thread-local registry.
-pub fn spawn_fiber(
-    sched: &mut Scheduler,
-    module: &DreamModule,
-    fiber: dreamvm_fiber::FiberFuture,
-) -> ErlPid {
+/// deposit from the same thread-local registry. The synthetic module is
+/// retrieved from the registry rather than passed in, so an off-VM caller
+/// (`Node::spawn_sync`) whose factory holds only `&mut Scheduler` can spawn a
+/// fiber with no module reference to thread through.
+pub fn spawn_fiber(sched: &mut Scheduler, fiber: dreamvm_fiber::FiberFuture) -> ErlPid {
+    let module = installed_fiber_module(sched);
     let token = dreamvm_fiber::deposit_pending_fiber(fiber);
     let boot_fn = sched
         .atom_table()
         .intern(FIBER_BOOT_FN)
         .expect("atom table cap: fiber boot");
     let pid = sched.spawn(
-        module.clone(),
+        (*module).clone(),
         EntryPoint {
             function: boot_fn,
             args: vec![Term::int(token as i64)],
@@ -146,4 +146,18 @@ pub fn spawn_fiber(
         proc.flags.migration_pinned = true;
     }
     pid
+}
+
+/// The synthetic `dreamvm_fiber:boot/1` module, retrieved from the dispatch
+/// registry it was registered into at construction ([`install_fiber_module`],
+/// called from `Scheduler::build`). Panics if it is absent -- the fiber tier is
+/// baked into every scheduler, so its absence is a construction-wiring bug.
+fn installed_fiber_module(sched: &Scheduler) -> std::sync::Arc<DreamModule> {
+    let mod_idx = sched
+        .atom_table()
+        .intern(FIBER_MODULE)
+        .expect("atom table cap: fiber module");
+    sched
+        .registered_module(&mod_idx)
+        .expect("the synthetic fiber module is installed at scheduler construction")
 }

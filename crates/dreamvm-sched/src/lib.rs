@@ -811,8 +811,15 @@ impl Scheduler {
         Self::build(atom_table, bif_table, node_name)
     }
 
-    fn build(atom_table: AtomTable, bif_table: BifTable, node_name: Option<&str>) -> Self {
+    fn build(atom_table: AtomTable, mut bif_table: BifTable, node_name: Option<&str>) -> Self {
         let atom_table = Arc::new(atom_table);
+        // Bake the fiber tier (v0.8 D3) into every scheduler: the bootstrap BIF
+        // must be seeded BEFORE the table is frozen into the dispatch structures
+        // (below). The synthetic `dreamvm_fiber:boot/1` module is installed after
+        // construction (it needs the built atom table + module registry);
+        // `fiber::spawn_fiber` then retrieves it from the registry, so
+        // `Node::spawn_sync` works against any booted VM with no extra wiring.
+        crate::fiber::register_fiber_bif(&mut bif_table);
         let export_registry = Arc::new(ExportRegistry::new());
         let mut table = match node_name {
             Some(name) => {
@@ -898,7 +905,7 @@ impl Scheduler {
         );
         let slot_context_cache = SlotContextCache::new(&env);
 
-        let sched = Self {
+        let mut sched = Self {
             pool: Pool::new(),
             table,
             env: Arc::new(env),
@@ -938,6 +945,10 @@ impl Scheduler {
             drive_ledger: crate::drive_ledger::DriveLedger::default(),
         };
         sched.register_socket_delivery_waker();
+        // Install the synthetic fiber module now that the atom table + module
+        // registry exist (D3); `fiber::spawn_fiber` retrieves it from the
+        // registry. Siblings share this `Arc<Environment>`, so they inherit it.
+        crate::fiber::install_fiber_module(&mut sched);
         sched
     }
 
@@ -1433,6 +1444,13 @@ impl Scheduler {
         self.env
             .module_generation
             .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Look up a registered module by name in the dispatch registry, cloning the
+    /// `Arc`. The fiber tier's spawn path uses it to retrieve the synthetic
+    /// `dreamvm_fiber:boot/1` module installed at construction.
+    pub(crate) fn registered_module(&self, module: &AtomIndex) -> Option<Arc<DreamModule>> {
+        self.env.modules.read().unwrap().get(module).cloned()
     }
 
     /// Drop `module` from the cross-module dispatch table (mirror of

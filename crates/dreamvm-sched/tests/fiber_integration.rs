@@ -31,7 +31,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_fiber::{Desire, FiberFuture, FiberOutcome, Resume, channel};
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::{ExitReason, FiberPark, ProcessStatus, SpawnOpts};
-use dreamvm_sched::fiber::{install_fiber_module, register_fiber_bif, spawn_fiber};
+use dreamvm_sched::fiber::spawn_fiber;
 use dreamvm_sched::{EntryPoint, InterpError, RunResult, Scheduler};
 use dreamvm_term::{AtomIndex, ReprView, Term};
 
@@ -46,13 +46,12 @@ impl AtomLowerer for TableLowerer<'_> {
     }
 }
 
-/// A scheduler wired with fiber support (the bootstrap BIF + synthetic module)
-/// AND the real `fairness_balanced:spin/1` fixture loaded as the co-runner.
-/// Returns `(scheduler, fiber_module, sibling_module)`.
-fn build_fiber_sched() -> (Scheduler, DreamModule, DreamModule) {
-    let mut bif_table = BifTable::new();
-    register_fiber_bif(&mut bif_table);
-
+/// A scheduler with the `fairness_balanced:spin/1` fixture loaded as the
+/// co-runner. The fiber tier (bootstrap BIF + synthetic `dreamvm_fiber:boot/1`
+/// module) is baked into every `Scheduler` at construction, so no explicit
+/// wiring is needed. Returns `(scheduler, sibling_module)`.
+fn build_fiber_sched() -> (Scheduler, DreamModule) {
+    let bif_table = BifTable::new();
     let atom_table = AtomTable::default();
     let bytes = dreamvm_test_fixtures::fixture_bytes("fairness_balanced");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse beam");
@@ -61,8 +60,7 @@ fn build_fiber_sched() -> (Scheduler, DreamModule, DreamModule) {
 
     let mut sched = Scheduler::new(atom_table, bif_table);
     sched.register_module(Arc::new(sibling.clone()));
-    let fiber_mod = install_fiber_module(&mut sched);
-    (sched, fiber_mod, sibling)
+    (sched, sibling)
 }
 
 /// Spawn the CPU-bound `fairness_balanced:spin/1` sibling so the run queue stays
@@ -116,7 +114,7 @@ fn ref_n(n: u32) -> erly_symbols::Ref {
 // ===========================================================================
 #[test]
 fn fiber_sleeps_scheduler_moves_on_then_resumes_with_heap_term() {
-    let (mut sched, fiber_mod, sibling_mod) = build_fiber_sched();
+    let (mut sched, sibling_mod) = build_fiber_sched();
     let sibling = spawn_sibling(&mut sched, &sibling_mod, 2_000_000);
 
     // compute -> sleep 5ms -> resume -> build {fiber_ok, 99} -> return.
@@ -127,11 +125,7 @@ fn fiber_sleeps_scheduler_moves_on_then_resumes_with_heap_term() {
         assert!(matches!(channel::take_resume(), Resume::TimerFired));
         Ok(fiber_ok_99())
     });
-    let fiber_pid = spawn_fiber(
-        &mut sched,
-        &fiber_mod,
-        FiberFuture::new(coroutine, "sleeper".into()),
-    );
+    let fiber_pid = spawn_fiber(&mut sched, FiberFuture::new(coroutine, "sleeper".into()));
 
     let mut parked = false;
     let mut sibling_slots_during_park = 0usize;
@@ -202,7 +196,7 @@ fn killing_a_parked_fiber_runs_stack_destructors() {
     DROPS.store(0, Ordering::SeqCst);
     GUARD_ENTERED.store(false, Ordering::SeqCst);
 
-    let (mut sched, fiber_mod, sibling_mod) = build_fiber_sched();
+    let (mut sched, sibling_mod) = build_fiber_sched();
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 4_000_000);
 
     // Park with a Drop-instrumented local live across the suspend.
@@ -214,11 +208,7 @@ fn killing_a_parked_fiber_runs_stack_destructors() {
         yielder.suspend(());
         unreachable!("the test kills the fiber while it is parked");
     });
-    let fiber_pid = spawn_fiber(
-        &mut sched,
-        &fiber_mod,
-        FiberFuture::new(coroutine, "guarded".into()),
-    );
+    let fiber_pid = spawn_fiber(&mut sched, FiberFuture::new(coroutine, "guarded".into()));
 
     // Drive until the body has actually run (its DropProbe is live on the parked
     // stack): merely installing the trap is not enough; the body first runs
@@ -270,7 +260,7 @@ fn killing_a_parked_fiber_runs_stack_destructors() {
 // ===========================================================================
 #[test]
 fn fiber_body_panic_is_isolated_as_rust_panic_exit() {
-    let (mut sched, fiber_mod, sibling_mod) = build_fiber_sched();
+    let (mut sched, sibling_mod) = build_fiber_sched();
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 4_000_000);
 
     // compute -> sleep 1ms -> resume -> panic.
@@ -281,11 +271,7 @@ fn fiber_body_panic_is_isolated_as_rust_panic_exit() {
         let _ = channel::take_resume();
         panic!("smoke me a kipper");
     });
-    let fiber_pid = spawn_fiber(
-        &mut sched,
-        &fiber_mod,
-        FiberFuture::new(coroutine, "panicky".into()),
-    );
+    let fiber_pid = spawn_fiber(&mut sched, FiberFuture::new(coroutine, "panicky".into()));
 
     // The abnormal exit reason -- observed either as the process exiting Abnormal
     // (through the shared trap tail) or as the exception surfacing out of the
@@ -326,7 +312,7 @@ fn fiber_body_panic_is_isolated_as_rust_panic_exit() {
 // ===========================================================================
 #[test]
 fn fiber_recv_any_resolves_on_message_arrival() {
-    let (mut sched, fiber_mod, sibling_mod) = build_fiber_sched();
+    let (mut sched, sibling_mod) = build_fiber_sched();
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 4_000_000);
 
     let coroutine = Coroutine::new(|yielder, ()| -> FiberOutcome {
@@ -338,11 +324,7 @@ fn fiber_recv_any_resolves_on_message_arrival() {
             other => panic!("expected a message, got {other:?}"),
         }
     });
-    let fiber_pid = spawn_fiber(
-        &mut sched,
-        &fiber_mod,
-        FiberFuture::new(coroutine, "receiver".into()),
-    );
+    let fiber_pid = spawn_fiber(&mut sched, FiberFuture::new(coroutine, "receiver".into()));
 
     // Drive until parked on recv-any.
     let mut parked = false;
@@ -390,7 +372,7 @@ fn fiber_recv_any_resolves_on_message_arrival() {
 // ===========================================================================
 #[test]
 fn fiber_recv_refs_resolves_on_watched_reply() {
-    let (mut sched, fiber_mod, sibling_mod) = build_fiber_sched();
+    let (mut sched, sibling_mod) = build_fiber_sched();
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 4_000_000);
 
     let watched = ref_n(7);
@@ -410,7 +392,6 @@ fn fiber_recv_refs_resolves_on_watched_reply() {
     });
     let fiber_pid = spawn_fiber(
         &mut sched,
-        &fiber_mod,
         FiberFuture::new(coroutine, "refs_receiver".into()),
     );
 
