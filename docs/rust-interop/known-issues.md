@@ -509,6 +509,19 @@ defects and warts.
   is consuming), not a demo bug; the fix would be to register only once the
   drive task is live. Do NOT paper over it in the test with a retry.
   [from: E5 Stage 1b lane; owner: C1/C2b]
+  ORCHESTRATOR ANALYSIS (2026-07-12, sharpening not dismissal): the
+  hypothesized interleave should NOT be possible on the synchronous
+  spawn path -- `spawn_gen_server` registers the name (gen_server_host
+  .rs:164), runs init, installs the host (222) and spawns the drive
+  task (237) all inside ONE function holding `&mut Scheduler` on the
+  scheduler thread, so no BEAM code can run between the registration
+  and the install; and messages that DO land meanwhile sit in the
+  ProcessTable mailbox and are flushed through `handle_message` once
+  `drive_rust_hosts` runs. If this recurs, the cause is therefore
+  ELSEWHERE (candidates: the tokio drive task not polled within the
+  caller's 5s window under extreme load; an alias-reply route dropping
+  under contention). Do NOT paper over with a retry -- capture the
+  failing run's daemon stderr, which is the missing evidence.
 
 - **A native crate carrying SERVICES cannot sit below `dreamvm`.** Layer
   fact worth stating once, because it decides where a native crate lives: a
