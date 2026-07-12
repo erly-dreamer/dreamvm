@@ -589,7 +589,11 @@ fn run_differential(battery: &str, battery_name: &str, elixir_root: &Path, otp_r
         .env("DREAM_ELIXIR_ROOT", elixir_root)
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("RUST_LOG", "off");
-    let actual = run_bounded(dream, Duration::from_secs(60));
+    // ~36s under a saturated full-workspace sweep left only ~1.7x headroom on
+    // the old 60s cap. Bumped to 120s (~2x contended, ~8-10x isolation) per the
+    // env-fragile cap class -- still under the 180s harness default, so no
+    // nextest override is needed. See .config/nextest.toml.
+    let actual = run_bounded(dream, Duration::from_secs(120));
     let _ = std::fs::remove_file(&script_path);
 
     assert!(
