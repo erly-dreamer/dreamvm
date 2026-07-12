@@ -1,0 +1,236 @@
+//! v0.8 (the reachability unblock): the daemon's native child-spawn seam, end
+//! to end against the real pieces.
+//!
+//! The chain this proves is the one that did not exist before: a child type
+//! registered at LINK TIME by a native crate, looked up through the ERASED
+//! `NativeSpawner` hook that a BIF (far below the scheduler) can reach, spawned
+//! through the C1 `SpawnChildRequest` seam under a real `&mut Scheduler`, and
+//! handed back as a real, registered, LINKED, callable pid.
+//!
+//! Everything here is real: a real `Scheduler` owning a real `ProcessTable`, the
+//! real `install_native_spawner` the daemon calls at boot, the real inventory
+//! registry, the real `spawn_gen_server` home, and a real `$gen_call` round trip
+//! against the spawned service.
+//!
+//! What this file does NOT cover, deliberately: the BEAM-bytecode half
+//! (`:dreamvm.spawn_native(...)` compiled into a `.beam` and run in the shipped
+//! daemon). That needs a native child type COMPILED INTO the shipped binary,
+//! which is `dreamvm build`'s job (E1 assembly) -- the stock binary registers no
+//! types, by design. The BIF-side half of the chain (the `wants_env` pole
+//! dispatching and its `Env` verbs reaching the live `ProcessTable`) is proved in
+//! `dreamvm-interp`'s `wants_env_bif_dispatches_through_the_production_path_and_sends`.
+
+use std::sync::Arc;
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_host_runtime::{install_native_spawner, register_native_gen_server};
+use dreamvm_mailbox::RecvResult;
+use dreamvm_process::{ProcessStatus, RegName, SpawnOpts};
+use dreamvm_sched::Scheduler;
+use dreamvm_term::{AtomIndex, ReprView, Term as DreamTerm};
+use erly_etf::Term as EtfTerm;
+use erly_genserver_core::{CallReply, CastReply, GenServer, InfoReply};
+use erly_node_substrate::GenCallEnvelope;
+use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
+use tokio::runtime::Runtime;
+
+const NODE: &str = "dream@127.0.0.1";
+
+fn atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).expect("valid atom")
+}
+
+fn runtime() -> Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime builds")
+}
+
+/// The native service a third-party crate would ship: an echo server that
+/// answers `ping` with `pong`. Registered as a spawnable child type below.
+struct Planner;
+
+impl GenServer for Planner {
+    type State = ();
+
+    fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
+        Ok(())
+    }
+
+    fn handle_call(state: Self::State, envelope: GenCallEnvelope) -> CallReply<Self::State> {
+        let reply_term = match &envelope.request {
+            EtfTerm::Atom(a) if a.as_str() == "ping" => EtfTerm::Atom(atom("pong")),
+            _ => EtfTerm::Atom(atom("bad_request")),
+        };
+        CallReply::Reply { reply_term, state }
+    }
+
+    fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {
+        CastReply::Continue { state }
+    }
+
+    fn handle_info(state: Self::State, _msg: EtfTerm) -> InfoReply<Self::State> {
+        InfoReply::Continue { state }
+    }
+}
+
+// The one line a native crate writes to make its service spawnable from BEAM.
+// No first-party VM source is edited; the registration is collected at link time.
+register_native_gen_server!(planner, Planner);
+
+fn whereis(sched: &Scheduler, name: &str) -> Option<ErlPid> {
+    match sched
+        .process_table()
+        .whereis_name(&AtomIndex::pack(atom(name), 0, 0))
+    {
+        Some(RegName::Pid(p)) => Some(p),
+        _ => None,
+    }
+}
+
+/// Drive the scheduler until `f` answers, or give up. `run_one` is what drains
+/// the `SpawnChildRequest` queue at its slot boundary, so this is the pump the
+/// whole seam turns on.
+fn pump_until<T>(
+    sched: &mut Scheduler,
+    tries: usize,
+    mut f: impl FnMut(&mut Scheduler) -> Option<T>,
+) -> Option<T> {
+    for _ in 0..tries {
+        let _ = sched.run_one();
+        if let Some(v) = f(sched) {
+            return Some(v);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    None
+}
+
+/// The full seam: register -> install -> request -> drain -> live linked pid ->
+/// answer a `$gen_call`.
+#[test]
+fn spawn_native_seam_starts_a_registered_linked_callable_rust_gen_server() {
+    let rt = runtime();
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+
+    // What the daemon does at boot.
+    install_native_spawner(&mut sched, rt.handle());
+
+    // What the BIF does: reach the seam through the erased hook on ProcessTable.
+    let spawner = Arc::clone(
+        sched
+            .process_table()
+            .native_spawner()
+            .expect("install_native_spawner must install the hook the BIF reads through"),
+    );
+
+    assert!(
+        spawner.types().iter().any(|t| t == "planner"),
+        "register_native_gen_server! must publish the type at link time; got {:?}",
+        spawner.types()
+    );
+
+    // An unknown type never reaches the scheduler -- it fails at the registry,
+    // naming what IS registered (the diagnostic a typo'd child spec needs).
+    match spawner.request_spawn(
+        "nope",
+        vec![],
+        None,
+        sched.process_table_mut().spawn(SpawnOpts::default()),
+    ) {
+        Err(dreamvm_bif_traits::NativeSpawnError::UnknownType { requested, known }) => {
+            assert_eq!(requested, "nope");
+            assert!(known.iter().any(|t| t == "planner"));
+        }
+        other => panic!("an unregistered type must fail at the registry, got {other:?}"),
+    }
+
+    // The caller a supervisor would be: the child links to it.
+    let caller = sched.process_table_mut().spawn(SpawnOpts::default());
+
+    // `[]` (an empty list) as the init args, ETF-encoded exactly as the BIF sends
+    // them: `term_to_binary([])` is the 131-prefixed NIL_EXT.
+    let init_etf = vec![131, 106];
+
+    let rx = spawner
+        .request_spawn("planner", init_etf, Some(atom("planner")), caller.clone())
+        .expect("a registered type issues a request");
+
+    // The factory runs at the scheduler's next slot boundary, NOT here: this is
+    // the whole reason the BIF traps instead of blocking.
+    let pid = pump_until(&mut sched, 400, |s| whereis(s, "planner"))
+        .expect("the drained factory must spawn and register the child");
+
+    // The reply reached the channel the BIF would have trapped over.
+    let replied = rt
+        .block_on(async { tokio::time::timeout(std::time::Duration::from_secs(5), rx).await })
+        .expect("the reply must arrive")
+        .expect("the oneshot must not be dropped")
+        .expect("the child must start");
+    assert_eq!(replied, pid, "the seam hands back the pid it registered");
+
+    // start_link semantics: the link is established INSIDE the factory, so it
+    // holds whether or not the caller ever sees the reply.
+    assert!(
+        sched
+            .process_table()
+            .get(&caller)
+            .expect("caller alive")
+            .rare_opt()
+            .is_some_and(|r| r.links.contains(&pid)),
+        "spawn_native is start_link-shaped: the child must be linked to its caller"
+    );
+
+    // And it is a real, live Rust gen_server: a `$gen_call` gets a real answer.
+    let client = sched.process_table_mut().spawn(SpawnOpts::default());
+    sched
+        .process_table_mut()
+        .get_mut(&client)
+        .expect("client alive")
+        .status = ProcessStatus::Waiting;
+    let mref = ErlRef::new(atom(NODE), 0, &[7, 0, 0]).expect("ref");
+
+    let envelope = DreamTerm::tuple(vec![
+        DreamTerm::atom(atom("$gen_call")),
+        DreamTerm::tuple(vec![
+            DreamTerm::pid(dreamvm_term::Pid::new(client.clone())),
+            DreamTerm::reference(dreamvm_term::Ref::new(mref.clone())),
+        ]),
+        DreamTerm::atom(atom("ping")),
+    ]);
+    assert!(
+        sched.process_table_mut().send(&pid, envelope),
+        "the service takes a gen_call"
+    );
+
+    let reply = pump_until(&mut sched, 400, |s| {
+        let proc = s
+            .process_table_mut()
+            .get_mut(&client)
+            .expect("client alive");
+        match proc.inbox.try_receive(|t| {
+            matches!(t.view(), ReprView::Tuple(p) if p.len() == 2
+                && matches!(p[0].view(), ReprView::Ref(r) if r.inner() == &mref))
+        }) {
+            RecvResult::Consumed(msg) => {
+                let ReprView::Tuple(pair) = msg.view() else {
+                    unreachable!("matched a 2-tuple")
+                };
+                Some(pair[1].clone())
+            }
+            _ => None,
+        }
+    })
+    .expect("the spawned service must answer the gen_call");
+
+    assert_eq!(
+        reply,
+        DreamTerm::atom(atom("pong")),
+        "the Rust gen_server spawned through the daemon seam answers real calls"
+    );
+
+    drop(rt);
+}

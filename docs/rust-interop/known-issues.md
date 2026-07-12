@@ -15,57 +15,65 @@ defects and warts.
 
 ## Bugs / parity divergences (fix; these are wrong, not just ugly)
 
-- **THE REACHABILITY GAP (milestone-level; found by E5 Stage 1,
-  2026-07-12).** Every native-process substrate v0.8 built (C1/C2/C2b
-  gen_server homes, C3 `Node`, D1/D2/D3 tiers, C4 imports, A6 timers)
-  is reachable ONLY through the Rust EMBEDDING API (`HeadlessVm` /
-  `LiveVm` / `Dream` / `Node`), each of which constructs its OWN
-  in-process `Scheduler`. The shipped `dreamvm` DAEMON -- the thing
-  that runs Phoenix and that operators actually deploy -- installs NO
-  native host, exposes NO native-spawn BIF, and has NO
-  `DreamVM.Native` child-spec shim (05-lifecycle specifies one
-  verbatim). The two VM instances have no bridge. So an Elixir app in
-  a real daemon CANNOT put a Rust gen_server in its supervision tree,
-  cannot `GenServer.call` one, and cannot reach `Node`/imports/timers.
-  VERIFIED: zero `spawn_gen_server|install_rust_host` call sites in
-  `dreamvm-cli`/`dreamvm`; `dreamvm_mod.rs` is 4 read-only BIFs.
-  - **CORRECTION (2026-07-12, orchestrator): the daemon DOES install
-    native hosts** -- `install_native_file_server_2` /
-    `install_native_erpc_host` / `install_native_io_host` /
-    `install_native_code_host` all run at daemon boot with
-    `&mut Scheduler` (daemon_cmd.rs ~2709). So the boot-time seam
-    EXISTS and works; what is missing is narrower and more precise:
-    (a) no USER-FACING spawn path (no native-spawn BIF, no
-    `DreamVM.Native` child-spec shim, no child-type registry), and
-    (b) the daemon retains no `Node`/`spawn_child_sender` handle after
-    boot, so nothing can spawn a native process AFTER startup. The
-    unblocking work is therefore an EXTENSION of a working pattern,
-    not a new bridge: register the C1 child-spawn seam at daemon boot,
-    expose it through a spawn BIF + the Elixir shim + a type registry.
-  - **Corollary: the `Env` facade has NO production home.** `#[bif]`
-    offers `wants_process` (-> `&Pid`, `&mut ProcessTable`) but no
-    `wants_env`. EVERY `Env::new_bif` call site in the workspace is
-    inside a `#[cfg(test)]` mod. So `gen_call_send(env,..)`,
-    `ReplyTo::reply(env,..)`, `Env::send_after`, `Env::apply` have
-    ZERO production callers -- the C2 specialist proof hand-rolls the
-    gen_call wire against `ProcessTable` and its own header says it
-    cannot drive the C2 vocabulary. A5 (the seam) is real and honored
-    by the scheduler; the AUTHOR HOME that holds an `Env` is not.
-  - **Consequence for E5:** acceptance elements 2, 4a, 4b (THE GATING
-    SEAM), 5, and 6 are all BLOCKED in a real daemon. Only elements 1
-    (ex_tokenize via NIF interception) and 3 (dirty_cpu + cancel +
-    blocking_pool_info) are daemon-reachable today.
-  - **The unblocking work (orchestrator-owned, top of queue):** a
-    daemon-side native-host boot seam (`DreamVM.Native` child-spec +
-    a native-spawn BIF + a child-type registry, per 05-lifecycle) AND
-    an Env-holding BIF form (`wants_env`) -- together, the
-    "in-scheduler specialist" home that C5's R6 e2e, C4's inline rung,
-    and E5's gating element all retarget to.
-  - **Process lesson:** the readiness audit read increments as
-    "landed" without asking REACHABLE FROM WHERE. A substrate proven
-    only under an in-process test Scheduler is not shipped to the
-    operator. Every future "is X ready" audit asks: reachable from
-    the DAEMON, or only from the embedding API?
+- **THE REACHABILITY GAP: the two mechanisms LANDED; the last mile is
+  E1's.** The `wants_env` BIF pole and the daemon native-spawn seam are in
+  (`dreamvm:spawn_native/2,3`, `dreamvm:native_types/0`, the
+  `NativeChildType` inventory registry, `install_native_spawner` at daemon
+  boot). The `Env` facade has production callers. What REMAINS of the gap:
+  - **No native child type is compiled into the SHIPPED binary.** The
+    registry is inventory-collected, and the stock `dreamvm` binary links no
+    native crate, so `dreamvm:native_types/0` answers `[]` there and
+    `spawn_native` raises `unknown_native_type`. Getting a type INTO the
+    binary is `dreamvm build` (E1 assembly). Until an E1-built binary exists,
+    acceptance element 2 is proved one layer down: `dreamvm-host-runtime`'s
+    `native_spawn_seam` test runs the whole chain (link-time registration ->
+    erased hook -> C1 seam -> registered + linked pid -> answered `$gen_call`)
+    against a real `Scheduler`, and `dreamvm-interp`'s
+    `wants_env_bif_dispatches_through_the_production_path_and_sends` proves
+    the BIF-side half. The BEAM-bytecode-in-a-real-daemon rung is the one
+    untested link.
+  - **No `DreamVM.Native` child-spec shim (05-lifecycle specifies one
+    verbatim).** DELIBERATE, not an oversight: the workspace ships NO
+    Elixir-facing surface at all -- every `.ex` in the tree is a test fixture
+    or the `acceptance/phoenix_app` demo. There is no shipped Elixir library,
+    hex package, or `lib/` for the module to live in, and inventing one is a
+    packaging decision above a lane's pay grade. It is ALSO not blocking:
+    `spawn_native` is start_link-shaped, so a supervision-tree entry works
+    today with a plain MFA child spec --
+    `%{id: :planner, start: {:dreamvm, :spawn_native, [:planner, [], :planner]}}`.
+    The shim is sugar over that. DECIDE: does DREAM ship an Elixir package?
+    If yes, that package is the shim's home and 05-lifecycle stands; if no,
+    05-lifecycle's verbatim spec should be rewritten around the MFA child spec.
+
+- **The `wants_env` body holds `&mut dyn EnvOps`, not the concrete
+  `&mut Env<'_, '_, P, NoSuspend>` the design sketches.** FORCED by the layer
+  DAG, not a shortcut: `Env`'s `Proc` is the interpreter's `ProcessImpl<P>` and
+  its `Ctx` is `ProcessBifCtx` -- layer-7 types a BIF crate (layer 6) cannot
+  name -- and `inventory` collects only CONCRETE values, so a generic body is
+  not a registrable function pointer. An object-safe erasure that layer 5 owns
+  is the only shape satisfying both. Consequences, all acceptable but worth
+  naming: (a) `EnvOps` duplicates `Env`'s verb signatures as forwarding
+  one-liners, so a new `Env` verb must be added in two places (a compile error
+  if you forget, not a silent gap); (b) the messaging vocabulary
+  (`gen_call_send`, `ReplyTo::reply`, `Dest::resolve`) is still generic over
+  the CONCRETE `Env<P, S>`, so a `dyn EnvOps` BIF body cannot call it -- see
+  the next entry; (c) B3's no-suspend law is enforced structurally (the trait
+  carries no suspend verb) rather than by the `IsSuspendable` diagnostic, which
+  is stronger but means the rendered-diagnostic tribunal case only guards the
+  concrete-`Env` contexts. If the C/D-tier work ever wants ONE spelling across
+  BIF and fiber bodies, the fix is to make the vocabulary generic over
+  `E: EnvOps + ?Sized`.
+
+- **The C2 messaging vocabulary STILL has no production caller.**
+  `gen_call_send` / `ReplyTo::reply` are generic over `Env<'_, '_, P, S>`, and
+  the only production `Env`-holder is now a `#[bif]`, which holds the erased
+  `dyn EnvOps` (above) and is `NoSuspend` anyway -- it cannot await a reply. So
+  the vocabulary's real home is the IN-SCHEDULER SPECIALIST (a `CanSuspend`
+  context), which is not built yet. This is the design's own answer
+  (03-env-and-suspend: the CanSuspend contexts are the fiber tier and the
+  in-scheduler native-receive context), so it is not a regression -- but the
+  reachability lane did NOT give C2 its first caller, and any note claiming
+  otherwise is wrong. [from: lane-reach]
 
 - **`dreamvm:blocking_pool_info/0`'s `in_flight` does not measure the
   blocking pool.** It is `pending_trap_count()` -- EVERY process on
