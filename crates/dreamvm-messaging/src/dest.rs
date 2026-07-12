@@ -87,6 +87,17 @@ pub enum DestError {
     NeedsResolver,
 }
 
+impl std::fmt::Display for DestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotRegistered => f.write_str("registered process name was not found"),
+            Self::NeedsResolver => f.write_str("destination requires the async resolver"),
+        }
+    }
+}
+
+impl std::error::Error for DestError {}
+
 impl Dest {
     /// Resolve a directly addressable destination through the `Env` context.
     ///

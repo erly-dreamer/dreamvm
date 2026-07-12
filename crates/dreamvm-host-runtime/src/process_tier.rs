@@ -262,6 +262,17 @@ pub enum RecvTimeout {
     Closed,
 }
 
+impl std::fmt::Display for RecvTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Timeout => f.write_str("receive timed out"),
+            Self::Closed => f.write_str("process mailbox closed"),
+        }
+    }
+}
+
+impl std::error::Error for RecvTimeout {}
+
 /// The handle a thread-tier body receives: its pid, its mailbox, and the init
 /// ack. The thread tier waits on the channel by BLOCKING the OS thread (genuine
 /// blocking is legal here); it never suspends through the VM, so it has no `Env`

@@ -43,6 +43,14 @@ use crate::ConvError;
 #[derive(Debug)]
 pub enum NoError {}
 
+impl std::fmt::Display for NoError {
+    fn fmt(&self, _f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {}
+    }
+}
+
+impl std::error::Error for NoError {}
+
 // ---------------------------------------------------------------------------
 // ImportError + the infra error
 // ---------------------------------------------------------------------------
@@ -68,6 +76,24 @@ impl<E> From<ImportInfraError> for ImportError<E> {
     #[inline]
     fn from(e: ImportInfraError) -> Self {
         ImportError::Eval(e)
+    }
+}
+
+impl<E: std::fmt::Display> std::fmt::Display for ImportError<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Business(error) => write!(f, "import returned a business error: {error}"),
+            Self::Eval(error) => write!(f, "import failed: {error}"),
+        }
+    }
+}
+
+impl<E: std::error::Error + 'static> std::error::Error for ImportError<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Business(error) => Some(error),
+            Self::Eval(error) => Some(error),
+        }
     }
 }
 
@@ -142,7 +168,14 @@ impl std::fmt::Display for ImportInfraError {
     }
 }
 
-impl std::error::Error for ImportInfraError {}
+impl std::error::Error for ImportInfraError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Decode(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 impl From<ConvError> for ImportInfraError {
     #[inline]

@@ -147,6 +147,7 @@ pub use io_host::{DiscardSink, IoHostInbound, SupervisedIoHost, install_io_host}
 pub use headless::HeadlessVm;
 // Embedded mode (v0.8 E7): the public embedding surface -- DREAM as a crate a
 // Rust binary links, the way SQLite links into an app (14-embedding.md).
+pub use dreamvm_node_substrate::EvalDispatchError;
 pub use embed::{BootError, Dream, DreamConfig};
 pub use net_kernel_host::{NetKernelHostInbound, SupervisedNetKernelHost, install_net_kernel_host};
 pub use node::{CallError, EvalError, Node, SendError, SpawnError, SpawnProcessError};

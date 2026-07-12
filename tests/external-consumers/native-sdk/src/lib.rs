@@ -72,6 +72,27 @@ pub fn monitor_ref(delivery: Delivery<Ping>) -> Option<Ref> {
     }
 }
 
+pub fn assert_public_error_contracts() {
+    fn assert_error<E: std::error::Error>() {}
+
+    assert_error::<AppEnvError>();
+    assert_error::<CallError>();
+    assert_error::<ConvError>();
+    assert_error::<DestError>();
+    assert_error::<EvalDispatchError>();
+    assert_error::<EvalError>();
+    assert_error::<FiberCallError>();
+    assert_error::<FiberRecvTimeout>();
+    assert_error::<FiberUnroutableDest>();
+    assert_error::<ImportError<NoError>>();
+    assert_error::<ImportInfraError>();
+    assert_error::<RecvTimeout>();
+    assert_error::<ReplyError>();
+    assert_error::<SendError>();
+    assert_error::<SpawnError>();
+    assert_error::<SpawnProcessError>();
+}
+
 pub struct Counter;
 
 impl TypedGenServer for Counter {
@@ -120,8 +141,27 @@ register_native_fiber!(native_sdk_watcher, Watcher);
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error;
+
+    use sdk::prelude::*;
+
     #[test]
     fn test_facade_is_reachable() {
         let _constructor = dreamvm_test::Vm::headless;
+    }
+
+    #[test]
+    fn public_errors_preserve_available_sources() {
+        let eval = EvalError::Dispatch(EvalDispatchError::Full);
+        assert!(eval.source().is_some_and(|error| error.is::<EvalDispatchError>()));
+
+        let call = CallError::UnresolvedDest(DestError::NeedsResolver);
+        assert!(call.source().is_some_and(|error| error.is::<DestError>()));
+
+        let conversion = ConvError::WrongType { expected: "integer" };
+        let import = ImportError::<NoError>::Eval(ImportInfraError::Decode(conversion));
+        let infrastructure = import.source().expect("import infrastructure source");
+        assert!(infrastructure.is::<ImportInfraError>());
+        assert!(infrastructure.source().is_some_and(|error| error.is::<ConvError>()));
     }
 }

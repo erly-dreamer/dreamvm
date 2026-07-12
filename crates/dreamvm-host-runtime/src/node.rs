@@ -85,7 +85,14 @@ impl std::fmt::Display for EvalError {
     }
 }
 
-impl std::error::Error for EvalError {}
+impl std::error::Error for EvalError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Dispatch(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 /// A cloneable, `Send` handle into a running DREAM VM for off-VM callers.
 #[derive(Clone)]
@@ -968,12 +975,20 @@ impl std::fmt::Display for CallError {
             Self::Closed => write!(f, "call reply channel closed with no value"),
             Self::Decode(msg) => write!(f, "call reply decode failed: {msg}"),
             Self::Resolve(msg) => write!(f, "call destination resolution failed: {msg}"),
-            Self::UnresolvedDest(e) => write!(f, "call destination unresolved: {e:?}"),
+            Self::UnresolvedDest(e) => write!(f, "call destination unresolved: {e}"),
         }
     }
 }
 
-impl std::error::Error for CallError {}
+impl std::error::Error for CallError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Dispatch(error) => Some(error),
+            Self::UnresolvedDest(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 /// Why a [`Node::send`] could not be delivered.
 #[derive(Debug)]
@@ -1000,7 +1015,14 @@ impl std::fmt::Display for SendError {
     }
 }
 
-impl std::error::Error for SendError {}
+impl std::error::Error for SendError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Dispatch(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 /// Classify a pid for the local mailbox or distribution path.
 fn pid_to_send_dest(pid: Pid, local_node: &Atom) -> SendDest {

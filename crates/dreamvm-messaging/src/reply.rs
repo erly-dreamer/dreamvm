@@ -58,6 +58,16 @@ pub enum ReplyError {
     BadTarget,
 }
 
+impl std::fmt::Display for ReplyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BadTarget => f.write_str("reply target was neither a pid nor a process alias"),
+        }
+    }
+}
+
+impl std::error::Error for ReplyError {}
+
 impl ReplyTo {
     /// Parse a `{FromPid, Tag}` From tuple into a [`ReplyTo`], or `None` if it
     /// is not a well-formed From (`gen.erl` `From()` shape). `Tag` is EITHER a

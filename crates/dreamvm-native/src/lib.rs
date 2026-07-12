@@ -219,10 +219,10 @@ pub mod process {
     //! handle (increment C3) in production -- the SDK re-exports the types so
     //! a factory closure can be spelled, but does not own VM construction.
     pub use dreamvm_host_runtime::{
-        AsyncCtx, CallError, ChildFactory, EvalError, ExitReason, ExitReasonExt, ForeignReply,
-        NativeFiber, Node, ProcessSpec, RecvTimeout, SendError, SpawnError, SpawnProcessError,
-        SupervisedChildSpec, ThreadCtx, TypedCallReply, TypedGenServer, spawn_gen_server,
-        spawn_supervisor, spawn_typed_gen_server,
+        AsyncCtx, CallError, ChildFactory, EvalDispatchError, EvalError, ExitReason, ExitReasonExt,
+        ForeignReply, NativeFiber, Node, ProcessSpec, RecvTimeout, SendError, SpawnError,
+        SpawnProcessError, SupervisedChildSpec, ThreadCtx, TypedCallReply, TypedGenServer,
+        spawn_gen_server, spawn_supervisor, spawn_typed_gen_server,
     };
     pub use dreamvm_host_runtime::{
         register_native_fiber, register_native_gen_server, register_native_typed_gen_server,
@@ -231,7 +231,10 @@ pub mod process {
     // receive-timeout is re-exported as `FiberRecvTimeout` to disambiguate from
     // the thread tier's channel-backed `RecvTimeout` (which also carries
     // `Closed` -- a fiber's mailbox never closes, so its timeout is unit).
-    pub use dreamvm_fiber::{Deadline, Fiber, RecvTimeout as FiberRecvTimeout};
+    pub use dreamvm_fiber::{
+        CallError as FiberCallError, Deadline, Fiber, RecvTimeout as FiberRecvTimeout,
+        UnroutableDest as FiberUnroutableDest,
+    };
     pub use dreamvm_sched::{ChildSpawnError, Scheduler};
     pub use erly_etf::Term as EtfTerm;
     pub use erly_genserver_core::{
@@ -356,14 +359,14 @@ pub mod prelude {
     };
     pub use crate::process::{
         AsyncCtx, Atom, CallError, CallReply, CastReply, ChildFactory, ChildSpawnError, ChildSpec,
-        ContinueReply, Deadline, EtfTerm, EvalError, ExitReason, ExitReasonExt, Fiber,
-        FiberRecvTimeout, ForeignReply, GenCallEnvelope, GenServer, GenServerError, InfoReply,
-        NativeFiber, Node, NodeName, Pid, Port, ProcessSpec, RecvTimeout, Ref, RestartStrategy,
-        Scheduler, SendError, SpawnError, SpawnProcessError, SupervisedChildSpec, SysReply,
-        SystemMessage, ThreadCtx, Timeout, TimeoutTimer, TimerVerdict, TypedCallReply,
-        TypedGenServer, register_native_fiber, register_native_gen_server,
-        register_native_typed_gen_server, spawn_gen_server, spawn_supervisor,
-        spawn_typed_gen_server,
+        ContinueReply, Deadline, EtfTerm, EvalDispatchError, EvalError, ExitReason, ExitReasonExt,
+        Fiber, FiberCallError, FiberRecvTimeout, FiberUnroutableDest, ForeignReply,
+        GenCallEnvelope, GenServer, GenServerError, InfoReply, NativeFiber, Node, NodeName, Pid,
+        Port, ProcessSpec, RecvTimeout, Ref, RestartStrategy, Scheduler, SendError, SpawnError,
+        SpawnProcessError, SupervisedChildSpec, SysReply, SystemMessage, ThreadCtx, Timeout,
+        TimeoutTimer, TimerVerdict, TypedCallReply, TypedGenServer, register_native_fiber,
+        register_native_gen_server, register_native_typed_gen_server, spawn_gen_server,
+        spawn_supervisor, spawn_typed_gen_server,
     };
     pub use crate::resources::{
         NifResource, OnOwnerDown, Resource, ResourceError, ResourceRef, ResourceState, resource,

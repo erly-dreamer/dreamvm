@@ -73,7 +73,14 @@ impl std::fmt::Display for AppEnvError {
     }
 }
 
-impl std::error::Error for AppEnvError {}
+impl std::error::Error for AppEnvError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Decode(error) => Some(error),
+            Self::Undefined { .. } => None,
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // AppEnvRegistration + the inventory set

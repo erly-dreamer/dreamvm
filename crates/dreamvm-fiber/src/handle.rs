@@ -85,6 +85,14 @@ impl Deadline {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecvTimeout;
 
+impl std::fmt::Display for RecvTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("receive timed out")
+    }
+}
+
+impl std::error::Error for RecvTimeout {}
+
 /// A [`Fiber`] destination could not be routed by its scheduler-side effect
 /// surface.
 ///
@@ -94,6 +102,14 @@ pub struct RecvTimeout;
 /// return this error until the fiber effect surface supports distribution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnroutableDest;
+
+impl std::fmt::Display for UnroutableDest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("destination is not routable from a fiber")
+    }
+}
+
+impl std::error::Error for UnroutableDest {}
 
 /// Why a [`Fiber::call`] did not return a reply.
 #[derive(Debug)]
@@ -111,6 +127,19 @@ pub enum CallError {
     /// The reply deadline elapsed with no reply and no `DOWN`.
     Timeout,
 }
+
+impl std::fmt::Display for CallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unroutable => f.write_str("call destination is not routable from a fiber"),
+            Self::ServerDown(reason) => write!(f, "call server exited: {reason:?}"),
+            Self::Decode => f.write_str("call reply did not match the expected protocol"),
+            Self::Timeout => f.write_str("call timed out"),
+        }
+    }
+}
+
+impl std::error::Error for CallError {}
 
 /// The fiber body's handle: its mailbox verbs.
 ///
