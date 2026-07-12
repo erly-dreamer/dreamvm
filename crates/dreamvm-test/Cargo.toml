@@ -46,6 +46,11 @@ erly-symbols = { workspace = true }
 dreamvm-resources = { path = "../dreamvm-resources" }
 # v0.8 C3: the LiveVm facade test drives Node::send (async) over the running VM.
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+# v0.8 QoL rung 4: the inline-source test spawns a NATIVE Rust gen_server and
+# `gen_server:call`s it from inline Erlang -- the ergonomics payoff.
+erly-etf = { workspace = true }
+erly-genserver-core = { workspace = true }
+erly-node-substrate = { workspace = true }
 
 [lints]
 workspace = true

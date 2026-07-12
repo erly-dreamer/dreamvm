@@ -61,12 +61,69 @@ the oracle format -- it is composition, not reimplementation.
     `TestVmError::EmptyOtpRoot` when the root has no `lib/*/ebin`
     directories. `headless_with_otp` is this composed with discovery.
 
+  - **`Vm::headless_with_elixir() -> Result<Vm, TestVmError>`** -- the
+    `_with_otp` path plus Elixir's `lib/*/ebin` set on the same ERL_LIBS
+    code path, so `Elixir.*` modules resolve and `eval_ex` works. Elixir
+    is discovered from `DREAM_ELIXIR_ROOT`, else the `elixir` on `PATH`
+    (asked for `:code.lib_dir(:elixir)`); `TestVmError::NoElixirRoot`
+    when neither resolves. One discovery owner, same shape as OTP's.
+
   The `_with_otp` contract is deliberately narrow: it makes OTP
   *modules* resolvable via the scheduler's lazy-load hook. It does **not**
   boot the application controller, the kernel supervision tree, or a
   `.boot` script -- a consumer that needs a *running* `gen_server` starts
   it inside its own test process. This is the honest floor that covers
   "my module calls `lists:foldl/3`" without dragging in a full node boot.
+
+- **Inline BEAM source: compiled and evaluated INSIDE DREAM** (v0.8 QoL
+  rungs 1/3/4). No `erlc` subprocess, no tempfiles, no artifact cache --
+  the OTP compiler is bytecode, and DREAM runs bytecode:
+
+  | surface | pipeline (all in-VM) |
+  |---|---|
+  | `Vm::compile_erl(src) -> Compiled` | `erl_scan:string` -> `erl_parse:parse_form` -> `compile:forms/2` |
+  | `Vm::load_erl(src)` | the above, then `Vm::load_beam` |
+  | `Vm::eval_erl(src)` / `eval_erl_with(src, bindings)` | `erl_scan` -> `erl_parse:parse_exprs` -> `erl_eval:exprs/2` |
+  | `Vm::eval_ex(src)` / `eval_ex_with(..)` | `Code.eval_string/2` |
+  | `LiveVm::{eval_erl,eval_ex,load_erl}` | the same, against a RUNNING VM (`load_erl` commits via `erlang:load_module/2`) |
+
+  `LiveVm::eval_erl` / `eval_ex` are the ones that pay: a snippet written
+  in the Rust test can `gen_server:call` / `GenServer.call` a **native
+  Rust process** on the live VM, with no `.beam` fixture committed to
+  exercise three lines of glue.
+
+  Three laws, stated in the `source` module's docs because someone will
+  otherwise misuse this:
+
+  1. **Never for the differential oracle (ADR 0008), never for the
+     committed `.beam` fixture spine.** Bytes DREAM compiled are not an
+     independent reference: a DREAM bug lands on both sides of a
+     DREAM-vs-C-BEAM comparison and cancels out. Oracle reference bytes
+     and committed fixtures keep coming from the real pinned `erlc`.
+     These helpers are for the INTEROP surface and unit-level glue.
+  2. **"Free differential coverage" only in the weak direction.**
+     Compiling on DREAM proves DREAM can EXECUTE the compiler app; it
+     does not prove DREAM's output MATCHES `erlc`'s. What proves that is
+     `in_vm_compile_matches_c_beam_byte_for_byte`, which runs the
+     identical `compile:forms/2` pipeline on DREAM and on C BEAM and
+     diffs the images byte-for-byte (they are identical). NB the
+     reference is `compile:forms`, not `erlc`: `erlc` compiles a FILE
+     through `epp`, so its image carries a `Meta` chunk, a source-named
+     `Line` chunk, and a different `Attr` vsn -- two stock OTP runs
+     differ there too, so `erlc` is not a byte-comparable reference for
+     a forms-based compile.
+  3. **Eval is a test-ergonomics tool, never a perf path.** `erl_eval` is
+     a tree-walker running on the interpreter (~33x double-interp tax on
+     the raw eval path vs ~2x on OTP). Benchmark fixtures stay COMPILED.
+
+  **Elixir boundary (measured):** expression eval works (`Enum`,
+  bindings, interpolation, pids). Module definition does NOT: `defmodule`
+  / `Code.compile_string` reach the `:elixir` application's
+  `elixir_config` ETS table, which exists only once the `:elixir`
+  *application* is started -- and this facade runs no application
+  controller. Hence there is deliberately no `compile_ex`/`load_ex`. The
+  unblock is a boot profile that starts the OTP kernel + `:elixir`
+  applications; nothing about the Elixir compiler itself is missing.
 
 - **`Vm::load(path) -> Result<(), TestVmError>`** /
   **`Vm::load_beam(bytes) -> Result<(), TestVmError>`** -- load a
@@ -152,9 +209,20 @@ the oracle format -- it is composition, not reimplementation.
 
 ### Out of domain
 
-- **Fixture generation / `.beam` compilation.** That is
-  `cargo xtask gen-fixtures` against the pinned OTP. This crate only
-  *loads* already-committed `.beam` bytes.
+- **Committed-fixture generation.** That is `cargo xtask gen-fixtures`
+  against the pinned OTP, and it stays there. The crate DOES compile
+  inline source in-VM (`compile_erl`), but those bytes are a test-local
+  convenience -- they never become a committed fixture or an oracle
+  reference, because bytes DREAM produced cannot be DREAM's own oracle
+  (ADR 0008). Committed `.beam` fixtures come from the real `erlc`.
+- **Shelling out to `erlc` / `elixirc`.** Declined, and not merely
+  deferred: DREAM hosts the OTP compiler itself, so a subprocess (and the
+  tempdir + content-hashed artifact cache it would need) buys nothing.
+  The external pinned toolchain remains the reference for the oracle and
+  the fixture spine, and would be required by a BUILD-TIME macro rung
+  (`erl_beam!`), which no longer earns its keep now that the runtime rung
+  exists -- a proc-macro cannot boot DREAM, so it could only add
+  compile-time syntax errors over a clear runtime diagnostic.
 - **Oracle file generation.** The committed TOML oracles are produced by
   the `cargo xtask gen-*-oracle` subcommands driving real OTP. This crate
   *replays* them; it does not shell out to `erl` to author them.

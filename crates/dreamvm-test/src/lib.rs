@@ -34,6 +34,7 @@ use std::path::{Path, PathBuf};
 use dreamvm_code_server::{CodePath, CodePathSources};
 
 mod live;
+pub mod source;
 
 pub use dreamvm::{Term, VmError};
 /// The shipped codec traits, re-exported so an out-of-tree consumer depends
@@ -44,6 +45,9 @@ pub use dreamvm_test_macro::test;
 /// The persistent-VM facade cluster (v0.8 C3): `LiveVm` + `assert_received` /
 /// `assert_no_message` / `drain` / `kill` over a running scheduler.
 pub use live::LiveVm;
+/// A module compiled from inline Erlang source by DREAM's own hosted OTP
+/// compiler (v0.8 QoL rung 4).
+pub use source::Compiled;
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -81,6 +85,15 @@ pub enum TestVmError {
     #[error("OTP root {0} has no lib/*/ebin directories")]
     EmptyOtpRoot(PathBuf),
 
+    /// [`Vm::headless_with_elixir`] found no Elixir install: `DREAM_ELIXIR_ROOT`
+    /// is unset and no usable `elixir` answered on `PATH`. Match this variant to
+    /// self-skip Elixir-dependent tests.
+    #[error(
+        "no Elixir installation found: set DREAM_ELIXIR_ROOT=<path> to an Elixir \
+         root, or put a working `elixir` on PATH"
+    )]
+    NoElixirRoot,
+
     /// Filesystem error reading an oracle file.
     #[error("oracle IO error: {0}")]
     OracleIo(#[from] std::io::Error),
@@ -88,6 +101,35 @@ pub enum TestVmError {
     /// The oracle file failed to parse as the committed TOML format.
     #[error("oracle parse error: {0}")]
     OracleParse(String),
+
+    /// An eval against a running [`LiveVm`] failed (the VM is gone, or the
+    /// expression raised -- the `Node`'s own `EvalError` rendering).
+    #[error("eval error: {0}")]
+    Eval(String),
+
+    /// Inline Erlang source did not scan / parse. The message is the reporting
+    /// OTP module's own `format_error/1` text, prefixed with the location.
+    #[error("erlang syntax error: {0}")]
+    ErlSyntax(String),
+
+    /// `compile:forms/2` rejected the inline module. The message is `erlc`'s own
+    /// diagnostic text (one line per error).
+    #[error("erlang compile error:\n{0}")]
+    ErlCompile(String),
+
+    /// `erl_eval:exprs/2` returned an unexpected shape.
+    #[error("erlang eval error: {0}")]
+    ErlEval(String),
+
+    /// An OTP module the inline-source pipeline needs (`erl_scan`, `erl_parse`,
+    /// `compile`, `erl_eval`) is not reachable on this VM's code path. Boot with
+    /// [`Vm::headless_with_otp`] / [`Vm::with_otp_root`] rather than
+    /// [`Vm::headless`].
+    #[error(
+        "module {0} is not on the VM's code path: the inline-source helpers need \
+         an OTP code path (boot with Vm::headless_with_otp / Vm::with_otp_root)"
+    )]
+    ModuleNotOnCodePath(String),
 
     /// An oracle entry's argument could not be parsed as a term.
     #[error("oracle entry {entry:?}: cannot parse argument {arg:?}: {msg}")]
@@ -112,6 +154,13 @@ pub enum TestVmError {
 /// load `.beam` modules, then drive calls with [`Vm::call`].
 pub struct Vm {
     inner: dreamvm::Vm,
+    /// The code path the VM was booted with, kept so the inline-source helpers
+    /// can pull their OTP entry modules (`erl_scan`, `compile`, ...) off it.
+    /// `CodePath::read_module_bytes` is the ONE owner of module-byte lookup:
+    /// this crate does not fork a second discovery path.
+    code_path: CodePath,
+    /// Entry modules already pre-loaded by [`Vm::ensure_entry_module`].
+    entry_modules: std::collections::HashSet<String>,
 }
 
 impl Vm {
@@ -125,6 +174,8 @@ impl Vm {
     pub fn headless() -> Self {
         Self {
             inner: dreamvm::Vm::new(),
+            code_path: CodePath::default(),
+            entry_modules: std::collections::HashSet::new(),
         }
     }
 
@@ -155,6 +206,45 @@ impl Vm {
         Self::with_otp_root(root)
     }
 
+    /// [`Vm::headless_with_otp`] plus Elixir's `lib/*/ebin` set, so `Elixir.*`
+    /// modules resolve and [`Vm::eval_ex`] works.
+    ///
+    /// The Elixir root is resolved from `DREAM_ELIXIR_ROOT` (an Elixir install
+    /// root containing `lib/elixir/ebin`), else the `elixir` on `PATH`, asked
+    /// for `:code.lib_dir(:elixir)`. One owner, same shape as the OTP discovery.
+    ///
+    /// # Errors
+    ///
+    /// [`TestVmError::NoOtpRoot`] (no OTP) or [`TestVmError::NoElixirRoot`]
+    /// (OTP but no Elixir). Match either to self-skip.
+    pub fn headless_with_elixir() -> Result<Self, TestVmError> {
+        let otp = resolve_otp_root().ok_or(TestVmError::NoOtpRoot)?;
+        let elixir_libs = resolve_elixir_libs().ok_or(TestVmError::NoElixirRoot)?;
+        // ERL_LIBS is a `:`-separated list of LIBRARY dirs (each holding
+        // `<app>/ebin` children) -- the code server's own rule, so OTP and Elixir
+        // ride the same path with no second lookup rule.
+        let erl_libs = format!(
+            "{}:{}",
+            otp.join("lib").to_string_lossy(),
+            elixir_libs.to_string_lossy()
+        );
+        let sources = CodePathSources {
+            erl_libs: Some(erl_libs),
+            ..Default::default()
+        };
+        let path = CodePath::from_sources(&sources);
+        if path.is_empty() {
+            return Err(TestVmError::EmptyOtpRoot(otp));
+        }
+        let mut inner = dreamvm::Vm::new();
+        inner.configure_code_path(path.clone());
+        Ok(Self {
+            inner,
+            code_path: path,
+            entry_modules: std::collections::HashSet::new(),
+        })
+    }
+
     /// Boot a minimal VM with the OTP code path pointed at an explicit `root`'s
     /// `lib/*/ebin` set, skipping discovery.
     ///
@@ -179,8 +269,12 @@ impl Vm {
             return Err(TestVmError::EmptyOtpRoot(root.to_path_buf()));
         }
         let mut inner = dreamvm::Vm::new();
-        inner.configure_code_path(path);
-        Ok(Self { inner })
+        inner.configure_code_path(path.clone());
+        Ok(Self {
+            inner,
+            code_path: path,
+            entry_modules: std::collections::HashSet::new(),
+        })
     }
 
     /// Load a `.beam` file from the filesystem into the module registry.
@@ -262,6 +356,202 @@ impl Vm {
         self.inner
             .run_scheduled(module, function, args)
             .map_err(TestVmError::from)
+    }
+
+    // -----------------------------------------------------------------------
+    // Inline Erlang source (v0.8 QoL rungs 1/3/4)
+    // -----------------------------------------------------------------------
+
+    /// Compile inline Erlang **module** source with DREAM's own hosted OTP
+    /// compiler -- no `erlc`, no tempfile -- and return the `.beam` image.
+    ///
+    /// ```no_run
+    /// # use dreamvm_test::Vm;
+    /// let mut vm = Vm::headless_with_otp().unwrap();
+    /// let m = vm.compile_erl("-module(probe).\n-export([go/0]).\ngo() -> ok.\n").unwrap();
+    /// assert_eq!(m.module, "probe");
+    /// ```
+    ///
+    /// Use [`Vm::load_erl`] when you want it loaded as well (the usual case).
+    ///
+    /// **Read [`source`](crate::source)'s module docs before using this for
+    /// anything but interop glue.** In particular: bytes DREAM compiled are NOT
+    /// an independent reference, so they never feed a differential oracle
+    /// (ADR 0008) or the committed `.beam` fixture spine -- those keep coming
+    /// from the real pinned `erlc`.
+    ///
+    /// Requires an OTP code path ([`Vm::headless_with_otp`] /
+    /// [`Vm::with_otp_root`]).
+    ///
+    /// # Errors
+    ///
+    /// [`TestVmError::ErlSyntax`] (scan/parse), [`TestVmError::ErlCompile`]
+    /// (the compiler's own diagnostics), or
+    /// [`TestVmError::ModuleNotOnCodePath`] on a VM booted without OTP.
+    pub fn compile_erl(&mut self, src: &str) -> Result<Compiled, TestVmError> {
+        source::compile_erl(self, src)
+    }
+
+    /// [`Vm::compile_erl`] + [`Vm::load_beam`]: compile inline Erlang module
+    /// source and load it into this VM, ready to [`call`](Vm::call).
+    ///
+    /// ```no_run
+    /// # use dreamvm_test::{Term, Vm};
+    /// let mut vm = Vm::headless_with_otp().unwrap();
+    /// vm.load_erl("-module(adder).\n-export([add/2]).\nadd(A, B) -> A + B.\n").unwrap();
+    /// let sum = vm.call("adder", "add", &[Term::int(2), Term::int(3)]).unwrap();
+    /// assert_eq!(sum, Term::int(5));
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`Vm::compile_erl`], plus [`TestVmError::Vm`] if the freshly compiled
+    /// image fails to load (a DREAM loader bug -- report it).
+    pub fn load_erl(&mut self, src: &str) -> Result<Compiled, TestVmError> {
+        let compiled = self.compile_erl(src)?;
+        self.inner.load_bytes(&compiled.bytes)?;
+        Ok(compiled)
+    }
+
+    /// Evaluate an inline Erlang **expression sequence** against this VM through
+    /// DREAM's hosted `erl_eval` -- the `erl -eval` shape, terminated by `.`.
+    ///
+    /// ```no_run
+    /// # use dreamvm_test::{Term, Vm};
+    /// let mut vm = Vm::headless_with_otp().unwrap();
+    /// let v = vm.eval_erl("lists:sum([1, 2, 3]).").unwrap();
+    /// assert_eq!(v, Term::int(6));
+    /// ```
+    ///
+    /// **Eval is a test-ergonomics tool, never a perf path**: it is a
+    /// tree-walking interpreter running on the interpreter (DREAM measures a
+    /// ~33x double-interp tax on the raw eval path against ~2x on OTP). Any
+    /// *benchmark* fixture must stay COMPILED -- use [`Vm::load_erl`].
+    ///
+    /// # Errors
+    ///
+    /// [`TestVmError::ErlSyntax`], [`TestVmError::ErlEval`], or
+    /// [`TestVmError::Vm`] if the expression raised.
+    pub fn eval_erl(&mut self, src: &str) -> Result<Term, TestVmError> {
+        source::eval_erl(self, src, &[])
+    }
+
+    /// [`Vm::eval_erl`] with Rust-supplied variables pre-bound, so a test can
+    /// hand a term it already holds (a pid, a big payload) straight to the
+    /// inline snippet instead of spelling it as source text.
+    ///
+    /// ```no_run
+    /// # use dreamvm_test::{Term, Vm};
+    /// let mut vm = Vm::headless_with_otp().unwrap();
+    /// let v = vm
+    ///     .eval_erl_with("lists:sum(Xs).", &[("Xs", Term::cons(Term::int(41), Term::cons(Term::int(1), Term::nil())))])
+    ///     .unwrap();
+    /// assert_eq!(v, Term::int(42));
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`Vm::eval_erl`].
+    pub fn eval_erl_with(
+        &mut self,
+        src: &str,
+        bindings: &[(&str, Term)],
+    ) -> Result<Term, TestVmError> {
+        source::eval_erl(self, src, bindings)
+    }
+
+    /// Evaluate an inline **Elixir** expression against this VM through DREAM's
+    /// hosted `Code.eval_string/2`. Requires [`Vm::headless_with_elixir`].
+    ///
+    /// ```no_run
+    /// # use dreamvm_test::{Term, Vm};
+    /// let mut vm = Vm::headless_with_elixir().unwrap();
+    /// assert_eq!(vm.eval_ex("Enum.sum([1, 2, 3])").unwrap(), Term::int(6));
+    /// ```
+    ///
+    /// # What works, and what does not (measured, not assumed)
+    ///
+    /// EXPRESSIONS work: remote calls (`Enum.sum/1`), bindings, string
+    /// interpolation, pids. **Module definition does not**: `defmodule` /
+    /// `Code.compile_string` reach the `:elixir` application's `elixir_config`
+    /// ETS table, which only exists once the `:elixir` **application** is
+    /// started -- and this boot profile runs no application controller (no
+    /// `.boot` script, no kernel supervision tree), so that `badarg`s. There is
+    /// no Elixir `compile_ex` twin of [`Vm::load_erl`] for that reason; the
+    /// unblock is a boot profile that starts the OTP kernel + `:elixir`
+    /// applications, not anything about the Elixir compiler itself.
+    ///
+    /// Same test-ergonomics-only caveat as [`Vm::eval_erl`].
+    ///
+    /// # Errors
+    ///
+    /// [`TestVmError::ErlEval`] on an unexpected shape, [`TestVmError::Vm`] if
+    /// the snippet raised (Elixir's own `CompileError` for bad syntax).
+    pub fn eval_ex(&mut self, src: &str) -> Result<Term, TestVmError> {
+        source::eval_ex(self, src, &[])
+    }
+
+    /// [`Vm::eval_ex`] with Rust-supplied variables pre-bound (the `Code.eval_string/2`
+    /// binding keyword list).
+    ///
+    /// ```no_run
+    /// # use dreamvm_test::{Term, Vm};
+    /// let mut vm = Vm::headless_with_elixir().unwrap();
+    /// let v = vm.eval_ex_with("x + 2", &[("x", Term::int(40))]).unwrap();
+    /// assert_eq!(v, Term::int(42));
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`Vm::eval_ex`].
+    pub fn eval_ex_with(
+        &mut self,
+        src: &str,
+        bindings: &[(&str, Term)],
+    ) -> Result<Term, TestVmError> {
+        source::eval_ex(self, src, bindings)
+    }
+
+    /// The wrapped VM, for the persistent-boot handoff
+    /// ([`LiveVm::with_otp`](crate::LiveVm::with_otp) reuses this crate's OTP
+    /// discovery, then boots the scheduler from the configured `dreamvm::Vm`).
+    pub(crate) fn into_inner(self) -> dreamvm::Vm {
+        self.inner
+    }
+
+    /// Pre-load an OTP module so it can be a `run_scheduled` ENTRY module.
+    ///
+    /// The scheduler's lazy code-load covers CALLEES, not the entry module, so
+    /// the inline-source pipeline (whose entries are `erl_scan` / `erl_parse` /
+    /// `compile` / `erl_eval`) must put them in the registry itself. Bytes come
+    /// from [`CodePath::read_module_bytes`] -- the code server's own lookup, not
+    /// a second discovery path.
+    fn ensure_entry_module(&mut self, module: &str) -> Result<(), TestVmError> {
+        if self.entry_modules.contains(module) {
+            return Ok(());
+        }
+        let atom: erly_symbols::Atom = module
+            .parse()
+            .map_err(|_| TestVmError::ModuleNotOnCodePath(module.to_string()))?;
+        let bytes = self
+            .code_path
+            .read_module_bytes(&atom)
+            .ok_or_else(|| TestVmError::ModuleNotOnCodePath(module.to_string()))?;
+        self.inner.load_bytes(&bytes)?;
+        self.entry_modules.insert(module.to_string());
+        Ok(())
+    }
+}
+
+impl source::TermCall for Vm {
+    fn call_terms(
+        &mut self,
+        module: &str,
+        function: &str,
+        args: Vec<Term>,
+    ) -> Result<Term, TestVmError> {
+        self.ensure_entry_module(module)?;
+        self.call(module, function, &args)
     }
 }
 
@@ -345,6 +635,29 @@ fn resolve_otp_root() -> Option<PathBuf> {
         }
     }
     discover_otp_root_from_erl()
+}
+
+/// Resolve Elixir's ERL_LIBS *library* dir (the parent of `elixir/ebin`):
+/// `DREAM_ELIXIR_ROOT` first, else the `elixir` on `PATH`.
+fn resolve_elixir_libs() -> Option<PathBuf> {
+    if let Ok(root) = std::env::var("DREAM_ELIXIR_ROOT") {
+        let libs = PathBuf::from(root).join("lib");
+        if libs.join("elixir").join("ebin").is_dir() {
+            return Some(libs);
+        }
+    }
+    // `:code.lib_dir(:elixir)` is `<libs>/elixir`; its parent is the library dir
+    // ERL_LIBS wants.
+    let out = std::process::Command::new("elixir")
+        .args(["-e", "IO.puts(:code.lib_dir(:elixir))"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let ebin_parent = PathBuf::from(String::from_utf8(out.stdout).ok()?.trim());
+    let libs = ebin_parent.parent()?.to_path_buf();
+    libs.is_dir().then_some(libs)
 }
 
 /// Ask the `erl` on `PATH` for `code:root_dir()`.

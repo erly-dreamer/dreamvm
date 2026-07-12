@@ -69,6 +69,39 @@ impl LiveVm {
         Self::start(dreamvm::Vm::new())
     }
 
+    /// Boot a persistent VM with an OTP code path -- the stdlib profile the
+    /// inline-source helpers need ([`LiveVm::eval_erl`], [`LiveVm::load_erl`]).
+    ///
+    /// Same OTP-root discovery as [`Vm::headless_with_otp`](crate::Vm::headless_with_otp)
+    /// (`DREAM_OTP_ROOT`, else the `erl` on `PATH`), and the same self-skip
+    /// contract: [`TestVmError::NoOtpRoot`](crate::TestVmError::NoOtpRoot) on a
+    /// box with no toolchain.
+    ///
+    /// Unlike the stateless VM, nothing needs pre-loading here: the eval path
+    /// autoloads its entry module from the code path.
+    ///
+    /// # Errors
+    ///
+    /// [`TestVmError::NoOtpRoot`](crate::TestVmError::NoOtpRoot) /
+    /// [`TestVmError::EmptyOtpRoot`](crate::TestVmError::EmptyOtpRoot).
+    pub fn with_otp() -> Result<Self, crate::TestVmError> {
+        let vm = crate::Vm::headless_with_otp()?;
+        Ok(Self::start(vm.into_inner()))
+    }
+
+    /// [`LiveVm::with_otp`] plus Elixir on the code path, so [`LiveVm::eval_ex`]
+    /// works (inline Elixir against the running VM -- e.g. `GenServer.call`ing a
+    /// native Rust process).
+    ///
+    /// # Errors
+    ///
+    /// [`TestVmError::NoOtpRoot`](crate::TestVmError::NoOtpRoot) /
+    /// [`TestVmError::NoElixirRoot`](crate::TestVmError::NoElixirRoot).
+    pub fn with_elixir() -> Result<Self, crate::TestVmError> {
+        let vm = crate::Vm::headless_with_elixir()?;
+        Ok(Self::start(vm.into_inner()))
+    }
+
     /// Boot a persistent VM from a loaded [`dreamvm::Vm`], installing the message
     /// sink under a well-known registered name.
     pub fn start(vm: dreamvm::Vm) -> Self {
@@ -166,5 +199,118 @@ impl LiveVm {
         let _ = self
             .host_op_tx
             .send(HostOp::TerminateLocal { pid, reason: None });
+    }
+
+    // -----------------------------------------------------------------------
+    // Inline Erlang source against the LIVE VM (v0.8 QoL rungs 3/4)
+    // -----------------------------------------------------------------------
+
+    /// Evaluate an inline Erlang expression sequence against the RUNNING VM --
+    /// the one that makes inline BEAM code worth having, because the snippet can
+    /// see the VM's live processes:
+    ///
+    /// ```no_run
+    /// # use dreamvm_test::LiveVm;
+    /// # let vm = LiveVm::with_otp().unwrap();
+    /// // ... a native Rust gen_server is registered as `adder` ...
+    /// let sum = vm.eval_erl("gen_server:call(adder, {add, 2, 40}).").unwrap();
+    /// ```
+    ///
+    /// Requires the OTP boot profile ([`LiveVm::with_otp`]).
+    ///
+    /// **Test-ergonomics only, never a perf path** -- see
+    /// [`Vm::eval_erl`](crate::Vm::eval_erl) for the double-interp tax.
+    ///
+    /// # Errors
+    ///
+    /// [`TestVmError::ErlSyntax`](crate::TestVmError::ErlSyntax) /
+    /// [`TestVmError::ErlEval`](crate::TestVmError::ErlEval), or
+    /// [`TestVmError::Eval`](crate::TestVmError::Eval) if the expression raised.
+    pub fn eval_erl(&self, src: &str) -> Result<Term, crate::TestVmError> {
+        crate::source::eval_erl(&mut LiveCall(self), src, &[])
+    }
+
+    /// [`LiveVm::eval_erl`] with Rust-supplied variables pre-bound (hand the
+    /// snippet a pid or a payload term you already hold).
+    ///
+    /// # Errors
+    ///
+    /// As [`LiveVm::eval_erl`].
+    pub fn eval_erl_with(
+        &self,
+        src: &str,
+        bindings: &[(&str, Term)],
+    ) -> Result<Term, crate::TestVmError> {
+        crate::source::eval_erl(&mut LiveCall(self), src, bindings)
+    }
+
+    /// Evaluate an inline **Elixir** expression against the RUNNING VM -- so the
+    /// snippet can `GenServer.call` a native Rust process:
+    ///
+    /// ```no_run
+    /// # use dreamvm_test::LiveVm;
+    /// # let vm = LiveVm::with_elixir().unwrap();
+    /// let sum = vm.eval_ex("GenServer.call(:adder, {:add, 2, 40})").unwrap();
+    /// ```
+    ///
+    /// Requires [`LiveVm::with_elixir`]. Expressions only -- see
+    /// [`Vm::eval_ex`](crate::Vm::eval_ex) for why `defmodule` needs a boot
+    /// profile DREAM's test facade does not yet have.
+    ///
+    /// # Errors
+    ///
+    /// [`TestVmError::ErlEval`](crate::TestVmError::ErlEval) /
+    /// [`TestVmError::Eval`](crate::TestVmError::Eval).
+    pub fn eval_ex(&self, src: &str) -> Result<Term, crate::TestVmError> {
+        crate::source::eval_ex(&mut LiveCall(self), src, &[])
+    }
+
+    /// [`LiveVm::eval_ex`] with Rust-supplied variables pre-bound.
+    ///
+    /// # Errors
+    ///
+    /// As [`LiveVm::eval_ex`].
+    pub fn eval_ex_with(
+        &self,
+        src: &str,
+        bindings: &[(&str, Term)],
+    ) -> Result<Term, crate::TestVmError> {
+        crate::source::eval_ex(&mut LiveCall(self), src, bindings)
+    }
+
+    /// Compile inline Erlang module source with DREAM's hosted OTP compiler and
+    /// load it into the RUNNING VM via `erlang:load_module/2` -- so a subsequent
+    /// [`LiveVm::eval_erl`] (or any live process) can call it.
+    ///
+    /// # Errors
+    ///
+    /// [`TestVmError::ErlSyntax`](crate::TestVmError::ErlSyntax) /
+    /// [`TestVmError::ErlCompile`](crate::TestVmError::ErlCompile), or
+    /// [`TestVmError::Eval`](crate::TestVmError::Eval) if the load was rejected.
+    pub fn load_erl(&self, src: &str) -> Result<crate::Compiled, crate::TestVmError> {
+        let mut call = LiveCall(self);
+        let compiled = crate::source::compile_erl(&mut call, src)?;
+        crate::source::load_module(&mut call, &compiled)?;
+        Ok(compiled)
+    }
+}
+
+/// [`TermCall`](crate::source::TermCall) over a live VM: every apply rides
+/// `Node::eval_blocking_terms` (a crash-isolated transient process). Unlike the
+/// stateless VM, the entry module AUTOLOADS from the code path, so there is no
+/// pre-load step.
+struct LiveCall<'a>(&'a LiveVm);
+
+impl crate::source::TermCall for LiveCall<'_> {
+    fn call_terms(
+        &mut self,
+        module: &str,
+        function: &str,
+        args: Vec<Term>,
+    ) -> Result<Term, crate::TestVmError> {
+        self.0
+            .node()
+            .eval_blocking_terms(module, function, args)
+            .map_err(|e| crate::TestVmError::Eval(e.to_string()))
     }
 }

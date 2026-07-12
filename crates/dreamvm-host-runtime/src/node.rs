@@ -207,6 +207,48 @@ impl Node {
         }
     }
 
+    /// The term-args twin of [`Self::eval_blocking`]: eval an MFA whose
+    /// arguments are ALREADY-BUILT terms, and hand back the outcome as a term.
+    ///
+    /// [`Self::eval_blocking`] is generic over one `A: Encode`, so every
+    /// argument must share a Rust type. A caller holding heterogeneous terms
+    /// it did not build from Rust values -- a token list from `erl_scan`, an
+    /// abstract-forms list on its way to `compile:forms/2` -- has no `A` to
+    /// name. This takes the terms directly and decodes nothing.
+    ///
+    /// Crash classification is the same: `{'EXIT', Reason}` becomes
+    /// [`EvalError::Crashed`]. Same threading contract as
+    /// [`Self::eval_blocking`] (blocks; run it off any tokio worker).
+    pub fn eval_blocking_terms(
+        &self,
+        module: &str,
+        function: &str,
+        args: Vec<Term>,
+    ) -> Result<Term, EvalError> {
+        let detached: Vec<Term> = args
+            .iter()
+            .map(|t| OffHeapTerm::detach(t).into_term())
+            .collect();
+        let alias = self.eval.mint_alias();
+        let (tx, rx) = tokio::sync::oneshot::channel::<Term>();
+        let sender = CompletionSender::new(move |term| {
+            let _ = tx.send(term);
+        });
+        self.eval
+            .try_request(
+                alias,
+                sender,
+                mfa_atom(module),
+                mfa_atom(function),
+                detached,
+            )
+            .map_err(EvalError::Dispatch)?;
+        match rx.blocking_recv() {
+            Ok(reply) => outcome_of(&reply),
+            Err(_closed) => Err(EvalError::Closed),
+        }
+    }
+
     /// Blocking eval returning the RAW outcome term (the [`ImportHost`] seam,
     /// v0.8 C4). Mirrors [`Self::eval_blocking`] but hands back the outcome
     /// undecoded AND unclassified -- crash shapes included -- so the import
