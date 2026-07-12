@@ -5,7 +5,7 @@
 //! [`FiberFuture`] and returns it as the trap future -- so the process parks
 //! `TrapWaiting` on its own body and its exit rides bytecode (the trap
 //! resolves, `X[0]` holds the result, `Return` runs, the process exits through
-//! the SHIPPED normal/abnormal paths). No new resolution seam (ADR 0032; the
+//! the SHIPPED normal/abnormal paths). No new resolution seam (ADR 0033; the
 //! composition the fiber-integration spike proved).
 //!
 //! # Why a token, not a pid
@@ -21,7 +21,7 @@
 //! # Thread confinement
 //!
 //! The registry is a `thread_local`: a [`FiberFuture`] is thread-affine (its
-//! `Send` is the pinning-justified `unsafe impl` of ADR 0032, sound only while
+//! `Send` is the pinning-justified `unsafe impl` of ADR 0033, sound only while
 //! it never changes threads). Deposit and take BOTH run on the owning
 //! scheduler thread -- the spawn factory runs on the scheduler that will host
 //! the fiber (R5-pinned), and the bootstrap BIF runs in that scheduler's slot.

@@ -134,12 +134,30 @@ defects and warts.
   .config/nextest.toml) is the related, distinct phenomenon for
   subprocess differentials. [from: D1 exit sweep + the sweep history]
 
-- **`std::sync::mpsc::Sender: Sync` uncertainty.** The D2 thread
-  bridge wraps its Sender in a Mutex to satisfy `RustProcess: Sync`
-  without verifying whether the post-1.67 rewrite made Sender Sync.
-  Harmless (get_mut, no contention); if Sender IS Sync the Mutex is
-  dead weight. One doc lookup + possible simplification. [from: D1
-  exit sweep]
+- **`std::sync::mpsc::Sender` IS `Sync` (probe-verified on the pinned
+  toolchain)** -- the D2 thread bridge's `Mutex<Sender>` is dead
+  weight. The mechanical simplification (drop the Mutex in
+  `process_tier.rs`) is deferred until the in-flight E7 host-runtime
+  lane lands to avoid churn under it. [from: D1 exit sweep; verdict
+  2026-07-12]
+
+- **Fiber park is busy-poll (first cut).** The D3 poll wrap keeps a
+  parked fiber's trap PUBLISHED and re-checks readiness each slot.
+  Correct (resume_completed_traps runs every run_one) and
+  spike-faithful, but a fully-idle node with one sleeping fiber never
+  idle-parks. Follow-up: event-driven wake -- re-publish the fiber
+  trap on message-arrival / timer-fire; blocked on the shipped wake
+  sites (drain_table_signal_wakeups, expire_timers) waking to the RUN
+  QUEUE, not the trap-poll set, so it needs a trap-re-publish hook
+  for is_fiber processes at the wakeup choke point. [from: D3 inc-3
+  lane; owner: a D3 follow-up increment before the tier drops its
+  experimental banner]
+
+- **Fiber panic-path monitor-DOWN e2e gap (minor).** The inc-3 test
+  observes the {rust_panic, Msg} abnormal exit via RunResult; the
+  DOWN delivery to a monitoring peer rides the shipped monitor
+  machinery, separately tested but not asserted end-to-end from a
+  fiber. Small test follow-up. [from: D3 inc-3 lane]
 
 ## Process quirks already institutionalized elsewhere
 

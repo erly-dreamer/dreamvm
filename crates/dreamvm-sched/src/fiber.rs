@@ -8,7 +8,7 @@
 //! and returns it as `NativeOutcome::Trap` -- so the process parks
 //! `TrapWaiting` on its own body and exits through the SHIPPED bytecode-return
 //! path when the trap resolves (the composition the fiber-integration spike
-//! proved; ADR 0032). The scheduler drives the trap through the fiber-aware
+//! proved; ADR 0033). The scheduler drives the trap through the fiber-aware
 //! branch of `resume_completed_traps` (see `run_loop::drain`).
 //!
 //! Wiring order (the production spawn factory + the crate tests both follow it):

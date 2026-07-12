@@ -37,7 +37,7 @@ pub enum Resume {
 /// What a suspending verb asks the POLLER to arm before parking: the park
 /// desire, applied to `Process` state by the code that holds `&mut Process`.
 ///
-/// Two mailbox forms, resolved by DIFFERENT shipped seams (ADR 0032, the D3
+/// Two mailbox forms, resolved by DIFFERENT shipped seams (ADR 0033, the D3
 /// mailbox adjudication):
 ///
 /// - [`MailboxAny`](Self::MailboxAny) -- the plain `receive Msg -> Msg end`:

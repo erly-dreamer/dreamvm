@@ -4647,7 +4647,7 @@ impl Scheduler {
             FiberPark::RecvAny { deadline_ms } => {
                 // BEAM plain receive-any: take the HEAD of the queue (any
                 // shape), delivering the BARE term. A5's ref-scan cannot
-                // express this (ADR 0032, the D3 mailbox adjudication).
+                // express this (ADR 0033, the D3 mailbox adjudication).
                 match proc.inbox.try_receive(|_| true) {
                     RecvResult::Consumed(term) => Some(Resume::Message(term)),
                     RecvResult::Suspend => {
