@@ -15,6 +15,59 @@ defects and warts.
 
 ## Bugs / parity divergences (fix; these are wrong, not just ugly)
 
+- **THE REACHABILITY GAP (milestone-level; found by E5 Stage 1,
+  2026-07-12).** Every native-process substrate v0.8 built (C1/C2/C2b
+  gen_server homes, C3 `Node`, D1/D2/D3 tiers, C4 imports, A6 timers)
+  is reachable ONLY through the Rust EMBEDDING API (`HeadlessVm` /
+  `LiveVm` / `Dream` / `Node`), each of which constructs its OWN
+  in-process `Scheduler`. The shipped `dreamvm` DAEMON -- the thing
+  that runs Phoenix and that operators actually deploy -- installs NO
+  native host, exposes NO native-spawn BIF, and has NO
+  `DreamVM.Native` child-spec shim (05-lifecycle specifies one
+  verbatim). The two VM instances have no bridge. So an Elixir app in
+  a real daemon CANNOT put a Rust gen_server in its supervision tree,
+  cannot `GenServer.call` one, and cannot reach `Node`/imports/timers.
+  VERIFIED: zero `spawn_gen_server|install_rust_host` call sites in
+  `dreamvm-cli`/`dreamvm`; `dreamvm_mod.rs` is 4 read-only BIFs.
+  - **Corollary: the `Env` facade has NO production home.** `#[bif]`
+    offers `wants_process` (-> `&Pid`, `&mut ProcessTable`) but no
+    `wants_env`. EVERY `Env::new_bif` call site in the workspace is
+    inside a `#[cfg(test)]` mod. So `gen_call_send(env,..)`,
+    `ReplyTo::reply(env,..)`, `Env::send_after`, `Env::apply` have
+    ZERO production callers -- the C2 specialist proof hand-rolls the
+    gen_call wire against `ProcessTable` and its own header says it
+    cannot drive the C2 vocabulary. A5 (the seam) is real and honored
+    by the scheduler; the AUTHOR HOME that holds an `Env` is not.
+  - **Consequence for E5:** acceptance elements 2, 4a, 4b (THE GATING
+    SEAM), 5, and 6 are all BLOCKED in a real daemon. Only elements 1
+    (ex_tokenize via NIF interception) and 3 (dirty_cpu + cancel +
+    blocking_pool_info) are daemon-reachable today.
+  - **The unblocking work (orchestrator-owned, top of queue):** a
+    daemon-side native-host boot seam (`DreamVM.Native` child-spec +
+    a native-spawn BIF + a child-type registry, per 05-lifecycle) AND
+    an Env-holding BIF form (`wants_env`) -- together, the
+    "in-scheduler specialist" home that C5's R6 e2e, C4's inline rung,
+    and E5's gating element all retarget to.
+  - **Process lesson:** the readiness audit read increments as
+    "landed" without asking REACHABLE FROM WHERE. A substrate proven
+    only under an in-process test Scheduler is not shipped to the
+    operator. Every future "is X ready" audit asks: reachable from
+    the DAEMON, or only from the embedding API?
+
+- **A native gen_server cannot offload.** `#[bif(schedule="dirty_*")]`
+  + `wants_process` is a compile error, and `RustProcess::handle_message`
+  has no offload verb. So 09-acceptance's "the pool manager offloads"
+  was never buildable as written; a dirty `#[bif]` called from BEAM is
+  the honest shape. [from: E5 Stage 1]
+
+- **`dreamvm build` cannot actually run.** The generated bin crate
+  pins `dreamvm-cli = "=X.Y.Z"` as a REGISTRY dependency while every
+  workspace crate is `publish = false`, so `cargo generate-lockfile`
+  cannot resolve it. No `dream.build.toml` exists anywhere in the
+  tree and there are zero integration tests: E1 shipped its generator
+  untested against a real build. [from: E5 Stage 1; blocks the
+  acceptance test's native-crate-upgrade survival beat]
+
 - **seq_trace receive-side token application is missing for Rust-tier
   processes.** The SEND event + token stamping landed (C6); the token
   is delivered into the inbox entry but `try_receive` drops it, and the
