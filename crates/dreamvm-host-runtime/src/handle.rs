@@ -457,7 +457,9 @@ impl PgHostHandle {
 /// The scheduler drains this each slot via [`PgHostEvents::drain`] (the
 /// analogue of `dreamvm_resources::socket_delivery::drain`), converts each
 /// [`HostEvent`] to a DREAM term, and enqueues it into the subscriber's
-/// mailbox. C7 owns that conversion + enqueue.
+/// mailbox. That conversion + enqueue is part of the deferred D3-era pg unit
+/// (`10-increments.md` C7 STATUS), landing with the native pg host's
+/// headless-boot install and the `pg_monitor` verb.
 pub struct PgHostEvents {
     rx: StdReceiver<HostEvent>,
 }
@@ -513,17 +515,22 @@ impl PgOutboundEvents {
 /// start/link/monitor/shutdown/restart-on-crash tie the scope doc requires: the
 /// host task lives exactly as long as this DREAM process.
 ///
-/// # Monitor / DOWN forwarding (C7 seam)
+/// # Monitor / DOWN forwarding (deferred D3-era pg unit)
 ///
 /// DREAM-side supervision (a supervisor monitoring THIS process, restarting it
-/// on crash) is standard `dreamvm-process` machinery once C7 wires the spawn.
-/// The reverse direction -- forwarding a DREAM monitor DOWN of a *member* pid
-/// into `PgHost` so it drops the member -- is already covered inside the host
-/// task: `PgHost::ensure_monitored` monitors each member via its own erly
-/// `Node`, and the member's exit fires a `MonitorDown` the task services. No
-/// extra DREAM->host DOWN plumbing is needed for member departure; the only
-/// open wire is delivering the harvested notifications into DREAM mailboxes,
-/// which is C7's `drain` + enqueue.
+/// on crash) is standard `dreamvm-process` machinery once the pg host gets its
+/// production install. C7 (`10-increments.md`) did NOT wire that: the pg host
+/// has zero production installs in either world (the booted daemon serves pg
+/// via loaded `pg.beam` bytecode), so the mint-first spawn + `HostExitRoute` +
+/// the `PgHostEvents` drain-and-enqueue defer as one unit to the D3 fiber-await
+/// tier (the `pg_monitor` verb's snapshot needs the in-scheduler gen_call
+/// await). The reverse direction -- forwarding a DREAM monitor DOWN of a
+/// *member* pid into `PgHost` so it drops the member -- is already covered
+/// inside the host task: `PgHost::ensure_monitored` monitors each member via its
+/// own erly `Node`, and the member's exit fires a `MonitorDown` the task
+/// services. No extra DREAM->host DOWN plumbing is needed for member departure;
+/// the only open wire is delivering the harvested notifications into DREAM
+/// mailboxes, which is that D3-era unit's `drain` + enqueue.
 pub struct SupervisedPgHost {
     handle: PgHostHandle,
     /// Atom table for converting an inbound REG_SEND DREAM term to ETF before

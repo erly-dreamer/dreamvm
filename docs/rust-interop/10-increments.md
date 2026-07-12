@@ -429,14 +429,7 @@ sequences them.
   `typed_gen_server_roundtrip.rs` (native `Node::call` + raw-wire
   `$gen_call` + garbage-to-`handle_foreign`, one `Add` type end to end).
   [S-M]
-- **C7 Kernel events as Delivery.** A1 hand-off riding along: the pg
-  host is the ONE supervised host without the P2 exit-to-peers route
-  -- its BEAM pid is minted caller-side AFTER its drive task starts
-  (two-phase by construction) and it has no production install site
-  today. When this increment (or C1) gives pg its production install
-  path, split `PgHostHandle::spawn` mint-pid-first and hand the
-  watcher a `HostExitRoute` like the other six hosts. Until then pg
-  panics stay log-only (loud, not silent). The sweep's keystone: opt-in
+- **C7 Kernel events as Delivery.** The sweep's keystone: opt-in
   `env.trap_signal(Sig)` / `env.monitor_nodes()` /
   `env.pg_monitor(group)` feeding `Delivery::{Signal, NodeUp,
   NodeDown, PgJoin, PgLeave}` -- OS signals, node topology, and pg
@@ -444,9 +437,22 @@ sequences them.
   (`04-messaging.md` "The kernel is message-shaped"). Rides plumbing
   the runtime owns (signal server, nodes monitor, pg monitor
   protocol); each source opt-in; the multi_call scatter/gather helper
-  rides along. [M]
-  STATUS 2026-07-12 PARTIAL (P1-P4 + P7 landed; pg + verb-await deferred).
-  Landed: the `Delivery::{Signal, NodeUp, NodeDown, PgJoin, PgLeave}`
+  rides along.
+
+  A1 hand-off (now a D3-era rider, see STATUS): the pg host is the ONE
+  supervised host without the P2 exit-to-peers route -- its BEAM pid is
+  minted caller-side AFTER its drive task starts (two-phase by
+  construction) and it has NO production install site in EITHER world.
+  So the A1 trigger ("when pg gets its production install path, split
+  `PgHostHandle::spawn` mint-pid-first + hand the watcher a
+  `HostExitRoute`") has never fired and does not fire in C7. It moves to
+  the deferred D3-era pg unit below; until then pg panics stay log-only
+  (loud, not silent). [M]
+
+  STATUS 2026-07-12 PARTIAL (P1-P4 + P7 LANDED; the pg leg + the
+  in-scheduler fiber shapes DEFERRED as one D3-tier unit).
+
+  LANDED: the `Delivery::{Signal, NodeUp, NodeDown, PgJoin, PgLeave}`
   vocabulary + `KernelMask` + `classify_with_kernel` (mask-gated: a kernel
   shape classifies as its arm ONLY when the process armed that source; `Sig` /
   `KernelMask` live in `dreamvm-bif-traits` so `ProcessFlags` and the Env verbs
@@ -456,17 +462,42 @@ sequences them.
   `Env::trap_signal(Sig)` + the scheduler signal fan-out (subscriber registry +
   pending-arm list on `ProcessTable`, `arm_signal_watcher` reusing the
   `os:set_signal` producer, the drain delivering `{notify, Sig}` to native subs
-  alongside the unchanged `erl_signal_server` path); and `Node::multi_call`
-  (async scatter/gather over `Node::call`, single deadline, `(replies, failed)`).
-  Deferred to the Phase-D fiber-await tier: `pg_monitor` (returning the snapshot
-  synchronously needs the in-scheduler gen_call await -- the same primitive that
-  moved multi_call to the off-VM `Node::call` tier; the classify PG-delta path
-  is already done) and the scheduler-owned `PgHostEvents` drain. pg production
-  install is still absent in BOTH worlds (daemon serves pg via loaded
-  `pg.beam` bytecode -- VERIFIED: `bif-pg` is not a dep of cli/interp/sched;
-  headless would need the native host), so the P6 mint-first + `HostExitRoute`
-  restructure of `PgHostHandle::spawn` (closing A1) is bounded but touches only
-  test-only pg-host code and is held pending a pg install / the fiber tier. [M]
+  alongside the unchanged `erl_signal_server` path); and `Node::multi_call` +
+  `Node::multi_call_blocking` (async and thread-tier scatter/gather over
+  `Node::call`, single shared deadline, `(replies, failed)` in the
+  `gen_server:multi_call` shape).
+
+  DEFERRED as ONE unit riding the D3 fiber-await tier (the in-scheduler
+  gen_call AWAIT primitive -- one `AwaitMailbox` gather over N refs -- does not
+  exist until D3; only the C2 specialist test hand-rolls it):
+  - `pg_monitor` verb + the scheduler-owned `PgHostEvents` drain. Returning the
+    group snapshot synchronously needs that in-scheduler await; the classify
+    PG-delta path is ALREADY LANDED, so a native process armed with the PG bit
+    already classifies an incoming `{Ref, join|leave, Group, Pids}` -- only the
+    verb that issues the `{monitor, Group}` gen_call and awaits its snapshot
+    waits on the tier.
+  - the P6 mint-first + `HostExitRoute` restructure of `PgHostHandle::spawn`,
+    AND the native pg host's boot-install at the persistent-headless seam.
+  - the in-scheduler `multi_call` shape (plain-Mref scatter via `gen_call_send`
+    + one `AwaitMailbox` gather); the off-VM async/thread twins shipped instead
+    (the alias-form + tokio physics `03` pins for every caller tier that exists
+    today).
+
+  TWO VERIFIED FACTS behind the deferral (so the next reader has the live
+  trigger): (1) a booted daemon serves `pg:join`/`monitor` via loaded
+  `pg.beam` BYTECODE -- `dreamvm-bif-pg` is not a dep of `cli`/`interp`/`sched`
+  and the pg host is never attached in production -- so in the daemon world a
+  native subscriber's `pg_monitor` rides the ORDINARY gen_call protocol to the
+  registered scope and its deltas arrive as ordinary sends `classify_with_kernel`
+  already recognises (NO native host in the daemon -- installing one would
+  collide with the bytecode scope). (2) The native pg host has ZERO production
+  installs in either world, so the A1 exit-route trigger never fired; the
+  headless world is where the native host boot-installs (sync setup path -->
+  mint-first + `HostExitRoute` is legal there, closing A1) and its
+  `PgHostEvents` drain emits the SAME `{Ref, join|leave, Group, Pids}` wire, so
+  the verb + classify stay world-agnostic. This whole unit is more cohesive
+  landed together on the D3 tier than churning the ~7 pg-host test call sites
+  twice.
 
 ## Phase D -- tiers
 
