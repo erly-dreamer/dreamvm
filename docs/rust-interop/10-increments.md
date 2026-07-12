@@ -816,6 +816,40 @@ no tier ships fire-and-forget spawn.
   (sealed traits / `#[non_exhaustive]` markers carrying `stability:`
   doc tags for the internal tier). Without this, the tier gate has no
   artifact. [S]
+  STATUS 2026-07-12: LANDED. `16-surface-inventory.md` -- 8 BEAM verbs, 81
+  SDK items across 8 modules (73 in the prelude), every one tiered.
+  GENERATED, not hand-written: `cargo xtask surface-inventory` renders it
+  from the `#[bif]` attributes + their new `stability:` doc tags, the
+  interp's new `INTERCEPTS` const (now the single source of truth that
+  `runtime_bif_may_intercept` itself answers from), and the SDK's re-export
+  tree; without `--write` it verifies the committed page instead. Wired into
+  `just gate` + preflight beside check-compat-matrix. It bites two ways
+  (both probed): an untagged first-party verb / SDK module fails the check,
+  and a drifted page fails it. A registry oracle cross-checks the scan
+  against the BIF registries xtask links, so a verb cannot evade the tier
+  gate by evading the parse.
+  TIER VOCABULARY: gate 4's `experimental` / `candidate` / `stable` PLUS
+  `internal` -- `dreamvm_dist:connect_node/1` and
+  `dream_internal:emit_log_event/1` are VM plumbing behind OTP-shaped
+  surrogates, and an honest fourth tier beats forcing them into an
+  author-facing one they do not hold. Nothing holds `stable` (pre-1.0,
+  unshipped), and the page says so.
+  ADR 0007 COLLISION -- RESOLVED, NOT SWEPT: the spec's `#[non_exhaustive]`
+  half is deliberately NOT applied. ADR 0007 puts API hardening in the 1.0
+  sweep, and pre-1.0 DREAM has no backcompat obligation to harden against --
+  it would buy nothing and cost every author a wildcard arm. Enforcement is
+  therefore the TIER-MARKING convention (now machine-checked) plus sealing
+  where a downstream impl is genuinely nonsense. Sealing audit: `Pole` /
+  `IsSuspendable` were ALREADY sealed (the closed pole set); `ExitReasonExt`
+  is newly sealed (sugar over one concrete type, never consumed
+  generically). Every other author-facing trait -- Encode, Decode, DecodeRef,
+  Inspect, Request, TypedGenServer, GenServer, Resource, ChildFactory,
+  IntoDest -- is one you are MEANT to implement, and stays open.
+  NOT LISTED (no-fake rule): `dreamvm_native:get_state/1` is specified in
+  `08-observability.md` and named by the SDK's Inspect docs but is NOT
+  shipped (a named residual in `known-issues.md`: the transport landed, the
+  `'$busy'`-softening client verb is owed). Listing it would be a
+  fabrication.
 - **E5 (CP) Tokenboard + the port guide + the acceptance run.**
   Staged: seams on one node first, then 3-node + survival beats. The
   port guide is validated by porting the demo's own crate. [M-L]

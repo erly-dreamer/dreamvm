@@ -350,6 +350,21 @@ defects and warts.
   attributes a dets/socket intermittent to "environment", re-examine
   before trusting it. [the landed-fixes-invalidate-prior-caps rule]
 
+- **`dream_internal:*` + `dream_log_handler` still carry the pre-A0
+  name** (found by the E3b surface inventory, 2026-07-12): the naming
+  law makes every Erlang-visible name `dreamvm*`, and increment A0
+  renamed the `dream:*` BIF module -- but only that one. The logging
+  bridge kept its old spelling: the BIF `dream_internal:emit_log_event/1`
+  (`dreamvm-logging/src/bifs.rs`) and the OTP-side handler shim
+  `dream_log_handler.erl` that calls it. They are the last `dream_*`
+  Erlang-visible names in the tree; everything else is `dreamvm_*`
+  (verified against the whole first-party BEAM surface -- the inventory
+  page lists all 8 verbs). Both are `internal` tier and nobody outside
+  the VM calls them, so this is cosmetic, not a compat break. NOT fixed
+  here (route-don't-fix): the rename touches the logger-backend boot path
+  and needs the `.erl` shim's `.beam` fixture regenerated, which is a
+  deliberate increment, not a drive-by in a docs lane. [E3b exit sweep]
+
 ## Process quirks already institutionalized elsewhere
 
 Agent-orchestration lessons (name-collision routing, worktree-leak
