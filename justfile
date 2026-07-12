@@ -185,43 +185,25 @@ acceptance: _acceptance-runtime
     RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test phoenix_features -- --test-threads=1
     RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test http2 -- --test-threads=1
     RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test live_dashboard_os_data -- --test-threads=1
-    # The v0.8 Tokenboard demo (docs/rust-interop/09-acceptance.md): the ported
-    # NIF package + dirty-CPU offload/cancellation (elements 1 + 3), and the Rust
-    # gen_server supervised from the Elixir tree (element 2). Both depend on the
-    # `mix compile` above -- they drive real LiveView handlers.
+    # Tokenboard drives each Rust/BEAM seam through real LiveView handlers. These
+    # tests depend on the `mix compile` above.
     RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_seams -- --test-threads=1
     RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_native_gen_server -- --test-threads=1
-    # Element 4(b): the in-scheduler specialist -- a native gen_call parked on the
-    # A5 native-await seam, answered by an ordinary Elixir GenServer. A5's
-    # v0.8-gating consumer.
+    # In-scheduler native call and timeout behavior.
     RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_native_gen_call -- --test-threads=1
-    # Element 6: typed imports -- a native hot path calling live Elixir policy on
-    # the INLINE rung (Rung 1), and the R6 fault contract firing when an inline
-    # callee suspends.
+    # Typed inline import and suspend rejection.
     RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_imports -- --test-threads=1
-    # Element 5: timers both ways -- an Env-armed `send_after` from a Rust BIF and
-    # the erly-core `{noreply, State, Timeout}` receive-timeout, on one wheel. Both
-    # counters move only when a timer FIRES.
+    # Rust-armed send_after and gen-server receive timeout.
     RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_timers -- --test-threads=1
-    # Element 7: the observability panel -- dreamvm:native_info / resource_info /
-    # build_info rendered live, asserted against what the VM actually reports, with
-    # the deliberate `unknown` sentinels asserted AS sentinels (08-observability.md).
+    # Native, resource, and build information rendered through LiveView.
     RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_observability -- --test-threads=1
-    # Element 8 (EXPERIMENTAL, non-gating): the fiber tier -- a Rust coroutine in
-    # the Elixir supervision tree, answering plain GenServer.calls, with its sweep
-    # counter proving the scheduler keeps RESUMING it. Run this one against a DEBUG
-    # daemon at least once per change to the fiber tier or the daemon's scheduler
-    # threading:
+    # Run fiber changes against a debug daemon at least once so hard scheduler
+    # thread-affinity checks remain active:
     #
     #   cargo build -p dreamvm-cli   # debug
     #   DREAM_CLI_BIN=<target>/debug/dreamvm RUSTFLAGS="--cfg acceptance" \
     #     cargo test -p dreamvm-acceptance --test tokenboard_fiber_tier
     #
-    # An earlier cut of this element came up GREEN in release while violating
-    # ADR 0033's thread-pin invariant, because the guard was a `debug_assert`
-    # compiled out of the release binary. The guard is a hard `assert!` now, but
-    # the lesson generalises: tier-level acceptance work runs against a debug
-    # daemon at least once.
     RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_fiber_tier -- --test-threads=1
     # Daemon-spawn / OTP-oracle tests: gated #[ignore] in default cargo test to avoid
     # parallel-load flakes; run serially here under their own --test-threads=1.

@@ -1,101 +1,83 @@
-# 09 -- Acceptance: the one-sentence test
+# Rust interop acceptance
 
-v0.5 proved that a milestone with a one-sentence acceptance test stays
-honest. v0.8's:
+Rust interop is accepted when one hybrid application exercises the public Rust
+SDK and ordinary BEAM protocols through failure, restart, and upgrade. The
+Tokenboard application under `acceptance/phoenix_app/` is the shared test case.
+It has a Phoenix LiveView front end and Rust services linked into DREAM.
 
-> **A 3-node DREAM cluster runs ONE hybrid application -- Elixir/Phoenix
-> front, Rust natives throughout -- in which every native seam is
-> load-bearing, and the demo survives a node kill and a native-crate
-> upgrade without dropping its story.**
+## Run the current suite
 
-## The demo: Tokenboard
+Install the pinned Erlang and Elixir toolchains and build the Phoenix fixture
+once:
 
-A Phoenix LiveView dashboard over a document-tokenizing pipeline.
-Throwaway-quality by design -- the artifact is the passing test and the
-demo repo, not a maintained product. Each element exists to make one
-seam load-bearing:
+```console
+just acceptance-fixtures
+```
 
-1. **Ported NIF package** -- `ex_tokenize` (a real hex package shape)
-   compiled in via the build manifest + Tier-0 interception; the Elixir
-   package is byte-identical to what runs on stock BEAM.
-2. **Rust gen_server via the erly cores** -- the pool manager runs as
-   an erly-genserver-core service on the DREAM substrate, supervised
-   from the Elixir tree, called with plain `GenServer.call` from
-   LiveView.
-3. **dirty_cpu + cancellation** -- large-doc tokenization offloads;
-   the demo kills a request mid-offload and the dashboard shows the
-   blocking-pool thread freed (`dreamvm:blocking_pool_info/0`). The
-   closure polls its cancel token at chunk boundaries -- cooperative,
-   as documented, not magic.
-4. **Native gen_call round trip, both physics** -- (a) the Home-1 pool
-   manager synchronously calls a config server from inside a callback
-   via the CHANNEL-ALIAS path (R1 -- the off-VM waiting idiom); and
-   (b) an in-scheduler specialist (the latency-coupled config-cache
-   shape) makes the same call via the NATIVE AWAIT seam
-   (AwaitMailbox: ref-match + deadline) -- the one new VM seam doing
-   real gating work from its v0.8-gating consumer. (The fiber tier
-   also consumes this seam, but as element 8 it does not gate.)
-5. **Timers both ways** -- an `Env`-armed `send_after` on the Rust
-   side; `{noreply, State, Timeout}` sugar on the erly-core side; one
-   wheel underneath.
-6. **Typed imports, both rungs** -- config lookup as an eval-backed
-   `#[beam_module]` import with boot validation; one hot path on
-   `#[import(inline)]`, exercising the R6 fault contract.
-7. **The observability panel** -- `dreamvm:native_info/0`,
-   `resource_info/1`, `build_info/0` rendered LIVE in the dashboard:
-   the VM introspecting its native tier IS a demo panel.
-8. **Fiber-tier presence** -- at least one process on the fiber tier
-   (experimental), demonstrating blocking-looking Rust in the same
-   supervision tree. Its absence does not fail the milestone (the tier
-   is experimental); its presence is the headline screenshot.
+Then build DREAM and run the acceptance suite:
 
-**Two survival beats:**
+```console
+just acceptance
+```
 
-- **Node kill.** Pool managers on every node absorb the loss; one named
-  singleton recovers via distributed-application takeover; LiveView
-  blips and recovers. (Node-local supervision is not overclaimed --
-  both mechanisms are shown for what they are.)
-- **Native-crate upgrade.** `ex_tokenize` 1.2 -> 1.3: `dreamvm build`,
-  rolling restart, the documented mixed-version window, `build_info`
-  showing per-node roll progress.
+The suite starts operating-system processes and binds EPMD and application
+ports, so it is separate from `just gate` and `just preflight`. Some acceptance
+harnesses currently report a skip when an external prerequisite is missing.
+Read the output: a skipped scenario is not release evidence.
 
-## The gates (beyond "the demo runs")
+To iterate on one Tokenboard seam, use its test binary name:
 
-1. **Differential.** Every touched surface keeps its ADR 0008 oracles
-   green; no new exemptions beyond the cataloged deviations.
-2. **Perf.** Two distinct disciplines, named separately so they cannot
-   blur. GATES (self-relative regressions, hold on the tagging
-   release): PG-FAST fast-entry preservation, PG-DECODE/PG-ENCODE typed
-   codec parity with hand-written code including zero-alloc borrow
-   asserts (the perf program's B1/B2/B3). REPORTS (published numbers,
-   adjudicated -- never micro-ratio gates): PG-TRAP trap round-trip +
-   offload crossover (the demo's offload threshold cites it), and the
-   ported-surface budgets (crypto-class within 1.5x, jiffy-class
-   within 2x of the C NIF on real BEAM -- report-first per the
-   adopted backlog framing; a surface grossly over budget is a
-   no-surprises finding to fix, not a ratio gate to game).
-3. **Docs.** The rustler port guide ships as a real guide, validated by
-   porting the demo's own crate; `dreamvm-test` + oracle replay are
-   what the guide teaches.
-4. **Surface governance.** Every public `dreamvm:*` function and
-   `dreamvm-native` API touched carries a stability tier
-   (experimental / candidate / stable) from day one -- v0.8 is the
-   moment external code starts depending on this surface.
+```console
+just acceptance-test tokenboard_native_gen_server
+```
 
-## Critical path (dependency-ordered)
+## Behavior under test
 
-The slowest of these gates the tag: the AwaitMailbox implementation
-(the one new VM seam -- on the critical path because element 4(b)'s
-in-scheduler consumer gates, not because of the non-gating fiber
-tier), R6 (with the first inline import), the erly-core
-wiring, `dreamvm build` + manifest, and the P2 exit-to-peers close.
-Everything else is parallelizable library/tooling work. Stage the demo
-accordingly: seams first (elements 1-6 on one node), survival beats
-second (3-node + kill + roll).
+The current Tokenboard tests cover these seams:
 
-## What is deliberately NOT in the test
+| Behavior | Executable owner |
+| --- | --- |
+| A ported NIF-shaped package runs through DREAM, including cancellable blocking work | [`tokenboard_seams.rs`](../../crates/dreamvm-acceptance/tests/tokenboard_seams.rs) |
+| An Elixir supervisor starts and restarts a Rust gen server reached with `GenServer.call` | [`tokenboard_native_gen_server.rs`](../../crates/dreamvm-acceptance/tests/tokenboard_native_gen_server.rs) |
+| In-scheduler Rust waits for an ordinary Elixir gen server reply and handles timeout | [`tokenboard_native_gen_call.rs`](../../crates/dreamvm-acceptance/tests/tokenboard_native_gen_call.rs) |
+| A typed inline import calls live Elixir policy and rejects a suspending callee | [`tokenboard_imports.rs`](../../crates/dreamvm-acceptance/tests/tokenboard_imports.rs) |
+| Rust-armed and gen-server receive timers fire through the runtime timer path | [`tokenboard_timers.rs`](../../crates/dreamvm-acceptance/tests/tokenboard_timers.rs) |
+| The LiveView panel renders native runtime and resource information | [`tokenboard_observability.rs`](../../crates/dreamvm-acceptance/tests/tokenboard_observability.rs) |
+| A supervised Rust fiber answers ordinary gen-server calls and resumes after yielding | [`tokenboard_fiber_tier.rs`](../../crates/dreamvm-acceptance/tests/tokenboard_fiber_tier.rs) |
 
-Grains/virtual actors, WASM plugins, deterministic sim, dev-mode
-dlopen reload -- all post-v0.8 chapters with their own triggers.
-Native selective receive appears ONLY in its gen_call form (element 4),
-not as a general tour. The fiber tier appears but does not gate.
+These tests are behavior checks, not demonstrations of every planned API. The
+current interop defects and missing mechanisms remain in
+[known-issues.md](known-issues.md) until they move to a durable backlog owner or
+are fixed.
+
+## Release acceptance
+
+The complete v0.8 release case must demonstrate:
+
+- one three-node hybrid application using the public `dreamvm-native` facade;
+- normal Erlang and Elixir calls to Rust services without a bridge-specific
+  protocol;
+- Rust calls into BEAM through typed imports and process messaging;
+- cancellation, process crash, supervisor restart, and node loss without
+  losing unrelated work;
+- distributed application takeover where the application relies on a
+  singleton;
+- a rolling native-code upgrade with the mixed-version window visible to the
+  operator;
+- accurate observability for the native process and resource surfaces used by
+  the application;
+- differential tests for BEAM-compatible behavior and regression checks for
+  the codec and interop boundary;
+- a buildable porting guide and external example projects using only public
+  dependencies.
+
+The current suite covers the individual Tokenboard seams and broader cluster
+behavior, but it does not yet prove the full three-node Tokenboard upgrade as
+one uninterrupted scenario. Missing prerequisites must also become failures in
+a strict release mode rather than skips. Those are release tasks, not claims
+this page treats as complete.
+
+## Outside this acceptance case
+
+WASM guests, virtual actors, deterministic simulation, and development-time
+native library reload are not part of the v0.8 interop acceptance case.
