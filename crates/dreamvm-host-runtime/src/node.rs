@@ -249,6 +249,92 @@ impl Node {
         }
     }
 
+    /// Compile Erlang SOURCE into this running VM and load it, returning the
+    /// module name. No file, no `erlc`, no toolchain on the machine: DREAM
+    /// hosts the OTP compiler, so every step here is OTP code that DREAM is
+    /// executing.
+    ///
+    /// The pipeline is `erl_scan:string/1` -> `erl_parse:parse_form/1` per
+    /// form -> `compile:forms/2` -> `erlang:load_module/2`. The module is live
+    /// the moment this returns: call it with [`Self::eval_blocking`], let BEAM
+    /// code call it, or let it call back into a native Rust process. It needs a
+    /// code path that reaches the `compiler` and `stdlib` applications (see
+    /// `DreamConfig::erl_libs` for an embedded VM).
+    ///
+    /// BLOCKS the calling thread (it is a series of evals), so the
+    /// [`Self::eval_blocking`] rule applies: must run OFF any tokio worker.
+    ///
+    /// NOT a substitute for `erlc` in a build. This compiles through
+    /// `compile:forms/2`, which sees no `epp` file context: no `-include`
+    /// resolution against the filesystem, and no source-named chunks in the
+    /// image. It is for source you have in hand, at runtime.
+    pub fn compile_and_load(&self, src: &str) -> Result<String, EvalError> {
+        fn decode_err(what: &str, got: &Term) -> EvalError {
+            EvalError::Decode(format!("{what}: unexpected {got:?}"))
+        }
+        fn erl_list(items: Vec<Term>) -> Term {
+            items
+                .into_iter()
+                .rev()
+                .fold(Term::nil(), |acc, t| Term::cons(t, acc))
+        }
+        fn elem(t: &Term, tag: &str, idx: usize, what: &str) -> Result<Term, EvalError> {
+            t.as_tuple()
+                .filter(|e| e.first().is_some_and(|h| is_atom(h, tag)))
+                .and_then(|e| e.get(idx).cloned())
+                .ok_or_else(|| decode_err(what, t))
+        }
+
+        // `erl_scan:string/1` takes an Erlang STRING (a list of codepoints),
+        // NOT a binary.
+        let chars = erl_list(src.chars().map(|c| Term::int(c as i64)).collect());
+        let scanned = self.eval_blocking_terms("erl_scan", "string", vec![chars])?;
+        let tokens = elem(&scanned, "ok", 1, "erl_scan:string/1")?;
+
+        // A form is `dot`-terminated: split the token list on `dot`, parse each
+        // chunk into an abstract form.
+        let mut forms = Vec::new();
+        let mut chunk = Vec::new();
+        for token in cons_iter(&tokens) {
+            let is_dot = token
+                .as_tuple()
+                .and_then(|e| e.first().cloned())
+                .is_some_and(|h| is_atom(&h, "dot"));
+            chunk.push(token);
+            if is_dot {
+                let form_tokens = erl_list(std::mem::take(&mut chunk));
+                let parsed =
+                    self.eval_blocking_terms("erl_parse", "parse_form", vec![form_tokens])?;
+                forms.push(elem(&parsed, "ok", 1, "erl_parse:parse_form/1")?);
+            }
+        }
+
+        let opts = erl_list(vec![
+            Term::atom(mfa_atom("binary")),
+            Term::atom(mfa_atom("return_errors")),
+        ]);
+        let compiled = self.eval_blocking_terms("compile", "forms", vec![erl_list(forms), opts])?;
+
+        // `{ok, Module, Beam}`, or `{error, Errors, Warnings}` carrying the
+        // compiler's own diagnostics -- far more use than a flattened string,
+        // so surface them rather than swallowing them.
+        let module = elem(&compiled, "ok", 1, "compile:forms/2")
+            .map_err(|_| EvalError::Decode(format!("compile:forms/2 failed: {compiled:?}")))?;
+        let beam = elem(&compiled, "ok", 2, "compile:forms/2")?;
+        let name = match module.view() {
+            dreamvm_term::ReprView::Atom(a) => a.atom().as_str().to_string(),
+            _ => return Err(decode_err("compile:forms/2 module name", &module)),
+        };
+
+        // `erlang:load_module/2` is OTP BYTECODE, not a BIF, and it guards its
+        // prepared-code handle on `is_reference/1` (erlang.erl:7513, per
+        // `-opaque prepared_code() :: reference()` at erlang.erl:394).
+        let loaded = self.eval_blocking_terms("erlang", "load_module", vec![module, beam])?;
+        elem(&loaded, "module", 1, "erlang:load_module/2")
+            .map_err(|_| EvalError::Decode(format!("erlang:load_module/2 failed: {loaded:?}")))?;
+        Ok(name)
+    }
+
     /// Blocking eval returning the RAW outcome term (the [`ImportHost`] seam,
     /// v0.8 C4). Mirrors [`Self::eval_blocking`] but hands back the outcome
     /// undecoded AND unclassified -- crash shapes included -- so the import
@@ -968,6 +1054,26 @@ fn decode_call_reply<T: Decode>(msg: &Term) -> Result<T, CallError> {
 /// atom table, so this is safe off any thread.
 fn mfa_atom(name: &str) -> Atom {
     name.parse::<Atom>().expect("valid MFA atom")
+}
+
+/// Is `t` the atom `name`?
+fn is_atom(t: &Term, name: &str) -> bool {
+    matches!(t.view(), dreamvm_term::ReprView::Atom(a) if a.atom().as_str() == name)
+}
+
+/// Walk a proper list into its elements. An improper tail (or a non-list) ends
+/// the walk: callers here are reading OTP-produced lists, so a malformed tail
+/// means the reply was not the shape we asked for, and the caller's own
+/// `{Tag, ..}` check is what reports that.
+fn cons_iter(list: &Term) -> Vec<Term> {
+    let mut out = Vec::new();
+    let mut cur = list.clone();
+    while let dreamvm_term::ReprView::Cons(head, tail) = cur.view() {
+        out.push(head.clone());
+        let next = tail.clone();
+        cur = next;
+    }
+    out
 }
 
 /// The off-VM host for typed BEAM imports (`06-imports.md`): a `Node` runs an

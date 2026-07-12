@@ -111,12 +111,11 @@ use dreamvm_native::embed::{Dream, DreamConfig};
 
 fn main() -> anyhow::Result<()> {
     // A BEAM, inside your binary. No install, no release, no sidecar.
-    let dream = Dream::start(DreamConfig::headless().code_path(otp_root()))?;
+    let dream = Dream::start(DreamConfig::headless().erl_libs(otp_lib_dir()))?;
     let node = dream.node();
 
-    // Your Rust service, under a real OTP supervisor. If it panics, the
-    // supervisor restarts it. That is the whole reason to be here.
-    node.spawn_gen_server::<PoolManager>("pool_manager", EtfTerm::Nil)?;
+    // Your Rust service, as a real supervised process with a real pid.
+    node.spawn_gen_server::<PoolManager>("pool_manager".parse()?, EtfTerm::Nil)?;
 
     // Compile a module and load it. At runtime. There is no file on disk,
     // no erlc, and no toolchain installed anywhere on the machine: DREAM

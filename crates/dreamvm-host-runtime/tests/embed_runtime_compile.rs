@@ -268,3 +268,72 @@ fn headless_without_erl_libs_reaches_no_beam_module() {
 
     dream.stop();
 }
+
+/// The same round trip, through the PROMOTED one-liner: `Node::compile_and_load`.
+///
+/// The scan / parse / compile / load pipeline is a capability an embedder wants,
+/// not a test convenience, so it lives on `Node`. This is the exact shape the
+/// README shows: a Rust binary compiles Erlang into its own embedded VM, and
+/// that Erlang calls straight back into a supervised Rust gen_server.
+#[test]
+fn compile_and_load_is_the_whole_round_trip_in_one_call() {
+    let Some(otp) = otp_root() else {
+        eprintln!("SKIP: no OTP root");
+        return;
+    };
+
+    let dream = Dream::start(
+        DreamConfig::headless().erl_libs(otp.join("lib").to_string_lossy().into_owned()),
+    )
+    .expect("embedded DREAM boots with a code path");
+    let node = dream.node();
+
+    node.spawn_gen_server::<Adder>("adder".parse().unwrap(), EtfTerm::Nil)
+        .expect("the native Rust gen_server starts");
+
+    let module = node
+        .compile_and_load(
+            "-module(bridge).\n\
+             -export([add/2]).\n\
+             add(A, B) -> gen_server:call(adder, {add, A, B}).\n",
+        )
+        .expect("DREAM compiles and loads Erlang it was handed at runtime");
+    assert_eq!(module, "bridge");
+
+    let sum: i64 = node
+        .eval_blocking("bridge", "add", &[2i64, 40i64])
+        .expect("the freshly-compiled Erlang calls the Rust server");
+    assert_eq!(
+        sum, 42,
+        "2 + 40, via Erlang DREAM compiled, answered by Rust"
+    );
+
+    dream.stop();
+}
+
+/// A compile error comes back as an `Err` carrying the compiler's own
+/// diagnostics -- not a panic, and not a silently-empty module.
+#[test]
+fn compile_and_load_surfaces_compiler_errors() {
+    let Some(otp) = otp_root() else {
+        eprintln!("SKIP: no OTP root");
+        return;
+    };
+
+    let dream = Dream::start(
+        DreamConfig::headless().erl_libs(otp.join("lib").to_string_lossy().into_owned()),
+    )
+    .expect("embedded DREAM boots");
+    let node = dream.node();
+
+    let err = node
+        .compile_and_load("-module(broken).\n-export([f/0]).\nf() -> undefined_fun().\n")
+        .expect_err("a call to an undefined local function must not compile");
+    let rendered = format!("{err:?}");
+    assert!(
+        rendered.contains("compile:forms/2 failed"),
+        "the compiler's own diagnostics should survive: {rendered}"
+    );
+
+    dream.stop();
+}
