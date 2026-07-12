@@ -15,19 +15,6 @@ defects and warts.
 
 ## Bugs / parity divergences (fix; these are wrong, not just ugly)
 
-- **`env.send` to an unregistered bare-atom name silently returns
-  `Ok`.** OTP's `!` raises `badarg` for an unregistered name; DREAM's
-  `op_send`/`route_send` match that, but the native `BifProcess::send`
-  seam does not -- a native sender cannot observe the mistake. 04's own
-  contract ("`SendError` is reserved for structurally invalid targets";
-  silent success is only for DEAD PIDS) says this should be an error.
-  Found independently by the C6 lane (route-don't-fix) and implicated
-  in the C4 review. Fix: the bare-atom-dest arm of the native send
-  resolves-or-errors like `route_send`; native `Dest`-based sends
-  already resolve names first, so the blast radius is the raw-atom
-  path. [severity: parity divergence; owner: a focused fix after the
-  in-flight D3 scheduler work lands -- it touches `ProcessImpl::send`]
-
 - **seq_trace receive-side token application is missing for Rust-tier
   processes.** The SEND event + token stamping landed (C6); the token
   is delivered into the inbox entry but `try_receive` drops it, and the

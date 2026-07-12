@@ -8282,6 +8282,36 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
     }
 
     fn send(&mut self, ctx: &mut ProcessBifCtx<'_>, to: &Term, msg: Term) -> Result<(), Exception> {
+        // An UNREGISTERED name is `badarg` on BEAM (`RegName ! Msg` and
+        // `erlang:send(RegName, Msg)` both raise; only DEAD PIDS drop
+        // silently). `deliver_send` reports the unregistered-atom case as
+        // `Ok(None)`, which is ambiguous at this seam (remote sends and
+        // dead-pid drops are `Ok(None)` too), so resolve the name-shaped
+        // dests up front exactly as the `!` operator's site does -- the
+        // known-issues register's env.send silent-Ok divergence.
+        match to.view() {
+            ReprView::Atom(name_idx) => {
+                if ctx.table.whereis_name(name_idx).is_none() {
+                    return Err(Exception::badarg_no_interner());
+                }
+            }
+            ReprView::Tuple(fields) if fields.len() == 2 => {
+                if let (ReprView::Atom(name_idx), ReprView::Atom(node_idx)) =
+                    (fields[0].view(), fields[1].view())
+                {
+                    // Only the LOCAL {Name, Node} form is resolvable here; a
+                    // remote target's registry lives on the peer (BEAM raises
+                    // there, not at the sender).
+                    let local_node_idx = ctx.atom_table.by_name(ctx.table.local_node().as_str());
+                    if Some(node_idx) == local_node_idx.as_ref()
+                        && ctx.table.whereis_name(name_idx).is_none()
+                    {
+                        return Err(Exception::badarg_no_interner());
+                    }
+                }
+            }
+            _ => {}
+        }
         let delivered = ctx
             .table
             .deliver_send(self.pid.inner(), to, &msg, true)
@@ -29769,6 +29799,64 @@ mod tests {
                 .rare_opt()
                 .is_some_and(|r| r.monitors_out.contains_key(&mref)),
             "env.monitor must route to ProcessTable::monitor (monitors_out records the ref)"
+        );
+    }
+
+    // The env.send name-resolution parity fix (known-issues register): an
+    // UNREGISTERED atom dest is badarg exactly as `RegName ! Msg` raises on
+    // BEAM; a REGISTERED name delivers; a DEAD PID stays a silent Ok (BEAM's
+    // one sanctioned silence). Before the fix the native seam returned Ok for
+    // all three -- a native sender could not observe a misspelled name.
+    #[test]
+    fn env_send_to_an_unregistered_name_is_badarg_not_silent() {
+        use dreamvm_process::{ExitReason, ProcessTable, RegName, SpawnOpts};
+
+        let atom_table = std::sync::Arc::new(make_atom_table());
+        let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
+        let caller_erl = process_table.spawn(SpawnOpts::default());
+        let target_erl = process_table.spawn(SpawnOpts::default());
+        let dead_erl = process_table.spawn(SpawnOpts::default());
+        process_table.exit_process(&dead_erl, ExitReason::Normal);
+        let registered_idx = atom_table.intern("env_send_registered").expect("intern");
+        process_table
+            .register_name(registered_idx.clone(), target_erl.clone())
+            .expect("register");
+        let unregistered_idx = atom_table.intern("env_send_nobody_home").expect("intern");
+        let process_bif_table = ProcessBifTable::new();
+        let mut process = Process::new(Pid::new(caller_erl.clone()));
+
+        let (to_unregistered, to_registered, to_dead) = {
+            let mut ctx =
+                ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+            let mut env =
+                dreamvm_bif_traits::Env::new_bif(&mut process, &mut ctx, caller_erl.clone());
+            let to_unregistered = env.send(&Term::atom_indexed(unregistered_idx), Term::int(1));
+            let to_registered = env.send(&Term::atom_indexed(registered_idx.clone()), Term::int(2));
+            let to_dead = env.send(
+                &Term::pid(dreamvm_term::Pid::new(dead_erl.clone())),
+                Term::int(3),
+            );
+            (to_unregistered, to_registered, to_dead)
+        };
+
+        assert!(
+            to_unregistered.is_err(),
+            "send to an unregistered name must be badarg (BEAM parity), got {to_unregistered:?}"
+        );
+        assert!(
+            to_registered.is_ok(),
+            "send to a registered name must deliver, got {to_registered:?}"
+        );
+        assert!(
+            to_dead.is_ok(),
+            "send to a dead pid must stay BEAM-silent, got {to_dead:?}"
+        );
+        assert!(
+            matches!(
+                process_table.whereis_name(&registered_idx),
+                Some(RegName::Pid(p)) if p == target_erl
+            ),
+            "the registration must survive the sends"
         );
     }
 

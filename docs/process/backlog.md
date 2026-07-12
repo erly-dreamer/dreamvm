@@ -230,6 +230,30 @@ Five ADRs cut WITH their increments (architecture, selective receive,
 exit-interrupt narrowing, assembly+trust, fiber tier) -- listed in
 `10-increments.md`.
 
+**After the increment spine (owner directive, 2026-07-12):** the arc
+continues through (a) Phase F, (b) working DOWN
+`docs/rust-interop/known-issues.md` (the live register every lane
+exit-sweep feeds), and (c) the interop quality-of-life pass. QoL
+CANDIDATES (unstarted; add here as they occur -- the owner asked that
+these be documented as thought of):
+
+- A runnable `examples/` tree: the 11/12 coming-from guides' code as
+  COMPILED examples (guides that drift from the compiler are worse
+  than none; the 05 shutdown-example drift already bit once).
+- A native-crate starter template (cargo-generate or a `dreamvm new
+  --native` subcommand) built from the `dreamvm build --eject` shape:
+  manifest + lib skeleton + a Request protocol + a dreamvm-test test.
+- `dreamvm lint` in `just gate`/CI for the workspace's own native
+  crates (the lint pack exists; the gate does not run it yet).
+- An error-message quality pass over ConvError/decode failures (field
+  path + expected-vs-got shape in every decode error; authors debug
+  protocols through these strings).
+- The 12-coming-from-erlang build_info match-shape snippet (binaries
+  not atoms -- registered as a doc task in known-issues.md).
+- A `docs/rust-interop/cookbook.md`: the receive idioms (stash,
+  drain-at-shutdown), reply_via patterns, supervision-tree recipes
+  that today live scattered in 04/05 prose.
+
 ## 2. v0.8-PARALLEL -- the perf-parity completion program
 
 Continues past the v0.7 tag per the ADR 0023 amendment (delegable;
