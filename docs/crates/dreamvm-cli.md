@@ -65,7 +65,12 @@ surface is still future work.
 
 ## Scope
 
-- **Binary target:** `dreamvm` (crate package name stays `dreamvm-cli`, per ADR 0006; only the `[[bin]] name` is `dreamvm`).
+- **Library + binary targets:** the crate builds a `dreamvm_cli` library
+  (exposing `run()`, `register_build_info`, and the re-exported
+  `BuildInfo`/`NativeCrate`) plus a three-line `dreamvm` binary shim over
+  `run()`. The lib is the seam a `dreamvm build`-generated bin crate
+  delegates to (E1 assembly, ADR 0032). The crate package name stays
+  `dreamvm-cli` (ADR 0006); only the `[[bin]] name` is `dreamvm`.
 
 - **`dreamvm run [OPTIONS] <BEAM_OR_MODULE> <MODULE>:<FUNCTION>[/<ARITY>] [ARGS...]`**
   Load a `.beam` file and call the named export. v0.1 success criterion:
@@ -690,6 +695,18 @@ surface is still future work.
   - `mise.toml` OTP version: reads `[tools] erlang` version, verifies active
     `erl` on PATH reports a matching major version.
   - `/etc/services` readable: required for `getservbyname(3)` in `inet` BIFs.
+
+- **`dreamvm build [--manifest FILE] [--eject DIR]` (v0.8 E1).** The thin
+  native-assembly generator (ADR 0032, `docs/rust-interop/07-assembly.md`).
+  Reads a `dream.build.toml` manifest (a strict `[native] crates` list),
+  refuses `panic = "abort"`, emits a thin bin crate (one `use <crate> as _;`
+  link line per entry around `dreamvm_cli::run()`, plus a `Cargo.toml`
+  pinning `dreamvm-cli` exact + the entries verbatim), resolves + commits
+  the lockfile, hashes the manifest + lockfile, and stamps
+  `dreamvm:build_info/0` via a generated `register_build_info` call. Shells
+  out to `cargo build --release`; never links cargo. `--eject` leaves the
+  generated crate on disk. Exit 2 for a manifest/usage error, 5 for a build
+  failure. Lives in `build_cmd`.
 
 - **`dreamvm --version`** -- print the compiled-in package version
   and exit 0. Reports `dreamvm 0.0.0` during development; becomes
