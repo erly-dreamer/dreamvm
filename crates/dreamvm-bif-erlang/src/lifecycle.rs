@@ -1175,6 +1175,9 @@ pub fn drain_connect_requests() -> Vec<ConnectReq> {
 ///
 /// OTP source: `lib/kernel/src/net_kernel.erl` `connect_node/1` -> `request/1`
 /// -> `handle_call({connect, _, Node}, ...)` -> `setup/5`.
+///
+/// stability: internal -- VM plumbing behind the `net_kernel:connect_node/1`
+/// surrogate, not an author-facing verb. Call `net_kernel:connect_node/1`.
 #[bif(module = "dreamvm_dist", name = "connect_node", arity = 1, cost = 2)]
 pub fn bif_dreamvm_dist_connect_node(node: Term) -> Result<NativeOutcome, Exception> {
     let ReprView::Atom(a) = node.view() else {

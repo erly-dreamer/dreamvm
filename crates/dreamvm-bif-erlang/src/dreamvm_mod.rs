@@ -39,6 +39,8 @@ fn binary(s: &str) -> Term {
 /// the current live-instance counts. Types with zero live instances still
 /// appear (they are registered at link time), so the key set is stable across
 /// calls -- useful for a leak watch (`dreamvm:resource_info()` before/after).
+///
+/// stability: candidate
 #[dreamvm_bif_macro::bif(module = "dreamvm", name = "resource_info", arity = 0, cost = 1)]
 pub fn bif_dreamvm_resource_info_0() -> Result<Term, Exception> {
     let pairs = resource_info_all()
@@ -54,6 +56,8 @@ pub fn bif_dreamvm_resource_info_0() -> Result<Term, Exception> {
 /// A non-atom argument is `badarg` (a type error on the caller's part); an
 /// atom naming an unregistered type is a legitimate query that answers
 /// `undefined` rather than raising.
+///
+/// stability: candidate
 #[dreamvm_bif_macro::bif(module = "dreamvm", name = "resource_info", arity = 1, cost = 1)]
 pub fn bif_dreamvm_resource_info_1(type_name: Term) -> Result<Term, Exception> {
     let name = type_name
@@ -85,6 +89,8 @@ pub fn bif_dreamvm_resource_info_1(type_name: Term) -> Result<Term, Exception> {
 /// -- there is genuinely nothing compiled in beyond the first-party surface.
 /// This is an additive DREAM-native surface (no OTP analogue to differentially
 /// match); pure-BEAM code never calls it.
+///
+/// stability: candidate
 #[dreamvm_bif_macro::bif(module = "dreamvm", name = "build_info", arity = 0, cost = 1)]
 pub fn bif_dreamvm_build_info_0() -> Result<Term, Exception> {
     let pairs = match build_info() {
@@ -124,6 +130,10 @@ pub fn bif_dreamvm_build_info_0() -> Result<Term, Exception> {
 ///
 /// Cost class: O(n_processes) scan -- a bounded introspection walk, not
 /// stop-the-world. Additive DREAM-native surface; pure-BEAM code never calls it.
+///
+/// stability: experimental -- `pool_size` answers the `unknown` sentinel until a
+/// deliberate blocking-pool cap is configured and stamped; the map grows a real
+/// value there, so the shape is not settled.
 #[dreamvm_bif_macro::bif(
     module = "dreamvm",
     name = "blocking_pool_info",

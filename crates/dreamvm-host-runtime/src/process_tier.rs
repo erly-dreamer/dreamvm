@@ -85,12 +85,26 @@ type SyncBody = Box<dyn for<'y> FnOnce(&mut Fiber<'y>) -> Result<(), ExitReason>
 // fork it)
 // ---------------------------------------------------------------------------
 
+mod sealed_exit_reason {
+    /// Seals [`super::ExitReasonExt`]: it is sugar over the ONE concrete
+    /// [`ExitReason`](dreamvm_process::ExitReason), never a generic extension
+    /// point. Nothing consumes it generically, so a downstream impl could not
+    /// be called through it -- sealing says so at the type level instead of
+    /// leaving a trap.
+    pub trait Sealed {}
+    impl Sealed for dreamvm_process::ExitReason {}
+}
+
 /// Ergonomic [`ExitReason`] constructors for tier bodies. `ExitReason` lives in
 /// `dreamvm-process` (identity is not forked, ADR 0004-in-spirit); this adds the
 /// `05-lifecycle.md` spellings (`ExitReason::shutdown("x")`) as an extension
 /// trait, so a body reads `Err(ExitReason::shutdown(..))` with the trait in
 /// scope.
-pub trait ExitReasonExt {
+///
+/// Sealed: implemented for `ExitReason` and nothing else.
+///
+/// stability: experimental
+pub trait ExitReasonExt: sealed_exit_reason::Sealed {
     /// `{shutdown, Reason}` -- the supervisor-honoured graceful stop
     /// (`:transient` restart reads it exactly as an Elixir child's).
     fn shutdown(reason: impl Encode) -> Self;

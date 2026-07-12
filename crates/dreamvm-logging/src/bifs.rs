@@ -84,6 +84,11 @@ fn as_atom_str(t: &Term) -> Option<&str> {
 ///
 /// Called by `dream_log_handler:log/2` -- the `logger_backend` callback. The
 /// event has already passed the OTP primary-level and handler-level filters.
+///
+/// stability: internal -- the logger-backend bridge, called only by the
+/// first-party `dream_log_handler` shim. Not an author-facing verb. NOTE: the
+/// module name predates the `dreamvm` naming law (increment A0 renamed only
+/// `dream_mod.rs`); the rename rides `known-issues.md`.
 #[dreamvm_bif_macro::bif(
     module = "dream_internal",
     name = "emit_log_event",
