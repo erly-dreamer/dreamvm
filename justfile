@@ -20,6 +20,8 @@
 # `just fmt`       -- format the workspace.
 # `just fmt-check` -- fmt-check only (subset of `just gate`).
 # `just lint`      -- clippy `-D warnings` only (subset of `just gate`).
+# `just acceptance-test <binary> [filter]` -- run one acceptance test binary
+#                     against freshly built runtime and Phoenix artifacts.
 
 # Default recipe -- list recipes when `just` is invoked with no args.
 default:
@@ -149,9 +151,9 @@ prune-worktrees-dry:
 # Steps: build the release `dreamvm-cli` (the daemon the harness spawns x3),
 # then run the cluster test with the `acceptance` cfg. The harness self-skips
 # (reports green with a reason) when `epmd`/the mise OTP toolchain is absent.
-# Run `mise install` first on a fresh box. G1b assertions (LiveView/PubSub/
-# Presence/hot-reload over HTTPS) are `#[ignore]`d pending B1b application boot.
-acceptance:
+# Run `mise install` first on a fresh box. The active cluster and LiveView
+# assertions run serially because they share OS ports and daemon resources.
+_acceptance-runtime:
     cargo build --release -p dreamvm-cli
     # Recompile the acceptance app's prod ebin so the harness never boots a
     # stale `.beam` (deps are the one-time `acceptance-fixtures` prereq; this
@@ -160,6 +162,15 @@ acceptance:
     # the harness serving an old beam -- e.g. a new `handle_event` clause is
     # absent, so the LV crashes FunctionClauseError and the test times out.
     cd acceptance/phoenix_app && MIX_ENV=prod mise exec -- mix compile
+
+# Run one acceptance test binary without risking stale release or Phoenix
+# artifacts. `filter` is optional; an empty filter runs the whole test binary.
+# Example:
+#   just acceptance-test tokenboard_native_gen_call
+acceptance-test test filter="": _acceptance-runtime
+    RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test "{{ test }}" "{{ filter }}" -- --test-threads=1 --nocapture
+
+acceptance: _acceptance-runtime
     RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test cluster -- --test-threads=1
     cargo test -p dreamvm-acceptance --test multi_peer_remote_monitor -- --test-threads=1
     RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test channels -- --test-threads=1

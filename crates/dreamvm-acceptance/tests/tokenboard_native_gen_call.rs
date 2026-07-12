@@ -52,7 +52,8 @@
 //!
 //! ## Gating
 //!
-//! `#![cfg(acceptance)]`. Run via `just acceptance`.
+//! `#![cfg(acceptance)]`. Run the full suite with `just acceptance`, or this
+//! binary alone with `just acceptance-test tokenboard_native_gen_call`.
 #![cfg(acceptance)]
 
 use std::time::Duration;
@@ -247,12 +248,9 @@ fn an_in_scheduler_native_parks_on_the_await_seam_and_an_elixir_gen_server_answe
         // the black-hole call and never answers it -- it does not crash, it does
         // not exit, it simply says nothing. Only the wheel can un-park the caller.
         //
-        // The call is made from a spawned process rather than from the LiveView's
-        // own gen_server process, and that is NOT cosmetic: the same await, timed
-        // out inside a `proc_lib` gen_server process, raises `badarg` instead of
-        // resolving `timeout`. That is a VM defect, and the ignored regression
-        // test below drives it rather than letting this beat quietly paper over
-        // it.
+        // Make this call from a spawned process as well as from the LiveView
+        // process covered below. Both caller shapes must observe the same
+        // deadline semantics.
         // ==================================================================
         let timed_out = click_with(
             &mut ws,
@@ -296,39 +294,12 @@ fn an_in_scheduler_native_parks_on_the_await_seam_and_an_elixir_gen_server_answe
     });
 }
 
-/// KNOWN DEFECT (ignored, and it FAILS today): the A5 deadline arm is unsound
-/// when the awaiting process is a `proc_lib` gen_server.
-///
-/// `ExTokenize.config_fetch("black_hole", 300)` called from the LiveView's OWN
-/// process -- an ordinary `proc_lib`-spawned gen_server -- resumes from its
-/// timed-out await by raising a catchable `error:badarg` instead of resolving
-/// with the atom `timeout`. The IDENTICAL call from a freshly spawned plain
-/// process (beat 2 above) resolves correctly, and the sched-level unit test
-/// (`dreamvm-sched/tests/mailbox_await.rs::await_timeout_resolves_with_timeout`)
-/// is green -- so the seam's timeout machinery is not broken in general; it is
-/// broken for a process in this state.
-///
-/// Not a race: 300 ms and 3000 ms deadlines both fail, and the MATCH resolution
-/// in the same process (beat 1) is fine. Before the demo wrapped the call in a
-/// `try`, the crash's stacktrace carried `{proc_lib, wake_up, 3}` as its TOP
-/// frame -- a frame that cannot legitimately sit above `view_handle_event`, which
-/// says the process resumed at the WRONG IP.
-///
-/// Where to look: the wakeup drain (`dreamvm-sched/src/run_loop/drain.rs`) calls
-/// `resume_after_timeout(&pid)` on EVERY wakeup, which overwrites
-/// `task.interp.ip` with the process's recorded `receive_timed_out` (the
-/// `receive ... after` resume IP). The `AwaitTimeout` arm of `expire_timers`
-/// (`dreamvm-process/src/table.rs`) pushes the awaiting pid onto that same
-/// `pending_wakeups` path -- so an await-timeout wake runs through the drain that
-/// applies a RECEIVE-after resume IP. A gen_server has a `receive ... after`
-/// loop; a freshly spawned process does not. That is the shape of the bug, and
-/// it matches every observation above.
-///
-/// This test asserts the CORRECT behaviour, so it will go green when the defect
-/// is fixed. Un-`#[ignore]` it then.
+/// Regression for an await entered from a module other than the process's entry
+/// module. The initial scan normally re-parks before the deadline fires. That
+/// re-park must preserve the active module along with the instruction offset;
+/// otherwise the next wake resumes the offset against `proc_lib` and executes
+/// unrelated bytecode.
 #[test]
-#[ignore = "known defect: an A5 deadline resolved inside a proc_lib gen_server \
-            process raises badarg instead of `timeout` (see the doc comment)"]
 fn a_timed_out_await_inside_a_gen_server_process_must_resolve_timeout_not_badarg() {
     let Some(single) = start_single_daemon_no_dist_with_acceptance_app() else {
         return;
@@ -382,10 +353,8 @@ fn a_timed_out_await_inside_a_gen_server_process_must_resolve_timeout_not_badarg
         })
         .await;
 
-        // `config_fetch` (NOT `config_fetch_job`): the await runs in the
-        // LiveView's own proc_lib gen_server process. Today this raises badarg,
-        // which crashes the LiveView -- so the reply frame never arrives and this
-        // fails as a frame timeout.
+        // `config_fetch` runs the await in the LiveView's own proc_lib
+        // gen_server process, not in a helper process.
         let timed_out = click_with(
             &mut ws,
             join_ref,

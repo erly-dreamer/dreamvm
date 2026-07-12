@@ -13,6 +13,8 @@
 //! entry; a spurious arrival wake re-parks `TrapWaiting`. Ref-equality at fixed
 //! tuple positions only -- no user predicates in the scheduler inbox path.
 
+use std::sync::Arc;
+
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::{BifFn, BifTable};
 use dreamvm_error::{MailboxAwait, NativeOutcome};
@@ -285,6 +287,110 @@ fn await_timeout_resolves_with_timeout() {
         matches!(val.view(), ReprView::Atom(a) if a.atom().as_str() == "timeout"),
         "a fired deadline resolves with the atom `timeout`, got {val:?}"
     );
+}
+
+/// The first await scan runs immediately and normally finds no message. That
+/// re-park must retain the active module as well as the instruction offset.
+/// Otherwise a process whose entry module called into another module resumes
+/// the offset against its entry module when the deadline fires.
+#[test]
+fn unresolved_await_resumes_in_the_module_that_issued_the_await() {
+    let atoms = AtomTable::default();
+    let entry_name = atoms.intern("await_entry").unwrap();
+    let target_name = atoms.intern("await_target").unwrap();
+    let run = atoms.intern("run").unwrap();
+    let await_mod = atoms.intern("test_await").unwrap();
+    let await_fun = atoms.intern("await").unwrap();
+
+    let mut entry_offsets = dreamvm_ir::LabelOffsets::new();
+    entry_offsets.insert(Label(1), 0);
+    let entry = DreamModule::with_defaults(
+        entry_name,
+        vec![FunctionIr {
+            name: run.clone(),
+            arity: 3,
+            entry: Label(1),
+        }],
+        vec![
+            Instruction::Label { n: 1 },
+            Instruction::CallExt {
+                arity: 3,
+                dest: ExtFunc {
+                    module: target_name.clone(),
+                    function: run.clone(),
+                    arity: 3,
+                    bif_slot: None,
+                },
+            },
+            Instruction::Return,
+        ],
+        entry_offsets,
+    );
+
+    // Put the awaiting call at a deliberately different offset from the entry
+    // module. Resuming offset 4 against `entry` is out of range; resuming it
+    // against `target` executes Return and yields the timeout atom.
+    let mut target_offsets = dreamvm_ir::LabelOffsets::new();
+    target_offsets.insert(Label(1), 0);
+    let target = DreamModule::with_defaults(
+        target_name,
+        vec![FunctionIr {
+            name: run.clone(),
+            arity: 3,
+            entry: Label(1),
+        }],
+        vec![
+            Instruction::Label { n: 1 },
+            Instruction::Label { n: 2 },
+            Instruction::Label { n: 3 },
+            Instruction::CallExt {
+                arity: 3,
+                dest: ExtFunc {
+                    module: await_mod,
+                    function: await_fun,
+                    arity: 3,
+                    bif_slot: None,
+                },
+            },
+            Instruction::Return,
+        ],
+        target_offsets,
+    );
+
+    let mut sched = Scheduler::new(AtomTable::default(), bif_table());
+    sched.register_module(Arc::new(target));
+    let watched = ref_n(31);
+    let pid = sched.spawn(
+        entry,
+        EntryPoint {
+            function: run,
+            args: vec![ref_term(&watched), atom(b"nil"), atom(b"infinity")],
+        },
+        SpawnOpts::default(),
+    );
+
+    // Force the immediate scan to miss and take the repaired re-park branch.
+    // An infinite deadline keeps this deterministic even on a loaded host.
+    for _ in 0..10 {
+        sched.run_one();
+        if sched.process_table().get(&pid).map(|p| p.status.clone())
+            == Some(ProcessStatus::TrapWaiting)
+        {
+            break;
+        }
+    }
+    assert_eq!(
+        sched.process_table().get(&pid).map(|p| p.status.clone()),
+        Some(ProcessStatus::TrapWaiting),
+        "the unresolved cross-module await must re-park before it is woken"
+    );
+
+    let reply = Term::tuple(vec![ref_term(&watched), atom(b"done")]);
+    assert!(sched.process_table_mut().deliver_routed(&pid, reply));
+    let (reason, val) = drive_until_exit(&mut sched, &pid, 500)
+        .expect("the cross-module await must resume and return");
+    assert_eq!(reason, ExitReason::Normal);
+    assert_ok_tuple_carrying(&val, &watched);
 }
 
 /// A WATCHED message arriving before the deadline resolves the await, and the

@@ -37,7 +37,7 @@ managed by `rustup`.
 There are two gates. Run the fast gate before every commit; run the full
 preflight before pushing or when in doubt.
 
-    just gate        # fmt-check + clippy + check-layers (~30s)
+    just gate        # formatting, lint, architecture, and integrity checks
     just preflight   # full local CI sweep (fmt + build + clippy + test + layers)
 
 `just gate` runs:
@@ -45,6 +45,12 @@ preflight before pushing or when in doubt.
     cargo fmt --check --all
     cargo clippy --workspace --all-targets -- -D warnings
     cargo xtask check-layers
+    cargo xtask check-bif-duplicates
+    cargo xtask check-shim-callers
+    cargo xtask check-compat-matrix
+    cargo xtask surface-inventory
+    cargo xtask check-fixture-provenance
+    cargo xtask check-trace-oracle
 
 `just preflight` adds:
 
@@ -63,8 +69,15 @@ The acceptance suite (three OS daemons forming a real cluster) is separate:
 
     just acceptance  # G1a + G1b end-to-end, spawns real OS processes
 
-Acceptance requires a release build (`cargo build --release --workspace`)
-and the pinned BEAM toolchain active via `mise`.
+To run one acceptance test binary, use the focused recipe. It rebuilds both
+the release daemon and the production Phoenix fixture first, which avoids
+testing stale artifacts:
+
+    just acceptance-test tokenboard_native_gen_call
+    just acceptance-test tokenboard_native_gen_call test_name
+
+Acceptance requires the pinned BEAM toolchain and built fixture dependencies.
+The recipes build the current release daemon automatically.
 
 ---
 

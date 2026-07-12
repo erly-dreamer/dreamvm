@@ -189,11 +189,9 @@ concern (see `dreamvm-jit-cranelift.md` JIT reduction accounting).
   app-master shutdown wake, the boot `stuck_waiters` recovery) routes its
   `Waiting -> Runnable` flip through `Process::wake_eligible()` instead of a
   hand-rolled `status == Waiting`. The predicate is `Waiting || (TrapWaiting &&
-  trap_wants_mailbox)`; the bit is never set today so behavior is identical, but
-  the two drain-table `match`es guard the wake arm on `wake_eligible()` ahead of
-  their `TrapWaiting` (EXIT-interrupt-only) arm so a future
-  `NativeOutcome::AwaitMailbox` trap wakes on message/DOWN/timer rather than
-  being confined to the trap-completion path.
+  trap_wants_mailbox)`. A `NativeOutcome::AwaitMailbox` park sets the bit, so
+  message, DOWN, and deadline arrivals wake it; ordinary I/O traps leave the bit
+  clear and resume only through trap completion.
 - Slot-boundary wakeup discipline (the wakeup-loss-wedge fix, backlog §7).
   `run_one` drains `ProcessTable::pending_wakeups` TWICE in its prologue: once
   after `expire_timers` (for timer wakeups, which also carry a resume-IP the

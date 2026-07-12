@@ -364,15 +364,9 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
     {:reply, await_config(key, String.to_integer(ms)), socket}
   end
 
-  # The same call, made from a JOB PROCESS rather than from this LiveView's own
-  # process -- which is what the tokenizer path would do anyway (a per-request
-  # worker asks for the config, the dashboard renders the answer).
-  #
-  # It is also, today, the only shape in which the seam's DEADLINE arm is sound:
-  # a timed-out await resumed inside a `proc_lib` gen_server process raises
-  # `badarg` instead of resolving `:timeout` (see the module note below and the
-  # acceptance test). Keeping BOTH events is deliberate -- the broken one is what
-  # the ignored regression test drives, and deleting it would hide the defect.
+  # Make the same call from a job process. Keeping both events exercises the
+  # await from two ordinary caller shapes: a long-lived gen_server and a
+  # short-lived worker.
   @impl true
   def handle_event("config_fetch_job", %{"key" => key, "ms" => ms}, socket) do
     parent = self()

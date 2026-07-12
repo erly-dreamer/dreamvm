@@ -148,6 +148,20 @@ static-BIF append path is separate: it calls `call_profile_enter` directly and
 falls back through the canonical `CallExt` path for traced or `save_calls`
 cases.
 
+## Native mailbox awaits
+
+`NativeOutcome::AwaitMailbox` suspends the calling BEAM process without
+blocking its scheduler. The scheduler stores the watched references and
+optional deadline on the process; slot entry then resolves a matching message,
+a deadline, or an observable exit before executing more bytecode.
+
+An unresolved first scan re-parks the process. That path must preserve both the
+instruction offset and the active `DreamModule`: `Dispatcher::new` consumes the
+saved module at slot entry, and an offset has no meaning without its module.
+Saving only the offset makes a cross-module await resume against the process's
+entry module. `mailbox_await::unresolved_await_resumes_in_the_module_that_issued_the_await`
+pins this contract.
+
 ## v0.5 K1 -- blocking-I/O BIF trapping + reduction charging
 
 - **`InterpError::Trapped { resume_ip }`.** A new dispatch outcome alongside

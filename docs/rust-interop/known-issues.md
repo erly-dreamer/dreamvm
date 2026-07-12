@@ -1,4 +1,4 @@
-# Known issues, quirks, and things that don't feel right yet
+# Rust interop known issues
 
 The live register for everything lane exit-sweeps and integration
 reviews surface that is NOT yet fixed: bugs, parity quirks, API
@@ -14,25 +14,6 @@ undecided design questions; this file holds known-and-accepted-for-now
 defects and warts.
 
 ## Bugs / parity divergences (fix; these are wrong, not just ugly)
-
-- **An A5 deadline resolved inside a `proc_lib` gen_server raises `badarg`
-  instead of `timeout`.** The same `config_fetch("black_hole", 300)` resolves
-  `:timeout` correctly in a plain spawned process, and the sched-level unit
-  test is green, so the timeout machinery is not broken in general. Not a
-  race: 300ms and 3000ms both fail. The tell: before the demo wrapped it in a
-  `try`, the crash's stacktrace carried `{proc_lib, wake_up, 3}` as its TOP
-  frame -- impossible above `view_handle_event` -- so **the process resumed at
-  the wrong IP**.
-  WHERE TO LOOK (the lane's diagnosis, not yet confirmed by a fix): the wakeup
-  drain (`dreamvm-sched/src/run_loop/drain.rs`) calls `resume_after_timeout(&pid)`
-  on EVERY wakeup, overwriting `task.interp.ip` with the process's
-  `receive_timed_out` resume IP; and the `AwaitTimeout` arm of `expire_timers`
-  (`dreamvm-process/src/table.rs`) pushes the awaiting pid onto that same
-  `pending_wakeups` path. A gen_server has a `receive ... after` loop; a freshly
-  spawned process does not -- which is exactly the asymmetry the symptom shows.
-  A regression test asserting the CORRECT behaviour is committed `#[ignore]`d
-  (`crates/dreamvm-acceptance/tests/tokenboard_native_gen_call.rs`): un-ignore it
-  to work the fix. [from: E5 element 4b]
 
 - **A BIF-tier native await has no RESUME.** `AwaitMailbox` resolves into the
   CALLER's `X[0]`, so the awaiting native body never sees its own reply. It

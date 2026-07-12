@@ -11251,6 +11251,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     );
                 }
                 Some(dreamvm_process::MailboxAwaitResolution::StillWaiting) => {
+                    // `Dispatcher::new` consumed `dispatch_module` when this
+                    // slot started. This return happens in the slot-entry
+                    // prelude, before the dispatch loop's generic error
+                    // boundary can save it again. Preserve the active module
+                    // so a cross-module await does not resume its instruction
+                    // offset against the process's entry module.
+                    self.save_dispatch_module();
                     return Err(InterpError::MailboxAwaitContinue);
                 }
                 // No await actually installed (the exit-interrupt path resolved
