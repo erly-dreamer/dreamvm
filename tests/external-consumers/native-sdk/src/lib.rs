@@ -13,6 +13,21 @@ pub struct Pong {
     pub sequence: u64,
 }
 
+/// A hand-written codec impl must be possible through the facade alone.
+/// Transparent wrappers can delegate to an existing `Encode` implementation;
+/// structured protocols should normally use the derive above.
+pub struct ManualPong(pub Pong);
+
+impl Encode for ManualPong {
+    fn encode(&self, builder: &mut TermBuilder) {
+        self.0.encode(builder);
+    }
+}
+
+pub fn own_protocol_term(value: &Pong) -> Result<Pong, ConvError> {
+    OwnedTerm::encode(value).decode()
+}
+
 #[derive(Debug, DecodeRef)]
 pub struct BorrowedLabel<'a> {
     pub label: &'a str,

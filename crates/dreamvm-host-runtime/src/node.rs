@@ -33,13 +33,15 @@ use std::time::Duration;
 
 use dreamvm_messaging::{Dest, DestError, IntoDest, ReplyHost, Request};
 use dreamvm_nif::imports::{BeamImportRegistration, ImportHost, ImportInfraError};
-use dreamvm_nif::{ConvError, Decode, Encode, TermRef, encode_owned_to_term, encode_to_term};
+use dreamvm_nif::{
+    ConvError, Decode, Encode, OwnedTerm, TermRef, encode_owned_to_term, encode_to_term,
+};
 use dreamvm_node_substrate::{EvalDispatchError, EvalHandle, SendDest};
 use dreamvm_process::CompletionSender;
 use dreamvm_sched::{ChildSpawnError, Scheduler, SpawnChildFactory, SpawnChildRequest};
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
 use erly_etf::Term as EtfTerm;
-use erly_genserver_core::GenServer;
+use erly_genserver_core::{GenServer, GenServerError};
 use erly_symbols::{Atom, Pid, Ref};
 
 use crate::process_tier::{
@@ -218,19 +220,30 @@ impl Node {
         }
     }
 
-    /// The term-args twin of [`Self::eval_blocking`]: eval an MFA whose
-    /// arguments are ALREADY-BUILT terms, and hand back the outcome as a term.
+    /// Evaluate an MFA with heterogeneous owned term arguments.
     ///
-    /// [`Self::eval_blocking`] is generic over one `A: Encode`, so every
-    /// argument must share a Rust type. A caller holding heterogeneous terms
-    /// it did not build from Rust values -- a token list from `erl_scan`, an
-    /// abstract-forms list on its way to `compile:forms/2` -- has no `A` to
-    /// name. This takes the terms directly and decodes nothing.
+    /// This is the owned-term twin of [`Self::eval_blocking`]. The generic
+    /// method is preferable when all arguments share a Rust type; use this
+    /// form when one call needs already-built terms of different shapes, such
+    /// as an abstract-forms list and a compiler options list.
     ///
-    /// Crash classification is the same: `{'EXIT', Reason}` becomes
-    /// [`EvalError::Crashed`]. Same threading contract as
-    /// [`Self::eval_blocking`] (blocks; run it off any tokio worker).
+    /// The arguments and result are detached [`OwnedTerm`] values, never bare
+    /// VM term words. Crash classification and blocking behavior match
+    /// [`Self::eval_blocking`].
     pub fn eval_blocking_terms(
+        &self,
+        module: &str,
+        function: &str,
+        args: Vec<OwnedTerm>,
+    ) -> Result<OwnedTerm, EvalError> {
+        let args = args.into_iter().map(OwnedTerm::into_raw).collect();
+        self.eval_blocking_detached_terms(module, function, args)
+            .map(|term| OwnedTerm::from_raw(&term))
+    }
+
+    /// Raw-term implementation for [`Self::compile_and_load`] and
+    /// [`Self::eval_blocking_terms`].
+    fn eval_blocking_raw_terms(
         &self,
         module: &str,
         function: &str,
@@ -240,19 +253,25 @@ impl Node {
             .iter()
             .map(|t| OffHeapTerm::detach(t).into_term())
             .collect();
+        self.eval_blocking_detached_terms(module, function, detached)
+    }
+
+    /// Execute a blocking eval after the arguments have crossed the ownership
+    /// boundary. The public owned-term path can hand its storage over directly;
+    /// raw internal callers detach before reaching this seam.
+    fn eval_blocking_detached_terms(
+        &self,
+        module: &str,
+        function: &str,
+        args: Vec<Term>,
+    ) -> Result<Term, EvalError> {
         let alias = self.eval.mint_alias();
         let (tx, rx) = tokio::sync::oneshot::channel::<Term>();
         let sender = CompletionSender::new(move |term| {
             let _ = tx.send(term);
         });
         self.eval
-            .try_request(
-                alias,
-                sender,
-                mfa_atom(module),
-                mfa_atom(function),
-                detached,
-            )
+            .try_request(alias, sender, mfa_atom(module), mfa_atom(function), args)
             .map_err(EvalError::Dispatch)?;
         match rx.blocking_recv() {
             Ok(reply) => outcome_of(&reply),
@@ -299,7 +318,7 @@ impl Node {
         // `erl_scan:string/1` takes an Erlang STRING (a list of codepoints),
         // NOT a binary.
         let chars = erl_list(src.chars().map(|c| Term::int(c as i64)).collect());
-        let scanned = self.eval_blocking_terms("erl_scan", "string", vec![chars])?;
+        let scanned = self.eval_blocking_raw_terms("erl_scan", "string", vec![chars])?;
         let tokens = elem(&scanned, "ok", 1, "erl_scan:string/1")?;
 
         // A form is `dot`-terminated: split the token list on `dot`, parse each
@@ -315,7 +334,7 @@ impl Node {
             if is_dot {
                 let form_tokens = erl_list(std::mem::take(&mut chunk));
                 let parsed =
-                    self.eval_blocking_terms("erl_parse", "parse_form", vec![form_tokens])?;
+                    self.eval_blocking_raw_terms("erl_parse", "parse_form", vec![form_tokens])?;
                 forms.push(elem(&parsed, "ok", 1, "erl_parse:parse_form/1")?);
             }
         }
@@ -324,7 +343,8 @@ impl Node {
             Term::atom(mfa_atom("binary")),
             Term::atom(mfa_atom("return_errors")),
         ]);
-        let compiled = self.eval_blocking_terms("compile", "forms", vec![erl_list(forms), opts])?;
+        let compiled =
+            self.eval_blocking_raw_terms("compile", "forms", vec![erl_list(forms), opts])?;
 
         // `{ok, Module, Beam}`, or `{error, Errors, Warnings}` carrying the
         // compiler's own diagnostics -- far more use than a flattened string,
@@ -341,7 +361,7 @@ impl Node {
         // `erlang:load_module/2` is OTP BYTECODE, not a BIF, and it guards its
         // prepared-code handle on `is_reference/1` (erlang.erl:7513, per
         // `-opaque prepared_code() :: reference()` at erlang.erl:394).
-        let loaded = self.eval_blocking_terms("erlang", "load_module", vec![module, beam])?;
+        let loaded = self.eval_blocking_raw_terms("erlang", "load_module", vec![module, beam])?;
         elem(&loaded, "module", 1, "erlang:load_module/2").map_err(|_| {
             EvalError::InvalidReply(format!("erlang:load_module/2 failed: {loaded:?}"))
         })?;
@@ -640,7 +660,7 @@ impl Node {
                 init_args,
                 &tokio::runtime::Handle::current(),
             )
-            .map_err(|e| -> ChildSpawnError { format!("gen_server spawn failed: {e}").into() })
+            .map_err(|error| -> ChildSpawnError { Box::new(error) })
         });
         self.spawn_child
             .send(SpawnChildRequest {
@@ -651,7 +671,7 @@ impl Node {
         reply_rx
             .recv()
             .map_err(|_| SpawnError::SchedulerGone)?
-            .map_err(SpawnError::Spawn)
+            .map_err(map_gen_server_spawn_error)
     }
 
     /// Spawn a [`TypedGenServer`] whose callbacks receive decoded protocol
@@ -671,9 +691,7 @@ impl Node {
                 service,
                 &tokio::runtime::Handle::current(),
             )
-            .map_err(|e| -> ChildSpawnError {
-                format!("typed gen_server spawn failed: {e}").into()
-            })
+            .map_err(|error| -> ChildSpawnError { Box::new(error) })
         });
         self.spawn_child
             .send(SpawnChildRequest {
@@ -684,7 +702,7 @@ impl Node {
         reply_rx
             .recv()
             .map_err(|_| SpawnError::SchedulerGone)?
-            .map_err(SpawnError::Spawn)
+            .map_err(map_gen_server_spawn_error)
     }
 
     /// Spawn a Home 3 async-tier process (v0.8 D1): a tokio task that IS a pid.
@@ -967,14 +985,34 @@ pub enum SpawnError {
     /// The scheduler's child-spawn channel is closed, or it dropped the reply
     /// (the VM is gone).
     SchedulerGone,
+    /// The service's constructor or `GenServer::init` callback returned a BEAM
+    /// reason term. The exact term is retained so callers can inspect or relay
+    /// it without parsing an error message.
+    InitFailed {
+        /// The reason returned by the service.
+        reason: EtfTerm,
+    },
     /// The spawn ran but failed (init raised, name already registered, ...).
     Spawn(ChildSpawnError),
+}
+
+fn map_gen_server_spawn_error(error: ChildSpawnError) -> SpawnError {
+    match error.downcast::<GenServerError<dreamvm_node_substrate::SubstrateError>>() {
+        Ok(error) => match *error {
+            GenServerError::InitFailed { reason } => SpawnError::InitFailed { reason },
+            other => SpawnError::Spawn(Box::new(other)),
+        },
+        Err(error) => SpawnError::Spawn(error),
+    }
 }
 
 impl std::fmt::Display for SpawnError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::SchedulerGone => write!(f, "spawn scheduler channel closed"),
+            Self::InitFailed { reason } => {
+                write!(f, "gen_server init failed: {reason:?}")
+            }
             Self::Spawn(error) => write!(f, "gen_server spawn failed: {error}"),
         }
     }
@@ -984,7 +1022,7 @@ impl std::error::Error for SpawnError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Spawn(error) => Some(error.as_ref()),
-            Self::SchedulerGone => None,
+            Self::SchedulerGone | Self::InitFailed { .. } => None,
         }
     }
 }

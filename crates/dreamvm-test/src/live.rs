@@ -22,7 +22,7 @@ use std::sync::mpsc::{Receiver as StdReceiver, Sender as StdSender};
 use std::time::Duration;
 
 use dreamvm_host_runtime::{HeadlessVm, Node};
-use dreamvm_nif::{Decode, TermRef};
+use dreamvm_nif::{Decode, OwnedTerm, TermRef};
 use dreamvm_node_substrate::HostOp;
 use dreamvm_process::SpawnOpts;
 use dreamvm_rust_process::{RustProcess, spawn_rust_process};
@@ -296,9 +296,9 @@ impl LiveVm {
 }
 
 /// [`TermCall`](crate::source::TermCall) over a live VM: every apply rides
-/// `Node::eval_blocking_terms` (a crash-isolated transient process). Unlike the
-/// stateless VM, the entry module AUTOLOADS from the code path, so there is no
-/// pre-load step.
+/// `Node::eval_blocking_terms` with detached owners (a crash-isolated transient
+/// process). Unlike the stateless VM, the entry module AUTOLOADS from the code
+/// path, so there is no pre-load step.
 struct LiveCall<'a>(&'a LiveVm);
 
 impl crate::source::TermCall for LiveCall<'_> {
@@ -308,9 +308,11 @@ impl crate::source::TermCall for LiveCall<'_> {
         function: &str,
         args: Vec<Term>,
     ) -> Result<Term, crate::TestVmError> {
+        let args = args.iter().map(OwnedTerm::from_raw).collect();
         self.0
             .node()
             .eval_blocking_terms(module, function, args)
+            .map(OwnedTerm::into_raw)
             .map_err(|e| crate::TestVmError::Eval(e.to_string()))
     }
 }

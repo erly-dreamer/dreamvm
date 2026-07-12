@@ -14,8 +14,8 @@
 //!   zero-copy. Honestly tier-bound: you can only borrow where a backing
 //!   exists.
 //! - [`Encode`] -- encode a Rust value into the opaque [`TermBuilder`]
-//!   sink. Authors rarely call it directly; `send`/`reply`/`call` and the
-//!   derives invoke it.
+//!   sink. Most types derive it. A hand-written implementation can delegate
+//!   to another `Encode` value without exposing DREAM's internal term word.
 //!
 //! plus `#[derive(Decode, DecodeRef, Encode)]` (the `derive` feature, on by
 //! default) for structs and enums.
@@ -75,7 +75,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash;
 use std::marker::PhantomData;
 
-use dreamvm_term::{ReprView, Term};
+use dreamvm_term::{OffHeapTerm, ReprView, Term};
 
 /// Re-exported so a native crate can name the arbitrary-precision integer
 /// target without a direct `num-bigint` dependency (`i128`/`u128`/[`BigInt`]
@@ -175,6 +175,15 @@ impl<'a> TermRef<'a> {
     pub fn decode_ref<T: DecodeRef<'a>>(self) -> Result<T, ConvError> {
         T::decode_ref(self)
     }
+
+    /// Detach this borrowed view into an owning, thread-safe term.
+    ///
+    /// The copy is explicit in the method name: the returned value no longer
+    /// borrows the call slot or received message that backs this view.
+    #[inline]
+    pub fn to_owned(self) -> OwnedTerm {
+        OwnedTerm(OffHeapTerm::detach(self.term))
+    }
 }
 
 impl std::fmt::Debug for TermRef<'_> {
@@ -185,16 +194,112 @@ impl std::fmt::Debug for TermRef<'_> {
 }
 
 // ---------------------------------------------------------------------------
+// OwnedTerm -- the detached public owner
+// ---------------------------------------------------------------------------
+
+/// An owning, heap-independent BEAM term.
+///
+/// `OwnedTerm` is the only public term shape that may cross threads or outlive
+/// a borrow. Use [`OwnedTerm::encode`] to build one from a Rust value,
+/// [`OwnedTerm::borrow`] to inspect or decode it, and [`TermRef::to_owned`] to
+/// detach an existing borrowed term. The VM's bare term word remains private.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct OwnedTerm(OffHeapTerm);
+
+impl OwnedTerm {
+    /// Encode `value` and detach the resulting term into owned storage.
+    #[inline]
+    pub fn encode<T: Encode + ?Sized>(value: &T) -> Self {
+        Self(OffHeapTerm::detach(&encode_to_term(value)))
+    }
+
+    /// Encode an owned value, moving owned buffers where their codec supports
+    /// the owned-handoff optimization.
+    #[inline]
+    pub fn encode_owned<T: Encode>(value: T) -> Self {
+        Self(OffHeapTerm::detach(&encode_owned_to_term(value)))
+    }
+
+    /// Borrow this owned value as the canonical read-only term view.
+    #[inline]
+    pub fn borrow(&self) -> TermRef<'_> {
+        TermRef::new(self.0.as_term())
+    }
+
+    /// Decode an owned Rust value from this term.
+    #[inline]
+    pub fn decode<T: Decode>(&self) -> Result<T, ConvError> {
+        self.borrow().decode()
+    }
+
+    /// Compare with BEAM's coercing arithmetic order (`==` family).
+    ///
+    /// `Ord` uses BEAM's exact total term order, where integer `1` sorts before
+    /// float `1.0`; this method treats those numerically equal values as equal.
+    #[inline]
+    pub fn cmp_arith(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.cmp_arith(&other.0)
+    }
+
+    /// Wrap a VM-internal term at a cross-crate implementation seam.
+    #[doc(hidden)]
+    #[inline]
+    pub fn from_raw(term: &Term) -> Self {
+        Self(OffHeapTerm::detach(term))
+    }
+
+    /// Return the VM-internal term at a cross-crate implementation seam.
+    #[doc(hidden)]
+    #[inline]
+    pub fn into_raw(self) -> Term {
+        self.0.into_term()
+    }
+}
+
+impl Decode for OwnedTerm {
+    #[inline]
+    fn decode(term: TermRef<'_>) -> Result<Self, ConvError> {
+        Ok(term.to_owned())
+    }
+}
+
+impl Encode for OwnedTerm {
+    #[inline]
+    fn encode(&self, builder: &mut TermBuilder) {
+        builder.produce(self.0.as_term().clone());
+    }
+
+    #[inline]
+    fn encode_owned(self, builder: &mut TermBuilder) {
+        builder.produce(self.into_raw());
+    }
+}
+
+// ---------------------------------------------------------------------------
 // TermBuilder -- the opaque construction sink
 // ---------------------------------------------------------------------------
 
 /// The opaque term-construction sink [`Encode`] writes into.
 ///
 /// Keeps the "no public bare term" rule airtight: an `Encode` impl produces
-/// its term through this sink, and only the `#[doc(hidden)]` seams (used by
-/// the dispatch layer, the derives, and the send/reply verbs) ever see the
-/// underlying word. Construction allocates through the ambient per-slot
-/// arena (see the crate-level "arena precondition").
+/// its term through this sink without naming the underlying word. Most
+/// structured types should derive [`Encode`]. A transparent wrapper can
+/// implement it by delegating to its inner value:
+///
+/// ```
+/// use dreamvm_nif::{Encode, TermBuilder};
+///
+/// struct UserId(u64);
+///
+/// impl Encode for UserId {
+///     fn encode(&self, builder: &mut TermBuilder) {
+///         self.0.encode(builder);
+///     }
+/// }
+/// ```
+///
+/// Construction allocates through the ambient per-slot arena (see the
+/// crate-level "arena precondition").
 pub struct TermBuilder {
     out: Option<Term>,
 }

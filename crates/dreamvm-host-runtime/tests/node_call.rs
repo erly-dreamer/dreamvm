@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_host_runtime::{CallError, HeadlessVm, spawn_gen_server};
+use dreamvm_host_runtime::{CallError, HeadlessVm, SpawnError, spawn_gen_server};
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_messaging::{Dest, Request};
 use dreamvm_nif::{Decode, Encode};
@@ -116,6 +116,34 @@ impl GenServer for Sum {
                 reply_term: EtfTerm::Atom(atom("bad_request")),
                 state,
             },
+        }
+    }
+
+    fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {
+        CastReply::Continue { state }
+    }
+
+    fn handle_info(state: Self::State, _msg: EtfTerm) -> InfoReply<Self::State> {
+        InfoReply::Continue { state }
+    }
+}
+
+struct FailsInit;
+
+impl GenServer for FailsInit {
+    type State = ();
+
+    fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
+        Err(EtfTerm::Tuple(vec![
+            EtfTerm::Atom(atom("bad_config")),
+            EtfTerm::Atom(atom("missing_port")),
+        ]))
+    }
+
+    fn handle_call(state: Self::State, _envelope: GenCallEnvelope) -> CallReply<Self::State> {
+        CallReply::Reply {
+            reply_term: EtfTerm::Atom(atom("unreachable")),
+            state,
         }
     }
 
@@ -377,6 +405,25 @@ fn spawn_gen_server_through_the_node_then_call_it() {
     assert_eq!(reply, 42);
 
     drop(vm);
+}
+
+#[test]
+fn node_spawn_preserves_the_gen_server_init_reason() {
+    let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let vm = HeadlessVm::spawn(sched);
+
+    let result = vm
+        .node()
+        .spawn_gen_server::<FailsInit>(atom("fails_init"), EtfTerm::Nil);
+
+    let expected = EtfTerm::Tuple(vec![
+        EtfTerm::Atom(atom("bad_config")),
+        EtfTerm::Atom(atom("missing_port")),
+    ]);
+    assert!(
+        matches!(result, Err(SpawnError::InitFailed { ref reason }) if *reason == expected),
+        "the Node boundary must retain the exact BEAM init reason; got {result:?}"
+    );
 }
 
 const VIA_REG_SRC: &str = "\

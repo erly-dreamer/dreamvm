@@ -23,6 +23,7 @@
 use std::path::PathBuf;
 
 use dreamvm_host_runtime::{Dream, DreamConfig, Node};
+use dreamvm_nif::OwnedTerm;
 use dreamvm_term::Term;
 use erly_etf::Term as EtfTerm;
 use erly_genserver_core::{CallReply, CastReply, GenServer, InfoReply};
@@ -129,6 +130,16 @@ fn expect_tagged(t: &Term, tag: &str) -> Vec<Term> {
     elems.to_vec()
 }
 
+fn eval_terms(node: &Node, module: &str, function: &str, args: Vec<Term>) -> Term {
+    node.eval_blocking_terms(
+        module,
+        function,
+        args.iter().map(OwnedTerm::from_raw).collect(),
+    )
+    .map(OwnedTerm::into_raw)
+    .unwrap_or_else(|error| panic!("{module}:{function} failed: {error}"))
+}
+
 // ---------------------------------------------------------------------------
 // 3. Define an Erlang module at runtime, with DREAM's own hosted OTP compiler.
 // ---------------------------------------------------------------------------
@@ -137,9 +148,7 @@ fn expect_tagged(t: &Term, tag: &str) -> Vec<Term> {
 /// `erlang:load_module/2`. Every step is OTP code, executed BY DREAM.
 fn define_erlang_module(node: &Node, src: &str) -> String {
     // Scan.
-    let scanned = node
-        .eval_blocking_terms("erl_scan", "string", vec![erl_string(src)])
-        .expect("erl_scan:string/1");
+    let scanned = eval_terms(node, "erl_scan", "string", vec![erl_string(src)]);
     let tokens = to_vec(&expect_tagged(&scanned, "ok")[1]);
 
     // Split on `dot` tokens; parse each form.
@@ -153,22 +162,19 @@ fn define_erlang_module(node: &Node, src: &str) -> String {
             .unwrap_or(false);
         chunk.push(t);
         if is_dot {
-            let parsed = node
-                .eval_blocking_terms(
-                    "erl_parse",
-                    "parse_form",
-                    vec![list(std::mem::take(&mut chunk))],
-                )
-                .expect("erl_parse:parse_form/1");
+            let parsed = eval_terms(
+                node,
+                "erl_parse",
+                "parse_form",
+                vec![list(std::mem::take(&mut chunk))],
+            );
             forms.push(expect_tagged(&parsed, "ok")[1].clone());
         }
     }
 
     // Compile, in memory.
     let opts = list(vec![atom("binary"), atom("return_errors")]);
-    let compiled = node
-        .eval_blocking_terms("compile", "forms", vec![list(forms), opts])
-        .expect("compile:forms/2");
+    let compiled = eval_terms(node, "compile", "forms", vec![list(forms), opts]);
     let ok = expect_tagged(&compiled, "ok");
     let module = match ok[1].view() {
         dreamvm_term::ReprView::Atom(a) => a.atom().as_str().to_string(),
@@ -184,9 +190,7 @@ fn define_erlang_module(node: &Node, src: &str) -> String {
     // guards `Prep when erlang:is_reference(Prep)` on the prepared-code handle
     // (erlang.erl:7513) -- DREAM's handle is a reference, per OTP's
     // `-opaque prepared_code() :: reference()` (erlang.erl:394).
-    let loaded = node
-        .eval_blocking_terms("erlang", "load_module", vec![ok[1].clone(), beam])
-        .expect("erlang:load_module/2");
+    let loaded = eval_terms(node, "erlang", "load_module", vec![ok[1].clone(), beam]);
     let m = expect_tagged(&loaded, "module");
     assert!(is_atom(&m[1], &module));
     module
