@@ -331,16 +331,6 @@ these be documented as thought of):
   must match erlc-emitted bytecode byte-for-byte (fixture
   provenance). Verify the embedded bundle carries the compiler app
   (+ elixir compiler) when building the with_stdlib profile.
-- **btrfs reflink-seeded worktree targets (owner reminder,
-  2026-07-12):** the host FS is btrfs -- agent-pool-reset.sh (and any
-  worktree creation) can seed a slot's target dir via
-  `cp --reflink=always` from a warm golden target (or a btrfs
-  snapshot), so lanes start with a warm cache at near-zero time AND
-  near-zero space (pages shared until divergence) instead of
-  cold-building 40-60G per slot. Same trick applies to rebuilding
-  worktree checkouts. Pairs with a periodic golden-target refresh
-  after each pushed integration batch.
-
 ## 2. v0.8-PARALLEL -- the perf-parity completion program
 
 Continues past the v0.7 tag per the ADR 0023 amendment (delegable;
