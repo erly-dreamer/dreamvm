@@ -1155,8 +1155,8 @@ impl<K: Encode, V: Encode> Encode for BTreeMap<K, V> {
 /// non-binary improper tail (e.g. `[1 | 2]`), an integer outside `0..=255`, or
 /// any other element type is rejected as `WrongType { expected: "iodata" }` --
 /// matching the `badarg` a C NIF's `enif_inspect_iolist_as_binary` returns.
-/// Decode-only at B2 (the iovec ENCODE path is deferred to the refc-binary
-/// work, `02-terms-and-codec.md` "Term services").
+/// This type is decode-only. Use [`Bytes`] when an API requires one binary
+/// rather than general iodata.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct IoData(pub Vec<u8>);
 

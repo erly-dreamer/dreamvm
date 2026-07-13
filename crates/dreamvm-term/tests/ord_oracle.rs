@@ -1,11 +1,8 @@
-//! Differential oracle for `OffHeapTerm: Ord` -- the universal EXACT term order
-//! exposed on the owned term shape (v0.8 B6 term services).
+//! Differential oracle for `OffHeapTerm: Ord`, the exact BEAM term order
+//! exposed through `OwnedTerm`.
 //!
-//! The design (`docs/rust-interop/02-terms-and-codec.md`, "Term services") names
-//! this "the one comparator where silent divergence would poison differential
-//! tests," so the oracle is non-negotiable: a mixed-type term set sorted with the
-//! new `Ord` must agree with the `mise.toml`-pinned reference, **OTP 29.0.1**,
-//! captured via `escript`:
+//! A mixed-type term set sorted with this `Ord` must agree with the
+//! `mise.toml`-pinned reference, **OTP 29.0.1**, captured via `escript`:
 //!
 //! ```erlang
 //! Sorted = lists:sort(Terms),                     %% arithmetic =<

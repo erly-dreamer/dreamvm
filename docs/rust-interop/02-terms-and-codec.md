@@ -1,272 +1,248 @@
-# 02 -- Terms and the codec: one derive surface, honest costs
+# Terms and the Rust codec
 
-The conversion layer is ONE canonical, derive-driven codec. Protocol
-types are plain Rust structs and enums; derives compile them to
-canonical BEAM shapes; the same definition serves every tier, every
-caller, and the test facade. The ecosystem lesson driving this (from
-the most-cited pain in the incumbent Elixir<->Rust bridge): never force
-shadow/adapter types, and make every copy visible in a signature.
-
-## The view and ownership model
-
-```
-TermRef<'a>     -- THE borrowed view. Read-only, Copy, word-sized.
-                   'a == the lifetime of its BACKING:
-                     - a call slot / current heap  => borrows &'a Env
-                     - a received message          => borrows &'a Delivery
-                     - a detached term             => borrows &'a OwnedTerm
-OwnedTerm       -- owning, heap-independent (detached off-heap), Send.
-                   The only term shape that may cross threads or live
-                   across a suspend.
-```
-
-**The law: borrow lifetime == backing lifetime.** There is no public
-bare `Term` word in the interop API. A borrowed view is always
-`TermRef<'a>` (or a decoded borrow like `&'a [u8]` carrying the same
-lifetime), and its `'a` names the thing that keeps the bytes alive.
-This single rule is what makes the fiber tier sound (see
-`03-env-and-suspend.md`): slot-backed borrows are lifetime-invalidated
-by any suspend, while message-backed borrows survive suspends because
-their backing is detached storage no collection moves.
-
-(The VM-internal `Term(u64)` word continues to exist below the
-boundary; it is `Send` by auto-derivation and owning by convention --
-which is exactly why it is not exposed. The public surface exposes
-views and detached owners only.)
-
-## The decode/encode traits
+`dreamvm-native` converts ordinary Rust values to ordinary BEAM terms. Derive
+`Encode` and `Decode` on protocol types, choose a stable wire shape, and use the
+same type from Rust, Erlang, or Elixir.
 
 ```rust
-pub trait Decode: Sized {                    // owned output -- tier-portable
-    fn decode(t: TermRef<'_>) -> Result<Self, ConvError>;
-}
-pub trait DecodeRef<'a>: Sized {             // borrowed output -- zero-copy
-    fn decode_ref(t: TermRef<'a>) -> Result<Self, ConvError>;
-}
-pub trait Encode {                           // ambient-arena construction
-    fn encode(&self, b: &mut TermBuilder);   // TermBuilder: opaque public sink
+use dreamvm_native::prelude::*;
+
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct User {
+    id: u64,
+    display_name: String,
+    avatar: Option<Bytes>,
 }
 ```
 
-The traits, `TermRef`, `TermBuilder`, and `ConvError` live in
-`dreamvm-nif`. Internal term words stay behind doc-hidden helpers used by the
-derive macros and first-party runtime crates.
+By default this struct is a BEAM map with atom keys. Extra map fields are
+ignored when decoding. A missing required field returns `ConvError::MissingKey`;
+an `Option<T>` field may be absent and encodes without a key when it is `None`.
 
-Encoding through `&self` copies owned buffers such as `Bytes` and `String`.
-APIs that consume a payload, including send, reply, and call, use
-`Encode::encode_owned(self)` so those buffers can move into the term. The owned
-path composes through derived structs and enums, `Option`, lists, tuples, and
-maps; nesting a buffer does not silently turn the move back into a clone. The
-conversion benchmark keeps the allocation difference between borrowed and
-owned encoding visible.
+Most application code reaches the codec through
+`use dreamvm_native::prelude::*`. The lower-level implementation lives in
+`dreamvm-nif`.
 
-The `#[bif]` macro chooses the decode trait from the argument type: references
-use `DecodeRef`, while owned arguments use `Decode`.
+## Choose a wire shape
 
-(`TermBuilder` is the opaque construction sink -- the internal term
-word never appears in a public signature, keeping the "no public bare
-term" rule airtight. Authors rarely call `encode` directly; it is
-invoked by `send`/`reply`/`call` and the derives.)
+Named structs default to maps. This is a good choice for configuration and
+protocols that may add optional fields:
 
-- `Decode` produces owned values (`String`, `Vec<T>`, structs) and is
-  the portable bound: a message handler generic over `Decode` runs
-  unchanged on fiber, async, and thread tiers.
-- `DecodeRef<'a>` is the zero-copy fast path (`&'a str`, `&'a [u8]`)
-  and is honestly tier-bound: you can only borrow where a backing
-  exists. An async-tier handler that wants `&str` instead decodes
-  `String` -- the non-portability is a truthful ownership statement,
-  not trait-geometry accident. (GAT-unified designs were evaluated and
-  rejected: an output type that changes per tier just moves the
-  portability problem into every handler body.)
-- The canonical spelling on a protocol type is
-  `#[derive(Encode, Decode, DecodeRef)]` (list what you use;
-  `DecodeRef` compiles only when every field supports borrowing and
-  errors otherwise), with `#[term(...)]` as the attribute namespace
-  for shape overrides. Call shapes add `Request` to the SAME cluster:
-  `#[derive(Encode, Decode, Request)] #[reply(Route)]` -- adopted for
-  consistency (all protocol metadata lives in one derive+attr line),
-  replacing the lone hand-written `impl Request` block. One derive
-  line on one protocol type; no parallel type for the boundary.
+```rust
+#[derive(Encode, Decode)]
+struct User {
+    id: u64,
+    #[term(rename = "displayName")]
+    display_name: String,
+    #[term(default)]
+    retry_count: u32,
+    avatar: Option<Bytes>,
+}
+```
 
-Encode-side honesty (a found defect to fix, not inherit): the current
-typed layer's `&[u8]` encode secretly copies. The codec makes the copy
-visible -- encoding borrowed bytes takes an explicit `.to_vec()` /
-`Bytes` handoff, or uses a binary-builder that owns its buffer. "Cost
-legible in the signature" applies to both directions.
+`#[term(rename = "...")]` changes a map key. `#[term(default)]` uses
+`Default::default()` when that key is absent. Optional fields do not need the
+`default` attribute.
 
-## Canonical shapes (frozen conventions)
+Use a tagged tuple when the protocol has a fixed, record-like layout:
 
-- **struct -> map** (default). Elixir structs are maps; map-shaped
-  protocols tolerate field addition -- and the concrete mechanism is
-  FROZEN (macro-spike): an `Option<T>` field decodes an ABSENT map key
-  as `None`, so adding fields on either side is non-breaking by
-  construction. `#[term(tuple, tag = "point")]` opts into record-style
-  tagged tuples where the wire shape is fixed; `tag` defaults to
-  `snake(TypeName)` when omitted (wire-visible, blessed explicitly).
-- **enum -> tagged tuple / bare atom** (unit variants). This is what
-  idiomatic Erlang protocol messages already look like. Variant atoms
-  are minted at EXPANSION time on the host side -- never from decoded
-  input.
-- `#[term(untagged)]` -- a decode-ONLY union over structurally distinct
-  alternatives (protocol multiplexing). Decode-only because untagged
-  encoding is ambiguous by construction; variants must be NEWTYPE
-  (exactly one unnamed field -- structural decode targets the inner
-  type); a term matching no variant is the open-world case
-  (`04-messaging.md`).
-- Encodings are canonical ETF-compatible shapes, so cross-node transit
-  is free and byte-faithful.
-- **Diagnostics are part of the codec contract** (macro-spike): the
-  traits carry `#[diagnostic::on_unimplemented]` messages (e.g.
-  `DecodeRef` explains "this type only produces owned values" with the
-  fix), so misuse reads like documentation -- the technique is adopted
-  project-wide for every public interop trait.
+```rust
+#[derive(Encode, Decode)]
+#[term(tuple, tag = "point")]
+struct Point {
+    x: i64,
+    y: i64,
+}
+```
 
-## Identity and safety rules
+This encodes as `{point, X, Y}`. If `tag` is omitted, the derive uses the
+snake-case Rust type name. Tuple-shaped decoding requires the exact arity, so a
+map is usually easier to evolve.
 
-- **Atoms are never minted from decoded input.** Atom -> enum decode is
-  lookup-only (`existing_atom` semantics; unknown atom = decode error),
-  and `Encode` interns only the fixed variant-name set at registration.
-  Untrusted input cannot grow the atom table through the codec, by
-  construction. (OTP's own `enif_make_atom` is unbounded and its table
-  overflow is a hard VM crash -- this is a deliberate improvement.)
-- **`Mfa` resolves at call time**, so imports are hot-reload-aware.
-- Pids, refs, ports decode to opaque identity types; resources compare
-  by identity and never serialize (unchanged from the substrate).
+Enums follow familiar Erlang message shapes:
 
-## Scalar and container coverage
+```rust
+#[derive(Encode, Decode)]
+enum Command {
+    Stop,
+    Add(i64),
+    Configure { retries: u32, enabled: bool },
+    #[term(tuple)]
+    Move { x: i64, y: i64 },
+    #[term(rename = "status")]
+    GetStatus,
+}
+```
 
-The public codec covers the ordinary scalar and container shapes used at the
-boundary:
+- A unit variant is an atom, such as `stop` or `status`.
+- An unnamed variant is a tagged tuple, such as `{add, 4}`.
+- A named variant is `{tag, Map}` by default.
+- `#[term(tuple)]` on a named variant makes its fields positional, such as
+  `{move, X, Y}`.
 
-- **Containers (the demo-blocking build):** `Vec<T>` <-> proper list,
-  tuples `(A, B, ...)`, `Option<T>` (none-atom convention documented),
-  `HashMap<K, V>`/`BTreeMap` <-> map. Without these a native function
-  cannot return `Vec<Token>` as an Erlang list; nothing else in the
-  story works around that. (B2 LANDED, 2026-07-11. **The `Vec<u8>`
-  binary carve-out is retired:** a blanket `Vec<T>` proper-list impl and
-  the shipped `Vec<u8>`-as-binary impl cannot coexist in stable Rust --
-  `u8: Decode`, so the two overlap and there is no negative-bound /
-  specialization escape. Since the demo-blocking requirement is the
-  generic `Vec<T>` list, coherence FORCES the resolution: `Vec<T>` is
-  the list container -- a byte vector is a LIST of small integers -- and
-  owned binary is a dedicated `Bytes(Vec<u8>)` newtype, exactly the
-  `serde_bytes::ByteBuf` split. `String` stays a binary; `&[u8]`/`&str`
-  stay the borrowed-binary set. `Bytes` also carries the encode-side
-  owned handoff below. `Option<T>` here is the BARE-VALUE container --
-  `None` <-> the atom `nil` (matching Elixir's `nil`) -- distinct from a
-  derived struct FIELD `Option<T>`, which is the absent-key mechanism.
-  Map keys are DATA decoded via `Decode` -- any term, not just atoms.
-  `DecodeRef` is NOT implemented for `Vec<T>` / the maps / the bignum
-  targets: they own their output by construction, so the honest borrow
-  is at the element; tuples and `Option` DO borrow and carry it.)
-- **Bignums:** the term representation is already full arbitrary-
-  precision (the interpreter computes with `BigInt` today); the codec
-  adds `i128`/`u128`/`BigInt` targets so typed decode stops truncating
-  at word width. Small, and it retires a claimed correctness gap that
-  turned out to be a facade gap. (B2 LANDED: `i128`/`u128` route through
-  the fixed-width narrow/`ToPrimitive` path; `BigInt` is the unbounded
-  `Decode`/`Encode` target. Encode demotes to an immediate smallint when
-  the value fits i61.)
-- **iodata / charlists:** an `IoData` decode target that accepts
-  binary, charlist, or nested iolist and flattens via the existing
-  iolist machinery. Elixir passes iodata constantly; a codec that only
-  takes binaries fails idiomatic callers. (B2 LANDED, decode-only. The
-  bif-erlang iolist walkers live ABOVE `dreamvm-nif`'s layer and each
-  reimplement the walk locally -- there is no lower primitive to reuse
-  -- so `IoData` flattens with its OWN iterative, explicit-work-stack
-  walk matching the OTP `iolist()` grammar byte-for-byte, including the
-  permitted binary tail. Iterative so a 10M-deep nest cannot overflow
-  the native stack.)
-- **Erlang funs:** received funs decode to a callable handle invoked
-  through `Env` (`apply` -- the substrate path already exists);
-  documented with the same cost/fault contract as inline imports.
-- Deferred (documented, with triggers): sub-binary/bit-level decode
-  targets; `#[term(untagged)]` structural-overlap lint (the first
-  ambiguous-union bug report triggers it).
+Use `#[term(untagged)]` only for a decode-only union of structurally distinct
+newtype variants:
 
-**Owned-type wire convention (FROZEN, B2 -- state it loudly):**
+```rust
+#[derive(Decode)]
+#[term(untagged)]
+enum Inbound {
+    User(User),
+    Sequence(u64),
+}
+```
 
-| Rust                    | Wire shape                     |
-|-------------------------|--------------------------------|
-| `Vec<T>` (incl. `Vec<u8>`) | proper list `[..]`          |
-| `Bytes` / `&[u8]`       | binary `<<..>>`                |
-| `String` / `&str`       | UTF-8 binary                   |
-| `(A, ..)`               | tuple `{A, ..}`                |
-| `Option<T>` (bare)      | value, or the atom `nil`       |
-| `HashMap`/`BTreeMap`    | map `#{..}` (any-term keys)    |
-| `i128`/`u128`/`BigInt`  | integer (bignum)               |
+Variants are tried in declaration order. Deriving `Encode` for an untagged enum
+is rejected because the outgoing representation would be ambiguous. If no
+variant matches, decoding returns `ConvError::UnknownVariant`; mailbox code can
+then handle the term as `Delivery::Foreign`.
 
-`Vec<u8>` is a LIST of integers, not a binary -- byte buffers want
-`Bytes`. Encoding a byte buffer as `Vec<u8>` is a valid-but-bloated list
-(a cons cell per byte), which fails quietly; the reserved lint `DVM-L050`
-(`13-lints.md`) flags it, and the `Vec<u8>`/`Bytes` `Encode` impls carry
-prominent doc warnings.
+## Built-in shapes
 
-## Term services (the sweep's additive wins)
+| Rust value | BEAM term |
+| --- | --- |
+| Integer types and `BigInt` | integer |
+| `bool` | atom `true` or `false` |
+| `f32`, `f64` | float |
+| `Atom`, `Pid`, `Ref`, `Port` | matching BEAM identity |
+| `String` | UTF-8 binary |
+| `Bytes` | binary |
+| `Vec<T>` | proper list |
+| `(A, ...)` | tuple, for supported arities 1 through 8 |
+| `Option<T>` | `T` or the atom `nil` |
+| `HashMap<K, V>`, `BTreeMap<K, V>` | map |
 
-Four narrow surfaces the OTP sweep promoted on design merit -- each is
-something the Rust ecosystem cannot express or gets subtly wrong:
+A BEAM float is 64-bit. Decoding it as `f32` performs Rust's ordinary lossy
+narrowing conversion; use `f64` when that loss is not acceptable.
 
-- **`OwnedTerm: Ord` -- the universal term order.** BEAM's
-  heterogeneous total order (numbers < atoms < refs < funs < ports <
-  pids < tuples < maps < nil < lists < binaries) is alien to Rust's
-  homogeneous `Ord` -- but `OwnedTerm` is one type, so DREAM can
-  implement it: `BTreeMap<OwnedTerm, V>`, `sort_by`, and range queries
-  that agree byte-for-byte with `ets:ordered_set` iteration. EXACT
-  (`=:=`-family) order only, source-anchored to `erts_cmp_compound`
-  and differentially tested against `ordered_set` + `lists:sort`
-  (this is the one comparator where silent divergence would poison
-  differential tests). The coercing arithmetic order (`==`) is an
-  explicit `term_cmp_arith()` -- never overloaded onto Rust operators.
-- **`phash2` from Rust.** OTP's portable hash is identical across
-  nodes, architectures, and versions; Rust's default hasher is
-  seed-randomized by design. Exposing `phash2` lets native code join
-  the SAME consistent-hash ring / sharding scheme as the BEAM half of
-  the cluster, byte-identically.
-- **Encode options (`term_to_binary`'s surface).** The codec's
-  external encoding gains an options struct: `deterministic` (canonical
-  map order -- required for hashing/signing encoded terms),
-  `compressed(0..9)`, `minor_version`, `local`. Canonical-by-default
-  stays; the options exist because real consumers (content addressing,
-  signatures) need the guarantees by name.
-- **iovec output (iodata without flattening).** OTP writes nested
-  iodata via `iolist_to_iovec` -- vectored IO, no flatten-copy. The
-  encode path offers the same: a term/iodata encode that yields
-  `&[IoSlice]`-shaped output so a native function producing a large
-  body feeds a vectored socket write instead of paying a flatten.
-  (B6 adjudication: DEFERRED to the refc-binary tracking work. The
-  shipped encoder is single-buffer and DREAM's binaries are all heap
-  binaries -- without refc/sub-binary segment boundaries a
-  multi-segment "iovec" is a single-segment costume delivering none
-  of the vectored-write value. Real trigger: refc-binary tracking.)
+A bare `Option<T>` uses the `nil` atom. An optional field in a derived map is
+different: `None` means the key is absent. Avoid `Option<Atom>` when the inner
+atom may itself be `nil`, since those two values have the same wire shape.
 
-Codec correctness rules the sweep sharpened:
+`Vec<T>` accepts only proper lists. Decoding `[a | b]` returns
+`ConvError::ImproperList` instead of dropping the tail.
 
-- **Improper lists** (`[a|b]`) cannot become `Vec<T>`: decode REJECTS
-  with a specific `ConvError` -- never a silent tail truncation.
-- **Opaque stdlib representations are not wire protocols.** `queue`,
-  `gb_trees`/`gb_sets`, `digraph` internals are private shapes; the
-  codec grows NO structural decoders for them (that would couple to
-  internals and violate the wire-protocol law). Their Rust
-  counterparts are `VecDeque`/`BTreeMap`/graph crates; encode a
-  conventional shape only where a BEAM caller expects one.
-- **Sub-binary retention** (the `referenced_byte_size` hazard): a
-  zero-copy `&[u8]` borrow -- like an Erlang sub-binary -- pins its
-  whole parent binary. The documented idiom: copy small slices out of
-  large parents you intend to release.
-- **Atomics/counters:** the one OTP surface with an EXACT Rust twin
-  (`AtomicI64` + SeqCst + `compare_exchange`). Native code uses the
-  Rust primitive directly; no codec surface needed.
-- **persistent_term cost model** (for the read facade's doc): `get` is
-  a lock-free zero-copy read (ArcSwap-feel); `put` copies the ENTIRE
-  key table and deleting/updating non-word terms triggers a global GC
-  that scans every process. Read-mostly by design -- never `put` in a
-  loop; writes stay on the BEAM side via eval.
+### Binary data
 
-## The test facade sees the same types
+`Vec<u8>` is a list of integers, not a binary. Use `Bytes` for an owned binary:
 
-`dreamvm-test`'s `Vm::new()` decodes with the same `Decode`
-implementations and speaks the same `Request` types as production code
-(`07-assembly.md`). One protocol definition: Elixir callers, Rust
-callers, differential oracles, and unit tests all consume it. That is
-the payoff of the one-codec rule.
+```rust
+let payload = Bytes::from(vec![0x44, 0x52, 0x45, 0x41, 0x4d]);
+```
+
+Use `String` for an owned UTF-8 binary. On decode, `&[u8]` and `&str` provide
+borrowed, zero-copy views when the input is a byte-aligned binary and, for
+`&str`, valid UTF-8.
+
+Borrowed `&[u8]` and `&str` values do not implement `Encode`. Term construction
+must own the resulting bytes, so make the transfer explicit with `Bytes`,
+`String`, `.to_vec()`, or `.to_owned()`. When a send, call, or reply owns its
+payload, `Encode::encode_owned` lets owned buffers move through derived structs
+and containers.
+
+### Iodata
+
+`IoData` is a decode-only convenience for Erlang and Elixir iodata. It accepts a
+binary, a byte list, or nested iodata and returns flattened bytes:
+
+```rust
+fn consume(body: IoData) {
+    write_bytes(body.as_slice());
+}
+```
+
+Invalid byte values and invalid improper tails return a conversion error. Use
+`Bytes` when the protocol specifically requires one binary rather than general
+iodata.
+
+## Borrow or own a term
+
+The codec has three term-facing types:
+
+- `TermRef<'a>` is a read-only borrowed view. It is `Copy`, but deliberately
+  neither `Send` nor `Sync`. The lifetime belongs to the call slot, received
+  message, or owned term that keeps the data alive.
+- `OwnedTerm` is a detached BEAM term. It is `Send` and may cross a thread
+  boundary or survive a suspension.
+- `TermBuilder` is the opaque sink used by `Encode`. Most code never constructs
+  one directly because derives, calls, sends, and replies do that work.
+
+`Decode` produces an owned Rust value. `DecodeRef` produces a borrowed value
+without copying when every field supports it:
+
+```rust
+#[derive(DecodeRef)]
+struct Header<'a> {
+    name: &'a str,
+    payload: &'a [u8],
+    version: u32,
+}
+```
+
+Owned collections such as `Vec<T>`, maps, `String`, and `BigInt` use `Decode`,
+not `DecodeRef`. Scalar fields can appear beside borrowed fields because they
+copy their small value.
+
+Detach an arbitrary term when its concrete Rust shape is unknown or it must
+outlive its current backing:
+
+```rust
+fn keep_for_later(term: TermRef<'_>) -> OwnedTerm {
+    term.to_owned()
+}
+
+let stored = OwnedTerm::encode_owned(User {
+    id: 1,
+    display_name: "Ada".to_owned(),
+    avatar: None,
+});
+let user: User = stored.decode()?;
+```
+
+`OwnedTerm::borrow()` returns a `TermRef` for inspection or borrowed decoding.
+Its `Ord` implementation follows BEAM's exact total term order. Use
+`cmp_arith` when integer `1` and float `1.0` should compare as numerically
+equal.
+
+For code that can suspend, the backing lifetime matters. A slot-backed borrow
+cannot cross a suspend point; detach or decode it first. A received message owns
+detached storage and remains valid while that delivery is alive. See
+[Environment and suspension](03-env-and-suspend.md) for the complete rule.
+
+## Conversion failures
+
+Rust-facing decode operations return `ConvError`. Its variants distinguish a
+wrong term shape, out-of-range integer, invalid UTF-8, missing map key, unknown
+enum variant, non-atom struct key, and improper list. Match the variant in tests
+when the distinction matters:
+
+```rust
+assert!(matches!(
+    result,
+    Err(ConvError::MissingKey { key: "display_name" })
+));
+```
+
+At a BIF boundary, a conversion failure becomes `error:badarg`, matching the
+ordinary BEAM contract for an invalid native argument.
+
+## Atom safety
+
+Decoding does not intern atoms from input. Derived field names and enum tags
+come from the Rust type, while incoming atoms are compared with those known
+names. An unknown tag returns `ConvError::UnknownVariant` rather than growing
+the VM atom table.
+
+Decoding an arbitrary `Atom` copies the identity already present in the term;
+it does not create an atom from a string or binary.
+
+## Where to go next
+
+- [Messaging](04-messaging.md) adds `Request`, typed replies, and open-mailbox
+  handling to these protocol types.
+- [Where Rust code runs](01-tiers.md) explains which process home should decode
+  the message.
+- [Coming from Rust](11-coming-from-rust.md) puts terms, processes, and failure
+  handling together in one introduction.
+- The focused implementation tests are in `crates/dreamvm-nif/tests` and
+  `crates/dreamvm-nif-derive/tests`.

@@ -403,8 +403,7 @@ fn compress_raw_etf(raw: &[u8], uncompressed_len: usize, level: u8) -> Option<Ve
 // no output (it is validated and honoured as a documented guarantee, not a
 // transform).
 
-/// Options for the Rust-callable external-term encoder ([`term_to_external`]) --
-/// the design's `term_to_binary` options surface (`02` "Term services").
+/// Options for the Rust-callable external-term encoder ([`term_to_external`]).
 #[derive(Debug, Clone, Default)]
 pub struct EncodeOptions {
     /// Reproducible-across-runs encoding (OTP 26+ `deterministic`). DREAM's
