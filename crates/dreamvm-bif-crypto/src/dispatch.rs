@@ -1,6 +1,7 @@
 //! BIF registry and runtime dispatch table for `dreamvm-bif-crypto`.
 //!
-//! [`BIF_REGISTRY`] is a static array of all `crypto:*` BIFs shipped at v0.4 A2.
+//! [`BIF_REGISTRY`] is the static array of native `crypto:*` and
+//! `public_key:*` entries owned by this crate.
 //! [`BifTable`] is built once at VM startup by walking the registry and
 //! indexing entries by MFA (`(module, function, arity)`).
 //!
@@ -54,7 +55,7 @@ use crate::supports::{bif_info_fips_0_shim, bif_supports_0_shim, bif_supports_1_
 // BifFn
 // ---------------------------------------------------------------------------
 
-/// The v0.4 BIF function pointer type (matches `dreamvm-bif-erlang`'s shape).
+/// The BIF function pointer type shared with the runtime dispatch layer.
 pub use dreamvm_error::BifFn;
 
 // ---------------------------------------------------------------------------
@@ -166,7 +167,7 @@ const PK_CACERTS_CLEAR_COST: u32 = 5;
 // BifEntry
 // ---------------------------------------------------------------------------
 
-/// A single BIF registration entry (mirrors `dreamvm-bif-erlang::BifEntry`).
+/// A single native BIF registration entry.
 pub struct BifEntry {
     /// The Erlang module (`"crypto"`).
     pub module: &'static str,
@@ -184,16 +185,7 @@ pub struct BifEntry {
 // BIF_REGISTRY
 // ---------------------------------------------------------------------------
 
-/// The v0.6 static BIF registry for `crypto:*`.
-///
-/// BIFs shipped:
-/// - `crypto:hash/2` -- one-shot hash; 14 algorithms.
-/// - `crypto:hash_xof/3` -- XOF hash (shake128, shake256); variable output.
-/// - `crypto:mac/4` -- HMAC over any supported hash algorithm.
-/// - `crypto:hash_init/1` -- start a streaming hash accumulator.
-/// - `crypto:hash_update/2` -- feed data into a streaming hash.
-/// - `crypto:hash_final/1` -- finalize a streaming hash and return the digest.
-/// - `crypto:strong_rand_bytes/1` -- CSPRNG bytes.
+/// Native `crypto:*` and `public_key:*` entries supplied by this crate.
 pub static BIF_REGISTRY: &[BifEntry] = &[
     BifEntry {
         module: "crypto",

@@ -422,6 +422,8 @@ fn cmd_preflight() -> Result<(), String> {
                 "dreamvm-bif-erlang",
                 "-p",
                 "dreamvm-interp",
+                "-p",
+                "dreamvm-bif-crypto",
             ],
             None,
         ),

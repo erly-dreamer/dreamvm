@@ -209,6 +209,15 @@ Current quality-of-life candidates:
   raw `erl_prim_loader:read_file_info/1` facade do not yet consult embedded
   archives. Bundles reject symlinks, so any lstat support should preserve that
   regular-file/directory model rather than imply archive symlink support.
+- **Application-scale source compilation.** `Node::compile_and_load` is an
+  ergonomic in-VM helper for small generated Erlang modules, with structured
+  diagnostics, cancellation, and one pipeline timeout. It deliberately has no
+  epp context, include resolution, source chunks, dependency graph, or file
+  abstraction. Do not grow those concerns one option at a time. A real
+  application compiler should consume bundle or development-overlay files,
+  preserve source identity, resolve includes through the VM's resource view,
+  and load a coherent module set. Elixir and Gleam compilation should meet the
+  same abstraction at their language front ends.
 - **Runtime child-command policy.** `DreamConfig::child_commands` now gives a
   custom embedder the same VM-private PATH re-entry used by generated binaries.
   The remaining work is to move command resolution beyond temporary links into
@@ -467,6 +476,23 @@ erly FIRST when authorized.
 
 ## 4. v0.8: parity residual
 
+- **[Crypto/P0]** Reopen the crypto `notsup` tail against the pinned OTP build.
+  The current crate scope and tests treated several backend gaps as acceptable,
+  but the standing parity rule does not. Verified on OTP 29.0.1:
+  `crypto_init/4` supports `pkcs_padding`, `zero`, and `random`, and
+  `crypto_final/1` errors on a dangling no-padding block; DREAM rejects padding
+  and silently drops that tail. The pinned `crypto:supports/0` also advertises
+  `sm4_gcm`, `sm4_ccm`, `rsa_x931_padding`, `x448`, and `srp`, while DREAM has
+  explicit `notsup` paths for them. Add failing differentials before each fix,
+  then audit every remaining intentional `notsup` in `dreamvm-bif-crypto`
+  against the pinned build instead of relying on the old "honest absence"
+  rationale. The optional `c-openssl` backend already closes DSS, Ed448, and
+  the brainpool/binary-curve families; SLH-DSA remains separately contingent.
+- **[Crypto/multi-VM]** Move the `public_key:cacerts_*` cache out of the static
+  process-wide `OnceLock<RwLock<...>>`. OTP stores it in node-local
+  `persistent_term`; today `cacerts_load/1` or `cacerts_clear/0` in one
+  embedded DREAM changes every sibling VM in the Rust process. Put the raw DER
+  cache under VM-owned registries and add a two-VM isolation regression.
 - **[Port]** Complete non-Unix child-spawn option parity. Unix now matches the
   pinned OTP and Elixir for `{arg0, ...}`, `nouse_stdio` / `use_stdio: false`,
   and fd-level `stderr_to_stdout` merging. Other targets still need native
@@ -653,8 +679,9 @@ means isolation is incomplete).
 # CONTINGENT -- fix-on-trigger (NARROWED: non-surprises only)
 
 - **[Crypto]** SLH-DSA (FIPS 205; the 12 `slh_dsa_sha2_*`/`slh_dsa_shake_*`
-  sets OTP 29 lists) -- EXTERNAL-DEP-BLOCKED, the sole open item in the
-  exotic-crypto tail (everything else closed under ADR 0026/0027).
+  sets OTP 29 lists) -- EXTERNAL-DEP-BLOCKED. The optional OpenSSL lane closes
+  the other exotic public-key families under ADR 0026/0027; the separate
+  non-exotic `notsup` audit is tracked in the v0.8 parity residual above.
   NOT routed to C: `openssl` 0.10 exposes no safe SLH-DSA binding
   (raw unsafe `openssl-sys` EVP FFI refused for an alg nothing uses).
   Trigger: the pure-Rust `slh-dsa` crate's stable release (currently

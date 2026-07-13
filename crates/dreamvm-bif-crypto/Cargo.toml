@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "crypto:hash/2, crypto:hash_xof/3, crypto:mac/4, crypto:hash_init/1 + update/2 + final/1 BIFs"
+description = "DREAM's native crypto and public_key BIF implementations"
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }

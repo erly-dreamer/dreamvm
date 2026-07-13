@@ -2734,7 +2734,7 @@ fn decode_cert_deep(der: &[u8]) -> Result<Term, Exception> {
 
 /// Decode a DER-encoded X.509 certificate into the `#'OTPCertificate'{}` VM
 /// term shape -- the exact term OTP's `public_key:der_decode('OTPCertificate',
-/// Der)` produces (the bare ASN.1 record, see [`decode_cert`]).
+/// Der)` produces (the bare ASN.1 record).
 ///
 /// This is the bare `der_decode('OTPCertificate', _)` entry. The TLS
 /// `verify_fun` seam uses the DEEP [`decode_otp_certificate_deep`] instead (the
@@ -2752,9 +2752,9 @@ pub fn decode_otp_certificate(der: &[u8]) -> Result<Term, Exception> {
 
 /// Decode a DER-encoded X.509 certificate into the DEEP `#'OTPCertificate'{}` VM
 /// term shape -- the exact term OTP's `public_key:pkix_decode_cert(Der, otp)`
-/// produces and hands `verify_fun` during path validation. See [`decode_cert_deep`]
-/// for the precise deep-vs-bare field differences and the extension-decode
-/// residual. This is the public entry the TLS `verify_fun` seam
+/// produces and hands `verify_fun` during path validation. The internal deep
+/// decoder documents the precise deep-vs-bare field differences and the
+/// extension-decode residual. This is the public entry the TLS `verify_fun` seam
 /// (`dreamvm-bif-ssl::verify_fun`) uses to build the `OtpCert` argument.
 pub fn decode_otp_certificate_deep(der: &[u8]) -> Result<Term, Exception> {
     decode_cert_deep(der)
