@@ -115,6 +115,6 @@ pub fn young_alloc_pressure() -> bool {
     dreamvm_term::young_alloc_pressure()
 }
 pub use hook::{ForceCloseResourceDropHook, ResourceDropHook};
-pub use node_accounting::{record_gc, totals as gc_totals};
+pub use node_accounting::GcAccounting;
 pub use rootset::Rootset;
 pub use stats::{GcStats, gc_cost};

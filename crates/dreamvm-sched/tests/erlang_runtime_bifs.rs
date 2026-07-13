@@ -98,6 +98,55 @@ fn drive_caller_with_args(dir: &Path, caller: &str, args: Vec<Term>) -> Term {
     panic!("entry did not reach a terminal state in 2000 slots")
 }
 
+fn install_module(sched: &mut Scheduler, dir: &Path, name: &str) -> DreamModule {
+    sched.code_path_mut().add_pathz(dir.to_path_buf());
+    let bytes = std::fs::read(dir.join(format!("{name}.beam"))).expect("read module .beam");
+    let repr = dreamvm_loader::parse_beam(&bytes).expect("parse module");
+    let module =
+        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower module");
+    sched.register_module(std::sync::Arc::new(module.clone()));
+    module
+}
+
+fn drive_function(sched: &mut Scheduler, module: DreamModule, function: &str) -> Term {
+    let function = sched
+        .atom_table()
+        .intern(function)
+        .expect("intern function");
+    let entry = sched.spawn(
+        module,
+        EntryPoint {
+            function,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+    for _ in 0..5_000 {
+        match sched.run_one() {
+            RunResult::Exited(pid, _, value) if pid == entry => return value,
+            RunResult::Exception(pid, err) if pid == entry => panic!("entry raised: {err:?}"),
+            RunResult::Drained => panic!("scheduler drained with no exit"),
+            _ => {}
+        }
+    }
+    panic!("entry did not reach a terminal state in 5000 slots")
+}
+
+fn gc_pair(term: &Term) -> (i64, i64) {
+    let ReprView::Tuple(values) = term.view() else {
+        panic!("GC statistics must be a tuple, got {term:?}");
+    };
+    assert_eq!(values.len(), 3);
+    let ReprView::Int(gcs) = values[0].view() else {
+        panic!("GC count must be an integer");
+    };
+    let ReprView::Int(words) = values[1].view() else {
+        panic!("reclaimed words must be an integer");
+    };
+    assert!(matches!(values[2].view(), ReprView::Int(0)));
+    (gcs, words)
+}
+
 /// `drive_caller` that first lowers the scheduler's `+P` process limit to
 /// `max_processes`. Used by the process-cap differential test: spawning past
 /// the lowered limit must raise `error:system_limit` in the caller, matching
@@ -2254,6 +2303,76 @@ fn statistics_garbage_collection_shape_and_monotonicity_via_full_vm() {
         gcs_after > gcs_before,
         "an explicit garbage_collect/0 must advance NumGcs: \
          after ({gcs_after}) > before ({gcs_before})"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn garbage_collection_statistics_are_isolated_across_vms_and_recreation() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("stats-gc-vm-isolation");
+    compile(
+        &erlc,
+        &dir,
+        "stats_gc_vm_isolation",
+        "-module(stats_gc_vm_isolation).\n\
+         -export([snapshot/0, collect/0]).\n\
+         snapshot() -> erlang:statistics(garbage_collection).\n\
+         collect() ->\n\
+             _Garbage = build(2000, []),\n\
+             erlang:garbage_collect(),\n\
+             erlang:statistics(garbage_collection).\n\
+         build(0, Acc) -> Acc;\n\
+         build(N, Acc) -> build(N - 1, [N | Acc]).\n",
+    );
+
+    let mut a = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut b = Scheduler::new(AtomTable::default(), BifTable::new());
+    let sibling = a.new_sibling(dreamvm_sched::SchedulerId(2));
+    assert!(std::sync::Arc::ptr_eq(
+        &a.vm_registries().gc_accounting,
+        &sibling.vm_registries().gc_accounting
+    ));
+    drop(sibling);
+    let module_a = install_module(&mut a, &dir, "stats_gc_vm_isolation");
+    let module_b = install_module(&mut b, &dir, "stats_gc_vm_isolation");
+
+    let b_before = gc_pair(&drive_function(&mut b, module_b.clone(), "snapshot"));
+    let a_after = gc_pair(&drive_function(&mut a, module_a.clone(), "collect"));
+    assert!(
+        a_after.0 > 0,
+        "VM A must complete at least one real collection"
+    );
+    assert_eq!(
+        gc_pair(&drive_function(&mut b, module_b.clone(), "snapshot")),
+        b_before,
+        "VM A collections must not advance VM B"
+    );
+
+    let a_before_b = gc_pair(&drive_function(&mut a, module_a.clone(), "snapshot"));
+    let b_after = gc_pair(&drive_function(&mut b, module_b, "collect"));
+    assert!(b_after.0 > b_before.0);
+    assert_eq!(
+        gc_pair(&drive_function(&mut a, module_a, "snapshot")),
+        a_before_b,
+        "VM B collections must not advance VM A"
+    );
+
+    drop(a);
+    let mut recreated = Scheduler::new(AtomTable::default(), BifTable::new());
+    let recreated_module = install_module(&mut recreated, &dir, "stats_gc_vm_isolation");
+    assert_eq!(
+        gc_pair(&drive_function(
+            &mut recreated,
+            recreated_module,
+            "snapshot"
+        )),
+        (0, 0),
+        "a recreated VM must start with fresh GC totals"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

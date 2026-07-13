@@ -21,7 +21,8 @@ pub(crate) fn statistics_value(
     let tuple = |elems: Vec<Term>| Term::tuple(elems);
     let int = |n: i64| Term::from(n);
 
-    let runtime_metrics = &dreamvm_bif_erlang::vm_registries::current_or_fallback().runtime_metrics;
+    let runtime_vm = dreamvm_bif_erlang::vm_registries::current_or_fallback();
+    let runtime_metrics = &runtime_vm.runtime_metrics;
 
     // Live per-normal-scheduler run-queue snapshot for
     // `run_queue{,_lengths{,_all}} / active_tasks{,_all} / total_* / run_queues`.
@@ -118,13 +119,13 @@ pub(crate) fn statistics_value(
         // reads the global `garbage_collection.{no,reclaimed}` counters and
         // hard-codes the third element to 0 (historically "calls", now unused).
         //
-        // DREAM's `dreamvm_gc::gc_totals()` returns `(num_gcs, words_reclaimed)`
-        // accumulated at the scheduler's GC trigger site. "Words" == reclaimed
+        // The current VM's `GcAccounting` returns `(num_gcs, words_reclaimed)`
+        // accumulated at every production GC completion. "Words" == reclaimed
         // `Term` cells, each one machine word under DREAM's NaN-boxed packing
         // (see `dreamvm-gc::node_accounting` module docs for the faithful-unit
         // mapping and the boxed-payload nuance).
         "garbage_collection" => {
-            let (num_gcs, words_reclaimed) = dreamvm_gc::gc_totals();
+            let (num_gcs, words_reclaimed) = runtime_vm.gc_accounting.totals();
             Some(tuple(vec![
                 int(num_gcs as i64),
                 int(words_reclaimed as i64),

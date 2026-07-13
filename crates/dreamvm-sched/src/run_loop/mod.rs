@@ -2670,7 +2670,7 @@ impl Scheduler {
                             // WordsReclaimed, 0}`. `gc_minor_roots` may escalate to a
                             // major sweep internally; either way it is one observable
                             // pass.
-                            dreamvm_gc::record_gc(&stats);
+                            self.env.vm_registries.gc_accounting.record(&stats);
                             // K3 Gap A: GC is not free. C BEAM charges the
                             // running process reductions proportional to the
                             // live data the collection moved (`erl_gc.c:962`
@@ -3894,6 +3894,7 @@ impl Scheduler {
                 // `BUMP_REDS(p, gc_cost(final_size, final_size))`;
                 // `hibernate_reduction_cost` reproduces that over `total_kept`.
                 let stats = proc.heap.hibernate_roots(&mut roots, Some(&hook));
+                self.env.vm_registries.gc_accounting.record(&stats);
                 let hib_reds = stats.hibernate_reduction_cost();
                 if hib_reds > 0 {
                     let scaled = (hib_reds as u64)

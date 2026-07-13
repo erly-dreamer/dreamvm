@@ -6391,9 +6391,14 @@ impl ProcessTable {
     /// (e.g. tests exercising the GC-shrink path in isolation).
     ///
     /// Returns `false` if the PID is not in the table.
-    pub fn hibernate(&mut self, pid: &ErlPid, resume_args: &[Term]) -> bool {
+    pub fn hibernate(
+        &mut self,
+        pid: &ErlPid,
+        resume_args: &[Term],
+        accounting: &dreamvm_gc::GcAccounting,
+    ) -> bool {
         if let Some(proc) = self.processes.get_mut(pid) {
-            SignalDispatch::hibernate(proc, resume_args);
+            SignalDispatch::hibernate(proc, resume_args, accounting);
             true
         } else {
             false
@@ -9784,7 +9789,7 @@ mod tests {
     fn table_hibernate_sets_status_hibernated() {
         let mut t = table();
         let pid = t.spawn(SpawnOpts::default());
-        t.hibernate(&pid, &[]);
+        t.hibernate(&pid, &[], &dreamvm_gc::GcAccounting::new());
         assert_eq!(t.get(&pid).unwrap().status, ProcessStatus::Hibernated);
     }
 
@@ -9793,7 +9798,7 @@ mod tests {
         let mut t = table();
         let node = "nonode@nohost".parse::<Atom>().unwrap();
         let ghost = ErlPid::new(node, 9999, 9999, 0);
-        assert!(!t.hibernate(&ghost, &[]));
+        assert!(!t.hibernate(&ghost, &[], &dreamvm_gc::GcAccounting::new()));
     }
 
     // OTP erl_gc.c:1019 -- hibernate passes resume args as live GC roots.
@@ -9825,7 +9830,7 @@ mod tests {
             proc.heap.alloc(Term::from(300i64));
         }
         let resume_args = [Term::from(100i64), Term::from(200i64), Term::from(300i64)];
-        assert!(t.hibernate(&pid, &resume_args));
+        assert!(t.hibernate(&pid, &resume_args, &dreamvm_gc::GcAccounting::new()));
         let proc = t.get(&pid).unwrap();
         assert_eq!(
             proc.status,

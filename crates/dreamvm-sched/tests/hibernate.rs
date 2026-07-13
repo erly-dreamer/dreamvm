@@ -195,6 +195,10 @@ fn hibernate3_parks_then_resumes_via_mfa_on_message() {
         Some(ProcessStatus::Waiting),
         "hibernate/3 must PARK the process (Waiting), not let it exit or undef"
     );
+    assert!(
+        sched.vm_registries().gc_accounting.totals().0 >= 1,
+        "the completed hibernate full sweep must reach this VM's GC aggregate"
+    );
 
     // Send a message and wake the parked process. A real in-VM `send` BIF both
     // delivers to the mailbox AND registers the wakeup; the direct table `send`

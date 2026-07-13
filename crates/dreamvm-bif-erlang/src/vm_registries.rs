@@ -92,6 +92,9 @@ pub struct ModuleTracer {
 /// The per-VM states migrated from `lifecycle.rs` + `trace.rs` statics
 /// to per-Scheduler ownership.
 pub struct VmRegistries {
+    /// Completed collection count and reclaimed-cell words for this VM.
+    /// Sibling schedulers share the owner; independent VMs do not.
+    pub gc_accounting: Arc<dreamvm_gc::GcAccounting>,
     /// VM-lifetime totals, epochs, and destructive last-call baselines used by
     /// `erlang:statistics(wall_clock | runtime | reductions |
     /// exact_reductions)`. Shared by sibling schedulers, never between VMs.
@@ -593,6 +596,7 @@ impl VmRegistries {
         environment: Arc<dreamvm_resources::env_store::EnvStore>,
     ) -> Self {
         Self {
+            gc_accounting: Arc::new(dreamvm_gc::GcAccounting::new()),
             runtime_metrics: Arc::new(dreamvm_resources::runtime_metrics::RuntimeMetrics::new()),
             spawn_defaults,
             cookies: RwLock::new(CookieStore::default()),

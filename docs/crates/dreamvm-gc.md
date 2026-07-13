@@ -1,7 +1,5 @@
 # dreamvm-gc
 
-Status: ready
-Milestone: v0.6 (K3 reduction-accounting cluster)
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -9,8 +7,8 @@ Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 The per-process garbage collector for DREAM. Implements generational
 copying collection in stop-the-world mode on a per-process heap,
 matching BEAM's default GC algorithm. At v0.2, each process has its
-own private heap and a single collector run; multi-pool GC variation
-and concurrent / incremental strategies are deferred to v0.4+.
+own private heap. Collection remains synchronous and per-process; sibling
+schedulers can continue running other processes.
 
 ## Design background
 
@@ -208,16 +206,13 @@ the `ResourceInner` destructor for the leftover allocation.
   `gc_cost(total_kept, total_kept)` for the hibernate full-sweep path,
   matching OTP `erts_garbage_collect_hibernate` (`erl_gc.c:1094-1101`).
   `gc_cost` is also exported free.
-- `node_accounting`: node-wide GC aggregate (`record_gc` / `gc_totals`)
-  feeding `erlang:statistics(garbage_collection) -> {NumGcs,
-  WordsReclaimed, 0}`. `dreamvm-sched` calls `record_gc(&stats)` at the
-  GC trigger site; `dreamvm-interp` reads `gc_totals()` in the
-  `statistics/1` handler. "Words reclaimed" == reclaimed `Term` cells
-  (`GcStats::total_dropped`), one machine word each under DREAM's
-  NaN-boxed packing -- a faithful unit, not an approximation; boxed
-  payloads (large binaries/maps) behind a `Term` are not separately
-  word-walked (DREAM has no flat word-addressed heap), so the count is a
-  lower bound on byte-level reclamation for those. See the module docs.
+- `GcAccounting`: a typed per-VM aggregate shared by sibling schedulers and
+  read by `erlang:statistics(garbage_collection)`. Every production collection
+  completion receives the owner explicitly and records one pass plus
+  `GcStats::total_dropped()` reclaimed cells. Each cell is one machine word
+  under DREAM's NaN-boxed packing. Boxed payloads behind a `Term` are not
+  separately word-walked, so the value is a lower bound on byte-level
+  reclamation for binaries, maps, and other boxed terms.
 - `install_arena` / `exit_arena`: context-IN/OUT of the per-process young
   `Region` arena seam (the C4 copying-collector flip). `exit_arena` also
   clears the allocation-pressure cap.
@@ -493,21 +488,20 @@ the `ResourceInner` destructor for the leftover allocation.
 - Benchmarks: criterion harness (C4 chunk); GC pause distribution
   histograms included.
 
-### Wire-up status
+### Runtime integration
 
-The GC implementation is correct in isolation against its 28 unit
-tests + 1 doctest. **v0.3 D2 wired the runtime trigger**:
-`Scheduler::run_one` calls `proc.heap.gc_minor(&roots, ...)` at
-every slot boundary; `gc_minor` auto-escalates to `gc_major` on
-counter saturation or old-gen-full. The GC-stress oracle at
+`Scheduler::run_one` calls `proc.heap.gc_minor_roots(&mut roots, ...)` when
+heap pressure or an explicit collection request requires a pass;
+`gc_minor_roots` auto-escalates to `gc_major` on counter saturation or
+old-gen-full. Scheduler and signal-dispatch hibernate paths run a full sweep.
+All three completion paths record through the VM's explicitly passed
+`GcAccounting`. The GC-stress oracle at
 `crates/dreamvm-sched/tests/oracle_gc.rs` plus the `gc_stress.beam`
 fixture validate the minor path against OTP 29.0.1 (4 entries:
 N=0,1,10,500). Major-GC escalation continues to be validated at
 unit level in `dreamvm-gc::heap::tests::minor_gc_escalates_to_major_when_counter_saturates`
 since the slot-boundary trigger with the default `MAX_MINOR_GCS =
-u16::MAX` does not naturally saturate on integer-accumulator
-workloads. A force-escalation oracle entry lands when `SpawnOpts`
-gains a `max_minor_gcs` knob (deferred to v0.3+ interp grow).
+u16::MAX` does not naturally saturate on integer-accumulator workloads.
 
 The `ResourceDropHook` slot is wired: B2 (`dreamvm-rust-process`)
 ships `ForceCloseResourceDropHook` (in this crate), and the runtime
@@ -518,11 +512,9 @@ hold `Repr::Resource` terms, and this crate's own unit tests, pass
 collects its last reference (`strong_count() == 1`), matching OTP's
 `enif_release_resource` refcount semantics.
 
-See `crates/dreamvm-sched.md` "BEAM-compat deviations" for the
-two interim shapes this wire-up ships: trigger-on-every-slot
-(vs C BEAM's need-driven allocation-pressure trigger) and
-full-x_regs root set (vs C BEAM's `live`-tagged subset). Both
-narrow at v0.3+ when the relevant interp grow items land.
+The scheduler uses the full X-register bank as the conservative root set at
+slot boundaries because DREAM does not yet have a sound exact-live-X source
+for every suspension point.
 
 ## Test strategy
 

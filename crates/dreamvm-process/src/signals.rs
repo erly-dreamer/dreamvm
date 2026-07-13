@@ -47,7 +47,7 @@
 use std::sync::OnceLock;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_gc::ForceCloseResourceDropHook;
+use dreamvm_gc::{ForceCloseResourceDropHook, GcAccounting};
 use dreamvm_term::{AtomIndex, Pid, Ref, ReprView, Term};
 use erly_symbols::Ref as ErlRef;
 
@@ -714,7 +714,7 @@ impl SignalDispatch {
     ///
     /// DREAM: we run `ProcessHeap::hibernate` (which is the full-GC +
     /// shrink path) and set status to `Hibernated`.
-    pub fn hibernate(process: &mut Process, resume_args: &[Term]) {
+    pub fn hibernate(process: &mut Process, resume_args: &[Term], accounting: &GcAccounting) {
         // Pass resume_args as GC roots so the three argument terms
         // (Module, Function, Args) allocated on the heap survive the
         // full-sweep GC.  Without this, any heap-allocated arg terms
@@ -731,6 +731,7 @@ impl SignalDispatch {
         // `BUMP_REDS(p, gc_cost(final_size, final_size))`.
         // `hibernate_reduction_cost` reproduces that formula over `total_kept`.
         let stats = process.heap.hibernate(resume_args, Some(&hook));
+        accounting.record(&stats);
         let hib_reds = stats.hibernate_reduction_cost();
         process.reductions = process.reductions.saturating_add(hib_reds as u64);
         process.status = ProcessStatus::Hibernated;
@@ -1479,8 +1480,10 @@ mod tests {
         let mut p = make_process();
         p.heap.alloc(Term::from(1i64));
         p.heap.alloc(Term::from(2i64));
-        SignalDispatch::hibernate(&mut p, &[]);
+        let accounting = GcAccounting::new();
+        SignalDispatch::hibernate(&mut p, &[], &accounting);
         assert_eq!(p.status, ProcessStatus::Hibernated);
+        assert_eq!(accounting.totals(), (1, 2));
     }
 
     #[test]
@@ -1490,7 +1493,7 @@ mod tests {
         for i in 0..100 {
             p.heap.alloc(Term::from(i as i64));
         }
-        SignalDispatch::hibernate(&mut p, &[]);
+        SignalDispatch::hibernate(&mut p, &[], &GcAccounting::new());
         // After hibernate with empty roots, young and old must both be empty.
         assert_eq!(
             p.heap.young_len(),
@@ -1533,7 +1536,7 @@ mod tests {
         p.heap.alloc(Term::from(200i64)); // arg1 = Function
         p.heap.alloc(Term::from(300i64)); // arg2 = Args
         let resume_args = [Term::from(100i64), Term::from(200i64), Term::from(300i64)];
-        SignalDispatch::hibernate(&mut p, &resume_args);
+        SignalDispatch::hibernate(&mut p, &resume_args, &GcAccounting::new());
         // Status must be Hibernated.
         assert_eq!(
             p.status,
@@ -1569,7 +1572,7 @@ mod tests {
         p.heap.alloc(Term::from(999i64));
         p.heap.alloc(Term::from(42i64));
         // Hibernate with empty roots -- both terms must be collected.
-        SignalDispatch::hibernate(&mut p, &[]);
+        SignalDispatch::hibernate(&mut p, &[], &GcAccounting::new());
         assert_eq!(p.status, ProcessStatus::Hibernated);
         assert_eq!(
             p.heap.young_len(),

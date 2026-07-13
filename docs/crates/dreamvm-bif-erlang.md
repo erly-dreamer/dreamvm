@@ -1752,9 +1752,10 @@ reports the current integer `max_heap_size`, matching OTP after a runtime
 ### Runtime statistics: current behavior and known limitations
 
 - **`erlang:statistics(garbage_collection)`** returns the cumulative collection
-  count and reclaimed-word total recorded by the scheduler. The aggregate is
-  currently process-global rather than VM-owned, so multiple in-process VMs
-  share it.
+  count and reclaimed-word total recorded at runtime collection completions.
+  The aggregate is
+  VM-owned and shared by its sibling schedulers. Independent and recreated VMs
+  start with separate zeroed aggregates.
 - **`erlang:statistics(reductions | exact_reductions)`** reads the VM-owned
   `RuntimeMetrics` counter fed by the scheduler's interpreter/JIT slot and
   GC/hibernate charges. Their since-last-call baselines are independent,
