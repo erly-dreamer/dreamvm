@@ -91,7 +91,8 @@ pub fn etf_to_dream(etf: &EtfTerm, atom_table: &AtomTable) -> Result<Term, EtfEr
 /// table, building atoms from their canonical identity (`pack(a, 0, 0)`).
 ///
 /// Used by `binary_to_term`, which runs in a `BifFn` shim with no `AtomTable`
-/// in scope. See [`intern_into`] for why this is identity-correct.
+/// in scope. Atom identity comes from the canonical `erly_symbols::Atom`; only
+/// lookup by a node-local atom-table index is unavailable.
 pub fn etf_to_dream_unindexed(etf: &EtfTerm) -> Result<Term, EtfError> {
     etf_to_dream_with(etf, &unindexed_atom)
 }

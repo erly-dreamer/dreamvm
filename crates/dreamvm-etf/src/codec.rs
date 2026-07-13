@@ -742,9 +742,9 @@ pub fn binary_to_term(bytes: &[u8]) -> Result<Term, EtfError> {
 /// Decode 131-prefixed external-format bytes, returning the decoded term and
 /// the number of input bytes consumed (`binary_to_term/2`'s `used` option).
 ///
-/// See [`decode_one_term_used_from_prefix`] for the compressed-payload byte-count
-/// rule.  This is the non-safe form (atoms are decoded from their canonical
-/// identity, as in [`binary_to_term`]); the BIF tier handles atom interning and
+/// For a compressed payload, the count is the number of compressed bytes read,
+/// not the decompressed size. This is the non-safe form: atoms are decoded from
+/// their canonical identity, as in [`binary_to_term`]. The BIF tier handles atom interning and
 /// the `safe` prescan separately.
 ///
 /// OTP source: `erts/emulator/beam/external.c` `binary_to_term_2` with
