@@ -1,25 +1,10 @@
-//! C4 copying-collector S2 -- the isolated Cheney copying kernel.
+//! Cheney evacuation and reclamation for the `unsafe-arena` collector.
 //!
-//! UNSAFE (behind `unsafe-arena`), Miri-gated, ISOLATED: this module is the
-//! reachability-tracing copying collector's *scan* -- [`evacuate`], the
-//! two-cursor [`cheney_collect`] -- operating over the [`Region`] bump arena.
-//! It is tested standalone against hand-built cons graphs. It is **NOT yet
-//! called by the live GC**; the ownership flip (cons `Drop` no-op, cons `Clone`
-//! word copy, `gc_minor`/`gc_major` routed through this scan) is the S3b chunk.
-//! See `docs/design/c4-copying-collector.md` (sections 2, 4, 8, 9 -- steps
-//! S2/S3b).
+//! [`Region`], [`Slab`](dreamvm_term::arena_kernel::Slab), [`ConsPtr`], and
+//! bump allocation live in `dreamvm_term::arena_kernel` so term construction
+//! remains below the GC layer. This module owns collection over those regions.
 //!
-//! # The layer split (S3b component 1)
-//!
-//! [`Region`] / [`Slab`](dreamvm_term::arena_kernel::Slab) / [`ConsPtr`] and
-//! the bump-allocation into a region live in `dreamvm_term::arena_kernel`
-//! (layer 4) so the S3b flip's `cons_alloc` (also layer 4) can bump the running
-//! process's arena without an upward `dreamvm-term -> dreamvm-gc` edge. This
-//! module owns only the *collection over* a region: the Cheney scan. "Pool =
-//! how slabs are allocated; collector = when cells are reclaimed" (design
-//! section 6), now expressed as a layer boundary (design section 9.2).
-//!
-//! # The algorithm (design section 2.2, mirroring OTP `do_minor`)
+//! # Algorithm
 //!
 //! A copying collector relocates the *live* cons cells reachable from a small
 //! rootset into a fresh to-space, forwarding each pointer as it goes; dead cells
@@ -39,27 +24,22 @@
 //!    `head` and `tail` words, evacuate-and-rewrite the same way; advance
 //!    `scan`. This discovers the transitive cons closure, copying each cell
 //!    exactly once (the forwarding mark dedups shared / cyclic substructure).
-//! 3. **Reclaim from-space** wholesale (`bulk_reclaim`): drop its slabs. Dead
-//!    cells cost zero per-cell work.
+//! 3. **Reclaim from-space.** Visit dead boxed payloads that need cleanup, then
+//!    discard the region's slabs in bulk.
 //!
-//! # The forwarding-mark dedup (the load-bearing correctness property)
+//! # Forwarding invariant
 //!
 //! A cell reached twice -- shared sub-spines, `[X | X]`, cycles -- is copied
-//! ONCE. The first [`evacuate`] copies it and writes a `TAG_MOVED` mark into the
+//! once. The first [`evacuate`] copies it and writes a `TAG_MOVED` mark into the
 //! from-space cell; every later [`evacuate`] of the same from-space cell reads
-//! the mark and returns the stored forwarding pointer. This is the property the
-//! structural-`=:=` model never had to get right (it never moved anything); it
-//! is the Miri- and unit-tested invariant this kernel exists to establish.
+//! the mark and returns the stored forwarding pointer. Unit tests and Miri
+//! cover this copy-once property.
 //!
-//! # Boxed payloads are NOT moved (design section 4.4)
+//! # Boxed payloads
 //!
-//! This kernel relocates cons cells only. A `head` word that is a `0b000` boxed
-//! pointer is left as-is (the collector would, at S3, *scan through* a boxed
-//! tuple to find interior cons cells, but never relocate the box). In the S2
-//! isolated kernel the cons trace simply ignores non-cons words -- it copies the
-//! cons spine and leaves immediates / boxed words byte-identical, which is
-//! exactly what the live collector must do for a list whose elements are ints or
-//! boxed terms.
+//! Boxed payloads remain at stable addresses. The collector scans their
+//! interior term slots for cons pointers and reclaims a dead payload only after
+//! tracing completes. Immediate words pass through unchanged.
 
 use std::cell::RefCell;
 use std::collections::HashSet;

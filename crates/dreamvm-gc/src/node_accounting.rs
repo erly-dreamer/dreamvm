@@ -6,12 +6,11 @@
 //!
 //! ## Reclaimed-word unit
 //!
-//! OTP counts machine words freed. A DREAM heap cell is one NaN-boxed `Term`,
-//! also one machine word on the supported 64-bit target, so
-//! `GcStats::total_dropped()` is the reclaimed-cell word count. Boxed payloads
-//! behind a term are not separately walked because DREAM has no flat
-//! word-addressed heap. The result is therefore a lower bound on byte-level
-//! reclamation for binaries, maps, and other boxed payloads.
+//! OTP counts machine words freed. DREAM currently aggregates collector
+//! implementation units instead: snapshot terms in the safe collector and cons
+//! cells in the arena collector. A cons cell is two machine words, and boxed
+//! payload storage is not included. The result is monotone accounting, not yet
+//! an OTP-exact reclaimed-word count.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 

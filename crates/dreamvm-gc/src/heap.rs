@@ -1,62 +1,21 @@
-//! Per-process heap with generational collecting GC.
+//! Per-process heap and generational collection policy.
 //!
-//! ## Algorithm shape
+//! The safe configuration stores top-level term snapshots in young and old
+//! vectors. With `unsafe-arena`, process-owned cons cells live in bump regions
+//! and collection evacuates reachable cells while rewriting mutable roots. Both
+//! configurations share generation limits, minor-to-major escalation, resource
+//! hooks, and collection statistics.
 //!
-//! BEAM uses a generational copying collector where new terms land in the
-//! *young generation* (new-space) and long-lived terms are promoted to the
-//! *old generation*. Minor GC copies live young terms to old; major (full)
-//! GC copies live terms from *both* generations to a fresh heap.
+//! Heap sizing follows the pinned 64-bit OTP reference: a 233-word initial
+//! young heap, OTP's Fibonacci-plus-growth table, a fixed old-space limit
+//! between full sweeps, and `u16::MAX` minor collections by default. A major
+//! collection discards old space and resizes young space to the survivor set.
 //!
-//! At v0.2, DREAM's `Term` type stores its data in Rust-owned heap
-//! allocations (`Vec`, `Box`) rather than in a flat word-addressable arena.
-//! There is therefore no pointer-forwarding phase: "copying" a live term
-//! means cloning its owned subtree into the target generation, then
-//! dropping the source. The net effect is identical to what BEAM achieves
-//! with `MOVE_CONS` / `MOVE_BOXED`: the live term is alive in one place,
-//! dead terms are freed. The approach is correct; it is slower than a
-//! pointer-copying GC. The unsafe question (raw pointer copying for speed)
-//! is surfaced as an open question in `docs/crates/dreamvm-gc.md`.
+//! Before releasing a dead resource term, the collector invokes the optional
+//! [`ResourceDropHook`]. Production call sites install
+//! `ForceCloseResourceDropHook`; focused tests may pass `None`.
 //!
-//! ## Heap size policy
-//!
-//! Follows BEAM's defaults from `erl_vm.h`:
-//! - Initial heap: 233 words. DREAM maps "words" to "term slots" (one
-//!   term per slot at v0.2). 233 is `heap_sizes[5]`, an exact entry in
-//!   OTP's growth table.
-//! - Growth: OTP's precomputed `heap_sizes[]` table from `erl_gc.c:265-291`.
-//!   Stage 1 (indices 2..22) is Fibonacci+1 (`s[i] = s[i-1] + s[i-2] + 1`,
-//!   seeded `s[0]=12, s[1]=38`); stage 2 (index 23+) is 20% growth
-//!   (`s[i] = s[i-1] + s[i-1]/5`), capped at the 64-bit max-heap ceiling.
-//!   A generation that fills grows via [`grow_to_fit`], which snaps the
-//!   limit to the smallest table entry that holds the post-sweep live set
-//!   (the OTP `need` analogue: `next_heap_size(MAX(size_before, need), 0)`,
-//!   `erl_gc.c:1462` minor / `:2042` fullsweep). When the live set jumps
-//!   several entries in one slot (`lists:seq(1, 100000)`) it snaps in one
-//!   shot rather than stepping entry-by-entry. Both helpers ride
-//!   [`next_heap_size`], the binary search mirroring `erts_next_heap_size`
-//!   (`erl_gc.c:310-337`). This keeps the process_info-observable
-//!   `heap_size`/`total_heap_size` sequence in lockstep with C BEAM rather
-//!   than the old flat 1.5x approximation.
-//! - Full sweep trigger: after `max_minor_gcs` minor collections with
-//!   surviving terms (OTP default: `u16::MAX`, effectively "never unless
-//!   heap pressure requires it"). A full sweep is also triggered when the
-//!   old generation is full *at the start of a minor-GC call*. Promotion
-//!   that pushes old past its limit mid-minor-GC grows the limit instead
-//!   of escalating.
-//!
-//! ## `ResourceDropHook`
-//!
-//! Before a dead term is dropped, the heap calls the registered
-//! [`ResourceDropHook`] (if any). The runtime installs
-//! `ForceCloseResourceDropHook` at the GC call sites (`dreamvm-sched`
-//! per-slot trigger, `dreamvm-process` hibernate); paths that cannot
-//! hold resource terms -- and this crate's unit tests -- pass `None`.
-//!
-//! OTP citations:
-//! - `H_DEFAULT_SIZE = 233` -- `erts/emulator/beam/erl_vm.h:66`.
-//! - `MAX_GEN_GCS` default `u16::MAX` -- `erts/emulator/beam/erl_init.c:839`.
-//! - Growth table and the 1.3MW inflection -- `erts/emulator/beam/erl_gc.c:265-291`.
-//! - `erts_next_heap_size` binary search -- `erts/emulator/beam/erl_gc.c:310-337`.
+//! OTP sources: `erts/emulator/beam/erl_gc.c`, `erl_vm.h`, and `erl_init.c`.
 
 use std::collections::HashSet;
 use std::time::Instant;
@@ -73,10 +32,11 @@ use dreamvm_term::arena_kernel::Region;
 // Constants (BEAM defaults)
 // ---------------------------------------------------------------------------
 
-/// Initial young-generation capacity in term slots.
+/// Initial young-generation collection threshold.
 ///
-/// Matches BEAM's `H_DEFAULT_SIZE = 233` from `erl_vm.h:66`. DREAM maps
-/// BEAM "words" to "term slots" at v0.2 (one term per slot).
+/// Matches BEAM's `H_DEFAULT_SIZE = 233` from `erl_vm.h`. The snapshot
+/// collector measures top-level terms; the arena collector currently measures
+/// cons cells, so this is not yet an exact physical-word limit in both modes.
 pub const INITIAL_HEAP_SIZE: usize = 233;
 
 /// Minimum binary virtual heap size for a fresh process.
@@ -176,7 +136,7 @@ pub const DEFAULT_MAX_MINOR_GCS: u16 = u16::MAX;
 /// `system_info(heap_sizes)` returns this table as a list of integers
 /// (`erl_bif_info.c::BIF_RETTYPE system_info_1`).
 ///
-/// OTP 29.0.1 (64-bit): 138 entries, starting `[12, 38, 51, 90, 142, ...]`.
+/// OTP 29.0.1 (64-bit): 137 entries, starting `[12, 38, 51, 90, 142, ...]`.
 pub fn heap_sizes_slice() -> &'static [usize] {
     &HEAP_SIZES
 }
@@ -221,13 +181,7 @@ pub fn next_bin_vheap_size(requested: usize) -> usize {
 ///
 /// ## Usage
 ///
-/// ```no_run
-/// // (Illustrative; this is the snapshot-model value API. Under the C4
-/// // copying-collector flip -- `unsafe-arena` -- `young_len`/`gc_minor` operate
-/// // on the per-process `Region`, so the exact `young_kept`/`young_dropped`
-/// // counts here are the snapshot-model values, not the flip's. `no_run` so the
-/// // doctest compiles under both feature legs without asserting either model's
-/// // exact counts.)
+/// ```
 /// use dreamvm_gc::ProcessHeap;
 /// use dreamvm_term::Term;
 ///
@@ -243,11 +197,12 @@ pub fn next_bin_vheap_size(requested: usize) -> usize {
 /// assert_eq!(stats.young_dropped, 1);
 /// ```
 ///
-/// ## Thread safety
+/// ## Ownership
 ///
-/// `ProcessHeap` is `Send` but not `Sync`: it is owned and accessed
-/// exclusively by the process's scheduler thread. Cross-process message
-/// passing deep-copies terms; the heap is never shared.
+/// The heap is owned and accessed exclusively by its process while that
+/// process holds a scheduler slot. Cross-process and cross-thread transfer
+/// detaches into `OffHeapTerm` or copies into the destination process; the heap
+/// itself is never shared.
 pub struct ProcessHeap {
     /// Terms allocated since the last minor GC (new-space).
     young: Vec<Term>,
@@ -263,29 +218,18 @@ pub struct ProcessHeap {
     ///
     /// OTP default: `u16::MAX`. See `DEFAULT_MAX_MINOR_GCS`.
     max_minor_gcs: u16,
-    /// C4 copying-collector S3a': the per-process young cons [`Region`] -- the
-    /// real arena the design (section 1.3) makes `ProcessHeap` own. The
-    /// scheduler installs a pointer to this region in the `current_arena`
-    /// thread-local on context-IN (`install_arena`), so that WHEN the S3b flip
-    /// wires `Term::cons` to consult `current_arena`, every cons allocation in
-    /// the process's slot bumps THIS region.
+    /// The process-owned young and old cons regions. The scheduler installs a
+    /// pointer to young space in thread-local state while this process runs.
     ///
     /// # Why the regions live in one `Box`
     ///
-    /// The regions are heap-indirected so their addresses are **stable across
+    /// The regions are heap-indirected so their addresses stay stable across
     /// a `Process` move**. `Process` lives by value, inline, in
     /// `ProcessTable.processes: HashMap<ErlPid, Process>` (ADR 0014's central
     /// invariant). A mid-slot `spawn` inserts into that `HashMap` synchronously
     /// and can rehash, relocating the running `Process` -- and with it any *inline*
-    /// field. The S3a attempt installed `&raw mut self.young_region` over an inline
-    /// `Region`, which a rehash would dangle: the very next `Term::cons` after the
-    /// flip would be a use-after-move (section 8.1). Boxing the `Region` (and ONLY
-    /// the `Region`, not the whole `Process`) makes the arena's heap allocation
-    /// survive the `Process` move unchanged -- only the `Box`'s 8-byte pointer is
-    /// memcpy'd by the rehash, while the pointee `Region` stays put. This is
-    /// option (B) of section 8.1: ADR-0014-preserving (the PCB is still stored
-    /// by value; the two regions share one heap box), one allocation per
-    /// process, and a single pointer chase to reach the arena pair.
+    /// field. Boxing the regions lets the arena allocation survive a `Process`
+    /// move unchanged: the `Box` pointer moves, while its pointee stays put.
     ///
     /// The same reasoning covers migration-via-inbox (ADR 0014): a `Process`
     /// migrates between schedulers as a by-value record move at a *slot boundary*,
@@ -294,16 +238,8 @@ pub struct ProcessHeap {
     /// pointer to it is installed; and even if it could, the `Box`'s pointee is
     /// move-stable, so the address would remain valid regardless.
     ///
-    /// # Inert with the flip OFF (S3a')
-    ///
-    /// In the pre-flip state the live VM still allocates cons cells via the RAII
-    /// slab pool (`dreamvm-term::cons_pool`); these regions are allocated but
-    /// unused. Nothing bumps them, the Cheney scan does not run over them, and
-    /// the snapshot `young`/`old` `Vec<Term>` liveness model above is unchanged.
-    /// The young region exists so the scheduler arena seam has a real,
-    /// slot-stable address to install. The old region is the promotion target for
-    /// minor-GC survivors once S3b is active. Behind `unsafe-arena` (default
-    /// OFF), so the default build carries no extra field and is byte-identical.
+    /// The fields do not exist without `unsafe-arena`; that configuration uses
+    /// the snapshot vectors above.
     #[cfg(feature = "unsafe-arena")]
     regions: Box<HeapRegions>,
 }
@@ -375,10 +311,8 @@ impl ProcessHeap {
             old_limit: 0,
             minor_gc_count: 0,
             max_minor_gcs: DEFAULT_MAX_MINOR_GCS,
-            // S3a': fresh, empty young and old cons Regions, heap-boxed
-            // together for slot-stable addresses (section 8.1, option B).
-            // Allocated but inert with the flip OFF. Nothing bumps them until
-            // S3b, and each region carries zero slabs until first use.
+            // Fresh regions share one box so their scheduler-visible addresses
+            // remain stable if the containing Process moves.
             #[cfg(feature = "unsafe-arena")]
             regions: Box::new(HeapRegions::new()),
         }
@@ -397,32 +331,21 @@ impl ProcessHeap {
     }
 
     /// The address of this process's young cons [`Region`], type-erased to
-    /// `*mut ()` for the scheduler arena seam (C4 S3a).
+    /// `*mut ()` for the scheduler arena seam.
     ///
     /// The scheduler calls this on context-IN and passes the result to
     /// [`dreamvm_term::set_current_arena`] so that every `Term::cons` during the
-    /// process's slot will (once the S3b flip wires `cons_alloc` to consult
-    /// `current_arena`) bump THIS region. Paired with
+    /// process's slot bumps this region. Paired with
     /// [`dreamvm_term::clear_current_arena`] on context-OUT.
     ///
-    /// # Slot-stable by construction (S3a', section 8.1 option B)
+    /// # Slot-stable by construction
     ///
     /// The returned pointer addresses the *heap* `Region` the `Box` owns
     /// (`&raw mut self.regions.young`), NOT an inline field. So it survives a
     /// mid-slot `ProcessTable` rehash or a migration-via-inbox `Process` move:
     /// relocating the `Process` memcpies the `Box`'s 8-byte pointer but leaves the
-    /// boxed `Region` exactly where it was allocated. This is the precondition the
-    /// S3b flip needs -- once `cons_alloc` derefs this pointer for every cons
-    /// allocation in the slot, a spawn that rehashes the table cannot dangle it.
-    /// The earlier S3a attempt returned `&raw mut self.young_region` over an inline
-    /// `Region`, which a rehash WOULD dangle (the blocker section 8.1 recorded);
-    /// the `Box` indirection is exactly the fix.
-    ///
-    /// # Inert with the flip OFF (S3a')
-    ///
-    /// The returned pointer is still NOT dereferenced by anything yet -- the cons
-    /// path ignores `current_arena` until S3b. Installing it is a pure
-    /// thread-local write.
+    /// boxed `Region` exactly where it was allocated. Cons allocation may safely
+    /// dereference the installed pointer for the duration of the scheduler slot.
     ///
     /// The scheduler's thread-local arena slot uses `*mut ()` because it also
     /// represents the current and off-heap destination states. Bounded term
@@ -461,8 +384,8 @@ impl ProcessHeap {
         unsafe { dreamvm_term::Arena::for_region(&mut self.regions.young) }
     }
 
-    /// Context-IN: install this process's young cons `Region` as the calling
-    /// scheduler thread's `current_arena` (C4 S3a). The scheduler calls this
+    /// Install this process's young cons `Region` as the calling scheduler
+    /// thread's current arena. The scheduler calls this
     /// when it swaps the process onto a slot, before driving the dispatcher, so
     /// the process's arena is in scope for the whole slot. Paired with
     /// [`crate::exit_arena`] on context-OUT.
@@ -470,8 +393,7 @@ impl ProcessHeap {
     /// Feature-gated and feature-agnostic for callers: with `unsafe-arena` OFF
     /// (the default build) the per-process region does not exist and this is a
     /// no-op, so the scheduler wiring is unconditional and the default build is
-    /// byte-identical. With the feature ON the install is inert until the S3b
-    /// flip teaches `cons_alloc` to consult the arena.
+    /// byte-identical.
     #[inline]
     pub fn install_arena(&mut self) {
         #[cfg(feature = "unsafe-arena")]
@@ -660,10 +582,10 @@ impl ProcessHeap {
 
     /// Minor GC from the complete `&mut`-slot [`Rootset`].
     ///
-    /// This is the live-VM entry point (C4 S0): roots are reached as
+    /// This is the live-VM entry point: roots are reached as
     /// in-place-rewritable slots, not cloned into a value snapshot. The
     /// structural-`=:=` liveness pass reads them through `roots.iter()`; the
-    /// later Cheney scan (S2/S3) rewrites them through `roots.slots_mut()`.
+    /// arena collector rewrites them through `roots.slots_mut()`.
     /// Behaviour is identical to [`gc_minor`][ProcessHeap::gc_minor] given the
     /// same set of root terms.
     pub fn gc_minor_roots(
@@ -864,7 +786,7 @@ impl ProcessHeap {
         stats
     }
 
-    /// Major GC from the complete `&mut`-slot [`Rootset`] (C4 S0). See
+    /// Major GC from the complete mutable-slot [`Rootset`]. See
     /// [`gc_minor_roots`][ProcessHeap::gc_minor_roots] for the slot rationale.
     pub fn gc_major_roots(
         &mut self,
@@ -1068,7 +990,7 @@ impl ProcessHeap {
         stats
     }
 
-    /// Hibernate from the complete `&mut`-slot [`Rootset`] (C4 S0). See
+    /// Hibernate from the complete mutable-slot [`Rootset`]. See
     /// [`gc_minor_roots`][ProcessHeap::gc_minor_roots] for the slot rationale.
     pub fn hibernate_roots(
         &mut self,

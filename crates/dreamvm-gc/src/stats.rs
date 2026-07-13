@@ -47,13 +47,11 @@ pub fn gc_cost(live_words: usize, resize_words: usize) -> usize {
 ///
 /// ## Interpreting the counters
 ///
-/// - `young_kept` / `old_kept`: terms that survived, counted by the
-///   generation they came FROM (provenance). Under minor GC, survivors are
-///   promoted to old; under major GC, all survivors are compacted into a
-///   fresh young generation and the old heap is discarded (OTP's
-///   `major_collection` shape), so these counters record origin, not
-///   destination.
-/// - `young_dropped` / `old_dropped`: terms that were not reachable
+/// - `young_kept` / `old_kept`: collector units that survived. The snapshot
+///   collector records exact source-generation provenance. Arena minor
+///   collection does too, but arena major collection currently derives the
+///   split from aggregate generation sizes; only its total is exact.
+/// - `young_dropped` / `old_dropped`: collector units that were not reachable
 ///   from the root set and were freed (their `Drop` impl runs).
 ///   `ResourceRef` terms among these trigger the registered drop hook
 ///   before their `Term` is dropped.
@@ -63,14 +61,14 @@ pub fn gc_cost(live_words: usize, resize_words: usize) -> usize {
 ///   histograms.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GcStats {
-    /// Number of young-generation terms that survived the collection.
+    /// Young-generation collector units that survived the collection.
     pub young_kept: usize,
-    /// Number of young-generation terms that were freed.
+    /// Young-generation collector units that were freed.
     pub young_dropped: usize,
-    /// Number of old-generation terms that survived a major collection
+    /// Old-generation collector units that survived a major collection
     /// (zero for minor collections).
     pub old_kept: usize,
-    /// Number of old-generation terms freed during a major collection
+    /// Old-generation collector units freed during a major collection
     /// (zero for minor collections).
     pub old_dropped: usize,
     /// Wall-clock time for the entire GC pass.
@@ -78,12 +76,12 @@ pub struct GcStats {
 }
 
 impl GcStats {
-    /// Total number of terms that survived the collection.
+    /// Total collector units that survived the collection.
     pub fn total_kept(&self) -> usize {
         self.young_kept + self.old_kept
     }
 
-    /// Total number of terms that were freed.
+    /// Total collector units that were freed.
     pub fn total_dropped(&self) -> usize {
         self.young_dropped + self.old_dropped
     }
@@ -97,9 +95,11 @@ impl GcStats {
     /// (`erts/emulator/beam/erl_gc.c:962` `BUMP_REDS(p, reds)` after
     /// `garbage_collect`).
     ///
-    /// `live_words` is taken as [`total_kept`](Self::total_kept) -- the
-    /// terms that survived into the next generation, the DREAM analogue of
-    /// OTP's post-GC `size_after`. `resize_words` is 0: DREAM's collector
+    /// `live_words` is currently approximated by
+    /// [`total_kept`](Self::total_kept). The snapshot collector counts
+    /// top-level terms; the arena collector counts cons cells, not the two words
+    /// in each cell, and neither includes boxed payload words. `resize_words`
+    /// is 0: DREAM's collector
     /// reclaims into a fresh region rather than performing OTP's separate
     /// `grow_new_heap`/`adjust_after_fullsweep` resize-move, so there is no
     /// distinct resize-word count to charge (design:

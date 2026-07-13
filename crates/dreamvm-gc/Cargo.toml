@@ -8,13 +8,10 @@ description = "Generational copying GC, stop-the-world, per-process; BEAM-defaul
 
 [features]
 default = []
-# ADR 0009 perf gate (C4 copying collector, S2): compiles the `collector`
-# module -- the isolated Cheney copying kernel (`Region` / `evacuate` / the
-# two-cursor scan / `bulk_reclaim`) built on `dreamvm-term`'s `arena_kernel`
-# raw-cons primitives. Default OFF; ISOLATED and NOT yet wired to the live GC
-# (that is the S3 ownership flip). Enabling it relaxes the crate from
-# `forbid(unsafe_code)` to `deny` + the single `#[allow(unsafe_code)] mod
-# collector`. See `docs/design/c4-copying-collector.md` (S2).
+# The live Cheney collector over per-process bump regions. This crate keeps the
+# feature off by default; the `dreamvm` facade enables it in its default build.
+# Enabling it forwards the matching term representation feature and permits the
+# two audited unsafe boundaries described below. See ADR 0009.
 unsafe-arena = ["dreamvm-term/unsafe-arena"]
 
 [dependencies]
@@ -28,12 +25,12 @@ name = "gc_pause"
 harness = false
 
 # The workspace default is `unsafe_code = "forbid"`. Under `unsafe-arena` this
-# crate compiles the `collector` module, the C4 copying-collector S2 Cheney
-# kernel -- an audited `#[allow(unsafe_code)]` module behind the feature gate.
+# crate compiles the live Cheney collector, an audited
+# `#[allow(unsafe_code)]` module behind the feature gate.
 # A crate cannot both inherit `[lints] workspace = true` and override
 # `unsafe_code`, so the workspace rust lints are inlined here with `unsafe_code
-# = "deny"` (the audited-kernel posture ADR 0013 section 4 / ADR 0009 establish
-# for `dreamvm-term`). The collector module and `ProcessHeap::young_arena`
+# = "deny"` (the audited-kernel posture established by ADRs 0009 and 0013).
+# The collector module and `ProcessHeap::young_arena`
 # boundary are the only locally allowed unsafe code. Keep in sync with
 # `[workspace.lints.rust]` in the root Cargo.toml.
 [lints.rust]

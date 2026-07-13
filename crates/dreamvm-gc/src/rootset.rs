@@ -12,29 +12,22 @@
 //!
 //! # Why `&mut` slots, not value clones
 //!
-//! The current structural-`=:=` collector only *reads* roots (it tests young
-//! terms for `=:=` against the root set). It could take values. But the
-//! copying collector (C4 S2/S3) must **rewrite** each root slot with the
-//! relocated to-space pointer after evacuating its cell. Structuring the
-//! rootset as `&mut Term` slots now -- ahead of the Cheney scan -- means the
-//! later flip rewrites roots through these same slots with no further
-//! plumbing change. It also eliminates the deep-spine value snapshot the old
-//! root-gathering built on every collection (a fresh `Vec<Term>` cloning every
-//! live list spine), which is the immediate, measurable S0 win.
+//! The snapshot collector reads roots for structural liveness. The arena
+//! collector evacuates cons cells and rewrites each root with its relocated
+//! pointer. One mutable-slot shape supports both implementations without
+//! cloning a live term graph merely to describe the roots.
 //!
 //! # Completeness is a correctness invariant
 //!
-//! Under the structural-`=:=` model an incomplete rootset was masked: a term
-//! reachable only from (say) the mailbox happened to compare `=:=`-equal to a
-//! register root often enough that the omission did not surface. Under a
-//! tracing collector an omitted root is a use-after-free, so the rootset MUST
-//! be complete. [`Rootset`] is built from the full OTP root set:
+//! Under a tracing collector an omitted root can become a use-after-free after
+//! from-space is reclaimed. The scheduler must include every process-resident
+//! heap-bearing term. The common roots include:
 //!
-//! - the X registers (live extent),
-//! - the Y stack / call-stack frames (live extent),
+//! - the X registers and Y stack,
 //! - the process dictionary (key and value slots),
 //! - the on-heap message queue (mailbox),
-//! - the caught-stacktrace term (OTP `c_p->ftrace`).
+//! - caught stacktrace and exception terms,
+//! - parked continuations and pending runtime terms.
 //!
 //! OTP's `setup_rootset` additionally lists `seq_trace_token`,
 //! `group_leader`, and `parent`. In DREAM these are *identity* values
@@ -53,10 +46,8 @@ use dreamvm_term::Term;
 /// consumed by the collection, and dropped before the borrows are needed
 /// elsewhere.
 ///
-/// The slots are `&mut` so the copying collector (C4 S2/S3) can rewrite each
-/// root's tagged pointer in place after relocating its cell. The current
-/// structural-`=:=` collector only reads them; the mutability is the seam the
-/// later Cheney scan needs, structured now so the flip is local.
+/// The snapshot collector reads these slots; the arena collector rewrites each
+/// tagged pointer in place after relocating its cell.
 pub struct Rootset<'a> {
     slots: Vec<&'a mut Term>,
 }
@@ -103,11 +94,10 @@ impl<'a> Rootset<'a> {
 
     /// Iterate the roots as the `&mut Term` slots they are.
     ///
-    /// This is the in-place-rewrite seam the copying collector needs: after
+    /// This is the in-place-rewrite seam the arena collector uses: after
     /// evacuating a slot's cell to to-space, the collector overwrites the slot
-    /// with the re-tagged to-space pointer through this `&mut`. Unused by the
-    /// current structural collector (which only reads); present so S2/S3 wire
-    /// through it with no signature change.
+    /// with the re-tagged to-space pointer through this `&mut`. The snapshot
+    /// collector only reads roots through [`iter`](Self::iter).
     pub fn slots_mut(&mut self) -> impl Iterator<Item = &mut &'a mut Term> {
         self.slots.iter_mut()
     }
