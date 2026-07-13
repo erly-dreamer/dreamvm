@@ -651,7 +651,13 @@ means isolation is incomplete).
   FAST, not CORRECT; bytecode swapping via DREAM_OTP_ROOT already
   exists and is gated by the same validation coupling.
 - **[Deployment]** WASM / embedded / unikernel deployment targets -- a Rust BEAM VM could target these in the beyond-BEAM era; parked, not declined.
-- **[Stdlib]** Collapse the duplicated dist-leg sequence: `serve_on_demand_dist_step` (`daemon_cmd.rs`) inlines the same accept/flush/poll/disconnect legs as `run_until_signal`; extract a shared `serve_dist_step(node, scheduler)` when a clean acceptance gate (liveview + multi-node Phoenix) is available to re-validate the daemon loop. See `b1-net-kernel-start-on-demand-dist.md`.
+- **[Stdlib]** Collapse the duplicated distribution serve step.
+  `serve_on_demand_dist_step` in `dreamvm-cli/src/daemon_cmd.rs` repeats the
+  accept, ordered outbound flush, peer poll, disconnect, node-pool update, and
+  accept-join work in `run_until_signal`. Extract a shared
+  `serve_dist_step(node, scheduler)` only with LiveView and multi-node Phoenix
+  acceptance coverage that can detect ordering or lifecycle regressions in the
+  daemon path.
 - **[Substrate]** Boot-driver "retry on Drained" special-case accretion: the synchronous boot driver (`boot_executor`/`drive_until_exit`) answers "quiescent vs waiting on external IO/timers" with an ad-hoc, growing retry-on-`Drained` list (trap futures, sockets, ports, receive-timer); a unified "any process parked on an unresolved external condition -> not done" predicate is cleaner. Cleanliness-only (not a bug).
 - **[Crate-org]** Finish the physical `dreamvm-sched` crate split after the
   native-process compile boundary establishes the right process-kernel and

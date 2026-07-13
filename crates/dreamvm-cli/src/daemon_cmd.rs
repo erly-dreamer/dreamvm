@@ -3171,7 +3171,7 @@ async fn run_node(
     // bound, and `run_until_signal` services the parked connect on its next
     // iteration. (Mirrors the `-user` deferral landed for default-dist
     // `peer:start_link` boot-concurrency.)
-    // B1: seed the configured cookie (`-setcookie` / `ERL_COOKIE` / `dream.toml`)
+    // Seed the configured cookie (`-setcookie` / `ERL_COOKIE` / `dream.toml`)
     // into the cookie store now, BEFORE the shim runs, so an on-demand
     // `net_kernel:start` from a boot-eval expression authenticates with it --
     // matching OTP, which remembers `-setcookie` and applies it when
@@ -3214,7 +3214,7 @@ async fn run_node(
         }
     }
 
-    // B1: distribution brought up on-demand by a `net_kernel:start/1,2` issued
+    // Distribution brought up on-demand by a `net_kernel:start/1,2` issued
     // from a synchronous boot-eval expression (`-eval`/`-s`/`-run`/escript). The
     // shim's drain hook populates this; it is then handed to the post-shim
     // idle/serve loop so a non-halting `-noshell` node keeps distribution alive
@@ -5312,7 +5312,7 @@ fn run_erl_shim_inner(
         instructions,
     };
 
-    // B1: install the on-demand `net_kernel:start` drain hook so a boot-eval
+    // Install the on-demand `net_kernel:start` drain hook so a boot-eval
     // expression that calls `net_kernel:start/1,2` directly (the boot driver
     // traps inline) brings distribution up + resolves rather than hanging. The
     // hook captures `on_demand_dist` (handed back to the idle/serve loop so a
@@ -8341,7 +8341,7 @@ async fn drive_scheduler_until_signal(
             // call `begin_shutdown_drain` exactly once.
             let mut teardown_started = false;
 
-            // B1: on-demand distribution. `None` until a BEAM `net_kernel:start`
+            // On-demand distribution. `None` until a BEAM `net_kernel:start`
             // brings it up; `Some` thereafter for the process lifetime. While
             // `None` the activation drain below is an empty-Vec no-op, so the
             // reduction batch stays byte-identical for code that never starts
@@ -8409,7 +8409,7 @@ async fn drive_scheduler_until_signal(
                     }
                     teardown_started = true;
                 }
-                // B1: drain pending `net_kernel:start` requests (usually empty --
+                // Drain pending `net_kernel:start` requests (usually empty --
                 // one Mutex lock + mem::take of an empty Vec) and, once active,
                 // drive one distribution serving step. None-guarded by
                 // construction: code that never calls `net_kernel:start` leaves
@@ -9463,7 +9463,7 @@ async fn handle_accept_join(
 }
 
 // ---------------------------------------------------------------------------
-// B1: on-demand distribution via `net_kernel:start/1,2`
+// On-demand distribution via `net_kernel:start/1,2`
 // ---------------------------------------------------------------------------
 
 /// On-demand distribution state brought up by a BEAM `net_kernel:start` call.
@@ -9506,7 +9506,7 @@ fn resolve_on_demand_cookie() -> String {
 /// Re-stamps ONLY the BIF-observable identity (`is_alive` / `node()` /
 /// `creation`), never `pid_gen` -- matching the daemon (`pid_gen` stays
 /// `nonode@nohost`; `LocalNodeIdentity` rewrites wire identity at the send
-/// boundary). See `docs/design/b1-net-kernel-start-on-demand-dist.md`.
+/// boundary).
 async fn bring_up_on_demand_dist(
     scheduler: &mut Scheduler,
     req: &dreamvm_bif_erlang::NetKernelStartReq,
@@ -9658,15 +9658,15 @@ fn pump_on_demand_dist_boot(
     progressed
 }
 
-/// Drive one distribution serving step for an on-demand node (B1).
+/// Drive one distribution serving step for an on-demand node.
 ///
 /// DUPLICATES the per-iteration dist body of [`run_until_signal`] (accept
 /// detach, the ordered `flush_pending_dist_*` block, `poll_all`, the disconnect
 /// drain, the node-pool snapshot update, accept-join). The duplication is
-/// deliberate: the daemon serve loop stays byte-untouched so this on-demand path
-/// needs no acceptance-gate re-validation. See the B1 backlog follow-up:
-/// collapse both copies into a shared `serve_dist_step` when a clean acceptance
-/// gate is available.
+/// deliberate: the daemon serve loop stays unchanged so this on-demand path
+/// does not risk its ordering and lifecycle behavior. The backlog tracks
+/// collapsing both copies into a shared `serve_dist_step` once the daemon path
+/// has suitable acceptance coverage.
 async fn serve_on_demand_dist_step(dist: &mut OnDemandDist, scheduler: &mut Scheduler) {
     // Off-tick accept: detach the acceptor and run ONE handshake on its own task.
     if dist.accept_task.is_none()
@@ -9700,8 +9700,8 @@ async fn serve_on_demand_dist_step(dist: &mut OnDemandDist, scheduler: &mut Sche
 
     // Poll every peer once, pushing inbound dist events onto the scheduler inbox.
     let dist_inbox = scheduler.dist_inbox_sender();
-    // Drain `busy_dist_port` suspends the send flush recorded (mirrors
-    // run_until_signal; the B1 on-demand duplicate of that path).
+    // Drain `busy_dist_port` suspends the send flush recorded, matching
+    // `run_until_signal`.
     node.drain_busy_dist_suspends(&dist_inbox);
     // Accumulating producer backstop: try_flush every peer + reconcile the
     // watermark before draining resumes (mirrors run_until_signal).

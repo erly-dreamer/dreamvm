@@ -1,28 +1,18 @@
-//! Differential test (B1): on-demand `net_kernel:start/1,2`.
+//! Differential tests for on-demand `net_kernel:start/1,2`.
 //!
 //! A non-distributed node (started with NO `-sname`/`-name`) that calls
 //! `net_kernel:start([Name, shortnames])` must bring DREAM's own distribution
 //! listener up on-demand and return `{ok, Pid}`, with `node()` becoming
 //! `Name@<host>`, `is_alive()` becoming `true`, and `nodes()` staying `[]`
-//! (no second node) -- matching OTP 29 exactly. Today's deliberate
-//! `prim_inet:open` stub makes the BEAM-native programmatic dist-start path
-//! crash `{error, eafnosupport}` / `nodistribution`; B1 intercepts
-//! `net_kernel:start/1,2` and drives the bring-up from the scheduler drive loop.
+//! (no second node), matching OTP 29. The interpreter traps the caller while
+//! the scheduler's drive loop brings up and serves distribution.
 //!
-//! ## Why the DREAM eval spawns a process
+//! ## Call sites covered
 //!
-//! DREAM runs a `-eval` boot expression inside the boot executor
-//! (`BootExecutor::drive_until_exit`), which itself runs inside
-//! `runtime.block_on(run_node(..))`. The on-demand bring-up is async (binds a
-//! listener, registers with EPMD) and is driven by `drive_scheduler_until_signal`
-//! -- the scheduler drive loop that runs AFTER the boot eval returns. A
-//! `net_kernel:start` called from the boot-eval expression *itself* would trap
-//! before that loop exists. So the test triggers it from a spawned process
-//! (the common real shape: application code / a worker / the shell), which the
-//! drive loop runs and whose trap the drive loop resolves. The OBSERVABLE
-//! result is identical to OTP; only the trigger site differs, due to DREAM's
-//! boot-eval architecture. OTP's `-eval` runs in the `init` process, which can
-//! block on the start directly, so the OTP reference calls it inline.
+//! The suite covers calls from an ordinary spawned process and calls made
+//! directly by the synchronous boot expression. The latter exercises the boot
+//! executor's idle hook and the handoff of live distribution state to the
+//! long-running drive loop.
 //!
 //! ## EPMD isolation
 //!
@@ -213,7 +203,7 @@ fn net_kernel_start_brings_up_distribution_matching_otp() {
     let expected = format!("{{true,n1@{otp_host},true,[]}}");
     assert_eq!(
         dream, expected,
-        "B1: on-demand net_kernel:start must bring up the listener + identity \
+        "on-demand net_kernel:start must bring up the listener + identity \
          matching OTP.\n  OTP host: {otp_host}\n  expected: {expected}\n  DREAM:    {dream}"
     );
 }
@@ -263,19 +253,19 @@ fn net_kernel_second_start_reports_already_started() {
     // {error, {already_started, Pid}} where Pid is the live net_kernel.
     assert!(
         dream.starts_with("{true,{error,{already_started,<") && dream.ends_with(">}}}"),
-        "B1: a second net_kernel:start must report {{error,{{already_started,Pid}}}}; \
+        "a second net_kernel:start must report {{error,{{already_started,Pid}}}}; \
          got {dream:?}"
     );
 }
 
 // ---------------------------------------------------------------------------
-// Case 3: pre-start local pids retag to the started node name (residual 3).
+// Case 3: pre-start local pids retag to the started node name.
 //
 // A pid minted BEFORE net_kernel:start carries the non-distributed identity;
 // after the node comes up, OTP's `node/1` of that pre-start pid reports the
 // started name (OTP tags local pids with a node *index* and updates index 0's
 // name on start, so the retag is observable without rewriting the pid). DREAM
-// keeps the pid generator at `nonode@nohost` for locality (B1), so `node/1`
+// keeps the pid generator at `nonode@nohost` for locality, so `node/1`
 // resolves the sentinel against the seeded live node to match OTP. This case
 // captures a pre-start pid (`P0`) and the worker's own pre-start `self()`, then
 // asserts both report the started name after the start, byte-matching OTP.
@@ -350,7 +340,7 @@ fn net_kernel_start_retags_pre_start_local_pids() {
     let expected = format!("{{n3@{otp_host},n3@{otp_host}}}");
     assert_eq!(
         dream, expected,
-        "B1 residual 3: node/1 of a pre-start local pid must retag to the started \
+        "node/1 of a pre-start local pid must retag to the started \
          name after net_kernel:start.\n  expected: {expected}\n  DREAM:    {dream}"
     );
 }
@@ -436,7 +426,7 @@ fn net_kernel_start_from_boot_eval_directly_matches_otp() {
     let expected = format!("{{true,d1@{otp_host},true,[]}}");
     assert_eq!(
         dream, expected,
-        "B1: a DIRECT boot-eval net_kernel:start must bring up the listener + \
+        "a direct boot-eval net_kernel:start must bring up the listener + \
          identity matching OTP, not hang.\n  expected: {expected}\n  DREAM:    {dream}"
     );
 }
@@ -484,8 +474,8 @@ fn net_kernel_start_from_boot_eval_pings_otp_peer() {
         .unwrap_or_else(|| panic!("OTP reference produced no HOST= line; got {host_out:?}"))
         .to_string();
 
-    let cookie = "b1pingcookie";
-    let peer_node = format!("b1peer@{host}");
+    let cookie = "ondemandcookie";
+    let peer_node = format!("ondemandpeer@{host}");
 
     // Start a real OTP peer that stays alive for the test, registered on the
     // private epmd with the shared cookie. Reaped on drop.
@@ -520,7 +510,7 @@ fn net_kernel_start_from_boot_eval_pings_otp_peer() {
         .unwrap_or_else(|| panic!("OTP reference produced no OTP= line; got {otp_out:?}"))
         .to_string();
     assert!(
-        otp.starts_with("{pong,") && otp.contains("b1peer@"),
+        otp.starts_with("{pong,") && otp.contains("ondemandpeer@"),
         "OTP reference must ping the peer ({{pong, [peer]}}); got {otp:?}"
     );
 
@@ -550,7 +540,7 @@ fn net_kernel_start_from_boot_eval_pings_otp_peer() {
     });
     assert_eq!(
         dream, otp,
-        "B1: a DIRECT boot-eval net_kernel:start + net_adm:ping must reach the OTP \
+        "a direct boot-eval net_kernel:start + net_adm:ping must reach the OTP \
          peer matching OTP.\n  OTP:   {otp}\n  DREAM: {dream}"
     );
 }

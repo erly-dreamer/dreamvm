@@ -776,7 +776,7 @@ pub fn bif_node_1(term: Term) -> Result<Term, Exception> {
     // Mirror `node/0` and `term_to_binary`'s pid-rewrite: a locally-minted
     // term carries the `nonode@nohost` sentinel even after an on-demand
     // `net_kernel:start` (the pid generator stays `nonode@nohost` so existing
-    // local pids keep `home_is_local` locality, B1), while the live node atom
+    // local pids keep `home_is_local` locality), while the live node atom
     // carries the started name. Resolve the sentinel against the seeded live
     // node so `node(LocalPid)` reflects the started name, matching OTP's
     // local-pid retag. When distribution is not started `live_node` is absent

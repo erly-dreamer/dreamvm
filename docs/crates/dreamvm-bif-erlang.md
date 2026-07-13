@@ -1522,12 +1522,21 @@ Added as part of the v0.6 BIF surface gap-fill pass.
   with `-name` / `-sname` (i.e. the per-VM `IS_ALIVE_OVERRIDE` flag
   was set at daemon boot via `seed_node_alive(true)`). Returns `false`
   for non-distributed nodes.
-- `net_kernel:start/1,2` interception -- queues on-demand distribution bring-up
-  in the current VM's typed `NetKernelStartQueue` and traps on that request's
-  oneshot reply. The boot idle hook and long-running scheduler drive loop drain
-  the same explicit queue. There is no process-global fallback: independent
-  local VMs cannot consume or answer one another's starts, while sibling
-  schedulers share their VM's queue.
+- `net_kernel:start/1,2` interception -- starts distribution for a VM that
+  booted without `-name` or `-sname`. The interpreter queues the request in the
+  current VM's typed `NetKernelStartQueue` and traps until the CLI-owned drive
+  loop binds the listener, registers the native `net_kernel` host, updates the
+  VM's live node identity, and replies with `{ok, Pid}`. The boot executor uses
+  the same queue, so a start called directly from `-eval`, `-s`, `-run`, or an
+  escript can complete before the long-running drive loop takes over. There is
+  no process-global fallback: independent VMs cannot consume or answer one
+  another's starts, while sibling schedulers share their VM's queue.
+- `erlang:node/0,1` after on-demand distribution -- `node/0` reads the live VM
+  identity. `node/1` resolves the `nonode@nohost` sentinel on locally minted
+  pids, ports, and references through that identity, so values created before
+  `net_kernel:start/1,2` report the started node name as they do on OTP. The pid
+  generator keeps the sentinel internally for local process routing; wire and
+  serialization boundaries perform the corresponding local-identity rewrite.
 - `erlang:disconnect_node/1` -- returns `ignored` for any atom
   argument (OTP's return value when distribution is not running).
   Logs a warning. See *Deferred* below.

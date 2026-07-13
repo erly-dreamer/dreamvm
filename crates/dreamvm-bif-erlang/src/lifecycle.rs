@@ -1210,7 +1210,7 @@ pub fn bif_dreamvm_dist_connect_node(node: Term) -> Result<NativeOutcome, Except
 }
 
 // ---------------------------------------------------------------------------
-// net_kernel:start/1,2 -- on-demand distribution bring-up (B1)
+// net_kernel:start/1,2 -- on-demand distribution bring-up
 // ---------------------------------------------------------------------------
 
 /// A pending `net_kernel:start/1,2` request queued by the `net_kernel:start`

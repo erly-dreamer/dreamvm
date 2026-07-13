@@ -944,8 +944,8 @@ fn drive_until_exit(
                 return DriveOutcome::HaltRequested(code);
             }
             RunResult::Drained => {
-                // B1: on-demand `net_kernel:start` bring-up. The idle hook is
-                // supplied only by the non-daemon `dream erl` boot path; it
+                // On-demand `net_kernel:start` bring-up. The idle hook is
+                // supplied only by the non-daemon `dreamvm erl` boot path; it
                 // drains the `net_kernel:start` request queue, brings DREAM's
                 // own distribution up, and serves one dist step. A
                 // `net_kernel:start` issued from the boot-eval expression itself

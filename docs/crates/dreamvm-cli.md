@@ -149,6 +149,29 @@ host, while `external` requires a separately managed EPMD. `ERL_DIST_PORT`
 bypasses EPMD. These are orchestration policies; they do not make the CLI the
 owner of the EPMD wire protocol.
 
+### On-demand distribution
+
+A VM started without `-name` or `-sname` can become distributed when BEAM code
+calls `net_kernel:start/1,2`. The interpreter traps the caller and queues a
+request in that VM's registries. The CLI drive loop owns the asynchronous part:
+it qualifies the node name, resolves the configured or default cookie, starts
+or reuses EPMD, binds the distribution listener, installs the native
+`net_kernel` host, and resumes the caller with `{ok, Pid}`.
+
+The boot executor drains the same queue through an idle hook. This lets a
+`net_kernel:start/1,2` call made directly by `-eval`, `-s`, `-run`, or an
+escript finish before the long-running drive loop begins. If the node remains
+alive afterward, the resulting distribution state is handed to that loop and
+served for the rest of the VM lifetime.
+
+The drive loop seeds the cookie, live node name, and alive state immediately
+before binding the listener, then records the assigned creation and resumes the
+caller only after the listener is ready. Locally minted identities retain their
+internal `nonode@nohost` stamp for process routing; `node/1`, ETF serialization,
+and the distribution encoder resolve that stamp to the live node name at
+observable boundaries. See the
+[on-demand distribution differential](../../crates/dreamvm-cli/tests/dream_net_kernel_start_diff.rs).
+
 The daemon and cluster probes create their Tokio runtimes at the application
 edge. Foundation and runtime crates remain independent of that executor
 choice. A BIF body must never block one of these scheduler threads with

@@ -348,7 +348,7 @@ fn bif_node_0(_caller: &Pid, table: &mut ProcessTable) -> Result<Term, Exception
     // OTP `node/0` returns `erts_this_node->name`. DREAM seeds the live node
     // atom on the per-VM registries when distribution starts -- both on the
     // daemon boot path (alongside `Scheduler::with_node`, so the seeded value
-    // equals `local_node()`) and on the on-demand `net_kernel:start` path (B1).
+    // equals `local_node()`) and on the on-demand `net_kernel:start` path.
     // In the on-demand case the pid generator stays `nonode@nohost` (so existing
     // local pids keep their locality under `home_is_local`), while the live node
     // atom carries the started name. Prefer the seeded live node; fall back to

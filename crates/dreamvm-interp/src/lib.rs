@@ -16117,7 +16117,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if module_name != "net_kernel" {
             return None;
         }
-        // B1: on-demand `net_kernel:start/1,2`. A non-distributed node calling
+        // On-demand `net_kernel:start/1,2`. A non-distributed node calling
         // `net_kernel:start([Name, NameDomain])` (or the `start(Name, #{...})`
         // map form) must bring DREAM's own distribution listener up on-demand and
         // resolve `{ok, Pid}` matching OTP. The intercept parses the args, guards
@@ -16142,7 +16142,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Some(self.finish_intercept_value(result, is_tail))
     }
 
-    /// B1: the `net_kernel:start/1,2` on-demand-distribution arm.
+    /// The `net_kernel:start/1,2` on-demand-distribution arm.
     ///
     /// Returns `Some(step)` when the call was handled (either a synchronous
     /// `{error, {already_started, Pid}}` via the no-collide guard, or a trap
