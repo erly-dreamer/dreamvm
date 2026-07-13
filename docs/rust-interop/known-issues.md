@@ -10,7 +10,34 @@ not keep resolved items.
 
 ## Correctness defects
 
+### Rust supervisor shutdown can leave live children behind
+
+When restart intensity or `auto_shutdown` stops a Rust-authored supervisor, the
+bridge exits the supervisor pid without first terminating its surviving
+children. This differs from an OTP supervisor shutdown and can orphan work that
+the caller reasonably expects the tree to own.
+
+The Rust authoring facade exposes only `one_for_one` while this lifecycle is
+repaired. `one_for_all` and `rest_for_one` were removed after behavioral tests
+showed that group restarts did not complete through the bridge;
+`simple_one_for_one` also lacked dynamic-child operations.
+
+Owner: Rust supervision lifecycle in the
+[interop backlog](../process/backlog.md#1-the-interop-buildout).
+
 ## Missing runtime mechanisms
+
+### Rust supervisor startup does not await its initial children
+
+`Node::spawn_supervisor` waits until the supervisor process is installed, then
+returns while the drive task starts its initial children asynchronously. A
+child init failure therefore cannot be reported by that call even though the
+public error type names a tree start failure. Runtime start causes that do
+reach `SpecError::StartFailed` are rendered into a `String`, which also loses
+their typed source chain.
+
+Owner: Rust supervision lifecycle and public error cleanup in the
+[interop backlog](../process/backlog.md#1-the-interop-buildout).
 
 ### `AwaitMailbox` is call-through, not native suspend-and-resume
 

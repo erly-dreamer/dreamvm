@@ -190,6 +190,17 @@ Current quality-of-life candidates:
   in-scheduler native call path described by the `AwaitMailbox` issue; and
   complete the remaining process-home eval and lifecycle effects without
   exposing scheduler-owned state to host tasks.
+- **Rust supervision lifecycle.** The authoring facade now exposes only the
+  `one_for_one` behavior the DREAM bridge actually completes. Restore
+  `one_for_all` and `rest_for_one` only after group restarts progress through
+  child exits and are covered behaviorally; add explicit dynamic-child
+  operations before restoring `simple_one_for_one`. Before widening the
+  surface, make supervisor startup acknowledge settled initial children,
+  terminate every surviving child when intensity or `auto_shutdown` stops the
+  tree, and preserve typed spawn/init causes instead of rendering them into
+  `SpecError::StartFailed { reason: String }`. Keep scheduler-level
+  `ChildFactory`, `Scheduler`, and raw start functions out of the application
+  facade while doing this.
 - **Reusable distribution composition.** Move node identity, EPMD and listener
   setup, distribution polling and queue drains, reconnects, and shutdown behind
   host-runtime before adding named distributed `DreamConfig` or an in-process
