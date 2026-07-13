@@ -5,9 +5,12 @@
 //! table into child-port environments. DREAM follows the same boundary for
 //! each VM instance: [`EnvStore::from_host`] samples the host once at VM
 //! construction, and all later reads and writes stay in the owned table.
-//! DREAM never mutates the process C `environ`.
+//! DREAM never mutates the process C `environ`. The term model currently holds
+//! UTF-8 strings, so host entries whose key or value is not Unicode are skipped
+//! rather than making VM boot panic.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::sync::RwLock;
 
 /// Ordered environment variables owned by one VM.
@@ -20,7 +23,15 @@ impl EnvStore {
     /// Sample the host process environment into a fresh VM table.
     #[must_use]
     pub fn from_host() -> Self {
-        Self::from_pairs(std::env::vars())
+        Self::from_host_pairs(std::env::vars_os())
+    }
+
+    fn from_host_pairs(pairs: impl IntoIterator<Item = (OsString, OsString)>) -> Self {
+        Self::from_pairs(
+            pairs.into_iter().filter_map(|(key, value)| {
+                Some((key.into_string().ok()?, value.into_string().ok()?))
+            }),
+        )
     }
 
     /// Construct a table from explicit pairs.
@@ -78,6 +89,7 @@ impl Default for EnvStore {
 #[cfg(test)]
 mod tests {
     use super::EnvStore;
+    use std::ffi::OsString;
 
     #[test]
     fn stores_are_independent_and_sorted() {
@@ -107,5 +119,25 @@ mod tests {
     fn fresh_store_samples_host_environment() {
         let store = EnvStore::from_host();
         assert_eq!(store.get("PATH"), std::env::var("PATH").ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_snapshot_skips_non_unicode_pairs() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let store = EnvStore::from_host_pairs([
+            (OsString::from("VISIBLE"), OsString::from("yes")),
+            (
+                OsString::from_vec(vec![b'B', 0xff]),
+                OsString::from("hidden"),
+            ),
+            (
+                OsString::from("ALSO_HIDDEN"),
+                OsString::from_vec(vec![0xff]),
+            ),
+        ]);
+
+        assert_eq!(store.snapshot(), vec![("VISIBLE".into(), "yes".into())]);
     }
 }

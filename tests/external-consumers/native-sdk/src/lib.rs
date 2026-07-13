@@ -26,6 +26,18 @@ pub fn configure_profiles(otp: &'static [u8], elixir: &'static [u8]) -> [DreamCo
     ]
 }
 
+/// Every BEAM environment source is available through the one-dependency SDK.
+pub fn configure_environments() -> Result<[DreamConfig; 3], BeamEnvironmentError> {
+    Ok([
+        DreamConfig::new().beam_environment(BeamEnvironment::host_snapshot()),
+        DreamConfig::new().beam_environment(BeamEnvironment::empty()),
+        DreamConfig::new().beam_environment(BeamEnvironment::from_pairs([
+            ("APP_MODE", "test"),
+            ("LANG", "C"),
+        ])?),
+    ])
+}
+
 #[derive(Clone, Debug, Decode, Encode, Request)]
 #[term(tuple)]
 #[reply(Pong)]

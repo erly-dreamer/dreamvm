@@ -144,17 +144,19 @@ pub mod embed {
     //! **Stability: experimental.** See the embedding guide for the current
     //! single-node limits.
     //!
-    //! [`Dream::start`] boots a VM on your config ([`DreamConfig::new`],
-    //! with `tokio_handle`, `thread_ceiling`, and `shutdown_timeout` builders), [`Dream::node`]
-    //! hands you the typed [`Node`](crate::process::Node) door, and
+    //! [`Dream::start`] boots a VM on your config ([`DreamConfig::new`], with
+    //! builders for runtime ownership, [`BeamEnvironment`], process limits, and
+    //! shutdown), [`Dream::node`] hands you the typed
+    //! [`Node`](crate::process::Node) door, and
     //! [`Dream::stop`] runs the bounded application drain and reports a
     //! [`ShutdownOutcome`]. The 14-embedding spelling
     //! `dreamvm::Dream` resolves HERE (the SDK is the embedder's one
     //! dependency); the type's home crate is layering-derived
     //! (`docs/crates/dreamvm-host-runtime.md`).
     pub use dreamvm_host_runtime::{
-        ApplicationBundle, ApplicationBundleError, BootError, Dream, DreamConfig,
-        EmbeddedApplication, RuntimeBundle, RuntimeBundleError, RuntimeProfile, ShutdownOutcome,
+        ApplicationBundle, ApplicationBundleError, BeamEnvironment, BeamEnvironmentError,
+        BootError, Dream, DreamConfig, EmbeddedApplication, RuntimeBundle, RuntimeBundleError,
+        RuntimeProfile, ShutdownOutcome,
     };
 }
 
@@ -347,8 +349,9 @@ pub mod prelude {
     };
     pub use crate::config::{AppEnvError, AppEnvHost, app_env};
     pub use crate::embed::{
-        ApplicationBundle, ApplicationBundleError, BootError, Dream, DreamConfig,
-        EmbeddedApplication, RuntimeBundle, RuntimeBundleError, RuntimeProfile, ShutdownOutcome,
+        ApplicationBundle, ApplicationBundleError, BeamEnvironment, BeamEnvironmentError,
+        BootError, Dream, DreamConfig, EmbeddedApplication, RuntimeBundle, RuntimeBundleError,
+        RuntimeProfile, ShutdownOutcome,
     };
     pub use crate::env::{BifEnv, CanSuspend, Env, IsSuspendable, NoSuspend, Pole};
     pub use crate::imports::{ImportError, beam_module};

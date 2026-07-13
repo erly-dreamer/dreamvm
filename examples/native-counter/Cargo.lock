@@ -706,6 +706,7 @@ dependencies = [
  "dreamvm-loader",
  "dreamvm-logging",
  "dreamvm-persistent-term",
+ "dreamvm-resources",
  "dreamvm-sched",
  "dreamvm-term",
  "erly-symbols",

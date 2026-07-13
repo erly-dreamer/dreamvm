@@ -57,6 +57,7 @@ dreamvm-ir = { path = "../dreamvm-ir" }
 dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-logging = { path = "../dreamvm-logging" }
 dreamvm-persistent-term = { path = "../dreamvm-persistent-term" }
+dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-sched = { path = "../dreamvm-sched" }
 dreamvm-term = { path = "../dreamvm-term" }
 erly-symbols = { workspace = true }

@@ -849,6 +849,23 @@ impl Scheduler {
         Self::build(atom_table, bif_table, None, Some(logging_backend), None)
     }
 
+    /// Construct a scheduler with VM-owned logging and environment state.
+    #[doc(hidden)]
+    pub fn with_logging_backend_and_environment(
+        atom_table: AtomTable,
+        bif_table: BifTable,
+        logging_backend: Arc<dreamvm_logging::Backend>,
+        environment: Arc<dreamvm_resources::env_store::EnvStore>,
+    ) -> Self {
+        Self::build(
+            atom_table,
+            bif_table,
+            None,
+            Some(logging_backend),
+            Some(environment),
+        )
+    }
+
     /// Construct a scheduler with an explicitly curated VM environment.
     ///
     /// Tests and embedding layers use this to provide an empty or curated

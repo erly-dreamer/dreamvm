@@ -72,10 +72,13 @@ cooperate through the fiber receive, sleep, send, and call operations.
   with `DreamConfig::tokio_handle`.
 - `DreamConfig::erl_libs` adds OTP-style library roots to the lazy-load code
   path. It makes modules reachable; it does not start OTP applications.
-- `DreamConfig::application_bundle` installs the same immutable, validated
-  application payload handle used by generated CLI binaries. Its virtual
-  `ebin` path and `priv` files are available to lazy loading without
-  process-global bundle state; it likewise does not start the application.
+- `DreamConfig::runtime_bundle` installs the same immutable runtime and
+  application payload used by generated CLI binaries. Its virtual `ebin` paths
+  and `priv` files are available to lazy loading without process-global bundle
+  state; it likewise does not start applications.
+- `DreamConfig::beam_environment` selects a one-time host snapshot, an empty
+  environment, or a validated explicit replacement. BEAM `os:*` mutations and
+  child ports share the VM-owned store; Rust `std::env` remains process-global.
 - `DreamConfig::thread_ceiling` bounds concurrent thread-home processes.
 - `SchedulerRuntime` is the lower-level wrapper for callers that already have a
   seeded `Scheduler`.
@@ -222,6 +225,9 @@ whether their command was accepted by a live task. `PgHostEvents` and
   `panic = "abort"`.
 - `DreamConfig::runtime_bundle` owns one immutable `RuntimeBundle`; embedding
   never consults process-global runtime-profile or archive-selection state.
+- The default BEAM environment snapshot skips non-Unicode host entries because
+  the VM store currently holds `String` pairs. It must never panic VM boot on
+  an `OsString` that cannot be represented.
 - Gen_call replies preserve alias routing. Cancelling a timed-out call removes
   the alias so late replies are dropped instead of becoming mailbox garbage.
 - Installer call sites must avoid replacing an already registered OTP service.

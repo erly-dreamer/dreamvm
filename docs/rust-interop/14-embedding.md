@@ -81,6 +81,39 @@ Adding a code path makes modules loadable; it does not boot the OTP application
 controller or start applications. Features that depend on a normal application
 boot are therefore not available yet.
 
+## Configure the BEAM environment
+
+By default, `Dream::start` takes a one-time snapshot of the host process's
+Unicode environment. Choose an empty environment for isolation, or provide a
+complete deterministic replacement:
+
+```rust
+use dreamvm_native::prelude::*;
+
+fn config() -> Result<DreamConfig, BeamEnvironmentError> {
+    let environment = BeamEnvironment::from_pairs([
+        ("APP_MODE", "test"),
+        ("LANG", "C"),
+    ])?;
+    Ok(DreamConfig::new().beam_environment(environment))
+}
+```
+
+The other choices are `BeamEnvironment::host_snapshot()` and
+`BeamEnvironment::empty()`. Explicit pairs replace the host snapshot; there is
+no implicit merge. Construction rejects keys and values that portable child
+process APIs cannot represent.
+
+BEAM `os:getenv`, `os:putenv`, and `os:unsetenv` use the VM-owned copy. Programs
+launched through BEAM ports or `os:cmd` inherit its current contents. Direct
+Rust code and NIFs that call `std::env` still read the host process environment,
+and BEAM mutations do not change it.
+
+The VM environment currently stores Unicode strings. Host snapshot entries
+with a non-Unicode key or value are skipped rather than failing VM boot. This
+means a child spawned by DREAM may not receive every byte-for-byte entry that a
+child spawned directly by the host process would receive.
+
 ## Runtime ownership
 
 By default DREAM creates and owns a Tokio runtime for async BIF work and native
@@ -151,6 +184,7 @@ remaining work.
 - Embedded operation is currently single-node; distribution is not configured
   through `DreamConfig` yet.
 - One VM per host process.
+- Host environment entries that are not Unicode are omitted from the VM copy.
 - BEAM code must come from external OTP/Elixir library directories or the
   explicit immutable runtime bundle.
 - Adding libraries does not start OTP or Elixir applications.

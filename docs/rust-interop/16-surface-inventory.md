@@ -44,7 +44,7 @@ additive). Erlang-visible names are `dreamvm*` by the naming law.
 | `dreamvm:spawn_native/3` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_dist:connect_node/1` | `internal` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface -- `dreamvm-native` (122 items, 10 modules)
+## The Rust SDK surface -- `dreamvm-native` (124 items, 10 modules)
 
 `dreamvm-native` assembles its author surface from re-exports, so the
 crate an item comes FROM is the subsystem that owns it. Doc-hidden
@@ -52,7 +52,7 @@ macro plumbing is not part of this inventory.
 
 **The prelude is exactly the union of the non-internal modules -- a checked
 law, not a convention.** `use dreamvm_native::prelude::*` names the
-88 ordinary author items below. Internal modules remain available
+90 ordinary author items below. Internal modules remain available
 through explicit imports. `cargo xtask surface-inventory` fails if either set
 drifts.
 
@@ -99,12 +99,14 @@ drifts.
 | `NoSuspend` | `dreamvm-bif-traits` |
 | `Pole` | `dreamvm-bif-traits` |
 
-### `dreamvm_native::embed` -- tier `experimental` (10 items)
+### `dreamvm_native::embed` -- tier `experimental` (12 items)
 
 | Item | Owning subsystem |
 | --- | --- |
 | `ApplicationBundle` | `dreamvm-host-runtime` |
 | `ApplicationBundleError` | `dreamvm-host-runtime` |
+| `BeamEnvironment` | `dreamvm-host-runtime` |
+| `BeamEnvironmentError` | `dreamvm-host-runtime` |
 | `BootError` | `dreamvm-host-runtime` |
 | `Dream` | `dreamvm-host-runtime` |
 | `DreamConfig` | `dreamvm-host-runtime` |

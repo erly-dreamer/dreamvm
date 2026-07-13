@@ -177,8 +177,8 @@ pub use scheduler_runtime::{DEFAULT_SHUTDOWN_TIMEOUT, ShutdownOutcome};
 // Rust binary links, the way SQLite links into an app (14-embedding.md).
 pub use dreamvm_node_substrate::EvalDispatchError;
 pub use embed::{
-    ApplicationBundle, ApplicationBundleError, BootError, Dream, DreamConfig, EmbeddedApplication,
-    RuntimeBundle, RuntimeBundleError, RuntimeProfile,
+    ApplicationBundle, ApplicationBundleError, BeamEnvironment, BeamEnvironmentError, BootError,
+    Dream, DreamConfig, EmbeddedApplication, RuntimeBundle, RuntimeBundleError, RuntimeProfile,
 };
 pub use net_kernel_host::{NetKernelHostInbound, SupervisedNetKernelHost, install_net_kernel_host};
 pub use node::{

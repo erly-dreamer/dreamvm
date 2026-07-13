@@ -22,7 +22,9 @@
 //! [`DreamConfig::new`] starts one local scheduler with an empty BEAM code path.
 //! Add OTP-style library directories with [`DreamConfig::erl_libs`] when BEAM
 //! modules need to be loadable, or install an immutable runtime payload
-//! with [`DreamConfig::runtime_bundle`]. Distribution, EPMD, signal
+//! with [`DreamConfig::runtime_bundle`]. The VM takes a one-time host
+//! environment snapshot by default; [`DreamConfig::beam_environment`] selects
+//! an empty or explicit environment instead. Distribution, EPMD, signal
 //! handling, and full OTP application boot are not installed implicitly.
 //!
 //! # Runtime ownership
@@ -38,6 +40,7 @@
 //! - [`Dream::stop`] drains registered application masters, but detached and
 //!   unsupervised processes are outside that contract.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -55,6 +58,136 @@ pub use dreamvm_code_server::ApplicationBundleError;
 pub use dreamvm_code_server::EmbeddedApplication;
 /// Immutable per-VM runtime content and its explicit selection.
 pub use dreamvm_code_server::{RuntimeBundle, RuntimeBundleError, RuntimeProfile};
+
+/// Initial environment visible to BEAM code and VM-spawned child programs.
+///
+/// The default, [`BeamEnvironment::host_snapshot`], snapshots the host process's
+/// UTF-8 environment when [`Dream::start`] is called. Use [`Self::empty`] for
+/// isolation or [`Self::from_pairs`] for a deterministic replacement:
+///
+/// ```
+/// use dreamvm_host_runtime::{BeamEnvironment, DreamConfig};
+///
+/// let environment = BeamEnvironment::from_pairs([
+///     ("APP_MODE", "test"),
+///     ("LANG", "C"),
+/// ])?;
+/// let config = DreamConfig::new().beam_environment(environment);
+/// # Ok::<(), dreamvm_host_runtime::BeamEnvironmentError>(())
+/// ```
+///
+/// BEAM `os:getenv`, `os:putenv`, and `os:unsetenv` operate on this VM-owned
+/// copy. Programs launched by BEAM ports or `os:cmd` inherit its current
+/// contents. Direct Rust code, including NIF code that calls [`std::env`],
+/// continues to see the host process environment; VM mutations never change it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct BeamEnvironment {
+    source: BeamEnvironmentSource,
+}
+
+/// Why an explicit BEAM environment could not be constructed.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum BeamEnvironmentError {
+    /// Portable child-process environments require a non-empty key.
+    #[error("BEAM environment keys must not be empty")]
+    EmptyKey,
+    /// Environment keys cannot contain the key/value separator.
+    #[error("BEAM environment key {key:?} contains '='")]
+    KeyContainsEquals {
+        /// The rejected key.
+        key: String,
+    },
+    /// OS child-process APIs cannot represent a NUL in an environment key.
+    #[error("BEAM environment key contains a NUL byte")]
+    KeyContainsNul,
+    /// OS child-process APIs cannot represent a NUL in an environment value.
+    #[error("BEAM environment value for {key:?} contains a NUL byte")]
+    ValueContainsNul {
+        /// The key whose value was rejected.
+        key: String,
+    },
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+enum BeamEnvironmentSource {
+    #[default]
+    HostSnapshot,
+    Explicit(Vec<(String, String)>),
+}
+
+impl BeamEnvironment {
+    /// Snapshot the host process environment when [`Dream::start`] is called.
+    #[must_use]
+    pub fn host_snapshot() -> Self {
+        Self::default()
+    }
+
+    /// Start with no environment variables.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            source: BeamEnvironmentSource::Explicit(Vec::new()),
+        }
+    }
+
+    /// Start with an explicit replacement set of environment variables.
+    ///
+    /// This does not merge with the host environment. If a key occurs more
+    /// than once, its last value wins.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BeamEnvironmentError`] when a key is empty, contains `=` or a
+    /// NUL byte, or when a value contains a NUL byte. Those inputs cannot be
+    /// represented portably by the child-process environment APIs that consume
+    /// this set.
+    pub fn from_pairs<I, K, V>(pairs: I) -> Result<Self, BeamEnvironmentError>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+    {
+        let pairs = pairs
+            .into_iter()
+            .map(|(key, value)| (key.into(), value.into()))
+            .map(|(key, value)| {
+                validate_environment_pair(&key, &value)?;
+                Ok((key, value))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            source: BeamEnvironmentSource::Explicit(pairs),
+        })
+    }
+
+    fn store(&self) -> Arc<dreamvm_resources::env_store::EnvStore> {
+        let store = match &self.source {
+            BeamEnvironmentSource::HostSnapshot => {
+                dreamvm_resources::env_store::EnvStore::from_host()
+            }
+            BeamEnvironmentSource::Explicit(pairs) => {
+                dreamvm_resources::env_store::EnvStore::from_pairs(pairs.iter().cloned())
+            }
+        };
+        Arc::new(store)
+    }
+}
+
+fn validate_environment_pair(key: &str, value: &str) -> Result<(), BeamEnvironmentError> {
+    if key.is_empty() {
+        return Err(BeamEnvironmentError::EmptyKey);
+    }
+    if key.contains('\0') {
+        return Err(BeamEnvironmentError::KeyContainsNul);
+    }
+    if key.contains('=') {
+        return Err(BeamEnvironmentError::KeyContainsEquals { key: key.into() });
+    }
+    if value.contains('\0') {
+        return Err(BeamEnvironmentError::ValueContainsNul { key: key.into() });
+    }
+    Ok(())
+}
 
 /// Process-global guard enforcing the one-`Dream`-per-process rule.
 ///
@@ -99,7 +232,8 @@ pub enum BootError {
 /// Programmatic boot configuration for [`Dream::start`].
 ///
 /// [`DreamConfig::new`] starts with one local scheduler and an empty BEAM code
-/// path. Builder methods add the host runtime, code path, process limits, and
+/// path. It snapshots the host environment at [`Dream::start`]. Builder methods
+/// select the host runtime, code path, BEAM environment, process limits, and
 /// shutdown policy the application needs.
 #[derive(Clone)]
 pub struct DreamConfig {
@@ -114,6 +248,8 @@ pub struct DreamConfig {
     erl_libs: Option<String>,
     /// Immutable runtime content linked into or supplied by the host.
     runtime_bundle: RuntimeBundle,
+    /// Initial VM-owned environment.
+    beam_environment: BeamEnvironment,
     /// Explicit overall shutdown deadline. `None` lets the kernel
     /// `shutdown_timeout` environment value win, then falls back to five seconds.
     shutdown_timeout: Option<Duration>,
@@ -131,6 +267,7 @@ impl DreamConfig {
             thread_ceiling: DEFAULT_THREAD_CEILING,
             erl_libs: None,
             runtime_bundle: RuntimeBundle::minimal(ApplicationBundle::empty()),
+            beam_environment: BeamEnvironment::default(),
             shutdown_timeout: None,
         }
     }
@@ -174,6 +311,15 @@ impl DreamConfig {
     /// mode or archive registry is consulted.
     pub fn runtime_bundle(mut self, bundle: RuntimeBundle) -> Self {
         self.runtime_bundle = bundle;
+        self
+    }
+
+    /// Set the initial environment for BEAM code and VM-spawned children.
+    ///
+    /// This replaces the default host snapshot. See [`BeamEnvironment`] for
+    /// the isolation boundary and available sources.
+    pub fn beam_environment(mut self, environment: BeamEnvironment) -> Self {
+        self.beam_environment = environment;
         self
     }
 
@@ -274,6 +420,7 @@ impl Dream {
         // returns across the join.
         let erl_libs = config.erl_libs.clone();
         let runtime_bundle = config.runtime_bundle.clone();
+        let environment = config.beam_environment.store();
         let mut scheduler = std::thread::spawn(move || {
             let mut vm = dreamvm::Vm::new();
             let mut code_path = dreamvm_code_server::CodePath::new();
@@ -290,7 +437,7 @@ impl Dream {
             if !code_path.is_empty() {
                 vm.configure_code_path(code_path);
             }
-            vm.build_persistent_scheduler()
+            vm.build_persistent_scheduler_with_environment(environment)
         })
         .join()
         .map_err(|_| BootError::BootPanicked)?;
@@ -378,5 +525,45 @@ mod tests {
         ));
         // The permit arm: the default `panic = "unwind"` boots.
         assert!(check_panic_strategy(false).is_ok());
+    }
+
+    #[test]
+    fn explicit_environment_configs_own_independent_stores() {
+        let alpha = DreamConfig::new().beam_environment(
+            BeamEnvironment::from_pairs([("MODE", "alpha"), ("MODE", "last-wins")]).unwrap(),
+        );
+        let beta = DreamConfig::new()
+            .beam_environment(BeamEnvironment::from_pairs([("MODE", "beta")]).unwrap());
+
+        let alpha_store = alpha.beam_environment.store();
+        let beta_store = beta.beam_environment.store();
+        alpha_store.put("ONLY_ALPHA".into(), "yes".into());
+
+        assert_eq!(alpha_store.get("MODE").as_deref(), Some("last-wins"));
+        assert_eq!(alpha_store.get("ONLY_ALPHA").as_deref(), Some("yes"));
+        assert_eq!(beta_store.get("MODE").as_deref(), Some("beta"));
+        assert_eq!(beta_store.get("ONLY_ALPHA"), None);
+    }
+
+    #[test]
+    fn explicit_environment_rejects_values_children_cannot_inherit() {
+        assert_eq!(
+            BeamEnvironment::from_pairs([("", "value")]),
+            Err(BeamEnvironmentError::EmptyKey)
+        );
+        assert_eq!(
+            BeamEnvironment::from_pairs([("BAD=KEY", "value")]),
+            Err(BeamEnvironmentError::KeyContainsEquals {
+                key: "BAD=KEY".into()
+            })
+        );
+        assert_eq!(
+            BeamEnvironment::from_pairs([("BAD\0KEY", "value")]),
+            Err(BeamEnvironmentError::KeyContainsNul)
+        );
+        assert_eq!(
+            BeamEnvironment::from_pairs([("KEY", "bad\0value")]),
+            Err(BeamEnvironmentError::ValueContainsNul { key: "KEY".into() })
+        );
     }
 }

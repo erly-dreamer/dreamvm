@@ -1154,6 +1154,7 @@ dependencies = [
  "dreamvm-mailbox",
  "dreamvm-persistent-term",
  "dreamvm-process",
+ "dreamvm-resources",
  "dreamvm-sched",
  "dreamvm-term",
  "dreamvm-test-fixtures",

@@ -799,11 +799,35 @@ impl Vm {
     /// `#[doc(hidden)]` because it is the mechanics, not the embedding API.
     #[doc(hidden)]
     pub fn build_persistent_scheduler(&self) -> dreamvm_sched::Scheduler {
-        let mut sched = dreamvm_sched::Scheduler::with_logging_backend(
-            dreamvm_atom_table::AtomTable::default(),
-            build_bif_table(),
-            std::sync::Arc::clone(&self.logging_backend),
-        );
+        self.build_persistent_scheduler_with(None)
+    }
+
+    /// Build a persistent scheduler with an explicitly owned environment.
+    #[doc(hidden)]
+    pub fn build_persistent_scheduler_with_environment(
+        &self,
+        environment: std::sync::Arc<dreamvm_resources::env_store::EnvStore>,
+    ) -> dreamvm_sched::Scheduler {
+        self.build_persistent_scheduler_with(Some(environment))
+    }
+
+    fn build_persistent_scheduler_with(
+        &self,
+        environment: Option<std::sync::Arc<dreamvm_resources::env_store::EnvStore>>,
+    ) -> dreamvm_sched::Scheduler {
+        let mut sched = match environment {
+            Some(environment) => dreamvm_sched::Scheduler::with_logging_backend_and_environment(
+                dreamvm_atom_table::AtomTable::default(),
+                build_bif_table(),
+                std::sync::Arc::clone(&self.logging_backend),
+                environment,
+            ),
+            None => dreamvm_sched::Scheduler::with_logging_backend(
+                dreamvm_atom_table::AtomTable::default(),
+                build_bif_table(),
+                std::sync::Arc::clone(&self.logging_backend),
+            ),
+        };
         if !self.code_path.is_empty() {
             *sched.code_path_mut() = self.code_path.clone();
         }
