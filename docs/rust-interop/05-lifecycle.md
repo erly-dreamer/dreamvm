@@ -28,13 +28,17 @@ it through `source()`.
 
 Explicit Rust decoding returns `ConvError`. It distinguishes wrong term shapes,
 integer range errors, invalid UTF-8, missing keys, unknown variants, non-atom
-struct keys, and improper lists:
+struct keys, and improper lists. The error includes the full field or element
+path when decoding a nested value, plus the expected and received shapes where
+applicable:
 
 ```rust
 let user: Result<User, ConvError> = term.decode();
 
 match user {
-    Err(ConvError::MissingKey { key }) => eprintln!("missing field: {key}"),
+    Err(error) if matches!(error.kind(), ConvErrorKind::MissingKey { .. }) => {
+        eprintln!("missing field at {}", error.path().unwrap_or("<root>"));
+    }
     Err(error) => eprintln!("invalid user: {error}"),
     Ok(user) => use_user(user),
 }

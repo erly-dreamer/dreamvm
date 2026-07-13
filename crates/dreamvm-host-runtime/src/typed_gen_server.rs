@@ -104,10 +104,8 @@ pub enum TypedAction {
 pub enum NoMessage {}
 
 impl Decode for NoMessage {
-    fn decode(_term: TermRef<'_>) -> Result<Self, ConvError> {
-        Err(ConvError::WrongType {
-            expected: "no message",
-        })
+    fn decode(term: TermRef<'_>) -> Result<Self, ConvError> {
+        Err(ConvError::wrong_type("no message", term))
     }
 }
 

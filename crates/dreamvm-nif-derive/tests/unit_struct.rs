@@ -49,6 +49,10 @@ pub mod __private {
             Term::Tuple(_) => None,
         }
     }
+
+    pub fn wrong_tag(_term: &Term, _expected: &'static str) -> ConvError {
+        ConvError::WrongType { expected: "tag" }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Decode)]

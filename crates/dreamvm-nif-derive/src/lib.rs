@@ -835,7 +835,7 @@ fn decode_struct_body(
                 != ::core::option::Option::Some(#tag)
             {
                 return ::core::result::Result::Err(
-                    dreamvm_nif::ConvError::WrongType { expected: #tag },
+                    dreamvm_nif::__private::wrong_tag(__term, #tag),
                 );
             }
             ::core::result::Result::Ok(#ctor)
@@ -875,6 +875,7 @@ fn decode_enum_body(
     let default_helper = mode.default_helper();
     let mut unit_arms = Vec::new();
     let mut tuple_arms = Vec::new();
+    let mut variant_tags = Vec::new();
 
     for v in variants {
         let vid = &v.ident;
@@ -883,6 +884,7 @@ fn decode_enum_body(
             .rename
             .clone()
             .unwrap_or_else(|| to_snake_case(&vid.to_string()));
+        variant_tags.push(tag.clone());
 
         match &v.fields {
             Fields::Unit => unit_arms.push(quote! {
@@ -893,12 +895,16 @@ fn decode_enum_body(
                 let arity = n + 1;
                 let inits = (0..n).map(|i| {
                     let idx = i + 1;
-                    quote! { dreamvm_nif::__private::#elem_helper(__elems, #idx)? }
+                    quote! {
+                        dreamvm_nif::__private::#elem_helper(__elems, #idx)
+                            .map_err(|error| error.at_field(#tag))?
+                    }
                 });
                 tuple_arms.push(quote! {
                     #tag => {
                         let __elems =
-                            dreamvm_nif::__private::tuple_of_arity(__term, #arity)?;
+                            dreamvm_nif::__private::tuple_of_arity(__term, #arity)
+                                .map_err(|error| error.at_field(#tag))?;
                         return ::core::result::Result::Ok(Self::#vid( #(#inits),* ));
                     }
                 });
@@ -910,12 +916,16 @@ fn decode_enum_body(
                     let inits = named.named.iter().enumerate().map(|(i, f)| {
                         let id = f.ident.as_ref().unwrap();
                         let idx = i + 1;
-                        quote! { #id: dreamvm_nif::__private::#elem_helper(__elems, #idx)? }
+                        quote! {
+                            #id: dreamvm_nif::__private::#elem_helper(__elems, #idx)
+                                .map_err(|error| error.at_field(#tag))?
+                        }
                     });
                     tuple_arms.push(quote! {
                         #tag => {
                             let __elems =
-                                dreamvm_nif::__private::tuple_of_arity(__term, #arity)?;
+                                dreamvm_nif::__private::tuple_of_arity(__term, #arity)
+                                    .map_err(|error| error.at_field(#tag))?;
                             return ::core::result::Result::Ok(Self::#vid { #(#inits),* });
                         }
                     });
@@ -927,20 +937,31 @@ fn decode_enum_body(
                         let key = fattrs.rename.unwrap_or_else(|| id.to_string());
                         let getter = if option_inner(&f.ty).is_some() {
                             let opt_helper = mode.opt_helper();
-                            quote! { dreamvm_nif::__private::#opt_helper(__payload, #key)? }
+                            quote! {
+                                dreamvm_nif::__private::#opt_helper(__payload, #key)
+                                    .map_err(|error| error.at_field(#tag))?
+                            }
                         } else if fattrs.default {
-                            quote! { dreamvm_nif::__private::#default_helper(__payload, #key)? }
+                            quote! {
+                                dreamvm_nif::__private::#default_helper(__payload, #key)
+                                    .map_err(|error| error.at_field(#tag))?
+                            }
                         } else {
-                            quote! { dreamvm_nif::__private::#req_helper(__payload, #key)? }
+                            quote! {
+                                dreamvm_nif::__private::#req_helper(__payload, #key)
+                                    .map_err(|error| error.at_field(#tag))?
+                            }
                         };
                         inits.push(quote!( #id: #getter ));
                     }
                     tuple_arms.push(quote! {
                         #tag => {
                             let __elems =
-                                dreamvm_nif::__private::tuple_of_arity(__term, 2usize)?;
+                                dreamvm_nif::__private::tuple_of_arity(__term, 2usize)
+                                    .map_err(|error| error.at_field(#tag))?;
                             let __payload = &__elems[1];
-                            dreamvm_nif::__private::validate_struct_map(__payload)?;
+                            dreamvm_nif::__private::validate_struct_map(__payload)
+                                .map_err(|error| error.at_field(#tag))?;
                             return ::core::result::Result::Ok(Self::#vid { #(#inits),* });
                         }
                     });
@@ -968,7 +989,12 @@ fn decode_enum_body(
                 _ => {}
             }
         }
-        ::core::result::Result::Err(dreamvm_nif::ConvError::UnknownVariant)
+        ::core::result::Result::Err(
+            dreamvm_nif::__private::unknown_variant(
+                __term,
+                &[#(#variant_tags),*],
+            ),
+        )
     })
 }
 
@@ -977,8 +1003,11 @@ fn decode_untagged_body(
     mode: Mode,
 ) -> syn::Result<TokenStream2> {
     let mut tries = Vec::new();
+    let mut variant_names = Vec::new();
     for v in variants {
         let vid = &v.ident;
+        let variant_name = to_snake_case(&vid.to_string());
+        variant_names.push(variant_name);
         let Fields::Unnamed(unnamed) = &v.fields else {
             return Err(syn::Error::new_spanned(
                 vid,
@@ -1005,7 +1034,12 @@ fn decode_untagged_body(
     }
     Ok(quote! {
         #(#tries)*
-        ::core::result::Result::Err(dreamvm_nif::ConvError::UnknownVariant)
+        ::core::result::Result::Err(
+            dreamvm_nif::__private::unknown_variant(
+                __term,
+                &[#(#variant_names),*],
+            ),
+        )
     })
 }
 

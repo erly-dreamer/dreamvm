@@ -30,6 +30,9 @@ cannot depend on the SDK facade.
 - `Encode` writes a Rust value through the opaque `TermBuilder` sink.
 - `Decode` produces an owned Rust value from `TermRef<'_>`.
 - `DecodeRef<'a>` borrows data such as `&'a str` or `&'a [u8]` without copying.
+- `ConvError` retains the nested field or element path, while `ConvErrorKind`
+  provides the structured expected and received shapes for callers that need
+  to inspect a failure.
 - `Inspect` produces the developer-facing state view used by native process
   inspection.
 - `#[derive(Encode, Decode, DecodeRef, Inspect)]` implements those traits for
@@ -89,8 +92,8 @@ result. Use `Bytes`, `String`, or make the copy explicit.
 
 Decoding never interns an atom derived from input. Field names, enum tags, and
 other fixed atoms are known by the Rust type; incoming atoms are compared by
-their existing identity. An unknown tag returns `ConvError` rather than growing
-the atom table.
+their existing identity. An unknown tag returns a conversion error containing
+the accepted variants and received tag rather than growing the atom table.
 
 ## Imports and application environment
 

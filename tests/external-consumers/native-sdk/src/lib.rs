@@ -292,12 +292,18 @@ mod tests {
                 .is_some_and(|error| error.is::<NodeDestError>())
         );
 
-        let decode = EvalError::Decode(ConvError::WrongType {
-            expected: "integer",
-        });
+        let float = Term::float(1.0);
+        let decode = EvalError::Decode(ConvError::wrong_type(
+            "integer",
+            TermRef::new(&float),
+        ));
         assert!(decode.source().is_some_and(|error| error.is::<ConvError>()));
 
-        let fiber_decode = FiberCallError::Decode(ConvError::WrongType { expected: "tuple" });
+        let integer = Term::int(1);
+        let fiber_decode = FiberCallError::Decode(ConvError::wrong_type(
+            "tuple",
+            TermRef::new(&integer),
+        ));
         assert!(
             fiber_decode
                 .source()
@@ -321,9 +327,7 @@ mod tests {
                 .is_some_and(|error| error.is::<std::io::Error>())
         );
 
-        let conversion = ConvError::WrongType {
-            expected: "integer",
-        };
+        let conversion = ConvError::wrong_type("integer", TermRef::new(&float));
         let import = ImportError::Decode(conversion);
         assert!(import.source().is_some_and(|error| error.is::<ConvError>()));
 

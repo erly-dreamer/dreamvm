@@ -371,49 +371,217 @@ impl<T: Encode + ?Sized> EncodeExt for T {}
 // The traits
 // ---------------------------------------------------------------------------
 
-/// Why a decode failed.
+/// Why a decode failed, including the path to the offending value when known.
 ///
-/// Rich and testable so a decode test can assert on the shape; folds to
-/// `error:badarg` at the BIF boundary via [`From<ConvError>`] for
-/// [`dreamvm_error::Exception`].
+/// Derived decoders and the standard container implementations add field and
+/// element context as they descend. Use [`path`](Self::path) for the complete
+/// path and [`kind`](Self::kind) for a testable description of the failure.
+/// At the BIF boundary every conversion error still becomes `error:badarg` via
+/// [`From<ConvError>`] for [`dreamvm_error::Exception`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ConvError {
-    /// The term was not the shape this type expects (`expected` names it).
+pub struct ConvError {
+    path: Option<String>,
+    kind: ConvErrorKind,
+}
+
+/// The concrete reason a [`ConvError`] occurred.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConvErrorKind {
+    /// A term had a different shape from the requested Rust type.
     WrongType {
-        /// A human-readable name of the expected shape (`"integer"`, ...).
-        expected: &'static str,
+        /// The expected BEAM term shape.
+        expected: String,
+        /// A bounded description of the received term shape.
+        got: String,
     },
-    /// The term was an integer, but outside the target width's range.
+    /// An integer did not fit the requested Rust integer type.
     IntRange {
-        /// The target Rust integer type (`"u32"`, ...).
+        /// The target Rust integer type (`"u32"`, for example).
         target: &'static str,
     },
-    /// A binary decoded as `&str`/`String` was not valid UTF-8.
-    Utf8,
-    /// A derived struct field was absent from the source map.
+    /// A binary was not valid UTF-8.
+    Utf8 {
+        /// The byte offset before which the input was valid UTF-8.
+        valid_up_to: usize,
+    },
+    /// A required field was absent from a derived map.
     MissingKey {
-        /// The Erlang key name (atom) that was expected.
+        /// The BEAM atom key used by the wire format.
         key: &'static str,
     },
-    /// A derived enum tag atom matched no variant.
-    UnknownVariant,
-    /// A derived struct or named enum payload had a non-atom map key.
-    NonAtomKey,
-    /// A `Vec<T>` decode found an improper list (`[a | b]`).
-    ImproperList,
+    /// A derived enum could not match the received term to a variant.
+    UnknownVariant {
+        /// The variant tags or names accepted by the derived decoder.
+        expected: Vec<&'static str>,
+        /// A bounded description of the received term shape or tag.
+        got: String,
+    },
+    /// A derived struct or named enum payload contained a non-atom key.
+    NonAtomKey {
+        /// The shape of the offending key.
+        got: String,
+    },
+    /// A list ended in a non-list tail.
+    ImproperList {
+        /// The shape of the improper tail.
+        got_tail: String,
+    },
+}
+
+impl ConvError {
+    /// Build a type-mismatch error from the expected description and received
+    /// term. This is useful in hand-written [`Decode`] implementations.
+    pub fn wrong_type(expected: impl Into<String>, got: TermRef<'_>) -> Self {
+        Self {
+            path: None,
+            kind: ConvErrorKind::WrongType {
+                expected: expected.into(),
+                got: describe_term(got.raw()),
+            },
+        }
+    }
+
+    /// Build an integer range error for `target`.
+    pub fn int_range(target: &'static str) -> Self {
+        Self {
+            path: None,
+            kind: ConvErrorKind::IntRange { target },
+        }
+    }
+
+    /// Build an invalid UTF-8 error.
+    pub fn invalid_utf8(valid_up_to: usize) -> Self {
+        Self {
+            path: None,
+            kind: ConvErrorKind::Utf8 { valid_up_to },
+        }
+    }
+
+    /// Build a missing-map-field error.
+    pub fn missing_key(key: &'static str) -> Self {
+        Self {
+            path: None,
+            kind: ConvErrorKind::MissingKey { key },
+        }
+    }
+
+    /// Build an enum mismatch with the accepted variant tags or names.
+    pub fn unknown_variant(expected: &[&'static str], got: TermRef<'_>) -> Self {
+        Self {
+            path: None,
+            kind: ConvErrorKind::UnknownVariant {
+                expected: expected.to_vec(),
+                got: describe_term(got.raw()),
+            },
+        }
+    }
+
+    /// Build an error for a non-atom key in a derived map shape.
+    pub fn non_atom_key(got: TermRef<'_>) -> Self {
+        Self {
+            path: None,
+            kind: ConvErrorKind::NonAtomKey {
+                got: describe_term(got.raw()),
+            },
+        }
+    }
+
+    /// Build an error for an improper list tail.
+    pub fn improper_list(got_tail: TermRef<'_>) -> Self {
+        Self {
+            path: None,
+            kind: ConvErrorKind::ImproperList {
+                got_tail: describe_term(got_tail.raw()),
+            },
+        }
+    }
+
+    /// The field and container path to the failing value, when available.
+    ///
+    /// Map field names use their BEAM wire names after `#[term(rename = ...)]`.
+    /// Container indexes are zero-based.
+    pub fn path(&self) -> Option<&str> {
+        self.path.as_deref()
+    }
+
+    /// The concrete conversion failure without its surrounding path.
+    pub fn kind(&self) -> &ConvErrorKind {
+        &self.kind
+    }
+
+    /// Add an outer map field or enum variant to this error's path.
+    #[doc(hidden)]
+    pub fn at_field(self, field: &'static str) -> Self {
+        self.at_segment(field.to_owned())
+    }
+
+    /// Add an outer tuple or list index to this error's path.
+    #[doc(hidden)]
+    pub fn at_index(self, index: usize) -> Self {
+        self.at_segment(format!("[{index}]"))
+    }
+
+    /// Mark the failing value as a collection map key.
+    #[doc(hidden)]
+    pub fn at_map_key(self) -> Self {
+        self.at_segment("[key]".to_owned())
+    }
+
+    /// Mark the failing value as a collection map value.
+    #[doc(hidden)]
+    pub fn at_map_value(self) -> Self {
+        self.at_segment("[value]".to_owned())
+    }
+
+    fn at_segment(mut self, segment: String) -> Self {
+        self.path = Some(match self.path.take() {
+            None => segment,
+            Some(path) if path.starts_with('[') => format!("{segment}{path}"),
+            Some(path) => format!("{segment}.{path}"),
+        });
+        self
+    }
 }
 
 impl std::fmt::Display for ConvError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ConvError::WrongType { expected } => write!(f, "expected {expected}"),
-            ConvError::IntRange { target } => write!(f, "integer out of range for {target}"),
-            ConvError::Utf8 => f.write_str("binary is not valid UTF-8"),
-            ConvError::MissingKey { key } => write!(f, "missing key {key}"),
-            ConvError::UnknownVariant => f.write_str("no variant matched the tag atom"),
-            ConvError::NonAtomKey => f.write_str("map key is not an atom"),
-            ConvError::ImproperList => {
-                f.write_str("improper list where a proper list was expected")
+        if let Some(path) = &self.path {
+            write!(f, "at {path}: ")?;
+        }
+        match &self.kind {
+            ConvErrorKind::WrongType { expected, got } => {
+                write!(f, "expected {expected}, got {got}")
+            }
+            ConvErrorKind::IntRange { target } => {
+                write!(
+                    f,
+                    "expected integer fitting {target}, got integer outside that range"
+                )
+            }
+            ConvErrorKind::Utf8 { valid_up_to } => {
+                write!(
+                    f,
+                    "expected UTF-8 binary, got invalid UTF-8 at byte {valid_up_to}"
+                )
+            }
+            ConvErrorKind::MissingKey { key: _ } if self.path.is_some() => {
+                f.write_str("required map field is missing")
+            }
+            ConvErrorKind::MissingKey { key } => {
+                write!(f, "required map key {key:?} is missing")
+            }
+            ConvErrorKind::UnknownVariant { expected, got } => {
+                write!(
+                    f,
+                    "expected enum variant {}, got {got}",
+                    expected.join(" | ")
+                )
+            }
+            ConvErrorKind::NonAtomKey { got } => {
+                write!(f, "expected atom map key, got {got}")
+            }
+            ConvErrorKind::ImproperList { got_tail } => {
+                write!(f, "expected proper list, got improper tail {got_tail}")
             }
         }
     }
@@ -430,6 +598,39 @@ impl From<ConvError> for dreamvm_error::Exception {
     }
 }
 
+fn describe_term(term: &Term) -> String {
+    match term.view() {
+        ReprView::Int(_) | ReprView::BigInt(_) => "integer".to_owned(),
+        ReprView::Float(_) => "float".to_owned(),
+        ReprView::Atom(atom) => format!("atom {:?}", atom.atom().as_str()),
+        ReprView::Ref(_) => "reference".to_owned(),
+        ReprView::Fun(_) => "function".to_owned(),
+        ReprView::Port(_) => "port".to_owned(),
+        ReprView::Resource(resource) => format!("resource {:?}", resource.type_name()),
+        ReprView::Pid(_) => "pid".to_owned(),
+        ReprView::Tuple(elements) => {
+            if let Some(tag) = elements.first().and_then(Term::as_atom) {
+                format!(
+                    "tuple tagged atom {:?} with {} elements",
+                    tag.atom().as_str(),
+                    elements.len()
+                )
+            } else {
+                format!("tuple with {} elements", elements.len())
+            }
+        }
+        ReprView::Map(map) => format!("map with {} entries", map.as_slice().len()),
+        ReprView::HamtMap(map) => format!("map with {} entries", map.len()),
+        ReprView::Nil => "empty list".to_owned(),
+        ReprView::Cons(_, _) => "list".to_owned(),
+        ReprView::Binary(bytes) => format!("binary ({} bytes)", bytes.len()),
+        ReprView::BitBinary(bits) => format!("bitstring ({} bits)", bits.bit_len()),
+        ReprView::NonValue => "internal non-value".to_owned(),
+        ReprView::MatchContext(_) => "internal match context".to_owned(),
+        ReprView::NativeRecord(_) => "native record".to_owned(),
+    }
+}
+
 // --- canonical BEAM identities --------------------------------------------
 
 impl Decode for erly_symbols::Pid {
@@ -437,7 +638,7 @@ impl Decode for erly_symbols::Pid {
         term.raw()
             .as_pid()
             .map(|pid| pid.inner().clone())
-            .ok_or(ConvError::WrongType { expected: "pid" })
+            .ok_or_else(|| ConvError::wrong_type("pid", term))
     }
 }
 
@@ -452,9 +653,7 @@ impl Decode for erly_symbols::Ref {
         term.raw()
             .as_reference()
             .map(|reference| reference.inner().clone())
-            .ok_or(ConvError::WrongType {
-                expected: "reference",
-            })
+            .ok_or_else(|| ConvError::wrong_type("reference", term))
     }
 }
 
@@ -469,7 +668,7 @@ impl Decode for erly_symbols::Port {
         term.raw()
             .as_port()
             .map(|port| port.inner().clone())
-            .ok_or(ConvError::WrongType { expected: "port" })
+            .ok_or_else(|| ConvError::wrong_type("port", term))
     }
 }
 
@@ -489,7 +688,7 @@ impl Encode for erly_symbols::Port {
 
 #[inline]
 fn narrow_int<T: TryFrom<i64>>(i: i64, target: &'static str) -> Result<T, ConvError> {
-    T::try_from(i).map_err(|_| ConvError::IntRange { target })
+    T::try_from(i).map_err(|_| ConvError::int_range(target))
 }
 
 macro_rules! impl_int {
@@ -500,10 +699,8 @@ macro_rules! impl_int {
                 match t.raw().view() {
                     ReprView::Int(i) => narrow_int::<$t>(i, $expected),
                     ReprView::BigInt(b) => num_traits::ToPrimitive::$to_big(b)
-                        .ok_or(ConvError::IntRange { target: $expected }),
-                    _ => Err(ConvError::WrongType {
-                        expected: "integer",
-                    }),
+                        .ok_or_else(|| ConvError::int_range($expected)),
+                    _ => Err(ConvError::wrong_type("integer", t)),
                 }
             }
         }
@@ -567,15 +764,14 @@ impl Decode for bool {
     /// `WrongType`.
     #[inline]
     fn decode(t: TermRef<'_>) -> Result<Self, ConvError> {
-        let atom = t.raw().as_atom().ok_or(ConvError::WrongType {
-            expected: "boolean",
-        })?;
+        let atom = t
+            .raw()
+            .as_atom()
+            .ok_or_else(|| ConvError::wrong_type("boolean atom true or false", t))?;
         match atom.atom().as_str() {
             "true" => Ok(true),
             "false" => Ok(false),
-            _ => Err(ConvError::WrongType {
-                expected: "boolean",
-            }),
+            _ => Err(ConvError::wrong_type("boolean atom true or false", t)),
         }
     }
 }
@@ -604,7 +800,7 @@ impl Decode for f64 {
     fn decode(t: TermRef<'_>) -> Result<Self, ConvError> {
         t.raw()
             .as_float()
-            .ok_or(ConvError::WrongType { expected: "float" })
+            .ok_or_else(|| ConvError::wrong_type("float", t))
     }
 }
 
@@ -630,7 +826,7 @@ impl Decode for f32 {
         t.raw()
             .as_float()
             .map(|v| v as f32)
-            .ok_or(ConvError::WrongType { expected: "float" })
+            .ok_or_else(|| ConvError::wrong_type("float", t))
     }
 }
 
@@ -657,7 +853,7 @@ impl Decode for erly_symbols::Atom {
         t.raw()
             .as_atom()
             .map(|a| a.atom().clone())
-            .ok_or(ConvError::WrongType { expected: "atom" })
+            .ok_or_else(|| ConvError::wrong_type("atom", t))
     }
 }
 
@@ -678,7 +874,7 @@ impl<'a> DecodeRef<'a> for &'a [u8] {
     fn decode_ref(t: TermRef<'a>) -> Result<Self, ConvError> {
         t.raw()
             .as_binary()
-            .ok_or(ConvError::WrongType { expected: "binary" })
+            .ok_or_else(|| ConvError::wrong_type("binary", t))
     }
 }
 
@@ -690,8 +886,8 @@ impl<'a> DecodeRef<'a> for &'a str {
         let bytes = t
             .raw()
             .as_binary()
-            .ok_or(ConvError::WrongType { expected: "binary" })?;
-        std::str::from_utf8(bytes).map_err(|_| ConvError::Utf8)
+            .ok_or_else(|| ConvError::wrong_type("binary", t))?;
+        std::str::from_utf8(bytes).map_err(|error| ConvError::invalid_utf8(error.valid_up_to()))
     }
 }
 
@@ -757,7 +953,7 @@ impl Decode for Bytes {
         t.raw()
             .as_binary()
             .map(|b| Bytes(b.to_vec()))
-            .ok_or(ConvError::WrongType { expected: "binary" })
+            .ok_or_else(|| ConvError::wrong_type("binary", t))
     }
 }
 
@@ -810,9 +1006,7 @@ impl Decode for BigInt {
         match t.raw().view() {
             ReprView::Int(i) => Ok(BigInt::from(i)),
             ReprView::BigInt(b) => Ok(b.clone()),
-            _ => Err(ConvError::WrongType {
-                expected: "integer",
-            }),
+            _ => Err(ConvError::wrong_type("integer", t)),
         }
     }
 }
@@ -845,7 +1039,8 @@ impl<T: Decode> Decode for Vec<T> {
             match cursor.view() {
                 ReprView::Nil => return Ok(out),
                 ReprView::Cons(h, tail) => {
-                    out.push(T::decode(TermRef::new(h))?);
+                    let index = out.len();
+                    out.push(T::decode(TermRef::new(h)).map_err(|error| error.at_index(index))?);
                     cursor = tail;
                 }
                 // A non-nil, non-cons term. If we never advanced past the head
@@ -853,9 +1048,9 @@ impl<T: Decode> Decode for Vec<T> {
                 // ended in an improper tail -- rejected, never truncated (B6).
                 _ => {
                     return Err(if std::ptr::eq(cursor, head) {
-                        ConvError::WrongType { expected: "list" }
+                        ConvError::wrong_type("list", t)
                     } else {
-                        ConvError::ImproperList
+                        ConvError::improper_list(TermRef::new(cursor))
                     });
                 }
             }
@@ -898,20 +1093,30 @@ macro_rules! impl_tuple {
     ($arity:literal; $($t:ident $idx:tt),+) => {
         impl<$($t: Decode),+> Decode for ($($t,)+) {
             fn decode(t: TermRef<'_>) -> Result<Self, ConvError> {
-                let elems = t.raw().as_tuple().ok_or(ConvError::WrongType { expected: "tuple" })?;
+                let expected = format!("tuple with {} elements", $arity);
+                let elems = t
+                    .raw()
+                    .as_tuple()
+                    .ok_or_else(|| ConvError::wrong_type(expected.clone(), t))?;
                 if elems.len() != $arity {
-                    return Err(ConvError::WrongType { expected: "tuple" });
+                    return Err(ConvError::wrong_type(expected, t));
                 }
-                Ok(( $( $t::decode(TermRef::new(&elems[$idx]))?, )+ ))
+                Ok(( $( $t::decode(TermRef::new(&elems[$idx]))
+                    .map_err(|error| error.at_index($idx))?, )+ ))
             }
         }
         impl<'a, $($t: DecodeRef<'a>),+> DecodeRef<'a> for ($($t,)+) {
             fn decode_ref(t: TermRef<'a>) -> Result<Self, ConvError> {
-                let elems = t.raw().as_tuple().ok_or(ConvError::WrongType { expected: "tuple" })?;
+                let expected = format!("tuple with {} elements", $arity);
+                let elems = t
+                    .raw()
+                    .as_tuple()
+                    .ok_or_else(|| ConvError::wrong_type(expected.clone(), t))?;
                 if elems.len() != $arity {
-                    return Err(ConvError::WrongType { expected: "tuple" });
+                    return Err(ConvError::wrong_type(expected, t));
                 }
-                Ok(( $( $t::decode_ref(TermRef::new(&elems[$idx]))?, )+ ))
+                Ok(( $( $t::decode_ref(TermRef::new(&elems[$idx]))
+                    .map_err(|error| error.at_index($idx))?, )+ ))
             }
         }
         impl<$($t: Encode),+> Encode for ($($t,)+) {
@@ -1018,7 +1223,7 @@ fn walk_map_pairs(
             }
             Ok(())
         }
-        _ => Err(ConvError::WrongType { expected: "map" }),
+        _ => Err(ConvError::wrong_type("map", t)),
     }
 }
 
@@ -1030,7 +1235,9 @@ impl<K: Decode + Eq + Hash, V: Decode> Decode for HashMap<K, V> {
     fn decode(t: TermRef<'_>) -> Result<Self, ConvError> {
         let mut out = HashMap::new();
         walk_map_pairs(t, |k, v| {
-            out.insert(K::decode(TermRef::new(k))?, V::decode(TermRef::new(v))?);
+            let key = K::decode(TermRef::new(k)).map_err(ConvError::at_map_key)?;
+            let value = V::decode(TermRef::new(v)).map_err(ConvError::at_map_value)?;
+            out.insert(key, value);
             Ok(())
         })?;
         Ok(out)
@@ -1061,7 +1268,9 @@ impl<K: Decode + Ord, V: Decode> Decode for BTreeMap<K, V> {
     fn decode(t: TermRef<'_>) -> Result<Self, ConvError> {
         let mut out = BTreeMap::new();
         walk_map_pairs(t, |k, v| {
-            out.insert(K::decode(TermRef::new(k))?, V::decode(TermRef::new(v))?);
+            let key = K::decode(TermRef::new(k)).map_err(ConvError::at_map_key)?;
+            let value = V::decode(TermRef::new(v)).map_err(ConvError::at_map_value)?;
+            out.insert(key, value);
             Ok(())
         })?;
         Ok(out)
@@ -1137,7 +1346,7 @@ fn append_iodata(term: &Term, out: &mut Vec<u8>) -> Result<(), ConvError> {
             return Ok(());
         }
         ReprView::Nil | ReprView::Cons(_, _) => {}
-        _ => return Err(ConvError::WrongType { expected: "iodata" }),
+        _ => return Err(ConvError::wrong_type("iodata", TermRef::new(term))),
     }
     // Each stack entry is a term still to be walked as a list spine. Popping
     // resumes a deferred tail after its sibling head subtree has drained, so
@@ -1162,13 +1371,23 @@ fn append_iodata(term: &Term, out: &mut Vec<u8>) -> Result<(), ConvError> {
                             cursor = head;
                             continue;
                         }
-                        _ => return Err(ConvError::WrongType { expected: "iodata" }),
+                        _ => {
+                            return Err(ConvError::wrong_type(
+                                "iodata byte, binary, or nested list",
+                                TermRef::new(head),
+                            ));
+                        }
                     }
                     cursor = tail;
                 }
                 // A non-binary, non-nil tail is an invalid (truncating) improper
                 // iolist -- rejected, matching OTP's badarg.
-                _ => return Err(ConvError::WrongType { expected: "iodata" }),
+                _ => {
+                    return Err(ConvError::wrong_type(
+                        "iodata list tail or binary",
+                        TermRef::new(cursor),
+                    ));
+                }
             }
         }
     }
@@ -1188,12 +1407,12 @@ fn append_iodata(term: &Term, out: &mut Vec<u8>) -> Result<(), ConvError> {
 impl<T: ResourceState> Decode for Resource<T> {
     #[inline]
     fn decode(t: TermRef<'_>) -> Result<Self, ConvError> {
-        let rref = t.raw().as_resource().ok_or(ConvError::WrongType {
-            expected: "resource",
-        })?;
-        Resource::from_resource_ref(rref).map_err(|_| ConvError::WrongType {
-            expected: "resource",
-        })
+        let expected = format!("resource {}", std::any::type_name::<T>());
+        let rref = t
+            .raw()
+            .as_resource()
+            .ok_or_else(|| ConvError::wrong_type(expected.clone(), t))?;
+        Resource::from_resource_ref(rref).map_err(|_| ConvError::wrong_type(expected, t))
     }
 }
 
@@ -1321,24 +1540,28 @@ pub mod __private {
     /// Struct keys are field names, so every source key must be an atom.
     #[inline]
     pub fn validate_struct_map(map: &Term) -> Result<(), ConvError> {
-        let all_keys_are_atoms = match map.view() {
-            ReprView::Map(sm) => sm.as_slice().iter().all(|(key, _)| key.is_atom()),
-            ReprView::HamtMap(h) => h.iter().all(|(key, _)| key.is_atom()),
-            _ => return Err(ConvError::WrongType { expected: "map" }),
+        let non_atom_key = match map.view() {
+            ReprView::Map(sm) => sm
+                .as_slice()
+                .iter()
+                .find_map(|(key, _)| (!key.is_atom()).then_some(key)),
+            ReprView::HamtMap(h) => h
+                .iter()
+                .find_map(|(key, _)| (!key.is_atom()).then_some(key)),
+            _ => return Err(ConvError::wrong_type("map", TermRef::new(map))),
         };
 
-        if all_keys_are_atoms {
-            Ok(())
-        } else {
-            Err(ConvError::NonAtomKey)
+        match non_atom_key {
+            Some(key) => Err(ConvError::non_atom_key(TermRef::new(key))),
+            None => Ok(()),
         }
     }
 
     /// Decode a required map field (owned).
     #[inline]
     pub fn map_field<T: Decode>(map: &Term, name: &'static str) -> Result<T, ConvError> {
-        let v = map_get(map, name).ok_or(ConvError::MissingKey { key: name })?;
-        T::decode(TermRef::new(v))
+        let v = map_get(map, name).ok_or_else(|| ConvError::missing_key(name).at_field(name))?;
+        T::decode(TermRef::new(v)).map_err(|error| error.at_field(name))
     }
 
     /// Decode a map field, falling back to `Default` when the key is absent
@@ -1349,7 +1572,7 @@ pub mod __private {
         name: &'static str,
     ) -> Result<T, ConvError> {
         match map_get(map, name) {
-            Some(v) => T::decode(TermRef::new(v)),
+            Some(v) => T::decode(TermRef::new(v)).map_err(|error| error.at_field(name)),
             None => Ok(T::default()),
         }
     }
@@ -1359,9 +1582,14 @@ pub mod __private {
     /// `T`. `T` here is the inner type; the derive infers it from the field's
     /// `Option<T>`.
     #[inline]
-    pub fn map_field_optional<T: Decode>(map: &Term, name: &str) -> Result<Option<T>, ConvError> {
+    pub fn map_field_optional<T: Decode>(
+        map: &Term,
+        name: &'static str,
+    ) -> Result<Option<T>, ConvError> {
         match map_get(map, name) {
-            Some(v) => Ok(Some(T::decode(TermRef::new(v))?)),
+            Some(v) => T::decode(TermRef::new(v))
+                .map(Some)
+                .map_err(|error| error.at_field(name)),
             None => Ok(None),
         }
     }
@@ -1379,8 +1607,8 @@ pub mod __private {
         map: &'a Term,
         name: &'static str,
     ) -> Result<T, ConvError> {
-        let v = map_get(map, name).ok_or(ConvError::MissingKey { key: name })?;
-        T::decode_ref(TermRef::new(v))
+        let v = map_get(map, name).ok_or_else(|| ConvError::missing_key(name).at_field(name))?;
+        T::decode_ref(TermRef::new(v)).map_err(|error| error.at_field(name))
     }
 
     /// Decode a `#[term(default)]` map field by borrowing, defaulting on absent.
@@ -1390,7 +1618,7 @@ pub mod __private {
         name: &'static str,
     ) -> Result<T, ConvError> {
         match map_get(map, name) {
-            Some(v) => T::decode_ref(TermRef::new(v)),
+            Some(v) => T::decode_ref(TermRef::new(v)).map_err(|error| error.at_field(name)),
             None => Ok(T::default()),
         }
     }
@@ -1399,10 +1627,12 @@ pub mod __private {
     #[inline]
     pub fn map_field_optional_ref<'a, T: DecodeRef<'a>>(
         map: &'a Term,
-        name: &str,
+        name: &'static str,
     ) -> Result<Option<T>, ConvError> {
         match map_get(map, name) {
-            Some(v) => Ok(Some(T::decode_ref(TermRef::new(v))?)),
+            Some(v) => T::decode_ref(TermRef::new(v))
+                .map(Some)
+                .map_err(|error| error.at_field(name)),
             None => Ok(None),
         }
     }
@@ -1412,20 +1642,38 @@ pub mod __private {
     pub fn tuple_of_arity(t: &Term, arity: usize) -> Result<&[Term], ConvError> {
         match t.as_tuple() {
             Some(elems) if elems.len() == arity => Ok(elems),
-            _ => Err(ConvError::WrongType { expected: "tuple" }),
+            _ => Err(ConvError::wrong_type(
+                format!("tuple with {arity} elements"),
+                TermRef::new(t),
+            )),
         }
     }
 
     /// Decode the `i`th element of a borrowed tuple slice (owned).
     #[inline]
     pub fn elem<T: Decode>(elems: &[Term], i: usize) -> Result<T, ConvError> {
-        T::decode(TermRef::new(&elems[i]))
+        T::decode(TermRef::new(&elems[i])).map_err(|error| error.at_index(i))
     }
 
     /// Decode the `i`th element of a borrowed tuple slice (`DecodeRef`),
     /// aliasing the slice's backing lifetime.
     #[inline]
     pub fn elem_ref<'a, T: DecodeRef<'a>>(elems: &'a [Term], i: usize) -> Result<T, ConvError> {
-        T::decode_ref(TermRef::new(&elems[i]))
+        T::decode_ref(TermRef::new(&elems[i])).map_err(|error| error.at_index(i))
+    }
+
+    /// Build an enum mismatch from the generated set of accepted variants.
+    #[inline]
+    pub fn unknown_variant(term: &Term, expected: &[&'static str]) -> ConvError {
+        ConvError::unknown_variant(expected, TermRef::new(term))
+    }
+
+    /// Build a tagged-tuple mismatch without exposing the packed term type.
+    #[inline]
+    pub fn wrong_tag(term: &Term, expected: &'static str) -> ConvError {
+        ConvError::wrong_type(
+            format!("tuple tagged atom {expected:?}"),
+            TermRef::new(term),
+        )
     }
 }

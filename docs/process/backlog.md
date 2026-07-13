@@ -231,9 +231,6 @@ Current quality-of-life candidates:
 - A native-crate starter template (cargo-generate or a `dreamvm new
   --native` subcommand) built from the `dreamvm build --eject` shape:
   manifest + lib skeleton + a Request protocol + a dreamvm-test test.
-- An error-message quality pass over ConvError/decode failures (field
-  path + expected-vs-got shape in every decode error; authors debug
-  protocols through these strings).
 - A `docs/rust-interop/cookbook.md`: the receive idioms (stash,
   drain-at-shutdown), reply_via patterns, supervision-tree recipes
   that today live scattered in 04/05 prose.

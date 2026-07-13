@@ -104,7 +104,8 @@ pub mod codec {
     //! decode). [`TermRef`] is the borrowed view a [`DecodeRef`] reads without
     //! copying. [`OwnedTerm`] carries an arbitrary detached term across threads
     //! or suspension. [`BigInt`] carries arbitrary-precision integers;
-    //! [`ConvError`] is the decode-failure reason.
+    //! [`ConvError`] carries a decode failure's nested path and readable
+    //! diagnostic; [`ConvErrorKind`] is its structured, matchable reason.
     //!
     //! [`TermBuilder`] is the opaque sink passed to a hand-written [`Encode`]
     //! implementation. Most protocol types should derive `Encode`; transparent
@@ -115,8 +116,8 @@ pub mod codec {
     //! `'$redacted'`.
     pub use dreamvm_nif::traits::{Decode, DecodeRef, Encode, Inspect};
     pub use dreamvm_nif::{
-        BeamException, BigInt, Bytes, ConvError, ExceptionClass, IoData, OwnedTerm, TermBuilder,
-        TermRef,
+        BeamException, BigInt, Bytes, ConvError, ConvErrorKind, ExceptionClass, IoData, OwnedTerm,
+        TermBuilder, TermRef,
     };
     pub use dreamvm_nif_derive::{
         NativeDecode as Decode, NativeDecodeRef as DecodeRef, NativeEncode as Encode,
@@ -422,8 +423,8 @@ pub mod introspection {
 pub mod prelude {
     pub use crate::bif::{CancelToken, EnvOps, Exception, NativeOutcome, ReprView, Term, bif};
     pub use crate::codec::{
-        BeamException, BigInt, Bytes, ConvError, Decode, DecodeRef, Encode, ExceptionClass,
-        Inspect, IoData, OwnedTerm, TermBuilder, TermRef,
+        BeamException, BigInt, Bytes, ConvError, ConvErrorKind, Decode, DecodeRef, Encode,
+        ExceptionClass, Inspect, IoData, OwnedTerm, TermBuilder, TermRef,
     };
     pub use crate::config::{AppEnvError, AppEnvHost, app_env};
     pub use crate::embed::{

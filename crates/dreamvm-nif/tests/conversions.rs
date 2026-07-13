@@ -49,22 +49,21 @@ fn integer_out_of_range_is_int_range_not_wrong_type() {
     let big = u64::MAX.to_term();
     assert_eq!(
         i32::decode(TermRef::new(&big)),
-        Err(ConvError::IntRange { target: "i32" })
+        Err(ConvError::int_range("i32"))
     );
     let negative = (-1i64).to_term();
     assert_eq!(
         u8::decode(TermRef::new(&negative)),
-        Err(ConvError::IntRange { target: "u8" })
+        Err(ConvError::int_range("u8"))
     );
 }
 
 #[test]
 fn non_integer_decoded_as_integer_is_wrong_type() {
+    let float = 2.5f64.to_term();
     assert_eq!(
-        i64::decode(TermRef::new(&2.5f64.to_term())),
-        Err(ConvError::WrongType {
-            expected: "integer"
-        })
+        i64::decode(TermRef::new(&float)),
+        Err(ConvError::wrong_type("integer", TermRef::new(&float)))
     );
 }
 
@@ -80,9 +79,10 @@ fn bool_atom_and_float_round_trip() {
     let other = Term::atom(erly_symbols::Atom::known("maybe"));
     assert_eq!(
         bool::decode(TermRef::new(&other)),
-        Err(ConvError::WrongType {
-            expected: "boolean"
-        })
+        Err(ConvError::wrong_type(
+            "boolean atom true or false",
+            TermRef::new(&other)
+        ))
     );
 }
 
@@ -145,12 +145,17 @@ fn borrowing_set_round_trips() {
 #[test]
 fn str_decode_rejects_invalid_utf8() {
     let bin = Bytes([0xffu8, 0xfe].to_vec()).to_term();
-    assert_eq!(<&str>::decode_ref(TermRef::new(&bin)), Err(ConvError::Utf8));
+    assert_eq!(
+        <&str>::decode_ref(TermRef::new(&bin)),
+        Err(ConvError::invalid_utf8(0))
+    );
 }
 
 #[test]
 fn term_error_folds_to_badarg() {
-    let _exc: dreamvm_error::Exception = ConvError::UnknownVariant.into();
+    let got = Term::atom(erly_symbols::Atom::known("unknown"));
+    let _exc: dreamvm_error::Exception =
+        ConvError::unknown_variant(&["known"], TermRef::new(&got)).into();
 }
 
 // --- derives ---------------------------------------------------------------
@@ -228,25 +233,27 @@ fn struct_missing_key_is_missing_key_error() {
     )]);
     assert_eq!(
         Point::decode(TermRef::new(&t)),
-        Err(ConvError::MissingKey { key: "y" })
+        Err(ConvError::missing_key("y").at_field("y"))
     );
 }
 
 #[test]
 fn struct_rejects_non_map_and_non_atom_keys() {
+    let integer = 42i64.to_term();
     assert_eq!(
-        Point::decode(TermRef::new(&42i64.to_term())),
-        Err(ConvError::WrongType { expected: "map" })
+        Point::decode(TermRef::new(&integer)),
+        Err(ConvError::wrong_type("map", TermRef::new(&integer)))
     );
 
+    let bad_key = 3i64.to_term();
     let map = Term::map_from_pairs(vec![
         (atom_key("x"), 1i64.to_term()),
         (atom_key("y"), 2i64.to_term()),
-        (3i64.to_term(), 4i64.to_term()),
+        (bad_key.clone(), 4i64.to_term()),
     ]);
     assert_eq!(
         Point::decode(TermRef::new(&map)),
-        Err(ConvError::NonAtomKey)
+        Err(ConvError::non_atom_key(TermRef::new(&bad_key)))
     );
 }
 
@@ -387,16 +394,17 @@ fn enum_struct_variant_optional_field_may_be_absent_and_is_omitted() {
 
 #[test]
 fn enum_struct_variant_rejects_non_atom_payload_keys() {
+    let bad_key = 9u32.to_term();
     let encoded = Term::tuple(vec![
         atom_key("configure"),
         Term::map_from_pairs(vec![
             (atom_key("retries"), 3u32.to_term()),
-            (9u32.to_term(), 10u32.to_term()),
+            (bad_key.clone(), 10u32.to_term()),
         ]),
     ]);
     assert_eq!(
         OptionalPayload::decode(TermRef::new(&encoded)),
-        Err(ConvError::NonAtomKey)
+        Err(ConvError::non_atom_key(TermRef::new(&bad_key)).at_field("configure"))
     );
 }
 
@@ -405,7 +413,10 @@ fn enum_unknown_tag_is_unknown_variant() {
     let bogus = Term::atom(erly_symbols::Atom::known("nope"));
     assert_eq!(
         Msg::decode(TermRef::new(&bogus)),
-        Err(ConvError::UnknownVariant)
+        Err(ConvError::unknown_variant(
+            &["ping", "pong", "data", "raw", "bye"],
+            TermRef::new(&bogus)
+        ))
     );
     let bogus_tuple = Term::tuple(vec![
         Term::atom(erly_symbols::Atom::known("nope")),
@@ -413,7 +424,10 @@ fn enum_unknown_tag_is_unknown_variant() {
     ]);
     assert_eq!(
         Msg::decode(TermRef::new(&bogus_tuple)),
-        Err(ConvError::UnknownVariant)
+        Err(ConvError::unknown_variant(
+            &["ping", "pong", "data", "raw", "bye"],
+            TermRef::new(&bogus_tuple)
+        ))
     );
 }
 
@@ -471,7 +485,7 @@ fn option_none_omits_the_key_on_encode() {
     let omitted = PointOpt { x: 7, label: None }.to_term();
     assert_eq!(
         RequiresLabel::decode(TermRef::new(&omitted)),
-        Err(ConvError::MissingKey { key: "label" })
+        Err(ConvError::missing_key("label").at_field("label"))
     );
 
     // And `Some` round-trips through encode/decode.
@@ -555,9 +569,13 @@ fn untagged_first_match_structural_decode() {
     // A term matching NO variant is the open-world case -> UnknownVariant (the
     // messaging layer turns this into `Delivery::Foreign`; the derive only
     // makes the decode fallible).
+    let garbage = Bytes(b"garbage".to_vec()).to_term();
     assert_eq!(
-        Inbound::decode(TermRef::new(&Bytes(b"garbage".to_vec()).to_term())),
-        Err(ConvError::UnknownVariant)
+        Inbound::decode(TermRef::new(&garbage)),
+        Err(ConvError::unknown_variant(
+            &["plan", "tick"],
+            TermRef::new(&garbage)
+        ))
     );
 }
 
@@ -622,26 +640,29 @@ fn vec_list_round_trips_including_nesting_and_empty() {
 fn vec_decode_rejects_improper_list_never_truncates() {
     // `[1 | 2]` -- a cons whose tail is neither nil nor a cons.
     let improper = Term::cons(1i64.to_term(), 2i64.to_term());
+    let tail = 2i64.to_term();
     assert_eq!(
         Vec::<i64>::decode(TermRef::new(&improper)),
-        Err(ConvError::ImproperList),
+        Err(ConvError::improper_list(TermRef::new(&tail))),
         "an improper tail is rejected, not silently dropped"
     );
 
     // `[1, 2 | 3]` -- improper after several proper cells.
     let improper2 = cons_list(vec![1i64.to_term(), 2i64.to_term()], 3i64.to_term());
+    let tail = 3i64.to_term();
     assert_eq!(
         Vec::<i64>::decode(TermRef::new(&improper2)),
-        Err(ConvError::ImproperList)
+        Err(ConvError::improper_list(TermRef::new(&tail)))
     );
 }
 
 #[test]
 fn vec_decode_of_a_non_list_is_wrong_type() {
     // A bare integer is not a list at all (distinct from an improper list).
+    let integer = 42i64.to_term();
     assert_eq!(
-        Vec::<i64>::decode(TermRef::new(&42i64.to_term())),
-        Err(ConvError::WrongType { expected: "list" })
+        Vec::<i64>::decode(TermRef::new(&integer)),
+        Err(ConvError::wrong_type("list", TermRef::new(&integer)))
     );
 }
 
@@ -657,10 +678,11 @@ struct HasList {
 fn derived_struct_vec_field_rejects_improper_list() {
     // `#{xs => [1, 2 | 3]}`
     let improper = cons_list(vec![1i64.to_term(), 2i64.to_term()], 3i64.to_term());
+    let tail = 3i64.to_term();
     let map = Term::map_from_pairs(vec![(atom_key("xs"), improper)]);
     assert_eq!(
         HasList::decode(TermRef::new(&map)),
-        Err(ConvError::ImproperList)
+        Err(ConvError::improper_list(TermRef::new(&tail)).at_field("xs"))
     );
 
     // The proper-list control decodes fine.
@@ -697,12 +719,19 @@ fn tuple_wrong_arity_or_shape_is_wrong_type() {
     let t = (1i64, 2i64).to_term();
     assert_eq!(
         <(i64, i64, i64)>::decode(TermRef::new(&t)),
-        Err(ConvError::WrongType { expected: "tuple" })
+        Err(ConvError::wrong_type(
+            "tuple with 3 elements",
+            TermRef::new(&t)
+        ))
     );
     // A non-tuple.
+    let integer = 42i64.to_term();
     assert_eq!(
-        <(i64, i64)>::decode(TermRef::new(&42i64.to_term())),
-        Err(ConvError::WrongType { expected: "tuple" })
+        <(i64, i64)>::decode(TermRef::new(&integer)),
+        Err(ConvError::wrong_type(
+            "tuple with 2 elements",
+            TermRef::new(&integer)
+        ))
     );
 }
 
@@ -760,9 +789,10 @@ fn btreemap_round_trips() {
 
 #[test]
 fn map_decode_of_a_non_map_is_wrong_type() {
+    let integer = 42i64.to_term();
     assert_eq!(
-        HashMap::<i64, i64>::decode(TermRef::new(&42i64.to_term())),
-        Err(ConvError::WrongType { expected: "map" })
+        HashMap::<i64, i64>::decode(TermRef::new(&integer)),
+        Err(ConvError::wrong_type("map", TermRef::new(&integer)))
     );
 }
 
@@ -794,7 +824,7 @@ fn bignum_boundary_matrix_round_trips() {
     let over = (u128::from(u64::MAX) + 1).to_term();
     assert_eq!(
         u64::decode(TermRef::new(&over)),
-        Err(ConvError::IntRange { target: "u64" })
+        Err(ConvError::int_range("u64"))
     );
 }
 
@@ -850,27 +880,39 @@ fn iodata_flattens_binary_charlist_and_nested_iolist() {
 fn iodata_rejects_bad_bytes_and_improper_tails() {
     // An integer element outside 0..=255.
     let t = cons_list(vec![256i64.to_term()], Term::nil());
+    let bad_byte = 256i64.to_term();
     assert_eq!(
         IoData::decode(TermRef::new(&t)),
-        Err(ConvError::WrongType { expected: "iodata" })
+        Err(ConvError::wrong_type(
+            "iodata byte, binary, or nested list",
+            TermRef::new(&bad_byte)
+        ))
     );
     // A negative byte.
     let t = cons_list(vec![(-1i64).to_term()], Term::nil());
+    let bad_byte = (-1i64).to_term();
     assert_eq!(
         IoData::decode(TermRef::new(&t)),
-        Err(ConvError::WrongType { expected: "iodata" })
+        Err(ConvError::wrong_type(
+            "iodata byte, binary, or nested list",
+            TermRef::new(&bad_byte)
+        ))
     );
     // A non-binary improper tail `[1 | 2]`.
     let t = Term::cons(1i64.to_term(), 2i64.to_term());
+    let tail = 2i64.to_term();
     assert_eq!(
         IoData::decode(TermRef::new(&t)),
-        Err(ConvError::WrongType { expected: "iodata" })
+        Err(ConvError::wrong_type(
+            "iodata list tail or binary",
+            TermRef::new(&tail)
+        ))
     );
     // A wholly wrong shape (an atom).
     let t = Term::atom(erly_symbols::Atom::known("nope"));
     assert_eq!(
         IoData::decode(TermRef::new(&t)),
-        Err(ConvError::WrongType { expected: "iodata" })
+        Err(ConvError::wrong_type("iodata", TermRef::new(&t)))
     );
 }
 

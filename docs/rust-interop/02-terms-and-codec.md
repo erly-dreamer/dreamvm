@@ -44,8 +44,8 @@ struct User {
 `#[term(rename = "...")]` changes the atom key. `#[term(default)]` uses
 `Default::default()` when the key is absent. An absent `Option<T>` field decodes
 as `None`; encoding `None` omits the key. Extra atom-keyed fields are ignored.
-A non-atom key is rejected with `ConvError::NonAtomKey` because derived field
-names are atoms.
+A non-atom key is rejected with `ConvErrorKind::NonAtomKey` because derived
+field names are atoms.
 
 Use a tagged tuple when the protocol has a fixed, record-like layout:
 
@@ -104,7 +104,7 @@ Variants are tried in declaration order. Keep their shapes distinct: if two
 variants accept the same term, the first wins. Every variant must contain
 exactly one unnamed field. Deriving `Encode` is rejected because an untagged
 outgoing representation would be ambiguous. If nothing matches, decoding
-returns `ConvError::UnknownVariant`.
+returns `ConvErrorKind::UnknownVariant`.
 
 ## Built-in shapes
 
@@ -132,9 +132,9 @@ different: `None` means that the key is absent. `Some(Atom::known("nil"))` and
 difference matters.
 
 `Vec<T>` accepts only proper lists. Decoding `[a | b]` returns
-`ConvError::ImproperList` instead of silently dropping the tail. Collection map
-keys are ordinary codec values and may have any BEAM shape; the atom-key rule
-applies only to derived structs and named enum payloads.
+`ConvErrorKind::ImproperList` instead of silently dropping the tail. Collection
+map keys are ordinary codec values and may have any BEAM shape; the atom-key
+rule applies only to derived structs and named enum payloads.
 
 ## Binary data and copies
 
@@ -238,8 +238,9 @@ fn consume(body: IoData) -> Vec<u8> {
 ```
 
 Bytes must be in `0..=255`. A non-binary improper tail or any other invalid
-element returns `ConvError::WrongType { expected: "iodata" }`. Use `Bytes`
-when the protocol requires one binary instead of general iodata.
+element returns a `WrongType` conversion error describing the expected iodata
+shape and the value it received. Use `Bytes` when the protocol requires one
+binary instead of general iodata.
 
 ## Share Rust state with a resource
 
@@ -284,22 +285,31 @@ protocol when another node needs to interact with the resource.
 
 ## Conversion failures
 
-Rust-facing decode operations return `ConvError`:
+Rust-facing decode operations return `ConvError`. Its display text is meant to
+be useful on its own:
 
-- `WrongType` reports an unexpected term shape.
-- `IntRange` reports an integer outside the target Rust type.
-- `Utf8` reports invalid UTF-8 in a string decode.
-- `MissingKey` reports an absent required field.
-- `UnknownVariant` reports an unmatched enum.
-- `NonAtomKey` reports a non-atom key in a derived map shape.
-- `ImproperList` reports a non-nil tail where a proper list was required.
+```text
+at profile.age: expected integer, got binary (3 bytes)
+```
 
-Match the exact variant in protocol tests when the distinction matters:
+Derived structs, enums, lists, tuples, and maps retain field or element context
+as decoding descends. `error.path()` returns that complete path. Use
+`error.kind()` when code needs to distinguish the failure rather than show it:
+
+- `WrongType` carries the expected and received term shapes.
+- `IntRange` names the Rust integer type that could not hold the value.
+- `Utf8` carries the first invalid byte offset.
+- `MissingKey` names an absent required field.
+- `UnknownVariant` carries the accepted variants and received tag or shape.
+- `NonAtomKey` describes the offending key in a derived map shape.
+- `ImproperList` describes the non-list tail.
+
+Match `ConvErrorKind` in protocol tests when the distinction matters:
 
 ```rust
 assert!(matches!(
-    result,
-    Err(ConvError::MissingKey { key: "display_name" })
+    result.as_ref().map_err(ConvError::kind),
+    Err(ConvErrorKind::MissingKey { key: "display_name" })
 ));
 ```
 
@@ -310,8 +320,8 @@ ordinary BEAM contract for an invalid native argument.
 
 Decoding does not intern atoms from input. Derived field names and enum tags
 come from the Rust type, and incoming atoms are compared with those fixed
-names. An unknown tag returns `ConvError::UnknownVariant` rather than growing
-the VM atom table.
+names. An unknown tag returns `ConvErrorKind::UnknownVariant` rather than
+growing the VM atom table.
 
 Decoding an arbitrary `Atom` clones the identity already present in the term;
 it does not create an atom from a string or binary.
