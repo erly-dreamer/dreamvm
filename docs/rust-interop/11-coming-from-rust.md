@@ -1,150 +1,143 @@
-# 11 -- Coming from Rust: the OTP world in terms you already know
+# Coming from Rust
 
-For the Rust developer meeting DREAM. Everything here maps a thing you
-already understand to its BEAM/OTP counterpart, says which side is
-stronger, and names the instincts that will mislead you. The companion
-doc (`12-coming-from-erlang.md`) runs the same map in the other
-direction.
+DREAM lets Rust code join the BEAM process model without becoming a C NIF or a
+separate sidecar. Rust processes have ordinary pids and mailboxes. Erlang and
+Elixir code can link, monitor, supervise, and call them with the protocols they
+already use.
 
-## The one-paragraph reorientation
+Start with the [native counter example](../../examples/native-counter/). It is
+a complete external-shaped Rust application with one production dependency:
+`dreamvm-native`.
 
-You know async Rust: tasks, channels, `Send` bounds, coloring. BEAM is
-what you get if the RUNTIME owns all of that: every "task" is a
-process with identity (a pid you can link, monitor, supervise,
-inspect), every channel is a mailbox that comes with the process,
-blocking-looking code is free because the scheduler parks processes
-rather than threads, and failure is a first-class routed event rather
-than a `JoinError`. DREAM's native tiers let you keep Rust -- your
-types, your crates, your `?` -- while your processes live in that
-world as full citizens.
+## The basic model
 
-## The mapping table
+A BEAM process is a small sequential program with an identity and a mailbox.
+It handles one message at a time. Other processes communicate by sending terms,
+and links or monitors report when a process exits.
 
-| You know (Rust)                   | The BEAM counterpart              | Stronger side + why |
-|-----------------------------------|-----------------------------------|---------------------|
-| `tokio::spawn` + `JoinHandle`     | `eval` (spawn+monitored reply)    | BEAM: crash-isolated, preemptible, supervisable by default |
-| `oneshot::Sender` (reply)         | `ReplyTo` (the reply capability)     | BEAM: it is DATA -- stash it, send it across nodes, reply later |
-| bounded `mpsc` + `Stream`         | mailbox + `{active,N}` credits    | EQUAL locally; BEAM's crosses the network |
-| `select!` over channels           | one mailbox, `Delivery` match     | BEAM: one queue for calls, casts, sockets, signals, cluster events |
-| `Atomic*` / `compare_exchange`    | `atomics` / `counters`            | EQUAL -- the rare exact 1:1; just use the Rust primitive |
-| `ArcSwap::load`                   | `persistent_term:get`             | EQUAL read; BEAM's `put` copies the whole table + can global-GC -- never write it in a loop |
-| `Mutex<HashMap>` swap             | ETS `select_replace` (CAS)        | BEAM: lock-free per-object atomic compare-and-swap |
-| `BTreeMap<K, V>` (homogeneous)    | `ordered_set` (ANY term as key)   | BEAM: a heterogeneous total order Rust's `Ord` cannot express -- DREAM gives it to you as `OwnedTerm: Ord` |
-| `DefaultHasher` (seed-randomized) | `phash2` (portable)               | BEAM: byte-identical across nodes/arch/versions -- consistent hashing that agrees with the whole cluster |
-| `tracing` + manual span plumbing  | `seq_trace` (runtime-propagated)  | BEAM: the causality token rides every send automatically, cross-node |
-| signal handling (self-pipes, `tokio::signal`) | signals as MESSAGES  | BEAM: `SIGTERM` is just another receive arm |
-| memberlist/SWIM crates, etcd      | `nodeup`/`nodedown`, `pg`, `global` | BEAM: cluster membership, process groups, and global names are runtime built-ins delivered to your mailbox |
-| roll-your-own `JoinSet` restart   | supervisor trees                  | BEAM: strategies, escalation, intensity limits -- decades-hardened |
-| `panic = abort`, process dies     | let-it-crash + restart            | BEAM: failure is isolated, reported, and RECOVERED |
-| `std::fs`, `std::process`         | `file`, ports                     | RUST: just use std/tokio -- DREAM does not wrap what Rust does better |
+The closest Rust comparison is a task plus a channel, but the pid and failure
+relationships are part of the runtime rather than conventions added by each
+application. A supervisor can restart a Rust process in the same way it
+restarts an Erlang or Elixir process.
 
-## Codec type mapping (the shapes that cross the boundary)
+From a Rust application, [`Dream`](14-embedding.md) owns a running VM and
+[`Node`](04-messaging.md) is the off-VM handle used to spawn processes,
+evaluate BEAM functions, and route messages. Spawn operations return a
+`ProcessHandle` scoped to that VM:
 
-The container codec (v0.8 B2). The one line to internalise: **`Vec<u8>` is
-a LIST, not a binary** -- byte buffers want `Bytes`.
+```rust
+let dream = Dream::start(DreamConfig::new())?;
+let counter = dream
+    .node()
+    .spawn_typed_gen_server(name, Counter { value: 0 })?;
 
-| You have (Rust)         | On the wire (BEAM)             | Note |
-|-------------------------|--------------------------------|------|
-| `Vec<T>`                | a proper list `[..]`           | INCLUDING `Vec<u8>` -- a LIST of small integers, **NOT** a binary |
-| `Bytes` / `&[u8]`       | a binary `<<..>>`              | the owned / borrowed BYTE-BUFFER types -- reach for these for binary data |
-| `String` / `&str`       | a UTF-8 binary                 | Elixir text IS a binary |
-| `(A, B, ..)`            | a tuple `{A, B, ..}`           | exact arity (1..8) |
-| `Option<T>`             | the value, or the atom `nil`   | BARE value; a struct FIELD `Option` is the separate absent-key mechanism |
-| `HashMap` / `BTreeMap`  | a map `#{..}`                  | keys are DATA (any term), decoded via `Decode` -- not just atoms |
-| `i128`/`u128`/`BigInt`  | an integer (bignum)            | arbitrary precision |
-| `IoData`                | binary / charlist / iolist     | decode-only; flattens to bytes |
+let count: Count = counter.call_blocking(Increment { by: 1 })?;
+dream.stop();
+```
 
-Why the `Vec<u8>` split: a blanket `Vec<T>`-as-list impl and a
-`Vec<u8>`-as-binary impl cannot coexist in stable Rust (coherence), and the
-demo-blocking need is the generic `Vec<T>` list -- so `Bytes` carries the
-binary, exactly as `serde_bytes::ByteBuf` does. Encoding a byte buffer as
-`Vec<u8>` is a valid but bloated list (a cons cell per byte); the reserved
-lint `DVM-L050` (`13-lints.md`) flags it.
+The handle can expose its canonical BEAM pid for encoding and diagnostics, but
+host-side routing stays attached to the VM that created it. This matters when a
+process hosts more than one local VM: their canonical local pid values may be
+equal.
 
-## Instincts that serve you
+## Choose where the Rust process runs
 
-- **Your enums are protocols.** `#[derive(Encode, Decode)]` on the
-  types you would have defined anyway; structs become maps, enums
-  become tagged tuples -- idiomatic on the Elixir side with zero
-  schema/codegen.
-- **`?` composes across the boundary.** Import errors, call errors,
-  exit reasons -- all convert; a fiber body reads like ordinary
-  fallible Rust.
-- **Iterators, `std::fs`, your crate ecosystem** -- all still yours.
-  The boundary does not wrap what Rust already does better; it adds
-  the process fabric around it.
-- **State machines**: your `enum State` + `loop`/`match` instinct is
-  the BLESSED shape here (compiler-checked exhaustiveness beats
-  callback-per-state -- see `12` for the other direction).
+DREAM offers several process homes because Rust libraries have different
+execution needs. Choose per service, not per application.
 
-## Instincts that mislead you
+| Home | API | Good fit | Important tradeoff |
+| --- | --- | --- | --- |
+| Typed service | `spawn_typed_gen_server` | Request/reply services supervised from Rust or Elixir | Callback-shaped service API |
+| Async task | `ProcessSpec::async_task` | Tokio-native I/O and async libraries | Async coloring and off-scheduler message hops |
+| OS thread | `ProcessSpec::thread` | Blocking libraries, FFI, or thread-affine state | A real thread per process; admission is bounded |
+| Scheduler fiber | `ProcessSpec::fiber` | Sequential code that needs blocking-looking mailbox operations | Experimental surface; pinned to one scheduler |
 
-- **"I need `Send` + `Arc<Mutex>` for shared state."** Usually no: a
-  fiber's state is plain `!Send` locals, and "shared" state is usually
-  a process you `call`. Reach for ETS/`persistent_term` reads before
-  reaching for a mutex.
-- **"Async is how you do concurrency."** Here, PROCESSES are. The
-  async tier exists and is first-class, but the fiber tier gives you
-  concurrency with none of the coloring -- and either way, one process
-  = one sequential story.
-- **"Errors are `Result`, crashes are bugs."** BEAM has a third thing:
-  deliberate, isolated, SUPERVISED failure. `env.call(peer, req)?`
-  exiting your process on failure is often the DESIGNED behavior --
-  the supervisor restart is the recovery path, not an exception
-  handler. Also note Erlang's error model is 3-class (`error` / `exit`
-  / `throw`); the codec preserves the class tag when BEAM code you
-  evaluated raises, so you can match what `try/catch` would see.
-- **"A dead recipient is an error."** `send` to a dead pid SUCCEEDS
-  silently -- that is BEAM semantics, and monitors (not send results)
-  are how you observe liveness.
-- **"Borrow everything, copy nothing."** Zero-copy decode is there
-  (`DecodeRef`), but the borrow law (`03`) will stop you at compile
-  time from holding a slot borrow across a suspend -- when the
-  compiler asks for `.to_owned()`, that copy is load-bearing, not
-  bureaucracy. And a borrowed slice of a big binary pins the whole
-  binary (same as BEAM sub-binaries) -- copy small slices out of big
-  parents you intend to drop.
-- **"The registry is a `HashMap` I query."** Names, groups (`pg`),
-  and global names are LIVE: you can subscribe and get membership
-  changes as messages instead of polling.
+The [process homes guide](01-tiers.md) describes the detailed contracts.
 
-## When to reach for Elixir anyway (even at perf parity)
+Do not block a scheduler thread. Blocking system calls and libraries belong on
+the thread home. Async libraries belong on the async home. A fiber may wait
+through its provided suspension operations, which park the fiber while the
+scheduler runs other work.
 
-Four things stay on the BEAM-language side of the ledger no matter how
-fast the boundary gets, because they are LANGUAGE properties:
+## Terms and Rust types
 
-1. **In-place hot reload** -- Erlang modules change while running,
-   against live state, cluster-wide. Your Rust rolls; their code
-   morphs. Put weekly-churn business logic there.
-2. **Uniform preemptability** -- Erlang has no loops, only calls, so
-   every path yields automatically; a bad handler CANNOT starve its
-   neighbors. Your fairness is structural + cooperative (real, and
-   auditable -- but a discipline). For code paths you cannot fully
-   review, their guarantee beats your discipline.
-3. **Live-ops interactivity** -- a production shell that evaluates
-   brand-new code against live state. You can inspect and trace a
-   Rust process; you cannot conjure new behavior into it.
-4. **Crash totality** -- NIF-free Erlang cannot corrupt anything or
-   kill the VM. Safe Rust is close; "close" is the difference.
+`Encode` and `Decode` translate ordinary Rust values to ordinary BEAM terms.
+There is no second wire protocol.
 
-The corollary: at parity the hop cost is out of the equation entirely
-(`15-performance.md`), so this list IS the language decision.
+| Rust | BEAM term |
+| --- | --- |
+| `Vec<T>` | list |
+| `Bytes` or borrowed byte slice | binary |
+| `String` or `&str` | UTF-8 binary |
+| tuples | tuples |
+| `HashMap` / `BTreeMap` | map |
+| integer types and `BigInt` | integer |
+| derived structs | map or tuple, as selected by `#[term(...)]` |
+| derived enums | tagged or untagged shapes, as selected by `#[term(...)]` |
 
-## What you gain that Rust cannot give you
+`Vec<u8>` follows the generic `Vec<T>` rule and encodes as a list of integers.
+Use `Bytes` for binary data. See [terms and codecs](02-terms-and-codec.md) for
+derive attributes, borrowed decoding, and ownership across a suspend point.
 
-Supervision trees; hibernation and state handoff (a process that MOVES
-across nodes during a deploy); `sys`-style live state inspection of a
-running process (rendered at a suspend point -- no `Debug`-on-another-
-thread hazards); zero-config causal tracing; cluster membership as
-mail; hot-reloadable orchestration above you (the Elixir half reloads
-in place while your Rust rolls). None of these have crates; they are
-runtime properties.
+## Requests, messages, and the open mailbox
 
-## What Rust gives you that BEAM code envies
+A request type names its reply:
 
-Compile-time exhaustive protocols; real zero-cost abstractions; the
-crate ecosystem; `!Send`-checked thread discipline; state machines
-with checked transitions; iterators over recursion; and -- with DREAM
--- native-speed compute inside the process model instead of beside it
-(no port round-trips, no NIF cliff).
+```rust
+#[derive(Encode, Decode, Request)]
+#[term(tuple)]
+#[reply(Count)]
+struct Increment {
+    by: u64,
+}
+```
 
+The same encoded request can be sent by Rust, Erlang, or Elixir. A typed Rust
+receiver still has an open BEAM mailbox, so it must account for terms outside
+its typed protocol. `Delivery::Foreign` preserves an unexpected term instead
+of pretending the mailbox is closed to other senders.
+
+Sending to a dead pid normally succeeds, matching BEAM semantics. Use a monitor
+when the application needs a liveness result. Calls add a reply capability and
+a timeout; they are not a stronger form of process identity.
+
+Avoid synchronous call cycles. A process waiting for a reply is not handling
+new mailbox messages, so A calling B while B calls A can deadlock just as it can
+with ordinary `gen_server` code. Split the work or defer the reply when a
+protocol can be re-entrant.
+
+## Failure and shutdown
+
+Rust `Result` remains useful for local, recoverable errors. A process exit is a
+separate runtime event: links propagate exits, monitors deliver `DOWN`, and a
+supervisor may restart the process.
+
+Panics at supported native boundaries are caught and converted into process
+failure when the binary uses `panic = "unwind"`. Unsafe code, aborting panics,
+out-of-memory conditions, and faults in native libraries still share the host
+process failure domain. Multiple embedded VMs provide state and lifecycle
+isolation, not a security sandbox.
+
+`Dream::stop` performs bounded VM shutdown and joins its scheduler. Dropping a
+process handle does not stop the process; process lifetime remains a VM concern.
+
+## When BEAM code is the simpler choice
+
+Rust is a good fit for existing Rust libraries, CPU-heavy work, strict typed
+state machines, and code that benefits from Rust's ownership model. Erlang or
+Elixir is often simpler for supervision trees, frequently reloaded business
+logic, interactive operations, and orchestration built around OTP behaviors.
+
+Crossing the boundary has a real cost, so keep tight data-plane loops on one
+side when measurements say the hop matters. Use process boundaries where they
+improve ownership, failure handling, or concurrency rather than scattering
+them through a hot loop.
+
+## Continue from here
+
+- [Embedding DREAM](14-embedding.md)
+- [Process homes](01-tiers.md)
+- [Messaging](04-messaging.md)
+- [Terms and codecs](02-terms-and-codec.md)
+- [Calling Erlang and Elixir from Rust](06-imports.md)
+- [Assembly](07-assembly.md)

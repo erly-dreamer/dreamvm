@@ -1,133 +1,153 @@
-# 12 -- Coming from Erlang/Elixir: Rust in terms you already know
+# Coming from Erlang or Elixir
 
-For the BEAM developer meeting the native tiers. The same map as `11`,
-reversed: your constructs, their Rust spellings, which side is
-stronger, and the honest tensions where the answer is "different, on
-purpose." Rows marked TENSION get a breakout below.
+A DREAM native process is still a BEAM process. It has a pid and mailbox, can
+be linked or monitored, and can sit under an ordinary OTP supervisor. The code
+inside that process happens to be Rust.
 
-## The one-paragraph reorientation
+Start with the [supervised counter example](../../examples/supervised-counter/).
+It is a normal Mix application whose Elixir supervisor starts a typed Rust
+service. The test crashes the service, observes a new pid, and calls the
+restarted process with `GenServer.call/2`.
 
-Rust is what you get when the COMPILER owns what OTP conventions and
-dialyzer only advise: message protocols are enums the compiler
-exhaustiveness-checks, state is mutable locals instead of threaded
-accumulators, ownership replaces copying discipline, and `Result` is a
-`{ok,_}|{error,_}` the compiler refuses to let you ignore. A DREAM
-native process is still a real process -- your supervision tree,
-`GenServer.call`, observer, and `:sys` all work on it -- but its inside
-is Rust, and some of your reflexes translate rather than transfer.
+## What stays familiar
 
-## The mapping table
+Elixir and Erlang callers send ordinary terms. They do not use a Rust-specific
+transport or generated client:
 
-| You know (OTP)                         | The Rust spelling                       | Stronger side + why |
-|----------------------------------------|-----------------------------------------|---------------------|
-| tail-recursive receive loop            | `loop { match fib.recv() { .. } }`      | EQUAL -- see TENSION 1 |
-| `gen_server` callbacks                 | erly-core trait (Home 1) or fiber loop  | EQUAL; DREAM adds compile-checked protocols |
-| `handle_continue`                      | code after spawn, before the loop       | RUST (fiber): nothing to fragment; Home 1 keeps `Continue` |
-| `gen_statem`                           | `enum State` + `loop`/`match`           | RUST greenfield -- see TENSION 2 |
-| postpone                               | a stash `Vec<Delivery<T>>`              | EQUAL -- postpone IS emulated selective receive; the fiber has `recv_refs` for the real thing |
-| `gen_event`                            | `Vec<Box<dyn Handler>>` / broadcast     | RUST: simpler, parallel, no shared-process bottleneck |
-| `receive ... after`                    | `recv_refs(&refs, deadline)`            | EQUAL (ref-shaped; see `04`) |
-| selective receive on SHAPE             | match in the handler + stash            | TENSION 3 |
-| `Task.async/await`                     | `eval` / `call_nb` + `recv_refs`        | EQUAL; DREAM's is typed |
-| list recursion `[H|T]`                 | iterators                               | RUST: no stack concern, fused, clearer |
-| accumulator threading                  | `let mut` locals                        | RUST: that is what mutation is FOR |
-| `throw` for non-local exit             | early `return` / `?`                    | RUST: control flow the compiler sees. (You cannot `throw` FROM Rust; `error`/`exit` cover the boundary) |
-| dialyzer specs                         | the type system                         | RUST: checked, not advised |
-| `binary:part` copy discipline          | `&[u8]` borrows + the borrow law        | EQUAL hazards, compiler-enforced on the Rust side |
-| iodata building                        | `Bytes` chains / iovec output           | EQUAL (the codec speaks iovec -- `02`) |
-| `:ets` / `:persistent_term`            | same stores, typed facade               | EQUAL -- they are the VM's, both sides share them |
-| hot code reload of YOUR module         | supervised restart + rolling deploy     | TENSION 4 |
-| `proc_lib`/crash reports/`:sys`        | same surfaces, native-aware             | EQUAL by design (08) |
+```elixir
+{:count, 42} = GenServer.call(:counter, {:increment, 42})
+```
 
-## TENSION 1 -- tail recursion: your loop construct, respelled
+The Rust service decodes the same tagged tuple into its request type. Replies,
+casts, links, monitors, and exit signals keep their BEAM shapes.
 
-On BEAM, tail recursion is not an optimization -- it is THE loop,
-because the language has no mutable rebinding, and constant-stack
-recursion is guaranteed semantics. Rust guarantees no tail-call
-optimization, and the honest translation is:
+Supervision design also stays on the OTP side when an Elixir or Erlang
+application owns the service. In the supervised example the child spec names a
+native service registered in the executable:
 
-- **Server loops:** `loop` + mutable locals IS your
-  `loop(State) -> receive ... loop(NState)` -- semantically identical
-  (constant stack, state threaded through iterations), arguably more
-  legible. Nothing is missing; this is the dominant case.
-- **Function-per-state machines** (`idle() -> running() -> idle()`):
-  mutual tail calls would grow a Rust stack. The blessed shape is the
-  state-enum trampoline -- `loop { state = match state { .. } }` --
-  which adds compiler-checked exhaustiveness. For very large modular
-  machines where each state wants its own function and file, this is
-  honestly less pleasant than mutual recursion; that residual is real.
-- **`become` (explicit tail calls)** is a nightly Rust experiment.
-  When it stabilizes, function-per-state tail calls become expressible
-  and are actually SAFER on a fiber (guaranteed constant stack
-  composes perfectly with guard-paged fiber stacks); nothing in this
-  design forecloses adopting it. Watch, don't wait.
-- **Deep data recursion:** use iterators. The fiber's generous stack
-  is a safety net, not an invitation.
+```elixir
+%{
+  id: :counter,
+  start: {:dreamvm, :spawn_native, [:supervised_counter, [], :counter]}
+}
+```
 
-## TENSION 2 -- gen_statem: the engine is not coming; the semantics are
+The supervisor does not need to know whether that service runs as an async
+task, OS thread, scheduler fiber, or typed host service. The executable's Rust
+registration selects the implementation.
 
-Greenfield state machines are better as Rust enums: exhaustive
-transitions in one match, no state atoms, and the fiber has REAL
-selective receive so you never need postpone-as-emulation. DREAM
-deliberately does not ship a gen_statem engine.
+## Protocols become Rust types
 
-But if you are PORTING a nontrivial gen_statem, respect what the
-engine was doing for you -- this is where ports get burned:
+A Rust request type declares its encoded shape and reply type:
 
-| gen_statem feature      | The Rust translation |
-|-------------------------|----------------------|
-| `event_timeout`         | one timer, cancel on ANY event (every `recv` return cancels/rearms) |
-| `state_timeout`         | one timer, cancel ONLY on state CHANGE -- and NOT on a self-transition; keep it across `keep_state` |
-| `{timeout, Name}`       | named timers in your state struct, each independent, restart-by-name |
-| `postpone`              | stash `Vec`, REPLAYED OLDEST-FIRST on state change, before new mail |
-| `state_enter`           | run entry code at ONE place -- the top of the loop on `prev != next` -- not at every transition call site |
-| `repeat_state`          | re-run that entry block without a state change |
+```rust
+#[derive(Encode, Decode, Request)]
+#[term(tuple)]
+#[reply(Count)]
+struct Increment {
+    by: u64,
+}
+```
 
-The three timeout kinds have DISTINCT cancellation rules (that is the
-whole point of having three), and `state_enter` exists precisely so
-common entry code cannot be forgotten at one of nine call sites. Write
-the table above into your port before writing code. If enough real
-ports hit this, a thin `statem!` helper (typed timer verbs with the
-correct cancellation + an on-enter hook -- NOT an engine) is the
-reserved answer.
+Derived structs and enums are protocol definitions, not a new wire format.
+Choose tuple, map, tagged, or untagged shapes that are natural for both
+languages. Keep the Elixir or Erlang pattern beside the Rust derive in tests so
+a protocol change fails on both sides.
 
-## TENSION 3 -- selective receive is ref-shaped here
+Some useful defaults differ from Elixir conventions:
 
-BEAM lets you `receive {tag, X} -> ...` leaving everything else
-parked. Native receive matches by REFERENCE (`recv_refs`) -- which
-covers what gen_call, monitors, and timers actually need -- plus
-take-first + match-in-handler + the stash idiom for everything else
-(which is what gen_statem's postpone is internally anyway). Priority
-traffic uses the runtime's priority-message lane (EEP-76), a send-side
-property. If a real port needs shape-based matching that the stash
-cannot express cleanly, the widen path (a compiled structural matcher)
-is designed and additive -- say so rather than contorting.
+- Rust `String` encodes as a UTF-8 binary.
+- `Vec<T>` encodes as a BEAM list, including `Vec<u8>`.
+- Use `Bytes` for a BEAM binary.
+- A typed receiver still has an open mailbox. Unexpected terms arrive as
+  `Delivery::Foreign`, rather than being discarded.
 
-## TENSION 4 -- your reload reflex
+See [terms and codecs](02-terms-and-codec.md) for the complete mapping.
 
-`c(Mod)` / `:sys.suspend` + code_change on live state is the reflex
-DREAM cannot give compiled-in Rust. The answer is a seam, not an
-apology: churny logic stays BEAM (reloads exactly as OTP, full
-fidelity); stable/hot logic is Rust (rolls with the node -- and, opt-in,
-HANDS OFF its state to the new node mid-roll, `05-lifecycle.md`, which
-is more than OTP gives you for a NIF). Typed imports re-validate on
-every reload and `dreamvm:native_info` lists anything you broke -- the
-3am `undef` is still possible (it is on OTP too), but it is no longer a
-surprise.
+## State and control flow inside the process
 
-## What will feel luxurious
+Rust uses mutable locals and `loop` where Erlang uses recursive state
+arguments. A small state machine usually becomes an enum and one exhaustive
+`match`:
 
-Protocols the compiler checks (add a message variant and every
-non-exhaustive match lights up); `?` instead of nested case; state as
-plain mutable locals; pattern types (a `Waypoint` struct instead of a
-3-tuple you memorized); performance without ports/NIF cliffs; and the
-same observability you already trust -- observer, `:sys.get_state`
-(redacted!), crash reports with `initial_call`, `:dbg` on the Rust
-pid's messages.
+```rust
+loop {
+    state = match (state, event) {
+        (State::Idle, Event::Start(job)) => State::Running(job),
+        (State::Running(job), Event::Finish) => State::Idle,
+        (state, _) => state,
+    };
+}
+```
 
-## What to keep doing exactly as before
+This is a translation, not a claim that OTP behavior modules are obsolete.
+`gen_statem` supplies timeout, postpone, state-enter, code-change, and system
+message semantics. A Rust port must model every behavior it still needs. For a
+service already expressed clearly as `gen_statem`, leaving its orchestration in
+BEAM code may be the simpler design.
 
-Supervision design; let-it-crash judgment; `GenServer.call` from your
-Elixir code (it cannot tell the target is Rust -- that is the design
-law); pg/global/registry usage; release/rolling-deploy discipline. The
-process model did not change. Only the inside of some processes did.
+## Waiting and blocking
+
+Native processes have several homes:
+
+- typed services for callback-shaped request/reply work;
+- async tasks for Tokio libraries and async I/O;
+- bounded OS threads for blocking libraries and FFI; and
+- scheduler fibers for sequential, blocking-looking mailbox code.
+
+A blocking function must not run on a scheduler thread. Put it on the thread
+home, or use an async library on the async home. Fiber waits use DREAM's
+suspension operations; arbitrary blocking calls inside a fiber still block its
+scheduler.
+
+The [process homes guide](01-tiers.md) describes the current contracts and
+limitations.
+
+## Failure semantics
+
+A normal Rust error remains a `Result` inside the service. A process exit is a
+BEAM lifecycle event. Linked processes receive exits according to their
+`trap_exit` setting, monitors receive `DOWN`, and supervisors may restart the
+failed child.
+
+With `panic = "unwind"`, supported native boundaries convert a Rust panic into
+a process failure. Unsafe code, aborting panics, out-of-memory conditions, and
+faults in native libraries can still terminate the shared OS process. Native
+code linked into a DREAM executable is trusted application code, not a sandbox.
+
+Standard pid operations and message tracing apply to native processes. Deeper
+state inspection depends on the process home and the service's explicit
+inspection support; do not assume every Rust local is automatically available
+through `sys:get_state/1`.
+
+## Code loading and upgrades
+
+Compiled-in Rust does not use BEAM hot code loading. Updating it means building
+and deploying a new executable. Keep frequently changed rules and orchestration
+in Erlang or Elixir when in-place module loading is valuable, and call that code
+from Rust through typed imports.
+
+Ordinary BEAM modules in the same application retain normal DREAM code-loading
+semantics. A rolling deployment may coordinate old and new nodes, but arbitrary
+Rust or BEAM process stacks are not transparently moved between nodes.
+
+## Assembly
+
+`dreamvm build` can compile a locked Mix production graph and combine it with
+native Rust crates in one executable. The application modules, dependencies,
+and `priv` resources pass through the same canonical packer. The resulting
+binary does not need a system Elixir or OTP runtime for those embedded
+contents.
+
+DREAM does not load arbitrary C NIF binaries. Existing NIF packages need a
+curated DREAM-native implementation or another supported backend. See
+[assembly](07-assembly.md) and [known limitations](../known-limitations.md).
+
+## Continue from here
+
+- [Supervised counter example](../../examples/supervised-counter/)
+- [Process homes](01-tiers.md)
+- [Messaging](04-messaging.md)
+- [Calling Erlang and Elixir from Rust](06-imports.md)
+- [Assembly](07-assembly.md)
+- [Embedding DREAM](14-embedding.md)
