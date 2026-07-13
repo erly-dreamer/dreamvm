@@ -254,9 +254,10 @@ signal to revisit.
 - **Integration consumers**: `dreamvm-loader`, `dreamvm-interp`,
   `dreamvm-bif-erlang`, and `dreamvm-host-runtime` use these fixtures as
   real-input sources. The host runtime's process-home coverage uses the
-  committed `global` and `fiber_via_registry` callbacks so resolver tests do
-  not discover or run a compiler. Consumer tests provide the functional
-  validation; this crate's tests only verify the loader API surface.
+  committed `global` and `fiber_via_registry` callbacks. Its Node eval,
+  import, and native get-state tests use committed probes for the same reason.
+  Consumer tests provide the functional validation; this crate's tests only
+  verify the loader API surface.
 - **No differential oracle here.** This crate is infrastructure; it
   has no BEAM-observable behaviour to pin. The oracle discipline (per
   ADR 0008) applies to the consuming crates, not the fixture store.

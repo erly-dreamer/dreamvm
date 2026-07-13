@@ -1,20 +1,12 @@
-//! End-to-end proof of `Node::call` over the DIRECT-WIRE alias gen_call
-//! (v0.8 C3): an off-VM caller `gen_call`s a supervised Rust gen_server and
-//! decodes its typed reply, the reply routing through the channel alias (the
-//! `reply_gen_call` local-alias fix).
+//! End-to-end tests for calls and sends through an off-VM `Node`.
 //!
-//! The full seam, nothing mocked: a real `spawn_gen_server` install (mint pid +
-//! register name + init + tokio drive task) on a real multi-thread runtime; the
-//! scheduler kept alive on its own thread via `SchedulerRuntime` (so `call_blocking`
-//! can block the test thread while the VM makes progress); a `Node` building the
-//! OTP 24+ `{'$gen_call', {From, [alias | Ref]}, Req}` envelope, the server
-//! answering via its ordinary `gen:reply`, and the alias-tagged reply routing
-//! back through the channel alias to the off-VM caller.
+//! A real scheduler and gen_server exercise alias-backed replies, typed calls,
+//! partial multi-call results, runtime ownership, and destination resolution.
+//! The via-registry case loads a committed callback fixture, so the suite does
+//! not need an Erlang compiler at runtime.
 
 #![cfg(feature = "beam")]
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
@@ -37,26 +29,6 @@ fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid atom")
 }
 
-fn erlc_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let erlc = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1/bin/erlc");
-    erlc.is_file().then_some(erlc)
-}
-
-fn unique_tmpdir(tag: &str) -> PathBuf {
-    let mut p = std::env::temp_dir();
-    p.push(format!(
-        "dreamvm-node-call-{tag}-{}-{:?}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&p).expect("mkdir");
-    p
-}
-
 struct TableLowerer<'a>(&'a AtomTable);
 impl AtomLowerer for TableLowerer<'_> {
     fn lower_atom(&self, a: &Atom) -> AtomIndex {
@@ -64,9 +36,12 @@ impl AtomLowerer for TableLowerer<'_> {
     }
 }
 
-/// A `{via, Module, Name}` dest whose registry Name is an atom.
-fn via_dest(module: &str, name: &str) -> NodeDest {
-    let name_term = OffHeapTerm::detach(&Term::atom_indexed(AtomIndex::pack(atom(name), 0, 0)));
+/// A `{via, Module, Name}` destination for the committed resolver fixture.
+fn via_dest(module: &str, target: &erly_symbols::Pid) -> NodeDest {
+    let name_term = OffHeapTerm::detach(&Term::tuple(vec![
+        Term::pid(dreamvm_term::Pid::new(target.clone())),
+        Term::atom_indexed(AtomIndex::pack(atom("resolver_probe"), 0, 0)),
+    ]));
     NodeDest::Via(atom(module), name_term)
 }
 
@@ -456,41 +431,15 @@ fn node_spawn_preserves_the_gen_server_init_reason() {
     );
 }
 
-const VIA_REG_SRC: &str = "\
--module(via_reg).
--export([whereis_name/1]).
-whereis_name(Name) -> erlang:whereis(Name).
-";
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn call_resolves_a_via_dest_through_whereis_name() {
-    let Some(erlc) = erlc_path() else {
-        eprintln!("skip: pinned erlc not installed");
-        return;
-    };
-    let dir = unique_tmpdir("via");
-    let erl = dir.join("via_reg.erl");
-    std::fs::write(&erl, VIA_REG_SRC).expect("write .erl");
-    assert!(
-        Command::new(&erlc)
-            .arg("-o")
-            .arg(&dir)
-            .arg(&erl)
-            .status()
-            .expect("spawn erlc")
-            .success(),
-        "erlc failed for via_reg"
-    );
-
     let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
-    // The registry module resolves a name -> pid via erlang:whereis/1.
-    let bytes = std::fs::read(dir.join("via_reg.beam")).expect("read .beam");
-    let repr = dreamvm_loader::parse_beam(&bytes).expect("parse .beam");
+    let bytes = dreamvm_test_fixtures::fixture_bytes("fiber_via_registry");
+    let repr = dreamvm_loader::parse_beam(bytes).expect("parse resolver fixture");
     let module: DreamModule =
-        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower");
+        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower resolver");
     sched.register_module(Arc::new(module));
-    // The target server, registered under `sum_svc`.
-    spawn_gen_server::<Sum>(
+    let target = spawn_gen_server::<Sum>(
         &mut sched,
         atom("sum_svc"),
         EtfTerm::Nil,
@@ -500,12 +449,12 @@ async fn call_resolves_a_via_dest_through_whereis_name() {
 
     let vm = SchedulerRuntime::spawn(sched);
 
-    // {via, via_reg, sum_svc}: the resolver evals via_reg:whereis_name(sum_svc)
-    // -> the server pid, then the call reaches it.
+    // The non-pid name forces the registry callback to run. It returns the
+    // target pid, and the original call resumes against that process.
     let reply: i64 = vm
         .node()
         .call(
-            via_dest("via_reg", "sum_svc"),
+            via_dest("fiber_via_registry", &target),
             SumReq { a: 40, b: 2 },
             std::time::Duration::from_secs(5),
         )
@@ -514,7 +463,6 @@ async fn call_resolves_a_via_dest_through_whereis_name() {
     assert_eq!(reply, 42);
 
     drop(vm);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

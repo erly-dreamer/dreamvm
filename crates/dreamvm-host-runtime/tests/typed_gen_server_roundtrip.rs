@@ -1,24 +1,17 @@
-//! v0.8 C2b proof: the two-term-worlds close. ONE `Request` protocol type,
-//! `Add`, serves all three audiences at once --
+//! Typed gen_server integration across Rust calls and BEAM wire terms.
 //!
-//! - (a) a native `Node::call` (the Rust caller tier, over `SchedulerRuntime`);
-//! - (b) a raw wire `{'$gen_call', {From, Mref}, {add, A, B}}` -- the exact
-//!   shape an Elixir `GenServer.call` puts on the wire (the C1 seam standard);
-//! - (c) a garbage call, which routes to the REQUIRED `handle_foreign` arm
-//!   without crashing the service (a foreign call is left un-replied,
-//!   BEAM-faithfully) --
+//! One `Add` request type serves a native `Node::call`, a raw
+//! `{'$gen_call', {From, Mref}, {add, A, B}}`, and the typed service callback.
+//! Foreign messages exercise `handle_foreign` without crashing the service.
 //!
-//! and the SERVICE itself is written against the same `Add` type through the
-//! typed callbacks: `handle_call` receives a decoded `Add` and returns a typed
-//! reply the layer encodes back. No hand-written `erly_etf::Term` matching in the
-//! callback body. Nothing mocked: a real `dreamvm_sched::Scheduler`, the real
-//! `spawn_typed_gen_server` install over the C1 home, the real
-//! `erly-genserver-core` dispatch.
+//! The tests run a real scheduler and gen_server dispatcher. The BEAM wrapper
+//! used by the get-state cases is a committed fixture rather than source
+//! compiled during the test.
 
 #![cfg(feature = "beam")]
 
+use std::sync::Arc;
 use std::time::Duration;
-use std::{path::PathBuf, process::Command, sync::Arc};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
@@ -64,47 +57,16 @@ impl AtomLowerer for TableLowerer<'_> {
     }
 }
 
-fn load_get_state_probe(sched: &mut Scheduler) -> bool {
-    let Some(home) = std::env::var_os("HOME") else {
-        return false;
-    };
-    let erlc = PathBuf::from(home).join(".local/share/mise/installs/erlang/29.0.1/bin/erlc");
-    if !erlc.is_file() {
-        return false;
-    }
-    let dir = std::env::temp_dir().join(format!(
-        "dreamvm-get-state-probe-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock after epoch")
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).expect("create probe dir");
-    let source = dir.join("native_get_state_probe.erl");
-    std::fs::write(
-        &source,
-        "-module(native_get_state_probe).\n-export([get_state/1, busy/1]).\nget_state(Pid) -> dreamvm_native:get_state(Pid).\nbusy(Pid) -> dreamvm_native:get_state(Pid, 10).\n",
-    )
-    .expect("write probe");
-    let status = Command::new(erlc)
-        .arg("-o")
-        .arg(&dir)
-        .arg(&source)
-        .status()
-        .expect("run erlc");
-    assert!(status.success(), "compile get_state probe");
-    let bytes = std::fs::read(dir.join("native_get_state_probe.beam")).expect("read probe");
-    let repr = dreamvm_loader::parse_beam(&bytes).expect("parse probe");
+fn load_get_state_probe(sched: &mut Scheduler) {
+    let bytes = dreamvm_test_fixtures::fixture_bytes("native_get_state_probe");
+    let repr = dreamvm_loader::parse_beam(bytes).expect("parse probe fixture");
     let module: DreamModule =
         lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower probe");
     sched.register_module(Arc::new(module));
-    let _ = std::fs::remove_dir_all(dir);
-    true
 }
 
 // ===========================================================================
-// THE one protocol definition -- used caller-side AND server-side.
+// The protocol definition shared by callers and the service.
 // ===========================================================================
 
 /// `{add, A, B}` on the wire (`#[term(tuple)]` on a named struct is the TAGGED
@@ -197,7 +159,7 @@ impl HandleCall<Ping> for DeferredCalc {
 }
 
 // ===========================================================================
-// E3: a service whose state renders for get_state (Inspect + inspect_state).
+// A service whose state renders for get_state (Inspect + inspect_state).
 // ===========================================================================
 
 /// A session state that derives `Inspect`: `hits` renders, `token` is redacted
@@ -368,7 +330,7 @@ fn sum_and_foreign(reply: &DreamTerm) -> (i64, i64) {
 }
 
 // ===========================================================================
-// The proofs.
+// Tests.
 // ===========================================================================
 
 /// (b) A raw wire `$gen_call` carrying the exact `{add, A, B}` shape reaches the
@@ -640,7 +602,7 @@ fn native_node_call_speaks_the_same_protocol() {
     drop(rt);
 }
 
-/// E3: a `sys:get_state`-shaped round trip against a native typed gen_server
+/// A `sys:get_state`-shaped round trip against a native typed gen_server
 /// returns `{ok, State}` where State is the `Inspect`-rendered map -- rendered
 /// WHERE the state lives (synchronously in the drive task's handle_sys), with
 /// the `#[inspect(redact)]` field replaced by `'$redacted'`. This is the
@@ -714,10 +676,7 @@ fn dreamvm_native_get_state_returns_the_rendered_state() {
             .is_some()
     );
     let mut sched = Scheduler::with_node(AtomTable::default(), bifs, Some(NODE));
-    if !load_get_state_probe(&mut sched) {
-        eprintln!("skip: pinned erlc not installed");
-        return;
-    }
+    load_get_state_probe(&mut sched);
 
     let pid = spawn_typed_gen_server(
         &mut sched,
@@ -760,10 +719,7 @@ fn dreamvm_native_get_state_softens_timeout_to_busy() {
     let rt = runtime();
     let bifs = BifTable::new();
     let mut sched = Scheduler::with_node(AtomTable::default(), bifs, Some(NODE));
-    if !load_get_state_probe(&mut sched) {
-        eprintln!("skip: pinned erlc not installed");
-        return;
-    }
+    load_get_state_probe(&mut sched);
     let silent = sched.process_table_mut().spawn(SpawnOpts::default());
     let vm = SchedulerRuntime::spawn_with_handle(sched, rt.handle().clone());
     let process = vm.node().bind_pid(silent);
@@ -780,10 +736,7 @@ fn dreamvm_native_get_state_returns_undefined_for_a_dead_process() {
     let rt = runtime();
     let bifs = BifTable::new();
     let mut sched = Scheduler::with_node(AtomTable::default(), bifs, Some(NODE));
-    if !load_get_state_probe(&mut sched) {
-        eprintln!("skip: pinned erlc not installed");
-        return;
-    }
+    load_get_state_probe(&mut sched);
     let dead = sched.process_table_mut().spawn(SpawnOpts::default());
     sched
         .process_table_mut()

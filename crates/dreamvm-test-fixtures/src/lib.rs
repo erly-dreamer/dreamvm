@@ -195,6 +195,12 @@ static BOOT_ACTION_NATIVE_FIBER_BEAM: &[u8] =
 // Fiber process-home resolver callbacks. These deliberately return a pid from
 // a non-pid name so tests cannot pass without executing whereis_name/1.
 static FIBER_VIA_REGISTRY_BEAM: &[u8] = include_bytes!("../fixtures/fiber_via_registry.beam");
+// Host-runtime Node and typed-service probes. These stay committed so ordinary
+// Rust test runs never discover or invoke an Erlang compiler.
+static NATIVE_GET_STATE_PROBE_BEAM: &[u8] =
+    include_bytes!("../fixtures/native_get_state_probe.beam");
+static NODE_EVAL_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/node_eval_probe.beam");
+static NODE_IMPORT_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/node_import_probe.beam");
 static GLOBAL_BEAM: &[u8] = include_bytes!("../fixtures/global.beam");
 /// NIF-5 zstd differential driver (`zstd:compress`/`decompress` via bytecode).
 static ZSTD_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/zstd_probe.beam");
@@ -1843,6 +1849,9 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "factorial_no_type_opt" => FACTORIAL_NO_TYPE_OPT_BEAM,
         "boot_action_native_fiber" => BOOT_ACTION_NATIVE_FIBER_BEAM,
         "fiber_via_registry" => FIBER_VIA_REGISTRY_BEAM,
+        "native_get_state_probe" => NATIVE_GET_STATE_PROBE_BEAM,
+        "node_eval_probe" => NODE_EVAL_PROBE_BEAM,
+        "node_import_probe" => NODE_IMPORT_PROBE_BEAM,
         "global" => GLOBAL_BEAM,
         "zstd_probe" => ZSTD_PROBE_BEAM,
         "file_bif_test" => FILE_BIF_TEST_BEAM,
@@ -2536,12 +2545,15 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "max_heap_size_offheap_mailbox",
         "meck_apply_fun_trap_test",
         "native_app_env_facade_probe",
+        "native_get_state_probe",
         "native_records",
         "native_wrapper_call",
         "nested_ho_bif_test",
         "nested_receive_saveptr",
         "nif_convert_fixture",
         "nif_resource_fixture",
+        "node_eval_probe",
+        "node_import_probe",
         "on_load_fail",
         "on_load_ok",
         "os_mon_callback_probe",
