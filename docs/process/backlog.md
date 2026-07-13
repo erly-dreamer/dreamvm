@@ -205,11 +205,6 @@ Current quality-of-life candidates:
   setup, distribution polling and queue drains, reconnects, and shutdown behind
   host-runtime before adding named distributed `DreamConfig` or an in-process
   local-cluster facade.
-- **Runtime bundle validation.** Make the public OTP and Elixir byte
-  constructors reject malformed or incorrectly laid-out runtime archives at
-  configuration time, matching the eager validation already required for
-  application payloads. Keep assembled and compiled-in bundle construction on
-  the same checked invariant.
 - **Mixed-language assembly completion.** Add pinned toolchain acquisition,
   isolated online/offline object reuse, a deliberate Cargo target interface,
   and filesystem development overlays with defined precedence and reload

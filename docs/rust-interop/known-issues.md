@@ -10,21 +10,6 @@ not keep resolved items.
 
 ## Correctness defects
 
-### Runtime bundle byte constructors do not validate runtime archives
-
-`RuntimeBundle::otp` and `RuntimeBundle::elixir` accept raw ZIP bytes but do
-not parse or validate them. `EmbeddedArchive` parses lazily and maps a malformed
-archive to an empty code path, so `Dream::start` can succeed with an OTP or
-Elixir profile whose modules later fail with `undef`. Application archives do
-not have this problem because `EmbeddedApplication::from_zip_bytes` validates
-their index, identity, bounds, and hashes eagerly.
-
-Evidence: the runtime constructors are infallible wrappers around
-`EmbeddedArchive::from_zip_bytes`, whose cached archive is `None` after a ZIP
-parse failure and whose `lib_ebin_dirs` then returns an empty list. Owner:
-runtime-bundle validation in the
-[interop backlog](../process/backlog.md#1-the-interop-buildout).
-
 ### Fibers cannot run during the daemon's synchronous boot shim
 
 The daemon drives boot on one thread and later moves the scheduler to its final

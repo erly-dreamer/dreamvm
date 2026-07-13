@@ -221,8 +221,8 @@ pub mod embed {
     //! non-distributed; stopping one does not stop its siblings.
     pub use dreamvm_host_runtime::{
         ApplicationBundle, ApplicationBundleError, BeamEnvironment, BeamEnvironmentError,
-        BootError, Dream, DreamConfig, EmbeddedApplication, RuntimeBundle, RuntimeBundleError,
-        RuntimeProfile, ShutdownOutcome,
+        BootError, Dream, DreamConfig, EmbeddedApplication, RuntimeArchiveError, RuntimeBundle,
+        RuntimeBundleError, RuntimeProfile, ShutdownOutcome,
     };
 }
 
@@ -439,8 +439,8 @@ pub mod prelude {
     pub use crate::config::{AppEnvError, AppEnvHost, app_env};
     pub use crate::embed::{
         ApplicationBundle, ApplicationBundleError, BeamEnvironment, BeamEnvironmentError,
-        BootError, Dream, DreamConfig, EmbeddedApplication, RuntimeBundle, RuntimeBundleError,
-        RuntimeProfile, ShutdownOutcome,
+        BootError, Dream, DreamConfig, EmbeddedApplication, RuntimeArchiveError, RuntimeBundle,
+        RuntimeBundleError, RuntimeProfile, ShutdownOutcome,
     };
     pub use crate::env::{BifEnv, CanSuspend, Env, IsSuspendable, NoSuspend, Pole};
     pub use crate::imports::{ImportError, beam_module};

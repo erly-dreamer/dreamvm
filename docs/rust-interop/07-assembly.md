@@ -102,6 +102,11 @@ For `minimal`, every application named in an embedded `.app` dependency list
 must also be present as a bundled application. The profile controls runtime
 contents, not Cargo features for your native crates.
 
+Compiled-in OTP and Elixir archives are validated before the VM starts. The
+same check applies when an embedding application supplies runtime bytes:
+malformed archives, unsafe or duplicate paths, non-file entries, and archives
+without a `lib/<application>/ebin/<file>` payload fail during configuration.
+
 ## Add rebar3 or Gleam projects
 
 BEAM projects can be combined in one manifest. They are built in manifest

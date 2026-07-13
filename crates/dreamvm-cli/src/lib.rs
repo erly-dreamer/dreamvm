@@ -49,7 +49,8 @@ use std::process::ExitCode;
 // depends only on `dreamvm-cli` (not `dreamvm-resources` directly) to record
 // its provenance before `run()`. See `build_cmd` + `docs/rust-interop/07`.
 pub use dreamvm_code_server::{
-    ApplicationBundle, EmbeddedApplication, RuntimeBundle, RuntimeBundleError, RuntimeProfile,
+    ApplicationBundle, EmbeddedApplication, RuntimeArchiveError, RuntimeBundle, RuntimeBundleError,
+    RuntimeProfile,
 };
 pub use dreamvm_resources::{ApplicationBuildInfo, BuildInfo, NativeCrate};
 

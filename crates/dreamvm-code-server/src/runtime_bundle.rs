@@ -1,7 +1,9 @@
 //! Immutable runtime content selected for one DREAM VM.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::fmt;
+use std::io::Cursor;
 use std::str::FromStr;
 
 use crate::{
@@ -78,6 +80,32 @@ pub enum RuntimeBundleError {
         /// Profile that excludes Elixir.
         profile: RuntimeProfile,
     },
+    /// The OTP archive is not a readable runtime ZIP with the canonical layout.
+    #[error("invalid OTP runtime archive: {0}")]
+    InvalidOtpArchive(#[source] RuntimeArchiveError),
+    /// The Elixir archive is not a readable runtime ZIP with the canonical layout.
+    #[error("invalid Elixir runtime archive: {0}")]
+    InvalidElixirArchive(#[source] RuntimeArchiveError),
+}
+
+/// A malformed or incorrectly laid-out runtime archive.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RuntimeArchiveError {
+    /// The bytes are not a readable ZIP container.
+    #[error("invalid ZIP container: {0}")]
+    InvalidZip(String),
+    /// An entry is not a normalized relative file path.
+    #[error("invalid runtime archive path {0:?}")]
+    InvalidPath(String),
+    /// Runtime payloads contain files, not directory or link entries.
+    #[error("runtime archive entry {0:?} is not a regular file")]
+    NonRegularFile(String),
+    /// Two central-directory entries name the same file.
+    #[error("duplicate runtime archive path {0:?}")]
+    DuplicatePath(String),
+    /// No application ebin payload can be installed on the code path.
+    #[error("archive has no lib/<application>/ebin/<file> entries")]
+    MissingEbin,
 }
 
 /// An immutable, per-VM runtime bundle.
@@ -102,34 +130,47 @@ impl RuntimeBundle {
         }
     }
 
-    /// An OTP runtime and optional assembled application payloads.
-    pub fn otp(otp_zip: impl Into<Cow<'static, [u8]>>, applications: ApplicationBundle) -> Self {
-        Self {
-            profile: RuntimeProfile::Otp,
-            otp: Some(EmbeddedArchive::from_zip_bytes(otp_zip, EMBEDDED_OTP_ROOT)),
-            elixir: None,
+    /// Validate an OTP runtime and bind optional assembled application payloads.
+    ///
+    /// The ZIP must use DREAM's runtime layout, including at least one
+    /// `lib/<application>/ebin/<file>` entry. Invalid containers and paths are
+    /// rejected before the bundle can be installed.
+    pub fn otp(
+        otp_zip: impl Into<Cow<'static, [u8]>>,
+        applications: ApplicationBundle,
+    ) -> Result<Self, RuntimeBundleError> {
+        Self::from_archives(
+            RuntimeProfile::Otp,
+            Some(EmbeddedArchive::from_zip_bytes(otp_zip, EMBEDDED_OTP_ROOT)),
+            None,
             applications,
-        }
+        )
     }
 
-    /// An Elixir runtime: OTP, Elixir, and optional assembled application payloads.
+    /// Validate an Elixir runtime: OTP, Elixir, and optional application payloads.
+    ///
+    /// Both ZIPs must use DREAM's runtime layout, including at least one
+    /// `lib/<application>/ebin/<file>` entry each.
     pub fn elixir(
         otp_zip: impl Into<Cow<'static, [u8]>>,
         elixir_zip: impl Into<Cow<'static, [u8]>>,
         applications: ApplicationBundle,
-    ) -> Self {
-        Self {
-            profile: RuntimeProfile::Elixir,
-            otp: Some(EmbeddedArchive::from_zip_bytes(otp_zip, EMBEDDED_OTP_ROOT)),
-            elixir: Some(EmbeddedArchive::from_zip_bytes(
+    ) -> Result<Self, RuntimeBundleError> {
+        Self::from_archives(
+            RuntimeProfile::Elixir,
+            Some(EmbeddedArchive::from_zip_bytes(otp_zip, EMBEDDED_OTP_ROOT)),
+            Some(EmbeddedArchive::from_zip_bytes(
                 elixir_zip,
                 EMBEDDED_ELIXIR_ROOT,
             )),
             applications,
-        }
+        )
     }
 
     /// Validate a bundle assembled from archive handles.
+    ///
+    /// This applies the same ZIP and layout checks as [`Self::otp`] and
+    /// [`Self::elixir`], so compiled-in archives cannot bypass validation.
     pub fn from_archives(
         profile: RuntimeProfile,
         otp: Option<EmbeddedArchive>,
@@ -159,6 +200,12 @@ impl RuntimeBundle {
                 .is_none_or(|archive| archive.root() != EMBEDDED_ELIXIR_ROOT)
         {
             return Err(RuntimeBundleError::MissingElixir);
+        }
+        if let Some(otp) = &otp {
+            validate_runtime_archive(otp).map_err(RuntimeBundleError::InvalidOtpArchive)?;
+        }
+        if let Some(elixir) = &elixir {
+            validate_runtime_archive(elixir).map_err(RuntimeBundleError::InvalidElixirArchive)?;
         }
         Ok(Self {
             profile,
@@ -226,6 +273,52 @@ impl RuntimeBundle {
     }
 }
 
+fn validate_runtime_archive(archive: &EmbeddedArchive) -> Result<(), RuntimeArchiveError> {
+    let mut zip = zip::ZipArchive::new(Cursor::new(archive.blob_bytes()))
+        .map_err(|error| RuntimeArchiveError::InvalidZip(error.to_string()))?;
+    let mut paths = BTreeSet::new();
+    let mut has_ebin = false;
+
+    for position in 0..zip.len() {
+        let entry = zip
+            .by_index(position)
+            .map_err(|error| RuntimeArchiveError::InvalidZip(error.to_string()))?;
+        let path = entry.name().to_string();
+        if !valid_runtime_path(&path) {
+            return Err(RuntimeArchiveError::InvalidPath(path));
+        }
+        let unix_mode = entry.unix_mode().unwrap_or(0);
+        if entry.is_dir() || (unix_mode & 0o170000 != 0 && unix_mode & 0o170000 != 0o100000) {
+            return Err(RuntimeArchiveError::NonRegularFile(path));
+        }
+        if !paths.insert(path.clone()) {
+            return Err(RuntimeArchiveError::DuplicatePath(path));
+        }
+
+        let parts: Vec<_> = path.split('/').collect();
+        has_ebin |= parts.len() == 4
+            && parts[0] == "lib"
+            && parts[2] == "ebin"
+            && !parts[1].is_empty()
+            && !parts[3].is_empty();
+    }
+
+    if !has_ebin {
+        return Err(RuntimeArchiveError::MissingEbin);
+    }
+    Ok(())
+}
+
+fn valid_runtime_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.contains('\\')
+        && !path.starts_with('/')
+        && !path.ends_with('/')
+        && !path
+            .split('/')
+            .any(|component| component.is_empty() || component == "." || component == "..")
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::{Cursor, Write};
@@ -254,13 +347,57 @@ mod tests {
 
         let otp_zip = zip("lib/stdlib-1/ebin/lists.beam", b"OTP");
         let elixir_zip = zip("lib/elixir-1/ebin/Elixir.Enum.beam", b"ELIXIR");
-        let otp = RuntimeBundle::otp(otp_zip.clone(), ApplicationBundle::empty());
+        let otp = RuntimeBundle::otp(otp_zip.clone(), ApplicationBundle::empty()).unwrap();
         assert!(otp.has_otp());
         assert!(!otp.has_elixir());
 
-        let elixir = RuntimeBundle::elixir(otp_zip, elixir_zip, ApplicationBundle::empty());
+        let elixir =
+            RuntimeBundle::elixir(otp_zip, elixir_zip, ApplicationBundle::empty()).unwrap();
         assert!(elixir.has_otp());
         assert!(elixir.has_elixir());
+    }
+
+    #[test]
+    fn byte_constructors_reject_malformed_runtime_archives() {
+        assert!(matches!(
+            RuntimeBundle::otp(b"not a zip".as_slice(), ApplicationBundle::empty()),
+            Err(RuntimeBundleError::InvalidOtpArchive(
+                RuntimeArchiveError::InvalidZip(_)
+            ))
+        ));
+
+        let otp_zip = zip("lib/kernel-1/ebin/kernel.beam", b"OTP");
+        assert!(matches!(
+            RuntimeBundle::elixir(otp_zip, b"not a zip".as_slice(), ApplicationBundle::empty(),),
+            Err(RuntimeBundleError::InvalidElixirArchive(
+                RuntimeArchiveError::InvalidZip(_)
+            ))
+        ));
+    }
+
+    #[test]
+    fn byte_constructors_reject_archives_without_runtime_layout() {
+        let wrong_layout = zip("kernel.beam", b"OTP");
+        assert_eq!(
+            RuntimeBundle::otp(wrong_layout, ApplicationBundle::empty()).unwrap_err(),
+            RuntimeBundleError::InvalidOtpArchive(RuntimeArchiveError::MissingEbin)
+        );
+    }
+
+    #[test]
+    fn archive_constructor_cannot_bypass_runtime_layout_validation() {
+        let archive =
+            EmbeddedArchive::from_zip_bytes(zip("kernel.beam", b"OTP"), EMBEDDED_OTP_ROOT);
+        assert_eq!(
+            RuntimeBundle::from_archives(
+                RuntimeProfile::Otp,
+                Some(archive),
+                None,
+                ApplicationBundle::empty(),
+            )
+            .unwrap_err(),
+            RuntimeBundleError::InvalidOtpArchive(RuntimeArchiveError::MissingEbin)
+        );
     }
 
     #[test]
@@ -276,7 +413,9 @@ mod tests {
         assert!(minimal_path.read_module_bytes(&enum_module).is_none());
 
         let mut otp_path = CodePath::new();
-        RuntimeBundle::otp(otp_zip.clone(), ApplicationBundle::empty()).install(&mut otp_path);
+        RuntimeBundle::otp(otp_zip.clone(), ApplicationBundle::empty())
+            .unwrap()
+            .install(&mut otp_path);
         assert_eq!(
             otp_path.read_module_bytes(&lists).as_deref(),
             Some(b"OTP".as_slice())
@@ -285,6 +424,7 @@ mod tests {
 
         let mut elixir_path = CodePath::new();
         RuntimeBundle::elixir(otp_zip, elixir_zip, ApplicationBundle::empty())
+            .unwrap()
             .install(&mut elixir_path);
         assert_eq!(
             elixir_path.read_module_bytes(&lists).as_deref(),

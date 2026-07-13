@@ -126,6 +126,14 @@ impl EmbeddedArchive {
         &self.root
     }
 
+    /// Compressed bytes backing this archive.
+    ///
+    /// Runtime-bundle construction uses these bytes to validate the public
+    /// archive contract before the handle reaches a code path.
+    pub(crate) fn blob_bytes(&self) -> &[u8] {
+        self.blob.as_ref().as_ref()
+    }
+
     /// Run `f` against the parsed-once ZIP archive, initializing it on first use.
     /// Returns `None` if the blob is malformed or `f` returns `None`.
     fn with_archive<R>(&self, f: impl FnOnce(&mut CachedArchive) -> Option<R>) -> Option<R> {

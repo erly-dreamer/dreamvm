@@ -123,6 +123,7 @@ mod author_surface {
     type NamesApplicationBundleError = ApplicationBundleError;
     type NamesRuntimeBundle = RuntimeBundle;
     type NamesRuntimeBundleError = RuntimeBundleError;
+    type NamesRuntimeArchiveError = RuntimeArchiveError;
     type NamesRuntimeProfile = RuntimeProfile;
 
     // C6: the typed BEAM-config surface (the imports' config twin).

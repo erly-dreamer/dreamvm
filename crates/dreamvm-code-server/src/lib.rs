@@ -109,5 +109,6 @@ pub use registry::{
     ModuleGeneration, ModuleSnapshot, RollbackResult, kill_pids_in_old,
 };
 pub use runtime_bundle::{
-    RuntimeBundle, RuntimeBundleError, RuntimeProfile, RuntimeProfileParseError,
+    RuntimeArchiveError, RuntimeBundle, RuntimeBundleError, RuntimeProfile,
+    RuntimeProfileParseError,
 };

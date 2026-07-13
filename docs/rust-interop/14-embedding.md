@@ -107,7 +107,7 @@ and hashes:
 ```rust,no_run
 use dreamvm_native::prelude::*;
 
-fn config() -> Result<DreamConfig, ApplicationBundleError> {
+fn config() -> Result<DreamConfig, Box<dyn std::error::Error>> {
     let app = EmbeddedApplication::from_zip_bytes(
         "my_app",
         "1.2.3",
@@ -117,14 +117,17 @@ fn config() -> Result<DreamConfig, ApplicationBundleError> {
     let runtime = RuntimeBundle::otp(
         include_bytes!("otp.zip").as_slice(),
         applications,
-    );
+    )?;
     Ok(DreamConfig::new().runtime_bundle(runtime))
 }
 ```
 
-Use runtime ZIPs produced by DREAM's assembly tooling. Runtime archive byte
-constructors do not yet validate malformed or incorrectly laid-out ZIPs; that
-gap is tracked in the [interop issue register](known-issues.md).
+Use runtime ZIPs produced by DREAM's assembly tooling. `RuntimeBundle::otp`
+and `RuntimeBundle::elixir` validate every runtime archive before returning:
+the ZIP must be readable, its entries must be normalized unique file paths,
+and it must contain the `lib/<application>/ebin/<file>` layout installed on the
+VM code path. Invalid OTP and Elixir archives are distinguished by
+`RuntimeBundleError` and their `RuntimeArchiveError` source.
 
 An OTP or Elixir profile still does not run a boot script or start the
 application controller. Calls that depend only on loadable modules work. Calls

@@ -142,6 +142,10 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
   slot into `CodePath`. Archive absence falls through to the filesystem.
   `RuntimeBundle` binds `minimal`, `otp`, or `elixir` selection, runtime
   archives, and application payloads into one immutable per-VM handle.
+  OTP and Elixir byte constructors are fallible: they eagerly reject malformed
+  ZIPs, non-normalized or duplicate paths, non-file entries, and archives with
+  no `lib/<application>/ebin/<file>` payload. Construction from compiled-in
+  `EmbeddedArchive` handles applies the same validation.
   A self-contained OTP `lib/` tree therefore remains served from an in-memory
   deflate ZIP blob, so a `dreamvm` binary
   built with the `embedded-otp` feature boots with no OTP install on disk. The

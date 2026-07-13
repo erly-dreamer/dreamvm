@@ -55,9 +55,8 @@ fn bundle() -> ApplicationBundle {
 
 #[test]
 fn dream_config_loads_a_module_from_an_immutable_bundle() {
-    let dream =
-        Dream::start(DreamConfig::new().runtime_bundle(RuntimeBundle::otp(empty_zip(), bundle())))
-            .unwrap();
+    let runtime = RuntimeBundle::otp(otp_zip(), bundle()).unwrap();
+    let dream = Dream::start(DreamConfig::new().runtime_bundle(runtime)).unwrap();
     let result: i64 = dream
         .node()
         .eval_blocking("factorial", "fact", &[5_i64])
@@ -66,10 +65,17 @@ fn dream_config_loads_a_module_from_an_immutable_bundle() {
     dream.stop();
 }
 
-fn empty_zip() -> Vec<u8> {
+fn otp_zip() -> Vec<u8> {
     let mut archive = Vec::new();
-    zip::ZipWriter::new(Cursor::new(&mut archive))
-        .finish()
+    {
+        let mut zip = zip::ZipWriter::new(Cursor::new(&mut archive));
+        zip.start_file(
+            "lib/kernel-1/ebin/kernel.beam",
+            zip::write::FileOptions::default(),
+        )
         .unwrap();
+        zip.write_all(b"unused fixture module").unwrap();
+        zip.finish().unwrap();
+    }
     archive
 }

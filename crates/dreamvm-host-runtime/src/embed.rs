@@ -56,7 +56,9 @@ pub use dreamvm_code_server::ApplicationBundleError;
 /// [`ApplicationBundle`].
 pub use dreamvm_code_server::EmbeddedApplication;
 /// Immutable per-VM runtime content and its explicit selection.
-pub use dreamvm_code_server::{RuntimeBundle, RuntimeBundleError, RuntimeProfile};
+pub use dreamvm_code_server::{
+    RuntimeArchiveError, RuntimeBundle, RuntimeBundleError, RuntimeProfile,
+};
 
 /// Initial environment visible to BEAM code and VM-spawned child programs.
 ///
