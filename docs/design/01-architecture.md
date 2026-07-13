@@ -1,252 +1,169 @@
 # Architecture
 
-DREAM's structural shape: the layer map, the crate tiers, and the
-v0.1 dependency graph.
+DREAM is split into small Cargo crates with an enforced dependency direction.
+Lower layers own formats and runtime values; higher layers assemble those
+pieces into a VM, an embedding API, and applications. A crate may depend on a
+lower layer or on an acyclic peer in the same layer. It may not depend upward.
+
+`cargo xtask check-layers` checks every workspace crate and rejects upward
+dependencies and same-layer cycles. The map in
+`crates/xtask/src/main.rs::layer_map` is the source of truth; this page explains
+the boundaries rather than duplicating every crate entry.
 
 ## Layer map
 
-Layer numbers are enforced by `cargo xtask check-layers` (ADR
-0001). A crate at layer N may depend on workspace crates at layer
-<= N. Same-layer DAGs are allowed; no upward dependencies.
+| Layer | Responsibility | Representative crates |
+| --- | --- | --- |
+| 4 | VM terms and `.beam` loading | `dreamvm-term`, `dreamvm-loader` |
+| 5 | Shared runtime vocabulary and data structures | `dreamvm-atom-table`, `dreamvm-error`, `dreamvm-nif`, `dreamvm-messaging`, `dreamvm-fiber`, `dreamvm-mailbox`, `dreamvm-resources`, `dreamvm-etf`, `dreamvm-timer`, `dreamvm-trace` |
+| 6 | Processes, IR, GC, persistent terms, and most BIF implementations | `dreamvm-process`, `dreamvm-ir`, `dreamvm-gc`, `dreamvm-bif-erlang`, `dreamvm-bif-crypto` |
+| 7 | Bytecode execution and VM subsystems | `dreamvm-interp`, `dreamvm-sched`, `dreamvm`, `dreamvm-code-server`, `dreamvm-ets`, `dreamvm-port`, `dreamvm-config`, `dreamvm-logging` |
+| 8 | Host and protocol adapters | `dreamvm-host-runtime`, `dreamvm-distribution`, `dreamvm-jit-cranelift`, `dreamvm-bif-pg` |
+| 9 | Node and application composition | `dreamvm-node`, `dreamvm-cli`, `dreamvm-code-server-cluster`, `dreamvm-tokenboard` |
+| 10 | External Rust SDK facade | `dreamvm-native` |
 
-### v0.1 (current workspace)
+Build-time macros, test support, and acceptance crates are outside the runtime
+layer graph. They are checked through their own dependency and consumer tests.
+The [crate index](../crates/) describes each crate's complete scope.
 
-```
-Layer 9: dreamvm-cli                       (binary, CLI surface)
-         |
-Layer 7: dreamvm-interp, dreamvm           (interpreter + Vm facade)
-         |
-Layer 6: dreamvm-ir, dreamvm-bif-erlang    (IR + BIF surface)
-         |
-Layer 5: dreamvm-atom-table, dreamvm-error (subsystems)
-         |
-Layer 4: dreamvm-term, dreamvm-loader      (foundation)
-         |
-Layer ~: (erly crates -- see ../erly/crates/xtask layer map)
-```
+## Application path
 
-Note: layers 8 and 9 were introduced at v0.3 for the distribution tier.
-`dreamvm-cli` was originally at layer 8; it was moved to layer 9 at v0.4
-(post-mortem #7 restructure) to give `dreamvm-distribution` a clean layer 8
-of its own. See the v0.3+ section below.
+Most Rust applications enter through the layer-10 SDK:
 
-Test-infrastructure crates (`dreamvm-test-harness`,
-`dreamvm-test-fixtures`) and the build-time crate (`xtask`) are
-exempt from the layer rule per ADR 0001.
-
-### v0.2 (shipped)
-
-Adds layers for the process model:
-
-- Layer 5 grows: `dreamvm-mailbox`, `dreamvm-resources`,
-  `dreamvm-bif-macro` (proc-macro; technically build-time).
-- Layer 6 grows: `dreamvm-gc`, `dreamvm-process`.
-- Layer 7 grows: `dreamvm-sched` (consumes processes + gc).
-
-### v0.3+ (shipped)
-
-The distribution tier shipped at v0.3 and was restructured at v0.4
-(post-mortem #7):
-
-- Layer 7 grows: `dreamvm-sched`, `dreamvm-ets`, `dreamvm-code-server`,
-  `dreamvm-port` (all ship at v0.3).
-- Layer 8: `dreamvm-distribution` (pure wire-format; no execution loop),
-  `dreamvm-jit-cranelift` (v0.4 stub), `dreamvm-bif-pg` (v0.4 stub).
-- Layer 9: `dreamvm-node` (coordinator; depends on distribution at 8),
-  `dreamvm-cli` (binary; depends on dreamvm at 7). Both moved from 8
-  to 9 at v0.4 to give distribution a clean layer. See post-mortem #7.
-
-The curated NIF crates (`dreamvm-bif-crypto`, `dreamvm-bif-jiffy`, etc.)
-sit at layer 6 or 7 depending on their deps (see `layer_map` in
-`crates/xtask/src/main.rs`).
-
-### v0.5 (shipped; boot-substrate program)
-
-The v0.5 boot-substrate program added:
-
-- Layer 6: `dreamvm-bif-file` -- the `file:` / `prim_file:` BIF surface +
-  `file_server_2` wiring; a thin wrapper over erly's `erly-file-host`
-  (erly-first per `docs/stewardship/erly-boundary.md`).
-- `dreamvm-node-substrate` -- DREAM's scheduler / process-table as an
-  impl of erly's `NodeSubstrate` trait (the post-v0.5 north star for
-  the Rust-path substrate; ADR 0011). Layer set above the process tier.
-
-The dual application-controller (ADR 0011) adds no crate: the OTP-path
-`.boot` executor lives in `dreamvm-code-server`, and the selector is
-boot-time wiring threaded from `dreamvm-config` / `dreamvm-cli`.
-
-## v0.1 dependency graph
-
-The runtime crates form this DAG (siblings co-exist at the same
-layer; arrows go upward):
-
-```
-                     dreamvm (layer 7)
-                  /     |        \
-                 /      |         \
-       dreamvm-loader   dreamvm-interp   dreamvm-bif-erlang
-       (layer 4)        (layer 7)        (layer 6)
-                            |
-                        dreamvm-ir (layer 6)
-                            |
-                  /---------+---------\
-       dreamvm-atom-table  dreamvm-error
-       (layer 5)           (layer 5)
-                  \         /
-                   dreamvm-term (layer 4)
-                       |
-                       v
-       (erly-symbols, erly-etf, erly-beam-format, erly-beam-disasm)
+```text
+Rust application
+    -> dreamvm-native
+    -> dreamvm-host-runtime
+    -> dreamvm-sched
+    -> process runtime, interpreter, and VM services
 ```
 
-`dreamvm-cli` sits above `dreamvm` at layer 9.
+`dreamvm-native` is an assembly facade. It re-exports the supported codec,
+messaging, process, resource, embedding, BIF, and import APIs so an application
+does not need to depend on implementation crates. The external-consumer checks
+in `just gate` enforce that one-dependency shape.
 
-`dreamvm-test-harness` consumes `dreamvm`; `dreamvm-test-fixtures`
-is a leaf carrying committed `.beam` bytes plus their `.erl`
-sources. Both are dev-dependency-only consumers; the layer rule
-excludes them.
+`dreamvm-host-runtime` owns application-facing VM lifecycle and off-scheduler
+Rust process homes. It creates the scheduler thread, connects host tasks and
+bounded threads to scheduler-owned state through queued effects, and exposes
+the `Dream` and `Node` handles used by the SDK.
 
-## Runtime tiers and the sans-io discipline
+`dreamvm-sched` is the runtime composition point. The BEAM build owns runnable
+bytecode processes, process tables, timers, native hosts, fibers, ports, and
+the channels through which asynchronous work returns. Its native-only
+`ProcessKernel` supplies the smaller Rust process runtime. These two paths use
+the same lower-level process vocabulary; consolidating their remaining
+parallel ownership is tracked in the
+[native process capability design](native-process-capability-boundary.md).
 
-Per ADR 0002:
+## Native-only and BEAM-capable builds
 
-- **Foundation tier** (layers 4-5): sans-io. Pure data and
-  algorithms. No tokio, no async-std, no socket dependencies.
-  Includes: `dreamvm-term`, `dreamvm-loader`, `dreamvm-atom-table`,
-  `dreamvm-error`.
-- **IR / bytecode tier** (layer 6): sans-io. The IR is a data
-  type; the BIF surface is a synchronous dispatch table.
-  Includes: `dreamvm-ir`, `dreamvm-bif-erlang`.
-- **Runtime tier** (layer 7): synchronous by design (the
-  interpreter dispatch loop). The top-level `dreamvm` library may
-  eventually expose async surfaces for embedded deployment shapes
-  (v0.2+).
-- **Distribution tier** (layer 8): async wire-format crate
-  (`dreamvm-distribution`). Sans-io codecs consumed by tokio-backed
-  adapters. erly's tokio adoption per its ADR 0028 applies here; DREAM
-  consumes the `-tokio` adapter crates. Sits at layer 8 so layer-7
-  runtime crates can depend on it.
-- **Application tier** (layer 9): runtime-agnostic. `dreamvm-node`
-  (coordinator) and `dreamvm-cli` (binary). The CLI picks whatever
-  runtime fits; the coordinator delegates the tokio runtime to the
-  caller.
+The SDK has two additive feature levels:
 
-## Identity types
+- `native-processes` provides pids, mailboxes, links, monitors, names,
+  supervision, and async, thread, and fiber process homes.
+- `beam` adds bytecode execution, BIFs, ETS, ports, distribution, code loading,
+  imports, and runtime bundles. It is the default and includes
+  `native-processes`.
 
-Per ADR 0004:
+The native-only dependency graph omits the interpreter, loader, code server,
+ETS, ports, distribution, and BIF implementation crates. This is a compile-time
+capability boundary, not merely a smaller runtime payload. Runtime profiles
+such as `minimal`, `otp`, and `elixir` select what a BEAM-capable executable
+carries after the `beam` feature is already enabled.
 
-- `AtomId`, `Pid`, `Ref`, `Port`, `NodeName` live canonically in
-  `erly-symbols`.
-- `dreamvm-term` wraps each in an in-VM packed shape
-  (`dreamvm_term::AtomIndex` carries the 24-bit index + 16-bit
-  generation needed for atom-table dispatch).
-- Wrappers are zero-cost when layouts match; conversions are
-  explicit; the canonical identity is never forked.
+See [Native process capability boundary](native-process-capability-boundary.md)
+for the checked package exclusions and supported behavior.
 
-## BIF surface
+## Identities and terms
 
-Per ADR 0003:
+Atoms, pids, references, ports, and node names have one canonical identity in
+`erly-symbols`. DREAM wraps those values only where the VM needs a packed or
+generation-aware representation. Public messaging and process APIs convert at
+the ownership boundary rather than inventing application-specific identity
+types.
 
-- v0.1: hand-written BIFs in `dreamvm-bif-erlang`. 16 BIFs
-  covering the factorial run path (arithmetic, comparison, list
-  basics, `is_*` guards, `+`, `-`, `*`, `==`, `=:=`).
-- v0.2+: the `#[bif]` macro from `dreamvm-bif-macro` is the
-  canonical way to ship a BIF. The macro generates dispatch glue,
-  inventory registration, reduction-cost annotation, and panic-
-  isolation.
+`dreamvm-term` owns the VM's internal term representation. `dreamvm-nif`
+provides the Rust authoring codec: borrowed `TermRef` values for decoding,
+`OwnedTerm` for detached arbitrary terms, and typed `Encode` and `Decode`
+implementations. `dreamvm-etf` handles the external term format. Keeping these
+jobs separate prevents internal word layout from leaking into ordinary Rust
+protocol types.
 
-The BIF inventory is built per-instance at startup; `BifRef` (a
-`u32` index into the inventory) is the in-IR reference shape.
+## Bytecode execution
 
-## Term representation
+The execution path is deliberately staged:
 
-- v0.1: `Term(Repr)` newtype with a boxed-tagged variant. The
-  `Repr` discriminant carries the tag; the payload is per-variant.
-- v0.2-v0.3: stays the same. The shape is observable from BIFs
-  and the interpreter; representation changes are opaque.
-- v0.4+: JIT may use type-specialized representations at call
-  sites where the type lattice proves the value is a known
-  type. The BEAM-facing surface stays as `Term`; representation
-  is a JIT detail.
-
-## Loader and IR
-
-- `dreamvm-loader` reads `.beam` IFF chunks (via `erly-beam-format`)
-  and decodes the bytecode (via `erly-beam-disasm`) into a
-  `ModuleRepr` in-memory shape.
-- `dreamvm-ir` lowers the raw `erly_beam_disasm::Instruction`
-  stream into a fixed-size DREAM instruction shape. Per-opcode
-  lowering functions validate operand shape and produce typed
-  fields.
-
-The IR is fixed-size per instruction (decision #5 from the
-decision deck). This costs some memory but pays back at dispatch
-time -- the interpreter does not need to dispatch on operand
-shape per instruction; the shape is in the type.
-
-## Interpreter
-
-`dreamvm-interp` runs the IR. v0.1 is the simplest threaded
-interpreter:
-
-- One process, no scheduler. The "process" at v0.1 is the main
-  thread.
-- No GC. The factorial run fits in a small heap; no collection
-  needed.
-- Synchronous BIF dispatch through the inventory.
-- Reduction counting present but not yet driving fairness
-  (single-process v0.1).
-
-v0.2+ grew the interpreter to per-pool monomorphized dispatchers;
-v0.4+ adds the JIT integration via patchpoints and stack maps.
-
-## Top-level library
-
-`dreamvm` is the embeddable Vm facade. v0.1 surface:
-
-```rust
-let vm = Vm::new()?;
-vm.load("factorial.beam")?;
-let result = vm.call("factorial", "fact", &[Term::Int(20)])?;
+```text
+.beam bytes
+    -> dreamvm-loader
+    -> dreamvm-ir
+    -> dreamvm-interp
+    -> dreamvm-sched
 ```
 
-The `Vm::call` shape is non-generic; per-pool / per-policy
-machinery sits behind an opaque `ProcessHandle` for v0.2+ growth.
+The loader parses and validates `.beam` data. The IR crate lowers decoded
+instructions into DREAM's fixed execution form. The interpreter executes that
+form against a process, while the scheduler owns fairness, lifecycle, timers,
+asynchronous completion, and cross-scheduler coordination. The Cranelift JIT
+is an optional higher-layer execution engine and does not change the BEAM-facing
+term or process contracts.
 
-## CLI
+BIFs are registered through the `#[bif]` surface. Pure or synchronous BIF
+families generally live at layer 6. BIFs that need VM services receive those
+services through explicit process or host boundaries rather than reaching
+upward into application composition.
 
-The `dreamvm-cli` crate provides the `dreamvm` binary:
+## Ownership and asynchronous work
 
-```sh
-dreamvm run factorial.beam factorial:fact/1 20
-```
+Mutable process lifecycle state belongs to its scheduler. Host tasks, OS
+threads, distribution drivers, and other asynchronous producers do not borrow
+a process table. They submit typed effects or queries, wake the owner, and let
+the scheduler apply the result. This keeps ordering visible and prevents two
+threads from independently mutating one process.
 
-The CLI surface (subcommands, flags, exit codes) is documented in
-`docs/crates/dreamvm-cli.md`. Its current command families cover one-shot
-execution and inspection, long-lived nodes and shells, Erlang and Elixir
-tools, cluster and diagnostic probes, and mixed-language assembly and linting.
+All schedulers in a VM share an `Environment` containing VM-owned registries
+and configuration. Each scheduler owns its run queue, resident process table,
+I/O receivers, caches, and scheduler-local accounting. Multiple `Dream`
+instances have separate environments and lifecycle, even when they borrow the
+same host Tokio runtime.
 
-## Test infrastructure
+Scheduler fibers are different from host async tasks: a fiber's coroutine body
+runs and is destroyed on its scheduler thread. It cooperates through explicit
+receive, call, send, and timer operations. Blocking work belongs in a bounded
+thread process; async libraries belong in an async process.
 
-- `dreamvm-test-fixtures` carries committed `.beam` files and the
-  `.erl` sources that produced them. Generation via
-  `cargo xtask gen-fixtures` (lands with v0.1 implementation work).
-- `dreamvm-test-harness` provides the BDD-shaped helpers that
-  per-crate tests consume: spawn a Vm, load a fixture, run a
-  call, assert against the differential oracle.
+The detailed invariants live in the
+[`dreamvm-sched` scope](../crates/dreamvm-sched.md) and
+[Rust process-home guide](../rust-interop/01-tiers.md).
 
-Both crates are dev-dependency-only consumers from the runtime
-crates' perspective; the layer rule excludes them.
+## Distribution and applications
 
-## What this document does not cover
+`dreamvm-distribution` owns the wire protocol and connection machinery.
+`dreamvm-node` composes that protocol into a live distributed node. The stock
+`dreamvm` executable is provided by `dreamvm-cli`; it is an application of the
+same lower-level crates available to embedders, not part of the VM core.
 
-- **Distribution wire format** (v0.3+): covered by erly's
-  `erly-erldist` and `docs/crates/dreamvm-distribution.md`.
-- **JIT integration** (v0.4+): covered by
-  `docs/crates/dreamvm-jit-cranelift.md`.
-- **Hot reload protocol** (v0.3+): covered by
-  `docs/crates/dreamvm-code-server.md`.
-- **GC strategy** (v0.2+): covered by `docs/crates/dreamvm-gc.md`.
+The reusable embedded distribution driver is not yet exposed through
+`dreamvm-native`. Node naming, EPMD, listeners, reconnects, polling, and
+distributed shutdown are still composed in the CLI daemon. This limitation is
+tracked in the [Rust interop issue register](../rust-interop/known-issues.md).
 
-When implementation reaches a milestone, the milestone-specific
-architecture notes land here as an appendix or a separate doc.
+## Test structure
+
+Compatibility tests use committed `.beam` fixtures built with the OTP version
+pinned in `mise.toml`. Differential tests compare DREAM with that reference VM.
+Constructed terms and processes remain useful for focused invariants, but they
+do not replace bytecode fixtures when observable BEAM behavior is under test.
+
+The main test-support crates are:
+
+- `dreamvm-test-fixtures` for source, compiled fixtures, and provenance;
+- `dreamvm-test-harness` for internal runtime test helpers;
+- `dreamvm-test` for the public external-project testing facade;
+- `dreamvm-test-epmd` for isolated distribution tests; and
+- `dreamvm-acceptance` for process-level workflows against the built CLI.
+
+Run `just gate` before a commit and `just preflight` for the full workspace and
+language-toolchain sweep. The complete policy is in
+[Test discipline](../stewardship/test-discipline.md).
