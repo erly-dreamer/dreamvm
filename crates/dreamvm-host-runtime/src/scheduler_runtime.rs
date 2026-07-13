@@ -205,7 +205,9 @@ impl SchedulerRuntime {
                 Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return false,
             }
         }
-        ack.wait();
+        if !ack.wait() {
+            return false;
+        }
 
         let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
         if self

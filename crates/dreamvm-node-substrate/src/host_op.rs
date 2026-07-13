@@ -21,34 +21,65 @@ use erly_symbols::{Atom, Pid, Ref};
 /// Scheduler acknowledgement for an ordered external-ingress fence.
 ///
 /// Equality is identity equality: cloned handles name the same one-shot fence.
-#[derive(Clone)]
-pub struct QuiescenceAck(std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+pub struct QuiescenceAck(std::sync::Arc<(std::sync::Mutex<QuiescenceState>, std::sync::Condvar)>);
+
+struct QuiescenceState {
+    acknowledged: bool,
+    handles: usize,
+}
 
 impl QuiescenceAck {
     /// Create an unacknowledged fence handle.
     pub fn new() -> Self {
         Self(std::sync::Arc::new((
-            std::sync::Mutex::new(false),
+            std::sync::Mutex::new(QuiescenceState {
+                acknowledged: false,
+                handles: 1,
+            }),
             std::sync::Condvar::new(),
         )))
     }
 
     /// Wait until the scheduler has drained every ingress operation ordered
     /// before this fence marker.
-    pub fn wait(&self) {
+    pub fn wait(&self) -> bool {
         let (state, wake) = &*self.0;
-        let mut acknowledged = state.lock().expect("quiescence fence mutex poisoned");
-        while !*acknowledged {
-            acknowledged = wake
-                .wait(acknowledged)
-                .expect("quiescence fence mutex poisoned");
+        let mut state = state.lock().expect("quiescence fence mutex poisoned");
+        while !state.acknowledged && state.handles > 1 {
+            state = wake.wait(state).expect("quiescence fence mutex poisoned");
         }
+        state.acknowledged
     }
 
     /// Mark the fence observed after the scheduler's ingress pass completes.
     pub fn acknowledge(&self) {
         let (state, wake) = &*self.0;
-        *state.lock().expect("quiescence fence mutex poisoned") = true;
+        state
+            .lock()
+            .expect("quiescence fence mutex poisoned")
+            .acknowledged = true;
+        wake.notify_all();
+    }
+}
+
+impl Clone for QuiescenceAck {
+    fn clone(&self) -> Self {
+        self.0
+            .0
+            .lock()
+            .expect("quiescence fence mutex poisoned")
+            .handles += 1;
+        Self(std::sync::Arc::clone(&self.0))
+    }
+}
+
+impl Drop for QuiescenceAck {
+    fn drop(&mut self) {
+        let (state, wake) = &*self.0;
+        let mut state = state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.handles -= 1;
         wake.notify_all();
     }
 }
@@ -553,4 +584,38 @@ pub enum SpawnReplyResponse {
         /// The refuse reason atom.
         reason: Atom,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::QuiescenceAck;
+    use std::time::Duration;
+
+    #[test]
+    fn quiescence_wait_reports_a_dropped_scheduler_marker() {
+        let waiter = QuiescenceAck::new();
+        let marker = waiter.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(waiter.wait()).unwrap());
+
+        drop(marker);
+
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1)),
+            Ok(false),
+            "a stopped scheduler must not strand the quiescence waiter"
+        );
+    }
+
+    #[test]
+    fn quiescence_wait_reports_an_acknowledged_marker() {
+        let waiter = QuiescenceAck::new();
+        let marker = waiter.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(waiter.wait()).unwrap());
+
+        marker.acknowledge();
+
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1)), Ok(true));
+    }
 }
