@@ -2208,9 +2208,10 @@ impl Scheduler {
                     if still_subscribed {
                         let msg = down_message(&ref_id, &watched, reason, &at);
                         if let Some(proc) = self.table.get_mut(pid) {
-                            proc.push_with_token(msg, None);
+                            proc.push_with_token(msg.clone(), None);
                             proc.rare_mut().monitors_out.remove(&ref_id);
                         }
+                        self.table.trace_message_enqueued(pid, &msg);
                     }
                 }
                 Signal::Exit {

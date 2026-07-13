@@ -136,6 +136,13 @@ reason. `link_to_parent`, `trap_exit`, and `init_timeout` are shared options;
 fiber stack size is a compile-time-home-specific option. A body returns
 `Result<(), ExitReason>`. Panics become `{rust_panic, Message}` exits.
 
+Receive tracing is also shared. Ordinary `receive` tracing fires at the
+scheduler-owned mailbox seam when a message becomes visible, before an async,
+thread, or gen_server bridge can forward it. This includes messages skipped by
+a selective receive. Sequential-trace token handling remains at matched
+removal, both for bridged homes and fibers. Removing a message does not emit a
+second ordinary trace event.
+
 The init handshake distinguishes a failure before readiness from a process that
 started and later crashed. `AsyncCtx::ready`, `ThreadCtx::ready`, or the first
 receive acknowledges readiness. Fiber receive operations provide the same
@@ -352,7 +359,8 @@ Focused integration tests are grouped by responsibility:
   `typed_gen_server_roundtrip.rs`, `gen_server_hibernate.rs`,
   `gen_supervisor_restart.rs`, `supervisor_spec.rs`;
 - process homes: `process_tier_sync.rs`, `process_tier_async.rs`,
-  `process_tier_thread.rs`, and `process_spec_ui.rs`;
+  `process_tier_thread.rs`, `process_spec_ui.rs`, and
+  `native_receive_trace.rs`;
 - native reachability: `native_spawn_seam.rs`;
 - host adapters: `file_server_2_*`, `file_open_device_read_line.rs`,
   `code_server_roundtrip.rs`, `io_*`, `global_name_server_roundtrip.rs`,

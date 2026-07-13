@@ -4041,13 +4041,13 @@ pub fn emit_send_event(
 }
 
 // ---------------------------------------------------------------------------
-// emit_recv_event -- called by the interpreter's RemoveMessage hook
+// emit_recv_event -- called when a message becomes visible in the mailbox
 // ---------------------------------------------------------------------------
 
 /// Emit a `{trace, Pid, 'receive', Msg}` event to the tracer.
 ///
-/// Called from `op_remove_message` when a message is consumed from the
-/// mailbox and `TRACE_RECEIVE` is set on the process.
+/// Called from the process table's scheduler-installed enqueue hook when a
+/// message becomes visible in the mailbox and `TRACE_RECEIVE` is set.
 ///
 /// OTP: `trace_receive` / `trace_receive_session` in `erl_trace.c:854`.
 pub fn emit_recv_event(table: &mut ProcessTable, tracee: &ErlPid, tracer: &ErlPid, msg: Term) {
@@ -4062,6 +4062,25 @@ pub fn emit_recv_event(table: &mut ProcessTable, tracee: &ErlPid, tracer: &ErlPi
         ts,
     );
     route_trace_event(table, tracee, tracer, event_msg);
+}
+
+/// Emit ordinary receive tracing for one message that just became visible in
+/// `receiver`'s mailbox.
+///
+/// OTP fires this from `handle_message_enqueued_tracing`, not from the receive
+/// expression that later removes a matching message. Keeping this callback in
+/// the trace crate lets [`ProcessTable`] own the visibility point without
+/// depending upward on trace term construction or tracer routing.
+pub fn emit_receive_on_enqueue(table: &mut ProcessTable, receiver: &ErlPid, msg: &Term) {
+    use dreamvm_trace::flags::TRACE_RECEIVE;
+
+    let (trace_flags, tracer) = process_trace_pair(table, receiver);
+    if trace_flags & TRACE_RECEIVE != 0
+        && let Some(tracer) = tracer
+        && &tracer != receiver
+    {
+        emit_recv_event(table, receiver, &tracer, msg.clone());
+    }
 }
 
 // ---------------------------------------------------------------------------

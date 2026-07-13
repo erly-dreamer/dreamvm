@@ -336,6 +336,14 @@ Differential: the `seq_trace_send_recv` scenario in the trace oracle
 `seq_trace_events`) captures the three-event sequence against OTP 29.0.1
 and asserts message-for-message equality.
 
+Ordinary process `receive` tracing is deliberately earlier than this
+sequential-trace hook. OTP calls `trace_receive` when a message becomes
+visible in the mailbox (`handle_message_enqueued_tracing` in
+`erl_proc_sig_queue.c`), including messages that the current selective receive
+will skip. DREAM uses the scheduler-installed `ProcessTable` visibility hook
+for the same timing. Removing the selected message applies only the sequential
+token semantics described above.
+
 **Decision: `seq_trace` is v0.6-IN, including cross-node token
 propagation (LANDED, O6).** Sequential tracing whose causality silently
 breaks the moment a message crosses a node boundary is a real

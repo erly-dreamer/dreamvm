@@ -23631,27 +23631,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
             }
 
-            // Chain B: emit receive trace event BEFORE consuming the message.
-            // OTP: `trace_receive` / `trace_receive_session` in erl_trace.c:854.
-            //
-            // The matched message is in X[0]: `LoopRec` stored it there when
-            // the pattern succeeded.  Reading X[0] is cheaper than re-peeking
-            // the mailbox and does not require a second table lookup.
-            if self.process.trace_flags != 0 {
-                use dreamvm_bif_erlang::trace::{emit_recv_event, process_trace_pair};
-                use dreamvm_trace::flags::TRACE_RECEIVE;
-
-                let (tf, tracer) = process_trace_pair(ctx.table, caller_erl_pid);
-                if tf & TRACE_RECEIVE != 0
-                    && let Some(tracer_pid) = tracer
-                {
-                    // X[0] holds the matched message (set by LoopRec at match
-                    // time; untouched until RemoveMessage fires).
-                    let msg = self.process.x_regs[0].clone();
-                    emit_recv_event(ctx.table, caller_erl_pid, &tracer_pid, msg);
-                }
-            }
-
             // Consolidated current-process access: consume the matched
             // message's token AND disarm the receive-after timer in a SINGLE
             // keyed borrow (was two table lookups -- one for the token consume,
@@ -27164,6 +27143,8 @@ fn drain_signals(
                 token,
                 priority,
             } => {
+                let trace_msg = msg.clone();
+                let mut enqueued = false;
                 if let Some(proc) = ctx.current_process_mut_or(caller_erl_pid) {
                     if priority {
                         // EEP-76 priority DOWN/EXIT: vacate the arrival slot and
@@ -27181,6 +27162,10 @@ fn drain_signals(
                             None => proc.push_msg_token(msg, token),
                         }
                     }
+                    enqueued = true;
+                }
+                if enqueued {
+                    ctx.table.trace_message_enqueued(caller_erl_pid, &trace_msg);
                 }
             }
             DrainOutcome::Discard => {

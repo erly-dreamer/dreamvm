@@ -61,6 +61,14 @@ use dreamvm_resources::cross_sched::Sender as CrossSchedSenderT;
 /// A cross-scheduler inbox sender carrying [`CrossSchedSignal`] (multi-scheduler R2).
 type CrossSchedSender = CrossSchedSenderT<CrossSchedSignal>;
 
+/// Scheduler-installed hook for ordinary receive tracing at mailbox enqueue.
+///
+/// The process layer owns the single message-visibility point but not trace
+/// term construction or tracer routing. A scheduler installs the trace
+/// implementation from `dreamvm-bif-erlang`; bare `ProcessTable` tests leave
+/// the hook absent.
+pub type ReceiveTraceHook = fn(&mut ProcessTable, &ErlPid, &Term);
+
 /// Whether a [`CrossSchedSignal`] is a DELIVERY signal -- one that ends up in the
 /// target process's `Inbox` (as a message or a drained signal) and is therefore
 /// subject to per-sender FIFO against the target's message stream.
@@ -1682,6 +1690,9 @@ pub struct ProcessTable {
     /// `install_migrated` and scrubs them at exit, so any sender on any scheduler
     /// can reach a receiver's `Inbox` without `&mut` on this table.
     inbox_directory: Option<Arc<InboxDirectory>>,
+    /// Optional ordinary receive-trace hook, called after a term becomes
+    /// visible in a traced process's mailbox.
+    receive_trace_hook: Option<ReceiveTraceHook>,
 }
 
 /// The per-scheduler cross-scheduler outbox: how *this* table reaches the
@@ -1798,6 +1809,22 @@ impl ProcessTable {
             max_processes: Self::DEFAULT_MAX_PROCESSES,
             cross_sched: None,
             inbox_directory: None,
+            receive_trace_hook: None,
+        }
+    }
+
+    /// Install the scheduler's ordinary receive-trace implementation.
+    pub fn set_receive_trace_hook(&mut self, hook: ReceiveTraceHook) {
+        self.receive_trace_hook = Some(hook);
+    }
+
+    /// Notify the installed trace implementation that `msg` became visible in
+    /// `target`'s mailbox. Delivery paths that fold signals directly into an
+    /// inbox use this after releasing their process borrow.
+    #[doc(hidden)]
+    pub fn trace_message_enqueued(&mut self, target: &ErlPid, msg: &Term) {
+        if let Some(hook) = self.receive_trace_hook {
+            hook(self, target, msg);
         }
     }
 
@@ -1866,6 +1893,7 @@ impl ProcessTable {
             max_processes: Self::DEFAULT_MAX_PROCESSES,
             cross_sched: None,
             inbox_directory: None,
+            receive_trace_hook: None,
         }
     }
 
@@ -2422,9 +2450,10 @@ impl ProcessTable {
         {
             return FastSend::Fallback;
         }
+        let trace_receive = proc.flags.trace_flags != 0;
         proc.push_msg_token_ref(msg, MsgToken::from_user_send(None));
         // Classified wake hint (ADR 0022 pt4 single-visibility-point applies: this
-        // arm runs ONLY on the resident, same-scheduler, untraced fast lane -- the
+        // arm runs ONLY on the resident, same-scheduler fast lane -- the
         // guards above bail on cross_sched / inbox_directory / seq-trace, so no
         // staged-before-visible ordering is at stake). A receiver parked in a
         // plain `receive` (`Waiting`) is flipped to `Runnable` HERE, under the
@@ -2437,13 +2466,17 @@ impl ProcessTable {
         // (`TrapWaiting`, whose mailbox-eligibility rule the drain owns), suspended
         // -- takes the plain path where the drain's `wake_eligible` check is
         // authoritative and unchanged.
-        if matches!(proc.status, ProcessStatus::Waiting) {
+        let result = if matches!(proc.status, ProcessStatus::Waiting) {
             proc.status = ProcessStatus::Runnable;
             let prio = proc.flags.priority;
             FastSend::DeliveredPreflipped(target.clone(), prio)
         } else {
             FastSend::DeliveredPlain(target.clone())
+        };
+        if trace_receive {
+            self.trace_message_enqueued(target, msg);
         }
+        result
     }
 
     /// Priority-aware form of [`Self::deliver_send`] (EEP-76). `priority` carries
@@ -4756,12 +4789,18 @@ impl ProcessTable {
     /// Use [`Self::send_with_token`] when the caller has a live seq_trace token
     /// (i.e. from `deliver_send` / `bif_send` paths).
     pub fn send(&mut self, target: &ErlPid, msg: Term) -> bool {
-        if let Some(proc) = self.processes.get_mut(target) {
+        let trace_msg = if let Some(proc) = self.processes.get_mut(target) {
+            let trace = proc.flags.trace_flags != 0;
+            let trace_msg = trace.then(|| msg.clone());
             proc.push_with_token(msg, None);
-            true
+            trace_msg
         } else {
-            false
+            return false;
+        };
+        if let Some(msg) = trace_msg {
+            self.trace_message_enqueued(target, &msg);
         }
+        true
     }
 
     /// Deliver a tokenless system message to `target` WHEREVER it currently lives,
@@ -4926,7 +4965,7 @@ impl ProcessTable {
         // which conflicts with the `&mut self.processes` below). Atom clone is a
         // cheap interned-handle copy.
         let local_node = self.local_node().clone();
-        if let Some(proc) = self.processes.get_mut(target) {
+        let trace_receive = if let Some(proc) = self.processes.get_mut(target) {
             // Intercept `{io_reply, ReplyAs, Reply}` messages that match a
             // pending io_reply_waiters slot registered by the synchronous
             // io_request round-trip (io:format / io:get_line / io:setopts with
@@ -5024,15 +5063,20 @@ impl ProcessTable {
                     return true;
                 }
             }
+            let trace_receive = proc.flags.trace_flags != 0;
             if priority {
                 proc.push_priority_msg_token_ref(msg, token);
             } else {
                 proc.push_msg_token_ref(msg, token);
             }
-            true
+            trace_receive
         } else {
-            false
+            return false;
+        };
+        if trace_receive {
+            self.trace_message_enqueued(target, msg);
         }
+        true
     }
 
     /// External-delivery shape: enqueue `msg` into `target`'s mailbox,
@@ -5126,8 +5170,15 @@ impl ProcessTable {
     /// mirroring the `deliver_send(_, wake_target_on_success = false)` contract.
     pub fn deliver_exit_reset(&mut self, target: &ErlPid, msg: Term) -> Option<ErlPid> {
         let target = self.localize_pid_for_lookup(target).into_owned();
-        let proc = self.processes.get_mut(&target)?;
-        proc.push_with_nil_token(msg);
+        let trace_receive = {
+            let proc = self.processes.get_mut(&target)?;
+            let trace = proc.flags.trace_flags != 0;
+            proc.push_with_nil_token(msg.clone());
+            trace
+        };
+        if trace_receive {
+            self.trace_message_enqueued(&target, &msg);
+        }
         Some(target)
     }
 
@@ -5385,12 +5436,19 @@ impl ProcessTable {
                 &self.atom_table,
             ),
         };
-        if let Some(observer_proc) = self.processes.get_mut(observer_pid) {
-            observer_proc.push_with_token(down, None);
+        let trace_receive = if let Some(observer_proc) = self.processes.get_mut(observer_pid) {
+            let trace = observer_proc.flags.trace_flags != 0;
+            observer_proc.push_with_token(down.clone(), None);
             if observer_proc.wake_eligible() {
                 observer_proc.status = ProcessStatus::Runnable;
                 self.pending_wakeups.push(observer_pid.clone());
             }
+            trace
+        } else {
+            false
+        };
+        if trace_receive {
+            self.trace_message_enqueued(observer_pid, &down);
         }
     }
 
@@ -5432,16 +5490,23 @@ impl ProcessTable {
             };
             let port_term = Term::port(dreamvm_term::Port::new(port.clone()));
             let msg = Term::tuple(vec![exit_atom, port_term, badsig_atom]);
-            if let Some(owner_proc) = self.processes.get_mut(owner) {
+            let trace_receive = if let Some(owner_proc) = self.processes.get_mut(owner) {
+                let trace = owner_proc.flags.trace_flags != 0;
                 // Port-exit hop: OTP hard-codes the seq_trace token to `NIL`
                 // (`c_p == NULL` in `send_gen_exit_signal`), so a token-owning
                 // owner RESETS its active token to `[]` on receiving this
                 // `{'EXIT', Port, badsig}` -- and no seq_trace event is emitted.
-                owner_proc.push_with_nil_token(msg);
+                owner_proc.push_with_nil_token(msg.clone());
                 if owner_proc.wake_eligible() {
                     owner_proc.status = ProcessStatus::Runnable;
                     self.pending_wakeups.push(owner.clone());
                 }
+                trace
+            } else {
+                false
+            };
+            if trace_receive {
+                self.trace_message_enqueued(owner, &msg);
             }
         } else {
             // Non-trapping owner: dies with reason `badsig`. `exit_process`
@@ -6091,6 +6156,7 @@ impl ProcessTable {
                     ),
                 };
                 let mut deactivate_alias = false;
+                let mut trace_receive = false;
                 if let Some(observer_proc) = self.processes.get_mut(observer_pid) {
                     // Gate on the monitor still being live (the observer may have
                     // demonitored), mirroring the interp B1 `still_subscribed`
@@ -6099,6 +6165,7 @@ impl ProcessTable {
                         .rare_opt()
                         .is_some_and(|r| r.monitors_out.contains_key(monitor_ref))
                     {
+                        trace_receive = observer_proc.flags.trace_flags != 0;
                         // EEP-76: a `[priority]` name-target monitor inserts its
                         // DOWN ahead of ordinary mailbox traffic. The name-target
                         // DOWN is delivered directly (not via `Signal::Down`), so
@@ -6109,9 +6176,10 @@ impl ProcessTable {
                             .priority_monitors_out
                             .remove(monitor_ref)
                         {
-                            observer_proc.push_priority_msg_token(down, MsgToken::Undefined);
+                            observer_proc
+                                .push_priority_msg_token(down.clone(), MsgToken::Undefined);
                         } else {
-                            observer_proc.push_with_token(down, None);
+                            observer_proc.push_with_token(down.clone(), None);
                         }
                         observer_proc.rare_mut().monitors_out.remove(monitor_ref);
                         // A `{alias, demonitor}` / `{alias, reply_demonitor}`
@@ -6131,6 +6199,9 @@ impl ProcessTable {
                 }
                 if deactivate_alias {
                     self.remove_alias(monitor_ref);
+                }
+                if trace_receive {
+                    self.trace_message_enqueued(observer_pid, &down);
                 }
                 continue;
             }

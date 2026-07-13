@@ -930,6 +930,10 @@ impl Scheduler {
         // through this Scheduler's view rather than a process-wide static
         // (the prior shape leaked exports across Scheduler instances).
         table.set_export_lookup(Arc::clone(&export_registry) as _);
+        // OTP ordinary `receive` tracing fires when a message becomes visible
+        // in the receiver's mailbox. The process table owns that visibility
+        // point; trace term construction and routing remain in bif-erlang.
+        table.set_receive_trace_hook(dreamvm_bif_erlang::trace::emit_receive_on_enqueue);
 
         // Spawn an unregistered placeholder process used as the "operator pid"
         // for any pre-AC Rust-side ETS operations (e.g. `seed_app_env` /
@@ -1099,6 +1103,7 @@ impl Scheduler {
         if let Some(lookup) = self.table.export_lookup() {
             table.set_export_lookup(Arc::clone(lookup));
         }
+        table.set_receive_trace_hook(dreamvm_bif_erlang::trace::emit_receive_on_enqueue);
         // Join the primary's node-global registered-name registry (K-A chunk
         // 5c). BEAM's registered-name namespace is one node-global table; a name
         // registered by a process homed on any scheduler must be visible to a

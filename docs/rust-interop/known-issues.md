@@ -96,16 +96,6 @@ Evidence: `dreamvm-fiber::handle` enumerates the current effect surface. Owner:
 experimental fiber runtime in the
 [interop backlog](../process/backlog.md#1-the-interop-buildout).
 
-### Native receive tracing is missing
-
-`erlang:trace/3` send events work when the destination is native, but receive
-events are emitted only from the interpreter's `op_remove_message`. Async,
-thread, fiber, and native gen_server consumers therefore do not emit receive
-trace events when they consume a delivery.
-
-Owner: scheduler-thread native drive hooks in the
-[interop backlog](../process/backlog.md#1-the-interop-buildout).
-
 ### `dreamvm_native:get_state/1` has no client wrapper
 
 OTP `sys:get_state/1` can inspect a typed native gen_server today. The planned

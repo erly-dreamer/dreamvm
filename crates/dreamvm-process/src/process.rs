@@ -84,12 +84,13 @@ pub struct MailboxAwaitState {
 pub enum MailboxAwaitResolution {
     /// A watched message matched and was removed from the inbox; `X[0]` should
     /// become `reply` (`{ok, Msg}`, the A5-internal resolution shape). `message`
-    /// and `token` are retained so the caller can apply the same receive tracing
-    /// and seq-trace semantics as the interpreter's `remove_message` opcode.
+    /// and `token` are retained so the caller can apply the same seq-trace
+    /// semantics as the interpreter's `remove_message` opcode. Ordinary receive
+    /// tracing already happened when the message entered the mailbox.
     Matched {
         /// The A5-internal `{ok, Msg}` result returned to the native caller.
         reply: Term,
-        /// The bare consumed message, retained for receive trace events.
+        /// The bare consumed message, retained for sequential trace events.
         message: Term,
         /// The three-state seq-trace token attached to the consumed entry.
         token: MsgToken,

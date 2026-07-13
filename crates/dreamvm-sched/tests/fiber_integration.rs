@@ -439,6 +439,43 @@ fn fiber_recv_refs_resolves_on_watched_reply() {
         "fiber never parked on recv-refs (mailbox_await not installed)"
     );
 
+    // Trace the fiber through a selective receive. OTP emits ordinary receive
+    // tracing when a message becomes visible in the mailbox, even when the
+    // current receive expression does not match it.
+    let tracer_pid = sched.process_table_mut().spawn(SpawnOpts::default());
+    {
+        let proc = sched
+            .process_table_mut()
+            .get_mut(&fiber_pid)
+            .expect("fiber exists");
+        proc.flags.trace_flags |= dreamvm_trace::flags::TRACE_RECEIVE;
+        proc.flags.tracer = Some(tracer_pid.clone());
+    }
+    assert!(
+        sched
+            .process_table_mut()
+            .deliver_routed(&fiber_pid, Term::int(99)),
+        "non-matching message delivery"
+    );
+    for _ in 0..10 {
+        let _ = sched.run_one();
+    }
+    let events = sched
+        .process_table()
+        .get(&tracer_pid)
+        .expect("tracer exists")
+        .inbox
+        .peek_all();
+    assert_eq!(events.len(), 1, "the unmatched enqueue emits one event");
+    assert!(
+        matches!(events[0].view(), ReprView::Tuple(trace)
+            if trace.len() == 4
+                && matches!(trace[2].view(), ReprView::Atom(a)
+                    if a.atom().as_str() == "receive")
+                && trace[3] == Term::int(99)),
+        "receive event must carry the unmatched message, got {events:?}"
+    );
+
     // A reply carrying the watched ref at the fixed OTP reply position (element 0
     // of a 2-tuple): {Ref, payload}.
     let reply = Term::tuple(vec![
@@ -446,7 +483,9 @@ fn fiber_recv_refs_resolves_on_watched_reply() {
         atom(b"pong"),
     ]);
     assert!(
-        sched.process_table_mut().deliver_routed(&fiber_pid, reply),
+        sched
+            .process_table_mut()
+            .deliver_routed(&fiber_pid, reply.clone()),
         "the watched reply must be delivered"
     );
 
@@ -470,5 +509,24 @@ fn fiber_recv_refs_resolves_on_watched_reply() {
     assert!(
         e.len() == 2 && matches!(e[0].view(), ReprView::Ref(r) if r.inner() == &watched),
         "fiber reply must carry the watched ref at element 0 (bare, unwrapped); got {val:?}"
+    );
+    let events = sched
+        .process_table()
+        .get(&tracer_pid)
+        .expect("tracer exists")
+        .inbox
+        .peek_all();
+    assert_eq!(
+        events.len(),
+        2,
+        "the two enqueues emit once each; removal must not double-emit"
+    );
+    assert!(
+        matches!(events[1].view(), ReprView::Tuple(trace)
+            if trace.len() == 4
+                && matches!(trace[2].view(), ReprView::Atom(a)
+                    if a.atom().as_str() == "receive")
+                && trace[3] == reply),
+        "receive event must carry the matched reply, got {events:?}"
     );
 }

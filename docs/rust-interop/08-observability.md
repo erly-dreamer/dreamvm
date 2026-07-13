@@ -186,15 +186,20 @@ increment:
   (`dreamvm-sched/tests/trace_hooks.rs`): a bytecode sender with
   `TRACE_SEND` at a native host produces `{trace, From, send, Msg,
   NativePid}`.
-- **`erlang:trace/3` `receive` on native pids -- NOT YET (known
-  issue).** The receive event is emitted from the interpreter's
-  `op_remove_message`, which native receivers never run, so a native
-  process's message CONSUMPTION currently produces no `receive` event.
-  The `:sys.trace`-style variant (log every `Delivery` in/out) shares
-  the same missing recv-path seam. Both are filed in `known-issues.md`
-  with the drive-path hook seam (the honest fix routes an
-  `emit_recv_event` from the scheduler-thread drive path, since the
-  async/thread tiers recv off-thread).
+- **`erlang:trace/3` `receive` on native pids -- VERIFIED and CLAIMED.**
+  Native receives emit at the scheduler-owned mailbox visibility seam, before
+  a detached term crosses to an async task, OS thread, or gen_server drive
+  task. This matches OTP's
+  `erl_proc_sig_queue.c::handle_message_enqueued_tracing`, which calls
+  `trace_receive` when a message becomes visible to the process. Every home
+  therefore produces `{trace, Pid, 'receive', Msg}` once per enqueued message,
+  including messages skipped by a selective receive. Sequential-trace token
+  handling stays at matched removal, matching `msg_instrs.tab::remove_message`.
+  `native_receive_trace.rs` proves exact shape and FIFO event order through the
+  public async, thread, fiber, and native gen_server boundaries;
+  `fiber_recv_refs_resolves_on_watched_reply` proves that an unmatched enqueue
+  is traced and later removal does not double-emit. The lower-level specialist
+  and sequential-token paths remain covered by `trace_hooks.rs`.
 - **seq_trace continuity** (`04-messaging.md`): the token crosses the
   boundary invisibly, so seq-trace-based causal tooling sees one
   system.

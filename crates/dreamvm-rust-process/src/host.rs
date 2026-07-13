@@ -11,12 +11,12 @@ use erly_symbols::Pid as ErlPid;
 use crate::trait_def::RustProcess;
 
 /// Remove the current message from a native process mailbox and apply the
-/// receive-side trace semantics shared with bytecode `remove_message`.
+/// sequential receive-trace semantics shared with bytecode `remove_message`.
 ///
 /// The term and its three-state seq-trace token are consumed from the same
-/// inbox entry. Ordinary receive tracing fires for every consumed message;
-/// sequential tracing then preserves, resets, or installs the receiver token
-/// and emits the token-carrying receive event when enabled.
+/// inbox entry. Ordinary receive tracing has already fired when the message
+/// entered the mailbox. This step preserves, resets, or installs the receiver
+/// token and emits the token-carrying receive event when enabled.
 #[doc(hidden)]
 pub fn take_native_message(table: &mut ProcessTable, pid: &ErlPid) -> Option<Term> {
     let (msg, token) = {

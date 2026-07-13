@@ -194,8 +194,7 @@ Current quality-of-life candidates:
   and add resolver-backed remote destinations without forking the existing
   routing contracts. Complete the remaining fiber eval, monitor, demonitor, and native
   timer effects through the same scheduler-side desire and resume protocol.
-- **Native observability completion.** Emit receive trace events when native
-  drive paths consume deliveries, and add the `dreamvm_native:get_state/1`
+- **Native observability completion.** Add the `dreamvm_native:get_state/1`
   timeout-softening client wrapper over the working `sys:get_state/1` transport.
 - **Reusable distribution composition.** Move node identity, EPMD and listener
   setup, distribution polling and queue drains, reconnects, and shutdown behind

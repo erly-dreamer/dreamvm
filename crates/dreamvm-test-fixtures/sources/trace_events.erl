@@ -8,6 +8,7 @@
 %%   - erts/preloaded/src/erlang.erl   (trace/3 API)
 -module(trace_events).
 -export([add/2, call_add/2, send_msg/2, recv_one/0, spawn_child/0, do_gc/0, do_nothing_exit/0]).
+-export([enable_receive_trace/2]).
 -export([run_chain/1, chain_f/1, chain_g/1, chain_h/1]).
 
 %% Used for return_to and call tracing.
@@ -46,6 +47,12 @@ call_add(A, B) ->
 send_msg(To, Msg) ->
     To ! Msg,
     Msg.
+
+%% Public trace/3 wrapper used by host-runtime boundary tests. Calling through
+%% real bytecode proves the author-facing API, including the wants_process BIF
+%% context, rather than mutating ProcessFlags from the test.
+enable_receive_trace(Pid, Tracer) ->
+    erlang:trace(Pid, true, ['receive', {tracer, Tracer}]).
 
 %% Waits to receive one message and returns it.
 recv_one() ->

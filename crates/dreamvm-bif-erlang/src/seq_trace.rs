@@ -631,33 +631,22 @@ pub fn emit_seq_trace_receive(
     );
 }
 
-/// Apply the observable side effects of consuming one native-process mailbox
-/// message.
+/// Apply sequential-trace token semantics after a native process removes one
+/// mailbox message.
 ///
 /// Bytecode receive performs this work in `remove_message`. Native Rust hosts,
 /// fibers, and mailbox-await consumers remove messages outside the interpreter,
 /// so they call this helper after removing the term and its inline [`MsgToken`]
-/// together. The order matches OTP and the interpreter path:
-///
-/// 1. emit the ordinary process `receive` trace for the consumed message;
-/// 2. preserve, reset, or install the receiver's sequential-trace token; and
-/// 3. for an installed token, emit the sequential `receive` event using the
-///    token fields as they arrived, before installation rewrites its clock.
+/// together. Ordinary process `receive` tracing already fired when the message
+/// became visible in the mailbox. Removal preserves, resets, or installs the
+/// receiver's sequential-trace token and, for an installed token, emits the
+/// sequential `receive` event using the fields as they arrived.
 pub fn apply_native_receive_semantics(
     table: &mut ProcessTable,
     receiver: &ErlPid,
     msg: &Term,
     token: MsgToken,
 ) {
-    use dreamvm_trace::flags::TRACE_RECEIVE;
-
-    let (trace_flags, tracer) = crate::trace::process_trace_pair(table, receiver);
-    if trace_flags & TRACE_RECEIVE != 0
-        && let Some(tracer) = tracer
-    {
-        crate::trace::emit_recv_event(table, receiver, &tracer, msg.clone());
-    }
-
     let arrived = match token {
         MsgToken::Undefined => None,
         MsgToken::Nil => {

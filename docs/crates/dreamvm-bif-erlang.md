@@ -2243,9 +2243,11 @@ All six deferred event classes are now implemented. Emission sites:
 - **`send`**: `op_send` in `dreamvm-interp/src/lib.rs`, BEFORE delivery (OTP
   semantic: trace fires before message lands). Gate: `TRACE_SEND`. Message:
   `{trace, From, send, Msg, To}`. OTP: `erl_trace.c:792`.
-- **`recv`**: `op_remove_message` in `dreamvm-interp/src/lib.rs`, reads X[0]
-  (the matched message stored by `LoopRec`). Gate: `TRACE_RECEIVE`. Message:
-  `{trace, Pid, 'receive', Msg}`. OTP: `erl_trace.c:871`.
+- **`recv`**: the scheduler-installed `ProcessTable` mailbox-visibility hook,
+  including signal-to-message conversion. Gate: `TRACE_RECEIVE`. Message:
+  `{trace, Pid, 'receive', Msg}`. OTP:
+  `erl_proc_sig_queue.c::handle_message_enqueued_tracing` and
+  `erl_trace.c:871`.
 - **`spawn`**: `spawn_mfa`, `bif_spawn_1`, `bif_spawn_opt_4`, `bif_spawn_opt_2`
   in `process.rs`. Gate: `TRACE_PROCS`. Message: `{trace, Parent, spawn, Child,
   {M, F, Args}}`. OTP: `erl_trace.c:1384`.

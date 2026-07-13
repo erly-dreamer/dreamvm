@@ -11,7 +11,7 @@
 //! - **`return_to`** -- `TRACE_RETURN_TO`; emitted by `op_return` when a
 //!   traced process returns from a function.
 //! - **`send`** -- `TRACE_SEND`; emitted by `op_send` after message delivery.
-//! - **`recv`** -- `TRACE_RECEIVE`; emitted by `op_remove_message` on match.
+//! - **`recv`** -- `TRACE_RECEIVE`; emitted when a message enters the mailbox.
 //! - **`spawn`** -- `TRACE_PROCS`; emitted by spawn BIFs after child PID.
 //! - **`exit`** -- `TRACE_PROCS`; emitted by scheduler before `exit_process`.
 //! - **`gc`** -- `TRACE_GC`; emitted by scheduler around `gc_minor`.
@@ -338,8 +338,8 @@ fn send_trace_fires_when_the_target_is_a_native_process() {
 // recv trace: TRACE_RECEIVE
 // ---------------------------------------------------------------------------
 
-/// The recv trace hook emits `{trace, Pid, 'receive', Msg}` when a
-/// TRACE_RECEIVE-flagged process's `RemoveMessage` opcode fires.
+/// The recv trace hook emits `{trace, Pid, 'receive', Msg}` when a message
+/// becomes visible in a TRACE_RECEIVE-flagged process's mailbox.
 ///
 /// Strategy: send a message to a tracer-process directly, then run a second
 /// process with TRACE_RECEIVE set that receives from its mailbox. The trace
@@ -372,12 +372,6 @@ fn recv_trace_event_emitted() {
         SpawnOpts::default(),
     );
 
-    // Plant a message in the receiver's mailbox directly.
-    {
-        let msg = Term::int(99);
-        sched.process_table_mut().send(&receiver_pid, msg);
-    }
-
     // Set TRACE_RECEIVE on the receiver.
     {
         let proc = sched
@@ -387,7 +381,9 @@ fn recv_trace_event_emitted() {
         proc.flags.trace_flags |= trace_flags::TRACE_RECEIVE;
         proc.flags.tracer = Some(tracer_pid.clone());
     }
-    // trace_flags synced at slot entry.
+    // Trace before enqueue: OTP emits from handle_message_enqueued_tracing,
+    // whether or not a later receive expression matches the message.
+    sched.process_table_mut().send(&receiver_pid, Term::int(99));
 
     let result = drive_until_both_exit(&mut sched, &receiver_pid, &tracer_pid, 5_000);
     let msg = result.expect("tracer must receive the recv trace event");
