@@ -8,10 +8,11 @@
 //! which a DREAM node wedges on the first Thousand-Island acceptor looping
 //! `gen_tcp:accept` at `infinity`.
 //!
-//! They run in a dedicated test binary because they touch the process-global
-//! `dreamvm_resources::async_bif` + socket resource tables (the same isolation
-//! reasoning as `async_io_delivery.rs`), serialised behind one lock so a second
-//! draining scheduler cannot steal a trap result.
+//! They run in a dedicated test binary because they touch process-global
+//! `dreamvm_resources::async_bif` state (the same isolation reasoning as
+//! `async_io_delivery.rs`), serialised behind one lock so a second draining
+//! scheduler cannot steal a trap result. Socket fixtures are registered in the
+//! explicit VM-owned TCP registry before the scheduler starts driving it.
 //!
 //! A multi-thread tokio runtime backs every test: a trapping BIF spawns its I/O
 //! driver task onto a tokio worker thread (NOT the scheduler thread), which is
@@ -213,6 +214,8 @@ fn assert_ok_bytes(result: &Term, expect: &[u8]) {
 /// Asserts the receiver is `TrapWaiting` before returning.
 fn setup_recv_parked() -> (Scheduler, erly_symbols::Pid, StdTcpStream) {
     let bif_table = bif_table_with_inet();
+    let mut sched = Scheduler::new(AtomTable::default(), bif_table_with_inet());
+    dreamvm_bif_inet::set_current_tcp_registry(sched.tcp_registry());
     let (listener, port) = make_listener(&bif_table);
     let client = StdTcpStream::connect(("127.0.0.1", port)).expect("client connect");
     let accept_ref = bif_table.lookup("gen_tcp", "accept", 1).unwrap();
@@ -224,8 +227,8 @@ fn setup_recv_parked() -> (Scheduler, erly_symbols::Pid, StdTcpStream) {
         ReprView::Tuple(t) if t.len() == 2 => t[1].clone(),
         other => panic!("accept returned non-ok: {other:?}"),
     };
+    dreamvm_bif_inet::clear_current_tcp_registry();
 
-    let mut sched = Scheduler::new(AtomTable::default(), bif_table_with_inet());
     let r_atoms = AtomTable::default();
     let (r_mod, r_fun) = call_bif_module(&r_atoms, "recv_proc", "do_recv", 2, "gen_tcp", "recv", 2);
     let receiver = sched.spawn(
@@ -430,6 +433,8 @@ fn blocking_send_traps_and_resumes_ok() {
     let _enter = rt.enter();
 
     let bif_table = bif_table_with_inet();
+    let mut sched = Scheduler::new(AtomTable::default(), bif_table_with_inet());
+    dreamvm_bif_inet::set_current_tcp_registry(sched.tcp_registry());
     let (listener, port) = make_listener(&bif_table);
     let _client = StdTcpStream::connect(("127.0.0.1", port)).expect("client connect");
     let accept_ref = bif_table.lookup("gen_tcp", "accept", 1).unwrap();
@@ -441,8 +446,8 @@ fn blocking_send_traps_and_resumes_ok() {
         ReprView::Tuple(t) if t.len() == 2 => t[1].clone(),
         other => panic!("accept returned non-ok: {other:?}"),
     };
+    dreamvm_bif_inet::clear_current_tcp_registry();
 
-    let mut sched = Scheduler::new(AtomTable::default(), bif_table_with_inet());
     let s_atoms = AtomTable::default();
     // do_send/2 receives (Socket, Data) and tail-calls gen_tcp:send/2.
     let (s_mod, s_fun) = call_bif_module(&s_atoms, "send_proc", "do_send", 2, "gen_tcp", "send", 2);
@@ -991,10 +996,11 @@ fn blocking_accept_parks_and_concurrent_process_runs() {
     let _enter = rt.enter();
 
     let bif_table = bif_table_with_inet();
-    let (listener, port) = make_listener(&bif_table);
-
     let atom_table = AtomTable::default();
     let mut sched = Scheduler::new(atom_table, bif_table_with_inet());
+    dreamvm_bif_inet::set_current_tcp_registry(sched.tcp_registry());
+    let (listener, port) = make_listener(&bif_table);
+    dreamvm_bif_inet::clear_current_tcp_registry();
 
     // The acceptor: `accept_loop:do_accept(L) -> gen_tcp:accept(L).`
     let acc_atoms = AtomTable::default();
@@ -1115,6 +1121,9 @@ fn blocking_recv_parks_until_data_arrives() {
     let _enter = rt.enter();
 
     let bif_table = bif_table_with_inet();
+    let atom_table = AtomTable::default();
+    let mut sched = Scheduler::new(atom_table, bif_table_with_inet());
+    dreamvm_bif_inet::set_current_tcp_registry(sched.tcp_registry());
     let (listener, port) = make_listener(&bif_table);
 
     // Accept a connection synchronously here (off-slot: current_pid is None, so
@@ -1129,9 +1138,7 @@ fn blocking_recv_parks_until_data_arrives() {
             other => panic!("accept returned non-ok: {other:?}"),
         }
     };
-
-    let atom_table = AtomTable::default();
-    let mut sched = Scheduler::new(atom_table, bif_table_with_inet());
+    dreamvm_bif_inet::clear_current_tcp_registry();
 
     // Receiver process: `recv_proc:do_recv(S) -> gen_tcp:recv(S, 0).`
     let r_atoms = AtomTable::default();
@@ -1226,10 +1233,11 @@ fn hundred_parked_acceptors_do_not_wedge_the_scheduler() {
     let _enter = rt.enter();
 
     let bif_table = bif_table_with_inet();
-    let (listener, _port) = make_listener(&bif_table);
-
     let atom_table = AtomTable::default();
     let mut sched = Scheduler::new(atom_table, bif_table_with_inet());
+    dreamvm_bif_inet::set_current_tcp_registry(sched.tcp_registry());
+    let (listener, _port) = make_listener(&bif_table);
+    dreamvm_bif_inet::clear_current_tcp_registry();
 
     // Spawn 100 acceptor processes, each looping a single blocking accept.
     let mut acceptors = Vec::new();
