@@ -113,7 +113,7 @@ impl Scheduler {
         self.env.resource_owner_registry.fire_owner_down(&owner);
     }
 
-    /// Apply the application start-type exit policy when a process exits (B1b).
+    /// Apply the application start-type exit policy when a process exits.
     ///
     /// If `exited_pid` was an application master (linked to the
     /// `application_controller`), the controller deregisters the app and
@@ -122,8 +122,8 @@ impl Scheduler {
     /// the controller would `{stop, ...}` on (`application_controller.erl:1251`)
     /// -- and the caller surfaces `RunResult::NodeTerminated`.
     ///
-    /// `reason_term` is the master's exit reason (the supervisor's exit reason,
-    /// forwarded by `dreamvm_app_master:main_loop/1`).
+    /// `reason_term` is the application controller or tracked master's exit
+    /// reason.
     pub(super) fn apply_app_master_exit_policy(
         &mut self,
         exited_pid: &ErlPid,
@@ -179,7 +179,7 @@ impl Scheduler {
         if !down {
             return None;
         }
-        // Task #54 (2): the node is going down. Before surfacing it, drive a
+        // The node is going down. Before surfacing it, drive a
         // controller teardown pass -- `exit(Master, shutdown)` EVERY remaining
         // running application master, newest-started first. OTP's controller
         // `terminate/2` does exactly this: it walks `S#state.running` and

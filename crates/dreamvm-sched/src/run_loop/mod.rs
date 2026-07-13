@@ -3131,7 +3131,7 @@ impl Scheduler {
                     self.close_owned_ports(&erl_pid);
                     self.cleanup_owned_ets_tables(&erl_pid);
                     self.cleanup_owned_resources(&erl_pid);
-                    // B1b: a master exiting `normal` only takes the node down for a
+                    // A master exiting `normal` only takes the node down for a
                     // `permanent` app; check before exit_process consumes the pid.
                     let normal_atom = Term::atom_indexed(
                         self.env
@@ -3473,7 +3473,7 @@ impl Scheduler {
                         // returns normally (`beam_emu.c:505-514`). Report it as
                         // `Exited` so callers (e.g. `run_entry`) see a successful
                         // exit rather than `Err`.
-                        // B1b: `exit(normal)` from a master only takes a permanent
+                        // `exit(normal)` from a master only takes a permanent
                         // app's node down.
                         let node_down = self.apply_app_master_exit_policy(&erl_pid, &reason_term);
                         self.emit_exit_trace(&erl_pid, reason_term.clone());
@@ -3501,7 +3501,7 @@ impl Scheduler {
                         if exc.class == ExceptionClass::Error || promoted_to_error {
                             self.emit_uncaught_error_report(&erl_pid, &reason_term);
                         }
-                        // B1b: an abnormal master exit takes the node down for
+                        // An abnormal master exit takes the node down for
                         // permanent/transient apps (the start-type policy).
                         let node_down = self.apply_app_master_exit_policy(&erl_pid, &reason_term);
                         self.emit_exit_trace(&erl_pid, reason_term.clone());
@@ -4257,7 +4257,7 @@ impl Scheduler {
                 // parked process is woken when its mailbox receives a
                 // matching message (via ProcessTable::send + Pool::wake).
                 RunResult::Waiting(_) => continue,
-                // B1b: a permanent/transient app's master died and the
+                // A permanent/transient app's master died and the
                 // start-type policy takes the node down. Record the reason and
                 // keep draining so the controller teardown sweep runs; surface
                 // it once the pool empties.
@@ -4369,7 +4369,7 @@ impl Scheduler {
                 }
                 RunResult::Yielded(_) => continue,
                 RunResult::Waiting(_) => continue,
-                // B1b / task #54 (2): the node went down (a permanent/transient
+                // The node went down (a permanent/transient
                 // app's master died). Record the reason and keep draining so the
                 // controller teardown sweep runs (every remaining app gets its
                 // orderly `terminate/1`); surface it as an exit-class exception

@@ -1,15 +1,16 @@
-//! Task #96: `application:config_change/3` live config reload.
+//! `application:config_change/3` live config reload.
 //!
 //! Tests the OTP config-reload sequence as called by `release_handler`:
 //!   1. `application_controller:prep_config_change/0` -- snapshot env.
 //!   2. Mutate env (simulates `change_application_data`).
 //!   3. `application_controller:config_change(EnvBefore)` -- diff and return `ok`.
 //!
-//! Uses the committed `cfg_reload_driver.beam` fixture (a library app with env
-//! `[{greeting, hello}, {port, 8080}]`; no `mod` key).
+//! Uses the committed `cfg_reload_driver.beam` fixture. Its application has env
+//! `[{greeting, hello}, {port, 8080}]` and a callback module that omits the
+//! optional `config_change/3` callback.
 //!
 //! The fixture:
-//!   1. Loads + starts `cfg_reload_lib` (library app, no callback module).
+//!   1. Loads + starts `cfg_reload_app`.
 //!   2. Calls `prep_config_change/0` -- verifies the snapshot includes the app.
 //!   3. Sets `greeting := world` via `application:set_env/3`.
 //!   4. Calls `config_change(EnvBefore)` -- must return `ok`.
@@ -19,8 +20,7 @@
 //! Boot preamble: the real OTP `application_controller` gen_server is started
 //! via the `kernelProcess(application_controller, start, [PackedKernel])`
 //! directive (same shape as the phase3/4/5/6 probes).  The `cfg_reload_driver`
-//! fixture then talks to the live gen_server rather than the retired Rust-AC
-//! intercept.
+//! fixture then talks to that live gen_server.
 //!
 //! Skipped (not failed) when OTP 29.0.1 is not installed (the `application.beam`
 //! auto-load needs the OTP ebin path).
@@ -89,7 +89,7 @@ fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
 /// Boot phase: starts the real OTP `application_controller` gen_server via the
 /// `kernelProcess(application_controller, start, [PackedKernel])` directive,
 /// mirroring the phase3/4/5/6 probe preamble.  The driver then calls into the
-/// live gen_server rather than the retired Rust-AC intercept.
+/// live gen_server.
 ///
 /// Returns `pass` when every step succeeds or a `{fail, Step, Got}` tuple when
 /// any step fails.
@@ -207,7 +207,7 @@ fn run_cfg_reload_driver(otp_root: &Path) -> Term {
 }
 
 /// Live config reload sequence through the real OTP `application_controller`
-/// gen_server (Chain A keystone: real AC now runs via `kernelProcess`).
+/// gen_server started via `kernelProcess`.
 ///
 /// Exercises `prep_config_change/0`, `config_change/1`, and the env-diff
 /// logic end-to-end.  The driver's `cfg_reload_app` uses `cfg_reload_cb` as

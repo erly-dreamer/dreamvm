@@ -238,11 +238,11 @@ pub enum RunResult {
     ///
     /// The process is parked; it will be re-enqueued when a message arrives.
     Waiting(ErlPid),
-    /// A `permanent`/`transient` application's top supervisor (its application
-    /// master) exited abnormally, so the start-type policy takes the node down
-    /// (B1b). The term is the OTP `{application_terminated, App, Reason}`
-    /// shape. The driving loop stops and surfaces this; a real node maps it to
-    /// VM shutdown.
+    /// An application controller or tracked application master exited in a way
+    /// that takes the node down. The term carries the controller's exit reason
+    /// or the OTP `{application_terminated, App, Reason}` shape from the
+    /// scheduler-side model. The driving loop stops and surfaces it; a real
+    /// node maps it to VM shutdown.
     ///
     /// OTP source: `application_controller:handle_info({'EXIT', Pid, Reason})`
     /// returns `{stop, {application_terminated, AppName, Reason}}` for a
@@ -899,29 +899,22 @@ impl Scheduler {
         // point; trace term construction and routing remain in bif-erlang.
         table.set_receive_trace_hook(dreamvm_bif_erlang::trace::emit_receive_on_enqueue);
 
-        // Spawn an unregistered placeholder process used as the "operator pid"
-        // for any pre-AC Rust-side ETS operations (e.g. `seed_app_env` /
-        // `seed_sys_config` writing to `ac_tab` before the boot script runs).
+        // Spawn an unregistered placeholder process used as the operator pid
+        // for scheduler-side ETS helpers and lifecycle tests.
         //
-        // Chain A #36 items 2 + 3: the placeholder is NOT registered as
+        // The placeholder is NOT registered as
         // `application_controller`. The real OTP `application_controller.beam`
         // `init/2` calls `register(?AC, self())` (kernel/application_controller.erl)
-        // which would `badarg` on an already-registered name. The Rust-AC
-        // intercept that depended on the placeholder being registered is
-        // retired in item 4; the only remaining consumer of the placeholder pid
-        // is `seed_*` writes against `ac_tab` (item 3 follow-on: those should
-        // eventually emit boot instructions running after the AC kernelProcess
-        // directive, but the daemon path already pre-creates `ac_tab` via
-        // `put_env -> ensure_ac_tab` so the AC's `ets:new(ac_tab, ...)` will
-        // still badarg until the seeders are moved post-AC; tracked as a
-        // substrate follow-on in plan.md).
+        // which would `badarg` on an already-registered name. The daemon emits
+        // environment seed instructions after that OTP controller starts; it
+        // does not use this placeholder to pre-create `ac_tab`.
         let controller_pid = table.spawn(SpawnOpts::default());
 
-        // Pre-register the two DREAM-shipped boot fixtures:
+        // Pre-register the DREAM-shipped support modules:
         //
-        // - `dreamvm_app_master.beam`: the application-master boot protocol
-        //   the start_application intercept redirects callback applications
-        //   into.
+        // - `dreamvm_app_master.beam`: a legacy application-master protocol
+        //   fixture retained for the scheduler compatibility corpus. The live
+        //   boot path uses OTP's application_master through the interpreted AC.
         // - `dreamvm_boot_driver.beam`: the boot-script driver
         //   (`BootExecutor::run` spawns this on a stable long-lived process
         //   with `trap_exit = true`, mirroring OTP `init.erl::do_boot/2`).
@@ -942,14 +935,13 @@ impl Scheduler {
             &export_registry,
         );
 
-        // Chain A #36 item 3: `ac_tab` is no longer pre-created by
-        // `Scheduler::new`. The real OTP `application_controller.beam`
+        // `ac_tab` is not pre-created by `Scheduler::new`. The real OTP
+        // `application_controller.beam`
         // `init/2` calls `ets:new(ac_tab, [set, public, named_table, ...])`
         // (kernel/application_controller.erl:544) which would badarg on a
-        // pre-existing table. Lazy creation via the seed paths (`put_env`)
-        // still happens on demand for pre-AC Rust-side env seeding; the
-        // boot-script-time-ordering of those seeds vs the AC kernelProcess
-        // directive is the substrate follow-on tracked in plan.md.
+        // pre-existing table. Scheduler-side host/test helpers can still create
+        // a compatible table on demand; daemon environment seeding runs after
+        // the OTP controller starts.
         let controllers = Mutex::new(ControllerSet::new(ApplicationController::new(
             controller_pid,
         )));
@@ -1772,22 +1764,19 @@ impl Scheduler {
     /// depth -- enough to grep the disasm and find the parked instruction.
     ///
     /// The module shown is the **currently-executing** module
-    /// (`process.dispatch_module`): a process redirected mid-call (e.g.
-    /// `application_controller:start_application` -> `dreamvm_app_master:boot`)
-    /// reports the redirect target, not the original spawn module. The
+    /// (`process.dispatch_module`), not necessarily the process's original
+    /// entry module. The
     /// lazy `process.module` snapshot is the entry module only and was
-    /// misleading on the wedge path (iter 36 first-pass surfaced
-    /// `dreamvm_boot_driver` for a process actually parked inside
-    /// `dreamvm_app_master:init_loop`).
+    /// misleading on wedge paths after a process entered another module.
     ///
     /// Registered names from the `ProcessTable` are shown when present so
     /// `logger_server`, `code_server`, `kernel_sup` etc. are named without
     /// having to grep the disasm.
     ///
-    /// Pid=1 -- the `application_controller` Rust-side placeholder owning
-    /// `ac_tab` -- has no BEAM task by design and is flagged
-    /// `[ac-placeholder]` rather than shown as `Runnable module=<no-task>`,
-    /// which read as "stuck runnable process" but is the AC placeholder's
+    /// The scheduler's internal placeholder pid has no BEAM task by design and
+    /// is flagged
+    /// `[internal-placeholder]` rather than shown as `Runnable module=<no-task>`,
+    /// which read as "stuck runnable process" but is the placeholder's
     /// permanent state.
     ///
     /// Read-only over `self`. Pool / table snapshots are by-pid scans,
@@ -1826,8 +1815,7 @@ impl Scheduler {
                     // dispatch_module is the actually-executing module (set
                     // on every cross-module CallExt + on redirect); the
                     // `module` field is the lazy first-entry snapshot.
-                    // Prefer dispatch_module so redirected processes
-                    // (start_application -> app_master:boot) show their
+                    // Prefer dispatch_module so cross-module calls show their
                     // real current module.
                     let m = task
                         .interp
@@ -1840,7 +1828,7 @@ impl Scheduler {
                 }
                 None => {
                     if pid == ac_placeholder {
-                        ("<ac-placeholder>".to_string(), 0, "placeholder")
+                        ("<internal-placeholder>".to_string(), 0, "placeholder")
                     } else {
                         ("<no-task>".to_string(), 0, "task")
                     }
@@ -2436,18 +2424,13 @@ impl Scheduler {
         self.process_table().arc_pid_gen()
     }
 
-    /// Lock the `ControllerSet` and return a guard together with a reference
-    /// to the ETS registry lock, for boot-time config seeders and AC-state
-    /// inspection.
+    /// Lock scheduler-side controller state and return it with the ETS registry.
     ///
-    /// The `dreamvm daemon` boot path drives `seed_sys_config` /
-    /// `seed_app_env` into the scheduler's own `ac_tab` before applications
-    /// start, so a later `application:get_env` -- routed through the
-    /// interception against this same controller -- observes the seeded value.
-    ///
-    /// The guard and the registry reference are returned together because
-    /// seeders that write application env take both (the controller holds
-    /// `set_env`/`get_env` logic; `ac_tab` lives in the ETS registry).
+    /// Native-registration validation uses both values to compare the
+    /// scheduler's metadata with the live OTP `ac_tab`. Isolated scheduler and
+    /// shutdown tests also use this accessor to seed compatible environment
+    /// entries. The daemon boot path does not: it inserts environment tuples
+    /// after the interpreted OTP controller creates `ac_tab`.
     ///
     /// **Lock ordering**: the caller holds the `controllers` mutex (the guard)
     /// and may subsequently acquire the `ets_registry` write lock while the
@@ -3466,12 +3449,9 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn new_scheduler_has_no_runnable_tasks_but_hosts_the_application_controller() {
-        // ADR 0012: the scheduler still spawns + registers the
-        // `application_controller` placeholder (for pre-boot `gen_server:call`
-        // routing and `ac_tab` ownership). The Rust-AC intercept is removed;
-        // calls to the placeholder now wedge if the AC gen_server isn't running.
-        // The placeholder is not a runnable Task (no spawn_intent).
+    fn new_scheduler_has_no_runnable_tasks_but_reserves_an_internal_pid() {
+        // Scheduler-side ETS helpers have an unregistered owner pid. It is not
+        // the BEAM application controller and has no runnable task.
         let sched = make_scheduler_with_atom_table(AtomTable::default());
         assert_eq!(
             sched.process_count(),
@@ -3480,17 +3460,17 @@ mod tests {
         );
         assert!(
             !sched.process_table().is_empty(),
-            "process table hosts the application_controller placeholder on init"
+            "process table hosts the internal ETS-owner pid on init"
         );
     }
 
     // -----------------------------------------------------------------------
-    // B1b: the start-type exit policy fires scheduler-side.
+    // The scheduler-side start-type exit policy model.
     // -----------------------------------------------------------------------
 
     #[test]
     fn permanent_app_master_exit_takes_node_down() {
-        // B1b: when a process registered as a `permanent` application's master
+        // When a process recorded as a `permanent` application's master
         // exits, the scheduler's start-type policy returns NodeTerminated with
         // the OTP {application_terminated, App, Reason} shape. (A permanent app
         // takes the node down on ANY exit, including normal -- OTP
@@ -3571,7 +3551,7 @@ mod tests {
 
     #[test]
     fn node_down_tears_down_every_other_running_master() {
-        // Task #54 (2): when a permanent app's master exit takes the node down,
+        // When a permanent app's master exit takes the node down,
         // the scheduler drives a controller teardown pass -- exit(Master,
         // shutdown) for EVERY OTHER running master -- before surfacing
         // NodeTerminated, mirroring OTP application_controller:terminate/2

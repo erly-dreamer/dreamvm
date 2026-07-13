@@ -1,7 +1,7 @@
 # dreamvm-sched
 
 Status: ready
-Milestone: v0.2 (grew at v0.3 D2 GC trigger wireup, E2 signal wakeup path); v0.4 (A4-fixup BifCtx, A5 wiring, G2-main port-EOL, G1f link wakeups); v0.5 A4 (idle-process timer wakeup: park/unpark + receive-after timer); v0.5 K1 (blocking-I/O BIF trap/resume arm in run_one + per-BIF + ETS-scan reduction charging); v0.5 Phase 2 (`boot_executor::BootExecutor` -- live OTP-path `.boot`-script executor, unconditional since ADR 0012); ADR 0012 (Rust-AC sunset: `ApplicationController` + `AcDispatch` moved here from deleted `dreamvm-application`; the interpreted OTP application-controller path is canonical); post-v0.5 #5 (DistInbox: dist-event queue threaded from DreamNode through Scheduler; `drain_dist_inbox` at slot entry; `dist_inbox_sender` accessor); v0.6 Chain S Phase 1 (per-VM isolation: `PersistentTermTable` on `Scheduler`, threaded via `ProcessBifCtx`; `SchedulerInfo` config for `system_info`); ADR 0015 C2 (`HostOp` drain: `host_op_tx`/`host_op_rx` on `SchedulerIo`, `host_op_sender` accessor, `drain_host_ops` at slot entry applying each `HostOp` under `&mut ProcessTable` -- the scheduler-side half of the in-process erly-host `NodeSubstrate` seam); ADR 0014 R1 (`routing::home_scheduler` + re-exported `CrossSchedSignal`/`Channel`; `bif_send` consults `ProcessTable::home_is_local`); ADR 0014 R2 (per-scheduler cross-scheduler inbox: `sched_inbox_tx`/`sched_inbox_rx`/`sched_inbox_notify` on `SchedulerIo`, `cross_sched_inbox_sender`/`cross_sched_inbox_notify` accessors, `drain_scheduler_inbox` at slot entry applying each `CrossSchedSignal` under `&mut ProcessTable`; `ProcessTable::install_cross_sched_outbox` + `try_route_cross_sched` route the `bif_send` non-self arm onto a sibling's inbox -- N=1 byte-identical since no outbox is installed); ADR 0014 R3 (work-stealing
+Milestone: v0.2 (grew at v0.3 D2 GC trigger wireup, E2 signal wakeup path); v0.4 (A4-fixup BifCtx, A5 wiring, G2-main port-EOL, G1f link wakeups); v0.5 A4 (idle-process timer wakeup: park/unpark + receive-after timer); v0.5 K1 (blocking-I/O BIF trap/resume arm in run_one + per-BIF + ETS-scan reduction charging); v0.5 Phase 2 (`boot_executor::BootExecutor` -- live OTP-path `.boot`-script executor, unconditional since ADR 0012); ADR 0012 (the interpreted OTP application controller is the only production controller; scheduler-side application state remains for lifecycle bookkeeping and host validation); post-v0.5 #5 (DistInbox: dist-event queue threaded from DreamNode through Scheduler; `drain_dist_inbox` at slot entry; `dist_inbox_sender` accessor); v0.6 Chain S Phase 1 (per-VM isolation: `PersistentTermTable` on `Scheduler`, threaded via `ProcessBifCtx`; `SchedulerInfo` config for `system_info`); ADR 0015 C2 (`HostOp` drain: `host_op_tx`/`host_op_rx` on `SchedulerIo`, `host_op_sender` accessor, `drain_host_ops` at slot entry applying each `HostOp` under `&mut ProcessTable` -- the scheduler-side half of the in-process erly-host `NodeSubstrate` seam); ADR 0014 R1 (`routing::home_scheduler` + re-exported `CrossSchedSignal`/`Channel`; `bif_send` consults `ProcessTable::home_is_local`); ADR 0014 R2 (per-scheduler cross-scheduler inbox: `sched_inbox_tx`/`sched_inbox_rx`/`sched_inbox_notify` on `SchedulerIo`, `cross_sched_inbox_sender`/`cross_sched_inbox_notify` accessors, `drain_scheduler_inbox` at slot entry applying each `CrossSchedSignal` under `&mut ProcessTable`; `ProcessTable::install_cross_sched_outbox` + `try_route_cross_sched` route the `bif_send` non-self arm onto a sibling's inbox -- N=1 byte-identical since no outbox is installed); ADR 0014 R3 (work-stealing
 deque backing: `PriorityQueue`'s per-level store swapped from `VecDeque` to
 `crossbeam_deque::Worker` (`new_fifo`, owner-byte-identical), per-level
 `Stealer` handles exposed via `PriorityQueue::stealers` / `Pool::stealers`,
@@ -1006,7 +1006,7 @@ pub enum RunResult {
     Exited(ErlPid, ExitReason, Term),
     Exception(ErlPid, InterpError),
     Waiting(ErlPid),         // blocked on receive with no matching message; parked
-    NodeTerminated(Term),    // app-master exit took the node down (B1b policy)
+    NodeTerminated(Term),    // application lifecycle failure took the node down
     HaltRequested(i32),      // init:stop(N)/init:reboot(); payload is the OS exit code
 }
 // The `Exited` `Term` field carries X[0] at normal exit; it is a
@@ -1300,9 +1300,10 @@ GC root-extent, autoload dispatch, halt/teardown, and signal-drain paths.
 
 ### `controllers/application` (42 tests)
 
-Application-controller behaviour: start-type policy, app-master exit
-verdicts, node-teardown ordering, and the `AcDispatch` surface (ADR
-0012). Listed by suite rather than test-by-test.
+Scheduler-side application-state tests: start-type policy, application-master
+exit verdicts, environment bookkeeping, and node-teardown ordering. Production
+BEAM application calls run through OTP's interpreted application controller.
+Listed by suite rather than test-by-test.
 
 Real `.beam` fixture integration ships in the `tests/` tree (29 binaries,
 including the `gc_stress` and signal-propagation oracles). The `ring.beam`
@@ -1348,9 +1349,9 @@ reduction-accounting cluster (see the K3 deferral below).
   `terminate/1`) before `NodeTerminated` is reported. Mirrors OTP
   `application_controller:terminate/2` (`application_controller.erl:1263`).
   `run`/`run_entry` no longer return on the *first* `NodeTerminated`; they record
-  the first reason, drain, then surface it. See `docs/crates/dreamvm-application.md`
-  (the "Teardown" section) for the full path and the minor residual divergence
-  (shutdown-func / shutdown-timeout hooks not modelled).
+  the first reason, drain, then surface it. Kernel `shutdown_func` and
+  `shutdown_timeout` are applied by the scheduler's shutdown path before that
+  drain.
 
 - **Normal/Low fairness ratio (fixed).** `PriorityQueue` now merges Low
   into the Normal queue with a per-entry `schedule_count` and follows C
@@ -1617,7 +1618,7 @@ reduction-accounting cluster (see the K3 deferral below).
   backstop for any exit path. `has_pending_traps()` lets the node drive loop
   tell an idle node from one awaiting async I/O. Full convention:
   `docs/design/03-concurrency-run-loop.md`. The `NodeTerminated` early returns +
-  `apply_app_master_exit_policy` calls (B1b) are preserved in every exit
+  `apply_app_master_exit_policy` calls are preserved in every exit
   sub-branch. Covered by `dreamvm-sched/tests/async_bif_trap.rs` (real localhost
   sockets: accept/recv/send/connect trap + resume; an unrelated message and a
   monitor DOWN do NOT wake a trap-parked recv -- it stays parked + resumes with

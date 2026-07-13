@@ -21,7 +21,7 @@
 %% proven green) to find the live pids -- so the gen_server MUST be a supervised
 %% child of a real OTP application booted through the application_controller.
 %% This driver boots `r3_relup_app` through `application_controller:
-%% start_application/2` (the B1b-proven path) so its supervision tree is live
+%% start_application/2` so its supervision tree is live
 %% and AC-tracked before the relup runs.
 %%
 %% run(RelupPath, LibDir) loads + starts the v1 app, increments the v1 server

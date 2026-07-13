@@ -1,20 +1,13 @@
-%% B1b acceptance fixture: boot an OTP application whose start/2 spawns a real
-%% supervisor that blocks-then-acks, through the application_master protocol.
+%% OTP application lifecycle fixture with a supervisor-backed callback.
 %%
-%% This is the load-bearing B1b test: it proves that an application callback
-%% whose start/2 SPAWNS a supervisor and BLOCKS on the spawned child's init ack
-%% boots to {ok, SupPid} -- i.e. the callback's blocking receive parked and
-%% resumed without faulting, which B1's synchronous apply_fun re-entry could
-%% not do.
+%% It proves that an application callback can spawn a supervisor, wait for its
+%% init acknowledgement, and complete the normal application-master handshake.
 %%
 %% Steps:
 %%   1. application:load/1 with an inline {application, Name, Keys} resource
 %%      whose `mod` is {b1b_sup_app, []} (the spawning callback).
-%%   2. application_controller:start_application/2 -- DREAM redirects the
-%%      caller into dreamvm_app_master:boot/4, which spawns the master that
-%%      runs b1b_sup_app:start/2 (= g1_supervisor:start_link/0). The supervisor
-%%      boot parks/resumes; the master records {ok, SupPid} and acks. Returns
-%%      ok.
+%%   2. application_controller:start_application/2 runs b1b_sup_app:start/2,
+%%      which starts g1_supervisor_drv and returns after its init handshake.
 %%   3. application:which_applications/0 -- must list b1b_sup_app as running.
 %%   4. application:stop/1 + which_applications/0 -- the app is deregistered.
 %%

@@ -1,4 +1,4 @@
-%% Task #96 acceptance fixture v2: config_change/3 callback is INVOKED.
+%% Config-reload fixture whose config_change/3 callback is invoked.
 %%
 %% Exercises the full config-reload sequence where the application module
 %% DOES export config_change/3.  OTP's do_config_change (application_controller

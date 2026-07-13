@@ -1,23 +1,13 @@
-%% B1b: DREAM's application_master boot protocol, in BEAM.
+%% Legacy DREAM application-master protocol fixture.
 %%
-%% This is the DREAM-authored mirror of OTP's `application_master` start
-%% handshake. The B1 application_controller ran the application callback
-%% `Mod:start(Type, Args)` via synchronous interpreter re-entry (apply_fun),
-%% which cannot park-and-resume the calling process. A real OTP application's
-%% `start/2` does `proc_lib:start_link(MySup, ...)`: it SPAWNS its top
-%% supervisor as a process and BLOCKS on a receive awaiting the child's init
-%% ack. A blocking receive reached from inside apply_fun's native re-entry
-%% cannot park, so it surfaced as an interpreter fault.
+%% This module supported the retired Rust-native application controller. The
+%% production boot path now interprets OTP's application_controller and
+%% application_master directly. Nothing in the current interpreter redirects
+%% application calls here, and OTP does not provide the private
+%% register_started/4 hook used below. Keep this module as compatibility-test
+%% input only; do not use it as the description of the live boot path.
 %%
-%% DREAM's application_controller (a Rust state machine) intercepts
-%% `application_controller:start_application/2`. For an application with a
-%% callback module it now redirects the calling process into `boot/4` here
-%% rather than running the callback via apply_fun. `boot/4` runs entirely as
-%% BEAM code on a real scheduler process, so every `receive` in the chain
-%% (`boot/4`'s init_loop, the master, `Mod:start/2`'s proc_lib:start_link,
-%% the supervisor's gen_server init) parks and resumes like any other process.
-%%
-%% Protocol (mirrors application_master.erl init/3 + init_loop/4):
+%% The legacy protocol mirrors application_master.erl init/3 + init_loop/4:
 %%   1. boot/4 (runs on the caller) spawn_links a master process that calls
 %%      master_init/5 here, then blocks in init_loop/2 awaiting the master's
 %%      ack -- OTP application_master:start_it/2 + init_loop/4
@@ -26,12 +16,12 @@
 %%      `Mod:start(Type, Args)` directly. Because `Mod:start/2` itself does
 %%      `proc_lib:start_link(Sup, ...)`, the master ends up linked to the top
 %%      supervisor. On {ok, SupPid} the master records the start through the
-%%      controller (the Rust controller intercepts register_started/4), acks
+%%      controller through the retired register_started/4 hook, acks
 %%      the caller (unblocking boot/4 -> application:start returns ok), and
 %%      enters main_loop linked to the supervisor.
 %%   3. main_loop traps the supervisor's EXIT and exits with the same reason;
-%%      the master is linked to the controller, whose link-exit policy
-%%      (permanent -> node down) is applied scheduler-side in DREAM.
+%%      the master is linked to the controller, whose link-exit policy decides
+%%      whether the node goes down.
 %%
 %% OTP source citation:
 %%   ~/github/erlang/otp/lib/kernel/src/application_master.erl

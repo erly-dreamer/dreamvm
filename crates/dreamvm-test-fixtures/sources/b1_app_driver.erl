@@ -1,17 +1,9 @@
-%% B1 acceptance fixture: OTP application boot through the
-%% application_controller.
+%% OTP application-controller lifecycle fixture.
 %%
-%% Drives the v0.5 B1 application boot path end-to-end:
+%% Exercises the public application API with an inline resource term:
 %%   1. application:load/1 with an inline {application, Name, Keys} resource
-%%      term -- this delegates to application_controller:load_application/1
-%%      (DREAM intercepts it into the Rust ApplicationController, seeding the
-%%      ac_tab env table). No disk .app file is read; the on-disk path is
-%%      dreamvm-code-server (D1) territory.
-%%   2. application_controller:start_application/2 -- the synchronous entry
-%%      application:start/1 reaches in serial mode after ensure_loaded. DREAM
-%%      intercepts it and runs the callback b1_simple_app:start(temporary, [])
-%%      via interpreter re-entry, recording the application as started with the
-%%      {ok, Pid} the callback returns.
+%%      term, avoiding any dependency on a filesystem .app file.
+%%   2. application_controller:start_application/2 starts b1_simple_app.
 %%   3. application:which_applications/0 -- must list b1_simple_app as running.
 %%   4. application:get_env/3 -- must read a value seeded from the .app env.
 %%   5. application:get_all_env/1 -- must list the seeded {greeting, hello}.
@@ -19,12 +11,6 @@
 %%   7. application:stop/1 + which_applications/0 -- the app is deregistered.
 %%
 %% Returns `pass` when every step matches, or a `{fail, Step, Got}` tuple.
-%%
-%% The callback is b1_simple_app (returns {ok, self()} without a supervisor
-%% spawn-and-sync handshake) rather than g1_app: the controller runs the
-%% callback via synchronous apply_fun re-entry, which cannot park the caller to
-%% drive a spawned child's init ack. Driving a real supervisor tree under an
-%% application master is deferred per the dreamvm-application scope doc.
 %%
 %% OTP source citation:
 %%   ~/github/erlang/otp/lib/kernel/src/application.erl (load/1,

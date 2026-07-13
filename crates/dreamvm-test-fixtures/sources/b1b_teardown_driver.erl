@@ -1,4 +1,4 @@
-%% Task #54 acceptance fixture: application:stop/1 actually tears the
+%% Regression fixture: application:stop/1 tears the
 %% supervision tree down (master + top supervisor + children all die), not just
 %% deregisters the controller record.
 %%

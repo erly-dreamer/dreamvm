@@ -1,11 +1,8 @@
-%% B1b regression driver: boot an application whose start/2 fails, asserting
+%% Regression driver for an application whose start/2 fails, asserting
 %% application:start yields {error, _} rather than faulting the booting process.
 %%
-%% This pins the crash-before-ack path of the application_master protocol: the
-%% master EXITs abnormally before acking, boot/4 (which traps exits) catches the
-%% link death and returns {error, Reason}. If boot/4 did NOT trap exits, the
-%% abnormal master death would propagate over the spawn_link and KILL this
-%% driver -- the run would fault instead of returning {error_ok, Reason}.
+%% This pins the application-master failure contract: a bad callback return is
+%% reported to the caller rather than propagating the master's abnormal exit.
 %%
 %% Returns:
 %%   {error_ok, Reason} when application:start returns an {error, Reason} tuple

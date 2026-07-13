@@ -1,9 +1,9 @@
 //! Embedded `.beam` boot fixtures + `OnceLock` parse caches.
 //!
-//! The five DREAM-shipped modules that every `Scheduler` preloads at
+//! The DREAM-shipped modules that every `Scheduler` preloads at
 //! construction time:
 //!
-//! - `dreamvm_app_master` -- application-master boot protocol bridge.
+//! - `dreamvm_app_master` -- legacy application-master protocol fixture.
 //! - `dreamvm_boot_driver` -- boot-script driver (`BootExecutor::run` spawns
 //!   this on a stable long-lived process with `trap_exit = true`, mirroring
 //!   OTP `init.erl::do_boot/2`).
@@ -41,18 +41,14 @@ use crate::run_loop::helpers::SchedAtomLowerer;
 /// DREAM-shipped boot-script driver (`dreamvm_boot_driver.beam`).
 ///
 /// Pre-registered by `Scheduler::new` so `BootExecutor::run` can always
-/// find it regardless of the configured code path. Moved here from
-/// `dreamvm-application` on ADR 0012 (Rust-AC sunset).
+/// find it regardless of the configured code path.
 pub const BOOT_DRIVER_BEAM: &[u8] = include_bytes!("../../fixtures/dreamvm_boot_driver.beam");
 
-/// DREAM-shipped application-master boot protocol (`dreamvm_app_master.beam`).
+/// Legacy DREAM application-master protocol (`dreamvm_app_master.beam`).
 ///
-/// Pre-registered by `Scheduler::new`. The `dreamvm_app_master` BEAM module
-/// is the callback bridge used by the Rust-AC's `start_application` redirect.
-/// It is still pre-loaded so that any residual reference to it (e.g. in a
-/// loaded `.beam` from the OTP path that calls `whereis(dreamvm_app_master)`)
-/// does not produce `undef`. Moved here from `dreamvm-application` on ADR
-/// 0012 (Rust-AC sunset).
+/// Pre-registered by `Scheduler::new` as part of the compatibility fixture
+/// corpus. The production application path does not call it; OTP's interpreted
+/// application controller starts OTP's application master instead.
 pub const APP_MASTER_BEAM: &[u8] = include_bytes!("../../fixtures/dreamvm_app_master.beam");
 
 /// DREAM-shipped lightweight io_server for `user` + `standard_error`

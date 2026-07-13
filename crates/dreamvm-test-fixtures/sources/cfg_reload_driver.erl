@@ -1,4 +1,4 @@
-%% Task #96 acceptance fixture: application:config_change/3 live config reload.
+%% application:config_change/3 live config-reload fixture.
 %%
 %% Tests the full config-reload sequence as called by OTP's release_handler:
 %%   1. Load + start an application with initial env {greeting, hello}.
@@ -15,8 +15,7 @@
 %% The application uses cfg_reload_cb as the callback module.  cfg_reload_cb
 %% exports start/2 and stop/1 (required by the 'application' behaviour) but
 %% does NOT export config_change/3 (it is optional_callback per OTP).  The
-%% Rust-AC intercept treats the callback as absent (the undef-catch path),
-%% returning ok -- correct OTP semantics for the no-config_change/3 case.
+%% real OTP controller takes the undef-catch path and returns ok.
 %%
 %% Returns 'pass' when every step matches, or {fail, Step, Got}.
 %%
@@ -83,8 +82,7 @@ step_config_change(EnvBefore) ->
     %% cfg_reload_app has a callback module (cfg_reload_cb) but cfg_reload_cb
     %% does NOT export config_change/3 (optional callback).  OTP treats the
     %% undef exit as ok (application_controller.erl:1829: {'EXIT',{undef,_}}->ok).
-    %% The Rust-AC intercept returns ok for apps with a mod key (Chain A
-    %% dependency for real callback invocation, documented in backlog.md #96).
+    %% The OTP controller catches undef from the optional callback and returns ok.
     case application_controller:config_change(EnvBefore) of
         ok -> step_verify_env();
         Other -> {fail, config_change, Other}

@@ -1,4 +1,4 @@
-%% Task #54 acceptance fixture: an application callback whose start/2 spawns a
+%% Application callback whose start/2 spawns a
 %% supervisor and registers it under a known name, so the teardown driver can
 %% reach the SupPid (and through it the child gen_server) to monitor the tree
 %% across application:stop/1.

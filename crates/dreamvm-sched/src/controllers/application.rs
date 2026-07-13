@@ -1,13 +1,15 @@
-//! Full `ApplicationController` state (ADR 0012: moved from `dreamvm-application`
-//! to `dreamvm-sched`). The `dreamvm-application` crate is removed from the
-//! workspace; this module carries the same behavior so the `--start` without
-//! `--boot` daemon path continues to work via the `dispatch_application_controller`
-//! intercept in `dreamvm-interp`.
+//! Scheduler-side application metadata and lifecycle bookkeeping.
 //!
-//! The `dispatch_application_controller` intercept in `dreamvm-interp` routes
-//! `application_controller:*` BEAM calls into this Rust state machine, enabling
-//! `application:ensure_all_started/1` to work without a running OTP
-//! `application_controller.beam` gen_server.
+//! Normal BEAM application calls are handled by OTP's interpreted
+//! `application_controller.beam`; the interpreter does not dispatch those
+//! calls into this module. The scheduler keeps this state for native
+//! registration validation, shutdown configuration, and the application-master
+//! exit-policy model used by scheduler tests.
+//!
+//! This distinction matters around `ac_tab`: an OTP-booted node uses the table
+//! created and owned by the interpreted controller. The helpers here can create
+//! a compatible table for host-side validation and isolated tests, but that is
+//! not a second production application controller.
 
 use std::collections::HashMap;
 use std::sync::RwLock;
@@ -180,8 +182,7 @@ pub struct AppCallback {
 /// OTP keeps three parallel lists in `#state{}`: `loaded`, `started`
 /// (`{Name, RestartType}`), and `running` (`{Name, MasterPid}`). DREAM folds
 /// the started + running views into this one record because the master and
-/// the running registration always move together in the synchronous Rust
-/// boot path.
+/// the running registration move together in this scheduler-side model.
 #[derive(Debug, Clone)]
 pub struct StartedApp {
     /// The application name.
@@ -236,15 +237,12 @@ impl ControllerError {
     }
 }
 
-/// The result of attempting to boot one application's callback module.
+/// The scheduler-side model's result for an application callback.
 ///
-/// The controller cannot itself run `Mod:start/2` (that lives in the
-/// interpreter, which depends on this crate -- see the crate docs on the
-/// one-way edge). [`ApplicationController::start_application`] therefore
-/// returns a [`StartOutcome`] describing *what the caller must do*: either
-/// the app is already running / is a library app (nothing to run), or the
-/// caller must invoke a callback MFA and feed the result back via
-/// [`ApplicationController::record_started`].
+/// [`ApplicationController::start_application`] cannot run `Mod:start/2`, so
+/// it describes the work a model consumer would need to perform. Production
+/// BEAM startup does not consume this type; it runs OTP's controller and
+/// application master in the interpreter.
 #[derive(Debug, Clone)]
 pub enum StartOutcome {
     /// Already started -- `application:start` is idempotent and returns `ok`.
@@ -258,15 +256,8 @@ pub enum StartOutcome {
     /// application master, then call [`ApplicationController::record_started`]
     /// with the `{ok, SupPid}` it returns.
     ///
-    /// B1b: the interpreter redirects the calling process into the
-    /// `dreamvm_app_master:boot/4` BEAM protocol with `(app, module,
-    /// type_atom, start_args)`, so the callback's own
-    /// `proc_lib:start_link`/`receive` park-and-resume on a real scheduler
-    /// process instead of faulting inside `apply_fun` (the B1 deferral). The
-    /// master records the result via `register_started/4`.
     RunCallback {
-        /// The application name (the master records the start back against the
-        /// controller under this name via `register_started/4`).
+        /// The application name to associate with the callback result.
         app: String,
         /// The callback module to invoke (`Mod:start/2`).
         module: AtomIndex,
@@ -277,16 +268,16 @@ pub enum StartOutcome {
     },
 }
 
-/// DREAM's `application_controller`: tracks loaded/started applications and
-/// owns the `ac_tab` environment table.
+/// Scheduler-side application state.
 ///
-/// The scheduler owns one instance per node and threads a mutable borrow into
-/// each interpreter slot (`ProcessBifCtx`). The interpreter intercepts
-/// `application_controller:*` MFAs and routes them here.
+/// The scheduler owns one instance per VM. It is not the BEAM-visible
+/// `application_controller`: normal application MFAs run through OTP's
+/// interpreted controller. This state supports host-side validation, shutdown
+/// settings, and scheduler lifecycle tests.
 #[derive(Debug)]
 pub struct ApplicationController {
-    /// The registered controller pid. Owns `ac_tab` and is the link target
-    /// for every application master.
+    /// Internal owner pid for tables and lifecycle records created by this
+    /// model.
     controller_pid: ErlPid,
     /// The `ac_tab` environment + metadata table id. `None` until
     /// [`Self::ensure_ac_tab`] creates it.
@@ -300,11 +291,12 @@ pub struct ApplicationController {
 }
 
 impl ApplicationController {
-    /// Construct a controller registered under `controller_pid`.
+    /// Construct scheduler-side application state using `controller_pid` as
+    /// its internal ETS owner and lifecycle identity.
     ///
-    /// The pid should be the one registered as the `application_controller`
-    /// atom in the process table. The `ac_tab` table is created lazily on the
-    /// first env operation (or eagerly via [`Self::ensure_ac_tab`]).
+    /// The pid need not be registered as `application_controller`. The live
+    /// OTP controller registers its own process during boot. A compatible
+    /// `ac_tab` is created lazily only when these host/test helpers need it.
     pub fn new(controller_pid: ErlPid) -> Self {
         Self {
             controller_pid,
@@ -314,7 +306,7 @@ impl ApplicationController {
         }
     }
 
-    /// The controller pid (link target for application masters).
+    /// The internal pid used by scheduler-side lifecycle bookkeeping.
     pub fn controller_pid(&self) -> &ErlPid {
         &self.controller_pid
     }
@@ -400,8 +392,11 @@ impl ApplicationController {
 
     // -- application:start/1,2 ------------------------------------------------
 
-    /// Begin starting an application. Returns the [`StartOutcome`] telling the
-    /// caller (the interpreter) whether it must run the callback `Mod:start/2`.
+    /// Begin starting an application in the scheduler-side model.
+    ///
+    /// Returns the [`StartOutcome`] a model consumer would use to decide
+    /// whether it must run `Mod:start/2`. The production interpreter uses
+    /// OTP's application controller instead.
     ///
     /// `require_deps_running` mirrors the difference between `application:start`
     /// (deps must already be running -> `{error,{not_started,Dep}}`) and
@@ -462,8 +457,9 @@ impl ApplicationController {
     /// `{ok, SupPid}`) to the controller. OTP: `application_master:start_link`
     /// + `gen_server:cast({application_started, ...})` updating `#state.running`.
     ///
-    /// The interpreter calls this after running the callback MFA and parsing
-    /// `{ok, SupPid}` / `{ok, SupPid, _State}`.
+    /// A scheduler-side model consumer calls this after obtaining
+    /// `{ok, SupPid}` or `{ok, SupPid, _State}`. The production interpreter
+    /// leaves this bookkeeping to OTP's controller.
     pub fn record_started(
         &mut self,
         app: &str,
@@ -591,11 +587,11 @@ impl ApplicationController {
     ///   `config_change/3` is an `optional_callback`; `{'EXIT', {undef, _}}`
     ///   is treated as `ok`.
     ///
-    /// **Note**: This Rust-AC method is used only for unit-level diff and
+    /// **Note**: This scheduler-side model method is used only for unit-level diff and
     /// env-change tests. In production the real OTP `application_controller`
-    /// gen_server handles the call end-to-end (Chain A #36 landed): OTP's
+    /// gen_server handles the call end-to-end: OTP's
     /// `do_config_change` (application_controller.erl:1797) invokes the Erlang
-    /// callback directly. The Rust-AC cannot dispatch to Erlang, so apps with
+    /// callback directly. This model cannot dispatch to Erlang, so apps with
     /// a `mod` key that changed env return `ok` here (matches the undef-catch
     /// path for the common case). The live callback invocation path is
     /// exercised by `cfg_reload_callback_invoked_with_correct_diff` in
@@ -653,7 +649,7 @@ impl ApplicationController {
                     ]));
                 }
                 Some(_mod_callback) => {
-                    // App has a callback module. The Rust-AC cannot dispatch to
+                    // App has a callback module. This model cannot dispatch to
                     // Erlang; return ok (matches the undef-catch path for apps
                     // that do not export config_change/3). The live path through
                     // the real OTP AC gen_server handles actual invocation.
@@ -703,15 +699,16 @@ impl ApplicationController {
     /// `None` if no started app is mastered by `master` (already stopped, or
     /// never tracked -- e.g. the master died during a normal `stop`).
     ///
-    /// B1b: this is the live wiring of the start-type exit policy. OTP's
+    /// This is the scheduler-side counterpart of OTP's start-type exit policy.
+    /// OTP's
     /// `application_controller:handle_info({'EXIT', Pid, Reason}, S)`
     /// (`application_controller.erl:1230`) matches the dying master pid in
     /// `#state.running`, deletes it, and applies the `started`-list restart
     /// type: `temporary` -> `{noreply, ...}`; `transient` clean only on
     /// `Reason =:= normal`; otherwise `{stop, {application_terminated, ...}}`
-    /// which halts the controller and thus the node. DREAM's controller is a
-    /// Rust placeholder rather than a `gen_server` loop, so the scheduler calls
-    /// this when a controller-linked master exits and acts on the verdict.
+    /// which halts the controller and thus the node. The live OTP-controller
+    /// path is detected separately from this compatibility model in the
+    /// scheduler's exit policy.
     pub fn master_exited(
         &mut self,
         master: &ErlPid,
@@ -854,12 +851,9 @@ impl ApplicationController {
     /// `#appl{}`/`#appl_data{}` records of the loaded app; an unloaded app or
     /// an unsupported key yields `undefined` (the `get_key(_,_)` fallback).
     ///
-    /// B1's [`AppKeys`] carries the subset the boot path needs:
-    /// `description`, `vsn`, `applications`, `mod`, `env`. Keys OTP supports
-    /// but B1 does not yet parse (`modules`, `registered`, `maxP`/`maxT`,
-    /// `id`, `start_phases`, `included_applications`, `optional_applications`)
-    /// return `undefined` -- the same shape OTP returns for an absent record
-    /// field. `dreamvm-config` (B2) owns full `.app` parsing.
+    /// [`AppKeys`] carries the application resource fields this model exposes.
+    /// Each absent field is projected to its OTP default. The production OTP
+    /// controller maintains its own parsed application records.
     pub fn get_key(&self, app: &str, key: &str, atoms: &AtomTable) -> Option<Term> {
         let keys = self.loaded.get(app)?;
         let atom_list =
@@ -1251,10 +1245,9 @@ fn iter_list(list: &Term) -> Vec<Term> {
 }
 
 // ---------------------------------------------------------------------------
-// Helper functions used by the inherent `ApplicationController` methods
-// (kept for `change_application_data/2`; the Rust-side AC dispatch trait was
-// retired by Chain A #36 item 4 -- the real OTP `application_controller.beam`
-// gen_server now handles every `application_controller:*` call).
+// Helper functions used by the scheduler-side application's
+// `change_application_data/2` model. The real OTP
+// `application_controller.beam` handles production calls.
 // ---------------------------------------------------------------------------
 
 /// `application_controller:load_application/1` handler.
@@ -1550,11 +1543,9 @@ pub fn kernel_app_keys_from_code_path(
 /// Whether the named application is running according to the `ac_tab` state
 /// the real OTP `application_controller.beam` gen_server maintains.
 ///
-/// Chain A #36 item 4: with `try_intercept_application_controller` retired,
-/// the Rust-side `ApplicationController::is_running` (`#state.running`) is
-/// only updated by `application_controller:*` calls the retired intercept
-/// caught. The real AC tracks running apps via the `{application_master,
-/// AppName} -> MasterPid` object in `ac_tab`
+/// The scheduler-side [`ApplicationController::is_running`] state is not fed by
+/// BEAM application calls. The real AC tracks running apps via the
+/// `{application_master, AppName} -> MasterPid` object in `ac_tab`
 /// (OTP `kernel/src/application_controller.erl:462`:
 ///   `ets:lookup_element(ac_tab, {application_master, AppName}, 2, undefined)`).
 ///
@@ -1942,7 +1933,7 @@ mod tests {
 
     #[test]
     fn master_exited_deregisters_and_returns_node_down_verdict() {
-        // B1b: when an application master exits, master_exited finds the app
+        // When an application master exits, master_exited finds the app
         // by master pid, deregisters it, and returns (name, node_down).
         let (mut ctrl, _ets, _atoms) = setup();
         ctrl.record_started("perm", StartType::Permanent, pid(1), pid(2));
@@ -2322,9 +2313,9 @@ mod tests {
 
     #[test]
     fn config_change_returns_ok_for_app_with_mod_and_changed_env() {
-        // An app WITH a mod callback whose env changed: the Rust-AC's own
-        // config_change() returns ok for this case (treats as the optional
-        // undef-catch path since the Rust-AC cannot dispatch to Erlang).
+        // An app WITH a mod callback whose env changed: this model returns ok
+        // for this case because it cannot dispatch to Erlang (the optional
+        // undef-catch path).
         // The real callback invocation path is exercised end-to-end by the
         // cfg_reload_callback_invoked_with_correct_diff integration test in
         // dreamvm-sched/tests/cfg_reload.rs, which routes through the live OTP
@@ -2351,7 +2342,8 @@ mod tests {
             &mut ets,
             &atoms,
         );
-        // Rust-AC returns ok for apps with a callback mod (cannot dispatch to Erlang).
+        // The scheduler-side model returns ok for callback apps because it
+        // cannot dispatch to Erlang.
         let result = ctrl.config_change(&env_before, &ets, &atoms);
         assert_eq!(result, intern(&atoms, "ok"));
     }

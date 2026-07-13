@@ -1,14 +1,10 @@
-%% B1b acceptance fixture: an OTP application callback whose start/2 SPAWNS a
-%% real supervisor that blocks-then-acks -- the spawn-and-synchronise shape B1
-%% could not boot.
+%% OTP application callback that starts a real supervisor.
 %%
 %% Unlike b1_simple_app (which returns {ok, self()} with no spawn), this
 %% callback does `g1_supervisor_drv:start_link()` -> `supervisor:start_link/2` ->
 %% `proc_lib:start_link/3`: it SPAWNS the supervisor process and BLOCKS in a
-%% synchronous receive awaiting the supervisor's init ack. Under B1's apply_fun
-%% re-entry that blocking receive surfaced as an interpreter fault; under
-%% B1b's application_master protocol the callback runs on a real scheduler
-%% process and parks/resumes normally.
+%% synchronous receive awaiting the supervisor's init ack. The fixture therefore
+%% covers the ordinary OTP application-master park/resume path.
 %%
 %% OTP behaviour contract: start(Type, StartArgs) -> {ok, SupPid}.
 %%

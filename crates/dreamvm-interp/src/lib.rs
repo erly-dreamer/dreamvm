@@ -7285,8 +7285,8 @@ fn lib_dir_outcome(ctx: &ProcessBifCtx<'_>, app_term: &Term, sub: Option<&str>) 
 /// dispatch loop falls through to the pure `BifTable` (which is where the
 /// many bread-and-butter `erlang:*` BIFs live).
 ///
-/// This is the v0.5 Phase 2 (batch 2) analogue of [`dispatch_code_bif`] /
-/// [`dispatch_application_controller`] for `erlang:*` and `erts_internal:*`
+/// This is the v0.5 Phase 2 (batch 2) analogue of [`dispatch_code_bif`] and the
+/// narrow application-controller fallback for `erlang:*` and `erts_internal:*`
 /// boot primitives the survey at `docs/process/phase2-bif-survey.md` named
 /// as P0/P1. New scheduler-state-aware BIFs land here so the per-arm dispatch
 /// in the call sites stays a single match.
