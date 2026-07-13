@@ -1,31 +1,17 @@
 # DREAM backlog
 
-The durable v0.8-and-beyond queue. [plan.md](plan.md) names the current
-direction; this document owns queued work. Forward-looking only: no tombstones,
-no "done" or "CLOSED" records --
-git history + the design/ADR docs carry the past (the milestone arc lives in
-`docs/design/02-roadmap.md`; current release state in `docs/perf/status.md`).
+This is the forward-looking queue for v0.8 and later work.
+[plan.md](plan.md) names the current direction; the
+[roadmap](../design/02-roadmap.md) describes milestone outcomes. Remove an
+entry when its work is complete. Git history and the maintained design or
+scope document own the result.
 
-This queue holds: the v0.8 work (the Rust<->BEAM interop buildout --
-design authoritative at `docs/rust-interop/` -- plus the v0.8-parallel
-perf-parity completion, the erly-consumption forward map, and ALL
-test-suite work), the v0.9 DREAM-only + pre-1.0-polish work, the
-trigger-gated CONTINGENT items (narrowed to non-surprises -- see the
-Classification), and the permanent OUT-of-scope record. The BEAM-compat
-parity backlog proper is empty -- a NEW divergence surfaced by
-differential testing is a bug to fix now, not a queued item.
+The queue covers Rust and BEAM interoperability, test and performance work,
+pre-1.0 polish, trigger-dependent items, and permanent non-goals. A newly
+confirmed difference from the pinned OTP behavior is a bug to fix immediately,
+not ordinary backlog work.
 
-> **RULE -- delete-on-completion (no tombstones).** When a chunk
-> LANDS, its backlog entry is **REMOVED** from this file. The durable
-> record is the git commit plus the design / scope / crate doc -- never
-> a "-> LANDED" / "DONE" / "CLOSED" / "RESOLVED" / "(done)" marker left
-> in place here. Marking an entry done instead of deleting it is a
-> process error; this file is forward-looking only and carries no
-> history. A forward entry MAY name a landed prerequisite when it
-> genuinely sharpens the remaining work (e.g. "build X on the now-landed
-> Y seam"), but a past-tense done-record is not a forward entry.
-
-Division of labour:
+Route entries as follows:
 
 - **Per-crate engineering detail** lives in each crate's
   `docs/crates/<name>.md` *Deferred* / *Out of scope* section.
@@ -33,12 +19,11 @@ Division of labour:
 - **Cross-cutting work** lives here in full.
 - **Genuine open questions** stay in `plan.md` *Open questions*;
   this doc is decided-not-done only.
-- **Out of scope** items are named explicitly so a cold reader
-  sees what we declined.
+- **Out of scope** items are named explicitly so a cold reader sees the
+  boundary.
 
-**Grooming** rides chunk boundaries: close done (delete the entry
-per the rule above), reclassify stale, promote ripe. This doc is
-forward-looking; tombstones belong in git.
+Groom the queue at coherent work boundaries: remove completed entries,
+reclassify stale ones, and promote work that has become actionable.
 
 ## Classification
 
@@ -242,61 +227,25 @@ Current quality-of-life candidates:
 - A `docs/rust-interop/cookbook.md`: the receive idioms (stash,
   drain-at-shutdown), reply_via patterns, supervision-tree recipes
   that today live scattered in 04/05 prose.
-- **The test-helper ergonomics ladder (owner discussion 2026-07-12).**
-  Rungs 1 / 3 / 13 / 15 LANDED (`dreamvm-test`: `compile_erl` / `load_erl` /
-  `eval_erl` / `eval_ex` + the `_with` binding forms, on both `Vm` and
-  `LiveVm`, over DREAM's OWN hosted OTP compiler -- no `erlc`, no
-  tempfiles; plus typed, runtime-backed `stub_server::<R>` responders). Rung 2
-  DECLINED (see below). What remains:
-  (2) ~~`erl_beam!`/`ex_beam!` compile-time proc-macros~~ -- **DECLINED,
-  not deferred.** A proc-macro cannot boot DREAM, and now that the
-  RUNTIME rung compiles inline source in-VM, a build-time macro would buy
-  only compile-time syntax errors over a clear runtime diagnostic, at the
-  cost of making the BEAM toolchain a build dependency. Revive only with
-  a fresh reason.
-  (4) #[dreamvm_test::differential] -- one body run against BOTH VMs
-  and diffed (our discipline packaged for third parties);
-  (5) proptest Arbitrary strategies for Encode types (the codec
-  fuzzing on-ramp, v0.8 test-suite theme);
-  (6) insta-style snapshots over #[derive(Inspect)]-rendered state
-  (post-E3);
-  (7) `#[dreamvm_test::fixture("probe.erl")]` -- the file-based twin
-  of the erl_beam! macro (compile an external .erl/.ex at build time,
-  embed the bytes) for fixtures too big for inline sigils; pairs with
-  07's fixture-provenance conventions. RE-ADJUDICATE: the in-VM compiler
-  may cover this at runtime with no build-time step at all;
-  (8) assert_delivery!-style matchers: pattern-assert on a Delivery
-  with structured failure output (got-vs-expected arms, decoded
-  payloads rendered), replacing hand-rolled matches!+panic chains;
-  (9) trace-sequence assertions over the E3 hooks
-  (vm.trace(pid).assert_sequence([send, recv, ..]) once trace/3 on
-  native pids is fully claimed);
-  (10) differential-harness output quality: truncation-aware diff
-  verdicts ("DREAM run truncated" + captured stderr, never a bare
-  list diff) + wait-until-dead bounded sampling in driver scripts --
-  the two class-audit improvements the known-issues register already
-  names, restated here as the shared-harness work item;
-  (11) toolchain-discovery has ONE owner -- HALF DONE. `dreamvm-test`
-  now owns it (`DREAM_OTP_ROOT` / `erl` on PATH; `DREAM_ELIXIR_ROOT` /
-  `elixir` on PATH; module bytes via `CodePath::read_module_bytes`).
-  The REMAINING work is the migration: our own test files still hardcode
-  `~/.local/share/mise/installs/erlang/29.0.1/bin/erlc` per file (e.g.
-  `dreamvm-host-runtime/tests/node_call.rs`, `dreamvm-bif-erlang/tests/
-  code_loading_bifs.rs`, the `dreamvm-cli` diffs). Delete every copy in
-  favour of the facade -- and, where the test only needs a loadable
-  module rather than erlc-exact bytes, delete the subprocess entirely in
-  favour of `vm.load_erl(..)`;
-  (12) failing-test incident bundles: 07 already pins that facade
-  test failures emit the same incident bundle production crashes get
-  once E3's enrichment exists -- wire it when the stitched-trace
-  residual lands;
-  (14) **typed bindings** -- the RUNTIME half LANDED (`eval_erl_with` /
-  `eval_ex_with`: Rust values interpolated in via `Encode`, result decoded
-  out via `Decode`). The compile-time-syntax-checked MACRO half falls with
-  rung 2; what is left is the ABSTRACT-FORMS optimisation (embed parsed
-  forms as ETF so a hot eval skips scan/parse), which is a PERF idea for a
-  path that is explicitly not perf-sensitive -- do not build it without a
-  measured need.
+- **Test helper ergonomics.** Add the remaining helpers only where a checked
+  external workflow demonstrates their value:
+
+  - a `#[dreamvm_test::differential]` attribute that runs one body against
+    DREAM and the pinned reference VM;
+  - property strategies for values implementing the codec traits;
+  - readable state snapshots and delivery-pattern assertions with structured
+    expected-versus-actual output;
+  - trace-sequence assertions once native-pid tracing has a stable contract;
+  - truncation-aware differential errors that retain stderr, plus bounded
+    wait-until-dead sampling in driver scripts;
+  - incident bundles for facade test failures once stitched trace enrichment
+    is available.
+
+  Consider a file-based fixture helper only if `Vm::load_erl` and `load_ex`
+  prove awkward for a real large fixture; avoid adding a build-time compiler
+  dependency by default. Continue migrating repository tests away from
+  hardcoded mise paths through `dreamvm-test`, and use committed fixtures or
+  in-VM compilation when exact `erlc` output is not the subject of the test.
 
 ## 2. v0.8-PARALLEL -- the perf-parity completion program
 
@@ -890,5 +839,4 @@ is a fix-now bug under the standing parity bar, never a CONTINGENT entry.
     distribution, and callback-heavy GC rigs are documented in
     `docs/process/stress-soak-plan.md`;
   - a pre-1.0 migration-documentation smoke test.
-- **[Methodology]** Standing design lessons (bias future decisions): smoke-test-discipline pulls UX concerns earlier than the empirical loop; multi-scheduler-readiness audit on each substrate change; minimal-daemon rigs catch substrate bugs in minutes; intercept fewer things (each ssl/gen_tcp/logger/io intercept is a future divergence + can mask a missing fixture -- try removal against a VM with the OTP modules preloaded; each intercept declares its trigger-to-remove); "no internal consumer yet" is not a valid deferral for BEAM-compat behaviour (audience is real `.erl`/`.ex`/Gleam `.beam`); sync `Handle::block_on` in a BIF body freezes every process (std::net for sync, trap_io for async); wholesale rewrites must grep-forward existing fixes + the fix should pin a unit test; a bad BIF in a supervised process cascades as "WS silent 60s" (match-spec gap -> badarg -> rate-limited restart loop, looks like a flake); test-fixture identity must be cluster-unique (`node()`/`system_time`, not per-VM `unique_integer`); LV `handle_info` for `Phoenix.Socket.Broadcast` suppresses the channel auto-forward (assert on rendered diff, not the broadcast shape); any "X diverges from OTP" observation must cite the OTP source line before opening a fix chunk (several prior ones were misdiagnosed).
 - **[Standing]** Erly drift watch: `../erly` changes under us; accommodate minimally DREAM-side, route genuine erly concerns to the erly workspace.
