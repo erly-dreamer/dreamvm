@@ -1,15 +1,17 @@
-//! `dreamvm-cli doctor`: local health checks for DREAM node prerequisites.
+//! `dreamvm doctor`: runtime and local configuration checks.
 //!
 //! Runs a battery of environment checks and prints `PASS` / `FAIL` with a
 //! one-line reason for each. Exits non-zero if any check fails.
 //!
 //! Checks:
-//! 1. EPMD available: external reachable at the configured / default
+//! 1. The selected runtime profile and its validated embedded archives.
+//! 2. Stock or assembled-executable build provenance.
+//! 3. EPMD available: external reachable at the configured / default
 //!    `127.0.0.1:4369`, or DREAM embeds its own on boot (CB-5, `--epmd-mode`).
-//! 2. Cookie file present and readable (OTP two-tier search:
-//!    `$HOME/.erlang.cookie` then the XDG path -- matches the daemon).
-//! 3. `mise.toml` OTP version toolchain present on `PATH`.
-//! 4. `/etc/services` readable (required for `getservbyname(3)` in `inet` BIFs).
+//! 4. An existing cookie file is valid, or DREAM can create one on first
+//!    distributed boot.
+//! 5. `/etc/services` readable (required for `getservbyname(3)` in `inet` BIFs).
+//! 6. The checkout development toolchain, only when `--mise-toml` requests it.
 
 use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
@@ -31,13 +33,12 @@ pub struct DoctorArgs {
         default_value = "127.0.0.1:4369"
     )]
     pub epmd_address: String,
-    /// Path to `mise.toml` (default: `./mise.toml`).
+    /// Also check the source-development toolchain pinned by this `mise.toml`.
     ///
-    /// DREAM's OTP toolchain version is pinned in `mise.toml`. The doctor
-    /// check reads the `[tools] erlang` key and verifies the OTP major
-    /// version is present in the system PATH as `erl`.
-    #[arg(long = "mise-toml", value_name = "FILE", default_value = "mise.toml")]
-    pub mise_toml: PathBuf,
+    /// This is an explicit development check. Embedded and assembled
+    /// executables do not need `mise.toml` or an external `erl` at runtime.
+    #[arg(long = "mise-toml", value_name = "FILE")]
+    pub mise_toml: Option<PathBuf>,
 }
 
 /// One health check result.
@@ -65,12 +66,18 @@ impl Check {
 }
 
 /// Run all doctor checks. Returns exit code (0 = all pass, 1 = some fail).
-pub fn run(args: DoctorArgs) -> std::process::ExitCode {
+pub fn run(
+    args: DoctorArgs,
+    bundle: &dreamvm_code_server::RuntimeBundle,
+) -> std::process::ExitCode {
     let checks = vec![
+        check_runtime_profile(bundle),
+        check_runtime_overrides(),
+        check_build_provenance(bundle, dreamvm_resources::build_info()),
         check_epmd(&args.epmd_address),
         check_cookie_file(),
-        check_otp_toolchain(&args.mise_toml),
         check_etc_services(),
+        check_development_toolchain(args.mise_toml.as_deref()),
     ];
 
     let stdout = std::io::stdout();
@@ -95,6 +102,171 @@ pub fn run(args: DoctorArgs) -> std::process::ExitCode {
 // ---------------------------------------------------------------------------
 // Individual checks
 // ---------------------------------------------------------------------------
+
+fn check_runtime_profile(bundle: &dreamvm_code_server::RuntimeBundle) -> Check {
+    use dreamvm_code_server::RuntimeProfile;
+
+    match bundle.profile() {
+        RuntimeProfile::Minimal => Check::pass(
+            "runtime profile",
+            "minimal; no OTP or Elixir runtime archive selected",
+        ),
+        RuntimeProfile::Otp => {
+            let app_count = bundle
+                .otp_archive()
+                .map(|archive| archive.lib_ebin_dirs().len())
+                .unwrap_or_default();
+            Check::pass(
+                "runtime profile",
+                format!("otp; validated embedded OTP archive ({app_count} application ebins)"),
+            )
+        }
+        RuntimeProfile::Elixir => {
+            let otp_apps = bundle
+                .otp_archive()
+                .map(|archive| archive.lib_ebin_dirs().len())
+                .unwrap_or_default();
+            let elixir_apps = bundle
+                .elixir_archive()
+                .map(|archive| archive.lib_ebin_dirs().len())
+                .unwrap_or_default();
+            Check::pass(
+                "runtime profile",
+                format!(
+                    "elixir; validated embedded OTP and Elixir archives \
+                     ({otp_apps} OTP and {elixir_apps} Elixir application ebins)"
+                ),
+            )
+        }
+    }
+}
+
+fn check_runtime_overrides() -> Check {
+    let otp = std::env::var_os("DREAM_OTP_ROOT").map(PathBuf::from);
+    let elixir = std::env::var_os("DREAM_ELIXIR_ROOT").map(PathBuf::from);
+    check_runtime_override_paths(otp.as_deref(), elixir.as_deref())
+}
+
+fn check_runtime_override_paths(
+    otp: Option<&std::path::Path>,
+    elixir: Option<&std::path::Path>,
+) -> Check {
+    if otp.is_none() && elixir.is_none() {
+        return Check::pass(
+            "runtime overrides",
+            "none; using the executable's selected runtime profile",
+        );
+    }
+
+    let mut selected = Vec::new();
+    if let Some(root) = otp {
+        let lib = root.join("lib");
+        let ebin_count = std::fs::read_dir(&lib)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path().join("ebin"))
+            .filter(|path| path.is_dir())
+            .count();
+        if ebin_count == 0 {
+            return Check::fail(
+                "runtime overrides",
+                format!(
+                    "DREAM_OTP_ROOT={} has no lib/*/ebin runtime tree",
+                    root.display()
+                ),
+            );
+        }
+        selected.push(format!(
+            "OTP {} ({ebin_count} application ebins)",
+            root.display()
+        ));
+    }
+
+    if let Some(root) = elixir {
+        if !root.join("lib/elixir/ebin").is_dir() {
+            return Check::fail(
+                "runtime overrides",
+                format!(
+                    "DREAM_ELIXIR_ROOT={} has no lib/elixir/ebin runtime tree",
+                    root.display()
+                ),
+            );
+        }
+        selected.push(format!("Elixir {}", root.display()));
+    }
+
+    Check::pass(
+        "runtime overrides",
+        format!(
+            "validated explicit on-disk override(s): {}",
+            selected.join(", ")
+        ),
+    )
+}
+
+fn check_build_provenance(
+    bundle: &dreamvm_code_server::RuntimeBundle,
+    build_info: Option<&dreamvm_resources::BuildInfo>,
+) -> Check {
+    let Some(build_info) = build_info else {
+        return Check::pass(
+            "build provenance",
+            "stock DREAM executable (not generated by `dreamvm build`)",
+        );
+    };
+
+    if build_info.runtime_profile != bundle.profile().as_str() {
+        return Check::fail(
+            "build provenance",
+            format!(
+                "stamp declares profile {:?}, but the executable selected {:?}",
+                build_info.runtime_profile,
+                bundle.profile().as_str()
+            ),
+        );
+    }
+
+    let bundled_apps = bundle.applications().applications();
+    let app_identity_matches = build_info.applications.len() == bundled_apps.len()
+        && build_info
+            .applications
+            .iter()
+            .zip(bundled_apps)
+            .all(|(stamped, bundled)| {
+                stamped.name == bundled.name() && stamped.version == bundled.version()
+            });
+    if !app_identity_matches {
+        return Check::fail(
+            "build provenance",
+            "stamped application identities do not match the validated runtime bundle",
+        );
+    }
+
+    let has_bundle_hash = build_info.application_bundle_sha256.is_some();
+    if has_bundle_hash == bundled_apps.is_empty() {
+        return Check::fail(
+            "build provenance",
+            "application bundle hash presence does not match the executable payload",
+        );
+    }
+
+    Check::pass(
+        "build provenance",
+        format!(
+            "assembled executable; manifest {}, lockfile {}, {} application(s), {} native crate(s)",
+            abbreviated_hash(&build_info.manifest_sha256),
+            abbreviated_hash(&build_info.lockfile_sha256),
+            bundled_apps.len(),
+            build_info.natives.len()
+        ),
+    )
+}
+
+fn abbreviated_hash(hash: &str) -> &str {
+    hash.get(..12).unwrap_or(hash)
+}
 
 /// Check 1: EPMD available (embedded or external).
 ///
@@ -137,7 +309,7 @@ fn check_epmd(addr_str: &str) -> Check {
     }
 }
 
-/// Check 2: a DREAM-resolvable cookie file is present, readable, and owner-only.
+/// Check an existing DREAM-resolvable cookie, or confirm one can be created.
 ///
 /// DREAM falls back to OTP's two-tier cookie search when no cookie is supplied
 /// via `--cookie` / `DREAM_COOKIE` / `dream.toml`: first `$HOME/.erlang.cookie`,
@@ -145,8 +317,9 @@ fn check_epmd(addr_str: &str) -> Check {
 /// `$HOME/.config/erlang/.erlang.cookie`). The daemon resolves through
 /// `erly_cookie::read_default()`; the doctor probe must accept exactly the same
 /// configurations so it does not FAIL a setup the daemon would happily boot
-/// with. A missing-from-both, unreadable, or world/group-readable cookie file
-/// is flagged as FAIL.
+/// with. An unreadable or world/group-readable cookie file is flagged as FAIL.
+/// Absence is not a runtime failure: the daemon creates an owner-only cookie
+/// on first distributed boot.
 ///
 /// Permission check mirrors OTP `auth.erl::check_cookie_permissions/1`
 /// (`lib/kernel/src/auth.erl`): the file must satisfy `mode & 0o077 == 0`
@@ -197,7 +370,7 @@ fn cookie_search_paths(
 /// Resolution mirrors `erly_cookie::read_default()`: try each candidate in
 /// order, returning the first non-`NotFound` outcome (an existing file with a
 /// permission or content problem is reported, not skipped). If every candidate
-/// is absent the check FAILs with the standard create-cookie remedy.
+/// is absent the check passes and explains the daemon's creation behavior.
 fn check_cookie_at(candidates: &[PathBuf]) -> Check {
     if candidates.is_empty() {
         return Check::fail(
@@ -221,7 +394,7 @@ fn check_cookie_at(candidates: &[PathBuf]) -> Check {
             }
             // Absent here: fall through to the next candidate, matching
             // read_default's enoent-only fall-through. Only when the *last*
-            // candidate is also absent do we report the not-found FAIL.
+            // candidate is also absent do we report the creation behavior.
             Err(erly_cookie::CookieError::NotFound) if !is_last => continue,
             Err(erly_cookie::CookieError::NotFound) => {
                 let searched = candidates
@@ -229,12 +402,11 @@ fn check_cookie_at(candidates: &[PathBuf]) -> Check {
                     .map(|p| p.display().to_string())
                     .collect::<Vec<_>>()
                     .join(", ");
-                return Check::fail(
+                return Check::pass(
                     "cookie file",
                     format!(
-                        "no cookie file found (searched: {searched}); create one with \
-                         `openssl rand -base64 20 | tr -d '\\n=/+' | head -c 20 \
-                         > ~/.erlang.cookie && chmod 0400 ~/.erlang.cookie`"
+                        "none found (searched: {searched}); DREAM will create an \
+                         owner-only cookie on first distributed boot"
                     ),
                 );
             }
@@ -266,7 +438,18 @@ fn check_cookie_at(candidates: &[PathBuf]) -> Check {
     Check::fail("cookie file", "no cookie path could be probed")
 }
 
-/// Check 3: `mise.toml` OTP version toolchain present.
+/// Check the source-development toolchain only when explicitly requested.
+fn check_development_toolchain(mise_toml: Option<&std::path::Path>) -> Check {
+    let Some(mise_toml) = mise_toml else {
+        return Check::pass(
+            "development toolchain",
+            "not requested; the selected runtime does not require external BEAM tools",
+        );
+    };
+    check_otp_toolchain(mise_toml)
+}
+
+/// Check a `mise.toml` OTP version against the external development toolchain.
 ///
 /// Reads the `[tools]` table in `mise.toml` for the `erlang` key (the pinned
 /// OTP version). Verifies that `erl` is on PATH and its reported major version
@@ -280,7 +463,7 @@ fn check_otp_toolchain(mise_toml: &std::path::Path) -> Check {
         Ok(v) => v,
         Err(e) => {
             return Check::fail(
-                "mise.toml OTP version",
+                "development toolchain",
                 format!("{}: {e}", mise_toml.display()),
             );
         }
@@ -298,7 +481,7 @@ fn check_otp_toolchain(mise_toml: &std::path::Path) -> Check {
         Ok(o) => o,
         Err(e) => {
             return Check::fail(
-                "mise.toml OTP version",
+                "development toolchain",
                 format!(
                     "pinned OTP {pinned_version} but `erl` not found on PATH: {e} \
                      (run `mise install` to fetch the pinned toolchain)"
@@ -313,7 +496,7 @@ fn check_otp_toolchain(mise_toml: &std::path::Path) -> Check {
 
     if active_release.is_empty() {
         return Check::fail(
-            "mise.toml OTP version",
+            "development toolchain",
             format!("pinned OTP {pinned_version}: `erl` on PATH but could not read OTP release"),
         );
     }
@@ -321,14 +504,14 @@ fn check_otp_toolchain(mise_toml: &std::path::Path) -> Check {
     // Compare major version: pinned may be "29.0.1" or "29"; erl reports "29".
     let pinned_major = pinned_version.split('.').next().unwrap_or(&pinned_version);
 
-    if active_release == pinned_major || active_release.starts_with(pinned_major) {
+    if active_release == pinned_major {
         Check::pass(
-            "mise.toml OTP version",
+            "development toolchain",
             format!("pinned OTP {pinned_version}, active `erl` reports OTP {active_release}"),
         )
     } else {
         Check::fail(
-            "mise.toml OTP version",
+            "development toolchain",
             format!(
                 "pinned OTP {pinned_version} (major {pinned_major}), but active `erl` \
                  reports OTP {active_release} (run `mise install` to switch)"
@@ -426,6 +609,80 @@ fn read_mise_erlang_version(path: &std::path::Path) -> Result<String, String> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn embedded_profile_reports_the_validated_runtime_archives() {
+        let bundle = crate::compiled_runtime_bundle(
+            dreamvm_code_server::RuntimeProfile::Elixir,
+            dreamvm_code_server::ApplicationBundle::empty(),
+        )
+        .expect("default test build embeds OTP and Elixir");
+
+        let check = check_runtime_profile(&bundle);
+        assert!(check.pass, "{}", check.reason);
+        assert!(check.reason.starts_with("elixir;"), "{}", check.reason);
+        assert!(
+            check.reason.contains("validated embedded OTP and Elixir"),
+            "{}",
+            check.reason
+        );
+    }
+
+    #[test]
+    fn runtime_override_paths_validate_named_filesystem_trees() {
+        let temp = tempfile::tempdir().unwrap();
+        let otp = temp.path().join("otp");
+        let elixir = temp.path().join("elixir");
+        std::fs::create_dir_all(otp.join("lib/kernel-10.0/ebin")).unwrap();
+        std::fs::create_dir_all(elixir.join("lib/elixir/ebin")).unwrap();
+
+        let check = check_runtime_override_paths(Some(&otp), Some(&elixir));
+        assert!(check.pass, "{}", check.reason);
+        assert!(check.reason.contains("validated explicit on-disk"));
+
+        let invalid = check_runtime_override_paths(Some(&temp.path().join("missing")), None);
+        assert!(!invalid.pass);
+        assert!(invalid.reason.contains("DREAM_OTP_ROOT"));
+    }
+
+    #[test]
+    fn assembled_provenance_must_match_the_selected_profile() {
+        let bundle = dreamvm_code_server::RuntimeBundle::minimal(
+            dreamvm_code_server::ApplicationBundle::empty(),
+        );
+        let info = dreamvm_resources::BuildInfo {
+            runtime_profile: "minimal".into(),
+            manifest_sha256: "aaaaaaaaaaaaaaaa".into(),
+            lockfile_sha256: "bbbbbbbbbbbbbbbb".into(),
+            applications: vec![],
+            application_bundle_sha256: None,
+            natives: vec![dreamvm_resources::NativeCrate {
+                name: "myapp-native".into(),
+                source: "1.0.0".into(),
+            }],
+        };
+
+        let check = check_build_provenance(&bundle, Some(&info));
+        assert!(check.pass, "{}", check.reason);
+        assert!(check.reason.contains("assembled executable"));
+        assert!(check.reason.contains("1 native crate(s)"));
+
+        let mut wrong_profile = info;
+        wrong_profile.runtime_profile = "otp".into();
+        let check = check_build_provenance(&bundle, Some(&wrong_profile));
+        assert!(!check.pass);
+        assert!(check.reason.contains("stamp declares profile"));
+    }
+
+    #[test]
+    fn development_toolchain_probe_is_opt_in() {
+        let check = check_development_toolchain(None);
+        assert!(check.pass);
+        assert_eq!(
+            check.reason,
+            "not requested; the selected runtime does not require external BEAM tools"
+        );
+    }
 
     #[test]
     fn read_mise_erlang_version_fails_for_nonexistent_file() {
@@ -625,21 +882,22 @@ mod tests {
         );
     }
 
-    /// When neither candidate exists, the FAIL message names every path it
-    /// searched so the operator knows where DREAM looked.
+    /// When neither candidate exists, doctor explains the automatic creation
+    /// path rather than failing a setup the daemon can bootstrap.
     #[test]
-    fn doctor_cookie_check_not_found_lists_both_paths() {
+    fn doctor_cookie_check_not_found_reports_bootstrap_behavior() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let home = tmp.path().join("home");
         let xdg = tmp.path().join("xdg");
         let candidates = cookie_search_paths(Some(&home), Some(&xdg));
         let check = check_cookie_at(&candidates);
-        assert!(!check.pass, "no cookie anywhere must FAIL");
+        assert!(check.pass, "the daemon creates a missing cookie");
         assert!(
             check.reason.contains("erlang/.erlang.cookie"),
-            "FAIL must name the XDG candidate it searched: {:?}",
+            "result must name the XDG candidate it searched: {:?}",
             check.reason
         );
+        assert!(check.reason.contains("first distributed boot"));
     }
 
     /// A `$HOME` cookie still takes precedence over XDG (read_default order).

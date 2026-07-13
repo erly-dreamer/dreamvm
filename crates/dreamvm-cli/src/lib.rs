@@ -1600,7 +1600,7 @@ pub fn run_with_bundle(bundle: RuntimeBundle) -> ExitCode {
         Command::Crashdump(args) => crashdump_cmd::run(&args.file),
         Command::Daemon(args) => daemon_cmd::run_with_bundle(args, bundle.clone()),
         Command::Cluster(args) => cluster_cmd::run(args),
-        Command::Doctor(args) => doctor_cmd::run(args),
+        Command::Doctor(args) => doctor_cmd::run(args, &bundle),
         Command::Erl(mut args) => {
             // `dream erl` is a discoverable alias for `dream daemon --shell`,
             // but the shell decision must respect OTP's shell-suppressor flags.

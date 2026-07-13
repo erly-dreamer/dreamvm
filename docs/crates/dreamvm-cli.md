@@ -40,7 +40,9 @@ The command surface includes:
 - `daemon` (v0.5 Z1) -- run as a long-lived distributed node: the
   node-runner G1 spawns to form a cluster.
 - `cluster` (v0.5 Z1, v0.6 #cc-1) -- operator probe: `ping` / `nodes` / `status` against a peer.
-- `doctor` (v0.6 #cc-3) -- local health-check battery: EPMD, cookie, OTP toolchain, /etc/services.
+- `doctor` (v0.6 #cc-3) -- inspect the selected runtime profile, executable
+  provenance, and local node prerequisites. Source-development toolchain checks
+  are opt-in.
 - `erl` (v0.6) -- discoverable alias for `daemon --shell` that targets the
   interactive Erlang shell. Forces `--shell` on and routes to the daemon
   path; suppresses the default `-user dreamvm_user_io` injection so OTP's
@@ -726,17 +728,31 @@ surface is still future work.
     `net_kernel.erl nodes/1` for node enumeration and `erl_bif_info.c` for
     `statistics(uptime)` (returns `{WallClockMs, _}`).
 
-- **`dreamvm doctor` (v0.6 #cc-3).** Local health-check battery for DREAM
-  node prerequisites. Prints `PASS`/`FAIL` + one-line reason for each check;
-  exits non-zero on any failure.
-  - EPMD reachable: TCP connect to `--epmd-address` (default `127.0.0.1:4369`).
-  - Cookie file: a DREAM-resolvable cookie present, readable, owner-only, and
-    non-empty. Searches the same two-tier path the daemon does --
-    `$HOME/.erlang.cookie` then the XDG path -- so an XDG-only setup the daemon
-    accepts is not falsely flagged. (OTP ref: `auth.erl:432-477`.)
-  - `mise.toml` OTP version: reads `[tools] erlang` version, verifies active
-    `erl` on PATH reports a matching major version.
-  - `/etc/services` readable: required for `getservbyname(3)` in `inet` BIFs.
+- **`dreamvm doctor [--mise-toml FILE]` (v0.6 #cc-3).** Inspect the executable
+  and its local node prerequisites. Prints `PASS`/`FAIL` plus one direct reason
+  for each check and exits non-zero on a real failure.
+  - Runtime profile: reports `minimal`, `otp`, or `elixir` from the immutable
+    per-executable bundle. OTP and Elixir archives have already passed ZIP,
+    path, and ebin-layout validation before the command can run.
+  - Runtime overrides: validates explicitly named `DREAM_OTP_ROOT` and
+    `DREAM_ELIXIR_ROOT` filesystem trees. When neither is set, the executable's
+    selected profile remains authoritative and no external runtime is probed.
+  - Build provenance: distinguishes the stock binary from a `dreamvm build`
+    output. For assembled executables it checks the stamped profile and ordered
+    application identities against the validated bundle, then reports the
+    abbreviated manifest and lockfile hashes and application/native counts.
+  - EPMD: probes `--epmd-address` (default `127.0.0.1:4369`) and explains the
+    embedded-on-boot fallback when no external daemon answers.
+  - Cookie file: validates the first file found through the daemon's HOME/XDG
+    search. A missing cookie passes because DREAM creates an owner-only file on
+    first distributed boot; a malformed or insecure existing file still fails.
+  - `/etc/services`: checks the service-name database used by
+    `inet:getservbyname/2`.
+  - Development toolchain: skipped by default because an embedded or assembled
+    executable does not need checkout-local files or external BEAM tools.
+    Passing `--mise-toml FILE` explicitly reads its `[tools] erlang` pin and
+    checks the `erl` on `PATH`; this is a source-development/build check, not a
+    runtime prerequisite.
 
 - **`dreamvm build [--manifest FILE] [--eject DIR]` (v0.8 E1).** The thin
   native-assembly generator (ADR 0032, `docs/rust-interop/07-assembly.md`).

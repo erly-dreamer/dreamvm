@@ -107,6 +107,27 @@ fn assembled_binary_runs_bundled_application_without_loose_files() {
         "runtime directory must contain only the copied executable"
     );
 
+    let doctor = Command::new(&binary)
+        .args(["doctor", "--epmd-address", "127.0.0.1:0"])
+        .current_dir(&clean)
+        .env_clear()
+        .env("HOME", &clean)
+        .env("PATH", &clean)
+        .output()
+        .expect("inspect copied assembled executable");
+    let doctor_stdout = String::from_utf8_lossy(&doctor.stdout);
+    assert!(
+        doctor.status.success(),
+        "assembled doctor failed:\nstdout:\n{doctor_stdout}\nstderr:\n{}",
+        String::from_utf8_lossy(&doctor.stderr)
+    );
+    assert!(
+        doctor_stdout.contains("PASS  runtime profile: otp; validated embedded OTP archive")
+            && doctor_stdout.contains("PASS  build provenance: assembled executable")
+            && doctor_stdout.contains("2 application(s)"),
+        "doctor did not recognize its assembled bundle:\n{doctor_stdout}"
+    );
+
     // argv[0] dispatch must preserve the same composition-root bundle when the
     // executable is exposed under OTP's `erl` basename.
     let erl = clean.join("erl");

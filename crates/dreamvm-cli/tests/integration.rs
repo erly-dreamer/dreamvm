@@ -526,6 +526,108 @@ fn inspect_help_exits_0() {
     dreamvm_cli().args(["inspect", "--help"]).assert().success();
 }
 
+#[cfg(unix)]
+#[test]
+fn copied_embedded_binary_doctor_needs_no_checkout_or_external_beam_tools() {
+    let sandbox = tempfile::tempdir().expect("doctor sandbox");
+    let copied_binary = sandbox.path().join("myapp");
+    std::fs::copy(assert_cmd::cargo::cargo_bin("dreamvm"), &copied_binary)
+        .expect("copy assembled-style executable");
+
+    let empty_path = sandbox.path().join("empty-path");
+    let home = sandbox.path().join("home");
+    std::fs::create_dir_all(&empty_path).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+
+    let mut command = std::process::Command::new(&copied_binary);
+    command
+        .args(["doctor", "--epmd-address", "127.0.0.1:0"])
+        .current_dir(sandbox.path())
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", &empty_path);
+    let output = command.output().expect("run copied executable doctor");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(
+        output.status.success(),
+        "a validated embedded runtime is self-contained\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("PASS  runtime profile: elixir"), "{stdout}");
+    assert!(
+        stdout.contains("validated embedded OTP and Elixir"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "PASS  runtime overrides: none; using the executable's selected runtime profile"
+        ),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("PASS  build provenance: stock DREAM executable"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("PASS  development toolchain: not requested"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("FAIL"), "{stdout}");
+    assert!(!stdout.contains("mise.toml"), "{stdout}");
+    assert!(!stdout.contains("`erl` not found"), "{stdout}");
+    assert!(stderr.is_empty(), "doctor stderr:\n{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_checks_external_beam_tools_only_for_an_explicit_development_manifest() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sandbox = tempfile::tempdir().expect("doctor development sandbox");
+    let tools = sandbox.path().join("tools");
+    let home = sandbox.path().join("home");
+    std::fs::create_dir_all(&tools).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+
+    let erl = tools.join("erl");
+    std::fs::write(&erl, "#!/bin/sh\nprintf '29\\n'\n").unwrap();
+    std::fs::set_permissions(&erl, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mise_toml = sandbox.path().join("mise.toml");
+    std::fs::write(&mise_toml, "[tools]\nerlang = \"29.0.1\"\n").unwrap();
+
+    let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("dreamvm"));
+    command
+        .args(["doctor", "--epmd-address", "127.0.0.1:0", "--mise-toml"])
+        .arg(&mise_toml)
+        .current_dir(sandbox.path())
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", &tools);
+    let output = command.output().expect("run development doctor");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    assert!(output.status.success(), "doctor output:\n{stdout}");
+    assert!(
+        stdout.contains(
+            "PASS  development toolchain: pinned OTP 29.0.1, active `erl` reports OTP 29"
+        ),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn doctor_help_separates_runtime_and_development_requirements() {
+    dreamvm_cli()
+        .args(["doctor", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Embedded and assembled executables do not need",
+        ))
+        .stdout(predicate::str::contains("external `erl` at runtime"));
+}
+
 #[test]
 fn namespaced_elixir_help_is_self_contained() {
     dreamvm_cli()

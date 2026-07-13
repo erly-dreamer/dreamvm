@@ -29,10 +29,19 @@ cargo build --release -p dreamvm-cli
 ./target/release/dreamvm --version
 ```
 
-Run `dreamvm doctor` to check the local development environment:
+Run `dreamvm doctor` to inspect the runtime embedded in the executable and the
+local node prerequisites:
 
 ```console
 ./target/release/dreamvm doctor
+```
+
+The normal check is self-contained. It does not look for the source checkout,
+`mise.toml`, or an external `erl` when the selected runtime is already embedded
+and validated. Contributors can opt into the pinned external OTP check:
+
+```console
+./target/release/dreamvm doctor --mise-toml mise.toml
 ```
 
 ## Put the binary on PATH

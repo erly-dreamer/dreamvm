@@ -18,6 +18,10 @@ DREAM is pre-1.0. APIs and packaging may change before the stability gate in
 
 See [Installing DREAM](install.md) for the current supported path.
 
+`dreamvm doctor` runs from a copied or assembled executable without the source
+checkout or external BEAM tools. Its optional `--mise-toml FILE` check is for
+contributors validating a source-development toolchain.
+
 ## BEAM compatibility gaps
 
 ### Sub-byte literal matching

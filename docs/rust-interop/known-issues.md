@@ -81,6 +81,10 @@ the working evaluator path. Owner: embedded boot profiles in the
 
 ### Assembly is not hermetic or development-aware
 
+Runtime inspection is self-contained: `dreamvm doctor` validates the selected
+embedded profile and assembled provenance without requiring the build checkout
+or external BEAM tools. The remaining issue is on the production side:
+
 `dreamvm build` drives host-installed Cargo, Mix, rebar3, and Gleam tools. It
 does not acquire pinned toolchains, isolate or replay their object caches, offer
 a locked offline mode, or select a Cargo target. `dream.build.lock` records the
