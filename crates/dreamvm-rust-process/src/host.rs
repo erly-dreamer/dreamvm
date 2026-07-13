@@ -146,6 +146,14 @@ pub trait DriveRustProcess: Send {
     /// [`Self::is_closed`] returns `true` and the scheduler reaps it.
     fn drive(&mut self, table: &mut ProcessTable) -> u32;
 
+    /// Deliver a fatal VM-side exit reason to the native implementation, then
+    /// close its resource.
+    ///
+    /// The scheduler calls this while the exact reason is still available and
+    /// before removing the process-table entry. Channel-backed implementations
+    /// can therefore enqueue a terminal event before closing their sender.
+    fn exit(&mut self, reason: Term);
+
     /// Returns `true` if the wrapped resource has been closed (the process
     /// exited). The scheduler reaps closed hosts from its drive registry.
     fn is_closed(&self) -> bool;
@@ -166,6 +174,13 @@ impl<T: RustProcess> DriveRustProcess for RustProcessHost<T> {
         // keep the message count -- the reduction work the scheduler ledgers.
         let (_replies, messages) = RustProcessHost::drive_counted(self, table);
         messages
+    }
+
+    fn exit(&mut self, reason: Term) {
+        self.resource
+            .with_value_mut(|impl_ref: &mut T| impl_ref.handle_exit(reason))
+            .expect("a live scheduler host must hold an open RustProcess resource");
+        self.resource.as_resource_ref().close();
     }
 
     fn is_closed(&self) -> bool {

@@ -84,17 +84,24 @@ use crate::hibernate::{Hibernate, HibernateAfter};
 /// task's lifetime to this process.
 pub struct SupervisedGenServer {
     /// The inbound bridge to the drive task.
-    inbound_tx: UnboundedSender<DreamTerm>,
+    inbound_tx: UnboundedSender<GenServerInboundEvent>,
 }
 
 /// The receiver half of the inbound bridge, handed to the drive task.
 struct GenServerInbound {
-    rx: UnboundedReceiver<DreamTerm>,
+    rx: UnboundedReceiver<GenServerInboundEvent>,
+}
+
+/// Scheduler-to-task events. A terminal event carries the exact reason while
+/// ordinary sender closure remains the fallback for VM-wide shutdown.
+enum GenServerInboundEvent {
+    Message(DreamTerm),
+    Exit(DreamTerm),
 }
 
 impl SupervisedGenServer {
     fn new() -> (Self, GenServerInbound) {
-        let (inbound_tx, rx) = unbounded_channel::<DreamTerm>();
+        let (inbound_tx, rx) = unbounded_channel::<GenServerInboundEvent>();
         (Self { inbound_tx }, GenServerInbound { rx })
     }
 }
@@ -113,8 +120,12 @@ impl RustProcess for SupervisedGenServer {
     /// the drive task already ended; drop the message. The reply path is the
     /// `HostOp` channel, so no inline replies are returned.
     fn handle_message(&mut self, msg: DreamTerm) -> Vec<DreamTerm> {
-        let _ = self.inbound_tx.send(msg);
+        let _ = self.inbound_tx.send(GenServerInboundEvent::Message(msg));
         Vec::new()
+    }
+
+    fn handle_exit(&mut self, reason: DreamTerm) {
+        let _ = self.inbound_tx.send(GenServerInboundEvent::Exit(reason));
     }
 }
 
@@ -455,7 +466,7 @@ fn run_continue_chain<G: GenServer>(
 /// supervisor dropped its sender on process exit).
 #[allow(clippy::too_many_arguments)]
 async fn drive<G: GenServer>(
-    mut inbound_rx: UnboundedReceiver<DreamTerm>,
+    mut inbound_rx: UnboundedReceiver<GenServerInboundEvent>,
     host_op_tx: StdSender<HostOp>,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
@@ -485,10 +496,18 @@ async fn drive<G: GenServer>(
         timer.arm(&mut tx, &pid, after_ms);
     }
 
-    while let Some(dream_term) = inbound_rx.recv().await {
-        match serve_one::<G>(&mut tx, &mut timer, &pid, &atom_table, state, dream_term) {
-            Served::Continue(next) => state = next,
-            Served::Stopped => return,
+    while let Some(event) = inbound_rx.recv().await {
+        match event {
+            GenServerInboundEvent::Message(dream_term) => {
+                match serve_one::<G>(&mut tx, &mut timer, &pid, &atom_table, state, dream_term) {
+                    Served::Continue(next) => state = next,
+                    Served::Stopped => return,
+                }
+            }
+            GenServerInboundEvent::Exit(reason) => {
+                terminate_from_vm_exit::<G>(&atom_table, reason, state);
+                return;
+            }
         }
     }
 
@@ -519,7 +538,7 @@ async fn drive<G: GenServer>(
 /// rather than leaving a server wedged around a dormant state it cannot rebuild.
 #[allow(clippy::too_many_arguments)]
 async fn drive_hibernating<G: Hibernate>(
-    mut inbound_rx: UnboundedReceiver<DreamTerm>,
+    mut inbound_rx: UnboundedReceiver<GenServerInboundEvent>,
     host_op_tx: StdSender<HostOp>,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
@@ -572,10 +591,18 @@ async fn drive_hibernating<G: Hibernate>(
             },
         };
 
-        let Some(dream_term) = next else { break };
-        match serve_one::<G>(&mut tx, &mut timer, &pid, &atom_table, state, dream_term) {
-            Served::Continue(nxt) => state = nxt,
-            Served::Stopped => return,
+        let Some(event) = next else { break };
+        match event {
+            GenServerInboundEvent::Message(dream_term) => {
+                match serve_one::<G>(&mut tx, &mut timer, &pid, &atom_table, state, dream_term) {
+                    Served::Continue(nxt) => state = nxt,
+                    Served::Stopped => return,
+                }
+            }
+            GenServerInboundEvent::Exit(reason) => {
+                terminate_from_vm_exit::<G>(&atom_table, reason, state);
+                return;
+            }
         }
     }
 
@@ -644,12 +671,21 @@ fn serve_one<G: GenServer>(
     }
 }
 
-/// The inbound channel closed: the supervising RustProcess exited and DREAM's
-/// own exit path is tearing this pid down. Give the callback its cleanup with
-/// the supervisor-stop reason `shutdown` (the common teardown). Forwarding the
-/// EXACT exit reason (normal / killed / a crash term, the way the blocking
-/// bridge gets it via MailboxError::Killed) needs an exit-reason sentinel
-/// plumbed through the RustProcess boundary -- a bounded C-phase follow-up.
+/// Deliver the exact reason captured before the VM tears the native process
+/// down. Conversion belongs here on the tokio task, beside ordinary inbound
+/// message conversion.
+fn terminate_from_vm_exit<G: GenServer>(
+    atom_table: &AtomTable,
+    reason: DreamTerm,
+    state: G::State,
+) {
+    let reason = dream_to_etf(&reason, atom_table)
+        .unwrap_or_else(|_| EtfTerm::Atom(Atom::known("shutdown")));
+    G::terminate(reason, state);
+}
+
+/// The inbound channel closed without a VM exit event. This is the ordinary
+/// VM/scheduler teardown fallback and retains the existing `shutdown` reason.
 fn shutdown<G: GenServer>(state: G::State) {
     G::terminate(EtfTerm::Atom(Atom::known("shutdown")), state);
 }

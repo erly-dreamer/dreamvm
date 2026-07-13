@@ -180,6 +180,11 @@ The in-process adapters follow the same lifecycle shape: a scheduler-driven
 `RustProcess` owns the visible pid, a Tokio task owns the erly host state, and
 mailbox terms and `HostOp`s cross between them.
 
+A fatal VM-side exit crosses that boundary as an explicit terminal event before
+the scheduler closes the native resource. Non-trapping gen_servers therefore
+receive the exact VM exit reason in `terminate`; bare channel closure remains
+the VM-wide teardown fallback and reports `shutdown`.
+
 | Adapter | Responsibility |
 | --- | --- |
 | `install_file_server_2` | Native `file_server_2`, including per-open file device pids and the VM-apply path used by `get_until` |

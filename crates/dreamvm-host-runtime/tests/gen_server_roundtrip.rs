@@ -27,7 +27,7 @@ use std::time::Duration;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::spawn_gen_server;
-use dreamvm_process::{ProcessStatus, RegName, SpawnOpts};
+use dreamvm_process::{ExitReason, ProcessStatus, RegName, Signal, SpawnOpts};
 use dreamvm_sched::Scheduler;
 use dreamvm_term::{AtomIndex, ReprView, Term as DreamTerm};
 use erly_etf::Term as EtfTerm;
@@ -55,6 +55,9 @@ fn runtime() -> Runtime {
         .build()
         .expect("runtime builds")
 }
+
+static TERMINATE_REASON_TX: std::sync::Mutex<Option<std::sync::mpsc::Sender<EtfTerm>>> =
+    std::sync::Mutex::new(None);
 
 // ===========================================================================
 // The test services (real `erly-genserver-core` GenServer impls).
@@ -190,6 +193,42 @@ impl GenServer for Ticker {
     }
 }
 
+/// A non-trapping server that reports the reason passed to `terminate`.
+struct ExitReasonProbe;
+
+impl GenServer for ExitReasonProbe {
+    type State = ();
+
+    fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
+        Ok(())
+    }
+
+    fn trap_exit() -> bool {
+        false
+    }
+
+    fn handle_call(state: Self::State, _envelope: GenCallEnvelope) -> CallReply<Self::State> {
+        CallReply::Reply {
+            reply_term: EtfTerm::Nil,
+            state,
+        }
+    }
+
+    fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {
+        CastReply::Continue { state }
+    }
+
+    fn handle_info(state: Self::State, _msg: EtfTerm) -> InfoReply<Self::State> {
+        InfoReply::Continue { state }
+    }
+
+    fn terminate(reason: EtfTerm, _state: Self::State) {
+        if let Some(tx) = TERMINATE_REASON_TX.lock().expect("probe lock").take() {
+            let _ = tx.send(reason);
+        }
+    }
+}
+
 fn int_of(t: &EtfTerm) -> i64 {
     match t {
         EtfTerm::SmallInteger(n) => *n as i64,
@@ -296,6 +335,79 @@ fn call_int(sched: &mut Scheduler, server: &ErlPid, request: DreamTerm, seq: u32
 // ===========================================================================
 // The proofs.
 // ===========================================================================
+
+#[test]
+fn non_trapping_server_terminate_receives_the_exact_vm_exit_reason() {
+    let (reason_tx, reason_rx) = std::sync::mpsc::channel();
+    *TERMINATE_REASON_TX.lock().expect("probe lock") = Some(reason_tx);
+
+    let rt = runtime();
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let pid = spawn_gen_server::<ExitReasonProbe>(
+        &mut sched,
+        atom("exit_reason_probe"),
+        EtfTerm::Nil,
+        rt.handle(),
+    )
+    .expect("spawn exit-reason probe");
+    let from = spawn_caller(&mut sched);
+
+    sched
+        .process_table_mut()
+        .get_mut(&pid)
+        .expect("probe alive")
+        .push_signal(Signal::Exit {
+            from: dreamvm_term::Pid::new(from),
+            reason: ExitReason::Abnormal(atom_term("vm_fault")),
+            link_exit: false,
+            normal_kills: false,
+            trace_token: None,
+            priority: false,
+        });
+
+    for _ in 0..20 {
+        let _ = sched.run_one();
+        if sched.process_table().get(&pid).is_none() {
+            break;
+        }
+    }
+    assert!(
+        sched.process_table().get(&pid).is_none(),
+        "the non-trapping server must die from the EXIT signal"
+    );
+
+    // Releasing the scheduler closes any remaining host sender. The callback
+    // must already have received the VM's terminal event, not infer `shutdown`
+    // from this ordinary channel closure.
+    drop(sched);
+    assert_eq!(
+        reason_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("terminate called"),
+        EtfTerm::Atom(atom("vm_fault"))
+    );
+
+    let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel();
+    *TERMINATE_REASON_TX.lock().expect("probe lock") = Some(shutdown_tx);
+    let mut shutdown_sched =
+        Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    spawn_gen_server::<ExitReasonProbe>(
+        &mut shutdown_sched,
+        atom("shutdown_probe"),
+        EtfTerm::Nil,
+        rt.handle(),
+    )
+    .expect("spawn shutdown probe");
+    drop(shutdown_sched);
+    assert_eq!(
+        shutdown_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("shutdown terminate called"),
+        EtfTerm::Atom(atom("shutdown")),
+        "ordinary scheduler teardown must retain the channel-close shutdown fallback"
+    );
+    drop(rt);
+}
 
 #[test]
 fn call_and_cast_reach_a_supervised_rust_gen_server() {

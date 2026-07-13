@@ -53,4 +53,14 @@ pub trait RustProcess: Send + Sync + 'static {
     /// - Must not perform blocking I/O on the caller thread unless the caller
     ///   is known to be async-aware (e.g. a `tokio::spawn` context).
     fn handle_message(&mut self, msg: Term) -> Vec<Term>;
+
+    /// Called immediately before a fatal VM-side exit tears this native
+    /// process down.
+    ///
+    /// `reason` is the exact BEAM exit-reason term the process table uses for
+    /// link and monitor propagation. Most native processes need no lifecycle
+    /// callback, so the default is a no-op. Hosted behaviours use this hook to
+    /// deliver the reason to their asynchronous drive task before the resource
+    /// is closed.
+    fn handle_exit(&mut self, _reason: Term) {}
 }

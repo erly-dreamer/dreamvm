@@ -2259,6 +2259,15 @@ impl Scheduler {
                         )
                     };
                     if died {
+                        let reason_term = cascade_reason.term_clone(&at);
+                        for host in self
+                            .io
+                            .rust_hosts
+                            .iter_mut()
+                            .filter(|host| host.pid() == pid)
+                        {
+                            host.exit(reason_term.clone());
+                        }
                         self.table.exit_process(pid, cascade_reason);
                     }
                 }

@@ -182,12 +182,11 @@ Current quality-of-life candidates:
   `docs/rust-interop/known-issues.md`; this queue owns the implementation work:
   add a native suspend-and-resume context above `AwaitMailbox`; run daemon boot
   on the scheduler's final thread; preserve `start_link` init acknowledgement
-  for BEAM-spawned fibers; carry exact exit reasons through native gen_server
-  teardown; replace `LiveVm::drain`'s sleep with a quiescence barrier; republish
-  parked fibers from mailbox and timer wake sites; and add resolver-backed
-  remote destinations without forking the existing routing contracts. Complete
-  the remaining fiber eval, monitor, demonitor, and native timer effects through
-  the same scheduler-side desire and resume protocol.
+  for BEAM-spawned fibers; replace `LiveVm::drain`'s sleep with a quiescence
+  barrier; republish parked fibers from mailbox and timer wake sites; and add
+  resolver-backed remote destinations without forking the existing routing
+  contracts. Complete the remaining fiber eval, monitor, demonitor, and native
+  timer effects through the same scheduler-side desire and resume protocol.
 - **Native observability completion.** Emit receive trace events when native
   drive paths consume deliveries, and add the `dreamvm_native:get_state/1`
   timeout-softening client wrapper over the working `sys:get_state/1` transport.

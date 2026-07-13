@@ -34,7 +34,10 @@ Per plan.md B2: Rust-as-process; first real consumer of
 
 ### v0.4 deliverable
 
-- `RustProcess` trait: `handle_message(&mut self, msg: Term) -> Vec<Term>`.
+- `RustProcess` trait: message dispatch through
+  `handle_message(&mut self, msg: Term) -> Vec<Term>` and an optional
+  `handle_exit(&mut self, reason: Term)` lifecycle callback for the exact
+  fatal VM-side exit reason.
 - Spawn integration: a `RustProcess` impl is spawned via
   `spawn_rust_process`, receiving a `Pid` and appearing in the process
   table (full `Scheduler` run-queue integration deferred -- see

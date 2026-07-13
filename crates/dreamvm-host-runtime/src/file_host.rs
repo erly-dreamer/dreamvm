@@ -552,6 +552,13 @@ impl DriveRustProcess for FileDeviceDriver {
         messages
     }
 
+    fn exit(&mut self, _reason: DreamTerm) {
+        // The gen_server host carrying the same supervisor pid owns callback
+        // reason delivery. Reap this companion device driver with it; dropping
+        // the boxed driver closes its tokio-bound sender.
+        self.closed = true;
+    }
+
     fn is_closed(&self) -> bool {
         self.closed
     }

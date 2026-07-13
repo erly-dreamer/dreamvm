@@ -35,16 +35,6 @@ Evidence: `spawn_native_fiber` states the contract and discards the init-ack
 receiver. Owner: host-runtime and scheduler spawn protocol; tracked in the
 [interop backlog](../process/backlog.md#1-the-interop-buildout).
 
-### Native gen_server teardown can lose the exit reason
-
-When a non-trapping native gen_server's inbound channel closes, its terminate
-callback receives `shutdown` even when the VM-side exit reason was different.
-Trapping services receive explicit exit deliveries and do not have this loss.
-
-Evidence: `gen_server_host::shutdown` names the missing reason sentinel. Owner:
-host-runtime process teardown; tracked in the
-[interop backlog](../process/backlog.md#1-the-interop-buildout).
-
 ## Missing runtime mechanisms
 
 ### `AwaitMailbox` is call-through, not native suspend-and-resume
