@@ -11,6 +11,11 @@ erly foundation crates. Compatibility is the default: a `.beam` file should
 observe the same behavior on DREAM and the pinned OTP release unless a feature
 is explicitly documented as an additive DREAM extension.
 
+`v0.7.0` is the latest tagged internal milestone. v0.8 Rust and BEAM
+interoperability is the current program. [The roadmap](../design/02-roadmap.md)
+maps milestone outcomes; [plan.md](plan.md) and [backlog.md](backlog.md) own
+current priorities and unfinished work.
+
 The main engineering constraints are:
 
 - layered dependencies checked by `cargo xtask check-layers`;

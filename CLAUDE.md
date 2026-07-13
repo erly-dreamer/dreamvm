@@ -39,9 +39,10 @@ DREAM takes on and what it declines. The summary below is enough for
 routine work; pull the relevant doc when an axis is in play.
 
 Pre-1.0: no backcompat, right design wins, dead variants get deleted.
-Post-1.0: stability obligations begin; ADR 0007 specifies the contract
-and trigger (v0.6 production-grade ships, then ~3 months API soak, then
-1.0). BEAM-compat is non-negotiable: `.beam` files DREAM loads must
+Post-1.0: stability obligations begin; ADR 0007 specifies the trigger and
+coordinated API review. The shipped milestone prerequisites alone do not set a
+1.0 date; external use and a sustained period without major API restructuring
+are also required. BEAM-compat is non-negotiable: `.beam` files DREAM loads must
 produce behaviourally-equivalent results to C BEAM on the same inputs.
 Differential testing against the pinned OTP version (per ADR 0008) is
 the discipline.

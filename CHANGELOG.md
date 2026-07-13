@@ -5,10 +5,20 @@ follows Keep a Changelog; pre-1.0 versioning per ADR 0007.
 
 ## [Unreleased]
 
-v0.7 work accumulates here: the type-specializing JIT + the remaining
-dispatch-ratio close, NIFs, the R6 scheduler-scaling lever, and the standing
-differential-testing residuals. See `docs/process/backlog.md` (v0.7 sections)
-and `docs/design/02-roadmap.md`.
+v0.8 work accumulates here: the Rust and BEAM interoperability SDK, native
+process lifecycle, mixed-language assembly, embedding, examples,
+documentation, test-suite improvements, and the attributed performance
+residuals carried by the v0.7 tag. See `docs/process/plan.md`,
+`docs/process/backlog.md`, and `docs/design/02-roadmap.md`.
+
+## [0.7.0] -- 2026-07-11
+
+The performance and native-code internal milestone. The type-specializing
+Cranelift JIT, multi-scheduler serving scale-out, and curated Rust-native NIF
+boundary shipped together with the standing OTP 29 compatibility sweep.
+Several measured performance residuals remain assigned to the v0.8 parallel
+program and v0.9 cleanup; the annotated `v0.7.0` tag and
+`docs/perf/runs/v0.7-cut-2026-07-11.md` hold the cut evidence.
 
 ## [0.6.0] -- 2026-06-30
 
