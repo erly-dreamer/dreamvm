@@ -152,7 +152,9 @@ fn compat_path_symlink_dir() -> tempfile::TempDir {
 
     let tmp = tempfile::TempDir::new().expect("create compat PATH tempdir");
     let bin = assert_cmd::cargo::cargo_bin("dreamvm");
-    for name in ["erl", "erlc", "escript", "elixir", "iex", "mix"] {
+    for name in [
+        "erl", "erlc", "escript", "ct_run", "dialyzer", "typer", "elixir", "elixirc", "iex", "mix",
+    ] {
         symlink(&bin, tmp.path().join(name))
             .unwrap_or_else(|e| panic!("create {name} compat symlink: {e}"));
     }
@@ -177,6 +179,25 @@ fn dream_path_command(name: &str, path: &std::ffi::OsStr) -> std::process::Comma
         .env_remove("DREAM_OTP_ROOT")
         .env_remove("DREAM_ELIXIR_ROOT");
     command
+}
+
+#[cfg(unix)]
+fn ct_run_help_tail(bytes: &[u8]) -> &[u8] {
+    let marker = b"\n\nUsage:\n";
+    bytes
+        .windows(marker.len())
+        .position(|window| window == marker)
+        .map(|index| &bytes[index..])
+        .expect("ct_run output contains its Usage section")
+}
+
+#[cfg(unix)]
+fn after_vm_banner(bytes: &[u8]) -> &[u8] {
+    bytes
+        .windows(2)
+        .position(|window| window == b"\n\n")
+        .map(|index| &bytes[index + 2..])
+        .expect("version output contains a VM banner followed by a blank line")
 }
 
 // ---------------------------------------------------------------------------
@@ -527,6 +548,50 @@ fn namespaced_elixir_help_is_self_contained() {
         .stderr(predicate::str::contains("ADR").not());
 }
 
+#[test]
+fn namespaced_compatibility_help_explains_each_launcher_without_booting_the_vm() {
+    for (tool, expected) in [
+        ("erl", "usual Erlang spelling"),
+        ("erlc", "-enable-feature NAME"),
+        ("escript", "does not have a standalone help"),
+        ("ct_run", "-no_auto_compile"),
+        ("dialyzer", "--build_plt"),
+        ("typer", "--annotate-in-place"),
+        ("mix", "dreamvm mix help TASK"),
+    ] {
+        dreamvm_cli()
+            .args([tool, "--help"])
+            .assert()
+            .success()
+            .stderr(predicate::str::contains(format!("Usage: dreamvm {tool}")))
+            .stderr(predicate::str::contains(expected))
+            .stderr(predicate::str::contains("ADR").not())
+            .stderr(predicate::str::contains("CB-").not())
+            .stderr(predicate::str::contains("DT-").not());
+    }
+}
+
+#[test]
+fn gleam_is_documented_as_a_build_time_producer_not_a_runtime_command() {
+    dreamvm_cli()
+        .args(["build", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "`[[beam_projects]] kind = \"gleam\"`",
+        ))
+        .stdout(predicate::str::contains("gleam export erlang-shipment"))
+        .stdout(predicate::str::contains(
+            "need Mix, rebar3, or Gleam at runtime",
+        ));
+
+    dreamvm_cli()
+        .arg("gleam")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("unrecognized subcommand 'gleam'"));
+}
+
 #[cfg(unix)]
 #[test]
 fn elixir_family_basename_help_matches_the_launcher_contract() {
@@ -554,6 +619,133 @@ fn elixir_family_basename_help_matches_the_launcher_contract() {
             "{tool} must print help instead of passing a standalone flag into the VM"
         );
     }
+}
+
+/// Strict launcher differential for the pinned toolchain. This is deliberately
+/// opt-in: unlike the fast embedded-runtime tests, it requires the exact mise
+/// installs named in `mise.toml`. Missing tools are failures, not skips.
+#[cfg(unix)]
+#[test]
+#[ignore = "requires the pinned OTP and Elixir tools; run as a strict compatibility check"]
+fn compatibility_basename_help_matches_the_pinned_launchers() {
+    let otp_root = mise_otp_root_dir().expect("pinned OTP 29.0.1 install is required");
+    let elixir_root =
+        mise_elixir_root_dir().expect("pinned Elixir 1.20.0-rc.6-otp-29 install is required");
+    let symlinks = compat_path_symlink_dir();
+    let path = path_with_prepended(symlinks.path());
+
+    for (tool, arg, upstream) in [
+        ("erlc", "-help", otp_root.join("bin/erlc")),
+        ("escript", "--help", otp_root.join("bin/escript")),
+        ("dialyzer", "--help", otp_root.join("bin/dialyzer")),
+        ("typer", "--help", otp_root.join("bin/typer")),
+        ("elixir", "--help", elixir_root.join("bin/elixir")),
+        ("elixirc", "--help", elixir_root.join("bin/elixirc")),
+        ("iex", "--help", elixir_root.join("bin/iex")),
+        ("mix", "--help", elixir_root.join("bin/mix")),
+    ] {
+        assert!(
+            upstream.is_file(),
+            "missing pinned launcher: {}",
+            upstream.display()
+        );
+        let expected = std::process::Command::new(&upstream)
+            .arg(arg)
+            .output()
+            .unwrap_or_else(|e| panic!("run {} {arg}: {e}", upstream.display()));
+        let actual = dream_path_command(tool, &path)
+            .arg(arg)
+            .output()
+            .unwrap_or_else(|e| panic!("run DREAM {tool} {arg}: {e}"));
+
+        assert_eq!(
+            actual.status.code(),
+            expected.status.code(),
+            "{tool} status"
+        );
+        assert_eq!(actual.stdout, expected.stdout, "{tool} stdout");
+        assert_eq!(actual.stderr, expected.stderr, "{tool} stderr");
+    }
+
+    for (tool, upstream) in [
+        ("erlc", otp_root.join("bin/erlc")),
+        ("escript", otp_root.join("bin/escript")),
+        ("dialyzer", otp_root.join("bin/dialyzer")),
+        ("typer", otp_root.join("bin/typer")),
+    ] {
+        let expected = std::process::Command::new(&upstream)
+            .arg("--version")
+            .output()
+            .unwrap_or_else(|e| panic!("run {} --version: {e}", upstream.display()));
+        let actual = dream_path_command(tool, &path)
+            .arg("--version")
+            .output()
+            .unwrap_or_else(|e| panic!("run DREAM {tool} --version: {e}"));
+        assert_eq!(
+            actual.status.code(),
+            expected.status.code(),
+            "{tool} version status"
+        );
+        assert_eq!(actual.stdout, expected.stdout, "{tool} version stdout");
+        assert_eq!(actual.stderr, expected.stderr, "{tool} version stderr");
+    }
+
+    // Elixir and Mix report their own version after the host VM banner. DREAM
+    // identifies itself there instead of claiming to be ERTS; the tool-owned
+    // version output that follows must remain exact.
+    for (tool, upstream) in [
+        ("elixir", elixir_root.join("bin/elixir")),
+        ("elixirc", elixir_root.join("bin/elixirc")),
+        ("iex", elixir_root.join("bin/iex")),
+        ("mix", elixir_root.join("bin/mix")),
+    ] {
+        let expected = std::process::Command::new(&upstream)
+            .arg("--version")
+            .output()
+            .unwrap_or_else(|e| panic!("run {} --version: {e}", upstream.display()));
+        let actual = dream_path_command(tool, &path)
+            .arg("--version")
+            .output()
+            .unwrap_or_else(|e| panic!("run DREAM {tool} --version: {e}"));
+        assert_eq!(
+            actual.status.code(),
+            expected.status.code(),
+            "{tool} version status"
+        );
+        assert_eq!(
+            after_vm_banner(&actual.stdout),
+            after_vm_banner(&expected.stdout)
+        );
+        assert_eq!(actual.stderr, expected.stderr, "{tool} version stderr");
+    }
+
+    // Both runtimes prepend their own VM banner to ct_run. The Common Test
+    // help itself, stream selection, and exit status remain byte-for-byte.
+    let upstream = otp_root.join("bin/ct_run");
+    let ct_workdir = tempfile::TempDir::new().expect("create ct_run help workdir");
+    assert!(
+        upstream.is_file(),
+        "missing pinned launcher: {}",
+        upstream.display()
+    );
+    let expected = std::process::Command::new(&upstream)
+        .arg("-help")
+        .current_dir(ct_workdir.path())
+        .output()
+        .expect("run pinned ct_run -help");
+    let mut actual_command = dream_path_command("ct_run", &path);
+    actual_command.arg("-help").current_dir(ct_workdir.path());
+    let actual = actual_command.output().expect("run DREAM ct_run -help");
+    assert_eq!(
+        actual.status.code(),
+        expected.status.code(),
+        "ct_run status"
+    );
+    assert_eq!(
+        ct_run_help_tail(&actual.stdout),
+        ct_run_help_tail(&expected.stdout)
+    );
+    assert_eq!(actual.stderr, expected.stderr, "ct_run stderr");
 }
 
 // ---------------------------------------------------------------------------

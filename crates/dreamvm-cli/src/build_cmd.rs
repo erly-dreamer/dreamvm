@@ -767,6 +767,14 @@ pub fn generate_main_rs(
 
 /// `dreamvm build` arguments.
 #[derive(Debug, clap::Args)]
+#[command(after_long_help = r#"BEAM project producers:
+  `[[beam_projects]] kind = "mix"` compiles a Mix project for production.
+  `[[beam_projects]] kind = "rebar3"` compiles a rebar3 project.
+  `[[beam_projects]] kind = "gleam"` runs `gleam export erlang-shipment`.
+
+The selected build tool must be installed while assembling the executable.
+The resulting executable contains the produced OTP applications and does not
+need Mix, rebar3, or Gleam at runtime."#)]
 pub struct BuildArgs {
     /// The build manifest. Default: `dream.build.toml` in the current
     /// directory.

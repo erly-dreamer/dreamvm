@@ -1,17 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// The option descriptions mirror the launchers shipped with Elixir
-// 1.20.0-rc.6. See licenses/elixir/LICENSE. Keeping this small launcher layer
-// in Rust lets a minimal DREAM binary explain itself without finding an
-// `elixir` executable on PATH or booting the VM.
+// The option descriptions mirror OTP 29.0.1 and Elixir 1.20.0-rc.6. See
+// licenses/otp/LICENSE and licenses/elixir/LICENSE. Keeping this small launcher
+// layer in Rust lets a minimal DREAM binary explain itself without finding a
+// language tool on PATH or booting the VM.
 
 use std::process::ExitCode;
 
-#[derive(Clone, Copy)]
-enum ElixirTool {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CompatTool {
+    Erl,
+    Erlc,
+    Escript,
+    CtRun,
+    Dialyzer,
+    Typer,
     Elixir,
     Elixirc,
     Iex,
+    Mix,
 }
 
 /// Print standalone Elixir-family launcher help before Clap or the VM consumes
@@ -21,25 +28,23 @@ pub(crate) fn dispatch() -> Option<ExitCode> {
     let args: Vec<String> = std::env::args().collect();
     let basename = super::argv0_basename(args.first()?);
 
-    if basename == "dreamvm" {
-        let tool = match args.get(1).map(String::as_str) {
-            Some("elixir") => ElixirTool::Elixir,
-            Some("elixirc") => ElixirTool::Elixirc,
-            Some("iex") => ElixirTool::Iex,
-            _ => return None,
-        };
+    // The library is also used by assembled application binaries, whose name
+    // is chosen by the application. Treat any non-launcher basename as the
+    // namespaced CLI rather than baking `dreamvm` into the dispatch rule.
+    if CompatTool::from_name(basename).is_none() {
+        let tool = CompatTool::from_name(args.get(1)?.as_str())?;
         let tool_args = &args[2..];
-        if wants_help(tool, tool_args) {
-            print_help(tool, &format!("dreamvm {}", args[1]));
+        if matches!(tool_args, [arg] if arg == "-h" || arg == "--help") {
+            print_namespaced_help(tool, &format!("{basename} {}", args[1]));
             return Some(ExitCode::SUCCESS);
         }
         return None;
     }
 
     let tool = match basename {
-        "elixir" => ElixirTool::Elixir,
-        "elixirc" => ElixirTool::Elixirc,
-        "iex" => ElixirTool::Iex,
+        "elixir" => CompatTool::Elixir,
+        "elixirc" => CompatTool::Elixirc,
+        "iex" => CompatTool::Iex,
         _ => return None,
     };
     let tool_args = &args[1..];
@@ -50,34 +55,192 @@ pub(crate) fn dispatch() -> Option<ExitCode> {
     None
 }
 
-fn wants_help(tool: ElixirTool, args: &[String]) -> bool {
+fn wants_help(tool: CompatTool, args: &[String]) -> bool {
     match tool {
         // `bin/elixir` prints help when called without arguments too.
-        ElixirTool::Elixir => {
+        CompatTool::Elixir => {
             args.is_empty() || matches!(args, [arg] if arg == "-h" || arg == "--help")
         }
         // `bin/iex` tests its first argument before delegating to `elixir`.
-        ElixirTool::Iex => matches!(args.first().map(String::as_str), Some("-h" | "--help")),
-        ElixirTool::Elixirc => {
+        CompatTool::Iex => matches!(args.first().map(String::as_str), Some("-h" | "--help")),
+        CompatTool::Elixirc => {
             matches!(args, [arg] if arg == "-h" || arg == "--help")
         }
+        _ => false,
     }
 }
 
-fn print_help(tool: ElixirTool, invocation: &str) {
+fn print_help(tool: CompatTool, invocation: &str) {
     match tool {
-        ElixirTool::Elixir => eprintln!("Usage: {invocation}{ELIXIR_HELP}"),
-        ElixirTool::Elixirc => eprintln!("Usage: {invocation}{ELIXIRC_HELP}"),
-        ElixirTool::Iex => {
+        CompatTool::Elixir => eprintln!("Usage: {invocation}{ELIXIR_HELP}"),
+        CompatTool::Elixirc => eprintln!("Usage: {invocation}{ELIXIRC_HELP}"),
+        CompatTool::Iex => {
             eprintln!("Usage: {invocation}{IEX_HELP_PREFIX}");
             if invocation == "iex" {
                 eprintln!("It accepts all other options listed by \"elixir --help\".");
             } else {
-                eprintln!("It accepts all other options listed by \"dreamvm elixir --help\".");
+                let cli = invocation.strip_suffix(" iex").unwrap_or("dreamvm");
+                eprintln!("It accepts all other options listed by \"{cli} elixir --help\".");
             }
         }
+        _ => unreachable!("basename help is intercepted only for Elixir launchers"),
     }
 }
+
+fn print_namespaced_help(tool: CompatTool, invocation: &str) {
+    match tool {
+        CompatTool::Elixir | CompatTool::Elixirc | CompatTool::Iex => print_help(tool, invocation),
+        CompatTool::Erl => eprintln!("Usage: {invocation}{ERL_HELP}"),
+        CompatTool::Erlc => eprintln!("Usage: {invocation}{ERLC_HELP}"),
+        CompatTool::Escript => eprintln!("Usage: {invocation}{ESCRIPT_HELP}"),
+        CompatTool::CtRun => eprintln!("Usage: {invocation}{CT_RUN_HELP}"),
+        CompatTool::Dialyzer => eprintln!("Usage: {invocation}{DIALYZER_HELP}"),
+        CompatTool::Typer => eprintln!("Usage: {invocation}{TYPER_HELP}"),
+        CompatTool::Mix => eprintln!(
+            "Usage: {invocation}{}",
+            MIX_HELP.replace("dreamvm mix", invocation)
+        ),
+    }
+}
+
+impl CompatTool {
+    fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "erl" => Self::Erl,
+            "erlc" => Self::Erlc,
+            "escript" => Self::Escript,
+            "ct_run" => Self::CtRun,
+            "dialyzer" => Self::Dialyzer,
+            "typer" => Self::Typer,
+            "elixir" => Self::Elixir,
+            "elixirc" => Self::Elixirc,
+            "iex" => Self::Iex,
+            "mix" => Self::Mix,
+            _ => return None,
+        })
+    }
+}
+
+const ERL_HELP: &str = r#" [DREAM OPTIONS] [-- ERL FLAGS...]
+
+Starts an interactive Erlang shell on DREAM. DREAM options configure the
+runtime, application boot, distribution, and logging. Arguments after `--`
+use the usual Erlang spelling, including:
+
+  -name NAME, -sname NAME      Start a distributed node
+  -setcookie COOKIE            Set its distribution cookie
+  -pa DIR, -pz DIR             Add a directory to the code path
+  -boot FILE                   Use an OTP boot script
+  -boot_var VAR VALUE          Bind a variable used by the boot script
+  -config FILE                 Load an OTP sys.config file
+  -args_file FILE              Read more emulator arguments from a file
+  -eval EXPR                   Evaluate Erlang source during boot
+  -run MOD FUN [ARGS...]       Call an exported Erlang function during boot
+  -noshell, -noinput           Disable the interactive shell or standard input
+
+The compatibility basename `erl` keeps OTP's launcher rules; OTP itself does
+not define a standalone `erl --help` command."#;
+
+const ERLC_HELP: &str = r#" [OPTIONS] FILE...
+
+Compiles Erlang source files with the compiler bundled in the DREAM runtime.
+
+  -b TYPE                 Select the output type (normally beam)
+  -DNAME[=VALUE]          Define a preprocessor name
+  -I DIR                  Add an include directory
+  -o PATH                 Select the output directory or file
+  -pa DIR, -pz DIR        Add a compiler code path
+  -M, -MF, -MT, -MQ       Generate make dependencies
+  -MG, -MP, -MD, -MMD     Control generated dependency rules
+  -Werror, -W0, -WLEVEL   Configure warnings
+  -E, -P, -S              Emit expanded, preprocessed, or assembly listings
+  -enable-feature NAME    Enable an Erlang compiler feature
+  -disable-feature NAME   Disable an Erlang compiler feature
+  -list-features          List available compiler features
+  +TERM                   Pass an Erlang term to the compiler
+
+The `erlc` compatibility basename follows OTP exactly: its help spelling is
+`erlc -help`, it writes to stderr, and it exits with status 1."#;
+
+const ESCRIPT_HELP: &str = r#" SCRIPT [ARG...]
+
+Runs an escript with the OTP libraries bundled in the DREAM runtime. Escript
+does not have a standalone help or version switch. Its frontend consumes
+leading option-like arguments while looking for the script filename, so the
+compatibility commands `escript --help` and `escript --version` both report
+`escript: Missing filename`, just as OTP does."#;
+
+const CT_RUN_HELP: &str = r#" (-dir DIR... | -suite SUITE...) [OPTIONS]
+
+Runs Common Test suites. Common forms include:
+
+  -dir DIR...                  Discover suites in directories
+  -suite SUITE...              Select suite modules or paths
+  -group GROUP..., -case CASE...  Select groups or test cases
+  -spec FILE...                Run test specifications
+  -config FILE...              Load Common Test configuration
+  -include DIR...              Add compiler include directories
+  -logdir DIR                  Select the log directory
+  -cover FILE                  Use a cover specification
+  -event_handler MOD...        Install event handlers
+  -ct_hooks MOD...             Install Common Test hooks
+  -no_auto_compile             Use already-compiled suites
+  -repeat N, -duration TIME    Repeat or time-bound a run
+  -refresh_logs [DIR]          Rebuild HTML indexes
+  -shell                       Start Common Test interactively
+
+The `ct_run` compatibility basename follows OTP's `ct_run -help` spelling.
+`ct_run --help` is not an alias."#;
+
+const DIALYZER_HELP: &str = r#" [OPTIONS] [FILE...]
+
+Runs Dialyzer from the OTP libraries bundled in the DREAM runtime.
+
+  --build_plt, --add_to_plt, --remove_from_plt  Manage a PLT
+  --plt FILE, --plts FILE...    Select PLT files
+  -c FILE..., --files FILE...   Analyze BEAM files
+  -r DIR...                     Analyze directories recursively
+  --src, --src_code             Analyze Erlang source
+  --apps APP...                 Analyze OTP applications
+  -I DIR, -DNAME[=VALUE]        Configure source preprocessing
+  -pa DIR, -pz DIR              Add analysis code paths
+  -Wwarn                        Enable or disable warning classes
+  --format formatted|raw        Select diagnostic output
+  --error_location column|line  Select source locations
+  --statistics                  Print analysis progress
+  --help, -h                    Print Dialyzer's full help
+  --version, -v                 Print the Dialyzer version
+
+Files and task-specific options are forwarded unchanged to OTP's Dialyzer."#;
+
+const TYPER_HELP: &str = r#" [OPTIONS] [FILE...]
+
+Infers type specifications for Erlang source files.
+
+  -r DIR...                 Search directories recursively
+  --show                    Print all inferred specifications (default)
+  --show-exported           Print exported functions only
+  --annotate                Write annotated copies under typer_ann
+  --annotate-inc-files      Include header files when annotating
+  --annotate-in-place       Modify source files in place
+  --edoc                    Print EDoc @spec comments
+  --plt FILE                Select a Dialyzer PLT
+  -T FILE..., -DNAME, -I DIR  Trust specs or configure preprocessing
+  -pa DIR, -pz DIR          Add analysis code paths
+  --help, -h                Print help
+  --version, -v             Print the TypEr version"#;
+
+const MIX_HELP: &str = r#" [TASK] [TASK OPTIONS...]
+
+Runs Mix from the Elixir libraries bundled in the DREAM runtime.
+
+  dreamvm mix                 Run the project's default task
+  dreamvm mix new PATH        Create a Mix project
+  dreamvm mix help            List available tasks
+  dreamvm mix help TASK       Show help for one task
+
+Task names and options are forwarded unchanged to Mix. `--help` and
+`--version` may be used instead of a task."#;
 
 const ELIXIR_HELP: &str = r#" [options] [.exs file] [data]
 
@@ -176,5 +339,22 @@ mod tests {
         }
         assert!(ELIXIRC_HELP.contains("--warnings-as-errors"));
         assert!(IEX_HELP_PREFIX.contains("--dot-iex"));
+    }
+
+    #[test]
+    fn every_namespaced_launcher_has_standalone_help() {
+        let tools = [
+            (CompatTool::Erl, ERL_HELP),
+            (CompatTool::Erlc, ERLC_HELP),
+            (CompatTool::Escript, ESCRIPT_HELP),
+            (CompatTool::CtRun, CT_RUN_HELP),
+            (CompatTool::Dialyzer, DIALYZER_HELP),
+            (CompatTool::Typer, TYPER_HELP),
+            (CompatTool::Mix, MIX_HELP),
+        ];
+        for (tool, help) in tools {
+            assert!(help.lines().count() >= 5, "{tool:?} help is too thin");
+        }
+        assert!(CompatTool::from_name("gleam").is_none());
     }
 }

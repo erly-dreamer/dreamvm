@@ -595,6 +595,32 @@ surface is still future work.
     `PATH`, that search would select `mix -> dreamvm` and parse the DREAM ELF
     as Elixir source.
 
+  **Help and version contract.** Namespaced commands use conventional
+  `dreamvm <tool> --help` spelling and print a checked-in guide without
+  starting the VM. Compatibility basenames retain the pinned launcher's
+  spelling, stream, and exit status, including the awkward cases rather than
+  pretending the tools have one shared protocol:
+
+  | Launcher | Help | Version | Compatibility behavior |
+  |----------|------|---------|------------------------|
+  | `erl` | no standalone switch | `-version` | Arguments are emulator flags; `-help` and `--help` are not help aliases. |
+  | `erlc` | `-help`, stderr, exit 1 | no standalone switch | `--help` and version-like flags are compiler errors. |
+  | `escript` | none | none | Help- or version-like leading arguments leave no script filename and report that error. |
+  | `ct_run` | `-help` | no standalone switch | `--help` remains an Erlang emulator argument. |
+  | `dialyzer` | `--help` or `-h` | `--version` or `-v` | Forwarded to OTP Dialyzer. |
+  | `typer` | `--help` or `-h` | `--version` or `-v` | Forwarded to OTP TypEr. |
+  | `elixir` | `--help` or `-h`, stderr, exit 1 | `--version`, `-v`, or `--short-version` | Standalone options keep Elixir's combination rules. |
+  | `elixirc` | `--help` or `-h`, stderr, exit 1 | `--version` or `-v` | Standalone options keep Elixir's combination rules. |
+  | `iex` | `--help` or `-h`, stderr, exit 1 | `--version` or `-v` | Help is recognized only as the first launcher argument. |
+  | `mix` | `--help` | `--version` | Mix owns task-specific help after dispatch. |
+
+  The opt-in strict differential
+  `compatibility_basename_help_matches_the_pinned_launchers` checks the pinned
+  OTP and Elixir help and version surfaces byte-for-byte. It deliberately fails
+  when those exact installs are unavailable. Runtime-identifying banners are
+  excluded from Elixir-family version output and the `ct_run` help comparison;
+  the tool-owned content remains exact.
+
   **`bin/erl` and `bin/iex` symlinks** live at the workspace root
   `bin/` directory (pointing at `../target/debug/dreamvm`) for
   development use.  The `cargo xtask install` path copies them into the
@@ -620,17 +646,14 @@ surface is still future work.
   options are stripped into `escript:start/1` arguments, and a missing script
   exits before VM boot with OTP's missing-filename diagnostic.
 
-  **Gleam invocation forms handled:**
-
-  - `erl +B -noshell -boot start_clean -run escript start -extra ...`
-    (compile phase)
-  - `erl -pa <ebin...> -eval testapp@@main:run(...) -noshell -extra`
-    (run phase)
-
-  Both forms now route through the OTP-compat path.  The remaining
-  blockers for a full `gleam run` (escript module loading and `-boot`
-  script with OTP lib paths) are the pre-existing deferred items listed
-  below.
+  **Gleam is a build producer, not a launcher.** There is no `dreamvm gleam`
+  command. A `[[beam_projects]]` entry with `kind = "gleam"` runs `gleam
+  export erlang-shipment` during `dreamvm build`, validates the resulting OTP
+  application trees, and embeds them through the same packer used by Mix and
+  rebar3 projects. Gleam must be installed for that build step; the assembled
+  executable does not need it at runtime. Gleam's development commands remain
+  the external tool's concern and may select DREAM through the standard Erlang
+  compatibility basenames.
 
 - **erl-mode native distribution (B-DIST, v0.6).** Any `erl`-mode boot
   with `-sname`/`-name` (a bare `dream -sname x`, `dream ct_run`, or any
