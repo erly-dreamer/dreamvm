@@ -351,10 +351,9 @@ pub mod process {
     //! The same request definitions serve Elixir callers, native `Node::call`,
     //! and the service itself.
     //!
-    //! [`TypedCallReply`] does not currently support a deferred reply. Runtime
-    //! integrations that need to retain a reply beyond the callback return can
-    //! use the raw [`crate::host::GenServer`] and [`crate::host::CallReply`]
-    //! APIs.
+    //! Use [`TypedCallReply::defer`] when the service should keep processing
+    //! messages while an asynchronous reply is prepared. DREAM routes the
+    //! future's typed result through the original gen_call alias.
     //!
     //! [`Atom`], [`NodeName`], [`Pid`], [`Port`], and [`Ref`] are the identity
     //! types the host API speaks.
@@ -366,8 +365,8 @@ pub mod process {
         ExitReasonExt, HandleCall, IntoNodeDest, Modules, NoMessage, Node, NodeDest, NodeDestError,
         ProcessEffectError, ProcessHandle, ProcessMonitor, ProcessSpec, RecvTimeout, ResolveError,
         RestartStrategy, RestartType, SendError, Shutdown, SpawnError, SpawnProcessError,
-        SpecError, SupervisorSpec, ThreadCtx, TypedAction, TypedCallReply, TypedGenServer,
-        TypedHibernate, calls,
+        SpecError, SupervisorSpec, ThreadCtx, TypedAction, TypedCallReply, TypedDeferredReply,
+        TypedGenServer, TypedHibernate, calls,
     };
     #[cfg(feature = "beam")]
     pub use dreamvm_host_runtime::{EvalError, NativeFiber, register_native_fiber};
@@ -551,7 +550,7 @@ pub mod prelude {
         NodeDest, NodeDestError, NodeName, Pid, Port, ProcessHandle, ProcessSpec, RecvTimeout, Ref,
         ResolveError, RestartStrategy, RestartType, SendError, Shutdown, SpawnError,
         SpawnProcessError, SpecError, SupervisorSpec, ThreadCtx, TypedAction, TypedCallReply,
-        TypedGenServer, TypedHibernate, calls,
+        TypedDeferredReply, TypedGenServer, TypedHibernate, calls,
     };
     #[cfg(feature = "beam")]
     pub use crate::process::{

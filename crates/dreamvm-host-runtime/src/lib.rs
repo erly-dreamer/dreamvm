@@ -165,8 +165,8 @@ pub use dreamvm_sched::ChildSpawnError;
 // wire protocol.
 pub use typed_gen_server::{
     CallCons, CallSet, CastReply, HandleCall, InfoReply, NoMessage, TypedAction, TypedCallReply,
-    TypedGenServer, TypedHibernate, spawn_hibernating_typed_gen_server,
-    spawn_registered_typed_gen_server, spawn_typed_gen_server,
+    TypedDeferredReply, TypedGenServer, TypedHibernate, TypedReplyContext,
+    spawn_hibernating_typed_gen_server, spawn_registered_typed_gen_server, spawn_typed_gen_server,
 };
 // Run an OTP-style supervisor tree over Rust services.
 pub use gen_supervisor_host::{

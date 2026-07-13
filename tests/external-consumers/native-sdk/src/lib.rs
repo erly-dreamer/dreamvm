@@ -287,6 +287,12 @@ impl HandleCall<Ping> for Counter {
     }
 }
 
+/// A typed callback can hand asynchronous work to the VM runtime without
+/// exposing a raw gen_call envelope.
+pub fn deferred_pong(sequence: u64) -> TypedCallReply<Pong> {
+    TypedCallReply::defer(async move { Pong { sequence } })
+}
+
 register_native_typed_gen_server!(native_sdk_counter, Counter, Counter::from_beam_args);
 
 pub struct Watcher;

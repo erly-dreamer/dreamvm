@@ -92,6 +92,7 @@ mod author_surface {
     fn names_typed_call_handler<R: Request, T: HandleCall<R>>() {}
     type NamesTypedCalls = calls![super::end_to_end::AddPair, super::end_to_end::ReadTotal];
     type NamesTypedCallReply<R> = TypedCallReply<R>;
+    type NamesTypedDeferredReply<R> = TypedDeferredReply<R>;
     type NamesTypedAction = TypedAction;
     type NamesEtfTerm = EtfTerm;
     type NamesAtom = Atom;

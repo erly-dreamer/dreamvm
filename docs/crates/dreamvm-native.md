@@ -70,6 +70,11 @@ its request types with `calls![Get, Put]`, implements one `HandleCall<R>` per
 request, and returns `TypedCallReply` or `TypedAction` values. `NoMessage` marks
 an unsupported cast or info channel.
 
+`TypedCallReply::defer(future)` keeps the service responsive while an
+asynchronous reply is prepared. DREAM encodes the future's result and routes it
+through the original gen_call alias; callers that already timed out do not
+receive stale mailbox messages.
+
 Rust code starts a constructed service through
 `Node::spawn_typed_gen_server`. A service that BEAM code starts through
 `dreamvm:spawn_native/2,3` also supplies a fallible constructor from its

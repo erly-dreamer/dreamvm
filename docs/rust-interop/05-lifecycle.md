@@ -153,6 +153,14 @@ open `EtfTerm` reason. That reason is passed to `terminate` and becomes the
 process exit reason. A stop-without-reply leaves the caller waiting until its
 own timeout, just like the corresponding OTP gen_server return.
 
+`TypedCallReply::defer(future)` returns the service to its receive loop and
+sends the future's typed value later. `defer_timeout` also arms the service's
+receive timeout; `defer_hibernate` hibernates it. The future runs independently
+on the VM's Tokio runtime and may outlive the service process. If it panics or
+the runtime stops, no reply is sent. A caller that already timed out has removed
+its alias, so a late result is dropped instead of becoming mailbox garbage.
+Represent expected failures in the request's reply type.
+
 A service with reconstructible caches or buffers can implement
 `TypedHibernate` and start through `Node::spawn_hibernating_typed_gen_server`.
 `TypedCallReply::ReplyHibernate` replies before shedding the working state;

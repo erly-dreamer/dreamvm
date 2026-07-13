@@ -87,11 +87,14 @@ without an OTP code path. The
 [`supervised-counter`](../../examples/supervised-counter/) example uses the
 same typed-service API from Elixir and lets an Elixir supervisor restart it.
 
-Typed callbacks run synchronously on the service's Tokio drive task. Keep them
-bounded. Use an async process when a callback would need to await, or move a
-blocking integration to a thread process. The lower-level `host::GenServer`
-surface is for runtime hosts that need raw `EtfTerm`, gen_call envelopes, or
-system-message access.
+Typed callbacks run synchronously on the service's Tokio drive task. Keep the
+state update itself bounded. When only the reply needs asynchronous work,
+return `TypedCallReply::defer(future)`: the service continues handling messages
+and DREAM sends the future's typed result through the original call alias. Use
+an async process when the whole receive loop is asynchronous, or a thread
+process for blocking integration. The lower-level `host::GenServer` surface is
+for runtime hosts that need raw `EtfTerm`, gen_call envelopes, or system-message
+access.
 
 ## Use an async process for async Rust
 

@@ -125,6 +125,18 @@ struct Add {
 #[reply(i64)]
 struct GetForeignCount;
 
+#[derive(Encode, Decode, Request)]
+#[term(tuple)]
+#[reply(i64)]
+struct DeferredAdd {
+    value: i64,
+}
+
+#[derive(Encode, Decode, Request)]
+#[term(tuple)]
+#[reply(i64)]
+struct Ping;
+
 /// The typed service, written against `Add` through the codec -- no
 /// `erly_etf::Term` in the callback bodies. State is the running foreign tally.
 struct Calc {
@@ -151,6 +163,36 @@ impl HandleCall<Add> for Calc {
 impl HandleCall<GetForeignCount> for Calc {
     fn handle_call(&mut self, _request: GetForeignCount) -> TypedCallReply<i64> {
         TypedCallReply::Reply(self.foreign_count)
+    }
+}
+
+struct DeferredCalc {
+    release: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
+impl TypedGenServer for DeferredCalc {
+    type Calls = calls![DeferredAdd, Ping];
+    type Cast = NoMessage;
+    type Info = NoMessage;
+
+    fn handle_foreign(&mut self, _term: TermRef<'_>) -> TypedAction {
+        TypedAction::Continue
+    }
+}
+
+impl HandleCall<DeferredAdd> for DeferredCalc {
+    fn handle_call(&mut self, request: DeferredAdd) -> TypedCallReply<i64> {
+        let release = self.release.take().expect("one deferred request");
+        TypedCallReply::defer(async move {
+            let _ = release.await;
+            request.value + 1
+        })
+    }
+}
+
+impl HandleCall<Ping> for DeferredCalc {
+    fn handle_call(&mut self, _request: Ping) -> TypedCallReply<i64> {
+        TypedCallReply::Reply(7)
     }
 }
 
@@ -377,6 +419,56 @@ fn raw_wire_gen_call_reaches_the_typed_service() {
         matches!(count.view(), ReprView::Int(0)),
         "the second route keeps its distinct integer reply"
     );
+
+    drop(rt);
+}
+
+#[test]
+fn typed_deferred_reply_keeps_the_service_responsive() {
+    let rt = runtime();
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let pid = spawn_typed_gen_server(
+        &mut sched,
+        atom("deferred_calc"),
+        DeferredCalc {
+            release: Some(release_rx),
+        },
+        rt.handle(),
+    )
+    .expect("spawn deferred calc");
+
+    let slow_caller = spawn_caller(&mut sched);
+    let slow_ref = ErlRef::new(atom(NODE), 0, &[30, 0, 0]).expect("ref");
+    send_gen_call(
+        &mut sched,
+        &pid,
+        &slow_caller,
+        &slow_ref,
+        DreamTerm::tuple(vec![atom_term("deferred_add"), DreamTerm::from(41_i64)]),
+    );
+    assert!(
+        poll_reply(&mut sched, &slow_caller, &slow_ref, 20).is_none(),
+        "the deferred request waits for its future"
+    );
+
+    let ping_caller = spawn_caller(&mut sched);
+    let ping_ref = ErlRef::new(atom(NODE), 0, &[31, 0, 0]).expect("ref");
+    send_gen_call(
+        &mut sched,
+        &pid,
+        &ping_caller,
+        &ping_ref,
+        DreamTerm::tuple(vec![atom_term("ping")]),
+    );
+    let ping = poll_reply(&mut sched, &ping_caller, &ping_ref, 400)
+        .expect("the service handles another call while the first reply waits");
+    assert!(matches!(ping.view(), ReprView::Int(7)));
+
+    release_tx.send(()).expect("release deferred reply");
+    let reply = poll_reply(&mut sched, &slow_caller, &slow_ref, 400)
+        .expect("the completed future replies through the original call tag");
+    assert!(matches!(reply.view(), ReprView::Int(42)));
 
     drop(rt);
 }
