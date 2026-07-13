@@ -1474,6 +1474,59 @@ fn compatibility_launchers_match_the_pinned_tools() {
     assert_eq!(actual.stderr, expected.stderr, "erl stderr");
 }
 
+/// A distributable application is one executable, not a directory full of
+/// handwritten wrappers. BEAM code must still be able to find and launch the
+/// language-tool entry points supplied by that executable. This covers
+/// `System.cmd("mix", ...)`, Mix tasks such as `deps.partition`, and project
+/// aliases or dependencies that spawn an Elixir tool as a child process.
+#[cfg(unix)]
+#[test]
+#[ignore = "boots nested Elixir/Mix runtimes; run as a strict compatibility check"]
+fn compatibility_single_binary_exposes_child_tool_entry_points() {
+    let isolated_home = tempfile::TempDir::new().expect("create isolated child-tool home");
+    let expression = r#"
+path = System.find_executable("mix") || raise "mix is not discoverable"
+{output, 0} = System.cmd("mix", ["--version"], stderr_to_stdout: true)
+unless String.contains?(output, "Mix"), do: raise "unexpected mix output: #{inspect(output)}"
+IO.puts("DREAM_SELF_MIX=" <> path)
+IO.puts("DREAM_SELF_MIX_CHILD_OK")
+"#;
+
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm");
+    let mut command = std::process::Command::new(bin);
+    command
+        .args(["elixir", "-e", expression])
+        // Prove this does not accidentally find a developer's installed Mix.
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", isolated_home.path())
+        .env("MIX_HOME", isolated_home.path().join("mix"))
+        .env("HEX_HOME", isolated_home.path().join("hex"))
+        .env_remove("DREAM_OTP_ROOT")
+        .env_remove("DREAM_ELIXIR_ROOT");
+    let output = command_output_with_timeout(
+        command,
+        std::time::Duration::from_secs(60),
+        "single DREAM binary spawning its own mix entry point",
+    );
+
+    assert!(
+        output.status.success(),
+        "nested Mix command failed\nstdout:\n{}\nstderr:\n{}",
+        output.stdout,
+        output.stderr
+    );
+    assert!(
+        output.stdout.contains("DREAM_SELF_MIX="),
+        "{}",
+        output.stdout
+    );
+    assert!(
+        output.stdout.contains("DREAM_SELF_MIX_CHILD_OK"),
+        "{}",
+        output.stdout
+    );
+}
+
 // ---------------------------------------------------------------------------
 // `run` with the code search path (-pa / -pz / ERL_LIBS), ADR 0010 / D1.
 //

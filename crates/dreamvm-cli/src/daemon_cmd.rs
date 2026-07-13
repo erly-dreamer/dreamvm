@@ -2296,6 +2296,72 @@ fn build_beam_environment(
     Ok(Arc::new(environment))
 }
 
+/// Keep DREAM's multi-call entry points reachable from BEAM child processes.
+///
+/// Elixir's `System.cmd/3`, `System.find_executable/1`, and several Mix tasks
+/// resolve bare commands through the VM-owned `PATH` before opening a port.
+/// A copied application binary has no adjacent `mix` or `elixir` symlinks, so
+/// an otherwise self-contained application would fail before the child spawn.
+///
+/// An installed layout already has the links beside `dreamvm`. For a standalone
+/// binary, create a private temporary link directory and keep its guard alive
+/// for the VM's lifetime. The names come from the same list as `dreamvm link`.
+/// Returning the guard lets the caller control that lifetime explicitly.
+fn expose_self_tool_commands(
+    environment: &dreamvm_resources::env_store::EnvStore,
+) -> Result<Option<tempfile::TempDir>, String> {
+    let executable = std::env::current_exe()
+        .map_err(|e| format!("cannot locate the running DREAM executable: {e}"))?;
+    let executable = executable
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve {}: {e}", executable.display()))?;
+
+    if let Some(parent) = executable.parent()
+        && compat_directory_targets(parent, &executable)
+    {
+        prepend_beam_path(environment, parent)?;
+        return Ok(None);
+    }
+
+    let directory = tempfile::Builder::new()
+        .prefix("dreamvm-tools-")
+        .tempdir()
+        .map_err(|e| format!("cannot create the private DREAM tool directory: {e}"))?;
+    for name in crate::link_cmd::COMPAT_BASENAMES {
+        std::os::unix::fs::symlink(&executable, directory.path().join(name)).map_err(|e| {
+            format!(
+                "cannot expose DREAM's {name} entry point in {}: {e}",
+                directory.path().display()
+            )
+        })?;
+    }
+    prepend_beam_path(environment, directory.path())?;
+    Ok(Some(directory))
+}
+
+fn compat_directory_targets(directory: &Path, executable: &Path) -> bool {
+    crate::link_cmd::COMPAT_BASENAMES.iter().all(|name| {
+        directory
+            .join(name)
+            .canonicalize()
+            .is_ok_and(|target| target == executable)
+    })
+}
+
+fn prepend_beam_path(
+    environment: &dreamvm_resources::env_store::EnvStore,
+    directory: &Path,
+) -> Result<(), String> {
+    let mut paths = vec![directory.to_path_buf()];
+    if let Some(current) = environment.get("PATH") {
+        paths.extend(std::env::split_paths(&current));
+    }
+    let path = std::env::join_paths(paths)
+        .map_err(|e| format!("cannot add DREAM's tool directory to the BEAM PATH: {e}"))?;
+    environment.put("PATH", path);
+    Ok(())
+}
+
 fn validate_beam_environment_assignments(assignments: &[String]) -> Result<(), DaemonError> {
     for assignment in assignments {
         let Some((key, value)) = assignment.split_once('=') else {
@@ -2407,6 +2473,21 @@ async fn run_node(
         None => dreamvm_atom_table::AtomTable::default(),
     };
     let environment = build_beam_environment(args.beam_env, &args.beam_env_set)?;
+    // `BeamEnvMode::Empty` is an explicit hermetic contract and deliberately
+    // receives no implicit PATH. The normal inherited mode makes this binary's
+    // multi-call tools available to `System.cmd`, Mix subprocesses, and ports.
+    // Keep the optional TempDir guard in this async frame until the VM stops.
+    let _self_tool_commands = if args.beam_env == BeamEnvMode::Inherit {
+        match expose_self_tool_commands(&environment) {
+            Ok(guard) => guard,
+            Err(error) => {
+                tracing::warn!(%error, "DREAM child-tool entry points are unavailable");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let mut scheduler = Scheduler::with_node_and_environment(
         atom_table,
         crate::build_bif_table(),
@@ -12794,6 +12875,34 @@ mod tests {
         let empty_name = build_beam_environment(BeamEnvMode::Empty, &["=value".into()])
             .expect_err("empty variable name must fail");
         assert!(empty_name.message.contains("non-empty"));
+    }
+
+    #[test]
+    fn standalone_binary_exposes_every_compat_command_on_the_beam_path() {
+        let environment = dreamvm_resources::env_store::EnvStore::from_pairs([
+            ("PATH", "/usr/local/bin:/usr/bin"),
+            ("MODE", "test"),
+        ]);
+
+        let guard = expose_self_tool_commands(&environment)
+            .expect("standalone CLI must prepare its child-tool entry points");
+        let path = environment.get("PATH").expect("PATH must remain set");
+        let first = std::env::split_paths(&path)
+            .next()
+            .expect("PATH must contain the private tool directory");
+
+        if let Some(guard) = guard {
+            assert_eq!(first, guard.path());
+            let executable = std::env::current_exe().unwrap().canonicalize().unwrap();
+            assert!(compat_directory_targets(guard.path(), &executable));
+        } else {
+            let executable = std::env::current_exe().unwrap().canonicalize().unwrap();
+            assert!(compat_directory_targets(&first, &executable));
+        }
+        assert_eq!(
+            environment.get("MODE").as_deref(),
+            Some(std::ffi::OsStr::new("test"))
+        );
     }
 
     /// Helper: build a minimal Scheduler for testing `configure_init_args`.

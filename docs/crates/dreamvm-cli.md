@@ -174,6 +174,14 @@ honored or rejected clearly. They must not be silently accepted and discarded.
 Compatibility tests compare help, version output, exit status, and stream
 selection with the pinned tools where those are part of the upstream contract.
 
+CLI-started VMs using the normal inherited environment also put these entry
+points on their BEAM-owned `PATH`. An installed tree reuses its adjacent
+symlinks; a standalone application binary uses a private temporary link
+directory for the VM lifetime. This lets `System.cmd("mix", ...)`, Mix
+subprocess tasks, and dependencies find the same embedded application binary
+without requiring a system BEAM installation. `--beam-env empty` remains
+strictly hermetic and adds no implicit `PATH`.
+
 ### Application assembly
 
 `dreamvm build` is an orchestrator, not a replacement for Cargo, Mix, rebar3,

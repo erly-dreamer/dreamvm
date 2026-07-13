@@ -95,6 +95,13 @@ dereferences Mix's top-level `priv` links, includes consolidated protocol module
 and embeds each discovered application. Mix and Hex remain responsible for
 dependency resolution.
 
+At runtime, a generated application using the stock CLI composition exposes
+its own `erl`, `mix`, `elixir`, and other supported multi-call names to BEAM
+child processes. `System.cmd("mix", ...)` and Mix tasks that spawn another
+language tool therefore return to the same application binary even when only
+that one file was distributed. This uses a private temporary link directory;
+an explicitly empty BEAM environment disables the implicit `PATH` entry.
+
 `project` defaults to the manifest directory and `tool` defaults to `mix`.
 Both can be set explicitly:
 
