@@ -1,31 +1,14 @@
-//! `dreamvm`: top-level embeddable VM facade.
+//! The low-level bytecode VM facade.
 //!
-//! Provides a unified, non-generic public API -- [`Vm::new()`], [`Vm::load()`],
-//! [`Vm::call()`], [`Vm::run_scheduled()`], [`Vm::configure_code_path`] -- that
-//! wires together `dreamvm-loader`, `dreamvm-ir`, `dreamvm-interp`,
-//! `dreamvm-bif-erlang`, `dreamvm-sched`, `dreamvm-atom-table`,
-//! `dreamvm-code-server`, and `dreamvm-term` into a single usable handle.
+//! [`Vm`] loads `.beam` modules and executes exported functions either as one
+//! synchronous process with [`Vm::call`] or through the process scheduler with
+//! [`Vm::run_scheduled`]. It also provides the persistent scheduler seed used
+//! by DREAM's application embedding layer.
 //!
-//! v0.1 is `Vm::call()`: one process per call, synchronous execution on the
-//! calling thread, no scheduler. v0.2 adds `Vm::run_scheduled()`: spawns the
-//! entry function as a process, drives the full multi-process scheduler until
-//! all processes exit, and returns the entry process's result. The non-generic
-//! surface is a forward-compat commitment: per-pool and per-policy machinery
-//! lives entirely behind the `Vm` handle.
-//!
-//! # Cross-module calls and lazy code loading
-//!
-//! When the entry MFA calls into other modules (e.g. a `gen_server` callback
-//! calling `gen_server:start_link/3`), those modules must be resolvable at
-//! runtime. `Vm::run_scheduled` uses the scheduler's D1b lazy code-loading
-//! path: on a cross-module `call_ext` miss, the scheduler calls
-//! [`dreamvm_sched::Scheduler::ensure_module_loaded`], which resolves the
-//! module's `.beam` from the configured code path, loads it, and re-runs the
-//! call.
-//!
-//! To enable this, call [`Vm::configure_code_path`] before `run_scheduled`,
-//! passing the directories to search. The `dreamvm-cli` `run` subcommand wires
-//! `--pa`/`--pz`/`ERL_LIBS` into this call automatically.
+//! Rust applications should normally use `dreamvm-native::Dream`. That facade
+//! adds VM lifecycle, typed messaging, native services, process handles, and
+//! graceful shutdown. Use this crate directly for one-shot bytecode execution,
+//! runtime tests, or lower-level embedding work.
 //!
 //! # Example
 //!
@@ -34,17 +17,24 @@
 //!
 //! let mut vm = Vm::new();
 //! vm.load("factorial.beam").unwrap();
-//! // v0.1 synchronous path:
+//! // Synchronous single-process execution:
 //! let result = vm.call("factorial", "fact", &[Term::from(20i64)]).unwrap();
 //! // result == Term::from(2_432_902_008_176_640_000i64)
 //!
-//! // v0.2 scheduled path (supports spawn/send/receive):
+//! // Scheduled execution supports spawn, send, and receive:
 //! vm.load("ring.beam").unwrap();
 //! let result = vm.run_scheduled("ring", "run", &[Term::from(100i64), Term::from(1000i64)]).unwrap();
 //! // result == Term::from(10i64)
 //! ```
 //!
-//! See `docs/crates/dreamvm.md` for scope and design rationale.
+//! # Cross-module loading
+//!
+//! Loaded modules are available to both execution paths. Before a scheduled
+//! call, use [`Vm::configure_code_path`] to supply directories or embedded
+//! archives for modules that should be loaded on demand. The stock CLI maps
+//! `--pa`, `--pz`, and `ERL_LIBS` into the same code-path mechanism.
+//!
+//! See `docs/crates/dreamvm.md` for the ownership and composition boundaries.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -96,14 +86,10 @@ pub use dreamvm_term::{AtomIndex, ReprView, Term};
 ///   intercepted in the dispatch loop ahead of the BIF table.
 /// - **`application_controller:*`.** ADR 0012: the Rust intercept is removed;
 ///   the real OTP `application_controller.beam` runs in the interpreter.
-/// - **Native crates' BIFs** (v0.8). A native crate is linked at the ASSEMBLY
-///   layer, not by the VM library: `dreamvm build` emits a bin crate that
-///   depends on `dreamvm-cli` plus the native crates and does nothing else, and
-///   `BifTable::new()`'s inventory walk collects their `#[bif]`s from there.
-///   `dreamvm` cannot name them even in principle -- a native crate carrying
-///   services depends on `dreamvm-host-runtime`, which sits ABOVE this crate.
-///   The shipped daemon's own native crate (`dreamvm-tokenboard`, the
-///   acceptance demo) is therefore linked by `dreamvm_cli::build_bif_table`.
+/// - **Application BIFs.** Native application crates are linked by the final
+///   executable, where the inventory walk discovers their `#[bif]`
+///   registrations. This lower-layer VM crate cannot depend on them because a
+///   service crate may itself depend on host-runtime.
 pub fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
     // BifTable::new() walks inventory::iter() to collect erlang:* BIFs and all
     // other BIFs submitted by #[bif] in linked crates. extend() silently skips
@@ -143,7 +129,7 @@ pub fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
         )
     }));
 
-    // --- zstd:* (NIF-5, dirty_cpu) ---
+    // --- zstd:* ---
     table.extend(dreamvm_bif_zstd::BIF_REGISTRY.iter().map(|e| {
         (
             e.module,
@@ -198,7 +184,7 @@ pub fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
         )
     }));
 
-    // --- jiffy:* (Phase 0, task #71) ---
+    // --- jiffy:* ---
     table.extend(dreamvm_bif_jiffy::BIF_REGISTRY.iter().map(|e| {
         (
             e.module,
@@ -209,7 +195,7 @@ pub fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
         )
     }));
 
-    // --- dreamvm-logging BIF registry (option-a refactor) ---
+    // --- dreamvm-logging BIF registry ---
     // All `logger:*` chain-bypassing BIFs removed. OTP's `logger.beam` drives
     // the handler chain. `dreamvm_internal:emit_log_event/1` bridges events from
     // `dreamvm_log_handler:log/2` into the ring buffer + tracing bridge.
@@ -226,7 +212,7 @@ pub fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
         )
     }));
 
-    // --- prim_file:* + erl_prim_loader:read_file/1 (v0.5 Phase 1, task #70) ---
+    // --- prim_file:* + erl_prim_loader:read_file/1 ---
     // The boot-path file BIFs: application:load/1 reads its .app through
     // `application_controller:prim_consult` -> `erl_prim_loader:read_file` ->
     // `prim_file:read_file`, all wired here. Backed by erly-file-host-core's
@@ -241,8 +227,8 @@ pub fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
         )
     }));
 
-    // --- Elixir.Bcrypt.Base:* + Elixir.Argon2.Base:* (v0.6 no-C-NIF-ABI
-    // password hashing). The community wrappers' NIF-stub MFAs are registered
+    // --- Elixir.Bcrypt.Base:* + Elixir.Argon2.Base:* ---
+    // The community wrappers' NIF-stub MFAs are registered
     // here so the interp's `try_intercept_password_nif` routes them to the
     // native Argon2id/bcrypt kernels. Pure-Elixir wrapper bytecode runs
     // unchanged; only the C kernel is replaced. ---
@@ -256,8 +242,8 @@ pub fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
         )
     }));
 
-    // --- cpu_sup:* + memsup:* (v0.6 observability os_mon backend). The
-    // native-Rust /proc readers are registered here so the interp's
+    // --- cpu_sup:* + memsup:* ---
+    // The native Rust /proc readers are registered here so the interpreter's
     // `try_intercept_os_mon` routes the os_mon public-API MFAs to them; the
     // os_mon gen_servers need not boot. LiveDashboard + Prometheus unblock. ---
     table.extend(dreamvm_bif_os_mon::BIF_REGISTRY.iter().map(|e| {
@@ -386,22 +372,15 @@ pub enum VmError {
 
 /// The top-level DREAM VM handle.
 ///
-/// Owns the atom table, BIF registry, and module store. v0.1 is
-/// single-threaded and synchronous: `call` runs on the calling thread with
-/// no scheduler involvement.
+/// Owns the atom table, BIF registry, module store, code path, and runtime used
+/// by its synchronous execution methods.
 ///
 /// # Lifecycle
 ///
-/// Construct once with [`Vm::new()`]. Load `.beam` modules with
-/// [`Vm::load()`]. Call exported functions with [`Vm::call()`]. Reuse the
-/// `Vm` handle across multiple `load` and `call` invocations; no additional
-/// construction cost per call beyond one `HashMap` lookup.
-///
-/// # Forward compatibility
-///
-/// The public API surface is deliberately non-generic. v0.2 adds
-/// `Vm::spawn` returning an opaque `ProcessHandle`; v0.1 consumers using
-/// `Vm::call` are unaffected.
+/// Construct a VM with [`Vm::new`], load modules with [`Vm::load`] or
+/// [`Vm::load_bytes`], then choose [`Vm::call`] for one synchronous process or
+/// [`Vm::run_scheduled`] for code that uses process messaging. Reuse the same
+/// handle when calls should share its loaded module set.
 pub struct Vm {
     atom_table: dreamvm_atom_table::AtomTable,
     bif_table: dreamvm_bif_erlang::BifTable,
@@ -416,12 +395,9 @@ pub struct Vm {
     /// That makes `Handle::current()` resolve while keeping the executing
     /// thread a non-worker thread, where `block_on` is valid.
     ///
-    /// A `current_thread` runtime (not `multi_thread`) is deliberate: DREAM's
-    /// scheduler is single-threaded cooperative, and every async BIF drives
-    /// its own leaf future to completion via `block_on` on the scheduler
-    /// thread. There is no `tokio::spawn` onto this runtime, so a worker pool
-    /// would sit idle -- pure thread churn, and a CI thread-limit risk when
-    /// dozens of `Vm`s exist (mostly in tests). `block_on` on a
+    /// A `current_thread` runtime is sufficient because this facade does not
+    /// spawn work onto a Tokio worker pool. Each async BIF drives its own leaf
+    /// future on the scheduler thread. `block_on` on a
     /// `current_thread` runtime entered via its `Handle` is valid on this
     /// non-worker thread and drives the future inline.
     runtime: tokio::runtime::Runtime,
@@ -446,16 +422,14 @@ impl Vm {
     ///
     /// No I/O is performed. No background threads are started. The atom
     /// table is initialised with OTP's default 1M-atom cap. The BIF
-    /// inventory is the v0.1 static set from `dreamvm-bif-erlang`.
+    /// inventory contains every BIF implementation linked into this crate.
     ///
     /// Performance: under 100us cold (atom-table init + BIF inventory walk
     /// + empty registry allocation).
     pub fn new() -> Self {
-        // NOTE: the leaf-JIT factory is NOT registered here. Wiring the concrete
-        // `dreamvm-jit-cranelift` (layer 8) factory into the interpreter's
-        // `LeafJitHook` seam is done at the COMPOSITION ROOT (the `dreamvm-cli`
-        // binary, layer 9), so this VM library (layer 7) never depends upward on
-        // the JIT crate. An embedder that wants the JIT calls
+        // The leaf-JIT factory is registered at the application composition
+        // layer so this VM library does not depend upward on the JIT crate. An
+        // embedder that wants the JIT calls
         // `dreamvm_interp::register_leaf_jit_factory(dreamvm_jit_cranelift::leaf_jit_factory)`
         // itself once at startup. See `dreamvm-cli/src/main.rs`.
 
@@ -478,7 +452,7 @@ impl Vm {
 
     /// Configure the code search path for lazy module loading in `run_scheduled`.
     ///
-    /// Sets the directories that the scheduler's D1b auto-load hook searches
+    /// Sets the directories that the scheduler's auto-load hook searches
     /// when a cross-module call targets a not-yet-loaded module. On a
     /// `ModuleNotLoaded` miss the scheduler calls `ensure_module_loaded`, which
     /// resolves `<module>.beam` on these directories, loads it, and re-runs the
@@ -511,8 +485,9 @@ impl Vm {
     /// for execution. Both the raw `ModuleRepr` (for inspection) and the
     /// lowered `DreamModule` (for execution) are stored.
     ///
-    /// Idempotent: loading the same module twice replaces the prior entry
-    /// (v0.1; hot-reload protocol is a v0.3 concern).
+    /// Loading the same module twice replaces the prior entry in this facade's
+    /// private module map. Coordinated hot-code loading belongs to
+    /// `dreamvm-code-server`.
     ///
     /// # Errors
     ///
@@ -567,9 +542,8 @@ impl Vm {
     /// name atoms, and runs the interpreter to completion on the calling
     /// thread. Returns the result term from `X[0]` on normal return.
     ///
-    /// v0.1 runs synchronously on the calling thread; no scheduler
-    /// involvement. A new `Process` is constructed per call (v0.1
-    /// single-process model).
+    /// This method runs synchronously on the calling thread without involving
+    /// the process scheduler. It constructs one `Process` per call.
     ///
     /// # Errors
     ///
@@ -663,10 +637,6 @@ impl Vm {
     /// `send` (`!`), or `receive`. `Vm::call()` runs a single process without
     /// a scheduler and cannot service inter-process communication.
     ///
-    /// v0.2 single-module limitation: all spawned processes must be in the same
-    /// loaded module. Cross-module spawn (`spawn(OtherMod, F, A)` where
-    /// `OtherMod != module`) is a v0.3 code-server concern.
-    ///
     /// # Errors
     ///
     /// - [`VmError::UnknownModule`] -- no module with the given name loaded.
@@ -724,7 +694,7 @@ impl Vm {
             std::sync::Arc::clone(&self.logging_backend),
         );
 
-        // Wire the code search path so the scheduler's D1b auto-load hook can
+        // Wire the code search path so the scheduler's auto-load hook can
         // resolve cross-module calls at runtime.  When `configure_code_path` was
         // not called (the path is empty / default), auto-load falls back to the
         // already-registered modules only -- preserving the prior behaviour.
@@ -740,7 +710,7 @@ impl Vm {
             *sched.code_path_mut() = self.code_path.clone();
         }
 
-        // Register all loaded modules for cross-module dispatch (G1b).
+        // Register all loaded modules for cross-module dispatch.
         // This populates the module_table so CallExt/CallExtOnly can resolve
         // inter-module calls (e.g. gen_server -> gen -> proc_lib).
         for (_, dream_mod) in self.modules.by_name.values() {
@@ -781,8 +751,7 @@ impl Vm {
         })
     }
 
-    /// Build a scheduler seeded with this VM's boot state, ready to be driven
-    /// PERSISTENTLY (v0.8 C3).
+    /// Build a scheduler seeded with this VM's boot state for persistent use.
     ///
     /// The [`Vm::run_scheduled`] boot wiring WITHOUT the entry spawn / run: a
     /// fresh scheduler, this VM's code path (incl. the embedded-OTP byte source),
@@ -795,8 +764,8 @@ impl Vm {
     /// seeded from clones, so a `Vm` can still serve stateless [`Vm::call`] and
     /// can seed more than one persistent scheduler.
     ///
-    /// The internal seam E7 (embedded mode) later promotes to `Dream::start`;
-    /// `#[doc(hidden)]` because it is the mechanics, not the embedding API.
+    /// This is hidden because it is runtime plumbing rather than the embedding
+    /// API. Applications use `dreamvm-native::Dream::start`.
     #[doc(hidden)]
     pub fn build_persistent_scheduler(&self) -> dreamvm_sched::Scheduler {
         self.build_persistent_scheduler_with(None)
