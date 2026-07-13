@@ -26,8 +26,8 @@
 //! environment snapshot by default; [`DreamConfig::beam_environment`] selects
 //! an empty or explicit environment instead. [`DreamConfig::child_commands`]
 //! makes selected child tools resolve to the embedding executable without
-//! changing the Rust process environment. Distribution, EPMD, signal
-//! handling is not installed implicitly. OTP and Elixir runtime profiles boot
+//! changing the Rust process environment. Distribution, EPMD, and signal
+//! handling are not installed implicitly. OTP and Elixir runtime profiles boot
 //! their base applications; [`DreamConfig::start_application`] starts
 //! application code from either a bundle or filesystem code path.
 //!
@@ -224,12 +224,12 @@ fn native_string_contains(value: &std::ffi::OsStr, needle: u32) -> bool {
 /// Why an embedded [`Dream::start`] refused to boot.
 #[derive(Debug, thiserror::Error)]
 pub enum BootError {
-    /// The binary was compiled with `panic = "abort"`. Native panic isolation
-    /// requires unwinding at the call boundary.
+    /// The binary was compiled with `panic = "abort"`, but native panic
+    /// isolation requires unwinding at the call boundary.
     #[error(
-        "DREAM refuses to start under panic=abort: the native-call contract \
-         requires unwinding. Remove `-C panic=abort` from \
-         RUSTFLAGS and set `panic = \"unwind\"` in your binary's release profile."
+        "DREAM requires panic=unwind for native-call isolation. Remove \
+         `-C panic=abort` from RUSTFLAGS and set `panic = \"unwind\"` in \
+         your binary's release profile."
     )]
     PanicAbort,
 
@@ -279,8 +279,9 @@ pub struct DreamConfig {
     /// The thread-tier pool ceiling: the maximum number of concurrent
     /// [`Node::spawn_process`] OS-thread processes before a spawn is refused.
     thread_ceiling: usize,
-    /// `:`-separated OTP-style LIBRARY dirs (the `ERL_LIBS` rule). `None` (the
-    /// default) means an empty code path: no BEAM module is resolvable at all.
+    /// `:`-separated OTP-style library directories (the `ERL_LIBS` rule).
+    /// `None` (the default) adds no filesystem code path; a runtime bundle may
+    /// still supply BEAM modules.
     erl_libs: Option<String>,
     /// Immutable runtime content linked into or supplied by the host.
     runtime_bundle: RuntimeBundle,
@@ -321,9 +322,10 @@ impl DreamConfig {
 
     /// Put BEAM code on the embedded VM's code path.
     ///
-    /// Without this, no BEAM module is resolvable -- not `lists`, not
-    /// `gen_server`, not `erl_eval`. A bare [`DreamConfig::new`] VM hosts
-    /// native Rust processes and nothing else.
+    /// Use this for applications installed on the filesystem. A bare
+    /// [`DreamConfig::new`] hosts native Rust processes without BEAM modules;
+    /// [`Self::runtime_bundle`] is the immutable alternative to a filesystem
+    /// code path.
     ///
     /// `erl_libs` is a `:`-separated list of OTP-style LIBRARY directories -- the
     /// `ERL_LIBS` rule, where each entry holds `<app>/ebin` children. So an OTP
@@ -443,21 +445,22 @@ impl DreamConfig {
         self
     }
 
-    /// Lend DREAM the host's tokio runtime instead of DREAM building its own (the
-    /// embedded-in-an-async-app case). DREAM's async work -- offloaded async BIFs,
-    /// native gen_server drive tasks -- lands on `handle`'s runtime.
+    /// Run DREAM's async work on the host's Tokio runtime instead of creating a
+    /// separate runtime.
     ///
-    /// The host's runtime must outlive the [`Dream`]. [`Dream::stop`] joins the
-    /// scheduler thread but does not tear down a lent
-    /// runtime (the host owns it).
+    /// Offloaded async BIFs and native gen_server drive tasks run on `handle`.
+    /// The runtime must outlive the [`Dream`]. [`Dream::stop`] joins the
+    /// scheduler thread but does not shut down the host-owned runtime.
     pub fn tokio_handle(mut self, handle: tokio::runtime::Handle) -> Self {
         self.tokio_handle = Some(handle);
         self
     }
 
-    /// Set the thread-tier pool ceiling (default [`DEFAULT_THREAD_CEILING`]): the
-    /// maximum number of concurrent OS-thread ([`Node::spawn_process`]) processes
-    /// before a spawn returns `PoolSaturated`.
+    /// Set the maximum number of concurrent thread-home processes.
+    ///
+    /// The default is [`DEFAULT_THREAD_CEILING`]. Once the pool reaches this
+    /// limit, [`Node::spawn_process`] returns `PoolSaturated`. A ceiling of zero
+    /// disables the thread home while leaving async tasks and fibers available.
     pub fn thread_ceiling(mut self, ceiling: usize) -> Self {
         self.thread_ceiling = ceiling;
         self
@@ -505,6 +508,10 @@ impl Dream {
     ///   start.
     /// - [`BootError::ChildCommands`] if the configured child-command entries
     ///   cannot be installed for this VM.
+    /// - [`BootError::MissingNativeImports`] if a typed import names an export
+    ///   that is absent from the installed code.
+    /// - [`BootError::BootPanicked`] if runtime construction panics before the
+    ///   scheduler starts.
     pub fn start(config: DreamConfig) -> Result<Self, BootError> {
         check_panic_strategy(cfg!(panic = "abort"))?;
         let (runtime, child_commands) = Self::boot(&config)?;

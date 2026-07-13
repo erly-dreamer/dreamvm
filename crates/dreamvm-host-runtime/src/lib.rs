@@ -219,7 +219,7 @@ pub use process_tier::{
 pub use dreamvm_messaging::{ProcessEffectError, ProcessMonitor};
 pub use dreamvm_process::ExitReason;
 // Re-export the io sink trait + decoded request enum so consumers can supply a
-// device backend (ADR 0015 C8). `IoSink` is the renderer the io device hands
+// device backend. `IoSink` is the renderer the io device hands
 // each decoded `IoRequest` to.
 #[cfg(feature = "beam")]
 pub use erly_io_host_core::{IoRequest, IoSink};

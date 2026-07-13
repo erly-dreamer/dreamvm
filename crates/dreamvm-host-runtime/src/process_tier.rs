@@ -62,12 +62,12 @@ pub(crate) type FiberBody =
     Box<dyn for<'y> FnOnce(&mut Fiber<'y>) -> Result<(), ExitReason> + Send>;
 
 // ---------------------------------------------------------------------------
-// ExitReason ergonomics (P1: build the mapping onto the existing type, do not
-// fork it)
+// ExitReason ergonomics: add constructors to the existing type rather than
+// forking it.
 // ---------------------------------------------------------------------------
 
 mod sealed_exit_reason {
-    /// Seals [`super::ExitReasonExt`]: it is sugar over the ONE concrete
+    /// Seals [`super::ExitReasonExt`]: it is sugar over the concrete
     /// [`ExitReason`](dreamvm_process::ExitReason), never a generic extension
     /// point. Nothing consumes it generically, so a downstream impl could not
     /// be called through it -- sealing says so at the type level instead of
@@ -123,7 +123,7 @@ fn exit_reason_to_owned(r: ExitReason) -> OwnedTerm {
 // The init handshake
 // ---------------------------------------------------------------------------
 
-/// The init-ACK a tier body sends its spawner (P3). Fires exactly once.
+/// The initialization acknowledgement a tier body sends its spawner.
 pub(crate) enum InitAck {
     /// Init succeeded: the body reached its first `recv` / called `ready` /
     /// completed. The spawner returns the pid.
@@ -155,15 +155,15 @@ impl AckLatch {
 }
 
 // ---------------------------------------------------------------------------
-// The task-is-pid bridge (the C1 gen_server shape)
+// The task-is-pid bridge
 // ---------------------------------------------------------------------------
 
-/// The `RustProcess` whose pid IS the tier process: it holds one channel sender
+/// The `RustProcess` whose pid represents the tier process. It holds one channel sender
 /// to the tier's task/thread and forwards each inbound mailbox term verbatim.
 /// On exit `Drop` closes the channel, ending the body's receive loop.
 ///
 /// The async tier's tokio sender is `Send + Sync`; the thread tier's
-/// `std::sync::mpsc::Sender` (D2) is only `Send`, so it rides a `Mutex` to
+/// `std::sync::mpsc::Sender` is only `Send`, so it rides a `Mutex` to
 /// satisfy the `RustProcess: Sync` bound (the send is a low-frequency mailbox
 /// forward, not a hot path).
 enum TaskBridge {
@@ -1093,9 +1093,9 @@ impl SupervisedProcessHome for crate::home::Fiber {
 ///
 /// The `name` is registered so a caller can address the process by name
 /// (`Node::call(name, ..)`), the same way `spawn_gen_server` registers its
-/// service name. A collision FAILS the spawn loudly (the minted pid is torn
+/// service name. A collision fails the spawn (the minted pid is torn
 /// down) -- OTP's `{already_started, Pid}` posture: a silently unregistered
-/// process would let `call(name, ..)` reach a DIFFERENT process than the one
+/// process would let `call(name, ..)` reach a different process than the one
 /// just spawned.
 fn install_tier_bridge(
     sched: &mut Scheduler,
@@ -1134,8 +1134,8 @@ fn install_tier_bridge(
 
 /// Build the [`SpawnChildFactory`] for an async-tier spawn: it mints the pid,
 /// sets flags + links, installs the bridge host, spawns the drive task on the
-/// VM's runtime, and returns the pid immediately (P3: the scheduler-thread
-/// factory never blocks on init). The `latch` (built caller-side) carries the
+/// VM's runtime, and returns the pid immediately. The scheduler-thread factory
+/// never blocks on initialization. The `latch` (built caller-side) carries the
 /// init ack back to the spawner.
 pub(crate) fn async_spawn_factory(
     body: AsyncBody,
@@ -1177,7 +1177,7 @@ pub(crate) fn async_spawn_factory(
 }
 
 // ---------------------------------------------------------------------------
-// The thread tier (Home 4): a bounded OS-thread pool (P6)
+// The thread tier: a bounded OS-thread pool
 // ---------------------------------------------------------------------------
 
 /// Admission control for thread-home processes.
@@ -1211,7 +1211,7 @@ impl ThreadTierPool {
 
 /// Build the [`SpawnChildFactory`] for a thread-tier spawn: it mints the pid,
 /// sets flags + links, installs the bridge host, spawns the named OS thread
-/// carrying the pool `permit`, and returns the pid immediately (P3). The thread
+/// carrying the pool `permit`, and returns the pid immediately. The thread
 /// blocks on its mailbox; on exit it returns the permit (drops it) and pushes
 /// the terminating host-op.
 pub(crate) fn thread_spawn_factory(
@@ -1279,15 +1279,15 @@ fn finalize_thread(
 }
 
 // ---------------------------------------------------------------------------
-// The fiber tier (Home 2): a VM-owned coroutine stack that IS a pid (v0.8 D3)
+// The fiber tier: a VM-owned coroutine stack represented by a pid
 // ---------------------------------------------------------------------------
 
 /// Build the [`SpawnChildFactory`] for a fiber (`sync`) spawn.
 ///
-/// The `FiberFuture` is built on the CALLER thread (wrapping the body's
-/// `Result<(), ExitReason>` into a [`FiberOutcome`] and firing the D1
-/// [`AckLatch`] at the right moments), then moved into the Send factory; it is
-/// first-polled + dropped on the scheduler thread, where the R5 pin +
+/// The `FiberFuture` is built on the caller thread (wrapping the body's
+/// `Result<(), ExitReason>` into a [`FiberOutcome`] and firing the [`AckLatch`]
+/// at the right moments), then moved into the `Send` factory. It is first polled
+/// and dropped on the scheduler thread, where the pinned-future and
 /// `unsafe impl Send` invariants hold. The init handshake mirrors the async
 /// tier exactly:
 ///

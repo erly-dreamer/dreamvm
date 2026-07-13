@@ -55,6 +55,7 @@
 //! `native-processes`. To use only DREAM's Rust process model:
 //!
 //! ```toml
+//! # From a sibling DREAM checkout; the crates are not published yet.
 //! dreamvm-native = { path = "../dreamvm/crates/dreamvm-native", default-features = false, features = ["native-processes"] }
 //! ```
 //!

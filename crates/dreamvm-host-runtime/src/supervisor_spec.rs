@@ -131,8 +131,7 @@ impl std::fmt::Display for SpecError {
             #[cfg(feature = "beam")]
             SpecError::BeamChildNotYetSupported { id } => write!(
                 f,
-                "BEAM {{M, F, A}} child `{}` is not yet startable from native supervision \
-                 (needs the C3 eval boundary)",
+                "BEAM {{M, F, A}} child `{}` is not yet startable from native supervision",
                 id.as_str()
             ),
         }
@@ -412,8 +411,8 @@ impl SupervisorSpec {
     /// the two `significant` bad-combinations (`supervisor.erl:2207-2210`), and
     /// BEAM `{M, F, A}` children.
     pub fn validate(&self) -> Result<(), SpecError> {
-        // OTP allows simple_one_for_one, but the C1 seam has no dynamic-child
-        // path yet, so a tree that names it cannot be lowered.
+        // OTP allows simple_one_for_one, but native supervision has no
+        // dynamic-child path yet, so a tree that names it cannot be lowered.
         if self.strategy == RestartStrategy::SimpleOneForOne {
             return Err(SpecError::SimpleOneForOneNotYetSupported);
         }
@@ -556,8 +555,7 @@ fn nested_factory(
 fn beam_stub_factory(mfa: BeamMfa) -> ChildFactory {
     Arc::new(move |_sched: &mut Scheduler| {
         Err(format!(
-            "BEAM {{{}, {}, _}} child is not yet startable from native supervision \
-             (needs the C3 eval boundary)",
+            "BEAM {{{}, {}, _}} child is not yet startable from native supervision",
             mfa.module.as_str(),
             mfa.function.as_str()
         )

@@ -1,30 +1,27 @@
 //! Off-VM access to a running DREAM VM.
 //!
-//! A `Node` is the ergonomic, typed surface over the raw
-//! [`EvalHandle`](dreamvm_node_substrate::EvalHandle): where the handle deals in
-//! bare VM `Term`s and channel aliases, `Node` deals in Rust values through the
-//! codec ([`Encode`] args in, [`Decode`] result out) and owns the timeout +
-//! cancel dance. It is cheap to clone (an `Arc`-backed handle inside) and `Send`,
-//! so a whole application's worth of tokio tasks / OS threads share one.
+//! A [`Node`] lets Rust tasks and threads call, send to, inspect, and spawn VM
+//! processes. Values cross the boundary through [`Encode`] and [`Decode`], and
+//! asynchronous operations handle backpressure, timeouts, and cancellation.
+//! The handle is cheap to clone and `Send`, so an application can share it
+//! across Tokio tasks and OS threads.
 //!
 //! # The surface
 //!
-//! - `Node::eval` / `Node::eval_blocking` (with the `beam` feature) run
-//!   `M:F(Args)` on a fresh,
-//!   crash-isolated, BEAM-visible transient runner and decode the result (the
-//!   default import primitive, `06-imports.md` rung 0). Async awaits ingress
+//! - [`Node::eval`] and [`Node::eval_blocking`] (with the `beam` feature) run
+//!   `M:F(Args)` on a fresh, crash-isolated, BEAM-visible transient runner and
+//!   decode the result. The async form awaits ingress
 //!   capacity then the reply under a caller timeout (cancelling + killing the
-//!   runner on expiry or future drop); the blocking twin is the thread-tier
-//!   idiom.
-//! - [`Node::call`] / [`Node::call_blocking`] -- `gen_call` an EXISTING process
-//!   over the OTP 24+ alias-form envelope, the reply routing back through the
-//!   channel alias (the `reply_gen_call` local-alias route).
-//! - [`Node::send`] -- fire-and-forget `!` (a gen_server sees it as
+//!   runner on expiry or future drop). The blocking form is for ordinary OS
+//!   threads.
+//! - [`Node::call`] and [`Node::call_blocking`] make a `gen_call` to an existing
+//!   process using the OTP 24+ alias-form envelope.
+//! - [`Node::send`] is fire-and-forget `!` (a gen_server sees it as
 //!   `handle_info`). The async `call`/`send` resolve a `{global, Name}` /
 //!   `{via, Mod, Name}` dest to a pid via `Mod:whereis_name` eval; the blocking
 //!   `call_blocking` cannot await that eval, so those dests stay a typed
 //!   `NodeDestError::NeedsAsyncResolver` there.
-//! - [`Node::spawn_gen_server`] -- launch a native gen_server and receive a
+//! - [`Node::spawn_gen_server`] launches a native gen_server and returns a
 //!   VM-scoped [`ProcessHandle`].
 
 #[cfg(feature = "beam")]
@@ -368,6 +365,11 @@ impl Node {
     /// Backpressure-aware: awaits ingress capacity before the eval is queued. On
     /// timeout the runner is cancelled (killed) and [`EvalError::Timeout`] is
     /// returned; a raise surfaces as [`EvalError::Raised`].
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping the returned future unregisters its reply alias and cancels the
+    /// transient runner.
     #[cfg(feature = "beam")]
     pub async fn eval<T: Decode, A: Encode>(
         &self,
@@ -436,11 +438,14 @@ impl Node {
     /// The thread-tier twin of [`Self::eval`]: queue the eval and BLOCK the
     /// calling thread until the reply arrives (or the VM / eval channel closes).
     ///
-    /// No timeout -- an OS thread that called the blocking API is stating it can
+    /// There is no timeout: an OS thread that calls the blocking API can
     /// park until the answer arrives; a hung MFA blocks it (use [`Self::eval`]
-    /// with a timeout if that is not acceptable). Must run OFF any tokio worker
-    /// (it blocks); calling it inside an async context panics, exactly like
-    /// every other `blocking_*`.
+    /// with a timeout if that is not acceptable).
+    ///
+    /// # Panics
+    ///
+    /// Panics when called from a Tokio async execution context. Use
+    /// [`Self::eval`] there, or move this call to `tokio::task::spawn_blocking`.
     #[cfg(feature = "beam")]
     pub fn eval_blocking<T: Decode, A: Encode>(
         &self,
@@ -545,6 +550,10 @@ impl Node {
     /// This is not a replacement for `erlc` in a build. `compile:forms/2` has no
     /// `epp` file context, so filesystem includes are not resolved and the
     /// generated module has no source-named chunks.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called from a Tokio async execution context.
     #[cfg(feature = "beam")]
     pub fn compile_and_load(&self, src: &str) -> Result<String, EvalError> {
         fn decode_err(what: &str, got: &Term) -> EvalError {
@@ -625,6 +634,11 @@ impl Node {
     /// [`CallError::Timeout`] returned. Global and via destinations resolve
     /// through their ordinary `whereis_name/1` callbacks. A process handle from
     /// another VM is rejected before dispatch.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping the returned future unregisters its reply alias. A later reply
+    /// is discarded.
     pub async fn call<R: Request>(
         &self,
         to: impl IntoNodeDest,
@@ -669,7 +683,12 @@ impl Node {
 
     /// The thread-tier twin of [`Self::call`]: block the calling thread until the
     /// reply arrives (or the VM / reply channel closes). It deliberately has no
-    /// timeout. Must run off any Tokio worker.
+    /// timeout.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called from a Tokio async execution context. Use
+    /// [`Self::call`] there, or move this call to `tokio::task::spawn_blocking`.
     pub fn call_blocking<R: Request>(
         &self,
         to: impl IntoNodeDest,
@@ -707,6 +726,11 @@ impl Node {
     /// non-repliers. No new scheduler state -- pure scatter/gather over `call`.
     ///
     /// `req` is cloned once per dest, so `R: Clone`.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping the returned future cancels each unfinished call and discards
+    /// any later replies.
     pub async fn multi_call<R: Request + Clone>(
         &self,
         dests: Vec<NodeDest>,
@@ -736,15 +760,15 @@ impl Node {
 
     /// The thread-tier twin of [`Self::multi_call`]: scatter the same `req` to
     /// every dest and gather the replies from the calling thread, bounded by a
-    /// single shared `timeout`. Must run OFF any tokio worker (like
-    /// [`Self::call_blocking`]).
+    /// single shared `timeout`. Call it from an ordinary OS thread, like
+    /// [`Self::call_blocking`].
     ///
     /// Runtime-free, mirroring `call_blocking`: it issues each request through
     /// the non-blocking ingress lane, then polls the reply channels against one
     /// deadline (the VM drives each reply from its own thread). A dest that does
     /// not reply by the deadline, whose call errors, or that needs the off-VM
-    /// resolver (`{global,_}`/`{via,_,_}`) lands in `failed`; dropping its
-    /// receiver drops any late reply, exactly as [`Self::call`]'s alias cancel.
+    /// resolver (`{global,_}`/`{via,_,_}`) lands in `failed`. Once the method
+    /// returns, a late reply cannot appear in the returned result.
     pub fn multi_call_blocking<R: Request + Clone>(
         &self,
         dests: Vec<NodeDest>,
@@ -812,6 +836,12 @@ impl Node {
     /// mailbox (a gen_server sees it as `handle_info`). `{global, _}` /
     /// `{via, _, _}` dests are resolved via `Mod:whereis_name` eval with the
     /// node's fixed resolver timeout.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping the returned future before the send is accepted abandons the
+    /// operation. Once it returns `Ok(())`, the message is queued and cannot be
+    /// recalled.
     pub async fn send(&self, to: impl IntoNodeDest, msg: impl Encode) -> Result<(), SendError> {
         let term = OffHeapTerm::detach(&encode_owned_to_term(msg)).into_term();
         let dest = self
@@ -829,8 +859,12 @@ impl Node {
     ///
     /// Process handles, local names, and `{Name, Node}` destinations are
     /// supported. Global and `via` names require the async resolver and return
-    /// [`SendError::Destination`]. Calling this method from a Tokio async
-    /// execution context panics; use [`Self::send`] there.
+    /// [`SendError::Destination`].
+    ///
+    /// # Panics
+    ///
+    /// Panics when called from a Tokio async execution context. Use
+    /// [`Self::send`] there.
     pub fn send_blocking(&self, to: impl IntoNodeDest, msg: impl Encode) -> Result<(), SendError> {
         let term = OffHeapTerm::detach(&encode_owned_to_term(msg)).into_term();
         let dest = self
@@ -1121,9 +1155,9 @@ impl Node {
             .map_err(SpawnProcessError::Spawn)
     }
 
-    /// Block on the init handshake for a just-spawned tier process (P3): wait for
-    /// the body's `InitAck` under `init_timeout`. A finite timeout expiring kills
-    /// the pid and returns [`SpawnProcessError::InitTimeout`].
+    /// Block on the init handshake for a just-spawned tier process. A finite
+    /// timeout expiring kills the pid and returns
+    /// [`SpawnProcessError::InitTimeout`].
     fn await_init(
         &self,
         pid: Pid,

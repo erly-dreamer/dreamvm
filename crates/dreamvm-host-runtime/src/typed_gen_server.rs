@@ -102,7 +102,7 @@ pub enum TypedCallReply<R> {
         /// The exit reason, delivered to [`TypedGenServer::terminate`].
         reason: EtfTerm,
     },
-    /// Stop WITHOUT replying: the caller hangs until its own timeout fires (OTP
+    /// Stop without replying: the caller waits until its own timeout fires (OTP
     /// `{stop, Reason, S}` from `handle_call`).
     StopNoReply {
         /// The exit reason, delivered to [`TypedGenServer::terminate`].
