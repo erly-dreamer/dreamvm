@@ -1,15 +1,11 @@
-//! Embedded mode (v0.8 E7): the `gateway`-shaped example under test.
+//! Application-facing embedding behavior through the public `Dream` API.
 //!
-//! The whole `14-embedding.md` product frame, exercised through the PUBLIC
-//! embedding surface only -- `Dream::start` / `DreamConfig` / `Dream::node` /
-//! `Dream::stop`, no `SchedulerRuntime`, no raw `Scheduler`. This is what a Rust binary
-//! that links DREAM "the way SQLite links into an app" actually writes:
+//! These tests use `Dream::start`, `DreamConfig`, `Dream::node`, and
+//! `Dream::stop` without reaching into `SchedulerRuntime` or the scheduler.
 //!
-//! 1. Boot the embedded VM (rung 1: embedded logic + native supervision, no
-//!    distribution) from a Rust `main`.
-//! 2. Spawn a native gen_server on the running VM through the `Node`.
-//! 3. Serve a typed call end-to-end, off the VM thread, and decode the reply.
-//! 4. Stop gracefully.
+//! The main path boots an embedded VM, spawns a native gen server through its
+//! `Node`, serves a typed call, and stops gracefully. The remaining cases cover
+//! runtime ownership, concurrent VMs, thread admission, and scheduler teardown.
 //!
 //! Plus the lifecycle guarantees the contract makes: a clean start/stop leaves no
 //! running scheduler thread, both runtime-ownership modes serve calls, and
@@ -88,8 +84,8 @@ struct SumReq {
     b: i64,
 }
 
-/// The flagship rung-1 example: boot, spawn a native service through the `Node`,
-/// serve a typed call end-to-end, stop -- entirely through the `Dream` surface.
+/// Boot, spawn a native service through the `Node`, serve a typed call, and
+/// stop entirely through the public `Dream` surface.
 #[test]
 fn embedded_dream_serves_a_native_gen_server_call_end_to_end() {
     let _serial = serial_embed_test();
@@ -251,11 +247,9 @@ fn start_stop_round_trip_leaks_no_scheduler_thread() {
             .count()
     }
 
-    assert_eq!(
-        scheduler_threads(),
-        0,
-        "no scheduler thread should exist before boot"
-    );
+    // Other VMs may already exist in the embedding process. This VM must add
+    // exactly one scheduler thread and return to the observed baseline.
+    let baseline = scheduler_threads();
 
     for _ in 0..3 {
         let dream = Dream::start(DreamConfig::new()).expect("boot");
@@ -264,7 +258,7 @@ fn start_stop_round_trip_leaks_no_scheduler_thread() {
         // deterministic).
         let mut came_up = false;
         for _ in 0..200 {
-            if scheduler_threads() == 1 {
+            if scheduler_threads() == baseline + 1 {
                 came_up = true;
                 break;
             }
@@ -273,13 +267,11 @@ fn start_stop_round_trip_leaks_no_scheduler_thread() {
         assert!(came_up, "the scheduler thread came up and is named");
 
         dream.stop();
-        // Same physics as the come-up wait: `stop()` JOINED the thread (that
-        // part is deterministic), but its /proc entry can linger a few ms
-        // under load. Wait bounded for convergence to zero -- a REAL leak
-        // never converges, so the assertion still catches it.
+        // `stop()` joined the thread, but its /proc entry can linger briefly
+        // under load. Wait for the observed count to return to baseline.
         let mut went_down = false;
         for _ in 0..200 {
-            if scheduler_threads() == 0 {
+            if scheduler_threads() == baseline {
                 went_down = true;
                 break;
             }
@@ -287,8 +279,7 @@ fn start_stop_round_trip_leaks_no_scheduler_thread() {
         }
         assert!(
             went_down,
-            "stop() joined the scheduler thread -- none leaked (count never \
-             converged to zero)"
+            "stop() did not restore the scheduler-thread baseline"
         );
     }
 }
