@@ -113,6 +113,25 @@ impl LiveVm {
         Ok(Self::start(crate::Vm::with_elixir()?))
     }
 
+    /// Create a persistent VM using explicit OTP and Elixir installation roots.
+    ///
+    /// This is the persistent counterpart to [`crate::Vm::with_elixir_roots`].
+    /// It does not consult environment variables or `PATH`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the explicit-root errors documented by
+    /// [`crate::Vm::with_elixir_roots`].
+    pub fn with_elixir_roots(
+        otp_root: impl AsRef<Path>,
+        elixir_root: impl AsRef<Path>,
+    ) -> Result<Self, crate::TestVmError> {
+        Ok(Self::start(crate::Vm::with_elixir_roots(
+            otp_root,
+            elixir_root,
+        )?))
+    }
+
     /// Start a persistent runtime from a configured test [`Vm`](crate::Vm).
     ///
     /// Use this when the stateless facade has already been configured with an
@@ -300,7 +319,8 @@ impl LiveVm {
     /// let sum = vm.eval_erl("gen_server:call(adder, {add, 2, 40}).").unwrap();
     /// ```
     ///
-    /// Requires the OTP boot profile ([`LiveVm::with_otp`]).
+    /// Requires an OTP code path ([`LiveVm::with_otp`] or
+    /// [`LiveVm::with_otp_root`]).
     ///
     /// This is intended for short test expressions, not benchmarks. See
     /// [`Vm::eval_erl`](crate::Vm::eval_erl).

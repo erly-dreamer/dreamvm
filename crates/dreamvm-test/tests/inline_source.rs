@@ -395,6 +395,40 @@ fn inline_source_without_otp_says_so() {
 // Elixir
 // ---------------------------------------------------------------------------
 
+fn explicit_elixir_roots() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    let otp = dreamvm_test::otp_root().ok()?;
+    let elixir = if let Ok(root) = std::env::var("DREAM_ELIXIR_ROOT") {
+        std::path::PathBuf::from(root)
+    } else {
+        let output = std::process::Command::new("elixir")
+            .args([
+                "-e",
+                "IO.puts(Path.dirname(Path.dirname(to_string(:code.lib_dir(:elixir)))))",
+            ])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        std::path::PathBuf::from(String::from_utf8(output.stdout).ok()?.trim())
+    };
+    Some((otp, elixir))
+}
+
+#[test]
+fn explicit_elixir_roots_evaluate_without_facade_discovery() {
+    let Some((otp, elixir)) = explicit_elixir_roots() else {
+        eprintln!("SKIP: no OTP/Elixir toolchain");
+        return;
+    };
+
+    let mut vm = Vm::with_elixir_roots(otp, elixir).expect("explicit toolchain roots");
+    assert_eq!(
+        vm.eval_ex("Enum.sum([20, 22])").expect("Elixir eval"),
+        Term::int(42)
+    );
+}
+
 /// DREAM evaluates inline **Elixir** through the hosted `Code.eval_string/2`.
 ///
 /// Every one of these is DREAM running Elixir's own evaluator: remote calls into

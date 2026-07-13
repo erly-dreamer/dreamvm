@@ -341,6 +341,42 @@ mod tests {
     }
 
     #[test]
+    fn test_facade_accepts_explicit_elixir_toolchain_roots() {
+        let workspace = std::env::temp_dir().join(format!(
+            "dreamvm-test-roots-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock after epoch")
+                .as_nanos()
+        ));
+        let otp = workspace.join("otp");
+        let elixir = workspace.join("elixir");
+        std::fs::create_dir_all(otp.join("lib/kernel-0/ebin"))
+            .expect("create explicit OTP root");
+        std::fs::create_dir_all(elixir.join("lib/elixir/ebin"))
+            .expect("create explicit Elixir root");
+
+        let vm = dreamvm_test::Vm::with_elixir_roots(&otp, &elixir)
+            .expect("explicit roots form a test code path");
+        let live = dreamvm_test::LiveVm::with_elixir_roots(&otp, &elixir)
+            .expect("explicit roots start a persistent test VM");
+        drop((vm, live));
+
+        let missing = workspace.join("missing-elixir");
+        let error = match dreamvm_test::Vm::with_elixir_roots(&otp, &missing) {
+            Ok(_) => panic!("missing Elixir root must be rejected"),
+            Err(error) => error,
+        };
+        assert!(matches!(
+            error,
+            dreamvm_test::TestVmError::EmptyElixirRoot(root) if root == missing
+        ));
+
+        std::fs::remove_dir_all(workspace).expect("remove explicit-root fixture");
+    }
+
+    #[test]
     fn test_facade_stubs_the_application_protocol_on_a_real_vm() {
         let vm = dreamvm_test::LiveVm::new();
         let server = dreamvm_test::stub_server::<Ping>(&vm, "ping_stub", |request| Pong {

@@ -29,8 +29,10 @@
 //! constructors discover an OTP installation from `DREAM_OTP_ROOT` or `erl` on
 //! `PATH`; [`Vm::with_otp_root`] and [`LiveVm::with_otp_root`] select one
 //! explicitly. The `with_elixir` constructors also use `DREAM_ELIXIR_ROOT` or
-//! `elixir` on `PATH`. These modes make modules available but do not boot the
-//! OTP application controller or supervision trees.
+//! `elixir` on `PATH`; [`Vm::with_elixir_roots`] and
+//! [`LiveVm::with_elixir_roots`] accept both installations explicitly. These
+//! modes make modules available but do not boot the OTP application controller
+//! or supervision trees.
 //!
 //! Inline source is convenient for short protocol tests. It is compiled by
 //! OTP modules running inside DREAM, so its bytes are not an independent
@@ -125,6 +127,10 @@ pub enum TestVmError {
     )]
     NoElixirRoot,
 
+    /// An explicit Elixir root has no `lib/elixir/ebin` directory.
+    #[error("Elixir root {0} has no lib/elixir/ebin directory")]
+    EmptyElixirRoot(PathBuf),
+
     /// Filesystem error reading an oracle file.
     #[error("oracle IO error: {0}")]
     OracleIo(#[from] std::io::Error),
@@ -153,11 +159,11 @@ pub enum TestVmError {
     ErlEval(String),
 
     /// An OTP module the inline-source pipeline needs (`erl_scan`, `erl_parse`,
-    /// `compile`, `erl_eval`) is not reachable on this VM's code path. Boot with
+    /// `compile`, `erl_eval`) is not reachable on this VM's code path. Use
     /// [`Vm::with_otp`] / [`Vm::with_otp_root`] rather than [`Vm::new`].
     #[error(
         "module {0} is not on the VM's code path: the inline-source helpers need \
-         an OTP code path (boot with Vm::with_otp / Vm::with_otp_root)"
+         an OTP code path (use Vm::with_otp / Vm::with_otp_root)"
     )]
     ModuleNotOnCodePath(String),
 
@@ -184,7 +190,7 @@ pub enum TestVmError {
 /// processes must remain alive between operations.
 pub struct Vm {
     inner: dreamvm::Vm,
-    /// The code path the VM was booted with, kept so the inline-source helpers
+    /// The configured code path, kept so the inline-source helpers
     /// can pull their OTP entry modules (`erl_scan`, `compile`, ...) off it.
     /// Module bytes are resolved through `CodePath::read_module_bytes`.
     code_path: CodePath,
@@ -249,23 +255,54 @@ impl Vm {
     /// [`TestVmError::EmptyOtpRoot`] when no usable code directories are found.
     pub fn with_elixir() -> Result<Self, TestVmError> {
         let otp = otp_root()?;
-        let elixir_libs = resolve_elixir_libs().ok_or(TestVmError::NoElixirRoot)?;
+        let elixir = resolve_elixir_root().ok_or(TestVmError::NoElixirRoot)?;
+        Self::with_elixir_roots(otp, elixir)
+    }
+
+    /// Create a VM using explicit OTP and Elixir installation roots.
+    ///
+    /// `otp_root` must contain OTP applications below `lib`, and `elixir_root`
+    /// must contain `lib/elixir/ebin`. No environment variables, executable
+    /// lookup, or subprocesses are used. This makes the selected toolchain
+    /// stable when tests run in parallel or under a build-system sandbox.
+    ///
+    /// This configures module resolution only. It does not start the
+    /// application controller or the `:elixir` application.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use dreamvm_test::Vm;
+    ///
+    /// let mut vm = Vm::with_elixir_roots("/opt/otp", "/opt/elixir")?;
+    /// let value = vm.eval_ex("Enum.sum([20, 22])")?;
+    /// assert_eq!(value, dreamvm_test::Term::int(42));
+    /// # Ok::<(), dreamvm_test::TestVmError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TestVmError::EmptyOtpRoot`] when `otp_root` contains no usable
+    /// application directories, or [`TestVmError::EmptyElixirRoot`] when
+    /// `elixir_root` has no `lib/elixir/ebin` directory.
+    pub fn with_elixir_roots(
+        otp_root: impl AsRef<Path>,
+        elixir_root: impl AsRef<Path>,
+    ) -> Result<Self, TestVmError> {
+        let otp_root = otp_root.as_ref();
+        let elixir_root = elixir_root.as_ref();
+        let otp_path = code_path_from_library_dirs(&[otp_root.join("lib")]);
+        if otp_path.is_empty() {
+            return Err(TestVmError::EmptyOtpRoot(otp_root.to_path_buf()));
+        }
+        if !elixir_root.join("lib/elixir/ebin").is_dir() {
+            return Err(TestVmError::EmptyElixirRoot(elixir_root.to_path_buf()));
+        }
+
         // ERL_LIBS is a `:`-separated list of LIBRARY dirs (each holding
         // `<app>/ebin` children) -- the code server's own rule, so OTP and Elixir
         // ride the same path with no second lookup rule.
-        let erl_libs = format!(
-            "{}:{}",
-            otp.join("lib").to_string_lossy(),
-            elixir_libs.to_string_lossy()
-        );
-        let sources = CodePathSources {
-            erl_libs: Some(erl_libs),
-            ..Default::default()
-        };
-        let path = CodePath::from_sources(&sources);
-        if path.is_empty() {
-            return Err(TestVmError::EmptyOtpRoot(otp));
-        }
+        let path = code_path_from_library_dirs(&[otp_root.join("lib"), elixir_root.join("lib")]);
         let mut inner = dreamvm::Vm::new();
         inner.configure_code_path(path.clone());
         Ok(Self {
@@ -290,11 +327,7 @@ impl Vm {
         // Reuse the code server's ERL_LIBS rule: each library dir's `<app>/ebin`
         // children that exist on disk are added (code_server's
         // get_user_lib_dirs_1/1). `<root>/lib` is exactly such a library dir.
-        let sources = CodePathSources {
-            erl_libs: Some(root.join("lib").to_string_lossy().into_owned()),
-            ..Default::default()
-        };
-        let path = CodePath::from_sources(&sources);
+        let path = code_path_from_library_dirs(&[root.join("lib")]);
         if path.is_empty() {
             return Err(TestVmError::EmptyOtpRoot(root.to_path_buf()));
         }
@@ -405,7 +438,7 @@ impl Vm {
     ///
     /// [`TestVmError::ErlSyntax`] (scan/parse), [`TestVmError::ErlCompile`]
     /// (the compiler's own diagnostics), or
-    /// [`TestVmError::ModuleNotOnCodePath`] on a VM booted without OTP.
+    /// [`TestVmError::ModuleNotOnCodePath`] on a VM without an OTP code path.
     pub fn compile_erl(&mut self, src: &str) -> Result<Compiled, TestVmError> {
         source::compile_erl(self, src)
     }
@@ -554,6 +587,18 @@ impl Vm {
     }
 }
 
+fn code_path_from_library_dirs(library_dirs: &[PathBuf]) -> CodePath {
+    let erl_libs = library_dirs
+        .iter()
+        .map(|path| path.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(":");
+    CodePath::from_sources(&CodePathSources {
+        erl_libs: Some(erl_libs),
+        ..Default::default()
+    })
+}
+
 impl source::TermCall for Vm {
     fn call_terms(
         &mut self,
@@ -682,17 +727,16 @@ pub fn otp_app_ebin(app: &str) -> Result<PathBuf, TestVmError> {
     })
 }
 
-/// Resolve Elixir's ERL_LIBS *library* dir (the parent of `elixir/ebin`):
-/// `DREAM_ELIXIR_ROOT` first, else the `elixir` on `PATH`.
-fn resolve_elixir_libs() -> Option<PathBuf> {
+/// Resolve the Elixir installation root: `DREAM_ELIXIR_ROOT` first, else the
+/// `elixir` on `PATH`.
+fn resolve_elixir_root() -> Option<PathBuf> {
     if let Ok(root) = std::env::var("DREAM_ELIXIR_ROOT") {
-        let libs = PathBuf::from(root).join("lib");
-        if libs.join("elixir").join("ebin").is_dir() {
-            return Some(libs);
+        let root = PathBuf::from(root);
+        if root.join("lib/elixir/ebin").is_dir() {
+            return Some(root);
         }
     }
-    // `:code.lib_dir(:elixir)` is `<libs>/elixir`; its parent is the library dir
-    // ERL_LIBS wants.
+    // `:code.lib_dir(:elixir)` is `<root>/lib/elixir`.
     let out = std::process::Command::new("elixir")
         .args(["-e", "IO.puts(:code.lib_dir(:elixir))"])
         .output()
@@ -700,9 +744,9 @@ fn resolve_elixir_libs() -> Option<PathBuf> {
     if !out.status.success() {
         return None;
     }
-    let ebin_parent = PathBuf::from(String::from_utf8(out.stdout).ok()?.trim());
-    let libs = ebin_parent.parent()?.to_path_buf();
-    libs.is_dir().then_some(libs)
+    let app_dir = PathBuf::from(String::from_utf8(out.stdout).ok()?.trim());
+    let root = app_dir.parent()?.parent()?.to_path_buf();
+    root.join("lib/elixir/ebin").is_dir().then_some(root)
 }
 
 /// Ask the `erl` on `PATH` for `code:root_dir()`.

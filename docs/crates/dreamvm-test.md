@@ -23,6 +23,7 @@ time.
 - `Vm::with_otp_root` selects an OTP installation explicitly.
 - `Vm::with_elixir` adds installed OTP and Elixir applications to the code
   path.
+- `Vm::with_elixir_roots` selects both installations explicitly.
 - `load` and `load_beam` add an existing module.
 - `load_erl` compiles and loads a short Erlang module in memory.
 - `call` starts a fresh scheduler, applies one loaded entry MFA, and drives it
@@ -43,8 +44,9 @@ processes created during one call do not remain available to the next call.
 Use `LiveVm` when processes and registered names must survive across test
 operations.
 
-- `LiveVm::new`, `with_otp`, `with_otp_root`, and `with_elixir` mirror the
-  code-path choices above and start a persistent scheduler runtime.
+- `LiveVm::new`, `with_otp`, `with_otp_root`, `with_elixir`, and
+  `with_elixir_roots` mirror the code-path choices above and start a persistent
+  scheduler runtime.
 - `node` exposes the application-facing host-runtime `Node` handle.
 - `stub_server` starts a typed closure under a real registered name and returns
   a `ProcessHandle` for ordinary typed calls.
@@ -69,6 +71,12 @@ crate.
 `PATH`. `with_elixir` also discovers Elixir from `DREAM_ELIXIR_ROOT`, then from
 `elixir` on `PATH`. `otp_root` and `otp_app_ebin` expose the same OTP discovery
 rule to tests that need an installed application resource.
+
+Use `with_otp_root` when the build system already knows the OTP installation.
+Use `with_elixir_roots(otp_root, elixir_root)` when it knows both. The explicit
+constructors do not read environment variables, search `PATH`, or start a
+toolchain subprocess, so separate tests can select different installations
+without changing process-wide state.
 
 These constructors configure module resolution. They do not execute a boot
 script, start the application controller, or start kernel and stdlib

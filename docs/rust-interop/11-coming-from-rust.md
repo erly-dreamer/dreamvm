@@ -249,10 +249,12 @@ assert_eq!(count, Count { value: 42 });
 The `with_otp` and `with_elixir` constructors discover installed language
 modules. They do not boot the application controller or supervision trees.
 Use `LiveVm::with_otp_root(path)` when a test should use a toolchain-managed
-OTP installation without consulting environment variables or `PATH`. An
-already configured `dreamvm_test::Vm` can also be handed to
-`LiveVm::start(vm)` without adding the lower-level `dreamvm` crate to the test
-project.
+OTP installation without consulting environment variables or `PATH`. For
+Elixir, pass both pinned installations to
+`LiveVm::with_elixir_roots(otp_root, elixir_root)`. The explicit constructors
+do not run `erl` or `elixir` to discover paths. An already configured
+`dreamvm_test::Vm` can also be handed to `LiveVm::start(vm)` without adding the
+lower-level `dreamvm` crate to the test project.
 Inline compilation is appropriate for short protocol modules, but it is not an
 independent compatibility reference because the compiler runs inside DREAM.
 Use committed `.beam` fixtures produced by the pinned OTP toolchain and
