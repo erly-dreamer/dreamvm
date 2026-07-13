@@ -358,6 +358,7 @@ pub mod process {
     //!
     //! [`Atom`], [`NodeName`], [`Pid`], [`Port`], and [`Ref`] are the identity
     //! types the host API speaks.
+    pub use dreamvm_host_runtime::HibernateAfter;
     #[cfg(feature = "beam")]
     pub use dreamvm_host_runtime::register_native_typed_gen_server;
     pub use dreamvm_host_runtime::{
@@ -365,7 +366,8 @@ pub mod process {
         ExitReasonExt, HandleCall, IntoNodeDest, Modules, NoMessage, Node, NodeDest, NodeDestError,
         ProcessEffectError, ProcessHandle, ProcessMonitor, ProcessSpec, RecvTimeout, ResolveError,
         RestartStrategy, RestartType, SendError, Shutdown, SpawnError, SpawnProcessError,
-        SpecError, SupervisorSpec, ThreadCtx, TypedAction, TypedCallReply, TypedGenServer, calls,
+        SpecError, SupervisorSpec, ThreadCtx, TypedAction, TypedCallReply, TypedGenServer,
+        TypedHibernate, calls,
     };
     #[cfg(feature = "beam")]
     pub use dreamvm_host_runtime::{EvalError, NativeFiber, register_native_fiber};
@@ -390,7 +392,8 @@ pub mod host {
     pub use dreamvm_host_runtime::{
         AutoShutdown, Child, ChildFactory, ChildType, Hibernate, HibernateAfter, Modules,
         RestartStrategy, RestartType, Shutdown, SpecError, SupervisedChildSpec, SupervisorSpec,
-        spawn_gen_server, spawn_hibernating_gen_server, spawn_supervisor, spawn_typed_gen_server,
+        spawn_gen_server, spawn_hibernating_gen_server, spawn_hibernating_typed_gen_server,
+        spawn_supervisor, spawn_typed_gen_server,
     };
     #[cfg(feature = "beam")]
     pub use dreamvm_host_runtime::{BeamMfa, register_native_gen_server};
@@ -544,11 +547,11 @@ pub mod prelude {
     pub use crate::process::{
         AsyncCtx, Atom, AutoShutdown, CallError, Child, ChildType, Deadline, EtfTerm,
         EvalDispatchError, ExitReason, ExitReasonExt, Fiber, FiberCallError, FiberRecvTimeout,
-        FiberUnroutableDest, HandleCall, IntoNodeDest, Modules, NoMessage, Node, NodeDest,
-        NodeDestError, NodeName, Pid, Port, ProcessHandle, ProcessSpec, RecvTimeout, Ref,
+        FiberUnroutableDest, HandleCall, HibernateAfter, IntoNodeDest, Modules, NoMessage, Node,
+        NodeDest, NodeDestError, NodeName, Pid, Port, ProcessHandle, ProcessSpec, RecvTimeout, Ref,
         ResolveError, RestartStrategy, RestartType, SendError, Shutdown, SpawnError,
         SpawnProcessError, SpecError, SupervisorSpec, ThreadCtx, TypedAction, TypedCallReply,
-        TypedGenServer, calls,
+        TypedGenServer, TypedHibernate, calls,
     };
     #[cfg(feature = "beam")]
     pub use crate::process::{

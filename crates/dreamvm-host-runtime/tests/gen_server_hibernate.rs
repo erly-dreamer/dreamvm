@@ -28,7 +28,12 @@ use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_host_runtime::{Hibernate, HibernateAfter, spawn_hibernating_gen_server};
+use dreamvm_host_runtime::{
+    HandleCall, Hibernate, HibernateAfter, NoMessage, SchedulerRuntime, TypedAction,
+    TypedCallReply, TypedGenServer, TypedHibernate, spawn_hibernating_gen_server,
+};
+use dreamvm_messaging::Request;
+use dreamvm_nif::{Decode, Encode, TermRef};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::Scheduler;
 use dreamvm_term::{AtomIndex, ReprView, Term as DreamTerm};
@@ -216,18 +221,66 @@ fn poll_for_reply(
 }
 
 fn call_int(sched: &mut Scheduler, server: &ErlPid, request: &str, seq: u32) -> i64 {
-    let caller = spawn_caller(sched);
-    let mref = ErlRef::new(atom(NODE), 0, &[seq, 0, 0]).expect("ref");
-    send_gen_call(
+    call_term_int(
         sched,
         server,
-        &caller,
-        &mref,
         DreamTerm::atom_indexed(AtomIndex::pack(atom(request), 0, 0)),
-    );
+        seq,
+    )
+}
+
+fn call_term_int(sched: &mut Scheduler, server: &ErlPid, request: DreamTerm, seq: u32) -> i64 {
+    let caller = spawn_caller(sched);
+    let mref = ErlRef::new(atom(NODE), 0, &[seq, 0, 0]).expect("ref");
+    send_gen_call(sched, server, &caller, &mref, request);
     match poll_for_reply(sched, &caller, &mref, 400).view() {
         ReprView::Int(n) => n,
         other => panic!("expected an integer reply, got {other:?}"),
+    }
+}
+
+#[derive(Encode, Decode, Request)]
+#[term(tuple)]
+#[reply(i64)]
+struct BumpAndHibernate {
+    amount: i64,
+}
+
+struct TypedCached {
+    count: i64,
+    _cache: Cache,
+}
+
+impl TypedGenServer for TypedCached {
+    type Calls = BumpAndHibernate;
+    type Cast = NoMessage;
+    type Info = NoMessage;
+
+    fn handle_foreign(&mut self, _term: TermRef<'_>) -> TypedAction {
+        TypedAction::Continue
+    }
+}
+
+impl HandleCall<BumpAndHibernate> for TypedCached {
+    fn handle_call(&mut self, request: BumpAndHibernate) -> TypedCallReply<i64> {
+        self.count += request.amount;
+        TypedCallReply::ReplyHibernate(self.count)
+    }
+}
+
+impl TypedHibernate for TypedCached {
+    type Dormant = Dormant;
+
+    fn hibernate(self) -> Self::Dormant {
+        Dormant { count: self.count }
+    }
+
+    fn resume(dormant: Self::Dormant) -> Result<Self, EtfTerm> {
+        RESUMES.fetch_add(1, Ordering::SeqCst);
+        Ok(Self {
+            count: dormant.count,
+            _cache: Cache::build(),
+        })
     }
 }
 
@@ -347,4 +400,51 @@ fn hibernate_after_never_means_never() {
         0,
         "a service that never slept never resumes"
     );
+}
+
+/// A typed callback can request hibernation directly. The action uses the same
+/// dormant representation as idle hibernation, but does not require an idle
+/// deadline.
+#[test]
+fn typed_reply_hibernates_immediately_and_wakes_on_the_next_call() {
+    let _counters = exclusive_counters();
+    CACHE_DROPS.store(0, Ordering::SeqCst);
+    RESUMES.store(0, Ordering::SeqCst);
+
+    let sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let vm = SchedulerRuntime::spawn(sched);
+    let server = vm
+        .node()
+        .spawn_hibernating_typed_gen_server(
+            atom("typed_cached_service"),
+            TypedCached {
+                count: 0,
+                _cache: Cache::build(),
+            },
+            HibernateAfter::Never,
+        )
+        .expect("the typed hibernating service must start");
+
+    assert_eq!(
+        server
+            .call_blocking(BumpAndHibernate { amount: 2 })
+            .expect("the first typed call must reply"),
+        2
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        CACHE_DROPS.load(Ordering::SeqCst),
+        1,
+        "the callback-requested action must release the working cache"
+    );
+    assert_eq!(RESUMES.load(Ordering::SeqCst), 0);
+
+    assert_eq!(
+        server
+            .call_blocking(BumpAndHibernate { amount: 3 })
+            .expect("the waking typed call must reply"),
+        5,
+        "the next call must wake the service with its durable state intact"
+    );
+    assert_eq!(RESUMES.load(Ordering::SeqCst), 1);
 }

@@ -46,7 +46,7 @@ additive). Erlang-visible names are `dreamvm*` by the naming law.
 | `dreamvm_native:get_state/1` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_native:get_state/2` | `experimental` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface -- `dreamvm-native` (152 items, 12 modules)
+## The Rust SDK surface -- `dreamvm-native` (155 items, 12 modules)
 
 `dreamvm-native` assembles its author surface from re-exports, so the
 crate an item comes FROM is the subsystem that owns it. Doc-hidden
@@ -54,7 +54,7 @@ macro plumbing is not part of this inventory.
 
 **The prelude is exactly the union of the non-internal modules -- a checked
 law, not a convention.** `use dreamvm_native::prelude::*` names the
-118 ordinary author items below. Internal modules remain available
+120 ordinary author items below. Internal modules remain available
 through explicit imports. `cargo xtask surface-inventory` fails if either set
 drifts.
 
@@ -141,7 +141,7 @@ drifts.
 | `RuntimeProfile` | `dreamvm-host-runtime` |
 | `ShutdownOutcome` | `dreamvm-host-runtime` |
 
-### `dreamvm_native::process` -- tier `experimental` (49 items)
+### `dreamvm_native::process` -- tier `experimental` (51 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -162,6 +162,7 @@ drifts.
 | `FiberRecvTimeout` | `dreamvm-fiber` |
 | `FiberUnroutableDest` | `dreamvm-fiber` |
 | `HandleCall` | `dreamvm-host-runtime` |
+| `HibernateAfter` | `dreamvm-host-runtime` |
 | `IntoNodeDest` | `dreamvm-host-runtime` |
 | `Modules` | `dreamvm-host-runtime` |
 | `NativeFiber` | `dreamvm-host-runtime` |
@@ -191,11 +192,12 @@ drifts.
 | `TypedAction` | `dreamvm-host-runtime` |
 | `TypedCallReply` | `dreamvm-host-runtime` |
 | `TypedGenServer` | `dreamvm-host-runtime` |
+| `TypedHibernate` | `dreamvm-host-runtime` |
 | `calls` | `dreamvm-host-runtime` |
 | `register_native_fiber` | `dreamvm-host-runtime` |
 | `register_native_typed_gen_server` | `dreamvm-host-runtime` |
 
-### `dreamvm_native::host` -- tier `internal` (34 items)
+### `dreamvm_native::host` -- tier `internal` (35 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -231,6 +233,7 @@ drifts.
 | `register_native_gen_server` | `dreamvm-host-runtime` |
 | `spawn_gen_server` | `dreamvm-host-runtime` |
 | `spawn_hibernating_gen_server` | `dreamvm-host-runtime` |
+| `spawn_hibernating_typed_gen_server` | `dreamvm-host-runtime` |
 | `spawn_supervisor` | `dreamvm-host-runtime` |
 | `spawn_typed_gen_server` | `dreamvm-host-runtime` |
 

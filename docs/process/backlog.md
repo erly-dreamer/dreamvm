@@ -237,9 +237,6 @@ Current quality-of-life candidates:
   the host, or rejected clearly. A no-process platform needs an explicit
   in-process provider rather than an accidental claim that PATH shims supply
   process semantics on a unikernel.
-- **Callback hibernation action.** Add the OTP `hibernate` action to
-  `erly-genserver-core`, then expose it through DREAM's native service replies;
-  `hibernate_after` already covers idle hibernation.
 - A `docs/rust-interop/cookbook.md`: the receive idioms (stash,
   drain-at-shutdown), reply_via patterns, supervision-tree recipes
   that today live scattered in 04/05 prose.

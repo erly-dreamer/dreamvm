@@ -76,6 +76,12 @@ Rust code starts a constructed service through
 initialization term and registers with
 `register_native_typed_gen_server!`.
 
+Services that can discard reconstructible state implement `TypedHibernate`
+and start with `Node::spawn_hibernating_typed_gen_server`. They can hibernate
+after an idle deadline or directly from a callback with
+`TypedCallReply::ReplyHibernate` or `TypedAction::Hibernate`; the next message
+resumes the working state before dispatch.
+
 Use `ProcessSpec` instead when the process is better expressed as an async,
 blocking-thread, or scheduler-fiber receive loop. Direct ETF callback access
 remains available through `host::GenServer` for runtime integrations that need

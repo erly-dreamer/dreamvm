@@ -34,6 +34,8 @@ use tokio::runtime::Handle;
 use dreamvm_node_substrate::SubstrateError;
 use dreamvm_sched::Scheduler;
 
+use crate::{Hibernate, HibernateAfter};
+
 // The cast / info reply enums are shared verbatim with the raw home -- a cast or
 // info callback answers no caller, so there is no reply term to type and nothing
 // the codec would add. Re-exported so a `TypedGenServer` author names them
@@ -63,6 +65,13 @@ pub enum TypedCallReply<R> {
         /// Milliseconds until the receive-timeout fires.
         after_ms: u64,
     },
+    /// Reply now, then hibernate until the next message arrives (OTP
+    /// `{reply, R, S, hibernate}`).
+    ///
+    /// Use [`Node::spawn_hibernating_typed_gen_server`](crate::Node::spawn_hibernating_typed_gen_server)
+    /// with a [`TypedHibernate`] service to compact Rust state. The ordinary
+    /// typed spawn retains the state and simply returns to its blocking wait.
+    ReplyHibernate(R),
     /// Reply now, then stop (OTP `{stop, Reason, R, S}`).
     Stop {
         /// The typed reply, encoded back through the envelope.
@@ -88,6 +97,11 @@ pub enum TypedAction {
         /// Milliseconds until `timeout` is delivered to `handle_info`.
         after_ms: u64,
     },
+    /// Hibernate until the next message arrives.
+    ///
+    /// State compaction requires a [`TypedHibernate`] service started through
+    /// the hibernating typed spawn path.
+    Hibernate,
     /// Stop the service; `reason` is passed to [`TypedGenServer::terminate`].
     Stop {
         /// The exit reason.
@@ -261,6 +275,25 @@ pub trait TypedGenServer: Send + Sized + 'static {
     fn terminate(self, _reason: EtfTerm) {}
 }
 
+/// State compaction for a typed service that can hibernate.
+///
+/// Implement this trait and spawn the service with
+/// [`Node::spawn_hibernating_typed_gen_server`](crate::Node::spawn_hibernating_typed_gen_server)
+/// when [`TypedCallReply::ReplyHibernate`] or [`TypedAction::Hibernate`] should
+/// release reconstructible Rust state. The callback-requested action and the
+/// idle [`HibernateAfter`] policy use the same dormant representation.
+pub trait TypedHibernate: TypedGenServer {
+    /// The compact state retained while the service sleeps.
+    type Dormant: Send + 'static;
+
+    /// Replace the working service with its dormant representation.
+    fn hibernate(self) -> Self::Dormant;
+
+    /// Rebuild the service before dispatching the message that woke it.
+    /// Returning an error exits the service with that reason.
+    fn resume(dormant: Self::Dormant) -> Result<Self, EtfTerm>;
+}
+
 /// Adapts a [`TypedGenServer`] to the raw [`GenServer`] host.
 ///
 /// This type is normally used through [`spawn_typed_gen_server`].
@@ -299,6 +332,7 @@ impl<T: TypedGenServer> GenServer for TypedAdapter<T> {
                         state,
                         after_ms,
                     },
+                    TypedAction::Hibernate => CallReply::DeferHibernate { envelope, state },
                     TypedAction::Stop { reason } => CallReply::StopNoReply { reason, state },
                 }
             }
@@ -340,6 +374,18 @@ impl<T: TypedGenServer> GenServer for TypedAdapter<T> {
     }
 }
 
+impl<T: TypedHibernate> Hibernate for TypedAdapter<T> {
+    type Dormant = T::Dormant;
+
+    fn hibernate(state: Self::State) -> Self::Dormant {
+        T::hibernate(state)
+    }
+
+    fn resume(dormant: Self::Dormant) -> Result<Self::State, EtfTerm> {
+        T::resume(dormant)
+    }
+}
+
 /// Spawn a typed Rust gen_server registered under `name`.
 ///
 /// Initialization is synchronous. On success the service has a real pid and
@@ -353,6 +399,28 @@ pub fn spawn_typed_gen_server<T: TypedGenServer>(
 ) -> Result<ErlPid, GenServerError<SubstrateError>> {
     crate::gen_server_host::spawn_gen_server_with_state::<TypedAdapter<T>>(
         sched, name, service, runtime,
+    )
+}
+
+/// Spawn a typed service that can compact its Rust state while hibernating.
+///
+/// `hibernate_after` controls idle hibernation. A callback can request the same
+/// transition immediately with [`TypedCallReply::ReplyHibernate`] or
+/// [`TypedAction::Hibernate`]. [`HibernateAfter::Never`] disables only the idle
+/// deadline; callback-requested hibernation remains active.
+pub fn spawn_hibernating_typed_gen_server<T: TypedHibernate>(
+    sched: &mut Scheduler,
+    name: Atom,
+    service: T,
+    runtime: &Handle,
+    hibernate_after: HibernateAfter,
+) -> Result<ErlPid, GenServerError<SubstrateError>> {
+    crate::gen_server_host::spawn_hibernating_gen_server_with_state::<TypedAdapter<T>>(
+        sched,
+        name,
+        service,
+        runtime,
+        hibernate_after,
     )
 }
 
@@ -405,6 +473,10 @@ fn encode_call_reply<R: Encode, S>(reply: TypedCallReply<R>, state: S) -> CallRe
             state,
             after_ms,
         },
+        TypedCallReply::ReplyHibernate(reply) => CallReply::ReplyHibernate {
+            reply_term: encode_reply(&reply),
+            state,
+        },
         TypedCallReply::Stop { reply, reason } => CallReply::Stop {
             reply_term: encode_reply(&reply),
             reason,
@@ -418,6 +490,7 @@ fn cast_action<S>(action: TypedAction, state: S) -> CastReply<S> {
     match action {
         TypedAction::Continue => CastReply::Continue { state },
         TypedAction::ContinueTimeout { after_ms } => CastReply::ContinueTimeout { state, after_ms },
+        TypedAction::Hibernate => CastReply::Hibernate { state },
         TypedAction::Stop { reason } => CastReply::Stop { reason, state },
     }
 }
@@ -426,6 +499,7 @@ fn info_action<S>(action: TypedAction, state: S) -> InfoReply<S> {
     match action {
         TypedAction::Continue => InfoReply::Continue { state },
         TypedAction::ContinueTimeout { after_ms } => InfoReply::ContinueTimeout { state, after_ms },
+        TypedAction::Hibernate => InfoReply::Hibernate { state },
         TypedAction::Stop { reason } => InfoReply::Stop { reason, state },
     }
 }

@@ -135,7 +135,10 @@ gen_call, cast, info, continuation, timeout, system-message, link, monitor, and
 termination behavior. `TypedGenServer` adds codec-driven request, cast, and
 info protocols without changing that lifecycle. Hibernating services can
 replace working state with a smaller dormant representation while retaining
-their pid and mailbox.
+their pid and mailbox. They may do so after an idle `HibernateAfter` deadline
+or immediately after a callback returns a hibernate action. Typed services opt
+in with `TypedHibernate` and
+`Node::spawn_hibernating_typed_gen_server`.
 
 `SupervisorSpec` and `Child` provide Rust authoring over
 `erly-supervisor-host-core`. They apply OTP defaults, validate the tree, and

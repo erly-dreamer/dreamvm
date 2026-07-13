@@ -61,16 +61,6 @@ invalidation path for Mix recompilation and Phoenix code reload.
 Owner: mixed-language assembly and code loading in the
 [interop backlog](../process/backlog.md#1-the-interop-buildout).
 
-### Callback-requested hibernation is unavailable
-
-Native services support idle `hibernate_after`, but a callback cannot return
-the OTP `hibernate` action because `erly_genserver_core::Timeout` has no matching
-variant. The change belongs in erly before DREAM can expose it.
-
-Evidence: `dreamvm-host-runtime::hibernate` documents the missing action.
-Owner: `erly-genserver-core`, tracked in the
-[interop backlog](../process/backlog.md#1-the-interop-buildout).
-
 ### `global` and `via` fiber destinations need callback support
 
 Fiber sends and calls use the process table's canonical route for concrete

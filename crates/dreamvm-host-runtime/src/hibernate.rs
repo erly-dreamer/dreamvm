@@ -7,8 +7,8 @@
 //!
 //! [`HibernateAfter`] applies only while the service waits indefinitely. An
 //! active receive timeout suppresses idle hibernation, matching OTP's
-//! `hibernate_after` behavior. Callback-requested hibernation is not yet
-//! available because `erly_genserver_core::Timeout` has no `Hibernate` action.
+//! `hibernate_after` behavior. A callback can request the same transition
+//! immediately with a hibernate reply action.
 
 use erly_genserver_core::GenServer;
 

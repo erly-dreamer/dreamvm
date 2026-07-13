@@ -153,6 +153,14 @@ open `EtfTerm` reason. That reason is passed to `terminate` and becomes the
 process exit reason. A stop-without-reply leaves the caller waiting until its
 own timeout, just like the corresponding OTP gen_server return.
 
+A service with reconstructible caches or buffers can implement
+`TypedHibernate` and start through `Node::spawn_hibernating_typed_gen_server`.
+`TypedCallReply::ReplyHibernate` replies before shedding the working state;
+`TypedAction::Hibernate` does the same after a cast, info message, or foreign
+term. The next message rebuilds the service before its callback runs. An
+optional `HibernateAfter` policy provides the same transition after an idle
+period.
+
 Initialization failures from `Node::spawn_typed_gen_server` use
 `SpawnError::InitFailed { reason }`, retaining the `EtfTerm` returned by the
 service constructor.

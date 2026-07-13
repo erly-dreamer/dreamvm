@@ -53,6 +53,7 @@ use erly_etf::Term as EtfTerm;
 use erly_genserver_core::{GenServer, GenServerError};
 use erly_symbols::{Atom, Pid, Ref};
 
+use crate::hibernate::HibernateAfter;
 use crate::home;
 use crate::process_tier::{
     AckLatch, InitAck, ProcessSpec, ThreadTierPool, async_spawn_factory, sync_spawn_factory,
@@ -60,7 +61,7 @@ use crate::process_tier::{
 };
 use crate::spawn_gen_server;
 use crate::supervisor_spec::{SpecError, SupervisorSpec};
-use crate::typed_gen_server::TypedGenServer;
+use crate::typed_gen_server::{TypedGenServer, TypedHibernate};
 
 /// Why an [`Node::eval`] did not produce a decoded value.
 #[cfg(feature = "beam")]
@@ -983,6 +984,50 @@ impl Node {
                 name,
                 service,
                 &tokio::runtime::Handle::current(),
+            )
+            .map_err(|error| -> ChildSpawnError { Box::new(error) })
+        });
+        self.spawn_child
+            .send(SpawnChildRequest {
+                factory,
+                reply: reply_tx,
+            })
+            .map_err(|_| SpawnError::SchedulerGone)?;
+        let pid = reply_rx
+            .recv()
+            .map_err(|_| SpawnError::SchedulerGone)?
+            .map_err(map_gen_server_spawn_error)?;
+        Ok(self.bind_pid(pid))
+    }
+
+    /// Spawn a typed service that can compact its state while hibernating.
+    ///
+    /// `hibernate_after` controls hibernation after idle time. Returning
+    /// [`TypedCallReply::ReplyHibernate`](crate::TypedCallReply::ReplyHibernate)
+    /// or [`TypedAction::Hibernate`](crate::TypedAction::Hibernate) from a
+    /// callback hibernates immediately, even when the idle policy is
+    /// [`HibernateAfter::Never`].
+    ///
+    /// This is a blocking setup operation, like
+    /// [`Node::spawn_typed_gen_server`]. Call it outside a Tokio worker or use
+    /// `tokio::task::spawn_blocking`.
+    pub fn spawn_hibernating_typed_gen_server<T>(
+        &self,
+        name: Atom,
+        service: T,
+        hibernate_after: HibernateAfter,
+    ) -> Result<ProcessHandle, SpawnError>
+    where
+        T: TypedHibernate,
+    {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        let factory: SpawnChildFactory = Box::new(move |scheduler: &mut Scheduler| {
+            crate::spawn_hibernating_typed_gen_server(
+                scheduler,
+                name,
+                service,
+                &tokio::runtime::Handle::current(),
+                hibernate_after,
             )
             .map_err(|error| -> ChildSpawnError { Box::new(error) })
         });

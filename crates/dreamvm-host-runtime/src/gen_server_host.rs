@@ -326,7 +326,36 @@ pub fn spawn_hibernating_gen_server<G: Hibernate>(
     runtime: &Handle,
     hibernate_after: HibernateAfter,
 ) -> Result<ErlPid, GenServerError<SubstrateError>> {
-    let boot = boot_gen_server::<G, _>(sched, name, || G::init(init_args))?;
+    spawn_hibernating_gen_server_with_init::<G, _>(sched, name, runtime, hibernate_after, || {
+        G::init(init_args)
+    })
+}
+
+/// Spawn a hibernating gen_server from an already constructed callback state.
+pub(crate) fn spawn_hibernating_gen_server_with_state<G: Hibernate>(
+    sched: &mut Scheduler,
+    name: Atom,
+    state: G::State,
+    runtime: &Handle,
+    hibernate_after: HibernateAfter,
+) -> Result<ErlPid, GenServerError<SubstrateError>> {
+    spawn_hibernating_gen_server_with_init::<G, _>(sched, name, runtime, hibernate_after, || {
+        Ok(state)
+    })
+}
+
+fn spawn_hibernating_gen_server_with_init<G, F>(
+    sched: &mut Scheduler,
+    name: Atom,
+    runtime: &Handle,
+    hibernate_after: HibernateAfter,
+    init: F,
+) -> Result<ErlPid, GenServerError<SubstrateError>>
+where
+    G: Hibernate,
+    F: FnOnce() -> Result<G::State, EtfTerm>,
+{
+    let boot = boot_gen_server::<G, _>(sched, name, init)?;
     let pid = boot.pid.clone();
     let exit_route = Some(crate::supervise::HostExitRoute {
         pid: boot.pid.clone(),
@@ -381,6 +410,7 @@ fn decode_event(etf: &EtfTerm) -> SubstrateEvent {
 /// warmed-up state, or stop before the first mailbox message.
 enum ContinueControl<S> {
     Continue(S),
+    Hibernate(S),
     Stop { reason: EtfTerm, state: S },
 }
 
@@ -401,6 +431,7 @@ fn run_continue_chain<G: GenServer>(
                 timer.arm(tx, pid, after_ms);
                 return ContinueControl::Continue(state);
             }
+            ContinueApply::Hibernate { state } => return ContinueControl::Hibernate(state),
             ContinueApply::Chain {
                 state: next,
                 cont: next_cont,
@@ -443,6 +474,9 @@ async fn drive<G: GenServer>(
     if let Some(cont) = init_continue {
         match run_continue_chain::<G>(&mut tx, &mut timer, &pid, state, cont) {
             ContinueControl::Continue(next) => state = next,
+            // The plain host has no dormant representation. Its task still
+            // parks on the same unbounded receive as a hibernated server.
+            ContinueControl::Hibernate(next) => state = next,
             ContinueControl::Stop { reason, state } => {
                 G::terminate(reason, state);
                 return;
@@ -460,7 +494,7 @@ async fn drive<G: GenServer>(
         match event {
             GenServerInboundEvent::Message(dream_term) => {
                 match serve_one::<G>(&mut tx, &mut timer, &pid, &atom_table, state, dream_term) {
-                    Served::Continue(next) => state = next,
+                    Served::Continue(next) | Served::Hibernate(next) => state = next,
                     Served::Stopped => return,
                 }
             }
@@ -511,9 +545,14 @@ async fn drive_hibernating<G: Hibernate>(
     let mut tx = DreamSubstrateTx::new(host_op_tx, Arc::clone(&pid_gen), Arc::clone(&atom_table));
     let mut timer = TimeoutTimer::new();
 
+    let mut hibernate_now = false;
     if let Some(cont) = init_continue {
         match run_continue_chain::<G>(&mut tx, &mut timer, &pid, state, cont) {
             ContinueControl::Continue(next) => state = next,
+            ContinueControl::Hibernate(next) => {
+                state = next;
+                hibernate_now = true;
+            }
             ContinueControl::Stop { reason, state } => {
                 G::terminate(reason, state);
                 return;
@@ -526,29 +565,52 @@ async fn drive_hibernating<G: Hibernate>(
 
     let idle = hibernate_after.deadline();
     loop {
-        // Wait for the next message, hibernating across a long silence. The
-        // deadline is skipped whenever a receive-timeout is armed (see above).
-        let next = match idle.filter(|_| !timer.is_armed()) {
-            None => inbound_rx.recv().await,
-            Some(deadline) => match tokio::time::timeout(deadline, inbound_rx.recv()).await {
-                Ok(msg) => msg,
-                Err(_elapsed) => {
-                    // Quiescent: shed the working set and sleep properly.
+        // A callback-requested hibernate first checks for queued work, matching
+        // OTP's zero-time receive before `erlang:hibernate/0`. If a message is
+        // already waiting, process it without shedding and rebuilding state.
+        let next = if hibernate_now {
+            hibernate_now = false;
+            match inbound_rx.try_recv() {
+                Ok(event) => Some(event),
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => None,
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
                     let dormant = G::hibernate(state);
                     let woken = inbound_rx.recv().await;
                     match G::resume(dormant) {
                         Ok(next_state) => state = next_state,
                         Err(reason) => {
-                            // No state to hand `terminate`: the working set is
-                            // exactly what could not be rebuilt. Exit with the
-                            // author's reason and let the supervisor restart.
                             let _ = tx.exit(pid.clone(), reason);
                             return;
                         }
                     }
                     woken
                 }
-            },
+            }
+        // Otherwise wait for the next message, hibernating across a long
+        // silence. The deadline is skipped whenever a receive-timeout is armed.
+        } else {
+            match idle.filter(|_| !timer.is_armed()) {
+                None => inbound_rx.recv().await,
+                Some(deadline) => match tokio::time::timeout(deadline, inbound_rx.recv()).await {
+                    Ok(msg) => msg,
+                    Err(_elapsed) => {
+                        // Quiescent: shed the working set and sleep properly.
+                        let dormant = G::hibernate(state);
+                        let woken = inbound_rx.recv().await;
+                        match G::resume(dormant) {
+                            Ok(next_state) => state = next_state,
+                            Err(reason) => {
+                                // No state to hand `terminate`: the working set is
+                                // exactly what could not be rebuilt. Exit with the
+                                // author's reason and let the supervisor restart.
+                                let _ = tx.exit(pid.clone(), reason);
+                                return;
+                            }
+                        }
+                        woken
+                    }
+                },
+            }
         };
 
         let Some(event) = next else { break };
@@ -556,6 +618,10 @@ async fn drive_hibernating<G: Hibernate>(
             GenServerInboundEvent::Message(dream_term) => {
                 match serve_one::<G>(&mut tx, &mut timer, &pid, &atom_table, state, dream_term) {
                     Served::Continue(nxt) => state = nxt,
+                    Served::Hibernate(nxt) => {
+                        state = nxt;
+                        hibernate_now = true;
+                    }
                     Served::Stopped => return,
                 }
             }
@@ -573,6 +639,7 @@ async fn drive_hibernating<G: Hibernate>(
 /// (the callback stopped the server and `terminate` has already run).
 enum Served<S> {
     Continue(S),
+    Hibernate(S),
     Stopped,
 }
 
@@ -612,6 +679,7 @@ fn serve_one<G: GenServer>(
             timer.arm(tx, pid, after_ms);
             Served::Continue(next)
         }
+        ApplyResult::Hibernate(next) => Served::Hibernate(next),
         ApplyResult::Stop { reason, state } => {
             G::terminate(reason, state);
             Served::Stopped
