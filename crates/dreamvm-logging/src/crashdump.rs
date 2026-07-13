@@ -374,9 +374,10 @@ pub struct ApplicationBuildEntry {
 /// `dreamvm:build_info/0` reports, folded into the dump so a fault report is
 /// self-describing about its native surface. `generated` is `false` for a plain
 /// downloadable `dreamvm` (nothing third-party compiled in); `true` for a
-/// `dreamvm build` output, which then carries the manifest/lockfile hashes and
-/// the crate list. Flows into the CBOR dump and the `dream crashdump` JSON view;
-/// it is not part of the fixed OTP `crashdump_viewer` text schema.
+/// `dreamvm build` output, which then carries the Rust target,
+/// manifest/lockfile hashes, and crate list. Flows into the CBOR dump and the
+/// `dream crashdump` JSON view; it is not part of the fixed OTP
+/// `crashdump_viewer` text schema.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BuildInfoSection {
     /// Whether this binary was produced by `dreamvm build` (E1 assembly).
@@ -384,6 +385,9 @@ pub struct BuildInfoSection {
     /// The selected generated runtime profile.
     #[serde(default)]
     pub runtime_profile: Option<String>,
+    /// The Rust target triple selected for the generated executable.
+    #[serde(default)]
+    pub rust_target: Option<String>,
     /// The SHA-256 of the generated Cargo manifest, if generated.
     pub manifest_sha256: Option<String>,
     /// The SHA-256 of the generated lockfile, if generated.
@@ -1071,6 +1075,7 @@ mod tests {
         dump.build_info = Some(BuildInfoSection {
             generated: true,
             runtime_profile: Some("elixir".to_string()),
+            rust_target: Some("x86_64-unknown-linux-gnu".to_string()),
             manifest_sha256: Some("deadbeef".to_string()),
             lockfile_sha256: Some("cafef00d".to_string()),
             applications: vec![ApplicationBuildEntry {

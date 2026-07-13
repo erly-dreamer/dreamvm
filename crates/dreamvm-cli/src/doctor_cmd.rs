@@ -255,7 +255,8 @@ fn check_build_provenance(
     Check::pass(
         "build provenance",
         format!(
-            "assembled executable; manifest {}, lockfile {}, {} application(s), {} native crate(s)",
+            "assembled executable for {}; manifest {}, lockfile {}, {} application(s), {} native crate(s)",
+            build_info.rust_target,
             abbreviated_hash(&build_info.manifest_sha256),
             abbreviated_hash(&build_info.lockfile_sha256),
             bundled_apps.len(),
@@ -652,6 +653,7 @@ mod tests {
         );
         let info = dreamvm_resources::BuildInfo {
             runtime_profile: "minimal".into(),
+            rust_target: "x86_64-unknown-linux-gnu".into(),
             manifest_sha256: "aaaaaaaaaaaaaaaa".into(),
             lockfile_sha256: "bbbbbbbbbbbbbbbb".into(),
             applications: vec![],
@@ -665,6 +667,7 @@ mod tests {
         let check = check_build_provenance(&bundle, Some(&info));
         assert!(check.pass, "{}", check.reason);
         assert!(check.reason.contains("assembled executable"));
+        assert!(check.reason.contains("x86_64-unknown-linux-gnu"));
         assert!(check.reason.contains("1 native crate(s)"));
 
         let mut wrong_profile = info;

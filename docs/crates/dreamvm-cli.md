@@ -765,7 +765,7 @@ surface is still future work.
     checks the `erl` on `PATH`; this is a source-development/build check, not a
     runtime prerequisite.
 
-- **`dreamvm build [--manifest FILE] [--eject DIR]` (v0.8 E1).** The thin
+- **`dreamvm build [--manifest FILE] [--eject DIR] [--target TRIPLE]` (v0.8 E1).** The thin
   native-assembly generator (ADR 0032, `docs/rust-interop/07-assembly.md`).
   Reads a `dream.build.toml` manifest (a required `[runtime] profile`, optional
   ordered `[[beam_projects]]` / `[[applications]]`, and a `[native] crates`
@@ -778,7 +778,12 @@ surface is still future work.
   and stamps the selected runtime profile, ordered application provenance, and
   aggregate bundle identity in `dreamvm:build_info/0` via a generated
   `register_build_info` call. Shells
-  out to `cargo build --release`; never links cargo. Because the workspace is
+  out to `cargo build --release --target TRIPLE`; never links cargo. The target
+  defaults to Cargo's reported host triple and is always passed explicitly so
+  ambient Cargo configuration cannot redirect the artifact. Cargo's structured
+  build output supplies the completed executable path, including platform
+  suffixes. The chosen target is included in `dreamvm:build_info/0` and
+  crashdumps. Because the workspace is
   not published yet, distribution builds embed the DREAM + erly compilation
   sources and extract them under the generated crate's `.dreamvm/source`.
   The relative `dreamvm-cli` dependency makes `--eject` output portable across

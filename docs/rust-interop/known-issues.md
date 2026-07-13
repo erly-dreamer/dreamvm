@@ -72,9 +72,10 @@ embedded profile and assembled provenance without requiring the build checkout
 or external BEAM tools. The remaining issue is on the production side:
 
 `dreamvm build` drives host-installed Cargo, Mix, rebar3, and Gleam tools. It
-does not acquire pinned toolchains, isolate or replay their object caches, offer
-a locked offline mode, or select a Cargo target. `dream.build.lock` records the
-generated Cargo graph; each BEAM producer keeps its own native lock.
+does not acquire pinned toolchains, isolate or replay their object caches, or
+offer a locked offline mode. It can select an explicit Rust target, but
+`dream.build.lock` still records only the generated Cargo graph; each BEAM
+producer keeps its own native lock.
 
 The application bundle is an immutable production baseline. Loose `-pa`,
 `-pz`, `ERL_LIBS`, and configured code paths work separately, but the assembly

@@ -199,8 +199,8 @@ Current quality-of-life candidates:
   host-runtime before adding named distributed `DreamConfig` or an in-process
   local-cluster facade.
 - **Mixed-language assembly completion.** Add pinned toolchain acquisition,
-  isolated online/offline object reuse, a deliberate Cargo target interface,
-  and filesystem development overlays with defined precedence and reload
+  isolated online/offline object reuse, and filesystem development overlays
+  with defined precedence and reload
   invalidation. Prove explicit applications, Mix, rebar3, Gleam, and native
   Rust code together in one clean-copy executable with no build tools, caches,
   or loose application files available at runtime.

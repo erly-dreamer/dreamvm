@@ -10633,6 +10633,7 @@ pub fn write_crashdump_now(
         Some(bi) => dreamvm_logging::crashdump::BuildInfoSection {
             generated: true,
             runtime_profile: Some(bi.runtime_profile.clone()),
+            rust_target: Some(bi.rust_target.clone()),
             manifest_sha256: Some(bi.manifest_sha256.clone()),
             lockfile_sha256: Some(bi.lockfile_sha256.clone()),
             applications: bi
@@ -10659,6 +10660,7 @@ pub fn write_crashdump_now(
         None => dreamvm_logging::crashdump::BuildInfoSection {
             generated: false,
             runtime_profile: None,
+            rust_target: None,
             manifest_sha256: None,
             lockfile_sha256: None,
             applications: Vec::new(),

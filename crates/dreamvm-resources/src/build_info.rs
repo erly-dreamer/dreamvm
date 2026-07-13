@@ -1,9 +1,9 @@
 //! Process-wide provenance for a `dreamvm build` generated executable.
 //!
-//! The generated `main` records its runtime profile, manifest and lockfile
-//! hashes, ordered application payloads, and native crates before starting the
-//! CLI. `dreamvm:build_info/0` and crashdump capture read the same immutable
-//! record. Plain distribution binaries do not register one.
+//! The generated `main` records its runtime profile, Rust target, manifest and
+//! lockfile hashes, ordered application payloads, and native crates before
+//! starting the CLI. `dreamvm:build_info/0` and crashdump capture read the same
+//! immutable record. Plain distribution binaries do not register one.
 //!
 //! The registry is process-wide because it describes executable contents, not
 //! mutable VM state. First write wins.
@@ -44,6 +44,8 @@ pub struct ApplicationBuildInfo {
 pub struct BuildInfo {
     /// Runtime profile selected by the build manifest.
     pub runtime_profile: String,
+    /// Rust target triple selected for the assembled executable.
+    pub rust_target: String,
     /// SHA-256 (lowercase hex) of the `dream.build.toml` the binary was built
     /// from.
     pub manifest_sha256: String,
@@ -90,6 +92,7 @@ mod tests {
 
         set_build_info(BuildInfo {
             runtime_profile: "otp".into(),
+            rust_target: "x86_64-unknown-linux-gnu".into(),
             manifest_sha256: "aa".into(),
             lockfile_sha256: "bb".into(),
             applications: vec![ApplicationBuildInfo {
@@ -107,6 +110,7 @@ mod tests {
         let got = build_info().expect("stamped");
         assert_eq!(got.manifest_sha256, "aa");
         assert_eq!(got.runtime_profile, "otp");
+        assert_eq!(got.rust_target, "x86_64-unknown-linux-gnu");
         assert_eq!(got.lockfile_sha256, "bb");
         assert_eq!(got.applications[0].sha256, "app");
         assert_eq!(got.application_bundle_sha256.as_deref(), Some("bundle"));
@@ -122,6 +126,7 @@ mod tests {
         // call cannot rewrite the answer a running node gives.
         set_build_info(BuildInfo {
             runtime_profile: "minimal".into(),
+            rust_target: "aarch64-unknown-linux-musl".into(),
             manifest_sha256: "cc".into(),
             lockfile_sha256: "dd".into(),
             applications: vec![],

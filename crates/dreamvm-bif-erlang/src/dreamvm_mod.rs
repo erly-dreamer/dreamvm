@@ -171,6 +171,7 @@ pub fn bif_dreamvm_resource_info_1(type_name: Term) -> Result<Term, Exception> {
 /// ```erlang
 /// #{generated => true,
 ///   runtime_profile => <<"elixir">>,
+///   rust_target => <<"x86_64-unknown-linux-gnu">>,
 ///   manifest_sha256 => <<"...">>,
 ///   lockfile_sha256 => <<"...">>,
 ///   application_bundle_sha256 => <<"...">> | undefined,
@@ -189,6 +190,7 @@ pub fn bif_dreamvm_build_info_0() -> Result<Term, Exception> {
         None => vec![
             (atom("generated"), atom("false")),
             (atom("runtime_profile"), atom("undefined")),
+            (atom("rust_target"), atom("undefined")),
             (atom("manifest_sha256"), atom("undefined")),
             (atom("lockfile_sha256"), atom("undefined")),
             (atom("application_bundle_sha256"), atom("undefined")),
@@ -198,6 +200,7 @@ pub fn bif_dreamvm_build_info_0() -> Result<Term, Exception> {
         Some(info) => vec![
             (atom("generated"), atom("true")),
             (atom("runtime_profile"), binary(&info.runtime_profile)),
+            (atom("rust_target"), binary(&info.rust_target)),
             (atom("manifest_sha256"), binary(&info.manifest_sha256)),
             (atom("lockfile_sha256"), binary(&info.lockfile_sha256)),
             (
@@ -612,6 +615,7 @@ mod tests {
             map_get(&info, "manifest_sha256") == atom("undefined"),
             "no manifest hash without a manifest"
         );
+        assert_eq!(map_get(&info, "rust_target"), atom("undefined"));
         assert!(
             map_get(&info, "application_bundle_sha256") == atom("undefined"),
             "no application hash without embedded applications"

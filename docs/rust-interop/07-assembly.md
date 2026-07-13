@@ -55,9 +55,31 @@ dreamvm build \
   --output build/bin/my_app
 ```
 
-Without `--output`, the result is named `dreamvm` and written beside the build
-manifest. The build also writes `dream.build.lock` there. Commit that lockfile;
-it is the generated Cargo lock used to resolve later builds.
+Without `--output`, the result is written beside the build manifest using
+Cargo's executable name, normally `dreamvm` and `dreamvm.exe` or `dreamvm.wasm`
+where the target requires that suffix. The build also writes `dream.build.lock`
+there. Commit that lockfile; it is the generated Cargo lock used to resolve
+later builds.
+
+To build for another Rust target, pass its target triple:
+
+```console
+dreamvm build \
+  --manifest dream.build.toml \
+  --target x86_64-unknown-linux-musl \
+  --output build/bin/my_app
+```
+
+The target and a suitable linker must already be installed for the active Rust
+toolchain. When `--target` is omitted, DREAM reads Cargo's host triple and uses
+it explicitly; ambient Cargo target configuration does not silently change the
+output. Cargo reports the completed executable path, so platform suffixes such
+as `.exe` and `.wasm` do not have to be guessed by the builder.
+
+BEAM modules and application metadata are normally target-neutral. Native Rust
+crates are compiled for the selected target. Native libraries and executable
+ports inside BEAM application payloads remain unsupported because DREAM cannot
+yet verify and materialize matching target assets.
 
 The Mix producer runs these commands with `MIX_ENV=prod`:
 
@@ -264,18 +286,18 @@ through `dreamvm:build_info/0`:
   'io:format("~p~n", [dreamvm:build_info()]), halt(0).'
 ```
 
-The map reports the runtime profile, manifest and Cargo lock hashes, native
-crate source labels, ordered applications and their archive hashes, and the
-aggregate application-bundle hash. Plain distribution binaries report an
-unstamped build instead.
+The map reports the runtime profile, Rust target, manifest and Cargo lock
+hashes, native crate source labels, ordered applications and their archive
+hashes, and the aggregate application-bundle hash. Plain distribution binaries
+report an unstamped build instead.
 
 ## Current limitations
 
 - DREAM's crates and release binaries are not published yet, so assembly starts
   from a source-built distribution executable carrying the compilation bundle.
-- `dreamvm build` has no toolchain downloader, isolated object cache, locked
-  offline mode, or `--target` option. Cargo and each BEAM build tool use the
-  host environment and their native caches.
+- `dreamvm build` has no toolchain downloader, isolated object cache, or locked
+  offline mode. Cargo and each BEAM build tool use the host environment and
+  their native caches.
 - A single clean executable is covered separately for explicit applications,
   Mix, and a combined rebar3/Gleam graph. One acceptance case combining all
   producer kinds is still missing.

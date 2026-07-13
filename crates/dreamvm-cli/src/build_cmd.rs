@@ -730,11 +730,11 @@ pub fn generate_cargo_toml(
 /// lines, the `register_build_info` stamp, and the delegation to
 /// `dreamvm_cli::run()`.
 ///
-/// `manifest_sha256` / `lockfile_sha256` are computed by the orchestrator after
-/// the lockfile is resolved and threaded in here so the running binary reports
-/// its own provenance.
+/// The selected Rust target and the manifest and lockfile hashes are threaded
+/// in here so the running binary reports its own provenance.
 pub fn generate_main_rs(
     manifest: &BuildManifest,
+    rust_target: &str,
     manifest_sha256: &str,
     lockfile_sha256: &str,
     application_provenance: &[dreamvm_resources::ApplicationBuildInfo],
@@ -800,6 +800,7 @@ pub fn generate_main_rs(
          fn main() -> std::process::ExitCode {{\n\
          \x20   dreamvm_cli::register_build_info(dreamvm_cli::BuildInfo {{\n\
          \x20       runtime_profile: {runtime_profile:?}.to_string(),\n\
+         \x20       rust_target: {rust_target:?}.to_string(),\n\
          \x20       manifest_sha256: {manifest_sha256:?}.to_string(),\n\
          \x20       lockfile_sha256: {lockfile_sha256:?}.to_string(),\n\
          \x20       applications: vec![\n\
@@ -848,6 +849,25 @@ pub struct BuildArgs {
     /// `dreamvm` beside the build manifest.
     #[arg(long = "output", value_name = "FILE")]
     output: Option<PathBuf>,
+    /// Rust target triple for the assembled executable. The target and its
+    /// linker must already be installed for the active Rust toolchain.
+    #[arg(long = "target", value_name = "TRIPLE", value_parser = parse_target_triple)]
+    target: Option<String>,
+}
+
+fn parse_target_triple(value: &str) -> Result<String, String> {
+    if value.is_empty()
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        || value == "."
+        || value == ".."
+    {
+        return Err(format!(
+            "{value:?} is not a Rust target triple; use a name such as x86_64-unknown-linux-musl"
+        ));
+    }
+    Ok(value.to_string())
 }
 
 /// Run the `dreamvm build` subcommand.
@@ -897,6 +917,7 @@ pub fn run(args: BuildArgs) -> ExitCode {
         args.eject.as_deref(),
         &args.manifest,
         args.output.as_deref(),
+        args.target.as_deref(),
     ) {
         Ok(()) => ExitCode::from(EXIT_SUCCESS),
         Err(code) => ExitCode::from(code),
@@ -914,7 +935,9 @@ fn generate_and_build(
     eject: Option<&Path>,
     manifest_path: &Path,
     output: Option<&Path>,
+    target: Option<&str>,
 ) -> Result<(), u8> {
+    let target = resolve_rust_target(target)?;
     let manifest_dir = manifest_path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -993,6 +1016,7 @@ fn generate_and_build(
     let manifest_sha = sha256_hex(manifest_bytes);
     let placeholder = generate_main_rs(
         &effective_manifest,
+        &target,
         &manifest_sha,
         "pending",
         &application_bundle.applications,
@@ -1009,7 +1033,8 @@ fn generate_and_build(
     // `cargo fetch` resolves and writes the lock while preserving compatible
     // versions from the seed. `cargo generate-lockfile` would discard the seed
     // and silently upgrade the distribution's pinned dependency graph.
-    run_cargo(crate_dir.path(), &["fetch"])?;
+    let fetch_args = ["fetch", "--target", target.as_str()];
+    run_cargo(crate_dir.path(), &fetch_args)?;
 
     // Commit the resolved lockfile beside the manifest and hash it.
     let lockfile_src = crate_dir.path().join("Cargo.lock");
@@ -1026,6 +1051,7 @@ fn generate_and_build(
     // Phase 2: re-emit main.rs with both hashes now known, then build.
     let stamped = generate_main_rs(
         &effective_manifest,
+        &target,
         &manifest_sha,
         &lockfile_sha,
         &application_bundle.applications,
@@ -1035,15 +1061,10 @@ fn generate_and_build(
 
     // Pin the generated crate's target directory so a caller-level
     // CARGO_TARGET_DIR cannot move the artifact away from the path below.
-    run_cargo(
-        crate_dir.path(),
-        &["build", "--release", "--target-dir", "target"],
-    )?;
-
-    let built_binary = crate_dir.path().join("target/release/dreamvm");
+    let built_binary = run_cargo_build(crate_dir.path(), &target)?;
     let output = output
         .map(Path::to_path_buf)
-        .unwrap_or_else(|| manifest_output_path(manifest_path));
+        .unwrap_or_else(|| default_output_path(manifest_path, &built_binary));
     publish_artifact(&built_binary, &output)?;
 
     // Tier-A lint warn hook (E6, docs/rust-interop/13-lints.md): scan each
@@ -1059,6 +1080,51 @@ fn generate_and_build(
         committed_lock.display()
     );
     Ok(())
+}
+
+fn parse_cargo_host(output: &str) -> Option<&str> {
+    output
+        .lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .filter(|target| !target.is_empty())
+}
+
+fn default_output_path(manifest_path: &Path, built_binary: &Path) -> PathBuf {
+    let file_name = built_binary
+        .file_name()
+        .unwrap_or_else(|| std::ffi::OsStr::new("dreamvm"));
+    manifest_path.with_file_name(file_name)
+}
+
+fn resolve_rust_target(requested: Option<&str>) -> Result<String, u8> {
+    if let Some(target) = requested {
+        return Ok(target.to_string());
+    }
+
+    let output = std::process::Command::new("cargo").arg("-vV").output();
+    let output = match output {
+        Ok(output) if output.status.success() => output,
+        Ok(output) => {
+            eprintln!(
+                "dreamvm build: `cargo -vV` failed with {}; pass --target explicitly",
+                output.status
+            );
+            return Err(EXIT_BUILD_FAILED);
+        }
+        Err(error) => {
+            eprintln!("dreamvm build: cannot run `cargo -vV` to select the host target: {error}");
+            return Err(EXIT_BUILD_FAILED);
+        }
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_cargo_host(&stdout)
+        .map(str::to_string)
+        .ok_or_else(|| {
+            eprintln!(
+                "dreamvm build: `cargo -vV` did not report a host target; pass --target explicitly"
+            );
+            EXIT_BUILD_FAILED
+        })
 }
 
 fn validate_effective_application_identities(
@@ -1502,14 +1568,6 @@ fn enforce_application_file_size(path: &str, size: u64) -> std::io::Result<()> {
     Ok(())
 }
 
-fn manifest_output_path(manifest_path: &Path) -> PathBuf {
-    manifest_path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-        .join("dreamvm")
-}
-
 fn publish_artifact(built_binary: &Path, output: &Path) -> Result<(), u8> {
     let parent = output
         .parent()
@@ -1652,6 +1710,96 @@ fn run_cargo(dir: &Path, args: &[&str]) -> Result<(), u8> {
     }
 }
 
+/// Build the generated executable and return Cargo's reported artifact path.
+///
+/// Reading the `compiler-artifact` message avoids guessing platform suffixes
+/// such as `.exe` or `.wasm`, and remains correct for targets whose output
+/// layout differs from the host.
+fn run_cargo_build(dir: &Path, target: &str) -> Result<PathBuf, u8> {
+    use std::io::BufRead as _;
+    use std::process::Stdio;
+
+    let args = [
+        "build",
+        "--release",
+        "--target-dir",
+        "target",
+        "--target",
+        target,
+        "--message-format=json-render-diagnostics",
+    ];
+    let mut child = std::process::Command::new("cargo")
+        .args(args)
+        .current_dir(dir)
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|error| {
+            eprintln!(
+                "dreamvm build: cannot run `cargo build` (is the Rust toolchain installed?): {error}"
+            );
+            EXIT_BUILD_FAILED
+        })?;
+    let stdout = child
+        .stdout
+        .take()
+        .expect("piped cargo stdout must be available");
+    let mut executable = None;
+    for line in std::io::BufReader::new(stdout).lines() {
+        let line = line.map_err(|error| {
+            eprintln!("dreamvm build: cannot read Cargo build output: {error}");
+            EXIT_BUILD_FAILED
+        })?;
+        let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else {
+            println!("{line}");
+            continue;
+        };
+        match message.get("reason").and_then(serde_json::Value::as_str) {
+            Some("compiler-message") => {
+                if let Some(rendered) = message
+                    .get("message")
+                    .and_then(|message| message.get("rendered"))
+                    .and_then(serde_json::Value::as_str)
+                {
+                    eprint!("{rendered}");
+                }
+            }
+            Some("compiler-artifact") if is_generated_binary_artifact(&message) => {
+                executable = message
+                    .get("executable")
+                    .and_then(serde_json::Value::as_str)
+                    .map(PathBuf::from);
+            }
+            _ => {}
+        }
+    }
+    let status = child.wait().map_err(|error| {
+        eprintln!("dreamvm build: cannot wait for `cargo build`: {error}");
+        EXIT_BUILD_FAILED
+    })?;
+    if !status.success() {
+        eprintln!("dreamvm build: `cargo build --target {target}` failed with {status}");
+        return Err(EXIT_BUILD_FAILED);
+    }
+    executable.ok_or_else(|| {
+        eprintln!(
+            "dreamvm build: Cargo completed without reporting the generated dreamvm executable"
+        );
+        EXIT_BUILD_FAILED
+    })
+}
+
+fn is_generated_binary_artifact(message: &serde_json::Value) -> bool {
+    message.get("target").is_some_and(|target| {
+        target.get("name").and_then(serde_json::Value::as_str) == Some("dreamvm")
+            && target
+                .get("kind")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|kinds| kinds.iter().any(|kind| kind.as_str() == Some("bin")))
+    }) && message
+        .get("executable")
+        .is_some_and(|path| !path.is_null())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1708,6 +1856,92 @@ mod tests {
             }
             assert!(!dependency.contains("embedded-source"), "{dependency}");
         }
+    }
+
+    #[test]
+    fn build_target_is_a_triple_not_a_path() {
+        assert_eq!(
+            parse_target_triple("x86_64-unknown-linux-musl"),
+            Ok("x86_64-unknown-linux-musl".to_string())
+        );
+        assert_eq!(
+            parse_target_triple("thumbv8m.main-none-eabi"),
+            Ok("thumbv8m.main-none-eabi".to_string())
+        );
+        assert!(parse_target_triple("../target.json").is_err());
+        assert!(parse_target_triple("x86_64/unknown").is_err());
+        assert!(parse_target_triple("").is_err());
+    }
+
+    #[test]
+    fn cargo_artifact_message_identifies_the_generated_binary() {
+        let message = serde_json::json!({
+            "reason": "compiler-artifact",
+            "target": {"name": "dreamvm", "kind": ["bin"]},
+            "executable": "/tmp/generated/target/wasm32-wasip1/release/dreamvm.wasm"
+        });
+        assert!(is_generated_binary_artifact(&message));
+
+        let library = serde_json::json!({
+            "reason": "compiler-artifact",
+            "target": {"name": "dreamvm", "kind": ["lib"]},
+            "executable": null
+        });
+        assert!(!is_generated_binary_artifact(&library));
+    }
+
+    #[test]
+    fn default_output_keeps_the_targets_executable_suffix() {
+        let manifest = Path::new("/workspace/app/dream.build.toml");
+        assert_eq!(
+            default_output_path(manifest, Path::new("target/release/dreamvm")),
+            Path::new("/workspace/app/dreamvm")
+        );
+        assert_eq!(
+            default_output_path(manifest, Path::new("target/release/dreamvm.exe")),
+            Path::new("/workspace/app/dreamvm.exe")
+        );
+        assert_eq!(
+            default_output_path(manifest, Path::new("target/release/dreamvm.wasm")),
+            Path::new("/workspace/app/dreamvm.wasm")
+        );
+        assert_eq!(
+            default_output_path(
+                Path::new("dream.build.toml"),
+                Path::new("target/release/dreamvm")
+            ),
+            Path::new("dreamvm")
+        );
+    }
+
+    #[test]
+    fn cargo_verbose_version_reports_the_default_host_target() {
+        assert_eq!(
+            parse_cargo_host("cargo 1.94.0\nrelease: 1.94.0\nhost: x86_64-unknown-linux-gnu\n"),
+            Some("x86_64-unknown-linux-gnu")
+        );
+        assert_eq!(parse_cargo_host("cargo 1.94.0\n"), None);
+    }
+
+    #[test]
+    fn cargo_reports_the_completed_target_executable() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"artifact-probe\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[[bin]]\nname = \"dreamvm\"\npath = \"src/main.rs\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+
+        let target = resolve_rust_target(None).expect("Cargo reports its host target");
+        let executable = run_cargo_build(dir.path(), &target).expect("tiny binary builds");
+
+        assert!(executable.is_file(), "{}", executable.display());
+        assert_eq!(
+            executable.file_stem().and_then(std::ffi::OsStr::to_str),
+            Some("dreamvm")
+        );
     }
 
     #[test]
@@ -1944,7 +2178,7 @@ mod tests {
             "path:native/worker"
         );
 
-        let main = generate_main_rs(&manifest, "aa", "bb", &[], None);
+        let main = generate_main_rs(&manifest, "x86_64-unknown-linux-gnu", "aa", "bb", &[], None);
         assert!(main.contains("use local_worker as _;"));
     }
 
@@ -2104,7 +2338,7 @@ mod tests {
         .expect("generated Cargo.toml");
         std::fs::write(
             generated.join("src/main.rs"),
-            generate_main_rs(&manifest, "", "", &[], None),
+            generate_main_rs(&manifest, "x86_64-unknown-linux-gnu", "", "", &[], None),
         )
         .expect("generated main.rs");
 
@@ -2146,13 +2380,14 @@ mod tests {
     #[test]
     fn generated_main_links_natives_and_stamps_build_info() {
         let m = BuildManifest::parse(SAMPLE).unwrap();
-        let main = generate_main_rs(&m, "aa11", "bb22", &[], None);
+        let main = generate_main_rs(&m, "x86_64-unknown-linux-gnu", "aa11", "bb22", &[], None);
         // One link line per native crate, purely for its inventory registration.
         assert!(main.contains("use ex_tokenize_native as _;"));
         assert!(main.contains("use acme_hsm as _;"));
         // The provenance stamp carries the hashes and the source labels.
         assert!(main.contains("manifest_sha256: \"aa11\".to_string()"));
         assert!(main.contains("lockfile_sha256: \"bb22\".to_string()"));
+        assert!(main.contains("rust_target: \"x86_64-unknown-linux-gnu\".to_string()"));
         assert!(main.contains("applications: vec!["));
         assert!(main.contains("application_bundle_sha256: None"));
         assert!(main.contains(
@@ -2215,6 +2450,7 @@ mod tests {
         }];
         let main = generate_main_rs(
             &manifest,
+            "x86_64-unknown-linux-gnu",
             "manifest",
             "lock",
             &provenance,
@@ -2418,7 +2654,14 @@ mod tests {
         // Rust -- catches a stray brace / quote in the generator before the
         // (unsandboxable) real cargo build would.
         let m = BuildManifest::parse(SAMPLE).unwrap();
-        let main = generate_main_rs(&m, "aa", "bb", &[], Some("cc33"));
+        let main = generate_main_rs(
+            &m,
+            "x86_64-unknown-linux-gnu",
+            "aa",
+            "bb",
+            &[],
+            Some("cc33"),
+        );
         assert!(main.contains("application_bundle_sha256: Some(\"cc33\".to_string())"));
         syn::parse_file(&main).expect("generated main.rs must be valid Rust");
         let toml = generate_cargo_toml(
@@ -2442,18 +2685,6 @@ mod tests {
         assert_eq!(
             std::fs::read(output).expect("published binary"),
             b"assembled-dreamvm"
-        );
-    }
-
-    #[test]
-    fn default_output_lives_beside_the_manifest() {
-        assert_eq!(
-            manifest_output_path(Path::new("project/dream.build.toml")),
-            Path::new("project/dreamvm")
-        );
-        assert_eq!(
-            manifest_output_path(Path::new("dream.build.toml")),
-            Path::new("./dreamvm")
         );
     }
 
@@ -2481,7 +2712,7 @@ mod tests {
         .expect("write toml");
         std::fs::write(
             dir.join("src/main.rs"),
-            generate_main_rs(&manifest, "", "", &[], None),
+            generate_main_rs(&manifest, "x86_64-unknown-linux-gnu", "", "", &[], None),
         )
         .expect("write main");
 

@@ -128,6 +128,10 @@ becomes a priority.
 - `env_store` module: the VM-owned environment-variable table backing
   `os:getenv/{0,1,2}`, `os:putenv/2`, `os:unsetenv/1`, and the child-spawn base
   environment. See below.
+- `build_info` module: immutable, process-wide provenance for an assembled
+  executable. The generated composition root records the runtime profile, Rust
+  target, manifest and lock hashes, application archives, and native crates;
+  `dreamvm:build_info/0`, `doctor`, and crashdump capture read the same value.
 - `nif_resource` module (v0.7 NIF-3): the NIF resource lifecycle traits
   (`NifResource` counting marker + `OnOwnerDown` opt-in hook) and the
   `dreamvm:resource_info` type registry (`ResourceTypeInfo` + `inventory`,
