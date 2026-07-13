@@ -118,6 +118,19 @@ See the [complete source](../../examples/native-counter/src/main.rs) for a
 second request that reads the service state. The source is compiled and tested
 by `just gate`.
 
+The counter intentionally proves the smallest typed call, not a reason to add
+a VM. For the smallest example where the process model does useful work, run:
+
+```console
+cargo run --manifest-path examples/native-supervision/Cargo.toml
+```
+
+The [native supervision example](../../examples/native-supervision/) lets one
+async Rust worker fail after replying. A Rust-authored supervisor starts a new
+worker, and the next typed call reaches it through the same registered name.
+Tokio still executes the async body; DREAM supplies the mailbox identity,
+failure reason, restart policy, restart intensity, and shutdown behavior.
+
 ## Know what the handles own
 
 `Dream` owns one running local VM. By default it creates a Tokio runtime for

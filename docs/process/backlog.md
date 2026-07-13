@@ -224,9 +224,10 @@ Current quality-of-life candidates:
   control terms and shared binaries under realistic concurrency; replace the
   composed native-service estimate in `spikes/boundary-matrix/` with observed
   results rather than carrying its crossover forward.
-- A runnable `examples/` tree: the 11/12 coming-from guides' code as
-  COMPILED examples (guides that drift from the compiler are worse
-  than none; the 05 shutdown-example drift already bit once).
+- Finish compiling the coming-from guides' user journeys. The Rust path is
+  covered by the checked `native-counter`, `native-supervision`, and
+  `process-homes` examples; the Erlang/Elixir path still needs the same
+  executable treatment.
 - A native-crate starter template (cargo-generate or a `dreamvm new
   --native` subcommand) built from the `dreamvm build --eject` shape:
   manifest + lib skeleton + a Request protocol + a dreamvm-test test.

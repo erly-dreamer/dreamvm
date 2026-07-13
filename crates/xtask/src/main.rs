@@ -434,6 +434,7 @@ fn cmd_preflight() -> Result<(), String> {
                 "lint",
                 "--deny-lints",
                 "examples/native-counter/src",
+                "examples/native-supervision/src",
                 "examples/process-homes/src",
                 "examples/supervised-counter/native/counter/src",
                 "tests/external-consumers/native-sdk/src",
@@ -578,6 +579,9 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
     let example_manifest = root
         .workspace_root
         .join("examples/native-counter/Cargo.toml");
+    let native_supervision_manifest = root
+        .workspace_root
+        .join("examples/native-supervision/Cargo.toml");
     let process_homes_manifest = root
         .workspace_root
         .join("examples/process-homes/Cargo.toml");
@@ -675,6 +679,23 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
         ));
     }
 
+    let native_supervision = MetadataCommand::new()
+        .manifest_path(&native_supervision_manifest)
+        .no_deps()
+        .exec()
+        .map_err(|error| format!("could not read native-supervision metadata: {error}"))?;
+    let native_supervision_package = native_supervision
+        .packages
+        .iter()
+        .find(|package| package.name.as_str() == "dreamvm-native-supervision-example")
+        .ok_or_else(|| "examples must include dreamvm-native-supervision-example".to_owned())?;
+    let native_supervision_dependencies = dependencies(native_supervision_package);
+    if native_supervision_dependencies != expected_example {
+        return Err(format!(
+            "native-supervision must depend only on dreamvm-native; found {native_supervision_dependencies:?}"
+        ));
+    }
+
     let process_homes = MetadataCommand::new()
         .manifest_path(&process_homes_manifest)
         .no_deps()
@@ -713,6 +734,31 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
     if !archive_features.is_empty() {
         return Err(format!(
             "process-homes must not enable embedded runtime archives; found {archive_features:?}"
+        ));
+    }
+
+    let native_supervision_graph = MetadataCommand::new()
+        .manifest_path(&native_supervision_manifest)
+        .exec()
+        .map_err(|error| format!("could not resolve native-supervision graph: {error}"))?;
+    if native_supervision_graph
+        .packages
+        .iter()
+        .any(|package| package.name.as_str() == "dreamvm-cli")
+    {
+        return Err("native-supervision must not pull in dreamvm-cli".to_owned());
+    }
+    let native_supervision_archive_features = native_supervision_graph
+        .resolve
+        .as_ref()
+        .into_iter()
+        .flat_map(|resolve| &resolve.nodes)
+        .flat_map(|node| &node.features)
+        .filter(|feature| matches!(feature.as_str(), "embedded-otp" | "embedded-elixir"))
+        .collect::<Vec<_>>();
+    if !native_supervision_archive_features.is_empty() {
+        return Err(format!(
+            "native-supervision must not enable embedded runtime archives; found {native_supervision_archive_features:?}"
         ));
     }
 
@@ -775,6 +821,25 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
         return Err(format!(
             "native-counter example failed (exit {})",
             example_status.code().unwrap_or(-1)
+        ));
+    }
+
+    let native_supervision_status = Command::new("cargo")
+        .current_dir(&root.workspace_root)
+        .env("CARGO_TARGET_DIR", root.target_directory.as_str())
+        .args([
+            "test",
+            "--frozen",
+            "--manifest-path",
+            native_supervision_manifest.as_str(),
+            "--all-targets",
+        ])
+        .status()
+        .map_err(|error| format!("failed to run native-supervision example: {error}"))?;
+    if !native_supervision_status.success() {
+        return Err(format!(
+            "native-supervision example failed (exit {})",
+            native_supervision_status.code().unwrap_or(-1)
         ));
     }
 

@@ -38,6 +38,10 @@ It prints `count: 42`. The example has one production dependency,
 `dreamvm-native`, and is run by `just gate` as an external-shaped project. It
 does not require Erlang or Elixir at runtime.
 
+The [native supervision example](examples/native-supervision/) is the next
+Rust-only step. It restarts a failed async worker behind one registered name
+without loading an OTP runtime payload.
+
 Rust services can also be linked into a DREAM command-line binary and started
 from an Erlang or Elixir supervision tree. BEAM callers use ordinary
 `gen_server:call` messages; there is no second bridge protocol.

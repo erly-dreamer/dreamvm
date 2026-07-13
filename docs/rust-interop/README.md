@@ -23,6 +23,9 @@ The durable design commitments are small:
 
 - The [native counter example](../../examples/native-counter/) is the smallest
   complete typed service and is executed by `just gate`.
+- The [native supervision example](../../examples/native-supervision/) shows a
+  Rust-authored supervisor replace a failed async worker behind one registered
+  name, with no OTP runtime payload.
 - The [process homes example](../../examples/process-homes/) runs one job across
   fiber, async-task, and bounded-thread processes using only the public SDK.
 - The [supervised counter example](../../examples/supervised-counter/) assembles

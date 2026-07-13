@@ -1,0 +1,140 @@
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+    mpsc,
+};
+use std::time::Duration;
+
+use dreamvm_native::prelude::*;
+
+#[derive(Clone, Decode, Encode, Request)]
+#[term(tuple)]
+#[reply(Completed)]
+struct Run {
+    value: u64,
+}
+
+#[derive(Clone, Debug, Decode, Encode, PartialEq, Eq)]
+#[term(tuple)]
+struct Completed {
+    value: u64,
+    generation: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RunReport {
+    first: Completed,
+    after_restart: Completed,
+    shutdown: ShutdownOutcome,
+}
+
+fn atom(name: &str) -> Atom {
+    Atom::from_utf8(name.as_bytes()).expect("example names are valid atoms")
+}
+
+fn run() -> Result<RunReport, Box<dyn std::error::Error>> {
+    // This default config has no OTP bundle or filesystem code path. DREAM
+    // owns the Tokio runtime used by the async worker below.
+    let dream = Dream::start(DreamConfig::new())?;
+    let node = dream.node().clone();
+    let generations = Arc::new(AtomicU64::new(0));
+    let (started_tx, started_rx) = mpsc::channel();
+
+    let worker_node = node.clone();
+    let child_generations = Arc::clone(&generations);
+    let worker = Child::process(atom("job_worker"), move || {
+        // The supervisor calls this factory for the initial child and every
+        // restart. Each invocation must return a fresh FnOnce process body.
+        let generation = child_generations.fetch_add(1, Ordering::SeqCst) + 1;
+        let reply_node = worker_node.clone();
+        let started_tx = started_tx.clone();
+
+        ProcessSpec::async_task(atom("job_worker"), move |mut ctx| async move {
+            ctx.ready();
+            started_tx.send(generation).ok();
+
+            loop {
+                match ctx.recv::<Run>().await {
+                    Some(Delivery::Call { msg, from }) => {
+                        let _ = from.reply_via(
+                            &reply_node,
+                            Completed {
+                                value: msg.value * 2,
+                                generation,
+                            },
+                        );
+
+                        // Simulate one failed worker. A transient child restarts
+                        // after an abnormal exit, then remains alive normally.
+                        if generation == 1 {
+                            return Err(ExitReason::stop("simulated_failure".to_owned()));
+                        }
+                    }
+                    Some(_) => {}
+                    None => return Ok(()),
+                }
+            }
+        })
+        .init_timeout(Duration::from_secs(1))
+    })
+    .restart(RestartType::Transient);
+
+    let _supervisor = node.spawn_supervisor(
+        SupervisorSpec::new(RestartStrategy::OneForOne)
+            .named(atom("job_supervisor"))
+            .intensity(3, 60)
+            .child(worker),
+    )?;
+
+    assert_eq!(started_rx.recv_timeout(Duration::from_secs(1))?, 1);
+    let first = node.call_blocking(atom("job_worker"), Run { value: 21 })?;
+
+    // The registered name resolves to the replacement process. Callers do not
+    // need to learn its new pid or rebuild their channels after the failure.
+    assert_eq!(started_rx.recv_timeout(Duration::from_secs(1))?, 2);
+    let after_restart = node.call_blocking(atom("job_worker"), Run { value: 11 })?;
+
+    let shutdown = dream.stop();
+    Ok(RunReport {
+        first,
+        after_restart,
+        shutdown,
+    })
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let report = run()?;
+    println!(
+        "first worker: {} (generation {})",
+        report.first.value, report.first.generation
+    );
+    println!(
+        "after restart: {} (generation {})",
+        report.after_restart.value, report.after_restart.generation
+    );
+    println!("shutdown: {:?}", report.shutdown);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supervisor_restarts_the_failed_worker_behind_its_registered_name() {
+        assert_eq!(
+            run().expect("example runs"),
+            RunReport {
+                first: Completed {
+                    value: 42,
+                    generation: 1,
+                },
+                after_restart: Completed {
+                    value: 22,
+                    generation: 2,
+                },
+                shutdown: ShutdownOutcome::Drained,
+            }
+        );
+    }
+}
