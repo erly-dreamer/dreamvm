@@ -101,6 +101,10 @@ child processes. `System.cmd("mix", ...)` and Mix tasks that spawn another
 language tool therefore return to the same application binary even when only
 that one file was distributed. This uses a private temporary link directory;
 an explicitly empty BEAM environment disables the implicit `PATH` entry.
+Acceptance coverage exercises both a custom Mix alias that starts a second
+`mix` OS process and Mix's partitioned dependency compiler, with the host tool
+path removed. Child standard input, output, exit status, and executable
+discovery all stay inside the assembled application.
 
 `project` defaults to the manifest directory and `tool` defaults to `mix`.
 Both can be set explicitly:

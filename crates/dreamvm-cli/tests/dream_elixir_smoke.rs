@@ -1,4 +1,4 @@
-//! End-to-end smoke test for `dream elixir` (CB-3).
+//! End-to-end smoke test for `dreamvm elixir` (CB-3).
 //!
 //! DREAM consumes Elixir's own `elixir.beam` and app ebins on DREAM's VM
 //! (ADR 0012). The launcher assembles the same shape as the pinned
@@ -9,6 +9,7 @@
 //! visible contract by comparing stdout with the system Elixir on the same
 //! pinned install.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -77,6 +78,45 @@ fn run_bounded(mut cmd: Command, wall: Duration) -> Run {
     }
 }
 
+fn run_bounded_with_stdin(mut cmd: Command, input: &[u8], wall: Duration) -> Run {
+    let start = Instant::now();
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn bounded command");
+
+    child
+        .stdin
+        .take()
+        .expect("child stdin pipe")
+        .write_all(input)
+        .expect("write child stdin");
+
+    let mut timed_out = false;
+    loop {
+        match child.try_wait().expect("poll bounded command") {
+            Some(_) => break,
+            None if start.elapsed() >= wall => {
+                let _ = child.kill();
+                timed_out = true;
+                break;
+            }
+            None => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+
+    let out = child.wait_with_output().expect("collect bounded command");
+    Run {
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        code: out.status.code().unwrap_or(-1),
+        timed_out,
+        elapsed: start.elapsed(),
+    }
+}
+
 #[test]
 fn dream_elixir_eval_matches_system() {
     let (Some(otp_root), Some(elixir_root)) = (mise_otp_root(), mise_elixir_root()) else {
@@ -108,12 +148,88 @@ fn dream_elixir_eval_matches_system() {
 
     assert!(
         !dream.timed_out,
-        "dream elixir timed out after {:?}; stderr:\n{}",
+        "dreamvm elixir timed out after {:?}; stderr:\n{}",
         dream.elapsed, dream.stderr
     );
-    assert_eq!(dream.code, 0, "dream elixir stderr:\n{}", dream.stderr);
+    assert_eq!(dream.code, 0, "dreamvm elixir stderr:\n{}", dream.stderr);
     assert_eq!(
         dream.stdout, sys.stdout,
-        "dream elixir stdout must match system elixir on the same pinned install"
+        "dreamvm elixir stdout must match system elixir on the same pinned install"
+    );
+}
+
+#[test]
+fn dream_elixir_reads_piped_standard_input_like_system() {
+    let (Some(otp_root), Some(elixir_root)) = (mise_otp_root(), mise_elixir_root()) else {
+        eprintln!(
+            "skip: dream_elixir_reads_piped_standard_input_like_system requires mise OTP 29.0.1 + \
+             Elixir 1.20.0-rc.6-otp-29"
+        );
+        return;
+    };
+
+    let expression = r#"IO.write(inspect({IO.read(:stdio, 5), IO.gets(""), IO.gets("")}))"#;
+    let input = b"hello from a pipe\n";
+
+    let mut sys_cmd = Command::new(elixir_root.join("bin").join("elixir"));
+    sys_cmd.args(["-e", expression]);
+    let sys = run_bounded_with_stdin(sys_cmd, input, Duration::from_secs(10));
+    assert!(!sys.timed_out, "system elixir timed out");
+    assert_eq!(sys.code, 0, "system elixir stderr:\n{}", sys.stderr);
+
+    let mut dream_cmd = Command::new(dream_bin());
+    dream_cmd
+        .arg("elixir")
+        .args(["-e", expression])
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAM_ELIXIR_ROOT", &elixir_root)
+        .env("RUST_LOG", "off");
+    let dream = run_bounded_with_stdin(dream_cmd, input, Duration::from_secs(20));
+
+    assert!(
+        !dream.timed_out,
+        "dreamvm elixir timed out after {:?}; stderr:\n{}",
+        dream.elapsed, dream.stderr
+    );
+    assert_eq!(dream.code, 0, "dreamvm elixir stderr:\n{}", dream.stderr);
+    assert_eq!(
+        dream.stdout, sys.stdout,
+        "piped standard input must match the pinned Elixir runtime"
+    );
+}
+
+#[test]
+fn dream_erl_reads_a_piped_term_like_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: dream_erl_reads_a_piped_term_like_otp requires mise OTP 29.0.1");
+        return;
+    };
+
+    let expression = r#"io:format("~tp", [io:read("")]), halt()."#;
+    let input = b"{answer, 42}.\n";
+
+    let mut otp_cmd = Command::new(otp_root.join("bin").join("erl"));
+    otp_cmd.args(["-noshell", "-eval", expression]);
+    let otp = run_bounded_with_stdin(otp_cmd, input, Duration::from_secs(10));
+    assert!(!otp.timed_out, "OTP erl timed out");
+    assert_eq!(otp.code, 0, "OTP erl stderr:\n{}", otp.stderr);
+
+    let mut dream_cmd = Command::new(dream_bin());
+    dream_cmd
+        .arg("erl")
+        .args(["-noshell", "-eval", expression])
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("RUST_LOG", "off");
+    let dream = run_bounded_with_stdin(dream_cmd, input, Duration::from_secs(20));
+
+    assert!(
+        !dream.timed_out,
+        "dreamvm erl timed out after {:?}; stderr:\n{}",
+        dream.elapsed, dream.stderr
+    );
+    assert_eq!(dream.code, 0, "dreamvm erl stderr:\n{}", dream.stderr);
+    assert_eq!(
+        dream.stdout, otp.stdout,
+        "piped io:read/1 must match the pinned OTP runtime"
     );
 }

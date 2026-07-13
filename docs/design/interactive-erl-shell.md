@@ -46,6 +46,10 @@ A named DREAM node accepts an OTP client in the usual form:
 erl -name client@host -remsh dreamvm@host
 ```
 
+This example deliberately uses the stock OTP `erl` launcher: it demonstrates
+that DREAM is a compatible remote-shell target. Use `dreamvm erl` instead when
+the client should also run on DREAM, as shown in the next section.
+
 The target provides the registered `user` process and synchronous group-leader
 I/O protocol used by the remote shell. The real-PTY integration test
 `dream_remsh_target_pty.rs` proves prompt startup, evaluation, and history

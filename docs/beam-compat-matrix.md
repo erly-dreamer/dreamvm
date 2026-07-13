@@ -184,7 +184,7 @@ What a Phoenix-shaped program needs, and its current verified status.
 | Hot code reload | faithful | `code:purge/1` and `code:load_file/1` are exercised by acceptance tests |
 | `telemetry` events (Phoenix metrics, request logging) | faithful | Attach, attach-many, execute, detach, and handler delivery run end to end in telemetry probes and a Mix-project differential |
 | `file` write ops (Phoenix access log, static file cache) | partial | Common write, copy, compressed-file, and archive paths run over OTP `file` code backed by DREAM's native substrate; the complete option surface is not yet claimed |
-| `io` interactive / group-leader (IEx, mix tasks) | faithful | Real `user_drv`/`group`/`prim_tty` path with PTY differential coverage for Erlang and IEx shells; non-interactive launch modes deliberately select `dreamvm_user_io`. |
+| `io` interactive / group-leader (IEx, mix tasks) | faithful | Real `user_drv`/`group`/`prim_tty` path with PTY differential coverage for Erlang and IEx shells. Non-interactive launch modes select `dreamvm_user_io`, which carries ordinary `io_request` output and reads piped standard input with Erlang and Elixir differential coverage. |
 | `public_key` / X.509 parsing (custom cert handling) | partial | OTP `public_key` code runs over native crypto support; PEM/DER, signing, verification, PKIX, CSR, JWT/JOSE, and SSH certificate paths have differential coverage, while exotic algorithms remain bounded by the crypto matrix |
 | `gen_udp` (UDP application traffic) | partial | Native open, send, receive, close, and controlling-process paths carry end-to-end TFTP and socket differentials; the complete OTP option surface is not yet claimed |
 

@@ -1,6 +1,6 @@
-%% Minimal io_server used by DREAM's non-interactive launch modes.
+%% I/O server used by DREAM's non-interactive launch modes.
 %%
-%% Interactive `dream erl` and `dream iex` use OTP's `user_drv` + `group`
+%% Interactive `dreamvm erl` and `dreamvm iex` use OTP's `user_drv` + `group`
 %% stack over DREAM's native `prim_tty` implementation. `-noshell`, `-noinput`,
 %% and other no-TTY modes instead register this server as `user` and
 %% `standard_error`. Compat tools can then use the ordinary io_server protocol
@@ -17,8 +17,9 @@
 %%   - Opts:   `{io_request, From, ReplyAs, getopts}`
 %%             Return the stored opts or OTP defaults.
 %%   - Input:  `{io_request, From, ReplyAs, {get_line | get_chars | get_until, ...}}`
-%%             Reply `{io_reply, ReplyAs, eof}` because this server has no
-%%             input device.
+%%             Read from the VM process's standard-input pipe and preserve
+%%             unread bytes for the next request. Reply `eof` only after the
+%%             host pipe actually closes.
 %%   - Unknown: reply `{io_reply, ReplyAs, {error, request}}`.
 %%
 %% OTP source authority:
@@ -420,16 +421,25 @@ effective_terminal_mode(Mode, _IsTTY) -> Mode.
 
 %% Main receive loop. Opts is a proplist of current io_server options; Device
 %% is the host sink (`standard_io` -> stdout, `standard_error` -> stderr) every
-%% put_chars routes to.
+%% put_chars routes to. The stdout server opens `{fd, 0, 1}` lazily on its
+%% first input request. DREAM's fd-port implementation delivers the host stdin
+%% stream as `{Port, {data, Binary}}` followed by `{Port, eof}`. Deferring the
+%% open matters for one-shot commands: Tokio's stdin adapter uses a blocking
+%% reader that would otherwise keep a VM which never read stdin alive during
+%% runtime shutdown. The stderr server has no input side.
 -spec loop([{atom(), term()}], dreamvm_host_stdout | dreamvm_host_stderr) -> no_return().
 loop(Opts, Device) ->
+    {Input, Eof} = initial_input(Device),
+    loop(Opts, Device, Input, <<>>, Eof, []).
+
+loop(Opts, Device, Input, Buffer, Eof, Pending) ->
     receive
         %% -- output requests --------------------------------------------------
 
         {io_request, From, ReplyAs, {put_chars, _Encoding, Chars}} ->
             write_chars(Device, Chars, effective_encoding(Opts)),
             reply(From, ReplyAs, ok),
-            loop(Opts, Device);
+            loop(Opts, Device, Input, Buffer, Eof, Pending);
 
         {io_request, From, ReplyAs, {put_chars, _Encoding, Mod, Fun, Args}} ->
             try apply(Mod, Fun, Args) of
@@ -442,83 +452,193 @@ loop(Opts, Device) ->
                 _:_ ->
                     reply(From, ReplyAs, {error, request})
             end,
-            loop(Opts, Device);
+            loop(Opts, Device, Input, Buffer, Eof, Pending);
 
         %% BC with pre-R13: {put_chars, Chars} (latin1 implied)
         {io_request, From, ReplyAs, {put_chars, Chars}} ->
             write_chars(Device, Chars, effective_encoding(Opts)),
             reply(From, ReplyAs, ok),
-            loop(Opts, Device);
+            loop(Opts, Device, Input, Buffer, Eof, Pending);
 
         %% Batch requests
         {io_request, From, ReplyAs, {requests, Reqs}} ->
             NewOpts = handle_requests(Reqs, From, ReplyAs, Opts, Device),
-            loop(NewOpts, Device);
+            loop(NewOpts, Device, Input, Buffer, Eof, Pending);
 
         %% -- option requests --------------------------------------------------
 
         {io_request, From, ReplyAs, {setopts, NewOpts}} ->
             Merged = merge_opts(NewOpts, Opts),
             reply(From, ReplyAs, ok),
-            loop(Merged, Device);
+            loop(Merged, Device, Input, Buffer, Eof, Pending);
 
         {io_request, From, ReplyAs, getopts} ->
             reply(From, ReplyAs, Opts),
-            loop(Opts, Device);
+            loop(Opts, Device, Input, Buffer, Eof, Pending);
 
         %% -- geometry / terminal state ----------------------------------------
 
         {io_request, From, ReplyAs, {get_geometry, _What}} ->
             %% This server has no terminal dimensions.
             reply(From, ReplyAs, {error, enotsup}),
-            loop(Opts, Device);
+            loop(Opts, Device, Input, Buffer, Eof, Pending);
 
-        %% -- input requests (no input device: eof) ----------------------------
+        %% -- input requests ---------------------------------------------------
         %%
-        %% `eof` is the BEAM-standard response from a noshell io_server after
-        %% its input buffer is exhausted.
-        %%
-        %% OTP reference: `lib/kernel/src/group.erl` dumb/3 state: when
-        %% `shell =:= noshell` the group responds to get_line with eof after the
-        %% buffer is exhausted.
+        %% `io_lib` owns the same collection continuations OTP's `group` server
+        %% uses. A request remains queued until its collector returns `{stop,
+        %% Result, Rest}`; `Rest` becomes the next request's input buffer.
 
-        {io_request, From, ReplyAs, {get_line, _Encoding, _Prompt}} ->
-            reply(From, ReplyAs, eof),
-            loop(Opts, Device);
+        {io_request, From, ReplyAs, {get_line, Encoding, Prompt}} ->
+            write_chars(Device, Prompt, effective_encoding(Opts)),
+            {ReadyInput, ReadyEof} = ensure_input(Device, Input, Eof),
+            Request = {From, ReplyAs, get_line, Encoding, start,
+                       proplists:get_value(binary, Opts, false)},
+            {NewBuffer, NewPending} =
+                drive_input(Buffer, ReadyEof, Pending ++ [Request]),
+            loop(Opts, Device, ReadyInput, NewBuffer, ReadyEof, NewPending);
 
-        {io_request, From, ReplyAs, {get_chars, _Encoding, _Prompt, _N}} ->
-            reply(From, ReplyAs, eof),
-            loop(Opts, Device);
+        {io_request, From, ReplyAs, {get_chars, Encoding, Prompt, N}} ->
+            write_chars(Device, Prompt, effective_encoding(Opts)),
+            {ReadyInput, ReadyEof} = ensure_input(Device, Input, Eof),
+            Request = {From, ReplyAs, {get_chars, N}, Encoding, start,
+                       proplists:get_value(binary, Opts, false)},
+            {NewBuffer, NewPending} =
+                drive_input(Buffer, ReadyEof, Pending ++ [Request]),
+            loop(Opts, Device, ReadyInput, NewBuffer, ReadyEof, NewPending);
 
-        {io_request, From, ReplyAs, {get_until, _Encoding, _Prompt, _M, _F, _As}} ->
-            reply(From, ReplyAs, eof),
-            loop(Opts, Device);
+        {io_request, From, ReplyAs, {get_until, Encoding, Prompt, M, F, As}} ->
+            write_chars(Device, Prompt, effective_encoding(Opts)),
+            {ReadyInput, ReadyEof} = ensure_input(Device, Input, Eof),
+            Request = {From, ReplyAs, {get_until, M, F, As}, Encoding, start,
+                       proplists:get_value(binary, Opts, false)},
+            {NewBuffer, NewPending} =
+                drive_input(Buffer, ReadyEof, Pending ++ [Request]),
+            loop(Opts, Device, ReadyInput, NewBuffer, ReadyEof, NewPending);
 
         {io_request, From, ReplyAs, {get_password, _Encoding}} ->
-            reply(From, ReplyAs, eof),
-            loop(Opts, Device);
+            %% OTP's noshell group cannot disable echo for a password read.
+            reply(From, ReplyAs, {error, enotsup}),
+            loop(Opts, Device, Input, Buffer, Eof, Pending);
+
+        %% -- host stdin port --------------------------------------------------
+
+        {Input, {data, Bytes}} when is_port(Input), is_binary(Bytes) ->
+            Appended = append_input(Buffer, Bytes),
+            {NewBuffer, NewPending} = drive_input(Appended, Eof, Pending),
+            loop(Opts, Device, Input, NewBuffer, Eof, NewPending);
+
+        {Input, eof} when is_port(Input) ->
+            {NewBuffer, NewPending} = drive_input(Buffer, true, Pending),
+            loop(Opts, Device, Input, NewBuffer, true, NewPending);
 
         %% -- unknown request --------------------------------------------------
 
         {io_request, From, ReplyAs, _Unknown} ->
             reply(From, ReplyAs, {error, request}),
-            loop(Opts, Device);
+            loop(Opts, Device, Input, Buffer, Eof, Pending);
 
         %% -- EXIT from a linked process ---------------------------------------
 
         {'EXIT', _Pid, normal} ->
-            loop(Opts, Device);
+            loop(Opts, Device, Input, Buffer, Eof, Pending);
         {'EXIT', _Pid, _Reason} ->
             %% On abnormal linked-process exit, stay up. `user` outlives
             %% individual shell processes. OTP's user_drv restarts the group;
             %% our stub just keeps running.
-            loop(Opts, Device);
+            loop(Opts, Device, Input, Buffer, Eof, Pending);
 
         %% -- anything else: discard ------------------------------------------
 
         _Other ->
-            loop(Opts, Device)
+            loop(Opts, Device, Input, Buffer, Eof, Pending)
     end.
+
+initial_input(dreamvm_host_stdout) -> {none, false};
+initial_input(dreamvm_host_stderr) -> {none, true}.
+
+%% Open the process's stdin/stdout fd pair on demand from inside the `user`
+%% server so it owns the port and receives its data messages. `eof` keeps the
+%% port alive long enough to deliver an explicit EOF event instead of taking
+%% the io_server down. If no fd port can be opened, preserve the ordinary
+%% closed-input contract.
+ensure_input(dreamvm_host_stdout, none, false) ->
+    try {open_port({fd, 0, 1}, [binary, eof]), false}
+    catch _:_ -> {none, true}
+    end;
+ensure_input(_Device, Input, Eof) ->
+    {Input, Eof}.
+
+append_input(<<>>, Bytes) ->
+    Bytes;
+append_input(Buffer, Bytes) when is_binary(Buffer) ->
+    <<Buffer/binary, Bytes/binary>>;
+append_input(Buffer, Bytes) when is_list(Buffer) ->
+    Buffer ++ unicode:characters_to_list(Bytes, utf8);
+append_input(eof, _Bytes) ->
+    eof.
+
+%% Run queued input requests against the bytes currently available. A
+%% collector continuation stays at the head of the queue until more port data
+%% arrives. When the port has closed, feed it `eof` once so a partial final line
+%% is returned before later reads observe EOF.
+drive_input(Buffer, _Eof, []) ->
+    {Buffer, []};
+drive_input(Buffer, Eof,
+            [{From, ReplyAs, Kind, Encoding, Cont, BinaryMode} = Request | Rest]) ->
+    case input_chunk(Buffer, Eof, BinaryMode) of
+        wait ->
+            {Buffer, [Request | Rest]};
+        {Data, Empty} ->
+            case collect_input(Kind, Cont, Data, Encoding) of
+                {stop, Result, Remaining} ->
+                    reply(From, ReplyAs, Result),
+                    drive_input(normalize_rest(Remaining, Empty), Eof, Rest);
+                NewCont ->
+                    Updated = {From, ReplyAs, Kind, Encoding, NewCont, BinaryMode},
+                    %% At true EOF, immediately give the continuation the EOF
+                    %% marker. Otherwise wait for the next fd-port data event.
+                    case Eof of
+                        true -> drive_input(Empty, true, [Updated | Rest]);
+                        false -> {Empty, [Updated | Rest]}
+                    end
+            end
+    end.
+
+input_chunk(<<>>, false, _BinaryMode) ->
+    wait;
+input_chunk([], false, _BinaryMode) ->
+    wait;
+input_chunk(<<>>, true, _BinaryMode) ->
+    {eof, <<>>};
+input_chunk([], true, _BinaryMode) ->
+    {eof, []};
+input_chunk(eof, _Eof, _BinaryMode) ->
+    {eof, eof};
+input_chunk(Buffer, _Eof, true) ->
+    {to_binary(Buffer), <<>>};
+input_chunk(Buffer, _Eof, false) ->
+    {to_list(Buffer), []}.
+
+collect_input(get_line, Cont, Data, Encoding) ->
+    io_lib:collect_line(Cont, Data, Encoding, []);
+collect_input({get_chars, N}, Cont, Data, Encoding) ->
+    io_lib:collect_chars(Cont, Data, Encoding, N);
+collect_input({get_until, M, F, As}, Cont, Data, Encoding) ->
+    io_lib:get_until(Cont, Data, Encoding, {M, F, As}).
+
+normalize_rest(eof, _Empty) -> eof;
+normalize_rest(<<>>, Empty) -> Empty;
+normalize_rest([], Empty) -> Empty;
+normalize_rest(Rest, _Empty) -> Rest.
+
+to_binary(Bin) when is_binary(Bin) -> Bin;
+to_binary(List) when is_list(List) -> unicode:characters_to_binary(List, unicode, utf8);
+to_binary(eof) -> eof.
+
+to_list(List) when is_list(List) -> List;
+to_list(Bin) when is_binary(Bin) -> unicode:characters_to_list(Bin, utf8);
+to_list(eof) -> eof.
 
 %% Walk a `{requests, Reqs}` batch. Each sub-request is applied in order.
 %% OTP's group.erl::putc_requests/4 sends all but the last with `undefined`

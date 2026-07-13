@@ -96,6 +96,54 @@ end
     marker
 }
 
+fn write_partition_project(project: &Path) {
+    std::fs::create_dir_all(project).expect("create partition project");
+    std::fs::write(
+        project.join("mix.exs"),
+        r#"defmodule PartitionProbe.MixProject do
+  use Mix.Project
+
+  def project do
+    [
+      app: :partition_probe,
+      version: "0.1.0",
+      elixir: ">= 1.20.0-rc.0",
+      deps: [
+        {:dep_one, path: "deps/dep_one"},
+        {:dep_two, path: "deps/dep_two"}
+      ]
+    ]
+  end
+end
+"#,
+    )
+    .expect("write partition root project");
+
+    for (app, module) in [("dep_one", "DepOne"), ("dep_two", "DepTwo")] {
+        let root = project.join("deps").join(app);
+        std::fs::create_dir_all(root.join("lib")).expect("create partition dependency");
+        std::fs::write(
+            root.join("mix.exs"),
+            format!(
+                r#"defmodule {module}.MixProject do
+  use Mix.Project
+
+  def project do
+    [app: :{app}, version: "0.1.0", elixir: ">= 1.20.0-rc.0"]
+  end
+end
+"#
+            ),
+        )
+        .expect("write partition dependency project");
+        std::fs::write(
+            root.join("lib").join(format!("{app}.ex")),
+            format!("defmodule {module} do\n  def ready?, do: true\nend\n"),
+        )
+        .expect("write partition dependency module");
+    }
+}
+
 fn generated_mix(binary: &Path, project: &Path, empty_path: &Path) -> assert_cmd::Command {
     let mut command = assert_cmd::Command::new(binary);
     command
@@ -114,7 +162,7 @@ fn generated_mix(binary: &Path, project: &Path, empty_path: &Path) -> assert_cmd
 #[cfg(unix)]
 #[test]
 #[ignore = "assembles an Elixir application and boots nested Mix runtimes"]
-fn generated_application_routes_a_mix_alias_child_to_itself() {
+fn generated_application_routes_mix_child_processes_to_itself() {
     let (_build_workspace, built) = build_elixir_application();
     let runtime = tempdir("child-tools-runtime");
     let binary = runtime.join("dreamvm");
@@ -161,4 +209,42 @@ fn generated_application_routes_a_mix_alias_child_to_itself() {
         std::fs::canonicalize(&binary).expect("resolve generated application"),
         "child Mix escaped to another executable"
     );
+
+    let partition_project = runtime.join("partition-project");
+    write_partition_project(&partition_project);
+    let partition = generated_mix(&binary, &partition_project, &empty_path)
+        .args(["deps.compile", "--force"])
+        .env("MIX_OS_DEPS_COMPILE_PARTITION_COUNT", "2")
+        .output()
+        .expect("run partitioned dependency compilation");
+    assert!(
+        partition.status.success(),
+        "partitioned dependency compilation failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&partition.stdout),
+        String::from_utf8_lossy(&partition.stderr)
+    );
+    let partition_output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&partition.stdout),
+        String::from_utf8_lossy(&partition.stderr)
+    );
+    assert!(
+        partition_output.contains("running across 2 OS processes"),
+        "Mix did not use its OS-partition compiler:\n{partition_output}"
+    );
+    for (app, module) in [
+        ("dep_one", "Elixir.DepOne.beam"),
+        ("dep_two", "Elixir.DepTwo.beam"),
+    ] {
+        let beam = partition_project
+            .join("_build/dev/lib")
+            .join(app)
+            .join("ebin")
+            .join(module);
+        assert!(
+            beam.is_file(),
+            "partitioned Mix did not compile {app}: {}",
+            beam.display()
+        );
+    }
 }

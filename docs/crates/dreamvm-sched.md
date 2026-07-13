@@ -1561,12 +1561,17 @@ reduction-accounting cluster (see the K3 deferral below).
     -- the GL is left unset so the self-fallback (-> stdout fast path) holds;
     the daemon's `register_kernel_io_processes` runs that bring-up *before*
     dispatching `-run`/`-s`, mirroring OTP's io-server-before-`-run` boot order.
-    The headless io server itself is `dreamvm_user_io` (a `Scheduler::new`
+    The no-TTY io server itself is `dreamvm_user_io` (a `Scheduler::new`
     fixture): its `reply/3` sends `{io_reply, ReplyAs, Reply}` to the **caller
     pid `From`** (not the ref tag `ReplyAs`), matching OTP `group:io_reply/3`,
     so `ProcessTable::send_with_token`'s `io_reply_waiters` interception fills
     the caller's trap slot (a reply to the bare ref routes through the alias
     table, misses the waiter, and is dropped -- the second half of the wedge).
+    Its stdout-side server opens the host stdin fd lazily on the first input
+    request, buffers unread bytes across `get_line`, `get_chars`, and
+    `get_until`, and reports EOF only after the fd port closes. Lazy open keeps
+    one-shot Mix and Elixir commands which never read stdin from retaining a
+    blocking host reader during runtime shutdown.
     Regression tests: `boot_executor::tests::boot_process_group_leader_is_user`,
     `boot_process_child_io_format_does_not_wedge_under_user_gl`,
     `kernel_io_bring_up_boot_succeeds_with_no_user_yet`.
