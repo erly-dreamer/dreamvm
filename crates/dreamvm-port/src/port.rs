@@ -509,18 +509,17 @@ pub struct Port {
     /// Whether the port has been marked as closed (eof or explicit close).
     pub closed: bool,
 
-    /// Count of bytes the port has delivered up to Erlang -- data read from
-    /// the child's stdout/stderr and forwarded to the owner. Surfaced by
+    /// Count of bytes read from the child's stdout/stderr. Surfaced by
     /// `port_info(P, input)`.
     ///
     /// Shared with the stdout/stderr reader tokio tasks via `Arc` so they can
     /// accumulate from a background context. OTP: `prt->bytes_in`, incremented
-    /// in `deliver_read_message` by the delivered data length
-    /// (`erts/emulator/beam/io.c` line 6344; read by `erl_bif_info.c` line
-    /// 3787, the `am_input` arm).
+    /// in the driver-output path and read by `erl_bif_info.c`'s `am_input`
+    /// arm. In line mode this is the raw byte count, including delimiters that
+    /// are stripped from delivered line units.
     ///
-    /// Counts data-payload bytes only. For a spawn port in raw mode OTP's
-    /// `hlen` (packet-header length) is 0, so this matches `prt->bytes_in`.
+    /// Packet headers are excluded; raw and packet modes count delivered data
+    /// bytes, while line mode counts the raw bytes entering the line buffer.
     pub bytes_in: Arc<AtomicU64>,
 
     /// Count of bytes Erlang has output to the port -- data written to the
@@ -663,7 +662,8 @@ impl Port {
                             // both descriptors to clones of one pipe writer so
                             // their byte ordering and framing are genuinely one
                             // stream, rather than racing two reader tasks.
-                            let (parent_data, child_data) = rustix::pipe::pipe()?;
+                            let (parent_data, child_data) =
+                                rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)?;
                             let child_stderr = child_data.as_fd().try_clone_to_owned()?;
                             cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
                             cmd.fd_mappings(vec![
@@ -728,7 +728,8 @@ impl Port {
                     cmd.stderr(Stdio::inherit());
                     let mut mappings = Vec::with_capacity(2);
                     if config.direction.writes() {
-                        let (child_commands, parent_commands) = rustix::pipe::pipe()?;
+                        let (child_commands, parent_commands) =
+                            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)?;
                         mappings.push(FdMapping {
                             parent_fd: child_commands,
                             child_fd: 3,
@@ -736,7 +737,8 @@ impl Port {
                         mapped_stdin = Some(Box::new(Sender::from_owned_fd(parent_commands)?));
                     }
                     if config.direction.reads() {
-                        let (parent_data, child_data) = rustix::pipe::pipe()?;
+                        let (parent_data, child_data) =
+                            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)?;
                         mappings.push(FdMapping {
                             parent_fd: child_data,
                             child_fd: 4,
@@ -842,13 +844,14 @@ impl Port {
         //
         // The task applies the packet framing mode and:
         // 1. Reads stdout into Data messages (framed per `config.packet`).
-        // 2. After EOF, awaits child.wait() and conditionally emits ExitStatus
-        //    (only when the `exit_status` open_port option was set).
-        // 3. On EOF, with the `eof` (soft-eof) option emits `Eof` and the port
+        // 2. With `exit_status`, awaits child.wait() and emits ExitStatus.
+        //    Without it, pipe EOF is reported before the child exits.
+        // 3. With the `eof` (soft-eof) option emits `Eof` and the port
         //    stays open; without it emits `Exit(Normal)` -- the port-exit
         //    signal the scheduler delivers to the owner and then terminates the
         //    port. `exit_status` and the exit signal are independent: with
         //    `exit_status` the `ExitStatus` message precedes the `Exit` signal.
+        // 4. Reaps a child that was not already awaited for `exit_status`.
         //
         // OTP: `erts/emulator/beam/io.c` `deliver_read_message` line 3353;
         // `driver_failure_eof` / `erts_deliver_port_exit` for the EOF signal.
@@ -865,7 +868,7 @@ impl Port {
             let pending_for_task = Arc::clone(&signals.pending_messages);
             let io_accounting_for_task = Arc::clone(&signals.io_accounting);
             handle.spawn(async move {
-                let eof = read_stdout_framed(
+                let Some(deferred) = read_stdout_framed(
                     stdout,
                     packet_mode,
                     &tx,
@@ -874,40 +877,59 @@ impl Port {
                     &pending_for_task,
                     &io_accounting_for_task,
                 )
-                .await;
-                if eof {
-                    // Stdout is at EOF.  Reap the child to capture exit status
-                    // and avoid zombies, regardless of options.
+                .await
+                else {
+                    return;
+                };
+
+                // OTP waits for the process only when it needs an exit status.
+                // Otherwise EOF belongs to the data pipe and is delivered
+                // immediately even if the child keeps running.
+                // `sys_drivers.c::port_inp_failure` represents this with
+                // `dd->alive == 1` only for an exit-status port.
+                if want_exit_status {
                     let exit_code = match child_for_task.wait().await {
-                        Ok(status) => status.code().unwrap_or(-1),
+                        Ok(status) => port_exit_status(status),
                         Err(_) => -1,
                     };
-                    if want_exit_status && tx.send(PortMessage::ExitStatus(exit_code)).await.is_ok()
-                    {
+                    if tx.send(PortMessage::ExitStatus(exit_code)).await.is_ok() {
                         note_message_pending(&pending_for_task, &notify_for_task);
                     }
-                    if want_eof {
-                        // `eof` (soft-eof) option: deliver the `{Port, eof}`
-                        // message and suppress the port-exit signal. OTP:
-                        // `driver_failure_term` with the `SOFT_EOF` state flag
-                        // delivers `am_eof` and does *not* call
-                        // `erts_deliver_port_exit` (`io.c` line 3955).
-                        if tx.send(PortMessage::Eof).await.is_ok() {
-                            note_message_pending(&pending_for_task, &notify_for_task);
-                        }
-                    } else {
-                        // No `eof` option: the port terminates on EOF and the
-                        // owner receives a port-exit signal with reason
-                        // `normal`. This fires regardless of the `exit_status`
-                        // option (which only *adds* the `{Port, {exit_status,
-                        // N}}` message ahead of the signal). OTP:
-                        // `driver_failure_eof` -> `driver_failure_term(ix, NIL,
-                        // 1)` -> `erts_deliver_port_exit(prt, prt->common.id,
-                        // am_normal, 0, 0)` (`io.c` lines 7213, 7268).
-                        if tx.send(PortMessage::Exit(ExitReason::Normal)).await.is_ok() {
-                            note_message_pending(&pending_for_task, &notify_for_task);
-                        }
+                }
+
+                // OTP flushes a line buffer from driver_failure_eof, after an
+                // optional exit-status report and before EOF / port exit.
+                for message in deferred {
+                    if tx.send(message).await.is_err() {
+                        return;
                     }
+                    note_message_pending(&pending_for_task, &notify_for_task);
+                }
+
+                if want_eof {
+                    // `eof` (soft-eof) option: deliver the `{Port, eof}`
+                    // message and suppress the port-exit signal. OTP:
+                    // `driver_failure_term` with the `SOFT_EOF` state flag
+                    // delivers `am_eof` and does *not* call
+                    // `erts_deliver_port_exit` (`io.c` line 3955).
+                    if tx.send(PortMessage::Eof).await.is_ok() {
+                        note_message_pending(&pending_for_task, &notify_for_task);
+                    }
+                } else {
+                    // No `eof` option: the port terminates on EOF and the
+                    // owner receives a port-exit signal with reason `normal`.
+                    if tx.send(PortMessage::Exit(ExitReason::Normal)).await.is_ok() {
+                        note_message_pending(&pending_for_task, &notify_for_task);
+                    }
+                }
+
+                if !want_exit_status {
+                    // End the delivery task now. Reaping remains detached so
+                    // the queued EOF / exit is observable while the child is
+                    // still alive.
+                    drop(tokio::spawn(async move {
+                        let _ = child_for_task.wait().await;
+                    }));
                 }
             });
 
@@ -1054,7 +1076,7 @@ impl Port {
         let pending_for_task = Arc::clone(&signals.pending_messages);
         let io_accounting_for_task = Arc::clone(&signals.io_accounting);
         handle.spawn(async move {
-            let eof = read_stdout_framed(
+            let Some(deferred) = read_stdout_framed(
                 read,
                 packet_mode,
                 &tx,
@@ -1063,15 +1085,22 @@ impl Port {
                 &pending_for_task,
                 &io_accounting_for_task,
             )
-            .await;
-            if eof {
-                if want_eof {
-                    if tx.send(PortMessage::Eof).await.is_ok() {
-                        note_message_pending(&pending_for_task, &notify_for_task);
-                    }
-                } else if tx.send(PortMessage::Exit(ExitReason::Normal)).await.is_ok() {
+            .await
+            else {
+                return;
+            };
+            for message in deferred {
+                if tx.send(message).await.is_err() {
+                    return;
+                }
+                note_message_pending(&pending_for_task, &notify_for_task);
+            }
+            if want_eof {
+                if tx.send(PortMessage::Eof).await.is_ok() {
                     note_message_pending(&pending_for_task, &notify_for_task);
                 }
+            } else if tx.send(PortMessage::Exit(ExitReason::Normal)).await.is_ok() {
+                note_message_pending(&pending_for_task, &notify_for_task);
             }
         });
 
@@ -1476,10 +1505,10 @@ fn frame_packet_output(mode: PacketMode, payload: &[u8]) -> Result<Vec<u8>, Exce
 /// scheduler's idle-park path wakes immediately on new port data instead of
 /// sleeping until the next timer deadline.
 ///
-/// Returns `true` when stdout reaches EOF (normal path); returns `false` if
-/// the channel was closed (receiver dropped, meaning the port was closed
-/// before EOF -- the caller should not reap the child or emit exit messages
-/// in that case).
+/// Returns `Some(deferred)` when stdout reaches EOF. Line mode defers its final
+/// `noeol` units so the coordinator can place them after an optional exit
+/// status and before EOF / port exit, matching OTP. Returns `None` if the
+/// channel was closed before EOF.
 ///
 /// OTP: `erts/emulator/beam/io.c` `read_port` and
 /// `deliver_read_message` -- the packet mode is applied before
@@ -1493,55 +1522,51 @@ async fn read_stdout_framed<R: AsyncRead + Unpin>(
     bytes_in: &AtomicU64,
     pending_messages: &AtomicUsize,
     io_accounting: &IoAccounting,
-) -> bool {
+) -> Option<Vec<PortMessage>> {
     match mode {
-        PacketMode::Raw => {
-            read_raw(
-                stdout,
-                tx,
-                notify,
-                bytes_in,
-                pending_messages,
-                io_accounting,
-            )
-            .await
-        }
-        PacketMode::N1 => {
-            read_n_byte_prefix(
-                stdout,
-                tx,
-                notify,
-                bytes_in,
-                pending_messages,
-                io_accounting,
-                1,
-            )
-            .await
-        }
-        PacketMode::N2 => {
-            read_n_byte_prefix(
-                stdout,
-                tx,
-                notify,
-                bytes_in,
-                pending_messages,
-                io_accounting,
-                2,
-            )
-            .await
-        }
-        PacketMode::N4 => {
-            read_n_byte_prefix(
-                stdout,
-                tx,
-                notify,
-                bytes_in,
-                pending_messages,
-                io_accounting,
-                4,
-            )
-            .await
-        }
+        PacketMode::Raw => read_raw(
+            stdout,
+            tx,
+            notify,
+            bytes_in,
+            pending_messages,
+            io_accounting,
+        )
+        .await
+        .then(Vec::new),
+        PacketMode::N1 => read_n_byte_prefix(
+            stdout,
+            tx,
+            notify,
+            bytes_in,
+            pending_messages,
+            io_accounting,
+            1,
+        )
+        .await
+        .then(Vec::new),
+        PacketMode::N2 => read_n_byte_prefix(
+            stdout,
+            tx,
+            notify,
+            bytes_in,
+            pending_messages,
+            io_accounting,
+            2,
+        )
+        .await
+        .then(Vec::new),
+        PacketMode::N4 => read_n_byte_prefix(
+            stdout,
+            tx,
+            notify,
+            bytes_in,
+            pending_messages,
+            io_accounting,
+            4,
+        )
+        .await
+        .then(Vec::new),
         PacketMode::Line(max) => {
             read_lines(
                 stdout,
@@ -1668,7 +1693,7 @@ async fn read_lines<R: AsyncRead + Unpin>(
     pending_messages: &AtomicUsize,
     io_accounting: &IoAccounting,
     max: usize,
-) -> bool {
+) -> Option<Vec<PortMessage>> {
     // `pending` accumulates bytes of the current (not-yet-terminated) line.
     let mut pending: Vec<u8> = Vec::new();
     // `cr_held` is set when the previous byte was a `\r` that has not yet been
@@ -1677,57 +1702,50 @@ async fn read_lines<R: AsyncRead + Unpin>(
     let mut cr_held = false;
     let mut buf = vec![0u8; 4096];
 
-    // Emit a single LineData unit, accounting for its bytes. Returns `false`
-    // if the receiver was dropped (port closed before EOF).
+    // Emit one complete line/chunk. Input accounting happens on the raw read:
+    // OTP counts delimiters and buffered bytes even though line messages omit
+    // the newline and CR in CRLF.
     async fn emit(
         tx: &mpsc::Sender<PortMessage>,
         notify: &Notify,
-        bytes_in: &AtomicU64,
         pending_messages: &AtomicUsize,
-        io_accounting: &IoAccounting,
         bytes: Vec<u8>,
         eol: bool,
     ) -> bool {
-        let len = bytes.len();
         if tx.send(PortMessage::LineData { bytes, eol }).await.is_err() {
             return false;
         }
-        bytes_in.fetch_add(len as u64, Ordering::Relaxed);
-        io_accounting.record_input(len);
         note_message_pending(pending_messages, notify);
         true
     }
 
     loop {
         let n = match stdout.read(&mut buf).await {
-            Ok(0) => {
-                // EOF. A held CR with no following byte is a real trailing byte:
-                // commit it before the final flush.
+            Ok(0) | Err(_) => {
+                // EOF or read failure. A held CR with no following byte is a
+                // real trailing byte: commit it before the final flush.
                 if cr_held {
                     pending.push(b'\r');
                 }
-                // Flush any trailing partial line as a `noeol` unit, but only
-                // when non-empty: a stream that ends exactly on a newline leaves
-                // `pending` empty and OTP emits nothing further.
-                if !pending.is_empty()
-                    && !emit(
-                        tx,
-                        notify,
-                        bytes_in,
-                        pending_messages,
-                        io_accounting,
-                        std::mem::take(&mut pending),
-                        false,
-                    )
-                    .await
-                {
-                    return false;
-                }
-                return true;
+                // `driver_failure_eof` flushes these after an optional exit
+                // status. Preserve the line cap even when a held trailing CR
+                // pushes the pending bytes past it.
+                let deferred = pending
+                    .chunks(max)
+                    .map(|bytes| PortMessage::LineData {
+                        bytes: bytes.to_vec(),
+                        eol: false,
+                    })
+                    .collect();
+                return Some(deferred);
             }
             Ok(n) => n,
-            Err(_) => return true, // read error -- treat as EOF
         };
+
+        // OTP updates prt->bytes_in when the driver hands raw bytes to the
+        // line buffer, not when a stripped/split LineData message is emitted.
+        bytes_in.fetch_add(n as u64, Ordering::Relaxed);
+        io_accounting.record_input(n);
 
         for &b in &buf[..n] {
             if b == b'\n' {
@@ -1741,15 +1759,13 @@ async fn read_lines<R: AsyncRead + Unpin>(
                 if !emit(
                     tx,
                     notify,
-                    bytes_in,
                     pending_messages,
-                    io_accounting,
                     std::mem::take(&mut pending),
                     true,
                 )
                 .await
                 {
-                    return false;
+                    return None;
                 }
                 continue;
             }
@@ -1762,15 +1778,13 @@ async fn read_lines<R: AsyncRead + Unpin>(
                     && !emit(
                         tx,
                         notify,
-                        bytes_in,
                         pending_messages,
-                        io_accounting,
                         std::mem::take(&mut pending),
                         false,
                     )
                     .await
                 {
-                    return false;
+                    return None;
                 }
                 pending.push(b'\r');
             }
@@ -1790,15 +1804,13 @@ async fn read_lines<R: AsyncRead + Unpin>(
                 && !emit(
                     tx,
                     notify,
-                    bytes_in,
                     pending_messages,
-                    io_accounting,
                     std::mem::take(&mut pending),
                     false,
                 )
                 .await
             {
-                return false;
+                return None;
             }
             pending.push(b);
         }
@@ -1808,6 +1820,22 @@ async fn read_lines<R: AsyncRead + Unpin>(
 fn note_message_pending(pending_messages: &AtomicUsize, notify: &Notify) {
     pending_messages.fetch_add(1, Ordering::Relaxed);
     notify.notify_one();
+}
+
+fn port_exit_status(status: std::process::ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        return code;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return 128 + signal;
+        }
+    }
+
+    -1
 }
 
 // ---------------------------------------------------------------------------
@@ -2158,6 +2186,40 @@ mod tests {
         port.close(&handle);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn stderr_to_stdout_uses_one_packet_framer_across_both_descriptors() {
+        let handle = local_handle();
+        let cfg = PortConfig {
+            program: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                "printf '\\000\\005he'; printf 'llo' >&2".to_string(),
+            ],
+            binary_mode: true,
+            packet: PacketMode::N2,
+            stderr_to_stdout: true,
+            ..Default::default()
+        };
+        let mut port = Port::spawn(
+            &cfg,
+            make_port_id(70),
+            test_owner(),
+            &handle,
+            Arc::new(Notify::new()),
+        )
+        .expect("spawn merged packet-mode child");
+
+        let messages = drain_until_quiet(&mut port, &handle);
+        assert!(
+            messages
+                .iter()
+                .any(|message| matches!(message, PortMessage::Data(bytes) if bytes == b"hello")),
+            "one packet split across stdout and stderr must be framed once, got {messages:?}"
+        );
+        port.close(&handle);
+    }
+
     #[test]
     fn no_exit_status_without_option() {
         // Without exit_status: true, no ExitStatus message is emitted.
@@ -2176,6 +2238,37 @@ mod tests {
             !has_exit,
             "without exit_status option, no ExitStatus message must be emitted"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signalled_child_reports_shell_style_exit_status() {
+        let handle = local_handle();
+        let cfg = PortConfig {
+            program: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), "kill -TERM $$".to_string()],
+            binary_mode: true,
+            eof: true,
+            exit_status: true,
+            ..Default::default()
+        };
+        let mut port = Port::spawn(
+            &cfg,
+            make_port_id(71),
+            test_owner(),
+            &handle,
+            Arc::new(Notify::new()),
+        )
+        .expect("spawn signalled child");
+
+        let messages = drain_until_quiet(&mut port, &handle);
+        assert!(
+            messages
+                .iter()
+                .any(|message| matches!(message, PortMessage::ExitStatus(143))),
+            "SIGTERM must be reported as 128 + 15, got {messages:?}"
+        );
+        port.close(&handle);
     }
 
     #[test]
@@ -2311,6 +2404,36 @@ mod tests {
             units,
             vec![(b"hello".to_vec(), true), (b"wo".to_vec(), false)],
             "line mode must wrap data as eol/noeol, got {msgs:?}"
+        );
+        port.close(&handle);
+    }
+
+    #[test]
+    fn line_mode_input_accounting_counts_raw_delimiters() {
+        let handle = local_handle();
+        let cfg = PortConfig {
+            program: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), "printf 'a\\nb\\n'".to_string()],
+            binary_mode: true,
+            packet: PacketMode::Line(80),
+            eof: true,
+            ..Default::default()
+        };
+        let mut port = Port::spawn(
+            &cfg,
+            make_port_id(72),
+            test_owner(),
+            &handle,
+            Arc::new(Notify::new()),
+        )
+        .expect("spawn line-accounting child");
+
+        let messages = drain_until_quiet(&mut port, &handle);
+        assert_eq!(line_units(&messages).len(), 2, "expected two lines");
+        assert_eq!(
+            port.bytes_in.load(Ordering::Relaxed),
+            4,
+            "port input counts the two newline delimiters stripped from delivery"
         );
         port.close(&handle);
     }

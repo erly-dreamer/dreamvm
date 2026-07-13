@@ -3,7 +3,7 @@
 //! port and asserting DREAM produces byte-identical escript stdout to OTP's own
 //! `escript`.
 //!
-//! Three contracts pinned here, all reproduced on a fresh worktree binary:
+//! Four contracts pinned here, all reproduced on a fresh worktree binary:
 //!
 //! 1. **`port_close/1` is silent.** The `erlang:port_close/1` BIF
 //!    (`erts_internal:port_close/1`) does NOT deliver `{Port, closed}` to the
@@ -25,6 +25,12 @@
 //!    receives `{'EXIT', Port, Reason}` when the port terminates. This is a
 //!    regression guard: the close fix above touches the same port-exit area,
 //!    and the link-exit signal must keep flowing (DREAM already matches OTP).
+//!
+//! 4. **Pipe EOF is not process exit.** Unless `exit_status` was requested, the
+//!    Unix spawn driver reports EOF as soon as the data pipe closes. A child may
+//!    close stdout and stderr and keep running. With `exit_status`, OTP waits for
+//!    the child so it can report the status before EOF. OTP:
+//!    `sys_drivers.c::port_inp_failure` (`dd->alive == 1`).
 //!
 //! Why differential, not golden: the message shapes + exit_status are the port
 //! contract; we assert DREAM emits the *same* bytes as OTP-29 on the same
@@ -208,6 +214,97 @@ fn port_death_propagates_link_exit_like_otp() {
          \x20\x20\x20\x20receive\n\
          \x20\x20\x20\x20\x20\x20\x20\x20{P, {exit_status, S}} -> collect(P, [{exit_status, S} | Acc], N - 1);\n\
          \x20\x20\x20\x20\x20\x20\x20\x20{'EXIT', P, R} -> collect(P, [{exit_signal, R} | Acc], N - 1)\n\
+         \x20\x20\x20\x20after 1500 -> lists:reverse(Acc)\n\
+         \x20\x20\x20\x20end.\n",
+    );
+}
+
+/// Closing the child data descriptors reports EOF / normal port exit before
+/// the child itself exits unless `exit_status` was requested. With
+/// `exit_status`, status remains ordered before EOF.
+#[test]
+fn pipe_eof_waits_for_child_only_when_exit_status_is_requested() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!(
+            "skip: pipe_eof_waits_for_child_only_when_exit_status_is_requested requires mise OTP 29.0.1"
+        );
+        return;
+    };
+    assert_escript_matches(
+        &otp_root,
+        "eof_timing",
+        "#!/usr/bin/env escript\n\
+         %%! -noshell\n\
+         main(_) ->\n\
+         \x20\x20\x20\x20process_flag(trap_exit, true),\n\
+         \x20\x20\x20\x20Command = \"exec 1>&- 2>&-; sleep 2\",\n\
+         \x20\x20\x20\x20Base = [binary, stderr_to_stdout, {args, [\"-c\", Command]}],\n\
+         \x20\x20\x20\x20PEof = open_port({spawn_executable, \"/bin/sh\"}, [eof | Base]),\n\
+         \x20\x20\x20\x20PExit = open_port({spawn_executable, \"/bin/sh\"}, Base),\n\
+         \x20\x20\x20\x20EofEarly = receive {PEof, eof} -> true after 500 -> false end,\n\
+         \x20\x20\x20\x20ExitEarly = receive {'EXIT', PExit, normal} -> true after 500 -> false end,\n\
+         \x20\x20\x20\x20io:format(\"without_status={~p,~p}~n\", [EofEarly, ExitEarly]),\n\
+         \x20\x20\x20\x20PStatus = open_port({spawn_executable, \"/bin/sh\"}, [eof, exit_status | Base]),\n\
+         \x20\x20\x20\x20StatusEarly = receive\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20{PStatus, Message} -> {early, Message}\n\
+         \x20\x20\x20\x20after 500 -> none\n\
+         \x20\x20\x20\x20end,\n\
+         \x20\x20\x20\x20StatusTail = collect_status(PStatus, [], 2),\n\
+         \x20\x20\x20\x20io:format(\"with_status={~p,~p}~n\", [StatusEarly, StatusTail]),\n\
+         \x20\x20\x20timer:sleep(2100),\n\
+         \x20\x20\x20case erlang:port_info(PEof) of undefined -> ok; _ -> port_close(PEof) end,\n\
+         \x20\x20\x20halt(0).\n\
+         collect_status(_P, Acc, 0) -> lists:reverse(Acc);\n\
+         collect_status(P, Acc, N) ->\n\
+         \x20\x20\x20\x20receive\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20{P, {exit_status, S}} -> collect_status(P, [{exit_status, S} | Acc], N - 1);\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20{P, eof} -> collect_status(P, [eof | Acc], N - 1)\n\
+         \x20\x20\x20\x20after 1500 -> lists:reverse(Acc)\n\
+         \x20\x20\x20\x20end.\n",
+    );
+}
+
+/// OTP reports an optional exit status before flushing the final partial line.
+/// The EOF flush still honours the configured line length, including a held
+/// trailing carriage return.
+#[test]
+fn exit_status_precedes_bounded_trailing_line_units() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!(
+            "skip: exit_status_precedes_bounded_trailing_line_units requires mise OTP 29.0.1"
+        );
+        return;
+    };
+    assert_escript_matches(
+        &otp_root,
+        "line_eof_order",
+        "#!/usr/bin/env escript\n\
+         %%! -noshell\n\
+         main(_) ->\n\
+         \x20\x20\x20\x20Partial = \"printf 'ok\\nabc\\r'\",\n\
+         \x20\x20\x20\x20Base = [binary, eof, stderr_to_stdout, {line, 3}],\n\
+         \x20\x20\x20\x20Slow = Partial ++ \"; exec 1>&- 2>&-; sleep 2\",\n\
+         \x20\x20\x20\x20PImmediate = open_port({spawn_executable, \"/bin/sh\"}, [{args, [\"-c\", Slow]} | Base]),\n\
+         \x20\x20\x20\x20io:format(\"without_status=~p~n\", [collect_early(PImmediate, [], 4)]),\n\
+         \x20\x20\x20\x20case erlang:port_info(PImmediate) of undefined -> ok; _ -> port_close(PImmediate) end,\n\
+         \x20\x20\x20\x20Opts = [exit_status, {args, [\"-c\", Partial]} | Base],\n\
+         \x20\x20\x20\x20P = open_port({spawn_executable, \"/bin/sh\"}, Opts),\n\
+         \x20\x20\x20\x20io:format(\"with_status=~p~n\", [collect(P, [], 5)]),\n\
+         \x20\x20\x20\x20timer:sleep(2100),\n\
+         \x20\x20\x20\x20halt(0).\n\
+         collect_early(_P, Acc, 0) -> lists:reverse(Acc);\n\
+         collect_early(P, Acc, N) ->\n\
+         \x20\x20\x20\x20receive\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20{P, {data, Unit}} -> collect_early(P, [{data, Unit} | Acc], N - 1);\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20{P, eof} -> collect_early(P, [eof | Acc], N - 1)\n\
+         \x20\x20\x20\x20after 500 -> lists:reverse(Acc)\n\
+         \x20\x20\x20\x20end.\n\
+         collect(_P, Acc, 0) -> lists:reverse(Acc);\n\
+         collect(P, Acc, N) ->\n\
+         \x20\x20\x20\x20receive\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20{P, {data, Unit}} -> collect(P, [{data, Unit} | Acc], N - 1);\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20{P, {exit_status, S}} -> collect(P, [{exit_status, S} | Acc], N - 1);\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20{P, eof} -> collect(P, [eof | Acc], N - 1)\n\
          \x20\x20\x20\x20after 1500 -> lists:reverse(Acc)\n\
          \x20\x20\x20\x20end.\n",
     );

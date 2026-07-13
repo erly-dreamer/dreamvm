@@ -131,8 +131,16 @@ directly while still receiving the child exit status through the port.
 
 `stderr_to_stdout` duplicates both child descriptors onto one kernel pipe.
 Stdout and stderr consequently keep their write order, pass through the same
-packet or line framer, and reach EOF before exit delivery. Two independent
-reader tasks cannot provide those guarantees.
+packet or line framer, and produce one EOF after both descriptors close. Two
+independent reader tasks cannot provide those guarantees.
+
+Pipe EOF and process exit remain separate events. Without `exit_status`, DREAM
+reports EOF or normal port exit as soon as the pipe closes and reaps the child
+in a detached task. With `exit_status`, the pinned OTP implementation waits for
+the child, reports its shell-style status (`128 + signal` for a signal), then
+flushes any trailing `noeol` line units before EOF or normal port exit. A final
+line flush still obeys the `{line, L}` cap. Line-mode input accounting counts
+raw bytes, including stripped newline and CRLF delimiters.
 
 ### Child-spawn environment: the VM env table is the base
 
@@ -370,9 +378,10 @@ descriptors and create no child, so they do not carry an environment handle.
 - Unit tests across the port_id, port, table, ops, and dispatch modules: spawn `echo`
   and `cat`, write/read, close, connect, info query (including `connected` key
   and `name`-as-charlist), message shape, iodata flattening, owner-exit cleanup,
-  spawn shell-mode, packet mode framing, ordered `stderr_to_stdout` line
-  framing, `arg0`, fd 3/4 communication, `{args, [...]}` badarg for spawn mode,
-  plus the natural-EOF port-exit trio: `Exit(Normal)`
+  spawn shell-mode, packet mode framing across merged stdout/stderr writes,
+  ordered `stderr_to_stdout` line framing, raw line-input accounting, signalled
+  child status, `arg0`, fd 3/4 communication, `{args, [...]}` badarg for spawn
+  mode, plus the natural-EOF port-exit trio: `Exit(Normal)`
   emitted without options, `eof` option suppresses the exit signal, and
   `exit_status` is followed by (not replaced by) the exit signal.
 - **3 integration / oracle tests** (tests/oracle.rs): oracle shape tests +
