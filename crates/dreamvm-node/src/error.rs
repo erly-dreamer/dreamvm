@@ -2,11 +2,11 @@
 
 use thiserror::Error;
 
-/// Errors from `DreamNode` operations.
+/// Errors from [`crate::DreamNode`] operations.
 ///
-/// Distinct from `dreamvm_distribution::DistError` (transport layer) and
-/// `erly_node_tokio::NodeError` (erly peer-connection layer). This type covers
-/// coordinator-level failures: connection lifecycle and outbound routing.
+/// Transport failures are preserved in [`Self::Transport`]. Other variants add
+/// the peer, callback, or configuration context needed to diagnose the failed
+/// node operation.
 #[derive(Debug, Error)]
 pub enum NodeCoordError {
     /// The coordinator failed to start because the node name is invalid.
@@ -45,28 +45,18 @@ pub enum NodeCoordError {
     #[error("node is not listening; call `listen` before accepting inbound connections")]
     NotListening,
 
-    /// A custom `epmd_module` is configured (`-epmd_module Mod` /
-    /// `-kernel epmd_module Mod`) but no [`NativeCallbackHandle`] was threaded
-    /// into the coordinator, so its BEAM callbacks cannot be invoked.
+    /// A custom `epmd_module` was configured without the callback handle needed
+    /// to execute its BEAM callbacks.
     ///
-    /// DREAM's distribution transport (registration + peer port resolution) is
-    /// Rust-native: the coordinator drives registration and `port_please`
-    /// directly rather than running the OTP `inet_tcp_dist` / `erl_epmd`
-    /// bytecode. A custom `epmd_module` supplies `register_node/3` (at listen)
-    /// and `port_please/2` (at connect); the coordinator honours it by applying
-    /// those BEAM callbacks via the native-callback-into-BEAM primitive
-    /// ([`crate::node::DreamNode::with_native_callback_handle`]). When the
-    /// coordinator was built WITHOUT that handle (e.g. a standalone test harness
-    /// with no VM), there is no way to call into BEAM, so rather than SILENTLY
-    /// contacting `epmd` -- the exact surprise a custom module was named to avoid
-    /// -- the coordinator fails loud here, naming the callback it would have
-    /// invoked. The daemon boot path always threads the handle, so this fires
-    /// only for a misconfigured embedding.
+    /// The coordinator invokes `register_node/3` while listening and
+    /// `port_please/2` while connecting. Configure the handle with
+    /// [`crate::DreamNode::with_native_callback_handle`]. DREAM returns this
+    /// error instead of silently falling back to the default EPMD client.
     ///
     /// The default `erl_epmd` module (contact an `epmd` daemon) and DREAM's
     /// additive `ERL_DIST_PORT` bypass never reach this arm.
     ///
-    /// # OTP citation
+    /// # OTP reference
     ///
     /// `net_kernel:epmd_module/0` (`lib/kernel/src/net_kernel.erl:2509`) resolves
     /// the module; `inet_tcp_dist.erl` `fam_listen` calls
@@ -74,9 +64,8 @@ pub enum NodeCoordError {
     /// `EpmdMod:port_please(Name, Ip)`.
     #[error(
         "custom epmd_module '{module}' is configured but the coordinator has no \
-         native-callback handle to invoke its '{callback}' callback; the daemon \
-         threads one at boot -- an embedding without a VM cannot use a custom \
-         epmd_module"
+         native-callback handle to invoke its '{callback}' callback; configure \
+         one with DreamNode::with_native_callback_handle"
     )]
     CustomEpmdModuleUnsupported {
         /// The configured custom module name (e.g. `my_epmd`).
@@ -96,7 +85,7 @@ pub enum NodeCoordError {
     /// registration or lookup: the distribution operation cannot proceed, so the
     /// coordinator surfaces it rather than guessing.
     ///
-    /// # OTP citation
+    /// # OTP reference
     ///
     /// `inet_tcp_dist.erl` `fam_listen` aborts its `maybe` chain when
     /// `register_node/3` does not match `{ok, Creation}`; `fam_setup` calls

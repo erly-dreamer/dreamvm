@@ -1,90 +1,9 @@
-//! `DreamNode` -- the per-node coordinator.
+//! Implementation of [`crate::DreamNode`].
 //!
-//! Owns the unified multi-peer cluster pool (inbound-accepted + outbound-dialed
-//! peers, one entry per node name) and the signal/message routing seam between
-//! the dist layer and the DREAM process model.
-//!
-//! # Architecture
-//!
-//! ```text
-//!   dreamvm-node::DreamNode               -- THIS CRATE (L9 coordinator)
-//!     - HashMap<String, PooledPeer>       -- the unified pool: inbound +
-//!                                            outbound peers, keyed by node name,
-//!                                            each tagged with its PeerDirection
-//!     - DistServer + DistListener         -- the accept side (EPMD-registered)
-//!     - DistClient (dialer)               -- the connect side (connect_peer)
-//!     - accept_loop / accept_pending      -- fold accepted peers into the pool
-//!     - poll_all                          -- drive ALL peers in one step
-//!     - broadcast                         -- fan-out a term to every peer (D2)
-//!     - push_signal / exit_local_process  -- signal seam + reverse DOP_EXIT
-//!          |
-//!   dreamvm-distribution::PeerConnection  -- per-peer handshake + codec + routing
-//!          |
-//!   dreamvm-process::ProcessTable         -- push_signal, send (mailbox), the
-//!                                            registered-name table that resolves
-//!                                            REG_SEND (shared with the BIF surface)
-//! ```
-//!
-//! # The unified pool (v0.5 C3)
-//!
-//! C1 added the inbound acceptor (`DistServer`), C2 made the node
-//! EPMD-discoverable, and both kept *separate* maps -- `DistServer::accepted`
-//! for inbound peers and `DistClient::connections` for outbound ones, both
-//! already keyed by node-name `String`. C3 collapses them into ONE pool the
-//! coordinator owns: a `HashMap<String, PooledPeer>` where each entry holds the
-//! established [`PeerConnection`] plus a [`PeerDirection`] attribute recording
-//! whether DREAM dialed out or accepted the peer dialing in. Routing is
-//! direction-blind (an accepted `DistConnection` and a dialed one drive the same
-//! `router::route_message` path), so `poll_all` is one drive-all-peers step over
-//! the merged pool; direction matters only for `nodes/0` semantics, diagnostics,
-//! and the C4 nodedown seam.
-//!
-//! The accept *loop* lives here at L9, not in `dreamvm-distribution` (L8): the
-//! coordinator owns execution, the wire crate stays a pure data/primitive layer
-//! with no loop and no upward deps. `accept_loop` repeatedly calls the L8
-//! single-accept primitive (`DistServer::accept_peer[_with_timeout]`) and folds
-//! each result into the pool.
-//!
-//! # Registered names live in `dreamvm-process`
-//!
-//! The registered-name table (`erlang:register/2`, `whereis/1`, `unregister/1`,
-//! `registered/0`) lives on `dreamvm-process::ProcessTable`, shared with the
-//! BIF surface.  Inbound REG_SEND is resolved against that table directly by
-//! `dreamvm_distribution::router::route_message` (the `DistMessage::RegSend`
-//! arm calls `ProcessTable::whereis_name`).  `DreamNode` therefore does not
-//! carry its own name table -- a second registry here would fork the
-//! authoritative one and the wire path would never consult it.
-//!
-//! # Design note: DistMessage not exposed here
-//!
-//! `DreamNode` does not expose `Box<DistMessage>` parameters in its public API.
-//! The `DistMessage` type comes from `erly-erldist-tokio`; routing of raw dist
-//! messages is handled inside the L8 `PeerConnection::poll` (which calls
-//! `dreamvm_distribution::router::route_message` for each event). `DreamNode`'s
-//! own surface adds:
-//!
-//! - `push_signal`: push a typed `Signal` directly (used by the coordinator
-//!   when it synthesises signals, e.g., node-down signals for all linked local
-//!   processes when a peer disconnects -- C4).
-//! - `exit_local_process`: run the local exit sequence and drive the reverse
-//!   `DOP_EXIT` / `DOP_MONITOR_P_EXIT` to remote peers.
-//! - `broadcast`: fan a DREAM `Term` out to every peer in the pool. The thin
-//!   "for each peer, route" surface D2 (cross-node hot reload 2PC) consumes; C3
-//!   ships the fan-out, not the 2PC.
-//!
-//! # OTP citations
-//!
-//! - Node coordinate objects: `erts/emulator/beam/erl_node_tables.c`.
-//! - The connection set a node maintains + `nodes/0` / `nodes(connected)`
-//!   enumeration: `lib/kernel/src/net_kernel.erl` (the `connections` ETS table;
-//!   `nodes/1` filters by visible vs hidden `conn_type`).
-//! - Continuous accept loop (acceptor per listening proto, accepting
-//!   connections forever): `net_kernel` spawns the acceptor via
-//!   `inet_tcp_dist:accept/1`; `lib/kernel/src/inet_tcp_dist.erl` `accept_loop/2`.
-//! - REG_SEND routing: `erts/emulator/beam/dist.c case DOP_REG_SEND`.
-//! - SEND routing: `dist.c:2530-2545`.
-//! - Reverse exit on local death: `erts_proc_sig_send_dist_link_exit` /
-//!   `erts_proc_sig_send_dist_monitor_down`.
+//! The coordinator owns a single pool containing both accepted and dialed
+//! peers. Transport decoding happens in `dreamvm-distribution`; this module
+//! adds node lifecycle, process routing, and the cleanup required when either a
+//! local process or a remote node exits.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -125,21 +44,10 @@ use crate::error::NodeCoordError;
 /// 50 ms keeps the loop responsive without busy-spinning when idle.
 const POLL_READ_WINDOW: Duration = Duration::from_millis(50);
 
-/// How a peer entered the unified pool.
+/// How a peer connection was established.
 ///
-/// Direction is a per-peer attribute, not a routing distinction: an
-/// inbound-accepted connection and an outbound-dialed one drive the identical
-/// `router::route_message` inbound path, so `poll_all` / `broadcast` treat them
-/// the same. Direction is retained for `nodes/0` diagnostics, for the C4
-/// nodedown seam (a peer that *dialed us* vs one *we dialed* may want different
-/// reconnect policy), and to make the pool's provenance legible.
-///
-/// # OTP citation
-///
-/// OTP records an analogous distinction in `net_kernel`'s connection state
-/// (`lib/kernel/src/net_kernel.erl`: a connection's `type` is `normal`/`hidden`
-/// and its setup is tracked as accepted-vs-initiated through the
-/// `setup`/`accept` paths in `dist_util`).
+/// Direction does not affect message routing. It is retained for connection
+/// arbitration and diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PeerDirection {
     /// DREAM dialed out to this peer (`connect`).
@@ -148,13 +56,9 @@ pub enum PeerDirection {
     Inbound,
 }
 
-/// The result of one [`DreamNode::dial_seeds`] sweep.
+/// The result of one [`DreamNode::dial_seeds`] or reconnect sweep.
 ///
-/// `connected` holds the seed names a new connection was established to on this
-/// call (an already-connected seed is omitted -- it was not re-dialed). `failed`
-/// pairs each unreachable seed with the dial error string. A daemon logs both:
-/// the connects as cluster-join events, the failures at a low level (an
-/// unreachable seed during bring-up is expected, not an error).
+/// Seeds that were already connected are absent from both collections.
 #[derive(Debug, Default, Clone)]
 pub struct SeedDialOutcome {
     /// Seeds a connection was newly established to on this sweep.
@@ -335,18 +239,12 @@ struct PooledPeer {
     connection_id: u64,
 }
 
-/// The bound acceptor + listener, detached from a [`DreamNode`] so the daemon
-/// can run one inbound handshake to completion on its own task, off the
-/// scheduler's per-tick budget (v0.5 C8).
+/// A listener temporarily detached from a [`DreamNode`].
 ///
-/// Owned and `'static` (the `DistServer` and `DistListenerHandle` hold only
-/// owned data + tokio sockets), so the caller can move it into a
-/// `tokio::spawn`. [`accept`](Self::accept) consumes and returns it alongside
-/// the handshake result, so the drive loop hands ownership to the task and gets
-/// it back when the task finishes -- the listener is never aliased.
-///
-/// See [`DreamNode::detach_acceptor`] for the rationale (a TLS dist handshake
-/// cannot complete inside the loop's per-tick accept budget).
+/// The value owns its sockets and may be moved into a Tokio task. Calling
+/// [`accept`](Self::accept) returns the value with the handshake result so it
+/// can be reattached. This lets a potentially slow TLS handshake run without
+/// blocking the scheduler drive loop.
 pub struct InboundAcceptor {
     acceptor: DistServer,
     listener: DistListenerHandle,
@@ -356,11 +254,9 @@ impl InboundAcceptor {
     /// Accept and fully handshake the next inbound peer, returning `self` so the
     /// caller can reattach it to the node.
     ///
-    /// Blocks until a peer connects and its handshake (TLS, if configured, then
-    /// the dist acceptor handshake) completes -- bounded by the transport's own
-    /// `handshake_timeout`, never the loop tick. On a transport / handshake
-    /// error (bad cookie, TLS verify failure, peer hangup mid-handshake) the
-    /// error is returned and no peer is produced; the caller logs it and loops.
+    /// Waits until a peer connects and its handshake completes. The transport's
+    /// handshake timeout bounds the operation. A bad cookie, TLS verification
+    /// failure, or disconnected peer is returned as an error.
     ///
     /// Returns `(self, Ok((node, conn)))` on success, `(self, Err(..))` on a
     /// handshake failure. Either way `self` comes back so the listener (and its
@@ -375,33 +271,16 @@ impl InboundAcceptor {
     }
 }
 
-/// The per-DREAM-node coordinator.
+/// Coordinates one distributed DREAM node.
 ///
-/// `DreamNode` is the top-level object that owns the node identity (name,
-/// cookie) and the unified multi-peer cluster pool. It routes incoming
-/// distribution signals and messages to the appropriate local process and
-/// encodes outbound sends.
+/// The coordinator owns the node name and cookie, the distribution listener,
+/// and a pool containing both inbound and outbound peers. It routes wire
+/// messages and signals into DREAM's process model and propagates local exits
+/// to remote links and monitors.
 ///
-/// # Visible-node mode (v0.5 C2)
-///
-/// `DreamNode::listen` makes the node a *discoverable* BEAM node: it constructs
-/// a [`DistServer`] acceptor, binds a TCP listener, and registers the node name
-/// with EPMD (`ALIVE2_REQ`). The returned EPMD registration is held inside the
-/// `DistListener`, which the coordinator stores for the node's lifetime -- so
-/// `DreamNode` (the L9 lifecycle owner) is what keeps DREAM registered.
-/// `with_visibility(true)` advertises `DFLAG_PUBLISHED`, so peers list DREAM in
-/// `nodes/0` and `net_adm:ping` succeeds.
-///
-/// # Unified multi-peer pool (v0.5 C3)
-///
-/// Inbound-accepted peers (`accept_one` / `accept_loop`) and outbound-dialed
-/// peers (`connect`) are folded into ONE pool keyed by node name, each tagged
-/// with its [`PeerDirection`]. `poll_all` drives every peer in one step;
-/// `nodes` / `nodes_connected` enumerate the pool (visible vs hidden per the
-/// peer's negotiated `DFLAG_PUBLISHED`); `broadcast` fans a term out to all
-/// peers (the D2 cross-node-hot-reload fan-out seam). The accept loop lives here
-/// at L9 (the coordinator owns execution); `dreamvm-distribution` stays a pure
-/// L8 wire crate exposing the single-accept primitive the loop iterates.
+/// `DreamNode` does not own a Tokio runtime or a scheduler. The surrounding
+/// runtime must drive accepts, call [`poll_all`](Self::poll_all), and drain the
+/// resulting distribution inbox.
 ///
 /// # Usage
 ///
@@ -415,7 +294,7 @@ impl InboundAcceptor {
 /// let atom_table = Arc::new(AtomTable::default());
 /// let mut node = DreamNode::start("dream@localhost", "secretcookie", Arc::clone(&atom_table))?;
 ///
-/// // Create a dist inbox (the scheduler holds the persistent pair).
+/// // The scheduler normally owns this persistent sender/receiver pair.
 /// let (tx, _rx) = DistInbox::new();
 ///
 /// // Connect to a peer.
@@ -784,7 +663,7 @@ impl DreamNode {
         Arc::clone(&self.io_accounting)
     }
 
-    /// Enable TLS for node-to-node distribution (v0.5 C5).
+    /// Enable TLS for node-to-node distribution.
     ///
     /// Makes the node a TLS-distribution node (`-proto_dist inet_tls`
     /// equivalent): [`listen`](Self::listen) binds a TLS acceptor and
@@ -793,10 +672,8 @@ impl DreamNode {
     /// certificate or one not chaining to the configured CA is rejected at the
     /// TLS handshake, before the dist handshake.
     ///
-    /// Must be set before `listen` / `connect` to take effect. Builder-style;
-    /// returns `self`. This is the seam B2 wires from `dream.toml`'s `[dist]` TLS
-    /// section: B2 parses the cert/key/CA paths + verify mode into a
-    /// `DistTlsConfig` and calls this.
+    /// Set this before [`listen`](Self::listen) or [`connect`](Self::connect).
+    /// Existing listeners and peer connections are not changed.
     ///
     /// # OTP citation
     ///
@@ -842,8 +719,8 @@ impl DreamNode {
     /// [`DistOutQueue`](dreamvm_distribution::DistOutQueue) always used the
     /// hard-coded 1 MiB default regardless of `+zdbbl`.
     ///
-    /// Builder-style; returns `self`. The daemon calls this at node
-    /// construction with the scheduler's resolved limit.
+    /// The value is in bytes. Existing peers are updated as well as future
+    /// listeners and connections.
     pub fn with_dist_buf_busy_limit(mut self, limit: u64) -> Self {
         self.set_dist_buf_busy_limit(limit);
         self
@@ -852,7 +729,8 @@ impl DreamNode {
     /// Set the `+zdbbl` distribution buffer busy limit (bytes), stamping the
     /// dialer, any live acceptor, and every open pooled peer.
     ///
-    /// The non-consuming companion to [`with_dist_buf_busy_limit`]: a live
+    /// The non-consuming companion to
+    /// [`with_dist_buf_busy_limit`](Self::with_dist_buf_busy_limit): a live
     /// `erlang:system_flag(dist_buf_busy_limit, N)` takes effect on open
     /// connections immediately (OTP updates `erts_dist_buf_busy_limit` and every
     /// distribution entry's watermark).
@@ -869,10 +747,9 @@ impl DreamNode {
 
     /// Set whether this node advertises as visible (`DFLAG_PUBLISHED`).
     ///
-    /// Visible mode (the C2 / Phoenix-clustered headline) lists the node in
-    /// `nodes/0`; hidden mode keeps it to `nodes(connected)`. Must be set before
-    /// `listen` for the choice to reach the acceptor handshake. Returns `self`
-    /// for builder-style chaining.
+    /// Visible nodes appear in `nodes/0`; hidden nodes appear only in
+    /// `nodes(connected)`. Set this before [`listen`](Self::listen) so inbound
+    /// handshakes advertise the selected mode.
     ///
     /// # OTP citation
     ///
@@ -893,17 +770,16 @@ impl DreamNode {
 
     /// Update the node's visibility flag at runtime (mutable setter).
     ///
-    /// Same semantics as [`with_visibility`](Self::with_visibility) but mutates
-    /// in place rather than consuming the builder. Used by the daemon's event
-    /// loop when `erlang:set_node_flag(hidden, _)` queues a flag change at
-    /// runtime.
+    /// Same semantics as [`with_visibility`](Self::with_visibility), but
+    /// mutates the coordinator in place.
     ///
     /// The change affects the DIALER immediately (new outbound connections will
     /// negotiate the new published state). The ACCEPTOR handshake uses the
-    /// `published` field from the `DistServer` that was built at [`listen`] time;
+    /// `published` field from the `DistServer` that was built at
+    /// [`listen`](Self::listen) time;
     /// to fully re-negotiate visibility on the inbound side the listener must be
-    /// restarted (stop_listening + listen), which is outside the scope of a
-    /// runtime flag change at v0.6.
+    /// restarted with [`stop_listening`](Self::stop_listening) followed by
+    /// [`listen`](Self::listen).
     ///
     /// # OTP citation
     ///
@@ -922,14 +798,14 @@ impl DreamNode {
     ///
     /// - [`listen`](Self::listen) binds on `p` and skips the EPMD `ALIVE2_REQ`
     ///   registration (no EPMD interaction at all).
-    /// - [`connect`](Self::connect) / [`connect_peer`](Self::connect_peer) bypass
-    ///   the EPMD `port_please` lookup and connect directly to
+    /// - [`connect`](Self::connect) bypasses the EPMD `port_please` lookup and
+    ///   connects directly to
     ///   `peer_host:p` (the peer must be listening on the same fixed port).
     ///
     /// `None` (the default) restores standard EPMD-based operation.
     ///
-    /// This must be set before `listen` / `connect` to take effect. Builder-style;
-    /// returns `self`. Call from the daemon after reading `VmConfig::dist::erl_dist_port`.
+    /// Set this before [`listen`](Self::listen) or [`connect`](Self::connect).
+    /// Existing listeners and connections are not changed.
     ///
     /// # Cluster topology constraint
     ///
@@ -961,9 +837,8 @@ impl DreamNode {
     /// its `register_node/3`, and at [`connect`](Self::connect) its
     /// `port_please/2`, instead of contacting `epmd`.
     ///
-    /// Must be set before `listen` / `connect` to take effect. Builder-style;
-    /// returns `self`. Call from the daemon after reading
-    /// `VmConfig::dist::effective_epmd_module()`.
+    /// Set this before [`listen`](Self::listen) or [`connect`](Self::connect).
+    /// Existing listeners and connections are not changed.
     ///
     /// # OTP citation
     ///
@@ -992,21 +867,15 @@ impl DreamNode {
 
     /// Whether this node's OUTBOUND dials resolve the peer through a custom
     /// `epmd_module`'s BEAM callbacks (`address_please/3` / `port_please/2`)
-    /// rather than contacting `epmd` -- exactly the condition [`connect`] branches
-    /// on to take the [`connect_via_epmd_module`] path (a custom module is
+    /// rather than contacting `epmd` -- exactly the condition
+    /// [`connect`](Self::connect) branches on to take the custom-module path (a custom module is
     /// configured AND no fixed `ERL_DIST_PORT` overrides it; `ERL_DIST_PORT`
     /// bypasses `epmd` and takes precedence).
     ///
-    /// The daemon consults this to decide whether an outbound dial that happens
-    /// AFTER boot -- inside the serve loop or the `sync_nodes` barrier -- must be
-    /// wrapped in a scheduler pump: those callbacks are real BEAM applies routed
-    /// across the native-callback boundary, and their replies only land while
-    /// something drives the scheduler. The boot listen path already pumps; this
-    /// exposes the same gate for the post-boot dial sites. The default `erl_epmd`
-    /// / `ERL_DIST_PORT` dial is pure Rust I/O and needs no pump.
+    /// Runtime integrations use this to decide whether a dial must run while
+    /// the scheduler is being driven. Custom-module callbacks are BEAM calls;
+    /// the default `erl_epmd` and fixed-port paths use Rust I/O only.
     ///
-    /// [`connect`]: Self::connect
-    /// [`connect_via_epmd_module`]: Self::connect_via_epmd_module
     pub fn dials_via_epmd_module(&self) -> bool {
         self.uses_custom_epmd_module() && self.erl_dist_port.is_none()
     }
@@ -1014,12 +883,9 @@ impl DreamNode {
     /// Give the coordinator a [`NativeCallbackHandle`] so it can apply a custom
     /// `epmd_module`'s BEAM callbacks on the VM.
     ///
-    /// The daemon boot path threads this alongside the scheduler it already
-    /// reaches (`Scheduler::native_callback_handle()`), exactly as it threads the
-    /// resolved [`with_epmd_module`](Self::with_epmd_module) name. Without it, a
-    /// node configured with a custom `epmd_module` fails loud at `listen` /
-    /// `connect` ([`NodeCoordError::CustomEpmdModuleUnsupported`]) rather than
-    /// silently contacting `epmd`. Builder-style; returns `self`.
+    /// Obtain the handle from the VM scheduler. Without it, a custom
+    /// `epmd_module` returns [`NodeCoordError::CustomEpmdModuleUnsupported`] at
+    /// listen or connect time instead of falling back to `epmd`.
     ///
     /// Only the custom-`epmd_module` path consults the handle: the default
     /// `erl_epmd` registration and the `ERL_DIST_PORT` bypass are unaffected, so
@@ -1029,8 +895,7 @@ impl DreamNode {
         self
     }
 
-    /// Attach a supervised pg host so the coordinator drives its cross-node
-    /// peer lifecycle and outbound protocol re-emission (v0.5 C7 / ERLY-4).
+    /// Attach a supervised `pg` host to the node's peer lifecycle.
     ///
     /// After this, every peer that joins the pool fires `peer_connected` on the
     /// host (the host probes the peer with `discover`), and a peer's nodedown
@@ -1050,9 +915,6 @@ impl DreamNode {
     /// without draining this receiver a peer never learns this node's pg members
     /// and `get_members` stays local-only.
     ///
-    /// The host runs at layer 8; the coordinator (layer 9) owning this handle is
-    /// a downward dependency, the same direction as the C4 nodedown seam note
-    /// in `docs/crates/dreamvm-host-runtime.md`.
     pub fn attach_pg_host(&mut self, handle: PgHostHandle, outbound: PgOutboundEvents) {
         self.pg_host = Some(handle);
         self.pg_outbound = Some(outbound);
@@ -1063,8 +925,7 @@ impl DreamNode {
         self.pg_host.is_some()
     }
 
-    /// Send a pg protocol term to the scope's registered name on one peer
-    /// (v0.5 C7 outbound leg).
+    /// Send a `pg` protocol term to the scope's registered name on one peer.
     ///
     /// This is the DREAM-distribution transport for the host's cross-node sync:
     /// a `discover` / `local_data` / `update` term addressed to the scope name
@@ -1126,16 +987,13 @@ impl DreamNode {
 
     /// Bind a distribution listener on `listen_addr` and register with EPMD.
     ///
-    /// This is what makes DREAM a *discoverable* node: it builds a [`DistServer`]
-    /// acceptor for the local identity, binds a TCP listener (pass port `0` for
-    /// an OS-assigned ephemeral port), and registers the node name with the EPMD
-    /// daemon (`ALIVE2_REQ`). After this returns, a peer doing `port_please` for
-    /// DREAM's name resolves the listen port; `net_adm:ping` and `nodes/0` work
-    /// (the latter only in visible mode -- see [`DreamNode::with_visibility`]).
+    /// This makes DREAM discoverable by node name. It binds a TCP listener
+    /// (use port `0` for an OS-assigned port) and registers that port with EPMD.
+    /// In fixed-port mode, it binds the configured port without contacting
+    /// EPMD. Custom `epmd_module` configuration uses the module's callbacks.
     ///
-    /// The EPMD registration is held inside the bound `DistListener`, which the
-    /// coordinator stores for the node's lifetime. `DreamNode` (L9) is therefore
-    /// the registration's lifecycle owner: dropping the node, or calling
+    /// The coordinator owns the listener and its EPMD registration. Dropping
+    /// the node, or calling
     /// [`DreamNode::stop_listening`], closes the registration socket and EPMD
     /// unregisters the node.
     ///
@@ -1500,14 +1358,9 @@ impl DreamNode {
     /// at wire-encode time so a peer can tell a reference from this incarnation
     /// apart from one minted by a prior incarnation of the same node name.
     ///
-    /// Today the value is correct on the *handshake-advertised* identity and on
-    /// `PeerConnection`'s `local_creation` (the OTP `erts_internal:get_creation()`
-    /// surface), but the `dreamvm-process` `PidGenerator` is NOT yet wired to it:
-    /// local pids still encode on the wire with node `nonode@nohost` + creation
-    /// `0`, which is wire-inconsistent with the advertised identity. Closing that
-    /// (resolving a local pid's node+creation from the registered identity at
-    /// encode time, OTP `erts_this_node`-style) is the G1-blocking C4c follow-up;
-    /// see `docs/crates/dreamvm-distribution.md`.
+    /// Send paths use this value with the registered node name when encoding
+    /// locally minted pids, ports, and references. Before registration those
+    /// terms retain the `nonode@nohost` identity and creation `0`.
     ///
     /// # OTP citation
     ///
@@ -1526,12 +1379,12 @@ impl DreamNode {
         self.listener.as_ref().map_or(0, |l| l.creation())
     }
 
-    /// The registered local-node identity for wire-encode-time pid/port/ref
-    /// resolution (C4c), or `None` before the node has registered with EPMD.
+    /// The registered local-node identity used while encoding pids, ports, and
+    /// references, or `None` before the node has registered.
     ///
     /// DREAM's stand-in for OTP's `erts_this_node`: once `listen` has registered
-    /// the node, this carries the node-name atom + the EPMD-assigned creation
-    /// ([`node_creation`](Self::node_creation)), which the L8 send primitives use
+    /// the node, this carries the node-name atom + the assigned creation
+    /// ([`node_creation`](Self::node_creation)), which the send primitives use
     /// to rewrite a locally-minted pid/port/ref (still `nonode@nohost` / `0` from
     /// the `PidGenerator`) to the registered identity before it goes on the wire.
     /// Before registration there is no identity, so local terms encode as
@@ -1561,8 +1414,8 @@ impl DreamNode {
     /// accepted peer into the unified pool.
     ///
     /// Drives a single acceptor handshake to completion against the bound
-    /// listener (the L8 `DistServer::accept_peer` primitive), then inserts the
-    /// established [`PeerConnection`] into [`DreamNode::pool`] tagged
+    /// listener, then inserts the
+    /// established [`PeerConnection`] into the peer pool tagged
     /// [`PeerDirection::Inbound`]. Returns the peer's node-name key on success.
     ///
     /// This is the per-connection building block; [`DreamNode::accept_loop`]
@@ -1593,10 +1446,7 @@ impl DreamNode {
     /// indefinitely on each accept). Returns the node-name keys accepted on this
     /// call, in arrival order.
     ///
-    /// This is the C3 accept *loop*, and it lives at L9 by design: the
-    /// coordinator owns execution, while `dreamvm-distribution` (L8) stays a pure
-    /// wire crate that only exposes the single-accept primitive this loop
-    /// iterates. A caller typically spawns this on its own task (or drives it
+    /// A caller typically spawns this on its own task (or drives it
     /// interleaved with [`DreamNode::poll_all`] using a short `idle_timeout`) to
     /// keep the pool populated for the cluster's lifetime.
     ///
@@ -1659,7 +1509,7 @@ impl DreamNode {
     /// Dropping the held `DistListener` closes the registration socket, which
     /// EPMD treats as deregistration -- the node disappears from `port_please` /
     /// `nodes/0`. Peers already folded into the pool are unaffected (they live in
-    /// [`DreamNode::pool`], not the acceptor). No-op if the node was not
+    /// the peer pool, not the acceptor). No-op if the node was not
     /// listening.
     pub fn stop_listening(&mut self) {
         self.listener = None;
@@ -1678,7 +1528,7 @@ impl DreamNode {
     /// This is the first step in a graceful drain sequence:
     ///
     /// 1. `close_dist_listener()` -- refuse new TLS dist dials; existing peers
-    ///    are untouched (their [`PeerConnection`]s live in [`DreamNode::pool`],
+    ///    are untouched (their [`PeerConnection`]s live in the peer pool,
     ///    not in the acceptor/listener). EPMD is deregistered (the registration
     ///    socket closes with the listener), so new peers cannot discover us.
     /// 2. In-flight requests and supervision trees wind down through the
@@ -1715,13 +1565,12 @@ impl DreamNode {
     // -----------------------------------------------------------------------
 
     /// Detach the bound acceptor + listener into a self-contained
-    /// [`InboundAcceptor`] the caller can drive on its own task, off the
-    /// scheduler's per-tick budget (v0.5 C8).
+    /// [`InboundAcceptor`] the caller can drive on its own task.
     ///
-    /// # Why this exists
+    /// # Runtime behavior
     ///
-    /// The daemon drive loop interleaves BEAM reductions, dist polling, and
-    /// inbound accept. The C3 `accept_loop` bounds the *whole* acceptor handshake
+    /// A runtime drive loop typically interleaves BEAM reductions, distribution
+    /// polling, and inbound accepts. [`accept_loop`](Self::accept_loop) bounds the whole acceptor handshake
     /// with the loop's short per-iteration timeout (`accept_peer_with_timeout`
     /// wraps `accept().complete()` in `time::timeout`). A plaintext dist
     /// handshake squeaks through a 1ms window on loopback, but a multi-round-trip
@@ -1739,7 +1588,7 @@ impl DreamNode {
     ///
     /// Returns `None` if the node is not listening (or the acceptor is already
     /// detached). The node's registered identity stays cached (see
-    /// [`local_identity`](Self::local_identity)), so send paths keep working while
+    /// the cached registered identity, so send paths keep working while
     /// the acceptor is out.
     ///
     /// # OTP citation
@@ -1780,8 +1629,7 @@ impl DreamNode {
     /// the handshake already ran on the task, so this only does the
     /// single-threaded pool bookkeeping. Call after `reattach_acceptor`.
     ///
-    /// Applies the simultaneous-connect tiebreak (see
-    /// [`fold_peer`](Self::fold_peer)): in a seeded mesh A-dials-B races
+    /// Applies the simultaneous-connect tiebreak: in a seeded mesh A-dials-B races
     /// B-dials-A, so both an inbound and an outbound connection to the same peer
     /// can complete at once. Folding deterministically keeps exactly one and
     /// drops the loser cleanly -- no spurious nodedown.
@@ -1966,12 +1814,12 @@ impl DreamNode {
     /// Performs:
     /// 1. EPMD `port_please` lookup + TCP connect + dist handshake (via the
     ///    coordinator's dialer, [`DistClient::connect_peer`]).
-    /// 2. Inserts the established [`PeerConnection`] into [`DreamNode::pool`]
+    /// 2. Inserts the established [`PeerConnection`] into the peer pool
     ///    tagged [`PeerDirection::Outbound`] for subsequent sends and polls --
     ///    the same pool that holds inbound-accepted peers.
     ///
     /// If a connection to this peer already exists, the simultaneous-connect
-    /// tiebreak decides which survives (see [`fold_peer`](Self::fold_peer)): an
+    /// tiebreak decides which survives: an
     /// opposite-direction collision (the peer dialed us at the same moment) keeps
     /// the greater-named node's outbound and drops the loser cleanly; a
     /// same-direction collision is a stale-socket reconnect the new connection
@@ -2034,12 +1882,10 @@ impl DreamNode {
         Ok(())
     }
 
-    /// Dial each seed node not already in the pool, folding every successful
-    /// connection in. The cluster-mesh formation + reconnect primitive (C9).
+    /// Dial each seed node that is not already connected.
     ///
-    /// This is the OUTBOUND half of mesh formation: a daemon configured with
-    /// `[cluster] seed_nodes` calls this on boot to dial its peers, and again on
-    /// a timer to re-dial any that have since dropped out of the pool -- the
+    /// A runtime can call this at boot and periodically afterward to maintain
+    /// a static-seed mesh. This follows the
     /// distributed-Elixir / `libcluster` static-seed pattern, and the BEAM
     /// analogue of `-kernel sync_nodes_optional`. A peer already in the pool
     /// (dialed earlier, or one that dialed *us* first) is skipped, so repeated
@@ -2156,7 +2002,7 @@ impl DreamNode {
     /// The last-seen creation the named peer's handshake advertised, or `None`
     /// if we have never connected to it.
     ///
-    /// Populated by [`check_peer_restart`](Self::check_peer_restart) on every
+    /// Populated when each peer connection is established or replaced. Every
     /// fold into the pool (inbound or outbound), so this reflects the OTHER
     /// side's advertised creation regardless of which direction connected --
     /// e.g. dialing a peer whose listener registered via a custom
@@ -2171,7 +2017,7 @@ impl DreamNode {
     ///
     /// The connection-level half of a cross-node `monitor/2`: when a local
     /// process monitors a remote pid, the dist `monitor/2` BIF sends the outbound
-    /// `MONITOR_P` and calls this so the C4 nodedown fan-out can deliver a local
+    /// `MONITOR_P` and calls this so node-down handling can deliver a local
     /// `DOWN { reason: noconnection }` to `watcher` if the peer drops before the
     /// target exits. Returns `false` if there is no connection to the target's
     /// node (the BIF then resolves the monitor immediately with `noconnection`,
@@ -2229,7 +2075,7 @@ impl DreamNode {
     /// `watched_name` is `Some(Name)` for a `monitor(process, {Name, Node})`
     /// name-target monitor (the name atom goes on the wire as the watched term);
     /// `None` for a remote-pid monitor. Returns `Ok(false)` when the peer is not
-    /// connected, so the daemon flush can synthesise the immediate
+    /// connected, so the caller can synthesize the immediate
     /// `noconnection` DOWN (the OTP unreachable-node behaviour).
     pub async fn send_monitor_p_named(
         &mut self,
@@ -2269,24 +2115,11 @@ impl DreamNode {
             .is_some_and(|peer| peer.conn.bind_inbound_name_monitor(ref_, target))
     }
 
-    /// Send `DOP_DEMONITOR_P` to the peer owning `target_node` and remove the
-    /// local-origin monitor from the connection's `local_monitors` table.
+    /// Send `DOP_SPAWN_REPLY` to a remote spawn requester.
     ///
-    /// Called by the dist `demonitor/1,2` BIF when the target is a remote pid,
-    /// or by [`exit_local_process`](Self::exit_local_process) when the local
-    /// watcher exits (to clean up stale remote `monitors_in` entries).
-    ///
-    /// Returns `false` if there is no connection to `target_node`.
-    ///
-    /// # OTP citation
-    ///
-    /// `erts/emulator/beam/dist.c::erts_dsig_send_demonitor` (called from the
-    /// demonitor BIF path and from `erts_proc_exit_handle_monitor`).
-    /// Control tuple: `{DOP_DEMONITOR_P, Watcher, Target, Ref}`.
-    /// Send `DOP_SPAWN_REPLY` to the peer owning `to.node()`.
-    ///
-    /// Called by the daemon's `flush_pending_dist_spawn_req_replies` after the
-    /// scheduler parks a `PendingDistSpawnReply` on the process table.
+    /// The runtime calls this after the scheduler completes a pending remote
+    /// spawn request. Successful link and monitor options are recorded before
+    /// the reply is sent so a later child exit reaches the requester.
     ///
     /// Returns `Ok(true)` when sent, `Ok(false)` when the peer is not connected.
     ///
@@ -2352,9 +2185,8 @@ impl DreamNode {
 
     /// Send `DOP_SPAWN_REQUEST` to the peer owning `target_node`.
     ///
-    /// Called by the daemon's `flush_pending_dist_spawn_requests` after
-    /// `erts_internal:dist_spawn_request/4` parks a request on
-    /// `ProcessTable::pending_dist_spawn_requests`.
+    /// The runtime calls this for a request parked by
+    /// `erts_internal:dist_spawn_request/4`.
     ///
     /// Returns `Ok(true)` when the request was flushed, `Ok(false)` when the
     /// target node is not connected or `DFLAG_SPAWN` was not negotiated.
@@ -2454,9 +2286,9 @@ impl DreamNode {
     /// Send `DOP_LINK` to the peer owning `target_node` and record the
     /// `(local, remote)` reverse-link in the connection's `dist_links` table.
     ///
-    /// Called by the daemon's `flush_pending_dist_links` when `erlang:link/1,2`
-    /// parks a `PendingDistLink` for a remote target. Returns `false` when the
-    /// peer is not connected -- the daemon then delivers an immediate local
+    /// The runtime calls this when `erlang:link/1,2` parks a remote link.
+    /// Returns `false` when the peer is not connected, allowing the caller to
+    /// deliver an immediate local
     /// `noconnection` link-exit to the linker (OTP
     /// `erts_proc_sig_send_link_exit_noconnection`, `bif.c:339`).
     ///
@@ -2550,8 +2382,8 @@ impl DreamNode {
     /// Send `DOP_UNLINK_ID` to the peer owning `target_node` and remove the
     /// `(local, remote)` entry from the connection's `dist_links` table.
     ///
-    /// Called by the daemon's `flush_pending_dist_unlinks` when `erlang:unlink/1`
-    /// parks a `PendingDistUnlink` for a remote target. Returns `false` when
+    /// The runtime calls this when `erlang:unlink/1` parks a remote unlink.
+    /// Returns `false` when
     /// the peer is not connected (no ack will arrive; the link is torn down by
     /// the eventual nodedown `noconnection` path).
     ///
@@ -2583,7 +2415,7 @@ impl DreamNode {
     ///
     /// Sends `DOP_MONITOR_P_EXIT reason=noproc` to the peer that owns `watcher`
     /// and removes the connection-level `dist_monitors` entry that
-    /// `route_events_to_inbox` inserted optimistically (Q1, chunk 4a).
+    /// the inbound route reserved while decoding the monitor request.
     /// `watched_name` is `Some(name)` for a registered-name monitor -- the wire
     /// `Watched` slot then carries the name atom (so the watcher's immediate
     /// `DOWN` is `{Name, Node}`); `None` for a pid-target monitor.
@@ -2660,11 +2492,10 @@ impl DreamNode {
     /// [`disconnect`](Self::disconnect) closed the socket and dropped the pool
     /// entry but skipped that fan-out, silently leaking the local links/monitors
     /// and never notifying subscribers -- a divergence from C BEAM. This method
-    /// fires the same [`emit_nodedown_event`](Self::emit_nodedown_event) a lost
-    /// connection would.
+    /// fires the same node-down event a lost connection would.
     ///
-    /// Unlike [`nodedown_fanout`](Self::nodedown_fanout), it does NOT
-    /// [`mark_dropped`](Self::mark_dropped) the node: an explicit disconnect is
+    /// Unlike a passive node-down, it does not mark the node for automatic
+    /// reconnect: an explicit disconnect is
     /// a deliberate operator action, so the periodic reconnect sweep must not
     /// immediately re-dial it (OTP reconnects a force-disconnected node only on
     /// demand, never on a timer). A configured *seed* is still re-dialed by the
@@ -2770,8 +2601,8 @@ impl DreamNode {
     /// Visible peers with their `connection_id`s.
     ///
     /// Returns `(node_name, connection_id)` pairs for every visible peer
-    /// (same filter as [`nodes`](Self::nodes)). Used by the daemon to push
-    /// real connection IDs into the BIF layer's node pool snapshot so that
+    /// (same filter as [`nodes`](Self::nodes)). A runtime uses these values to
+    /// populate the BIF layer's node snapshot so that
     /// `erlang:nodes/2` with `#{connection_id => true}` returns the actual
     /// counter rather than the placeholder `0`.
     pub fn nodes_with_ids(&self) -> Vec<(String, u64)> {
@@ -2809,13 +2640,8 @@ impl DreamNode {
     /// Plain-data node info for crashdump capture.
     ///
     /// Returns `(node_name, creation, peers)` where each peer is
-    /// `(peer_name, visibility_str, peer_creation_option)`. The caller
-    /// (daemon_cmd.rs, L9) converts this to a
-    /// `dreamvm_logging::crashdump::NodeInfo`. A separate plain-data accessor
-    /// avoids adding `dreamvm-logging` as a dep on `dreamvm-node` (which would
-    /// be an upward violation: node is L9, logging is L7, and the layer map
-    /// does not allow a downward dep from a lower layer to a higher one).
-    /// Return a tuple of `(node_name, creation, [(peer_name, peer_node_name, peer_creation)])` for crash dump.
+    /// `(peer_name, visibility, peer_creation)`. The plain-data shape keeps
+    /// crashdump formatting outside the distribution coordinator.
     #[allow(clippy::type_complexity)]
     pub fn node_crashdump_info(&self) -> (String, Option<u32>, Vec<(String, String, Option<u32>)>) {
         let name = self.local_name.as_str().to_owned();
@@ -2892,12 +2718,10 @@ impl DreamNode {
 
     /// Fan a DREAM `Term` out to a registered name on *every* peer in the pool.
     ///
-    /// Sends `msg` as a REG_SEND-style message to the process registered as
-    /// `to_name` on each connected peer (inbound and outbound alike). This is the
-    /// thin "for each peer, route" surface the D2 cross-node hot-reload 2PC
-    /// consumes -- the broadcast leg that delivers a control term to every node's
-    /// coordinator. C3 ships the fan-out primitive only; the 2PC state machine
-    /// (prepare / commit / abort) is D2's job and is NOT built here.
+    /// Sends `msg` as a REG_SEND message to the process registered as
+    /// `to_name` on each connected peer, regardless of connection direction.
+    /// Higher-level coordination and partial-failure policy belong to the
+    /// caller.
     ///
     /// Returns the number of peers the message was flushed to. A per-peer send
     /// failure aborts and surfaces the error (the caller decides whether a
@@ -2930,12 +2754,8 @@ impl DreamNode {
 
     /// Send a DREAM `Term` to a *registered name* on a *single* named peer.
     ///
-    /// The directed counterpart of [`DreamNode::broadcast`]: where `broadcast`
-    /// fans out to every peer's registered name, this targets one peer. The D2
-    /// cross-node hot-reload 2PC uses it for a participant's `prepared` reply --
-    /// directed back to the coordinator node's cluster-server name, not fanned
-    /// out (only the coordinator tallies). Returns `Err(NoConnection)` if there
-    /// is no connection to `peer_node`.
+    /// The directed counterpart of [`DreamNode::broadcast`]. Returns
+    /// [`NodeCoordError::NoConnection`] if `peer_node` is not connected.
     ///
     /// # OTP citation
     ///
@@ -2964,9 +2784,7 @@ impl DreamNode {
 
     /// Send a DREAM `Term` to a remote process alias.
     ///
-    /// Called by the daemon's `flush_pending_dist_sends` when it drains a
-    /// `DistSendTarget::AliasRef` entry. Resolves the peer connection from
-    /// `alias.node()` and delegates to [`PeerConnection::send_alias`].
+    /// The target peer is selected from `alias.node()`.
     ///
     /// Emits `DOP_ALIAS_SEND` (op 33) for an ordinary alias send. When
     /// `priority` is set (EEP-76 `[priority]` option) and the peer negotiated
@@ -3014,7 +2832,7 @@ impl DreamNode {
 
     /// Push a typed signal directly onto the signal queue of a local PID.
     ///
-    /// The low-level primitive for synthesised signals: the C4 nodedown fan-out
+    /// This low-level primitive is used by node-down handling
     /// uses it to deliver `Signal::Exit { reason: noconnection }` to processes
     /// linked across a dropped peer and `Signal::Down { reason: noconnection }`
     /// to local monitors of remote pids on that peer.
@@ -3050,10 +2868,9 @@ impl DreamNode {
     /// `{nodedown_reason, Reason}` in `Info`. A duplicate subscription for the
     /// same pid+options is idempotent.
     ///
-    /// DREAM has no `net_kernel` process; the coordinator owns this subscriber
-    /// set because it is the L9 object that observes peer lifecycle. The `nodeup`
-    /// half is wired alongside the cluster join path; C4 ships the `nodedown`
-    /// fan-out (the crash-handling criterion).
+    /// DREAM's Rust distribution coordinator observes peer lifecycle directly,
+    /// so the subscriptions live on local process state rather than an OTP
+    /// `net_kernel` process.
     ///
     /// # OTP citation
     ///
@@ -3252,7 +3069,7 @@ impl DreamNode {
     /// Drive ONLY the distribution half of a local process exit: the reverse
     /// `DOP_EXIT` (link-death) to every remote peer that linked to `pid`.
     ///
-    /// The daemon calls this when draining a `PendingDistLinkExit` parked by
+    /// The runtime calls this when draining a `PendingDistLinkExit` parked by
     /// [`ProcessTable::exit_process`]. Unlike [`DreamNode::exit_local_process`],
     /// the local half (link/monitor propagation to local processes, name
     /// cleanup, table removal) has ALREADY run inside the scheduler's
@@ -3302,21 +3119,18 @@ impl DreamNode {
     // Poll (drive receive loop)
     // -----------------------------------------------------------------------
 
-    /// Drive every peer in the unified pool: poll for incoming distribution
-    /// messages and route them, CONCURRENTLY across peers.
+    /// Poll every connected peer and queue its incoming distribution events.
     ///
     /// One drive-all-peers step over the merged pool. Returns the total number
     /// of messages/signals routed across all peers.
     ///
-    /// # Concurrent drive (v0.5 C4 -- G1 blocker)
+    /// # Concurrency
     ///
     /// erly's `DistConnection::poll` reads with a timeout of one tick interval
     /// (`net_ticktime / tick_intensity`, ~15 s by default), so a *quiet* peer's
     /// poll does not return until it either receives bytes or that interval
-    /// elapses. Awaiting peers sequentially (the C3 shape) meant one idle peer
-    /// stalled the whole cycle, hiding traffic on every other peer for up to a
-    /// tick. A live 3-node cluster (G1) needs a responsive loop, so C4 drives the
-    /// peers concurrently:
+    /// elapses. Awaiting peers sequentially would let one idle peer stall the
+    /// whole cycle, so socket reads are gathered concurrently:
     ///
     /// 1. **Gather (concurrent, socket-only):** [`join_all`] over each peer's
     ///    [`PeerConnection::poll_events`] -- disjoint `&mut` borrows of each
@@ -3329,13 +3143,13 @@ impl DreamNode {
     ///    owns ([`PeerConnection::route_events`]). Routing stays single-threaded;
     ///    only the I/O wait is concurrent.
     ///
-    /// # Nodedown fan-out (v0.5 C4 -- crash-handling criterion)
+    /// # Node-down handling
     ///
     /// A peer whose route reports a close ([`NodeDownCause`] from a
     /// `DistEvent::Closed` / fatal `BadFrame`) or whose gather returns a
     /// transport `DistError::Connection` triggers the symmetric twin of
     /// `exit_local_process`'s reverse-exit hook: before the entry leaves the
-    /// pool, [`DreamNode::nodedown_fanout`] delivers `Signal::Exit { reason:
+    /// pool, the node-down fan-out delivers `Signal::Exit { reason:
     /// noconnection }` to every local process linked across the dead peer, a
     /// `Signal::Down { reason: noconnection }` to every local monitor of a remote
     /// pid on it, and `{nodedown, Node}` to `monitor_nodes` subscribers
@@ -3507,17 +3321,15 @@ impl DreamNode {
     /// The distribution-send analogue of the local-port `busy_port` drain, and
     /// the outbound-back-pressure twin of the noproc-reply drain: where the send
     /// path (`PeerConnection::send_term` / `send_reg`) records a
-    /// `(SusPid, DistPort)` on a peer's [`DistOutQueue`] whenever an outbound
+    /// `(SusPid, DistPort)` on a peer's
+    /// [`DistOutQueue`](dreamvm_distribution::DistOutQueue) whenever an outbound
     /// frame crosses `+zdbbl` (`erlang:system_info(dist_buf_busy_limit)`), this
     /// pushes each recorded crossing onto the inbox so the scheduler's
     /// `apply_dist_events` delivers `{monitor, SusPid, busy_dist_port, DistPort}`
     /// to the `system_monitor` process (gated on the `busy_dist_port` flag).
     ///
-    /// The daemon serve loop calls this once per cycle, right after the
-    /// `flush_pending_dist_*` block whose wire sends populate the per-peer
-    /// suspend logs and before `poll_all` (both push onto the same inbox). It is
-    /// the live-daemon connection between the recorded crossings and the proven
-    /// scheduler consumer.
+    /// Call this after flushing pending distribution sends and before the
+    /// scheduler drains the inbox.
     ///
     /// # OTP citation
     ///
@@ -3549,12 +3361,11 @@ impl DreamNode {
     /// routes the busy UP-crossings (park the sender), this routes the DOWN-
     /// crossings (a peer's outbound queue drained below `+zdbbl / 2`) so the
     /// scheduler's `apply_dist_events` calls `ProcessTable::resume_dist_port`,
-    /// returning EVERY sender parked on that peer's port to the run queue.
+    /// returning every sender parked on that peer's port to the run queue.
     ///
-    /// The daemon serve loop calls this once per cycle, right after
-    /// [`DreamNode::drain_busy_dist_suspends`], so a slow peer that catches up on
-    /// this cycle's `try_flush` releases its parked senders on the same cycle it
-    /// drained.
+    /// Call this after [`DreamNode::drain_busy_dist_suspends`] and after giving
+    /// queued writes a chance to flush. A peer that catches up can then release
+    /// its parked senders in the same drive cycle.
     ///
     /// # OTP citation
     ///
@@ -3575,8 +3386,8 @@ impl DreamNode {
         self.pool.get(node).map(|p| p.conn.out_queue.queue_size())
     }
 
-    /// Serve-loop backstop for the accumulating dist producer: NON-BLOCKING
-    /// `try_flush` every pooled peer, reconciling each peer's `+zdbbl` watermark
+    /// Try a non-blocking flush on every pooled peer, reconciling each peer's
+    /// `+zdbbl` watermark
     /// to its real pending write bytes.
     ///
     /// Run once per cycle BETWEEN [`DreamNode::drain_busy_dist_suspends`] and
@@ -3777,11 +3588,11 @@ impl DreamNode {
     }
 
     /// Re-dial every previously-connected node that has since dropped out of
-    /// the pool and whose [`ReconnectBackoff`] window has elapsed at `now`.
+    /// the pool and whose reconnect-backoff window has elapsed at `now`.
     ///
-    /// This is the auto-reconnect sweep called by the daemon's periodic
-    /// reconnect timer.  It mirrors the existing `dial_seeds` path but targets
-    /// nodes in [`Self::dropped_peers`] rather than a static seed list, so nodes
+    /// A runtime can call this from its periodic reconnect timer. It mirrors
+    /// [`dial_seeds`](Self::dial_seeds) but targets
+    /// nodes recorded after passive disconnects rather than a static seed list, so nodes
     /// that were never configured as seeds (they dialed in initially) are also
     /// healed after a disconnect.
     ///
@@ -3790,16 +3601,15 @@ impl DreamNode {
     /// a fresh backoff). A failed dial grows the peer's backoff so a permanently-
     /// dead peer is re-dialed on a log-spaced schedule, not every sweep.
     ///
-    /// `now` is the daemon's monotonic clock (`Instant::now()`), threaded in so
-    /// the schedule is deterministic under test.
+    /// Pass the runtime's current monotonic time. Accepting it as an argument
+    /// keeps reconnect scheduling deterministic in tests.
     ///
     /// # OTP analogue
     ///
     /// None directly: `net_kernel` does not re-dial a dropped node on a timer
     /// (reconnection is demand-driven, or nodeup-driven via `global` in a
-    /// `connect_all` mesh). This sweep is DREAM's daemon-level auto-heal -- the
-    /// `libcluster` static-seed pattern -- with backoff so it behaves like a
-    /// well-mannered cluster manager rather than a tight retry loop.
+    /// `connect_all` mesh). This is an additive DREAM reconnect policy with
+    /// exponential backoff.
     pub async fn reconnect_dropped(&mut self, now: Instant) -> SeedDialOutcome {
         // Snapshot the due set to avoid borrow conflicts while we dial.
         let candidates = self.due_dropped_peers(now);

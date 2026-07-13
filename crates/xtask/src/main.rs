@@ -402,6 +402,8 @@ fn cmd_preflight() -> Result<(), String> {
                 "dreamvm-host-runtime",
                 "-p",
                 "dreamvm-fiber",
+                "-p",
+                "dreamvm-node",
             ],
             None,
         ),

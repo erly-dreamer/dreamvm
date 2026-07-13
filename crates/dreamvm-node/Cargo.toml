@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "Per-node coordinator wrapping erly-node-tokio; routes incoming dist signals to dreamvm-mailbox"
+description = "Runtime coordination and process routing for Erlang distribution"
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }
