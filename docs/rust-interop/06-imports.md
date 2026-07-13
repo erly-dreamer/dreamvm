@@ -1,172 +1,242 @@
-# 06 -- Imports: calling BEAM from Rust
+# Calling BEAM functions from Rust
 
-The other direction of the boundary: Rust code invoking Erlang/Elixir.
-Two primitives cover every context; a macro ladder makes the common
-case read like a function call; validation and failure are BEAM-honest.
+Rust code can call Erlang, Elixir, and Gleam modules through the same module,
+function, and arity convention used by BEAM code. Use a typed import for a
+stable function you call repeatedly. Use `Node::eval` when the target is
+dynamic, the call should be asynchronous, or a generated wrapper would add no
+value.
 
-## The two primitives
+This guide uses the application-facing `dreamvm_native::prelude::*`. For the
+term representation used by arguments and return values, see
+[Terms and the codec](02-terms-and-codec.md).
 
-- **`eval`** -- run an MFA on a fresh, ephemeral, crash-isolated helper
-  process (spawn + apply + monitored reply + teardown). Available from
-  every context (fiber verb, `Node::eval`, blocking twin). Callee death
-  is a typed error, never your crash; the helper is preemptible like
-  any process. **This is the default.** (The off-VM half --
-  `Node::eval` / `eval_blocking` over `HostOp::Eval`'s alias-reply
-  runner -- LANDED v0.8 C3, WITH the criterion eval bench
-  [`crates/dreamvm/benches/eval_roundtrip.rs`]: the full off-VM
-  round-trip -- ingress push + idle-wake `Notify` + alias register +
-  transient runner + `arith:add/2` + alias reply + decode -- measures
-  **~3 us wall** on the landed path. The 0.8-0.9x cost figure below is an
-  instructions:u ratio vs the resident gen_call hop (counters-not-wall);
-  re-pinning THAT number is a `perf stat` A/B of this workload vs
-  `gen_server_ping_pong`, a perf-harness follow-on -- not a criterion
-  wall number.)
-- **`call`** -- gen_call to an EXISTING process (`04-messaging.md`).
-  From the suspendable contexts (fiber, in-scheduler) it parks via
-  native selective receive; from off-VM contexts (async, thread,
-  `Node`) replies route through a channel-backed alias (`03` "Who may
-  suspend" is authoritative).
+## Declare a typed module
 
-Plus the specialist: **inline `apply`** -- run the callee on YOUR
-process, your reductions, no hop at all. Opt-in per import site, with a
-hard no-suspend contract (below).
-
-## The cost ladder (measured numbers, honest defaults)
-
-`eval`'s isolation is CHEAP -- it is a different SHAPE than `call`,
-not that hop plus a spawn surcharge. Measured (min-of-7,
-instructions:u, boot-subtracted): the resident gen_call hop is ~94k
-instructions on DREAM (a full `gen_server:call`, ~8.7x OTP); eval's
-floor is ~74-83k (~7x OTP) -- **0.8-0.9x the resident hop, at or
-slightly below it** -- because spawn + apply + monitored-reply +
-teardown skips the gen_server/gen/sys framework layer the resident
-hop pays, and process spawn/teardown costs less than that layer. OTP
-shows the same ~1x relationship, so the finding is structural, not a
-DREAM artifact. Consequence: **choosing eval over call is never a
-performance decision** -- same order of magnitude everywhere; pick by
-SHAPE (isolated one-shot vs stateful server). Two honest line items on
-top of the in-VM floor for a Rust caller: the C4 copy-out of the reply
-(O(term size)) and the host-op drain latency -- small, named,
-off-the-hop-budget. (The full boundary cost model, incl. the two-tax
-separation and the Rust-server-vs-OTP-server crossover, is
-`15-performance.md`.) The ladder, restated by what each rung is FOR:
-
-- **Rung 1 -- `#[import(inline)]`:** ~a function call -- the ONLY rung
-  that changes the order of magnitude. For PURE, non-suspending hot
-  functions (unit conversion, policy lookup). Ships together with its
-  fault contract (below) -- never before.
-- **Rung 2 -- served process + `call`:** for STATEFUL callees -- a
-  long-lived process (either side of the boundary) you gen_call. A
-  state decision, not a cost decision.
-- **Rung 0 -- `eval` (default):** crash-isolated, preemptible,
-  spawn-per-call, and measured to cost no more than a resident call.
-  Use it freely; profiling, not rate-of-call heuristics, is what
-  escalates an import off this rung.
-- **Rung 3 -- pooled eval helpers: RESERVED, and demoted by the
-  measurement.** With no spawn surcharge to collapse, pooling's only
-  remaining case is contention/latency shaping under extreme load --
-  evidence-gated harder than before. (The process-row alias-pooling
-  rejection still does not forbid it; a pool mints fresh aliases.)
-
-## The macro ladder
+`beam_module` turns body-less Rust signatures into typed wrappers:
 
 ```rust
-#[beam_module("Elixir.Skutter.Rules")]
-mod rules {
-    #[import]                                   // Rung 0: eval-backed
-    pub(super) fn corridor_policy(zone: u32) -> Policy;
+use dreamvm_native::prelude::*;
 
-    #[import(inline)]                           // Rung 1: in-process apply
-    pub(super) fn speed_limit(class: RobotClass) -> u32;
+#[derive(Decode, Encode)]
+#[term(tuple)]
+struct Quote {
+    cents: u64,
 }
-// call site:
-let policy = rules::corridor_policy(env, zone)?;
+
+#[beam_module("Elixir.MyApp.Pricing")]
+mod pricing {
+    #[import]
+    pub fn quote(sku: String, quantity: u64) -> Quote;
+}
 ```
 
-Under it: L0 is the raw verbs; L1 is a `call!`-style one-off macro; L2
-is `#[beam_module]` (the workhorse above); L3 is the typed service
-client -- `Request` + `ServiceClient` (`04-messaging.md`) -- for
-protocol-shaped surfaces where the server may be Elixir, Erlang, or
-Rust indistinguishably.
+Call the generated function with a `Node` followed by its declared arguments:
 
-Macro-spike-frozen grammar rules for L2 (each forced by prototyping,
-not taste):
+```rust
+let quote = pricing::quote(&node, "ABC-123".to_owned(), 2)?;
+```
 
-- **Imports always return `Result`.** A declared `-> u32` signature
-  expands to `Result<u32, ImportError>` because the call boundary can
-  fail (`undef`, a raised exception, timeout, or decode failure).
-  Uniform call sites (`let x = m::f(env, a)?;`) beat saving one `?`;
-  no bare-`T` call form is offered.
-- **The declared return type is the actual BEAM reply shape.** A Rust
-  `Result<T, E>` declaration is rejected because BEAM has no universal
-  business-error protocol. If a function returns `{:ok, value}` or
-  `{:error, reason}`, model that protocol as a decodable enum. This keeps
-  application conventions separate from failures in the import boundary.
-- **Rust visibility and docs survive expansion.** The macro injects
-  `use super::*;`, so signature types resolve where the author wrote them. The
-  generated module and wrappers keep their declared visibility and doc
-  comments; nothing becomes public merely because it crosses into BEAM.
-  Registration statics remain private implementation details.
-- **Implementer note:** the body of `#[beam_module]` is extern-style
-  items (body-less `fn` declarations) -- it parses via foreign-item
-  machinery, not as a normal module.
-- `#[import(inline)]` and any future rung markers are mutually
-  exclusive per import, enforced with an error that explains both
-  rungs.
+The declaration says that the BEAM target is
+`Elixir.MyApp.Pricing:quote/2`. The wrapper encodes both arguments, runs the
+function, and decodes its return term as `Quote`. Although the declaration says
+`-> Quote`, the generated Rust function returns
+`Result<Quote, ImportError>`.
 
-## Validation: boot + reload, with an honest contract
+Use an Elixir module's full atom name, such as `"Elixir.MyApp.Pricing"`. Erlang
+and Gleam modules use their lowercase module atom, such as `"lists"` or
+`"my_app_worker"`. Invalid module names are compile errors. The Rust function
+name becomes the BEAM function name, and the number of arguments determines
+the arity.
 
-What OTP guarantees about a call to a reloadable module: nothing --
-a reload can drop an export and callers get `undef` at call time.
-DREAM cannot promise more for the BEAM half without diverging, so the
-contract is BEAM-parity failure plus tooling OTP never had:
+Every item inside the module needs `#[import]` or `#[import(inline)]`. Imported
+functions cannot be async, take `self`, or be generic. Visibility and rustdoc
+comments on the module and functions are preserved.
 
-1. **Boot check.** Registered imports are validated (existence + arity)
-   at boot: a target in a LOADED module that is missing FAILS boot with
-   the full list; a not-yet-loaded module warns and validates at its
-   first load.
-2. **Reload re-check.** The module-reload path re-validates the
-   registered import set for that module (a per-module subset -- cheap)
-   after install. A now-missing target emits a loud warning and lands
-   in a stale-imports table.
-3. **Introspection.** `dreamvm:native_info` lists currently-dangling
-   imports, so "will this reload break my native callers" is a
-   queryable question, not a 3am discovery.
-4. **Runtime failure = `undef`.** If a stale import is called anyway,
-   the helper's apply raises the ordinary `{undef, [{M,F,A,..}]}` --
-   matchable, BEAM-shaped, surfaced as `ImportError::Undef`. (Precision
-   matters here: the failure is `undef`, not `badfun`; `badfun` is
-   reserved for stale captured fun VALUES, which the fun-handle path
-   already reports faithfully.)
+## Model application results as terms
 
-Default posture is WARN on a breaking reload -- refusing would diverge
-from BEAM reload semantics and can brick a legitimate rolling deploy
-where the caller updates in the same wave. A STRICT mode (config/CI
-flag) refuses instead, for teams that want the gate. This posture and
-the stale-import table belong to one VM, not the host process: two VMs
-in one application may use different strict settings and their
-`native_info` results cannot leak across the boundary. The
-`DREAM_STRICT_IMPORTS` default is read when each VM is constructed.
-Strict rejection happens before the candidate generation is visible
-and returns the rejected module plus the complete missing-MFA list.
+`ImportError` describes failure of the call boundary. It does not represent an
+application's normal error result. If the BEAM function returns
+`{:ok, value}` or `{:error, reason}`, decode that shape into a Rust enum:
 
-## The inline fault contract (R6)
+```rust
+#[derive(Decode)]
+struct Product {
+    name: String,
+}
 
-Inline apply is the one re-entry that cannot suspend -- it runs on the
-importing process's own stack. A callee that suspends (calls `receive`,
-traps) raises the catchable `error:{inline_apply_suspended, MFA}` in
-BOTH build profiles. This replaces the dormant debug-assert arm in the
-shipped tree and ships WITH the first `#[import(inline)]`, never
-before. The failure mode is documented at the attribute: marking an
-import `inline` is an assertion about the callee's behavior, and a
-routine Elixir refactor (the function starts calling a GenServer) turns
-into this error -- catchable, named, and pointing at exactly the import
-to demote to Rung 0/2.
+#[derive(Decode)]
+enum LookupResult {
+    Ok(Product),
+    Error(String),
+}
 
-## Hot-reload interaction (the seam, stated)
+#[beam_module("Elixir.MyApp.Catalog")]
+mod catalog {
+    #[import]
+    pub fn lookup(sku: String) -> LookupResult;
+}
+```
 
-Typed imports are `Mfa`-resolved at call time, so a reloaded module's
-NEW code serves the next import call -- imports are hot-reload-
-TRANSPARENT in the direction BEAM developers expect. The reverse
-promise (the import target never disappears) is exactly what the
-validation contract above makes honest instead of false.
+Declaring an imported function as `-> Result<T, E>` is a compile error. BEAM
+does not assign one universal meaning to tagged result tuples, so the protocol
+type must describe the actual returned term.
+
+## Choose a call mode
+
+### Await an isolated call with `Node::eval`
+
+`Node::eval` runs the MFA in a fresh BEAM process. The helper has its own
+mailbox, reductions, and failure boundary. The caller awaits a result and may
+set a timeout:
+
+```rust
+let absolute: i64 = node
+    .eval(
+        "erlang",
+        "abs",
+        &[-42_i64],
+        std::time::Duration::from_secs(2),
+    )
+    .await?;
+```
+
+If the BEAM code raises, the helper exits and the Rust caller receives
+`EvalError::Raised`; it does not crash the native process. On timeout, DREAM
+cancels the helper. Use `eval_blocking` only from an ordinary OS thread, never
+from a Tokio worker or the scheduler thread.
+
+An async process home can capture its `Node` and await `Node::eval`. A thread
+home can use `eval_blocking`. Fibers do not yet expose eval; see
+[Known issues](known-issues.md#the-process-home-effect-surfaces-are-incomplete).
+
+### Use a typed import from synchronous host code
+
+Generated import wrappers are currently synchronous. With a public `Node`
+host, the wrapper uses the same crash-isolated runner as `eval_blocking` and
+therefore must also run off Tokio worker and scheduler threads:
+
+```rust
+let quote = pricing::quote(&node, sku, quantity)?;
+```
+
+Typed imports are useful when the MFA and its Rust types are stable enough to
+declare once. They give call sites a normal Rust signature and register the
+target for boot and reload validation.
+
+There is not yet an async generated wrapper. In async code, call `Node::eval`
+directly or move the synchronous import to `tokio::task::spawn_blocking`.
+
+### Inline apply is an in-scheduler integration tool
+
+`#[import(inline)]` declares that a target may run on the calling BEAM
+process's stack and reductions:
+
+```rust
+#[beam_module("Elixir.MyApp.Units")]
+mod units {
+    #[import(inline)]
+    pub fn millimetres_to_inches(value: f64) -> f64;
+}
+```
+
+Inline code cannot receive, trap, or otherwise suspend. If it tries, DREAM
+returns `ImportError::InlineSuspended` naming the MFA. Raised exceptions are
+returned as `ImportError::Raised` to the Rust integration that invoked it.
+
+The application-facing `Node` has no calling BEAM process, so it always uses
+isolated evaluation and does not honor the inline marker. DREAM's internal
+in-scheduler import host has the opposite constraint: it cannot wait for an
+eval helper, so every call through that host runs inline. The current public
+SDK does not expose a context where changing `#[import]` to
+`#[import(inline)]` changes execution. Treat the marker as runtime-integration
+metadata for now, not as an application-level performance switch. This gap is
+tracked in [Known
+issues](known-issues.md#typed-import-execution-modes-are-not-exposed-consistently).
+
+## Handle import errors
+
+Match `ImportError` rather than parsing its display text:
+
+```rust
+match pricing::quote(&node, sku, quantity) {
+    Ok(quote) => use_quote(quote),
+    Err(ImportError::Undef {
+        module,
+        function,
+        arity,
+    }) => eprintln!("missing import: {module}:{function}/{arity}"),
+    Err(ImportError::Raised(exception)) => {
+        eprintln!("BEAM code raised: {exception}");
+    }
+    Err(ImportError::Decode(error)) => {
+        eprintln!("unexpected return term: {error}");
+    }
+    Err(error) => eprintln!("import failed: {error}"),
+}
+```
+
+The variants are:
+
+- `Undef`: the imported MFA itself is not exported;
+- `Raised`: the target ran and raised, preserving class, reason, and
+  stacktrace;
+- `InlineSuspended`: inline code attempted to suspend;
+- `Timeout`: the host's timeout elapsed;
+- `Decode`: the success term did not decode as the declared Rust type;
+- `Dispatch`: the call could not be submitted to the VM;
+- `Closed`: the VM stopped before replying; and
+- `InvalidReply`: the runtime returned an invalid transport envelope.
+
+`Timeout` is part of the host contract, but neither shipped host currently
+provides a timed import path: `Node` blocks without a timeout, while the
+in-scheduler host runs inline. Use `Node::eval` when the call needs a bound.
+
+An `undef` raised deeper inside an existing import is `Raised`, not `Undef`.
+DREAM checks that the first stack frame names the declared target before using
+the specialized variant.
+
+For the relationship between `ImportError`, `EvalError`, BEAM exceptions, and
+process exits, see [Failures, exits, and cancellation](05-lifecycle.md).
+
+## Boot and reload validation
+
+Each generated import registers its MFA in the final Rust binary. A VM checks
+those registrations against its own code server:
+
+- At boot, an import whose module is already loaded but whose export is missing
+  causes `Dream::start` to return `BootError::MissingNativeImports`. The error
+  lists every missing target found in that pass.
+- A module not loaded at boot is allowed. DREAM checks its imports when the
+  module is loaded later.
+- A normal reload that removes an imported export is accepted, matching BEAM
+  hot-code behavior. DREAM records the dangling import. Calling it returns
+  `ImportError::Undef`.
+- Set `DREAM_STRICT_IMPORTS=1` (or `true`) before constructing the VM to reject
+  a load that would break an import. The previous module generation remains
+  active. The setting is captured when each VM is created; changing the
+  environment later does not update a running VM.
+
+Imports resolve the MFA at call time. A successful reload therefore serves the
+next call without rebuilding the Rust binary.
+
+From BEAM code, `dreamvm:native_info(NativePid)` includes the VM's current
+`dangling_imports` list. The strict setting has no `DreamConfig` builder yet;
+the environment variable is the only application-facing configuration.
+
+## Prefer a process boundary for state or waiting
+
+An imported function is a good fit for a stateless computation or a one-shot
+operation whose result is the function's return term. Use a process or service
+boundary instead when the BEAM side:
+
+- owns mutable state across calls;
+- needs to receive messages or wait for I/O;
+- should be supervised and restarted independently;
+- needs backpressure through a mailbox; or
+- has a lifecycle that Rust callers should monitor.
+
+For a stateful request/reply service, define a `Request` and use
+`Node::call`, `ProcessHandle::call`, or `Fiber::call`. The target may be an
+Elixir GenServer or a native typed service with the same wire protocol. See
+[Messaging between Rust and BEAM processes](04-messaging.md) and [Choosing a
+process home](01-tiers.md).

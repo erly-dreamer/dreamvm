@@ -10,6 +10,19 @@ not keep resolved items.
 
 ## Correctness defects
 
+### Atomic module loads do not warn about dangling imports
+
+Non-strict `erlang:finish_loading/1` accepts a batch that removes an imported
+export and updates the VM's `dangling_imports` state, but that commit path does
+not emit the warning produced by the scheduler registration and ordinary
+single-module splice paths. Introspection and the eventual `Undef` remain
+correct; operators can miss the reload-time diagnostic.
+
+Evidence: `runtime_code_loading.rs` records each batch member after commit but
+has no warning branch alongside the two `loaded module breaks native imports`
+sites. Owner: interpreter code loading in the
+[interop backlog](../process/backlog.md#1-the-interop-buildout).
+
 ### Fibers cannot run during the daemon's synchronous boot shim
 
 The daemon drives boot on one thread and later moves the scheduler to its final
@@ -107,6 +120,24 @@ fire-and-forget send operation.
 
 Evidence: `dreamvm-fiber::handle`, `AsyncCtx`, `ThreadCtx`, and `Node` enumerate
 the current effect surfaces. Owner: native process homes in the
+[interop backlog](../process/backlog.md#1-the-interop-buildout).
+
+### Typed import execution modes are not exposed consistently
+
+`beam_module` generates synchronous wrappers. The application-facing `Node`
+host always runs those calls through blocking isolated eval, including imports
+marked `#[import(inline)]`. The in-scheduler `EnvImportHost` is not exported by
+the application facade and has the inverse constraint: it runs every import
+inline, including plain `#[import]`. Changing the attribute therefore does not
+currently change execution through either host.
+
+There is also no generated async wrapper, and strict import validation can only
+be selected with `DREAM_STRICT_IMPORTS` before VM construction rather than
+through `DreamConfig`.
+
+Evidence: the `beam_module` expansion in `dreamvm-nif-derive`, the `ImportHost`
+implementations for `Node` and `EnvImportHost`, and the import boot/reload tests.
+Owner: native import facade and host-runtime configuration in the
 [interop backlog](../process/backlog.md#1-the-interop-buildout).
 
 ### `dreamvm_native:get_state/1` has no client wrapper
