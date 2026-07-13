@@ -32,6 +32,18 @@ pub enum CallReply<S> {
         /// Milliseconds until the receive-timeout fires.
         after_ms: u64,
     },
+    /// Reply immediately, then hibernate while waiting for the next message.
+    ///
+    /// This is OTP's `{reply, Reply, State, hibernate}` action. Runtime bridges
+    /// that can compact process state should do so after sending the reply and
+    /// before waiting. Other bridges may treat hibernation as an ordinary
+    /// blocking wait without changing callback behavior.
+    ReplyHibernate {
+        /// The term to send back to the caller.
+        reply_term: Term,
+        /// The next state.
+        state: S,
+    },
     /// Defer the reply: hand off the `GenCallEnvelope` to a worker thread
     /// (or anywhere), reply later via `Node::reply_gen_call`, and continue
     /// with the new state.
@@ -59,6 +71,16 @@ pub enum CallReply<S> {
         state: S,
         /// Milliseconds until the receive-timeout fires.
         after_ms: u64,
+    },
+    /// Defer the reply, then hibernate while waiting for the next message.
+    ///
+    /// This is OTP's `{noreply, State, hibernate}` action returned from
+    /// `handle_call`. The callback retains `envelope` for a later reply.
+    DeferHibernate {
+        /// The envelope to reply to later, from any thread.
+        envelope: GenCallEnvelope,
+        /// The next state.
+        state: S,
     },
     /// Stop the server after replying. The drive loop exits after sending the
     /// reply; [`GenServer::terminate`] is called with `reason`.
@@ -106,6 +128,13 @@ pub enum CastReply<S> {
         /// Milliseconds until the receive-timeout fires.
         after_ms: u64,
     },
+    /// Hibernate while waiting for the next message.
+    ///
+    /// This is OTP's `{noreply, State, hibernate}` action.
+    Hibernate {
+        /// The next state.
+        state: S,
+    },
     /// Stop the server. [`GenServer::terminate`] is called with `reason`.
     Stop {
         /// The exit reason, delivered to [`GenServer::terminate`].
@@ -134,6 +163,13 @@ pub enum InfoReply<S> {
         state: S,
         /// Milliseconds until the receive-timeout fires.
         after_ms: u64,
+    },
+    /// Hibernate while waiting for the next message.
+    ///
+    /// This is OTP's `{noreply, State, hibernate}` action.
+    Hibernate {
+        /// The next state.
+        state: S,
     },
     /// Stop the server. [`GenServer::terminate`] is called with `reason`.
     Stop {
@@ -200,6 +236,12 @@ pub enum ContinueReply<S> {
         state: S,
         /// Milliseconds until the receive-timeout fires.
         after_ms: u64,
+    },
+    /// Hibernate while waiting for the next message (OTP `{noreply, State,
+    /// hibernate}`).
+    Hibernate {
+        /// The next state.
+        state: S,
     },
     /// Chain another continue: run [`GenServer::handle_continue`] again with
     /// `cont` before touching the mailbox (OTP `{noreply, State, {continue,

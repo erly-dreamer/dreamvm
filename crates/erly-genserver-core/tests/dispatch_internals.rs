@@ -81,6 +81,49 @@ fn outcome_from_call_reply_reply_carries_envelope_and_reply() {
     }
 }
 
+/// A reply-bearing hibernate sends the reply before returning the hibernate
+/// instruction to the drive loop.
+#[test]
+fn reply_hibernate_replies_and_preserves_state() {
+    let envelope = test_envelope();
+    let outcome = outcome_from_call_reply(
+        CallReply::ReplyHibernate {
+            reply_term: ok(),
+            state: 17u32,
+        },
+        envelope.clone(),
+    );
+
+    let mut stub = StubSubstrate::new("host@stub");
+    let applied = apply_outcome(&mut stub, outcome);
+    assert!(matches!(applied, ApplyResult::Hibernate(17)));
+    assert!(stub.ops().into_iter().any(|op| {
+        matches!(op, StubSubstrateOp::GenCallReply { to, reply }
+            if to == envelope.from_pid && reply == ok())
+    }));
+}
+
+/// Every no-reply callback family carries the same hibernate instruction.
+#[test]
+fn no_reply_hibernate_actions_map_to_hibernate_outcomes() {
+    let deferred = outcome_from_call_reply(
+        CallReply::DeferHibernate {
+            envelope: test_envelope(),
+            state: 1u32,
+        },
+        test_envelope(),
+    );
+    assert!(matches!(deferred, Outcome::Hibernate(1)));
+    assert!(matches!(
+        outcome_from_cast_reply(CastReply::Hibernate { state: 2u32 }),
+        Outcome::Hibernate(2)
+    ));
+    assert!(matches!(
+        outcome_from_info_reply(InfoReply::Hibernate { state: 3u32 }),
+        Outcome::Hibernate(3)
+    ));
+}
+
 /// CallReply::Stop propagates reply, reason, and state into StopWithReply.
 #[test]
 fn outcome_from_call_reply_stop_carries_envelope_and_reply() {

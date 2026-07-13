@@ -60,6 +60,7 @@ impl GenServer for WarmUp {
                 state,
                 after_ms: 250,
             },
+            Term::Atom(a) if a.as_str() == "sleep" => ContinueReply::Hibernate { state },
             // A continue that decides the warm-up failed.
             Term::Atom(a) if a.as_str() == "abort" => ContinueReply::Stop {
                 reason: atom("warmup_failed"),
@@ -142,6 +143,14 @@ fn continue_can_arm_a_receive_timeout() {
             assert_eq!(after_ms, 250);
         }
         _ => panic!("expected a receive-timeout continue verdict"),
+    }
+}
+
+#[test]
+fn continue_can_hibernate_before_returning_to_the_mailbox() {
+    match dispatch_continue::<WarmUp>(7, atom("sleep")) {
+        ContinueApply::Hibernate { state } => assert_eq!(state, 7),
+        _ => panic!("expected a hibernate continue verdict"),
     }
 }
 

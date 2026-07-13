@@ -85,6 +85,7 @@ fn step<S: NodeSubstrate>(substrate: &mut S, event: SubstrateEvent, state: i64) 
         // Counter never returns a timeout; unreachable here. This helper drives
         // no TimeoutTimer, so just thread the state through.
         ApplyResult::ContinueTimeout { state, .. } => state,
+        ApplyResult::Hibernate(state) => state,
         ApplyResult::Stop { state, .. } => state,
         // Counter::handle_call never returns CallReply::Stop, so this is
         // unreachable in practice. Return the state to stay exhaustive.
@@ -460,6 +461,7 @@ fn stop_with_reply_drive_loop_terminate_before_reply() {
         }
         ApplyResult::Continue(_)
         | ApplyResult::ContinueTimeout { .. }
+        | ApplyResult::Hibernate(_)
         | ApplyResult::Stop { .. } => {
             panic!("expected StopWithReply from a CallReply::Stop; got wrong variant");
         }

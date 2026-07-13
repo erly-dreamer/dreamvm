@@ -339,6 +339,12 @@ async fn run_drive_loop<G: AsyncGenServer>(
                     drop(sub);
                     state = next;
                 }
+                ApplyResult::Hibernate(next) => {
+                    // The task already parks on mailbox.recv and this bridge
+                    // has no compactable BEAM heap. Foreign runtimes can use
+                    // the distinct result to perform their own compaction.
+                    state = next;
+                }
                 ApplyResult::Stop {
                     reason,
                     state: stopped,
@@ -420,6 +426,9 @@ async fn run_drive_loop<G: AsyncGenServer>(
                         let mut sub = node.substrate().await;
                         timer.arm(&mut sub, &pid, after_ms);
                         drop(sub);
+                        state = next;
+                    }
+                    ApplyResult::Hibernate(next) => {
                         state = next;
                     }
                     ApplyResult::Stop {

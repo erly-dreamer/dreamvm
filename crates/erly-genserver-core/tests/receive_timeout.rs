@@ -129,6 +129,7 @@ fn drive<G: GenServer>(
             timer.arm(stub, pid, after_ms);
             Some(next)
         }
+        ApplyResult::Hibernate(next) => Some(next),
         ApplyResult::Stop { .. } | ApplyResult::StopWithReply { .. } => None,
     }
 }

@@ -108,6 +108,7 @@ async fn peer_connected_dispatches_nodeup() {
     let state = match result {
         ApplyResult::Continue(s) => s,
         ApplyResult::ContinueTimeout { .. } => panic!("expected Continue, got ContinueTimeout"),
+        ApplyResult::Hibernate(_) => panic!("expected Continue, got Hibernate"),
         ApplyResult::Stop { .. } => panic!("expected Continue"),
         // NodeUp routes to handle_info -> InfoReply, which never carries a
         // gen_call envelope; this arm is unreachable in practice.
@@ -146,6 +147,7 @@ async fn peer_disconnected_dispatches_nodedown() {
     let state = match result {
         ApplyResult::Continue(s) => s,
         ApplyResult::ContinueTimeout { .. } => panic!("expected Continue, got ContinueTimeout"),
+        ApplyResult::Hibernate(_) => panic!("expected Continue, got Hibernate"),
         ApplyResult::Stop { .. } => panic!("expected Continue"),
         // NodeDown routes to handle_info -> InfoReply, which never carries a
         // gen_call envelope; this arm is unreachable in practice.
@@ -182,6 +184,7 @@ async fn other_node_events_silently_ignored() {
     let state = match result {
         ApplyResult::Continue(s) => s,
         ApplyResult::ContinueTimeout { .. } => panic!("expected Continue, got ContinueTimeout"),
+        ApplyResult::Hibernate(_) => panic!("expected Continue, got Hibernate"),
         ApplyResult::Stop { .. } => panic!("expected Continue"),
         // Non-peer events return Continue immediately; this arm is unreachable.
         ApplyResult::StopWithReply { .. } => panic!("unexpected StopWithReply"),

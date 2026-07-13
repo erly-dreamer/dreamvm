@@ -99,6 +99,13 @@ pub fn run_drive_loop<G: GenServer>(
                     timer.arm(node, &pid, after_ms);
                     state = next;
                 }
+                ApplyResult::Hibernate(next) => {
+                    // This Rust bridge already blocks in mailbox.recv and has
+                    // no compactable BEAM process heap. Preserve the callback
+                    // instruction for foreign drivers while treating it as the
+                    // same blocking wait here.
+                    state = next;
+                }
                 ApplyResult::Stop { reason, state } => {
                     G::terminate(reason, state);
                     return;
@@ -143,6 +150,11 @@ pub fn run_drive_loop<G: GenServer>(
                         after_ms,
                     } => {
                         timer.arm(node, &pid, after_ms);
+                        state = next;
+                    }
+                    ApplyResult::Hibernate(next) => {
+                        // See the node-event arm above: the concrete Rust
+                        // bridge has no additional compaction step.
                         state = next;
                     }
                     ApplyResult::Stop { reason, state } => {

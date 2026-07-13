@@ -175,6 +175,7 @@ fn echo_server_cast_increments_counter() {
     match result {
         CastReply::Continue { state } => assert_eq!(state.cast_count, 1),
         CastReply::ContinueTimeout { .. } => panic!("expected Continue, got ContinueTimeout"),
+        CastReply::Hibernate { .. } => panic!("expected Continue, got Hibernate"),
         CastReply::Stop { .. } => panic!("expected Continue, got Stop"),
     }
 }
@@ -187,6 +188,7 @@ fn echo_server_multiple_casts_accumulate() {
         state = match EchoServer::handle_cast(state, Term::Nil) {
             CastReply::Continue { state } => state,
             CastReply::ContinueTimeout { state, .. } => state,
+            CastReply::Hibernate { state } => state,
             CastReply::Stop { state, .. } => state,
         };
     }

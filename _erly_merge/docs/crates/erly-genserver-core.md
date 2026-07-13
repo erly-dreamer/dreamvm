@@ -75,6 +75,11 @@ sync/async split forces them to:
     stale / cancel) and arms what the applied outcome requested; the engine
     lives substrate-side (only a timer-hosting substrate honours it, a
     timerless one fails loud at the arm). See `src/timeout.rs`.
+  - The callback-requested `hibernate` action. Reply-bearing callbacks send
+    their reply before returning `ApplyResult::Hibernate`; no-reply and
+    continue callbacks return the same driver instruction directly. A foreign
+    runtime can compact its process state before waiting. The shipped Rust
+    bridges already park on mailbox receive and retain their Rust state.
 
 - **Per-runtime (the bridge crates):** the callback trait flavour (sync
   `GenServer` here / async `AsyncGenServer` in `-tokio`),
@@ -104,9 +109,10 @@ trait GenServer { type State; init; init_timeout (default Infinity);
                   handle_call; handle_cast; handle_info;
                   handle_sys (default ignore);
                   trap_exit (default true); terminate }
-enum CallReply<S> { Reply, ReplyTimeout, Defer, DeferTimeout, Stop, StopNoReply }
-enum CastReply<S> { Continue, ContinueTimeout, Stop }
-enum InfoReply<S> { Continue, ContinueTimeout, Stop }
+enum CallReply<S> { Reply, ReplyTimeout, ReplyHibernate,
+                    Defer, DeferTimeout, DeferHibernate, Stop, StopNoReply }
+enum CastReply<S> { Continue, ContinueTimeout, Hibernate, Stop }
+enum InfoReply<S> { Continue, ContinueTimeout, Hibernate, Stop }
 enum SysReply<S>  { Reply, Ignore }
 
 // timeout.rs -- the receive-timeout leg (OTP's {noreply|reply, .., Timeout} /
@@ -123,16 +129,18 @@ enum Dispatch { Call(GenCallEnvelope), Cast(Term), Info(Term),
                 Sys { from_pid: Pid, tag: GenCallTag, message: SystemMessage },
                 Ignore }
 fn classify(SubstrateEvent) -> Dispatch
-enum Outcome<S> { Continue(S), ContinueTimeout { state, after_ms },
+enum Outcome<S> { Continue(S), ContinueTimeout { state, after_ms }, Hibernate(S),
                   Stop { reason, state },
                   Reply { envelope, reply_term, state },
                   ReplyTimeout { envelope, reply_term, state, after_ms },
+                  ReplyHibernate { envelope, reply_term, state },
                   StopNoReply { reason, state },
                   StopWithReply { envelope, reply_term, reason, state },
                   SysReply { envelope, reply_term, state } }
 enum ApplyResult<S> {
     Continue(S),
     ContinueTimeout { state: S, after_ms: u64 },
+    Hibernate(S),
     Stop { reason: Term, state: S },
     StopWithReply { envelope: Box<GenCallEnvelope>, reply_term: Term,
                     reason: Term, state: S },
@@ -186,7 +194,7 @@ pub use erly_node_substrate::SystemMessage;
   init-time work must yield to the message loop quickly without blocking
   the mailbox.
 
-- **Hibernate + named-timeout actions (`hibernate`, `{timeout, T, Msg}`).**
+- **Named-timeout actions (`{timeout, T, Msg}`).**
   The **integer receive-timeout** leg (`{noreply, State, Timeout}` /
   `{reply, Reply, State, Timeout}` / init `{ok, State, Timeout}`, delivering
   the atom `timeout` to `handle_info`) **landed**: the `…Timeout` reply
@@ -194,11 +202,10 @@ pub use erly_node_substrate::SystemMessage;
   `start_timer` / `cancel_timer` ops (arm a wrapped self-timer on return,
   cancel on the next delivered message, drop a stale fire by ref;
   gen_server.erl:2328-2334, :2373-2388). What remains deferred is the rest of
-  OTP's action type (`gen_server.erl:678-744`): the `hibernate` action, and
-  the **named** timeout `{timeout, T, Msg}` (a custom message rather than the
+  OTP's action type (`gen_server.erl:678-744`): the **named** timeout
+  `{timeout, T, Msg}` (a custom message rather than the
   atom `timeout`, plus the `{abs, Bool}` option). Trigger: a consumer needing
-  hibernation, or a named/absolute timeout distinct from the plain
-  receive-timeout.
+  a named/absolute timeout distinct from the plain receive-timeout.
 
 - **Extended `init` return shapes (stop vs error).** OTP's
   `gen_server:init/1` can return `{ok, State}`, `{ok, State, Action}`, `{stop,

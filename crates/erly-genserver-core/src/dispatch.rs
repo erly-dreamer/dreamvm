@@ -191,6 +191,11 @@ pub fn outcome_from_call_reply<St>(reply: CallReply<St>, envelope: GenCallEnvelo
             state,
             after_ms,
         },
+        CallReply::ReplyHibernate { reply_term, state } => Outcome::ReplyHibernate {
+            envelope,
+            reply_term,
+            state,
+        },
         CallReply::Defer { envelope: _, state } => {
             // Consumer holds the envelope; the driver does not reply.
             Outcome::Continue(state)
@@ -204,6 +209,7 @@ pub fn outcome_from_call_reply<St>(reply: CallReply<St>, envelope: GenCallEnvelo
             // the requested receive-timeout.
             Outcome::ContinueTimeout { state, after_ms }
         }
+        CallReply::DeferHibernate { envelope: _, state } => Outcome::Hibernate(state),
         CallReply::Stop {
             reply_term,
             reason,
@@ -230,6 +236,7 @@ pub fn outcome_from_cast_reply<St>(reply: CastReply<St>) -> Outcome<St> {
         CastReply::ContinueTimeout { state, after_ms } => {
             Outcome::ContinueTimeout { state, after_ms }
         }
+        CastReply::Hibernate { state } => Outcome::Hibernate(state),
         CastReply::Stop { reason, state } => Outcome::Stop { reason, state },
     }
 }
@@ -241,6 +248,7 @@ pub fn outcome_from_info_reply<St>(reply: InfoReply<St>) -> Outcome<St> {
         InfoReply::ContinueTimeout { state, after_ms } => {
             Outcome::ContinueTimeout { state, after_ms }
         }
+        InfoReply::Hibernate { state } => Outcome::Hibernate(state),
         InfoReply::Stop { reason, state } => Outcome::Stop { reason, state },
     }
 }
@@ -323,6 +331,11 @@ pub enum ContinueApply<S> {
         /// Milliseconds until the receive-timeout fires.
         after_ms: u64,
     },
+    /// Hibernate while waiting for the next mailbox message.
+    Hibernate {
+        /// The state to retain while hibernating.
+        state: S,
+    },
     /// Dispatch [`GenServer::handle_continue`] again with `cont` before touching
     /// the mailbox (OTP `{noreply, State, {continue, Continue}}` chained from
     /// `handle_continue`).
@@ -356,6 +369,7 @@ pub fn dispatch_continue<G: GenServer>(state: G::State, cont: Term) -> ContinueA
         ContinueReply::NoReplyTimeout { state, after_ms } => {
             ContinueApply::Timeout { state, after_ms }
         }
+        ContinueReply::Hibernate { state } => ContinueApply::Hibernate { state },
         ContinueReply::Continue { state, cont } => ContinueApply::Chain { state, cont },
         ContinueReply::Stop { reason, state } => ContinueApply::Stop { reason, state },
     }
@@ -459,6 +473,8 @@ pub enum Outcome<S> {
         /// Milliseconds until the receive-timeout fires.
         after_ms: u64,
     },
+    /// Hibernate while waiting for the next message.
+    Hibernate(S),
     /// Stop the server; `reason` goes to [`GenServer::terminate`].
     Stop {
         /// The exit reason.
@@ -489,6 +505,16 @@ pub enum Outcome<S> {
         state: S,
         /// Milliseconds until the receive-timeout fires.
         after_ms: u64,
+    },
+    /// Reply to a `'$gen_call'`, then hibernate while waiting for the next
+    /// message.
+    ReplyHibernate {
+        /// The envelope to reply to.
+        envelope: GenCallEnvelope,
+        /// The reply term.
+        reply_term: Term,
+        /// The state to retain while hibernating.
+        state: S,
     },
     /// Stop the server without sending a reply to the `'$gen_call'` caller.
     ///
@@ -561,6 +587,8 @@ pub enum ApplyResult<S> {
         /// Milliseconds until the receive-timeout fires.
         after_ms: u64,
     },
+    /// The loop should hibernate while waiting for its next message.
+    Hibernate(S),
     /// The loop stops with no pending reply; `reason` goes to
     /// [`GenServer::terminate`].
     Stop {
@@ -615,6 +643,7 @@ pub fn apply_outcome<St, S: NodeSubstrate>(
         Outcome::ContinueTimeout { state, after_ms } => {
             ApplyResult::ContinueTimeout { state, after_ms }
         }
+        Outcome::Hibernate(state) => ApplyResult::Hibernate(state),
         Outcome::Stop { reason, state } => ApplyResult::Stop { reason, state },
         Outcome::StopNoReply { reason, state } => ApplyResult::Stop { reason, state },
         Outcome::Reply {
@@ -636,6 +665,14 @@ pub fn apply_outcome<St, S: NodeSubstrate>(
             // been sent and the loop re-entered.
             let _ = substrate.reply_gen_call(&envelope, reply_term);
             ApplyResult::ContinueTimeout { state, after_ms }
+        }
+        Outcome::ReplyHibernate {
+            envelope,
+            reply_term,
+            state,
+        } => {
+            let _ = substrate.reply_gen_call(&envelope, reply_term);
+            ApplyResult::Hibernate(state)
         }
         Outcome::StopWithReply {
             envelope,
