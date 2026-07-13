@@ -1,84 +1,72 @@
 # Rust and BEAM interoperability
 
-DREAM can host Rust processes alongside Erlang and Elixir processes. Both sides
-use ordinary BEAM terms, pids, mailboxes, links, monitors, and supervision.
-Rust authors work through the `dreamvm-native` facade rather than depending on
-the VM's implementation crates directly.
+DREAM lets Rust and BEAM code share pids, mailboxes, links, monitors, and
+supervision in one executable. Rust application code uses the `dreamvm-native`
+SDK. Erlang, Elixir, and Gleam code sees ordinary BEAM terms and protocols.
 
-This directory currently contains maintainer design references for the v0.8
-interop work. Some pages describe target behavior that is still being built.
-For exact current behavior, prefer the public Rust API, executable tests, and
-the generated surface inventory.
+## Start with a working example
 
-The durable design commitments are small:
+Choose the example closest to the application you are building:
 
-- Rust and BEAM code use ordinary BEAM protocols on the wire.
-- Rust authors get typed APIs at compile time rather than bridge objects at
-  runtime.
-- Capabilities such as sending, spawning, and evaluation are passed explicitly;
-  native code does not gain ambient VM authority.
-- Costs and suspension points should be visible in API types and method names.
+- [Native counter](../../examples/native-counter/) is the smallest typed Rust
+  service hosted by an embedded DREAM VM.
+- [Native supervision](../../examples/native-supervision/) restarts a failed
+  async Rust worker behind one registered name.
+- [Process homes](../../examples/process-homes/) uses the Rust-only
+  `native-processes` feature and demonstrates async tasks, bounded OS threads,
+  and scheduler fibers.
+- [Interop testing](../../examples/interop-testing/) tests an Erlang caller and
+  a typed Rust service in one live VM.
+- [Supervised counter](../../examples/supervised-counter/) assembles an Elixir
+  application whose OTP supervisor owns a Rust service.
 
-## Current entry points
+The examples use public APIs and are exercised by the repository checks.
+DREAM's crates are not published to crates.io yet, so their manifests use path
+dependencies from this source tree.
 
-- The [native counter example](../../examples/native-counter/) is the smallest
-  complete typed service and is executed by `just gate`.
-- The [native supervision example](../../examples/native-supervision/) shows a
-  Rust-authored supervisor replace a failed async worker behind one registered
-  name, with no OTP runtime payload.
-- The [interop testing example](../../examples/interop-testing/) compiles a
-  small Erlang client in a live VM, calls its real typed Rust service, and
-  shows the committed-fixture and oracle-replay path for larger tests.
-- The [process homes example](../../examples/process-homes/) runs one job across
-  fiber, async-task, and bounded-thread processes using only the public SDK.
-- The [supervised counter example](../../examples/supervised-counter/) assembles
-  a Mix application whose Elixir supervisor restarts a crashed Rust service.
-- [`dreamvm-native`](../../crates/dreamvm-native/src/lib.rs) is the
-  one-dependency Rust SDK. Its crate and module rustdoc own the public API
-  contract.
-- [16-surface-inventory.md](16-surface-inventory.md) lists every SDK export and
-  BEAM-visible interop function. `cargo xtask surface-inventory` generates and
-  verifies it.
-- [`tests/external-consumers/`](../../tests/external-consumers/) verifies the
-  facade from projects outside the workspace dependency graph.
-- [`dreamvm-host-runtime` tests](../../crates/dreamvm-host-runtime/tests/)
-  exercise embedding, typed calls, process homes, imports, and supervision
-  against a running VM.
-- [`dreamvm-acceptance` tests](../../crates/dreamvm-acceptance/tests/) cover the
-  mixed Rust and BEAM application seams that have acceptance tests today.
+## Choose the SDK feature set
 
-## Design references
+`dreamvm-native` has two additive feature levels:
 
-- [01-tiers.md](01-tiers.md): where Rust code runs and how to choose a process
-  home.
-- [02-terms-and-codec.md](02-terms-and-codec.md): term encoding, decoding,
-  borrowing, and ownership.
-- [03-env-and-suspend.md](03-env-and-suspend.md): native call context,
-  suspension, and the borrow rules around it.
-- [04-messaging.md](04-messaging.md): typed requests, deliveries, replies, and
-  selective receive.
-- [05-lifecycle.md](05-lifecycle.md): boundary errors, BEAM exceptions,
-  process exits, panic containment, cancellation, and supervision behavior.
-- [06-imports.md](06-imports.md): calling Erlang and Elixir from Rust.
-- [07-assembly.md](07-assembly.md): linking native crates into a DREAM binary.
-- [08-observability.md](08-observability.md): process and runtime
-  introspection.
-- [09-acceptance.md](09-acceptance.md): intended end-to-end release coverage.
-- [11-coming-from-rust.md](11-coming-from-rust.md): concepts and choices for
-  Rust developers.
-- [12-coming-from-erlang.md](12-coming-from-erlang.md): concepts and choices
-  for Erlang and Elixir developers.
-- [13-lints.md](13-lints.md): interop-specific static checks.
-- [14-embedding.md](14-embedding.md): running DREAM inside a Rust program.
-- [15-performance.md](15-performance.md): choosing a boundary and measuring its
-  cost in an application workload.
+| Feature selection | Includes | Choose it when |
+| --- | --- | --- |
+| Default features (`beam`) | Native processes plus BEAM loading, execution, BIF authoring, imports, and runtime bundles | The application runs Erlang, Elixir, or Gleam code |
+| `default-features = false, features = ["native-processes"]` | Native pids, mailboxes, links, monitors, supervision, and all three Rust process homes | The application only needs DREAM's Rust process model |
 
-These documents are being reduced from implementation plans into current
-architecture and task guides. Verify a design claim against the tree before
-using it as an implementation fact.
+The `beam` feature includes `native-processes`. Normal Cargo feature unification
+therefore remains additive if another dependency requests the full VM.
 
-## Naming
+## Follow a task guide
 
-User-facing commands, modules, and packages use `dreamvm`. The project and VM
-are called DREAM in prose. Existing `dream.toml` configuration filenames keep
-their shipped spelling.
+- [Coming from Rust](11-coming-from-rust.md) introduces the SDK, typed
+  protocols, process homes, and the Rust-only build.
+- [Coming from Erlang or Elixir](12-coming-from-erlang.md) shows how a native
+  service fits into BEAM protocols, tests, and supervision trees.
+- [Embedding DREAM](14-embedding.md) covers VM ownership, runtime contents,
+  Tokio integration, multiple local VMs, and shutdown.
+- [Building a mixed application](07-assembly.md) covers `dreamvm build`, native
+  crates, Mix/rebar3/Gleam projects, runtime profiles, and application startup.
+- [Terms and codecs](02-terms-and-codec.md), [messaging](04-messaging.md), and
+  [failures and cancellation](05-lifecycle.md) describe the main protocol
+  contracts.
+- [Calling BEAM from Rust](06-imports.md) covers typed imports.
+- [Testing](../../examples/interop-testing/) demonstrates inline Erlang for
+  small protocol tests and committed fixtures with an OTP oracle for
+  compatibility work.
+
+Before choosing a hot boundary, read
+[Performance at the Rust and BEAM boundary](15-performance.md) and measure the
+application's real message shapes. Current user-visible constraints are kept
+in [Known limitations](../known-limitations.md).
+
+## Reference material
+
+- [Process homes](01-tiers.md)
+- [Native call context and suspension](03-env-and-suspend.md)
+- [Observability](08-observability.md)
+- [Interop lints](13-lints.md)
+- [SDK surface inventory](16-surface-inventory.md)
+
+The generated surface inventory is useful when checking whether a type or
+macro is part of the public SDK. The crate rustdoc remains the authority for an
+individual item's current signature and error behavior.

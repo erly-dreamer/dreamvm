@@ -1,201 +1,197 @@
 # Coming from Erlang or Elixir
 
-A DREAM native process is still a BEAM process. It has a pid and mailbox, can
-be linked or monitored, and can sit under an ordinary OTP supervisor. The code
-inside that process happens to be Rust.
+A Rust service hosted by DREAM is addressed like any other BEAM process. It
+has a pid and mailbox, can be linked or monitored, and can be owned by an OTP
+supervisor. Its messages and replies are ordinary BEAM terms.
 
-For a small first test, start with
-[testing Erlang and Rust together](../../examples/interop-testing/). It loads an
-Erlang module in a running DREAM test, starts the real typed Rust service, and
-checks the ordinary `gen_server:call/2` protocol without a mock or an assembled
-application.
+Start with [Testing Erlang and Rust together](../../examples/interop-testing/)
+when you are designing a protocol. Use the
+[supervised counter](../../examples/supervised-counter/) when the service is
+ready to live in an assembled Mix application.
 
-When the protocol is ready to live in an application, continue with the
-[supervised counter example](../../examples/supervised-counter/). It is a
-normal Mix application whose Elixir supervisor starts a typed Rust service.
-The test crashes the service, observes a new pid, and calls the restarted
-process with `GenServer.call/2`.
+## Call a typed Rust service
 
-## What stays familiar
-
-Elixir and Erlang callers send ordinary terms. They do not use a Rust-specific
-transport or generated client:
+An Elixir caller uses the normal `GenServer` protocol:
 
 ```elixir
 {:count, 42} = GenServer.call(:counter, {:increment, 42})
 ```
 
-The Rust service decodes the same tagged tuple into its request type. Replies,
-casts, links, monitors, and exit signals keep their BEAM shapes.
-
-Supervision design also stays on the OTP side when an Elixir or Erlang
-application owns the service. In the supervised example the child spec names a
-native service registered in the executable:
-
-```elixir
-%{
-  id: :counter,
-  start: {:dreamvm, :spawn_native, [:supervised_counter, [], :counter]}
-}
-```
-
-The supervisor does not need to know whether that service runs as an async
-task, OS thread, scheduler fiber, or typed host service. The executable's Rust
-registration selects the implementation.
-
-## Protocols become Rust types
-
-A Rust request type declares its encoded shape and reply type:
+The Rust request type declares the same tuple shape and its reply type:
 
 ```rust
-#[derive(Encode, Decode, Request)]
+use dreamvm_native::prelude::*;
+
+#[derive(Clone, Decode, Encode, Request)]
 #[term(tuple)]
 #[reply(Count)]
 struct Increment {
     by: u64,
 }
+
+#[derive(Clone, Decode, Encode)]
+#[term(tuple)]
+struct Count {
+    value: u64,
+}
 ```
 
-Derived structs and enums are protocol definitions, not a new wire format.
-Choose tuple, map, tagged, or untagged shapes that are natural for both
-languages. Keep the Elixir or Erlang pattern beside the Rust derive in tests so
-a protocol change fails on both sides.
+Derives define a BEAM protocol, not a DREAM-specific wire format. Keep the
+Elixir or Erlang pattern beside the Rust type in a test so a shape change
+fails on both sides.
 
-Some useful defaults differ from Elixir conventions:
+Some Rust defaults are worth calling out:
 
-- Rust `String` encodes as a UTF-8 binary.
+- `String` encodes as a UTF-8 binary.
 - `Vec<T>` encodes as a BEAM list, including `Vec<u8>`.
-- Use `Bytes` for a BEAM binary.
-- A typed receiver still has an open mailbox. Unexpected terms arrive as
-  `Delivery::Foreign`, rather than being discarded.
+- `Bytes` encodes as a BEAM binary.
+- A typed mailbox stays open to other terms. The Rust service receives an
+  unexpected message as `Delivery::Foreign` and decides whether to ignore,
+  log, or stop.
 
-See [terms and codecs](02-terms-and-codec.md) for the complete mapping.
+See [Terms and codecs](02-terms-and-codec.md) for maps, structs, enums,
+borrowed values, large integers, and error paths.
 
-## Test the protocol without mocking either side
+## Put the service under an OTP supervisor
 
-Add `dreamvm-native` to the native library and `dreamvm-test` to its development
-dependencies. A `LiveVm` can run the Rust process and compile a small Erlang
-module with OTP's compiler modules inside DREAM:
+The Rust crate registers a native child type in the executable:
 
 ```rust
+use dreamvm_native::prelude::*;
+
+struct Counter {
+    value: i64,
+}
+
+impl Counter {
+    fn from_beam_args(_args: EtfTerm) -> Result<Self, EtfTerm> {
+        Ok(Self { value: 0 })
+    }
+}
+
+// Implement TypedGenServer and HandleCall for Counter first.
+register_native_typed_gen_server!(counter, Counter, Counter::from_beam_args);
+```
+
+An Elixir supervisor can then use `dreamvm:spawn_native/3` as its child start
+function:
+
+```elixir
+children = [
+  %{
+    id: :counter,
+    start: {:dreamvm, :spawn_native, [:counter, [], :counter]},
+    restart: :permanent
+  }
+]
+
+Supervisor.start_link(children, strategy: :one_for_one)
+```
+
+The arguments are the registered native type, the initialization term passed
+to the Rust constructor, and the optional local registered name. The child is
+linked to its caller, so the OTP supervisor owns its restart policy in the
+usual way. The Rust registration chooses the implementation; the child
+specification does not expose its callback details.
+
+The [supervised counter source](../../examples/supervised-counter/) contains
+the complete Rust service, child specification, crash test, and build
+manifest.
+
+## Test both sides without a mock
+
+For a small protocol module, add `dreamvm-test` as a Rust development
+dependency and compile the Erlang source in a live test VM:
+
+```rust
+use dreamvm_test::LiveVm;
+
 let vm = LiveVm::with_otp()?;
 vm.node().spawn_typed_gen_server(name, Service)?;
 vm.load_erl(include_str!("../beam/client.erl"))?;
 
 let result = vm.eval_erl("client:run().")?;
+# Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-This is useful for a few lines of protocol glue. Compatibility tests and larger
-modules should use committed `.beam` fixtures produced by the pinned OTP
-toolchain, plus a differential oracle when behavior must match C BEAM. The
-[interop testing example](../../examples/interop-testing/) demonstrates both
-paths and runs in `just gate`.
+`LiveVm::with_otp()` uses the pinned OTP compiler modules inside DREAM. This
+is convenient for a few lines of protocol glue. Compatibility tests and
+larger modules should use committed `.beam` fixtures produced by the pinned
+OTP toolchain. When behavior must match C BEAM, keep an oracle captured from
+that same toolchain.
 
-## State and control flow inside the process
+The [interop testing example](../../examples/interop-testing/) demonstrates
+both paths and includes the missing-toolchain diagnostic.
 
-Rust uses mutable locals and `loop` where Erlang uses recursive state
-arguments. A small state machine usually becomes an enum and one exhaustive
-`match`:
+## Choose where the implementation runs
 
-```rust
-loop {
-    state = match (state, event) {
-        (State::Idle, Event::Start(job)) => State::Running(job),
-        (State::Running(job), Event::Finish) => State::Idle,
-        (state, _) => state,
-    };
-}
-```
+Native services have four useful shapes:
 
-This is a translation, not a claim that OTP behavior modules are obsolete.
-`gen_statem` supplies timeout, postpone, state-enter, code-change, and system
-message semantics. A Rust port must model every behavior it still needs. For a
-service already expressed clearly as `gen_statem`, leaving its orchestration in
-BEAM code may be the simpler design.
+- `TypedGenServer` for callback-shaped state and typed calls, casts, and info
+  messages;
+- `ProcessSpec::async_task` for Tokio libraries and async I/O;
+- `ProcessSpec::thread` for blocking libraries, FFI, and thread affinity; and
+- `ProcessSpec::fiber` for short sequential receive loops on a DREAM scheduler
+  thread.
 
-## Waiting and blocking
+Do not run an ordinary blocking function on a scheduler fiber. Fiber waits
+cooperate with DREAM only through the fiber API; arbitrary blocking work holds
+the scheduler thread. The [process homes guide](01-tiers.md) covers the
+current contracts.
 
-Native processes have several homes:
+Rust state machines often use an enum and an exhaustive `match`, but that does
+not make OTP behaviors obsolete. `gen_statem` also defines timeout, postpone,
+state-enter, code-change, and system-message behavior. Keep orchestration in
+BEAM code when those semantics already fit the service, and move only the work
+that benefits from Rust.
 
-- typed services for callback-shaped request/reply work;
-- async tasks for Tokio libraries and async I/O;
-- bounded OS threads for blocking libraries and FFI; and
-- scheduler fibers for sequential, blocking-looking mailbox code.
+## Assemble the application
 
-A blocking function must not run on a scheduler thread. Put it on the thread
-home, or use an async library on the async home. Fiber waits use DREAM's
-suspension operations; arbitrary blocking calls inside a fiber still block its
-scheduler.
-
-The [process homes guide](01-tiers.md) describes the current contracts and
-limitations.
-
-## Failure semantics
-
-A normal Rust error remains a `Result` inside the service. A process exit is a
-BEAM lifecycle event. Linked processes receive exits according to their
-`trap_exit` setting, monitors receive `DOWN`, and supervisors may restart the
-failed child.
-
-With `panic = "unwind"`, supported native boundaries convert a Rust panic into
-a process failure. Unsafe code, aborting panics, out-of-memory conditions, and
-faults in native libraries can still terminate the shared OS process. Native
-code linked into a DREAM executable is trusted application code, not a sandbox.
-
-Standard pid operations and message tracing apply to native processes. Deeper
-state inspection depends on the process home and the service's explicit
-inspection support; do not assume every Rust local is automatically available
-through `sys:get_state/1`.
-
-## Code loading and upgrades
-
-Compiled-in Rust does not use BEAM hot code loading. Updating it means building
-and deploying a new executable. Keep frequently changed rules and orchestration
-in Erlang or Elixir when in-place module loading is valuable, and call that code
-from Rust through typed imports.
-
-Ordinary BEAM modules in the same application retain normal DREAM code-loading
-semantics. A rolling deployment may coordinate old and new nodes, but arbitrary
-Rust or BEAM process stacks are not transparently moved between nodes.
-
-## Assembly
-
-`dreamvm build` can compile a locked Mix production graph and combine it with
-native Rust crates in one executable. The application modules, dependencies,
-and `priv` resources pass through the same canonical packer. The resulting
-binary does not need a system Elixir or OTP runtime for those embedded
+`dreamvm build` can compile a locked Mix, rebar3, or Gleam project and link its
+native Rust crates into one executable. Application modules, `.app` metadata,
+dependencies, and `priv` resources are embedded together. The redistributed
+binary does not require a system OTP, Elixir, or Gleam runtime for those
 contents.
 
-An assembled application can inspect its build provenance with ordinary map
-matching. Names, versions, profiles, and hashes are binaries; each native entry
-is a map rather than an atom:
+Assembly makes applications available on the code path; it does not start
+them merely because they are bundled. Start them through the OTP application
+controller using daemon configuration, `--start APP`, or application code.
+See [Building a mixed application](07-assembly.md) for the manifest and runtime
+profiles.
 
-```erlang
-#{
-    generated := true,
-    runtime_profile := <<"elixir">>,
-    applications := Applications,
-    natives := NativeCrates
-} = dreamvm:build_info(),
+Generated binaries route their embedded `erl`, `elixir`, `iex`, `mix`, `erlc`,
+and `escript` entry points back through the same executable. This lets Mix
+aliases and tasks spawn those language tools without a host installation.
+External commands such as `git`, `make`, native compilers, and custom port
+programs remain explicit application or build dependencies.
 
-[#{name := <<"my_app">>, version := _AppVersion} | _] = Applications,
-[#{name := <<"my_app_native">>} | _] = NativeCrates.
-```
+## Understand failures and upgrades
 
-Use this for diagnostics and rollout visibility. Application behavior should
-still be negotiated through protocol versions or feature flags rather than a
-build hash.
+A normal Rust error stays a `Result` inside the service. A process exit is a
+BEAM lifecycle event. Links, monitors, `trap_exit`, and supervisors retain
+their usual protocol shapes.
 
-DREAM does not load arbitrary C NIF binaries. Existing NIF packages need a
-curated DREAM-native implementation or another supported backend. See
-[assembly](07-assembly.md) and [known limitations](../known-limitations.md).
+With `panic = "unwind"`, supported native boundaries convert a Rust panic into
+a process failure. Unsafe memory errors, aborting panics, out-of-memory
+conditions, and faults in native libraries can still terminate the shared OS
+process. Native crates linked into an executable are trusted application code,
+not a sandbox.
+
+Compiled-in Rust does not participate in BEAM hot code loading. Updating it
+requires a new executable. BEAM modules in the application retain DREAM's
+normal module-loading behavior, but arbitrary Rust or BEAM process stacks are
+not transparently migrated between nodes.
+
+DREAM does not load the general C NIF ABI. Existing NIF packages need a
+DREAM-native implementation or another supported backend. Review
+[Known limitations](../known-limitations.md) before porting an application
+that depends on native extensions, distribution, or deep runtime inspection.
 
 ## Continue from here
 
 - [Testing Erlang and Rust together](../../examples/interop-testing/)
-- [Supervised counter example](../../examples/supervised-counter/)
-- [Process homes](01-tiers.md)
+- [Supervised counter](../../examples/supervised-counter/)
 - [Messaging](04-messaging.md)
 - [Calling Erlang and Elixir from Rust](06-imports.md)
-- [Assembly](07-assembly.md)
-- [Embedding DREAM](14-embedding.md)
+- [Failures and cancellation](05-lifecycle.md)
+- [Building a mixed application](07-assembly.md)
