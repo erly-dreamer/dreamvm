@@ -15915,9 +15915,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Some(self.finish_intercept_value(value, is_tail));
         }
 
-        // Queue the bring-up and trap on the reply. A poisoned queue lock yields
-        // a definite `{error, internal_error}` rather than a hang.
-        let Some(rx) = dreamvm_bif_erlang::request_net_kernel_start(&name, longnames) else {
+        // Queue the bring-up in this exact VM and trap on the reply. There is no
+        // off-slot fallback: a start request without an installed VM owner is a
+        // definite internal error rather than process-global cross-routing.
+        let queue = dreamvm_bif_erlang::vm_registries::current_vm()
+            .map(|vm| std::sync::Arc::clone(&vm.net_kernel_start_queue));
+        let Some(rx) = queue.as_deref().and_then(|queue| {
+            dreamvm_bif_erlang::request_net_kernel_start(queue, &name, longnames)
+        }) else {
             let value = Term::tuple(vec![
                 Term::atom(erly_symbols::Atom::from_utf8(b"error").expect("static atom")),
                 Term::atom(erly_symbols::Atom::from_utf8(b"internal_error").expect("static atom")),

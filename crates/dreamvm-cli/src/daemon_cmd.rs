@@ -4732,8 +4732,10 @@ fn run_erl_shim_inner(
     // (the bring-up is async). On the daemon's own boot directives this code is
     // never reached -- only the `-eval`/`-s`/`-run` shim installs the hook.
     let handle = tokio::runtime::Handle::current();
-    let mut idle_hook =
-        move |sched: &mut Scheduler| pump_on_demand_dist_boot(sched, on_demand_dist, &handle);
+    let net_kernel_start_queue = scheduler.net_kernel_start_queue();
+    let mut idle_hook = move |sched: &mut Scheduler| {
+        pump_on_demand_dist_boot(sched, on_demand_dist, &handle, &net_kernel_start_queue)
+    };
 
     match BootExecutor::new(scheduler)
         .with_idle_hook(&mut idle_hook)
@@ -7634,6 +7636,7 @@ async fn drive_scheduler_until_signal(
     // landmine the in-process tests already document. Until apply_fun
     // trap+resume lands (see backlog *BEAM-compat bugs (substantial
     // substrate)*), this is the working margin.
+    let net_kernel_start_queue = scheduler.net_kernel_start_queue();
     let drive_handle = std::thread::Builder::new()
         .name("dreamvm-scheduler".into())
         .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
@@ -7734,7 +7737,9 @@ async fn drive_scheduler_until_signal(
                 // inert and the reduction batch below is byte-identical. This
                 // adds an inert branch to the NON-daemon drive loop; it does NOT
                 // touch the daemon serve loop (`run_until_signal`).
-                for req in dreamvm_bif_erlang::drain_net_kernel_start_requests() {
+                for req in dreamvm_bif_erlang::drain_net_kernel_start_requests(
+                    &net_kernel_start_queue,
+                ) {
                     if on_demand.is_some() {
                         // Already distributed: the intercept's whereis guard
                         // normally returns already_started synchronously; this is
@@ -8929,9 +8934,10 @@ fn pump_on_demand_dist_boot(
     scheduler: &mut Scheduler,
     on_demand: &mut Option<OnDemandDist>,
     handle: &tokio::runtime::Handle,
+    net_kernel_start_queue: &dreamvm_bif_erlang::NetKernelStartQueue,
 ) -> bool {
     let mut progressed = false;
-    for req in dreamvm_bif_erlang::drain_net_kernel_start_requests() {
+    for req in dreamvm_bif_erlang::drain_net_kernel_start_requests(net_kernel_start_queue) {
         if on_demand.is_some() {
             // Already distributed: the intercept's whereis guard normally
             // answers `already_started` synchronously; this is a belt-and-braces

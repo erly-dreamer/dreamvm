@@ -1214,6 +1214,11 @@ impl Scheduler {
         Arc::clone(&self.env.vm_registries.connect_state)
     }
 
+    /// Per-VM on-demand distribution start queue.
+    pub fn net_kernel_start_queue(&self) -> Arc<dreamvm_bif_erlang::NetKernelStartQueue> {
+        Arc::clone(&self.env.vm_registries.net_kernel_start_queue)
+    }
+
     /// BEAM-visible scalar settings owned by this VM.
     pub fn vm_settings(&self) -> Arc<dreamvm_resources::vm_settings::VmSettings> {
         Arc::clone(&self.env.vm_registries.settings)

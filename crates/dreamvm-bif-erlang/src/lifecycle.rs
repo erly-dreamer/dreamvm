@@ -1243,15 +1243,37 @@ pub struct NetKernelStartReq {
     pub reply: tokio::sync::oneshot::Sender<Result<erly_symbols::Pid, String>>,
 }
 
-/// Pending `net_kernel:start/1,2` requests queued by the trap intercept.
-///
-/// Drained each outer iteration by the non-distributed drive loop
-/// (`drive_scheduler_until_signal`). In the daemon (already distributed) the
-/// intercept's no-collide guard makes the arm inert, so nothing is ever queued
-/// there.
-fn net_kernel_start_queue() -> &'static Mutex<Vec<NetKernelStartReq>> {
-    static QUEUE: OnceLock<Mutex<Vec<NetKernelStartReq>>> = OnceLock::new();
-    QUEUE.get_or_init(|| Mutex::new(Vec::new()))
+/// Pending on-demand distribution starts owned by one VM.
+pub struct NetKernelStartQueue {
+    requests: Mutex<Vec<NetKernelStartReq>>,
+}
+
+impl NetKernelStartQueue {
+    /// Create an empty queue for one VM.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            requests: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Number of requests awaiting this VM's drive loop.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.requests.lock().map(|q| q.len()).unwrap_or_default()
+    }
+
+    /// Whether this VM currently has no pending starts.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl Default for NetKernelStartQueue {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Queue an on-demand `net_kernel:start` request and return the receiver the
@@ -1261,6 +1283,7 @@ fn net_kernel_start_queue() -> &'static Mutex<Vec<NetKernelStartReq>> {
 /// queue lock is poisoned (the intercept then resolves with an error rather than
 /// hanging).
 pub fn request_net_kernel_start(
+    queue: &NetKernelStartQueue,
     name: &str,
     longnames: bool,
 ) -> Option<tokio::sync::oneshot::Receiver<Result<erly_symbols::Pid, String>>> {
@@ -1270,7 +1293,7 @@ pub fn request_net_kernel_start(
         longnames,
         reply: tx,
     };
-    if let Ok(mut q) = net_kernel_start_queue().lock() {
+    if let Ok(mut q) = queue.requests.lock() {
         q.push(req);
         Some(rx)
     } else {
@@ -1283,8 +1306,8 @@ pub fn request_net_kernel_start(
 /// Called by the non-distributed drive loop each outer iteration. Returns an
 /// empty `Vec` for any code that never called `net_kernel:start` (the common
 /// case -- a single `Mutex::lock` + `mem::take` of an empty queue).
-pub fn drain_net_kernel_start_requests() -> Vec<NetKernelStartReq> {
-    if let Ok(mut q) = net_kernel_start_queue().lock() {
+pub fn drain_net_kernel_start_requests(queue: &NetKernelStartQueue) -> Vec<NetKernelStartReq> {
+    if let Ok(mut q) = queue.requests.lock() {
         std::mem::take(&mut *q)
     } else {
         Vec::new()
@@ -1785,6 +1808,60 @@ mod tests {
             Err(tokio::sync::oneshot::error::TryRecvError::Empty)
         ));
         assert_eq!(vm_b.connect_state.depth(), 1);
+    }
+
+    #[test]
+    fn net_kernel_start_queues_and_replies_are_vm_owned() {
+        let vm_a = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
+        let vm_b = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
+        let mut waiter_a =
+            request_net_kernel_start(&vm_a.net_kernel_start_queue, "a", false).expect("A request");
+        let mut waiter_b =
+            request_net_kernel_start(&vm_b.net_kernel_start_queue, "b", true).expect("B request");
+
+        let requests_a = drain_net_kernel_start_requests(&vm_a.net_kernel_start_queue);
+        assert_eq!(requests_a.len(), 1);
+        assert_eq!(requests_a[0].name, "a");
+        assert!(!requests_a[0].longnames);
+        assert!(vm_a.net_kernel_start_queue.is_empty());
+        assert_eq!(vm_b.net_kernel_start_queue.len(), 1);
+        assert!(matches!(
+            waiter_b.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+
+        let node: erly_symbols::Atom = "a@host".parse().expect("node atom");
+        let reply_a = erly_symbols::Pid::new(node, 41, 0, 0);
+        requests_a
+            .into_iter()
+            .next()
+            .expect("A request")
+            .reply
+            .send(Ok(reply_a.clone()))
+            .expect("A waiter live");
+        assert_eq!(waiter_a.try_recv(), Ok(Ok(reply_a)));
+
+        let requests_b = drain_net_kernel_start_requests(&vm_b.net_kernel_start_queue);
+        assert_eq!(requests_b.len(), 1);
+        assert_eq!(requests_b[0].name, "b");
+        assert!(requests_b[0].longnames);
+    }
+
+    #[test]
+    fn net_kernel_start_reply_survives_current_vm_context_clear() {
+        let vm = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
+        crate::vm_registries::set_current_vm(std::sync::Arc::clone(&vm));
+        let mut waiter =
+            request_net_kernel_start(&vm.net_kernel_start_queue, "ctx", false).expect("request");
+        crate::vm_registries::clear_current_vm();
+
+        let request = drain_net_kernel_start_requests(&vm.net_kernel_start_queue)
+            .pop()
+            .expect("queued request");
+        let node: erly_symbols::Atom = "ctx@host".parse().expect("node atom");
+        let reply = erly_symbols::Pid::new(node, 42, 0, 0);
+        request.reply.send(Ok(reply.clone())).expect("waiter live");
+        assert_eq!(waiter.try_recv(), Ok(Ok(reply)));
     }
 
     #[test]

@@ -253,6 +253,11 @@ pub struct VmRegistries {
     /// `static QUEUE: OnceLock<Mutex<Vec<String>>>` in `disconnect_queue`.
     pub(crate) disconnect_queue: std::sync::Mutex<Vec<String>>,
 
+    /// On-demand `net_kernel:start/1,2` requests for this VM's distribution
+    /// drive loop. The request and its oneshot reply never enter another VM's
+    /// queue, even when local pid spaces overlap.
+    pub net_kernel_start_queue: Arc<crate::lifecycle::NetKernelStartQueue>,
+
     /// Per-VM outbound distribution connect queue, pending-node set, and
     /// overload counter. Producers and the distribution driver share this
     /// explicit handle so another VM in the same process cannot consume or
@@ -699,6 +704,7 @@ impl VmRegistries {
             node_flags: RwLock::new(crate::lifecycle::NodeFlags::default()),
             node_flag_queue: std::sync::Mutex::new(Vec::new()),
             disconnect_queue: std::sync::Mutex::new(Vec::new()),
+            net_kernel_start_queue: Arc::new(crate::lifecycle::NetKernelStartQueue::new()),
             connect_state: Arc::new(dreamvm_resources::connect_queue::ConnectState::new()),
             environment,
             settings: Arc::new(dreamvm_resources::vm_settings::VmSettings::new()),

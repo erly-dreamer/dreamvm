@@ -31,6 +31,14 @@ follow-ups (DRY extraction, boot-`-eval`-direct, `node/1` of pre-start pids).
 > peer). The daemon serve loop (`run_until_signal`) is byte-untouched; the hook is
 > inert (`None`) for in-process boots.
 
+> **Update (local multi-VM ownership):** pending starts are held by a typed
+> `NetKernelStartQueue` in each VM's `VmRegistries`. The interpreter enqueues
+> only through the currently installed VM; there is deliberately no off-slot
+> fallback queue. Both the boot idle hook and the non-distributed drive loop
+> capture that scheduler's queue explicitly. This keeps requests and oneshot
+> replies attached to the exact local VM even when two VMs have colliding
+> `nonode@nohost` pid spaces.
+
 > **Addendum (what actually landed vs the design):**
 > 1. **Wall 2 was NOT fully dissolved.** The design claimed `erlang:node/0`
 >    reads `VmRegistries.live_node` and that the daemon runs with `pid_gen` at
@@ -141,7 +149,7 @@ inside an outer `block_on` (proven: `do_park_for_io` itself calls
 let mut dist: Option<DreamNode> = None;
 loop {
     // existing stop/teardown checks ...
-    for req in lifecycle::drain_net_kernel_start_requests() {        // (A) usually empty
+    for req in lifecycle::drain_net_kernel_start_requests(&queue) { // (A) usually empty
         match handle.block_on(bring_up_on_demand_dist(&mut scheduler, req, &handle)) {
             Ok((node, pid)) => { dist = Some(node); req.reply.send(Ok(pid)); }
             Err(e)          => { req.reply.send(Err(e)); }
@@ -155,19 +163,19 @@ loop {
 ```
 
 CADENCE PROOF BY CONSTRUCTION: for any code that never calls `net_kernel:start`,
-`drain_net_kernel_start_requests()` returns an empty Vec (one `Mutex::lock` +
+`drain_net_kernel_start_requests(&queue)` returns an empty Vec (one `Mutex::lock` +
 `is_empty`) and `dist` stays `None`, so block (B) never runs and the reduction
 batch is byte-identical. The drain is per-OUTER-iteration (~1024 reductions), not
 per reduction. This is a STRONGER guarantee than the reverted serve_dist_step had:
 it adds an inert branch to the NON-dist loop, not a change to the daemon serve
 loop's executed path.
 
-Seam (reuse the existing BIF<->drive-loop bridge pattern -- `lifecycle.rs` already
-has `disconnect_queue` + the node-flag queue): add a fourth queue carrying a
-oneshot reply -- `net_kernel_start_queue() -> &'static Mutex<Vec<NetKernelStartReq
-{name, longnames, reply: oneshot::Sender<Result<ErlPid,_>>}>>`, with
-`request_net_kernel_start` (intercept side) + `drain_net_kernel_start_requests`
-(drive side).
+Seam (reuse the existing BIF<->drive-loop bridge pattern -- `VmRegistries`
+already owns disconnect, node-flag, and connect queues): `NetKernelStartQueue`
+carries `{name, longnames, reply: oneshot::Sender<Result<ErlPid,_>>}`. The
+intercept passes the current VM's queue to `request_net_kernel_start`; the boot
+hook and drive loop pass the same explicit queue to
+`drain_net_kernel_start_requests`.
 
 `bring_up_on_demand_dist`: `DreamNode::with_epmd(&name,&cookie,scheduler.
 arc_atom_table(), epmd_addr)?.with_visibility(true)` (`daemon_cmd.rs:~2809`) ->

@@ -104,7 +104,7 @@ pub use dispatch::{
 pub use export_registry::ExportRegistry;
 pub use int_fast::IntFastOp;
 pub use lifecycle::{
-    ConnectReq, ConnectedPeers, HaltAction, NetKernelStartReq, NodeFlagChange,
+    ConnectReq, ConnectedPeers, HaltAction, NetKernelStartQueue, NetKernelStartReq, NodeFlagChange,
     connected_peers_snapshot, drain_disconnect_requests, drain_net_kernel_start_requests,
     drain_node_flag_changes, get_default_cookie, parse_halt_options, parse_halt_status,
     request_net_kernel_start, update_node_pool,
