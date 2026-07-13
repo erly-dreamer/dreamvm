@@ -9,7 +9,7 @@
 //!
 //! When a process exits, `close_ports_for_owner(owner)` must be called.
 //! The method iterates the table, collects all ports owned by the given
-//! process, closes them (killing the OS child if still running), and returns
+//! process, closes their port-side streams, and returns
 //! a list of `(ErlPort, ErlPid)` pairs for the caller to deposit `{Port, closed}`
 //! messages into the owner's mailbox -- which the owner can no longer receive,
 //! but the protocol requires the delivery attempt per OTP semantics.
@@ -724,12 +724,12 @@ impl PortTable {
         out
     }
 
-    /// Remove a terminated port's entry without killing/reaping a child.
+    /// Remove a terminated port's entry without running explicit child cleanup.
     ///
     /// Used by the scheduler when a port reports natural child EOF
     /// (`PortMessage::Exit`): the child was already reaped by the reader task,
     /// so the port entry is simply dropped. Unlike [`Self::close_port`], this
-    /// does not call [`Port::close`] (no child kill, no `{Port, closed}`
+    /// does not call [`Port::close`] (no explicit cleanup, no `{Port, closed}`
     /// follow-up) -- the port is already dead.
     ///
     /// Returns `true` if a port was removed, `false` if the id was unknown

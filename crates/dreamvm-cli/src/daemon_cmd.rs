@@ -2604,6 +2604,9 @@ fn build_beam_environment(
 /// resolve bare commands through the VM-owned `PATH` before opening a port.
 /// A copied application binary has no adjacent `mix` or `elixir` symlinks, so
 /// an otherwise self-contained application would fail before the child spawn.
+/// Mix's dependency partitioner also resolves an `elixir` executable before it
+/// calls `Port.open({:spawn_executable, ...})`. The resulting path must keep the
+/// `elixir` basename because this multi-call binary dispatches by `argv[0]`.
 ///
 /// An installed layout already has the links beside `dreamvm`. For a standalone
 /// binary, create a private temporary link directory and keep its guard alive
@@ -13439,6 +13442,12 @@ mod tests {
         let first = std::env::split_paths(&path)
             .next()
             .expect("PATH must contain the private tool directory");
+        let elixir = first.join("elixir");
+        assert_eq!(
+            elixir.file_name().and_then(|name| name.to_str()),
+            Some("elixir")
+        );
+        assert!(elixir.canonicalize().is_ok());
 
         if let Some(guard) = guard {
             assert_eq!(first, guard.path());

@@ -508,6 +508,19 @@ erly FIRST when authorized.
 
 ## 4. v0.8: parity residual
 
+- **[Port]** Complete non-Unix child-spawn option parity. Unix now matches the
+  pinned OTP and Elixir for `{arg0, ...}`, `nouse_stdio` / `use_stdio: false`,
+  and fd-level `stderr_to_stdout` merging. Other targets still need native
+  argument-vector and child-handle wiring plus target-local differential tests.
+  See `docs/crates/dreamvm-port.md`.
+- **[Port/lifecycle]** Make explicit spawn-port close use one consistent
+  descriptor lifecycle. OTP's Unix spawn driver closes the command and data
+  descriptors; it does not promise to kill the child. DREAM currently kills a
+  non-reading child during cleanup, while a reading port has moved the child
+  and data pipe into its reader task, so `port_close/1` closes only the command
+  pipe and a child that neither exits nor closes stdout can keep that task
+  alive. Refactor ownership so close drops both port-side descriptors, then
+  differential-test a child that survives command EOF.
 - **[BIF-erlang]** `kernel:erl_debugger` deep-inspection substrate: core attach + line-breakpoint auto-hit/suspend/resume + `breakpoint/3` badkey taxonomy are shipped (`erl_debugger.rs`, `op_line_marker`). Two substrate-blocked pieces remain: (a) suspended-process register / stack inspection -- `stack_frames/2`, `peek_stack_frame_slot/4`, `xregs_count/1`, `peek_xreg/3` need an xreg-saving stack-frame substrate DREAM does not keep; (b) `breakpoints/1,3` + `breakpoint/3`'s `{unsupported, Module}`/executable-line discrimination need a `+beam_debug_info` `debugger_flags` + executable-line table (DREAM drops it). See `dreamvm-bif-erlang/src/erl_debugger.rs` module doc.
 
 ## 5. TOP: acceptance-suite parallelism / developer velocity

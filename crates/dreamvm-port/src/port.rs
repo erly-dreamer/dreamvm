@@ -43,13 +43,17 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+#[cfg(unix)]
+use command_fds::{CommandFdExt, FdMapping};
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_process::ExitReason;
 use dreamvm_resources::env_store::EnvStore;
 use dreamvm_resources::io_accounting::IoAccounting;
 use dreamvm_term::Term;
+#[cfg(unix)]
+use std::os::fd::AsFd;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::process::{Child, ChildStdout};
+use tokio::process::Child;
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
 
 use erly_symbols::{Pid as ErlPid, Port as ErlPort};
@@ -166,6 +170,20 @@ impl Default for BusyLimits {
     }
 }
 
+/// Descriptors used to communicate with a spawned port program.
+///
+/// OTP uses standard input and output by default. The `nouse_stdio` option
+/// moves the command pipe to descriptor 3 and the data pipe to descriptor 4,
+/// leaving the child's standard streams inherited from the VM process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SpawnIo {
+    /// Communicate over standard input and standard output (`use_stdio`).
+    #[default]
+    Stdio,
+    /// Communicate over descriptors 3 and 4 (`nouse_stdio`).
+    FileDescriptors3And4,
+}
+
 // ---------------------------------------------------------------------------
 // PortConfig
 // ---------------------------------------------------------------------------
@@ -180,7 +198,7 @@ impl Default for BusyLimits {
 /// when new fields are added.  The derived defaults match BEAM's documented
 /// defaults: no `cd`, byte-stream mode (`binary_mode: false`), `eof: false`,
 /// `exit_status: false`, `PacketMode::Raw`, no env overrides, and
-/// `stderr_to_stdout: false`.
+/// `stderr_to_stdout: false`, and standard-descriptor child communication.
 #[derive(Debug, Clone, Default)]
 pub struct PortConfig {
     /// The OTP port *name*, reported by `erlang:port_info(P, name)` and shown
@@ -208,6 +226,12 @@ pub struct PortConfig {
     /// For `{spawn, Cmd}` this is `["-c", Cmd]`.
     /// For `{spawn_executable, Path}` this comes from the `{args, [...]}` option.
     pub args: Vec<String>,
+
+    /// Explicit value for the executable's `argv[0]` (`{arg0, Value}`).
+    ///
+    /// This option is valid only for `{spawn_executable, Path}`. `None` uses
+    /// the executable path, as the operating system normally would.
+    pub arg0: Option<String>,
 
     /// Working directory override (`{cd, Dir}`).  `None` = inherit.
     pub cd: Option<String>,
@@ -260,6 +284,9 @@ pub struct PortConfig {
     /// option. Used by `peer.erl` when spawning attached child nodes.
     pub stderr_to_stdout: bool,
 
+    /// Descriptors used for communication with a spawned child.
+    pub spawn_io: SpawnIo,
+
     /// Data direction (the `in` / `out` open_port options).
     ///
     /// OTP: `erts/emulator/beam/erl_bif_port.c` lines 991-994, 1015 -- `in` sets
@@ -304,6 +331,11 @@ impl Direction {
     /// `true` when the port reads from the child (delivers `{Port, {data, _}}`).
     pub fn reads(self) -> bool {
         matches!(self, Direction::ReadWrite | Direction::ReadOnly)
+    }
+
+    /// `true` when the port writes commands to the child.
+    pub fn writes(self) -> bool {
+        matches!(self, Direction::ReadWrite | Direction::WriteOnly)
     }
 }
 
@@ -417,8 +449,9 @@ impl PortDeliverySignals {
 /// the boxed `dyn AsyncWrite` write handle (for `port_command/2`), and the
 /// `mpsc::Receiver` channel from the stdout-reader tokio task.
 ///
-/// The child is stored as `Option<Child>` so we can call `child.wait()` or
-/// `child.kill()` at close time without a full move.
+/// A port that reads from the child moves the `Child` into its reader task so
+/// that task can reap it after stdout reaches EOF. A port without a reader
+/// keeps the handle here.
 pub struct Port {
     /// VM-owned I/O aggregate captured before any background work is spawned.
     io_accounting: Arc<IoAccounting>,
@@ -469,7 +502,8 @@ pub struct Port {
     /// Pending messages from the stdout-reader task.
     pub messages: mpsc::Receiver<PortMessage>,
 
-    /// The child process handle.  `None` after `close()` has been called.
+    /// The child process handle when no reader task owns it. `None` for a
+    /// reading port and after `close()` has been called.
     pub child: Option<Child>,
 
     /// Whether the port has been marked as closed (eof or explicit close).
@@ -586,38 +620,142 @@ impl Port {
     ) -> Result<Self, std::io::Error> {
         use tokio::process::Command;
 
-        // Build the tokio command.
+        // Build the tokio command. `arg0` changes the argument-vector label,
+        // not the executable selected by `Command::new`.
         let mut cmd = Command::new(&config.program);
-        cmd.args(&config.args)
-            .stdin(Stdio::piped())
-            .kill_on_drop(true); // prevent child leak on Port drop or panic unwind
+        cmd.args(&config.args).kill_on_drop(true); // prevent child leak on Port drop or panic unwind
 
-        // Data direction: an `out`-only port (no `DO_READ`) does not read the
-        // child's stdout, so the owner receives no `{Port, {data, _}}` messages.
-        // We let stdout inherit the VM's stdout (matching the OS-level behaviour
-        // of a write-only port) rather than piping it to a reader task.
-        //
-        // OTP: `erts/emulator/beam/erl_bif_port.c` lines 991-1016 -- without
-        // `DO_READ` the driver does not open a read pipe to the child.
-        if config.direction.reads() {
-            cmd.stdout(Stdio::piped());
-        } else {
-            cmd.stdout(Stdio::inherit());
+        #[cfg(unix)]
+        if let Some(arg0) = &config.arg0 {
+            cmd.arg0(arg0);
+        }
+        #[cfg(not(unix))]
+        if config.arg0.is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "explicit child argv[0] is not supported on this platform",
+            ));
         }
 
-        // `stderr_to_stdout`: merge the child's stderr into the same stream the
-        // owner receives as port data, so stderr output is delivered as
-        // `{Port, {data, Bytes}}` alongside stdout.  We pipe stderr and drain it
-        // in a dedicated reader task that forwards bytes through the same
-        // message channel (see below).  Without the option, stderr inherits the
-        // parent (DREAM) process stderr so child errors surface in logs.
-        //
-        // OTP: `erts/preloaded/src/erlang.erl` `stderr_to_stdout` option; the
-        // driver dups the child's fd 2 onto fd 1 so both land on the same pipe.
-        if config.stderr_to_stdout {
-            cmd.stderr(Stdio::piped());
-        } else {
-            cmd.stderr(Stdio::inherit());
+        // Tokio's owned anonymous-pipe wrappers must be registered while the
+        // selected runtime is entered. This is also the context child spawning
+        // needs for its SIGCHLD registration.
+        let _enter = handle.enter();
+
+        let mut mapped_stdin: Option<Box<dyn AsyncWrite + Send + Unpin>> = None;
+        let mut mapped_stdout: Option<Box<dyn AsyncRead + Send + Unpin>> = None;
+
+        match config.spawn_io {
+            SpawnIo::Stdio => {
+                if config.direction.writes() {
+                    cmd.stdin(Stdio::piped());
+                } else {
+                    cmd.stdin(Stdio::inherit());
+                }
+
+                if config.direction.reads() {
+                    if config.stderr_to_stdout {
+                        #[cfg(unix)]
+                        {
+                            use tokio::net::unix::pipe::Receiver;
+
+                            // OTP dup2s stderr onto stdout before exec. Map
+                            // both descriptors to clones of one pipe writer so
+                            // their byte ordering and framing are genuinely one
+                            // stream, rather than racing two reader tasks.
+                            let (parent_data, child_data) = rustix::pipe::pipe()?;
+                            let child_stderr = child_data.as_fd().try_clone_to_owned()?;
+                            cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+                            cmd.fd_mappings(vec![
+                                FdMapping {
+                                    parent_fd: child_data,
+                                    child_fd: 1,
+                                },
+                                FdMapping {
+                                    parent_fd: child_stderr,
+                                    child_fd: 2,
+                                },
+                            ])
+                            .map_err(|_| {
+                                std::io::Error::new(
+                                    std::io::ErrorKind::InvalidInput,
+                                    "duplicate child file-descriptor mapping",
+                                )
+                            })?;
+                            mapped_stdout = Some(Box::new(Receiver::from_owned_fd(parent_data)?));
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            cmd.stdout(Stdio::piped()).stderr(Stdio::inherit());
+                        }
+                    } else {
+                        cmd.stdout(Stdio::piped()).stderr(Stdio::inherit());
+                    }
+                } else {
+                    cmd.stdout(Stdio::inherit());
+                    if config.stderr_to_stdout {
+                        #[cfg(unix)]
+                        {
+                            // A non-reading port still gives the child a real
+                            // fd-level stderr-to-stdout merge; it simply does
+                            // not route that stream back to the port owner.
+                            let stdout = std::io::stdout().as_fd().try_clone_to_owned()?;
+                            cmd.stderr(Stdio::from(stdout));
+                        }
+                        #[cfg(not(unix))]
+                        cmd.stderr(Stdio::inherit());
+                    } else {
+                        cmd.stderr(Stdio::inherit());
+                    }
+                }
+            }
+            SpawnIo::FileDescriptors3And4 => {
+                // OTP's `nouse_stdio` child setup leaves descriptors 0 and 1
+                // inherited, maps the port command pipe to descriptor 3, and
+                // maps the port data pipe to descriptor 4. `command-fds`
+                // encapsulates the otherwise-unsafe pre-exec dup2 sequence.
+                #[cfg(unix)]
+                {
+                    use tokio::net::unix::pipe::{Receiver, Sender};
+
+                    if config.stderr_to_stdout {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "stderr_to_stdout and nouse_stdio are mutually exclusive",
+                        ));
+                    }
+                    cmd.stdin(Stdio::inherit()).stdout(Stdio::inherit());
+                    cmd.stderr(Stdio::inherit());
+                    let mut mappings = Vec::with_capacity(2);
+                    if config.direction.writes() {
+                        let (child_commands, parent_commands) = rustix::pipe::pipe()?;
+                        mappings.push(FdMapping {
+                            parent_fd: child_commands,
+                            child_fd: 3,
+                        });
+                        mapped_stdin = Some(Box::new(Sender::from_owned_fd(parent_commands)?));
+                    }
+                    if config.direction.reads() {
+                        let (parent_data, child_data) = rustix::pipe::pipe()?;
+                        mappings.push(FdMapping {
+                            parent_fd: child_data,
+                            child_fd: 4,
+                        });
+                        mapped_stdout = Some(Box::new(Receiver::from_owned_fd(parent_data)?));
+                    }
+                    cmd.fd_mappings(mappings).map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "duplicate child file-descriptor mapping",
+                        )
+                    })?;
+                }
+                #[cfg(not(unix))]
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "nouse_stdio port communication is not supported on this platform",
+                ));
+            }
         }
 
         if let Some(cd) = &config.cd {
@@ -669,25 +807,23 @@ impl Port {
         //
         // OTP: `open_port` returns synchronously once the OS fork succeeds
         // (`erts/emulator/beam/io.c` `open_driver`); there is no yield.
-        let _enter = handle.enter();
         let mut child = cmd.spawn()?;
 
         let os_pid = child.id();
         // Box the child's stdin into the shared `dyn AsyncWrite` write slot so
         // it sits behind the same field as an `{fd, _, _}` port's write stream.
-        let stdin: Option<Box<dyn AsyncWrite + Send + Unpin>> = child
-            .stdin
-            .take()
-            .map(|s| Box::new(s) as Box<dyn AsyncWrite + Send + Unpin>);
-        let stdout: Option<ChildStdout> = child.stdout.take();
-        // When `stderr_to_stdout` is set we piped stderr above; take the handle
-        // so a dedicated reader task can forward it into the same data channel.
-        let stderr: Option<tokio::process::ChildStderr> = if config.stderr_to_stdout {
-            child.stderr.take()
-        } else {
-            None
-        };
-
+        let stdin: Option<Box<dyn AsyncWrite + Send + Unpin>> = mapped_stdin.or_else(|| {
+            child
+                .stdin
+                .take()
+                .map(|stream| Box::new(stream) as Box<dyn AsyncWrite + Send + Unpin>)
+        });
+        let stdout: Option<Box<dyn AsyncRead + Send + Unpin>> = mapped_stdout.or_else(|| {
+            child
+                .stdout
+                .take()
+                .map(|stream| Box::new(stream) as Box<dyn AsyncRead + Send + Unpin>)
+        });
         // Create channel for messages from the reader task.
         let (tx, rx) = mpsc::channel::<PortMessage>(64);
 
@@ -701,30 +837,6 @@ impl Port {
         let out_queue_bytes = Arc::new(AtomicU64::new(0));
         let busy = Arc::new(AtomicBool::new(false));
         let busy_notify = Arc::new(Notify::new());
-
-        // `stderr_to_stdout`: drain stderr in raw mode and forward each chunk
-        // as a `PortMessage::Data` through the same channel, matching OTP's
-        // fd-level merge.  Spawned before the stdout reader so an early stderr
-        // write is not lost.  Holds its own `tx` clone; the stdout reader's EOF
-        // path still drives child reaping and exit/eof emission.
-        if let Some(stderr) = stderr {
-            let tx_err = tx.clone();
-            let notify_err = Arc::clone(&signals.data_notify);
-            let bytes_in_err = Arc::clone(&bytes_in);
-            let pending_err = Arc::clone(&signals.pending_messages);
-            let io_accounting_err = Arc::clone(&signals.io_accounting);
-            handle.spawn(async move {
-                read_stderr_raw(
-                    stderr,
-                    &tx_err,
-                    &notify_err,
-                    &bytes_in_err,
-                    &pending_err,
-                    &io_accounting_err,
-                )
-                .await;
-            });
-        }
 
         // Spawn the stdout-reader task.
         //
@@ -744,10 +856,9 @@ impl Port {
             let want_eof = config.eof;
             let want_exit_status = config.exit_status;
             let packet_mode = config.packet;
-            // child is taken from self.child for the reader task so it can
-            // await wait().  Port::close() handles the case where child is
-            // already None (taken by the reader task after natural exit).
-            // We move the child into the task; self.child is set to None here.
+            // Move the child into the reader task so it can await wait() after
+            // stdout reaches EOF. `Port::close()` can still close the command
+            // pipe, but it cannot directly manage this child handle.
             let mut child_for_task = child;
             let notify_for_task = Arc::clone(&signals.data_notify);
             let bytes_in_for_task = Arc::clone(&bytes_in);
@@ -1241,18 +1352,18 @@ impl Port {
         self.busy.load(Ordering::Acquire)
     }
 
-    /// Close the port: signal the child (if still running), close stdin, and
-    /// mark the port as closed.
+    /// Close the port's command pipe, clean up any locally held child handle,
+    /// and mark the port as closed.
     ///
     /// Does NOT deliver the `{Port, closed}` mailbox message -- that is the
     /// caller's responsibility after this function returns, using the port's
     /// `id` and `owner_pid`.
     ///
-    /// The child kill + wait is fire-and-forget via `handle.spawn`. OTP's
-    /// `port_close/1` (`erl_port.c` `close_port`) does not require the owner
-    /// to synchronously block on child exit: the driver infrastructure handles
-    /// cleanup asynchronously. Blocking the scheduler thread here would freeze
-    /// every other BEAM process until the OS reaps the child.
+    /// A non-reading port still owns its child handle, so cleanup is
+    /// fire-and-forget via `handle.spawn`. A reading port's task owns that
+    /// handle and reaps it after stdout reaches EOF. Blocking the scheduler
+    /// thread here would freeze every other BEAM process while the OS reaps the
+    /// child.
     pub fn close(&mut self, handle: &tokio::runtime::Handle) {
         self.closed = true;
         // Close the write end of the pipe by clearing the stdin handle.  This
@@ -1268,9 +1379,12 @@ impl Port {
         // `handle.spawn` (fire-and-forget) rather than `handle.block_on` so
         // the scheduler thread is not stalled while the OS reaps the child.
         //
-        // OTP: `close_port` sends SIGKILL and returns; the driver infrastructure
-        // waits on the child asynchronously (`erts/emulator/beam/erl_port.c`
-        // `erts_do_exit_port`).  DREAM's fire-and-forget matches this model.
+        // This is DREAM's current cleanup for a child without a reader task.
+        // OTP's Unix spawn driver's `stop` callback closes its command and data
+        // descriptors; it does not promise to signal or terminate the OS child
+        // (`erts/emulator/sys/unix/sys_drivers.c`). Reading ports need the same
+        // descriptor-close lifecycle; that remaining mismatch is tracked in
+        // the project backlog.
         if let Some(mut child) = self.child.take() {
             handle.spawn(async move {
                 let _ = child.kill().await;
@@ -1471,40 +1585,6 @@ async fn read_raw<R: AsyncRead + Unpin>(
                 note_message_pending(pending_messages, notify);
             }
             Err(_) => return true, // read error -- treat as EOF
-        }
-    }
-}
-
-/// Drain a child's stderr (raw) and forward each chunk as `PortMessage::Data`.
-///
-/// Used only when the `stderr_to_stdout` option is set: OTP merges fd 2 onto
-/// fd 1 so stderr arrives on the same stream as stdout.  We mirror that by
-/// sending stderr bytes through the same channel as `Data` frames.  Framing
-/// (`{packet, N}`) is not applied to the stderr side: a merged stream has no
-/// well-defined per-source framing, and OTP's merge is a raw fd dup.
-///
-/// Fires `notify.notify_one()` after each successful send.
-async fn read_stderr_raw(
-    mut stderr: tokio::process::ChildStderr,
-    tx: &mpsc::Sender<PortMessage>,
-    notify: &Notify,
-    bytes_in: &AtomicU64,
-    pending_messages: &AtomicUsize,
-    io_accounting: &IoAccounting,
-) {
-    let mut buf = vec![0u8; 4096];
-    loop {
-        match stderr.read(&mut buf).await {
-            Ok(0) => return, // EOF on stderr
-            Ok(n) => {
-                if tx.send(PortMessage::Data(buf[..n].to_vec())).await.is_err() {
-                    return; // receiver dropped
-                }
-                bytes_in.fetch_add(n as u64, Ordering::Relaxed);
-                io_accounting.record_input(n);
-                note_message_pending(pending_messages, notify);
-            }
-            Err(_) => return,
         }
     }
 }
@@ -1841,6 +1921,78 @@ mod tests {
         port.close(&handle);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn spawn_executable_honours_explicit_arg0() {
+        let handle = local_handle();
+        let cfg = PortConfig {
+            program: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), "printf 'arg0=%s' \"$0\"".to_string()],
+            arg0: Some("dream-argv-zero".to_string()),
+            binary_mode: true,
+            ..Default::default()
+        };
+        let mut port = Port::spawn(
+            &cfg,
+            make_port_id(3),
+            test_owner(),
+            &handle,
+            Arc::new(Notify::new()),
+        )
+        .expect("spawn /bin/sh with explicit arg0");
+
+        handle.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(100)).await });
+        let data = port
+            .drain_messages()
+            .into_iter()
+            .find_map(|message| match message {
+                PortMessage::Data(bytes) => Some(bytes),
+                _ => None,
+            });
+        assert_eq!(data.as_deref(), Some(b"arg0=dream-argv-zero".as_slice()));
+        port.close(&handle);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nouse_stdio_maps_port_pipes_to_descriptors_three_and_four() {
+        let handle = local_handle();
+        let cfg = PortConfig {
+            program: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                "IFS= read -r value <&3; printf 'fd4=%s' \"$value\" >&4".to_string(),
+            ],
+            binary_mode: true,
+            spawn_io: SpawnIo::FileDescriptors3And4,
+            ..Default::default()
+        };
+        let mut port = Port::spawn(
+            &cfg,
+            make_port_id(4),
+            test_owner(),
+            &handle,
+            Arc::new(Notify::new()),
+        )
+        .expect("spawn /bin/sh with nouse_stdio descriptors");
+
+        {
+            let _guard = handle.enter();
+            port.write(b"from-port\n")
+                .expect("write command through fd 3");
+        }
+        handle.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(100)).await });
+        let data = port
+            .drain_messages()
+            .into_iter()
+            .find_map(|message| match message {
+                PortMessage::Data(bytes) => Some(bytes),
+                _ => None,
+            });
+        assert_eq!(data.as_deref(), Some(b"fd4=from-port".as_slice()));
+        port.close(&handle);
+    }
+
     #[test]
     fn close_marks_port_closed() {
         let handle = local_handle();
@@ -1901,6 +2053,10 @@ mod tests {
         let cfg = PortConfig::default();
         assert_eq!(cfg.program, "", "default program must be empty string");
         assert!(cfg.args.is_empty(), "default args must be empty");
+        assert!(
+            cfg.arg0.is_none(),
+            "default arg0 must use the executable path"
+        );
         assert!(cfg.cd.is_none(), "default cd must be None (inherit cwd)");
         assert!(!cfg.binary_mode, "default binary_mode must be false");
         assert!(!cfg.eof, "default eof must be false");
@@ -1915,6 +2071,7 @@ mod tests {
             !cfg.stderr_to_stdout,
             "default stderr_to_stdout must be false"
         );
+        assert_eq!(cfg.spawn_io, SpawnIo::Stdio, "stdio is the OTP default");
     }
 
     #[test]
@@ -1957,6 +2114,47 @@ mod tests {
             "stderr_to_stdout must merge child stderr into the port data stream"
         );
 
+        port.close(&handle);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stderr_to_stdout_uses_one_ordered_line_framer() {
+        let handle = local_handle();
+        let cfg = PortConfig {
+            program: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                "printf 'stdout\\n'; printf 'stderr\\n' >&2".to_string(),
+            ],
+            binary_mode: true,
+            packet: PacketMode::Line(80),
+            stderr_to_stdout: true,
+            ..Default::default()
+        };
+        let mut port = Port::spawn(
+            &cfg,
+            make_port_id(7),
+            test_owner(),
+            &handle,
+            Arc::new(Notify::new()),
+        )
+        .expect("spawn merged line-mode child");
+
+        handle.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(200)).await });
+        let lines: Vec<(Vec<u8>, bool)> = port
+            .drain_messages()
+            .into_iter()
+            .filter_map(|message| match message {
+                PortMessage::LineData { bytes, eol } => Some((bytes, eol)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            vec![(b"stdout".to_vec(), true), (b"stderr".to_vec(), true)],
+            "stdout and stderr must share one ordered framing stream"
+        );
         port.close(&handle);
     }
 

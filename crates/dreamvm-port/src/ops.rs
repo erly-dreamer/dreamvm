@@ -27,7 +27,7 @@ use dreamvm_term::{Port, ReprOwned, ReprView, Term};
 use erly_symbols::Port as ErlPort;
 use erly_symbols::{Atom, Pid as ErlPid};
 
-use crate::port::{BusyLimits, Direction, PacketMode, PortConfig};
+use crate::port::{BusyLimits, Direction, PacketMode, PortConfig, SpawnIo};
 use crate::table::PortTable;
 
 // ---------------------------------------------------------------------------
@@ -471,8 +471,8 @@ fn parse_port_name(t: Term) -> Result<(String, Vec<String>, String, PortNameTag)
 
 /// Parse the `PortSettings` option list.
 ///
-/// Recognises `{args, [String]}`, `{cd, Dir}`, `{env, [...]}`, `binary`, `eof`,
-/// `exit_status`, `hide`, `use_stdio`/`nouse_stdio`, `stderr_to_stdout`,
+/// Recognises `{args, [String]}`, `{arg0, String}`, `{cd, Dir}`, `{env, [...]}`,
+/// `binary`, `eof`, `exit_status`, `hide`, `use_stdio`/`nouse_stdio`, `stderr_to_stdout`,
 /// `stream`, `{packet, 1|2|4}`, the bare `line` atom, and `{line, L}`.  Raises
 /// `badarg` on any unrecognised option (and on `{packet, 0}` / `{packet, line}`,
 /// which OTP rejects), matching OTP semantics
@@ -530,6 +530,7 @@ fn parse_port_opts(
         name: otp_name,
         program,
         args,
+        arg0: acc.arg0,
         cd: acc.cd,
         binary_mode: acc.binary_mode,
         eof: acc.eof,
@@ -537,6 +538,11 @@ fn parse_port_opts(
         packet: acc.packet.unwrap_or_default(),
         env: acc.env,
         stderr_to_stdout: acc.stderr_to_stdout,
+        spawn_io: if acc.use_stdio {
+            SpawnIo::Stdio
+        } else {
+            SpawnIo::FileDescriptors3And4
+        },
         direction,
         busy_limits_port: acc.busy_limits_port,
     })
@@ -549,6 +555,7 @@ fn parse_port_opts(
 /// `use_stdio` for the `stderr_to_stdout` + `nouse_stdio` conflict, and the
 /// `in` / `out` direction bits).
 struct OptAcc {
+    arg0: Option<String>,
     cd: Option<String>,
     binary_mode: bool,
     eof: bool,
@@ -574,6 +581,7 @@ struct OptAcc {
 impl Default for OptAcc {
     fn default() -> Self {
         Self {
+            arg0: None,
             cd: None,
             binary_mode: false,
             eof: false,
@@ -646,10 +654,7 @@ fn parse_one_opt(
             "stderr_to_stdout" => acc.stderr_to_stdout = true,
             // `use_stdio` / `nouse_stdio`: whether the child uses fd 0/1
             // (use_stdio, the default for spawned ports) or fd 3/4
-            // (nouse_stdio).  DREAM always spawns via stdio pipes on Unix,
-            // so both are accepted and ignored -- but `nouse_stdio` still
-            // participates in the `stderr_to_stdout` mutual-exclusion check
-            // (OTP `redir_stderr && !use_stdio` -> bad_settings).
+            // (nouse_stdio).
             //
             // OTP: `erts/emulator/beam/erl_bif_port.c` lines 981-988;
             // `erts/preloaded/src/erlang.erl` lines 7974-7975.
@@ -673,6 +678,15 @@ fn parse_one_opt(
                         return Err(badarg());
                     }
                     *args = list_to_strings(&elems[1])?;
+                }
+                "arg0" => {
+                    // Like `{args, ...}`, an explicit argv[0] is meaningful
+                    // only for direct executable spawning. OTP parses both
+                    // into `opts.argv` and rejects that vector for `spawn`.
+                    if name_tag == PortNameTag::Spawn {
+                        return Err(badarg());
+                    }
+                    acc.arg0 = Some(term_to_string(&elems[1])?);
                 }
                 "cd" => {
                     acc.cd = Some(term_to_string(&elems[1])?);
@@ -2189,7 +2203,6 @@ mod tests {
     #[test]
     fn open_port_nouse_stdio_option_is_accepted() {
         // `nouse_stdio` is the complement of `use_stdio` (selects fd 3/4).
-        // DREAM accepts it as a no-op on Unix.
         //
         // OTP: `erts/emulator/beam/erl_bif_port.c` line 987;
         // `erts/preloaded/src/erlang.erl` line 7975.
@@ -2202,6 +2215,45 @@ mod tests {
         assert!(
             result.is_ok(),
             "open_port with nouse_stdio must not raise badarg"
+        );
+    }
+
+    #[test]
+    fn arg0_and_nouse_stdio_are_retained_in_port_config() {
+        let cfg = parse_port_opts(
+            "/bin/sh".to_string(),
+            vec!["-c".to_string(), "exit 0".to_string()],
+            "/bin/sh".to_string(),
+            PortNameTag::SpawnExecutable,
+            build_list(vec![
+                Term::tuple(vec![
+                    atom_term("arg0"),
+                    Term::binary(b"dream-argv-zero".to_vec()),
+                ]),
+                atom_term("nouse_stdio"),
+            ]),
+        )
+        .expect("valid spawn_executable options");
+
+        assert_eq!(cfg.arg0.as_deref(), Some("dream-argv-zero"));
+        assert_eq!(cfg.spawn_io, SpawnIo::FileDescriptors3And4);
+    }
+
+    #[test]
+    fn arg0_is_rejected_for_shell_spawn() {
+        let result = parse_port_opts(
+            "/bin/sh".to_string(),
+            vec!["-c".to_string(), "true".to_string()],
+            "true".to_string(),
+            PortNameTag::Spawn,
+            build_list(vec![Term::tuple(vec![
+                atom_term("arg0"),
+                Term::binary(b"other".to_vec()),
+            ])]),
+        );
+        assert!(
+            result.is_err(),
+            "OTP permits arg0 only for spawn_executable"
         );
     }
 

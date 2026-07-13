@@ -19,7 +19,11 @@ erly-symbols = { workspace = true }
 # `io-std`: `tokio::io::{stdin, stdout, stderr}` for the `open_port({fd, In,
 # Out})` port type -- the only safe (no-`unsafe`) wrappers for the inherited
 # standard descriptors.
-tokio = { version = "1", features = ["process", "io-util", "io-std", "rt", "sync", "macros"] }
+tokio = { version = "1", features = ["process", "io-util", "io-std", "net", "rt", "sync", "macros"] }
+
+[target.'cfg(unix)'.dependencies]
+command-fds = { workspace = true }
+rustix = { workspace = true }
 
 [dev-dependencies]
 dreamvm-test-harness = { path = "../dreamvm-test-harness" }

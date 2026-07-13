@@ -394,7 +394,13 @@ socket2 = { version = "0.5", features = ["all"] }
 # rustix::fs::sendfile (safe, no unsafe_code needed). The "fs" feature
 # enables the sendfile and related fs syscall surface.
 # OTP reference: prim_file.erl:434 prim_inet:sendfile/4.
-rustix = { version = "1", features = ["fs", "std", "stdio", "termios", "pty", "process", "event"] }
+rustix = { version = "1", features = ["fs", "std", "stdio", "termios", "pty", "process", "event", "pipe"] }
+# Safe child file-descriptor mappings for spawned Unix ports. OTP's
+# `nouse_stdio` contract puts the command and data pipes on descriptors 3 and
+# 4 while leaving descriptors 0 and 1 inherited. The standard process API
+# exposes that setup only through an unsafe pre-exec hook; command-fds keeps
+# that syscall boundary in a small, purpose-built crate with a safe API.
+command-fds = { version = "0.3", features = ["tokio"] }
 # Pure-Rust terminfo database reader: parses the compiled binary terminfo
 # files installed in /etc/terminfo or /usr/share/terminfo (the same files
 # ncurses reads). Used by dreamvm-bif-erlang's prim_tty surface (Phase 2)

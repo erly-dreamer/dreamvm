@@ -61,6 +61,22 @@ A small PCRE2-specific tail still differs or is rejected. The
 `dreamvm-bif-erlang` component has an optional `c-pcre2` backend, but the
 top-level CLI does not yet expose a supported feature switch for it.
 
+### Non-Unix spawned-port options
+
+On Unix, spawned ports support explicit `arg0`, descriptor 3/4 communication
+through `nouse_stdio`, and fd-level `stderr_to_stdout` merging. Those options
+are not yet portable to DREAM's other targets. In particular, Elixir
+`System.cmd/3` calls using `arg0:` or `use_stdio: false` require Unix for now.
+
+### Explicit Mix partition executable
+
+DREAM puts an `elixir` compatibility link first on the VM's `PATH`, so Mix's
+parallel dependency compiler finds the right child executable without extra
+configuration. If an application explicitly sets
+`MIX_OS_DEPS_COMPILE_PARTITION_ELIXIR_EXECUTABLE`, it must point to that
+`elixir` link, not directly to the `dreamvm` multi-call binary. Tool selection
+uses the invoked basename.
+
 ## Native extension compatibility
 
 DREAM does not implement the general C NIF ABI used by `erlang:load_nif/2`.

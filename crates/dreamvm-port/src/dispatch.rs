@@ -87,7 +87,7 @@ fn stub_badarg(_args: &[Term]) -> dreamvm_error::NativeOutcome {
 /// Cost rationale:
 /// - `open_port/2`: `cost = 5` -- OS fork/exec.
 /// - `port_command/2`: `cost = 2` -- async stdin write (trap-resume).
-/// - `port_close/1`: `cost = 2` -- child kill + async reap.
+/// - `port_close/1`: `cost = 2` -- descriptor close + async child cleanup.
 /// - `port_connect/2`: `cost = 1` -- owner-field update.
 /// - `port_info/1-2`: `cost = 1` -- O(1) table lookup.
 pub static BIF_REGISTRY: &[BifEntry] = &[

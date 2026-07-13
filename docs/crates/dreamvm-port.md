@@ -86,8 +86,9 @@ command.
 
 - `open_port/2` for `{spawn, Cmd}` (via `/bin/sh -c Cmd`, matching C BEAM
   semantics) and `{spawn_executable, Path}` (direct exec with explicit args).
-- Port option parsing: `{args, [String]}` (spawn_executable only), `{cd, Dir}`,
-  `{env, [{Key, Val | false}]}`, `binary`, `eof`, `exit_status`, `stream`,
+- Port option parsing: `{args, [String]}` and `{arg0, String}`
+  (`spawn_executable` only), `{cd, Dir}`, `{env, [{Key, Val | false}]}`,
+  `binary`, `eof`, `exit_status`, `stream`,
   `in`, `out`, `hide`, `overlapped_io`, `use_stdio`/`nouse_stdio`,
   `stderr_to_stdout`, `{parallelism, true|false}`,
   `{busy_limits_port | busy_limits_msgq, disabled | {Low, High}}`,
@@ -106,18 +107,32 @@ command.
   - **Validated no-ops (single-scheduler model).** `overlapped_io` (Windows
     I/O-completion, off-Windows no-op like `hide`), `{parallelism, true|false}`
     (driver parallel-run hint; only `true`/`false` accepted), and
-    `{busy_limits_port | busy_limits_msgq, disabled | {Low, High}}` (port /
-    msgq busy watermarks; shape + integer range `[1, ~0-1]` validated exactly
-    as OTP `erl_bif_port.c` lines 913-975, `Low > High` accepted-and-clamped)
-    are accepted and validated but carry no runtime effect: DREAM has no
-    parallel-driver path and `port_command` parks the caller on the pipe
-    directly rather than applying port-busy back-pressure.
+    `{busy_limits_msgq, disabled | {Low, High}}` are accepted and validated but
+    carry no runtime effect. `{busy_limits_port, ...}` is active on the port
+    write queue. Both watermark options use OTP's range and clamping rules.
   - **Mutually exclusive combinations.** `line`/`{line, _}` together with
     `{packet, N}` raises `badarg` (`erl_bif_port.c` line 1019:
     `linebuf && packet_bytes`), as does `stderr_to_stdout` combined with
     `nouse_stdio` (line 1020: `redir_stderr && !use_stdio`). Previously DREAM
     let the last of `line`/`packet` win silently and accepted the
     `stderr_to_stdout` + `nouse_stdio` pair.
+
+### Child argument vector and descriptors
+
+For `{spawn_executable, Path}`, `{arg0, Value}` sets the child's `argv[0]`
+without changing the executable path. This is the option Elixir exposes as
+`System.cmd(..., arg0: Value)`.
+
+Spawned Unix ports use descriptors 0 and 1 by default. With `nouse_stdio`,
+DREAM leaves those standard streams inherited and maps the port command and
+data pipes to descriptors 3 and 4, matching OTP. Elixir's
+`System.cmd(..., use_stdio: false)` can therefore interact with the terminal
+directly while still receiving the child exit status through the port.
+
+`stderr_to_stdout` duplicates both child descriptors onto one kernel pipe.
+Stdout and stderr consequently keep their write order, pass through the same
+packet or line framer, and reach EOF before exit delivery. Two independent
+reader tasks cannot provide those guarantees.
 
 ### Child-spawn environment: the VM env table is the base
 
@@ -352,11 +367,12 @@ descriptors and create no child, so they do not carry an environment handle.
 
 ## Test strategy
 
-- **64 unit tests** (port_id, port, table, ops, dispatch modules): spawn `echo`
+- Unit tests across the port_id, port, table, ops, and dispatch modules: spawn `echo`
   and `cat`, write/read, close, connect, info query (including `connected` key
   and `name`-as-charlist), message shape, iodata flattening, owner-exit cleanup,
-  spawn shell-mode, packet mode framing, `stderr_to_stdout` merge, `{args, [...]}`
-  badarg for spawn mode, plus the natural-EOF port-exit trio: `Exit(Normal)`
+  spawn shell-mode, packet mode framing, ordered `stderr_to_stdout` line
+  framing, `arg0`, fd 3/4 communication, `{args, [...]}` badarg for spawn mode,
+  plus the natural-EOF port-exit trio: `Exit(Normal)`
   emitted without options, `eof` option suppresses the exit signal, and
   `exit_status` is followed by (not replaced by) the exit signal.
 - **3 integration / oracle tests** (tests/oracle.rs): oracle shape tests +
@@ -389,6 +405,8 @@ pulled from a global). Per ADR 0002, async I/O lands at this layer and above.
 - `erly-symbols` (workspace dep) -- `erly_symbols::Port` / `Pid` identity types.
 - `tokio = "1"` (per-crate Cargo.toml; the erly family uses tokio "1", kept
   consistent).
+- `command-fds` and `rustix` (Unix) -- safe anonymous-pipe creation and child
+  descriptor mapping for `nouse_stdio` and fd-level stderr merging.
 - Dev-dependencies: `dreamvm-resources`, `dreamvm-test-harness`, `serde`,
   `toml` (oracle harness).
 
@@ -402,6 +420,19 @@ now merges child stderr into the port data stream (see "Implemented").
 
 Known divergences from C BEAM semantics. Each entry records the deviation,
 the engineering reason for deferral, and the milestone target.
+
+- **Non-Unix child descriptor options.** The verified `arg0`, `nouse_stdio`,
+  and fd-level `stderr_to_stdout` implementation is currently Unix-only.
+  Other targets reject `arg0` and `nouse_stdio`; their stderr fallback does
+  not provide an fd-level merge. Completing this needs a target-native child
+  handle implementation and a matching OTP/Elixir oracle on that target.
+
+- **Explicit close lifecycle.** OTP's Unix spawn driver closes the command and
+  data descriptors without promising to kill the OS child. DREAM currently
+  kills a non-reading child during explicit cleanup, but a reading port's task
+  owns the child and data pipe, so close only drops the command pipe. The
+  ownership needs refactoring so both port-side descriptors close consistently
+  while the child remains governed by descriptor semantics.
 
 - ~~**`{Port, eof}` only delivered when `eof` option is set; no exit-signal
   without option.**~~ RESOLVED. Both halves are now OTP-faithful. Without the
