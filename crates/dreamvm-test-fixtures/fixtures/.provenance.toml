@@ -4,10 +4,11 @@
 # .beam (unchanged source, changed pipeline) is caught without recompiling.
 # [sources] records the SHA-256 of each .erl / .S source file so that
 # stale .beam files can be detected without re-running the OTP compiler.
+
 otp_version      = "29.0.1"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-07-13T19:31:01Z"
-git_commit       = "55ddc282f8bfb065a9712ee23d2c0c30d1e1e75b"
+generated_at     = "2026-07-13T20:09:42Z"
+git_commit       = "603b7399c0c80f0b7cb6c923ba773d084a545ef9"
 
 [sources]
 alloc_pressure_probe = "97c2e4bf3ab50d50e07c8655a86987b892ffade14778dd2e76f07688b0f221d8"
@@ -53,6 +54,8 @@ dbg_tpl_empty_ms = "4271b31358d6a912bfee3dc9d20363c1596dbfbb39eb842420fbd0e7dc38
 dbg_trace_smoke = "790c13aeab15b0d85643daf6147194c204f6c7fc5784ea7dff11c8e9ca417b43"
 debug_line_compiled = "a5d63377d4a4492bfb8125794f939c74aa8ee8ec49250bcdcb2057c5630521b2"
 deep_SUITE = "c31c2a35ae16e6d8974bf6e2e0292177927ae9205e368e1c724830fe4075b67e"
+delete_reload_target = "a277ee0bbe5eff0ae540ae0d3d9c8120480c8aadba2d1e1095c25f19d08bf5dc"
+delete_reload_target_v2 = "c97efa7821487d7c7ca8f4d0a4c481484ad6819f17edae999a461aab95262a59"
 dets_probe = "0961c5e8f8cd9bd358bbdbc0c9e933df9ee7acc588338f643e0d2ee4a5894f57"
 discovery_SUITE = "8a7439c130ea347ff96c7119e3cf1ffe20f14dda8a45c7f9c14a6a3b9b7636ca"
 dist_exit_link_drv = "820bb1f65f3a13dd3d156ac5d21c49612371671da06da164850c65a3e2b17e6e"

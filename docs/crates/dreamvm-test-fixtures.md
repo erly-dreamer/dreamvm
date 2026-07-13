@@ -61,6 +61,13 @@ OTP fixtures should be loaded through the byte API.
 source hash, the OTP pin, or the compile-pipeline fingerprint changes. Pass
 `--force` when validating the whole corpus from scratch.
 
+When a test needs two generations of the same module, keep the first source
+under the module's name and give later sources a suffix such as `_v2`. Later
+sources still declare the original module. The generator compiles them through
+a correctly named temporary copy, then restores the suffixed fixture filename.
+Expose every generation through `fixture_bytes`; include only the first in
+`list_fixtures`, whose entries must map one-to-one to BEAM module names.
+
 Handwritten assembly and escript-generated fixtures have separate build
 recipes. The general generator records their input hashes but does not replace
 their prebuilt bytes.

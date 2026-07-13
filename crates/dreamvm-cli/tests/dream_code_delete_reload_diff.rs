@@ -1,54 +1,19 @@
-//! Differential pin for `code:delete/1` + auto-reload-on-next-call on DREAM vs
-//! the pinned OTP 29.0.1 + Elixir 1.20.0-rc.6.
+//! Differential coverage for `code:delete/1` followed by code-path reload.
 //!
-//! ## The bug this guards (general mechanism, no protocol involved)
-//!
-//! `code:delete/1` makes a module's *current* code old: the next external call
-//! to it finds no current code, raises `undef`, and the auto-load hook reloads
-//! the module from the code path. If a NEWER `.beam` is now ahead on the path
-//! (the exact shape Elixir's `Mix.Compilers.Protocol` uses: write the
-//! consolidated beam, prepend its dir, `:code.purge` + `:code.delete`, let the
-//! next call reload it), the new version takes over.
-//!
-//! DREAM broke this because `code:delete`/`code:purge` mutated only the
-//! code-server registry and NEVER removed the module from the interpreter
-//! dispatch table. After a delete the stale copy stayed dispatch-resident, so
-//! the next call resolved it directly (no miss, no auto-load) and the new
-//! version never loaded. The protocol-consolidation symptom
-//! (`Protocol.consolidated?/1` reading the stale `false` on a cold `mix run`)
-//! is one consumer; this pins the underlying mechanism directly, without a
-//! protocol: two behaviourally-different versions of a plain Erlang module on
-//! two code-path dirs, delete the loaded one with the newer dir prepended, and
-//! assert the next call dispatches the NEW behaviour.
-//!
-//! Failing-first (pre-fix) DREAM output, for the record: `v.after => 1` (the
-//! stale pre-delete version kept dispatching) where OTP prints `v.after => 2`.
-//!
-//! ## Why `#[ignore]`
-//!
-//! Boots the full Elixir runtime on DREAM (~1.5s cold) plus the OTP reference
-//! and shells out to `erlc` twice. Run with
-//! `cargo test -p dreamvm-cli --test dream_code_delete_reload_diff -- --ignored`.
+//! The test places two committed generations of `delete_reload_target` in
+//! separate code-path directories. It loads generation 1, prepends generation
+//! 2, deletes the current code, and verifies that the next call loads generation
+//! 2. This is the same underlying flow used when Mix replaces consolidated
+//! protocol bytecode. The pinned OTP and Elixir releases run the same probe as
+//! the reference.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
+mod support;
 
-fn mise_elixir_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/elixir/1.20.0-rc.6-otp-29");
-    root.join("lib")
-        .join("elixir")
-        .join("ebin")
-        .is_dir()
-        .then_some(root)
-}
+use support::{dream_bin, mise_elixir_root, mise_otp_root, otp_bin};
 
 /// PATH pinned to the explicit OTP + Elixir install bins (see the sibling
 /// `dream_code_reload_diff.rs` for why the explicit pin matters).
@@ -57,12 +22,6 @@ fn oracle_path(otp_root: &Path, elixir_root: &Path) -> std::ffi::OsString {
     let mut parts = vec![otp_root.join("bin"), elixir_root.join("bin")];
     parts.extend(std::env::split_paths(&existing));
     std::env::join_paths(parts).expect("join pinned PATH")
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
 }
 
 struct Run {
@@ -102,53 +61,33 @@ fn run_bounded(mut cmd: Command, wall: Duration) -> Run {
     }
 }
 
-/// Compile `-module(swapmod). v() -> Ret.` into `dir/swapmod.beam` with the
-/// pinned `erlc`.
-fn compile_swapmod(erlc: &Path, dir: &Path, ret: &str) {
-    std::fs::create_dir_all(dir).expect("create swapmod dir");
-    let src = dir.join("swapmod.erl");
+fn stage_generation(dir: &Path, fixture: &str) {
+    std::fs::create_dir_all(dir).expect("create reload directory");
     std::fs::write(
-        &src,
-        format!("-module(swapmod).\n-export([v/0]).\nv() -> {ret}.\n"),
+        dir.join("delete_reload_target.beam"),
+        dreamvm_test_fixtures::fixture_bytes(fixture),
     )
-    .expect("write swapmod.erl");
-    let status = Command::new(erlc)
-        .arg("-o")
-        .arg(dir)
-        .arg(&src)
-        .status()
-        .expect("spawn erlc");
-    assert!(status.success(), "erlc failed for {src:?}");
-    assert!(
-        dir.join("swapmod.beam").exists(),
-        "no swapmod.beam in {dir:?}"
-    );
+    .expect("stage reload fixture");
 }
 
 #[test]
 fn code_delete_reload_dispatches_new_version_like_otp() {
-    let (Some(otp_root), Some(elixir_root)) = (mise_otp_root(), mise_elixir_root()) else {
-        eprintln!(
-            "skip: code_delete_reload_dispatches_new_version_like_otp requires mise OTP 29.0.1 + \
-             Elixir 1.20.0-rc.6-otp-29"
-        );
-        return;
-    };
+    let otp_root = mise_otp_root()
+        .expect("the pinned OTP release is required; run `mise install` or set DREAM_OTP_ROOT");
+    let elixir_root = mise_elixir_root().expect(
+        "the pinned Elixir release is required; run `mise install` or set DREAM_ELIXIR_ROOT",
+    );
 
-    // Two code-path dirs, each with a behaviourally-different swapmod:v/0.
-    // The SAME absolute dirs feed BOTH the OTP and DREAM runs, so the recorded
-    // is_loaded path is directly comparable (no per-VM scratch divergence).
-    let scratch = std::env::temp_dir().join(format!("dream_delete_reload_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&scratch);
-    let dir_a = scratch.join("a");
-    let dir_b = scratch.join("b");
-    let erlc = otp_root.join("bin").join("erlc");
-    compile_swapmod(&erlc, &dir_a, "1");
-    compile_swapmod(&erlc, &dir_b, "2");
+    // Both runs use the same directories, so the reported load path is directly
+    // comparable as well as the return value.
+    let scratch = tempfile::tempdir().expect("create reload scratch directory");
+    let dir_a = scratch.path().join("a");
+    let dir_b = scratch.path().join("b");
+    stage_generation(&dir_a, "delete_reload_target");
+    stage_generation(&dir_b, "delete_reload_target_v2");
 
-    // The probe: load v1 from dir_a, prepend dir_b (v2), delete the loaded
-    // module, then call it again. OTP reloads v2 off the prepended dir on the
-    // post-delete call; the stale-dispatch bug returned v1.
+    // Load generation 1, prepend generation 2, delete the loaded module, and
+    // call it again. The second call must load from the newly prepended path.
     let script = format!(
         r#"
 defmodule B do
@@ -156,10 +95,10 @@ defmodule B do
 end
 
 true = :code.add_patha(~c"{a}")
-{{:module, :swapmod}} = :code.ensure_loaded(:swapmod)
-B.p("v.before", :swapmod.v())
+{{:module, :delete_reload_target}} = :code.ensure_loaded(:delete_reload_target)
+B.p("v.before", :delete_reload_target.version())
 loaded_a =
-  case :code.is_loaded(:swapmod) do
+  case :code.is_loaded(:delete_reload_target) do
     {{:file, f}} -> String.contains?(List.to_string(f), "/a/")
     other -> other
   end
@@ -168,10 +107,10 @@ B.p("loaded.from_a", loaded_a)
 # Prepend the v2 dir, then delete the current code. The next call must miss
 # and auto-load v2 from the now-front dir_b.
 true = :code.add_patha(~c"{b}")
-B.p("delete", :code.delete(:swapmod))
-B.p("v.after", :swapmod.v())
+B.p("delete", :code.delete(:delete_reload_target))
+B.p("v.after", :delete_reload_target.version())
 loaded_b =
-  case :code.is_loaded(:swapmod) do
+  case :code.is_loaded(:delete_reload_target) do
     {{:file, f}} -> String.contains?(List.to_string(f), "/b/")
     other -> other
   end
@@ -180,11 +119,11 @@ B.p("loaded.from_b", loaded_b)
         a = dir_a.to_string_lossy(),
         b = dir_b.to_string_lossy(),
     );
-    let script_path = scratch.join("probe.exs");
+    let script_path = scratch.path().join("probe.exs");
     std::fs::write(&script_path, &script).expect("write probe.exs");
 
     // Reference: pinned OTP + Elixir.
-    let mut sys = Command::new(elixir_root.join("bin").join("elixir"));
+    let mut sys = Command::new(otp_bin(&elixir_root, "elixir"));
     sys.arg(&script_path)
         .env("PATH", oracle_path(&otp_root, &elixir_root))
         .env("ELIXIR_ERL_OPTIONS", "+fnu");
@@ -200,7 +139,7 @@ B.p("loaded.from_b", loaded_b)
         reference.stderr
     );
 
-    // DREAM consuming the same pinned Elixir ebins + the same swapmod dirs.
+    // DREAM consumes the same pinned runtime modules and staged generations.
     let mut dream = Command::new(dream_bin());
     dream
         .arg("elixir")
@@ -218,8 +157,7 @@ B.p("loaded.from_b", loaded_b)
     );
     assert_eq!(actual.code, 0, "dreamvm elixir stderr:\n{}", actual.stderr);
 
-    // Pin the OTP contract directly so a reference drift is caught too: the
-    // post-delete call dispatches the NEW (v2) version off the prepended dir.
+    // Check the reference contract directly before comparing implementations.
     assert!(
         reference.stdout.contains("v.before => 1")
             && reference.stdout.contains("v.after => 2")
@@ -234,6 +172,4 @@ B.p("loaded.from_b", loaded_b)
          --- OTP ---\n{}\n--- DREAM ---\n{}",
         reference.stdout, actual.stdout
     );
-
-    let _ = std::fs::remove_dir_all(&scratch);
 }

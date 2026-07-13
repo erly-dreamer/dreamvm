@@ -841,13 +841,10 @@ fn compile_erl(source_path: &Path, sources_dir: &Path, out_dir: &Path) -> Result
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
 
-        // Special case: a source file whose `.erl` stem differs from its
-        // `-module(Name)` declaration (e.g. `dreamvm_rolling_sentinel_v2.erl`
-        // declares `-module(dreamvm_rolling_sentinel)` so it can be loaded as
-        // the v2 replacement in 2PC rolling-upgrade tests). `erlc` refuses to
-        // compile it with the mismatched filename. The workaround: copy the
-        // source to a temp file named `<module_name>.erl`, compile from there
-        // into a temp dir, then rename the output to `<stem>.beam` in out_dir.
+        // A versioned fixture may use a distinct source stem while declaring
+        // the same module as its first generation. `erlc` rejects that filename
+        // mismatch, so compile a correctly named temporary copy and preserve
+        // the fixture stem on the output. This lets both generations coexist.
         if stderr.contains("does not match file name") {
             return compile_erl_with_mismatched_module(source_path, sources_dir, out_dir);
         }
@@ -866,11 +863,8 @@ fn compile_erl(source_path: &Path, sources_dir: &Path, out_dir: &Path) -> Result
 /// compiles it there, then renames the output to `<original_stem>.beam` in
 /// `out_dir`.
 ///
-/// This pattern exists for `dreamvm_rolling_sentinel_v2.erl`: the 2PC
-/// rolling-upgrade test needs a `.beam` file whose module name is
-/// `dreamvm_rolling_sentinel` (same as v1) but whose fixture file is named
-/// `dreamvm_rolling_sentinel_v2.beam` so both versions can coexist in the
-/// fixture directory.
+/// Versioned fixtures use this when two `.beam` files must declare the same
+/// module while retaining distinct fixture names on disk.
 fn compile_erl_with_mismatched_module(
     source_path: &Path,
     _sources_dir: &Path,

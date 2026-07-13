@@ -183,6 +183,12 @@ static CROSS_MODULE_HO_FUN_CALLEE_BEAM: &[u8] =
 static XCACHE_CALLER_BEAM: &[u8] = include_bytes!("../fixtures/xcache_caller.beam");
 static XCACHE_TARGET_GEN1_BEAM: &[u8] = include_bytes!("../fixtures/xcache_target_gen1.beam");
 static XCACHE_TARGET_GEN2_BEAM: &[u8] = include_bytes!("../fixtures/xcache_target_gen2.beam");
+// Two on-disk generations of one module for code-path reload tests. The v2
+// fixture keeps its suffixed filename but declares `delete_reload_target`, so
+// tests can stage either generation as `delete_reload_target.beam`.
+static DELETE_RELOAD_TARGET_BEAM: &[u8] = include_bytes!("../fixtures/delete_reload_target.beam");
+static DELETE_RELOAD_TARGET_V2_BEAM: &[u8] =
+    include_bytes!("../fixtures/delete_reload_target_v2.beam");
 static FACTORIAL_BEAM: &[u8] = include_bytes!("../fixtures/factorial.beam");
 /// Type-chunk plumbing control: factorial.erl compiled `-compile([no_type_opt])`
 /// so the emitted `.beam` carries no typed-register operands (empty operand
@@ -1845,6 +1851,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "xcache_caller" => XCACHE_CALLER_BEAM,
         "xcache_target_gen1" => XCACHE_TARGET_GEN1_BEAM,
         "xcache_target_gen2" => XCACHE_TARGET_GEN2_BEAM,
+        "delete_reload_target" => DELETE_RELOAD_TARGET_BEAM,
+        "delete_reload_target_v2" => DELETE_RELOAD_TARGET_V2_BEAM,
         "factorial" => FACTORIAL_BEAM,
         "factorial_no_type_opt" => FACTORIAL_NO_TYPE_OPT_BEAM,
         "boot_action_native_fiber" => BOOT_ACTION_NATIVE_FIBER_BEAM,
@@ -2381,7 +2389,11 @@ pub fn fixture_path(name: &str) -> PathBuf {
         .join(format!("{name}.beam"))
 }
 
-/// Returns all fixture names in deterministic (sorted) order.
+/// Returns primary fixture names in deterministic (sorted) order.
+///
+/// Secondary generations that declare the same BEAM module as another fixture
+/// remain available through [`fixture_bytes`] but are omitted here. Consumers
+/// that build a module registry need one entry per module name.
 ///
 /// O(1): returns a reference to a `&'static` slice of string literals.
 pub fn list_fixtures() -> &'static [&'static str] {
@@ -2428,6 +2440,9 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "dbg_trace_smoke",
         "debug_line_compiled",
         "deep_SUITE",
+        "delete_reload_target",
+        // delete_reload_target_v2 declares the same module and is intentionally
+        // available only through fixture_bytes("delete_reload_target_v2").
         "dets_probe",
         "dreamvm_rolling_sentinel",
         // dreamvm_rolling_sentinel_v2 is intentionally absent from list_fixtures().
