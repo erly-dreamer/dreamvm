@@ -257,15 +257,19 @@ default. Scratch placement is build-host policy and is not a manifest field.
 The chosen Rust target and any explicitly selected external producer tools are
 build-host requirements. Omitted Mix tools route through the current DREAM
 executable; rebar3 and Gleam remain external today. None of those tools are
-runtime requirements of the resulting executable. Already-built OTP application
-trees can be embedded directly. Assembly recursively carries the regular files
-below each application's `ebin` and optional `priv` tree; it does not sweep in
-other source-tree directories. Bundled resources support whole-file reads,
-read-only opens, directory enumeration, and stat queries through the ordinary
-`file` and `prim_file` interfaces. Stat results carry exact archive size, type,
-and mode without inventing host timestamps or identity. Loose `ebin` paths
-remain ahead of bundle paths for development and release layouts where
-filesystem-based code loading and reload workflows are preferable.
+runtime requirements of the resulting executable. Each Mix producer receives
+private absolute `MIX_BUILD_PATH` and `MIX_DEPS_PATH` directories in the build
+workspace; project-local `_build` and `deps` trees are ignored. Package caches,
+external commands, and network access still follow the build process's
+environment. Already-built OTP application trees can be embedded directly.
+Assembly recursively carries the regular files below each application's `ebin`
+and optional `priv` tree; it does not sweep in other source-tree directories.
+Bundled resources support whole-file reads, read-only opens, directory
+enumeration, and stat queries through the ordinary `file` and `prim_file`
+interfaces. Stat results carry exact archive size, type, and mode without
+inventing host timestamps or identity. Loose `ebin` paths remain ahead of
+bundle paths for development and release layouts where filesystem-based code
+loading and reload workflows are preferable.
 
 Each producer command has a 30-minute default deadline. A `beam_projects`
 entry can set `timeout_seconds` for slower or deliberately shorter builds.
@@ -295,6 +299,9 @@ and helper descendants are stopped with it.
   for internal invariants.
 - BEAM producer commands have a finite deadline and bounded diagnostic capture.
   Timeout cleanup completes before the producer error is returned.
+- Mix producer application graphs come only from DREAM-owned build and
+  dependency paths. Package-manager homes and external programs remain
+  build-host inputs until assembly has an offline object store.
 - Generated native binaries require unwinding. Assembly rejects
   `panic = "abort"` because synchronous native panic isolation depends on
   `catch_unwind`.

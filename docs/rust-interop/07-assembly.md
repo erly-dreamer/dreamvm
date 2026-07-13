@@ -27,8 +27,22 @@ Assembly currently requires:
 The distribution executable supplies the exact OTP and Elixir archives selected
 by the runtime profile. Rebuilding an ejected project does not need OTP or
 Elixir installed. A Mix producer uses the distribution executable's own `mix`
-command unless `tool` overrides it. Producers still use their normal dependency
-caches and may need network access when locked packages are missing.
+command unless `tool` overrides it.
+
+Each Mix producer gets private build and dependency directories inside the
+generated workspace. Existing `_build` and `deps` directories in the source
+project are not inputs to assembly. Package-manager state is a separate build
+input: producer commands currently inherit the build process's `PATH`, `HOME`,
+`MIX_HOME`, and `HEX_HOME`, and may use the network when a locked package is
+missing. A project task that invokes `git`, `make`, a native compiler, or
+another external program needs that tool on the build host. Producer failures
+include the command and its captured output.
+
+The bundled Mix launcher cannot yet unpack a freshly fetched Hex package. For
+a project with Hex dependencies, set `tool` to a pinned upstream Mix
+executable. This is a build-host workaround; the assembled executable still
+contains the compiled application graph and does not require Mix or Elixir at
+runtime. Reviewed path dependencies work with the default bundled Mix tool.
 
 This is the application-assembly path. Building a DREAM distribution with a
 different OTP or Elixir version still needs those inputs on the build host.
@@ -116,6 +130,13 @@ the executable. DREAM does not fall back to the system temporary directory; if
 neither cache variable is available, the error explains how to choose a
 scratch directory.
 
+The workspace also owns the Mix producer's `MIX_BUILD_PATH` and
+`MIX_DEPS_PATH`. They are removed with a non-ejected build workspace. An
+ejected build keeps the generated Cargo project, but Mix output is still a
+temporary producer input and is normalized into application archives. This
+prevents stale project-local build output from entering the executable; it is
+not an offline package cache.
+
 The Mix producer runs these commands with `MIX_ENV=prod`:
 
 ```console
@@ -125,10 +146,10 @@ mix compile
 ```
 
 A dependency-bearing project must already have `mix.lock`, and none of those
-commands may change it. DREAM reads the complete `_build/prod/lib` graph,
-dereferences Mix's top-level `priv` links, includes consolidated protocol modules,
-and embeds each discovered application. Mix and Hex remain responsible for
-dependency resolution.
+commands may change it. DREAM reads the complete graph from its private Mix
+build path, dereferences Mix's top-level `priv` links, includes consolidated
+protocol modules, and embeds each discovered application. Mix and Hex remain
+responsible for dependency resolution.
 
 At runtime, a generated application using the stock CLI composition exposes
 its own `erl`, `mix`, `elixir`, and other supported multi-call names to BEAM
@@ -393,9 +414,11 @@ instead.
 
 - DREAM's crates and release binaries are not published yet, so assembly starts
   from a source-built distribution executable carrying the compilation bundle.
-- DREAM has no toolchain downloader, isolated object cache, or locked offline
-  mode. Application assembly uses host Cargo and producer caches; distribution
-  builds also rely on host-supplied OTP and Elixir inputs.
+- DREAM has no toolchain downloader, isolated package-object cache, or locked
+  offline mode. Mix build and dependency trees are private to each producer,
+  while Cargo, Mix/Hex homes, external tools, and network policy still come
+  from the build host. Distribution builds also rely on host-supplied OTP and
+  Elixir inputs.
 - Filesystem development overlays and reload invalidation are not part of the
   build manifest yet.
 - Native libraries and executable ports inside BEAM application payloads are

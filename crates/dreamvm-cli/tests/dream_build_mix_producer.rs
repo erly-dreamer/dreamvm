@@ -25,12 +25,25 @@ fn copy_tree(source: &Path, destination: &Path) {
     }
 }
 
+fn write_ambient_mix_state(project: &Path) {
+    let ebin = project.join("_build/prod/lib/ambient_state/ebin");
+    std::fs::create_dir_all(&ebin).unwrap();
+    std::fs::write(
+        ebin.join("ambient_state.app"),
+        b"{application, ambient_state, [{vsn, \"0.0.0\"}, {modules, [ambient_state]}]}.",
+    )
+    .unwrap();
+    std::fs::write(ebin.join("ambient_state.beam"), b"FOR1ambient").unwrap();
+    std::fs::create_dir_all(project.join("deps/ambient_state")).unwrap();
+}
+
 #[test]
-#[ignore = "assembles a release executable and requires the mix.lock-pinned Hex archive"]
+#[ignore = "assembles a release executable with a locked Mix application graph"]
 fn assembled_binary_runs_a_locked_mix_application_graph_without_build_inputs() {
     let workspace = tempdir("mix-producer-build");
     let project = workspace.join("source");
     copy_tree(&fixture_root(), &project);
+    write_ambient_mix_state(&project);
     let manifest = workspace.join("dream.build.toml");
     let output = workspace.join("dist/dreamvm");
     std::fs::write(
@@ -96,8 +109,12 @@ fn assembled_binary_runs_a_locked_mix_application_graph_without_build_inputs() {
         "project application did not start its dependency and read bundled priv data: {stdout}"
     );
     assert!(
-        stdout.contains("mix_producer_probe") && stdout.contains("telemetry"),
+        stdout.contains("mix_producer_probe") && stdout.contains("mix_producer_dependency"),
         "resolved Mix graph was not preserved in build provenance: {stdout}"
+    );
+    assert!(
+        !stdout.contains("ambient_state"),
+        "assembly read stale project-local Mix output: {stdout}"
     );
     assert_eq!(std::fs::read_dir(&clean).unwrap().count(), 1);
 }

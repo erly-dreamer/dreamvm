@@ -10,6 +10,22 @@ not keep resolved items.
 
 ## Correctness defects
 
+### Bundled Mix cannot unpack a freshly fetched Hex package
+
+The default Mix producer can resolve a locked Hex dependency, but Hex fails
+while unpacking the package with `{:inner_tarball, :eio}`. The same
+`contents.tar.gz` bytes extract through OTP's `erl_tar`; Hex's in-memory parser
+reports an invalid tar checksum on DREAM. Existing runtime-oriented Hex tests
+provision dependencies with the pinned upstream toolchain before DREAM runs,
+so they do not cover this producer path.
+
+Set the Mix producer's `tool` to a pinned upstream Mix executable when
+assembling a project with Hex dependencies. That executable is needed only on
+the build host; it is not a runtime dependency of the assembled application.
+
+Owner: Hex tar parsing differential coverage and the interpreter or BIF
+divergence it identifies.
+
 ## Missing runtime mechanisms
 
 ### `AwaitMailbox` is call-through, not native suspend-and-resume
@@ -43,8 +59,10 @@ or external BEAM tools. The remaining issue is on the production side:
 
 `dreamvm build` drives host-installed Cargo and any selected external rebar3,
 Gleam, or Mix override. Its default Mix producer uses the current DREAM
-executable. It does not acquire pinned external tools, isolate or replay build
-and package caches, or offer a locked offline mode. It can select an explicit
+executable. Mix build and dependency trees are isolated per producer, but
+package-manager homes, downloaded objects, external tools, and network policy
+still come from the build host. DREAM does not acquire pinned external tools,
+replay those inputs, or offer a locked offline mode. It can select an explicit
 Rust target, but `dream.build.lock` still records only the generated Cargo
 graph; each BEAM producer keeps its own native lock.
 

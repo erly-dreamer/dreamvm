@@ -218,9 +218,12 @@ Current quality-of-life candidates:
   needs acquisition and offline policy for the Rust toolchain, Hex and package
   caches, rebar3, Gleam, and explicit producer overrides. Creating or
   customizing a DREAM distribution also needs pinned OTP and Elixir source or
-  archive acquisition plus a deliberate runtime-content manifest. A compiled
-  Gleam application and `gleam_stdlib` remain ordinary application bundles of
-  BEAM modules; they do not need a separate runtime archive. The remaining
+  archive acquisition plus a deliberate runtime-content manifest. Fix the
+  bundled Mix Hex-tar checksum/extraction divergence so the default producer
+  can populate its private dependency path without an upstream Mix override. A
+  compiled Gleam application and `gleam_stdlib` remain ordinary application
+  bundles of BEAM modules; they do not need a separate runtime archive. The
+  remaining
   virtual-resource compatibility work is narrower: `read_link_info` and the
   raw `erl_prim_loader:read_file_info/1` facade do not yet consult embedded
   archives. Bundles reject symlinks, so any lstat support should preserve that

@@ -30,6 +30,56 @@ struct ResolvedMixTool {
     prefix_args: Vec<std::ffi::OsString>,
 }
 
+/// Per-producer paths for mutable Mix output.
+///
+/// Mix still owns dependency resolution and may read its configured package
+/// caches, but project-local `_build` and `deps` trees are never build inputs.
+struct MixProducerWorkspace {
+    _root: tempfile::TempDir,
+    build_path: PathBuf,
+    deps_path: PathBuf,
+}
+
+impl MixProducerWorkspace {
+    fn create_beside(normalized_root: &Path) -> Result<Self, BuildError> {
+        let parent = normalized_root.parent().unwrap_or(normalized_root);
+        let root = tempfile::Builder::new()
+            .prefix(".dreamvm-mix-")
+            .tempdir_in(parent)
+            .map_err(|error| {
+                BuildError::BadProducer(format!(
+                    "cannot create an isolated Mix workspace in {}: {error}",
+                    parent.display()
+                ))
+            })?;
+        let absolute_root = std::path::absolute(root.path()).map_err(|error| {
+            BuildError::BadProducer(format!(
+                "cannot resolve isolated Mix workspace {}: {error}",
+                root.path().display()
+            ))
+        })?;
+        let build_path = absolute_root.join("build/prod");
+        let deps_path = absolute_root.join("deps");
+        std::fs::create_dir_all(&build_path).map_err(|error| {
+            BuildError::BadProducer(format!(
+                "cannot create isolated Mix build path {}: {error}",
+                build_path.display()
+            ))
+        })?;
+        std::fs::create_dir_all(&deps_path).map_err(|error| {
+            BuildError::BadProducer(format!(
+                "cannot create isolated Mix dependency path {}: {error}",
+                deps_path.display()
+            ))
+        })?;
+        Ok(Self {
+            _root: root,
+            build_path,
+            deps_path,
+        })
+    }
+}
+
 const PRODUCER_OUTPUT_LIMIT_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy)]
@@ -135,20 +185,35 @@ impl ProducedApplications {
 }
 
 impl ProducerCommand {
-    fn mix(tool: &ResolvedMixTool, project: &Path, args: &[&str]) -> Self {
+    fn mix(
+        tool: &ResolvedMixTool,
+        project: &Path,
+        workspace: &MixProducerWorkspace,
+        args: &[&str],
+    ) -> Self {
         let mut command_args = tool.prefix_args.clone();
         command_args.extend(args.iter().map(std::ffi::OsString::from));
         Self {
             program: tool.program.clone(),
             args: command_args,
             current_dir: project.to_path_buf(),
-            env: [(
-                std::ffi::OsString::from("MIX_ENV"),
-                std::ffi::OsString::from("prod"),
-            )]
+            env: [
+                (
+                    std::ffi::OsString::from("MIX_ENV"),
+                    std::ffi::OsString::from("prod"),
+                ),
+                (
+                    std::ffi::OsString::from("MIX_BUILD_PATH"),
+                    workspace.build_path.as_os_str().to_owned(),
+                ),
+                (
+                    std::ffi::OsString::from("MIX_DEPS_PATH"),
+                    workspace.deps_path.as_os_str().to_owned(),
+                ),
+            ]
             .into_iter()
             .collect(),
-            env_remove: vec![std::ffi::OsString::from("MIX_BUILD_PATH")],
+            env_remove: vec![std::ffi::OsString::from("MIX_BUILD_ROOT")],
         }
     }
 
@@ -297,9 +362,11 @@ fn run_mix_producer(
 ) -> Result<Vec<ApplicationSection>, BuildError> {
     let project = resolve_project(manifest_dir, &producer.project, "Mix", "mix.exs")?;
     let tool = resolve_mix_tool(manifest_dir, producer.tool.as_deref())?;
+    let workspace = MixProducerWorkspace::create_beside(normalized_root)?;
     let lock_path = project.join("mix.lock");
     let lock_before = read_lock(&lock_path, "Mix")?;
-    let has_dependencies = mix_project_has_dependencies(&tool, &project, producer.timeout_seconds)?;
+    let has_dependencies =
+        mix_project_has_dependencies(&tool, &project, &workspace, producer.timeout_seconds)?;
     if lock_before.is_none() && has_dependencies {
         return Err(BuildError::BadProducer(format!(
             "Mix project {} declares dependencies but has no {}; run `mix deps.get`, review the resulting lock, and rebuild",
@@ -309,18 +376,19 @@ fn run_mix_producer(
     }
 
     if has_dependencies {
-        let deps = ProducerCommand::mix(&tool, &project, &["deps.get", "--check-locked"]);
+        let deps =
+            ProducerCommand::mix(&tool, &project, &workspace, &["deps.get", "--check-locked"]);
         let deps_result = run_producer_command(&deps, producer.timeout_seconds);
         ensure_lock_unchanged(&lock_path, lock_before.as_deref(), "Mix")?;
         deps_result?;
     }
 
-    let compile = ProducerCommand::mix(&tool, &project, &["compile"]);
+    let compile = ProducerCommand::mix(&tool, &project, &workspace, &["compile"]);
     let compile_result = run_producer_command(&compile, producer.timeout_seconds);
     ensure_lock_unchanged(&lock_path, lock_before.as_deref(), "Mix")?;
     compile_result?;
 
-    discover_mix_applications(&project, normalized_root)
+    discover_mix_applications(&workspace.build_path, normalized_root)
 }
 
 fn resolve_manifest_path(manifest_dir: &Path, path: &Path) -> PathBuf {
@@ -455,7 +523,7 @@ fn execute_producer_command(
 
     let mut child = process.spawn().map_err(|error| {
         let hint = if error.kind() == std::io::ErrorKind::NotFound {
-            "; install the project build tool or set `tool` to its executable"
+            "; install the producer tool or set this [[beam_projects]] entry's `tool` to an executable"
         } else {
             ""
         };
@@ -639,9 +707,10 @@ fn producer_command_timeout(
 fn mix_project_has_dependencies(
     tool: &ResolvedMixTool,
     project: &Path,
+    workspace: &MixProducerWorkspace,
     timeout_seconds: u64,
 ) -> Result<bool, BuildError> {
-    let command = ProducerCommand::mix(tool, project, &["deps", "--all"]);
+    let command = ProducerCommand::mix(tool, project, workspace, &["deps", "--all"]);
     let output = execute_producer_command(
         &command,
         ProducerExecution::from_timeout_seconds(timeout_seconds),
@@ -667,11 +736,11 @@ fn mix_deps_output_has_entries(stdout: &[u8]) -> bool {
 }
 
 fn discover_mix_applications(
-    project: &Path,
+    build_path: &Path,
     normalized_root: &Path,
 ) -> Result<Vec<ApplicationSection>, BuildError> {
     discover_application_graph(
-        &project.join("_build/prod/lib"),
+        &build_path.join("lib"),
         normalized_root,
         "Mix",
         |_| false,
@@ -1137,6 +1206,8 @@ mod tests {
 
     #[test]
     fn mix_command_plan_is_structured_and_forces_production() {
+        let normalized = tempfile::tempdir().unwrap();
+        let workspace = MixProducerWorkspace::create_beside(normalized.path()).unwrap();
         let tool = ResolvedMixTool {
             program: PathBuf::from("/opt/pinned/bin/mix"),
             prefix_args: Vec::new(),
@@ -1144,6 +1215,7 @@ mod tests {
         let command = ProducerCommand::mix(
             &tool,
             Path::new("/srv/ledger"),
+            &workspace,
             &["deps.get", "--check-locked"],
         );
         assert_eq!(command.program, Path::new("/opt/pinned/bin/mix"));
@@ -1157,11 +1229,20 @@ mod tests {
             Some(&std::ffi::OsString::from("prod"))
         );
         assert_eq!(
+            command.env.get(std::ffi::OsStr::new("MIX_BUILD_PATH")),
+            Some(&workspace.build_path.as_os_str().to_owned())
+        );
+        assert_eq!(
+            command.env.get(std::ffi::OsStr::new("MIX_DEPS_PATH")),
+            Some(&workspace.deps_path.as_os_str().to_owned())
+        );
+        assert_eq!(
             command.env_remove,
-            vec![std::ffi::OsString::from("MIX_BUILD_PATH")]
+            [std::ffi::OsString::from("MIX_BUILD_ROOT")]
         );
 
-        let compile = ProducerCommand::mix(&tool, Path::new("/srv/ledger"), &["compile"]);
+        let compile =
+            ProducerCommand::mix(&tool, Path::new("/srv/ledger"), &workspace, &["compile"]);
         assert_eq!(compile.args, ["compile"].map(std::ffi::OsString::from));
         assert!(mix_deps_output_has_entries(
             b"* telemetry 1.4.1 (Hex package)\n"
@@ -1171,8 +1252,11 @@ mod tests {
 
     #[test]
     fn omitted_mix_tool_routes_through_the_current_dream_executable() {
+        let normalized = tempfile::tempdir().unwrap();
+        let workspace = MixProducerWorkspace::create_beside(normalized.path()).unwrap();
         let tool = resolve_mix_tool(Path::new("/unused"), None).unwrap();
-        let command = ProducerCommand::mix(&tool, Path::new("/srv/ledger"), &["compile"]);
+        let command =
+            ProducerCommand::mix(&tool, Path::new("/srv/ledger"), &workspace, &["compile"]);
 
         assert_eq!(command.program, std::env::current_exe().unwrap());
         assert_eq!(
@@ -1185,7 +1269,12 @@ mod tests {
             Some(Path::new("tools/pinned-mix")),
         )
         .unwrap();
-        let command = ProducerCommand::mix(&explicit, Path::new("/srv/ledger"), &["compile"]);
+        let command = ProducerCommand::mix(
+            &explicit,
+            Path::new("/srv/ledger"),
+            &workspace,
+            &["compile"],
+        );
         assert_eq!(command.program, Path::new("/srv/ledger/tools/pinned-mix"));
         assert_eq!(command.args, ["compile"].map(std::ffi::OsString::from));
     }
@@ -1336,7 +1425,9 @@ mod tests {
         let consolidated = project.path().join("_build/prod/lib/ant/consolidated");
         std::fs::create_dir_all(&consolidated).unwrap();
         std::fs::write(consolidated.join("Elixir.Protocol.beam"), b"FOR1protocol").unwrap();
-        let applications = discover_mix_applications(project.path(), normalized.path()).unwrap();
+        let applications =
+            discover_mix_applications(&project.path().join("_build/prod"), normalized.path())
+                .unwrap();
         assert_eq!(
             applications
                 .iter()
@@ -1354,6 +1445,71 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn mix_producer_does_not_read_project_build_or_dependency_directories() {
+        let project = tempfile::tempdir().unwrap();
+        let normalized = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join("mix.exs"),
+            "defmodule Probe.MixProject do\nend\n",
+        )
+        .unwrap();
+        write_compiled_application(project.path(), "ambient_state");
+        std::fs::create_dir_all(project.path().join("deps/ambient_state")).unwrap();
+
+        let mix = project.path().join("mix-fixture");
+        write_executable(
+            &mix,
+            r#"#!/bin/sh
+if [ "$1 $2" = "deps --all" ]; then
+  exit 0
+fi
+if [ "$1" = "compile" ]; then
+  if [ -z "$MIX_BUILD_PATH" ] || [ -z "$MIX_DEPS_PATH" ]; then
+    printf 'DREAM did not provide isolated Mix paths\n' >&2
+    exit 41
+  fi
+  case "$MIX_BUILD_PATH:$MIX_DEPS_PATH" in
+    *"$PWD"*)
+      printf 'Mix paths point into the source project\n' >&2
+      exit 42
+      ;;
+  esac
+  mkdir -p "$MIX_BUILD_PATH/lib/probe/ebin"
+  printf '{application, probe, [{vsn, "1.0.0"}, {modules, [probe]}]}.' > "$MIX_BUILD_PATH/lib/probe/ebin/probe.app"
+  printf FOR1fixture > "$MIX_BUILD_PATH/lib/probe/ebin/probe.beam"
+fi
+"#,
+        );
+
+        let applications = run_mix_producer(
+            &MixProjectSection {
+                project: project.path().to_path_buf(),
+                tool: Some(mix),
+                timeout_seconds: crate::build_cmd::DEFAULT_PRODUCER_TIMEOUT_SECONDS,
+            },
+            Path::new("/unused"),
+            normalized.path(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            applications
+                .iter()
+                .map(|application| application.name.as_str())
+                .collect::<Vec<_>>(),
+            ["probe"]
+        );
+        assert!(
+            project
+                .path()
+                .join("_build/prod/lib/ambient_state")
+                .is_dir()
+        );
+        assert!(project.path().join("deps/ambient_state").is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn mix_producer_accepts_a_reviewed_lock_without_git_metadata() {
         let project = tempfile::tempdir().unwrap();
         let normalized = tempfile::tempdir().unwrap();
@@ -1367,7 +1523,15 @@ mod tests {
         let mix = project.path().join("mix-fixture");
         write_executable(
             &mix,
-            "#!/bin/sh\nif [ \"$1 $2\" = \"deps --all\" ]; then echo '* telemetry'; fi\n",
+            r#"#!/bin/sh
+if [ "$1 $2" = "deps --all" ]; then
+  echo '* telemetry'
+elif [ "$1" = "compile" ]; then
+  mkdir -p "$MIX_BUILD_PATH/lib/probe/ebin"
+  printf '{application, probe, [{vsn, "1.0.0"}, {modules, [probe]}]}.' > "$MIX_BUILD_PATH/lib/probe/ebin/probe.app"
+  printf FOR1fixture > "$MIX_BUILD_PATH/lib/probe/ebin/probe.beam"
+fi
+"#,
         );
 
         let applications = run_mix_producer(
@@ -1399,15 +1563,40 @@ mod tests {
             program: mix,
             prefix_args: Vec::new(),
         };
+        let normalized = tempfile::tempdir().unwrap();
+        let workspace = MixProducerWorkspace::create_beside(normalized.path()).unwrap();
         let error = mix_project_has_dependencies(
             &tool,
             project.path(),
+            &workspace,
             crate::build_cmd::DEFAULT_PRODUCER_TIMEOUT_SECONDS,
         )
         .unwrap_err();
 
         assert!(error.to_string().contains("failed with"));
         assert!(error.to_string().contains("partial dependency"));
+    }
+
+    #[test]
+    fn missing_producer_tool_error_points_to_the_manifest_override() {
+        let fixture = tempfile::tempdir().unwrap();
+        let command = ProducerCommand {
+            program: fixture.path().join("missing-mix"),
+            args: vec![std::ffi::OsString::from("compile")],
+            current_dir: fixture.path().to_path_buf(),
+            env: Default::default(),
+            env_remove: Vec::new(),
+        };
+
+        let error = execute_producer_command(
+            &command,
+            ProducerExecution::new(std::time::Duration::from_secs(1), 1024),
+        )
+        .unwrap_err();
+        let error = error.to_string();
+        assert!(error.contains("cannot run"), "{error}");
+        assert!(error.contains("[[beam_projects]]"), "{error}");
+        assert!(error.contains("`tool`"), "{error}");
     }
 
     #[cfg(unix)]
@@ -1494,13 +1683,14 @@ mod tests {
             b"{application, probe, [{vsn, \"1\"}, {modules, [probe]}]}.",
         )
         .unwrap();
-        let incomplete = discover_mix_applications(project.path(), normalized.path()).unwrap_err();
+        let build_path = project.path().join("_build/prod");
+        let incomplete = discover_mix_applications(&build_path, normalized.path()).unwrap_err();
         assert!(incomplete.to_string().contains("no compiled ebin/*.beam"));
 
         std::fs::write(root.join("ebin/probe.beam"), b"FOR1fixture").unwrap();
         std::fs::create_dir_all(root.join("priv")).unwrap();
         std::fs::write(root.join("priv/probe.so"), b"native").unwrap();
-        let native = discover_mix_applications(project.path(), normalized.path()).unwrap_err();
+        let native = discover_mix_applications(&build_path, normalized.path()).unwrap_err();
         assert!(native.to_string().contains("unsupported native asset"));
     }
 
@@ -1529,7 +1719,9 @@ mod tests {
         std::fs::set_permissions(&executable, permissions).unwrap();
         symlink(&priv_target, root.join("priv")).unwrap();
 
-        let error = discover_mix_applications(project.path(), normalized.path()).unwrap_err();
+        let error =
+            discover_mix_applications(&project.path().join("_build/prod"), normalized.path())
+                .unwrap_err();
         assert!(error.to_string().contains("unsupported native asset"));
         assert!(error.to_string().contains("worker"));
     }
