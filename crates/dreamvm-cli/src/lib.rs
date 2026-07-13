@@ -1983,9 +1983,9 @@ fn resolve_vm_config(
 /// Map the resolved `[logging]` config into a `dreamvm-logging` file target.
 ///
 /// `dreamvm-config` owns the precedence fold (`DREAM_LOG_FILE` env >
-/// `dream.toml [logging] file` > stdout) and the rotation knobs; this is the
+/// `dream.toml [logging] file` > stderr) and the rotation knobs; this is the
 /// thin-shell translation from the config types into the logging crate's
-/// `FileTarget`. `None` means stdout (no file rung resolved).
+/// `FileTarget`. `None` means stderr (no file rung resolved).
 pub(crate) fn logging_file_target(
     logging: &dreamvm_config::LoggingConfig,
 ) -> Option<dreamvm_logging::FileTarget> {

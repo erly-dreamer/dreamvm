@@ -372,7 +372,7 @@ move. See `docs/crates/dreamvm-cli.md`.
 - [x] `tracing-subscriber` init (`subscriber::init` / `init_with_target`):
       text/JSON, idempotent (no-op if a global subscriber is set), `DREAM_LOG` >
       `RUST_LOG` > default env filter. File target (`DREAM_LOG_FILE` env >
-      `[logging] file` file rung > stdout; append-or-create, stdout fallback on
+      `[logging] file` file rung > stderr; append-or-create, stderr fallback on
       an unwritable path) with optional size-based rotation (`rolling` module,
       `[logging] max_no_bytes`/`max_no_files`, default OFF). Covered end-to-end
       by `tests/log_file_target.rs` (re-exec child-process pattern, since `init`

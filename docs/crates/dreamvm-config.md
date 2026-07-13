@@ -102,8 +102,8 @@ remain supported for OTP-release compatibility and are parsed here too.
     `[logging] format` > default (no CLI rung yet).
   - `ring_capacity` (default 1024): file rung or default (a deployment-tuning
     value, no CLI/env knob).
-  - `file` (the tracing file target, default `None` = stdout): `DREAM_LOG_FILE`
-    (env rung) > `[logging] file` > stdout. The env rung mirrors `DREAM_LOG` /
+  - `file` (the tracing file target, default `None` = stderr): `DREAM_LOG_FILE`
+    (env rung) > `[logging] file` > stderr. The env rung mirrors `DREAM_LOG` /
     `DREAM_LOG_FORMAT` -- an operator routes the VM log to a file without
     touching `dream.toml`.
   - `rotation` (size-based, default OFF = unbounded single file): `[logging]

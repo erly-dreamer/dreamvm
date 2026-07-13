@@ -1272,7 +1272,7 @@ fn run_inner(
             &config.logging.level
         };
         // The file target + rotation come from the resolved `[logging]` config
-        // (DREAM_LOG_FILE env > dream.toml [logging] file > stdout). Passing it
+        // (DREAM_LOG_FILE env > dream.toml [logging] file > stderr). Passing it
         // explicitly lets the file rung work, not just the env var.
         dreamvm_logging::init_with_target(
             format,

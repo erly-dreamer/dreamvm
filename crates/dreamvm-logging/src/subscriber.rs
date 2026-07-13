@@ -100,8 +100,8 @@ pub fn init_with_target(format: Format, default_directive: &str, file: Option<Fi
     let registry = tracing_subscriber::registry().with(filter);
 
     let target = file.or_else(file_target_from_env);
-    // ANSI escapes are for terminals; a file target gets plain text. The
-    // stdout path keeps the fmt layer's default (ANSI on), unchanged.
+    // ANSI escapes are for terminal-facing stderr; a file target gets plain
+    // text.
     let ansi = target.is_none();
     let writer = match target {
         Some(t) => open_writer(&t),
