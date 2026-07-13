@@ -1,16 +1,15 @@
 #!/usr/bin/env bash
 #
-# soak.sh -- DREAM stress / soak empirical loop (backlog section 11).
+# soak.sh -- DREAM VM-core stress and soak loop.
 #
 # WHAT THIS IS
-#   Runs DREAM under sustained, varied churn on the shipped flip-ON default
-#   build and surfaces stability / correctness defects that only appear under
+#   Runs DREAM under sustained, varied churn on the default build and surfaces
+#   stability / correctness defects that only appear under
 #   load: memory leaks, GC corruption, lost messages, lost DOWN/EXIT signals,
-#   scheduler wedges, process-table leaks.  It is the empirical companion to
-#   `docs/process/stress-soak-plan.md` (which targets a full Phoenix cluster);
-#   this script exercises the VM core directly via committed `.beam` fixtures
-#   through the headless `dream run` path, so it runs in minutes and needs no
-#   cluster.
+#   scheduler wedges, and process-table leaks. See
+#   `docs/process/stress-soak-plan.md` for the runbook and the limits of this
+#   rig. It exercises committed `.beam` fixtures through `dreamvm run`, so it
+#   runs in minutes and needs no cluster.
 #
 # WORKLOADS (all committed `.beam` fixtures, same input on DREAM and OTP)
 #   1. spawn churn      soak_spawn_churn:run/2  -- millions of short-lived
@@ -25,24 +24,23 @@
 #                       lists/maps/binaries; checks data integrity across many
 #                       collections + that GC actually fired.
 #   5. closure churn    soak_closure_churn:run/2 -- env-capturing closures
-#                       crossing spawn boundaries; the GAP-9 boxed-Fun rootset
-#                       shape; checksum integrity, abort = UAF reproduced.
+#                       crossing spawn boundaries; checks checksum integrity
+#                       and root-set safety.
 #   6. ring             ring:run/2              -- N-proc ring, K token hops;
 #                       scheduler + wakeup/park churn (wakeup-loss wedge area);
 #                       hop count vs OTP, hang/non-zero rc = wedge.
 #
 # CORRECTNESS DISCIPLINE (ADR 0008 / BEAM-compat)
-#   Each workload's return value is a deterministic anchor.  The script runs
-#   the SAME fixture + args on the mise-pinned OTP `erl` and asserts DREAM's
+#   Each workload's return value is a deterministic anchor. The script runs
+#   the same fixture and arguments on the mise-pinned OTP `erl` and asserts DREAM's
 #   output matches, except for fields documented as VM-internal (the GC count
 #   delta and process-count drift transient -- see per-workload notes).  A
-#   mismatch is a CORRECTNESS defect; a non-zero exit / hang / abort is a
-#   STABILITY defect.  Both are reported loud.
+#   mismatch is a correctness defect; a non-zero exit, timeout, or abort is a
+#   stability defect. Both are reported clearly.
 #
 # LEAK DETECTION
-#   For each workload the script runs the fixture at scale REPEATS times back
-#   to back in a SINGLE long-lived VM is not possible (`dream run` is one MFA
-#   per process), so leak detection samples peak RSS (VmHWM) at an increasing
+#   `dreamvm run` starts a fresh VM for each MFA, so leak detection samples peak
+#   RSS at an increasing
 #   problem size: if per-unit RSS is flat across the size ladder the VM is
 #   reclaiming; if it grows super-linearly that is a leak.  Within a single
 #   run, RSS is sampled on a fixed interval to /proc/<pid>/status (VmRSS), and
@@ -52,12 +50,13 @@
 #   scripts/soak.sh                 # build (if needed) + run all workloads
 #   SCALE=quick scripts/soak.sh     # fast smoke (small N)
 #   SCALE=full  scripts/soak.sh     # heavier churn (default)
-#   DREAM_BIN=/path/to/dreamvm-cli scripts/soak.sh
+#   DREAM_BIN=/path/to/dreamvm scripts/soak.sh
 #
 # ENV OVERRIDES
 #   SCALE      quick | full (default full).
-#   DREAM_BIN  path to release dreamvm-cli (default: build it).
+#   DREAM_BIN  path to a release dreamvm binary (default: build it).
 #   FIXTURES   dir holding the committed `.beam` fixtures.
+#   RUN_TIMEOUT maximum seconds for one DREAM invocation (default 300).
 #
 # EXIT STATUS
 #   0   all workloads passed (correct output, clean exit, no leak signal).
@@ -70,6 +69,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 SCALE="${SCALE:-full}"
 FIXTURES="${FIXTURES:-$ROOT/crates/dreamvm-test-fixtures/fixtures}"
+RUN_TIMEOUT="${RUN_TIMEOUT:-300}"
 
 fail() { echo "soak: $*" >&2; exit 1; }
 
@@ -77,6 +77,11 @@ command -v mise >/dev/null 2>&1 || fail "mise not found on PATH (needed for the 
 mise exec -- erl -version >/dev/null 2>&1 || fail "mise erl not runnable; run 'mise install'"
 [ -d "$FIXTURES" ] || fail "fixtures dir not found: $FIXTURES"
 [ -f /proc/self/status ] || fail "/proc/self/status not readable -- harness requires Linux"
+[[ "$RUN_TIMEOUT" =~ ^[1-9][0-9]*$ ]] || fail "RUN_TIMEOUT must be a positive integer"
+case "$SCALE" in
+  quick|full) ;;
+  *) fail "SCALE must be 'quick' or 'full' (got '$SCALE')" ;;
+esac
 
 # Resolve / build the DREAM release binary.
 if [ -n "${DREAM_BIN:-}" ]; then
@@ -102,7 +107,7 @@ if [ "$SCALE" = quick ]; then
   MBOX_PROD=20;      MBOX_PER=2000      # 40k messages
   ETS_ROUNDS=20;     ETS_KEYS=500       # 30k ops/table
   GC_ROUNDS=20;      GC_SIZE=2000
-  CLO_ROUNDS=50;     CLO_PER=200        # 10k env-capturing closures (GAP-9 shape)
+  CLO_ROUNDS=50;     CLO_PER=200        # 10k env-capturing closures
   RING_N=500;        RING_K=20000       # 500-proc ring, 20k token hops
   LADDER="200 400"                      # leak-ladder spawn batch sizes
 else
@@ -110,7 +115,7 @@ else
   MBOX_PROD=50;      MBOX_PER=5000      # 250k messages
   ETS_ROUNDS=200;    ETS_KEYS=1000      # 600k ops/table
   GC_ROUNDS=300;     GC_SIZE=4000
-  CLO_ROUNDS=300;    CLO_PER=400        # 120k env-capturing closures (GAP-9 shape)
+  CLO_ROUNDS=300;    CLO_PER=400        # 120k env-capturing closures
   RING_N=2000;       RING_K=200000      # 2k-proc ring, 200k token hops
   LADDER="500 1000 2000"                # leak-ladder spawn batch sizes
 fi
@@ -129,26 +134,35 @@ run_dream() {
   "$DREAM_BIN" run "$beam" "$mfa" "$@" >"$out" 2>&1 &
   local pid=$!
   local peak=0
+  local deadline=$((SECONDS + RUN_TIMEOUT)) timed_out=0
   while kill -0 "$pid" 2>/dev/null; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      timed_out=1
+      kill -TERM "$pid" 2>/dev/null || true
+      sleep 1
+      kill -KILL "$pid" 2>/dev/null || true
+      break
+    fi
     local rss
     rss=$(awk '/^VmRSS:/{print $2}' "/proc/$pid/status" 2>/dev/null)
     if [ -n "$rss" ] && [ "$rss" -gt "$peak" ] 2>/dev/null; then peak=$rss; fi
     sleep 0.05
   done
   wait "$pid"; DREAM_RC=$?
+  [ "$timed_out" = 1 ] && DREAM_RC=124
   DREAM_OUT=$(cat "$out"); rm -f "$out"
   DREAM_RSS_KB=$peak
 }
 
-# run_otp FIXTURE_STEM MFA_CALL  -> sets OTP_OUT
+# run_otp MFA_CALL -> sets OTP_OUT
 run_otp() {
-  local stem="$1"; local call="$2"
+  local call="$1"
   OTP_OUT=$(mise exec -- erl -noshell -pa "$FIXTURES" \
     -eval "io:format(\"~p\", [$call]), halt()." 2>&1)
 }
 
 echo
-echo "soak: DREAM stress/soak loop (flip-ON default build)"
+echo "soak: DREAM VM-core stress and soak loop"
 echo "  bin      : $DREAM_BIN"
 echo "  erl      : mise OTP $OTP_REL"
 echo "  fixtures : $FIXTURES"
@@ -162,7 +176,7 @@ echo
 echo "[1] spawn churn -- soak_spawn_churn:run($SPAWN_BATCHES, $SPAWN_PER)"
 echo "    ($((SPAWN_BATCHES*SPAWN_PER)) short-lived spawn_monitor children)"
 run_dream "$FIXTURES/soak_spawn_churn.beam" 'soak_spawn_churn:run/2' "$SPAWN_BATCHES" "$SPAWN_PER"
-run_otp soak_spawn_churn "soak_spawn_churn:run($SPAWN_BATCHES, $SPAWN_PER)"
+run_otp "soak_spawn_churn:run($SPAWN_BATCHES, $SPAWN_PER)"
 echo "    DREAM rc=$DREAM_RC peakRSS=${DREAM_RSS_KB}kB out=$DREAM_OUT"
 echo "    OTP   out=$OTP_OUT"
 if [ "$DREAM_RC" -ne 0 ]; then
@@ -180,7 +194,7 @@ echo
 echo "[2] mailbox flood -- soak_mailbox:run($MBOX_PROD, $MBOX_PER)"
 echo "    ($((MBOX_PROD*MBOX_PER)) messages many-to-one, FIFO checked)"
 run_dream "$FIXTURES/soak_mailbox.beam" 'soak_mailbox:run/2' "$MBOX_PROD" "$MBOX_PER"
-run_otp soak_mailbox "soak_mailbox:run($MBOX_PROD, $MBOX_PER)"
+run_otp "soak_mailbox:run($MBOX_PROD, $MBOX_PER)"
 echo "    DREAM rc=$DREAM_RC peakRSS=${DREAM_RSS_KB}kB out=$DREAM_OUT"
 echo "    OTP   out=$OTP_OUT"
 if [ "$DREAM_RC" -ne 0 ]; then
@@ -198,7 +212,7 @@ echo
 echo "[3] ETS churn -- soak_ets_churn:run($ETS_ROUNDS, $ETS_KEYS)"
 echo "    ($((ETS_ROUNDS*ETS_KEYS)) ops/table over set/ordered_set/bag)"
 run_dream "$FIXTURES/soak_ets_churn.beam" 'soak_ets_churn:run/2' "$ETS_ROUNDS" "$ETS_KEYS"
-run_otp soak_ets_churn "soak_ets_churn:run($ETS_ROUNDS, $ETS_KEYS)"
+run_otp "soak_ets_churn:run($ETS_ROUNDS, $ETS_KEYS)"
 echo "    DREAM rc=$DREAM_RC peakRSS=${DREAM_RSS_KB}kB out=$DREAM_OUT"
 echo "    OTP   out=$OTP_OUT"
 if [ "$DREAM_RC" -ne 0 ]; then
@@ -219,7 +233,7 @@ echo
 echo "[4] GC churn -- soak_gc_churn:run($GC_ROUNDS, $GC_SIZE)"
 echo "    (build + discard large list/map/binary each round; many collections)"
 run_dream "$FIXTURES/soak_gc_churn.beam" 'soak_gc_churn:run/2' "$GC_ROUNDS" "$GC_SIZE"
-run_otp soak_gc_churn "soak_gc_churn:run($GC_ROUNDS, $GC_SIZE)"
+run_otp "soak_gc_churn:run($GC_ROUNDS, $GC_SIZE)"
 echo "    DREAM rc=$DREAM_RC peakRSS=${DREAM_RSS_KB}kB out=$DREAM_OUT"
 echo "    OTP   out=$OTP_OUT"
 # Extract checksum (2nd element) and GcDelta (3rd) from {ok,Checksum,GcDelta}.
@@ -238,21 +252,20 @@ fi
 echo
 
 # ===========================================================================
-# 5. CLOSURE-ENV CHURN -- the GAP-9 boxed-Fun rootset shape under load.
+# 5. CLOSURE-ENV CHURN
 #   Builds env-capturing closures, stores them in cons cells, hands them
 #   across a spawn boundary (env crosses onto a child heap), invokes them,
-#   and discards them -- the exact term shape implicated in the GAP-9 GC
-#   X-reg-rootset UAF.  A deterministic checksum is the correctness anchor;
-#   an abort is the GAP-9-class UAF reproduced under pure closure churn.
+#   and discards them. A deterministic checksum is the correctness anchor;
+#   an abort or timeout catches root-set and scheduler failures under churn.
 # ===========================================================================
 echo "[5] closure-env churn -- soak_closure_churn:run($CLO_ROUNDS, $CLO_PER)"
 echo "    ($((CLO_ROUNDS*CLO_PER)) env-capturing closures crossing spawn boundaries)"
 run_dream "$FIXTURES/soak_closure_churn.beam" 'soak_closure_churn:run/2' "$CLO_ROUNDS" "$CLO_PER"
-run_otp soak_closure_churn "soak_closure_churn:run($CLO_ROUNDS, $CLO_PER)"
+run_otp "soak_closure_churn:run($CLO_ROUNDS, $CLO_PER)"
 echo "    DREAM rc=$DREAM_RC peakRSS=${DREAM_RSS_KB}kB out=$DREAM_OUT"
 echo "    OTP   out=$OTP_OUT"
 if [ "$DREAM_RC" -ne 0 ]; then
-  note_fail "closure churn: DREAM exited rc=$DREAM_RC (GAP-9 boxed-Fun UAF / abort?) -- $DREAM_OUT"
+  note_fail "closure churn: DREAM exited rc=$DREAM_RC -- $DREAM_OUT"
 elif [ "$DREAM_OUT" = "$OTP_OUT" ]; then
   note_pass "closure churn: checksum matches OTP across the churn ($DREAM_OUT)"
 else
@@ -271,7 +284,7 @@ echo
 echo "[6] ring -- ring:run($RING_N, $RING_K)"
 echo "    ($RING_N-proc ring, $RING_K token hops -- scheduler + wakeup churn)"
 run_dream "$FIXTURES/ring.beam" 'ring:run/2' "$RING_N" "$RING_K"
-run_otp ring "ring:run($RING_N, $RING_K)"
+run_otp "ring:run($RING_N, $RING_K)"
 echo "    DREAM rc=$DREAM_RC peakRSS=${DREAM_RSS_KB}kB out=$DREAM_OUT"
 echo "    OTP   out=$OTP_OUT"
 if [ "$DREAM_RC" -ne 0 ]; then
@@ -290,7 +303,6 @@ echo
 #   (spawn_idle), then the marginal kB/proc; the ladder should be ~constant.
 # ===========================================================================
 echo "[7] spawn leak ladder -- spawn_idle peak RSS marginal across ladder"
-declare -A LADDER_RSS
 BASE_RSS=0
 run_dream "$FIXTURES/spawn_idle.beam" 'spawn_idle:run/2' 0 1500
 BASE_RSS=$DREAM_RSS_KB

@@ -1,33 +1,30 @@
 #!/usr/bin/env bash
 #
-# soak-dist.sh -- DREAM 2-node distribution-churn soak (backlog section 11 /
-#                 the dist half of the soak gate).
+# soak-dist.sh -- DREAM two-node distribution-churn soak.
 #
 # WHAT THIS IS
 #   The distributed companion to `scripts/soak.sh` (which soaks the VM core in
-#   one process). This script stands up a REAL 2-daemon DREAM cluster -- two
-#   `dreamvm-cli daemon` OS processes with the OTP kernel+stdlib booted and the
-#   OTP ebins on their code path -- and drives SUSTAINED inbound distribution
-#   churn against it for MANY rounds: each round a fresh short-lived hidden
+#   one process). This script stands up a real two-daemon DREAM cluster: two
+#   `dreamvm daemon` OS processes with the OTP kernel+stdlib booted and the
+#   OTP ebins on their code path, then drives sustained inbound distribution
+#   churn for many rounds. Each round a fresh short-lived hidden
 #   node connects (nodeup), issues a `cluster global-converge` (erlang:whereis
 #   + global:register_name + global:sync + read-only global reads, a real
 #   cluster-wide global:trans lock) plus `cluster ping` + `cluster status`
-#   RPC, then disconnects (nodedown). That is the EXACT shape that, before the
-#   inbound-churn SIGSEGV (remote-send payload UAF) + the dist-load wakeup-loss
-#   wedge fixes landed (backlog section 7), WEDGED the kernel processes and
-#   SEGFAULTED the EPMD-hosting daemon.
+#   RPC, then disconnects (nodedown). This exercises the connection and signal
+#   paths where late crashes and scheduler wedges have appeared in the past.
 #
 #   The committed `dreamvm-acceptance` test
 #   `global_cluster_survives_dist_churn_and_converges_when_gap_closes` asserts
-#   the same SURVIVAL invariant over 6 rounds as a correctness gate. This soak
+#   the same survival invariant over 6 rounds as a correctness gate. This soak
 #   drives many more rounds (default 40) at a faster cadence and additionally
-#   samples each daemon's RSS every round, so it surfaces SUSTAINED-LOAD
+#   samples each daemon's RSS every round, so it surfaces sustained-load
 #   failure modes a 6-round gate cannot: a slow leak, a late wedge, or a
 #   SIGSEGV that only fires deep into a churn run.
 #
-# HARD INVARIANTS (a violation is a STABILITY defect, reported loud)
+# HARD INVARIANTS
 #   1. SURVIVAL  -- both daemons stay alive through every round. A daemon that
-#                   exits is the SIGSEGV / wakeup-wedge regressing; the OS exit
+#                   exits is a regression; the OS exit
 #                   status is printed (a signal-terminated status = a crash).
 #   2. LIVENESS  -- the cluster keeps answering the probe (reachable) across the
 #                   whole run; a cluster that goes silent mid-run is a wedge.
@@ -36,21 +33,19 @@
 #                   LEAK_FACTOR x baseline RSS, default 2.0x). Linear RSS growth
 #                   across rounds with a fixed per-round workload is a leak.
 #
-#   CONVERGENCE is NOT asserted here: `global` registry convergence has a filed,
-#   non-dist residual gap (backlog section 7, the `global_names` ets:select
-#   visibility defect); a `divergent` probe result means "cluster up + answered
-#   the churn", which is exactly the survival signal this soak wants. Tracking
-#   convergence is the acceptance test's job, not the soak's.
+#   CONVERGENCE is diagnostic here. A `divergent` probe result still means the
+#   cluster answered the churn. The acceptance suite owns the stricter
+#   convergence assertion.
 #
 # USAGE
 #   scripts/soak-dist.sh                  # build (if needed) + soak (40 rounds)
 #   ROUNDS=80 scripts/soak-dist.sh        # heavier
 #   ROUNDS=10 scripts/soak-dist.sh        # quick smoke
-#   DREAM_BIN=/path/to/dreamvm-cli scripts/soak-dist.sh
+#   DREAM_BIN=/path/to/dreamvm scripts/soak-dist.sh
 #
 # ENV OVERRIDES
 #   ROUNDS        churn rounds (default 40).
-#   DREAM_BIN     prebuilt release dreamvm-cli (default: build it).
+#   DREAM_BIN     prebuilt release dreamvm binary (default: build it).
 #   COOKIE        shared dist cookie (default distsoakcookie).
 #   LEAK_FACTOR   end-RSS / baseline-RSS ceiling (default 2.0).
 #   BOOT_WAIT     seconds to let the cluster form before churn (default 8).
@@ -58,7 +53,7 @@
 # EXIT STATUS
 #   0   the cluster survived every round + answered the churn + no leak signal.
 #   1   setup failure (toolchain / build / no OTP ebins / cluster never formed).
-#   2   a STABILITY defect surfaced (daemon crash / wedge / leak) -- repro above.
+#   2   a stability defect surfaced (daemon crash / wedge / leak).
 #
 # This is a release-readiness rig, NOT part of `just preflight`/CI: it spawns
 # real daemons + an embedded EPMD under a kill-on-exit trap.
@@ -77,10 +72,14 @@ fail()  { echo "soak-dist: $*" >&2; exit 1; }
 skip()  { echo "soak-dist: SKIP -- $*" >&2; exit 0; }
 
 command -v mise >/dev/null 2>&1 || fail "mise not found on PATH (needed for the pinned OTP ebins + epmd)"
+[[ "$ROUNDS" =~ ^[1-9][0-9]*$ ]] || fail "ROUNDS must be a positive integer"
+[[ "$BOOT_WAIT" =~ ^[1-9][0-9]*$ ]] || fail "BOOT_WAIT must be a positive integer"
 
 # OTP ebins for the daemon code path (kernel/stdlib must be loadable so
 # global_name_server runs -- a bare daemon answers no global RPC).
-OTP_ROOT="${OTP_ROOT:-$HOME/.local/share/mise/installs/erlang/29.0.1}"
+if [ -z "${OTP_ROOT:-}" ]; then
+  OTP_ROOT="$(mise where erlang 2>/dev/null)" || skip "pinned Erlang install not found (run 'mise install')"
+fi
 [ -d "$OTP_ROOT/lib" ] || skip "OTP ebins not found under $OTP_ROOT (run 'mise install')"
 mapfile -t EBINS < <(find "$OTP_ROOT/lib" -maxdepth 2 -type d -name ebin | sort)
 [ "${#EBINS[@]}" -gt 0 ] || skip "no OTP ebin dirs under $OTP_ROOT/lib"
@@ -117,6 +116,8 @@ D1_PID=""; D2_PID=""
 # kill-on-exit: reap both daemons + the embedded EPMD (the first daemon hosts
 # EPMD in epmd_mode=auto, so killing the daemons frees the port; the explicit
 # epmd -kill is belt-and-braces if a stray external epmd grabbed it).
+# Invoked by the trap below.
+# shellcheck disable=SC2329
 cleanup() {
   for pid in "$D1_PID" "$D2_PID"; do
     [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null
@@ -250,14 +251,14 @@ for r in $(seq 1 "$ROUNDS"); do
   if ! alive "$D1_PID"; then
     wait "$D1_PID" 2>/dev/null; st=$?
     echo "soak-dist: DEFECT -- n1 daemon DIED during churn round $r (wait status $st)." >&2
-    echo "  This is the inbound-churn SIGSEGV / wakeup-wedge regressing (backlog section 7)." >&2
+    echo "  The daemon log follows." >&2
     tail -20 "$WORK/n1.log" >&2
     CRASHED=1; break
   fi
   if ! alive "$D2_PID"; then
     wait "$D2_PID" 2>/dev/null; st=$?
     echo "soak-dist: DEFECT -- n2 daemon DIED during churn round $r (wait status $st)." >&2
-    echo "  This is the inbound-churn SIGSEGV / wakeup-wedge regressing (backlog section 7)." >&2
+    echo "  The daemon log follows." >&2
     tail -20 "$WORK/n2.log" >&2
     CRASHED=1; break
   fi
@@ -266,7 +267,7 @@ done
 echo
 echo "soak-dist: SUMMARY"
 echo "  rounds run        : $ROUNDS  (unreachable: $UNREACH)"
-echo "  converged any     : $([ "$CONVERGED_ANY" = 1 ] && echo yes || echo 'no (divergent = filed section-7 gap; survival is the soak signal)')"
+echo "  converged any     : $([ "$CONVERGED_ANY" = 1 ] && echo yes || echo 'no (convergence is diagnostic in this rig)')"
 echo "  n1 RSS  base=${BASE1:-?}kB peak=${PEAK1}kB end=${END1:-?}kB"
 echo "  n2 RSS  base=${BASE2:-?}kB peak=${PEAK2}kB end=${END2:-?}kB"
 
@@ -313,8 +314,7 @@ leak_check "n2" "$BASE2" "$END2" || RC=2
 echo
 if [ "$RC" = 0 ]; then
   echo "soak-dist: VERDICT -- CLEAN. Both daemons survived $ROUNDS rounds of inbound dist"
-  echo "  RPC + nodeup/nodedown churn, stayed reachable, and held RSS. The inbound-churn"
-  echo "  SIGSEGV + wakeup-loss wedge fixes hold under sustained load."
+  echo "  RPC + nodeup/nodedown churn, stayed reachable, and held RSS."
   exit 0
 else
   echo "soak-dist: VERDICT -- DEFECT(S) surfaced. See lines above for the repro." >&2
