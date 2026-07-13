@@ -188,10 +188,6 @@ requires reviewing zeroization behavior.
 - The pinned OTP build advertises `rsa_x931_padding`, X448, and SRP. DREAM
   still has explicit unsupported paths for these.
 - SLH-DSA waits on a stable safe backend.
-- A PKCS decryption state does not yet reproduce OpenSSL's update behavior
-  after finalization has inspected and rejected invalid padding. Ordinary
-  invalid-padding failure, repeated finalization, and successful-state reuse
-  match OTP; the remaining post-error transition is tracked in the backlog.
 - Reduction costs are mostly class baselines rather than proportional to input
   bytes, PBKDF2 iterations, or key-generation work. The crypto performance and
   accounting sweep remains open.

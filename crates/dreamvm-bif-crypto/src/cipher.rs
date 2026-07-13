@@ -809,6 +809,10 @@ impl CipherStateInner {
 struct StreamState {
     inner: CipherStateInner,
     residual: Vec<u8>,
+    // EVP mutates the held PKCS block before it reports bad padding. The failed
+    // final call does not return the post-error bytes, but the next update does.
+    // Keep that buffer separate from ciphertext residuals.
+    rejected_pkcs_plaintext: Vec<u8>,
     options: CipherOptions,
     // OTP's `evp_cipher_ctx.size` is an `unsigned int`. Its `+= size_t`
     // update therefore wraps at 32 bits when the accumulated input crosses
@@ -846,6 +850,7 @@ impl CipherStateResource {
             state: Mutex::new(Some(StreamState {
                 inner,
                 residual: Vec::new(),
+                rejected_pkcs_plaintext: Vec::new(),
                 options,
                 size: 0,
                 padded_size: -1,
@@ -889,7 +894,8 @@ impl CipherStateResource {
                 } else {
                     whole
                 };
-                let out = st.inner.update(&combined[..process_len])?;
+                let mut out = std::mem::take(&mut st.rejected_pkcs_plaintext);
+                out.extend(st.inner.update(&combined[..process_len])?);
                 st.residual = combined[process_len..].to_vec();
                 Ok(out)
             }
@@ -992,6 +998,12 @@ impl CipherStateResource {
                     mismatch |= mask & (*byte ^ padding_len as u8);
                 }
                 if padding_len == 0 || padding_len > block_size || mismatch != 0 {
+                    // OpenSSL leaves the failed final block in its cipher
+                    // context after processing it in place. The following
+                    // update exposes that post-error buffer and continues from
+                    // the resulting chaining state. Reprocess the rejected
+                    // plaintext to preserve both observable effects.
+                    st.rejected_pkcs_plaintext = st.inner.update(&plaintext)?;
                     return Err(crypto_api_error("error", 636, "Can't finalize"));
                 }
                 plaintext.truncate(plaintext.len() - padding_len);

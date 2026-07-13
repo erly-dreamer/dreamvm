@@ -507,14 +507,6 @@ erly FIRST when authorized.
   `dreamvm-bif-crypto` against the pinned build. The optional `c-openssl`
   backend already closes DSS, Ed448, and the brainpool/binary-curve families;
   SLH-DSA remains separately contingent.
-- **[Crypto/cipher-lifecycle]** Match OpenSSL's context state after PKCS
-  decryption rejects invalid padding. With an all-zero AES-128-CBC block, OTP
-  29.0.1 raises the `Can't finalize` error from `crypto_final/1`, then accepts a
-  second all-zero block through `crypto_update/2` and immediately emits
-  `<<0,126,232,14,126,4,210,127,74,240,155,74,85,187,229,218>>`. DREAM keeps
-  the next block buffered because its safe-Rust CBC state does not expose
-  OpenSSL's post-error context transition. Reproduce that transition without
-  making the ordinary PKCS path backend-specific.
 - **[Crypto/CA-scheduling]** Move CA filesystem reads and certificate decoding
   out of the scheduler-thread path. The current dirty-BIF boundary cannot carry
   the selected VM's `CaCertsCache` into its worker: calling

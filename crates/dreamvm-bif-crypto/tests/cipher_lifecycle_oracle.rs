@@ -346,6 +346,63 @@ fn repeated_final_preserves_padding_specific_lifecycle() {
 }
 
 #[test]
+fn invalid_pkcs_final_releases_the_rejected_block_on_the_next_update() {
+    let table = BifTable::new();
+    let state = dispatch(
+        &table,
+        "crypto_init",
+        &[
+            atom("aes_128_cbc"),
+            bin(KEY),
+            bin(IV),
+            list([
+                option("encrypt", "false"),
+                option("padding", "pkcs_padding"),
+            ]),
+        ],
+    )
+    .unwrap();
+
+    assert!(
+        bytes(dispatch(&table, "crypto_update", &[state.clone(), bin(&[0; 16])]).unwrap())
+            .is_empty()
+    );
+    assert_crypto_error(
+        &table,
+        "crypto_final",
+        std::slice::from_ref(&state),
+        crypto_error("error", 636, "Can't finalize"),
+        None,
+    );
+
+    // OpenSSL's failed final mutates and retains the rejected block. Its next
+    // update releases that post-error buffer before holding new partial input.
+    assert_eq!(
+        bytes(dispatch(&table, "crypto_update", &[state.clone(), bin(&[0; 8])]).unwrap()),
+        [
+            175, 101, 187, 71, 2, 105, 236, 215, 175, 1, 246, 143, 26, 43, 123, 120,
+        ]
+    );
+    assert!(
+        bytes(dispatch(&table, "crypto_update", &[state.clone(), bin(&[0; 8])]).unwrap())
+            .is_empty()
+    );
+    assert_crypto_error(
+        &table,
+        "crypto_final",
+        std::slice::from_ref(&state),
+        crypto_error("error", 636, "Can't finalize"),
+        None,
+    );
+    assert_eq!(
+        bytes(dispatch(&table, "crypto_update", &[state, bin(&[0; 8])]).unwrap()),
+        [
+            20, 15, 15, 16, 17, 181, 34, 61, 121, 88, 119, 23, 255, 217, 236, 58,
+        ]
+    );
+}
+
+#[test]
 fn stateful_failures_carry_otp_error_info_argument_numbers() {
     let table = BifTable::new();
 
