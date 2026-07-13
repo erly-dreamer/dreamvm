@@ -25,19 +25,6 @@ parse failure and whose `lib_ebin_dirs` then returns an empty list. Owner:
 runtime-bundle validation in the
 [interop backlog](../process/backlog.md#1-the-interop-buildout).
 
-### Atomic module loads do not warn about dangling imports
-
-Non-strict `erlang:finish_loading/1` accepts a batch that removes an imported
-export and updates the VM's `dangling_imports` state, but that commit path does
-not emit the warning produced by the scheduler registration and ordinary
-single-module splice paths. Introspection and the eventual `Undef` remain
-correct; operators can miss the reload-time diagnostic.
-
-Evidence: `runtime_code_loading.rs` records each batch member after commit but
-has no warning branch alongside the two `loaded module breaks native imports`
-sites. Owner: interpreter code loading in the
-[interop backlog](../process/backlog.md#1-the-interop-buildout).
-
 ### Fibers cannot run during the daemon's synchronous boot shim
 
 The daemon drives boot on one thread and later moves the scheduler to its final

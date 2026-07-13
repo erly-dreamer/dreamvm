@@ -198,8 +198,7 @@ Current quality-of-life candidates:
   application-facing path, make `#[import]` and `#[import(inline)]` execution
   explicit and consistent for every public host, and expose strict import
   validation through `DreamConfig` instead of requiring a process environment
-  variable. Emit the same dangling-import warning for accepted atomic module
-  loads as for the other registration paths.
+  variable.
 - **Native observability completion.** Add the `dreamvm_native:get_state/1`
   timeout-softening client wrapper over the working `sys:get_state/1` transport.
 - **Reusable distribution composition.** Move node identity, EPMD and listener

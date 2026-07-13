@@ -382,7 +382,7 @@ pub(crate) fn dispatch_code_loading_bif(
             }
             if let Some(state) = ctx.native_imports.as_deref() {
                 for (module, missing) in import_diagnostics {
-                    state.record_module_reload(&module, &missing);
+                    crate::record_native_import_reload(state, &module, &missing);
                 }
             }
 

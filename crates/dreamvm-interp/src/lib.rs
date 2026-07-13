@@ -10006,19 +10006,7 @@ fn splice_and_track_prevalidated(
 ) {
     if let Some(state) = ctx.native_imports.as_deref() {
         let module_name = dm.name.atom().as_str();
-        state.record_module_reload(module_name, missing);
-        if !missing.is_empty() {
-            let targets = missing
-                .iter()
-                .map(|reg| format!("{}:{}/{}", reg.module, reg.function, reg.arity))
-                .collect::<Vec<_>>()
-                .join(", ");
-            tracing::warn!(
-                module = module_name,
-                targets,
-                "loaded module breaks native imports"
-            );
-        }
+        record_native_import_reload(state, module_name, missing);
     }
     splice_module_table(&mut ctx.module_table, Arc::clone(&dm), &ctx.code_load_epoch);
     // Register exports on the per-Scheduler `function_exported?/3` lookup
@@ -10064,6 +10052,22 @@ fn splice_and_track_prevalidated(
     // `desplice_and_track_deleted`'s `loaded_modules` cancel.
     ctx.deleted_modules.retain(|name| *name != dm.name);
     ctx.loaded_modules.push(dm);
+}
+
+fn record_native_import_reload(
+    state: &dreamvm_nif::imports::NativeImportState,
+    module: &str,
+    missing: &[&'static dreamvm_nif::imports::BeamImportRegistration],
+) {
+    state.record_module_reload(module, missing);
+    if !missing.is_empty() {
+        let targets = missing
+            .iter()
+            .map(|reg| format!("{}:{}/{}", reg.module, reg.function, reg.arity))
+            .collect::<Vec<_>>()
+            .join(", ");
+        tracing::warn!(module, targets, "loaded module breaks native imports");
+    }
 }
 
 fn check_native_imports_for_module(
@@ -44676,5 +44680,62 @@ mod tests {
             matches!(err, IrError::AtomLowering { .. }),
             "overflow must surface as IrError::AtomLowering, got {err:?}"
         );
+    }
+
+    #[test]
+    fn accepted_native_import_breakage_records_and_warns() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        use dreamvm_nif::imports::{BeamImportRegistration, NativeImportState};
+        use tracing_subscriber::fmt::MakeWriter;
+
+        static IMPORT: BeamImportRegistration = BeamImportRegistration {
+            module: "Elixir.Example.Policy",
+            function: "weight",
+            arity: 1,
+            inline: true,
+        };
+
+        #[derive(Clone)]
+        struct Buffer(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for Buffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> MakeWriter<'a> for Buffer {
+            type Writer = Self;
+
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let state = NativeImportState::new(false);
+        let output = Buffer(Arc::new(Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(output.clone())
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            record_native_import_reload(&state, IMPORT.module, &[&IMPORT]);
+        });
+
+        let dangling = state.dangling_imports();
+        assert_eq!(dangling.len(), 1);
+        assert!(std::ptr::eq(dangling[0], &IMPORT));
+        let rendered = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+        assert!(rendered.contains("loaded module breaks native imports"));
+        assert!(rendered.contains("Elixir.Example.Policy:weight/1"));
     }
 }
