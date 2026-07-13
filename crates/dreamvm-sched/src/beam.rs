@@ -31,11 +31,9 @@ pub mod test_support {
     pub use crate::run_loop::helpers::build_busy_port_monitor_msg as build_busy_port_monitor_msg_for_test;
 }
 
-pub use controllers::ControllerSet;
 pub use controllers::application::{
-    AppCallback, AppKeys, AppKeysLoadError, ApplicationController, MaxLimit, StartType, StartedApp,
-    is_app_running, kernel_app_keys_from_code_path, load_app_keys_from_bytes,
-    pack_app_descriptor_etf, pack_app_descriptor_term,
+    AppCallback, AppKeys, AppKeysLoadError, MaxLimit, kernel_app_keys_from_code_path,
+    load_app_keys_from_bytes, pack_app_descriptor_etf, pack_app_descriptor_term,
 };
 pub use controllers::boot_executor::{BootExecError, BootExecutor, DEFAULT_APPLY_SLOT_BUDGET};
 pub use dreamvm_node_substrate::{
@@ -100,7 +98,7 @@ pub use task::Task;
 pub const BEAM_INTERP_STACK_SIZE: usize = 16 * 1024 * 1024;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
@@ -399,7 +397,7 @@ impl SlotContextCache {
 ///   - `pool`, `table` -- run-loop state
 ///   - `env: Environment` -- VM-wide shared state (atoms, BIF tables, ETS,
 ///     module registry, code server, persistent terms, VM registries)
-///   - `controllers: ControllerSet` -- OTP-service state (AC, future controllers)
+///   - `runtime_helper_pid` -- task-less pid for runtime-owned operations
 ///   - `port_table`, `pending_dist_replies`, `dist_inbox_*`, `pending_halt`
 ///     -- I/O glue (will move to `SchedulerIo` in Phase 5)
 ///
@@ -427,24 +425,11 @@ pub struct Scheduler {
     /// taking read locks for immutable snapshots that did not change since this
     /// scheduler last built a `ProcessBifCtx`.
     slot_context_cache: SlotContextCache,
-    /// OTP-service controllers bundled together (Phase 4 of the god-object
-    /// decomposition). Holds the `ApplicationController` and any future
-    /// controller-shaped state that belongs to OTP services rather than the
-    /// run loop.
+    /// Task-less process used when a runtime-owned operation needs a local pid.
     ///
-    /// Wrapped in `Mutex<ControllerSet>` for `Arc<Environment>`-readiness
-    /// (decomposition chunk 6). AC traffic is cold (boot + app start/stop),
-    /// so a coarse lock is correct and contention is not a concern.
-    ///
-    /// Lock ordering: `controllers` is the OUTERMOST lock. Never acquire it
-    /// while holding `ets_registry`, `code_server`, `code_path`, or `modules`.
-    /// The global order is:
-    ///   controllers -> ets_registry -> code_server -> code_path -> modules
-    ///
-    /// See `docs/design/scheduler-environment-decomposition.md` Chunk 6.
-    ///
-    /// See `docs/design/sched-decomposition.md` Phase 4.
-    controllers: Mutex<ControllerSet>,
+    /// It is not registered and has no application-controller role. OTP's
+    /// interpreted application controller owns application state.
+    runtime_helper_pid: ErlPid,
     /// Per-scheduler I/O glue (Phase 5 of the god-object decomposition).
     ///
     /// Bundles `port_table`, the dist inbox channel pair, the idle-wake
@@ -899,22 +884,11 @@ impl Scheduler {
         // point; trace term construction and routing remain in bif-erlang.
         table.set_receive_trace_hook(dreamvm_bif_erlang::trace::emit_receive_on_enqueue);
 
-        // Spawn an unregistered placeholder process used as the operator pid
-        // for scheduler-side ETS helpers and lifecycle tests.
-        //
-        // The placeholder is NOT registered as
-        // `application_controller`. The real OTP `application_controller.beam`
-        // `init/2` calls `register(?AC, self())` (kernel/application_controller.erl)
-        // which would `badarg` on an already-registered name. The daemon emits
-        // environment seed instructions after that OTP controller starts; it
-        // does not use this placeholder to pre-create `ac_tab`.
-        let controller_pid = table.spawn(SpawnOpts::default());
+        // Spawn a task-less local pid for runtime-owned ETS operations.
+        let runtime_helper_pid = table.spawn(SpawnOpts::default());
 
         // Pre-register the DREAM-shipped support modules:
         //
-        // - `dreamvm_app_master.beam`: a legacy application-master protocol
-        //   fixture retained for the scheduler compatibility corpus. The live
-        //   boot path uses OTP's application_master through the interpreted AC.
         // - `dreamvm_boot_driver.beam`: the boot-script driver
         //   (`BootExecutor::run` spawns this on a stable long-lived process
         //   with `trap_exit = true`, mirroring OTP `init.erl::do_boot/2`).
@@ -923,7 +897,8 @@ impl Scheduler {
         //   script can start it as a `kernelProcess(dist_ac, dreamvm_dist_ac,
         //   start_link, [])` directive without needing it on the code path.
         //
-        // All three ship embedded so the loads are offline / path-independent:
+        // These modules ship embedded so the loads are offline and
+        // path-independent:
         // every Scheduler has them available regardless of which code path the
         // operator configured. A failure here is an unrecoverable wiring fault
         // (the workspace shipped a broken .beam fixture); fail-fast at
@@ -942,10 +917,6 @@ impl Scheduler {
         // pre-existing table. Scheduler-side host/test helpers can still create
         // a compatible table on demand; daemon environment seeding runs after
         // the OTP controller starts.
-        let controllers = Mutex::new(ControllerSet::new(ApplicationController::new(
-            controller_pid,
-        )));
-
         // Compose the VM-owned registries before bundling the scheduler
         // environment. Environment::new wraps the dispatch and export tables
         // in its ModuleRegistry.
@@ -974,7 +945,7 @@ impl Scheduler {
             table,
             env: Arc::new(env),
             slot_context_cache,
-            controllers,
+            runtime_helper_pid,
             io: SchedulerIo::new(io_accounting, environment),
             // Single scheduler today (N=1). SchedulerId::FIRST == 1, matching
             // OTP's 1-based scheduler numbering. The multi-scheduler runtime
@@ -1035,11 +1006,9 @@ impl Scheduler {
     /// the N tables, so a pid spawned on any scheduler is distinct from every
     /// other scheduler's pids (the home-by-pid-id routing below relies on it).
     ///
-    /// The sibling gets a *fresh* `ControllerSet` placeholder: the AC is a
-    /// singleton owned by the primary, so a sibling's controllers slot is never
-    /// driven (AC traffic -- app start/stop -- runs on the primary's table where
-    /// the AC process lives). The sibling's table shares the export registry so
-    /// `function_exported/3` answers consistently across schedulers.
+    /// Each sibling gets a task-less runtime helper pid. The sibling's table
+    /// shares the export registry so `function_exported/3` answers consistently
+    /// across schedulers.
     ///
     /// Used by [`SchedulerSet::build`]; not a hot path (called N-1 times at VM
     /// construction).
@@ -1082,19 +1051,15 @@ impl Scheduler {
         // asserts `is_process_alive(OlpPid)` on every log event) see every live
         // node-local pid regardless of which scheduler owns it.
         table.set_live_set(self.table.live_set_handle());
-        // A never-driven placeholder owner pid for the sibling's controllers
-        // slot: the real AC lives on the primary scheduler's table, so this
-        // sibling AC is never invoked. Spawn from the shared generator so the
-        // placeholder pid is globally unique across the N tables.
-        let controller_pid = table.spawn(SpawnOpts::default());
+        // A task-less local pid for runtime-owned operations. Spawn from the
+        // shared generator so it is unique across the scheduler set.
+        let runtime_helper_pid = table.spawn(SpawnOpts::default());
         let sched = Self {
             pool: Pool::new(),
             table,
             env,
             slot_context_cache,
-            controllers: Mutex::new(ControllerSet::new(ApplicationController::new(
-                controller_pid,
-            ))),
+            runtime_helper_pid,
             io: SchedulerIo::new(io_accounting, environment),
             id,
             slot_clock: 0,
@@ -1788,13 +1753,7 @@ impl Scheduler {
         // Deterministic order so a wedge reproduction reads the same way
         // across runs.
         pids.sort_by_key(|p| p.id());
-        let ac_placeholder = self
-            .controllers
-            .lock()
-            .expect("controllers lock poisoned")
-            .ac
-            .controller_pid()
-            .clone();
+        let runtime_helper_pid = self.runtime_helper_pid.clone();
         for pid in pids {
             let status_str = self
                 .table
@@ -1827,7 +1786,7 @@ impl Scheduler {
                     (m, task.interp.ip, "task")
                 }
                 None => {
-                    if pid == ac_placeholder {
+                    if pid == runtime_helper_pid {
                         ("<internal-placeholder>".to_string(), 0, "placeholder")
                     } else {
                         ("<no-task>".to_string(), 0, "task")
@@ -1948,9 +1907,8 @@ impl Scheduler {
     ///
     /// Callers that mutate the directory (e.g. `set_max_tables`) must acquire
     /// a write lock; callers that only read (e.g. `get_by_name`) must acquire
-    /// a read lock. The `&mut self` receiver is kept so pre-boot call sites
-    /// do not need to change their borrow shape.
-    pub fn ets_registry_mut(&mut self) -> &RwLock<EtsRegistry> {
+    /// a read lock.
+    pub fn ets_registry(&self) -> &RwLock<EtsRegistry> {
         &self.env.ets_registry
     }
 
@@ -2424,28 +2382,96 @@ impl Scheduler {
         self.process_table().arc_pid_gen()
     }
 
-    /// Lock scheduler-side controller state and return it with the ETS registry.
-    ///
-    /// Native-registration validation uses both values to compare the
-    /// scheduler's metadata with the live OTP `ac_tab`. Isolated scheduler and
-    /// shutdown tests also use this accessor to seed compatible environment
-    /// entries. The daemon boot path does not: it inserts environment tuples
-    /// after the interpreted OTP controller creates `ac_tab`.
-    ///
-    /// **Lock ordering**: the caller holds the `controllers` mutex (the guard)
-    /// and may subsequently acquire the `ets_registry` write lock while the
-    /// guard is live. This is the correct order (`controllers ->
-    /// ets_registry`). The caller MUST NOT acquire any other inner lock
-    /// (`code_server`, `code_path`, `modules`) while holding the controllers
-    /// guard. See `Scheduler::controllers` field doc for the global ordering.
-    ///
-    /// The returned guard is `MutexGuard<ControllerSet>`; access the
-    /// `ApplicationController` via `guard.ac`.
-    pub fn application_env_mut(&self) -> (MutexGuard<'_, ControllerSet>, &RwLock<EtsRegistry>) {
-        (
-            self.controllers.lock().expect("controllers lock poisoned"),
-            &self.env.ets_registry,
-        )
+    /// Return whether OTP's application controller reports `app` as running.
+    pub fn is_application_running(&self, app: &str) -> bool {
+        let atoms = &self.env.atom_table;
+        let table = Term::atom_indexed(atoms.intern("ac_tab").expect("atom table cap"));
+        let key = Term::tuple2(
+            Term::atom_indexed(
+                atoms
+                    .intern("application_master")
+                    .expect("atom table cap"),
+            ),
+            Term::atom_indexed(atoms.intern(app).expect("atom table cap")),
+        );
+        self.env
+            .ets_registry
+            .read()
+            .expect("ets registry lock poisoned")
+            .lookup(&table, &self.runtime_helper_pid, key)
+            .is_ok_and(|objects| !matches!(objects.view(), ReprView::Nil))
+    }
+
+    /// Read an application environment value from OTP's named `ac_tab`.
+    fn application_env_value(&self, app: &str, key: &str) -> Option<Term> {
+        let atoms = &self.env.atom_table;
+        let table = Term::atom_indexed(atoms.intern("ac_tab").ok()?);
+        let row_key = Term::tuple3(
+            Term::atom_indexed(atoms.intern("env").ok()?),
+            Term::atom_indexed(atoms.intern(app).ok()?),
+            Term::atom_indexed(atoms.intern(key).ok()?),
+        );
+        let rows = self
+            .env
+            .ets_registry
+            .read()
+            .ok()?
+            .lookup(&table, &self.runtime_helper_pid, row_key)
+            .ok()?;
+        let ReprView::Cons(row, _) = rows.view() else {
+            return None;
+        };
+        let ReprView::Tuple(fields) = row.view() else {
+            return None;
+        };
+        fields.get(1).cloned()
+    }
+
+    /// Snapshot application master pids from OTP's live `ac_tab`.
+    fn running_application_masters(&self) -> Vec<ErlPid> {
+        let atoms = &self.env.atom_table;
+        let Ok(application_master) = atoms.intern("application_master") else {
+            return Vec::new();
+        };
+        let Ok(app_variable) = atoms.intern("$1") else {
+            return Vec::new();
+        };
+        let Ok(pid_variable) = atoms.intern("$2") else {
+            return Vec::new();
+        };
+        let Ok(ac_tab) = atoms.intern("ac_tab") else {
+            return Vec::new();
+        };
+        let pattern = Term::tuple2(
+            Term::tuple2(
+                Term::atom_indexed(application_master),
+                Term::atom_indexed(app_variable),
+            ),
+            Term::atom_indexed(pid_variable),
+        );
+        let Ok(registry) = self.env.ets_registry.read() else {
+            return Vec::new();
+        };
+        let Ok(rows) = registry.match_object(
+            &Term::atom_indexed(ac_tab),
+            &self.runtime_helper_pid,
+            &pattern,
+        ) else {
+            return Vec::new();
+        };
+
+        let mut masters = Vec::new();
+        let mut rows = &rows;
+        while let ReprView::Cons(row, tail) = rows.view() {
+            if let ReprView::Tuple(fields) = row.view()
+                && let Some(master) = fields.get(1)
+                && let ReprView::Pid(pid) = master.view()
+            {
+                masters.push(pid.inner().clone());
+            }
+            rows = tail;
+        }
+        masters
     }
 
     /// Initialize the OTP `logger` ETS named table with a default primary
@@ -2584,7 +2610,7 @@ impl Scheduler {
     /// OTP source: `kernel/src/application_controller.erl::get_env/2`,
     /// `kernel/src/global.erl::init/1` (lines 826-855).
     pub fn init_otp_ac_tab_ets(&mut self) {
-        use dreamvm_ets::{TableOptions, TableType};
+        use dreamvm_ets::{AccessMode, TableOptions, TableType};
         use dreamvm_term::Term;
         use erly_symbols::Pid as ErlPid;
 
@@ -2611,6 +2637,7 @@ impl Scheduler {
 
         let opts = TableOptions {
             table_type: TableType::Set,
+            access: AccessMode::Public,
             named_table: true,
             read_concurrency: true,
             // public so application_controller:get_env can read it from any
@@ -2662,8 +2689,8 @@ impl Scheduler {
     }
 
     /// Whether `pid` has a runnable BEAM `Task` in this scheduler's pool
-    /// (multi-scheduler M3 test surface). A task-less process (the per-scheduler
-    /// AC / placeholder pid, or any Rust-side process) returns `false`. The
+    /// (multi-scheduler M3 test surface). A task-less runtime helper or
+    /// Rust-side process returns `false`. The
     /// spawn-placement re-homing oracle uses this to tell migrated children apart
     /// from the placeholder pids when checking per-scheduler placement coherence.
     pub fn has_task(&self, pid: &erly_symbols::Pid) -> bool {
@@ -3067,26 +3094,12 @@ impl Scheduler {
         //    AC terminate foreach loop; here we apply it to the overall drain
         //    deadline when no CLI value was provided (matching the intent of
         //    giving operators control via the kernel env).
-        let timeout_val: Option<u64> = {
-            let key = match self.env.atom_table.intern("shutdown_timeout") {
-                Ok(k) => Term::atom_indexed(k),
-                Err(_) => Term::nil(),
-            };
-            // Lock ordering: controllers (outermost) then ets_registry.
-            let ctrl = self.controllers.lock().expect("controllers lock poisoned");
-            // get_env takes &EtsRegistry: acquire read lock for the lookup.
-            let ets_guard = self
-                .env
-                .ets_registry
-                .read()
-                .expect("ets registry lock poisoned");
-            ctrl.ac
-                .get_env("kernel", &key, &ets_guard, &self.env.atom_table)
-                .and_then(|v| match v.view() {
-                    ReprView::Int(n) if n > 0 => Some(n as u64),
-                    _ => None,
-                })
-        };
+        let timeout_val = self
+            .application_env_value("kernel", "shutdown_timeout")
+            .and_then(|value| match value.view() {
+                ReprView::Int(value) if value > 0 => Some(value as u64),
+                _ => None,
+            });
         if let Some(ms) = timeout_val
             && shutdown_time_ms.is_none()
         {
@@ -3101,36 +3114,23 @@ impl Scheduler {
         //    BEAM process that calls Mod:Fun(shutdown) and drive it to
         //    completion before the caller hands off to begin_shutdown_drain.
         //    OTP: `catch M:F(Reason)` -- errors are non-fatal.
-        let shutdown_func: Option<(String, String)> = {
-            let key = match self.env.atom_table.intern("shutdown_func") {
-                Ok(k) => Term::atom_indexed(k),
-                Err(_) => Term::nil(),
-            };
-            // Lock ordering: controllers (outermost) then ets_registry.
-            let ctrl = self.controllers.lock().expect("controllers lock poisoned");
-            // get_env takes &EtsRegistry: acquire read lock for the lookup.
-            let ets_guard = self
-                .env
-                .ets_registry
-                .read()
-                .expect("ets registry lock poisoned");
-            ctrl.ac
-                .get_env("kernel", &key, &ets_guard, &self.env.atom_table)
-                .and_then(|v| match v.view() {
-                    ReprView::Tuple(elems) if elems.len() == 2 => {
-                        let m = match elems[0].view() {
-                            ReprView::Atom(a) => a.atom().as_str().to_owned(),
-                            _ => return None,
-                        };
-                        let f = match elems[1].view() {
-                            ReprView::Atom(a) => a.atom().as_str().to_owned(),
-                            _ => return None,
-                        };
-                        Some((m, f))
-                    }
-                    _ => None,
-                })
-        };
+        let shutdown_func = self
+            .application_env_value("kernel", "shutdown_func")
+            .and_then(|value| match value.view() {
+                ReprView::Tuple(elements) if elements.len() == 2 => {
+                    let ReprView::Atom(module) = elements[0].view() else {
+                        return None;
+                    };
+                    let ReprView::Atom(function) = elements[1].view() else {
+                        return None;
+                    };
+                    Some((
+                        module.atom().as_str().to_owned(),
+                        function.atom().as_str().to_owned(),
+                    ))
+                }
+                _ => None,
+            });
 
         let Some((mod_name, fun_name)) = shutdown_func else {
             return true;
@@ -3245,8 +3245,8 @@ impl Scheduler {
 
     /// Returns `true` when the process table holds no live processes.
     ///
-    /// Note: `Scheduler::new` always spawns an internal controller
-    /// placeholder, so this returns `false` on any freshly-constructed
+    /// Note: `Scheduler::new` always spawns a task-less runtime helper, so this
+    /// returns `false` on any freshly-constructed
     /// scheduler. For "no runnable work", use `process_count() == 0` or
     /// check for `RunResult::Drained` from `run_one()`.
     pub fn is_process_table_empty(&self) -> bool {
@@ -3461,176 +3461,6 @@ mod tests {
         assert!(
             !sched.process_table().is_empty(),
             "process table hosts the internal ETS-owner pid on init"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // The scheduler-side start-type exit policy model.
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn permanent_app_master_exit_takes_node_down() {
-        // When a process recorded as a `permanent` application's master
-        // exits, the scheduler's start-type policy returns NodeTerminated with
-        // the OTP {application_terminated, App, Reason} shape. (A permanent app
-        // takes the node down on ANY exit, including normal -- OTP
-        // application_controller.erl:1249-1251.)
-        use crate::StartType;
-        let atom_table = AtomTable::default();
-        let (module, _func_idx) = trivial_module(&atom_table, "permmaster", 0);
-        let mut sched = make_scheduler_with_atom_table(atom_table);
-        let entry = sched.spawn(
-            module.clone(),
-            EntryPoint {
-                function: sched.env.atom_table.intern("run").unwrap(),
-                args: vec![],
-            },
-            SpawnOpts::default(),
-        );
-        // Register the spawned process as the master of a permanent app.
-        {
-            let (mut ctrl, _ets) = sched.application_env_mut();
-            // top_sup pid is irrelevant for the master-exit verdict.
-            ctrl.ac
-                .record_started("myapp", StartType::Permanent, entry.clone(), entry.clone());
-        }
-        // Drive: the master returns normally; the permanent policy takes the
-        // node down.
-        let result = sched.run_one();
-        match result {
-            RunResult::NodeTerminated(reason) => {
-                // {application_terminated, myapp, normal}
-                if let ReprView::Tuple(elems) = reason.view() {
-                    assert_eq!(elems.len(), 3);
-                    assert!(
-                        matches!(elems[0].view(), ReprView::Atom(a)
-                            if a.atom().as_str() == "application_terminated"),
-                        "tag must be application_terminated, got {reason:?}"
-                    );
-                    assert!(
-                        matches!(elems[1].view(), ReprView::Atom(a)
-                            if a.atom().as_str() == "myapp"),
-                        "app name must be myapp, got {reason:?}"
-                    );
-                } else {
-                    panic!("NodeTerminated reason must be a 3-tuple, got {reason:?}");
-                }
-            }
-            other => panic!("permanent master exit must yield NodeTerminated, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn temporary_app_master_exit_does_not_take_node_down() {
-        // A `temporary` app's master exiting does NOT take the node down: the
-        // process exits normally and the scheduler reports Exited, not
-        // NodeTerminated (OTP application_controller.erl:1243-1245).
-        use crate::StartType;
-        let atom_table = AtomTable::default();
-        let (module, _func_idx) = trivial_module(&atom_table, "tempmaster", 0);
-        let mut sched = make_scheduler_with_atom_table(atom_table);
-        let entry = sched.spawn(
-            module.clone(),
-            EntryPoint {
-                function: sched.env.atom_table.intern("run").unwrap(),
-                args: vec![],
-            },
-            SpawnOpts::default(),
-        );
-        {
-            let (mut ctrl, _ets) = sched.application_env_mut();
-            ctrl.ac
-                .record_started("tmp", StartType::Temporary, entry.clone(), entry.clone());
-        }
-        let result = sched.run_one();
-        assert!(
-            matches!(result, RunResult::Exited(ref p, ExitReason::Normal, _) if p == &entry),
-            "temporary master exit must be a normal Exited, got {result:?}"
-        );
-    }
-
-    #[test]
-    fn node_down_tears_down_every_other_running_master() {
-        // When a permanent app's master exit takes the node down,
-        // the scheduler drives a controller teardown pass -- exit(Master,
-        // shutdown) for EVERY OTHER running master -- before surfacing
-        // NodeTerminated, mirroring OTP application_controller:terminate/2
-        // (application_controller.erl:1263). Pre-fix the other apps were left
-        // alive in the about-to-die VM.
-        use crate::StartType;
-        let atom_table = AtomTable::default();
-        let (module, _func_idx) = trivial_module(&atom_table, "permmaster", 0);
-        let mut sched = make_scheduler_with_atom_table(atom_table);
-
-        // A second, still-running app whose master is parked in its main_loop
-        // receive: a table-only process (no runnable Task), standing in for a
-        // master blocked awaiting messages. The teardown must enqueue a shutdown
-        // exit signal into it. (We use a table-only process so the unit harness
-        // never tries to drive it -- a real parked master is likewise off the
-        // run queue.)
-        let other_master = sched.process_table_mut().spawn(SpawnOpts::default());
-        sched
-            .process_table_mut()
-            .get_mut(&other_master)
-            .unwrap()
-            .status = ProcessStatus::Waiting;
-
-        // The permanent app whose master we will drive to exit.
-        let perm_master = sched.spawn(
-            module.clone(),
-            EntryPoint {
-                function: sched.env.atom_table.intern("run").unwrap(),
-                args: vec![],
-            },
-            SpawnOpts::default(),
-        );
-        {
-            let (mut ctrl, _ets) = sched.application_env_mut();
-            ctrl.ac.record_started(
-                "other",
-                StartType::Temporary,
-                other_master.clone(),
-                other_master.clone(),
-            );
-            ctrl.ac.record_started(
-                "perm",
-                StartType::Permanent,
-                perm_master.clone(),
-                perm_master.clone(),
-            );
-        }
-
-        // Drive only the permanent master: it returns normally -> node down.
-        // (We call run_one directly so the parked `other_master` -- which has no
-        // real loop -- is not driven; we inspect its signal queue afterwards.)
-        let perm_slot = loop {
-            match sched.run_one() {
-                RunResult::NodeTerminated(reason) => break reason,
-                RunResult::Drained => panic!("expected NodeTerminated before drain"),
-                _ => continue,
-            }
-        };
-        assert!(
-            matches!(perm_slot.view(), ReprView::Tuple(e)
-                if matches!(e[0].view(), ReprView::Atom(a)
-                    if a.atom().as_str() == "application_terminated")),
-            "node-down reason must be application_terminated, got {perm_slot:?}"
-        );
-
-        // The other app's master must have a shutdown exit signal enqueued by
-        // the teardown sweep (it would drain it at its next receive and tear its
-        // own tree down).
-        let other = sched.process_table().get(&other_master).unwrap();
-        assert!(
-            !other.inbox.signal_is_empty(),
-            "the other running master must have a teardown exit signal enqueued"
-        );
-        // Both apps are deregistered (drain_running_masters cleared `started`,
-        // master_exited removed the permanent one).
-        let (ctrl, _ets) = sched.application_env_mut();
-        assert!(
-            !ctrl.ac.is_running("other") && !ctrl.ac.is_running("perm"),
-            "node teardown must deregister every running application"
         );
     }
 

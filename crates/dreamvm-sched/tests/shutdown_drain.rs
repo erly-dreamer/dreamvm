@@ -54,7 +54,6 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register};
 use dreamvm_process::{ProcessStatus, SpawnOpts};
-use dreamvm_sched::StartType;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 use dreamvm_term::{AtomIndex, Term};
 use std::time::{Duration, Instant};
@@ -118,6 +117,47 @@ fn make_scheduler() -> Scheduler {
     Scheduler::new(atom_table, bif_table)
 }
 
+/// Seed an application environment row in the named `ac_tab` owned by the
+/// interpreted OTP application controller.
+fn seed_application_env(sched: &mut Scheduler, app: &str, key: &str, value: Term) {
+    sched.init_otp_ac_tab_ets();
+    let atoms = sched.arc_atom_table();
+    let caller = sched.process_table().iter_pids().next().unwrap();
+    let table = Term::atom_indexed(atoms.intern("ac_tab").unwrap());
+    let row_key = Term::tuple3(
+        Term::atom_indexed(atoms.intern("env").unwrap()),
+        Term::atom_indexed(atoms.intern(app).unwrap()),
+        Term::atom_indexed(atoms.intern(key).unwrap()),
+    );
+    sched
+        .ets_registry()
+        .read()
+        .unwrap()
+        .insert(&table, &caller, Term::tuple2(row_key, value))
+        .unwrap();
+}
+
+fn seed_application_master(sched: &mut Scheduler, app: &str, master: &erly_symbols::Pid) {
+    sched.init_otp_ac_tab_ets();
+    let atoms = sched.arc_atom_table();
+    let caller = sched.process_table().iter_pids().next().unwrap();
+    let table = Term::atom_indexed(atoms.intern("ac_tab").unwrap());
+    let row_key = Term::tuple2(
+        Term::atom_indexed(atoms.intern("application_master").unwrap()),
+        Term::atom_indexed(atoms.intern(app).unwrap()),
+    );
+    sched
+        .ets_registry()
+        .read()
+        .unwrap()
+        .insert(
+            &table,
+            &caller,
+            Term::tuple2(row_key, Term::pid(dreamvm_term::Pid::new(master.clone()))),
+        )
+        .unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // Test 1: begin_shutdown_drain sends shutdown to a registered app master;
 //         the master exits normally after draining the signal.
@@ -148,16 +188,7 @@ fn begin_shutdown_drain_exits_well_behaved_master() {
         .flags
         .trap_exit = true;
 
-    // Register the process as the master of a permanent application.
-    {
-        let (mut ctrl, _ets) = sched.application_env_mut();
-        ctrl.ac.record_started(
-            "testapp",
-            StartType::Permanent,
-            master_pid.clone(),
-            master_pid.clone(),
-        );
-    }
+    seed_application_master(&mut sched, "testapp", &master_pid);
 
     // Slot 1: the master parks at `receive` (no messages yet).
     let slot1 = sched.run_one();
@@ -212,7 +243,7 @@ fn begin_shutdown_drain_exits_well_behaved_master() {
 // ---------------------------------------------------------------------------
 // Test 2: begin_shutdown_drain with no registered masters is a no-op.
 //
-// The scheduler always has an internal controller placeholder in the process
+// The scheduler always has a task-less runtime helper in the process
 // table, so `is_process_table_empty()` is never true on a fresh scheduler.
 // The observable effect of "no masters" is: the run pool stays empty
 // (no runnable tasks), so `run_one()` returns `Drained` immediately.
@@ -226,7 +257,7 @@ fn begin_shutdown_drain_with_no_masters_is_noop() {
     assert_eq!(
         sched.process_count(),
         0,
-        "run pool must be empty before begin_shutdown_drain (controller placeholder is not runnable)"
+        "run pool must be empty before begin_shutdown_drain (runtime helper is not runnable)"
     );
 
     // Must not panic.
@@ -249,10 +280,10 @@ fn begin_shutdown_drain_with_no_masters_is_noop() {
 // ---------------------------------------------------------------------------
 // Test 3: is_process_table_empty reflects user process presence.
 //
-// A fresh scheduler holds the internal controller placeholder (spawned by
+// A fresh scheduler holds the task-less runtime helper (spawned by
 // `Scheduler::new`), so `is_process_table_empty()` starts false. After the
 // user process is spawned, runs, parks, and then dies, the table still holds
-// the controller placeholder, so `is_process_table_empty()` remains false.
+// the runtime helper, so `is_process_table_empty()` remains false.
 // `process_count()` (run-pool tasks) is the right signal for "no runnable
 // work".
 // ---------------------------------------------------------------------------
@@ -261,11 +292,11 @@ fn begin_shutdown_drain_with_no_masters_is_noop() {
 fn is_process_table_empty_false_for_fresh_scheduler() {
     let sched = make_scheduler();
 
-    // The controller placeholder is in the table but not runnable; the table
+    // The runtime helper is in the table but not runnable; the table
     // itself is not empty.
     assert!(
         !sched.is_process_table_empty(),
-        "fresh scheduler process table must NOT be empty (holds the controller placeholder)"
+        "fresh scheduler process table must NOT be empty (holds the runtime helper)"
     );
 
     // But the pool has nothing runnable.
@@ -343,22 +374,12 @@ fn apply_kernel_shutdown_hooks_runs_shutdown_func() {
     sched.register_module(std::sync::Arc::new(module));
 
     // Seed `kernel` env: `shutdown_func = {my_shutdown_hook, run}`.
-    {
-        let atoms = sched.arc_atom_table();
-        let key = Term::atom_indexed(atoms.intern("shutdown_func").expect("intern"));
-        let mod_atom = Term::atom_indexed(mod_idx);
-        let fun_atom = Term::atom_indexed(atoms.intern("run").expect("intern"));
-        let val = Term::tuple(vec![mod_atom, fun_atom]);
-        let (mut ctrl, ets_lock) = sched.application_env_mut();
-        ctrl.ac.set_env(
-            "kernel",
-            key,
-            val,
-            false,
-            &mut ets_lock.write().expect("ets registry lock poisoned"),
-            &atoms,
-        );
-    }
+    let atoms = sched.arc_atom_table();
+    let value = Term::tuple2(
+        Term::atom_indexed(mod_idx),
+        Term::atom_indexed(atoms.intern("run").expect("intern")),
+    );
+    seed_application_env(&mut sched, "kernel", "shutdown_func", value);
 
     // No runnable processes before the hooks call.
     assert_eq!(
@@ -403,20 +424,7 @@ fn apply_kernel_shutdown_hooks_reads_shutdown_timeout() {
     let mut sched = make_scheduler();
 
     // Seed `kernel` env: `shutdown_timeout = 50`.
-    {
-        let atoms = sched.arc_atom_table();
-        let key = Term::atom_indexed(atoms.intern("shutdown_timeout").expect("intern"));
-        let val = Term::from(50i64);
-        let (mut ctrl, ets_lock) = sched.application_env_mut();
-        ctrl.ac.set_env(
-            "kernel",
-            key,
-            val,
-            false,
-            &mut ets_lock.write().expect("ets registry lock poisoned"),
-            &atoms,
-        );
-    }
+    seed_application_env(&mut sched, "kernel", "shutdown_timeout", Term::from(50i64));
 
     // Case A: no CLI value -- env value must be used.
     let mut deadline_a = None::<u64>;
@@ -463,23 +471,8 @@ fn explicit_shutdown_deadline_bounds_a_nonreturning_shutdown_func() {
     );
     sched.register_module(std::sync::Arc::new(module));
 
-    {
-        let atoms = sched.arc_atom_table();
-        let key = Term::atom_indexed(atoms.intern("shutdown_func").expect("intern key"));
-        let value = Term::tuple(vec![
-            Term::atom_indexed(module_name),
-            Term::atom_indexed(run),
-        ]);
-        let (mut ctrl, ets_lock) = sched.application_env_mut();
-        ctrl.ac.set_env(
-            "kernel",
-            key,
-            value,
-            false,
-            &mut ets_lock.write().expect("ets registry lock poisoned"),
-            &atoms,
-        );
-    }
+    let value = Term::tuple2(Term::atom_indexed(module_name), Term::atom_indexed(run));
+    seed_application_env(&mut sched, "kernel", "shutdown_func", value);
 
     let started = Instant::now();
     let mut timeout_ms = Some(2);

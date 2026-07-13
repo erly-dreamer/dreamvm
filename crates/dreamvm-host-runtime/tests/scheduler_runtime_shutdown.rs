@@ -67,23 +67,25 @@ fn explicit_shutdown_runs_the_kernel_hook_before_joining() {
     );
     scheduler.register_module(Arc::new(module));
 
-    {
-        let atoms = scheduler.arc_atom_table();
-        let key = Term::atom_indexed(atoms.intern("shutdown_func").expect("intern key"));
-        let value = Term::tuple(vec![
-            Term::atom_indexed(module_name),
-            Term::atom_indexed(run),
-        ]);
-        let (mut controllers, ets) = scheduler.application_env_mut();
-        controllers.ac.set_env(
-            "kernel",
-            key,
-            value,
-            false,
-            &mut ets.write().expect("ETS lock"),
-            &atoms,
-        );
-    }
+    scheduler.init_otp_ac_tab_ets();
+    let atoms = scheduler.arc_atom_table();
+    let caller = scheduler.process_table().iter_pids().next().unwrap();
+    let row_key = Term::tuple3(
+        Term::atom_indexed(atoms.intern("env").unwrap()),
+        Term::atom_indexed(atoms.intern("kernel").unwrap()),
+        Term::atom_indexed(atoms.intern("shutdown_func").unwrap()),
+    );
+    let value = Term::tuple2(Term::atom_indexed(module_name), Term::atom_indexed(run));
+    scheduler
+        .ets_registry()
+        .read()
+        .unwrap()
+        .insert(
+            &Term::atom_indexed(atoms.intern("ac_tab").unwrap()),
+            &caller,
+            Term::tuple2(row_key, value),
+        )
+        .unwrap();
 
     let vm = SchedulerRuntime::spawn(scheduler);
     assert_eq!(vm.shutdown(), ShutdownOutcome::Drained);

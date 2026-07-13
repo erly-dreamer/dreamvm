@@ -165,7 +165,7 @@ fn init_otp_logger_ets_creates_logger_named_table() {
     // Table must NOT exist before the call.
     assert!(
         sched
-            .ets_registry_mut()
+            .ets_registry()
             .read()
             .expect("ets registry lock poisoned")
             .get_by_name("logger")
@@ -178,7 +178,7 @@ fn init_otp_logger_ets_creates_logger_named_table() {
     // Table MUST exist after the call.
     assert!(
         sched
-            .ets_registry_mut()
+            .ets_registry()
             .read()
             .expect("ets registry lock poisoned")
             .get_by_name("logger")
@@ -190,7 +190,7 @@ fn init_otp_logger_ets_creates_logger_named_table() {
     sched.init_otp_logger_ets();
     assert!(
         sched
-            .ets_registry_mut()
+            .ets_registry()
             .read()
             .expect("ets registry lock poisoned")
             .get_by_name("logger")

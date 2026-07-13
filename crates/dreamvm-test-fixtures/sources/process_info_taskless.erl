@@ -5,7 +5,7 @@
 %% `observer_backend:get_port_list`, `recon` -- iterate `erlang:processes()`
 %% and call `process_info(P, Keys)` on EVERY process, including system
 %% processes that have no user-visible BEAM body. DREAM seeds an
-%% `application_controller` placeholder process (the `<0.1.0>` ghost) that is
+%% task-less runtime helper process that is
 %% alive + runnable but has NO interpreter `Task`: it never runs a dispatch
 %% slot, so it can never serve a parked `pending_introspect` snapshot request.
 %%

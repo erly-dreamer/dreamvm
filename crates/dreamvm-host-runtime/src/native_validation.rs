@@ -34,22 +34,12 @@ pub fn validate_native_registrations(scheduler: &mut Scheduler) -> NativeBootRep
             }
         });
 
-    // Keep one consistent ac_tab snapshot for the inventory walk. The scheduler
-    // always owns an inert controller placeholder, so a readable caller pid is
-    // available even in the minimal embedded profile.
+    // Keep one consistent ac_tab snapshot for the inventory walk.
     let caller = scheduler.process_table().iter_pids().next();
     let atoms = scheduler.arc_atom_table();
-    let (controllers, ets_lock) = scheduler.application_env_mut();
-    let ets = ets_lock.read().unwrap();
+    let ets = scheduler.ets_registry().read().unwrap();
     let app_env = validate_registered_app_env(|app, key| {
-        app_env_status(
-            caller.as_ref(),
-            &atoms,
-            &ets,
-            controllers.ac.is_loaded(app),
-            app,
-            key,
-        )
+        app_env_status(caller.as_ref(), &atoms, &ets, app, key)
     });
 
     NativeBootReport { imports, app_env }
@@ -59,7 +49,6 @@ fn app_env_status(
     caller: Option<&erly_symbols::Pid>,
     atoms: &dreamvm_atom_table::AtomTable,
     ets: &dreamvm_ets::EtsRegistry,
-    rust_controller_loaded: bool,
     app: &str,
     key: &str,
 ) -> AppEnvKeyStatus {
@@ -76,7 +65,7 @@ fn app_env_status(
         let loaded_key = Term::tuple2(loaded, app_atom.clone());
         ets.lookup(&ac_tab, caller, loaded_key)
             .is_ok_and(|objects| !matches!(objects.view(), ReprView::Nil))
-    }) || rust_controller_loaded;
+    });
     if !is_loaded {
         return AppEnvKeyStatus::AppNotLoaded;
     }
@@ -105,7 +94,6 @@ fn atom_term(atoms: &dreamvm_atom_table::AtomTable, name: &str) -> Option<Term> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dreamvm_sched::AppKeys;
 
     fn scheduler() -> Scheduler {
         Scheduler::new(
@@ -141,55 +129,52 @@ mod tests {
     }
 
     #[test]
-    fn app_env_status_reads_the_controller_and_ac_tab_together() {
-        let scheduler = scheduler();
+    fn app_env_status_reads_the_live_ac_tab() {
+        let mut scheduler = scheduler();
+        scheduler.init_otp_ac_tab_ets();
         let atoms = scheduler.arc_atom_table();
         let configured = Term::atom_indexed(atoms.intern("configured").unwrap());
         let value = Term::int(42);
         let caller = scheduler.process_table().iter_pids().next().unwrap();
-        let (mut controllers, ets_lock) = scheduler.application_env_mut();
-        controllers.ac.load(
-            "sample_app",
-            AppKeys {
-                env: vec![(configured, value)],
-                ..AppKeys::default()
-            },
-            &mut ets_lock.write().unwrap(),
-            &atoms,
-        );
-        let ets = ets_lock.read().unwrap();
+        let table = Term::atom_indexed(atoms.intern("ac_tab").unwrap());
+        let sample_app = Term::atom_indexed(atoms.intern("sample_app").unwrap());
+        let ets = scheduler.ets_registry().read().unwrap();
+        ets.insert(
+            &table,
+            &caller,
+            Term::tuple2(
+                Term::tuple2(
+                    Term::atom_indexed(atoms.intern("loaded").unwrap()),
+                    sample_app.clone(),
+                ),
+                Term::atom_indexed(atoms.intern("loaded").unwrap()),
+            ),
+        )
+        .unwrap();
+        ets.insert(
+            &table,
+            &caller,
+            Term::tuple2(
+                Term::tuple3(
+                    Term::atom_indexed(atoms.intern("env").unwrap()),
+                    sample_app,
+                    configured,
+                ),
+                value,
+            ),
+        )
+        .unwrap();
 
         assert_eq!(
-            app_env_status(
-                Some(&caller),
-                &atoms,
-                &ets,
-                controllers.ac.is_loaded("sample_app"),
-                "sample_app",
-                "configured",
-            ),
+            app_env_status(Some(&caller), &atoms, &ets, "sample_app", "configured"),
             AppEnvKeyStatus::Set
         );
         assert_eq!(
-            app_env_status(
-                Some(&caller),
-                &atoms,
-                &ets,
-                controllers.ac.is_loaded("sample_app"),
-                "sample_app",
-                "absent",
-            ),
+            app_env_status(Some(&caller), &atoms, &ets, "sample_app", "absent"),
             AppEnvKeyStatus::Unset
         );
         assert_eq!(
-            app_env_status(
-                Some(&caller),
-                &atoms,
-                &ets,
-                controllers.ac.is_loaded("other_app"),
-                "other_app",
-                "configured",
-            ),
+            app_env_status(Some(&caller), &atoms, &ets, "other_app", "configured"),
             AppEnvKeyStatus::AppNotLoaded
         );
     }

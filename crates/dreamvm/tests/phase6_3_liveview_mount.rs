@@ -22,8 +22,7 @@ use std::time::{Duration, Instant};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_sched::{
-    BootExecutor, Scheduler, is_app_running, kernel_app_keys_from_code_path,
-    pack_app_descriptor_etf,
+    BootExecutor, Scheduler, kernel_app_keys_from_code_path, pack_app_descriptor_etf,
 };
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
@@ -362,15 +361,10 @@ fn phase6_3_get_root_returns_liveview_html() {
     let _guard = runtime.enter();
 
     // Chain A #36 item 4: running check via `ac_tab` lookup.
-    let atoms_for_check = sched.arc_atom_table();
-    {
-        let (ctrl, ets) = sched.application_env_mut();
-        let caller_pid = ctrl.ac.controller_pid().clone();
-        assert!(
-            is_app_running(ets, &atoms_for_check, &caller_pid, "dream_acceptance"),
-            "dream_acceptance not running after boot per `ac_tab` lookup"
-        );
-    } // ctrl guard (and MutexGuard) dropped here before sched is moved into the closure
+    assert!(
+        sched.is_application_running("dream_acceptance"),
+        "dream_acceptance not running after boot per `ac_tab` lookup"
+    );
 
     assert!(
         tcp_connectable(https_port, Duration::from_secs(5)),

@@ -46,8 +46,7 @@ use std::path::{Path, PathBuf};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_sched::{
-    BootExecutor, Scheduler, is_app_running, kernel_app_keys_from_code_path,
-    pack_app_descriptor_etf,
+    BootExecutor, Scheduler, kernel_app_keys_from_code_path, pack_app_descriptor_etf,
 };
 use erly_symbols::Atom;
 
@@ -181,10 +180,8 @@ fn phase3_application_ensure_all_started_kernel() {
     // running check goes via `ac_tab` lookup of `{application_master, kernel}`
     // (OTP `application_controller.erl:462`), matching how the real AC tracks
     // running apps.
-    let (ctrl, ets) = sched.application_env_mut();
-    let caller_pid = ctrl.ac.controller_pid().clone();
     assert!(
-        is_app_running(ets, &atoms, &caller_pid, "kernel"),
+        sched.is_application_running("kernel"),
         "phase3 probe: apply returned normally but kernel is NOT running \
          per `ac_tab` lookup of {{application_master, kernel}}. \
          Re-run with DREAMVM_TRACE_DISPATCH=1 and inspect the dispatch trace."

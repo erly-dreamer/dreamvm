@@ -4,14 +4,10 @@
 //!
 //! To prevent deadlock, locks must always be acquired in this fixed order:
 //!
-//!   `Scheduler::controllers` (outermost) → `Environment::ets_registry` →
-//!   `Environment::code_server` → `Environment::code_path` →
-//!   `Environment::modules` (innermost)
+//!   `Environment::ets_registry` → `Environment::code_server` →
+//!   `Environment::code_path` → `Environment::modules` (innermost)
 //!
-//! Any acquisition that inverts this order is a deadlock. The `controllers`
-//! mutex lives on `Scheduler`, not `Environment`, but it is the outermost
-//! lock in the global chain; never acquire it while holding any
-//! `Environment` lock. See the `Scheduler::controllers` field documentation.
+//! Any acquisition that inverts this order is a deadlock.
 
 use std::sync::{
     Arc, Mutex, RwLock,
@@ -293,7 +289,7 @@ pub struct Environment {
     /// not for the full scheduler slot.
     ///
     /// Lock ordering (per the design doc):
-    ///   controllers -> ets_registry -> **code_server** -> code_path -> modules
+    ///   ets_registry -> **code_server** -> code_path -> modules
     ///
     /// The inner `Arc` lets a slot own the handle without retaining an
     /// `Environment` borrow.
@@ -307,7 +303,7 @@ pub struct Environment {
     /// concurrent reads across scheduler threads.
     ///
     /// Lock ordering (per the design doc):
-    ///   controllers -> ets_registry -> code_server -> **code_path** -> modules
+    ///   ets_registry -> code_server -> **code_path** -> modules
     ///
     /// The inner `Arc` lets a slot own the handle without retaining an
     /// `Environment` borrow.

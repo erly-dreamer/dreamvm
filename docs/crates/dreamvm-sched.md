@@ -1,7 +1,7 @@
 # dreamvm-sched
 
 Status: ready
-Milestone: v0.2 (grew at v0.3 D2 GC trigger wireup, E2 signal wakeup path); v0.4 (A4-fixup BifCtx, A5 wiring, G2-main port-EOL, G1f link wakeups); v0.5 A4 (idle-process timer wakeup: park/unpark + receive-after timer); v0.5 K1 (blocking-I/O BIF trap/resume arm in run_one + per-BIF + ETS-scan reduction charging); v0.5 Phase 2 (`boot_executor::BootExecutor` -- live OTP-path `.boot`-script executor, unconditional since ADR 0012); ADR 0012 (the interpreted OTP application controller is the only production controller; scheduler-side application state remains for lifecycle bookkeeping and host validation); post-v0.5 #5 (DistInbox: dist-event queue threaded from DreamNode through Scheduler; `drain_dist_inbox` at slot entry; `dist_inbox_sender` accessor); v0.6 Chain S Phase 1 (per-VM isolation: `PersistentTermTable` on `Scheduler`, threaded via `ProcessBifCtx`; `SchedulerInfo` config for `system_info`); ADR 0015 C2 (`HostOp` drain: `host_op_tx`/`host_op_rx` on `SchedulerIo`, `host_op_sender` accessor, `drain_host_ops` at slot entry applying each `HostOp` under `&mut ProcessTable` -- the scheduler-side half of the in-process erly-host `NodeSubstrate` seam); ADR 0014 R1 (`routing::home_scheduler` + re-exported `CrossSchedSignal`/`Channel`; `bif_send` consults `ProcessTable::home_is_local`); ADR 0014 R2 (per-scheduler cross-scheduler inbox: `sched_inbox_tx`/`sched_inbox_rx`/`sched_inbox_notify` on `SchedulerIo`, `cross_sched_inbox_sender`/`cross_sched_inbox_notify` accessors, `drain_scheduler_inbox` at slot entry applying each `CrossSchedSignal` under `&mut ProcessTable`; `ProcessTable::install_cross_sched_outbox` + `try_route_cross_sched` route the `bif_send` non-self arm onto a sibling's inbox -- N=1 byte-identical since no outbox is installed); ADR 0014 R3 (work-stealing
+Milestone: v0.2 (grew at v0.3 D2 GC trigger wireup, E2 signal wakeup path); v0.4 (A4-fixup BifCtx, A5 wiring, G2-main port-EOL, G1f link wakeups); v0.5 A4 (idle-process timer wakeup: park/unpark + receive-after timer); v0.5 K1 (blocking-I/O BIF trap/resume arm in run_one + per-BIF + ETS-scan reduction charging); v0.5 Phase 2 (`boot_executor::BootExecutor` -- live OTP-path `.boot`-script executor, unconditional since ADR 0012); ADR 0012 (the interpreted OTP application controller owns lifecycle and `ac_tab`; scheduler helpers inspect that live table); post-v0.5 #5 (DistInbox: dist-event queue threaded from DreamNode through Scheduler; `drain_dist_inbox` at slot entry; `dist_inbox_sender` accessor); v0.6 Chain S Phase 1 (per-VM isolation: `PersistentTermTable` on `Scheduler`, threaded via `ProcessBifCtx`; `SchedulerInfo` config for `system_info`); ADR 0015 C2 (`HostOp` drain: `host_op_tx`/`host_op_rx` on `SchedulerIo`, `host_op_sender` accessor, `drain_host_ops` at slot entry applying each `HostOp` under `&mut ProcessTable` -- the scheduler-side half of the in-process erly-host `NodeSubstrate` seam); ADR 0014 R1 (`routing::home_scheduler` + re-exported `CrossSchedSignal`/`Channel`; `bif_send` consults `ProcessTable::home_is_local`); ADR 0014 R2 (per-scheduler cross-scheduler inbox: `sched_inbox_tx`/`sched_inbox_rx`/`sched_inbox_notify` on `SchedulerIo`, `cross_sched_inbox_sender`/`cross_sched_inbox_notify` accessors, `drain_scheduler_inbox` at slot entry applying each `CrossSchedSignal` under `&mut ProcessTable`; `ProcessTable::install_cross_sched_outbox` + `try_route_cross_sched` route the `bif_send` non-self arm onto a sibling's inbox -- N=1 byte-identical since no outbox is installed); ADR 0014 R3 (work-stealing
 deque backing: `PriorityQueue`'s per-level store swapped from `VecDeque` to
 `crossbeam_deque::Worker` (`new_fifo`, owner-byte-identical), per-level
 `Stealer` handles exposed via `PriorityQueue::stealers` / `Pool::stealers`,
@@ -1094,7 +1094,7 @@ Scheduler
 ├── pool: Pool<LatencyPolicy>   (PS: run queues)
 ├── table: ProcessTable          (PS: process registry)
 ├── env: Arc<Environment>        (SV: VM-wide shared state -- shareable)
-├── controllers: Mutex<ControllerSet>  (CTL: OTP services, e.g. the AC)
+├── runtime_helper_pid: ErlPid    (task-less local pid for runtime operations)
 ├── io: SchedulerIo              (PS: per-scheduler I/O glue)
 └── id: SchedulerId              (per-scheduler identity, 1-based; 1 today)
 ```
@@ -1114,11 +1114,10 @@ different spawn-default stores; `new_sibling` shares its parent's store.
 **Global lock ordering** (deadlock-avoidance invariant):
 
 ```
-controllers -> ets_registry -> code_server -> code_path -> modules
+ets_registry -> code_server -> code_path -> modules
 ```
 
-`controllers` is the outermost lock; never acquire it while holding any
-`Environment` lock. At N=1 every lock is uncontended, so the behaviour is
+At N=1 every lock is uncontended, so the behaviour is
 byte-identical to the prior borrow-based scheduler. The N>1 runtime (spawning
 the scheduler threads, cross-scheduler send/migration, shared halt) is the
 multi-scheduler runtime program (ADR 0014), which depends on this decomposition
@@ -1203,10 +1202,9 @@ Dev-dependencies (test only):
 
 ## Tests
 
-Two layers. **In-source unit tests** (114): constructed-input
-invariants over the run-queue, pool, scheduler, and application
-controller -- `queue` (16), `pool` (6), `lib` (50), and
-`controllers/application` (42). **Integration tests** (30 binaries
+Two layers. **In-source unit tests** cover constructed-input
+invariants over the run-queue, pool, scheduler, and application resource
+packing. **Integration tests** under
 under `tests/`): real-`.beam`-fixture and oracle-driven suites
 exercising the scheduler end-to-end -- including `oracle_gc.rs`,
 `fairness_oracle.rs`, `signal_propagation_oracle.rs`,
@@ -1220,8 +1218,7 @@ consolidated `trace_oracle.rs` (O7) -- the latter reads the committed
 asserting the normalized tracer-message sequence message-for-message.
 
 The unit-test enumeration below covers the core run-queue/pool/scheduler
-modules; the `controllers/application` and integration suites are listed
-by file, not test-by-test.
+modules; integration suites are listed by file, not test-by-test.
 
 ### `queue` (16 tests)
 
@@ -1298,12 +1295,10 @@ GC root-extent, autoload dispatch, halt/teardown, and signal-drain paths.
 - `park_blocks_process_wake_unblocks_it` -- park removes PID from run
   queue; wake re-enqueues at stored priority.
 
-### `controllers/application` (42 tests)
+### `controllers/application`
 
-Scheduler-side application-state tests: start-type policy, application-master
-exit verdicts, environment bookkeeping, and node-teardown ordering. Production
-BEAM application calls run through OTP's interpreted application controller.
-Listed by suite rather than test-by-test.
+Application resource parsing and OTP boot-descriptor packing. Application
+lifecycle calls and state belong to OTP's interpreted application controller.
 
 Real `.beam` fixture integration ships in the `tests/` tree (29 binaries,
 including the `gc_stress` and signal-propagation oracles). The `ring.beam`
@@ -1341,17 +1336,11 @@ reduction-accounting cluster (see the K3 deferral below).
 
 ## BEAM-compat deviations
 
-- **Node-down teardown sweep.** When an application master exit takes
-  the node down, `apply_app_master_exit_policy` drives a controller teardown
-  pass before the verdict is surfaced: `deliver_node_teardown` `exit(Master,
-  shutdown)`s every remaining running master (newest-started first), and
-  `run`/`run_entry` keep draining the pool so each app tree tears down (orderly
-  `terminate/1`) before `NodeTerminated` is reported. Mirrors OTP
-  `application_controller:terminate/2` (`application_controller.erl:1263`).
-  `run`/`run_entry` no longer return on the *first* `NodeTerminated`; they record
-  the first reason, drain, then surface it. Kernel `shutdown_func` and
-  `shutdown_timeout` are applied by the scheduler's shutdown path before that
-  drain.
+- **Application shutdown.** OTP's interpreted application controller owns
+  start-type policy and orderly teardown. DREAM surfaces an abnormal controller
+  exit as `NodeTerminated`. Explicit host shutdown reads `shutdown_func`,
+  `shutdown_timeout`, and running application masters from the controller's
+  live `ac_tab` before draining.
 
 - **Normal/Low fairness ratio (fixed).** `PriorityQueue` now merges Low
   into the Normal queue with a per-entry `schedule_count` and follows C
@@ -1617,9 +1606,9 @@ reduction-accounting cluster (see the K3 deferral below).
   and `close_owned_ports` cancels its trap; the `retain` reap is the robust
   backstop for any exit path. `has_pending_traps()` lets the node drive loop
   tell an idle node from one awaiting async I/O. Full convention:
-  `docs/design/03-concurrency-run-loop.md`. The `NodeTerminated` early returns +
-  `apply_app_master_exit_policy` calls are preserved in every exit
-  sub-branch. Covered by `dreamvm-sched/tests/async_bif_trap.rs` (real localhost
+  `docs/design/03-concurrency-run-loop.md`. Application-controller exit checks
+  are preserved in every exit sub-branch. Covered by
+  `dreamvm-sched/tests/async_bif_trap.rs` (real localhost
   sockets: accept/recv/send/connect trap + resume; an unrelated message and a
   monitor DOWN do NOT wake a trap-parked recv -- it stays parked + resumes with
   the real `{ok, Data}`, message buffered; `{error, closed}` resume; exit-while-

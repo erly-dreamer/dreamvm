@@ -34,8 +34,7 @@ use std::path::{Path, PathBuf};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_sched::{
-    BootExecutor, Scheduler, is_app_running, kernel_app_keys_from_code_path,
-    pack_app_descriptor_etf,
+    BootExecutor, Scheduler, kernel_app_keys_from_code_path, pack_app_descriptor_etf,
 };
 use erly_symbols::Atom;
 
@@ -212,16 +211,14 @@ fn phase4_application_ensure_all_started_elixir() {
 
     // Chain A #36 item 4: running checks via `ac_tab` lookup of
     // `{application_master, AppName}` (OTP `application_controller.erl:462`).
-    let (ctrl, ets) = sched.application_env_mut();
-    let caller_pid = ctrl.ac.controller_pid().clone();
     assert!(
-        is_app_running(ets, &atoms, &caller_pid, "elixir"),
+        sched.is_application_running("elixir"),
         "phase4 probe: apply returned normally but elixir is NOT running \
          per `ac_tab` lookup. Re-run with DREAMVM_TRACE_DISPATCH=1 to see the \
          dispatch trace."
     );
     assert!(
-        is_app_running(ets, &atoms, &caller_pid, "logger"),
+        sched.is_application_running("logger"),
         "phase4 probe: elixir runs but `:logger` is NOT running per `ac_tab` \
          lookup. Re-run with DREAMVM_TRACE_DISPATCH=1 to see the boot surface."
     );

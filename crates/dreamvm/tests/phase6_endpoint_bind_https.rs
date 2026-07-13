@@ -375,8 +375,7 @@ fn phase6_endpoint_binds_on_https_port() {
         );
     }
 
-    // ADR 0012: Rust ApplicationController::is_running no longer populated
-    // by OTP path; the TLS-handshake assertion below is the authoritative gate.
+    // The TLS handshake below proves the application tree reached its listener.
 
     assert!(
         tcp_connectable(https_port, Duration::from_secs(5)),

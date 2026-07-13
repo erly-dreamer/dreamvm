@@ -49,10 +49,7 @@ use crate::oracle::{mise_available, read_pinned_otp_version, workspace_root};
 ///
 /// `dreamvm-test-fixtures` holds the bulk of the `.erl` fixtures used by tests
 /// (the historical home); `dreamvm-sched` holds production fixtures embedded
-/// into the runtime (`dreamvm_app_master.beam` + `dreamvm_boot_driver.beam`
-/// -- DREAM-shipped boot-protocol modules, used by `Scheduler::new` to
-/// pre-register the start_application redirect target and boot executor).
-/// ADR 0012: these fixtures moved from `dreamvm-application` to `dreamvm-sched`.
+/// into the runtime, including the DREAM boot driver and service adapters.
 /// Each location has its own `.provenance.toml` so source-hash churn in one
 /// does not invalidate the other.
 struct FixtureLocation {
@@ -79,11 +76,7 @@ fn fixture_locations(workspace_root: &Path) -> Vec<FixtureLocation> {
                 .join("dreamvm-test-fixtures")
                 .join("fixtures"),
         },
-        // ADR 0012: dreamvm-application removed from main; its production
-        // fixtures (dreamvm_app_master + dreamvm_boot_driver) moved to
-        // dreamvm-sched. The .erl sources are now in dreamvm-sched/sources/
-        // (copied from the rust-ac branch); the .beam artefacts are generated
-        // by `cargo xtask gen-fixtures` into dreamvm-sched/fixtures/.
+        // Runtime support modules embedded by dreamvm-sched.
         FixtureLocation {
             label: "dreamvm-sched",
             sources_dir: workspace_root

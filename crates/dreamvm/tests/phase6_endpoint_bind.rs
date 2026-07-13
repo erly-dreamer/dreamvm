@@ -373,10 +373,8 @@ fn phase6_endpoint_binds_on_per_node_port() {
         );
     }
 
-    // ADR 0012: the Rust ApplicationController::is_running is no longer
-    // populated by the OTP path; the real AC manages its own running list.
-    // The TCP-connect assertion below is the authoritative DoD gate: if the
-    // endpoint binds the port, the application tree started successfully.
+    // A successful TCP connection proves the application tree reached its
+    // listener.
 
     // The endpoint-bind assertion: a TCP connect to the chosen port must
     // succeed within a short window. Bandit binds during the endpoint

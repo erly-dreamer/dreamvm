@@ -24,8 +24,7 @@ use std::path::{Path, PathBuf};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_sched::{
-    BootExecutor, Scheduler, is_app_running, kernel_app_keys_from_code_path,
-    pack_app_descriptor_etf,
+    BootExecutor, Scheduler, kernel_app_keys_from_code_path, pack_app_descriptor_etf,
 };
 use erly_symbols::Atom;
 
@@ -216,10 +215,8 @@ fn phase5_application_ensure_all_started_phoenix() {
     }
 
     // Chain A #36 item 4: running check via `ac_tab` lookup.
-    let (ctrl, ets) = sched.application_env_mut();
-    let caller_pid = ctrl.ac.controller_pid().clone();
     assert!(
-        is_app_running(ets, &atoms, &caller_pid, "dream_acceptance"),
+        sched.is_application_running("dream_acceptance"),
         "phase5 probe: apply returned normally but dream_acceptance is NOT \
          running per `ac_tab` lookup."
     );

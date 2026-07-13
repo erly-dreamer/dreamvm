@@ -1208,7 +1208,7 @@ impl Scheduler {
                 self.close_owned_ports(&erl_pid);
                 self.cleanup_owned_ets_tables(&erl_pid);
                 self.cleanup_owned_resources(&erl_pid);
-                let node_down = self.apply_app_master_exit_policy(&erl_pid, &reason);
+                let node_down = self.apply_application_controller_exit_policy(&erl_pid, &reason);
                 self.emit_exit_trace(&erl_pid, reason.clone());
                 self.table
                     .exit_process(&erl_pid, ExitReason::Abnormal(reason.clone()));
@@ -1985,7 +1985,7 @@ impl Scheduler {
                 self.close_owned_ports(&erl_pid);
                 self.cleanup_owned_ets_tables(&erl_pid);
                 self.cleanup_owned_resources(&erl_pid);
-                let node_down = self.apply_app_master_exit_policy(&erl_pid, &reason);
+                let node_down = self.apply_application_controller_exit_policy(&erl_pid, &reason);
                 self.emit_exit_trace(&erl_pid, reason.clone());
                 self.table
                     .exit_process(&erl_pid, ExitReason::Abnormal(reason.clone()));
@@ -2005,12 +2005,8 @@ impl Scheduler {
             // slot-budget backstop below. First stop wins (OTP's init consumes
             // one `{stop, stop}`; later ones land in a dead mailbox).
             //
-            // The application teardown sweep in `apply_app_master_exit_policy` /
-            // `deliver_node_teardown` is not re-run here (a `stop/reboot` call
-            // from an OTP app implies the app already intends to shut down; the
-            // daemon caller tears down after the loop exits via the existing
-            // EPMD-unregister / peer-disconnect path). A future v0.6 chunk can
-            // add the full teardown walk when `-shutdown_time` semantics land.
+            // The runtime owner applies kernel hooks and begins the application
+            // drain after this loop reports the halt request.
             if let Some(code) = self.io.pending_halt.take() {
                 // R5: publish to the VM-global halt cell so siblings (at N>1) arm
                 // their own drains via the slot-entry poll. First-writer-wins
@@ -3094,7 +3090,8 @@ impl Scheduler {
                 self.close_owned_ports(&erl_pid);
                 self.cleanup_owned_ets_tables(&erl_pid);
                 self.cleanup_owned_resources(&erl_pid);
-                let node_down = self.apply_app_master_exit_policy(&erl_pid, &killed_atom);
+                let node_down =
+                    self.apply_application_controller_exit_policy(&erl_pid, &killed_atom);
                 self.emit_exit_trace(&erl_pid, killed_atom.clone());
                 self.table
                     .exit_process(&erl_pid, ExitReason::Abnormal(killed_atom.clone()));
@@ -3139,7 +3136,8 @@ impl Scheduler {
                             .intern("normal")
                             .expect("atom table cap"),
                     );
-                    let node_down = self.apply_app_master_exit_policy(&erl_pid, &normal_atom);
+                    let node_down =
+                        self.apply_application_controller_exit_policy(&erl_pid, &normal_atom);
                     self.emit_exit_trace(&erl_pid, normal_atom.clone());
                     self.table.exit_process(&erl_pid, ExitReason::Normal);
                     if let Some(reason) = node_down {
@@ -3475,7 +3473,8 @@ impl Scheduler {
                         // exit rather than `Err`.
                         // `exit(normal)` from a master only takes a permanent
                         // app's node down.
-                        let node_down = self.apply_app_master_exit_policy(&erl_pid, &reason_term);
+                        let node_down = self
+                            .apply_application_controller_exit_policy(&erl_pid, &reason_term);
                         self.emit_exit_trace(&erl_pid, reason_term.clone());
                         self.table.exit_process(&erl_pid, ExitReason::Normal);
                         if let Some(reason) = node_down {
@@ -3503,7 +3502,8 @@ impl Scheduler {
                         }
                         // An abnormal master exit takes the node down for
                         // permanent/transient apps (the start-type policy).
-                        let node_down = self.apply_app_master_exit_policy(&erl_pid, &reason_term);
+                        let node_down = self
+                            .apply_application_controller_exit_policy(&erl_pid, &reason_term);
                         self.emit_exit_trace(&erl_pid, reason_term.clone());
                         self.table
                             .exit_process(&erl_pid, ExitReason::Abnormal(reason_term));
@@ -4208,13 +4208,8 @@ impl Scheduler {
     /// observe individual process exits or exceptions before the pool drains.
     pub fn run(&mut self) -> RunResult {
         let _vm_global_guard = self.install_vm_globals();
-        // Task #54 (2): once node-down is determined, we do NOT return
-        // immediately. `apply_app_master_exit_policy` has enqueued
-        // `exit(Master, shutdown)` to every remaining running master; we keep
-        // draining so those teardown trees actually run (each app gets its
-        // orderly `terminate/1`) before surfacing the termination. The FIRST
-        // node-down reason wins; a master dying during teardown does not
-        // overwrite it.
+        // Once node-down is determined, keep draining already-runnable work
+        // before surfacing the first termination reason.
         let mut node_termination: Option<Term> = None;
         loop {
             match self.run_one_with_same_process_continuation(true) {

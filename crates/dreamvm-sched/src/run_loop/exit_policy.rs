@@ -3,7 +3,7 @@
 //! Moved from `lib.rs` as part of Phase 5 of the `dreamvm-sched` god-object
 //! decomposition. See `docs/design/sched-decomposition.md` Phase 5.
 
-use dreamvm_process::{ExitReason, ProcessStatus};
+use dreamvm_process::{ExitReason, ProcessStatus, RegName};
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Pid as ErlPid;
 
@@ -113,18 +113,9 @@ impl Scheduler {
         self.env.resource_owner_registry.fire_owner_down(&owner);
     }
 
-    /// Apply the application start-type exit policy when a process exits.
-    ///
-    /// If `exited_pid` was an application master (linked to the
-    /// `application_controller`), the controller deregisters the app and
-    /// returns whether its start type takes the node down. When it does, this
-    /// returns `Some({application_terminated, App, Reason})` -- the OTP shape
-    /// the controller would `{stop, ...}` on (`application_controller.erl:1251`)
-    /// -- and the caller surfaces `RunResult::NodeTerminated`.
-    ///
-    /// `reason_term` is the application controller or tracked master's exit
-    /// reason.
-    pub(super) fn apply_app_master_exit_policy(
+    /// Surface an abnormal exit from OTP's application controller as node
+    /// termination.
+    pub(super) fn apply_application_controller_exit_policy(
         &mut self,
         exited_pid: &ErlPid,
         reason_term: &Term,
@@ -142,11 +133,8 @@ impl Scheduler {
         // which terminates the controller gen_server. In a real node `init` is
         // linked to the controller and halts the VM when it dies. DREAM has no
         // `init` link, so the controller's death would otherwise go unnoticed
-        // and the node would wrongly survive (the native-shim `master_exited`
-        // path below only fires when DREAM's own AC shim owns `ac_tab`, NOT when
-        // the OTP `application_controller.beam` is running). Detect the
-        // registered controller process exiting abnormally and surface node-down
-        // so the start-type crash matrix matches OTP for the real-AC path too.
+        // and the node would wrongly survive. Detect the registered controller
+        // exiting abnormally so the start-type crash matrix matches OTP.
         //
         // `normal`/`shutdown` are the clean controller-stop reasons (a
         // deliberate `application:stop` / kernel shutdown); only a non-clean
@@ -160,70 +148,35 @@ impl Scheduler {
         {
             let clean = matches!(reason_atom.as_deref(), Some("normal") | Some("shutdown"));
             if !clean {
-                // Tear down every still-running application master before the
-                // node dies (each app gets its orderly `terminate/1`), mirroring
-                // the master-exit path's teardown sweep.
-                self.deliver_node_teardown();
                 return Some(reason_term.clone());
             }
             // A clean controller stop is not a start-type termination.
             return None;
         }
-        // Lock controllers (outermost lock), call master_exited, then drop the
-        // guard before calling deliver_node_teardown which also locks controllers.
-        // Lock ordering: controllers (outermost) -> no inner locks held here.
-        let (app_name, down) = {
-            let mut ctrl = self.controllers.lock().expect("controllers lock poisoned");
-            ctrl.ac.master_exited(exited_pid, reason_atom.as_deref())?
-        };
-        if !down {
-            return None;
-        }
-        // The node is going down. Before surfacing it, drive a
-        // controller teardown pass -- `exit(Master, shutdown)` EVERY remaining
-        // running application master, newest-started first. OTP's controller
-        // `terminate/2` does exactly this: it walks `S#state.running` and
-        // `exit(Id, shutdown)`s each master so each app gets an orderly
-        // teardown (`terminate/1` -> graceful socket close, PubSub deregister)
-        // before the VM dies (`application_controller.erl:1263`). Without this,
-        // DREAM left every other app's tree alive in the about-to-die VM -- a
-        // real BEAM-compat gap on the crash-handling path. The signals are
-        // enqueued + the masters woken; the `run`/`run_entry` drain loop then
-        // runs the teardown before surfacing `NodeTerminated`.
-        self.deliver_node_teardown();
-        // OTP {application_terminated, AppName, Reason} -- the term the
-        // controller `{stop, ...}`s on (application_controller.erl:1251).
-        let atom =
-            |s: &str| Term::atom_indexed(self.env.atom_table.intern(s).expect("atom table cap"));
-        Some(Term::tuple(vec![
-            atom("application_terminated"),
-            atom(&app_name),
-            reason_term.clone(),
-        ]))
+        None
     }
 
-    /// Deliver `exit(Master, shutdown)` to every remaining running application
-    /// master (newest-started first), so each application tree is torn down
-    /// before the node goes down. The exiting master that triggered node-down
-    /// has already been removed by `master_exited`, so this drains the rest.
+    /// Deliver `exit(Master, shutdown)` to every application master present in
+    /// OTP's live `ac_tab`.
     ///
     /// Mirrors the interpreter's `deliver_shutdown_to_master`: the signal is
     /// enqueued FROM the controller (so the master's `{'EXIT', Controller, _}`
     /// teardown clause fires) and the master is woken if parked. OTP:
     /// `application_controller:terminate/2` (`application_controller.erl:1263`).
     pub(crate) fn deliver_node_teardown(&mut self) {
-        // Lock controllers, extract the masters list and the controller pid,
-        // then drop the guard before any further self access.
-        // Lock ordering: controllers (outermost) -> no inner locks held here.
-        let (masters, controller) = {
-            let mut ctrl = self.controllers.lock().expect("controllers lock poisoned");
-            let masters = ctrl.ac.drain_running_masters();
-            let controller = ctrl.ac.controller_pid().clone();
-            (masters, controller)
-        };
+        let masters = self.running_application_masters();
         if masters.is_empty() {
             return;
         }
+        let controller_name = self
+            .env
+            .atom_table
+            .intern("application_controller")
+            .expect("atom table cap");
+        let controller = match self.table.whereis_name(&controller_name) {
+            Some(RegName::Pid(pid)) => pid,
+            _ => self.runtime_helper_pid.clone(),
+        };
         let from = dreamvm_term::Pid::new(controller);
         let shutdown = Term::atom_indexed(
             self.env
@@ -231,7 +184,7 @@ impl Scheduler {
                 .intern("shutdown")
                 .expect("atom table cap"),
         );
-        for (_app, master) in masters {
+        for master in masters {
             // Exit-to trace: node teardown delivers `shutdown` to each
             // remaining application master. Match on the master's registered
             // name so the delivery is observable. Enable with:

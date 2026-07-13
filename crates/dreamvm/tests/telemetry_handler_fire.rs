@@ -33,14 +33,7 @@
 //! - OTP 28.3 must be installed via `mise`. `gen_server.beam`, `lists.beam`,
 //!   and friends are loaded from `~/.local/share/mise/installs/erlang/28.3`.
 //!
-//! ## Why previously #[ignore]
-//!
-//! The probe was blocked on the ADR-0012 AC pre-boot cleanup: the missing
-//! `dreamvm-sched/fixtures/` BEAM files (`dreamvm_boot_driver.beam`,
-//! `dreamvm_app_master.beam`) caused `Scheduler::new` to fail at compile time.
-//! Those files are now in place (Chain A, v0.6) and the probe is on the
-//! regular gate. It skips cleanly when OTP 28.3 or the acceptance fixtures
-//! are absent.
+//! The probe skips cleanly when OTP 28.3 or the acceptance fixtures are absent.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

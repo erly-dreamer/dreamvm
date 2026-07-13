@@ -5915,7 +5915,7 @@ fn configure_vm_flags(
     // +e: wire into the ETS registry limit.
     if let Some(n) = vm_flags.max_tables {
         scheduler
-            .ets_registry_mut()
+            .ets_registry()
             .write()
             .expect("ets registry lock poisoned")
             .set_max_tables(n);

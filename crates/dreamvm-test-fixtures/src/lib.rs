@@ -28,15 +28,6 @@
 //! - `g1_supervisor` -- one_for_one supervisor wrapping g1_crasher.
 //! - `g1_app`      -- OTP application callback that starts g1_supervisor.
 //!
-//! ## Application lifecycle fixtures
-//!
-//! - `b1b_sup_app`     -- application callback whose `start/2` SPAWNS a
-//!   supervisor that blocks-then-acks (`g1_supervisor_drv:start_link/0`).
-//! - `b1b_app_driver`  -- exercises load, start, listing, and stop with that
-//!   supervisor-backed callback.
-//! - `b1b_badboot_app` / `b1b_badboot_driver` -- a callback returning
-//!   `{ok, not_a_pid}` must produce an application start error.
-//!
 //! OTP behaviour modules (source: OTP 29.0.1 stdlib + kernel ebin):
 //! - `gen_server`, `gen`, `proc_lib`, `supervisor`, `gen_statem`
 //! - `application`, `code`, `error_logger`, `logger`
@@ -334,23 +325,6 @@ static C12_SUP_GEN_SERVER_DRIVER_BEAM: &[u8] =
     include_bytes!("../fixtures/c12_sup_gen_server_driver.beam");
 // G1d gen_statem two-state on/off FSM callback (priority 2).
 static G1D_STATEM_BEAM: &[u8] = include_bytes!("../fixtures/g1d_statem.beam");
-// Application lifecycle driver: load + start through the OTP controller,
-// asserting which_applications + get_env.
-static B1_APP_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/b1_app_driver.beam");
-// Minimal application callback (start/2 -> {ok, self()}; no supervisor).
-static B1_SIMPLE_APP_BEAM: &[u8] = include_bytes!("../fixtures/b1_simple_app.beam");
-// Supervisor-backed application callback.
-static B1B_SUP_APP_BEAM: &[u8] = include_bytes!("../fixtures/b1b_sup_app.beam");
-// Lifecycle driver for the supervisor-backed application.
-static B1B_APP_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/b1b_app_driver.beam");
-// Bad callback return regression: {ok, NotAPid} must become {error, _}.
-static B1B_BADBOOT_APP_BEAM: &[u8] = include_bytes!("../fixtures/b1b_badboot_app.beam");
-static B1B_BADBOOT_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/b1b_badboot_driver.beam");
-// Application teardown: a spawning-supervisor callback that registers
-// its top supervisor (b1b_top_sup) so the driver can monitor the tree across
-// application:stop/1, proving stop tears the master + supervisor + child down.
-static B1B_TEARDOWN_APP_BEAM: &[u8] = include_bytes!("../fixtures/b1b_teardown_app.beam");
-static B1B_TEARDOWN_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/b1b_teardown_driver.beam");
 // Config reload: prep_config_change/0, change_application_data/2,
 // and config_change/1. The callback module exports start/2 + stop/1 but NOT
 // config_change/3 (optional), exercising the undef-catch->ok path.
@@ -1025,8 +999,8 @@ static PROCESS_INFO_CROSS_LIST_BEAM: &[u8] =
 
 /// Cross-process `process_info/2` over a TASK-LESS target (runtime_tools +
 /// observer backend sweep). Folds the single-key + list snapshot forms over the
-/// WHOLE process list (which includes the `application_controller` placeholder
-/// ghost that never runs a slot), proving no call hangs. See
+/// whole process list, including a task-less runtime helper that never runs a
+/// slot, proving no call hangs. See
 /// `sources/process_info_taskless.erl`.
 static PROCESS_INFO_TASKLESS_BEAM: &[u8] = include_bytes!("../fixtures/process_info_taskless.beam");
 
@@ -1909,17 +1883,6 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         // ADR 0015 C12: supervisor + child gen_server call-across-restart proof.
         "c12_sup_gen_server_driver" => C12_SUP_GEN_SERVER_DRIVER_BEAM,
         "g1d_statem" => G1D_STATEM_BEAM,
-        // Application lifecycle driver + minimal callback.
-        "b1_app_driver" => B1_APP_DRIVER_BEAM,
-        "b1_simple_app" => B1_SIMPLE_APP_BEAM,
-        // `dreamvm_app_master` is scheduler-owned rather than a general test
-        // fixture; `Scheduler::new` preloads it from dreamvm-sched.
-        "b1b_sup_app" => B1B_SUP_APP_BEAM,
-        "b1b_app_driver" => B1B_APP_DRIVER_BEAM,
-        "b1b_badboot_app" => B1B_BADBOOT_APP_BEAM,
-        "b1b_badboot_driver" => B1B_BADBOOT_DRIVER_BEAM,
-        "b1b_teardown_app" => B1B_TEARDOWN_APP_BEAM,
-        "b1b_teardown_driver" => B1B_TEARDOWN_DRIVER_BEAM,
         // Config reload driver + callback module.
         "cfg_reload_driver" => CFG_RELOAD_DRIVER_BEAM,
         "cfg_reload_cb" => CFG_RELOAD_CB_BEAM,
@@ -2400,14 +2363,6 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "alloc_pressure_probe",
         "apply_intercept_dispatch_test",
         "arith",
-        "b1_app_driver",
-        "b1_simple_app",
-        "b1b_app_driver",
-        "b1b_badboot_app",
-        "b1b_badboot_driver",
-        "b1b_sup_app",
-        "b1b_teardown_app",
-        "b1b_teardown_driver",
         "base64_differential",
         "bif_reduction_cost",
         "bignum_arith",

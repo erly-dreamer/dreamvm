@@ -188,11 +188,12 @@ fn phase3_otp_ac_kernelprocess_boot() {
         Term::atom_indexed(atoms.intern("logger_level").expect("atom")),
     ]);
     let tab = Term::atom_indexed(atoms.intern("ac_tab").expect("atom"));
-    // Assertions 2 + 4: scoped so the mutable borrow from application_env_mut
-    // is released before the immutable process_table() calls below.
+    // Assertions 2 + 4 use the live OTP-owned table.
     {
-        let (_ctrl, ets_lock) = sched.application_env_mut();
-        let ets = ets_lock.read().expect("ets registry lock poisoned");
+        let ets = sched
+            .ets_registry()
+            .read()
+            .expect("ets registry lock poisoned");
         // Assertion 2: ac_tab is the real OTP-created public named ETS table.
         // OTP creates it via `ets:new(ac_tab, [set, public, named_table,
         // {read_concurrency,true}])` (application_controller.erl:544).

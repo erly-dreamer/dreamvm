@@ -639,8 +639,8 @@ means isolation is incomplete).
 - **[Substrate]** Boot-driver "retry on Drained" special-case accretion: the synchronous boot driver (`boot_executor`/`drive_until_exit`) answers "quiescent vs waiting on external IO/timers" with an ad-hoc, growing retry-on-`Drained` list (trap futures, sockets, ports, receive-timer); a unified "any process parked on an unresolved external condition -> not done" predicate is cleaner. Cleanliness-only (not a bug).
 - **[Crate-org]** Finish the physical `dreamvm-sched` crate split after the
   native-process compile boundary establishes the right process-kernel and
-  BEAM-engine ownership. The in-crate `Environment`, `ControllerSet`,
-  `SchedulerIo`, and run-loop decomposition has landed; do not repeat that
+  BEAM-engine ownership. The in-crate `Environment`, `SchedulerIo`, and
+  run-loop decomposition has landed; do not repeat that
   work as a speculative `dreamvm-env` extraction before the dependency seam is
   known.
 - **[Crate-org]** `dreamvm-etf` vs `erly-etf` overlap -- walk `dreamvm-etf` exports, decide per-symbol (upstream / DREAM-side / merge into `dreamvm-distribution`). Pre-1.0 cleanup pass when other distribution work touches it.

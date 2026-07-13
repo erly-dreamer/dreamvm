@@ -3,7 +3,6 @@
 //! The DREAM-shipped modules that every `Scheduler` preloads at
 //! construction time:
 //!
-//! - `dreamvm_app_master` -- legacy application-master protocol fixture.
 //! - `dreamvm_boot_driver` -- boot-script driver (`BootExecutor::run` spawns
 //!   this on a stable long-lived process with `trap_exit = true`, mirroring
 //!   OTP `init.erl::do_boot/2`).
@@ -43,13 +42,6 @@ use crate::run_loop::helpers::SchedAtomLowerer;
 /// Pre-registered by `Scheduler::new` so `BootExecutor::run` can always
 /// find it regardless of the configured code path.
 pub const BOOT_DRIVER_BEAM: &[u8] = include_bytes!("../../fixtures/dreamvm_boot_driver.beam");
-
-/// Legacy DREAM application-master protocol (`dreamvm_app_master.beam`).
-///
-/// Pre-registered by `Scheduler::new` as part of the compatibility fixture
-/// corpus. The production application path does not call it; OTP's interpreted
-/// application controller starts OTP's application master instead.
-pub const APP_MASTER_BEAM: &[u8] = include_bytes!("../../fixtures/dreamvm_app_master.beam");
 
 /// DREAM-shipped lightweight io_server for `user` + `standard_error`
 /// (`dreamvm_user_io.beam`).
@@ -105,21 +97,11 @@ pub const NET_KERNEL_BEAM: &[u8] = include_bytes!("../../fixtures/dreamvm_net_ke
 // caller's `atom_table` + `bif_table` references.
 // ---------------------------------------------------------------------------
 
-static APP_MASTER_REPR: OnceLock<Arc<dreamvm_loader::ModuleRepr>> = OnceLock::new();
 static BOOT_DRIVER_REPR: OnceLock<Arc<dreamvm_loader::ModuleRepr>> = OnceLock::new();
 static DREAM_LOG_HANDLER_REPR: OnceLock<Arc<dreamvm_loader::ModuleRepr>> = OnceLock::new();
 static USER_IO_REPR: OnceLock<Arc<dreamvm_loader::ModuleRepr>> = OnceLock::new();
 static DIST_AC_REPR: OnceLock<Arc<dreamvm_loader::ModuleRepr>> = OnceLock::new();
 static NET_KERNEL_REPR: OnceLock<Arc<dreamvm_loader::ModuleRepr>> = OnceLock::new();
-
-fn app_master_repr() -> Arc<dreamvm_loader::ModuleRepr> {
-    Arc::clone(APP_MASTER_REPR.get_or_init(|| {
-        Arc::new(
-            dreamvm_loader::parse_beam(APP_MASTER_BEAM)
-                .expect("dreamvm_app_master.beam: committed fixture failed to parse"),
-        )
-    }))
-}
 
 fn boot_driver_repr() -> Arc<dreamvm_loader::ModuleRepr> {
     Arc::clone(BOOT_DRIVER_REPR.get_or_init(|| {
@@ -190,7 +172,6 @@ pub fn preload_dream_fixtures(
 ) -> Arc<HashMap<AtomIndex, Arc<DreamModule>>> {
     preload_embedded_modules(
         &[
-            ("dreamvm_app_master", app_master_repr()),
             ("dreamvm_boot_driver", boot_driver_repr()),
             // The DREAM OTP logger handler: `dreamvm_log_handler:log/2` is
             // called by `logger_backend` for every event that passes the
