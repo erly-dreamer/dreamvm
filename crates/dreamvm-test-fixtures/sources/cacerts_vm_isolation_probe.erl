@@ -7,7 +7,7 @@
 -export([load/1, clear/0]).
 
 load(Path) ->
-    public_key:cacerts_load([Path]).
+    public_key:cacerts_load(Path).
 
 clear() ->
     public_key:cacerts_clear().

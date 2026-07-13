@@ -14,7 +14,7 @@
 //!
 //! ```erlang
 //! public_key:cacerts_clear(),
-//! ok = public_key:cacerts_load(["tests/fixtures/cacerts_bundle.pem"]),
+//! ok = public_key:cacerts_load("tests/fixtures/cacerts_bundle.pem"),
 //! Certs = public_key:cacerts_get(),
 //! length(Certs).                                    %% => 2
 //! [element(1,C) || C <- Certs].                     %% => [cert, cert]
@@ -22,7 +22,8 @@
 //! [element(1, element(3, C)) || C <- Certs].        %% => ['OTPCertificate', ...]
 //! %% Subject CNs (reverse of bundle order -- OTP folds with a prepend):
 //! %% => [<<"DreamFixtureCA-Two">>, <<"DreamFixtureCA-One">>]
-//! public_key:cacerts_load(["/no/such.pem"]).        %% => {error, enoent}
+//! public_key:cacerts_load("/no/such.pem").          %% => {error, enoent}
+//! public_key:cacerts_load("empty-directory").       %% => {error, no_cacerts_found}
 //! ```
 //!
 //! OTP source: `lib/public_key/src/pubkey_os_cacerts.erl` (`get/0`, `load/1`,
@@ -50,6 +51,7 @@ use dreamvm_bif_crypto::BifTable;
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
+use rustls_pemfile::Item;
 
 // ---------------------------------------------------------------------------
 // Dispatch helper
@@ -100,10 +102,56 @@ fn fixture_path() -> String {
     )
 }
 
-fn pathlist(paths: &[&str]) -> Term {
-    paths.iter().rev().fold(Term::nil(), |tail, p| {
-        Term::cons(Term::binary(p.as_bytes().to_vec()), tail)
+fn binary_path(path: &str) -> Term {
+    Term::binary(path.as_bytes().to_vec())
+}
+
+fn charlist_path(path: &str) -> Term {
+    path.bytes().rev().fold(Term::nil(), |tail, byte| {
+        Term::cons(Term::int(byte.into()), tail)
     })
+}
+
+fn error_reason(term: &Term) -> Option<String> {
+    match term.view() {
+        ReprView::Tuple(elements) if elements.len() == 2 => {
+            if atom_str(&elements[0]).as_deref() == Some("error") {
+                atom_str(&elements[1])
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn cert_ders(term: &Term) -> Vec<Vec<u8>> {
+    list_to_vec(term)
+        .into_iter()
+        .map(|cert| match cert.view() {
+            ReprView::Tuple(elements) if elements.len() == 3 => match elements[1].view() {
+                ReprView::Binary(der) => der.to_vec(),
+                other => panic!("#cert.der must be a binary, got {other:?}"),
+            },
+            other => panic!("expected a #cert record, got {other:?}"),
+        })
+        .collect()
+}
+
+fn pem_certificate_ders(mut bytes: &[u8]) -> Vec<Vec<u8>> {
+    let mut ders = Vec::new();
+    loop {
+        match rustls_pemfile::read_one_from_slice(bytes) {
+            Ok(Some((item, rest))) => {
+                bytes = rest;
+                if let Item::X509Certificate(cert) = item {
+                    ders.push(cert.as_ref().to_vec());
+                }
+            }
+            Ok(None) => return ders,
+            Err(error) => panic!("test PEM must parse: {error:?}"),
+        }
+    }
 }
 
 /// Pull the subject CommonName (UTF8 / printable) out of an `'OTPCertificate'`
@@ -199,7 +247,7 @@ fn cacerts_load_then_get_matches_otp_shape_and_order() {
     // Clear first so a prior direct call on this test thread cannot leak.
     let _ = term_ok(&tbl, "cacerts_clear", &[]);
 
-    let load = term_ok(&tbl, "cacerts_load", &[pathlist(&[&fixture_path()])]);
+    let load = term_ok(&tbl, "cacerts_load", &[binary_path(&fixture_path())]);
     assert_eq!(
         atom_str(&load).as_deref(),
         Some("ok"),
@@ -255,7 +303,7 @@ fn cacerts_load_missing_path_returns_enoent() {
     let res = term_ok(
         &tbl,
         "cacerts_load",
-        &[pathlist(&["/no/such/dreamvm-cacerts-fixture.pem"])],
+        &[binary_path("/no/such/dreamvm-cacerts-fixture.pem")],
     );
     match res.view() {
         ReprView::Tuple(e) if e.len() == 2 => {
@@ -285,7 +333,7 @@ fn cacerts_clear_boolean_semantics() {
     );
 
     // Load, then clear -> true.
-    let _ = term_ok(&tbl, "cacerts_load", &[pathlist(&[&fixture_path()])]);
+    let _ = term_ok(&tbl, "cacerts_load", &[binary_path(&fixture_path())]);
     let after_load = term_ok(&tbl, "cacerts_clear", &[]);
     assert_eq!(
         atom_str(&after_load).as_deref(),
@@ -294,8 +342,8 @@ fn cacerts_clear_boolean_semantics() {
     );
 }
 
-/// `cacerts_load/1` with a bad-typed `Paths` argument raises `badarg`
-/// (not a charlist/binary list).
+/// `cacerts_load/1` with a value that is neither a filename charlist nor a
+/// filename binary raises `badarg`.
 #[test]
 fn cacerts_load_badarg_on_non_path_list() {
     let tbl = BifTable::new();
@@ -305,9 +353,168 @@ fn cacerts_load_badarg_on_non_path_list() {
             assert_eq!(
                 atom_str(&value).as_deref(),
                 Some("badarg"),
-                "non-list Paths -> badarg"
+                "non-filename Path -> badarg"
             );
         }
         Ok(t) => panic!("expected badarg exception, got {t:?}"),
     }
+}
+
+/// OTP's public `public_key:cacerts_load/1` accepts one `filename_all()`.
+/// The list-of-paths form belongs to the private `pubkey_os_cacerts:load/1`.
+#[test]
+fn cacerts_load_accepts_one_filename_not_a_path_list() {
+    let tbl = BifTable::new();
+    let path = fixture_path();
+
+    assert_eq!(
+        atom_str(&term_ok(&tbl, "cacerts_load", &[binary_path(&path)])).as_deref(),
+        Some("ok")
+    );
+    assert_eq!(
+        atom_str(&term_ok(&tbl, "cacerts_load", &[charlist_path(&path)])).as_deref(),
+        Some("ok")
+    );
+
+    let private_shape = Term::cons(binary_path(&path), Term::nil());
+    let error = dispatch(&tbl, "cacerts_load", &[private_shape])
+        .expect_err("a list of filenames is not the public API shape");
+    assert_eq!(atom_str(&error.value).as_deref(), Some("badarg"));
+}
+
+/// Unix `filename_all()` binaries are native path bytes, not UTF-8 strings.
+#[cfg(unix)]
+#[test]
+fn cacerts_load_accepts_non_utf8_filename_binary() {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    let temp = tempfile::tempdir().expect("temporary CA directory");
+    let filename = std::ffi::OsString::from_vec(b"fixture-\xff.pem".to_vec());
+    let path = temp.path().join(filename);
+    std::fs::write(&path, include_bytes!("fixtures/pubkey_sweep/cert_rsa.pem")).unwrap();
+
+    let tbl = BifTable::new();
+    let load = term_ok(
+        &tbl,
+        "cacerts_load",
+        &[Term::binary(path.as_os_str().as_bytes().to_vec())],
+    );
+    assert_eq!(atom_str(&load).as_deref(), Some("ok"));
+    assert_eq!(cert_ders(&term_ok(&tbl, "cacerts_get", &[])).len(), 1);
+}
+
+/// OTP's directory loader applies the unanchored `.*\\.pem` basename regex,
+/// does not recurse, and prepends each file's certificates to the accumulator.
+#[test]
+fn cacerts_directory_filter_and_order_match_otp() {
+    let temp = tempfile::tempdir().expect("temporary CA directory");
+    let root = temp.path();
+    let bundle = include_bytes!("fixtures/cacerts_bundle.pem");
+    let third = include_bytes!("fixtures/pubkey_sweep/cert_rsa.pem");
+
+    std::fs::write(root.join("a.pem"), bundle).unwrap();
+    std::fs::write(root.join("b.pem"), third).unwrap();
+    std::fs::write(root.join("included.pem.bak"), third).unwrap();
+    std::fs::write(root.join("ignored.crt"), third).unwrap();
+    std::fs::write(root.join("ignored.PEM"), third).unwrap();
+    std::fs::write(root.join("malformed.pem"), b"not a PEM file").unwrap();
+    std::fs::create_dir(root.join("nested")).unwrap();
+    std::fs::write(root.join("nested/ignored.pem"), third).unwrap();
+
+    // `filelib:fold_files/5` traverses `file:list_dir/1` order and evaluates
+    // `FileCerts ++ Acc`. `read_dir` exposes the same host traversal order to
+    // DREAM, so compute the oracle fold from that sequence.
+    let mut expected = Vec::new();
+    for entry in std::fs::read_dir(root).unwrap() {
+        let entry = entry.unwrap();
+        if !entry.path().is_file()
+            || !entry
+                .file_name()
+                .as_encoded_bytes()
+                .windows(4)
+                .any(|window| window == b".pem")
+        {
+            continue;
+        }
+        let mut file_ders = pem_certificate_ders(&std::fs::read(entry.path()).unwrap());
+        file_ders.extend(expected);
+        expected = file_ders;
+    }
+    assert_eq!(
+        expected.len(),
+        4,
+        "only matching, non-recursive PEM files count"
+    );
+
+    let tbl = BifTable::new();
+    let load = term_ok(
+        &tbl,
+        "cacerts_load",
+        &[binary_path(root.to_str().expect("UTF-8 temp path"))],
+    );
+    assert_eq!(atom_str(&load).as_deref(), Some("ok"));
+    let actual = cert_ders(&term_ok(&tbl, "cacerts_get", &[]));
+    assert_eq!(actual, expected);
+}
+
+/// Direct files and directory entries intentionally have different error
+/// handling in OTP's `pubkey_os_cacerts`: an unusable direct file maps to
+/// `enoent`, while a directory with no usable certificates reports
+/// `no_cacerts_found`.
+#[test]
+fn cacerts_malformed_file_errors_match_otp() {
+    let temp = tempfile::tempdir().expect("temporary CA directory");
+    let malformed = temp.path().join("malformed.pem");
+    std::fs::write(&malformed, b"not a PEM file").unwrap();
+    let tbl = BifTable::new();
+
+    let direct = term_ok(
+        &tbl,
+        "cacerts_load",
+        &[binary_path(malformed.to_str().unwrap())],
+    );
+    assert_eq!(error_reason(&direct).as_deref(), Some("enoent"));
+
+    let directory = term_ok(
+        &tbl,
+        "cacerts_load",
+        &[binary_path(temp.path().to_str().unwrap())],
+    );
+    assert_eq!(
+        error_reason(&directory).as_deref(),
+        Some("no_cacerts_found")
+    );
+}
+
+/// In OTP's directory path, one invalid certificate makes the file callback
+/// fail and preserves the prior accumulator. The direct-file path instead
+/// drops the invalid certificate and keeps valid siblings.
+#[test]
+fn cacerts_directory_skips_a_file_with_invalid_certificate_der() {
+    const INVALID_CERT: &[u8] = b"-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n";
+
+    let temp = tempfile::tempdir().expect("temporary CA directory");
+    let mixed = temp.path().join("mixed.pem");
+    let mut bytes = INVALID_CERT.to_vec();
+    bytes.extend_from_slice(include_bytes!("fixtures/pubkey_sweep/cert_rsa.pem"));
+    std::fs::write(&mixed, bytes).unwrap();
+    let tbl = BifTable::new();
+
+    let direct = term_ok(
+        &tbl,
+        "cacerts_load",
+        &[binary_path(mixed.to_str().unwrap())],
+    );
+    assert_eq!(atom_str(&direct).as_deref(), Some("ok"));
+    assert_eq!(cert_ders(&term_ok(&tbl, "cacerts_get", &[])).len(), 1);
+
+    let directory = term_ok(
+        &tbl,
+        "cacerts_load",
+        &[binary_path(temp.path().to_str().unwrap())],
+    );
+    assert_eq!(
+        error_reason(&directory).as_deref(),
+        Some("no_cacerts_found")
+    );
 }

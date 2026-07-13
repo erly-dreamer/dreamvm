@@ -501,13 +501,14 @@ erly FIRST when authorized.
   these state-machine edges have not been verified. Also carry OTP's EEP-54
   `error_info` and argument-remapping metadata rather than stopping at the
   inner `api_ng.c` reason tuple.
-- **[Crypto/CA-parity]** Match OTP's CA discovery contract. DREAM searches the
-  additional Linux path `/etc/ssl/certs`; explicit directory loads accept
-  every regular file in host `read_dir` order, while OTP filters for PEM names
-  and defines its own traversal order. Differential-test paths, filtering,
-  ordering, malformed files, and errors. CA filesystem reads and DER decoding
-  are also synchronous work in a cost-50 BIF; move that work off scheduler
-  threads or account for it precisely.
+- **[Crypto/CA-scheduling]** Move CA filesystem reads and certificate decoding
+  out of the scheduler-thread path. The current dirty-BIF boundary cannot carry
+  the selected VM's `CaCertsCache` into its worker: calling
+  `with_current_cacerts` there would select the standalone thread-local cache.
+  It also builds returned `Term` values in the worker instead of splitting the
+  plain-data load from cache mutation and process-heap term construction. Add a
+  boundary that can capture the VM-owned cache and decode owned
+  `filename_all()` input, or implement a purpose-built trap with that split.
 - **[Port]** Complete non-Unix child-spawn option parity. Unix now matches the
   pinned OTP and Elixir for `{arg0, ...}`, `nouse_stdio` / `use_stdio: false`,
   and fd-level `stderr_to_stdout` merging. Other targets still need native

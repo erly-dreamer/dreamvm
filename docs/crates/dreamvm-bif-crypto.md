@@ -138,6 +138,16 @@ VMs in one Rust process can load and clear their trust stores independently.
 Readers take an `Arc` snapshot before decoding, keeping certificate work outside
 the cache lock.
 
+`cacerts_load/1` accepts one OTP `filename_all()` path, as a charlist or native
+filename binary. A file may use any basename. A directory is non-recursive and
+loads basenames containing the case-sensitive substring `.pem`, in the host
+directory order exposed through OTP's `file:list_dir/1`; each file's
+certificates are prepended to the accumulated list. An unusable direct file
+returns `{error, enoent}`. A directory with no usable certificates returns
+`{error, no_cacerts_found}`. On Linux, `cacerts_load/0` tries the five paths in
+the pinned OTP `pubkey_os_cacerts:linux_paths/0`; it does not add
+`/etc/ssl/certs`.
+
 ## Error semantics
 
 Unknown algorithms, unsupported algorithms, malformed keys, invalid options,

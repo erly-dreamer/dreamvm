@@ -228,17 +228,17 @@ pub fn bif_pem_decode_1(pem_bin: Term) -> Result<Term, Exception> {
 /// / `load_from_files/1` (`lib/public_key/src/pubkey_os_cacerts.erl`), which
 /// folds `pem_decode/1` keeping `{'Certificate', Der, not_encrypted}` entries.
 ///
-/// Certificate entries only (keys, CRLs, CSRs are skipped). Stops at the first
-/// malformed remainder, like `pem_decode/1`. The OS trust store is the canonical
-/// consumer (`cacerts_load`).
-pub(crate) fn cert_ders_from_pem(pem: &[u8]) -> Vec<Vec<u8>> {
+/// Certificate entries only (keys, CRLs, CSRs are skipped). A malformed
+/// remainder rejects the bundle, matching `pem_decode/1`. The OS trust store is
+/// the canonical consumer (`cacerts_load`).
+pub(crate) fn cert_ders_from_pem(pem: &[u8]) -> Result<Vec<Vec<u8>>, ()> {
     let mut out: Vec<Vec<u8>> = Vec::new();
     let mut remaining: &[u8] = pem;
 
     loop {
         match read_one_from_slice(remaining) {
             Ok(None) => break,
-            Err(_) => break,
+            Err(_) => return Err(()),
             Ok(Some((item, rest))) => {
                 remaining = rest;
                 if let Item::X509Certificate(cert) = item {
@@ -248,7 +248,7 @@ pub(crate) fn cert_ders_from_pem(pem: &[u8]) -> Vec<Vec<u8>> {
         }
     }
 
-    out
+    Ok(out)
 }
 
 /// Build a single OTP `combined_cert()` record (`{cert, Der, OtpCert}`) from one
