@@ -27,6 +27,8 @@
 //!   list.
 //! - [`messaging`] provides typed requests, destinations, deliveries, and reply
 //!   capabilities.
+//! - [`bif`] defines native functions behind BEAM module APIs, including
+//!   environment-aware and dirty work.
 //! - [`process`] provides typed services, supervision, and async,
 //!   scheduler-fiber, and bounded OS-thread process homes. Runtime-host
 //!   integration is under [`host`].
@@ -166,6 +168,38 @@ pub mod bif {
     //! non-suspending VM effects such as send, monitor, or timers. Long blocking
     //! work uses `schedule = "dirty_cpu"` or `"dirty_io"` and takes owned codec
     //! arguments plus a trailing [`CancelToken`].
+    //!
+    //! ```
+    //! use dreamvm_native::prelude::*;
+    //!
+    //! #[bif(
+    //!     module = "Elixir.MyApp.Native",
+    //!     name = "byte_count",
+    //!     arity = 1,
+    //!     cost = 10,
+    //!     schedule = "dirty_cpu"
+    //! )]
+    //! fn byte_count(bytes: Bytes, cancel: CancelToken) -> Term {
+    //!     if cancel.is_cancelled() {
+    //!         Term::atom(Atom::known("cancelled"))
+    //!     } else {
+    //!         Term::int(bytes.as_slice().len() as i64)
+    //!     }
+    //! }
+    //! ```
+    //!
+    //! ## What the macro generates
+    //!
+    //! `#[bif]` keeps the function body as a hidden inner function and adds a
+    //! dispatch shim, reduction-cost function, metadata constants, panic
+    //! isolation, and link-time registration. Dirty functions additionally
+    //! decode owned arguments before handing the body to the blocking pool.
+    //!
+    //! ## Cancellation
+    //!
+    //! Dirty work is cooperative. Poll [`CancelToken::is_cancelled`] at bounded
+    //! intervals. Dropping or killing the waiting BEAM process flips the token;
+    //! it cannot forcibly stop arbitrary Rust code.
     pub use dreamvm_bif_macro::bif;
     pub use dreamvm_bif_traits::EnvOps;
     pub use dreamvm_error::{Exception, NativeOutcome};
