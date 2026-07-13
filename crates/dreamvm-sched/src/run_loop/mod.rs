@@ -4061,7 +4061,7 @@ impl Scheduler {
             // only ADDS a wake source. Inert at N=1 (no outbox installed).
             let multi_sched = self.table.has_cross_sched_outbox();
             let has_sockets = self.env.socket_delivery_registry.registration_count() > 0;
-            let has_traps = self.has_pending_traps();
+            let has_traps = self.has_pollable_traps();
             if (!self.io.port_table.is_empty() || multi_sched || has_sockets || has_traps)
                 && let Ok(handle) = tokio::runtime::Handle::try_current()
             {
@@ -4154,7 +4154,7 @@ impl Scheduler {
         // async-select path -- and listen on that notify -- whenever a trap is
         // in flight, instead of blind-`thread::sleep`ing out `max_wait_ms` (the
         // persistent-TLS-acceptor liveness fix).
-        let has_traps = self.has_pending_traps();
+        let has_traps = self.has_pollable_traps();
         // Host-op ingress wakeup: trusted host callbacks and bounded off-VM
         // callers can both queue work after this scheduler parks. Their senders
         // poke one shared notify so replies and incoming requests drain within

@@ -7068,13 +7068,14 @@ impl ProcessTable {
             .is_some_and(|deadline| deadline <= dreamvm_timer::now_ms())
     }
 
-    /// Expire every timer due at `now`, delivering `{timeout, Ref, Msg}` to
-    /// each target and queueing the target for wakeup.
+    /// Expire every timer due at `now`.
     ///
     /// Returns the number of timers that fired. The scheduler calls this once
-    /// per slot with a fresh monotonic-ms `now`; fired-timer targets are pushed
-    /// into `pending_wakeups` so the scheduler re-runs any process parked in a
-    /// `receive ... after` that this timeout satisfies.
+    /// per slot with a fresh monotonic-ms `now`. Ordinary timers deliver their
+    /// configured mailbox message. Receive and await deadlines queue the
+    /// process for wakeup without delivering a message. Fiber deadlines
+    /// republish the installed trap directly so the scheduler checks that
+    /// fiber's park condition once.
     ///
     /// Targets that have since exited are skipped silently (the timeout message
     /// is dropped, matching BEAM: a message to a dead pid is not an error).
@@ -7146,6 +7147,25 @@ impl ProcessTable {
                 }
                 continue;
             }
+            // A scheduler-owned fiber deadline delivers no term. It merely
+            // republishes the fiber's trap so the scheduler checks the parked
+            // condition once. The ref guard makes a timer cleared by an early
+            // message a harmless stale wheel entry.
+            if kind == dreamvm_timer::DeliveryKind::FiberWake {
+                let ReprView::Pid(p) = dest.view() else {
+                    continue;
+                };
+                let target = p.inner().clone();
+                if let Some(proc) = self.processes.get_mut(&target)
+                    && proc.fiber_wake_timer() == Some(&timer_ref)
+                {
+                    proc.take_fiber_wake_timer();
+                    if proc.flags.is_fiber && proc.pending_trap.is_some() {
+                        self.pending_work.traps.publish(&target);
+                    }
+                }
+                continue;
+            }
             // Resolve the destination at FIRE time (matching OTP
             // `erl_hl_timer.c:1168` `erts_whereis_name_to_id`): a pid Term
             // targets that pid directly; an atom Term is a registered name
@@ -7176,6 +7196,9 @@ impl ProcessTable {
                 ),
                 dreamvm_timer::DeliveryKind::AwaitTimeout => {
                     unreachable!("AwaitTimeout is handled before message delivery in expire_timers")
+                }
+                dreamvm_timer::DeliveryKind::FiberWake => {
+                    unreachable!("FiberWake is handled before message delivery in expire_timers")
                 }
             };
             // Cross-scheduler timer delivery (multi-scheduler K-A cluster sweep):
@@ -7283,6 +7306,33 @@ impl ProcessTable {
             dreamvm_term::OffHeapTerm::detach(&Term::nil()),
             dreamvm_timer::DeliveryKind::AwaitTimeout,
         ))
+    }
+
+    /// Arm a timer that republishes a scheduler-owned fiber trap at `deadline`.
+    ///
+    /// No message is delivered. The generated ref is retained on the process
+    /// and checked at expiry, so clearing it after an early mailbox match makes
+    /// the old wheel entry stale rather than waking a later park.
+    pub fn arm_fiber_wake(&mut self, pid: &ErlPid, deadline: u64) -> Option<ErlRef> {
+        let pid_term = Term::pid(self.processes.get(pid)?.pid.clone());
+        let timer_ref = self.timers.start_abs(
+            deadline,
+            dreamvm_term::OffHeapTerm::detach(&pid_term),
+            dreamvm_term::OffHeapTerm::detach(&Term::nil()),
+            dreamvm_timer::DeliveryKind::FiberWake,
+        );
+        self.processes
+            .get_mut(pid)?
+            .set_fiber_wake_timer(timer_ref.clone());
+        Some(timer_ref)
+    }
+
+    /// Disarm the current fiber wake logically. The timer wheel uses lazy
+    /// tombstones; expiry will observe the missing ref and do nothing.
+    pub fn clear_fiber_wake(&mut self, pid: &ErlPid) {
+        if let Some(proc) = self.processes.get_mut(pid) {
+            proc.take_fiber_wake_timer();
+        }
     }
 
     /// Cancel the receive-after timer armed for `pid`, if any (A4).

@@ -34,9 +34,10 @@ Three public types -- `TimerWheel`, the `TimerEntry` it stores, and the
   atom `Term`); the wheel never resolves names. Name resolution happens at
   *fire* time in the process table (OTP-faithful -- see below).
 - `DeliveryKind`: `Wrapped` (`start_timer` -> `{timeout, Ref, Msg}`), `Bare`
-  (`send_after` -> raw `Msg`), and (v0.5 A4) `ReceiveTimeout` (a `receive ...
-  after T` timeout -- delivers no message; the scheduler resumes the waiting
-  process past its receive block).
+  (`send_after` -> raw `Msg`), plus internal no-message deadlines.
+  `ReceiveTimeout` resumes `receive ... after`; `AwaitTimeout` marks a
+  selective native mailbox wait as timed out; `FiberWake` republishes a parked
+  fiber trap for one readiness check.
 - Methods: `start(now, delay_ms, dest, msg, kind) -> ErlRef`,
   `start_abs(deadline, dest, msg, kind) -> ErlRef`
   (the `kind` selects the delivery shape -- see `DeliveryKind` above),
@@ -78,10 +79,12 @@ which owns the per-node wheel and consumes this crate. `dreamvm-bif-erlang`
   v0.4 -> one wheel per node). The timer BIFs receive `&mut ProcessTable`, so
   they reach the wheel via `ProcessTable::timers_mut()` and
   register/cancel/read directly -- no interp/ctx change was needed.
-- `ProcessTable::expire_timers(now)` drains due timers, resolves each `dest`
-  (pid `Term` -> that pid; atom `Term` -> `whereis_name`), delivers
-  `{timeout, Ref, Msg}` to the resolved target's mailbox, flips the target
-  `Waiting -> Runnable`, and pushes it into `pending_wakeups`.
+- `ProcessTable::expire_timers(now)` drains due timers. Ordinary timer messages
+  resolve their destination at fire time and use the normal mailbox delivery
+  and wakeup path. Receive and await deadlines update process state instead.
+  Fiber deadlines check the process-held timer ref and republish the installed
+  trap; an early mailbox match clears that ref, making the old wheel entry a
+  harmless tombstone.
 - `dreamvm-sched::Scheduler::run_one` calls `self.table.expire_timers(now_ms())`
   at the top of every slot, before the wakeup drain.
 

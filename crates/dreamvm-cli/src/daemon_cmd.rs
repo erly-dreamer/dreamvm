@@ -9318,7 +9318,7 @@ async fn run_until_signal(
         // the scheduler ran. Phoenix request handling needs millions of
         // reductions per request, so the timer cap turned every GET into a
         // ~minutes operation that never completed inside the test budget.
-        let busy = !drained || scheduler.has_pending_traps();
+        let busy = !drained || scheduler.has_pollable_traps();
         if busy {
             // 1ms sleep: gives the tokio IO driver a real wakeup
             // window so spawned trap futures get polled and mio

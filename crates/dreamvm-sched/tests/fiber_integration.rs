@@ -348,6 +348,18 @@ fn fiber_recv_any_resolves_on_message_arrival() {
         }
     }
     assert!(parked, "fiber never parked on recv-any");
+    // The first post-yield publication gives the scheduler one immediate
+    // readiness check for a message that may already have been queued. After
+    // that check finds nothing, the fiber must become event-driven.
+    let _ = sched.run_one();
+    assert!(
+        !sched.process_table().has_pending_trap_candidates(),
+        "an idle mailbox-parked fiber must leave the trap poll set until an event wakes it"
+    );
+    assert!(
+        !sched.has_pollable_traps(),
+        "an idle mailbox-parked fiber must not keep the outer scheduler drive loop busy"
+    );
 
     // A real send lands in the fiber's mailbox.
     let msg = atom(b"hello_fiber");
@@ -390,6 +402,143 @@ fn fiber_recv_any_resolves_on_message_arrival() {
         }),
         "fiber receive trace event missing: {trace_events:?}"
     );
+}
+
+#[test]
+fn fiber_recv_any_timeout_is_woken_by_the_timer_wheel() {
+    let (mut sched, sibling_mod) = build_fiber_sched();
+    let _sibling = spawn_sibling(&mut sched, &sibling_mod, 4_000_000);
+
+    let coroutine = Coroutine::new(|yielder, ()| -> FiberOutcome {
+        assert!(matches!(channel::take_resume(), Resume::Start));
+        channel::record_desire(Desire::MailboxAny {
+            deadline_ms: Some(2),
+        });
+        yielder.suspend(());
+        assert!(matches!(channel::take_resume(), Resume::TimedOut));
+        Ok(atom(b"timed_out"))
+    });
+    let fiber_pid = spawn_fiber(
+        &mut sched,
+        FiberFuture::new(coroutine, "timed_receiver".into()),
+    );
+
+    let mut result = None;
+    for _ in 0..20_000 {
+        match sched.run_one() {
+            RunResult::Exited(pid, ExitReason::Normal, value) if pid == fiber_pid => {
+                result = Some(value);
+                break;
+            }
+            RunResult::Drained => std::thread::sleep(Duration::from_micros(200)),
+            _ => {}
+        }
+    }
+
+    assert!(
+        result.is_some_and(|value| {
+            matches!(value.view(), ReprView::Atom(atom) if atom.atom().as_str() == "timed_out")
+        }),
+        "the timer wheel must republish and resume a finite receive-any park"
+    );
+}
+
+#[test]
+fn cleared_recv_any_timer_cannot_wake_a_later_park() {
+    let (mut sched, sibling_mod) = build_fiber_sched();
+    let _sibling = spawn_sibling(&mut sched, &sibling_mod, 4_000_000);
+
+    let coroutine = Coroutine::new(|yielder, ()| -> FiberOutcome {
+        assert!(matches!(channel::take_resume(), Resume::Start));
+        channel::record_desire(Desire::MailboxAny {
+            deadline_ms: Some(60_000),
+        });
+        yielder.suspend(());
+        assert!(matches!(channel::take_resume(), Resume::Message(_)));
+
+        channel::record_desire(Desire::MailboxAny { deadline_ms: None });
+        yielder.suspend(());
+        match channel::take_resume() {
+            Resume::Message(message) => Ok(message),
+            other => panic!("expected the second message, got {other:?}"),
+        }
+    });
+    let fiber_pid = spawn_fiber(
+        &mut sched,
+        FiberFuture::new(coroutine, "stale_timer_receiver".into()),
+    );
+
+    for _ in 0..2_000 {
+        let _ = sched.run_one();
+        if sched
+            .process_table()
+            .get(&fiber_pid)
+            .is_some_and(|process| {
+                matches!(
+                    process.fiber_park(),
+                    Some(FiberPark::RecvAny {
+                        deadline_ms: Some(_)
+                    })
+                )
+            })
+        {
+            break;
+        }
+    }
+    let _ = sched.run_one();
+    assert!(
+        sched
+            .process_table_mut()
+            .deliver_routed(&fiber_pid, atom(b"first"))
+    );
+
+    let mut second_park = false;
+    for _ in 0..2_000 {
+        let _ = sched.run_one();
+        if sched
+            .process_table()
+            .get(&fiber_pid)
+            .is_some_and(|process| {
+                matches!(
+                    process.fiber_park(),
+                    Some(FiberPark::RecvAny { deadline_ms: None })
+                )
+            })
+        {
+            second_park = true;
+            break;
+        }
+    }
+    assert!(second_park, "fiber never reached its second mailbox park");
+    let _ = sched.run_one();
+    assert!(!sched.has_pollable_traps());
+
+    // Force the old deadline to the front without waiting a minute. Its ref
+    // was cleared by the first message, so it must not publish the trap for
+    // this unrelated, later receive.
+    assert_eq!(sched.process_table_mut().expire_timers(u64::MAX), 1);
+    assert!(
+        !sched.has_pollable_traps(),
+        "an expired stale timer must not wake the fiber's later mailbox park"
+    );
+
+    assert!(
+        sched
+            .process_table_mut()
+            .deliver_routed(&fiber_pid, atom(b"second"))
+    );
+    let mut result = None;
+    for _ in 0..2_000 {
+        if let RunResult::Exited(pid, ExitReason::Normal, value) = sched.run_one()
+            && pid == fiber_pid
+        {
+            result = Some(value);
+            break;
+        }
+    }
+    assert!(result.is_some_and(|value| {
+        matches!(value.view(), ReprView::Atom(atom) if atom.atom().as_str() == "second")
+    }));
 }
 
 // ===========================================================================

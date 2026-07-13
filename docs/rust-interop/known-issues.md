@@ -137,16 +137,3 @@ standalone lifecycle effects.
 Evidence: `dreamvm-fiber::handle`, `AsyncCtx`, `ThreadCtx`, and `Node` enumerate
 the current effect surfaces. Owner: native process homes in the
 [interop backlog](../process/backlog.md#1-the-interop-buildout).
-
-## Test and runtime sharp edges
-
-### Fiber parking polls every scheduler pass
-
-A parked fiber keeps its trap published and is polled by
-`resume_completed_traps` on each scheduler pass. This is correct but prevents a
-fully idle VM with a sleeping fiber from parking efficiently. Event-driven
-wakeup needs mailbox and timer wake sites to republish the fiber trap.
-
-Evidence: `resume_completed_traps` and `poll_fiber_trap` in
-`dreamvm-sched`. Owner: experimental fiber runtime in the
-[interop backlog](../process/backlog.md#1-the-interop-buildout).

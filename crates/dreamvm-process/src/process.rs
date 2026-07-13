@@ -2515,6 +2515,12 @@ pub struct ProcessRareState {
     /// [`Process::take_fiber_park`]. See [`FiberPark`] and
     /// `docs/crates/dreamvm-fiber.md`.
     pub fiber_park: Option<FiberPark>,
+
+    /// Timer-wheel ref that wakes an event-driven fiber park, if one is armed.
+    /// Kept beside [`Self::fiber_park`] because only fiber processes use it.
+    /// Expiry and early mailbox resolution both clear the ref; a fired-late
+    /// wheel entry then fails the ref check and becomes a harmless tombstone.
+    pub fiber_wake_timer: Option<ErlRef>,
 }
 
 // ---------------------------------------------------------------------------
@@ -3177,6 +3183,26 @@ impl Process {
     #[inline]
     pub fn set_fiber_park(&mut self, park: FiberPark) {
         self.rare_mut().fiber_park = Some(park);
+    }
+
+    /// Current fiber wake-timer ref, without materialising cold state.
+    #[inline]
+    pub fn fiber_wake_timer(&self) -> Option<&ErlRef> {
+        self.rare_opt()
+            .and_then(|rare| rare.fiber_wake_timer.as_ref())
+    }
+
+    /// Record the timer-wheel ref that can republish this fiber's trap.
+    #[inline]
+    pub fn set_fiber_wake_timer(&mut self, timer_ref: ErlRef) {
+        self.rare_mut().fiber_wake_timer = Some(timer_ref);
+    }
+
+    /// Clear and return the current fiber wake-timer ref, if any.
+    #[inline]
+    pub fn take_fiber_wake_timer(&mut self) -> Option<ErlRef> {
+        self.rare_opt_mut()
+            .and_then(|rare| rare.fiber_wake_timer.take())
     }
 
     /// Read-only view of deferred pdict writes without materialising the cold

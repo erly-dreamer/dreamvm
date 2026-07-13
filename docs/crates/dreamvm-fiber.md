@@ -119,13 +119,13 @@ The tier deliberately permits ordinary `!Send` locals inside a body. That is
 why a suspended fiber may never migrate even when a particular body happens to
 contain only `Send` values.
 
-## Current scheduling limitation
+## Scheduling
 
-Parked fibers are checked once per scheduler slot. This is correct but not yet
-event-driven: an otherwise idle node with a sleeping fiber continues polling
-instead of sleeping until a mailbox or timer wake. The fix belongs at the
-scheduler wakeup choke points, where a fiber trap can be republished when its
-event becomes ready.
+Fiber traps are event-driven. After one immediate readiness check, a parked
+fiber leaves the scheduler's trap poll set. Mailbox arrivals republish receive
+parks, and the timer wheel republishes sleep and deadline parks. A fully idle VM
+can therefore sleep while fibers are parked instead of scanning every fiber on
+each scheduler pass.
 
 ## Boundaries
 

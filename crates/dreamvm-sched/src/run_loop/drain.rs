@@ -112,11 +112,37 @@ impl Scheduler {
         // reuse one allocation instead of reallocating pending_wakeups from zero.
         let mut pending = self.table.take_pending_wakeups();
         for pid in pending.drain(..) {
-            let (status, wake_eligible) = self
+            let (status, wake_eligible, fiber_trap, observable_exit) = self
                 .table
                 .get(&pid)
-                .map(|p| (Some(p.status.clone()), p.wake_eligible()))
-                .unwrap_or((None, false));
+                .map(|p| {
+                    (
+                        Some(p.status.clone()),
+                        p.wake_eligible(),
+                        p.flags.is_fiber && p.pending_trap.is_some(),
+                        p.has_pending_observable_exit(),
+                    )
+                })
+                .unwrap_or((None, false, false, false));
+
+            // A fiber remains trap-parked while it waits. Message, DOWN, and
+            // timer producers use the ordinary wakeup queue, but waking a
+            // fiber means publishing its trap for one readiness check, not
+            // putting its synthetic bytecode entry back on the run queue.
+            // Some delivery paths pre-flip a wake-eligible process to
+            // `Runnable`; restore the fiber's authoritative `TrapWaiting`
+            // state before publishing it.
+            if fiber_trap {
+                if observable_exit {
+                    self.interrupt_trap_with_exit_signal(&pid);
+                } else if wake_eligible || status == Some(ProcessStatus::Runnable) {
+                    if let Some(proc) = self.table.get_mut(&pid) {
+                        proc.status = ProcessStatus::TrapWaiting;
+                    }
+                    self.table.publish_pending_trap(&pid);
+                }
+                continue;
+            }
             match status {
                 // Wake-eligible: a plain `Waiting` (Category B producer) OR a
                 // mailbox-await trap (`TrapWaiting` + `trap_wants_mailbox`). The
@@ -4671,10 +4697,10 @@ impl Scheduler {
                 // stack, so the intervening move is trivially safe.
                 //
                 // `pids_with_pending_traps` DRAINS the publication index, so the
-                // skip must RE-PUBLISH -- exactly as `poll_fiber_trap`'s
-                // not-ready branch does. Dropping the candidate instead would
-                // strand the fiber permanently: nothing else re-publishes a trap
-                // that is already installed, so it would never be polled again.
+                // deferral skip must RE-PUBLISH. This is distinct from a normal
+                // parked fiber, whose mailbox or timer event republishes it:
+                // deferral has intentionally prevented the body from recording
+                // any park condition yet.
                 if self.defer_fiber_polls {
                     if self
                         .table
@@ -4749,15 +4775,11 @@ impl Scheduler {
         let resume = match self.resolve_fiber_wake(pid) {
             Some(resume) => resume,
             None => {
-                // Not ready (or the process vanished): keep it in the poll set
-                // while it is still parked, so a later slot re-checks readiness.
-                if self
-                    .table
-                    .get(pid)
-                    .is_some_and(|p| p.pending_trap.is_some())
-                {
-                    self.table.publish_pending_trap(pid);
-                }
+                // Not ready (or the process vanished). A mailbox or timer
+                // event republishes a live fiber trap when its condition may
+                // have changed; leaving it unpublished here is what lets an
+                // otherwise-idle scheduler park instead of scanning the fiber
+                // on every pass.
                 return;
             }
         };
@@ -4811,8 +4833,9 @@ impl Scheduler {
 
     /// Resolve whether a parked fiber's wake condition is satisfied: `Some`
     /// with the [`Resume`] payload to hand the coroutine, or `None` to keep it
-    /// parked (the caller re-publishes). On the FIRST poll (no `fiber_park`
-    /// yet) returns `Resume::Start`. `None` also covers a vanished process.
+    /// parked (its mailbox or timer event republishes it later). On the FIRST
+    /// poll (no `fiber_park` yet) returns `Resume::Start`. `None` also covers a
+    /// vanished process.
     fn resolve_fiber_wake(&mut self, pid: &ErlPid) -> Option<Resume> {
         let park = match self.table.get_mut(pid)?.take_fiber_park() {
             None => return Some(Resume::Start),
@@ -4834,9 +4857,19 @@ impl Scheduler {
                 // shape), delivering the BARE term. A5's ref-scan cannot
                 // express this (ADR 0033, the D3 mailbox adjudication).
                 match dreamvm_rust_process::take_native_message(&mut self.table, pid) {
-                    Some(term) => Some(Resume::Message(term)),
+                    Some(term) => {
+                        self.table.clear_fiber_wake(pid);
+                        if let Some(proc) = self.table.get_mut(pid) {
+                            proc.trap_wants_mailbox = false;
+                        }
+                        Some(Resume::Message(term))
+                    }
                     None => {
                         if deadline_ms.is_some_and(|d| now >= d) {
+                            self.table.clear_fiber_wake(pid);
+                            if let Some(proc) = self.table.get_mut(pid) {
+                                proc.trap_wants_mailbox = false;
+                            }
                             Some(Resume::TimedOut)
                         } else {
                             self.table
@@ -4968,6 +5001,7 @@ impl Scheduler {
                     }
                 }
                 if pending.is_empty() {
+                    self.table.clear_fiber_wake(pid);
                     return Some(build_multi_call_done(replies, failed));
                 }
                 // Drain the next matched reply / DOWN off the shared await.
@@ -4982,6 +5016,7 @@ impl Scheduler {
                     dreamvm_term::clear_current_arena();
                     resolution
                 };
+                let mut consumed_match = false;
                 if let Some(MailboxAwaitResolution::Matched {
                     reply,
                     message,
@@ -4989,6 +5024,7 @@ impl Scheduler {
                     ..
                 }) = resolution
                 {
+                    consumed_match = true;
                     dreamvm_bif_erlang::seq_trace::apply_native_receive_semantics(
                         &mut self.table,
                         pid,
@@ -5010,6 +5046,7 @@ impl Scheduler {
                     }
                 }
                 if pending.is_empty() {
+                    self.table.clear_fiber_wake(pid);
                     Some(build_multi_call_done(replies, failed))
                 } else {
                     // Re-arm the scan on the shrunk ref set (Matched cleared it) +
@@ -5027,6 +5064,14 @@ impl Scheduler {
                             failed,
                             deadline_abs,
                         });
+                    // More than one reply may already be queued. A consumed
+                    // match changes the watched-ref set, so schedule one
+                    // immediate rescan before going event-idle. If no queued
+                    // message matches the smaller set, that rescan leaves the
+                    // trap unpublished until the next arrival or deadline.
+                    if consumed_match {
+                        self.table.publish_pending_trap(pid);
+                    }
                     None
                 }
             }
@@ -5040,15 +5085,19 @@ impl Scheduler {
         let now = dreamvm_timer::now_ms();
         match desire {
             Desire::SleepMs(ms) => {
+                let deadline_ms = now.saturating_add(ms);
+                let _ = self.table.arm_fiber_wake(pid, deadline_ms);
                 if let Some(proc) = self.table.get_mut(pid) {
-                    proc.set_fiber_park(FiberPark::Sleep {
-                        deadline_ms: now + ms,
-                    });
+                    proc.set_fiber_park(FiberPark::Sleep { deadline_ms });
                 }
             }
             Desire::MailboxAny { deadline_ms } => {
-                let deadline = deadline_ms.map(|ms| now + ms);
+                let deadline = deadline_ms.map(|ms| now.saturating_add(ms));
+                if let Some(deadline) = deadline {
+                    let _ = self.table.arm_fiber_wake(pid, deadline);
+                }
                 if let Some(proc) = self.table.get_mut(pid) {
+                    proc.trap_wants_mailbox = true;
                     proc.set_fiber_park(FiberPark::RecvAny {
                         deadline_ms: deadline,
                     });
@@ -5069,6 +5118,7 @@ impl Scheduler {
                         timed_out: false,
                         timeout_ref,
                     }));
+                    proc.trap_wants_mailbox = true;
                     proc.set_fiber_park(FiberPark::RecvRefs);
                 }
             }
@@ -5248,6 +5298,7 @@ impl Scheduler {
                 timed_out: false,
                 timeout_ref: None,
             }));
+            proc.trap_wants_mailbox = true;
         }
     }
 
@@ -5295,6 +5346,7 @@ impl Scheduler {
                 timed_out: false,
                 timeout_ref,
             }));
+            proc.trap_wants_mailbox = true;
             proc.set_fiber_park(FiberPark::GenCall {
                 reply_ref: mref,
                 server,
@@ -5330,13 +5382,18 @@ impl Scheduler {
                 None => failed.push(server_pid),
             }
         }
-        let deadline_abs = deadline_ms.map(|ms| dreamvm_timer::now_ms() + ms);
+        let deadline_abs = deadline_ms.map(|ms| dreamvm_timer::now_ms().saturating_add(ms));
         let refs: Vec<DreamRef> = pending
             .iter()
             .map(|(r, _)| DreamRef::new(r.clone()))
             .collect();
         if !refs.is_empty() {
             self.install_fiber_ref_await(pid, refs);
+        }
+        if !pending.is_empty()
+            && let Some(deadline) = deadline_abs
+        {
+            let _ = self.table.arm_fiber_wake(pid, deadline);
         }
         if let Some(proc) = self.table.get_mut(pid) {
             proc.set_fiber_park(FiberPark::MultiCall {

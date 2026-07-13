@@ -1855,6 +1855,19 @@ impl Scheduler {
         })
     }
 
+    /// Whether a parked trap is currently eligible for a scheduler poll.
+    ///
+    /// Ordinary async traps remain published while their future is pending.
+    /// Fibers are different: after one readiness check they leave the
+    /// publication set until a mailbox or timer event can satisfy their park.
+    /// Drive loops use this method for their busy/idle decision so an idle
+    /// fiber does not prevent the scheduler from parking. Use
+    /// [`Self::has_pending_traps`] when the question is whether any trap exists,
+    /// irrespective of current readiness.
+    pub fn has_pollable_traps(&self) -> bool {
+        self.table.has_pending_trap_candidates()
+    }
+
     /// Borrow this scheduler's native-drive ledger (substrate delta R3):
     /// per-type timing + reduction attribution for the `drive_rust_hosts` pass.
     ///

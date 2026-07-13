@@ -190,8 +190,7 @@ Current quality-of-life candidates:
 - **Runtime boundary follow-ups.** Keep the maintainer detail in
   `docs/rust-interop/known-issues.md`; this queue owns the implementation work:
   add a native suspend-and-resume context above `AwaitMailbox`; run daemon boot
-  on the scheduler's final thread; republish parked fibers from mailbox and
-  timer wake sites; and route `global`/`via` through the
+  on the scheduler's final thread; and route `global`/`via` through the
   canonical BEAM callbacks once callback-to-BEAM effects exist. Complete the
   remaining process-home eval, standalone link/monitor/demonitor, and native
   timer effects without exposing scheduler-owned state to host tasks.

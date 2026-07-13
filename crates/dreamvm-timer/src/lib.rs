@@ -115,8 +115,9 @@ use std::sync::OnceLock;
 /// OTP uses a single `setup_bif_timer` helper for both `start_timer` and
 /// `send_after`; the difference is the `wrap` flag in the BIF timer struct
 /// (`erl_hl_timer.c` `setup_bif_timer`: `is_head_in_value` for `start_timer`,
-/// cleared for `send_after`). DREAM mirrors this with a two-variant enum kept
-/// inside `TimerEntry` so the wheel itself remains I/O-free.
+/// cleared for `send_after`). DREAM keeps that message-shape choice alongside
+/// internal no-message wake kinds in `TimerEntry`; the wheel itself remains
+/// delivery-agnostic and I/O-free.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeliveryKind {
     /// Deliver `{timeout, Ref, Msg}` (the `start_timer` shape).
@@ -144,6 +145,13 @@ pub enum DeliveryKind {
     /// `receive_timer`), and left to the stale-ref guard rather than actively
     /// cancelled -- a fired-late entry finds no matching await and no-ops.
     AwaitTimeout,
+    /// Wake a scheduler-owned Rust fiber without delivering a mailbox message.
+    ///
+    /// Fiber sleep, receive-any timeout, and multi-call deadline parks keep the
+    /// matching timer ref in the process's cold state. On expiry the process
+    /// table republishes that fiber's trap for one readiness check. A stale
+    /// entry whose ref is no longer current is ignored.
+    FiberWake,
 }
 
 /// A single registered timer.
@@ -543,9 +551,11 @@ impl TimerWheel {
     ///
     /// Returns `(dest, msg, ref, kind)` quads for the caller (process table) to
     /// resolve `dest` (pid or registered name), build and deliver the message,
-    /// and wake the destination. The `kind` field controls the message shape:
+    /// and wake the destination. The `kind` field controls the message shape or
+    /// names an internal no-message wake:
     /// [`DeliveryKind::Wrapped`] -> `{timeout, Ref, Msg}`;
-    /// [`DeliveryKind::Bare`] -> `Msg` directly.
+    /// [`DeliveryKind::Bare`] -> `Msg` directly. Receive, await, and fiber wake
+    /// kinds are interpreted by the process table before ordinary delivery.
     ///
     /// Stale heap tombstones (refs no longer in `entries` because they were
     /// cancelled or read) are skipped. Stops at the first heap entry whose

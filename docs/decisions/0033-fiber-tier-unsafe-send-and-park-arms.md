@@ -172,10 +172,11 @@ physics:
   (the `recv_refs` / gen_call-await verb); the A5-internal `{ok, Msg}`
   wrap is unwrapped at the fiber boundary.
 
-`FiberPark::Sleep` rides the deadline clock; parked fibers are
-re-checked per slot (the busy-poll first cut -- the event-driven wake
-follow-up is a known-issues entry, owed before the tier drops its
-experimental banner).
+`FiberPark::Sleep` rides the timer wheel. After the initial readiness check, a
+parked fiber leaves the trap publication set. Mailbox arrival and fiber timer
+expiry republish the trap for one new check; a stale deadline is rejected by
+its process-held timer ref. This event-driven amendment replaces the original
+per-slot polling first cut.
 
 ## Decision 4: exit semantics ride bytecode (zero new resolution seams)
 
