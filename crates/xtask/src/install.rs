@@ -8,12 +8,12 @@
 //! ```text
 //! ~/.local/share/dream/<vsn>/
 //!   bin/
-//!     erl              -- the dreamvm release binary (hard copy)
-//!     erlc             -- symlink to system erlc (OTP toolchain)
-//!     epmd             -- copy of scripts/epmd_shim.sh
-//!     escript          -- symlink to system escript
-//!     run_erl          -- symlink to system run_erl
-//!     to_erl           -- symlink to system to_erl
+//!     dreamvm          -- the DREAM release binary
+//!     erl              -- symlink to dreamvm
+//!     erlc             -- symlink to dreamvm
+//!     escript          -- symlink to dreamvm
+//!     ...              -- every name supported by `dreamvm link`
+//!     epmd             -- external-EPMD compatibility shim
 //!   erts-<vsn>/
 //!     bin/
 //!       erl            -- symlink to ../../bin/erl
@@ -221,17 +221,27 @@ fn run_install(prefix: &Path, vsn: &str) -> Result<(), String> {
         fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }
 
-    // 1. Copy the dreamvm release binary to bin/erl.
-    let erl_dst = bin_dir.join("erl");
-    fs::copy(&bin_src, &erl_dst).map_err(|e| {
+    // 1. Install the binary under its real name. The executable then creates
+    //    its own compatibility links, keeping this layout on the same
+    //    canonical basename list as `dreamvm link`.
+    let dreamvm_dst = bin_dir.join("dreamvm");
+    let legacy_layout = !dreamvm_dst.exists();
+    fs::copy(&bin_src, &dreamvm_dst).map_err(|e| {
         format!(
             "cannot copy {} -> {}: {e}",
             bin_src.display(),
-            erl_dst.display()
+            dreamvm_dst.display()
         )
     })?;
-    set_executable(&erl_dst)?;
-    eprintln!("install: {} -> {}", bin_src.display(), erl_dst.display());
+    set_executable(&dreamvm_dst)?;
+    eprintln!(
+        "install: {} -> {}",
+        bin_src.display(),
+        dreamvm_dst.display()
+    );
+
+    prepare_legacy_compat_entries(&bin_dir, &dreamvm_dst, legacy_layout)?;
+    install_compat_links(&dreamvm_dst, &bin_dir)?;
 
     // 2. Copy the epmd shim script to bin/epmd.
     let epmd_shim_src = locate_epmd_shim()?;
@@ -244,27 +254,7 @@ fn run_install(prefix: &Path, vsn: &str) -> Result<(), String> {
         epmd_dst.display()
     );
 
-    // 3. Symlink bin/erlc -> system erlc.
-    let erlc_target = find_system_tool("erlc")?;
-    let erlc_dst = bin_dir.join("erlc");
-    create_symlink(&erlc_target, &erlc_dst)?;
-    eprintln!("install: symlink erlc -> {}", erlc_target.display());
-
-    // 4. Symlink optional OTP toolchain binaries (best-effort; not a hard error).
-    for tool in ["escript", "run_erl", "to_erl", "erl_call", "dialyzer"] {
-        if let Ok(target) = find_system_tool(tool) {
-            let dst = bin_dir.join(tool);
-            if let Err(e) = create_symlink(&target, &dst) {
-                eprintln!("install: warning: could not symlink {tool}: {e}");
-            } else {
-                eprintln!("install: symlink {tool} -> {}", target.display());
-            }
-        } else {
-            eprintln!("install: skipping {tool} (not found on PATH)");
-        }
-    }
-
-    // 5. erts-<erts_vsn>/bin/: symlinks back into ../../../bin/.
+    // 3. erts-<erts_vsn>/bin/: symlinks back into ../../../bin/.
     //    OTP boot scripts look at $ROOTDIR/erts-<erts_vsn>/bin/erl.
     for name in ["erl", "erlc", "epmd"] {
         let target = PathBuf::from("../../bin").join(name);
@@ -273,7 +263,7 @@ fn run_install(prefix: &Path, vsn: &str) -> Result<(), String> {
         eprintln!("install: symlink erts-{erts_vsn}/bin/{name} -> ../../bin/{name}");
     }
 
-    // 6. releases/start_erl.data -- read by `erlexec -start_erl` to locate the
+    // 4. releases/start_erl.data -- read by `erlexec -start_erl` to locate the
     //    emulator binary and boot script.  Format: "<erts_vsn> <release_vsn>\n".
     //    OTP reference: erts/etc/common/erlexec.c get_start_erl_data();
     //    erts/etc/unix/start_erl.src `read -r ERTS_VSN VSN _ < "$DataFile"`.
@@ -283,7 +273,7 @@ fn run_install(prefix: &Path, vsn: &str) -> Result<(), String> {
         .map_err(|e| format!("cannot write start_erl.data: {e}"))?;
     eprintln!("install: {}", start_erl_data_file.display());
 
-    // 7. releases/<vsn>/OTP_VERSION -- read by mix, kerl, mise, and asdf to
+    // 5. releases/<vsn>/OTP_VERSION -- read by mix, kerl, mise, and asdf to
     //    discover the OTP version.  Content: the pinned OTP version string
     //    followed by a single newline (e.g. "29.0.1\n"), matching the format
     //    written by OTP's own build system.
@@ -300,6 +290,81 @@ fn run_install(prefix: &Path, vsn: &str) -> Result<(), String> {
         "install: to use: export PATH=\"{}:$PATH\"",
         bin_dir.display()
     );
+    Ok(())
+}
+
+/// Remove entries created by the older hybrid installer before asking the
+/// current binary to create its canonical compatibility links.
+///
+/// The old installer copied the DREAM binary to `bin/erl` and symlinked some
+/// other names to a system OTP. A tree with no `bin/dreamvm` has the old owned
+/// shape and is migrated. In an existing current layout, a regular `bin/erl`
+/// is removed only when its bytes match the binary being installed. Other
+/// regular files remain a hard error in `dreamvm link`.
+fn prepare_legacy_compat_entries(
+    bin_dir: &Path,
+    dreamvm: &Path,
+    legacy_layout: bool,
+) -> Result<(), String> {
+    let legacy_erl = bin_dir.join("erl");
+    if legacy_erl.is_file() && !legacy_erl.is_symlink() {
+        // Before `bin/dreamvm` existed, this installer owned a regular
+        // `bin/erl` containing the DREAM binary. Remove that known legacy
+        // shape even across version upgrades; otherwise remove a regular file
+        // only when it is byte-identical to the binary just installed.
+        if legacy_layout || files_equal(&legacy_erl, dreamvm)? {
+            fs::remove_file(&legacy_erl).map_err(|e| {
+                format!(
+                    "cannot remove legacy DREAM binary {}: {e}",
+                    legacy_erl.display()
+                )
+            })?;
+        }
+    }
+
+    // These helpers were never DREAM entry points. Remove only symlinks made
+    // by the former best-effort system-tool graft; preserve regular files.
+    for name in ["run_erl", "to_erl", "erl_call"] {
+        let path = bin_dir.join(name);
+        if path
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_symlink())
+        {
+            fs::remove_file(&path)
+                .map_err(|e| format!("cannot remove legacy symlink {}: {e}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn files_equal(left: &Path, right: &Path) -> Result<bool, String> {
+    let left_meta =
+        fs::metadata(left).map_err(|e| format!("cannot stat {}: {e}", left.display()))?;
+    let right_meta =
+        fs::metadata(right).map_err(|e| format!("cannot stat {}: {e}", right.display()))?;
+    if left_meta.len() != right_meta.len() {
+        return Ok(false);
+    }
+    let left_bytes = fs::read(left).map_err(|e| format!("cannot read {}: {e}", left.display()))?;
+    let right_bytes =
+        fs::read(right).map_err(|e| format!("cannot read {}: {e}", right.display()))?;
+    Ok(left_bytes == right_bytes)
+}
+
+/// Delegate compatibility-link creation to the installed executable. This
+/// makes `dreamvm-cli::link_cmd::COMPAT_BASENAMES` the sole basename list.
+fn install_compat_links(dreamvm: &Path, bin_dir: &Path) -> Result<(), String> {
+    let status = Command::new(dreamvm)
+        .args(["link", "--force"])
+        .arg(bin_dir)
+        .status()
+        .map_err(|e| format!("cannot run {} link: {e}", dreamvm.display()))?;
+    if !status.success() {
+        return Err(format!(
+            "{} link failed with status {status}",
+            dreamvm.display()
+        ));
+    }
     Ok(())
 }
 
@@ -526,24 +591,6 @@ fn extract_json_string(json: &str, key: &str) -> Result<String, String> {
     Ok(result)
 }
 
-/// Find a tool by name on PATH using `which`.
-fn find_system_tool(name: &str) -> Result<PathBuf, String> {
-    let output = Command::new("which")
-        .arg(name)
-        .output()
-        .map_err(|e| format!("which {name} failed: {e}"))?;
-
-    if !output.status.success() {
-        return Err(format!("{name} not found on PATH"));
-    }
-
-    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if path.is_empty() {
-        return Err(format!("{name} not found on PATH"));
-    }
-    Ok(PathBuf::from(path))
-}
-
 /// Create a symlink at `dst` pointing to `target`.
 ///
 /// Removes an existing file/symlink at `dst` first so re-installs are
@@ -577,6 +624,41 @@ fn set_executable(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_hybrid_entries_are_removed_without_touching_regular_helpers() {
+        let root = tempfile::TempDir::new().expect("temp install root");
+        let bin = root.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        let dreamvm = bin.join("dreamvm");
+        fs::write(&dreamvm, b"new dreamvm").unwrap();
+        fs::write(bin.join("erl"), b"old dreamvm").unwrap();
+        std::os::unix::fs::symlink("/system/run_erl", bin.join("run_erl")).unwrap();
+        fs::write(bin.join("to_erl"), b"operator-owned helper").unwrap();
+
+        prepare_legacy_compat_entries(&bin, &dreamvm, true).unwrap();
+
+        assert!(!bin.join("erl").exists());
+        assert!(bin.join("run_erl").symlink_metadata().is_err());
+        assert_eq!(
+            fs::read(bin.join("to_erl")).unwrap(),
+            b"operator-owned helper"
+        );
+    }
+
+    #[test]
+    fn current_layout_preserves_a_different_regular_erl() {
+        let root = tempfile::TempDir::new().expect("temp install root");
+        let bin = root.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        let dreamvm = bin.join("dreamvm");
+        fs::write(&dreamvm, b"dreamvm").unwrap();
+        fs::write(bin.join("erl"), b"operator-owned erl").unwrap();
+
+        prepare_legacy_compat_entries(&bin, &dreamvm, false).unwrap();
+
+        assert_eq!(fs::read(bin.join("erl")).unwrap(), b"operator-owned erl");
+    }
 
     // --- parse_mise_otp_version ---
 

@@ -145,8 +145,8 @@ Reporting + lifecycle:
   unconditionally; `--keep-current` is an accepted no-op retained for
   recipe compatibility. `--dry-run` previews without acting.
 - `install` -- produce the OTP-compatible DREAM install tree under
-  `~/.local/share/dream/<vsn>/` (bin/erl, bin/erlc symlink, bin/epmd
-  shim, erts-<vsn>/bin symlinks, releases/<vsn>/OTP_VERSION). Requires
+  `~/.local/share/dream/<vsn>/` (`bin/dreamvm`, DREAM compatibility links,
+  an external-EPMD shim, erts links, and OTP_VERSION). Requires
   a prior `cargo build --release -p dreamvm-cli`.
 - `preflight` -- the full local CI sweep that `just preflight`
   delegates to: `fmt --check`, `build`, `clippy -D warnings`,

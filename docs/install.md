@@ -114,8 +114,13 @@ prints the exact root. It creates the `bin/`, `erts-*/bin/`, and `releases/`
 paths expected by OTP release scripts. Use `--prefix <dir>` or `--vsn <value>`
 to override the defaults.
 
-This installer is for release-layout testing. It still uses selected tools
-from the pinned OTP installation when building the tree.
+This installer is for release-layout testing. It installs `bin/dreamvm` and
+uses `dreamvm link` for every compatibility command DREAM implements, so
+`erlc`, `escript`, `dialyzer`, and the Elixir tools run on DREAM rather than a
+system BEAM. `run_erl`, `to_erl`, and `erl_call` are not installed because
+DREAM does not implement those standalone helpers yet. The `epmd` entry is an
+external-daemon compatibility shim; DREAM nodes can use their embedded EPMD
+without it.
 
 ## Add application code
 

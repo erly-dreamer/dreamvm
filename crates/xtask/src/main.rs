@@ -154,8 +154,8 @@
 //!   merged-into-main detection (zero unmerged commits). Optional TTL mode via
 //!   `--ttl-days N`. Always safe to run with `--dry-run` first.
 //! - `install`              -- produce the OTP-compatible DREAM install tree
-//!   under `~/.local/share/dream/<vsn>/` (bin/erl, bin/erlc symlink, bin/epmd
-//!   shim, erts-<vsn>/bin/ symlinks, releases/<vsn>/OTP_VERSION). Requires a
+//!   under `~/.local/share/dream/<vsn>/` (`bin/dreamvm`, DREAM compatibility
+//!   links, an external-EPMD shim, erts links, and OTP_VERSION). Requires a
 //!   prior `cargo build --release -p dreamvm-cli`. Options: `--prefix <DIR>`
 //!   (default `~/.local/share/dream`) and `--vsn <VERSION>` (default from
 //!   workspace `Cargo.toml`). See `scripts/epmd_shim.sh` and

@@ -1,11 +1,10 @@
 #!/bin/sh
-# epmd_shim.sh -- pass-through to the system epmd binary.
+# epmd_shim.sh -- pass through to an external epmd binary.
 #
 # DREAM's install layout places this script at $ROOTDIR/bin/epmd so that
 # OTP boot scripts and tools that call `epmd` directly (e.g. `epmd -names`,
-# `epmd -port 4369`) continue to work. DREAM itself registers with the
-# system epmd via erly-epmd-tokio; this shim ensures the binary is
-# reachable at the OTP-standard FHS path.
+# `epmd -port 4369`) can use an externally installed daemon. DREAM nodes may
+# instead use the embedded EPMD selected by their node configuration.
 #
 # The system epmd is resolved at runtime via $PATH or the well-known
 # OTP install path. If neither is found the script exits 1 with a
@@ -16,9 +15,15 @@ if [ -n "$ERL_EPMD_PATH" ] && [ -x "$ERL_EPMD_PATH" ]; then
     exec "$ERL_EPMD_PATH" "$@"
 fi
 
-# Try PATH first (mise / asdf / system installs all place epmd on PATH).
+# Try PATH first, but do not resolve this shim back to itself when its install
+# directory is at the front of PATH.
 if command -v epmd >/dev/null 2>&1; then
-    exec epmd "$@"
+    CANDIDATE=$(command -v epmd)
+    SELF=$(readlink -f "$0" 2>/dev/null || printf '%s\n' "$0")
+    RESOLVED=$(readlink -f "$CANDIDATE" 2>/dev/null || printf '%s\n' "$CANDIDATE")
+    if [ "$RESOLVED" != "$SELF" ]; then
+        exec "$CANDIDATE" "$@"
+    fi
 fi
 
 # Fallback: well-known mise per-user install path.  We look for the most
@@ -34,5 +39,5 @@ if [ -d "$MISE_ERLANG_BASE" ]; then
     fi
 fi
 
-echo "epmd_shim: cannot locate system epmd. Install OTP or set ERL_EPMD_PATH." >&2
+echo "epmd: no external epmd found; install OTP or set ERL_EPMD_PATH" >&2
 exit 1
