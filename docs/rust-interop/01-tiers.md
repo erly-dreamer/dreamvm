@@ -1,57 +1,59 @@
-# Where Rust code runs
+# Choose where Rust code runs
 
-DREAM can call a Rust function inside a BEAM process, or give Rust code a
-process of its own. Choose a process home for each kind of work: a typed service
-for request/reply state, a Tokio task for async libraries, an OS thread for
-blocking code, or a scheduler fiber for straight-line receive loops.
+Rust code can run as part of a BEAM function call or as a process with its own
+pid and mailbox. Use a BIF for short work that belongs to its caller. Give the
+Rust code a process when it needs state, a receive loop, independent failure,
+or supervision.
 
-If you are new to the BEAM process model, start with
-[Coming from Rust](11-coming-from-rust.md). The runnable
-[`process-homes` example](../../examples/process-homes/) shows the three bare
-process homes in one supervision tree.
+The runnable [`native-counter`](../../examples/native-counter/) and
+[`process-homes`](../../examples/process-homes/) examples cover the public
+facade described here.
 
-## Inline calls are not processes
+## Pick the smallest suitable home
 
-A BIF is Rust code called while a BEAM process is running. It uses that
-process's reductions, heap, and failure context; it does not receive a new pid
-or mailbox.
-
-`#[bif]` supports two dispatch shapes:
-
-- A synchronous function receives terms and returns a term or exception. Pure
-  functions use the bare entry and do not construct an `Env`.
-- An outcome-aware entry can use `BifEnv`, raise, or return a trap for work that
-  completes later. `NativeOutcome` is the interpreter's dispatch protocol, not
-  an application-facing process API.
-
-`BifEnv` is deliberately non-suspending. A BIF that waits must return a trap so
-the dispatcher can run another process; it must not park the scheduler thread.
-See [Environment and suspension](03-env-and-suspend.md) for the capability and
-borrowing rules.
-
-Use an inline call for a small operation that naturally belongs to its caller.
-Use a process when the Rust code needs its own state, mailbox, lifecycle, or
-supervision relationship.
-
-## Choose a process home
-
-| API | Runs on | Good fit | Main constraint |
+| Choose | Runs on | Use it when | Keep in mind |
 | --- | --- | --- | --- |
-| `TypedGenServer` | Tokio host task | Stateful request/reply services | Callback-shaped lifecycle |
-| `ProcessSpec::async_task` | Tokio task | Async I/O and async Rust libraries | The body is async |
-| `ProcessSpec::thread` | Dedicated OS thread | Blocking libraries, FFI, thread-affine state | Concurrent processes are capped |
-| `ProcessSpec::fiber` | VM scheduler on a coroutine stack | Sequential, blocking-looking mailbox loops | Experimental and pinned to one scheduler |
+| Normal `#[bif]` | The caller's VM scheduler | A short operation belongs inside a BEAM module API | It has no separate pid or mailbox and must not block |
+| Dirty `#[bif]` | DREAM's blocking pool during normal VM dispatch | One BIF call performs bounded CPU-heavy or blocking work | Arguments must be owned and cancellation is cooperative |
+| `TypedGenServer` | A Tokio host task | A long-lived service owns state and handles typed calls, casts, or info messages | Callbacks are synchronous and follow the gen_server lifecycle |
+| `ProcessSpec::async_task` | A Tokio task | The implementation uses async Rust libraries or async I/O | Use `.await`; do not call blocking `Node` methods |
+| `ProcessSpec::thread` | A dedicated OS thread | A library blocks, requires thread affinity, or owns blocking FFI state | Each live process consumes one configured thread permit |
+| `ProcessSpec::fiber` | A coroutine stack on the VM scheduler | A receive loop benefits from straight-line, blocking-looking control flow | Fiber waits cooperate; ordinary blocking calls still block the scheduler |
 
-These processes all receive ordinary BEAM pids and mailboxes. Links, monitors,
-registered names, exit reasons, and supervisor relationships use the same
-process table as BEAM code. Their authoring and scheduling APIs differ, and a
-typed service has gen_server callbacks that the bare homes do not.
+The last four choices create ordinary BEAM processes. They receive pids and
+mailboxes and participate in links, monitors, registered names, exits, and
+supervision. Their execution homes differ; their BEAM-visible identities do
+not.
 
-### Typed services
+## Keep caller-owned work in a BIF
 
-Start with `TypedGenServer` when the work looks like a service with state and a
-request protocol. Each request type declares its reply, and each
-`HandleCall<Request>` implementation updates the service state:
+`#[bif]` exposes Rust code through a BEAM module and function. A normal BIF
+runs in the calling BEAM process, using that process's reductions and failure
+context. It is not a new process.
+
+A normal BIF receives raw `Term` values and returns a term or exception. Add
+`wants_env = true` and an `&mut dyn EnvOps` argument when the function needs
+non-suspending effects such as sending a message, reading its pid, or arming a
+timer. This environment cannot wait. A normal BIF must not perform blocking
+I/O, wait on a lock or condition variable, or call `Handle::block_on`.
+
+For longer native work tied to one BIF call, use `schedule = "dirty_cpu"` or
+`schedule = "dirty_io"`. During normal VM dispatch, the generated wrapper
+decodes its arguments into owned values, returns control to the scheduler, and
+passes a `CancelToken` to the work. Check that token at useful boundaries;
+DREAM cannot forcibly stop arbitrary Rust or FFI code.
+
+See [Environment and suspension](03-env-and-suspend.md) for BIF signatures,
+dirty scheduling, and term ownership. The
+[`native-sdk` external consumer](../../tests/external-consumers/native-sdk/src/lib.rs)
+compiles normal, environment-aware, and dirty BIFs using only
+`dreamvm-native`.
+
+## Start with a typed service for state
+
+`TypedGenServer` is the usual home for a stateful request/reply service. Each
+request declares its reply type, and the service implements one
+`HandleCall<Request>` per request:
 
 ```rust
 impl TypedGenServer for Counter {
@@ -70,29 +72,35 @@ impl HandleCall<Increment> for Counter {
         TypedCallReply::Reply(Count { value: self.value })
     }
 }
+```
 
+Spawn the service from a `Node` and call through the VM-scoped handle:
+
+```rust
 let counter = node.spawn_typed_gen_server(name, Counter { value: 0 })?;
 let count = counter.call_blocking(Increment { by: 1 })?;
 ```
 
-The complete, compiled version is in
-[`examples/native-counter`](../../examples/native-counter/). Use the lower-level
-`host::GenServer` API when a service needs direct `EtfTerm`, gen_call envelope,
-or system-message access.
+The complete program in
+[`examples/native-counter`](../../examples/native-counter/) compiles and runs
+without an OTP code path. The
+[`supervised-counter`](../../examples/supervised-counter/) example uses the
+same typed-service API from Elixir and lets an Elixir supervisor restart it.
 
-A typed service runs outside the scheduler thread on DREAM's Tokio runtime. It
-still has a scheduler-owned pid and mailbox; effects cross back through the
-host-runtime bridge. It provides the gen_server lifecycle, including typed
-calls, casts and info messages, timeouts, system messages, and termination.
+Typed callbacks run synchronously on the service's Tokio drive task. Keep them
+bounded. Use an async process when a callback would need to await, or move a
+blocking integration to a thread process. The lower-level `host::GenServer`
+surface is for runtime hosts that need raw `EtfTerm`, gen_call envelopes, or
+system-message access.
 
-### Async tasks
+## Use an async process for async Rust
 
-Use `ProcessSpec::async_task` when the implementation already uses async Rust:
+`ProcessSpec::async_task` accepts an async body. Its mailbox receive is an
+ordinary await, so waiting does not occupy the VM scheduler:
 
 ```rust
 let spec = ProcessSpec::async_task(name, move |mut ctx| async move {
     while let Some(delivery) = ctx.recv::<Command>().await {
-        // Handle the message and await other async work.
         handle(delivery).await?;
     }
     Ok(())
@@ -101,18 +109,17 @@ let spec = ProcessSpec::async_task(name, move |mut ctx| async move {
 let worker = node.spawn_process(spec)?;
 ```
 
-The body is a Tokio task. Waiting on `ctx.recv().await` or another async
-operation does not occupy the VM scheduler thread. Call `ctx.ready()` when
-initialization completes before the first receive; otherwise the first receive
-acknowledges readiness.
+Call `ctx.ready()` after initialization when the body does work before its
+first receive. Otherwise, the first receive acknowledges that initialization
+completed. Compose receive timeouts with `tokio::time::timeout`.
 
-DREAM does not replace Tokio. `Dream` creates a Tokio runtime by default, or
-`DreamConfig::tokio_handle` lets an application lend an existing runtime. A
-lent runtime must outlive the `Dream` instance.
+DREAM uses Tokio rather than replacing it. By default, each `Dream` owns a
+Tokio runtime. An async application can lend its runtime with
+`DreamConfig::tokio_handle`; the lent runtime must outlive the VM.
 
-### OS threads
+## Use a bounded thread for blocking work
 
-Use `ProcessSpec::thread` for APIs that really block:
+`ProcessSpec::thread` gives a blocking integration its own OS thread:
 
 ```rust
 let spec = ProcessSpec::thread(name, move |mut ctx| {
@@ -126,19 +133,18 @@ let spec = ProcessSpec::thread(name, move |mut ctx| {
 let worker = node.spawn_process(spec)?;
 ```
 
-Each live thread-home process owns an OS thread. Configure the admission limit
-with `DreamConfig::thread_ceiling`. Once that many thread processes are live,
-another spawn returns `SpawnProcessError::PoolSaturated`; it is not queued and
-DREAM does not create an unbounded fallback thread.
+`ThreadCtx::recv` blocks that process's thread. `recv_timeout` provides a
+bounded wait. Blocking `Node` call, send, and eval methods also belong on an
+ordinary OS thread.
 
-Thread bodies use blocking mailbox methods such as `recv` and `recv_timeout`.
-The `Node` handle also provides blocking call and eval variants for code already
-running on a blocking thread.
+Each live thread process consumes one permit from
+`DreamConfig::thread_ceiling`. A spawn past the ceiling returns
+`SpawnProcessError::PoolSaturated`; DREAM neither queues the process nor
+creates an unbounded fallback thread.
 
-### Scheduler fibers
+## Use a fiber for scheduler-coupled control flow
 
-Use `ProcessSpec::fiber` for a small, sequential loop that benefits from
-blocking-looking control flow:
+`ProcessSpec::fiber` runs a sequential body on a VM-owned coroutine stack:
 
 ```rust
 let spec = ProcessSpec::fiber(name, move |fiber| {
@@ -155,33 +161,78 @@ let spec = ProcessSpec::fiber(name, move |fiber| {
 let worker = node.spawn_process(spec)?;
 ```
 
-The body runs on a VM-owned coroutine stack. `Fiber` operations such as
-`recv`, `recv_for`, `sleep`, `send`, and `call` cooperate with the scheduler;
-a wait parks the fiber and lets another process run. An ordinary blocking
-system call does not cooperate and would block that scheduler, so move such
-work to a thread process. Async libraries usually belong in an async process.
+`Fiber` methods such as `recv`, `recv_for`, `sleep`, `send`, and `call` park
+the coroutine and let the scheduler run another process. A blocking system
+call, `std::thread::sleep`, or blocking FFI call does not cooperate and blocks
+the scheduler. Put that work on a thread process; use an async process for an
+async library.
 
-Fibers are pinned to the scheduler thread that first polls them. This permits
-ordinary `!Send` locals inside the body, but the stack cannot migrate for load
-balancing. Polling and dropping on the wrong thread are rejected by runtime
-checks.
+Fibers are experimental. Each fiber is pinned to the scheduler thread that
+first polls it and uses a finite stack, which defaults to 1 MiB. The stack
+cannot migrate for load balancing. Size it for recursion and large frames, and
+keep values that cross a fiber wait owned. See
+[Environment and suspension](03-env-and-suspend.md) for the ownership rules
+and [Known interop issues](known-issues.md) for the current effect-surface
+gaps.
 
-Fiber stacks are finite. The default is 1 MiB, and `stack_size` is available
-only on fiber specs. Size it for recursion and large stack frames rather than
-treating it as a growable task stack.
+## Understand startup and runtime ownership
 
-Messages returned by fiber receive operations own detached storage. Do not
-carry a borrowed process-heap term across a suspension; detach it as an
-`OwnedTerm` first. The API and lifetimes enforce the common cases. The detailed
-rules and the current experimental limitations live in
-[Environment and suspension](03-env-and-suspend.md) and the
-[`dreamvm-fiber` scope](../crates/dreamvm-fiber.md).
+The smallest Rust-only VM is explicit:
 
-## Supervise bare process homes
+```rust
+let dream = Dream::start(DreamConfig::new())?;
+let node = dream.node();
+```
 
-`Child::process` accepts a factory because each restart needs a fresh
-`ProcessSpec` and a fresh `FnOnce` body. Start the tree through the same `Node`
-used for other process operations:
+`DreamConfig::new()` starts one local scheduler with an empty BEAM code path.
+It does not implicitly install OTP, Elixir, distribution, EPMD, or signal
+handling. Typed services, async processes, thread processes, fibers, and
+Rust-authored supervisors work in this configuration. Add a `RuntimeBundle` or
+an `erl_libs` code path only when the application needs BEAM modules.
+
+This runtime-content choice does not yet remove the unused interpreter and OTP
+support code from the compiled Rust dependency graph. See
+[Known limitations](../known-limitations.md) when executable size matters.
+
+The execution resources belong to the `Dream` instance:
+
+- the VM owns its scheduler thread and process table;
+- typed services and async processes use the configured Tokio runtime;
+- thread processes use dedicated, admission-controlled OS threads;
+- fibers run on the VM scheduler.
+
+`Dream::start`, `Node::spawn_*`, `Node::spawn_supervisor`, `Dream::stop`, and
+the `Node::*_blocking` methods wait on OS threads. Do not call them on a Tokio
+worker. Use async `Node` operations where available and move blocking setup or
+shutdown to `tokio::task::spawn_blocking`. The
+[embedding guide](14-embedding.md) shows both owned and lent Tokio runtimes.
+
+## Plan process shutdown explicitly
+
+A `ProcessHandle` is a VM-scoped routing handle, not an ownership guard.
+Dropping it does not stop the process. A process normally stops by returning
+from its body, returning a stop action from a typed callback, receiving an
+application stop message, following a link, or participating in VM shutdown.
+Supervisors apply their restart policy to the resulting exit reason.
+
+Cancellation depends on the home:
+
+- a killed fiber is unwound and dropped on its scheduler thread;
+- async and thread processes learn that their pid was torn down when mailbox
+  receive returns `None`, and their bodies must then return promptly;
+- DREAM cannot interrupt a thread blocked inside arbitrary Rust or FFI code;
+- dropping a pending `Node::call` future cancels the caller's wait, not the
+  target process;
+- dirty BIF cancellation only sets its `CancelToken`.
+
+Call `Dream::stop` for bounded graceful shutdown. Dropping `Dream` performs
+immediate teardown instead. [Failures, exits, and cancellation](05-lifecycle.md)
+covers init acknowledgement, timeouts, panics, links, and restart behavior.
+
+## Supervise long-lived process homes
+
+Use `Child::process` for async, thread, or fiber children. It accepts a factory
+because every restart needs a fresh `ProcessSpec` and a fresh `FnOnce` body:
 
 ```rust
 let child = Child::process(worker_id, move || {
@@ -197,36 +248,10 @@ let supervisor = node.spawn_supervisor(
 )?;
 ```
 
-`Node::spawn_supervisor` returns a VM-scoped `ProcessHandle`. Async, thread, and
-fiber children use the same `Child::process` constructor; the factory's return
-type selects the home. The process-homes example exercises restart, linked
-exits, `trap_exit`, and thread admission through this public API.
+`Node::spawn_supervisor` returns a VM-scoped `ProcessHandle`. The
+[`process-homes`](../../examples/process-homes/) test exercises all three bare
+homes, a linked exit, a supervisor restart, thread admission, and a no-OTP
+runtime through this public API.
 
-See [Lifecycle and supervision](05-lifecycle.md) for initialization, exit
-reasons, panic handling, and restart policy.
-
-## The VM-internal specialist
-
-DREAM also needs a narrow path for VM adapters whose mailbox work must be
-driven directly by the scheduler. Architecture documents call this role the
-in-scheduler `NativeProcess` specialist. It is not a public
-`dreamvm-native` process home today: the current implementation uses the
-internal `RustProcess` and `DriveRustProcess` traits for runtime hosts.
-
-Application services should use `TypedGenServer` or a `ProcessSpec` home. A
-public specialist API would need explicit reduction accounting, non-blocking
-callbacks, and a concrete use case; it should not become a second gen_server
-layer.
-
-## A practical default
-
-- Choose `TypedGenServer` for a long-lived stateful service.
-- Choose `async_task` when the library and control flow are async.
-- Choose `thread` when the library blocks or requires thread affinity.
-- Choose `fiber` when straight-line mailbox code matters and its experimental,
-  pinned-stack contract is acceptable.
-- Keep short caller-owned operations inline as BIFs.
-
-Measure before moving a hot path between homes. The homes have different
-scheduling and message-crossing costs; [Performance](15-performance.md) owns
-the measurement guidance rather than this selection guide.
+Measure an application workload before moving a hot path between homes. See
+[Performance](15-performance.md) for the costs each boundary introduces.

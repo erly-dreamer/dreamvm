@@ -61,13 +61,11 @@ charging, and inline `apply`. These operations complete while the calling BEAM
 process owns the scheduler slot. Arming a timer does not suspend the BIF; it
 returns a reference immediately and the timer sends a message later.
 
-This is not yet a one-dependency application surface. `dreamvm-native` does
-not reexport `EnvOps` or the `#[bif]` macro. Application crates can declare
-their `load_nif/2` interception with `register_nif_interception!`, but writing
-the BIF still requires direct component-crate dependencies. Application code
-that wants the supported one-dependency facade should use a native process
-home for now. The [interop issue register](known-issues.md) tracks the missing
-authoring facade.
+`dreamvm-native` reexports `#[bif]`, `EnvOps`, the term and exception types,
+dirty-work cancellation, and NIF interception through its one-dependency
+facade. The
+[`native-sdk` external consumer](../../tests/external-consumers/native-sdk/src/lib.rs)
+compiles regular, environment-aware, and dirty BIFs through that facade.
 
 The concrete type underneath this erased facade is
 `Env<'e, 'a, Proc, NoSuspend>`, also named `BifEnv`. `NoSuspend` is one of two
