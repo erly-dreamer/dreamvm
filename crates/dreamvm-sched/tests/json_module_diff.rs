@@ -44,19 +44,15 @@ use dreamvm_term::Term;
 // Harness (mirrors stdlib_autoload_smoke.rs)
 // ---------------------------------------------------------------------------
 
-/// Locate the `mise`-pinned OTP 29.0.1 `erlc`.
+/// Locate `erlc` in the OTP installation selected by `dreamvm-test`.
 fn erlc_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let erlc = Path::new(&home)
-        .join(".local/share/mise/installs/erlang/29.0.1/bin/erlc")
-        .to_path_buf();
+    let erlc = dreamvm_test::otp_root().ok()?.join("bin/erlc");
     erlc.is_file().then_some(erlc)
 }
 
-/// Locate the OTP 29.0.1 stdlib ebin directory (where `json.beam` lives).
+/// Locate the selected OTP installation's stdlib ebin directory.
 fn stdlib_ebin() -> PathBuf {
-    let home = std::env::var("HOME").expect("HOME must be set");
-    PathBuf::from(home).join(".local/share/mise/installs/erlang/29.0.1/lib/stdlib-8.0/ebin")
+    dreamvm_test::otp_app_ebin("stdlib").expect("OTP stdlib must be installed")
 }
 
 /// Atom-lowering adapter for the scheduler's own atom table.

@@ -49,12 +49,15 @@ erly-epmd-tokio = { workspace = true }
 # supervised host process driven through the scheduler's RustProcessHost.
 dreamvm-bif-pg = { path = "../dreamvm-bif-pg" }
 dreamvm-rust-process = { path = "../dreamvm-rust-process" }
-# v0.7 custom-epmd_module differential test: build a real Scheduler, load a
-# real my_epmd.beam compiled by the pinned OTP, and drive listen/connect while
-# pumping the scheduler so the epmd callbacks resolve on the VM.
+# Custom epmd_module integration test: build a real Scheduler, load a
+# my_epmd.beam produced by DREAM's hosted OTP compiler, and drive
+# listen/connect while pumping the scheduler so callbacks resolve on the VM.
 dreamvm-ir = { path = "../dreamvm-ir" }
 dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
+# Hosts the OTP compiler for the custom epmd_module test. Compiler output is
+# setup here; callback dispatch and distribution behavior are the subject.
+dreamvm-test = { path = "../dreamvm-test" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
 [lints]

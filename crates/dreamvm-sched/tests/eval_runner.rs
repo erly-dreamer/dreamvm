@@ -36,8 +36,7 @@ use erly_symbols::Atom;
 use tokio::sync::oneshot;
 
 fn erlc_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let erlc = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1/bin/erlc");
+    let erlc = dreamvm_test::otp_root().ok()?.join("bin/erlc");
     erlc.is_file().then_some(erlc)
 }
 

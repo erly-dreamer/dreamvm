@@ -651,6 +651,9 @@ Dev-dependencies:
 - `dreamvm-bif-pg`, `dreamvm-rust-process` (dev-deps, v0.5 C7) -- the pg host
   <-> node wiring test: host-side BIF dispatch + the supervised host process
   driven through the scheduler's `RustProcessHost`.
+- `dreamvm-test` (dev-dep) -- hosts the OTP compiler used to build the small
+  custom `epmd_module` callback in its integration test. The compiler output
+  is test setup; distribution callback behavior is the subject.
 
 ## Open questions
 

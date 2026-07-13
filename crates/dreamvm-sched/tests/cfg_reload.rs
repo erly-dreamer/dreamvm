@@ -61,10 +61,8 @@ fn atom(s: &str) -> Atom {
 
 /// OTP 29.0.1 install root. Returns `None` when not installed -- the calling
 /// test prints a skip notice and returns cleanly.
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
+fn otp_root() -> Option<PathBuf> {
+    dreamvm_test::otp_root().ok()
 }
 
 /// Collect all `<app>-<vsn>/ebin` directories under `<otp_root>/lib/`.
@@ -219,11 +217,8 @@ fn run_cfg_reload_driver(otp_root: &Path) -> Term {
 /// auto-load path is not available).
 #[test]
 fn cfg_reload_driver_returns_pass() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!(
-            "SKIP cfg_reload_driver_returns_pass: OTP 29.0.1 not installed at \
-             ~/.local/share/mise/installs/erlang/29.0.1"
-        );
+    let Some(otp_root) = otp_root() else {
+        eprintln!("SKIP cfg_reload_driver_returns_pass: no OTP installation available");
         return;
     };
 
@@ -358,10 +353,9 @@ fn run_cfg_reload_driver_v2(otp_root: &Path) -> Term {
 /// Skip when OTP 29.0.1 ebin is not installed.
 #[test]
 fn cfg_reload_callback_invoked_with_correct_diff() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = otp_root() else {
         eprintln!(
-            "SKIP cfg_reload_callback_invoked_with_correct_diff: OTP 29.0.1 not installed at \
-             ~/.local/share/mise/installs/erlang/29.0.1"
+            "SKIP cfg_reload_callback_invoked_with_correct_diff: no OTP installation available"
         );
         return;
     };

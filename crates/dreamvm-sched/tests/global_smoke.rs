@@ -92,24 +92,23 @@ use dreamvm_term::{ReprView, Term};
 // Shared helpers
 // ---------------------------------------------------------------------------
 
-/// OTP 29.0.1 kernel ebin directory.
+fn otp_app_ebin(app: &str) -> PathBuf {
+    dreamvm_test::otp_app_ebin(app).expect("required OTP application must be installed")
+}
+
+/// OTP kernel ebin directory.
 fn kernel_ebin() -> PathBuf {
-    let home = std::env::var("HOME").expect("HOME must be set");
-    PathBuf::from(home).join(".local/share/mise/installs/erlang/29.0.1/lib/kernel-11.0.1/ebin")
+    otp_app_ebin("kernel")
 }
 
-/// OTP 29.0.1 stdlib ebin directory.
+/// OTP stdlib ebin directory.
 fn stdlib_ebin() -> PathBuf {
-    let home = std::env::var("HOME").expect("HOME must be set");
-    PathBuf::from(home).join(".local/share/mise/installs/erlang/29.0.1/lib/stdlib-8.0/ebin")
+    otp_app_ebin("stdlib")
 }
 
-/// OTP 29.0.1 erlc binary.
+/// `erlc` from the OTP installation selected by `dreamvm-test`.
 fn erlc_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let erlc = Path::new(&home)
-        .join(".local/share/mise/installs/erlang/29.0.1/bin/erlc")
-        .to_path_buf();
+    let erlc = dreamvm_test::otp_root().ok()?.join("bin/erlc");
     erlc.is_file().then_some(erlc)
 }
 

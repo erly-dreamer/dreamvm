@@ -163,6 +163,9 @@ corosensei = "0.3.4"
 dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-test-harness = { path = "../dreamvm-test-harness" }
+# Reuse the public OTP-root discovery rule in tests that must invoke the
+# reference compiler or inspect installed OTP application files.
+dreamvm-test = { path = "../dreamvm-test" }
 # v0.8 C2: the in-scheduler gen_call specialist proof (tests/gen_call_specialist.rs)
 # drives the messaging vocabulary (classify + ReplyTo wire) over the real A5
 # AwaitMailbox seam on a real Scheduler. Dev-dep only (layer-exempt).

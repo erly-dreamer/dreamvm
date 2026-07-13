@@ -200,10 +200,19 @@ the oracle format -- it is composition, not reimplementation.
 - **`pub use dreamvm_test_macro::test`** -- the `#[dreamvm_test::test]`
   attribute (above).
 
+- **`otp_root() -> Result<PathBuf, TestVmError>`** -- discovers the OTP
+  installation used by `with_otp`: `DREAM_OTP_ROOT` first, then the `erl` on
+  `PATH`. Tests that need an OTP resource outside the VM code-loading surface
+  can reuse the same discovery rule instead of assuming a tool-manager layout.
+
+- **`otp_app_ebin(app) -> Result<PathBuf, TestVmError>`** -- finds one
+  installed OTP application's `ebin` directory without embedding its version
+  in a test path.
+
 - **`pub enum TestVmError`** -- the facade's error type: `Vm(VmError)`,
   `Decode(String)` (a `FromTerm` shape mismatch from `Vm::decode`),
-  `NoOtpRoot`, `EmptyOtpRoot(PathBuf)`, and the oracle setup-error
-  variants (`OracleIo`, `OracleParse`, `OracleArg`). Implements
+  `NoOtpRoot`, `EmptyOtpRoot(PathBuf)`, `NoOtpApplication`, and the oracle
+  setup-error variants (`OracleIo`, `OracleParse`, `OracleArg`). Implements
   `std::error::Error` via `thiserror`.
 
 ## Out of scope

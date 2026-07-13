@@ -1197,8 +1197,9 @@ Async substrate:
 
 Dev-dependencies (test only):
 - `dreamvm-loader`, `dreamvm-test-fixtures`, `dreamvm-test-harness`,
-  `serde`, `toml` -- `.beam` fixtures, oracle loading, and TOML parsing
-  for the integration + oracle suites.
+  `dreamvm-test`, `serde`, `toml` -- `.beam` fixtures, oracle loading,
+  installed-OTP discovery, and TOML parsing for the integration and oracle
+  suites.
 
 ## Tests
 

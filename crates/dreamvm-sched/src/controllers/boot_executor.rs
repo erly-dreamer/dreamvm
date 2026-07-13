@@ -1567,11 +1567,9 @@ mod tests {
         );
     }
 
-    /// Locate the `mise`-pinned OTP `erlc`. Returns `None` when not installed --
-    /// the calling test skips cleanly (same idiom as `tests/boot_executor.rs`).
+    /// Locate `erlc` in the OTP installation selected by `dreamvm-test`.
     fn erlc_path() -> Option<PathBuf> {
-        let home = std::env::var_os("HOME")?;
-        let erlc = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1/bin/erlc");
+        let erlc = dreamvm_test::otp_root().ok()?.join("bin/erlc");
         erlc.is_file().then_some(erlc)
     }
 
@@ -1582,10 +1580,10 @@ mod tests {
     /// answers `{error, request}` -- a real `io:format` failure that a
     /// discard-the-reply io path would silently swallow.
     fn seed_otp_stdlib_code_path(sched: &Scheduler) {
-        let Some(home) = std::env::var_os("HOME") else {
+        let Ok(root) = dreamvm_test::otp_root() else {
             return;
         };
-        let lib = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1/lib");
+        let lib = root.join("lib");
         let Ok(entries) = std::fs::read_dir(&lib) else {
             return;
         };

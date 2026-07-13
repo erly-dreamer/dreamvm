@@ -6,7 +6,7 @@
 //! native-callback-into-BEAM boundary (`Scheduler::native_callback_handle`):
 //! `register_node/3` at `listen`, `address_please/3` + `port_please/2` at
 //! `connect`. This test stands up REAL `Scheduler`s, loads a REAL `my_epmd.beam`
-//! compiled by the `mise`-pinned OTP 29 `erlc`, and drives `listen` / `connect`
+//! compiled by DREAM's hosted OTP compiler, and drives `listen` / `connect`
 //! while pumping the scheduler so the callbacks resolve on the VM. Nothing is
 //! stubbed: real bytecode, real result routing, real dist sockets.
 //!
@@ -24,12 +24,10 @@
 //!   - negative: `register_node/3 -> {error, _}` aborts listen loud;
 //!     `port_please/2 -> noport` fails connect cleanly.
 //!
-//! Skips when the pinned `erlc` is absent (matches the repo's erlc-gated tests).
+//! Skips when no OTP installation is available to host the compiler modules.
 
 use std::future::Future;
 use std::net::{SocketAddr, TcpListener};
-use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -62,26 +60,6 @@ fn free_port() -> u16 {
         .port()
 }
 
-fn erlc_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let erlc = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1/bin/erlc");
-    erlc.is_file().then_some(erlc)
-}
-
-fn unique_tmpdir(tag: &str) -> PathBuf {
-    let mut p = std::env::temp_dir();
-    p.push(format!(
-        "dreamvm-custom-epmd-{tag}-{}-{:?}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&p).expect("mkdir");
-    p
-}
-
 struct TableLowerer<'a>(&'a AtomTable);
 impl AtomLowerer for TableLowerer<'_> {
     fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
@@ -89,26 +67,22 @@ impl AtomLowerer for TableLowerer<'_> {
     }
 }
 
-/// Compile `module.erl` (given source) with the pinned `erlc` and return the
-/// `.beam` bytes.
-fn compile(dir: &Path, erlc: &Path, module: &str, src: &str) -> Vec<u8> {
-    let erl = dir.join(format!("{module}.erl"));
-    std::fs::write(&erl, src).expect("write .erl");
-    let status = Command::new(erlc)
-        .arg("-o")
-        .arg(dir)
-        .arg(&erl)
-        .status()
-        .expect("spawn erlc");
-    assert!(status.success(), "erlc failed for {module}");
-    std::fs::read(dir.join(format!("{module}.beam"))).expect("read .beam")
+/// Compile the callback with DREAM's hosted OTP compiler. Compiler output is
+/// setup here, not the subject of the test, so an external `erlc` adds no
+/// independent coverage.
+fn compile(src: &str) -> Option<Vec<u8>> {
+    let mut vm = match dreamvm_test::Vm::with_otp() {
+        Ok(vm) => vm,
+        Err(dreamvm_test::TestVmError::NoOtpRoot) => return None,
+        Err(error) => panic!("prepare OTP compiler: {error}"),
+    };
+    Some(vm.compile_erl(src).expect("compile my_epmd").bytes)
 }
 
-/// Build a scheduler with `my_epmd` (from the given source) loaded.
-fn scheduler_with_module(dir: &Path, erlc: &Path, module: &str, src: &str) -> Scheduler {
-    let bytes = compile(dir, erlc, module, src);
+/// Build a scheduler with the compiled `my_epmd` module loaded.
+fn scheduler_with_module(bytes: &[u8]) -> Scheduler {
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
-    let repr = dreamvm_loader::parse_beam(&bytes).expect("parse .beam");
+    let repr = dreamvm_loader::parse_beam(bytes).expect("parse .beam");
     let lowered: DreamModule =
         lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower");
     sched.register_module(Arc::new(lowered));
@@ -164,20 +138,19 @@ fn node(name: &str, sched: &Scheduler) -> DreamNode {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn custom_epmd_module_drives_listen_register_and_a_connect_round_trip() {
-    let Some(erlc) = erlc_path() else {
-        eprintln!("skip: pinned erlc not installed");
-        return;
-    };
-    let dir = unique_tmpdir("roundtrip");
     // Pick a fresh OS-assigned free port so parallel test invocations do not
     // collide on a fixed port number (the previous PORT_BASE constant
     // collided intermittently under full-workspace parallel load).
     let port = free_port();
     let src = happy_epmd_src(port);
+    let Some(bytes) = tokio::task::block_in_place(|| compile(&src)) else {
+        eprintln!("skip: no OTP installation available");
+        return;
+    };
 
     // Two independent VMs (separate nodes), each with my_epmd loaded.
-    let mut sched_a = scheduler_with_module(&dir, &erlc, "my_epmd", &src);
-    let mut sched_b = scheduler_with_module(&dir, &erlc, "my_epmd", &src);
+    let mut sched_a = scheduler_with_module(&bytes);
+    let mut sched_b = scheduler_with_module(&bytes);
     let mut node_a = node("a@127.0.0.1", &sched_a);
     let mut node_b = node("b@127.0.0.1", &sched_b);
 
@@ -225,17 +198,10 @@ async fn custom_epmd_module_drives_listen_register_and_a_connect_round_trip() {
         "A's inbound handshake must advertise the register_node creation (42), \
          not the no-EPMD bind-time placeholder"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn register_node_error_aborts_listen_loud() {
-    let Some(erlc) = erlc_path() else {
-        eprintln!("skip: pinned erlc not installed");
-        return;
-    };
-    let dir = unique_tmpdir("reg-err");
     // register_node always errors -> listen must fail, not silently proceed.
     //
     // listen_port_please returns {ok, 0} (OS-assigned ephemeral port) instead
@@ -253,7 +219,11 @@ register_node(_Name, _Port, _Family) -> {error, already_registered}.
 address_please(_Name, _Host, _Family) -> {ok, {127,0,0,1}}.
 port_please(_Name, _Ip) -> {port, 0, 6}.
 ";
-    let mut sched = scheduler_with_module(&dir, &erlc, "my_epmd", src);
+    let Some(bytes) = tokio::task::block_in_place(|| compile(src)) else {
+        eprintln!("skip: no OTP installation available");
+        return;
+    };
+    let mut sched = scheduler_with_module(&bytes);
     let mut n = node("c@127.0.0.1", &sched);
 
     let res = drive(&mut sched, n.listen(SocketAddr::from(([127, 0, 0, 1], 0)))).await;
@@ -272,17 +242,10 @@ port_please(_Name, _Ip) -> {port, 0, 6}.
         }
         other => panic!("expected EpmdModuleCallbackFailed(register_node/3), got {other:?}"),
     }
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn port_please_noport_fails_connect_cleanly() {
-    let Some(erlc) = erlc_path() else {
-        eprintln!("skip: pinned erlc not installed");
-        return;
-    };
-    let dir = unique_tmpdir("noport");
     // address_please returns only the IP; port_please returns noport -> connect
     // fails cleanly (OTP ?shutdown(Node)), NOT a hang.
     let src = "-module(my_epmd).
@@ -292,7 +255,11 @@ register_node(_Name, _Port, _Family) -> {ok, 7}.
 address_please(_Name, _Host, _Family) -> {ok, {127,0,0,1}}.
 port_please(_Name, _Ip) -> noport.
 ";
-    let mut sched = scheduler_with_module(&dir, &erlc, "my_epmd", src);
+    let Some(bytes) = tokio::task::block_in_place(|| compile(src)) else {
+        eprintln!("skip: no OTP installation available");
+        return;
+    };
+    let mut sched = scheduler_with_module(&bytes);
     let mut n = node("d@127.0.0.1", &sched);
 
     let res = drive(&mut sched, n.connect("nosuch@127.0.0.1")).await;
@@ -306,6 +273,4 @@ port_please(_Name, _Ip) -> noport.
         }
         other => panic!("expected ConnectFailed(noport), got {other:?}"),
     }
-
-    let _ = std::fs::remove_dir_all(&dir);
 }

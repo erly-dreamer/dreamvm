@@ -87,6 +87,16 @@ pub enum TestVmError {
     #[error("OTP root {0} has no lib/*/ebin directories")]
     EmptyOtpRoot(PathBuf),
 
+    /// [`otp_app_ebin`] could not find the named application under the
+    /// selected OTP installation.
+    #[error("OTP application {app} is not installed under {root}")]
+    NoOtpApplication {
+        /// Application name, without a version suffix.
+        app: String,
+        /// Selected OTP installation root.
+        root: PathBuf,
+    },
+
     /// [`Vm::with_elixir`] found no Elixir install: `DREAM_ELIXIR_ROOT`
     /// is unset and no usable `elixir` answered on `PATH`. Match this variant to
     /// self-skip Elixir-dependent tests.
@@ -209,7 +219,7 @@ impl Vm {
     /// tree, or a `.boot` script -- to test against a *running* `gen_server`,
     /// start it inside your own test process.
     pub fn with_otp() -> Result<Self, TestVmError> {
-        let root = resolve_otp_root().ok_or(TestVmError::NoOtpRoot)?;
+        let root = otp_root()?;
         Self::with_otp_root(root)
     }
 
@@ -225,7 +235,7 @@ impl Vm {
     /// [`TestVmError::NoOtpRoot`] (no OTP) or [`TestVmError::NoElixirRoot`]
     /// (OTP but no Elixir). Match either to self-skip.
     pub fn with_elixir() -> Result<Self, TestVmError> {
-        let otp = resolve_otp_root().ok_or(TestVmError::NoOtpRoot)?;
+        let otp = otp_root()?;
         let elixir_libs = resolve_elixir_libs().ok_or(TestVmError::NoElixirRoot)?;
         // ERL_LIBS is a `:`-separated list of LIBRARY dirs (each holding
         // `<app>/ebin` children) -- the code server's own rule, so OTP and Elixir
@@ -633,15 +643,62 @@ pub fn replay(
 // OTP root discovery
 // ---------------------------------------------------------------------------
 
-/// Resolve an OTP root: `DREAM_OTP_ROOT` first, else the `erl` on `PATH`.
-fn resolve_otp_root() -> Option<PathBuf> {
+/// Find the OTP installation used by the test facade.
+///
+/// Discovery checks `DREAM_OTP_ROOT` first, then asks the `erl` on `PATH` for
+/// `code:root_dir()`. This is useful when a test needs an OTP resource that is
+/// outside [`Vm`]'s code-loading surface, such as an application data file or
+/// a reference-tool executable.
+///
+/// # Errors
+///
+/// Returns [`TestVmError::NoOtpRoot`] when neither source identifies a usable
+/// OTP installation.
+///
+/// **Experimental.** This helper may move before DREAM 1.0 as the test facade
+/// and bundled-toolchain APIs settle.
+pub fn otp_root() -> Result<PathBuf, TestVmError> {
     if let Ok(root) = std::env::var("DREAM_OTP_ROOT") {
         let path = PathBuf::from(root);
         if path.is_dir() {
-            return Some(path);
+            return Ok(path);
         }
     }
-    discover_otp_root_from_erl()
+    discover_otp_root_from_erl().ok_or(TestVmError::NoOtpRoot)
+}
+
+/// Find an OTP application's `ebin` directory.
+///
+/// `app` is the application name without a version suffix, such as `kernel`,
+/// `stdlib`, or `xmerl`. Both `<app>/ebin` and `<app>-<version>/ebin` layouts
+/// are accepted beneath the selected OTP root.
+///
+/// # Errors
+///
+/// Returns [`TestVmError::NoOtpRoot`] when no OTP installation is available,
+/// or [`TestVmError::NoOtpApplication`] when the named application is absent.
+///
+/// **Experimental.** This helper may move before DREAM 1.0 as the test facade
+/// and bundled-toolchain APIs settle.
+pub fn otp_app_ebin(app: &str) -> Result<PathBuf, TestVmError> {
+    let root = otp_root()?;
+    let lib = root.join("lib");
+    let ebin = std::fs::read_dir(&lib).ok().and_then(|entries| {
+        entries
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name == app || name.starts_with(&format!("{app}-")))
+                    && path.join("ebin").is_dir()
+            })
+            .map(|path| path.join("ebin"))
+    });
+    ebin.ok_or_else(|| TestVmError::NoOtpApplication {
+        app: app.to_owned(),
+        root,
+    })
 }
 
 /// Resolve Elixir's ERL_LIBS *library* dir (the parent of `elixir/ebin`):
