@@ -1,7 +1,8 @@
 //! v0.8 D3: the fiber tier's scheduler integration, against the REAL machinery.
 //!
-//! Mirrors the five proofs of `spikes/fiber-integration/fiber_trap_spike.rs`,
-//! but drives the production seams this increment built: the token-keyed
+//! Starts with the five proofs from `spikes/fiber-integration/fiber_trap_spike.rs`
+//! and keeps the later wake regressions beside them. It drives the production
+//! seams directly: the token-keyed
 //! bootstrap registry + synthetic `dreamvm_fiber:boot/1` entry
 //! (`dreamvm_sched::fiber`), the fiber-aware branch of `resume_completed_traps`
 //! (the ambient channel + `fiber_park` gating), and the shared trap-resolution
@@ -18,6 +19,9 @@
 //!   a `{rust_panic, Msg}` abnormal exit; the scheduler survives.
 //! - `fiber_recv_any_resolves_on_message_arrival`: a `MailboxAny` park resolved
 //!   by a real send (head-of-queue, bare term).
+//! - `in_slot_beam_send_resumes_the_fiber_instead_of_its_bytecode_tail`: a real
+//!   `.beam` sender wakes a long-lived fiber without scheduling its synthetic
+//!   return instruction.
 //! - `fiber_recv_refs_resolves_on_watched_reply`: a `MailboxRefs` park resolved
 //!   through the A5 machinery, with the `{ok, Msg}` wrap unwrapped at the boundary.
 
@@ -61,6 +65,32 @@ fn build_fiber_sched() -> (Scheduler, DreamModule) {
     let mut sched = Scheduler::new(atom_table, bif_table);
     sched.register_module(Arc::new(sibling.clone()));
     (sched, sibling)
+}
+
+/// A fiber scheduler plus a real `.beam` sender. `trace_events:send_msg/2`
+/// executes the ordinary `!` opcode inside a scheduler slot, exercising the
+/// in-slot wake drain rather than the host/table delivery path used by most
+/// fiber tests.
+fn build_fiber_sched_with_sender() -> (Scheduler, DreamModule, DreamModule) {
+    let bif_table = BifTable::new();
+    let atom_table = AtomTable::default();
+
+    let sibling_repr =
+        dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("fairness_balanced"))
+            .expect("parse fairness_balanced beam");
+    let sibling = lower(&sibling_repr, &TableLowerer(&atom_table), &bif_table)
+        .expect("lower fairness_balanced");
+
+    let sender_repr =
+        dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("trace_events"))
+            .expect("parse trace_events beam");
+    let sender =
+        lower(&sender_repr, &TableLowerer(&atom_table), &bif_table).expect("lower trace_events");
+
+    let mut sched = Scheduler::new(atom_table, bif_table);
+    sched.register_module(Arc::new(sibling.clone()));
+    sched.register_module(Arc::new(sender.clone()));
+    (sched, sibling, sender)
 }
 
 /// Spawn the CPU-bound `fairness_balanced:spin/1` sibling so the run queue stays
@@ -401,6 +431,111 @@ fn fiber_recv_any_resolves_on_message_arrival() {
                         if a.atom().as_str() == "hello_fiber"))
         }),
         "fiber receive trace event missing: {trace_events:?}"
+    );
+}
+
+#[test]
+fn in_slot_beam_send_resumes_the_fiber_instead_of_its_bytecode_tail() {
+    let (mut sched, sibling_mod, sender_mod) = build_fiber_sched_with_sender();
+    let _sibling = spawn_sibling(&mut sched, &sibling_mod, 4_000_000);
+
+    // Stay alive across the first message. The production doc watcher has this
+    // shape: receive, handle, and park on the next receive.
+    let coroutine = Coroutine::new(|yielder, ()| -> FiberOutcome {
+        assert!(matches!(channel::take_resume(), Resume::Start));
+        channel::record_desire(Desire::MailboxAny { deadline_ms: None });
+        yielder.suspend(());
+        assert!(matches!(channel::take_resume(), Resume::Message(_)));
+
+        channel::record_desire(Desire::MailboxAny { deadline_ms: None });
+        yielder.suspend(());
+        match channel::take_resume() {
+            Resume::Message(message) => Ok(message),
+            other => panic!("expected the second message, got {other:?}"),
+        }
+    });
+    let fiber_pid = spawn_fiber(
+        &mut sched,
+        FiberFuture::new(coroutine, "in_slot_receiver".into()),
+    );
+
+    for _ in 0..2_000 {
+        let _ = sched.run_one();
+        if sched
+            .process_table()
+            .get(&fiber_pid)
+            .is_some_and(|process| matches!(process.fiber_park(), Some(FiberPark::RecvAny { .. })))
+        {
+            break;
+        }
+    }
+    let _ = sched.run_one();
+    assert!(!sched.has_pollable_traps());
+
+    // Unlike `ProcessTable::deliver_routed`, this real BEAM function sends
+    // while its own interpreter slot is active. That routes the wake through
+    // `ProcessBifCtx::wakeups` and the scheduler's in-slot drain.
+    let send_msg = sched
+        .atom_table()
+        .intern("send_msg")
+        .expect("intern send_msg");
+    let sender_pid = sched.spawn(
+        sender_mod,
+        EntryPoint {
+            function: send_msg,
+            args: vec![
+                Term::pid(dreamvm_term::Pid::new(fiber_pid.clone())),
+                atom(b"first"),
+            ],
+        },
+        SpawnOpts::default(),
+    );
+
+    let mut sender_exited = false;
+    let mut fiber_exited = false;
+    for _ in 0..20_000 {
+        match sched.run_one() {
+            RunResult::Exited(pid, _, _) if pid == sender_pid => sender_exited = true,
+            RunResult::Exited(pid, _, _) if pid == fiber_pid => fiber_exited = true,
+            RunResult::Drained => std::thread::sleep(Duration::from_micros(100)),
+            _ => {}
+        }
+        if sender_exited {
+            break;
+        }
+    }
+
+    assert!(sender_exited, "the BEAM sender did not complete");
+
+    let mut second_park = false;
+    for _ in 0..2_000 {
+        match sched.run_one() {
+            RunResult::Exited(pid, _, _) if pid == fiber_pid => {
+                fiber_exited = true;
+                break;
+            }
+            RunResult::Drained => std::thread::sleep(Duration::from_micros(100)),
+            _ => {}
+        }
+        if sched
+            .process_table()
+            .get(&fiber_pid)
+            .is_some_and(|process| {
+                process.status == ProcessStatus::TrapWaiting
+                    && matches!(process.fiber_park(), Some(FiberPark::RecvAny { .. }))
+            })
+        {
+            second_park = true;
+            break;
+        }
+    }
+    assert!(
+        !fiber_exited && sched.process_table().is_alive(&fiber_pid),
+        "the first in-slot send ran the synthetic bytecode Return instead of resuming the fiber"
+    );
+    assert!(
+        second_park,
+        "the fiber must handle the first message and park on its second receive"
     );
 }
 

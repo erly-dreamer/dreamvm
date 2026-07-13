@@ -46,6 +46,41 @@ impl Scheduler {
         self.wedge_detections
     }
 
+    /// Route a generic event wake for a fiber without scheduling its synthetic
+    /// bytecode tail. Returns `true` when `pid` is a live fiber trap and the
+    /// ordinary process-wakeup path must stop.
+    pub(super) fn route_fiber_trap_wake(&mut self, pid: &ErlPid) -> bool {
+        let (fiber_trap, wake_eligible, runnable, observable_exit) = self
+            .table
+            .get(pid)
+            .map(|process| {
+                (
+                    process.flags.is_fiber && process.pending_trap.is_some(),
+                    process.wake_eligible(),
+                    process.status == ProcessStatus::Runnable,
+                    process.has_pending_observable_exit(),
+                )
+            })
+            .unwrap_or((false, false, false, false));
+        if !fiber_trap {
+            return false;
+        }
+
+        // A fiber's synthetic bytecode tail must never be scheduled while its
+        // body trap is live. Events make the trap pollable; they do not make the
+        // process bytecode-runnable. Some delivery paths pre-flip a mailbox wait,
+        // so restore the authoritative state before publishing the trap.
+        if observable_exit {
+            self.interrupt_trap_with_exit_signal(pid);
+        } else if wake_eligible || runnable {
+            if let Some(process) = self.table.get_mut(pid) {
+                process.status = ProcessStatus::TrapWaiting;
+            }
+            self.table.publish_pending_trap(pid);
+        }
+        true
+    }
+
     /// Drain pending wakeups from `ProcessTable` into the run pool.
     ///
     /// Drains `ProcessTable::pending_wakeups` and re-enqueues any process that
@@ -115,18 +150,11 @@ impl Scheduler {
         // reuse one allocation instead of reallocating pending_wakeups from zero.
         let mut pending = self.table.take_pending_wakeups();
         for pid in pending.drain(..) {
-            let (status, wake_eligible, fiber_trap, observable_exit) = self
+            let (status, wake_eligible) = self
                 .table
                 .get(&pid)
-                .map(|p| {
-                    (
-                        Some(p.status.clone()),
-                        p.wake_eligible(),
-                        p.flags.is_fiber && p.pending_trap.is_some(),
-                        p.has_pending_observable_exit(),
-                    )
-                })
-                .unwrap_or((None, false, false, false));
+                .map(|p| (Some(p.status.clone()), p.wake_eligible()))
+                .unwrap_or((None, false));
 
             // A fiber remains trap-parked while it waits. Message, DOWN, and
             // timer producers use the ordinary wakeup queue, but waking a
@@ -135,15 +163,7 @@ impl Scheduler {
             // Some delivery paths pre-flip a wake-eligible process to
             // `Runnable`; restore the fiber's authoritative `TrapWaiting`
             // state before publishing it.
-            if fiber_trap {
-                if observable_exit {
-                    self.interrupt_trap_with_exit_signal(&pid);
-                } else if wake_eligible || status == Some(ProcessStatus::Runnable) {
-                    if let Some(proc) = self.table.get_mut(&pid) {
-                        proc.status = ProcessStatus::TrapWaiting;
-                    }
-                    self.table.publish_pending_trap(&pid);
-                }
+            if self.route_fiber_trap_wake(&pid) {
                 continue;
             }
             match status {

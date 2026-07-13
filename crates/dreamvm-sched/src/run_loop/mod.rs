@@ -2057,6 +2057,9 @@ impl Scheduler {
             // per-wake `ErlPid` (node-atom Arc) clone. Reset per slot.
             let mut woken_count = 0usize;
             for wake in wakeups.drain(..) {
+                if self.route_fiber_trap_wake(&wake.pid) {
+                    continue;
+                }
                 if let Some(prio) = wake.preflipped {
                     // Classified-wake fast path: the delivering send already found
                     // this receiver parked in `receive`, flipped it `Waiting ->
@@ -2133,6 +2136,9 @@ impl Scheduler {
             // the fully-drained normal path.
             let mut signal_woke_any = false;
             for wake_pid in signal_wakeups.drain(..) {
+                if self.route_fiber_trap_wake(&wake_pid) {
+                    continue;
+                }
                 let (status, wake_eligible) = self
                     .table
                     .get(&wake_pid)
