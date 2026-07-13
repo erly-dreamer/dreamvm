@@ -1603,7 +1603,9 @@ IO.puts("DREAM_SELF_MIX_CHILD_OK")
         .args(["elixir", "-e", expression])
         // Prove this does not accidentally find a developer's installed Mix.
         .env("PATH", "/usr/bin:/bin")
-        .env("HOME", isolated_home.path())
+        // Inherited mode must supply a private HOME when the process has none;
+        // Mix requires one even when MIX_HOME and HEX_HOME are explicit.
+        .env_remove("HOME")
         .env("MIX_HOME", isolated_home.path().join("mix"))
         .env("HEX_HOME", isolated_home.path().join("hex"))
         .env_remove("DREAM_OTP_ROOT")

@@ -207,7 +207,7 @@ pub enum BeamEnvMode {
     /// Snapshot the command's host environment when the VM starts.
     #[default]
     Inherit,
-    /// Do not inherit host variables. DREAM adds private PATH and HOME values.
+    /// Do not inherit host variables. DREAM adds a private PATH and HOME fallback.
     Empty,
 }
 
@@ -235,7 +235,7 @@ pub struct DaemonArgs {
 
     /// Initial environment visible to BEAM code and programs it starts.
     /// Both modes expose this executable's DREAM language-tool commands.
-    /// Empty mode also supplies a private writable HOME unless one is set.
+    /// DREAM supplies a private writable HOME when neither mode provides one.
     #[arg(long = "beam-env", value_enum, default_value_t = BeamEnvMode::Inherit)]
     pub beam_env: BeamEnvMode,
 
@@ -2618,10 +2618,10 @@ fn build_beam_environment(
 ///
 /// An empty BEAM environment always gets a private directory. Reusing an
 /// installed `bin` directory there would also expose unrelated programs from
-/// that directory, weakening the hermetic environment contract. Empty mode
-/// also gets a private `HOME` when the user did not supply one: Mix requires a
-/// home directory even for `mix --version`, and its default `.mix` and `.hex`
-/// paths must remain writable without borrowing a host value.
+/// that directory, weakening the hermetic environment contract. Either mode
+/// gets a private `HOME` when the selected environment did not provide one:
+/// Mix requires a home directory even for `mix --version`, and its default
+/// `.mix` and `.hex` paths must remain writable without borrowing a host value.
 fn expose_self_tool_commands(
     environment: &dreamvm_resources::env_store::EnvStore,
     mode: BeamEnvMode,
@@ -2636,14 +2636,18 @@ fn expose_self_tool_commands(
         && let Some(parent) = executable.parent()
         && compat_directory_targets(parent, &executable)
     {
+        let guard = if environment.get("HOME").is_none() {
+            let root = private_runtime_root()?;
+            install_private_home(environment, root.path())?;
+            Some(root)
+        } else {
+            None
+        };
         prepend_beam_path(environment, parent)?;
-        return Ok(None);
+        return Ok(guard);
     }
 
-    let root = tempfile::Builder::new()
-        .prefix("dreamvm-tools-")
-        .tempdir()
-        .map_err(|e| format!("cannot create the private DREAM tool directory: {e}"))?;
+    let root = private_runtime_root()?;
     let directory = root.path().join("bin");
     std::fs::create_dir(&directory).map_err(|e| {
         format!(
@@ -2659,18 +2663,33 @@ fn expose_self_tool_commands(
             )
         })?;
     }
-    if mode == BeamEnvMode::Empty && environment.get("HOME").is_none() {
-        let home = root.path().join("home");
-        std::fs::create_dir(&home).map_err(|e| {
-            format!(
-                "cannot create the private DREAM home directory {}: {e}",
-                home.display()
-            )
-        })?;
-        environment.put("HOME", home);
+    if environment.get("HOME").is_none() {
+        install_private_home(environment, root.path())?;
     }
     prepend_beam_path(environment, &directory)?;
     Ok(Some(root))
+}
+
+fn private_runtime_root() -> Result<tempfile::TempDir, String> {
+    tempfile::Builder::new()
+        .prefix("dreamvm-runtime-")
+        .tempdir()
+        .map_err(|e| format!("cannot create the private DREAM runtime directory: {e}"))
+}
+
+fn install_private_home(
+    environment: &dreamvm_resources::env_store::EnvStore,
+    root: &Path,
+) -> Result<(), String> {
+    let home = root.join("home");
+    std::fs::create_dir(&home).map_err(|e| {
+        format!(
+            "cannot create the private DREAM home directory {}: {e}",
+            home.display()
+        )
+    })?;
+    environment.put("HOME", home);
+    Ok(())
 }
 
 fn compat_directory_targets(directory: &Path, executable: &Path) -> bool {
@@ -2811,8 +2830,9 @@ async fn run_node(
     let environment = build_beam_environment(args.beam_env, &args.beam_env_set)?;
     // Both environment modes expose this executable's compatibility commands.
     // Empty mode uses a private directory containing only those commands;
-    // inherited mode may reuse a complete adjacent DREAM link directory. Keep
-    // the optional TempDir guard in this async frame until the VM stops.
+    // inherited mode may reuse a complete adjacent DREAM link directory. A
+    // missing HOME gets a separate private directory in either mode. Keep the
+    // optional TempDir guard in this async frame until the VM stops.
     let _self_tool_commands =
         expose_self_tool_commands(&environment, args.beam_env).map_err(DaemonError::load)?;
     let mut scheduler = Scheduler::with_node_and_environment(
@@ -13456,14 +13476,15 @@ mod tests {
     }
 
     #[test]
-    fn standalone_binary_exposes_every_compat_command_on_the_beam_path() {
+    fn inherited_environment_without_home_keeps_self_tools_usable() {
         let environment = dreamvm_resources::env_store::EnvStore::from_pairs([
             ("PATH", "/usr/local/bin:/usr/bin"),
             ("MODE", "test"),
         ]);
 
         let guard = expose_self_tool_commands(&environment, BeamEnvMode::Inherit)
-            .expect("standalone CLI must prepare its child-tool entry points");
+            .expect("inherited VM must prepare its child-tool entry points")
+            .expect("missing HOME must retain a private runtime directory");
         let path = environment.get("PATH").expect("PATH must remain set");
         let first = std::env::split_paths(&path)
             .next()
@@ -13475,14 +13496,12 @@ mod tests {
         );
         assert!(elixir.canonicalize().is_ok());
 
-        if let Some(guard) = guard {
-            assert_eq!(first, guard.path().join("bin"));
-            let executable = std::env::current_exe().unwrap().canonicalize().unwrap();
-            assert!(compat_directory_targets(&first, &executable));
-        } else {
-            let executable = std::env::current_exe().unwrap().canonicalize().unwrap();
-            assert!(compat_directory_targets(&first, &executable));
-        }
+        let executable = std::env::current_exe().unwrap().canonicalize().unwrap();
+        assert!(compat_directory_targets(&first, &executable));
+        assert_eq!(
+            environment.get("HOME").as_deref(),
+            Some(guard.path().join("home").as_os_str())
+        );
         assert_eq!(
             environment.get("MODE").as_deref(),
             Some(std::ffi::OsStr::new("test"))
@@ -13532,20 +13551,20 @@ mod tests {
     }
 
     #[test]
-    fn empty_environment_preserves_an_explicit_home() {
-        let explicit_home = tempfile::TempDir::new().unwrap();
-        let environment = build_beam_environment(
-            BeamEnvMode::Empty,
-            &[format!("HOME={}", explicit_home.path().display())],
-        )
-        .unwrap();
+    fn either_environment_mode_preserves_an_explicit_home() {
+        for mode in [BeamEnvMode::Inherit, BeamEnvMode::Empty] {
+            let explicit_home = tempfile::TempDir::new().unwrap();
+            let environment =
+                build_beam_environment(mode, &[format!("HOME={}", explicit_home.path().display())])
+                    .unwrap();
 
-        let _guard = expose_self_tool_commands(&environment, BeamEnvMode::Empty)
-            .expect("hermetic VM must prepare its child-tool entry points");
-        assert_eq!(
-            environment.get("HOME").as_deref(),
-            Some(explicit_home.path().as_os_str())
-        );
+            let _guard = expose_self_tool_commands(&environment, mode)
+                .expect("VM must prepare its child-tool entry points");
+            assert_eq!(
+                environment.get("HOME").as_deref(),
+                Some(explicit_home.path().as_os_str())
+            );
+        }
     }
 
     /// Helper: build a minimal Scheduler for testing `configure_init_args`.

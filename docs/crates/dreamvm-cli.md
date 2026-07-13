@@ -215,11 +215,13 @@ the same embedded application binary without requiring a system BEAM
 installation.
 
 `--beam-env empty` inherits no host variables. It creates a private `PATH`
-containing only this executable's compatibility entry points and a writable
-private `HOME` for tools such as Mix. Values supplied with `--beam-env-set`
-take precedence; an explicit `PATH` follows DREAM's private tool directory.
-This keeps nested language tools available without accidentally exposing the
-host's programs or user-level package caches.
+containing only this executable's compatibility entry points. Both modes create
+a writable private `HOME` for tools such as Mix when the selected environment
+has no `HOME`; an inherited or explicitly supplied value is left unchanged.
+Values supplied with `--beam-env-set` take precedence, and an explicit `PATH`
+follows DREAM's private tool directory. This keeps nested language tools
+available without accidentally exposing the host's programs or user-level
+package caches.
 
 The private path contains DREAM's compatibility entry points, not arbitrary
 host programs. Mix aliases that call tools such as `git`, `make`, or a custom

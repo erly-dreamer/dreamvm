@@ -67,7 +67,7 @@ Common options include:
 | `--config FILE` | Read DREAM configuration. If omitted, `dream.toml` in the current directory is used when present. |
 | `--name NODE` | Start a distributed node named `name@host`. |
 | `--cookie COOKIE` | Set the distribution cookie. |
-| `--beam-env inherit\|empty` | Choose whether BEAM code inherits host variables. Empty mode supplies private `PATH` and `HOME` values for this executable's language tools. |
+| `--beam-env inherit\|empty` | Choose whether BEAM code inherits host variables. Empty mode supplies a private tool `PATH`; either mode supplies a private `HOME` when none is set. |
 | `--beam-env-set NAME=VALUE` | Set one variable in the BEAM environment. An explicit `PATH` follows DREAM's private tool directory. Repeat as needed. |
 | `--release-root DIR` | Launch from an OTP release tree, including its boot script, code, config, cookie, node defaults, and release environment. |
 | `--vm-args FILE` | Read an OTP `vm.args` file. |
