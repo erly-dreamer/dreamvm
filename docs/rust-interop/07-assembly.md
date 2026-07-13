@@ -140,6 +140,24 @@ Relative project paths and tool paths containing a directory separator are
 resolved from the build manifest. A bare tool name is resolved through
 `PATH`.
 
+Every command run by a Mix, rebar3, or Gleam producer has a 30-minute
+deadline. Set `timeout_seconds` on that `[[beam_projects]]` entry when a
+project needs a different limit:
+
+```toml
+[[beam_projects]]
+kind = "mix"
+timeout_seconds = 3600
+```
+
+The limit applies separately to dependency inspection, dependency fetching,
+and compilation. On timeout, DREAM stops the producer before returning. On
+Unix it places each command in its own process group and stops its compiler and
+helper descendants too. Standard output and standard error are drained
+concurrently. DREAM retains at most 1 MiB from each stream, split between the
+beginning and end, and reports the exact number of omitted bytes when output is
+truncated.
+
 ## Choose the runtime contents
 
 Every build manifest must select one profile:
@@ -336,9 +354,6 @@ instead.
 - DREAM has no toolchain downloader, isolated object cache, or locked offline
   mode. Application assembly uses host Cargo and producer caches; distribution
   builds also rely on host-supplied OTP and Elixir inputs.
-- Producer subprocesses have no execution deadline and capture their complete
-  output in memory. A stuck producer can therefore hold a build indefinitely,
-  while a noisy one can consume unnecessary memory.
 - Filesystem development overlays and reload invalidation are not part of the
   build manifest yet.
 - Native libraries and executable ports inside BEAM application payloads are

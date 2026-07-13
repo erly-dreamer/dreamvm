@@ -31,6 +31,8 @@ pub const MAX_APPLICATION_BUNDLE_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
 pub const MAX_APPLICATION_BUNDLE_UNCOMPRESSED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Maximum aggregate ZIP entries across every application archive.
 pub const MAX_APPLICATION_BUNDLE_FILES: usize = 65_536;
+/// Default deadline for each command run by a BEAM project producer.
+const DEFAULT_PRODUCER_TIMEOUT_SECONDS: u64 = 30 * 60;
 
 // ---------------------------------------------------------------------------
 // The build manifest (dream.build.toml)
@@ -80,10 +82,17 @@ pub struct MixProjectSection {
     /// PATH. When omitted, DREAM runs the current executable's `mix` command.
     #[serde(default)]
     pub tool: Option<PathBuf>,
+    /// Deadline for each Mix command run by this producer.
+    #[serde(default = "default_producer_timeout_seconds")]
+    pub timeout_seconds: u64,
 }
 
 fn default_mix_project() -> PathBuf {
     PathBuf::from(".")
+}
+
+fn default_producer_timeout_seconds() -> u64 {
+    DEFAULT_PRODUCER_TIMEOUT_SECONDS
 }
 
 /// One rebar3 project.
@@ -101,6 +110,9 @@ pub struct Rebar3ProjectSection {
     /// without an `as` clause.
     #[serde(default = "default_rebar3_profile")]
     pub profile: String,
+    /// Deadline for each rebar3 command run by this producer.
+    #[serde(default = "default_producer_timeout_seconds")]
+    pub timeout_seconds: u64,
 }
 
 fn default_rebar3_tool() -> PathBuf {
@@ -122,6 +134,9 @@ pub struct GleamProjectSection {
     /// Gleam executable to invoke. Defaults to `gleam`.
     #[serde(default = "default_gleam_tool")]
     pub tool: PathBuf,
+    /// Deadline for each Gleam command run by this producer.
+    #[serde(default = "default_producer_timeout_seconds")]
+    pub timeout_seconds: u64,
 }
 
 fn default_beam_project() -> PathBuf {
@@ -372,6 +387,7 @@ impl BuildManifest {
                     if let Some(tool) = &producer.tool {
                         validate_beam_project_tool("Mix", tool)?;
                     }
+                    validate_producer_timeout("Mix", producer.timeout_seconds)?;
                 }
                 BeamProjectSection::Rebar3(producer) => {
                     validate_beam_project_project("rebar3", &producer.project)?;
@@ -382,10 +398,12 @@ impl BuildManifest {
                             producer.profile
                         )));
                     }
+                    validate_producer_timeout("rebar3", producer.timeout_seconds)?;
                 }
                 BeamProjectSection::Gleam(producer) => {
                     validate_beam_project_project("Gleam", &producer.project)?;
                     validate_beam_project_tool("Gleam", &producer.tool)?;
+                    validate_producer_timeout("Gleam", producer.timeout_seconds)?;
                 }
             }
         }
@@ -503,6 +521,15 @@ fn validate_beam_project_tool(label: &str, tool: &Path) -> Result<(), BuildError
     if tool.as_os_str().is_empty() {
         return Err(BuildError::BadProducer(format!(
             "{label} tool must not be empty; name the executable to use"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_producer_timeout(label: &str, timeout_seconds: u64) -> Result<(), BuildError> {
+    if timeout_seconds == 0 {
+        return Err(BuildError::BadProducer(format!(
+            "{label} timeout_seconds must be at least 1"
         )));
     }
     Ok(())
@@ -2157,11 +2184,12 @@ mod tests {
             vec![BeamProjectSection::Mix(MixProjectSection {
                 project: PathBuf::from("."),
                 tool: None,
+                timeout_seconds: DEFAULT_PRODUCER_TIMEOUT_SECONDS,
             })]
         );
 
         let manifest = BuildManifest::parse(
-            "[runtime]\nprofile = \"elixir\"\n[[beam_projects]]\nkind = \"mix\"\nproject = \".\"\ntool = \".mise/shims/mix\"\n",
+            "[runtime]\nprofile = \"elixir\"\n[[beam_projects]]\nkind = \"mix\"\nproject = \".\"\ntool = \".mise/shims/mix\"\ntimeout_seconds = 42\n",
         )
         .unwrap();
         assert_eq!(
@@ -2169,6 +2197,7 @@ mod tests {
             vec![BeamProjectSection::Mix(MixProjectSection {
                 project: PathBuf::from("."),
                 tool: Some(PathBuf::from(".mise/shims/mix")),
+                timeout_seconds: 42,
             })]
         );
 
@@ -2177,6 +2206,16 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("Mix tool must not be empty"));
+
+        let error = BuildManifest::parse(
+            "[runtime]\nprofile = \"otp\"\n[[beam_projects]]\nkind = \"gleam\"\ntimeout_seconds = 0\n",
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("timeout_seconds must be at least 1")
+        );
 
         let manifest = BuildManifest::parse(
             "[runtime]\nprofile = \"otp\"\n[[beam_projects]]\nkind = \"rebar3\"\n[[beam_projects]]\nkind = \"gleam\"\nproject = \"rules\"\n",
@@ -2189,10 +2228,12 @@ mod tests {
                     project: PathBuf::from("."),
                     tool: PathBuf::from("rebar3"),
                     profile: "default".to_string(),
+                    timeout_seconds: DEFAULT_PRODUCER_TIMEOUT_SECONDS,
                 }),
                 BeamProjectSection::Gleam(GleamProjectSection {
                     project: PathBuf::from("rules"),
                     tool: PathBuf::from("gleam"),
+                    timeout_seconds: DEFAULT_PRODUCER_TIMEOUT_SECONDS,
                 }),
             ]
         );

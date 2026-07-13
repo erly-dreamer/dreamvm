@@ -4,7 +4,11 @@
 //! trees. The parent build command passes those trees to the canonical packer,
 //! which owns archive validation, limits, hashing, and encoding.
 
+use std::collections::VecDeque;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
 use super::{
     ApplicationSection, BeamProjectSection, BuildError, GleamProjectSection, MixProjectSection,
@@ -24,6 +28,99 @@ struct ProducerCommand {
 struct ResolvedMixTool {
     program: PathBuf,
     prefix_args: Vec<std::ffi::OsString>,
+}
+
+const PRODUCER_OUTPUT_LIMIT_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, Copy)]
+struct ProducerExecution {
+    timeout: Duration,
+    output_limit: usize,
+}
+
+impl ProducerExecution {
+    fn new(timeout: Duration, output_limit: usize) -> Self {
+        Self {
+            timeout,
+            output_limit,
+        }
+    }
+
+    fn from_timeout_seconds(timeout_seconds: u64) -> Self {
+        Self::new(
+            Duration::from_secs(timeout_seconds),
+            PRODUCER_OUTPUT_LIMIT_BYTES,
+        )
+    }
+}
+
+#[derive(Debug)]
+struct ProducerOutput {
+    status: ExitStatus,
+    stdout: CapturedStream,
+    stderr: CapturedStream,
+}
+
+#[derive(Debug)]
+struct CapturedStream {
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    head_limit: usize,
+    tail_limit: usize,
+    total_bytes: u64,
+}
+
+impl CapturedStream {
+    fn new(limit: usize) -> Self {
+        let head_limit = limit / 2;
+        Self {
+            head: Vec::with_capacity(head_limit),
+            tail: VecDeque::with_capacity(limit - head_limit),
+            head_limit,
+            tail_limit: limit - head_limit,
+            total_bytes: 0,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        self.total_bytes = self.total_bytes.saturating_add(bytes.len() as u64);
+        let head_bytes = (self.head_limit - self.head.len()).min(bytes.len());
+        self.head.extend_from_slice(&bytes[..head_bytes]);
+        if self.tail_limit == 0 {
+            return;
+        }
+        for byte in &bytes[head_bytes..] {
+            if self.tail.len() == self.tail_limit {
+                self.tail.pop_front();
+            }
+            self.tail.push_back(*byte);
+        }
+    }
+
+    fn retained_len(&self) -> usize {
+        self.head.len() + self.tail.len()
+    }
+
+    fn omitted_bytes(&self) -> u64 {
+        self.total_bytes.saturating_sub(self.retained_len() as u64)
+    }
+
+    fn rendered(&self, stream: &str) -> Vec<u8> {
+        let omitted = self.omitted_bytes();
+        let mut rendered = Vec::with_capacity(self.retained_len() + 160);
+        rendered.extend_from_slice(&self.head);
+        if omitted > 0 {
+            rendered.extend_from_slice(
+                format!(
+                    "\n[... {stream} truncated: {omitted} bytes omitted; {}-byte capture limit keeps the beginning and end ...]\n",
+                    self.head_limit + self.tail_limit
+                )
+                .as_bytes(),
+            );
+        }
+        rendered.extend(self.tail.iter().copied());
+        rendered
+    }
 }
 
 pub(super) struct ProducedApplications {
@@ -144,7 +241,7 @@ fn run_rebar3_producer(
     let lock_path = project.join("rebar.lock");
     let lock_before = read_lock(&lock_path, "rebar3")?;
     let command = ProducerCommand::rebar3(tool, &project, &producer.profile);
-    let result = run_producer_command(&command);
+    let result = run_producer_command(&command, producer.timeout_seconds);
     ensure_lock_unchanged(&lock_path, lock_before.as_deref(), "rebar3")?;
     result?;
 
@@ -174,7 +271,7 @@ fn run_gleam_producer(
         )));
     }
     let command = ProducerCommand::gleam(tool, &project);
-    let result = run_producer_command(&command);
+    let result = run_producer_command(&command, producer.timeout_seconds);
     ensure_lock_unchanged(&lock_path, lock_before.as_deref(), "Gleam")?;
     result?;
 
@@ -196,7 +293,7 @@ fn run_mix_producer(
     let tool = resolve_mix_tool(manifest_dir, producer.tool.as_deref())?;
     let lock_path = project.join("mix.lock");
     let lock_before = read_lock(&lock_path, "Mix")?;
-    let has_dependencies = mix_project_has_dependencies(&tool, &project)?;
+    let has_dependencies = mix_project_has_dependencies(&tool, &project, producer.timeout_seconds)?;
     if lock_before.is_none() && has_dependencies {
         return Err(BuildError::BadProducer(format!(
             "Mix project {} declares dependencies but has no {}; run `mix deps.get`, review the resulting lock, and rebuild",
@@ -207,13 +304,13 @@ fn run_mix_producer(
 
     if has_dependencies {
         let deps = ProducerCommand::mix(&tool, &project, &["deps.get", "--check-locked"]);
-        let deps_result = run_producer_command(&deps);
+        let deps_result = run_producer_command(&deps, producer.timeout_seconds);
         ensure_lock_unchanged(&lock_path, lock_before.as_deref(), "Mix")?;
         deps_result?;
     }
 
     let compile = ProducerCommand::mix(&tool, &project, &["compile"]);
-    let compile_result = run_producer_command(&compile);
+    let compile_result = run_producer_command(&compile, producer.timeout_seconds);
     ensure_lock_unchanged(&lock_path, lock_before.as_deref(), "Mix")?;
     compile_result?;
 
@@ -312,26 +409,45 @@ fn ensure_lock_unchanged(
     Ok(())
 }
 
-fn run_producer_command(command: &ProducerCommand) -> Result<(), BuildError> {
-    let output = execute_producer_command(command)?;
+fn run_producer_command(command: &ProducerCommand, timeout_seconds: u64) -> Result<(), BuildError> {
+    let output = execute_producer_command(
+        command,
+        ProducerExecution::from_timeout_seconds(timeout_seconds),
+    )?;
     if output.status.success() {
-        std::io::Write::write_all(&mut std::io::stdout(), &output.stdout).ok();
-        std::io::Write::write_all(&mut std::io::stderr(), &output.stderr).ok();
+        std::io::Write::write_all(&mut std::io::stdout(), &output.stdout.rendered("stdout")).ok();
+        std::io::Write::write_all(&mut std::io::stderr(), &output.stderr.rendered("stderr")).ok();
         return Ok(());
     }
     Err(producer_command_failure(command, &output))
 }
 
-fn execute_producer_command(command: &ProducerCommand) -> Result<std::process::Output, BuildError> {
-    let mut child = std::process::Command::new(&command.program);
-    child
+fn execute_producer_command(
+    command: &ProducerCommand,
+    execution: ProducerExecution,
+) -> Result<ProducerOutput, BuildError> {
+    let mut process = std::process::Command::new(&command.program);
+    process
         .args(&command.args)
         .current_dir(&command.current_dir)
-        .envs(&command.env);
+        .envs(&command.env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     for name in &command.env_remove {
-        child.env_remove(name);
+        process.env_remove(name);
     }
-    child.output().map_err(|error| {
+
+    // A producer may start compilers or helper VMs. Give the command its own
+    // process group so a deadline can clean up the complete build operation,
+    // not only the immediate shell or launcher.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        process.process_group(0);
+    }
+
+    let mut child = process.spawn().map_err(|error| {
         let hint = if error.kind() == std::io::ErrorKind::NotFound {
             "; install the project build tool or set `tool` to its executable"
         } else {
@@ -342,32 +458,200 @@ fn execute_producer_command(command: &ProducerCommand) -> Result<std::process::O
             command.label(),
             command.current_dir.display()
         ))
+    })?;
+    #[cfg(unix)]
+    let process_group = rustix::process::Pid::from_child(&child);
+    let stdout = child
+        .stdout
+        .take()
+        .expect("piped producer stdout is available");
+    let stderr = child
+        .stderr
+        .take()
+        .expect("piped producer stderr is available");
+    let stdout_reader = capture_stream(stdout, execution.output_limit);
+    let stderr_reader = capture_stream(stderr, execution.output_limit);
+
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() < execution.timeout => {
+                let remaining = execution.timeout.saturating_sub(started.elapsed());
+                std::thread::sleep(remaining.min(Duration::from_millis(20)));
+            }
+            Ok(None) => {
+                let cleanup_error = terminate_producer(
+                    &mut child,
+                    #[cfg(unix)]
+                    process_group,
+                )
+                .err();
+                let (stdout, stderr) = finish_captures(stdout_reader, stderr_reader, command)?;
+                return Err(producer_command_timeout(
+                    command,
+                    execution.timeout,
+                    &stdout,
+                    &stderr,
+                    cleanup_error.as_ref(),
+                ));
+            }
+            Err(error) => {
+                let _ = terminate_producer(
+                    &mut child,
+                    #[cfg(unix)]
+                    process_group,
+                );
+                let _ = finish_captures(stdout_reader, stderr_reader, command);
+                return Err(BuildError::BadProducer(format!(
+                    "cannot wait for `{}` in {}: {error}",
+                    command.label(),
+                    command.current_dir.display()
+                )));
+            }
+        }
+    };
+
+    #[cfg(unix)]
+    {
+        // A producer that exits while leaving a background helper behind does
+        // not own that process past this command boundary. Stopping the group
+        // also closes inherited pipe writers before the capture threads join.
+        let _ = rustix::process::kill_process_group(process_group, rustix::process::Signal::KILL);
+    }
+    let (stdout, stderr) = finish_captures(stdout_reader, stderr_reader, command)?;
+    Ok(ProducerOutput {
+        status,
+        stdout,
+        stderr,
     })
 }
 
-fn producer_command_failure(
+fn capture_stream(
+    mut reader: impl Read + Send + 'static,
+    limit: usize,
+) -> std::thread::JoinHandle<std::io::Result<CapturedStream>> {
+    std::thread::spawn(move || {
+        let mut captured = CapturedStream::new(limit);
+        let mut buffer = [0_u8; 8192];
+        loop {
+            match reader.read(&mut buffer)? {
+                0 => return Ok(captured),
+                count => captured.push(&buffer[..count]),
+            }
+        }
+    })
+}
+
+fn finish_capture(
+    reader: std::thread::JoinHandle<std::io::Result<CapturedStream>>,
     command: &ProducerCommand,
-    output: &std::process::Output,
-) -> BuildError {
+    stream: &str,
+) -> Result<CapturedStream, BuildError> {
+    reader
+        .join()
+        .map_err(|_| {
+            BuildError::BadProducer(format!(
+                "the {stream} reader for `{}` panicked",
+                command.label()
+            ))
+        })?
+        .map_err(|error| {
+            BuildError::BadProducer(format!(
+                "cannot read {stream} from `{}`: {error}",
+                command.label()
+            ))
+        })
+}
+
+fn finish_captures(
+    stdout_reader: std::thread::JoinHandle<std::io::Result<CapturedStream>>,
+    stderr_reader: std::thread::JoinHandle<std::io::Result<CapturedStream>>,
+    command: &ProducerCommand,
+) -> Result<(CapturedStream, CapturedStream), BuildError> {
+    // Join both readers before returning either error. The child is already
+    // stopped here, so leaving one detached would only obscure a second pipe
+    // failure and make cleanup harder to reason about.
+    let stdout = finish_capture(stdout_reader, command, "stdout");
+    let stderr = finish_capture(stderr_reader, command, "stderr");
+    Ok((stdout?, stderr?))
+}
+
+fn terminate_producer(
+    child: &mut std::process::Child,
+    #[cfg(unix)] process_group: rustix::process::Pid,
+) -> std::io::Result<()> {
+    #[cfg(unix)]
+    let group_result =
+        rustix::process::kill_process_group(process_group, rustix::process::Signal::KILL);
+    let child_result = child.kill();
+    #[cfg(unix)]
+    if group_result.is_err() && child_result.is_err() {
+        return child_result;
+    }
+    #[cfg(not(unix))]
+    child_result?;
+    child.wait().map(|_| ())
+}
+
+fn producer_command_failure(command: &ProducerCommand, output: &ProducerOutput) -> BuildError {
     BuildError::BadProducer(format!(
         "`{}` failed with {}\nstdout:\n{}\nstderr:\n{}",
         command.label(),
         output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        String::from_utf8_lossy(&output.stdout.rendered("stdout")),
+        String::from_utf8_lossy(&output.stderr.rendered("stderr"))
+    ))
+}
+
+fn producer_command_timeout(
+    command: &ProducerCommand,
+    timeout: Duration,
+    stdout: &CapturedStream,
+    stderr: &CapturedStream,
+    cleanup_error: Option<&std::io::Error>,
+) -> BuildError {
+    let duration = if timeout == Duration::from_secs(1) {
+        "1 second".to_string()
+    } else if timeout.subsec_nanos() == 0 {
+        format!("{} seconds", timeout.as_secs())
+    } else {
+        format!("{} ms", timeout.as_millis())
+    };
+    let cleanup = cleanup_error
+        .map(|error| format!("\nDREAM could not confirm producer cleanup: {error}"))
+        .unwrap_or_default();
+    BuildError::BadProducer(format!(
+        "`{}` timed out after {duration} in {}{cleanup}\nstdout:\n{}\nstderr:\n{}",
+        command.label(),
+        command.current_dir.display(),
+        String::from_utf8_lossy(&stdout.rendered("stdout")),
+        String::from_utf8_lossy(&stderr.rendered("stderr"))
     ))
 }
 
 fn mix_project_has_dependencies(
     tool: &ResolvedMixTool,
     project: &Path,
+    timeout_seconds: u64,
 ) -> Result<bool, BuildError> {
     let command = ProducerCommand::mix(tool, project, &["deps", "--all"]);
-    let output = execute_producer_command(&command)?;
+    let output = execute_producer_command(
+        &command,
+        ProducerExecution::from_timeout_seconds(timeout_seconds),
+    )?;
     if !output.status.success() {
         return Err(producer_command_failure(&command, &output));
     }
-    Ok(mix_deps_output_has_entries(&output.stdout))
+    if output.stdout.omitted_bytes() > 0 {
+        return Err(BuildError::BadProducer(format!(
+            "`{}` produced more than {} bytes on stdout; DREAM cannot determine the locked dependency set from truncated output",
+            command.label(),
+            PRODUCER_OUTPUT_LIMIT_BYTES
+        )));
+    }
+    let stdout = output.stdout.rendered("stdout");
+    Ok(mix_deps_output_has_entries(&stdout))
 }
 
 fn mix_deps_output_has_entries(stdout: &[u8]) -> bool {
@@ -950,6 +1234,7 @@ mod tests {
                 project: project.path().to_path_buf(),
                 tool,
                 profile: "default".to_string(),
+                timeout_seconds: crate::build_cmd::DEFAULT_PRODUCER_TIMEOUT_SECONDS,
             },
             Path::new("/unused"),
             normalized.path(),
@@ -995,6 +1280,7 @@ mod tests {
             &GleamProjectSection {
                 project: project.clone(),
                 tool,
+                timeout_seconds: crate::build_cmd::DEFAULT_PRODUCER_TIMEOUT_SECONDS,
             },
             Path::new("/unused"),
             normalized.path(),
@@ -1082,6 +1368,7 @@ mod tests {
             &MixProjectSection {
                 project: project.path().to_path_buf(),
                 tool: Some(mix),
+                timeout_seconds: crate::build_cmd::DEFAULT_PRODUCER_TIMEOUT_SECONDS,
             },
             Path::new("/unused"),
             normalized.path(),
@@ -1106,10 +1393,88 @@ mod tests {
             program: mix,
             prefix_args: Vec::new(),
         };
-        let error = mix_project_has_dependencies(&tool, project.path()).unwrap_err();
+        let error = mix_project_has_dependencies(
+            &tool,
+            project.path(),
+            crate::build_cmd::DEFAULT_PRODUCER_TIMEOUT_SECONDS,
+        )
+        .unwrap_err();
 
         assert!(error.to_string().contains("failed with"));
         assert!(error.to_string().contains("partial dependency"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn producer_deadline_stops_the_child_and_its_process_group() {
+        let fixture = tempfile::tempdir().unwrap();
+        let tool = fixture.path().join("slow-producer");
+        let descendant_marker = fixture.path().join("descendant-survived");
+        write_executable(
+            &tool,
+            "#!/bin/sh\n(sleep 1; printf survived > \"$1\") &\nprintf before-timeout\nprintf error-before-timeout >&2\nsleep 30\n",
+        );
+        let command = ProducerCommand {
+            program: tool,
+            args: vec![descendant_marker.as_os_str().to_owned()],
+            current_dir: fixture.path().to_path_buf(),
+            env: Default::default(),
+            env_remove: Vec::new(),
+        };
+
+        let started = std::time::Instant::now();
+        let error = execute_producer_command(
+            &command,
+            ProducerExecution::new(std::time::Duration::from_millis(100), 1024),
+        )
+        .unwrap_err();
+
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        assert!(
+            error.to_string().contains("timed out after 100 ms"),
+            "{error}"
+        );
+        assert!(error.to_string().contains("before-timeout"));
+        assert!(error.to_string().contains("error-before-timeout"));
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        assert!(
+            !descendant_marker.exists(),
+            "the timed-out producer left a descendant running"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn noisy_producer_keeps_bounded_head_and_tail_diagnostics() {
+        let fixture = tempfile::tempdir().unwrap();
+        let tool = fixture.path().join("noisy-producer");
+        write_executable(
+            &tool,
+            "#!/bin/sh\nprintf stdout-head-\ni=0; while [ $i -lt 200 ]; do printf x; i=$((i + 1)); done\nprintf '%s' '-stdout-tail'\nprintf stderr-head- >&2\ni=0; while [ $i -lt 200 ]; do printf y >&2; i=$((i + 1)); done\nprintf '%s' '-stderr-tail' >&2\nexit 17\n",
+        );
+        let command = ProducerCommand {
+            program: tool,
+            args: Vec::new(),
+            current_dir: fixture.path().to_path_buf(),
+            env: Default::default(),
+            env_remove: Vec::new(),
+        };
+
+        let output = execute_producer_command(
+            &command,
+            ProducerExecution::new(std::time::Duration::from_secs(2), 64),
+        )
+        .unwrap();
+        assert!(output.stdout.retained_len() <= 64);
+        assert!(output.stderr.retained_len() <= 64);
+
+        let error = producer_command_failure(&command, &output).to_string();
+        assert!(error.contains("stdout-head"), "{error}");
+        assert!(error.contains("stdout-tail"), "{error}");
+        assert!(error.contains("stderr-head"), "{error}");
+        assert!(error.contains("stderr-tail"), "{error}");
+        assert!(error.contains("bytes omitted"), "{error}");
+        assert!(error.contains("64-byte capture limit"), "{error}");
     }
 
     #[test]

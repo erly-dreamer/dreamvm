@@ -246,6 +246,14 @@ trees can be embedded directly. Loose `ebin` paths remain available for
 development and release layouts where filesystem-based code loading is
 preferable.
 
+Each producer command has a 30-minute default deadline. A `beam_projects`
+entry can set `timeout_seconds` for slower or deliberately shorter builds.
+Standard output and standard error are drained concurrently into independent
+1 MiB head-and-tail captures. Failures and timeouts include both streams and
+name any omitted byte count. Timeout cleanup stops the command before assembly
+returns; on Unix the command runs in a separate process group so its compiler
+and helper descendants are stopped with it.
+
 ## Invariants and failure behavior
 
 - The package is named `dreamvm-cli`; the shipped executable is named
@@ -264,6 +272,8 @@ preferable.
 - User input, configuration, bytecode, network failures, and build-tool
   failures produce diagnostics and nonzero exit status. Panics are reserved
   for internal invariants.
+- BEAM producer commands have a finite deadline and bounded diagnostic capture.
+  Timeout cleanup completes before the producer error is returned.
 - Generated native binaries require unwinding. Assembly rejects
   `panic = "abort"` because synchronous native panic isolation depends on
   `catch_unwind`.

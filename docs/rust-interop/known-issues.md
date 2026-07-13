@@ -78,12 +78,6 @@ and package caches, or offer a locked offline mode. It can select an explicit
 Rust target, but `dream.build.lock` still records only the generated Cargo
 graph; each BEAM producer keeps its own native lock.
 
-Producer subprocesses currently have no deadline and capture all stdout and
-stderr before returning. A stuck tool can hang assembly indefinitely, and an
-unusually noisy tool can grow memory without a useful bound. The producer
-runner needs an explicit timeout or cancellation contract and streamed,
-bounded diagnostic capture.
-
 Without `--eject`, the generated Cargo project and its release target use the
 system temporary directory. That is self-cleaning, but on hosts where `/tmp` is
 RAM-backed, an assembly build can consume many gigabytes of memory. Assembly
