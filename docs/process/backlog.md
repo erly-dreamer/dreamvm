@@ -178,6 +178,35 @@ implementation plan.
 
 Current quality-of-life candidates:
 
+- **Runtime boundary follow-ups.** Keep the maintainer detail in
+  `docs/rust-interop/known-issues.md`; this queue owns the implementation work:
+  add a native suspend-and-resume context above `AwaitMailbox`; run daemon boot
+  on the scheduler's final thread; preserve `start_link` init acknowledgement
+  for BEAM-spawned fibers; carry exact exit reasons through native gen_server
+  teardown; replace `LiveVm::drain`'s sleep with a quiescence barrier; republish
+  parked fibers from mailbox and timer wake sites; and add resolver-backed
+  remote destinations without forking the existing routing contracts. Complete
+  the remaining fiber eval, monitor, demonitor, and native timer effects through
+  the same scheduler-side desire and resume protocol.
+- **Native observability completion.** Emit receive trace events when native
+  drive paths consume deliveries, and add the `dreamvm_native:get_state/1`
+  timeout-softening client wrapper over the working `sys:get_state/1` transport.
+- **Reusable distribution composition.** Move node identity, EPMD and listener
+  setup, distribution polling and queue drains, reconnects, and shutdown behind
+  host-runtime before adding named distributed `DreamConfig` or an in-process
+  local-cluster facade.
+- **Extensible Tier-0 interception metadata.** Let an assembled native crate
+  declare its `load_nif/2` interception and provenance without editing
+  `dreamvm-code-server`; preserve collision and version-drift checks at load.
+- **Environment fidelity and policy.** Decide whether Unix VM environments need
+  byte-faithful `OsString` storage, and expose the embedding API's empty or
+  explicit environment policy through the stock CLI.
+- **Callback hibernation action.** Add the OTP `hibernate` action to
+  `erly-genserver-core`, then expose it through DREAM's native service replies;
+  `hibernate_after` already covers idle hibernation.
+- **Internal logging names.** Rename `dream_internal:emit_log_event/1` and
+  `dream_log_handler` to the `dreamvm` prefix in one change, including fixture
+  regeneration and boot-path coverage.
 - A runnable `examples/` tree: the 11/12 coming-from guides' code as
   COMPILED examples (guides that drift from the compiler are worse
   than none; the 05 shutdown-example drift already bit once).
@@ -189,8 +218,8 @@ Current quality-of-life candidates:
 - An error-message quality pass over ConvError/decode failures (field
   path + expected-vs-got shape in every decode error; authors debug
   protocols through these strings).
-- The 12-coming-from-erlang build_info match-shape snippet (binaries
-  not atoms -- registered as a doc task in known-issues.md).
+- Add a `dreamvm:build_info/0` match-shape example to the Erlang migration
+  guide; hashes are binaries and native entries are maps, not atoms.
 - A `docs/rust-interop/cookbook.md`: the receive idioms (stash,
   drain-at-shutdown), reply_via patterns, supervision-tree recipes
   that today live scattered in 04/05 prose.

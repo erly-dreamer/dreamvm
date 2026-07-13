@@ -46,9 +46,8 @@ The current Tokenboard tests cover these seams:
 | A supervised Rust fiber answers ordinary gen-server calls and resumes after yielding | [`tokenboard_fiber_tier.rs`](../../crates/dreamvm-acceptance/tests/tokenboard_fiber_tier.rs) |
 
 These tests are behavior checks, not demonstrations of every planned API. The
-current interop defects and missing mechanisms remain in
-[known-issues.md](known-issues.md) until they move to a durable backlog owner or
-are fixed.
+[issue register](known-issues.md) records current evidence; the durable
+[backlog](../process/backlog.md#1-the-interop-buildout) owns planned work.
 
 ## Release acceptance
 

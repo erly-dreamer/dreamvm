@@ -196,8 +196,8 @@ pub fn result_lines(output: &str) -> Vec<String> {
 /// divergence (same row count, different content) or a truncated DREAM
 /// transcript -- an internal timeout aborting mid-battery, the driver crashing
 /// on a strict match, or the process being killed under load. The second is the
-/// env-fragile self-truncation signature (see `.config/nextest.toml` and
-/// `docs/rust-interop/known-issues.md`); rendered as a plain `assert_eq!` it
+/// env-fragile self-truncation signature (see `.config/nextest.toml`); rendered
+/// as a plain `assert_eq!` it
 /// looks like an N-way list diff with no hint of the cause. This distinguishes
 /// them: when DREAM produced fewer rows, it names how many matched before the
 /// cut and prints DREAM's stderr, so a saturated-box failure is diagnosable at a

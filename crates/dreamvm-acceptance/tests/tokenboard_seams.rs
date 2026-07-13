@@ -428,16 +428,6 @@ fn tokenboard_ported_nif_package_and_dirty_offload_with_cancellation() {
             "tokenboard: a cancelled tokenization must yield no term counts; got: {status}"
         );
 
-        // NOTE -- a BEAM-compat divergence this demo surfaced, filed in
-        // docs/rust-interop/known-issues.md and NOT asserted as correct here:
-        // the killed worker does not die at the kill. It resumes off the trap
-        // with the native's cancellation value and runs its continuation (the
-        // `send` that produced the status above) before exiting. On OTP,
-        // `exit(Pid, kill)` is unconditional and untrappable -- no further user
-        // code runs in the target. The seam this test exists to prove (offload +
-        // cooperative cancellation) is unaffected, which is exactly why the
-        // divergence is easy to miss.
-
         let _ = ws.close().await;
     });
 }

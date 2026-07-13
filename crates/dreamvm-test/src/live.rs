@@ -13,8 +13,8 @@
 //!
 //! - [`LiveVm::sink`] is the name tests send to (`node.send(vm.sink(), &msg)`).
 //! - [`LiveVm::assert_received`] / [`LiveVm::assert_no_message`] read the sink.
-//! - [`LiveVm::drain`] waits for the scheduler to quiesce so a just-sent message
-//!   has been delivered before an assertion.
+//! - [`LiveVm::drain`] provides a bounded hand-off delay before a non-blocking
+//!   assertion. It is not a scheduler quiescence barrier.
 //! - [`LiveVm::kill`] terminates a pid (owner-down sweep) via
 //!   [`HostOp::TerminateLocal`].
 
@@ -158,10 +158,11 @@ impl LiveVm {
         self.sink_name.clone()
     }
 
-    /// Wait (bounded) for the scheduler to quiesce, so a just-sent message has
-    /// been delivered to the sink before the next assertion. The scheduler drains
-    /// pending ops + runs the sink within a slot; this bounded wait covers the
-    /// hand-off latency without racing the assertion.
+    /// Allow a bounded hand-off interval before a non-blocking sink read.
+    ///
+    /// This is a timed delay, not a scheduler quiescence barrier. Prefer
+    /// [`Self::assert_received`] when the assertion can wait for a specific
+    /// message.
     pub fn drain(&self) {
         std::thread::sleep(Duration::from_millis(50));
     }
