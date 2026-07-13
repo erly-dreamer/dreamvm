@@ -1,0 +1,333 @@
+//! Codec and resident-process costs at DREAM's public Rust boundary.
+//!
+//! This benchmark uses only `dreamvm_native::prelude`. One request protocol is
+//! driven through a typed gen_server and the async, thread, and fiber process
+//! homes. Each service runs in its own single-scheduler VM so an idle service
+//! from one home cannot affect another row.
+//!
+//! The control shape is a small tagged tuple. The binary shape carries a
+//! 64 KiB binary as `OwnedTerm`: cloning and mailbox copying share the binary's
+//! backing instead of materializing a new `Vec<u8>`. The codec rows perform the
+//! same request-decode/reply-encode cycle without a VM. Full round-trip rows
+//! use eight concurrent caller tasks against one resident service and include
+//! public call encoding, mailbox delivery, scheduling, service decoding,
+//! reply encoding, alias routing, and caller decoding.
+//!
+//! Each Criterion sample creates and joins the eight caller tasks once; that
+//! setup is included and amortized across the sample's calls. The VM uses one
+//! scheduler and a four-worker Tokio runtime.
+//!
+//! VM boot, service spawn, and shutdown are outside the timed sections. The
+//! benchmark does not measure tail latency, memory, startup, useful handler
+//! work, blocking-library work, distribution, or an equivalent C BEAM service.
+//!
+//! Run with `just native-boundary-bench`. `cargo bench` uses the optimized
+//! bench profile; debug-build timings are not performance evidence.
+
+#![allow(missing_docs)]
+
+use std::hint::black_box;
+use std::time::{Duration, Instant};
+
+use criterion::{BenchmarkId, Criterion, Throughput};
+use dreamvm_native::prelude::*;
+use tokio::runtime::Runtime;
+use tokio::task::JoinSet;
+
+const BINARY_BYTES: usize = 64 * 1024;
+const CALLER_CONCURRENCY: usize = 8;
+const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Debug, Decode, Encode, Request)]
+#[reply(BoundaryReply)]
+enum BoundaryCall {
+    Control { sequence: u64 },
+    SharedBinary { sequence: u64, payload: OwnedTerm },
+}
+
+#[derive(Clone, Debug, Decode, Encode)]
+enum BoundaryReply {
+    Control { sequence: u64 },
+    SharedBinary { sequence: u64, payload: OwnedTerm },
+}
+
+#[derive(Clone)]
+enum Shape {
+    Control,
+    SharedBinary(OwnedTerm),
+}
+
+impl Shape {
+    fn id(&self) -> &'static str {
+        match self {
+            Self::Control => "control",
+            Self::SharedBinary(_) => "shared_binary_64k",
+        }
+    }
+
+    fn request(&self, sequence: u64) -> BoundaryCall {
+        match self {
+            Self::Control => BoundaryCall::Control { sequence },
+            Self::SharedBinary(payload) => BoundaryCall::SharedBinary {
+                sequence,
+                payload: payload.clone(),
+            },
+        }
+    }
+}
+
+fn shapes() -> [Shape; 2] {
+    let payload = OwnedTerm::encode_owned(Bytes(vec![0xA5; BINARY_BYTES]));
+    assert_eq!(
+        payload
+            .borrow()
+            .decode_ref::<&[u8]>()
+            .expect("benchmark payload is a binary")
+            .len(),
+        BINARY_BYTES
+    );
+    [Shape::Control, Shape::SharedBinary(payload)]
+}
+
+fn reply_for(request: BoundaryCall) -> BoundaryReply {
+    match request {
+        BoundaryCall::Control { sequence } => BoundaryReply::Control { sequence },
+        BoundaryCall::SharedBinary { sequence, payload } => {
+            BoundaryReply::SharedBinary { sequence, payload }
+        }
+    }
+}
+
+fn assert_reply(reply: BoundaryReply, expected_sequence: u64) {
+    match reply {
+        BoundaryReply::Control { sequence } => assert_eq!(sequence, expected_sequence),
+        BoundaryReply::SharedBinary { sequence, payload } => {
+            assert_eq!(sequence, expected_sequence);
+            assert_eq!(
+                payload
+                    .borrow()
+                    .decode_ref::<&[u8]>()
+                    .expect("reply payload remains a binary")
+                    .len(),
+                BINARY_BYTES
+            );
+        }
+    }
+}
+
+fn codec_round_trip(request: BoundaryCall) -> BoundaryReply {
+    let request = OwnedTerm::encode_owned(request)
+        .decode::<BoundaryCall>()
+        .expect("request codec round trip");
+    OwnedTerm::encode_owned(reply_for(request))
+        .decode::<BoundaryReply>()
+        .expect("reply codec round trip")
+}
+
+struct EchoService;
+
+impl TypedGenServer for EchoService {
+    type Calls = BoundaryCall;
+    type Cast = NoMessage;
+    type Info = NoMessage;
+
+    fn handle_foreign(&mut self, _term: TermRef<'_>) -> TypedAction {
+        TypedAction::Continue
+    }
+}
+
+impl HandleCall<BoundaryCall> for EchoService {
+    fn handle_call(&mut self, request: BoundaryCall) -> TypedCallReply<BoundaryReply> {
+        TypedCallReply::Reply(reply_for(request))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Home {
+    TypedGenServer,
+    AsyncTask,
+    Thread,
+    Fiber,
+}
+
+impl Home {
+    const ALL: [Self; 4] = [
+        Self::TypedGenServer,
+        Self::AsyncTask,
+        Self::Thread,
+        Self::Fiber,
+    ];
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::TypedGenServer => "typed_gen_server",
+            Self::AsyncTask => "async_task",
+            Self::Thread => "thread",
+            Self::Fiber => "fiber",
+        }
+    }
+}
+
+fn atom(name: &str) -> Atom {
+    Atom::from_utf8(name.as_bytes()).expect("benchmark process names are valid atoms")
+}
+
+fn start_service(runtime: &Runtime, home: Home) -> (Dream, ProcessHandle) {
+    let dream = Dream::start(
+        DreamConfig::new()
+            .tokio_handle(runtime.handle().clone())
+            .thread_ceiling(1),
+    )
+    .expect("benchmark VM starts");
+    let node = dream.node();
+    let name = atom(home.id());
+
+    let handle = match home {
+        Home::TypedGenServer => node
+            .spawn_typed_gen_server(name, EchoService)
+            .expect("typed gen_server starts"),
+        Home::AsyncTask => {
+            let reply_node = node.clone();
+            node.spawn_process(ProcessSpec::async_task(name, move |mut ctx| async move {
+                loop {
+                    match ctx.recv::<BoundaryCall>().await {
+                        Some(Delivery::Call { msg, from }) => {
+                            let _ = from.reply_via(&reply_node, reply_for(msg));
+                        }
+                        Some(_) => {}
+                        None => return Ok(()),
+                    }
+                }
+            }))
+            .expect("async process starts")
+        }
+        Home::Thread => {
+            let reply_node = node.clone();
+            node.spawn_process(ProcessSpec::thread(name, move |mut ctx| {
+                loop {
+                    match ctx.recv::<BoundaryCall>() {
+                        Some(Delivery::Call { msg, from }) => {
+                            let _ = from.reply_via(&reply_node, reply_for(msg));
+                        }
+                        Some(_) => {}
+                        None => return Ok(()),
+                    }
+                }
+            }))
+            .expect("thread process starts")
+        }
+        Home::Fiber => {
+            let reply_node = node.clone();
+            node.spawn_process(
+                ProcessSpec::fiber(name, move |fiber| {
+                    loop {
+                        if let Delivery::Call { msg, from } = fiber.recv::<BoundaryCall>() {
+                            let _ = from.reply_via(&reply_node, reply_for(msg));
+                        }
+                    }
+                })
+                .stack_size(128 * 1024),
+            )
+            .expect("fiber process starts")
+        }
+    };
+
+    (dream, handle)
+}
+
+async fn verify_service(handle: &ProcessHandle) {
+    for (sequence, shape) in shapes().into_iter().enumerate() {
+        let sequence = sequence as u64;
+        let reply = handle
+            .call(shape.request(sequence), CALL_TIMEOUT)
+            .await
+            .expect("benchmark service answers its smoke call");
+        assert_reply(reply, sequence);
+    }
+}
+
+async fn concurrent_round_trips(
+    handle: ProcessHandle,
+    shape: Shape,
+    iterations_per_caller: u64,
+) -> Duration {
+    let started = Instant::now();
+    let mut callers = JoinSet::new();
+
+    for caller in 0..CALLER_CONCURRENCY {
+        let handle = handle.clone();
+        let shape = shape.clone();
+        callers.spawn(async move {
+            for iteration in 0..iterations_per_caller {
+                let sequence = ((caller as u64) << 56) | iteration;
+                let reply = handle
+                    .call(shape.request(sequence), CALL_TIMEOUT)
+                    .await
+                    .expect("benchmark call completes");
+                black_box(reply);
+            }
+        });
+    }
+
+    while let Some(result) = callers.join_next().await {
+        result.expect("benchmark caller task completes");
+    }
+    started.elapsed()
+}
+
+fn bench_codec(c: &mut Criterion) {
+    let mut group = c.benchmark_group("native_boundary_codec");
+    group.throughput(Throughput::Elements(1));
+
+    for shape in shapes() {
+        let id = shape.id();
+        let mut sequence = 0_u64;
+        group.bench_function(id, move |bench| {
+            bench.iter(|| {
+                sequence = sequence.wrapping_add(1);
+                black_box(codec_round_trip(shape.request(black_box(sequence))))
+            });
+        });
+    }
+    group.finish();
+}
+
+fn bench_round_trips(c: &mut Criterion, runtime: &Runtime) {
+    let mut group = c.benchmark_group("native_boundary_roundtrip_c8");
+    group.throughput(Throughput::Elements(CALLER_CONCURRENCY as u64));
+
+    for home in Home::ALL {
+        let (dream, handle) = start_service(runtime, home);
+        runtime.block_on(verify_service(&handle));
+
+        for shape in shapes() {
+            let id = BenchmarkId::new(home.id(), shape.id());
+            let handle = handle.clone();
+            group.bench_function(id, move |bench| {
+                bench.iter_custom(|iterations| {
+                    runtime.block_on(concurrent_round_trips(
+                        handle.clone(),
+                        shape.clone(),
+                        iterations,
+                    ))
+                });
+            });
+        }
+
+        assert_eq!(dream.stop(), ShutdownOutcome::Drained);
+    }
+    group.finish();
+}
+
+fn main() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .expect("benchmark Tokio runtime builds");
+    let mut criterion = Criterion::default().configure_from_args();
+
+    bench_codec(&mut criterion);
+    bench_round_trips(&mut criterion, &runtime);
+    criterion.final_summary();
+}

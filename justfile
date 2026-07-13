@@ -27,6 +27,8 @@
 # `just supervised-counter` -- assemble and test the Elixir supervision example.
 # `just compat-cli` -- compare launcher help, version, status, and streams with
 #                     the OTP and Elixir tools selected by mise.
+# `just native-boundary-bench` -- release-profile codec and process-home
+#                     measurements through the public Rust facade.
 
 # Default recipe -- list recipes when `just` is invoked with no args.
 default:
@@ -51,6 +53,7 @@ gate: _guard-cargo-target
     cargo xtask check-fixture-provenance
     cargo xtask check-trace-oracle
     cargo xtask check-sdk-consumer
+    cargo test --benches -p dreamvm-native
     cargo run --quiet -p dreamvm-cli -- lint --deny-lints examples/interop-testing/src examples/interop-testing/tests examples/native-counter/src examples/native-supervision/src examples/process-homes/src examples/supervised-counter/native/counter/src tests/external-consumers/native-sdk/src
 
 # Pre-commit + fast tests. Adds `cargo test --lib --tests` to `just gate`
@@ -104,6 +107,12 @@ supervised-counter: _guard-cargo-target
 # the pinned OTP and Elixir development tools installed through mise.
 compat-cli: _guard-cargo-target
     cargo test -p dreamvm-cli --test integration compatibility_launchers_match_the_pinned_tools -- --ignored --nocapture --test-threads=1
+
+# Measure the maintained Rust/BEAM boundary matrix. Criterion builds with the
+# optimized bench profile. VM boot and service spawn are outside timed regions;
+# see docs/rust-interop/15-performance.md for the complete comparison boundary.
+native-boundary-bench: _guard-cargo-target
+    cargo bench -p dreamvm-native --bench native_boundary
 
 # Run the full test suite.
 test: _guard-cargo-target

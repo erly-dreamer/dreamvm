@@ -120,7 +120,9 @@ code or the negative result may seed a later idea.
   floor, report-only, never a gate.
 - **Others**: `perf-spawn-rss.sh` (per-proc memory), `perf-cold-start.sh`
   (boot-to-ready), `perf-dist-throughput.sh` (dist RTT). Rig designs:
-  `docs/design/remaining-perf-rigs.md`.
+  `docs/design/remaining-perf-rigs.md`. `just native-boundary-bench` measures
+  codec and resident native-service round trips through the public Rust facade;
+  its comparison boundary is documented in `docs/rust-interop/15-performance.md`.
 
 `perf` WORKS on this box (user-space sampling + hardware counters;
 confirmed 2026-07-08). The measurement discipline: focused hardware

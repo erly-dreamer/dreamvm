@@ -112,3 +112,14 @@ sufficiency. The standalone external consumer uses a renamed facade dependency
 to compile regular, environment-aware, and dirty BIFs alongside unchanged NIF
 wrapper interception. It also defines and drives a typed service through a real
 `gen_server:call` round trip.
+
+The maintained native-boundary benchmark exercises codec-only and concurrent
+resident-service round trips through this facade:
+
+```bash
+just native-boundary-bench
+```
+
+It runs with Cargo's optimized bench profile. Its request shapes, concurrency,
+and excluded costs are documented in
+`docs/rust-interop/15-performance.md`.

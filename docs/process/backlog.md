@@ -207,12 +207,14 @@ Current quality-of-life candidates:
 - **Callback hibernation action.** Add the OTP `hibernate` action to
   `erly-genserver-core`, then expose it through DREAM's native service replies;
   `hibernate_after` already covers idle hibernation.
-- **Native boundary performance coverage.** Add one maintained benchmark that
-  sends the same representative typed protocol through the applicable public
-  native process homes. Measure codec-only and full round-trip costs for small
-  control terms and shared binaries under realistic concurrency; replace the
-  composed native-service estimate in `spikes/boundary-matrix/` with observed
-  results rather than carrying its crossover forward.
+- **Typed gen_server idle-wake latency.** The maintained native-boundary
+  benchmark's first optimized run measured an eight-caller control batch at
+  roughly 1.27 ms through `TypedGenServer`, while the bare async, thread, and
+  fiber services completed comparable batches in roughly 20-30 us on the same
+  shared host. Trace whether the host-task reply path waits for
+  `SchedulerRuntime`'s 1 ms idle-park backstop instead of waking external
+  ingress, then remeasure on a quiet host. The current run is diagnostic, not a
+  home ranking or a confirmed root cause.
 - A native-crate starter template (cargo-generate or a `dreamvm new
   --native` subcommand) built from the `dreamvm build --eject` shape:
   manifest + lib skeleton + a Request protocol + a dreamvm-test test.

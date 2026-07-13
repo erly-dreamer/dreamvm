@@ -423,6 +423,14 @@ fn cmd_preflight() -> Result<(), String> {
             &["xtask", "check-sdk-consumer"],
             None,
         ),
+        // Criterion's test mode runs one smoke iteration for every native
+        // boundary row. This verifies codec shape, service startup, concurrent
+        // calls, and clean shutdown without treating debug timings as data.
+        (
+            "native boundary benchmark smoke",
+            &["test", "--benches", "-p", "dreamvm-native"],
+            None,
+        ),
         (
             "native SDK lints",
             &[

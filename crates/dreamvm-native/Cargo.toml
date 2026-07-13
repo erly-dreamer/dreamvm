@@ -57,6 +57,11 @@ tokio = { workspace = true }
 # the manual harness deps (atom-table / bif-erlang / process / mailbox / term /
 # tokio) are gone. The "one dependency" promise now holds in the tests too.
 dreamvm-test = { path = "../dreamvm-test" }
+criterion = { workspace = true }
+
+[[bench]]
+name = "native_boundary"
+harness = false
 
 [lints]
 workspace = true

@@ -2006,6 +2006,7 @@ dependencies = [
 name = "dreamvm-native"
 version = "0.6.0"
 dependencies = [
+ "criterion",
  "dreamvm-bif-macro",
  "dreamvm-bif-traits",
  "dreamvm-code-server",

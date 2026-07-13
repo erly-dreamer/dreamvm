@@ -26,12 +26,6 @@ cargo test`) -- never let a target land in the repo or on tmpfs.
   resident hop). `.beam` artifacts are gitignored -- regenerate with
   the mise-pinned `erlc`; `results.txt` is the raw min-of-7 record.
   Seeds C3's committed bench.
-- `boundary-matrix/` -- the fixtures (`fixtures/*.erl`: the shared
-  work kernel, the gen_server body variants, the call floor, the
-  host probe), the `m5floor/` raw-Rust RTT bench, and the rig behind
-  `15-performance.md`'s two-tax model + crossover curve. The named
-  unlock for the composed M2 cell (a registered echo RustProcess) is
-  an E-phase-adjacent spike.
 - `fiber-integration/` -- the composition proof: `fiber_trap_spike.rs`
   is a dreamvm-sched integration test (apply `dev-dep.patch` to add
   corosensei as a DEV-dependency, drop the test into

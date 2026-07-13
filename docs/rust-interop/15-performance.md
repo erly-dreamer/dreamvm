@@ -102,11 +102,46 @@ Choose a process home from its scheduling needs:
   one scheduler thread, use a fixed stack, and remain experimental.
 
 The homes have different wakeup, stack, and scheduling costs. There is no
-current end-to-end benchmark that compares all of them with the same typed
-protocol and workload. Use the
+single ranking that selects the right home for an application. Use the
 [`process-homes` example](../../examples/process-homes/) to understand their
-behavior, then benchmark the homes that make sense for the application instead
-of choosing one from a synthetic ranking.
+behavior, then measure the homes whose scheduling contracts fit the work.
+
+The maintained native-boundary benchmark sends one typed protocol through a
+`TypedGenServer` and the async, thread, and fiber homes:
+
+```console
+just native-boundary-bench
+```
+
+It reports two request shapes. `control` is a small tagged tuple.
+`shared_binary_64k` carries a 64 KiB binary as `OwnedTerm`, so cloning the
+protocol and copying its term between mailboxes retain the binary backing
+instead of materializing another `Vec<u8>`. The codec rows run request encoding
+and decoding followed by reply encoding and decoding without a VM. The full
+rows use eight concurrent caller tasks against one resident service in a
+single-scheduler VM with a four-worker Tokio runtime. Each Criterion sample
+creates and joins those caller tasks once, then amortizes that setup across its
+calls. Each service gets a fresh VM so an idle fiber or host task cannot affect
+another row.
+
+Boot, process spawn, smoke calls, and shutdown are outside the timed sections.
+The full rows include the public `ProcessHandle::call` path: codec work,
+mailbox delivery, scheduling, alias routing, and reply decoding. The thread
+handler performs no blocking work; its row is the message-boundary floor, not
+a model of a blocking library. `TypedGenServer` is the callback-shaped service
+comparison rather than a fourth `ProcessSpec` home.
+
+Criterion builds the optimized bench profile and reports aggregate time and
+throughput. It does not report per-request tail latency, memory use, startup,
+distribution, or an equivalent C BEAM service. Run an application-shaped load
+test for those questions. Do not use debug-build timings or turn these rows
+into universal home rankings. The first reproducibility run and its host
+caveats are recorded in the
+[performance notebook](../perf/runs/native-boundary-2026-07-13.md).
+
+`just gate` runs Criterion's one-iteration test mode to verify every row's
+codec shape, service lifecycle, and concurrent call path. It does not use those
+debug-build smoke timings as measurements.
 
 ## Calls from Rust into BEAM
 
@@ -209,17 +244,3 @@ interop workload. The realistic Phoenix and distribution rigs, quiet-host
 procedure, and current results are indexed from
 [DREAM performance](../perf/README.md). Add an application-shaped row when a
 generic rig omits the boundary being changed.
-
-## About the experimental boundary spikes
-
-`spikes/boundary-matrix/` and `spikes/eval-cost/` contain useful exploratory
-fixtures, but they are not supported benchmark entry points. The boundary
-matrix script contains machine-specific paths, and its native-service result
-was composed from separate measurements rather than observed end to end. Its
-crossover tables therefore must not be presented as application thresholds.
-
-Resident native services and the async, thread, and fiber process homes now
-exist. The remaining gap is measurement: DREAM needs one maintained benchmark
-that drives representative typed requests through those public paths. Until it
-lands, measure the selected path in the application and label any calculation
-from separate rigs as an estimate.
