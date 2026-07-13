@@ -337,7 +337,7 @@ pub enum RegName {
 /// `bif_send` / `bif_send_3` push one of these onto
 /// [`ProcessTable::pending_dist_sends`] whenever the BEAM-side target lives
 /// on a remote node. The scheduler drains the queue at slot end and the
-/// daemon routes each entry through [`dreamvm_node::DreamNode::send`] /
+/// daemon routes each entry through `dreamvm_node::DreamNode::send` /
 /// `send_reg` / `send_alias`.
 ///
 /// The BIF body only knows term-level identities (`AtomIndex` for atoms,
@@ -574,7 +574,7 @@ impl PendingDistSend {
     /// churn. Rooting it makes the GC trace + rewrite `msg` like any live term.
     ///
     /// EXHAUSTIVE DESTRUCTURE (the rootset safety property, mirroring
-    /// [`Signal::detach_terms`](crate::signal_queue::Signal::detach_terms)): the
+    /// `Signal::detach_terms`): the
     /// `let Self { .. }` pattern binds EVERY field with no `..`. Adding a new
     /// field to `PendingDistSend` fails to compile here until the author either
     /// roots it (push `&mut`) or explicitly binds it to a `_`-name -- so a
@@ -1794,7 +1794,7 @@ impl ProcessTable {
     /// atom indices interned by either party refer to the same underlying
     /// table and compare correctly.
     ///
-    /// `export_lookup` is pre-populated with an [`EmptyExportLookup`] so bare
+    /// `export_lookup` is pre-populated with an `EmptyExportLookup` so bare
     /// test paths that never call [`Self::set_export_lookup`] still have a
     /// working registry to query (returning `false` for every non-builtin MFA,
     /// the same observable behaviour as the previous `None` sentinel).
@@ -2073,7 +2073,7 @@ impl ProcessTable {
     /// when the routed target lives on a remote node.
     ///
     /// Called by the scheduler at slot end; the daemon routes each entry
-    /// via [`dreamvm_node::DreamNode::send`] / `send_reg`. In-process
+    /// via `dreamvm_node::DreamNode::send` / `send_reg`. In-process
     /// (no-dist) test paths simply drop the entries -- consistent with
     /// OTP's `!` semantics on an unreachable peer (silent drop, return
     /// the message).
@@ -2110,8 +2110,8 @@ impl ProcessTable {
     /// destructure (no `..`) -- the Term-free ops yield nothing but still bind
     /// every field. So adding a `Term` field to ANY `Pending*` (or a whole new
     /// Term-carrying `Pending*` wired here) fails to compile at its destructure
-    /// until the author roots it, mirroring [`Signal::detach_terms`](
-    /// crate::signal_queue::Signal::detach_terms)'s exhaustive match. The rooted
+    /// until the author roots it, mirroring `Signal::detach_terms`'s exhaustive
+    /// match. The rooted
     /// set is unchanged from the hand-maintained version (msg / reason / reason /
     /// args); only the MAINTENANCE is now compile-enforced.
     pub fn pending_dist_term_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
@@ -3241,7 +3241,7 @@ impl ProcessTable {
     /// Install the cross-scheduler outbox (multi-scheduler R2 / R6).
     ///
     /// `home` is this table's `0`-based home index; `senders` holds one inbox
-    /// [`Sender`](CrossSchedSender) per scheduler (so `senders[home]` is this
+    /// `CrossSchedSender` per scheduler (so `senders[home]` is this
     /// scheduler's own inbox); `home_of` resolves a target pid to its home
     /// index. After install, [`Self::home_is_local`] consults the outbox and
     /// [`Self::try_route_cross_sched`] can enqueue onto a sibling's inbox.
@@ -3433,7 +3433,7 @@ impl ProcessTable {
     /// monitor BIF, which otherwise fires a spurious `noproc` DOWN for a live
     /// migrated target monitored from its pure-home scheduler) needs the
     /// directory, which is published synchronously at spawn AND migration and so
-    /// is authoritative post-migration. This mirrors [`Self::deliver_alias_msg_routed`]'s
+    /// is authoritative post-migration. This mirrors `deliver_alias_msg_routed`'s
     /// "directory absence is the liveness oracle" rule.
     ///
     /// Returns `true` when the target is NOT physically resident here but the
@@ -3761,7 +3761,7 @@ impl ProcessTable {
     /// requester is homed:
     ///
     /// - **Requester self-owned (every N=1 case + a same-scheduler N>1 pair).**
-    ///   The trapped requester polls the request's in-process [`IntrospectReply`]
+    ///   The trapped requester polls the request's in-process `IntrospectReply`
     ///   poll-cell; fill it directly via `cell.deliver(result)`. Byte-identical to
     ///   the pre-5f path -- at N=1 no outbox is installed, so this arm is always
     ///   taken.
@@ -4492,10 +4492,10 @@ impl ProcessTable {
     /// target (#138), the cross-scheduler counterpart of
     /// [`Self::release_suspends_by`].
     ///
-    /// The origin [`crate::Process::suspending`] set only tracks co-resident
+    /// The origin `ProcessRareState::suspending` set only tracks co-resident
     /// targets (its bookkeeping runs under the target's owning `&mut`); a
     /// cross-scheduler suspend records the target in
-    /// [`crate::Process::suspending_remote`] instead, on the suspender side. On
+    /// `ProcessRareState::suspending_remote` instead, on the suspender side. On
     /// exit this drains that set and, for each target, either releases it INLINE
     /// (a target that has since migrated to be co-resident) or routes a
     /// fire-and-forget [`CrossSchedSignal::ReleaseSuspend`] to its owner. A dead
@@ -4537,8 +4537,8 @@ impl ProcessTable {
     ///
     /// The PORT-keyed analogue of [`Self::suspend_target`]: idempotent per
     /// `(port, sender)` pair (a sender already parked on this port is a no-op),
-    /// records the park on both the forward set ([`crate::Process::dist_busy_ports`])
-    /// and the reverse index ([`Self::dist_port_suspends`]), and transitions the
+    /// records the park on both the forward set (`ProcessRareState::dist_busy_ports`)
+    /// and the reverse index (`ProcessTable::dist_port_suspends`), and transitions the
     /// sender to [`ProcessStatus::Suspended`] when it is in a schedulable run
     /// state -- holding it off the run queue exactly like an explicit
     /// `suspend_process/1`. A sender that is already suspended (whether by a
@@ -4925,7 +4925,7 @@ impl ProcessTable {
     ///   receive), exactly as an `after 0` drain leaves it.
     /// - [`SweepAction::Remove`]: the message is dropped (the `pg` `demonitor`
     ///   flush case). No term crosses a process boundary.
-    /// - [`SweepAction::Forward(to)`]: the message is removed here and re-sent
+    /// - [`SweepAction::Forward`]: the message is removed here and re-sent
     ///   to `to` via [`ProcessTable::send`] (the `inet` `controlling_process/2`
     ///   ownership-handoff case). Routing through `send` is deliberate: it
     ///   inherits `push_with_token`'s C4 off-heap detach (and, on the target,

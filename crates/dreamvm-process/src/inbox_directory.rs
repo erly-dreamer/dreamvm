@@ -1,44 +1,14 @@
-//! `InboxDirectory` -- the sharded `pid -> Arc<InboxProducer>` addressing map
-//! (decoupled-delivery sub-chunk 2, ADR 0022).
+//! Cross-scheduler process addressing.
 //!
-//! # What this is
+//! Each live process publishes its owning scheduler and cloneable
+//! [`InboxProducer`] here. A sender on another scheduler can clone the producer
+//! without borrowing the owner's `ProcessTable`, release the shard lock, and
+//! stage the delivery directly into the process inbox.
 //!
-//! ADR 0022 makes each process's [`Inbox`](crate::inbox::Inbox) the single
-//! delivery point, reachable by any sender on any scheduler. A cross-scheduler
-//! send needs the receiver's [`InboxProducer`](crate::inbox::InboxProducer)
-//! handle WITHOUT `&mut` on the owning scheduler's `ProcessTable` (which it
-//! cannot reach). This directory is that addressing layer: a sharded, lock-
-//! guarded `pid -> Arc<InboxProducer>` map, `Arc`-shared across all schedulers
-//! (held by the scheduler `Environment`, the one place the N schedulers
-//! coordinate -- the same place [`MigrationOverride`] lives).
-//!
-//! It is a deliberate MIRROR of
-//! `dreamvm_resources::cross_sched::MigrationOverride`: the same
-//! `SHARDS`-way `RwLock<HashMap>` structure, the same `is_empty()` atomic
-//! fast-path guard, the same `pid.id() % SHARDS` indexing, and the same
-//! exit-scrub lifecycle. The differences are the value type
-//! (`Arc<InboxProducer>` vs a home index) and the population trigger (a producer
-//! entry is published at SPAWN, not only at migration, because any live process
-//! can receive a cross-scheduler message).
-//!
-//! # The N=1 fast path
-//!
-//! At a single scheduler nothing is ever sent cross-scheduler -- every send
-//! resolves to the resident process and pushes straight into its `Inbox` under
-//! `&mut`. So the directory is never consulted, and the wiring (sub-chunk 3)
-//! gates population on `N > 1`: at `+S 1` no entry is ever written, `is_empty()`
-//! stays `true`, and [`Self::get`] short-circuits on one relaxed atomic load
-//! without taking a shard lock -- byte-identical to the pre-split delivery path.
-//!
-//! # Entry lifecycle (wired in sub-chunk 3)
-//!
-//! - **set** at spawn / `install_migrated`: publish `pid -> producer` so a racing
-//!   cross-scheduler send can reach the process the instant it exists.
-//! - **get** on the cross-scheduler send arm: clone the `Arc<InboxProducer>` out
-//!   (a refcount bump), release the read lock, then stage into the producer --
-//!   the directory lock is never held across the stage.
-//! - **remove** at process exit (the same path that removes the `Process` from
-//!   its table). The map size is bounded by the live-process count.
+//! Entries are published synchronously at spawn and migration installation,
+//! updated when ownership moves, and removed at process exit. The map is
+//! sharded by pid. An atomic empty check avoids taking a shard lock in the
+//! single-scheduler case, where the directory is never populated.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};

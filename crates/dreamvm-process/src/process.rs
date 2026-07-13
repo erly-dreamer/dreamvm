@@ -648,14 +648,14 @@ pub enum ProcessStatus {
     /// Explicitly suspended via `erlang:suspend_process/1,2`.
     ///
     /// A `Suspended` process is removed from the run queue and stays off it
-    /// until every process suspending it has resumed it (see
-    /// [`Process::suspenders`]). Unlike `Waiting` (which is woken by messages),
+    /// until every process suspending it has resumed it (see the cold state's
+    /// `suspenders` map). Unlike `Waiting` (which is woken by messages),
     /// a `Suspended` process does NOT respond to incoming messages or signals
     /// by transitioning to `Runnable`. Messages still accumulate in the
     /// mailbox; they are seen on resume.
     ///
     /// The per-suspender nested suspend counts live in
-    /// [`Process::suspenders`]; this status is the run-state projection of
+    /// `ProcessRareState::suspenders`; this status is the run-state projection of
     /// "total suspend count > 0". OTP keeps these as a separate
     /// `ERTS_PSFLG_SUSPENDED` flag layered over the run state plus a suspend
     /// monitor per suspender; DREAM folds the schedulable run states into this
@@ -1319,11 +1319,11 @@ impl SeqTraceToken {
     /// The `label` is an arbitrary term (OTP 21+) that may be heap-resident in
     /// a source process's arena. When a token is captured OUT of a process that
     /// then GCs or dies -- the spawn-inheritance copy into a child
-    /// ([`ProcessTable::spawn_impl`]) and the exit-signal capture out of a dying
-    /// process ([`ProcessTable::exit_process`]) -- a bare `clone` word-copies the
+    /// (`ProcessTable::spawn_impl`) and the exit-signal capture out of a dying
+    /// process (`ProcessTable::exit_process`) -- a bare `clone` word-copies the
     /// source-heap label cells, which dangle once that arena is freed. This is
     /// the same C4 escape a *sent* token's label takes in
-    /// [`Process::copy_message_home`]; here the destination is the heap-
+    /// `Process::copy_message_home`; here the destination is the heap-
     /// independent off-heap arena because the captured token outlives its source.
     /// Serial / flag / sender fields are immediates and need no copy.
     ///
@@ -2656,7 +2656,7 @@ pub struct Process {
     /// recorded alongside `receive_timer` / `receive_timeout_ip` at arm time.
     ///
     /// The timer's live entry lives in the OWNING scheduler's per-table
-    /// [`TimerWheel`](crate::table::TimerWheel), not on the process -- but the wheel
+    /// [`dreamvm_timer::TimerWheel`], not on the process -- but the wheel
     /// is per-scheduler, so a process that MIGRATES between schedulers would strand
     /// its timer on the origin wheel (where it fires with the process gone -> a
     /// no-op) and never re-arm on the destination, hanging a `receive ... after T`
@@ -2837,7 +2837,7 @@ pub struct Process {
     /// `save_calls` / `rand` / deferred-pdict-write
     /// machinery). `None` until the first cold-field access, so a process that
     /// never touches a rare feature pays nothing for the cluster at spawn, per
-    /// slot, or exit. See [`ProcessRareState`] and [`Process::rare_mut`].
+    /// slot, or exit. See `ProcessRareState` and [`Process::rare_mut`].
     pub rare: Option<Box<ProcessRareState>>,
 }
 
@@ -2960,7 +2960,7 @@ impl Process {
     ///   spurious arrival wake); the state is left installed for a re-park.
     ///
     /// The scan never repositions `save_ptr` (it removes through
-    /// [`Inbox::take_matching`] -> [`Inbox::remove_entry`], whose only pointer
+    /// [`Inbox::take_matching`] -> `Inbox::remove_entry`, whose only pointer
     /// effect is a shift-adjust), so a plain selective receive in progress keeps
     /// its position across an await.
     pub fn resolve_mailbox_await(&mut self) -> Option<MailboxAwaitResolution> {
@@ -3156,7 +3156,7 @@ impl Process {
 
     /// The fiber park state, without materialising the cold cluster (v0.8 D3).
     /// `None` for every non-fiber process (and for a fiber not currently
-    /// parked). See [`FiberPark`] and [`ProcessRareState::fiber_park`].
+    /// parked). See [`FiberPark`] and `ProcessRareState::fiber_park`.
     #[inline]
     pub fn fiber_park(&self) -> Option<&FiberPark> {
         self.rare_opt().and_then(|r| r.fiber_park.as_ref())
@@ -3256,7 +3256,7 @@ impl Process {
 
     /// Whether this process is held off the run queue by any suspend hold --
     /// either an explicit `suspend_process/1` suspender OR a `busy_dist_port`
-    /// park ([`ProcessRareState::dist_busy_ports`]).
+    /// park (`ProcessRareState::dist_busy_ports`).
     ///
     /// The scheduler transitions the process back to [`ProcessStatus::Runnable`]
     /// only when this is `false`: releasing one kind of hold must not resume a
@@ -3606,7 +3606,7 @@ impl Process {
     /// the signal's own arrival slot (`index`), instead of the tail.
     ///
     /// The receive-time counterpart of [`Process::push_with_token`]: the
-    /// message takes the same C4 copy path ([`Process::copy_message_home`], so
+    /// message takes the same C4 copy path (`Process::copy_message_home`, so
     /// it is heap-independent of the producer) but lands at `index` -- the slot
     /// [`Process::take_next_queued_signal`] vacated -- so a converted message
     /// keeps its arrival position relative to surrounding messages, matching OTP

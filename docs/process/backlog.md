@@ -194,12 +194,6 @@ Current quality-of-life candidates:
   through canonical BEAM callbacks. Complete the remaining process-home eval,
   lifecycle, and timer effects without exposing scheduler-owned state to host
   tasks.
-- **Fiber call classification.** The focused
-  `native_spawn_seam::spawn_native_seam_starts_a_registered_linked_callable_rust_fiber`
-  regression consumes `{'$gen_call', {Pid, Ref}, ping}` but classifies it as a
-  non-call delivery, so the registered fiber never replies and stays parked.
-  Isolate whether the failure is envelope recognition or `PingCall` decoding,
-  then keep this registered-spawn path in the normal gate.
 - **Reusable distribution composition.** Move node identity, EPMD and listener
   setup, distribution polling and queue drains, reconnects, and shutdown behind
   host-runtime before adding named distributed `DreamConfig` or an in-process

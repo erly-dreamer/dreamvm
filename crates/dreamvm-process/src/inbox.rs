@@ -1,50 +1,16 @@
-//! `Inbox` -- the unified, arrival-ordered per-process inbound queue.
+//! The arrival-ordered inbound queue for a process.
 //!
-//! # What this module is
+//! [`Inbox`] keeps messages and ordinary process signals in one [`VecDeque`],
+//! matching OTP's causal ordering. When a signal becomes an `EXIT` or `DOWN`
+//! message, it is converted at its original queue position. Sequence-trace
+//! tokens travel in the same [`InboxEntry::Message`] as their message.
 //!
-//! BEAM keeps a process's inbound messages AND its non-message signals
-//! (link-EXIT, monitor-DOWN, link/unlink, set-group-leader, system-task) in
-//! ONE arrival-ordered queue (`erl_proc_sig_queue.c`). A signal that arrives
-//! before a message is, at the receiver's next receive, folded into the
-//! message queue AT ITS ARRIVAL POSITION -- so causal order is preserved.
-//!
-//! DREAM historically split this into two side-by-side containers (a
-//! `dreamvm_mailbox::Mailbox` of `Term` plus a positionally-parallel
-//! `mailbox_tokens` queue, and a separate `SignalQueue`). The split carried no
-//! shared arrival ordering, so a signal drained AFTER a later message landed
-//! behind it -- the residual documented in
-//! `docs/design/signal-message-arrival-ordering.md`.
-//!
-//! [`Inbox`] is the unification: a single [`VecDeque`] of [`InboxEntry`] holds
-//! messages and (non-high-priority) signals in true arrival order, because
-//! both [`Inbox::push_message`] and [`Inbox::push_signal`] append to the same
-//! deque. The seq_trace token folds into [`InboxEntry::Message`], retiring the
-//! positional-lockstep `mailbox_tokens` footgun.
-//!
-//! # Chunk 1 (this commit) is a refactor only
-//!
-//! The unified deque is introduced BEHIND the existing API; the drain
-//! ([`dreamvm_interp`]'s `drain_signals`) still pops signals via
-//! [`Inbox::next_signal`] and *tail-appends* the converted Exit/DOWN message
-//! via [`Inbox::push_message`] -- exactly as the two-container version did. The
-//! arrival-position in-place fold is chunk 2. External behaviour is therefore
-//! identical to the pre-unification VM; the arrival-order test stays RED.
-//!
-//! # High-priority queue stays separate
-//!
-//! A direct kill (`Signal::Exit { reason: Kill, link_exit: false }`)
-//! legitimately preempts queued normal signals AND messages in OTP (the ALTACT
-//! high-priority analogue). It is therefore NOT part of the arrival-ordered
-//! deque; it lives in [`Inbox::high_prio`] and is drained first, matching the
-//! prior `SignalQueue` two-queue model.
-//!
-//! # GC rootset
-//!
-//! Message terms are on-heap GC roots ([`Inbox::roots_mut`]); they are the same
-//! slots the prior `Mailbox::roots_mut` yielded. Signal-carried heap terms are
-//! detached off-heap at enqueue (`Process::push_signal` -> `Signal::detach_terms`,
-//! the C4 escape) so they are heap-independent and are NOT roots -- unchanged
-//! from the two-container version. See the module-level audit in the design doc.
+//! Direct kill signals have higher priority in OTP, so they use a small
+//! separate queue that is drained first. Message terms stored in the receiving
+//! process heap are exposed through [`Inbox::roots_mut`] for copying GC.
+//! Signal-carried terms and messages delivered with
+//! `message_queue_data = off_heap` own heap-independent storage and are not
+//! part of that root set.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -134,7 +100,7 @@ pub enum InboxEntry {
         token: MsgToken,
         /// `true` when this message was delivered while the receiver was in
         /// `message_queue_data => off_heap` mode, so
-        /// [`Process::copy_message_home`](crate::Process::copy_message_home)
+        /// `Process::copy_message_home`
         /// copied it into a heap-independent off-heap fragment
         /// (`Arena::off_heap` `Box`/`Arc`-RAII cells) rather than the receiver's
         /// young `Region`. [`Inbox::roots_mut`] skips these entries so the
@@ -464,7 +430,7 @@ impl Inbox {
     /// landing in the mailbox. [`Inbox::ingest`] is the blind-fold counterpart for
     /// callers with no intercept concern (the inbox unit tests). The nothing-
     /// staged fast path returns an empty un-allocated `Vec` after one relaxed
-    /// atomic load (see [`InboxProducer::take_staged`]).
+    /// atomic load (see `InboxProducer::take_staged`).
     pub fn take_staged(&self) -> Vec<StagedEntry> {
         self.producer
             .get()
@@ -551,7 +517,7 @@ impl Inbox {
     /// whether the message lives in an off-heap fragment (`off_heap == true`,
     /// the `message_queue_data => off_heap` mode) so [`Self::roots_mut`] can
     /// exclude it from the receiver's GC rootset. The choke point is
-    /// [`Process::copy_message_home`](crate::Process::copy_message_home): it
+    /// `Process::copy_message_home`: it
     /// copies the term into the off-heap arena iff the flag is set, and the
     /// caller ([`Process::push_msg_token`](crate::Process::push_msg_token))
     /// passes the same residency here, so the marker and the actual storage can
@@ -724,7 +690,7 @@ impl Inbox {
         RecvResult::Suspend
     }
 
-    /// Monotone count of entries removed via [`Inbox::remove_entry`] since this
+    /// Monotone count of entries removed via `Inbox::remove_entry` since this
     /// inbox was created (v0.8 A5). A mailbox-await snapshots this so a removal
     /// below its watermark forces a conservative full re-scan.
     pub fn removals(&self) -> u64 {
@@ -737,7 +703,7 @@ impl Inbox {
     /// entry -- and the selective-receive `save_ptr` position -- in place.
     ///
     /// Unlike [`Inbox::try_receive`] this does NOT reset `save_ptr` to 0 on a
-    /// hit: it removes through [`Inbox::remove_entry`], whose only save-pointer
+    /// hit: it removes through `Inbox::remove_entry`, whose only save-pointer
     /// effect is the shift-adjust for a removal below it. A plain selective
     /// receive in progress therefore keeps its position across an await removal.
     /// Matching is ref-EQUALITY at fixed positions ONLY (no user predicates in
@@ -864,7 +830,7 @@ impl Inbox {
     ///   (`Process::push_signal`), so they are heap-independent and not roots --
     ///   identical to the pre-unification rootset.
     /// - **`off_heap`-fragment messages** (`message_queue_data => off_heap`):
-    ///   [`Process::copy_message_home`](crate::Process::copy_message_home)
+    ///   `Process::copy_message_home`
     ///   copied them into heap-independent `Box`/`Arc`-RAII off-heap cells, NOT
     ///   the receiver's young `Region`. They are owned (and freed on consume) by
     ///   the [`InboxEntry`], so they need no root for liveness, and they hold no
@@ -1149,7 +1115,7 @@ impl Inbox {
     ///
     /// Deferring the adjustment off the removal is what lets the convert path be
     /// a true in-place swap while the discard path keeps the prior
-    /// [`Inbox::remove_entry`] save-pointer semantics, with no double-adjust to
+    /// `Inbox::remove_entry` save-pointer semantics, with no double-adjust to
     /// get wrong at the `index == save_ptr - 1` boundary.
     pub fn take_next_queued_signal(&mut self) -> Option<(usize, Signal)> {
         if self.signal_count == self.high_prio.len() {
@@ -1206,7 +1172,7 @@ impl Inbox {
     /// Residency-aware counterpart of [`Self::convert_signal_in_place`]: a
     /// drained Exit/Down signal folded into a message for an `off_heap`-mode
     /// receiver lands in an off-heap fragment (its term took the same
-    /// [`Process::copy_message_home`](crate::Process::copy_message_home) path)
+    /// `Process::copy_message_home` path)
     /// and is excluded from the GC rootset. See
     /// [`Self::push_message_with_residency`].
     pub fn convert_signal_in_place_with_residency(
@@ -1246,7 +1212,7 @@ impl Inbox {
     ///
     /// A signal removed strictly before the save pointer shifts the message the
     /// pointer addresses down by one, so the pointer must follow it down to keep
-    /// addressing the same message -- the invariant [`Inbox::remove_entry`]
+    /// addressing the same message -- the invariant `Inbox::remove_entry`
     /// maintains. A signal at or after the pointer leaves it untouched. `index`
     /// is the original removal index and the save pointer is still its pre-take
     /// value (the take did not adjust it), so this reproduces `remove_entry`'s
@@ -1310,7 +1276,7 @@ impl Inbox {
 
     /// Whether a queued exit signal would terminate the owner at its next
     /// drain, given `trap_exit`. See
-    /// [`crate::signal_queue::pending_fatal_exit_over`] for the decision table.
+    /// `signal_queue::pending_fatal_exit_over` for the decision table.
     pub fn pending_fatal_exit(&self, trap_exit: bool) -> bool {
         pending_fatal_exit_over(self.signal_iter(), trap_exit)
     }

@@ -58,7 +58,7 @@
 //! steeply with N (measured: ~33 ns at N=1, ~80 ns at N=4, ~145 ns at N=8,
 //! ~97 ns at N=16 on a 32-CPU powersave host; see `benches/live_set_contains.rs`).
 //!
-//! The set is therefore sharded into [`NUM_SHARDS`] independent
+//! The set is therefore sharded into `NUM_SHARDS` independent
 //! `RwLock<HashSet<ErlPid>>` buckets, keyed by the low bits of the local pid
 //! `id` (which the `PidGenerator` increments by one per spawn, so consecutive
 //! pids round-robin across shards). A `contains` probe locks ONE shard; a
@@ -127,7 +127,7 @@ pub fn new_shared() -> SharedLiveSet {
 }
 
 /// The node-global set of live (created, not-yet-exited) local-node pids,
-/// sharded into [`NUM_SHARDS`] independent `RwLock<HashSet<ErlPid>>` buckets.
+/// sharded into `NUM_SHARDS` independent `RwLock<HashSet<ErlPid>>` buckets.
 #[derive(Debug)]
 pub struct LiveSet {
     shards: [RwLock<HashSet<ErlPid>>; NUM_SHARDS],
