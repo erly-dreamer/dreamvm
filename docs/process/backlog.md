@@ -178,6 +178,14 @@ implementation plan.
 
 Current quality-of-life candidates:
 
+- **Native-process compile boundary.** Implement the coarse, additive
+  `native-processes` -> `beam` capability split described in
+  `docs/design/native-process-capability-boundary.md`. Extract the shared
+  process kernel before adding Cargo features; the native-only acceptance graph
+  must omit the interpreter, IR, loader, code server, ETS, distribution, ports,
+  and BIF implementation crates. Keep runtime bundle profiles separate, retain
+  full BEAM as the default, and test default, native-only, and feature-unified
+  consumers.
 - **Runtime boundary follow-ups.** Keep the maintainer detail in
   `docs/rust-interop/known-issues.md`; this queue owns the implementation work:
   add a native suspend-and-resume context above `AwaitMailbox`; run daemon boot
@@ -636,7 +644,12 @@ means isolation is incomplete).
 - **[Deployment]** WASM / embedded / unikernel deployment targets -- a Rust BEAM VM could target these in the beyond-BEAM era; parked, not declined.
 - **[Stdlib]** Collapse the duplicated dist-leg sequence: `serve_on_demand_dist_step` (`daemon_cmd.rs`) inlines the same accept/flush/poll/disconnect legs as `run_until_signal`; extract a shared `serve_dist_step(node, scheduler)` when a clean acceptance gate (liveview + multi-node Phoenix) is available to re-validate the daemon loop. See `b1-net-kernel-start-on-demand-dist.md`.
 - **[Substrate]** Boot-driver "retry on Drained" special-case accretion: the synchronous boot driver (`boot_executor`/`drive_until_exit`) answers "quiescent vs waiting on external IO/timers" with an ad-hoc, growing retry-on-`Drained` list (trap futures, sockets, ports, receive-timer); a unified "any process parked on an unresolved external condition -> not done" predicate is cleaner. Cleanliness-only (not a bug).
-- **[Crate-org]** `dreamvm-sched` god-object decomposition -> `dreamvm-sched` (run loop) + `dreamvm-env` (code/atoms/modules/ets) + `dreamvm-controllers` (AC/boot). Pre-1.0 structural cleanup.
+- **[Crate-org]** Finish the physical `dreamvm-sched` crate split after the
+  native-process compile boundary establishes the right process-kernel and
+  BEAM-engine ownership. The in-crate `Environment`, `ControllerSet`,
+  `SchedulerIo`, and run-loop decomposition has landed; do not repeat that
+  work as a speculative `dreamvm-env` extraction before the dependency seam is
+  known.
 - **[Crate-org]** `dreamvm-etf` vs `erly-etf` overlap -- walk `dreamvm-etf` exports, decide per-symbol (upstream / DREAM-side / merge into `dreamvm-distribution`). Pre-1.0 cleanup pass when other distribution work touches it.
 - **[Design-debt]** Build a dependency DAG before the next big substrate chunk (multi-scheduler gates K3 reduction / GC root-narrowing / signal MPSC / per-VM isolation; term-repr blocks `bs_*`; `apply_fun` external-fun trap unblocks telemetry-intercept removal) if sequencing becomes the bottleneck.
 - **[Design-debt]** `apply_fun`/outcome-surface redesign: ADJUDICATED by `docs/design/native-boundary-substrate.md` Part 2 (adopt the typestate Env; keep the fold; reclassify `NativeOutcome` interpreter-internal) and EXECUTED by the interop increments (B3, C5/R6). Remaining v0.9 slice is only the §3.4 structural cleanups the interop does not force: the `ProcessBifCtx` field-sprawl split (item 6) + declarative `try_intercept_*` (item 8).
