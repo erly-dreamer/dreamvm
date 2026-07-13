@@ -1,6 +1,9 @@
 [runtime]
 profile = "elixir"
 
+[[beam_projects]]
+kind = "mix"
+
 [native]
 crates = [
   { name = "supervised-counter-native", path = "native/counter" },

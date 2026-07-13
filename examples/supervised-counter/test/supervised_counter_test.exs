@@ -3,8 +3,19 @@ defmodule SupervisedCounterTest do
 
   @tag timeout: 15_000
   test "the generated DREAM binary runs the supervised Rust lifecycle" do
-    binary = Path.expand("../build/bin/dreamvm", __DIR__)
-    assert File.regular?(binary), "run `dreamvm build` before `mix test`"
+    assembled = Path.expand("../build/bin/dreamvm", __DIR__)
+    assert File.regular?(assembled), "run `dreamvm build` before `mix test`"
+
+    clean =
+      Path.join(
+        System.tmp_dir!(),
+        "dreamvm-supervised-counter-#{System.unique_integer([:positive])}"
+      )
+
+    File.mkdir_p!(clean)
+    on_exit(fn -> File.rm_rf!(clean) end)
+    binary = Path.join(clean, "dreamvm")
+    File.cp!(assembled, binary)
 
     eval = """
     {:ok, _} = Application.ensure_all_started(:supervised_counter)
@@ -18,8 +29,8 @@ defmodule SupervisedCounterTest do
     {output, status} =
       System.cmd(
         binary,
-        ["elixir", "-pa", Path.expand(Mix.Project.compile_path()), "-e", eval],
-        cd: Mix.Project.build_path(),
+        ["elixir", "-e", eval],
+        cd: clean,
         stderr_to_stdout: true
       )
 

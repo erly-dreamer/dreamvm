@@ -11,14 +11,15 @@ The Rust and Elixir code live together:
 - `native/counter/src/lib.rs` defines the typed request protocol and service;
 - `lib/supervised_counter/application.ex` contains the normal OTP child spec;
 - `lib/supervised_counter/demo.ex` drives the crash and restart;
-- `test/supervised_counter_test.exs` runs the behavior in the assembled DREAM
-  binary.
+- `dream.build.toml` compiles and embeds the Mix application beside the native
+  crate;
+- `test/supervised_counter_test.exs` copies only the assembled DREAM binary to
+  a clean directory and runs the behavior there.
 
 ## Prerequisites
 
 - an installed distribution build of `dreamvm` on `PATH`;
-- stable Rust 1.85 or newer;
-- `mise` with the Erlang and Elixir versions pinned by DREAM installed.
+- the Rust, Erlang, and Elixir toolchains pinned by DREAM's `mise.toml`.
 
 From this directory, assemble the application-specific VM and run the Mix test:
 
@@ -37,10 +38,11 @@ Result: 1 passed
 ```
 
 `--no-start` keeps the host OTP VM from starting this application. The ExUnit
-case starts it inside `build/bin/dreamvm`, where the Rust service is linked and
-registered, then checks the result from the child VM. The panic report in the
-captured child output is expected: only the counter process dies, and its Elixir
-supervisor replaces it.
+case copies the generated executable to a clean directory and starts the
+bundled application there. The Rust service is linked and registered in the
+same executable; no loose `ebin`, application source, or system Elixir runtime
+is available to the child. The panic report in its captured output is expected:
+only the counter process dies, and its Elixir supervisor replaces it.
 
 The native crate names only the public `dreamvm-native` package. While DREAM's
 crates remain unpublished, `dreamvm build` resolves that exact package version
