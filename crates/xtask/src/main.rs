@@ -499,6 +499,7 @@ fn cmd_preflight() -> Result<(), String> {
                 "examples/native-supervision/src",
                 "examples/process-homes/src",
                 "examples/supervised-counter/native/counter/src",
+                "examples/tokio-host/src",
                 "tests/external-consumers/native-sdk/src",
             ],
             None,
@@ -746,6 +747,10 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
     }
 
     let native_only = HashSet::from([("dreamvm-native".to_owned(), DependencyKind::Normal)]);
+    let native_with_tokio = HashSet::from([
+        ("dreamvm-native".to_owned(), DependencyKind::Normal),
+        ("tokio".to_owned(), DependencyKind::Normal),
+    ]);
     let interop_test = HashSet::from([
         ("dreamvm-native".to_owned(), DependencyKind::Normal),
         ("dreamvm-test".to_owned(), DependencyKind::Development),
@@ -769,7 +774,12 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
         (
             "process-homes",
             "dreamvm-process-homes-example",
-            native_only,
+            native_only.clone(),
+        ),
+        (
+            "tokio-host",
+            "dreamvm-tokio-host-example",
+            native_with_tokio,
         ),
         (
             "interop-testing",
@@ -799,7 +809,7 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
             ));
         }
 
-        if matches!(*name, "native-supervision" | "process-homes") {
+        if matches!(*name, "native-supervision" | "process-homes" | "tokio-host") {
             let sdk = example_package
                 .dependencies
                 .iter()
@@ -838,7 +848,7 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
             ));
         }
 
-        if matches!(*name, "native-supervision" | "process-homes") {
+        if matches!(*name, "native-supervision" | "process-homes" | "tokio-host") {
             let forbidden_native_packages = [
                 "dreamvm",
                 "dreamvm-interp",

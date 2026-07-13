@@ -1,0 +1,12 @@
+[workspace]
+
+[package]
+name = "dreamvm-tokio-host-example"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[dependencies]
+dreamvm-native = { path = "../../crates/dreamvm-native", default-features = false, features = ["native-processes"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

@@ -6,6 +6,7 @@ example.
 ## Build with Rust and BEAM
 
 - [Run the native counter example](../examples/native-counter/)
+- [Embed DREAM in a Tokio application](../examples/tokio-host/)
 - [Choose a Rust process home](../examples/process-homes/)
 - [Embed Erlang rules in a Rust application](../examples/embedded-rules/)
 - [Supervise a Rust service from Elixir](../examples/supervised-counter/)

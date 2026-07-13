@@ -23,6 +23,8 @@ Choose the example closest to the application you are building:
 
 - [Native counter](../../examples/native-counter/) is the smallest typed Rust
   service hosted by an embedded DREAM VM.
+- [Tokio host](../../examples/tokio-host/) lends an existing runtime to DREAM,
+  awaits a typed call, and performs graceful shutdown off the async workers.
 - [Native supervision](../../examples/native-supervision/) restarts a failed
   async Rust worker behind one registered name.
 - [Process homes](../../examples/process-homes/) uses the Rust-only
@@ -58,7 +60,9 @@ therefore remains additive if another dependency requests the full VM.
 - [Coming from Erlang or Elixir](12-coming-from-erlang.md) shows how a native
   service fits into BEAM protocols, tests, and supervision trees.
 - [Embedding DREAM](14-embedding.md) covers VM ownership, runtime contents,
-  Tokio integration, multiple local VMs, and shutdown.
+  Tokio integration, multiple local VMs, and shutdown. The checked
+  [Tokio-host example](../../examples/tokio-host/) provides the complete async
+  application path.
 - [Building a mixed application](07-assembly.md) covers `dreamvm build`, native
   crates, Mix/rebar3/Gleam projects, runtime profiles, and application startup.
 - [Terms and codecs](02-terms-and-codec.md), [messaging](04-messaging.md), and

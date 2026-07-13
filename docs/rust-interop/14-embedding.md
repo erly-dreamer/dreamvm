@@ -346,6 +346,10 @@ The lent runtime must outlive every VM using it. DREAM never shuts it down.
 Multiple VMs may borrow the same handle; stopping one leaves the runtime and
 the other VMs running.
 
+The checked [Tokio-host example](../../examples/tokio-host/) adds a typed
+service and awaited call to this lifecycle. Its test runs the complete path
+against a native-only VM.
+
 ## Run multiple local VMs
 
 Multiple `Dream` instances can run concurrently in one process. Each has its

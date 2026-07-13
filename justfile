@@ -56,7 +56,7 @@ gate: _guard-cargo-target
     cargo xtask check-trace-oracle
     cargo xtask check-sdk-consumer
     cargo test --benches -p dreamvm-native
-    cargo run --quiet -p dreamvm-cli -- lint --deny-lints examples/embedded-rules/src examples/embedded-rules/tests examples/interop-testing/src examples/interop-testing/tests examples/native-counter/src examples/native-supervision/src examples/process-homes/src examples/supervised-counter/native/counter/src tests/external-consumers/native-sdk/src
+    cargo run --quiet -p dreamvm-cli -- lint --deny-lints examples/embedded-rules/src examples/embedded-rules/tests examples/interop-testing/src examples/interop-testing/tests examples/native-counter/src examples/native-supervision/src examples/process-homes/src examples/supervised-counter/native/counter/src examples/tokio-host/src tests/external-consumers/native-sdk/src
 
 # Pre-commit + fast tests. Adds `cargo test --lib --tests` to `just gate`
 # so a BIF / registry / IR change that breaks an existing unit or integration
