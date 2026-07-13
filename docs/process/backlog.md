@@ -179,6 +179,19 @@ Current quality-of-life candidates:
   shared container carrying `Term`, then make process-local terms non-sendable
   or require an owned/off-heap transfer type such as `OwnedTerm`. A runtime
   `is_atomically_boxed()` check is useful diagnostics, not a soundness boundary.
+- **GC generation accounting.** Arena major collection derives young-versus-old
+  survivors from aggregate counts (`old_kept = min(old_before, survivors)`), so
+  a root set containing survivors from both regions can misattribute the
+  per-generation `GcStats` fields even when the total and resulting heap are
+  correct. Snapshot major collection already preserves provenance. The shared
+  counters are also named as BEAM words, but arena `Region::len()` counts
+  16-byte cons cells as one unit and omits separately allocated boxed payload
+  words; snapshot mode counts top-level snapshot terms. This makes both
+  `statistics(garbage_collection)` and `GcStats::reduction_cost()` underdefined
+  rather than OTP-exact. Add mixed-generation and mixed-shape failing tests,
+  define one word-accounting unit across collectors, carry provenance through
+  arena major, and remove the duplicate `young_dropped` shadow assignment in
+  the same focused repair.
 - **Finish the shared process-kernel extraction.** The coarse, additive
   `native-processes` -> `beam` feature boundary, native-only example, forbidden
   dependency checks, and feature-unification fixture are implemented. The
