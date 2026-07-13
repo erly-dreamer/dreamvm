@@ -811,6 +811,26 @@ is a fix-now bug under the standing parity bar, never a CONTINGENT entry.
   OTP bump (update `INTERP_DISPATCH_BIFS` if an intercept changes) +
   per-surface key parity (`process_info`/`statistics`/`port_info`/
   `system_info`) per `docs/process/otp-bump-procedure.md`.
-- **[Research-lead]** Standing research threads (dispatch when `plan.md` Now/Up-next + backlog thin): (1) stdlib coverage sweep vs OTP 29.0.1 `erts/preloaded`+`lib/stdlib`+`lib/kernel` (cumulative); (2) tooling-persona first-day flow `mix new`/`deps.get`/`iex`/`test`/`release`; (3) observability smoke `observer_cli`/`:dbg`/`:recon`/`:fprof`; (4) Phoenix acceptance for raw Channels, Postgres/Ecto, presence churn, and file-backed reload; (5) OTP-version-bump dry run; (6 = perf-workload measurement sweep, now the `docs/perf/` program); (7) cluster-ops smoke -- rolling upgrade / partition-heal / drain / add-remove (`docs/process/cluster-ops-smoke-plan.md`, gated on Chain A); (8) rebar3 direct-regression completion -- `new`, `ct`, `release`, interactive `shell`, and online dependencies (compile/eunit is maintained; `new`/`ct`/`release` were exercised manually; see section 6); (9) dialyzer/typer (`docs/design/dialyzer-typer-compat.md`); (10) Common Test via `ct_run` (`docs/design/ct-run-compat.md`); (11) stress/soak S1 1h/S2 8h/S3 24h (`docs/process/stress-soak-plan.md`) + fast VM-core companion `scripts/soak.sh` (`SCALE=quick|full`) + `scripts/soak-dist.sh` (2-daemon cluster churn, `ROUNDS=N`) + `scripts/soak-gc-dialyzer.sh` (GAP-9/11/14 rootset ladder); (12) migration-doc smoke (pre-1.0).
+- **[Research-lead]** Standing research threads. Pick one when `plan.md`, its
+  up-next work, and the concrete backlog are thin:
+  - stdlib coverage against the pinned OTP `erts/preloaded`, `stdlib`, and
+    `kernel` modules;
+  - the tooling first-day flow: `mix new`, `deps.get`, `iex`, `test`, and
+    `release`;
+  - observability smoke with `observer_cli`, `dbg`, `recon`, and `fprof`;
+  - Phoenix acceptance for raw Channels, Postgres/Ecto, Presence churn, and
+    file-backed reload;
+  - an OTP-version-bump dry run;
+  - performance workload measurement under `docs/perf/`;
+  - cluster operations: rolling release, partition and heal, application drain,
+    and dynamic membership (`docs/process/cluster-ops-smoke-plan.md`);
+  - direct rebar3 regressions for `new`, Common Test, release construction,
+    interactive `shell`, and online dependencies;
+  - Dialyzer and Typer (`docs/design/dialyzer-typer-compat.md`);
+  - Common Test through `ct_run` (`docs/design/ct-run-compat.md`);
+  - sustained Phoenix soak and structured reporting. The current VM-core,
+    distribution, and callback-heavy GC rigs are documented in
+    `docs/process/stress-soak-plan.md`;
+  - a pre-1.0 migration-documentation smoke test.
 - **[Methodology]** Standing design lessons (bias future decisions): smoke-test-discipline pulls UX concerns earlier than the empirical loop; multi-scheduler-readiness audit on each substrate change; minimal-daemon rigs catch substrate bugs in minutes; intercept fewer things (each ssl/gen_tcp/logger/io intercept is a future divergence + can mask a missing fixture -- try removal against a VM with the OTP modules preloaded; each intercept declares its trigger-to-remove); "no internal consumer yet" is not a valid deferral for BEAM-compat behaviour (audience is real `.erl`/`.ex`/Gleam `.beam`); sync `Handle::block_on` in a BIF body freezes every process (std::net for sync, trap_io for async); wholesale rewrites must grep-forward existing fixes + the fix should pin a unit test; a bad BIF in a supervised process cascades as "WS silent 60s" (match-spec gap -> badarg -> rate-limited restart loop, looks like a flake); test-fixture identity must be cluster-unique (`node()`/`system_time`, not per-VM `unique_integer`); LV `handle_info` for `Phoenix.Socket.Broadcast` suppresses the channel auto-forward (assert on rendered diff, not the broadcast shape); any "X diverges from OTP" observation must cite the OTP source line before opening a fix chunk (several prior ones were misdiagnosed).
 - **[Standing]** Erly drift watch: `../erly` changes under us; accommodate minimally DREAM-side, route genuine erly concerns to the erly workspace.

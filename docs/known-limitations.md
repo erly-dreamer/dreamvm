@@ -1,7 +1,7 @@
 # Known limitations
 
 This page lists current user-visible limits, not completed work or old milestone
-history. It was last reviewed against OTP 29.0.1 on 2026-07-12.
+history. Compatibility statements use the OTP version pinned in `mise.toml`.
 
 DREAM is pre-1.0. APIs and packaging may change before the stability gate in
 [ADR 0007](decisions/0007-versioning-and-stability.md).
@@ -91,8 +91,10 @@ The Rust SDK is active pre-1.0 work. Important current limits include:
 - graceful shutdown covers registered application masters and the kernel
   shutdown hook, but detached and unsupervised processes remain the host
   application's responsibility;
-- resolver-backed destinations such as `{Name, Node}`, `global`, and `via`
-  remain local-only. Concrete remote pids use the normal distribution path.
+- Fiber sends support remote pids and `{Name, Node}`. Fiber calls support remote
+  pids, but remote registered names are not yet complete across the full
+  distribution monitor lifecycle. `global` and `via` also need a callback into
+  BEAM to run their resolver contracts.
 
 The maintainer-level [Rust interop issue register](rust-interop/known-issues.md)
 contains the detailed evidence. The public surface remains subject to redesign
@@ -105,8 +107,11 @@ emulator across ERTS versions is not supported. The complete three-node
 Tokenboard rolling native-code upgrade is also not yet one strict,
 uninterrupted release test; see [Rust interop acceptance](rust-interop/09-acceptance.md).
 
-Some acceptance harnesses skip when an external prerequisite is absent. A
-strict release mode that treats missing prerequisites as failures remains work.
+`just preflight` fails before the suite when the pinned toolchains,
+`cargo-nextest`, or Unix PTY support are unavailable. A few network acceptance
+tests can still print `SKIP` when the host cannot provide loopback or EPMD
+behavior; inspect the output rather than treating a skipped scenario as release
+evidence.
 
 ## Performance
 
