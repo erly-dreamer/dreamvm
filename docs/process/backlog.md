@@ -200,10 +200,7 @@ Current quality-of-life candidates:
   local-cluster facade.
 - **Mixed-language assembly completion.** Add pinned toolchain acquisition,
   isolated online/offline object reuse, and filesystem development overlays
-  with defined precedence and reload
-  invalidation. Prove explicit applications, Mix, rebar3, Gleam, and native
-  Rust code together in one clean-copy executable with no build tools, caches,
-  or loose application files available at runtime.
+  with defined precedence and reload invalidation.
 - **CLI tooling follow-ups.** Replace the stale public CLI reference with the
   current command and launcher surfaces, and provide a useful DREAM-native
   remsh client story for single-binary deployments.

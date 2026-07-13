@@ -298,9 +298,6 @@ report an unstamped build instead.
 - `dreamvm build` has no toolchain downloader, isolated object cache, or locked
   offline mode. Cargo and each BEAM build tool use the host environment and
   their native caches.
-- A single clean executable is covered separately for explicit applications,
-  Mix, and a combined rebar3/Gleam graph. One acceptance case combining all
-  producer kinds is still missing.
 - Filesystem development overlays and reload invalidation are not part of the
   build manifest yet.
 - Native libraries and executable ports inside BEAM application payloads are

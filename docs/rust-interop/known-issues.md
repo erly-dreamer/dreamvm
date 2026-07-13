@@ -136,17 +136,6 @@ workload invalid.
 Owner: native interop performance coverage in the
 [interop backlog](../process/backlog.md#1-the-interop-buildout).
 
-### Assembly producers lack one combined clean-copy acceptance
-
-Strict tests separately copy and run an explicit application bundle, a locked
-Mix graph, and a combined rebar3/Gleam graph without their build inputs. No
-single acceptance build combines all three producer kinds and native Rust code,
-so duplicate identity, ordering, and provenance interactions across the whole
-manifest remain unproved.
-
-Owner: CLI assembly acceptance in the
-[interop backlog](../process/backlog.md#1-the-interop-buildout).
-
 ### Fiber parking polls every scheduler pass
 
 A parked fiber keeps its trap published and is polled by

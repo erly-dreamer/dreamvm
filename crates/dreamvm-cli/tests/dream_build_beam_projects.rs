@@ -1,4 +1,5 @@
-//! rebar3 and Gleam projects survive assembly as one source-free executable.
+//! Explicit applications, Mix, rebar3, Gleam, and Rust survive assembly as one
+//! source-free executable.
 
 mod support;
 
@@ -9,6 +10,18 @@ use support::{dream_bin, tempdir};
 
 fn fixture_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/build-projects")
+}
+
+fn mix_fixture_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mix_producer")
+}
+
+fn application_fixture_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/application_bundle")
+}
+
+fn native_fixture_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/supervised-counter/native/counter")
 }
 
 fn copy_tree(source: &Path, destination: &Path) {
@@ -52,6 +65,16 @@ fn pinned_gleam() -> PathBuf {
     path
 }
 
+fn pinned_mix() -> PathBuf {
+    let path = PathBuf::from(mise_output(&["which", "mix"]));
+    assert!(
+        path.is_file(),
+        "pinned Mix executable is missing: {}",
+        path.display()
+    );
+    path
+}
+
 fn pinned_rebar3() -> PathBuf {
     let root = PathBuf::from(mise_output(&["where", "elixir"]));
     let versions = std::fs::read_dir(root.join(".mix/elixir"))
@@ -78,16 +101,20 @@ fn copy_tool(source: &Path, destination: &Path) {
 }
 
 #[test]
-#[ignore = "builds one release executable with the pinned rebar3 and Gleam toolchains"]
-fn assembled_rebar3_and_gleam_graphs_run_without_build_inputs() {
+#[ignore = "builds one release executable with the pinned BEAM toolchains and Hex cache"]
+fn every_application_source_builds_one_executable_without_build_inputs() {
     let workspace = tempdir("beam-projects-build");
     let source = workspace.join("source");
-    copy_tree(&fixture_root(), &source);
+    copy_tree(&fixture_root(), &source.join("build-projects"));
+    copy_tree(&mix_fixture_root(), &source.join("mix"));
+    copy_tree(&application_fixture_root(), &source.join("applications"));
+    copy_tree(&native_fixture_root(), &source.join("native"));
 
     let tools = workspace.join("tools");
     std::fs::create_dir_all(&tools).expect("create tool directory");
     let rebar3 = tools.join("rebar3");
     let gleam = tools.join("gleam");
+    let mix = pinned_mix();
     copy_tool(&pinned_rebar3(), &rebar3);
     copy_tool(&pinned_gleam(), &gleam);
 
@@ -96,9 +123,10 @@ fn assembled_rebar3_and_gleam_graphs_run_without_build_inputs() {
     std::fs::write(
         &manifest,
         format!(
-            "[runtime]\nprofile = \"otp\"\n\n[[beam_projects]]\nkind = \"rebar3\"\nproject = \"source/rebar3\"\ntool = {:?}\n\n[[beam_projects]]\nkind = \"gleam\"\nproject = \"source/gleam/app\"\ntool = {:?}\n",
+            "[runtime]\nprofile = \"elixir\"\n\n[[applications]]\nname = \"dependency_probe\"\nversion = \"2.0.0\"\npath = \"source/applications/dependency_probe-2.0.0\"\n\n[[applications]]\nname = \"bundle_probe\"\nversion = \"1.0.0\"\npath = \"source/applications/bundle_probe-1.0.0\"\n\n[[beam_projects]]\nkind = \"rebar3\"\nproject = \"source/build-projects/rebar3\"\ntool = {:?}\n\n[[beam_projects]]\nkind = \"gleam\"\nproject = \"source/build-projects/gleam/app\"\ntool = {:?}\n\n[[beam_projects]]\nkind = \"mix\"\nproject = \"source/mix\"\ntool = {:?}\n\n[native]\ncrates = [{{ name = \"supervised-counter-native\", path = \"source/native\" }}]\n",
             rebar3.display().to_string(),
             gleam.display().to_string(),
+            mix.display().to_string(),
         ),
     )
     .expect("write build manifest");
@@ -123,7 +151,7 @@ fn assembled_rebar3_and_gleam_graphs_run_without_build_inputs() {
     std::fs::copy(&output, &binary).expect("copy only assembled executable");
     std::fs::remove_dir_all(&workspace).expect("remove every source, tool, and build input");
 
-    let eval = "Info=dreamvm:build_info(), Apps=maps:get(applications,Info), Names=[binary_to_list(maps:get(name,A))||A<-Apps], io:format(\"APPS=~s~nREBAR=~p~nGLEAM=~p~n\",[lists:join($,,Names),dream_rebar_fixture:probe(),dream_gleam_fixture:probe()]), halt(0).";
+    let eval = "Info=dreamvm:build_info(), Apps=maps:get(applications,Info), Names=[binary_to_list(maps:get(name,A))||A<-Apps], Natives=maps:get(natives,Info), {ok,_}=dreamvm:spawn_native(supervised_counter,[],counter), io:format(\"APPS=~s~nNATIVES=~p~nEXPLICIT=~p~nREBAR=~p~nGLEAM=~p~nMIX=~p~nRUST=~p~n\",[lists:join($,,Names),Natives,bundle_probe:probe(),dream_rebar_fixture:probe(),dream_gleam_fixture:probe(),'Elixir.MixProducerProbe':full_probe(),gen_server:call(counter,{increment,7})]), halt(0).";
     let mut runtime = assert_cmd::Command::new(&binary);
     runtime
         .args(["erl", "-noshell", "-eval", eval])
@@ -141,11 +169,28 @@ fn assembled_rebar3_and_gleam_graphs_run_without_build_inputs() {
         String::from_utf8_lossy(&runtime.stderr)
     );
     let stdout = String::from_utf8_lossy(&runtime.stdout);
+    for application in [
+        "dependency_probe",
+        "bundle_probe",
+        "dream_rebar_dep",
+        "dream_rebar_fixture",
+        "dream_gleam_dep",
+        "dream_gleam_fixture",
+        "mix_producer_probe",
+        "telemetry",
+    ] {
+        assert!(
+            stdout.contains(application),
+            "{application} is absent from build provenance: {stdout}"
+        );
+    }
     assert!(
-        stdout.contains(
-            "APPS=dream_rebar_dep,dream_rebar_fixture,dream_gleam_dep,dream_gleam_fixture"
-        ),
-        "build-info application order changed: {stdout}"
+        stdout.contains("NATIVES=[#{") && stdout.contains("supervised-counter-native"),
+        "native crate provenance is absent: {stdout}"
+    );
+    assert!(
+        stdout.contains("EXPLICIT={bundle_probe,dependency_probe}"),
+        "explicit application graph did not run: {stdout}"
     );
     assert!(
         stdout.contains("REBAR={42,<<\"hello from rebar3\\n\">>}"),
@@ -154,6 +199,14 @@ fn assembled_rebar3_and_gleam_graphs_run_without_build_inputs() {
     assert!(
         stdout.contains("GLEAM={42,<<\"hello from Gleam\\n\">>}"),
         "Gleam app did not call its dependency and read bundled priv: {stdout}"
+    );
+    assert!(
+        stdout.contains("MIX={mix_producer_probe,<<\"bundled-from-mix\\n\">>,true}"),
+        "Mix app did not start its dependency and read bundled priv: {stdout}"
+    );
+    assert!(
+        stdout.contains("RUST={count,7}"),
+        "BEAM code did not call the linked Rust gen_server: {stdout}"
     );
     assert_eq!(
         std::fs::read_dir(&clean)
