@@ -735,6 +735,13 @@ const DIALYZER_OTP29_OPTIONS: &[&str] = &[
     "-Wspecdiffs",
 ];
 
+fn help_mentions_option(help: &str, option: &str) -> bool {
+    help.split_ascii_whitespace().any(|word| {
+        word.trim_matches(|character| matches!(character, ',' | ';' | '[' | ']' | '(' | ')'))
+            == option
+    })
+}
+
 #[test]
 fn namespaced_dialyzer_help_covers_the_otp_29_option_model() {
     let output = dreamvm_cli()
@@ -746,7 +753,10 @@ fn namespaced_dialyzer_help_covers_the_otp_29_option_model() {
     let help = String::from_utf8(output.stdout).expect("Dialyzer help is UTF-8");
 
     for option in DIALYZER_OTP29_OPTIONS {
-        assert!(help.contains(option), "missing Dialyzer option {option}");
+        assert!(
+            help_mentions_option(&help, option),
+            "missing Dialyzer option {option}"
+        );
     }
     assert!(help.contains("--shell"), "missing launcher-level --shell");
     assert!(help.contains("DIALYZER_CONFIG"));
@@ -1014,11 +1024,11 @@ fn compatibility_launchers_match_the_pinned_tools() {
     let namespaced_help = String::from_utf8_lossy(&namespaced_dialyzer_help.stdout);
     for option in DIALYZER_OTP29_OPTIONS {
         assert!(
-            upstream_help.contains(option),
+            help_mentions_option(&upstream_help, option),
             "pinned Dialyzer no longer documents {option}"
         );
         assert!(
-            namespaced_help.contains(option),
+            help_mentions_option(&namespaced_help, option),
             "DREAM Dialyzer guide omits {option}"
         );
     }

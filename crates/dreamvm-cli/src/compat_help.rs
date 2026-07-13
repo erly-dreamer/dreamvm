@@ -250,7 +250,7 @@ Input selection:
 
 Analysis and PLTs:
   --src                         Analyze Erlang source instead of BEAM files
-  -DNAME[=TERM]                 Define a source preprocessor name (repeatable)
+  -D NAME[=TERM]                Define a source preprocessor name (repeatable)
   -I DIR                        Add a source include directory (repeatable)
   -pa DIR                       Prepend an Erlang code path (repeatable)
   --build_plt                   Build a classic PLT from scratch
