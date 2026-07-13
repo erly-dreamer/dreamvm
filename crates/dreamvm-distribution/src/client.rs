@@ -781,14 +781,11 @@ impl PeerConnection {
         })
     }
 
-    /// Route a batch of gathered events by pushing each onto a persistent
-    /// [`DistInboxSender`] (the scheduler-drain path, task #5 chunk 3b).
+    /// Route a batch of gathered events through a persistent [`DistInboxSender`].
     ///
-    /// This is the chunk-3b cutover of [`route_events`](Self::route_events):
-    /// instead of calling `apply_events_to_table` to mutate `ProcessTable`
-    /// inline, each decoded [`DreamDistEvent`] is pushed onto the inbox and
-    /// the scheduler drains it at slot entry. `ProcessTable` is never touched
-    /// here; all mutations run at the scheduler drain site.
+    /// Unlike [`Self::route_events`], this method does not mutate a
+    /// `ProcessTable` inline. It pushes each decoded [`DreamDistEvent`] onto the
+    /// inbox, and the scheduler applies it at slot entry.
     ///
     /// # Wire-level replies
     ///
@@ -802,19 +799,18 @@ impl PeerConnection {
     /// - **`MONITOR_P_EXIT noproc`**: when a remote process monitors a local
     ///   pid that is absent, OTP replies immediately with `noproc`. In the
     ///   inbox path we cannot check pid liveness without `ProcessTable`.
-    ///   Chunk-4a solution (Q1): the `DistEvent::MonitorP` is pushed to the
-    ///   scheduler as normal; `apply_dist_events` checks pid liveness and, when
-    ///   the target is absent, parks a [`dreamvm_sched::NoprocReply`] on
-    ///   `pending_dist_replies`.  The daemon drains this queue via
-    ///   `flush_pending_dist_noproc_replies` -> `DreamNode::send_monitor_p_exit_noproc`
-    ///   -> `PeerConnection::send_monitor_p_exit_noproc` (which sends the wire
-    ///   frame AND removes the optimistic `dist_monitors` entry).
+    ///   The `DistEvent::MonitorP` is pushed to the scheduler as normal;
+    ///   `apply_dist_events` checks pid liveness and, when the target is absent,
+    ///   parks a reply on `pending_dist_replies`. The daemon drains this queue
+    ///   via `flush_pending_dist_noproc_replies`, which ultimately calls
+    ///   `PeerConnection::send_monitor_p_exit_noproc` to send the wire frame and
+    ///   remove the optimistic `dist_monitors` entry.
     ///
-    /// # Connection-level recording (Q2)
+    /// # Connection-level recording
     ///
-    /// Same as [`route_events`]: `dist_links` / `dist_monitors` recording on
-    /// `PeerConnection` happens before pushing to the inbox, per design Q2(a).
-    /// Only `ProcessTable` writes move to the scheduler.
+    /// As in [`Self::route_events`], `dist_links` and `dist_monitors` are
+    /// recorded on `PeerConnection` before the event enters the inbox. Only
+    /// `ProcessTable` writes move to the scheduler.
     ///
     /// # Return value
     ///

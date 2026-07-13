@@ -1,4 +1,4 @@
-//! CN/SAN-to-node-name pinning verifier for mTLS dist (v0.6).
+//! CN/SAN-to-node-name pinning for mutual-TLS distribution.
 //!
 //! # The impersonation hazard
 //!
@@ -26,14 +26,14 @@
 //!
 //! DREAM mirrors this asymmetry. The initiator-side pin (`node_name_pin`,
 //! default `true`, configurable via `[tls] node_name_pin = false`) is enforced
-//! during the TLS handshake by [`ServerSidePinVerifier`]. The acceptor side has
-//! no per-node pin: like OTP's empty-allowed-list default, a CA-valid client
-//! cert is accepted regardless of node name (the CA gate is the active control).
-//! [`ClientSidePinVerifier`] is the structural hook for this side but is a
-//! no-op at the CN/SAN layer because the peer node name is unavailable at TLS
-//! time. A per-node acceptor pin would require resolving the peer's claimed
-//! node name post-handshake and re-checking the cert -- an extension OTP does
-//! not perform; not implemented.
+//! during the TLS handshake by the server-certificate verifier. The acceptor
+//! side has no per-node pin: like OTP's empty-allowed-list default, a CA-valid
+//! client cert is accepted regardless of node name (the CA gate is the active
+//! control). The client-certificate verifier is the structural hook for this
+//! side but is a no-op at the CN/SAN layer because the peer node name is
+//! unavailable at TLS time. A per-node acceptor pin would require resolving the
+//! peer's claimed node name after the handshake and re-checking the cert, which
+//! OTP does not do and DREAM does not currently implement.
 //!
 //! # How pinning works
 //!
@@ -63,7 +63,7 @@
 //!
 //! For the acceptor side the expected node name is not available at TLS time
 //! (it arrives in the dist `send_name` frame only after TLS completes).
-//! The [`ClientSidePinVerifier`] therefore skips the CN/SAN check when
+//! The client-certificate verifier therefore skips the CN/SAN check when
 //! `peer_node` is `None` -- the CA gate is still in effect.
 
 use erly_erldist_tls_tokio::{ClientCertVerifier, ServerCertVerifier, VerifyError};

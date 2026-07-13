@@ -1,4 +1,4 @@
-//! Distribution server: inbound acceptor + EPMD-registered visible node (v0.5 C2).
+//! Distribution server for inbound connections and EPMD registration.
 //!
 //! `DistServer` is the symmetric half of [`crate::client::DistClient`]. Where
 //! the client *dials out* and runs the initiator side of the handshake, the
@@ -8,10 +8,10 @@
 //! reuses the existing inbound control-message path
 //! (`router::route_message`) verbatim -- there is no acceptor-specific routing.
 //!
-//! # Scope boundary (what C1/C2 are and are not)
+//! # Scope
 //!
-//! C1 shipped the *acceptor + receiver-handshake* primitives; C2 makes DREAM a
-//! *visible, EPMD-registered* node so peers can discover it by name:
+//! The server exposes the acceptor and receiver-handshake primitives needed to
+//! run a visible node:
 //!
 //! - `DistServer::bind` -> a [`DistListener`](erly_erldist_tokio::DistListener)
 //!   bound to a TCP port **and registered with EPMD** (the `ALIVE2_REQ` that
@@ -21,7 +21,7 @@
 //! - `DistServer::accept_one` -> run one acceptor handshake to completion,
 //!   producing a [`PeerConnection`] equivalent to `DistClient::connect`.
 //! - `DistServer::poll_all` -> drive accepted peers through the same router as
-//!   the client (shared via [`crate::client::poll_peer`]).
+//!   the client.
 //!
 //! # Where the EPMD registration handle lives (layer rationale)
 //!
@@ -304,14 +304,14 @@ impl DistServer {
     /// Bind a distribution listener on `listen_addr` and register with EPMD.
     ///
     /// Pass port `0` to let the OS assign an ephemeral port; read the registered
-    /// port back with [`DistListener::epmd_registered_port`]. The listener
+    /// port back with [`DistListenerHandle::epmd_registered_port`]. The listener
     /// registers the node name with the EPMD daemon (`ALIVE2_REQ`) at the
     /// server's configured `epmd_addr`, which is what makes DREAM resolvable by
     /// `port_please` / `net_adm:ping`.
     ///
-    /// The returned [`DistListener`] *holds the EPMD registration* (an
+    /// The returned [`DistListenerHandle`] holds the EPMD registration (an
     /// `EpmdRegistration` it owns internally) for its entire lifetime. The
-    /// caller must keep the `DistListener` alive for as long as the node should
+    /// caller must keep the listener alive for as long as the node should
     /// be discoverable; dropping it closes the registration socket and EPMD
     /// unregisters the node. The lifecycle owner is the node coordinator
     /// (`dreamvm-node`, L9) -- this layer-8 crate only produces the handle.
@@ -535,7 +535,7 @@ impl DistServer {
     ///
     /// Identical to `DistClient::poll_all` -- an accepted peer is just a
     /// `DistConnection`, so it drives the same `router::route_message` path via
-    /// the shared [`poll_peer`] helper. Returns the number of messages routed.
+    /// the shared polling helper. Returns the number of messages routed.
     pub async fn poll_all(&mut self, proc_table: &mut ProcessTable) -> Result<usize, DistError> {
         let mut routed = 0usize;
         let mut closed_nodes: Vec<String> = Vec::new();

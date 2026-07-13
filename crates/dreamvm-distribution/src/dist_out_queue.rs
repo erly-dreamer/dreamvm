@@ -311,9 +311,9 @@ impl DistOutQueue {
     /// drains what the (possibly slow) socket accepted. Because the queue can now
     /// STAY busy across many sends, a busy up-crossing here records BOTH:
     ///
-    /// - a `system_monitor` crossing ([`Self::suspends`]) -- the `busy_dist_port`
+    /// - a `system_monitor` crossing (`suspends`) -- the `busy_dist_port`
     ///   monitor hook, same as the sync path; and
-    /// - a TRUE park ([`Self::parks`]) -- the sender the scheduler suspends off
+    /// - a true park (`parks`) -- the sender the scheduler suspends off
     ///   the run queue until the queue drains.
     ///
     /// A crossing with no `from` pid (system-originated send) or no registered
@@ -339,7 +339,7 @@ impl DistOutQueue {
     ///
     /// The down-crossing counterpart of [`Self::note_frame_queued`]: when the
     /// queue crosses below half the limit, the peer's parked senders must all be
-    /// resumed, so the peer's dist port is recorded in [`Self::resumes`] for the
+    /// resumed, so the peer's dist port is recorded in `resumes` for the
     /// scheduler to apply via `dreamvm_resources::DistEvent::ResumeDistSenders`.
     ///
     /// OTP: after `update_qsizes(... -obufsize ...)`, `qsize <
