@@ -1296,3 +1296,12 @@ to a dead owner is silently dropped (matching OTP's behavior and what the port
 message loop already does). The socket itself is closed by the
 `close_owned_sockets_for_owner` call on the process-exit path; the delivery
 guard prevents spurious mailbox writes after the process has exited.
+
+## VM-owned `statistics(io)` accounting
+
+TCP listeners capture the active VM's `IoAccounting` handle and pass it to
+accepted sockets. TCP connect and UDP open capture the handle before any future
+or reader task is spawned. Passive and active receive paths and every send path
+therefore update the originating VM even when completion runs on a worker
+thread. `inet:getstat` remains per socket; the VM handle backs only the
+node-wide `statistics(io)` aggregate.

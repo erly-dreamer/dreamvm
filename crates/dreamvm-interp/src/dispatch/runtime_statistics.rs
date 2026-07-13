@@ -204,15 +204,14 @@ pub(crate) fn statistics_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Ter
         //      bypasses the port driver), plus `prim_tty:read_nif` stdin input.
         //      Without this term a `-noshell` `io:format` -- the common case --
         //      left the output counter frozen at 0.
-        //   3. `dreamvm_resources::socket_io_accounting::totals()` -- bytes
+        //   3. the current VM's typed `IoAccounting` -- bytes
         //      through the `gen_tcp` / `gen_udp` sockets. In C BEAM these are
         //      `inet_drv` ports, so their wire bytes count toward
         //      `statistics(io)` (verified against a live OTP 29 oracle: a
         //      `gen_tcp:send` of N advances the output total by N). DREAM's
         //      native tokio sockets bypass the port layer, so `dreamvm-bif-inet`
-        //      feeds this process-global counter instead (the send/recv
-        //      completions run off the scheduler slot, so a per-VM counter would
-        //      miss them -- see the module docs).
+        //      captures this VM-owned handle in each socket before send/recv
+        //      completions move off the scheduler slot.
         //
         // The three sources are disjoint (a given byte takes exactly one path),
         // so summing does not double-count. Deliberately still NOT counted,
@@ -222,9 +221,9 @@ pub(crate) fn statistics_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Ter
         // (`prim_socket`, which does not flow through `inet_drv`).
         "io" => {
             let (port_in, port_out) = dreamvm_port::io_accounting::totals();
-            let (con_in, con_out) =
-                dreamvm_bif_erlang::vm_registries::current_or_fallback().io_byte_totals();
-            let (sock_in, sock_out) = dreamvm_resources::socket_io_accounting::totals();
+            let vm = dreamvm_bif_erlang::vm_registries::current_or_fallback();
+            let (con_in, con_out) = vm.io_byte_totals();
+            let (sock_in, sock_out) = vm.io_accounting.totals();
             let input = tuple(vec![
                 atom("input"),
                 int((port_in + con_in + sock_in) as i64),
@@ -478,6 +477,19 @@ mod tests {
              advanced by {} (expected >= {n}); the pre-fix path only summed port bytes",
             out_after - out_before
         );
+    }
+
+    #[test]
+    fn statistics_io_includes_current_vm_socket_wire_bytes() {
+        let (in_before, out_before) =
+            io_pair(&stats("io").expect("statistics(io) must return Some"));
+        let vm = dreamvm_bif_erlang::vm_registries::current_or_fallback();
+        vm.io_accounting.record_input(37);
+        vm.io_accounting.record_output(19);
+
+        let (in_after, out_after) = io_pair(&stats("io").expect("statistics(io) must return Some"));
+        assert!(in_after - in_before >= 37);
+        assert!(out_after - out_before >= 19);
     }
 
     /// Decode a proper list of small integers into a `Vec<i64>`.

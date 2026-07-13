@@ -2046,6 +2046,7 @@ pub async fn tls_listener_accept_sni(
     cell: &TlsListenerCell,
     sni: &SniFunState,
     handle: &NativeCallbackHandle,
+    io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
 ) -> Result<(ServerTlsStream<CountedTcp>, SocketAddr), std::io::Error> {
     // Briefly lock to clone the Arc<TcpListener>; drop the guard before any await.
     let listener_arc = cell.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -2060,7 +2061,7 @@ pub async fn tls_listener_accept_sni(
     // `statistics(io)` aggregate, matching C BEAM's `inet_drv` count.
     let lazy = LazyConfigAcceptor::new(
         rustls::server::Acceptor::default(),
-        CountingStream::new(tcp_stream),
+        CountingStream::new(tcp_stream, io_accounting),
     );
     tokio::pin!(lazy);
     let start = lazy.as_mut().await?;
@@ -2647,8 +2648,14 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<Term, Exception>
     // `{ssl, S, Data}` without a post-accept `setopts`. Default `True`; an
     // explicit `{active, _}` in the listen opts overrides (last wins).
     let listen_active = active_mode_from_listen_opts(&opts_term);
-    let listener_state =
-        TlsListenerState::new(listener, acceptor, owner, binary_mode, listen_active);
+    let listener_state = TlsListenerState::new(
+        listener,
+        acceptor,
+        owner,
+        binary_mode,
+        listen_active,
+        dreamvm_resources::socket_io_accounting::current_or_standalone(),
+    );
     // Dynamic `{sni_fun, F}`: attach the captured fun + the shared default
     // config so `transport_accept` drives the per-ClientHello VM callback path.
     let listener_state = match sni_fun_capture {
@@ -2972,18 +2979,20 @@ pub fn bif_transport_accept_1(listener_term: Term) -> Result<NativeOutcome, Exce
     };
 
     let listener_res = lookup_tls_listener(&rref).ok_or_else(badarg)?;
-    let (cell, acceptor, listener_binary_mode, listen_active, sni_state) = listener_res
-        .with_value(|ls| {
-            let (cell, acceptor) = ls.clone_inner();
-            (
-                cell,
-                acceptor,
-                ls.binary_mode(),
-                ls.listen_active(),
-                ls.sni_fun(),
-            )
-        })
-        .map_err(|_| badarg())?;
+    let (cell, acceptor, io_accounting, listener_binary_mode, listen_active, sni_state) =
+        listener_res
+            .with_value(|ls| {
+                let (cell, acceptor, io_accounting) = ls.clone_inner();
+                (
+                    cell,
+                    acceptor,
+                    io_accounting,
+                    ls.binary_mode(),
+                    ls.listen_active(),
+                    ls.sni_fun(),
+                )
+            })
+            .map_err(|_| badarg())?;
 
     // Capture the accepting pid on the scheduler slot before the trap task runs
     // on a tokio worker thread; it seeds the new socket's owner for the sweep.
@@ -3002,8 +3011,10 @@ pub fn bif_transport_accept_1(listener_term: Term) -> Result<NativeOutcome, Exce
         // Dynamic `{sni_fun, F}` -> LazyConfigAcceptor + per-ClientHello VM
         // callback; otherwise the static single-config accept.
         let accept_result = match (sni_state, native_handle) {
-            (Some(sni), Some(handle)) => tls_listener_accept_sni(&cell, &sni, &handle).await,
-            _ => tls_listener_accept(&cell, &acceptor).await,
+            (Some(sni), Some(handle)) => {
+                tls_listener_accept_sni(&cell, &sni, &handle, Arc::clone(&io_accounting)).await
+            }
+            _ => tls_listener_accept(&cell, &acceptor, Arc::clone(&io_accounting)).await,
         };
         match accept_result {
             Ok((tls_stream, peer_addr)) => {
@@ -3205,18 +3216,20 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<NativeOut
     };
 
     let listener_res = lookup_tls_listener(&rref).ok_or_else(badarg)?;
-    let (cell, acceptor, listener_binary_mode, listen_active, sni_state) = listener_res
-        .with_value(|ls| {
-            let (cell, acceptor) = ls.clone_inner();
-            (
-                cell,
-                acceptor,
-                ls.binary_mode(),
-                ls.listen_active(),
-                ls.sni_fun(),
-            )
-        })
-        .map_err(|_| badarg())?;
+    let (cell, acceptor, io_accounting, listener_binary_mode, listen_active, sni_state) =
+        listener_res
+            .with_value(|ls| {
+                let (cell, acceptor, io_accounting) = ls.clone_inner();
+                (
+                    cell,
+                    acceptor,
+                    io_accounting,
+                    ls.binary_mode(),
+                    ls.listen_active(),
+                    ls.sni_fun(),
+                )
+            })
+            .map_err(|_| badarg())?;
 
     // Capture the accepting pid on the scheduler slot (see transport_accept/1).
     let owner = async_bif::owning_pid_attribution();
@@ -3229,8 +3242,10 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<NativeOut
         // bounded and unbounded branch.
         let accept = || async {
             match (&sni_state, &native_handle) {
-                (Some(sni), Some(handle)) => tls_listener_accept_sni(&cell, sni, handle).await,
-                _ => tls_listener_accept(&cell, &acceptor).await,
+                (Some(sni), Some(handle)) => {
+                    tls_listener_accept_sni(&cell, sni, handle, Arc::clone(&io_accounting)).await
+                }
+                _ => tls_listener_accept(&cell, &acceptor, Arc::clone(&io_accounting)).await,
             }
         };
         let result = match timeout_ms {
@@ -3524,7 +3539,7 @@ pub fn bif_close_1(socket_term: Term) -> Result<NativeOutcome, Exception> {
         .get(&key)
         .and_then(|res| {
             res.with_value(|ls| {
-                let (cell, _acceptor) = ls.clone_inner();
+                let (cell, _acceptor, _io_accounting) = ls.clone_inner();
                 (cell, ls.owner(), ls.local_addr())
             })
             .ok()
@@ -3766,7 +3781,7 @@ pub fn close_owned_sockets_for_owner(
             .filter_map(|(key, res)| {
                 res.with_value(|ls| {
                     if ls.owner().as_ref() == Some(owner) {
-                        let (cell, _acceptor) = ls.clone_inner();
+                        let (cell, _acceptor, _io_accounting) = ls.clone_inner();
                         Some((*key, cell, ls.local_addr()))
                     } else {
                         None
@@ -3998,6 +4013,7 @@ fn bif_connect_inner(
     let open_kopts = OpenKernelOpts::from_opts(&opts_term);
 
     let owner = async_bif::owning_pid_attribution();
+    let io_accounting = dreamvm_resources::socket_io_accounting::current_or_standalone();
     trap_io(async move {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let client_config = match build_client_config(&connect_opts) {
@@ -4047,7 +4063,7 @@ fn bif_connect_inner(
         // records) feeds the node-wide `statistics(io)` aggregate, matching
         // C BEAM's `inet_drv` count.
         let tls_stream = match connector
-            .connect(server_name, CountingStream::new(tcp_stream))
+            .connect(server_name, CountingStream::new(tcp_stream, io_accounting))
             .await
         {
             Ok(s) => s,
@@ -9990,14 +10006,14 @@ mod tests {
     /// bypassing the counter (the pre-fix behaviour: TLS rides its own tokio
     /// stream, not inet's `SocketInner`, so its bytes were invisible).
     ///
-    /// The counter is process-global, so this asserts a monotone lower bound
-    /// (`>= payload`), robust to sibling tests: concurrent traffic only inflates
-    /// the delta, never breaks the `>=`. Both directions move on the same node
-    /// (client send -> output, server recv -> input).
+    /// Both TLS resources capture the same per-thread standalone handle before
+    /// the handshake and record I/O futures move off-thread. Both directions
+    /// move on that handle (client send -> output, server recv -> input).
     #[test]
     fn tls_send_recv_feeds_statistics_io_encrypted_bytes() {
         let rt = rt();
         let _enter = rt.enter();
+        let io_accounting = dreamvm_resources::socket_io_accounting::current_or_standalone();
 
         let opts = list(vec![
             Term::tuple(vec![atom_term("verify"), atom_term("verify_none")]),
@@ -10019,7 +10035,7 @@ mod tests {
         let server_inner = inner_of(&server);
 
         let payload = vec![b'z'; 1000];
-        let (in0, out0) = dreamvm_resources::socket_io_accounting::totals();
+        let (in0, out0) = io_accounting.totals();
 
         rt.block_on(async {
             let (send_res, recv_res) = tokio::join!(
@@ -10031,7 +10047,7 @@ mod tests {
             assert_eq!(got.len(), payload.len(), "server received the full payload");
         });
 
-        let (in1, out1) = dreamvm_resources::socket_io_accounting::totals();
+        let (in1, out1) = io_accounting.totals();
         let out_delta = out1 - out0;
         let in_delta = in1 - in0;
 
@@ -10976,6 +10992,7 @@ mod tests {
             Some(owner),
             true,
             ActiveMode::Passive,
+            dreamvm_resources::socket_io_accounting::current_or_standalone(),
         ));
         let (_key, rref) = register_tls_listener(state);
         (Term::resource(rref), port)

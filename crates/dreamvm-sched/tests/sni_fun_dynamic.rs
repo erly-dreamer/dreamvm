@@ -259,8 +259,12 @@ async fn one_round(
     port: u16,
     sni: &'static str,
 ) -> Vec<u8> {
+    let io_accounting = sched.io_accounting();
     let (accept_res, served) = tokio::join!(
-        drive(sched, tls_listener_accept_sni(cell, sni_state, handle)),
+        drive(
+            sched,
+            tls_listener_accept_sni(cell, sni_state, handle, io_accounting)
+        ),
         client_served_cert(port, sni),
     );
     accept_res.expect("server-side accept + handshake must succeed");

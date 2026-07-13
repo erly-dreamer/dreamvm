@@ -432,6 +432,8 @@ pub struct DreamNode {
     cookie: String,
     /// Shared atom table (shared with `ProcessTable` and `DistClient`).
     atom_table: Arc<AtomTable>,
+    /// VM-owned socket/distribution wire-byte totals.
+    io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
     /// EPMD daemon address used for all `connect` calls.
     ///
     /// Defaults to `127.0.0.1:4369` (standard EPMD port). Override via
@@ -725,16 +727,19 @@ impl DreamNode {
         // The dialer carries the local identity for outbound `connect`; building
         // it also validates the cookie/name (a syntactically bad name is caught
         // here, not at first connect).
+        let io_accounting = Arc::new(dreamvm_resources::socket_io_accounting::IoAccounting::new());
         let dialer = DistClient::with_epmd(local_name, cookie, Arc::clone(&atom_table), epmd_addr)
             .map_err(|e| NodeCoordError::InvalidNodeName {
                 name: local_name.to_owned(),
                 reason: e.to_string(),
-            })?;
+            })?
+            .with_io_accounting(Arc::clone(&io_accounting));
 
         Ok(Self {
             local_name: node_name,
             cookie: cookie.to_owned(),
             atom_table,
+            io_accounting,
             epmd_addr,
             published: false,
             pool: HashMap::new(),
@@ -755,6 +760,27 @@ impl DreamNode {
             peer_creations: HashMap::new(),
             pending_restart_fanouts: std::collections::VecDeque::new(),
         })
+    }
+
+    /// Attach the VM-owned socket-wire accounting used by distribution.
+    ///
+    /// Call before `listen` or `connect`; existing connections retain the
+    /// handle captured when they were created.
+    #[must_use]
+    pub fn with_io_accounting(
+        mut self,
+        io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
+    ) -> Self {
+        self.io_accounting = Arc::clone(&io_accounting);
+        self.dialer = self.dialer.with_io_accounting(io_accounting);
+        self
+    }
+
+    /// Clone the wire-accounting handle distribution objects capture.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn io_accounting(&self) -> Arc<dreamvm_resources::socket_io_accounting::IoAccounting> {
+        Arc::clone(&self.io_accounting)
     }
 
     /// Enable TLS for node-to-node distribution (v0.5 C5).
@@ -792,7 +818,8 @@ impl DreamNode {
             Arc::clone(&self.atom_table),
             self.epmd_addr,
         )
-        .expect("local_name validated at DreamNode construction");
+        .expect("local_name validated at DreamNode construction")
+        .with_io_accounting(Arc::clone(&self.io_accounting));
         dialer.set_visibility(self.published);
         self.dialer = dialer.with_tls(tls.clone());
         // The rebuild reset the dialer to the default `+zdbbl` limit; re-apply
@@ -1146,7 +1173,8 @@ impl DreamNode {
             Arc::clone(&self.atom_table),
             self.published,
             self.epmd_addr,
-        )?;
+        )?
+        .with_io_accounting(Arc::clone(&self.io_accounting));
         // TLS-distribution node: the acceptor binds a TLS listener so inbound
         // peers must complete the TLS handshake (mutual-TLS node auth) before
         // the dist acceptor handshake. Plaintext otherwise (the C1-C4 path).
@@ -1289,7 +1317,8 @@ impl DreamNode {
             Arc::clone(&self.atom_table),
             self.published,
             self.epmd_addr,
-        )?;
+        )?
+        .with_io_accounting(Arc::clone(&self.io_accounting));
         if let Some(tls) = &self.tls {
             server = server.with_tls(tls.clone());
         }

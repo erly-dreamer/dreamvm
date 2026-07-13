@@ -205,6 +205,8 @@ pub struct ListenerState {
     /// Interior-mutable to mirror `soft_opts`: an `inet:setopts` on the listen
     /// socket may change the active mode later `accept`s inherit.
     listen_active: std::sync::Mutex<dreamvm_resources::socket_delivery::ActiveMode>,
+    /// VM-owned wire counters inherited by every accepted socket.
+    io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
 }
 
 impl ListenerState {
@@ -215,7 +217,12 @@ impl ListenerState {
     /// `owner` is the process that called `gen_tcp:listen/2` (captured from the
     /// scheduler slot via `async_bif::current_pid()`). `None` for off-slot
     /// construction (unit tests).
-    pub fn new(listener: TcpListener, owner: Option<Pid>, soft_opts: SoftOpts) -> Self {
+    pub fn new(
+        listener: TcpListener,
+        owner: Option<Pid>,
+        soft_opts: SoftOpts,
+        io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
+    ) -> Self {
         let local_addr = listener
             .local_addr()
             .expect("TcpListener::local_addr must succeed on a bound listener");
@@ -228,6 +235,7 @@ impl ListenerState {
             listen_active: std::sync::Mutex::new(
                 dreamvm_resources::socket_delivery::ActiveMode::Passive,
             ),
+            io_accounting,
         }
     }
 
@@ -256,6 +264,12 @@ impl ListenerState {
             .lock()
             .expect("listener soft_opts mutex poisoned")
             .clone()
+    }
+
+    pub(crate) fn io_accounting(
+        &self,
+    ) -> Arc<dreamvm_resources::socket_io_accounting::IoAccounting> {
+        Arc::clone(&self.io_accounting)
     }
 
     /// Mutate the inherited soft-option set under the lock (a `setopts` on the
@@ -535,8 +549,9 @@ pub(crate) struct SocketInner {
 /// a synchronisation point, so the cheapest atomic ordering is correct (a read
 /// racing a concurrent transfer may observe either the pre- or post-increment
 /// value, exactly as OTP's lock-free `getstat` snapshot does).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct SocketStats {
+    io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
     pub(crate) recv_oct: std::sync::atomic::AtomicU64,
     pub(crate) recv_cnt: std::sync::atomic::AtomicU64,
     pub(crate) recv_max: std::sync::atomic::AtomicU64,
@@ -582,6 +597,18 @@ impl StatsSnapshot {
 }
 
 impl SocketStats {
+    fn new(io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>) -> Self {
+        Self {
+            io_accounting,
+            recv_oct: std::sync::atomic::AtomicU64::new(0),
+            recv_cnt: std::sync::atomic::AtomicU64::new(0),
+            recv_max: std::sync::atomic::AtomicU64::new(0),
+            send_oct: std::sync::atomic::AtomicU64::new(0),
+            send_cnt: std::sync::atomic::AtomicU64::new(0),
+            send_max: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
     /// Take an immutable snapshot of every counter for one `getstat` call.
     pub(crate) fn snapshot(&self) -> StatsSnapshot {
         use std::sync::atomic::Ordering::Relaxed;
@@ -610,7 +637,7 @@ impl SocketStats {
         // TCP recv path (passive, framed, http, active-mode reader) funnels
         // through here, so this single site covers them all. Process-global and
         // reachable off the scheduler slot (async trap futures poll off-slot).
-        dreamvm_resources::socket_io_accounting::record_input(n);
+        self.io_accounting.record_input(n);
         use std::sync::atomic::Ordering::Relaxed;
         let n = n as u64;
         self.recv_oct.fetch_add(n, Relaxed);
@@ -625,7 +652,7 @@ impl SocketStats {
         }
         // Node-wide `statistics(io)` output aggregate -- sibling to `send_oct`,
         // bumped at the same point C BEAM's `inet_drv` bumps global `bytes_out`.
-        dreamvm_resources::socket_io_accounting::record_output(n);
+        self.io_accounting.record_output(n);
         use std::sync::atomic::Ordering::Relaxed;
         let n = n as u64;
         self.send_oct.fetch_add(n, Relaxed);
@@ -877,7 +904,11 @@ impl SocketState {
     /// exits before any `controlling_process/2` handoff. `controlling_process/2`
     /// later re-targets it via [`set_owner`][Self::set_owner]. `None` for
     /// off-slot construction (unit tests), which the sweep never runs against.
-    pub fn new(stream: tokio::net::TcpStream, owner: Option<Pid>) -> Self {
+    pub fn new(
+        stream: tokio::net::TcpStream,
+        owner: Option<Pid>,
+        io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
+    ) -> Self {
         // Cache addresses before splitting the stream. Both calls are sync
         // (getsockname / getpeername on the fd) and succeed on a connected
         // socket. On rare OS error, store None; the BIF will return {error, closed}.
@@ -915,7 +946,7 @@ impl SocketState {
                 binary_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 // Default '\n', mirroring SoftOpts::default().line_delimiter.
                 line_delimiter: Arc::new(std::sync::atomic::AtomicU8::new(b'\n')),
-                stats: Arc::new(SocketStats::default()),
+                stats: Arc::new(SocketStats::new(io_accounting)),
                 // Passive until the first active arm sets the budget from the
                 // requested ActiveMode.
                 active_budget: Arc::new(std::sync::atomic::AtomicI64::new(0)),
@@ -2458,7 +2489,11 @@ mod tests {
 
         // Arm the reader over the server side, {active, once}, with the registry's
         // fan-out waker -- exactly the `inet:setopts({active, once})` wiring.
-        let state = SocketState::new(server, None);
+        let state = SocketState::new(
+            server,
+            None,
+            Arc::new(dreamvm_resources::socket_io_accounting::IoAccounting::new()),
+        );
         let inner = state.clone_inner();
         // Seed the {active, once} framing budget the real arm path sets, so the
         // reader delivers (rather than holding raw) the first packet.
@@ -2483,6 +2518,41 @@ mod tests {
             .expect("waiter task must not panic");
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn socket_completion_uses_captured_vm_accounting_off_thread() {
+        use tokio::net::{TcpListener, TcpStream};
+
+        let accounting = Arc::new(dreamvm_resources::socket_io_accounting::IoAccounting::new());
+        let unrelated = Arc::new(dreamvm_resources::socket_io_accounting::IoAccounting::new());
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local address");
+        let connect = tokio::spawn(async move { TcpStream::connect(addr).await });
+        let (server, _) = listener.accept().await.expect("accept");
+        let client = connect.await.expect("join connect").expect("connect");
+
+        let client = SocketState::new(client, None, Arc::clone(&accounting)).clone_inner();
+        let server = SocketState::new(server, None, Arc::clone(&accounting)).clone_inner();
+        let payload = vec![0x5a; 2048];
+        let expected = payload.len() as u64;
+
+        tokio::spawn(async move {
+            socket_send(&client, payload.clone())
+                .await
+                .expect("send succeeds");
+            assert_eq!(
+                socket_recv(&server, payload.len())
+                    .await
+                    .expect("recv succeeds"),
+                payload
+            );
+        })
+        .await
+        .expect("worker task succeeds");
+
+        assert_eq!(accounting.totals(), (expected, expected));
+        assert_eq!(unrelated.totals(), (0, 0));
+    }
+
     /// Task #44 fast path: a passive socket with a complete `{packet, 4}` frame
     /// already buffered yields the frame synchronously; a partial frame, an
     /// active socket, and `{packet, http}` all decline (`None` -> trap as usual).
@@ -2497,7 +2567,12 @@ mod tests {
         let connect = tokio::spawn(async move { TcpStream::connect(addr).await });
         let (server, _) = listener.accept().await.expect("accept");
         let _client = connect.await.expect("join").expect("connect");
-        let inner = SocketState::new(server, None).clone_inner();
+        let inner = SocketState::new(
+            server,
+            None,
+            Arc::new(dreamvm_resources::socket_io_accounting::IoAccounting::new()),
+        )
+        .clone_inner();
 
         // Pre-buffer one complete {packet,4} frame ("abc") + a partial next prefix.
         {

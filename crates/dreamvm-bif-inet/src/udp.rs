@@ -97,6 +97,8 @@ pub(crate) struct UdpInner {
     /// task so a `setopts({mode, _})` mid-stream is honoured on the next
     /// datagram. `true` = binary, `false` = list (OTP `gen_udp` default).
     pub(crate) binary_mode: Arc<std::sync::atomic::AtomicBool>,
+    /// VM-owned byte totals captured before any background task starts.
+    pub(crate) io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
 }
 
 /// Resource wrapper for `UdpInner` -- stored in `Resource<UdpSocketState>`.
@@ -120,7 +122,12 @@ pub struct UdpSocketState {
 }
 
 impl UdpSocketState {
-    pub fn with_mode(socket: UdpSocket, owner: Option<Pid>, binary_mode: bool) -> Self {
+    pub fn with_mode(
+        socket: UdpSocket,
+        owner: Option<Pid>,
+        binary_mode: bool,
+        io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
+    ) -> Self {
         let local_addr = socket.local_addr().ok();
         let soft_opts = crate::resource::SoftOpts {
             binary_mode,
@@ -132,6 +139,7 @@ impl UdpSocketState {
                 shutdown: Arc::new(tokio::sync::Notify::new()),
                 local_addr,
                 binary_mode: Arc::new(std::sync::atomic::AtomicBool::new(binary_mode)),
+                io_accounting,
             },
             owner: Mutex::new(owner),
             delivery_id: Mutex::new(None),
@@ -652,7 +660,7 @@ fn spawn_udp_reader(
                 Ok((n, peer)) => {
                     // Node-wide `statistics(io)` input aggregate for an
                     // active-mode `gen_udp` datagram (mirrors the passive path).
-                    dreamvm_resources::socket_io_accounting::record_input(n);
+                    inner.io_accounting.record_input(n);
                     // Read the live `{mode, _}` flag so a `setopts({mode, _})`
                     // mid-stream is honoured on the next datagram.
                     let list_mode = !inner.binary_mode.load(std::sync::atomic::Ordering::Relaxed);
@@ -769,6 +777,7 @@ fn bind_and_register_udp_socket(
         tokio_socket,
         owner,
         o.binary_mode,
+        dreamvm_resources::socket_io_accounting::current_or_standalone(),
     ));
     let (_key, rref) = register_udp(state);
     let socket_term = Term::resource(rref);
@@ -1164,7 +1173,7 @@ async fn udp_send(inner: &UdpInner, dest: SocketAddr, data: Vec<u8>) -> Result<(
             // an `inet_drv` port in C BEAM, so its wire bytes count. UDP has no
             // per-socket octet stats to mirror (unlike TCP's `record_send`), so
             // the bump lives here at the send completion.
-            dreamvm_resources::socket_io_accounting::record_output(n);
+            inner.io_accounting.record_output(n);
             Ok(())
         }
         None => Err(std::io::Error::new(
@@ -1349,7 +1358,7 @@ async fn udp_recv(
             buf.truncate(n);
             // Node-wide `statistics(io)` input aggregate for the passive
             // `gen_udp:recv` datagram (the active-mode reader has its own bump).
-            dreamvm_resources::socket_io_accounting::record_input(n);
+            inner.io_accounting.record_input(n);
             Ok((peer, buf))
         }
         None => Err(std::io::Error::new(
@@ -3081,7 +3090,12 @@ mod tests {
             let std_sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
             std_sock.set_nonblocking(true).unwrap();
             let tok_sock = tokio::net::UdpSocket::from_std(std_sock).unwrap();
-            Resource::new(UdpSocketState::with_mode(tok_sock, None, false))
+            Resource::new(UdpSocketState::with_mode(
+                tok_sock,
+                None,
+                false,
+                Arc::new(dreamvm_resources::socket_io_accounting::IoAccounting::new()),
+            ))
         };
         let rref = dummy_res.as_resource_ref();
         // Not registered in the table, so lookup should return None.

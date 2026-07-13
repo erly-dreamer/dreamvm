@@ -60,21 +60,27 @@ use crate::error::DistError;
 ///
 /// Both connection types are large (a plaintext `DistConnection` is ~460 bytes;
 /// `TlsDistConnection` carries the rustls state on top), so both variants are
-/// boxed -- the enum and therefore every `PeerConnection` stays one pointer wide
-/// regardless of transport, and neither variant dwarfs the other.
+/// boxed. Each variant also retains the VM accounting `Arc`, so transports can
+/// reinstall observers without consulting ambient runtime context.
 pub enum DistTransport {
     /// Plaintext TCP distribution (C1/C2).
-    Plain(Box<DistConnection>),
+    Plain(
+        Box<DistConnection>,
+        Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
+    ),
     /// TLS-wrapped distribution (C5).
-    Tls(Box<TlsDistConnection>),
+    Tls(
+        Box<TlsDistConnection>,
+        Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
+    ),
 }
 
 impl DistTransport {
     /// Send a distribution control message over the transport.
     pub async fn send(&mut self, msg: DistMessage) -> Result<(), DistError> {
         match self {
-            DistTransport::Plain(c) => c.send(msg).await.map_err(DistError::from),
-            DistTransport::Tls(c) => c.send(msg).await.map_err(DistError::from),
+            DistTransport::Plain(c, _) => c.send(msg).await.map_err(DistError::from),
+            DistTransport::Tls(c, _) => c.send(msg).await.map_err(DistError::from),
         }
     }
 
@@ -86,8 +92,8 @@ impl DistTransport {
     /// non-blocking flush).
     pub fn enqueue(&mut self, msg: DistMessage) -> Result<(), DistError> {
         match self {
-            DistTransport::Plain(c) => c.enqueue(msg).map_err(DistError::from),
-            DistTransport::Tls(c) => c.enqueue(msg).map_err(DistError::from),
+            DistTransport::Plain(c, _) => c.enqueue(msg).map_err(DistError::from),
+            DistTransport::Tls(c, _) => c.enqueue(msg).map_err(DistError::from),
         }
     }
 
@@ -97,8 +103,8 @@ impl DistTransport {
     /// pipeline with a no-op waker and leaves the residual queued on WouldBlock.
     pub fn try_flush(&mut self) -> Result<usize, DistError> {
         match self {
-            DistTransport::Plain(c) => c.try_flush().map_err(DistError::from),
-            DistTransport::Tls(c) => c.try_flush().map_err(DistError::from),
+            DistTransport::Plain(c, _) => c.try_flush().map_err(DistError::from),
+            DistTransport::Tls(c, _) => c.try_flush().map_err(DistError::from),
         }
     }
 
@@ -109,8 +115,8 @@ impl DistTransport {
     /// so a stalled peer's backlog stays visible here (what `+zdbbl` needs).
     pub fn pending_write_bytes(&self) -> usize {
         match self {
-            DistTransport::Plain(c) => c.pending_write_bytes(),
-            DistTransport::Tls(c) => c.pending_write_bytes(),
+            DistTransport::Plain(c, _) => c.pending_write_bytes(),
+            DistTransport::Tls(c, _) => c.pending_write_bytes(),
         }
     }
 
@@ -118,8 +124,8 @@ impl DistTransport {
     /// interval on a quiet peer (the single-peer drive path).
     pub async fn poll(&mut self) -> Result<Vec<DistEvent>, DistError> {
         match self {
-            DistTransport::Plain(c) => c.poll().await.map_err(DistError::from),
-            DistTransport::Tls(c) => c.poll().await.map_err(DistError::from),
+            DistTransport::Plain(c, _) => c.poll().await.map_err(DistError::from),
+            DistTransport::Tls(c, _) => c.poll().await.map_err(DistError::from),
         }
     }
 
@@ -148,11 +154,11 @@ impl DistTransport {
         read_timeout: Duration,
     ) -> Result<Vec<DistEvent>, DistError> {
         match self {
-            DistTransport::Plain(c) => c
+            DistTransport::Plain(c, _) => c
                 .poll_with_timeout(read_timeout)
                 .await
                 .map_err(DistError::from),
-            DistTransport::Tls(c) => match tokio::time::timeout(read_timeout, c.poll()).await {
+            DistTransport::Tls(c, _) => match tokio::time::timeout(read_timeout, c.poll()).await {
                 Ok(res) => res.map_err(DistError::from),
                 // Deadline won: the pending read is cancelled (cancel-safe, no
                 // bytes consumed); report no events for this slice.
@@ -164,37 +170,37 @@ impl DistTransport {
     /// The capability flags negotiated at handshake time.
     pub fn negotiated_flags(&self) -> DFlags {
         match self {
-            DistTransport::Plain(c) => c.negotiated_flags(),
-            DistTransport::Tls(c) => c.negotiated_flags(),
+            DistTransport::Plain(c, _) => c.negotiated_flags(),
+            DistTransport::Tls(c, _) => c.negotiated_flags(),
         }
     }
 
     /// The peer's creation number (from its `PeerInfo`).
     pub fn peer_creation(&self) -> u32 {
         match self {
-            DistTransport::Plain(c) => c.peer().creation,
-            DistTransport::Tls(c) => c.peer().creation,
+            DistTransport::Plain(c, _) => c.peer().creation,
+            DistTransport::Tls(c, _) => c.peer().creation,
         }
     }
 
     /// The peer's node name string.
     pub fn peer_name(&self) -> String {
         match self {
-            DistTransport::Plain(c) => c.peer().name.to_string(),
-            DistTransport::Tls(c) => c.peer().name.to_string(),
+            DistTransport::Plain(c, _) => c.peer().name.to_string(),
+            DistTransport::Tls(c, _) => c.peer().name.to_string(),
         }
     }
 
     /// Whether this transport is TLS-protected (diagnostics / tests).
     pub fn is_tls(&self) -> bool {
-        matches!(self, DistTransport::Tls(_))
+        matches!(self, DistTransport::Tls(_, _))
     }
 
     /// Gracefully close the connection (consumes the transport).
     pub async fn close(self) -> Result<(), DistError> {
         match self {
-            DistTransport::Plain(c) => c.close().await.map_err(DistError::from),
-            DistTransport::Tls(c) => c.close().await.map_err(DistError::from),
+            DistTransport::Plain(c, _) => c.close().await.map_err(DistError::from),
+            DistTransport::Tls(c, _) => c.close().await.map_err(DistError::from),
         }
     }
 }
@@ -226,31 +232,28 @@ impl DistTransport {
 /// by its full wire size), and the handshake is a one-time cost that predates
 /// any delta a consumer measures.
 ///
-/// # `busy_dist_port` accounting
-///
-/// When [`Self::out_queue`] is set (every live [`crate::PeerConnection`]), the
-/// observer also feeds each outbound *message* frame's wire byte count into the
-/// per-connection [`DistOutQueueShared`], driving the `+zdbbl` busy watermark
-/// (see [`crate::dist_out_queue`]). Ticks and inbound frames are byte-accounted
-/// but do not count toward the output-queue watermark: OTP's `dep->qsize`
-/// tracks queued *output* command data, and keepalive ticks ride a separate
-/// path that must never trip `busy_dist_port` on an idle link.
 struct StatIoObserver {
-    /// The per-connection output-queue watermark state, when attached. `None`
-    /// for the transport-only observer installed before a `PeerConnection`
-    /// exists (accounting-only; no back-pressure).
+    io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
     out_queue: Option<Arc<DistOutQueueShared>>,
 }
 
 impl StatIoObserver {
     /// Accounting-only observer (no output-queue back-pressure).
-    fn accounting_only() -> Self {
-        Self { out_queue: None }
+    fn accounting_only(
+        io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
+    ) -> Self {
+        Self {
+            io_accounting,
+            out_queue: None,
+        }
     }
 
-    /// Observer that additionally drives a connection's `+zdbbl` busy watermark.
-    fn with_out_queue(out_queue: Arc<DistOutQueueShared>) -> Self {
+    fn with_out_queue(
+        io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
+        out_queue: Arc<DistOutQueueShared>,
+    ) -> Self {
         Self {
+            io_accounting,
             out_queue: Some(out_queue),
         }
     }
@@ -258,48 +261,77 @@ impl StatIoObserver {
 
 impl TrafficObserver for StatIoObserver {
     fn on_inbound(&self, bytes: &[u8], _event: &DistEvent) {
-        dreamvm_resources::socket_io_accounting::record_input(bytes.len());
+        self.io_accounting.record_input(bytes.len());
     }
 
     fn on_outbound(&self, bytes: &[u8], _message: &DistMessage) {
-        dreamvm_resources::socket_io_accounting::record_output(bytes.len());
-        if let Some(q) = self.out_queue.as_ref() {
-            q.observe_outbound(bytes.len() as u64);
+        self.io_accounting.record_output(bytes.len());
+        if let Some(out_queue) = self.out_queue.as_ref() {
+            out_queue.observe_outbound(bytes.len() as u64);
         }
     }
 
     fn on_outbound_tick(&self, bytes: &[u8]) {
-        dreamvm_resources::socket_io_accounting::record_output(bytes.len());
+        self.io_accounting.record_output(bytes.len());
     }
 }
 
 impl DistTransport {
-    /// Attach a connection's `+zdbbl` output-queue watermark to the transport,
-    /// so every outbound message frame's wire bytes feed the busy accounting.
-    ///
-    /// Re-installs the traffic observer (replacing the accounting-only one the
-    /// `From` conversion installed) with one that also drives `out_queue`. Called
-    /// by [`crate::PeerConnection`] construction, which owns the queue.
+    pub(crate) fn plain(
+        mut connection: DistConnection,
+        io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
+    ) -> Self {
+        connection.set_traffic_observer(Arc::new(StatIoObserver::accounting_only(Arc::clone(
+            &io_accounting,
+        ))));
+        Self::Plain(Box::new(connection), io_accounting)
+    }
+
+    pub(crate) fn tls(
+        mut connection: TlsDistConnection,
+        io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
+    ) -> Self {
+        connection.set_traffic_observer(Arc::new(StatIoObserver::accounting_only(Arc::clone(
+            &io_accounting,
+        ))));
+        Self::Tls(Box::new(connection), io_accounting)
+    }
+
+    /// Attach a connection's output-queue watermark observer while preserving
+    /// this transport's VM accounting handle.
     pub fn attach_out_queue(&mut self, out_queue: Arc<DistOutQueueShared>) {
-        let observer = Arc::new(StatIoObserver::with_out_queue(out_queue));
         match self {
-            DistTransport::Plain(c) => c.set_traffic_observer(observer),
-            DistTransport::Tls(c) => c.set_traffic_observer(observer),
+            DistTransport::Plain(connection, io_accounting) => {
+                connection.set_traffic_observer(Arc::new(StatIoObserver::with_out_queue(
+                    Arc::clone(io_accounting),
+                    out_queue,
+                )))
+            }
+            DistTransport::Tls(connection, io_accounting) => {
+                connection.set_traffic_observer(Arc::new(StatIoObserver::with_out_queue(
+                    Arc::clone(io_accounting),
+                    out_queue,
+                )))
+            }
         }
     }
 }
 
 impl From<DistConnection> for DistTransport {
-    fn from(mut c: DistConnection) -> Self {
-        c.set_traffic_observer(Arc::new(StatIoObserver::accounting_only()));
-        DistTransport::Plain(Box::new(c))
+    fn from(c: DistConnection) -> Self {
+        Self::plain(
+            c,
+            Arc::new(dreamvm_resources::socket_io_accounting::IoAccounting::new()),
+        )
     }
 }
 
 impl From<TlsDistConnection> for DistTransport {
-    fn from(mut c: TlsDistConnection) -> Self {
-        c.set_traffic_observer(Arc::new(StatIoObserver::accounting_only()));
-        DistTransport::Tls(Box::new(c))
+    fn from(c: TlsDistConnection) -> Self {
+        Self::tls(
+            c,
+            Arc::new(dreamvm_resources::socket_io_accounting::IoAccounting::new()),
+        )
     }
 }
 
@@ -440,6 +472,24 @@ impl DistListenerHandle {
         }
     }
 
+    pub(crate) async fn accept_with_io_accounting(
+        &mut self,
+        io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
+    ) -> Result<DistTransport, DistError> {
+        match self {
+            DistListenerHandle::Plain(l) => {
+                Ok(DistTransport::plain(l.accept().await?, io_accounting))
+            }
+            DistListenerHandle::Tls(l) => Ok(DistTransport::tls(l.accept().await?, io_accounting)),
+            DistListenerHandle::PlainNoEpmd(l) => {
+                Ok(DistTransport::plain(l.accept().await?, io_accounting))
+            }
+            DistListenerHandle::TlsNoEpmd(l) => {
+                Ok(DistTransport::tls(l.accept().await?, io_accounting))
+            }
+        }
+    }
+
     /// Accept the next inbound connection, waiting at most `timeout`.
     ///
     /// `Ok(None)` if `timeout` elapses before a connection arrives.
@@ -465,6 +515,36 @@ impl DistListenerHandle {
                 match tokio::time::timeout(timeout, l.accept()).await {
                     Ok(res) => Ok(Some(res.map_err(DistError::from)?.into())),
                     Err(_elapsed) => Ok(None),
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn accept_with_timeout_and_io_accounting(
+        &mut self,
+        timeout: Duration,
+        io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
+    ) -> Result<Option<DistTransport>, DistError> {
+        match self {
+            DistListenerHandle::Plain(l) => Ok(l
+                .accept_with_timeout(timeout)
+                .await?
+                .map(|connection| DistTransport::plain(connection, io_accounting))),
+            DistListenerHandle::Tls(l) => Ok(l
+                .accept_with_timeout(timeout)
+                .await?
+                .map(|connection| DistTransport::tls(connection, io_accounting))),
+            DistListenerHandle::PlainNoEpmd(l) => Ok(l
+                .accept_with_timeout(timeout)
+                .await?
+                .map(|connection| DistTransport::plain(connection, io_accounting))),
+            DistListenerHandle::TlsNoEpmd(l) => {
+                match tokio::time::timeout(timeout, l.accept()).await {
+                    Ok(result) => Ok(Some(DistTransport::tls(
+                        result.map_err(DistError::from)?,
+                        io_accounting,
+                    ))),
+                    Err(_) => Ok(None),
                 }
             }
         }

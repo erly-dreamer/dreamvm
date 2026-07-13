@@ -872,6 +872,15 @@ Distribution Protocol between DREAM and C BEAM in BOTH directions. Self-skips
   surfaces.
 - [x] Scope doc at `Status: ready` with release-readiness checklist clean (Z3 walk).
 
+## VM-owned wire accounting
+
+`DistClient` and `DistServer` retain an explicit `Arc<IoAccounting>` and install
+it in every plaintext or TLS transport observer. The observer counts complete
+length-prefixed distribution frames on the runtime thread that performs the
+wire I/O. `DreamNode` receives the same handle from its owning scheduler before
+listen or connect, so distribution traffic contributes to that VM's
+`statistics(io)` totals without ambient thread context.
+
 ## Performance budget
 
 - **Handshake latency**: under 10ms on a local loopback connection (dominated by

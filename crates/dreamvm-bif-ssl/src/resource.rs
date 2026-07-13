@@ -317,6 +317,8 @@ pub struct TlsListenerState {
     /// `Some` routes `transport_accept` through the `LazyConfigAcceptor` +
     /// per-ClientHello VM callback path (`tls::tls_listener_accept_sni`).
     sni_fun: Option<SniFunState>,
+    /// VM-owned wire counters captured when the listener is constructed.
+    io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
 }
 
 impl TlsListenerState {
@@ -331,6 +333,7 @@ impl TlsListenerState {
         owner: Option<Pid>,
         binary_mode: bool,
         listen_active: dreamvm_resources::socket_delivery::ActiveMode,
+        io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
     ) -> Self {
         let local_addr = listener
             .local_addr()
@@ -343,6 +346,7 @@ impl TlsListenerState {
             binary_mode,
             listen_active,
             sni_fun: None,
+            io_accounting,
         }
     }
 
@@ -399,8 +403,18 @@ impl TlsListenerState {
 
     /// Clone the inner `TlsListenerCell` and the `TlsAcceptor` for driving
     /// accept or close outside a `Resource::with_value` closure boundary.
-    pub(crate) fn clone_inner(&self) -> (TlsListenerCell, TlsAcceptor) {
-        (Arc::clone(&self.inner), self.acceptor.clone())
+    pub(crate) fn clone_inner(
+        &self,
+    ) -> (
+        TlsListenerCell,
+        TlsAcceptor,
+        Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
+    ) {
+        (
+            Arc::clone(&self.inner),
+            self.acceptor.clone(),
+            Arc::clone(&self.io_accounting),
+        )
     }
 }
 
@@ -416,6 +430,7 @@ impl TlsListenerState {
 pub async fn tls_listener_accept(
     cell: &TlsListenerCell,
     acceptor: &TlsAcceptor,
+    io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
 ) -> Result<(ServerTlsStream<CountedTcp>, SocketAddr), std::io::Error> {
     // Briefly lock to clone the Arc<TcpListener>; drop the guard before any await.
     let listener_arc: Option<Arc<TcpListener>> =
@@ -441,7 +456,9 @@ pub async fn tls_listener_accept(
     // Drive the TLS handshake outside the listener lock. Wrap the raw TCP
     // stream so every encrypted wire byte (handshake + records) feeds the
     // node-wide `statistics(io)` aggregate, matching C BEAM's `inet_drv` count.
-    let tls_result = acceptor.accept(CountingStream::new(tcp_stream)).await;
+    let tls_result = acceptor
+        .accept(CountingStream::new(tcp_stream, io_accounting))
+        .await;
     match &tls_result {
         Ok(_) => tracing::trace!(
             target: "dreamvm_bif_ssl::tls_accept",
@@ -495,12 +512,19 @@ pub fn tls_listener_close(cell: &TlsListenerCell) {
 /// there is no double count.
 pub struct CountingStream<S> {
     inner: S,
+    io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
 }
 
 impl<S> CountingStream<S> {
     /// Wrap a raw stream so its wire bytes feed `socket_io_accounting`.
-    pub(crate) fn new(inner: S) -> Self {
-        Self { inner }
+    pub(crate) fn new(
+        inner: S,
+        io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
+    ) -> Self {
+        Self {
+            inner,
+            io_accounting,
+        }
     }
 }
 
@@ -536,7 +560,7 @@ impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for CountingStream<S>
         let r = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
         if let std::task::Poll::Ready(Ok(())) = &r {
             let n = buf.filled().len() - before;
-            dreamvm_resources::socket_io_accounting::record_input(n);
+            self.io_accounting.record_input(n);
         }
         r
     }
@@ -550,7 +574,7 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for CountingStream<
     ) -> std::task::Poll<std::io::Result<usize>> {
         let r = std::pin::Pin::new(&mut self.inner).poll_write(cx, data);
         if let std::task::Poll::Ready(Ok(n)) = &r {
-            dreamvm_resources::socket_io_accounting::record_output(*n);
+            self.io_accounting.record_output(*n);
         }
         r
     }
@@ -562,7 +586,7 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for CountingStream<
     ) -> std::task::Poll<std::io::Result<usize>> {
         let r = std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
         if let std::task::Poll::Ready(Ok(n)) = &r {
-            dreamvm_resources::socket_io_accounting::record_output(*n);
+            self.io_accounting.record_output(*n);
         }
         r
     }

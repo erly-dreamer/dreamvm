@@ -517,6 +517,13 @@ protocol consists of non-reproducible nonces and port assignments.
 - [x] Scope doc at `Status: ready` with release-readiness checklist clean.
 - [x] All workspace gates green (fmt, clippy, build, test, check-layers).
 
+## Runtime accounting ownership
+
+The embedding composition root supplies `DreamNode::with_io_accounting` with
+the scheduler VM's handle before the node listens or connects. The node passes
+that handle to its distribution client and server; established transports keep
+explicit clones for off-thread traffic observation.
+
 ## Performance budget
 
 - **Signal routing**: O(1) per signal (name table lookup + mailbox push);

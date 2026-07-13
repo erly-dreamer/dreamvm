@@ -784,7 +784,12 @@ pub fn bif_listen_2(port_term: Term, opts: Term) -> Result<Term, Exception> {
             // from the scheduler slot) so the owner-EOL sweep can release the
             // listen fd if this process exits without `gen_tcp:close/1`.
             let owner = async_bif::owning_pid_attribution();
-            let ls = ListenerState::new(listener, owner, listen_soft_opts);
+            let ls = ListenerState::new(
+                listener,
+                owner,
+                listen_soft_opts,
+                dreamvm_resources::socket_io_accounting::current_or_standalone(),
+            );
             // Record the open-time `{active, _}` so each accepted socket inherits
             // it and `gen_tcp:accept` arms its active-mode reader (tasks #32, #43).
             // Default `True` when no `{active, _}` is given -- OTP's listen default
@@ -834,8 +839,15 @@ pub fn bif_accept_1(listener_term: Term) -> Result<NativeOutcome, Exception> {
     // Clone the listener cell inside with_value; drive async outside the closure.
     // Capture the listener's full open-time soft-option set at the same time --
     // the accepted socket inherits it (OTP option inheritance).
-    let (cell, soft_opts, listen_active) = listener_res
-        .with_value(|ls| (ls.clone_inner(), ls.soft_opts(), ls.listen_active()))
+    let (cell, soft_opts, listen_active, io_accounting) = listener_res
+        .with_value(|ls| {
+            (
+                ls.clone_inner(),
+                ls.soft_opts(),
+                ls.listen_active(),
+                ls.io_accounting(),
+            )
+        })
         .map_err(|_| badarg())?;
 
     // Capture the accepting process pid here, on the scheduler slot, before the
@@ -850,7 +862,7 @@ pub fn bif_accept_1(listener_term: Term) -> Result<NativeOutcome, Exception> {
     trap_io(async move {
         match listener_accept(&cell).await {
             Ok((stream, _peer)) => {
-                let state = SocketState::new(stream, owner);
+                let state = SocketState::new(stream, owner, io_accounting);
                 state.set_soft_opts(soft_opts);
                 // Accepted-socket active-mode inheritance (task #32): a listen
                 // socket opened `{active, _}` arms the accepted socket's reader
@@ -899,8 +911,15 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<NativeOut
         }
         None => return Err(badarg()),
     };
-    let (cell, soft_opts, listen_active) = listener_res
-        .with_value(|ls| (ls.clone_inner(), ls.soft_opts(), ls.listen_active()))
+    let (cell, soft_opts, listen_active, io_accounting) = listener_res
+        .with_value(|ls| {
+            (
+                ls.clone_inner(),
+                ls.soft_opts(),
+                ls.listen_active(),
+                ls.io_accounting(),
+            )
+        })
         .map_err(|_| badarg())?;
 
     // Capture the accepting pid on the scheduler slot (see accept/1).
@@ -920,7 +939,7 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<NativeOut
         };
         match result {
             Ok((stream, _peer)) => {
-                let state = SocketState::new(stream, owner);
+                let state = SocketState::new(stream, owner, io_accounting);
                 state.set_soft_opts(soft_opts);
                 // Accepted-socket active-mode inheritance (task #32): a listen
                 // socket opened `{active, _}` arms the accepted socket's reader
@@ -1055,8 +1074,15 @@ pub fn bif_prim_inet_async_accept_2(
     // per-descriptor `op_ref`); minting here -- on the scheduler thread, before
     // spawning -- means the caller gets the value synchronously, exactly as
     // OTP's driver does.
-    let (cell, async_ref, soft_opts): (_, u16, crate::resource::SoftOpts) = listener_res
-        .with_value(|ls| (ls.clone_inner(), ls.next_async_ref(), ls.soft_opts()))
+    let (cell, async_ref, soft_opts, io_accounting) = listener_res
+        .with_value(|ls| {
+            (
+                ls.clone_inner(),
+                ls.next_async_ref(),
+                ls.soft_opts(),
+                ls.io_accounting(),
+            )
+        })
         .map_err(|_| badarg())?;
 
     // Require a tokio runtime: the spawned accept task needs one. On failure
@@ -1132,7 +1158,7 @@ pub fn bif_prim_inet_async_accept_2(
         // Build the Result element: {ok, AcceptedSocket} | {error, Reason}.
         let result_elem = match accept_result {
             Ok((stream, _peer)) => {
-                let state = SocketState::new(stream, owner);
+                let state = SocketState::new(stream, owner, io_accounting);
                 state.set_soft_opts(soft_opts);
                 let (_key, accepted_rref) = register_socket(Resource::new(state));
                 ok_tuple(Term::resource(accepted_rref))
@@ -1267,6 +1293,7 @@ pub fn bif_connect_3(
 
     // Capture the connecting pid on the scheduler slot (see accept/1).
     let owner = async_bif::owning_pid_attribution();
+    let io_accounting = dreamvm_resources::socket_io_accounting::current_or_standalone();
 
     // K1: trap via NativeOutcome::Trap. The driver future resolves the host (DNS
     // may block), connects, and on success registers the socket + builds `{ok, Socket}`.
@@ -1318,7 +1345,7 @@ pub fn bif_connect_3(
 
         match result {
             Ok(stream) => {
-                let state = SocketState::new(stream, owner.clone());
+                let state = SocketState::new(stream, owner.clone(), io_accounting);
                 state.set_soft_opts(open_soft_opts);
                 register_and_arm_connected_socket(state, owner, active_mode)
             }
@@ -1382,6 +1409,7 @@ pub fn bif_connect_4(
     let active_mode = active_mode_from_connect_opts(&opts);
 
     let owner = async_bif::owning_pid_attribution();
+    let io_accounting = dreamvm_resources::socket_io_accounting::current_or_standalone();
 
     trap_io(async move {
         let connect_fut = async {
@@ -1434,7 +1462,7 @@ pub fn bif_connect_4(
 
         match result {
             Ok(stream) => {
-                let state = SocketState::new(stream, owner.clone());
+                let state = SocketState::new(stream, owner.clone(), io_accounting);
                 state.set_soft_opts(open_soft_opts);
                 register_and_arm_connected_socket(state, owner, active_mode)
             }
@@ -2352,6 +2380,7 @@ pub fn test_register_listener_owned(owner: dreamvm_term::Pid) -> Term {
         listener,
         Some(owner),
         crate::resource::SoftOpts::default(),
+        Arc::new(dreamvm_resources::socket_io_accounting::IoAccounting::new()),
     ));
     let (_key, rref) = register_listener(state);
     Term::resource(rref)
@@ -4715,7 +4744,11 @@ mod tests {
             .expect("set_nonblocking must succeed");
         let tokio_stream =
             tokio::net::TcpStream::from_std(std_stream).expect("from_std must succeed");
-        let state = Resource::new(SocketState::new(tokio_stream, None));
+        let state = Resource::new(SocketState::new(
+            tokio_stream,
+            None,
+            dreamvm_resources::socket_io_accounting::current_or_standalone(),
+        ));
         let (_key, rref) = register_socket(state);
         Term::resource(rref)
     }
@@ -7114,21 +7147,21 @@ mod tests {
     // -----------------------------------------------------------------------
 
     /// A `gen_tcp` send/recv moves `dreamvm_resources::socket_io_accounting`,
-    /// the process-global counter the `statistics(io)` reader sums for socket
-    /// bytes. In C BEAM a `gen_tcp` socket is an `inet_drv` port, so its wire
+    /// the VM-owned counter the `statistics(io)` reader sums for socket bytes.
+    /// In C BEAM a `gen_tcp` socket is an `inet_drv` port, so its wire
     /// bytes count toward `statistics(io)` (verified against a live OTP 29
     /// oracle). DREAM's native sockets bypass the port layer, so this is where
     /// those bytes land.
     ///
     /// Drives the resource-level `socket_send` / `socket_recv` futures directly
     /// (like `send_proceeds_while_recv_is_blocked`) so the whole exchange runs
-    /// on one runtime. DELTA-based with `>=`: the counter is process-global, so
-    /// sibling socket tests in the same binary may bump it concurrently -- the
-    /// bytes THIS test moves must still show up on top of whatever else ran.
+    /// on one runtime. The socket resources capture the same explicit
+    /// accounting handle before their futures move off-thread.
     #[test]
     fn gen_tcp_send_recv_advances_statistics_io_counter() {
         let rt = rt();
         let _g = rt.enter();
+        let io_accounting = dreamvm_resources::socket_io_accounting::current_or_standalone();
 
         let listen = bif_listen_2_inner(int(0), nil()).expect("listen");
         let lref = rref_term(&listen);
@@ -7162,7 +7195,7 @@ mod tests {
         let payload = vec![0xABu8; 4096];
         let n = payload.len() as u64;
 
-        let (in0, out0) = dreamvm_resources::socket_io_accounting::totals();
+        let (in0, out0) = io_accounting.totals();
 
         rt.block_on(async {
             socket_send(&client_inner, payload.clone())
@@ -7174,7 +7207,7 @@ mod tests {
             assert_eq!(got, payload, "server must receive the exact payload");
         });
 
-        let (in1, out1) = dreamvm_resources::socket_io_accounting::totals();
+        let (in1, out1) = io_accounting.totals();
 
         assert!(
             out1 - out0 >= n,
@@ -7475,6 +7508,7 @@ mod tests {
             listener,
             Some(owner),
             crate::resource::SoftOpts::default(),
+            Arc::new(dreamvm_resources::socket_io_accounting::IoAccounting::new()),
         ));
         let (_key, rref) = register_listener(state);
         (Term::resource(rref), port)
@@ -9873,6 +9907,7 @@ mod tests {
             listener,
             None,
             crate::resource::SoftOpts::default(),
+            Arc::new(dreamvm_resources::socket_io_accounting::IoAccounting::new()),
         ));
         Term::resource(state.as_resource_ref())
     }

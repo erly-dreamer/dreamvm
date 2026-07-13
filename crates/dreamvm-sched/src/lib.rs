@@ -1176,6 +1176,11 @@ impl Scheduler {
         Arc::clone(&self.env.vm_registries.settings)
     }
 
+    /// Clone this VM's socket-wire I/O accounting handle.
+    pub fn io_accounting(&self) -> Arc<dreamvm_resources::socket_io_accounting::IoAccounting> {
+        Arc::clone(&self.env.vm_registries.io_accounting)
+    }
+
     /// Structured logging backend owned by this VM.
     pub fn logging_backend(&self) -> Arc<dreamvm_logging::Backend> {
         Arc::clone(&self.env.logging_backend)

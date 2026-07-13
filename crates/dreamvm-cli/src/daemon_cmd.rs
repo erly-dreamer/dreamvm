@@ -3087,6 +3087,7 @@ async fn run_node(
 
     let mut node = DreamNode::with_epmd(&node_name, &cookie, scheduler.arc_atom_table(), epmd_addr)
         .map_err(|e| DaemonError::usage(format!("invalid node configuration: {e}")))?
+        .with_io_accounting(scheduler.io_accounting())
         .with_visibility(true)
         .with_erl_dist_port(config.dist.erl_dist_port)
         // Single source of truth for register / port_please routing: the
@@ -8849,6 +8850,7 @@ async fn bring_up_on_demand_dist(
 
     let mut node = DreamNode::with_epmd(&node_name, &cookie, scheduler.arc_atom_table(), epmd_addr)
         .map_err(|e| format!("invalid node configuration: {e}"))?
+        .with_io_accounting(scheduler.io_accounting())
         .with_visibility(true)
         // Honour the resolved `+zdbbl` limit on the on-demand distribution
         // bring-up path too (task #105).

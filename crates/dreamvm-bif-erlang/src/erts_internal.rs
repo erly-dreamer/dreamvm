@@ -2314,16 +2314,15 @@ pub fn bif_erts_internal_spawn_init(_mfa: Term) -> Result<Term, Exception> {
 /// short-circuits `erlang:statistics(io)` at the interpreter dispatch
 /// (`dreamvm-interp::dispatch::runtime_statistics`) and never traps here on the
 /// normal path. The authoritative node-wide total is assembled there by
-/// SUMMING two disjoint sources: the port-driver bytes
-/// (`dreamvm_port::io_accounting`) and these console counters. This BIF can
-/// only see the console half (its crate does not depend on `dreamvm-port`), so
-/// a direct `erts_internal:gather_io_bytes/2` call returns the console portion
-/// only -- a documented, rarely-exercised corner, not the user-facing path.
+/// summing three disjoint sources: spawned-port bytes
+/// (`dreamvm_port::io_accounting`), these console counters, and the current
+/// VM's native socket/distribution wire bytes (`IoAccounting`). This BIF can
+/// only see the console portion, so a direct
+/// `erts_internal:gather_io_bytes/2` call remains narrower than the
+/// user-facing `statistics(io)` path.
 ///
-/// What is counted node-wide: port-driver I/O + console I/O. File and socket
-/// I/O via the `file`/`inet` BIFs bypass both chokepoints and are NOT counted
-/// (out of scope for v0.6 -- a clean shared placement does not exist without
-/// contorting those paths).
+/// File I/O and the modern `socket` NIF path remain excluded, matching OTP's
+/// accounting boundaries.
 ///
 /// The absolute value is VM-internal (boot console I/O differs from C BEAM)
 /// and is NOT byte-matchable to C BEAM, exactly like the GC counters; a

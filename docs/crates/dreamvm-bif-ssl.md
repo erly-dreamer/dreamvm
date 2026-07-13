@@ -1520,6 +1520,14 @@ reachable post-handshake (e.g. a custom split that retains a handle to the
 `export_key_materials/4` can return the real result. The PQ / TLS-1.3
 session-ticket gaps documented elsewhere are separate rustls-opacity limits.
 
+## VM-owned wire accounting
+
+Each TLS listener or client connection captures the current VM's
+`IoAccounting` before the handshake future starts. `CountingStream` retains the
+explicit handle below rustls and counts encrypted wire bytes, including TLS
+framing, on whichever runtime thread polls the connection. Accepted sockets
+inherit their listener's handle.
+
 ## OTP citations
 
 - `ssl:listen/2`:                       `lib/ssl/src/ssl.erl:listen/2`

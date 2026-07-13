@@ -177,6 +177,8 @@ pub struct VmRegistries {
     /// it through the current-VM context; future async samplers must capture
     /// an explicit clone rather than relying on scheduler-thread context.
     pub os_monitor: Arc<dreamvm_resources::os_monitor::OsMonitorState>,
+    /// Socket-wire byte totals owned by this VM.
+    pub io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
 
     /// Higher-layer service handles attached by the scheduler composition
     /// root. Kept beside scalar settings so one current-VM installation moves
@@ -505,10 +507,9 @@ pub struct VmRegistries {
     // `dreamvm-interp::dispatch::runtime_statistics`, the `io` arm):
     //   - port-driver bytes -- `dreamvm_port::io_accounting`;
     //   - console bytes -- HERE;
-    //   - `gen_tcp` / `gen_udp` socket bytes -- `dreamvm_resources::
-    //     socket_io_accounting` (a process-global counter, because the socket
-    //     send/recv completions run off the scheduler slot where this per-VM
-    //     registry is not installed).
+    //   - native socket-wire bytes -- the VM-owned `io_accounting` handle,
+    //     captured by socket and transport objects before their work moves off
+    //     the scheduler slot.
     // File I/O is deliberately NOT counted by any source -- a live OTP oracle
     // shows a 100 MB `file:write` does not move `statistics(io)` at all.
     //
@@ -586,6 +587,9 @@ impl VmRegistries {
             connect_state: Arc::new(dreamvm_resources::connect_queue::ConnectState::new()),
             settings: Arc::new(dreamvm_resources::vm_settings::VmSettings::new()),
             os_monitor: Arc::new(dreamvm_resources::os_monitor::OsMonitorState::default()),
+            io_accounting: Arc::new(
+                dreamvm_resources::socket_io_accounting::IoAccounting::default(),
+            ),
             services: Arc::new(dreamvm_resources::vm_services::VmServices::new()),
             breakpoints: RwLock::new(HashSet::new()),
             interpreted_count: AtomicUsize::new(0),
@@ -701,6 +705,7 @@ pub fn set_current_vm(vm: Arc<VmRegistries>) {
         Arc::clone(&vm.settings),
         Arc::clone(&vm.services),
         Arc::clone(&vm.os_monitor),
+        Arc::clone(&vm.io_accounting),
     );
     CURRENT_VM.with(|c| *c.borrow_mut() = Some(vm));
 }

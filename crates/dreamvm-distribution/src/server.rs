@@ -166,6 +166,8 @@ pub struct DistServer {
     /// `Environment::dist_buf_busy_limit`; default 1 MiB
     /// (`DEFAULT_DIST_BUF_BUSY_LIMIT`).
     dist_buf_busy_limit: u64,
+    /// VM-owned wire-byte counters captured by accepted connections.
+    io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
 }
 
 impl DistServer {
@@ -255,7 +257,18 @@ impl DistServer {
             accepted: std::collections::HashMap::new(),
             tls: None,
             dist_buf_busy_limit: crate::dist_out_queue::DEFAULT_DIST_BUF_BUSY_LIMIT,
+            io_accounting: Arc::new(dreamvm_resources::socket_io_accounting::IoAccounting::new()),
         })
+    }
+
+    /// Use the supplied VM-owned socket-wire accounting handle.
+    #[must_use]
+    pub fn with_io_accounting(
+        mut self,
+        io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
+    ) -> Self {
+        self.io_accounting = io_accounting;
+        self
     }
 
     /// Set the `+zdbbl` distribution buffer busy limit (bytes) for accepted
@@ -404,7 +417,9 @@ impl DistServer {
         listener: &mut DistListenerHandle,
     ) -> Result<String, DistError> {
         let local_creation = listener.creation();
-        let conn = listener.accept().await?;
+        let conn = listener
+            .accept_with_io_accounting(Arc::clone(&self.io_accounting))
+            .await?;
         Ok(self.register_with_creation(conn, local_creation))
     }
 
@@ -417,7 +432,10 @@ impl DistServer {
         timeout: Duration,
     ) -> Result<Option<String>, DistError> {
         let local_creation = listener.creation();
-        match listener.accept_with_timeout(timeout).await? {
+        match listener
+            .accept_with_timeout_and_io_accounting(timeout, Arc::clone(&self.io_accounting))
+            .await?
+        {
             Some(conn) => Ok(Some(self.register_with_creation(conn, local_creation))),
             None => Ok(None),
         }
@@ -444,7 +462,9 @@ impl DistServer {
         // `DistServer.identity` field (which retains the pre-registration placeholder
         // `1`). The authoritative creation for this incarnation is on the listener.
         let local_creation = listener.creation();
-        let conn = listener.accept().await?;
+        let conn = listener
+            .accept_with_io_accounting(Arc::clone(&self.io_accounting))
+            .await?;
         Ok(self.build_peer(conn, local_creation))
     }
 
@@ -461,7 +481,10 @@ impl DistServer {
     ) -> Result<Option<(String, PeerConnection)>, DistError> {
         // Same rationale as `accept_peer`: listener.creation() is authoritative.
         let local_creation = listener.creation();
-        match listener.accept_with_timeout(timeout).await? {
+        match listener
+            .accept_with_timeout_and_io_accounting(timeout, Arc::clone(&self.io_accounting))
+            .await?
+        {
             Some(conn) => Ok(Some(self.build_peer(conn, local_creation))),
             None => Ok(None),
         }

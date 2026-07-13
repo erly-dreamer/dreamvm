@@ -126,6 +126,8 @@ becomes a priority.
   completions (the eldap / ftp `{error,closed}`); the lift closes that. See below.
 - `os_signal_inbox` module (v0.5): a process-global MPSC buffer for OS-signal
   events delivered to the signal-handler process. See below.
+- `socket_io_accounting` module: typed per-VM socket-wire byte totals used by
+  `statistics(io)`. See below.
 - `env_store` module (v0.6): the VM-owned environment-variable table backing
   `os:getenv/{0,1,2}`, `os:putenv/2`, `os:unsetenv/1`, and the child-spawn base
   environment. See below.
@@ -284,6 +286,18 @@ through the existing typed current-VM context, providing isolation without
 another thread-local registry or a type-erased service-locator slot.
 Direct no-scheduler tests use a thread-local standalone state; production BIFs
 resolve the `Arc` installed for the active VM.
+
+## `socket_io_accounting` -- per-VM wire-byte totals
+
+`IoAccounting` owns monotonic input/output counters for native TCP, UDP, TLS,
+and distribution traffic. `VmRegistries` owns one `Arc`; synchronous socket
+construction captures it from the current VM and every async object retains an
+explicit clone. Direct no-scheduler tests use a thread-local handle.
+
+Spawned program ports still use `dreamvm-port::io_accounting`, a separate
+process-global mechanism. `statistics(io)` continues to include those totals,
+so complete multi-VM isolation for workloads using `open_port` remains part of
+the broader port-ownership migration.
 
 ## `vm_services` -- higher-layer per-VM service attachment
 

@@ -196,6 +196,7 @@ struct CurrentVm {
     settings: Arc<VmSettings>,
     services: Arc<VmServices>,
     os_monitor: Arc<crate::os_monitor::OsMonitorState>,
+    io_accounting: Arc<crate::socket_io_accounting::IoAccounting>,
 }
 
 thread_local! {
@@ -209,18 +210,20 @@ static FALLBACK: OnceLock<Arc<VmSettings>> = OnceLock::new();
 /// Install the context for the VM currently executing on this thread.
 ///
 /// The context carries scalar settings, attached higher-layer services, and
-/// typed OS-monitor state.
+/// typed OS-monitor state, and socket-wire accounting.
 #[doc(hidden)]
 pub fn set_current(
     settings: Arc<VmSettings>,
     services: Arc<VmServices>,
     os_monitor: Arc<crate::os_monitor::OsMonitorState>,
+    io_accounting: Arc<crate::socket_io_accounting::IoAccounting>,
 ) {
     CURRENT.with(|slot| {
         *slot.borrow_mut() = Some(CurrentVm {
             settings,
             services,
             os_monitor,
+            io_accounting,
         });
     });
 }
@@ -292,6 +295,17 @@ pub fn with_current_os_monitor<R>(f: impl FnOnce(&crate::os_monitor::OsMonitorSt
                 .expect("OS-monitor callback available for standalone call")(state)
         }),
     }
+}
+
+/// Clone the socket-I/O accounting handle installed for the current VM.
+#[doc(hidden)]
+#[must_use]
+pub fn current_io_accounting() -> Option<Arc<crate::socket_io_accounting::IoAccounting>> {
+    CURRENT.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|current| Arc::clone(&current.io_accounting))
+    })
 }
 
 /// Return the installed settings handle, if any.

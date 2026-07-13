@@ -55,6 +55,7 @@ async fn inbound_dist_send_feeds_statistics_io() {
 
     let atom_table = Arc::new(AtomTable::default());
     let mut proc_table = ProcessTable::new(Arc::clone(&atom_table));
+    let io_accounting = Arc::new(dreamvm_resources::socket_io_accounting::IoAccounting::new());
 
     // A live local process to receive the inbound SEND.
     let target_pid = proc_table.spawn(SpawnOpts::default());
@@ -70,7 +71,8 @@ async fn inbound_dist_send_feeds_statistics_io() {
         false,
         daemon.addr(),
     )
-    .expect("valid local node name");
+    .expect("valid local node name")
+    .with_io_accounting(Arc::clone(&io_accounting));
     let mut listener = server
         .bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
         .await
@@ -96,7 +98,7 @@ async fn inbound_dist_send_feeds_statistics_io() {
     let mut peer_conn = initiator.await.expect("initiator task must not panic");
 
     // Snapshot AFTER the handshake so only the message frame enters the delta.
-    let (in0, _out0) = dreamvm_resources::socket_io_accounting::totals();
+    let (in0, _out0) = io_accounting.totals();
 
     // A 1000-byte binary payload: the encoded wire frame (ETF term + dist header
     // + length prefix) is strictly larger, so the input delta must exceed 1000.
@@ -124,7 +126,7 @@ async fn inbound_dist_send_feeds_statistics_io() {
     }
     assert_eq!(routed, 1, "the inbound SEND must route exactly once");
 
-    let (in1, _out1) = dreamvm_resources::socket_io_accounting::totals();
+    let (in1, _out1) = io_accounting.totals();
     let in_delta = in1 - in0;
 
     assert!(

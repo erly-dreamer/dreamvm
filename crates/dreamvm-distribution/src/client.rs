@@ -1815,6 +1815,8 @@ pub struct DistClient {
     /// `Environment::dist_buf_busy_limit`; default 1 MiB
     /// ([`DEFAULT_DIST_BUF_BUSY_LIMIT`]).
     dist_buf_busy_limit: u64,
+    /// VM-owned wire-byte counters captured by every connection.
+    io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
 }
 
 impl DistClient {
@@ -1868,7 +1870,18 @@ impl DistClient {
             epmd_addr,
             tls: None,
             dist_buf_busy_limit: crate::dist_out_queue::DEFAULT_DIST_BUF_BUSY_LIMIT,
+            io_accounting: Arc::new(dreamvm_resources::socket_io_accounting::IoAccounting::new()),
         })
+    }
+
+    /// Use the supplied VM-owned socket-wire accounting handle.
+    #[must_use]
+    pub fn with_io_accounting(
+        mut self,
+        io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
+    ) -> Self {
+        self.io_accounting = io_accounting;
+        self
     }
 
     /// Set the `+zdbbl` distribution buffer busy limit (bytes) for connections
@@ -1996,9 +2009,10 @@ impl DistClient {
                     epmd_address: self.epmd_addr,
                     ..ConnectOptions::default()
                 };
-                connect(&self.identity, &peer_name, &self.cookie, &options)
-                    .await?
-                    .into()
+                DistTransport::plain(
+                    connect(&self.identity, &peer_name, &self.cookie, &options).await?,
+                    Arc::clone(&self.io_accounting),
+                )
             }
             Some(tls) => {
                 let options = TlsConnectOptions {
@@ -2006,9 +2020,10 @@ impl DistClient {
                     tls: tls.build_client()?,
                     ..TlsConnectOptions::default()
                 };
-                tls_connect(&self.identity, &peer_name, &self.cookie, &options)
-                    .await?
-                    .into()
+                DistTransport::tls(
+                    tls_connect(&self.identity, &peer_name, &self.cookie, &options).await?,
+                    Arc::clone(&self.io_accounting),
+                )
             }
         };
 
@@ -2060,31 +2075,35 @@ impl DistClient {
         };
 
         let conn: DistTransport = match &self.tls {
-            None => connect_at(
-                peer_addr,
-                &self.identity,
-                &peer_name,
-                &self.cookie,
-                &options_no_epmd,
-            )
-            .await?
-            .into(),
+            None => DistTransport::plain(
+                connect_at(
+                    peer_addr,
+                    &self.identity,
+                    &peer_name,
+                    &self.cookie,
+                    &options_no_epmd,
+                )
+                .await?,
+                Arc::clone(&self.io_accounting),
+            ),
             Some(tls) => {
                 let tls_options = TlsConnectOptions {
                     epmd_address: self.epmd_addr,
                     tls: tls.build_client()?,
                     ..TlsConnectOptions::default()
                 };
-                tls_connect_at(
-                    peer_addr,
-                    &self.identity,
-                    &peer_name,
-                    &self.cookie,
-                    &tls_options,
+                DistTransport::tls(
+                    tls_connect_at(
+                        peer_addr,
+                        &self.identity,
+                        &peer_name,
+                        &self.cookie,
+                        &tls_options,
+                    )
+                    .await
+                    .map_err(DistError::from)?,
+                    Arc::clone(&self.io_accounting),
                 )
-                .await
-                .map_err(DistError::from)?
-                .into()
             }
         };
 
