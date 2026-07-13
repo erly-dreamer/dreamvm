@@ -35,13 +35,12 @@
 //!
 //! # Limits
 //!
-//! - One [`Dream`] per process. A second live instance returns
-//!   [`BootError::AlreadyRunning`].
+//! - Multiple local VMs may coexist in one process, but this does not configure
+//!   distribution or turn them into a cluster.
 //! - [`Dream::stop`] drains registered application masters, but detached and
 //!   unsupervised processes are outside that contract.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::node::Node;
@@ -189,12 +188,6 @@ fn validate_environment_pair(key: &str, value: &str) -> Result<(), BeamEnvironme
     Ok(())
 }
 
-/// Process-global guard enforcing the one-`Dream`-per-process rule.
-///
-/// The guard remains set until the scheduler has stopped and joined. This keeps
-/// a racing [`Dream::start`] from overlapping with teardown of the previous VM.
-static DREAM_RUNNING: AtomicBool = AtomicBool::new(false);
-
 /// Why an embedded [`Dream::start`] refused to boot.
 #[derive(Debug, thiserror::Error)]
 pub enum BootError {
@@ -207,16 +200,8 @@ pub enum BootError {
     )]
     PanicAbort,
 
-    /// A [`Dream`] is already running or shutting down in this process.
-    #[error(
-        "a DREAM VM is already running in this process (one Dream per process; \
-         stop the live one before starting another)"
-    )]
-    AlreadyRunning,
-
     /// The boot itself panicked (module wiring / scheduler seed). Surfaced as a
-    /// typed error rather than propagating the panic so a failed `Dream::start`
-    /// unwinds cleanly and releases the one-per-process guard.
+    /// typed error rather than propagating the panic from `Dream::start`.
     #[error("DREAM boot panicked before the VM came up")]
     BootPanicked,
 
@@ -364,9 +349,9 @@ impl Default for DreamConfig {
 /// A running, embedded DREAM VM.
 ///
 /// Obtained from [`Dream::start`]. Hand [`Dream::node`] clones to as many host
-/// threads / tokio tasks as need to reach the VM. Dropping the `Dream` (or calling
-/// [`Dream::stop`]) stops the scheduler thread and clears the one-per-process
-/// guard.
+/// threads or Tokio tasks as need to reach the VM. Each `Dream` owns its
+/// scheduler and configured runtime resources independently. Dropping it or
+/// calling [`Dream::stop`] stops only that instance.
 pub struct Dream {
     runtime: SchedulerRuntime,
     shutdown_timeout: Option<Duration>,
@@ -379,27 +364,9 @@ impl Dream {
     ///
     /// - [`BootError::PanicAbort`] if the binary is compiled `panic = "abort"`
     ///   (the native-call contract requires unwinding).
-    /// - [`BootError::AlreadyRunning`] if another [`Dream`] is already live in
-    ///   this process (one per process).
     pub fn start(config: DreamConfig) -> Result<Self, BootError> {
-        // Check before claiming process-global state.
         check_panic_strategy(cfg!(panic = "abort"))?;
-
-        // Claim the one-per-process guard. `compare_exchange` makes the check +
-        // set atomic against a racing second `start`.
-        DREAM_RUNNING
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| BootError::AlreadyRunning)?;
-
-        // From here on any early return MUST release the guard, or a failed start
-        // would wedge the process. Build under a guard-releasing closure.
-        let runtime = match Self::boot(&config) {
-            Ok(runtime) => runtime,
-            Err(e) => {
-                DREAM_RUNNING.store(false, Ordering::Release);
-                return Err(e);
-            }
-        };
+        let runtime = Self::boot(&config)?;
 
         Ok(Self {
             runtime,
@@ -492,9 +459,7 @@ impl Dream {
 
 impl Drop for Dream {
     fn drop(&mut self) {
-        // Finish teardown before permitting another process-global VM to start.
         self.runtime.stop_and_join();
-        DREAM_RUNNING.store(false, Ordering::Release);
     }
 }
 

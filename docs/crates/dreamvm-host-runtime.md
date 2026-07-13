@@ -67,7 +67,9 @@ cooperate through the fiber receive, sleep, send, and call operations.
 
 - `Dream::start(DreamConfig::new())` starts one persistent scheduler on a
   dedicated thread. DREAM may own its Tokio runtime or borrow a handle supplied
-  with `DreamConfig::tokio_handle`.
+  with `DreamConfig::tokio_handle`. Multiple `Dream` instances may coexist;
+  each owns its scheduler and VM services, while lent runtimes may be shared
+  deliberately.
 - `DreamConfig::erl_libs` adds OTP-style library roots to the lazy-load code
   path. It makes modules reachable; it does not start OTP applications.
 - `DreamConfig::runtime_bundle` installs the same immutable runtime and
@@ -243,11 +245,15 @@ whether their command was accepted by a live task. `PgHostEvents` and
 
 ## Current limitations
 
-- `DreamConfig` currently starts one local scheduler; it does not configure
-  distribution, EPMD, signal handling, an application controller, a boot
-  script, or automatic OTP application startup. Only one `Dream` may be live
-  in a process. `Dream::stop` drains registered application masters under a
-  deadline, joins the scheduler, and releases a DREAM-owned runtime.
+- Each `DreamConfig` starts one local scheduler; it does not configure
+  distribution, EPMD, an application controller, a boot script, or automatic
+  OTP application startup. Multiple local instances are independent VMs, not a
+  cluster. `Dream::stop` drains that VM's registered application masters under
+  a deadline, joins its scheduler, and releases only its DREAM-owned runtime.
+- Coexisting VMs share physical process facilities where appropriate: the
+  allocator and address space, native code, tracing subscriber, canonical atom
+  identities, host CPU topology, terminal ownership, and OS signal source.
+  This boundary does not provide hostile-tenant or process-crash isolation.
 - Application-bundle construction eagerly validates and hashes a bounded
   archive (at most 16,384 entries, 1 MiB for the `.app`, 128 MiB for any other
   entry, and 512 MiB total uncompressed); ordinary module and resource reads

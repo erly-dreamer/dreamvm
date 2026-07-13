@@ -47,9 +47,9 @@ struct ShutdownRequest {
 /// attempts the bounded application drain.
 ///
 /// This is an inter-crate runtime seam, not the supported application facade.
-/// Use `Dream` from `dreamvm-native`. This type does not enforce `Dream`'s
-/// one-live-instance guard, and multiple instances are not yet an isolation
-/// contract.
+/// Use `Dream` from `dreamvm-native`. Multiple instances own independent
+/// schedulers and VM services; a runtime handle supplied by the host may be
+/// shared deliberately.
 pub struct SchedulerRuntime {
     node: Node,
     stop: Arc<AtomicBool>,

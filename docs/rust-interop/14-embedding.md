@@ -40,10 +40,21 @@ BEAM pid term. If a raw pid arrives from a trusted external source,
 Registered names remain accepted directly; global and via names use
 `NodeDest::global(...)` and `NodeDest::via(...)`.
 
-Only one `Dream` may run in a process at a time. Starting a second instance
-returns `BootError::AlreadyRunning`. The host binary must use
-`panic = "unwind"`; `Dream::start` rejects `panic = "abort"` because native
-panic isolation depends on unwinding.
+An application may run multiple `Dream` instances concurrently. Each instance
+owns its scheduler, VM services, process table, code path, environment, and
+shutdown lifecycle. Their local `nonode@nohost` pid values may be equal, so use
+the VM-scoped `ProcessHandle` returned by spawn operations for host-side
+routing.
+
+Coexistence is not clustering. Embedded configuration does not install node
+names, distribution, EPMD, or links between the VMs. The instances also remain
+inside one OS process and therefore share its allocator, address space, native
+code, tracing subscriber, atom identity table, CPU topology, terminal, and OS
+signal source. Use separate processes or containers when those shared failure
+domains are unacceptable.
+
+The host binary must use `panic = "unwind"`; `Dream::start` rejects
+`panic = "abort"` because native panic isolation depends on unwinding.
 
 ## Make BEAM modules available
 
@@ -132,7 +143,8 @@ child spawned directly by the host process would receive.
 ## Runtime ownership
 
 By default DREAM creates and owns a Tokio runtime for async BIF work and native
-service tasks. It shuts that runtime down when `Dream` is dropped.
+service tasks. Each `Dream` owns a separate runtime and shuts down only that
+runtime when stopped or dropped.
 
 An async host can lend DREAM an existing runtime. This mode requires a direct
 Tokio dependency compatible with the version used by DREAM; the SDK does not
@@ -154,7 +166,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 DREAM never shuts down a lent runtime. The host must keep it alive until after
-the VM stops.
+every borrowing VM stops. Multiple `Dream` instances may borrow the same handle;
+stopping one does not stop the shared runtime or sibling VM tasks.
 
 ## Thread-tier limit
 
@@ -198,7 +211,8 @@ remaining work.
 
 - Embedded operation is currently single-node; distribution is not configured
   through `DreamConfig` yet.
-- One VM per host process.
+- Coexisting VMs share the host process's memory and failure domain; this is
+  lifecycle and state isolation, not a security sandbox.
 - Host environment entries that are not Unicode are omitted from the VM copy.
 - BEAM code must come from external OTP/Elixir library directories or the
   explicit immutable runtime bundle.

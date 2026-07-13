@@ -382,6 +382,97 @@ mod end_to_end {
         let _: NodeDest = counter.into_node_dest();
     }
 
+    #[test]
+    fn concurrent_embedded_vms_keep_process_handles_and_shutdown_independent() {
+        let dream_a = Dream::start(DreamConfig::new()).expect("boot VM A");
+        let dream_b = Dream::start(DreamConfig::new()).expect("boot VM B");
+        let counter_a = dream_a
+            .node()
+            .spawn_typed_gen_server(atom("counter"), TypedCounter { total: 0 })
+            .expect("spawn counter A");
+        let counter_b = dream_b
+            .node()
+            .spawn_typed_gen_server(atom("counter"), TypedCounter { total: 0 })
+            .expect("spawn counter B");
+
+        assert_eq!(
+            counter_a.pid(),
+            counter_b.pid(),
+            "independent non-distributed VMs exercise colliding pid values"
+        );
+        assert_eq!(
+            counter_a
+                .call_blocking(AddPair { a: 20, b: 22 })
+                .expect("call counter A"),
+            42
+        );
+        assert_eq!(
+            counter_b
+                .call_blocking(AddPair { a: 1, b: 2 })
+                .expect("call counter B"),
+            3
+        );
+
+        let foreign: Result<i64, CallError> = dream_b
+            .node()
+            .call_blocking(&counter_a, AddPair { a: 100, b: 100 });
+        assert!(matches!(
+            foreign,
+            Err(CallError::Destination(
+                NodeDestError::ForeignProcessHandle { .. }
+            ))
+        ));
+        assert_eq!(
+            counter_b.call_blocking(ReadTotal).expect("read B"),
+            Total { value: 3 },
+            "rejecting A's handle must not dispatch to B's colliding pid"
+        );
+
+        assert_eq!(dream_a.stop(), ShutdownOutcome::Drained);
+        assert_eq!(
+            counter_b
+                .call_blocking(AddPair { a: 4, b: 5 })
+                .expect("B remains live after A stops"),
+            9
+        );
+
+        let dream_c = Dream::start(DreamConfig::new()).expect("boot VM C after A stops");
+        let counter_c = dream_c
+            .node()
+            .spawn_typed_gen_server(atom("counter"), TypedCounter { total: 0 })
+            .expect("spawn counter C");
+        assert_eq!(counter_a.pid(), counter_c.pid());
+
+        let stale: Result<i64, CallError> = dream_c
+            .node()
+            .call_blocking(&counter_a, AddPair { a: 100, b: 100 });
+        assert!(matches!(
+            stale,
+            Err(CallError::Destination(
+                NodeDestError::ForeignProcessHandle { .. }
+            ))
+        ));
+        assert_eq!(
+            counter_c
+                .call_blocking(ReadTotal)
+                .expect("stale A handle leaves C untouched"),
+            Total { value: 0 }
+        );
+        assert_eq!(
+            counter_c
+                .call_blocking(AddPair { a: 8, b: 13 })
+                .expect("call counter C"),
+            21
+        );
+        assert_eq!(
+            counter_b.call_blocking(ReadTotal).expect("B still live"),
+            Total { value: 12 }
+        );
+
+        assert_eq!(dream_c.stop(), ShutdownOutcome::Drained);
+        assert_eq!(dream_b.stop(), ShutdownOutcome::Drained);
+    }
+
     // The D1 async tier reached one-dependency-only: a `ProcessSpec::async_task`
     // process DEFINED with prelude imports (its body answers a `Delivery::Call`
     // via `reply_via`), SPAWNED through `Node::spawn_process`, and CALLED by its

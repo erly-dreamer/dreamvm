@@ -74,9 +74,11 @@ surfaces, but that does not imply arbitrary third-party NIF binaries can load.
 
 The Rust SDK is active pre-1.0 work. Important current limits include:
 
-- only one embedded `Dream` may run in a host process;
 - embedded configuration is local-only; it does not yet configure distribution
   or EPMD;
+- multiple embedded VMs share one OS process, allocator, native code, and
+  process-wide host facilities. They provide independent VM state and lifecycle,
+  not hostile-tenant or crash isolation;
 - adding code paths makes modules available but does not boot the OTP
   application controller or start applications;
 - graceful shutdown covers registered application masters and the kernel

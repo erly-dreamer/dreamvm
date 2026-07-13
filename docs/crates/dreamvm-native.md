@@ -8,6 +8,11 @@ Layer: 10 (see `crates/xtask/src/main.rs::layer_map`)
 applications. It is an assembly crate: behavior lives in the lower-level owner
 crates and this crate presents a curated, one-dependency API.
 
+`Dream::start` may be called more than once to host independent local VMs in
+one application. Each returned `Dream` has its own `Node`, services, and
+shutdown lifecycle. This is local composition, not Erlang distribution or a
+security boundary.
+
 An author adds `dreamvm-native` to `[dependencies]` (and
 `dreamvm-test` to `[dev-dependencies]`) and reaches the whole surface
 through `dreamvm_native::prelude::*`:

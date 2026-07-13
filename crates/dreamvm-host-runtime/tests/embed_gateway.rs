@@ -12,12 +12,10 @@
 //! 4. Stop gracefully.
 //!
 //! Plus the lifecycle guarantees the contract makes: a clean start/stop leaves no
-//! running scheduler thread, the two runtime-ownership modes both serve calls, and
-//! the one-`Dream`-per-process rule refuses a concurrent second boot.
+//! running scheduler thread, both runtime-ownership modes serve calls, and
+//! concurrent starts produce independent VMs.
 
-use dreamvm_host_runtime::{
-    BootError, Dream, DreamConfig, ProcessSpec, ShutdownOutcome, SpawnProcessError,
-};
+use dreamvm_host_runtime::{Dream, DreamConfig, ProcessSpec, ShutdownOutcome, SpawnProcessError};
 use dreamvm_messaging::Request;
 use dreamvm_nif::{Decode, Encode};
 use erly_etf::Term as EtfTerm;
@@ -25,7 +23,7 @@ use erly_genserver_core::{CallReply, CastReply, GenServer, InfoReply};
 use erly_node_substrate::GenCallEnvelope;
 use erly_symbols::Atom;
 
-fn exclusive_vm() -> std::sync::MutexGuard<'static, ()> {
+fn serial_embed_test() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -94,7 +92,7 @@ struct SumReq {
 /// serve a typed call end-to-end, stop -- entirely through the `Dream` surface.
 #[test]
 fn embedded_dream_serves_a_native_gen_server_call_end_to_end() {
-    let _vm = exclusive_vm();
+    let _serial = serial_embed_test();
     let dream = Dream::start(DreamConfig::new()).expect("embedded boot");
 
     // Spawn the service on the running VM off the caller thread, through the Node.
@@ -122,7 +120,7 @@ fn embedded_dream_serves_a_native_gen_server_call_end_to_end() {
 
 #[test]
 fn explicit_zero_shutdown_budget_reports_timeout() {
-    let _vm = exclusive_vm();
+    let _serial = serial_embed_test();
     let dream = Dream::start(DreamConfig::new().shutdown_timeout(std::time::Duration::ZERO))
         .expect("embedded boot");
 
@@ -133,7 +131,7 @@ fn explicit_zero_shutdown_budget_reports_timeout() {
 /// (`.tokio_handle(...)`) instead of DREAM building its own. Same call, served.
 #[test]
 fn embedded_dream_on_a_lent_runtime_serves_a_call() {
-    let _vm = exclusive_vm();
+    let _serial = serial_embed_test();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -141,22 +139,37 @@ fn embedded_dream_on_a_lent_runtime_serves_a_call() {
         .expect("test runtime");
 
     runtime.block_on(async {
-        let dream =
+        let dream_a =
             Dream::start(DreamConfig::new().tokio_handle(tokio::runtime::Handle::current()))
-                .expect("embedded boot on a lent runtime");
+                .expect("first embedded boot on a lent runtime");
+        let dream_b =
+            Dream::start(DreamConfig::new().tokio_handle(tokio::runtime::Handle::current()))
+                .expect("second embedded boot on the same lent runtime");
 
         // Spawning + call_blocking park the calling thread, so run them off the
         // async worker while the lent runtime keeps driving the VM.
         let reply = tokio::task::spawn_blocking(move || {
-            dream
+            let sum_a = dream_a
                 .node()
                 .spawn_gen_server::<Sum>(atom("sum"), EtfTerm::Nil)
-                .expect("spawn sum");
-            let reply: i64 = dream
+                .expect("spawn sum A");
+            let sum_b = dream_b
                 .node()
-                .call_blocking(atom("sum"), SumReq { a: 40, b: 2 })
-                .expect("call sum");
-            dream.stop();
+                .spawn_gen_server::<Sum>(atom("sum"), EtfTerm::Nil)
+                .expect("spawn sum B");
+            assert_eq!(sum_a.pid(), sum_b.pid());
+            assert_eq!(
+                sum_a
+                    .call_blocking(SumReq { a: 40, b: 2 })
+                    .expect("call sum A"),
+                42
+            );
+
+            assert_eq!(dream_a.stop(), ShutdownOutcome::Drained);
+            let reply = sum_b
+                .call_blocking(SumReq { a: 20, b: 22 })
+                .expect("sum B remains live after A stops");
+            assert_eq!(dream_b.stop(), ShutdownOutcome::Drained);
             reply
         })
         .await
@@ -168,7 +181,7 @@ fn embedded_dream_on_a_lent_runtime_serves_a_call() {
 
 #[test]
 fn lent_runtime_honors_the_configured_thread_ceiling() {
-    let _vm = exclusive_vm();
+    let _serial = serial_embed_test();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -219,7 +232,7 @@ fn lent_runtime_honors_the_configured_thread_ceiling() {
 #[cfg(target_os = "linux")]
 #[test]
 fn start_stop_round_trip_leaks_no_scheduler_thread() {
-    let _vm = exclusive_vm();
+    let _serial = serial_embed_test();
 
     fn scheduler_threads() -> usize {
         // Linux caps a thread's `comm` at 15 chars, so the thread name is
@@ -280,75 +293,30 @@ fn start_stop_round_trip_leaks_no_scheduler_thread() {
     }
 }
 
-/// The one-`Dream`-per-process rule: a second `start` while one is live is refused
-/// with [`BootError::AlreadyRunning`]; once the first stops, a fresh start
-/// succeeds (the per-VM statics are quiescent again).
 #[test]
-fn second_concurrent_start_is_refused_then_permitted_after_stop() {
-    let _vm = exclusive_vm();
-    let first = Dream::start(DreamConfig::new()).expect("first boot");
+fn racing_starts_both_produce_live_vms() {
+    let _serial = serial_embed_test();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+    let start = |barrier: std::sync::Arc<std::sync::Barrier>| {
+        std::thread::spawn(move || {
+            barrier.wait();
+            Dream::start(DreamConfig::new()).expect("racing embedded boot")
+        })
+    };
+    let first = start(barrier.clone());
+    let second = start(barrier.clone());
+    barrier.wait();
 
-    match Dream::start(DreamConfig::new()) {
-        Err(BootError::AlreadyRunning) => {}
-        Err(other) => panic!("expected AlreadyRunning, got a different BootError: {other:?}"),
-        Ok(_) => panic!("a second concurrent Dream::start must be refused, but it succeeded"),
-    }
-
-    first.stop();
-
-    // Sequential start-after-stop is permitted.
-    let second = Dream::start(DreamConfig::new()).expect("boot after the first stopped");
-    second.stop();
-}
-
-#[test]
-fn teardown_keeps_the_process_guard_until_the_scheduler_joins() {
-    let _vm = exclusive_vm();
-    let dream = Dream::start(DreamConfig::new()).expect("first boot");
-    let node = dream.node().clone();
-    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-
-    let blocker = ProcessSpec::fiber(atom("teardown_blocker"), move |fiber| {
-        let _ = fiber.recv::<i64>();
-        entered_tx.send(()).expect("report scheduler entry");
-        release_rx.recv().expect("release scheduler");
-        Ok(())
-    });
-    let pid = node.spawn_process(blocker).expect("spawn blocking fiber");
-
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("test runtime");
-    runtime
-        .block_on(node.send(pid, 1_i64))
-        .expect("wake blocking fiber");
-    entered_rx
-        .recv_timeout(std::time::Duration::from_secs(5))
-        .expect("fiber entered scheduler");
-
-    let teardown = std::thread::spawn(move || drop(dream));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
-    let mut overlapping = None;
-    while std::time::Instant::now() < deadline {
-        match Dream::start(DreamConfig::new()) {
-            Err(BootError::AlreadyRunning) => std::thread::yield_now(),
-            Err(other) => panic!("unexpected boot error during teardown: {other:?}"),
-            Ok(second) => {
-                overlapping = Some(second);
-                break;
-            }
-        }
-    }
-
-    release_tx.send(()).expect("release scheduler");
-    teardown.join().expect("teardown thread joins");
-    if let Some(second) = overlapping {
-        second.stop();
-        panic!("a second Dream started before the first scheduler joined");
-    }
-
-    let next = Dream::start(DreamConfig::new()).expect("boot after teardown");
-    next.stop();
+    let first = first.join().expect("first boot thread joins");
+    let second = second.join().expect("second boot thread joins");
+    first
+        .node()
+        .spawn_gen_server::<Sum>(atom("sum"), EtfTerm::Nil)
+        .expect("first racing VM serves work");
+    second
+        .node()
+        .spawn_gen_server::<Sum>(atom("sum"), EtfTerm::Nil)
+        .expect("second racing VM serves work");
+    assert_eq!(first.stop(), ShutdownOutcome::Drained);
+    assert_eq!(second.stop(), ShutdownOutcome::Drained);
 }

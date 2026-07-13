@@ -139,21 +139,17 @@ pub mod env {
 }
 
 pub mod embed {
-    //! Embedded mode: a DREAM VM inside YOUR binary (from
-    //! `dreamvm-host-runtime`; `docs/rust-interop/14-embedding.md`).
+    //! Run one or more local DREAM VMs inside a Rust application.
     //!
-    //! **Stability: experimental.** See the embedding guide for the current
-    //! single-node limits.
+    //! **Stability: experimental.** This API may change before 1.0.
     //!
-    //! [`Dream::start`] boots a VM on your config ([`DreamConfig::new`], with
+    //! [`Dream::start`] boots a VM from [`DreamConfig::new`], with
     //! builders for runtime ownership, [`BeamEnvironment`], process limits, and
-    //! shutdown), [`Dream::node`] hands you the typed
-    //! [`Node`](crate::process::Node) door, and
+    //! shutdown. [`Dream::node`] returns its typed
+    //! [`Node`](crate::process::Node) handle, and
     //! [`Dream::stop`] runs the bounded application drain and reports a
-    //! [`ShutdownOutcome`]. The 14-embedding spelling
-    //! `dreamvm::Dream` resolves HERE (the SDK is the embedder's one
-    //! dependency); the type's home crate is layering-derived
-    //! (`docs/crates/dreamvm-host-runtime.md`).
+    //! [`ShutdownOutcome`]. Concurrent instances remain local and
+    //! non-distributed; stopping one does not stop its siblings.
     pub use dreamvm_host_runtime::{
         ApplicationBundle, ApplicationBundleError, BeamEnvironment, BeamEnvironmentError,
         BootError, Dream, DreamConfig, EmbeddedApplication, RuntimeBundle, RuntimeBundleError,
