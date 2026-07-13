@@ -82,6 +82,7 @@ impl Drop for VmGlobalGuard {
         inet_async_inbox::clear_current_inbox();
         dreamvm_bif_inet::clear_current_udp_registry();
         dreamvm_bif_inet::clear_current_tcp_registry();
+        dreamvm_bif_inet::clear_current_prim_socket_registry();
         dreamvm_bif_erlang::clear_current_vm();
         resource_registry::clear_current_registry();
         socket_delivery::clear_current_registry();
@@ -733,6 +734,9 @@ impl Scheduler {
         inet_async_inbox::set_current_inbox(Arc::clone(&self.env.inet_async_inbox));
         dreamvm_bif_inet::set_current_udp_registry(Arc::clone(&self.env.udp_registry));
         dreamvm_bif_inet::set_current_tcp_registry(Arc::clone(&self.env.tcp_registry));
+        dreamvm_bif_inet::set_current_prim_socket_registry(Arc::clone(
+            &self.env.prim_socket_registry,
+        ));
         dreamvm_node_substrate::set_current_native_callback_handle(
             dreamvm_node_substrate::NativeCallbackHandle::new(
                 self.io.host_op_tx.clone(),

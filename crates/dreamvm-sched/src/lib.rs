@@ -1234,6 +1234,12 @@ impl Scheduler {
         Arc::clone(&self.env.tcp_registry)
     }
 
+    /// Clone this VM's modern `socket` resource registry.
+    #[doc(hidden)]
+    pub fn prim_socket_registry(&self) -> Arc<dreamvm_bif_inet::PrimSocketRegistry> {
+        Arc::clone(&self.env.prim_socket_registry)
+    }
+
     /// Clone this VM's port and native-transport I/O accounting handle.
     pub fn io_accounting(&self) -> Arc<dreamvm_resources::io_accounting::IoAccounting> {
         Arc::clone(&self.env.vm_registries.io_accounting)

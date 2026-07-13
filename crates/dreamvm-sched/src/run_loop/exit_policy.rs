@@ -62,7 +62,8 @@ impl Scheduler {
             dreamvm_bif_ssl::close_owned_sockets_for_owner(&term_pid, &handle);
             dreamvm_bif_inet::close_owned_udp_for_owner(&self.env.udp_registry, &term_pid, &handle);
         }
-        // No tokio runtime: no ports/sockets can have been opened; nothing to do.
+        // A raw prim_socket can be opened without a tokio runtime.
+        self.env.prim_socket_registry.close_owned_by(&term_pid);
     }
 
     /// Drop every ETS table owned by `pid`, or transfer to the configured heir.

@@ -54,17 +54,18 @@
 //! `socket.erl` represents a socket as `{'$socket', SockRef}` and guards
 //! `is_reference(SockRef)`, so the handle must be a real `reference()` (not a
 //! `Resource` like the `gen_tcp` path uses). `open`/`accept` mint a fresh
-//! node-local reference (same global counter as `erlang:make_ref/0`) and key a
-//! process-global table on the reference's id words.
+//! node-local reference (same global counter as `erlang:make_ref/0`) and key the
+//! current VM's socket registry on the reference's id words.
 //!
 //! OTP sources: `lib/kernel/src/socket.erl`,
 //! `erts/preloaded/src/prim_socket.erl`.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use dreamvm_error::{Exception, NativeOutcome};
@@ -300,6 +301,7 @@ enum SockState {
 struct Slot {
     domain: SockDomain,
     typ: SockType,
+    owner: Option<Pid>,
     state: Mutex<SockState>,
     /// Listener-only: socket-ref terms for connections that a `select`-mode
     /// accept's readiness future has already dequeued from the backlog, awaiting
@@ -311,28 +313,106 @@ struct Slot {
 }
 
 impl Slot {
-    fn new(domain: SockDomain, typ: SockType, state: SockState) -> Self {
+    fn new(domain: SockDomain, typ: SockType, owner: Option<Pid>, state: SockState) -> Self {
         Slot {
             domain,
             typ,
+            owner,
             state: Mutex::new(state),
             pending_accepts: Mutex::new(std::collections::VecDeque::new()),
         }
     }
 }
 
-fn table() -> &'static Mutex<HashMap<RefKey, Arc<Slot>>> {
-    static TABLE: OnceLock<Mutex<HashMap<RefKey, Arc<Slot>>>> = OnceLock::new();
-    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+/// Live modern `socket` resources owned by one VM.
+pub struct PrimSocketRegistry {
+    slots: Mutex<HashMap<RefKey, Arc<Slot>>>,
+}
+
+impl PrimSocketRegistry {
+    /// Create an empty registry for one VM.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            slots: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn insert(&self, key: RefKey, slot: Arc<Slot>) {
+        self.slots
+            .lock()
+            .expect("prim_socket registry poisoned")
+            .insert(key, slot);
+    }
+
+    fn get(&self, key: &RefKey) -> Option<Arc<Slot>> {
+        self.slots
+            .lock()
+            .expect("prim_socket registry poisoned")
+            .get(key)
+            .cloned()
+    }
+
+    fn remove(&self, key: &RefKey) -> Option<Arc<Slot>> {
+        self.slots
+            .lock()
+            .expect("prim_socket registry poisoned")
+            .remove(key)
+    }
+
+    /// Close every socket initially owned or accepted by `owner`.
+    pub fn close_owned_by(&self, owner: &Pid) -> usize {
+        let victims: Vec<RefKey> = self
+            .slots
+            .lock()
+            .expect("prim_socket registry poisoned")
+            .iter()
+            .filter_map(|(key, slot)| (slot.owner.as_ref() == Some(owner)).then_some(*key))
+            .collect();
+        let mut closed = 0;
+        for key in &victims {
+            if let Some(slot) = self.remove(key) {
+                *slot.state.lock().expect("prim_socket slot poisoned") = SockState::Closed;
+                closed += 1;
+            }
+        }
+        closed
+    }
+}
+
+impl Default for PrimSocketRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+thread_local! {
+    static CURRENT_PRIM_SOCKET_REGISTRY: RefCell<Option<Arc<PrimSocketRegistry>>> = const { RefCell::new(None) };
+    static STANDALONE_PRIM_SOCKET_REGISTRY: Arc<PrimSocketRegistry> = Arc::new(PrimSocketRegistry::new());
+}
+
+/// Install the modern socket registry for this scheduler thread.
+pub fn set_current_prim_socket_registry(registry: Arc<PrimSocketRegistry>) {
+    CURRENT_PRIM_SOCKET_REGISTRY.with(|current| *current.borrow_mut() = Some(registry));
+}
+
+/// Clear the scheduler thread's modern socket registry.
+pub fn clear_current_prim_socket_registry() {
+    CURRENT_PRIM_SOCKET_REGISTRY.with(|current| *current.borrow_mut() = None);
+}
+
+fn current_or_standalone_registry() -> Arc<PrimSocketRegistry> {
+    CURRENT_PRIM_SOCKET_REGISTRY.with(|current| {
+        current
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| STANDALONE_PRIM_SOCKET_REGISTRY.with(Arc::clone))
+    })
 }
 
 fn get_slot(t: &Term) -> Option<Arc<Slot>> {
     let key = ref_key(t)?;
-    table()
-        .lock()
-        .expect("socket table lock")
-        .get(&key)
-        .cloned()
+    current_or_standalone_registry().get(&key)
 }
 
 // ---------------------------------------------------------------------------
@@ -585,8 +665,9 @@ pub fn bif_ps_open_4(
     };
 
     let (ref_term, key) = mint_ref();
-    let slot = Arc::new(Slot::new(domain, typ, SockState::Raw(sock)));
-    table().lock().expect("socket table").insert(key, slot);
+    let owner = async_bif::owning_pid_attribution();
+    let slot = Arc::new(Slot::new(domain, typ, owner, SockState::Raw(sock)));
+    current_or_standalone_registry().insert(key, slot);
     Ok(ok_tuple(ref_term))
 }
 
@@ -723,6 +804,8 @@ pub fn bif_ps_accept_2(lref: Term, accref: Term) -> Result<NativeOutcome, Except
         }
     };
     let domain = slot.domain;
+    let owner = async_bif::owning_pid_attribution();
+    let registry = current_or_standalone_registry();
     // 1. A prior readiness future may have pre-accepted a connection; hand it
     //    back before touching the listener (this is the caller's retry after a
     //    `select` message).
@@ -732,7 +815,7 @@ pub fn bif_ps_accept_2(lref: Term, accref: Term) -> Result<NativeOutcome, Except
     // 2. Non-blocking accept attempt.
     match try_accept_now(&listener) {
         AcceptNow::Ready(stream) => Ok(NativeOutcome::Return(ok_tuple(register_accepted(
-            stream, domain,
+            &registry, stream, domain, owner,
         )))),
         AcceptNow::Error(e) => Ok(NativeOutcome::Return(io_err(&e))),
         AcceptNow::WouldBlock => {
@@ -746,7 +829,7 @@ pub fn bif_ps_accept_2(lref: Term, accref: Term) -> Result<NativeOutcome, Except
             arm_ready(to, async move {
                 match listener.accept().await {
                     Ok((stream, _peer)) => {
-                        let ref_term = register_accepted(stream, domain);
+                        let ref_term = register_accepted(&registry, stream, domain, owner);
                         slot_c
                             .pending_accepts
                             .lock()
@@ -770,14 +853,20 @@ pub fn bif_ps_accept_2(lref: Term, accref: Term) -> Result<NativeOutcome, Except
 
 /// Register a freshly-accepted stream in the socket table, returning its socket
 /// reference term.
-fn register_accepted(stream: TcpStream, domain: SockDomain) -> Term {
+fn register_accepted(
+    registry: &PrimSocketRegistry,
+    stream: TcpStream,
+    domain: SockDomain,
+    owner: Option<Pid>,
+) -> Term {
     let (ref_term, key) = mint_ref();
     let new_slot = Arc::new(Slot::new(
         domain,
         SockType::Stream,
+        owner,
         make_stream_state(stream),
     ));
-    table().lock().expect("socket table").insert(key, new_slot);
+    registry.insert(key, new_slot);
     ref_term
 }
 
@@ -1228,7 +1317,7 @@ pub fn bif_ps_recvfrom_4(
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "close", arity = 1, cost = 5)]
 pub fn bif_ps_close_1(sref: Term) -> Result<Term, Exception> {
     if let Some(key) = ref_key(&sref)
-        && let Some(slot) = table().lock().expect("socket table").remove(&key)
+        && let Some(slot) = current_or_standalone_registry().remove(&key)
     {
         *slot.state.lock().expect("slot") = SockState::Closed;
     }
@@ -1457,22 +1546,34 @@ pub fn bif_ps_getopt_2(sref: Term, option: Term) -> Result<Term, Exception> {
 ///
 /// Called by `socket.erl` when a blocking op's deadline fires while an async
 /// (`select`) operation is outstanding. DREAM's armed readiness futures are
-/// fire-and-forget, so cancel currently cannot abort an in-flight one: report
-/// `ok` (the readiness future may still deliver a now-stray `{'$socket', _,
-/// select, Ref}` to the caller's mailbox). This only matters on the exact
+/// fire-and-forget, so cancel currently cannot abort an in-flight one. A
+/// socket owned by the current VM reports `ok`; an unknown or foreign-VM
+/// reference reports `{error, closed}`. The readiness future may still deliver
+/// a now-stray `{'$socket', _, select, Ref}` to the caller's mailbox. This only matters on the exact
 /// deadline-fires-as-fd-becomes-ready race; the common `nowait` and
 /// `infinity`-timeout paths never call cancel. Tracking readiness handles for
 /// real cancellation is enumerated follow-on work.
 ///
 /// OTP: `prim_socket.erl` `cancel/3` -> `nif_cancel/3`.
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "cancel", arity = 3, cost = 3)]
-pub fn bif_ps_cancel_3(_sref: Term, _op: Term, _ref: Term) -> Result<Term, Exception> {
-    Ok(ok())
+pub fn bif_ps_cancel_3(sref: Term, _op: Term, _ref: Term) -> Result<Term, Exception> {
+    if get_slot(&sref).is_some() {
+        Ok(ok())
+    } else {
+        Ok(err_atom("closed"))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn opened_ref(result: &Term) -> Term {
+        match result.view() {
+            ReprView::Tuple(elements) if elements.len() == 2 => elements[1].clone(),
+            _ => panic!("expected {{ok, Ref}}, got {result:?}"),
+        }
+    }
 
     #[test]
     fn parse_sockaddr_inet_tuple_roundtrips() {
@@ -1547,5 +1648,96 @@ mod tests {
     fn ref_key_roundtrips_through_mint() {
         let (t, key) = mint_ref();
         assert_eq!(ref_key(&t), Some(key));
+    }
+
+    #[test]
+    fn two_vm_prim_socket_registries_isolate_handles_and_recreation() {
+        let vm_a = Arc::new(PrimSocketRegistry::new());
+        let vm_b = Arc::new(PrimSocketRegistry::new());
+        let node: Atom = "nonode@nohost".parse().expect("node atom");
+        let owner = Pid::new(erly_symbols::Pid::new(node, 1, 0, 0));
+        async_bif::set_current_pid(owner.clone());
+
+        set_current_prim_socket_registry(Arc::clone(&vm_a));
+        let open_a = bif_ps_open_4_inner(atom("inet"), atom("stream"), atom("tcp"), Term::nil())
+            .expect("VM A open");
+        let socket_a = opened_ref(&open_a);
+        assert!(get_slot(&socket_a).is_some());
+
+        set_current_prim_socket_registry(Arc::clone(&vm_b));
+        assert!(get_slot(&socket_a).is_none());
+        let closed = bif_ps_sockname_1_inner(socket_a.clone()).expect("cross-VM sockname");
+        assert!(
+            matches!(closed.view(), ReprView::Tuple(elements) if atom_name(&elements[1]) == Some("closed"))
+        );
+        let canceled = bif_ps_cancel_3_inner(socket_a.clone(), atom("recv"), Term::nil())
+            .expect("cross-VM cancel");
+        assert!(
+            matches!(canceled.view(), ReprView::Tuple(elements) if atom_name(&elements[1]) == Some("closed"))
+        );
+        let open_b = bif_ps_open_4_inner(atom("inet"), atom("stream"), atom("tcp"), Term::nil())
+            .expect("VM B open");
+        let socket_b = opened_ref(&open_b);
+        assert_ne!(
+            ref_key(&socket_a),
+            ref_key(&socket_b),
+            "socket references use the process-wide canonical counter"
+        );
+
+        set_current_prim_socket_registry(Arc::clone(&vm_a));
+        assert!(get_slot(&socket_a).is_some());
+        assert!(get_slot(&socket_b).is_none());
+        assert_eq!(vm_a.close_owned_by(&owner), 1);
+
+        set_current_prim_socket_registry(Arc::clone(&vm_b));
+        assert!(get_slot(&socket_a).is_none());
+        assert!(get_slot(&socket_b).is_some());
+
+        clear_current_prim_socket_registry();
+        drop(vm_a);
+        let recreated_a = Arc::new(PrimSocketRegistry::new());
+        set_current_prim_socket_registry(recreated_a);
+        assert!(get_slot(&socket_a).is_none());
+        assert!(get_slot(&socket_b).is_none());
+
+        assert_eq!(vm_b.close_owned_by(&owner), 1);
+        async_bif::clear_current_pid();
+        clear_current_prim_socket_registry();
+    }
+
+    #[test]
+    fn accepted_socket_registration_uses_captured_registry_after_context_clear() {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let _enter = runtime.enter();
+        let vm_a = Arc::new(PrimSocketRegistry::new());
+        let vm_b = Arc::new(PrimSocketRegistry::new());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let port = listener.local_addr().expect("listener address").port();
+        let accept = std::thread::spawn(move || listener.accept().expect("accept").0);
+        let client = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).expect("connect");
+        let accepted = accept.join().expect("accept thread");
+        accepted
+            .set_nonblocking(true)
+            .expect("nonblocking accepted");
+        let stream = TcpStream::from_std(accepted).expect("tokio accepted stream");
+        let registry = Arc::clone(&vm_a);
+
+        clear_current_prim_socket_registry();
+        let accepted_ref = runtime.block_on(async move {
+            tokio::spawn(async move {
+                tokio::task::yield_now().await;
+                register_accepted(&registry, stream, SockDomain::Inet, None)
+            })
+            .await
+            .expect("registration task")
+        });
+
+        set_current_prim_socket_registry(vm_b);
+        assert!(get_slot(&accepted_ref).is_none());
+        set_current_prim_socket_registry(Arc::clone(&vm_a));
+        assert!(get_slot(&accepted_ref).is_some());
+        let _ = bif_ps_close_1_inner(accepted_ref);
+        drop(client);
+        clear_current_prim_socket_registry();
     }
 }

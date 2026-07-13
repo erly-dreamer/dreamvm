@@ -806,8 +806,10 @@ Non-waiting ops (`open`, `bind`, `listen`, `close`, `setopt`, `getopt`,
 `is_reference(SockRef)`, so the handle must be a real `reference()` (not a
 `Resource` like the `gen_tcp` path). `open`/`accept` mint a fresh node-local
 reference (the same `dreamvm_term::next_ref_counter` global counter as
-`erlang:make_ref/0`) and key a process-global `HashMap` on the reference's id
-words. Each slot holds a `socket2::Socket` (fresh/bound), a
+`erlang:make_ref/0`) and key the current VM's `PrimSocketRegistry` on the
+reference's id words. Reference identity remains process-wide and canonical;
+resource ownership and lookup do not. Each slot records its owning PID and
+holds a `socket2::Socket` (fresh/bound), a
 `tokio::net::TcpListener` (after `listen`), split TCP read/write halves (after
 `accept`/`connect`, so a parked `recv` never blocks a concurrent `send`), or a
 `tokio::net::UdpSocket` (dgram, promoted at `bind`).
@@ -825,8 +827,9 @@ words. Each slot holds a `socket2::Socket` (fresh/bound), a
   `loopback` short forms), `getopt({socket, type | protocol})`. Other
   recognised options are accepted leniently; truly-invalid option shapes
   reject with `{error, {invalid, {socket_option, _}}}`.
-- `cancel/3` -> `ok` (nothing to cancel; the native host completes ops via
-  traps, never returning `select`).
+- `cancel/3` -> `ok` for a socket in the current VM, or `{error, closed}` for
+  an unknown/foreign-VM handle (nothing to cancel; the native host completes
+  ops via traps, never returning `select`).
 
 Guard: `dreamvm-cli`'s `dream_socket_module_diff.rs` byte-compares a loopback
 `socket:*` **TCP round-trip** (open/bind/listen/connect/accept/send/recv/close)

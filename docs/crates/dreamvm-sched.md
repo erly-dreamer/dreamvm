@@ -1460,6 +1460,10 @@ reduction-accounting cluster (see the K3 deferral below).
   `dreamvm_term::Pid` wrapper of the
   dying process's `ErlPid`.
 
+  The VM-owned `PrimSocketRegistry` sweep runs after that guarded block because
+  raw `prim_socket` resources may exist without a tokio runtime. Its owner
+  lookup and closure therefore cannot depend on `Handle::try_current()`.
+
   These calls are what make the sched crate depend on `dreamvm-bif-inet`
   (layer 6) and `dreamvm-bif-ssl` (layer 7, same-layer DAG, no cycle):
   both were added to `crates/dreamvm-sched/Cargo.toml` as direct path deps

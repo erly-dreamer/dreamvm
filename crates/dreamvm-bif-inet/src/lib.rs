@@ -99,6 +99,9 @@ pub(crate) mod udp;
 
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable};
 pub use resource::{ListenerState, SocketState};
+pub use socket_nif::{
+    PrimSocketRegistry, clear_current_prim_socket_registry, set_current_prim_socket_registry,
+};
 // Owner-EOL cleanup: closes sockets/listeners owned by an exiting process.
 // Called from the scheduler's process-exit path.
 pub use tcp::close_owned_sockets_for_owner;
