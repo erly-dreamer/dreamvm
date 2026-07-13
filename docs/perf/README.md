@@ -1,17 +1,14 @@
-# DREAM performance -- the v0.7 program + lab notebook
+# DREAM performance
 
-This directory is DREAM's performance working area: the current measured state,
-the experiment lab notebook (every lever we try, including the failures), the
-dated gate-run artifacts, and the deeper-investigation queue. It exists so that
-as we push toward v0.7 we can always reference what we tried, compare against it,
-and pick code back up.
+This directory contains DREAM's current measurements, reproducible rigs, and
+experiment notes. Negative results stay available when they explain why an
+approach was rejected or provide a useful baseline for later work.
 
 ## The v0.7 performance goal (ADR 0023)
 
-v0.7 is the performance + native-code release. The bar is **NOT** "within 1.5x
-of C BEAM" -- that was a v0.6 compromise we kept feeding by deferring. The v0.7
-goal is **parity-or-better: as fast as C BEAM, or as fast as we can get it in
-safe Rust**, with unsafe wins behind feature-gated variants.
+The v0.7 goal was parity with C BEAM where safe Rust permits it, with measured
+unsafe alternatives behind feature flags. ADR 0023 defines the goal; ADRs 0009
+and 0021 define the requirements for unsafe implementations.
 
 - **Absolute aspiration, not a relative ceiling.** Close the gap as far as Rust
   allows; some BeamAsm tricks may not be safely replicable, and that is fine --
@@ -21,45 +18,28 @@ safe Rust**, with unsafe wins behind feature-gated variants.
   (perf-unsafe: per-crate feature, default-off, >=20% criterion evidence) and
   ADR 0021 (necessary-FFI: no safe wrapper, module-isolated). The shipped default
   build is always the safe path; the perf-max build opts into the unsafe variant.
-- **Nothing is off the table.** A larger refactoring arc is in scope if it can
-  significantly improve performance. Most of this work is experimentation; some
-  levers will not pan out -- that is expected and is why we keep the notebook.
+- **Larger changes still need evidence.** A broad refactor is reasonable when a
+  representative measurement identifies the design as the limiting factor.
 
-## Branch-retention policy (READ THIS)
+## Experiment branches
 
-**Keep PARKED / rejected experiment branches; DELETE merged ones.** The
-retention is about the experiments that did NOT land -- do not delete a
-`perf/<lever>` branch when it stalls or the result is negative. We keep those so
-we can:
+Keep a parked experiment branch when its code is useful for comparison or a
+later retry. Delete a branch after it merges; the commit history then owns the
+implementation. A retained branch should make it possible to:
 
 - go back and re-compare against a baseline or an alternative approach,
 - lift code out of a parked experiment to seed a new idea,
 - resurrect a lever when a dependency lands that changes its economics.
 
-Every such experiment keeps BOTH its `perf/<lever>` branch and its matching
-`experiments/<lever>.md` logbook -- the branch is the code, the file is the "how
-far it got and why it stopped." A negative result is a durable asset, not a dead
-end.
+Pair a retained `perf/<lever>` branch with an `experiments/<lever>.md` note that
+records the hypothesis, measurement, and reason it stopped.
 
-Once a branch MERGES to `main`, DELETE it promptly (local + origin). Its content
-is in `main`'s history, so keeping the branch is just noise -- we would look at
-`main`'s log, never the merged branch. (If the merge was a squash, the branch's
-granular per-commit history is not in `main`; capture anything worth keeping in
-the squash commit message + the `experiments/` logbook BEFORE deleting.)
+If a squash would discard useful intermediate reasoning, capture that reasoning
+in the experiment note or commit message before deleting the branch.
 
-**Reflect parked work in `main` (READ THIS TOO).** Retention keeps the DETAILED
-docs on the branch, but `main` is the authoritative record of current state -- so
-landed-but-unmerged work must still be visible from `main`, or `main` silently
-lies (it will call landed work "unstarted" and the next agent redoes it). The
-rule: when a branch **parks** -- you end a session with landed work that is NOT
-an obvious fast-follow / same-session merge -- add or refresh its row in
-[`branches.md`](branches.md) (the `main`-side ledger of unmerged perf branches:
-what landed, current state, why unmerged, pointer to the branch docs). A branch
-that merges this session needs no row. Keep it a POINTER, not a copy -- the
-branch stays the single detailed source, or the two diverge. If a `main` doc
-would actively mislead (an `investigate-later.md` lever that is really done on a
-branch), leave a one-line `(LANDED on perf/<branch> -- see branches.md)` in place
-rather than a stale "unstarted" claim.
+Record parked, unmerged work in [`branches.md`](branches.md) so `main` does not
+describe implemented work as unstarted. Keep the row to a summary and a pointer
+to the branch note. Remove it when the branch merges.
 
 ## The current v0.7 picture (re-baselined 2026-07-10)
 
@@ -154,8 +134,6 @@ lesson).
   the ignore list; never re-mine the branch).
 - `branches.md` -- the main-side ledger of unmerged perf branches.
 - `quiet-host-measurement.md` -- host-quieting rules for wall-clock runs.
-- `jit-post-w26-task-list.md` -- the 2026-07-07 working checklist
-  (mostly landed; superseded by `ideal/` for anything still open).
 - `rigs/` -- committed repro rigs (e.g. the trace-config UAF escript).
 
 Scripts (in `scripts/`): `perf-throughput.sh` (the wall-clock verdict
