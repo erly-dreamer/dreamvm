@@ -594,10 +594,10 @@ pub struct VmRegistries {
     /// stderr) since node start. Advanced by the `io:format` / `io:put_chars`
     /// host-fd write path. Read by `statistics(io)`.
     pub io_output_bytes: AtomicU64,
-    /// Set when this VM's `prim_tty` reader observes host-stdin EOF. The
-    /// scheduler consumes it only for an interactive-shell boot, matching
-    /// `user_drv`'s EOF -> emulator halt contract without leaking the event
-    /// across independently embedded VMs.
+    /// Set by the CLI when an interactive VM starts with `/dev/null` as stdin.
+    /// Epoll cannot register that file, so `prim_tty` cannot observe its EOF in
+    /// the ordinary reader path. Pipe and terminal EOF stay ordered through
+    /// `user_drv`; publishing them here would race ahead of buffered input.
     pub console_input_eof: AtomicBool,
 
     // -----------------------------------------------------------------------
