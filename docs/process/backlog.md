@@ -186,10 +186,10 @@ Current quality-of-life candidates:
   `docs/design/native-process-capability-boundary.md`.
 - **Runtime boundary follow-ups.** Keep the maintainer detail in
   `docs/rust-interop/known-issues.md`; this queue owns the implementation work:
-  run daemon boot on the scheduler's final thread; add the resumed
-  in-scheduler native call path described by the `AwaitMailbox` issue; and
   complete the remaining process-home eval and lifecycle effects without
-  exposing scheduler-owned state to host tasks.
+  exposing scheduler-owned state to host tasks. The daemon now boots on the
+  scheduler's final thread, and internal `AwaitMailbox` specialists can resume
+  one short continuation before bytecode continues.
 - **Rust supervision lifecycle.** The authoring facade now exposes only the
   `one_for_one` behavior the DREAM bridge actually completes. Restore
   `one_for_all` and `rest_for_one` only after group restarts progress through
