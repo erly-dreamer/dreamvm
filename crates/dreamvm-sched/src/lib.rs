@@ -981,6 +981,7 @@ impl Scheduler {
             spawn_defaults,
             environment,
         ));
+        table.set_os_signal_inbox(Arc::clone(&vm_registries.os_signal_inbox));
         let env = Environment::new(
             Arc::clone(&atom_table),
             bif_table,
@@ -1080,6 +1081,7 @@ impl Scheduler {
             Arc::clone(&atom_table),
             Arc::clone(&env.spawn_defaults),
         );
+        table.set_os_signal_inbox(Arc::clone(&env.vm_registries.os_signal_inbox));
         if let Some(lookup) = self.table.export_lookup() {
             table.set_export_lookup(Arc::clone(lookup));
         }
@@ -5431,18 +5433,11 @@ mod tests {
         }
     }
 
-    /// C7 signals leg: the OS-signal drain fans `{notify, SigAtom}` out to native
-    /// `Env::trap_signal` subscribers (in addition to the unchanged
-    /// `erl_signal_server` delivery), and services the watcher-arm request.
-    ///
-    /// Drives the drain against a directly-injected `os_signal_inbox` event (no
-    /// real OS signal), so it is deterministic; the verb that arms the state is
-    /// unit-tested in `dreamvm-interp`.
+    /// The OS-signal drain fans `{notify, SigAtom}` out to native
+    /// `Env::trap_signal` subscribers and services the watcher-arm request.
     #[test]
     fn signal_drain_fans_out_to_native_trap_signal_subscribers() {
         use dreamvm_process::SpawnOpts;
-        use dreamvm_resources::os_signal_inbox;
-
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
@@ -5460,7 +5455,7 @@ mod tests {
         sched.process_table_mut().take_pending_wakeups();
 
         // The OS watcher would push the signal name; inject it and run the drain.
-        os_signal_inbox::push("sigwinch".to_string());
+        sched.vm_registries().os_signal_inbox.push("sigwinch");
         sched.deliver_async_io_messages();
 
         let proc = sched.process_table().get(&sub).unwrap();
@@ -5487,6 +5482,104 @@ mod tests {
         assert!(
             !sched.process_table().has_pending_signal_arms(),
             "the drain serviced (drained) the watcher-arm request"
+        );
+    }
+
+    #[test]
+    fn signal_delivery_isolated_across_alternating_and_recreated_vms() {
+        use dreamvm_process::SpawnOpts;
+
+        fn subscribe(scheduler: &mut Scheduler) -> erly_symbols::Pid {
+            let pid = scheduler.process_table_mut().spawn(SpawnOpts::default());
+            scheduler
+                .process_table_mut()
+                .subscribe_signal(pid.clone(), "sigwinch");
+            pid
+        }
+
+        fn message_count(scheduler: &Scheduler, pid: &erly_symbols::Pid) -> usize {
+            scheduler
+                .process_table()
+                .get(pid)
+                .expect("subscriber remains live")
+                .inbox
+                .message_len()
+        }
+
+        let mut vm_a = make_scheduler_with_atom_table(AtomTable::default());
+        let mut vm_b = make_scheduler_with_atom_table(AtomTable::default());
+        let a = subscribe(&mut vm_a);
+        let b = subscribe(&mut vm_b);
+        vm_a.vm_registries().os_signal_inbox.push("sigwinch");
+        vm_b.vm_registries().os_signal_inbox.push("sigwinch");
+        vm_a.deliver_async_io_messages();
+        vm_b.deliver_async_io_messages();
+        vm_a.vm_registries().os_signal_inbox.push("sigwinch");
+        vm_b.vm_registries().os_signal_inbox.push("sigwinch");
+        vm_b.deliver_async_io_messages();
+        vm_a.deliver_async_io_messages();
+        assert_eq!(message_count(&vm_a, &a), 2);
+        assert_eq!(message_count(&vm_b, &b), 2);
+
+        drop(vm_a);
+        let mut vm_c = make_scheduler_with_atom_table(AtomTable::default());
+        let c = subscribe(&mut vm_c);
+        vm_b.vm_registries().os_signal_inbox.push("sigwinch");
+        vm_c.vm_registries().os_signal_inbox.push("sigwinch");
+        vm_c.deliver_async_io_messages();
+        vm_b.deliver_async_io_messages();
+        assert_eq!(message_count(&vm_c, &c), 1);
+        assert_eq!(message_count(&vm_b, &b), 3);
+    }
+
+    #[test]
+    fn signal_server_delivery_mode_is_owned_per_vm() {
+        use dreamvm_process::SpawnOpts;
+
+        fn install_server(scheduler: &mut Scheduler) -> erly_symbols::Pid {
+            let pid = scheduler.process_table_mut().spawn(SpawnOpts::default());
+            let name = scheduler
+                .env
+                .atom_table()
+                .intern("erl_signal_server")
+                .unwrap();
+            scheduler
+                .process_table_mut()
+                .register_name(name, pid.clone())
+                .unwrap();
+            pid
+        }
+
+        let mut vm_a = make_scheduler_with_atom_table(AtomTable::default());
+        let mut vm_b = make_scheduler_with_atom_table(AtomTable::default());
+        let server_a = install_server(&mut vm_a);
+        let server_b = install_server(&mut vm_b);
+        vm_a.vm_registries()
+            .os_signal_inbox
+            .set_server_delivery("sigterm", true);
+        vm_b.vm_registries()
+            .os_signal_inbox
+            .set_server_delivery("sigterm", false);
+
+        vm_a.vm_registries().os_signal_inbox.push("sigterm");
+        vm_b.vm_registries().os_signal_inbox.push("sigterm");
+        vm_b.deliver_async_io_messages();
+        vm_a.deliver_async_io_messages();
+        assert_eq!(
+            vm_a.process_table()
+                .get(&server_a)
+                .unwrap()
+                .inbox
+                .message_len(),
+            1
+        );
+        assert_eq!(
+            vm_b.process_table()
+                .get(&server_b)
+                .unwrap()
+                .inbox
+                .message_len(),
+            0
         );
     }
 

@@ -191,6 +191,12 @@ pub struct VmRegistries {
     pub os_monitor: Arc<dreamvm_resources::os_monitor::OsMonitorState>,
     /// Socket-wire byte totals owned by this VM.
     pub io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
+    /// OS-signal subscriptions and pending delivery owned by this VM. The host
+    /// signal source fans one occurrence into each subscribed VM inbox.
+    pub os_signal_inbox: Arc<dreamvm_resources::os_signal_inbox::OsSignalInbox>,
+    /// Tokio watcher tasks armed by this VM. Watcher lifetime follows VM
+    /// lifetime even when the host lends its Tokio runtime.
+    pub(crate) os_signal_watchers: Arc<crate::stdlib::OsSignalWatchers>,
 
     /// Higher-layer service handles attached by the scheduler composition
     /// root. Kept beside scalar settings so one current-VM installation moves
@@ -613,6 +619,8 @@ impl VmRegistries {
             settings: Arc::new(dreamvm_resources::vm_settings::VmSettings::new()),
             os_monitor: Arc::new(dreamvm_resources::os_monitor::OsMonitorState::default()),
             io_accounting: Arc::new(dreamvm_resources::io_accounting::IoAccounting::default()),
+            os_signal_inbox: Arc::new(dreamvm_resources::os_signal_inbox::OsSignalInbox::new()),
+            os_signal_watchers: Arc::new(crate::stdlib::OsSignalWatchers::new()),
             services: Arc::new(dreamvm_resources::vm_services::VmServices::new()),
             breakpoints: RwLock::new(HashSet::new()),
             interpreted_count: AtomicUsize::new(0),

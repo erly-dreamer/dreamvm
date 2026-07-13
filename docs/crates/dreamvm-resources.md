@@ -1,7 +1,5 @@
 # dreamvm-resources
 
-Status: ready
-Milestone: v0.2 (ErasedResource + ResourceRef relocated to dreamvm-term at v0.4 P1; socket_delivery added at v0.5 A7; async_bif added at v0.5 K1)
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -124,8 +122,7 @@ becomes a priority.
   to it from their tokio task. The earlier process-global `static` let two
   in-process Schedulers with colliding pid namespaces drain each other's
   completions (the eldap / ftp `{error,closed}`); the lift closes that. See below.
-- `os_signal_inbox` module (v0.5): a process-global MPSC buffer for OS-signal
-  events delivered to the signal-handler process. See below.
+- `os_signal_inbox` module: per-VM subscriptions and delivery queues. See below.
 - `io_accounting` module: typed per-VM host-I/O byte totals used by
   `statistics(io)`. See below.
 - `env_store` module: the VM-owned environment-variable table backing
@@ -308,7 +305,7 @@ attaches one backend, and the existing current-VM installation exposes both
 settings and services together. This avoids a second logging-specific TLS and
 keeps unscoped host threads detached from every VM.
 
-## `inet_async_inbox` / `os_signal_inbox` -- single-buffer event inboxes
+## `inet_async_inbox` / `os_signal_inbox` -- VM-owned event inboxes
 
 Two narrow MPSC buffers feeding the scheduler at slot entry.
 `inet_async_inbox` carries `prim_inet:async_accept/2` completions as
@@ -333,9 +330,26 @@ within one VM at `+S>1` the N siblings share one `Arc<PidGenerator>`, so every
 pid is globally unique and the `contains` filter routes each completion to its
 sole owner.
 
-`os_signal_inbox` remains a process-global `OnceLock<Mutex<Vec<_>>>` singleton:
-it feeds the single named `erl_signal_server` process, an explicitly single-VM
-seam; see the multi-VM note under Out of scope.
+`os_signal_inbox` owns one queue and native-subscriber registry per VM. The OS
+signal itself is process-level. Each VM owns a Tokio signal stream and watcher
+task that captures its typed inbox. Tokio's process signal registry broadcasts
+each occurrence to every registered stream, so every subscribed VM receives
+one copy without a process-global VM registry.
+The scheduler drains only its VM's queue, delivers `{notify, Signal}` to that
+VM's `erl_signal_server` and native subscribers, and routes subscriber delivery
+to the owning scheduler shard. Dropping a VM removes its weak destination;
+recreating a VM starts with an empty queue and subscription set.
+
+`os:set_signal(Signal, ignore | default)` disables `erl_signal_server`
+delivery and aborts that VM's watcher when it has no native subscriber for the
+signal. Another VM's mode and watcher are unchanged. DREAM does not attempt to
+install conflicting process dispositions for independent VMs.
+
+A watcher armed only by `Env::trap_signal` stays alive after its final native
+subscriber exits and is aborted when the VM drops. The set is bounded by the
+fixed supported signal inventory; removing the last-subscriber watcher eagerly
+would require a scheduler-to-watcher lifecycle callback and has no delivery
+correctness effect.
 
 ## `socket_delivery` -- active-mode socket message registry (A7)
 
@@ -536,27 +550,6 @@ the other way -- `dreamvm-nif` depends on this crate).
 - **NIF ABI.** NIFs as an external C interface are a v0.4+ concern
   per `docs/design/02-roadmap.md`. `dreamvm-resources` serves
   internal Rust BIFs only at v0.2.
-- **Multi-VM isolation of `os_signal_inbox`.**
-  `os_signal_inbox` is a process-global `OnceLock<Mutex<Vec<T>>>`
-  singleton, not a per-VM `Arc`-installed registry like
-  `socket_delivery`, `async_bif`, and (since v0.6) `inet_async_inbox`.
-  Two Schedulers in the same OS process would share one buffer. It
-  feeds the single named `erl_signal_server` process -- an explicitly
-  single-VM seam -- so there is no cross-VM mis-route today;
-  multi-tenant / multi-pool isolation is explicitly v0.6-OUT
-  (`docs/stewardship/trust-model.md`). The per-VM lift is the same
-  pattern `inet_async_inbox` now carries and is cheap to apply if a
-  multi-pool scheduler ever lands.
-
-  `inet_async_inbox` was lifted per-VM in v0.6 because its mis-route
-  was *observable* (not hypothetical): two in-process Schedulers mint
-  pids from independent generators under the same `nonode@nohost`
-  node, so their pid namespaces collide, and the pid-keyed
-  completion routing let one VM drain the other's completion (the
-  eldap / ftp `{error,closed}`). `os_signal_inbox` is not pid-keyed
-  by colliding namespaces in the same way, so it stays process-global
-  until a real multi-pool trigger.
-
 - `runtime_metrics` module: a typed per-VM owner for the reductions total, VM
   monotonic epoch, and destructive last-call baselines used by
   `statistics(wall_clock | runtime | reductions | exact_reductions)`. Sibling

@@ -1,92 +1,193 @@
-//! OS-signal delivery inbox for `os:set_signal/2`.
+//! Per-VM OS-signal subscriptions and delivery queue.
 //!
-//! # What this is
+//! OS signals belong to the host process, not to any one VM. Each VM watcher
+//! captures its typed inbox, and each VM drains only its own queue into
+//! `erl_signal_server` and native `Env::trap_signal` subscribers.
 //!
-//! A process-global MPSC buffer that OS-signal watcher tasks (spawned by the
-//! `os:set_signal/2` BIF when `handle` is requested) push signal name strings
-//! onto, and the scheduler drains at slot entry to deliver `{notify, SignalAtom}`
-//! to the `erl_signal_server` named process.
-//!
-//! # Why it lives here (layer placement)
-//!
-//! The producer is a tokio task spawned inside `dreamvm-bif-erlang` (layer 6)
-//! when `os:set_signal(Signal, handle)` is called. The consumer is the scheduler
-//! (`dreamvm-sched`, layer 7). Both sides already depend on `dreamvm-resources`
-//! (layer 5); placing this module here avoids any inverted edge, matching the
-//! same rationale as [`crate::inet_async_inbox`] and [`crate::socket_delivery`].
-//!
-//! # Sans-IO
-//!
-//! No async, no I/O. Only `std::sync::Mutex` and `OnceLock`. Per ADR 0002
-//! the layer-5 crates are foundation tier and must stay sans-IO. The tokio
-//! watcher task that feeds the inbox lives in `dreamvm-bif-erlang`.
-//!
-//! # OTP shape
-//!
-//! OTP's `erts_set_signal` (unix/sys.c) with type `handle` installs a
-//! `generic_signal_handler` that calls `smp_sig_notify`. The notifier enqueues
-//! `{notify, SignalAtom}` into the `erl_signal_server` process mailbox via
-//! `signal_notify_requested`. DREAM replicates the same message shape:
-//! `{notify, sigwinch}`, `{notify, sigcont}`, etc.
-//!
-//! OTP source: `erts/emulator/sys/unix/sys.c` `signal_notify_requested`.
+//! A replacement VM starts with an empty queue and subscription set. Async I/O
+//! and watcher lifetimes stay in `dreamvm-bif-erlang`; this module remains
+//! sans-I/O.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// One OS-signal delivery event pending routing to `erl_signal_server`.
-#[derive(Debug, Clone)]
+use erly_symbols::Pid;
+
+/// One host signal occurrence pending delivery inside a VM.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OsSignalEvent {
-    /// The Erlang atom name for the signal, e.g. `"sigwinch"`, `"sigcont"`.
-    ///
-    /// Stored as a `String` (not `AtomIndex`) because this module is at
-    /// layer 5 and must not carry atom-interner state. The scheduler's drain
-    /// path interns it via its `AtomTable` when building the delivery term.
+    /// The Erlang atom name, for example `"sigwinch"`.
     pub signal_name: String,
 }
 
-/// Process-global inbox backed by `Mutex<Vec>`.
-fn inbox() -> &'static Mutex<Vec<OsSignalEvent>> {
-    static INBOX: OnceLock<Mutex<Vec<OsSignalEvent>>> = OnceLock::new();
-    INBOX.get_or_init(|| Mutex::new(Vec::new()))
+#[derive(Debug, Default)]
+struct SubscriptionState {
+    subscribers: HashMap<String, Vec<Pid>>,
+    pending_arms: Vec<String>,
+    server_delivery: HashSet<String>,
 }
 
-fn queued() -> &'static AtomicUsize {
-    static QUEUED: AtomicUsize = AtomicUsize::new(0);
-    &QUEUED
+/// Queue and BEAM subscriptions owned by one VM.
+#[derive(Debug, Default)]
+pub struct OsSignalInbox {
+    events: Mutex<Vec<OsSignalEvent>>,
+    queued: AtomicUsize,
+    subscriptions: Mutex<SubscriptionState>,
 }
 
-/// Push one OS-signal event.
-///
-/// Called from a tokio watcher task (in `dreamvm-bif-erlang`) after the OS
-/// signal fires. Never blocks beyond the time to acquire the mutex (no I/O,
-/// no `.await`).
-pub fn push(signal_name: String) {
-    let depth = {
-        let mut inbox = inbox().lock().expect("os_signal_inbox poisoned");
-        inbox.push(OsSignalEvent { signal_name });
-        inbox.len()
-    };
-    queued().store(depth, Ordering::Relaxed);
-}
-
-/// Drain all pending OS-signal events in one lock acquisition.
-///
-/// Returns the full buffer (empty `Vec` if nothing is queued). Called by
-/// the scheduler at slot entry, never in async context.
-pub fn drain() -> Vec<OsSignalEvent> {
-    if queued().load(Ordering::Relaxed) == 0 {
-        return Vec::new();
+impl OsSignalInbox {
+    /// Construct an empty VM signal inbox.
+    pub fn new() -> Self {
+        Self::default()
     }
-    let mut inbox = inbox().lock().expect("os_signal_inbox poisoned");
-    let drained = std::mem::take(&mut *inbox);
-    queued().store(inbox.len(), Ordering::Relaxed);
-    drained
+
+    /// Queue one occurrence for this VM.
+    pub fn push(&self, signal_name: impl Into<String>) {
+        let depth = {
+            let mut events = self.events.lock().expect("OS signal inbox poisoned");
+            events.push(OsSignalEvent {
+                signal_name: signal_name.into(),
+            });
+            events.len()
+        };
+        self.queued.store(depth, Ordering::Relaxed);
+    }
+
+    /// Drain every occurrence currently queued for this VM.
+    pub fn drain(&self) -> Vec<OsSignalEvent> {
+        if !self.has_pending() {
+            return Vec::new();
+        }
+        let mut events = self.events.lock().expect("OS signal inbox poisoned");
+        let drained = std::mem::take(&mut *events);
+        self.queued.store(0, Ordering::Relaxed);
+        drained
+    }
+
+    /// Whether this VM has an occurrence waiting for delivery.
+    #[inline]
+    pub fn has_pending(&self) -> bool {
+        self.queued.load(Ordering::Relaxed) != 0
+    }
+
+    /// Subscribe a native process and request the host watcher once per signal.
+    pub fn subscribe(&self, pid: Pid, signal_name: &str) {
+        let mut state = self
+            .subscriptions
+            .lock()
+            .expect("OS signal subscriptions poisoned");
+        let subscribers = state.subscribers.entry(signal_name.to_owned()).or_default();
+        let first_for_signal = subscribers.is_empty();
+        if !subscribers.contains(&pid) {
+            subscribers.push(pid);
+        }
+        if first_for_signal && !state.pending_arms.iter().any(|name| name == signal_name) {
+            state.pending_arms.push(signal_name.to_owned());
+        }
+    }
+
+    /// Whether this VM has a watcher request waiting to be serviced.
+    pub fn has_pending_arms(&self) -> bool {
+        !self
+            .subscriptions
+            .lock()
+            .expect("OS signal subscriptions poisoned")
+            .pending_arms
+            .is_empty()
+    }
+
+    /// Take this VM's pending watcher requests.
+    pub fn take_pending_arms(&self) -> Vec<String> {
+        std::mem::take(
+            &mut self
+                .subscriptions
+                .lock()
+                .expect("OS signal subscriptions poisoned")
+                .pending_arms,
+        )
+    }
+
+    /// Snapshot the native subscribers for one signal.
+    pub fn subscribers_for(&self, signal_name: &str) -> Vec<Pid> {
+        self.subscriptions
+            .lock()
+            .expect("OS signal subscriptions poisoned")
+            .subscribers
+            .get(signal_name)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Remove a dead native subscriber.
+    pub fn prune_subscriber(&self, signal_name: &str, pid: &Pid) {
+        let mut state = self
+            .subscriptions
+            .lock()
+            .expect("OS signal subscriptions poisoned");
+        if let Some(subscribers) = state.subscribers.get_mut(signal_name) {
+            subscribers.retain(|subscriber| subscriber != pid);
+            if subscribers.is_empty() {
+                state.subscribers.remove(signal_name);
+            }
+        }
+    }
+
+    /// Configure whether this VM delivers a signal to `erl_signal_server`.
+    pub fn set_server_delivery(&self, signal_name: &str, enabled: bool) {
+        let mut state = self
+            .subscriptions
+            .lock()
+            .expect("OS signal subscriptions poisoned");
+        if enabled {
+            state.server_delivery.insert(signal_name.to_owned());
+        } else {
+            state.server_delivery.remove(signal_name);
+        }
+    }
+
+    /// Whether this VM currently handles a signal through `erl_signal_server`.
+    pub fn server_delivery_enabled(&self, signal_name: &str) -> bool {
+        self.subscriptions
+            .lock()
+            .expect("OS signal subscriptions poisoned")
+            .server_delivery
+            .contains(signal_name)
+    }
+
+    /// Whether a native process in this VM still subscribes to the signal.
+    pub fn has_native_subscribers(&self, signal_name: &str) -> bool {
+        self.subscriptions
+            .lock()
+            .expect("OS signal subscriptions poisoned")
+            .subscribers
+            .get(signal_name)
+            .is_some_and(|subscribers| !subscribers.is_empty())
+    }
 }
 
-/// Whether an OS-signal event is queued for delivery.
-#[inline]
-pub fn has_pending() -> bool {
-    queued().load(Ordering::Relaxed) != 0
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn independent_vm_queues_do_not_consume_each_other() {
+        let vm_a = OsSignalInbox::new();
+        let vm_b = OsSignalInbox::new();
+        vm_a.push("sigwinch");
+        vm_b.push("sigwinch");
+        assert_eq!(vm_a.drain().len(), 1);
+        assert_eq!(vm_b.drain().len(), 1);
+    }
+
+    #[test]
+    fn recreated_vm_starts_empty() {
+        let old_vm = OsSignalInbox::new();
+        old_vm.push("sigcont");
+        assert_eq!(old_vm.drain().len(), 1);
+        drop(old_vm);
+
+        let new_vm = OsSignalInbox::new();
+        assert!(new_vm.drain().is_empty());
+    }
 }

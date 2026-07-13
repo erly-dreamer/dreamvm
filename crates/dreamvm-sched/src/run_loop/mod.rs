@@ -19,9 +19,7 @@ use dreamvm_interp::{
 };
 use dreamvm_ir::DreamModule;
 use dreamvm_process::{ExitReason, PendingApplyFun, Process, ProcessStatus, SpawnOpts};
-use dreamvm_resources::{
-    async_bif, inet_async_inbox, os_signal_inbox, resource_registry, socket_delivery,
-};
+use dreamvm_resources::{async_bif, inet_async_inbox, resource_registry, socket_delivery};
 use dreamvm_term::{ReprView, Term};
 use dreamvm_trace::flags::{TRACE_SCHED, TRACE_SCHED_EXIT};
 use erly_symbols::Pid as ErlPid;
@@ -105,7 +103,9 @@ fn fast_resume_env_quiet(env: &crate::Environment) -> bool {
     if env.socket_delivery_registry.has_registrations() || !env.inet_async_inbox.is_empty() {
         return false;
     }
-    if os_signal_inbox::has_pending() || dreamvm_bif_erlang::trace::has_pending_module_traces() {
+    if env.vm_registries.os_signal_inbox.has_pending()
+        || dreamvm_bif_erlang::trace::has_pending_module_traces()
+    {
         return false;
     }
     let vm = &env.vm_registries;
@@ -629,7 +629,7 @@ impl Scheduler {
             || !self.table.pending_wakeups.is_empty()
             || self.table.has_pending_trap_candidates()
             // A native `Env::trap_signal` subscription needs its OS watcher armed
-            // by the next normal slot's signal drain (v0.8 C7); block fast-resume
+            // by the next normal slot's signal drain; block fast-resume
             // until it is (the list drains to empty on that slot, so no busy loop).
             || self.table.has_pending_signal_arms()
         {
@@ -649,7 +649,8 @@ impl Scheduler {
         if !self.io.dist_inbox_rx.is_empty() || !self.io.sched_inbox_rx.is_empty() {
             return false;
         }
-        if os_signal_inbox::has_pending() || dreamvm_bif_erlang::trace::has_pending_module_traces()
+        if self.env.vm_registries.os_signal_inbox.has_pending()
+            || dreamvm_bif_erlang::trace::has_pending_module_traces()
         {
             return false;
         }

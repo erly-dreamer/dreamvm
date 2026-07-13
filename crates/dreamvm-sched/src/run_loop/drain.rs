@@ -20,7 +20,7 @@ use dreamvm_process::{
     PendingDistSpawnReply, ProcessStatus, RegName, SeqTraceToken, SignalDispatch, SpawnOpts,
 };
 use dreamvm_resources::cross_sched::CrossSchedSignal;
-use dreamvm_resources::{DistEvent, os_signal_inbox, socket_delivery};
+use dreamvm_resources::{DistEvent, socket_delivery};
 use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
 use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 
@@ -4451,16 +4451,16 @@ impl Scheduler {
         // app), the messages are silently dropped -- matching OTP's own guard
         // in `signal_notify_requested` (`erts_whereis_name_to_id` check).
         // Arm any OS-signal watchers requested by native `Env::trap_signal`
-        // subscriptions (v0.8 C7). The scheduler owns the tokio `Handle`; the
+        // subscriptions. The scheduler owns the tokio `Handle`; the
         // interpreter slot that ran the verb does not, so the verb recorded the
         // request and we arm the same `os:set_signal` producer here. Idempotent
-        // per signal (each watcher is `OnceLock`-gated). The pending list is
-        // empty on the overwhelming common slot (a cheap `mem::take`).
+        // per VM and signal. The pending list is empty on the overwhelming
+        // common slot (a cheap `mem::take`).
         for sig_name in self.table.take_pending_signal_arms() {
-            dreamvm_bif_erlang::arm_signal_watcher(&sig_name);
+            dreamvm_bif_erlang::arm_signal_watcher(&sig_name, Arc::clone(&self.env.vm_registries));
         }
-        if os_signal_inbox::has_pending() {
-            for event in os_signal_inbox::drain() {
+        if self.env.vm_registries.os_signal_inbox.has_pending() {
+            for event in self.env.vm_registries.os_signal_inbox.drain() {
                 // Intern the signal atom name (e.g. "sigwinch") into the VM atom table.
                 let signal_atom_idx = match self.env.atom_table.by_name(&event.signal_name) {
                     Some(idx) => idx,
@@ -4475,7 +4475,12 @@ impl Scheduler {
                 // to the registered process, silently dropped if not yet up
                 // (early boot / no kernel app) -- OTP's own
                 // `erts_whereis_name_to_id` guard.
-                if let Some(server_name_idx) = self.env.atom_table.by_name("erl_signal_server")
+                if self
+                    .env
+                    .vm_registries
+                    .os_signal_inbox
+                    .server_delivery_enabled(&event.signal_name)
+                    && let Some(server_name_idx) = self.env.atom_table.by_name("erl_signal_server")
                     && let Some(dreamvm_process::RegName::Pid(server_pid)) =
                         self.table.whereis_name(&server_name_idx)
                 {
@@ -4485,18 +4490,16 @@ impl Scheduler {
                     ]);
                     self.deliver_to_mailbox(&server_pid, msg);
                 }
-                // Native `Env::trap_signal` subscribers (v0.8 C7): the SAME
+                // Native `Env::trap_signal` subscribers receive the same
                 // `{notify, SigAtom}` term the classifier maps to
                 // `Delivery::Signal`. A subscriber no longer in the table is a
                 // dead subscriber and is pruned (P3).
                 for sub in self.table.signal_subscribers_for(&event.signal_name) {
-                    if self.table.get(&sub).is_some() {
-                        let msg = Term::tuple(vec![
-                            self.intern_atom("notify"),
-                            Term::atom_indexed(signal_atom_idx.clone()),
-                        ]);
-                        self.deliver_to_mailbox(&sub, msg);
-                    } else {
+                    let msg = Term::tuple(vec![
+                        self.intern_atom("notify"),
+                        Term::atom_indexed(signal_atom_idx.clone()),
+                    ]);
+                    if !self.table.deliver_routed(&sub, msg) {
                         self.table.prune_signal_subscriber(&event.signal_name, &sub);
                     }
                 }

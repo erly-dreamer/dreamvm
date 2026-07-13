@@ -25,8 +25,8 @@
 //! `erlang:node/1` returns `nonode@nohost` for all inputs. Real distribution
 //! support lands at v0.5.
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use dreamvm_error::Exception;
 use dreamvm_term::{ReprOwned, ReprView, Term, format_float_scientific};
@@ -6000,12 +6000,9 @@ pub fn bif_os_getpid_0() -> Result<Term, Exception> {
 ///
 /// # Signal watcher lifetime
 ///
-/// For `handle`, the first call for a given signal spawns a persistent tokio task
-/// that loops: `signal.recv().await` -> push to `os_signal_inbox`. Subsequent
-/// `set_signal` calls for the same signal name are accepted and return `ok` but
-/// do not spawn additional watcher tasks (the existing watcher continues). This
-/// matches OTP's stateless OS-level re-registration: OTP simply re-calls
-/// `sys_signal(signum, handler)` which is idempotent.
+/// For `handle`, the VM owns one watcher task for the signal. Tokio's Unix
+/// signal registry broadcasts a process occurrence to every registered stream,
+/// so independent VMs each receive the event in their own inbox.
 #[cfg(unix)]
 #[dreamvm_bif_macro::bif(module = "os", name = "set_signal", arity = 2, cost = 5)]
 pub fn bif_os_set_signal_2(signal: Term, handler: Term) -> Result<Term, Exception> {
@@ -6037,141 +6034,254 @@ pub fn bif_os_set_signal_2(signal: Term, handler: Term) -> Result<Term, Exceptio
         _ => return Err(Exception::badarg_no_interner()),
     };
 
+    let vm = crate::vm_registries::current_or_fallback();
+    let inbox = Arc::clone(&vm.os_signal_inbox);
     if handler_name == "handle" {
-        // Spawn a persistent tokio watcher task for this signal. We use a
-        // per-signal OnceLock to ensure exactly one watcher per signal per
-        // process lifetime (idempotent re-registration, matching OTP's
-        // stateless `sys_signal` calls). The watcher loops indefinitely,
-        // forwarding each occurrence to `os_signal_inbox` for the scheduler
-        // to drain and deliver to `erl_signal_server`.
-        spawn_signal_watcher(&sig_name);
+        inbox.set_server_delivery(&sig_name, true);
+        vm.os_signal_watchers.arm(&sig_name, inbox);
+    } else {
+        inbox.set_server_delivery(&sig_name, false);
+        if !inbox.has_native_subscribers(&sig_name) {
+            vm.os_signal_watchers.disarm(&sig_name);
+        }
     }
-    // For `ignore` / `default`, OTP calls sys_signal(SIG_IGN) / sys_signal(SIG_DFL).
-    // DREAM does not modify the OS handler disposition (we are not the VM kernel).
-    // Returning `ok` is BEAM-correct: the caller only cares that the BIF succeeds.
+    // OTP changes the process disposition here. Multiple in-process VMs cannot
+    // do that independently, so DREAM changes this VM's watcher and
+    // BEAM delivery mode without disturbing another VM. The process watcher may
+    // remain installed while another VM or native subscriber still needs it.
 
     Ok(atom_ok())
 }
 
 /// Spawn a persistent tokio watcher task for the named OS signal (Unix only).
 ///
-/// Calls `spawn_watcher_for_<signal>()` which is generated at compile time
-/// for the fixed set of signals DREAM supports. Each variant is guarded by
-/// a `OnceLock<()>` so at most one watcher per signal is ever spawned, even
-/// if `os:set_signal/2` is called multiple times with `handle`.
-///
 /// `sigstop` is not watchable (the kernel never delivers it to a handler);
 /// `siginfo` is Linux-only (not available on all Unix targets). Both are
 /// accepted by the BIF but silently produce no watcher.
-/// Arm the OS-signal watcher for `sig_name` from the scheduler (v0.8 C7,
-/// `Env::trap_signal`): the same producer machinery `os:set_signal(Sig, handle)`
+///
+/// Arm the OS-signal watcher for `sig_name` from the scheduler
+/// (`Env::trap_signal`): the same producer machinery `os:set_signal(Sig, handle)`
 /// uses, exposed for the scheduler to call when a native process subscribes to a
 /// signal (the interpreter layer owns no tokio runtime; the scheduler does).
 ///
-/// Idempotent -- each signal's watcher is `OnceLock`-gated -- so re-arming an
-/// already-armed signal is a cheap no-op. `sigstop` / `siginfo` (and every
-/// non-Unix target) produce no watcher, exactly as `os:set_signal` does.
+/// The passed VM owns the destination and watcher registry captured before the
+/// task leaves scheduler context. Another VM arms an independent Tokio stream.
 #[cfg(unix)]
-pub fn arm_signal_watcher(sig_name: &str) {
-    // The watcher is a tokio task; with no runtime in context (a synchronous
-    // unit-test drain) there is nothing to spawn onto, so short-circuit rather
-    // than panic. A production scheduler drain always runs under the daemon
-    // runtime, so this only affects tests.
-    if tokio::runtime::Handle::try_current().is_err() {
-        return;
-    }
-    spawn_signal_watcher(sig_name);
+pub fn arm_signal_watcher(sig_name: &str, vm: Arc<crate::vm_registries::VmRegistries>) {
+    vm.os_signal_watchers
+        .arm(sig_name, Arc::clone(&vm.os_signal_inbox));
 }
 
 /// Non-Unix stub: no OS-signal watchers, matching `os:set_signal`'s own
 /// non-Unix behaviour.
 #[cfg(not(unix))]
-pub fn arm_signal_watcher(_sig_name: &str) {}
+pub fn arm_signal_watcher(_sig_name: &str, _vm: Arc<crate::vm_registries::VmRegistries>) {}
 
 #[cfg(unix)]
-fn spawn_signal_watcher(sig_name: &str) {
-    use dreamvm_resources::os_signal_inbox;
-    use std::sync::OnceLock;
-    use tokio::signal::unix::{SignalKind, signal};
+pub(crate) struct OsSignalWatchers {
+    // Tokio's signal registry broadcasts each recorded event to every listener
+    // registered for that signal (`tokio/src/signal/registry.rs`). Keeping one
+    // stream per VM therefore gives host-level source, VM-level ownership.
+    tasks: std::sync::Mutex<std::collections::HashMap<String, tokio::task::JoinHandle<()>>>,
+}
 
-    macro_rules! spawn_once {
-        ($gate:ident, $kind:expr, $name:expr) => {{
-            static $gate: OnceLock<()> = OnceLock::new();
-            $gate.get_or_init(|| {
-                let name = $name.to_string();
-                tokio::spawn(async move {
-                    let Ok(mut sig) = signal($kind) else {
-                        return;
-                    };
-                    loop {
-                        sig.recv().await;
-                        os_signal_inbox::push(name.clone());
-                    }
-                });
-            });
-        }};
+#[cfg(unix)]
+impl OsSignalWatchers {
+    pub(crate) fn new() -> Self {
+        Self {
+            tasks: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
     }
 
-    // Signal number constants from POSIX (matches libc values on Linux/macOS).
-    // OTP source: `erts/emulator/sys/unix/sys.c::signalterm_to_signum`.
-    // tokio exposes named constructors for: alarm (SIGALRM), child (SIGCHLD),
-    // hangup (SIGHUP), quit (SIGQUIT), terminate (SIGTERM), user_defined1
-    // (SIGUSR1), user_defined2 (SIGUSR2), window_change (SIGWINCH).
-    // The remaining signals use from_raw with standard POSIX numbers.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    const SIGABRT_NUM: i32 = 6;
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
-    const SIGABRT_NUM: i32 = 6;
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    const SIGCONT_NUM: i32 = 18;
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
-    const SIGCONT_NUM: i32 = 19;
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    const SIGTSTP_NUM: i32 = 20;
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
-    const SIGTSTP_NUM: i32 = 18;
-    // Fallback: use Linux values for all other Unix targets.
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd"
-    )))]
-    const SIGABRT_NUM: i32 = 6;
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd"
-    )))]
-    const SIGCONT_NUM: i32 = 18;
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd"
-    )))]
-    const SIGTSTP_NUM: i32 = 20;
+    fn disarm(&self, signal_name: &str) {
+        if let Some(task) = self
+            .tasks
+            .lock()
+            .expect("VM signal watcher map poisoned")
+            .remove(signal_name)
+        {
+            task.abort();
+        }
+    }
+}
 
-    match sig_name {
-        "sighup" => spawn_once!(SIGHUP_GATE, SignalKind::hangup(), "sighup"),
-        "sigterm" => spawn_once!(SIGTERM_GATE, SignalKind::terminate(), "sigterm"),
-        "sigusr1" => spawn_once!(SIGUSR1_GATE, SignalKind::user_defined1(), "sigusr1"),
-        "sigusr2" => spawn_once!(SIGUSR2_GATE, SignalKind::user_defined2(), "sigusr2"),
-        "sigwinch" => spawn_once!(SIGWINCH_GATE, SignalKind::window_change(), "sigwinch"),
-        "sigcont" => spawn_once!(SIGCONT_GATE, SignalKind::from_raw(SIGCONT_NUM), "sigcont"),
-        "sigchld" => spawn_once!(SIGCHLD_GATE, SignalKind::child(), "sigchld"),
-        "sigquit" => spawn_once!(SIGQUIT_GATE, SignalKind::quit(), "sigquit"),
-        "sigabrt" => spawn_once!(SIGABRT_GATE, SignalKind::from_raw(SIGABRT_NUM), "sigabrt"),
-        "sigalrm" => spawn_once!(SIGALRM_GATE, SignalKind::alarm(), "sigalrm"),
-        "sigtstp" => spawn_once!(SIGTSTP_GATE, SignalKind::from_raw(SIGTSTP_NUM), "sigtstp"),
-        // sigstop cannot be caught (kernel never delivers to a handler).
-        // siginfo is SIGINFO (BSD) / not universally available; OTP accepts but
-        // may be a no-op on Linux too.
-        _ => {}
+#[cfg(unix)]
+impl Drop for OsSignalWatchers {
+    fn drop(&mut self) {
+        for (_, task) in self
+            .tasks
+            .get_mut()
+            .expect("VM signal watcher map poisoned")
+            .drain()
+        {
+            task.abort();
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) struct OsSignalWatchers;
+
+#[cfg(not(unix))]
+impl OsSignalWatchers {
+    pub(crate) fn new() -> Self {
+        Self
+    }
+}
+
+#[cfg(unix)]
+impl OsSignalWatchers {
+    fn arm(&self, sig_name: &str, inbox: Arc<dreamvm_resources::os_signal_inbox::OsSignalInbox>) {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        // `os:set_signal/2` can run through a synchronous embedded driver as
+        // well as through the scheduler wrapper. Guard the primitive that calls
+        // `signal` and `spawn` so neither entry path can panic without a runtime.
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+
+        // Signal number constants from POSIX (matches libc values on Linux/macOS).
+        // OTP source: `erts/emulator/sys/unix/sys.c::signalterm_to_signum`.
+        // tokio exposes named constructors for: alarm (SIGALRM), child (SIGCHLD),
+        // hangup (SIGHUP), quit (SIGQUIT), terminate (SIGTERM), user_defined1
+        // (SIGUSR1), user_defined2 (SIGUSR2), window_change (SIGWINCH).
+        // The remaining signals use from_raw with standard POSIX numbers.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const SIGABRT_NUM: i32 = 6;
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+        const SIGABRT_NUM: i32 = 6;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const SIGCONT_NUM: i32 = 18;
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+        const SIGCONT_NUM: i32 = 19;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const SIGTSTP_NUM: i32 = 20;
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+        const SIGTSTP_NUM: i32 = 18;
+        // Fallback: use Linux values for all other Unix targets.
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd"
+        )))]
+        const SIGABRT_NUM: i32 = 6;
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd"
+        )))]
+        const SIGCONT_NUM: i32 = 18;
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd"
+        )))]
+        const SIGTSTP_NUM: i32 = 20;
+
+        let kind = match sig_name {
+            "sighup" => SignalKind::hangup(),
+            "sigterm" => SignalKind::terminate(),
+            "sigusr1" => SignalKind::user_defined1(),
+            "sigusr2" => SignalKind::user_defined2(),
+            "sigwinch" => SignalKind::window_change(),
+            "sigcont" => SignalKind::from_raw(SIGCONT_NUM),
+            "sigchld" => SignalKind::child(),
+            "sigquit" => SignalKind::quit(),
+            "sigabrt" => SignalKind::from_raw(SIGABRT_NUM),
+            "sigalrm" => SignalKind::alarm(),
+            "sigtstp" => SignalKind::from_raw(SIGTSTP_NUM),
+            // sigstop cannot be caught (kernel never delivers to a handler).
+            // siginfo is SIGINFO (BSD) / not universally available; OTP accepts but
+            // may be a no-op on Linux too.
+            _ => return,
+        };
+
+        let mut tasks = self.tasks.lock().expect("VM signal watcher map poisoned");
+        if tasks.get(sig_name).is_some_and(|task| !task.is_finished()) {
+            return;
+        }
+        let Ok(mut signal_stream) = signal(kind) else {
+            return;
+        };
+        let signal_name = sig_name.to_owned();
+        let task_name = signal_name.clone();
+        let task = tokio::spawn(async move {
+            while signal_stream.recv().await.is_some() {
+                inbox.push(&signal_name);
+            }
+        });
+        tasks.insert(task_name, task);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod os_signal_watcher_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("signal test runtime")
+    }
+
+    fn arm(
+        runtime: &tokio::runtime::Runtime,
+        watchers: &OsSignalWatchers,
+        inbox: Arc<dreamvm_resources::os_signal_inbox::OsSignalInbox>,
+    ) {
+        let _entered = runtime.enter();
+        watchers.arm("sigwinch", inbox);
+    }
+
+    fn raise_sigwinch() {
+        let status = std::process::Command::new("kill")
+            .args(["-WINCH", &std::process::id().to_string()])
+            .status()
+            .expect("run kill -WINCH");
+        assert!(status.success());
+    }
+
+    fn drive(runtime: &tokio::runtime::Runtime) {
+        runtime.block_on(async { tokio::time::sleep(Duration::from_millis(50)).await });
+    }
+
+    #[test]
+    fn dropping_one_vm_runtime_leaves_the_other_signal_stream_live() {
+        static SERIAL: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+        let _serial = SERIAL
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .expect("signal test lock");
+
+        let runtime_a = runtime();
+        let runtime_b = runtime();
+        let watchers_a = OsSignalWatchers::new();
+        let watchers_b = OsSignalWatchers::new();
+        let inbox_a = Arc::new(dreamvm_resources::os_signal_inbox::OsSignalInbox::new());
+        let inbox_b = Arc::new(dreamvm_resources::os_signal_inbox::OsSignalInbox::new());
+        arm(&runtime_a, &watchers_a, Arc::clone(&inbox_a));
+        arm(&runtime_b, &watchers_b, Arc::clone(&inbox_b));
+
+        raise_sigwinch();
+        drive(&runtime_a);
+        drive(&runtime_b);
+        assert!(!inbox_a.drain().is_empty());
+        assert!(!inbox_b.drain().is_empty());
+
+        drop(watchers_a);
+        drop(runtime_a);
+        raise_sigwinch();
+        drive(&runtime_b);
+        assert!(!inbox_b.drain().is_empty());
     }
 }
 
