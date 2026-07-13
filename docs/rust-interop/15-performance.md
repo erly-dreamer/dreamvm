@@ -1,177 +1,223 @@
-# 15 -- Performance characteristics of the boundary (measured)
+# Performance at the Rust and BEAM boundary
 
-The developer-facing question this appendix answers with numbers:
-Rust<->Rust vs Rust<->Erlang vs Erlang<->Erlang -- when does the
-boundary pay, when is it a wash, when does pure OTP win? The
-decision rule everything is keyed to (owner-set): differences of
-~1 order of magnitude are things a DREAM developer should NOT have
-to think about; ~3 OOM are real trade-offs that must shape program
-structure.
+Choose a boundary for its behavior first, then measure it with the payload,
+concurrency, and latency target your application will use. An inline call avoids
+a mailbox round trip. A process adds isolation, state, supervision, and
+backpressure. The right choice depends more on those semantics and the work done
+per call than on a repository-wide ratio.
 
-Method (house discipline): `instructions:u` (`perf -r5`+),
-boot-subtracted, compiled fixtures only, a byte-identical work kernel
-across Rust/OTP/DREAM (checksum-verified) so cross-VM instruction
-counts are a true common currency. Measured 2026-07-11 on main
-`2aa4c460`; artifacts + rigs in `spikes/boundary-matrix/` and
-`spikes/eval-cost/`. OOM = log10(ratio).
+This guide covers the costs a DREAM application can control. Current VM-wide
+performance results and the comparison with OTP live in
+[the performance notebook](../perf/README.md); they change too often to copy
+into an API guide.
 
-## The two taxes (the headline)
+## Choose the boundary
 
-There are two different costs here, and conflating them is how the
-wrong conclusions get drawn:
+| Shape | Use it when | Cost to include in a measurement |
+| --- | --- | --- |
+| Synchronous BIF | Small, bounded work belongs to the calling BEAM process | Argument decode, Rust work, result encode |
+| Trapping or dirty BIF | One call needs asynchronous, blocking, or CPU-heavy work | Codec work, pool handoff, cancellation checks, result delivery |
+| Typed import or `Node::eval` | Rust calls a BEAM function and awaits one result | Argument and result conversion, helper-process lifecycle, scheduling |
+| Native process or typed service | Rust owns state, a mailbox, or a supervised lifecycle | Message encode, mailbox copy, scheduling, receive decode, reply path |
 
-**1. The language-boundary tax is UNDER one order of magnitude --
-effectively free at the hop level.** An Elixir caller gen_calling a
-RUST server on DREAM pays ~0.64x the Elixir-to-Elixir hop (composed
-~58k vs measured ~90k instructions): the caller-side machinery is
-shared, and the native server side REPLACES the interpreted
-receive+reply. Choosing Rust vs BEAM for a process body is an
-ergonomics/capability decision, not a hop-cost decision. Likewise
-eval-vs-call (`06`): 0.8-1.1x, never an OOM-class choice.
+Do not replace a process with an inline call merely to remove a hop. A process
+may be the feature: it provides a failure boundary, serializes state, admits or
+rejects work, and participates in supervision. Conversely, a stateless helper
+does not become easier to operate because it has acquired a mailbox.
 
-**2. The process-fabric tax is 2.5-3.3 OOM -- and it is intrinsic to
-the process model, not a DREAM boundary cost.** A gen_call-shaped hop
-versus a local function call, on each system:
+Batching can help a chatty protocol when it preserves the required failure and
+latency behavior. Prefer a request that carries a useful unit of work over many
+requests that each move one field, byte, or counter.
 
-| system                    | hop / local call | OOM  |
-|---------------------------|-----------------:|-----:|
-| C-BEAM (OTP 29)           |            ~294x | 2.47 |
-| DREAM (today)             |          ~1,826x | 3.26 |
-| raw Rust (tokio channels) |            ~231x | 2.36 |
+## Inline work
 
-Even pure Rust with no BEAM anywhere pays ~2.4 OOM for a cross-task
-round trip. The multi-OOM cost is what message-passing concurrency
-COSTS, everywhere; DREAM's fabric delta over C-BEAM is 8.9x = 0.95
-OOM (under one order, and owned by the v0.8-parallel perf program,
-which lowers eval and call together).
+A synchronous BIF runs on the calling process's scheduler thread. Keep it
+bounded. It must not wait on a condition variable, perform a blocking system
+call, call `Handle::block_on`, or run an unbounded loop.
 
-## The matrix
+Borrowed codec values are useful here. `DecodeRef` can expose a byte-aligned
+binary as `&[u8]` or valid UTF-8 as `&str` without allocating or copying the
+payload. The borrow ends with the activation and cannot move into a trap,
+offloaded closure, or another process.
 
-| cell | shape                                  | ins/op            | status |
-|------|----------------------------------------|-------------------|--------|
-| M1   | E->E gen_call hop                      | DREAM ~90k / OTP ~10.1k (8.9x) | measured |
-| M2   | E->R resident call (native host server)| ~58k (55-62k) = 0.64x M1-DREAM | COMPOSED (see honesty) |
-| eval | spawn+apply+reply (either direction's one-shot) | DREAM 74-83k / OTP ~10.7-11.6k | measured (`spikes/eval-cost`) |
-| M3   | R->E resident await                    | --                | needs A5 (AwaitMailbox) |
-| M4   | R->R via VM mailboxes (RTT)            | > M5              | needs A5 / D tiers |
-| M5   | R->R raw floor (tokio mpsc+oneshot RTT)| 3,241             | measured |
-| ref  | Rust body per kernel-iter              | 1.5               | measured |
-| ref  | OTP body per kernel-iter (BeamAsm)     | 46.3              | measured |
-| ref  | DREAM body per kernel-iter (interp)    | 125.6             | measured |
+Use an owned type when work crosses that boundary:
 
-The reference rows carry the crossover engine: **a Rust body is ~31x
-(~1.5 OOM) leaner than the same work in Erlang on C-BEAM**, and ~84x
-leaner than on DREAM's interpreter today.
+- `Bytes` represents an owned BEAM binary. `Vec<u8>` represents a list of byte
+  integers.
+- `String` owns a UTF-8 binary; `&str` borrows one.
+- `OwnedTerm` detaches a term whose application shape is not known.
+- Owned encoding paths can move buffers instead of cloning them. Derived
+  protocol types use `Encode::encode_owned` where the surrounding API accepts
+  ownership.
 
-## The crossover (the product number)
+The conversion benchmark checks the allocation contract as well as timing it:
 
-"Elixir caller -> Rust server on DREAM" vs "Erlang caller -> Erlang
-server on C-BEAM," as a function of handler-body size M (identical
-kernel both sides):
-
-```
-M1_OTP(M) = 10,100 + 46.3 * M
-M2(M)     = ~58,000 + 1.5 * M
-crossover M* ~= 1,070 kernel-iters   (range ~1,000-1,160)
+```console
+cargo bench -p dreamvm-nif --bench b2b3_conversion
 ```
 
-| body M (iters) | OTP E->E | Rust-on-DREAM E->R | winner |
-|---------------:|---------:|-------------------:|--------|
-| 0              | 10,100   | 58,000             | OTP 5.7x (0.76 OOM) |
-| 100            | 14,730   | 58,150             | OTP 3.9x |
-| 1,000          | 56,400   | 59,500             | ~parity |
-| 2,000          | 102,700  | 61,000             | Rust 1.7x |
-| 10,000         | 473,100  | 73,000             | Rust 6.5x |
-| 100,000        | 4.64M    | 208,000            | Rust 22x (1.35 OOM) |
+It currently asserts that borrowed byte and string decodes, scalar decodes, and
+small-integer encoding allocate nothing. Owned `Bytes` and `String` decodes each
+perform one owning allocation. Treat the Criterion timings as a local baseline,
+not as a latency promise for a different machine or payload.
 
-Reading: below ~1,000 body-iters per call (roughly tens of
-microseconds of Erlang-equivalent work), pure OTP wins -- the DREAM
-caller's hop machinery dominates and the Rust server cannot pay it
-back. Above the crossover, the Rust server pulls ahead, asymptotically
-capped near the ~1.5-OOM body ratio. The entire decision lives inside
-a ~2 OOM swing centered on ~1k body-iters. For R->R, the raw floor
-says fabric overhead falls below 10% of an RTT once the body exceeds
-~2,000 native iters (a VM-mailbox RTT pushes that threshold higher).
+See [Terms and the codec](02-terms-and-codec.md) for the complete ownership and
+wire-shape contract.
 
-## What a developer may conclude (keyed to the OOM rule)
+## Messages and process homes
 
-1. **Pick the language of a process body on ergonomics, not hop
-   cost** -- the boundary is sub-1-OOM in every measured direction,
-   and eval-vs-call never crosses an order.
-2. **Pick message-passing vs an inline call knowing it is a 2.5+ OOM
-   decision -- exactly as it is on C-BEAM.** Structure with processes
-   where you would use processes in OTP; DREAM did not change that
-   calculus.
-3. **Reach for a Rust server when the per-call WORK is real** --
-   heavy compute, tight parse/numeric loops, crypto-shaped kernels,
-   anything past ~tens of microseconds per call -- and do not expect
-   a hop-speed win for chatty thin-body RPC (there, today, C-BEAM's
-   lighter fabric wins until the perf program closes the gap).
-4. Between those poles, a Rust process at hop parity is buying the
-   OPERATIONAL wins -- supervision, introspection, mobility, memory
-   isolation -- not speed. That is a legitimate reason; it is just
-   not a latency reason.
+Every process boundary includes more than the Rust handler body. A call normally
+encodes the request, copies or shares its term representation into the receiver,
+schedules the receiver, decodes the request, encodes the reply, and performs the
+same delivery work in the other direction. Monitors, timeouts, name resolution,
+and cross-node distribution can add more work.
 
-## The porting question (workload-shaped guidance)
+Message shape matters. Immediate values are cheap to copy. Tuples, lists, and
+maps have structure that must be copied into the receiver's term arena. DREAM
+binaries share their `Arc<[u8]>` byte backing across a term copy, but the term
+wrapper and atomic reference count still have a cost. Measure the actual mix of
+small control messages, nested terms, and binaries used by the application.
 
-"Should we rewrite our Erlang system in Rust on DREAM?" -- the numbers
-answer by workload shape:
+The focused copy benchmark covers immediates, gen-server-shaped tuples, lists,
+maps, nested terms, and binaries from 64 bytes through 1 MiB:
 
-- **Fabric-dominated systems** (messaging/presence/IoT: millions of
-  connections, microseconds of work per message) are the WORST rewrite
-  candidates. Their handlers sit far below the crossover, so Rust
-  bodies collect ~nothing -- while the rewrite surrenders in-place hot
-  reload and automatic preemptive fairness exactly where they matter
-  most. Port the classic hotspot shapes instead (codecs, crypto,
-  compression -- now safe, supervised, first-class), and MEASURE the
-  one sleeper win before dismissing a state port: memory density
-  (native session structs vs process heaps can be a multi-x RAM win,
-  and connection-bound fleets are RAM-budgeted, not CPU-budgeted).
-- **Data-plane systems** (streaming, media, switch-like): the per-unit
-  path should not cross ANY process hop -- M5 says even raw tokio pays
-  2.4 OOM per hop -- so the answer is not "Rust processes" but the
-  classic control/data split, finally in one runtime: control plane on
-  the process fabric (either language), data plane BELOW it as Rust
-  thread/async-tier pids whose packet path never hops (`01-tiers.md`),
-  sharing state through ETS/atomics. One node, one supervision tree,
-  one deploy -- instead of a BEAM node + a Rust service + a gRPC seam.
-- **The preemption trade, named honestly:** Erlang code is uniformly
-  preemptible BY CONSTRUCTION (no loops, only calls -- neighbors
-  cannot be starved, that bug class is unrepresentable); native-code
-  fairness is structural + cooperative (the ladder, `offload`,
-  checkpoints, the watchdog, DVM-L001/L003). The concern has the same
-  shape and the same canonical answer as NIFs-plus-dirty-schedulers on
-  OTP itself -- heavy bodies go to the blocking pool -- with the
-  improvement that `env.offload` is one verb and supervised. And Rust
-  returns a tail-latency gift BEAM cannot: NO GC inside the handler --
-  deterministic memory in the hot path is a p99.9 property per-process
-  GC still cannot offer.
-- **At parity** (the perf program's target), the crossover slides
-  toward zero and the language choice becomes purely about reload,
-  ops-interactivity, preemption-safety, and ecosystem -- the
-  `docs/why-dream.md` calculus, with hop cost fully out of the
-  picture.
+```console
+cargo bench -p dreamvm-term --bench term_copy --features unsafe-arena
+```
 
-## Measurement honesty (what these numbers are NOT)
+The `unsafe-arena` feature selects the copying-collector path shipped by the
+default `dreamvm` runtime. Running the benchmark without that feature measures
+the alternative RAII term path and is not a substitute for the shipped-path
+result.
 
-- **M2 is composed, not end-to-end measured**: caller-side of the
-  measured M1 hop + the shipped native drive/reply seam replacing the
-  interpreted server side. The six shipped hosts only boot inside the
-  daemon install seam, so a simple rig cannot reach one; the unlock is
-  a ~40-line echo-RustProcess spike (or the E-phase demo itself). The
-  crossover's ORDER (~10^3 iters) is robust across the estimate range;
-  its exact value is not.
-- **The codec cost is absent**: the native responder echoes a fixnum.
-  A real typed server pays decode + the C4 reply copy-out per call --
-  a separate line that shifts M2 up and the crossover right for
-  non-trivial payloads. Re-measure with B1/B2's real codec (the PG
-  gates keep the decode side honest).
-- **M3/M4 do not exist yet**: resident native await is the
-  uninhabited AwaitMailbox seam (A5); their cells get numbers when the
-  native-process tier lands. The eval row is their spawn-shaped proxy.
-- **This is the host-driven boundary.** The in-scheduler specialist
-  and the fiber tier are different, likely cheaper seams -- unmeasured
-  until D-phase. Numbers here are the CONSERVATIVE case.
-- DREAM-side absolutes reflect today's interpreter; the v0.8-parallel
-  perf program (Gate-2, process-row) moves M1/M2/eval together and
-  shifts the crossover LEFT over time.
+Choose a process home from its scheduling needs:
+
+- `TypedGenServer` is the usual choice for callback-shaped state and typed
+  request/reply services. It runs as a Tokio host task.
+- `ProcessSpec::async_task` fits async Rust libraries and I/O.
+- `ProcessSpec::thread` fits blocking or thread-affine libraries. Each live
+  process owns an OS thread, and `DreamConfig::thread_ceiling` bounds admission.
+- `ProcessSpec::fiber` fits a sequential mailbox loop that benefits from
+  blocking-looking control flow. Fibers run on a VM scheduler, are pinned to
+  one scheduler thread, use a fixed stack, and remain experimental.
+
+The homes have different wakeup, stack, and scheduling costs. There is no
+current end-to-end benchmark that compares all of them with the same typed
+protocol and workload. Use the
+[`process-homes` example](../../examples/process-homes/) to understand their
+behavior, then benchmark the homes that make sense for the application instead
+of choosing one from a synthetic ranking.
+
+## Calls from Rust into BEAM
+
+`Node::eval` runs the target MFA in a fresh BEAM helper process. The helper owns
+its reductions, mailbox, and failure boundary. Generated typed imports invoked
+through an application-facing `Node` use the corresponding blocking isolated
+path and add generated argument and result conversion.
+
+This means two things for performance work:
+
+- Include the isolated helper lifecycle in the measurement. Do not compare an
+  eval round trip with a local Rust function and call the difference a codec
+  cost.
+- `#[import(inline)]` is not currently an application-facing performance
+  switch. `Node` still uses isolated evaluation, while the internal
+  in-scheduler host always runs inline. The public host modes must become
+  consistent before the attribute can support that choice.
+
+For a fixed, frequently called protocol with state, a resident BEAM or Rust
+service may be a better model than creating an eval helper for every operation.
+That is a design change, not a free optimization: the resident service also
+changes state ownership, failure isolation, and supervision.
+
+These benchmarks exercise the landed eval path and a BEAM gen-server path
+independently:
+
+```console
+cargo bench -p dreamvm --bench eval_roundtrip
+cargo bench -p dreamvm --bench gen_server_ping_pong
+```
+
+They are useful regression instruments. They do not compare identical
+application semantics, and neither measures a typed native service. See
+[Calling BEAM functions from Rust](06-imports.md) for the current import modes.
+
+## Offload work that cannot stay on a scheduler
+
+A dirty BIF created with `schedule = "dirty_cpu"` or `"dirty_io"` uses owned
+arguments and accepts a `CancelToken`. In the normal multi-threaded runtime it
+hands work to Tokio's blocking pool and returns a trap so the BEAM process can
+yield. The handoff has a fixed cost, so it is a poor trade for tiny work even
+when it is required for responsiveness at larger sizes.
+
+Check cancellation at natural chunk boundaries. Checking on every primitive
+operation may cost more than the useful work; checking only after a multi-second
+operation makes cancellation decorative. Measure both cancellation cadence and
+tail latency under load.
+
+The diagnostic benchmark compares inline and offloaded work at several sizes:
+
+```console
+cargo bench -p dreamvm-bif-file --bench dirty_offload
+```
+
+Its crossover is a property of that machine, Tokio runtime, and synthetic loop.
+Use it to detect regressions and to shape an application benchmark, not to set a
+universal byte or iteration threshold.
+
+Dirty scheduling has a synchronous fallback when no Tokio runtime is available,
+when DREAM is driven by its current-thread embedded mode, or when the wrapper is
+called outside a scheduler slot. A dirty annotation therefore does not make an
+unbounded synchronous implementation safe. For long-lived async or blocking
+work, an async or thread process home is often clearer than repeated dirty BIF
+calls.
+
+See [Environment and suspension](03-env-and-suspend.md) for traps, cancellation,
+and the scheduler-safety rules.
+
+## Measure an application boundary
+
+Start with the question the application needs answered: request latency,
+throughput at a concurrency target, scheduler responsiveness, memory per
+process, or tail latency during cancellation and failure. A useful boundary
+benchmark records at least:
+
+- release profile, DREAM version, Rust toolchain, OTP version, CPU, and
+  scheduler count;
+- the exact request and reply shapes, including representative binary sizes;
+- warmup policy and whether VM boot or application startup is included;
+- concurrency, mailbox depth, timeout, and process home;
+- median and a tail percentile for latency-sensitive work; and
+- allocation or copy counts when the proposed change is about ownership.
+
+Keep setup outside the timed section unless startup is the subject. Exercise
+the public `dreamvm-native` facade and the same runtime profile used in
+production. Run before and after cases interleaved on a quiet host; a single
+Criterion estimate or one `perf` sample is not enough to distinguish a small
+change from host noise.
+
+For a VM-wide comparison against the `mise.toml`-pinned OTP, start with:
+
+```console
+just perf-throughput
+```
+
+That script is a diagnostic suite for BEAM compute and process rows, not a Rust
+interop workload. The realistic Phoenix and distribution rigs, quiet-host
+procedure, and current results are indexed from
+[DREAM performance](../perf/README.md). Add an application-shaped row when a
+generic rig omits the boundary being changed.
+
+## About the experimental boundary spikes
+
+`spikes/boundary-matrix/` and `spikes/eval-cost/` contain useful exploratory
+fixtures, but they are not supported benchmark entry points. The boundary
+matrix script contains machine-specific paths, and its native-service result
+was composed from separate measurements rather than observed end to end. Its
+crossover tables therefore must not be presented as application thresholds.
+
+Resident native services and the async, thread, and fiber process homes now
+exist. The remaining gap is measurement: DREAM needs one maintained benchmark
+that drives representative typed requests through those public paths. Until it
+lands, measure the selected path in the application and label any calculation
+from separate rigs as an estimate.

@@ -231,6 +231,12 @@ Current quality-of-life candidates:
 - **Internal logging names.** Rename `dream_internal:emit_log_event/1` and
   `dream_log_handler` to the `dreamvm` prefix in one change, including fixture
   regeneration and boot-path coverage.
+- **Native boundary performance coverage.** Add one maintained benchmark that
+  sends the same representative typed protocol through the applicable public
+  native process homes. Measure codec-only and full round-trip costs for small
+  control terms and shared binaries under realistic concurrency; replace the
+  composed native-service estimate in `spikes/boundary-matrix/` with observed
+  results rather than carrying its crossover forward.
 - A runnable `examples/` tree: the 11/12 coming-from guides' code as
   COMPILED examples (guides that drift from the compiler are worse
   than none; the 05 shutdown-example drift already bit once).

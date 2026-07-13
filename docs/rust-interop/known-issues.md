@@ -171,6 +171,23 @@ Owner: native facade and host-runtime introspection in the
 
 ## Test and runtime sharp edges
 
+### Native process homes lack a shared end-to-end performance rig
+
+The public SDK ships typed services plus async, thread, and fiber process
+homes, but no maintained benchmark sends the same representative typed
+protocol through each applicable home. The existing eval and BEAM gen-server
+benchmarks measure different paths. `spikes/boundary-matrix/` contains an older
+machine-specific experiment whose native-service result was composed rather
+than measured end to end.
+
+A useful rig should separate codec cost from the full round trip, cover small
+control terms and shared binary payloads, and report latency under realistic
+concurrency. It should not rank homes whose scheduling contracts make the
+workload invalid.
+
+Owner: native interop performance coverage in the
+[interop backlog](../process/backlog.md#1-the-interop-buildout).
+
 ### Assembly producers lack one combined clean-copy acceptance
 
 Strict tests separately copy and run an explicit application bundle, a locked
