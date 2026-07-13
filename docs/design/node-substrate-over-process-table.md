@@ -949,12 +949,11 @@ registration -- no `HostOp` change, no trait change.
   hatch, the purge path wires the O4d call. Until then, purge stays on
   the BIF-side `CodeServer` path with today's proxy.
 
-  Real-`.beam` proof: `code_server_roundtrip.rs` compiles a module with
-  the pinned `erlc`, serves its bytes through the host over the
-  `{code_call, ...}` protocol, then parses + lowers + registers + RUNS
-  the served bytes (`c7_target:answer/0 -> 42`), proving the host returns
-  runnable bytecode; a second leg drives `all_loaded` through
-  `reply_gen_call`.
+  Runnable-bytecode proof: `code_server_roundtrip.rs` serves the committed
+  `arith` fixture through the host over the `{code_call, ...}` protocol, then
+  parses, lowers, registers, and runs the returned bytes
+  (`arith:add(20, 22) -> 42`). A second test drives `all_loaded` through
+  `reply_gen_call`. Neither test needs an Erlang compiler at runtime.
 
 - **C8 -- io host (`erly-io-host-core`). LANDED.** The `group_leader` /
   `standard_io` device server. The io protocol is a **plain `!` message**,

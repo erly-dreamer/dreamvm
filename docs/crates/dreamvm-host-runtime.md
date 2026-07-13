@@ -328,9 +328,9 @@ The integration tests are grouped by responsibility:
   `code_server_roundtrip.rs`, `io_*`, `global_name_server_roundtrip.rs`,
   `net_kernel_roundtrip.rs`, and `erpc_*`.
 
-The Node call, eval, import, and typed gen_server tests load their BEAM probes
-through `dreamvm-test-fixtures`. Those tests do not compile temporary Erlang
-source or skip coverage when `erlc` is unavailable.
+The Node call, eval, import, typed gen_server, and code-server query tests load
+their BEAM probes through `dreamvm-test-fixtures`. Those tests do not compile
+temporary Erlang source or skip coverage when `erlc` is unavailable.
 
 Finish with `just gate`. Run `just preflight` before pushing or whenever a
 change crosses crate or runtime boundaries.
