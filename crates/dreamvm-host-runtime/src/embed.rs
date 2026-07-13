@@ -542,6 +542,12 @@ impl Dream {
     ///   that is absent from the installed code.
     /// - [`BootError::BootPanicked`] if runtime construction panics before the
     ///   scheduler starts.
+    ///
+    /// # Blocking
+    ///
+    /// This method constructs the runtime and waits for scheduler and
+    /// application boot to finish. In async host code, use
+    /// [`tokio::task::spawn_blocking`] when boot may perform substantial work.
     pub fn start(config: DreamConfig) -> Result<Self, BootError> {
         check_panic_strategy(cfg!(panic = "abort"))?;
         let (runtime, child_commands) = Self::boot(&config)?;

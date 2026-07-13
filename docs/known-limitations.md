@@ -100,8 +100,9 @@ The Rust SDK is active pre-1.0 work. Important current limits include:
   application's responsibility;
 - Fiber sends and calls support remote pids and `{Name, Node}`, including
   distribution monitor cleanup on replies, cancellation, and node loss.
-  `global` and `via` still need a callback into BEAM to run their resolver
-  contracts.
+  With the BEAM engine enabled, `global` and `via` run their normal resolver
+  callbacks before the operation resumes. A native-only runtime has no BEAM
+  resolver and reports those destinations as unroutable.
 
 The maintainer-level [Rust interop issue register](rust-interop/known-issues.md)
 contains the detailed evidence. The public surface remains subject to redesign

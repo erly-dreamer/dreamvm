@@ -1,4 +1,8 @@
-//! Native-process-only embedding.
+//! Embed DREAM's Rust process system without the BEAM engine.
+//!
+//! Start a [`Dream`], clone its [`Node`] handle into application tasks, and use
+//! [`Dream::stop`] for bounded graceful shutdown. This build supports async,
+//! thread, and fiber process homes but does not load or execute BEAM code.
 
 use std::time::Duration;
 
@@ -19,6 +23,10 @@ pub enum BootError {
 }
 
 /// Configuration for a native-process-only DREAM runtime.
+///
+/// The default owns its Tokio runtime, admits up to
+/// [`DEFAULT_THREAD_CEILING`] thread-home processes, and uses the runtime's
+/// five-second shutdown default.
 #[derive(Clone)]
 pub struct DreamConfig {
     pub(crate) tokio_handle: Option<tokio::runtime::Handle>,
@@ -37,7 +45,10 @@ impl DreamConfig {
         }
     }
 
-    /// Borrow an existing Tokio runtime. It must outlive the returned [`Dream`].
+    /// Run DREAM's async work on an existing Tokio runtime.
+    ///
+    /// The runtime must outlive the returned [`Dream`]. [`Dream::stop`] joins
+    /// DREAM's scheduler thread but does not shut down the borrowed runtime.
     #[must_use]
     pub fn tokio_handle(mut self, handle: tokio::runtime::Handle) -> Self {
         self.tokio_handle = Some(handle);
@@ -45,6 +56,11 @@ impl DreamConfig {
     }
 
     /// Set the maximum number of concurrent thread-home processes.
+    ///
+    /// Spawning at the limit returns
+    /// [`SpawnProcessError::PoolSaturated`](crate::SpawnProcessError). A ceiling
+    /// of zero disables thread homes while leaving async and fiber homes
+    /// available.
     #[must_use]
     pub fn thread_ceiling(mut self, ceiling: usize) -> Self {
         self.thread_ceiling = ceiling;
@@ -52,6 +68,9 @@ impl DreamConfig {
     }
 
     /// Set the overall graceful-shutdown deadline.
+    ///
+    /// Without an explicit value, shutdown uses five seconds. A zero duration
+    /// requests immediate teardown and returns [`ShutdownOutcome::TimedOut`].
     #[must_use]
     pub fn shutdown_timeout(mut self, timeout: Duration) -> Self {
         self.shutdown_timeout = Some(timeout);
@@ -66,13 +85,29 @@ impl Default for DreamConfig {
 }
 
 /// A running native DREAM process system.
+///
+/// Obtained from [`Dream::start`]. The runtime owns one scheduler thread; its
+/// [`Node`] is cheap to clone into host threads and Tokio tasks. Calling
+/// [`Dream::stop`] performs a bounded drain. Dropping `Dream` stops and joins
+/// immediately without that graceful drain.
 pub struct Dream {
     runtime: SchedulerRuntime,
     shutdown_timeout: Option<Duration>,
 }
 
 impl Dream {
-    /// Start a native process system.
+    /// Start a native process system and wait for its scheduler to become ready.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BootError::PanicAbort`] when the binary uses `panic = "abort"`,
+    /// or [`BootError::BootPanicked`] when runtime construction fails before the
+    /// scheduler starts.
+    ///
+    /// # Blocking
+    ///
+    /// This call creates the runtime and scheduler thread synchronously and
+    /// waits for the scheduler's startup acknowledgement.
     pub fn start(config: DreamConfig) -> Result<Self, BootError> {
         if cfg!(panic = "abort") {
             return Err(BootError::PanicAbort);
@@ -105,6 +140,19 @@ impl Dream {
     }
 
     /// Drain the process system and join its scheduler thread.
+    ///
+    /// [`ShutdownOutcome::TimedOut`] means remaining work was abandoned at the
+    /// configured deadline. [`ShutdownOutcome::SchedulerStopped`] means the
+    /// scheduler ended before it acknowledged shutdown.
+    ///
+    /// Consuming `self` makes the graceful shutdown point explicit. Dropping
+    /// `Dream` instead performs immediate teardown.
+    ///
+    /// # Blocking
+    ///
+    /// This method waits for the drain and joins the scheduler thread. In async
+    /// host code, move it to [`tokio::task::spawn_blocking`], especially when
+    /// DREAM borrowed that Tokio runtime through [`DreamConfig::tokio_handle`].
     pub fn stop(mut self) -> ShutdownOutcome {
         self.runtime.shutdown_with_timeout(self.shutdown_timeout)
     }

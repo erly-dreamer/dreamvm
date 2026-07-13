@@ -49,47 +49,11 @@ pub use dreamvm_term::{AtomIndex, ReprView, Term};
 
 /// Build the full merged BIF dispatch table.
 ///
-/// Starts from `BifTable::new()` which collects all `erlang:*` BIFs (and others
-/// from `dreamvm-bif-erlang`) via `inventory::iter::<dreamvm_error::BifRegistration>()`.
-/// Each `#[bif]`-annotated function emits an `inventory::submit!` at link time.
-///
-/// The non-erlang BIF crates are explicitly extended via their `BIF_REGISTRY`
-/// static slices. The `extend()` call uses insert-or-skip semantics: BIFs
-/// already in the table (collected via inventory because the crate's object
-/// files were included by the linker) are silently skipped. BIFs not yet in
-/// the table are added explicitly. This makes `build_bif_table()` correct
-/// regardless of linker dead-stripping behaviour.
-///
-/// - `lists:*`           (`dreamvm-bif-lists`)
-/// - `maps:*`            (`dreamvm-bif-maps`)
-/// - `crypto:*`          (`dreamvm-bif-crypto`)
-/// - `persistent_term:*` (`dreamvm-persistent-term`)
-/// - `asn1rt_nif:*`      (`dreamvm-bif-asn1`)
-/// - `gen_tcp:*` / `inet:*` (`dreamvm-bif-inet`)
-/// - `ssl:*`             (`dreamvm-bif-ssl`)
-/// - `jiffy:*`           (`dreamvm-bif-jiffy`)
-/// - `logger:*` / `error_logger:*` (`dreamvm-logging`)
-/// - `prim_file:*` / `erl_prim_loader:read_file/1` (`dreamvm-bif-file`)
-///
-/// **What is not here (and why).**
-///
-/// - **ETS BIFs (`ets:*`).** Process-context: need `&mut EtsRegistry`.
-///   Owned by `dreamvm-ets::EtsBifTable`, dispatched via the interpreter's
-///   `EtsBifCtx` fallback chain.
-/// - **`pg:*`.** Stateful, host-runtime-backed: needs a `PgHostHandle`
-///   that does not exist until the daemon attaches the supervised pg
-///   scope. The `PgBifDispatch` / `PgHostBifDispatch` shape is trait-based
-///   rather than a `BifFn` static table, so it cannot live here; wiring it
-///   into the scheduler is a follow-up (its own context slot, parallel to
-///   `ProcessBifCtx`).
-/// - **`code:*`.** Needs a `CodeServer` + `CodePath` + module loader;
-///   intercepted in the dispatch loop ahead of the BIF table.
-/// - **`application_controller:*`.** ADR 0012: the Rust intercept is removed;
-///   the real OTP `application_controller.beam` runs in the interpreter.
-/// - **Application BIFs.** Native application crates are linked by the final
-///   executable, where the inventory walk discovers their `#[bif]`
-///   registrations. This lower-layer VM crate cannot depend on them because a
-///   service crate may itself depend on host-runtime.
+/// The table starts with every `#[bif]` registration linked into the final
+/// executable, then adds the built-in DREAM registries explicitly so linker
+/// dead stripping cannot hide them. Duplicate registrations are skipped.
+/// Stateful operations such as ETS and code loading are dispatched through
+/// their owning runtime contexts instead of this stateless table.
 pub fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
     // BifTable::new() walks inventory::iter() to collect erlang:* BIFs and all
     // other BIFs submitted by #[bif] in linked crates. extend() silently skips
@@ -424,8 +388,6 @@ impl Vm {
     /// table is initialised with OTP's default 1M-atom cap. The BIF
     /// inventory contains every BIF implementation linked into this crate.
     ///
-    /// Performance: under 100us cold (atom-table init + BIF inventory walk
-    /// + empty registry allocation).
     pub fn new() -> Self {
         // The leaf-JIT factory is registered at the application composition
         // layer so this VM library does not depend upward on the JIT crate. An
@@ -495,10 +457,6 @@ impl Vm {
     /// - [`VmError::IrError`] -- IR lowering failure (unsupported opcode,
     ///   unknown BIF, malformed operand).
     ///
-    /// # Performance
-    ///
-    /// Under 500us for a `factorial.beam`-class module. Most of the budget
-    /// is spent in `dreamvm-loader`'s parse pass.
     pub fn load(&mut self, path: impl AsRef<Path>) -> Result<(), VmError> {
         let module_repr = dreamvm_loader::load_beam(path)?;
         let lowerer = TableLowerer(&self.atom_table);
@@ -553,11 +511,6 @@ impl Vm {
     ///   function matching `(function, args.len())`.
     /// - [`VmError::CallError`] -- uncaught exception or interpreter fault.
     ///
-    /// # Performance
-    ///
-    /// Under 1us of dispatch overhead on top of interpreter execution.
-    /// Covers: two atom interns, one `HashMap` lookup, one
-    /// `call_function` entry.
     pub fn call(&self, module: &str, function: &str, args: &[Term]) -> Result<Term, VmError> {
         // Enter the VM runtime handle so async BIFs (gen_tcp/ssl) can resolve
         // `Handle::current()` and `block_on`. The interpreter runs on this
