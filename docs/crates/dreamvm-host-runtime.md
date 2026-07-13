@@ -233,9 +233,6 @@ runtime remains the embedder's responsibility.
 - The BEAM scheduler still duplicates common process ownership and driving
   instead of delegating to `ProcessKernel`; the capability-boundary design
   tracks this drift risk.
-- During daemon boot, a fiber cannot be polled until its scheduler reaches its
-  final OS thread. A fiber that fails before its first receive in that phase is
-  observed as an immediate process exit rather than an initialization failure.
 - The global host is local-node only. The net-kernel host implements a bounded
   subset and returns `{error, not_supported}` for mutation and control calls it
   cannot honor.

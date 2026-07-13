@@ -69,12 +69,12 @@ the same wrong-thread-drop hazard at shutdown anyway.
 
 ### Amendment (2026-07-12): R5 pins a `Scheduler`, not a thread
 
-Invariant 1 as originally written does not hold, and the gap is not in
+Invariant 1 as originally written did not hold, and the gap was not in
 the migration predicate -- R5 genuinely prevents stealing. **The gap is
-that a `Scheduler` can change OS thread.** The dist-less daemon does
-exactly that: it drives BOOT slots inline on the `block_on` thread
+that a `Scheduler` can change OS thread.** The dist-less daemon did
+exactly that: it drove BOOT slots inline on the `block_on` thread
 (`run_boot_script` -> `BootExecutor` -> `scheduler.run_one()`), then
-moves the whole `Scheduler` BY VALUE onto a fresh `dreamvm-scheduler`
+moved the whole `Scheduler` BY VALUE onto a fresh `dreamvm-scheduler`
 thread (`drive_scheduler_until_signal` -> `std::thread::Builder::spawn(move
 || ...)`). A fiber spawned during boot -- an ordinary
 `dreamvm:spawn_native` child in an application's supervision tree -- took
@@ -118,29 +118,30 @@ boot" but:
 - `Scheduler::claim_fiber_home_thread()` clears it, and is called from
   INSIDE the final drive loop -- so the first poll, and the pin, land on
   the thread the scheduler lives and dies on.
-- The daemon opts in before boot and claims on both terminal paths. Every
-  other consumer (the embedding API, the in-process tests, `dream
-  run`/`escript`) drives a `Scheduler` on the thread that built it for
-  its whole life, and the default `false` keeps them byte-identical.
+- A host that cannot avoid relocation opts in before its first scheduler slot
+  and claims on the final thread. The default `false` keeps ordinary hosts
+  byte-identical.
 
-**The residual, stated rather than hidden.** A fiber's BODY does not run
-during a deferred phase. The `dreamvm:spawn_native` fiber arm explicitly
-detects that phase and acknowledges after pid/name/link
-creation rather than waiting for a body that cannot run. Runtime-phase spawns
-use the proc_lib-shaped handshake: an off-scheduler bridge waits for the body's
-ack, then schedules the link before returning success. Thus only boot-deferred
-children retain the early-ack deviation, and code that spawns a fiber AND waits
-on its work inside the synchronous `-eval`/`-s`/`-run` shim still cannot get an
-answer before relocation. If that shim then halts the VM, the fiber never runs
-at all. Closing both residuals means running boot on the scheduler's final
-thread, which is a daemon threading-model change, not a fiber change. Filed in
-`docs/rust-interop/known-issues.md`.
+**The fallback's visible cost.** A fiber's body does not run during an
+explicitly deferred phase. The `dreamvm:spawn_native` fiber arm acknowledges
+after pid/name/link creation rather than waiting for a body that cannot run.
+This is available to unusual embedding hosts that truly must relocate a
+scheduler, but it is not the daemon's normal lifecycle.
+
+**Resolution (2026-07-13).** The daemon now creates the scheduler on a
+dedicated `dreamvm-scheduler` thread and keeps boot, synchronous shim actions,
+steady-state driving, and drop on that thread. Tokio workers handle I/O and
+shutdown coordination. Boot-time `dreamvm:spawn_native` therefore uses the
+ordinary proc-lib-shaped handshake: the body acknowledges initialization, the
+link is scheduled, and only then does the caller receive success.
 
 Proof: `dreamvm-sched/tests/fiber_thread_pin.rs` holds both ends against
 the real scheduler (deferred fiber first-polls on the relocated thread;
 undeferred one reproduces the abort), and acceptance element 8
 (`tokenboard_fiber_tier.rs`) runs a boot-spawned, supervised fiber in a
-real DEBUG daemon.
+real DEBUG daemon. The CLI regression
+`synchronous_boot_action_can_wait_for_a_native_fiber_body` runs a real
+`-eval` action that waits for a linked native fiber to finish before halting.
 
 ## Decision 2: the resume protocol is an ambient per-poll channel
 
@@ -205,7 +206,8 @@ fibers panic IN the poll) and becomes `exit`-class
   fiber polls across the move** (`set_defer_fiber_polls` /
   `claim_fiber_home_thread`; see the amendment). Any new drive path that
   takes final ownership of a scheduler has to claim its home thread, or a
-  boot-deferred fiber is stranded. Both existing daemon paths do.
+  deferred fiber is stranded. The daemon avoids this protocol by never
+  relocating its primary scheduler.
 - The take-first arm is the precedent for further fiber park kinds
   (eval-completion, timer+refs combinations): a `FiberPark` variant +
   a readiness check in the fiber poll wrap, never a change to A5.

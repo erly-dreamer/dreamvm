@@ -670,24 +670,22 @@ pub struct Scheduler {
     /// and hard-asserts every later poll (and its drop) lands on that same
     /// thread -- the machine-checkable invariant the crate's one
     /// `unsafe impl Send` rests on. R5 pins a fiber to a *`Scheduler`*, which is
-    /// only the same claim if a `Scheduler` never changes OS thread. The daemon
-    /// violates that: it drives boot slots INLINE on the `block_on` thread and
-    /// THEN moves the whole `Scheduler` by value onto the `dreamvm-scheduler`
-    /// thread. A fiber spawned during boot would pin to the boot thread and be
-    /// resumed from the run-loop thread forever after.
+    /// only the same claim if a `Scheduler` never changes OS thread. An
+    /// embedding host that deliberately relocates a scheduler must therefore
+    /// keep every fiber unstarted across the move.
     ///
     /// An UN-STARTED coroutine has an empty stack, so moving it is trivially
     /// safe -- the invariant that actually has to hold is *the first poll
     /// happens on the scheduler's final OS thread*. This flag buys that: while
     /// set, `resume_completed_traps` SKIPS fiber processes entirely (they stay
-    /// `TrapWaiting`, their trap untouched), and the daemon clears it via
+    /// `TrapWaiting`, their trap untouched), and the host clears it via
     /// [`Self::claim_fiber_home_thread`] once the scheduler is on the thread it
     /// will die on. The first poll then happens there and pins there.
     ///
     /// **Default `false`**: every other consumer (the embedding API, the
-    /// in-process tests, `dream run`/`escript`) constructs a `Scheduler` and
-    /// drives it on one thread for its whole life, so deferral would be pure
-    /// latency for them. Only a host that relocates its scheduler opts in.
+    /// in-process tests, the CLI daemon, `dream run`/`escript`) constructs a
+    /// `Scheduler` and drives it on one thread for its whole life, so deferral
+    /// would be pure latency for them. Only a host that relocates opts in.
     defer_fiber_polls: bool,
 
     /// Per-scheduler native-drive ledger (substrate delta R3): timing +
@@ -979,7 +977,7 @@ impl Scheduler {
             async_bif_vm_state: Arc::new(dreamvm_resources::async_bif::AsyncBifVmState::new()),
             // Fibers are pollable immediately: a scheduler that is driven on the
             // thread that built it never relocates. A host that DOES relocate
-            // (the daemon) opts in via `set_defer_fiber_polls`.
+            // opts in via `set_defer_fiber_polls`.
             defer_fiber_polls: false,
             drive_ledger: crate::drive_ledger::DriveLedger::default(),
         };
@@ -2281,20 +2279,18 @@ impl Scheduler {
     /// full rationale.
     ///
     /// A host that will MOVE this `Scheduler` onto a different OS thread after
-    /// driving it (the daemon: boot slots run inline on the `block_on` thread,
-    /// then the scheduler is moved by value onto `dreamvm-scheduler`) sets this
-    /// BEFORE the first slot and calls [`Self::claim_fiber_home_thread`] on the
-    /// final thread. In between, fiber processes are spawned and bootstrapped as
-    /// normal, but their coroutine is never resumed -- so it stays un-started
-    /// (empty stack) and the move is trivially safe.
+    /// driving it sets this BEFORE the first slot and calls
+    /// [`Self::claim_fiber_home_thread`] on the final thread. In between, fiber
+    /// processes are spawned and bootstrapped as normal, but their coroutine is
+    /// never resumed -- so it stays un-started (empty stack) and the move is
+    /// trivially safe.
     ///
     /// A fiber's BODY therefore does not run during a deferred phase. That is
-    /// visible to code that spawns a fiber within that same phase (a daemon boot
-    /// script, synchronous `-eval`, or a boot-time native child spec). The
+    /// visible to code that spawns a fiber within that same phase. The
     /// `dreamvm:spawn_native` bridge explicitly acknowledges such a child when
     /// its pid/name/link exist rather than waiting for a body that cannot run.
-    /// Runtime-phase fiber spawns do await the body init acknowledgement off the
-    /// scheduler thread.
+    /// Ordinary fiber spawns, including daemon boot actions, await the body init
+    /// acknowledgement off the scheduler thread.
     pub fn set_defer_fiber_polls(&mut self, defer: bool) {
         self.defer_fiber_polls = defer;
     }

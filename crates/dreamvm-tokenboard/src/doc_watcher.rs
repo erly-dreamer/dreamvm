@@ -37,16 +37,10 @@
 //! holds in a real daemon -- and on a DEBUG daemon, a wrong-thread resume aborts
 //! rather than lying (`dreamvm_fiber::FiberFuture`, ADR 0033).
 //!
-//! ## The boot phase's one stated deviation
-//!
-//! This service is spawned while the daemon deliberately defers fiber polls
-//! until its scheduler reaches the final OS thread. In that phase
-//! `dreamvm:spawn_native` answers `{ok, Pid}` after pid/name/link creation; a
-//! body failure before its first receive therefore arrives later as an EXIT.
-//! Runtime-phase fiber spawns wait off-scheduler for the body init ack and fail
-//! the start instead. The boot exception is documented in
-//! `docs/rust-interop/known-issues.md`; the tier is experimental and element 8
-//! does not gate.
+//! The daemon now creates and boots its scheduler on the same OS thread that
+//! serves it. This service therefore takes the ordinary initialization path
+//! even when it starts during boot: the first receive acknowledges the body,
+//! then `dreamvm:spawn_native` returns success.
 
 use std::sync::atomic::{AtomicI64, Ordering};
 

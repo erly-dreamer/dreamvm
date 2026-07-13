@@ -10,25 +10,6 @@ not keep resolved items.
 
 ## Correctness defects
 
-### Fibers cannot run during the daemon's synchronous boot shim
-
-The daemon drives boot on one thread and later moves the scheduler to its final
-thread. Fiber polling is deliberately deferred until that move to preserve the
-coroutine thread-pin invariant. A synchronous `-eval`, `-s`, or `-run` action
-that spawns a fiber and waits for it therefore cannot complete before the serve
-loop starts; a following halt can prevent the fiber from running at all.
-
-Evidence: `Scheduler::set_defer_fiber_polls` documents the behavior and
-`daemon_cmd.rs` brackets boot with that mechanism. Owner: CLI scheduler
-lifecycle; tracked in the [interop backlog](../process/backlog.md#1-the-interop-buildout).
-
-The same constraint is the sole init-handshake exception for
-`dreamvm:spawn_native`: runtime-phase fiber spawns wait off-scheduler for the
-body acknowledgement, but a boot-deferred fiber must acknowledge after
-pid/name/link creation because its body cannot legally run yet. A pre-ack body
-failure during that phase therefore remains a later linked exit. Closing the
-exception requires running boot on the scheduler's final thread.
-
 ## Missing runtime mechanisms
 
 ### `AwaitMailbox` is call-through, not native suspend-and-resume

@@ -195,12 +195,13 @@ pub trait NativeFiber: 'static {
 /// the BIF's trap with `{ok, Pid}`. A pre-ack body error resolves `{error,
 /// Reason}` without ever linking the failed child to its caller.
 ///
-/// ADR 0033's daemon boot relocation is the deliberate exception. While fiber
-/// polls are deferred, the coroutine must remain unstarted until the scheduler
-/// reaches its final OS thread; waiting for the body would wedge the boot phase
-/// that must finish before that move. In that phase only, the bridge acknowledges
-/// pid/name/link creation before body init. The broader boot-thread limitation is
-/// tracked in `docs/rust-interop/known-issues.md`.
+/// A host explicitly relocating a scheduler under ADR 0033 is the deliberate
+/// exception. While fiber polls are deferred, the coroutine must remain
+/// unstarted until the scheduler reaches its final OS thread; waiting for the
+/// body would wedge the phase that must finish before that move. In that phase
+/// only, the bridge acknowledges pid/name/link creation before body init. The
+/// CLI daemon does not take this path: its scheduler is already on its final
+/// thread during boot.
 pub fn spawn_native_fiber<F: NativeFiber>(
     sched: &mut Scheduler,
     name: Atom,
@@ -243,12 +244,11 @@ pub fn spawn_native_fiber<F: NativeFiber>(
 
     factory(sched).map(|pid| {
         if init_poll_deferred {
-            // ADR 0033: the daemon will move this Scheduler to another OS
-            // thread after boot, so the coroutine must remain unstarted until
-            // that final thread claims it. Waiting for its body ack would make
-            // boot wait for the move that boot itself prevents. This is the one
-            // explicit early-ack exception; ordinary runtime spawns take the
-            // pending path below.
+            // ADR 0033: this host will move the Scheduler to another OS thread,
+            // so the coroutine must remain unstarted until that final thread
+            // claims it. Waiting for its body ack would make this phase wait for
+            // the move it prevents. This is the explicit early-ack exception;
+            // ordinary spawns take the pending path below.
             NativeChildStart::ready(pid)
         } else {
             NativeChildStart::pending(pid, ack_rx)

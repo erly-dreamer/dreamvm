@@ -22,22 +22,23 @@ The companion ADR is `docs/decisions/0014-multi-scheduler-runtime.md`
 
 **N dedicated OS threads (`std::thread`), one BEAM scheduler per thread,
 each owning its own run queue + `ProcessTable` and sharing one
-`Arc<Environment>`. Tokio stays a separate multi-thread async runtime
-that every scheduler thread `Handle::enter()`s but never runs a
-scheduler loop on.** Async-BIF trap futures are `handle.spawn`ed onto
-tokio's worker pool (off the scheduler threads entirely) and the owning
-scheduler polls the resulting `JoinHandle` at slot boundaries.
+`Arc<Environment>`. Tokio stays a separate multi-thread async runtime.**
+The primary thread owns `runtime.block_on(run_node(...))` for the node's
+whole lifecycle and drives synchronous reduction batches under
+`block_in_place`; siblings enter the runtime through `Handle::enter()`.
+Async-BIF trap futures are `handle.spawn`ed onto tokio's worker pool
+(off the scheduler threads entirely) and the owning scheduler polls the
+resulting `JoinHandle` at slot boundaries.
 Work-stealing across the N run queues uses a Chase-Lev deque
 (`crossbeam-deque`) with an OTP-faithful balance-check cadence.
 Cross-scheduler message/signal delivery goes through a per-scheduler
 MPSC inbox (the same slot-boundary-drain pattern the dist inbox already
 uses). This is option (a) from the mandate. It is also **what DREAM
-already does for N=1**: the daemon drives `scheduler.run_one()` on a
-dedicated `std::thread::spawn` thread named `dreamvm-scheduler`, entered
-into the tokio runtime, while tokio's workers handle the I/O driver and
-the spawned trap tasks (`daemon_cmd.rs::drive_scheduler_until_signal`,
-the "Why the std::thread split" comment block). Multi-scheduler is N of
-those threads. We are generalising a proven topology, not inventing one.
+already does for N=1**: before constructing a scheduler, the daemon
+enters a dedicated thread named `dreamvm-scheduler`; boot, synchronous
+shim actions, serving, and drop all remain there while tokio workers
+handle the I/O driver, shutdown coordination, and spawned trap tasks.
+Multi-scheduler adds N-1 sibling threads to that primary.
 
 ## Why option (a), not (b) or (c)
 
@@ -394,7 +395,7 @@ that must be `Send`/`Sync` and how.
 | Structure | Today | Multi-scheduler requirement | Plan |
 |---|---|---|---|
 | `Environment` | owned by `Scheduler` | `Sync` (shared `Arc`) | **Decomposition chunks 1-8.** Frozen BIF tables `Arc<BifDispatch>` (no lock); ETS/code/modules/path interior-locked; scalars atomic; atoms/persistent-term/vm-registries/socket/async-bif already `Arc + Sync`. This doc depends on it, does not re-do it. |
-| `Scheduler` | moved into `std::thread::spawn` (N=1 daemon) | `Send` | **Already `Send`** -- it crosses the thread boundary today (`daemon_cmd.rs::drive_scheduler_until_signal` takes it by value into `thread::spawn`). N>1 spawns N of them. The `Arc<Environment>` clone is the only shared field; the rest (pool, table, io, id) are owned per thread. |
+| `Scheduler` | primary is constructed on its final thread; siblings move into their threads | `Send` | **Already `Send`** -- N>1 moves every sibling into `std::thread::spawn`. The `Arc<Environment>` clone is the only shared field; the rest (pool, table, io, id) are owned per thread. |
 | Run queue (`Pool` deque) | `VecDeque`-per-priority, per-scheduler | per-scheduler `Worker`, siblings hold `Stealer` (both `Send`) | Swap backing to `crossbeam_deque::{Worker, Stealer}`. `Stealer` is `Send + Sync + Clone`; each scheduler holds the other N-1 schedulers' `Stealer`s for steal-on-idle. |
 | `ProcessTable` | per-scheduler `HashMap`, `&mut self` | stays per-scheduler (not shared); needs an MPSC **inbox** for cross-sched signals | No lock on the table. Add `SchedulerInbox { rx: Receiver<CrossSchedSignal> }` to `SchedulerIo`; senders are `Sender<CrossSchedSignal>` (`Send + Clone`). The table itself never crosses threads; only `CrossSchedSignal` values do, so the *signal payload* (Term, ref, reason) must be `Send` -- which `Term` already is (it is moved across the dist inbox today). |
 | Signal queue | per-process `VecDeque<Signal>` inside `Process` | per-process, never shared across threads | **No change to the per-process queue.** The MPSC inbox is the *transport*; the destination scheduler drains the inbox and pushes into the local `Process.signal_queue` under its own `&mut`. The "signal queue MPSC" backlog item is satisfied by the *inbox* MPSC, not by making `SignalQueue` itself concurrent. This is the correct read of OTP: per-process signal queues are single-consumer (the running scheduler); cross-scheduler delivery is an enqueue onto the *scheduler's* in-queue, not a concurrent push into the process. (OTP: `erts_proc_sig_send_*` enqueues into the receiver's *outer* signal queue under the receiver's main lock / the sig-queue lock; the running scheduler is the sole consumer.) |
@@ -822,10 +823,9 @@ semantics the unit tests cover directly.
 
 ### R6: the N>1 flip -- spawn N threads, wire stealing + pokes -- LANDED
 
-The cardinality change. The daemon spawns `N = +S` scheduler threads
-(generalising `drive_scheduler_until_signal`'s single
-`std::thread::spawn`), each with a `BEAM_INTERP_STACK_SIZE` stack,
-`Handle::enter()`d into the tokio runtime, each owning a `Scheduler`
+The cardinality change. The daemon owns `N = +S` scheduler threads:
+the primary lifecycle thread plus N-1 siblings. Each has a
+`BEAM_INTERP_STACK_SIZE` stack and owns a `Scheduler`
 with a distinct `SchedulerId`, all cloning the one `Arc<Environment>`.
 Wire steal-on-idle (probe siblings' `Stealer`s before parking) and the
 `wakeup_other` poke (`AtomicUsize` idle count + unpark). Spawn placement
@@ -883,9 +883,8 @@ N>1, spawns one OS thread per sibling (`dreamvm-scheduler-{2..N}`,
 `park_for_io` (which now also wakes on the cross-scheduler inbox notify)
 when idle. The **primary** (index 0, holding the AC + boot fixtures) remains
 the authoritative shutdown/halt coordinator; siblings wind down via the
-shared halt cell (R5) + the `stop` flag, and are detached (not joined) like
-the primary so a wedged sibling cannot hang shutdown. At N=1 no sibling
-thread is spawned -- the existing single-thread path is byte-identical. The
+shared halt cell (R5) + the `stop` flag and are joined with a short bound.
+At N=1 no sibling thread is spawned. The
 **distributed** daemon path (`run_until_signal`) stays N=1; the
 `DistInboxRouter` N-shard fan-out for cross-node events at N>1 is a
 documented follow-on (no consumer at R6 -- the cross-*scheduler* send uses

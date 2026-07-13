@@ -402,10 +402,9 @@ pub(crate) fn run_with_bundle(
     // The VM is done. Restore cooked tty unconditionally before returning the
     // ExitCode -- the interactive `halt`/`init:stop` and post-boot SIGTERM
     // paths terminate by returning from `main` (the interp halt-drain surfaces
-    // `HaltRequested`), where detached scheduler threads holding the shell
-    // `ShellState` are reaped by `exit()` without running Drop. This is the
-    // return-from-main half of our `sys_tty_reset`; the `process::exit`/abort
-    // and break-menu paths restore at their own call sites. Idempotent.
+    // `HaltRequested`). This is the return-from-main half of our
+    // `sys_tty_reset`; the `process::exit`/abort and break-menu paths restore at
+    // their own call sites. Idempotent.
     dreamvm_bif_erlang::prim_tty::force_restore_tty();
     match result {
         Ok(code) => std::process::ExitCode::from(code),
@@ -584,9 +583,8 @@ pub(crate) fn run_as_erl_tool_with_bundle(
     // VM finished. Restore cooked tty before returning (the launcher half of our
     // `sys_tty_reset`): `iex`/`erl`/`elixir` exit interactively via the interp
     // halt-drain (`HaltRequested`) which returns up this stack rather than
-    // through `process::exit`, so detached scheduler threads holding the shell
-    // `ShellState` are reaped by `exit()` without running Drop. Idempotent and a
-    // no-op when no raw tty was raised (`-noshell`, escript, pipes). See `run`.
+    // through `process::exit`. Idempotent and a no-op when no raw tty was raised
+    // (`-noshell`, escript, pipes). See `run`.
     dreamvm_bif_erlang::prim_tty::force_restore_tty();
     match result {
         Ok(code) => std::process::ExitCode::from(code),
@@ -1433,18 +1431,7 @@ fn run_inner(
         .or_else(|| release_layout.as_ref().map(|l| l.vm_args.as_path()));
     let async_threads = extract_async_threads(&args, pre_effective_vm_args);
     let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
-    rt_builder
-        .enable_all()
-        // 32 MiB tokio worker stack: the dist-enabled path drives
-        // `scheduler.run_one()` inside `tokio::task::block_in_place(...)` on
-        // a worker thread (see `run_until_signal`). The interpreter's
-        // recursion through apply_fun (Phoenix.Logger / Inspect.Algebra)
-        // overflows the tokio default 2 MiB stack on the same code paths
-        // the in-process tests work around. Apply the same 32 MiB margin
-        // here so the worker thread that ends up running the scheduler
-        // has the headroom. Apply_fun trap+resume is the proper fix; this
-        // is the working margin until then.
-        .thread_stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE);
+    rt_builder.enable_all();
     if let Some(n) = async_threads {
         // `+A N` maps to tokio's async thread pool (the multi-thread runtime
         // workers). OTP's `+A` controls the async thread pool used for driver
@@ -1480,38 +1467,60 @@ fn run_inner(
         .build()
         .map_err(|e| DaemonError::load(format!("failed to build tokio runtime: {e}")))?;
 
-    let result = runtime.block_on(run_node(
+    run_node_on_scheduler_thread(
+        runtime,
         args,
         config,
         release_layout,
         panic_backend_slot,
         bundle,
-    ));
+    )
+}
 
-    // Fatal-boot teardown. A boot-apply failure (e.g. `dreamvm elixir` with no
-    // Elixir install -> `elixir:start_cli/0` undef) short-circuits `run_node`
-    // while detached `receive ... after T` wake timers
-    // (`Scheduler::schedule_receive_timer_wake`) are still sleeping -- the
-    // kernel/AC boot processes (the `global` locker, supervisors) arm them as a
-    // matter of course. Dropping the multi-thread runtime here shuts down the
-    // time driver (`is_shutdown = true`) and then advances it to `u64::MAX`,
-    // firing every pending timer; the workers poll the woken sleeps during the
-    // shutdown drain and trip tokio's `poll_elapsed` assert
-    // ("A Tokio 1.x context was found, but it is being shutdown") -- one noisy
-    // but benign panic + crashdump per still-armed timer.
-    //
-    // The process exits the moment this returns (the caller prints the error
-    // and hands back an `ExitCode`), so a graceful runtime teardown buys
-    // nothing on the failure path. `mem::forget` the runtime to skip its Drop
-    // entirely; the worker threads are reclaimed by process exit a moment
-    // later. This mirrors OTP, whose fatal-boot path halts the emulator
-    // (`init:crash` -> `halt`) rather than unwinding. The success path drops
-    // the runtime normally (its graceful shutdown is wound down in
-    // `drive_scheduler_until_signal` before the drop).
-    if result.is_err() {
-        std::mem::forget(runtime);
+/// Own one node's scheduler lifecycle on a single, adequately-sized OS thread.
+///
+/// Boot actions drive the scheduler synchronously. The steady-state loop must
+/// therefore remain on this same thread: a native fiber pins its coroutine to
+/// the OS thread of its first poll, and moving the scheduler after boot would
+/// move an already-started coroutine. Tokio's worker threads remain available
+/// for I/O and shutdown coordination while this thread drives BEAM reductions.
+fn run_node_on_scheduler_thread(
+    runtime: tokio::runtime::Runtime,
+    args: DaemonArgs,
+    config: VmConfig,
+    release_layout: Option<crate::release_layout::ReleaseLayout>,
+    panic_backend_slot: Arc<std::sync::OnceLock<Arc<dreamvm_logging::Backend>>>,
+    bundle: dreamvm_code_server::RuntimeBundle,
+) -> Result<u8, DaemonError> {
+    let run_thread = std::thread::Builder::new()
+        .name("dreamvm-scheduler".into())
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .spawn(move || {
+            let result = runtime.block_on(run_node(
+                args,
+                config,
+                release_layout,
+                panic_backend_slot,
+                bundle,
+            ));
+
+            // Fatal-boot teardown. A boot-apply failure (e.g. `dreamvm elixir`
+            // with no Elixir install -> `elixir:start_cli/0` undef) can leave
+            // detached receive timers sleeping. Dropping the runtime advances
+            // its shutting-down time driver and can make those timer tasks
+            // panic. The process is about to exit, so skip Runtime::drop on this
+            // path; the OS reclaims its workers with the process.
+            if result.is_err() {
+                std::mem::forget(runtime);
+            }
+            result
+        })
+        .map_err(|e| DaemonError::load(format!("failed to spawn scheduler thread: {e}")))?;
+
+    match run_thread.join() {
+        Ok(result) => result,
+        Err(payload) => std::panic::resume_unwind(payload),
     }
-    result
 }
 
 /// Resolve the active OTP release root and discover the release layout.
@@ -2855,25 +2864,10 @@ async fn run_node(
         .set(scheduler.logging_backend())
         .unwrap_or_else(|_| panic!("panic hook logging backend installed twice"));
 
-    // ADR 0033 (the fiber thread-pin invariant): the daemon drives BOOT slots
-    // inline on THIS thread and then, on the dist-less path, moves the whole
-    // `Scheduler` BY VALUE onto the `dreamvm-scheduler` thread
-    // (`drive_scheduler_until_signal`). A `FiberFuture` pins to the OS thread of
-    // its FIRST poll, so a fiber spawned during boot -- an ordinary
-    // `dreamvm:spawn_native` child in an application's supervision tree -- would
-    // pin HERE and then be resumed from the run-loop thread for the rest of its
-    // life. R5 pins a fiber to a *`Scheduler`*; soundness needs it pinned to a
-    // *`ThreadId`*, and those coincide only if a `Scheduler` never changes OS
-    // thread. This one does.
-    //
-    // So: defer fiber polls for the whole boot phase. Spawn and bootstrap run
-    // normally (the process parks `TrapWaiting` on its own body), but the
-    // coroutine is never resumed, so it stays un-started -- an empty stack,
-    // trivially safe to move. Every drive loop that takes final ownership calls
-    // `claim_fiber_home_thread()` on ITS thread, and the first poll (and the pin)
-    // lands there. The dist path never relocates, so its claim is a formality
-    // that just re-enables polling.
-    scheduler.set_defer_fiber_polls(true);
+    // ADR 0033: `run_node_on_scheduler_thread` constructed this scheduler on
+    // its final OS thread. Boot actions, the serve loop, and drop all happen on
+    // this thread, so a fiber may be polled immediately during boot and retain
+    // the same thread pin for its entire lifetime.
 
     // Collect application-environment tuples from parsed config (B2 consumer
     // path): `.app` env first (rung 1), then `sys.config` (rung 2) overriding
@@ -8125,40 +8119,18 @@ async fn wait_sync_nodes(
 /// substrate-gap bisection harness uses this to rule out dist as a
 /// confounder.
 ///
-/// Architecture: the scheduler is driven on a **dedicated
-/// `std::thread::spawn` thread** (NOT a tokio worker), exactly
-/// mirroring the working in-process probe at
-/// `crates/dreamvm/tests/phase6_3_liveview_mount.rs`. The drive
-/// thread enters the tokio runtime context (`Handle::enter`) so any
-/// trap BIF body called from the scheduler can `Handle::try_current`
-/// and spawn its driver task onto the runtime; the spawned tasks
-/// then run on tokio's worker threads, which stay completely free of
-/// the scheduler's sync workload.
-///
-/// Why the std::thread split (and not `block_in_place` from inside
-/// the async fn driven by `runtime.block_on`): empirically, with the
-/// scheduler on the `block_on` thread + `block_in_place` hints, mio
-/// readiness for the bandit listener socket never fires within the
-/// test budget (300s). Trap futures sit unpolled; the test sees a
-/// late TLS handshake at budget expiry. The probe's pattern works:
-/// non-worker thread drives `run_one`, tokio workers handle the IO
-/// driver + spawned tasks unimpeded.
-///
-/// The main async task is left to wait for the shutdown signal. On
-/// signal, it sets the stop flag; the drive thread observes it and
-/// exits. We do NOT join the drive thread (a stuck scheduler loop
-/// would hang shutdown); the process exit reaps it cleanly.
-///
-/// Takes the scheduler by value to side-step the `&mut`-can't-cross-
-/// thread-boundary friction. The caller no longer needs the scheduler
-/// after the run_node lifecycle ends, so move ownership.
+/// `run_node_on_scheduler_thread` gives the node a dedicated non-Tokio thread
+/// before its scheduler is constructed. This function keeps driving the primary
+/// scheduler inline on that same thread while a Tokio worker task coordinates
+/// signals and the shutdown deadline. Tokio's I/O workers therefore remain free,
+/// and a fiber first-polled by a synchronous boot action never crosses threads.
 async fn drive_scheduler_until_signal(
     scheduler: Scheduler,
     scheduler_count: usize,
     shutdown_time_ms: Option<u64>,
     shim_siblings: ShimSiblings,
     boot_on_demand_dist: Option<OnDemandDist>,
-    mut shutdown_signals: ShutdownSignals,
+    shutdown_signals: ShutdownSignals,
 ) -> u8 {
     use dreamvm_sched::{RunResult, SchedulerSet};
     use std::sync::Arc;
@@ -8310,8 +8282,8 @@ async fn drive_scheduler_until_signal(
     // Publish the scheduler's authoritative-read query sender so the SIGINT
     // break handler can round-trip the state-dump info keys (`p`/`i`/`l`/`d`/
     // `D`/`k`) to the scheduler thread (it cannot read the live tables
-    // directly under ADR 0014). Set BEFORE the drive thread spawns so a Ctrl+C
-    // racing boot still finds a live sender. See `handle_break_signal`.
+    // directly under ADR 0014). Set before the serve loop starts so a Ctrl+C
+    // racing the handoff still finds a live sender. See `handle_break_signal`.
     set_break_query_sender(scheduler.substrate_query_sender());
 
     // -1 means "no halt requested yet"; i32 because HaltRequested carries i32.
@@ -8320,11 +8292,11 @@ async fn drive_scheduler_until_signal(
 
     // Phase control:
     //   `begin_teardown` -- set by the async side after SIGTERM/SIGINT is received;
-    //                       the drive thread calls `begin_shutdown_drain()` once
+    //                       the scheduler loop calls `begin_shutdown_drain()` once
     //                       then keeps running to drain application teardown trees.
-    //   `drive_done`     -- set by the drive thread when it exits for ANY reason
-    //                       (clean drain, halt, node-terminated).  The async side
-    //                       polls this to detect completion without joining.
+    //   `drive_done`     -- set by the scheduler loop when it exits for ANY reason
+    //                       (clean drain, halt, node-terminated). The async side
+    //                       polls this to detect completion.
     //   `stop_drive`     -- set after the teardown deadline expires; the drive
     //                       thread exits unconditionally on the next iteration.
     let begin_teardown = Arc::new(AtomicBool::new(false));
@@ -8335,7 +8307,7 @@ async fn drive_scheduler_until_signal(
     let stop_drive = Arc::clone(&stop);
     let handle = tokio::runtime::Handle::current();
 
-    // The drive thread may override the deadline via the `kernel` env's
+    // The scheduler loop may override the deadline via the `kernel` env's
     // `shutdown_timeout` key (read inside `apply_kernel_shutdown_hooks`).
     // It communicates the effective deadline back to the async waiter via
     // this atomic: `u64::MAX` means "no override yet / use CLI value".
@@ -8349,213 +8321,189 @@ async fn drive_scheduler_until_signal(
     let effective_timeout_ms = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
     let effective_timeout_ms_drive = Arc::clone(&effective_timeout_ms);
 
-    // 32 MiB stack: debug-build interpreter recursion through apply_fun
-    // on the Rust stack (Phoenix.Logger / Inspect.Algebra path) exhausts
-    // the default 2 MiB tokio worker stack. Same workaround as the
-    // phase6_* in-process probes. Release builds collapse frames enough
-    // to fit in the default; we set the size unconditionally so the
-    // dev `just preflight` daemon test doesn't crash on the same
-    // landmine the in-process tests already document. Until apply_fun
-    // trap+resume lands (see backlog *BEAM-compat bugs (substantial
-    // substrate)*), this is the working margin.
+    // `run_node_on_scheduler_thread` gives this loop a 32 MiB stack. Debug-build
+    // interpreter recursion through apply_fun (Phoenix.Logger /
+    // Inspect.Algebra) can exhaust a default thread stack; apply_fun
+    // trap+resume remains the proper fix.
     let net_kernel_start_queue = scheduler.net_kernel_start_queue();
-    let drive_handle = std::thread::Builder::new()
-        .name("dreamvm-scheduler".into())
-        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
-        .spawn(move || {
-            let _guard = handle.enter();
-            // #158: this thread drives the primary scheduler (scheduler 1). Pin
-            // it to its assigned logical CPU when a bind type (`+stbt` / `+sbt`)
-            // is set; no-op when unbound.
-            dreamvm_sched::affinity::bind_current_scheduler_thread(1);
+    let drive_scheduler = move || {
+        let _guard = handle.enter();
+        // #158: this thread drives the primary scheduler (scheduler 1). Pin
+        // it to its assigned logical CPU when a bind type (`+stbt` / `+sbt`)
+        // is set; no-op when unbound.
+        dreamvm_sched::affinity::bind_current_scheduler_thread(1);
 
-            // ADR 0033: THIS is the primary scheduler's final OS thread -- it was
-            // just moved here by value, and it lives and dies on this thread. Take
-            // fiber polling off the deferral `run_node` armed before boot: any
-            // fiber spawned during boot has been sitting `TrapWaiting` with an
-            // UN-STARTED coroutine, and its first poll now happens on this thread
-            // (the next `run_one` below reaches `resume_completed_traps`), pinning
-            // it here for good. Every later poll and its eventual drop run on this
-            // same thread, which is exactly what invariant 1 asserts.
-            scheduler.claim_fiber_home_thread();
+        // Track whether we have already delivered teardown signals so we
+        // call `begin_shutdown_drain` exactly once.
+        let mut teardown_started = false;
 
-            // Track whether we have already delivered teardown signals so we
-            // call `begin_shutdown_drain` exactly once.
-            let mut teardown_started = false;
+        // On-demand distribution. `None` until a BEAM `net_kernel:start`
+        // brings it up; `Some` thereafter for the process lifetime. While
+        // `None` the activation drain below is an empty-Vec no-op, so the
+        // reduction batch stays byte-identical for code that never starts
+        // distribution. Seeded from `boot_on_demand_dist` when a synchronous
+        // boot-eval `net_kernel:start` already brought distribution up before
+        // this loop took over -- the hand-off that keeps a non-halting
+        // `-noshell` node distributed (matching OTP).
+        let mut on_demand: Option<OnDemandDist> = boot_on_demand_dist;
 
-            // On-demand distribution. `None` until a BEAM `net_kernel:start`
-            // brings it up; `Some` thereafter for the process lifetime. While
-            // `None` the activation drain below is an empty-Vec no-op, so the
-            // reduction batch stays byte-identical for code that never starts
-            // distribution. Seeded from `boot_on_demand_dist` when a synchronous
-            // boot-eval `net_kernel:start` already brought distribution up before
-            // this loop took over -- the hand-off that keeps a non-halting
-            // `-noshell` node distributed (matching OTP).
-            let mut on_demand: Option<OnDemandDist> = boot_on_demand_dist;
+        let finish = |code: Option<i32>| {
+            if let Some(c) = code {
+                halt_code_drive.store(c, Ordering::Relaxed);
+            }
+            drive_done_signal.store(true, Ordering::Release);
+        };
 
-            let finish = |code: Option<i32>| {
-                if let Some(c) = code {
-                    halt_code_drive.store(c, Ordering::Relaxed);
+        loop {
+            if stop_drive.load(Ordering::Relaxed) {
+                finish(None);
+                return;
+            }
+            // Teardown phase: apply kernel env hooks once, then deliver
+            // shutdown signals to app masters.  Hooks run before
+            // `begin_shutdown_drain` so `shutdown_func` fires first (OTP
+            // `application_controller:terminate/2` order) and the
+            // effective deadline is published before the outer async
+            // waiter reads it.
+            if begin_teardown_drive.load(Ordering::Relaxed) && !teardown_started {
+                let mut effective_ms = shutdown_time_ms;
+                scheduler.apply_kernel_shutdown_hooks(&mut effective_ms);
+                // Publish the (possibly overridden) deadline so the async
+                // waiter can enforce it.  Use `u64::MAX - 1` to distinguish
+                // "infinity explicitly confirmed" from "not yet written".
+                let published = effective_ms.unwrap_or(u64::MAX - 1);
+                effective_timeout_ms_drive.store(published, Ordering::Release);
+                scheduler.begin_shutdown_drain();
+                // Serving steal-ON gate observability: report the cross-scheduler
+                // migration total since boot at wind-down. Emitted ONLY under the
+                // `DREAM_SERVING_STEAL=on` measurement mode at N>1 -- the default
+                // (steal-off) serving path keeps its shutdown output byte-identical
+                // to the pre-flip shipped behaviour. This is the authoritative
+                // gate-(c) signal for the +S serving saturation run: a nonzero
+                // count proves work actually migrated off the boot scheduler (the
+                // seam was exercised). Off the hot path (fires once, at teardown).
+                // See `docs/perf/experiments/serving-multisched-stall.md`.
+                if n > 1 && serving_steal_enabled() {
+                    // GATE-CAPTURE: this measurement line MUST reach the gate's
+                    // captured log. On the serve-loop / `--sys-config` / endpoint
+                    // boot path the daemon's fd 1 is reopened (embedded-OTP io-tree
+                    // / discard sink), so a `daemon_note!` = `println!` to stdout is
+                    // LOST even under a `> log 2>&1` redirect. Route it through
+                    // `tracing::info!` instead: the subscriber writes to the
+                    // `DREAM_LOG_FILE` file sink directly (opened in Rust, not fd 1),
+                    // so the gate's `parse_migration_count` has a line to read and
+                    // the non-vacuous-log tripwire passes on a clean run. `info`-gated
+                    // (the gate sets `DREAM_LOG=info`); silent for a normal daemon.
+                    // See `serving_saturation_steal_on.rs` + the stall doc's
+                    // "KNOWN GATE-USABILITY DEFECT".
+                    tracing::info!(
+                        "dreamvm daemon: scheduler wind-down: {} schedulers, \
+                             {} cross-scheduler migrations since boot",
+                        n,
+                        scheduler.migration_count()
+                    );
                 }
-                drive_done_signal.store(true, Ordering::Release);
-            };
-
-            loop {
+                teardown_started = true;
+            }
+            // Drain pending `net_kernel:start` requests (usually empty --
+            // one Mutex lock + mem::take of an empty Vec) and, once active,
+            // drive one distribution serving step. None-guarded by
+            // construction: code that never calls `net_kernel:start` leaves
+            // the drain empty and `on_demand` None, so this whole block is
+            // inert and the reduction batch below is byte-identical. This
+            // adds an inert branch to the NON-daemon drive loop; it does NOT
+            // touch the daemon serve loop (`run_until_signal`).
+            for req in dreamvm_bif_erlang::drain_net_kernel_start_requests(&net_kernel_start_queue)
+            {
+                if on_demand.is_some() {
+                    // Already distributed: the intercept's whereis guard
+                    // normally returns already_started synchronously; this is
+                    // a belt-and-braces race guard so the caller never hangs.
+                    let _ = req.reply.send(Err("already_started".to_owned()));
+                    continue;
+                }
+                match handle.block_on(bring_up_on_demand_dist(&mut scheduler, &req, &handle)) {
+                    Ok((dist, pid)) => {
+                        on_demand = Some(dist);
+                        let _ = req.reply.send(Ok(pid));
+                    }
+                    Err(e) => {
+                        let _ = req.reply.send(Err(e));
+                    }
+                }
+            }
+            if let Some(dist) = on_demand.as_mut() {
+                handle.block_on(serve_on_demand_dist_step(dist, &mut scheduler));
+            }
+            for _ in 0..1024 {
                 if stop_drive.load(Ordering::Relaxed) {
                     finish(None);
                     return;
                 }
-                // Teardown phase: apply kernel env hooks once, then deliver
-                // shutdown signals to app masters.  Hooks run before
-                // `begin_shutdown_drain` so `shutdown_func` fires first (OTP
-                // `application_controller:terminate/2` order) and the
-                // effective deadline is published before the outer async
-                // waiter reads it.
-                if begin_teardown_drive.load(Ordering::Relaxed) && !teardown_started {
-                    let mut effective_ms = shutdown_time_ms;
-                    scheduler.apply_kernel_shutdown_hooks(&mut effective_ms);
-                    // Publish the (possibly overridden) deadline so the async
-                    // waiter can enforce it.  Use `u64::MAX - 1` to distinguish
-                    // "infinity explicitly confirmed" from "not yet written".
-                    let published = effective_ms.unwrap_or(u64::MAX - 1);
-                    effective_timeout_ms_drive.store(published, Ordering::Release);
-                    scheduler.begin_shutdown_drain();
-                    // Serving steal-ON gate observability: report the cross-scheduler
-                    // migration total since boot at wind-down. Emitted ONLY under the
-                    // `DREAM_SERVING_STEAL=on` measurement mode at N>1 -- the default
-                    // (steal-off) serving path keeps its shutdown output byte-identical
-                    // to the pre-flip shipped behaviour. This is the authoritative
-                    // gate-(c) signal for the +S serving saturation run: a nonzero
-                    // count proves work actually migrated off the boot scheduler (the
-                    // seam was exercised). Off the hot path (fires once, at teardown).
-                    // See `docs/perf/experiments/serving-multisched-stall.md`.
-                    if n > 1 && serving_steal_enabled() {
-                        // GATE-CAPTURE: this measurement line MUST reach the gate's
-                        // captured log. On the serve-loop / `--sys-config` / endpoint
-                        // boot path the daemon's fd 1 is reopened (embedded-OTP io-tree
-                        // / discard sink), so a `daemon_note!` = `println!` to stdout is
-                        // LOST even under a `> log 2>&1` redirect. Route it through
-                        // `tracing::info!` instead: the subscriber writes to the
-                        // `DREAM_LOG_FILE` file sink directly (opened in Rust, not fd 1),
-                        // so the gate's `parse_migration_count` has a line to read and
-                        // the non-vacuous-log tripwire passes on a clean run. `info`-gated
-                        // (the gate sets `DREAM_LOG=info`); silent for a normal daemon.
-                        // See `serving_saturation_steal_on.rs` + the stall doc's
-                        // "KNOWN GATE-USABILITY DEFECT".
-                        tracing::info!(
-                            "dreamvm daemon: scheduler wind-down: {} schedulers, \
-                             {} cross-scheduler migrations since boot",
-                            n,
-                            scheduler.migration_count()
-                        );
-                    }
-                    teardown_started = true;
-                }
-                // Drain pending `net_kernel:start` requests (usually empty --
-                // one Mutex lock + mem::take of an empty Vec) and, once active,
-                // drive one distribution serving step. None-guarded by
-                // construction: code that never calls `net_kernel:start` leaves
-                // the drain empty and `on_demand` None, so this whole block is
-                // inert and the reduction batch below is byte-identical. This
-                // adds an inert branch to the NON-daemon drive loop; it does NOT
-                // touch the daemon serve loop (`run_until_signal`).
-                for req in dreamvm_bif_erlang::drain_net_kernel_start_requests(
-                    &net_kernel_start_queue,
-                ) {
-                    if on_demand.is_some() {
-                        // Already distributed: the intercept's whereis guard
-                        // normally returns already_started synchronously; this is
-                        // a belt-and-braces race guard so the caller never hangs.
-                        let _ = req.reply.send(Err("already_started".to_owned()));
-                        continue;
-                    }
-                    match handle.block_on(bring_up_on_demand_dist(
-                        &mut scheduler,
-                        &req,
-                        &handle,
-                    )) {
-                        Ok((dist, pid)) => {
-                            on_demand = Some(dist);
-                            let _ = req.reply.send(Ok(pid));
+                match scheduler.run_one() {
+                    RunResult::Drained => {
+                        // Pool empty: if we are in the teardown phase,
+                        // all application processes have exited or parked.
+                        // Teardown is complete.
+                        if teardown_started {
+                            finish(None);
+                            return;
                         }
-                        Err(e) => {
-                            let _ = req.reply.send(Err(e));
-                        }
+                        // Idle with live work parked (e.g. a process blocked
+                        // in `receive` awaiting a socket packet): PARK instead
+                        // of busy-respinning the outer loop. Without this the
+                        // primary drive thread pegs its core at 100% spinning
+                        // `run_one`, starving the tokio reader tasks that read
+                        // bytes off sockets and push them into the
+                        // socket-delivery channel -- so under load the kex
+                        // packet never lands in the channel and the ssh
+                        // handshake stalls until the connect timeout.
+                        //
+                        // Park for I/O with a 10 ms cap, mirroring the sibling
+                        // drive loop's `park_for_io_public(10)` on Drained. The
+                        // park now selects on `socket_delivery_notify` (the arm
+                        // wired into `do_park_for_io`), so a reader pushing a
+                        // delivery wakes it promptly and the next `run_one`
+                        // drains it. The 10 ms cap bounds re-checking
+                        // `stop`/`begin_teardown` (so SIGTERM teardown stays
+                        // responsive even when a long receive-timer is pending)
+                        // and bounds receive-timer firing: `run_one` calls
+                        // `expire_timers` at slot entry, so a `receive ... after
+                        // T` fires within 10 ms of T -- the same precision the
+                        // sibling loop already accepts. We deliberately do NOT
+                        // use the unbounded timer-park here: a fully-idle node
+                        // with a multi-second timer must still observe an
+                        // external `stop` within the cap, which an unbounded
+                        // timer-park (deaf to the stop flag) would not.
+                        scheduler.park_for_io_public(10);
+                        break;
                     }
-                }
-                if let Some(dist) = on_demand.as_mut() {
-                    handle.block_on(serve_on_demand_dist_step(dist, &mut scheduler));
-                }
-                for _ in 0..1024 {
-                    if stop_drive.load(Ordering::Relaxed) {
-                        finish(None);
+                    RunResult::NodeTerminated(reason) => {
+                        // Operational notice: an app crash triggered node
+                        // termination.  Route through daemon_enote! so
+                        // shell mode stays quiet by default (recoverable
+                        // via DREAM_LOG=info); daemon operators see it on
+                        // stderr as before.  OTP's erl prints nothing for
+                        // this event on the interactive tty.
+                        daemon_enote!("dreamvm daemon: node terminated: {reason:?}");
+                        finish(Some(1));
                         return;
                     }
-                    match scheduler.run_one() {
-                        RunResult::Drained => {
-                            // Pool empty: if we are in the teardown phase,
-                            // all application processes have exited or parked.
-                            // Teardown is complete.
-                            if teardown_started {
-                                finish(None);
-                                return;
-                            }
-                            // Idle with live work parked (e.g. a process blocked
-                            // in `receive` awaiting a socket packet): PARK instead
-                            // of busy-respinning the outer loop. Without this the
-                            // primary drive thread pegs its core at 100% spinning
-                            // `run_one`, starving the tokio reader tasks that read
-                            // bytes off sockets and push them into the
-                            // socket-delivery channel -- so under load the kex
-                            // packet never lands in the channel and the ssh
-                            // handshake stalls until the connect timeout.
-                            //
-                            // Park for I/O with a 10 ms cap, mirroring the sibling
-                            // drive loop's `park_for_io_public(10)` on Drained. The
-                            // park now selects on `socket_delivery_notify` (the arm
-                            // wired into `do_park_for_io`), so a reader pushing a
-                            // delivery wakes it promptly and the next `run_one`
-                            // drains it. The 10 ms cap bounds re-checking
-                            // `stop`/`begin_teardown` (so SIGTERM teardown stays
-                            // responsive even when a long receive-timer is pending)
-                            // and bounds receive-timer firing: `run_one` calls
-                            // `expire_timers` at slot entry, so a `receive ... after
-                            // T` fires within 10 ms of T -- the same precision the
-                            // sibling loop already accepts. We deliberately do NOT
-                            // use the unbounded timer-park here: a fully-idle node
-                            // with a multi-second timer must still observe an
-                            // external `stop` within the cap, which an unbounded
-                            // timer-park (deaf to the stop flag) would not.
-                            scheduler.park_for_io_public(10);
-                            break;
-                        }
-                        RunResult::NodeTerminated(reason) => {
-                            // Operational notice: an app crash triggered node
-                            // termination.  Route through daemon_enote! so
-                            // shell mode stays quiet by default (recoverable
-                            // via DREAM_LOG=info); daemon operators see it on
-                            // stderr as before.  OTP's erl prints nothing for
-                            // this event on the interactive tty.
-                            daemon_enote!("dreamvm daemon: node terminated: {reason:?}");
-                            finish(Some(1));
-                            return;
-                        }
-                        RunResult::HaltRequested(code) => {
-                            let os_code = halt_code_for_exit(code);
-                            // Shell mode: `q().` halts on every clean exit;
-                            // OTP's erl prints nothing here.
-                            daemon_enote!(
-                                "dreamvm daemon: halt requested (init exit code={code}, os={os_code})"
-                            );
-                            finish(Some(os_code as i32));
-                            return;
-                        }
-                        _ => {}
+                    RunResult::HaltRequested(code) => {
+                        let os_code = halt_code_for_exit(code);
+                        // Shell mode: `q().` halts on every clean exit;
+                        // OTP's erl prints nothing here.
+                        daemon_enote!(
+                            "dreamvm daemon: halt requested (init exit code={code}, os={os_code})"
+                        );
+                        finish(Some(os_code as i32));
+                        return;
                     }
+                    _ => {}
                 }
             }
-        })
-        .expect("spawn scheduler drive thread");
+        }
+    };
 
     // Multi-scheduler R6: spawn one OS thread per SIBLING scheduler (none at
     // N=1). Each runs a minimal run_one loop, entered into the same tokio
@@ -8628,113 +8576,141 @@ async fn drive_scheduler_until_signal(
         })
         .collect();
 
-    // Wake on either a shutdown signal OR the drive thread finishing on
-    // its own. The second arm covers `RunResult::HaltRequested` (the
-    // shell's `q().` -> `init:stop/0` path) and `NodeTerminated`: without
-    // it, a halt left the process alive until an external SIGTERM arrived
-    // -- the REPL printed "halt requested" and hung. OTP correspondence:
-    // `init:stop/0` terminates the emulator without any external signal.
-    let shutdown_signal = tokio::select! {
-        _ = shutdown_signals.recv() => true,
-        _ = async {
-            loop {
-                if drive_done.load(Ordering::Acquire) {
+    let stop_shutdown = Arc::clone(&stop);
+    let shutdown_task = tokio::spawn(async move {
+        let mut shutdown_signals = shutdown_signals;
+
+        // Wake on either a shutdown signal OR the scheduler loop finishing on
+        // its own. The second arm covers `RunResult::HaltRequested` (the
+        // shell's `q().` -> `init:stop/0` path) and `NodeTerminated`: without
+        // it, a halt left the process alive until an external SIGTERM arrived
+        // -- the REPL printed "halt requested" and hung. OTP correspondence:
+        // `init:stop/0` terminates the emulator without any external signal.
+        let shutdown_signal = tokio::select! {
+            _ = shutdown_signals.recv() => true,
+            _ = async {
+                loop {
+                    if drive_done.load(Ordering::Acquire) {
+                        break;
+                    }
+                    tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+                }
+            } => false,
+        };
+        if shutdown_signal {
+            arm_forced_shutdown_signal(shutdown_signals);
+        }
+
+        // Drain pre-step: emit STOPPING=1 on $NOTIFY_SOCKET so systemd records the
+        // pre-stop state before the -shutdown_time grace period begins.  No-op when
+        // NOTIFY_SOCKET is unset (not under systemd).
+        sd_notify_stopping();
+
+        // Signal the scheduler loop to begin the teardown drain phase.
+        begin_teardown.store(true, Ordering::Relaxed);
+
+        // Wait for the scheduler loop to complete the teardown drain, bounded by
+        // the effective deadline (CLI `-shutdown_time` or kernel env
+        // `shutdown_timeout`, whichever the drive thread publishes first).
+        //
+        // OTP reference: `init.erl:shutdown_timer/1` reads the `-shutdown_time`
+        // flag (defaulting to `infinity` when absent) and delivers `{Timer, timeout}`
+        // to force-kill apps that did not respond to the shutdown signal in time.
+        // When unset we wait indefinitely (matching the OTP `infinity` default).
+
+        // Poll briefly for the scheduler loop to publish its effective deadline (set
+        // inside `apply_kernel_shutdown_hooks`).  In practice this is
+        // near-instantaneous; the poll is a backstop for the tiny window where
+        // the async side wakes before the scheduler loop has written it.
+        //
+        // Use `tokio::time::sleep(...).await` rather than `std::thread::sleep` so
+        // we yield cooperatively back to the tokio runtime instead of blocking the
+        // worker thread for the whole sleep interval.
+        let effective_deadline_ms: Option<u64> = {
+            let mut published = u64::MAX;
+            for _ in 0..100 {
+                published = effective_timeout_ms.load(Ordering::Acquire);
+                if published != u64::MAX {
                     break;
                 }
-                tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             }
-        } => false,
-    };
-    if shutdown_signal {
-        arm_forced_shutdown_signal(shutdown_signals);
-    }
-
-    // Drain pre-step: emit STOPPING=1 on $NOTIFY_SOCKET so systemd records the
-    // pre-stop state before the -shutdown_time grace period begins.  No-op when
-    // NOTIFY_SOCKET is unset (not under systemd).
-    sd_notify_stopping();
-
-    // Signal the drive thread to begin the teardown drain phase.
-    begin_teardown.store(true, Ordering::Relaxed);
-
-    // Wait for the drive thread to complete the teardown drain, bounded by
-    // the effective deadline (CLI `-shutdown_time` or kernel env
-    // `shutdown_timeout`, whichever the drive thread publishes first).
-    //
-    // OTP reference: `init.erl:shutdown_timer/1` reads the `-shutdown_time`
-    // flag (defaulting to `infinity` when absent) and delivers `{Timer, timeout}`
-    // to force-kill apps that did not respond to the shutdown signal in time.
-    // When unset we wait indefinitely (matching the OTP `infinity` default).
-
-    // Poll briefly for the drive thread to publish its effective deadline (set
-    // inside `apply_kernel_shutdown_hooks`).  In practice this is
-    // near-instantaneous; the poll is a backstop for the tiny window where
-    // the async side wakes before the drive thread has written it.
-    //
-    // Use `tokio::time::sleep(...).await` rather than `std::thread::sleep` so
-    // we yield cooperatively back to the tokio runtime instead of blocking the
-    // worker thread for the whole sleep interval.
-    let effective_deadline_ms: Option<u64> = {
-        let mut published = u64::MAX;
-        for _ in 0..100 {
-            published = effective_timeout_ms.load(Ordering::Acquire);
-            if published != u64::MAX {
-                break;
+            // `u64::MAX` = not yet written (the loop has not hit teardown yet,
+            // unlikely given signal ordering, so fall back to CLI value).
+            // `u64::MAX - 1` = "infinity" (no deadline from either source).
+            match published {
+                u64::MAX => shutdown_time_ms,
+                x if x == u64::MAX - 1 => None,
+                x => Some(x),
             }
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-        }
-        // `u64::MAX` = not yet written (drive thread hasn't hit teardown yet,
-        // unlikely given signal ordering, so fall back to CLI value).
-        // `u64::MAX - 1` = "infinity" (no deadline from either source).
-        match published {
-            u64::MAX => shutdown_time_ms,
-            x if x == u64::MAX - 1 => None,
-            x => Some(x),
-        }
-    };
-    let timeout_ms = effective_deadline_ms.unwrap_or(0);
-    if timeout_ms > 0 {
-        let deadline = tokio::time::Duration::from_millis(timeout_ms);
-        let timed_out = tokio::time::timeout(deadline, async {
-            // Poll for the drive thread to finish. We can't join a std::thread
-            // from async context without blocking, so poll at low frequency --
-            // teardown is not latency-critical.
-            loop {
-                if drive_done.load(Ordering::Acquire) {
-                    break;
+        };
+        let timeout_ms = effective_deadline_ms.unwrap_or(0);
+        if timeout_ms > 0 {
+            let deadline = tokio::time::Duration::from_millis(timeout_ms);
+            let timed_out = tokio::time::timeout(deadline, async {
+                // Poll for the scheduler loop to finish. The coordinator runs on
+                // a Tokio worker while that loop owns the node thread.
+                loop {
+                    if drive_done.load(Ordering::Acquire) {
+                        break;
+                    }
+                    tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
                 }
-                tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await;
+            })
+            .await;
 
-        if timed_out.is_err() {
-            // Deadline expired before the drain completed -- force-stop the
-            // drive thread and proceed to hard exit, matching OTP's
-            // `{init, shutdown_timeout}` behaviour (`init.erl:1049`).
-            tracing::warn!(
-                shutdown_time_ms = timeout_ms,
-                "shutdown_time deadline expired; forcing hard exit \
+            if timed_out.is_err() {
+                // Deadline expired before the drain completed -- force-stop the
+                // scheduler loop and proceed to hard exit, matching OTP's
+                // `{init, shutdown_timeout}` behaviour (`init.erl:1049`).
+                tracing::warn!(
+                    shutdown_time_ms = timeout_ms,
+                    "shutdown_time deadline expired; forcing hard exit \
                  (applications did not stop within {}ms)",
-                timeout_ms
-            );
-            stop.store(true, Ordering::Relaxed);
-        }
-    } else {
-        // No deadline: wait for the drive thread to finish the teardown drain.
-        // This matches OTP's `infinity` default for `-shutdown_time`.
-        loop {
-            if drive_done.load(Ordering::Acquire) {
-                break;
-            }
-            tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
-        }
-    }
+                    timeout_ms
+                );
+                stop_shutdown.store(true, Ordering::Relaxed);
 
-    // Detach the drive thread rather than join. A blocked scheduler
-    // (e.g. a wedged BIF) must not hang shutdown; the process exit
-    // reaps the thread cleanly.
-    drop(drive_handle);
+                // A responsive scheduler observes `stop` on its next slot and
+                // unwinds on this same thread. A BIF wedged inside one slot cannot
+                // do that. The old split-thread lifecycle detached that scheduler
+                // and let return-from-main reap it; now the scheduler thread owns
+                // the whole node lifecycle, so preserve the hard-deadline contract
+                // explicitly after a short unwind allowance.
+                for _ in 0..100 {
+                    if drive_done.load(Ordering::Acquire) {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+                if !drive_done.load(Ordering::Acquire) {
+                    daemon_enote!(
+                        "dreamvm daemon: scheduler did not stop after shutdown deadline; forcing exit"
+                    );
+                    dreamvm_bif_erlang::prim_tty::force_restore_tty();
+                    std::process::exit(EXIT_SUCCESS as i32);
+                }
+            }
+        } else {
+            // No deadline: wait for the scheduler loop to finish the teardown drain.
+            // This matches OTP's `infinity` default for `-shutdown_time`.
+            loop {
+                if drive_done.load(Ordering::Acquire) {
+                    break;
+                }
+                tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+            }
+        }
+    });
+
+    // The scheduler was constructed and booted on this thread. Keep it here for
+    // the serve phase while the task above handles signals and deadlines on a
+    // Tokio worker. When the loop returns, every fiber is dropped on the same
+    // thread that first polled it.
+    tokio::task::block_in_place(drive_scheduler);
+    shutdown_task
+        .await
+        .expect("scheduler shutdown coordinator task must not panic");
 
     // Wind the sibling drive threads down (R6, none at N=1) BEFORE the tokio
     // runtime is dropped at the end of this stack. Set `stop`, then poke every
@@ -8773,7 +8749,7 @@ async fn drive_scheduler_until_signal(
     // paths -- there `shim_siblings` was already wound down or never populated.
     shim_siblings.shutdown();
 
-    // Return the exit code recorded by the drive thread, or 0 for clean signal.
+    // Return the exit code recorded by the scheduler loop, or 0 for clean signal.
     let stored = halt_code.load(Ordering::Relaxed);
     if stored == i32::MIN {
         EXIT_SUCCESS // clean SIGTERM/SIGINT
@@ -8941,16 +8917,6 @@ async fn run_until_signal(
     use dreamvm_sched::RunResult;
     use std::time::{Duration, Instant};
     use tokio::task::JoinHandle;
-
-    // ADR 0033: the DISTRIBUTED serve loop drives `run_one` under
-    // `block_in_place` from inside `runtime.block_on(run_node(..))`, which polls
-    // on the CALLING thread -- the same thread boot ran on. So this scheduler is
-    // already on its final thread and never relocates. Release the boot-phase
-    // fiber deferral (`run_node` arms it unconditionally, because it is armed
-    // before the dist/non-dist branch is taken): from here a fiber spawned at
-    // boot takes its first poll on this thread, which is also the thread that
-    // spawned and will drop it.
-    scheduler.claim_fiber_home_thread();
 
     // Bound the number of reduction slots driven per loop iteration so the dist
     // poll + shutdown check stay responsive even under a busy BEAM workload. A
@@ -11808,6 +11774,25 @@ mod tests {
     use super::*;
     use dreamvm_distribution::PeerVerifyMode;
 
+    /// Test-only native child used to prove that synchronous boot actions drive
+    /// fiber bodies, rather than merely receiving the daemon's old pre-move
+    /// acknowledgement. The first receive acknowledges init; consuming the
+    /// message then lets the body exit normally so BEAM can observe `DOWN`.
+    struct BootActionFiber;
+
+    impl dreamvm_host_runtime::NativeFiber for BootActionFiber {
+        fn run(
+            fiber: &mut dreamvm_host_runtime::Fiber<'_>,
+            _node: dreamvm_host_runtime::Node,
+            _init_args: erly_etf::Term,
+        ) -> Result<(), dreamvm_process::ExitReason> {
+            let _ = fiber.recv::<erly_symbols::Atom>();
+            Ok(())
+        }
+    }
+
+    dreamvm_host_runtime::register_native_fiber!(boot_action_fiber, BootActionFiber);
+
     /// Serialises the process-global `std::panic::set_hook` swap so P6 hook tests
     /// do not race each other (the hook is process-wide).
     static PANIC_HOOK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -11828,6 +11813,47 @@ mod tests {
         );
         assert!(implicit_otp_source(&minimal).is_none());
         assert!(!minimal.has_elixir());
+    }
+
+    #[test]
+    fn synchronous_boot_action_can_wait_for_a_native_fiber_body() {
+        let mut args = bare_daemon_args();
+        args.beam_env = BeamEnvMode::Empty;
+        args.erl_flags = vec![
+            "-noshell".to_owned(),
+            "-eval".to_owned(),
+            concat!(
+                "{ok,Pid}=dreamvm:spawn_native(boot_action_fiber,[],boot_action_fiber),",
+                "Ref=erlang:monitor(process,Pid),",
+                "Pid ! finish,",
+                "receive {'DOWN',Ref,process,Pid,normal} -> halt(0) ",
+                "after 1000 -> halt(17) end."
+            )
+            .to_owned(),
+        ];
+
+        let mut config = VmConfig::default();
+        config.scheduler.scheduler_count = Some(1);
+        let bundle = crate::compiled_runtime_bundle(
+            dreamvm_code_server::RuntimeProfile::Elixir,
+            dreamvm_code_server::ApplicationBundle::empty(),
+        )
+        .expect("the default CLI test binary carries the OTP runtime");
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test runtime builds");
+        let panic_backend_slot = Arc::new(std::sync::OnceLock::new());
+
+        let result =
+            run_node_on_scheduler_thread(runtime, args, config, None, panic_backend_slot, bundle)
+                .expect("node boot must succeed");
+
+        assert_eq!(
+            result, 0,
+            "boot action timed out waiting for the native fiber body"
+        );
     }
 
     #[test]

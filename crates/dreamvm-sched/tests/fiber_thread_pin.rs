@@ -5,11 +5,10 @@
 //! hard-asserts every later poll lands there -- the machine-checkable invariant
 //! that licenses the fiber crate's one `unsafe impl Send`. R5 pins a fiber to a
 //! *`Scheduler`*, which is the same claim ONLY IF a `Scheduler` never changes OS
-//! thread. The dist-less daemon breaks that: it drives boot slots inline on the
-//! `block_on` thread and then moves the whole `Scheduler` BY VALUE onto the
-//! `dreamvm-scheduler` thread (`daemon_cmd.rs`, `drive_scheduler_until_signal`).
-//! A fiber spawned during boot therefore pinned to the boot thread and was
-//! resumed from the run-loop thread for the rest of its life.
+//! thread. The dist-less daemon once broke that by driving boot on one thread
+//! and moving the scheduler to another. The CLI now owns the whole lifecycle on
+//! one thread; these tests preserve the relocation guard for any embedding host
+//! that deliberately makes such a move.
 //!
 //! These two tests are the relocation, reproduced against the REAL scheduler:
 //!

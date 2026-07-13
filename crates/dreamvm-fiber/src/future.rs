@@ -13,15 +13,14 @@
 //!    - The R5 non-stealable pin keeps a fiber-carrying process on its owning
 //!      scheduler: the fiber pin joins the scheduler-bound-I/O pin at BOTH
 //!      migration exits (`grant_migration` pull + `try_push_rebalance` push).
-//!    - `Scheduler::set_defer_fiber_polls` keeps that scheduler-affinity from
-//!      diverging from THREAD-affinity. R5 pins a fiber to a *`Scheduler`*,
-//!      which is the same claim only if a `Scheduler` never changes OS thread
-//!      -- and the daemon's does (it drives boot inline on the `block_on`
-//!      thread, then moves the scheduler by value onto `dreamvm-scheduler`).
-//!      A host that relocates its scheduler defers fiber polling until it is
-//!      on its final thread, so the FIRST poll -- and therefore the pin --
-//!      lands there. An un-started coroutine has an empty stack, so the move
-//!      itself is trivially safe.
+//!    - `Scheduler::set_defer_fiber_polls` protects an embedding host that must
+//!      relocate an unstarted scheduler. R5 pins a fiber to a *`Scheduler`*,
+//!      which is the same claim only if that scheduler never changes OS thread.
+//!      A relocating host defers fiber polling until the final thread, so the
+//!      FIRST poll -- and therefore the pin -- lands there. An un-started
+//!      coroutine has an empty stack, so the move itself is trivially safe. The
+//!      CLI daemon does not relocate: it constructs, boots, drives, and drops
+//!      each primary scheduler on one dedicated OS thread.
 //! 2. **Drops happen on the pinned thread.** Exits route through the owning
 //!    scheduler's drain (`exit_process` runs under that scheduler's
 //!    `&mut`); the VM-halt teardown is the one documented exception, after
@@ -186,14 +185,11 @@ impl FiberFuture {
             // crate's ONE `unsafe impl Send` (ADR 0033 invariant 1). A
             // wrong-thread poll resumes a coroutine stack whose live values were
             // never checked for `Send` -- and if it is compiled out, it does so
-            // SILENTLY in release. A loud abort is strictly better. (E5 Stage 2
-            // found the real breach this way: a fiber spawned during daemon BOOT
-            // took its first poll on the boot thread and pinned there, then the
-            // run loop polled it from the scheduler thread forever after. Fixed
-            // by `Scheduler::set_defer_fiber_polls` -- the boot phase no longer
-            // polls fibers at all, so the first poll lands on the scheduler's
-            // final thread. This assert is the net under that mechanism, and
-            // `dreamvm-sched`'s `fiber_thread_pin` tests hold both ends of it.)
+            // SILENTLY in release. A loud abort is strictly better. E5 Stage 2
+            // found the real breach this way. The daemon now keeps boot and
+            // serving on one thread; explicit scheduler relocators use
+            // `set_defer_fiber_polls`. `dreamvm-sched`'s `fiber_thread_pin`
+            // tests hold both ends of the invariant.
             Some(pinned) => assert!(
                 pinned == here,
                 "fiber '{}' {} on thread {:?} but is pinned to {:?} -- an R5 \
