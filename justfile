@@ -243,6 +243,7 @@ acceptance: _acceptance-runtime
     # Daemon-spawn / OTP-oracle tests: gated #[ignore] in default cargo test to avoid
     # parallel-load flakes; run serially here under their own --test-threads=1.
     cargo test -p dreamvm-cli --test dream_build_application_bundle -- --ignored --test-threads=1
+    cargo test -p dreamvm-cli --test dream_build_child_tools -- --ignored --test-threads=1
     cargo test -p dreamvm-cli --test dream_build_mix_producer -- --ignored --test-threads=1
     cargo test -p dreamvm-cli --test dream_build_beam_projects -- --ignored --test-threads=1
     cargo test -p dreamvm-cli --test dream_build_runtime_profiles -- --ignored --test-threads=1

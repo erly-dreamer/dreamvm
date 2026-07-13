@@ -1476,9 +1476,9 @@ fn compatibility_launchers_match_the_pinned_tools() {
 
 /// A distributable application is one executable, not a directory full of
 /// handwritten wrappers. BEAM code must still be able to find and launch the
-/// language-tool entry points supplied by that executable. This covers
-/// `System.cmd("mix", ...)`, Mix tasks such as `deps.partition`, and project
-/// aliases or dependencies that spawn an Elixir tool as a child process.
+/// language-tool entry points supplied by that executable. This smoke test
+/// covers command discovery; `dream_build_child_tools` exercises a generated
+/// application's Mix alias and real child project work.
 #[cfg(unix)]
 #[test]
 #[ignore = "boots nested Elixir/Mix runtimes; run as a strict compatibility check"]

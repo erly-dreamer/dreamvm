@@ -85,6 +85,22 @@ invalidation path for Mix recompilation and Phoenix code reload.
 Owner: mixed-language assembly and code loading in the
 [interop backlog](../process/backlog.md#1-the-interop-buildout).
 
+### Non-interactive standard input is reported as EOF
+
+The no-TTY `dreamvm_user_io` server writes output but answers every input
+request with `eof`; it does not read the process's standard-input pipe. This
+breaks programs that use `-noshell` without `-noinput`, including piped escripts
+and Mix's OS-partition dependency compiler. Each `deps.partition` worker starts
+an input watchdog with `IO.gets/1`, sees the false EOF, and halts before it can
+connect to the parent compiler.
+
+Evidence: a generated application running `mix deps.compile --force` with two
+fresh local path dependencies and
+`MIX_OS_DEPS_COMPILE_PARTITION_COUNT=2` starts both partition workers, then the
+parent reports that neither connected. The alias child test in
+`dream_build_child_tools` covers the working child-tool routing independently.
+Owner: non-interactive kernel I/O in `dreamvm-cli` and `dreamvm-sched`.
+
 ### Callback-requested hibernation is unavailable
 
 Native services support idle `hibernate_after`, but a callback cannot return
