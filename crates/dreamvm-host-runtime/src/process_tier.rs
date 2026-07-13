@@ -54,14 +54,16 @@ use dreamvm_fiber::{
 };
 
 use crate::node::SpawnProcessError;
-use dreamvm_messaging::{Delivery, classify};
+use dreamvm_messaging::{Delivery, ProcessEffectError, ProcessMonitor, classify};
 use dreamvm_nif::{Decode, Encode, OwnedTerm};
-use dreamvm_node_substrate::{HostOp, HostOpSender};
+use dreamvm_node_substrate::{
+    HostMonitorTarget, HostOp, HostOpSender, ProcessEffectAck, ProcessEffectOutcome,
+};
 use dreamvm_process::{ExitReason, SpawnOpts};
 use dreamvm_rust_process::{RustProcess, spawn_rust_process};
 use dreamvm_sched::{ChildSpawnError, Scheduler, SpawnChildFactory};
-use dreamvm_term::{OffHeapTerm, Term};
-use erly_symbols::{Atom, Pid as ErlPid};
+use dreamvm_term::{OffHeapTerm, Term, next_ref_counter, ref_counter_words};
+use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -211,6 +213,12 @@ impl RustProcess for TaskBridge {
     }
 }
 
+fn fresh_monitor_ref(node: &Atom) -> ErlRef {
+    let (low, high) = ref_counter_words(next_ref_counter());
+    ErlRef::new(node.clone(), 0, &[low, high, 0])
+        .expect("fresh process monitor ref uses valid words")
+}
+
 // ---------------------------------------------------------------------------
 // The async ctx
 // ---------------------------------------------------------------------------
@@ -224,6 +232,7 @@ pub struct AsyncCtx {
     pid: ErlPid,
     inbound: UnboundedReceiver<Term>,
     ack: AckLatch,
+    host_op_tx: HostOpSender,
 }
 
 impl AsyncCtx {
@@ -236,6 +245,68 @@ impl AsyncCtx {
     /// [`recv`](Self::recv) before doing its work). Idempotent.
     pub fn ready(&mut self) {
         self.ack.fire(InitAck::Ready);
+    }
+
+    /// Establish a bidirectional link to a local process.
+    pub async fn link(&mut self, target: ErlPid) -> Result<(), ProcessEffectError> {
+        if target.node() != self.pid.node() {
+            return Err(ProcessEffectError::RemoteUnsupported);
+        }
+        let (ack, rx) = ProcessEffectAck::channel();
+        self.host_op_tx
+            .send(HostOp::Link {
+                from: self.pid.clone(),
+                to: target,
+                ack: Some(ack),
+            })
+            .map_err(|_| ProcessEffectError::RuntimeStopped)?;
+        match rx.await.map_err(|_| ProcessEffectError::RuntimeStopped)?? {
+            ProcessEffectOutcome::Done => Ok(()),
+            ProcessEffectOutcome::Demonitored(_) => unreachable!("link returned demonitor result"),
+        }
+    }
+
+    /// Monitor a local process. A dead target still returns a handle and queues
+    /// an immediate `Delivery::Down` with reason `noproc`, matching BEAM.
+    pub async fn monitor(&mut self, target: ErlPid) -> Result<ProcessMonitor, ProcessEffectError> {
+        if target.node() != self.pid.node() {
+            return Err(ProcessEffectError::RemoteUnsupported);
+        }
+        let reference = fresh_monitor_ref(self.pid.node());
+        let (ack, rx) = ProcessEffectAck::channel();
+        self.host_op_tx
+            .send(HostOp::Monitor {
+                from: self.pid.clone(),
+                target: HostMonitorTarget::Pid(target),
+                ref_: reference.clone(),
+                ack: Some(ack),
+            })
+            .map_err(|_| ProcessEffectError::RuntimeStopped)?;
+        match rx.await.map_err(|_| ProcessEffectError::RuntimeStopped)?? {
+            ProcessEffectOutcome::Done => Ok(ProcessMonitor::new(reference)),
+            ProcessEffectOutcome::Demonitored(_) => {
+                unreachable!("monitor returned demonitor result")
+            }
+        }
+    }
+
+    /// Remove a monitor, returning whether it was still active.
+    pub async fn demonitor(
+        &mut self,
+        monitor: &ProcessMonitor,
+    ) -> Result<bool, ProcessEffectError> {
+        let (ack, rx) = ProcessEffectAck::channel();
+        self.host_op_tx
+            .send(HostOp::Demonitor {
+                from: self.pid.clone(),
+                ref_: monitor.as_ref().clone(),
+                ack: Some(ack),
+            })
+            .map_err(|_| ProcessEffectError::RuntimeStopped)?;
+        match rx.await.map_err(|_| ProcessEffectError::RuntimeStopped)?? {
+            ProcessEffectOutcome::Demonitored(active) => Ok(active),
+            ProcessEffectOutcome::Done => unreachable!("demonitor returned generic result"),
+        }
     }
 
     /// Await the next message, classified into a typed [`Delivery`]. The first
@@ -287,6 +358,7 @@ pub struct ThreadCtx {
     pid: ErlPid,
     inbound: StdReceiver<Term>,
     ack: AckLatch,
+    host_op_tx: HostOpSender,
 }
 
 impl ThreadCtx {
@@ -298,6 +370,73 @@ impl ThreadCtx {
     /// Explicitly ack init success for a loop-less body. Idempotent.
     pub fn ready(&mut self) {
         self.ack.fire(InitAck::Ready);
+    }
+
+    /// Establish a bidirectional link to a local process.
+    pub fn link(&mut self, target: ErlPid) -> Result<(), ProcessEffectError> {
+        if target.node() != self.pid.node() {
+            return Err(ProcessEffectError::RemoteUnsupported);
+        }
+        let (ack, rx) = ProcessEffectAck::channel();
+        self.host_op_tx
+            .send(HostOp::Link {
+                from: self.pid.clone(),
+                to: target,
+                ack: Some(ack),
+            })
+            .map_err(|_| ProcessEffectError::RuntimeStopped)?;
+        match rx
+            .blocking_recv()
+            .map_err(|_| ProcessEffectError::RuntimeStopped)??
+        {
+            ProcessEffectOutcome::Done => Ok(()),
+            ProcessEffectOutcome::Demonitored(_) => unreachable!("link returned demonitor result"),
+        }
+    }
+
+    /// Monitor a local process.
+    pub fn monitor(&mut self, target: ErlPid) -> Result<ProcessMonitor, ProcessEffectError> {
+        if target.node() != self.pid.node() {
+            return Err(ProcessEffectError::RemoteUnsupported);
+        }
+        let reference = fresh_monitor_ref(self.pid.node());
+        let (ack, rx) = ProcessEffectAck::channel();
+        self.host_op_tx
+            .send(HostOp::Monitor {
+                from: self.pid.clone(),
+                target: HostMonitorTarget::Pid(target),
+                ref_: reference.clone(),
+                ack: Some(ack),
+            })
+            .map_err(|_| ProcessEffectError::RuntimeStopped)?;
+        match rx
+            .blocking_recv()
+            .map_err(|_| ProcessEffectError::RuntimeStopped)??
+        {
+            ProcessEffectOutcome::Done => Ok(ProcessMonitor::new(reference)),
+            ProcessEffectOutcome::Demonitored(_) => {
+                unreachable!("monitor returned demonitor result")
+            }
+        }
+    }
+
+    /// Remove a monitor, returning whether it was still active.
+    pub fn demonitor(&mut self, monitor: &ProcessMonitor) -> Result<bool, ProcessEffectError> {
+        let (ack, rx) = ProcessEffectAck::channel();
+        self.host_op_tx
+            .send(HostOp::Demonitor {
+                from: self.pid.clone(),
+                ref_: monitor.as_ref().clone(),
+                ack: Some(ack),
+            })
+            .map_err(|_| ProcessEffectError::RuntimeStopped)?;
+        match rx
+            .blocking_recv()
+            .map_err(|_| ProcessEffectError::RuntimeStopped)??
+        {
+            ProcessEffectOutcome::Demonitored(active) => Ok(active),
+            ProcessEffectOutcome::Done => unreachable!("demonitor returned generic result"),
+        }
     }
 
     /// Block until the next message, classified into a typed [`Delivery`]. The
@@ -757,6 +896,7 @@ pub(crate) fn async_spawn_factory(
                 pid: pid.clone(),
                 inbound: inbound_rx,
                 ack: latch.clone(),
+                host_op_tx: host_op_tx.clone(),
             };
             let fut = body(ctx);
             // The drive task rides the VM's own runtime (Handle::current() resolves
@@ -837,6 +977,7 @@ pub(crate) fn thread_spawn_factory(
                 pid: pid.clone(),
                 inbound: inbound_rx,
                 ack: latch.clone(),
+                host_op_tx: host_op_tx.clone(),
             };
             let service = name.as_str().to_owned();
             let thread_pid = pid.clone();

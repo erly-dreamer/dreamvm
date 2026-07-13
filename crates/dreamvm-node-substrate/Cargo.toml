@@ -14,6 +14,7 @@ dreamvm-process    = { path = "../dreamvm-process" }
 # with the typed dreamvm_bif_traits structs (the shared home both this off-VM
 # surface and the on-scheduler Env surface can name). Downward edge.
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
+dreamvm-messaging = { path = "../dreamvm-messaging" }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 erly-node-substrate = { workspace = true }
 erly-symbols        = { workspace = true }

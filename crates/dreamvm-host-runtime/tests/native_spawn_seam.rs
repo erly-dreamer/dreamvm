@@ -471,7 +471,6 @@ fn spawn_native_seam_starts_a_registered_linked_callable_rust_fiber() {
         .expect("client alive")
         .status = ProcessStatus::Waiting;
     let mref = ErlRef::new(atom(NODE), 0, &[9, 0, 0]).expect("ref");
-
     let envelope = DreamTerm::tuple(vec![
         DreamTerm::atom(atom("$gen_call")),
         DreamTerm::tuple(vec![
@@ -481,7 +480,7 @@ fn spawn_native_seam_starts_a_registered_linked_callable_rust_fiber() {
         DreamTerm::atom(atom("ping")),
     ]);
     assert!(
-        sched.process_table_mut().send(&pid, envelope),
+        sched.process_table_mut().deliver_routed(&pid, envelope),
         "the fiber takes a gen_call"
     );
 

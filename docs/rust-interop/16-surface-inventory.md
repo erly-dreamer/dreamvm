@@ -46,7 +46,7 @@ additive). Erlang-visible names are `dreamvm*` by the naming law.
 | `dreamvm_native:get_state/1` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_native:get_state/2` | `experimental` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface -- `dreamvm-native` (145 items, 12 modules)
+## The Rust SDK surface -- `dreamvm-native` (149 items, 12 modules)
 
 `dreamvm-native` assembles its author surface from re-exports, so the
 crate an item comes FROM is the subsystem that owns it. Doc-hidden
@@ -54,7 +54,7 @@ macro plumbing is not part of this inventory.
 
 **The prelude is exactly the union of the non-internal modules -- a checked
 law, not a convention.** `use dreamvm_native::prelude::*` names the
-111 ordinary author items below. Internal modules remain available
+115 ordinary author items below. Internal modules remain available
 through explicit imports. `cargo xtask surface-inventory` fails if either set
 drifts.
 
@@ -83,7 +83,7 @@ drifts.
 | `TermBuilder` | `dreamvm-nif` |
 | `TermRef` | `dreamvm-nif` |
 
-### `dreamvm_native::messaging` -- tier `experimental` (9 items)
+### `dreamvm_native::messaging` -- tier `experimental` (11 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -92,6 +92,8 @@ drifts.
 | `DestError` | `dreamvm-messaging` |
 | `IntoDest` | `dreamvm-messaging` |
 | `OffHeapTerm` | `dreamvm-messaging` |
+| `ProcessEffectError` | `dreamvm-messaging` |
+| `ProcessMonitor` | `dreamvm-messaging` |
 | `ReplyError` | `dreamvm-messaging` |
 | `ReplyTo` | `dreamvm-messaging` |
 | `Request` | `dreamvm-messaging` |
@@ -136,7 +138,7 @@ drifts.
 | `RuntimeProfile` | `dreamvm-host-runtime` |
 | `ShutdownOutcome` | `dreamvm-host-runtime` |
 
-### `dreamvm_native::process` -- tier `experimental` (47 items)
+### `dreamvm_native::process` -- tier `experimental` (49 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -167,7 +169,9 @@ drifts.
 | `NodeName` | `erly-symbols` |
 | `Pid` | `erly-symbols` |
 | `Port` | `erly-symbols` |
+| `ProcessEffectError` | `dreamvm-host-runtime` |
 | `ProcessHandle` | `dreamvm-host-runtime` |
+| `ProcessMonitor` | `dreamvm-host-runtime` |
 | `ProcessSpec` | `dreamvm-host-runtime` |
 | `RecvTimeout` | `dreamvm-host-runtime` |
 | `Ref` | `erly-symbols` |

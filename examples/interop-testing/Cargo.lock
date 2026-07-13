@@ -1367,6 +1367,7 @@ dependencies = [
  "dreamvm-atom-table",
  "dreamvm-bif-traits",
  "dreamvm-etf",
+ "dreamvm-messaging",
  "dreamvm-process",
  "dreamvm-term",
  "erly-etf",

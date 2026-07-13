@@ -190,7 +190,8 @@ pub mod messaging {
     //! [`NodeDest`](crate::process::NodeDest) values instead.
     pub use dreamvm_messaging::traits::Request;
     pub use dreamvm_messaging::{
-        Delivery, Dest, DestError, IntoDest, OffHeapTerm, ReplyError, ReplyTo, classify,
+        Delivery, Dest, DestError, IntoDest, OffHeapTerm, ProcessEffectError, ProcessMonitor,
+        ReplyError, ReplyTo, classify,
     };
     pub use dreamvm_nif_derive::NativeRequest as Request;
 }
@@ -358,9 +359,9 @@ pub mod process {
     pub use dreamvm_host_runtime::{
         AsyncCtx, AutoShutdown, CallError, Child, ChildType, EvalDispatchError, ExitReason,
         ExitReasonExt, HandleCall, IntoNodeDest, Modules, NoMessage, Node, NodeDest, NodeDestError,
-        ProcessHandle, ProcessSpec, RecvTimeout, ResolveError, RestartStrategy, RestartType,
-        SendError, Shutdown, SpawnError, SpawnProcessError, SpecError, SupervisorSpec, ThreadCtx,
-        TypedAction, TypedCallReply, TypedGenServer, calls,
+        ProcessEffectError, ProcessHandle, ProcessMonitor, ProcessSpec, RecvTimeout, ResolveError,
+        RestartStrategy, RestartType, SendError, Shutdown, SpawnError, SpawnProcessError,
+        SpecError, SupervisorSpec, ThreadCtx, TypedAction, TypedCallReply, TypedGenServer, calls,
     };
     #[cfg(feature = "beam")]
     pub use dreamvm_host_runtime::{EvalError, NativeFiber, register_native_fiber};
@@ -532,7 +533,8 @@ pub mod prelude {
     pub use crate::interception::register_nif_interception;
     pub use crate::introspection::{IntrospectionError, MemoryStats, ProcessSummary};
     pub use crate::messaging::{
-        Delivery, Dest, DestError, IntoDest, OffHeapTerm, ReplyError, ReplyTo, Request, classify,
+        Delivery, Dest, DestError, IntoDest, OffHeapTerm, ProcessEffectError, ProcessMonitor,
+        ReplyError, ReplyTo, Request, classify,
     };
     pub use crate::process::{
         AsyncCtx, Atom, AutoShutdown, CallError, Child, ChildType, Deadline, EtfTerm,

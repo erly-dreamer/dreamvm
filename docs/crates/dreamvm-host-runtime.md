@@ -145,6 +145,14 @@ thread bodies acknowledge initialization with `ready()` or their first
 receive; fibers use the corresponding receive handshake. A failed or timed-out
 initialization fails the spawn rather than leaving an unowned process behind.
 
+`AsyncCtx`, `ThreadCtx`, and `Fiber` expose the same local-pid lifecycle
+operations: `link`, `monitor`, and `demonitor`. Async operations are awaited;
+thread and fiber operations follow their homes' blocking-looking style. A link
+to a missing pid returns `ProcessEffectError::NoProcess`. Monitoring a missing
+pid succeeds and queues the usual `Delivery::Down` with reason `noproc`.
+`demonitor` returns whether the monitor was still active. Remote standalone
+lifecycle effects and `unlink` are not exposed yet.
+
 Process bodies return `Result<(), ExitReason>`. Panics are caught at native
 process boundaries and become abnormal exits. Thread homes fail with
 `PoolSaturated` when the configured ceiling is full; they do not queue an

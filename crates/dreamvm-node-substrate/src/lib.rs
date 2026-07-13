@@ -55,10 +55,11 @@ use erly_node_substrate::{
 };
 use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
 
+pub use dreamvm_messaging::ProcessEffectError;
 pub use eval::{EvalDispatchError, EvalHandle, EvalPending};
 pub use host_op::{
-    HostOp, HostOpSendError, HostOpSender, MonitorTarget as HostMonitorTarget, QuiescenceAck,
-    SendDest, SpawnReplyResponse,
+    HostOp, HostOpSendError, HostOpSender, MonitorTarget as HostMonitorTarget, ProcessEffectAck,
+    ProcessEffectOutcome, QuiescenceAck, SendDest, SpawnReplyResponse,
 };
 pub use native_callback::{
     NativeApplyPending, NativeCallbackError, NativeCallbackHandle,
@@ -441,26 +442,39 @@ impl NodeSubstrate for DreamSubstrateTx {
             from,
             target: host_target,
             ref_: ref_.clone(),
+            ack: None,
         })?;
         Ok(ref_)
     }
 
     fn demonitor(&mut self, from: Pid, ref_: Ref) -> Result<(), Self::Error> {
-        self.push(HostOp::Demonitor { from, ref_ })
+        self.push(HostOp::Demonitor {
+            from,
+            ref_,
+            ack: None,
+        })
     }
 
     fn link(&mut self, from: Pid, to: LinkTarget) -> Result<(), Self::Error> {
         let to = match to {
             LinkTarget::LocalPid(pid) | LinkTarget::RemotePid(pid) => pid,
         };
-        self.push(HostOp::Link { from, to })
+        self.push(HostOp::Link {
+            from,
+            to,
+            ack: None,
+        })
     }
 
     fn unlink(&mut self, from: Pid, to: LinkTarget) -> Result<(), Self::Error> {
         let to = match to {
             LinkTarget::LocalPid(pid) | LinkTarget::RemotePid(pid) => pid,
         };
-        self.push(HostOp::Unlink { from, to })
+        self.push(HostOp::Unlink {
+            from,
+            to,
+            ack: None,
+        })
     }
 
     fn exit(&mut self, to: Pid, reason: EtfTerm) -> Result<(), Self::Error> {

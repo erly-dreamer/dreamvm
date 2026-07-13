@@ -5546,6 +5546,39 @@ impl ProcessTable {
         }
     }
 
+    /// Deliver `{'DOWN', Ref, process, Pid, noproc}` for a monitor whose local
+    /// pid target was already gone when the monitor was established.
+    pub fn deliver_immediate_pid_down(
+        &mut self,
+        observer_pid: &ErlPid,
+        monitor_ref: &ErlRef,
+        target_pid: &ErlPid,
+    ) {
+        let noproc = erly_symbols::Atom::from_utf8(b"noproc").expect("static atom");
+        let reason = Term::atom_indexed(AtomIndex::pack(noproc, 0, 0));
+        let object = Term::pid(dreamvm_term::Pid::new(target_pid.clone()));
+        let down = crate::signal_queue::down_message_with_object(
+            monitor_ref,
+            object,
+            reason,
+            &self.atom_table,
+        );
+        let trace_receive = if let Some(observer) = self.processes.get_mut(observer_pid) {
+            let trace = observer.flags.trace_flags != 0;
+            observer.push_with_token(down.clone(), None);
+            if observer.wake_eligible() {
+                observer.status = ProcessStatus::Runnable;
+                self.pending_wakeups.push(observer_pid.clone());
+            }
+            trace
+        } else {
+            false
+        };
+        if trace_receive {
+            self.trace_message_enqueued(observer_pid, &down);
+        }
+    }
+
     /// Deliver a `badsig` exit signal from a port to its connected (owner)
     /// process.
     ///

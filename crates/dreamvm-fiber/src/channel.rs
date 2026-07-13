@@ -12,6 +12,7 @@
 use std::cell::RefCell;
 
 use dreamvm_term::{OffHeapTerm, Pid, Ref, Term};
+use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 
 /// What the parked verb's completion delivers INTO a resume: the payload the
 /// scheduler resolved on the fiber's behalf while it was parked.
@@ -33,6 +34,10 @@ pub enum Resume {
     /// parked one slot -- the honest first-cut latency of routing effects
     /// through the ambient channel rather than a captured ingress sender.
     EffectDone,
+    /// A lifecycle target did not exist when the effect was applied.
+    EffectNoProcess,
+    /// A demonitor completed; `true` means the monitor was active.
+    Demonitored(bool),
     /// A `self_pid` query resolved: the fiber's own pid, which the poller knows
     /// (it polls by pid). Cached on the `Fiber` after the first query.
     SelfPid(Pid),
@@ -110,6 +115,23 @@ pub enum Desire {
         dest: Term,
         /// The already-encoded message term.
         msg: Term,
+    },
+    /// Establish a bidirectional link to a local pid.
+    Link {
+        /// The local peer pid.
+        target: ErlPid,
+    },
+    /// Establish a process monitor under an already-minted ref.
+    Monitor {
+        /// The local target pid.
+        target: ErlPid,
+        /// The monitor ref minted by the fiber.
+        ref_: ErlRef,
+    },
+    /// Remove a process monitor.
+    Demonitor {
+        /// The monitor ref to remove.
+        ref_: ErlRef,
     },
     /// `call`: the gen_call client wire-out + reply await, resolved
     /// scheduler-side. The poller mints a monitor ref, monitors `server`, sends

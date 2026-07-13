@@ -12,7 +12,8 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_error::MailboxAwait;
 use dreamvm_fiber::{Desire, FiberFuture, Resume};
 use dreamvm_node_substrate::{
-    EvalHandle, EvalPending, HostMonitorTarget, HostOp, SendDest, SubstrateQuery,
+    EvalHandle, EvalPending, HostMonitorTarget, HostOp, ProcessEffectError, ProcessEffectOutcome,
+    SendDest, SubstrateQuery,
 };
 use dreamvm_process::signal_queue::{Signal, down_message_with_object};
 use dreamvm_process::{
@@ -355,34 +356,84 @@ impl ProcessKernel {
                     reason.map_or(ExitReason::Normal, ExitReason::from_exit_term),
                 );
             }
-            HostOp::Monitor { from, target, ref_ } => match target {
-                HostMonitorTarget::Pid(pid) if pid.node() == self.table.local_node() => {
-                    self.table.monitor(&from, &pid, ref_);
-                }
-                HostMonitorTarget::Name(name) => {
-                    let name = AtomIndex::pack(name, 0, 0);
-                    if !self.table.monitor_by_name(&from, &name, ref_.clone()) {
-                        self.table
-                            .deliver_immediate_named_down(&from, &ref_, &name, "noproc");
+            HostOp::Monitor {
+                from,
+                target,
+                ref_,
+                ack,
+            } => {
+                let outcome = if !self.table.is_alive(&from) {
+                    Err(ProcessEffectError::ProcessGone)
+                } else {
+                    match target {
+                        HostMonitorTarget::Pid(pid) if pid.node() == self.table.local_node() => {
+                            if self.table.monitor(&from, &pid, ref_.clone()).is_none() {
+                                self.table.deliver_immediate_pid_down(&from, &ref_, &pid);
+                            }
+                            Ok(ProcessEffectOutcome::Done)
+                        }
+                        HostMonitorTarget::Name(name) => {
+                            let name = AtomIndex::pack(name, 0, 0);
+                            if !self.table.monitor_by_name(&from, &name, ref_.clone()) {
+                                self.table
+                                    .deliver_immediate_named_down(&from, &ref_, &name, "noproc");
+                            }
+                            Ok(ProcessEffectOutcome::Done)
+                        }
+                        HostMonitorTarget::Pid(_) => Err(ProcessEffectError::RemoteUnsupported),
                     }
+                };
+                if let Some(ack) = ack {
+                    ack.complete(outcome);
                 }
-                HostMonitorTarget::Pid(_) => {}
-            },
-            HostOp::Demonitor { from, ref_ } => {
+            }
+            HostOp::Demonitor { from, ref_, ack } => {
+                if !self.table.is_alive(&from) {
+                    if let Some(ack) = ack {
+                        ack.complete(Err(ProcessEffectError::ProcessGone));
+                    }
+                    return;
+                }
                 let target = self
                     .table
                     .get(&from)
                     .and_then(|process| process.rare_opt()?.monitors_out.get(&ref_).cloned());
+                let active = target.is_some();
                 if let Some(target) = target {
                     self.table
                         .demonitor(&from, &target, &dreamvm_process::MonitorRef(ref_), false);
                 }
+                if let Some(ack) = ack {
+                    ack.complete(Ok(ProcessEffectOutcome::Demonitored(active)));
+                }
             }
-            HostOp::Link { from, to } => {
-                self.table.link(&from, &to);
+            HostOp::Link { from, to, ack } => {
+                let outcome = if !self.table.is_alive(&from) {
+                    Err(ProcessEffectError::ProcessGone)
+                } else if to.node() != self.table.local_node() {
+                    Err(ProcessEffectError::RemoteUnsupported)
+                } else if self.table.link(&from, &to) {
+                    Ok(ProcessEffectOutcome::Done)
+                } else {
+                    Err(ProcessEffectError::NoProcess)
+                };
+                if let Some(ack) = ack {
+                    ack.complete(outcome);
+                }
             }
-            HostOp::Unlink { from, to } => {
-                self.table.unlink(&from, &to);
+            HostOp::Unlink { from, to, ack } => {
+                let outcome = if !self.table.is_alive(&from) {
+                    Err(ProcessEffectError::ProcessGone)
+                } else if to.node() != self.table.local_node() {
+                    Err(ProcessEffectError::RemoteUnsupported)
+                } else if self.table.unlink(&from, &to) {
+                    Ok(ProcessEffectOutcome::Done)
+                } else {
+                    Err(ProcessEffectError::NoProcess)
+                };
+                if let Some(ack) = ack {
+                    ack.complete(outcome);
+                }
             }
             HostOp::Exit { to, reason } => {
                 if let Some(process) = self.table.get_mut(&to) {
@@ -702,6 +753,45 @@ impl ProcessKernel {
                             let _ = self.table.deliver_send(&pid, &dest, &msg, true);
                             let fiber = self.fibers.get_mut(&pid).expect("pending fiber exists");
                             fiber.resume = Resume::EffectDone;
+                            NativeFiberPark::Ready
+                        }
+                        Desire::Link { target } => {
+                            let resume = if self.table.link(&pid, &target) {
+                                Resume::EffectDone
+                            } else {
+                                Resume::EffectNoProcess
+                            };
+                            self.fibers
+                                .get_mut(&pid)
+                                .expect("pending fiber exists")
+                                .resume = resume;
+                            NativeFiberPark::Ready
+                        }
+                        Desire::Monitor { target, ref_ } => {
+                            if self.table.monitor(&pid, &target, ref_.clone()).is_none() {
+                                self.table.deliver_immediate_pid_down(&pid, &ref_, &target);
+                            }
+                            self.fibers
+                                .get_mut(&pid)
+                                .expect("pending fiber exists")
+                                .resume = Resume::EffectDone;
+                            NativeFiberPark::Ready
+                        }
+                        Desire::Demonitor { ref_ } => {
+                            let target = self.table.get(&pid).and_then(|process| {
+                                process
+                                    .rare_opt()
+                                    .and_then(|rare| rare.monitors_out.get(&ref_).cloned())
+                            });
+                            let active = target.is_some();
+                            if let Some(target) = target {
+                                self.table
+                                    .demonitor(&pid, &target, &MonitorRef(ref_), false);
+                            }
+                            self.fibers
+                                .get_mut(&pid)
+                                .expect("pending fiber exists")
+                                .resume = Resume::Demonitored(active);
                             NativeFiberPark::Ready
                         }
                         Desire::GenCall {

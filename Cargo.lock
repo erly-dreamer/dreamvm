@@ -2110,6 +2110,7 @@ dependencies = [
  "dreamvm-bif-traits",
  "dreamvm-etf",
  "dreamvm-mailbox",
+ "dreamvm-messaging",
  "dreamvm-process",
  "dreamvm-resources",
  "dreamvm-sched",

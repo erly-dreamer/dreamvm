@@ -282,6 +282,10 @@ pub enum FiberPark {
 pub enum FiberDeliver {
     /// A `send` completed (`Resume::EffectDone`).
     EffectDone,
+    /// A lifecycle target was absent (`Resume::EffectNoProcess`).
+    EffectNoProcess,
+    /// A demonitor completed and reports whether it was active.
+    Demonitored(bool),
     /// A `self_pid` query resolved to this pid (`Resume::SelfPid`).
     SelfPid(ErlPid),
     /// A `call`'s server was not a monitorable local process

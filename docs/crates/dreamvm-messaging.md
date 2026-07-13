@@ -37,6 +37,9 @@ composing them into the messaging layer every service tier wraps.
 - [`gen_call_send`] -- the internal gen_call CLIENT wire helper the
   tiers wrap. Mints the correlation ref, emits the `$gen_call`
   request, and hands back the refs to await on.
+- [`ProcessMonitor`] and [`ProcessEffectError`] -- the monitor handle and
+  shared error vocabulary used by fiber, async, and thread process homes for
+  standalone links and monitors.
 
 ## Two design laws (load-bearing)
 

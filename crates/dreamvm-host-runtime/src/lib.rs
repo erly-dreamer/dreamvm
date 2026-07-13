@@ -208,6 +208,7 @@ pub use process_tier::{
 };
 // Re-export the process `ExitReason` a tier body returns (`Result<(), ExitReason>`),
 // so authors reach it (and `ExitReasonExt`'s ergonomic constructors) from here.
+pub use dreamvm_messaging::{ProcessEffectError, ProcessMonitor};
 pub use dreamvm_process::ExitReason;
 // Re-export the io sink trait + decoded request enum so consumers can supply a
 // device backend (ADR 0015 C8). `IoSink` is the renderer the io device hands

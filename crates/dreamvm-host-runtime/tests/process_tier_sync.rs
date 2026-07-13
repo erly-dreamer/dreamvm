@@ -318,6 +318,79 @@ fn trapping_fiber_receives_a_linked_native_process_exit() {
     drop(vm);
 }
 
+#[test]
+fn fiber_context_links_monitors_and_demonitors_live_processes() {
+    let vm = booted_vm();
+    let node = vm.node().clone();
+    let (cancel_release_tx, cancel_release_rx) = channel::<()>();
+    let cancelled = node
+        .spawn_process(ProcessSpec::thread(
+            atom("fiber_cancel_target"),
+            move |mut ctx| {
+                ctx.ready();
+                cancel_release_rx.recv().ok();
+                Err(ExitReason::shutdown("cancelled".to_owned()))
+            },
+        ))
+        .expect("spawn demonitor target");
+    let (watched_release_tx, watched_release_rx) = channel::<()>();
+    let watched = node
+        .spawn_process(ProcessSpec::thread(
+            atom("fiber_watch_target"),
+            move |mut ctx| {
+                ctx.ready();
+                watched_release_rx.recv().ok();
+                Err(ExitReason::shutdown("watched".to_owned()))
+            },
+        ))
+        .expect("spawn watched target");
+
+    let cancelled_pid = cancelled.pid().clone();
+    let watched_pid = watched.pid().clone();
+    let (armed_tx, armed_rx) = channel::<()>();
+    let (seen_tx, seen_rx) = channel::<()>();
+    let observer = ProcessSpec::fiber(atom("fiber_lifecycle_observer"), move |fiber| {
+        let cancelled = fiber.monitor(cancelled_pid).expect("monitor live target");
+        assert!(
+            fiber
+                .demonitor(&cancelled)
+                .expect("demonitor active monitor")
+        );
+        assert!(!fiber.demonitor(&cancelled).expect("repeat demonitor"));
+        fiber.link(watched_pid.clone()).expect("link live target");
+        let watched = fiber.monitor(watched_pid).expect("monitor linked target");
+        armed_tx.send(()).expect("report effects armed");
+
+        let mut exit = false;
+        let mut down = false;
+        while !(exit && down) {
+            match fiber.recv::<i64>() {
+                Delivery::Exit { .. } => exit = true,
+                Delivery::Down { mref, .. } => {
+                    assert_eq!(mref, *watched.as_ref());
+                    down = true;
+                }
+                _ => {}
+            }
+        }
+        seen_tx.send(()).expect("report lifecycle deliveries");
+        Ok(())
+    })
+    .trap_exit(true);
+    node.spawn_process(observer).expect("spawn lifecycle fiber");
+    armed_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("fiber armed lifecycle effects");
+    cancel_release_tx
+        .send(())
+        .expect("release demonitored target");
+    watched_release_tx.send(()).expect("release watched target");
+    seen_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("fiber receives EXIT and DOWN");
+    drop(vm);
+}
+
 // ===========================================================================
 // A fiber name collision fails the spawn loudly (the OTP {already_started, Pid}
 // posture), BEFORE depositing a second fiber.

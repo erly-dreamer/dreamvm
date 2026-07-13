@@ -103,11 +103,11 @@ Owner: callback-to-BEAM effects in the
 
 ### The process-home effect surfaces are incomplete
 
-Fibers provide receive, sleep, self, send, call, multi-call, and PG monitoring.
-They do not yet expose eval, standalone links or process monitoring,
-demonitoring, or native timer verbs. Async and thread contexts expose self and
-receive; they use a captured `Node` for calls and replies, but likewise have no
-standalone lifecycle effects.
+All three process homes provide local-pid `link`, `monitor`, and `demonitor`.
+They do not yet expose `unlink`, remote standalone lifecycle effects, eval,
+node monitoring, or native timer verbs. Async and thread contexts otherwise
+expose self and receive and use a captured `Node` for calls and replies. Fibers
+also provide sleep, send, call, multi-call, and PG monitoring.
 
 Evidence: `dreamvm-fiber::handle`, `AsyncCtx`, `ThreadCtx`, and `Node` enumerate
 the current effect surfaces. Owner: native process homes in the

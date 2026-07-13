@@ -13,10 +13,11 @@
 //! direct process-table access: each effect method records a [`Desire`] and
 //! yields, then the scheduler performs the effect while it owns the process.
 //! The current surface provides [`self_pid`](Fiber::self_pid),
-//! [`send`](Fiber::send), [`call`](Fiber::call),
+//! [`send`](Fiber::send), [`link`](Fiber::link),
+//! [`monitor`](Fiber::monitor), [`demonitor`](Fiber::demonitor), [`call`](Fiber::call),
 //! [`multi_call`](Fiber::multi_call), and [`pg_monitor`](Fiber::pg_monitor).
-//! Eval, standalone monitoring, demonitoring, and native timer methods are not
-//! implemented yet; `docs/rust-interop/known-issues.md` tracks that gap. A
+//! Eval, unlink, remote standalone lifecycle effects, and native timer methods
+//! are not implemented yet; `docs/rust-interop/known-issues.md` tracks that gap. A
 //! fiber replies through a captured `Node` with `ReplyTo::reply_via` today.
 //!
 //! Receive methods classify with this fiber's kernel-event mask. Once
@@ -32,7 +33,10 @@
 
 use corosensei::Yielder;
 use dreamvm_error::Exception;
-use dreamvm_messaging::{Delivery, Dest, IntoDest, KernelMask, Request, classify_with_kernel};
+use dreamvm_messaging::{
+    Delivery, Dest, IntoDest, KernelMask, ProcessEffectError, ProcessMonitor, Request,
+    classify_with_kernel,
+};
 use dreamvm_nif::{Decode, Encode, TermRef, encode_owned_to_term};
 use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
 use erly_symbols::{Pid, Ref};
@@ -330,6 +334,54 @@ impl<'y> Fiber<'y> {
         match channel::take_resume() {
             Resume::EffectDone => Ok(()),
             other => unreachable!("send resumed with {other:?}, expected EffectDone"),
+        }
+    }
+
+    /// Establish a bidirectional link to a local process.
+    pub fn link(&mut self, target: Pid) -> Result<(), ProcessEffectError> {
+        let own = self.self_pid();
+        if target.node() != own.node() {
+            return Err(ProcessEffectError::RemoteUnsupported);
+        }
+        channel::record_desire(Desire::Link { target });
+        self.yielder.suspend(());
+        match channel::take_resume() {
+            Resume::EffectDone => Ok(()),
+            Resume::EffectNoProcess => Err(ProcessEffectError::NoProcess),
+            other => unreachable!("link resumed with {other:?}"),
+        }
+    }
+
+    /// Monitor a local process. A dead target produces an immediate
+    /// `Delivery::Down` with reason `noproc`.
+    pub fn monitor(&mut self, target: Pid) -> Result<ProcessMonitor, ProcessEffectError> {
+        let own = self.self_pid();
+        if target.node() != own.node() {
+            return Err(ProcessEffectError::RemoteUnsupported);
+        }
+        let (low, high) = dreamvm_term::ref_counter_words(dreamvm_term::next_ref_counter());
+        let reference = Ref::new(own.node().clone(), 0, &[low, high, 0])
+            .expect("fresh process monitor ref uses valid words");
+        channel::record_desire(Desire::Monitor {
+            target,
+            ref_: reference.clone(),
+        });
+        self.yielder.suspend(());
+        match channel::take_resume() {
+            Resume::EffectDone => Ok(ProcessMonitor::new(reference)),
+            other => unreachable!("monitor resumed with {other:?}"),
+        }
+    }
+
+    /// Remove a monitor, returning whether it was still active.
+    pub fn demonitor(&mut self, monitor: &ProcessMonitor) -> Result<bool, ProcessEffectError> {
+        channel::record_desire(Desire::Demonitor {
+            ref_: monitor.as_ref().clone(),
+        });
+        self.yielder.suspend(());
+        match channel::take_resume() {
+            Resume::Demonitored(active) => Ok(active),
+            other => unreachable!("demonitor resumed with {other:?}"),
         }
     }
 

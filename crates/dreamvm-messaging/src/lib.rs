@@ -17,6 +17,8 @@
 //! - [`Dest`] / [`IntoDest`] -- the full OTP destination grammar.
 //! - [`gen_call_send`] -- the internal gen_call CLIENT wire helper the tiers
 //!   wrap.
+//! - [`ProcessMonitor`] / [`ProcessEffectError`] -- the lifecycle vocabulary
+//!   shared by every application-facing process home.
 //!
 //! ## The owned-delivery invariant (load-bearing)
 //!
@@ -41,6 +43,7 @@ mod dest;
 mod env_import;
 mod gen_call;
 mod kernel;
+mod lifecycle;
 mod reply;
 mod request;
 
@@ -52,6 +55,7 @@ pub use dest::{Dest, DestError, IntoDest};
 pub use env_import::EnvImportHost;
 pub use gen_call::{GenCallError, GenCallRefs, gen_call_send};
 pub use kernel::{NodeDownReason, NodeInfo, NodeType};
+pub use lifecycle::{ProcessEffectError, ProcessMonitor};
 pub use reply::{ReplyError, ReplyHost, ReplyTo};
 pub use request::Request;
 

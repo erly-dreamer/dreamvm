@@ -1,0 +1,64 @@
+//! Typed process-lifecycle effects shared by native process homes.
+
+use erly_symbols::Ref;
+
+/// A monitor established by a native process.
+///
+/// The wrapper distinguishes lifecycle monitor handles from unrelated refs
+/// while remaining directly comparable with the ref carried by
+/// [`Delivery::Down`](crate::Delivery::Down).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ProcessMonitor(Ref);
+
+impl ProcessMonitor {
+    /// Wrap the canonical monitor ref minted by the runtime.
+    #[doc(hidden)]
+    pub fn new(reference: Ref) -> Self {
+        Self(reference)
+    }
+
+    /// The canonical ref carried by the matching `Delivery::Down`.
+    pub fn reference(&self) -> &Ref {
+        &self.0
+    }
+
+    /// Consume the handle and return its canonical ref.
+    #[doc(hidden)]
+    pub fn into_inner(self) -> Ref {
+        self.0
+    }
+}
+
+impl AsRef<Ref> for ProcessMonitor {
+    fn as_ref(&self) -> &Ref {
+        self.reference()
+    }
+}
+
+/// Why a native process lifecycle effect could not be applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessEffectError {
+    /// The calling process no longer exists in the runtime.
+    ProcessGone,
+    /// The target process did not exist when the effect was applied.
+    NoProcess,
+    /// This process home currently accepts local pids only for this effect.
+    RemoteUnsupported,
+    /// The runtime stopped before applying the queued effect.
+    RuntimeStopped,
+}
+
+impl std::fmt::Display for ProcessEffectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ProcessGone => f.write_str("the calling process no longer exists"),
+            Self::NoProcess => f.write_str("the target process does not exist"),
+            Self::RemoteUnsupported => {
+                f.write_str("remote standalone lifecycle effects are not supported yet")
+            }
+            Self::RuntimeStopped => f.write_str("the runtime stopped before applying the effect"),
+        }
+    }
+}
+
+impl std::error::Error for ProcessEffectError {}

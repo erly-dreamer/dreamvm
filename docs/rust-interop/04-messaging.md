@@ -299,11 +299,31 @@ Without `trap_exit(true)`, an abnormal linked exit stops the process. With it,
 the exit arrives as `Delivery::Exit`. Processes monitoring a native process
 receive the usual `DOWN` when it exits.
 
-The application-facing process contexts do not yet expose standalone
-`link`/`unlink` or `monitor`/`demonitor` operations. Fiber calls create and
-clean up their own monitor internally, but that monitor is not returned to the
-application. Track the remaining effect work in
-[Known issues](known-issues.md#the-process-home-effect-surfaces-are-incomplete).
+`AsyncCtx`, `ThreadCtx`, and `Fiber` can establish local-pid links and process
+monitors. Async operations are awaited; thread and fiber operations use their
+homes' blocking-looking style:
+
+```rust,ignore
+let monitor = ctx.monitor(worker_pid.clone()).await?;
+ctx.link(worker_pid).await?;
+
+match ctx.recv::<Message>().await {
+    Some(Delivery::Down { mref, reason, .. }) if mref == *monitor.reference() => {
+        handle_worker_down(reason);
+    }
+    _ => {}
+}
+```
+
+Linking a missing pid returns `ProcessEffectError::NoProcess`. Monitoring one
+still returns a `ProcessMonitor`, followed by the BEAM-compatible immediate
+`Delivery::Down` with reason `noproc`. `demonitor(&monitor)` is idempotent and
+returns whether the monitor was active. It does not flush an already queued
+`DOWN`.
+
+These standalone operations currently accept local pids only. Remote targets
+return `ProcessEffectError::RemoteUnsupported`; `unlink` is not exposed yet.
+Fiber calls continue to own and clean up their private call monitor.
 
 For supervision, restart policy, and exit reasons, continue with
 [Lifecycle and supervision](05-lifecycle.md).

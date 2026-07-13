@@ -11,7 +11,10 @@ use dreamvm_error::{Class as ExceptionClass, Exception, MailboxAwait};
 use dreamvm_fiber::{Desire, Resume};
 use dreamvm_interp::{LatencyPolicy, ProcessImpl, SchedulingPolicy, process_has_live_frame_in_old};
 use dreamvm_ir::DreamModule;
-use dreamvm_node_substrate::{HostMonitorTarget, HostOp, SendDest, SpawnReplyResponse};
+use dreamvm_node_substrate::{
+    HostMonitorTarget, HostOp, ProcessEffectAck, ProcessEffectError, ProcessEffectOutcome,
+    SendDest, SpawnReplyResponse,
+};
 use dreamvm_port::PortMessage;
 use dreamvm_process::signal_queue::{MonitorObject, Signal};
 use dreamvm_process::{
@@ -2613,21 +2616,50 @@ impl Scheduler {
                 self.table.exit_process(&pid, exit_reason);
             }
 
-            HostOp::Monitor { from, target, ref_ } => self.apply_host_monitor(from, target, ref_),
+            HostOp::Monitor {
+                from,
+                target,
+                ref_,
+                ack,
+            } => self.apply_host_monitor(from, target, ref_, ack),
 
-            HostOp::Demonitor { from, ref_ } => self.apply_host_demonitor(from, ref_),
+            HostOp::Demonitor { from, ref_, ack } => {
+                self.apply_host_demonitor(from, ref_, ack)
+            }
 
             // Link / unlink: the bidirectional local primitives. A remote `to`
             // (the pid carries a non-local node) is the dist link path; at N=1
             // file_server_2 only links node-local, so the local primitive is
             // the faithful mapping. (The dist link queue is the seam a host
             // needing cross-node links widens, parallel to `Send`'s remote arm.)
-            HostOp::Link { from, to } => {
-                self.table.link(&from, &to);
+            HostOp::Link { from, to, ack } => {
+                let outcome = if !self.table.is_alive(&from) {
+                    Err(ProcessEffectError::ProcessGone)
+                } else if to.node() != self.table.local_node() {
+                    Err(ProcessEffectError::RemoteUnsupported)
+                } else if self.table.link(&from, &to) {
+                    Ok(ProcessEffectOutcome::Done)
+                } else {
+                    Err(ProcessEffectError::NoProcess)
+                };
+                if let Some(ack) = ack {
+                    ack.complete(outcome);
+                }
             }
 
-            HostOp::Unlink { from, to } => {
-                self.table.unlink(&from, &to);
+            HostOp::Unlink { from, to, ack } => {
+                let outcome = if !self.table.is_alive(&from) {
+                    Err(ProcessEffectError::ProcessGone)
+                } else if to.node() != self.table.local_node() {
+                    Err(ProcessEffectError::RemoteUnsupported)
+                } else if self.table.unlink(&from, &to) {
+                    Ok(ProcessEffectOutcome::Done)
+                } else {
+                    Err(ProcessEffectError::NoProcess)
+                };
+                if let Some(ack) = ack {
+                    ack.complete(outcome);
+                }
             }
 
             // Deliver an exit SIGNAL to `to` (the `exit/2` path): push
@@ -3447,14 +3479,33 @@ impl Scheduler {
     }
 
     /// Apply a [`HostOp::Monitor`] (local primitive or remote dist queue).
-    fn apply_host_monitor(&mut self, from: ErlPid, target: HostMonitorTarget, ref_: ErlRef) {
+    fn apply_host_monitor(
+        &mut self,
+        from: ErlPid,
+        target: HostMonitorTarget,
+        ref_: ErlRef,
+        ack: Option<ProcessEffectAck>,
+    ) {
+        if !self.table.is_alive(&from) {
+            if let Some(ack) = ack {
+                ack.complete(Err(ProcessEffectError::ProcessGone));
+            }
+            return;
+        }
         match target {
             HostMonitorTarget::Pid(target_pid) => {
                 if target_pid.node() == self.table.local_node() {
                     // Local monitor: the Tx already minted `ref_` and returned
                     // it to the host; record the table-side bookkeeping under
                     // that exact ref.
-                    self.table.monitor(&from, &target_pid, ref_);
+                    if self
+                        .table
+                        .monitor(&from, &target_pid, ref_.clone())
+                        .is_none()
+                    {
+                        self.table
+                            .deliver_immediate_pid_down(&from, &ref_, &target_pid);
+                    }
                 } else {
                     // Remote target: route onto the existing dist-monitor queue
                     // the daemon flushes as DOP_MONITOR_P.
@@ -3486,6 +3537,9 @@ impl Scheduler {
                 }
             }
         }
+        if let Some(ack) = ack {
+            ack.complete(Ok(ProcessEffectOutcome::Done));
+        }
     }
 
     /// Apply a [`HostOp::Demonitor`].
@@ -3496,7 +3550,18 @@ impl Scheduler {
     /// observer no longer holds the ref (already demonitored / observer gone),
     /// it is a no-op locally. A ref minted on a remote node routes onto the
     /// dist-demonitor queue.
-    fn apply_host_demonitor(&mut self, from: ErlPid, ref_: ErlRef) {
+    fn apply_host_demonitor(
+        &mut self,
+        from: ErlPid,
+        ref_: ErlRef,
+        ack: Option<ProcessEffectAck>,
+    ) {
+        if !self.table.is_alive(&from) {
+            if let Some(ack) = ack {
+                ack.complete(Err(ProcessEffectError::ProcessGone));
+            }
+            return;
+        }
         // A remote-origin ref (minted on a peer) is a remote demonitor.
         if ref_.node() != self.table.local_node() {
             self.table
@@ -3512,17 +3577,24 @@ impl Scheduler {
                     ref_,
                     watched_name: None,
                 });
+            if let Some(ack) = ack {
+                ack.complete(Ok(ProcessEffectOutcome::Demonitored(true)));
+            }
             return;
         }
         let target = self.table.get(&from).and_then(|p| {
             p.rare_opt()
                 .and_then(|r| r.monitors_out.get(&ref_).cloned())
         });
+        let active = target.is_some();
         if let Some(target_pid) = target {
             // flush = false: the host issues a plain demonitor; the
             // flush-on-down semantics belong to the BEAM `demonitor/2` BIF.
             self.table
                 .demonitor(&from, &target_pid, &MonitorRef(ref_), false);
+        }
+        if let Some(ack) = ack {
+            ack.complete(Ok(ProcessEffectOutcome::Demonitored(active)));
         }
     }
 
@@ -4979,6 +5051,8 @@ impl Scheduler {
                 // A non-await effect resolved scheduler-side while the fiber
                 // parked one slot: resume with its outcome.
                 FiberDeliver::EffectDone => Resume::EffectDone,
+                FiberDeliver::EffectNoProcess => Resume::EffectNoProcess,
+                FiberDeliver::Demonitored(active) => Resume::Demonitored(active),
                 FiberDeliver::SelfPid(pid) => Resume::SelfPid(DreamPid::new(pid)),
                 FiberDeliver::CallNoProc => Resume::CallFailed(Term::atom(
                     erly_symbols::Atom::from_utf8(b"noproc").expect("static ascii atom"),
@@ -5143,6 +5217,39 @@ impl Scheduler {
                 let _ = self.table.deliver_send(pid, &dest, &msg, true);
                 if let Some(proc) = self.table.get_mut(pid) {
                     proc.set_fiber_park(FiberPark::Deliver(FiberDeliver::EffectDone));
+                }
+            }
+            Desire::Link { target } => {
+                let outcome = if self.table.link(pid, &target) {
+                    FiberDeliver::EffectDone
+                } else {
+                    FiberDeliver::EffectNoProcess
+                };
+                if let Some(proc) = self.table.get_mut(pid) {
+                    proc.set_fiber_park(FiberPark::Deliver(outcome));
+                }
+            }
+            Desire::Monitor { target, ref_ } => {
+                if self.table.monitor(pid, &target, ref_.clone()).is_none() {
+                    self.table.deliver_immediate_pid_down(pid, &ref_, &target);
+                }
+                if let Some(proc) = self.table.get_mut(pid) {
+                    proc.set_fiber_park(FiberPark::Deliver(FiberDeliver::EffectDone));
+                }
+            }
+            Desire::Demonitor { ref_ } => {
+                let target = self.table.get(pid).and_then(|process| {
+                    process
+                        .rare_opt()
+                        .and_then(|rare| rare.monitors_out.get(&ref_).cloned())
+                });
+                let active = target.is_some();
+                if let Some(target) = target {
+                    self.table
+                        .demonitor(pid, &target, &MonitorRef(ref_), false);
+                }
+                if let Some(proc) = self.table.get_mut(pid) {
+                    proc.set_fiber_park(FiberPark::Deliver(FiberDeliver::Demonitored(active)));
                 }
             }
             Desire::GenCall {

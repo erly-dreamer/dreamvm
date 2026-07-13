@@ -262,6 +262,85 @@ fn fiber_send_and_self_pid_effect_verbs() {
 }
 
 #[test]
+fn fiber_links_monitors_and_demonitors_processes() {
+    let (mut sched, sibling_mod) = build_fiber_sched();
+    let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
+    let cancelled_target = sched.process_table_mut().spawn(SpawnOpts::default());
+    let watched_target = sched.process_table_mut().spawn(SpawnOpts::default());
+
+    let cancelled_for_fiber = cancelled_target.clone();
+    let watched_for_fiber = watched_target.clone();
+    let body = move |fib: &mut Fiber| -> FiberOutcome {
+        let cancelled = fib
+            .monitor(cancelled_for_fiber)
+            .expect("monitor live target");
+        assert!(fib.demonitor(&cancelled).expect("demonitor active monitor"));
+        assert!(!fib.demonitor(&cancelled).expect("repeat demonitor"));
+        fib.link(watched_for_fiber.clone())
+            .expect("link live target");
+        let watched = fib
+            .monitor(watched_for_fiber)
+            .expect("monitor linked target");
+
+        let mut saw_exit = false;
+        let mut saw_down = false;
+        while !(saw_exit && saw_down) {
+            match fib.recv::<i64>() {
+                Delivery::Exit { .. } => saw_exit = true,
+                Delivery::Down { mref, .. } => {
+                    assert_eq!(mref, *watched.as_ref());
+                    saw_down = true;
+                }
+                _ => {}
+            }
+        }
+        Ok(normal_result_term())
+    };
+    let observer = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("lifecycle-effects"), body).expect("stack alloc"),
+    );
+    sched
+        .process_table_mut()
+        .get_mut(&observer)
+        .expect("observer exists")
+        .flags
+        .trap_exit = true;
+
+    for _ in 0..20_000 {
+        let _ = sched.run_one();
+        let armed = sched
+            .process_table()
+            .get(&observer)
+            .and_then(|process| process.rare_opt())
+            .is_some_and(|rare| rare.links.contains(&watched_target));
+        if armed {
+            break;
+        }
+    }
+    assert!(
+        sched
+            .process_table()
+            .get(&observer)
+            .and_then(|process| process.rare_opt())
+            .is_some_and(|rare| rare.links.contains(&watched_target)),
+        "fiber lifecycle effects must be armed before targets exit"
+    );
+    sched.process_table_mut().exit_process(
+        &cancelled_target,
+        ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("cancelled"))),
+    );
+    sched.process_table_mut().exit_process(
+        &watched_target,
+        ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("watched"))),
+    );
+
+    let (reason, _) = drive_until_exit(&mut sched, &observer, 200_000)
+        .expect("fiber receives linked EXIT and monitor DOWN");
+    assert_eq!(reason, ExitReason::Normal);
+}
+
+#[test]
 fn fiber_remote_send_uses_the_distribution_queue() {
     let (mut sched, sibling_mod) = build_fiber_sched();
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);

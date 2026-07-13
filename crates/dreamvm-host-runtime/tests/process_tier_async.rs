@@ -14,7 +14,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
     ExitReason, ExitReasonExt, ProcessSpec, SchedulerRuntime, SpawnProcessError,
 };
-use dreamvm_messaging::{Delivery, Request};
+use dreamvm_messaging::{Delivery, ProcessEffectError, Request};
 use dreamvm_nif::{Bytes, Decode, Encode};
 use dreamvm_sched::Scheduler;
 use erly_symbols::Atom;
@@ -222,6 +222,137 @@ fn trapping_peer_observes_a_linked_exit_as_delivery_exit() {
         "the trapping peer should see the {{shutdown, _}} reason, got {seen:?}"
     );
 
+    drop(vm);
+}
+
+#[test]
+fn async_context_links_monitors_and_demonitors_live_processes() {
+    let vm = booted_vm();
+    let node = vm.node().clone();
+
+    let (cancel_exit_tx, cancel_exit_rx) = tokio::sync::oneshot::channel::<()>();
+    let cancel_target = node
+        .spawn_process(ProcessSpec::async_task(
+            atom("cancel_target"),
+            move |mut ctx| async move {
+                ctx.ready();
+                let _ = cancel_exit_rx.await;
+                Err(ExitReason::shutdown("cancelled_target".to_owned()))
+            },
+        ))
+        .expect("spawn target for demonitor");
+
+    let (watched_exit_tx, watched_exit_rx) = tokio::sync::oneshot::channel::<()>();
+    let watched_target = node
+        .spawn_process(ProcessSpec::async_task(
+            atom("watched_target"),
+            move |mut ctx| async move {
+                ctx.ready();
+                let _ = watched_exit_rx.await;
+                Err(ExitReason::shutdown("watched_target".to_owned()))
+            },
+        ))
+        .expect("spawn linked and monitored target");
+
+    let (armed_tx, armed_rx) = std::sync::mpsc::channel::<()>();
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel::<(bool, bool)>();
+    let cancel_pid = cancel_target.pid().clone();
+    let watched_pid = watched_target.pid().clone();
+    let observer = ProcessSpec::async_task(atom("lifecycle_observer"), move |mut ctx| async move {
+        let cancelled = ctx.monitor(cancel_pid).await.expect("monitor live target");
+        assert!(
+            ctx.demonitor(&cancelled)
+                .await
+                .expect("demonitor live target"),
+            "the first demonitor reports an active monitor"
+        );
+        assert!(
+            !ctx.demonitor(&cancelled).await.expect("repeat demonitor"),
+            "demonitor is idempotent and reports an inactive monitor"
+        );
+
+        ctx.link(watched_pid.clone())
+            .await
+            .expect("link live target");
+        let watched = ctx
+            .monitor(watched_pid)
+            .await
+            .expect("monitor linked target");
+        ctx.ready();
+        armed_tx.send(()).expect("report lifecycle effects armed");
+
+        let mut saw_exit = false;
+        let mut saw_down = false;
+        while !(saw_exit && saw_down) {
+            match ctx.recv::<i64>().await {
+                Some(Delivery::Exit { .. }) => saw_exit = true,
+                Some(Delivery::Down { mref, .. }) => {
+                    assert_eq!(mref, *watched.as_ref());
+                    saw_down = true;
+                }
+                None => return Ok(()),
+                Some(_) => {}
+            }
+        }
+        seen_tx
+            .send((saw_exit, saw_down))
+            .expect("report deliveries");
+        Ok(())
+    })
+    .trap_exit(true);
+    node.spawn_process(observer)
+        .expect("spawn lifecycle observer");
+
+    armed_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("observer armed lifecycle effects");
+    cancel_exit_tx.send(()).expect("exit demonitored target");
+    watched_exit_tx.send(()).expect("exit watched target");
+    assert_eq!(
+        seen_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("observer receives EXIT and DOWN"),
+        (true, true)
+    );
+
+    drop(vm);
+}
+
+#[test]
+fn async_context_reports_dead_link_and_delivers_dead_monitor_down() {
+    let vm = booted_vm();
+    let node = vm.node().clone();
+    let absent = erly_symbols::Pid::new(atom(NODE), u32::MAX - 7, 0, 0);
+    let absent_for_body = absent.clone();
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel::<()>();
+
+    let observer =
+        ProcessSpec::async_task(atom("dead_target_observer"), move |mut ctx| async move {
+            assert_eq!(
+                ctx.link(absent_for_body.clone()).await,
+                Err(ProcessEffectError::NoProcess),
+                "link translates BEAM's noproc failure into a typed Rust error"
+            );
+            let monitor = ctx
+                .monitor(absent_for_body.clone())
+                .await
+                .expect("monitoring a dead pid still returns its ref");
+            match ctx.recv::<i64>().await {
+                Some(Delivery::Down { mref, pid, reason }) => {
+                    assert_eq!(mref, *monitor.as_ref());
+                    assert_eq!(pid, absent_for_body);
+                    assert!(format!("{:?}", reason.as_term()).contains("noproc"));
+                }
+                _ => panic!("dead target monitor must immediately deliver DOWN"),
+            }
+            seen_tx.send(()).expect("report immediate DOWN");
+            Ok(())
+        });
+    node.spawn_process(observer)
+        .expect("spawn dead-target observer");
+    seen_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("observer receives immediate noproc DOWN");
     drop(vm);
 }
 

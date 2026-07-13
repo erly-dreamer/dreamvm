@@ -167,6 +167,13 @@ call, `std::thread::sleep`, or blocking FFI call does not cooperate and blocks
 the scheduler. Put that work on a thread process; use an async process for an
 async library.
 
+Every application-facing process context also provides local-pid `link`,
+`monitor`, and `demonitor`. Async contexts await the scheduler result; thread
+and fiber contexts keep their blocking-looking style. The operations share
+`ProcessMonitor` and `ProcessEffectError`, including a typed `NoProcess` link
+failure and BEAM's immediate `DOWN ... noproc` behavior for a dead monitor
+target.
+
 Fibers are experimental. Each fiber is pinned to the scheduler thread that
 first polls it and uses a finite stack, which defaults to 1 MiB. The stack
 cannot migrate for load balancing. Size it for recursion and large frames, and

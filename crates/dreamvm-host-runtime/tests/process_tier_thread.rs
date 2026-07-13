@@ -83,6 +83,76 @@ fn thread_tier_serves_a_call_via_reply_via_with_blocking_recv() {
 }
 
 #[test]
+fn thread_context_can_link_to_a_live_process() {
+    let vm = vm_with_ceiling(4);
+    let node = vm.node().clone();
+    let (cancel_release_tx, cancel_release_rx) = std::sync::mpsc::channel::<()>();
+    let cancelled = node
+        .spawn_process(ProcessSpec::thread(
+            atom("thread_monitor_target"),
+            move |mut ctx| {
+                ctx.ready();
+                let _ = cancel_release_rx.recv();
+                Err(ExitReason::shutdown("thread_monitor_done".to_owned()))
+            },
+        ))
+        .expect("spawn thread monitor target");
+    let (target_release_tx, target_release_rx) = std::sync::mpsc::channel::<()>();
+    let target = node
+        .spawn_process(ProcessSpec::thread(
+            atom("thread_link_target"),
+            move |mut ctx| {
+                ctx.ready();
+                let _ = target_release_rx.recv();
+                Err(ExitReason::shutdown("thread_target_done".to_owned()))
+            },
+        ))
+        .expect("spawn thread target");
+
+    let (armed_tx, armed_rx) = std::sync::mpsc::channel::<()>();
+    let (exit_tx, exit_rx) = std::sync::mpsc::channel::<()>();
+    let cancelled_pid = cancelled.pid().clone();
+    let target_pid = target.pid().clone();
+    let observer = ProcessSpec::thread(atom("thread_link_observer"), move |mut ctx| {
+        let monitor = ctx
+            .monitor(cancelled_pid)
+            .expect("monitor live thread process");
+        assert!(ctx.demonitor(&monitor).expect("demonitor active monitor"));
+        assert!(!ctx.demonitor(&monitor).expect("repeat demonitor"));
+        ctx.link(target_pid).expect("link live thread process");
+        ctx.ready();
+        armed_tx.send(()).expect("report link armed");
+        loop {
+            match ctx.recv::<i64>() {
+                Some(Delivery::Exit { .. }) => {
+                    exit_tx.send(()).expect("report linked exit");
+                    return Ok(());
+                }
+                Some(Delivery::Down { .. }) => {
+                    panic!("demonitored thread target must not deliver DOWN")
+                }
+                None => return Ok(()),
+                Some(_) => {}
+            }
+        }
+    })
+    .trap_exit(true);
+    node.spawn_process(observer).expect("spawn thread observer");
+
+    armed_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("thread observer linked");
+    cancel_release_tx
+        .send(())
+        .expect("release demonitored thread target");
+    target_release_tx.send(()).expect("release linked target");
+    exit_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("thread observer receives linked exit");
+    drop(vm);
+}
+
+#[test]
 fn thread_tier_recv_timeout_idiom_does_real_blocking_work() {
     let vm = vm_with_ceiling(4);
     let node = vm.node().clone();

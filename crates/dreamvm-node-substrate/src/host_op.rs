@@ -16,6 +16,7 @@
 //! it with no further conversion: each variant maps one-to-one onto an
 //! existing `ProcessTable` primitive (see the per-variant docs).
 
+use dreamvm_messaging::ProcessEffectError;
 use dreamvm_term::Term as DreamTerm;
 use erly_symbols::{Atom, Pid, Ref};
 
@@ -160,6 +161,69 @@ impl PartialEq for QuiescenceAck {
 }
 
 impl Eq for QuiescenceAck {}
+
+/// Result of applying a process-lifecycle effect on the scheduler thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessEffectOutcome {
+    /// A link or monitor was applied.
+    Done,
+    /// A demonitor completed; `true` means the monitor was active.
+    Demonitored(bool),
+}
+
+type ProcessEffectResult = Result<ProcessEffectOutcome, ProcessEffectError>;
+type ProcessEffectSender = tokio::sync::oneshot::Sender<ProcessEffectResult>;
+
+/// One-shot acknowledgement for a scheduler-owned lifecycle mutation.
+///
+/// Equality is identity equality so [`HostOp`] remains cloneable and
+/// comparable without pretending the one-shot sender is a value.
+pub struct ProcessEffectAck(std::sync::Arc<std::sync::Mutex<Option<ProcessEffectSender>>>);
+
+impl ProcessEffectAck {
+    /// Create the scheduler-side acknowledgement and caller-side receiver.
+    pub fn channel() -> (Self, tokio::sync::oneshot::Receiver<ProcessEffectResult>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        (
+            Self(std::sync::Arc::new(std::sync::Mutex::new(Some(tx)))),
+            rx,
+        )
+    }
+
+    /// Complete the lifecycle operation. Repeated completion is a no-op.
+    pub fn complete(&self, outcome: ProcessEffectResult) {
+        if let Some(tx) = self
+            .0
+            .lock()
+            .expect("process-effect acknowledgement mutex poisoned")
+            .take()
+        {
+            let _ = tx.send(outcome);
+        }
+    }
+}
+
+impl Clone for ProcessEffectAck {
+    fn clone(&self) -> Self {
+        Self(std::sync::Arc::clone(&self.0))
+    }
+}
+
+impl std::fmt::Debug for ProcessEffectAck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("ProcessEffectAck")
+            .field(&std::sync::Arc::as_ptr(&self.0))
+            .finish()
+    }
+}
+
+impl PartialEq for ProcessEffectAck {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for ProcessEffectAck {}
 
 /// The target of a [`HostOp::Send`].
 ///
@@ -323,6 +387,8 @@ pub enum HostOp {
         target: MonitorTarget,
         /// The monitor ref the Tx already returned to the host.
         ref_: Ref,
+        /// Optional result channel for a public process-home call.
+        ack: Option<ProcessEffectAck>,
     },
 
     /// Remove a monitor (`from`'s monitor identified by `ref_`).
@@ -331,6 +397,8 @@ pub enum HostOp {
         from: Pid,
         /// The monitor ref to drop.
         ref_: Ref,
+        /// Optional result channel for a public process-home call.
+        ack: Option<ProcessEffectAck>,
     },
 
     /// Establish a link from `from` to `to`.
@@ -339,6 +407,8 @@ pub enum HostOp {
         from: Pid,
         /// The other end (local or remote pid).
         to: Pid,
+        /// Optional result channel for a public process-home call.
+        ack: Option<ProcessEffectAck>,
     },
 
     /// Remove a link from `from` to `to`.
@@ -347,6 +417,8 @@ pub enum HostOp {
         from: Pid,
         /// The other end (local or remote pid).
         to: Pid,
+        /// Optional result channel for a public process-home call.
+        ack: Option<ProcessEffectAck>,
     },
 
     /// Deliver an exit signal to `to` with `reason` (the `Signal::Exit` path).
@@ -646,7 +718,7 @@ pub enum SpawnReplyResponse {
 
 #[cfg(test)]
 mod tests {
-    use super::QuiescenceAck;
+    use super::{ProcessEffectAck, ProcessEffectOutcome, QuiescenceAck};
     use std::time::Duration;
 
     #[test]
@@ -675,5 +747,25 @@ mod tests {
         marker.acknowledge();
 
         assert_eq!(rx.recv_timeout(Duration::from_secs(1)), Ok(true));
+    }
+
+    #[test]
+    fn process_effect_ack_delivers_the_scheduler_outcome() {
+        let (ack, rx) = ProcessEffectAck::channel();
+        ack.complete(Ok(ProcessEffectOutcome::Demonitored(true)));
+        assert_eq!(
+            rx.blocking_recv(),
+            Ok(Ok(ProcessEffectOutcome::Demonitored(true)))
+        );
+    }
+
+    #[test]
+    fn dropping_a_process_effect_ack_closes_the_waiter() {
+        let (ack, rx) = ProcessEffectAck::channel();
+        drop(ack);
+        assert!(
+            rx.blocking_recv().is_err(),
+            "a stopped scheduler must not strand a lifecycle caller"
+        );
     }
 }

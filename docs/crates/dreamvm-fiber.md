@@ -59,6 +59,7 @@ Fiber processes also use off-heap message queues for the same ownership reason.
 - a cached `self_pid` query;
 - fire-and-forget `send` to local or remote pids, local registered names, and
   local or remote `{Name, Node}` destinations;
+- local-pid `link`, `monitor`, and `demonitor` lifecycle effects;
 - typed `call` to local or remote pids, local names, and local or remote
   `{Name, Node}` destinations;
 - typed local `multi_call`;
@@ -80,9 +81,12 @@ fibers gain a callback-to-BEAM effect, rather than adding a Rust-only resolver.
 When send tracing is enabled for the fiber pid, `send` emits the ordinary
 sender-side `erlang:trace/3` event before delivery.
 
-Standalone monitor, demonitor, eval, and node-monitoring methods remain
-missing. A fiber can answer a received call through a captured `Node` and
-`ReplyTo::reply_via`.
+Standalone lifecycle effects currently accept local pids only. A dead link
+target returns `ProcessEffectError::NoProcess`; a dead monitor target returns a
+`ProcessMonitor` and queues `Delivery::Down` with reason `noproc`. `demonitor`
+reports whether its monitor was still active. Unlink, eval, native timers, and
+node monitoring remain missing. A fiber can answer a received call through a
+captured `Node` and `ReplyTo::reply_via`.
 
 ## Lifecycle and failure behavior
 

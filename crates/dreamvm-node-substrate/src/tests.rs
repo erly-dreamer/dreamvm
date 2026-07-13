@@ -345,6 +345,7 @@ fn monitor_mints_ref_and_queues_bookkeeping() {
             from: f,
             target: HostMonitorTarget::Pid(t),
             ref_: r,
+            ack: None,
         } => {
             assert_eq!(f, from);
             assert_eq!(t, target);
@@ -365,7 +366,11 @@ fn link_flattens_target_to_pid() {
     sub.link(from.clone(), LinkTarget::RemotePid(to.clone()))
         .expect("link");
     match rx.try_recv().expect("pushed") {
-        HostOp::Link { from: f, to: t } => {
+        HostOp::Link {
+            from: f,
+            to: t,
+            ack: None,
+        } => {
             assert_eq!(f, from);
             assert_eq!(t, to);
         }
