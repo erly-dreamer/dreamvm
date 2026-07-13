@@ -402,11 +402,10 @@ impl Vm {
     ///
     /// Use [`Vm::load_erl`] when you want it loaded as well (the usual case).
     ///
-    /// **Read [`source`](crate::source)'s module docs before using this for
-    /// anything but interop glue.** In particular: bytes DREAM compiled are NOT
-    /// an independent reference, so they never feed a differential oracle
-    /// (ADR 0008) or the committed `.beam` fixture spine -- those keep coming
-    /// from the real pinned `erlc`.
+    /// Read [`source`]'s module docs before using this for anything beyond
+    /// interop glue. Code compiled by DREAM is not an independent reference,
+    /// so it must not feed a differential oracle (ADR 0008) or replace the
+    /// committed `.beam` fixtures produced by the pinned `erlc`.
     ///
     /// Requires an OTP code path ([`Vm::with_otp`] /
     /// [`Vm::with_otp_root`]).

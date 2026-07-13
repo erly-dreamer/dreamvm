@@ -173,13 +173,13 @@ pub enum AppEnvKeyStatus {
 
 /// The outcome of boot-time app-env validation ([`validate_registered_app_env`]).
 ///
-/// UNLIKE [`super::imports::ImportBootReport`], there is no `should_fail_boot`:
-/// an unset config key is a legal OTP state (`get_env` returns `undefined`), so
-/// this report WARNS. The caller decides whether an unset key its own accessors
-/// treat as required is fatal.
+/// Unlike [`super::imports::ImportBootReport`], this report does not decide
+/// whether boot should fail. An unset key is a legal OTP state (`get_env`
+/// returns `undefined`); the caller decides whether its application requires
+/// that key.
 #[derive(Debug, Default, Clone)]
 pub struct AppEnvBootReport {
-    /// Accessors whose application IS loaded but whose key is unset. Warned.
+    /// Accessors whose application is loaded but whose key is unset.
     pub unset: Vec<&'static AppEnvRegistration>,
     /// Accessors whose application is not loaded yet: re-check when it starts.
     pub deferred: Vec<&'static AppEnvRegistration>,
@@ -190,8 +190,9 @@ pub struct AppEnvBootReport {
 /// `oracle(app, key)` reports the key's current status; the caller (which owns
 /// the application controller) supplies it so this layer needs no upward
 /// dependency -- the same abstract-oracle shape as
-/// [`super::imports::validate_registered_imports`], and the same reason (the
-/// codec layer must not depend upward on the code/app controller).
+/// [`crate::imports::NativeImportState::validate_registered_imports`], and for
+/// the same reason: the codec layer must not depend upward on the code or
+/// application controller.
 pub fn validate_registered_app_env(
     oracle: impl Fn(&str, &str) -> AppEnvKeyStatus,
 ) -> AppEnvBootReport {

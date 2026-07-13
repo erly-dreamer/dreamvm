@@ -245,21 +245,19 @@ pub fn invoke_inline_and_decode<T: crate::Decode, H: InlineImportHost>(
 pub enum ImportTargetStatus {
     /// The module is loaded and exports `F/A`. The import is satisfied.
     Ok,
-    /// The module is loaded but does NOT export `F/A` (absent or wrong arity).
-    /// A boot FAILURE; a now-missing target after a reload.
+    /// The module is loaded but does not export `F/A` (absent or wrong arity).
+    /// This fails boot and identifies a target removed by a later reload.
     MissingExport,
     /// The module is not loaded yet. Not an error at boot (OTP validates lazily
     /// at first load) -- warn and re-check when the module lands.
     ModuleNotLoaded,
 }
 
-/// The outcome of a boot-time import validation
-/// ([`validate_registered_imports`]).
+/// The outcome of [`NativeImportState::validate_registered_imports`].
 #[derive(Debug, Default, Clone)]
 pub struct ImportBootReport {
-    /// Imports whose module IS loaded but whose `F/A` is missing. Per
-    /// `06-imports.md` boot check, a non-empty `missing` FAILS boot with the
-    /// full list.
+    /// Imports whose module is loaded but whose `F/A` is missing. A non-empty
+    /// list fails boot with every missing export reported together.
     pub missing: Vec<&'static BeamImportRegistration>,
     /// Imports whose module is not loaded yet: warn, and validate at first load.
     pub deferred: Vec<&'static BeamImportRegistration>,
