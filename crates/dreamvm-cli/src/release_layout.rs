@@ -33,22 +33,20 @@ use std::path::{Path, PathBuf};
 ///
 /// All fields are absolute. `sys_config` and `vm_args` exist on disk when the
 /// struct is returned (discovery only succeeds when both files are present).
-/// `boot` is the best-guess `.boot` file path inside the release version
-/// directory; it is included in the struct but its existence is *not* required
-/// (the daemon uses it only when it is actually present).
-///
-/// `release_root` and `boot` are not consumed by the daemon today (the daemon
-/// announces `release_root` at startup and does not yet auto-wire `boot`); they
-/// are present for callers that want to inspect the full layout or implement
-/// boot auto-discovery. The `#[allow(dead_code)]` suppresses the within-crate
-/// unused-field lint without restricting the public API.
-#[allow(dead_code)]
+/// `boot` is the conventional `start.boot` path inside the active release
+/// directory. Discovery does not require it so `--check` can still validate a
+/// partial release tree, but the daemon selects it automatically when present.
 #[derive(Debug, Clone)]
 pub struct ReleaseLayout {
     /// The release root that was detected (`$RELEASE_ROOT`).
     pub release_root: PathBuf,
     /// The active release version string (read from `releases/start_erl.data`).
     pub release_vsn: String,
+    /// Release name read from `releases/<release_vsn>/start.rel`.
+    ///
+    /// Older or hand-written layouts without a readable `.rel` file fall back
+    /// to the release root directory name.
+    pub release_name: String,
     /// `releases/<release_vsn>/sys.config`
     pub sys_config: PathBuf,
     /// `releases/<release_vsn>/vm.args`
@@ -76,6 +74,7 @@ pub struct ReleaseLayout {
 /// own. A genuine operator mistake (pointing `--release-root` at a wrong dir)
 /// surfaces as `None`, and the caller reports "no release layout detected".
 pub fn discover_release_layout(root: &Path) -> Option<ReleaseLayout> {
+    let root = std::fs::canonicalize(root).ok()?;
     let releases_dir = root.join("releases");
     let start_erl_data = releases_dir.join("start_erl.data");
 
@@ -111,6 +110,15 @@ pub fn discover_release_layout(root: &Path) -> Option<ReleaseLayout> {
     let sys_config = vsn_dir.join("sys.config");
     let vm_args = vsn_dir.join("vm.args");
     let boot = vsn_dir.join("start.boot");
+    let release_name = std::fs::read(vsn_dir.join("start.rel"))
+        .ok()
+        .and_then(|bytes| erly_release::from_rel_source_bytes(&bytes).ok())
+        .map(|spec| spec.name)
+        .or_else(|| {
+            root.file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned)
+        })?;
 
     if !sys_config.is_file() {
         tracing::debug!(
@@ -128,8 +136,9 @@ pub fn discover_release_layout(root: &Path) -> Option<ReleaseLayout> {
     }
 
     Some(ReleaseLayout {
-        release_root: root.to_path_buf(),
+        release_root: root,
         release_vsn,
+        release_name,
         sys_config,
         vm_args,
         boot,
@@ -211,6 +220,14 @@ mod tests {
         .unwrap();
         fs::write(vsn_dir.join("sys.config"), b"[{myapp, [{port, 8080}]}].").unwrap();
         fs::write(vsn_dir.join("vm.args"), b"-name myapp@127.0.0.1\n").unwrap();
+        fs::write(
+            vsn_dir.join("start.rel"),
+            format!(
+                "{{release, {{\"myapp\", \"{release_vsn}\"}}, {{erts, \"{erts_vsn}\"}}, \
+                 [{{kernel, \"1.0\"}}, {{stdlib, \"1.0\"}}]}}."
+            ),
+        )
+        .unwrap();
         if with_boot {
             fs::write(vsn_dir.join("start.boot"), b"").unwrap();
         }
@@ -224,6 +241,7 @@ mod tests {
 
         let layout = discover_release_layout(root).expect("should discover layout");
         assert_eq!(layout.release_vsn, "1.0.0");
+        assert_eq!(layout.release_name, "myapp");
         assert_eq!(layout.sys_config, root.join("releases/1.0.0/sys.config"));
         assert_eq!(layout.vm_args, root.join("releases/1.0.0/vm.args"));
         assert_eq!(layout.boot, root.join("releases/1.0.0/start.boot"));

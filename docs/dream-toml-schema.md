@@ -119,7 +119,7 @@ Routes the Rust-side `tracing` log to a file (append-or-create, no
 ANSI) instead of stderr. The env rung `DREAM_LOG_FILE` overrides this
 (mirroring `DREAM_LOG` / `DREAM_LOG_FORMAT`). An unwritable path warns
 on stderr and falls back to stderr -- it never crashes or mutes the VM.
-Honoured on both `dream run` and the `daemon` subcommand.
+Honoured on both `dreamvm run` and the `daemon` subcommand.
 
 ### `[logging] max_no_bytes` / `[logging] max_no_files`
 

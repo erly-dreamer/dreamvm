@@ -72,6 +72,9 @@ dreamvm-host-runtime = { path = "../dreamvm-host-runtime" }
 # reads bytes + calls B2; the mapping logic stays in dreamvm-config.
 erly-config = { workspace = true }
 erly-app-resource = { workspace = true }
+# Read the release name from `start.rel` so `--release-root` can reproduce
+# Mix's default RELEASE_NODE without guessing from the directory name.
+erly-release = { workspace = true }
 # Chain A: `FileRoot` (the sandbox root) + `FileHostConfig` (read/write gate)
 # the native `file_server_2` host is constructed with. Re-exported by
 # dreamvm-host-runtime but named directly here to build the install args.

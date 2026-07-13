@@ -1616,6 +1616,7 @@ dependencies = [
  "erly-erldist-tokio",
  "erly-etf",
  "erly-file-host-core",
+ "erly-release",
  "erly-rpc",
  "erly-rpc-tokio",
  "erly-symbols",

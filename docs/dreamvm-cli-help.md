@@ -69,7 +69,7 @@ Common options include:
 | `--cookie COOKIE` | Set the distribution cookie. |
 | `--beam-env inherit\|empty` | Choose whether BEAM code inherits the host environment. |
 | `--beam-env-set NAME=VALUE` | Set one variable in the BEAM environment. Repeat as needed. |
-| `--release-root DIR` | Discover release data, `sys.config`, and `vm.args` under an OTP release root. |
+| `--release-root DIR` | Launch from an OTP release tree, including its boot script, code, config, cookie, node defaults, and release environment. |
 | `--vm-args FILE` | Read an OTP `vm.args` file. |
 | `--sys-config FILE` | Read an OTP `sys.config` file. Repeat for last-file-wins overrides. |
 | `--boot FILE` | Run an OTP boot script. |

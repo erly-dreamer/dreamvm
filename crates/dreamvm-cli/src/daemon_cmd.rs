@@ -244,8 +244,9 @@ pub struct DaemonArgs {
 
     /// OTP release root directory. When set, DREAM reads
     /// `releases/start_erl.data` to find the active release version and
-    /// uses `releases/<vsn>/sys.config` and `releases/<vsn>/vm.args` as
-    /// defaults. Explicit `--sys-config` and `--vm-args` options override them.
+    /// uses its `start.boot`, `lib/`, `sys.config`, `vm.args`, and standard
+    /// release environment as launch defaults. Explicit options and environment
+    /// variables override the discovered values.
     /// If omitted, DREAM checks `DREAM_RELEASE_ROOT`, then looks for sibling
     /// `releases/` and `lib/` directories above the executable.
     #[arg(long = "release-root", value_name = "DIR")]
@@ -1204,7 +1205,7 @@ fn run_inner(
     //    (projected_vm_args, collect_vm_args_flags, configure_init_args, ...).
     //    The OTP-tool launcher already expands before building DaemonArgs, so
     //    the re-scan here is a no-op for that path.
-    let args = {
+    let mut args = {
         let expanded = expand_args_file_in_erl_flags(args.erl_flags)?;
         DaemonArgs {
             erl_flags: expanded,
@@ -1221,12 +1222,18 @@ fn run_inner(
     //     Discovery is opportunistic and never fatal: `None` means "no release
     //     tree found; use config-only mode".
     let release_layout = resolve_release_layout(&args);
+    if let Some(layout) = release_layout.as_ref() {
+        apply_release_layout_defaults(&mut args, layout);
+    }
 
     // 1b. Resolve VmConfig via B2's precedence chain. The mapping logic lives in
     //     dreamvm-config; the CLI only fills the override structs and calls
     //     `resolve` (thin-shell discipline). The release layout is passed so the
     //     discovered vm.args participates in the CliOverrides projection.
     let config = resolve_config(&args, release_layout.as_ref())?;
+    if let Some(layout) = release_layout.as_ref() {
+        apply_resolved_release_environment(&mut args, layout, &config);
+    }
     validate_beam_environment_assignments(&args.beam_env_set)?;
 
     // 2b. Install the tracing subscriber with the resolved output format.
@@ -1564,6 +1571,158 @@ fn resolve_release_layout(args: &DaemonArgs) -> Option<crate::release_layout::Re
     None
 }
 
+/// Fill the launcher details implied by a standard OTP release tree.
+///
+/// `--release-root` is a launch interface, not merely a shortcut for locating
+/// two config files. Mix's generated script selects `start.boot`, binds
+/// `$RELEASE_LIB`, and exports the paths consumed by `Config.Provider`. DREAM
+/// supplies the same mechanical defaults while leaving explicit CLI options,
+/// `--beam-env-set`, and inherited environment variables in control.
+fn apply_release_layout_defaults(
+    args: &mut DaemonArgs,
+    layout: &crate::release_layout::ReleaseLayout,
+) {
+    if args.vm_args.is_none() {
+        args.vm_args = std::env::var_os("RELEASE_VM_ARGS")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+    }
+    if args.sys_config.is_empty()
+        && let Some(value) =
+            std::env::var_os("RELEASE_SYS_CONFIG").filter(|value| !value.is_empty())
+    {
+        let base = PathBuf::from(value);
+        args.sys_config.push(if base.is_file() {
+            base
+        } else {
+            base.with_extension("config")
+        });
+    }
+    if args.boot.is_none() {
+        let boot_name = std::env::var("RELEASE_BOOT_SCRIPT")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "start".to_owned());
+        let raw = PathBuf::from(boot_name);
+        let raw = if raw.is_absolute() {
+            raw
+        } else {
+            layout
+                .boot
+                .parent()
+                .unwrap_or(&layout.release_root)
+                .join(raw)
+        };
+        let boot = if raw.extension().is_some() {
+            raw
+        } else {
+            raw.with_extension("boot")
+        };
+        if boot.is_file() {
+            args.boot = Some(boot);
+        }
+    }
+
+    let has_release_lib = args
+        .boot_var
+        .chunks_exact(2)
+        .any(|pair| pair[0] == "RELEASE_LIB");
+    if !has_release_lib {
+        args.boot_var.push("RELEASE_LIB".to_owned());
+        args.boot_var.push(
+            layout
+                .release_root
+                .join("lib")
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+
+    let sys_config = args
+        .sys_config
+        .last()
+        .unwrap_or(&layout.sys_config)
+        .with_extension("");
+    let vm_args = args.vm_args.as_ref().unwrap_or(&layout.vm_args);
+    let defaults = [
+        (
+            "RELEASE_ROOT",
+            layout.release_root.to_string_lossy().into_owned(),
+        ),
+        ("RELEASE_VSN", layout.release_vsn.clone()),
+        (
+            "RELEASE_SYS_CONFIG",
+            sys_config.to_string_lossy().into_owned(),
+        ),
+        ("RELEASE_VM_ARGS", vm_args.to_string_lossy().into_owned()),
+        (
+            "RELEASE_TMP",
+            layout
+                .release_root
+                .join("tmp")
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        ("RELEASE_MODE", "embedded".to_owned()),
+        ("RELEASE_BOOT_SCRIPT", "start".to_owned()),
+        ("RELEASE_COMMAND", "start".to_owned()),
+    ];
+
+    prepend_missing_beam_environment_defaults(args, defaults);
+}
+
+/// Add release variables whose defaults depend on resolved VM settings.
+fn apply_resolved_release_environment(
+    args: &mut DaemonArgs,
+    layout: &crate::release_layout::ReleaseLayout,
+    config: &VmConfig,
+) {
+    let distribution = std::env::var("RELEASE_DISTRIBUTION")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| {
+            if config.node.is_some() {
+                "sname".to_owned()
+            } else {
+                "none".to_owned()
+            }
+        });
+    let node = config
+        .node
+        .clone()
+        .unwrap_or_else(|| layout.release_name.clone());
+    let mut defaults = vec![
+        ("RELEASE_NAME", layout.release_name.clone()),
+        ("RELEASE_NODE", node),
+        ("RELEASE_DISTRIBUTION", distribution),
+    ];
+    if let Some(cookie) = config.cookie.clone() {
+        defaults.push(("RELEASE_COOKIE", cookie));
+    }
+
+    prepend_missing_beam_environment_defaults(args, defaults);
+}
+
+fn prepend_missing_beam_environment_defaults(
+    args: &mut DaemonArgs,
+    defaults: impl IntoIterator<Item = (&'static str, String)>,
+) {
+    let explicit_names: std::collections::HashSet<String> = args
+        .beam_env_set
+        .iter()
+        .filter_map(|assignment| assignment.split_once('=').map(|(name, _)| name.to_owned()))
+        .collect();
+    let mut missing = Vec::new();
+    for (name, value) in defaults {
+        let inherited = args.beam_env == BeamEnvMode::Inherit && std::env::var_os(name).is_some();
+        if !inherited && !explicit_names.contains(name) {
+            missing.push(format!("{name}={value}"));
+        }
+    }
+    missing.append(&mut args.beam_env_set);
+    args.beam_env_set = missing;
+}
+
 /// Build the resolved [`VmConfig`] from the daemon's flags, environment, any
 /// `dream.toml`, and the forward-compat `vm.args`-style flags.
 ///
@@ -1662,7 +1821,41 @@ fn resolve_config(
     // chains; `parse_vm_flags` pulls the +flags out.
     let vm_flags = collect_vm_args_flags(args, effective_vm_args);
 
-    Ok(resolve(&cli, &EnvOverrides::from_env(), &file, &vm_flags))
+    let mut env = EnvOverrides::from_env();
+    if let Some(layout) = release_layout {
+        env.release_distribution
+            .get_or_insert_with(|| "sname".to_owned());
+        if env.node.is_none() && file.node.is_none() {
+            env.node = std::env::var("RELEASE_NODE")
+                .ok()
+                .filter(|value| !value.is_empty())
+                .or_else(|| Some(layout.release_name.clone()));
+        }
+        if env.cookie.is_none() && file.cookie.is_none() {
+            env.cookie = std::env::var("RELEASE_COOKIE")
+                .ok()
+                .filter(|value| !value.is_empty())
+                .or_else(|| {
+                    std::fs::read_to_string(layout.release_root.join("releases/COOKIE"))
+                        .ok()
+                        .map(|value| value.trim().to_owned())
+                        .filter(|value| !value.is_empty())
+                });
+        }
+        env.release_vsn
+            .get_or_insert_with(|| layout.release_vsn.clone());
+        env.release_root
+            .get_or_insert_with(|| layout.release_root.to_string_lossy().into_owned());
+        env.release_tmp.get_or_insert_with(|| {
+            layout
+                .release_root
+                .join("tmp")
+                .to_string_lossy()
+                .into_owned()
+        });
+    }
+
+    Ok(resolve(&cli, &env, &file, &vm_flags))
 }
 
 /// Collect all `+`-prefixed VM-capacity flags from the `--vm-args` file and
@@ -12961,6 +13154,102 @@ mod tests {
             crashdump_format: None,
             erl_flags: Vec::new(),
         }
+    }
+
+    #[test]
+    fn release_layout_supplies_the_generated_launcher_defaults() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        let version_dir = root.join("releases/1.2.3");
+        std::fs::create_dir_all(root.join("lib")).unwrap();
+        std::fs::create_dir_all(&version_dir).unwrap();
+        let boot = version_dir.join("start.boot");
+        let sys_config = version_dir.join("sys.config");
+        let vm_args = version_dir.join("vm.args");
+        std::fs::write(&boot, b"").unwrap();
+        std::fs::write(&sys_config, b"[]").unwrap();
+        std::fs::write(&vm_args, b"").unwrap();
+        let layout = crate::release_layout::ReleaseLayout {
+            release_root: root.to_path_buf(),
+            release_vsn: "1.2.3".to_owned(),
+            release_name: "myapp".to_owned(),
+            sys_config,
+            vm_args,
+            boot: boot.clone(),
+        };
+        let mut args = bare_daemon_args();
+        args.beam_env = BeamEnvMode::Empty;
+
+        apply_release_layout_defaults(&mut args, &layout);
+
+        assert_eq!(args.boot.as_deref(), Some(boot.as_path()));
+        assert_eq!(
+            args.boot_var,
+            vec![
+                "RELEASE_LIB".to_owned(),
+                root.join("lib").to_string_lossy().into_owned()
+            ]
+        );
+        assert!(
+            args.beam_env_set
+                .contains(&format!("RELEASE_ROOT={}", root.to_string_lossy()))
+        );
+        assert!(args.beam_env_set.contains(&format!(
+            "RELEASE_SYS_CONFIG={}",
+            version_dir.join("sys").to_string_lossy()
+        )));
+
+        let config = VmConfig {
+            node: Some("myapp@host".to_owned()),
+            cookie: Some("secret".to_owned()),
+            ..VmConfig::default()
+        };
+        apply_resolved_release_environment(&mut args, &layout, &config);
+        assert!(args.beam_env_set.contains(&"RELEASE_NAME=myapp".to_owned()));
+        assert!(
+            args.beam_env_set
+                .contains(&"RELEASE_NODE=myapp@host".to_owned())
+        );
+        assert!(
+            args.beam_env_set
+                .contains(&"RELEASE_COOKIE=secret".to_owned())
+        );
+    }
+
+    #[test]
+    fn release_layout_does_not_replace_explicit_launcher_settings() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        let version_dir = root.join("releases/1.2.3");
+        std::fs::create_dir_all(&version_dir).unwrap();
+        let layout = crate::release_layout::ReleaseLayout {
+            release_root: root.to_path_buf(),
+            release_vsn: "1.2.3".to_owned(),
+            release_name: "myapp".to_owned(),
+            sys_config: version_dir.join("sys.config"),
+            vm_args: version_dir.join("vm.args"),
+            boot: version_dir.join("start.boot"),
+        };
+        let mut args = bare_daemon_args();
+        args.beam_env = BeamEnvMode::Empty;
+        args.boot = Some(root.join("custom.boot"));
+        args.boot_var = vec!["RELEASE_LIB".to_owned(), "/custom/lib".to_owned()];
+        args.beam_env_set = vec!["RELEASE_ROOT=/custom/root".to_owned()];
+
+        apply_release_layout_defaults(&mut args, &layout);
+
+        assert_eq!(args.boot, Some(root.join("custom.boot")));
+        assert_eq!(
+            args.boot_var,
+            vec!["RELEASE_LIB".to_owned(), "/custom/lib".to_owned()]
+        );
+        let release_roots = args
+            .beam_env_set
+            .iter()
+            .filter(|value| value.starts_with("RELEASE_ROOT="))
+            .collect::<Vec<_>>();
+        assert_eq!(release_roots.len(), 1);
+        assert_eq!(release_roots[0], "RELEASE_ROOT=/custom/root");
     }
 
     #[test]

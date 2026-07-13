@@ -3,8 +3,8 @@
 //!
 //! ## What this lane pins
 //!
-//! `dream daemon --boot <rel>/releases/<vsn>/start.boot` must drive an EMBEDDED
-//! Elixir release's generated boot script to a live node and confirm:
+//! `dreamvm daemon --release-root <rel>` must drive an embedded Elixir
+//! release's generated boot script to a live node and confirm:
 //!   (a) the release's `Application.start` runs (the app + its deps reach
 //!       `started`),
 //!   (b) `Config.Provider` runtime config from `config/runtime.exs` is applied
@@ -32,11 +32,8 @@
 //! `{path,Dirs}` expansion now resolves `$RELEASE_LIB` (and any other
 //! boot-var) in addition to `$ROOT`.
 //!
-//! ## Gating
-//!
-//! `#[ignore]`: builds a real `mix release` (tens of seconds of Elixir
-//! compilation + release assembly) and spawns the daemon. Run with `--ignored`.
-//! Skipped (clean) when the `mise`-pinned OTP 29.0.1 / Elixir are not installed.
+//! The test builds a real release and spawns both runtimes. It skips cleanly
+//! when the mise-pinned OTP 29.0.1 or Elixir is not installed.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -205,28 +202,26 @@ fn boot_on_otp(rel: &Release, otp_root: &Path, lib: &Path) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Boot the release on DREAM via `dream daemon --boot`.
-fn boot_on_dream(rel: &Release, otp_root: &Path, lib: &Path) -> String {
+/// Boot the release on DREAM from its release root alone.
+///
+/// This deliberately does not reproduce Mix's generated launcher arguments or
+/// environment. Release discovery owns the standard `start.boot`,
+/// `RELEASE_LIB`, `sys.config`, `vm.args`, and Config.Provider environment
+/// defaults. If this test has to spell any of those out, the release-root
+/// interface has regressed into a directory locator rather than a launcher.
+fn boot_on_dream(rel: &Release, otp_root: &Path) -> String {
     let mut cmd = Command::new(dream_bin());
     cmd.arg("daemon")
-        .arg("--boot")
-        .arg(rel.vsn_dir.join("start.boot"))
-        .arg("--boot-var")
-        .arg("RELEASE_LIB")
-        .arg(lib)
-        .arg("--sys-config")
-        .arg(rel.vsn_dir.join("sys.config"))
         .arg("--release-root")
         .arg(&rel.root)
+        .arg("--epmd-address")
+        .arg("127.0.0.1:0")
         .arg("--epmd-mode")
         .arg("embedded")
         .arg("-mode")
         .arg("embedded")
         .env("DREAM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off");
-    for (k, v) in release_env(rel) {
-        cmd.env(k, v);
-    }
     let out = run_bounded(cmd, "dream daemon");
     String::from_utf8_lossy(&out).into_owned()
 }
@@ -278,7 +273,7 @@ fn mix_release_embedded_boots_on_dream() {
     let lib = rel.root.join("lib");
 
     let otp_output = boot_on_otp(&rel, &otp_root, &lib);
-    let dream_output = boot_on_dream(&rel, &otp_root, &lib);
+    let dream_output = boot_on_dream(&rel, &otp_root);
     let otp = relboot_lines(&otp_output);
     let dream = relboot_lines(&dream_output);
 
@@ -292,7 +287,7 @@ fn mix_release_embedded_boots_on_dream() {
     // (primLoad of Elixir.Access / Config.Provider fails `nofile`).
     assert!(
         !dream.is_empty(),
-        "dream daemon --boot produced NO RELBOOT: lines -- the embedded release \
+        "dreamvm daemon --release-root produced NO RELBOOT: lines -- the embedded release \
          did not boot (the {{path,Dirs}} $RELEASE_LIB code path was not applied, \
          so the Elixir/Config.Provider ebins never reached the code path):\n{dream_output}"
     );
@@ -312,7 +307,7 @@ fn mix_release_embedded_boots_on_dream() {
     assert_eq!(
         dream.get("shutdown").map(String::as_str),
         Some("clean"),
-        "the node must shut down cleanly via init:stop/0; got {dream:?}"
+        "the node must shut down cleanly via init:stop/0; got {dream:?}:\n{dream_output}"
     );
 
     // Full differential: every observation matches the OTP-29 boot of the SAME
