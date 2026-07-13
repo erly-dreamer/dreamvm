@@ -137,13 +137,3 @@ wakeup needs mailbox and timer wake sites to republish the fiber trap.
 Evidence: `resume_completed_traps` and `poll_fiber_trap` in
 `dreamvm-sched`. Owner: experimental fiber runtime in the
 [interop backlog](../process/backlog.md#1-the-interop-buildout).
-
-### IEx remote-shell startup is not verified
-
-`dream erl -remsh` is covered in both client and target roles. IEx uses a
-different startup path: its `-user elixir` process asks `iex:shell/0` for the
-remote shell specification. There is no DREAM-client PTY differential for that
-path yet, so `dream iex --remsh` remains unclaimed.
-
-Owner: CLI interactive tooling in the
-[interop backlog](../process/backlog.md#1-the-interop-buildout).
