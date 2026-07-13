@@ -8,25 +8,6 @@ in the [interop backlog](../process/backlog.md#1-the-interop-buildout).
 Delete an entry when it is fixed. Git history records the fix; this page does
 not keep resolved items.
 
-## Correctness defects
-
-### Rust `GenServer` traps exits by default
-
-`erly_genserver_core::GenServer::trap_exit()` defaults to `true` and its docs
-say this matches OTP because `proc_lib` enables trapping before `init`. OTP does
-not do that for a `gen_server`; the ordinary process default is `false` unless
-the callback enables trapping itself. A linked abnormal exit can therefore be
-delivered to a Rust gen_server's `handle_info` when the equivalent OTP server
-would stop.
-
-The Rust supervisor shutdown bridge does not rely on this incorrect default:
-it tears down its owned Rust hosts through the scheduler and delivers the
-configured reason to `terminate`. Correct the default and its erly docs with a
-behavioral link-exit differential before widening the Rust supervision facade.
-
-Owner: Rust supervision lifecycle in the
-[interop backlog](../process/backlog.md#1-the-interop-buildout).
-
 ## Missing runtime mechanisms
 
 ### Rust supervisor startup does not await its initial children

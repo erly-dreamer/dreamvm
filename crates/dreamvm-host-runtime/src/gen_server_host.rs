@@ -131,9 +131,9 @@ where
     let (supervisor_pid, host) =
         spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut());
 
-    // OTP spawns gen_servers via proc_lib, which sets trap_exit before init so a
-    // linked supervisor's exit does not kill the server on a peer's exit; honour
-    // G::trap_exit (default true).
+    // Honour the callback's exit policy. OTP's ordinary gen_server process
+    // does not trap exits by default; callbacks that need linked exits as
+    // handle_info messages opt in through G::trap_exit.
     if let Some(proc) = sched.process_table_mut().get_mut(&supervisor_pid) {
         proc.flags.trap_exit = trap_exit;
     }

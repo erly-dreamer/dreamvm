@@ -231,6 +231,45 @@ impl GenServer for ExitReasonProbe {
     }
 }
 
+/// A server that deliberately opts into EXIT messages and counts the ones it
+/// receives through `handle_info`.
+struct TrappingExitProbe;
+
+impl GenServer for TrappingExitProbe {
+    type State = i64;
+
+    fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
+        Ok(0)
+    }
+
+    fn trap_exit() -> bool {
+        true
+    }
+
+    fn handle_call(state: Self::State, _envelope: GenCallEnvelope) -> CallReply<Self::State> {
+        CallReply::Reply {
+            reply_term: EtfTerm::Integer(state as i32),
+            state,
+        }
+    }
+
+    fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {
+        CastReply::Continue { state }
+    }
+
+    fn handle_info(state: Self::State, msg: EtfTerm) -> InfoReply<Self::State> {
+        let saw_exit = matches!(
+            msg,
+            EtfTerm::Tuple(ref els)
+                if els.len() == 3
+                    && matches!(&els[0], EtfTerm::Atom(a) if a.as_str() == "EXIT")
+        );
+        InfoReply::Continue {
+            state: state + i64::from(saw_exit),
+        }
+    }
+}
+
 fn int_of(t: &EtfTerm) -> i64 {
     match t {
         EtfTerm::SmallInteger(n) => *n as i64,
@@ -337,6 +376,70 @@ fn call_int(sched: &mut Scheduler, server: &ErlPid, request: DreamTerm, seq: u32
 // ===========================================================================
 // The proofs.
 // ===========================================================================
+
+#[test]
+fn gen_server_propagates_link_exits_by_default_and_can_opt_in_to_trapping() {
+    let rt = runtime();
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+
+    let default_pid =
+        spawn_gen_server::<Counter>(&mut sched, atom("default_exit"), EtfTerm::Nil, rt.handle())
+            .expect("spawn default-policy server");
+    let default_peer = sched.process_table_mut().spawn(SpawnOpts::default());
+    assert!(
+        sched.process_table_mut().link(&default_pid, &default_peer),
+        "default-policy server and peer must link"
+    );
+    sched.process_table_mut().exit_process(
+        &default_peer,
+        ExitReason::Abnormal(atom_term("peer_failed")),
+    );
+
+    for _ in 0..20 {
+        let _ = sched.run_one();
+        if sched.process_table().get(&default_pid).is_none() {
+            break;
+        }
+    }
+    assert!(
+        sched.process_table().get(&default_pid).is_none(),
+        "OTP gen_servers do not trap exits by default, so an abnormal linked exit must stop the native server"
+    );
+
+    let trapping_pid = spawn_gen_server::<TrappingExitProbe>(
+        &mut sched,
+        atom("trapping_exit"),
+        EtfTerm::Nil,
+        rt.handle(),
+    )
+    .expect("spawn trapping server");
+    let trapping_peer = sched.process_table_mut().spawn(SpawnOpts::default());
+    assert!(
+        sched
+            .process_table_mut()
+            .link(&trapping_pid, &trapping_peer),
+        "trapping server and peer must link"
+    );
+    sched.process_table_mut().exit_process(
+        &trapping_peer,
+        ExitReason::Abnormal(atom_term("peer_failed")),
+    );
+
+    for _ in 0..20 {
+        let _ = sched.run_one();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    assert_eq!(
+        call_int(&mut sched, &trapping_pid, atom_term("get"), 50),
+        1,
+        "an explicit trap_exit opt-in must convert the linked exit into an EXIT message for handle_info"
+    );
+    assert!(
+        sched.process_table().get(&trapping_pid).is_some(),
+        "the explicit trapping server must survive the linked exit"
+    );
+}
 
 #[test]
 fn non_trapping_server_terminate_receives_the_exact_vm_exit_reason() {
