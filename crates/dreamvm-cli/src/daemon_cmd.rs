@@ -10670,24 +10670,29 @@ pub fn write_crashdump_now(
         }
     });
 
-    // Resolve CBOR output path: env rung beats dream.toml rung beats default.
-    let cbor_path: std::path::PathBuf = std::env::var("ERL_CRASH_DUMP")
+    // Resolve the requested output path: env rung beats dream.toml rung beats
+    // the OTP-compatible default.
+    let requested_path: std::path::PathBuf = std::env::var("ERL_CRASH_DUMP")
         .ok()
         .map(std::path::PathBuf::from)
         .or_else(|| crashdump_path.map(|p| p.to_path_buf()))
         .unwrap_or_else(|| std::path::PathBuf::from("erl_crash.dump"));
 
     // Derive the OTP text path: always named `erl_crash.dump` in the same
-    // directory as the CBOR file. When the CBOR path is already named
-    // `erl_crash.dump` (the built-in default), both formats share the same
-    // file name and `Both` writes text first then CBOR (CBOR overrides).
-    // Operators relying on `crashdump_viewer` should set a distinct CBOR
-    // path (e.g. `ERL_CRASH_DUMP=/var/log/dream.cbor`) so the two files do
-    // not collide.
-    let text_path: std::path::PathBuf = cbor_path
+    // directory as the requested file. In `Both` mode, disambiguate a requested
+    // `erl_crash.dump` path by adding `.cbor` to the CBOR file. Without this,
+    // the second write silently overwrites the text dump produced by the first.
+    let text_path: std::path::PathBuf = requested_path
         .parent()
         .map(|dir| dir.join("erl_crash.dump"))
         .unwrap_or_else(|| std::path::PathBuf::from("erl_crash.dump"));
+    let cbor_path = if format.write_text() && format.write_cbor() && requested_path == text_path {
+        let mut name = requested_path.as_os_str().to_os_string();
+        name.push(".cbor");
+        std::path::PathBuf::from(name)
+    } else {
+        requested_path
+    };
 
     // Timestamp (ISO-8601-ish; no external time crate needed).
     let created = {
@@ -10791,9 +10796,7 @@ pub fn write_crashdump_now(
     }
 
     // --- OTP text emit ---
-    // Written before CBOR so that if both share the same path (the
-    // `erl_crash.dump` default), the CBOR content takes precedence. In the
-    // normal `Both` case with distinct paths, order does not matter.
+    // In `Both` mode the paths above are guaranteed to be distinct.
     if format.write_text() {
         match std::fs::File::create(&text_path) {
             Ok(file) => {
@@ -12257,6 +12260,33 @@ mod tests {
             meta.len() > 0,
             "crashdump file is empty; write_crashdump_now failed silently"
         );
+    }
+
+    #[test]
+    fn both_crashdump_formats_do_not_overwrite_the_otp_text_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let text_path = dir.path().join("erl_crash.dump");
+        let cbor_path = dir.path().join("erl_crash.dump.cbor");
+
+        write_crashdump_now(
+            "both formats",
+            None,
+            None,
+            None,
+            Some(&text_path),
+            None,
+            dreamvm_config::CrashdumpFormat::Both,
+        );
+
+        let text = std::fs::read_to_string(&text_path)
+            .expect("both mode must preserve the OTP text crashdump");
+        assert!(text.starts_with("=erl_crash_dump:"), "{text}");
+        let cbor = dreamvm_logging::read_crashdump(
+            std::fs::File::open(&cbor_path)
+                .expect("both mode must write CBOR beside the OTP text crashdump"),
+        )
+        .expect("read CBOR crashdump");
+        assert_eq!(cbor.slogan, "both formats");
     }
 
     #[test]

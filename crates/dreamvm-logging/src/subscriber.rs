@@ -186,7 +186,7 @@ fn open_log_file(path: &Path) -> Option<Arc<File>> {
             // The subscriber is not installed yet, so eprintln! is the only
             // channel that reliably reaches the operator here.
             eprintln!(
-                "dreamvm: DREAM_LOG_FILE={} is not writable ({e}); logging to stdout instead",
+                "dreamvm: DREAM_LOG_FILE={} is not writable ({e}); logging to stderr instead",
                 path.display()
             );
             None

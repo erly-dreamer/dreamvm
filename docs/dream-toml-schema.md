@@ -111,14 +111,14 @@ prevents startup).
 ### `[logging] file`
 
 - **Type:** string (filesystem path)
-- **Default:** none (stdout)
+- **Default:** none (stderr)
 - **Required:** no
 - **Env override:** `DREAM_LOG_FILE`
 
 Routes the Rust-side `tracing` log to a file (append-or-create, no
-ANSI) instead of stdout. The env rung `DREAM_LOG_FILE` overrides this
+ANSI) instead of stderr. The env rung `DREAM_LOG_FILE` overrides this
 (mirroring `DREAM_LOG` / `DREAM_LOG_FORMAT`). An unwritable path warns
-on stderr and falls back to stdout -- it never crashes or mutes the VM.
+on stderr and falls back to stderr -- it never crashes or mutes the VM.
 Honoured on both `dream run` and the `daemon` subcommand.
 
 ### `[logging] max_no_bytes` / `[logging] max_no_files`
@@ -153,9 +153,10 @@ Whether a crashdump is written on a fatal fault.
   matching `erl`'s default when `ERL_CRASH_DUMP` is unset)
 - **Required:** no
 
-Output path for the crashdump file. DREAM writes both format files
-into the same directory: `<path>` for the CBOR file and `<dir>/erl_crash.dump`
-for the OTP text file (when format is `both` or `text`).
+Output path for the crashdump file. DREAM writes both formats into the same
+directory: `<path>` for CBOR and `<dir>/erl_crash.dump` for OTP text. When
+`both` uses the default `erl_crash.dump` path, the CBOR file is named
+`erl_crash.dump.cbor` so the two outputs cannot overwrite each other.
 
 ### `[crashdump] format`
 
@@ -169,12 +170,12 @@ Which format(s) to write on a fatal fault:
 
 | Value | Files written |
 | ----- | ------------- |
-| `"cbor"` | `<path>` (DREAM CBOR, queryable via `dreamvm-cli crashdump`) |
+| `"cbor"` | `<path>` (DREAM CBOR, queryable via `dreamvm crashdump`) |
 | `"text"` | `erl_crash.dump` in the same directory (OTP-compatible text) |
-| `"both"` | Both files side-by-side (the default) |
+| `"both"` | Both files side-by-side; a colliding CBOR path gains a `.cbor` suffix |
 
-The text file (`erl_crash.dump`) is parsed by `crashdump_viewer:start/1`
-and `:recon` dump tools. The CBOR file is read by `dreamvm-cli crashdump`
+The text file (`erl_crash.dump`) uses OTP crashdump section syntax. The CBOR
+file is read by `dreamvm crashdump`
 and queryable with `jq`. See `docs/operator-observability.md` (Crashdumps
 section) for the format comparison and `jq` workflow.
 
