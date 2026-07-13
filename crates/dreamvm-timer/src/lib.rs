@@ -61,7 +61,7 @@
 //! The one piece of process-global state the wheel reaches into is the shared
 //! reference counter that [`TimerWheel::start`] / `start_abs` mint from
 //! ([`dreamvm_term::next_ref_counter`], an `AtomicU64` `fetch_add`), plus the two
-//! `OnceLock` clock/atom statics ([`mono_epoch`], [`nonode_atom`]). All three are
+//! `OnceLock` clock/atom statics (`mono_epoch` and `nonode_atom`). All three are
 //! thread-safe, so N wheels minting refs on N scheduler threads at once still
 //! produce **globally-unique** timer refs -- no two wheels can collide on a ref.
 //! That global uniqueness is the load-bearing cross-thread invariant under N=CPU,
@@ -72,7 +72,7 @@
 //! wheel, so a `cancel_timer` / `read_timer` issued from a process that has since
 //! migrated to a sibling scheduler cannot find the ref in the *sibling's* wheel.
 //! The wheel stamps the arming scheduler's home into every minted ref (the third
-//! id word, [`Self::set_arming_home`] / [`arming_home_of_ref`]) so the BIF layer
+//! id word, [`TimerWheel::set_arming_home`] / [`arming_home_of_ref`]) so the BIF layer
 //! recovers the arming scheduler from the ref alone and ROUTES the cancel / read
 //! to the wheel that holds the timer -- OTP's `esdp->no`-in-the-ref discipline
 //! (`erl_hl_timer.c` `access_bif_timer`). Fire-time *delivery* is likewise routed
@@ -668,7 +668,7 @@ fn mono_epoch() -> std::time::Instant {
 /// the timer BIFs and the scheduler need a *shared, consistent* clock so a
 /// `start_timer` registered in one slot expires at the right wall-clock moment
 /// in a later slot. This is that shared source: milliseconds since a fixed
-/// process-global epoch ([`mono_epoch`]), which is monotonic and never goes
+/// process-global epoch (`mono_epoch`), which is monotonic and never goes
 /// backwards.
 ///
 /// OTP analogue: `erts_get_monotonic_time` (`erl_time_sup.c`) -- a monotonic
@@ -685,7 +685,7 @@ pub fn now_ms() -> u64 {
 /// [`now_ms`].
 ///
 /// This is the value `erlang:monotonic_time/0,1` reads (truncated to the
-/// requested unit). Sharing [`mono_epoch`] with [`now_ms`] is the load-bearing
+/// requested unit). Sharing the crate's single epoch with [`now_ms`] is the load-bearing
 /// part: `erlang:start_timer(monotonic_time(millisecond) + T, _, _, [{abs,
 /// true}])` computes its deadline against this clock, and the timer wheel's
 /// expiry sweep compares it against [`now_ms`]. If the two read different
