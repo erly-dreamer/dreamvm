@@ -30,7 +30,7 @@ dreamvm-nif = { path = "../dreamvm-nif" }
 dreamvm-nif-derive = { path = "../dreamvm-nif-derive" }
 # The messaging vocabulary (Delivery / classify / ReplyTo / Request / Dest).
 dreamvm-messaging = { path = "../dreamvm-messaging" }
-# The native call context (Env + BifEnv + the suspend poles).
+# The native BIF call context (`EnvOps` plus its non-suspending concrete form).
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 # Facade-owned BIF authoring. The proc macro routes its generated component
 # paths through this crate's hidden `__private` module for external consumers.

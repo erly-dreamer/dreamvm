@@ -18,7 +18,7 @@ use dreamvm_term::Term;
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 
 use crate::BifProcess;
-use crate::pole::{CanSuspend, IsSuspendable, NoSuspend, Pole};
+use crate::pole::{IsSuspendable, NoSuspend, Pole};
 use crate::{MemoryStats, ProcessSummary};
 
 /// Scheduler priority of a process (`erlang:process_flag(priority, _)`).
@@ -68,11 +68,11 @@ pub enum RegisterError {
 /// kept distinct from `'e` so the ctx borrow is `&'e mut Ctx<'a>`, never the
 /// invariant `&'a mut Ctx<'a>`.
 ///
-/// `S` is the suspend-capability typestate ([`crate::pole`]): [`NoSuspend`] is
-/// the implemented `#[bif]` pole, via [`BifEnv`] and [`Env::new_bif`].
-/// [`CanSuspend`] reserves the type-level shape for a future activation with a
-/// real suspension carrier; no application-facing runtime constructs it today.
-pub struct Env<'e, 'a, Proc: BifProcess, S: Pole = CanSuspend> {
+/// `S` is an internal suspend-capability marker ([`crate::pole`]). The default
+/// is [`NoSuspend`], the only context a runtime constructs today, via [`BifEnv`]
+/// and [`Env::new_bif`]. The reserved suspendable marker is runtime scaffolding,
+/// not part of `dreamvm-native`'s application facade.
+pub struct Env<'e, 'a, Proc: BifProcess, S: Pole = NoSuspend> {
     /// Self-directed tier: reduction charging, exception recording, yield
     /// check, and `apply` re-entry.
     proc: &'e mut Proc,
@@ -85,8 +85,9 @@ pub struct Env<'e, 'a, Proc: BifProcess, S: Pole = CanSuspend> {
     /// carrying an owned clone here costs a cheap interned-handle copy.
     caller: Pid,
     /// The pole's suspension seam: type-level ABSENT (`()`) on `NoSuspend`,
-    /// the placeholder carrier on `CanSuspend`. Unified with `'e`, so a future
-    /// real carrier cannot outlive the activation's `Env` borrow.
+    /// the placeholder carrier on the reserved suspendable marker. Unified
+    /// with `'e`, so a future real carrier cannot outlive the activation's
+    /// `Env` borrow.
     #[allow(dead_code)]
     carrier: S::Carrier<'e>,
 }
@@ -160,19 +161,17 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
     /// `erlang:apply/2`.
     ///
     /// **Non-suspending, on both poles.** `apply` is available on `BifEnv`
-    /// (`NoSuspend`) and the suspendable `Env` alike, and on both it is the
-    /// in-process, non-suspending re-entry: the fun runs on YOUR process, YOUR
-    /// reductions, YOUR fate -- the capability does not change with the caller's
-    /// tier. A callee that tries to suspend raises the catchable
-    /// `error:{inline_apply_suspended, MFA}` (substrate delta R6, wired with the
-    /// first `#[import(inline)]` consumer in C5); until then a suspend attempt
-    /// from an applied fun cannot arise, because no suspend verb is reachable
-    /// without a `CanSuspend` carrier the callee does not hold.
+    /// (`NoSuspend`) and the reserved internal pole alike. It is always an
+    /// in-process, non-suspending re-entry: the fun runs on the calling process
+    /// and its reduction budget. A callee that tries to suspend raises the
+    /// catchable `error:{inline_apply_suspended, MFA}` (substrate delta R6,
+    /// wired with the first `#[import(inline)]` consumer in C5); until then a
+    /// suspend attempt from an applied fun cannot arise, because no suspend
+    /// verb is reachable without a suspension carrier the callee does not hold.
     ///
     /// The result is the raw `Term`. The typed `apply<T: Decode>` spelling that
-    /// decodes the result (like `eval`) rides the public typed-`Env`
-    /// consolidation over the `dreamvm-nif` codec; it is not a layer-5 wrap
-    /// (the codec lives in a crate this one does not depend on).
+    /// decodes the result belongs above this layer, alongside the
+    /// `dreamvm-nif` codec this crate deliberately does not depend on.
     ///
     /// The `proc`/`ctx` disjoint split borrow is what makes this type-check.
     #[inline]

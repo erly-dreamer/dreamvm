@@ -197,13 +197,14 @@ pub mod messaging {
 
 #[cfg(feature = "beam")]
 pub mod env {
-    //! Native BIF call contexts and their suspension capability.
+    //! Native BIF call contexts.
     //!
-    //! **Stability: candidate.** [`NoSuspend`] is the concrete capability state
-    //! supplied to BIF authors today. No public API constructs [`CanSuspend`];
-    //! fibers use their own scheduler protocol.
+    //! **Stability: candidate.** BIF authors normally receive
+    //! `&mut dyn `[`EnvOps`] and do not construct the concrete [`Env`] or
+    //! [`BifEnv`] types. Every context exposed here is non-suspending. Rust code
+    //! that needs to park and resume uses [`Fiber`](crate::process::Fiber).
     //!
-    pub use dreamvm_bif_traits::pole::{CanSuspend, IsSuspendable, NoSuspend, Pole};
+    pub use dreamvm_bif_traits::pole::NoSuspend;
     pub use dreamvm_bif_traits::{BifEnv, Env, EnvOps};
 }
 
@@ -524,7 +525,7 @@ pub mod prelude {
     #[cfg(not(feature = "beam"))]
     pub use crate::embed::{BootError, Dream, DreamConfig, ShutdownOutcome};
     #[cfg(feature = "beam")]
-    pub use crate::env::{BifEnv, CanSuspend, Env, IsSuspendable, NoSuspend, Pole};
+    pub use crate::env::{BifEnv, Env, NoSuspend};
     #[cfg(feature = "beam")]
     pub use crate::imports::{EnvImportHost, ImportError, beam_module};
     #[cfg(feature = "beam")]

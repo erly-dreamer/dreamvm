@@ -628,6 +628,18 @@ mod tests {
         );
     }
 
+    /// Omitting the internal marker must name the context DREAM actually
+    /// constructs, not the reserved suspendable scaffold.
+    #[test]
+    fn env_defaults_to_the_bif_context() {
+        let node = "nonode@nohost".parse::<Atom>().unwrap();
+        let mut mock = MockProcess::new();
+        let mut ctx = ();
+        let env: Env<'_, '_, MockProcess> =
+            Env::new_bif(&mut mock, &mut ctx, Pid::new(node, 0, 0, 0));
+        let _bif_env: BifEnv<'_, '_, MockProcess> = env;
+    }
+
     /// The `Env` timer verbs (A6) forward to the `BifProcess` substrate ops.
     /// Against a stub with no timer engine they hit the trait defaults: arming
     /// rejects with `badarg` (symmetric with erly's `NodeSubstrate::start_timer`

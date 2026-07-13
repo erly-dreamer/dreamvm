@@ -33,6 +33,12 @@ fn current_process(env: &mut dyn EnvOps) -> Term {
     Term::pid(env.self_pid().into())
 }
 
+/// The named facade exposes the same usable BIF context as the prelude without
+/// requiring an application-facing suspension marker.
+pub fn current_process_from_named_env(env: &mut dyn sdk::env::EnvOps) -> Pid {
+    env.self_pid()
+}
+
 #[bif(
     module = "Elixir.NativeSdkConsumer.Nif",
     name = "byte_count",

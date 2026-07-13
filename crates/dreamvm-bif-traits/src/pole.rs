@@ -1,13 +1,14 @@
-//! The suspend-capability typestate for [`Env`](crate::Env).
+//! Internal suspend-capability markers for [`Env`](crate::Env).
 //!
 //! [`Env`](crate::Env) carries a sealed marker parameter `S: Pole` naming
 //! whether the surrounding activation may park the process:
 //!
 //! - [`NoSuspend`] is the implemented `#[bif]` pole. A BIF expresses waiting
 //!   through its return value rather than parking its Rust stack.
-//! - [`CanSuspend`] -- the reserved shape for an activation backed by a real
-//!   suspension carrier. No public activation constructs this pole today;
-//!   fibers use their own scheduler request protocol.
+//! - [`CanSuspend`] is compile-test scaffolding for a possible activation backed
+//!   by a real suspension carrier. No runtime constructs this pole today, and
+//!   `dreamvm-native` does not expose it to application authors. Fibers use
+//!   their own scheduler request protocol.
 //!
 //! The hidden probe on `Env` uses a per-method `S: IsSuspendable` bound so an
 //! attempted suspend from `NoSuspend` produces the custom compiler diagnostic.
@@ -41,8 +42,10 @@ impl Pole for NoSuspend {
     type Carrier<'y> = ();
 }
 
-/// The reserved suspendable pole. A future runtime activation may construct it
-/// only while owning a real suspension context.
+/// Internal scaffold for a possible suspendable activation.
+///
+/// No runtime constructs this type. The application SDK deliberately does not
+/// re-export it; the usable suspend-and-resume API is `Fiber`.
 pub struct CanSuspend;
 
 impl Pole for CanSuspend {

@@ -82,13 +82,10 @@ mod author_surface {
     type NamesReplyError = ReplyError;
     fn names_into_dest<T: IntoDest>() {}
 
-    // --- env: the call context + the suspend poles. ---
+    // --- env: the implemented, non-suspending BIF call context. ---
     type NamesEnv<'e, 'a, P, S> = Env<'e, 'a, P, S>;
     type NamesBifEnv<'e, 'a, P> = BifEnv<'e, 'a, P>;
-    type NamesCanSuspend = CanSuspend;
     type NamesNoSuspend = NoSuspend;
-    fn names_pole<S: Pole>() {}
-    fn names_is_suspendable<S: IsSuspendable>() {}
 
     // --- typed services and native process homes. ---
     fn names_typed_gen_server<T: TypedGenServer>() {}

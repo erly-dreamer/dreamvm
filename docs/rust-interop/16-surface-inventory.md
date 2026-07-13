@@ -46,7 +46,7 @@ additive). Erlang-visible names are `dreamvm*` by the naming law.
 | `dreamvm_native:get_state/1` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_native:get_state/2` | `experimental` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface -- `dreamvm-native` (148 items, 12 modules)
+## The Rust SDK surface -- `dreamvm-native` (145 items, 12 modules)
 
 `dreamvm-native` assembles its author surface from re-exports, so the
 crate an item comes FROM is the subsystem that owns it. Doc-hidden
@@ -54,7 +54,7 @@ macro plumbing is not part of this inventory.
 
 **The prelude is exactly the union of the non-internal modules -- a checked
 law, not a convention.** `use dreamvm_native::prelude::*` names the
-114 ordinary author items below. Internal modules remain available
+111 ordinary author items below. Internal modules remain available
 through explicit imports. `cargo xtask surface-inventory` fails if either set
 drifts.
 
@@ -97,17 +97,14 @@ drifts.
 | `Request` | `dreamvm-messaging` |
 | `classify` | `dreamvm-messaging` |
 
-### `dreamvm_native::env` -- tier `candidate` (7 items)
+### `dreamvm_native::env` -- tier `candidate` (4 items)
 
 | Item | Owning subsystem |
 | --- | --- |
 | `BifEnv` | `dreamvm-bif-traits` |
-| `CanSuspend` | `dreamvm-bif-traits` |
 | `Env` | `dreamvm-bif-traits` |
 | `EnvOps` | `dreamvm-bif-traits` |
-| `IsSuspendable` | `dreamvm-bif-traits` |
 | `NoSuspend` | `dreamvm-bif-traits` |
-| `Pole` | `dreamvm-bif-traits` |
 
 ### `dreamvm_native::bif` -- tier `experimental` (7 items)
 
@@ -284,11 +281,9 @@ see -- it can only render what `lib.rs` exports, so unexported surface is
 invisible to it.
 
 **Sealing is applied where an impl would be nonsense, and nowhere else.**
-A sealed trait cannot be implemented downstream. Two hold that seal today:
-`Pole` / `IsSuspendable` (the suspend poles are a closed set -- a third
-pole is a new suspension physics, a design event rather than an impl) and
-`ExitReasonExt` (sugar over the one concrete `ExitReason`; nothing
-consumes it generically, so a downstream impl could never be called).
+A sealed trait cannot be implemented downstream. `ExitReasonExt` holds
+that seal today: it is sugar over the one concrete `ExitReason`; nothing
+consumes it generically, so a downstream impl could never be called.
 Every other author-facing trait -- `Encode`, `Decode`, `DecodeRef`,
 `Inspect`, `Request`, `TypedGenServer`, `GenServer`, `Resource`,
 `ChildFactory`, `IntoDest` -- is one you are MEANT to implement, and stays

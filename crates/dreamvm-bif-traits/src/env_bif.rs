@@ -6,11 +6,10 @@
 //! It exposes the non-suspending environment effects without changing their
 //! behavior.
 //!
-//! Suspend methods are not on this trait: they require a `CanSuspend` carrier,
-//! which a `#[bif]` activation does not have. A BIF body holding
-//! `&mut dyn EnvOps` therefore cannot name a suspend method. The concrete
-//! `Env` compile-test probe carries the same `S: IsSuspendable` constraint for
-//! the reserved `CanSuspend` shape.
+//! Suspend methods are not on this trait. A BIF body holding
+//! `&mut dyn EnvOps` therefore cannot name a suspend method. The internal
+//! concrete `Env` compile-test probe separately checks the marker constraint
+//! reserved for a possible suspendable activation.
 
 use std::sync::Arc;
 
