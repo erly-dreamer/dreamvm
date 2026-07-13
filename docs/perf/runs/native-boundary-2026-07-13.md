@@ -1,9 +1,10 @@
 # Native Rust boundary benchmark, 2026-07-13
 
-This run validates the maintained `dreamvm-native` boundary benchmark against
-the public facade. It replaces the old composed native-service estimate with
-observed end-to-end calls. It is a diagnostic run on a shared development host,
-not a quiet-host baseline or a comparison with C BEAM.
+These runs validate the maintained `dreamvm-native` boundary benchmark against
+the public facade. The first run replaced the old composed native-service
+estimate and exposed a typed-service wakeup defect. The second run verified the
+fix. Both ran on a shared development host; neither is a quiet-host baseline or
+a comparison with C BEAM.
 
 ## Method
 
@@ -35,6 +36,8 @@ not contain per-call percentiles.
 
 ## Results
 
+### Initial diagnostic
+
 Codec-only rows perform request encode/decode and reply encode/decode:
 
 | Shape | Time estimate | Throughput estimate |
@@ -60,13 +63,52 @@ it into `Bytes`, whose owned codec would copy into a `Vec<u8>`. They measure the
 term-sharing path and are not a claim that every binary protocol is independent
 of payload size.
 
+### Idle-wake verification rerun
+
+The same optimized command and workload were run after the trusted host-effect
+sender began notifying the parked scheduler. Criterion's point estimates were:
+
+| Shape | Codec-only time | Codec-only throughput |
+| --- | ---: | ---: |
+| control | 621.51 ns | 1.609 million operations/s |
+| shared binary, 64 KiB | 744.54 ns | 1.343 million operations/s |
+
+| Service | Shape | Time per eight-call batch | Individual-call throughput |
+| --- | --- | ---: | ---: |
+| typed gen_server | control | 25.614 us | 312.3 thousand calls/s |
+| typed gen_server | shared binary, 64 KiB | 66.458 us | 120.4 thousand calls/s |
+| async task | control | 28.406 us | 281.6 thousand calls/s |
+| async task | shared binary, 64 KiB | 29.640 us | 269.9 thousand calls/s |
+| thread | control | 24.174 us | 330.9 thousand calls/s |
+| thread | shared binary, 64 KiB | 22.896 us | 349.4 thousand calls/s |
+| fiber | control | 30.170 us | 265.2 thousand calls/s |
+| fiber | shared binary, 64 KiB | 32.166 us | 248.7 thousand calls/s |
+
+The host was still shared and several confidence intervals were wide. Changes
+among the codec and bare-home rows are noise until reproduced on a quiet host.
+The typed-service change is different in scale: the control estimate fell from
+1.2688 ms to 25.614 us, about 49.5 times lower, and the shared-binary estimate
+fell from 1.7747 ms to 66.458 us, about 26.7 times lower.
+
 ## Findings
 
 The benchmark executes every public service path end to end and makes the
-codec-only portion visible beside it. The typed gen_server row is separated
-from the three bare homes by roughly the scheduler's millisecond idle-park
-scale. That is large enough to investigate, but this run does not prove the
-wakeup path is the cause. The follow-up is recorded in the interop backlog.
+codec-only portion visible beside it. The first run's millisecond typed-service
+gap was a lost scheduler wake, not an inherent callback-service cost.
+
+The request half already used bounded external ingress and notified the
+scheduler. The typed callback ran on a Tokio host task and queued its reply on
+the trusted `HostOp` channel, but that sender did not notify the scheduler. If
+the callback finished after the scheduler parked, the reply waited for
+`SchedulerRuntime`'s one-millisecond backstop. Async, thread, and fiber services
+reply through `Node`, whose external-ingress sender already carried the wake.
+
+A deterministic regression holds the typed callback until the scheduler has
+entered a multi-second idle park, then releases it and requires the reply before
+the backstop. It failed before the notifying trusted sender and passes with it.
+The rerun removes the millisecond step and puts the typed control row in the
+same range as the bare homes, confirming the traced cause without relying on
+benchmark timing alone.
 
 The bare-home results are close enough, and the host noisy enough, that their
 ordering is not useful. Choose among those homes for async, blocking, or

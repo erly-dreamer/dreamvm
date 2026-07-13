@@ -4,10 +4,11 @@
 //! ADR 0015's decisive constraint (ADR 0014): `ProcessTable` is owned by the
 //! `Scheduler` by value, one per scheduler thread, lock-free, never shared. A
 //! tokio host task therefore cannot hold `&mut ProcessTable`; every
-//! state-mutating `NodeSubstrate` op becomes a `HostOp` pushed onto a
-//! `std::sync::mpsc::Sender<HostOp>`. The scheduler holds the receiver and
-//! drains it at the slot boundary (C2), applying each op against the
-//! `ProcessTable` it owns.
+//! state-mutating `NodeSubstrate` op becomes a `HostOp` pushed through a
+//! [`HostOpSender`]. Its underlying `std::sync::mpsc` channel carries the
+//! effect; its coalescing notify wakes an idle scheduler. The scheduler holds
+//! the receiver and drains it at the slot boundary (C2), applying each op
+//! against the `ProcessTable` it owns.
 //!
 //! This enum is the *wire* between the two halves. It is deliberately built
 //! from canonical `erly_symbols` identity types (`Pid`, `Ref`, `Atom`) and
@@ -17,6 +18,60 @@
 
 use dreamvm_term::Term as DreamTerm;
 use erly_symbols::{Atom, Pid, Ref};
+
+/// A trusted host-effect sender that wakes the scheduler after queueing work.
+///
+/// The underlying channel remains the unbounded `std::sync::mpsc` lane used by
+/// compiled-in hosts. The optional notify is the scheduler's idle wake: a host
+/// callback may finish after the scheduler has parked, so queueing without a
+/// wake would leave the effect waiting for the park timeout.
+#[derive(Clone)]
+pub struct HostOpSender {
+    tx: std::sync::mpsc::Sender<HostOp>,
+    notify: Option<std::sync::Arc<tokio::sync::Notify>>,
+}
+
+/// The scheduler dropped its trusted host-effect receiver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostOpSendError;
+
+impl std::fmt::Display for HostOpSendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("scheduler HostOp channel closed")
+    }
+}
+
+impl std::error::Error for HostOpSendError {}
+
+impl HostOpSender {
+    /// Pair the trusted host-effect channel with its scheduler wake signal.
+    pub fn new(
+        tx: std::sync::mpsc::Sender<HostOp>,
+        notify: std::sync::Arc<tokio::sync::Notify>,
+    ) -> Self {
+        Self {
+            tx,
+            notify: Some(notify),
+        }
+    }
+
+    /// Wrap a channel for a synchronous driver that never parks.
+    ///
+    /// Background schedulers must use [`Self::new`] so work queued after an
+    /// idle transition cannot wait for a polling backstop.
+    pub fn without_wake(tx: std::sync::mpsc::Sender<HostOp>) -> Self {
+        Self { tx, notify: None }
+    }
+
+    /// Queue one effect and wake the scheduler when the queue accepted it.
+    pub fn send(&self, op: HostOp) -> Result<(), HostOpSendError> {
+        self.tx.send(op).map_err(|_| HostOpSendError)?;
+        if let Some(notify) = &self.notify {
+            notify.notify_one();
+        }
+        Ok(())
+    }
+}
 
 /// Scheduler acknowledgement for an ordered external-ingress fence.
 ///

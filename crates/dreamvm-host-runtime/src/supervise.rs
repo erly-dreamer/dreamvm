@@ -31,12 +31,10 @@
 //! site whose task has no BEAM-visible pid passes `None` and keeps today's
 //! log-only behaviour (we never invent a pid).
 
+use dreamvm_node_substrate::{HostOp, HostOpSender};
+use erly_symbols::Pid;
 use std::any::Any;
 use std::future::Future;
-use std::sync::mpsc::Sender as StdSender;
-
-use dreamvm_node_substrate::HostOp;
-use erly_symbols::Pid;
 use tokio::runtime::Handle;
 
 /// How a supervised host task's watcher reaches the scheduler to translate a
@@ -50,7 +48,7 @@ pub(crate) struct HostExitRoute {
     /// The BEAM pid to exit abnormally on a panic.
     pub pid: Pid,
     /// The scheduler's host-op effect channel (ADR 0015 C2).
-    pub host_op_tx: StdSender<HostOp>,
+    pub host_op_tx: HostOpSender,
 }
 
 /// A panic that escaped a supervised host task.

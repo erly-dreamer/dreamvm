@@ -2047,7 +2047,7 @@ impl Scheduler {
             .register_waker(Arc::new(move || notify.notify_one()));
     }
 
-    /// Clone the `HostOp` effect-channel sender (ADR 0015 C2).
+    /// Clone the trusted `HostOp` effect-channel sender (ADR 0015 C2).
     ///
     /// The erly host drive task (C3) constructs a
     /// [`dreamvm_node_substrate::DreamSubstrateTx`] around the returned
@@ -2059,9 +2059,17 @@ impl Scheduler {
     /// this exposes the receiver-backed sender the Tx is built around (mirroring
     /// [`Self::dist_inbox_sender`]), and C3 connects an erly `FileHost` to it.
     /// Multiple clones may push concurrently; the backing `std::sync::mpsc`
-    /// channel serialises them onto the single scheduler consumer.
-    pub fn host_op_sender(&self) -> std::sync::mpsc::Sender<dreamvm_node_substrate::HostOp> {
-        self.io.host_op_tx.clone()
+    /// channel serialises them onto the single scheduler consumer. A successful
+    /// push also pokes the scheduler's idle wake, because a host callback may
+    /// finish after the scheduler has parked.
+    pub fn host_op_sender(&self) -> dreamvm_node_substrate::HostOpSender {
+        self.io
+            .host_op_notify_active
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        dreamvm_node_substrate::HostOpSender::new(
+            self.io.host_op_tx.clone(),
+            Arc::clone(&self.io.host_op_notify),
+        )
     }
 
     /// Clone the runtime child-spawn request sender (v0.8 C1 supervisor seam).
@@ -2098,6 +2106,9 @@ impl Scheduler {
         self.io
             .external_ingress_active
             .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.io
+            .host_op_notify_active
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         self.io.host_op_bounded_tx.clone()
     }
 
@@ -2113,7 +2124,7 @@ impl Scheduler {
     /// module and `docs/design/native-callback-into-beam.md`.
     pub fn native_callback_handle(&self) -> NativeCallbackHandle {
         NativeCallbackHandle::new(
-            self.io.host_op_tx.clone(),
+            self.host_op_sender(),
             Arc::clone(&self.io.native_apply_pending),
             self.arc_atom_table(),
             Arc::clone(&self.io.native_apply_token),
@@ -2136,13 +2147,16 @@ impl Scheduler {
         self.io
             .external_ingress_active
             .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.io
+            .host_op_notify_active
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         dreamvm_node_substrate::EvalHandle::new(
             self.io.host_op_bounded_tx.clone(),
             self.io.host_op_tx.clone(),
             Arc::clone(&self.io.eval_pending),
             self.table.local_node().clone(),
             self.table.arc_pid_gen().next(),
-            Arc::clone(&self.io.external_ingress_notify),
+            Arc::clone(&self.io.host_op_notify),
         )
     }
 

@@ -802,7 +802,9 @@ concern (see `dreamvm-jit-cranelift.md` JIT reduction accounting).
   in-process erly-host `NodeSubstrate` seam. `SchedulerIo` holds
   `host_op_tx: Sender<HostOp>` / `host_op_rx: Receiver<HostOp>` (a
   `std::sync::mpsc` pair, constructed in `SchedulerIo::new`).
-  `Scheduler::host_op_sender()` exposes a clone of the sender so the erly
+  `Scheduler::host_op_sender()` wraps a clone of the sender with the shared
+  host-op idle notify so off-slot callbacks wake the scheduler after queueing
+  an effect. The erly
   host drive task (C3, in `dreamvm-host-runtime`) can build a
   `dreamvm_node_substrate::DreamSubstrateTx` around it -- mirroring how
   `dist_inbox_sender()` exposes the dist producer half. `drain_host_ops()`
@@ -819,8 +821,8 @@ concern (see `dreamvm-jit-cranelift.md` JIT reduction accounting).
   dist-monitor queues; `Link`/`Unlink` -> `link`/`unlink`; `Exit` -> a
   `Signal::Exit` into the target's queue + wakeup; `SpawnReply` ->
   `pending_dist_spawn_req_replies`. No new `ProcessTable` method was needed.
-  N=1 byte-identical: no host drives the channel until C3, so the drained
-  channel is empty in every current test. **N>1 seam:** at N>1 a
+  The notify coalesces concurrent effects; the channel remains the ordered
+  effect wire. **N>1 seam:** at N>1 a
   `HostOp::Reply` whose caller lives on another scheduler routes to that
   caller's cross-scheduler inbox (ADR 0014 §3); the routing point is
   `apply_host_op`'s `Reply` arm (and the local-`Send` arm), marked in the

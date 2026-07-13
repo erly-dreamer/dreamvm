@@ -55,7 +55,6 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::Sender as MpscSender;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_etf::{EtfError, etf_to_dream};
@@ -63,7 +62,7 @@ use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 use tokio::sync::oneshot;
 
-use crate::HostOp;
+use crate::{HostOp, HostOpSender};
 
 /// The shared token -> one-shot-sender handoff registry backing
 /// [`HostOp::ApplyMfaNative`] / [`HostOp::ApplyFunNative`].
@@ -105,7 +104,7 @@ impl std::error::Error for NativeCallbackError {}
 /// `Scheduler::native_callback_handle` (`dreamvm-sched` re-export).
 #[derive(Clone)]
 pub struct NativeCallbackHandle {
-    host_op_tx: MpscSender<HostOp>,
+    host_op_tx: HostOpSender,
     pending: NativeApplyPending,
     atom_table: Arc<AtomTable>,
     next_token: Arc<AtomicU64>,
@@ -121,7 +120,7 @@ impl NativeCallbackHandle {
     /// per-slot `sni_fun` handle) MUST share one counter so their tokens never
     /// collide in the one shared [`NativeApplyPending`] map.
     pub fn new(
-        host_op_tx: MpscSender<HostOp>,
+        host_op_tx: HostOpSender,
         pending: NativeApplyPending,
         atom_table: Arc<AtomTable>,
         next_token: Arc<AtomicU64>,
@@ -300,7 +299,7 @@ mod tests {
     fn handle() -> NativeCallbackHandle {
         let (tx, _rx) = std::sync::mpsc::channel();
         NativeCallbackHandle::new(
-            tx,
+            HostOpSender::without_wake(tx),
             Arc::new(std::sync::Mutex::new(HashMap::new())),
             Arc::new(AtomTable::default()),
             Arc::new(AtomicU64::new(0)),

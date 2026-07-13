@@ -135,8 +135,8 @@ Criterion builds the optimized bench profile and reports aggregate time and
 throughput. It does not report per-request tail latency, memory use, startup,
 distribution, or an equivalent C BEAM service. Run an application-shaped load
 test for those questions. Do not use debug-build timings or turn these rows
-into universal home rankings. The first reproducibility run and its host
-caveats are recorded in the
+into universal home rankings. The initial diagnostic and its wake-path
+verification rerun, including the shared-host caveats, are recorded in the
 [performance notebook](../perf/runs/native-boundary-2026-07-13.md).
 
 `just gate` runs Criterion's one-iteration test mode to verify every row's

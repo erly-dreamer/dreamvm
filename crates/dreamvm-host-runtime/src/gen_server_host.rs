@@ -47,11 +47,10 @@
 //! over these services is `gen_supervisor_host` (C1's second half).
 
 use std::sync::Arc;
-use std::sync::mpsc::Sender as StdSender;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_etf::dream_to_etf;
-use dreamvm_node_substrate::{DreamSubstrateTx, HostOp, SubstrateError};
+use dreamvm_node_substrate::{DreamSubstrateTx, HostOpSender, SubstrateError};
 use dreamvm_process::{PidGenerator, SpawnOpts};
 use dreamvm_rust_process::{RustProcess, spawn_rust_process};
 use dreamvm_sched::Scheduler;
@@ -467,7 +466,7 @@ fn run_continue_chain<G: GenServer>(
 #[allow(clippy::too_many_arguments)]
 async fn drive<G: GenServer>(
     mut inbound_rx: UnboundedReceiver<GenServerInboundEvent>,
-    host_op_tx: StdSender<HostOp>,
+    host_op_tx: HostOpSender,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
     pid: ErlPid,
@@ -539,7 +538,7 @@ async fn drive<G: GenServer>(
 #[allow(clippy::too_many_arguments)]
 async fn drive_hibernating<G: Hibernate>(
     mut inbound_rx: UnboundedReceiver<GenServerInboundEvent>,
-    host_op_tx: StdSender<HostOp>,
+    host_op_tx: HostOpSender,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
     pid: ErlPid,

@@ -17,8 +17,9 @@
 //! - **`DreamSubstrateTx`** (this crate, C1): lives in the tokio host task,
 //!   implements [`NodeSubstrate`] **push-only**. Its *state-mutating* ops
 //!   ([`reply_gen_call`](NodeSubstrate::reply_gen_call), `send`, `register`,
-//!   `monitor`, ...) build a typed [`HostOp`] and push it onto a
-//!   `std::sync::mpsc::Sender<HostOp>`. Its *pure-alloc / read* ops
+//!   `monitor`, ...) build a typed [`HostOp`] and push it through a
+//!   [`HostOpSender`] that wakes an idle scheduler after queueing. Its
+//!   *pure-alloc / read* ops
 //!   (`local_pid`, `local_ref`, `whereis`, `is_process_alive`, `is_local_pid`)
 //!   answer from `Send + Sync` snapshots the task owns -- no table access.
 //! - **The `HostOp` drain** (the scheduler, C2 -- not in this crate): holds the
@@ -56,7 +57,8 @@ use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
 
 pub use eval::{EvalDispatchError, EvalHandle, EvalPending};
 pub use host_op::{
-    HostOp, MonitorTarget as HostMonitorTarget, QuiescenceAck, SendDest, SpawnReplyResponse,
+    HostOp, HostOpSendError, HostOpSender, MonitorTarget as HostMonitorTarget, QuiescenceAck,
+    SendDest, SpawnReplyResponse,
 };
 pub use native_callback::{
     NativeApplyPending, NativeCallbackError, NativeCallbackHandle,
@@ -129,7 +131,7 @@ pub enum SubstrateError {
 ///   v1 file host needs none).
 pub struct DreamSubstrateTx {
     /// The channel to the scheduler-side `HostOp` drain (C2).
-    tx: Sender<HostOp>,
+    tx: HostOpSender,
     /// The node pid generator (shared), for `local_pid` / `is_local_pid`.
     pid_gen: Arc<PidGenerator>,
     /// The shared node atom table, for etf -> DREAM term conversion.
@@ -170,7 +172,7 @@ impl DreamSubstrateTx {
     /// The file / code / io hosts use this: their `is_process_alive` / `whereis`
     /// answer from the `own_names` snapshot. A host needing authoritative reads
     /// (global) uses [`Self::with_query`] instead.
-    pub fn new(tx: Sender<HostOp>, pid_gen: Arc<PidGenerator>, atom_table: Arc<AtomTable>) -> Self {
+    pub fn new(tx: HostOpSender, pid_gen: Arc<PidGenerator>, atom_table: Arc<AtomTable>) -> Self {
         Self {
             tx,
             pid_gen,
@@ -193,7 +195,7 @@ impl DreamSubstrateTx {
     /// give). The scheduler holds the matching receiver and answers it in its
     /// `drain_substrate_queries` step.
     pub fn with_query(
-        tx: Sender<HostOp>,
+        tx: HostOpSender,
         query_tx: Sender<SubstrateQuery>,
         pid_gen: Arc<PidGenerator>,
         atom_table: Arc<AtomTable>,

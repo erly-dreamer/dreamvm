@@ -123,10 +123,21 @@ impl SchedulerRuntime {
     /// dedicated thread entered into `handle`. `owned_runtime` is `Some` only when
     /// DREAM built the runtime (torn down at shutdown); `None` for a lent handle.
     fn spawn_inner(
+        scheduler: Scheduler,
+        handle: tokio::runtime::Handle,
+        owned_runtime: Option<tokio::runtime::Runtime>,
+        thread_ceiling: usize,
+    ) -> Self {
+        Self::spawn_inner_with_idle_park(scheduler, handle, owned_runtime, thread_ceiling, 1, None)
+    }
+
+    fn spawn_inner_with_idle_park(
         mut scheduler: Scheduler,
         handle: tokio::runtime::Handle,
         owned_runtime: Option<tokio::runtime::Runtime>,
         thread_ceiling: usize,
+        idle_park_ms: u64,
+        idle_park_tx: Option<std::sync::mpsc::Sender<()>>,
     ) -> Self {
         let ingress_tx = scheduler.host_op_bounded_sender();
         let node = Node::new(
@@ -171,7 +182,10 @@ impl SchedulerRuntime {
                     // Idle: park briefly so an arriving eval op wakes us within the
                     // backstop rather than busy-spinning a core.
                     if let RunResult::Drained = scheduler.run_one() {
-                        scheduler.park_for_io_public(1);
+                        if let Some(tx) = &idle_park_tx {
+                            let _ = tx.send(());
+                        }
+                        scheduler.park_for_io_public(idle_park_ms);
                     }
                 }
             })
@@ -358,3 +372,5 @@ impl Drop for SchedulerRuntime {
 
 #[cfg(test)]
 mod cancellation_tests;
+#[cfg(test)]
+mod idle_wake_tests;

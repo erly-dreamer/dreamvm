@@ -66,7 +66,9 @@ BEAM mailbox
 The `RustProcess` has the BEAM-visible pid and mailbox. Async host state lives
 off the scheduler thread. `DreamSubstrateTx` is push-oriented: host tasks ask
 the scheduler to send, reply, register, exit, start timers, or perform other VM
-effects. Services that require an authoritative read use the bounded
+effects. Its trusted sender wakes an idle scheduler after queueing an effect,
+so a callback reply does not wait for the scheduler's park backstop. Services
+that require an authoritative read use the bounded
 `SubstrateQuery` request/reply hatch instead of sharing the `ProcessTable`.
 
 Fiber processes are the exception to the off-thread execution rule: their

@@ -50,7 +50,7 @@ use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_etf::dream_to_etf;
-use dreamvm_node_substrate::{DreamSubstrateTx, HostMailbox, HostOp, SubstrateError};
+use dreamvm_node_substrate::{DreamSubstrateTx, HostMailbox, HostOp, HostOpSender, SubstrateError};
 use dreamvm_process::{ExitReason, PidGenerator, SpawnOpts};
 use dreamvm_rust_process::{RustProcess, spawn_rust_process};
 use dreamvm_sched::{ChildSpawnError, Scheduler, SpawnChildRequest};
@@ -419,7 +419,7 @@ fn drive_retries_until_settled(
 /// exit, so its linked / monitoring peers see the reason. The drive task cannot
 /// hold `&mut Scheduler`, so it queues a [`HostOp::TerminateLocal`] the scheduler
 /// drain applies (the same exit path the P2 panic route uses).
-fn stop_supervisor(host_op_tx: &StdSender<HostOp>, supervisor_pid: &ErlPid) {
+fn stop_supervisor(host_op_tx: &HostOpSender, supervisor_pid: &ErlPid) {
     let reason = DreamTerm::tuple(vec![
         DreamTerm::atom_indexed(dreamvm_term::AtomIndex::pack(Atom::known("shutdown"), 0, 0)),
         DreamTerm::atom_indexed(dreamvm_term::AtomIndex::pack(
@@ -473,7 +473,7 @@ fn decode_supervisor_event(etf: &EtfTerm) -> Option<SubstrateEvent> {
 #[allow(clippy::too_many_arguments)]
 async fn drive(
     mut inbound_rx: UnboundedReceiver<DreamTerm>,
-    host_op_tx: StdSender<HostOp>,
+    host_op_tx: HostOpSender,
     spawn_child_tx: StdSender<SpawnChildRequest>,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,

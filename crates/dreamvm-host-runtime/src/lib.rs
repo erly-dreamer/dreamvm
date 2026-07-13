@@ -117,7 +117,7 @@ pub use file_host::{
 #[cfg(not(feature = "beam"))]
 pub struct SubstrateWiring {
     /// Trusted native-host effect lane.
-    pub host_op_tx: std::sync::mpsc::Sender<dreamvm_node_substrate::HostOp>,
+    pub host_op_tx: dreamvm_node_substrate::HostOpSender,
     /// VM-scoped pid generator.
     pub pid_gen: std::sync::Arc<dreamvm_process::PidGenerator>,
     /// VM-scoped atom table.

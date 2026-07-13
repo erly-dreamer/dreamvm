@@ -129,12 +129,13 @@
 //! practice.
 
 use std::sync::Arc;
-use std::sync::mpsc::Sender as StdSender;
-use std::sync::mpsc::{Receiver as StdReceiver, TryRecvError, channel as std_channel};
+use std::sync::mpsc::{
+    Receiver as StdReceiver, Sender as StdSender, TryRecvError, channel as std_channel,
+};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_etf::dream_to_etf;
-use dreamvm_node_substrate::{DreamSubstrateTx, HostMailbox, HostOp};
+use dreamvm_node_substrate::{DreamSubstrateTx, HostMailbox, HostOp, HostOpSender};
 use dreamvm_process::{PidGenerator, Process, ProcessTable, SpawnOpts};
 use dreamvm_rust_process::{DriveRustProcess, spawn_rust_process, take_native_message};
 use dreamvm_sched::Scheduler;
@@ -190,7 +191,7 @@ pub struct FileHostInbound {
 /// `query_tx: Some(sched.substrate_query_sender())`.
 pub struct SubstrateWiring {
     /// The scheduler's `HostOp` effect sender (`Scheduler::host_op_sender`).
-    pub host_op_tx: StdSender<HostOp>,
+    pub host_op_tx: HostOpSender,
     /// The node pid generator (for `DreamSubstrateTx`'s `local_pid` ops).
     pub pid_gen: Arc<PidGenerator>,
     /// The shared node atom table (for etf <-> DREAM term conversion).
@@ -728,7 +729,7 @@ async fn drive(
     mut inbound_rx: UnboundedReceiver<DreamTerm>,
     mut device_msg_rx: UnboundedReceiver<(ErlPid, DreamTerm)>,
     lifecycle_tx: StdSender<DeviceLifecycle>,
-    host_op_tx: StdSender<HostOp>,
+    host_op_tx: HostOpSender,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
     root: FileRoot,

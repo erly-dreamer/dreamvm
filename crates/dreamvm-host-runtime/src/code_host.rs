@@ -123,11 +123,10 @@
 //! inside the drive task) and launches the drive task.
 
 use std::sync::Arc;
-use std::sync::mpsc::Sender as StdSender;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_etf::dream_to_etf;
-use dreamvm_node_substrate::{DreamSubstrateTx, HostOp};
+use dreamvm_node_substrate::{DreamSubstrateTx, HostOp, HostOpSender};
 use dreamvm_process::{PidGenerator, SpawnOpts};
 use dreamvm_rust_process::spawn_rust_process;
 use dreamvm_sched::Scheduler;
@@ -339,7 +338,7 @@ pub fn install_code_host(sched: &mut Scheduler, runtime: &Handle) -> ErlPid {
 /// (OTP `code_server.erl:92-93`).
 async fn drive(
     mut inbound_rx: UnboundedReceiver<DreamTerm>,
-    host_op_tx: StdSender<HostOp>,
+    host_op_tx: HostOpSender,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
     modules: Vec<ModuleEntry>,

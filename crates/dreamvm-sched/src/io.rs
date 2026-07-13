@@ -169,6 +169,13 @@ pub struct SchedulerIo {
     /// discipline, cf. `SocketDeliveryRegistry`'s registered-count gate).
     pub external_ingress_active: AtomicBool,
 
+    /// Whether a producer can queue a `HostOp` while the scheduler is parked.
+    ///
+    /// Latched on when either trusted host ingress or bounded external ingress
+    /// is handed out. The idle path uses it to avoid selecting on an otherwise
+    /// unreachable notify in compute-only schedulers.
+    pub host_op_notify_active: AtomicBool,
+
     /// Fence acknowledgements observed during the current host-op pass. They
     /// fire only after both ingress lanes have completed that pass.
     pub pending_quiescence_acks: Vec<dreamvm_node_substrate::QuiescenceAck>,
@@ -374,13 +381,12 @@ pub struct SchedulerIo {
     /// scheduler with no in-flight eval.
     pub eval_runners: HashMap<ErlRef, ErlPid>,
 
-    /// The idle-wake signal an off-VM producer pokes after pushing onto the
-    /// bounded external-ingress lane (v0.8 C3), so an idle-parked scheduler
-    /// (`do_park_for_io`) wakes and drains the op within one loop trip instead of
-    /// waiting out the `<=10ms` backstop. Mirrors [`Self::socket_delivery_notify`]
-    /// for the ingress lane; the [`EvalHandle`](dreamvm_node_substrate::EvalHandle)
-    /// fires it. Inert until the external-ingress lane is latched on.
-    pub external_ingress_notify: Arc<tokio::sync::Notify>,
+    /// The idle-wake signal a host-op producer pokes after queueing work.
+    ///
+    /// Shared by the trusted host-effect lane and bounded external ingress, so
+    /// replies produced by off-slot host callbacks wake a parked scheduler just
+    /// as calls arriving through `Node` do. `Notify` coalesces concurrent sends.
+    pub host_op_notify: Arc<tokio::sync::Notify>,
 }
 
 /// A one-shot route recorded when a transient applier is spawned: on the
@@ -477,6 +483,7 @@ impl SchedulerIo {
             host_op_bounded_tx,
             host_op_bounded_rx,
             external_ingress_active: AtomicBool::new(false),
+            host_op_notify_active: AtomicBool::new(false),
             pending_quiescence_acks: Vec::new(),
             query_tx,
             query_rx,
@@ -495,7 +502,7 @@ impl SchedulerIo {
             native_apply_token: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             eval_pending: Arc::new(std::sync::Mutex::new(HashMap::new())),
             eval_runners: HashMap::new(),
-            external_ingress_notify: Arc::new(tokio::sync::Notify::new()),
+            host_op_notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
 

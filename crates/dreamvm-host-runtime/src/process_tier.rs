@@ -56,7 +56,7 @@ use dreamvm_fiber::{
 use crate::node::SpawnProcessError;
 use dreamvm_messaging::{Delivery, classify};
 use dreamvm_nif::{Decode, Encode, OwnedTerm};
-use dreamvm_node_substrate::HostOp;
+use dreamvm_node_substrate::{HostOp, HostOpSender};
 use dreamvm_process::{ExitReason, SpawnOpts};
 use dreamvm_rust_process::{RustProcess, spawn_rust_process};
 use dreamvm_sched::{ChildSpawnError, Scheduler, SpawnChildFactory};
@@ -343,7 +343,7 @@ enum TaskFault {
 fn finalize(
     outcome: Result<(), TaskFault>,
     latch: &AckLatch,
-    host_op_tx: &StdSender<HostOp>,
+    host_op_tx: &HostOpSender,
     pid: &ErlPid,
     service: &str,
 ) {
@@ -387,7 +387,7 @@ fn finalize(
 async fn drive_async(
     fut: Pin<Box<dyn Future<Output = Result<(), ExitReason>> + Send>>,
     latch: AckLatch,
-    host_op_tx: StdSender<HostOp>,
+    host_op_tx: HostOpSender,
     pid: ErlPid,
     service: String,
 ) {
@@ -702,7 +702,7 @@ fn install_tier_bridge(
     link_to_parent: &Option<ErlPid>,
     trap_exit: bool,
     native_type: &'static str,
-) -> Result<(ErlPid, StdSender<HostOp>), ChildSpawnError> {
+) -> Result<(ErlPid, HostOpSender), ChildSpawnError> {
     let (pid, host) = spawn_rust_process(bridge, SpawnOpts::default(), sched.process_table_mut());
     let name_idx = dreamvm_term::AtomIndex::pack(name.clone(), 0, 0);
     if sched
@@ -863,7 +863,7 @@ pub(crate) fn thread_spawn_factory(
 fn finalize_thread(
     outcome: std::thread::Result<Result<(), ExitReason>>,
     latch: &AckLatch,
-    host_op_tx: &StdSender<HostOp>,
+    host_op_tx: &HostOpSender,
     pid: &ErlPid,
     service: &str,
 ) {

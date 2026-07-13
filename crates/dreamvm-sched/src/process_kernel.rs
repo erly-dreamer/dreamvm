@@ -162,8 +162,12 @@ impl ProcessKernel {
 
     /// Clone the trusted native-host effect sender.
     #[must_use]
-    pub fn host_op_sender(&self) -> std::sync::mpsc::Sender<HostOp> {
-        self.host_op_tx.clone()
+    pub fn host_op_sender(&self) -> dreamvm_node_substrate::HostOpSender {
+        self.external_ingress_active.store(true, Ordering::Relaxed);
+        dreamvm_node_substrate::HostOpSender::new(
+            self.host_op_tx.clone(),
+            Arc::clone(&self.external_ingress_notify),
+        )
     }
 
     /// Clone the bounded off-VM ingress sender.

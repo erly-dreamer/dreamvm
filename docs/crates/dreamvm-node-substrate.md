@@ -70,6 +70,12 @@ lane. A destructor therefore never waits for bounded capacity and cannot lose
 cleanup when request ingress is saturated; the scheduler remains the sole
 owner that unregisters the alias and kills an eval runner.
 
+Trusted host effects use `HostOpSender`: an ordered `std::sync::mpsc` sender
+paired with the VM's coalescing idle notify. A Tokio host may finish a callback
+after the scheduler parks; the notify makes that reply visible within the next
+loop trip rather than at the park timeout. Bare synchronous test drivers may
+construct `DreamSubstrateTx` from a raw sender because they do not park.
+
 ## What this crate is (and why it is documented now, not built now)
 
 The DREAM-side implementation of erly's `NodeSubstrate` trait: DREAM's

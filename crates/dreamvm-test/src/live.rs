@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use dreamvm_host_runtime::{Node, SchedulerRuntime};
 use dreamvm_nif::{Decode, OwnedTerm, TermRef};
-use dreamvm_node_substrate::HostOp;
+use dreamvm_node_substrate::{HostOp, HostOpSender};
 use dreamvm_process::SpawnOpts;
 use dreamvm_rust_process::{RustProcess, spawn_rust_process};
 use dreamvm_term::{AtomIndex, OffHeapTerm, Term};
@@ -57,7 +57,7 @@ pub struct LiveVm {
     sink_rx: StdReceiver<OffHeapTerm>,
     sink_name: Atom,
     sink_pid: Pid,
-    host_op_tx: StdSender<HostOp>,
+    host_op_tx: HostOpSender,
 }
 
 impl Default for LiveVm {

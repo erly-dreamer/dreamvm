@@ -746,7 +746,7 @@ impl Scheduler {
         dreamvm_bif_ssl::set_current_tls_registry(Arc::clone(&self.env.tls_registry));
         dreamvm_node_substrate::set_current_native_callback_handle(
             dreamvm_node_substrate::NativeCallbackHandle::new(
-                self.io.host_op_tx.clone(),
+                self.host_op_sender(),
                 Arc::clone(&self.io.native_apply_pending),
                 Arc::clone(&self.env.atom_table),
                 Arc::clone(&self.io.native_apply_token),
@@ -4155,26 +4155,25 @@ impl Scheduler {
         // in flight, instead of blind-`thread::sleep`ing out `max_wait_ms` (the
         // persistent-TLS-acceptor liveness fix).
         let has_traps = self.has_pending_traps();
-        // Off-VM external-ingress wakeup (v0.8 C3): when the bounded ingress lane
-        // is latched on, an off-VM producer pokes `external_ingress_notify` after
-        // pushing an eval/call/send op. Wake on it so the op drains within one
-        // loop trip instead of waiting out `max_wait_ms` -- the sub-backstop
-        // latency the `Node` handle needs.
-        let has_ext_ingress = self
+        // Host-op ingress wakeup: trusted host callbacks and bounded off-VM
+        // callers can both queue work after this scheduler parks. Their senders
+        // poke one shared notify so replies and incoming requests drain within
+        // one loop trip instead of waiting out `max_wait_ms`.
+        let has_host_ingress = self
             .io
-            .external_ingress_active
+            .host_op_notify_active
             .load(std::sync::atomic::Ordering::Relaxed);
         if (!self.io.port_table.is_empty()
             || multi_sched
             || has_sockets
             || has_traps
-            || has_ext_ingress)
+            || has_host_ingress)
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
             let port_notify = Arc::clone(self.io.port_table.data_notify());
             let inbox_notify = Arc::clone(&self.io.sched_inbox_notify);
             let socket_notify = Arc::clone(&self.io.socket_delivery_notify);
-            let ingress_notify = Arc::clone(&self.io.external_ingress_notify);
+            let ingress_notify = Arc::clone(&self.io.host_op_notify);
             handle.block_on(async move {
                 let sleep = tokio::time::sleep(std::time::Duration::from_millis(max_wait_ms));
                 tokio::pin!(sleep);

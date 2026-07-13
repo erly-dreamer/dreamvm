@@ -943,7 +943,7 @@ fn supervised_task_panic_with_exit_route_pushes_rust_panic_terminate() {
             "exit_route_service",
             Some(HostExitRoute {
                 pid: host_pid.clone(),
-                host_op_tx,
+                host_op_tx: dreamvm_node_substrate::HostOpSender::without_wake(host_op_tx),
             }),
             async {
                 panic!("boom with a route");
@@ -1013,7 +1013,7 @@ fn supervised_task_clean_exit_with_route_pushes_nothing() {
             "clean_service",
             Some(HostExitRoute {
                 pid: host_pid,
-                host_op_tx,
+                host_op_tx: dreamvm_node_substrate::HostOpSender::without_wake(host_op_tx),
             }),
             async { /* returns cleanly */ },
         );

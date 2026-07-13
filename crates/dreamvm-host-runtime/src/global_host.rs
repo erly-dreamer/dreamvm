@@ -75,7 +75,7 @@ use std::sync::mpsc::Sender as StdSender;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_etf::dream_to_etf;
-use dreamvm_node_substrate::{DreamSubstrateTx, HostOp, SubstrateQuery};
+use dreamvm_node_substrate::{DreamSubstrateTx, HostOp, HostOpSender, SubstrateQuery};
 use dreamvm_process::{PidGenerator, SpawnOpts};
 use dreamvm_rust_process::spawn_rust_process;
 use dreamvm_sched::Scheduler;
@@ -316,7 +316,7 @@ impl GlobalRequest {
 /// the supervisor's `HostOp::Register` (in `start`) is the sole name binding.
 async fn drive(
     mut inbound_rx: UnboundedReceiver<DreamTerm>,
-    host_op_tx: StdSender<HostOp>,
+    host_op_tx: HostOpSender,
     query_tx: Option<StdSender<SubstrateQuery>>,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,

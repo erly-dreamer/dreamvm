@@ -89,12 +89,11 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::sync::mpsc::Sender as StdSender;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_etf::dream_to_etf;
 use dreamvm_node_substrate::{
-    DreamSubstrateTx, HostOp, NODEDOWN_FORWARD_SENTINEL, NODEUP_FORWARD_SENTINEL,
+    DreamSubstrateTx, HostOp, HostOpSender, NODEDOWN_FORWARD_SENTINEL, NODEUP_FORWARD_SENTINEL,
 };
 use dreamvm_process::{PidGenerator, SpawnOpts};
 use dreamvm_resources::connect_queue::{ConnectReq, ConnectState};
@@ -349,7 +348,7 @@ impl NetKernelState {
 /// anything else (dropped without reply, like any non-protocol info message).
 async fn drive(
     mut inbound_rx: UnboundedReceiver<DreamTerm>,
-    host_op_tx: StdSender<HostOp>,
+    host_op_tx: HostOpSender,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
     config: NetKernelConfig,
@@ -447,7 +446,7 @@ fn connect_request_node(request: &EtfTerm) -> Option<String> {
 /// the existing interactive/daemon drain with no new wiring.
 fn spawn_connect_reply(
     connect_state: &Arc<ConnectState>,
-    host_op_tx: &StdSender<HostOp>,
+    host_op_tx: &HostOpSender,
     pid_gen: &Arc<PidGenerator>,
     atom_table: &Arc<AtomTable>,
     envelope: &GenCallEnvelope,

@@ -22,7 +22,7 @@ use erly_node_substrate::{
 };
 use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
 
-use crate::{DreamSubstrateTx, HostMonitorTarget, HostOp, SendDest, SubstrateError};
+use crate::{DreamSubstrateTx, HostMonitorTarget, HostOp, HostOpSender, SendDest, SubstrateError};
 
 // ---------------------------------------------------------------------------
 // fixtures
@@ -48,7 +48,10 @@ fn substrate() -> (DreamSubstrateTx, mpsc::Receiver<HostOp>) {
     let (tx, rx) = mpsc::channel();
     let pid_gen = Arc::new(PidGenerator::new(atom(NODE)));
     let atom_table = Arc::new(AtomTable::new(1024));
-    (DreamSubstrateTx::new(tx, pid_gen, atom_table), rx)
+    (
+        DreamSubstrateTx::new(HostOpSender::without_wake(tx), pid_gen, atom_table),
+        rx,
+    )
 }
 
 // ---------------------------------------------------------------------------

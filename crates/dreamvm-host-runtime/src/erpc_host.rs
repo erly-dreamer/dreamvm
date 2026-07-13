@@ -61,11 +61,10 @@
 //!   between inbound events is still delivered promptly.
 
 use std::sync::Arc;
-use std::sync::mpsc::Sender as StdSender;
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_node_substrate::{DreamSubstrateTx, HostOp};
+use dreamvm_node_substrate::{DreamSubstrateTx, HostOpSender};
 use dreamvm_process::{PidGenerator, SpawnOpts};
 use dreamvm_rust_process::spawn_rust_process;
 use dreamvm_sched::Scheduler;
@@ -305,7 +304,7 @@ pub fn install_erpc_host(sched: &mut Scheduler, runtime: &Handle) -> (ErlPid, Er
 /// completes between inbound events is delivered without waiting for the next.
 async fn drive(
     mut inbound_rx: UnboundedReceiver<SpawnRequest>,
-    host_op_tx: StdSender<HostOp>,
+    host_op_tx: HostOpSender,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
     mut host: ErpcHost,

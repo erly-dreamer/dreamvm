@@ -203,9 +203,10 @@ host's `PgHostEvents` already use:
                         serves the fs op, then calls:
                         tx_substrate.reply_gen_call(envelope, reply)
                           -> push HostReply { to: from_pid, term, tag }
-                             onto a std::sync::mpsc Sender   (no &mut table)
+                             through HostOpSender            (no &mut table)
+                             and notify the parked scheduler
        |
-       |  std::mpsc (HostReply / outbound send / register / monitor...)
+       |  std::mpsc + idle notify
        v
   SCHEDULER THREAD (owns ProcessTable)
     run_one() slot boundary, new drain step:
@@ -219,7 +220,8 @@ So `DreamSubstrate` is **two cooperating types**:
 - **`DreamSubstrateTx`** (lives in the tokio host task): implements
   `NodeSubstrate`. Its ops that *mutate node state* (`reply_gen_call`,
   `send`, `register`, `monitor`, `terminate_local`, ...) push a typed
-  `HostOp` onto a `std::sync::mpsc::Sender<HostOp>`. Its *pure-alloc /
+  `HostOp` through `HostOpSender`, whose `std::sync::mpsc` channel preserves
+  effect order and whose notify wakes an idle scheduler. Its *pure-alloc /
   read* ops (`local_pid`, `local_ref`, `is_local_pid`, `whereis`) are
   served from `Send + Sync` snapshots the task owns: pid/ref generators
   are cloneable and node-scoped; `whereis`/`is_process_alive` for the
@@ -416,12 +418,13 @@ the round-trip is provable before the file host lands.
    SpawnReply}` against `&mut ProcessTable` via `apply_host_op`, with
    `pending_wakeups` for `Reply`/`Send`. The scheduler holds the `HostOp`
    receiver on `SchedulerIo` (`host_op_tx`/`host_op_rx`, a
-   `std::sync::mpsc` pair) and exposes the sender via
+   `std::sync::mpsc` pair) and exposes a notifying `HostOpSender` via
    `Scheduler::host_op_sender()` for C3 to build a `DreamSubstrateTx`
    around (mirroring `dist_inbox_sender`). Each op maps onto an existing
    `ProcessTable` / dist-queue primitive -- no new table method was
-   needed. N=1 byte-identical (the channel is empty in every current test
-   until C3 drives it). The N>1 cross-scheduler-routing point is marked in
+   needed. A successful host send also pokes the scheduler's shared host-op
+   notify, because a callback can finish after the scheduler parks. The N>1
+   cross-scheduler-routing point is marked in
    the `drain_host_ops` doc-comment (the `Reply` / local-`Send` arms in
    `apply_host_op`). Tests (constructed-input, no erly host yet): a
    `HostOp::Reply` to a parked process delivers `{Tag, Reply}` into its
