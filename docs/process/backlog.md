@@ -192,8 +192,8 @@ Current quality-of-life candidates:
   on the scheduler's final thread; republish parked fibers from mailbox and
   timer wake sites; and add resolver-backed remote destinations without forking
   the existing routing contracts. Complete the remaining process-home eval,
-  standalone link/monitor/demonitor, native timer, and thread-safe blocking-send
-  effects without exposing scheduler-owned state to host tasks.
+  standalone link/monitor/demonitor, and native timer effects without exposing
+  scheduler-owned state to host tasks.
 - **Typed import host completion.** Give generated imports an async
   application-facing path, make `#[import]` and `#[import(inline)]` execution
   explicit and consistent for every public host, and expose strict import
