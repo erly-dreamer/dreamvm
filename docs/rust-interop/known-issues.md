@@ -10,17 +10,6 @@ not keep resolved items.
 
 ## Correctness defects
 
-### Zlib inflate auto-detection accepts only zlib framing
-
-OTP's `inflateInit(Z, 32 + WindowBits)` selects zlib or gzip framing from the
-input header. DREAM currently creates a zlib-framed decoder for this mode, so a
-valid gzip stream raises `data_error`. Use `inflateInit(Z, 31)` when the input
-is known to be gzip and `inflateInit(Z, 15)` when it is known to be zlib.
-
-Owner: the streaming zlib mode representation. Auto-detection needs to choose
-the decoder from the first input bytes and preserve that choice across empty
-drain calls and resets.
-
 ## Missing runtime mechanisms
 
 ### `AwaitMailbox` is call-through, not native suspend-and-resume

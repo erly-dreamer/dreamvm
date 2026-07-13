@@ -227,3 +227,47 @@ fn safe_inflate_drains_buffered_input_matches_otp() {
          \x20\x20drain(Z, zlib:safeInflate(Z, <<>>), [Chunk | Acc], Remaining - 1).\n",
     );
 }
+
+/// Auto-detect mode must wait for a complete wrapper header, keep accepting
+/// empty drain calls while it waits, and choose the wrapper again after reset.
+/// This exercises both formats accepted by zlib's `window_bits + 32` mode on
+/// the same stream instead of assuming that auto-detect means zlib framing.
+#[test]
+fn inflate_auto_detect_streaming_and_reset_matches_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!(
+            "skip: inflate_auto_detect_streaming_and_reset_matches_otp requires mise OTP 29.0.1"
+        );
+        return;
+    };
+    let dir = tempdir();
+    assert_escript_matches(
+        &otp_root,
+        &dir,
+        "inflate_auto_detect.escript",
+        "main(_) ->\n\
+         \x20\x20Data = binary:copy(<<\"auto-detect-wrapper-\">>, 1024),\n\
+         \x20\x20Gzip = zlib:gzip(Data),\n\
+         \x20\x20Zlib = zlib:compress(Data),\n\
+         \x20\x20Z = zlib:open(),\n\
+         \x20\x20ok = zlib:inflateInit(Z, 47, cut),\n\
+         \x20\x20GzipResult = fragmented(Z, Gzip),\n\
+         \x20\x20ok = zlib:inflateReset(Z),\n\
+         \x20\x20ZlibResult = fragmented(Z, Zlib),\n\
+         \x20\x20ok = zlib:inflateReset(Z),\n\
+         \x20\x20GzipAgain = fragmented(Z, Gzip),\n\
+         \x20\x20ok = zlib:close(Z),\n\
+         \x20\x20io:format(\"~p~n\", [{GzipResult, ZlibResult, GzipAgain}]).\n\
+         fragmented(Z, <<HeaderByte, Rest/binary>>) ->\n\
+         \x20\x20{finished, []} = zlib:safeInflate(Z, <<HeaderByte>>),\n\
+         \x20\x20{finished, []} = zlib:safeInflate(Z, <<>>),\n\
+         \x20\x20drain(Z, zlib:safeInflate(Z, Rest), [], 64).\n\
+         drain(_Z, {finished, Chunk}, Acc, _Remaining) ->\n\
+         \x20\x20Out = iolist_to_binary(lists:reverse(Acc, Chunk)),\n\
+         \x20\x20{finished, byte_size(Out), erlang:md5(Out)};\n\
+         drain(_Z, {continue, Chunk}, Acc, 0) ->\n\
+         \x20\x20{stalled, iolist_size([Chunk | Acc])};\n\
+         drain(Z, {continue, Chunk}, Acc, Remaining) ->\n\
+         \x20\x20drain(Z, zlib:safeInflate(Z, <<>>), [Chunk | Acc], Remaining - 1).\n",
+    );
+}

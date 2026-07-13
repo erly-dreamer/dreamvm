@@ -240,6 +240,15 @@ pub(crate) enum ZlibMode {
     Gzip,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum InflateMode {
+    Zlib,
+    Raw,
+    Gzip,
+    /// Select zlib or gzip framing from the first two input bytes.
+    Auto,
+}
+
 /// Stateful deflate encoder.
 ///
 /// Holds a live libz-sys `z_stream` (`RawDeflate`) so that `deflateSetDictionary/2`
@@ -279,8 +288,9 @@ pub(crate) enum EosBehavior {
 /// Holds the live `flate2::Decompress` object so that `safeInflate/2` can
 /// detect `Status::StreamEnd` across calls.
 pub(crate) struct InflateStream {
-    pub(crate) mode: ZlibMode,
-    pub(crate) dec: Box<Decompress>,
+    pub(crate) mode: InflateMode,
+    /// `None` while auto-detect mode is waiting for a complete wrapper header.
+    pub(crate) dec: Option<Box<Decompress>>,
     /// Buffered compressed bytes not yet consumed by the decompressor.
     pub(crate) pending: Vec<u8>,
     /// True once `StreamEnd` has been returned by the underlying codec.
@@ -903,8 +913,8 @@ pub fn bif_zlib_inflate_init_1(z: Term) -> Result<Term, Exception> {
     with_stream(&z, |stream| {
         let mut guard = stream.state.lock().unwrap_or_else(|p| p.into_inner());
         *guard = StreamState::Inflate(Box::new(InflateStream {
-            mode: ZlibMode::Zlib,
-            dec: Box::new(new_decompressor(ZlibMode::Zlib)),
+            mode: InflateMode::Zlib,
+            dec: new_inflate_decoder(InflateMode::Zlib),
             pending: Vec::new(),
             eos: false,
             eos_behavior: EosBehavior::Cut,
@@ -928,20 +938,20 @@ pub fn bif_zlib_inflate_init_2(z: Term, window_bits: Term) -> Result<Term, Excep
         ReprView::Int(n) => n as i32,
         _ => return Err(badarg()),
     };
-    // 32+ means auto-detect gzip or zlib; treat as zlib for simplicity.
     let mode = if wbits < 0 {
-        ZlibMode::Raw
+        InflateMode::Raw
     } else if (16..32).contains(&wbits) {
-        ZlibMode::Gzip
+        InflateMode::Gzip
+    } else if (32..48).contains(&wbits) {
+        InflateMode::Auto
     } else {
-        // 0..15 or 32..47 (auto) -- use Zlib as the common case.
-        ZlibMode::Zlib
+        InflateMode::Zlib
     };
     with_stream(&z, |stream| {
         let mut guard = stream.state.lock().unwrap_or_else(|p| p.into_inner());
         *guard = StreamState::Inflate(Box::new(InflateStream {
             mode,
-            dec: Box::new(new_decompressor(mode)),
+            dec: new_inflate_decoder(mode),
             pending: Vec::new(),
             eos: false,
             eos_behavior: EosBehavior::Cut,
@@ -1003,17 +1013,19 @@ pub fn bif_zlib_inflate_init_3(
     };
     // Window-bits -> mode + header flag, same logic as inflateInit/2.
     let mode = if wbits < 0 {
-        ZlibMode::Raw
+        InflateMode::Raw
     } else if (16..32).contains(&wbits) {
-        ZlibMode::Gzip
+        InflateMode::Gzip
+    } else if (32..48).contains(&wbits) {
+        InflateMode::Auto
     } else {
-        ZlibMode::Zlib
+        InflateMode::Zlib
     };
     with_stream(&z, |stream| {
         let mut guard = stream.state.lock().unwrap_or_else(|p| p.into_inner());
         *guard = StreamState::Inflate(Box::new(InflateStream {
             mode,
-            dec: Box::new(new_decompressor(mode)),
+            dec: new_inflate_decoder(mode),
             pending: Vec::new(),
             eos: false,
             eos_behavior,
@@ -1052,10 +1064,20 @@ pub fn bif_zlib_inflate_2(z: Term, data: Term) -> Result<Term, Exception> {
         match &mut *guard {
             StreamState::Inflate(is) => {
                 is.pending.extend_from_slice(&input);
+                if !select_auto_wrapper(is) {
+                    // zlib accepts a partial wrapper header into its internal
+                    // state but cannot produce output yet. Keep the byte in
+                    // our pending buffer until wrapper selection is possible.
+                    return Ok(binary_term(Vec::new()));
+                }
                 let full_input = std::mem::take(&mut is.pending);
-                let total_in_before = is.dec.total_in() as usize;
+                let dec = is
+                    .dec
+                    .as_mut()
+                    .expect("wrapper selection installs an inflate decoder");
+                let total_in_before = dec.total_in() as usize;
 
-                match decompress_with_dec_need_dict(&mut is.dec, &full_input, is.mode) {
+                match decompress_with_dec_need_dict(dec, &full_input) {
                     Ok((out, eos)) => {
                         // Track Z_STREAM_END so inflateEnd can enforce the
                         // data_error contract on incomplete streams.
@@ -1067,7 +1089,7 @@ pub fn bif_zlib_inflate_2(z: Term, data: Term) -> Result<Term, Exception> {
                     Err(InflateError::NeedDict(adler)) => {
                         // Restore unconsumed bytes to pending so the follow-up
                         // inflate(Z, <<>>) after inflateSetDictionary sees them.
-                        let consumed = is.dec.total_in() as usize - total_in_before;
+                        let consumed = dec.total_in() as usize - total_in_before;
                         if consumed < full_input.len() {
                             is.pending = full_input[consumed..].to_vec();
                         }
@@ -1134,7 +1156,7 @@ pub fn bif_zlib_safe_inflate(z: Term, data: Term) -> Result<Term, Exception> {
                         }
                         EosBehavior::Reset => {
                             // Auto-reset and continue decompressing.
-                            *is.dec = new_decompressor(is.mode);
+                            is.dec = new_inflate_decoder(is.mode);
                             is.eos = false;
                             is.dict = None;
                             // Fall through to decompress the buffered input.
@@ -1154,6 +1176,13 @@ pub fn bif_zlib_safe_inflate(z: Term, data: Term) -> Result<Term, Exception> {
                     return Ok(Term::tuple(vec![finished, empty_list]));
                 }
 
+                if !select_auto_wrapper(is) {
+                    // OTP reports `finished` when the current input queue was
+                    // drained, even though a partial wrapper header has not
+                    // reached stream EOS. The next call may supply the rest.
+                    return Ok(Term::tuple(vec![make_atom("finished"), Term::nil()]));
+                }
+
                 let chunk = std::mem::take(&mut is.pending);
                 let mut out = Vec::with_capacity(chunk.len().max(256) * 4);
                 // Reserve capacity; decompress_vec writes into spare capacity.
@@ -1161,12 +1190,13 @@ pub fn bif_zlib_safe_inflate(z: Term, data: Term) -> Result<Term, Exception> {
 
                 // Track total_in before the call so we can compute relative
                 // consumption even when an error short-circuits the call.
-                let total_in_before = is.dec.total_in() as usize;
-
-                let status = match is
+                let dec = is
                     .dec
-                    .decompress_vec(&chunk, &mut out, FlushDecompress::Sync)
-                {
+                    .as_mut()
+                    .expect("wrapper selection installs an inflate decoder");
+                let total_in_before = dec.total_in() as usize;
+
+                let status = match dec.decompress_vec(&chunk, &mut out, FlushDecompress::Sync) {
                     Ok(s) => s,
                     Err(e) => {
                         if let Some(adler) = e.needs_dictionary() {
@@ -1188,7 +1218,7 @@ pub fn bif_zlib_safe_inflate(z: Term, data: Term) -> Result<Term, Exception> {
                                         .expect("need_dictionary atom")
                                 })
                                 .clone();
-                            let consumed_now = is.dec.total_in() as usize - total_in_before;
+                            let consumed_now = dec.total_in() as usize - total_in_before;
                             let leftover = if consumed_now < chunk.len() {
                                 chunk[consumed_now..].to_vec()
                             } else {
@@ -1212,7 +1242,7 @@ pub fn bif_zlib_safe_inflate(z: Term, data: Term) -> Result<Term, Exception> {
                 // call's delta with this call's input; otherwise the second
                 // safeInflate call can mistake buffered input for bytes that
                 // an earlier call consumed and silently discard it.
-                let consumed_now = is.dec.total_in() as usize - total_in_before;
+                let consumed_now = dec.total_in() as usize - total_in_before;
                 let leftover = if consumed_now < chunk.len() {
                     chunk[consumed_now..].to_vec()
                 } else {
@@ -1335,10 +1365,10 @@ pub fn bif_zlib_deflate_reset(z: Term) -> Result<Term, Exception> {
 
 /// `zlib:inflateReset(Z) -> ok`
 ///
-/// Reset the inflate stream to its initial state, preserving the mode
-/// (zlib/raw/gzip) set at `inflateInit` time. Pending buffered input is
-/// discarded and the EOS flag is cleared. The next `inflate` call decodes
-/// a fresh independent stream.
+/// Reset the inflate stream to its initial state, preserving the configured
+/// mode (zlib/raw/gzip/auto) from `inflateInit`. Pending buffered input is
+/// discarded and the EOS flag is cleared. Auto mode waits for and selects the
+/// wrapper of the next independent stream.
 ///
 /// Semantics: equivalent to `inflateEnd` followed by `inflateInit` with the
 /// same window-bits, but cheaper.
@@ -1362,12 +1392,13 @@ pub fn bif_zlib_inflate_reset(z: Term) -> Result<Term, Exception> {
         let mut guard = stream.state.lock().unwrap_or_else(|p| p.into_inner());
         match &mut *guard {
             StreamState::Inflate(is) => {
-                // Reset the live decoder, preserving its wrapper mode.
+                // Reset the live decoder, preserving its configured mode.
                 // `Decompress::reset(bool)` distinguishes only raw from zlib,
-                // so rebuilding is required to retain gzip framing.
+                // so rebuilding is required to retain gzip framing. Auto mode
+                // returns to its undecided state.
                 // eos_behavior is preserved (OTP zlib_nif.c: inflateReset reuses
                 // the existing d->eos_behavior from the original inflateInit call).
-                *is.dec = new_decompressor(is.mode);
+                is.dec = new_inflate_decoder(is.mode);
                 is.pending.clear();
                 is.eos = false;
                 is.dict = None;
@@ -1457,7 +1488,11 @@ pub fn bif_zlib_inflate_set_dictionary(z: Term, dictionary: Term) -> Result<Term
         let mut guard = stream.state.lock().unwrap_or_else(|p| p.into_inner());
         match &mut *guard {
             StreamState::Inflate(is) => {
-                is.dec.set_dictionary(&dict).map_err(|_| badarg())?;
+                is.dec
+                    .as_mut()
+                    .ok_or_else(badarg)?
+                    .set_dictionary(&dict)
+                    .map_err(|_| badarg())?;
                 is.dict = Some(dict);
                 Ok(atom_ok())
             }
@@ -1581,15 +1616,41 @@ enum InflateError {
     Other(Exception),
 }
 
-/// Construct the in-memory decoder for the wrapper selected by
-/// `inflateInit`. `Decompress::new(true)` understands zlib framing only;
-/// gzip needs libz's `window_bits + 16` constructor.
-fn new_decompressor(mode: ZlibMode) -> Decompress {
+/// Construct the decoder state selected by `inflateInit`.
+///
+/// Auto-detect cannot choose a flate2 decoder until two wrapper bytes are
+/// available, so it starts without one. Explicit raw, zlib, and gzip modes
+/// retain their existing eager initialization.
+fn new_inflate_decoder(mode: InflateMode) -> Option<Box<Decompress>> {
     match mode {
-        ZlibMode::Raw => Decompress::new(false),
-        ZlibMode::Zlib => Decompress::new(true),
-        ZlibMode::Gzip => Decompress::new_gzip(DEFAULT_WINDOW_BITS as u8),
+        InflateMode::Raw => Some(Box::new(Decompress::new(false))),
+        InflateMode::Zlib => Some(Box::new(Decompress::new(true))),
+        InflateMode::Gzip => Some(Box::new(Decompress::new_gzip(DEFAULT_WINDOW_BITS as u8))),
+        InflateMode::Auto => None,
     }
+}
+
+/// Select the wrapper for an auto-detect stream once its two-byte signature is
+/// available. The selected decoder remains live across subsequent input and
+/// empty drain calls. Reset returns the stream to the undecided state.
+fn select_auto_wrapper(stream: &mut InflateStream) -> bool {
+    if stream.dec.is_some() {
+        return true;
+    }
+    debug_assert_eq!(stream.mode, InflateMode::Auto);
+    if stream.pending.len() < 2 {
+        return false;
+    }
+
+    let detected = if stream.pending.starts_with(&[0x1f, 0x8b]) {
+        InflateMode::Gzip
+    } else {
+        // zlib itself remains the authority on whether a non-gzip header is
+        // valid. Selecting it here preserves zlib's ordinary data_error path.
+        InflateMode::Zlib
+    };
+    stream.dec = new_inflate_decoder(detected);
+    true
 }
 
 /// Variant of `decompress_with_dec` that returns `InflateError::NeedDict`
@@ -1601,43 +1662,38 @@ fn new_decompressor(mode: ZlibMode) -> Decompress {
 fn decompress_with_dec_need_dict(
     dec: &mut Decompress,
     input: &[u8],
-    mode: ZlibMode,
 ) -> Result<(Vec<u8>, bool), InflateError> {
-    match mode {
-        ZlibMode::Zlib | ZlibMode::Raw | ZlibMode::Gzip => {
-            let chunk = 4096.max(input.len() * 4);
-            let mut out = Vec::with_capacity(chunk);
-            let consumed_before_call = dec.total_in() as usize;
-            let mut offset = 0usize;
-            let mut eos_seen = false;
-            loop {
-                if out.capacity() - out.len() < chunk {
-                    out.reserve(chunk);
+    let chunk = 4096.max(input.len() * 4);
+    let mut out = Vec::with_capacity(chunk);
+    let consumed_before_call = dec.total_in() as usize;
+    let mut offset = 0usize;
+    let mut eos_seen = false;
+    loop {
+        if out.capacity() - out.len() < chunk {
+            out.reserve(chunk);
+        }
+        let in_before = dec.total_in();
+        let out_before = dec.total_out();
+        let status = dec
+            .decompress_vec(&input[offset..], &mut out, FlushDecompress::Finish)
+            .map_err(|e| {
+                if let Some(adler) = e.needs_dictionary() {
+                    InflateError::NeedDict(adler)
+                } else {
+                    InflateError::Other(data_error())
                 }
-                let in_before = dec.total_in();
-                let out_before = dec.total_out();
-                let status = dec
-                    .decompress_vec(&input[offset..], &mut out, FlushDecompress::Finish)
-                    .map_err(|e| {
-                        if let Some(adler) = e.needs_dictionary() {
-                            InflateError::NeedDict(adler)
-                        } else {
-                            InflateError::Other(data_error())
-                        }
-                    })?;
-                offset = dec.total_in() as usize - consumed_before_call;
-                if status == Status::StreamEnd {
-                    eos_seen = true;
-                    break;
-                }
-                let made_progress = dec.total_in() != in_before || dec.total_out() != out_before;
-                if !made_progress {
-                    break;
-                }
-            }
-            Ok((out, eos_seen))
+            })?;
+        offset = dec.total_in() as usize - consumed_before_call;
+        if status == Status::StreamEnd {
+            eos_seen = true;
+            break;
+        }
+        let made_progress = dec.total_in() != in_before || dec.total_out() != out_before;
+        if !made_progress {
+            break;
         }
     }
+    Ok((out, eos_seen))
 }
 
 /// Build the `{need_dictionary, Adler32}` exception raised by `inflate/2,3`.
@@ -2188,6 +2244,49 @@ mod tests {
         match out2.view() {
             ReprView::Binary(b) => assert_eq!(b, b"second stream"),
             _ => panic!("expected binary for stream 2 after reset"),
+        }
+
+        bif_zlib_inflate_end_inner(z.clone()).unwrap();
+        bif_zlib_close_inner(z).unwrap();
+    }
+
+    /// Auto-detect waits for a complete wrapper header and selects again after
+    /// reset, allowing one stream resource to decode both gzip and zlib data.
+    #[test]
+    fn inflate_auto_detects_fragmented_wrappers_after_reset() {
+        let input = b"auto-detect native state";
+        let gzip = bif_zlib_gzip_inner(Term::binary(input.to_vec())).unwrap();
+        let zlib = bif_zlib_compress_inner(Term::binary(input.to_vec())).unwrap();
+        let bytes = |term: &Term| match term.view() {
+            ReprView::Binary(value) => value.to_vec(),
+            other => panic!("expected compressed binary, got {other:?}"),
+        };
+
+        let z = bif_zlib_open_inner().unwrap();
+        bif_zlib_inflate_init_2_inner(z.clone(), Term::int(47)).unwrap();
+
+        for (index, compressed) in [bytes(&gzip), bytes(&zlib), bytes(&gzip)]
+            .into_iter()
+            .enumerate()
+        {
+            let first = bif_zlib_inflate_2_inner(z.clone(), Term::binary(compressed[..1].to_vec()))
+                .unwrap();
+            match first.view() {
+                ReprView::Binary(value) => assert!(value.is_empty()),
+                other => panic!("expected empty binary for partial header, got {other:?}"),
+            }
+
+            let output =
+                bif_zlib_inflate_2_inner(z.clone(), Term::binary(compressed[1..].to_vec()))
+                    .unwrap();
+            match output.view() {
+                ReprView::Binary(value) => assert_eq!(value, input),
+                other => panic!("expected decoded binary, got {other:?}"),
+            }
+
+            if index < 2 {
+                bif_zlib_inflate_reset_inner(z.clone()).unwrap();
+            }
         }
 
         bif_zlib_inflate_end_inner(z.clone()).unwrap();

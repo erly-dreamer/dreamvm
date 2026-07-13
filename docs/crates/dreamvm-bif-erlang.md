@@ -3282,6 +3282,27 @@ machine. `safe_inflate_drains_buffered_input_matches_otp` runs the same
 multi-call gzip loop through DREAM and the pinned OTP and compares the exact
 result. Bundled Hex package extraction is covered by the Mix producer path.
 
+## Inflate wrapper auto-detection
+
+`inflateInit(Z, 32 + WindowBits)` accepts either zlib or gzip framing. The
+stream begins without a decoder and waits until two header bytes are available.
+Gzip's `1f 8b` signature selects a gzip decoder; other input is handed to the
+zlib decoder, which remains responsible for validating the zlib header. This
+keeps wrapper detection incremental: DREAM neither guesses from an incomplete
+header nor buffers the complete compressed stream.
+
+Once selected, the decoder remains live across subsequent input and empty
+drain calls. `inflateReset/1` and end-of-stream `reset` return auto-detect mode
+to the undecided state so the next independent stream may use either wrapper.
+Explicit raw, zlib, and gzip modes are unchanged.
+
+`inflate_auto_detect_streaming_and_reset_matches_otp` compares the state
+machine with OTP 29 using fragmented gzip and zlib inputs, empty drain calls,
+and repeated reset on one stream. It also preserves a less obvious OTP detail:
+`safeInflate/2` reports `finished` when its current input queue is drained, so
+an incomplete one-byte wrapper header returns `{finished, []}` even though the
+codec has not reached stream end.
+
 ## v0.6 cross-node BIF NOT_ALIVE / NOT_CONNECTED gate (`src/process.rs`)
 
 A differential sweep (`dreamvm escript` vs OTP 29.0.1) of the cross-node spawn /
