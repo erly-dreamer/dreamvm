@@ -57,31 +57,29 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
   incarnation counter in `:stats`, which the Rust service bumps in its `init`.
 
   **Element 7 -- the observability panel.** `dreamvm:native_info/0,1`,
-  `dreamvm:resource_info/0` and `dreamvm:build_info/0` rendered live: the VM
-  introspecting its own native tier IS a panel. It is not a mock dashboard over
-  numbers this module keeps -- every value below is read out of the running VM
-  at render time, and the panel shows the SAME native tier the rest of this page
-  is built on: the `:pool_manager` gen_server of element 2 appears in
+  `dreamvm:resource_info/0` and `dreamvm:build_info/0` are rendered live. Every
+  value comes from the running VM, including the same native tier used by the
+  rest of this page: the `:pool_manager` gen_server of element 2 appears in
   `native_info`'s enumeration, and `ex_tokenize` (element 1) appears in its
   `nif_interceptions` list.
 
-  The panel's law is HONESTY (`docs/rust-interop/08-observability.md`). Several
-  of these fields answer a marked sentinel rather than a number the VM does not
-  have:
+  The panel reports unknown values as unknown rather than inventing a number
+  (`docs/rust-interop/08-observability.md`):
 
     * `rust_memory => unknown` -- there is no per-process system-heap
       attribution.
     * `resources => []` -- resource ownership is not attributed per-process
       (the node-wide counts are `resource_info/0`'s).
-    * `pool_size => unknown` -- DREAM offloads onto tokio's default blocking
-      pool, which it neither configures nor counts.
-    * `generated => false` + `undefined` hashes -- this daemon is a plain
-      `cargo build` of `dreamvm`, not a `dreamvm build` output, so there is
-      genuinely no manifest provenance to report.
 
-  Rendering any of those as `0`, or as an empty cell (which reads as zero), is
-  the exact lie 08 exists to forbid, so [`honest/1`](`honest/1`) renders a
-  sentinel AS ITSELF and the acceptance test asserts that it did.
+  It also checks facts that the generated runtime does know:
+
+    * `pool_size => 512` -- the generated daemon owns and configures its Tokio
+      blocking pool, so it can report the real ceiling.
+    * `generated => true` with a manifest hash -- the acceptance daemon comes
+      from `dreamvm build`, so the panel can identify its assembly inputs.
+
+  [`honest/1`](`honest/1`) preserves those sentinels, and the acceptance test
+  checks the rendered result.
   """
 
   use Phoenix.LiveView
@@ -171,10 +169,13 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
       {:reserved, in_use} ->
         reps = div(bytes, byte_size(@filler))
         parent = self()
+        # Build the input before starting the worker. The acceptance client gets
+        # its reply only after the document exists, so its first pool sample
+        # races the native offload rather than an unrelated binary allocation.
+        doc = :binary.copy(@filler, reps)
 
         {pid, _ref} =
           spawn_monitor(fn ->
-            doc = :binary.copy(@filler, reps)
             # The dirty-CPU native. This process parks on a trap while the
             # blocking pool tokenizes; killing it here is what arms the cancel
             # token.

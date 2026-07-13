@@ -752,6 +752,9 @@ impl Scheduler {
                 Arc::clone(&self.io.native_apply_token),
             ),
         );
+        dreamvm_resources::blocking_pool::set_current(Arc::clone(
+            &self.env.vm_registries.blocking_pool,
+        ));
         async_bif::set_current_vm_state(Arc::clone(&self.async_bif_vm_state));
         VmGlobalGuard
     }
@@ -4860,6 +4863,34 @@ mod same_process_continuation_tests {
 /// in `docs/perf/runs/native-resume-fair-2026-07-10.md` (deleting the
 /// `sched_inbox_rx.is_empty()` term from `SchedulerIo::cross_sched_quiet_raw`
 /// makes `cross_scheduler_wake_breaks_the_batch` report quiet and fail).
+#[cfg(test)]
+mod vm_global_tests {
+    use super::*;
+    use dreamvm_atom_table::AtomTable;
+    use dreamvm_bif_erlang::BifTable;
+
+    #[test]
+    fn scheduler_globals_install_this_vms_blocking_pool_accounting() {
+        let scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+        let expected = Arc::clone(&scheduler.env.vm_registries.blocking_pool);
+
+        {
+            let _guard = scheduler.install_vm_globals();
+            let installed = dreamvm_resources::blocking_pool::current()
+                .expect("scheduler must install blocking-pool accounting");
+            assert!(
+                Arc::ptr_eq(&installed, &expected),
+                "native offloads must charge the scheduler's own VM"
+            );
+        }
+
+        assert!(
+            dreamvm_resources::blocking_pool::current().is_none(),
+            "dropping the scheduler-global guard must clear the thread-local"
+        );
+    }
+}
+
 #[cfg(feature = "unsafe-jit")]
 #[cfg(test)]
 mod native_resume_probe_tests {
