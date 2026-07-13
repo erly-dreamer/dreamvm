@@ -205,12 +205,3 @@ defect.
 
 Owner: the existing [contingent distribution backlog
 entry](../process/backlog.md#contingent--fix-on-trigger-narrowed-non-surprises-only).
-
-### Internal logging modules use the old prefix
-
-The internal BIF `dream_internal:emit_log_event/1` and its
-`dream_log_handler` callback module predate the `dreamvm` naming convention.
-Renaming them requires updating and regenerating the handler fixture together.
-
-Owner: logging bridge cleanup in the
-[interop backlog](../process/backlog.md#1-the-interop-buildout).

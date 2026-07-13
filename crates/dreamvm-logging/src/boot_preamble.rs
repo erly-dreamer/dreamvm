@@ -11,7 +11,7 @@
 //!    `logger_server` via a `kernelProcess` directive before the kernel app
 //!    runs, so `kernel:start/2 -> logger:internal_init_logger/0` has a live
 //!    server to configure; this preamble mirrors that pre-kernel start.
-//! 2. Register `dream_log_handler` as the `dream_ring_buffer` handler so
+//! 2. Register `dreamvm_log_handler` as the `dream_ring_buffer` handler so
 //!    events route into `backend::emit` (ring buffer + `tracing` bridge).
 //!    This is an *additive* DREAM co-handler: it sits alongside OTP's own
 //!    `default` `logger_std_h` handler, which `kernel:start/2` installs via
@@ -70,7 +70,7 @@ pub fn make_logger_preamble(include_logger_server: bool) -> Vec<BootInstruction>
         function: atom(b"add_handler"),
         args: vec![
             EtfTerm::Atom(atom(b"dream_ring_buffer")),
-            EtfTerm::Atom(atom(b"dream_log_handler")),
+            EtfTerm::Atom(atom(b"dreamvm_log_handler")),
             EtfTerm::Map(vec![]),
         ],
     }));

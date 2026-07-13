@@ -44,7 +44,7 @@
 //! `stability:` tag -- this fails.
 //!
 //! One honest limit, stated rather than papered over: `dreamvm-logging` is not
-//! among xtask's linked crates, so `dream_internal:*` is covered by the source
+//! among xtask's linked crates, so `dreamvm_internal:*` is covered by the source
 //! scan alone (no registry oracle behind it). Everything under `dreamvm:*` and
 //! `dreamvm_dist:*` lives in `dreamvm-bif-erlang`, which IS linked.
 

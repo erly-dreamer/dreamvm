@@ -129,7 +129,7 @@ Status key:
 
 | Module | Status | Notes |
 | ------ | ------ | ----- |
-| `logger` | auto-loaded | Real OTP `logger.beam` auto-loaded. No native `logger:*` BIFs; the logging pipeline runs via OTP code. The underlying `dream_internal` BIFs (`emit_log_event`, `get_format_depth`, `limit_term`) in `dreamvm-logging` are the native plumbing that `logger_server` routes through. The Elixir `Logger` frontend works (Phoenix log output visible). |
+| `logger` | auto-loaded | Real OTP `logger.beam` auto-loaded. No native `logger:*` BIFs; the logging pipeline runs via OTP code. The underlying `dreamvm_internal` BIFs (`emit_log_event`, `get_format_depth`, `limit_term`) in `dreamvm-logging` are the native plumbing that `logger_server` routes through. The Elixir `Logger` frontend works (Phoenix log output visible). |
 | `error_logger` | partial | `error_logger:get_format_depth/0`, `limit_term/1` implemented natively in `dreamvm-logging`. Real OTP `error_logger.beam` auto-loads for the remaining surface; non-interactive CLI modes route output through `dreamvm_user_io`. |
 | `telemetry` | auto-loaded | Real `telemetry` bytecode exercises attach, attach-many, execute, detach, and handler delivery end to end. Dedicated probes and a Mix-project differential establish faithful behavior for that surface. |
 

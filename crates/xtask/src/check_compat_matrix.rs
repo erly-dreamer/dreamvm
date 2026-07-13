@@ -45,7 +45,7 @@
 //! are not operator-facing BEAM modules.  They are excluded from the "missing
 //! matrix entry" check:
 //!
-//! - `dream_internal` -- DREAM logging plumbing, not a real OTP module.
+//! - `dreamvm_internal` -- DREAM logging plumbing, not a real OTP module.
 //! - `erts_internal`  -- OTP-internal BIF surface; routes `atomics:*` and
 //!   other VM-primitive calls through thin wrappers.
 //! - `erts_debug`     -- OTP debug/introspection; not a supported public API.
@@ -281,13 +281,13 @@ fn is_erlang_module_name(s: &str) -> bool {
 /// These are DREAM-internal or OTP-internal infrastructure modules that are
 /// not part of the operator-facing BEAM compatibility surface:
 ///
-/// - `dream_internal`: DREAM-private logging / event plumbing.
+/// - `dreamvm_internal`: DREAM-private logging / event plumbing.
 /// - `erts_internal`: OTP-internal BIF surface; routes `atomics:*` and other
 ///   VM-primitive calls through thin wrappers; `erts_internal` itself is not
 ///   a documented public OTP API.
 /// - `erts_debug`: OTP debug/introspection utilities; not a supported public
 ///   API for application code.
-const INTERNAL_MODULES: &[&str] = &["dream_internal", "erts_internal", "erts_debug"];
+const INTERNAL_MODULES: &[&str] = &["dreamvm_internal", "erts_internal", "erts_debug"];
 
 /// Scan workspace source files and return the set of module names that have
 /// at least one registered BIF.
@@ -1166,7 +1166,7 @@ mod tests {
     #[test]
     fn integration_all_three_checks() {
         // Scenario:
-        //   impl_modules  = {zlib, rand, crypto, dream_internal, prim_tty}
+        //   impl_modules  = {zlib, rand, crypto, dreamvm_internal, prim_tty}
         //   matrix_modules = {
         //     rand -> auto-loaded,    // STATUS-MISMATCH (has impl)
         //     crypto -> partial,      // ok
@@ -1179,14 +1179,14 @@ mod tests {
         //   STALE:   phantom (matrix says faithful, no impl)
         //   STATUS-MISMATCH: rand (matrix says auto-loaded, has impl)
         //
-        // dream_internal is internal -- must not appear as MISSING.
+        // dreamvm_internal is internal -- must not appear as MISSING.
         // prim_tty with stubbed status -- must not generate STATUS-MISMATCH.
 
         let mut impl_modules = HashSet::new();
         impl_modules.insert("zlib".to_string());
         impl_modules.insert("rand".to_string());
         impl_modules.insert("crypto".to_string());
-        impl_modules.insert("dream_internal".to_string());
+        impl_modules.insert("dreamvm_internal".to_string());
         impl_modules.insert("prim_tty".to_string());
 
         let mut matrix_modules = HashMap::new();

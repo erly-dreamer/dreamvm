@@ -80,7 +80,7 @@ dreamvm-resources = { path = "../dreamvm-resources" }
 # also drive the real `gen_tcp:*` BIFs through these crates.
 dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
 dreamvm-bif-ssl = { path = "../dreamvm-bif-ssl" }
-# `dream_log_handler.beam` is preloaded into every Scheduler so the OTP logger
+# `dreamvm_log_handler.beam` is preloaded into every Scheduler so the OTP logger
 # handler is available as soon as `logger_server` starts. Same layer (7);
 # same-layer DAG, no cycle (dreamvm-logging does not depend on dreamvm-sched).
 dreamvm-logging = { path = "../dreamvm-logging" }

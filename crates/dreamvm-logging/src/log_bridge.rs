@@ -3,7 +3,7 @@
 //! Native code that logs through the `log` facade -- `log::info!` in a native
 //! process body, and any Rust dependency that logs via `log` -- has its records
 //! forwarded into DREAM's OTP logger event path: the SAME [`crate::backend::emit`]
-//! pipeline `dream_log_handler` feeds BEAM `logger:log` events into. So a native
+//! pipeline `dreamvm_log_handler` feeds BEAM `logger:log` events into. So a native
 //! process's logs land in the ring buffer, the `tracing` bridge, and every
 //! registered handler exactly like a BEAM process's do, carrying `module` and
 //! process-identity metadata.

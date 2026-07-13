@@ -32,7 +32,6 @@ additive). Erlang-visible names are `dreamvm*` by the naming law.
 
 | Verb | Tier | Owning subsystem |
 | --- | --- | --- |
-| `dream_internal:emit_log_event/1` | `internal` | `dreamvm-logging` |
 | `dreamvm:blocking_pool_info/0` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm:build_info/0` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm:native_info/0` | `experimental` | `dreamvm-interp` |
@@ -43,6 +42,7 @@ additive). Erlang-visible names are `dreamvm*` by the naming law.
 | `dreamvm:spawn_native/2` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm:spawn_native/3` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_dist:connect_node/1` | `internal` | `dreamvm-bif-erlang` |
+| `dreamvm_internal:emit_log_event/1` | `internal` | `dreamvm-logging` |
 | `dreamvm_native:get_state/1` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_native:get_state/2` | `experimental` | `dreamvm-bif-erlang` |
 

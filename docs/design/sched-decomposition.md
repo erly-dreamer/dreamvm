@@ -21,7 +21,7 @@ Status: design accepted, Phase 1 in flight. Phases 2-5 queued.
   `async_bif_vm_state`, `init_args`, `boot_mode`, `dist_buf_busy_limit`;
 - the **OTP services**: `application_controller`, the embedded boot
   fixtures (`dreamvm_app_master`, `dreamvm_boot_driver`,
-  `dreamvm_dist_ac`, `dream_log_handler`, `dreamvm_user_io`), the
+  `dreamvm_dist_ac`, `dreamvm_log_handler`, `dreamvm_user_io`), the
   `BootExecutor`'s driver-loop;
 - the **I/O glue**: `port_table`, `dist_inbox_tx`/`_rx`/`_notify`,
   `pending_dist_replies`, `pending_halt`.

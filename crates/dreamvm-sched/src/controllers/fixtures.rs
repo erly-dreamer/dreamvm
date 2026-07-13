@@ -7,7 +7,7 @@
 //! - `dreamvm_boot_driver` -- boot-script driver (`BootExecutor::run` spawns
 //!   this on a stable long-lived process with `trap_exit = true`, mirroring
 //!   OTP `init.erl::do_boot/2`).
-//! - `dream_log_handler` -- DREAM OTP logger handler.
+//! - `dreamvm_log_handler` -- DREAM OTP logger handler.
 //! - `dreamvm_user_io` -- lightweight io_server for `user` + `standard_error`.
 //! - `dreamvm_dist_ac` -- distributed-application controller skeleton.
 //! - `dreamvm_net_kernel` -- net_kernel surrogate for `net_adm:ping/1` + `is_auth`.
@@ -154,11 +154,11 @@ pub(crate) fn net_kernel_repr() -> Arc<dreamvm_loader::ModuleRepr> {
     }))
 }
 
-fn dream_log_handler_repr() -> Arc<dreamvm_loader::ModuleRepr> {
+fn dreamvm_log_handler_repr() -> Arc<dreamvm_loader::ModuleRepr> {
     Arc::clone(DREAM_LOG_HANDLER_REPR.get_or_init(|| {
         Arc::new(
-            dreamvm_loader::parse_beam(dreamvm_logging::DREAM_LOG_HANDLER_BEAM)
-                .expect("dream_log_handler.beam: committed fixture failed to parse"),
+            dreamvm_loader::parse_beam(dreamvm_logging::DREAMVM_LOG_HANDLER_BEAM)
+                .expect("dreamvm_log_handler.beam: committed fixture failed to parse"),
         )
     }))
 }
@@ -198,11 +198,11 @@ pub fn preload_dream_fixtures(
         &[
             ("dreamvm_app_master", app_master_repr()),
             ("dreamvm_boot_driver", boot_driver_repr()),
-            // The DREAM OTP logger handler: `dream_log_handler:log/2` is
+            // The DREAM OTP logger handler: `dreamvm_log_handler:log/2` is
             // called by `logger_backend` for every event that passes the
             // handler-chain filters. Preloaded so it is available immediately
             // after `logger_server` starts (before any `ensure_all_started`).
-            ("dream_log_handler", dream_log_handler_repr()),
+            ("dreamvm_log_handler", dreamvm_log_handler_repr()),
             // Lightweight io_server for `user` (stdout) + `standard_error`
             // (stderr). The daemon boot calls `dreamvm_user_io:
             // ensure_kernel_io/0` to register both names for the compat
@@ -239,7 +239,7 @@ fn preload_embedded_modules(
             .intern(repr.name.as_str())
             .unwrap_or_else(|_| panic!("atom table cap exceeded interning {label}"));
         // Register exports so `erlang:function_exported/3` returns `true`
-        // for functions in preloaded user modules (e.g. `dream_log_handler:log/2`),
+        // for functions in preloaded user modules (e.g. `dreamvm_log_handler:log/2`),
         // and the full function set so `trace_pattern({M,'_','_'}, ...)` can
         // enumerate the match count.
         {

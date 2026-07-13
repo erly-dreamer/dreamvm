@@ -1,4 +1,4 @@
-//! The `dream_internal` native BIF surface for the logging backend.
+//! The `dreamvm_internal` native BIF surface for the logging backend.
 //!
 //! ## DREAM is a handler, not the BIF backend
 //!
@@ -8,8 +8,8 @@
 //! every registered handler's `log/2` callback.
 //!
 //! DREAM installs itself as a handler (`dream_ring_buffer`, module
-//! `dream_log_handler`) at daemon startup. The handler's `log/2` callback
-//! calls `dream_internal:emit_log_event/1` (this module), which bridges the
+//! `dreamvm_log_handler`) at daemon startup. The handler's `log/2` callback
+//! calls `dreamvm_internal:emit_log_event/1` (this module), which bridges the
 //! event into DREAM's ring buffer + `tracing` bridge via `backend::emit`.
 //!
 //! This ensures:
@@ -19,8 +19,8 @@
 //!
 //! ## What stays here
 //!
-//! - `dream_internal:emit_log_event/1`: the only chain-side BIF; called by
-//!   `dream_log_handler:log/2` to bridge events into `backend::emit`.
+//! - `dreamvm_internal:emit_log_event/1`: the only chain-side BIF; called by
+//!   `dreamvm_log_handler:log/2` to bridge events into `backend::emit`.
 //! - `error_logger:get_format_depth/0`: pure accessor; called by
 //!   `proc_lib:crash_report` in non-OTP-path contexts.
 //! - `error_logger:limit_term/1`: depth-limits a report term to the configured
@@ -63,10 +63,10 @@ fn as_atom_str(t: &Term) -> Option<&str> {
 }
 
 // ---------------------------------------------------------------------------
-// dream_internal:emit_log_event/1
+// dreamvm_internal:emit_log_event/1
 // ---------------------------------------------------------------------------
 //
-// Called by `dream_log_handler:log/2` (the DREAM OTP logger handler) with
+// Called by `dreamvm_log_handler:log/2` (the DREAM OTP logger handler) with
 // the OTP log-event map: `#{level => Level, msg => Msg, meta => Meta}`.
 //
 // This is the primary chain-side BIF. Everything that was a chain-bypassing
@@ -79,23 +79,21 @@ fn as_atom_str(t: &Term) -> Option<&str> {
 //                       | {Format :: atom()|string(), Args :: [term()]},
 //                meta  := Meta :: #{atom() => term()}}
 
-/// `dream_internal:emit_log_event/1`: bridge an OTP log-event map into DREAM's
+/// `dreamvm_internal:emit_log_event/1`: bridge an OTP log-event map into DREAM's
 /// ring buffer + `tracing` bridge.
 ///
-/// Called by `dream_log_handler:log/2` -- the `logger_backend` callback. The
+/// Called by `dreamvm_log_handler:log/2` -- the `logger_backend` callback. The
 /// event has already passed the OTP primary-level and handler-level filters.
 ///
 /// stability: internal -- the logger-backend bridge, called only by the
-/// first-party `dream_log_handler` shim. Not an author-facing verb. NOTE: the
-/// module name predates the `dreamvm` naming law (increment A0 renamed only
-/// `dream_mod.rs`); the rename rides `known-issues.md`.
+/// first-party `dreamvm_log_handler` shim. Not an author-facing verb.
 #[dreamvm_bif_macro::bif(
-    module = "dream_internal",
+    module = "dreamvm_internal",
     name = "emit_log_event",
     arity = 1,
     cost = 2
 )]
-pub fn bif_dream_internal_emit_log_event_1(log_event: Term) -> Result<Term, Exception> {
+pub fn bif_dreamvm_internal_emit_log_event_1(log_event: Term) -> Result<Term, Exception> {
     // Extract map pairs from either representation (small SortedMap or large HamtMap).
     let pairs_owned: Option<std::borrow::Cow<'_, [(dreamvm_term::Term, dreamvm_term::Term)]>> =
         match log_event.view() {
@@ -567,7 +565,7 @@ pub fn bif_error_logger_warning_map_0() -> Result<Term, Exception> {
 // phase3_otp_module_loadability test + the `error_logger` OTP fixture
 // preloaded by `build_gen_server_vm`), letting the user-module body run is
 // the BEAM-faithful path: error_logger calls -> logger:log/3 -> handler
-// chain -> `dream_log_handler` + any user handler. Phoenix's `LoggerJSON`,
+// chain -> `dreamvm_log_handler` + any user handler. Phoenix's `LoggerJSON`,
 // Elixir's `:logger_std_h`, custom backends now see `gen_server` /
 // `supervisor` crash + progress reports correctly.
 //

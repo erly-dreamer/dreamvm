@@ -136,7 +136,7 @@ fn phase5_application_ensure_all_started_phoenix() {
     let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
 
     // The DREAM logger preamble (KernelProcess(logger_server) + suppress
-    // logger_std_h + add dream_log_handler), then ensure_all_started for
+    // logger_std_h + add dreamvm_log_handler), then ensure_all_started for
     // the kernel / elixir / logger / dream_acceptance app chain. Helper
     // from dreamvm_logging owns the preamble shape.
     let mut instructions = vec![BootInstruction::KernelProcess(KernelProcessEntry {

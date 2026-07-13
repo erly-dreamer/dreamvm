@@ -1,8 +1,8 @@
 -module(logger_calls).
 -export([call_emit_log_event/0]).
 
-%% Calls dream_internal:emit_log_event/1 directly with a well-formed OTP log
-%% event map. This is the path `dream_log_handler:log/2` takes; calling it
+%% Calls dreamvm_internal:emit_log_event/1 directly with a well-formed OTP log
+%% event map. This is the path `dreamvm_log_handler:log/2` takes; calling it
 %% directly lets the unit test exercise the ring-buffer bridge without needing
 %% a live `logger_server` or `persistent_term` initialisation.
 %%
@@ -13,4 +13,4 @@ call_emit_log_event() ->
     Event = #{level => error,
               msg   => {string, <<"ring buffer test via emit_log_event">>},
               meta  => #{}},
-    dream_internal:emit_log_event(Event).
+    dreamvm_internal:emit_log_event(Event).

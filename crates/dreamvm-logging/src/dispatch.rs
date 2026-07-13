@@ -4,8 +4,8 @@
 //!
 //! ## What lives here (option-a)
 //!
-//! - `dream_internal:emit_log_event/1` -- the chain-side bridge BIF called by
-//!   `dream_log_handler:log/2`.
+//! - `dreamvm_internal:emit_log_event/1` -- the chain-side bridge BIF called by
+//!   `dreamvm_log_handler:log/2`.
 //! - `error_logger:get_format_depth/0`, `error_logger:limit_term/1` -- pure
 //!   accessors called by `proc_lib:crash_report` to depth-limit report terms
 //!   before formatting. Native is faster and produces identical output.
@@ -24,7 +24,7 @@
 use dreamvm_term::Term;
 
 use crate::bifs::{
-    bif_dream_internal_emit_log_event_1_inner, bif_error_logger_get_format_depth_0_inner,
+    bif_dreamvm_internal_emit_log_event_1_inner, bif_error_logger_get_format_depth_0_inner,
     bif_error_logger_limit_term_1_inner, bif_error_logger_warning_map_0_inner,
 };
 
@@ -51,7 +51,7 @@ pub struct BifEntry {
 
 fn shim_emit_log_event_1(args: &[Term]) -> dreamvm_error::NativeOutcome {
     debug_assert_eq!(args.len(), 1);
-    match bif_dream_internal_emit_log_event_1_inner(args[0].clone()) {
+    match bif_dreamvm_internal_emit_log_event_1_inner(args[0].clone()) {
         Ok(__t) => dreamvm_error::NativeOutcome::Return(__t),
         Err(__e) => dreamvm_error::NativeOutcome::Except(__e),
     }
@@ -91,9 +91,9 @@ fn shim_el_warning_map_0(args: &[Term]) -> dreamvm_error::NativeOutcome {
 /// rationale (option (a)): all `logger:*` chain-bypassing BIFs are removed;
 /// `error_logger:*` SASL shims remain.
 pub static BIF_REGISTRY: &[BifEntry] = &[
-    // --- dream_internal:emit_log_event/1 ---
+    // --- dreamvm_internal:emit_log_event/1 ---
     BifEntry {
-        module: "dream_internal",
+        module: "dreamvm_internal",
         function: "emit_log_event",
         arity: 1,
         cost: 2,
@@ -134,7 +134,7 @@ mod tests {
     fn registry_modules_are_expected() {
         for e in BIF_REGISTRY {
             assert!(
-                matches!(e.module, "dream_internal" | "error_logger"),
+                matches!(e.module, "dreamvm_internal" | "error_logger"),
                 "unexpected module {}:{}/{}",
                 e.module,
                 e.function,
@@ -160,10 +160,10 @@ mod tests {
     #[test]
     fn emit_log_event_is_registered() {
         assert!(
-            BIF_REGISTRY.iter().any(|e| e.module == "dream_internal"
+            BIF_REGISTRY.iter().any(|e| e.module == "dreamvm_internal"
                 && e.function == "emit_log_event"
                 && e.arity == 1),
-            "dream_internal:emit_log_event/1 must be in the registry"
+            "dreamvm_internal:emit_log_event/1 must be in the registry"
         );
     }
 }

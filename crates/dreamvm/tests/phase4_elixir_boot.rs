@@ -146,7 +146,7 @@ fn phase4_application_ensure_all_started_elixir() {
     // (`logger:macro_log` short-circuiting before user handlers run; see
     // backlog.md *Known bugs (latent)*) surfaces here if it fires.
     // The DREAM logger preamble (KernelProcess(logger_server) + suppress
-    // logger_std_h + add dream_log_handler), then the kernel/elixir/logger
+    // logger_std_h + add dreamvm_log_handler), then the kernel/elixir/logger
     // boot and the probe log call. Helper from dreamvm_logging owns the
     // preamble shape (see make_logger_preamble); the local additions are
     // just the ensure_all_started steps and the assertion driver.

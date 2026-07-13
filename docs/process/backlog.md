@@ -223,9 +223,6 @@ Current quality-of-life candidates:
 - **Callback hibernation action.** Add the OTP `hibernate` action to
   `erly-genserver-core`, then expose it through DREAM's native service replies;
   `hibernate_after` already covers idle hibernation.
-- **Internal logging names.** Rename `dream_internal:emit_log_event/1` and
-  `dream_log_handler` to the `dreamvm` prefix in one change, including fixture
-  regeneration and boot-path coverage.
 - **Native boundary performance coverage.** Add one maintained benchmark that
   sends the same representative typed protocol through the applicable public
   native process homes. Measure codec-only and full round-trip costs for small

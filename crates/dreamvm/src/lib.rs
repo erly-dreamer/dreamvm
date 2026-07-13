@@ -211,8 +211,8 @@ pub fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
 
     // --- dreamvm-logging BIF registry (option-a refactor) ---
     // All `logger:*` chain-bypassing BIFs removed. OTP's `logger.beam` drives
-    // the handler chain. `dream_internal:emit_log_event/1` bridges events from
-    // `dream_log_handler:log/2` into the ring buffer + tracing bridge.
+    // the handler chain. `dreamvm_internal:emit_log_event/1` bridges events from
+    // `dreamvm_log_handler:log/2` into the ring buffer + tracing bridge.
     // `error_logger:*` SASL shims remain for legacy OTP behaviour crash reports.
     // `Scheduler::init_otp_logger_ets` ensures the logger ETS table exists when
     // `logger.beam`'s `log_allowed` runs without a live `logger_server`.

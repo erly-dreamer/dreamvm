@@ -1168,7 +1168,7 @@ Boot, code loading, and I/O hub:
 - `dreamvm-resources`. Resource table for `Repr::Resource` terms.
 - `dreamvm-bif-inet`, `dreamvm-bif-ssl`. Owner-EOL socket/listener
   cleanup and the `gen_tcp`/`ssl` BIF surface.
-- `dreamvm-logging`. Preloads `dream_log_handler.beam` for the OTP logger.
+- `dreamvm-logging`. Preloads `dreamvm_log_handler.beam` for the OTP logger.
 - `dreamvm-timer`. Receive-after / timer wakeups.
 - `dreamvm-etf`. Decodes `.boot` apply/kernelProcess ETF directives into
   Terms before spawning (unconditional since ADR 0012).

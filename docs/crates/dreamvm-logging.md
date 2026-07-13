@@ -7,7 +7,7 @@ Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 ## What this crate is
 
 DREAM's structured-logging backend. It provides:
-- the `dream_log_handler` OTP logger handler module (BEAM + Rust native emit BIF)
+- the `dreamvm_log_handler` OTP logger handler module (BEAM + Rust native emit BIF)
 - the in-memory ring buffer of recent events
 - the `tracing` bridge
 - the CBOR crashdump writer/reader
@@ -21,11 +21,11 @@ etc.) silently never fired.
 
 Option (a) fix: drop all `logger:*` / `error_logger:*` BIF intercepts and let
 OTP's `logger.beam` / `error_logger.beam` drive the handler chain. DREAM
-installs itself as a handler (`dream_ring_buffer`, module `dream_log_handler`)
+installs itself as a handler (`dream_ring_buffer`, module `dreamvm_log_handler`)
 at startup so the ring buffer + tracing bridge still receive every event.
 
 The only *chain-side* BIF remaining in this crate is
-`dream_internal:emit_log_event/1`, called by `dream_log_handler:log/2` (the OTP
+`dreamvm_internal:emit_log_event/1`, called by `dreamvm_log_handler:log/2` (the OTP
 logger callback) to bridge events into `backend::emit`. Two pure
 `error_logger` accessors also ship -- `error_logger:get_format_depth/0` and
 `error_logger:limit_term/1` -- because `proc_lib:crash_report` calls them in
@@ -41,7 +41,7 @@ the interpreter refreshes the same setting when the application environment
 changes. OTP source: `lib/kernel/src/error_logger.erl:get_format_depth/0`.
 
 Handler registration: the boot preamble starts `logger_server` and then
-inserts `logger:add_handler(dream_ring_buffer, dream_log_handler, #{})` BEFORE
+inserts `logger:add_handler(dream_ring_buffer, dreamvm_log_handler, #{})` BEFORE
 `ensure_all_started(kernel)`. It does NOT suppress OTP's default handler: the
 `dream_ring_buffer` handler is *additive*, co-existing with OTP's own `default`
 `logger_std_h`.
@@ -73,8 +73,8 @@ OTP's `:logger` / `error_logger` is the modern/legacy logging API; it dispatches
 log events through a set of handlers. OTP's eight levels are `emergency`,
 `alert`, `critical`, `error`, `warning`, `notice`, `info`, `debug`.
 
-DREAM maps `:logger` events onto the Rust `tracing` ecosystem. The `dream_log_handler`
-translates each OTP event into a `tracing` event via `dream_internal:emit_log_event/1`,
+DREAM maps `:logger` events onto the Rust `tracing` ecosystem. The `dreamvm_log_handler`
+translates each OTP event into a `tracing` event via `dreamvm_internal:emit_log_event/1`,
 plus a small in-memory ring buffer for `dreamvm-cli` and the crashdump path (Z2).
 
 Each VM owns its primary and module thresholds, BEAM handler configurations,
@@ -342,12 +342,12 @@ move. See `docs/crates/dreamvm-cli.md`.
 
 - [x] **(option-a logger refactor)** All `logger:*` / `error_logger:*` BIF
       intercepts dropped. OTP's `logger.beam` / `error_logger.beam` drive the
-      handler chain. DREAM installs `dream_log_handler` as a handler at startup
+      handler chain. DREAM installs `dreamvm_log_handler` as a handler at startup
       so the ring buffer + tracing bridge still receive every event. The only
-      remaining chain-side BIF is `dream_internal:emit_log_event/1`; the two
+      remaining chain-side BIF is `dreamvm_internal:emit_log_event/1`; the two
       `error_logger` pure accessors (`get_format_depth/0`, `limit_term/1`) also
       ship for `proc_lib:crash_report` (see "What this crate is"). The boot
-      preamble adds `dream_log_handler` as an *additive* co-handler; OTP's own
+      preamble adds `dreamvm_log_handler` as an *additive* co-handler; OTP's own
       `default` `logger_std_h` handler is no longer suppressed and boots via
       `logger:add_handlers(kernel)` (see "Handler registration" above).
 - [x] `error_logger:get_format_depth/0` reads the `error_logger_format_depth`
@@ -358,15 +358,15 @@ move. See `docs/crates/dreamvm-cli.md`.
       (passed as `None` by the boot path) -> `unlimited`. The CLI seeds the
       scheduler's settings after reading the kernel section of `sys.config`.
       OTP ref: `error_logger.erl:get_format_depth/0`.
-- [x] `dream_log_handler.beam` fixture: Erlang source at
-      `crates/dreamvm-logging/sources/dream_log_handler.erl`, compiled via
-      `cargo xtask gen-fixtures`, embedded in `DREAM_LOG_HANDLER_BEAM` and
+- [x] `dreamvm_log_handler.beam` fixture: Erlang source at
+      `crates/dreamvm-logging/sources/dreamvm_log_handler.erl`, compiled via
+      `cargo xtask gen-fixtures`, embedded in `DREAMVM_LOG_HANDLER_BEAM` and
       preloaded by `dreamvm-sched::Scheduler::new`.
 - [x] Phase 4 follow-up test `phase4_user_handler_fires.rs`: boots `:logger`,
-      installs `dream_log_handler`, calls `logger:log/2`, asserts the event
+      installs `dreamvm_log_handler`, calls `logger:log/2`, asserts the event
       reaches the ring buffer via the handler chain.
 - [x] SASL report handling: via `error_logger.beam` -> `logger:log` ->
-      handler chain -> `dream_log_handler:log/2` -> ring buffer + tracing.
+      handler chain -> `dreamvm_log_handler:log/2` -> ring buffer + tracing.
 - [x] 8-level OTP -> 5-level `tracing` map with `otp.level` field preserved
       (`level.rs::to_tracing`, captured by the bridge test).
 - [x] `tracing-subscriber` init (`subscriber::init` / `init_with_target`):
@@ -395,10 +395,10 @@ move. See `docs/crates/dreamvm-cli.md`.
       is the canonical reference, so a comparison-direction or severity-map
       regression is caught directly. Two real-`.beam` tests cover the emit path
       at different altitudes: `tests/logger_dispatch.rs` drives the
-      `logger_calls` fixture through `dream_internal:emit_log_event/1` directly
+      `logger_calls` fixture through `dreamvm_internal:emit_log_event/1` directly
       (the chain-side bridge BIF -> ring buffer), and
       `dreamvm::tests::phase4_user_handler_fires` boots `:logger`, installs
-      `dream_log_handler`, and calls `logger:log/2` so the full OTP handler
+      `dreamvm_log_handler`, and calls `logger:log/2` so the full OTP handler
       chain runs end-to-end into the ring buffer. Spot-checked by
       `cargo xtask gen-logger-oracle`. (Report-formatting *byte* shapes stay on
       the fixture; the level ordering is the load-bearing, drift-prone surface.)
@@ -432,7 +432,7 @@ move. See `docs/crates/dreamvm-cli.md`.
 
 ## Performance budget
 
-- **Workload:** the steady-state emit path -- `dream_internal:emit_log_event/1`
+- **Workload:** the steady-state emit path -- `dreamvm_internal:emit_log_event/1`
   -> `backend::emit` (level gate + render + ring-buffer push + `tracing`
   bridge), run inline on the emitting thread for every allowed log event. The
   `allow/2` severity gate is the hottest sub-step: it runs before any
@@ -456,9 +456,9 @@ move. See `docs/crates/dreamvm-cli.md`.
 ## Test strategy
 
 - **Real fixtures:** the `.beam` spine. `tests/logger_dispatch.rs` drives the
-  `logger_calls` fixture through `dream_internal:emit_log_event/1` (the
+  `logger_calls` fixture through `dreamvm_internal:emit_log_event/1` (the
   chain-side bridge BIF) into the ring buffer; `dreamvm::tests::phase4_user_handler_fires`
-  boots `:logger`, installs `dream_log_handler`, and calls `logger:log/2` so
+  boots `:logger`, installs `dreamvm_log_handler`, and calls `logger:log/2` so
   the full OTP handler chain runs end-to-end. The CBOR/text crashdump path is
   exercised by round-trip tests (`emit_text` -> `erly_crashdump::from_bytes`)
   so DREAM's dump parses with standard OTP-shaped tooling.
@@ -494,7 +494,7 @@ log path.
 - **Native BIFs vs loaded `logger.beam`?** Resolved to **DREAM is a handler,
   not the BIF backend** (option-a). The native BIF intercepts that previously
   short-circuited OTP's handler chain are removed. `logger.beam` runs its full
-  body; DREAM's `dream_log_handler` is one of the registered handlers, bridging
+  body; DREAM's `dreamvm_log_handler` is one of the registered handlers, bridging
   events to `backend::emit`. This guarantees user-installed handlers fire
   (Phoenix `LoggerJSON.Formatters.Basic`, Elixir `:logger_std_h`, etc.).
 - **Process metadata.** OTP's `logger.beam` reads the process dictionary for

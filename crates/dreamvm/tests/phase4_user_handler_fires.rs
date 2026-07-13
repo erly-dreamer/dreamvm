@@ -3,8 +3,8 @@
 //! The test boots `:logger` (the same setup as Phase 4) and then calls
 //! `logger:log(info, <<"probe: user handler fires">>)` via the OTP logger API.
 //! The call routes through `logger.beam`'s `do_log` -> `logger_backend` ->
-//! each registered handler's `log/2`. DREAM's `dream_log_handler` is one of
-//! those handlers; its `log/2` calls `dream_internal:emit_log_event/1` which
+//! each registered handler's `log/2`. DREAM's `dreamvm_log_handler` is one of
+//! those handlers; its `log/2` calls `dreamvm_internal:emit_log_event/1` which
 //! pushes to `backend::ring`. The assertion: the event reaches the ring buffer.
 //!
 //! The test skips when the `mise.toml`-pinned OTP or Elixir installation is
@@ -67,7 +67,7 @@ fn atom(s: &str) -> Atom {
 ///
 /// Boots `:logger` (same preamble as `phase4_elixir_boot.rs`), then calls
 /// `logger:log(info, <<"probe: user handler fires">>)` and asserts the event
-/// reaches DREAM's ring buffer via `dream_log_handler:log/2`.
+/// reaches DREAM's ring buffer via `dreamvm_log_handler:log/2`.
 ///
 #[test]
 fn phase4_user_handler_fires_on_log_call() {
@@ -100,7 +100,7 @@ fn phase4_user_handler_fires_on_log_call() {
     let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
 
     // The DREAM logger preamble (KernelProcess(logger_server) + suppress
-    // logger_std_h + add dream_log_handler), followed by kernel boot and
+    // logger_std_h + add dreamvm_log_handler), followed by kernel boot and
     // the probe log call. Helper from dreamvm_logging is the single source
     // of truth for the preamble shape; see make_logger_preamble.
     let mut instructions = vec![BootInstruction::KernelProcess(KernelProcessEntry {
@@ -126,7 +126,9 @@ fn phase4_user_handler_fires_on_log_call() {
             function: atom("log"),
             args: vec![
                 erly_etf::Term::Atom(atom("error")),
-                erly_etf::Term::Binary(b"probe: user handler fires via dream_log_handler".to_vec()),
+                erly_etf::Term::Binary(
+                    b"probe: user handler fires via dreamvm_log_handler".to_vec(),
+                ),
             ],
         }),
     ]);
@@ -175,7 +177,7 @@ fn phase4_user_handler_fires_on_log_call() {
     assert!(
         after_count > before_count,
         "phase4_user_handler_fires: logger:log/2 call did not produce an event in the \
-         ring buffer. The handler chain did not fire through dream_log_handler:log/2. \
+         ring buffer. The handler chain did not fire through dreamvm_log_handler:log/2. \
          before={before_count} after={after_count}. Run with \
          DREAMVM_TRACE_DISPATCH=1 to inspect the dispatch trace."
     );
