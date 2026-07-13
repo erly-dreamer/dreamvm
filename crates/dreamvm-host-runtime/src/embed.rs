@@ -450,8 +450,16 @@ impl Dream {
     /// This is an application-master drain, not a promise that every detached or
     /// unsupervised process ran a termination callback.
     ///
-    /// Consuming `self` runs the same teardown [`Drop`] would; calling `stop`
-    /// makes the shutdown point explicit in the host's `main`.
+    /// Consuming `self` makes the graceful shutdown point explicit in the
+    /// host's `main`. In contrast, [`Drop`] performs immediate teardown without
+    /// the kernel hooks or application-master drain.
+    ///
+    /// # Blocking
+    ///
+    /// This method waits for the graceful drain and joins the scheduler thread.
+    /// In async host code, move it to `tokio::task::spawn_blocking`, especially
+    /// when this VM borrowed that Tokio runtime through
+    /// [`DreamConfig::tokio_handle`].
     pub fn stop(mut self) -> ShutdownOutcome {
         self.runtime.shutdown_with_timeout(self.shutdown_timeout)
     }

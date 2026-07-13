@@ -206,6 +206,11 @@ Current quality-of-life candidates:
   setup, distribution polling and queue drains, reconnects, and shutdown behind
   host-runtime before adding named distributed `DreamConfig` or an in-process
   local-cluster facade.
+- **Runtime bundle validation.** Make the public OTP and Elixir byte
+  constructors reject malformed or incorrectly laid-out runtime archives at
+  configuration time, matching the eager validation already required for
+  application payloads. Keep assembled and compiled-in bundle construction on
+  the same checked invariant.
 - **Environment fidelity and policy.** Decide whether Unix VM environments need
   byte-faithful `OsString` storage, and expose the embedding API's empty or
   explicit environment policy through the stock CLI.
