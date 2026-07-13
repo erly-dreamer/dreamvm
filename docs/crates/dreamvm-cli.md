@@ -604,6 +604,12 @@ surface is still future work.
   contract instead: it prints help to stderr and exits 1, with the invocation
   rewritten to the DREAM command the developer actually ran.
 
+  The namespaced Dialyzer guide follows the public option model in OTP 29's
+  command-line parser. It includes the launcher-level `--shell` switch and
+  `DIALYZER_CONFIG`, but leaves parser-internal controls undocumented. Tests
+  keep that inventory aligned with the pinned Dialyzer while the compatibility
+  basename retains Dialyzer's exact help text and process behavior.
+
   Compatibility basenames retain the pinned launcher's
   spelling, stream, and exit status, including the awkward cases rather than
   pretending the tools have one shared protocol:
@@ -623,14 +629,14 @@ surface is still future work.
 
   `just compat-cli` runs the opt-in strict differential against the OTP and
   Elixir installations selected by `mise.toml`. Its declarative matrix compares
-  empty, help, and version queries byte-for-byte where there is no runtime
-  branding, including exit status and both output streams. Runtime-identifying
-  banner lines are excluded from Elixir-family version output and `ct_run`;
-  every byte after the banner remains exact. `erl -version` instead compares
-  the process contract and checks DREAM's honest runtime identity. The same
-  real-boundary differential verifies that non-TTY `erl -help` exits cleanly
-  when stdin is already at EOF; `-help` remains an emulator argument, not a
-  fabricated help alias.
+  empty, help, version, and selected malformed queries byte-for-byte where
+  there is no runtime branding, including exit status and both output streams.
+  Runtime-identifying banner lines are excluded from Elixir-family version
+  output and `ct_run`; every byte after the banner remains exact. `erl
+  -version` instead compares the process contract and checks DREAM's honest
+  runtime identity. The same real-boundary differential verifies that non-TTY
+  `erl -help` exits cleanly when stdin is already at EOF; `-help` remains an
+  emulator argument, not a fabricated help alias.
 
   **`bin/erl` and `bin/iex` symlinks** live at the workspace root
   `bin/` directory (pointing at `../target/debug/dreamvm`) for

@@ -233,26 +233,68 @@ Runs Common Test suites. Common forms include:
 The `ct_run` compatibility basename follows OTP's `ct_run -help` spelling.
 `ct_run --help` is not an alias."#;
 
+// Public inventory: OTP 29 dialyzer_cl_parse:cli/0. The launcher consumes
+// --shell before handing the remaining arguments to that parser.
 const DIALYZER_HELP: &str = r#" [OPTIONS] [FILE...]
 
-Runs Dialyzer from the OTP libraries bundled in the DREAM runtime.
+Analyzes BEAM files with the OTP 29 Dialyzer bundled in DREAM. Arguments are
+passed to Dialyzer's own command-line parser.
 
-  --build_plt, --add_to_plt, --remove_from_plt  Manage a PLT
-  --plt FILE, --plts FILE...    Select PLT files
-  -c FILE..., --files FILE...   Analyze BEAM files
-  -r DIR...                     Analyze directories recursively
-  --src, --src_code             Analyze Erlang source
-  --apps APP...                 Analyze OTP applications
-  -I DIR, -DNAME[=VALUE]        Configure source preprocessing
-  -pa DIR, -pz DIR              Add analysis code paths
-  -Wwarn                        Enable or disable warning classes
-  --format formatted|raw        Select diagnostic output
-  --error_location column|line  Select source locations
-  --statistics                  Print analysis progress
-  --help, -h                    Print Dialyzer's full help
-  --version, -v                 Print the Dialyzer version
+Input selection:
+  FILE...                       Analyze files or directories
+  -c, --com FILE...             Analyze the listed files (compatibility form)
+  -r DIR...                     Search directories recursively
+  --input_list_file FILE        Read one input path per line
+  --apps APP_OR_PATH...         Include OTP applications or paths
+  --warning_apps APP_OR_PATH... Report warnings only for these applications
 
-Files and task-specific options are forwarded unchanged to OTP's Dialyzer."#;
+Analysis and PLTs:
+  --src                         Analyze Erlang source instead of BEAM files
+  -DNAME[=TERM]                 Define a source preprocessor name (repeatable)
+  -I DIR                        Add a source include directory (repeatable)
+  -pa DIR                       Prepend an Erlang code path (repeatable)
+  --build_plt                   Build a classic PLT from scratch
+  --add_to_plt                  Add inputs to a classic PLT
+  --remove_from_plt             Remove inputs from a classic PLT
+  --check_plt                   Check and update a classic PLT (the default)
+  -n, --no_check_plt            Skip the default PLT consistency check
+  --incremental                 Analyze with an incremental PLT
+  --plt_info                    Print PLT information and exit
+  --get_warnings                Emit warnings while changing a PLT
+  --plt FILE                    Select one initial PLT
+  --plts FILE...                Merge disjoint initial PLTs
+  --output_plt FILE             Select the PLT written by the operation
+
+Reports and diagnostics:
+  -o, --output FILE             Write results to a file instead of stdout
+  --raw                         Emit warnings as Erlang terms
+  --fullpath                    Show full paths in warnings
+  --no_indentation              Disable contract and success-typing indentation
+  --error_location column|line  Select column or line warning locations
+  -q, --quiet                   Reduce progress output
+  --verbose                     Increase progress output
+  --statistics                  Report analysis phase timings
+  --metrics_file FILE           Write incremental-analysis metrics
+  --dump_callgraph FILE         Write the call graph (raw, dot, or ps)
+  --dump_full_dependencies_graph FILE
+                                Write the full dependency graph (dot or ps)
+
+Warning classes (`-W` options):
+  -Wno_return -Wno_unused -Wno_improper_lists -Wno_fun_app -Wno_match
+  -Wno_opaque -Wno_fail_call -Wno_contracts -Wno_behaviours
+  -Wno_missing_calls -Wno_undefined_callbacks -Wunknown -Wno_unknown
+  -Wunmatched_returns -Werror_handling -Wunderspecs -Wno_underspecs
+  -Wextra_return -Wno_extra_return -Wmissing_return -Wno_missing_return
+  -Woverlapping_contract -Wopaque_union -Woverspecs -Wspecdiffs
+
+Launcher and configuration:
+  --shell                       Do not apply the launcher's default -noinput
+  -h, --help                    Print help and exit
+  -v, --version                 Print the Dialyzer version and exit
+  DIALYZER_CONFIG               Override the Dialyzer configuration file
+
+Exit status is 0 for a clean analysis, 1 when analysis encounters a problem,
+and 2 when analysis completes with warnings."#;
 
 const TYPER_HELP: &str = r#" [OPTIONS] [FILE...]
 

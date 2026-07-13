@@ -668,6 +668,103 @@ fn namespaced_compatibility_help_explains_each_launcher_without_booting_the_vm()
     }
 }
 
+const DIALYZER_OTP29_OPTIONS: &[&str] = &[
+    "-c",
+    "--com",
+    "-r",
+    "--input_list_file",
+    "--apps",
+    "--warning_apps",
+    "-o",
+    "--output",
+    "--raw",
+    "--src",
+    "-D",
+    "-I",
+    "-pa",
+    "--output_plt",
+    "--plt",
+    "--plts",
+    "--build_plt",
+    "--add_to_plt",
+    "--remove_from_plt",
+    "--check_plt",
+    "-n",
+    "--no_check_plt",
+    "--incremental",
+    "--plt_info",
+    "--get_warnings",
+    "--dump_callgraph",
+    "--dump_full_dependencies_graph",
+    "--error_location",
+    "--fullpath",
+    "--no_indentation",
+    "--statistics",
+    "--metrics_file",
+    "-q",
+    "--quiet",
+    "--verbose",
+    "-h",
+    "--help",
+    "-v",
+    "--version",
+    "-Wno_return",
+    "-Wno_unused",
+    "-Wno_improper_lists",
+    "-Wno_fun_app",
+    "-Wno_match",
+    "-Wno_opaque",
+    "-Wno_fail_call",
+    "-Wno_contracts",
+    "-Wno_behaviours",
+    "-Wno_missing_calls",
+    "-Wno_undefined_callbacks",
+    "-Wunknown",
+    "-Wno_unknown",
+    "-Wunmatched_returns",
+    "-Werror_handling",
+    "-Wunderspecs",
+    "-Wno_underspecs",
+    "-Wextra_return",
+    "-Wno_extra_return",
+    "-Wmissing_return",
+    "-Wno_missing_return",
+    "-Woverlapping_contract",
+    "-Wopaque_union",
+    "-Woverspecs",
+    "-Wspecdiffs",
+];
+
+#[test]
+fn namespaced_dialyzer_help_covers_the_otp_29_option_model() {
+    let output = dreamvm_cli()
+        .args(["dialyzer", "--help"])
+        .output()
+        .expect("run namespaced Dialyzer help");
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    let help = String::from_utf8(output.stdout).expect("Dialyzer help is UTF-8");
+
+    for option in DIALYZER_OTP29_OPTIONS {
+        assert!(help.contains(option), "missing Dialyzer option {option}");
+    }
+    assert!(help.contains("--shell"), "missing launcher-level --shell");
+    assert!(help.contains("DIALYZER_CONFIG"));
+    for obsolete_or_internal in [
+        "--files",
+        "--src_code",
+        "-pz",
+        "--format",
+        "--solver",
+        "--resources",
+    ] {
+        assert!(
+            !help.contains(obsolete_or_internal),
+            "namespaced help advertises invalid or internal option {obsolete_or_internal}"
+        );
+    }
+}
+
 #[test]
 fn gleam_is_documented_as_a_build_time_producer_not_a_runtime_command() {
     dreamvm_cli()
@@ -805,6 +902,16 @@ fn compatibility_launchers_match_the_pinned_tools() {
             toolchain: Toolchain::Otp,
         },
         ExactCase {
+            tool: "dialyzer",
+            args: &["--output"],
+            toolchain: Toolchain::Otp,
+        },
+        ExactCase {
+            tool: "dialyzer",
+            args: &["--definitely-not-an-option"],
+            toolchain: Toolchain::Otp,
+        },
+        ExactCase {
             tool: "typer",
             args: &["--help"],
             toolchain: Toolchain::Otp,
@@ -889,6 +996,31 @@ fn compatibility_launchers_match_the_pinned_tools() {
         );
         assert_eq!(actual.stdout, expected.stdout, "{tool} {args:?} stdout");
         assert_eq!(actual.stderr, expected.stderr, "{tool} {args:?} stderr");
+    }
+
+    // The namespaced guide is deliberately shorter than OTP's prose, but its
+    // option inventory must remain a subset of the pinned parser's public
+    // surface. Launcher-only --shell is checked separately by the fast test.
+    let upstream_dialyzer_help = std::process::Command::new(otp_root.join("bin/dialyzer"))
+        .arg("--help")
+        .output()
+        .expect("run pinned Dialyzer help");
+    let namespaced_dialyzer_help =
+        std::process::Command::new(assert_cmd::cargo::cargo_bin("dreamvm"))
+            .args(["dialyzer", "--help"])
+            .output()
+            .expect("run namespaced Dialyzer help");
+    let upstream_help = String::from_utf8_lossy(&upstream_dialyzer_help.stdout);
+    let namespaced_help = String::from_utf8_lossy(&namespaced_dialyzer_help.stdout);
+    for option in DIALYZER_OTP29_OPTIONS {
+        assert!(
+            upstream_help.contains(option),
+            "pinned Dialyzer no longer documents {option}"
+        );
+        assert!(
+            namespaced_help.contains(option),
+            "DREAM Dialyzer guide omits {option}"
+        );
     }
 
     // `erl -version` is a successful stderr query in OTP. DREAM retains that
