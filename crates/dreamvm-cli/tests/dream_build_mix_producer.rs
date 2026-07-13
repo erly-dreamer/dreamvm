@@ -73,7 +73,7 @@ fn assembled_binary_runs_a_locked_mix_application_graph_without_build_inputs() {
             "erl",
             "-noshell",
             "-eval",
-            "Info=dreamvm:build_info(), Apps=maps:get(applications,Info), ok=application:load(mix_producer_probe), Priv=code:priv_dir(mix_producer_probe), {ok,Message}=file:read_file(Priv++\"/message.txt\"), io:format(\"APPS=~p~nRESULT=~p~nPRIV=~s\",[[maps:get(name,A)||A<-Apps],'Elixir.MixProducerProbe':probe(),Message]), halt(0).",
+            "Info=dreamvm:build_info(), Apps=maps:get(applications,Info), io:format(\"APPS=~p~nRESULT=~p~n\",[[maps:get(name,A)||A<-Apps],'Elixir.MixProducerProbe':full_probe()]), halt(0).",
         ])
         .current_dir(&clean)
         .env_clear()
@@ -90,10 +90,11 @@ fn assembled_binary_runs_a_locked_mix_application_graph_without_build_inputs() {
     );
     let stdout = String::from_utf8_lossy(&runtime.stdout);
     assert!(
-        stdout.contains("RESULT={mix_producer_probe,true}"),
-        "project application did not call its bundled telemetry dependency: {stdout}"
+        stdout.contains("RESULT={mix_producer_probe,<<")
+            && stdout.contains("bundled-from-mix")
+            && stdout.contains(",true}"),
+        "project application did not start its dependency and read bundled priv data: {stdout}"
     );
-    assert!(stdout.contains("PRIV=bundled-from-mix"), "{stdout}");
     assert!(
         stdout.contains("mix_producer_probe") && stdout.contains("telemetry"),
         "resolved Mix graph was not preserved in build provenance: {stdout}"

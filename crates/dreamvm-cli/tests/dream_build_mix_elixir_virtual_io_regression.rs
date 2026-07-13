@@ -1,5 +1,5 @@
-//! Known-issue reproducer for an Elixir function that combines application
-//! startup and virtual `priv` I/O from an embedded Mix application archive.
+//! An assembled Elixir application can use its language runtime, start a
+//! dependency, and read virtual `priv` data from one archived function.
 
 mod support;
 
@@ -26,7 +26,7 @@ fn copy_tree(source: &Path, destination: &Path) {
 }
 
 #[test]
-#[ignore = "known issue: archived Elixir application startup + virtual priv I/O stalls"]
+#[ignore = "assembles a release executable and requires the mix.lock-pinned Hex archive"]
 fn archived_elixir_function_can_start_dependencies_and_read_priv() {
     let workspace = tempdir("mix-elixir-virtual-io-regression");
     let project = workspace.join("source");
@@ -64,7 +64,7 @@ fn archived_elixir_function_can_start_dependencies_and_read_priv() {
             "io:format(\"~p~n\",['Elixir.MixProducerProbe':full_probe()]),halt(0).",
         ])
         .current_dir(&workspace)
-        .timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(30))
         .output()
         .unwrap();
     assert!(

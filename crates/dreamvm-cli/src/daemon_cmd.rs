@@ -3525,6 +3525,15 @@ fn configure_code_path(
         discovered_otp_lib_ebins = Some(ebins);
     }
 
+    // An Elixir runtime profile makes the language's applications available to
+    // every entry point, including `dreamvm erl`. Elixir modules compiled into
+    // an assembled application may call `Application`, `Enum`, or another
+    // standard Elixir module even when the executable was not invoked through
+    // the `elixir` launcher. The launcher adds the same paths through `-pa`, but
+    // relying on that would leave ordinary Erlang-style entry points unable to
+    // autoload the embedded Elixir modules.
+    append_embedded_elixir_paths(&mut entries, bundle);
+
     // The current working directory `"."` is the final entry of OTP's default
     // code path: `code_server.erl:111` seeds `UserLibPaths ++ Paths ++ ["."]`.
     // It is what lets an `erl`/`escript`/`erlc` invocation load a `.beam` that
@@ -3574,6 +3583,20 @@ fn configure_code_path(
     }
 
     Ok(())
+}
+
+fn append_embedded_elixir_paths(
+    entries: &mut Vec<PathBuf>,
+    bundle: &dreamvm_code_server::RuntimeBundle,
+) {
+    let Some(elixir) = bundle.elixir_archive() else {
+        return;
+    };
+    for ebin in elixir.lib_ebin_dirs() {
+        if !entries.contains(&ebin) {
+            entries.push(ebin);
+        }
+    }
 }
 
 /// Mark all modules in `otp_lib_ebins` as sticky in the code-server, and
@@ -10985,6 +11008,31 @@ mod tests {
         );
         assert!(implicit_otp_source(&minimal).is_none());
         assert!(!minimal.has_elixir());
+    }
+
+    #[test]
+    fn elixir_profile_adds_embedded_language_paths_for_erl_entry_points() {
+        let bundle = crate::compiled_runtime_bundle(
+            dreamvm_code_server::RuntimeProfile::Elixir,
+            dreamvm_code_server::ApplicationBundle::empty(),
+        )
+        .expect("default CLI test features carry the Elixir runtime");
+        let mut entries = vec![PathBuf::from("/user/ebin")];
+
+        append_embedded_elixir_paths(&mut entries, &bundle);
+        append_embedded_elixir_paths(&mut entries, &bundle);
+
+        let application_ebin =
+            PathBuf::from(dreamvm_code_server::EMBEDDED_ELIXIR_ROOT).join("lib/elixir/ebin");
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|path| **path == application_ebin)
+                .count(),
+            1,
+            "Elixir.Application must be autoloadable exactly once"
+        );
+        assert_eq!(entries.first().unwrap(), &PathBuf::from("/user/ebin"));
     }
 
     /// P6 (the bar): the daemon panic hook must SKIP the crashdump path for a
