@@ -1,0 +1,14 @@
+[workspace]
+
+[package]
+name = "dreamvm-interop-testing-example"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[dependencies]
+dreamvm-native = { path = "../../crates/dreamvm-native" }
+
+[dev-dependencies]
+dreamvm-test = { path = "../../crates/dreamvm-test" }

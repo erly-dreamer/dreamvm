@@ -4,10 +4,17 @@ A DREAM native process is still a BEAM process. It has a pid and mailbox, can
 be linked or monitored, and can sit under an ordinary OTP supervisor. The code
 inside that process happens to be Rust.
 
-Start with the [supervised counter example](../../examples/supervised-counter/).
-It is a normal Mix application whose Elixir supervisor starts a typed Rust
-service. The test crashes the service, observes a new pid, and calls the
-restarted process with `GenServer.call/2`.
+For a small first test, start with
+[testing Erlang and Rust together](../../examples/interop-testing/). It loads an
+Erlang module in a running DREAM test, starts the real typed Rust service, and
+checks the ordinary `gen_server:call/2` protocol without a mock or an assembled
+application.
+
+When the protocol is ready to live in an application, continue with the
+[supervised counter example](../../examples/supervised-counter/). It is a
+normal Mix application whose Elixir supervisor starts a typed Rust service.
+The test crashes the service, observes a new pid, and calls the restarted
+process with `GenServer.call/2`.
 
 ## What stays familiar
 
@@ -63,6 +70,26 @@ Some useful defaults differ from Elixir conventions:
   `Delivery::Foreign`, rather than being discarded.
 
 See [terms and codecs](02-terms-and-codec.md) for the complete mapping.
+
+## Test the protocol without mocking either side
+
+Add `dreamvm-native` to the native library and `dreamvm-test` to its development
+dependencies. A `LiveVm` can run the Rust process and compile a small Erlang
+module with OTP's compiler modules inside DREAM:
+
+```rust
+let vm = LiveVm::with_otp()?;
+vm.node().spawn_typed_gen_server(name, Service)?;
+vm.load_erl(include_str!("../beam/client.erl"))?;
+
+let result = vm.eval_erl("client:run().")?;
+```
+
+This is useful for a few lines of protocol glue. Compatibility tests and larger
+modules should use committed `.beam` fixtures produced by the pinned OTP
+toolchain, plus a differential oracle when behavior must match C BEAM. The
+[interop testing example](../../examples/interop-testing/) demonstrates both
+paths and runs in `just gate`.
 
 ## State and control flow inside the process
 
@@ -165,6 +192,7 @@ curated DREAM-native implementation or another supported backend. See
 
 ## Continue from here
 
+- [Testing Erlang and Rust together](../../examples/interop-testing/)
 - [Supervised counter example](../../examples/supervised-counter/)
 - [Process homes](01-tiers.md)
 - [Messaging](04-messaging.md)

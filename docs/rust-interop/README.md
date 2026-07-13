@@ -26,6 +26,9 @@ The durable design commitments are small:
 - The [native supervision example](../../examples/native-supervision/) shows a
   Rust-authored supervisor replace a failed async worker behind one registered
   name, with no OTP runtime payload.
+- The [interop testing example](../../examples/interop-testing/) compiles a
+  small Erlang client in a live VM, calls its real typed Rust service, and
+  shows the committed-fixture and oracle-replay path for larger tests.
 - The [process homes example](../../examples/process-homes/) runs one job across
   fiber, async-task, and bounded-thread processes using only the public SDK.
 - The [supervised counter example](../../examples/supervised-counter/) assembles

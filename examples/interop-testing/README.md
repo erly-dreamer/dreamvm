@@ -1,0 +1,43 @@
+# Testing Erlang and Rust together
+
+This example tests an Erlang module and its Rust service in one running DREAM
+VM. `checkout_guard.erl` makes an ordinary `gen_server:call/2`; the registered
+process is a typed Rust service. The test compiles the small Erlang module in
+memory, loads it, and checks the decisions returned through the real protocol.
+
+The second test shows the durable-fixture path. It loads DREAM's committed
+`factorial.beam` fixture and replays results captured from OTP 29.0.1. Use that
+shape for larger modules and compatibility tests where the reference bytes
+must not be produced by the VM under test.
+
+## Prerequisites
+
+- the Rust toolchain pinned by DREAM's `rust-toolchain.toml`;
+- the OTP version pinned in `mise.toml` for the inline Erlang test.
+
+Run the example from the DREAM repository root:
+
+```console
+mise install
+mise exec -- cargo test \
+  --manifest-path examples/interop-testing/Cargo.toml
+```
+
+Expected result:
+
+```text
+test result: ok. 3 passed; 0 failed
+```
+
+`LiveVm::with_otp()` first checks `DREAM_OTP_ROOT`, then asks the `erl` on
+`PATH` for its OTP root. It uses the compiler modules from that tree inside
+DREAM; it does not invoke `erlc`. The committed factorial test uses
+`Vm::new()` and needs no installed OTP at runtime.
+
+The native library has one runtime dependency, `dreamvm-native`. Tests add the
+public `dreamvm-test` facade. DREAM's crates are not published yet, so this
+repository example uses path dependencies; applications use the corresponding
+package versions once releases are available.
+
+Start with [`tests/interop.rs`](tests/interop.rs). The source comments explain
+when to use inline Erlang and when to keep a compiled fixture and oracle.

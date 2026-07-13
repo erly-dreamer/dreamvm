@@ -20,8 +20,8 @@ Pinned versions (from `mise.toml`):
 
 | Tool | Pinned version |
 | ---- | -------------- |
-| Erlang | 28.3 |
-| Elixir | 1.19.4-otp-28 |
+| Erlang | 29.0.1 |
+| Elixir | 1.20.0-rc.6-otp-29 |
 | Gleam | 1.15.0 |
 | just | 1.51.0 |
 

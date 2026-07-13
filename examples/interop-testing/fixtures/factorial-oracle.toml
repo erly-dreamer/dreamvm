@@ -1,0 +1,24 @@
+[provenance]
+otp_version = "29.0.1"
+generated_at = "2026-07-13T00:00:00Z"
+xtask_command = "mise exec -- erl -noshell -boot no_dot_erlang -pa crates/dreamvm-test-fixtures/fixtures -eval 'io:format(\"~p~n\", [[factorial:fact(N) || N <- [0,5,10,20]]]), halt(0).'"
+
+[[entries]]
+name = "fact_0"
+args = ["0"]
+expected_value = "1"
+
+[[entries]]
+name = "fact_5"
+args = ["5"]
+expected_value = "120"
+
+[[entries]]
+name = "fact_10"
+args = ["10"]
+expected_value = "3628800"
+
+[[entries]]
+name = "fact_20"
+args = ["20"]
+expected_value = "2432902008176640000"
