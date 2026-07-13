@@ -67,9 +67,16 @@ extern crate self as dreamvm_native;
 /// generated code honor the SDK's one-dependency contract.
 #[doc(hidden)]
 pub mod __private {
+    pub use dreamvm_bif_traits as bif_traits;
+    pub use dreamvm_error as error;
     pub use dreamvm_messaging as messaging;
     pub use dreamvm_nif as nif;
     pub use dreamvm_nif::__private::resources;
+    pub use dreamvm_process as process;
+    pub use dreamvm_term as term;
+    pub use erly_symbols as symbols;
+    pub use inventory;
+    pub use tokio;
 }
 
 pub use dreamvm_code_server::register_nif_interception;
@@ -142,13 +149,28 @@ pub mod env {
     //! state. [`CanSuspend`] reserves a future environment shape, but no public
     //! activation constructs it and fibers use their own scheduler protocol.
     //!
-    //! The application-facing facade does not yet reexport the `#[bif]` macro
-    //! or its object-safe `EnvOps` argument. Interception metadata is available
-    //! through [`crate::register_nif_interception!`], but these exports still
-    //! describe the type contract rather than a complete one-dependency BIF
-    //! workflow. See `docs/rust-interop/03-env-and-suspend.md`.
     pub use dreamvm_bif_traits::pole::{CanSuspend, IsSuspendable, NoSuspend, Pole};
-    pub use dreamvm_bif_traits::{BifEnv, Env};
+    pub use dreamvm_bif_traits::{BifEnv, Env, EnvOps};
+}
+
+pub mod bif {
+    //! Define native functions served through an existing BEAM module.
+    //!
+    //! **Stability: experimental.** [`macro@bif`] generates registration,
+    //! reduction accounting, panic isolation, and the runtime dispatch shim.
+    //! Add [`register_nif_interception`](crate::register_nif_interception) when
+    //! keeping an unchanged NIF wrapper module.
+    //!
+    //! A regular BIF receives [`Term`] values. Set `wants_env = true` and take
+    //! `&mut dyn `[`EnvOps`] as the first argument when the body needs
+    //! non-suspending VM effects such as send, monitor, or timers. Long blocking
+    //! work uses `schedule = "dirty_cpu"` or `"dirty_io"` and takes owned codec
+    //! arguments plus a trailing [`CancelToken`].
+    pub use dreamvm_bif_macro::bif;
+    pub use dreamvm_bif_traits::EnvOps;
+    pub use dreamvm_error::{Exception, NativeOutcome};
+    pub use dreamvm_resources::cancel::CancelToken;
+    pub use dreamvm_term::{ReprView, Term};
 }
 
 pub mod embed {
@@ -375,6 +397,7 @@ pub mod introspection {
 /// module but missing here would be surface an author cannot reach by following
 /// the documented path, which is the same as not shipping it.
 pub mod prelude {
+    pub use crate::bif::{CancelToken, EnvOps, Exception, NativeOutcome, ReprView, Term, bif};
     pub use crate::codec::{
         BeamException, BigInt, Bytes, ConvError, Decode, DecodeRef, Encode, ExceptionClass,
         Inspect, IoData, OwnedTerm, TermBuilder, TermRef,

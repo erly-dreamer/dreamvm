@@ -23,7 +23,10 @@ through `dreamvm_native::prelude::*`:
 - **messaging** (from `dreamvm-messaging`): `Delivery` + `classify`,
   `ReplyTo`, `Request` (trait + derive), `Dest` / `IntoDest`, and the
   `DestError` / `ReplyError` used inside VM processes.
-- **env** (from `dreamvm-bif-traits`): `Env`, `BifEnv`, and the
+- **BIF authoring**: `#[bif]`, raw `Term` and `Exception` values, dirty-work
+  cancellation, and the object-safe `EnvOps` argument. Macro-generated paths
+  stay behind this facade, including when the Cargo dependency is renamed.
+- **env** (from `dreamvm-bif-traits`): `Env`, `BifEnv`, `EnvOps`, and the
   suspend poles (`CanSuspend` / `NoSuspend`, and the governing `Pole`
   / `IsSuspendable` traits).
 - **process homes** (from `dreamvm-host-runtime`): `Node`,
@@ -58,8 +61,8 @@ does NOT glob upstream internals: the codec's `EncodeExt` /
 `encode_to_term` / `__private` (VM-internal, `#[doc(hidden)]`), the
 messaging `gen_call_send` / `GenCallRefs` wire helpers, and the
 runtime-implementor traits (`BifProcess`, `SchedulingPolicy`,
-`ExportLookup`) stay out -- they are seams for the runtime and the
-`#[bif]` macro, not for a service author.
+`ExportLookup`) stay out. They are runtime implementation seams, not service
+author APIs. The BIF surface exposes the smaller `EnvOps` contract instead.
 
 ## The low-level host boundary
 
@@ -88,6 +91,8 @@ protocol.
 
 Deps (all downward from L10): `dreamvm-nif` (L5, `derive` on),
 `dreamvm-messaging` (L5), `dreamvm-bif-traits` (L5),
+`dreamvm-bif-macro` (proc macro), `dreamvm-error`, `dreamvm-term`,
+`dreamvm-resources`, and `dreamvm-process`,
 `dreamvm-host-runtime` (L8), `dreamvm-sched` (L7, for `Scheduler` +
 `ChildSpawnError`), and the erly cores the host API's signatures
 reference (`erly-genserver-core`, `erly-node-substrate`, `erly-etf`,
@@ -99,9 +104,7 @@ re-export, and nothing depends on it -- it is the top of the stack.
 
 `dreamvm-test` is the dev-dependency companion (the out-of-tree
 embedded-VM facade). The crate's own smoke test proves one-dependency
-sufficiency: a `GenServer` service defined + spawned + driven through
-a real `gen_server:call` round trip where every AUTHOR-facing type is
-named only from `dreamvm_native::prelude`. The scheduler bootstrap +
-`$gen_call` wire construction is the existing test machinery (the same
-harness `dreamvm-host-runtime`'s `gen_server_roundtrip` uses), pending
-the persistent-Vm seam above.
+sufficiency. The standalone external consumer uses a renamed facade dependency
+to compile regular, environment-aware, and dirty BIFs alongside unchanged NIF
+wrapper interception. It also defines and drives a typed service through a real
+`gen_server:call` round trip.

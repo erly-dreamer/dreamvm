@@ -44,7 +44,7 @@ additive). Erlang-visible names are `dreamvm*` by the naming law.
 | `dreamvm:spawn_native/3` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_dist:connect_node/1` | `internal` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface -- `dreamvm-native` (138 items, 11 modules)
+## The Rust SDK surface -- `dreamvm-native` (146 items, 12 modules)
 
 `dreamvm-native` assembles its author surface from re-exports, so the
 crate an item comes FROM is the subsystem that owns it. Doc-hidden
@@ -52,7 +52,7 @@ macro plumbing is not part of this inventory.
 
 **The prelude is exactly the union of the non-internal modules -- a checked
 law, not a convention.** `use dreamvm_native::prelude::*` names the
-104 ordinary author items below. Internal modules remain available
+112 ordinary author items below. Internal modules remain available
 through explicit imports. `cargo xtask surface-inventory` fails if either set
 drifts.
 
@@ -94,16 +94,29 @@ drifts.
 | `Request` | `dreamvm-messaging` |
 | `classify` | `dreamvm-messaging` |
 
-### `dreamvm_native::env` -- tier `candidate` (6 items)
+### `dreamvm_native::env` -- tier `candidate` (7 items)
 
 | Item | Owning subsystem |
 | --- | --- |
 | `BifEnv` | `dreamvm-bif-traits` |
 | `CanSuspend` | `dreamvm-bif-traits` |
 | `Env` | `dreamvm-bif-traits` |
+| `EnvOps` | `dreamvm-bif-traits` |
 | `IsSuspendable` | `dreamvm-bif-traits` |
 | `NoSuspend` | `dreamvm-bif-traits` |
 | `Pole` | `dreamvm-bif-traits` |
+
+### `dreamvm_native::bif` -- tier `experimental` (7 items)
+
+| Item | Owning subsystem |
+| --- | --- |
+| `CancelToken` | `dreamvm-resources` |
+| `EnvOps` | `dreamvm-bif-traits` |
+| `Exception` | `dreamvm-error` |
+| `NativeOutcome` | `dreamvm-error` |
+| `ReprView` | `dreamvm-term` |
+| `Term` | `dreamvm-term` |
+| `bif` | `dreamvm-bif-macro` |
 
 ### `dreamvm_native::embed` -- tier `experimental` (12 items)
 

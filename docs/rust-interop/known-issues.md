@@ -56,17 +56,6 @@ Evidence: `dreamvm-tokenboard::config_cache` demonstrates the boundary and
 in-scheduler native receive context in the
 [interop backlog](../process/backlog.md#1-the-interop-buildout).
 
-### BIF authoring bypasses the one-dependency SDK
-
-Application crates can declare `load_nif/2` interception through
-`dreamvm_native::register_nif_interception!`, but `dreamvm-native` does not
-reexport the `#[bif]` macro or its `EnvOps` argument. An environment-holding
-BIF therefore requires direct dependencies on component crates instead of the
-application facade.
-
-Owner: native facade and assembly ergonomics; tracked in the
-[interop backlog](../process/backlog.md#1-the-interop-buildout).
-
 ### Embedded distribution has no reusable driver
 
 `DreamConfig` starts local VMs. Node naming, EPMD, listeners, distribution

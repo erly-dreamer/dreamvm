@@ -206,10 +206,6 @@ Current quality-of-life candidates:
   setup, distribution polling and queue drains, reconnects, and shutdown behind
   host-runtime before adding named distributed `DreamConfig` or an in-process
   local-cluster facade.
-- **One-dependency BIF authoring.** Reexport the facade-owned `#[bif]` macro and
-  `EnvOps` argument from `dreamvm-native`, then validate an external consumer
-  together with `register_nif_interception!` so authoring and assembly remain
-  one coherent workflow.
 - **Environment fidelity and policy.** Decide whether Unix VM environments need
   byte-faithful `OsString` storage, and expose the embedding API's empty or
   explicit environment policy through the stock CLI.

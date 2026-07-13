@@ -12,6 +12,42 @@ register_nif_interception! {
     },
 }
 
+#[bif(
+    module = "Elixir.NativeSdkConsumer.Nif",
+    name = "echo",
+    arity = 1,
+    cost = 1
+)]
+fn echo(value: Term) -> Result<Term, Exception> {
+    Ok(value)
+}
+
+#[bif(
+    module = "Elixir.NativeSdkConsumer.Nif",
+    name = "self",
+    arity = 0,
+    cost = 1,
+    wants_env = true
+)]
+fn current_process(env: &mut dyn EnvOps) -> Term {
+    Term::pid(env.self_pid().into())
+}
+
+#[bif(
+    module = "Elixir.NativeSdkConsumer.Nif",
+    name = "byte_count",
+    arity = 1,
+    cost = 10,
+    schedule = "dirty_cpu"
+)]
+fn byte_count(bytes: Bytes, cancel: CancelToken) -> Term {
+    if cancel.is_cancelled() {
+        Term::atom(Atom::known("cancelled"))
+    } else {
+        Term::int(bytes.as_slice().len() as i64)
+    }
+}
+
 /// Configure an application archive using only the one-dependency SDK facade.
 /// The bytes are the canonical archive emitted by DREAM's assembly tooling.
 pub fn configure_application_bundle(

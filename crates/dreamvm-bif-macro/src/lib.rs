@@ -234,7 +234,8 @@
 extern crate proc_macro;
 
 use proc_macro::TokenStream;
-use proc_macro2::{Span, TokenStream as TokenStream2};
+use proc_macro_crate::{FoundCrate, crate_name};
+use proc_macro2::{Group, Span, TokenStream as TokenStream2, TokenTree};
 use quote::{format_ident, quote};
 use syn::parse::Parser;
 use syn::punctuated::Punctuated;
@@ -283,8 +284,108 @@ pub fn bif(attr: TokenStream, item: TokenStream) -> TokenStream {
     let user_fn = parse_macro_input!(item as ItemFn);
 
     match expand_bif(attr2, user_fn) {
-        Ok(ts) => ts.into(),
+        Ok(ts) => rewrite_for_sdk_facade(ts).into(),
         Err(e) => e.to_compile_error().into(),
+    }
+}
+
+/// Route generated runtime paths through `dreamvm-native` when it is the
+/// consumer's only DREAM dependency.
+///
+/// Internal BIF crates depend on `dreamvm-bif-traits` directly and retain the
+/// original absolute paths. An application crate that depends only on the SDK
+/// cannot name transitive crates from a proc-macro expansion, so the facade
+/// reexports those implementation crates from its hidden `__private` module.
+/// `proc-macro-crate` also preserves Cargo dependency renames such as
+/// `sdk = { package = "dreamvm-native", ... }`.
+fn rewrite_for_sdk_facade(stream: TokenStream2) -> TokenStream2 {
+    if crate_name("dreamvm-bif-traits").is_ok() {
+        return stream;
+    }
+
+    let facade = match crate_name("dreamvm-native") {
+        Ok(FoundCrate::Name(name)) => Ident::new(&name, Span::call_site()),
+        Ok(FoundCrate::Itself) | Err(_) => return stream,
+    };
+
+    rewrite_runtime_paths(stream, &facade)
+}
+
+fn rewrite_runtime_paths(stream: TokenStream2, facade: &Ident) -> TokenStream2 {
+    let tokens: Vec<TokenTree> = stream.into_iter().collect();
+    let mut rewritten = TokenStream2::new();
+    let mut index = 0;
+
+    while index < tokens.len() {
+        if let Some(TokenTree::Ident(name)) = tokens.get(index + 2)
+            && is_colon(tokens.get(index))
+            && is_colon(tokens.get(index + 1))
+            && let Some(alias) = facade_alias(&name.to_string())
+        {
+            let alias = Ident::new(alias, name.span());
+            rewritten.extend(quote! { ::#facade::__private::#alias });
+            index += 3;
+            continue;
+        }
+
+        match &tokens[index] {
+            TokenTree::Group(group) => {
+                let mut replacement = Group::new(
+                    group.delimiter(),
+                    rewrite_runtime_paths(group.stream(), facade),
+                );
+                replacement.set_span(group.span());
+                rewritten.extend([TokenTree::Group(replacement)]);
+            }
+            token => rewritten.extend([token.clone()]),
+        }
+        index += 1;
+    }
+
+    rewritten
+}
+
+fn is_colon(token: Option<&TokenTree>) -> bool {
+    matches!(token, Some(TokenTree::Punct(punct)) if punct.as_char() == ':')
+}
+
+fn facade_alias(crate_name: &str) -> Option<&'static str> {
+    match crate_name {
+        "dreamvm_bif_traits" => Some("bif_traits"),
+        "dreamvm_error" => Some("error"),
+        "dreamvm_nif" => Some("nif"),
+        "dreamvm_process" => Some("process"),
+        "dreamvm_resources" => Some("resources"),
+        "dreamvm_term" => Some("term"),
+        "erly_symbols" => Some("symbols"),
+        "inventory" => Some("inventory"),
+        "tokio" => Some("tokio"),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod facade_path_tests {
+    use super::*;
+
+    #[test]
+    fn rewrites_component_paths_recursively_through_a_renamed_facade() {
+        let input = quote! {
+            fn generated(args: &[::dreamvm_term::Term]) -> ::dreamvm_error::NativeOutcome {
+                let _ = (::tokio::runtime::Handle::current(), ::std::time::Duration::ZERO);
+                ::inventory::submit! { ::dreamvm_bif_traits::EnvBifRegistration }
+            }
+        };
+
+        let output =
+            rewrite_runtime_paths(input, &Ident::new("sdk", Span::call_site())).to_string();
+
+        assert!(output.contains(":: sdk :: __private :: term :: Term"));
+        assert!(output.contains(":: sdk :: __private :: error :: NativeOutcome"));
+        assert!(output.contains(":: sdk :: __private :: tokio :: runtime"));
+        assert!(output.contains(":: sdk :: __private :: inventory :: submit"));
+        assert!(output.contains(":: sdk :: __private :: bif_traits :: EnvBifRegistration"));
+        assert!(output.contains(":: std :: time :: Duration"));
     }
 }
 

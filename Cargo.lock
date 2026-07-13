@@ -1434,6 +1434,7 @@ dependencies = [
  "dreamvm-term",
  "erly-symbols",
  "inventory",
+ "proc-macro-crate",
  "proc-macro2",
  "quote",
  "syn",
@@ -2004,20 +2005,27 @@ dependencies = [
 name = "dreamvm-native"
 version = "0.6.0"
 dependencies = [
+ "dreamvm-bif-macro",
  "dreamvm-bif-traits",
  "dreamvm-code-server",
+ "dreamvm-error",
  "dreamvm-fiber",
  "dreamvm-host-runtime",
  "dreamvm-messaging",
  "dreamvm-nif",
  "dreamvm-nif-derive",
+ "dreamvm-process",
+ "dreamvm-resources",
  "dreamvm-sched",
+ "dreamvm-term",
  "dreamvm-test",
  "erly-etf",
  "erly-genserver-core",
  "erly-node-substrate",
  "erly-supervisor-host-core",
  "erly-symbols",
+ "inventory",
+ "tokio",
 ]
 
 [[package]]

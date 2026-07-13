@@ -13,8 +13,12 @@ generates the per-pool monomorphized wrapper, the reduction-cost function,
 and metadata constants from a simple attributed Rust function, eliminating
 the repetitive boilerplate that v0.1's hand-written BIFs required.
 
-The crate is compile-time only: `proc-macro = true`, no runtime deps. The
-generated code references types in the consumer crate's context.
+The crate is compile-time only. Generated code references types in the consumer
+crate's context. When an application depends only on `dreamvm-native`, the
+macro detects that facade (including a renamed Cargo dependency) and routes
+its generated implementation paths through `dreamvm_native::__private`.
+First-party BIF crates with direct component dependencies keep their direct
+paths.
 
 ## Scope
 
@@ -272,6 +276,8 @@ determined by the consumer (typically sans-io per ADR 0002 for BIF crates).
 - `syn = "2"` (with `full` + `extra-traits` features) -- Rust item parsing.
 - `quote = "1"` -- token stream construction.
 - `proc-macro2 = "1"` -- typed token stream manipulation.
+- `proc-macro-crate = "3"` -- resolve a renamed `dreamvm-native` dependency for
+  the one-dependency SDK expansion.
 
 **Dev dependencies:**
 
@@ -283,10 +289,10 @@ determined by the consumer (typically sans-io per ADR 0002 for BIF crates).
   compiles the default expansion's `::inventory::submit!` registration; a
   real consumer crate needs it for the same reason.
 
-No runtime deps. The generated code references `::dreamvm_term`,
-`::dreamvm_error`, `::erly_symbols`, `::dreamvm_bif_traits`, and (for the
-default `inventory::submit!` registration) `::inventory` by absolute path;
-those are deps of the *consumer crate*, not this crate.
+No runtime deps. First-party expansions reference component crates directly.
+An SDK-only expansion reaches the same types through the facade's hidden
+implementation reexports, so an application does not repeat DREAM's internal
+dependency graph in its own manifest.
 
 ## Open questions
 
