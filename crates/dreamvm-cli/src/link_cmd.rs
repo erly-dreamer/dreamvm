@@ -36,9 +36,7 @@ use clap::Args;
 /// will then fail with "unrecognised subcommand"). Keep them in sync.
 ///
 /// Ordering: OTP core first, then Erlang tools, then the Elixir family.
-pub(crate) const COMPAT_BASENAMES: &[&str] = &[
-    "erl", "erlc", "escript", "ct_run", "dialyzer", "typer", "elixir", "elixirc", "iex", "mix",
-];
+pub(crate) use dreamvm_host_runtime::DREAM_COMPAT_COMMANDS as COMPAT_BASENAMES;
 
 // ---------------------------------------------------------------------------
 // Unit tests

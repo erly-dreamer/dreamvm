@@ -205,6 +205,69 @@ process environment. VM mutations do not change it.
 On Unix, the environment preserves native strings byte-for-byte, including
 values that are not valid UTF-8.
 
+## Let BEAM code start bundled tools
+
+Mix aliases and tasks usually stay inside their current VM. Some tasks and
+dependencies start another `mix`, `elixir`, `erl`, or build tool process. A
+self-contained application should route DREAM's language tools back through
+its own executable instead of depending on the host `PATH`.
+
+Add `dreamvm-cli` beside the SDK when the application carries DREAM's command
+launchers, then dispatch compatibility names before parsing the application's
+ordinary arguments:
+
+```rust,no_run
+use std::process::ExitCode;
+
+use dreamvm_cli::{ApplicationBundle, RuntimeProfile};
+use dreamvm_native::prelude::*;
+
+fn main() -> ExitCode {
+    let bundle = dreamvm_cli::compiled_runtime_bundle(
+        RuntimeProfile::Elixir,
+        ApplicationBundle::empty(),
+    )
+    .expect("the selected profile is compiled into this application");
+
+    if let Some(exit) =
+        dreamvm_cli::dispatch_compat_tool_with_bundle(&bundle)
+    {
+        return exit;
+    }
+
+    let policy = ChildCommandPolicy::current_executable();
+    let dream = Dream::start(
+        DreamConfig::new()
+            .runtime_bundle(bundle)
+            .beam_environment(BeamEnvironment::empty())
+            .child_commands(policy),
+    )
+    .expect("DREAM should start");
+
+    // Run the Rust application. System.cmd("mix", ...) inside this VM now
+    // starts the bundled Mix launcher even when the host has no Mix install.
+    let _ = dream.stop();
+    ExitCode::SUCCESS
+}
+```
+
+`ChildCommandPolicy::current_executable()` selects DREAM's `erl`, Erlang tool,
+Elixir, IEx, and Mix basenames. Add an application-owned name with
+`with_current_executable("rebar3")` or a similar basename, then handle that
+argv-zero name in the application's `main`. DREAM cannot infer the behavior of
+an application-specific command.
+
+The policy changes only the selected VM's environment. It creates a private
+command directory for that `Dream`, prepends it to the VM's `PATH`, and creates
+a private writable `HOME` only when the configured environment has none. It
+does not mutate Rust's process environment, and two local VMs receive distinct
+directories. An empty policy is a no-op.
+
+This handles child-process re-entry, including `System.cmd("mix", ...)` from a
+Mix alias. It does not package arbitrary external programs. A task that calls
+`git`, `make`, a native compiler, or a shell still needs that executable in the
+VM environment or a separate application policy.
+
 ## Lend DREAM a Tokio runtime
 
 By default, each `Dream` creates and owns a Tokio runtime for async native

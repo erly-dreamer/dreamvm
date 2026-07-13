@@ -1,0 +1,394 @@
+//! Child-command entry points for embedded applications.
+//!
+//! BEAM code often starts another language tool by name. Mix aliases may call
+//! `System.cmd("mix", ...)`, and build tools may start `elixir`, `erl`, or an
+//! application-specific command. [`ChildCommandPolicy`] lets an embedding Rust
+//! application make selected basenames resolve to its own executable through
+//! the VM-owned environment.
+
+use std::path::{Path, PathBuf};
+
+use dreamvm_resources::env_store::EnvStore;
+
+/// Command basenames understood by DREAM's compatibility launcher.
+///
+/// An application which uses `dreamvm_cli::dispatch_compat_tool_with_bundle`
+/// can expose any subset of these names. [`ChildCommandPolicy::current_executable`]
+/// selects the complete set.
+pub const DREAM_COMPAT_COMMANDS: &[&str] = &[
+    "erl", "erlc", "escript", "ct_run", "dialyzer", "typer", "elixir", "elixirc", "iex", "mix",
+];
+
+/// Commands which a VM should resolve to the embedding application executable.
+///
+/// The policy is opt-in. It changes only the VM-owned `PATH`; it does not
+/// modify the Rust process environment. The application must handle each
+/// selected basename when the operating system starts it. Standard DREAM
+/// language tools can use
+/// `dreamvm_cli::dispatch_compat_tool_with_bundle`; custom entries such as a
+/// packaged `rebar3` command remain application-defined.
+///
+/// ```
+/// use dreamvm_host_runtime::ChildCommandPolicy;
+///
+/// let policy = ChildCommandPolicy::current_executable()
+///     .with_current_executable("rebar3")?;
+/// assert!(policy.command_names().any(|name| name == "mix"));
+/// assert!(policy.command_names().any(|name| name == "rebar3"));
+/// # Ok::<(), dreamvm_host_runtime::ChildCommandPolicyError>(())
+/// ```
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChildCommandPolicy {
+    command_names: Vec<String>,
+}
+
+impl ChildCommandPolicy {
+    /// Start with no child-command entry points.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            command_names: Vec::new(),
+        }
+    }
+
+    /// Expose DREAM's standard Erlang and Elixir command names through the
+    /// current application executable.
+    ///
+    /// Call `dreamvm_cli::dispatch_compat_tool_with_bundle` before parsing the
+    /// application's ordinary arguments so these basenames reach their bundled
+    /// runtime.
+    #[must_use]
+    pub fn current_executable() -> Self {
+        Self {
+            command_names: DREAM_COMPAT_COMMANDS
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect(),
+        }
+    }
+
+    /// Add an application-defined basename which starts the current executable.
+    ///
+    /// This is useful for a packaged tool whose entry point is owned by the
+    /// application, such as `rebar3` or `myapp-console`. Adding an existing name
+    /// is harmless.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChildCommandPolicyError`] when `name` is empty, is `.` or
+    /// `..`, contains a path separator, or contains a NUL byte.
+    pub fn with_current_executable(
+        mut self,
+        name: impl Into<String>,
+    ) -> Result<Self, ChildCommandPolicyError> {
+        let name = name.into();
+        validate_command_name(&name)?;
+        if !self.command_names.contains(&name) {
+            self.command_names.push(name);
+        }
+        Ok(self)
+    }
+
+    /// Iterate over the configured basenames.
+    pub fn command_names(&self) -> impl Iterator<Item = &str> {
+        self.command_names.iter().map(String::as_str)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.command_names.is_empty()
+    }
+}
+
+impl Default for ChildCommandPolicy {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Why a child-command basename was rejected.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("{name:?} is not a valid child-command name: {reason}")]
+pub struct ChildCommandPolicyError {
+    name: String,
+    reason: &'static str,
+}
+
+fn validate_command_name(name: &str) -> Result<(), ChildCommandPolicyError> {
+    let reason = if name.is_empty() {
+        Some("the name is empty")
+    } else if matches!(name, "." | "..") {
+        Some("the name is reserved by the filesystem")
+    } else if name.contains(['/', '\\']) {
+        Some("use a command basename, not a path")
+    } else if name.contains('\0') {
+        Some("command names cannot contain a NUL byte")
+    } else {
+        None
+    };
+
+    match reason {
+        Some(reason) => Err(ChildCommandPolicyError {
+            name: name.to_owned(),
+            reason,
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Why DREAM could not expose a child-command policy.
+#[derive(Debug, thiserror::Error)]
+pub enum ChildCommandInstallError {
+    /// The operating system did not report the running executable.
+    #[error("DREAM could not locate the embedding application executable: {source}")]
+    CurrentExecutable {
+        /// The underlying operating-system error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// The running executable path could not be resolved.
+    #[error("DREAM could not resolve the embedding executable {path}: {source}")]
+    ResolveExecutable {
+        /// The unresolved executable path.
+        path: PathBuf,
+        /// The underlying operating-system error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// A private command directory could not be created.
+    #[error("DREAM could not create a private child-command directory: {source}")]
+    PrivateDirectory {
+        /// The underlying operating-system error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// One command entry point could not be created.
+    #[error("DREAM could not expose child command {name:?} at {path}: {source}")]
+    CommandEntry {
+        /// The command basename.
+        name: String,
+        /// The entry-point path.
+        path: PathBuf,
+        /// The underlying operating-system error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// A private home directory could not be created for the VM.
+    #[error("DREAM could not create the private child-command home {path}: {source}")]
+    PrivateHome {
+        /// The requested home path.
+        path: PathBuf,
+        /// The underlying operating-system error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// The command directory could not be added to the VM-owned `PATH`.
+    #[error("DREAM could not add its child-command directory to the VM PATH: {source}")]
+    Path {
+        /// The path-list encoding error.
+        #[source]
+        source: std::env::JoinPathsError,
+    },
+}
+
+/// Keeps a private child-command directory alive for one VM.
+#[doc(hidden)]
+pub struct ChildCommandGuard {
+    root: tempfile::TempDir,
+}
+
+impl ChildCommandGuard {
+    /// The private runtime root. Exposed for integration tests and diagnostics.
+    #[doc(hidden)]
+    pub fn path(&self) -> &Path {
+        self.root.path()
+    }
+}
+
+/// Install a policy into one VM-owned environment.
+///
+/// `reuse_adjacent` is an executable-layout optimization used by the stock CLI.
+/// Embedders use a private directory so independent VMs do not share policy
+/// state.
+#[doc(hidden)]
+pub fn install_child_commands(
+    environment: &EnvStore,
+    policy: &ChildCommandPolicy,
+    reuse_adjacent: bool,
+) -> Result<Option<ChildCommandGuard>, ChildCommandInstallError> {
+    if policy.is_empty() {
+        return Ok(None);
+    }
+
+    let executable = std::env::current_exe()
+        .map_err(|source| ChildCommandInstallError::CurrentExecutable { source })?;
+    let executable = executable.canonicalize().map_err(|source| {
+        ChildCommandInstallError::ResolveExecutable {
+            path: executable,
+            source,
+        }
+    })?;
+
+    if reuse_adjacent
+        && let Some(parent) = executable.parent()
+        && command_directory_targets(parent, &executable, policy)
+    {
+        prepend_path(environment, parent)?;
+        if environment.get("HOME").is_none() {
+            let guard = private_runtime_root()?;
+            install_private_home(environment, guard.path())?;
+            return Ok(Some(ChildCommandGuard { root: guard }));
+        }
+        return Ok(None);
+    }
+
+    let root = private_runtime_root()?;
+    let directory = root.path().join("bin");
+    std::fs::create_dir(&directory)
+        .map_err(|source| ChildCommandInstallError::PrivateDirectory { source })?;
+    for name in policy.command_names() {
+        let path = directory.join(name);
+        create_command_entry(&executable, &path).map_err(|source| {
+            ChildCommandInstallError::CommandEntry {
+                name: name.to_owned(),
+                path,
+                source,
+            }
+        })?;
+    }
+    if environment.get("HOME").is_none() {
+        install_private_home(environment, root.path())?;
+    }
+    prepend_path(environment, &directory)?;
+    Ok(Some(ChildCommandGuard { root }))
+}
+
+fn private_runtime_root() -> Result<tempfile::TempDir, ChildCommandInstallError> {
+    tempfile::Builder::new()
+        .prefix("dreamvm-runtime-")
+        .tempdir()
+        .map_err(|source| ChildCommandInstallError::PrivateDirectory { source })
+}
+
+fn install_private_home(
+    environment: &EnvStore,
+    root: &Path,
+) -> Result<(), ChildCommandInstallError> {
+    let home = root.join("home");
+    std::fs::create_dir(&home).map_err(|source| ChildCommandInstallError::PrivateHome {
+        path: home.clone(),
+        source,
+    })?;
+    environment.put("HOME", home);
+    Ok(())
+}
+
+fn prepend_path(environment: &EnvStore, directory: &Path) -> Result<(), ChildCommandInstallError> {
+    let mut paths = vec![directory.to_path_buf()];
+    if let Some(current) = environment.get("PATH")
+        && !current.is_empty()
+    {
+        paths.extend(std::env::split_paths(&current));
+    }
+    let path =
+        std::env::join_paths(paths).map_err(|source| ChildCommandInstallError::Path { source })?;
+    environment.put("PATH", path);
+    Ok(())
+}
+
+fn command_directory_targets(
+    directory: &Path,
+    executable: &Path,
+    policy: &ChildCommandPolicy,
+) -> bool {
+    policy.command_names().all(|name| {
+        directory
+            .join(name)
+            .canonicalize()
+            .is_ok_and(|target| target == executable)
+    })
+}
+
+#[cfg(unix)]
+fn create_command_entry(executable: &Path, path: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(executable, path)
+}
+
+#[cfg(not(unix))]
+fn create_command_entry(executable: &Path, path: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(executable, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_names_are_validated_and_deduplicated() {
+        let policy = ChildCommandPolicy::new()
+            .with_current_executable("rebar3")
+            .unwrap()
+            .with_current_executable("rebar3")
+            .unwrap();
+        assert_eq!(policy.command_names().collect::<Vec<_>>(), ["rebar3"]);
+
+        for invalid in ["", ".", "..", "bin/mix", "bin\\mix", "mix\0old"] {
+            assert!(
+                ChildCommandPolicy::new()
+                    .with_current_executable(invalid)
+                    .is_err(),
+                "accepted {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn private_install_prepends_commands_and_supplies_home() {
+        let explicit_path = tempfile::TempDir::new().unwrap();
+        let environment = EnvStore::from_pairs([("PATH", explicit_path.path())]);
+        let policy = ChildCommandPolicy::new()
+            .with_current_executable("mix")
+            .unwrap()
+            .with_current_executable("rebar3")
+            .unwrap();
+
+        let guard = install_child_commands(&environment, &policy, false)
+            .unwrap()
+            .expect("a private command directory");
+        let paths = std::env::split_paths(&environment.get("PATH").unwrap()).collect::<Vec<_>>();
+        let tool_path = guard.path().join("bin");
+        assert_eq!(paths, [tool_path.as_path(), explicit_path.path()]);
+        assert_eq!(
+            environment.get("HOME").as_deref(),
+            Some(guard.path().join("home").as_os_str())
+        );
+        for name in ["mix", "rebar3"] {
+            assert_eq!(
+                tool_path.join(name).canonicalize().unwrap(),
+                std::env::current_exe().unwrap().canonicalize().unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn separate_installs_get_separate_paths() {
+        let policy = ChildCommandPolicy::current_executable();
+        let first_environment = EnvStore::from_pairs(std::iter::empty::<(&str, &str)>());
+        let second_environment = EnvStore::from_pairs(std::iter::empty::<(&str, &str)>());
+        let first = install_child_commands(&first_environment, &policy, false)
+            .unwrap()
+            .unwrap();
+        let second = install_child_commands(&second_environment, &policy, false)
+            .unwrap()
+            .unwrap();
+
+        assert_ne!(first.path(), second.path());
+        assert_ne!(
+            first_environment.get("PATH"),
+            second_environment.get("PATH")
+        );
+        assert_ne!(
+            first_environment.get("HOME"),
+            second_environment.get("HOME")
+        );
+    }
+}

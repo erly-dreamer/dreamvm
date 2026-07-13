@@ -24,7 +24,9 @@
 //! modules need to be loadable, or install an immutable runtime payload
 //! with [`DreamConfig::runtime_bundle`]. The VM takes a one-time host
 //! environment snapshot by default; [`DreamConfig::beam_environment`] selects
-//! an empty or explicit environment instead. Distribution, EPMD, signal
+//! an empty or explicit environment instead. [`DreamConfig::child_commands`]
+//! makes selected child tools resolve to the embedding executable without
+//! changing the Rust process environment. Distribution, EPMD, signal
 //! handling is not installed implicitly. OTP and Elixir runtime profiles boot
 //! their base applications; [`DreamConfig::start_application`] starts
 //! application code from either a bundle or filesystem code path.
@@ -45,6 +47,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::child_commands::{ChildCommandGuard, ChildCommandPolicy, install_child_commands};
 use crate::node::Node;
 use crate::process_tier::DEFAULT_THREAD_CEILING;
 use crate::scheduler_runtime::SchedulerRuntime;
@@ -251,6 +254,15 @@ pub enum BootError {
         /// Comma-separated `module:function/arity` targets which were absent.
         targets: String,
     },
+
+    /// The embedding executable could not be exposed to VM-spawned child
+    /// programs under the configured command names.
+    #[error("DREAM could not prepare child commands for the embedded VM: {source}")]
+    ChildCommands {
+        /// The child-command installation failure.
+        #[source]
+        source: crate::ChildCommandInstallError,
+    },
 }
 
 /// Programmatic boot configuration for [`Dream::start`].
@@ -277,6 +289,8 @@ pub struct DreamConfig {
     start_applications: Vec<String>,
     /// Initial VM-owned environment.
     beam_environment: BeamEnvironment,
+    /// Command names which VM-spawned programs resolve to this executable.
+    child_commands: Option<ChildCommandPolicy>,
     /// Explicit native-import reload posture. `None` preserves the
     /// `DREAM_STRICT_IMPORTS` compatibility fallback sampled by the VM.
     strict_imports: Option<bool>,
@@ -299,6 +313,7 @@ impl DreamConfig {
             runtime_bundle: RuntimeBundle::minimal(ApplicationBundle::empty()),
             start_applications: Vec::new(),
             beam_environment: BeamEnvironment::default(),
+            child_commands: None,
             strict_imports: None,
             shutdown_timeout: None,
         }
@@ -395,6 +410,25 @@ impl DreamConfig {
         self
     }
 
+    /// Expose child-command entry points through the embedding executable.
+    ///
+    /// Mix tasks and aliases sometimes start `mix`, `elixir`, `erl`, or another
+    /// build tool as a child program. This policy prepends a private command
+    /// directory to this VM's `PATH`, so those programs re-enter the bundled
+    /// application even when the host has no BEAM tools installed. It does not
+    /// modify the Rust process environment or another VM's environment.
+    ///
+    /// The application is responsible for dispatching the selected basenames.
+    /// `ChildCommandPolicy::current_executable()` selects the standard DREAM
+    /// compatibility commands; call
+    /// `dreamvm_cli::dispatch_compat_tool_with_bundle` before the application's
+    /// ordinary argument parser to handle those names. Application-defined
+    /// entries such as `rebar3` need their own argv-zero dispatch.
+    pub fn child_commands(mut self, policy: ChildCommandPolicy) -> Self {
+        self.child_commands = Some(policy);
+        self
+    }
+
     /// Choose whether module loads may remove exports declared by typed imports.
     ///
     /// When enabled, a breaking load is rejected and the previous module
@@ -456,6 +490,7 @@ impl Default for DreamConfig {
 pub struct Dream {
     runtime: SchedulerRuntime,
     shutdown_timeout: Option<Duration>,
+    _child_commands: Option<ChildCommandGuard>,
 }
 
 impl Dream {
@@ -468,18 +503,23 @@ impl Dream {
     /// - [`BootError::ApplicationBoot`] if a runtime-profile application or an
     ///   application requested through [`DreamConfig::start_application`] cannot
     ///   start.
+    /// - [`BootError::ChildCommands`] if the configured child-command entries
+    ///   cannot be installed for this VM.
     pub fn start(config: DreamConfig) -> Result<Self, BootError> {
         check_panic_strategy(cfg!(panic = "abort"))?;
-        let runtime = Self::boot(&config)?;
+        let (runtime, child_commands) = Self::boot(&config)?;
 
         Ok(Self {
             runtime,
             shutdown_timeout: config.shutdown_timeout,
+            _child_commands: child_commands,
         })
     }
 
     /// Build the [`SchedulerRuntime`] for the requested runtime-ownership mode.
-    fn boot(config: &DreamConfig) -> Result<SchedulerRuntime, BootError> {
+    fn boot(
+        config: &DreamConfig,
+    ) -> Result<(SchedulerRuntime, Option<ChildCommandGuard>), BootError> {
         // Seed the scheduler on a dedicated thread. The transient `dreamvm::Vm`
         // owns a current-thread tokio runtime it does NOT use for this path
         // (`build_persistent_scheduler` only reads the code path + modules), but
@@ -494,6 +534,13 @@ impl Dream {
         let runtime_profile = runtime_bundle.profile();
         let start_applications = config.start_applications.clone();
         let environment = config.beam_environment.store();
+        let child_commands = config
+            .child_commands
+            .as_ref()
+            .map(|policy| install_child_commands(&environment, policy, false))
+            .transpose()
+            .map_err(|source| BootError::ChildCommands { source })?
+            .flatten();
         let mut scheduler = std::thread::spawn(move || {
             let mut vm = dreamvm::Vm::new();
             let mut code_path = dreamvm_code_server::CodePath::new();
@@ -557,7 +604,7 @@ impl Dream {
                 boot,
             ),
         }?;
-        Ok(runtime)
+        Ok((runtime, child_commands))
     }
 
     /// The [`Node`] handle into the running VM. Cheap to clone.

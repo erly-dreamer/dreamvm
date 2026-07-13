@@ -25,6 +25,8 @@ command implementation. The public seam consists of:
 - `run()` for the stock executable;
 - `run_with_bundle()` for an executable with an explicit runtime and
   application payload;
+- `dispatch_compat_tool_with_bundle()` for a custom Rust executable which
+  exposes bundled language tools to its embedded VMs;
 - `compiled_runtime_bundle()` for binding a runtime profile to the OTP and
   Elixir archives compiled into the executable;
 - `register_build_info()` for generated build provenance;
@@ -200,8 +202,8 @@ for:
 - `elixir`, `elixirc`, `iex`, and `mix`.
 
 Invocation through one of those basenames bypasses normal Clap subcommand
-parsing and enters the matching compatibility launcher. The basename set in
-`link_cmd::COMPAT_BASENAMES`, the dispatch arms in `src/lib.rs`, help routing,
+parsing and enters the matching compatibility launcher. The shared basename
+set in `dreamvm-host-runtime`, the dispatch match in `src/lib.rs`, help routing,
 and tests must change together.
 
 The launchers execute the corresponding OTP or Elixir modules on DREAM; they
@@ -216,6 +218,14 @@ application binary uses a private temporary link directory for the VM lifetime.
 This lets `System.cmd("mix", ...)`, Mix subprocess tasks, and dependencies find
 the same embedded application binary without requiring a system BEAM
 installation.
+
+A custom Rust executable can opt into the same behavior. It configures its VM
+with `ChildCommandPolicy::current_executable()` and calls
+`dispatch_compat_tool_with_bundle()` before parsing its ordinary arguments.
+Additional basenames may point to that executable, but their dispatch remains
+application code. This is intentional: DREAM can implement its compatibility
+commands, while an application decides what its own `rebar3`, console, or
+administrative entry point means.
 
 `--beam-env empty` inherits no host variables. It creates a private `PATH`
 containing only this executable's compatibility entry points. Both modes create

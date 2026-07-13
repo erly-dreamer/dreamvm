@@ -8,6 +8,9 @@ workspace. They cannot accidentally use DREAM's own direct dependencies.
   who intentionally use that component directly.
 - `facade-dependency-kinds` proves a dev-only component dependency cannot
   redirect macros used by a library that depends on the SDK facade.
+- `embedded-child-tools` proves a custom Rust embedder can expose its bundled
+  language tools to Mix tasks and other VM-spawned child programs without host
+  tool installations.
 
 Run the same check used by CI:
 

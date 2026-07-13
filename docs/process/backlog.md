@@ -225,9 +225,11 @@ Current quality-of-life candidates:
   and directory listings, but metadata calls such as `file:read_file_info/1`
   still fall through to the host filesystem, so `File.stat/1` and filelib
   predicates can disagree with a successful bundled read.
-- **Runtime child-command policy.** Move DREAM-family command resolution beyond
-  PATH-only temporary symlinks into a per-VM resolver at the port-spawn
-  boundary. Preserve ordinary OS child-process behavior by default, while
+- **Runtime child-command policy.** `DreamConfig::child_commands` now gives a
+  custom embedder the same VM-private PATH re-entry used by generated binaries.
+  The remaining work is to move command resolution beyond temporary links into
+  a per-VM resolver at the port-spawn boundary. Preserve ordinary OS
+  child-process behavior by default, while
   letting embedders allow, deny, or redirect named commands. DREAM's own
   `erl`, `elixir`, `mix`, and related entry points should resolve to the
   application-provided runtime; external tools such as `git`, `make`, rebar3,

@@ -1,0 +1,9 @@
+[package]
+name = "embedded-child-tools"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+dreamvm-cli = { path = "../../../crates/dreamvm-cli" }
+dreamvm-native = { path = "../../../crates/dreamvm-native" }

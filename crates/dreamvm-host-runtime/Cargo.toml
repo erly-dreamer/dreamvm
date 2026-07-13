@@ -27,6 +27,7 @@ beam = [
     "dep:erly-node-tokio",
     "dep:erly-pg-host-tokio",
     "dep:inventory",
+    "dep:tempfile",
     "dreamvm-rust-process/beam",
     "dreamvm-sched/beam",
 ]
@@ -135,6 +136,7 @@ tracing = { workspace = true }
 # dynamic scope set rather than a single fixed mailbox.
 futures-util = { workspace = true }
 thiserror = { workspace = true }
+tempfile = { workspace = true, optional = true }
 
 [dev-dependencies]
 # Multi-thread runtime so block_on inside spawn() does not deadlock the single

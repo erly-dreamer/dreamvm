@@ -277,8 +277,9 @@ pub mod embed {
     #[cfg(feature = "beam")]
     pub use dreamvm_host_runtime::{
         ApplicationBundle, ApplicationBundleError, BeamEnvironment, BeamEnvironmentError,
-        BootError, Dream, DreamConfig, EmbeddedApplication, RuntimeArchiveError, RuntimeBundle,
-        RuntimeBundleError, RuntimeProfile, ShutdownOutcome,
+        BootError, ChildCommandInstallError, ChildCommandPolicy, ChildCommandPolicyError, Dream,
+        DreamConfig, EmbeddedApplication, RuntimeArchiveError, RuntimeBundle, RuntimeBundleError,
+        RuntimeProfile, ShutdownOutcome,
     };
     #[cfg(not(feature = "beam"))]
     pub use dreamvm_host_runtime::{BootError, Dream, DreamConfig, ShutdownOutcome};
@@ -523,8 +524,9 @@ pub mod prelude {
     #[cfg(feature = "beam")]
     pub use crate::embed::{
         ApplicationBundle, ApplicationBundleError, BeamEnvironment, BeamEnvironmentError,
-        BootError, Dream, DreamConfig, EmbeddedApplication, RuntimeArchiveError, RuntimeBundle,
-        RuntimeBundleError, RuntimeProfile, ShutdownOutcome,
+        BootError, ChildCommandInstallError, ChildCommandPolicy, ChildCommandPolicyError, Dream,
+        DreamConfig, EmbeddedApplication, RuntimeArchiveError, RuntimeBundle, RuntimeBundleError,
+        RuntimeProfile, ShutdownOutcome,
     };
     #[cfg(not(feature = "beam"))]
     pub use crate::embed::{BootError, Dream, DreamConfig, ShutdownOutcome};

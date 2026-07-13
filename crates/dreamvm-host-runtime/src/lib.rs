@@ -42,6 +42,8 @@ compile_error!("enable either the `native-processes` feature or the additive `be
 pub use inventory;
 
 #[cfg(feature = "beam")]
+mod child_commands;
+#[cfg(feature = "beam")]
 mod code_host;
 #[cfg(feature = "beam")]
 mod command;
@@ -104,6 +106,11 @@ pub mod home {
 }
 
 // The code_server query host and its boot installer.
+#[cfg(feature = "beam")]
+pub use child_commands::{
+    ChildCommandGuard, ChildCommandInstallError, ChildCommandPolicy, ChildCommandPolicyError,
+    DREAM_COMPAT_COMMANDS, install_child_commands,
+};
 #[cfg(feature = "beam")]
 pub use code_host::{CodeHostInbound, SupervisedCodeHost, install_code_host};
 #[cfg(feature = "beam")]

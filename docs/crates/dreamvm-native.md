@@ -48,7 +48,8 @@ The named modules group the same API by purpose:
   capabilities.
 - `process` provides `Node`, VM-scoped `ProcessHandle` values, typed services,
   Rust supervisors, and the async, thread, and fiber process homes.
-- `embed` owns `Dream`, `DreamConfig`, runtime ownership, and shutdown.
+- `embed` owns `Dream`, `DreamConfig`, runtime ownership, VM-local child
+  commands, and shutdown.
 - `resources` exposes shared Rust state through resource terms.
 - `introspection` provides typed process and memory summaries.
 - `bif`, `env`, `imports`, `config`, and `interception` are available only with
@@ -93,6 +94,8 @@ it.
 - `Dream::start` can create several independent local VMs in one process. They
   have separate VM state and shutdown lifecycles, but do not become distributed
   nodes or security boundaries.
+- `ChildCommandPolicy` changes only one VM's environment. The application owns
+  argv-zero dispatch for every command it exposes.
 - `panic = "unwind"` is required for native panic containment. Embedded boot
   rejects an aborting panic strategy.
 

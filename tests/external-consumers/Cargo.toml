@@ -6,4 +6,5 @@ members = [
     "facade-dependency-kinds",
     "native-capability-requester",
     "beam-capability-requester",
+    "embedded-child-tools",
 ]

@@ -35,19 +35,6 @@ through the SDK.
 Owner: host-runtime composition; tracked in the
 [interop backlog](../process/backlog.md#1-the-interop-buildout).
 
-### Embedded applications cannot expose bundled child tools through the SDK
-
-The CLI and `dreamvm build` executables put private `erl`, `elixir`, `mix`, and
-related entry points on each VM's `PATH`. That lets Mix tasks which start a
-child process return to the same bundled runtime. `DreamConfig` has no matching
-launcher policy, so a custom Rust application must arrange those entry points
-itself or a task using `System.cmd("mix", ...)` may fail or escape to a host Mix.
-
-Ordinary aliases and `Mix.Task.run/2` stay in the current VM and do not need a
-launcher. The gap is specifically child-process re-entry. Owner: the runtime
-child-command policy in the
-[interop backlog](../process/backlog.md#1-the-interop-buildout).
-
 ### Assembly is not hermetic or development-aware
 
 Runtime inspection is self-contained: `dreamvm doctor` validates the selected

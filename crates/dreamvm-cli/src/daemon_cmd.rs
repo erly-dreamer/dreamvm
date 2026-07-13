@@ -2617,96 +2617,13 @@ fn build_beam_environment(
 fn expose_self_tool_commands(
     environment: &dreamvm_resources::env_store::EnvStore,
     mode: BeamEnvMode,
-) -> Result<Option<tempfile::TempDir>, String> {
-    let executable = std::env::current_exe()
-        .map_err(|e| format!("cannot locate the running DREAM executable: {e}"))?;
-    let executable = executable
-        .canonicalize()
-        .map_err(|e| format!("cannot resolve {}: {e}", executable.display()))?;
-
-    if mode == BeamEnvMode::Inherit
-        && let Some(parent) = executable.parent()
-        && compat_directory_targets(parent, &executable)
-    {
-        let guard = if environment.get("HOME").is_none() {
-            let root = private_runtime_root()?;
-            install_private_home(environment, root.path())?;
-            Some(root)
-        } else {
-            None
-        };
-        prepend_beam_path(environment, parent)?;
-        return Ok(guard);
-    }
-
-    let root = private_runtime_root()?;
-    let directory = root.path().join("bin");
-    std::fs::create_dir(&directory).map_err(|e| {
-        format!(
-            "cannot create the private DREAM tool directory {}: {e}",
-            directory.display()
-        )
-    })?;
-    for name in crate::link_cmd::COMPAT_BASENAMES {
-        std::os::unix::fs::symlink(&executable, directory.join(name)).map_err(|e| {
-            format!(
-                "cannot expose DREAM's {name} entry point in {}: {e}",
-                directory.display()
-            )
-        })?;
-    }
-    if environment.get("HOME").is_none() {
-        install_private_home(environment, root.path())?;
-    }
-    prepend_beam_path(environment, &directory)?;
-    Ok(Some(root))
-}
-
-fn private_runtime_root() -> Result<tempfile::TempDir, String> {
-    tempfile::Builder::new()
-        .prefix("dreamvm-runtime-")
-        .tempdir()
-        .map_err(|e| format!("cannot create the private DREAM runtime directory: {e}"))
-}
-
-fn install_private_home(
-    environment: &dreamvm_resources::env_store::EnvStore,
-    root: &Path,
-) -> Result<(), String> {
-    let home = root.join("home");
-    std::fs::create_dir(&home).map_err(|e| {
-        format!(
-            "cannot create the private DREAM home directory {}: {e}",
-            home.display()
-        )
-    })?;
-    environment.put("HOME", home);
-    Ok(())
-}
-
-fn compat_directory_targets(directory: &Path, executable: &Path) -> bool {
-    crate::link_cmd::COMPAT_BASENAMES.iter().all(|name| {
-        directory
-            .join(name)
-            .canonicalize()
-            .is_ok_and(|target| target == executable)
-    })
-}
-
-fn prepend_beam_path(
-    environment: &dreamvm_resources::env_store::EnvStore,
-    directory: &Path,
-) -> Result<(), String> {
-    let mut paths = vec![directory.to_path_buf()];
-    if let Some(current) = environment.get("PATH")
-        && !current.is_empty()
-    {
-        paths.extend(std::env::split_paths(&current));
-    }
-    let path = std::env::join_paths(paths)
-        .map_err(|e| format!("cannot add DREAM's tool directory to the BEAM PATH: {e}"))?;
-    environment.put("PATH", path);
-    Ok(())
+) -> Result<Option<dreamvm_host_runtime::ChildCommandGuard>, String> {
+    dreamvm_host_runtime::install_child_commands(
+        environment,
+        &dreamvm_host_runtime::ChildCommandPolicy::current_executable(),
+        mode == BeamEnvMode::Inherit,
+    )
+    .map_err(|error| error.to_string())
 }
 
 fn validate_beam_environment_assignments(assignments: &[String]) -> Result<(), DaemonError> {
@@ -13389,7 +13306,9 @@ mod tests {
         assert!(elixir.canonicalize().is_ok());
 
         let executable = std::env::current_exe().unwrap().canonicalize().unwrap();
-        assert!(compat_directory_targets(&first, &executable));
+        for name in crate::link_cmd::COMPAT_BASENAMES {
+            assert_eq!(first.join(name).canonicalize().unwrap(), executable);
+        }
         assert_eq!(
             environment.get("HOME").as_deref(),
             Some(guard.path().join("home").as_os_str())
@@ -13439,7 +13358,9 @@ mod tests {
         expected.sort();
         assert_eq!(actual, expected);
         let executable = std::env::current_exe().unwrap().canonicalize().unwrap();
-        assert!(compat_directory_targets(&tool_path, &executable));
+        for name in crate::link_cmd::COMPAT_BASENAMES {
+            assert_eq!(tool_path.join(name).canonicalize().unwrap(), executable);
+        }
     }
 
     #[test]

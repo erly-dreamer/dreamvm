@@ -1197,6 +1197,7 @@ dependencies = [
  "erly-symbols",
  "futures-util",
  "inventory",
+ "tempfile",
  "thiserror",
  "tokio",
  "tracing",

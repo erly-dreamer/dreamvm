@@ -1,0 +1,104 @@
+use std::path::Path;
+use std::process::ExitCode;
+
+use dreamvm_cli::{ApplicationBundle, RuntimeBundle, RuntimeProfile};
+use dreamvm_native::embed::{
+    BeamEnvironment, ChildCommandPolicy, Dream, DreamConfig, ShutdownOutcome,
+};
+
+const PROBE: &str = r#"
+-module(child_tool_probe).
+-export([run/0]).
+
+command(Name) ->
+    Path = os:find_executable(binary_to_list(Name)),
+    {Output, Status} = 'Elixir.System':cmd(
+        Name,
+        [<<"--version">>],
+        [{stderr_to_stdout, true}]
+    ),
+    {list_to_binary(Path), Status, Output}.
+
+run() ->
+    {command(<<"mix">>), command(<<"rebar3">>)}.
+"#;
+
+type CommandResult = (String, i64, String);
+
+fn basename() -> Option<String> {
+    std::env::args()
+        .next()
+        .and_then(|path| Path::new(&path).file_stem()?.to_str().map(str::to_owned))
+}
+
+fn runtime_bundle() -> Result<RuntimeBundle, Box<dyn std::error::Error>> {
+    Ok(dreamvm_cli::compiled_runtime_bundle(
+        RuntimeProfile::Elixir,
+        ApplicationBundle::empty(),
+    )?)
+}
+
+fn start(bundle: RuntimeBundle, policy: ChildCommandPolicy) -> Result<Dream, Box<dyn std::error::Error>> {
+    Ok(Dream::start(
+        DreamConfig::new()
+            .runtime_bundle(bundle)
+            .beam_environment(BeamEnvironment::empty())
+            .child_commands(policy),
+    )?)
+}
+
+fn run(bundle: RuntimeBundle) -> Result<(), Box<dyn std::error::Error>> {
+    let policy = ChildCommandPolicy::current_executable().with_current_executable("rebar3")?;
+    let first = start(bundle.clone(), policy.clone())?;
+    let second = start(bundle, policy)?;
+
+    let first_module = first.node().compile_and_load(PROBE)?;
+    let second_module = second.node().compile_and_load(PROBE)?;
+    assert_eq!(first_module, "child_tool_probe");
+    assert_eq!(second_module, "child_tool_probe");
+
+    let (first_mix, first_rebar): (CommandResult, CommandResult) =
+        first.node().eval_blocking("child_tool_probe", "run", &[] as &[u8])?;
+    let (second_mix, second_rebar): (CommandResult, CommandResult) =
+        second.node().eval_blocking("child_tool_probe", "run", &[] as &[u8])?;
+
+    for (mix, rebar) in [(&first_mix, &first_rebar), (&second_mix, &second_rebar)] {
+        assert_eq!(mix.1, 0, "mix failed: {}", mix.2);
+        assert!(mix.2.contains("Mix"), "unexpected mix output: {}", mix.2);
+        assert_eq!(rebar.1, 0, "rebar3 failed: {}", rebar.2);
+        assert_eq!(rebar.2.trim(), "embedded rebar3 entry point");
+    }
+    assert_ne!(first_mix.0, second_mix.0);
+    assert_ne!(first_rebar.0, second_rebar.0);
+
+    assert_eq!(first.stop(), ShutdownOutcome::Drained);
+    assert_eq!(second.stop(), ShutdownOutcome::Drained);
+    println!("nested child commands used two isolated VM paths");
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let bundle = match runtime_bundle() {
+        Ok(bundle) => bundle,
+        Err(error) => {
+            eprintln!("could not bind the embedded runtime: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if let Some(exit) = dreamvm_cli::dispatch_compat_tool_with_bundle(&bundle) {
+        return exit;
+    }
+    if basename().as_deref() == Some("rebar3") {
+        println!("embedded rebar3 entry point");
+        return ExitCode::SUCCESS;
+    }
+
+    match run(bundle) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("embedded child-command test failed: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}

@@ -1091,16 +1091,6 @@ fn argv0_basename(argv0: &str) -> &str {
     name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(name)
 }
 
-/// Return `true` when the binary was invoked under an OTP-shim name.
-fn is_otp_shim_invocation() -> bool {
-    let argv0 = match std::env::args().next() {
-        Some(a) => a,
-        None => return false,
-    };
-    let base = argv0_basename(&argv0);
-    OTP_SHIM_NAMES.contains(&base)
-}
-
 /// Recognise OTP's `peer` module spawning a child node over a stdio control
 /// connection (`peer:start(#{connection => standard_io})`).
 ///
@@ -1396,192 +1386,113 @@ pub fn compiled_runtime_bundle(
     )
 }
 
+/// Dispatch an Erlang or Elixir compatibility command selected by `argv[0]`.
+///
+/// Rust applications which expose `dreamvm_native::embed::ChildCommandPolicy`
+/// call this before parsing their ordinary command line. When the executable
+/// was started through a standard DREAM child-command entry point such as
+/// `mix`, `elixir`, or `erl`, this runs that tool with `bundle` and returns its
+/// exit status. Otherwise it returns `None` without consuming application
+/// arguments.
+///
+/// Application-defined entries added with
+/// `ChildCommandPolicy::with_current_executable` remain the application's
+/// responsibility.
+pub fn dispatch_compat_tool_with_bundle(bundle: &RuntimeBundle) -> Option<ExitCode> {
+    let argv0 = std::env::args().next()?;
+    let tool = argv0_basename(&argv0);
+    if !link_cmd::COMPAT_BASENAMES.contains(&tool) {
+        return None;
+    }
+
+    if let Some(exit) = compat_help::dispatch() {
+        return Some(exit);
+    }
+
+    initialize_runtime_support();
+    let user_args: Vec<String> = std::env::args().skip(1).collect();
+    let exit = match tool {
+        tool if OTP_SHIM_NAMES.contains(&tool) => {
+            // Discovery uses the public `erl` name. Refuse to recurse if the
+            // lookup resolved back to this multi-call executable.
+            if std::env::var_os("DREAMVM_OTP_DISCOVERY").is_some() {
+                eprintln!(
+                    "dreamvm: erl on PATH resolves to dreamvm itself; cannot use it for OTP discovery"
+                );
+                ExitCode::FAILURE
+            } else {
+                daemon_cmd::run_as_erl_tool_with_bundle("erl", user_args, bundle.clone())
+            }
+        }
+        "erlc" => daemon_cmd::run_as_erl_tool_with_bundle(
+            "erlc",
+            erlc_erl_flags(user_args),
+            bundle.clone(),
+        ),
+        "escript" => run_as_escript(user_args, bundle.clone()),
+        "ct_run" => daemon_cmd::run_as_erl_tool_with_bundle(
+            "ct_run",
+            ct_run_erl_flags(user_args),
+            bundle.clone(),
+        ),
+        "dialyzer" => daemon_cmd::run_as_erl_tool_with_bundle(
+            "dialyzer",
+            dialyzer_erl_flags(user_args),
+            bundle.clone(),
+        ),
+        "typer" => daemon_cmd::run_as_erl_tool_with_bundle(
+            "typer",
+            typer_erl_flags(user_args),
+            bundle.clone(),
+        ),
+        "elixir" => {
+            let flags = elixir_erl_flags_for_bundle(user_args, bundle);
+            daemon_cmd::run_as_erl_tool_with_bundle("elixir", flags, bundle.clone())
+        }
+        "elixirc" => {
+            let flags = elixirc_erl_flags_for_bundle(user_args, bundle);
+            daemon_cmd::run_as_erl_tool_with_bundle("elixirc", flags, bundle.clone())
+        }
+        "iex" => {
+            let flags = iex_erl_flags_for_bundle(user_args, bundle);
+            daemon_cmd::run_as_erl_tool_with_bundle("iex", flags, bundle.clone())
+        }
+        "mix" => {
+            let flags = mix_erl_flags_for_bundle(user_args, bundle);
+            daemon_cmd::run_as_erl_tool_with_bundle("mix", flags, bundle.clone())
+        }
+        _ => unreachable!("compatibility command set and dispatcher must agree"),
+    };
+    Some(exit)
+}
+
+fn initialize_runtime_support() {
+    // HOP 11 serving-flip repro instrument: arm the per-ref alias-reply
+    // timeline capture when requested.
+    dreamvm_resources::alias_trace::init_from_env();
+
+    // Composition root for the optional S7 Cranelift leaf JIT (ADR 0009).
+    #[cfg(feature = "unsafe-jit")]
+    dreamvm_interp::register_leaf_jit_factory(dreamvm_jit_cranelift::leaf_jit_factory);
+}
+
 /// Run the command-line application with an immutable runtime payload.
 ///
 /// Generated `dreamvm build` executables pass their bundle here by value. The
 /// bundle is installed only into VMs created by this invocation; no
 /// process-global bundle registry is used.
 pub fn run_with_bundle(bundle: RuntimeBundle) -> ExitCode {
+    if let Some(exit) = dispatch_compat_tool_with_bundle(&bundle) {
+        return exit;
+    }
+
     if let Some(exit) = compat_help::dispatch() {
         return exit;
     }
 
-    // HOP 11 serving-flip repro instrument: arm the per-ref alias-reply timeline
-    // capture if `DREAM_ALIAS_TRACE` is set (a sink path, or any non-path value
-    // for stderr). Zero-cost when the env var is absent -- the gate stays a
-    // relaxed atomic load at every call site. See
-    // `dreamvm_resources::alias_trace` + docs/perf/experiments/serving-multisched-stall.md.
-    dreamvm_resources::alias_trace::init_from_env();
-
-    // Composition root for the S7 leaf JIT (ADR 0009): register the concrete
-    // Cranelift factory into the interpreter's process-wide `LeafJitHook` seam
-    // once at startup, before ANY subcommand runs BEAM code. Behind `unsafe-jit`
-    // (default OFF), so the default binary never installs it and the `op_call`
-    // seam stays a no-op. This wiring lives here (the binary, layer 9) -- NOT in
-    // `dreamvm::Vm::new` (the VM library, layer 7) -- so the VM crate does not
-    // depend upward on the JIT crate (layer 8). First registration wins.
-    #[cfg(feature = "unsafe-jit")]
-    dreamvm_interp::register_leaf_jit_factory(dreamvm_jit_cranelift::leaf_jit_factory);
-
-    // argv[0]-aware OTP-compat dispatch: when the binary is invoked as `erl`,
-    // `iex`, `elixir`, `mix`, or another OTP-shim name (via a symlink), bypass
-    // clap subcommands and route through the appropriate launcher or OTP-flag
-    // parser that the `daemon` subcommand already uses for its `-- ERL_FLAGS...`
-    // trailing tokens.
-    //
-    // Decision tree:
-    //   - argv[0] basename in OTP_SHIM_NAMES -> OTP-compat parser, no clap
-    //   - otherwise                          -> clap subcommand parser
-    //
-    // This is the minimal-surgery path: the OTP-flag machinery already exists
-    // in `daemon_cmd`; we just expose it at the top level when `erl`-invoked.
-    // CB-1: `erlc` launcher. When the binary is invoked as `erlc` (a symlink
-    // to `dream`, or `dream erlc ...`), assemble OTP's erlc flag prefix and
-    // route the user's compile args through the same bundle-aware OTP-tool
-    // launcher the other shims use. Per ADR 0012 DREAM consumes OTP's
-    // `erl_compile.beam` -- it does not reimplement the compiler.
-    if let Some(argv0) = std::env::args().next()
-        && argv0_basename(&argv0) == "erlc"
-    {
-        let user_args: Vec<String> = std::env::args().skip(1).collect();
-        return daemon_cmd::run_as_erl_tool_with_bundle(
-            "erlc",
-            erlc_erl_flags(user_args),
-            bundle.clone(),
-        );
-    }
-
-    // CB-2: `escript` launcher. When invoked as `escript` (a symlink to
-    // `dream`, or `dream escript ...`), assemble OTP's escript flag prefix
-    // (`-noshell -boot no_dot_erlang -run escript start -extra <script> ...`)
-    // and route the script name + user args through the OTP-tool launcher. Per
-    // ADR 0012 DREAM consumes OTP's own `escript.beam` -- it does not
-    // reimplement the escript runtime.
-    if let Some(argv0) = std::env::args().next()
-        && argv0_basename(&argv0) == "escript"
-    {
-        let user_args: Vec<String> = std::env::args().skip(1).collect();
-        return run_as_escript(user_args, bundle.clone());
-    }
-
-    // DT-CT-1: `ct_run` launcher. When invoked as `ct_run` (a symlink to
-    // `dream`, or `dream ct_run ...`), assemble OTP's ct_run flag prefix
-    // (`-sname ct -s ct_run script_start -s erlang halt <translated flags>`),
-    // apply the `ct_run.c` flag-rename pass, and route through the OTP-tool
-    // launcher. Per ADR 0012 DREAM consumes OTP's own `ct_run.beam` + the
-    // `common_test` app -- it does not reimplement common_test.
-    if let Some(argv0) = std::env::args().next()
-        && argv0_basename(&argv0) == "ct_run"
-    {
-        let user_args: Vec<String> = std::env::args().skip(1).collect();
-        return daemon_cmd::run_as_erl_tool_with_bundle(
-            "ct_run",
-            ct_run_erl_flags(user_args),
-            bundle.clone(),
-        );
-    }
-
-    // DT-1: `dialyzer` launcher. When invoked as `dialyzer` (a symlink to
-    // `dream`, or `dream dialyzer ...`), assemble OTP's dialyzer flag prefix
-    // (`-noinput -boot no_dot_erlang -run dialyzer plain_cl -extra <args>`) and
-    // route the user's args through the OTP-tool launcher. Per ADR 0012 DREAM
-    // consumes OTP's own `dialyzer.beam` -- it does not reimplement the
-    // analyzer.
-    if let Some(argv0) = std::env::args().next()
-        && argv0_basename(&argv0) == "dialyzer"
-    {
-        let user_args: Vec<String> = std::env::args().skip(1).collect();
-        return daemon_cmd::run_as_erl_tool_with_bundle(
-            "dialyzer",
-            dialyzer_erl_flags(user_args),
-            bundle.clone(),
-        );
-    }
-
-    // DT-1: `typer` launcher. Same shape as dialyzer, invoking `typer:start/0`.
-    if let Some(argv0) = std::env::args().next()
-        && argv0_basename(&argv0) == "typer"
-    {
-        let user_args: Vec<String> = std::env::args().skip(1).collect();
-        return daemon_cmd::run_as_erl_tool_with_bundle(
-            "typer",
-            typer_erl_flags(user_args),
-            bundle.clone(),
-        );
-    }
-
-    // CB-3: `elixir` launcher. When invoked as `elixir` (a symlink to `dream`,
-    // or `dream elixir ...`), assemble Elixir's flag prefix (`-noshell
-    // -elixir_root <root>/lib -pa <root>/lib/elixir/ebin -s elixir start_cli
-    // -extra <args>`) and route through the OTP-tool launcher, consuming
-    // Elixir's own `.beam` set (ADR 0012).
-    if let Some(argv0) = std::env::args().next()
-        && argv0_basename(&argv0) == "elixir"
-    {
-        let user_args: Vec<String> = std::env::args().skip(1).collect();
-        return daemon_cmd::run_as_erl_tool_with_bundle(
-            "elixir",
-            elixir_erl_flags_for_bundle(user_args, &bundle),
-            bundle.clone(),
-        );
-    }
-
-    // CB-3: `elixirc` launcher. The batch-compiler variant of `elixir`
-    // (`elixir +elixirc <args>`).
-    if let Some(argv0) = std::env::args().next()
-        && argv0_basename(&argv0) == "elixirc"
-    {
-        let user_args: Vec<String> = std::env::args().skip(1).collect();
-        return daemon_cmd::run_as_erl_tool_with_bundle(
-            "elixirc",
-            elixirc_erl_flags_for_bundle(user_args, &bundle),
-            bundle.clone(),
-        );
-    }
-
-    // CB-3: `iex` launcher. The interactive-shell variant of `elixir`
-    // (`-user elixir +iex`).
-    if let Some(argv0) = std::env::args().next()
-        && argv0_basename(&argv0) == "iex"
-    {
-        let user_args: Vec<String> = std::env::args().skip(1).collect();
-        return daemon_cmd::run_as_erl_tool_with_bundle(
-            "iex",
-            iex_erl_flags_for_bundle(user_args, &bundle),
-            bundle.clone(),
-        );
-    }
-
-    // Evaluate the real bin/mix body directly; `-S mix` would recursively
-    // resolve the public `mix -> dreamvm` shim from PATH.
-    if let Some(argv0) = std::env::args().next()
-        && argv0_basename(&argv0) == "mix"
-    {
-        let user_args: Vec<String> = std::env::args().skip(1).collect();
-        return daemon_cmd::run_as_erl_tool_with_bundle(
-            "mix",
-            mix_erl_flags_for_bundle(user_args, &bundle),
-            bundle.clone(),
-        );
-    }
-
-    if is_otp_shim_invocation() {
-        // Recursion guard for interactive-shell OTP discovery: when a
-        // shell-mode dreamvm queries the `erl` on PATH for
-        // code:root_dir() and that `erl` is a symlink back to this
-        // binary, answering would boot a daemon that runs the same
-        // query. The discovery spawn sets DREAMVM_OTP_DISCOVERY=1; bail
-        // out loudly instead of recursing.
-        if std::env::var_os("DREAMVM_OTP_DISCOVERY").is_some() {
-            eprintln!(
-                "dreamvm: erl on PATH resolves to dreamvm itself;                  cannot use it for OTP discovery"
-            );
-            return ExitCode::FAILURE;
-        }
-        // Skip argv[0]; everything else is OTP-style flags.
-        let erl_flags: Vec<String> = std::env::args().skip(1).collect();
-        return daemon_cmd::run_as_erl_tool_with_bundle("erl", erl_flags, bundle.clone());
-    }
+    // Initialize the process-wide tracing and optional JIT hooks before a
+    // normal CLI command can start BEAM work.
+    initialize_runtime_support();
 
     // PEER-1: `peer:start(#{connection => standard_io})` self-spawn. OTP's
     // `peer` module re-executes this binary (argv[0] is `dream`, not a shim

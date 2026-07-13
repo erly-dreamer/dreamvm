@@ -103,7 +103,8 @@ The `beam` configuration additionally owns:
 - an optional `ERL_LIBS`-style code path;
 - one immutable runtime and application bundle;
 - ordered application startup requests;
-- a VM-local BEAM environment; and
+- a VM-local BEAM environment;
+- an optional child-command policy for bundled language tools; and
 - native import validation policy.
 
 These settings belong to one `Dream`; they are not process-global. Filesystem
@@ -111,6 +112,15 @@ code paths are load-only unless `DreamConfig::start_application` names an
 application. An OTP runtime bundle starts `kernel` and `stdlib`; an Elixir
 runtime bundle starts those applications and `elixir`. Additional bundled
 applications start only when named explicitly.
+
+`DreamConfig::child_commands` is the embedding counterpart to the CLI's
+self-tool path. It gives one VM a private directory whose selected command
+names point to the embedding executable, prepends that directory to the
+VM-owned `PATH`, and supplies a private writable `HOME` when the environment
+does not already have one. The guard lives with `Dream`, so independent VMs do
+not share directories. The embedding application remains responsible for
+dispatching those argv-zero names; host-runtime does not depend on CLI policy
+or place command parsing in the VM core.
 
 `SchedulerRuntime` is the lower-level bridge used by `Dream` and
 `dreamvm-test`. It drives a compile-selected `Scheduler` on a dedicated OS
