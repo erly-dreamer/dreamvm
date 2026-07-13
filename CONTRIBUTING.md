@@ -54,11 +54,17 @@ preflight before pushing or when in doubt.
 
 `just preflight` adds:
 
+    cargo xtask check-preflight-prerequisites
     cargo build --workspace
     cargo nextest run --workspace    # unit + integration tests, parallel
     cargo test --workspace --doc     # doctests (nextest does not run them)
+    cargo xtask check-sdk-consumer   # default/native-only/unified features
+    cargo test -p dreamvm-cli --test integration \
+      compatibility_ -- --ignored
 
-`preflight` requires `cargo-nextest` (not shipped with rustup). Install once:
+The prerequisite stage requires the `mise.toml`-pinned Erlang, Elixir, and
+Gleam installs, cargo-nextest, and working Unix PTY support. Missing release
+prerequisites fail rather than reducing the suite. Install cargo-nextest once:
 
     cargo install cargo-nextest        # or: cargo binstall -y cargo-nextest
 

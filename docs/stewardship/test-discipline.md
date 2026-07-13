@@ -137,6 +137,19 @@ A bug fix without a test that would have caught it is incomplete.
 A test that would have passed without the fix is not a regression
 test.
 
+## Release prerequisites fail loudly
+
+An individual developer test may skip when an optional external service is
+absent or the host platform cannot provide the feature under test. The release
+path may not turn missing required tools into a smaller green suite.
+
+`just preflight` begins with `cargo xtask check-preflight-prerequisites`. It
+requires the `mise.toml`-pinned Erlang, Elixir, and Gleam installations,
+`cargo-nextest`, and working Unix PTY support. It also runs the strict launcher
+differential that the default test suite leaves ignored. Missing prerequisites
+fail with setup guidance. Platform-inapplicable coverage must say exactly what
+was excluded; it must not disappear behind a generic skip.
+
 ## Acceptance work runs against a DEBUG binary at least once
 
 A green acceptance run against the RELEASE binary proves less than it

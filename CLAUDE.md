@@ -241,13 +241,23 @@ just preflight   # full local CI sweep -- run before push or when in doubt
 `just preflight` delegates to `cargo xtask preflight`, which runs:
 
 ```bash
+cargo xtask check-preflight-prerequisites
 cargo fmt --check --all
 cargo build --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo nextest run --workspace
 cargo test --workspace --doc
+cargo xtask check-sdk-consumer
+cargo test -p dreamvm-cli --test integration \
+  compatibility_ -- --ignored
 cargo xtask check-layers
 ```
+
+The prerequisite stage checks the `mise.toml`-pinned Erlang, Elixir, and Gleam
+installs, cargo-nextest, and Unix PTY support. Required release coverage fails
+when one is missing; it does not silently skip. The SDK stage covers the
+default, native-only, and feature-unified consumer modes. The launcher
+differential is Unix-only and reports that exclusion precisely elsewhere.
 
 The test stage is `cargo-nextest`, not `cargo test`: nextest runs the
 workspace's many test binaries in parallel across cores and bounds hangs

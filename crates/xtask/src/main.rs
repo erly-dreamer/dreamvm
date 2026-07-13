@@ -2,6 +2,7 @@
 //!
 //! Subcommands:
 //! - `preflight`          -- run the full local CI sweep: fmt, build, clippy,
+//!   strict release-prerequisite validation, the pinned launcher differential,
 //!   the `--cfg acceptance` clippy pass over `dreamvm-acceptance` (the
 //!   cfg-gated harnesses the default clippy never compiles), test, the JIT
 //!   `unsafe-jit` stages, and the full `just gate` integrity set (check-layers,
@@ -174,6 +175,7 @@ mod check_shim_callers;
 mod fixtures;
 mod install;
 mod oracle;
+mod preflight;
 mod prune_worktrees;
 mod surface_inventory;
 
@@ -181,6 +183,9 @@ fn main() {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("preflight") => exit_on_err(cmd_preflight()),
+        Some("check-preflight-prerequisites") => {
+            exit_on_err(preflight::check_release_prerequisites())
+        }
         Some("check-sdk-consumer") => exit_on_err(cmd_check_sdk_consumer()),
         Some("check-supervised-counter") => exit_on_err(cmd_check_supervised_counter()),
         Some("check-layers") => exit_on_err(cmd_check_layers()),
@@ -262,6 +267,9 @@ fn usage() {
     eprintln!();
     eprintln!("subcommands:");
     eprintln!("  preflight         run the full local CI sweep");
+    eprintln!(
+        "  check-preflight-prerequisites verify pinned language tools, nextest, and PTY support"
+    );
     eprintln!("  check-sdk-consumer compile and run external Rust SDK consumers");
     eprintln!("  check-supervised-counter assemble and test the Elixir supervision example");
     eprintln!("  check-layers      enforce the layered-architecture rule");
@@ -359,6 +367,8 @@ fn usage() {
 }
 
 fn cmd_preflight() -> Result<(), String> {
+    preflight::check_release_prerequisites()?;
+
     // Each stage is (label, cargo args, optional RUSTFLAGS). The RUSTFLAGS
     // slot lets a stage lint/build code that only compiles under a `--cfg`
     // the workspace default never sets; `None` uses the ambient environment.
@@ -419,7 +429,7 @@ fn cmd_preflight() -> Result<(), String> {
         ("test (nextest)", &["nextest", "run", "--workspace"], None),
         ("doctest", &["test", "--workspace", "--doc"], None),
         (
-            "external Rust consumers",
+            "default, native-only, and feature-unified Rust consumers",
             &["xtask", "check-sdk-consumer"],
             None,
         ),
@@ -550,30 +560,61 @@ fn cmd_preflight() -> Result<(), String> {
 
     let total_start = Instant::now();
     for (label, args, rustflags) in stages {
-        let stage_start = Instant::now();
-        eprintln!("preflight: {label} ...");
-        let mut cmd = Command::new("cargo");
-        cmd.args(*args);
-        if let Some(flags) = rustflags {
-            cmd.env("RUSTFLAGS", flags);
-        }
-        let status = cmd
-            .status()
-            .map_err(|e| format!("failed to spawn cargo for stage `{label}`: {e}"))?;
-        if !status.success() {
-            return Err(format!(
-                "stage `{label}` failed (exit {})",
-                status.code().unwrap_or(-1)
-            ));
-        }
-        eprintln!(
-            "preflight: {label} ok ({:.1}s)",
-            stage_start.elapsed().as_secs_f32()
-        );
+        run_preflight_stage(label, args, *rustflags)?;
     }
+
+    #[cfg(unix)]
+    run_preflight_stage(
+        "pinned launcher compatibility differential",
+        &[
+            "test",
+            "-p",
+            "dreamvm-cli",
+            "--test",
+            "integration",
+            "compatibility_",
+            "--",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ],
+        None,
+    )?;
+
+    #[cfg(not(unix))]
+    eprintln!(
+        "preflight: pinned launcher compatibility differential not applicable on {}; \
+         Unix-only coverage excluded",
+        std::env::consts::OS
+    );
+
     eprintln!(
         "preflight: all required gates green ({:.1}s total)",
         total_start.elapsed().as_secs_f32()
+    );
+    Ok(())
+}
+
+fn run_preflight_stage(label: &str, args: &[&str], rustflags: Option<&str>) -> Result<(), String> {
+    let stage_start = Instant::now();
+    eprintln!("preflight: {label} ...");
+    let mut cmd = Command::new("cargo");
+    cmd.args(args);
+    if let Some(flags) = rustflags {
+        cmd.env("RUSTFLAGS", flags);
+    }
+    let status = cmd
+        .status()
+        .map_err(|e| format!("failed to spawn cargo for stage `{label}`: {e}"))?;
+    if !status.success() {
+        return Err(format!(
+            "stage `{label}` failed (exit {})",
+            status.code().unwrap_or(-1)
+        ));
+    }
+    eprintln!(
+        "preflight: {label} ok ({:.1}s)",
+        stage_start.elapsed().as_secs_f32()
     );
     Ok(())
 }

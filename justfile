@@ -7,7 +7,8 @@
 #                     test regressions on the local-commit workflow
 #                     without the full preflight overhead (~10s).
 # `just preflight` -- full local CI sweep. Covers fmt, build, clippy,
-#                     nextest + doctests (cargo-nextest required), and
+#                     strict pinned-tool + PTY prerequisites, nextest +
+#                     doctests, launcher compatibility differential, and
 #                     the full `just gate` integrity set (check-layers,
 #                     check-bif-duplicates, check-shim-callers,
 #                     check-compat-matrix, surface inventory, fixture and trace
@@ -64,9 +65,9 @@ gate: _guard-cargo-target
 check: gate
     cargo test --workspace --lib --tests --quiet
 
-# Full local CI sweep: fmt-check, build, clippy, nextest + doctests, and the
-# full `just gate` integrity set.
-# Requires cargo-nextest (`cargo install cargo-nextest`); see CLAUDE.md.
+# Full local CI sweep. Required release dependencies are checked up front;
+# missing pinned language tools, cargo-nextest, or Unix PTY support fail rather
+# than silently reducing coverage.
 preflight: _guard-cargo-target
     cargo xtask preflight
 
