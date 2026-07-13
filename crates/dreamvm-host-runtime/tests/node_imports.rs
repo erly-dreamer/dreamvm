@@ -59,7 +59,7 @@ fn boot() -> SchedulerRuntime {
 }
 
 #[test]
-fn eval_rung_import_round_trips_typed_against_a_real_beam() {
+fn generated_import_round_trips_typed_against_a_real_beam() {
     let vm = boot();
 
     // The generated `probe::add` encodes (7, 35), evals node_import_probe:add/2
