@@ -139,6 +139,26 @@ and `priv` resources pass through the same canonical packer. The resulting
 binary does not need a system Elixir or OTP runtime for those embedded
 contents.
 
+An assembled application can inspect its build provenance with ordinary map
+matching. Names, versions, profiles, and hashes are binaries; each native entry
+is a map rather than an atom:
+
+```erlang
+#{
+    generated := true,
+    runtime_profile := <<"elixir">>,
+    applications := Applications,
+    natives := NativeCrates
+} = dreamvm:build_info(),
+
+[#{name := <<"my_app">>, version := _AppVersion} | _] = Applications,
+[#{name := <<"my_app_native">>} | _] = NativeCrates.
+```
+
+Use this for diagnostics and rollout visibility. Application behavior should
+still be negotiated through protocol versions or feature flags rather than a
+build hash.
+
 DREAM does not load arbitrary C NIF binaries. Existing NIF packages need a
 curated DREAM-native implementation or another supported backend. See
 [assembly](07-assembly.md) and [known limitations](../known-limitations.md).

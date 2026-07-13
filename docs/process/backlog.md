@@ -216,6 +216,12 @@ Current quality-of-life candidates:
   invalidation. Prove explicit applications, Mix, rebar3, Gleam, and native
   Rust code together in one clean-copy executable with no build tools, caches,
   or loose application files available at runtime.
+- **Self-contained CLI tooling.** Make `dreamvm doctor` validate the selected
+  embedded runtime and build provenance instead of requiring `mise.toml` and an
+  external `erl`. Rebuild Dialyzer help from the supported OTP 29 option model,
+  replace the stale public CLI reference with the current command and launcher
+  surfaces, and provide a useful DREAM-native remsh client story for
+  single-binary deployments.
 - **Environment fidelity and policy.** Decide whether Unix VM environments need
   byte-faithful `OsString` storage, and expose the embedding API's empty or
   explicit environment policy through the stock CLI.
@@ -234,8 +240,6 @@ Current quality-of-life candidates:
 - An error-message quality pass over ConvError/decode failures (field
   path + expected-vs-got shape in every decode error; authors debug
   protocols through these strings).
-- Add a `dreamvm:build_info/0` match-shape example to the Erlang migration
-  guide; hashes are binaries and native entries are maps, not atoms.
 - A `docs/rust-interop/cookbook.md`: the receive idioms (stash,
   drain-at-shutdown), reply_via patterns, supervision-tree recipes
   that today live scattered in 04/05 prose.
