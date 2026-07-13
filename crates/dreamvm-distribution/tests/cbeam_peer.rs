@@ -39,6 +39,7 @@
 //! (`{DOP_REG_SEND, From, Cookie, ToName}` + payload, op 6).
 //! Pid encoding: `erts/emulator/beam/external.c` `enc_pid` (`NEW_PID_EXT`).
 
+use std::io::{BufRead, BufReader};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -97,16 +98,17 @@ struct ErlNode {
 
 impl ErlNode {
     /// Boot a real `erl` node registered against the epmd on `epmd_port`,
-    /// running `eval` after start. `settle` is how long to wait for the node to
-    /// register + run its boot eval before returning.
+    /// running `eval` after start. Returns only after `ready_marker` appears on
+    /// stdout, so callers never race the node's `-eval` setup.
     fn start(
         otp_root: &Path,
         epmd_port: u16,
         node_name: &str,
         eval: &str,
-        settle: Duration,
+        ready_marker: &str,
+        ready_timeout: Duration,
     ) -> std::io::Result<Self> {
-        let node = Command::new(otp_root.join("bin/erl"))
+        let mut node = Command::new(otp_root.join("bin/erl"))
             .env("ERL_EPMD_PORT", epmd_port.to_string())
             .args([
                 "-name",
@@ -118,10 +120,53 @@ impl ErlNode {
                 "-eval",
                 eval,
             ])
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
-        std::thread::sleep(settle);
+
+        let stdout = node.stdout.take().expect("piped C-BEAM stdout");
+        let marker = ready_marker.to_owned();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+        let reader = std::thread::spawn(move || {
+            let ready = BufReader::new(stdout)
+                .lines()
+                .find_map(|line| match line {
+                    Ok(line) if line.contains(&marker) => Some(Ok(())),
+                    Ok(_) => None,
+                    Err(error) => Some(Err(error)),
+                })
+                .unwrap_or_else(|| {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "C-BEAM exited before its readiness marker",
+                    ))
+                });
+            let _ = ready_tx.send(ready);
+        });
+
+        let ready = ready_rx.recv_timeout(ready_timeout).map_err(|error| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("C-BEAM did not print {ready_marker:?}: {error}"),
+            )
+        });
+        let ready = match ready {
+            Ok(ready) => ready,
+            Err(error) => {
+                let _ = node.kill();
+                let _ = node.wait();
+                let _ = reader.join();
+                return Err(error);
+            }
+        };
+        reader
+            .join()
+            .map_err(|_| std::io::Error::other("C-BEAM readiness reader thread panicked"))?;
+        if let Err(error) = ready {
+            let _ = node.kill();
+            let _ = node.wait();
+            return Err(error);
+        }
         Ok(Self { node })
     }
 }
@@ -169,26 +214,17 @@ async fn dream_connects_to_real_cbeam_and_round_trips() {
 
     let epmd_port = free_port();
     let peer_node = "dream_cbeam_peer@127.0.0.1";
-    let _epmd = match EpmdProc::start(&otp_root, epmd_port) {
-        Ok(e) => e,
-        Err(e) => {
-            eprintln!("cbeam_peer: failed to start the private C epmd ({e}) -- skipping.");
-            return;
-        }
-    };
-    let _peer = match ErlNode::start(
+    let _epmd = EpmdProc::start(&otp_root, epmd_port)
+        .expect("the pinned private C epmd must start when the toolchain is present");
+    let _peer = ErlNode::start(
         &otp_root,
         epmd_port,
         peer_node,
         ECHO_EVAL,
-        Duration::from_secs(2),
-    ) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("cbeam_peer: failed to boot the C-BEAM echo node ({e}) -- skipping.");
-            return;
-        }
-    };
+        "DREAM_PEER_READY",
+        Duration::from_secs(20),
+    )
+    .expect("the pinned C-BEAM echo node must reach its readiness marker");
 
     let atom_table = Arc::new(AtomTable::default());
 
@@ -502,15 +538,8 @@ async fn real_cbeam_initiates_to_dream_acceptor() {
     };
 
     let epmd_port = free_port();
-    let _epmd = match EpmdProc::start(&otp_root, epmd_port) {
-        Ok(e) => e,
-        Err(e) => {
-            eprintln!(
-                "cbeam_peer (acceptor): failed to start the private C epmd ({e}) -- skipping."
-            );
-            return;
-        }
-    };
+    let _epmd = EpmdProc::start(&otp_root, epmd_port)
+        .expect("the pinned private C epmd must start when the toolchain is present");
 
     let atom_table = Arc::new(AtomTable::default());
     let mut proc_table = ProcessTable::new(Arc::clone(&atom_table));
@@ -554,21 +583,15 @@ async fn real_cbeam_initiates_to_dream_acceptor() {
         target = target_name,
         dream = dream_node,
     );
-    let _erl = match ErlNode::start(
+    let _erl = ErlNode::start(
         &otp_root,
         epmd_port,
         "dream_acc_initiator@127.0.0.1",
         &sender_eval,
-        Duration::from_millis(500),
-    ) {
-        Ok(n) => n,
-        Err(e) => {
-            eprintln!(
-                "cbeam_peer (acceptor): failed to boot the C-BEAM initiator ({e}) -- skipping."
-            );
-            return;
-        }
-    };
+        "SENDER_UP",
+        Duration::from_secs(20),
+    )
+    .expect("the pinned C-BEAM initiator must reach its readiness marker");
 
     // Accept the inbound handshake from the real C node (its first send to the
     // DREAM name triggers net_kernel's connect).
