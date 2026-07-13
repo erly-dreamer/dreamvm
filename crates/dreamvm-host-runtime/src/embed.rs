@@ -263,6 +263,9 @@ pub struct DreamConfig {
     runtime_bundle: RuntimeBundle,
     /// Initial VM-owned environment.
     beam_environment: BeamEnvironment,
+    /// Explicit native-import reload posture. `None` preserves the
+    /// `DREAM_STRICT_IMPORTS` compatibility fallback sampled by the VM.
+    strict_imports: Option<bool>,
     /// Explicit overall shutdown deadline. `None` lets the kernel
     /// `shutdown_timeout` environment value win, then falls back to five seconds.
     shutdown_timeout: Option<Duration>,
@@ -281,6 +284,7 @@ impl DreamConfig {
             erl_libs: None,
             runtime_bundle: RuntimeBundle::minimal(ApplicationBundle::empty()),
             beam_environment: BeamEnvironment::default(),
+            strict_imports: None,
             shutdown_timeout: None,
         }
     }
@@ -333,6 +337,20 @@ impl DreamConfig {
     /// the isolation boundary and available sources.
     pub fn beam_environment(mut self, environment: BeamEnvironment) -> Self {
         self.beam_environment = environment;
+        self
+    }
+
+    /// Choose whether module loads may remove exports declared by typed imports.
+    ///
+    /// When enabled, a breaking load is rejected and the previous module
+    /// generation remains active. When disabled, the load succeeds and later
+    /// calls to the missing import return `ImportError::Undef`.
+    ///
+    /// Calling this method overrides the `DREAM_STRICT_IMPORTS` compatibility
+    /// environment variable for this VM. Without an explicit choice, DREAM
+    /// continues to sample that variable when it constructs the VM.
+    pub fn strict_imports(mut self, enabled: bool) -> Self {
+        self.strict_imports = Some(enabled);
         self
     }
 
@@ -436,6 +454,12 @@ impl Dream {
         })
         .join()
         .map_err(|_| BootError::BootPanicked)?;
+
+        if let Some(strict_imports) = config.strict_imports {
+            scheduler
+                .native_import_state()
+                .set_strict_imports(strict_imports);
+        }
 
         let validation = crate::validate_native_registrations(&mut scheduler);
         if validation.imports.should_fail_boot() {

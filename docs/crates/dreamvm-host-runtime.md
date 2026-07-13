@@ -80,6 +80,9 @@ cooperate through the fiber receive, sleep, send, and call operations.
   environment, or a validated explicit replacement. BEAM `os:*` mutations and
   child ports share the VM-owned store; Rust `std::env` remains process-global.
 - `DreamConfig::thread_ceiling` bounds concurrent thread-home processes.
+- `DreamConfig::strict_imports` chooses whether a module load may remove an
+  export declared by a linked typed import. Rejection leaves the previous
+  generation active; permissive mode records the import as dangling.
 - `SchedulerRuntime` is the lower-level wrapper for callers that already have a
   seeded `Scheduler`. Its VM-scoped `quiesce` fence puts an ordered marker on
   the same bounded HostOp lane as `Node` ingress, waits for the scheduler's
@@ -89,6 +92,9 @@ cooperate through the fiber receive, sleep, send, and call operations.
 - `Node::eval` and `Node::eval_blocking` execute an MFA on a transient,
   crash-isolated process. Raised exceptions retain class, reason, and
   stacktrace in `EvalError::Raised`.
+- `Node` is the application host for plain typed imports. Generated blocking
+  wrappers use the blocking eval path; generated `_async` wrappers use the
+  timeout and cancellation behavior of `Node::eval`.
 - `Node` spawn methods return a `ProcessHandle`, which binds the canonical pid
   to that VM's off-VM ingress. The handle provides `call`, `call_blocking`, and
   `send` methods and encodes as its canonical pid.

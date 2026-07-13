@@ -98,13 +98,16 @@ the accepted variants and received tag rather than growing the atom table.
 ## Imports and application environment
 
 The import and application-environment modules collect macro registrations at
-link time. Runtime hosts implement the doc-hidden `ImportHost` and `AppEnvHost`
-seams. The immutable import inventory is process-wide; every VM owns a separate
-`NativeImportState` for strict posture and dangling-import diagnostics. Boot
-validates through the target scheduler, and every module visibility path
-(explicit load, autoload, atomic load, and reload) revalidates that VM's state.
-`DREAM_STRICT_IMPORTS` is sampled once when the VM environment is constructed;
-changing it later cannot mutate another or already-running VM.
+link time. Runtime hosts implement separate doc-hidden seams for blocking
+isolated calls, asynchronous isolated calls, and inline apply. Generated plain
+imports provide blocking and `_async` wrappers; generated inline imports accept
+only an in-scheduler host. The immutable import inventory is process-wide;
+every VM owns a separate `NativeImportState` for strict posture and
+dangling-import diagnostics. Boot validates through the target scheduler, and
+every module visibility path (explicit load, autoload, atomic load, and reload)
+revalidates that VM's state. Embedded applications set the policy through
+`DreamConfig::strict_imports`; `DREAM_STRICT_IMPORTS` remains the fallback when
+the builder is not used.
 
 An import always returns `Result<T, ImportError>`. The declared return type is
 the BEAM function's success value. `Result<T, E>` declarations are rejected

@@ -112,18 +112,20 @@ of choosing one from a synthetic ranking.
 
 `Node::eval` runs the target MFA in a fresh BEAM helper process. The helper owns
 its reductions, mailbox, and failure boundary. Generated typed imports invoked
-through an application-facing `Node` use the corresponding blocking isolated
-path and add generated argument and result conversion.
+through an application-facing `Node` use the same isolated model and add
+generated argument and result conversion. Plain imports provide blocking and
+timeout-bounded async wrappers.
 
 This means two things for performance work:
 
 - Include the isolated helper lifecycle in the measurement. Do not compare an
   eval round trip with a local Rust function and call the difference a codec
   cost.
-- `#[import(inline)]` is not currently an application-facing performance
-  switch. `Node` still uses isolated evaluation, while the internal
-  in-scheduler host always runs inline. The public host modes must become
-  consistent before the attribute can support that choice.
+- `#[import(inline)]` removes the helper-process hop, but it is available only
+  from an in-scheduler BIF context through `EnvImportHost`. The callee shares
+  the caller's reductions and cannot suspend. A plain import and an inline
+  import accept different host types, so one cannot silently substitute for
+  the other.
 
 For a fixed, frequently called protocol with state, a resident BEAM or Rust
 service may be a better model than creating an eval helper for every operation.

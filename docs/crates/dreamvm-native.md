@@ -36,6 +36,10 @@ through `dreamvm_native::prelude::*`:
   `SupervisorSpec` / `Child` and `Node::spawn_supervisor` supervise those
   services without exposing the scheduler. Lower-level host integration stays
   in the explicit `dreamvm_native::host` namespace.
+- **imports**: `#[beam_module]` generates blocking and timeout-bounded async
+  wrappers for plain imports. `#[import(inline)]` wrappers use
+  `EnvImportHost` from a native BIF context. `DreamConfig::strict_imports`
+  selects reload validation per VM.
 - **resources** (via `dreamvm-nif`'s re-exports): `Resource`, the
   `#[resource]` attribute macro, `OnOwnerDown`.
 

@@ -1223,11 +1223,11 @@ fn expand_resource(
 }
 
 // ===========================================================================
-// #[beam_module("Elixir.Mod")] + #[import] / #[import(inline)] (v0.8 C4)
+// #[beam_module("Elixir.Mod")] + #[import] / #[import(inline)]
 // ===========================================================================
 //
 // Turns a body-less Rust module of signatures into typed calls into a BEAM
-// MFA (`06-imports.md`). The frozen grammar (macro-spike, `02`/`06`):
+// MFA (`docs/rust-interop/06-imports.md`):
 //
 // - Imports ALWAYS return `Result<T, ImportError>`. The declared return type is
 //   the BEAM function's success value; a Rust `Result<T, E>` declaration is
@@ -1237,7 +1237,7 @@ fn expand_resource(
 //   stay private.
 // - The body is extern-style items (body-less `fn` declarations), so it parses
 //   via `ForeignItemFn` (the foreign-item machinery), not as a normal module.
-// - `#[import(inline)]` and `eval` are mutually exclusive rungs.
+// - `#[import(inline)]` and `eval` are mutually exclusive execution modes.
 
 /// The attribute-macro input: `[pub] mod NAME { <ForeignItemFn>* }`.
 struct BeamModule {
@@ -1305,13 +1305,12 @@ fn is_valid_module(s: &str) -> bool {
         && cs.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '@')
 }
 
-/// Parse `#[import]` / `#[import(inline)]`. Recognizes `inline` and `eval` (the
-/// two rungs) and rejects both-at-once and unknown options.
+/// Parse `#[import]` / `#[import(inline)]` and reject conflicting options.
 fn parse_import_attr(attr: &syn::Attribute) -> syn::Result<bool> {
     let mut inline = false;
     let mut eval = false;
     if matches!(attr.meta, syn::Meta::Path(_)) {
-        return Ok(false); // bare #[import] == eval (Rung 0)
+        return Ok(false); // bare #[import] uses isolated evaluation
     }
     attr.parse_nested_meta(|meta| {
         if meta.path.is_ident("inline") {
@@ -1322,17 +1321,17 @@ fn parse_import_attr(attr: &syn::Attribute) -> syn::Result<bool> {
             Ok(())
         } else {
             Err(meta.error(
-                "unknown `#[import]` option; expected `inline` (Rung 1, \
-                 in-process apply) or nothing (Rung 0, eval-backed)",
+                "unknown `#[import]` option; expected `inline` (apply on the \
+                 calling BEAM process) or no option (isolated evaluation)",
             ))
         }
     })?;
     if inline && eval {
         return Err(syn::Error::new_spanned(
             attr,
-            "`inline` and `eval` are mutually exclusive import rungs: `inline` \
-             runs the callee on your stack (Rung 1), `eval` spawns a \
-             crash-isolated helper (Rung 0). Pick one.",
+            "`inline` and `eval` are mutually exclusive: `inline` runs the \
+             callee on the calling BEAM process, while `eval` uses a \
+             crash-isolated helper",
         ));
     }
     Ok(inline)
@@ -1343,9 +1342,8 @@ fn check_import_signature(f: &ForeignItemFn) -> syn::Result<()> {
     if let Some(a) = &sig.asyncness {
         return Err(syn::Error::new_spanned(
             a,
-            "imported functions cannot be `async`: the eval/apply hop is \
-             driven by the runtime, not an async executor. Return a value; \
-             suspension is the runtime's job.",
+            "import declarations cannot be `async`: declare the BEAM success \
+             type normally and call the generated `<name>_async` wrapper",
         ));
     }
     if let Some(rcv) = sig.receiver() {
@@ -1390,12 +1388,17 @@ fn import_return_type(ret: &ReturnType) -> syn::Result<TokenStream2> {
     }
 }
 
-/// `#[beam_module("Elixir.Mod")]` on a `mod` of `#[import]` signatures.
+/// Generate typed Rust calls for a BEAM module.
 ///
-/// The generated module and functions keep the visibility and documentation
-/// declared on their body-less Rust counterparts. Registration statics are
-/// private implementation details. See the section header for the frozen
-/// grammar.
+/// Each plain `#[import]` declaration generates a blocking function with the
+/// declared name and an asynchronous `<name>_async` function whose last
+/// argument is a timeout. Both run on an isolated BEAM process through `Node`.
+/// An `#[import(inline)]` declaration generates only the declared function and
+/// requires an `EnvImportHost`, so it can run on the calling BEAM process.
+/// Every generated function returns `Result<DeclaredType, ImportError>`.
+///
+/// The macro also registers every declared MFA for boot and reload validation.
+/// Module and function visibility are preserved, along with rustdoc comments.
 #[proc_macro_attribute]
 pub fn beam_module(attr: TokenStream, item: TokenStream) -> TokenStream {
     let lit = parse_macro_input!(attr as LitStr);
@@ -1426,6 +1429,11 @@ fn expand_beam_module(
     let mod_attrs = &module.attrs;
     let mod_name = &module.name;
     let mod_vis = &module.vis;
+    let declared_names: std::collections::HashSet<String> = module
+        .fns
+        .iter()
+        .map(|function| function.sig.ident.to_string())
+        .collect();
 
     let mut items = Vec::new();
     for f in &module.fns {
@@ -1444,6 +1452,16 @@ fn expand_beam_module(
         check_import_signature(f)?;
 
         let fn_name = &f.sig.ident;
+        let async_fn_name = format_ident!("{}_async", fn_name);
+        if !inline && declared_names.contains(&async_fn_name.to_string()) {
+            return Err(syn::Error::new_spanned(
+                fn_name,
+                format!(
+                    "cannot generate `{async_fn_name}` for `{fn_name}` because the module already \
+                     declares that name"
+                ),
+            ));
+        }
         let fn_vis = &f.vis;
         let fn_docs = f.attrs.iter().filter(|attr| attr.path().is_ident("doc"));
         let fn_str = fn_name.to_string();
@@ -1460,15 +1478,21 @@ fn expand_beam_module(
         let arity = args.len() as u32;
         let arity_usize = args.len();
 
-        let arg_decls = args.iter().map(|pt| {
-            let pat = &pt.pat;
-            let ty = &pt.ty;
-            quote!( #pat: #ty )
-        });
-        let arg_encodes = args.iter().map(|pt| {
-            let pat = &pt.pat;
-            quote!( dreamvm_nif::__private::encode_owned(#pat) )
-        });
+        let arg_decls: Vec<_> = args
+            .iter()
+            .map(|pt| {
+                let pat = &pt.pat;
+                let ty = &pt.ty;
+                quote!( #pat: #ty )
+            })
+            .collect();
+        let arg_encodes: Vec<_> = args
+            .iter()
+            .map(|pt| {
+                let pat = &pt.pat;
+                quote!( dreamvm_nif::__private::encode_owned(#pat) )
+            })
+            .collect();
 
         let ok_ty = import_return_type(&f.sig.output)?;
         let reg_name = format_ident!("{}_IMPORT", fn_str.to_uppercase());
@@ -1481,21 +1505,64 @@ fn expand_beam_module(
             }
         };
 
+        let wrapper = if inline {
+            quote! {
+                #(#fn_docs)*
+                #fn_vis fn #fn_name<__H: dreamvm_nif::imports::InlineImportHost>(
+                    host: &__H,
+                    #(#arg_decls),*
+                ) -> ::core::result::Result<#ok_ty, dreamvm_nif::ImportError> {
+                    let __args: [dreamvm_nif::__private::Term; #arity_usize] =
+                        [ #(#arg_encodes),* ];
+                    dreamvm_nif::imports::invoke_inline_and_decode(
+                        host,
+                        &#reg_name,
+                        &__args,
+                    )
+                }
+            }
+        } else {
+            let async_arg_decls = arg_decls.clone();
+            let async_arg_encodes = arg_encodes.clone();
+            quote! {
+                #(#fn_docs)*
+                #fn_vis fn #fn_name<__H: dreamvm_nif::imports::BlockingImportHost>(
+                    host: &__H,
+                    #(#arg_decls),*
+                ) -> ::core::result::Result<#ok_ty, dreamvm_nif::ImportError> {
+                    let __args: [dreamvm_nif::__private::Term; #arity_usize] =
+                        [ #(#arg_encodes),* ];
+                    dreamvm_nif::imports::invoke_and_decode(host, &#reg_name, &__args)
+                }
+
+                #[doc = concat!("Asynchronously call [`", stringify!(#fn_name),
+                    "`] on an isolated BEAM process.")]
+                #[doc = ""]
+                #[doc = "The timeout bounds VM execution and the reply wait. Dropping the future cancels the helper process."]
+                #fn_vis async fn #async_fn_name<__H: dreamvm_nif::imports::AsyncImportHost>(
+                    host: &__H,
+                    #(#async_arg_decls,)*
+                    __timeout: ::core::time::Duration,
+                ) -> ::core::result::Result<#ok_ty, dreamvm_nif::ImportError> {
+                    let __args: ::std::vec::Vec<dreamvm_nif::__private::Term> =
+                        ::std::vec![ #(#async_arg_encodes),* ];
+                    dreamvm_nif::imports::invoke_and_decode_async(
+                        host,
+                        &#reg_name,
+                        __args,
+                        __timeout,
+                    ).await
+                }
+            }
+        };
+
         items.push(quote! {
             #[allow(non_upper_case_globals)]
             static #reg_name: dreamvm_nif::imports::BeamImportRegistration = #reg_init;
 
             dreamvm_nif::inventory::submit! { #reg_init }
 
-            #(#fn_docs)*
-            #fn_vis fn #fn_name<__H: dreamvm_nif::imports::ImportHost>(
-                host: &__H,
-                #(#arg_decls),*
-            ) -> ::core::result::Result<#ok_ty, dreamvm_nif::ImportError> {
-                let __args: [dreamvm_nif::__private::Term; #arity_usize] =
-                    [ #(#arg_encodes),* ];
-                dreamvm_nif::imports::invoke_and_decode(host, &#reg_name, &__args)
-            }
+            #wrapper
         });
     }
 

@@ -194,11 +194,6 @@ Current quality-of-life candidates:
   the existing routing contracts. Complete the remaining process-home eval,
   standalone link/monitor/demonitor, and native timer effects without exposing
   scheduler-owned state to host tasks.
-- **Typed import host completion.** Give generated imports an async
-  application-facing path, make `#[import]` and `#[import(inline)]` execution
-  explicit and consistent for every public host, and expose strict import
-  validation through `DreamConfig` instead of requiring a process environment
-  variable.
 - **Reusable distribution composition.** Move node identity, EPMD and listener
   setup, distribution polling and queue drains, reconnects, and shutdown behind
   host-runtime before adding named distributed `DreamConfig` or an in-process

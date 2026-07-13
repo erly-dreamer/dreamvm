@@ -1,7 +1,7 @@
-//! End-to-end proof of a typed `#[import]` (v0.8 C4, `06-imports.md`) against a
+//! End-to-end proof of typed `#[import]` wrappers against a
 //! REAL VM: a `#[beam_module]` targets a `.beam` fixture compiled by the
 //! `mise`-pinned OTP 29 `erlc`, and the generated wrapper eval-round-trips a
-//! typed value through the `Node` `ImportHost`. Nothing is stubbed -- the same
+//! typed value through `Node`. Nothing is stubbed -- the same
 //! harness as `node_eval.rs`, driven through the macro surface instead of the
 //! raw `Node::eval` call.
 //!
@@ -37,14 +37,18 @@ mod probe {
 
     #[import]
     pub(super) fn deep_undef() -> i64;
+
+    #[import]
+    pub(super) fn slow() -> i64;
 }
 
 const PROBE_SRC: &str = "\
 -module(node_import_probe).
--export([add/2, boom/0, deep_undef/0]).
+-export([add/2, boom/0, deep_undef/0, slow/0]).
 add(A, B) -> A + B.
 boom() -> erlang:error({badmatch, undefined}).
 deep_undef() -> no_such_module_anywhere:huge_gaping_hole().
+slow() -> receive after 5000 -> 0 end.
 ";
 
 fn erlc_path() -> Option<PathBuf> {
@@ -105,9 +109,36 @@ fn eval_rung_import_round_trips_typed_against_a_real_beam() {
     let vm = boot(&dir, &erlc);
 
     // The generated `probe::add` encodes (7, 35), evals node_import_probe:add/2
-    // on a crash-isolated runner via the Node ImportHost, and decodes the i64.
+    // on a crash-isolated runner through Node and decodes the i64.
     let result = probe::add(vm.node(), 7, 35).expect("import add/2");
     assert_eq!(result, 42);
+
+    drop(vm);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn generated_async_import_round_trips_and_honors_its_timeout() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skip: pinned erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("async");
+    let vm = boot(&dir, &erlc);
+    let runtime = tokio::runtime::Runtime::new().expect("test runtime");
+
+    runtime.block_on(async {
+        let sum = probe::add_async(vm.node(), 7, 35, std::time::Duration::from_secs(1))
+            .await
+            .expect("async import add/2");
+        assert_eq!(sum, 42);
+
+        let missing = probe::gone_async(vm.node(), 1, std::time::Duration::from_secs(1)).await;
+        assert!(matches!(missing, Err(ImportError::Undef { .. })));
+
+        let timed_out = probe::slow_async(vm.node(), std::time::Duration::from_millis(25)).await;
+        assert!(matches!(timed_out, Err(ImportError::Timeout)));
+    });
 
     drop(vm);
     let _ = std::fs::remove_dir_all(&dir);

@@ -1,11 +1,10 @@
-//! Typed BEAM imports: calling Erlang/Elixir from Rust (v0.8 C4,
-//! `06-imports.md`; ADR 0029).
+//! Typed calls from Rust into BEAM modules.
 //!
-//! The other direction of the boundary from the codec: the `#[beam_module]` /
-//! `#[import]` macros ([`dreamvm_nif_derive`]) turn a body-less Rust signature
-//! into a typed call into a BEAM MFA. Every import returns
-//! `Result<T, ImportError>` because the call boundary can fail even when the
-//! target's success value is otherwise infallible.
+//! `#[beam_module]` turns body-less Rust declarations into typed calls to BEAM
+//! module/function/arity targets. Plain imports generate blocking and async
+//! isolated calls. Inline imports run on the calling BEAM process. Every
+//! wrapper returns `Result<T, ImportError>` because the boundary can fail even
+//! when the target's success value is otherwise infallible.
 //!
 //! This module is the runtime the generated code lands on:
 //!
@@ -13,16 +12,18 @@
 //!   each import emits as a `static` and submits to an [`inventory`] set, so the
 //!   whole registered import surface is walkable at boot without a global mutex
 //!   or an init call.
-//! - [`ImportHost`] -- the invoke seam a call CONTEXT (the C3 `Node`, later an
-//!   in-scheduler `Env` host) implements: it runs the MFA and hands back the raw
-//!   outcome term. Kept `Term`-typed and `#[doc(hidden)]` (an implementor seam,
-//!   like `BifProcess`); authors never name it.
+//! - [`BlockingImportHost`], [`AsyncImportHost`], and [`InlineImportHost`] are
+//!   the execution-specific seams used by generated wrappers. Applications
+//!   pass a public host such as `Node` or `EnvImportHost`; they do not implement
+//!   these term-level traits.
 //! - [`NativeImportState`] -- one VM's boot/reload diagnostics and strict-mode
 //!   posture. The link-time registration inventory remains process-wide and
 //!   immutable; mutable validation results never do.
 
+use std::future::Future;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use crate::__private::Term;
 use crate::{BeamException, ConvError};
@@ -47,9 +48,8 @@ pub enum ImportError {
     /// The imported MFA raised. Class, reason, and stacktrace are preserved as
     /// BEAM values rather than flattened into a diagnostic string.
     Raised(BeamException),
-    /// An `#[import(inline)]` callee tried to suspend (called `receive`, trapped)
-    /// while running on the caller's own stack -- the catchable R6 fault
-    /// `error:{inline_apply_suspended, MFA}`. Demote the import to eval (Rung 0).
+    /// An `#[import(inline)]` callee tried to suspend while running on the
+    /// caller's stack. Remove `inline` so it runs on an isolated process.
     InlineSuspended {
         /// Target module.
         module: String,
@@ -140,8 +140,8 @@ pub struct BeamImportRegistration {
     pub function: &'static str,
     /// The target arity.
     pub arity: u32,
-    /// Whether this import runs inline on the caller's reductions (Rung 1) vs
-    /// eval-backed on a crash-isolated helper (Rung 0, the default).
+    /// Whether this import runs inline on the caller's reductions instead of
+    /// using a crash-isolated helper process.
     pub inline: bool,
 }
 
@@ -155,22 +155,16 @@ pub fn registered_imports() -> impl Iterator<Item = &'static BeamImportRegistrat
 }
 
 // ---------------------------------------------------------------------------
-// ImportHost -- the invoke seam
+// Import hosts -- execution-mode-specific invoke seams
 // ---------------------------------------------------------------------------
 
-/// The invoke seam a native call CONTEXT implements so the generated import
-/// function can run its MFA (`06-imports.md` "the two primitives").
+/// The blocking, isolated-eval seam used by generated plain imports.
 ///
-/// Implementor seam, `Term`-typed and `#[doc(hidden)]` like `BifProcess`: a call
-/// context (the off-VM C3 `Node`, later an in-scheduler `Env` host) runs the MFA
-/// -- eval-backed for `reg.inline == false`, inline `apply` on the caller's
-/// reductions for `reg.inline == true` when the host can (an off-VM `Node` has
-/// no caller process, so it evals either way and says so) -- and hands back the
-/// raw outcome term. The generated function owns the encode-in / decode-out.
+/// This is a generated-code implementation detail. Application code calls the
+/// typed wrapper with a `Node`; it does not implement this trait.
 #[doc(hidden)]
-pub trait ImportHost {
-    /// Run `reg`'s MFA with the pre-encoded `args` and return the raw outcome
-    /// term, or the boundary failure.
+pub trait BlockingImportHost {
+    /// Run the MFA on a crash-isolated helper and block for its result.
     fn invoke_import(
         &self,
         reg: &BeamImportRegistration,
@@ -178,16 +172,64 @@ pub trait ImportHost {
     ) -> Result<Term, ImportError>;
 }
 
-/// The generated-code entry the `#[import]` macro emits its call through:
-/// invoke `reg` on `host`, then decode the outcome as `T`. Keeps the generated
-/// body one line and the `Term` seam out of the expansion. Not a stable API.
+/// The asynchronous, isolated-eval seam used by generated `*_async` wrappers.
 #[doc(hidden)]
-pub fn invoke_and_decode<T: crate::Decode, H: ImportHost>(
+pub trait AsyncImportHost {
+    /// Run the MFA on a crash-isolated helper, bounded by `timeout`.
+    fn invoke_import_async(
+        &self,
+        reg: &'static BeamImportRegistration,
+        args: Vec<Term>,
+        timeout: Duration,
+    ) -> impl Future<Output = Result<Term, ImportError>> + Send + '_;
+}
+
+/// The in-scheduler apply seam used only by `#[import(inline)]` wrappers.
+#[doc(hidden)]
+pub trait InlineImportHost {
+    /// Run the MFA on the calling BEAM process's stack and reductions.
+    fn invoke_import_inline(
+        &self,
+        reg: &BeamImportRegistration,
+        args: &[Term],
+    ) -> Result<Term, ImportError>;
+}
+
+/// Invoke a blocking import and decode its result. Generated-code seam.
+#[doc(hidden)]
+pub fn invoke_and_decode<T: crate::Decode, H: BlockingImportHost>(
     host: &H,
     reg: &BeamImportRegistration,
     args: &[Term],
 ) -> Result<T, ImportError> {
     let outcome = host.invoke_import(reg, args)?;
+    crate::TermRef::new(&outcome)
+        .decode::<T>()
+        .map_err(ImportError::Decode)
+}
+
+/// Invoke an asynchronous import and decode its result. Generated-code seam.
+#[doc(hidden)]
+pub async fn invoke_and_decode_async<T: crate::Decode, H: AsyncImportHost>(
+    host: &H,
+    reg: &'static BeamImportRegistration,
+    args: Vec<Term>,
+    timeout: Duration,
+) -> Result<T, ImportError> {
+    let outcome = host.invoke_import_async(reg, args, timeout).await?;
+    crate::TermRef::new(&outcome)
+        .decode::<T>()
+        .map_err(ImportError::Decode)
+}
+
+/// Invoke an inline import and decode its result. Generated-code seam.
+#[doc(hidden)]
+pub fn invoke_inline_and_decode<T: crate::Decode, H: InlineImportHost>(
+    host: &H,
+    reg: &BeamImportRegistration,
+    args: &[Term],
+) -> Result<T, ImportError> {
+    let outcome = host.invoke_import_inline(reg, args)?;
     crate::TermRef::new(&outcome)
         .decode::<T>()
         .map_err(ImportError::Decode)

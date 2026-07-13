@@ -58,7 +58,7 @@ pub use dreamvm_resources::{
 };
 pub use dreamvm_term::ResourceRef;
 
-// v0.8 C4: typed BEAM imports (calling Erlang/Elixir from Rust). The
+// Typed BEAM imports (calling Erlang/Elixir from Rust). The
 // `#[beam_module]` / `#[import]` macros generate over this surface.
 pub mod imports;
 pub use imports::ImportError;

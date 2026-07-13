@@ -1,4 +1,4 @@
-error: imported functions cannot be `async`: the eval/apply hop is driven by the runtime, not an async executor. Return a value; suspension is the runtime's job.
+error: import declarations cannot be `async`: declare the BEAM success type normally and call the generated `<name>_async` wrapper
  --> tests/ui/import_async.rs:7:5
   |
 7 |     async fn f(x: i64) -> i64;

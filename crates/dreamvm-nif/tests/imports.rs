@@ -1,7 +1,7 @@
-//! `#[beam_module]` / `#[import]` end-to-end (v0.8 C4, `06-imports.md`).
+//! `#[beam_module]` / `#[import]` generation and validation.
 //!
 //! Proves the macro's generated surface against the runtime types WITHOUT a
-//! running VM: a `MockHost` stands in for the C3 `Node` / in-scheduler `Env`
+//! running VM: small mock hosts stand in for `Node` and `EnvImportHost`
 //! host (the real eval round-trip against a `.beam` module is the host-runtime
 //! test). What this pins:
 //!
@@ -16,11 +16,12 @@
 
 use dreamvm_nif::__private::Term;
 use dreamvm_nif::imports::{
-    BeamImportRegistration, ImportHost, ImportTargetStatus, NativeImportState, registered_imports,
+    AsyncImportHost, BeamImportRegistration, BlockingImportHost, ImportTargetStatus,
+    InlineImportHost, NativeImportState, registered_imports,
 };
 use dreamvm_nif::{ImportError, TermRef, beam_module, encode_to_term};
 
-// The imported surface: a bare `-> i64` (eval, Rung 0) and an inline import.
+// The imported surface: an isolated import and an inline import.
 #[beam_module("arith")]
 mod arith {
     #[import]
@@ -34,7 +35,7 @@ mod arith {
 /// the "MFA", and hands back the encoded outcome term.
 struct MockHost;
 
-impl ImportHost for MockHost {
+impl BlockingImportHost for MockHost {
     fn invoke_import(
         &self,
         reg: &BeamImportRegistration,
@@ -59,10 +60,35 @@ impl ImportHost for MockHost {
     }
 }
 
+impl AsyncImportHost for MockHost {
+    fn invoke_import_async(
+        &self,
+        reg: &'static BeamImportRegistration,
+        args: Vec<Term>,
+        _timeout: std::time::Duration,
+    ) -> impl Future<Output = Result<Term, ImportError>> + Send + '_ {
+        std::future::ready(self.invoke_import(reg, &args))
+    }
+}
+
+struct InlineHost;
+
+impl InlineImportHost for InlineHost {
+    fn invoke_import_inline(
+        &self,
+        reg: &BeamImportRegistration,
+        args: &[Term],
+    ) -> Result<Term, ImportError> {
+        assert_eq!(reg.function, "double");
+        let x: i64 = TermRef::new(&args[0]).decode().unwrap();
+        Ok(encode_to_term(&(x * 2)))
+    }
+}
+
 /// A host that always reports the target as gone -- a stale reload dropped it.
 struct UndefHost;
 
-impl ImportHost for UndefHost {
+impl BlockingImportHost for UndefHost {
     fn invoke_import(
         &self,
         reg: &BeamImportRegistration,
@@ -81,7 +107,19 @@ fn typed_import_round_trips_through_the_host() {
     let host = MockHost;
     // The generated wrapper encodes 2 and 3, invokes, and decodes the i64 reply.
     assert_eq!(arith::add(&host, 2, 3).unwrap(), 5);
-    assert_eq!(arith::double(&host, 21).unwrap(), 42);
+    assert_eq!(arith::double(&InlineHost, 21).unwrap(), 42);
+}
+
+#[test]
+fn eval_import_generates_an_async_wrapper_with_a_timeout() {
+    fn assert_result_future(_: impl Future<Output = Result<i64, ImportError>> + Send) {}
+
+    assert_result_future(arith::add_async(
+        &MockHost,
+        2,
+        3,
+        std::time::Duration::from_secs(1),
+    ));
 }
 
 #[test]

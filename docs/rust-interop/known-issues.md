@@ -116,24 +116,6 @@ Evidence: `dreamvm-fiber::handle`, `AsyncCtx`, `ThreadCtx`, and `Node` enumerate
 the current effect surfaces. Owner: native process homes in the
 [interop backlog](../process/backlog.md#1-the-interop-buildout).
 
-### Typed import execution modes are not exposed consistently
-
-`beam_module` generates synchronous wrappers. The application-facing `Node`
-host always runs those calls through blocking isolated eval, including imports
-marked `#[import(inline)]`. The in-scheduler `EnvImportHost` is not exported by
-the application facade and has the inverse constraint: it runs every import
-inline, including plain `#[import]`. Changing the attribute therefore does not
-currently change execution through either host.
-
-There is also no generated async wrapper, and strict import validation can only
-be selected with `DREAM_STRICT_IMPORTS` before VM construction rather than
-through `DreamConfig`.
-
-Evidence: the `beam_module` expansion in `dreamvm-nif-derive`, the `ImportHost`
-implementations for `Node` and `EnvImportHost`, and the import boot/reload tests.
-Owner: native import facade and host-runtime configuration in the
-[interop backlog](../process/backlog.md#1-the-interop-buildout).
-
 ## Test and runtime sharp edges
 
 ### Native process homes lack a shared end-to-end performance rig

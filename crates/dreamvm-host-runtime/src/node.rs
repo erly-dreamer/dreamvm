@@ -26,12 +26,15 @@
 //! - [`Node::spawn_gen_server`] -- launch a native gen_server and receive a
 //!   VM-scoped [`ProcessHandle`].
 
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::mpsc::Sender as StdSender;
 use std::time::Duration;
 
 use dreamvm_messaging::{ReplyHost, Request};
-use dreamvm_nif::imports::{BeamImportRegistration, ImportError, ImportHost};
+use dreamvm_nif::imports::{
+    AsyncImportHost, BeamImportRegistration, BlockingImportHost, ImportError,
+};
 use dreamvm_nif::{
     BeamException, ConvError, Decode, Encode, ExceptionClass, OwnedTerm, TermBuilder, TermRef,
     encode_owned_to_term, encode_to_term,
@@ -1533,13 +1536,9 @@ fn cons_iter(list: &Term) -> Vec<Term> {
     out
 }
 
-/// The off-VM host for typed BEAM imports (`06-imports.md`): a `Node` runs an
-/// `#[import]`'s MFA on a fresh crash-isolated runner and hands back the raw
-/// outcome. An off-VM `Node` has no caller PROCESS to run on, so it always
-/// evals (Rung 0) -- `reg.inline` is an in-VM optimization only an in-scheduler
-/// `Env` host can honor. The blocking eval means an import must be called off
-/// any tokio worker, exactly like [`Node::eval_blocking`].
-impl ImportHost for Node {
+/// Blocking typed imports use the same isolated runner as
+/// [`Node::eval_blocking`].
+impl BlockingImportHost for Node {
     fn invoke_import(
         &self,
         reg: &BeamImportRegistration,
@@ -1553,6 +1552,29 @@ impl ImportHost for Node {
             .collect();
         self.eval_blocking_detached_terms(reg.module, reg.function, detached)
             .map_err(|error| eval_error_to_import(error, reg))
+    }
+}
+
+/// Asynchronous typed imports use the same timeout and cancellation contract
+/// as [`Node::eval`].
+impl AsyncImportHost for Node {
+    fn invoke_import_async(
+        &self,
+        reg: &'static BeamImportRegistration,
+        args: Vec<Term>,
+        timeout: Duration,
+    ) -> impl Future<Output = Result<Term, ImportError>> + Send + '_ {
+        // Detach before returning the future. Nothing tied to the caller's
+        // ambient term arena may survive the first await.
+        let detached: Vec<Term> = args
+            .iter()
+            .map(|term| OffHeapTerm::detach(term).into_term())
+            .collect();
+        async move {
+            self.eval_outcome(reg.module, reg.function, detached, timeout)
+                .await
+                .map_err(|error| eval_error_to_import(error, reg))
+        }
     }
 }
 

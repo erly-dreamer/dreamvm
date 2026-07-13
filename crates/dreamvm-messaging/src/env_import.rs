@@ -1,26 +1,20 @@
-//! [`EnvImportHost`] -- the IN-SCHEDULER host for typed BEAM imports
-//! (`docs/rust-interop/06-imports.md`, ADR 0029; substrate delta R6).
+//! The in-scheduler host for typed BEAM imports.
 //!
-//! `06-imports.md` names two call CONTEXTS that can run an `#[import]`'s MFA:
-//! the off-VM `Node` (which always evals -- Rung 0), and "later, an in-scheduler
-//! `Env` host". This is that host, and it is the one that can honour
-//! `#[import(inline)]` (Rung 1): it runs the callee on the CALLER's own process,
-//! reductions, and fate, through [`Env::apply`].
+//! [`EnvImportHost`] lets an `#[import(inline)]` wrapper apply its target on the
+//! calling BEAM process through [`EnvOps::apply`]. The callee shares that
+//! process's reductions and failure boundary.
 //!
 //! # Why this lives in `dreamvm-messaging`
 //!
-//! Its natural home is next to [`Env`](dreamvm_bif_traits::Env), in
-//! `dreamvm-bif-traits` -- but that crate does not depend on `dreamvm-nif`, and
-//! adding the edge perturbs error-type inference in BIF crates two hops
-//! downstream (`dreamvm-bif-crypto` stops compiling). `dreamvm-messaging` is the
-//! one crate that ALREADY bridges both worlds -- `EnvOps` from `dreamvm-bif-traits`
-//! and the codec from `dreamvm-nif` -- which is exactly the bridge an import host
-//! is, so it lands here at zero new edges.
+//! `dreamvm-messaging` already bridges `EnvOps` and the typed codec, so it can
+//! provide this host without adding an upward dependency to the environment
+//! crate.
 //!
 //! # Why `RefCell`
 //!
-//! [`ImportHost::invoke_import`] takes `&self` (the generated import wrapper
-//! holds the host by shared reference), while [`Env::apply`] needs `&mut`. The
+//! [`InlineImportHost::invoke_import_inline`] takes `&self` (the generated
+//! wrapper holds the host by shared reference), while [`EnvOps::apply`] needs
+//! `&mut`. The
 //! borrow is uncontended by construction -- an import call is not re-entrant into
 //! this host from the same thread while the `apply` is running, because the
 //! applied code runs on the interpreter's own dispatch loop, not through this
@@ -28,44 +22,40 @@
 //! double-borrow would be a real invariant violation, and it would panic loudly
 //! rather than silently aliasing.
 //!
-//! # The R6 fault contract
+//! # Suspension
 //!
 //! `Env::apply` runs the callee INLINE, on the caller's stack. A callee that
 //! tries to suspend (a `receive`, a trap) has nowhere to park, so the
 //! interpreter raises the catchable `error:{inline_apply_suspended, {M, F, A}}`.
-//! This host recognises that reason STRUCTURALLY and surfaces it as
+//! This host recognises that reason structurally and surfaces it as
 //! [`ImportError::InlineSuspended`], so the Rust caller gets a typed
-//! "demote this import off `inline`" rather than an opaque crash. Likewise an
+//! instruction to remove `inline` rather than an opaque crash. Likewise an
 //! `undef` (the target is not exported -- a stale reload dropped it) surfaces as
-//! [`ImportError::Undef`], matched on the reason's SHAPE naming this
+//! [`ImportError::Undef`], matched on the reason's shape naming this
 //! import's own target, never on a rendered string.
 
 use std::cell::RefCell;
 
 use dreamvm_error::Exception;
-use dreamvm_nif::imports::{BeamImportRegistration, ImportError, ImportHost};
+use dreamvm_nif::imports::{BeamImportRegistration, ImportError, InlineImportHost};
 use dreamvm_nif::{BeamException, OwnedTerm};
 use dreamvm_term::{AtomIndex, FunClosure, FunKind, ReprView, Term};
 
 use dreamvm_bif_traits::EnvOps;
 
-/// The in-scheduler [`ImportHost`]: runs an `#[import]`'s MFA through
+/// The in-scheduler [`InlineImportHost`]: runs an `#[import(inline)]` MFA through
 /// [`Env::apply`] on the calling process.
 ///
 /// Built from the `&mut dyn EnvOps` a `#[bif(wants_env = true)]` body holds:
 ///
 /// ```ignore
 /// let host = EnvImportHost::new(env);
-/// let w = rules::weight(&host, token)?;   // #[import(inline)] -- Rung 1
+/// let w = rules::weight(&host, token)?;
 /// ```
 ///
-/// Every import runs INLINE here, whatever `reg.inline` says: an in-scheduler
-/// BIF body cannot suspend (the `NoSuspend` pole), so it cannot wait for an
-/// eval-backed helper process to answer. An import declared WITHOUT `inline`
-/// (Rung 0, eval-backed) therefore still executes on the caller's reductions in
-/// this context -- which is a stricter contract than the author asked for, not a
-/// looser one, and a callee that suspends says so loudly via the R6 fault rather
-/// than silently misbehaving.
+/// Plain `#[import]` wrappers do not accept this host. They require `Node` and
+/// run on an isolated BEAM process instead. The trait split makes the execution
+/// choice part of the generated Rust signature rather than a convention.
 pub struct EnvImportHost<'e> {
     env: RefCell<&'e mut dyn EnvOps>,
 }
@@ -79,8 +69,8 @@ impl<'e> EnvImportHost<'e> {
     }
 }
 
-impl ImportHost for EnvImportHost<'_> {
-    fn invoke_import(
+impl InlineImportHost for EnvImportHost<'_> {
+    fn invoke_import_inline(
         &self,
         reg: &BeamImportRegistration,
         args: &[Term],

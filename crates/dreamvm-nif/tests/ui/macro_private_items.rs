@@ -1,6 +1,6 @@
 use dreamvm_nif::__private::Term;
 use dreamvm_nif::app_env::AppEnvHost;
-use dreamvm_nif::imports::{BeamImportRegistration, ImportHost};
+use dreamvm_nif::imports::{BeamImportRegistration, BlockingImportHost};
 use dreamvm_nif::{ImportError, app_env, beam_module};
 
 #[beam_module("macro_private_items")]
@@ -17,7 +17,7 @@ pub mod config {
 
 struct Host;
 
-impl ImportHost for Host {
+impl BlockingImportHost for Host {
     fn invoke_import(
         &self,
         _registration: &BeamImportRegistration,

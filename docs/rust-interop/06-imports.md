@@ -3,8 +3,7 @@
 Rust code can call Erlang, Elixir, and Gleam modules through the same module,
 function, and arity convention used by BEAM code. Use a typed import for a
 stable function you call repeatedly. Use `Node::eval` when the target is
-dynamic, the call should be asynchronous, or a generated wrapper would add no
-value.
+dynamic or a generated wrapper would add no value.
 
 This guide uses the application-facing `dreamvm_native::prelude::*`. For the
 term representation used by arguments and return values, see
@@ -30,16 +29,22 @@ mod pricing {
 }
 ```
 
-Call the generated function with a `Node` followed by its declared arguments:
+In async application code, call the generated `_async` function with a `Node`,
+the declared arguments, and a timeout:
 
 ```rust
-let quote = pricing::quote(&node, "ABC-123".to_owned(), 2)?;
+let quote = pricing::quote_async(
+    &node,
+    "ABC-123".to_owned(),
+    2,
+    std::time::Duration::from_secs(2),
+).await?;
 ```
 
 The declaration says that the BEAM target is
 `Elixir.MyApp.Pricing:quote/2`. The wrapper encodes both arguments, runs the
 function, and decodes its return term as `Quote`. Although the declaration says
-`-> Quote`, the generated Rust function returns
+`-> Quote`, each generated Rust function returns
 `Result<Quote, ImportError>`.
 
 Use an Elixir module's full atom name, such as `"Elixir.MyApp.Pricing"`. Erlang
@@ -48,9 +53,11 @@ and Gleam modules use their lowercase module atom, such as `"lists"` or
 name becomes the BEAM function name, and the number of arguments determines
 the arity.
 
-Every item inside the module needs `#[import]` or `#[import(inline)]`. Imported
-functions cannot be async, take `self`, or be generic. Visibility and rustdoc
-comments on the module and functions are preserved.
+Every item inside the module needs `#[import]` or `#[import(inline)]`. The
+body-less declarations cannot be async, take `self`, or be generic. Plain
+imports generate both `quote` and `quote_async`; the declaration remains an
+ordinary function signature because the macro owns both implementations.
+Visibility and rustdoc comments on the module and functions are preserved.
 
 ## Model application results as terms
 
@@ -109,27 +116,44 @@ An async process home can capture its `Node` and await `Node::eval`. A thread
 home can use `eval_blocking`. Fibers do not yet expose eval; see
 [Known issues](known-issues.md#the-process-home-effect-surfaces-are-incomplete).
 
-### Use a typed import from synchronous host code
+### Await a typed import from async application code
 
-Generated import wrappers are currently synchronous. With a public `Node`
-host, the wrapper uses the same crash-isolated runner as `eval_blocking` and
-therefore must also run off Tokio worker and scheduler threads:
+The generated `_async` wrapper uses the same isolated runner, timeout, and
+cancellation behavior as `Node::eval`:
 
 ```rust
-let quote = pricing::quote(&node, sku, quantity)?;
+let quote = pricing::quote_async(
+    &node,
+    sku,
+    quantity,
+    std::time::Duration::from_secs(2),
+).await?;
 ```
 
 Typed imports are useful when the MFA and its Rust types are stable enough to
 declare once. They give call sites a normal Rust signature and register the
 target for boot and reload validation.
 
-There is not yet an async generated wrapper. In async code, call `Node::eval`
-directly or move the synchronous import to `tokio::task::spawn_blocking`.
+The wrapper awaits bounded VM ingress capacity. If its timeout elapses or the
+future is dropped, DREAM cancels the isolated helper process. The timeout begins
+after Rust arguments have been encoded and bounds VM execution plus the reply
+wait.
+
+### Call from synchronous host code
+
+The wrapper without the `_async` suffix uses the blocking isolated runner:
+
+```rust
+let quote = pricing::quote(&node, sku, quantity)?;
+```
+
+Call it only from an ordinary OS thread. It has no timeout and must not run on a
+Tokio worker or DREAM scheduler thread.
 
 ### Inline apply is an in-scheduler integration tool
 
-`#[import(inline)]` declares that a target may run on the calling BEAM
-process's stack and reductions:
+`#[import(inline)]` declares that a target runs on the calling BEAM process's
+stack and reductions:
 
 ```rust
 #[beam_module("Elixir.MyApp.Units")]
@@ -143,15 +167,24 @@ Inline code cannot receive, trap, or otherwise suspend. If it tries, DREAM
 returns `ImportError::InlineSuspended` naming the MFA. Raised exceptions are
 returned as `ImportError::Raised` to the Rust integration that invoked it.
 
-The application-facing `Node` has no calling BEAM process, so it always uses
-isolated evaluation and does not honor the inline marker. DREAM's internal
-in-scheduler import host has the opposite constraint: it cannot wait for an
-eval helper, so every call through that host runs inline. The current public
-SDK does not expose a context where changing `#[import]` to
-`#[import(inline)]` changes execution. Treat the marker as runtime-integration
-metadata for now, not as an application-level performance switch. This gap is
-tracked in [Known
-issues](known-issues.md#typed-import-execution-modes-are-not-exposed-consistently).
+Inline wrappers accept `EnvImportHost`, which is constructed from the
+environment available to a native BIF:
+
+```rust
+fn convert(
+    env: &mut dyn EnvOps,
+    value: f64,
+) -> Result<f64, ImportError> {
+    let host = EnvImportHost::new(env);
+    units::millimetres_to_inches(&host, value)
+}
+```
+
+They do not accept `Node`, and plain imports do not accept `EnvImportHost`.
+Those mismatches fail to compile. This keeps the declaration's execution mode
+consistent at every call site instead of silently substituting another mode.
+Inline imports do not generate an `_async` wrapper because they complete on the
+current scheduler turn or fail with `InlineSuspended`.
 
 ## Handle import errors
 
@@ -187,9 +220,8 @@ The variants are:
 - `Closed`: the VM stopped before replying; and
 - `InvalidReply`: the runtime returned an invalid transport envelope.
 
-`Timeout` is part of the host contract, but neither shipped host currently
-provides a timed import path: `Node` blocks without a timeout, while the
-in-scheduler host runs inline. Use `Node::eval` when the call needs a bound.
+`Timeout` is returned by generated `_async` wrappers when their supplied
+deadline elapses. Blocking and inline wrappers have no timeout parameter.
 
 An `undef` raised deeper inside an existing import is `Raised`, not `Undef`.
 DREAM checks that the first stack frame names the declared target before using
@@ -211,17 +243,17 @@ those registrations against its own code server:
 - A normal reload that removes an imported export is accepted, matching BEAM
   hot-code behavior. DREAM records the dangling import. Calling it returns
   `ImportError::Undef`.
-- Set `DREAM_STRICT_IMPORTS=1` (or `true`) before constructing the VM to reject
-  a load that would break an import. The previous module generation remains
-  active. The setting is captured when each VM is created; changing the
-  environment later does not update a running VM.
+- Set `DreamConfig::strict_imports(true)` to reject a load that would break an
+  import. The previous module generation remains active. This is a per-VM
+  choice, so independent embedded VMs may use different policies.
 
 Imports resolve the MFA at call time. A successful reload therefore serves the
 next call without rebuilding the Rust binary.
 
 From BEAM code, `dreamvm:native_info(NativePid)` includes the VM's current
-`dangling_imports` list. The strict setting has no `DreamConfig` builder yet;
-the environment variable is the only application-facing configuration.
+`dangling_imports` list. `DREAM_STRICT_IMPORTS=1` or `true` remains a
+compatibility default when `DreamConfig::strict_imports` is not called. An
+explicit builder value wins over the environment for that VM.
 
 ## Prefer a process boundary for state or waiting
 

@@ -30,7 +30,7 @@ pub struct ReplyTo {
 /// The off-`Env` reply-delivery seam (v0.8 D1): the runtime capability
 /// [`ReplyTo::reply_via`] hands its built `{Tag, Reply}` pair to.
 ///
-/// Inverts the dependency the way C4's `ImportHost` does -- `dreamvm-messaging`
+/// Inverts the dependency the way the typed-import host traits do -- `dreamvm-messaging`
 /// names the capability, the runtime (`dreamvm-host-runtime`'s `Node`)
 /// implements it -- so this crate never depends on the runtime. The `Node`
 /// impl routes `target` by shape, matching `reply_gen_call`'s alias-vs-pid
@@ -124,7 +124,7 @@ impl ReplyTo {
     /// `Node`. Consumes `self`: one reply per capability, a late reply dropping
     /// BEAM-faithfully because the alias/monitor is spent caller-side, not here.
     ///
-    /// The inversion mirrors C4's `ImportHost` exactly: this crate names the
+    /// The inversion mirrors the typed-import host traits: this crate names the
     /// capability, the runtime implements it, so `dreamvm-messaging` gains no
     /// dependency on the runtime.
     pub fn reply_via<H: ReplyHost>(self, host: &H, value: impl Encode) -> Result<(), H::Error> {

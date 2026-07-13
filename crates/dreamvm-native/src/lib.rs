@@ -338,20 +338,21 @@ pub mod host {
 pub mod imports {
     //! Calling BEAM from Rust: typed imports (from `dreamvm-nif`).
     //!
-    //! **Stability: experimental.** The C4 import surface; the in-scheduler
-    //! `Env` host (inline apply) lands with its tier.
+    //! **Stability: experimental.**
     //!
     //! [`macro@beam_module`] over a `mod` of `#[import]` / `#[import(inline)]`
-    //! signatures turns each into a typed call into a BEAM MFA -- eval-backed by
-    //! default (crash-isolated, `06-imports.md` rung 0), inline on the caller's
-    //! reductions with `#[import(inline)]` (rung 1). Every import returns
-    //! `Result<T, `[`ImportError`]`>` because the boundary can fail. The call context
-    //! is any [`ImportHost`](dreamvm_nif::imports::ImportHost) -- the C3
-    //! [`Node`](crate::process::Node) off-VM, later an in-scheduler `Env` host.
+    //! signatures turns each into a typed call into a BEAM MFA. Plain
+    //! `#[import]` generates a blocking wrapper plus an `_async` wrapper with a
+    //! timeout; both use an isolated BEAM process through
+    //! [`Node`](crate::process::Node). `#[import(inline)]` generates only the
+    //! immediate wrapper and requires [`EnvImportHost`], constructed from a BIF
+    //! body's `&mut dyn `[`EnvOps`](crate::env::EnvOps). Every wrapper returns
+    //! `Result<T, `[`ImportError`]`>` because the boundary can fail.
     //!
     //! `ImportTargetStatus` is deliberately NOT re-exported: it is the answer an
     //! import-validation ORACLE returns, and the caller that supplies that oracle
     //! is the boot layer that owns the code server, never a native author.
+    pub use dreamvm_messaging::EnvImportHost;
     pub use dreamvm_nif::ImportError;
     pub use dreamvm_nif_derive::native_beam_module as beam_module;
 }
@@ -433,7 +434,7 @@ pub mod prelude {
         RuntimeBundleError, RuntimeProfile, ShutdownOutcome,
     };
     pub use crate::env::{BifEnv, CanSuspend, Env, IsSuspendable, NoSuspend, Pole};
-    pub use crate::imports::{ImportError, beam_module};
+    pub use crate::imports::{EnvImportHost, ImportError, beam_module};
     pub use crate::interception::register_nif_interception;
     pub use crate::introspection::{IntrospectionError, MemoryStats, ProcessSummary};
     pub use crate::messaging::{

@@ -1,4 +1,4 @@
-error: `inline` and `eval` are mutually exclusive import rungs: `inline` runs the callee on your stack (Rung 1), `eval` spawns a crash-isolated helper (Rung 0). Pick one.
+error: `inline` and `eval` are mutually exclusive: `inline` runs the callee on the calling BEAM process, while `eval` uses a crash-isolated helper
  --> tests/ui/import_inline_eval_conflict.rs:6:5
   |
 6 |     #[import(inline, eval)]

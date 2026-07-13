@@ -93,6 +93,11 @@ pub fn configure_environments() -> Result<[DreamConfig; 3], BeamEnvironmentError
     ])
 }
 
+/// Native import validation is configurable per embedded VM.
+pub fn configure_strict_imports() -> DreamConfig {
+    DreamConfig::new().strict_imports(true)
+}
+
 #[derive(Clone, Debug, Decode, Encode, Request)]
 #[term(tuple)]
 #[reply(Pong)]
@@ -130,6 +135,23 @@ pub struct BorrowedLabel<'a> {
 pub mod beam {
     #[import]
     pub fn length(value: Vec<u64>) -> u64;
+
+    #[import(inline)]
+    pub fn abs(value: i64) -> i64;
+}
+
+/// Await a generated typed import without blocking a Tokio worker.
+pub async fn beam_length(
+    node: &Node,
+    values: Vec<u64>,
+    timeout: std::time::Duration,
+) -> Result<u64, ImportError> {
+    beam::length_async(node, values, timeout).await
+}
+
+/// Run an explicitly inline import from a native BIF context.
+pub fn inline_abs(env: &mut dyn EnvOps, value: i64) -> Result<i64, ImportError> {
+    beam::abs(&EnvImportHost::new(env), value)
 }
 
 #[app_env("native_sdk_consumer")]

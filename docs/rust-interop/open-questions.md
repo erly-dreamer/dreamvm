@@ -43,16 +43,6 @@ new type state prevents, not merely show that the abstraction can be built.
 
 ## Imports and code changes
 
-### Should one `#[import]` declaration generate every calling context?
-
-Today fiber imports are the primary generated path. Async, blocking-thread, and
-host-side callers may benefit from wrappers generated from the same MFA and
-codec declaration. The gain is one source of truth; the risk is a macro that
-quietly grows a large, surprising API.
-
-Use the example portfolio to compare repeated hand-written wrappers with a
-small explicit generation option. Keep context names visible at call sites.
-
 ### Should release builds make strict import validation the default?
 
 Strict validation catches stale wrappers before serving traffic. Warning mode

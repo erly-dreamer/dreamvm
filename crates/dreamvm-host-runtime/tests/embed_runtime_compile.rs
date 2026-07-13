@@ -23,12 +23,18 @@
 use std::path::PathBuf;
 
 use dreamvm_host_runtime::{Dream, DreamConfig, Node};
-use dreamvm_nif::OwnedTerm;
+use dreamvm_nif::{ImportError, OwnedTerm, beam_module};
 use dreamvm_term::Term;
 use erly_etf::Term as EtfTerm;
 use erly_genserver_core::{CallReply, CastReply, GenServer, InfoReply};
 use erly_node_substrate::GenCallEnvelope;
 use erly_symbols::Atom;
+
+#[beam_module("strict_config_import_probe")]
+mod strict_import {
+    #[import]
+    pub(super) fn value() -> i64;
+}
 
 fn exclusive_vm() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -346,4 +352,64 @@ fn compile_and_load_surfaces_compiler_errors() {
     );
 
     dream.stop();
+}
+
+#[test]
+fn dream_config_controls_breaking_import_reloads() {
+    let Some(otp) = otp_root() else {
+        eprintln!("SKIP: no OTP root");
+        return;
+    };
+    let _vm = exclusive_vm();
+    let erl_libs = otp.join("lib").to_string_lossy().into_owned();
+    let good = "-module(strict_config_import_probe).\n\
+                -export([value/0]).\n\
+                value() -> 1.\n";
+    let breaking = "-module(strict_config_import_probe).\n\
+                    -export([other/0]).\n\
+                    other() -> 2.\n";
+
+    let strict = Dream::start(
+        DreamConfig::new()
+            .erl_libs(erl_libs.clone())
+            .strict_imports(true),
+    )
+    .expect("strict embedded DREAM boots");
+    strict
+        .node()
+        .compile_and_load(good)
+        .expect("initial import target loads");
+    assert_eq!(
+        strict_import::value(strict.node()).expect("initial import works"),
+        1
+    );
+    let rejection = strict
+        .node()
+        .compile_and_load(breaking)
+        .expect_err("strict mode rejects a breaking reload");
+    assert!(
+        rejection.to_string().contains("native_imports"),
+        "the rejection should name the import policy: {rejection}"
+    );
+    assert_eq!(
+        strict_import::value(strict.node()).expect("the previous generation stays active"),
+        1
+    );
+    strict.stop();
+
+    let permissive = Dream::start(DreamConfig::new().erl_libs(erl_libs).strict_imports(false))
+        .expect("permissive embedded DREAM boots");
+    permissive
+        .node()
+        .compile_and_load(good)
+        .expect("initial import target loads");
+    permissive
+        .node()
+        .compile_and_load(breaking)
+        .expect("permissive mode accepts a breaking reload");
+    assert!(matches!(
+        strict_import::value(permissive.node()),
+        Err(ImportError::Undef { .. })
+    ));
+    permissive.stop();
 }

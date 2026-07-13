@@ -25,7 +25,7 @@
 //! - [`AppEnvHost`] -- the read seam a call CONTEXT implements (the C3 `Node`,
 //!   later an in-scheduler `Env` host): it reads `application:get_env(App, Key)`
 //!   and hands back the raw value term (or `None` for `undefined`). Kept
-//!   `Term`-typed and `#[doc(hidden)]` like [`super::imports::ImportHost`];
+//!   `Term`-typed and `#[doc(hidden)]` like the import host traits;
 //!   authors never name it.
 //! - The boot validation contract ([`validate_registered_app_env`]) -- the
 //!   `06-imports.md` boot-check shape, over an abstract oracle the caller
@@ -118,11 +118,10 @@ pub fn registered_app_env() -> impl Iterator<Item = &'static AppEnvRegistration>
 /// The read seam a native call CONTEXT implements so a generated accessor can
 /// read one `application:get_env(App, Key)` value.
 ///
-/// Implementor seam, `Term`-typed and `#[doc(hidden)]` like
-/// [`super::imports::ImportHost`]: a call context (the off-VM C3 `Node`, later
-/// an in-scheduler `Env` host) reads the application controller's live value and
-/// hands back the raw term, or `None` for `undefined`. Read-through by contract
-/// (see the module docs): every call reads the current value.
+/// Implementor seam, `Term`-typed and `#[doc(hidden)]` like the typed-import
+/// host traits: a call context reads the application controller's live value
+/// and hands back the raw term, or `None` for `undefined`. Read-through by
+/// contract (see the module docs): every call reads the current value.
 #[doc(hidden)]
 pub trait AppEnvHost {
     /// Read `application:get_env(app, key)`: the raw value term, or `None` when

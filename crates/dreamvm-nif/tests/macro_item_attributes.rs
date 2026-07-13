@@ -4,7 +4,7 @@
 
 use dreamvm_nif::__private::Term;
 use dreamvm_nif::app_env::{AppEnvError, AppEnvHost};
-use dreamvm_nif::imports::{BeamImportRegistration, ImportHost};
+use dreamvm_nif::imports::{BeamImportRegistration, BlockingImportHost};
 use dreamvm_nif::{ImportError, TermRef, app_env, beam_module, encode_to_term};
 
 /// Public typed calls into the test BEAM module.
@@ -25,7 +25,7 @@ pub mod config {
 
 struct Host;
 
-impl ImportHost for Host {
+impl BlockingImportHost for Host {
     fn invoke_import(
         &self,
         _registration: &BeamImportRegistration,
