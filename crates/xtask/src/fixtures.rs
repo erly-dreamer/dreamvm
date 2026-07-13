@@ -1,38 +1,29 @@
-//! `gen-fixtures` subcommand: recompile `.beam` fixtures from Erlang sources
-//! under `crates/dreamvm-test-fixtures/sources/` via the mise-pinned OTP
-//! toolchain and write provenance.
+//! Build, verify, and record the repository's committed `.beam` fixtures.
+//!
+//! Fixture generation uses the OTP version pinned in `mise.toml`. The cheap
+//! checks compare source hashes during normal development; the opt-in deep
+//! check recompiles fixtures and compares the resulting bytes.
 //!
 //! ## Provenance format
 //!
 //! `fixtures/.provenance.toml` records:
 //! - `otp_version`      -- the OTP version used to compile.
-//! - `compile_pipeline` -- a fingerprint of the erlc compile configuration
-//!   (the flags passed to erlc plus the environment variables scrubbed from
-//!   its subprocess). This catches the class of staleness where the SOURCE
-//!   bytes are unchanged but the committed `.beam` no longer matches what the
-//!   current pipeline would emit -- e.g. a compile-FLAG change (`+deterministic`
-//!   added) with no OTP-version bump. `otp_version`-matching alone does not
-//!   catch that; the pipeline fingerprint does. See [`compile_pipeline_fingerprint`].
+//! - `compile_pipeline` -- a fingerprint of the `erlc` flags and scrubbed
+//!   environment. A pipeline change invalidates bytes even when the source and
+//!   OTP version are unchanged. See [`compile_pipeline_fingerprint`].
 //! - `generated_at`     -- ISO-8601 UTC timestamp of last regeneration.
 //! - `git_commit`       -- HEAD SHA at generation time.
-//! - `[sources]`        -- per-file table: `stem.sha256` = hex SHA-256 of the
-//!   `.erl` source bytes. This lets the freshness check detect when a
-//!   source has been edited without re-running gen-fixtures.
+//! - `[sources]`        -- fixture stem to source SHA-256. This detects a
+//!   source edit that has not gone through fixture generation.
 //!
 //! ## Idempotency
 //!
 //! Provenance is rewritten (and `.erl` sources recompiled) only when a source
-//! sha256 (`.erl` or `.S`), the pinned OTP version, or the compile-pipeline
-//! fingerprint changes. The `git_commit`
-//! field is informational -- it is written alongside `generated_at` on any
-//! rewrite but does NOT trigger a rewrite by itself. This is the fix for the
-//! "recurring unrelated-fixture churn" bug: any new commit to the repo would
-//! previously cause a provenance-only rewrite on the next `gen-fixtures` run
-//! (commit_changed was in the provenance_stale guard), dirtying every provenance
-//! file even when no source or OTP version changed. Running `gen-fixtures` on a
-//! clean tree with no source, OTP, or pipeline changes produces zero git diff.
-//! An OTP pin bump triggers both recompilation and a fresh provenance write
-//! (BC F-0001). A compile-flag change does the same (BC F-0002).
+//! SHA-256 (`.erl` or `.S`), the pinned OTP version, or the compile-pipeline
+//! fingerprint changes. `git_commit` is informational and does not trigger a
+//! rewrite. Running `gen-fixtures` on a clean tree with no source, OTP, or
+//! pipeline changes therefore leaves the worktree unchanged. An OTP pin or
+//! compile-pipeline change recompiles the fixtures and updates provenance.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -136,8 +127,8 @@ fn gen_one_location(
         .map_err(|e| format!("creating fixtures dir {}: {e}", loc.fixtures_dir.display()))?;
 
     // Walk sources/ and classify by extension. `.erl` sources are compiled;
-    // `.S` (hand-crafted assembly) sources are NOT compiled here (their `.beam`
-    // is committed pre-built) but DO carry provenance so a `.S` edit is caught.
+    // `.S` assembly sources are not compiled here because their `.beam` files
+    // are committed separately. They still carry provenance so edits are caught.
     let entries = std::fs::read_dir(&loc.sources_dir)
         .map_err(|e| format!("reading sources dir {}: {e}", loc.sources_dir.display()))?;
 
@@ -151,17 +142,15 @@ fn gen_one_location(
             Some("erl") => erl_sources.push(path),
             Some("S") => asm_sources.push(path),
             Some("ex") => {
-                // v0.2+: Elixir sources are reserved; skip at v0.1.
                 eprintln!(
-                    "gen-fixtures [{label}]: skipping {} (Elixir support is v0.2+)",
+                    "gen-fixtures [{label}]: skipping {} (Elixir fixture compilation is unsupported)",
                     path.display(),
                     label = loc.label
                 );
             }
             Some("gleam") => {
-                // v0.3+: Gleam sources are reserved; skip at v0.1.
                 eprintln!(
-                    "gen-fixtures [{label}]: skipping {} (Gleam support is v0.3+)",
+                    "gen-fixtures [{label}]: skipping {} (Gleam fixture compilation is unsupported)",
                     path.display(),
                     label = loc.label
                 );
@@ -181,8 +170,8 @@ fn gen_one_location(
         ));
     }
 
-    // Compute sha256 for each provenance-bearing source BEFORE compiling. Used
-    // in provenance; also enables idempotency checks (post-mortem #T + #16).
+    // Compute each provenance-bearing source hash before compiling. Besides
+    // recording provenance, this lets an unchanged run skip compilation.
     // Provenance covers `.erl` plus `.S` assembly sources that have a committed
     // `.beam`; a `.S` source with no matching `.beam` is not recorded (matches
     // refresh-fixture-provenance). When both `.erl` and `.S` exist for a stem,
@@ -225,11 +214,11 @@ fn gen_one_location(
         source_hashes.push((stem, sha256_hex));
     }
 
-    // Escript-generated fixtures (committed pre-built .beam, NOT recompiled
-    // here -- see read_escript_fixtures): record the combined hash of each
+    // Escript-generated fixtures are committed prebuilt and are not recompiled
+    // here. Record the combined hash of each
     // recipe's inputs so an edit to the .escript or a base .erl is caught, and
     // so the provenance rewrite below carries the entries forward rather than
-    // dropping them (which would re-trip "MISSING PROVENANCE"). gen-fixtures
+    // dropping them and reporting missing provenance. `gen-fixtures`
     // never runs erlc on these, so the special opcodes in the .beam survive.
     for (stem, recipe_dir) in read_escript_fixtures(&loc.fixtures_dir)? {
         let beam_path = loc.fixtures_dir.join(format!("{stem}.beam"));
@@ -250,14 +239,9 @@ fn gen_one_location(
 
     let hashes_changed = source_hashes_changed(&existing_hashes, &source_hashes);
 
-    // Provenance is rewritten when source hashes or the pinned OTP version
-    // changes. The git_commit field is INFORMATIONAL only -- it is updated
-    // whenever a rewrite happens for another reason, but it does NOT trigger
-    // a rewrite by itself. Using commit_changed as a trigger caused every
-    // new commit to the repo to dirty all provenance files even when no source
-    // or OTP version changed (the original "recurring unrelated-fixture churn"
-    // bug). BC F-0001 required provenance to stay fresh on OTP bumps, which
-    // otp_changed still handles correctly.
+    // The commit is recorded whenever another input triggers a rewrite, but it
+    // is not itself an input. Otherwise every unrelated commit would dirty all
+    // provenance files on the next fixture command.
     let recorded_otp = read_otp_version_from_provenance(&provenance_path);
     let current_commit = current_git_commit(workspace_root)?;
 
@@ -288,7 +272,7 @@ fn gen_one_location(
     if need_compile {
         // Recompile every .erl source because either the OTP compiler changed
         // (otp_changed) or at least one source hash changed. When sources are
-        // identical and OTP is unchanged we skip compilation entirely, which
+        // identical and OTP is unchanged, skip compilation entirely, which
         // makes a no-op gen-fixtures run produce zero git diff.
         for source in &erl_sources {
             let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("?");
@@ -322,7 +306,6 @@ fn gen_one_location(
              # .beam (unchanged source, changed pipeline) is caught without recompiling.\n\
              # [sources] records the SHA-256 of each .erl / .S source file so that\n\
              # stale .beam files can be detected without re-running the OTP compiler.\n\
-             # Post-mortem items #T + #16.\n\
              \n\
              otp_version      = \"{otp_version}\"\n\
              compile_pipeline = \"{pipeline_fingerprint}\"\n\
@@ -359,11 +342,8 @@ fn gen_one_location(
 
 /// Compute the SHA-256 of a file's bytes and return it as a lowercase hex string.
 ///
-/// OTP source hashes are used in `.provenance.toml` to detect stale `.beam`
-/// files without re-running the OTP compiler. Uses `sha2::Sha256` from the
-/// RustCrypto project (same dep as `dreamvm-bif-crypto`).
-///
-/// Post-mortem #T: "add sha256 of every .erl next to its .beam".
+/// Source hashes in `.provenance.toml` detect stale `.beam` files without
+/// running the OTP compiler.
 pub fn sha256_of_file(path: &Path) -> Result<String, String> {
     let bytes =
         std::fs::read(path).map_err(|e| format!("reading {} for sha256: {e}", path.display()))?;
@@ -419,10 +399,9 @@ pub fn read_existing_source_hashes(provenance_path: &Path) -> HashMap<String, St
 ///
 /// ## What it checks
 ///
-/// For each entry in `.provenance.toml [sources]`:
-/// 1. Locate the corresponding `.erl` (or `.S`) file in `sources/`.
-/// 2. Recompute its sha256.
-/// 3. Compare against the recorded hash.
+/// For each entry in `.provenance.toml [sources]`, the command locates the
+/// corresponding `.erl` or `.S` file, recomputes its SHA-256, and compares it
+/// with the recorded hash.
 ///
 /// Escript-generated stems (listed in `.escript-fixtures.toml`) have no
 /// `{stem}.erl`/`{stem}.S` in `sources/`; their recorded hash is the combined
@@ -432,7 +411,7 @@ pub fn read_existing_source_hashes(provenance_path: &Path) -> HashMap<String, St
 /// Mismatches are reported as errors. Missing source files (e.g. a provenance
 /// entry for a fixture whose `.erl` was deleted) are also flagged.
 ///
-/// ## What it does NOT do
+/// ## Scope
 ///
 /// Does not recompile, does not regenerate `.beam` files, does not modify
 /// `.provenance.toml`. Read-only by design so it is safe to run in CI.

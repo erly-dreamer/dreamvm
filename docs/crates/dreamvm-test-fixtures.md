@@ -114,8 +114,8 @@ Behaviour:
   fixture locations under other crates that the task knows about).
 - For each `.erl`: runs the mise-pinned `erlc` with `+deterministic`, after
   removing Erlang compiler flags inherited from the developer's environment.
-- `.S` (hand-written BEAM assembly) sources are NOT recompiled here --
-  their `.beam` is committed pre-built -- but they DO carry provenance
+- `.S` (hand-written BEAM assembly) sources are not recompiled here.
+  Their `.beam` is committed prebuilt, but they carry provenance
   so an edit to a `.S` source is still caught by the freshness gate.
 - `.ex` / `.gleam` sources are recognised but skipped with a warning;
   no Elixir or Gleam compilation path is wired yet (see Deferred).

@@ -4,8 +4,6 @@
 # .beam (unchanged source, changed pipeline) is caught without recompiling.
 # [sources] records the SHA-256 of each .erl / .S source file so that
 # stale .beam files can be detected without re-running the OTP compiler.
-# Post-mortem items #T + #16.
-
 otp_version      = "29.0.1"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
 generated_at     = "2026-07-13T19:17:22Z"
