@@ -5215,6 +5215,12 @@ impl Scheduler {
                     proc.set_fiber_park(FiberPark::Deliver(outcome));
                 }
             }
+            Desire::Unlink { target } => {
+                let _ = self.table.unlink(pid, &target);
+                if let Some(proc) = self.table.get_mut(pid) {
+                    proc.set_fiber_park(FiberPark::Deliver(FiberDeliver::EffectDone));
+                }
+            }
             Desire::Monitor { target, ref_ } => {
                 if self.table.monitor(pid, &target, ref_.clone()).is_none() {
                     self.table.deliver_immediate_pid_down(pid, &ref_, &target);

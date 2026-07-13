@@ -13,10 +13,11 @@
 //! direct process-table access: each effect method records a [`Desire`] and
 //! yields, then the scheduler performs the effect while it owns the process.
 //! The current surface provides [`self_pid`](Fiber::self_pid),
-//! [`send`](Fiber::send), [`link`](Fiber::link),
-//! [`monitor`](Fiber::monitor), [`demonitor`](Fiber::demonitor), [`call`](Fiber::call),
-//! [`multi_call`](Fiber::multi_call), and [`pg_monitor`](Fiber::pg_monitor).
-//! Eval, unlink, remote standalone lifecycle effects, and native timer methods
+//! [`send`](Fiber::send), [`link`](Fiber::link), [`unlink`](Fiber::unlink),
+//! [`monitor`](Fiber::monitor), [`demonitor`](Fiber::demonitor),
+//! [`call`](Fiber::call), [`multi_call`](Fiber::multi_call), and
+//! [`pg_monitor`](Fiber::pg_monitor).
+//! Eval, remote standalone lifecycle effects, and native timer methods
 //! are not implemented yet; `docs/rust-interop/known-issues.md` tracks that gap. A
 //! fiber replies through a captured `Node` with `ReplyTo::reply_via` today.
 //!
@@ -349,6 +350,23 @@ impl<'y> Fiber<'y> {
             Resume::EffectDone => Ok(()),
             Resume::EffectNoProcess => Err(ProcessEffectError::NoProcess),
             other => unreachable!("link resumed with {other:?}"),
+        }
+    }
+
+    /// Remove a link to a local process.
+    ///
+    /// Like BEAM's `unlink/1`, this is idempotent: an absent link or a target
+    /// that has already exited still succeeds.
+    pub fn unlink(&mut self, target: Pid) -> Result<(), ProcessEffectError> {
+        let own = self.self_pid();
+        if target.node() != own.node() {
+            return Err(ProcessEffectError::RemoteUnsupported);
+        }
+        channel::record_desire(Desire::Unlink { target });
+        self.yielder.suspend(());
+        match channel::take_resume() {
+            Resume::EffectDone => Ok(()),
+            other => unreachable!("unlink resumed with {other:?}"),
         }
     }
 

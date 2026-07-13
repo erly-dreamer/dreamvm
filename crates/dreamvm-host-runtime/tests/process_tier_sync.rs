@@ -391,6 +391,54 @@ fn fiber_context_links_monitors_and_demonitors_live_processes() {
     drop(vm);
 }
 
+#[test]
+fn fiber_context_unlink_is_idempotent_and_stops_exit_delivery() {
+    let vm = booted_vm();
+    let node = vm.node().clone();
+    let (release_tx, release_rx) = channel::<()>();
+    let target = node
+        .spawn_process(ProcessSpec::thread(
+            atom("fiber_unlink_target"),
+            move |mut ctx| {
+                ctx.ready();
+                release_rx.recv().ok();
+                Err(ExitReason::shutdown("unlinked".to_owned()))
+            },
+        ))
+        .expect("spawn unlink target");
+
+    let target_pid = target.pid().clone();
+    let absent = erly_symbols::Pid::new(atom(NODE), u32::MAX - 13, 0, 0);
+    let (armed_tx, armed_rx) = channel();
+    let (done_tx, done_rx) = channel();
+    let observer = ProcessSpec::fiber(atom("fiber_unlink_observer"), move |fiber| {
+        fiber.link(target_pid.clone()).expect("link target");
+        fiber.unlink(target_pid).expect("unlink target");
+        fiber
+            .unlink(absent)
+            .expect("unlinking a missing local pid is idempotent");
+        armed_tx.send(()).expect("report unlink complete");
+
+        assert!(
+            fiber.recv_for::<i64>(Deadline::ms(200)).is_err(),
+            "the unlinked exit must not be delivered"
+        );
+        done_tx.send(()).expect("report quiet mailbox");
+        Ok(())
+    })
+    .trap_exit(true);
+    node.spawn_process(observer).expect("spawn unlink observer");
+
+    armed_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("observer unlinked before target exit");
+    release_tx.send(()).expect("release unlinked target");
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("observer saw no linked exit");
+    drop(vm);
+}
+
 // ===========================================================================
 // A fiber name collision fails the spawn loudly (the OTP {already_started, Pid}
 // posture), BEFORE depositing a second fiber.

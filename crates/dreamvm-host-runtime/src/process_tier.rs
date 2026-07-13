@@ -242,6 +242,30 @@ impl AsyncCtx {
         }
     }
 
+    /// Remove a link to a local process.
+    ///
+    /// Like BEAM's `unlink/1`, this is idempotent: an absent link or a target
+    /// that has already exited still succeeds.
+    pub async fn unlink(&mut self, target: ErlPid) -> Result<(), ProcessEffectError> {
+        if target.node() != self.pid.node() {
+            return Err(ProcessEffectError::RemoteUnsupported);
+        }
+        let (ack, rx) = ProcessEffectAck::channel();
+        self.host_op_tx
+            .send(HostOp::Unlink {
+                from: self.pid.clone(),
+                to: target,
+                ack: Some(ack),
+            })
+            .map_err(|_| ProcessEffectError::RuntimeStopped)?;
+        match rx.await.map_err(|_| ProcessEffectError::RuntimeStopped)?? {
+            ProcessEffectOutcome::Done => Ok(()),
+            ProcessEffectOutcome::Demonitored(_) => {
+                unreachable!("unlink returned demonitor result")
+            }
+        }
+    }
+
     /// Monitor a local process. A dead target still returns a handle and queues
     /// an immediate `Delivery::Down` with reason `noproc`, matching BEAM.
     pub async fn monitor(&mut self, target: ErlPid) -> Result<ProcessMonitor, ProcessEffectError> {
@@ -367,6 +391,33 @@ impl ThreadCtx {
         {
             ProcessEffectOutcome::Done => Ok(()),
             ProcessEffectOutcome::Demonitored(_) => unreachable!("link returned demonitor result"),
+        }
+    }
+
+    /// Remove a link to a local process.
+    ///
+    /// Like BEAM's `unlink/1`, this is idempotent: an absent link or a target
+    /// that has already exited still succeeds.
+    pub fn unlink(&mut self, target: ErlPid) -> Result<(), ProcessEffectError> {
+        if target.node() != self.pid.node() {
+            return Err(ProcessEffectError::RemoteUnsupported);
+        }
+        let (ack, rx) = ProcessEffectAck::channel();
+        self.host_op_tx
+            .send(HostOp::Unlink {
+                from: self.pid.clone(),
+                to: target,
+                ack: Some(ack),
+            })
+            .map_err(|_| ProcessEffectError::RuntimeStopped)?;
+        match rx
+            .blocking_recv()
+            .map_err(|_| ProcessEffectError::RuntimeStopped)??
+        {
+            ProcessEffectOutcome::Done => Ok(()),
+            ProcessEffectOutcome::Demonitored(_) => {
+                unreachable!("unlink returned demonitor result")
+            }
         }
     }
 
@@ -629,10 +680,10 @@ impl ProcessSpec<crate::home::Fiber> {
     /// [`link_to_parent`](Self::link_to_parent), [`trap_exit`](Self::trap_exit),
     /// [`init_timeout`](Self::init_timeout).
     ///
-    /// The [`Fiber`] handle also provides pid, send, call, link, monitor, and
-    /// demonitor operations. Reply to a captured call with `ReplyTo::reply_via`
-    /// and a [`Node`](crate::Node). Eval, unlink, native timers, and node
-    /// monitoring are not available from a fiber.
+    /// The [`Fiber`] handle also provides pid, send, call, link, unlink,
+    /// monitor, and demonitor operations. Reply to a captured call with
+    /// `ReplyTo::reply_via` and a [`Node`](crate::Node). Eval, native timers,
+    /// and node monitoring are not available from a fiber.
     pub fn fiber<F>(name: Atom, body: F) -> Self
     where
         F: for<'y> FnOnce(&mut Fiber<'y>) -> Result<(), ExitReason> + Send + 'static,

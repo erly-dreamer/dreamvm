@@ -305,7 +305,7 @@ homes' blocking-looking style:
 
 ```rust,ignore
 let monitor = ctx.monitor(worker_pid.clone()).await?;
-ctx.link(worker_pid).await?;
+ctx.link(worker_pid.clone()).await?;
 
 match ctx.recv::<Message>().await {
     Some(Delivery::Down { mref, reason, .. }) if mref == *monitor.reference() => {
@@ -313,17 +313,20 @@ match ctx.recv::<Message>().await {
     }
     _ => {}
 }
+
+ctx.unlink(worker_pid).await?;
 ```
 
 Linking a missing pid returns `ProcessEffectError::NoProcess`. Monitoring one
 still returns a `ProcessMonitor`, followed by the BEAM-compatible immediate
-`Delivery::Down` with reason `noproc`. `demonitor(&monitor)` is idempotent and
-returns whether the monitor was active. It does not flush an already queued
-`DOWN`.
+`Delivery::Down` with reason `noproc`. Unlinking an absent link or a peer that
+has already exited succeeds, matching BEAM's `unlink/1`. `demonitor(&monitor)`
+is idempotent and returns whether the monitor was active. It does not flush an
+already queued `DOWN`.
 
 These standalone operations currently accept local pids only. Remote targets
-return `ProcessEffectError::RemoteUnsupported`; `unlink` is not exposed yet.
-Fiber calls continue to own and clean up their private call monitor.
+return `ProcessEffectError::RemoteUnsupported`. Fiber calls continue to own and
+clean up their private call monitor.
 
 For supervision, restart policy, and exit reasons, continue with
 [Lifecycle and supervision](05-lifecycle.md).

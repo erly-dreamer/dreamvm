@@ -767,6 +767,14 @@ impl ProcessKernel {
                                 .resume = resume;
                             NativeFiberPark::Ready
                         }
+                        Desire::Unlink { target } => {
+                            let _ = self.table.unlink(&pid, &target);
+                            self.fibers
+                                .get_mut(&pid)
+                                .expect("pending fiber exists")
+                                .resume = Resume::EffectDone;
+                            NativeFiberPark::Ready
+                        }
                         Desire::Monitor { target, ref_ } => {
                             if self.table.monitor(&pid, &target, ref_.clone()).is_none() {
                                 self.table.deliver_immediate_pid_down(&pid, &ref_, &target);

@@ -119,6 +119,12 @@ pub enum Desire {
         /// The local peer pid.
         target: ErlPid,
     },
+    /// Remove a link to a local pid. This is idempotent when the link or peer
+    /// no longer exists.
+    Unlink {
+        /// The local peer pid.
+        target: ErlPid,
+    },
     /// Establish a process monitor under an already-minted ref.
     Monitor {
         /// The local target pid.

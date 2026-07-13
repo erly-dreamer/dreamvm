@@ -21,6 +21,8 @@ use erly_symbols::Atom;
 
 #[cfg(feature = "beam")]
 const NODE: &str = "dream@127.0.0.1";
+#[cfg(not(feature = "beam"))]
+const NODE: &str = "nonode@nohost";
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid atom")
@@ -149,6 +151,57 @@ fn thread_context_can_link_to_a_live_process() {
     exit_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("thread observer receives linked exit");
+    drop(vm);
+}
+
+#[test]
+fn thread_context_unlink_is_idempotent_and_stops_exit_delivery() {
+    let vm = vm_with_ceiling(4);
+    let node = vm.node().clone();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let target = node
+        .spawn_process(ProcessSpec::thread(
+            atom("thread_unlink_target"),
+            move |mut ctx| {
+                ctx.ready();
+                release_rx.recv().ok();
+                Err(ExitReason::shutdown("unlinked".to_owned()))
+            },
+        ))
+        .expect("spawn unlink target");
+
+    let target_pid = target.pid().clone();
+    let absent = erly_symbols::Pid::new(atom(NODE), u32::MAX - 12, 0, 0);
+    let (armed_tx, armed_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let observer = ProcessSpec::thread(atom("thread_unlink_observer"), move |mut ctx| {
+        ctx.link(target_pid.clone()).expect("link target");
+        ctx.unlink(target_pid).expect("unlink target");
+        ctx.unlink(absent)
+            .expect("unlinking a missing local pid is idempotent");
+        ctx.ready();
+        armed_tx.send(()).expect("report unlink complete");
+
+        assert!(
+            matches!(
+                ctx.recv_timeout::<i64>(Duration::from_millis(200)),
+                Err(RecvTimeout::Timeout)
+            ),
+            "the unlinked exit must not be delivered"
+        );
+        done_tx.send(()).expect("report quiet mailbox");
+        Ok(())
+    })
+    .trap_exit(true);
+    node.spawn_process(observer).expect("spawn unlink observer");
+
+    armed_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("observer unlinked before target exit");
+    release_tx.send(()).expect("release unlinked target");
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("observer saw no linked exit");
     drop(vm);
 }
 

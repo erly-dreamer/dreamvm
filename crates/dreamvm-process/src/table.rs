@@ -5412,25 +5412,29 @@ impl ProcessTable {
         }
     }
 
-    /// Remove the bidirectional link between two processes.
+    /// Remove the link between `a` and `b`.
     ///
-    /// Idempotent: if the processes are not linked, this is a no-op.
+    /// Idempotent for a live `a`: if `b` is gone or the processes are not
+    /// linked, this still clears any stale half-link held by `a` and returns
+    /// `true`. Returns `false` only when `a` itself no longer exists.
     pub fn unlink(&mut self, a: &ErlPid, b: &ErlPid) -> bool {
-        if !self.processes.contains_key(a) || !self.processes.contains_key(b) {
-            return false;
-        }
         let a_pid = a.clone();
         let b_pid = b.clone();
-        if let Some(mut proc_a) = self.processes.remove(&a_pid) {
-            if let Some(proc_b) = self.processes.get_mut(&b_pid) {
-                proc_a.rare_mut().links.remove(&b_pid);
-                proc_b.rare_mut().links.remove(&a_pid);
-                // Clear EEP-76 priority-link marks with the link (both halves).
-                proc_a.rare_mut().priority_links.remove(&b_pid);
-                proc_b.rare_mut().priority_links.remove(&a_pid);
-            }
-            self.processes.insert(a_pid, proc_a);
+        let Some(mut proc_a) = self.processes.remove(&a_pid) else {
+            return false;
+        };
+
+        proc_a.rare_mut().links.remove(&b_pid);
+        proc_a.rare_mut().priority_links.remove(&b_pid);
+        proc_a.rare_mut().links_unlinking.remove(&b_pid);
+        if let Some(proc_b) = self.processes.get_mut(&b_pid)
+            && let Some(rare) = proc_b.rare_opt_mut()
+        {
+            rare.links.remove(&a_pid);
+            rare.priority_links.remove(&a_pid);
+            rare.links_unlinking.remove(&a_pid);
         }
+        self.processes.insert(a_pid, proc_a);
         true
     }
 
@@ -8941,6 +8945,30 @@ mod tests {
                 .unwrap()
                 .rare_opt()
                 .is_none_or(|r| r.links.is_empty())
+        );
+    }
+
+    #[test]
+    fn table_unlink_is_idempotent_after_the_peer_is_gone() {
+        let mut t = table();
+        let process = t.spawn(SpawnOpts::default());
+        let gone = ErlPid::new(t.local_node().clone(), u32::MAX - 1, 0, 0);
+        t.get_mut(&process)
+            .expect("process exists")
+            .rare_mut()
+            .links
+            .insert(gone.clone());
+
+        assert!(
+            t.unlink(&process, &gone),
+            "a live caller can always finish unlinking a local pid"
+        );
+        assert!(
+            t.get(&process)
+                .expect("process remains alive")
+                .rare_opt()
+                .is_none_or(|rare| !rare.links.contains(&gone)),
+            "the caller must not retain a stale half-link"
         );
     }
 

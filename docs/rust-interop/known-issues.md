@@ -100,8 +100,8 @@ Owner: callback-to-BEAM effects in the
 
 ### The process-home effect surfaces are incomplete
 
-All three process homes provide local-pid `link`, `monitor`, and `demonitor`.
-They do not yet expose `unlink`, remote standalone lifecycle effects, eval,
+All three process homes provide local-pid `link`, `unlink`, `monitor`, and
+`demonitor`. They do not yet expose remote standalone lifecycle effects, eval,
 node monitoring, or native timer verbs. Async and thread contexts otherwise
 expose self and receive and use a captured `Node` for calls and replies. Fibers
 also provide sleep, send, call, multi-call, and PG monitoring.

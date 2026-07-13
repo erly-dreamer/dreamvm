@@ -357,6 +357,55 @@ fn async_context_reports_dead_link_and_delivers_dead_monitor_down() {
 }
 
 #[test]
+fn async_context_unlink_is_idempotent_and_stops_exit_delivery() {
+    let vm = booted_vm();
+    let node = vm.node().clone();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let target = node
+        .spawn_process(ProcessSpec::async_task(
+            atom("async_unlink_target"),
+            move |mut ctx| async move {
+                ctx.ready();
+                let _ = release_rx.await;
+                Err(ExitReason::shutdown("unlinked".to_owned()))
+            },
+        ))
+        .expect("spawn unlink target");
+
+    let target_pid = target.pid().clone();
+    let absent = erly_symbols::Pid::new(atom(NODE), u32::MAX - 11, 0, 0);
+    let (armed_tx, armed_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let observer =
+        ProcessSpec::async_task(atom("async_unlink_observer"), move |mut ctx| async move {
+            ctx.link(target_pid.clone()).await.expect("link target");
+            ctx.unlink(target_pid).await.expect("unlink target");
+            ctx.unlink(absent)
+                .await
+                .expect("unlinking a missing local pid is idempotent");
+            ctx.ready();
+            armed_tx.send(()).expect("report unlink complete");
+
+            let received =
+                tokio::time::timeout(Duration::from_millis(200), ctx.recv::<i64>()).await;
+            assert!(received.is_err(), "the unlinked exit must not be delivered");
+            done_tx.send(()).expect("report quiet mailbox");
+            Ok(())
+        })
+        .trap_exit(true);
+    node.spawn_process(observer).expect("spawn unlink observer");
+
+    armed_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("observer unlinked before target exit");
+    release_tx.send(()).expect("release unlinked target");
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("observer saw no linked exit");
+    drop(vm);
+}
+
+#[test]
 fn finite_init_timeout_kills_the_pid_and_reports_timeout() {
     let vm = booted_vm();
     let node = vm.node().clone();

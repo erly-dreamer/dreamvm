@@ -195,7 +195,10 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
         self.proc.link(&mut *self.ctx, target)
     }
 
-    /// Remove the link to `target`. Returns whether one existed.
+    /// Remove the link to `target`.
+    ///
+    /// The operation is idempotent for a live caller, matching `unlink/1`.
+    /// The return value reports whether the caller could perform the effect.
     #[inline]
     pub fn unlink(&mut self, target: &Pid) -> bool {
         self.proc.unlink(&mut *self.ctx, target)
