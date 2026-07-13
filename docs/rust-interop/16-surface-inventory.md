@@ -43,13 +43,13 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_native:get_state/1` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_native:get_state/2` | `experimental` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface -- `dreamvm-native` (154 items, 12 modules)
+## The Rust SDK surface -- `dreamvm-native` (130 items, 11 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
 macro plumbing is not part of this inventory.
 
-`use dreamvm_native::prelude::*` names the 121 items from
+`use dreamvm_native::prelude::*` names the 130 items from
 non-internal modules below. Internal modules remain available through
 explicit imports. The inventory check requires the prelude and the union of
 non-internal modules to match.
@@ -137,7 +137,7 @@ non-internal modules to match.
 | `RuntimeProfile` | `dreamvm-host-runtime` |
 | `ShutdownOutcome` | `dreamvm-host-runtime` |
 
-### `dreamvm_native::process` -- tier `experimental` (52 items)
+### `dreamvm_native::process` -- tier `experimental` (61 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -145,9 +145,12 @@ non-internal modules to match.
 | `Atom` | `erly-symbols` |
 | `AutoShutdown` | `dreamvm-host-runtime` |
 | `CallError` | `dreamvm-host-runtime` |
+| `CallReply` | `erly-genserver-core` |
+| `CastReply` | `erly-genserver-core` |
 | `Child` | `dreamvm-host-runtime` |
 | `ChildType` | `dreamvm-host-runtime` |
 | `CompileError` | `dreamvm-host-runtime` |
+| `ContinueReply` | `erly-genserver-core` |
 | `Deadline` | `dreamvm-fiber` |
 | `EtfTerm` | `erly-etf` |
 | `EvalDispatchError` | `dreamvm-host-runtime` |
@@ -158,8 +161,11 @@ non-internal modules to match.
 | `FiberCallError` | `dreamvm-fiber` |
 | `FiberRecvTimeout` | `dreamvm-fiber` |
 | `FiberUnroutableDest` | `dreamvm-fiber` |
+| `GenCallEnvelope` | `erly-node-substrate` |
+| `GenServer` | `erly-genserver-core` |
 | `HandleCall` | `dreamvm-host-runtime` |
 | `HibernateAfter` | `dreamvm-host-runtime` |
+| `InfoReply` | `erly-genserver-core` |
 | `IntoNodeDest` | `dreamvm-host-runtime` |
 | `Modules` | `dreamvm-host-runtime` |
 | `NativeFiber` | `dreamvm-host-runtime` |
@@ -184,7 +190,10 @@ non-internal modules to match.
 | `SpawnProcessError` | `dreamvm-host-runtime` |
 | `SpecError` | `dreamvm-host-runtime` |
 | `SupervisorSpec` | `dreamvm-host-runtime` |
+| `SysReply` | `erly-genserver-core` |
+| `SystemMessage` | `erly-genserver-core` |
 | `ThreadCtx` | `dreamvm-host-runtime` |
+| `Timeout` | `erly-genserver-core` |
 | `TypedAction` | `dreamvm-host-runtime` |
 | `TypedCallReply` | `dreamvm-host-runtime` |
 | `TypedDeferredReply` | `dreamvm-host-runtime` |
@@ -193,44 +202,6 @@ non-internal modules to match.
 | `calls` | `dreamvm-host-runtime` |
 | `register_native_fiber` | `dreamvm-host-runtime` |
 | `register_native_typed_gen_server` | `dreamvm-host-runtime` |
-
-### `dreamvm_native::host` -- tier `internal` (33 items)
-
-| Item | Owning subsystem |
-| --- | --- |
-| `AutoShutdown` | `dreamvm-host-runtime` |
-| `CallReply` | `erly-genserver-core` |
-| `CastReply` | `erly-genserver-core` |
-| `Child` | `dreamvm-host-runtime` |
-| `ChildFactory` | `dreamvm-host-runtime` |
-| `ChildSpawnError` | `dreamvm-sched` |
-| `ChildSpec` | `erly-supervisor-host-core` |
-| `ChildType` | `dreamvm-host-runtime` |
-| `ContinueReply` | `erly-genserver-core` |
-| `GenCallEnvelope` | `erly-node-substrate` |
-| `GenServer` | `erly-genserver-core` |
-| `GenServerError` | `erly-genserver-core` |
-| `Hibernate` | `dreamvm-host-runtime` |
-| `HibernateAfter` | `dreamvm-host-runtime` |
-| `InfoReply` | `erly-genserver-core` |
-| `Modules` | `dreamvm-host-runtime` |
-| `RestartType` | `dreamvm-host-runtime` |
-| `Scheduler` | `dreamvm-sched` |
-| `Shutdown` | `dreamvm-host-runtime` |
-| `SpecError` | `dreamvm-host-runtime` |
-| `SupervisedChildSpec` | `dreamvm-host-runtime` |
-| `SupervisorSpec` | `dreamvm-host-runtime` |
-| `SysReply` | `erly-genserver-core` |
-| `SystemMessage` | `erly-genserver-core` |
-| `Timeout` | `erly-genserver-core` |
-| `TimeoutTimer` | `erly-genserver-core` |
-| `TimerVerdict` | `erly-genserver-core` |
-| `register_native_gen_server` | `dreamvm-host-runtime` |
-| `spawn_gen_server` | `dreamvm-host-runtime` |
-| `spawn_hibernating_gen_server` | `dreamvm-host-runtime` |
-| `spawn_hibernating_typed_gen_server` | `dreamvm-host-runtime` |
-| `spawn_supervisor` | `dreamvm-host-runtime` |
-| `spawn_typed_gen_server` | `dreamvm-host-runtime` |
 
 ### `dreamvm_native::imports` -- tier `experimental` (3 items)
 

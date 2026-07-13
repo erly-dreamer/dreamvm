@@ -2,9 +2,8 @@
 //!
 //! Two proofs:
 //!
-//! 1. `author_surface` names the ordinary application surface using only
-//!    `dreamvm_native::prelude`. `raw_surface` separately proves the explicit
-//!    scheduler-level namespace is complete.
+//! 1. `author_surface` names the application surface, including raw ETF
+//!    gen_server callbacks, using only `dreamvm_native::prelude`.
 //!
 //! 2. `end_to_end` spawns typed, raw, and async services through `Node` and
 //!    calls them with `Node::call_blocking`.
@@ -94,6 +93,15 @@ mod author_surface {
     type NamesTypedCallReply<R> = TypedCallReply<R>;
     type NamesTypedDeferredReply<R> = TypedDeferredReply<R>;
     type NamesTypedAction = TypedAction;
+    fn names_raw_gen_server<T: GenServer>() {}
+    type NamesCallReply<S> = CallReply<S>;
+    type NamesCastReply<S> = CastReply<S>;
+    type NamesInfoReply<S> = InfoReply<S>;
+    type NamesContinueReply<S> = ContinueReply<S>;
+    type NamesSysReply<S> = SysReply<S>;
+    type NamesSystemMessage = SystemMessage;
+    type NamesTimeout = Timeout;
+    type NamesGenCallEnvelope = GenCallEnvelope;
     type NamesEtfTerm = EtfTerm;
     type NamesAtom = Atom;
     type NamesPid = Pid;
@@ -163,50 +171,11 @@ mod author_surface {
     type NamesIntrospectionError = IntrospectionError;
 }
 
-// Low-level host integration remains complete, but requires an explicit import
-// instead of arriving through the ordinary author prelude.
-mod raw_surface {
-    #![allow(dead_code, unused_imports, type_alias_bounds)]
-
-    use dreamvm_native::host::*;
-
-    type NamesGenServerError<E> = GenServerError<E>;
-    type NamesCallReply<S> = CallReply<S>;
-    type NamesCastReply<S> = CastReply<S>;
-    type NamesInfoReply<S> = InfoReply<S>;
-    type NamesContinueReply<S> = ContinueReply<S>;
-    type NamesSysReply<S> = SysReply<S>;
-    type NamesTimeout = Timeout;
-    type NamesTimeoutTimer = TimeoutTimer;
-    type NamesTimerVerdict = TimerVerdict;
-    type NamesSystemMessage = SystemMessage;
-    type NamesGenCallEnvelope = GenCallEnvelope;
-    type NamesScheduler = Scheduler;
-    type NamesChildSpec = ChildSpec;
-    type NamesRestartType = RestartType;
-    type NamesShutdown = Shutdown;
-    type NamesChildType = ChildType;
-    type NamesModules = Modules;
-    type NamesAutoShutdown = AutoShutdown;
-    type NamesChildFactory = ChildFactory;
-    type NamesChildSpawnError = ChildSpawnError;
-    type NamesSupervisedChildSpec = SupervisedChildSpec;
-    type NamesSupervisorSpec = SupervisorSpec;
-
-    fn names_spawn_entry_points() {
-        let _sup = spawn_supervisor;
-        let _gs = spawn_gen_server::<super::end_to_end::Counter>;
-        let _tgs = spawn_typed_gen_server::<super::end_to_end::TypedCounter>;
-    }
-}
-
 // ===========================================================================
 // Proof 2: define + spawn + call a gen_server, author code prelude-only.
 // ===========================================================================
 mod end_to_end {
-    // Typed services use the ordinary prelude. The raw callback proof opts in
-    // to the scheduler-level namespace explicitly.
-    use dreamvm_native::host::*;
+    // Typed and raw ETF callbacks use the ordinary application prelude.
     use dreamvm_native::prelude::*;
 
     /// A counter service: `get` -> current value, `{add, N}` -> new value.

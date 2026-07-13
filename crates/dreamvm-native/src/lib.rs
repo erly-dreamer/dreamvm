@@ -70,9 +70,8 @@
 //!   list.
 //! - [`messaging`] provides typed requests, destinations, deliveries, and reply
 //!   capabilities.
-//! - [`process`] provides typed services, supervision, and async,
-//!   scheduler-fiber, and bounded OS-thread process homes. Runtime-host
-//!   integration is under [`host`].
+//! - [`process`] provides typed and ETF-level services, supervision, and async,
+//!   scheduler-fiber, and bounded OS-thread process homes.
 //! - [`embed`] runs DREAM inside a Rust program.
 //! - [`resources`] stores shared Rust state behind BEAM resource handles.
 //! - [`introspection`] reads process and memory information. BEAM-capable
@@ -287,11 +286,11 @@ pub mod embed {
 }
 
 pub mod process {
-    //! Typed services and native process homes.
+    //! Services, supervision, and native process homes.
     //!
-    //! **Stability: experimental.** Typed services plus the async, thread, and
-    //! fiber process tiers are available and still evolving. Scheduler-level
-    //! host integration lives in [`crate::host`].
+    //! **Stability: experimental.** Typed and ETF-level services plus the
+    //! async, thread, and fiber process tiers are available and still evolving.
+    //! Scheduler-level integration stays in the runtime crates that own it.
     //!
     //! [`Node`] spawn methods return a VM-scoped [`ProcessHandle`]. Call or send
     //! through the handle directly, or pass it as a [`NodeDest`] to the `Node`
@@ -358,6 +357,11 @@ pub mod process {
     //!
     //! [`Atom`], [`NodeName`], [`Pid`], [`Port`], and [`Ref`] are the identity
     //! types the host API speaks.
+    //!
+    //! Implement [`GenServer`] when the callback must inspect raw ETF terms,
+    //! gen-call envelopes, or system messages. It uses the same
+    //! [`Node::spawn_gen_server`] entry point; scheduler-level spawn functions
+    //! are runtime implementation details and are not part of this SDK.
     pub use dreamvm_host_runtime::HibernateAfter;
     #[cfg(feature = "beam")]
     pub use dreamvm_host_runtime::register_native_typed_gen_server;
@@ -379,31 +383,11 @@ pub mod process {
         UnroutableDest as FiberUnroutableDest,
     };
     pub use erly_etf::Term as EtfTerm;
-    pub use erly_symbols::{Atom, NodeName, Pid, Port, Ref};
-}
-
-pub mod host {
-    //! Scheduler-level gen_server and supervisor integration.
-    //!
-    //! **Stability: internal.** Applications should spawn services, process
-    //! tiers, and supervisors through [`Node`](crate::process::Node). This
-    //! namespace is for runtime hosts that own a [`Scheduler`] and Tokio runtime
-    //! handle.
-    #[cfg(feature = "beam")]
-    pub use dreamvm_host_runtime::register_native_gen_server;
-    pub use dreamvm_host_runtime::{
-        AutoShutdown, Child, ChildFactory, ChildType, Hibernate, HibernateAfter, Modules,
-        RestartType, Shutdown, SpecError, SupervisedChildSpec, SupervisorSpec, spawn_gen_server,
-        spawn_hibernating_gen_server, spawn_hibernating_typed_gen_server, spawn_supervisor,
-        spawn_typed_gen_server,
-    };
-    pub use dreamvm_sched::{ChildSpawnError, Scheduler};
     pub use erly_genserver_core::{
-        CallReply, CastReply, ContinueReply, GenServer, GenServerError, InfoReply, SysReply,
-        SystemMessage, Timeout, TimeoutTimer, TimerVerdict,
+        CallReply, CastReply, ContinueReply, GenServer, InfoReply, SysReply, SystemMessage, Timeout,
     };
     pub use erly_node_substrate::GenCallEnvelope;
-    pub use erly_supervisor_host_core::ChildSpec;
+    pub use erly_symbols::{Atom, NodeName, Pid, Port, Ref};
 }
 
 #[cfg(feature = "beam")]
@@ -512,9 +496,8 @@ pub mod introspection {
 /// imports, application configuration, interception, runtime bundles, and
 /// native child registration.
 ///
-/// Scheduler-level integration from [`crate::host`] and hidden macro plumbing
-/// are intentionally excluded. The surface inventory check keeps this prelude
-/// aligned with the non-internal facade modules.
+/// Runtime plumbing and hidden macro support are intentionally excluded. The
+/// surface inventory check keeps this prelude aligned with the facade modules.
 pub mod prelude {
     #[cfg(feature = "beam")]
     pub use crate::bif::{CancelToken, EnvOps, Exception, NativeOutcome, ReprView, Term, bif};
@@ -545,13 +528,14 @@ pub mod prelude {
         ReplyError, ReplyTo, Request, classify,
     };
     pub use crate::process::{
-        AsyncCtx, Atom, AutoShutdown, CallError, Child, ChildType, Deadline, EtfTerm,
-        EvalDispatchError, ExitReason, ExitReasonExt, Fiber, FiberCallError, FiberRecvTimeout,
-        FiberUnroutableDest, HandleCall, HibernateAfter, IntoNodeDest, Modules, NoMessage, Node,
-        NodeDest, NodeDestError, NodeName, Pid, Port, ProcessHandle, ProcessSpec, RecvTimeout, Ref,
+        AsyncCtx, Atom, AutoShutdown, CallError, CallReply, CastReply, Child, ChildType,
+        ContinueReply, Deadline, EtfTerm, EvalDispatchError, ExitReason, ExitReasonExt, Fiber,
+        FiberCallError, FiberRecvTimeout, FiberUnroutableDest, GenCallEnvelope, GenServer,
+        HandleCall, HibernateAfter, InfoReply, IntoNodeDest, Modules, NoMessage, Node, NodeDest,
+        NodeDestError, NodeName, Pid, Port, ProcessHandle, ProcessSpec, RecvTimeout, Ref,
         ResolveError, RestartType, SendError, Shutdown, SpawnError, SpawnProcessError, SpecError,
-        SupervisorSpec, ThreadCtx, TypedAction, TypedCallReply, TypedDeferredReply, TypedGenServer,
-        TypedHibernate, calls,
+        SupervisorSpec, SysReply, SystemMessage, ThreadCtx, Timeout, TypedAction, TypedCallReply,
+        TypedDeferredReply, TypedGenServer, TypedHibernate, calls,
     };
     #[cfg(feature = "beam")]
     pub use crate::process::{

@@ -23,11 +23,12 @@ v0.7.0 is tagged. The normal `just gate` now includes an external consumer
 workspace that verifies the one-dependency SDK facade. Canonical process
 identities compose across spawn, messaging, codecs, `Node`, and `Fiber`, and
 public SDK errors use standard Rust error contracts with inspectable sources.
-The default prelude is application-facing; scheduler-level gen_server and
-supervisor integration lives under `dreamvm_native::host`. `OwnedTerm` keeps
-arbitrary detached BEAM values nameable without exposing the VM's packed term
-word, including heterogeneous blocking eval calls. Host-side process handles
-are scoped to the VM that created them, and multiple `Dream` instances may run
+The default prelude is application-facing: typed services and raw ETF
+`GenServer` callbacks start through `Node`, while scheduler-level spawn
+plumbing stays in its owning runtime crate. `OwnedTerm` keeps arbitrary detached
+BEAM values nameable without exposing the VM's packed term word, including
+heterogeneous async and blocking eval calls. Host-side process handles are
+scoped to the VM that created them, and multiple `Dream` instances may run
 concurrently with independent lifecycle and VM state.
 
 `dreamvm build` selects explicit minimal, OTP, or Elixir runtime contents and

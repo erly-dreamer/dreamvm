@@ -92,9 +92,9 @@ state update itself bounded. When only the reply needs asynchronous work,
 return `TypedCallReply::defer(future)`: the service continues handling messages
 and DREAM sends the future's typed result through the original call alias. Use
 an async process when the whole receive loop is asynchronous, or a thread
-process for blocking integration. The lower-level `host::GenServer` surface is
-for runtime hosts that need raw `EtfTerm`, gen_call envelopes, or system-message
-access.
+process for blocking integration. Implement `GenServer` when callbacks need raw
+`EtfTerm`, gen-call envelopes, or system-message access; it is available from
+the same process module and prelude and starts through `Node::spawn_gen_server`.
 
 ## Use an async process for async Rust
 

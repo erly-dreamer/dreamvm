@@ -54,14 +54,10 @@ The named modules group the same API by purpose:
 - `introspection` provides typed process and memory summaries.
 - `bif`, `env`, `imports`, `config`, and `interception` are available only with
   `beam`.
-- `host` contains scheduler-level integration for code that already owns a
-  `Scheduler` and Tokio runtime. Normal applications should spawn through
-  `Node` instead.
 
 The stability tag on each module is part of the generated surface inventory.
 `candidate` means the shape is expected to remain recognizable, while
-`experimental` means callers should expect pre-1.0 changes. `host` is marked
-`internal` because it is runtime integration rather than the application API.
+`experimental` means callers should expect pre-1.0 changes.
 
 ## Typed service path
 
@@ -88,9 +84,10 @@ after an idle deadline or directly from a callback with
 resumes the working state before dispatch.
 
 Use `ProcessSpec` instead when the process is better expressed as an async,
-blocking-thread, or scheduler-fiber receive loop. Direct ETF callback access
-remains available through `host::GenServer` for runtime integrations that need
-it.
+blocking-thread, or scheduler-fiber receive loop. Implement `GenServer` from
+the same `process` module when a service needs raw ETF terms, gen-call
+envelopes, or system messages; it still starts through
+`Node::spawn_gen_server`.
 
 ## Facade invariants
 
