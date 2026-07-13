@@ -160,6 +160,13 @@ does. Monitoring a missing pid succeeds and queues the usual `Delivery::Down`
 with reason `noproc`. `demonitor` returns whether the monitor was still active.
 Remote standalone lifecycle effects are not exposed yet.
 
+All three contexts also expose scheduler-owned one-shot timers.
+`start_timer` delivers `{timeout, Ref, Message}`; `send_after` delivers the bare
+message. Both accept a local pid or registered name and return the timer ref.
+`read_timer` and `cancel_timer` return the remaining `Duration`, or `None` once
+the timer is inactive. Async operations are awaited, thread operations block
+their admitted thread, and fiber operations park cooperatively.
+
 Process bodies return `Result<(), ExitReason>`. Panics are caught at native
 process boundaries and become abnormal exits. Thread homes fail with
 `PoolSaturated` when the configured ceiling is full; they do not queue an

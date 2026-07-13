@@ -439,6 +439,50 @@ fn fiber_context_unlink_is_idempotent_and_stops_exit_delivery() {
     drop(vm);
 }
 
+#[test]
+fn fiber_context_owns_scheduler_timers() {
+    let vm = booted_vm();
+    let node = vm.node().clone();
+    let (seen_tx, seen_rx) = channel();
+    node.spawn_process(ProcessSpec::fiber(
+        atom("fiber_timer_owner"),
+        move |fiber| {
+            let own = fiber.self_pid();
+            let cancelled = fiber
+                .send_after(own.clone(), Duration::from_secs(60), 99_u64)
+                .expect("arm cancellable timer");
+            assert!(fiber.read_timer(&cancelled).expect("read timer").is_some());
+            assert!(
+                fiber
+                    .cancel_timer(&cancelled)
+                    .expect("cancel timer")
+                    .is_some()
+            );
+            assert_eq!(fiber.read_timer(&cancelled).expect("read cancelled"), None);
+
+            fiber
+                .send_after(own, Duration::from_millis(10), 42_u64)
+                .expect("arm firing timer");
+            if let Delivery::Info(value) = fiber
+                .recv_for::<u64>(Deadline::ms(1_000))
+                .expect("timer message arrives")
+            {
+                seen_tx.send(value).expect("report timer message");
+            }
+            Ok(())
+        },
+    ))
+    .expect("spawn fiber timer owner");
+
+    assert_eq!(
+        seen_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("timer message arrives"),
+        42
+    );
+    drop(vm);
+}
+
 // ===========================================================================
 // A fiber name collision fails the spawn loudly (the OTP {already_started, Pid}
 // posture), BEFORE depositing a second fiber.

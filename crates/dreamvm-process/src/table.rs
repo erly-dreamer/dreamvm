@@ -7033,19 +7033,15 @@ impl ProcessTable {
     }
 
     /// Arm a native one-shot timer keyed by a **caller-supplied** `timer_ref`,
-    /// rather than a freshly-minted one -- the drain-side of the push-only
-    /// substrate timer op (`DreamSubstrateTx::start_timer`, v0.8 C1).
+    /// rather than a freshly-minted one. This is the scheduler-side operation
+    /// used by Rust process timers and the host substrate timer bridge.
     ///
     /// Identical validation, off-heap detach, and wheel semantics as
     /// [`Self::arm_native_timer`], except the wheel is keyed by `timer_ref`: a
-    /// tokio host task's `NodeSubstrate::start_timer` must return the ref
-    /// synchronously (the erly gen_server receive-timeout stores it), but the
-    /// actual arming happens later at the `HostOp` drain on the scheduler thread.
-    /// The host mints the ref (the creation-0 `local_ref` shape) and this arms
-    /// the wheel with it, so the host's [`Self::access_native_timer`] cancel by
-    /// that same ref matches. `owner == self` maps cleanly (the gen_server always
-    /// arms to self), so no owner routing is threaded through the op (v0.8 A6
-    /// runtime's node-level subscriber cleanup path).
+    /// The caller must return or retain the ref before the scheduler drains its
+    /// host operation, so it mints the ref first and this method installs that
+    /// exact ref in the wheel. A later [`Self::access_native_timer`] call then
+    /// uses the same key for read or cancellation.
     pub fn arm_native_timer_with_ref(
         &mut self,
         timer_ref: ErlRef,
@@ -7077,8 +7073,8 @@ impl ProcessTable {
     }
 
     /// Cancel (`cancel = true`) or read (`cancel = false`) a native timer armed
-    /// by [`Self::arm_native_timer`] in THIS scheduler's wheel -- the substrate
-    /// op backing `Env::cancel_timer` / `Env::read_timer` (v0.8 A6). Returns the
+    /// by [`Self::arm_native_timer`] or [`Self::arm_native_timer_with_ref`] in
+    /// this scheduler's wheel. Returns the
     /// milliseconds remaining until it would fire, or `None` if it already
     /// fired / was cancelled / is not a live timer of this scheduler. Reading is
     /// non-destructive; cancelling removes it.

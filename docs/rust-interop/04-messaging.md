@@ -329,5 +329,21 @@ These standalone operations currently accept local pids only. Remote targets
 return `ProcessEffectError::RemoteUnsupported`. Fiber calls continue to own and
 clean up their private call monitor.
 
+## Schedule process messages
+
+`AsyncCtx`, `ThreadCtx`, and `Fiber` share four one-shot timer methods:
+
+- `start_timer(dest, delay, message)` delivers `{timeout, Ref, Message}`;
+- `send_after(dest, delay, message)` delivers the bare message;
+- `read_timer(&timer_ref)` returns its remaining `Duration`; and
+- `cancel_timer(&timer_ref)` removes it and returns the remaining `Duration`.
+
+The first two return a canonical `Ref`. A read or cancel returns `None` when
+the timer already fired, was cancelled, or is unknown. Destinations are local
+pids or registered names; a name is resolved when the timer fires. Async
+contexts await scheduler acknowledgement, thread contexts block their admitted
+thread, and fibers park cooperatively. Every path uses the VM timer wheel, so a
+host task never owns a parallel Tokio timer for a BEAM-visible message.
+
 For supervision, restart policy, and exit reasons, continue with
 [Lifecycle and supervision](05-lifecycle.md).

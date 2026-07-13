@@ -38,7 +38,7 @@ use dreamvm_node_substrate::{
 use dreamvm_process::{ExitReason, SpawnOpts};
 use dreamvm_rust_process::{RustProcess, spawn_rust_process};
 use dreamvm_sched::{ChildSpawnError, Scheduler, SpawnChildFactory};
-use dreamvm_term::{OffHeapTerm, Term, next_ref_counter, ref_counter_words};
+use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Term, next_ref_counter, ref_counter_words};
 use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -189,10 +189,24 @@ impl RustProcess for TaskBridge {
     }
 }
 
-fn fresh_monitor_ref(node: &Atom) -> ErlRef {
+fn fresh_process_ref(node: &Atom) -> ErlRef {
     let (low, high) = ref_counter_words(next_ref_counter());
     ErlRef::new(node.clone(), 0, &[low, high, 0])
         .expect("fresh process monitor ref uses valid words")
+}
+
+fn timer_dest_to_term(from: &ErlPid, dest: impl IntoDest) -> Result<Term, ProcessEffectError> {
+    match dest.into_dest() {
+        Dest::Pid(pid) if pid.node() == from.node() => Ok(Term::pid(DreamPid::new(pid))),
+        Dest::Name(name) => Ok(Term::atom(name)),
+        Dest::NameOnNode(name, node) if &node == from.node() => Ok(Term::atom(name)),
+        Dest::Pid(_) | Dest::NameOnNode(..) => Err(ProcessEffectError::RemoteUnsupported),
+        Dest::Global(_) | Dest::Via(..) => Err(ProcessEffectError::UnroutableDestination),
+    }
+}
+
+fn duration_ms(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 fn send_from_process_home(
@@ -261,6 +275,96 @@ impl AsyncCtx {
         send_from_process_home(&self.pid, &self.host_op_tx, dest, msg)
     }
 
+    /// Arm a one-shot timer that delivers `{timeout, Ref, msg}`.
+    pub async fn start_timer(
+        &mut self,
+        dest: impl IntoDest,
+        delay: Duration,
+        msg: impl Encode,
+    ) -> Result<ErlRef, ProcessEffectError> {
+        self.arm_timer(dest, delay, msg, true).await
+    }
+
+    /// Arm a one-shot timer that delivers the bare encoded message.
+    pub async fn send_after(
+        &mut self,
+        dest: impl IntoDest,
+        delay: Duration,
+        msg: impl Encode,
+    ) -> Result<ErlRef, ProcessEffectError> {
+        self.arm_timer(dest, delay, msg, false).await
+    }
+
+    async fn arm_timer(
+        &mut self,
+        dest: impl IntoDest,
+        delay: Duration,
+        msg: impl Encode,
+        wrapped: bool,
+    ) -> Result<ErlRef, ProcessEffectError> {
+        let dest = timer_dest_to_term(&self.pid, dest)?;
+        let reference = fresh_process_ref(self.pid.node());
+        let (ack, rx) = ProcessEffectAck::channel();
+        self.host_op_tx
+            .send(HostOp::ArmNativeTimer {
+                ref_: reference.clone(),
+                dest,
+                after_ms: duration_ms(delay),
+                msg: encode_owned_to_term(msg),
+                wrapped,
+                ack: Some(ack),
+            })
+            .map_err(|_| ProcessEffectError::RuntimeStopped)?;
+        match rx.await.map_err(|_| ProcessEffectError::RuntimeStopped)?? {
+            ProcessEffectOutcome::Done => Ok(reference),
+            other => unreachable!("arm timer returned {other:?}"),
+        }
+    }
+
+    /// Cancel a timer and return how long it had left.
+    pub async fn cancel_timer(
+        &mut self,
+        timer: &ErlRef,
+    ) -> Result<Option<Duration>, ProcessEffectError> {
+        self.access_timer(timer, true).await
+    }
+
+    /// Read a timer's remaining duration without cancelling it.
+    pub async fn read_timer(
+        &mut self,
+        timer: &ErlRef,
+    ) -> Result<Option<Duration>, ProcessEffectError> {
+        self.access_timer(timer, false).await
+    }
+
+    async fn access_timer(
+        &mut self,
+        timer: &ErlRef,
+        cancel: bool,
+    ) -> Result<Option<Duration>, ProcessEffectError> {
+        let (ack, rx) = ProcessEffectAck::channel();
+        let op = if cancel {
+            HostOp::CancelNativeTimer {
+                ref_: timer.clone(),
+                ack: Some(ack),
+            }
+        } else {
+            HostOp::ReadNativeTimer {
+                ref_: timer.clone(),
+                ack,
+            }
+        };
+        self.host_op_tx
+            .send(op)
+            .map_err(|_| ProcessEffectError::RuntimeStopped)?;
+        match rx.await.map_err(|_| ProcessEffectError::RuntimeStopped)?? {
+            ProcessEffectOutcome::TimerAccess(remaining) => {
+                Ok(remaining.map(Duration::from_millis))
+            }
+            other => unreachable!("timer access returned {other:?}"),
+        }
+    }
+
     /// Establish a bidirectional link to a local process.
     pub async fn link(&mut self, target: ErlPid) -> Result<(), ProcessEffectError> {
         if target.node() != self.pid.node() {
@@ -276,7 +380,7 @@ impl AsyncCtx {
             .map_err(|_| ProcessEffectError::RuntimeStopped)?;
         match rx.await.map_err(|_| ProcessEffectError::RuntimeStopped)?? {
             ProcessEffectOutcome::Done => Ok(()),
-            ProcessEffectOutcome::Demonitored(_) => unreachable!("link returned demonitor result"),
+            other => unreachable!("link returned {other:?}"),
         }
     }
 
@@ -298,9 +402,7 @@ impl AsyncCtx {
             .map_err(|_| ProcessEffectError::RuntimeStopped)?;
         match rx.await.map_err(|_| ProcessEffectError::RuntimeStopped)?? {
             ProcessEffectOutcome::Done => Ok(()),
-            ProcessEffectOutcome::Demonitored(_) => {
-                unreachable!("unlink returned demonitor result")
-            }
+            other => unreachable!("unlink returned {other:?}"),
         }
     }
 
@@ -310,7 +412,7 @@ impl AsyncCtx {
         if target.node() != self.pid.node() {
             return Err(ProcessEffectError::RemoteUnsupported);
         }
-        let reference = fresh_monitor_ref(self.pid.node());
+        let reference = fresh_process_ref(self.pid.node());
         let (ack, rx) = ProcessEffectAck::channel();
         self.host_op_tx
             .send(HostOp::Monitor {
@@ -322,9 +424,7 @@ impl AsyncCtx {
             .map_err(|_| ProcessEffectError::RuntimeStopped)?;
         match rx.await.map_err(|_| ProcessEffectError::RuntimeStopped)?? {
             ProcessEffectOutcome::Done => Ok(ProcessMonitor::new(reference)),
-            ProcessEffectOutcome::Demonitored(_) => {
-                unreachable!("monitor returned demonitor result")
-            }
+            other => unreachable!("monitor returned {other:?}"),
         }
     }
 
@@ -343,7 +443,7 @@ impl AsyncCtx {
             .map_err(|_| ProcessEffectError::RuntimeStopped)?;
         match rx.await.map_err(|_| ProcessEffectError::RuntimeStopped)?? {
             ProcessEffectOutcome::Demonitored(active) => Ok(active),
-            ProcessEffectOutcome::Done => unreachable!("demonitor returned generic result"),
+            other => unreachable!("demonitor returned {other:?}"),
         }
     }
 
@@ -423,6 +523,96 @@ impl ThreadCtx {
         send_from_process_home(&self.pid, &self.host_op_tx, dest, msg)
     }
 
+    /// Arm a one-shot timer that delivers `{timeout, Ref, msg}`.
+    pub fn start_timer(
+        &mut self,
+        dest: impl IntoDest,
+        delay: Duration,
+        msg: impl Encode,
+    ) -> Result<ErlRef, ProcessEffectError> {
+        self.arm_timer(dest, delay, msg, true)
+    }
+
+    /// Arm a one-shot timer that delivers the bare encoded message.
+    pub fn send_after(
+        &mut self,
+        dest: impl IntoDest,
+        delay: Duration,
+        msg: impl Encode,
+    ) -> Result<ErlRef, ProcessEffectError> {
+        self.arm_timer(dest, delay, msg, false)
+    }
+
+    fn arm_timer(
+        &mut self,
+        dest: impl IntoDest,
+        delay: Duration,
+        msg: impl Encode,
+        wrapped: bool,
+    ) -> Result<ErlRef, ProcessEffectError> {
+        let dest = timer_dest_to_term(&self.pid, dest)?;
+        let reference = fresh_process_ref(self.pid.node());
+        let (ack, rx) = ProcessEffectAck::channel();
+        self.host_op_tx
+            .send(HostOp::ArmNativeTimer {
+                ref_: reference.clone(),
+                dest,
+                after_ms: duration_ms(delay),
+                msg: encode_owned_to_term(msg),
+                wrapped,
+                ack: Some(ack),
+            })
+            .map_err(|_| ProcessEffectError::RuntimeStopped)?;
+        match rx
+            .blocking_recv()
+            .map_err(|_| ProcessEffectError::RuntimeStopped)??
+        {
+            ProcessEffectOutcome::Done => Ok(reference),
+            other => unreachable!("arm timer returned {other:?}"),
+        }
+    }
+
+    /// Cancel a timer and return how long it had left.
+    pub fn cancel_timer(&mut self, timer: &ErlRef) -> Result<Option<Duration>, ProcessEffectError> {
+        self.access_timer(timer, true)
+    }
+
+    /// Read a timer's remaining duration without cancelling it.
+    pub fn read_timer(&mut self, timer: &ErlRef) -> Result<Option<Duration>, ProcessEffectError> {
+        self.access_timer(timer, false)
+    }
+
+    fn access_timer(
+        &mut self,
+        timer: &ErlRef,
+        cancel: bool,
+    ) -> Result<Option<Duration>, ProcessEffectError> {
+        let (ack, rx) = ProcessEffectAck::channel();
+        let op = if cancel {
+            HostOp::CancelNativeTimer {
+                ref_: timer.clone(),
+                ack: Some(ack),
+            }
+        } else {
+            HostOp::ReadNativeTimer {
+                ref_: timer.clone(),
+                ack,
+            }
+        };
+        self.host_op_tx
+            .send(op)
+            .map_err(|_| ProcessEffectError::RuntimeStopped)?;
+        match rx
+            .blocking_recv()
+            .map_err(|_| ProcessEffectError::RuntimeStopped)??
+        {
+            ProcessEffectOutcome::TimerAccess(remaining) => {
+                Ok(remaining.map(Duration::from_millis))
+            }
+            other => unreachable!("timer access returned {other:?}"),
+        }
+    }
+
     /// Establish a bidirectional link to a local process.
     pub fn link(&mut self, target: ErlPid) -> Result<(), ProcessEffectError> {
         if target.node() != self.pid.node() {
@@ -441,7 +631,7 @@ impl ThreadCtx {
             .map_err(|_| ProcessEffectError::RuntimeStopped)??
         {
             ProcessEffectOutcome::Done => Ok(()),
-            ProcessEffectOutcome::Demonitored(_) => unreachable!("link returned demonitor result"),
+            other => unreachable!("link returned {other:?}"),
         }
     }
 
@@ -466,9 +656,7 @@ impl ThreadCtx {
             .map_err(|_| ProcessEffectError::RuntimeStopped)??
         {
             ProcessEffectOutcome::Done => Ok(()),
-            ProcessEffectOutcome::Demonitored(_) => {
-                unreachable!("unlink returned demonitor result")
-            }
+            other => unreachable!("unlink returned {other:?}"),
         }
     }
 
@@ -477,7 +665,7 @@ impl ThreadCtx {
         if target.node() != self.pid.node() {
             return Err(ProcessEffectError::RemoteUnsupported);
         }
-        let reference = fresh_monitor_ref(self.pid.node());
+        let reference = fresh_process_ref(self.pid.node());
         let (ack, rx) = ProcessEffectAck::channel();
         self.host_op_tx
             .send(HostOp::Monitor {
@@ -492,9 +680,7 @@ impl ThreadCtx {
             .map_err(|_| ProcessEffectError::RuntimeStopped)??
         {
             ProcessEffectOutcome::Done => Ok(ProcessMonitor::new(reference)),
-            ProcessEffectOutcome::Demonitored(_) => {
-                unreachable!("monitor returned demonitor result")
-            }
+            other => unreachable!("monitor returned {other:?}"),
         }
     }
 
@@ -513,7 +699,7 @@ impl ThreadCtx {
             .map_err(|_| ProcessEffectError::RuntimeStopped)??
         {
             ProcessEffectOutcome::Demonitored(active) => Ok(active),
-            ProcessEffectOutcome::Done => unreachable!("demonitor returned generic result"),
+            other => unreachable!("demonitor returned {other:?}"),
         }
     }
 
@@ -732,9 +918,9 @@ impl ProcessSpec<crate::home::Fiber> {
     /// [`init_timeout`](Self::init_timeout).
     ///
     /// The [`Fiber`] handle also provides pid, send, call, link, unlink,
-    /// monitor, and demonitor operations. Reply to a captured call with
-    /// `ReplyTo::reply_via` and a [`Node`](crate::Node). Eval, native timers,
-    /// and node monitoring are not available from a fiber.
+    /// monitor, demonitor, and one-shot timer operations. Reply to a captured
+    /// call with `ReplyTo::reply_via` and a [`Node`](crate::Node). Eval and node
+    /// monitoring are not available from a fiber.
     pub fn fiber<F>(name: Atom, body: F) -> Self
     where
         F: for<'y> FnOnce(&mut Fiber<'y>) -> Result<(), ExitReason> + Send + 'static,

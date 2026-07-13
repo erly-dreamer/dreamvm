@@ -453,14 +453,26 @@ impl ProcessKernel {
                 after_ms,
                 msg,
                 wrapped,
+                ack,
             } => {
-                let target = Term::pid(DreamPid::new(dest));
-                let _ = self
+                let outcome = self
                     .table
-                    .arm_native_timer_with_ref(ref_, &target, after_ms, msg, wrapped);
+                    .arm_native_timer_with_ref(ref_, &dest, after_ms, msg, wrapped)
+                    .map(|()| ProcessEffectOutcome::Done)
+                    .map_err(|_| ProcessEffectError::UnroutableDestination);
+                if let Some(ack) = ack {
+                    ack.complete(outcome);
+                }
             }
-            HostOp::CancelNativeTimer { ref_ } => {
-                let _ = self.table.access_native_timer(&ref_, true);
+            HostOp::CancelNativeTimer { ref_, ack } => {
+                let remaining = self.table.access_native_timer(&ref_, true);
+                if let Some(ack) = ack {
+                    ack.complete(Ok(ProcessEffectOutcome::TimerAccess(remaining)));
+                }
+            }
+            HostOp::ReadNativeTimer { ref_, ack } => {
+                let remaining = self.table.access_native_timer(&ref_, false);
+                ack.complete(Ok(ProcessEffectOutcome::TimerAccess(remaining)));
             }
             HostOp::Call {
                 alias,
@@ -800,6 +812,30 @@ impl ProcessKernel {
                                 .get_mut(&pid)
                                 .expect("pending fiber exists")
                                 .resume = Resume::Demonitored(active);
+                            NativeFiberPark::Ready
+                        }
+                        Desire::ArmTimer {
+                            ref_,
+                            dest,
+                            delay_ms,
+                            msg,
+                            wrapped,
+                        } => {
+                            self.table
+                                .arm_native_timer_with_ref(ref_, &dest, delay_ms, msg, wrapped)
+                                .expect("fiber validated its local timer destination");
+                            self.fibers
+                                .get_mut(&pid)
+                                .expect("pending fiber exists")
+                                .resume = Resume::EffectDone;
+                            NativeFiberPark::Ready
+                        }
+                        Desire::AccessTimer { ref_, cancel } => {
+                            let remaining = self.table.access_native_timer(&ref_, cancel);
+                            self.fibers
+                                .get_mut(&pid)
+                                .expect("pending fiber exists")
+                                .resume = Resume::TimerAccess(remaining);
                             NativeFiberPark::Ready
                         }
                         Desire::GenCall {

@@ -688,10 +688,11 @@ impl NodeSubstrate for DreamSubstrateTx {
             .expect("3-word timer ref is always constructible");
         self.push(HostOp::ArmNativeTimer {
             ref_: ref_.clone(),
-            dest,
+            dest: DreamTerm::pid(dreamvm_term::Pid::new(dest)),
             after_ms,
             msg,
             wrapped,
+            ack: None,
         })
         .map_err(TimerError::Substrate)?;
         Ok(ref_)
@@ -709,8 +710,11 @@ impl NodeSubstrate for DreamSubstrateTx {
         // read-back and drops a stale fire by ref, so the async cancel is
         // faithful. `owner` is unused for the same reason as `start_timer`.
         let _ = owner;
-        self.push(HostOp::CancelNativeTimer { ref_: r.clone() })
-            .map_err(TimerError::Substrate)?;
+        self.push(HostOp::CancelNativeTimer {
+            ref_: r.clone(),
+            ack: None,
+        })
+        .map_err(TimerError::Substrate)?;
         Ok(None)
     }
 }

@@ -132,6 +132,74 @@ fn async_context_sends_a_typed_message() {
 }
 
 #[test]
+fn async_context_owns_scheduler_timers() {
+    let vm = booted_vm();
+    let node = vm.node().clone();
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+    node.spawn_process(ProcessSpec::async_task(
+        atom("async_timer_owner"),
+        move |mut ctx| async move {
+            let own = ctx.self_pid();
+            let cancelled = ctx
+                .send_after(own.clone(), Duration::from_secs(60), 99_u64)
+                .await
+                .expect("arm cancellable timer");
+            assert!(
+                ctx.read_timer(&cancelled)
+                    .await
+                    .expect("read timer")
+                    .is_some()
+            );
+            assert!(
+                ctx.cancel_timer(&cancelled)
+                    .await
+                    .expect("cancel timer")
+                    .is_some()
+            );
+            assert_eq!(
+                ctx.read_timer(&cancelled).await.expect("read cancelled"),
+                None
+            );
+
+            ctx.send_after(own, Duration::from_millis(10), 42_u64)
+                .await
+                .expect("arm firing timer");
+            if let Some(Delivery::Info(value)) = ctx.recv::<u64>().await {
+                assert_eq!(value, 42);
+            }
+
+            let own = ctx.self_pid();
+            let wrapped = ctx
+                .start_timer(own, Duration::from_millis(10), 7_u64)
+                .await
+                .expect("arm wrapped timer");
+            match ctx
+                .recv::<(Atom, erly_symbols::Ref, u64)>()
+                .await
+                .expect("wrapped timer message")
+            {
+                Delivery::Info((tag, reference, value)) => {
+                    assert_eq!(tag.as_str(), "timeout");
+                    assert_eq!(reference, wrapped);
+                    seen_tx.send(value).expect("report timer message");
+                }
+                _ => panic!("unexpected wrapped timer delivery"),
+            }
+            Ok(())
+        },
+    ))
+    .expect("spawn async timer owner");
+
+    assert_eq!(
+        seen_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("timer message arrives"),
+        7
+    );
+    drop(vm);
+}
+
+#[test]
 fn init_ack_on_ready_for_a_loopless_body() {
     let vm = booted_vm();
     let node = vm.node().clone();

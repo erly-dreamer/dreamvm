@@ -175,6 +175,11 @@ keep their blocking-looking style. The operations share `ProcessMonitor` and
 unlink, and BEAM's immediate `DOWN ... noproc` behavior for a dead monitor
 target.
 
+Each context also exposes the same one-shot timer quartet: `start_timer`,
+`send_after`, `read_timer`, and `cancel_timer`. Timers stay on the scheduler's
+wheel; async and thread bodies never receive direct access to scheduler state.
+Use a Rust `Duration` for the delay and remaining time.
+
 Fibers are experimental. Each fiber is pinned to the scheduler thread that
 first polls it and uses a finite stack, which defaults to 1 MiB. The stack
 cannot migrate for load balancing. Size it for recursion and large frames, and

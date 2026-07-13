@@ -15,10 +15,12 @@
 //! The current surface provides [`self_pid`](Fiber::self_pid),
 //! [`send`](Fiber::send), [`link`](Fiber::link), [`unlink`](Fiber::unlink),
 //! [`monitor`](Fiber::monitor), [`demonitor`](Fiber::demonitor),
+//! [`start_timer`](Fiber::start_timer), [`send_after`](Fiber::send_after),
+//! [`read_timer`](Fiber::read_timer), [`cancel_timer`](Fiber::cancel_timer),
 //! [`call`](Fiber::call), [`multi_call`](Fiber::multi_call), and
 //! [`pg_monitor`](Fiber::pg_monitor).
-//! Eval, remote standalone lifecycle effects, and native timer methods
-//! are not implemented yet; `docs/rust-interop/known-issues.md` tracks that gap. A
+//! Eval and remote standalone lifecycle effects are not implemented yet;
+//! `docs/rust-interop/known-issues.md` tracks that gap. A
 //! fiber replies through a captured `Node` with `ReplyTo::reply_via` today.
 //!
 //! Receive methods classify with this fiber's kernel-event mask. Once
@@ -41,6 +43,7 @@ use dreamvm_messaging::{
 use dreamvm_nif::{Decode, Encode, TermRef, encode_owned_to_term};
 use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
 use erly_symbols::{Pid, Ref};
+use std::time::Duration;
 
 use crate::channel::{self, Desire, Resume};
 use crate::future::FiberOutcome;
@@ -342,6 +345,78 @@ impl<'y> Fiber<'y> {
         }
     }
 
+    /// Arm a one-shot timer that delivers `{timeout, Ref, msg}`.
+    pub fn start_timer(
+        &mut self,
+        dest: impl IntoDest,
+        delay: Duration,
+        msg: impl Encode,
+    ) -> Result<Ref, ProcessEffectError> {
+        self.arm_timer(dest, delay, msg, true)
+    }
+
+    /// Arm a one-shot timer that delivers the bare encoded message.
+    pub fn send_after(
+        &mut self,
+        dest: impl IntoDest,
+        delay: Duration,
+        msg: impl Encode,
+    ) -> Result<Ref, ProcessEffectError> {
+        self.arm_timer(dest, delay, msg, false)
+    }
+
+    fn arm_timer(
+        &mut self,
+        dest: impl IntoDest,
+        delay: Duration,
+        msg: impl Encode,
+        wrapped: bool,
+    ) -> Result<Ref, ProcessEffectError> {
+        let own = self.self_pid();
+        let dest = self.timer_dest_to_term(dest.into_dest(), &own)?;
+        let (low, high) = dreamvm_term::ref_counter_words(dreamvm_term::next_ref_counter());
+        let reference = Ref::new(own.node().clone(), 0, &[low, high, 0])
+            .expect("fresh process timer ref uses valid words");
+        channel::record_desire(Desire::ArmTimer {
+            ref_: reference.clone(),
+            dest,
+            delay_ms: u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+            msg: encode_owned_to_term(msg),
+            wrapped,
+        });
+        self.yielder.suspend(());
+        match channel::take_resume() {
+            Resume::EffectDone => Ok(reference),
+            other => unreachable!("arm timer resumed with {other:?}"),
+        }
+    }
+
+    /// Cancel a timer and return how long it had left.
+    pub fn cancel_timer(&mut self, timer: &Ref) -> Result<Option<Duration>, ProcessEffectError> {
+        self.access_timer(timer, true)
+    }
+
+    /// Read a timer's remaining duration without cancelling it.
+    pub fn read_timer(&mut self, timer: &Ref) -> Result<Option<Duration>, ProcessEffectError> {
+        self.access_timer(timer, false)
+    }
+
+    fn access_timer(
+        &mut self,
+        timer: &Ref,
+        cancel: bool,
+    ) -> Result<Option<Duration>, ProcessEffectError> {
+        channel::record_desire(Desire::AccessTimer {
+            ref_: timer.clone(),
+            cancel,
+        });
+        self.yielder.suspend(());
+        match channel::take_resume() {
+            Resume::TimerAccess(remaining) => Ok(remaining.map(Duration::from_millis)),
+            other => unreachable!("timer access resumed with {other:?}"),
+        }
+    }
+
     /// Establish a bidirectional link to a local process.
     pub fn link(&mut self, target: Pid) -> Result<(), ProcessEffectError> {
         let own = self.self_pid();
@@ -582,6 +657,16 @@ impl<'y> Fiber<'y> {
             Dest::Pid(pid) => Ok(Term::pid(DreamPid::new(pid))),
             Dest::Name(name) => Ok(Term::atom(name)),
             Dest::NameOnNode(name, node) => Ok(Term::tuple2(Term::atom(name), Term::atom(node))),
+            Dest::Global(_) | Dest::Via(..) => Err(ProcessEffectError::UnroutableDestination),
+        }
+    }
+
+    fn timer_dest_to_term(&self, dest: Dest, own: &Pid) -> Result<Term, ProcessEffectError> {
+        match dest {
+            Dest::Pid(pid) if pid.node() == own.node() => Ok(Term::pid(DreamPid::new(pid))),
+            Dest::Name(name) => Ok(Term::atom(name)),
+            Dest::NameOnNode(name, node) if &node == own.node() => Ok(Term::atom(name)),
+            Dest::Pid(_) | Dest::NameOnNode(..) => Err(ProcessEffectError::RemoteUnsupported),
             Dest::Global(_) | Dest::Via(..) => Err(ProcessEffectError::UnroutableDestination),
         }
     }

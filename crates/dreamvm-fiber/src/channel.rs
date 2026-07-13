@@ -36,6 +36,8 @@ pub enum Resume {
     EffectNoProcess,
     /// A demonitor completed; `true` means the monitor was active.
     Demonitored(bool),
+    /// A timer read or cancel completed with its remaining milliseconds.
+    TimerAccess(Option<u64>),
     /// A `self_pid` query resolved: the fiber's own pid, which the poller knows
     /// (it polls by pid). Cached on the `Fiber` after the first query.
     SelfPid(Pid),
@@ -136,6 +138,26 @@ pub enum Desire {
     Demonitor {
         /// The monitor ref to remove.
         ref_: ErlRef,
+    },
+    /// Arm a one-shot timer under an already-minted ref.
+    ArmTimer {
+        /// Timer identity returned to the fiber body.
+        ref_: ErlRef,
+        /// Local pid or registered-name destination.
+        dest: Term,
+        /// Relative delay in milliseconds.
+        delay_ms: u64,
+        /// Already-encoded message.
+        msg: Term,
+        /// Whether to deliver `{timeout, Ref, Msg}` instead of bare `Msg`.
+        wrapped: bool,
+    },
+    /// Read or cancel a one-shot timer.
+    AccessTimer {
+        /// Timer identity to inspect.
+        ref_: ErlRef,
+        /// `true` cancels; `false` only reads.
+        cancel: bool,
     },
     /// `call`: the gen_call client wire-out + reply await, resolved
     /// scheduler-side. The poller mints a monitor ref, monitors `server`, sends

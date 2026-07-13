@@ -60,6 +60,8 @@ Fiber processes also use off-heap message queues for the same ownership reason.
 - fire-and-forget `send` to local or remote pids, local registered names, and
   local or remote `{Name, Node}` destinations;
 - local-pid `link`, `unlink`, `monitor`, and `demonitor` lifecycle effects;
+- `start_timer`, `send_after`, `read_timer`, and `cancel_timer` for local
+  one-shot timers;
 - typed `call` to local or remote pids, local names, and local or remote
   `{Name, Node}` destinations;
 - typed local `multi_call`;
@@ -85,8 +87,8 @@ Standalone lifecycle effects currently accept local pids only. A dead link
 target returns `ProcessEffectError::NoProcess`; unlinking an absent link or a
 peer that has already exited succeeds. A dead monitor target returns a
 `ProcessMonitor` and queues `Delivery::Down` with reason `noproc`. `demonitor`
-reports whether its monitor was still active. Eval, native timers, and node
-monitoring remain missing. A fiber can answer a received call through a
+reports whether its monitor was still active. Eval and node monitoring remain
+missing. A fiber can answer a received call through a
 captured `Node` and `ReplyTo::reply_via`.
 
 ## Lifecycle and failure behavior

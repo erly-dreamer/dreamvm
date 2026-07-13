@@ -117,6 +117,45 @@ fn thread_context_sends_a_typed_message() {
 }
 
 #[test]
+fn thread_context_owns_scheduler_timers() {
+    let vm = vm_with_ceiling(4);
+    let node = vm.node().clone();
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+    node.spawn_process(ProcessSpec::thread(
+        atom("thread_timer_owner"),
+        move |mut ctx| {
+            let own = ctx.self_pid();
+            let cancelled = ctx
+                .send_after(own.clone(), Duration::from_secs(60), 99_u64)
+                .expect("arm cancellable timer");
+            assert!(ctx.read_timer(&cancelled).expect("read timer").is_some());
+            assert!(
+                ctx.cancel_timer(&cancelled)
+                    .expect("cancel timer")
+                    .is_some()
+            );
+            assert_eq!(ctx.read_timer(&cancelled).expect("read cancelled"), None);
+
+            ctx.send_after(own, Duration::from_millis(10), 42_u64)
+                .expect("arm firing timer");
+            if let Some(Delivery::Info(value)) = ctx.recv::<u64>() {
+                seen_tx.send(value).expect("report timer message");
+            }
+            Ok(())
+        },
+    ))
+    .expect("spawn thread timer owner");
+
+    assert_eq!(
+        seen_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("timer message arrives"),
+        42
+    );
+    drop(vm);
+}
+
+#[test]
 fn thread_context_can_link_to_a_live_process() {
     let vm = vm_with_ceiling(4);
     let node = vm.node().clone();

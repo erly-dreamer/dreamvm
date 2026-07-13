@@ -2745,33 +2745,40 @@ impl Scheduler {
                 self.apply_host_apply_fun_native(token, fun, args)
             }
 
-            // Arm a native timer in THIS scheduler's wheel keyed by the host-
-            // minted `ref_` (the push-only substrate timer op, v0.8 C1). The host
-            // already returned `ref_` synchronously to its caller (the erly
-            // gen_server receive-timeout), so arming the wheel with that same ref
-            // makes a later `CancelNativeTimer` by it match. A `BadTarget` (a
-            // remote dest) is dropped -- the host arms to a local self-pid, so
-            // this is the fail-loud guard, not an expected miss. `owner == dest`
-            // so no owner routing is needed (A6 wiring note).
+            // Arm a native timer in this scheduler's wheel under the ref minted
+            // by the caller. Process-home calls receive the result through
+            // `ack`; the older substrate bridge is push-only and omits it.
             HostOp::ArmNativeTimer {
                 ref_,
                 dest,
                 after_ms,
                 msg,
                 wrapped,
+                ack,
             } => {
-                let dest_term = Term::pid(DreamPid::new(dest));
-                let _ = self
+                let outcome = self
                     .table
-                    .arm_native_timer_with_ref(ref_, &dest_term, after_ms, msg, wrapped);
+                    .arm_native_timer_with_ref(ref_, &dest, after_ms, msg, wrapped)
+                    .map(|()| ProcessEffectOutcome::Done)
+                    .map_err(|_| ProcessEffectError::UnroutableDestination);
+                if let Some(ack) = ack {
+                    ack.complete(outcome);
+                }
             }
 
-            // Cancel a native timer by the host-minted ref (push-only substrate
-            // `cancel_timer`). The remaining-ms read-back is discarded: the host's
-            // `cancel_timer` already returned `None` and its sole consumer drops a
-            // stale fire by ref.
-            HostOp::CancelNativeTimer { ref_ } => {
-                let _ = self.table.access_native_timer(&ref_, true);
+            // Cancel a timer under its caller-minted ref. The push-only
+            // substrate bridge omits `ack`; process homes return the remaining
+            // duration to their caller.
+            HostOp::CancelNativeTimer { ref_, ack } => {
+                let remaining = self.table.access_native_timer(&ref_, true);
+                if let Some(ack) = ack {
+                    ack.complete(Ok(ProcessEffectOutcome::TimerAccess(remaining)));
+                }
+            }
+
+            HostOp::ReadNativeTimer { ref_, ack } => {
+                let remaining = self.table.access_native_timer(&ref_, false);
+                ack.complete(Ok(ProcessEffectOutcome::TimerAccess(remaining)));
             }
 
             // Off-VM `eval` (v0.8 C3, R4): register the channel alias and spawn a
@@ -5039,6 +5046,7 @@ impl Scheduler {
                 FiberDeliver::EffectDone => Resume::EffectDone,
                 FiberDeliver::EffectNoProcess => Resume::EffectNoProcess,
                 FiberDeliver::Demonitored(active) => Resume::Demonitored(active),
+                FiberDeliver::TimerAccess(remaining) => Resume::TimerAccess(remaining),
                 FiberDeliver::SelfPid(pid) => Resume::SelfPid(DreamPid::new(pid)),
                 FiberDeliver::CallNoProc => Resume::CallFailed(Term::atom(
                     erly_symbols::Atom::from_utf8(b"noproc").expect("static ascii atom"),
@@ -5242,6 +5250,26 @@ impl Scheduler {
                 }
                 if let Some(proc) = self.table.get_mut(pid) {
                     proc.set_fiber_park(FiberPark::Deliver(FiberDeliver::Demonitored(active)));
+                }
+            }
+            Desire::ArmTimer {
+                ref_,
+                dest,
+                delay_ms,
+                msg,
+                wrapped,
+            } => {
+                self.table
+                    .arm_native_timer_with_ref(ref_, &dest, delay_ms, msg, wrapped)
+                    .expect("fiber validated its local timer destination");
+                if let Some(proc) = self.table.get_mut(pid) {
+                    proc.set_fiber_park(FiberPark::Deliver(FiberDeliver::EffectDone));
+                }
+            }
+            Desire::AccessTimer { ref_, cancel } => {
+                let remaining = self.table.access_native_timer(&ref_, cancel);
+                if let Some(proc) = self.table.get_mut(pid) {
+                    proc.set_fiber_park(FiberPark::Deliver(FiberDeliver::TimerAccess(remaining)));
                 }
             }
             Desire::GenCall {

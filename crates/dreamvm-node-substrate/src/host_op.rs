@@ -162,19 +162,21 @@ impl PartialEq for QuiescenceAck {
 
 impl Eq for QuiescenceAck {}
 
-/// Result of applying a process-lifecycle effect on the scheduler thread.
+/// Result of applying a process-owned effect on the scheduler thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessEffectOutcome {
     /// A link or monitor was applied.
     Done,
     /// A demonitor completed; `true` means the monitor was active.
     Demonitored(bool),
+    /// A timer read or cancel completed with its remaining milliseconds.
+    TimerAccess(Option<u64>),
 }
 
 type ProcessEffectResult = Result<ProcessEffectOutcome, ProcessEffectError>;
 type ProcessEffectSender = tokio::sync::oneshot::Sender<ProcessEffectResult>;
 
-/// One-shot acknowledgement for a scheduler-owned lifecycle mutation.
+/// One-shot acknowledgement for a scheduler-owned process effect.
 ///
 /// Equality is identity equality so [`HostOp`] remains cloneable and
 /// comparable without pretending the one-shot sender is a value.
@@ -190,7 +192,7 @@ impl ProcessEffectAck {
         )
     }
 
-    /// Complete the lifecycle operation. Repeated completion is a no-op.
+    /// Complete the process effect. Repeated completion is a no-op.
     pub fn complete(&self, outcome: ProcessEffectResult) {
         if let Some(tx) = self
             .0
@@ -569,14 +571,16 @@ pub enum HostOp {
         /// already returned to its caller, so [`Self::CancelNativeTimer`] by the
         /// same ref matches).
         ref_: Ref,
-        /// The local pid the fired timer message is delivered to.
-        dest: Pid,
+        /// The local pid or registered name that receives the fired message.
+        dest: DreamTerm,
         /// Milliseconds until the timer fires.
         after_ms: u64,
         /// The already-DREAM-converted message term.
         msg: DreamTerm,
         /// `true` -> `{timeout, Ref, Msg}`; `false` -> bare `Msg`.
         wrapped: bool,
+        /// Optional result channel for a public process-home call.
+        ack: Option<ProcessEffectAck>,
     },
 
     /// Cancel the native timer keyed by `ref_` in the draining scheduler's wheel
@@ -592,6 +596,16 @@ pub enum HostOp {
     CancelNativeTimer {
         /// The timer ref to cancel (the one [`Self::ArmNativeTimer`] armed).
         ref_: Ref,
+        /// Optional result channel for a public process-home call.
+        ack: Option<ProcessEffectAck>,
+    },
+
+    /// Read the time remaining on a native timer without cancelling it.
+    ReadNativeTimer {
+        /// The timer ref to inspect.
+        ref_: Ref,
+        /// Result channel for the public process-home call.
+        ack: ProcessEffectAck,
     },
 
     /// Evaluate `catch module:function(args)` on a fresh, crash-isolated,
