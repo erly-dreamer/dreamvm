@@ -542,7 +542,7 @@ explicit clones for off-thread traffic observation.
   `None` when unconnected, `accept_one`/`accept_loop` before `listen` is
   `NotListening`, `broadcast` over an empty pool sends to zero peers.
 - **Integration test**: `tests/live_node.rs` (gated behind `TEST_ERL_SNAME`
-  env-var; self-skips headless). Exercises the coordinator wiring against a
+  env-var; self-skips on headless CI hosts). Exercises the coordinator wiring against a
   real OTP peer: connect through the pool, register a local `echo` name in the
   shared `ProcessTable`, drive `poll_all`, and confirm an inbound REG_SEND
   resolves and delivers. The distribution-crate `live_node` covers the

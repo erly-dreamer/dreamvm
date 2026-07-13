@@ -263,7 +263,7 @@ backend reads do **not** trigger it:
 - **The one caveat -- `statvfs` on a hung NFS mount can block
   indefinitely.** OTP sidesteps this by running `df` in a separate port
   process (the gen_server stays responsive; a hung `df` only stalls
-  disksup). DREAM is single-tenant headless Linux and the target is local
+  disksup). DREAM is single-tenant and currently Linux-first; the target is local
   filesystems; the default disk enumeration reads `/proc/mounts` and
   `statvfs`-es each **local** mount, skipping network filesystem types
   (`nfs`, `nfs4`, `cifs`, `fuse.*` network backends) -- the spirit of
@@ -276,8 +276,8 @@ backend reads do **not** trigger it:
 
 ### Decision 4: Linux-first, honest elsewhere
 
-Headless Linux is the only target (CLAUDE.md: "Headless environment").
-The backend implements the `{unix, linux}` behaviour exactly. On a
+Linux is the only implemented backend today. The backend implements the
+`{unix, linux}` behaviour exactly. On a
 non-Linux host (which DREAM does not target), the intercept returns the
 OTP `dummy_reply/1` shapes (`cpu_sup` -> `0` / `{all,0,0,[]}`, `memsup`
 -> `[]`, `disksup` -> `[{"none",0,0}]`) rather than fabricating values --

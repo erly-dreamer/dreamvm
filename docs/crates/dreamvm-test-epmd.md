@@ -75,7 +75,7 @@ EPMD registration follows `lib/kernel/src/erl_epmd.erl` (`?EPMD_ALIVE2_REQ`).
       its own background-thread runtime so it is usable from sync and
       `#[tokio::test]` contexts alike.
 - [x] No external OTP `epmd` binary required; the consumer suites run
-      headless with no self-skip.
+      on headless CI hosts with no self-skip.
 - [x] Round-trip coverage proving the in-process daemon answers
       `NAMES_REQ` + `PORT_PLEASE2_REQ` for a registered node and
       unregisters it on connection close (`tests/in_process_roundtrip.rs`).

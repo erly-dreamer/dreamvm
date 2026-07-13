@@ -45,8 +45,8 @@ under the interactive `user_drv`/`group` entry.
 ## How the boot path reaches the real user_drv
 
 OTP's `user_sup:check_flags/3` falls through to `{user_drv, start, []}`
-only when `init:get_argument(user)` returns `error`. DREAM's headless
-mode injects `-user dreamvm_user_io` so the non-interactive io_server
+only when `init:get_argument(user)` returns `error`. DREAM's non-interactive
+CLI mode injects `-user dreamvm_user_io` so the no-TTY io_server
 (`crates/dreamvm-sched/sources/dreamvm_user_io.erl`) handles
 `{io_request, ..., {put_chars,...}}` / `{get_line,...}` and forwards to
 the host directly. The interactive mode is the fork in the road: the

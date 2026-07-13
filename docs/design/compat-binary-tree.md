@@ -137,16 +137,15 @@ OTP's `erl_compile.beam`.
      `group_leader(whereis(standard_error), self())`
      (`lib/stdlib/src/erl_compile.erl:71-72`) before writing output. OTP's
      real `standard_error` kernel_sup child (`{standard_error, start_link,
-     []}`, `kernel.erl:124`) drives the `prim_tty` NIF stack, which DREAM
-     does not load, so the `restart => temporary` child dies and the name
-     was unbound -- `group_leader(undefined, _)` raised `badarg`. The daemon
-     now brings up a faithful headless io_server under `standard_error`
+     []}`, `kernel.erl:124`) normally drives a terminal-backed I/O stack. The
+     compiler's non-interactive launch instead brings up the no-TTY
+     `dreamvm_user_io` server under `standard_error`
      (output routed to host stderr via `io:put_chars/2`'s BIF intercept) and
      `user` during boot (`daemon_cmd.rs::register_kernel_io_processes` ->
      `dreamvm_user_io:ensure_kernel_io/0`), idempotently (each name is
-     `whereis`-guarded, so a real `user_drv` still wins `user`). The full
-     `prim_tty`-backed `standard_error`/`user_drv` stack remains a documented
-     follow-up; the registered names + io_server protocol shapes match OTP.
+     `whereis`-guarded, so the real `user_drv` used by interactive `dream erl`
+     still wins `user`). The registered names and io_server protocol shapes
+     match OTP for the compiler path.
   2. **`term_to_binary/2` `deterministic`/`local` options.** `beam_asm`'s
      literal-table pass calls `term_to_binary(Lit, [{minor_version,2},
      deterministic])` (`beam_dict.erl::my_term_to_binary/1`); DREAM's

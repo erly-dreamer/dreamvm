@@ -209,7 +209,7 @@ exact pattern of `try_intercept_password_nif`):
 
 ## Honest-degrade on non-Linux
 
-Headless Linux is the only target. The readers are guarded by
+Linux is the only implemented backend today. The readers are guarded by
 `cfg!(target_os = "linux")`; on a non-Linux host the BIFs return the
 OTP `dummy_reply/1` shapes (`cpu_sup` -> `0`, `memsup` -> `[]` /
 `{0,0,undefined}`) rather than fabricating values -- the same posture

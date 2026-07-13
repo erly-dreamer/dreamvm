@@ -375,7 +375,7 @@ defects and warts.
   `pg_monitor` remain local pid/name-addressed via the plain-Mref scatter.
   Resolver-addressed `call` destinations (`{Name, Node}`, `global`, and `via`)
   remain unavailable; use a concrete remote pid.
-  The pg HEADLESS-host half
+  The pg host-process half
   (P6 mint-first + `HostExitRoute` + the persistent scheduler boot-install
   + the `PgHostEvents` drain + the A1 panic->exit closure) is CONFIRMED
   its own increment, not this rider.

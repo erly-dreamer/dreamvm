@@ -883,7 +883,7 @@ full-hybrid secret agreement and the wire-share lengths. The OTP-interop leg: a
 default OTP 29 peer leads its own offer with `x25519mlkem768`, so it is selected
 against DREAM (both lead with it) -- and the classical fallback keeps the
 existing `httpc_https_verify_diff` / `httpd_https_diff` DREAM<->OTP-29 interop
-tests green. Headless OTP<->DREAM live-handshake packet capture was not driven in
+tests green. Automated OTP<->DREAM live-handshake packet capture was not driven in
 this lane; the DREAM-side negotiation proof plus OTP's documented default
 ordering establish parity.
 

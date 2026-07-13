@@ -858,7 +858,7 @@ Distribution Protocol between DREAM and C BEAM in BOTH directions. Self-skips
       BEAM-compat deviations section (resolved at C2 fix-pass).
 - [x] Live-node integration test: `tests/live_node.rs` connects DREAM to an
       `erl -sname` node and asserts the handshake completes. Gated on
-      `TEST_ERL_SNAME` so it self-skips headless. The mandatory-dflag set
+      `TEST_ERL_SNAME` so it self-skips on headless CI hosts. The mandatory-dflag set
       (incl. `DFLAG_V4_NC`) is also asserted directly in the `client` unit
       tests, which run everywhere.
 

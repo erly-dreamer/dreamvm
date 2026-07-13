@@ -57,9 +57,9 @@ scheduler, ADR 0014 -- single-element lists are truthful at N=1); the
 `:fprof`/`:eprof`/`:msacc`/`:cprof`/`:cover` collectors (ERLY-OWNED,
 wrapped by a future `dreamvm-bif-runtime-tools`).
 
-**v0.6-OUT** (principled, not deferred): the `observer` wx GUI front-end
-(DREAM is headless; the node-side introspection surface it queries is
-IN via `observer_cli`/`etop`); the `cpu_timestamp` trace flag;
+**v0.6-OUT** (not part of that milestone): the `observer` wx GUI front-end
+(wxErlang bindings were not implemented; the node-side introspection surface it
+queries is IN via `observer_cli`/`etop`); the `cpu_timestamp` trace flag;
 `:dyntrace`/DTrace/SystemTap USDT probes (an opt-in C-VM alternative to
 `erlang:trace`, required by no tool); a DREAM-specific OpenTelemetry /
 structured-tracing surface (roadmap-OUT; `:telemetry` handlers fire per
@@ -126,9 +126,18 @@ sooner is a single-user costume per `simplicity.md`).
 - `dreamvm-trace` + `dreamvm-bif-runtime-tools` are new crates (O8),
   landing with scope docs per ADR 0005. The collectors they wrap are
   ERLY-OWNED, so DREAM's surface is thin.
-- The headless stance makes the `observer` GUI permanently OUT; the
-  introspection surface owed is identical to `observer_cli`'s, so no
-  GUI-specific work is incurred or skipped.
+- wxErlang was outside the v0.6 observability milestone. The introspection
+  surface owed by this ADR is identical to `observer_cli`'s, so that milestone
+  incurred no GUI-specific work.
+
+## Later clarification
+
+The v0.6 wx exclusion was a scope choice, not an architectural frontend
+constraint. DREAM now has interactive terminal support, and Rust
+applications may compose graphical or custom command surfaces independently of
+wxErlang. Native wx bindings remain unimplemented and are contingent on a real
+consumer plus an integration design; they are no longer classified as a
+permanent non-goal merely because this ADR omitted them.
 
 ## References
 

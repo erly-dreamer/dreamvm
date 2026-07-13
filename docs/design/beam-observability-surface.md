@@ -480,9 +480,8 @@ work? Breakdown:
   availability constraint (needs a hex.pm fetch) is a test-harness
   concern, not a VM gap.
 
-- **`observer`** (the wx GUI) -- **OUT**: DREAM is headless
-  (`wxErlang GUI bindings` is v0.6-OUT in the roadmap). The GUI front-
-  end is out; the *node-side* surface it would query (the same
+- **`observer`** (the wx GUI) -- **not currently supported**: DREAM does not
+  implement wxErlang bindings. The *node-side* surface it would query (the same
   introspection BIFs + `etop`'s `runtime_tools` collector) is the
   same surface `observer_cli` needs, so nothing GUI-specific is owed.
   `etop` (text-mode top) is pure Erlang over `process_info` +
@@ -671,11 +670,13 @@ the replay harness needs `dreamvm-sched`).
 - **`:fprof`/`:eprof`/`:msacc`/`:cprof`/`:cover`** -- ERLY-OWNED
   collectors wrapped by `dreamvm-bif-runtime-tools`; land per consumer.
 
-### v0.6-OUT (principled, not deferred)
+### Outside the v0.6 observability milestone
 
-- **`observer` wx GUI** -- DREAM is headless (roadmap: wxErlang GUI
-  out). The node-side introspection surface it would query is IN
+- **`observer` wx GUI** -- wxErlang bindings are not implemented. The
+  node-side introspection surface it would query is IN
   (covered by `observer_cli` / `etop`); only the GUI front-end is out.
+  A later product need may promote the bindings; their absence is not an
+  architectural frontend constraint.
 - **`cpu_timestamp` trace flag** -- relies on per-CPU TSC; rarely
   consumed; loud `notsup`.
 - **`:dyntrace` / DTrace / SystemTap probes** -- OTP's USDT static

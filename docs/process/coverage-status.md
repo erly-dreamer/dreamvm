@@ -18,7 +18,7 @@ The tracked number (DREAM-`notsup`/`badarg`s where a STANDARD OTP 29 build
 SUCCEEDS) is at ZERO. `cargo xtask bif-gap-sweep` (interp-aware -- it consults the
 `INTERP_DISPATCH_BIFS` allow-list in `crates/xtask/src/bif_gap_sweep.rs`) reports
 no `erlang:*` residual; the sole surviving gap is `wxe_util:queue_cmd/16`
-(out-of-domain wx GUI NIF -- `error:undef` on a headless OTP 29 build too, not an
+(wx GUI NIF -- `error:undef` on the reference OTP 29 build without wx too, not an
 "OTP-succeeds" gap).
 
 Implemented natively (no longer `notsup`): the `socket`/`prim_socket` + `net`

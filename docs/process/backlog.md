@@ -100,7 +100,7 @@ Per `docs/stewardship/scope-and-completeness.md` + `docs/design/02-roadmap.md`
   design/strategy, so no milestone brings them IN absent a fresh ADR with a real
   trigger (contrast CONTINGENT, which already has a path in): DREAM-specific
   OpenTelemetry surfaces, the C NIF ABI, reimplementing every OTP module from
-  scratch, wxErlang (headless-only), proprietary `mFn` VM hooks. NB multi-tenant
+  scratch, proprietary `mFn` VM hooks. NB multi-tenant
   primitives + `gen_sctp` are CONTINGENT (named triggers), NOT OUT; Rust-native
   gen_server hosting for NATIVE processes is v0.8 (`docs/rust-interop/`
   Home 1) while the pure-Rust node convergence stays NORTHSTAR; and
@@ -750,6 +750,8 @@ is a fix-now bug under the standing parity bar, never a CONTINGENT entry.
 - **[Network]** `gen_sctp:*` -- CONTINGENT parity-match: the mise-pinned OTP 29 itself returns `{error,eprotonosupport}` for `gen_sctp:open()` (no SCTP in the build/kernel), so DREAM matching `notsup` IS parity, not a surprise. Ensure DREAM returns the SAME error shape (`{error,eprotonosupport}`). Becomes a fix-now parity item only if the reference OTP ever ships SCTP.
 - **[Atom]** Atom GC -- CONTINGENT (trigger: long-running adversarial input; default `+t 1048576` is real + breachable).
 - **[Resilience]** Adversarial bytecode hardening (single-tenant resilience) -- CONTINGENT (trigger: production loading bytecode from non-trusted sources). Multi-tenant isolation is out; basic resilience against a misbehaving `.beam` is not (`resilience.md`).
+- **[Dist]** DREAM-as-remsh-client (`dream erl -remsh n@host`) -- CONTINGENT verification gap. The local `user_drv`/`prim_tty`/`group` stack now exists and the CLI passes `-remsh` through, but only OTP-client-to-DREAM-target has an end-to-end PTY test. Add a DREAM-client PTY differential before claiming support or identifying a remaining integration defect.
+- **[GUI]** wxErlang GUI bindings -- CONTINGENT on a product consumer and a deliberate wx binding/runtime integration design. They are not implemented today. This is a missing frontend capability, not a VM constraint; Rust applications may compose a separate GUI without wxErlang.
 
 # NORTHSTAR -- erly-NodeSubstrate convergence (1.x / 2.0)
 
@@ -760,11 +762,9 @@ is a fix-now bug under the standing parity bar, never a CONTINGENT entry.
 
 - **[Stdlib]** Map iteration order in `~p`/`maps:to_list`/`maps:keys` -- no portable oracle (small flatmaps sort by `erts_cmp_flatmap_keys` = atom-table index; large maps walk HAMT hash order for every key type). DREAM's stable term-sorted order is acceptable; test oracles must normalise atom-keyed small maps + all >32 maps. Do-not-chase; detail belongs in the crate/design doc.
 - **[Stdlib]** ETS `set`/`bag` iteration order -- same class; OTP documents `set` order as undefined and matching `erl_db_hash.c`'s bucket layout is a costume. Surfaces via `digraph` vertex/edge order (topsort validated as a partial order, not an exact list); `sofs` + every `digraph` algorithm result is byte-identical (`dream_digraph_sofs_diff` normalises). Do-not-chase.
-- **[Dist]** DREAM-as-remsh-CLIENT (`dream erl -remsh n@host`) -- principled OUT; needs the full local `user_drv`/`prim_tty`/`group` TTY stack a headless VM lacks.
 - **[Telemetry]** DREAM-specific OpenTelemetry stack -- handlers fire per BEAM contract; new DREAM-shaped surfaces are out.
 - **[NIF]** C NIF ABI compatibility -- curated Rust reimplementation is the strategy (ADR 0025).
 - **[Scope]** Reimplementing every OTP module from scratch -- DREAM consumes OTP `.beam` where possible; native fast paths only where measured.
-- **[GUI]** wxErlang GUI bindings -- headless only.
 - **[VM-ext]** `mFn:M:F/A` proprietary VM extension hooks.
 - **[Crate-org]** `dreamvm-compat-bins` umbrella crate DECLINED -- single multi-call `dream` binary + basename symlinks (busybox pattern) chosen instead. `docs/design/compat-binary-tree.md`.
 

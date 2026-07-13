@@ -1,9 +1,6 @@
 # BEAM compatibility matrix
 
-Coverage status for OTP stdlib modules and the Phoenix/Elixir stack
-under DREAM v0.5.
-
-Source: persona-1 finding from `docs/process/v0.5-readiness-walk.md`.
+Coverage status for OTP stdlib modules and the Phoenix/Elixir stack.
 
 Ground-truth methodology:
 
@@ -14,16 +11,15 @@ Ground-truth methodology:
   `crates/dreamvm-interp/src/lib.rs` each represent a "stubbed" entry
   at the VM layer. Absent = the module is either auto-loaded from a
   real `.beam` file on the code path, or unimplemented.
-- **Acceptance evidence**: `just acceptance` passes 11/0 (G1a + G1b)
-  with a 3-node Phoenix LiveView + PubSub + Presence cluster. Modules
-  that acceptance exercises at that level are marked faithful at the
-  Phoenix-stack layer.
+- **Acceptance evidence**: the maintained acceptance and differential suites
+  exercise a 3-node Phoenix LiveView + PubSub + Presence cluster as well as
+  focused OTP surfaces. Modules are marked faithful only at the level those
+  tests prove.
 
 Status key:
 
 - **faithful** -- DREAM's behaviour on real `.beam` inputs matches
-  C BEAM at the level exercised by v0.5 acceptance; differential
-  tests cover the surface.
+  C BEAM at the documented acceptance or differential-test boundary.
 - **partial** -- some functions are implemented natively; others are
   auto-loaded from OTP `.beam` files or raise undef.
 - **stubbed** -- the module is intercepted in the VM dispatch loop
@@ -58,7 +54,7 @@ Status key:
 
 | Module | Status | Notes |
 | ------ | ------ | ----- |
-| `application` | auto-loaded | Real OTP `application.beam` auto-loaded. The underlying `application_controller` gen_server runs as the real OTP process (Rust AC retired by ADR 0012), making `application:ensure_all_started/1`, `start/1`, `stop/1`, `get_env/2,3`, `set_env/3,4`, `which_applications/0`, and `loaded_applications/0` work via standard OTP delegation. v0.5 acceptance boots a full Phoenix application tree via this path. |
+| `application` | auto-loaded | Real OTP `application.beam` auto-loaded. The underlying `application_controller` gen_server runs as the real OTP process (Rust AC retired by ADR 0012), making `application:ensure_all_started/1`, `start/1`, `stop/1`, `get_env/2,3`, `set_env/3,4`, `which_applications/0`, and `loaded_applications/0` work via standard OTP delegation. The acceptance suite boots a full Phoenix application tree through this path. |
 | `application_controller` | partial | Real OTP `application_controller.beam` auto-loaded for most paths. DREAM intercepts `get_env/2,3` to return safe defaults (`undefined` / `Default`) when `ac_tab` does not exist (probes that call CT or OTP modules without a full AC boot). All other `application_controller:*` calls delegate through the standard OTP gen_server process started at boot. The Rust AC was retired by ADR 0012. |
 | `gen_server` | auto-loaded | DREAM auto-loads the real OTP `gen_server.beam`. Works for typical gen_server usage. Limitation: closures inside gen_server callbacks cannot park on receive (apply_fun trap+resume not yet implemented). |
 | `supervisor` | auto-loaded | Real OTP `supervisor.beam` auto-loaded. Accepts standard child specs; restarts work. Limitation: same apply_fun restriction for supervisors using `check_startspec` with funs. |
@@ -73,14 +69,14 @@ Status key:
 
 | Module | Status | Notes |
 | ------ | ------ | ----- |
-| `io` | partial | `io:format/1,2,3`, `io:fwrite/1,2,3`, `io:put_chars/1,2`, `io:printable_range/0` implemented natively. Group-leader routing and `io:get_line` / interactive I/O are not implemented. |
+| `io` | partial | Native formatting fast paths coexist with the real OTP `io` module and group-leader protocol. `dream erl` and `dream iex` run OTP's `user_drv`/`group` stack; line input, editing, completion, Ctrl-C, resize, and job control are covered by PTY differential tests. The row remains partial because this matrix does not claim every `io:*` request form. |
 | `io_lib` | auto-loaded | Real OTP `io_lib.beam` auto-loaded. Used for formatting; works for the OTP logger path. |
-| `file` | partial | Top-level `file:*` module auto-loaded from OTP. Native `prim_file` BIFs: `read_file/1`, `read_file_info/1`, `list_dir/1`, `set_cwd/1`, `get_cwd/0`, `native_name_encoding/0`. Sufficient for `code:load_file` and basic Phoenix static file serving. Write operations (`file:write/2`, `file:open/2`, `file:close/1`) route through auto-loaded OTP `.beam` backed by `prim_file`. (verify: write path under Phoenix access log) |
+| `file` | partial | Top-level `file:*` code auto-loads from OTP over native `prim_file` operations. Read, write, copy, compressed-file, and archive paths have end-to-end coverage; the complete OTP file surface is not yet claimed. |
 | `prim_file` | partial | BIFs listed above under `file`, plus `ipread_s32bu_p32bu/3` (dets slot-lookup indexed pread). `get_cwd/0` calls `std::env::current_dir()` directly (no sandbox). |
 | `dets` | auto-loaded | No native dets BIFs; auto-loaded from OTP `.beam` files, backed by DREAM's `prim_file` substrate (including the newly added `prim_file:ipread_s32bu_p32bu/3` BIF). Core ops work: `open_file/1,2`, `close/1`, `insert/2`, `lookup/2`, `member/2`, `info/1,2`, `sync/1`, `first/1`, `next/2`, `delete/2`, `delete_all_objects/1`, `safe_fixtable/2`. Scan-based ops (`foldl/3`, `traverse/2`, `select/*`, `match/*`) fail with bad_object from the freelist scan path; under investigation. |
 | `prim_buffer` | faithful | Mutable byte-buffer NIF surface: `new/0`, `size/1`, `copying_read/2`, `write/2`, `skip/2`, `wipe/1`, `find_byte_index/2`. Backed by a Rust `Arc<Mutex<Vec<u8>>>` resource; semantics match the OTP NIF surface (`prim_buffer_nif.c`). Used by `prim_file` streaming I/O path. |
-| `prim_tty` | stubbed | `prim_tty:load/0` is intercepted and returns `{error, {reload, ...}}` so the `standard_error_sup` cascade terminates normally under `nouser` mode. Not load-bearing for a headless daemon. |
-| `standard_error` | stubbed | `standard_error:start_link/0` is intercepted by the VM dispatch loop to suppress the stderr supervisor start under `nouser` mode. Only this single entry-point is intercepted; the full `standard_error` module is not implemented. |
+| `prim_tty` | faithful (interactive CLI path) | Native NIF bindings back OTP's real `prim_tty.beam`, including terminal setup, read/write readiness, geometry, character widths, and terminfo expansion. `dream erl` and IEx exercise this stack over real PTYs; non-interactive CLI modes use `dreamvm_user_io` instead. |
+| `standard_error` | partial | Non-interactive modes register a `dreamvm_user_io` I/O server as `standard_error` and route writes to host stderr. Compiler, logger, locale/encoding, and formatting differentials exercise this path; the complete OTP internal surface is not yet claimed. |
 | `os` | partial | `os:system_time/0,1`, `os:perf_counter/0,1`, `os:getenv/1,2` implemented natively. |
 | `erl_prim_loader` | stubbed | All `erl_prim_loader:*` calls are intercepted; `get_file/1` delegates to `prim_file`, `list_dir/1` delegates to `prim_file:list_dir`. Used by `code:load_file` internals. |
 
@@ -93,7 +89,7 @@ Status key:
 | `prim_inet` | partial | Some functions delegated from `inet` and `gen_tcp` internals. (verify: full prim_inet surface) |
 | `prim_socket` | faithful | Native `prim_socket` host (`dreamvm-bif-inet/src/socket_nif.rs`) intercepting the `prim_socket` public API so the modern `socket:*` module works: open/bind/connect/listen/accept/send/recv/sendto/recvfrom/close/shutdown/setopt/getopt/sockname/peername over `socket2`/Tokio, handles as real `reference()`s, trap-and-resume for wait-bearing ops (no scheduler block). Differential: `dream_socket_module_diff`. Deferred loud `notsup`: `recvmsg`/`sendmsg`/`sendfile`/sctp/ancillary data, the `select`/`nowait` async mode, per-op timeout fidelity, `socket:info`/`supports`. |
 | `prim_net` | faithful | Native `prim_net` host (`dreamvm-bif-inet/src/net_nif.rs`, ADR 0021 necessary-FFI) for the modern `net:*` module: `getaddrinfo/1,2`, `gethostname/0`, `getifaddrs/0,1`, `if_names/0`, `if_name2index/1`, `if_index2name/1`, `getservbyname`/`getservbyport`. Nothing `notsup` on Linux (matches OTP 29 esock). Differential: `dream_net_module_diff`. |
-| `gen_udp` | partial | `gen_udp:open/1,2`, `close/1`, `send/3,4`, `recv/2,3`, `controlling_process/2` implemented natively in `dreamvm-bif-inet`. Not exercised by the v0.5 Phoenix acceptance path; Phoenix Channels over UDP are not required. |
+| `gen_udp` | partial | `gen_udp:open/1,2`, `close/1`, `send/3,4`, `recv/2,3`, `controlling_process/2` implemented natively in `dreamvm-bif-inet`. End-to-end TFTP and socket differentials exercise sustained UDP traffic; the complete OTP option surface is not yet claimed. |
 | `inet_udp` | partial | `inet_udp:open/1,2` and `close/1` intercepted to route to DREAM's native UDP socket. The only non-`gen_udp` caller is `inet_config:set_hostname/0`'s boot probe (`inet_udp:open(0, [])`); the intercept lets it succeed so the resolver domain default is OTP-correct (`[]` on a dotless hostname, not `"nodomain"`). The `gen_udp` backend path (`inet.erl` -> `inet_udp:open`) is shadowed wholesale by DREAM's `gen_udp:open` BIF, so this intercept fires only for the boot probe. |
 | `net_kernel` | partial | `monitor_nodes/1,2`, `connect_node/1`, `disconnect_node/1`, `node/0`, `nodes/0` implemented (via erlang module BIFs + dist substrate). `connect_node/1` DIALS a peer from inside the VM: the `dreamvm_net_kernel` surrogate's `{connect, _, Node}` handle_call routes to `dreamvm_dist:connect_node/1`, which enqueues the dial for the daemon serve loop (`DreamNode::connect`) and traps until it resolves `true`/`false`. The OTP `net_kernel` gen_server is not hosted (the surrogate answers `is_auth` + `connect`); other connection-control calls reply `{error, unsupported}`. The native `net_kernel` host (the non-distributed / `net_kernel:start`-brought-up path) still replies `{error, not_supported}` to `{connect, _}` -- a residual second front door. |
 | `net_adm` | auto-loaded | Real OTP `net_adm.beam` (no native `net_adm:*` BIFs). `net_adm:ping/1` returns `pong`/`pang` from inside the VM: the `gen:call({net_kernel, Node}, ...)` it issues AUTO-CONNECTS -- monitoring the remote registered name enqueues the dial (the monitor BIF's auto-connect hook) and the `[noconnect]` send buffers onto the pending connection, and the peer's `net_kernel` surrogate answers `is_auth`. An unreachable node is `pang` (no hang). `dreamvm-cli cluster ping` remains for out-of-VM probing. |
@@ -105,13 +101,13 @@ Status key:
 | ------ | ------ | ----- |
 | `crypto` | partial/faithful | Broad native surface (RustCrypto-family backing). Hashes: `hash`/`hash_init`/`hash_update`/`hash_final`/`hash_xof`/`hash_final_xof`; MAC: `mac`; KDF: `pbkdf2_hmac`. Ciphers: streaming `crypto_init`/`crypto_update`/`crypto_final` + one-shot `crypto_one_time` **including AEAD `crypto_one_time_aead`** -- the streaming context is `Resource<T>`-backed (`CipherStateResource` + typed downcast). Public-key: `generate_key`/`compute_key` (ecdh/dh/rsa), `sign`/`verify` (ECDSA/EdDSA), RSA `public_encrypt`/`private_decrypt`/`public_decrypt`/`private_encrypt`, `mod_pow`. **PQC KEM: `encapsulate_key`/`decapsulate_key`** (ML-KEM). **PQC signature: `sign`/`verify`/`generate_key` for ML-DSA (`mldsa44`/`mldsa65`/`mldsa87`, FIPS 204, RustCrypto `ml-dsa` -- OTP-cross-verified).** Plus `strong_rand_bytes`/`strong_rand_range`, `hash_equals`, `cipher_info`/`hash_info`, `supports`, `info_fips`. Some exotic curves/params raise `notsup` -- the residual signature tail (SLH-DSA, ed448, brainpool/binary EC, DSS) awaits a mature pure-Rust crate or the #95 C backend (see the crate for the exact covered set + `## Security primitives` in backlog for residuals). **(Row corrected 2026-07-03: the prior "AEAD / keygen / ECDSA not implemented" note was stale -- all three have been implemented.)** |
 | `ssl` | faithful (Phoenix path) | `ssl:listen/2`, `ssl:transport_accept/1,2`, `ssl:handshake/1,2`, `ssl:send/2`, `ssl:recv/2,3`, `ssl:close/1`, `ssl:peername/1`, `ssl:sockname/1`, `ssl:setopts/2`, `ssl:getopts/2`, `ssl:controlling_process/2`, `ssl:negotiated_protocol/1`, `ssl:peercert/1` implemented natively over rustls. Covers the Bandit TLS listener + Phoenix HTTPS path. Not implemented: client-side mutual TLS verify in app code (distinct from dist TLS which works). |
-| `public_key` | partial | `public_key:pem_decode/1`, `pem_entry_decode/1,2`, `der_decode/2`, `verify/4` implemented natively in `dreamvm-bif-crypto::pki`. Covers the X.509 path exercised by the Phoenix HTTPS certificate chain. Full `public_key` module surface (key generation, signing, encryption) is not implemented. |
+| `public_key` | partial | Real OTP `public_key` bytecode runs over native crypto and PKI support. PEM/DER, RSA and EC signing/verification, PKIX, key generation, CSR, JWT/JOSE, SSH host-key, and certificate paths have differential coverage. Exotic algorithms remain bounded by the crypto matrix. |
 
 ### OTP process groups and PubSub
 
 | Module | Status | Notes |
 | ------ | ------ | ----- |
-| `pg` | auto-loaded | Real OTP `pg.beam` auto-loaded. No native `pg:*` BIFs; the host-side scope process runs as a DREAM BEAM process executing the OTP code directly. `pg:join/3`, `pg:leave/3`, `pg:get_members/2`, `pg:get_local_members/2`, `pg:which_groups/1`, `pg:monitor/2`, `pg:demonitor/2` all work. Cross-node pg sync is fully wired (v0.5 Phase 6.3). Phoenix.PubSub pg-based broadcast is the v0.5 acceptance headline. |
+| `pg` | auto-loaded | Real OTP `pg.beam` auto-loaded. No native `pg:*` BIFs; the host-side scope process runs as a DREAM BEAM process executing the OTP code directly. `pg:join/3`, `pg:leave/3`, `pg:get_members/2`, `pg:get_local_members/2`, `pg:which_groups/1`, `pg:monitor/2`, and `pg:demonitor/2` work, including cross-node synchronization exercised by Phoenix.PubSub acceptance. |
 | `global` | auto-loaded | Real OTP `global.beam` auto-loaded. Used by `global_group`; works at the module-load level. (verify: full global registration surface under multi-node) |
 | `global_group` | auto-loaded | Real OTP `global_group.beam`. |
 
@@ -134,8 +130,8 @@ Status key:
 | Module | Status | Notes |
 | ------ | ------ | ----- |
 | `logger` | auto-loaded | Real OTP `logger.beam` auto-loaded. No native `logger:*` BIFs; the logging pipeline runs via OTP code. The underlying `dream_internal` BIFs (`emit_log_event`, `get_format_depth`, `limit_term`) in `dreamvm-logging` are the native plumbing that `logger_server` routes through. The Elixir `Logger` frontend works (Phoenix log output visible). |
-| `error_logger` | partial | `error_logger:get_format_depth/0`, `limit_term/1` implemented natively in `dreamvm-logging`. Real OTP `error_logger.beam` auto-loaded for the remaining surface. `standard_error_sup` cascade under `nouser` mode is cosmetic (see `prim_tty` entry). |
-| `telemetry` | unimplemented | No native BIFs; not intercepted by the VM dispatch loop. Phoenix telemetry events are silently dropped. Fix requires `apply_fun` trap+resume substrate (see backlog). |
+| `error_logger` | partial | `error_logger:get_format_depth/0`, `limit_term/1` implemented natively in `dreamvm-logging`. Real OTP `error_logger.beam` auto-loads for the remaining surface; non-interactive CLI modes route output through `dreamvm_user_io`. |
+| `telemetry` | auto-loaded | Real `telemetry` bytecode exercises attach, attach-many, execute, detach, and handler delivery end to end. Dedicated probes and a Mix-project differential establish faithful behavior for that surface. |
 
 ### Observability / OS metrics (os_mon)
 
@@ -150,7 +146,7 @@ Status key:
 
 | Module | Status | Notes |
 | ------ | ------ | ----- |
-| `code` | partial (faithful for load/ensure path) | `code:ensure_loaded/1`, `code:load_file/1`, `code:which/1`, `code:get_path/0`, `code:add_path/1`, `code:add_patha/1`, `code:add_pathz/1`, `code:lib_dir/1`, `code:priv_dir/1`, `code:is_loaded/1`, `code:pre_loaded/0`, `code:all_loaded/0`, `code:purge/1`, `code:delete/1` intercepted as native BIFs over DREAM's code registry. On-demand auto-load hook is wired (D1b). Hot code reload is implemented at the module level. |
+| `code` | partial (faithful for load/ensure path) | `code:ensure_loaded/1`, `code:load_file/1`, `code:which/1`, `code:get_path/0`, `code:add_path/1`, `code:add_patha/1`, `code:add_pathz/1`, `code:lib_dir/1`, `code:priv_dir/1`, `code:is_loaded/1`, `code:pre_loaded/0`, `code:all_loaded/0`, `code:purge/1`, `code:delete/1` intercepted as native BIFs over DREAM's code registry. Modules auto-load on demand, and module-level hot reload is implemented. |
 | `init` | stubbed | `init:get_argument/1,2`, `init:get_arguments/0`, `init:get_plain_arguments/0` intercepted and answered from the scheduler's `InitArgs` table (populated from `--vm-args` / `-- erl_flags`). |
 
 ### BIFs not covered above (selected gaps)
@@ -172,7 +168,7 @@ Status key:
 
 ## Phoenix / Elixir stack expectations
 
-What a Phoenix-shaped program needs, and current status under DREAM v0.5.
+What a Phoenix-shaped program needs, and its current verified status.
 
 | Requirement | Status | Evidence |
 | ----------- | ------ | -------- |
@@ -183,32 +179,26 @@ What a Phoenix-shaped program needs, and current status under DREAM v0.5.
 | `gen_tcp` for Bandit plain-HTTP listener | faithful | G1a acceptance: plain HTTP endpoint |
 | `application:ensure_all_started` (Phoenix boot tree) | faithful | G1a/G1b acceptance: full Phoenix + Bandit + Phoenix.PubSub + Phoenix.Presence boot |
 | `persistent_term` (Phoenix router table) | faithful | Used on every request; acceptance passes |
-| On-demand code loading (hundreds of modules) | faithful | D1b landed; daemon auto-loads modules lazily |
-| Hot code reload | faithful | `code:purge/1` + `code:load_file/1` wired; tested in acceptance |
-| `telemetry` events (Phoenix metrics, request logging) | stubbed | Handlers registered but never fired; counters and metrics are silent |
-| `file` write ops (Phoenix access log, static file cache) | partial (verify) | Read path faithful; write path routes through auto-loaded OTP code |
-| `io` interactive / group-leader (IEx, mix tasks) | unimplemented | `nouser` mode suppresses the prim_tty cascade; headless-only |
-| `public_key` / X.509 parsing (custom cert handling) | unimplemented | Not on v0.5 acceptance path |
-| `gen_udp` (Phoenix Channels over UDP) | unimplemented | Not on v0.5 acceptance path |
+| On-demand code loading (hundreds of modules) | faithful | The runtime auto-loads modules lazily |
+| Hot code reload | faithful | `code:purge/1` and `code:load_file/1` are exercised by acceptance tests |
+| `telemetry` events (Phoenix metrics, request logging) | faithful | Attach, attach-many, execute, detach, and handler delivery run end to end in telemetry probes and a Mix-project differential |
+| `file` write ops (Phoenix access log, static file cache) | partial | Common write, copy, compressed-file, and archive paths run over OTP `file` code backed by DREAM's native substrate; the complete option surface is not yet claimed |
+| `io` interactive / group-leader (IEx, mix tasks) | faithful | Real `user_drv`/`group`/`prim_tty` path with PTY differential coverage for Erlang and IEx shells; non-interactive launch modes deliberately select `dreamvm_user_io`. |
+| `public_key` / X.509 parsing (custom cert handling) | partial | OTP `public_key` code runs over native crypto support; PEM/DER, signing, verification, PKIX, CSR, JWT/JOSE, and SSH certificate paths have differential coverage, while exotic algorithms remain bounded by the crypto matrix |
+| `gen_udp` (UDP application traffic) | partial | Native open, send, receive, close, and controlling-process paths carry end-to-end TFTP and socket differentials; the complete OTP option surface is not yet claimed |
 
 ---
 
 ## Summary
 
-DREAM v0.5 is a faithful execution environment for the Phoenix LiveView
+DREAM is a faithful execution environment for the Phoenix LiveView
 / PubSub / Presence stack in a 3-node cluster over TLS distribution.
-The acceptance gate (11/0, `just acceptance`) is the documented
-evidence.
+The maintained acceptance suite is the documented cluster-level evidence.
 
-Gaps that would block a real Phoenix deployment:
-
-1. `telemetry` is no-op (metrics, request-logging counters are silent).
-   Fix requires `apply_fun` trap+resume (backlog, substantial).
-2. `io` interactive path (IEx, `mix release` CLI tooling) is
-   unimplemented (`nouser` mode only for v0.5).
-3. `public_key` and the incomplete `telemetry` apply_fun substrate are the
-   highest-likelihood gaps for application code that goes beyond the
-   acceptance test surface. `counters` and `atomics` are now faithful.
+This matrix records verified surfaces, not a blanket claim for every OTP
+option. Rows marked partial identify the remaining boundaries; deployment
+requirements beyond the acceptance and differential coverage need a targeted
+oracle rather than an inference from module presence.
 
 For a complete picture of what is deferred and why, see
 `docs/process/backlog.md` *BEAM-compat bugs* sections.
