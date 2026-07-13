@@ -1,14 +1,11 @@
 //! In-VM wrappers over `erly_symbols` identity types.
 //!
-//! Per ADR 0004, these wrappers carry any DREAM-specific data layout
-//! needed internally while delegating identity semantics to the
-//! canonical `erly-symbols` types. Equality, ordering, and hashing
-//! are defined on the wrapped canonical value.
+//! These wrappers carry DREAM-specific in-VM layout while delegating identity
+//! semantics to the canonical `erly-symbols` types. Equality, ordering, and
+//! hashing are defined on the wrapped canonical value.
 //!
 //! Each wrapper is `#[repr(transparent)]` over its inner type because
-//! the layouts match -- the wrappers add no extra fields in v0.1.
-//! Future phantom-typed extensions (e.g. multi-tenant partitioning)
-//! may change this; the repr attribute will be revisited then.
+//! the layouts match and the wrappers add no fields.
 
 pub use erly_symbols::NodeName;
 
@@ -17,7 +14,7 @@ pub use erly_symbols::NodeName;
 /// Identity semantics delegate to the canonical `erly_symbols::Pid`.
 /// The wrapper exists so DREAM can evolve its internal pid layout
 /// (e.g. a local-scheduler fast path) without forking the canonical
-/// identity type (ADR 0004).
+/// identity type.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(transparent)]
 pub struct Pid(pub erly_symbols::Pid);
@@ -81,7 +78,7 @@ static REF_COUNTER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU6
 /// Returns a fresh `u64` shared across all ref spaces in the node. Callers
 /// that need the OTP wire shape split it into id words via
 /// [`ref_counter_words`]. The counter starts at 1 so the first ref's low
-/// word is non-zero, matching historical behaviour.
+/// word is non-zero.
 pub fn next_ref_counter() -> u64 {
     REF_COUNTER.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
 }

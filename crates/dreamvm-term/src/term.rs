@@ -53,17 +53,17 @@ use crate::{AtomIndex, MagicPayload, Pid, Port, Ref, ReprView};
 /// (`erts/emulator/beam/erl_map.h`, line 96: `#define MAP_SMALL_MAP_LIMIT (32)`).
 const MAP_SMALL_MAP_LIMIT: usize = 32;
 
-/// Build an `imbl::HashMap` HamtMap interior, off-heaping every key/value under
-/// the C4 copying-collector flip (C1.6, design section 9.9.2). A HamtMap is
+/// Build an `imbl::HashMap` HAMT interior, copying every key and value into
+/// heap-independent storage when process arenas are enabled. A HAMT is
 /// structurally shared (`Arc`-backed); the in-place boxed-interior trace skips
 /// it (a rewrite of a shared node would alias every clone, in this process and
 /// in others / ETS / persistent_term -- a UAF), so its interior cons MUST be the
-/// heap-independent `Box`-RAII form, never arena-resident. By design section
-/// 9.9.0 `copy_into(off_heap)` is value-preserving, so the map's value-based
+/// heap-independent form, never arena-resident. `copy_into(off_heap)` is
+/// value-preserving, so the map's value-based
 /// `Hash`/`Eq`/ordering are unchanged.
 ///
-/// Flip-OFF (default / safe-cons-box) this is the identity collect -- no arena
-/// exists, so there is no separable off-heap form and `copy_into` is `clone`.
+/// Without process arenas this is an ordinary collection because every term is
+/// already independently owned.
 #[inline]
 fn hamt_from_sorted_pairs(pairs: Vec<(Term, Term)>) -> imbl::HashMap<Term, Term> {
     #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
@@ -208,21 +208,20 @@ impl SortedMap {
         self.0.iter()
     }
 
-    /// Mutably borrow the underlying sorted pairs for the C4 copying collector's
-    /// boxed-interior trace (C1.5): the GC evacuates each interior key/value cons
+    /// Mutably borrow the underlying sorted pairs for the copying collector's
+    /// boxed-interior trace. The collector evacuates each interior key/value cons
     /// cell into to-space and rewrites the slot in place.
     ///
     /// # Why this does NOT break the sort invariant
     ///
     /// A copying GC relocates a cons cell to a new address but does not change
     /// the *logical term* it represents; `Term: Ord` projects through `view()`
-    /// and walks the spine by value, never reading a cell address (design
-    /// section 9.9.0). So a key rewrite performed by the collector is
+    /// and walks the spine by value, never reading a cell address. A key rewrite
+    /// performed by the collector is therefore
     /// value-preserving -- it cannot reorder keys, and the strictly-ascending
     /// invariant `from_sorted_unchecked` asserts is preserved. The boxed-interior
     /// trace is the ONLY intended caller; a general public mutable accessor would
-    /// invite a non-value-preserving edit, so this is scoped `pub(crate)` (design
-    /// section 9.9.6).
+    /// invite a non-value-preserving edit, so this is scoped `pub(crate)`.
     ///
     /// Gated to `unsafe-arena` (its only caller is `arena_kernel`, which compiles
     /// only under that feature) so it is not dead code in the default build.
@@ -321,7 +320,7 @@ pub struct FunClosure {
     pub fun_label: u32,
     /// Captured free variables (the environment vector).
     ///
-    /// Bound into X-registers starting at X[arity] on call entry, following
+    /// Bound into X-registers starting at `X[arity]` on call entry, following
     /// OTP's `call_fun` convention (`beam_common.c:1631-1633`):
     /// `for i in 0..num_free: reg[i + arity] = funp->env[i]`.
     pub env: Vec<Term>,
@@ -456,10 +455,10 @@ impl NativeRecord {
 /// The universal BEAM value type: a single tagged `u64` machine word.
 ///
 /// All BEAM-facing surfaces in DREAM (BIFs, interpreter, mailbox,
-/// distribution) pass values as `Term`. The storage is a tagged word
-/// (narrow-`Term` N3, ADR 0013): immediate small ints / nil / non_value ride
-/// in the word; cons is a `0b001`-tagged `ConsCell` pointer; every other
-/// value is a `0b000`-tagged [`tagged::Boxed`] pointer. The `Repr`-shaped
+/// distribution) pass values as `Term`. The storage is a tagged word.
+/// Immediate small integers, atoms, nil, and the internal non-value sentinel
+/// live in the word. Cons cells and other heap-backed values use tagged
+/// pointers. The representation-shaped
 /// match surface is the [`ReprView`](crate::ReprView) /
 /// [`ReprViewMut`](crate::ReprViewMut) / [`ReprOwned`](crate::ReprOwned)
 /// projections produced by [`view`](Self::view) / [`view_mut`](Self::view_mut)
@@ -530,28 +529,27 @@ impl Term {
         Term(tagged::boxed_alloc(b))
     }
 
-    /// C9 diagnostic only: wrap a raw word for a NON-OWNING scan. The caller MUST
-    /// `mem::forget` the result so its `Drop` never frees a payload owned
-    /// elsewhere -- this only reuses the `first_foreign_cons` walker over a
-    /// borrowed cell word.
+    /// Wrap a raw word for a non-owning leak-diagnostic scan.
+    ///
+    /// The caller must `mem::forget` the result so its `Drop` does not free a
+    /// payload owned elsewhere.
     #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
     pub fn from_raw_word_for_scan(w: u64) -> Term {
         Term(w)
     }
 
-    /// C9 cross-process leak diagnostic (DREAMVM_GC_LEAK_POISON tooling): `true`
+    /// Leak diagnostic: `true`
     /// when this term's transitive cons+boxed closure reaches a cell holding the
     /// `Slab::drop` poison sentinel -- i.e. a dangling pointer into a reclaimed-
     /// and-leaked (poisoned) region. Walks raw words, never panicking on poison.
-    /// Used at the inter-process delivery boundaries to find the path that leaked
-    /// a foreign-region pointer into a receiver. See
-    /// `docs/design/c4-copying-collector.md` section 9.11.12.
+    /// Used at inter-process delivery boundaries to find the path that leaked a
+    /// foreign-region pointer into a receiver.
     #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
     pub fn contains_poison(&self) -> bool {
         tagged::contains_poison_word(self)
     }
 
-    /// C9 cross-process leak diagnostic: the first `(owner, freed, addr)` in this
+    /// Return the first `(owner, freed, addr)` in this
     /// term's cons closure that is a dangling cross-process pointer relative to
     /// `self_id` (a LIVE foreign region or an already-freed one). `None` when
     /// fully self-owned (live) or off-heap.
@@ -616,16 +614,13 @@ impl Term {
     /// The number of `Term` references that share this term's boxed heap cell --
     /// the count of outer holders.
     ///
-    /// Under the default / `safe-cons-box` build (`Box`-RAII) this is always `1`
-    /// (every boxed payload has exactly one owner; `Clone` deep-copies). Under the
-    /// C4 copying-collector flip (`unsafe-arena`, `Arc<Boxed>` -- design section
-    /// 9.11) a `Clone` SHARES the box (an `Arc` bump), so N `Term`s can name one
-    /// cell, and this returns the outer `Arc` strong count. For a non-boxed term
-    /// (immediate / cons) it is `1`.
+    /// Under the default and `safe-cons-box` builds this is always `1` because
+    /// cloning deep-copies each boxed payload. With `unsafe-arena`, boxed
+    /// payloads use `Arc`; this returns that outer strong count. It also returns
+    /// `1` for immediate and cons terms.
     ///
-    /// The resource-close hook (`dreamvm-gc`) gates on this so a `Resource`'s
-    /// destructor fires only when the LAST `Term` reference to its box is
-    /// collected, never per shared dead cell (SE-12).
+    /// The resource close hook uses this so a resource destructor runs only
+    /// when the last term reference to its box is collected.
     #[inline]
     pub fn boxed_strong_count(&self) -> usize {
         // `boxed_strong_count` is a safe facade: it reads the count without
@@ -634,7 +629,7 @@ impl Term {
         tagged::boxed_strong_count(self.0)
     }
 
-    /// Consume this term, projecting it as an owned [`ReprOwned`].
+    /// Consume this term, projecting it as an owned [`crate::ReprOwned`].
     ///
     /// Retained name for the call sites that destructure a term by value.
     /// Equivalent to [`into_repr_owned`](Self::into_repr_owned).
@@ -651,8 +646,8 @@ impl Term {
     /// must never appear in a mailbox, a live register, or ETF-encoded output.
     ///
     /// Corresponds conceptually to BEAM's `THE_NON_VALUE` sentinel
-    /// (`0xFFFFFFFFFFFFFFC0` on 64-bit BEAM). DREAM uses an enum variant
-    /// rather than a raw bit pattern because `Term` is not pointer-sized.
+    /// (`0xFFFFFFFFFFFFFFC0` on 64-bit BEAM). DREAM uses its own reserved
+    /// immediate word.
     pub const NON_VALUE: Term = Term(tagged::NON_VALUE_WORD);
 
     /// Returns `true` iff this term is the internal `NON_VALUE` sentinel.
@@ -667,12 +662,12 @@ impl Term {
     /// Construct an immediate atom `Term`.
     ///
     /// The name is interned into the process-global [`crate::atom_registry`],
-    /// and the atom word is `(canonical_index << 3) | TAG_ATOM` (task #40 flip).
-    /// Because the registry index is canonical (one per unique name,
-    /// process-wide), `.index()` on any atom `Term` is now a stable identity
-    /// usable for `==` / `Hash` / `Display` AND as the JIT type-guard key --
-    /// unlike the old untabled `index=0` sentinel, distinct names always get
-    /// distinct indices.
+    /// and the term stores that canonical index. Equal names therefore produce
+    /// equal terms across VM instances in the same process.
+    ///
+    /// This low-level constructor does not apply a VM's configured atom limit.
+    /// Code accepting dynamic or untrusted names should use the atom-table API,
+    /// which reports `system_limit` instead of exhausting the global registry.
     #[inline]
     pub fn atom(a: Atom) -> Term {
         Term::from_raw_word(tagged::atom_encode(
@@ -685,14 +680,14 @@ impl Term {
     ///
     /// OTP normalises bignum results back to small integers eagerly
     /// (`erl_arith.c` `IS_SSMALL` check after every big-integer operation).
-    /// DREAM enforces the same invariant at the constructor: `Repr::BigInt`
-    /// only ever holds values outside i64 range. This is load-bearing for
+    /// DREAM enforces the same invariant at the constructor: the heap bignum
+    /// representation only holds values outside the `i64` range. This preserves
     /// `Ord` / `Eq` consistency -- without it, `Term::bigint(BigInt::from(5))`
     /// would cmp-equal but not eq-equal to `Term::int(5)`, violating the
     /// `Ord` contract that `a.cmp(&b) == Equal => a == b`.
     ///
     /// The demote is unconditional: the `to_i64()` branch runs in every build
-    /// mode, so a `Repr::BigInt` produced here can never hold an i64-range
+    /// mode, so a heap bignum produced here can never hold an `i64`-range
     /// value. No assert is needed -- the invariant is enforced by construction.
     #[inline]
     pub fn bigint(n: NumBigInt) -> Term {
@@ -709,7 +704,7 @@ impl Term {
         Term::bigint(n)
     }
 
-    /// Returns `true` iff this term is a bigint (`Repr::BigInt`).
+    /// Returns `true` if this term uses the heap bignum representation.
     ///
     /// Note: BEAM's `is_integer/1` BIF returns `true` for both `Int` and
     /// `BigInt`. Use `is_integer()` for that test; `is_bigint()` is for
@@ -763,7 +758,7 @@ impl Term {
         )
     }
 
-    /// Returns `true` iff this term is a float (`Repr::Float`).
+    /// Returns `true` if this term is a float.
     ///
     /// Matches BEAM's `is_float/1` BIF semantics: only IEEE 754 double-precision
     /// floats; integers do not qualify.
@@ -775,7 +770,7 @@ impl Term {
         matches!(self.view(), ReprView::Float(_))
     }
 
-    /// Returns `true` iff this term is an atom (`Repr::Atom`).
+    /// Returns `true` if this term is an atom.
     ///
     /// Matches BEAM's `is_atom/1` BIF semantics. The atom `'true'`, `'false'`,
     /// and `'undefined'` are atoms; they do not have a separate boolean type.
@@ -791,14 +786,8 @@ impl Term {
     /// Matches BEAM's `is_binary/1` BIF: `true` only for a byte-aligned,
     /// whole-byte value, `false` for a genuinely sub-byte bitstring.
     ///
-    /// Under the canonical-repr invariant a `Repr::BitBinary` is always
-    /// sub-byte (a byte-aligned view is demoted to `Repr::Binary` by
-    /// [`Term::bitstring`]), so `is_binary` is `true` exactly for
-    /// `Repr::Binary`. As of bit-binary chunk 1 nothing constructs a sub-byte
-    /// `BitBinary`, so `is_binary` and [`is_bitstring`](Self::is_bitstring)
-    /// still agree on every value that can exist -- chunks 2-3 introduce the
-    /// sub-byte values that make them diverge, exactly as OTP's `is_binary_1`
-    /// / `is_bitstring_1` do.
+    /// [`Term::bitstring`] canonicalizes byte-aligned views to ordinary
+    /// binaries, so bit-binary values always have a sub-byte tail.
     ///
     /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_binary_1` (line 195).
     #[inline]
@@ -810,8 +799,8 @@ impl Term {
     /// bitstring.
     ///
     /// Matches BEAM's `is_bitstring/1` BIF: `true` for both whole-byte
-    /// binaries (`Repr::Binary`) and sub-byte bitstrings (`Repr::BitBinary`).
-    /// The superset of [`is_binary`](Self::is_binary).
+    /// binaries and sub-byte bitstrings. This is the superset of
+    /// [`is_binary`](Self::is_binary).
     ///
     /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_bitstring_1`
     /// (line 209).
@@ -876,7 +865,7 @@ impl Term {
         matches!(self.view(), ReprView::Nil | ReprView::Cons(_, _))
     }
 
-    /// Returns `true` iff this term is a tuple (`Repr::Tuple`).
+    /// Returns `true` if this term is a tuple.
     ///
     /// Matches BEAM's `is_tuple/1` BIF semantics. The empty tuple `{}` and
     /// tuples of any arity qualify.
@@ -923,7 +912,7 @@ impl Term {
         }
     }
 
-    /// Returns `true` iff this term is a map (`Repr::Map`).
+    /// Returns `true` if this term is a map.
     ///
     /// Matches BEAM's `is_map/1` BIF semantics. The empty map `#{}` qualifies.
     ///
@@ -933,7 +922,7 @@ impl Term {
         matches!(self.view(), ReprView::Map(_) | ReprView::HamtMap(_))
     }
 
-    /// Returns `true` iff this term is a pid (`Repr::Pid`).
+    /// Returns `true` if this term is a pid.
     ///
     /// Matches BEAM's `is_pid/1` BIF semantics.
     ///
@@ -943,10 +932,10 @@ impl Term {
         matches!(self.view(), ReprView::Pid(_))
     }
 
-    /// Returns `true` iff this term is a reference (`Repr::Ref`).
+    /// Returns `true` if this term is a reference.
     ///
-    /// Matches BEAM's `is_reference/1` BIF semantics. Resource terms
-    /// (`Repr::Resource`) are NOT references for this predicate -- they are
+    /// Matches BEAM's `is_reference/1` BIF semantics. Resource terms are not
+    /// references for this predicate; they are
     /// an additive DREAM extension and are opaque to the BIF.
     ///
     /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_reference_1`.
@@ -955,7 +944,7 @@ impl Term {
         matches!(self.view(), ReprView::Ref(_))
     }
 
-    /// Returns `true` iff this term is a port (`Repr::Port`).
+    /// Returns `true` if this term is a port.
     ///
     /// Matches BEAM's `is_port/1` BIF semantics.
     ///
@@ -965,15 +954,14 @@ impl Term {
         matches!(self.view(), ReprView::Port(_))
     }
 
-    /// Returns `true` iff this term is a fun/closure (`Repr::Fun`).
+    /// Returns `true` if this term is a fun or closure.
     ///
     /// Matches BEAM's `is_function/1` BIF semantics. Both local closures and
     /// external `fun M:F/A` references qualify.
     ///
     /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_function_1`.
     ///
-    /// Note: the internal `is_fun()` predicate is an alias with a shorter name
-    /// retained for historical callers; prefer `is_function()` in new code
+    /// The shorter internal `is_fun()` predicate is an alias. Prefer this name
     /// where the BEAM BIF correspondence should be obvious.
     #[inline]
     pub fn is_function(&self) -> bool {
@@ -1040,8 +1028,7 @@ impl Term {
     /// Construct the empty-list (`[]`) `Term`.
     ///
     /// Corresponds to BEAM's `NIL_EXT` (tag 106) and the Erlang literal `[]`.
-    /// Every proper list terminates with `nil()`; use this constructor instead
-    /// of `Term(Repr::Nil)` so nil construction has a single named site.
+    /// Every proper list terminates with `nil()`.
     #[inline]
     pub fn nil() -> Term {
         Term(tagged::NIL_WORD)
@@ -1054,7 +1041,7 @@ impl Term {
     /// `i64` outside that range cannot be an immediate, so it boxes as a
     /// `BigInt` -- a value-identical integer term whose Display / `cmp` / `eq`
     /// / `Hash` / ETF are indistinguishable from a small int (the small/big
-    /// boundary is not observable to Erlang; ADR 0013 "i61 vs i60"). So every
+    /// boundary is not observable to Erlang). Every
     /// `i64` is representable and `Term::int(i64::MAX)` is still an integer.
     #[inline]
     pub fn int(n: i64) -> Term {
@@ -1118,12 +1105,9 @@ impl Term {
 
     /// Construct a map `Term` from an already-built [`SortedMap`].
     ///
-    /// Named constructor for the `Term(Repr::Map(Box::new(sm)))` shape that a
-    /// handful of map-building call sites wrote inline (narrow-`Term` N3 step 3
-    /// routes those off the bare `Repr::Map` construction). Like every other
-    /// map constructor it upholds the `Repr::Map` <= 32-entry invariant by
-    /// promoting larger maps to `Repr::HamtMap`; inline `Repr::Map`
-    /// construction bypassed that promotion, so this is the canonical path.
+    /// Maps with at most 32 entries use the compact sorted representation;
+    /// larger maps are promoted to a HAMT. Use this constructor instead of
+    /// selecting a representation directly.
     #[inline]
     pub fn map_from_sorted_map(sm: SortedMap) -> Term {
         if sm.len() > MAP_SMALL_MAP_LIMIT {
@@ -1136,13 +1120,8 @@ impl Term {
     /// Construct a large-map `Term` directly from a HAMT, without the
     /// flat-vs-HAMT promotion check.
     ///
-    /// Named constructor for the `Term(Repr::HamtMap(Box::new(hamt)))` shape a
-    /// few map-mutation sites wrote inline (narrow-`Term` N3 step 3 routes
-    /// those off the bare `Repr::HamtMap` construction). Unlike
-    /// [`Self::map_from_pairs`], this performs **no** entry-count demotion: the
-    /// caller owns the HAMT representation choice (these sites produce a HAMT
-    /// after an insert/remove and keep it as one). This preserves the exact
-    /// pre-N3 behaviour of the inline construction.
+    /// Unlike [`Self::map_from_pairs`], this does not demote small maps. The
+    /// caller is explicitly choosing to preserve the HAMT representation.
     #[inline]
     pub fn hamt_map(hamt: imbl::HashMap<Term, Term>) -> Term {
         Term::from_boxed(Boxed::HamtMap(hamt_off_heap(hamt)))
@@ -1152,7 +1131,7 @@ impl Term {
     /// off-heap `Box`-RAII form, skipping the whole-map off-heap copy.
     ///
     /// [`Self::hamt_map`] re-off-heaps every key/value because its callers may
-    /// hand it arena-resident interiors (C1.6, design section 9.9.2): a HamtMap
+    /// hand it arena-resident interiors: a HAMT
     /// is structurally shared, so a node pointing into a collectable young
     /// `Region` would dangle after that process's next GC. That whole-map copy
     /// is O(map size). The map-mutation opcodes (`put_map_assoc` /
@@ -1178,11 +1157,8 @@ impl Term {
 
     /// Construct a binary `Term` from owned bytes.
     ///
-    /// Corresponds to BEAM's `BINARY_EXT`. DREAM's binary representation is
-    /// byte-granular at v0.4/v0.5 (`Repr::Binary(Vec<u8>)`); see the
-    /// crate-level binary-representation deferral note. Used by binary
-    /// pattern matching (`bs_get_tail`, fixed-size `binary` segments) to
-    /// materialise extracted sub-binaries.
+    /// Used by binary pattern matching (`bs_get_tail`, fixed-size `binary`
+    /// segments) to materialise extracted sub-binaries.
     #[inline]
     pub fn binary(bytes: Vec<u8>) -> Term {
         // arc B: `Vec<u8>` -> `Arc<[u8]>` (one copy at construction, where the
@@ -1211,11 +1187,8 @@ impl Term {
     /// `docs/design/bit-level-binary-representation.md` Section 3.2
     /// (design risk #1).
     ///
-    /// Trade-off accepted for v0.6: the demote copies the byte-aligned slice
-    /// rather than sharing the `Arc`, so a byte-aligned sub-binary does not
-    /// share storage. The zero-copy byte-aligned sub-binary is the separate
-    /// refc-binary perf follow-on (design Section 6); it does not change this
-    /// invariant.
+    /// Byte-aligned sub-binaries currently copy the selected slice instead of
+    /// sharing storage. This preserves the canonical representation invariant.
     #[inline]
     pub fn bitstring(data: Arc<[u8]>, bit_offset: u64, bit_len: u64) -> Term {
         if bit_offset.is_multiple_of(8) && bit_len.is_multiple_of(8) {
@@ -1343,19 +1316,13 @@ impl Term {
     }
 
     // -----------------------------------------------------------------------
-    // Constructor-wrapping pre-pass (narrow-Term chunk N1, ADR 0013).
-    //
-    // These constructors and accessors wrap the (still-boxed) `Repr` so that
-    // no crate other than `dreamvm-term` names a `Repr::` variant. The
-    // representation flip (N3) then touches only `term.rs`: it rewrites these
-    // bodies and leaves every call site untouched. See ADR 0013 chunk N1 and
-    // `docs/crates/dreamvm-term.md`.
+    // Keep construction and projection behind this facade so no dependent
+    // crate needs to know the tagged-word representation.
     // -----------------------------------------------------------------------
 
     /// Construct an IEEE 754 double `Term`.
     ///
-    /// Corresponds to BEAM's `NEW_FLOAT_EXT` (tag 70). Named constructor for
-    /// `Repr::Float`; use instead of `Term(Repr::Float(v))`.
+    /// Corresponds to BEAM's `NEW_FLOAT_EXT` (tag 70).
     #[inline]
     pub fn float(v: f64) -> Term {
         Term::from_boxed(Boxed::Float(v))
@@ -1365,8 +1332,7 @@ impl Term {
     ///
     /// Corresponds to BEAM's `LIST_EXT` (tag 108). Proper lists are a chain
     /// of cons cells terminated by [`Term::nil`]; an improper list terminates
-    /// with a non-nil tail. Named constructor for `Repr::Cons`; use instead of
-    /// `Term(Repr::Cons(Box::new((head, tail))))`.
+    /// with a non-nil tail.
     #[inline]
     pub fn cons(head: Term, tail: Term) -> Term {
         Term(tagged::cons_alloc(head, tail))
@@ -1374,9 +1340,7 @@ impl Term {
 
     /// Construct a tuple `Term` from its elements.
     ///
-    /// Corresponds to BEAM's `SMALL_TUPLE_EXT` / `LARGE_TUPLE_EXT`. Named
-    /// constructor for `Repr::Tuple`; use instead of
-    /// `Term(Repr::Tuple(Box::new(elems)))`.
+    /// Corresponds to BEAM's `SMALL_TUPLE_EXT` and `LARGE_TUPLE_EXT`.
     #[inline]
     pub fn tuple(elems: Vec<Term>) -> Term {
         Term::from_boxed(Boxed::Tuple(elems.into()))
@@ -1435,9 +1399,8 @@ impl Term {
         Term::from_boxed(Boxed::Tuple(elems))
     }
 
-    /// Construct a 4-tuple `{A, B, C, D}` directly into the inline
-    /// [`TupleElems`](tagged::TupleElems) store, with no transient
-    /// `Vec<Term>` heap allocation.
+    /// Construct a 4-tuple `{A, B, C, D}` directly into inline tuple storage,
+    /// with no transient `Vec<Term>` heap allocation.
     ///
     /// The inline tuple capacity is four elements, so this is the last arity
     /// where the direct constructor avoids both the temporary Vec and any
@@ -1454,10 +1417,7 @@ impl Term {
 
     /// Construct a pid `Term` from an in-VM [`Pid`].
     ///
-    /// Corresponds to BEAM's `NEW_PID_EXT` (tag 88). Named constructor for
-    /// `Repr::Pid`; use instead of `Term(Repr::Pid(Box::new(pid)))`. N3 makes
-    /// dense-node-local pids immediate via the node-index table; this
-    /// constructor is the single site that decision routes through.
+    /// Corresponds to BEAM's `NEW_PID_EXT` (tag 88).
     #[inline]
     pub fn pid(pid: Pid) -> Term {
         Term::from_boxed(Boxed::Pid(pid))
@@ -1465,8 +1425,7 @@ impl Term {
 
     /// Construct a port `Term` from an in-VM [`Port`].
     ///
-    /// Corresponds to BEAM's `V4_PORT_EXT` (tag 120). Named constructor for
-    /// `Repr::Port`; use instead of `Term(Repr::Port(Box::new(port)))`.
+    /// Corresponds to BEAM's `V4_PORT_EXT` (tag 120).
     #[inline]
     pub fn port(port: Port) -> Term {
         Term::from_boxed(Boxed::Port(port))
@@ -1474,9 +1433,7 @@ impl Term {
 
     /// Construct a reference `Term` from an in-VM [`Ref`].
     ///
-    /// Corresponds to BEAM's `NEWER_REFERENCE_EXT` (tag 90). Named constructor
-    /// for `Repr::Ref`; use instead of `Term(Repr::Ref(Box::new(r)))`. Refs
-    /// stay boxed in N3 (160-bit id array; OTP boxes refs too).
+    /// Corresponds to BEAM's `NEWER_REFERENCE_EXT` (tag 90).
     #[inline]
     pub fn reference(r: Ref) -> Term {
         Term::from_boxed(Boxed::Ref(r))
@@ -1491,7 +1448,7 @@ impl Term {
     /// `binary:compile_pattern/1` (as `element(2, {bm|ac, Ref})`). The consumer
     /// BIF recovers `program` via [`Term::magic_payload`]; every term observable
     /// (is_reference, ordering, hashing, printing, ETF) sees only the `Ref`
-    /// identity. ADR 0013 section 3.
+    /// identity.
     #[inline]
     pub fn magic_reference(r: Ref, program: MagicPayload) -> Term {
         Term::from_boxed(Boxed::MagicRef(Box::new((r, program))))
@@ -1512,10 +1469,10 @@ impl Term {
     ///
     /// The caller's `idx` carries the canonical `Atom`; its per-table packed
     /// index is **re-canonicalized** through the process-global
-    /// [`crate::atom_registry`] (the atom's identity is the string, ADR 0004,
-    /// not the table slot -- so the immediate word always encodes the one
+    /// [`crate::atom_registry`] (the atom's identity is the string, not the
+    /// table slot, so the immediate word always encodes the one
     /// canonical registry index regardless of which `dreamvm-atom-table`
-    /// instance produced `idx`). Task #40 flip.
+    /// instance produced `idx`).
     #[inline]
     pub fn atom_indexed(idx: AtomIndex) -> Term {
         Term::from_raw_word(tagged::atom_encode(
@@ -1523,7 +1480,7 @@ impl Term {
         ))
     }
 
-    /// Borrow the inner `i64`, if this term is a small integer (`Repr::Int`).
+    /// Return the `i64` value if this term is a small integer.
     ///
     /// Returns `None` for a bignum, a float, or any non-integer term. A bignum
     /// in `i64` range cannot exist under the [`Term::bigint`] demote invariant,
@@ -1536,7 +1493,7 @@ impl Term {
         tagged::small_int(self)
     }
 
-    /// Borrow the inner `f64`, if this term is a float (`Repr::Float`).
+    /// Return the `f64` value if this term is a float.
     #[inline]
     pub fn as_float(&self) -> Option<f64> {
         match self.view() {
@@ -1545,10 +1502,9 @@ impl Term {
         }
     }
 
-    /// Borrow the inner [`NumBigInt`], if this term is a bignum (`Repr::BigInt`).
+    /// Borrow the [`NumBigInt`] if this term is a bignum.
     ///
-    /// Returns `None` for a small integer (which is `Repr::Int`, not
-    /// `Repr::BigInt`) or any non-integer term.
+    /// Returns `None` for a small integer or any non-integer term.
     #[inline]
     pub fn as_bigint(&self) -> Option<&NumBigInt> {
         match self.view() {
@@ -1557,7 +1513,7 @@ impl Term {
         }
     }
 
-    /// Borrow the inner [`AtomIndex`], if this term is an atom (`Repr::Atom`).
+    /// Borrow the [`AtomIndex`] if this term is an atom.
     #[inline]
     pub fn as_atom(&self) -> Option<&AtomIndex> {
         match self.view() {
@@ -1566,7 +1522,7 @@ impl Term {
         }
     }
 
-    /// Returns `true` iff this term is the empty list (`Repr::Nil`).
+    /// Returns `true` if this term is the empty list.
     ///
     /// Matches BEAM's `is_nil` / the `[]` literal. Distinct from
     /// [`is_list`](Self::is_list), which is also `true` for cons cells.
@@ -1575,8 +1531,7 @@ impl Term {
         matches!(self.view(), ReprView::Nil)
     }
 
-    /// Borrow the head and tail of a cons cell, if this term is one
-    /// (`Repr::Cons`). Returns `None` for nil and every non-cons term.
+    /// Borrow the head and tail if this term is a cons cell.
     #[inline]
     pub fn as_cons(&self) -> Option<(&Term, &Term)> {
         match self.view() {
@@ -1585,7 +1540,7 @@ impl Term {
         }
     }
 
-    /// Borrow the elements of a tuple, if this term is one (`Repr::Tuple`).
+    /// Borrow the elements if this term is a tuple.
     #[inline]
     pub fn as_tuple(&self) -> Option<&[Term]> {
         match self.view() {
@@ -1594,7 +1549,7 @@ impl Term {
         }
     }
 
-    /// Borrow the inner [`Pid`], if this term is a pid (`Repr::Pid`).
+    /// Borrow the [`Pid`] if this term is a pid.
     #[inline]
     pub fn as_pid(&self) -> Option<&Pid> {
         match self.view() {
@@ -1603,7 +1558,7 @@ impl Term {
         }
     }
 
-    /// Borrow the inner [`Port`], if this term is a port (`Repr::Port`).
+    /// Borrow the [`Port`] if this term is a port.
     #[inline]
     pub fn as_port(&self) -> Option<&Port> {
         match self.view() {
@@ -1612,7 +1567,7 @@ impl Term {
         }
     }
 
-    /// Borrow the inner [`Ref`], if this term is a reference (`Repr::Ref`).
+    /// Borrow the [`Ref`] if this term is a reference.
     #[inline]
     pub fn as_reference(&self) -> Option<&Ref> {
         match self.view() {
@@ -1621,8 +1576,7 @@ impl Term {
         }
     }
 
-    /// Borrow the inner [`ResourceRef`], if this term is a resource
-    /// (`Repr::Resource`).
+    /// Borrow the [`ResourceRef`] if this term is a resource.
     #[inline]
     pub fn as_resource(&self) -> Option<&ResourceRef> {
         match self.view() {
@@ -1631,7 +1585,7 @@ impl Term {
         }
     }
 
-    /// Borrow the inner [`FunClosure`], if this term is a fun (`Repr::Fun`).
+    /// Borrow the [`FunClosure`] if this term is a fun.
     #[inline]
     pub fn as_fun(&self) -> Option<&FunClosure> {
         match self.view() {
@@ -1672,13 +1626,6 @@ impl Term {
     /// and Int/BigInt arms below implement that numeric coercion; every
     /// other pair falls through to `==` (strict `=:=`).
     ///
-    /// ## Post-mortem #3 context
-    ///
-    /// This method was introduced in v0.4 (A4) to unblock BIF bodies
-    /// that were flagged with `TODO(v0.4-floats)` for using Rust `==`
-    /// where BEAM `==` semantics were required. The flagged sites in
-    /// `dreamvm-bif-lists` (key.rs, search.rs, sort.rs) and `dreamvm-bif-maps`
-    /// are switched to `cmp_equiv_eq` in the same chunk.
     #[inline]
     pub fn cmp_equiv_eq(&self, other: &Self) -> bool {
         match (self.view(), other.view()) {

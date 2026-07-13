@@ -1,29 +1,9 @@
-//! [`OffHeapTerm`]: the shared off-heap-detach primitive for non-root storage.
+//! Detached terms for storage that is not a process GC root.
 //!
-//! # Why this exists
-//!
-//! Several VM data structures outlive the process that writes into them and are
-//! NOT GC roots: ETS tables, the persistent_term store, and the timer wheel.
-//! Under the C4 copying-collector flip (`unsafe-arena`) a term written by a
-//! process is arena-resident in that process's collectable young `Region`; the
-//! process's next slot-boundary minor GC bulk-reclaims those cells. A value left
-//! sharing such a cell dangles the moment the writer GCs -- the recurring
-//! ownership-boundary use-after-free class (ETS object-writer, heir-data,
-//! timer-message). The fix is always the same: `copy_into(Arena::off_heap())`
-//! detaches the value into the heap-independent, table-owned `Box`-RAII form
-//! before it crosses into non-root storage.
-//!
-//! [`OffHeapTerm`] makes that detach the ONLY way to construct a stored value.
-//! Its single field is private and its sole constructor [`OffHeapTerm::detach`]
-//! runs the `copy_into(off_heap())` + [`Term::debug_assert_off_heap`] tripwire,
-//! so a write path cannot store a process-collectable cell without going through
-//! the detach -- the use-after-free class becomes a *type error*, not a runtime
-//! hazard. `Deref<Target = Term>` lets every read site treat a `&OffHeapTerm` as
-//! a `&Term` unchanged.
-//!
-//! This is the audit's "guard 2" (the compile-time half) generalised: ETS's
-//! `Stored` and persistent_term's `OffHeap` re-base onto this primitive, and the
-//! timer wheel adopts it so its detach is unskippable at compile time.
+//! ETS tables, `persistent_term`, and timers can outlive the process that
+//! supplies a value. [`OffHeapTerm::detach`] copies that value into
+//! heap-independent storage before it is retained. The private field prevents
+//! callers from constructing an `OffHeapTerm` without performing the copy.
 //!
 //! OTP analogue: ETS, persistent_term, and the BIF timer service each
 //! `copy_struct` the term into their own heap fragment / literal area, fully
@@ -31,38 +11,26 @@
 //! `erl_bif_persistent.c`, `erl_hl_timer.c::create_tmo_msg`). [`OffHeapTerm`] is
 //! that copy, expressed once as a type.
 //!
-//! Flip-OFF (`safe-cons-box` / `unsafe-arena` off): `copy_into(off_heap())` is
-//! `clone()` (the `Box`-RAII path), so the shipped default build is
-//! byte-identical -- the type is a behaviour-preserving wrapper there.
+//! Without `unsafe-arena`, detaching has the same observable value semantics as
+//! cloning because terms already use independently owned cells.
 
 use crate::arena::Arena;
 use crate::term::Term;
 
-/// A [`Term`] GUARANTEED to be off-heap: table-owned `Box`-RAII / literal cells,
-/// never any process's collectable young `Region`.
+/// A [`Term`] detached from every process-owned collectable region.
 ///
-/// The compile-time half of the ownership-boundary escape guard ([`Term::
-/// debug_assert_off_heap`] is the runtime half). The single field is private and
-/// the sole constructor [`OffHeapTerm::detach`] runs `copy_into(Arena::off_heap())`
-/// followed by the debug tripwire, so non-root storage (ETS, persistent_term,
-/// the timer wheel) can only hold a value that went through the detach. That
-/// makes the use-after-free class (a write storing a shared `clone` that dangles
-/// after the writer GCs) a *type error*, not a runtime hazard.
-/// `Deref<Target = Term>` lets read sites treat a `&OffHeapTerm` as a `&Term`
-/// unchanged.
+/// Its only constructor, [`OffHeapTerm::detach`], copies through
+/// [`Arena::off_heap`] and runs the debug ownership check. `Deref<Target =
+/// Term>` lets read paths borrow the detached value as an ordinary term.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OffHeapTerm(Term);
 
 impl OffHeapTerm {
-    /// Detach `t` into the table-owned off-heap arena and wrap it. The ONLY
-    /// constructor: every value entering non-root storage passes through this
-    /// `copy_into(Arena::off_heap())` (byte-identical to `clone` under flip-OFF).
+    /// Detach `t` into heap-independent storage.
     ///
     /// In a debug / test build (or under `DREAMVM_GC_LEAK_POISON`) the
-    /// `debug_assert_off_heap` tripwire panics loudly here if the detached term
-    /// still shares a collectable young-`Region` cell, turning a forgotten
-    /// detach into a pinpointed failure AT the store instead of a later
-    /// use-after-free far from the cause.
+    /// the ownership check panics if the result still reaches a collectable
+    /// process-region cell.
     #[inline]
     pub fn detach(t: &Term) -> OffHeapTerm {
         let off = t.copy_into(&mut Arena::off_heap());

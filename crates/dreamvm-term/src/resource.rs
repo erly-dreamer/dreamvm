@@ -1,20 +1,8 @@
 //! `ErasedResource` and `ResourceRef` -- the term-layer resource types.
 //!
-//! These types live here (layer 4, `dreamvm-term`) so that `Repr::Resource(ResourceRef)`
-//! can be added to the `Repr` enum without inverting the crate layering. The alternative
-//! -- leaving `ResourceRef` in `dreamvm-resources` (layer 5) and depending on it from
-//! `dreamvm-term` (layer 4) -- would create an upward dependency that violates ADR 0001.
-//!
-//! ## Architecture decision (P1, v0.4)
-//!
-//! `ErasedResource` is the minimal type-erased view that the term layer needs to
-//! GC-trace resources: two methods (`is_closed` / `force_close`). Implementors live
-//! in `dreamvm-resources`; that crate adds `dreamvm-term` as a dependency and
-//! implements `ErasedResource` on its `ResourceInner<T>` from outside this crate.
-//!
-//! `ResourceRef` wraps an `Arc<dyn ErasedResource>` and is the handle stored in
-//! `Repr::Resource`. The `from_erased` constructor is `pub` so `dreamvm-resources`
-//! can call it from `Resource<T>::as_resource_ref()`.
+//! The term layer needs a type-erased resource handle but cannot depend on the
+//! higher-level typed resource crate. [`ErasedResource`] is that narrow
+//! boundary, and [`ResourceRef`] stores an `Arc` to an implementation.
 //!
 //! ## Implementors
 //!
@@ -87,10 +75,10 @@ pub trait ErasedResource: Any + Send + Sync {
 // ResourceRef
 // ---------------------------------------------------------------------------
 
-/// A type-erased, reference-counted resource handle stored in `Repr::Resource`.
+/// A type-erased, reference-counted resource handle stored in a resource term.
 ///
-/// `ResourceRef` is the handle stored in `dreamvm_term::Repr::Resource`. It
-/// erases the type `T` so that term-layer code (GC, distribution, BIF dispatch)
+/// `ResourceRef` erases the type `T` so that term-layer code (GC,
+/// distribution, BIF dispatch)
 /// can interact with resources without depending on `dreamvm-resources` or the
 /// concrete resource type.
 ///

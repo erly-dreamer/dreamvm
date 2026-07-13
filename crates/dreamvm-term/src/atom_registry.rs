@@ -1,84 +1,24 @@
-//! The process-global, immortal, monotonic atom registry -- the load-bearing
-//! prerequisite for immediate atoms (task #40 step-b, ADR 0013 section 1.3).
+//! Process-wide atom identities used by immediate atom terms.
 //!
-//! # Why this exists
+//! An atom [`Term`](crate::Term) stores a compact registry index. This module
+//! maps that index back to the canonical `erly_symbols::Atom` needed by term
+//! comparison, hashing, formatting, and [`Term::view`](crate::Term::view).
 //!
-//! Making an atom a tagged-immediate word (`0b011`, ADR 0013 / the N3 playbook
-//! section 1.3) means the word carries only a packed *index*, not the canonical
-//! `erly_symbols::Atom` (`Arc<str>`). `Term`'s `PartialEq`/`Ord`/`Hash`/`Display`
-//! are trait impls with **no atom-table parameter**, so to recover an atom's
-//! string / collation key from an immediate word they need a process-global
-//! `index -> (Atom, ord0)` table they can reach without threading a runtime
-//! handle. `dreamvm-atom-table` cannot serve this: it is a **per-runtime**
-//! sharded instance (constructed ~30 places), it recycles indices with a
-//! generation counter, and it sits at layer 5 -- *above* `dreamvm-term` (layer
-//! 4), so `Term`'s trait impls cannot depend on it. This registry is that
-//! missing piece, and it lives here in `dreamvm-term` precisely so the
-//! parameterless trait impls can reach it.
+//! # Guarantees
 //!
-//! # The invariants that make immediate atoms sound
+//! - A name has one process-wide index. Repeated calls to
+//!   [`intern`](crate::atom_registry::intern) or
+//!   [`AtomRegistry::intern_atom`] return the same identity.
+//! - Indices are monotonic and never recycled. Atom entries live for the rest
+//!   of the process, so references returned by
+//!   [`resolve`](crate::atom_registry::resolve) remain valid.
+//! - Identity still belongs to `erly_symbols::Atom`; [`AtomIndex`] is its
+//!   compact in-VM handle.
 //!
-//! - **Canonical.** One index per unique atom name, process-wide. Every atom
-//!   `Term` routes its index assignment through [`intern`], so
-//!   index-equality `<=>` name-equality -- which is what lets an immediate
-//!   atom's `Eq` be a bare word compare (OTP `am_X == am_Y`). Two different
-//!   `dreamvm-atom-table` instances assign *different* per-shard indices to the
-//!   same name; this registry is the single source of index truth that the
-//!   immediate word encodes, so those per-runtime indices never leak into atom
-//!   identity.
-//! - **Immortal + monotonic.** Atoms are never recycled: an index, once
-//!   assigned, is valid for the life of the process. This is MORE OTP-faithful
-//!   than the per-runtime table's generational recycling (OTP's atom table is
-//!   effectively never GC'd; atom GC is experimental and off by default) and it
-//!   removes the generation/ABA machinery entirely -- an immediate word needs
-//!   no generation bits.
-//! - **Stable-address entries.** Each entry is `Box::leak`ed to a `&'static
-//!   AtomEntry`, so its address never changes even as the index space grows.
-//!   This is what lets [`resolve`] hand out a `&'static AtomEntry` (hence a
-//!   `&'static AtomIndex`) that the `Term::view` projection can return as
-//!   `ReprView::Atom(&'a AtomIndex)` with **zero downstream churn** -- the
-//!   ~320 workspace sites that match `ReprView::Atom(a)` keep borrowing a real
-//!   `&AtomIndex`, now pointing into the immortal registry instead of a boxed
-//!   payload. (An index-only-by-value arm would have forced edits across all of
-//!   them; the immortal registry is what avoids that.)
-//!
-//! # Concurrency: lock-free reads, locked (rare) writes
-//!
-//! `resolve` / `ord0` are hot -- an immediate atom's every `view()` resolves the
-//! word to its `&'static AtomIndex`, so the multi-scheduler default hammers this
-//! path from every core. Interns are rare: one per unique name, and effectively
-//! zero after warmup (atoms are immortal, and the hot constant atoms are cached
-//! in [`crate::cached_atom`]). The store is split to match that asymmetry:
-//!
-//! - **Reads take NO lock.** The index space is an append-only array of
-//!   exponentially-sized [`Segments`] whose slots are [`OnceLock`]s of the
-//!   `Box::leak`ed entries. [`Segments::get`] is two `OnceLock` loads (an
-//!   `Acquire` load of each level's initialized-flag, then the value) plus a
-//!   little index arithmetic -- pure loads, no atomic RMW, so the shared cache
-//!   lines stay in the `Shared` state across every reader instead of bouncing
-//!   on a lock word. This replaced a single `RwLock<Vec>` whose per-`view()`
-//!   read-lock RMW measured as a net regression on the atom-heavy rows (the
-//!   immediate-atom flip's Wall-3 follow-up: `docs/perf/runs/`).
-//! - **Writes take the `interns` lock.** Interning a *new* name assigns the next
-//!   monotonic index, `Box::leak`s the entry, and publishes it into its segment
-//!   slot (a `OnceLock::set`, which `Release`-orders the fully-built entry before
-//!   the flag flips). The name->index map lookup for an *already-present* name is
-//!   a read-lock (concurrent), so warm re-interns of the same name do not
-//!   serialize. A segment slot only ever holds a fully-published entry, so a
-//!   reader that races an in-progress intern sees either the finished entry or
-//!   an un-set slot (`None`) -- never a torn one.
-//!
-//! Segments never move or reallocate (each is a fixed boxed slice allocated
-//! once), so a `&'static AtomEntry` handed out by [`resolve`] stays valid for
-//! the life of the process even as later interns append new segments.
-//!
-//! # ADR 0004
-//!
-//! This does not fork identity. The registry maps an index to the canonical
-//! `erly_symbols::Atom` (via [`AtomIndex`], which wraps it); `Atom` remains the
-//! identity type and the authority for equality/ordering. The registry is an
-//! index cache over it -- the exact "in-VM packed handle over a canonical
-//! identity" shape ADR 0004 already blesses for `AtomIndex`.
+//! Reads by index are lock-free. Interning uses a lock for the name lookup and
+//! publishes a new entry into an append-only segmented store. The registry has
+//! a 24-bit hard ceiling. Higher-level atom-table policy applies a smaller OTP
+//! limit to dynamically created atoms.
 
 use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock};
@@ -152,7 +92,7 @@ impl AtomEntry {
         self.atom_index.index()
     }
 
-    /// The OTP `ord0` collation key (see [`ord0_of`]).
+    /// The OTP `ord0` collation key used as the first atom-ordering comparison.
     #[inline]
     pub fn ord0(&self) -> u32 {
         self.ord0
@@ -286,6 +226,12 @@ impl AtomRegistry {
     }
 
     /// Intern `name`, returning its canonical [`AtomIndex`] (interning if absent).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `name` is not a valid atom name or if the registry has reached
+    /// its 24-bit index ceiling. Code accepting dynamic names should apply the
+    /// VM's atom-table policy before reaching this low-level registry.
     pub fn intern(&self, name: &str) -> AtomIndex {
         let atom = name
             .parse::<Atom>()
@@ -301,14 +247,10 @@ impl AtomRegistry {
     ///
     /// # Panics
     ///
-    /// Panics if the registry would exceed the 24-bit [`INDEX_CEILING`]. A
-    /// monotonic, never-recycled registry reaching 16M distinct atoms is a
-    /// `system_limit` condition and, in single-tenant DREAM, an invariant
-    /// violation: the *tabled* atom path (`list_to_atom` via
-    /// `dreamvm-atom-table`) enforces the OTP `+t` cap (default 1M) and returns
-    /// a typed error long before this bound, so the only way to reach it is
-    /// through the untabled `Term::atom` path, which is compile-time bounded.
-    /// A hard cap here is a correctness bound (`docs/stewardship/resilience.md`).
+    /// Panics if the registry would exceed its 24-bit index ceiling. The
+    /// per-VM atom table applies OTP's smaller configured limit and returns a
+    /// typed error for dynamic atom creation. Callers of this low-level API are
+    /// responsible for applying that policy before interning untrusted names.
     pub fn intern_atom(&self, atom: &Atom) -> AtomIndex {
         let name = atom.as_str();
 

@@ -211,7 +211,7 @@ impl BinaryMatchContext {
     ///
     /// Fields of at most 64 bits -- the overwhelmingly common case (protocol
     /// parsing, ETF, distribution) -- take a `u64`-register fast path
-    /// ([`Self::get_integer_u64`]) that avoids the per-bit `BigInt`
+    /// (`get_integer_u64`) that avoids the per-bit `BigInt`
     /// accumulation entirely. Wider fields fall back to the arbitrary-precision
     /// path ([`Self::get_integer_bigint`]), which is also retained as the
     /// differential reference the fast path is validated against.
@@ -644,8 +644,8 @@ impl BinaryMatchContext {
     ///
     /// `flags.little` selects little-endian word order (per the BSF_LITTLE
     /// bit); the `signed` / `native` flags carry no meaning here -- `native`
-    /// is resolved to a concrete LE/BE at the call site by
-    /// [`FieldFlags::resolved_little`], and UTF-16 has no signed form.
+    /// is resolved to a concrete LE/BE at the call site, and UTF-16 has no
+    /// signed form.
     ///
     /// Returns the decoded code point as a `Term::int`. Failure modes:
     ///
@@ -889,10 +889,8 @@ impl BinaryMatchContext {
     ///
     /// The `Arc` base is cloned (refcount-only) so the result aliases the same
     /// storage without copying. [`Term::bitstring`] then demotes a byte-aligned
-    /// whole-byte view to the `Repr::Binary` fast path (copying just that slice
-    /// out -- the correctness-first choice for v0.6; a zero-copy byte-aligned
-    /// sub-binary is the refc-binary follow-on) and keeps a genuine sub-byte
-    /// view as `Repr::BitBinary`.
+    /// whole-byte view to the binary fast path, currently copying that slice,
+    /// and keeps a genuine sub-byte view as a bit binary.
     ///
     /// OTP analogue: `erts_bs_get_binary_2` (`erl_bits.c:401`) building an
     /// `ErlSubBits` with `start = self.bit_pos`, `end = start + num_bits` over

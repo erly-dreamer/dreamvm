@@ -49,43 +49,24 @@ use std::ptr::NonNull;
 
 use crate::term::Term;
 
-/// A destination-arena handle: where a [`Term::copy_into`](crate::Term::copy_into)
-/// should allocate the copied term's cons cells.
+/// Selects where [`Term::copy_into`] allocates the copied term.
 ///
-/// In the RAII / pool era (S1) there is one thread-local cons pool per
-/// scheduler thread, so the destination is implicit and `Arena` carries no
-/// state -- it is a zero-sized marker that names "the current thread's cons
-/// arena". When the C4 flip (S3) lands, `Arena` gains the real per-process
-/// young-heap payload; the call sites that take `&mut Arena` do not change
-/// shape.
-///
-/// Obtain one with [`Arena::current`] (the calling thread's arena) at a
-/// cross-boundary copy site; pass `&mut` it to `copy_into`.
+/// Runtime code uses [`Arena::current`] for the running process,
+/// [`Arena::for_region`] for a specific process heap, and [`Arena::off_heap`]
+/// for storage that is not traced as a process GC root.
 #[derive(Debug, Default)]
 pub struct Arena {
-    /// The destination `Region` a `copy_into` targeting this `Arena` should bump
-    /// (type-erased `*mut ()`; `dreamvm-term` is layer 4 and cannot name the
-    /// layer-6 `Region`). Null means "the calling thread's current arena" -- the
-    /// RAII-era / no-explicit-destination marker [`Arena::current`] produces.
-    ///
-    /// A real destination ([`Arena::for_region`]) is the C4 flip's
-    /// copy-into-the-RECEIVER's-arena seam (design section 3.1 / 9.4): a message
-    /// crossing into a process's mailbox is copied into THAT process's young
-    /// `Region`, not the sender's, so the sender can GC independently. Under the
-    /// flip-OFF builds the pointer is never dereferenced (the body is
-    /// `self.clone()`), so it is inert.
+    // Type-erased because this crate cannot depend on the process-heap layer.
+    // Null selects the arena installed on this thread; a sentinel selects
+    // heap-independent storage; any other value names a specific Region.
     dest: *mut (),
 }
 
 impl Arena {
-    /// The calling thread's current cons arena.
+    /// Select the process arena currently installed on this thread.
     ///
-    /// In the RAII era this is the thread-local cons pool (there is exactly
-    /// one), so the handle is a marker. Under the C4 flip it means "copy into
-    /// whatever arena is installed on this thread" -- used for a copy where the
-    /// destination is the running process itself (or, in the RAII fallback,
-    /// where there is no per-process arena). A cross-process copy into a
-    /// *specific* receiver uses [`Arena::for_region`].
+    /// If no process arena is installed, cons cells use the heap-independent
+    /// fallback representation.
     #[inline]
     pub fn current() -> Arena {
         Arena {
@@ -93,27 +74,23 @@ impl Arena {
         }
     }
 
-    /// An `Arena` naming a specific destination `Region` by its type-erased
-    /// pointer (from `ProcessHeap::young_region_ptr`). The C4 flip's
-    /// copy-into-the-receiver seam: `push_with_token` / `ets:insert` build this
-    /// from the *target* process / table arena so `copy_into` lands the
-    /// independent copy in the right heap (design section 3.1, 9.4).
+    /// Select a specific process region by its type-erased pointer.
     ///
-    /// In the flip-OFF builds the pointer is inert -- `copy_into`'s body is
-    /// `self.clone()` and never reads it -- so this is behaviourally identical to
-    /// [`Arena::current`] until the flip is on.
+    /// `dest` must be the live pointer returned by DREAM's process-heap region
+    /// accessor. It must remain valid for the copy, and the calling thread must
+    /// have exclusive access to the region. With `unsafe-arena` enabled, term
+    /// allocation dereferences this pointer.
     #[inline]
     pub fn for_region(dest: *mut ()) -> Arena {
         Arena { dest }
     }
 
-    /// An `Arena` naming the heap-independent, table-owned `Box`-RAII cons form
-    /// -- NOT any process's collectable `Region`. The C4 off-heap seam (design
-    /// section 3.3): ETS / persistent_term store terms here so a process GC can
-    /// never relocate or reclaim them out from under the table. Under the flip
-    /// this forces `cons_alloc`'s `Box` fallback even when a process arena is
-    /// installed (the running process's region must NOT own a table's cells).
-    /// Under flip-OFF it is `clone` (the pool/`Box` path), the current behaviour.
+    /// Select heap-independent storage not owned by any process region.
+    ///
+    /// ETS, `persistent_term`, timers, and similar long-lived stores use this
+    /// destination so a process collection cannot relocate or reclaim their
+    /// values. [`OffHeapTerm`](crate::OffHeapTerm) is the preferred wrapper for
+    /// that ownership contract.
     #[inline]
     pub fn off_heap() -> Arena {
         Arena {
@@ -378,41 +355,40 @@ thread_local! {
     static FREEING_OWNER: Cell<u64> = const { Cell::new(FREED_OWNER) };
 }
 
-/// C9 diagnostic: mark the owner id whose region is about to be freed.
+/// Mark the owner whose region is about to be freed for leak diagnostics.
 #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
 pub fn set_freeing_owner(owner: u64) {
     FREEING_OWNER.with(|c| c.set(owner));
 }
 
-/// C9 diagnostic: clear the freeing-owner tag (restore the untagged sentinel).
+/// Clear the owner used to tag freed-region diagnostics.
 #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
 pub fn clear_freeing_owner() {
     FREEING_OWNER.with(|c| c.set(FREED_OWNER));
 }
 
-/// C9 diagnostic: record a freed (poisoned) slab `[base, end)` range, tagged with
-/// the current freeing owner, so a per-op scan can attribute a pointer into it as
-/// a dangling cross-process reference even after the owner exited.
+/// Record a freed, poisoned slab range for dangling-pointer diagnostics.
+///
+/// The range is tagged with the owner set by [`set_freeing_owner`].
 #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
 pub fn record_freed_range(base: usize, end: usize) {
     let owner = FREEING_OWNER.with(|c| c.get());
     foreign_registry::record_freed(owner, base, end);
 }
 
-/// C9 diagnostic: record the live young-region slab `ranges` owned by process
-/// `owner_id` (called by the scheduler at context-in / post-GC). Replaces any
-/// prior ranges for that owner. See [`addr_foreign_owner`].
+/// Record the live young-region slab ranges owned by `owner_id`.
+///
+/// This replaces any ranges previously registered for that owner.
 #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
 pub fn record_owner_ranges(owner_id: u64, ranges: &[(usize, usize)]) {
     foreign_registry::set_owner_ranges(owner_id, ranges);
 }
 
-/// C9 diagnostic: classify `addr` against the region registry, relative to
-/// `self_id`. Returns `Some((owner, freed))` when `addr` is a dangling cross-
-/// process pointer -- either a LIVE region owned by a process other than
-/// `self_id` (`freed=false`), or an already-FREED region (`freed=true`, with the
-/// freeing owner's id). `None` when `addr` is owned by `self_id`'s own LIVE
-/// region or is off-heap (`Box`-RAII, in no registered region).
+/// Classify an address that may point into another process's region.
+///
+/// Returns `Some((owner, freed))` for a live foreign region or a recorded freed
+/// region. Returns `None` for the caller's own live region and for addresses
+/// outside the registry.
 #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
 pub fn addr_foreign_owner(addr: usize, self_id: u64) -> Option<(u64, bool)> {
     match foreign_registry::owner_of(addr) {
@@ -435,9 +411,8 @@ pub fn addr_foreign_owner(addr: usize, self_id: u64) -> Option<(u64, bool)> {
 /// invariant ([`Term::first_arena_resident`]) forbids a TABLE / persistent_term
 /// from holding ANY collectable arena cell, including the storing process's own.
 ///
-/// Like the rest of the C9 registry it is meaningful only when the owner ranges
-/// are populated, i.e. under `DREAMVM_GC_LEAK_POISON`; otherwise the registry is
-/// empty and this is always `false`.
+/// This is meaningful only while `DREAMVM_GC_LEAK_POISON` populates the region
+/// registry; otherwise the registry is empty and this returns `false`.
 #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
 pub fn addr_in_registered_region(addr: usize) -> bool {
     foreign_registry::owner_of(addr).is_some()
@@ -484,8 +459,6 @@ pub fn leak_poison_enabled() -> bool {
 /// heap-independent off-heap `Box`-RAII (immortal) form for the guard's scope,
 /// restoring the prior arena on drop.
 ///
-/// # Why this exists (C4 copying-collector flip, design section 5)
-///
 /// Module literals (`convert_etf_to_term`'s cons chains, `binary_to_term` of a
 /// term destined for long-lived Rust state, etc.) must NOT land in a process's
 /// collectable young `Region`: they are owned by a Rust structure (the loaded
@@ -498,10 +471,7 @@ pub fn leak_poison_enabled() -> bool {
 /// list) dereferences a freed cell. Wrapping the literal build in an
 /// `OffHeapScope` forces the `Box`-RAII immortal form -- the OTP-faithful
 /// "literals live in a separate non-moving literal area"
-/// (`erts_garbage_collect_literals`) behaviour (design section 5).
-///
-/// Inert with the flip OFF: `cons_alloc` does not consult the arena, so this is
-/// a pure thread-local write/restore with no behavioural effect.
+/// (`erts_garbage_collect_literals`) behaviour.
 pub struct OffHeapScope {
     prev: *mut (),
     /// arc A: previous atomic-box mode, restored on drop.
@@ -585,29 +555,18 @@ impl Drop for CurrentArena {
 
 impl Term {
     /// Copy this term into a specified destination [`Arena`], returning the
-    /// arena-resident copy.
+    /// independent copy.
     ///
-    /// This is the C4 copying collector's cross-boundary copy primitive
-    /// (`docs/design/c4-copying-collector.md` section 3.1 -- OTP's
-    /// `copy_struct`): a term crossing a process / table boundary is copied
-    /// into the *destination's* arena, not shared as a pointer into the
-    /// source's (collectable, relocatable) heap. Message send copies into the
-    /// receiver's arena; ETS copies into a table-owned arena on insert and back
-    /// into the reader's arena on lookup; cross-scheduler send copies into a
-    /// transient form.
+    /// A term crossing a process or storage boundary must not retain pointers
+    /// into the source process's collectable heap. This operation is DREAM's
+    /// equivalent of OTP's `copy_struct`: it copies the complete value into the
+    /// selected destination while preserving immutable off-heap sharing where
+    /// that is safe.
     ///
-    /// # S1 behaviour (RAII era)
-    ///
-    /// While cons is RAII / pool-owned, the destination is always the calling
-    /// thread's one cons pool, so `copy_into` is **behaviourally identical to
-    /// [`clone`](Clone::clone)** -- it deep-copies the cons spine into the same
-    /// thread-local pool `clone` targets, with boxed payloads cloned as they
-    /// are today (they are not arena-resident; section 4.4). The
-    /// [`current_arena`](CURRENT_ARENA) thread-local is set for the copy's
-    /// duration so the seam is in place; under RAII it changes nothing
-    /// observable. When S3 flips cons ownership, this body becomes a real
-    /// arena-copy that bumps `dest`'s young heap, and every call site here is
-    /// already pointing at the right destination.
+    /// With `unsafe-arena` enabled, cons cells are copied into `dest`. Without
+    /// it, terms use independently owned cells and this operation has the same
+    /// observable value semantics as [`Clone::clone`]. Immediate terms are
+    /// copied directly in either configuration.
     #[inline]
     pub fn copy_into(&self, dest: &mut Arena) -> Term {
         // Immediate fast path -- OTP's `is_immed(obj)` short-circuit in

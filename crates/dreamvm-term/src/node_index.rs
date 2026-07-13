@@ -1,58 +1,28 @@
 //! Dense node-index table and pid/port packed-word conversions.
 //!
-//! This module is the SAFE substrate (narrow-Term chunk N2, ADR 0013 section 2)
-//! that the tagged-`u64` `Term` flip (N3) will build on. It does NOT touch
-//! the still-boxed `Repr` enum: it adds the node-index packing helpers,
-//! the creation-recovery lookup, and the `Pid`/`Port` <-> packed-word
-//! conversions as pure data + algorithms, validated in isolation.
-//!
-//! # Why a node-index table
-//!
-//! OTP encodes a *local* pid/port as an immediate machine word because the
-//! node is implicit (the local node) and the value is just `id`+`serial`
-//! bits (`erl_term.h:646-656`). An *external* pid/port carries a dense
-//! integer **channel number** -- `dist_entry_channel_no`
-//! (`erl_node_container_utils.h:109-113`): `ERST_INTERNAL_CHANNEL_NO` (0)
-//! for the local node, otherwise `atom_val(sysname)`, the node-name atom's
-//! table index. OTP reuses the atom index as the node index; it invents no
-//! separate identity (`erl_node_tables.h:249` `erts_channel_no_to_dist_entry`).
-//!
-//! DREAM mirrors this: the in-VM node index *is* a dense small-integer
-//! handle for the node-name `Atom`, assigned by this table. The local node
-//! is pinned at index 0 (OTP's `ERST_INTERNAL_CHANNEL_NO`). Per ADR 0004
-//! this is the exact "in-VM packed handle over a canonical identity"
-//! pattern `AtomIndex` already uses for atoms, applied to the node atom
-//! inside a pid/port -- identity stays canonical in `erly-symbols`,
-//! representation stays dense in DREAM.
+//! [`NodeIndexTable`] assigns dense integer handles to canonical node-name
+//! atoms and remembers each node's current creation. Index zero is reserved
+//! for the local node, matching OTP's internal channel number.
 //!
 //! # Creation is table-derived, not stored per value
 //!
-//! A live node has a single current `creation` per node index, recoverable
-//! from this table the same way an atom's `Arc<str>` is recovered from the
-//! atom table. The packed pid/port word therefore stores only
-//! `{ node_index, serial, id }` / `{ node_index, id }`; `creation` is
-//! recovered on `Term -> Pid`/`Port`. This is the lever that lets the
-//! timer/monitor/alias tables key on id-words alone (the OTP posture); the
-//! `normalize_*_for_lookup` shims dissolve once the packed word is the
-//! in-VM representation (N3) -- see the scope doc.
+//! A packed pid or port stores its dense node index and numeric identity.
+//! Unpacking recovers the canonical node atom and current creation from the
+//! table. Values that exceed the available bit widths return `None` from the
+//! packing helpers.
 //!
-//! # Packed-word layout (ADR 0013 section 1)
+//! # Packed-word layout
 //!
-//! Both layouts use the 61 data bits that remain after the tagged-`u64`'s
-//! 3-bit primary tag (`100` = pid, `101` = port). The node index is 24 bits
-//! to match `AtomIndex`'s index width (`atom_index.rs` `INDEX_BITS = 24`),
-//! because the node index *is* the node atom's table index.
+//! Both layouts fit in 61 bits so they can be combined with a three-bit term
+//! tag if needed:
 //!
 //! ```text
 //! pid  word [60:0]:  node_index:24 | serial:16 | id:21
 //! port word [60:0]:  node_index:24 |            id:37
 //! ```
 //!
-//! A pid/port whose `id`/`serial` exceeds the packed field width does not
-//! fit the immediate and boxes as a `000`-tagged `Pid`/`Port` at N3,
-//! exactly as OTP boxes external/oversized pids. At N2 the pack helpers
-//! return `None` to signal "must box"; the conversions are validated here
-//! against the still-boxed enum so N3 inherits a proven packing.
+//! [`Term`](crate::Term) currently stores pids and ports as boxed values; these
+//! conversion helpers do not define its active storage representation.
 
 use std::collections::HashMap;
 
@@ -94,10 +64,7 @@ const NODE_INDEX_MASK: u64 = (1u64 << NODE_INDEX_BITS) - 1;
 
 /// The 61-bit immediate payload of a packed pid/port word.
 ///
-/// At N2 this is the value the tag/untag layer (N3) will carry in
-/// `Term`'s bits `[63:3]`. It is a plain `u64` whose high 3 bits are
-/// always zero (only the 61 data bits are used), so the N3 tag flip is a
-/// pure bit-or with no overlap.
+/// The high three bits are always zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PackedWord(u64);
 
@@ -109,9 +76,8 @@ impl PackedWord {
 
     /// Reconstruct a `PackedWord` from a raw 61-bit payload.
     ///
-    /// Used by the N3 untag layer to rebuild the payload after masking the
-    /// primary tag off a `Term` word. Debug-asserts the high 3 bits are
-    /// clear (an invariant the pack helpers guarantee by construction).
+    /// Debug-asserts that the high three bits are clear, then masks them in
+    /// release builds.
     pub fn from_bits(bits: u64) -> Self {
         debug_assert!(
             bits >> 61 == 0,
@@ -126,9 +92,8 @@ impl PackedWord {
 ///
 /// Index `LOCAL_NODE_INDEX` (0) is reserved for the local node, matching
 /// OTP's `ERST_INTERNAL_CHANNEL_NO`. Remote node names are assigned dense
-/// indices starting at 1 on first sight, monotonically, mirroring how the
-/// atom table assigns atom indices (ADR 0004's "wrap with in-VM packing"
-/// pattern). The table is the authority for creation-recovery: a live node
+/// indices starting at 1 on first sight, monotonically. The table is the
+/// authority for creation recovery: a live node
 /// has one current creation per index.
 ///
 /// This is a per-node singleton in the runtime; `dreamvm-term` owns only
@@ -153,7 +118,7 @@ impl NodeIndexTable {
     /// with `local_creation`.
     ///
     /// A non-distributed node uses `creation = 0` on OTP's local-encoding
-    /// fast path (ADR 0012); a distributed node passes its EPMD-assigned
+    /// fast path; a distributed node passes its EPMD-assigned
     /// creation. The creation can be updated later via
     /// [`set_local_creation`](Self::set_local_creation) when the node
     /// joins distribution.
@@ -252,9 +217,8 @@ impl NodeIndexTable {
     ///
     /// Returns `None` -- "must box" -- when the node index space is
     /// exhausted, or `id` exceeds 21 bits, or `serial` exceeds 16 bits.
-    /// The boxed-`Pid` fallback (N3) preserves the full identity for those
-    /// values, so identity is never lost; the immediate is a storage
-    /// fast path for the common case.
+    /// Callers must retain the canonical boxed `Pid` when packing fails; the
+    /// packed form is only a compact representation for values that fit.
     ///
     /// `creation` is recorded in the node table (latest incarnation wins)
     /// but is NOT part of the packed word: it is recovered on unpack.
@@ -268,8 +232,7 @@ impl NodeIndexTable {
     /// atom and the current creation from the table.
     ///
     /// Returns `None` if the embedded node index is not in the table (a
-    /// foreign or corrupt word). The lossy-reverse direction, exactly like
-    /// recovering an atom's `Arc<str>` from its index (ADR 0004).
+    /// foreign or corrupt word).
     pub fn unpack_pid(&self, word: PackedWord) -> Option<Pid> {
         let (node_index, serial, id) = unpack_pid_fields(word);
         let node = self.node_of(node_index)?.clone();
@@ -365,13 +328,8 @@ pub fn unpack_port_fields(word: PackedWord) -> (u32, u64) {
 /// The id-word lookup key for a `Ref`, with creation normalized out.
 ///
 /// This is the table-keying primitive for the timer / monitor / alias
-/// tables: OTP keys those tables on a ref's id-words alone and derives the
-/// node/creation from its node tables (`erl_node_tables.c`), never storing
-/// or comparing a per-value creation in the key. ADR 0013 section 2.5 folds the
-/// three `normalize_*_for_lookup` shims (currently in `dreamvm-bif-erlang`
-/// / `dreamvm-timer` / `dreamvm-distribution`) onto this canonical key:
-/// once the in-VM ref is keyed by id-words and creation is table-derived,
-/// the shims dissolve.
+/// tables: OTP keys those tables on a ref's id words and derives the node and
+/// creation from its node tables (`erl_node_tables.c`).
 ///
 /// The key is `(node_index, ids)`. The node index normalizes the
 /// `nonode@nohost` sentinel and live-local-node creations to the single
@@ -379,11 +337,8 @@ pub fn unpack_port_fields(word: PackedWord) -> (u32, u64) {
 /// node index. Creation is deliberately absent -- it is recovered from the
 /// table when a canonical ref must be rebuilt.
 ///
-/// **N2 note:** the shim *removal* in the BIF/timer/dist crates is deferred
-/// to N3, when the tagged-`u64` flip makes the packed word the in-VM
-/// representation; until then the `erly_symbols::Ref` value still carries a
-/// creation that those shims strip. This helper is the canonical
-/// destination they collapse onto. See the scope doc.
+/// This helper provides one canonical lookup key for BIF, timer, and
+/// distribution code that must ignore the per-value creation field.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RefKey {
     /// Dense node index ([`LOCAL_NODE_INDEX`] for local/sentinel refs).
@@ -400,10 +355,7 @@ pub struct RefKey {
 /// `ERST_INTERNAL_CHANNEL_NO` for the local node, else `atom_val(sysname)`.
 ///
 /// Interns `node` if unseen (with `creation`), so the channel number is
-/// stable across repeated `to_list` calls within a VM instance -- the dense
-/// monotonic space OTP uses, fixing `pid_to_list`/`port_to_list`
-/// round-tripping (ADR 0013 section 2.4; retires the "Dense channel-number index
-/// space" backlog item).
+/// stable across repeated `to_list` calls within a VM instance.
 pub fn channel_no(table: &mut NodeIndexTable, node: &Atom, creation: u32) -> Option<u32> {
     table.index_of(node, creation)
 }

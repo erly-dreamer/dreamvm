@@ -1,59 +1,23 @@
-//! C4 copying-collector S2 -- the cons raw-pointer primitives the Cheney kernel
-//! is built on. UNSAFE, behind the `unsafe-arena` feature, NOT wired to the live
-//! GC (that is S3's ownership flip).
+//! Raw cons-cell primitives for DREAM's copying collector.
 //!
-//! # What this is
+//! This module is available with the `unsafe-arena` feature.
+//! [`ConsWord`](crate::arena_kernel::ConsWord) classifies a raw term word,
+//! [`ConsPtr`](crate::arena_kernel::ConsPtr) provides contracted access to a
+//! cons cell, and [`Slab`](crate::arena_kernel::Slab) and
+//! [`Region`](crate::arena_kernel::Region) own bump-allocated cells. The
+//! collector uses [`TAG_MOVED`](crate::arena_kernel::TAG_MOVED) to mark a
+//! from-space cell after relocation.
 //!
-//! The third audited `#[allow(unsafe_code)]` module in `dreamvm-term` (after
-//! `tagged` and `cons_pool`), compiled only under `unsafe-arena`. It exposes the
-//! minimum raw-cons surface the copying collector in `dreamvm-gc` needs to build
-//! `Region` / `evacuate` / the two-cursor Cheney scan / `bulk_reclaim`:
+//! # Pointer provenance
 //!
-//! - [`ConsWord`] -- a classified view of a `Term`'s raw word: is it a cons
-//!   pointer, and if so what is its [`ConsPtr`]?
-//! - [`ConsPtr`] -- a provenance-carrying wrapper over a `*mut ConsCell`, with
-//!   head/tail read/write, the [`TAG_MOVED`] forwarding-mark read/write, and the
-//!   re-tag-into-a-`Term`-word operation. The provenance discipline of `tagged.rs`
-//!   (expose at allocation, recover with `with_exposed_provenance_mut`, NEVER
-//!   bit-copy a tagged word across a relocation) is preserved exactly.
-//! - [`Slab`] -- a fixed-size, region-private backing store the collector
-//!   bump-allocates to-space cells out of and discards wholesale on
-//!   `bulk_reclaim`.
-//!
-//! # Why these primitives live HERE, not in `dreamvm-gc`
-//!
-//! The forwarding mark reuses a *reserved primary tag* ([`TAG_MOVED`] = `0b111`)
-//! in the from-space cell's `head` word, and the re-tag synthesises a `0b001`
-//! cons word from a fresh to-space pointer -- both are operations on the cons
-//! *representation*, which is owned exclusively by this crate (`tagged.rs`). The
-//! provenance round-trip (`expose_provenance` at the to-space slab, recover via
-//! `with_exposed_provenance_mut`) is the identical idiom `cons_alloc` /
-//! `cons_ptr` already use; co-locating the S2 primitives with that idiom keeps
-//! the provenance discipline in ONE place and lets the `dreamvm-gc` collector be
-//! a safe orchestration layer over a typed facade (no raw `*mut ConsCell` or
-//! int-to-ptr casts leak above this module). Design section 4.1: "the slab pool
-//! already owns the slab allocation + provenance machinery; the collector
-//! extends it."
-//!
-//! # The forwarding-mark discipline (design section 2.3)
-//!
-//! `evacuate` copies the 16-byte cell to to-space, then overwrites the
-//! *from-space* cell's `head` word with a [`TAG_MOVED`]-tagged sentinel and its
-//! `tail` word with the *exposed* to-space address. A second visit to the same
-//! from-space cell reads the mark and recovers the forwarding pointer from the
-//! `tail` word -- this is how sharing and cycles copy each cell exactly once. The
-//! mark lives only between a cell's evacuation and from-space's bulk discard; it
-//! is never observable outside a GC pass (`tagged::classify` panics on it).
-//!
-//! # Provenance (the load-bearing correctness point)
-//!
-//! NEVER bit-copy a tagged cons `u64` across a relocation. [`Slab::bump`] exposes
-//! the to-space cell's provenance once; [`ConsPtr::retag_word`] synthesises the
-//! to-space `Term` word from `to_ptr.expose_provenance() | TAG_CONS`; recovery is
-//! always `with_exposed_provenance_mut`. A from-space word's provenance is
-//! from-space's and must not address a to-space cell. `cargo +nightly miri test
-//! -p dreamvm-gc` (and this module's own tests) validate no provenance violation,
-//! no UAF, no double-evacuate.
+//! A tagged cons word must not be copied unchanged across relocation because
+//! its pointer provenance belongs to from-space.
+//! [`Slab::bump`](crate::arena_kernel::Slab::bump) exposes the fresh cell's
+//! provenance, and
+//! [`ConsPtr::retag_word`](crate::arena_kernel::ConsPtr::retag_word) creates the
+//! new tagged word from that pointer. The unsafe methods on
+//! [`ConsPtr`](crate::arena_kernel::ConsPtr) state the lifetime and exclusivity
+//! requirements for each dereference.
 
 use crate::tagged::{Boxed, ConsCell, TAG_BOXED, TAG_CONS, TAG_MASK};
 use crate::term::Term;
@@ -68,7 +32,7 @@ pub const TAG_MOVED: u64 = 0b111;
 
 /// A classified view of a `Term`'s raw word, for the collector's evacuate-and-
 /// rewrite step. Only the cons case carries a relocatable pointer. A boxed word
-/// is NOT relocated (the box stays RAII-owned -- design section 4.4) but IS
+/// is not relocated, but its interior `Term` slots are
 /// recursed into for its interior cons cells via
 /// [`visit_boxed_interior_slots`]; the collector dispatches on this so it never
 /// re-derives a raw primary tag (the tag constants live here, in the crate that
@@ -79,9 +43,8 @@ pub enum ConsWord {
     Cons(ConsPtr),
     /// A `0b000` boxed payload pointer. The box is not moved, but its interior
     /// `Term` slots (tuple elements, map keys/values, fun env) are scanned for
-    /// arena-resident cons via [`visit_boxed_interior_slots`] (design section
-    /// 9.9.1). The word carries through so the caller can pass it back to the
-    /// interior walk.
+    /// arena-resident cons via [`visit_boxed_interior_slots`]. The word carries
+    /// through so the caller can pass it to the interior walk.
     Boxed(u64),
     /// An immediate (small int, nil, non_value). Inert to the trace.
     Other,
@@ -118,7 +81,7 @@ pub fn slot_word(slot: &Term) -> u64 {
 /// Consume a `Term`, yielding its raw word and forgetting the `Term` so its
 /// `Drop` does not free the payload -- ownership transfers to whoever places the
 /// word into a cell / slot. The collector's seam for moving an owned term into
-/// arena-resident storage (and the S2 tests' from-space graph builder).
+/// arena-resident storage.
 #[inline]
 pub fn into_word(t: Term) -> u64 {
     t.into_raw_forget()
@@ -127,8 +90,7 @@ pub fn into_word(t: Term) -> u64 {
 /// Wrap a raw word as a `Term`, taking ownership of whatever it addresses. The
 /// inverse of [`into_word`]; the caller becomes responsible for the word's
 /// payload (must `forget` it if the real owner is an arena cell). The collector
-/// (and S2 tests) use this to project a relocated word as a `Term` for the
-/// public `view()` / `as_cons()` reads.
+/// uses this to project a relocated word as a `Term` for public inspection.
 ///
 /// # Safety
 /// `w` MUST be a valid `Term` encoding (a `tagged::*_alloc` output, an
@@ -148,7 +110,7 @@ pub unsafe fn from_word(w: u64) -> Term {
 ///
 /// `ptr::write` (not assignment) is load-bearing: an assignment Drops the old
 /// value. This is the in-place root-rewrite the Cheney scan performs after
-/// evacuating a slot's cell (design section 2.1, 2.3).
+/// evacuating a slot's cell.
 #[inline]
 pub fn rewrite_slot(slot: &mut Term, new_word: u64) {
     let dst: *mut Term = slot;
@@ -164,15 +126,14 @@ pub fn rewrite_slot(slot: &mut Term, new_word: u64) {
 /// `visit` reads the slot's word, evacuates any cons into to-space, and rewrites
 /// the slot -- exactly the root/scan-slot contract `cheney_collect` runs via
 /// [`slot_word`] / [`rewrite_slot`]. The BOX itself is never moved (it stays
-/// RAII-owned, design section 4.4); only its interior cons cells relocate, and
+/// heap-owned); only its interior cons cells relocate, and
 /// their slots are rewritten in place inside the still-owned box.
 ///
 /// The Term-bearing `Boxed` variants are exactly `Tuple` (elements), `Map`
 /// (a [`crate::SortedMap`]'s keys + values), and `Fun` (the captured `env`
-/// vector). `HamtMap` is a NO-OP under the C1.5 off-heap decision (design
-/// section 9.9.2): its keys/values are the non-arena `Box`-RAII cons form, never
-/// arena-resident, so there is nothing to evacuate -- a `debug_assert` tripwire
-/// guards against an arena cons leaking into a shared map (section 9.9.6). The
+/// vector). `HamtMap` is not visited because its keys and values are copied to
+/// heap-independent storage before insertion; a debug assertion guards against
+/// an arena cons leaking into a structurally shared map. The
 /// other ten variants (`BigInt`/`Float`/`Atom`/`Ref`/`Port`/`Resource`/`Pid`/
 /// `Binary`/`BitBinary`/`MatchContext`) carry no interior `Term` and are inert.
 ///
@@ -180,12 +141,12 @@ pub fn rewrite_slot(slot: &mut Term, new_word: u64) {
 ///
 /// `w` MUST be a live `0b000` boxed word UNIQUELY owned by the collector during
 /// the stop-the-world scan: no other `&mut`/`&` to the same `Boxed` may exist.
-/// The `&mut Boxed` recovered here (via [`crate::tagged::boxed_mut`]) does not
+/// The `&mut Boxed` recovered here via the private boxed-word helper does not
 /// alias because the GC holds the only handle to this process's heap this slot
 /// (`ProcessHeap` is `Send + !Sync`). The `visit` callback may itself recurse
 /// into nested boxed words through `evacuate_word`; termination is inherited
 /// from the cons forwarding mark (a cons cell is forwarded-once, so a cycle
-/// through a box copies each cell exactly once -- design section 9.9.1).
+/// through a box copies each cell exactly once).
 #[inline]
 pub unsafe fn visit_boxed_interior_slots(w: u64, visit: &mut dyn FnMut(&mut Term)) {
     debug_assert_eq!(
@@ -274,23 +235,17 @@ pub unsafe fn visit_boxed_interior_slots(w: u64, visit: &mut dyn FnMut(&mut Term
 /// arm: is `w` a cons word that addresses a live arena [`Region`] (as opposed to
 /// the off-heap pool / `Box`-RAII form a HamtMap interior must use)?
 ///
-/// At C1.5 the flip is OFF: there is no installed arena, so no cons word is
-/// arena-resident and this is always `false` -- the HamtMap tripwire is
-/// vacuously satisfied. When C2 installs a per-process `Region` and the off-heap
-/// promotion routes HamtMap interiors through the `Box`-RAII form, this gains a
-/// real arena-range check so a construction path that forgets the off-heap copy
-/// (leaking an arena cons into a shared map) fails loud in debug (design section
-/// 9.9.6). It is a non-cons word's identity (`false`) for everything that is not
-/// a cons pointer.
+/// When no process arena is installed, no cons word is arena-resident and this
+/// returns `false`. With process arenas enabled, it catches construction paths
+/// that leak a collectable cons into a structurally shared map. It also returns
+/// `false` for every non-cons word.
 #[cfg(debug_assertions)]
 fn word_is_arena_cons(w: u64) -> bool {
     // A cons word whose cell lies in the CURRENTLY-INSTALLED young `Region` is
-    // arena-resident. Under C2 the off-heap promotion (C1.6) routes HamtMap
-    // interiors through the `Box`-RAII form, so a HamtMap interior must NEVER be
+    // arena-resident. HAMT interiors use heap-independent storage, so one must never be
     // in the installed arena -- if one is, a construction path forgot the
     // off-heap copy (a UAF waiting to happen, since the in-place trace skips
-    // HamtMap). This is the load-bearing arena-range check that supersedes the
-    // C1.5 flip-OFF `false` stub (design section 9.9.6).
+    // HamtMap).
     //
     // The check is against the currently-installed arena only (the running
     // process's young region during construction, or the from-space during a
@@ -314,7 +269,7 @@ fn word_is_arena_cons(w: u64) -> bool {
     region.owns_addr(addr)
 }
 
-/// A provenance-carrying handle to a 16-byte [`ConsCell`], the unit the copying
+/// A provenance-carrying handle to a 16-byte cons cell, the unit the copying
 /// collector relocates. Wraps a `*mut ConsCell` recovered via exposed
 /// provenance; every deref is a contracted `unsafe` operation discharged behind
 /// a safe method here so the `dreamvm-gc` collector never writes `unsafe`.
@@ -342,7 +297,7 @@ impl ConsPtr {
     /// rewrites it in to-space or follows it).
     ///
     /// # Safety
-    /// `self` points at a live, initialized [`ConsCell`] (a from-space cell not
+    /// `self` points at a live, initialized cons cell (a from-space cell not
     /// yet overwritten by a forwarding mark, or a to-space cell). The read does
     /// not move out -- the underlying word stays owned by the cell.
     #[inline]
@@ -366,14 +321,13 @@ impl ConsPtr {
     /// after evacuating the head's cons cell, write back the re-tagged to-space
     /// word). The previous word is overwritten WITHOUT running its Drop -- the
     /// collector only rewrites cons pointers it has already relocated to a live
-    /// to-space cell, never the last owner of a boxed payload (design section
-    /// 2.3: cons cells do not own their boxed heads; the boxed generational
-    /// `Vec` does). Using `ptr::write` (not assignment) is load-bearing: an
+    /// to-space cell, never the last owner of a boxed payload. Using
+    /// `ptr::write` rather than assignment is required: an
     /// assignment would Drop the old `head`, double-freeing the just-relocated
     /// cell.
     ///
     /// # Safety
-    /// `self` points at a live, initialized [`ConsCell`] uniquely accessible to
+    /// `self` points at a live, initialized cons cell uniquely accessible to
     /// the collector during the stop-the-world scan (no aliasing `&mut`). `w` is
     /// a valid `Term` word.
     #[inline]
@@ -402,7 +356,7 @@ impl ConsPtr {
     /// word's primary tag and tests it against [`TAG_MOVED`].
     ///
     /// # Safety
-    /// `self` points at a live, initialized from-space [`ConsCell`].
+    /// `self` points at a live, initialized from-space cons cell.
     #[inline]
     pub unsafe fn is_forwarded(self) -> bool {
         // SAFETY (delegated): live cell per the contract; read the head word.
@@ -415,7 +369,7 @@ impl ConsPtr {
     /// provenance (NOT an int-to-ptr cast).
     ///
     /// # Safety
-    /// `self` points at a from-space [`ConsCell`] for which
+    /// `self` points at a from-space cons cell for which
     /// [`is_forwarded`](ConsPtr::is_forwarded) returned `true`; the stored
     /// to-space address is live (its slab is retained until `bulk_reclaim`).
     #[inline]
@@ -440,7 +394,7 @@ impl ConsPtr {
     /// section 2.3). The overwrite is a raw word store.
     ///
     /// # Safety
-    /// `self` is a live from-space [`ConsCell`] whose 16 bytes have already been
+    /// `self` is a live from-space cons cell whose 16 bytes have already been
     /// copied to `to`; called exactly once per cell per cycle.
     #[inline]
     pub unsafe fn mark_forwarded(self, to: ConsPtr) {
@@ -455,7 +409,7 @@ impl ConsPtr {
     }
 
     /// Synthesise the `0b001`-tagged `Term` word that addresses THIS cell, by
-    /// exposing its provenance and OR-ing in [`TAG_CONS`] -- the identical idiom
+    /// exposing its provenance and OR-ing in the cons tag -- the identical idiom
     /// `cons_alloc` uses. This is how a relocated cell's new to-space address is
     /// written back into a root/scan slot WITHOUT bit-copying a from-space word
     /// (the provenance violation the design forbids).
@@ -569,10 +523,8 @@ impl Slab {
     }
 
     /// Whether `addr` falls within this slab's backing `[ConsCell; capacity]`
-    /// allocation (the C4 generational from-space check: a cons cell is "young"
-    /// iff it lives in the young region's slabs). O(1) range test against the
-    /// slab's base and capacity -- the per-slab range check the GC-time
-    /// generational scan uses (NOT a per-cell scan). A cell address is
+    /// allocation. This is the collector's constant-time per-slab from-space
+    /// check, not a scan of individual cells. A cell address is
     /// `base + i*size_of::<ConsCell>()`; the half-open range
     /// `[base, base + capacity*16)` covers exactly this slab's cells.
     #[inline]
@@ -605,11 +557,10 @@ impl Drop for Slab {
     ///
     /// - A discarded FROM-space slab's cells are forwarding marks (`TAG_MOVED` +
     ///   a raw address word -- both immediates, no-op drops) or never-visited
-    ///   dead words. A dead cons cell owns nothing: its head/tail's real owners
-    ///   are reached-or-not by the trace independently (design section 2.3).
-    /// - A TO-space slab's live cells are owned by the live heap at S3, so this
-    ///   `Drop` does not run while they are live; in S2 (isolated) the test owns
-    ///   the whole region and drops it only after asserting.
+    ///   dead words. A dead cons cell owns nothing: its head and tail payloads
+    ///   are accounted for independently by the trace.
+    /// - A to-space slab's live cells are owned by the live heap, so this `Drop`
+    ///   does not run while they are live.
     ///
     /// So we free the raw backing buffer directly (`dealloc`) rather than
     /// reconstituting a `Box<[ConsCell]>` (whose drop would run each cell's field
@@ -669,7 +620,7 @@ impl Drop for Slab {
 unsafe impl Send for Slab {}
 
 // ---------------------------------------------------------------------------
-// Region -- the bump arena (C4 S3b component 1: moved DOWN from `dreamvm-gc`)
+// Region -- the process-local bump arena
 // ---------------------------------------------------------------------------
 
 /// Cons cells per [`Region`] slab. Matches the `cons_pool` slab granularity
@@ -680,25 +631,18 @@ const REGION_SLAB_CELLS: usize = 4096;
 /// A from-space or to-space arena: a growable sequence of bump-allocated
 /// [`Slab`]s holding cons cells. A `Region` is process-local and torn down
 /// stop-the-world, so no cross-thread machinery is needed -- the simpler
-/// bump-and-discard is exactly the from-space-discard the Cheney scan wants
-/// (design section 6: the collector reclaims regions wholesale, vs the
-/// `cons_pool`'s per-cell free-list).
+/// bump-and-discard matches the Cheney collector's wholesale from-space
+/// reclamation.
 ///
 /// As to-space, the collector's `evacuate` bumps cells into it. As from-space,
 /// it owns the cells the trace relocates *out of* and is discarded by
 /// [`bulk_reclaim`](Region::bulk_reclaim).
 ///
-/// # Why this type lives in `dreamvm-term`, not `dreamvm-gc` (S3b component 1)
+/// # Layering
 ///
-/// `Region` is only a `Vec<Slab>` + a `usize`, and [`Slab`] / [`ConsPtr`]
-/// already live here at layer 4. The S3b flip teaches `cons_alloc`
-/// (`tagged.rs`, layer 4) to bump the running process's `Region` for every
-/// in-slot cons allocation; `cons_alloc` cannot name a layer-6 type, so
-/// `Region` must live at layer 4 (the layer DAG forbids `dreamvm-term ->
-/// dreamvm-gc`). The Cheney *scan* (`evacuate` / `cheney_collect`) stays in
-/// `dreamvm-gc::collector` operating on this relocated type -- "pool = how
-/// slabs are allocated; collector = when cells are reclaimed", now a layer
-/// boundary (design section 6, 9.2).
+/// Term allocation needs to name the region but cannot depend on the higher
+/// `dreamvm-gc` layer. This crate therefore owns the storage primitive;
+/// `dreamvm-gc` owns the policy for tracing and reclaiming it.
 pub struct Region {
     /// The slabs, in allocation order. `slabs[i]`'s cells precede `slabs[i+1]`'s
     /// in the global cell index, so the Cheney scan walks them in order.
@@ -715,13 +659,12 @@ pub struct Region {
     /// Whether any cell in this region has ever been bumped with a BOXED
     /// (`0b000`-tagged) head or tail word. A boxed word is the only word whose
     /// reclamation needs real work (`reclaim_dead` fires the resource drop hook
-    /// and frees the payload); cons / immediate words drop as no-ops under the
-    /// flip. `bump` sets this (the class of a word -- boxed vs cons vs immediate
+    /// and frees the payload); cons and immediate words need no boxed-payload
+    /// cleanup. `bump` sets this (the class of a word -- boxed vs cons vs immediate
     /// -- is invariant under the GC's in-place rewrites, which only relocate cons
     /// pointers and never turn a non-boxed word boxed), so if it is still `false`
     /// no cell owns a boxed payload and [`reclaim_dead`](crate) can skip its
-    /// entire dead-cell walk for a pure-list region (design lead 1,
-    /// gc-region-retention-2026-07-10.md).
+    /// entire dead-cell walk for a pure-list region.
     saw_boxed: bool,
 }
 
@@ -776,10 +719,9 @@ impl Region {
     }
 
     /// Whether `addr` is the base of a cons cell this region owns (any slab's
-    /// range). The C4 generational from-space test: the minor GC evacuates only
-    /// cells in the young region; cells already in old (or off-heap `Box`-RAII
-    /// literals) are left in place. O(slabs) -- a handful of range checks at GC
-    /// time, never on the cons hot path (design section 2.2 step 5 / SE-8).
+    /// range). The minor collector evacuates cells in the young region and
+    /// leaves old or heap-independent cells in place. This performs one range
+    /// check per slab at collection time, never on the cons allocation path.
     #[inline]
     pub fn owns_addr(&self, addr: usize) -> bool {
         self.slabs.iter().any(|s| s.owns_addr(addr))
@@ -828,7 +770,8 @@ impl Region {
     /// bump extent. The Cheney scan walks `[0, alloc)` through this.
     ///
     /// O(slabs): it re-walks the slab list from the front. A caller sweeping the
-    /// WHOLE extent (`reclaim_dead`, the missed-root scan) must use [`cells`]
+    /// whole extent (`reclaim_dead`, the missed-root scan) must use
+    /// [`Self::cells`]
     /// instead -- `for idx in 0..len { cell_at(idx) }` is O(cells * slabs), a
     /// quadratic on a large multi-slab region.
     pub fn cell_at(&self, idx: usize) -> Option<ConsPtr> {
@@ -847,7 +790,7 @@ impl Region {
     /// sequentially -- O(cells) total.
     ///
     /// The whole-extent sweep every full-region walker wants. Unlike repeated
-    /// [`cell_at`] (which re-walks the slab list from the front on each index, so
+    /// [`Self::cell_at`] (which re-walks the slab list from the front on each index, so
     /// a `for idx in 0..len` loop is O(cells * slabs) = O(cells^2 / slab_cells)),
     /// this advances one slab cursor, so sweeping a large cons region -- e.g. a
     /// list-mode socket recv that conses one cell per payload byte -- is linear.
@@ -890,7 +833,7 @@ impl Region {
     }
 
     /// Discard from-space wholesale: drop every slab, freeing all cells'
-    /// backing memory in bulk (design section 2.2 step 6). Dead cells -- never
+    /// backing memory in bulk. Dead cells -- never
     /// visited by the trace -- cost zero per-cell work; the forwarding shadows
     /// of live cells (now copied to to-space) are discarded with them.
     ///
@@ -972,15 +915,15 @@ impl RegionScanCursor {
 /// allocation: the deref of the opaque `current_arena` pointer (installed by
 /// `ProcessHeap::young_region_ptr` -> `set_current_arena`) lives HERE, in the
 /// crate that owns `Region`, so `tagged.rs` never names a layer-6 type and the
-/// raw cast stays inside this audited module (design section 9.2).
+/// raw cast stays inside this module.
 ///
 /// # Safety
 ///
 /// `arena` MUST be a live `*mut Region` minted by
 /// `ProcessHeap::young_region_ptr` for a `ProcessHeap` that is still alive. The
 /// `Region` pointee is the `young` field inside the boxed `HeapRegions` pair
-/// and is move-stable across a `Process` relocation (S3a', section 8.1 option
-/// B), so a pointer captured at context-IN stays valid for the whole slot even
+/// and is move-stable across a `Process` relocation, so a pointer captured
+/// when the process is scheduled stays valid for the whole slot even
 /// across a mid-slot `ProcessTable` rehash. The running scheduler thread holds
 /// the only `&mut` to that process this slot (`ProcessHeap` is `Send + !Sync`),
 /// so the `&mut Region` taken here does not alias a live borrow.
@@ -999,15 +942,9 @@ pub unsafe fn region_bump(arena: *mut (), head_word: u64, tail_word: u64) -> Con
 /// installs (`ProcessHeap::young_region_ptr` -> `set_current_arena`), and report
 /// whether it has handed out no cells.
 ///
-/// This is the deref side of the arena seam (C4 S3a' / S3b): it lives in the
-/// crate that owns `Region` (S3b component 1 moved `Region` here from
-/// `dreamvm-gc`), so the `current_arena` pointer's concrete type is re-derived
-/// at the same home as the `region_bump` allocation side.
-///
-/// At S3a' it backs the slot-stable-arena precondition test
-/// (`dreamvm-process::boxed_young_region_survives_table_rehash`): after a
-/// `ProcessTable` rehash, the installed pointer must still deref to the live
-/// (empty) boxed `Region`.
+/// The pointer's concrete type is recovered in this crate because this crate
+/// owns [`Region`]. This also lets process tests verify that a table rehash does
+/// not invalidate the installed region pointer.
 ///
 /// # Safety / contract
 ///

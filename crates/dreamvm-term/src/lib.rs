@@ -1,39 +1,50 @@
-//! `dreamvm-term`: the foundational data model for DREAM.
+//! Tagged BEAM values and their VM-level identity types.
 //!
-//! # What this crate is
+//! [`Term`] is the value passed through DREAM's interpreter, BIF, mailbox, and
+//! distribution boundaries. It stores immediate values and heap-backed values
+//! behind one tagged machine word while exposing safe borrowed and owned
+//! projections for inspection.
 //!
-//! Defines `Term` -- the universal value currency across every
-//! BEAM-facing surface in DREAM (BIFs, interpreter, mailbox,
-//! distribution) -- and the in-VM identity wrappers (`AtomIndex`,
-//! `Pid`, `Ref`, `Port`, `NodeName`) that appear inside `Term`'s
-//! `Repr` variants, plus `BifRef` (an IR operand handle; NOT a
-//! `Repr` variant -- see `bif_ref` module).
+//! # Example
 //!
-//! # What this crate owns
+//! ```
+//! use dreamvm_term::{ReprView, Term};
 //!
-//! - The `Term(Repr)` newtype and the `Repr` enum.
-//! - In-VM identity wrappers that carry DREAM's packed layout while
-//!   delegating identity semantics to `erly-symbols` (per ADR 0004).
-//! - `PartialEq` / `Eq` / `PartialOrd` / `Ord` / `Hash` on `Term`
-//!   matching BEAM's term ordering.
-//! - Conversion helpers (`From`/`Into`) between `Term`, `Repr`, and
-//!   the underlying identity types.
+//! let message = Term::tuple2(Term::int(7), Term::binary(b"ready".to_vec()));
+//! match message.view() {
+//!     ReprView::Tuple(items) => {
+//!         assert_eq!(items[0].as_int(), Some(7));
+//!         assert_eq!(items[1].as_binary(), Some(&b"ready"[..]));
+//!     }
+//!     _ => unreachable!("tuple constructor returns a tuple"),
+//! }
+//! ```
 //!
-//! # What this crate does not own
+//! # Main types
 //!
-//! - Atom interning and table management (`dreamvm-atom-table`).
-//! - Exception machinery (`dreamvm-error`).
-//! - BIF dispatch table population (`dreamvm-bif-erlang` and family).
-//! - ETF encode / decode (`erly-etf`).
-//! - The GC binary heap (refc / sub-binary) layout. `Repr::Binary` is
-//!   byte-granular here; the bit-level heap-binary rework lives with the
-//!   GC binary work (see the scope doc's Deferred section).
+//! - [`Term`] constructs, compares, hashes, formats, and copies BEAM values.
+//! - [`ReprView`], [`ReprViewMut`], and [`ReprOwned`] inspect a term without
+//!   exposing its tagged-word storage.
+//! - [`Arena`] selects the destination for a cross-heap copy. [`OffHeapTerm`]
+//!   owns a detached value suitable for tables and other storage that is not a
+//!   process GC root.
+//! - [`AtomIndex`], [`Pid`], [`Port`], [`Ref`], and [`NodeName`] wrap canonical
+//!   `erly-symbols` identities with DREAM's packed VM representation.
+//! - [`BinaryBuilder`] and [`BinaryMatchContext`] implement BEAM bit syntax.
+//! - [`ResourceRef`] is the type-erased resource handle stored in a term.
 //!
-//! # Layer
+//! This foundation crate performs no I/O and owns no scheduler or VM instance.
+//! ETF encoding, exception handling, atom-table policy, and BIF registration
+//! live in higher layers.
 //!
-//! Layer 4 (foundation). No DREAM crate dependencies; depends only on
-//! the workspace `erly-symbols`, `num-bigint`, `num-traits`, and `imbl`
-//! crates. Pure data + algorithms; no async, no I/O.
+//! # Features
+//!
+//! - `unsafe-arena` enables process-owned copying regions used by DREAM's
+//!   copying collector. It is normally selected by the runtime rather than by
+//!   application code.
+//! - `safe-cons-box` replaces the cons-cell slab allocator with the safe
+//!   per-cell `Box` implementation. The two features are not intended to be
+//!   enabled together.
 //!
 //! # BEAM term ordering
 //!
@@ -45,40 +56,24 @@
 //!
 //! Resources rank with refs. See `term::term_rank` for the full mapping.
 
-/// C4 copying-collector S1/S3a -- the copy-into-arena seam (`Arena` +
-/// `Term::copy_into`) and the scheduler arena seam (the type-erased
-/// `current_arena` thread-local + `set_current_arena`/`clear_current_arena`,
-/// the context-IN/OUT hooks the scheduler calls). SAFE, RAII-era; `copy_into`
-/// is behaviourally `clone` and the arena pointer is INERT (`cons_alloc` does
-/// not consult it) until the S3b ownership flip. See
-/// `docs/design/c4-copying-collector.md` (S1, S3a).
+// Copy destinations and the scheduler's thread-local process-arena context.
 mod arena;
-/// C4 copying-collector S2 -- the raw-cons primitives (`ConsPtr`, the
-/// `TAG_MOVED` forwarding mark, the region-private `Slab`) the Cheney copying
-/// kernel in `dreamvm-gc` is built on. The third audited
-/// `#[allow(unsafe_code)]` module; compiled only under `unsafe-arena`, default
-/// OFF, ISOLATED (not wired to the live GC -- that is S3). See
-/// `docs/design/c4-copying-collector.md` (S2).
+/// Raw cons-cell and region primitives used by the copying collector.
+///
+/// This module is available only with `unsafe-arena`; callers must uphold the
+/// ownership and pointer-validity contracts documented on its types.
 #[cfg(feature = "unsafe-arena")]
 #[allow(unsafe_code)]
 pub mod arena_kernel;
 mod atom_index;
-/// The process-global, immortal, monotonic atom registry -- the load-bearing
-/// prerequisite for immediate atoms (task #40 step-b, ADR 0013 section 1.3). It
-/// lives in `dreamvm-term` (layer 4), not `dreamvm-atom-table` (layer 5, above
-/// it), so `Term`'s parameterless `Eq`/`Ord`/`Hash`/`Display` trait impls can
-/// reach it to recover an atom's string / collation key from an immediate word.
-/// See the module docs for the canonicality / immortality / stable-address
-/// invariants that make immediate atoms sound.
+/// Process-wide atom identities used by immediate atom terms.
 pub mod atom_registry;
 mod bif_ref;
 pub mod binary_builder;
 pub mod bit_binary;
 mod cached_atom;
-/// C4 cons-cell slab pool (ADR 0013 follow-on, the ADR-0009 perf gate). The
-/// second audited `#[allow(unsafe_code)]` module; it is the DEFAULT cons path,
-/// compiled unless the `safe-cons-box` opt-out reverts to the `Box` path. See
-/// `docs/design/c4-cons-arena.md`.
+// Default slab-backed cons allocator. `safe-cons-box` selects the per-cell
+// `Box` implementation instead.
 #[cfg(all(not(feature = "safe-cons-box"), not(feature = "unsafe-arena")))]
 #[allow(unsafe_code)]
 mod cons_pool;
@@ -94,11 +89,10 @@ pub mod resource;
 mod tagged;
 mod term;
 
-/// The fixnum (small-integer) tag scheme, exposed for the JIT
-/// (`dreamvm-jit-cranelift`) to emit inline fixnum guards + native arithmetic that
-/// MUST stay bit-identical to the kernel's `tagged::small_encode`/`small_decode`.
-/// One owner: these re-export the kernel constants so the JIT never hardcodes the
-/// layout (ADR 0013). A word `w` is a fixnum iff `w & TAG_MASK == SMALL_TAG`; its
+/// The fixnum (small-integer) tag scheme used by the JIT.
+///
+/// These constants are the single public source for inline fixnum guards and
+/// arithmetic. A word `w` is a fixnum iff `w & TAG_MASK == SMALL_TAG`; its
 /// value is `(w as i64) >> TAG_SHIFT` (arithmetic shift, sign-extends); a value
 /// `n` in `[FIXNUM_MIN, FIXNUM_MAX]` boxes as `((n as u64) << TAG_SHIFT) | SMALL_TAG`
 /// (a value outside that range must promote to a heap bignum).
@@ -143,7 +137,9 @@ pub use node_index::{LOCAL_NODE_INDEX, NodeIndexTable, PackedWord, RefKey, chann
 pub use off_heap::OffHeapTerm;
 pub use repr_view::{ReprOwned, ReprView, ReprViewMut};
 pub use resource::{ErasedResource, ResourceRef};
-/// arc A: wrap the construction of any SHARED-cross-thread term (module literals,
-/// off-heap copies) so its boxes are atomically (`Arc`) refcounted, not `Rc`.
+/// Run `f` while newly constructed boxed terms use atomic reference counting.
+///
+/// Runtime code uses this for values that may cross threads, such as module
+/// literals and off-heap copies.
 pub use tagged::with_shared_boxes;
 pub use term::{FunClosure, FunKind, NativeRecord, SortedMap, Term};

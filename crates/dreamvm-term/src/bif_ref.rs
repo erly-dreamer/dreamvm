@@ -6,12 +6,6 @@
 /// The index is stable within a `dreamvm` instance but is re-resolved
 /// on restart; it is an in-process dispatch handle, not a persistent
 /// identifier.
-///
-/// ## v0.1 shape
-///
-/// A static array index. The `#[bif]` macro-driven shape lands at v0.2
-/// per ADR 0003; v0.1 BIFs are resolved by hand at startup in
-/// `dreamvm-bif-erlang`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BifRef(
     /// Index into the BIF registry. Assigned at VM startup.
@@ -60,8 +54,8 @@ pub trait BifResolver {
     /// Resolve a BIF for the static-table fast path only (no process-BIF
     /// sentinels).
     ///
-    /// Used by [`dreamvm_ir::ExtFunc::bif_ref`] to cache the resolution that
-    /// the interpreter's `call_ext` static-BIF point consults. A process-BIF
+    /// IR lowering uses this to cache the resolution consulted by the
+    /// interpreter's `call_ext` static-BIF path. A process BIF
     /// (spawn/send/monitor/...) resolves via the process-BIF table at dispatch
     /// time, so its sentinel [`BifRef`] MUST NOT be cached here: dispatching a
     /// sentinel through the static `BifFn` path panics. Returns `None` for
@@ -83,8 +77,8 @@ pub trait BifResolver {
 
     /// Resolve a process-context BIF to its process-BIF table index.
     ///
-    /// Used by [`dreamvm_ir::ExtFunc`] to cache direct `call_ext` /
-    /// `call_ext_only` process-BIF targets at lowering time. Static BIFs still
+    /// IR lowering uses this to cache direct `call_ext` and `call_ext_only`
+    /// process-BIF targets. Static BIFs still
     /// use [`Self::resolve_static_bif`]; this method is only for BIFs whose
     /// bodies require the live caller process and `ProcessTable`.
     ///

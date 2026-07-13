@@ -178,6 +178,18 @@ implementation plan.
 
 Current quality-of-life candidates:
 
+- **Term representation boundary cleanup.** `Arena::for_region(*mut ())` is a
+  safe public constructor, but `unsafe-arena` later dereferences that pointer
+  under lifetime and exclusivity assumptions. Replace it with a typed or
+  crate-private capability, or make the unsafe contract explicit in the type
+  system, before publishing the low-level crate. The public
+  `NodeIndexTable`/`PackedWord` surface and `AtomIndex::packed_low40` have no
+  production consumers: pids and ports remain boxed, and immediate atoms
+  encode only the process-wide registry index. Delete or internalize that
+  speculative packing API unless a current consumer justifies it. Also close
+  the policy gap where public `Term::atom`/`AtomRegistry` calls can bypass the
+  per-VM atom limit and reach a process-wide panic instead of a typed
+  `system_limit` result.
 - **Finish the shared process-kernel extraction.** The coarse, additive
   `native-processes` -> `beam` feature boundary, native-only example, forbidden
   dependency checks, and feature-unification fixture are implemented. The

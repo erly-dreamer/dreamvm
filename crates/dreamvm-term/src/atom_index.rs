@@ -1,24 +1,23 @@
-//! In-VM atom identity: `AtomIndex`.
+//! Packed in-VM atom identities.
 //!
 //! `AtomIndex` wraps `erly_symbols::Atom` with DREAM's packed layout.
 //! The packing is storage/dispatch efficiency; identity semantics delegate
-//! to the wrapped `Atom` value (per ADR 0004).
+//! to the wrapped atom value.
 //!
-//! ## Packing layout (v0.1)
+//! ## Packing layout
 //!
 //! Stored in a `u64`:
 //!
 //! ```text
 //! bits [23:0]  -- 24-bit atom table index (assigned at intern time)
 //! bits [39:24] -- 16-bit generation counter (ABA detection for atom GC)
-//! bits [63:40] -- 24-bit reserved field; always zero in v0.1
+//! bits [63:40] -- 24-bit reserved field; currently zero
 //! ```
 //!
-//! The `dreamvm-atom-table` crate constructs `AtomIndex` values and is
-//! the only caller of `AtomIndex::pack`. Equality is defined on the
-//! wrapped `Atom`, not the packed bits, so two `AtomIndex` values for
-//! the same atom (potentially across table generations) compare equal
-//! if and only if their canonical `erly_symbols::Atom` values are equal.
+//! Both the process-wide immediate-atom registry and per-VM atom tables
+//! construct these values. Equality is defined on the wrapped atom, not the
+//! packed fields, so equal canonical names remain equal across table
+//! generations.
 
 use erly_symbols::Atom;
 
@@ -28,7 +27,7 @@ const GENERATION_BITS: u32 = 16;
 const INDEX_MASK: u64 = (1 << INDEX_BITS) - 1;
 const GENERATION_SHIFT: u32 = INDEX_BITS;
 const GENERATION_MASK: u64 = (1 << GENERATION_BITS) - 1;
-/// High 24 bits [63:40] -- reserved, always zero in v0.1.
+/// High 24 bits [63:40] -- reserved and currently zero.
 const RESERVED_SHIFT: u32 = INDEX_BITS + GENERATION_BITS;
 const RESERVED_MASK: u64 = (1u64 << 24) - 1;
 
@@ -50,9 +49,7 @@ const RESERVED_MASK: u64 = (1u64 << 24) - 1;
 /// | 39:24  | generation | 16    |
 /// | 63:40  | reserved   | 24    |
 ///
-/// The reserved field is always zero in v0.1. Future versions may use
-/// it for the phantom-typed multi-tenant partitioning described in ADR
-/// 0004.
+/// The reserved field is currently zero.
 #[derive(Debug, Clone)]
 pub struct AtomIndex {
     /// Canonical identity; the authority for equality and ordering.
@@ -65,10 +62,9 @@ impl AtomIndex {
     /// Construct an `AtomIndex` from a canonical atom, a 24-bit table
     /// index, and a 16-bit generation counter.
     ///
-    /// Called by `dreamvm-atom-table` at intern time. Panics in debug
-    /// builds if `index` exceeds 24 bits, reflecting an invariant
-    /// violation in the atom-table allocator. (`generation` is typed
-    /// `u16` and cannot exceed 16 bits by construction.)
+    /// Atom registries call this at intern time. Panics in debug builds if
+    /// `index` exceeds 24 bits. (`generation` is a `u16` and cannot exceed its
+    /// field width.)
     ///
     /// The reserved field is set to zero.
     pub fn pack(atom: Atom, index: u32, generation: u16) -> Self {
@@ -104,7 +100,7 @@ impl AtomIndex {
 
     /// The 24-bit reserved field from the packed representation.
     ///
-    /// Always zero in v0.1. Reserved for future use.
+    /// Currently zero and reserved for future use.
     pub fn reserved(&self) -> u32 {
         ((self.packed >> RESERVED_SHIFT) & RESERVED_MASK) as u32
     }
@@ -118,17 +114,12 @@ impl AtomIndex {
     }
 
     /// The low 40 bits of the packed representation: the 24-bit table index
-    /// and the 16-bit generation, with the (always-zero in v0.1) reserved
+    /// and the 16-bit generation, with the reserved
     /// high 24 bits masked off.
     ///
-    /// This is the exact payload the narrow-`Term` N3 atom immediate carries
-    /// in `Term`'s bits `[63:3]` (ADR 0013 section 1.3): `(packed_low40() <<
-    /// 3) | TAG_ATOM`. Because the reserved field is zero in v0.1,
-    /// `packed_low40()` equals [`as_packed`](Self::as_packed) today; the mask
-    /// is explicit so the accessor stays correct if the reserved field is ever
-    /// claimed. The canonical `Atom` is NOT carried in these bits -- it is
-    /// recovered through the atom table (the ADR 0004 lossy-reverse path);
-    /// this accessor is the index/generation half only.
+    /// This is a packed-table helper. Immediate atom [`Term`](crate::Term)
+    /// values encode the process-wide registry index only and do not use this
+    /// generation-bearing payload.
     pub fn packed_low40(&self) -> u64 {
         const LOW40_MASK: u64 = (1u64 << 40) - 1;
         self.packed & LOW40_MASK
@@ -139,7 +130,7 @@ impl PartialEq for AtomIndex {
     /// Two `AtomIndex` values are equal iff their canonical atoms are equal.
     ///
     /// The packed bits (index, generation) are not compared; they are
-    /// an in-VM efficiency concern, not the identity (ADR 0004).
+    /// an in-VM efficiency concern, not the identity.
     fn eq(&self, other: &Self) -> bool {
         self.atom == other.atom
     }
@@ -196,7 +187,7 @@ impl From<AtomIndex> for Atom {
     /// Extract the canonical atom from a packed `AtomIndex`.
     ///
     /// Lossless direction: the `Atom` is always recoverable from an
-    /// `AtomIndex` (ADR 0004).
+    /// `AtomIndex`.
     fn from(a: AtomIndex) -> Self {
         a.atom
     }

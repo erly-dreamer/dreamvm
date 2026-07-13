@@ -1,50 +1,15 @@
-//! The `ReprView` projection surface -- narrow-`Term` N3 step 2 (ADR 0013).
-//!
-//! # What this is
-//!
-//! `ReprView<'a>` is a borrowed *projection* of a [`Term`]: a `Repr`-shaped
-//! enum whose heap-backed arms borrow the term's payload rather than own it.
-//! It is the API the ~7800 workspace `match &t.0 { Repr::X => }` inspection
-//! sites migrate onto (narrow-`Term` N3 step 3, a mechanical `&t.0` ->
-//! `t.view()` / `Repr::` -> `ReprView::` rename), and the API the storage
-//! flip (N3 step 4) re-implements over the tagged `u64` word.
-//!
-//! TODAY (steps 1-2, on the still-boxed N0 `Repr` enum) `view()` is a thin
-//! shim: each `ReprView` variant borrows the corresponding boxed `Repr`
-//! payload. The projection model is what bounds the blast radius of the
-//! eventual flip to `term.rs`/`tagged.rs` -- the downstream match surface
-//! never changes, only the storage behind `view()` does. See
-//! `docs/design/narrow-term-n3-playbook.md` section 5 for the full rationale
-//! and `docs/crates/dreamvm-term.md` for the API contract.
+//! Safe projections over a [`Term`]'s tagged representation.
 //!
 //! # The three projections
 //!
 //! - [`ReprView`] -- borrowed read projection, produced by [`Term::view`].
-//!   Heap arms borrow (`&'a Vec<Term>` etc.); immediates carry the value.
+//!   Heap-backed variants borrow their payload; immediate variants carry a
+//!   value.
 //! - [`ReprViewMut`] -- borrowed mutable projection, produced by
-//!   [`Term::view_mut`], for the rare in-place mutation sites
-//!   (`match &mut t.0 { Repr::Tuple(v) => v.push(..) }`).
+//!   [`Term::view_mut`], for the few VM paths that update a payload in place.
 //! - [`ReprOwned`] -- by-value owned projection, produced by
-//!   [`Term::into_repr_owned`], the projection-model sibling of the existing
-//!   [`Term::into_repr`] for consumers that want to *own* the payload.
-//!
-//! # The pid/port wrinkle
-//!
-//! ADR 0013 section 5.4 flags pid/port as the one arm that, at N3 step 4,
-//! cannot be borrowed: the tagged word holds only the packed
-//! `{node_index, ...}`, so the canonical `Pid`/`Port` must be recovered by
-//! value through the `NodeIndexTable`. TODAY the N0 enum still stores a
-//! boxed `Pid`/`Port`, so `view()` borrows it (`ReprView::Pid(&'a Pid)`),
-//! preserving the by-reference match shape every other arm has. Step 4 will
-//! re-shape these two arms to a deferred packed-word arm plus a table-taking
-//! `Term::as_pid(&self, table)` recovery accessor; the table-free
-//! [`Term::as_pid`] / [`Term::as_port`] borrow accessors that exist today are
-//! the migration target for the "I only need to know it is a pid" sites. No
-//! downstream site needs the table to *match* on `ReprView::Pid`; only the
-//! sites that materialize a canonical `Pid` (`pid_to_list`, ETF encode, `~p`)
-//! reach the table, and those already carry a runtime context. Keeping the
-//! arm by-reference today is the honest shim over N0 and the exact shape
-//! step 3 renames onto.
+//!   [`Term::into_repr_owned`], for consumers that need ownership without an
+//!   extra clone.
 
 use std::sync::Arc;
 
@@ -59,54 +24,45 @@ use crate::{AtomIndex, Pid, Port, Ref};
 
 /// A borrowed projection of a [`Term`]'s representation.
 ///
-/// Produced by [`Term::view`]. Each variant mirrors a [`Repr`] arm; heap-
-/// backed arms borrow the payload from the owning `Term`, immediates carry
-/// the decoded value. This is the read-side match surface for term
-/// inspection -- see the [module docs](self) for the projection model and the
-/// pid/port wrinkle.
+/// Produced by [`Term::view`]. Heap-backed variants borrow the payload from the
+/// owning term; immediate variants carry the decoded value.
 #[derive(Debug)]
 pub enum ReprView<'a> {
-    /// A small integer (`Repr::Int`).
+    /// A small integer.
     Int(i64),
-    /// A bignum (`Repr::BigInt`), borrowed.
+    /// A bignum, borrowed.
     BigInt(&'a NumBigInt),
-    /// An IEEE 754 double (`Repr::Float`).
+    /// An IEEE 754 double.
     Float(f64),
-    /// An atom (`Repr::Atom`), borrowed.
+    /// An atom, borrowed.
     Atom(&'a AtomIndex),
-    /// A reference (`Repr::Ref`), borrowed.
+    /// A reference, borrowed.
     Ref(&'a Ref),
-    /// A closure (`Repr::Fun`), borrowed.
+    /// A closure, borrowed.
     Fun(&'a FunClosure),
-    /// A port (`Repr::Port`), borrowed.
-    ///
-    /// Borrowed today (N0 stores a boxed `Port`); step 4 recovers it by value
-    /// through the node-index table. See the [module docs](self).
+    /// A port, borrowed.
     Port(&'a Port),
-    /// A resource (`Repr::Resource`), borrowed.
+    /// A resource, borrowed.
     Resource(&'a ResourceRef),
-    /// A pid (`Repr::Pid`), borrowed.
-    ///
-    /// Borrowed today (N0 stores a boxed `Pid`); step 4 recovers it by value
-    /// through the node-index table. See the [module docs](self).
+    /// A pid, borrowed.
     Pid(&'a Pid),
-    /// A tuple (`Repr::Tuple`), elements borrowed as a slice.
+    /// A tuple, elements borrowed as a slice.
     Tuple(&'a [Term]),
-    /// A small (sorted-Vec) map (`Repr::Map`), borrowed.
+    /// A small (sorted-Vec) map, borrowed.
     Map(&'a SortedMap),
-    /// A large (HAMT) map (`Repr::HamtMap`), borrowed.
+    /// A large (HAMT) map, borrowed.
     HamtMap(&'a imbl::HashMap<Term, Term>),
-    /// The empty list (`Repr::Nil`).
+    /// The empty list.
     Nil,
-    /// A cons cell (`Repr::Cons`): head (CAR) and tail (CDR) borrowed.
+    /// A cons cell: head (CAR) and tail (CDR) borrowed.
     Cons(&'a Term, &'a Term),
-    /// A whole-byte binary (`Repr::Binary`), borrowed as a byte slice.
+    /// A whole-byte binary, borrowed as a byte slice.
     Binary(&'a [u8]),
-    /// A sub-byte bitstring (`Repr::BitBinary`), borrowed.
+    /// A sub-byte bitstring, borrowed.
     BitBinary(&'a BitBinary),
-    /// The internal non-value sentinel (`Repr::NonValue`).
+    /// The internal non-value sentinel.
     NonValue,
-    /// An internal binary match context (`Repr::MatchContext`), borrowed.
+    /// An internal binary match context, borrowed.
     MatchContext(&'a BinaryMatchContext),
     /// A native-record instance (OTP 29 typed records), borrowed.
     NativeRecord(&'a crate::term::NativeRecord),
@@ -115,56 +71,54 @@ pub enum ReprView<'a> {
 /// A mutably-borrowed projection of a [`Term`]'s representation.
 ///
 /// Produced by [`Term::view_mut`], for the rare in-place mutation sites that
-/// take `&mut` into a payload (e.g. `match &mut t.0 { Repr::Tuple(v) =>
-/// v.push(..) }`). Most "mutation" already rebuilds a new `Term` through a
-/// constructor; this projection serves the few that mutate in place.
+/// take `&mut` into a payload. Most operations construct a new [`Term`]; this
+/// projection serves the few VM paths that deliberately update one in place.
 ///
 /// Only the arms with a meaningful interior-mutable payload are exposed by
 /// mutable reference; immediates and the unit arms (`Nil`, `NonValue`) carry
 /// the value/marker, exactly as in [`ReprView`].
 #[derive(Debug)]
 pub enum ReprViewMut<'a> {
-    /// A small integer (`Repr::Int`).
+    /// A small integer.
     Int(i64),
-    /// A bignum (`Repr::BigInt`), mutably borrowed.
+    /// A bignum, mutably borrowed.
     BigInt(&'a mut NumBigInt),
-    /// An IEEE 754 double (`Repr::Float`).
+    /// An IEEE 754 double.
     Float(f64),
-    /// An atom (`Repr::Atom`). Atoms are immediate words with no in-place
+    /// An atom. Atoms are immediate words with no in-place
     /// mutable payload, so -- like `Int` -- the canonical `AtomIndex` is carried
     /// by value, not borrowed.
     Atom(AtomIndex),
-    /// A reference (`Repr::Ref`), mutably borrowed.
+    /// A reference, mutably borrowed.
     Ref(&'a mut Ref),
-    /// A closure (`Repr::Fun`), mutably borrowed.
+    /// A closure, mutably borrowed.
     Fun(&'a mut FunClosure),
-    /// A port (`Repr::Port`), mutably borrowed.
+    /// A port, mutably borrowed.
     Port(&'a mut Port),
-    /// A resource (`Repr::Resource`), mutably borrowed.
+    /// A resource, mutably borrowed.
     Resource(&'a mut ResourceRef),
-    /// A pid (`Repr::Pid`), mutably borrowed.
+    /// A pid, mutably borrowed.
     Pid(&'a mut Pid),
-    /// A tuple (`Repr::Tuple`), elements mutably borrowed as a slice.
+    /// A tuple, elements mutably borrowed as a slice.
     Tuple(&'a mut smallvec::SmallVec<[Term; 4]>),
-    /// A small (sorted-Vec) map (`Repr::Map`), mutably borrowed.
+    /// A small (sorted-Vec) map, mutably borrowed.
     Map(&'a mut SortedMap),
-    /// A large (HAMT) map (`Repr::HamtMap`), mutably borrowed.
+    /// A large (HAMT) map, mutably borrowed.
     HamtMap(&'a mut imbl::HashMap<Term, Term>),
-    /// The empty list (`Repr::Nil`).
+    /// The empty list.
     Nil,
-    /// A cons cell (`Repr::Cons`): head (CAR) and tail (CDR) mutably borrowed.
+    /// A cons cell: head (CAR) and tail (CDR) mutably borrowed.
     Cons(&'a mut Term, &'a mut Term),
-    /// A whole-byte binary (`Repr::Binary`), mutably borrowed. arc B: the
-    /// backing is a SHARED `Arc<[u8]>`, so this yields `&mut Arc<[u8]>` (rebind
-    /// the whole handle, not the immutable bytes). No consumer mutates a binary
-    /// through this arm -- binaries are immutable; it exists only for view_mut
-    /// exhaustiveness.
+    /// A whole-byte binary handle, mutably borrowed.
+    ///
+    /// Binaries are immutable. This permits replacing the complete shared
+    /// `Arc<[u8]>` handle, not mutating its bytes.
     Binary(&'a mut Arc<[u8]>),
-    /// A sub-byte bitstring (`Repr::BitBinary`), mutably borrowed.
+    /// A sub-byte bitstring, mutably borrowed.
     BitBinary(&'a mut BitBinary),
-    /// The internal non-value sentinel (`Repr::NonValue`).
+    /// The internal non-value sentinel.
     NonValue,
-    /// An internal binary match context (`Repr::MatchContext`), mutably borrowed.
+    /// An internal binary match context, mutably borrowed.
     MatchContext(&'a mut BinaryMatchContext),
     /// A native-record instance (OTP 29 typed records), mutably borrowed.
     NativeRecord(&'a mut crate::term::NativeRecord),
@@ -172,48 +126,45 @@ pub enum ReprViewMut<'a> {
 
 /// An owned, by-value projection of a [`Term`]'s representation.
 ///
-/// Produced by [`Term::into_repr_owned`], the projection-model sibling of
-/// [`Term::into_repr`]. Use where a consumer wants to *own* the payload (to
-/// avoid a clone). At N3 step 4 this is the consumer that
-/// `cons_dealloc`/`box_dealloc`s the word and yields the owned payloads;
-/// today it moves the payloads out of the boxed N0 enum.
+/// Produced by [`Term::into_repr_owned`]. Use it when a consumer needs to own
+/// the payload without cloning the term first.
 #[derive(Debug)]
 pub enum ReprOwned {
-    /// A small integer (`Repr::Int`).
+    /// A small integer.
     Int(i64),
-    /// A bignum (`Repr::BigInt`), owned.
+    /// A bignum, owned.
     BigInt(NumBigInt),
-    /// An IEEE 754 double (`Repr::Float`).
+    /// An IEEE 754 double.
     Float(f64),
-    /// An atom (`Repr::Atom`), owned.
+    /// An atom, owned.
     Atom(AtomIndex),
-    /// A reference (`Repr::Ref`), owned.
+    /// A reference, owned.
     Ref(Ref),
-    /// A closure (`Repr::Fun`), owned.
+    /// A closure, owned.
     Fun(FunClosure),
-    /// A port (`Repr::Port`), owned.
+    /// A port, owned.
     Port(Port),
-    /// A resource (`Repr::Resource`), owned.
+    /// A resource, owned.
     Resource(ResourceRef),
-    /// A pid (`Repr::Pid`), owned.
+    /// A pid, owned.
     Pid(Pid),
-    /// A tuple (`Repr::Tuple`), owned.
+    /// A tuple, owned.
     Tuple(Vec<Term>),
-    /// A small (sorted-Vec) map (`Repr::Map`), owned.
+    /// A small (sorted-Vec) map, owned.
     Map(SortedMap),
-    /// A large (HAMT) map (`Repr::HamtMap`), owned.
+    /// A large (HAMT) map, owned.
     HamtMap(imbl::HashMap<Term, Term>),
-    /// The empty list (`Repr::Nil`).
+    /// The empty list.
     Nil,
-    /// A cons cell (`Repr::Cons`): owned head (CAR) and tail (CDR).
+    /// A cons cell: owned head (CAR) and tail (CDR).
     Cons(Term, Term),
-    /// A whole-byte binary (`Repr::Binary`), owned.
+    /// A whole-byte binary, owned.
     Binary(Vec<u8>),
-    /// A sub-byte bitstring (`Repr::BitBinary`), owned.
+    /// A sub-byte bitstring, owned.
     BitBinary(BitBinary),
-    /// The internal non-value sentinel (`Repr::NonValue`).
+    /// The internal non-value sentinel.
     NonValue,
-    /// An internal binary match context (`Repr::MatchContext`), owned.
+    /// An internal binary match context, owned.
     MatchContext(BinaryMatchContext),
     /// A native-record instance (OTP 29 typed records), owned.
     NativeRecord(crate::term::NativeRecord),
@@ -222,11 +173,8 @@ pub enum ReprOwned {
 impl Term {
     /// Project this term as a borrowed [`ReprView`].
     ///
-    /// The hot inspection accessor: the ~7800 workspace `match &t.0 {
-    /// Repr::X => }` sites migrate to `match t.view() { ReprView::X => }`
-    /// (narrow-`Term` N3 step 3). TODAY this is a thin shim over the boxed N0
-    /// `Repr` enum; step 4 re-implements it over the tagged `u64` word with no
-    /// call-site change. See the [module docs](self::repr_view).
+    /// This is the normal read-side inspection API. It keeps tagged storage
+    /// private and borrows heap-backed payloads from `self`.
     #[inline]
     pub fn view(&self) -> ReprView<'_> {
         tagged::view(self)
@@ -234,8 +182,7 @@ impl Term {
 
     /// Project this term as a mutably-borrowed [`ReprViewMut`].
     ///
-    /// For the rare in-place mutation sites. Re-implemented over the tagged
-    /// `u64` word in `tagged::view_mut`; the unsafe deref is internal there.
+    /// The tagged-word dereference remains internal to this crate.
     #[inline]
     pub fn view_mut(&mut self) -> ReprViewMut<'_> {
         tagged::view_mut(self)
@@ -243,10 +190,8 @@ impl Term {
 
     /// Consume this term, projecting it as an owned [`ReprOwned`].
     ///
-    /// The projection-model sibling of [`Term::into_repr`], for consumers that
-    /// want to *own* the payload without cloning. Re-implemented over the
-    /// tagged `u64` word in `tagged::into_owned` (it `cons_take`/`boxed_take`s
-    /// the word); the unsafe take is internal there.
+    /// Use this when destructuring a term by value would otherwise require a
+    /// payload clone. The tagged-word ownership transfer remains internal.
     #[inline]
     pub fn into_repr_owned(self) -> ReprOwned {
         tagged::into_owned(self)
@@ -256,11 +201,8 @@ impl Term {
     ///
     /// The inverse of [`Term::into_repr_owned`]: it consumes an owned-payload
     /// projection and rebuilds the storage. Use where a consumer destructured a
-    /// term via `into_repr_owned`, handled some arms, and needs to rebuild the
-    /// original term for the fall-through arms (e.g. an error path that wants
-    /// the offending term back). TODAY this re-boxes the N0 enum; step 4
-    /// re-implements it over the tagged `u64` word. See the
-    /// [module docs](self::repr_view).
+    /// term via `into_repr_owned`, handled some variants, and needs to rebuild
+    /// the value for a fall-through path.
     pub fn from_repr_owned(owned: ReprOwned) -> Term {
         match owned {
             ReprOwned::Int(n) => Term::int(n),
