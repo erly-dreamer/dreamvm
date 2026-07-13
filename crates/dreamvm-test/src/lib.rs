@@ -56,6 +56,8 @@ pub use dreamvm_host_runtime::ProcessHandle;
 pub use dreamvm_messaging::traits::Request;
 /// Codec traits and term views used by the test facade.
 pub use dreamvm_nif::{ConvError, Decode, DecodeRef, Encode, TermBuilder, TermRef};
+/// Structured TOML error returned when an oracle file cannot be decoded.
+pub use dreamvm_test_harness::OracleParseError;
 /// The `#[dreamvm_test::test]` attribute (see [`Vm::boot_test`]).
 pub use dreamvm_test_macro::test;
 /// A persistent VM for process and message tests.
@@ -137,7 +139,7 @@ pub enum TestVmError {
 
     /// The oracle file failed to parse as the committed TOML format.
     #[error("oracle parse error: {0}")]
-    OracleParse(String),
+    OracleParse(#[from] OracleParseError),
 
     /// An eval against a running [`LiveVm`] failed. The structured error keeps
     /// raised exception class, reason, and stacktrace available to the test.
@@ -641,9 +643,13 @@ pub fn replay(
     function: &str,
     oracle_path: impl AsRef<Path>,
 ) -> Result<(), TestVmError> {
-    let oracle = dreamvm_test_harness::load_oracle(oracle_path).map_err(|e| match e {
-        dreamvm_test_harness::HarnessError::OracleIo(io) => TestVmError::OracleIo(io),
-        other => TestVmError::OracleParse(other.to_string()),
+    let oracle = dreamvm_test_harness::load_oracle(oracle_path).map_err(|error| match error {
+        dreamvm_test_harness::HarnessError::OracleIo(source) => TestVmError::OracleIo(source),
+        dreamvm_test_harness::HarnessError::OracleParse(source) => TestVmError::OracleParse(source),
+        dreamvm_test_harness::HarnessError::FixtureNotFound(_)
+        | dreamvm_test_harness::HarnessError::VmError(_) => {
+            unreachable!("load_oracle only reads and decodes an oracle file")
+        }
     })?;
 
     for entry in &oracle.entries {

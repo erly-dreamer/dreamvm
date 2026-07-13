@@ -133,8 +133,9 @@ an xtask responsibility and runs against the pinned OTP version.
 
 `TestVmError` covers VM failures, toolchain discovery, inline source, eval,
 message decoding, receive deadlines, and stopped persistent runtimes. Decode
-errors retain their `ConvError` source. `VmError` and `EvalError` remain
-available for structured inspection where the underlying runtime provides it.
+errors retain their `ConvError` source, and oracle format errors retain an
+`OracleParseError` source. `VmError` and `EvalError` remain available for
+structured inspection where the underlying runtime provides it.
 
 Use `assert_received` for the common case; it waits one second and prints the
 typed failure when the assertion fails. `assert_received_within` accepts an

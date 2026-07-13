@@ -31,6 +31,8 @@ use std::sync::OnceLock;
 
 pub use dreamvm::Term;
 use dreamvm::{Vm, VmError};
+/// Structured TOML error returned when an oracle file cannot be decoded.
+pub use toml::de::Error as OracleParseError;
 
 // ---------------------------------------------------------------------------
 // Tracing init
@@ -96,7 +98,7 @@ pub enum HarnessError {
 
     /// TOML parse error in an oracle file.
     #[error("oracle parse error: {0}")]
-    OracleParse(#[from] toml::de::Error),
+    OracleParse(#[from] OracleParseError),
 }
 
 // ---------------------------------------------------------------------------

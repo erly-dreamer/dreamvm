@@ -3,7 +3,9 @@
 //! toolchain is present) resolve the standard library. A third-party native /
 //! NIF crate author can read this file as the worked example.
 
-use dreamvm_test::{Term, TestVmError, Vm, otp_app_ebin, otp_root, replay};
+use std::error::Error;
+
+use dreamvm_test::{OracleParseError, Term, TestVmError, Vm, otp_app_ebin, otp_root, replay};
 
 /// The committed factorial oracle (base `OracleFile` shape) lives next to this
 /// test. `CARGO_MANIFEST_DIR` keeps the path stable regardless of the run cwd.
@@ -58,6 +60,25 @@ fn replays_a_committed_oracle_term_for_term() {
 
     replay(&vm, "factorial", "fact", factorial_oracle_path())
         .expect("factorial oracle must replay clean");
+}
+
+#[test]
+fn invalid_oracle_retains_its_parser_source() {
+    let error = replay(
+        &Vm::new(),
+        "factorial",
+        "fact",
+        concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"),
+    )
+    .expect_err("a Cargo manifest is not an oracle file");
+
+    assert!(matches!(&error, TestVmError::OracleParse(_)));
+    assert!(
+        error
+            .source()
+            .is_some_and(|source| source.is::<OracleParseError>()),
+        "the structured oracle parser error must remain in the source chain"
+    );
 }
 
 /// An unknown module surfaces as a typed `VmError`, not a panic.

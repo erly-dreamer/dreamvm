@@ -458,6 +458,19 @@ mod tests {
                 .is_some_and(|error| error.is::<ConvError>())
         );
 
+        let oracle_parse = dreamvm_test::replay(
+            &dreamvm_test::Vm::new(),
+            "unused",
+            "unused",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"),
+        )
+        .expect_err("a Cargo manifest is not an oracle file");
+        assert!(
+            oracle_parse
+                .source()
+                .is_some_and(|error| error.is::<dreamvm_test::OracleParseError>())
+        );
+
         let import = ImportError::Decode(conversion);
         assert!(import.source().is_some_and(|error| error.is::<ConvError>()));
 
