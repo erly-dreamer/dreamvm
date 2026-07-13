@@ -8,32 +8,14 @@ description = "Tagged BEAM terms and VM-level identity types for DREAM"
 
 [features]
 default = []
-# ADR 0009 perf gate (C4, the sieve lever): cons cells come from a thread-local
-# slab pool with a free-list (`cons_pool.rs`) instead of one global-allocator
-# Box per cell. This is now the DEFAULT cons path (2.07x faster on sieve,
-# clearing the >=20% gate). The pool is active whenever `safe-cons-box` is OFF.
-#
-# `safe-cons-box` is the OPT-OUT: enabling it reverts to the safe `Box` path in
-# `tagged.rs` (`#![forbid(unsafe_code)]`-clean, no `cons_pool` module compiled).
-# An operator who wants zero `unsafe` in the cons path opts in to it.
-#
-# Soundness: the slab storage is `Arc`-owned and live-cell-counted, so a slab
-# outlives its allocating thread until its last live cell is freed -- the fix for
-# the 2026-06-13 cross-thread teardown UAF (a `ProcessTable` dropped on a
-# different thread than the worker that allocated the cells; full diagnosis +
-# resolution in `docs/design/c4-cons-arena.md` section 9). Gated on a full
-# `cargo test --workspace` under the pool (the `dets_probe` differential) +
-# Miri on the allocating-thread-dies-first hazard, not the `-p dreamvm-term`
-# legs alone.
+# Use one safe `Box` allocation per cons cell instead of the default
+# thread-local slab pool. This changes allocation only; term semantics and the
+# public API stay the same. See ADR 0009.
 safe-cons-box = []
 
-# ADR 0009 perf gate (C4 copying collector, S2): compiles the `arena_kernel`
-# module -- the raw-cons primitives (`ConsPtr`, the `TAG_MOVED` forwarding mark,
-# the region-private `Slab`) the Cheney copying kernel in `dreamvm-gc` is built
-# on. The third audited `#[allow(unsafe_code)]` module in this crate; default
-# OFF -- it is ISOLATED and not yet wired to the live GC (that is the S3
-# ownership flip). Enabled transitively by `dreamvm-gc/unsafe-arena`. See
-# `docs/design/c4-copying-collector.md` (S2).
+# Store in-process cons cells in process-owned regions and expose the raw
+# collector primitives used by `dreamvm-gc`. Runtime crates select this feature
+# transitively; application code should not construct regions directly.
 unsafe-arena = []
 
 [dependencies]
@@ -86,18 +68,10 @@ harness = false
 name = "fun_closure"
 harness = false
 
-# Narrow-Term N3 (ADR 0013 section 4): the workspace default is
-# `unsafe_code = "forbid"`. This crate cannot inherit `[lints] workspace =
-# true` and also override `unsafe_code`, so it inlines the workspace rust
-# lints here and relaxes `unsafe_code` to "deny" -- so the audited
-# `#[allow(unsafe_code)]` kernels can carry their primitives behind safe
-# wrappers: `mod tagged` (the tagged-word tag/untag/deref/alloc/dealloc kernel,
-# always compiled), `mod cons_pool` (the C4 cons-cell slab pool, the DEFAULT
-# cons path -- ADR 0009; dropped only by the `safe-cons-box` opt-out), and
-# `mod arena_kernel` (the C4 copying-collector raw-cons primitives) and the
-# lifetime-bound, explicitly unsafe `Arena::for_region` constructor. No other
-# code in the crate may use unsafe operations. Keep these in sync with
-# `[workspace.lints.rust]` in the root Cargo.toml.
+# The crate keeps `unsafe` denied except in its audited representation and
+# allocation kernels and the lifetime-bound `Arena::for_region` constructor.
+# Cargo does not allow inheriting the workspace lint table and overriding one
+# entry, so this table mirrors `[workspace.lints.rust]`.
 [lints.rust]
 unsafe_code = "deny"
 missing_docs = "warn"
