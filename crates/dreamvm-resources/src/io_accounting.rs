@@ -1,15 +1,15 @@
-//! Per-VM socket-wire accounting for `erlang:statistics(io)`.
+//! Per-VM host-I/O accounting for `erlang:statistics(io)`.
 //!
-//! OTP counts bytes crossing the `inet_drv` port boundary. DREAM's native TCP,
-//! UDP, TLS, and distribution transports bypass that driver, so their objects
-//! capture one VM-owned [`IoAccounting`] handle and update it at their wire-I/O
-//! completion points. Async work must use the captured handle; it must not try
-//! to recover VM identity from scheduler-thread context.
+//! OTP counts bytes crossing its port-driver I/O boundary. DREAM's spawned and
+//! fd ports plus native TCP, UDP, TLS, and distribution transports capture one
+//! VM-owned [`IoAccounting`] handle and update it at their corresponding I/O
+//! boundaries. Async work must use the captured handle; it must not try to
+//! recover VM identity from scheduler-thread context.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Monotonic socket-wire byte totals belonging to one VM.
+/// Monotonic host-I/O byte totals belonging to one VM.
 #[derive(Debug, Default)]
 pub struct IoAccounting {
     bytes_in: AtomicU64,
@@ -23,14 +23,14 @@ impl IoAccounting {
         Self::default()
     }
 
-    /// Record payload or framed wire bytes received by this VM.
+    /// Record payload or framed bytes received by this VM.
     pub fn record_input(&self, n: usize) {
         if n != 0 {
             self.bytes_in.fetch_add(n as u64, Ordering::Relaxed);
         }
     }
 
-    /// Record payload or framed wire bytes written by this VM.
+    /// Record payload or framed bytes written by this VM.
     pub fn record_output(&self, n: usize) {
         if n != 0 {
             self.bytes_out.fetch_add(n as u64, Ordering::Relaxed);
@@ -53,8 +53,8 @@ thread_local! {
 
 /// Clone the current VM's handle at a synchronous construction boundary.
 ///
-/// Direct no-scheduler tests receive a per-thread standalone handle. Callers
-/// must move the returned `Arc` into any async or background object.
+/// Direct no-scheduler socket tests receive a per-thread standalone handle.
+/// Callers must move the returned `Arc` into any async or background object.
 #[must_use]
 pub fn current_or_standalone() -> Arc<IoAccounting> {
     dreamvm_resources_current().unwrap_or_else(|| STANDALONE.with(Arc::clone))

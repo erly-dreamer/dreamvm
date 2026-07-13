@@ -2314,10 +2314,9 @@ pub fn bif_erts_internal_spawn_init(_mfa: Term) -> Result<Term, Exception> {
 /// short-circuits `erlang:statistics(io)` at the interpreter dispatch
 /// (`dreamvm-interp::dispatch::runtime_statistics`) and never traps here on the
 /// normal path. The authoritative node-wide total is assembled there by
-/// summing three disjoint sources: spawned-port bytes
-/// (`dreamvm_port::io_accounting`), these console counters, and the current
-/// VM's native socket/distribution wire bytes (`IoAccounting`). This BIF can
-/// only see the console portion, so a direct
+/// summing two disjoint sources: these console counters and the current VM's
+/// port/socket/distribution wire bytes (`IoAccounting`). This BIF can only see
+/// the console portion, so a direct
 /// `erts_internal:gather_io_bytes/2` call remains narrower than the
 /// user-facing `statistics(io)` path.
 ///

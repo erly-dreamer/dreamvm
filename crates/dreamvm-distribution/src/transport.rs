@@ -66,12 +66,12 @@ pub enum DistTransport {
     /// Plaintext TCP distribution (C1/C2).
     Plain(
         Box<DistConnection>,
-        Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
+        Arc<dreamvm_resources::io_accounting::IoAccounting>,
     ),
     /// TLS-wrapped distribution (C5).
     Tls(
         Box<TlsDistConnection>,
-        Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
+        Arc<dreamvm_resources::io_accounting::IoAccounting>,
     ),
 }
 
@@ -206,7 +206,7 @@ impl DistTransport {
 }
 
 /// Feeds every distribution wire frame into the node-wide `statistics(io)`
-/// aggregate (`dreamvm_resources::socket_io_accounting`).
+/// aggregate (`dreamvm_resources::io_accounting`).
 ///
 /// In C BEAM a distribution connection is an `inet_drv` socket (plain `inet_tcp`
 /// or TLS-wrapped `inet_tls`), so every byte the dist controller reads or writes
@@ -233,15 +233,13 @@ impl DistTransport {
 /// any delta a consumer measures.
 ///
 struct StatIoObserver {
-    io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
+    io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
     out_queue: Option<Arc<DistOutQueueShared>>,
 }
 
 impl StatIoObserver {
     /// Accounting-only observer (no output-queue back-pressure).
-    fn accounting_only(
-        io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
-    ) -> Self {
+    fn accounting_only(io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>) -> Self {
         Self {
             io_accounting,
             out_queue: None,
@@ -249,7 +247,7 @@ impl StatIoObserver {
     }
 
     fn with_out_queue(
-        io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
+        io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
         out_queue: Arc<DistOutQueueShared>,
     ) -> Self {
         Self {
@@ -279,7 +277,7 @@ impl TrafficObserver for StatIoObserver {
 impl DistTransport {
     pub(crate) fn plain(
         mut connection: DistConnection,
-        io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
+        io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
     ) -> Self {
         connection.set_traffic_observer(Arc::new(StatIoObserver::accounting_only(Arc::clone(
             &io_accounting,
@@ -289,7 +287,7 @@ impl DistTransport {
 
     pub(crate) fn tls(
         mut connection: TlsDistConnection,
-        io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
+        io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
     ) -> Self {
         connection.set_traffic_observer(Arc::new(StatIoObserver::accounting_only(Arc::clone(
             &io_accounting,
@@ -321,7 +319,7 @@ impl From<DistConnection> for DistTransport {
     fn from(c: DistConnection) -> Self {
         Self::plain(
             c,
-            Arc::new(dreamvm_resources::socket_io_accounting::IoAccounting::new()),
+            Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
         )
     }
 }
@@ -330,7 +328,7 @@ impl From<TlsDistConnection> for DistTransport {
     fn from(c: TlsDistConnection) -> Self {
         Self::tls(
             c,
-            Arc::new(dreamvm_resources::socket_io_accounting::IoAccounting::new()),
+            Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
         )
     }
 }
@@ -474,7 +472,7 @@ impl DistListenerHandle {
 
     pub(crate) async fn accept_with_io_accounting(
         &mut self,
-        io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
+        io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
     ) -> Result<DistTransport, DistError> {
         match self {
             DistListenerHandle::Plain(l) => {
@@ -523,7 +521,7 @@ impl DistListenerHandle {
     pub(crate) async fn accept_with_timeout_and_io_accounting(
         &mut self,
         timeout: Duration,
-        io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
+        io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
     ) -> Result<Option<DistTransport>, DistError> {
         match self {
             DistListenerHandle::Plain(l) => Ok(l

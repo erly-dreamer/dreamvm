@@ -59,6 +59,7 @@ mod error;
 pub mod fault_inject;
 pub mod http_delivery;
 pub mod inet_async_inbox;
+pub mod io_accounting;
 pub mod native_panic;
 mod nif_resource;
 pub mod os_monitor;
@@ -67,7 +68,6 @@ mod resource;
 mod resource_ref;
 pub mod resource_registry;
 pub mod socket_delivery;
-pub mod socket_io_accounting;
 pub mod vm_services;
 pub mod vm_settings;
 

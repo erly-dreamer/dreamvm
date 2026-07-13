@@ -318,7 +318,7 @@ pub struct TlsListenerState {
     /// per-ClientHello VM callback path (`tls::tls_listener_accept_sni`).
     sni_fun: Option<SniFunState>,
     /// VM-owned wire counters captured when the listener is constructed.
-    io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
+    io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
 }
 
 impl TlsListenerState {
@@ -333,7 +333,7 @@ impl TlsListenerState {
         owner: Option<Pid>,
         binary_mode: bool,
         listen_active: dreamvm_resources::socket_delivery::ActiveMode,
-        io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
+        io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
     ) -> Self {
         let local_addr = listener
             .local_addr()
@@ -408,7 +408,7 @@ impl TlsListenerState {
     ) -> (
         TlsListenerCell,
         TlsAcceptor,
-        Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
+        Arc<dreamvm_resources::io_accounting::IoAccounting>,
     ) {
         (
             Arc::clone(&self.inner),
@@ -430,7 +430,7 @@ impl TlsListenerState {
 pub async fn tls_listener_accept(
     cell: &TlsListenerCell,
     acceptor: &TlsAcceptor,
-    io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
+    io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
 ) -> Result<(ServerTlsStream<CountedTcp>, SocketAddr), std::io::Error> {
     // Briefly lock to clone the Arc<TcpListener>; drop the guard before any await.
     let listener_arc: Option<Arc<TcpListener>> =
@@ -493,7 +493,7 @@ pub fn tls_listener_close(cell: &TlsListenerCell) {
 
 /// An `AsyncRead + AsyncWrite` shim over the raw TCP stream that feeds the TLS
 /// layer, counting every *encrypted* wire byte into the node-wide
-/// `statistics(io)` aggregate (`dreamvm_resources::socket_io_accounting`).
+/// `statistics(io)` aggregate (`dreamvm_resources::io_accounting`).
 ///
 /// In C BEAM a TLS socket is a `gen_tcp` socket underneath the `ssl` app, so the
 /// encrypted bytes flow through `inet_drv` and count toward `statistics(io)`. A
@@ -512,14 +512,14 @@ pub fn tls_listener_close(cell: &TlsListenerCell) {
 /// there is no double count.
 pub struct CountingStream<S> {
     inner: S,
-    io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
+    io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
 }
 
 impl<S> CountingStream<S> {
-    /// Wrap a raw stream so its wire bytes feed `socket_io_accounting`.
+    /// Wrap a raw stream so its wire bytes feed `io_accounting`.
     pub(crate) fn new(
         inner: S,
-        io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
+        io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
     ) -> Self {
         Self {
             inner,

@@ -1,29 +1,99 @@
-//! Per-VM ownership for `statistics(io)` socket-wire totals.
+//! Per-VM ownership for `statistics(io)` host-I/O totals.
 
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_sched::Scheduler;
+use dreamvm_port::{PortConfig, PortMessage};
+use dreamvm_sched::{Scheduler, SchedulerId};
 
 fn scheduler() -> Scheduler {
     Scheduler::new(AtomTable::default(), BifTable::new())
 }
 
+fn owner(id: u32) -> erly_symbols::Pid {
+    let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid node atom");
+    erly_symbols::Pid::new(node, id, 0, 0)
+}
+
 #[test]
-fn alternating_vm_io_updates_and_recreation_are_isolated() {
-    let a = scheduler();
-    let b = scheduler();
+fn alternating_vm_port_io_and_recreation_are_isolated() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let handle = runtime.handle().clone();
+    let _runtime_context = handle.enter();
+
+    let mut a = scheduler();
+    let mut b = scheduler();
     let a_io = a.io_accounting();
     let b_io = b.io_accounting();
     assert!(!Arc::ptr_eq(&a_io, &b_io));
+    let sibling = a.new_sibling(SchedulerId(2));
+    assert!(Arc::ptr_eq(&a_io, &sibling.io_accounting()));
+    drop(sibling);
 
-    a_io.record_output(11);
-    b_io.record_input(23);
-    a_io.record_input(7);
-    b_io.record_output(5);
-    assert_eq!(a_io.totals(), (7, 11));
-    assert_eq!(b_io.totals(), (23, 5));
+    let echo = PortConfig {
+        program: "/bin/cat".to_string(),
+        binary_mode: true,
+        eof: true,
+        ..Default::default()
+    };
+    let a_port = a
+        .port_table_mut()
+        .open_port(&echo, owner(1), &handle)
+        .expect("open /bin/cat for VM A");
+    a.port_table_mut()
+        .write(a_port.id(), b"alpha")
+        .expect("write VM A port");
+
+    runtime.block_on(async {
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                let messages = a.port_table_mut().drain_port_messages();
+                if messages.iter().any(
+                    |(_, _, message)| matches!(message, PortMessage::Data(bytes) if bytes == b"alpha"),
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("VM A cat output");
+    });
+    assert_eq!(a_io.totals(), (5, 5));
+    assert_eq!(b_io.totals(), (0, 0));
+
+    let output_only = PortConfig {
+        program: "/bin/sh".to_string(),
+        args: vec!["-c".to_string(), "printf beta".to_string()],
+        binary_mode: true,
+        eof: true,
+        ..Default::default()
+    };
+    b.port_table_mut()
+        .open_port(&output_only, owner(2), &handle)
+        .expect("open output port for VM B");
+    runtime.block_on(async {
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                let messages = b.port_table_mut().drain_port_messages();
+                if messages.iter().any(
+                    |(_, _, message)| matches!(message, PortMessage::Data(bytes) if bytes == b"beta"),
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("VM B shell output");
+    });
+    assert_eq!(a_io.totals(), (5, 5));
+    assert_eq!(b_io.totals(), (4, 0));
 
     drop(a);
     let recreated = scheduler();

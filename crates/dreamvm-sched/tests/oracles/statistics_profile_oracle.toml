@@ -47,7 +47,7 @@
 # These are SHAPE + INVARIANT assertions, not exact-value (the counters are
 # node-wide and timing-dependent; DREAM's port-I/O scope differs from OTP's
 # allocator-walk word count -- see dreamvm-gc::node_accounting +
-# dreamvm-port::io_accounting module docs).
+# dreamvm-resources::io_accounting module docs).
 
 [garbage_collection]
 # statistics(garbage_collection) -> {NumGcs, WordsReclaimed, 0}

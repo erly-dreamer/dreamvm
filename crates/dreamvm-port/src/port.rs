@@ -45,6 +45,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_process::ExitReason;
+use dreamvm_resources::io_accounting::IoAccounting;
 use dreamvm_term::Term;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::process::{Child, ChildStdout};
@@ -380,13 +381,19 @@ pub enum PortMessage {
 pub(crate) struct PortDeliverySignals {
     data_notify: Arc<Notify>,
     pending_messages: Arc<AtomicUsize>,
+    io_accounting: Arc<IoAccounting>,
 }
 
 impl PortDeliverySignals {
-    pub(crate) fn shared(data_notify: Arc<Notify>, pending_messages: Arc<AtomicUsize>) -> Self {
+    pub(crate) fn shared(
+        data_notify: Arc<Notify>,
+        pending_messages: Arc<AtomicUsize>,
+        io_accounting: Arc<IoAccounting>,
+    ) -> Self {
         Self {
             data_notify,
             pending_messages,
+            io_accounting,
         }
     }
 
@@ -394,6 +401,7 @@ impl PortDeliverySignals {
         Self {
             data_notify,
             pending_messages: Arc::new(AtomicUsize::new(0)),
+            io_accounting: Arc::new(IoAccounting::new()),
         }
     }
 }
@@ -411,6 +419,9 @@ impl PortDeliverySignals {
 /// The child is stored as `Option<Child>` so we can call `child.wait()` or
 /// `child.kill()` at close time without a full move.
 pub struct Port {
+    /// VM-owned I/O aggregate captured before any background work is spawned.
+    io_accounting: Arc<IoAccounting>,
+
     /// The canonical port identifier (wraps `erly_symbols::Port`, ADR 0004).
     pub id: ErlPort,
 
@@ -698,8 +709,17 @@ impl Port {
             let notify_err = Arc::clone(&signals.data_notify);
             let bytes_in_err = Arc::clone(&bytes_in);
             let pending_err = Arc::clone(&signals.pending_messages);
+            let io_accounting_err = Arc::clone(&signals.io_accounting);
             handle.spawn(async move {
-                read_stderr_raw(stderr, &tx_err, &notify_err, &bytes_in_err, &pending_err).await;
+                read_stderr_raw(
+                    stderr,
+                    &tx_err,
+                    &notify_err,
+                    &bytes_in_err,
+                    &pending_err,
+                    &io_accounting_err,
+                )
+                .await;
             });
         }
 
@@ -729,6 +749,7 @@ impl Port {
             let notify_for_task = Arc::clone(&signals.data_notify);
             let bytes_in_for_task = Arc::clone(&bytes_in);
             let pending_for_task = Arc::clone(&signals.pending_messages);
+            let io_accounting_for_task = Arc::clone(&signals.io_accounting);
             handle.spawn(async move {
                 let eof = read_stdout_framed(
                     stdout,
@@ -737,6 +758,7 @@ impl Port {
                     &notify_for_task,
                     &bytes_in_for_task,
                     &pending_for_task,
+                    &io_accounting_for_task,
                 )
                 .await;
                 if eof {
@@ -776,6 +798,7 @@ impl Port {
             });
 
             return Ok(Self {
+                io_accounting: signals.io_accounting,
                 id,
                 owner_pid,
                 name: config.port_name().to_string(),
@@ -796,6 +819,7 @@ impl Port {
         }
 
         Ok(Self {
+            io_accounting: signals.io_accounting,
             id,
             owner_pid,
             name: config.port_name().to_string(),
@@ -846,6 +870,33 @@ impl Port {
     where
         R: AsyncRead + Unpin + Send + 'static,
     {
+        Self::open_fd_streams_with_io_accounting(
+            read,
+            write,
+            config,
+            id,
+            owner_pid,
+            handle,
+            data_notify,
+            Arc::new(IoAccounting::new()),
+        )
+    }
+
+    /// Open an fd-backed port and explicitly bind its async I/O to one VM.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_fd_streams_with_io_accounting<R>(
+        read: R,
+        write: Box<dyn AsyncWrite + Send + Unpin>,
+        config: &PortConfig,
+        id: ErlPort,
+        owner_pid: ErlPid,
+        handle: &tokio::runtime::Handle,
+        data_notify: Arc<Notify>,
+        io_accounting: Arc<IoAccounting>,
+    ) -> Self
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+    {
         Self::open_fd_streams_with_pending_counter(
             read,
             write,
@@ -853,7 +904,7 @@ impl Port {
             id,
             owner_pid,
             handle,
-            PortDeliverySignals::isolated(data_notify),
+            PortDeliverySignals::shared(data_notify, Arc::new(AtomicUsize::new(0)), io_accounting),
         )
     }
 
@@ -887,6 +938,7 @@ impl Port {
         let notify_for_task = Arc::clone(&signals.data_notify);
         let bytes_in_for_task = Arc::clone(&bytes_in);
         let pending_for_task = Arc::clone(&signals.pending_messages);
+        let io_accounting_for_task = Arc::clone(&signals.io_accounting);
         handle.spawn(async move {
             let eof = read_stdout_framed(
                 read,
@@ -895,6 +947,7 @@ impl Port {
                 &notify_for_task,
                 &bytes_in_for_task,
                 &pending_for_task,
+                &io_accounting_for_task,
             )
             .await;
             if eof {
@@ -909,6 +962,7 @@ impl Port {
         });
 
         Self {
+            io_accounting: signals.io_accounting,
             id,
             owner_pid,
             name: config.port_name().to_string(),
@@ -1038,6 +1092,9 @@ impl Port {
     /// The BEAM process is suspended until the port accepts the command; the
     /// write is genuinely async (the pipe buffer may be full).
     pub fn write(&mut self, data: &[u8]) -> Result<NativeOutcome, Exception> {
+        // OTP attributes the command payload when it enters the port command
+        // path, before the possibly-off-thread OS write completes.
+        self.io_accounting.record_output(data.len());
         let payload_len = data.len();
         let framed = frame_packet_output(self.packet, data)?;
         let queued_len = framed.len() as u64;
@@ -1318,20 +1375,67 @@ async fn read_stdout_framed<R: AsyncRead + Unpin>(
     notify: &Notify,
     bytes_in: &AtomicU64,
     pending_messages: &AtomicUsize,
+    io_accounting: &IoAccounting,
 ) -> bool {
     match mode {
-        PacketMode::Raw => read_raw(stdout, tx, notify, bytes_in, pending_messages).await,
+        PacketMode::Raw => {
+            read_raw(
+                stdout,
+                tx,
+                notify,
+                bytes_in,
+                pending_messages,
+                io_accounting,
+            )
+            .await
+        }
         PacketMode::N1 => {
-            read_n_byte_prefix(stdout, tx, notify, bytes_in, pending_messages, 1).await
+            read_n_byte_prefix(
+                stdout,
+                tx,
+                notify,
+                bytes_in,
+                pending_messages,
+                io_accounting,
+                1,
+            )
+            .await
         }
         PacketMode::N2 => {
-            read_n_byte_prefix(stdout, tx, notify, bytes_in, pending_messages, 2).await
+            read_n_byte_prefix(
+                stdout,
+                tx,
+                notify,
+                bytes_in,
+                pending_messages,
+                io_accounting,
+                2,
+            )
+            .await
         }
         PacketMode::N4 => {
-            read_n_byte_prefix(stdout, tx, notify, bytes_in, pending_messages, 4).await
+            read_n_byte_prefix(
+                stdout,
+                tx,
+                notify,
+                bytes_in,
+                pending_messages,
+                io_accounting,
+                4,
+            )
+            .await
         }
         PacketMode::Line(max) => {
-            read_lines(stdout, tx, notify, bytes_in, pending_messages, max).await
+            read_lines(
+                stdout,
+                tx,
+                notify,
+                bytes_in,
+                pending_messages,
+                io_accounting,
+                max,
+            )
+            .await
         }
     }
 }
@@ -1349,6 +1453,7 @@ async fn read_raw<R: AsyncRead + Unpin>(
     notify: &Notify,
     bytes_in: &AtomicU64,
     pending_messages: &AtomicUsize,
+    io_accounting: &IoAccounting,
 ) -> bool {
     let mut buf = vec![0u8; 4096];
     loop {
@@ -1359,6 +1464,7 @@ async fn read_raw<R: AsyncRead + Unpin>(
                     return false; // receiver dropped
                 }
                 bytes_in.fetch_add(n as u64, Ordering::Relaxed);
+                io_accounting.record_input(n);
                 note_message_pending(pending_messages, notify);
             }
             Err(_) => return true, // read error -- treat as EOF
@@ -1381,6 +1487,7 @@ async fn read_stderr_raw(
     notify: &Notify,
     bytes_in: &AtomicU64,
     pending_messages: &AtomicUsize,
+    io_accounting: &IoAccounting,
 ) {
     let mut buf = vec![0u8; 4096];
     loop {
@@ -1391,6 +1498,7 @@ async fn read_stderr_raw(
                     return; // receiver dropped
                 }
                 bytes_in.fetch_add(n as u64, Ordering::Relaxed);
+                io_accounting.record_input(n);
                 note_message_pending(pending_messages, notify);
             }
             Err(_) => return,
@@ -1412,6 +1520,7 @@ async fn read_n_byte_prefix<R: AsyncRead + Unpin>(
     notify: &Notify,
     bytes_in: &AtomicU64,
     pending_messages: &AtomicUsize,
+    io_accounting: &IoAccounting,
     prefix_bytes: usize,
 ) -> bool {
     let mut hdr = vec![0u8; prefix_bytes];
@@ -1441,6 +1550,7 @@ async fn read_n_byte_prefix<R: AsyncRead + Unpin>(
             return false;
         }
         bytes_in.fetch_add(len as u64, Ordering::Relaxed);
+        io_accounting.record_input(len);
         note_message_pending(pending_messages, notify);
     }
 }
@@ -1473,6 +1583,7 @@ async fn read_lines<R: AsyncRead + Unpin>(
     notify: &Notify,
     bytes_in: &AtomicU64,
     pending_messages: &AtomicUsize,
+    io_accounting: &IoAccounting,
     max: usize,
 ) -> bool {
     // `pending` accumulates bytes of the current (not-yet-terminated) line.
@@ -1490,6 +1601,7 @@ async fn read_lines<R: AsyncRead + Unpin>(
         notify: &Notify,
         bytes_in: &AtomicU64,
         pending_messages: &AtomicUsize,
+        io_accounting: &IoAccounting,
         bytes: Vec<u8>,
         eol: bool,
     ) -> bool {
@@ -1498,6 +1610,7 @@ async fn read_lines<R: AsyncRead + Unpin>(
             return false;
         }
         bytes_in.fetch_add(len as u64, Ordering::Relaxed);
+        io_accounting.record_input(len);
         note_message_pending(pending_messages, notify);
         true
     }
@@ -1519,6 +1632,7 @@ async fn read_lines<R: AsyncRead + Unpin>(
                         notify,
                         bytes_in,
                         pending_messages,
+                        io_accounting,
                         std::mem::take(&mut pending),
                         false,
                     )
@@ -1546,6 +1660,7 @@ async fn read_lines<R: AsyncRead + Unpin>(
                     notify,
                     bytes_in,
                     pending_messages,
+                    io_accounting,
                     std::mem::take(&mut pending),
                     true,
                 )
@@ -1566,6 +1681,7 @@ async fn read_lines<R: AsyncRead + Unpin>(
                         notify,
                         bytes_in,
                         pending_messages,
+                        io_accounting,
                         std::mem::take(&mut pending),
                         false,
                     )
@@ -1593,6 +1709,7 @@ async fn read_lines<R: AsyncRead + Unpin>(
                     notify,
                     bytes_in,
                     pending_messages,
+                    io_accounting,
                     std::mem::take(&mut pending),
                     false,
                 )
@@ -2319,7 +2436,8 @@ mod tests {
             ..Default::default()
         };
         let notify = Arc::new(Notify::new());
-        let mut port = Port::open_fd_streams(
+        let io_accounting = Arc::new(IoAccounting::new());
+        let mut port = Port::open_fd_streams_with_io_accounting(
             port_read,
             Box::new(port_write),
             &config,
@@ -2327,6 +2445,7 @@ mod tests {
             test_owner(),
             &handle,
             notify,
+            Arc::clone(&io_accounting),
         );
 
         // 1. Feed bytes into the `In` pipe -> port delivers a Data message.
@@ -2355,6 +2474,11 @@ mod tests {
         assert_eq!(
             &out_buf, b"pong\n",
             "port_command bytes must reach the Out pipe"
+        );
+        assert_eq!(
+            io_accounting.totals(),
+            (5, 5),
+            "fd reader and writer completions must update the captured VM handle"
         );
 
         // 3. Close the In write-end -> EOF. With `eof: true` the port delivers

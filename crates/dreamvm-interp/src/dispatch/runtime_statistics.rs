@@ -188,24 +188,22 @@ pub(crate) fn statistics_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Ter
             ]))
         }
         // `{{input, TotalBytesIn}, {output, TotalBytesOut}}` -- node-wide I/O
-        // byte counters, summed over DREAM's two host-byte sources.
+        // byte counters, summed over DREAM's host-byte sources.
         //
         // OTP: `erl_bif_info.c::statistics_1` (`am_io` arm) sums the global
         // `bytes_in` / `bytes_out` aggregates -- every byte that crossed the
         // port I/O layer. DREAM splits that flow across three chokepoints, all
         // summed here:
         //
-        //   1. `dreamvm_port::io_accounting::totals()` -- bytes through the
-        //      port driver layer: `port_command/2` output and port-message
-        //      input (spawned ports, the `{fd, 0, 1}` console handshake port).
-        //   2. The console (`standard_io` / `standard_error` / host stdin)
+        //   1. The console (`standard_io` / `standard_error` / host stdin)
         //      byte counters on `VmRegistries` -- `io:format` / `io:put_chars`
         //      output via the raw `std::io::stdout`/`stderr` fast path (which
         //      bypasses the port driver), plus `prim_tty:read_nif` stdin input.
         //      Without this term a `-noshell` `io:format` -- the common case --
         //      left the output counter frozen at 0.
-        //   3. the current VM's typed `IoAccounting` -- bytes
-        //      through the `gen_tcp` / `gen_udp` sockets. In C BEAM these are
+        //   2. the current VM's typed `IoAccounting` -- bytes through spawned
+        //      and fd ports plus the `gen_tcp` / `gen_udp` sockets. In C BEAM
+        //      these are
         //      `inet_drv` ports, so their wire bytes count toward
         //      `statistics(io)` (verified against a live OTP 29 oracle: a
         //      `gen_tcp:send` of N advances the output total by N). DREAM's
@@ -220,18 +218,11 @@ pub(crate) fn statistics_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Ter
         // touch the aggregates) and the modern `socket` NIF module
         // (`prim_socket`, which does not flow through `inet_drv`).
         "io" => {
-            let (port_in, port_out) = dreamvm_port::io_accounting::totals();
             let vm = dreamvm_bif_erlang::vm_registries::current_or_fallback();
             let (con_in, con_out) = vm.io_byte_totals();
-            let (sock_in, sock_out) = vm.io_accounting.totals();
-            let input = tuple(vec![
-                atom("input"),
-                int((port_in + con_in + sock_in) as i64),
-            ]);
-            let output = tuple(vec![
-                atom("output"),
-                int((port_out + con_out + sock_out) as i64),
-            ]);
+            let (io_in, io_out) = vm.io_accounting.totals();
+            let input = tuple(vec![atom("input"), int((con_in + io_in) as i64)]);
+            let output = tuple(vec![atom("output"), int((con_out + io_out) as i64)]);
             Some(tuple(vec![input, output]))
         }
         // `RunQueueLength` -- number of processes waiting in the scheduler run

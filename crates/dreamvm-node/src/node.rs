@@ -433,7 +433,7 @@ pub struct DreamNode {
     /// Shared atom table (shared with `ProcessTable` and `DistClient`).
     atom_table: Arc<AtomTable>,
     /// VM-owned socket/distribution wire-byte totals.
-    io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
+    io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
     /// EPMD daemon address used for all `connect` calls.
     ///
     /// Defaults to `127.0.0.1:4369` (standard EPMD port). Override via
@@ -727,7 +727,7 @@ impl DreamNode {
         // The dialer carries the local identity for outbound `connect`; building
         // it also validates the cookie/name (a syntactically bad name is caught
         // here, not at first connect).
-        let io_accounting = Arc::new(dreamvm_resources::socket_io_accounting::IoAccounting::new());
+        let io_accounting = Arc::new(dreamvm_resources::io_accounting::IoAccounting::new());
         let dialer = DistClient::with_epmd(local_name, cookie, Arc::clone(&atom_table), epmd_addr)
             .map_err(|e| NodeCoordError::InvalidNodeName {
                 name: local_name.to_owned(),
@@ -769,7 +769,7 @@ impl DreamNode {
     #[must_use]
     pub fn with_io_accounting(
         mut self,
-        io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
+        io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
     ) -> Self {
         self.io_accounting = Arc::clone(&io_accounting);
         self.dialer = self.dialer.with_io_accounting(io_accounting);
@@ -779,7 +779,7 @@ impl DreamNode {
     /// Clone the wire-accounting handle distribution objects capture.
     #[doc(hidden)]
     #[must_use]
-    pub fn io_accounting(&self) -> Arc<dreamvm_resources::socket_io_accounting::IoAccounting> {
+    pub fn io_accounting(&self) -> Arc<dreamvm_resources::io_accounting::IoAccounting> {
         Arc::clone(&self.io_accounting)
     }
 

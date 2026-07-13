@@ -7,7 +7,7 @@ use dreamvm_node::DreamNode;
 
 #[test]
 fn node_retains_the_supplied_vm_io_accounting_handle() {
-    let accounting = Arc::new(dreamvm_resources::socket_io_accounting::IoAccounting::new());
+    let accounting = Arc::new(dreamvm_resources::io_accounting::IoAccounting::new());
     let node = DreamNode::start(
         "io_owner@localhost",
         "cookie",

@@ -2046,7 +2046,7 @@ pub async fn tls_listener_accept_sni(
     cell: &TlsListenerCell,
     sni: &SniFunState,
     handle: &NativeCallbackHandle,
-    io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
+    io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
 ) -> Result<(ServerTlsStream<CountedTcp>, SocketAddr), std::io::Error> {
     // Briefly lock to clone the Arc<TcpListener>; drop the guard before any await.
     let listener_arc = cell.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -2654,7 +2654,7 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<Term, Exception>
         owner,
         binary_mode,
         listen_active,
-        dreamvm_resources::socket_io_accounting::current_or_standalone(),
+        dreamvm_resources::io_accounting::current_or_standalone(),
     );
     // Dynamic `{sni_fun, F}`: attach the captured fun + the shared default
     // config so `transport_accept` drives the per-ClientHello VM callback path.
@@ -4013,7 +4013,7 @@ fn bif_connect_inner(
     let open_kopts = OpenKernelOpts::from_opts(&opts_term);
 
     let owner = async_bif::owning_pid_attribution();
-    let io_accounting = dreamvm_resources::socket_io_accounting::current_or_standalone();
+    let io_accounting = dreamvm_resources::io_accounting::current_or_standalone();
     trap_io(async move {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let client_config = match build_client_config(&connect_opts) {
@@ -9990,11 +9990,11 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // statistics(io): TLS encrypted wire bytes feed socket_io_accounting
+    // statistics(io): TLS encrypted wire bytes feed io_accounting
     // -----------------------------------------------------------------------
 
     /// A TLS `send`/`recv` over a real loopback pair must advance the node-wide
-    /// `statistics(io)` aggregate (`dreamvm_resources::socket_io_accounting`) by
+    /// `statistics(io)` aggregate (`dreamvm_resources::io_accounting`) by
     /// the ENCRYPTED wire byte count -- payload plus TLS record framing --
     /// exactly as C BEAM counts the underlying `gen_tcp` socket's `inet_drv`
     /// bytes.
@@ -10013,7 +10013,7 @@ mod tests {
     fn tls_send_recv_feeds_statistics_io_encrypted_bytes() {
         let rt = rt();
         let _enter = rt.enter();
-        let io_accounting = dreamvm_resources::socket_io_accounting::current_or_standalone();
+        let io_accounting = dreamvm_resources::io_accounting::current_or_standalone();
 
         let opts = list(vec![
             Term::tuple(vec![atom_term("verify"), atom_term("verify_none")]),
@@ -10992,7 +10992,7 @@ mod tests {
             Some(owner),
             true,
             ActiveMode::Passive,
-            dreamvm_resources::socket_io_accounting::current_or_standalone(),
+            dreamvm_resources::io_accounting::current_or_standalone(),
         ));
         let (_key, rref) = register_tls_listener(state);
         (Term::resource(rref), port)

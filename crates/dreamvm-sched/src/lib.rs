@@ -954,6 +954,7 @@ impl Scheduler {
             logging_backend.unwrap_or_else(|| Arc::new(dreamvm_logging::Backend::default())),
         );
         let slot_context_cache = SlotContextCache::new(&env);
+        let io_accounting = Arc::clone(&env.vm_registries.io_accounting);
 
         let mut sched = Self {
             pool: Pool::new(),
@@ -961,7 +962,7 @@ impl Scheduler {
             env: Arc::new(env),
             slot_context_cache,
             controllers,
-            io: SchedulerIo::new(),
+            io: SchedulerIo::new(io_accounting),
             // Single scheduler today (N=1). SchedulerId::FIRST == 1, matching
             // OTP's 1-based scheduler numbering. The multi-scheduler runtime
             // (ADR 0014) mints SchedulerId(2..=N) for the additional threads.
@@ -1032,6 +1033,7 @@ impl Scheduler {
     pub fn new_sibling(&self, id: SchedulerId) -> Self {
         let env = Arc::clone(&self.env);
         let slot_context_cache = SlotContextCache::new(&env);
+        let io_accounting = Arc::clone(&env.vm_registries.io_accounting);
         let pid_gen = self.table.arc_pid_gen();
         let atom_table = Arc::clone(&env.atom_table);
         let mut table = ProcessTable::with_arc_pid_gen_and_spawn_defaults(
@@ -1077,7 +1079,7 @@ impl Scheduler {
             controllers: Mutex::new(ControllerSet::new(ApplicationController::new(
                 controller_pid,
             ))),
-            io: SchedulerIo::new(),
+            io: SchedulerIo::new(io_accounting),
             id,
             slot_clock: 0,
             // Each sibling owns its own scratch (never shared with the primary
@@ -1176,8 +1178,8 @@ impl Scheduler {
         Arc::clone(&self.env.vm_registries.settings)
     }
 
-    /// Clone this VM's socket-wire I/O accounting handle.
-    pub fn io_accounting(&self) -> Arc<dreamvm_resources::socket_io_accounting::IoAccounting> {
+    /// Clone this VM's port and native-transport I/O accounting handle.
+    pub fn io_accounting(&self) -> Arc<dreamvm_resources::io_accounting::IoAccounting> {
         Arc::clone(&self.env.vm_registries.io_accounting)
     }
 

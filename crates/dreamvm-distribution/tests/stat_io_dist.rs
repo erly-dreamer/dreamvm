@@ -1,4 +1,4 @@
-//! `statistics(io)`: distribution wire bytes feed `socket_io_accounting`.
+//! `statistics(io)`: distribution wire bytes feed `io_accounting`.
 //!
 //! # What this proves
 //!
@@ -13,7 +13,7 @@
 //! bytes would be invisible to `statistics(io)` without an explicit hook. Every
 //! `DistTransport` installs a `TrafficObserver` (see `transport.rs`) that feeds
 //! each decoded/encoded wire frame into the node-wide
-//! `dreamvm_resources::socket_io_accounting` aggregate. This test drives a real
+//! `dreamvm_resources::io_accounting` aggregate. This test drives a real
 //! loopback handshake where DREAM is the acceptor, has the initiator send a SEND
 //! carrying a 1000-byte binary, and asserts the accepted peer's INBOUND frame
 //! advanced the `statistics(io)` input total by at least the payload size --
@@ -55,7 +55,7 @@ async fn inbound_dist_send_feeds_statistics_io() {
 
     let atom_table = Arc::new(AtomTable::default());
     let mut proc_table = ProcessTable::new(Arc::clone(&atom_table));
-    let io_accounting = Arc::new(dreamvm_resources::socket_io_accounting::IoAccounting::new());
+    let io_accounting = Arc::new(dreamvm_resources::io_accounting::IoAccounting::new());
 
     // A live local process to receive the inbound SEND.
     let target_pid = proc_table.spawn(SpawnOpts::default());

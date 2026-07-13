@@ -1642,11 +1642,10 @@ Keys implemented:
   trigger site). "Words" == reclaimed `Term` cells (1 machine word each under
   DREAM's NaN-boxed packing -- a faithful unit, see the module docs); the third
   element is always 0 per OTP `erl_bif_info.c`.
-- `io` -> `{{input, BytesIn}, {output, BytesOut}}` from the node-wide port byte
-  counters in `dreamvm-port::io_accounting` (recorded at the port write +
-  drain chokepoints). Exact for port-driver traffic; DREAM's `inet`/`file` BIFs
-  bypass the port layer and are out of this counter's scope (documented in the
-  module).
+- `io` -> `{{input, BytesIn}, {output, BytesOut}}` from the current VM's typed
+  `dreamvm-resources::io_accounting` handle plus its console counters. Spawned
+  and fd ports capture the handle before async reader/writer work, as do native
+  inet/TLS/distribution objects. File I/O remains outside the OTP aggregate.
 - `run_queue` -> process table length.
 - `run_queue_lengths` / `run_queue_lengths_all` -> `[N]` (single-scheduler).
 - `active_tasks` / `active_tasks_all` / `total_active_tasks` /

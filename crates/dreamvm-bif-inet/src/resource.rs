@@ -206,7 +206,7 @@ pub struct ListenerState {
     /// socket may change the active mode later `accept`s inherit.
     listen_active: std::sync::Mutex<dreamvm_resources::socket_delivery::ActiveMode>,
     /// VM-owned wire counters inherited by every accepted socket.
-    io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
+    io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
 }
 
 impl ListenerState {
@@ -221,7 +221,7 @@ impl ListenerState {
         listener: TcpListener,
         owner: Option<Pid>,
         soft_opts: SoftOpts,
-        io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
+        io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
     ) -> Self {
         let local_addr = listener
             .local_addr()
@@ -266,9 +266,7 @@ impl ListenerState {
             .clone()
     }
 
-    pub(crate) fn io_accounting(
-        &self,
-    ) -> Arc<dreamvm_resources::socket_io_accounting::IoAccounting> {
+    pub(crate) fn io_accounting(&self) -> Arc<dreamvm_resources::io_accounting::IoAccounting> {
         Arc::clone(&self.io_accounting)
     }
 
@@ -551,7 +549,7 @@ pub(crate) struct SocketInner {
 /// value, exactly as OTP's lock-free `getstat` snapshot does).
 #[derive(Debug)]
 pub(crate) struct SocketStats {
-    io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
+    io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
     pub(crate) recv_oct: std::sync::atomic::AtomicU64,
     pub(crate) recv_cnt: std::sync::atomic::AtomicU64,
     pub(crate) recv_max: std::sync::atomic::AtomicU64,
@@ -597,7 +595,7 @@ impl StatsSnapshot {
 }
 
 impl SocketStats {
-    fn new(io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>) -> Self {
+    fn new(io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>) -> Self {
         Self {
             io_accounting,
             recv_oct: std::sync::atomic::AtomicU64::new(0),
@@ -907,7 +905,7 @@ impl SocketState {
     pub fn new(
         stream: tokio::net::TcpStream,
         owner: Option<Pid>,
-        io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
+        io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
     ) -> Self {
         // Cache addresses before splitting the stream. Both calls are sync
         // (getsockname / getpeername on the fd) and succeed on a connected
@@ -2492,7 +2490,7 @@ mod tests {
         let state = SocketState::new(
             server,
             None,
-            Arc::new(dreamvm_resources::socket_io_accounting::IoAccounting::new()),
+            Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
         );
         let inner = state.clone_inner();
         // Seed the {active, once} framing budget the real arm path sets, so the
@@ -2522,8 +2520,8 @@ mod tests {
     async fn socket_completion_uses_captured_vm_accounting_off_thread() {
         use tokio::net::{TcpListener, TcpStream};
 
-        let accounting = Arc::new(dreamvm_resources::socket_io_accounting::IoAccounting::new());
-        let unrelated = Arc::new(dreamvm_resources::socket_io_accounting::IoAccounting::new());
+        let accounting = Arc::new(dreamvm_resources::io_accounting::IoAccounting::new());
+        let unrelated = Arc::new(dreamvm_resources::io_accounting::IoAccounting::new());
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local address");
         let connect = tokio::spawn(async move { TcpStream::connect(addr).await });
@@ -2570,7 +2568,7 @@ mod tests {
         let inner = SocketState::new(
             server,
             None,
-            Arc::new(dreamvm_resources::socket_io_accounting::IoAccounting::new()),
+            Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
         )
         .clone_inner();
 

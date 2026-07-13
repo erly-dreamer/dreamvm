@@ -178,7 +178,7 @@ pub struct VmRegistries {
     /// an explicit clone rather than relying on scheduler-thread context.
     pub os_monitor: Arc<dreamvm_resources::os_monitor::OsMonitorState>,
     /// Socket-wire byte totals owned by this VM.
-    pub io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
+    pub io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
 
     /// Higher-layer service handles attached by the scheduler composition
     /// root. Kept beside scalar settings so one current-VM installation moves
@@ -502,14 +502,13 @@ pub struct VmRegistries {
     // host stdin): the OUTPUT counter advances at every raw host-fd write
     // performed by the `io:format` / `io:put_chars` path (`io_format.rs`), and
     // the INPUT counter advances at every host-stdin `read(2)` performed by the
-    // `prim_tty:read_nif` reader (`prim_tty.rs`). It is one of three disjoint
+    // `prim_tty:read_nif` reader (`prim_tty.rs`). It is one of two disjoint
     // sources the `statistics(io)` reader sums (see
     // `dreamvm-interp::dispatch::runtime_statistics`, the `io` arm):
-    //   - port-driver bytes -- `dreamvm_port::io_accounting`;
     //   - console bytes -- HERE;
-    //   - native socket-wire bytes -- the VM-owned `io_accounting` handle,
-    //     captured by socket and transport objects before their work moves off
-    //     the scheduler slot.
+    //   - port and native socket-wire bytes -- the VM-owned `io_accounting`
+    //     handle, captured by port, socket, and transport objects before their
+    //     work moves off the scheduler slot.
     // File I/O is deliberately NOT counted by any source -- a live OTP oracle
     // shows a 100 MB `file:write` does not move `statistics(io)` at all.
     //
@@ -587,9 +586,7 @@ impl VmRegistries {
             connect_state: Arc::new(dreamvm_resources::connect_queue::ConnectState::new()),
             settings: Arc::new(dreamvm_resources::vm_settings::VmSettings::new()),
             os_monitor: Arc::new(dreamvm_resources::os_monitor::OsMonitorState::default()),
-            io_accounting: Arc::new(
-                dreamvm_resources::socket_io_accounting::IoAccounting::default(),
-            ),
+            io_accounting: Arc::new(dreamvm_resources::io_accounting::IoAccounting::default()),
             services: Arc::new(dreamvm_resources::vm_services::VmServices::new()),
             breakpoints: RwLock::new(HashSet::new()),
             interpreted_count: AtomicUsize::new(0),

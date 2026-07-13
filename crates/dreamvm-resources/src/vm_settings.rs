@@ -196,7 +196,7 @@ struct CurrentVm {
     settings: Arc<VmSettings>,
     services: Arc<VmServices>,
     os_monitor: Arc<crate::os_monitor::OsMonitorState>,
-    io_accounting: Arc<crate::socket_io_accounting::IoAccounting>,
+    io_accounting: Arc<crate::io_accounting::IoAccounting>,
 }
 
 thread_local! {
@@ -216,7 +216,7 @@ pub fn set_current(
     settings: Arc<VmSettings>,
     services: Arc<VmServices>,
     os_monitor: Arc<crate::os_monitor::OsMonitorState>,
-    io_accounting: Arc<crate::socket_io_accounting::IoAccounting>,
+    io_accounting: Arc<crate::io_accounting::IoAccounting>,
 ) {
     CURRENT.with(|slot| {
         *slot.borrow_mut() = Some(CurrentVm {
@@ -300,7 +300,7 @@ pub fn with_current_os_monitor<R>(f: impl FnOnce(&crate::os_monitor::OsMonitorSt
 /// Clone the socket-I/O accounting handle installed for the current VM.
 #[doc(hidden)]
 #[must_use]
-pub fn current_io_accounting() -> Option<Arc<crate::socket_io_accounting::IoAccounting>> {
+pub fn current_io_accounting() -> Option<Arc<crate::io_accounting::IoAccounting>> {
     CURRENT.with(|slot| {
         slot.borrow()
             .as_ref()

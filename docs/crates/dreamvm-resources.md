@@ -126,7 +126,7 @@ becomes a priority.
   completions (the eldap / ftp `{error,closed}`); the lift closes that. See below.
 - `os_signal_inbox` module (v0.5): a process-global MPSC buffer for OS-signal
   events delivered to the signal-handler process. See below.
-- `socket_io_accounting` module: typed per-VM socket-wire byte totals used by
+- `io_accounting` module: typed per-VM host-I/O byte totals used by
   `statistics(io)`. See below.
 - `env_store` module (v0.6): the VM-owned environment-variable table backing
   `os:getenv/{0,1,2}`, `os:putenv/2`, `os:unsetenv/1`, and the child-spawn base
@@ -287,17 +287,16 @@ another thread-local registry or a type-erased service-locator slot.
 Direct no-scheduler tests use a thread-local standalone state; production BIFs
 resolve the `Arc` installed for the active VM.
 
-## `socket_io_accounting` -- per-VM wire-byte totals
+## `io_accounting` -- per-VM wire-byte totals
 
-`IoAccounting` owns monotonic input/output counters for native TCP, UDP, TLS,
-and distribution traffic. `VmRegistries` owns one `Arc`; synchronous socket
-construction captures it from the current VM and every async object retains an
-explicit clone. Direct no-scheduler tests use a thread-local handle.
-
-Spawned program ports still use `dreamvm-port::io_accounting`, a separate
-process-global mechanism. `statistics(io)` continues to include those totals,
-so complete multi-VM isolation for workloads using `open_port` remains part of
-the broader port-ownership migration.
+`IoAccounting` owns monotonic input/output counters for spawned-program and fd
+ports plus native TCP, UDP, TLS, and distribution traffic. `VmRegistries` owns
+one `Arc`; synchronous socket and port construction captures it from the
+owning VM and every async object retains an explicit clone. Sibling schedulers
+within one VM share the handle; independently-created VMs and recreated VMs do
+not. Direct no-scheduler socket tests use a thread-local handle, while standalone
+`PortTable` and `Port` constructors create a fresh typed handle rather than
+consulting ambient VM context.
 
 ## `vm_services` -- higher-layer per-VM service attachment
 

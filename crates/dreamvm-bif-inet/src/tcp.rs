@@ -788,7 +788,7 @@ pub fn bif_listen_2(port_term: Term, opts: Term) -> Result<Term, Exception> {
                 listener,
                 owner,
                 listen_soft_opts,
-                dreamvm_resources::socket_io_accounting::current_or_standalone(),
+                dreamvm_resources::io_accounting::current_or_standalone(),
             );
             // Record the open-time `{active, _}` so each accepted socket inherits
             // it and `gen_tcp:accept` arms its active-mode reader (tasks #32, #43).
@@ -1293,7 +1293,7 @@ pub fn bif_connect_3(
 
     // Capture the connecting pid on the scheduler slot (see accept/1).
     let owner = async_bif::owning_pid_attribution();
-    let io_accounting = dreamvm_resources::socket_io_accounting::current_or_standalone();
+    let io_accounting = dreamvm_resources::io_accounting::current_or_standalone();
 
     // K1: trap via NativeOutcome::Trap. The driver future resolves the host (DNS
     // may block), connects, and on success registers the socket + builds `{ok, Socket}`.
@@ -1409,7 +1409,7 @@ pub fn bif_connect_4(
     let active_mode = active_mode_from_connect_opts(&opts);
 
     let owner = async_bif::owning_pid_attribution();
-    let io_accounting = dreamvm_resources::socket_io_accounting::current_or_standalone();
+    let io_accounting = dreamvm_resources::io_accounting::current_or_standalone();
 
     trap_io(async move {
         let connect_fut = async {
@@ -2380,7 +2380,7 @@ pub fn test_register_listener_owned(owner: dreamvm_term::Pid) -> Term {
         listener,
         Some(owner),
         crate::resource::SoftOpts::default(),
-        Arc::new(dreamvm_resources::socket_io_accounting::IoAccounting::new()),
+        Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
     ));
     let (_key, rref) = register_listener(state);
     Term::resource(rref)
@@ -4747,7 +4747,7 @@ mod tests {
         let state = Resource::new(SocketState::new(
             tokio_stream,
             None,
-            dreamvm_resources::socket_io_accounting::current_or_standalone(),
+            dreamvm_resources::io_accounting::current_or_standalone(),
         ));
         let (_key, rref) = register_socket(state);
         Term::resource(rref)
@@ -7146,7 +7146,7 @@ mod tests {
     // statistics(io): gen_tcp send/recv feed the node-wide io byte counter
     // -----------------------------------------------------------------------
 
-    /// A `gen_tcp` send/recv moves `dreamvm_resources::socket_io_accounting`,
+    /// A `gen_tcp` send/recv moves `dreamvm_resources::io_accounting`,
     /// the VM-owned counter the `statistics(io)` reader sums for socket bytes.
     /// In C BEAM a `gen_tcp` socket is an `inet_drv` port, so its wire
     /// bytes count toward `statistics(io)` (verified against a live OTP 29
@@ -7161,7 +7161,7 @@ mod tests {
     fn gen_tcp_send_recv_advances_statistics_io_counter() {
         let rt = rt();
         let _g = rt.enter();
-        let io_accounting = dreamvm_resources::socket_io_accounting::current_or_standalone();
+        let io_accounting = dreamvm_resources::io_accounting::current_or_standalone();
 
         let listen = bif_listen_2_inner(int(0), nil()).expect("listen");
         let lref = rref_term(&listen);
@@ -7508,7 +7508,7 @@ mod tests {
             listener,
             Some(owner),
             crate::resource::SoftOpts::default(),
-            Arc::new(dreamvm_resources::socket_io_accounting::IoAccounting::new()),
+            Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
         ));
         let (_key, rref) = register_listener(state);
         (Term::resource(rref), port)
@@ -9907,7 +9907,7 @@ mod tests {
             listener,
             None,
             crate::resource::SoftOpts::default(),
-            Arc::new(dreamvm_resources::socket_io_accounting::IoAccounting::new()),
+            Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
         ));
         Term::resource(state.as_resource_ref())
     }

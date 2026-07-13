@@ -206,16 +206,18 @@ env model and the documented `std::env` boundary. The crate depends on
   Charlist}, ...)` now works when the path is an Erlang charlist (list of
   unicode codepoints). OTP's `os:find_executable/1` returns charlists, so
   this is load-bearing for peer and any OTP code that builds exec paths.
-- **Node-wide I/O byte accounting (`io_accounting`)**: feeds
+- **Per-VM I/O byte accounting (`dreamvm-resources::io_accounting`)**: feeds
   `erlang:statistics(io) -> {{input, BytesIn}, {output, BytesOut}}`.
-  `record_output` is called at the `PortTable::write` chokepoint (bytes leaving
-  the VM via `port_command/2`); `record_input` at the `drain_port_messages`
-  chokepoint per delivered `PortMessage::Data` (bytes entering the VM).
-  `dreamvm-interp` reads `io_accounting::totals()` in the `statistics/1`
-  handler. Exact for port-driver traffic; DREAM's `inet`/`file` BIFs bypass the
-  port layer, so their bytes are out of this counter's scope (matching that
-  OTP's `bytes_in/out` cover the port driver layer). Pinned by the
-  `statistics_profile_oracle` differential.
+  Each VM owns one typed `Arc<IoAccounting>` in `VmRegistries`; every sibling
+  scheduler's `PortTable` shares it, while unrelated VMs receive distinct
+  handles. Spawn and fd ports clone the handle into their reader tasks before
+  those tasks leave the scheduler thread. Input is recorded after a data frame
+  is successfully queued for delivery; output is recorded when `Port::write`
+  accepts the command path, before its async OS write. Ram-file commands and
+  replies update the same handle synchronously. `dreamvm-interp` reads this
+  aggregate directly in the `statistics/1` handler; there is no process-global
+  port counter. The two-VM/drop-recreate regression uses real `/bin/cat` and
+  shell ports, and the fd-port test covers real owned pipes in both directions.
 - **IP-tracer port driver (`ip_tracer`) -- observability O9**: the
   `dbg:trace_port(ip, ...)` backend that streams trace events to a REMOTE
   `dbg:trace_client(ip, Host, PortNo)`. `IpTracerPort` is built over either an

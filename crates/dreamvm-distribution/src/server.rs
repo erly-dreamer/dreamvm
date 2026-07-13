@@ -167,7 +167,7 @@ pub struct DistServer {
     /// (`DEFAULT_DIST_BUF_BUSY_LIMIT`).
     dist_buf_busy_limit: u64,
     /// VM-owned wire-byte counters captured by accepted connections.
-    io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
+    io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
 }
 
 impl DistServer {
@@ -257,7 +257,7 @@ impl DistServer {
             accepted: std::collections::HashMap::new(),
             tls: None,
             dist_buf_busy_limit: crate::dist_out_queue::DEFAULT_DIST_BUF_BUSY_LIMIT,
-            io_accounting: Arc::new(dreamvm_resources::socket_io_accounting::IoAccounting::new()),
+            io_accounting: Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
         })
     }
 
@@ -265,7 +265,7 @@ impl DistServer {
     #[must_use]
     pub fn with_io_accounting(
         mut self,
-        io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
+        io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
     ) -> Self {
         self.io_accounting = io_accounting;
         self

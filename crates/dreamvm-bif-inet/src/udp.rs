@@ -98,7 +98,7 @@ pub(crate) struct UdpInner {
     /// datagram. `true` = binary, `false` = list (OTP `gen_udp` default).
     pub(crate) binary_mode: Arc<std::sync::atomic::AtomicBool>,
     /// VM-owned byte totals captured before any background task starts.
-    pub(crate) io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
+    pub(crate) io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
 }
 
 /// Resource wrapper for `UdpInner` -- stored in `Resource<UdpSocketState>`.
@@ -126,7 +126,7 @@ impl UdpSocketState {
         socket: UdpSocket,
         owner: Option<Pid>,
         binary_mode: bool,
-        io_accounting: Arc<dreamvm_resources::socket_io_accounting::IoAccounting>,
+        io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
     ) -> Self {
         let local_addr = socket.local_addr().ok();
         let soft_opts = crate::resource::SoftOpts {
@@ -777,7 +777,7 @@ fn bind_and_register_udp_socket(
         tokio_socket,
         owner,
         o.binary_mode,
-        dreamvm_resources::socket_io_accounting::current_or_standalone(),
+        dreamvm_resources::io_accounting::current_or_standalone(),
     ));
     let (_key, rref) = register_udp(state);
     let socket_term = Term::resource(rref);
@@ -3094,7 +3094,7 @@ mod tests {
                 tok_sock,
                 None,
                 false,
-                Arc::new(dreamvm_resources::socket_io_accounting::IoAccounting::new()),
+                Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
             ))
         };
         let rref = dummy_res.as_resource_ref();

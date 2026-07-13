@@ -30,6 +30,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use dreamvm_error::{Exception, NativeOutcome};
+use dreamvm_resources::io_accounting::IoAccounting;
 use erly_symbols::{Pid as ErlPid, Port as ErlPort};
 use tokio::sync::Notify;
 
@@ -62,6 +63,8 @@ use crate::ram_file::RamFilePort;
 /// it (via `select!`) so the thread wakes immediately when port data arrives
 /// rather than sleeping until the next timer deadline.
 pub struct PortTable {
+    /// VM-owned aggregate used by `statistics(io)`.
+    io_accounting: Arc<IoAccounting>,
     ports: HashMap<u64, Port>,
     /// IP-tracer ports keyed by numeric port ID.
     ///
@@ -200,7 +203,13 @@ impl PortTable {
 
     /// Create an empty port table with a fresh ID generator.
     pub fn new() -> Self {
+        Self::with_io_accounting(Arc::new(IoAccounting::new()))
+    }
+
+    /// Create an empty port table owned by `io_accounting`'s VM.
+    pub fn with_io_accounting(io_accounting: Arc<IoAccounting>) -> Self {
         Self {
+            io_accounting,
             ports: HashMap::new(),
             ip_tracers: HashMap::new(),
             ram_files: HashMap::new(),
@@ -345,7 +354,7 @@ impl PortTable {
         let id = self.id_gen.next();
         let notify = Arc::clone(&self.data_notify);
         let pending = Arc::clone(&self.pending_messages);
-        let signals = PortDeliverySignals::shared(notify, pending);
+        let signals = PortDeliverySignals::shared(notify, pending, Arc::clone(&self.io_accounting));
         let port =
             Port::spawn_with_pending_counter(config, id.clone(), owner_pid, handle, signals)?;
         let key = id.id();
@@ -375,7 +384,7 @@ impl PortTable {
         let id = self.id_gen.next();
         let notify = Arc::clone(&self.data_notify);
         let pending = Arc::clone(&self.pending_messages);
-        let signals = PortDeliverySignals::shared(notify, pending);
+        let signals = PortDeliverySignals::shared(notify, pending, Arc::clone(&self.io_accounting));
         let port = Port::open_fd_with_pending_counter(
             in_fd,
             out_fd,
@@ -520,7 +529,7 @@ impl PortTable {
         // `true` atom; the reply is delivered to the owner's mailbox on the
         // next drain as `{Port, {data, Reply}}`.
         if let Some((ram, _, _)) = self.ram_files.get_mut(&port_id) {
-            crate::io_accounting::record_output(data.len());
+            self.io_accounting.record_output(data.len());
             if ram.command(data) {
                 self.pending_messages.fetch_add(1, Ordering::Relaxed);
             }
@@ -537,8 +546,6 @@ impl PortTable {
         // the sync/trap path `Port::write` takes, before the (possibly broken)
         // pipe write resolves -- OTP counts the command bytes when accepted by
         // the port command queue, not on the OS write completion.
-        crate::io_accounting::record_output(data.len());
-
         // Chunk 3 -- record a busy-port suspend event. A `port_command/2` sender
         // that finds the port already busy will suspend (chunk 2); capture the
         // running pid here (valid on the scheduler thread) so the scheduler can
@@ -684,19 +691,6 @@ impl PortTable {
             let msgs = port.drain_messages();
             let msg_count = msgs.len();
             for msg in msgs {
-                // Node-wide `statistics(io)` input accounting: bytes entering
-                // the VM from an external program, counted once at the single
-                // delivery chokepoint (each `Data` frame is delivered to the
-                // owner exactly once from here).
-                match &msg {
-                    PortMessage::Data(bytes) => {
-                        crate::io_accounting::record_input(bytes.len());
-                    }
-                    PortMessage::LineData { bytes, .. } => {
-                        crate::io_accounting::record_input(bytes.len());
-                    }
-                    _ => {}
-                }
                 out.push((port.id.clone(), port.owner_pid.clone(), msg));
             }
             subtract_pending_messages(&self.pending_messages, msg_count);
@@ -709,7 +703,7 @@ impl PortTable {
             let reply_count = replies.len();
             for reply in replies {
                 let n = reply.head.len() + reply.binary_tail.as_ref().map_or(0, |t| t.len());
-                crate::io_accounting::record_input(n);
+                self.io_accounting.record_input(n);
                 out.push((id.clone(), owner.clone(), PortMessage::RamReply(reply)));
             }
             subtract_pending_messages(&self.pending_messages, reply_count);
