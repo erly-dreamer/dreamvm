@@ -75,17 +75,17 @@ tool = ".mise/shims/mix"
 The Mix adapter inspects the declared dependencies, runs
 `mix deps.get --check-locked` when any are present, and then runs `mix compile`
 with `MIX_ENV=prod`. Dependency-bearing projects must carry their existing
-`mix.lock`; DREAM neither resolves nor translates the dependency graph. In a
-Git worktree the lock must be tracked and clean, and its bytes must remain
-unchanged across both commands. A source archive without Git metadata is
-accepted when the lock exists and remains unchanged. The adapter discovers
-`_build/prod/lib/*` in bytewise name order, reads each identity from its sole
+`mix.lock`; DREAM neither resolves nor translates the dependency graph. The
+lock's bytes must remain unchanged across both commands. Keeping it in source
+control is strongly recommended, but assembly does not depend on Git metadata.
+The adapter discovers `_build/prod/lib/*`, reads each identity from its sole
 `.app` resource, dereferences Mix's top-level `priv` link into a normalized
 temporary tree, and folds Mix's consolidated protocol BEAMs into that tree's
-`ebin`. Those roots then enter the exact same validation, bounds, hashing, and
-packing path as `[[applications]]`.
+`ebin`. Applications enter the code path in bytewise identity order, then use
+the same validation, bounds, hashing, and packing path as `[[applications]]`.
 
-Missing Mix/Elixir, missing or dirty required locks, duplicate identities,
+Missing Mix/Elixir, missing required locks, lock changes during assembly,
+duplicate identities,
 incomplete `.app`/`ebin`/`priv` output, symlinks inside runtime payloads, native
 libraries, and executable ports fail with the project and offending path.
 Mix/Hex tool acquisition, a DREAM-owned offline object cache, rebar3/Gleam
@@ -148,7 +148,7 @@ does not accidentally inherit that workspace's package settings.
 
 `dreamvm build` can drive the production Mix adapter above or consume explicit
 already-built trees. It does not implement a dependency resolver: Mix and the
-committed `mix.lock` remain authoritative. rebar3 and Gleam projects still use
+project's `mix.lock` remain authoritative. rebar3 and Gleam projects still use
 explicit `[[applications]]` until their adapters exist.
 
 **The escape hatch: `dreamvm build --eject`** leaves the generated bin

@@ -751,10 +751,10 @@ surface is still future work.
   structured `mix deps --all`, dependency-bearing
   `mix deps.get --check-locked`, and `mix compile` invocations under
   `MIX_ENV=prod`; project and tool default to `.` and `mix`, respectively.
-  Dependency-bearing projects require an unchanged native `mix.lock` (tracked
-  and clean when Git metadata is available). The adapter deterministically
-  discovers `_build/prod/lib`, normalizes Mix's top-level `priv` links and
-  consolidated protocol output into temporary application roots, and sends
+  Dependency-bearing projects require a `mix.lock` whose bytes remain
+  unchanged while the adapter runs. The adapter discovers `_build/prod/lib`,
+  normalizes Mix's top-level `priv` links and consolidated protocol output into
+  temporary application roots, sorts them by application identity, and sends
   those roots through the same canonical packer above. It rejects duplicate
   identities, incomplete outputs, native libraries, and executable ports.
   DREAM does not resolve Mix dependencies or acquire Mix/Hex/toolchain objects.
