@@ -12,7 +12,7 @@
 //! That concurrent window is not deterministically reproducible from a test, so
 //! this test drives the guard directly at the codegen level: compile a caller
 //! that native-calls a compiled callee, run it raw (epoch unchanged -> native
-//! path, returns the callee's value), then BUMP the global epoch and run it again
+//! path, returns the callee's value), then bump the owning VM epoch and run it again
 //! -- WITHOUT going through the hook, exactly simulating the concurrent bump. The
 //! guard must observe the moved epoch and DEOPT (the reinterpret path returns
 //! `NotCompiled` with args restored), never the stale native entry.
@@ -26,14 +26,6 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, Operand, Register};
 use dreamvm_jit_cranelift::{ExtTargetView, ExtView, JitCompiler, execute_jit};
 use dreamvm_term::{AtomIndex, ReprView, Term};
-
-/// `code_load_epoch` is a PROCESS-GLOBAL atomic. Both tests in this binary
-/// snapshot it at compile time and then assert an epoch-unchanged native run
-/// before bumping it -- so a concurrent bump from the sibling test (cargo runs
-/// tests in parallel threads within one binary) would spuriously trip the
-/// guard. Serialize the epoch-sensitive tests through this lock. Poison-tolerant
-/// so a genuine panic in one test does not mask the other.
-static EPOCH_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// A leaf callee module `bmod` exporting `bval/0 -> 42`.
 fn callee_module(table: &AtomTable) -> (DreamModule, AtomIndex, AtomIndex) {
@@ -202,7 +194,7 @@ fn mixed_caller_module(
 /// preserved through the mix).
 #[test]
 fn mixed_local_and_cross_module_head_native_lowers_and_deopts_on_reload() {
-    let _epoch_guard = EPOCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
     let table = AtomTable::default();
     let bif = Arc::new(BifTable::new());
     let mut compiler = JitCompiler::new(Arc::clone(&bif)).expect("create JitCompiler");
@@ -223,7 +215,7 @@ fn mixed_local_and_cross_module_head_native_lowers_and_deopts_on_reload() {
     // Compile the MIXED head with the ext view.
     let (cmod, cmixed) = mixed_caller_module(&table, bif.as_ref(), &bmod_name, &bval);
     let c_compiled = compiler
-        .compile_function_with_ext(&cmod, cmixed.clone(), 0, &ext_view)
+        .compile_function_with_ext(&cmod, cmixed.clone(), 0, &ext_view, &epoch)
         .expect("compile cmod:cmixed/0 as a MIXED cross-module + local caller");
     assert!(
         c_compiled.has_ext_calls,
@@ -263,7 +255,7 @@ fn mixed_local_and_cross_module_head_native_lowers_and_deopts_on_reload() {
     // The mixed head's per-CallExt-site guard must observe the moved epoch and
     // deopt the WHOLE head (the reinterpret path returns NotCompiled), never the
     // stale native cross-module entry.
-    dreamvm_interp::bump_code_load_epoch();
+    epoch.bump();
     let mut x2 = vec![Term::nil(); 1024];
     let mut fcalls2 = 4000;
     let out2 = execute_jit(
@@ -289,7 +281,8 @@ fn mixed_local_and_cross_module_head_native_lowers_and_deopts_on_reload() {
 
 #[test]
 fn callext_epoch_guard_deopts_on_code_load() {
-    let _epoch_guard = EPOCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
+    let unrelated_vm_epoch = dreamvm_interp::CodeLoadEpoch::new();
     let table = AtomTable::default();
     let bif = Arc::new(BifTable::new());
     let mut compiler = JitCompiler::new(Arc::clone(&bif)).expect("create JitCompiler");
@@ -316,14 +309,21 @@ fn callext_epoch_guard_deopts_on_code_load() {
     // epoch-guarded call to the callee's FuncId.
     let (amod, acall) = caller_module(&table, &bmod_name, &bval);
     let a_compiled = compiler
-        .compile_function_with_ext(&amod, acall.clone(), 0, &ext_view)
+        .compile_function_with_ext(&amod, acall.clone(), 0, &ext_view, &epoch)
         .expect("compile amod:acall/0 as a cross-module caller");
+    assert!(
+        Arc::strong_count(&epoch) >= 2,
+        "compiled guards must retain the epoch whose address they embed"
+    );
     assert!(
         a_compiled.has_ext_calls,
         "the caller must have taken the cross-module CallExt native path"
     );
 
-    // Run 1: epoch unchanged since compile -> guard passes -> native call -> 42.
+    // A code change in another VM must not perturb this generated guard.
+    unrelated_vm_epoch.bump();
+
+    // Run 1: this VM's epoch is unchanged -> guard passes -> native call -> 42.
     let mut x = vec![Term::nil(); 1024];
     let mut fcalls = 4000;
     let out = execute_jit(
@@ -353,7 +353,7 @@ fn callext_epoch_guard_deopts_on_code_load() {
     // Simulate a CONCURRENT code load: bump the epoch WITHOUT clearing the cache
     // or re-entering the hook (exactly the mid-flight window `sync_epoch` cannot
     // cover). The baked callee FuncId is now potentially stale.
-    dreamvm_interp::bump_code_load_epoch();
+    epoch.bump();
 
     // Run 2: the per-CallExt-site epoch guard observes the moved epoch and DEOPTS.
     // The reinterpret path (has_ext_calls) restores the args and returns

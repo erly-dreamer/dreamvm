@@ -1878,6 +1878,7 @@ fn cranelift_leaf_jit_runs_a_leaf_and_declines_a_non_leaf() {
     let table = AtomTable::default();
     let bif = BifTable::new();
     let jit = dreamvm_jit_cranelift::leaf_jit_factory();
+    let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
 
     // A JIT-able leaf: `konst/0 -> 42` (Move literal + Return).
     let modname = table.intern("s7_mod").expect("intern module");
@@ -1929,6 +1930,7 @@ fn cranelift_leaf_jit_runs_a_leaf_and_declines_a_non_leaf() {
                 &mut fcalls,
                 false,
                 None,
+                &epoch,
                 None,
             ),
             dreamvm_interp::LeafJitOutcome::NotCompiled
@@ -1946,6 +1948,7 @@ fn cranelift_leaf_jit_runs_a_leaf_and_declines_a_non_leaf() {
             &mut fcalls,
             false,
             None,
+            &epoch,
             None,
         ) {
             hot_result = Some(r);
@@ -2005,6 +2008,7 @@ fn cranelift_leaf_jit_runs_a_leaf_and_declines_a_non_leaf() {
             &mut fcalls,
             false,
             None,
+            &epoch,
             None,
         ) {
             dreamvm_interp::LeafJitOutcome::Ran(_) => {
@@ -4912,6 +4916,7 @@ mod callext_native {
         let table = AtomTable::default();
         let bif = Arc::new(BifTable::new());
         let mut compiler = JitCompiler::new(Arc::clone(&bif)).expect("create JitCompiler");
+        let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
 
         // The leaf callee: b:inc(X) -> X + 1.
         let (bmod, b_name, inc) = leaf_module(
@@ -4973,7 +4978,7 @@ mod callext_native {
             ],
         );
         let a_compiled = compiler
-            .compile_function_with_ext(&amod, hot.clone(), 1, &ext_view)
+            .compile_function_with_ext(&amod, hot.clone(), 1, &ext_view, &epoch)
             .expect("compile caller a:hot/1 with the ext view");
         assert!(
             a_compiled.has_ext_calls,
@@ -5062,6 +5067,7 @@ mod callext_native {
         let table = AtomTable::default();
         let bif = Arc::new(BifTable::new());
         let mut compiler = JitCompiler::new(Arc::clone(&bif)).expect("create JitCompiler");
+        let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
 
         let (bmod, b_name, double) = leaf_module(
             &table,
@@ -5107,7 +5113,7 @@ mod callext_native {
             }],
         );
         let a_compiled = compiler
-            .compile_function_with_ext(&amod, hot.clone(), 1, &ext_view)
+            .compile_function_with_ext(&amod, hot.clone(), 1, &ext_view, &epoch)
             .expect("compile caller a:hot/1 (tail CallExtOnly) with the ext view");
         assert!(
             a_compiled.has_ext_calls,
@@ -5186,6 +5192,7 @@ mod callext_native {
         let table = AtomTable::default();
         let bif = Arc::new(BifTable::new());
         let mut compiler = JitCompiler::new(Arc::clone(&bif)).expect("create JitCompiler");
+        let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
 
         let (bmod, b_name, add) = leaf_module(
             &table,
@@ -5250,7 +5257,7 @@ mod callext_native {
             ],
         );
         let a_compiled = compiler
-            .compile_function_with_ext(&amod, hot.clone(), 1, &ext_view)
+            .compile_function_with_ext(&amod, hot.clone(), 1, &ext_view, &epoch)
             .expect("compile caller a:hot/1 with multiple ext sites");
         assert!(
             a_compiled.has_ext_calls,

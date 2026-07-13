@@ -19,6 +19,18 @@ the immediate `started` response.
 slot or on one sibling scheduler. Finishing consumes the reference exactly
 once, then parses, lowers, and commits through the normal code-loading pipeline.
 
+## Per-VM code invalidation
+
+`CodeLoadEpoch` is a typed monotonic generation owned by the scheduler
+environment. Every process slot and standalone interpreter context carries an
+explicit `Arc<CodeLoadEpoch>`. Export-call caches validate that generation plus
+the dispatch-table snapshot identity before reusing an entry.
+
+Code-loading paths bump the epoch with Release ordering after installing the new
+table snapshot. Interpreter and JIT readers use Acquire loads, so observing a new
+generation also observes the corresponding code. Independent VMs never consult
+the same epoch.
+
 ## Gate-2 dispatch performance -- current state + path to parity (canonical home)
 
 > **v0.7 UPDATE: this is now active.** v0.6 shipped; perf is the v0.7

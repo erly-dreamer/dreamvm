@@ -3022,7 +3022,7 @@ pub struct DreamModule {
     /// module generation and entry offset on the caller instruction after the
     /// ordered intercept / BIF chain has fallen through to user code.
     ///
-    /// Cache hits validate both the global code-load epoch and the caller's
+    /// Cache hits validate both the VM's code-load epoch and the caller's
     /// module-table snapshot identity. A code load / delete swaps module-table
     /// snapshots and bumps the epoch; either change rejects the old hit. The
     /// target module is held weakly so a stale callsite does not keep purged old

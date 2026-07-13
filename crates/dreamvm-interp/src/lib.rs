@@ -727,6 +727,8 @@ pub struct ProcessBifCtx<'a> {
     /// `finish_loading/1` may execute after the prepare call's scheduler context
     /// has unwound or on a sibling scheduler.
     pub prepared_code: Arc<dreamvm_bif_erlang::prepared_code::PreparedCodeRegistry>,
+    /// Code-generation epoch owned by this VM and shared by all scheduler slots.
+    pub code_load_epoch: Arc<CodeLoadEpoch>,
     /// PIDs of processes that were sent a message this slot.
     ///
     /// The scheduler drains this after each `run_one` slot and (re-)enqueues each
@@ -1385,6 +1387,7 @@ impl<'a> ProcessBifCtx<'a> {
             process_bif_table,
             atom_table,
             prepared_code: Arc::new(dreamvm_bif_erlang::prepared_code::PreparedCodeRegistry::new()),
+            code_load_epoch: Arc::new(CodeLoadEpoch::new()),
             wakeups: Vec::new(),
             signal_wakeups: Vec::new(),
             lists_ho_bif_table: None,
@@ -2488,6 +2491,13 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// implicit; the closure's `ErlFunEntry` already points at the right
     /// instruction. DREAM's module-relative IP needs an explicit table lookup.
     pub module_table: Option<Arc<std::collections::HashMap<AtomIndex, Arc<DreamModule>>>>,
+    /// Code-generation epoch for this process's VM execution context.
+    ///
+    /// Scheduled processes receive the `Environment` handle at slot entry.
+    /// Standalone interpreter calls receive a fresh epoch at dispatcher entry,
+    /// so cache invalidation never consults process-global state. `None` only
+    /// exists between process construction and first dispatch.
+    pub code_load_epoch: Option<Arc<CodeLoadEpoch>>,
     /// Process dictionary (OTP: `erlang:get/1`, `erlang:put/2`, `erlang:erase/*`).
     ///
     /// A `Vec<(Term, Term)>` keyed by arbitrary terms. Lookup uses
@@ -7967,6 +7977,21 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 }
 
 impl<P: SchedulingPolicy> ProcessImpl<P> {
+    fn code_load_epoch(&self) -> &Arc<CodeLoadEpoch> {
+        self.code_load_epoch
+            .as_ref()
+            .expect("dispatcher installs a code-load epoch before execution")
+    }
+
+    fn splice_autoloaded_module(
+        &mut self,
+        ctx: Option<&mut ProcessBifCtx<'_>>,
+        module: Arc<DreamModule>,
+    ) -> Result<(), dreamvm_nif::imports::StrictImportViolation> {
+        let epoch = Arc::clone(self.code_load_epoch());
+        splice_autoloaded_module(&mut self.module_table, ctx, &epoch, module)
+    }
+
     /// Create a new process with zeroed registers and a fresh reduction budget.
     ///
     /// The initial `fcalls` value is taken from `P::SLOT_BUDGET`, so each pool
@@ -7986,6 +8011,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             module: None,
             bif_table: None,
             module_table: None,
+            code_load_epoch: None,
             dispatch_module: None,
             pdict: Vec::new(),
             apply_fun_depth: 0,
@@ -8879,11 +8905,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         };
                         match loaded {
                             Ok(Some(dm)) => {
-                                if let Err(error) = splice_autoloaded_module(
-                                    &mut self.module_table,
-                                    ctx,
-                                    Arc::clone(&dm),
-                                ) {
+                                if let Err(error) =
+                                    self.splice_autoloaded_module(ctx, Arc::clone(&dm))
+                                {
                                     tracing::error!(%error, "strict native import validation rejected autoload");
                                     return Ok(None);
                                 }
@@ -8964,11 +8988,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         };
                         match loaded {
                             Ok(Some(dm)) => {
-                                if let Err(error) = splice_autoloaded_module(
-                                    &mut self.module_table,
-                                    ctx,
-                                    Arc::clone(&dm),
-                                ) {
+                                if let Err(error) =
+                                    self.splice_autoloaded_module(ctx, Arc::clone(&dm))
+                                {
                                     tracing::error!(%error, "strict native import validation rejected autoload");
                                     return Err(dreamvm_error::Exception::badfun_no_interner(
                                         fun_term.clone(),
@@ -9358,11 +9380,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         };
                         match loaded {
                             Ok(Some(dm)) => {
-                                if let Err(error) = splice_autoloaded_module(
-                                    &mut self.module_table,
-                                    ctx.as_deref_mut(),
-                                    Arc::clone(&dm),
-                                ) {
+                                if let Err(error) = self
+                                    .splice_autoloaded_module(ctx.as_deref_mut(), Arc::clone(&dm))
+                                {
                                     tracing::error!(%error, "strict native import validation rejected autoload");
                                     return Err(dreamvm_error::Exception::badfun_no_interner(
                                         fun_term.clone(),
@@ -9448,11 +9468,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         };
                         match loaded {
                             Ok(Some(dm)) => {
-                                if let Err(error) = splice_autoloaded_module(
-                                    &mut self.module_table,
-                                    ctx.as_deref_mut(),
-                                    Arc::clone(&dm),
-                                ) {
+                                if let Err(error) = self
+                                    .splice_autoloaded_module(ctx.as_deref_mut(), Arc::clone(&dm))
+                                {
                                     tracing::error!(%error, "strict native import validation rejected autoload");
                                     self.failed_autoload = Some(missing);
                                 }
@@ -9538,11 +9556,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         };
                         match loaded {
                             Ok(Some(dm)) => {
-                                if let Err(error) = splice_autoloaded_module(
-                                    &mut self.module_table,
-                                    ctx.as_deref_mut(),
-                                    Arc::clone(&dm),
-                                ) {
+                                if let Err(error) = self
+                                    .splice_autoloaded_module(ctx.as_deref_mut(), Arc::clone(&dm))
+                                {
                                     tracing::error!(%error, "strict native import validation rejected autoload");
                                     return Err(dreamvm_error::Exception::badfun_no_interner(
                                         fun_term.clone(),
@@ -9691,11 +9707,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                             // Splice into the inner loop's module tables (the
                             // ctx-path reads `ctx.module_table`; the no-ctx path
                             // and closure resolution read `process.module_table`).
-                            if let Err(error) = splice_autoloaded_module(
-                                &mut self.module_table,
-                                ctx.as_deref_mut(),
-                                Arc::clone(&dm),
-                            ) {
+                            if let Err(error) =
+                                self.splice_autoloaded_module(ctx.as_deref_mut(), Arc::clone(&dm))
+                            {
                                 tracing::error!(%error, "strict native import validation rejected autoload");
                                 self.failed_autoload = Some(missing);
                             }
@@ -9745,18 +9759,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 }
 
-/// Global monotonic code-load epoch -- the leaf-JIT cache-invalidation substrate
-/// (P0, `docs/crates/dreamvm-jit-cranelift.md`).
+/// VM-owned monotonic code-load epoch.
 ///
 /// Bumped -- RELEASE-ordered, AFTER the new code is installed -- at EVERY
 /// module_table mutation: the in-slot [`splice_module_table`] /
 /// [`desplice_module_table`] (a same-slot `code:load_binary` / `code:delete`
 /// reload) AND the scheduler-side `ModuleRegistry::register` / `::remove` drain
 /// of `loaded_modules` / `deleted_modules` (in the reserved `dreamvm-sched`
-/// crate, which calls [`bump_code_load_epoch`]).
+/// crate, which owns the same typed handle).
 ///
 /// The leaf-JIT hook snapshots this epoch and clears its `JitCache` when the
-/// global epoch has moved past the snapshot, so a hot leaf never keeps executing
+/// VM's epoch has moved past the snapshot, so a hot leaf never keeps executing
 /// a STALE compiled body across a hot code reload -- OTP guarantees the next call
 /// runs the new code, and the JIT cache is keyed by module NAME (the wrapped
 /// `AtomIndex` `Eq`/`Hash` are generation-insensitive by design), so without this
@@ -9766,44 +9779,45 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 /// happens AFTER the module_table `Arc` swap, so a reader that observes the new
 /// epoch (Acquire) is guaranteed to also observe the installed new code -- an
 /// early bump could let a reader deopt-to-old.
-static CODE_LOAD_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[derive(Debug, Default)]
+pub struct CodeLoadEpoch(std::sync::atomic::AtomicU64);
 
-/// Read the current code-load epoch (Acquire). See [`CODE_LOAD_EPOCH`].
-pub fn code_load_epoch() -> u64 {
-    CODE_LOAD_EPOCH.load(std::sync::atomic::Ordering::Acquire)
-}
+impl CodeLoadEpoch {
+    /// Construct a fresh epoch for one VM or standalone interpreter context.
+    pub fn new() -> Self {
+        Self::default()
+    }
 
-/// Bump the code-load epoch (Release). MUST be called AFTER the new code is
-/// installed into a module_table so a reader that observes the bumped epoch is
-/// guaranteed to also observe the new code. See [`CODE_LOAD_EPOCH`]. Called at
-/// every module_table mutation site, including the `dreamvm-sched` registry.
-pub fn bump_code_load_epoch() {
-    CODE_LOAD_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
-}
+    /// Read the current generation with Acquire ordering.
+    #[inline]
+    pub fn load(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
 
-/// Address of the global [`CODE_LOAD_EPOCH`] atomic, stable for the process
-/// lifetime (it is a `static`).
-///
-/// The JIT bakes this address as an immediate and emits an inline SeqCst
-/// `atomic_load` at each cross-module `CallExt` epoch guard, replacing a
-/// call/ret to `shim_code_load_epoch` -> [`code_load_epoch`] (two non-inlinable
-/// frames per site) with a single load. SeqCst is stronger than the [`Acquire`]
-/// that [`code_load_epoch`] uses, so it still pairs with the [`bump_code_load_epoch`]
-/// Release bump: observing a bumped epoch implies the newly-installed code is
-/// visible.
-///
-/// [`Acquire`]: std::sync::atomic::Ordering::Acquire
-pub fn code_load_epoch_addr() -> usize {
-    &CODE_LOAD_EPOCH as *const std::sync::atomic::AtomicU64 as usize
+    /// Advance the generation after installing a new dispatch-table snapshot.
+    #[inline]
+    pub fn bump(&self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Address used by generated `CallExt` guards.
+    ///
+    /// Generated code may embed this address only while its cache retains the
+    /// owning `Arc<CodeLoadEpoch>`.
+    #[inline]
+    pub fn atomic_addr(&self) -> usize {
+        &self.0 as *const std::sync::atomic::AtomicU64 as usize
+    }
 }
 
 fn resolve_export_call_cached(
     caller_module: &DreamModule,
     caller_ip: usize,
     module_table: &Arc<HashMap<AtomIndex, Arc<DreamModule>>>,
+    code_load_epoch: &CodeLoadEpoch,
     dest: &ExtFunc,
 ) -> (bool, Option<(Arc<DreamModule>, usize)>) {
-    let code_epoch = code_load_epoch();
+    let code_epoch = code_load_epoch.load();
     let module_table_id = Arc::as_ptr(module_table) as usize;
 
     // The target module is needed on both hit and miss (the cache stores only
@@ -9836,6 +9850,7 @@ fn resolve_export_call_cached(
 fn splice_module_table(
     table: &mut Option<Arc<std::collections::HashMap<AtomIndex, Arc<DreamModule>>>>,
     module: Arc<DreamModule>,
+    code_load_epoch: &CodeLoadEpoch,
 ) {
     let mut map = match table.as_ref() {
         Some(existing) => (**existing).clone(),
@@ -9845,7 +9860,7 @@ fn splice_module_table(
     *table = Some(Arc::new(map));
     // Code changed in this slot's view: invalidate any JIT-compiled leaf keyed
     // by this module NAME. Release-ordered AFTER the `Arc` install above.
-    bump_code_load_epoch();
+    code_load_epoch.bump();
 }
 
 /// Remove `module` from a `ctx.module_table` snapshot (the mirror of
@@ -9854,6 +9869,7 @@ fn splice_module_table(
 fn desplice_module_table(
     table: &mut Option<Arc<std::collections::HashMap<AtomIndex, Arc<DreamModule>>>>,
     module: &AtomIndex,
+    code_load_epoch: &CodeLoadEpoch,
 ) {
     let Some(existing) = table.as_ref() else {
         return;
@@ -9868,7 +9884,7 @@ fn desplice_module_table(
     // JIT-compiled leaf keyed by this module NAME. Release-ordered AFTER the
     // `Arc` install above. Only reached on the mutating path (the early returns
     // above -- `None` table or module absent -- are no-ops that need no bump).
-    bump_code_load_epoch();
+    code_load_epoch.bump();
 }
 
 /// `code:delete/1` removed `module`'s current code generation: drop it from this
@@ -9877,7 +9893,7 @@ fn desplice_module_table(
 /// scheduler removes it from the authoritative dispatch table at slot end. The
 /// mirror of [`splice_and_track_loaded`].
 fn desplice_and_track_deleted(ctx: &mut ProcessBifCtx<'_>, module: AtomIndex) {
-    desplice_module_table(&mut ctx.module_table, &module);
+    desplice_module_table(&mut ctx.module_table, &module, &ctx.code_load_epoch);
     // Drop the module's exports in-slot too (mirror of `splice_and_track_loaded`'s
     // in-slot `register_module_exports`), so a same-slot `function_exported/3`
     // after the `code:delete` sees `false` before the slot ends. The slot-end
@@ -9999,7 +10015,7 @@ fn splice_and_track_prevalidated(
             );
         }
     }
-    splice_module_table(&mut ctx.module_table, Arc::clone(&dm));
+    splice_module_table(&mut ctx.module_table, Arc::clone(&dm), &ctx.code_load_epoch);
     // Register exports on the per-Scheduler `function_exported?/3` lookup
     // table immediately, so a same-slot caller chain that does
     // `Code.ensure_loaded?(Mod) -> function_exported?(Mod, F, A)`
@@ -10121,12 +10137,13 @@ fn native_import_violation_reason(error: &dreamvm_nif::imports::StrictImportViol
 fn splice_autoloaded_module(
     self_module_table: &mut Option<Arc<std::collections::HashMap<AtomIndex, Arc<DreamModule>>>>,
     ctx: Option<&mut ProcessBifCtx<'_>>,
+    code_load_epoch: &CodeLoadEpoch,
     dm: Arc<DreamModule>,
 ) -> Result<(), dreamvm_nif::imports::StrictImportViolation> {
     if let Some(c) = ctx {
         splice_and_track_loaded(c, Arc::clone(&dm))?;
     }
-    splice_module_table(self_module_table, dm);
+    splice_module_table(self_module_table, dm, code_load_epoch);
     Ok(())
 }
 
@@ -10991,6 +11008,7 @@ pub trait LeafJitHook {
         fcalls: &mut i32,
         allow_native_yield: bool,
         owned_module: Option<&Arc<DreamModule>>,
+        code_load_epoch: &Arc<CodeLoadEpoch>,
         fast_resume_ctx: Option<&ProcessBifCtx<'_>>,
     ) -> LeafJitOutcome;
 
@@ -11008,6 +11026,7 @@ pub trait LeafJitHook {
         bif_table: &dreamvm_bif_erlang::BifTable,
         fcalls: &mut i32,
         allow_native_yield: bool,
+        code_load_epoch: &Arc<CodeLoadEpoch>,
         fast_resume_ctx: Option<&ProcessBifCtx<'_>>,
     ) -> LeafJitOutcome {
         let _ = (
@@ -11017,6 +11036,7 @@ pub trait LeafJitHook {
             bif_table,
             fcalls,
             allow_native_yield,
+            code_load_epoch,
             fast_resume_ctx,
         );
         LeafJitOutcome::NotCompiled
@@ -11048,6 +11068,7 @@ pub trait LeafJitHook {
             fcalls,
             allow_native_yield,
             owned_module,
+            &proc_ctx.code_load_epoch,
             Some(proc_ctx),
         )
     }
@@ -11268,6 +11289,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             {
                 process.module_table = Some(Arc::clone(mt));
             }
+        }
+        if let Some(ctx) = proc_ctx.as_ref() {
+            if !process
+                .code_load_epoch
+                .as_ref()
+                .is_some_and(|epoch| Arc::ptr_eq(epoch, &ctx.code_load_epoch))
+            {
+                process.code_load_epoch = Some(Arc::clone(&ctx.code_load_epoch));
+            }
+        } else if process.code_load_epoch.is_none() {
+            process.code_load_epoch = Some(Arc::new(CodeLoadEpoch::new()));
         }
 
         let trace_pid_guard = TracePidGuard::install(process.pid.0.id() as u64);
@@ -14615,6 +14647,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // ctx facts) is a separate field from `self.process`, so the shared
         // reborrow coexists with the `&mut self.process.x_regs` below.
         let fast_resume_ctx = self.proc_ctx.as_deref();
+        let code_load_epoch = Arc::clone(self.process.code_load_epoch());
         let x_regs = &mut self.process.x_regs;
         let fcalls = &mut self.process.fcalls;
         with_leaf_jit_hook(|hook| {
@@ -14627,6 +14660,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 fcalls,
                 false,
                 Some(module),
+                &code_load_epoch,
                 fast_resume_ctx,
             )
         })
@@ -14871,6 +14905,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // Disjoint-field borrow of the #25 native-resume ctx facts (see
         // `try_jit_ext_leaf`); coexists with the `&mut self.process` borrows.
         let fast_resume_ctx = self.proc_ctx.as_deref();
+        let code_load_epoch = Arc::clone(self.process.code_load_epoch());
         let x_regs = &mut self.process.x_regs;
         let fcalls = &mut self.process.fcalls;
         let allow_native_yield = self.preemptible;
@@ -14882,6 +14917,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 bif,
                 fcalls,
                 allow_native_yield,
+                &code_load_epoch,
                 fast_resume_ctx,
             )
         })
@@ -14978,6 +15014,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // without aliasing `self.cur_module`.
         let module = Arc::clone(&self.cur_module);
         let bif = self.bif_table;
+        let code_load_epoch = Arc::clone(self.process.code_load_epoch());
         let x_regs = &mut self.process.x_regs;
         let fcalls = &mut self.process.fcalls;
         let allow_native_yield = self.preemptible;
@@ -15007,6 +15044,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     fcalls,
                     allow_native_yield,
                     Some(&module),
+                    &code_load_epoch,
                     // No ctx installed (non-scheduler path); never batches.
                     None,
                 )
@@ -20760,7 +20798,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let (module_present, target) = ctx
                 .module_table
                 .as_ref()
-                .map(|mt| resolve_export_call_cached(&self.cur_module, self.process.ip, mt, dest))
+                .map(|mt| {
+                    resolve_export_call_cached(
+                        &self.cur_module,
+                        self.process.ip,
+                        mt,
+                        self.process.code_load_epoch(),
+                        dest,
+                    )
+                })
                 .unwrap_or((false, None));
             let dispatched = if let Some((target_mod, entry_ip)) = target {
                 trace_dispatch(
@@ -20938,7 +20984,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .process
                 .module_table
                 .as_ref()
-                .map(|mt| resolve_export_call_cached(&self.cur_module, self.process.ip, mt, dest))
+                .map(|mt| {
+                    resolve_export_call_cached(
+                        &self.cur_module,
+                        self.process.ip,
+                        mt,
+                        self.process.code_load_epoch(),
+                        dest,
+                    )
+                })
                 .unwrap_or((false, None));
             let dispatched = if let Some((target_mod, entry_ip)) = target {
                 trace_dispatch(
@@ -21058,7 +21112,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let (module_present, target) = ctx
                 .module_table
                 .as_ref()
-                .map(|mt| resolve_export_call_cached(&self.cur_module, self.process.ip, mt, dest))
+                .map(|mt| {
+                    resolve_export_call_cached(
+                        &self.cur_module,
+                        self.process.ip,
+                        mt,
+                        self.process.code_load_epoch(),
+                        dest,
+                    )
+                })
                 .unwrap_or((false, None));
             let dispatched = if let Some((target_mod, entry_ip)) = target {
                 trace_dispatch(
@@ -21233,7 +21295,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .process
                 .module_table
                 .as_ref()
-                .map(|mt| resolve_export_call_cached(&self.cur_module, self.process.ip, mt, dest))
+                .map(|mt| {
+                    resolve_export_call_cached(
+                        &self.cur_module,
+                        self.process.ip,
+                        mt,
+                        self.process.code_load_epoch(),
+                        dest,
+                    )
+                })
                 .unwrap_or((false, None));
             let dispatched = if let Some((target_mod, entry_ip)) = target {
                 trace_dispatch(
@@ -26195,7 +26265,14 @@ pub fn call_function_with_policy<P: SchedulingPolicy>(
     args: &[Term],
     bif_table: &dreamvm_bif_erlang::BifTable,
 ) -> Result<Term, InterpError> {
-    call_function_inner::<P>(Arc::new(module.clone()), function, args, bif_table, None)
+    call_function_inner::<P>(
+        Arc::new(module.clone()),
+        function,
+        args,
+        bif_table,
+        None,
+        None,
+    )
 }
 
 /// Run a function by name and arity from an already-shared module `Arc`.
@@ -26215,7 +26292,29 @@ pub fn call_function_shared(
     args: &[Term],
     bif_table: &dreamvm_bif_erlang::BifTable,
 ) -> Result<Term, InterpError> {
-    call_function_inner::<LatencyPolicy>(module, function, args, bif_table, None)
+    call_function_inner::<LatencyPolicy>(module, function, args, bif_table, None, None)
+}
+
+/// Run a shared module while retaining an existing VM execution epoch.
+///
+/// The JIT uses this for interpreter re-entry so nested execution stays in the
+/// same invalidation domain as the generated code that requested the fallback.
+#[cfg(feature = "unsafe-jit")]
+pub fn call_function_shared_with_epoch(
+    module: Arc<DreamModule>,
+    function: AtomIndex,
+    args: &[Term],
+    bif_table: &dreamvm_bif_erlang::BifTable,
+    code_load_epoch: Arc<CodeLoadEpoch>,
+) -> Result<Term, InterpError> {
+    call_function_inner::<LatencyPolicy>(
+        module,
+        function,
+        args,
+        bif_table,
+        None,
+        Some(code_load_epoch),
+    )
 }
 
 /// Run a function by name and arity with a cross-module resolution table.
@@ -26248,6 +26347,7 @@ pub fn call_function_with_modules<P: SchedulingPolicy>(
         args,
         bif_table,
         Some(module_table),
+        None,
     )
 }
 
@@ -26264,6 +26364,7 @@ fn call_function_inner<P: SchedulingPolicy>(
     args: &[Term],
     bif_table: &dreamvm_bif_erlang::BifTable,
     module_table: Option<Arc<HashMap<AtomIndex, Arc<DreamModule>>>>,
+    code_load_epoch: Option<Arc<CodeLoadEpoch>>,
 ) -> Result<Term, InterpError> {
     let arity = args.len() as u32;
 
@@ -26289,6 +26390,7 @@ fn call_function_inner<P: SchedulingPolicy>(
     // populates `module_table` from a `ProcessBifCtx` (the scheduler path);
     // this entry has no ctx, so set it directly here.
     process.module_table = module_table;
+    process.code_load_epoch = code_load_epoch;
     // Pre-seed `dispatch_module` with the caller's Arc so `Dispatcher::new`
     // takes the `Some(saved)` path and reuses this Arc (a refcount bump)
     // instead of deep-cloning the whole module via `Arc::new(module.clone())`.
@@ -33131,6 +33233,7 @@ mod tests {
             _fcalls: &mut i32,
             _allow_native_yield: bool,
             _owned_module: Option<&Arc<DreamModule>>,
+            _code_load_epoch: &Arc<CodeLoadEpoch>,
             _fast_resume_ctx: Option<&ProcessBifCtx<'_>>,
         ) -> LeafJitOutcome {
             // Intercept only the uniquely-named test leaves; `NotCompiled` for

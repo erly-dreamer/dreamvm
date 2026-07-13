@@ -314,6 +314,10 @@ pub struct Environment {
     /// table and preserves the OTP code-index snapshot rule.
     pub module_generation: AtomicU64,
 
+    /// VM-owned invalidation generation for interpreter and JIT code caches.
+    /// Scheduler siblings and every process slot share this exact handle.
+    pub code_load_epoch: Arc<dreamvm_interp::CodeLoadEpoch>,
+
     /// On-demand code loading: the runtime module registry + search path (D1b).
     ///
     /// When a cross-module dispatch misses (the interpreter returns
@@ -654,6 +658,7 @@ impl Environment {
             ets_registry: Arc::new(RwLock::new(ets_registry)),
             modules: RwLock::new(ModuleRegistry::new(dispatch_table, export_registry)),
             module_generation: AtomicU64::new(0),
+            code_load_epoch: Arc::new(dreamvm_interp::CodeLoadEpoch::new()),
             code_server: Arc::new(Mutex::new(CodeServer::new())),
             code_path: Arc::new(RwLock::new(CodePath::new())),
             persistent_term_table: Arc::new(PtTable::new()),

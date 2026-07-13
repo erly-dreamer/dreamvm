@@ -1679,6 +1679,7 @@ impl Scheduler {
         self.env
             .module_generation
             .fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.env.code_load_epoch.bump();
         Ok(())
     }
 
@@ -1702,10 +1703,14 @@ impl Scheduler {
     /// argument.
     pub fn unregister_module(&mut self, module: &AtomIndex) {
         let mut guard = self.env.modules.write().unwrap();
+        let changed = guard.contains(module);
         guard.remove(module);
-        self.env
-            .module_generation
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        if changed {
+            self.env
+                .module_generation
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+            self.env.code_load_epoch.bump();
+        }
     }
 
     /// Snapshot of the current cross-module dispatch table.

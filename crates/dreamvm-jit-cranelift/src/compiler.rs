@@ -277,6 +277,9 @@ pub struct CompiledFunction {
     /// Continuation id metadata needed to materialize a parked typed native
     /// recursion state at an observability boundary.
     pub native_recursion_sites: Arc<[NativeRecursionSite]>,
+    /// VM epoch retained while generated cross-module guards can execute.
+    #[allow(dead_code)]
+    code_load_epoch: Option<Arc<dreamvm_interp::CodeLoadEpoch>>,
 }
 
 // SAFETY (unsafe-jit): code_ptr points to JIT'd code owned by the JITModule in
@@ -422,7 +425,7 @@ pub struct JitCache {
     /// Functions where compilation failed (interpreter-only fallback).
     pub interpreter_only: HashMap<CacheKey, ()>,
     /// Graveyard of DEMOTED (evicted) compiled functions, kept alive until the
-    /// next `code_load_epoch` clear (P1/P2 cross-module UAF guard).
+    /// next code-load epoch clear (cross-module UAF guard).
     ///
     /// A cross-module `CallExt` caller BAKES a callee's `FuncId` + its pinned
     /// literals' addresses into its machine code. The callee is a SHARED cache
@@ -504,7 +507,7 @@ impl JitCache {
 
     /// Drop every compiled entry and interpreter-only mark.
     ///
-    /// The leaf-JIT hook calls this when the global `code_load_epoch` has moved
+    /// The leaf-JIT hook calls this when its VM's code-load epoch has moved
     /// (a hot code reload happened): the cache is keyed by module NAME, which is
     /// generation-insensitive, so a stale compiled body would otherwise keep
     /// running after a reload -- a BEAM-compat violation. Both buckets are wiped:
@@ -701,7 +704,17 @@ impl JitCompiler {
         name: AtomIndex,
         arity: u32,
     ) -> Result<CompiledFunction, JitError> {
-        self.compile_function_with_ext(module, name, arity, &ExtView::new())
+        if self.poisoned {
+            return Err(JitError::CompilerPoisoned);
+        }
+        match self.compile_function_with_ext_inner(module, name, arity, &ExtView::new(), None) {
+            Ok(compiled) => Ok(compiled),
+            Err(JitError::FinalizePanicked { message }) => {
+                self.poisoned = true;
+                Err(JitError::FinalizePanicked { message })
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Compile one function, threading a cross-module `CallExt` target view.
@@ -727,11 +740,18 @@ impl JitCompiler {
         name: AtomIndex,
         arity: u32,
         ext_view: &ExtView,
+        code_load_epoch: &Arc<dreamvm_interp::CodeLoadEpoch>,
     ) -> Result<CompiledFunction, JitError> {
         if self.poisoned {
             return Err(JitError::CompilerPoisoned);
         }
-        match self.compile_function_with_ext_inner(module, name, arity, ext_view) {
+        match self.compile_function_with_ext_inner(
+            module,
+            name,
+            arity,
+            ext_view,
+            Some(code_load_epoch),
+        ) {
             Ok(compiled) => Ok(compiled),
             Err(JitError::FinalizePanicked { message }) => {
                 // The shared JITModule may now be in an inconsistent state.
@@ -804,6 +824,7 @@ impl JitCompiler {
         name: AtomIndex,
         arity: u32,
         ext_view: &ExtView,
+        code_load_epoch: Option<&Arc<dreamvm_interp::CodeLoadEpoch>>,
     ) -> Result<CompiledFunction, JitError> {
         let func_ir = module
             .functions
@@ -848,8 +869,8 @@ impl JitCompiler {
             ) && !is_static_append_call_ext(i)
                 && !is_never_returning_error_call(i)
         });
-        if head_has_ext {
-            match plan_ext_caller(instrs, ext_view, self.bif_table.as_ref()) {
+        if head_has_ext && let Some(code_load_epoch) = code_load_epoch {
+            match plan_ext_caller(instrs, ext_view, self.bif_table.as_ref(), code_load_epoch) {
                 ExtPlan::Reject => {} // fall through to the normal (rejecting) path
                 ExtPlan::Defer => return Err(JitError::ExtCallerDeferred),
                 ExtPlan::Admitted(ext) => {
@@ -859,8 +880,15 @@ impl JitCompiler {
                     // (empty for a pure-leaf ext caller; non-empty for a mixed head).
                     // `ext_caller = true` tolerates the head-level cross-module sites
                     // in the inlinability pre-scan (they lower via `ext`, not inline).
-                    let (native_map, owned_callees) = self
-                        .plan_local_natives(module, &func_ir, instrs, &label_map, ext_view, true)?;
+                    let (native_map, owned_callees) = self.plan_local_natives(
+                        module,
+                        &func_ir,
+                        instrs,
+                        &label_map,
+                        ext_view,
+                        Some(code_load_epoch),
+                        true,
+                    )?;
                     let mut compiled = compile_one_ext(
                         &mut self.jit_module,
                         module,
@@ -905,7 +933,7 @@ impl JitCompiler {
             // self-call). A pure self / mutual recursion has no call-outs and gets
             // `Some(empty)`.
             if let Some((call_out_map, mut call_out_callees)) =
-                self.plan_recursion_call_outs(module, &members, ext_view)?
+                self.plan_recursion_call_outs(module, &members, ext_view, code_load_epoch)?
             {
                 let mut compiled = compile_scc(
                     &mut self.jit_module,
@@ -930,8 +958,15 @@ impl JitCompiler {
         // `ext_caller = false`). Shared with the mixed-head ext path above.
         let label_map: HashMap<u32, &FunctionIr> =
             module.functions.iter().map(|f| (f.entry.0, f)).collect();
-        let (native_map, owned_callees) =
-            self.plan_local_natives(module, &func_ir, instrs, &label_map, ext_view, false)?;
+        let (native_map, owned_callees) = self.plan_local_natives(
+            module,
+            &func_ir,
+            instrs,
+            &label_map,
+            ext_view,
+            code_load_epoch,
+            false,
+        )?;
 
         let mut compiled = compile_one(
             &mut self.jit_module,
@@ -995,6 +1030,7 @@ impl JitCompiler {
         instrs: &[Instruction],
         label_map: &HashMap<u32, &FunctionIr>,
         ext_view: &ExtView,
+        code_load_epoch: Option<&Arc<dreamvm_interp::CodeLoadEpoch>>,
         ext_caller: bool,
     ) -> Result<(HashMap<u32, FuncId>, Vec<CompiledFunction>), JitError> {
         let mut native_map: HashMap<u32, FuncId> = HashMap::new();
@@ -1048,11 +1084,12 @@ impl JitCompiler {
                 let callee = *label_map.get(label_n).ok_or(JitError::UnsupportedOpcode {
                     name: "Call-unresolved-callee",
                 })?;
-                let compiled = self.compile_function_with_ext(
+                let compiled = self.compile_function_with_ext_inner(
                     module,
                     callee.name.clone(),
                     callee.arity,
                     ext_view,
+                    code_load_epoch,
                 )?;
                 native_map.insert(*label_n, compiled.func_id);
                 owned_callees.push(compiled);
@@ -1079,6 +1116,7 @@ impl JitCompiler {
         module: &DreamModule,
         members: &[SccMember],
         ext_view: &ExtView,
+        code_load_epoch: Option<&Arc<dreamvm_interp::CodeLoadEpoch>>,
     ) -> Result<Option<RecursionCallOutPlan>, JitError> {
         let member_labels: HashSet<u32> = members.iter().map(|m| m.func_ir.entry.0).collect();
         let label_map: HashMap<u32, &FunctionIr> =
@@ -1104,11 +1142,12 @@ impl JitCompiler {
             let Some(callee) = label_map.get(&label_n).copied() else {
                 return Ok(None); // unresolved local target -> no recursion mode
             };
-            let compiled = match self.compile_function_with_ext(
+            let compiled = match self.compile_function_with_ext_inner(
                 module,
                 callee.name.clone(),
                 callee.arity,
                 ext_view,
+                code_load_epoch,
             ) {
                 Ok(c) => c,
                 Err(_) => return Ok(None), // callee not JIT-compilable -> fall back
@@ -1565,6 +1604,8 @@ struct ExtCallCtx {
     fids: HashMap<CacheKey, FuncId>,
     raw_fixnum: HashMap<CacheKey, ExtRawFixnumOp>,
     epoch0: u64,
+    epoch_addr: usize,
+    epoch_owner: Arc<dreamvm_interp::CodeLoadEpoch>,
 }
 
 /// Byte offset of `JitFrame.fcalls`, for the S3b backedge reduction check to
@@ -3370,6 +3411,7 @@ fn compile_list_filter_rem_ne_zero(
         raw_ext_fixnum: None,
         native_resume_code_ptr: None,
         native_recursion_sites: Arc::from(Vec::<NativeRecursionSite>::new()),
+        code_load_epoch: None,
     })
 }
 
@@ -3451,6 +3493,7 @@ fn compile_process_one(
         raw_ext_fixnum: None,
         native_resume_code_ptr: None,
         native_recursion_sites: Arc::from(Vec::<NativeRecursionSite>::new()),
+        code_load_epoch: None,
     })
 }
 
@@ -3540,6 +3583,7 @@ fn compile_one_ext(
         raw_ext_fixnum: summarize_ext_raw_fixnum(instrs, bif_table),
         native_resume_code_ptr: None,
         native_recursion_sites: Arc::from(Vec::<NativeRecursionSite>::new()),
+        code_load_epoch: Some(Arc::clone(&ext.epoch_owner)),
     })
 }
 
@@ -3681,6 +3725,7 @@ fn compile_scc(
             raw_ext_fixnum: None,
             native_resume_code_ptr: None,
             native_recursion_sites: Arc::from(Vec::<NativeRecursionSite>::new()),
+            code_load_epoch: None,
         });
     }
     Ok(compiled)
@@ -3970,6 +4015,7 @@ fn compile_fused_non_tail_direct_scc(
             raw_ext_fixnum: None,
             native_resume_code_ptr: typed_hot_state.then_some(code_ptr),
             native_recursion_sites: Arc::from(state.native_recursion_sites),
+            code_load_epoch: None,
         });
     }
     Ok(compiled)
@@ -4073,6 +4119,7 @@ fn compile_fused_non_tail_shared_scc(
             } else {
                 Arc::from(Vec::<NativeRecursionSite>::new())
             },
+            code_load_epoch: None,
         });
     }
     Ok(compiled)
@@ -4220,6 +4267,7 @@ fn compile_fused_tail_scc(
             raw_ext_fixnum: None,
             native_resume_code_ptr: None,
             native_recursion_sites: Arc::from(Vec::<NativeRecursionSite>::new()),
+            code_load_epoch: None,
         });
     }
     Ok(compiled)
@@ -7861,7 +7909,7 @@ fn emit_instrs(
                     continue;
                 };
                 if let Some(raw) = ext.raw_fixnum.get(&key).copied() {
-                    emit_ext_epoch_guard(builder, ext.epoch0, deopt_block);
+                    emit_ext_epoch_guard(builder, ext.epoch_addr, ext.epoch0, deopt_block);
                     if charge {
                         charge_reductions(builder, frame_ptr, raw.reduction_cost);
                     }
@@ -7882,7 +7930,7 @@ fn emit_instrs(
                     block_terminated = false;
                     continue;
                 }
-                emit_ext_epoch_guard(builder, ext.epoch0, deopt_block);
+                emit_ext_epoch_guard(builder, ext.epoch_addr, ext.epoch0, deopt_block);
                 let fref = jit_module.declare_func_in_func(callee_fid, builder.func);
                 let call = builder.ins().call(fref, &[frame_ptr, ctx_ptr]);
                 let status = builder.inst_results(call)[0];
@@ -7920,7 +7968,7 @@ fn emit_instrs(
                     block_terminated = true;
                     continue;
                 };
-                emit_ext_epoch_guard(builder, ext.epoch0, deopt_block);
+                emit_ext_epoch_guard(builder, ext.epoch_addr, ext.epoch0, deopt_block);
                 let fref = jit_module.declare_func_in_func(callee_fid, builder.func);
                 let call = builder.ins().call(fref, &[frame_ptr, ctx_ptr]);
                 let status = builder.inst_results(call)[0];
@@ -8598,7 +8646,12 @@ enum ExtPlan {
 /// snapshotted from the live `code_load_epoch` (the value the hook synced its
 /// cache to before this compile), so the emitted guard deopts on any code load
 /// after compile time.
-fn plan_ext_caller(instrs: &[Instruction], ext_view: &ExtView, bif_table: &BifTable) -> ExtPlan {
+fn plan_ext_caller(
+    instrs: &[Instruction],
+    ext_view: &ExtView,
+    bif_table: &BifTable,
+    code_load_epoch: &Arc<dreamvm_interp::CodeLoadEpoch>,
+) -> ExtPlan {
     let mut fids: HashMap<CacheKey, FuncId> = HashMap::new();
     let mut raw_fixnum: HashMap<CacheKey, ExtRawFixnumOp> = HashMap::new();
     let mut deferred = false;
@@ -8643,7 +8696,9 @@ fn plan_ext_caller(instrs: &[Instruction], ext_view: &ExtView, bif_table: &BifTa
     ExtPlan::Admitted(ExtCallCtx {
         fids,
         raw_fixnum,
-        epoch0: dreamvm_interp::code_load_epoch(),
+        epoch0: code_load_epoch.load(),
+        epoch_addr: code_load_epoch.atomic_addr(),
+        epoch_owner: Arc::clone(code_load_epoch),
     })
 }
 
@@ -9319,9 +9374,9 @@ use call_shim;
 /// Emit the cross-module `CallExt` hot-swap epoch guard (P1), leaving the builder
 /// positioned on a fresh, sealed "epoch unchanged" block.
 ///
-/// Emits an INLINE SeqCst `atomic_load` of the process-global
-/// `dreamvm_interp::code_load_epoch` (its address, baked as an immediate, is
-/// stable -- the atomic is a process-lifetime `static`), compares to the
+/// Emits an inline SeqCst `atomic_load` of the owning VM's
+/// [`dreamvm_interp::CodeLoadEpoch`] (its address is baked as an immediate and
+/// retained by the JIT cache), compares to the
 /// compile-time snapshot `epoch0`, and branches to `deopt_block` when they differ
 /// -- so a hot code reload since compile time re-runs the region in the
 /// interpreter (which re-resolves the callee through the live `module_table`)
@@ -9334,7 +9389,7 @@ use call_shim;
 ///   - MEMORY ORDER: `atomic_load` is SeqCst, stronger than the Acquire
 ///     `code_load_epoch` used, and it creates happens-before edges Cranelift will
 ///     not reorder the guard across (the doc contract of the opcode). So observing
-///     the reload's Release `bump_code_load_epoch` here still implies the newly
+///     the reload's Release epoch bump here still implies the newly
 ///     installed `module_table` code is visible -- the exact pairing the shim's
 ///     opaque-call Acquire load gave.
 ///   - OBSERVATION BOUNDARY: the load is emitted PER `CallExt` SITE and reads the
@@ -9342,8 +9397,12 @@ use call_shim;
 ///     observed at the next external-call boundary -- OTP late-binding semantics,
 ///     unchanged from the per-site shim call. Pinned by
 ///     `tests/callext_epoch_guard.rs`.
-fn emit_ext_epoch_guard(builder: &mut FunctionBuilder<'_>, epoch0: u64, deopt_block: Block) {
-    let epoch_addr = dreamvm_interp::code_load_epoch_addr();
+fn emit_ext_epoch_guard(
+    builder: &mut FunctionBuilder<'_>,
+    epoch_addr: usize,
+    epoch0: u64,
+    deopt_block: Block,
+) {
     let addr = builder.ins().iconst(I64, epoch_addr as i64);
     let cur = builder
         .ins()
@@ -11846,12 +11905,11 @@ pub struct CraneliftLeafJit {
     /// paying the wasted native entry + guard + deopt on every call and just runs
     /// in the interpreter. Sound: the interpreter is always a correct executor.
     deopt_counts: std::cell::RefCell<HashMap<CacheKey, u32>>,
-    /// The global `dreamvm_interp::code_load_epoch` this cache is synced to. When
-    /// the global epoch has moved past it (a hot code reload), the whole cache is
-    /// STALE -- it is keyed by module NAME, which is generation-insensitive -- so
-    /// [`Self::sync_epoch`] drops it before serving a call. See
-    /// `docs/crates/dreamvm-jit-cranelift.md` (P0).
-    epoch: std::cell::Cell<u64>,
+    /// VM epoch retained by every cache generation whose generated guards embed
+    /// its atomic address. A scheduler thread normally serves one VM. If a test
+    /// or recreated runtime reuses the thread, an identity change clears the
+    /// cache before the old handle is released.
+    epoch: std::cell::RefCell<Option<(Arc<dreamvm_interp::CodeLoadEpoch>, u64)>>,
 }
 
 /// Calls before a leaf is JIT-compiled (the tiered "compile-on-Nth" threshold).
@@ -12082,6 +12140,7 @@ const NATIVE_RESUME_CONTINUATION_BURST: u32 = 512;
 #[inline]
 fn native_resume_world_quiet(
     fast_resume_ctx: Option<&dreamvm_interp::ProcessBifCtx<'_>>,
+    code_load_epoch: &dreamvm_interp::CodeLoadEpoch,
     continuation_slots: u32,
     epoch0: u64,
 ) -> bool {
@@ -12095,10 +12154,10 @@ fn native_resume_world_quiet(
     if native_stack_headroom_low() {
         return false;
     }
-    // Reload (constraint 3): a code load landing between refills bumps the global
+    // Reload (constraint 3): a code load landing between refills bumps this VM's
     // epoch; unwind so the region's stale cache is invalidated on the normal
     // path (where `sync_epoch` re-syncs it).
-    if dreamvm_interp::code_load_epoch() != epoch0 {
+    if code_load_epoch.load() != epoch0 {
         return false;
     }
     // ctx-reachable facts. A `None` ctx cannot confirm timers/wakes are quiet, so
@@ -12151,7 +12210,7 @@ impl CraneliftLeafJit {
             compiler: std::cell::RefCell::new(compiler),
             call_counts: std::cell::RefCell::new(HashMap::new()),
             deopt_counts: std::cell::RefCell::new(HashMap::new()),
-            epoch: std::cell::Cell::new(dreamvm_interp::code_load_epoch()),
+            epoch: std::cell::RefCell::new(None),
         })
     }
 
@@ -12162,7 +12221,7 @@ impl CraneliftLeafJit {
     /// compiled body would keep running -- OTP guarantees the next call runs the
     /// NEW code, so serving the old one is the BEAM-compat violation this closes.
     ///
-    /// Whole-cache clear rather than per-module: the GLOBAL epoch does not name
+    /// Whole-cache clear rather than per-module: the VM epoch does not name
     /// WHICH module changed, and code loads are rare, so recompiling hot leaves
     /// after one is cheap insurance against a wrong answer. The hotness / deopt
     /// counters are reset too so a reloaded function re-warms cleanly and a leaf
@@ -12173,13 +12232,18 @@ impl CraneliftLeafJit {
     /// The `code_load_epoch` read is Acquire and the bump is Release, so
     /// observing the new epoch here means the new module_table code is also
     /// visible: a recompile after the clear compiles the new code, never the old.
-    fn sync_epoch(&self) {
-        let global = dreamvm_interp::code_load_epoch();
-        if self.epoch.get() != global {
+    fn sync_epoch(&self, epoch: &Arc<dreamvm_interp::CodeLoadEpoch>) {
+        let current = epoch.load();
+        let synced = self
+            .epoch
+            .borrow()
+            .as_ref()
+            .is_some_and(|(owner, observed)| Arc::ptr_eq(owner, epoch) && *observed == current);
+        if !synced {
             self.cache.borrow_mut().clear();
             self.call_counts.borrow_mut().clear();
             self.deopt_counts.borrow_mut().clear();
-            self.epoch.set(global);
+            *self.epoch.borrow_mut() = Some((Arc::clone(epoch), current));
         }
     }
 }
@@ -12226,6 +12290,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         fcalls: &mut i32,
         allow_native_yield: bool,
         owned_module: Option<&Arc<DreamModule>>,
+        code_load_epoch: &Arc<dreamvm_interp::CodeLoadEpoch>,
         fast_resume_ctx: Option<&dreamvm_interp::ProcessBifCtx<'_>>,
     ) -> LeafJitOutcome {
         // Native-stack guard FIRST (before any work): a body-recursive callee
@@ -12244,7 +12309,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         // has landed since this cache was synced, drop the whole stale cache so a
         // reloaded module's next call recompiles the NEW code instead of running
         // the stale compiled body. See `Self::sync_epoch` (P0).
-        self.sync_epoch();
+        self.sync_epoch(code_load_epoch);
 
         // Resolve to a compiled code pointer, or a non-`Ran` outcome that leaves
         // the callee to the interpreter. `InterpreterOnly` vs `NotCompiled` is
@@ -12322,8 +12387,13 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                         })
                         .collect();
                     let mut compiler = self.compiler.borrow_mut();
-                    match compiler.compile_function_with_ext(module, func.clone(), arity, &ext_view)
-                    {
+                    match compiler.compile_function_with_ext(
+                        module,
+                        func.clone(),
+                        arity,
+                        &ext_view,
+                        code_load_epoch,
+                    ) {
                         Ok(compiled) => {
                             // A mutual-recursion compile also registers the SCC
                             // siblings under their own keys (each owns its literals),
@@ -12433,7 +12503,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 jit_recursion_burst()
             };
             let mut burst_fcalls = burst;
-            let mut outcome = execute_jit(
+            let mut outcome = execute_jit_in_epoch(
                 code_ptr,
                 func.clone(),
                 arity,
@@ -12448,6 +12518,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 allow_native_yield && native_resume_code_ptr.is_some(),
                 None,
                 None,
+                Some(code_load_epoch),
             );
             // R1b: attach this SCC's continuation-site metadata to the parked state
             // ONCE, here at the initial entry. The interpreter stores it on the
@@ -12472,15 +12543,16 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                     let mut cache = self.cache.borrow_mut();
                     demote_recursion_set(&mut cache, &module.name, func, arity, &scc_group);
                 }
-                return LeafJitOutcome::Ran(match owned_module {
-                    Some(owned) => call_function_shared(
-                        Arc::clone(owned),
-                        func.clone(),
-                        &saved_args,
-                        bif_table,
-                    ),
-                    None => call_function(module, func.clone(), &saved_args, bif_table),
-                });
+                let module = owned_module
+                    .map(Arc::clone)
+                    .unwrap_or_else(|| Arc::new(module.clone()));
+                return LeafJitOutcome::Ran(dreamvm_interp::call_function_shared_with_epoch(
+                    module,
+                    func.clone(),
+                    &saved_args,
+                    bif_table,
+                    Arc::clone(code_load_epoch),
+                ));
             }
 
             // Demotion: a NON-budget unwind (a specialisation miss / raise, so the
@@ -12533,12 +12605,12 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         // (which may exceed one slot's budget -- that is the point -- leaving
         // `*fcalls` negative, reset to `SLOT_BUDGET` at the next scheduler slot).
         let budget_before = *fcalls;
-        let epoch0 = dreamvm_interp::code_load_epoch();
+        let epoch0 = code_load_epoch.load();
         let mut total_consumed: i32 = 0;
         let mut continuation_slots = 0u32;
         let outcome = loop {
             let before = *fcalls;
-            let iter_outcome = execute_jit(
+            let iter_outcome = execute_jit_in_epoch(
                 code_ptr,
                 func.clone(),
                 arity,
@@ -12551,6 +12623,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 false,
                 None,
                 None,
+                Some(code_load_epoch),
             );
             total_consumed = total_consumed.saturating_add(before - *fcalls);
 
@@ -12558,7 +12631,12 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             // A deopt produces a non-Yielded outcome (Ran/NotCompiled), so the
             // loop breaks naturally without an explicit deopt check here.
             if matches!(iter_outcome, LeafJitOutcome::Yielded)
-                && native_resume_world_quiet(fast_resume_ctx, continuation_slots, epoch0)
+                && native_resume_world_quiet(
+                    fast_resume_ctx,
+                    code_load_epoch,
+                    continuation_slots,
+                    epoch0,
+                )
             {
                 continuation_slots += 1;
                 *fcalls = jit_recursion_burst();
@@ -12615,7 +12693,8 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             return LeafJitOutcome::NotCompiled;
         }
 
-        self.sync_epoch();
+        let code_load_epoch = Arc::clone(&proc_ctx.code_load_epoch);
+        self.sync_epoch(&code_load_epoch);
 
         if !process_jit_ops_enabled() {
             return self.try_call(
@@ -12627,6 +12706,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 fcalls,
                 allow_native_yield,
                 owned_module,
+                &code_load_epoch,
                 Some(&*proc_ctx),
             );
         }
@@ -12705,6 +12785,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                     fcalls,
                     false,
                     owned_module,
+                    &code_load_epoch,
                     Some(&*proc_ctx),
                 );
             }
@@ -12719,7 +12800,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         // that calls out and re-enters deeper than the cap defers to the interpreter.
         let _bounce = NativeBounceGuard::enter();
 
-        let outcome = execute_jit(
+        let outcome = execute_jit_in_epoch(
             code_ptr,
             func.clone(),
             arity,
@@ -12732,6 +12813,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             false,
             None,
             Some(proc_ctx),
+            Some(&code_load_epoch),
         );
 
         if LAST_RUN_DEOPTED.with(|d| d.get()) {
@@ -12752,9 +12834,10 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         bif_table: &BifTable,
         fcalls: &mut i32,
         allow_native_yield: bool,
+        code_load_epoch: &Arc<dreamvm_interp::CodeLoadEpoch>,
         fast_resume_ctx: Option<&dreamvm_interp::ProcessBifCtx<'_>>,
     ) -> LeafJitOutcome {
-        self.sync_epoch();
+        self.sync_epoch(code_load_epoch);
         let key = cache_key(&module.name, &state.function, state.arity);
         let (code_ptr, scc_group) = {
             let cache = self.cache.borrow();
@@ -12783,7 +12866,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         // (never snapshotted), so per-slot fairness is preserved. Total reduction
         // consumption is tracked and reported via *fcalls so
         // process_info(reductions) stays correct.
-        let epoch0 = dreamvm_interp::code_load_epoch();
+        let epoch0 = code_load_epoch.load();
         let initial_fcalls = *fcalls;
         let mut total_consumed: i32 = 0;
         let mut owned_state: Option<NativeRecursionYieldState> = None;
@@ -12798,7 +12881,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 jit_recursion_burst()
             };
             let mut burst_fcalls = burst.saturating_sub(1);
-            let outcome = execute_jit(
+            let outcome = execute_jit_in_epoch(
                 code_ptr,
                 resume_ref.function.clone(),
                 resume_ref.arity,
@@ -12814,6 +12897,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 allow_native_yield,
                 Some(resume_ref),
                 None,
+                Some(code_load_epoch),
             );
             let consumed = burst - burst_fcalls;
             total_consumed = total_consumed.saturating_add(consumed);
@@ -12860,7 +12944,12 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             // world_quiet` re-consults the burst cap, red zone, reload epoch, ctx
             // facts, and the scheduler probe on EVERY refill.
             if let LeafJitOutcome::NativeRecursionYield { state: ys, .. } = outcome {
-                if native_resume_world_quiet(fast_resume_ctx, continuation_slots, epoch0) {
+                if native_resume_world_quiet(
+                    fast_resume_ctx,
+                    code_load_epoch,
+                    continuation_slots,
+                    epoch0,
+                ) {
                     continuation_slots += 1;
                     owned_state = Some(ys);
                     *fcalls = jit_recursion_burst();
@@ -12976,6 +13065,44 @@ pub fn execute_jit(
     native_yield_allowed: bool,
     native_resume: Option<&NativeRecursionYieldState>,
     process_ctx: Option<&mut dreamvm_interp::ProcessBifCtx<'_>>,
+) -> LeafJitOutcome {
+    execute_jit_in_epoch(
+        code_ptr,
+        name,
+        arity,
+        module,
+        owned_module,
+        x_regs,
+        bif_table,
+        fcalls,
+        reinterpret_on_deopt,
+        native_yield_allowed,
+        native_resume,
+        process_ctx,
+        None,
+    )
+}
+
+#[cfg(feature = "unsafe-jit")]
+#[allow(
+    unsafe_code,
+    clippy::too_many_arguments,
+    clippy::not_unsafe_ptr_arg_deref
+)]
+fn execute_jit_in_epoch(
+    code_ptr: *const u8,
+    name: AtomIndex,
+    arity: u32,
+    module: &DreamModule,
+    owned_module: Option<&Arc<DreamModule>>,
+    x_regs: &mut [Term],
+    bif_table: &BifTable,
+    fcalls: &mut i32,
+    reinterpret_on_deopt: bool,
+    native_yield_allowed: bool,
+    native_resume: Option<&NativeRecursionYieldState>,
+    process_ctx: Option<&mut dreamvm_interp::ProcessBifCtx<'_>>,
+    code_load_epoch: Option<&Arc<dreamvm_interp::CodeLoadEpoch>>,
 ) -> LeafJitOutcome {
     // Frame-reuse (S7 live-path fix): the JIT runs DIRECTLY over the caller's
     // register file (`x_regs`), which already holds the args at `[0..arity]` and
@@ -13245,16 +13372,27 @@ pub fn execute_jit(
                 // The caller's shared module Arc makes the re-run a refcount bump
                 // instead of a full `DreamModule::clone` -- the per-level cost of
                 // the deep-recursion bounce (sieve).
-                LeafJitOutcome::Ran(call_function_shared(
-                    Arc::clone(owned),
-                    name,
-                    &saved_args,
-                    bif_table,
-                ))
+                LeafJitOutcome::Ran(match code_load_epoch {
+                    Some(epoch) => dreamvm_interp::call_function_shared_with_epoch(
+                        Arc::clone(owned),
+                        name,
+                        &saved_args,
+                        bif_table,
+                        Arc::clone(epoch),
+                    ),
+                    None => call_function_shared(Arc::clone(owned), name, &saved_args, bif_table),
+                })
             } else {
-                // Standalone / bench entry (no shared Arc): keep the deep-clone
-                // re-run. Cold -- off the recursion bounce.
-                LeafJitOutcome::Ran(call_function(module, name, &saved_args, bif_table))
+                LeafJitOutcome::Ran(match code_load_epoch {
+                    Some(epoch) => dreamvm_interp::call_function_shared_with_epoch(
+                        Arc::new(module.clone()),
+                        name,
+                        &saved_args,
+                        bif_table,
+                        Arc::clone(epoch),
+                    ),
+                    None => call_function(module, name, &saved_args, bif_table),
+                })
             }
         }
     };

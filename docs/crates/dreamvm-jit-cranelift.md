@@ -1,5 +1,18 @@
 # dreamvm-jit-cranelift
 
+## VM-owned invalidation
+
+The live JIT receives the running VM's `Arc<CodeLoadEpoch>` through the
+interpreter hook. A scheduler thread's cache retains that handle for as long as
+generated code can embed its atomic address. Reusing the thread for a different
+or recreated VM changes the handle identity and clears the cache before releasing
+the old epoch.
+
+Every cross-module native call loads the owning VM's epoch at the call site and
+deopts when it differs from the compile-time value. A load or purge in one VM
+therefore invalidates only that VM's cache and generated guards. Sibling
+schedulers share the epoch through their common scheduler environment.
+
 Status: ready
 Milestone: v0.4 (C1); **v0.7 -- Tier 2 type specialisation is the dispatch keystone** (ADR 0023)
 Layer: 8 (see `crates/xtask/src/main.rs::layer_map`)
@@ -287,9 +300,8 @@ code-load epoch (P1) and resolving the callee's compiled `FuncId` from a view of
 the hook's cache (P2). What lands:
 
 - **P1 epoch guard (`emit_ext_epoch_guard`).** At each `CallExt` site the codegen
-  calls `shim_code_load_epoch` (a genuine Rust Acquire load of the global
-  `code_load_epoch`, opaque to Cranelift so it cannot be reordered across the
-  call) and compares to `epoch0`, the epoch snapshotted at compile time. If it
+  emits an atomic load from the owning VM's `CodeLoadEpoch` and compares it to
+  `epoch0`, the epoch snapshotted at compile time. If it
   MOVED, the region DEOPTS; else it takes the native path. This closes the
   CONCURRENT mid-flight reload window the whole-cache P0 clear cannot cover (P0
   only fires at the next hook entry; a native caller already mid-region on another
@@ -564,8 +576,8 @@ reload path) found:
 
 **What the substrate provides (P0 landed; P1/P2 remain, in dependency order):**
 
-- **P0 -- cache-staleness gap CLOSED.** A global monotonic `code_load_epoch`
-  (`AtomicU64` in `dreamvm-interp`, `code_load_epoch()` / `bump_code_load_epoch()`)
+- **P0 -- cache-staleness gap CLOSED.** A VM-owned monotonic `CodeLoadEpoch`
+  (`AtomicU64` in `dreamvm-interp`, owned by the scheduler `Environment`)
   is bumped RELEASE-ordered AFTER the new code is installed at every module_table
   mutation choke point: the in-slot `splice_module_table` / `desplice_module_table`
   in `dreamvm-interp` (covering every `code:load_binary` / `load_file` /
@@ -574,13 +586,14 @@ reload path) found:
   `::remove` in `dreamvm-sched` (the slot-end `loaded_modules` / `deleted_modules`
   drain). The `CraneliftLeafJit` hook snapshots the epoch (`sync_epoch`, called
   first in `try_call`) and CLEARS its whole `JitCache` -- plus the hotness / deopt
-  counters -- when the global epoch has moved, so a reloaded module recompiles the
-  NEW code on its next call. Whole-cache clear (not per-module) because the global
+  counters -- when that VM's epoch has moved, so a reloaded module recompiles the
+  NEW code on its next call. Whole-cache clear (not per-module) because the VM
   epoch does not name which module changed and code loads are rare. The Acquire/
   Release pairing guarantees a hook that observes the new epoch also observes the
   installed new code.
-- **P1 -- per-call generation guard for the native caller.** With a global
-  `code_load_epoch` at a stable address, the caller snapshots the epoch at compile
+- **P1 -- per-call generation guard for the native caller.** The JIT cache retains
+  the owning `Arc<CodeLoadEpoch>`, so the caller can embed its stable atomic
+  address and snapshot the epoch at compile
   time and emits, at each `CallExt` site: `if code_load_epoch.load(Acquire) !=
   epoch0 { deopt }` else native-call the callee `FuncId`. Deopt re-resolves via
   the interpreter's current `module_table` -- matching OTP late-binding. The

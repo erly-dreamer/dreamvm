@@ -20,6 +20,15 @@ same typed handle to boot drivers. Sibling schedulers therefore share boot
 status without allowing independent VMs with overlapping pid spaces to share
 subscribers.
 
+## Shared code-load epoch
+
+`Environment` owns one `Arc<CodeLoadEpoch>` per VM. Sibling schedulers clone the
+same handle into `ProcessBifCtx`; independent and recreated environments start
+with distinct epochs at zero. `register_module` and `unregister_module` advance
+the epoch after swapping the authoritative dispatch snapshot. In-slot loading
+uses the same handle, so interpreter caches and generated JIT guards observe one
+VM-local invalidation stream.
+
 ## R6 parallel scaling -- v0.7 headline (co-equal with the JIT)
 
 > **v0.7 LANDED (2026-07-01) -- COMPUTE-parallel half done; SERVING half remains.**

@@ -2043,6 +2043,7 @@ fn s3b_self_tail_loop_yields_on_a_spent_budget() {
     let run = atom_table.intern("run").expect("intern run");
 
     let hook = dreamvm_jit_cranelift::leaf_jit_factory();
+    let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
     let mut x_regs = vec![Term::nil(); 1024];
 
     // Warm up past the hotness gate (cold calls return NotCompiled without running
@@ -2062,6 +2063,7 @@ fn s3b_self_tail_loop_yields_on_a_spent_budget() {
             &mut fcalls,
             false,
             None,
+            &epoch,
             None,
         ) {
             LeafJitOutcome::Yielded => {
@@ -2611,6 +2613,7 @@ fn deopt_backstop_demotes_a_persistently_deopting_leaf() {
     let add = atom_table.intern("add").expect("intern add");
 
     let hook = dreamvm_jit_cranelift::leaf_jit_factory();
+    let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
     let mut x_regs = vec![Term::nil(); 1024];
     let expected = Term::float(4.0);
 
@@ -2630,6 +2633,7 @@ fn deopt_backstop_demotes_a_persistently_deopting_leaf() {
             &mut fcalls,
             false,
             None,
+            &epoch,
             None,
         ) {
             LeafJitOutcome::InterpreterOnly => {

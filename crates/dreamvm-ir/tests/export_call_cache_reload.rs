@@ -11,7 +11,7 @@
 //!
 //! The cache stores only that entry offset plus the `(code-load epoch,
 //! module-table snapshot id)` it was resolved under. A reload of `xcache_target`
-//! bumps BOTH keys (a new dispatch-table `Arc` and `bump_code_load_epoch()` in
+//! changes BOTH keys (a new dispatch-table `Arc` and the owning VM's epoch in
 //! `ModuleRegistry::register`), so the stale entry must miss on either axis and
 //! re-resolution must serve the new generation's offset. This drives the public
 //! cache API with the real offsets a reload produces, against real fixtures
