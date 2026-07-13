@@ -227,6 +227,13 @@ This lets `System.cmd("mix", ...)`, Mix subprocess tasks, and dependencies find
 the same embedded application binary without requiring a system BEAM
 installation.
 
+The generated-application acceptance test also covers `mix cmd` and a function
+alias using `Mix.shell().cmd({program, args})` with no host tools on `PATH`.
+`mix cmd --shell` takes a different route through `System.shell`; it works when
+the application supplies an OS shell, while the nested bare `mix` still
+resolves to the generated binary. DREAM does not add a shell to the private
+tool directory.
+
 A custom Rust executable can opt into the same behavior. It configures its VM
 with `ChildCommandPolicy::current_executable()` and calls
 `dispatch_compat_tool_with_bundle()` before parsing its ordinary arguments.

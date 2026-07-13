@@ -73,13 +73,12 @@ fn write_alias_project(project: &Path) -> PathBuf {
     )
     """
 
-    {output, status} =
-      System.cmd("mix", ["run", "--no-start", "-e", expression],
+    status =
+      Mix.shell().cmd({"mix", ["run", "--no-start", "-e", expression]},
         env: [{"DREAM_ALIAS_PARENT_PID", System.pid()}],
         stderr_to_stdout: true
       )
 
-    IO.write(output)
     if status != 0, do: Mix.raise("child mix failed with status #{status}")
   end
 end
@@ -344,6 +343,54 @@ end
             .any(|line| line == "IEX_MIX_OK"),
         "generated iex -S mix did not run its Mix task:\n{}",
         String::from_utf8_lossy(&iex_mix.stdout)
+    );
+
+    // `mix cmd` uses Mix.shell().cmd with the executable-and-arguments form.
+    // The nested bare `mix` must resolve through the VM's private PATH even
+    // when the host PATH has no tools at all.
+    let direct_mix_cmd = generated_mix(&binary, &runtime, &empty_path)
+        .args(["cmd", "mix", "--version"])
+        .output()
+        .expect("run direct mix cmd child");
+    assert!(
+        direct_mix_cmd.status.success(),
+        "direct mix cmd child failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&direct_mix_cmd.stdout),
+        String::from_utf8_lossy(&direct_mix_cmd.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&direct_mix_cmd.stdout)
+            .lines()
+            .any(|line| line.starts_with("Mix ")),
+        "direct mix cmd did not reach bundled Mix:\n{}",
+        String::from_utf8_lossy(&direct_mix_cmd.stdout)
+    );
+
+    // `mix cmd --shell` is a different upstream path: System.shell first needs
+    // an OS shell, then that shell resolves `mix` through PATH. Supply only the
+    // platform shell outside DREAM's private tool directory. This keeps the
+    // runtime dependency explicit while proving the child Mix still comes
+    // from the generated application rather than a host Elixir installation.
+    let shell_path = runtime.join("shell-path");
+    std::fs::create_dir(&shell_path).expect("create shell-only host PATH");
+    std::os::unix::fs::symlink("/bin/sh", shell_path.join("sh"))
+        .expect("expose the platform shell");
+    let shell_mix_cmd = generated_mix(&binary, &runtime, &shell_path)
+        .args(["cmd", "--shell", "mix", "--version"])
+        .output()
+        .expect("run shell-mediated mix cmd child");
+    assert!(
+        shell_mix_cmd.status.success(),
+        "shell-mediated mix cmd child failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&shell_mix_cmd.stdout),
+        String::from_utf8_lossy(&shell_mix_cmd.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&shell_mix_cmd.stdout)
+            .lines()
+            .any(|line| line.starts_with("Mix ")),
+        "shell-mediated mix cmd did not reach bundled Mix:\n{}",
+        String::from_utf8_lossy(&shell_mix_cmd.stdout)
     );
 
     let alias_project = runtime.join("alias-project");

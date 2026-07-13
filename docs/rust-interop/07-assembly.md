@@ -152,10 +152,12 @@ language tool therefore return to the same application binary even when only
 that one file was distributed. This uses a private temporary link directory;
 an explicitly empty BEAM environment gets a private `PATH` containing only
 DREAM's compatibility commands.
-Acceptance coverage exercises both a custom Mix alias that starts a second
-`mix` OS process and Mix's partitioned dependency compiler, with the host tool
-path removed. Child standard input, output, exit status, and executable
-discovery all stay inside the assembled application.
+Acceptance coverage exercises direct `mix cmd`, a function alias that starts a
+second `mix` OS process through `Mix.shell().cmd`, and Mix's partitioned
+dependency compiler with the host tool path removed. The `mix cmd --shell`
+case is covered separately with only the platform shell supplied outside
+DREAM's private tool directory. Child standard input, output, exit status, and
+executable discovery stay inside the assembled application.
 
 This routing covers DREAM's BEAM tool entry points. A Mix task or alias that
 starts another program, such as `git`, `make`, or an application-specific port
