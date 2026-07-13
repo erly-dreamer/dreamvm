@@ -159,7 +159,7 @@
 //!   prior `cargo build --release -p dreamvm-cli`. Options: `--prefix <DIR>`
 //!   (default `~/.local/share/dream`) and `--vsn <VERSION>` (default from
 //!   workspace `Cargo.toml`). See `scripts/epmd_shim.sh` and
-//!   `docs/crates/dreamvm-cli.md` for the FHS layout decision.
+//!   `docs/install.md` for the OTP-style release-tree workflow.
 
 use std::collections::{HashMap, HashSet};
 use std::process::{self, Command};

@@ -10535,7 +10535,7 @@ static OOM_DUMP_FORMAT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU
 /// toolchain that has `#![feature(alloc_error_hook)]` available (nightly, or
 /// stable once the feature lands).
 ///
-/// See `docs/crates/dreamvm-cli.md` "Deferred" for the recorded gap.
+/// See `docs/process/backlog.md` (`OOM`) for the recorded gap.
 fn install_oom_hook(
     path: Option<&std::path::Path>,
     dump_seconds: Option<u64>,

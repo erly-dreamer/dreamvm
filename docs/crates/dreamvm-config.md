@@ -183,7 +183,8 @@ remain supported for OTP-release compatibility and are parsed here too.
   env > `[dist] epmd_mode` file > default `Auto`. `Auto` mirrors OTP `erl`'s
   first-node-starts-epmd behaviour (embed when no external EPMD answers the
   address, else use it). The daemon (`dreamvm-cli`) owns the embed; this crate
-  only resolves the knob. See `docs/crates/dreamvm-cli.md` (## Embedded EPMD).
+  only resolves the knob. See `docs/crates/dreamvm-cli.md` (## Daemon and node
+  lifecycle).
 - `[cluster] seed_nodes` (C9): the node-name list the daemon dials on boot and
   reconnects to on drop, parsed into `VmConfig::cluster.seed_nodes`
   (`Vec<String>`). File-only (a deployment-topology concern, like the code
