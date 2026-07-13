@@ -28,7 +28,7 @@
 //! read the seq_trace token ATTACHED to the delivered message (the state the
 //! interpreter's `remove_message` reads to reset / install on receive). The OTP
 //! observable is the same reset/install regardless of scheduler placement, pinned
-//! by the `dream escript` `dream_seq_trace_send_reset_diff` differential.
+//! by the `dreamvm escript` `dream_seq_trace_send_reset_diff` differential.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

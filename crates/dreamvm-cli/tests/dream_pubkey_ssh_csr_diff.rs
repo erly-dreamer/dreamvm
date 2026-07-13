@@ -1,4 +1,4 @@
-//! `dream escript` differential sweep: `ssh_file` SSH key parse/encode +
+//! `dreamvm escript` differential sweep: `ssh_file` SSH key parse/encode +
 //! `CertificationRequest` DER round-trip + remaining `pkix_*` surface edges
 //! -- DREAM vs OTP 29.0.1.
 //!

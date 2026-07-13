@@ -34,7 +34,7 @@
 //! This probe boots the kernel (so `file_server_2` is registered by
 //! `kernel_sup` and serves `{open, ...}` -> a device pid), wires `-home` so
 //! `init:get_argument(home)` finds `.hosts.erlang`, and asserts the parsed host
-//! list -- the same end-to-end path a real `dream` daemon takes.
+//! list -- the same end-to-end path a real `dreamvm` daemon takes.
 //!
 //! Previously `#[ignore]`d as "blocked on file_server_2": the kernel boot path
 //! that registers `file_server_2` + serves the `{open, ...}` device is now in

@@ -109,7 +109,7 @@ fn run_dialyzer_indent(
     plt: &Path,
     default_indent: bool,
 ) -> (String, i32) {
-    // DREAM is invoked as `dream dialyzer ...` (the subcommand); OTP's own
+    // DREAM is invoked as `dreamvm dialyzer ...` (the subcommand); OTP's own
     // `dialyzer` binary IS dialyzer, so it takes no leading subcommand arg.
     if subcommand {
         cmd.arg("dialyzer");

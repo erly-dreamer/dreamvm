@@ -1,7 +1,7 @@
 //! End-to-end differential test for the `application` start-type *node-down*
 //! observable: when a `permanent` (or `transient`-abnormal) application's top
 //! process exits and the OTP `application_controller` decides the node must
-//! terminate, the OS exit code of the `dream escript` subprocess must match
+//! terminate, the OS exit code of the `dreamvm escript` subprocess must match
 //! OTP-29's own `escript` (ADR 0008, ADR 0012: DREAM runs OTP's real AC).
 //!
 //! ## What this closes (and why the in-process crash matrix is not enough)
@@ -16,7 +16,7 @@
 //! OTP's contract: when the kernel pid (`application_controller`) terminates
 //! abnormally because a non-`temporary` app crashed, the emulator halts with OS
 //! exit code **1** (the "Kernel pid terminated" path). DREAM must produce the
-//! same code from a real `dream escript` subprocess, not the generic
+//! same code from a real `dreamvm escript` subprocess, not the generic
 //! boot-load-error code.
 //!
 //! ## OTP source
@@ -30,7 +30,7 @@
 //!
 //! ## Discipline
 //!
-//! Each scenario runs in a SEPARATE bounded `dream escript` / OTP `escript`
+//! Each scenario runs in a SEPARATE bounded `dreamvm escript` / OTP `escript`
 //! subprocess. The crash app's top process is a bare `spawn_link`ed process
 //! that `exit/1`s after a short delay (NOT a supervisor: `exit(Sup, normal)`
 //! from an unlinked peer is a no-op for a trapping supervisor and would never
@@ -83,7 +83,7 @@ fn run_dream_escript(otp_root: &Path, script: &Path) -> Run {
         .env("DREAM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .output()
-        .expect("spawn dream escript");
+        .expect("spawn dreamvm escript");
     Run {
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&out.stderr).into_owned(),

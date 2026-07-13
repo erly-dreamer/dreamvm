@@ -1,12 +1,12 @@
 //! Default-dist `peer:start_link/1` boot-concurrency (peer gap #2).
 //!
-//! A `dream` node must be able to start a DEFAULT-DISTRIBUTION peer child --
+//! A `dreamvm` node must be able to start a DEFAULT-DISTRIBUTION peer child --
 //! `peer:start_link(#{name => ..., host => ..., args => ["-setcookie", C]})` --
 //! and have that child connect BACK to the origin over Erlang distribution.
 //!
 //! # The bug this guards (boot sequencing)
 //!
-//! A default-dist peer child (no `connection` option) re-execs the `dream`
+//! A default-dist peer child (no `connection` option) re-execs the `dreamvm`
 //! binary with `-user peer -origin <Base64OriginPid> -detached`. The child's
 //! `peer:start/0` runs as the `user` process and, in its dist branch, makes a
 //! SYNCHRONOUS `gen_server:call(OriginProcess, {starting, node()})` whose reply
@@ -25,7 +25,7 @@
 //!
 //! # What this proves (when green)
 //!
-//! One `dream` daemon (the origin) runs a test-compiled driver that calls
+//! One `dreamvm` daemon (the origin) runs a test-compiled driver that calls
 //! `peer:start_link/1` for a default-dist child and reports whether the child
 //! connected back: the call returns `{ok, Pid, Node}` and the origin's
 //! `erlang:nodes()` then lists the child node. This is what OTP 29.0.1 does for

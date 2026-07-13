@@ -97,7 +97,7 @@ Per ADR 0020 perf is a REPORT, so it does not gate the milestone.
 
 ### Resilience + correctness
 
-`dream escript` O(n^2)-HAMT-copy host-OOM fix; Rust-substrate OOM safety
+`dreamvm escript` O(n^2)-HAMT-copy host-OOM fix; Rust-substrate OOM safety
 bounds; `code:delete`/`code:purge` dispatch invalidation; `zlib:deflateParams`
 via necessary-FFI (ADR 0021); SSL compat gaps (close/2, certs_keys, active-N
 passive, transport_accept timeout); native `file:consult`/`path_consult` +

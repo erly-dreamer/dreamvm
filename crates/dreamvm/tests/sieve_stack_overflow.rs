@@ -1,5 +1,5 @@
 //! Regression: deep body-recursion under the live leaf JIT, driven through the
-//! scheduler (the `dream run` path), must not overflow the native machine stack
+//! scheduler (the `dreamvm run` path), must not overflow the native machine stack
 //! (a crash on VALID input `resilience.md` rules out).
 //!
 //! `sieve:run/1` is `[P | sieve([X || X <- Rest, X rem P =/= 0])]` -- a non-tail
@@ -8,7 +8,7 @@
 //! scheduler each BEAM level bounces `execute_jit -> call_function ->
 //! dispatch_loop -> run_slot -> try_jit_local_leaf -> execute_jit` on the MACHINE
 //! stack with no depth bound, so `sieve:run(N)` for a few-thousand-prime N
-//! overflows the thread stack -- observed on the `dream run` path between N=9500
+//! overflows the thread stack -- observed on the `dreamvm run` path between N=9500
 //! (safe) and N=10000 (abort). The `JIT_STACK_RED_ZONE` guard (in
 //! dreamvm-jit-cranelift) defers the callee to the interpreter -- which carries
 //! the recursion on its heap-allocated `call_stack`, no machine-stack growth,
@@ -87,7 +87,7 @@ fn sieve_n() -> i64 {
         .unwrap_or(30_000)
 }
 
-/// The run thread's stack: 8 MiB, matching the `dream run` main thread where the
+/// The run thread's stack: 8 MiB, matching the `dreamvm run` main thread where the
 /// crash was first observed. `run_entry` runs inline here, so this IS the bound
 /// the native bounce overflows pre-fix. Comfortably larger than the
 /// `JIT_STACK_RED_ZONE` (512 KiB) plus the interpreter tail the guard falls back

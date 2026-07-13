@@ -5,7 +5,7 @@
 //! the term / ETF / select / match-spec machinery. There are no Rust dets BIFs;
 //! any divergence in the advanced surface therefore routes into the DREAM
 //! file-I/O / BIF / interp / ETS layer -- never into `dets.beam`. This test
-//! drives the whole stack end-to-end through `dream escript` (the real bytecode
+//! drives the whole stack end-to-end through `dreamvm escript` (the real bytecode
 //! path: `dets:open_file/2` -> `dets_server` under `kernel_safe_sup` -> file
 //! ops) and asserts DREAM's printed result for each probe is byte-identical to
 //! OTP 29.0.1's `escript` on the same driver.
@@ -322,7 +322,7 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
 }
 
 /// Every advanced dets operation in the driver produces a byte-identical result
-/// on DREAM (`dream escript` -- real `dets.beam` over DREAM's `prim_file` + ETS +
+/// on DREAM (`dreamvm escript` -- real `dets.beam` over DREAM's `prim_file` + ETS +
 /// match-spec machinery) and OTP 29.0.1 (`escript`). OTP runs live as a sanity
 /// gate; a baseline drift fails loudly rather than silently re-pinning.
 ///

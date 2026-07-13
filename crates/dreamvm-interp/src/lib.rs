@@ -3678,7 +3678,7 @@ fn dispatch_init<P: SchedulingPolicy>(
         // which sends `{started, node()}` to the origin control process -- the
         // signal that makes `peer:start/1` return `{ok, Pid, NodeName}`.
         //
-        // With the gate ARMED (interactive `dream erl` + `$HOME/.erlang`),
+        // With the gate ARMED (interactive `dreamvm erl` + `$HOME/.erlang`),
         // mirror OTP's `init` boot-status. While boot is in progress
         // (erlangrc not yet finished) subscribe the caller and answer `ok`, so
         // `shell:server/1` falls through to `init:wait_until_started/0` and
@@ -28381,7 +28381,7 @@ fn build_stacktrace_term(
 /// Rewrite the DREAM boot-driver tail of a freshly-built stacktrace into the
 /// OTP `init` boot chain.
 ///
-/// A process rooted at the DREAM boot driver (`dream escript`, `dream erl
+/// A process rooted at the DREAM boot driver (`dreamvm escript`, `dreamvm erl
 /// -eval`, `-run`/`-s`) bottoms its call stack out in
 /// `dreamvm_boot_driver:handle_apply/3` then `dreamvm_boot_driver:eval_script/1`
 /// -- DREAM's analogue of OTP's `init:do_boot/3 -> start_em/1 -> start_it/1`

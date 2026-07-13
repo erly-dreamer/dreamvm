@@ -53,7 +53,7 @@ fn mint_self_signed(dir: &Path) -> (PathBuf, PathBuf) {
     let mut params = CertificateParams::new(vec!["localhost".to_owned()]).expect("params");
     params
         .distinguished_name
-        .push(DnType::CommonName, "dream ssl bufopts parity probe");
+        .push(DnType::CommonName, "dreamvm ssl bufopts parity probe");
     params
         .subject_alt_names
         .push(SanType::IpAddress("127.0.0.1".parse().expect("valid ip")));
@@ -142,7 +142,7 @@ fn run_both(otp_root: &Path, script: &Path, cert: &Path, key: &Path) -> (String,
         .env("DREAM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .output()
-        .expect("spawn dream escript");
+        .expect("spawn dreamvm escript");
     (
         String::from_utf8_lossy(&otp_out.stdout).into_owned(),
         String::from_utf8_lossy(&dream_out.stdout).into_owned(),

@@ -1,8 +1,8 @@
-//! Differential test for the `dream run` result printer vs OTP 29.0.1.
+//! Differential test for the `dreamvm run` result printer vs OTP 29.0.1.
 //!
 //! ## The gap this locks down
 //!
-//! `dream run <mod> <mfa>` prints the returned term. It used to route through
+//! `dreamvm run <mod> <mfa>` prints the returned term. It used to route through
 //! `dreamvm_term`'s flat `Display`, which is byte-faithful to OTP's `~p` term
 //! *grammar* but always single-line. Bare
 //! `erl -noshell -eval 'io:format("~p~n",[T])'` runs the term through
@@ -12,8 +12,8 @@
 //!
 //! The result printer now formats the term through the VM's own real
 //! `io_lib:format("~p~n", [Result])` (the same OTP `io_lib_pretty.beam` bytecode
-//! `dream escript` drives, proven byte-faithful by
-//! `dream_io_lib_pretty_wrap_diff.rs`). This battery proves `dream run` stdout
+//! `dreamvm escript` drives, proven byte-faithful by
+//! `dream_io_lib_pretty_wrap_diff.rs`). This battery proves `dreamvm run` stdout
 //! is now byte-identical to `erl` across the wrapping cases -- wide lists /
 //! tuples / maps, nested structures, stacktrace-shaped terms, improper tails,
 //! printable binaries -- while small terms stay on one line unchanged.
@@ -100,7 +100,7 @@ const CASES: &[&str] = &[
     "empty_containers",
 ];
 
-/// `dream run` renders every result byte-identically to
+/// `dreamvm run` renders every result byte-identically to
 /// `erl -noshell -eval 'io:format("~p~n",[run_pretty_probe:F()])'`, wrapping wide
 /// terms via the real `io_lib_pretty` and keeping small terms on one line.
 #[test]
@@ -146,7 +146,7 @@ fn dream_run_result_pretty_print_matches_otp() {
             .expect("spawn erl oracle");
         let otp_out = String::from_utf8_lossy(&otp.stdout).into_owned();
 
-        // DREAM: `dream run <beam> run_pretty_probe:<case>/0`.
+        // DREAM: `dreamvm run <beam> run_pretty_probe:<case>/0`.
         let dream = Command::new(dream_bin())
             .current_dir(&dir)
             .args([
@@ -156,12 +156,12 @@ fn dream_run_result_pretty_print_matches_otp() {
             ])
             .env("RUST_LOG", "off")
             .output()
-            .expect("spawn dream run");
+            .expect("spawn dreamvm run");
         let dream_out = String::from_utf8_lossy(&dream.stdout).into_owned();
 
         assert_eq!(
             dream_out, otp_out,
-            "case {case}: `dream run` result pretty-print diverged from OTP 29.0.1\n\
+            "case {case}: `dreamvm run` result pretty-print diverged from OTP 29.0.1\n\
              DREAM:\n{dream_out}\n--- OTP:\n{otp_out}"
         );
     }

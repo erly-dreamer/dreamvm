@@ -1,6 +1,6 @@
 //! BEAM-triggered outbound distribution connect (peer gap #1, leg A).
 //!
-//! A `dream` daemon must be able to DIAL another node from INSIDE the VM:
+//! A `dreamvm` daemon must be able to DIAL another node from INSIDE the VM:
 //! `net_kernel:connect_node/1` and `net_adm:ping/1` (and the implicit
 //! auto-connect a `gen:call` to a remote registered name performs) must
 //! establish the dist link, not just ride one the Rust-side seed dial already

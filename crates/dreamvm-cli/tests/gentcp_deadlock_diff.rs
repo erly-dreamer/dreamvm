@@ -2,7 +2,7 @@
 //!
 //! DREAM's `gen_tcp` traps (`send`/`recv`/`accept`/`connect`) run through the
 //! boot-eval driver (`dreamvm-sched` `controllers::boot_executor::drive_until_exit`)
-//! when they are issued from an `escript` `main/1` (or `dream erl -noshell
+//! when they are issued from an `escript` `main/1` (or `dreamvm erl -noshell
 //! -eval/-run/-s`). On a multi-core host the node boots `+S N` (N>1), and on
 //! `Drained` that driver used to take a blind `std::thread::sleep(10 ms)` poll
 //! that was deaf to the `socket_delivery_notify` / trap-completion wake `trap_io`
@@ -12,14 +12,14 @@
 //! run doc's networking parity finding #1: "stalls at the 52nd packet").
 //!
 //! The bug is NOT in the socket layer (`socket_recv_framed` frames + refills
-//! correctly), NOT in `park_for_io` (the daemon serving path and `dream run`
+//! correctly), NOT in `park_for_io` (the daemon serving path and `dreamvm run`
 //! wake promptly), and NOT a hang -- it is the boot-eval idle poll ignoring the
 //! wake. OTP streams the same workload in milliseconds.
 //!
 //! This test streams a bounded one-directional `{packet, 4}` flow in-VM (a
 //! spawned client -> a `gen_tcp:recv` server) under a short internal guard, then
 //! prints `{ok, Crc}` on success or `stall` if the guard fires first. It runs
-//! the SAME escript under OTP 29.0.1 (`escript`) and under `dream escript`, and
+//! the SAME escript under OTP 29.0.1 (`escript`) and under `dreamvm escript`, and
 //! asserts the two agree. Under the bug DREAM prints `stall` (the stream did not
 //! finish within the guard) while OTP prints `{ok, Crc}` -- so the assert fails
 //! loudly on regression and the crc double-checks byte-fidelity when it passes.

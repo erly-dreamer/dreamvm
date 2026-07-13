@@ -113,7 +113,7 @@ distinct follow-up. Bounded escapes (`label`, seq_trace token) are minor.
 
 ## Proof
 
-### RSS -- `dream escript`, `{mode,list}` recv loop, GC each round, 128 KiB payload
+### RSS -- `dreamvm escript`, `{mode,list}` recv loop, GC each round, 128 KiB payload
 
 | path | mid->end growth BEFORE | mid->end growth AFTER | binary control |
 | --- | --- | --- | --- |

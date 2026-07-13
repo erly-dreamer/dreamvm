@@ -11,7 +11,7 @@
 //! level. A drifting frame header, dictionary, or level default would surface
 //! as a compressed-SHA mismatch even when the round-trip still succeeds.
 //!
-//! The battery runs identically under OTP escript and `dream escript`; the
+//! The battery runs identically under OTP escript and `dreamvm escript`; the
 //! `tag|value` projection must match line-for-line.
 
 mod support;

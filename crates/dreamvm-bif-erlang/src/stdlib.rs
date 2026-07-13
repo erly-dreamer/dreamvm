@@ -1958,7 +1958,7 @@ pub(crate) fn mint_local_ref() -> erly_symbols::Ref {
 // greppable, and catchable. The bodies MUST NOT panic: `BifTable::dispatch`
 // runs the registry shim, which does not `catch_unwind` (only the pool
 // wrapper does), so a panic here takes down the scheduler thread and the
-// whole VM. That was a live crash: `put(foo, bar).` in the dream erl REPL
+// whole VM. That was a live crash: `put(foo, bar).` in the dreamvm erl REPL
 // produced a crashdump.
 // ---------------------------------------------------------------------------
 
@@ -9722,7 +9722,7 @@ mod phase4_iter_tests {
         // call into the BIF table (the dynamic-apply sites do today) must
         // get a catchable typed error -- BifTable::dispatch runs the shim
         // WITHOUT catch_unwind, so a panicking body kills the scheduler
-        // thread and the VM. `put(foo, bar).` in the dream erl REPL was
+        // thread and the VM. `put(foo, bar).` in the dreamvm erl REPL was
         // exactly that crash before these bodies stopped panicking.
         let k = atom("k");
         let v = atom("v");

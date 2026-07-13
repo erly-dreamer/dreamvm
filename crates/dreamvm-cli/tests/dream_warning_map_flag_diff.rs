@@ -18,7 +18,7 @@
 //! knob"): a user can call `error_logger:warning_map/0` directly, and
 //! `error_logger:maybe_map_warnings/3` consults it to remap warning reports to
 //! `error`/`info`. DREAM hardcoded `warning` in every configuration, so
-//! `dream erl +W e` diverged from C BEAM. This test captures DREAM's
+//! `dreamvm erl +W e` diverged from C BEAM. This test captures DREAM's
 //! `error_logger:warning_map/0` under each `+W` mode and asserts it matches
 //! OTP-29 on the same invocation.
 
@@ -61,7 +61,7 @@ fn run_otp(otp_root: &Path, w_mode: Option<&str>) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-/// Trimmed stdout of `dream erl [+W <mode>] -noshell -eval <WARN_PROBE>`.
+/// Trimmed stdout of `dreamvm erl [+W <mode>] -noshell -eval <WARN_PROBE>`.
 fn run_dream(otp_root: &Path, w_mode: Option<&str>) -> String {
     let mut cmd = Command::new(dream_bin());
     cmd.arg("erl");
@@ -75,7 +75,7 @@ fn run_dream(otp_root: &Path, w_mode: Option<&str>) -> String {
         .env("DREAM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .output()
-        .expect("spawn dream erl");
+        .expect("spawn dreamvm erl");
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 

@@ -65,7 +65,7 @@ allocator-backed, `set_current_arena`/region-install compile out.
 
 `crates/dreamvm-cli/tests/dream_inet_http_active_diff.rs::
 active_http_delivery_matches_otp` (new). Drives active `{packet, http}` and
-`{packet, http_bin}` through `dream escript` and OTP `escript`, collecting the
+`{packet, http_bin}` through `dreamvm escript` and OTP `escript`, collecting the
 delivered `Parsed` terms (socket handle stripped) and `~w`-formatting them, then
 byte-compares. Four probes: request line with abs_path + query, a known header
 (`Host`, FieldNum 14), an unknown header (FieldNum 0), end-of-headers; a status

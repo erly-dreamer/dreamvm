@@ -1,6 +1,6 @@
 //! Differential test (CB-3): the `elixir`/`iex` launchers must translate the
 //! `bin/elixir` distribution switches (`--name`/`--sname`/`--cookie`) into erl
-//! flags BEFORE `-extra`, so `dream elixir --name X` starts a *distributed*
+//! flags BEFORE `-extra`, so `dreamvm elixir --name X` starts a *distributed*
 //! node -- the Phoenix/Elixir clustering contract.
 //!
 //! The bug: DREAM's `elixir_erl_flags` put ALL user args after `-extra`, so
@@ -113,7 +113,7 @@ fn elixir_name_flag_starts_distributed_node() {
     );
     assert!(
         !run.timed_out,
-        "dream elixir --name timed out; stderr:\n{}",
+        "dreamvm elixir --name timed out; stderr:\n{}",
         run.stderr
     );
     let line = dist_line(&run.stdout).unwrap_or_else(|| {
@@ -155,7 +155,7 @@ fn elixir_sname_flag_starts_distributed_node() {
     );
     assert!(
         !run.timed_out,
-        "dream elixir --sname timed out; stderr:\n{}",
+        "dreamvm elixir --sname timed out; stderr:\n{}",
         run.stderr
     );
     let line = dist_line(&run.stdout).unwrap_or_else(|| {
@@ -186,7 +186,7 @@ fn elixir_cookie_only_stays_nonode_nohost() {
     let run = dream_elixir(&otp_root, &["--cookie", "dreamck", "-e", DIST_EVAL]);
     assert!(
         !run.timed_out,
-        "dream elixir timed out; stderr:\n{}",
+        "dreamvm elixir timed out; stderr:\n{}",
         run.stderr
     );
     let line = dist_line(&run.stdout).unwrap_or_else(|| {
@@ -235,7 +235,7 @@ fn iex_sname_flag_starts_distributed_node() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn dream iex");
+        .expect("spawn dreamvm iex");
     child
         .stdin
         .take()
@@ -260,7 +260,10 @@ fn iex_sname_flag_starts_distributed_node() {
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
 
-    assert!(!timed_out, "dream iex --sname timed out; stderr:\n{stderr}");
+    assert!(
+        !timed_out,
+        "dreamvm iex --sname timed out; stderr:\n{stderr}"
+    );
     let line = dist_line(&stdout)
         .unwrap_or_else(|| panic!("no DIST line in stdout.\nstdout:\n{stdout}\nstderr:\n{stderr}"));
     assert!(
@@ -293,7 +296,7 @@ fn elixir_erl_options_env_is_spliced_into_erl_flags() {
     let run = run_bounded(cmd, Duration::from_secs(40));
     assert!(
         !run.timed_out,
-        "dream elixir with $ELIXIR_ERL_OPTIONS timed out; stderr:\n{}",
+        "dreamvm elixir with $ELIXIR_ERL_OPTIONS timed out; stderr:\n{}",
         run.stderr
     );
     let line = dist_line(&run.stdout).unwrap_or_else(|| {

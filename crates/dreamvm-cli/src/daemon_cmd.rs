@@ -81,7 +81,7 @@ use crate::{EXIT_LOAD_ERROR, EXIT_SUCCESS, EXIT_USAGE};
 /// and reaps them after an idle timeout, so an idle node holds none of these.
 const BLOCKING_POOL_SIZE: usize = 512;
 
-/// True when this process is an interactive-shell boot (`dream erl` /
+/// True when this process is an interactive-shell boot (`dreamvm erl` /
 /// `daemon --shell`). Set once at the top of [`run_inner`], before any
 /// banner is printed; read by [`daemon_note!`] / [`daemon_enote!`].
 ///
@@ -120,9 +120,9 @@ static QUIET_LAUNCHER: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// default; `DREAM_LOG=info` recovers them).
 ///
 /// The OTP-tool launcher sets this for `erlc`/`escript`/`iex`/... The
-/// `dream erl` arm routes directly through the daemon path to preserve the
+/// `dreamvm erl` arm routes directly through the daemon path to preserve the
 /// interactive REPL, so it must set the flag itself. Without this, a
-/// `-noshell` `dream erl` (shell=false, so SHELL_MODE off) would leak the
+/// `-noshell` `dreamvm erl` (shell=false, so SHELL_MODE off) would leak the
 /// banner + boot notes onto stdout, corrupting the `-eval` output contract.
 pub(crate) fn mark_quiet_launcher() {
     QUIET_LAUNCHER.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -130,7 +130,7 @@ pub(crate) fn mark_quiet_launcher() {
 
 /// Whether daemon progress notes should be suppressed (demoted to `tracing`).
 ///
-/// True in interactive shell mode (`dream erl`) and in OTP-tool launcher mode
+/// True in interactive shell mode (`dreamvm erl`) and in OTP-tool launcher mode
 /// (`escript`/`erlc`): both are contexts where OTP itself prints none of the
 /// `dreamvm daemon: ...` lines and stdout belongs to the program.
 fn notes_quiet() -> bool {
@@ -158,7 +158,7 @@ fn serving_steal_enabled() -> bool {
 ///
 /// Daemon mode: `println!` -- operators and the integration tests scrape
 /// these lines verbatim. Shell mode: demoted to `tracing::info!` so a
-/// default `dream erl` boot prints nothing OTP's `erl` would not print.
+/// default `dreamvm erl` boot prints nothing OTP's `erl` would not print.
 macro_rules! daemon_note {
     ($($arg:tt)*) => {
         if notes_quiet() {
@@ -335,9 +335,9 @@ pub struct DaemonArgs {
     /// Evaluate `$HOME/.erlang` (OTP `c:erlangrc/0`) during boot, matching OTP's
     /// default `erl` -- whose `start.boot` ends with `{apply, {c, erlangrc, []}}`.
     ///
-    /// Not a CLI flag. Set by the `dream erl` arm in `main.rs` for the
+    /// Not a CLI flag. Set by the `dreamvm erl` arm in `main.rs` for the
     /// default-boot path -- both the scripted (`-noshell`) and the interactive
-    /// REPL -- when the user supplied no explicit boot: `dream erl` auto-injects
+    /// REPL -- when the user supplied no explicit boot: `dreamvm erl` auto-injects
     /// `-boot no_dot_erlang` to start the `application_controller` (KA-5), and
     /// `no_dot_erlang.boot` deliberately omits the erlangrc apply -- so it stands
     /// in for `start.boot` and this flag adds erlangrc back. `read_erlang_startup_file`
@@ -496,7 +496,7 @@ pub(crate) fn run_as_erl_tool_with_bundle(
     // launcher stands in for that default boot, so it must evaluate `.erlang` too
     // -- for BOTH the interactive REPL and `-noshell` scripting (`-noshell` only
     // suppresses the shell; OTP still boots the default system and runs erlangrc).
-    // Mirror the `dream erl` subcommand's `!user_supplied_boot` decision, computed
+    // Mirror the `dreamvm erl` subcommand's `!user_supplied_boot` decision, computed
     // from the RAW user flags NOW -- before the `inject_scripted_boot` below, which
     // prepends `-boot no_dot_erlang` as DREAM's AC-bootstrap for `-eval`/`-run`/`-s`
     // and must NOT itself suppress erlangrc (run_inner evaluates `.erlang` via a
@@ -3130,7 +3130,7 @@ async fn run_node(
     // runs the `-s`/`-eval`/`-run` MFAs. Mirror that ordering here -- dispatch
     // `c:erlangrc/0` NOW, before the erl-shim below, so a `-eval` MFA observes
     // any state `.erlang` set. Gated on `eval_erlangrc` (set only by the
-    // `dream erl` default-boot path -- see the field doc): the OTP-tool
+    // `dreamvm erl` default-boot path -- see the field doc): the OTP-tool
     // launchers and explicit-`-boot` runs own their own erlangrc decision. The
     // distributed path runs this before the deferred concurrent shim too;
     // `.erlang` does not depend on distribution.
@@ -3908,7 +3908,7 @@ fn configure_code_path(
     // and `erl_compile`/`compile` resolve on-demand from the same tree.
     // When no configured source put an OTP tree on the path, discover one
     // (DREAM_OTP_ROOT, else query the `erl` on PATH for code:root_dir()) so
-    // `dream erl` / `erlc` work without -pa plumbing. Discovered OTP ebins
+    // `dreamvm erl` / `erlc` work without -pa plumbing. Discovered OTP ebins
     // go AFTER user-supplied dirs, matching erl's "-pa prepends to the
     // standard path" semantics.
     // The Elixir launchers (`elixir`/`iex`, CB-3) inject `-boot no_dot_erlang`
@@ -3918,11 +3918,11 @@ fn configure_code_path(
     // app ebins (eex/iex/logger/mix/...) are then added by `elixir:start/2` via
     // `code:add_pathsa/2` once `-elixir_root` is honoured (init:get_argument).
     //
-    // `!erl_flags.is_empty()` widens the gate to cover `dream erl -noshell
+    // `!erl_flags.is_empty()` widens the gate to cover `dreamvm erl -noshell
     // -eval '...'` with no `-pa`/`-boot`: such a run is shell=false yet still
     // needs kernel/stdlib so `io:format`/`-eval` resolve. (Empirically: without
     // this, `-noshell -eval 'io:format(...)'` resolved no `io` module and
-    // printed nothing.) A bare `dream daemon` with no erl_flags keeps the
+    // printed nothing.) A bare `dreamvm daemon` with no erl_flags keeps the
     // old config-only behaviour.
     // When OTP lib dirs need to be on the code path (shell / boot / erl_flags),
     // discover them once and hold the list so we can also initialise stickiness
@@ -4247,7 +4247,7 @@ fn otp_lib_ebins_on_disk(root: &Path) -> Option<Vec<PathBuf>> {
 /// daemon / `erl` paths use (minus the `--otp-root` flag, which `run` does not
 /// have).
 ///
-/// This is what lets `dream run` resolve a pure-Erlang stdlib call
+/// This is what lets `dreamvm run` resolve a pure-Erlang stdlib call
 /// (`lists:foldl/3`, `lists:duplicate/2`, ...) through the scheduler's auto-load
 /// hook without an explicit `--pa <otp>/lib/stdlib/ebin`. The native higher-order
 /// BIFs (`lists:sort/2`, `usort/2`, `merge/3`, `filtermap/2`, ...) already
@@ -4399,11 +4399,11 @@ fn erl_flags_have_custom_user(tokens: &[String]) -> bool {
 /// route:
 ///   - an explicit `-boot <value>` inside the `erl_flags` token stream
 ///     (e.g. Gleam's escript form `-boot start_clean -run escript start`), or
-///   - `clap_boot_present`, the `--boot FILE` clap flag the `dream daemon` /
-///     `dream erl` subcommands parse into `DaemonArgs::boot` separately from the
+///   - `clap_boot_present`, the `--boot FILE` clap flag the `dreamvm daemon` /
+///     `dreamvm erl` subcommands parse into `DaemonArgs::boot` separately from the
 ///     trailing `erl_flags`.
 ///
-/// Both the basename-`erl` launcher and the `dream erl` subcommand call this so
+/// Both the basename-`erl` launcher and the `dreamvm erl` subcommand call this so
 /// the real AC boots identically on every scripted
 /// `erl` path -- the asymmetry KA-5 closed was the subcommand bypassing it.
 pub(crate) fn inject_scripted_boot(erl_flags: Vec<String>, clap_boot_present: bool) -> Vec<String> {
@@ -5266,7 +5266,7 @@ fn run_erl_shim_inner(
             // taking the node down. OTP's `init:terminate` -> `init:crash`
             // prints `Kernel pid terminated (application_controller) (Reason)`
             // and halts with OS exit code 1. Reproduce that observable here so
-            // `dream escript` / `dream erl -run ...` match OTP, rather than
+            // `dreamvm escript` / `dreamvm erl -run ...` match OTP, rather than
             // surfacing the generic boot-load error (exit 3) with a raw Rust
             // debug dump of the reason term.
             //
@@ -6506,7 +6506,7 @@ fn run_start_apps(
         // An interactive shell lives under kernel's supervision tree
         // (user_sup -> user_drv -> group -> shell); `erl` always boots
         // kernel via the default .boot script. With no boot source at
-        // all, synthesize the same so a bare `dream erl` gets a REPL.
+        // all, synthesize the same so a bare `dreamvm erl` gets a REPL.
         apps.push("kernel".to_string());
     }
 
@@ -7250,7 +7250,7 @@ fn custom_user_mod(scheduler: &Scheduler) -> Option<String> {
 /// that hangs on `{open, ...}` -- a regression on a working boot. So this
 /// helper is a **no-collide guard**: it resolves `file_server_2` first and only
 /// installs the native host when the name is unbound (the bare-VM path: a
-/// `dream` run with no kernel boot, e.g. a minimal app or a `--start` of an app
+/// `dreamvm` run with no kernel boot, e.g. a minimal app or a `--start` of an app
 /// that uses `file_server_2` without pulling in `kernel`).
 ///
 /// The clean end state -- the native host as the sole front door, retiring both
@@ -7258,7 +7258,7 @@ fn custom_user_mod(scheduler: &Scheduler) -> Option<String> {
 /// intercept together -- is a deliberate, sequenced swap tracked in the Chain A
 /// backlog, not this chunk (it would regress the working `prim_file` and
 /// `file_io_server` paths if done piecemeal). This guard is the smallest safe
-/// wiring that gives a real bare-VM `dream` run a live `file_server_2`.
+/// wiring that gives a real bare-VM `dreamvm` run a live `file_server_2`.
 ///
 /// # Why this point in boot
 ///
@@ -7304,7 +7304,7 @@ fn install_native_file_server_2(scheduler: &mut Scheduler) {
     }
 
     // Bare-VM path: nothing registered file_server_2. Install the native host
-    // so a `dream` run that reaches it (without booting kernel) has a live
+    // so a `dreamvm` run that reaches it (without booting kernel) has a live
     // server instead of a `noproc`.
     let runtime = tokio::runtime::Handle::current();
     let supervisor_pid = install_file_server_2(
@@ -9392,7 +9392,7 @@ async fn bring_up_on_demand_dist(
 
 /// Pump on-demand `net_kernel:start` work from the SYNCHRONOUS boot pump
 /// ([`dreamvm_sched::BootExecutor`]'s drain hook), used by the non-daemon
-/// `dream erl` path so a `net_kernel:start/1,2` issued from a boot-eval
+/// `dreamvm erl` path so a `net_kernel:start/1,2` issued from a boot-eval
 /// expression (`-eval`/`-s`/`-run`/escript) does not hang.
 ///
 /// Mirrors the daemon serve loop's inline drain (`drive_scheduler_until_signal`,
@@ -9527,7 +9527,7 @@ async fn serve_on_demand_dist_step(dist: &mut OnDemandDist, scheduler: &mut Sche
 /// Persistent SIGTERM/SIGINT receivers for the orderly-shutdown trigger.
 ///
 /// Interactive-shell exception: when SIGINT arrives while a raw interactive tty
-/// REPL is up ([`dreamvm_bif_erlang::prim_tty::raw_tty_active`] -- `dream erl`,
+/// REPL is up ([`dreamvm_bif_erlang::prim_tty::raw_tty_active`] -- `dreamvm erl`,
 /// `iex`, an Elixir `-user` shell), it does NOT resolve this future. Instead it
 /// raises the ERTS break handler (the `BREAK:` menu) the way OTP does -- the
 /// menu's `c`ontinue returns to the prompt (so we keep waiting), and its
@@ -13581,21 +13581,21 @@ mod tests {
         ])));
     }
 
-    /// `dream erl` computes its shell flag from `erl_shim_wants_shell` so the
+    /// `dreamvm erl` computes its shell flag from `erl_shim_wants_shell` so the
     /// `Command::Erl` arm in main.rs no longer hardcodes `shell = true`. Bare
-    /// `dream erl` keeps the REPL on; `dream erl -noshell ...` defers to the
+    /// `dreamvm erl` keeps the REPL on; `dreamvm erl -noshell ...` defers to the
     /// flag-derived decision (off) so the no-TTY latin1 stdio server is
     /// installed instead of the interactive UTF-8 `user_drv`. Guards the
     /// `-noshell` ~ts down-code fix without an OTP install.
     #[test]
     fn dream_erl_arm_shell_flag_follows_suppressors() {
-        // The `dream erl` arm computes `args.shell || erl_shim_wants_shell(flags)`;
-        // args.shell defaults false, so the flag scan decides. Bare `dream erl`:
+        // The `dreamvm erl` arm computes `args.shell || erl_shim_wants_shell(flags)`;
+        // args.shell defaults false, so the flag scan decides. Bare `dreamvm erl`:
         // shell on.
         assert!(erl_shim_wants_shell(&[]));
-        // `dream erl -noshell -eval '...'`: shell off.
+        // `dreamvm erl -noshell -eval '...'`: shell off.
         assert!(!erl_shim_wants_shell(&flags(&["-noshell", "-eval", "ok"])));
-        // `dream erl -noinput`: shell off.
+        // `dreamvm erl -noinput`: shell off.
         assert!(!erl_shim_wants_shell(&flags(&["-noinput"])));
     }
 

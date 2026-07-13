@@ -598,12 +598,12 @@ fn run_differential(battery: &str, battery_name: &str, elixir_root: &Path, otp_r
 
     assert!(
         !actual.timed_out,
-        "{battery_name}: dream elixir timed out; stderr:\n{}",
+        "{battery_name}: dreamvm elixir timed out; stderr:\n{}",
         actual.stderr
     );
     assert_eq!(
         actual.code, 0,
-        "{battery_name}: dream elixir exit {}, stderr:\n{}",
+        "{battery_name}: dreamvm elixir exit {}, stderr:\n{}",
         actual.code, actual.stderr
     );
 

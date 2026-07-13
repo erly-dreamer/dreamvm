@@ -751,7 +751,7 @@ real-`.beam`-fixture gate. Dependencies noted.
   `erl_trace.c:1131`), honoring `F_TRACE_SILENT` like `return_from`. Gate: the
   `oracle_exception_trace_emits_exception_from_{caught,uncaught}` scenarios in
   `trace_matchspec_oracle.rs` (committed `boom/1` + `run_boom_{caught,uncaught}`
-  fixtures), pinned against OTP 29.0.1; end-to-end, a `dream escript` running
+  fixtures), pinned against OTP 29.0.1; end-to-end, a `dreamvm escript` running
   the real `dbg:tpl(M,F,x)` shorthand byte-matches OTP on both caught and
   uncaught raises. KNOWN narrow gaps (documented, not silent): an uncaught
   `exit/1` (which never captures a stack, so the run-once guard does not arm)

@@ -1,4 +1,4 @@
-//! `dream escript` ssh CLIENT <-> OTP `ssh:daemon` SERVER integration probe.
+//! `dreamvm escript` ssh CLIENT <-> OTP `ssh:daemon` SERVER integration probe.
 //!
 //! The prior ssh lane root-caused the DREAM-client <-> OTP-server handshake
 //! blocker as a scheduler / socket-delivery wakeup race (NOT crypto, NOT
@@ -38,7 +38,7 @@
 //!    (the daemon is listening the instant the file exists). No sleeps.
 //! 2. The SAME `ssh_client_probe` escript -- `ssh:connect` + `session_channel` +
 //!    `exec("hello-world")` + collect the channel reply -- runs on TWO clients:
-//!    OTP `escript` (the baseline) and `dream escript` (DREAM consuming OTP's
+//!    OTP `escript` (the baseline) and `dreamvm escript` (DREAM consuming OTP's
 //!    own ssh `.beam` from the install tree, ADR 0012). Both target the same
 //!    daemon. Their stdout is diffed.
 //!
@@ -272,7 +272,7 @@ fn run_otp_client(otp_root: &Path, script: &Path, port: u16, user_dir: &Path) ->
     )
 }
 
-/// Run the client probe under `dream escript` (the DREAM ssh client, consuming
+/// Run the client probe under `dreamvm escript` (the DREAM ssh client, consuming
 /// OTP's ssh `.beam` from the install tree).
 fn run_dream_client(otp_root: &Path, script: &Path, port: u16, user_dir: &Path) -> (String, i32) {
     let out = Command::new(dream_bin())
@@ -283,7 +283,7 @@ fn run_dream_client(otp_root: &Path, script: &Path, port: u16, user_dir: &Path) 
         .env("DREAM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .output()
-        .expect("spawn dream ssh client escript");
+        .expect("spawn dreamvm ssh client escript");
     (
         String::from_utf8_lossy(&out.stdout).into_owned(),
         out.status.code().unwrap_or(-1),
@@ -369,7 +369,7 @@ fn dream_ssh_client_offers_pq_hybrid_kex() {
         .env("DREAM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off")
         .output()
-        .expect("spawn dream offer escript");
+        .expect("spawn dreamvm offer escript");
     let stdout = String::from_utf8_lossy(&out.stdout);
 
     assert!(

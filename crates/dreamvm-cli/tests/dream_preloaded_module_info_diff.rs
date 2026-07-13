@@ -165,10 +165,10 @@ fn preloaded_get_module_info_matches_otp() {
 
     assert!(
         !actual.timed_out,
-        "dream escript timed out; stderr:\n{}",
+        "dreamvm escript timed out; stderr:\n{}",
         actual.stderr
     );
-    assert_eq!(actual.code, 0, "dream escript stderr:\n{}", actual.stderr);
+    assert_eq!(actual.code, 0, "dreamvm escript stderr:\n{}", actual.stderr);
 
     // The exact OTP contract (asserted directly so a reference drift is caught,
     // not just a DREAM-vs-reference equality). A preloaded module reports

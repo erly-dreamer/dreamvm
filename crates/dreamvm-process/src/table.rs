@@ -3992,7 +3992,7 @@ impl ProcessTable {
     /// breaks GL inheritance -- every child becomes its own GL via
     /// `group_leader/0`'s self-fallback, and io_requests from the process
     /// tree are sent to the requesting process itself instead of the
-    /// group / user_drv stack (the `dream erl` shell hung on exactly
+    /// group / user_drv stack (the `dreamvm erl` shell hung on exactly
     /// this).
     ///
     /// OTP source: `erts/emulator/beam/erl_process.c::erl_create_process`

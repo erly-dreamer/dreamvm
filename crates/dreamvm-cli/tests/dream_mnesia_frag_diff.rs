@@ -331,7 +331,7 @@ fn run_driver(
 }
 
 /// Every fragmented-table operation in the driver produces a byte-identical
-/// result on DREAM (`dream escript` -- real `mnesia_frag.beam` over DREAM's ETS +
+/// result on DREAM (`dreamvm escript` -- real `mnesia_frag.beam` over DREAM's ETS +
 /// dets + phash2 + file BIFs) and OTP 29.0.1 (`escript`). OTP runs live as a
 /// sanity gate; a baseline drift fails loudly rather than silently re-pinning.
 ///

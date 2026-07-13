@@ -70,7 +70,7 @@ fn run_dream_escript(otp_root: &Path, script: &Path) -> String {
         .env("DREAM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .output()
-        .expect("spawn dream escript");
+        .expect("spawn dreamvm escript");
     format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),

@@ -1,8 +1,8 @@
-//! Pretty-printing the `dream run` result term the way `erl` does.
+//! Pretty-printing the `dreamvm run` result term the way `erl` does.
 //!
 //! ## The gap this closes
 //!
-//! `dream run <mod> <mfa>` prints the returned term with `println!("{result}")`,
+//! `dreamvm run <mod> <mfa>` prints the returned term with `println!("{result}")`,
 //! which routes through `dreamvm_term`'s flat `Display` impl. That impl is
 //! byte-faithful to OTP's `~p` term *grammar* (atom quoting, string detection,
 //! map/tuple/list rendering) but always emits the term on a single line. Bare
@@ -10,7 +10,7 @@
 //! `io_lib_pretty`, which line-*wraps* any term whose flat width exceeds the
 //! print width (80 columns) and indents the nested structure. So for a wide
 //! result the two agreed on every character except the line framing, and
-//! `dream run` stdout was not byte-comparable to `erl` without whitespace
+//! `dreamvm run` stdout was not byte-comparable to `erl` without whitespace
 //! canonicalisation.
 //!
 //! ## Why we call the real `io_lib:format` instead of re-porting the algorithm

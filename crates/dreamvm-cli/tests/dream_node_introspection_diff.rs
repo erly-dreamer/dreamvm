@@ -1,5 +1,5 @@
 //! Differential test for the node / distribution introspection + cookie BIF
-//! surface on a NON-distributed node, run end-to-end through the `dream`
+//! surface on a NON-distributed node, run end-to-end through the `dreamvm`
 //! binary against OTP-29's own `escript`.
 //!
 //! This battery pins the single-node contract shapes that a real BEAM program
@@ -139,7 +139,7 @@ fn run_otp(otp_root: &Path, script: &Path) -> String {
     probe_lines(&String::from_utf8_lossy(&out.stdout))
 }
 
-/// Stdout of `dream escript <script>`, filtered to the probe lines. `RUST_LOG=
+/// Stdout of `dreamvm escript <script>`, filtered to the probe lines. `RUST_LOG=
 /// off` + the launcher's quiet mode keep daemon progress lines off stdout.
 fn run_dream(otp_root: &Path, script: &Path) -> String {
     let out = Command::new(dream_bin())
@@ -148,7 +148,7 @@ fn run_dream(otp_root: &Path, script: &Path) -> String {
         .env("DREAM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .output()
-        .expect("spawn dream escript");
+        .expect("spawn dreamvm escript");
     probe_lines(&String::from_utf8_lossy(&out.stdout))
 }
 

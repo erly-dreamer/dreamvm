@@ -10,7 +10,7 @@
 //! public_key BIF surface. A wrong signature, a wrong base64url alphabet, or a
 //! verify that accepts a tampered token is a real, load-bearing auth bug.
 //!
-//! The battery runs identically under OTP escript and `dream escript`; the
+//! The battery runs identically under OTP escript and `dreamvm escript`; the
 //! `tag|value` projection must match line-for-line. HS256 is fully
 //! deterministic, so the WHOLE signed token is asserted byte-for-byte. RS256 /
 //! ES256 key generation and the ECDSA per-signature nonce are randomized, so

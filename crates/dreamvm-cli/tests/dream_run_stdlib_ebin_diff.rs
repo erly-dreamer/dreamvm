@@ -1,9 +1,9 @@
-//! Differential test: `dream run` auto-discovers the OTP stdlib `ebin` on the
+//! Differential test: `dreamvm run` auto-discovers the OTP stdlib `ebin` on the
 //! default code path (gap #182).
 //!
 //! ## The gap this locks down
 //!
-//! `dream run <mod> <mfa>` used to build its default code path from
+//! `dreamvm run <mod> <mfa>` used to build its default code path from
 //! `--pa`/`--pz`/`ERL_LIBS`/`dream.toml` only. It never put the OTP stdlib /
 //! kernel `ebin` dirs on the path, so a module that called a *pure-Erlang*
 //! stdlib function -- one with no native BIF, e.g. `lists:foldl/3` or
@@ -131,7 +131,7 @@ fn otp_oracle(fx: &Fixture, mfa: &str, arg: &str) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-/// Run `dream run <beam> stdlib_ebin_probe:<mfa> [arg]` with the supplied extra
+/// Run `dreamvm run <beam> stdlib_ebin_probe:<mfa> [arg]` with the supplied extra
 /// args (e.g. `--pa <dir>`), returning stdout.
 fn dream_run(fx: &Fixture, mfa: &str, arg: &str, extra: &[&str]) -> String {
     let mut cli_args: Vec<String> = vec!["run".into()];
@@ -146,11 +146,11 @@ fn dream_run(fx: &Fixture, mfa: &str, arg: &str, extra: &[&str]) -> String {
         .args(&cli_args)
         .env("RUST_LOG", "off")
         .output()
-        .expect("spawn dream run");
+        .expect("spawn dreamvm run");
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-/// `dream run` resolves a pure-Erlang stdlib call byte-identically to `erl`
+/// `dreamvm run` resolves a pure-Erlang stdlib call byte-identically to `erl`
 /// WITHOUT any `--pa`: the stdlib/kernel ebins are auto-discovered onto the
 /// default code path.
 #[test]
@@ -166,13 +166,13 @@ fn dream_run_resolves_stdlib_without_pa() {
         let dream = dream_run(&fx, mfa, arg, &[]);
         assert_eq!(
             dream, otp,
-            "case {mfa}({arg}): `dream run` (no --pa) diverged from OTP 29.0.1 -- \
+            "case {mfa}({arg}): `dreamvm run` (no --pa) diverged from OTP 29.0.1 -- \
              stdlib ebin not auto-discovered on the default code path\n\
              DREAM:\n{dream}\n--- OTP:\n{otp}"
         );
         assert!(
             !dream.is_empty(),
-            "case {mfa}({arg}): `dream run` produced no stdout (undef?)"
+            "case {mfa}({arg}): `dreamvm run` produced no stdout (undef?)"
         );
     }
 
@@ -208,7 +208,7 @@ fn dream_run_explicit_pa_stdlib_still_matches_otp() {
     let dream = dream_run(&fx, mfa, arg, &["--pa", pa]);
     assert_eq!(
         dream, otp,
-        "explicit --pa {pa}: `dream run` diverged from OTP 29.0.1\n\
+        "explicit --pa {pa}: `dreamvm run` diverged from OTP 29.0.1\n\
          DREAM:\n{dream}\n--- OTP:\n{otp}"
     );
 

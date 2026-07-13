@@ -25,7 +25,7 @@
 //!
 //! Unit tests in `dreamvm-bif-inet` call the BIF bodies directly and so bypass
 //! the interpreter's BIF dispatch. This test drives the real bytecode path
-//! (`inet.beam` -> the registered `_tm` intercept) inside `dream escript` and
+//! (`inet.beam` -> the registered `_tm` intercept) inside `dreamvm escript` and
 //! asserts the stdout matches OTP 29.0.1 on the same script. The literal-IP and
 //! loopback cases are deterministic on any box with the standard `/etc/hosts`
 //! `127.0.0.1 localhost` line, so the comparison is exact. Skips when the
@@ -124,7 +124,7 @@ fn dream_inet_gethost_tm_matches_otp() {
         .env("DREAM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off")
         .output()
-        .expect("spawn dream escript");
+        .expect("spawn dreamvm escript");
     let dream_lines = result_lines(&dream_out.stdout);
 
     let _ = std::fs::remove_file(&script);

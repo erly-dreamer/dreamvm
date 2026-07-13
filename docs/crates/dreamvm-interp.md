@@ -293,7 +293,7 @@ pins this contract.
     ENTRY instead of the caller -- re-running the closure head
     (`is_tuple`/`test_arity` on the accumulator) -> `func_info` ->
     `function_clause`, or `dict`'s internals raising `{badrecord, ...}` /
-    the atom `ok`. This is what crashed `dream dialyzer --build_plt` at
+    the atom `ok`. This is what crashed `dreamvm dialyzer --build_plt` at
     `dialyzer_codeserver.erl:122` right after "Removing edges... done"
     (`ets_dict_to_dict/1` is a tail-called `ets:foldl`). The trigger is
     specifically the TAIL form: the IDENTICAL fold INLINE goes through the
@@ -305,7 +305,7 @@ pins this contract.
     module on `ho_caller_modules`. Failing-first + differential vs OTP
     29.0.1, green both flip states:
     `crates/dreamvm-interp/tests/ets_foldl_tail_call_resume.rs`. Headline:
-    `dream dialyzer --build_plt --apps erts` now COMPLETES and writes a
+    `dreamvm dialyzer --build_plt --apps erts` now COMPLETES and writes a
     valid classic PLT.
   - **`NifStartBifIntercept` trap path.** The intra-module `-nifs([...])`
     intercept (`op_nif_start_bif_intercept`, the local-call arm for a

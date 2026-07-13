@@ -1,4 +1,4 @@
-//! `dream escript` SSH TCP/IP-forwarding + host-key differential: DREAM vs
+//! `dreamvm escript` SSH TCP/IP-forwarding + host-key differential: DREAM vs
 //! C BEAM (OTP 29.0.1).
 //!
 //! The standing gate for the SSH *forwarding* (tunneling) channels and the

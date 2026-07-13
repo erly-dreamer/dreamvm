@@ -7,7 +7,7 @@
 //! `lib/stdlib/src/io.erl` converts `~ts` to a UTF-8 binary before the io
 //! server, and the latin1 io server applies the down-code.
 //!
-//! The bug this guards: `dream erl` hardcoded `args.shell = true`, which started
+//! The bug this guards: `dreamvm erl` hardcoded `args.shell = true`, which started
 //! the interactive UTF-8 `user_drv` instead of the headless latin1
 //! `dreamvm_user_io` server, so `~ts` printed UTF-8 (`[233]` -> `c3 a9`) where C
 //! BEAM down-codes to latin1 (`e9`), and `[8364]` -> `e2 82 ac` where C BEAM
@@ -52,7 +52,7 @@ fn run_otp_noshell_eval(otp_root: &Path, expr: &str) -> Vec<u8> {
     out.stdout
 }
 
-/// Raw stdout bytes of `dream erl -noshell -eval <expr>`.
+/// Raw stdout bytes of `dreamvm erl -noshell -eval <expr>`.
 fn run_dream_noshell_eval(otp_root: &Path, expr: &str) -> Vec<u8> {
     let out = Command::new(dream_bin())
         .arg("erl")
@@ -64,7 +64,7 @@ fn run_dream_noshell_eval(otp_root: &Path, expr: &str) -> Vec<u8> {
         .env("LANG", "C")
         .env("RUST_LOG", "off")
         .output()
-        .expect("spawn dream erl");
+        .expect("spawn dreamvm erl");
     out.stdout
 }
 
@@ -104,7 +104,7 @@ fn run_otp_escript(otp_root: &Path, script: &Path) -> Vec<u8> {
     out.stdout
 }
 
-/// Raw stdout bytes of `dream escript <script>`.
+/// Raw stdout bytes of `dreamvm escript <script>`.
 fn run_dream_escript(otp_root: &Path, script: &Path) -> Vec<u8> {
     let out = Command::new(dream_bin())
         .arg("escript")
@@ -114,7 +114,7 @@ fn run_dream_escript(otp_root: &Path, script: &Path) -> Vec<u8> {
         .env("LANG", "C")
         .env("RUST_LOG", "off")
         .output()
-        .expect("spawn dream escript");
+        .expect("spawn dreamvm escript");
     out.stdout
 }
 
@@ -144,15 +144,15 @@ fn write_escript(body: &str) -> PathBuf {
     p
 }
 
-/// `dream escript` must down-code `~ts` / `~p` latin1-range output to the bare
+/// `dreamvm escript` must down-code `~ts` / `~p` latin1-range output to the bare
 /// latin1 byte, exactly like OTP's `escript` -- which writes `0xE9` for
 /// codepoint 233, NOT the UTF-8 `c3 a9`.
 ///
 /// ## Root cause (traced 2026-06-19)
 ///
-/// `dream erl -noshell` already down-codes correctly (the two tests above): it
+/// `dreamvm erl -noshell` already down-codes correctly (the two tests above): it
 /// routes stdout through the headless latin1 `dreamvm_user_io` server. But
-/// `dream escript` boots OTP's *interactive* `user_drv` / `group` / `prim_tty`
+/// `dreamvm escript` boots OTP's *interactive* `user_drv` / `group` / `prim_tty`
 /// output stack instead -- the escript's `group_leader()` is a `proc_lib`-spawned
 /// `group` process whose writes reach `prim_tty:write_nif/2`. OTP's
 /// `prim_tty:init/1` computes `UnicodeMode` from the host locale (true under a
@@ -166,7 +166,7 @@ fn write_escript(body: &str) -> PathBuf {
 /// bytes flow through `prim_tty:write_nif/2` (the OTP `user_drv`/`prim_tty`
 /// stack), not a BIF short-circuit. The fix is in the escript boot's io-server
 /// selection (route `-noshell` escript output to the headless latin1 server,
-/// matching `dream erl -noshell`), which is a `dreamvm-cli` boot-stack change
+/// matching `dreamvm erl -noshell`), which is a `dreamvm-cli` boot-stack change
 /// outside the scan/parse/eval/pp/lint lane that surfaced it.
 ///
 /// ## Fix (2026-06-19)
@@ -203,7 +203,7 @@ fn dream_escript_noshell_latin1_downcodes_like_otp() {
         );
         assert_eq!(
             dream_bytes, otp_bytes,
-            "dream escript {body:?} stdout diverged: dream={dream_bytes:02x?} otp={otp_bytes:02x?} \
+            "dreamvm escript {body:?} stdout diverged: dream={dream_bytes:02x?} otp={otp_bytes:02x?} \
              (escript -noshell must down-code latin1-range output to the bare byte, not UTF-8)"
         );
         let _ = std::fs::remove_file(&script);
@@ -223,7 +223,7 @@ fn run_otp_noshell_eval_stderr(otp_root: &Path, expr: &str) -> Vec<u8> {
     out.stderr
 }
 
-/// Raw STDERR bytes of `dream erl -noshell -eval <expr>`. Filters the daemon's
+/// Raw STDERR bytes of `dreamvm erl -noshell -eval <expr>`. Filters the daemon's
 /// own boot/banner diagnostics (which OTP does not emit) so only the program's
 /// `standard_error` writes remain for comparison.
 fn run_dream_noshell_eval_stderr(otp_root: &Path, expr: &str) -> Vec<u8> {
@@ -237,7 +237,7 @@ fn run_dream_noshell_eval_stderr(otp_root: &Path, expr: &str) -> Vec<u8> {
         .env("LANG", "C")
         .env("RUST_LOG", "off")
         .output()
-        .expect("spawn dream erl");
+        .expect("spawn dreamvm erl");
     // Drop DREAM's own boot/banner lines (each terminated by `\n`); keep the
     // remaining bytes exactly so a program that wrote no trailing newline is
     // compared byte-for-byte against OTP. Splitting on `\n` and re-joining
@@ -387,7 +387,7 @@ fn dream_io_put_chars_3_not_exported_like_otp() {
     );
 }
 
-/// `dream escript` `-noshell` must down-code a UTF-8 binary via `~ts` and
+/// `dreamvm escript` `-noshell` must down-code a UTF-8 binary via `~ts` and
 /// `~tp` to latin1 bytes, byte-exact with OTP.
 ///
 /// ## The corpus
@@ -404,12 +404,12 @@ fn dream_io_put_chars_3_not_exported_like_otp() {
 ///
 /// ## What would fail before the fix
 ///
-/// `dream escript` previously booted OTP's interactive `user_drv`/`group`/
+/// `dreamvm escript` previously booted OTP's interactive `user_drv`/`group`/
 /// `prim_tty` stack. `prim_tty:init/1` detects the host locale (UTF-8 in most
 /// modern environments), initialises the tty in unicode mode, and writes output
 /// as raw UTF-8 -- so `0xc3 0xa9` appeared on stdout instead of `0xe9`. The
 /// fix routes `-noshell` escript to the headless latin1 `dreamvm_user_io`
-/// server (same as `dream erl -noshell`).
+/// server (same as `dreamvm erl -noshell`).
 #[test]
 fn dream_escript_noshell_utf8_binary_downcodes_like_otp() {
     let Some(otp_root) = mise_otp_root() else {

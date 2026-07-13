@@ -13,7 +13,7 @@
 //!
 //! A single OTP peer node `P` (a plain `erl` sleeper on a private epmd) is the
 //! constant SENDER in both runs. The node UNDER TEST -- OTP `erl` for the
-//! reference, `dream erl` for DREAM -- brings up distribution, connects to `P`,
+//! reference, `dreamvm erl` for DREAM -- brings up distribution, connects to `P`,
 //! spawns a receiver `R` that holds `label=55`, then asks `P` (via `erpc`) to send
 //! `R` a TOKENLESS message. That send crosses the wire into the node under test as
 //! a genuine inbound `DOP_REG_SEND`; `R` reports its token afterwards. OTP resets

@@ -1,4 +1,4 @@
-//! Differential test for `dream elixir -e <code>` when the `-e` value carries
+//! Differential test for `dreamvm elixir -e <code>` when the `-e` value carries
 //! an embedded newline (D1).
 //!
 //! `elixir -e $'IO.puts(:a)\nIO.puts(:b)'` is a single argv token whose value
@@ -115,16 +115,16 @@ fn dream_elixir_eval_embedded_newline_matches_system() {
 
     assert!(
         !dream.timed_out,
-        "dream elixir timed out after {:?}; stderr:\n{}",
+        "dreamvm elixir timed out after {:?}; stderr:\n{}",
         dream.elapsed, dream.stderr
     );
     assert_eq!(
         dream.code, 0,
-        "dream elixir must exit 0 on a `-e` value with an embedded newline; stderr:\n{}",
+        "dreamvm elixir must exit 0 on a `-e` value with an embedded newline; stderr:\n{}",
         dream.stderr
     );
     assert_eq!(
         dream.stdout, sys.stdout,
-        "dream elixir stdout must match system elixir for a `-e` value with an embedded newline"
+        "dreamvm elixir stdout must match system elixir for a `-e` value with an embedded newline"
     );
 }

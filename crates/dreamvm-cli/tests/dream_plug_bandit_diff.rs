@@ -276,12 +276,12 @@ fn dream_plug_bandit_http_cycle_matches_oracle() {
     let dream = run_bounded(dream_cmd, Duration::from_secs(240));
     assert!(
         !dream.timed_out,
-        "dream mix run timed out after {:?}; stderr:\n{}\nstdout:\n{}",
+        "dreamvm mix run timed out after {:?}; stderr:\n{}\nstdout:\n{}",
         dream.elapsed, dream.stderr, dream.stdout
     );
     assert_eq!(
         dream.code, 0,
-        "dream mix run failed (code {}):\nstdout:\n{}\nstderr:\n{}",
+        "dreamvm mix run failed (code {}):\nstdout:\n{}\nstderr:\n{}",
         dream.code, dream.stdout, dream.stderr
     );
     let dream_probes = probe_lines(&dream.stdout);

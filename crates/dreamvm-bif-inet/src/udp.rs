@@ -903,7 +903,7 @@ fn bind_and_register_udp_socket(
 /// return `{error, eafnosupport}` -- the same value the permanent
 /// `prim_inet:open` stub used to surface, so the no-runtime boot path falls
 /// through to the OTP `{ok, []}` fallback exactly as before this intercept. When
-/// a runtime IS present (the daemon / `dream escript`) the probe succeeds and
+/// a runtime IS present (the daemon / `dreamvm escript`) the probe succeeds and
 /// the resolver domain default is OTP-correct.
 fn boot_probe_udp_open(port: u16, opts: Term) -> Term {
     match bif_udp_open_impl(port, opts) {

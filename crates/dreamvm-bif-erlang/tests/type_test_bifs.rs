@@ -250,7 +250,7 @@ fn is_atom_cost_is_1() {
 //
 // The weak tuple-record tests. OTP 29's erl_eval calls these in guard
 // position, which is what makes the registrations load-bearing for the
-// interactive shell (the dream erl restart-loop root cause). The
+// interactive shell (the dreamvm erl restart-loop root cause). The
 // native-record arm is always false: DREAM has no native records.
 //
 // OTP source: erts/emulator/beam/erl_bif_op.c is_record_2 / is_record_3.

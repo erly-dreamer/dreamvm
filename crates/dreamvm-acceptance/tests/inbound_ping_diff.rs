@@ -3,7 +3,7 @@
 //!
 //! # The gap this closes
 //!
-//! On the SCRIPTED-BOOT path (`dream erl -name ... -boot no_dot_erlang`, the
+//! On the SCRIPTED-BOOT path (`dreamvm erl -name ... -boot no_dot_erlang`, the
 //! Elixir / iex / release `.boot` route) the native `net_kernel` host
 //! (`dreamvm-host-runtime`) owns the registered `net_kernel` name, NOT the
 //! `dreamvm_net_kernel` BEAM shim. Inbound CONNECT already worked, but an
@@ -24,7 +24,7 @@
 //!
 //! # What this proves (when green)
 //!
-//! Against a REAL OTP 29.0.1 pinger, a scripted-boot `dream erl -name ... -boot
+//! Against a REAL OTP 29.0.1 pinger, a scripted-boot `dreamvm erl -name ... -boot
 //! no_dot_erlang` TARGET node answers `net_adm:ping(DreamNode) -> pong`.
 //!
 //! # Self-skip convention
@@ -259,7 +259,7 @@ fn inbound_net_adm_ping_to_scripted_boot_dream_returns_pong() {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let Ok(mut dream_child) = dream_cmd.spawn() else {
-        eprintln!("SKIP inbound_ping_diff: could not spawn dream target");
+        eprintln!("SKIP inbound_ping_diff: could not spawn dreamvm target");
         return;
     };
     let dream_stdin = dream_child.stdin.take().map(|mut si| {

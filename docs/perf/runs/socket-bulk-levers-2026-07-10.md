@@ -34,7 +34,7 @@ NOT remove the depth deadlock on the boot-eval driver.
 
 The same escript body (`main/1` doing the identical spawns) clears **2000 x 1 KiB
 in < 1 s** and the fix's own regression test (`gentcp_deadlock_diff`, 600 x 64 B
-via `dream escript`) passes -- because escript runs the stream under the serve
+via `dreamvm escript`) passes -- because escript runs the stream under the serve
 loop, not `drive_until_exit`. The `drive_until_exit` boot pump (boot_executor.rs)
 services a drained-queue-with-`TrapWaiting` only by napping `park_idle(1)` up to
 a cumulative 30 s `RETRY_SLEEP_BUDGET_MS`; a deep pipelined stream trips that
@@ -98,7 +98,7 @@ cells are in neither). `Box`-RAII was designed for BOUNDED off-slot cons
 (module literals, BIF setup -- immortal by intent); a socket recv payload is
 UNBOUNDED user data, so it leaks.
 
-Measured (`dream escript` looping a 40 x 50 KiB = 2 MiB list-mode recv, GC each
+Measured (`dreamvm escript` looping a 40 x 50 KiB = 2 MiB list-mode recv, GC each
 round, peak VmRSS):
 
 | mode | 5 rounds | 30 rounds | leak/round |
@@ -137,7 +137,7 @@ scheduler seam (task #41 "GC region retention/reuse" is the natural home).
 
 ## Lever 3 -- #43 accepted-socket active-default parity -- FIXED (real divergence)
 
-Empirical differential (`dream escript` vs OTP 29.0.1 `escript`, listen `[binary]`
+Empirical differential (`dreamvm escript` vs OTP 29.0.1 `escript`, listen `[binary]`
 with NO `{active, _}`, accept, then `receive {tcp, S, _}` WITHOUT recv):
 
 | VM | `inet:getopts(Accepted, [active])` | unprompted delivery |
@@ -204,7 +204,7 @@ Both `recv/2` and `recv/3` consult it before trapping. Bonus: the payload term
 is built ON-SLOT here, so list-mode cons cells land in the process young region
 (GC-reclaimable) -- the fast path is leak-free where the trap path (Lever 2) is not.
 
-Controlled A/B (`dream escript`, recv-only over 20000 pre-buffered 64 B
+Controlled A/B (`dreamvm escript`, recv-only over 20000 pre-buffered 64 B
 `{packet,4}` frames, in-VM `monotonic_time`, 5 runs; fast path fires for ~all
 recvs since the data is fully buffered):
 

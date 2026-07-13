@@ -688,14 +688,14 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
 
         // `build_type` / `emu_type` -- the runtime build variant. A default
         // (release) build returns the atom `opt`; DEBUG/asan/valgrind/... builds
-        // return their respective tags. DREAM's shipped `dream` binary is a
+        // return their respective tags. DREAM's shipped `dreamvm` binary is a
         // release build -> `opt`. `crashdump_viewer` and recon read this for
         // their build banners; pure `opt` keeps those displays correct.
         // OTP source: `erl_bif_info.c:2799-2822` (`am_build_type`/`am_emu_type`
         // both map to `am_opt` for the default build).
         "build_type" | "emu_type" => Some(atom("opt")),
 
-        // `emu_flavor` -- `jit` under BEAMASM, else `emu`. The shipped `dream`
+        // `emu_flavor` -- `jit` under BEAMASM, else `emu`. The shipped `dreamvm`
         // binary runs the interpreter dispatch loop (the Cranelift JIT is an
         // opt-in path, not the BEAMASM whole-module JIT), so `emu` is the
         // faithful answer. OTP source: `erl_bif_info.c:2824-2831`.
@@ -2713,7 +2713,7 @@ mod tests {
     #[test]
     fn build_type_is_atom_opt() {
         // OTP erl_bif_info.c:2799-2822: a default (non-DEBUG/ASAN/...) build
-        // returns the atom `opt`. DREAM's shipped `dream` binary is a release
+        // returns the atom `opt`. DREAM's shipped `dreamvm` binary is a release
         // build, so `opt` is the faithful answer. `crashdump_viewer` and recon
         // banners read this key.
         for key in ["build_type", "emu_type"] {
@@ -2732,7 +2732,7 @@ mod tests {
     #[test]
     fn emu_flavor_is_atom_emu() {
         // OTP erl_bif_info.c:2824-2831: `jit` under BEAMASM, else `emu`. The
-        // shipped `dream` binary runs the interpreter loop (the Cranelift JIT
+        // shipped `dreamvm` binary runs the interpreter loop (the Cranelift JIT
         // is opt-in and not BEAMASM), so `emu` is the faithful answer.
         let t = si("emu_flavor").expect("system_info(emu_flavor) must be Some");
         let ReprView::Atom(a) = t.view() else {

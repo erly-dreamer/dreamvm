@@ -214,7 +214,7 @@ fn build_filter(default_directive: &str) -> EnvFilter {
 /// `info`. That is correct for DREAM and OTP logger events, but Cranelift's JIT
 /// backend logs the full CLIF body at INFO for every compiled function. That
 /// is diagnostic compiler chatter, not an operator notice, and it pollutes
-/// `dream run` stderr and cold-run timing. Keep the default quiet while leaving
+/// `dreamvm run` stderr and cold-run timing. Keep the default quiet while leaving
 /// `DREAM_LOG` / `RUST_LOG` explicit overrides untouched.
 fn default_filter_directive(directive: &str) -> String {
     let lower = directive.to_ascii_lowercase();

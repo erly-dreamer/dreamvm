@@ -485,7 +485,7 @@ fn dream_logger_surface_matches_otp() {
             .env("DREAM_OTP_ROOT", &otp_root)
             .env("DREAM_LOG", "off")
             .env("RUST_LOG", "off"),
-        "dream escript",
+        "dreamvm escript",
     );
 
     let _ = std::fs::remove_file(&script);
@@ -636,7 +636,7 @@ fn dream_logger_formatter_edges_match_otp() {
             .env("DREAM_OTP_ROOT", &otp_root)
             .env("DREAM_LOG", "off")
             .env("RUST_LOG", "off"),
-        "dream escript",
+        "dreamvm escript",
     );
 
     let _ = std::fs::remove_file(&script);

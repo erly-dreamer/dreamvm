@@ -3,7 +3,7 @@
 //!
 //! These ops are answered by DREAM's own `dispatch_code_bif` interception when
 //! no OTP `code_server` gen_server is running (the bare-`Scheduler` /
-//! `dream run` path). Without the intercept arms they fall through to an
+//! `dreamvm run` path). Without the intercept arms they fall through to an
 //! auto-loaded `code.beam`, whose body sends to the (non-existent)
 //! `code_server` process and crashes with `badarg`. This battery pins the
 //! OTP-faithful return shapes captured against OTP 29.0.1 (`escript`):

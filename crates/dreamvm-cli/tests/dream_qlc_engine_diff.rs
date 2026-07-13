@@ -49,14 +49,14 @@
 //! shape is asserted.
 //!
 //! One non-correctness divergence was bounded and filed, not fixed here:
-//! `dream escript` *source*-compiling a module with several qlc
+//! `dreamvm escript` *source*-compiling a module with several qlc
 //! join-comprehensions is slow (~6s per join-query through the qlc parse
 //! transform running on DREAM's interpreter, vs milliseconds on C BEAM) -- a
 //! compile-time instance of the documented substrate / dispatch perf cliff,
 //! not a qlc-engine bug. The runtime answers are identical; only the
 //! source-compile latency differs. The fixture therefore compiles with `erlc`
 //! (real-world qlc usage: apps ship compiled `.beam`), which runs the whole
-//! battery in a few seconds. A small `dream escript` source-compile smoke probe
+//! battery in a few seconds. A small `dreamvm escript` source-compile smoke probe
 //! is kept to prove the parse-transform-in-escript path still loads.
 //!
 //! ## Why differential, not golden
@@ -413,7 +413,7 @@ mnesia_join() ->
     p("mnesia_join", R).
 "#;
 
-/// A tiny `dream escript` source-compile smoke probe: a single parse-transformed
+/// A tiny `dreamvm escript` source-compile smoke probe: a single parse-transformed
 /// `qlc:q` in escript source mode. This proves DREAM still *compiles + loads*
 /// the qlc parse transform through the escript source path (modest queries
 /// compile fine; only multi-join modules hit the documented compile-time perf

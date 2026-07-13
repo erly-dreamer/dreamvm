@@ -258,12 +258,12 @@ fn dream_protocol_consolidation_matches_otp() {
     let dream = run_bounded(d_run, Duration::from_secs(180));
     assert!(
         !dream.timed_out,
-        "dream mix run timed out; stderr:\n{}\nstdout:\n{}",
+        "dreamvm mix run timed out; stderr:\n{}\nstdout:\n{}",
         dream.stderr, dream.stdout
     );
     assert_eq!(
         dream.code, 0,
-        "dream mix run failed:\nstdout:\n{}\nstderr:\n{}",
+        "dreamvm mix run failed:\nstdout:\n{}\nstderr:\n{}",
         dream.stdout, dream.stderr
     );
 

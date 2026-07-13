@@ -5,7 +5,7 @@
 //! ETS registry + the term/select/match-spec machinery. Any divergence in the
 //! advanced surface therefore routes into the DREAM BIF / ETS / interp layer --
 //! never into `mnesia.beam`. This test drives the whole stack end-to-end through
-//! `dream escript` (the real bytecode path: `mnesia:start()` over RAM schema,
+//! `dreamvm escript` (the real bytecode path: `mnesia:start()` over RAM schema,
 //! its supervisor tree, transactions, dirty ops, indexes, select/match-spec,
 //! qlc) and asserts DREAM's printed result for each probe is byte-identical to
 //! OTP 29.0.1's `escript` on the same driver.
@@ -381,7 +381,7 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
 }
 
 /// Every advanced mnesia operation in the driver produces a byte-identical
-/// result on DREAM (`dream escript` -- real `mnesia.beam` over DREAM's ETS +
+/// result on DREAM (`dreamvm escript` -- real `mnesia.beam` over DREAM's ETS +
 /// select/match-spec machinery) and OTP 29.0.1 (`escript`). OTP runs live as a
 /// sanity gate; a baseline drift fails loudly rather than silently re-pinning.
 ///

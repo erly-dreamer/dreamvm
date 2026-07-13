@@ -367,7 +367,7 @@ fn run_arith_add_exits_0_and_prints_7() {
 // `run` subcommand: run-path tracing subscriber (DREAM_LOG_FILE residuals)
 // ---------------------------------------------------------------------------
 
-/// `dream run` must install a tracing subscriber so Rust-side `tracing` events
+/// `dreamvm run` must install a tracing subscriber so Rust-side `tracing` events
 /// go somewhere. Before the fix only the daemon path called
 /// `dreamvm_logging::init`, so `DREAM_LOG` / `DREAM_LOG_FILE` were ignored on
 /// the run path entirely. With the subscriber installed and `DREAM_LOG_FILE`
@@ -3695,7 +3695,7 @@ fn ct_run_discovery_suite_matches_c_beam_oracle() {
 }
 
 /// Shared driver for the ct/eunit framework-feature suites: write the prebuilt
-/// suite `.beam` (plus any extra fixtures) into a tempdir, run `dream ct_run`,
+/// suite `.beam` (plus any extra fixtures) into a tempdir, run `dreamvm ct_run`,
 /// and return the combined stdout+stderr plus the exit code. Keeps the three
 /// framework-feature suite tests below to their distinctive assertions.
 #[cfg(unix)]
@@ -4533,7 +4533,7 @@ fn erl_noshell_s_init_stop_exits_0() {
     );
 }
 
-/// `dream erl -- -noshell -run init stop` must exit 0 within a bounded timeout.
+/// `dreamvm erl -- -noshell -run init stop` must exit 0 within a bounded timeout.
 ///
 /// OTP-confirmed: `erl -noshell -run init stop` exits 0.
 /// `-run` uses bs2ss (string args) and calls M:F() for the M-F case.
@@ -4559,7 +4559,7 @@ fn dream_erl_noshell_run_init_stop_exits_0() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn dream erl -noshell -run init stop");
+        .expect("spawn dreamvm erl -noshell -run init stop");
 
     // Must exit on its own within 10s.
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -4577,12 +4577,12 @@ fn dream_erl_noshell_run_init_stop_exits_0() {
     let _ = child.wait();
 
     let status = status.expect(
-        "`dream erl -- -noshell -run init stop` did not exit within 10s \
+        "`dreamvm erl -- -noshell -run init stop` did not exit within 10s \
          (hang detected -- likely -run was warned-and-skipped)",
     );
     assert!(
         status.success(),
-        "`dream erl -- -noshell -run init stop` must exit 0, got {status:?}"
+        "`dreamvm erl -- -noshell -run init stop` must exit 0, got {status:?}"
     );
 }
 
@@ -4656,7 +4656,7 @@ fn dream_erl_eval_init_stop_badarg_reports_init_frame() {
     );
 }
 
-/// `dream erl -- -noshell -eval 'halt().'` must exit 0.
+/// `dreamvm erl -- -noshell -eval 'halt().'` must exit 0.
 ///
 /// OTP-confirmed: `erl -noshell -eval 'halt().'` exits 0.
 /// Requires mise OTP 29.0.1: erl_eval must be auto-loadable from stdlib.
@@ -4688,7 +4688,7 @@ fn dream_erl_noshell_eval_halt_exits_0() {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    // Build the args: `dream erl -- -noshell -eval 'halt().' -pa <each ebin>`
+    // Build the args: `dreamvm erl -- -noshell -eval 'halt().' -pa <each ebin>`
     let mut args: Vec<std::ffi::OsString> = vec![
         "erl".into(),
         "--".into(),
@@ -4706,7 +4706,7 @@ fn dream_erl_noshell_eval_halt_exits_0() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn dream erl -noshell -eval halt()");
+        .expect("spawn dreamvm erl -noshell -eval halt()");
 
     let deadline = Instant::now() + Duration::from_secs(30);
     let status = loop {
@@ -4723,12 +4723,12 @@ fn dream_erl_noshell_eval_halt_exits_0() {
     let _ = child.wait();
 
     let status = status.expect(
-        "`dream erl -- -noshell -eval 'halt().'` did not exit within 30s \
+        "`dreamvm erl -- -noshell -eval 'halt().'` did not exit within 30s \
          (hang detected -- -eval was likely warned-and-skipped)",
     );
     assert!(
         status.success(),
-        "`dream erl -- -noshell -eval 'halt().'` must exit 0, got {status:?}"
+        "`dreamvm erl -- -noshell -eval 'halt().'` must exit 0, got {status:?}"
     );
 }
 
@@ -5419,7 +5419,7 @@ fn dream_elixir_e_preserves_string_literals() {
 }
 
 /// A compat-tool launcher (`elixir`/`iex`/`mix`/`escript`) must keep stdout
-/// pristine BY DEFAULT -- without a `DREAM_LOG` override. `dream elixir -e
+/// pristine BY DEFAULT -- without a `DREAM_LOG` override. `dreamvm elixir -e
 /// 'IO.puts(:ok)'` must print exactly `ok\n` on stdout, never the daemon's
 /// `INFO dreamvm_cli::daemon_cmd: ...` boot lines.
 ///
@@ -5456,7 +5456,7 @@ fn dream_elixir_launcher_keeps_stdout_clean_without_dream_log() {
 
     assert_eq!(
         dream.stdout, "ok\n",
-        "default `dream elixir -e` stdout must be exactly the program output, \
+        "default `dreamvm elixir -e` stdout must be exactly the program output, \
          with no daemon log lines. Got stdout:\n{}\nstderr:\n{}",
         dream.stdout, dream.stderr
     );
@@ -6103,7 +6103,7 @@ fn dream_erl_args_file_noshell_in_file_suppresses_shell_and_exits_0() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn dream erl -- -args_file <noshell> -s init stop");
+        .expect("spawn dreamvm erl -- -args_file <noshell> -s init stop");
 
     // Must exit on its own within 10s. A hang means -noshell inside the
     // args_file was invisible (shell was started, which blocks indefinitely).
@@ -6122,12 +6122,12 @@ fn dream_erl_args_file_noshell_in_file_suppresses_shell_and_exits_0() {
     let _ = child.wait();
 
     let status = status.expect(
-        "`dream erl -- -args_file <noshell> -s init stop` did not exit within 10s \
+        "`dreamvm erl -- -args_file <noshell> -s init stop` did not exit within 10s \
          (hang detected -- -noshell in the args_file was likely invisible)",
     );
     assert!(
         status.success(),
-        "`dream erl -- -args_file <noshell> -s init stop` must exit 0, got {status:?}"
+        "`dreamvm erl -- -args_file <noshell> -s init stop` must exit 0, got {status:?}"
     );
 }
 
@@ -6160,7 +6160,7 @@ fn dream_erl_nested_args_file_is_followed_and_exits_0() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn dream erl -- -args_file outer (nested chain)");
+        .expect("spawn dreamvm erl -- -args_file outer (nested chain)");
 
     // Must exit on its own within 10s.
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -6178,17 +6178,17 @@ fn dream_erl_nested_args_file_is_followed_and_exits_0() {
     let _ = child.wait();
 
     let status = status.expect(
-        "`dream erl -- -args_file outer` (nested chain) did not exit within 10s \
+        "`dreamvm erl -- -args_file outer` (nested chain) did not exit within 10s \
          (hang detected -- nested -args_file chaining was not followed)",
     );
     assert!(
         status.success(),
-        "`dream erl -- -args_file outer` (nested chain) must exit 0, got {status:?}"
+        "`dreamvm erl -- -args_file outer` (nested chain) must exit 0, got {status:?}"
     );
 }
 
 /// An unrecognised `+` flag must not cause the node startup to fail in normal
-/// mode. `dream daemon --check` resolves config and exits 0; an unknown `+`
+/// mode. `dreamvm daemon --check` resolves config and exits 0; an unknown `+`
 /// flag in the erl_flags must produce a warning at boot, not a hard error.
 ///
 /// OTP: `erlexec.c` emits `fprintf(stderr, ...)` on unknown `+` flags but

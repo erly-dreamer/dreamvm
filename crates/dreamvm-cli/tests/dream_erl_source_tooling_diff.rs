@@ -4,7 +4,7 @@
 //! These modules back code formatters, refactoring tools, doc generators,
 //! and the compiler front-end. All are pure-Erlang stdlib; the sweep
 //! exercises DREAM's interpreter, BIF surface, and term handling end-to-end
-//! through `dream escript` and asserts output matches OTP 29.0.1 byte-for-byte.
+//! through `dreamvm escript` and asserts output matches OTP 29.0.1 byte-for-byte.
 //!
 //! ## Surfaces covered
 //!

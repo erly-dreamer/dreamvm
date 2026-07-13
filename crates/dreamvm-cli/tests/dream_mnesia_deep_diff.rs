@@ -474,7 +474,7 @@ fn run_driver(
 }
 
 /// Every deep mnesia operation in the driver produces a byte-identical result
-/// on DREAM (`dream escript` -- real `mnesia.beam` over DREAM's ETS + dets +
+/// on DREAM (`dreamvm escript` -- real `mnesia.beam` over DREAM's ETS + dets +
 /// disc_log + file BIFs) and OTP 29.0.1 (`escript`). OTP runs live as a sanity
 /// gate; a baseline drift fails loudly rather than silently re-pinning.
 ///

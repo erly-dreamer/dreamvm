@@ -240,7 +240,7 @@ fn boot_on_dream_with_env<'a>(
     for (name, value) in environment {
         cmd.env(name, value);
     }
-    let out = run_bounded(cmd, "dream daemon");
+    let out = run_bounded(cmd, "dreamvm daemon");
     String::from_utf8_lossy(&out).into_owned()
 }
 

@@ -122,7 +122,7 @@ partition with `kill9` for a real sustained outage.
 ## Conformance battery
 
 Single-node, `escript`-driven (the real bytecode path -- `mnesia:start()` over
-its supervisor tree, run identically on `dream escript` and OTP 29.0.1
+its supervisor tree, run identically on `dreamvm escript` and OTP 29.0.1
 `escript`, asserting byte-identical printed results):
 
 - `dream_mnesia_advanced_diff.rs` -- transactions, dirty ops, select/index,

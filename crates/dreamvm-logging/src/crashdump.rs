@@ -5,7 +5,7 @@
 //!
 //! OTP writes a human-readable text crash dump (`erts/emulator/beam/break.c`
 //! / `erl_crash_dump.c`). DREAM instead serialises a structured [`CrashDump`]
-//! to CBOR (RFC 8949) and ships a `dream crashdump <file>` reader that renders
+//! to CBOR (RFC 8949) and ships a `dreamvm crashdump <file>` reader that renders
 //! it back to pretty JSON for operators. CBOR keeps the on-disk dump compact
 //! and machine-readable while the JSON view stays operator-friendly; the schema
 //! is versioned so the reader can detect and reject incompatible formats.
@@ -376,7 +376,7 @@ pub struct ApplicationBuildEntry {
 /// downloadable `dreamvm` (nothing third-party compiled in); `true` for a
 /// `dreamvm build` output, which then carries the Rust target,
 /// manifest/lockfile hashes, and crate list. Flows into the CBOR dump and the
-/// `dream crashdump` JSON view; it is not part of the fixed OTP
+/// `dreamvm crashdump` JSON view; it is not part of the fixed OTP
 /// `crashdump_viewer` text schema.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BuildInfoSection {
@@ -594,7 +594,7 @@ pub fn write_crashdump<W: Write>(dump: &CrashDump, w: W) -> Result<(), String> {
 /// identity does not parse is dropped rather than fabricated. [`CrashDump`]'s
 /// `recent_log` has no OTP `erl_crash.dump` section (its analogue is the SASL
 /// log on disk) and is not emitted here -- it is carried in the CBOR dump and
-/// rendered by `dream crashdump`.
+/// rendered by `dreamvm crashdump`.
 ///
 /// ## Any I/O error is returned as a `String`
 ///
@@ -946,7 +946,7 @@ pub fn read_crashdump<R: Read>(r: R) -> Result<CrashDump, CrashDumpError> {
 
 /// Render a [`CrashDump`] to pretty (indented) JSON for operator consumption.
 ///
-/// This is what `dream crashdump <file>` prints. Serialisation of a plain data
+/// This is what `dreamvm crashdump <file>` prints. Serialisation of a plain data
 /// model to JSON cannot fail in practice; on the impossible error a diagnostic
 /// JSON object is returned rather than panicking on the reader path.
 pub fn crashdump_to_json(dump: &CrashDump) -> String {
@@ -1075,7 +1075,7 @@ mod tests {
     #[test]
     fn build_info_section_round_trips_and_renders() {
         // The E3 native manifest: a generated binary's build_info survives the
-        // CBOR round trip and its crate names surface in the `dream crashdump`
+        // CBOR round trip and its crate names surface in the `dreamvm crashdump`
         // JSON view -- "which native crate versions was this node running".
         let mut dump = representative_dump();
         dump.build_info = Some(BuildInfoSection {

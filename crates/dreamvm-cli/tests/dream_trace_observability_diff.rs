@@ -1,6 +1,6 @@
 //! Differential test for the BEAM *observability* surface -- `seq_trace`,
 //! `erlang:system_monitor/0,1,2`, `erlang:system_profile/0,2`, and
-//! `erlang:trace_delivered/1` -- run end-to-end through the `dream` binary
+//! `erlang:trace_delivered/1` -- run end-to-end through the `dreamvm` binary
 //! against OTP-29's own `escript`.
 //!
 //! These BIFs power `recon` / `observer` / `dbg` / OpenTelemetry-style tooling.
@@ -220,7 +220,7 @@ fn run_dream(otp_root: &Path, script: &Path) -> String {
         .env("DREAM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .output()
-        .expect("spawn dream escript");
+        .expect("spawn dreamvm escript");
     probe_lines(&String::from_utf8_lossy(&out.stdout))
 }
 

@@ -164,7 +164,7 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
 }
 
 /// The `inet:getopts`/`setopts` kernel-option surface produces byte-identical
-/// results on DREAM (`dream escript`) and OTP 29.0.1 (`escript`) across
+/// results on DREAM (`dreamvm escript`) and OTP 29.0.1 (`escript`) across
 /// connected-TCP, TCP-listen, and UDP sockets. Both VMs share the kernel, so the
 /// OS-adjusted buffer sizes must agree exactly.
 #[test]

@@ -1,8 +1,8 @@
-//! End-to-end smoke test for `dream erl`: the interactive Erlang shell.
+//! End-to-end smoke test for `dreamvm erl`: the interactive Erlang shell.
 //!
 //! Drives the real `dreamvm-cli` binary with stdin/stdout pipes, sends
 //! `1+1.\n`, and asserts `2` appears on stdout. This is the Phase 4 DoD
-//! from `docs/design/interactive-erl-shell.md`: the user types `dream erl`
+//! from `docs/design/interactive-erl-shell.md`: the user types `dreamvm erl`
 //! and gets a working REPL.
 //!
 //! ## Why a pipe, not a pty
@@ -149,7 +149,7 @@ fn spawn_dreamvm_cli(
     Ok((child, buf, handles))
 }
 
-/// Smoke test: drive `dream erl` (via `daemon --shell --start kernel`),
+/// Smoke test: drive `dreamvm erl` (via `daemon --shell --start kernel`),
 /// write `1+1.\n` to stdin, and assert `2` appears on the combined
 /// stdout/stderr stream.
 #[test]
@@ -226,7 +226,7 @@ fn dream_erl_evaluates_one_plus_one() {
     let dump = String::from_utf8_lossy(&final_buf);
     assert!(
         saw_two,
-        "expected `2` in `dream erl` output after sending `1+1.\\n`; got:\n{dump}"
+        "expected `2` in `dreamvm erl` output after sending `1+1.\\n`; got:\n{dump}"
     );
     // The boot must be clean of supervisor noise. Real OTP boots silently;
     // DREAM used to log "Supervisor received unexpected message: {'DOWN',
@@ -239,7 +239,7 @@ fn dream_erl_evaluates_one_plus_one() {
     );
 }
 
-/// Companion probe (always runs): boot `dream erl` and assert a
+/// Companion probe (always runs): boot `dreamvm erl` and assert a
 /// DREAM-identifying line reaches the output. Shell mode demotes the CLI's
 /// daemon banners to tracing, so the line this catches is one of:
 ///
@@ -251,7 +251,7 @@ fn dream_erl_evaluates_one_plus_one() {
 ///   "dreamvm daemon: interactive shell: no OTP installation found" failure
 ///   note (error paths stay on stderr in both modes).
 ///
-/// Either way a `dream erl` boot identifies itself; a regression where the
+/// Either way a `dreamvm erl` boot identifies itself; a regression where the
 /// boot dies silently before both points is caught here.
 #[test]
 #[ignore = "daemon-spawn; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
@@ -394,7 +394,7 @@ fn dream_erl_shell_boot_is_free_of_daemon_chatter() {
 ///
 /// The drive thread previously used `eprintln!` for the
 /// `"dreamvm daemon: node terminated: ..."` message, which leaked to the
-/// terminal even in `dream erl` shell mode.  The fix routes it through
+/// terminal even in `dreamvm erl` shell mode.  The fix routes it through
 /// `daemon_enote!` -- the same macro used for `HaltRequested` -- so the
 /// tracing subscriber's `warn`-level default in shell mode suppresses it
 /// (recoverable via `DREAM_LOG=info`).  OTP's `erl` prints nothing of the
@@ -497,10 +497,10 @@ fn dream_erl_node_terminated_is_not_printed_in_shell_mode() {
     );
 }
 
-/// Zero-config smoke: `dream erl` with NO arguments discovers an OTP
+/// Zero-config smoke: `dreamvm erl` with NO arguments discovers an OTP
 /// installation (via the `erl` on PATH), auto-starts kernel, and gives
 /// a working REPL. This is the Phase 3 DoD from the design doc taken
-/// literally: the user types `dream erl` and gets a shell.
+/// literally: the user types `dreamvm erl` and gets a shell.
 ///
 /// Skips when no working `erl` is on PATH (the discovery substrate has
 /// nothing to find; CI without `mise install`).
@@ -551,7 +551,7 @@ fn dream_erl_zero_config_evaluates_one_plus_one() {
     let dump = String::from_utf8_lossy(&final_buf);
     assert!(
         saw_two,
-        "expected `2` from a zero-config `dream erl` after `1+1.\\n`; got:\n{dump}"
+        "expected `2` from a zero-config `dreamvm erl` after `1+1.\\n`; got:\n{dump}"
     );
 }
 
@@ -711,7 +711,7 @@ fn erl_symlink_bare_invocation_opens_shell() {
 // CB-0: named-boot resolver + CB-1 erlc launcher (differential against OTP)
 // ---------------------------------------------------------------------------
 
-/// CB-0 + CB-1 differential proof: `dream erlc <file>` makes the named-boot
+/// CB-0 + CB-1 differential proof: `dreamvm erlc <file>` makes the named-boot
 /// resolver resolve `-boot no_dot_erlang` to `$ROOT/bin/no_dot_erlang.boot`
 /// (OTP's `init.erl::get_boot/2` search), the OTP boot script runs to
 /// completion on DREAM, and the consumed-OTP compiler (`erl_compile.beam`,
@@ -734,7 +734,7 @@ fn erl_symlink_bare_invocation_opens_shell() {
 ///        (`persistent_term:put(erl_prim_loader, {efile, undefined})`) the way
 ///        the C emulator does before `init`, so `code_server:init/3`'s
 ///        `erl_prim_loader:get_loader_config/0` answers instead of `badarg`.
-/// 2. CB-1 -- `dream erlc` exits 0 and a `.beam` lands next to the source.
+/// 2. CB-1 -- `dreamvm erlc` exits 0 and a `.beam` lands next to the source.
 ///    The compile worker (`erl_compile:compile_cmdline1/1`) does
 ///    `group_leader(whereis(standard_error), self())`; once the kernel IO
 ///    tree registers `standard_error` (logged as "kernel IO tree
@@ -789,7 +789,7 @@ fn dream_erlc_resolves_named_boot_and_runs_boot_script() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("failed to spawn dream erlc");
+        .expect("failed to spawn dreamvm erlc");
 
     let out = child.wait_with_output().expect("erlc did not exit");
     let combined = format!(
@@ -808,13 +808,13 @@ fn dream_erlc_resolves_named_boot_and_runs_boot_script() {
     // the named boot to have resolved and run to completion.
     assert!(
         out.status.success(),
-        "dream erlc exited non-zero ({:?}); got:\n{combined}",
+        "dreamvm erlc exited non-zero ({:?}); got:\n{combined}",
         out.status
     );
     let beam = scratch.path().join("cb_probe.beam");
     assert!(
         beam.is_file(),
-        "dream erlc did not write {}; the kernel IO tree (standard_error) \
+        "dreamvm erlc did not write {}; the kernel IO tree (standard_error) \
          must be registered so erl_compile's group_leader(whereis(standard_error)) \
          does not badarg. Boot output:\n{combined}",
         beam.display()

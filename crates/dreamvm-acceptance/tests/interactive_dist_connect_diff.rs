@@ -1,4 +1,4 @@
-//! Interactive `dream erl -sname/-name` outbound distribution connect (the
+//! Interactive `dreamvm erl -sname/-name` outbound distribution connect (the
 //! `-remsh` critical path), scripted-boot / native-`net_kernel`-host variant.
 //!
 //! # The gap this closes
@@ -20,7 +20,7 @@
 //!
 //! # What this proves (when green)
 //!
-//! Against a REAL OTP 29.0.1 target node, an interactive `dream erl -name ...
+//! Against a REAL OTP 29.0.1 target node, an interactive `dreamvm erl -name ...
 //! -boot no_dot_erlang` shell (the native-host path):
 //!
 //!   * `net_kernel:connect_node('tgt@...')` returns `true`, and
@@ -238,7 +238,7 @@ fn interactive_dream_erl_connect_node_dials_out() {
     // The oracle proved dist forms here, so any DREAM divergence is a real bug.
     assert!(
         out.contains("DREAM_CONNECT=true"),
-        "net_kernel:connect_node('{tgt}') from an interactive `dream erl -name -boot no_dot_erlang` \
+        "net_kernel:connect_node('{tgt}') from an interactive `dreamvm erl -name -boot no_dot_erlang` \
          (native net_kernel host) must return `true` (OTP parity), got DREAM output:\n{out}"
     );
     assert!(

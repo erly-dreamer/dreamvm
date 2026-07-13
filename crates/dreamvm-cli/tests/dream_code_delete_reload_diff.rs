@@ -213,10 +213,10 @@ B.p("loaded.from_b", loaded_b)
 
     assert!(
         !actual.timed_out,
-        "dream elixir timed out; stderr:\n{}",
+        "dreamvm elixir timed out; stderr:\n{}",
         actual.stderr
     );
-    assert_eq!(actual.code, 0, "dream elixir stderr:\n{}", actual.stderr);
+    assert_eq!(actual.code, 0, "dreamvm elixir stderr:\n{}", actual.stderr);
 
     // Pin the OTP contract directly so a reference drift is caught too: the
     // post-delete call dispatches the NEW (v2) version off the prepended dir.

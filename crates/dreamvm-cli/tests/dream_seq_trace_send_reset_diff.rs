@@ -1,5 +1,5 @@
 //! Differential test for the two seq_trace **send / monitor-DOWN** token
-//! residuals (#78 + #83), run end-to-end through the `dream` binary against
+//! residuals (#78 + #83), run end-to-end through the `dreamvm` binary against
 //! OTP-29's own `escript`.
 //!
 //! ## The gaps this guards
@@ -192,7 +192,7 @@ fn run_dream(otp_root: &Path, script: &Path) -> String {
         .env("DREAM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .output()
-        .expect("spawn dream escript");
+        .expect("spawn dreamvm escript");
     probe_lines(&String::from_utf8_lossy(&out.stdout))
 }
 

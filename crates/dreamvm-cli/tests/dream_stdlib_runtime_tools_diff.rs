@@ -38,7 +38,7 @@
 //!
 //! These modules are pure OTP stdlib bytecode loaded from the code path.
 //! DREAM does not intercept them as BIFs. Passing here proves that the full
-//! dispatch path -- `dream escript` -> OTP `.beam` -> interpreter -> lower
+//! dispatch path -- `dreamvm escript` -> OTP `.beam` -> interpreter -> lower
 //! BIF surface -- produces byte-identical output vs OTP 29.0.1's own `escript`
 //! on the same battery. Regressions in the BIF surface DREAM owns surface
 //! immediately.

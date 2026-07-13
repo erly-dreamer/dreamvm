@@ -7,7 +7,7 @@
 //! bytecode over its term / list / binary / `io_lib` BIF surface, so a
 //! divergence here means a divergence in a primitive BIF underneath -- not in
 //! the Erlang source of these modules. This test exercises the whole stack
-//! end-to-end through `dream escript` (the real bytecode path) and asserts the
+//! end-to-end through `dreamvm escript` (the real bytecode path) and asserts the
 //! tokens, AST, error tuples, pretty-printed text, and annotation accessors
 //! match OTP 29.0.1 on the same battery.
 //!
@@ -245,7 +245,7 @@ fn expected_line(i: usize) -> String {
 }
 
 /// Every scan / parse / pp / anno case renders identically on DREAM
-/// (`dream escript`, the real bytecode + BIF path) and OTP 29.0.1 (`escript`).
+/// (`dreamvm escript`, the real bytecode + BIF path) and OTP 29.0.1 (`escript`).
 /// This locks in the source-tooling backbone against regression: token
 /// annotations, scan/parse error-tuple locations, operator precedence in the
 /// AST, char/float/integer literal scanning, and the pretty-printer output.

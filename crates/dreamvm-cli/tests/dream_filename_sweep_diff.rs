@@ -4,7 +4,7 @@
 //! BIF. It runs `filename.beam` on DREAM and bottoms out in the lower-level
 //! string / binary / unicode / `os:getenv` BIF surface DREAM does own
 //! (`dreamvm-bif-erlang`, plus the erly string/unicode tables). This test
-//! exercises the whole stack end-to-end through `dream escript` -- the real
+//! exercises the whole stack end-to-end through `dreamvm escript` -- the real
 //! bytecode path -- and asserts every result matches OTP 29.0.1's `escript` on
 //! the same battery.
 //!
@@ -347,7 +347,7 @@ fn run_battery(
         .collect()
 }
 
-/// DREAM (`dream escript`, the real `filename.beam` + DREAM string/binary BIF
+/// DREAM (`dreamvm escript`, the real `filename.beam` + DREAM string/binary BIF
 /// path) reproduces OTP 29.0.1 (`escript`) on the whole `filename` battery,
 /// byte-for-byte, under both the default-XDG and override-XDG environments.
 /// OTP runs live as a sanity gate so a pinned-OTP baseline shift fails loudly

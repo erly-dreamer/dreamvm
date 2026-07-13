@@ -1,12 +1,12 @@
 //! Socket-alternative `peer:start_link/1` connection mode
 //! (`peer:start_link(#{connection => 0})`).
 //!
-//! A `dream` node must be able to start a peer child over the TCP
+//! A `dreamvm` node must be able to start a peer child over the TCP
 //! *alternative connection* -- `peer:start_link(#{connection => 0, ...})` --
 //! distinct from both default-distribution (covered by
 //! `peer_boot_concurrency_diff`) and `standard_io`. With `connection => 0` the
 //! origin opens a listen socket on an ephemeral port, the child re-execs the
-//! `dream` binary with `-user peer -origin <Ip> <Port>` and connects BACK over a
+//! `dreamvm` binary with `-user peer -origin <Ip> <Port>` and connects BACK over a
 //! plain TCP socket. The control channel is the socket, NOT Erlang distribution,
 //! so the child node does NOT join the origin's `nodes()`.
 //!
@@ -25,7 +25,7 @@
 //!
 //! # What this proves (when green)
 //!
-//! One `dream` daemon (the origin) runs a test-compiled driver that calls
+//! One `dreamvm` daemon (the origin) runs a test-compiled driver that calls
 //! `peer:start_link(#{connection => 0, ...})` and reports the outcome: the call
 //! returns `{ok, Pid, Node}` with `is_pid(Pid)` true, and the child is NOT in
 //! the origin's `nodes()` (the alternative-connection contract). For a child
@@ -143,7 +143,7 @@ fn socket_alt_peer_start_link_returns_ok_pid_node_not_in_cluster() {
     let extra: Vec<PathBuf> = vec![ebin];
 
     // One origin daemon. `export_epmd_env` so the re-execed peer child inherits
-    // the cluster's ephemeral shared EPMD (the child re-execs the `dream` binary
+    // the cluster's ephemeral shared EPMD (the child re-execs the `dreamvm` binary
     // with peer's own argv; even though the alt-connection child is
     // non-distributed, the origin daemon itself needs the shared EPMD to be
     // reachable for `cluster ping`/`rpc`).

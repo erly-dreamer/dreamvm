@@ -14,7 +14,7 @@
 //! binaries do not):
 //!
 //! ```sh
-//! DREAM_LOG=dreamvm_interp=trace dream erl -- -noshell
+//! DREAM_LOG=dreamvm_interp=trace dreamvm erl -- -noshell
 //! ```
 //!
 //! ## Event fields

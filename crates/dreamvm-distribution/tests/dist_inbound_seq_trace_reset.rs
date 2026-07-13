@@ -20,7 +20,7 @@
 //! since the reset itself is applied by the interpreter when the receiver removes
 //! the message. It is the ADR-0008-appropriate unit for the apply-path
 //! classification (the wire decode is covered by the ETF round-trip tests; the
-//! OTP-observable equivalence of the reset is covered by the `dream escript`
+//! OTP-observable equivalence of the reset is covered by the `dreamvm escript`
 //! `dream_seq_trace_send_reset_diff` differential and the 2-node
 //! `dream_seq_trace_dist_send_reset_diff`).
 

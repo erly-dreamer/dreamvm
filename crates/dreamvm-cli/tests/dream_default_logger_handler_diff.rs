@@ -21,7 +21,7 @@
 //!
 //! ## What this proves
 //!
-//! Boot a fresh node on DREAM (`dream daemon --start kernel`) and on the
+//! Boot a fresh node on DREAM (`dreamvm daemon --start kernel`) and on the
 //! mise-pinned OTP 29.0.1 `erl`, with NO user `sys.config`, then capture and
 //! diff the load-bearing logger observables:
 //!
@@ -45,7 +45,7 @@
 //! `application_controller` + `kernel_sup` boot brings up. The
 //! `dreamvm-test-harness` (used by `dreamvm-logging`'s unit tests) loads
 //! fixtures but does not boot that tree, so the lifecycle assertion lives here,
-//! at the CLI tier, where `dream daemon --start kernel` runs the real boot.
+//! at the CLI tier, where `dreamvm daemon --start kernel` runs the real boot.
 //!
 //! ## Skipped when the pinned toolchain is absent
 //!
@@ -176,7 +176,7 @@ fn dream_default_logger_handler_matches_otp() {
         // Keep the boot trace off the probe lines; errors still surface.
         .env("DREAM_LOG", "error")
         .output()
-        .expect("spawn dream daemon for the logger boot");
+        .expect("spawn dreamvm daemon for the logger boot");
     let dream_text = format!(
         "{}{}",
         String::from_utf8_lossy(&dream_out.stdout),

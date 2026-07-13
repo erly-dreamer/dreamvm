@@ -194,7 +194,7 @@ fn run_interactive(bin: &Path, prefix: &[&str], home: &Path, otp_root: &Path) ->
     marker_value(&String::from_utf8_lossy(&out.stdout))
 }
 
-/// The INTERACTIVE `dream erl` REPL must evaluate `$HOME/.erlang` before its
+/// The INTERACTIVE `dreamvm erl` REPL must evaluate `$HOME/.erlang` before its
 /// first prompt is served, so the first piped input line observes the effect --
 /// exactly like OTP's `erl`. This is the interactive analogue of
 /// [`dot_erlang_default_boot_matches_otp`]; it is what closes #191/#120.
@@ -261,7 +261,7 @@ fn interactive_repl_without_dot_erlang_does_not_hang() {
 // `erl` SYMLINK launcher path (#139)
 // ---------------------------------------------------------------------------
 //
-// The tests above drive the `dream erl` SUBcommand. This section drives the
+// The tests above drive the `dreamvm erl` SUBcommand. This section drives the
 // `erl` SYMLINK launcher (`argv[0]` basename == `erl` -> `run_as_erl_tool`),
 // which OTP's compat install and Gleam/rebar tooling use. Before #139 the
 // symlink path set `eval_erlangrc: false` unconditionally, so a bare `erl`

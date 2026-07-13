@@ -1,5 +1,5 @@
 //! Differential test for `pg:demonitor/2`'s self-mailbox flush, driving the real
-//! bytecode dispatch path in `dream escript` and byte-comparing against OTP
+//! bytecode dispatch path in `dreamvm escript` and byte-comparing against OTP
 //! 29.0.1.
 //!
 //! OTP `pg:demonitor(Scope, Ref)` unsubscribes the caller, then runs `flush/1`
@@ -18,7 +18,7 @@
 //! So any `{Ref, join|leave, _, _}` membership notification already queued in the
 //! caller's mailbox is removed by `demonitor`, while unrelated messages stay put.
 //!
-//! ## Why this lives at the `dream escript` (bytecode) level
+//! ## Why this lives at the `dreamvm escript` (bytecode) level
 //!
 //! DREAM runs OTP's real `pg.beam` as bytecode in the live VM: `pg:demonitor/2`
 //! is *not* a native host BIF on the live dispatch path (the
@@ -121,7 +121,7 @@ fn result_line<'a>(stdout: &'a str, label: &str) -> Option<&'a str> {
     stdout.lines().find(|l| l.starts_with(&format!("{label}=")))
 }
 
-/// Run `script` under both OTP `escript` and `dream escript`, returning
+/// Run `script` under both OTP `escript` and `dreamvm escript`, returning
 /// `(otp_stdout, dream_stdout)`.
 fn run_both(otp_root: &Path, script: &Path) -> (String, String) {
     let otp_out = Command::new(otp_bin(otp_root, "escript"))
@@ -134,7 +134,7 @@ fn run_both(otp_root: &Path, script: &Path) -> (String, String) {
         .env("DREAM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .output()
-        .expect("spawn dream escript");
+        .expect("spawn dreamvm escript");
     (
         String::from_utf8_lossy(&otp_out.stdout).into_owned(),
         String::from_utf8_lossy(&dream_out.stdout).into_owned(),

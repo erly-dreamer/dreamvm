@@ -589,7 +589,7 @@ pub fn parse_halt_options(options: &Term) -> Result<bool, Exception> {
 /// stdio; this mirrors that for any output already written to the Rust-side
 /// handles.
 ///
-/// Note: interactive BEAM output (`io:format`, the `dream erl` REPL) does NOT
+/// Note: interactive BEAM output (`io:format`, the `dreamvm erl` REPL) does NOT
 /// flow through `std::io::Stdout` -- `prim_tty:write_nif` writes straight to
 /// the OS fd, so this flush does not touch it. That output reaches the tty via
 /// the scheduler's halt-drain (the interpreter intercept arms it for the

@@ -201,12 +201,12 @@ fn dream_mix_test_otp_zoo_matches_oracle() {
 
     assert!(
         !dream.timed_out,
-        "dream mix test timed out after {:?}; stderr:\n{}\nstdout:\n{}",
+        "dreamvm mix test timed out after {:?}; stderr:\n{}\nstdout:\n{}",
         dream.elapsed, dream.stderr, dream.stdout
     );
     assert_eq!(
         dream.code, 0,
-        "dream mix test failed (code {}):\nstdout:\n{}\nstderr:\n{}",
+        "dreamvm mix test failed (code {}):\nstdout:\n{}\nstderr:\n{}",
         dream.code, dream.stdout, dream.stderr
     );
     let dream_result = ex_unit_result_line(&dream.stdout)
@@ -309,12 +309,12 @@ fn dream_mix_keeps_eex_on_code_path_matching_oracle() {
     let dream = run_mix_run(&scratch.join("dream"), true);
     assert!(
         !dream.timed_out,
-        "dream mix run timed out; stderr:\n{}\nstdout:\n{}",
+        "dreamvm mix run timed out; stderr:\n{}\nstdout:\n{}",
         dream.stderr, dream.stdout
     );
     assert_eq!(
         dream.code, 0,
-        "dream mix run failed:\nstdout:\n{}\nstderr:\n{}",
+        "dreamvm mix run failed:\nstdout:\n{}\nstderr:\n{}",
         dream.stdout, dream.stderr
     );
     assert!(

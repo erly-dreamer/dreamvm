@@ -135,7 +135,7 @@ fn dream_lines(script: &Path) -> std::collections::HashMap<String, String> {
         .arg(script)
         .env("RUST_LOG", "off")
         .output()
-        .expect("spawn dream escript");
+        .expect("spawn dreamvm escript");
     collect_lines(&String::from_utf8_lossy(&out.stdout))
 }
 

@@ -3989,7 +3989,7 @@ A focused C15 pass (2026-06-14) drove the SOLE remaining default-ON blocker C14
 named (9.11.17) -- the intermittent arena UAF in `dialyzer_debug_info_probe`
 (`corrupted double-linked list` / `malloc` assertion in debug, SIGSEGV in release;
 ~25% repro) -- to a root cause and CLOSED it. The flip is now **DEFAULT-ON**: the
-shipped `dream` binary runs the live copying collector. This is the v0.6 GC-spine
+shipped `dreamvm` binary runs the live copying collector. This is the v0.6 GC-spine
 perf milestone.
 
 **The hypothesis was wrong; the root cause is an arena-lifetime bug, not a HamtMap

@@ -1,4 +1,4 @@
-//! Regression: a `dream escript` run must emit ALL of its stdout before the VM
+//! Regression: a `dreamvm escript` run must emit ALL of its stdout before the VM
 //! exits, at ANY scheduler count (`+S N`, N >= 1) and via EITHER exit route
 //! (`halt/0,1`, `init:stop/0`).
 //!
@@ -116,7 +116,7 @@ fn write_escript(dir: &std::path::Path, scheduler_count: usize, route: ExitRoute
     ));
     // `%%! -noshell +S N` is how an escript hands emulator flags to the VM
     // (mirroring `escript.c::append_shebang_args`); the scheduler count MUST
-    // arrive this way, not on the `dream escript` argv, which escript reads as
+    // arrive this way, not on the `dreamvm escript` argv, which escript reads as
     // script arguments.
     let src = format!(
         "#!/usr/bin/env escript\n\
@@ -132,7 +132,7 @@ fn write_escript(dir: &std::path::Path, scheduler_count: usize, route: ExitRoute
     path
 }
 
-/// Run `dream escript <script>` once and return its `DRAIN-*` stdout lines in
+/// Run `dreamvm escript <script>` once and return its `DRAIN-*` stdout lines in
 /// order.
 fn run_escript(script: &std::path::Path) -> (bool, Vec<String>) {
     let out = Command::new(dream_bin())
@@ -140,7 +140,7 @@ fn run_escript(script: &std::path::Path) -> (bool, Vec<String>) {
         .arg(script)
         .env("RUST_LOG", "off")
         .output()
-        .expect("spawn dream escript");
+        .expect("spawn dreamvm escript");
     let lines = String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter(|l| l.starts_with("DRAIN-"))
@@ -159,7 +159,7 @@ fn assert_drains(scheduler_count: usize, route: ExitRoute) {
         let (ok, lines) = run_escript(&script);
         assert!(
             ok,
-            "dream escript exited non-zero (+S {scheduler_count}, {}, iter {iter})",
+            "dreamvm escript exited non-zero (+S {scheduler_count}, {}, iter {iter})",
             route.label()
         );
         // The teeth: exact count AND first/last present. A trailing truncation

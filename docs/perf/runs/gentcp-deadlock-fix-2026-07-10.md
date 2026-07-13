@@ -105,7 +105,7 @@ the poll cliff -- same order as OTP, no 10ms step.
 `crates/dreamvm-cli/tests/gentcp_deadlock_diff.rs` --
 `dream_gentcp_sustained_stream_matches_otp`. A bounded one-directional
 `{packet,4}` stream (600 x 64B, spawned client -> `gen_tcp:recv` server, in-VM)
-under a 3500ms internal guard, run under OTP `escript` and `dream escript`,
+under a 3500ms internal guard, run under OTP `escript` and `dreamvm escript`,
 asserting they agree. Under the bug DREAM prints `stall` (`{ok, Crc}` != `stall`);
 after, both print `{ok, Crc}`. Committed failing (asserted `left: "stall"`),
 passes with the fix (0.90s). `#[ignore]` (OTP-oracle subprocess + timing);

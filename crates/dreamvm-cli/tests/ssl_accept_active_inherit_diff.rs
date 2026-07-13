@@ -49,9 +49,10 @@ fn dream_bin() -> PathBuf {
 fn mint_self_signed(dir: &Path) -> (PathBuf, PathBuf) {
     let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("leaf key");
     let mut params = CertificateParams::new(vec!["localhost".to_owned()]).expect("params");
-    params
-        .distinguished_name
-        .push(DnType::CommonName, "dream ssl accept-active inherit probe");
+    params.distinguished_name.push(
+        DnType::CommonName,
+        "dreamvm ssl accept-active inherit probe",
+    );
     params
         .subject_alt_names
         .push(SanType::IpAddress("127.0.0.1".parse().expect("valid ip")));
@@ -166,7 +167,7 @@ fn result_line<'a>(stdout: &'a str, label: &str) -> Option<&'a str> {
 }
 
 /// Run `script` (with `cert`/`key` as ARGV) under both OTP `escript` and
-/// `dream escript`, returning `(otp_stdout, dream_stdout)`.
+/// `dreamvm escript`, returning `(otp_stdout, dream_stdout)`.
 fn run_both(otp_root: &Path, script: &Path, cert: &Path, key: &Path) -> (String, String) {
     let otp_out = Command::new(otp_bin(otp_root, "escript"))
         .arg(script)
@@ -182,7 +183,7 @@ fn run_both(otp_root: &Path, script: &Path, cert: &Path, key: &Path) -> (String,
         .env("DREAM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .output()
-        .expect("spawn dream escript");
+        .expect("spawn dreamvm escript");
     (
         String::from_utf8_lossy(&otp_out.stdout).into_owned(),
         String::from_utf8_lossy(&dream_out.stdout).into_owned(),

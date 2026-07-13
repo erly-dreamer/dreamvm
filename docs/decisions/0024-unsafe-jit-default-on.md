@@ -48,7 +48,7 @@ The evidence chain (verbatim numbers + method in
 ## Decision
 
 `default = [..., "unsafe-jit"]` in `crates/dreamvm-cli/Cargo.toml`. The
-shipped `dream` binary runs the JIT.
+shipped `dreamvm` binary runs the JIT.
 
 The opt-out contract: `--no-default-features --features
 unsafe-arena,embedded-otp,embedded-elixir` builds the pure-interpreter

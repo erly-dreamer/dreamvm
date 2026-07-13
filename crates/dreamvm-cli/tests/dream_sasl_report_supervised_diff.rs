@@ -6,7 +6,7 @@
 //! KA-1 made the supervised logger tree live on the AC-driven daemon boot
 //! (`logger` / `logger_sup` / `logger_std_h` are real `kernel_sup`-rooted
 //! pids). KA-2 is the activation proof: when the `sasl` application is started
-//! through the daemon's `run_start_apps` path (`dream daemon --start sasl`,
+//! through the daemon's `run_start_apps` path (`dreamvm daemon --start sasl`,
 //! which `application:ensure_all_started(sasl)`s and brings kernel up first),
 //! the SASL report family and the legacy `error_logger` reports flow through
 //! that live, supervised mechanism and render OTP-faithfully.
@@ -45,7 +45,7 @@
 //! `dreamvm-test-harness` does not boot that tree; an inline-`ensure_all_started`
 //! escript does not exercise the daemon's app-start path. So both reference and
 //! candidate boot the full VM: OTP via `erl -boot start_sasl`, DREAM via
-//! `dream daemon --start sasl`.
+//! `dreamvm daemon --start sasl`.
 //!
 //! ## Single-key reports (LANDMINE)
 //!
@@ -255,7 +255,7 @@ fn dream_sasl_reports_route_through_supervised_logger_like_otp() {
         "OTP oracle drifted: no =SUPERVISOR REPORT== with errorContext: child_terminated\n{otp_text}"
     );
 
-    // --- DREAM: dream daemon --start sasl (run_start_apps ->
+    // --- DREAM: dreamvm daemon --start sasl (run_start_apps ->
     //     ensure_all_started(sasl) brings kernel + the supervised logger up,
     //     then sasl). The trailing erl-flags carry the code path + the probe.
     let mut dream_cmd = Command::new(dream_bin());
@@ -279,7 +279,7 @@ fn dream_sasl_reports_route_through_supervised_logger_like_otp() {
         // still surface on stderr.
         .env("DREAM_LOG", "error")
         .output()
-        .expect("spawn dream daemon --start sasl");
+        .expect("spawn dreamvm daemon --start sasl");
     let dream_text = combine(&dream_out);
     let dream = scan_markers(&dream_text);
 
@@ -385,7 +385,7 @@ fn dream_sasl_start_attaches_its_handler_to_supervised_logger_like_otp() {
         "OTP oracle drifted: sasl handler module must be logger_std_h\n{otp_text}"
     );
 
-    // --- DREAM: dream daemon --start sasl -kernel logger_sasl_compatible true
+    // --- DREAM: dreamvm daemon --start sasl -kernel logger_sasl_compatible true
     let mut dream_cmd = Command::new(dream_bin());
     dream_cmd
         .arg("daemon")
@@ -406,7 +406,7 @@ fn dream_sasl_start_attaches_its_handler_to_supervised_logger_like_otp() {
         .arg(probe_eval)
         .env("DREAM_LOG", "error")
         .output()
-        .expect("spawn dream daemon --start sasl (logger_sasl_compatible)");
+        .expect("spawn dreamvm daemon --start sasl (logger_sasl_compatible)");
     let dream_text = combine(&dream_out);
 
     let dream_hid = line_value(&dream_text, "SASL_HID").unwrap_or_else(|| {
@@ -617,7 +617,7 @@ fn dream_supervisor_progress_report_field_set_matches_otp() {
         );
     }
 
-    // --- DREAM: dream daemon --start sasl -kernel logger_level info ----------
+    // --- DREAM: dreamvm daemon --start sasl -kernel logger_level info ----------
     let mut dream_cmd = Command::new(dream_bin());
     dream_cmd
         .arg("daemon")
@@ -642,7 +642,7 @@ fn dream_supervisor_progress_report_field_set_matches_otp() {
         // OTP-faithful report stream stands alone.
         .env("DREAM_LOG", "error")
         .output()
-        .expect("spawn dream daemon --start sasl (logger_level info)");
+        .expect("spawn dreamvm daemon --start sasl (logger_level info)");
     let dream_text = combine(&dream_out);
     let dream_block = extract_started_block(&dream_text, "ka2_progress_probe").unwrap_or_else(|| {
         panic!(

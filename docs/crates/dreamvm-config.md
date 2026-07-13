@@ -112,7 +112,7 @@ remain supported for OTP-release compatibility and are parsed here too.
     zero in either resolves to OFF (the same zero=unset stance as the
     resilience caps), so a partial config never silently bounds the log. The
     knobs are consumed by `dreamvm-logging`'s rolling-file target; the daemon +
-    `dream run` paths pass the resolved `file`/`rotation` to
+    `dreamvm run` paths pass the resolved `file`/`rotation` to
     `dreamvm_logging::init_with_target`.
 - Precedence resolution, highest wins: CLI flags > environment variables >
   `dream.toml` > built-in defaults. One documented merge order; each field

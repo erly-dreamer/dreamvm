@@ -16,7 +16,7 @@
 //! `function_clause` / `{badrecord, ...}` inside `dict`'s internals. The arm
 //! also never re-pushed the sentinel.
 //!
-//! This is why `dream dialyzer --build_plt` crashed at
+//! This is why `dreamvm dialyzer --build_plt` crashed at
 //! `dialyzer_codeserver.erl:122` with `{badrecord, ok}` just after "Removing
 //! edges... done": the codeserver's `ets_dict_to_dict/1` is a TAIL-called
 //! `ets:foldl(fun({K,V},D) -> dict:store(K,V,D) end, dict:new(), Table)`.

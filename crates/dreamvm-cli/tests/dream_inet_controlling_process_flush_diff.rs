@@ -1,5 +1,5 @@
 //! Differential tests for `gen_udp` / `gen_tcp` `controlling_process/2`, driving
-//! the real bytecode dispatch path in `dream escript` and byte-comparing against
+//! the real bytecode dispatch path in `dreamvm escript` and byte-comparing against
 //! OTP 29.0.1.
 //!
 //! OTP `inet:controlling_process(Socket, NewOwner)` has three observable legs:
@@ -132,7 +132,7 @@ fn result_line<'a>(stdout: &'a str, label: &str) -> Option<&'a str> {
     stdout.lines().find(|l| l.starts_with(&format!("{label}=")))
 }
 
-/// Run `script` under both OTP `escript` and `dream escript`, returning
+/// Run `script` under both OTP `escript` and `dreamvm escript`, returning
 /// `(otp_stdout, dream_stdout)`.
 fn run_both(otp_root: &Path, script: &Path) -> (String, String) {
     let otp_out = Command::new(otp_bin(otp_root, "escript"))
@@ -145,7 +145,7 @@ fn run_both(otp_root: &Path, script: &Path) -> (String, String) {
         .env("DREAM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .output()
-        .expect("spawn dream escript");
+        .expect("spawn dreamvm escript");
     (
         String::from_utf8_lossy(&otp_out.stdout).into_owned(),
         String::from_utf8_lossy(&dream_out.stdout).into_owned(),

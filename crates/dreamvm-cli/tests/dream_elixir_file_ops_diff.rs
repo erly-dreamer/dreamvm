@@ -223,10 +223,10 @@ fn elixir_file_copy_battery_matches_otp() {
 
     assert!(
         !actual.timed_out,
-        "dream elixir timed out; stderr:\n{}",
+        "dreamvm elixir timed out; stderr:\n{}",
         actual.stderr
     );
-    assert_eq!(actual.code, 0, "dream elixir stderr:\n{}", actual.stderr);
+    assert_eq!(actual.code, 0, "dreamvm elixir stderr:\n{}", actual.stderr);
 
     assert_eq!(
         actual.stdout, reference.stdout,

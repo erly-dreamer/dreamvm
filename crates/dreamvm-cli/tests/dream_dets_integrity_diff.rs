@@ -10,7 +10,7 @@
 //! ## Surface covered
 //!
 //! - **Byte-for-byte file format.** A fixed dataset (ints, atoms, nested
-//!   tuples, binaries) written by `dream escript` and by OTP `escript` produces
+//!   tuples, binaries) written by `dreamvm escript` and by OTP `escript` produces
 //!   an identical file on disk, and each VM reads the other's file back to the
 //!   same `phash2` of the sorted contents. This is the load-bearing fact for
 //!   mnesia disc_copies portability: a DREAM node and a C-BEAM node must share

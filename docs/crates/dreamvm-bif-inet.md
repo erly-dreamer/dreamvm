@@ -336,7 +336,7 @@ Both of the prior residuals are now CLOSED (root-caused + fixed against OTP
    case -- the kernel-boot fixture / unit harness with no tokio runtime -- and
    returns `{error, eafnosupport}` (the same value the old `prim_inet:open` stub
    surfaced), falling through to the OTP `{ok, []}` fallback exactly as before;
-   it succeeds only when a runtime is present (the daemon / `dream escript`). OTP
+   it succeeds only when a runtime is present (the daemon / `dreamvm escript`). OTP
    source: `lib/kernel/src/inet_udp.erl` `open/1,2` / `close/1`;
    `inet_config.erl:224` `set_hostname/0`.
 2. **`gen_tcp:connect` default-`{active, true}` delivery never armed -- CLOSED.**

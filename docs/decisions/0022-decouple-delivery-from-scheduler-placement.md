@@ -172,7 +172,7 @@ is placement-only via the `dreamvm-sched` `steal_enabled` gate: both migration
 mechanisms (`try_steal_on_idle` pull + `try_push_rebalance` push) already check
 `steal_enabled`, so defaulting it OFF (the scheduler-builder default in
 `dreamvm-sched/src/lib.rs`) disables migration on EVERY path that shares it
-(`dream escript`/`run`/`-eval`/the daemon compute path). The serving daemon is
+(`dreamvm escript`/`run`/`-eval`/the daemon compute path). The serving daemon is
 already N=1 by construction (the async-I/O hazard), so serving mnesia -- the
 headline use -- is unaffected either way. It is a ZERO-DEBT stopgap: it builds
 nothing this ADR must tear down (it flags off a feature), it matches the design's
@@ -181,8 +181,8 @@ ADR lands.
 
 IMPLEMENTATION NOTE: the bridge MUST live at the `dreamvm-sched` `steal_enabled`
 default, NOT the `daemon_cmd` `set_steal_enabled` subcommand toggle -- the wedge
-surfaces on the `dream escript`/compute path (verified 2026-06-29:
-`dream_mnesia_contended_txn_cross_scheduler_matches_otp` runs via `dream escript`,
+surfaces on the `dreamvm escript`/compute path (verified 2026-06-29:
+`dream_mnesia_contended_txn_cross_scheduler_matches_otp` runs via `dreamvm escript`,
 which uses the builder default, so flipping only the daemon toggle leaves it
 wedging 34/40). Cost: the lost parallel-compute steal-scaling is v0.7 perf
 territory (dispatch-cliff-bound regardless of steal). Sequence: take the bridge

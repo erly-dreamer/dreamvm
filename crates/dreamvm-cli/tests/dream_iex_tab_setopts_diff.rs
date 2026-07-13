@@ -26,7 +26,7 @@
 //!    expander. `erlang_loaded_lists_all_loaded_modules` pins its shape.
 //!
 //! Both drivers are plain escripts (NO interactive PTY -- a missing timeout on a
-//! PTY repro is what wedged the prior lane), run on `dream escript` and OTP's
+//! PTY repro is what wedged the prior lane), run on `dreamvm escript` and OTP's
 //! own `escript` against the same pinned OTP 29.0.1, comparing the script's own
 //! `io:format` stdout byte-for-byte.
 

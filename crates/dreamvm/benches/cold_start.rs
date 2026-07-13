@@ -43,7 +43,7 @@
 // (discovering the OTP root, listing ebin dirs) happens once outside the timed
 // region. Each `kernel_boot_to_ready` iteration builds a brand-new `Scheduler`
 // and boots it from scratch -- a genuine COLD start every iteration (no warm
-// scheduler reuse), which is the figure an operator sees on `dream` startup.
+// scheduler reuse), which is the figure an operator sees on `dreamvm` startup.
 //
 // Boot is expensive (real OTP modules load + execute), so the sample size is
 // small and the iteration count is low by construction -- this is a

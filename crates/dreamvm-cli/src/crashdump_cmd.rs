@@ -1,11 +1,11 @@
-//! The `dream crashdump <file>` subcommand: read a DREAM CBOR crashdump and
+//! The `dreamvm crashdump <file>` subcommand: read a DREAM CBOR crashdump and
 //! print it as pretty JSON for operator consumption.
 //!
 //! ## Z1 wiring seam
 //!
 //! This module is self-contained so the Z1 CLI-growth chunk (which owns the
 //! top-level command enum) can absorb it with a one-line dispatch. Z2 wires the
-//! minimum to make `dream crashdump <file>` work today:
+//! minimum to make `dreamvm crashdump <file>` work today:
 //!
 //! - a [`CrashdumpArgs`] clap args struct (the `<file>` positional), and
 //! - [`run`], which reads + validates the dump and prints JSON, returning the
@@ -34,7 +34,7 @@ const EXIT_USAGE: u8 = 2;
 /// Exit 3: the file is not a valid / compatible DREAM crashdump.
 const EXIT_BAD_DUMP: u8 = 3;
 
-/// Arguments for `dream crashdump`.
+/// Arguments for `dreamvm crashdump`.
 ///
 /// A `clap::Args` (not a top-level `Parser`/`Subcommand`) so Z1 can embed it as
 /// a single `Command` variant without restructuring this module.

@@ -1,4 +1,4 @@
-//! `dream escript` SFTP end-to-end differential: DREAM vs C BEAM (OTP 29.0.1).
+//! `dreamvm escript` SFTP end-to-end differential: DREAM vs C BEAM (OTP 29.0.1).
 //!
 //! This is the standing gate for the SSH *channel* + the SFTP *protocol*
 //! (`ssh_xfer`'s `SSH_FXP_*` messages) + the `file` ops underneath, all working

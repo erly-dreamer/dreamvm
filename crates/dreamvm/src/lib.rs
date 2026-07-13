@@ -735,7 +735,7 @@ impl Vm {
         // dirs. Copying only `get_path()` left those dirs on the scheduler with
         // no archive behind them, so callee auto-load found the virtual dir but
         // read `nofile` -- the embedded stdlib was unreachable from a scheduled
-        // run (e.g. the `dream run` result printer driving `io_lib:format`).
+        // run (e.g. the `dreamvm run` result printer driving `io_lib:format`).
         if !self.code_path.is_empty() {
             *sched.code_path_mut() = self.code_path.clone();
         }
@@ -3661,9 +3661,9 @@ mod tests {
     // pre-loaded with `Vm::load`.
     //
     // The canonical failing case was:
-    //   `dream run ping_pong_bench.beam 'ping_pong_bench:run/1' 5`
+    //   `dreamvm run ping_pong_bench.beam 'ping_pong_bench:run/1' 5`
     //   -> undef on `g1_counter:start_link/0`
-    // because `dream run` did not wire its `--pa` code path into the scheduler.
+    // because `dreamvm run` did not wire its `--pa` code path into the scheduler.
     //
     // OTP citation: the auto-load hook mirrors `error_handler:undefined_function/3`
     // -> `code:ensure_loaded/1` in OTP's interactive mode

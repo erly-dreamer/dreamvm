@@ -20,7 +20,7 @@
 //! io-server runs its write -- the output is LOST. Empirically this lost the
 //! ENTIRE scripted output ~half the time at `+S 8`.
 //!
-//! This is a standalone correctness bug for anyone running `dream +S N -eval`
+//! This is a standalone correctness bug for anyone running `dreamvm +S N -eval`
 //! today, and the hard prerequisite to flipping the default scheduler count to
 //! N=CPU (keystone chunk 6, reverted because of exactly this race).
 //!
@@ -60,7 +60,7 @@ fn dream_bin() -> PathBuf {
     bin
 }
 
-/// Run `dream erl +S <n> -noshell -eval '<print payload>, halt(0)'` once and
+/// Run `dreamvm erl +S <n> -noshell -eval '<print payload>, halt(0)'` once and
 /// return the captured stdout (trimmed of the trailing newline).
 fn run_eval_at(scheduler_count: usize) -> String {
     let eval = format!("io:format(\"~s~n\", [\"{PAYLOAD}\"]), halt(0).");
@@ -73,10 +73,10 @@ fn run_eval_at(scheduler_count: usize) -> String {
         .arg(&eval)
         .env("RUST_LOG", "off")
         .output()
-        .expect("spawn dream erl -eval");
+        .expect("spawn dreamvm erl -eval");
     assert!(
         out.status.success(),
-        "dream erl +S {scheduler_count} -eval exited non-zero: {:?}\nstderr:\n{}",
+        "dreamvm erl +S {scheduler_count} -eval exited non-zero: {:?}\nstderr:\n{}",
         out.status,
         String::from_utf8_lossy(&out.stderr)
     );

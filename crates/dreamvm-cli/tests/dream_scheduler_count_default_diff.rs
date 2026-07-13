@@ -25,7 +25,7 @@
 //! default-case test sets `DREAM_SCHEDULERS_NO_TEST_PIN=1` to disable ONLY the
 //! pin (the explicit-`+S` and `DREAM_SCHEDULERS` rungs are unaffected by it).
 //! Production (release) builds never apply the pin, so this measures exactly
-//! what a real `dream` daemon does at its default.
+//! what a real `dreamvm` daemon does at its default.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -40,7 +40,7 @@ fn dream_bin() -> PathBuf {
     bin
 }
 
-/// Run `dream erl [+S n] -noshell -eval 'print schedulers'` with the given
+/// Run `dreamvm erl [+S n] -noshell -eval 'print schedulers'` with the given
 /// extra env and return the reported scheduler count. `extra_env` lets a case
 /// set `DREAM_SCHEDULERS` and/or `DREAM_SCHEDULERS_NO_TEST_PIN`.
 fn reported_schedulers(plus_s: Option<u32>, extra_env: &[(&str, &str)]) -> usize {
@@ -56,10 +56,10 @@ fn reported_schedulers(plus_s: Option<u32>, extra_env: &[(&str, &str)]) -> usize
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
-    let out = cmd.output().expect("spawn dream erl -eval");
+    let out = cmd.output().expect("spawn dreamvm erl -eval");
     assert!(
         out.status.success(),
-        "dream erl -eval exited non-zero: {:?}\nstderr:\n{}",
+        "dreamvm erl -eval exited non-zero: {:?}\nstderr:\n{}",
         out.status,
         String::from_utf8_lossy(&out.stderr)
     );

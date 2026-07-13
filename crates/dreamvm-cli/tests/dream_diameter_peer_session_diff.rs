@@ -1,5 +1,5 @@
 //! Differential test: a **live diameter peer session** over loopback TCP on
-//! DREAM (`dream escript`) drives a full RFC 6733 Base capabilities-exchange
+//! DREAM (`dreamvm escript`) drives a full RFC 6733 Base capabilities-exchange
 //! handshake + a real request/answer round-trip + a peer teardown that is
 //! byte-identical to OTP-29's own `escript`.
 //!

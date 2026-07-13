@@ -21,7 +21,7 @@
 //! (`dreamvm_user_io:start_user_drv/0`, wired through `ensure_kernel_io/0` in
 //! the daemon's `register_kernel_io_processes`) that speaks the `gen_statem:call`
 //! wire protocol for `{start_shell, Args}` and replies with OTP's exact value
-//! for the no-TTY case. Interactive `dream erl` and `dream iex` use the full
+//! for the no-TTY case. Interactive `dreamvm erl` and `dreamvm iex` use the full
 //! `user_drv`/`group`/`prim_tty` stack instead.
 //!
 //! ## Why differential, not golden

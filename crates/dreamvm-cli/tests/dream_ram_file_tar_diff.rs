@@ -1,5 +1,5 @@
 //! Differential test for the in-VM `ram_file_drv` driver via `erl_tar` and
-//! `ram_file`, run through `dream escript` against OTP-29's own `escript`.
+//! `ram_file`, run through `dreamvm escript` against OTP-29's own `escript`.
 //!
 //! ## What this guards
 //!

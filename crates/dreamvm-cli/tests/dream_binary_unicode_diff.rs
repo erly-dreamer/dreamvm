@@ -3,7 +3,7 @@
 //!
 //! Both modules are NIF-backed in OTP.  DREAM supplies native BIF implementations
 //! in `dreamvm-bif-erlang` (`binary_mod.rs` and `unicode.rs`).  This battery
-//! drives an escript through `dream escript` AND the pinned OTP `escript`, then
+//! drives an escript through `dreamvm escript` AND the pinned OTP `escript`, then
 //! asserts line-exact equality on every probe's printed value.
 //!
 //! ## Surface covered
@@ -445,12 +445,12 @@ fn binary_module_matches_otp() {
     let _ = std::fs::remove_file(&script);
     assert!(
         !dream_run.timed_out,
-        "dream escript timed out; stderr:\n{}",
+        "dreamvm escript timed out; stderr:\n{}",
         dream_run.stderr
     );
     assert_eq!(
         dream_run.code, 0,
-        "dream escript failed; stderr:\n{}\nstdout:\n{}",
+        "dreamvm escript failed; stderr:\n{}\nstdout:\n{}",
         dream_run.stderr, dream_run.stdout
     );
     let dream_lines = probe_lines(&dream_run.stdout);
@@ -499,12 +499,12 @@ fn unicode_module_matches_otp() {
     let _ = std::fs::remove_file(&script);
     assert!(
         !dream_run.timed_out,
-        "dream escript timed out; stderr:\n{}",
+        "dreamvm escript timed out; stderr:\n{}",
         dream_run.stderr
     );
     assert_eq!(
         dream_run.code, 0,
-        "dream escript failed; stderr:\n{}\nstdout:\n{}",
+        "dreamvm escript failed; stderr:\n{}\nstdout:\n{}",
         dream_run.stderr, dream_run.stdout
     );
     let dream_lines = probe_lines(&dream_run.stdout);

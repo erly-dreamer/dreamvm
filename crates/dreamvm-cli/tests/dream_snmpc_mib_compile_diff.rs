@@ -1,5 +1,5 @@
 //! Differential test: the SNMP MIB compiler (`snmpc:compile/2`) emits a
-//! byte-identical compiled `.bin` on DREAM (`dream escript`) vs OTP-29's own
+//! byte-identical compiled `.bin` on DREAM (`dreamvm escript`) vs OTP-29's own
 //! `escript`.
 //!
 //! ## Why this is a deep snmp surface
@@ -116,7 +116,7 @@ fn run_dream(otp_root: &Path, script: &Path, args: &[&str]) -> Run {
         .env("DREAM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .output()
-        .expect("spawn dream escript");
+        .expect("spawn dreamvm escript");
     Run {
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
         code: out.status.code().unwrap_or(-1),

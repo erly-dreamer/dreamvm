@@ -382,7 +382,7 @@ fn dream_logger_handler_runtime_matches_otp() {
             .arg(&dream_dir)
             .env("DREAM_LOG", "off")
             .env("RUST_LOG", "off"),
-        "dream escript",
+        "dreamvm escript",
     );
 
     let _ = std::fs::remove_file(&script);

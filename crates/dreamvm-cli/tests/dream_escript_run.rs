@@ -80,7 +80,7 @@ fn run_dream_escript(otp_root: &Path, script: &Path, args: &[&str]) -> Run {
         .env("DREAM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .output()
-        .expect("spawn dream escript");
+        .expect("spawn dreamvm escript");
     Run {
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
         code: out.status.code().unwrap_or(-1),
@@ -461,7 +461,7 @@ fn dream_escript_stacktrace_file_is_verbatim_absolute_path_like_otp() {
 /// `{init,start_em,1,[]}`, `{init,do_boot,3,[]}` -- NOT in DREAM's internal
 /// boot driver.
 ///
-/// `dream escript` walks the boot script through `dreamvm_boot_driver`
+/// `dreamvm escript` walks the boot script through `dreamvm_boot_driver`
 /// (DREAM's analogue of `init:do_boot/3 -> start_em/1 -> start_it/1`), so an
 /// untreated trace leaked `{dreamvm_boot_driver,handle_apply,3,_}` /
 /// `{dreamvm_boot_driver,eval_script,1,_}` where C BEAM shows the `init` chain
@@ -500,7 +500,7 @@ fn dream_escript_boot_tail_stacktrace_matches_otp() {
 /// (interactive default, not embedded) on top of the `erl_prim_loader`
 /// interactive-boot fix. Two things must both hold, and they are coupled:
 ///
-/// 1. **Interactive in-process kernel boot must succeed.** A `dream escript`
+/// 1. **Interactive in-process kernel boot must succeed.** A `dreamvm escript`
 ///    boots the kernel through `BootExecutor::run`; on the interactive
 ///    `code_server:init/3` path that walks
 ///    `create_namedb -> insert_dir -> absname -> erl_prim_loader:get_cwd/0 ->
@@ -828,7 +828,7 @@ fn dream_escript_boot_resident_set_matches_otp_lazy_loading() {
 /// scalar form already matched.
 ///
 /// Differential: run the same probe escript through OTP's `escript` and
-/// `dream escript`, asserting identical stdout + exit code.
+/// `dreamvm escript`, asserting identical stdout + exit code.
 #[test]
 fn dream_escript_code_module_status_list_form_like_otp() {
     let Some(otp_root) = mise_otp_root() else {
@@ -876,7 +876,7 @@ fn dream_escript_code_module_status_list_form_like_otp() {
 ///      by the tail-caller's *caller*. A NON-tail undef (the call result is
 ///      consumed) keeps the caller frame.
 ///
-/// `tu.erl` is compiled by OTP's own `erlc` to a real `.beam`; `dream escript`
+/// `tu.erl` is compiled by OTP's own `erlc` to a real `.beam`; `dreamvm escript`
 /// loads those exact bytes and runs `tu:probe/0` on DREAM's VM, while OTP's
 /// `escript` runs the same `.beam` on C BEAM. `probe/0` catches three undef
 /// flavours and keeps only the USER-MODULE prefix of each trace (frames in

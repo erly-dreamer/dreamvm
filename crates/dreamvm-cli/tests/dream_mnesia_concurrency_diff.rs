@@ -263,7 +263,7 @@ fn run_driver(
 }
 
 /// Every concurrency / isolation / explicit-lock probe in the stable driver
-/// produces a byte-identical result on DREAM (`dream escript` -- real
+/// produces a byte-identical result on DREAM (`dreamvm escript` -- real
 /// `mnesia.beam` over DREAM's ETS + scheduler) and OTP 29.0.1 (`escript`). OTP
 /// runs live as a sanity gate; a baseline drift fails loudly.
 ///
@@ -315,7 +315,7 @@ fn dream_mnesia_concurrency_matches_otp() {
 ///
 /// Fixed for v0.6 by the ADR-0022 placement-only bridge: `dreamvm-sched`'s
 /// `steal_enabled` defaults OFF, disabling migration on every path that shares it
-/// (including this `dream escript` path), so the runtime distributes load by
+/// (including this `dreamvm escript` path), so the runtime distributes load by
 /// placement and FIFO holds. The proper fix is ADR-0022's decoupled per-process
 /// delivery, after which migration re-enables and stays FIFO-safe. The test is now
 /// part of the battery (no longer `#[ignore]`d).

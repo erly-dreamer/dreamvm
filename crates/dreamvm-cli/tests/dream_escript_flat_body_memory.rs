@@ -1,4 +1,4 @@
-//! Regression: a `dream escript` whose interpreted `main/1` body is a long flat
+//! Regression: a `dreamvm escript` whose interpreted `main/1` body is a long flat
 //! sequence of statements stays within a bounded RSS envelope.
 //!
 //! ## The bug this pins
@@ -89,7 +89,7 @@ fn rss_kb(pid: u32) -> Option<u64> {
     None
 }
 
-/// A `dream escript` whose interpreted body is 150 sequential statements
+/// A `dreamvm escript` whose interpreted body is 150 sequential statements
 /// completes with a peak RSS well under 1.5 GB. Pre-fix the per-statement
 /// whole-map re-copy drove RSS past 3 GB (OOM under load); the fix keeps it
 /// near the constant runtime baseline.
@@ -130,7 +130,7 @@ fn dream_escript_flat_body_rss_bounded() {
 
     assert!(
         status.success(),
-        "dream escript flat body did not exit cleanly (status {:?}); pre-fix \
+        "dreamvm escript flat body did not exit cleanly (status {:?}); pre-fix \
          this can OOM",
         status.code(),
     );
@@ -141,7 +141,7 @@ fn dream_escript_flat_body_rss_bounded() {
     );
     assert!(
         peak_kb < RSS_CAP_KB,
-        "dream escript flat body peaked at {peak_kb} KiB RSS, over the \
+        "dreamvm escript flat body peaked at {peak_kb} KiB RSS, over the \
          {RSS_CAP_KB} KiB bound -- the per-statement whole-map re-copy \
          regression (put_map_* via Term::hamt_map instead of \
          Term::hamt_map_offheap) is back",

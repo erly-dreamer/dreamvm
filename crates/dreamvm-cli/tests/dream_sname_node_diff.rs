@@ -10,8 +10,8 @@
 //! DREAM because the split produces a one-element list, not two.
 //!
 //! The test drives three paths:
-//!   1. `dream erl -sname mynode -noshell -eval '...'` (erl mode)
-//!   2. `dream escript <script>` where the script has a `%%! -sname mynode` header
+//!   1. `dreamvm erl -sname mynode -noshell -eval '...'` (erl mode)
+//!   2. `dreamvm escript <script>` where the script has a `%%! -sname mynode` header
 //!   3. `-sname mynode@explicithost` must pass the explicit host through unchanged
 //!   4. no name flag -> `nonode@nohost` (control, must remain unchanged)
 //!
@@ -49,7 +49,7 @@ fn stdout_of(cmd: &mut Command) -> String {
 const NODE_EVAL: &str = "io:format(\"~p~n\",[node()]),halt().";
 
 // ---------------------------------------------------------------------------
-// Case 1: `dream erl -sname mynode` -- bare name gets @host appended
+// Case 1: `dreamvm erl -sname mynode` -- bare name gets @host appended
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -95,14 +95,14 @@ fn sname_bare_erl_appends_hostname_matching_otp() {
 
     assert_eq!(
         dream_out, otp_out,
-        "D5 regression: `dream erl -sname dreamnodetest` node() must match OTP.\n\
+        "D5 regression: `dreamvm erl -sname dreamnodetest` node() must match OTP.\n\
          OTP:   {otp_out:?}\n\
          DREAM: {dream_out:?}"
     );
 }
 
 // ---------------------------------------------------------------------------
-// Case 2: `dream escript` with `%%! -sname mynode` header
+// Case 2: `dreamvm escript` with `%%! -sname mynode` header
 // ---------------------------------------------------------------------------
 
 #[test]

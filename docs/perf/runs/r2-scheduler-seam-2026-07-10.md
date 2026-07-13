@@ -65,7 +65,7 @@ Correctness verified each build: ring -> 50, ping_pong -> 10000, mutual ->
 
 ## Results (instructions:u, median of 3)
 
-| row (dream run, N=1)     | before   | after    | delta   | verdict |
+| row (dreamvm run, N=1)     | before   | after    | delta   | verdict |
 | ------------------------ | -------: | -------: | ------: | ------- |
 | ring 1000 x 50000 hops   | 674.05M  | 645.2M   | -4.3%   | KEEP    |
 | gen_server 10000 rounds  | 1120.5M  | 1121.9M  | +0.13%  | neutral |
@@ -166,7 +166,7 @@ Implementation:
 
 ### R2c results (instructions:u, median of 3, base 0314d76c)
 
-| row (dream run, N=1)     | before   | R2b      | R2c      | R2c vs base |
+| row (dreamvm run, N=1)     | before   | R2b      | R2c      | R2c vs base |
 | ------------------------ | -------: | -------: | -------: | ----------: |
 | ring 1000 x 50000 hops   | 674.05M  | 645.2M   | 645.4M   | -4.3%       |
 | gen_server 10000 rounds  | 1120.5M  | 1121.9M  | 1114.4M  | -0.54%      |

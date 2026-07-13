@@ -1,5 +1,5 @@
 //! End-to-end regression guard for the v0.6 Phoenix/Elixir CLUSTERING headline:
-//! two `dream elixir --name` nodes must form a distribution cluster and exchange
+//! two `dreamvm elixir --name` nodes must form a distribution cluster and exchange
 //! a cross-node call.
 //!
 //! This is the capstone over the whole v0.6 distribution surface -- it exercises
@@ -146,7 +146,7 @@ fn two_dream_elixir_nodes_form_a_cluster() {
     // The epmd gate proved distribution forms here, so any divergence is a real bug.
     assert!(
         line.contains("ping=:pong"),
-        "node A's Node.ping(B) must return :pong (two dream elixir nodes cluster); got {line:?}\n\
+        "node A's Node.ping(B) must return :pong (two dreamvm elixir nodes cluster); got {line:?}\n\
          stderr:\n{stderr}"
     );
     assert!(

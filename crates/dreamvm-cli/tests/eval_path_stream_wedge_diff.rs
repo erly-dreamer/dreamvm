@@ -2,10 +2,10 @@
 //!
 //! The gen_tcp sustained-load fix (task #32) cured the ~10 ms per-op idle poll,
 //! but a residual **pipeline-depth deadlock** stalled a sustained one-directional
-//! stream on the `dream erl -noshell -eval` / `-run` / `-s` front door: past a few
+//! stream on the `dreamvm erl -noshell -eval` / `-run` / `-s` front door: past a few
 //! dozen frames one `gen_tcp:recv` and one `gen_tcp:send` trap stranded forever
 //! and the boot driver spun its 30 s retry budget to a wedge. The SAME workload
-//! streamed fine via `dream escript`.
+//! streamed fine via `dreamvm escript`.
 //!
 //! Root cause was NOT the boot pump and NOT the socket layer: it was `trap_io`
 //! handing the scheduler a `tokio::JoinHandle`-backed trap future. The scheduler
@@ -19,7 +19,7 @@
 //!
 //! This test streams a bounded one-directional `{packet, 4}` flow in-VM (a
 //! spawned client -> a `gen_tcp:recv` server) through BOTH front doors -- the
-//! `-eval` boot-eval path AND `dream escript` -- and asserts each agrees with
+//! `-eval` boot-eval path AND `dreamvm escript` -- and asserts each agrees with
 //! OTP 29.0.1's crc. The two legs pin the asymmetry: under the bug the `-eval`
 //! leg wedges (no result within the wall-clock guard) while the escript leg
 //! passes; after the fix both fold OTP's crc.

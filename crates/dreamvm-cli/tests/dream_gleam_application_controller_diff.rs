@@ -62,7 +62,7 @@ fn run_dream_erl(tmp: &Path, args: &[&str]) -> String {
         .args(args)
         .timeout(std::time::Duration::from_secs(30))
         .output()
-        .unwrap_or_else(|e| panic!("failed to run dream erl shim: {e}"));
+        .unwrap_or_else(|e| panic!("failed to run dreamvm erl shim: {e}"));
     let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
     combined.push_str(&String::from_utf8_lossy(&out.stderr));
     combined

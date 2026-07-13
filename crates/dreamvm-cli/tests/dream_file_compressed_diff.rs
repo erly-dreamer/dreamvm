@@ -1,5 +1,5 @@
 //! Differential test for transparent gzip read/write via
-//! `file:open(F, [compressed])`, run through `dream escript` against OTP-29's
+//! `file:open(F, [compressed])`, run through `dreamvm escript` against OTP-29's
 //! own `escript`.
 //!
 //! ## What this guards

@@ -1,5 +1,5 @@
 //! Differential test: a **live megaco MG<->MGC session** over loopback UDP on
-//! DREAM (`dream escript`) produces byte-identical transaction replies and
+//! DREAM (`dreamvm escript`) produces byte-identical transaction replies and
 //! callback sequences to OTP-29's own `escript`.
 //!
 //! ## Why this is a deeper megaco surface than the codec

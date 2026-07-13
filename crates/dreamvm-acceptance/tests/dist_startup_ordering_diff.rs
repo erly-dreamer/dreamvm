@@ -20,7 +20,7 @@
 //!
 //! # What this proves (when green)
 //!
-//! Against a REAL OTP 29.0.1 target node, a `dream erl -noshell -name ... -boot
+//! Against a REAL OTP 29.0.1 target node, a `dreamvm erl -noshell -name ... -boot
 //! no_dot_erlang -eval '<probe>'` invocation observes, from INSIDE the `-eval`:
 //!
 //!   * `is_alive() -> true`,
@@ -233,7 +233,7 @@ fn dist_up_before_eval_mfas_run() {
         return;
     }
 
-    // --- DREAM dialer: `dream erl -noshell -name ... -boot no_dot_erlang
+    // --- DREAM dialer: `dreamvm erl -noshell -name ... -boot no_dot_erlang
     //     -eval '<probe>'`. This is the SCRIPTED-BOOT path (`-boot` injects
     //     no_dot_erlang) that runs the native net_kernel host. ---
     let mut dream_cmd = Command::new(&dream);
@@ -262,17 +262,17 @@ fn dist_up_before_eval_mfas_run() {
     // is a real bug.
     assert!(
         out.contains("ALIVE=true"),
-        "is_alive() from inside a `dream erl -name -eval` must be `true` BEFORE the \
+        "is_alive() from inside a `dreamvm erl -name -eval` must be `true` BEFORE the \
          MFA runs (net_kernel up from -name, OTP parity), got DREAM output:\n{out}"
     );
     assert!(
         out.contains("NK=true"),
-        "whereis(net_kernel) from inside a `dream erl -name -eval` must be a live pid \
+        "whereis(net_kernel) from inside a `dreamvm erl -name -eval` must be a live pid \
          (not undefined) BEFORE the MFA runs (OTP parity), got DREAM output:\n{out}"
     );
     assert!(
         out.contains("CONNECT=true"),
-        "net_kernel:connect_node('{tgt}') from inside a `dream erl -name -eval` must \
+        "net_kernel:connect_node('{tgt}') from inside a `dreamvm erl -name -eval` must \
          return `true` (the node is alive and the serve loop dials the peer), got DREAM \
          output:\n{out}"
     );

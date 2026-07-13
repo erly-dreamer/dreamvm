@@ -37,7 +37,7 @@
 //!
 //! An end-to-end differential of the REAL `recon` 2.5.6 (compiled offline from
 //! `~/github/ferd/recon/src` against the pinned OTP 29.0.1, run on a fresh
-//! worktree binary via `dream escript`) confirms the whole surface is CLEAN vs
+//! worktree binary via `dreamvm escript`) confirms the whole surface is CLEAN vs
 //! OTP: `recon:proc_count/2` rankings, `recon:info/1` group keys,
 //! `recon:get_state`, `recon:bin_leak`, `recon:proc_window`,
 //! `recon:node_stats/4`, and crucially `recon_trace:calls/2` collecting +

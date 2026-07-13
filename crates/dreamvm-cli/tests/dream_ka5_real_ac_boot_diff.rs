@@ -1,20 +1,20 @@
 //! KA-5: the REAL `application_controller` gen_server on the non-`--boot`
-//! `dream erl` scripted paths.
+//! `dreamvm erl` scripted paths.
 //!
 //! ## What this lane pins
 //!
-//! KA-5's DoD says: on a plain (non-`--boot`) `dream` run the registered
+//! KA-5's DoD says: on a plain (non-`--boot`) `dreamvm` run the registered
 //! `application_controller` must be the REAL OTP gen_server -- a supervised pid
 //! running `application_controller.beam`, NOT the retired Rust shim (ADR 0012).
-//! The interactive `dream erl` REPL and the `dream elixir`/`dream escript`
+//! The interactive `dreamvm erl` REPL and the `dreamvm elixir`/`dreamvm escript`
 //! launchers already boot it; the gap this lane caught is the SCRIPTED
-//! `erl -noshell -eval` / `-run` / `-s` path of the `dream erl` SUBCOMMAND.
+//! `erl -noshell -eval` / `-run` / `-s` path of the `dreamvm erl` SUBCOMMAND.
 //!
 //! OTP's `erl` always boots from a `.boot` script (`start.boot` by default),
 //! which starts `kernel` and registers `application_controller`. A scripted
 //! `erl -noshell -eval Expr` therefore runs with a live AC. DREAM's basename-
 //! `erl` shim injects `-boot no_dot_erlang` when it sees `-eval`/`-run`/`-s`,
-//! so it matches; but `dream erl` (the clap subcommand) bypassed that injection
+//! so it matches; but `dreamvm erl` (the clap subcommand) bypassed that injection
 //! and ran with NO boot -> `whereis(application_controller)` was `undefined`,
 //! and `sys:get_state(application_controller)` raised `{noproc, ...}`. That is
 //! a BEAM-compat divergence on a pure-Erlang scripted invocation.
@@ -22,7 +22,7 @@
 //! ## Method (differential, OTP is the oracle)
 //!
 //! The same `-eval` expression runs through OTP-29's `erl` and DREAM's
-//! `dream erl`, each printing load-bearing observations as `KA5:key=term`
+//! `dreamvm erl`, each printing load-bearing observations as `KA5:key=term`
 //! lines. The lines must match. Observations:
 //!   - `ac_pid` -- `is_pid(whereis(application_controller))` (the real
 //!     gen_server is registered, not the placeholder/shim).
@@ -102,13 +102,13 @@ fn run_dream(otp_root: &Path) -> String {
         .env("DREAM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .output()
-        .expect("spawn dream erl");
+        .expect("spawn dreamvm erl");
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-/// `dream erl -noshell -eval Expr` must boot the real `application_controller`
+/// `dreamvm erl -noshell -eval Expr` must boot the real `application_controller`
 /// gen_server and match OTP-29 on every `KA5:` observation. RED before KA-5:
-/// `dream erl` did not inject `-boot no_dot_erlang` for the scripted (`-eval`/
+/// `dreamvm erl` did not inject `-boot no_dot_erlang` for the scripted (`-eval`/
 /// `-run`/`-s`) non-shell path, so the AC never started and the probe produced
 /// a `{noproc, ...}` crash with no `KA5:` lines.
 #[test]
@@ -131,7 +131,7 @@ fn dream_erl_scripted_boots_real_application_controller() {
     );
     assert!(
         !dream.is_empty(),
-        "dream erl -noshell -eval produced NO KA5: lines -- the real \
+        "dreamvm erl -noshell -eval produced NO KA5: lines -- the real \
          application_controller did not boot on the scripted path (the AC \
          gen_server is required for whereis/sys:get_state/get_env to answer)"
     );
@@ -141,7 +141,7 @@ fn dream_erl_scripted_boots_real_application_controller() {
     // `sys:get_state` with the `state`/arity-10 record shape.
     assert!(
         dream.contains(&"KA5:ac_pid=true".to_string()),
-        "application_controller must be a live pid on dream erl -eval; got {dream:?}"
+        "application_controller must be a live pid on dreamvm erl -eval; got {dream:?}"
     );
     assert!(
         dream.contains(&"KA5:state_tag=state".to_string()),
@@ -152,7 +152,7 @@ fn dream_erl_scripted_boots_real_application_controller() {
     // Full differential: every observation matches OTP-29 byte-for-byte.
     assert_eq!(
         dream, otp,
-        "dream erl -noshell -eval must match OTP-29 on the real-AC probe.\n\
+        "dreamvm erl -noshell -eval must match OTP-29 on the real-AC probe.\n\
          DREAM: {dream:#?}\nOTP:   {otp:#?}"
     );
 }

@@ -178,7 +178,7 @@ fn run(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) -> Vec<
 }
 
 /// The `io_lib_pretty` line-wrapping + depth-truncation algorithm renders
-/// byte-for-byte identically on DREAM (`dream escript`, the real bytecode +
+/// byte-for-byte identically on DREAM (`dreamvm escript`, the real bytecode +
 /// erly format-engine path running OTP's own `io_lib_pretty.beam`) and OTP
 /// 29.0.1 (`escript`) across wide tuples, deep nesting, `~P`/`~W` depth limits,
 /// stacktrace terms, and column-shifted breaks. This locks in the

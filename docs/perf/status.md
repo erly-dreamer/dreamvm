@@ -228,7 +228,7 @@ collector, `just gate` clean). Interleaved min+median A/B
 
 ## RESOLVED: `unsafe-jit` is DEFAULT-ON (ADR 0024, 2026-07-02)
 
-The question below is DECIDED: the shipped `dream` binary runs the JIT.
+The question below is DECIDED: the shipped `dreamvm` binary runs the JIT.
 Evidence gate met same-day: compute multiples (1.64x parscale / 6x gc_stress /
 2.56x fib), the compiled-subset 4-part correctness gate, the FULL acceptance
 battery 0-FAILED on the JIT binary, and the residual characterized by three

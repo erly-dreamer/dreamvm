@@ -312,7 +312,7 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
         .collect()
 }
 
-/// Every probe produces a byte-identical result on DREAM (`dream escript` --
+/// Every probe produces a byte-identical result on DREAM (`dreamvm escript` --
 /// real `mnesia.beam` over DREAM's ETS + BIF layer) and OTP 29.0.1 (`escript`).
 /// OTP runs live as a sanity gate; a baseline drift fails loudly rather than
 /// silently re-pinning.

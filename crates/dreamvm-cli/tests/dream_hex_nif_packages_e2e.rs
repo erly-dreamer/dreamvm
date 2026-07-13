@@ -200,7 +200,7 @@ fn dream_runs_real_hex_nif_packages() {
     dream_cmd.env("RUST_LOG", "off");
     let (ok_dream, dream_out) = run(&mut dream_cmd, &proj, &otp, &elixir);
     let _ = std::fs::remove_dir_all(&proj);
-    assert!(ok_dream, "dream elixir driver failed:\n{dream_out}");
+    assert!(ok_dream, "dreamvm elixir driver failed:\n{dream_out}");
     let dream = result_lines(&dream_out);
 
     // Sanity: the oracle actually ran the packages (hashes produced + verified).

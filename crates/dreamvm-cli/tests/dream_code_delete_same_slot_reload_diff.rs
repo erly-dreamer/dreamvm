@@ -180,7 +180,7 @@ fn code_delete_same_slot_reload_dispatches_new_version_like_otp() {
         "DREAM escript timed out; stdout:\n{}\nstderr:\n{}",
         actual.stdout, actual.stderr
     );
-    assert_eq!(actual.code, 0, "dream escript stderr:\n{}", actual.stderr);
+    assert_eq!(actual.code, 0, "dreamvm escript stderr:\n{}", actual.stderr);
     let dream_line = result_line(&actual.stdout).unwrap_or_else(|| {
         panic!("no RESULT line in DREAM stdout:\n{}", actual.stdout);
     });

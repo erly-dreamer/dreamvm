@@ -1,5 +1,5 @@
 //! Differential test for the cross-node spawn / monitor / send BIF surface on a
-//! NON-distributed node, run end-to-end through the `dream` binary against
+//! NON-distributed node, run end-to-end through the `dreamvm` binary against
 //! OTP-29's own `escript`.
 //!
 //! This battery pins the single-node-observable contracts a real BEAM program
@@ -181,7 +181,7 @@ fn run_otp(otp_root: &Path, script: &Path) -> String {
     probe_lines(&String::from_utf8_lossy(&out.stdout))
 }
 
-/// Stdout of `dream escript <script>`, filtered to the probe lines.
+/// Stdout of `dreamvm escript <script>`, filtered to the probe lines.
 fn run_dream(otp_root: &Path, script: &Path) -> String {
     let out = Command::new(dream_bin())
         .arg("escript")
@@ -189,7 +189,7 @@ fn run_dream(otp_root: &Path, script: &Path) -> String {
         .env("DREAM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .output()
-        .expect("spawn dream escript");
+        .expect("spawn dreamvm escript");
     probe_lines(&String::from_utf8_lossy(&out.stdout))
 }
 

@@ -1,5 +1,5 @@
 //! Differential test: a **live SNMP agent + manager** over loopback UDP on
-//! DREAM (`dream escript`) produces byte-identical GET / GETNEXT / GETBULK /
+//! DREAM (`dreamvm escript`) produces byte-identical GET / GETNEXT / GETBULK /
 //! SET results to OTP-29's own `escript`.
 //!
 //! ## Why this is a deeper snmp surface than the codec
@@ -271,7 +271,7 @@ fn run_dream(otp_root: &Path, script: &Path, args: &[&str]) -> Run {
         .env("DREAM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .output()
-        .expect("spawn dream escript");
+        .expect("spawn dreamvm escript");
     Run {
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
         code: out.status.code().unwrap_or(-1),

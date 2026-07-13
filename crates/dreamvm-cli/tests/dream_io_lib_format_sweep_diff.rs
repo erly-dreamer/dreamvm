@@ -3,7 +3,7 @@
 //! DREAM's `io`/`io_lib` BIF surface (`dreamvm-bif-erlang::io_format`) extracts
 //! the format string + args and delegates all control-sequence rendering to the
 //! erly-owned format engine (`erly_io_lib::format`). This test exercises the
-//! whole stack end-to-end through `dream escript` -- the real bytecode path that
+//! whole stack end-to-end through `dreamvm escript` -- the real bytecode path that
 //! runs OTP's own `io_lib.beam` / the erly format engine -- and asserts the
 //! rendered bytes match OTP 29.0.1's `escript` on the same battery.
 //!
@@ -277,7 +277,7 @@ fn expected_line(i: usize) -> String {
 }
 
 /// Every control sequence in the battery renders byte-for-byte identically on
-/// DREAM (`dream escript`, the real bytecode + erly format-engine path) and OTP
+/// DREAM (`dreamvm escript`, the real bytecode + erly format-engine path) and OTP
 /// 29.0.1 (`escript`), and every error case raises `badarg` on both. This locks
 /// in the DREAM-owned `io`/`io_lib` BIF surface against regression. Atom-keyed
 /// map ordering is deliberately excluded (pinned known-divergence; see the

@@ -1,4 +1,4 @@
-//! `dream escript` SSH publickey-auth differential: DREAM vs C BEAM (OTP 29.0.1).
+//! `dreamvm escript` SSH publickey-auth differential: DREAM vs C BEAM (OTP 29.0.1).
 //!
 //! The standing gate for SSH *publickey* authentication across the three key
 //! types an OTP `ssh:daemon` / `ssh:connect` pair negotiates: `ssh-ed25519`,

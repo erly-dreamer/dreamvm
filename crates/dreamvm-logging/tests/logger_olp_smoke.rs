@@ -39,7 +39,7 @@
 //! event, observe it render) DOES run now that Chain A landed; that lifecycle
 //! is asserted differentially against OTP 29.0.1 by the CLI-level test
 //! `crates/dreamvm-cli/tests/dream_default_logger_handler_diff.rs`, which boots
-//! the real `dream daemon --start kernel` and compares
+//! the real `dreamvm daemon --start kernel` and compares
 //! `logger:get_handler_ids/0` + `logger:get_handler_config(default)` to a
 //! parallel `erl` boot.
 

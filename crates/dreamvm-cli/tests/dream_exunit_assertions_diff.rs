@@ -15,8 +15,8 @@
 //!    crashing-not-asserting test). The whole normalized output -- failure
 //!    bodies AND the new 1.20 `Result:`/`Failed:` summary -- must match, and the
 //!    exit code must be `2` (ExUnit's failure code) on both.
-//! 2. `elixirc_doctest`: `dream elixirc` compiles a module (emitting the `Docs`
-//!    chunk), then `dream elixir` runs a `doctest` over it -- the doctest path
+//! 2. `elixirc_doctest`: `dreamvm elixirc` compiles a module (emitting the `Docs`
+//!    chunk), then `dreamvm elixir` runs a `doctest` over it -- the doctest path
 //!    needs a compiled `.beam`, which an in-memory `.exs` cannot provide. The
 //!    normalized output (a passing + a failing doctest, the `Doctest failed`
 //!    block) must match the oracle, exercising the new `elixirc` launcher.
@@ -210,7 +210,7 @@ fn dream_exunit_assertion_failures_match_oracle() {
     let dream = run_bounded(dream_cmd, Duration::from_secs(120));
     assert!(
         !dream.timed_out,
-        "dream elixir timed out after {:?}; stderr:\n{}\nstdout:\n{}",
+        "dreamvm elixir timed out after {:?}; stderr:\n{}\nstdout:\n{}",
         dream.elapsed, dream.stderr, dream.stdout
     );
 
@@ -263,7 +263,7 @@ defmodule DoctestModTest do
 end
 "#;
 
-/// `dream elixirc` compiles a module with its `Docs` chunk, then `dream elixir`
+/// `dreamvm elixirc` compiles a module with its `Docs` chunk, then `dreamvm elixir`
 /// runs a `doctest` over it. The doctest path needs a compiled `.beam` (an
 /// in-memory `.exs` cannot surface `@doc`), so this is the smallest fixture that
 /// exercises the `elixirc` launcher AND the doctest failure formatting end to
@@ -352,17 +352,17 @@ fn dream_elixirc_doctest_matches_oracle() {
     let dc = run_bounded(dream_compile, Duration::from_secs(120));
     assert!(
         !dc.timed_out,
-        "dream elixirc timed out; stderr:\n{}",
+        "dreamvm elixirc timed out; stderr:\n{}",
         dc.stderr
     );
     assert_eq!(
         dc.code, 0,
-        "dream elixirc failed; stderr:\n{}\nstdout:\n{}",
+        "dreamvm elixirc failed; stderr:\n{}\nstdout:\n{}",
         dc.stderr, dc.stdout
     );
     assert!(
         dream_ebin.join("Elixir.DoctestMod.beam").exists(),
-        "dream elixirc produced no .beam (the new launcher must compile)"
+        "dreamvm elixirc produced no .beam (the new launcher must compile)"
     );
 
     let mut dream_run = Command::new(dream_bin());

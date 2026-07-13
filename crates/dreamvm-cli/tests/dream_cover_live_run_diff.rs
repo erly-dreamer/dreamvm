@@ -33,7 +33,7 @@
 //!     exactly 1000 calls -- no lost increments, no races in the cover ets
 //!     counter path under real multi-process load.
 //!
-//! Each driver is an escript run on *both* `dream escript` and OTP's own
+//! Each driver is an escript run on *both* `dreamvm escript` and OTP's own
 //! `escript` (same pinned OTP 29.0.1 `cover.beam`/`escript.beam`, ADR 0012); the
 //! stdout the script itself emits must match byte-for-byte. Only the script's
 //! own `io:format` output is compared -- the escript-wrapper stack-trace tail
@@ -89,7 +89,7 @@ fn tempdir(tag: &str) -> PathBuf {
 }
 
 /// Run `script` (an escript file) on a VM (`bin`), with `subcommand` true for
-/// DREAM (`dream escript <file>`) and false for OTP (`escript <file>`), from
+/// DREAM (`dreamvm escript <file>`) and false for OTP (`escript <file>`), from
 /// `cwd`. Returns the script's own stdout. `RUST_LOG=off` + DREAM's quiet mode
 /// keep `dreamvm daemon:` progress lines out of stdout (the CB-2 contract).
 fn run_escript(bin: &Path, subcommand: bool, otp_root: &Path, cwd: &Path, script: &Path) -> String {

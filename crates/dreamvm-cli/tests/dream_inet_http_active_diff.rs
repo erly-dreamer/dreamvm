@@ -10,7 +10,7 @@
 //! charlist string fields cons in the owner's `Region` rather than the off-slot
 //! immortal `Box`-RAII form the Cheney GC never reclaims (the leak this change
 //! closes). This test locks that the DEFERRED build produces terms byte-identical
-//! to OTP's: it runs one escript under both OTP `escript` and `dream escript`,
+//! to OTP's: it runs one escript under both OTP `escript` and `dreamvm escript`,
 //! collecting the delivered `Parsed` terms (the socket handle stripped, since it
 //! differs per run) and `~w`-formatting them, then byte-compares. Both VMs format
 //! through the same OTP `io_lib`, so an identical printed line means identical
@@ -98,7 +98,7 @@ fn result_lines(stdout: &str) -> Vec<(&str, &str)> {
     stdout.lines().filter_map(|l| l.split_once('=')).collect()
 }
 
-/// Run `script` under both OTP `escript` and `dream escript`. `timeout` guards a
+/// Run `script` under both OTP `escript` and `dreamvm escript`. `timeout` guards a
 /// stalled active stream so a hang fails loudly instead of blocking the suite.
 fn run_both(otp_root: &Path, script: &Path) -> (String, String) {
     let otp_out = Command::new("timeout")
@@ -115,7 +115,7 @@ fn run_both(otp_root: &Path, script: &Path) -> (String, String) {
         .env("DREAM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .output()
-        .expect("spawn dream escript");
+        .expect("spawn dreamvm escript");
     (
         String::from_utf8_lossy(&otp_out.stdout).into_owned(),
         String::from_utf8_lossy(&dream_out.stdout).into_owned(),

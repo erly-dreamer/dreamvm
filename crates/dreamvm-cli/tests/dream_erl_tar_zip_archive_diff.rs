@@ -1,5 +1,5 @@
 //! Differential sweep for the OTP archive modules `erl_tar` and `zip`, run
-//! through `dream escript` against OTP-29's own `escript`.
+//! through `dreamvm escript` against OTP-29's own `escript`.
 //!
 //! ## What this guards
 //!
@@ -134,7 +134,7 @@ fn assert_escript_matches(otp_root: &Path, name: &str, body: &str) {
     let script_dream = dream_dir.join(name);
     let full = format!("#!/usr/bin/env escript\n{body}");
     std::fs::write(&script_otp, &full).expect("write otp escript");
-    std::fs::write(&script_dream, &full).expect("write dream escript");
+    std::fs::write(&script_dream, &full).expect("write dreamvm escript");
 
     // Run each child with its own working directory (set on the spawned
     // process, never on the test runner's global cwd) so the relative scratch

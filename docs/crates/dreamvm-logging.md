@@ -142,7 +142,7 @@ The original OTP severity is preserved as a `tracing` field
     the cap is written whole (never split). `max_no_files = 1` truncates in
     place (no archive). Both knobs come only from `dream.toml` (a
     deployment-tuning value); `DREAM_LOG_FILE` alone stays unrotated.
-  - **Run-path coverage.** Both `dream run` and the `daemon` subcommand install
+  - **Run-path coverage.** Both `dreamvm run` and the `daemon` subcommand install
     the subscriber (the run path was previously the daemon's job only, so
     run-path Rust-side `tracing` went nowhere). The CLI resolves the
     file/rotation from the precedence-folded `VmConfig.logging` and passes it
@@ -162,7 +162,7 @@ The original OTP severity is preserved as a `tracing` field
   serde-derived `CrashDump` data model (general info + schedulers + processes +
   modules + ETS + distribution + recent-log sections, mirroring OTP's
   `erl_crash.dump` section set), a versioned, self-describing `ciborium` writer
-  (`write_crashdump`), and the reader the `dream crashdump` CLI subcommand
+  (`write_crashdump`), and the reader the `dreamvm crashdump` CLI subcommand
   consumes (`read_crashdump` -> `crashdump_to_json`). Generated build
   provenance includes the selected runtime profile and its exact OTP and Elixir
   archive digests, matching `dreamvm:build_info/0` and `doctor`. See the Z2
@@ -245,7 +245,7 @@ registry entries) are removed.
 
 The scope sources capacity from `dreamvm-config`'s `VmConfig`. Each scheduler
 backend starts with `ring::DEFAULT_CAPACITY` (1024). The daemon configures its
-explicit scheduler backend; `dream run` stores the resolved configuration on
+explicit scheduler backend; `dreamvm run` stores the resolved configuration on
 its `Vm` and applies it to the scheduler that executes the call.
 
 ### CBOR crashdump (Z2): schema, captured-vs-deferred, CLI seam
@@ -327,14 +327,14 @@ not fabricated. The lifetime obligation (`EtsTableEntry`'s `&'a str` table-type
 field) is met by an owned `Vec<String>` (`ets_types`) that outlives the
 `encode` call within `render_otp_text`. The DREAM-specific `recent_log` ring
 section has no `erl_crash.dump` equivalent (its analogue is the SASL log on
-disk) and stays in the CBOR dump, rendered by `dream crashdump`. Fidelity is
+disk) and stays in the CBOR dump, rendered by `dreamvm crashdump`. Fidelity is
 fenced by `crashdump.rs::tests::fence::producer_round_trips_through_reader`:
 the producer's encoded text parses back through `erly_crashdump::from_bytes` to
 DREAM's own source field values. `daemon_cmd.rs`'s call site is unchanged.
 
 **Z1 CLI-wiring seam.** `dreamvm-cli` ships a self-contained `crashdump_cmd`
 module (a `clap::Args` `CrashdumpArgs` + `run(&Path) -> ExitCode`). Z2 wired the
-minimum to make `dream crashdump <file>` work: one `Crashdump(CrashdumpArgs)`
+minimum to make `dreamvm crashdump <file>` work: one `Crashdump(CrashdumpArgs)`
 variant on the top-level `Command` enum and one match arm
 `Command::Crashdump(a) => crashdump_cmd::run(&a.file)`. When Z1 reshapes the CLI
 command surface (daemon/node-runner, `cluster` subcommand, banner) it absorbs
@@ -411,7 +411,7 @@ move. See `docs/crates/dreamvm-cli.md`.
       modules, ETS, distribution, recent-log), a `ciborium` writer
       (`write_crashdump`), and a reader (`read_crashdump` with magic +
       version validation) rendered to pretty JSON (`crashdump_to_json`) for the
-      `dream crashdump` CLI subcommand. Round-trip is the test spine (build ->
+      `dreamvm crashdump` CLI subcommand. Round-trip is the test spine (build ->
       CBOR -> read -> structural equality -> JSON key-field assertions), plus
       bad-magic / future-version / non-crashdump rejection and a real-binary CLI
       integration test. The selected VM ring is populated through an explicit

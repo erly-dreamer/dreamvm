@@ -50,12 +50,12 @@ const PROBE_SRC: &str = r#"-module(cb_erlc_probe).
 
 add(A, B) -> A + B.
 
-greet() -> "compiled by dream erlc".
+greet() -> "compiled by dreamvm erlc".
 
 roundtrip(X) -> binary_to_term(term_to_binary(X)).
 "#;
 
-/// `dream erlc cb_erlc_probe.erl` produces a `.beam` that loads under OTP and
+/// `dreamvm erlc cb_erlc_probe.erl` produces a `.beam` that loads under OTP and
 /// returns results identical to OTP-erlc's own output for the same source.
 #[test]
 fn dream_erlc_compiles_real_source_with_otp_equivalent_behaviour() {
@@ -74,7 +74,7 @@ fn dream_erlc_compiles_real_source_with_otp_equivalent_behaviour() {
     let src = tmp.join("cb_erlc_probe.erl");
     std::fs::write(&src, PROBE_SRC).expect("write probe source");
 
-    // --- compile with `dream erlc` into the dream/ subdir ------------------
+    // --- compile with `dreamvm erlc` into the dream/ subdir ------------------
     let dream_out = tmp.join("dream");
     std::fs::create_dir_all(&dream_out).expect("mkdir dream_out");
     let status = Command::new(&bin)
@@ -85,13 +85,13 @@ fn dream_erlc_compiles_real_source_with_otp_equivalent_behaviour() {
         .env("DREAM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off")
         .status()
-        .expect("spawn dream erlc");
-    assert!(status.success(), "dream erlc exited non-zero: {status:?}");
+        .expect("spawn dreamvm erlc");
+    assert!(status.success(), "dreamvm erlc exited non-zero: {status:?}");
 
     let dream_beam = dream_out.join("cb_erlc_probe.beam");
     assert!(
         dream_beam.is_file(),
-        "dream erlc did not write {}; the kernel IO tree (standard_error) \
+        "dreamvm erlc did not write {}; the kernel IO tree (standard_error) \
          must be registered so erl_compile's group_leader(whereis(standard_error)) \
          does not badarg",
         dream_beam.display()
@@ -120,7 +120,7 @@ fn dream_erlc_compiles_real_source_with_otp_equivalent_behaviour() {
 
     assert_eq!(
         dream_result.trim(),
-        "42|compiled by dream erlc|{ok,[1,2,3]}",
+        "42|compiled by dreamvm erlc|{ok,[1,2,3]}",
         "DREAM-compiled beam produced unexpected results: {dream_result:?}"
     );
     assert_eq!(

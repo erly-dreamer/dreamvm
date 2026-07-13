@@ -227,10 +227,10 @@ fn code_reload_matches_otp() {
 
     assert!(
         !actual.timed_out,
-        "dream elixir timed out; stderr:\n{}",
+        "dreamvm elixir timed out; stderr:\n{}",
         actual.stderr
     );
-    assert_eq!(actual.code, 0, "dream elixir stderr:\n{}", actual.stderr);
+    assert_eq!(actual.code, 0, "dreamvm elixir stderr:\n{}", actual.stderr);
 
     // The exact OTP contract (also asserted directly so a reference drift is
     // caught, not just a DREAM-vs-reference equality).

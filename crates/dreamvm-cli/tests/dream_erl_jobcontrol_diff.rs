@@ -54,7 +54,7 @@
 //!       parent so the child's pgrp is NOT orphaned. Under `pty.fork()` the child
 //!       is a session leader and the kernel discards the stop. The covered
 //!       SIGSTOP/SIGCONT cycle exercises the same resume / re-init path; the
-//!       manual check for the keystroke path is: run `dream erl` under an
+//!       manual check for the keystroke path is: run `dreamvm erl` under an
 //!       interactive shell, press Ctrl-Z (job suspends to the shell, `[1]+
 //!       Stopped`), `fg` (SIGCONT -> the prompt redraws and input works) --
 //!       matching `erl` to the keystroke.

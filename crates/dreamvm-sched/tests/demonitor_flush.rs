@@ -11,7 +11,7 @@
 //! DREAM's `demonitor_impl` used to skip the flush in the ref-not-found arm,
 //! leaving the stale DOWN in the mailbox. The deterministic victim: every
 //! `proc_lib:start_link`-synced transient child that exits fast --
-//! `kernel_sup`'s `on_load` child made every `dream erl` boot log
+//! `kernel_sup`'s `on_load` child made every `dreamvm erl` boot log
 //! "Supervisor received unexpected message: {'DOWN', ...}".
 
 use std::path::{Path, PathBuf};

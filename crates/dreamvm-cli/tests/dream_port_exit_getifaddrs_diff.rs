@@ -1,6 +1,6 @@
 //! Differential sweep for two close-and-enumerate surfaces vs OTP 29.0.1.
 //!
-//! Both probes boot DREAM's full OTP runtime via `dream escript` and the pinned
+//! Both probes boot DREAM's full OTP runtime via `dreamvm escript` and the pinned
 //! OTP `escript`, then assert line-exact equality on every `tag=value` probe.
 //!
 //! ## `port_close/1` link-exit (bug: trapping owner never woke)
@@ -221,12 +221,12 @@ fn port_exit_and_getifaddrs_match_otp() {
     let _ = std::fs::remove_file(&script);
     assert!(
         !dream_run.timed_out,
-        "dream escript timed out; stderr:\n{}",
+        "dreamvm escript timed out; stderr:\n{}",
         dream_run.stderr
     );
     assert_eq!(
         dream_run.code, 0,
-        "dream escript failed; stderr:\n{}\nstdout:\n{}",
+        "dreamvm escript failed; stderr:\n{}\nstdout:\n{}",
         dream_run.stderr, dream_run.stdout
     );
     let dream_lines = probe_lines(&dream_run.stdout);

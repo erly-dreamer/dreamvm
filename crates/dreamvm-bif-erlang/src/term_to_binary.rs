@@ -1858,7 +1858,7 @@ mod tests {
 
     /// `term_to_binary/2` with `deterministic` is valid (OTP 26+; the `beam_asm`
     /// literal-table pass uses `term_to_binary(Lit, [{minor_version,2},
-    /// deterministic])`, so rejecting it broke `dream erlc` end-to-end compiles).
+    /// deterministic])`, so rejecting it broke `dreamvm erlc` end-to-end compiles).
     /// Verified against OTP 29.0.1: `term_to_binary(T,[{minor_version,2},
     /// deterministic])` returns a binary; the flag does not change DREAM's
     /// already-deterministic output. OTP source: `external.c::parse_t2b_opts`.

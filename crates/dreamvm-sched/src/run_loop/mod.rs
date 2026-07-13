@@ -553,7 +553,7 @@ impl Scheduler {
     /// made the runtime genuinely SMP-capable, so the count gate is dropped and
     /// the fast resume runs in the DEFAULT (`N = cores`) config -- where it was
     /// previously disabled entirely, leaving the daemon slower than the N=1
-    /// `dream run` path this predicate already accelerated.
+    /// `dreamvm run` path this predicate already accelerated.
     ///
     /// # Fairness (re-checked every slot, including continuation slots)
     ///

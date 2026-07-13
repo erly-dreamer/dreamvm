@@ -71,7 +71,7 @@
 //! its VM's connect state (`dreamvm_resources::connect_queue`) and replies
 //! `true`/`false` ASYNC once the daemon serve loop resolves it, exactly as the
 //! `dreamvm_dist:connect_node/1` BIF trap does. This is what lets an interactive
-//! `dream erl -sname` / scripted-boot (Elixir/iex/release) node -- where THIS
+//! `dreamvm erl -sname` / scripted-boot (Elixir/iex/release) node -- where THIS
 //! host owns the registered `net_kernel`, not the `dreamvm_net_kernel` BEAM shim
 //! -- dial out from BEAM. See [`spawn_connect_reply`].
 //!

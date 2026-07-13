@@ -302,7 +302,7 @@ out-of-scope/exhausted), MAYBE (plausible, needs a trigger we don't have), PULL
 - phash-borrowed-traversal.md — MAYBE — phash2 clones the whole term + every node onto an owned work stack for a read-only walk; a clean low-risk borrowed rewrite that preserves hash values, but phash2 isn't named in the current hot profile.
 - port-table-ready-queues.md — MAYBE — drain_port_messages scans all ports every scheduler tick even when empty (the exact scan-when-nothing anti-pattern already killed elsewhere); worth a frame-pointer check in a socket-heavy serving profile.
 - prim-file-ipread-and-positioned-io.md — SKIP — DETS ipread batching; niche (DETS/Mnesia-on-DETS), not gated.
-- prim-tty-control-plane.md — SKIP — terminal control plane (dream erl / IEx), not a server hot path.
+- prim-tty-control-plane.md — SKIP — terminal control plane (dreamvm erl / IEx), not a server hot path.
 - process-bif-context-setup.md — PULL — every scheduler slot clones several Arcs, reads the module-registry lock for a dispatch snapshot, and allocates 5 fresh output Vecs; a per-slot prologue cost, now measurable, adjacent to the known ~11% run_one slot prologue.
 - process-control-bif-parsing.md — SKIP — process_flag/process_info atom-name compare chains; supervisor/diagnostic paths, low ceiling.
 - process-death-cleanup.md — MAYBE — owner-indexes so exit touches only owned resources vs scanning global tables; real for resource-owning short-proc churn, not gated.

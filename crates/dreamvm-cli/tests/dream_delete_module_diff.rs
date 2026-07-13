@@ -190,10 +190,10 @@ fn delete_module_return_contract_and_dispatch_invalidation_like_otp() {
     let actual = run_bounded(dream, Duration::from_secs(40));
     assert!(
         !actual.timed_out,
-        "dream erl timed out; stderr:\n{}",
+        "dreamvm erl timed out; stderr:\n{}",
         actual.stderr
     );
-    assert_eq!(actual.code, 0, "dream erl stderr:\n{}", actual.stderr);
+    assert_eq!(actual.code, 0, "dreamvm erl stderr:\n{}", actual.stderr);
 
     let dream_line = result_line(&actual.stdout).unwrap_or_else(|| {
         panic!("no RESULT line in DREAM stdout:\n{}", actual.stdout);

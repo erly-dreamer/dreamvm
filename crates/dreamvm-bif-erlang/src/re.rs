@@ -4721,7 +4721,7 @@ mod tests {
     }
 
     /// OTP's ANSI_REGEXP (from `kernel/src/prim_tty.erl`) must compile.
-    /// This is the pattern blocking `dream erl` Phase 3 smoke.
+    /// This is the pattern blocking `dreamvm erl` Phase 3 smoke.
     #[test]
     fn compile_otp_ansi_regexp_succeeds() {
         // ANSI_REGEXP bytes from prim_tty.erl line 146, with CSI bytes

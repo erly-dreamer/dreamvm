@@ -39,7 +39,7 @@ never re-reports completion even after `is_finished()` is `true`.**
 
 Reproduced with the perf rig's `subsys_socket:run/5` via `dreamvm erl +S1
 -noshell -eval` (wedges at 80 x 64 B in 31 s = the 30 s `RETRY_SLEEP_BUDGET`)
-vs `dream escript` (600 x 64 B in 2 s). Controlling for scheduler count killed
+vs `dreamvm escript` (600 x 64 B in 2 s). Controlling for scheduler count killed
 the "+S1 vs +S N" and "erl_eval vs Apply" theories: escript passes at BOTH
 `+S1` and `+S32`; `-s` (Apply) and `-eval` (erl_eval) BOTH wedge. The ONLY
 axis that mattered was the front door itself -- escript runs the body in a
@@ -95,7 +95,7 @@ waker), so it is not pursued here.
 
 `crates/dreamvm-cli/tests/eval_path_stream_wedge_diff.rs` --
 `dream_eval_path_stream_matches_otp_both_front_doors`. Streams 500 x 64 B
-`{packet,4}` through BOTH the `-eval` boot-eval path AND `dream escript`,
+`{packet,4}` through BOTH the `-eval` boot-eval path AND `dreamvm escript`,
 differential against OTP 29.0.1, wall-clock guarded. Committed RED: the `-eval`
 leg returns `NORESULT` (`{ok, 322895211}` expected -- the boot driver burned
 its 30 s budget) while the escript leg passed. GREEN after the fix (1.24 s vs

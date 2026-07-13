@@ -3,7 +3,7 @@
 //! dialyzer is the type checker every serious Erlang/Elixir project runs. It
 //! has no Rust BIFs: it runs as real `dialyzer` bytecode on DREAM. This battery
 //! drives the *programmatic* API (`dialyzer:run/1`, `dialyzer:plt_info/1`,
-//! `dialyzer:format_warning/1`) rather than the `dream dialyzer` CLI launcher --
+//! `dialyzer:format_warning/1`) rather than the `dreamvm dialyzer` CLI launcher --
 //! that is the deeper surface, because the launcher differential
 //! (`dream_dialyzer_diff.rs`, DT-1..DT-5) pins the boot + arg path and the
 //! warning *text* against a prebuilt classic PLT, whereas this exercises a live

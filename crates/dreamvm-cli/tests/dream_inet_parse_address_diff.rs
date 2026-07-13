@@ -219,7 +219,7 @@ fn dream_inet_parse_address_matches_otp() {
         .env("DREAM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off")
         .output()
-        .expect("spawn dream escript");
+        .expect("spawn dreamvm escript");
     let dream_lines = result_lines(&dream_out.stdout);
 
     let _ = std::fs::remove_file(&script);

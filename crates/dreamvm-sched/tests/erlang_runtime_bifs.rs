@@ -470,7 +470,7 @@ fn erlang_system_info_version_reports_emulated_erts_version() {
 // table only, so the call fell through to erlang.beam's
 // `nif_error(undefined)` stub (or a doomed autoload) and raised undef.
 // erl_eval routes every shell call through apply, so the gap made
-// `erlang:system_info(otp_release).` undef in the `dream erl` REPL while
+// `erlang:system_info(otp_release).` undef in the `dreamvm erl` REPL while
 // the same call compiled into a module worked.
 //
 // The module atom is passed as a RUNTIME ARGUMENT in every fixture: OTP 29
@@ -3165,7 +3165,7 @@ fn erlang_system_info_observer_cli_keys_return_correct_shapes() {
 // `erlang:apply/2,3` intercepts) consulted the registries first, so a pdict
 // call routed via apply resolved to the stub and RAISED where OTP serves the
 // dictionary. erl_eval routes every shell call through apply, so the gap made
-// `put(foo, bar).` in the `dream erl` REPL raise -- a BEAM divergence.
+// `put(foo, bar).` in the `dreamvm erl` REPL raise -- a BEAM divergence.
 //
 // `dispatch_pdict_bif_for_apply` (the `&mut self.process` sibling of
 // `dispatch_runtime_bif_for_apply`) closes the gap at all five sites. Each

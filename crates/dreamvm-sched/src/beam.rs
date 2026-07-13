@@ -542,7 +542,7 @@ pub struct Scheduler {
     ///
     /// **Default ON since the R6 decoupled-delivery merge (2026-07-01)** -- the
     /// mnesia-wedge migration-completeness bugs are fixed and compute-parallel
-    /// steal scaling is validated, so `dream escript`/`run`/`-eval` and the
+    /// steal scaling is validated, so `dreamvm escript`/`run`/`-eval` and the
     /// daemon's shim compute phase steal by default. The ONE carve-out is the
     /// SERVING path: migrating a connection handler severs its scheduler-pinned
     /// socket I/O and misroutes its gen_call replies (the +S>1 serving stall,
@@ -683,7 +683,7 @@ pub struct Scheduler {
     /// will die on. The first poll then happens there and pins there.
     ///
     /// **Default `false`**: every other consumer (the embedding API, the
-    /// in-process tests, the CLI daemon, `dream run`/`escript`) constructs a
+    /// in-process tests, the CLI daemon, `dreamvm run`/`escript`) constructs a
     /// `Scheduler` and drives it on one thread for its whole life, so deferral
     /// would be pure latency for them. Only a host that relocates opts in.
     defer_fiber_polls: bool,

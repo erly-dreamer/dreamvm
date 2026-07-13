@@ -220,7 +220,7 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
   `code:module_info/1-2`, `code:which/1`, `code:root_dir/0`, `code:lib_dir/0`,
   `code:delete/1`, `code:atomic_load/1`, `erlang:check_old_code/1`.
 - Module-management surface (DREAM-native `dispatch_code_bif` intercept --
-  the answer when no OTP `code_server` gen_server is running, e.g. `dream run`
+  the answer when no OTP `code_server` gen_server is running, e.g. `dreamvm run`
   / a bare `Scheduler`): `code:is_sticky/1`, `code:stick_dir/1`,
   `code:unstick_dir/1`, `code:del_path/1`, `code:set_path/1,2`,
   `code:modified_modules/0`, `code:compiler_dir/0`. Each mirrors the OTP 29.0.1
@@ -592,7 +592,7 @@ swaps (the old-version-retention property). The single-threaded
     atomically). The on_load dispatch path is deferred to Phase G1.
   - **`code:which/1` / `is_loaded/1` / `module_status/1` on preloaded modules
     in the FULL boot path return the on-disk path, not `preloaded`.** Under
-    `dream escript` / the OTP application-controller boot, the real OTP
+    `dreamvm escript` / the OTP application-controller boot, the real OTP
     `code_server` gen_server answers these (DREAM's intercept does not fire when
     that process is up), and DREAM does not seed `init`'s loaded-module list
     with `{Module, preloaded}` for the ERTS preloaded set (`erlang`, `init`,
@@ -602,7 +602,7 @@ swaps (the old-version-retention property). The single-threaded
     `{file, preloaded}`. Root cause is the boot-substrate `init` -> `code_server`
     moddb handoff (`erts/preloaded/src/init.erl::fetch_loaded/0` ->
     `code_server` seed), which lives in `dreamvm-sched::boot_executor`, NOT this
-    L7 registry. The DREAM-native `dispatch_code_bif` intercept (the `dream run`
+    L7 registry. The DREAM-native `dispatch_code_bif` intercept (the `dreamvm run`
     / bare-`Scheduler` path) is correct for loaded-from-disk modules; the gap is
     the preloaded-set seeding under the full controller boot. Tracked as a
     boot-substrate follow-on.

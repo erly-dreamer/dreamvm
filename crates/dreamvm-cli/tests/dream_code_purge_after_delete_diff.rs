@@ -170,7 +170,7 @@ fn code_purge_after_delete_returns_like_otp() {
         "DREAM hung on code:purge after code:delete (the liveness defect); stdout:\n{}\nstderr:\n{}",
         actual.stdout, actual.stderr
     );
-    assert_eq!(actual.code, 0, "dream erl stderr:\n{}", actual.stderr);
+    assert_eq!(actual.code, 0, "dreamvm erl stderr:\n{}", actual.stderr);
 
     let dream_line = result_line(&actual.stdout).unwrap_or_else(|| {
         panic!("no RESULT line in DREAM stdout:\n{}", actual.stdout);

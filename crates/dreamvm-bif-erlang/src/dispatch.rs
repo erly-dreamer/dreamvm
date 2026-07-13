@@ -979,7 +979,7 @@ mod tests {
     /// A BIF body that always panics -- stands in for a registration stub
     /// (`unreachable!`/`todo!`) or a latent `unwrap` that a user `.beam` can
     /// reach through the registry-shim dispatch path. The live instance was
-    /// `put(foo, bar).` in the dream erl REPL, whose pdict body panicked
+    /// `put(foo, bar).` in the dreamvm erl REPL, whose pdict body panicked
     /// before it was converted to a typed error; this test guards the general
     /// case at the dispatch boundary so the NEXT panicking body cannot crash
     /// the VM either.

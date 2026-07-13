@@ -6,7 +6,7 @@
 //! `inet:get_rc/0` view. It runs as real kernel bytecode (`inet_db.erl`) over
 //! DREAM's ETS registry; a divergence routes into the DREAM BIF / ETS / boot
 //! layer, never `inet_db.beam`. This test drives the surface through
-//! `dream escript` and asserts byte-identity with OTP 29.0.1 on the same driver.
+//! `dreamvm escript` and asserts byte-identity with OTP 29.0.1 on the same driver.
 //!
 //! A prior lane fixed the `inet_udp:open` boot probe and the dotless-host domain
 //! default; this sweep is the regression lock confirming the resolver-config
@@ -126,7 +126,7 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
 }
 
 /// The whole `inet_db` resolver-config surface produces byte-identical results
-/// on DREAM (`dream escript` -- real `inet_db.beam` over DREAM's ETS) and OTP
+/// on DREAM (`dreamvm escript` -- real `inet_db.beam` over DREAM's ETS) and OTP
 /// 29.0.1 (`escript`). OTP runs live as a sanity gate so a baseline drift fails
 /// loudly. This locks the dotless-host `domain`/`search` `[]` default and the
 /// `res_option` / `set_lookup` / `add_host` / `del_host` shapes.

@@ -11994,7 +11994,7 @@ fn jit_recursion_burst() -> i32 {
 /// admitted native run may push before the next guard, with margin. This byte
 /// check is the PRECISE-where-available signal but NOT the primary one:
 /// `stacker::remaining_stack()` misreports on the process main thread (returns a
-/// large value even as the stack fills), so on the `dream run` main thread it
+/// large value even as the stack fills), so on the `dreamvm run` main thread it
 /// never fires. The [`native_jit_bounce_depth`] counter is the reliable primary
 /// guard; the byte check is a secondary tightening on threads where
 /// `remaining_stack()` is trustworthy (the 16 MiB scheduler worker). See
@@ -12090,7 +12090,7 @@ impl Drop for NativeBounceGuard {
 /// 1. **Bounce depth** (reliable on ANY thread). `stacker::remaining_stack()`
 ///    MISREPORTS on the process main thread -- it returns a large "plenty left"
 ///    value even as the stack fills, so the byte check below never fires on the
-///    `dream run` main thread and a deep body-recursive bounce overflows and
+///    `dreamvm run` main thread and a deep body-recursive bounce overflows and
 ///    aborts (observed: `sieve:run/1` at N>=10000). The bounce-depth counter is
 ///    stack-size-agnostic: it bounds the call-out nesting directly, conservative
 ///    for the smallest supported (8 MiB) stack, so it holds on the main thread,

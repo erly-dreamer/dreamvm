@@ -4,7 +4,7 @@
 //! the stdlib `ets.erl` forms are pure `nif_error(undef)` shims), so every
 //! divergence in the advanced surface routes straight into the DREAM
 //! `dreamvm-ets` BIF / match-spec / table engine. This test drives the whole
-//! stack end-to-end through `dream escript` (real bytecode: the escript body is
+//! stack end-to-end through `dreamvm escript` (real bytecode: the escript body is
 //! compiled by the same toolchain on both sides, then the ETS BIFs execute
 //! natively) and asserts DREAM's printed result for each probe is byte-identical
 //! to OTP 29.0.1's `escript` on the same driver.
@@ -469,7 +469,7 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
 }
 
 /// Every advanced ETS operation in the driver produces a byte-identical result
-/// on DREAM (`dream escript` -- native `dreamvm-ets` engine) and OTP 29.0.1
+/// on DREAM (`dreamvm escript` -- native `dreamvm-ets` engine) and OTP 29.0.1
 /// (`escript`). OTP runs live as a sanity gate; a baseline drift fails loudly
 /// rather than silently re-pinning.
 ///

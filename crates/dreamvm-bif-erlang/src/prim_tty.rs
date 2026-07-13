@@ -248,7 +248,7 @@ pub fn set_break_active(active: bool) {
 /// True when an interactive tty REPL is up: `tty_init/2` applied raw mode to a
 /// real terminal and has not yet restored it (close / Drop). This is the gate
 /// the `dreamvm-cli` SIGINT handler uses to decide between the ERTS break menu
-/// (raw tty REPL present -- `dream erl`, `iex`, an Elixir `-user` shell) and the
+/// (raw tty REPL present -- `dreamvm erl`, `iex`, an Elixir `-user` shell) and the
 /// plain orderly-shutdown path (daemon, `-noshell` pipe, non-tty). It is keyed
 /// on the actual tty state rather than `args.shell` because the Elixir `iex`
 /// shell boots via `-noshell -user elixir`, where DREAM's own `args.shell` is
@@ -1567,7 +1567,7 @@ mod tests {
     ///
     /// Skips cleanly when the host does not have terminfo installed
     /// (CI minimal containers); the same path exercises in the
-    /// integration boot smoke test via `dream erl`.
+    /// integration boot smoke test via `dreamvm erl`.
     /// The terminfo wrappers pass `[Char, 0]` where `Char` is a charlist:
     /// `tigetnum("co")` -> `tigetnum_nif([[99,111], 0])`. The flattener
     /// must accept the nested head (a flat-only iovec walk badargs here,

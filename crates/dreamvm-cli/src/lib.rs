@@ -1108,14 +1108,14 @@ fn argv0_basename(argv0: &str) -> &str {
 ///
 /// The gate is the adjacent `-user peer` pair *and* a leading OTP flag (`args`
 /// begins with `-`). Both halves keep it inert for every existing path:
-/// - `dream daemon ... -name X` (forward-compat) and ct_run's `-sname ct` carry
+/// - `dreamvm daemon ... -name X` (forward-compat) and ct_run's `-sname ct` carry
 ///   a bare `-name`/`-sname` but never `-user peer`, so gating on the pair (not
 ///   on bare name flags) does not touch them. A prior attempt gated on
 ///   `argv[0]==self && any -name/-sname`, which mis-routed both -- reverted.
-/// - the `iex`/`elixir` launchers pass `-user elixir` and `dream erl` passes
+/// - the `iex`/`elixir` launchers pass `-user elixir` and `dreamvm erl` passes
 ///   `-user dreamvm_user_io`; the value is not `peer`, so the pair never
 ///   matches.
-/// - every `dream <subcommand> ...` invocation (daemon, ct_run, run, ...) leads
+/// - every `dreamvm <subcommand> ...` invocation (daemon, ct_run, run, ...) leads
 ///   with a bare subcommand word, not a `-` flag, so the leading-flag half is
 ///   false.
 fn is_peer_self_spawn(args: &[String]) -> bool {
@@ -1154,7 +1154,7 @@ mod compat_help;
 mod daemon_cmd;
 // The `doctor` health-check subcommand (v0.6).
 mod doctor_cmd;
-// `dream run` result pretty-printing: format the returned term through the VM's
+// `dreamvm run` result pretty-printing: format the returned term through the VM's
 // real `io_lib:format` so wide results line-wrap byte-identically to `erl`.
 mod result_format;
 // HTTP health probe server for k8s deployments (#77).
@@ -1495,7 +1495,7 @@ pub fn run_with_bundle(bundle: RuntimeBundle) -> ExitCode {
     initialize_runtime_support();
 
     // PEER-1: `peer:start(#{connection => standard_io})` self-spawn. OTP's
-    // `peer` module re-executes this binary (argv[0] is `dream`, not a shim
+    // `peer` module re-executes this binary (argv[0] is `dreamvm`, not a shim
     // basename) to boot the child node, carrying `-user peer` so the child
     // installs peer's stdio control user. The child argv has no clap subcommand
     // token, so without this it falls into clap parsing and exits with a usage
@@ -1538,21 +1538,21 @@ pub fn run_with_bundle(bundle: RuntimeBundle) -> ExitCode {
         Command::Cluster(args) => cluster_cmd::run(args),
         Command::Doctor(args) => doctor_cmd::run(args, &bundle),
         Command::Erl(mut args) => {
-            // `dream erl` is a discoverable alias for `dream daemon --shell`,
+            // `dreamvm erl` is a discoverable alias for `dreamvm daemon --shell`,
             // but the shell decision must respect OTP's shell-suppressor flags.
-            // Bare `dream erl` opens the REPL (`erl_shim_wants_shell([]) == true`);
+            // Bare `dreamvm erl` opens the REPL (`erl_shim_wants_shell([]) == true`);
             // `-noshell`/`-noinput`/`-nouser`/`-user` defer to the flag-derived
             // decision so the no-TTY `dreamvm_user_io` server (latin1 std_io)
             // is installed instead of the interactive UTF-8 `user_drv`. Without
             // this, `-noshell` printed UTF-8 where C BEAM down-codes to latin1.
             // See `docs/design/interactive-erl-shell.md`.
             args.shell = args.shell || daemon_cmd::erl_shim_wants_shell(&args.erl_flags);
-            // KA-5: a scripted `dream erl -noshell -eval Expr` (or `-run`/`-s`)
+            // KA-5: a scripted `dreamvm erl -noshell -eval Expr` (or `-run`/`-s`)
             // must boot the real `application_controller`, exactly as OTP's
             // `erl` does via its default `.boot` script. The basename-`erl`
             // bundle-aware OTP-tool launcher already injects
             // `-boot no_dot_erlang`
-            // for these; the `dream erl` subcommand bypassed that path and ran
+            // for these; the `dreamvm erl` subcommand bypassed that path and ran
             // with no boot, so the AC never started and the script wedged on
             // `gen_server:call(application_controller, ...)` -> `{noproc, ...}`.
             // Mirror the launcher here. The injection is suppressed when a boot
@@ -1563,7 +1563,7 @@ pub fn run_with_bundle(bundle: RuntimeBundle) -> ExitCode {
             // .erlang: OTP's default `erl` boots `start.boot`, which runs
             // `c:erlangrc/0` (`$HOME/.erlang`). The auto-injected `no_dot_erlang`
             // omits that apply, so when we inject it (i.e. the user gave no
-            // explicit boot) `dream erl` stands in for `start.boot` and must
+            // explicit boot) `dreamvm erl` stands in for `start.boot` and must
             // evaluate `.erlang` itself. An explicit user `-boot`/`--boot` owns
             // its own erlangrc decision, so leave the flag off there.
             //
@@ -1593,7 +1593,7 @@ pub fn run_with_bundle(bundle: RuntimeBundle) -> ExitCode {
             if args.boot.is_none() {
                 args.boot = daemon_cmd::extract_boot_flag(&args.erl_flags).map(PathBuf::from);
             }
-            // `dream erl` is a user-facing `erl`: stdout belongs to the program
+            // `dreamvm erl` is a user-facing `erl`: stdout belongs to the program
             // (the REPL, or an `-eval` result), never the `dreamvm daemon: ...`
             // boot notes. Shell mode already demotes them via SHELL_MODE, but a
             // `-noshell` run (shell=false) must too -- otherwise the banner +
@@ -1978,7 +1978,7 @@ fn cmd_run(
 
     // 0b. Install the tracing subscriber on the run path. Without this, the
     //     daemon path was the ONLY one that installed a subscriber, so
-    //     `dream run` dropped every Rust-side `tracing` event regardless of
+    //     `dreamvm run` dropped every Rust-side `tracing` event regardless of
     //     `DREAM_LOG` / `DREAM_LOG_FILE`. `init_with_target` is idempotent: a
     //     no-op if a global subscriber is already set (e.g. in tests). The
     //     file target + rotation come from the resolved `[logging]` config
@@ -2540,7 +2540,7 @@ mod unit_tests {
 
     #[test]
     fn daemon_forward_compat_name_does_not_route() {
-        // The regressed case: `dream daemon --name X -- -name Y` carries bare
+        // The regressed case: `dreamvm daemon --name X -- -name Y` carries bare
         // `-name` flags but no `-user peer` pair. Leads with the `daemon`
         // subcommand word, and lacks the pair -- both halves of the gate fail.
         assert!(!is_peer_self_spawn(&v(&[
@@ -2579,7 +2579,7 @@ mod unit_tests {
 
     #[test]
     fn dream_erl_user_flag_does_not_route() {
-        // `dream erl` installs `-user dreamvm_user_io`; not `peer`.
+        // `dreamvm erl` installs `-user dreamvm_user_io`; not `peer`.
         assert!(!is_peer_self_spawn(&v(&["-user", "dreamvm_user_io"])));
     }
 

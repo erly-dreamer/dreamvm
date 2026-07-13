@@ -18,7 +18,7 @@
 //! and kill a specific process, and that process is dead afterwards.
 //!
 //! Flow, all over a real PTY:
-//!   1. Boot `dream erl` (single scheduler for deterministic emission).
+//!   1. Boot `dreamvm erl` (single scheduler for deterministic emission).
 //!   2. `Victim = spawn(fun() -> receive after infinity -> ok end end).`
 //!   3. `is_process_alive(Victim).` -> `true` (precondition).
 //!   4. Ctrl+C -> the BREAK menu -> `k` -> the killer sub-loop.

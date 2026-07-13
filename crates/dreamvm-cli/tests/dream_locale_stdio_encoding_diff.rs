@@ -94,7 +94,7 @@ fn run_otp(otp_root: &Path, locale: &str, expr: &str) -> Vec<u8> {
         .stdout
 }
 
-/// Raw stdout bytes of `dream erl -noshell -eval <expr>` under `locale`.
+/// Raw stdout bytes of `dreamvm erl -noshell -eval <expr>` under `locale`.
 fn run_dream(otp_root: &Path, locale: &str, expr: &str) -> Vec<u8> {
     Command::new(dream_bin())
         .arg("erl")
@@ -107,7 +107,7 @@ fn run_dream(otp_root: &Path, locale: &str, expr: &str) -> Vec<u8> {
         .env("LANG", locale)
         .env_remove("LC_CTYPE")
         .output()
-        .expect("spawn dream erl")
+        .expect("spawn dreamvm erl")
         .stdout
 }
 

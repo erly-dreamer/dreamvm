@@ -2468,7 +2468,7 @@ impl DreamNode {
     /// peer's [`PeerDirection`] -- the pool is unified.
     ///
     /// This is the bare socket-close used on orderly VM shutdown and by the
-    /// transient CLI query nodes (`dream cluster ...`), which host no local
+    /// transient CLI query nodes (`dreamvm cluster ...`), which host no local
     /// BEAM processes and therefore have no links/monitors to release. The
     /// BEAM-facing `erlang:disconnect_node/1` path uses
     /// [`disconnect_and_fanout`](Self::disconnect_and_fanout) instead, which

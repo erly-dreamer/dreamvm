@@ -73,7 +73,7 @@ use crate::{EntryPoint, InterpError, RunResult, Scheduler};
 /// when it had nothing to do (so the existing trap/port/timer wedge handling
 /// runs unchanged).
 ///
-/// The only consumer is the non-daemon `dream erl` boot path, which supplies a
+/// The only consumer is the non-daemon `dreamvm erl` boot path, which supplies a
 /// hook that brings DREAM's own distribution up on-demand when a boot-eval
 /// expression calls `net_kernel:start/1,2` (the hook drains the
 /// `net_kernel:start` request queue, binds the listener, and serves a dist
@@ -265,7 +265,7 @@ pub struct BootExecutor<'a> {
     /// then substitute `$Var` from it. DREAM mirrors that map here.
     boot_vars: std::collections::HashMap<String, std::path::PathBuf>,
     /// Optional on-drain hook (see [`BootIdleHook`]). `None` for in-process
-    /// boots; supplied by the non-daemon `dream erl` path to drive on-demand
+    /// boots; supplied by the non-daemon `dreamvm erl` path to drive on-demand
     /// `net_kernel:start` distribution bring-up.
     idle_hook: Option<&'a mut BootIdleHook<'a>>,
 }

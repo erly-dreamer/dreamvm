@@ -136,7 +136,7 @@ fn dream_line(script: &Path, prefix: &str) -> Option<String> {
         .arg(script)
         .env("RUST_LOG", "off")
         .output()
-        .expect("spawn dream escript");
+        .expect("spawn dreamvm escript");
     let s = String::from_utf8_lossy(&out.stdout);
     line_starting(&s, prefix).map(str::to_string)
 }

@@ -46,7 +46,7 @@
 //!    substitution into the caller frame.
 //!
 //! Each case is an Erlang expression string spliced into a generated escript;
-//! the harness scans -> parses -> evaluates it through `dream escript` (the real
+//! the harness scans -> parses -> evaluates it through `dreamvm escript` (the real
 //! bytecode + BIF path) and through OTP-29's own `escript`, and asserts the two
 //! agree. OTP runs live as a sanity gate so a baseline shift fails loudly.
 

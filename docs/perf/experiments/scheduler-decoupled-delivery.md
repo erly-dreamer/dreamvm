@@ -102,7 +102,7 @@ delivery-loss reroute consults.)
 **Steal-on validation done in-sandbox (2026-07-01), all GREEN with `steal_enabled`
 flipped ON**: (1) mnesia contended-txn 48/48 at S=2 AND S=4; (2) the FULL
 `cargo test --workspace` = 632 test-blocks ok / 0 FAILED -- including the
-`dreamvm-node-substrate` conformance battery + all `dream escript` differential
+`dreamvm-node-substrate` conformance battery + all `dreamvm escript` differential
 integration tests, the surface that historically caught cross-scheduler regressions.
 BUT that is NOT sufficient to flip the default: the K-A N=CPU-flip Presence regression
 (a cross-scheduler monitor-DOWN drop) was INVISIBLE to the workspace tests and caught
@@ -366,7 +366,7 @@ B.2e gate -- and it FAILED: `workers_done` came back 26-39/40 (should be 40),
 with an occasional TOTAL wedge (0/40). So the reroute is correct N=1 but does NOT
 yet make steal-on-idle migration safe. `steal_enabled` was reverted to default
 OFF (the v0.6 bridge holds; no regression). Findings from the debugging pass
-(instrumented probes on the live `dream escript` reproducer at `+S2`):
+(instrumented probes on the live `dreamvm escript` reproducer at `+S2`):
 
 - **Spawn-window Wake-drop (FIXED).** A `Wake` posted to the pure `home_of` of a
   just-spawned child (whose residency override lags to `drain_spawn_intents`)

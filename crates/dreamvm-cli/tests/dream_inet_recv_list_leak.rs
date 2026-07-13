@@ -15,7 +15,7 @@
 //! reachable. In binary mode the same loop is flat. Every real consumer
 //! (ranch/cowboy/Phoenix/ssh) uses binary mode, which is why this stayed latent.
 //!
-//! This test drives `dream escript` looping a `{mode, list}` recv, samples
+//! This test drives `dreamvm escript` looping a `{mode, list}` recv, samples
 //! `VmRSS` at a mid-run checkpoint and at the end, and asserts the WITHIN-RUN
 //! growth between the two is bounded (a small multiple of one payload). Under
 //! the leak the growth is ~`rounds/2 * 2 * payload` (hundreds of MiB); fixed, it
@@ -172,7 +172,7 @@ fn write_escript(body: &str, tag: &str) -> PathBuf {
     p
 }
 
-/// `(warmup_kb, mid_kb, end_kb)` for one `dream escript` recv-loop run. Wrapped
+/// `(warmup_kb, mid_kb, end_kb)` for one `dreamvm escript` recv-loop run. Wrapped
 /// in `timeout` so a stalled stream fails the test loudly instead of hanging.
 fn run_recv_loop(script: &Path, mode: &str, rounds: u32, payload_kib: u32) -> (u64, u64, u64) {
     let out = Command::new("timeout")
@@ -193,7 +193,7 @@ fn run_recv_loop(script: &Path, mode: &str, rounds: u32, payload_kib: u32) -> (u
         .find(|l| l.starts_with("RESULT "))
         .unwrap_or_else(|| {
             panic!(
-                "no RESULT line from `dream escript {mode}`:\nstdout:\n{stdout}\nstderr:\n{}",
+                "no RESULT line from `dreamvm escript {mode}`:\nstdout:\n{stdout}\nstderr:\n{}",
                 String::from_utf8_lossy(&out.stderr)
             )
         });

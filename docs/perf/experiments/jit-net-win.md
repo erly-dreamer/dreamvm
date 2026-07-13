@@ -326,7 +326,7 @@ near-neutral; the recursion cliff is the compute unlock.
 
 | workload | base-interp | base-jit | new-interp | new-jit | read |
 |---|---|---|---|---|---|
-| `fib:fib/1 32` (dream run) | 632 | 657 | 626 | **418** | **RECURSION CLIFF CLOSED for self-recursion: 1.57x vs base-jit, 1.50x vs interp** (was NEUTRAL) |
+| `fib:fib/1 32` (dreamvm run) | 632 | 657 | 626 | **418** | **RECURSION CLIFF CLOSED for self-recursion: 1.57x vs base-jit, 1.50x vs interp** (was NEUTRAL) |
 | `pingpong.escript 400K` | 2229 | 2437 | 2196 | 2369 | gap to interp 9.3% -> **7.9%**: const-split narrows, does NOT zero |
 | `gs_pingpong.escript 300K` | 4272 | 4512 | 4284 | 4459 | gap 5.6% -> **4.1%**: same pattern |
 | `gc_stress:run/2 20M` | -- | 448 | -- | 440 | Tier-2 loop HOLDS |

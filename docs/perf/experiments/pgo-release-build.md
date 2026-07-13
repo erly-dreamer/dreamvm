@@ -32,7 +32,7 @@ used), then the `-Cprofile-use` rebuild.
 | workload | plain (min/med) | PGO (min/med) | delta |
 |---|---|---|---|
 | pingpong.escript 400K | 2237 / 2295 | **2014 / 2043** | **~11%** |
-| fib:fib/1 32 (dream run) | 268 / 285 | **216 / 222** | **~22%** |
+| fib:fib/1 32 (dreamvm run) | 268 / 285 | **216 / 222** | **~22%** |
 | gs_pingpong.escript 300K | 4363 / 4408 | **3726 / 3781** | **~14%** |
 
 Correctness sanity: fib(30)=832040, gc_stress(1M)=1500004500000,
