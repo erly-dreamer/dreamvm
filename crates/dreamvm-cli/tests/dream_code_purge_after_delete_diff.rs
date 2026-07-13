@@ -1,45 +1,23 @@
-//! Differential pin for `code:purge/1` after a `code:delete/1` on DREAM vs the
-//! pinned OTP 29.0.1.
+//! Differential coverage for `code:purge/1` after `code:delete/1`.
 //!
-//! ## What this guards
-//!
-//! `code:delete(M)` makes M's current code old (curr -> old) without killing any
-//! process; a subsequent `code:purge(M)` frees that old generation and returns
-//! `true` iff it had to kill a lingering process, else `false`. The contract this
-//! pins is the LIVENESS one: `code:purge/1` must RETURN. A prior DREAM defect
-//! hung the VM here -- not a wrong value, a wedged scheduler.
+//! `code:delete/1` moves current code to the old generation. A subsequent
+//! `code:purge/1` frees it and reports whether a lingering process had to be
+//! killed. This test loads the committed `arith` fixture, runs the same
+//! expression on the pinned OTP release and DREAM, and checks both the result
+//! and the fact that the call returns.
 //!
 //! The probe is run via `erl -eval`, so the `code:purge/1` call reaches the
-//! interpreter through `erl_eval` -> `erlang:apply/3` (the apply dispatch site),
-//! NOT a direct compiled `call_ext`. That is the path the original defect wedged
-//! on: the purge live-frame orchestrator parked a cross-process scan, trapped,
-//! and resumed by RE-DISPATCHING the same call instruction -- which only works
-//! for a direct `call_ext` (where the instruction pointer is the call site). Via
-//! `apply/3` the resume IP is the apply trampoline's continuation, so the second
-//! orchestration pass never ran, the verdict was never computed, and the process
-//! wedged with `code:purge/1` never returning. An escript (compiled `call_ext`)
-//! did NOT reproduce it; this `-eval` shape does.
-//!
-//! ## Why `#[ignore]`
-//!
-//! Shells out to `erlc` and boots both DREAM and the OTP reference. Run with
-//! `cargo test -p dreamvm-cli --test dream_code_purge_after_delete_diff -- --ignored`.
+//! interpreter through `erl_eval` and `erlang:apply/3`, rather than a compiled
+//! `call_ext`. That distinction matters because the apply continuation resumes
+//! at a different instruction after the purge scan completes.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
+mod support;
 
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
+use support::{dream_bin, mise_otp_root, otp_bin};
 
 struct Run {
     stdout: String,
@@ -78,35 +56,16 @@ fn run_bounded(mut cmd: Command, wall: Duration) -> Run {
     }
 }
 
-/// Compile `-module(swapmod). v() -> 1.` into `dir/swapmod.beam`.
-fn compile_swapmod(erlc: &Path, dir: &Path) {
-    std::fs::create_dir_all(dir).expect("create swapmod dir");
-    let src = dir.join("swapmod.erl");
-    std::fs::write(&src, "-module(swapmod).\n-export([v/0]).\nv() -> 1.\n")
-        .expect("write swapmod.erl");
-    let status = Command::new(erlc)
-        .arg("-o")
-        .arg(dir)
-        .arg(&src)
-        .status()
-        .expect("spawn erlc");
-    assert!(status.success(), "erlc failed for {src:?}");
-    assert!(
-        dir.join("swapmod.beam").exists(),
-        "no swapmod.beam in {dir:?}"
-    );
-}
-
-/// The probe: load swapmod, delete it, then purge it. Emits one `RESULT:` line
-/// carrying the `code:purge/1` return value. The whole point is that `purge`
-/// RETURNS (the line is printed) rather than wedging the VM.
+/// Load `arith`, delete it, then purge it. Emits one `RESULT:` line
+/// carrying the `code:purge/1` return value. The bounded process also verifies
+/// that the call returns instead of wedging the VM.
 fn probe_eval(dir: &Path) -> String {
     format!(
         "true = code:add_patha(\"{dir}\"), \
-         {{module, swapmod}} = code:ensure_loaded(swapmod), \
-         1 = swapmod:v(), \
-         true = code:delete(swapmod), \
-         Purged = code:purge(swapmod), \
+         {{module, arith}} = code:ensure_loaded(arith), \
+         42 = arith:add(20, 22), \
+         true = code:delete(arith), \
+         Purged = code:purge(arith), \
          io:format(\"RESULT: purge=~p~n\", [Purged]), \
          halt().",
         dir = dir.to_string_lossy(),
@@ -121,22 +80,16 @@ fn result_line(stdout: &str) -> Option<&str> {
 
 #[test]
 fn code_purge_after_delete_returns_like_otp() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.1");
-        return;
-    };
+    let otp_root = mise_otp_root()
+        .expect("the pinned OTP release is required; run `mise install` or set DREAM_OTP_ROOT");
+    let fixture = dreamvm_test_fixtures::fixture_path("arith");
+    let dir = fixture.parent().expect("arith fixture must have a parent");
 
-    let scratch = std::env::temp_dir().join(format!("dream_code_purge_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&scratch);
-    let dir = scratch.join("m");
-    let erlc = otp_root.join("bin").join("erlc");
-    compile_swapmod(&erlc, &dir);
-
-    let eval = probe_eval(&dir);
+    let eval = probe_eval(dir);
 
     // Reference: pinned OTP. `code:purge/1` after a delete on a freshly-loaded
     // module (no lingering process in the old code) returns `false`.
-    let mut sys = Command::new(otp_root.join("bin").join("erl"));
+    let mut sys = Command::new(otp_bin(&otp_root, "erl"));
     sys.arg("-noshell").arg("-eval").arg(&eval);
     let reference = run_bounded(sys, Duration::from_secs(20));
     assert!(
@@ -154,8 +107,8 @@ fn code_purge_after_delete_returns_like_otp() {
         "unexpected OTP code:purge contract"
     );
 
-    // DREAM. The bounded run is the liveness check: the baseline defect wedged
-    // here, so `timed_out` is the failing-first signal.
+    // The bounded DREAM run also checks that the purge call does not wedge the
+    // scheduler.
     let mut dream = Command::new(dream_bin());
     dream
         .arg("erl")
@@ -181,6 +134,4 @@ fn code_purge_after_delete_returns_like_otp() {
          --- OTP ---\n{}\n--- DREAM ---\n{}",
         reference.stdout, actual.stdout
     );
-
-    let _ = std::fs::remove_dir_all(&scratch);
 }

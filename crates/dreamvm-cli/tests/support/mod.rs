@@ -51,13 +51,13 @@ fn mise_root(tool: &str, version: &str) -> Option<PathBuf> {
     {
         Ok(output) => output,
         Err(error) => {
-            eprintln!("skip: cannot ask mise for {specification}: {error}");
+            eprintln!("cannot resolve pinned toolchain {specification}: {error}");
             return None;
         }
     };
     if !output.status.success() {
         eprintln!(
-            "skip: mise could not locate {specification}: {}",
+            "cannot resolve pinned toolchain {specification}: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         );
         return None;
@@ -65,7 +65,7 @@ fn mise_root(tool: &str, version: &str) -> Option<PathBuf> {
 
     let root = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
     if root.as_os_str().is_empty() {
-        eprintln!("skip: mise returned an empty root for {specification}");
+        eprintln!("cannot resolve pinned toolchain {specification}: mise returned an empty root");
         return None;
     }
     Some(root)
@@ -111,7 +111,7 @@ fn discover_pinned_root(
         Some(root)
     } else {
         eprintln!(
-            "skip: {source} resolved {} to {}, but that root does not match pinned version {version}",
+            "cannot use the {source} root for {}: {} does not match pinned version {version}",
             tool,
             root.display()
         );
