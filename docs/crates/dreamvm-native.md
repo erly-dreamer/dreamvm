@@ -2,142 +2,134 @@
 
 Layer: 10 (see `crates/xtask/src/main.rs::layer_map`)
 
-## What this crate is
+## Purpose
 
 `dreamvm-native` is the public Rust SDK for native services and embedded DREAM
-applications. It is an assembly crate: behavior lives in the lower-level owner
-crates and this crate presents a curated, one-dependency API.
+applications. It owns the facade, feature boundary, prelude, and public macro
+paths. Runtime behavior remains in the lower-level crates that define each
+subsystem.
 
-The default `beam` feature exposes the complete VM and implies
-`native-processes`. A Rust-only application can disable default features and
-enable `native-processes` to retain local process identity, mailboxes, links,
-monitors, supervision, embedding, and all three process homes without linking
-bytecode execution, BIFs, ETS, ports, distribution, code loading, or runtime
-bundles. These are deliberately the only two public capability choices;
-language payload profiles remain runtime assembly concerns.
+Application code should normally depend on this crate alone. Add `dreamvm-test`
+as a development dependency when a test needs a VM facade, inline source
+compilation, committed `.beam` fixtures, or a differential oracle.
 
-`Dream::start` may be called more than once to host independent local VMs in
-one application. Each returned `Dream` has its own `Node`, services, and
-shutdown lifecycle. This is local composition, not Erlang distribution or a
-security boundary.
+## Feature boundary
 
-An author adds `dreamvm-native` to `[dependencies]` (and
-`dreamvm-test` to `[dev-dependencies]`) and reaches the whole surface
-through `dreamvm_native::prelude::*`:
+The crate exposes two additive capability levels:
 
-- **codec** (from `dreamvm-nif`): `TermRef`, `Decode` / `DecodeRef` /
-  `Encode` (traits + the same-named derive macros), `Bytes`,
-  `ConvError`, `BigInt`, `IoData`.
-- **messaging** (from `dreamvm-messaging`): `Delivery` + `classify`,
-  `ReplyTo`, `Request` (trait + derive), `Dest` / `IntoDest`, and the
-  `DestError` / `ReplyError` used inside VM processes.
-- **BIF authoring**: `#[bif]`, raw `Term` and `Exception` values, dirty-work
-  cancellation, and the object-safe `EnvOps` argument. Macro-generated paths
-  stay behind this facade, including when the Cargo dependency is renamed.
-- **env** (from `dreamvm-bif-traits`): `Env`, `BifEnv`, `EnvOps`, and the
-  suspend poles (`CanSuspend` / `NoSuspend`, and the governing `Pole`
-  / `IsSuspendable` traits).
-- **process homes** (from `dreamvm-host-runtime`): `Node`,
-  VM-scoped `ProcessHandle`, host-side `NodeDest` / `IntoNodeDest`,
-  `TypedGenServer`, `calls!`, `HandleCall`, `TypedCallReply`, and
-  `TypedAction`, plus the async, fiber, and bounded-thread process APIs.
-  `SupervisorSpec` / `Child` and `Node::spawn_supervisor` supervise those
-  services without exposing the scheduler. Lower-level host integration stays
-  in the explicit `dreamvm_native::host` namespace.
-- **imports**: `#[beam_module]` generates blocking and timeout-bounded async
-  wrappers for plain imports. `#[import(inline)]` wrappers use
-  `EnvImportHost` from a native BIF context. `DreamConfig::strict_imports`
-  selects reload validation per VM.
-- **resources** (via `dreamvm-nif`'s re-exports): `Resource`, the
-  `#[resource]` attribute macro, `OnOwnerDown`.
+| Feature selection | Available API |
+| --- | --- |
+| Default `beam` feature | Complete native process API plus BEAM execution, code loading, BIF authoring, typed imports, application configuration, NIF interception, and runtime bundles |
+| `default-features = false, features = ["native-processes"]` | Local pids, mailboxes, links, monitors, supervision, embedding, introspection, and async, thread, and fiber process homes |
 
-BIF authoring and call environments are present only with `beam`. The same is
-true of typed BEAM imports, application environment access, NIF interception,
-runtime bundles, and native registration reached from BEAM code. An
-`#[app_env]` accessor takes the `&mut dyn EnvOps` supplied to a
-`#[bif(wants_env = true)]` body and reads OTP's live application environment.
-Its error distinguishes an unset key, a value that does not decode, and a VM
-lookup failure.
-Native-only rustdoc therefore describes the API the executable can actually
-use.
+`beam` implies `native-processes`, so Cargo feature unification can add the
+BEAM surface but cannot remove the native process API. Runtime payload choices
+such as minimal, OTP, and Elixir remain assembly configuration rather than
+Cargo features.
 
-## Stability tiers
+The native-only normal dependency graph must not contain the VM, interpreter,
+IR, loader, code server, ETS, distribution, ports, or BIF implementation
+crates. `cargo xtask check-sdk-consumer` enforces that boundary and also builds
+a consumer where another dependency enables `beam`.
 
-Every re-export module carries a stability tier in its rustdoc header
-(the convention E3b later enforces mechanically). The whole v0.8
-interop surface is pre-1.0 and unshipped, so no module is `stable`
-yet:
+## Public API layout
 
-- `candidate` -- settled B-phase substrate unlikely to move in shape:
-  `codec`, `env`.
-- `experimental` -- C/D-phase surfaces still growing:
-  `messaging`, `process`, `resources`.
+Most application modules begin with:
 
-The tiers are documentation today; E3b turns them into the reference
-page + the sealed-trait / marker enforcement.
+```rust
+use dreamvm_native::prelude::*;
+```
 
-## The prelude is CURATED
+The named modules group the same API by purpose:
 
-`prelude` re-exports only the author-facing surface. It deliberately
-does NOT glob upstream internals: the codec's `EncodeExt` /
-`encode_to_term` / `__private` (VM-internal, `#[doc(hidden)]`), the
-messaging `gen_call_send` / `GenCallRefs` wire helpers, and the
-runtime-implementor traits (`BifProcess`, `SchedulingPolicy`,
-`ExportLookup`) stay out. They are runtime implementation seams, not service
-author APIs. The BIF surface exposes the smaller `EnvOps` contract instead.
+- `codec` converts Rust values to and from BEAM terms. It owns the `Encode`,
+  `Decode`, and `DecodeRef` facade paths and their derive macros.
+- `messaging` defines typed requests, deliveries, destinations, and reply
+  capabilities.
+- `process` provides `Node`, VM-scoped `ProcessHandle` values, typed services,
+  Rust supervisors, and the async, thread, and fiber process homes.
+- `embed` owns `Dream`, `DreamConfig`, runtime ownership, and shutdown.
+- `resources` exposes shared Rust state through resource terms.
+- `introspection` provides typed process and memory summaries.
+- `bif`, `env`, `imports`, `config`, and `interception` are available only with
+  `beam`.
+- `host` contains scheduler-level integration for code that already owns a
+  `Scheduler` and Tokio runtime. Normal applications should spawn through
+  `Node` instead.
 
-## The low-level host boundary
+The stability tag on each module is part of the generated surface inventory.
+`candidate` means the shape is expected to remain recognizable, while
+`experimental` means callers should expect pre-1.0 changes. `host` is marked
+`internal` because it is runtime integration rather than the application API.
 
-Normal applications spawn services through `Node`. Free spawn functions that
-take `&mut Scheduler` and a Tokio runtime handle live under
-`dreamvm_native::host`, alongside the complete callback and supervisor
-vocabulary their signatures require. This keeps runtime-host machinery
-available without suggesting it is the ordinary application path.
+## Typed service path
 
-## Typed and raw services
+`TypedGenServer` is the default callback-shaped service API. A service declares
+its request types with `calls![Get, Put]`, implements one `HandleCall<R>` per
+request, and returns `TypedCallReply` or `TypedAction` values. `NoMessage` marks
+an unsupported cast or info channel.
 
-`TypedGenServer` speaks the codec. Its callbacks receive decoded protocol
-values, update the service through `&mut self`, and return a typed reply or
-action. `calls![Get, Put]` and one `HandleCall<R>` implementation per request
-preserve each request's associated reply type. Rust callers pass a constructed
-service value to `Node::spawn_typed_gen_server`. BEAM-spawnable services instead
-provide an explicit fallible init-term constructor when invoking
-`register_native_typed_gen_server!`. A call-only service uses `NoMessage` for
-its cast and info protocols and omits those callbacks.
+Rust code starts a constructed service through
+`Node::spawn_typed_gen_server`. A service that BEAM code starts through
+`dreamvm:spawn_native/2,3` also supplies a fallible constructor from its
+initialization term and registers with
+`register_native_typed_gen_server!`.
 
-The `host::GenServer` layer remains available for direct `EtfTerm` and
-`GenCallEnvelope` access. Both layers use the same gen_server lifecycle and wire
-protocol.
+Use `ProcessSpec` instead when the process is better expressed as an async,
+blocking-thread, or scheduler-fiber receive loop. Direct ETF callback access
+remains available through `host::GenServer` for runtime integrations that need
+it.
+
+## Facade invariants
+
+- Public macros generate dependency paths through the facade's hidden
+  `__private` module. A consumer does not need direct dependencies on the
+  implementation crates, even when it renames `dreamvm-native`.
+- The prelude contains the public items from every non-internal facade module.
+  `cargo xtask surface-inventory` rejects missing or unclassified exports.
+- A `ProcessHandle` stays attached to the VM that created it. Its canonical pid
+  still encodes as an ordinary BEAM pid, but another VM's `Node` rejects the
+  handle before delivery.
+- `Dream::start` can create several independent local VMs in one process. They
+  have separate VM state and shutdown lifecycles, but do not become distributed
+  nodes or security boundaries.
+- `panic = "unwind"` is required for native panic containment. Embedded boot
+  rejects an aborting panic strategy.
 
 ## Layering
 
-Deps (all downward from L10): `dreamvm-nif` (L5, `derive` on),
-`dreamvm-messaging` (L5), `dreamvm-bif-traits` (L5),
-`dreamvm-bif-macro` (proc macro), `dreamvm-error`, `dreamvm-term`,
-`dreamvm-resources`, and `dreamvm-process`,
-`dreamvm-host-runtime` (L8), `dreamvm-sched` (L7, for `Scheduler` +
-`ChildSpawnError`), and the erly cores the host API's signatures
-reference (`erly-genserver-core`, `erly-node-substrate`, `erly-etf`,
-`erly-symbols`, `erly-supervisor-host-core`; erly crates are external
-to the layer map). Pure assembly: no runtime edge it does not
-re-export, and nothing depends on it -- it is the top of the stack.
+This is a top-level assembly crate. Its dependencies point down to the owner
+crates for codecs, messaging, process state, resources, scheduler integration,
+and BEAM support. It should not gain runtime behavior of its own. Adding or
+removing a facade export must preserve the one-dependency macro path and the
+two feature configurations.
 
-## Testing
+## Verification
 
-`dreamvm-test` is the dev-dependency companion (the out-of-tree
-embedded-VM facade). The crate's own smoke test proves one-dependency
-sufficiency. The standalone external consumer uses a renamed facade dependency
-to compile regular, environment-aware, and dirty BIFs alongside unchanged NIF
-wrapper interception. It also defines and drives a typed service through a real
-`gen_server:call` round trip.
+Use the normal pre-commit gate after changing the facade:
 
-The maintained native-boundary benchmark exercises codec-only and concurrent
-resident-service round trips through this facade:
+```console
+just gate
+```
 
-```bash
+The relevant checks include:
+
+- `cargo xtask surface-inventory`, which verifies module stability tags and
+  prelude coverage;
+- `cargo xtask check-sdk-consumer`, which builds external-shaped default,
+  native-only, renamed-dependency, and feature-unified consumers;
+- the `dreamvm-native` tests and benchmark smoke; and
+- SDK lints over the maintained examples and external consumer.
+
+Run the maintained boundary benchmark when a change may affect codec or
+resident-service round trips:
+
+```console
 just native-boundary-bench
 ```
 
-It runs with Cargo's optimized bench profile. Its request shapes, concurrency,
-and excluded costs are documented in
-`docs/rust-interop/15-performance.md`.
+The workload and excluded costs are documented in the
+[boundary performance guide](../rust-interop/15-performance.md). User-facing
+examples and feature choices start at the
+[Rust interop guide](../rust-interop/README.md); current constraints live in
+[Known limitations](../known-limitations.md).

@@ -1,11 +1,11 @@
 //! The public Rust SDK for running Rust code as part of a DREAM node.
 //!
-//! Add this crate as the runtime dependency for a Rust service. It re-exports
-//! the codec, messaging, process, embedding, resource, and introspection APIs
-//! through [`prelude`]. BEAM-capable builds also expose BIF authoring, typed
+//! Add this crate as the runtime dependency for a Rust service. [`prelude`]
+//! provides the codec, messaging, process, embedding, resource, and
+//! introspection APIs. BEAM-capable builds also expose BIF authoring, typed
 //! imports, application configuration, NIF interception, and runtime bundles.
 //!
-//! ```
+//! ```no_run
 //! use dreamvm_native::prelude::*;
 //!
 //! #[derive(Clone, Encode, Decode, Request)]
@@ -15,11 +15,39 @@
 //!     left: i64,
 //!     right: i64,
 //! }
+//!
+//! struct Calculator;
+//!
+//! impl TypedGenServer for Calculator {
+//!     type Calls = Add;
+//!     type Cast = NoMessage;
+//!     type Info = NoMessage;
+//!
+//!     fn handle_foreign(&mut self, _term: TermRef<'_>) -> TypedAction {
+//!         TypedAction::Continue
+//!     }
+//! }
+//!
+//! impl HandleCall<Add> for Calculator {
+//!     fn handle_call(&mut self, request: Add) -> TypedCallReply<i64> {
+//!         TypedCallReply::Reply(request.left + request.right)
+//!     }
+//! }
+//!
+//! fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     let dream = Dream::start(DreamConfig::new())?;
+//!     let name = Atom::from_utf8(b"calculator")?;
+//!     let calculator = dream.node().spawn_typed_gen_server(name, Calculator)?;
+//!     assert_eq!(calculator.call_blocking(Add { left: 20, right: 22 })?, 42);
+//!     assert_eq!(dream.stop(), ShutdownOutcome::Drained);
+//!     Ok(())
+//! }
 //! ```
 //!
-//! The derived [`Request`](crate::messaging::Request) defines the request term
-//! and its reply type once. The same protocol can be used by a Rust
-//! [`Node`](crate::process::Node), a native service, or an Erlang/Elixir caller.
+//! [`Request`](crate::messaging::Request) associates the request term with its
+//! reply type. The same protocol works with a Rust
+//! [`Node`](crate::process::Node), a native service, or an Erlang or Elixir
+//! caller.
 //!
 //! ## Features
 //!
@@ -64,8 +92,7 @@
 //! ## Stability
 //!
 //! DREAM is pre-1.0. Module pages label API groups as `candidate` or
-//! `experimental`; both may still change before 1.0. The generated SDK surface
-//! inventory and the external-consumer workspace are checked by `just gate`.
+//! `experimental`; both may change before 1.0.
 //!
 #![forbid(unsafe_code)]
 
@@ -76,8 +103,8 @@ extern crate self as dreamvm_native;
 
 /// Implementation paths used by macros re-exported through this facade.
 ///
-/// These are deliberately not part of the author API. Keeping them here lets
-/// generated code honor the SDK's one-dependency contract.
+/// These paths are not part of the author API. Macros use them so generated
+/// code needs only the SDK dependency.
 #[doc(hidden)]
 pub mod __private {
     pub use dreamvm_bif_traits as bif_traits;
@@ -117,19 +144,19 @@ pub mod interception {
 }
 
 pub mod codec {
-    //! Terms and the typed codec (from `dreamvm-nif`).
+    //! Convert Rust values to and from BEAM terms.
     //!
     //! **Stability: candidate.** The API is usable now but may still change
     //! before 1.0.
     //!
-    //! `#[derive(Encode, Decode)]` turns your Rust types into BEAM terms and
-    //! back. The one line to internalise: `Vec<u8>` is a LIST, not a binary --
-    //! reach for [`Bytes`] for byte buffers ([`IoData`] flattens iodata on
-    //! decode). [`TermRef`] is the borrowed view a [`DecodeRef`] reads without
-    //! copying. [`OwnedTerm`] carries an arbitrary detached term across threads
-    //! or suspension. [`BigInt`] carries arbitrary-precision integers;
-    //! [`ConvError`] carries a decode failure's nested path and readable
-    //! diagnostic; [`ConvErrorKind`] is its structured, matchable reason.
+    //! `#[derive(Encode, Decode)]` defines a term shape for a Rust type.
+    //! `Vec<u8>` follows the generic list encoding; use [`Bytes`] when the
+    //! protocol expects a binary. [`IoData`] flattens iodata during decode.
+    //! [`TermRef`] provides a borrowed view for [`DecodeRef`], while
+    //! [`OwnedTerm`] carries an arbitrary detached term across threads or
+    //! suspension. [`BigInt`] represents arbitrary-precision integers.
+    //! [`ConvError`] records the nested decode path, and [`ConvErrorKind`]
+    //! provides its structured reason.
     //!
     //! [`TermBuilder`] is the opaque sink passed to a hand-written [`Encode`]
     //! implementation. Most protocol types should derive `Encode`; transparent
@@ -150,18 +177,17 @@ pub mod codec {
 }
 
 pub mod messaging {
-    //! The typed mailbox vocabulary (from `dreamvm-messaging`).
+    //! Typed mailbox protocols and reply capabilities.
     //!
     //! **Stability: experimental.** This vocabulary may change before 1.0.
     //!
-    //! [`Delivery`] is the OTP envelope unwrapped exactly once -- one match
-    //! for calls, casts, and (later) signals and cluster events; [`classify`]
-    //! is that unwrap. [`Request`] (with the `#[reply(T)]` derive) defines a
-    //! call shape once; [`ReplyTo`] is the reply capability as data. [`Dest`]
-    //! / [`IntoDest`] are the in-VM OTP destination grammar; [`DestError`] /
-    //! [`ReplyError`] are what you match on when they fail. Off-VM
+    //! [`classify`] turns an owned mailbox term into a [`Delivery`] such as a
+    //! call, cast, info message, lifecycle event, topology event, or foreign
+    //! term. [`Request`] and its `#[reply(T)]` derive associate a call shape
+    //! with its reply. [`ReplyTo`] is the capability used to answer that call.
+    //! [`Dest`] and [`IntoDest`] describe destinations inside a VM; off-VM
     //! [`Node`](crate::process::Node) operations use VM-scoped
-    //! [`NodeDest`](crate::process::NodeDest) instead.
+    //! [`NodeDest`](crate::process::NodeDest) values instead.
     pub use dreamvm_messaging::traits::Request;
     pub use dreamvm_messaging::{
         Delivery, Dest, DestError, IntoDest, OffHeapTerm, ReplyError, ReplyTo, classify,
@@ -171,11 +197,11 @@ pub mod messaging {
 
 #[cfg(feature = "beam")]
 pub mod env {
-    //! Candidate types for the native BIF call context.
+    //! Native BIF call contexts and their suspension capability.
     //!
-    //! **Stability: candidate.** [`NoSuspend`] is the concrete BIF capability
-    //! state. [`CanSuspend`] reserves a future environment shape, but no public
-    //! activation constructs it and fibers use their own scheduler protocol.
+    //! **Stability: candidate.** [`NoSuspend`] is the concrete capability state
+    //! supplied to BIF authors today. No public API constructs [`CanSuspend`];
+    //! fibers use their own scheduler protocol.
     //!
     pub use dreamvm_bif_traits::pole::{CanSuspend, IsSuspendable, NoSuspend, Pole};
     pub use dreamvm_bif_traits::{BifEnv, Env, EnvOps};
@@ -241,8 +267,8 @@ pub mod embed {
     //!
     //! [`Dream::start`] boots a VM from [`DreamConfig::new`], with builders for
     //! runtime ownership, process limits, and shutdown. BEAM-capable builds
-    //! also configure the VM environment and runtime bundle. [`Dream::node`] returns its typed
-    //! [`Node`](crate::process::Node) handle, and
+    //! also configure the VM environment and runtime bundle. [`Dream::node`]
+    //! returns its typed [`Node`](crate::process::Node) handle, and
     //! [`Dream::stop`] runs the bounded application drain and reports a
     //! [`ShutdownOutcome`]. Concurrent instances remain local and
     //! non-distributed; stopping one does not stop its siblings.
@@ -265,35 +291,33 @@ pub mod process {
     //!
     //! [`Node`] spawn methods return a VM-scoped [`ProcessHandle`]. Call or send
     //! through the handle directly, or pass it as a [`NodeDest`] to the `Node`
-    //! that created it. Independent local VMs can mint equal canonical [`Pid`]
-    //! values, so `Node` deliberately does not accept a raw pid as a
-    //! destination. [`Node::bind_pid`] is the explicit bridge when a canonical
-    //! pid arrived through another trusted channel. `ProcessHandle::pid` and
-    //! its [`Encode`](crate::codec::Encode) implementation expose the ordinary
-    //! BEAM identity for protocols and diagnostics.
+    //! that created it. Independent local VMs can produce equal canonical
+    //! [`Pid`] values, so `Node` does not accept an unbound raw pid as a
+    //! destination. Use [`Node::bind_pid`] when a trusted protocol supplies a
+    //! pid known to belong to that node. [`ProcessHandle::pid`] and the
+    //! handle's [`Encode`](crate::codec::Encode) implementation expose the
+    //! ordinary BEAM identity for protocols and diagnostics.
     //!
-    //! ## The bare process tiers (async + thread + fiber)
+    //! ## Receive-loop processes
     //!
-    //! For a native process that is NOT gen_server-shaped -- an I/O fan-out loop,
-    //! a blocking-C-library driver, a latency-coupled receive loop -- reach for
-    //! [`ProcessSpec`]. `async_task` is a Home 3 Tokio task, `thread` a Home 4
-    //! bounded-pool OS thread, and `fiber` a Home 2 VM-owned coroutine stack
-    //! running in the scheduler; each IS a pid with the full mailbox, links,
-    //! monitors, and supervision. The async/thread body waits on its mailbox
-    //! ([`AsyncCtx`] / [`ThreadCtx`]: `recv` into a
-    //! [`Delivery`](crate::messaging::Delivery), the thread tier adding
-    //! [`recv_timeout`](ThreadCtx::recv_timeout) / [`RecvTimeout`]); the fiber
-    //! body's ONE argument is [`Fiber`], with straight-line receive verbs
-    //! (`fib.recv()` / [`recv_for`](Fiber::recv_for) with a [`Deadline`] /
-    //! `recv_refs` / `sleep`) instead of a callback state machine. All answer a
-    //! `Delivery::Call` without an `Env` via
-    //! [`reply_via`](crate::messaging::ReplyTo::reply_via) and a captured
-    //! [`Node`]. A fiber has scheduler-resolved effect methods, but no `Env` or
-    //! direct reply method today. The body
-    //! returns `Result<(), `[`ExitReason`]`>` -- the closure's return IS the exit
-    //! reason ([`ExitReasonExt`] adds `shutdown`/`stop`). Every typed spec is
-    //! passed to [`Node::spawn_process`], which reports a [`SpawnProcessError`]
-    //! on init failure, timeout, or a saturated thread pool.
+    //! Use [`ProcessSpec`] for a native process that is better expressed as a
+    //! receive loop than a gen server callback. `async_task` runs on Tokio,
+    //! `thread` runs on an admission-controlled OS thread, and `fiber` runs on
+    //! a VM-owned coroutine stack in the scheduler. Each has a pid, mailbox,
+    //! links, monitors, and supervision behavior.
+    //!
+    //! Async and thread bodies receive [`Delivery`](crate::messaging::Delivery)
+    //! values through [`AsyncCtx`] or [`ThreadCtx`]. The thread context also
+    //! provides [`recv_timeout`](ThreadCtx::recv_timeout) and [`RecvTimeout`].
+    //! A fiber body receives a [`Fiber`] with straight-line `recv`,
+    //! [`recv_for`](Fiber::recv_for), `recv_refs`, and `sleep` operations. Use
+    //! [`reply_via`](crate::messaging::ReplyTo::reply_via) with a captured
+    //! [`Node`] to answer a call from any of these homes.
+    //!
+    //! Process bodies return `Result<(), `[`ExitReason`]`>`; the result becomes
+    //! the process exit reason. [`ExitReasonExt`] supplies `shutdown` and `stop`
+    //! constructors. [`Node::spawn_process`] returns [`SpawnProcessError`] for
+    //! initialization failures, timeouts, and a saturated thread pool.
     //!
     //! ## Supervision
     //!
@@ -305,7 +329,7 @@ pub mod process {
     //! supervisor vocabulary. No OTP code path is required for a Rust-only
     //! tree.
     //!
-    //! ## Typed callbacks (reach for these first)
+    //! ## Typed callbacks
     //!
     //! Implement [`TypedGenServer`], construct the service as an ordinary Rust
     //! value, and pass it to [`Node::spawn_typed_gen_server`]: the
@@ -316,9 +340,15 @@ pub mod process {
     //! protocol values. The service owns its state, so callbacks update it through
     //! `&mut self` and return only a [`TypedCallReply`] or [`TypedAction`]. The
     //! required [`handle_foreign`](TypedGenServer::handle_foreign) callback sets
-    //! the policy for messages outside the declared protocols. The same request
-    //! definitions serve Elixir callers, native `Node::call`, and the service
-    //! itself.
+    //! the policy for messages outside the declared protocols. Continuing after
+    //! a foreign call does not reply, so that caller waits for its own timeout.
+    //! The same request definitions serve Elixir callers, native `Node::call`,
+    //! and the service itself.
+    //!
+    //! [`TypedCallReply`] does not currently support a deferred reply. Runtime
+    //! integrations that need to retain a reply beyond the callback return can
+    //! use the raw [`crate::host::GenServer`] and [`crate::host::CallReply`]
+    //! APIs.
     //!
     //! [`Atom`], [`NodeName`], [`Pid`], [`Port`], and [`Ref`] are the identity
     //! types the host API speaks.
@@ -333,10 +363,9 @@ pub mod process {
     };
     #[cfg(feature = "beam")]
     pub use dreamvm_host_runtime::{EvalError, NativeFiber, register_native_fiber};
-    // The fiber (`sync`) tier's body handle + verbs (v0.8 D3). The fiber's own
-    // receive-timeout is re-exported as `FiberRecvTimeout` to disambiguate from
-    // the thread tier's channel-backed `RecvTimeout` (which also carries
-    // `Closed` -- a fiber's mailbox never closes, so its timeout is unit).
+    // The fiber timeout is re-exported under a distinct name. The thread
+    // context's channel-backed timeout also carries `Closed`, while a fiber
+    // mailbox does not close.
     pub use dreamvm_fiber::{
         CallError as FiberCallError, Deadline, Fiber, RecvTimeout as FiberRecvTimeout,
         UnroutableDest as FiberUnroutableDest,
@@ -370,7 +399,7 @@ pub mod host {
 
 #[cfg(feature = "beam")]
 pub mod imports {
-    //! Calling BEAM from Rust: typed imports (from `dreamvm-nif`).
+    //! Call BEAM modules from Rust through typed imports.
     //!
     //! **Stability: experimental.**
     //!
@@ -383,9 +412,8 @@ pub mod imports {
     //! body's `&mut dyn `[`EnvOps`](crate::env::EnvOps). Every wrapper returns
     //! `Result<T, `[`ImportError`]`>` because the boundary can fail.
     //!
-    //! `ImportTargetStatus` is deliberately NOT re-exported: it is the answer an
-    //! import-validation ORACLE returns, and the caller that supplies that oracle
-    //! is the boot layer that owns the code server, never a native author.
+    //! Import-target validation remains a runtime boot concern, so its internal
+    //! status type is not part of this facade.
     pub use dreamvm_messaging::EnvImportHost;
     pub use dreamvm_nif::ImportError;
     pub use dreamvm_nif_derive::native_beam_module as beam_module;
@@ -393,7 +421,7 @@ pub mod imports {
 
 #[cfg(feature = "beam")]
 pub mod config {
-    //! Typed BEAM application config from Rust (from `dreamvm-nif`).
+    //! Read the live BEAM application environment through typed accessors.
     //!
     //! **Stability: experimental.**
     //!
@@ -437,7 +465,7 @@ pub mod config {
 }
 
 pub mod resources {
-    //! Shared Rust state behind a BEAM handle (via `dreamvm-nif`).
+    //! Shared Rust state behind a BEAM resource handle.
     //!
     //! **Stability: experimental.** Resource ergonomics are still evolving.
     //!
@@ -453,7 +481,7 @@ pub mod resources {
 }
 
 pub mod introspection {
-    //! Typed views of BEAM runtime state.
+    //! Typed views of DREAM process and memory state.
     //!
     //! **Stability: experimental.** Field sets and names may still change.
     //!
@@ -467,21 +495,17 @@ pub mod introspection {
     pub use dreamvm_host_runtime::IntrospectionError;
 }
 
-/// The curated author prelude: `use dreamvm_native::prelude::*;`.
+/// The application prelude: `use dreamvm_native::prelude::*;`.
 ///
-/// Everything a native service author names, and nothing they do not. Glob it
-/// at the top of a module. Upstream internals -- the codec's `EncodeExt` /
-/// `encode_to_term` / `__private`, the messaging `gen_call_send` wire helper,
-/// and the runtime-implementor traits (`BifProcess` / `SchedulingPolicy` /
-/// `ExportLookup`) -- are deliberately absent; they are seams for the runtime
-/// and the `#[bif]` macro, not for you.
+/// Import this at the top of an application module to reach the public codec,
+/// messaging, process, embedding, resource, and introspection APIs. With the
+/// `beam` feature it also includes BIF authoring, call environments, typed
+/// imports, application configuration, interception, runtime bundles, and
+/// native child registration.
 ///
-/// The prelude is exactly the UNION of the tiered modules above -- a law, not a
-/// convention: `cargo xtask surface-inventory` fails if the two ever diverge.
-/// The re-export modules organise the surface by subsystem and carry its tiers;
-/// the prelude is the one glob that names all of it. An item exported by a
-/// module but missing here would be surface an author cannot reach by following
-/// the documented path, which is the same as not shipping it.
+/// Scheduler-level integration from [`crate::host`] and hidden macro plumbing
+/// are intentionally excluded. The surface inventory check keeps this prelude
+/// aligned with the non-internal facade modules.
 pub mod prelude {
     #[cfg(feature = "beam")]
     pub use crate::bif::{CancelToken, EnvOps, Exception, NativeOutcome, ReprView, Term, bif};
