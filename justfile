@@ -180,19 +180,10 @@ prune-worktrees: _guard-cargo-target
 prune-worktrees-dry: _guard-cargo-target
     cargo xtask prune-worktrees --dry-run --keep-current
 
-# v0.5 G1 acceptance harness: spawn a 3-node DREAM cluster (real OS processes)
-# over TLS dist and assert cluster-formation + crash-handling.
-#
-# This is a GATED stage, not part of `cargo test` / `just preflight`: it spawns
-# OS processes and binds the standard EPMD port (4369), so it is unsuitable for
-# the per-commit gate. The `dreamvm-acceptance` cluster test is behind
-# `--cfg acceptance`; the default test run never compiles or runs it.
-#
-# Steps: build the release `dreamvm-cli` (the daemon the harness spawns x3),
-# then run the cluster test with the `acceptance` cfg. The harness self-skips
-# (reports green with a reason) when `epmd`/the mise OTP toolchain is absent.
-# Run `mise install` first on a fresh box. The active cluster and LiveView
-# assertions run serially because they share OS ports and daemon resources.
+# Prepare the release binaries and BEAM application used by the whole-system
+# acceptance tests. The suite uses private EPMD instances and ephemeral ports,
+# but remains separate from `just preflight` because it starts real services
+# and takes substantially longer than the normal edit loop.
 _acceptance-runtime: _guard-cargo-target
     cargo build --release -p dreamvm-cli
     target_dir="$(bash scripts/cargo-target-dir.sh)"; "$target_dir/release/dreamvm" build --manifest acceptance/tokenboard.dream.build.toml --output "$target_dir/release/dreamvm-tokenboard"
