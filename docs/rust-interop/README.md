@@ -65,9 +65,9 @@ therefore remains additive if another dependency requests the full VM.
   [failures and cancellation](05-lifecycle.md) describe the main protocol
   contracts.
 - [Calling BEAM from Rust](06-imports.md) covers typed imports.
-- [Testing](../../examples/interop-testing/) demonstrates inline Erlang for
-  small protocol tests and committed fixtures with an OTP oracle for
-  compatibility work.
+- [Testing](../../examples/interop-testing/) uses `dreamvm-test` for a live
+  Rust-and-Erlang protocol test, then shows the committed fixture and OTP oracle
+  path for compatibility work.
 
 Before choosing a hot boundary, read
 [Performance at the Rust and BEAM boundary](15-performance.md) and measure the

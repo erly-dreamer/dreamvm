@@ -404,6 +404,8 @@ fn cmd_preflight() -> Result<(), String> {
                 "dreamvm-fiber",
                 "-p",
                 "dreamvm-node",
+                "-p",
+                "dreamvm-test",
             ],
             None,
         ),

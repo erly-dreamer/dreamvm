@@ -1,22 +1,15 @@
-//! The persistent-VM test facade cluster (v0.8 C3): boot a live DREAM VM and
-//! make assertions about what its processes RECEIVE, over a real running
-//! scheduler.
+//! Persistent test VM support.
 //!
-//! The stateless [`Vm`](crate::Vm) (a throwaway scheduler per `call`) cannot
-//! answer "did this process receive that message?" -- there is no live mailbox
-//! to read. [`LiveVm`] boots a persistent
-//! [`SchedulerRuntime`](dreamvm_host_runtime::SchedulerRuntime) and installs a native
-//! message-SINK process: every term delivered to the sink's mailbox is detached
-//! off-heap and forwarded to a channel the facade drains. That turns an
-//! off-thread mailbox read (which the sink pid's real mailbox would need) into a
-//! plain channel receive.
+//! [`LiveVm`] keeps a scheduler running across test operations. It installs a
+//! native sink process that forwards received terms to the asserting thread,
+//! allowing synchronous message assertions without reading process state from
+//! outside the scheduler.
 //!
 //! - [`LiveVm::sink`] is the name tests send to (`node.send(vm.sink(), &msg)`).
 //! - [`LiveVm::assert_received`] / [`LiveVm::assert_no_message`] read the sink.
 //! - [`LiveVm::drain`] fences accepted VM ingress and waits for finite runnable
 //!   scheduler work and native mailbox delivery to quiesce.
-//! - [`LiveVm::kill`] terminates a pid (owner-down sweep) via
-//!   [`HostOp::TerminateLocal`].
+//! - [`LiveVm::kill`] terminates a local pid.
 
 use std::sync::mpsc::{Receiver as StdReceiver, Sender as StdSender};
 use std::time::Duration;
@@ -49,9 +42,9 @@ impl RustProcess for MessageSink {
     }
 }
 
-/// A live, persistent DREAM VM with the facade's assertion cluster.
+/// A persistent DREAM VM for process and message tests.
 ///
-/// Dropping it stops the VM (see [`SchedulerRuntime`]).
+/// Dropping the value stops and joins its scheduler runtime.
 pub struct LiveVm {
     vm: SchedulerRuntime,
     sink_rx: StdReceiver<OffHeapTerm>,
@@ -67,50 +60,48 @@ impl Default for LiveVm {
 }
 
 impl LiveVm {
-    /// Boot a persistent VM with an EMPTY module set (no OTP, no `.beam`) --
-    /// enough for a native-only surface (a Rust gen_server + `Node` calls). The
-    /// convenient form of `LiveVm::start(dreamvm::Vm::new())`, so a consumer
-    /// needs no `dreamvm` dependency of its own. [`Default::default`] is
-    /// equivalent.
+    /// Create a persistent VM with no loaded modules or OTP code path.
+    ///
+    /// This is sufficient for native services and [`Node`] operations.
+    /// [`Default::default`] is equivalent.
     pub fn new() -> Self {
         Self::start(dreamvm::Vm::new())
     }
 
-    /// Boot a persistent VM with an OTP code path -- the stdlib profile the
-    /// inline-source helpers need ([`LiveVm::eval_erl`], [`LiveVm::load_erl`]).
+    /// Create a persistent VM whose code path can resolve installed OTP modules.
     ///
-    /// Same OTP-root discovery as [`Vm::with_otp`](crate::Vm::with_otp)
-    /// (`DREAM_OTP_ROOT`, else the `erl` on `PATH`), and the same self-skip
-    /// contract: [`TestVmError::NoOtpRoot`](crate::TestVmError::NoOtpRoot) on a
-    /// box with no toolchain.
+    /// Discovery follows [`Vm::with_otp`](crate::Vm::with_otp):
+    /// `DREAM_OTP_ROOT`, then `erl` on `PATH`.
     ///
-    /// Unlike the stateless VM, nothing needs pre-loading here: the eval path
-    /// autoloads its entry module from the code path.
+    /// Inline eval autoloads its entry modules from the code path.
     ///
     /// # Errors
     ///
-    /// [`TestVmError::NoOtpRoot`](crate::TestVmError::NoOtpRoot) /
-    /// [`TestVmError::EmptyOtpRoot`](crate::TestVmError::EmptyOtpRoot).
+    /// Returns [`TestVmError::NoOtpRoot`](crate::TestVmError::NoOtpRoot) when
+    /// discovery fails or
+    /// [`TestVmError::EmptyOtpRoot`](crate::TestVmError::EmptyOtpRoot) when the
+    /// selected root contains no usable code directories.
     pub fn with_otp() -> Result<Self, crate::TestVmError> {
         let vm = crate::Vm::with_otp()?;
         Ok(Self::start(vm.into_inner()))
     }
 
-    /// [`LiveVm::with_otp`] plus Elixir on the code path, so [`LiveVm::eval_ex`]
-    /// works (inline Elixir against the running VM -- e.g. `GenServer.call`ing a
-    /// native Rust process).
+    /// Create a persistent VM whose code path can resolve installed OTP and
+    /// Elixir modules.
     ///
     /// # Errors
     ///
-    /// [`TestVmError::NoOtpRoot`](crate::TestVmError::NoOtpRoot) /
-    /// [`TestVmError::NoElixirRoot`](crate::TestVmError::NoElixirRoot).
+    /// Returns the discovery errors documented by [`crate::Vm::with_elixir`].
     pub fn with_elixir() -> Result<Self, crate::TestVmError> {
         let vm = crate::Vm::with_elixir()?;
         Ok(Self::start(vm.into_inner()))
     }
 
-    /// Boot a persistent VM from a loaded [`dreamvm::Vm`], installing the message
-    /// sink under a well-known registered name.
+    /// Start a persistent runtime from a configured [`dreamvm::Vm`].
+    ///
+    /// This advanced constructor requires a direct `dreamvm` dependency. Most
+    /// tests use [`LiveVm::new`], [`LiveVm::with_otp`], or
+    /// [`LiveVm::with_elixir`].
     pub fn start(vm: dreamvm::Vm) -> Self {
         Self::start_scheduler(vm.build_persistent_scheduler())
     }
@@ -149,13 +140,12 @@ impl LiveVm {
         self.vm.node()
     }
 
-    /// The message sink's pid (e.g. to [`Self::kill`] it in a facade test).
+    /// Return the assertion sink's pid.
     pub fn sink_pid(&self) -> Pid {
         self.sink_pid.clone()
     }
 
-    /// The registered name of the message sink -- the destination a test sends to
-    /// so the facade can assert on the delivery (`node.send(vm.sink(), &msg)`).
+    /// Return the registered destination used by the message assertions.
     pub fn sink(&self) -> Atom {
         self.sink_name.clone()
     }
@@ -164,7 +154,7 @@ impl LiveVm {
     /// runnable scheduler work and native mailbox delivery quiesce.
     ///
     /// Parked processes, future timers, and long-lived idle services do not hold
-    /// the barrier open. A stopped scheduler is a test-infrastructure failure.
+    /// the barrier open. A stopped scheduler causes the assertion to fail.
     pub fn drain(&self) {
         assert!(
             self.vm.quiesce(),
@@ -172,8 +162,12 @@ impl LiveVm {
         );
     }
 
-    /// Assert the sink received a message and decode it as `T`. Fails if none
-    /// arrives within the timeout.
+    /// Receive the next sink message and decode it as `T`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when no message arrives within one second or the term cannot be
+    /// decoded as `T`.
     pub fn assert_received<T: Decode>(&self) -> T {
         let term = self
             .sink_rx
@@ -183,9 +177,14 @@ impl LiveVm {
             .expect("assert_received: message did not decode into the requested type")
     }
 
-    /// A non-panicking read: the next sink message decoded as `T`, or `None` if
-    /// none is pending (empty) or the sink is gone (disconnected). Pair with
-    /// [`Self::drain`] first so an in-flight delivery has landed.
+    /// Decode and return the next pending sink message.
+    ///
+    /// Returns `None` when no message is pending or the sink has stopped. Call
+    /// [`Self::drain`] first when a delivery may still be in flight.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a pending term cannot be decoded as `T`.
     pub fn try_received<T: Decode>(&self) -> Option<T> {
         let term = self.sink_rx.try_recv().ok()?;
         Some(
@@ -194,8 +193,13 @@ impl LiveVm {
         )
     }
 
-    /// Assert the sink has NO pending message. Pair with [`Self::drain`] first so
-    /// any in-flight delivery has landed.
+    /// Assert that the sink has no pending message.
+    ///
+    /// Call [`Self::drain`] first when a delivery may still be in flight.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a message is pending or the sink has stopped.
     pub fn assert_no_message(&self) {
         match self.sink_rx.try_recv() {
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -206,8 +210,10 @@ impl LiveVm {
         }
     }
 
-    /// Terminate `pid` (the owner-down sweep). Routes a [`HostOp::TerminateLocal`]
-    /// onto the live scheduler; a `None` reason is a normal exit.
+    /// Request normal termination of a local `pid`.
+    ///
+    /// The request is asynchronous. Call [`Self::drain`] before asserting on
+    /// process cleanup.
     pub fn kill(&self, pid: Pid) {
         let _ = self
             .host_op_tx
@@ -215,12 +221,10 @@ impl LiveVm {
     }
 
     // -----------------------------------------------------------------------
-    // Inline Erlang source against the LIVE VM (v0.8 QoL rungs 3/4)
+    // Inline source against the persistent VM
     // -----------------------------------------------------------------------
 
-    /// Evaluate an inline Erlang expression sequence against the RUNNING VM --
-    /// the one that makes inline BEAM code worth having, because the snippet can
-    /// see the VM's live processes:
+    /// Evaluate an Erlang expression sequence inside the running VM.
     ///
     /// ```no_run
     /// # use dreamvm_test::LiveVm;
@@ -231,8 +235,8 @@ impl LiveVm {
     ///
     /// Requires the OTP boot profile ([`LiveVm::with_otp`]).
     ///
-    /// **Test-ergonomics only, never a perf path** -- see
-    /// [`Vm::eval_erl`](crate::Vm::eval_erl) for the double-interp tax.
+    /// This is intended for short test expressions, not benchmarks. See
+    /// [`Vm::eval_erl`](crate::Vm::eval_erl).
     ///
     /// # Errors
     ///
@@ -257,8 +261,7 @@ impl LiveVm {
         crate::source::eval_erl(&mut LiveCall(self), src, bindings)
     }
 
-    /// Evaluate an inline **Elixir** expression against the RUNNING VM -- so the
-    /// snippet can `GenServer.call` a native Rust process:
+    /// Evaluate an Elixir expression inside the running VM.
     ///
     /// ```no_run
     /// # use dreamvm_test::LiveVm;
@@ -291,9 +294,11 @@ impl LiveVm {
         crate::source::eval_ex(&mut LiveCall(self), src, bindings)
     }
 
-    /// Compile inline Erlang module source with DREAM's hosted OTP compiler and
-    /// load it into the RUNNING VM via `erlang:load_module/2` -- so a subsequent
-    /// [`LiveVm::eval_erl`] (or any live process) can call it.
+    /// Compile an Erlang module and load it into the running VM.
+    ///
+    /// The compiler modules run inside DREAM. The resulting module is loaded
+    /// with `erlang:load_module/2` and is immediately available to live
+    /// processes and [`LiveVm::eval_erl`].
     ///
     /// # Errors
     ///
@@ -308,10 +313,8 @@ impl LiveVm {
     }
 }
 
-/// [`TermCall`](crate::source::TermCall) over a live VM: every apply rides
-/// `Node::eval_blocking_terms` with detached owners (a crash-isolated transient
-/// process). Unlike the stateless VM, the entry module AUTOLOADS from the code
-/// path, so there is no pre-load step.
+/// `TermCall` over a live VM. Each apply runs in a transient process through
+/// `Node::eval_blocking_terms`. Entry modules autoload from the code path.
 struct LiveCall<'a>(&'a LiveVm);
 
 impl crate::source::TermCall for LiveCall<'_> {

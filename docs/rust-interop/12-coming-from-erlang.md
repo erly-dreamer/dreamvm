@@ -101,8 +101,8 @@ manifest.
 ## Test both sides without a mock
 
 For a small protocol module, add `dreamvm-test` as a Rust development
-dependency. A typed stub can stand in for the Rust service while the Erlang
-code runs in a live test VM:
+dependency. `LiveVm` keeps registered processes alive while inline BEAM code
+runs against them. A typed stub can stand in for the Rust service:
 
 ```rust
 use dreamvm_test::{LiveVm, stub_server};
@@ -117,11 +117,22 @@ let result = vm.eval_erl("client:run().")?;
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-`LiveVm::with_otp()` uses the pinned OTP compiler modules inside DREAM. This
-is convenient for a few lines of protocol glue. Compatibility tests and
-larger modules should use committed `.beam` fixtures produced by the pinned
-OTP toolchain. When behavior must match C BEAM, keep an oracle captured from
-that same toolchain.
+The stub is not a mock VM: registration, mailbox delivery, monitors, and the
+gen-server reply envelope use the normal runtime paths. Only the service
+callback is replaced by the closure.
+
+`LiveVm::with_otp()` discovers an OTP installation from `DREAM_OTP_ROOT` or
+`erl` on `PATH`, then runs that installation's compiler modules inside DREAM.
+The DREAM repository selects its pinned OTP through `mise`; an external project
+controls the installation it exposes. This path is convenient for a few lines
+of protocol glue. It does not boot the OTP application controller or kernel
+supervision tree.
+
+Code compiled by the VM under test is not an independent reference.
+Compatibility tests and larger modules should use committed `.beam` fixtures
+produced by the selected reference OTP toolchain. When behavior must match C
+BEAM, keep an oracle captured from that same toolchain and replay it through
+`dreamvm_test::replay`.
 
 The [interop testing example](../../examples/interop-testing/) demonstrates
 both paths and includes the missing-toolchain diagnostic.

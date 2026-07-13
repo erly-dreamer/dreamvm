@@ -35,8 +35,6 @@ pub enum StubServerError {
 
 /// Start a typed test server in `vm` under `name`.
 ///
-/// **Stability: experimental.** This helper may change before 1.0.
-///
 /// The server is a real DREAM gen server. Calls use the normal mailbox,
 /// registration, monitor, and reply paths; only the callback is reduced to a
 /// closure. `R` is the same [`Request`] type used by application services, so

@@ -1,45 +1,47 @@
-//! `dreamvm-test`: a public embedded-VM facade for out-of-tree tests.
+//! Test BEAM modules and native services inside an embedded DREAM VM.
 //!
-//! Add this crate to your `[dev-dependencies]` to boot a minimal DREAM VM
-//! inside your own tests, apply an MFA against a `.beam` module, and replay a
-//! committed differential oracle against the result -- without wiring up the
-//! CLI, a daemon, or a distribution stack.
+//! Add `dreamvm-test` to `[dev-dependencies]` when a test needs to load BEAM
+//! code, call an exported function, or exercise a native service through an
+//! ordinary BEAM protocol.
 //!
-//! It is a thin wrapper over [`dreamvm::Vm`]: every execution path delegates to
-//! the existing VM machinery, and the oracle-replay helper reuses
-//! [`dreamvm_test_harness`]'s committed-TOML parser and assertion primitives
-//! verbatim. No new execution path, no second copy of the oracle format.
-//!
-//! Use [`LiveVm`] when the test needs running processes. [`stub_server`] starts
-//! a typed callback under a registered name using DREAM's ordinary gen-server
-//! path, so Rust and BEAM callers exercise the same request and reply terms as
-//! the application.
-//!
-//! # Two boot modes
+//! # Inline Erlang
 //!
 //! ```no_run
 //! use dreamvm_test::{Term, Vm};
 //!
-//! // Minimal: no OTP. Good for a self-contained module or a native surface
-//! // whose bytecode does not reach into the standard library.
-//! let mut vm = Vm::new();
-//! vm.load("factorial.beam").unwrap();
-//! let n = vm.call("factorial", "fact", &[Term::from(10i64)]).unwrap();
-//!
-//! // With OTP: `lists` / `maps` / `gen_server` / `proc_lib` lazy-load on first
-//! // reference. Resolves an OTP root from `DREAM_OTP_ROOT` or the `erl` on PATH.
-//! if let Ok(vm) = Vm::with_otp() {
-//!     let xs = vm.call("lists", "seq", &[Term::from(1i64), Term::from(5i64)]).unwrap();
-//!     let _ = xs;
-//! }
+//! let mut vm = Vm::with_otp()?;
+//! vm.load_erl(
+//!     "-module(adder).\n-export([add/2]).\nadd(A, B) -> A + B.\n",
+//! )?;
+//! let result = vm.call("adder", "add", &[Term::int(20), Term::int(22)])?;
+//! assert_eq!(vm.decode::<i64>(&result)?, 42);
+//! # Ok::<(), dreamvm_test::TestVmError>(())
 //! ```
+//!
+//! [`Vm`] is the compact choice for loading modules and completing one MFA at
+//! a time. Each call receives a fresh scheduler, so processes do not remain
+//! alive for the next call. Use [`LiveVm`] when a test needs persistent
+//! processes, registered names, message assertions, or inline Erlang and
+//! Elixir that can call a native service. [`stub_server`] installs a typed
+//! closure under a real registered name using DREAM's normal gen-server path.
+//!
+//! [`Vm::new`] and [`LiveVm::new`] have no OTP code path. The `with_otp`
+//! constructors discover an OTP installation from `DREAM_OTP_ROOT` or `erl` on
+//! `PATH`; the `with_elixir` constructors also use `DREAM_ELIXIR_ROOT` or
+//! `elixir` on `PATH`. These modes make modules available but do not boot the
+//! OTP application controller or supervision trees.
+//!
+//! Inline source is convenient for short protocol tests. It is compiled by
+//! OTP modules running inside DREAM, so its bytes are not an independent
+//! compatibility reference. Use committed `.beam` fixtures produced by the
+//! pinned OTP toolchain and [`replay`] for differential tests.
 
 use std::path::{Path, PathBuf};
 
 use dreamvm_code_server::{CodePath, CodePathSources};
 
 mod live;
-pub mod source;
+mod source;
 mod stub;
 
 pub use dreamvm::{Term, VmError};
@@ -49,16 +51,13 @@ pub use dreamvm_host_runtime::EvalError;
 pub use dreamvm_host_runtime::ProcessHandle;
 /// Associate a typed request with the reply its server returns.
 pub use dreamvm_messaging::traits::Request;
-/// The shipped codec traits, re-exported so an out-of-tree consumer depends
-/// only on `dreamvm-test` to build args and decode results.
+/// Codec traits and term views used by the test facade.
 pub use dreamvm_nif::{ConvError, Decode, DecodeRef, Encode, TermBuilder, TermRef};
 /// The `#[dreamvm_test::test]` attribute (see [`Vm::boot_test`]).
 pub use dreamvm_test_macro::test;
-/// The persistent-VM facade cluster (v0.8 C3): `LiveVm` + `assert_received` /
-/// `assert_no_message` / `drain` / `kill` over a running scheduler.
+/// A persistent VM for process and message tests.
 pub use live::LiveVm;
-/// A module compiled from inline Erlang source by DREAM's own hosted OTP
-/// compiler (v0.8 QoL rung 4).
+/// A module compiled from inline Erlang source.
 pub use source::Compiled;
 pub use stub::{StubServerError, stub_server};
 
@@ -66,28 +65,22 @@ pub use stub::{StubServerError, stub_server};
 // Errors
 // ---------------------------------------------------------------------------
 
-/// Errors returned by the facade.
+/// Errors returned while preparing or running a test VM.
 ///
-/// Note that [`replay`] returns this only for *setup* failures (file IO,
-/// TOML parse, an unparseable arg). An actual value/class mismatch panics with
-/// the harness's diff-shaped message -- the assertion contract every in-tree
-/// oracle test relies on.
+/// [`replay`] returns these errors for setup failures. A replayed result that
+/// differs from its oracle is an assertion failure and panics.
 #[derive(Debug, thiserror::Error)]
 pub enum TestVmError {
     /// The wrapped VM rejected a load or call.
     #[error("VM error: {0}")]
     Vm(#[from] VmError),
 
-    /// [`Vm::decode`] could not decode a term into the requested Rust type
-    /// (the shipped `Decode` codec reported a shape mismatch). The message is
-    /// the codec's own `ConvError` rendering.
+    /// [`Vm::decode`] could not decode a term into the requested Rust type.
     #[error("decode error: {0}")]
     Decode(String),
 
     /// [`Vm::with_otp`] found no OTP install: `DREAM_OTP_ROOT` is
-    /// unset and no usable `erl` answered `code:root_dir()` on `PATH`. A
-    /// consumer without an OTP toolchain can match this variant to self-skip
-    /// its OTP-dependent tests.
+    /// unset and no usable `erl` answered `code:root_dir()` on `PATH`.
     #[error(
         "no OTP installation found: set DREAM_OTP_ROOT=<path> to an OTP root, \
          or put a working `erl` on PATH"
@@ -109,8 +102,7 @@ pub enum TestVmError {
     },
 
     /// [`Vm::with_elixir`] found no Elixir install: `DREAM_ELIXIR_ROOT`
-    /// is unset and no usable `elixir` answered on `PATH`. Match this variant to
-    /// self-skip Elixir-dependent tests.
+    /// is unset and no usable `elixir` answered on `PATH`.
     #[error(
         "no Elixir installation found: set DREAM_ELIXIR_ROOT=<path> to an Elixir \
          root, or put a working `elixir` on PATH"
@@ -169,17 +161,16 @@ pub enum TestVmError {
 // Vm facade
 // ---------------------------------------------------------------------------
 
-/// An embedded DREAM VM for tests.
+/// An embedded VM for module calls and inline source tests.
 ///
-/// Wraps a [`dreamvm::Vm`]. Construct with [`Vm::new`] (no OTP) or
-/// [`Vm::with_otp`] / [`Vm::with_otp_root`] (OTP modules resolvable),
-/// load `.beam` modules, then drive calls with [`Vm::call`].
+/// Load a `.beam` module or inline Erlang source, then call one of its exported
+/// functions. Each [`Vm::call`] uses a fresh scheduler; use [`LiveVm`] when
+/// processes must remain alive between operations.
 pub struct Vm {
     inner: dreamvm::Vm,
     /// The code path the VM was booted with, kept so the inline-source helpers
     /// can pull their OTP entry modules (`erl_scan`, `compile`, ...) off it.
-    /// `CodePath::read_module_bytes` is the ONE owner of module-byte lookup:
-    /// this crate does not fork a second discovery path.
+    /// Module bytes are resolved through `CodePath::read_module_bytes`.
     code_path: CodePath,
     /// Entry modules already pre-loaded by [`Vm::ensure_entry_module`].
     entry_modules: std::collections::HashSet<String>,
@@ -192,13 +183,12 @@ impl Default for Vm {
 }
 
 impl Vm {
-    /// Boot a minimal VM: empty module registry, the standard BIF inventory,
-    /// no shell, no distribution, no code path.
+    /// Create a VM with an empty module registry and no OTP code path.
     ///
-    /// **No OTP is loaded and none is resolvable.** A `gen_server` / `lists:*`
-    /// / `proc_lib` call `undef`s. Use this for a self-contained module (or a
-    /// native/NIF surface) whose bytecode does not reach into OTP. For OTP
-    /// module resolution use [`Vm::with_otp`]. [`Default::default`] is equivalent.
+    /// Use this for self-contained bytecode. Calls into modules such as
+    /// `lists`, `gen_server`, or `proc_lib` fail because they cannot be
+    /// resolved. Use [`Vm::with_otp`] when the module under test calls OTP.
+    /// [`Default::default`] is equivalent.
     pub fn new() -> Self {
         Self {
             inner: dreamvm::Vm::new(),
@@ -207,44 +197,40 @@ impl Vm {
         }
     }
 
-    /// Boot a minimal VM plus an OTP code path, so standard-library and OTP
-    /// behaviour modules (`lists`, `maps`, `gen_server`, `proc_lib`, ...)
-    /// lazy-load on first cross-module reference.
+    /// Create a VM whose code path can resolve installed OTP modules.
     ///
-    /// The OTP root is resolved in precedence order:
+    /// The OTP root is discovered in this order:
+    ///
     /// 1. the `DREAM_OTP_ROOT` environment variable (an on-disk OTP root), then
     /// 2. the `erl` on `PATH`, queried for `code:root_dir()`.
     ///
     /// # Errors
     ///
-    /// - [`TestVmError::NoOtpRoot`] -- neither source resolved an OTP root.
-    ///   Match this to self-skip OTP-dependent tests on a box without a
-    ///   toolchain.
-    /// - [`TestVmError::EmptyOtpRoot`] -- a root was resolved but has no
-    ///   `lib/*/ebin` directories.
+    /// Returns [`TestVmError::NoOtpRoot`] when discovery fails and
+    /// [`TestVmError::EmptyOtpRoot`] when the selected root has no
+    /// `lib/*/ebin` directories.
     ///
-    /// # Contract
+    /// # Runtime behavior
     ///
-    /// This makes OTP *modules* resolvable via the scheduler's lazy-load hook.
-    /// It does **not** boot the application controller, the kernel supervision
-    /// tree, or a `.boot` script -- to test against a *running* `gen_server`,
-    /// start it inside your own test process.
+    /// This configures module resolution. It does not boot the application
+    /// controller, kernel supervision tree, or a boot script. Tests must start
+    /// any OTP process they expect to be running.
     pub fn with_otp() -> Result<Self, TestVmError> {
         let root = otp_root()?;
         Self::with_otp_root(root)
     }
 
-    /// [`Vm::with_otp`] plus Elixir's `lib/*/ebin` set, so `Elixir.*`
-    /// modules resolve and [`Vm::eval_ex`] works.
+    /// Create a VM whose code path can resolve installed OTP and Elixir modules.
     ///
     /// The Elixir root is resolved from `DREAM_ELIXIR_ROOT` (an Elixir install
-    /// root containing `lib/elixir/ebin`), else the `elixir` on `PATH`, asked
-    /// for `:code.lib_dir(:elixir)`. One owner, same shape as the OTP discovery.
+    /// root containing `lib/elixir/ebin`), then from the `elixir` on `PATH` by
+    /// querying `:code.lib_dir(:elixir)`.
     ///
     /// # Errors
     ///
-    /// [`TestVmError::NoOtpRoot`] (no OTP) or [`TestVmError::NoElixirRoot`]
-    /// (OTP but no Elixir). Match either to self-skip.
+    /// Returns [`TestVmError::NoOtpRoot`] when OTP discovery fails,
+    /// [`TestVmError::NoElixirRoot`] when Elixir discovery fails, or
+    /// [`TestVmError::EmptyOtpRoot`] when no usable code directories are found.
     pub fn with_elixir() -> Result<Self, TestVmError> {
         let otp = otp_root()?;
         let elixir_libs = resolve_elixir_libs().ok_or(TestVmError::NoElixirRoot)?;
@@ -273,16 +259,16 @@ impl Vm {
         })
     }
 
-    /// Boot a minimal VM with the OTP code path pointed at an explicit `root`'s
-    /// `lib/*/ebin` set, skipping discovery.
+    /// Create a VM whose OTP code path comes from an explicit `root`'s
+    /// `lib/*/ebin` directories.
     ///
-    /// [`Vm::with_otp`] is this composed with root discovery. Same
-    /// module-resolution contract; see its docs.
+    /// This has the same module-resolution behavior as [`Vm::with_otp`] but
+    /// skips environment and `PATH` discovery.
     ///
     /// # Errors
     ///
-    /// - [`TestVmError::EmptyOtpRoot`] -- `root` has no `lib/*/ebin`
-    ///   directories.
+    /// Returns [`TestVmError::EmptyOtpRoot`] when `root` has no
+    /// `lib/*/ebin` directories.
     pub fn with_otp_root(root: impl AsRef<Path>) -> Result<Self, TestVmError> {
         let root = root.as_ref();
         // Reuse the code server's ERL_LIBS rule: each library dir's `<app>/ebin`
@@ -318,10 +304,9 @@ impl Vm {
     /// Load a `.beam` image from raw bytes (e.g. `include_bytes!` or a committed
     /// fixture) into the module registry.
     ///
-    /// This accepts an ordinary module OR a NIF wrapper module (one whose
-    /// `on_load` calls `erlang:load_nif/2`), so Tier-0 interception is testable
-    /// end to end: the wrapper loads, its `.so` `load_nif` is fake-ok'd, and its
-    /// stub MFAs route to the compiled-in Rust kernels at dispatch (07-assembly).
+    /// NIF wrapper modules are accepted. Their `load_nif/2` call is handled by
+    /// DREAM and exported wrapper functions can dispatch to registered native
+    /// implementations.
     ///
     /// # Errors
     ///
@@ -330,14 +315,10 @@ impl Vm {
         self.inner.load_bytes(bytes).map_err(TestVmError::from)
     }
 
-    /// **Experimental (E3b tier).** Decode a [`Term`] into a Rust value `T`
-    /// through the shipped `dreamvm-nif` codec ([`Decode`]) -- the SAME
-    /// conversion a native `#[bif]` / import body uses, so a test decodes a
-    /// VM-produced term exactly as production native code would.
+    /// Decode a [`Term`] into a Rust value through the production [`Decode`]
+    /// codec.
     ///
-    /// A thin convenience over [`Decode::decode`], surfaced on the VM so a
-    /// consumer depends only on `dreamvm-test` for the round trip:
-    /// `let p: Point = vm.decode(&vm.call("m", "f", &args)?)?;`.
+    /// This uses the same conversion as native application code.
     ///
     /// # Errors
     ///
@@ -346,16 +327,14 @@ impl Vm {
         T::decode(TermRef::new(term)).map_err(|e| TestVmError::Decode(e.to_string()))
     }
 
-    /// **Experimental (E3b tier).** Boot a minimal VM, hand it to `f`, and
-    /// return `f`'s result.
+    /// Create a minimal VM, pass it to `f`, and return the closure's result.
     ///
     /// This is the expansion target of the [`macro@test`] attribute:
-    /// `#[dreamvm_test::test] fn t(vm: &mut Vm) { .. }` becomes a plain
-    /// `#[test]` wrapping `Vm::boot_test(|vm| { .. })`, killing the per-test
-    /// `let mut vm = Vm::new();` boilerplate.
+    /// `#[dreamvm_test::test] fn t(vm: &mut Vm) { .. }` expands to a plain
+    /// `#[test]` that calls `Vm::boot_test`.
     ///
-    /// The VM is [`Vm::new`] (no OTP). A body that needs OTP modules boots its
-    /// own via [`Vm::with_otp`] and does not use the attribute.
+    /// The generated VM uses [`Vm::new`] and therefore has no OTP code path.
+    /// Write a normal `#[test]` and call [`Vm::with_otp`] when OTP is required.
     pub fn boot_test<R>(f: impl FnOnce(&mut Vm) -> R) -> R {
         let mut vm = Vm::new();
         f(&mut vm)
@@ -364,16 +343,13 @@ impl Vm {
     /// Apply an exported `module:function` with `Term` arguments, drive it to
     /// completion, and return the result term.
     ///
-    /// Delegates to [`dreamvm::Vm::run_scheduled`]: the scheduler path handles
-    /// both straight-line functions (`factorial:fact/1`) and process-bearing
-    /// ones (`spawn`/`send`/`receive`), and -- in `_with_otp` mode -- is the
-    /// path that lazy-loads cross-module callees from the configured code path.
+    /// The call may spawn processes, send messages, and receive. DREAM drives
+    /// the scheduler until the entry process returns or fails.
     ///
     /// The entry `module` must already be loaded (via [`Vm::load`] /
     /// [`Vm::load_beam`]); lazy-load from the OTP code path covers *callees*
-    /// reached during execution, not the entry module itself. So the shape is
-    /// "load your module, call it, and its OTP callees resolve" -- not "call a
-    /// bare OTP module directly".
+    /// reached during execution, not the entry module itself. To evaluate a
+    /// bare OTP expression, use [`Vm::eval_erl`].
     ///
     /// # Errors
     ///
@@ -387,11 +363,10 @@ impl Vm {
     }
 
     // -----------------------------------------------------------------------
-    // Inline Erlang source (v0.8 QoL rungs 1/3/4)
+    // Inline Erlang source
     // -----------------------------------------------------------------------
 
-    /// Compile inline Erlang **module** source with DREAM's own hosted OTP
-    /// compiler -- no `erlc`, no tempfile -- and return the `.beam` image.
+    /// Compile an Erlang module with OTP compiler modules running inside DREAM.
     ///
     /// ```no_run
     /// # use dreamvm_test::Vm;
@@ -402,10 +377,10 @@ impl Vm {
     ///
     /// Use [`Vm::load_erl`] when you want it loaded as well (the usual case).
     ///
-    /// Read [`source`]'s module docs before using this for anything beyond
-    /// interop glue. Code compiled by DREAM is not an independent reference,
-    /// so it must not feed a differential oracle (ADR 0008) or replace the
-    /// committed `.beam` fixtures produced by the pinned `erlc`.
+    /// Code compiled by the VM under test is not an independent compatibility
+    /// reference. Do not use these bytes as a differential oracle or as a
+    /// replacement for committed `.beam` fixtures produced by the pinned OTP
+    /// toolchain.
     ///
     /// Requires an OTP code path ([`Vm::with_otp`] /
     /// [`Vm::with_otp_root`]).
@@ -433,15 +408,15 @@ impl Vm {
     /// # Errors
     ///
     /// As [`Vm::compile_erl`], plus [`TestVmError::Vm`] if the freshly compiled
-    /// image fails to load (a DREAM loader bug -- report it).
+    /// image fails to load.
     pub fn load_erl(&mut self, src: &str) -> Result<Compiled, TestVmError> {
         let compiled = self.compile_erl(src)?;
         self.inner.load_bytes(&compiled.bytes)?;
         Ok(compiled)
     }
 
-    /// Evaluate an inline Erlang **expression sequence** against this VM through
-    /// DREAM's hosted `erl_eval` -- the `erl -eval` shape, terminated by `.`.
+    /// Evaluate an Erlang expression sequence through the installed `erl_eval`
+    /// module. The source uses the `erl -eval` shape and ends with a period.
     ///
     /// ```no_run
     /// # use dreamvm_test::{Term, Vm};
@@ -450,10 +425,8 @@ impl Vm {
     /// assert_eq!(v, Term::int(6));
     /// ```
     ///
-    /// **Eval is a test-ergonomics tool, never a perf path**: it is a
-    /// tree-walking interpreter running on the interpreter (DREAM measures a
-    /// ~33x double-interp tax on the raw eval path against ~2x on OTP). Any
-    /// *benchmark* fixture must stay COMPILED -- use [`Vm::load_erl`].
+    /// Eval runs a tree-walking interpreter on top of the VM and is intended
+    /// for short test expressions. Use compiled modules for benchmarks.
     ///
     /// # Errors
     ///
@@ -487,8 +460,8 @@ impl Vm {
         source::eval_erl(self, src, bindings)
     }
 
-    /// Evaluate an inline **Elixir** expression against this VM through DREAM's
-    /// hosted `Code.eval_string/2`. Requires [`Vm::with_elixir`].
+    /// Evaluate an Elixir expression through the installed
+    /// `Code.eval_string/2`. Requires [`Vm::with_elixir`].
     ///
     /// ```no_run
     /// # use dreamvm_test::{Term, Vm};
@@ -496,19 +469,16 @@ impl Vm {
     /// assert_eq!(vm.eval_ex("Enum.sum([1, 2, 3])").unwrap(), Term::int(6));
     /// ```
     ///
-    /// # What works, and what does not (measured, not assumed)
+    /// # Limitations
     ///
-    /// EXPRESSIONS work: remote calls (`Enum.sum/1`), bindings, string
-    /// interpolation, pids. **Module definition does not**: `defmodule` /
-    /// `Code.compile_string` reach the `:elixir` application's `elixir_config`
-    /// ETS table, which only exists once the `:elixir` **application** is
-    /// started -- and this boot profile runs no application controller (no
-    /// `.boot` script, no kernel supervision tree), so that `badarg`s. There is
-    /// no Elixir `compile_ex` twin of [`Vm::load_erl`] for that reason; the
-    /// unblock is a boot profile that starts the OTP kernel + `:elixir`
-    /// applications, not anything about the Elixir compiler itself.
+    /// Calls, bindings, interpolation, and other expressions work. Module
+    /// definitions do not: `defmodule` and `Code.compile_string/1` require the
+    /// `elixir_config` ETS table created when the `:elixir` application starts,
+    /// while this constructor only configures a code path. There is therefore
+    /// no Elixir equivalent of [`Vm::load_erl`] yet.
     ///
-    /// Same test-ergonomics-only caveat as [`Vm::eval_erl`].
+    /// Like [`Vm::eval_erl`], this is intended for short test expressions, not
+    /// benchmarks.
     ///
     /// # Errors
     ///
@@ -539,9 +509,7 @@ impl Vm {
         source::eval_ex(self, src, bindings)
     }
 
-    /// The wrapped VM, for the persistent-boot handoff
-    /// ([`LiveVm::with_otp`](crate::LiveVm::with_otp) reuses this crate's OTP
-    /// discovery, then boots the scheduler from the configured `dreamvm::Vm`).
+    /// Pass the configured VM into the persistent test runtime.
     pub(crate) fn into_inner(self) -> dreamvm::Vm {
         self.inner
     }
@@ -586,35 +554,26 @@ impl source::TermCall for Vm {
 // Oracle replay
 // ---------------------------------------------------------------------------
 
-/// Replay a committed differential-oracle file against a running [`Vm`],
-/// asserting term-for-term.
+/// Replay a committed differential oracle against a [`Vm`].
 ///
-/// The file is the ADR 0008 [`OracleFile`](dreamvm_test_harness::OracleFile)
-/// TOML format: a `[provenance]` block plus `[[entries]]`, each carrying `args`
-/// and an `expected_value` or `expected_exception`. Every entry's `args` are
-/// parsed with the harness's `parse_term_notation`, applied via
-/// `module:function`, and checked with the harness's `assert_matches_oracle`.
+/// The TOML file contains a `[provenance]` table and `[[entries]]`. Each entry
+/// provides `args` plus either `expected_value` or `expected_exception`.
+/// Arguments are applied to the supplied `module:function` and compared with
+/// the expected result.
 ///
-/// **Experimental (E3b tier).** The `module` and `function` are supplied by the
-/// caller because the committed `OracleFile` format pins one function per file
-/// and carries neither the module nor the function in its `[provenance]` block
-/// or its entries -- so the design doc's 2-arg `replay(vm, oracle.toml)` spelling
-/// cannot be honored without a harness-format change (out of this increment's
-/// scope; noted in the scope doc). Richer per-entry-`function` oracles (e.g.
-/// `lists`) are likewise a crate-local extension of the base format and out of
-/// this helper's scope.
+/// The oracle format does not store its module or function, so callers provide
+/// both once for the entire file.
 ///
 /// # Errors
 ///
-/// Returns [`TestVmError`] for *setup* failures only: [`TestVmError::OracleIo`]
-/// (file read), [`TestVmError::OracleParse`] (TOML), [`TestVmError::OracleArg`]
-/// (an unparseable arg).
+/// Returns [`TestVmError::OracleIo`] when the file cannot be read,
+/// [`TestVmError::OracleParse`] when its TOML is invalid, or
+/// [`TestVmError::OracleArg`] when an argument cannot be parsed.
 ///
 /// # Panics
 ///
-/// An actual value/class **mismatch panics** with the harness's diff-shaped
-/// message -- the assertion contract used by every in-tree oracle test. Call
-/// this from a `#[test]`.
+/// Panics when an actual value or exception differs from the oracle. Call this
+/// function from a test.
 pub fn replay(
     vm: &Vm,
     module: &str,
@@ -665,8 +624,6 @@ pub fn replay(
 /// Returns [`TestVmError::NoOtpRoot`] when neither source identifies a usable
 /// OTP installation.
 ///
-/// **Experimental.** This helper may move before DREAM 1.0 as the test facade
-/// and bundled-toolchain APIs settle.
 pub fn otp_root() -> Result<PathBuf, TestVmError> {
     if let Ok(root) = std::env::var("DREAM_OTP_ROOT") {
         let path = PathBuf::from(root);
@@ -688,8 +645,6 @@ pub fn otp_root() -> Result<PathBuf, TestVmError> {
 /// Returns [`TestVmError::NoOtpRoot`] when no OTP installation is available,
 /// or [`TestVmError::NoOtpApplication`] when the named application is absent.
 ///
-/// **Experimental.** This helper may move before DREAM 1.0 as the test facade
-/// and bundled-toolchain APIs settle.
 pub fn otp_app_ebin(app: &str) -> Result<PathBuf, TestVmError> {
     let root = otp_root()?;
     let lib = root.join("lib");

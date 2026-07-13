@@ -204,11 +204,14 @@ service as `Delivery::Foreign`, and `handle_foreign` decides what to do with
 it. See [Terms and codecs](02-terms-and-codec.md) and
 [Messaging](04-messaging.md) for the supported shapes and destination rules.
 
-## Stub a typed service in tests
+## Test the boundary in a real VM
 
-Add `dreamvm-test` as a development dependency when a test needs another
-process that speaks an application protocol. Using the `Increment` request
-defined above:
+Add `dreamvm-test` as a development dependency. Choose `Vm` for a loaded module
+and one completed MFA at a time. Choose `LiveVm` when registered processes,
+mailboxes, or state must survive across operations.
+
+`stub_server` is useful when the code under test expects another process that
+speaks an application protocol. Using the `Increment` request defined above:
 
 ```rust
 use dreamvm_test::{LiveVm, stub_server};
@@ -230,6 +233,28 @@ reply path. The closure only replaces the service callback. It can capture
 mutable state when a test needs responses to depend on earlier calls. Start a
 `LiveVm::with_otp()` or `LiveVm::with_elixir()` when inline BEAM code should
 call the same stub through `gen_server:call` or `GenServer.call`.
+
+```rust
+let vm = LiveVm::with_otp()?;
+let _counter = stub_server::<Increment>(&vm, "counter", |request| Count {
+    value: request.by,
+})?;
+
+let result = vm.eval_erl("gen_server:call(counter, {increment, 42}).")?;
+let count = Count::decode(TermRef::new(&result))?;
+assert_eq!(count, Count { value: 42 });
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+The `with_otp` and `with_elixir` constructors discover installed language
+modules. They do not boot the application controller or supervision trees.
+Inline compilation is appropriate for short protocol modules, but it is not an
+independent compatibility reference because the compiler runs inside DREAM.
+Use committed `.beam` fixtures produced by the pinned OTP toolchain and
+`dreamvm_test::replay` when the result must be compared with C BEAM.
+
+The checked [interop testing example](../../examples/interop-testing/) shows
+both workflows, including the missing-toolchain error.
 
 ## Add BEAM code deliberately
 

@@ -1,38 +1,27 @@
-//! Inline Erlang source: compile it and eval it **inside DREAM**, with no
-//! external toolchain and no files (v0.8 QoL rung 1/3/4).
+//! Inline Erlang compilation and evaluation inside DREAM.
 //!
-//! The whole pipeline is OTP's own code, executed by DREAM:
+//! The implementation runs OTP modules through DREAM:
 //!
 //! ```text
 //! compile:  erl_scan:string -> erl_parse:parse_form -> compile:forms/2
 //! eval:     erl_scan:string -> erl_parse:parse_exprs -> erl_eval:exprs/2
 //! ```
 //!
-//! No `erlc` subprocess, no tempdir, no content-hashed artifact cache: the
-//! compiler app IS bytecode, and DREAM runs bytecode. A test that compiles
-//! three lines of inline Erlang therefore also exercises DREAM running the OTP
-//! compiler -- a bonus, not the point.
+//! This requires an installed OTP code path but does not start `erlc` or write
+//! source files.
 //!
-//! # What this is NOT for (read this before you reach for it)
+//! # Compatibility tests
 //!
-//! **1. Not for the differential oracle (ADR 0008), and not for the `.beam`
-//! fixture spine.** Bytes produced by DREAM executing `compile:forms/2` are not
-//! an independent reference: a DREAM bug can land on BOTH sides of a
-//! DREAM-vs-C-BEAM comparison and cancel out. Oracle reference bytes and the
-//! committed bytecode-execution fixtures keep coming from the real pinned
-//! `erlc`. This helper is for the INTEROP surface -- the three-line Erlang shim
-//! inside a Rust test that pokes a native process -- and for unit-level glue.
+//! Bytes produced by the VM under test are not an independent reference. Use
+//! the pinned OTP toolchain to produce committed fixtures and differential
+//! oracles. Inline compilation is for small protocol modules and test glue.
 //!
-//! **2. Not "free differential coverage" in the strong sense.** Compiling on
-//! DREAM proves DREAM can EXECUTE the compiler app. It does NOT prove DREAM's
-//! output MATCHES `erlc`'s. The test that proves *that* is
-//! `tests/inmem_compile.rs::in_vm_compile_matches_erlc_byte_for_byte`, which
-//! compiles the same source both ways and diffs the bytes.
+//! The crate separately compares `compile:forms/2` output from DREAM and the
+//! pinned C BEAM runtime. That checks this compiler path; it does not turn
+//! inline output into a reference fixture.
 //!
-//! **3. Not a performance path.** `erl_eval` is a tree-walking interpreter over
-//! the interpreter; DREAM measures a ~33x double-interp tax on the raw eval path
-//! versus ~2x on OTP. Any *benchmark* fixture stays COMPILED. Eval is a
-//! test-ergonomics tool.
+//! `erl_eval` is also an interpreter running on the VM. Use compiled modules
+//! for benchmarks.
 
 use dreamvm::{ReprView, Term};
 use dreamvm_nif::{Decode, IoData, TermRef};
@@ -40,7 +29,7 @@ use erly_symbols::Atom;
 
 use crate::TestVmError;
 
-/// A module compiled from inline source by DREAM's hosted OTP compiler.
+/// An Erlang module compiled in memory by OTP compiler modules running on DREAM.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Compiled {
     /// The module name the source declared (`-module(Name).`).
@@ -275,7 +264,7 @@ pub(crate) fn compile_erl(c: &mut impl TermCall, src: &str) -> Result<Compiled, 
 }
 
 /// `erlang:load_module(Module, Bin)` -- register a freshly compiled image with
-/// the RUNNING VM (the live-VM twin of `Vm::load_beam`, which pokes a stateless
+/// the running VM (the live-VM twin of `Vm::load_beam`, which updates a stateless
 /// registry directly).
 ///
 /// `erlang:load_module/2` (`prepare_loading` + `finish_loading`, both real BIFs)
@@ -302,7 +291,7 @@ pub(crate) fn load_module(c: &mut impl TermCall, compiled: &Compiled) -> Result<
 /// `erl_eval`, with `bindings` pre-bound as variables.
 ///
 /// `src` is a comma-separated expression sequence terminated by `.` -- the
-/// `erl -eval` shape, NOT a module.
+/// `erl -eval` shape, not a module.
 ///
 /// # Errors
 ///
