@@ -1,15 +1,9 @@
-//! Tokenboard -- acceptance ELEMENT 5: timers both ways, one wheel underneath
-//! (`docs/rust-interop/09-acceptance.md`).
+//! Exercises timers armed from both sides of the Rust and BEAM boundary.
 //!
 //! Drives the real `/tokenboard` LiveView over the real wire against a real
 //! `dreamvm` daemon, exactly as `tokenboard_native_gen_server.rs` does.
 //!
-//! ## What is proven
-//!
-//! Element 5 asks for a timer armed from EACH side of the boundary, both landing
-//! on the same wheel. The demo chains them so that neither can be faked:
-//!
-//! **1. `Env`-armed `send_after` on the Rust side.** `ExTokenize.arm_reap/2` is a
+//! `ExTokenize.arm_reap/2` is a
 //! `#[bif(wants_env = true)]` body: it holds an `Env` and calls the VM's own
 //! `send_after` verb (`crates/dreamvm-tokenboard/src/timers.rs`). No Rust thread
 //! sleeps; no `tokio::time` is involved; the message is a wheel entry like every
@@ -17,37 +11,25 @@
 //! manager's mailbox and the manager reclaims the admission slot the dashboard
 //! never gave back.
 //!
-//! **2. `{noreply, State, Timeout}` on the erly-core side.** Handling that reap,
+//! Handling that reap,
 //! the manager returns `InfoReply::ContinueTimeout` -- OTP's receive-timeout. If
 //! no other message reaches the service within 100 ms, the gen_server home
 //! synthesises the atom `timeout` into `handle_info`, and the manager counts it.
-//!
-//! ## Why the assertions are load-bearing
 //!
 //! Both counters move ONLY when a timer FIRES. `reaped` is incremented inside
 //! the manager's `handle_info(:reap, ..)`, which cannot run unless the Rust-armed
 //! `send_after` actually delivered into a BEAM mailbox; `idle_timeouts` is
 //! incremented inside `handle_info(:timeout, ..)`, which cannot run unless the
-//! erly-core receive-timeout actually fired. A test asserting that `arm_reap`
-//! *returned a reference* would prove only that a timer was armed -- which is the
-//! easy half.
-//!
-//! The slot going back to `in_use = 0` is the third assertion, and it is the one
-//! that makes the timer load-bearing rather than instrumented: the pool manager
-//! is an admission gate, so a slot that leaked is a job the dashboard can never
-//! start again. The reap timer is what stops the demo wedging.
+//! receive-timeout actually fired. The slot must also return to `in_use = 0`.
 //!
 //! ## The quiet window
 //!
-//! Between arming the reap and reading the counters the test sends NOTHING. That
-//! is not politeness -- OTP's receive-timeout is cancelled by ANY message, so a
+//! Between arming the reap and reading the counters the test sends no messages.
+//! OTP's receive-timeout is cancelled by any message, so a
 //! test that polled the manager while waiting would cancel the very timeout it
 //! was waiting for and never see it fire.
 //!
-//! ## Gating
-//!
-//! `#![cfg(acceptance)]`, like every other test in this crate. Run via
-//! `just acceptance`.
+//! Run with `just acceptance-test tokenboard_timers`.
 #![cfg(acceptance)]
 
 use std::time::Duration;
@@ -306,7 +288,7 @@ fn a_rust_armed_send_after_and_an_erly_core_receive_timeout_both_fire_on_one_whe
         );
 
         // ==================================================================
-        // AND THE TIMER WAS LOAD-BEARING: the leaked slot is back, so the gate
+        // The leaked slot is back, so the gate
         // can admit another job. This is the assertion that would fail if the
         // reap were decoration.
         // ==================================================================

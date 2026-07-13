@@ -1,17 +1,12 @@
-//! Tokenboard -- acceptance ELEMENT 8: a process on the FIBER tier, in the same
-//! Elixir supervision tree, answering plain `GenServer.call`s
-//! (`docs/rust-interop/09-acceptance.md`).
+//! Exercises a supervised Rust fiber through ordinary Elixir gen-server calls.
 //!
 //! Drives the real `/tokenboard` LiveView over the real wire against a real
 //! `dreamvm` daemon, exactly as `tokenboard_native_gen_server.rs` does. The
-//! element is EXPERIMENTAL and does not gate the milestone; it is tested like
-//! ordinary machinery anyway.
+//! fiber tier is experimental.
 //!
-//! ## What is proven, and why each assertion is load-bearing
-//!
-//! `:doc_watcher` is a Rust COROUTINE (`dreamvm-tokenboard`'s `DocWatcher`,
+//! `:doc_watcher` is a Rust fiber (`dreamvm-tokenboard`'s `DocWatcher`,
 //! registered with `register_native_fiber!`). Its Elixir child spec is the same
-//! boring MFA the Rust gen_server next door uses:
+//! MFA shape used by the Rust gen server:
 //!
 //! ```elixir
 //! %{id: :doc_watcher,
@@ -19,44 +14,23 @@
 //!   restart: :permanent}
 //! ```
 //!
-//! **1. It starts in the tree.** `TokenboardLive.mount/3` calls
+//! `TokenboardLive.mount/3` calls
 //! `GenServer.call(:doc_watcher, :stats)`, so a 200 on the dead render already
-//! means the child spec started AND a coroutine answered a plain Elixir call.
+//! requires the child to start and answer a plain Elixir call.
 //!
-//! **2. The scheduler keeps RESUMING it -- and this is the one that matters.**
 //! The body blocks on `recv_for(250ms)` and bumps a `sweeps` counter on every
-//! receive TIMEOUT, so `sweeps` climbs only while the scheduler keeps polling the
+//! receive timeout, so `sweeps` climbs only while the scheduler keeps polling the
 //! coroutine over wall-clock time. This test reads it twice, seconds apart, and
-//! requires it to have MOVED.
+//! requires it to increase.
 //!
-//! That assertion is here because of what it caught. A fiber pins to the OS
-//! thread of its FIRST poll (ADR 0033's `unsafe impl Send` rests on it), and the
-//! daemon drives BOOT slots on the `block_on` thread and then moves the whole
-//! `Scheduler` by value onto the `dreamvm-scheduler` thread. A fiber spawned from
-//! an app's `start/2` -- which is exactly what the child spec above does --
-//! therefore pinned to the boot thread and was resumed from the run-loop thread
-//! for the rest of its life. In a RELEASE binary the guard was compiled out and
-//! it did so silently, which is how an earlier cut of this demo came up green
-//! while violating the invariant the tier rests on. The fix defers fiber polls
-//! until the scheduler is on its final thread (`Scheduler::set_defer_fiber_polls`
-//! / `claim_fiber_home_thread`), and a climbing sweep count is that fix observed
-//! from Elixir.
+//! A fiber is pinned to the OS thread of its first poll (ADR 0033). Daemon boot
+//! defers fiber polls until the scheduler reaches its final thread. The sweep
+//! count checks that a fiber started by the application continues to resume
+//! after boot. Run this test against a debug daemon when changing fiber thread
+//! ownership so debug-only checks are exercised as well.
 //!
-//! **RUN THIS AGAINST A DEBUG DAEMON AT LEAST ONCE.** The pin guard is a hard
-//! `assert!` now, so a wrong-thread resume aborts in release too -- but a
-//! `DREAM_CLI_BIN` pointed at a debug build is what catches the whole
-//! `debug_assert`-guarded class this bug hid in. That is the institutional
-//! lesson, not a footnote.
-//!
-//! **3. From Elixir, the tier is invisible.** Every call below is a plain
-//! `GenServer.call/2` with a finite timeout -- so it takes OTP's ALIAS clause and
-//! every reply read here is proof the fiber's off-`Env` reply route parses the
-//! `[alias|Mref]` tag and routes back through it, same as the gen_server arm.
-//!
-//! ## Gating
-//!
-//! `#![cfg(acceptance)]`, like every other test in this crate. Run via
-//! `just acceptance`.
+//! Calls use finite-timeout `GenServer.call/2`, including OTP's alias reply
+//! form. Run with `just acceptance-test tokenboard_fiber_tier`.
 #![cfg(acceptance)]
 
 use std::time::Duration;
@@ -195,7 +169,7 @@ fn rust_fiber_supervised_from_elixir_answers_gen_server_calls_and_keeps_being_re
         tokio::time::sleep(Duration::from_secs(8)).await;
 
         // ------------------------------------------------------------------
-        // BEAT 1 -- dead render. A 200 means `mount/3`'s
+        // During the disconnected render, a 200 means `mount/3`'s
         // `GenServer.call(:doc_watcher, :stats)` was ANSWERED, which means the
         // `{:dreamvm, :spawn_native, [:doc_watcher, ...]}` child spec started a
         // coroutine under the Elixir supervisor. If the fiber had never been
@@ -268,7 +242,7 @@ fn rust_fiber_supervised_from_elixir_answers_gen_server_calls_and_keeps_being_re
         );
 
         // ==================================================================
-        // BEAT 2: the coroutine is ALIVE, not merely reachable.
+        // The coroutine must keep resuming, not merely remain reachable.
         //
         // Read the sweep counter twice, three seconds apart. The body's own
         // 250ms receive timeout drives it, so it climbs ONLY while the scheduler
@@ -300,7 +274,7 @@ fn rust_fiber_supervised_from_elixir_answers_gen_server_calls_and_keeps_being_re
         );
 
         // ==================================================================
-        // BEAT 3: state lives on the COROUTINE STACK across a blocking receive.
+        // State lives on the coroutine stack across a blocking receive.
         //
         // `docs_seen` is a plain `let mut` local in the Rust body, not a field in
         // a State struct handed back to the VM. Two `{:note, Bytes}` calls must

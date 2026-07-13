@@ -1,137 +1,92 @@
-# acceptance/ -- the v0.5 cluster-acceptance app
+# DREAM acceptance application
 
-This directory holds the Phoenix application the v0.5 G1a + G1b
-acceptance gate drives: a representative LiveView + PubSub +
-Presence app that the cluster-acceptance harness boots on three
-real `dreamvm-cli daemon` OS processes over mutual TLS.
+This directory contains `dream_acceptance`, a small Phoenix application used by
+DREAM's integration tests. The application exercises LiveView, Channels,
+PubSub, Presence, JSON endpoints, TLS, and Rust services linked into a DREAM
+executable.
 
-The headline claim: `just acceptance` reports 11 passed / 0 ignored
-end-to-end against three daemons running this app.
+The Rust interop walkthrough is in
+[`docs/rust-interop/09-acceptance.md`](../docs/rust-interop/09-acceptance.md).
 
 ## Layout
 
-```
+```text
 acceptance/
-  phoenix_app/      The Elixir + Phoenix project. Standard mix layout.
-    config/         dev / prod / runtime config.
-    lib/            App + supervision tree + PageLive + endpoint.
-    deps.lock       Pinned mix dependencies.
-    mix.exs         Build manifest.
+  phoenix_app/                 Elixir and Phoenix source
+    config/                    Compile-time application configuration
+    lib/                       Application, endpoint, and UI modules
+    mix.exs                    Mix project definition
+    mix.lock                   Locked Hex dependencies
+  tokenboard.dream.build.toml  Runtime profile and linked Rust crate
 ```
 
-The Rust-side spawn / drive / assertion logic lives in
-`crates/dreamvm-acceptance/`; this directory holds only the
-BEAM-side app the harness exercises.
+The Rust harness is in
+[`crates/dreamvm-acceptance/`](../crates/dreamvm-acceptance/). The native
+Tokenboard implementation is in
+[`crates/dreamvm-tokenboard/`](../crates/dreamvm-tokenboard/).
 
-## What the app does
+## Prepare and run it
 
-A minimal Phoenix tree that exercises every subsystem the v0.5
-cluster-acceptance gate covers:
+From the workspace root:
 
-- **Phoenix.Endpoint** -- HTTP + WebSocket. Phase 6.1 binds
-  plaintext HTTP; Phase 6.2 binds HTTPS via the in-harness PKI.
-- **LiveView (`PageLive`)** -- mounts via WebSocket, accepts
-  `phx_event` messages including:
-  - `increment` -- bumps a counter (drives the basic mount path).
-  - `reload_sentinel` -- calls `:code.load_file/1` on the local
-    node and replies with `DreamAcceptance.ReloadSentinel.version/0`
-    (drives the rolling-reload gate `g1b_rolling_reload_keeps_sessions`).
-- **Phoenix.PubSub** -- per-topic broadcast routed through pg
-  cross-node. Asserted by `g1b_pubsub_broadcast_crosses_nodes`.
-- **Phoenix.Presence** -- CRDT-replicated presence tracker.
-  Asserted by `g1b_presence_diff_crosses_nodes`. PageLive's
-  user_id embeds `node()` so cluster-unique identity does not
-  collapse during Presence merge.
-- **Phoenix.Channel** (`PingChannel` on `/socket`) -- raw-WS join +
-  event round-trip. Asserted by `channels.rs`.
-- **Plain JSON API** (`FeatureController`, `/api/feature` +
-  `/api/echo` + `/api/boom`) -- a non-LiveView Plug path that
-  exercises the Plug pipeline + Phoenix.Router, **Jason** encode +
-  decode, **Telemetry** (a boot-attached handler counts
-  `[:dream_acceptance, :feature, :hit]` via `FeatureMetrics`),
-  **Task** async/await, **DateTime/Calendar**, and the **crash /
-  500** path. Asserted by `phoenix_features.rs`, differentially vs
-  C BEAM (OTP 29.0.1). The JSON shape is byte-identical on both VMs.
-- **HTTP/2 over TLS** -- `http2.rs` proves server-side ALPN
-  negotiates `h2` end-to-end. The HTTP/2 *request* path is a
-  documented pending state (a `dreamvm-interp` sub-byte `bs_match`
-  bug; see `docs/process/backlog.md`); the test auto-tightens to a
-  hard HTTP/2-200 assertion once that interp bug is fixed.
-
-The app is intentionally minimal: no Ecto / database, no
-authentication. The point is to drive the BEAM substrate, not
-the application logic. Per ADR 0010 the Phoenix dependencies are
-fetched by `mise exec -- mix deps.get` at acceptance-fixture-prep
-time; the `.beam` artefacts are committed-by-side-effect (each
-acceptance run rebuilds via `MIX_ENV=prod mix compile`).
-
-## How to launch it
-
-The intended launch path is `just acceptance` -- the workspace
-recipe that builds the release `dreamvm-cli` and runs the
-`dreamvm-acceptance` integration tests, which in turn spawn three
-daemons each configured to start the `dream_acceptance` app via
-the `[boot] start_apps` knob.
-
-To prepare fixtures (one-time per environment):
-
-```bash
+```console
 just acceptance-fixtures
-```
-
-This runs `mise install` to fetch the pinned Erlang + Elixir +
-Gleam toolchains, then `mix deps.get` + `MIX_ENV=prod mix compile`
-inside `phoenix_app/`. The compiled `.beam` files end up under
-`phoenix_app/_build/prod/lib/<app>/ebin/` -- the daemon's
-`[code] paths` entry points DREAM's loader at these directories
-at boot time.
-
-Then to run the gate:
-
-```bash
 just acceptance
 ```
 
-`just acceptance-fixtures` is idempotent; subsequent
-`just acceptance` runs reuse the compiled `.beam` artefacts. Bump
-the OTP / Elixir versions in `mise.toml` to refresh the toolchain
-+ rebuild the artefacts.
+The first command installs the toolchain pinned by `mise.toml`, fetches the
+locked Mix dependencies, checks them for Hex security advisories, and creates
+the production `ebin` trees under `phoenix_app/_build/prod/lib`. The second
+builds DREAM and the Tokenboard executable, recompiles changed Elixir source,
+and runs the acceptance tests.
 
-## What it does NOT cover
+For a shorter edit-test loop, select one integration-test binary:
 
-This app is the gate, not a feature matrix. It exercises the
-v0.5 headline (cluster-acceptance) end-to-end; it does NOT
-characterise:
+```console
+just acceptance-test tokenboard_native_gen_server
+```
 
-- Coverage of every stdlib / Phoenix-internal BIF
-  (`docs/process/backlog.md` *Post-v0.5 doc gaps from G2
-  personas* names the BEAM-compat coverage matrix as a v0.6
-  deliverable).
-- Throughput vs C BEAM (the Z4 perf bar; the v0.5 readiness walk
-  re-baselines this to v0.6 per `docs/stewardship/performance-
-  bar.md`).
-- Database / Ecto / external service integration. DREAM v0.5
-  ships the BEAM substrate; consumers of those layers come with
-  v0.6+ external-adopter UX work.
+The tests start their own daemon processes and temporary TLS endpoints. They do
+not provide an interactive browser session.
 
-## Extending it
+## What the application contains
 
-For a new G1c assertion that exercises a code path none of the
-existing G1b tests cover:
+- `DreamAcceptance.Application` starts Phoenix, PubSub, Presence, the test
+  support processes, and two Rust services through ordinary OTP child specs.
+- `DreamAcceptanceWeb.PageLive` covers LiveView mount, events, PubSub,
+  Presence, and code reload behavior.
+- `DreamAcceptanceWeb.TokenboardLive` exercises calls between Elixir and the
+  linked `dreamvm-tokenboard` crate.
+- `DreamAcceptanceWeb.PingChannel` covers a Phoenix Channel join and event
+  round trip.
+- `DreamAcceptanceWeb.FeatureController` covers JSON encoding and decoding,
+  Telemetry, tasks, calendar values, ETS-backed work, and an HTTP 500 path.
+- The HTTPS endpoint exercises TLS and HTTP/2 negotiation.
 
-1. Add the new behaviour to `phoenix_app/lib/` (a LiveView event
-   handler, a Channel join, a PubSub topic).
-2. Bump `phoenix_app/mix.exs`'s version if the contract changes;
-   add the test fixture to `phoenix_app/test/` if you want a
-   pure-BEAM oracle.
-3. Add the Rust-side assertion to
-   `crates/dreamvm-acceptance/tests/cluster.rs` -- start the
-   cluster via `start_cluster_with_acceptance_app`, drive a
-   WebSocket / HTTP request, assert.
-4. Re-run `just acceptance-fixtures && just acceptance`.
+The fixture deliberately omits Ecto, authentication, and external services.
+Those are separate application concerns and would make this boundary-focused
+test slower and harder to diagnose.
 
-For BIF-coverage work surfaced by the empirical loop, the entry
-point is `crates/dreamvm/tests/phase*_*_boot.rs` -- those probes
-drive specific OTP / Phoenix boot sub-paths and surface the next
-missing primitive. See `docs/process/plan.md` for the loop
-discipline.
+## Assembly shape
+
+`tokenboard.dream.build.toml` links the Rust crate and embeds the Elixir runtime.
+The Phoenix application is currently loaded from the production `ebin` trees on
+the filesystem. This keeps source iteration quick, but the fixture is not yet a
+single-file application bundle. See
+[`docs/rust-interop/07-assembly.md`](../docs/rust-interop/07-assembly.md) for the
+supported bundle formats and current limitations.
+
+## Add a scenario
+
+When the new behavior belongs in this shared Phoenix fixture:
+
+1. Add the smallest application code under `phoenix_app/lib`.
+2. Add a Rust integration-test binary under
+   `crates/dreamvm-acceptance/tests`, using the existing harness helpers.
+3. Add the binary to the `acceptance` recipe in the workspace `justfile`.
+4. Run the focused test with `just acceptance-test TEST_BINARY`.
+5. Run `just acceptance` before committing.
+
+Keep pure BEAM compatibility checks differential where possible. Rust interop
+tests should cross the public boundary used by an application rather than call
+private implementation helpers directly.

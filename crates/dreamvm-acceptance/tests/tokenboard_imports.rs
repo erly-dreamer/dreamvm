@@ -1,48 +1,25 @@
-//! Tokenboard -- acceptance ELEMENT 6: typed imports, the INLINE rung, and the
-//! R6 fault contract (`docs/rust-interop/06-imports.md`, `09-acceptance.md`).
+//! Exercises typed inline imports from a native hot path into live Elixir code.
 //!
-//! ## The seam
-//!
-//! `ExTokenize.score/1` is a native hot path that calls LIVE ELIXIR CODE once per
-//! token. `DreamAcceptance.Rules.weight/1` is the scoring policy -- the thing you
-//! want to change on a running node -- and it is imported into Rust as a typed
+//! `ExTokenize.score/1` calls `DreamAcceptance.Rules.weight/1` once per token.
+//! The scoring policy is imported into Rust as a typed
 //! `#[import(inline)]` (`dreamvm-tokenboard::rules`): the callee runs on the
-//! CALLER's process, on the caller's reductions, with no process hop and no
+//! caller's process, on the caller's reductions, with no process hop and no
 //! message round trip.
 //!
-//! A stock-BEAM NIF cannot do this at all. That is the point of the element:
-//! the loop is native, the rule it consults is live BEAM code, and neither side
-//! had to meet the other in the middle.
-//!
-//! ## Why the score assertion is load-bearing
-//!
-//! The expected score is computed from the ELIXIR policy applied to the sample
-//! document, and it is not a number the Rust side could produce on its own: the
+//! The expected score is computed from the Elixir policy. The
 //! stopword list, the length thresholds, and the camelCase token's weight all
-//! live in `rules.ex`. If the import silently failed, or resolved to some other
-//! function, or ran with the wrong argument encoding, this number would not come
-//! back. (`@sample` is "the quick brown fox parseHTTPResponse jumps over the lazy
-//! dog": under the 1.2 tokenizer that is 10 tokens; under the policy,
-//! `the/the/of...` stopwords score 0, `parseHTTPResponse` (>8 bytes) scores 3,
-//! and the rest score by length.)
-//!
-//! ## The R6 fault contract, FIRED
+//! live in `rules.ex`, so the assertion also checks target resolution and
+//! argument conversion.
 //!
 //! `ExTokenize.score_suspending/1` imports an Elixir function that blocks in a
 //! `receive`. An inline callee runs on the caller's own stack, so it has nowhere
-//! to park: the VM must raise the catchable, NAMED
+//! to park. The VM must raise the catchable
 //! `error:{inline_apply_suspended, {M, F, A}}`, which the import host types as
 //! `ImportError::InlineSuspended` and the native body reports as
 //! `{:error, :inline_apply_suspended}`.
 //!
-//! The failure modes this rules out are the ones that matter: a scheduler thread
-//! deadlocked on a callee that will never return, or a caller killed with a
-//! reason that tells its author nothing. Asserting that the fault ARRIVES -- and
-//! that the daemon is still serving afterwards -- is the whole contract.
-//!
-//! ## Gating
-//!
-//! `#![cfg(acceptance)]`. Run via `just acceptance`.
+//! The final call checks that the daemon still serves ordinary imports after
+//! that error. Run with `just acceptance-test tokenboard_imports`.
 #![cfg(acceptance)]
 
 use std::time::Duration;
@@ -106,7 +83,7 @@ async fn click(
         reply.contains("\"status\":\"ok\""),
         "imports: `{event}` must reply ok. An `undef` here would mean the import's \
          target is not exported (a boot-validation miss); a hang would mean an inline \
-         callee suspended WITHOUT the R6 fault firing, which is the deadlock the \
+         callee suspended without the inline-suspension error, which would deadlock the \
          contract exists to prevent. got: {reply}"
     );
     reply
@@ -148,7 +125,7 @@ fn scrape_bool(reply: &str, key: &str) -> bool {
 const EXPECTED_SCORE: i64 = 13;
 
 #[test]
-fn a_native_hot_path_calls_live_elixir_policy_inline_and_the_r6_fault_fires() {
+fn a_native_hot_path_calls_live_elixir_policy_and_rejects_inline_suspension() {
     let Some(single) = start_single_daemon_no_dist_with_acceptance_app() else {
         return;
     };
@@ -208,7 +185,7 @@ fn a_native_hot_path_calls_live_elixir_policy_inline_and_the_r6_fault_fires() {
         );
 
         // ==================================================================
-        // BEAT 1: the INLINE rung. A native loop calls an Elixir policy function
+        // A native loop calls an Elixir policy function
         // once per token, on the caller's own reductions.
         // ==================================================================
         let scored = click(&mut ws, join_ref, &topic, "5", "score").await;
@@ -225,33 +202,33 @@ fn a_native_hot_path_calls_live_elixir_policy_inline_and_the_r6_fault_fires() {
         );
 
         // ==================================================================
-        // BEAT 2: the R6 FAULT. The imported Elixir body blocks in a `receive`,
+        // The imported Elixir body blocks in a `receive`,
         // and an inline callee has nowhere to park -- so the VM must raise the
         // catchable, NAMED `inline_apply_suspended` rather than deadlocking a
         // scheduler thread or killing the caller with an opaque reason.
         // ==================================================================
         let faulted = click(&mut ws, join_ref, &topic, "6", "score_suspending").await;
-        eprintln!("imports: R6 probe = {faulted}");
+        eprintln!("imports: inline-suspension probe = {faulted}");
 
         assert!(
             scrape_bool(&faulted, "faulted"),
             "imports: an inline callee that SUSPENDS must raise the catchable, named \
-             R6 fault. Reaching this assertion at all already proves the VM did not \
+             inline-suspension error. Reaching this assertion at all means the VM did not \
              deadlock; the flag proves the reason that came back was \
              `inline_apply_suspended` and not something the author cannot act on. \
              got: {faulted}"
         );
 
         // ==================================================================
-        // BEAT 3: the fault was CONTAINED. The scheduler that ran the suspending
-        // callee is still serving, and the good import still works -- an R6 fault
-        // must cost one call, not the node.
+        // The scheduler that ran the suspending callee is still serving, and
+        // the ordinary import still works after the error. One invalid inline
+        // call must not leave the node unusable.
         // ==================================================================
         let again = click(&mut ws, join_ref, &topic, "7", "score").await;
         assert_eq!(
             scrape_int(&again, "score"),
             EXPECTED_SCORE,
-            "imports: after the R6 fault, the ordinary inline import must still work. \
+            "imports: after the inline-suspension error, the ordinary inline import must still work. \
              A scheduler left wedged by the suspended callee would show up here. \
              got: {again}"
         );

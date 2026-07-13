@@ -1,42 +1,26 @@
 defmodule ExTokenize do
   @moduledoc """
-  `ex_tokenize` 1.2 -- a NIF-backed document tokenizer.
+  A NIF-shaped document tokenizer used by Tokenboard.
 
-  ## This file is the wedge
+  This module has the same shape as a conventional Hex package's Elixir NIF
+  wrapper: `@on_load` calls `:erlang.load_nif/2`, and each public function has a
+  `:erlang.nif_error/1` fallback.
 
-  Every line below is what a real hex package's NIF wrapper looks like on stock
-  BEAM: an `@on_load` hook that calls `:erlang.load_nif/2` against a `.so` in
-  `priv/`, and function bodies that are nothing but `:erlang.nif_error/1`
-  stubs, which run only if the NIF failed to load.
+  On stock BEAM, `load_nif/2` would load `priv/ex_tokenize.so` and replace the
+  fallbacks. DREAM does not dynamically load native libraries. The assembled
+  executable instead:
 
-  **Nothing in this file is DREAM-aware, and that is the entire point.** On
-  stock BEAM, `load_nif` loads `priv/ex_tokenize.so` and the stubs are
-  replaced. On DREAM there is no `.so` to load (ADR 0025: native code is
-  compiled into the VM, never dlopened); instead:
+    * acknowledges this package's registered `load_nif/2` request; and
+    * dispatches the functions below to bodies linked from `dreamvm-tokenboard`.
 
-    * `erlang:load_nif/2` is answered `:ok` for this package's `.so` basename,
-      because `ex_tokenize` is registered in DREAM's NIF-interception registry
-      (`dreamvm-code-server`'s `nif_interception.rs`). Without that entry the
-      call would return the honest `{:error, {:load, :not_supported}}` and this
-      module would be rolled back as `undef`, exactly as C BEAM treats a failed
-      `on_load`.
-    * The MFAs below resolve to native Rust bodies (`dreamvm-tokenboard`) when
-      the loader lowers a cross-module call into them, so the `nif_error` stubs
-      are never reached.
-
-  If this module ever needed a DREAM-specific branch, the acceptance test it
-  backs would be proving nothing.
+  The wrapper contains no DREAM-specific branch. If the native registration is
+  absent, module loading fails instead of silently running a different path.
 
   ## The 1.2 tokenization rule
 
-  Tokens are separated by ASCII whitespace and nothing else. In particular a
-  camelCase identifier is ONE token: `"parseHTTPResponse"` tokenizes to
+  Tokens are separated by ASCII whitespace and nothing else. A camelCase
+  identifier remains one token: `"parseHTTPResponse"` tokenizes to
   `["parseHTTPResponse"]`.
-
-  Version 1.3 additionally splits camelCase boundaries, so the same input
-  tokenizes to `["parse", "HTTP", "Response"]`. The acceptance demo rolls 1.2 ->
-  1.3 across a live cluster, and this rule is the thing the dashboard visibly
-  changes its mind about mid-roll.
   """
 
   @on_load :load_nif
@@ -77,10 +61,9 @@ defmodule ExTokenize do
   def version, do: :erlang.nif_error(:nif_not_loaded)
 
   @doc """
-  How many tokenizations have ABANDONED their document after seeing a cancel
-  token flip, since boot.
+  How many tokenizations have stopped after observing cancellation since boot.
 
-  The demo's instrumentation rather than a real package API. It exists because a
+  This is test instrumentation rather than application API. It exists because a
   cancelled body's return value never reaches BEAM -- killing the caller
   abandons the trap, so the caller resumes with the interrupt's own error rather
   than anything the native produced. Without this counter, "the blocking-pool
@@ -136,13 +119,12 @@ defmodule ExTokenize do
   def score(_doc), do: :erlang.nif_error(:nif_not_loaded)
 
   @doc """
-  The R6 fault probe: score a token through an inline import whose Elixir body
-  SUSPENDS (it blocks in a `receive`).
+  Score a token through an inline import whose Elixir body blocks in a
+  `receive`.
 
   An inline callee runs on the caller's own stack and has nowhere to park, so the
   VM raises the catchable `{:inline_apply_suspended, {m, f, a}}` and this returns
-  `{:error, :inline_apply_suspended}`. The contract is that the fault is NAMED
-  and CATCHABLE -- not a deadlock, not an opaque kill.
+  `{:error, :inline_apply_suspended}` instead of blocking the scheduler.
   """
   def score_suspending(_token), do: :erlang.nif_error(:nif_not_loaded)
 end

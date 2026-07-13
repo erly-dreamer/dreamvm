@@ -1,82 +1,18 @@
-//! Tokenboard -- the v0.8 acceptance demo's seam proofs on one node
-//! (`docs/rust-interop/09-acceptance.md`, elements 1 and 3).
+//! Exercises NIF-shaped dispatch, dirty CPU work, and cancellation through the
+//! Tokenboard LiveView.
 //!
-//! Drives the `/tokenboard` LiveView over the real wire (no browser) against a
-//! real `dreamvm` daemon serving the acceptance Phoenix app, exactly as
-//! `liveview_wire.rs` does: dead render -> scrape the signed session/static ->
-//! WS upgrade -> `phx_join` -> `phx-click` events -> assert the reply.
+//! The test starts a real DREAM daemon, performs the disconnected render,
+//! upgrades to a LiveView WebSocket, joins the view, and drives click events.
+//! `ExTokenize` has an ordinary `load_nif/2` wrapper whose callable bodies come
+//! from the linked `dreamvm-tokenboard` crate. A successful tokenization checks
+//! both module loading and native dispatch.
 //!
-//! ## What is proven, and why each assertion is load-bearing
+//! The large-document path checks that work appears in the blocking-pool count
+//! while the LiveView remains responsive. Killing the worker must return the
+//! count to its baseline and increment the native cancellation counter. Native
+//! cancellation is cooperative and is observed at 64 KiB chunk boundaries.
 //!
-//! **Element 1 -- the ported NIF package (`ex_tokenize`).**
-//! `ExTokenize`'s Elixir source is byte-identical to what stock BEAM would run:
-//! an `@on_load` calling `:erlang.load_nif/2` and function bodies that are
-//! nothing but `:erlang.nif_error/1` stubs. The first call proves the complete
-//! load and dispatch transaction:
-//!
-//!   1. **The wrapper loads first.** Every `ExTokenize.f/N` is a `#[bif]`, and
-//!      the loader resolves a cross-module call to a BIF-backed MFA into a
-//!      direct `BifRef` when it lowers the caller. Dispatch still autoloads
-//!      `ex_tokenize.beam`. Its `@on_load`
-//!      calls `load_nif/2`; DREAM's registered interception answers `ok`, so
-//!      the module commits before the call continues.
-//!   2. **The MFA dispatches natively.** The Elixir stub raises `nif_error`, so
-//!      a token list can only
-//!      come from the Rust body in `dreamvm-tokenboard`. There is no path by
-//!      which this assertion passes with the native half absent -- which is the
-//!      property that makes it a seam proof rather than a smoke test.
-//!   3. **The load is observable.** Element 7 asserts that `code:is_loaded/1`
-//!      sees the wrapper and that the code server recorded the interception
-//!      (`tokenboard_observability.rs`). There is no explicit `ensure_loaded`
-//!      in the application to make those assertions pass.
-//!
-//! The sample deliberately contains `parseHTTPResponse`, which the **1.2** rule
-//! leaves as ONE token. Stage 3 rolls the crate to 1.3, which splits camelCase;
-//! pinning the 1.2 output here is what gives that roll something visible to
-//! change.
-//!
-//! **Element 3 -- dirty-CPU offload + cooperative cancellation.**
-//! `ExTokenize.term_frequency/1` is `schedule = "dirty_cpu"`, so a large
-//! document is tokenized on the blocking pool rather than on a scheduler
-//! thread. The proof is three-part, and the middle part is the one that matters:
-//!
-//!   1. `dreamvm:blocking_pool_info/0` shows an additional active blocking-pool
-//!      closure while the job runs. Async socket and TLS traps do not contribute
-//!      to this count; the test still uses a before/after delta so unrelated
-//!      blocking work elsewhere in the node cannot make it flaky.
-//!   2. **The LiveView answers that poll AT ALL.** The poll is a round trip over
-//!      the same socket the job was started from, serviced by the scheduler
-//!      while a multi-megabyte tokenization is in flight. Had the native body
-//!      run on the scheduler thread, this click would have stalled behind it and
-//!      the test would time out. Responsiveness under load is not a nicety here;
-//!      it IS the evidence that the offload happened.
-//!   3. Killing the worker frees the pool thread (`in_flight` returns to its
-//!      baseline) AND the native reports that it abandoned the document --
-//!      `term_frequency/1` hands back the atom `:cancelled` instead of a map,
-//!      which nothing else in the system produces. That is the anti-vacuity
-//!      check: without it, a job that merely FINISHED would pass the beat.
-//!      Cancellation is COOPERATIVE -- the kill drops the trap future, which
-//!      drops the `CancelOnDrop` guard, which flips the token; the native body
-//!      notices at its next 64 KiB chunk boundary and bails. A native that never
-//!      polled would run to completion regardless.
-//!
-//! ## Not proven here (see the lane report)
-//!
-//! Elements 2, 4, 5 and 6 -- the native gen_server pool manager, both gen_call
-//! physics, the Env-armed timer, and the typed-import rungs -- are NOT in this
-//! file, because they are not reachable from a `dreamvm` daemon on the landed
-//! tree. Those substrates exist only on the Rust embedding API
-//! (`SchedulerRuntime` / `Node`), which builds its own `Scheduler` in-process and is a
-//! different VM instance from the daemon that serves Phoenix. The daemon never
-//! installs a native host, exposes no native-spawn BIF, and hands no `#[bif]` an
-//! `Env`. Asserting them here would have required building those seams, which is
-//! VM work, not demo construction.
-//!
-//! ## Gating
-//!
-//! `#![cfg(acceptance)]`, like every other test in this crate. Run via
-//! `just acceptance` (builds the release binary, sets `RUSTFLAGS=--cfg
-//! acceptance`).
+//! Run with `just acceptance-test tokenboard_seams`.
 #![cfg(acceptance)]
 
 use std::time::Duration;
@@ -266,7 +202,7 @@ fn tokenboard_ported_nif_package_and_dirty_offload_with_cancellation() {
         );
 
         // ==================================================================
-        // ELEMENT 1: the ported NIF package tokenizes through the native half.
+        // The NIF-shaped package tokenizes through its linked Rust body.
         // ==================================================================
         let reply = click(&mut ws, join_ref, &topic, "5", "tokenize_sample").await;
         eprintln!("tokenboard: tokenize reply = {reply}");
@@ -289,7 +225,7 @@ fn tokenboard_ported_nif_package_and_dirty_offload_with_cancellation() {
         }
 
         // THE version-sensitive assertion. Under 1.2 a camelCase identifier is
-        // ONE token. When Stage 3 rolls the crate to 1.3 this is what changes:
+        // one token under the whitespace-only rule:
         // `parseHTTPResponse` becomes `parse` / `HTTP` / `Response`.
         assert!(
             reply.contains("\"parseHTTPResponse\""),
@@ -302,7 +238,7 @@ fn tokenboard_ported_nif_package_and_dirty_offload_with_cancellation() {
         );
 
         // ==================================================================
-        // ELEMENT 3: dirty-CPU offload + cooperative cancellation.
+        // Dirty CPU offload and cooperative cancellation.
         // ==================================================================
 
         // Take a baseline rather than assuming the whole node is otherwise idle.
@@ -395,8 +331,7 @@ fn tokenboard_ported_nif_package_and_dirty_offload_with_cancellation() {
         // that the kill propagated all the way into the running native body:
         // trap future dropped -> CancelOnDrop dropped -> token flipped ->
         // ex_tokenize checkpointed and abandoned the document. A `"map"` here
-        // would mean the job simply completed and the whole cancellation beat
-        // was vacuous.
+        // would mean the job simply completed before cancellation was observed.
         let status = click(&mut ws, join_ref, &topic, "11", "job_status").await;
         eprintln!("tokenboard: post-cancel job status = {status}");
         assert!(
@@ -406,7 +341,7 @@ fn tokenboard_ported_nif_package_and_dirty_offload_with_cancellation() {
              inside the native body itself, so it is the only signal that survives the \
              caller being killed -- and without it, `in_flight` returning to baseline is \
              equally consistent with the job having simply FINISHED, which would make the \
-             whole cancellation beat vacuous. A 0 here means the kill never reached the \
+             cancellation check inconclusive. A 0 here means the kill never reached the \
              running native. got: {status}"
         );
         assert!(

@@ -1,7 +1,5 @@
 //! Rust implementations for the Tokenboard example's `ex_tokenize` package.
 //!
-//! ## What this crate is
-//!
 //! `ex_tokenize` has the ordinary shape of a Hex package: an Elixir wrapper
 //! module that can also run on stock BEAM (an `@on_load` that calls
 //! `:erlang.load_nif/2`, and function bodies that are nothing but
@@ -13,9 +11,9 @@
 //! The wrapper does not need a DREAM-specific branch. It lives at
 //! `acceptance/phoenix_app/lib/ex_tokenize.ex`.
 //!
-//! ## How the interception works (two independent halves)
+//! ## How dispatch works
 //!
-//! 1. **The `load_nif/2` fake-ok.** `ex_tokenize`'s `@on_load` calls
+//! 1. **The `load_nif/2` request.** `ex_tokenize`'s `@on_load` calls
 //!    `:erlang.load_nif(".../ex_tokenize", 0)`. DREAM has no `.so` to load, so
 //!    the [`dreamvm_code_server::register_nif_interception`] declaration below
 //!    tells the interpreter to answer `ok` for this library. Without it, `@on_load`
@@ -29,7 +27,7 @@
 //!    LiveView calls `ExTokenize.tokenize/1` the native body runs and the
 //!    `nif_error` stub in the wrapper is never reached.
 //!
-//! ## Why the heavy entries are `dirty_cpu`
+//! ## Scheduling and cancellation
 //!
 //! Tokenizing a multi-megabyte document is unbounded CPU work: run it on a
 //! scheduler thread and every other BEAM process on that scheduler stalls.
@@ -41,18 +39,8 @@
 //! Cancellation is cooperative. Killing the caller drops the trap future,
 //! which drops the `CancelOnDrop` guard and flips the
 //! token. A closure that never looks at its token still runs to completion. So
-//! both heavy bodies check `token.is_cancelled()` at a chunk boundary every
-//! [`CANCEL_CHECK_BYTES`] bytes of input consumed. That is the entire contract.
-//!
-//! ## Versioned behavior
-//!
-//! `ex_tokenize` **1.2** splits tokens on ASCII whitespace and nothing else.
-//! Version **1.3** additionally splits `camelCase` boundaries, so
-//! `"parseHTTPResponse"` tokenizes to one token under 1.2 and
-//! three under 1.3. The rule is deliberately visible in the dashboard's own
-//! output, so the mixed-version window during a rolling restart is something
-//! the demo displays rather than hiding in a log. [`version`] reports which rule
-//! a node is carrying.
+//! both heavy bodies check `token.is_cancelled()` after every
+//! [`CANCEL_CHECK_BYTES`] bytes of input.
 
 use dreamvm_bif_macro::bif;
 use dreamvm_error::Exception;
@@ -84,8 +72,7 @@ pub use dispatch::{BIF_REGISTRY, BifEntry};
 pub use doc_watcher::{DocWatcher, WatchCall, WatchReply};
 pub use pool_manager::{IDLE_TIMEOUT_MS, PoolCall, PoolManager, PoolReply};
 
-/// The tokenization rule this build carries. Stage 3 rolls it to `"1.3.0"`
-/// together with the camelCase split in [`split_tokens`].
+/// The tokenization rule this build carries.
 pub const VERSION: &str = "1.2.0";
 
 /// Input bytes consumed between cancel-token checks.
@@ -96,16 +83,13 @@ pub const VERSION: &str = "1.2.0";
 /// per 64 KiB and does not show up in the throughput numbers.
 pub const CANCEL_CHECK_BYTES: usize = 64 * 1024;
 
-/// How many tokenization bodies have ABANDONED a document after seeing their
-/// cancel token flip. The demo's instrumentation, and the acceptance test's
-/// only honest proof that cancellation reached the running native.
+/// How many tokenization bodies stopped after observing cancellation.
 ///
-/// It has to be counted HERE, inside the closure, because the cancelled body's
+/// It is counted inside the closure because the cancelled body's
 /// return value never reaches BEAM: killing the caller abandons the trap, so the
 /// process resumes with the interrupt's own `{error, closed}` rather than
-/// anything the closure produced. The pool thread being freed is visible from
-/// the outside; WHY it was freed -- bailed early vs ran to completion -- is not.
-/// This counter is that missing bit.
+/// anything the closure produced. An idle pool thread does not distinguish
+/// early cancellation from ordinary completion; this counter does.
 static CANCELLED_JOBS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Split `doc` into tokens under the **1.2** rule: ASCII whitespace is the only
@@ -170,7 +154,7 @@ fn tokenize(doc: Bytes, token: CancelToken) -> Result<Term, Exception> {
 
 /// `ExTokenize.term_frequency/1` -- token -> occurrence count, case-folded.
 ///
-/// The demo's LARGE-document path. It is the honest shape for a heavy
+/// The example's large-document path. It is suitable for a heavy
 /// tokenizer job: compute scales with the document, but the RESULT is small (a
 /// map of distinct terms), so a multi-megabyte request does not also mint
 /// millions of terms on the caller's heap. This is the call the demo kills
@@ -208,8 +192,7 @@ fn term_frequency(doc: Bytes, token: CancelToken) -> Result<Term, Exception> {
 
 /// `ExTokenize.version/0` -- the tokenization rule this node carries.
 ///
-/// Cheap and bounded, so it is a regular BIF. Stage 3's rolling restart reads
-/// it per node to show the mixed-version window.
+/// Cheap and bounded, so it is a regular BIF.
 #[bif(module = "Elixir.ExTokenize", name = "version", arity = 0, cost = 1)]
 fn version() -> Term {
     Term::binary(VERSION.as_bytes().to_vec())
@@ -237,7 +220,7 @@ fn cancelled_jobs() -> Term {
 ///
 /// In practice BEAM never sees it: killing the caller abandons the trap, so the
 /// process resumes with `{error, closed}` from the interrupt instead. The body
-/// still has to hand back a term, and returning something honest costs nothing.
+/// still has to hand back a term, so it returns `cancelled`.
 fn cancelled() -> Term {
     Term::atom(erly_symbols::Atom::from_utf8(b"cancelled").expect("static atom"))
 }
@@ -285,9 +268,7 @@ mod tests {
         );
     }
 
-    /// The rule Stage 3's 1.3 roll will CHANGE: under 1.2 a camelCase
-    /// identifier is one token. Pinning it here means the roll has something to
-    /// visibly break.
+    /// Under the 1.2 rule, a camelCase identifier is one token.
     #[test]
     fn the_1_2_rule_leaves_camel_case_as_one_token() {
         let token = CancelToken::never();
@@ -324,8 +305,7 @@ mod tests {
         );
     }
 
-    /// ...and the flip side, which is the honest half of the contract: a
-    /// document SMALLER than one chunk has no boundary, so it runs to
+    /// A document smaller than one chunk has no cancellation boundary, so it runs to
     /// completion even under a cancelled token. Cooperative, as documented.
     #[test]
     fn a_sub_chunk_document_completes_even_when_cancelled() {

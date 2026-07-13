@@ -1,19 +1,9 @@
-//! Tokenboard -- acceptance ELEMENT 2: a Rust gen_server, supervised from the
-//! Elixir tree, called with a plain `GenServer.call` from LiveView
-//! (`docs/rust-interop/09-acceptance.md`).
+//! Exercises an Elixir-supervised Rust gen server through the Tokenboard
+//! LiveView.
 //!
-//! Drives the real `/tokenboard` LiveView over the real wire (no browser)
-//! against a real `dreamvm` daemon serving the acceptance Phoenix app, exactly
-//! as `liveview_wire.rs` and `tokenboard_seams.rs` do.
-//!
-//! ## What is proven, and why each assertion is load-bearing
-//!
-//! `:pool_manager` is a Rust `TypedGenServer` (`dreamvm-tokenboard`). It reaches
-//! this daemon by the same route a third-party native crate does: the crate is
-//! linked into the binary at the assembly layer, and its
-//! `register_native_typed_gen_server!` submits the child type into the link-time
-//! registry that `dreamvm:spawn_native/2,3` reads. The Elixir app then starts it
-//! as an ORDINARY MFA child spec (`DreamAcceptance.Application`):
+//! `:pool_manager` is a Rust `TypedGenServer` registered by the linked
+//! `dreamvm-tokenboard` crate. The Elixir application starts it with an ordinary
+//! MFA child spec:
 //!
 //! ```elixir
 //! %{id: :pool_manager,
@@ -21,47 +11,18 @@
 //!   restart: :permanent}
 //! ```
 //!
-//! **1. The Elixir side cannot tell it is Rust.** Every call below is a plain
-//! `GenServer.call(:pool_manager, ...)` in `TokenboardLive`. No shim, no wrapper,
-//! no `DreamVM.*` module. That is the design law (`README`: "an Elixir
-//! `GenServer.call` cannot tell the target is Rust"), and it is the reason this
-//! test asserts through the LiveView rather than through a `dreamvm:*` BIF.
-//!
-//! A subtlety worth naming, because it is the thing most likely to have broken:
-//! a default `GenServer.call/2` (5s timeout) does NOT send a bare monitor ref.
+//! Calls use `GenServer.call/2`, including its finite-timeout alias reply form.
+//! A default `GenServer.call/2` does not send a bare monitor ref.
 //! OTP's `gen:do_call/4` reserves that for the local-`infinity` clause; with a
 //! finite timeout it resolves the name to a pid and takes the ALIAS clause,
 //! sending `{'$gen_call', {self(), [alias|Mref]}, Request}` and expecting a
-//! reply tagged `{[alias|Mref], Reply}` (`lib/stdlib/src/gen.erl:233-281`). So
-//! every reply this test reads is proof that DREAM's native gen_server home
-//! parses the improper-list alias tag AND routes the reply back through the
-//! alias. Calling with `:infinity` would have quietly dodged that path -- and
-//! would have made the demo pass while every real Elixir caller timed out.
+//! reply tagged `{[alias|Mref], Reply}` (`lib/stdlib/src/gen.erl:233-281`).
 //!
-//! **2. The init argument crosses the boundary.** The `2` in the child spec is
-//! the manager's admission capacity. It is written in Elixir, flows through
-//! `start_link` into the Rust `init/1`, and is read back out below.
+//! The assertions cover the Elixir-provided capacity, admission and refusal,
+//! and supervisor restart. After the process is killed, both its registered pid
+//! and its Rust-side incarnation counter must change.
 //!
-//! **3. The service is an admission GATE, not a readout.** `start_job` will not
-//! spawn a tokenizer unless the Rust service replies `{:reserved, _}`, and the
-//! service refuses with `:at_capacity` once its two slots are taken. Elixir's
-//! control flow is decided by Rust. A test that only read counters off the
-//! service would pass just as happily with the service stubbed out; this one
-//! cannot.
-//!
-//! **4. The supervision is real.** Killing the native pid must make the ELIXIR
-//! supervisor stand a fresh one back up -- which requires the exit signal to
-//! cross from the Rust process to a BEAM supervisor over the ordinary link
-//! fabric. The restart is proven two ways, and the second is the one that
-//! matters: the registered pid CHANGES, and the `incarnation` counter (bumped
-//! inside the Rust `init`) goes 1 -> 2. Only the second distinguishes a genuine
-//! restart from the same process re-registering, and only it proves `init` ran
-//! again rather than a stale process being handed back.
-//!
-//! ## Gating
-//!
-//! `#![cfg(acceptance)]`, like every other test in this crate. Run via
-//! `just acceptance`.
+//! Run with `just acceptance-test tokenboard_native_gen_server`.
 #![cfg(acceptance)]
 
 use std::time::Duration;
@@ -270,7 +231,7 @@ fn rust_gen_server_supervised_from_elixir_answers_plain_gen_server_calls_and_res
         );
 
         // ==================================================================
-        // BEAT 1: a plain GenServer.call reaches the Rust service, and the
+        // A plain GenServer.call reaches the Rust service, and the
         // Elixir child spec's init argument reached its `init/1`.
         // ==================================================================
         let stats = click(&mut ws, join_ref, &topic, "5", "pool_stats").await;
@@ -280,7 +241,7 @@ fn rust_gen_server_supervised_from_elixir_answers_plain_gen_server_calls_and_res
             scrape_int(&stats, "capacity"),
             2,
             "pool: the capacity must be the `2` the ELIXIR child spec passed as \
-             spawn_native's init argument -- proof that a value configured in Elixir \
+             spawn_native's init argument, showing that a value configured in Elixir \
              crossed start_link into a Rust init/1. got: {stats}"
         );
         assert_eq!(
@@ -302,7 +263,7 @@ fn rust_gen_server_supervised_from_elixir_answers_plain_gen_server_calls_and_res
         eprintln!("pool: the Rust gen_server is registered as {first_pid}");
 
         // ==================================================================
-        // BEAT 2: the service is an admission GATE. Rust decides whether the
+        // The service is an admission gate. Rust decides whether the
         // Elixir side gets to run.
         // ==================================================================
         let r1 = click(&mut ws, join_ref, &topic, "6", "pool_reserve").await;
@@ -324,14 +285,13 @@ fn rust_gen_server_supervised_from_elixir_answers_plain_gen_server_calls_and_res
         assert!(
             !scrape_bool(&r3, "admitted"),
             "pool: the THIRD reservation must be REFUSED -- the Rust service is at its \
-             capacity of 2. This is the assertion that makes element 2 load-bearing: \
+             capacity of 2. Elixir must honor the Rust service's refusal: \
              the Elixir side's control flow is decided by a Rust reply, so a stubbed-out \
              or absent service cannot pass it. got: {r3}"
         );
 
         // ...and the refusal is enforced where it counts: `start_job` will not
-        // spawn a tokenizer while the manager is full. Element 3's machinery is
-        // now gated on element 2's service.
+        // spawn a tokenizer while the manager is full.
         let refused = click_with(
             &mut ws,
             join_ref,
@@ -348,7 +308,7 @@ fn rust_gen_server_supervised_from_elixir_answers_plain_gen_server_calls_and_res
         );
 
         // ==================================================================
-        // BEAT 3: the supervision is real. Kill the native process and watch the
+        // Kill the native process and wait for the
         // ELIXIR supervisor stand a fresh one back up.
         // ==================================================================
         let killed = click(&mut ws, join_ref, &topic, "10", "pool_kill").await;
@@ -381,11 +341,11 @@ fn rust_gen_server_supervised_from_elixir_answers_plain_gen_server_calls_and_res
         );
 
         // ==================================================================
-        // BEAT 4: the restart is GENUINE -- `init` ran again on a fresh service.
+        // The restart must run `init` again on a fresh service.
         //
         // A changed pid alone is weak evidence (it is also what a re-registration
         // would look like). The incarnation counter is bumped INSIDE the Rust
-        // `init`, so 1 -> 2 is direct proof that the supervisor constructed a new
+        // `init`, so 1 -> 2 shows that the supervisor constructed a new
         // native service rather than handing back a survivor, and that its state
         // is fresh rather than carried over.
         // ==================================================================

@@ -128,6 +128,7 @@ acceptance-fixtures:
     cd acceptance/phoenix_app && mise exec -- mix local.hex --force --if-missing
     cd acceptance/phoenix_app && mise exec -- mix local.rebar --force --if-missing
     cd acceptance/phoenix_app && mise exec -- mix deps.get
+    cd acceptance/phoenix_app && mise exec -- mix hex.audit
     # Force-recompile every dep before the app so each dep's
     # `_build/<env>/lib/<app>/priv` symlink is (re)created. LiveDashboard's
     # `controllers/assets.ex` does a compile-time `File.read!` of

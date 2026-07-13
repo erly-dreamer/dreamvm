@@ -1215,6 +1215,7 @@ dependencies = [
 name = "dreamvm-bif-macro"
 version = "0.6.0"
 dependencies = [
+ "proc-macro-crate",
  "proc-macro2",
  "quote",
  "syn",

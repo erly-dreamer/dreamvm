@@ -1,96 +1,35 @@
 defmodule DreamAcceptanceWeb.TokenboardLive do
   @moduledoc """
-  Tokenboard -- the v0.8 acceptance demo's front (`docs/rust-interop/09-acceptance.md`).
+  LiveView interface for the Tokenboard Rust interop example.
 
-  A dashboard over a document-tokenizing pipeline whose tokenizer is the
-  `ex_tokenize` ported NIF package. Throwaway-quality by design: the artifact is
-  the passing test (`crates/dreamvm-acceptance/tests/tokenboard_seams.rs`), not a
-  product.
+  The page drives a document tokenizer implemented in Rust and exposes the
+  runtime state used by the acceptance tests. It demonstrates several ways
+  Elixir and Rust code can cooperate:
 
-  ## The seams this page makes load-bearing
+    * `ExTokenize` uses an ordinary NIF-shaped Elixir wrapper whose bodies are
+      linked into the DREAM executable.
+    * `:pool_manager` is a Rust gen server supervised by the Elixir application
+      and called with `GenServer.call/2`.
+    * large tokenization jobs run on the blocking pool and observe cooperative
+      cancellation.
+    * `:doc_watcher` is a supervised Rust fiber that receives the same ordinary
+      gen-server calls.
+    * native code calls the live `DreamAcceptance.Rules` Elixir policy through
+      typed imports.
+    * the page renders native process, resource, blocking-pool, code-loading,
+      and assembly information reported by the running VM.
 
-  **Element 1 -- the ported NIF package.** Every token on this page comes from
-  `ExTokenize`, whose Elixir source is byte-identical to what would run on stock
-  BEAM (`@on_load` + `:erlang.nif_error/1` stubs) and whose Rust half is
-  compiled into the VM. `@sample` deliberately contains a camelCase identifier,
-  because that is the token the 1.2 -> 1.3 crate roll changes its mind about.
-
-  **Element 3 -- dirty-CPU offload + cancellation.** "Start job" spawns a
-  process that tokenizes a multi-megabyte document. `ExTokenize.term_frequency/1`
-  is a dirty-CPU native, so that work lands on the blocking pool rather than a
-  scheduler thread.
-
-  Two things follow, and the acceptance test asserts both:
-
-    * **This page stays responsive while the job runs.** Polling the pool
-      mid-job round-trips over the same LiveView socket the job was started
-      from. If the tokenizer ran on the scheduler, that click would stall behind
-      it. Responsiveness under load is not decoration here -- it IS the proof
-      that the offload happened.
-    * **Cancelling frees the pool thread.** "Cancel job" kills the worker.
-      DREAM drops the trap future, which drops the cancel guard, which flips the
-      worker's token; the tokenizer notices at its next 64 KiB chunk boundary
-      and bails. `dreamvm:blocking_pool_info/0` reports the real in-flight count
-      falling back to zero.
-
-  Cancellation is COOPERATIVE, and the demo says so rather than implying magic:
-  the native body polls a token at chunk boundaries. A native that never polled
-  would run to completion no matter who killed it.
-
-  **Element 2 -- a Rust gen_server supervised from the Elixir tree.**
-  `:pool_manager` is written in Rust. Every call to it on this page is a plain
-  `GenServer.call/2`, and nothing in this module knows or could tell that the
-  process on the other end is not an Elixir `GenServer` -- which is the design
-  law the element exists to prove.
-
-  It is an ADMISSION GATE, not a readout: `start_job` must get a `{:reserved,
-  _}` from the Rust service before it spawns a tokenizer, and the service
-  answers `:at_capacity` once its capacity (supplied by the Elixir child spec,
-  see `DreamAcceptance.Application`) is taken. Delete the Rust service and this
-  page stops being able to start jobs at all. A panel that merely displayed
-  Rust-supplied numbers would be decoration; a gate that decides whether Elixir
-  code runs is a seam.
-
-  "Kill pool" kills the native process so the acceptance test can watch the
-  Elixir supervisor stand a fresh one back up. The proof that the restart is
-  real -- rather than a re-registration of the same process -- is the
-  incarnation counter in `:stats`, which the Rust service bumps in its `init`.
-
-  **Element 7 -- the observability panel.** `dreamvm:native_info/0,1`,
-  `dreamvm:resource_info/0` and `dreamvm:build_info/0` are rendered live. Every
-  value comes from the running VM, including the same native tier used by the
-  rest of this page: the `:pool_manager` gen_server of element 2 appears in
-  `native_info`'s enumeration, and `ex_tokenize` (element 1) appears in its
-  `nif_interceptions` list.
-
-  The panel reports unknown values as unknown rather than inventing a number
-  (`docs/rust-interop/08-observability.md`):
-
-    * `rust_memory => unknown` -- there is no per-process system-heap
-      attribution.
-    * `resources => []` -- resource ownership is not attributed per-process
-      (the node-wide counts are `resource_info/0`'s).
-
-  It also checks facts that the generated runtime does know:
-
-    * `pool_size => 512` -- the generated daemon owns and configures its Tokio
-      blocking pool, so it can report the real ceiling.
-    * `generated => true` with a manifest hash -- the acceptance daemon comes
-      from `dreamvm build`, so the panel can identify its assembly inputs.
-
-  [`honest/1`](`honest/1`) preserves those sentinels, and the acceptance test
-  checks the rendered result.
+  Cancellation is cooperative: the tokenizer checks its cancellation token at
+  64 KiB chunk boundaries. Killing a caller cannot stop native work that never
+  checks its token.
   """
 
   use Phoenix.LiveView
 
-  # Deliberately contains `parseHTTPResponse`: under the 1.2 rule that is ONE
-  # token. The 1.3 roll splits camelCase, so this line is where the mixed-version
-  # window becomes visible on screen instead of in a log.
+  # `parseHTTPResponse` stays one token under the whitespace-only rule.
   @sample "the quick brown fox parseHTTPResponse jumps over the lazy dog"
 
-  # One repetition of the filler line. `:binary.copy/2` builds the big document
-  # at C speed, so generating it is not what the demo is timing.
+  # `:binary.copy/2` builds large inputs without an Elixir concatenation loop.
   @filler "the quick brown fox jumps over the lazy dog parseHTTPResponse "
 
   @impl true
@@ -101,9 +40,7 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
     # started it, this is where the page would die.
     {:stats, in_use, capacity, _admitted, incarnation} = GenServer.call(:pool_manager, :stats)
 
-    # Element 8: the SAME call shape, against a process on the FIBER tier -- a
-    # Rust coroutine, not a Rust gen_server. This line is deliberately
-    # indistinguishable from the one above it, because that is the whole claim.
+    # The fiber supports the same call shape as the native gen server above.
     {:stats, docs_seen, bytes_seen, sweeps, watch_incarnation} =
       GenServer.call(:doc_watcher, :stats)
 
@@ -123,15 +60,13 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
        pool_in_use: in_use,
        pool_capacity: capacity,
        pool_incarnation: incarnation,
-       # Element 7: the panel is populated on the DEAD render too, so a plain
-       # `GET /tokenboard` already carries the VM's own account of its native
-       # tier -- no WebSocket, no JS.
+       # Populate the panel during the disconnected render as well as LiveView
+       # updates, so a plain GET exposes the same runtime information.
        panel: native_panel()
      )}
   end
 
-  # Element 1: tokenize a small document through the NIF wrapper. The rendered
-  # token list is what the 1.2 -> 1.3 roll visibly changes.
+  # Tokenize a small document through the NIF wrapper.
   #
   # The handlers below reply with an explicit map as well as assigning, so the
   # acceptance test can assert on named JSON keys in the `phx_reply` instead of
@@ -146,13 +81,12 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
      assign(socket, tokens: tokens)}
   end
 
-  # Element 3: start a large tokenization job in a separate process.
-  #
-  # ...but ONLY if the Rust pool manager admits it (element 2). This is a plain
+  # Start a large tokenization job only if the Rust pool manager admits it.
+  # This is a plain
   # `GenServer.call/2` to a registered name; the fact that `:pool_manager` is a
   # Rust process is invisible here, and the reply is what decides whether any
   # Elixir code runs next. A refusal is not an error -- the manager is telling us
-  # its capacity is taken, and the honest thing is to not start the job.
+  # its capacity is taken, so no job is started.
   #
   # The work runs in a spawned worker, not in this LiveView, for the same reason
   # it would on stock BEAM: a LiveView that blocks is a LiveView that stops
@@ -206,9 +140,7 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
     end
   end
 
-  # ==================================================================
-  # ELEMENT 2: the Rust gen_server, called exactly like an Elixir one.
-  # ==================================================================
+  # The Rust gen server, called like an Elixir gen server.
 
   # Read the manager's counters. The tuple match is itself an assertion: a Rust
   # service replying with any other shape would raise MatchError right here.
@@ -229,20 +161,12 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
      }, assign(socket, pool_capacity: capacity, pool_incarnation: incarnation)}
   end
 
-  # ==================================================================
-  # ELEMENT 8 -- the fiber tier
-  # ==================================================================
+  # The native fiber.
 
   # Read the doc watcher's counters, and optionally hand it a document first.
   #
-  # `sweeps` is the load-bearing field. It is bumped by the fiber's own receive
-  # TIMEOUT, so it climbs only while the scheduler keeps resuming the coroutine
-  # over wall-clock time. A watcher that answered `:stats` but never swept would
-  # be a coroutine that runs exactly when poked and is dead in between -- and,
-  # historically, a boot-spawned fiber was worse than that: it pinned to the boot
-  # thread and was then resumed from the run-loop thread, which is why element 8
-  # was held back for a milestone. A climbing sweep count is that fix, observed
-  # from Elixir.
+  # `sweeps` is bumped by the fiber's receive timeout, so it climbs only while
+  # the scheduler keeps resuming the coroutine over wall-clock time.
   @impl true
   def handle_event("watch_stats", params, socket) do
     # `phx-value-*` attributes arrive as STRINGS from a real browser, so the
@@ -287,8 +211,7 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
   end
 
   # Kill the Rust process. The Elixir supervisor is linked to it (spawn_native is
-  # start_link-shaped), so this is the beat that proves the supervision is real:
-  # the tree must stand a fresh native service back up, unprompted.
+  # start_link-shaped), so the tree must start a fresh native service.
   @impl true
   def handle_event("pool_kill", _params, socket) do
     case Process.whereis(:pool_manager) do
@@ -302,15 +225,13 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
   end
 
   # Who is registered as :pool_manager right now? The test polls this after the
-  # kill: a DIFFERENT pid means the supervisor restarted the child.
+  # kill: a different pid means the supervisor restarted the child.
   @impl true
   def handle_event("pool_pid", _params, socket) do
     {:reply, %{"pid" => pool_pid()}, socket}
   end
 
-  # ==================================================================
-  # ELEMENT 6: typed imports -- the native hot path calls LIVE Elixir policy.
-  # ==================================================================
+  # Typed imports: the native hot path calls live Elixir policy.
 
   # `ExTokenize.score/1` tokenizes natively and then calls
   # `DreamAcceptance.Rules.weight/1` once per token through an
@@ -323,9 +244,8 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
     {:reply, %{"score" => ExTokenize.score(@sample)}, socket}
   end
 
-  # The R6 fault contract, fired rather than described. The imported Elixir body
-  # SUSPENDS (blocks in a receive), and an inline callee runs on the caller's own
-  # stack with nowhere to park -- so the VM must raise the catchable, NAMED
+  # The imported Elixir body blocks in a receive. An inline callee runs on the
+  # caller's own stack with nowhere to park, so the VM raises the catchable
   # `inline_apply_suspended` rather than deadlocking a scheduler or killing the
   # caller with an opaque reason.
   @impl true
@@ -336,15 +256,12 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
     end
   end
 
-  # ==================================================================
-  # ELEMENT 4(b): the in-scheduler specialist -- a native gen_call over the
-  # NATIVE AWAIT seam.
-  # ==================================================================
+  # A scheduler-bound native gen-server call using mailbox await.
 
-  # `ExTokenize.config_fetch/2` is a native BIF that runs ON the scheduler
+  # `ExTokenize.config_fetch/2` is a native BIF that runs on the scheduler
   # thread. It sends OTP's local-infinity `$gen_call` envelope to
-  # `:config_server` -- an ORDINARY Elixir GenServer, which has no idea its
-  # caller is Rust -- and then parks THIS process on its mailbox watching the
+  # `:config_server`, an ordinary Elixir GenServer, and then parks this process
+  # on its mailbox watching the
   # correlation ref, with a deadline. The VM resumes us with the matched reply
   # (`{:ok, {ref, value}}`) or `:timeout`.
   #
@@ -358,7 +275,7 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
   #     that pretends the shape is prettier than it is.
   #
   #   * `"black_hole"` is a key the config server accepts and never answers, so
-  #     the DEADLINE arm of the seam is exercised by an honest never-reply rather
+  #     the deadline is exercised by a request that never receives a reply rather
   #     than by killing the server (which would prove the monitor's DOWN instead).
   @impl true
   def handle_event("config_fetch", %{"key" => key, "ms" => ms}, socket) do
@@ -402,18 +319,16 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
     end
   end
 
-  # ==================================================================
-  # ELEMENT 5: timers both ways -- one wheel underneath.
-  # ==================================================================
+  # Timers armed from both sides of the boundary.
 
-  # Arm a reap timer FROM RUST. `ExTokenize.arm_reap/2` is a native body holding
+  # Arm a reap timer from Rust. `ExTokenize.arm_reap/2` is a native body holding
   # an `Env`; it calls the VM's own `send_after` verb, so `:reap` reaches the
   # (also Rust) pool manager's mailbox off the ordinary BEAM timer wheel. Nothing
   # on this page owns a timer, and no Rust thread is sleeping anywhere.
   #
   # The manager reclaims the leaked slot when it fires, and arms its OWN
   # receive-timeout on the way out -- `{noreply, State, Timeout}` in the
-  # erly-core, the other direction of the same element. Both are observable
+  # erly-core. Both timer paths are observable
   # through `:timers` below, and each counter only moves when a timer FIRES.
   @impl true
   def handle_event("arm_reap", %{"ms" => ms}, socket) do
@@ -443,9 +358,7 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
     {:reply, %{"in_flight" => in_flight}, assign(socket, in_flight: in_flight)}
   end
 
-  # ==================================================================
-  # ELEMENT 7: the observability panel.
-  # ==================================================================
+  # Runtime observability panel.
 
   # Re-read the VM's native tier. Every click re-runs the BIFs, so the panel is
   # LIVE state and not a boot-time snapshot -- which is what the acceptance test
@@ -457,9 +370,7 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
     {:reply, panel, assign(socket, panel: panel)}
   end
 
-  # Did the job finish on its own, or did we kill it mid-flight? The acceptance
-  # test needs to tell those apart: a cancellation proof that silently passes
-  # because the job had already completed would be proving nothing.
+  # Distinguish a completed job from one killed while native work was active.
   #
   # `distinct` is only ever set by the `:job_done` message, which a killed
   # worker never sends. So `distinct == 0` after a cancel is the evidence that
@@ -482,7 +393,7 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
   #                    resumed with the interrupt's own `{:error, :closed}` and
   #                    never saw what the native returned.
   #
-  # Which is why the cancellation proof reads `ExTokenize.cancelled_jobs/0`
+  # The test therefore also reads `ExTokenize.cancelled_jobs/0`
   # instead: the counter is bumped INSIDE the native body when it observes its
   # token, so it survives the caller being killed.
   @impl true
@@ -512,7 +423,7 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
     <div id="tb-pool-capacity">{@pool_capacity}</div>
     <div id="tb-pool-incarnation">{@pool_incarnation}</div>
 
-    <h2>fiber tier (element 8, experimental)</h2>
+    <h2>native fiber (experimental)</h2>
     <div id="tb-watch-docs">{@watch_docs}</div>
     <div id="tb-watch-bytes">{@watch_bytes}</div>
     <div id="tb-watch-sweeps">{@watch_sweeps}</div>
@@ -554,9 +465,7 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
     """
   end
 
-  # ==================================================================
-  # ELEMENT 7: reading the VM's own account of its native tier.
-  # ==================================================================
+  # Read the VM's native process and resource information.
 
   # The whole panel, read fresh out of the running VM.
   #
@@ -573,7 +482,7 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
   #     type, node-wide.
   #   * `build_info/0` -- what native crates this binary was assembled from.
   #
-  # ...plus `blocking_pool_info/0`, which element 3 already leans on.
+  # The panel also uses `blocking_pool_info/0`.
   defp native_panel do
     {natives, cont} = :dreamvm.native_info()
     pool = Process.whereis(:pool_manager)
@@ -600,13 +509,13 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
         end),
       "build" => %{
         "generated" => Map.fetch!(build, :generated),
-        "manifest_sha256" => honest(Map.fetch!(build, :manifest_sha256)),
-        "lockfile_sha256" => honest(Map.fetch!(build, :lockfile_sha256)),
-        "natives" => Enum.map(Map.fetch!(build, :natives), &honest_native_crate/1)
+        "manifest_sha256" => display_value(Map.fetch!(build, :manifest_sha256)),
+        "lockfile_sha256" => display_value(Map.fetch!(build, :lockfile_sha256)),
+        "natives" => Enum.map(Map.fetch!(build, :natives), &native_crate_panel/1)
       },
       "in_flight" => Map.fetch!(pool_info, :in_flight),
-      "pool_size" => honest(Map.fetch!(pool_info, :pool_size)),
-      # Element 1's wrapper module, as the VM sees it. `DreamAcceptance.Application`
+      "pool_size" => display_value(Map.fetch!(pool_info, :pool_size)),
+      # The wrapper module as the VM sees it. `DreamAcceptance.Application`
       # loads it at boot precisely so its `@on_load` -- and therefore the
       # `load_nif/2` fake-ok -- actually runs; this cell is where the panel says
       # whether that happened, and it is what makes `nif_interceptions` non-empty.
@@ -620,20 +529,20 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
   defp lens_panel(lens) do
     %{
       "present" => true,
-      "type" => honest(Map.fetch!(lens, :type)),
-      "home" => honest(Map.fetch!(lens, :home)),
-      "crate" => honest_crate(Map.fetch!(lens, :crate)),
+      "type" => display_value(Map.fetch!(lens, :type)),
+      "home" => display_value(Map.fetch!(lens, :home)),
+      "crate" => crate_panel(Map.fetch!(lens, :crate)),
       # THE sentinel. `unknown` is not `0`, and the panel must not round it to
       # one: DREAM does not attribute system-heap bytes per process, and saying
       # "0 bytes of Rust memory" would be a fabrication with a plausible face.
-      "rust_memory" => honest(Map.fetch!(lens, :rust_memory)),
-      "pending" => honest(Map.fetch!(lens, :pending)),
+      "rust_memory" => display_value(Map.fetch!(lens, :rust_memory)),
+      "pending" => display_value(Map.fetch!(lens, :pending)),
       # Resource ownership is not attributed per process. Keep the VM's
       # `unknown` sentinel instead of presenting the missing measurement as an
       # empty collection.
-      "resources" => honest(Map.fetch!(lens, :resources)),
+      "resources" => display_value(Map.fetch!(lens, :resources)),
       "dangling_imports" => length(Map.fetch!(lens, :dangling_imports)),
-      # The panel's tie back to element 1: `ex_tokenize`'s `load_nif` was
+      # `ex_tokenize`'s `load_nif` was
       # intercepted at load, and the VM remembers that it was.
       "nif_interceptions" => Enum.map(Map.fetch!(lens, :nif_interceptions), &to_string/1)
     }
@@ -642,23 +551,20 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
   # `crate => #{name => B, version => B}` for a known tier, or the atom
   # `unknown` for a native type the VM does not recognise -- which the panel
   # shows as `unknown` rather than guessing a crate name.
-  defp honest_crate(%{name: name, version: version}), do: %{"name" => name, "version" => version}
-  defp honest_crate(:unknown), do: %{"name" => "unknown", "version" => "unknown"}
+  defp crate_panel(%{name: name, version: version}), do: %{"name" => name, "version" => version}
+  defp crate_panel(:unknown), do: %{"name" => "unknown", "version" => "unknown"}
 
-  defp honest_native_crate(%{name: name, source: source}),
+  defp native_crate_panel(%{name: name, source: source}),
     do: %{"name" => to_string(name), "source" => to_string(source)}
 
-  # The honesty rule, in one function.
-  #
   # A `dreamvm:*` introspection value is either a real number the VM tracks or a
   # marked sentinel atom (`unknown` / `undefined`) standing in for a number it
-  # does NOT track. `honest/1` renders the sentinel as its own name, so the panel
+  # does not track. `display_value/1` renders the sentinel as its own name, so the panel
   # can never quietly show a plausible-looking figure where the VM has no answer.
-  # That is the design law of `08-observability.md`, and it is what the
-  # acceptance test asserts on the rendered page.
-  defp honest(v) when is_integer(v), do: Integer.to_string(v)
-  defp honest(v) when is_binary(v), do: v
-  defp honest(v) when is_atom(v), do: Atom.to_string(v)
+  # The acceptance test checks those values on the rendered page.
+  defp display_value(v) when is_integer(v), do: Integer.to_string(v)
+  defp display_value(v) when is_binary(v), do: v
+  defp display_value(v) when is_atom(v), do: Atom.to_string(v)
 
   # The registered native process, as a string the wire can carry. `nil` while a
   # restart is in flight, which is a real state the test has to be able to see.
@@ -677,7 +583,7 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
 
   # `:cancelled` is the atom ex_tokenize's native body returns when it notices
   # its cancel token at a chunk boundary. Nothing else produces it, which is
-  # what makes it usable as proof.
+  # makes it distinguishable from an ordinary completion.
   defp result_tag(freq) when is_map(freq), do: "map"
   defp result_tag(:cancelled), do: "cancelled"
   defp result_tag(_), do: "other"

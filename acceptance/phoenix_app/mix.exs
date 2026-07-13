@@ -1,19 +1,15 @@
 defmodule DreamAcceptance.MixProject do
   use Mix.Project
 
-  # The DREAM v0.5 acceptance application: a small Phoenix LiveView app that
-  # the 3-node acceptance harness (G1) boots across a DREAM cluster.
+  # A small Phoenix LiveView application used by DREAM's single-node and
+  # clustered integration tests.
   #
-  # Provisioning is out of VCS per ADR 0010: this `mix.exs` + the `lib/*.ex`
-  # source is committed; the compiled `_build/.../lib/*/ebin` tree is
-  # gitignored and produced by `just acceptance-fixtures`
-  # (`mix deps.get && mix compile`). The acceptance harness points DREAM's
-  # code path at the mise OTP/Elixir `lib/*/ebin` dirs plus this app's
-  # built `ebin`.
+  # Compiled `_build/.../lib/*/ebin` trees are gitignored and produced by
+  # `just acceptance-fixtures`. The harness adds the pinned OTP and Elixir
+  # installations plus these application trees to DREAM's code path.
   #
   # Versions track `mise.toml` (OTP 29.0.1, Elixir 1.20.0-rc.6-otp-29). A
-  # dependency or toolchain bump is a deliberate change with a fixture regen,
-  # never a silent drift (ADR 0008).
+  # Update `mix.lock` and rebuild the fixture when either toolchain changes.
 
   def project do
     [
@@ -37,8 +33,7 @@ defmodule DreamAcceptance.MixProject do
     ]
   end
 
-  # Phoenix + PubSub + Presence are the v0.5 headline. Presence ships inside
-  # the `:phoenix` package (Phoenix.Presence), so it needs no extra dep.
+  # Presence ships inside the `:phoenix` package, so it needs no extra dependency.
   # Pins are intentionally loose (`~>`); the committed `mix.lock` pins exactly
   # (regenerate it and re-commit via `just acceptance-fixtures` on a bump).
   defp deps do
@@ -49,7 +44,7 @@ defmodule DreamAcceptance.MixProject do
       {:jason, "~> 1.4"},
       {:bandit, "~> 1.5"},
       # Observability: LiveDashboard drives the os_mon-backed OS-data page over
-      # HTTP (the v0.6 observability headline). It pulls telemetry_metrics; the
+      # HTTP. It pulls telemetry_metrics; the
       # OS-data page reads cpu_sup/memsup/disksup, served natively by
       # dreamvm-bif-os-mon. See acceptance/tests/live_dashboard_os_data.rs.
       {:phoenix_live_dashboard, "~> 0.8"},

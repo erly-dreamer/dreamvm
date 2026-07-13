@@ -1,22 +1,14 @@
-//! Tokenboard -- acceptance ELEMENT 4(b): a native gen_call round trip over the
-//! NATIVE AWAIT seam (`docs/rust-interop/09-acceptance.md`, `04-messaging.md`).
-//!
-//! This is the seam's v0.8-GATING consumer. `NativeOutcome::AwaitMailbox` (A5) is
-//! the ONE new VM seam of the milestone, and 09's critical path says it gates
-//! because of THIS consumer -- the in-scheduler specialist -- not because of the
-//! (non-gating, experimental) fiber tier that also uses it. So this test is the
-//! seam doing real work, in a real daemon, driven from a real LiveView.
-//!
-//! ## The round trip, and what each leg proves
+//! Exercises a scheduler-bound native call that waits for an ordinary Elixir
+//! gen-server reply.
 //!
 //! `ExTokenize.config_fetch/2` (`dreamvm-tokenboard::config_cache`) is a
-//! `#[bif(wants_env = true)]` body running ON the scheduler thread:
+//! `#[bif(wants_env = true)]` body running on the scheduler thread:
 //!
 //! 1. It resolves `:config_server` through the `Env` and calls
 //!    `dreamvm_messaging::gen_call_send`, which monitors the server and emits
 //!    OTP's local-infinity plain-ref envelope
 //!    `{'$gen_call', {self(), Mref}, {:get, Key}}`.
-//! 2. It returns `NativeOutcome::AwaitMailbox`, parking the CALLING process
+//! 2. It returns `NativeOutcome::AwaitMailbox`, parking the calling process
 //!    (the LiveView) `TrapWaiting` on a ref-match with a deadline.
 //! 3. `DreamAcceptance.ConfigServer` -- a plain Elixir `GenServer` with no idea
 //!    its caller is Rust -- replies `{:reply, 8_388_608, state}`. OTP's `gen`
@@ -24,36 +16,21 @@
 //! 4. The slot-entry scan matches the ref and resumes the process with
 //!    `{ok, {Mref, 8388608}}`.
 //!
-//! The value assertion is the whole chain in one number: 8388608 exists ONLY in
-//! the Elixir config server's map. Reading it back through a native call proves
-//! the envelope was well-formed enough for OTP's own `gen_server` to accept
-//! (a malformed From is silently dropped, and the caller would hang), that the
-//! reply reached the parked process, and that the ref-match scan found it.
+//! The expected value exists only in the Elixir config server's map. Reading it
+//! back checks the request envelope, reply routing, and mailbox reference match.
 //!
 //! ## The deadline arm
 //!
-//! The second beat asks for `"black_hole"` -- a key the config server ACCEPTS
+//! The second request asks for `"black_hole"`, a key the config server accepts
 //! and never answers (`{:noreply, state}`, a legal OTP deferred reply that is
 //! simply never completed). The native's deadline must resolve it as `timeout`.
 //!
-//! That the server stays ALIVE while ignoring the call is the point: a timeout
-//! proven by killing the server would actually be proving the monitor's `DOWN`
-//! arm, not the deadline. Here nothing dies, nothing replies, and the wheel is
-//! the only thing that can un-park the process.
+//! The server remains alive while ignoring that request, which isolates the
+//! deadline path from monitor `DOWN` handling. Both cases require a LiveView
+//! reply frame with a specific payload, so a dropped envelope or stalled await
+//! fails within the test's bounded read timeout.
 //!
-//! ## What this test would catch
-//!
-//! A LiveView that never gets its reply frame -- i.e. a HANG, not a wrong value
-//! -- is the shape of every failure mode here (a dropped envelope, an unmatched
-//! ref, a deadline that never armed). That is why both beats assert on a
-//! RECEIVED reply frame with a specific payload, and why the black-hole beat has
-//! a bounded deadline: a seam that never resolved would fail as a timeout in the
-//! frame reader, which is exactly the honest signal.
-//!
-//! ## Gating
-//!
-//! `#![cfg(acceptance)]`. Run the full suite with `just acceptance`, or this
-//! binary alone with `just acceptance-test tokenboard_native_gen_call`.
+//! Run with `just acceptance-test tokenboard_native_gen_call`.
 #![cfg(acceptance)]
 
 use std::time::Duration;
@@ -213,7 +190,7 @@ fn an_in_scheduler_native_parks_on_the_await_seam_and_an_elixir_gen_server_answe
         );
 
         // ==================================================================
-        // BEAT 1: the round trip. A native BIF sends `$gen_call` and parks on the
+        // A native BIF sends `$gen_call` and parks on the
         // A5 await; an ordinary Elixir GenServer answers; the parked process
         // resumes with the reply.
         // ==================================================================
@@ -244,7 +221,7 @@ fn an_in_scheduler_native_parks_on_the_await_seam_and_an_elixir_gen_server_answe
         );
 
         // ==================================================================
-        // BEAT 2: the DEADLINE arm, from a JOB PROCESS. The config server ACCEPTS
+        // Exercise the deadline from a job process. The config server accepts
         // the black-hole call and never answers it -- it does not crash, it does
         // not exit, it simply says nothing. Only the wheel can un-park the caller.
         //
@@ -272,7 +249,7 @@ fn an_in_scheduler_native_parks_on_the_await_seam_and_an_elixir_gen_server_answe
         );
 
         // ==================================================================
-        // BEAT 3: the seam did not wedge anything. A second round trip after a
+        // A second round trip after a
         // timed-out one must still work -- a stranded `mailbox_await` state, or a
         // wheel entry left armed, would show up here as a call that never
         // resolves.

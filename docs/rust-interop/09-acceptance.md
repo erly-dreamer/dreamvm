@@ -1,82 +1,133 @@
-# Rust interop acceptance
+# Running the Rust interop acceptance example
 
-Rust interop is accepted when one hybrid application exercises the public Rust
-SDK and ordinary BEAM protocols through failure, restart, and upgrade. The
-Tokenboard application under `acceptance/phoenix_app/` is the shared test case.
-It has a Phoenix LiveView front end and Rust services linked into DREAM.
+Tokenboard is a Phoenix LiveView application backed by native Rust services.
+It shows BEAM code and Rust code sharing ordinary OTP protocols: Elixir
+supervises native processes, `GenServer.call/2` crosses the language boundary,
+Rust calls Elixir through typed imports, and native work uses DREAM's scheduler,
+mailboxes, timers, and observability surfaces.
 
-## Run the current suite
+The application source lives in [`acceptance/phoenix_app/`](../../acceptance/phoenix_app/).
+Its Rust services live in
+[`dreamvm-tokenboard`](../../crates/dreamvm-tokenboard/), and the executable is
+described by
+[`acceptance/tokenboard.dream.build.toml`](../../acceptance/tokenboard.dream.build.toml).
 
-Install the pinned Erlang and Elixir toolchains and build the Phoenix fixture
-once:
+## Prepare the fixture
+
+You need `mise`, the pinned Rust toolchain, and network access for the first
+dependency fetch. From the workspace root, run:
 
 ```console
 just acceptance-fixtures
 ```
 
-Then build DREAM and run the acceptance suite:
+This installs the Erlang, Elixir, and Gleam versions from `mise.toml`, installs
+Hex and rebar when needed, fetches and audits the locked Mix dependencies, and
+compiles the Phoenix application with `MIX_ENV=prod`. Re-run it after a
+toolchain or Mix dependency change. Ordinary source edits are recompiled by the
+acceptance recipes themselves.
 
-```console
-just acceptance
+The fixture command should finish with:
+
+```text
+Built acceptance app ebin under acceptance/phoenix_app/_build/
 ```
 
-The suite starts operating-system processes and binds EPMD and application
-ports, so it is separate from `just gate` and `just preflight`. Some acceptance
-harnesses currently report a skip when an external prerequisite is missing.
-Read the output: a skipped scenario is not release evidence.
+If it fails, fix the dependency or toolchain error before running the tests.
+The integration harness can print `SKIP` and return success when a required
+binary or compiled application tree is absent. A skipped test did not exercise
+the behavior.
 
-To iterate on one Tokenboard seam, use its test binary name:
+## Run one Tokenboard scenario
+
+During development, run the smallest relevant test binary:
 
 ```console
 just acceptance-test tokenboard_native_gen_server
 ```
 
-## Behavior under test
+The recipe builds a release DREAM distribution binary, uses `dreamvm build` to
+link `dreamvm-tokenboard` into an application-specific executable, recompiles
+the Phoenix source when necessary, and runs the selected test serially. An
+optional second argument filters the Rust test names:
 
-The current Tokenboard tests cover these seams:
+```console
+just acceptance-test tokenboard_native_gen_call timeout
+```
 
-| Behavior | Executable owner |
+Useful Tokenboard test binaries are:
+
+| Test binary | What it exercises |
 | --- | --- |
-| A ported NIF-shaped package runs through DREAM, including cancellable blocking work | [`tokenboard_seams.rs`](../../crates/dreamvm-acceptance/tests/tokenboard_seams.rs) |
-| An Elixir supervisor starts and restarts a Rust gen server reached with `GenServer.call` | [`tokenboard_native_gen_server.rs`](../../crates/dreamvm-acceptance/tests/tokenboard_native_gen_server.rs) |
-| In-scheduler Rust waits for an ordinary Elixir gen server reply and handles timeout | [`tokenboard_native_gen_call.rs`](../../crates/dreamvm-acceptance/tests/tokenboard_native_gen_call.rs) |
-| A typed inline import calls live Elixir policy and rejects a suspending callee | [`tokenboard_imports.rs`](../../crates/dreamvm-acceptance/tests/tokenboard_imports.rs) |
-| Rust-armed and gen-server receive timers fire through the runtime timer path | [`tokenboard_timers.rs`](../../crates/dreamvm-acceptance/tests/tokenboard_timers.rs) |
-| The LiveView panel renders native runtime and resource information | [`tokenboard_observability.rs`](../../crates/dreamvm-acceptance/tests/tokenboard_observability.rs) |
-| A supervised Rust fiber answers ordinary gen-server calls and resumes after yielding | [`tokenboard_fiber_tier.rs`](../../crates/dreamvm-acceptance/tests/tokenboard_fiber_tier.rs) |
+| `tokenboard_seams` | NIF-shaped Elixir wrapper dispatching to linked Rust, dirty CPU work, and cooperative cancellation |
+| `tokenboard_native_gen_server` | Elixir supervision and ordinary `GenServer.call/2` against a Rust gen server, including restart |
+| `tokenboard_native_gen_call` | A scheduler-bound native call waiting for an Elixir gen-server reply or deadline |
+| `tokenboard_imports` | A typed inline call from Rust into live Elixir policy and the error for a suspending inline callee |
+| `tokenboard_timers` | A timer armed from Rust and an OTP gen-server receive timeout using the VM timer path |
+| `tokenboard_observability` | Native process, resource, blocking-pool, code-loading, and assembly information rendered by LiveView |
+| `tokenboard_fiber_tier` | A supervised Rust fiber receiving ordinary gen-server calls and resuming after mailbox timeouts |
 
-These tests are behavior checks, not demonstrations of every planned API. The
-[issue register](known-issues.md) records current evidence; the durable
-[backlog](../process/backlog.md#1-the-interop-buildout) owns planned work.
+Each test starts a real DREAM daemon and drives `/tokenboard` through HTTPS and
+the LiveView WebSocket protocol. There is no browser dependency.
 
-## Release acceptance
+## Run the full acceptance suite
 
-The complete v0.8 release case must demonstrate:
+After the focused scenario passes, run:
 
-- one three-node hybrid application using the public `dreamvm-native` facade;
-- normal Erlang and Elixir calls to Rust services without a bridge-specific
-  protocol;
-- Rust calls into BEAM through typed imports and process messaging;
-- cancellation, process crash, supervisor restart, and node loss without
-  losing unrelated work;
-- distributed application takeover where the application relies on a
-  singleton;
-- a rolling native-code upgrade with the mixed-version window visible to the
-  operator;
-- accurate observability for the native process and resource surfaces used by
-  the application;
-- differential tests for BEAM-compatible behavior and regression checks for
-  the codec and interop boundary;
-- a buildable porting guide and external example projects using only public
-  dependencies.
+```console
+just acceptance
+```
 
-The current suite covers the individual Tokenboard seams and broader cluster
-behavior, but it does not yet prove the full three-node Tokenboard upgrade as
-one uninterrupted scenario. Missing prerequisites must also become failures in
-a strict release mode rather than skips. Those are release tasks, not claims
-this page treats as complete.
+This is broader than Tokenboard. It runs the Phoenix and Tokenboard cases,
+multi-node distribution checks, selected DREAM-versus-OTP differentials, and
+the ignored integration tests that must run serially. It builds release
+artifacts, starts operating-system processes, creates temporary TLS material,
+and binds local ports, so it is intentionally separate from `just gate` and
+`just preflight`.
 
-## Outside this acceptance case
+Read the complete output, not only the final exit status. Search for skipped
+scenarios with:
 
-WASM guests, virtual actors, deterministic simulation, and development-time
-native library reload are not part of the v0.8 interop acceptance case.
+```console
+just acceptance 2>&1 | tee acceptance.log
+rg 'SKIP' acceptance.log
+```
+
+No `SKIP` line should be present when using the suite as release validation.
+
+## What is assembled today
+
+The build manifest selects the `elixir` runtime profile and links the
+`dreamvm-tokenboard` Rust crate. The acceptance harness then adds OTP, Elixir,
+Phoenix dependencies, and `dream_acceptance` from filesystem `ebin` directories
+and starts the application through `[boot].start_apps`.
+
+That split is useful for fast source recompilation, but it means this example
+does not yet demonstrate a Phoenix application embedded in the same executable
+as its Rust code. Mixed-language assembly, development overlays, and the
+missing combined clean-copy case are tracked in the
+[interop issue register](known-issues.md) and
+[backlog](../process/backlog.md#1-the-interop-buildout).
+
+For a smaller example whose Mix application is embedded and run from a clean
+directory, see the
+[`supervised-counter` example](../../examples/supervised-counter/). For the
+complete assembly manifest, see
+[Building a mixed Rust and BEAM application](07-assembly.md).
+
+## Follow the code
+
+Start with these files when adapting the example:
+
+- [`ExTokenize`](../../acceptance/phoenix_app/lib/ex_tokenize.ex) is an ordinary
+  NIF-shaped Elixir wrapper. DREAM intercepts its `load_nif/2` request and
+  dispatches the declared functions to linked Rust bodies.
+- [`DreamAcceptance.Application`](../../acceptance/phoenix_app/lib/dream_acceptance/application.ex)
+  places Rust services in a normal Elixir supervision tree.
+- [`TokenboardLive`](../../acceptance/phoenix_app/lib/dream_acceptance_web/tokenboard_live.ex)
+  calls those services and renders their results.
+- [`dreamvm-tokenboard`](../../crates/dreamvm-tokenboard/src/lib.rs) contains the
+  native functions and service implementations.
+
+The [acceptance README](../../acceptance/README.md) describes the rest of the
+Phoenix fixture and how maintainers extend it.
