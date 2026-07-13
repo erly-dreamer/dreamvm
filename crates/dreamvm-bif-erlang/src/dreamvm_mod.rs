@@ -12,12 +12,12 @@
 //! `dreamvm:*`).
 
 use dreamvm_bif_traits::{EnvOps, NativeSpawnError};
-use dreamvm_error::{Exception, NativeOutcome};
+use dreamvm_error::{Exception, MailboxAwait, NativeOutcome};
 use dreamvm_process::ProcessTable;
 use dreamvm_resources::{
     ApplicationBuildInfo, NativeCrate, build_info, resource_info_all, resource_info_one,
 };
-use dreamvm_term::{Pid, Term};
+use dreamvm_term::{Pid, ReprView, Term};
 use erly_symbols::Atom;
 
 /// An untabled, content-addressed atom term from a first-party name. No interner
@@ -33,6 +33,96 @@ fn atom(name: &str) -> Term {
 /// hashes have no business in the atom table.
 fn binary(s: &str) -> Term {
     Term::binary(s.as_bytes().to_vec())
+}
+
+/// `dreamvm_native:get_state/1` -- inspect a native process without turning a
+/// busy diagnostic endpoint into a caller crash.
+///
+/// The request uses the same `{system, From, get_state}` protocol as
+/// `sys:get_state/1`. A successful `{ok, State}` reply returns `State`
+/// directly. A process that does not reply within five seconds returns
+/// `'$busy'`; a process that is already gone or exits while being inspected
+/// returns `undefined`.
+///
+/// The reply route is an OTP-style alias monitor. Finishing or timing out the
+/// call removes that alias, so a late reply is dropped instead of becoming an
+/// unrelated mailbox message.
+///
+/// stability: experimental
+#[dreamvm_bif_macro::bif(
+    module = "dreamvm_native",
+    name = "get_state",
+    arity = 1,
+    cost = 3,
+    wants_process = true
+)]
+pub fn bif_dreamvm_native_get_state_1(
+    caller: &Pid,
+    target: Term,
+    table: &mut ProcessTable,
+) -> Result<NativeOutcome, Exception> {
+    get_state(caller, target, Some(5_000), table)
+}
+
+/// `dreamvm_native:get_state/2` -- [`bif_dreamvm_native_get_state_1`] with an
+/// explicit timeout in milliseconds or `infinity`.
+///
+/// stability: experimental
+#[dreamvm_bif_macro::bif(
+    module = "dreamvm_native",
+    name = "get_state",
+    arity = 2,
+    cost = 3,
+    wants_process = true
+)]
+pub fn bif_dreamvm_native_get_state_2(
+    caller: &Pid,
+    target: Term,
+    timeout: Term,
+    table: &mut ProcessTable,
+) -> Result<NativeOutcome, Exception> {
+    let timeout = match timeout.view() {
+        ReprView::Int(milliseconds) if milliseconds >= 0 => Some(milliseconds as u64),
+        ReprView::Atom(value) if value.atom().as_str() == "infinity" => None,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    get_state(caller, target, timeout, table)
+}
+
+fn get_state(
+    caller: &Pid,
+    target: Term,
+    timeout: Option<u64>,
+    table: &mut ProcessTable,
+) -> Result<NativeOutcome, Exception> {
+    let target_pid = target
+        .as_pid()
+        .ok_or_else(Exception::badarg_no_interner)?
+        .inner()
+        .clone();
+    let monitor =
+        crate::process::monitor_setup(caller, atom("process"), target.clone(), None, table)?;
+    let ReprView::Ref(monitor) = monitor.view() else {
+        unreachable!("a process monitor always returns a reference")
+    };
+    let monitor = monitor.inner().clone();
+    let counter = dreamvm_term::next_ref_counter();
+    let (lo, hi) = dreamvm_term::ref_counter_words(counter);
+    let alias = erly_symbols::Ref::new(table.local_node().clone(), 0, &[lo, hi, 0])
+        .expect("a three-word alias ref is valid");
+    table.insert_alias(alias.clone(), caller.inner().clone());
+
+    let tag = Term::cons(
+        atom("alias"),
+        Term::reference(dreamvm_term::Ref::new(alias.clone())),
+    );
+    let from = Term::tuple2(Term::pid(caller.clone()), tag);
+    let envelope = Term::tuple(vec![atom("system"), from, atom("get_state")]);
+    let _ = table.deliver_send(caller.inner(), &target, &envelope, true);
+
+    Ok(NativeOutcome::AwaitMailbox(MailboxAwait::get_state(
+        alias, monitor, target_pid, timeout,
+    )))
 }
 
 /// `dreamvm:resource_info/0` -- a map `#{TypeName => LiveCount}` over every

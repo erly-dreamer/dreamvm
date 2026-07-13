@@ -131,6 +131,7 @@ impl SchedulerRuntime {
         let ingress_tx = scheduler.host_op_bounded_sender();
         let node = Node::new(
             scheduler.eval_handle(),
+            dreamvm_node_substrate::QueryHandle::new(scheduler.substrate_query_sender()),
             scheduler.spawn_child_sender(),
             ThreadTierPool::new(thread_ceiling),
         );

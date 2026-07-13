@@ -52,6 +52,55 @@ use std::sync::mpsc::{Sender, channel};
 
 use erly_symbols::{Atom, NodeName, Pid};
 
+/// A scheduler-owned introspection read could not be completed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum QueryError {
+    /// The scheduler stopped before it could accept or answer the query.
+    #[error("the VM stopped before it could answer the introspection query")]
+    SchedulerStopped,
+}
+
+/// Cloneable handle for authoritative reads from a running scheduler.
+///
+/// The scheduler owns its process table. This handle sends a query to that
+/// scheduler and waits for the answer, so callers never observe partially
+/// updated runtime state.
+#[derive(Clone, Debug)]
+pub struct QueryHandle {
+    tx: Sender<SubstrateQuery>,
+}
+
+impl QueryHandle {
+    /// Wrap a scheduler's query sender.
+    pub fn new(tx: Sender<SubstrateQuery>) -> Self {
+        Self { tx }
+    }
+
+    /// Read a process summary, or `None` if the process is no longer alive.
+    pub fn process_summary(
+        &self,
+        pid: &Pid,
+    ) -> Result<Option<dreamvm_bif_traits::ProcessSummary>, QueryError> {
+        let (reply, reply_rx) = channel();
+        self.tx
+            .send(SubstrateQuery::ProcessSummary {
+                pid: pid.clone(),
+                reply,
+            })
+            .map_err(|_| QueryError::SchedulerStopped)?;
+        reply_rx.recv().map_err(|_| QueryError::SchedulerStopped)
+    }
+
+    /// Read node-wide process memory totals.
+    pub fn memory(&self) -> Result<dreamvm_bif_traits::MemoryStats, QueryError> {
+        let (reply, reply_rx) = channel();
+        self.tx
+            .send(SubstrateQuery::Memory { reply })
+            .map_err(|_| QueryError::SchedulerStopped)?;
+        reply_rx.recv().map_err(|_| QueryError::SchedulerStopped)
+    }
+}
+
 /// Which ERTS break-menu state dump a [`SubstrateQuery::BreakInfo`] asks for.
 ///
 /// Each variant maps one-to-one onto a `do_break` info key

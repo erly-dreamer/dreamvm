@@ -618,6 +618,25 @@ pub struct MailboxAwait {
     /// A deadline arms a `DeliveryKind::AwaitTimeout` wheel entry; on expiry the
     /// await resolves with the atom `timeout` in `X[0]`.
     pub deadline_ms: Option<u64>,
+    /// How the runtime presents a match or timeout back to the native caller.
+    pub result: MailboxAwaitResult,
+}
+
+/// Result shaping for the runtime's small set of native mailbox protocols.
+#[derive(Debug, Clone)]
+pub enum MailboxAwaitResult {
+    /// Return `{ok, Message}` on a match and `timeout` at the deadline.
+    Raw,
+    /// Unwrap a `dreamvm_native:get_state` system reply and clean up its alias
+    /// monitor when the await finishes.
+    GetState {
+        /// The local alias used as the reply route.
+        alias: erly_symbols::Ref,
+        /// The separate process monitor used for target-death detection.
+        monitor: erly_symbols::Ref,
+        /// The process being inspected.
+        target: erly_symbols::Pid,
+    },
 }
 
 impl MailboxAwait {
@@ -630,6 +649,28 @@ impl MailboxAwait {
         Self {
             refs: refs.into_iter().collect(),
             deadline_ms,
+            result: MailboxAwaitResult::Raw,
+        }
+    }
+
+    /// Build the await used by `dreamvm_native:get_state`.
+    pub fn get_state(
+        alias: erly_symbols::Ref,
+        monitor: erly_symbols::Ref,
+        target: erly_symbols::Pid,
+        deadline_ms: Option<u64>,
+    ) -> Self {
+        Self {
+            refs: smallvec::smallvec![
+                dreamvm_term::Ref::new(alias.clone()),
+                dreamvm_term::Ref::new(monitor.clone()),
+            ],
+            deadline_ms,
+            result: MailboxAwaitResult::GetState {
+                alias,
+                monitor,
+                target,
+            },
         }
     }
 }

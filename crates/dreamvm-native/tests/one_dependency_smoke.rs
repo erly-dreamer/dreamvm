@@ -139,11 +139,10 @@ mod author_surface {
     // --- introspection: the typed BEAM-side reads (E3). The `Env` verbs
     //     (`registered` / `nodes` / `process_summary` / `memory`) are inherent
     //     methods on the already-named `Env`; here we name their typed results
-    //     and the typed ETS-info handle. ---
+    //     and their public read error. ---
     type NamesProcessSummary = ProcessSummary;
     type NamesMemoryStats = MemoryStats;
-    type NamesTypedTable<K, V> = TypedTable<K, V>;
-    type NamesTypedTableError = TypedTableError;
+    type NamesIntrospectionError = IntrospectionError;
 }
 
 // Low-level host integration remains complete, but requires an explicit import

@@ -734,13 +734,7 @@ fn render(verbs: &[BeamVerb], modules: &[SdkModule]) -> String {
     let _ = writeln!(s);
     let _ = writeln!(
         s,
-        "- **`dreamvm_native:get_state/1`** -- specified in `08-observability.md`\n\
-           and named by the SDK's `Inspect` docs, but NOT shipped: the transport\n\
-           landed (OTP `sys:get_state/1` already renders a native typed server's\n\
-           state) and only the `'$busy'`-softening client verb is owed. It is a\n\
-           named residual in `known-issues.md`, not a surface. Listing it here\n\
-           would be a fabrication.\n\
-         - **The `#[bif]` BIF surface at large** -- the OTP-shaped BIFs\n\
+        "- **The `#[bif]` BIF surface at large** -- the OTP-shaped BIFs\n\
            (`erlang:*`, `lists:*`, …) are DREAM answering OTP's surface, not\n\
            offering its own. That is what `docs/beam-compat-matrix.md` is for."
     );

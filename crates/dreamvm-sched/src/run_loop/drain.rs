@@ -4818,6 +4818,7 @@ impl Scheduler {
                         reply,
                         message,
                         token,
+                        ..
                     }) => {
                         dreamvm_bif_erlang::seq_trace::apply_native_receive_semantics(
                             &mut self.table,
@@ -4827,7 +4828,7 @@ impl Scheduler {
                         );
                         Some(Resume::Message(unwrap_ok_reply(reply)))
                     }
-                    Some(MailboxAwaitResolution::TimedOut) => Some(Resume::TimedOut),
+                    Some(MailboxAwaitResolution::TimedOut { .. }) => Some(Resume::TimedOut),
                     // StillWaiting (state re-installed by resolve) or a
                     // self-healed empty state: re-park.
                     _ => {
@@ -4857,6 +4858,7 @@ impl Scheduler {
                         reply,
                         message,
                         token,
+                        ..
                     }) => {
                         dreamvm_bif_erlang::seq_trace::apply_native_receive_semantics(
                             &mut self.table,
@@ -4880,7 +4882,7 @@ impl Scheduler {
                         );
                         Some(gen_call_reply_outcome(reply))
                     }
-                    Some(MailboxAwaitResolution::TimedOut) => {
+                    Some(MailboxAwaitResolution::TimedOut { .. }) => {
                         self.cleanup_fiber_gen_call_monitor(pid, &server, reply_ref, true, true);
                         Some(Resume::TimedOut)
                     }
@@ -4935,6 +4937,7 @@ impl Scheduler {
                     reply,
                     message,
                     token,
+                    ..
                 }) = resolution
                 {
                     dreamvm_bif_erlang::seq_trace::apply_native_receive_semantics(
@@ -5524,6 +5527,7 @@ impl Scheduler {
                     reply,
                     message,
                     token,
+                    spec,
                 } => {
                     dreamvm_bif_erlang::seq_trace::apply_native_receive_semantics(
                         &mut self.table,
@@ -5531,16 +5535,28 @@ impl Scheduler {
                         &message,
                         token,
                     );
+                    dreamvm_bif_erlang::process::cleanup_mailbox_await(pid, &spec, &mut self.table);
                     reply
                 }
-                dreamvm_process::MailboxAwaitResolution::TimedOut => atom(b"timeout"),
+                dreamvm_process::MailboxAwaitResolution::TimedOut { reply, spec } => {
+                    dreamvm_bif_erlang::process::cleanup_mailbox_await(pid, &spec, &mut self.table);
+                    reply
+                }
                 // StillWaiting (or a self-healed empty state): force-abandon.
                 // `resolve_mailbox_await` left the state installed on
                 // StillWaiting, so clear it here.
                 dreamvm_process::MailboxAwaitResolution::StillWaiting => {
-                    if let Some(proc) = self.table.get_mut(pid) {
-                        proc.mailbox_await = None;
+                    let spec = self.table.get_mut(pid).and_then(|proc| {
+                        let state = proc.mailbox_await.take();
                         proc.trap_wants_mailbox = false;
+                        state.map(|state| state.spec)
+                    });
+                    if let Some(spec) = spec {
+                        dreamvm_bif_erlang::process::cleanup_mailbox_await(
+                            pid,
+                            &spec,
+                            &mut self.table,
+                        );
                     }
                     atom(b"interrupted")
                 }

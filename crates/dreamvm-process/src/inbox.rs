@@ -96,7 +96,17 @@ fn mailbox_await_ref_match(term: &Term, refs: &[Ref]) -> bool {
         n if n >= 3 => 1,
         _ => return false,
     };
-    matches!(elems[pos].view(), ReprView::Ref(r) if refs.contains(r))
+    match elems[pos].view() {
+        ReprView::Ref(r) => refs.contains(r),
+        // OTP 24+ gen calls use `[alias | Ref]` as the reply tag. The alias
+        // itself is still the watched ref; the list head only tells the
+        // receiver how the route was established.
+        ReprView::Cons(head, tail) if matches!(head.view(), ReprView::Atom(a) if a.atom().as_str() == "alias") =>
+        {
+            matches!(tail.view(), ReprView::Ref(r) if refs.contains(r))
+        }
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -11491,6 +11491,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     reply,
                     message,
                     token,
+                    spec,
                 }) => {
                     // A watched match WINS over a concurrent exit (deliver the reply).
                     dreamvm_bif_erlang::seq_trace::apply_native_receive_semantics(
@@ -11502,16 +11503,28 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         &message,
                         token,
                     );
+                    dreamvm_bif_erlang::process::cleanup_mailbox_await(
+                        &fallback,
+                        &spec,
+                        self.proc_ctx
+                            .as_deref_mut()
+                            .expect("mailbox await requires a process context")
+                            .table,
+                    );
                     self.process.mailbox_await_parked = false;
                     self.process.x_regs[0] = reply;
                 }
-                Some(dreamvm_process::MailboxAwaitResolution::TimedOut) => {
-                    self.process.mailbox_await_parked = false;
-                    self.process.x_regs[0] = Term::atom(
-                        "timeout"
-                            .parse::<erly_symbols::Atom>()
-                            .expect("static atom"),
+                Some(dreamvm_process::MailboxAwaitResolution::TimedOut { reply, spec }) => {
+                    dreamvm_bif_erlang::process::cleanup_mailbox_await(
+                        &fallback,
+                        &spec,
+                        self.proc_ctx
+                            .as_deref_mut()
+                            .expect("mailbox await requires a process context")
+                            .table,
                     );
+                    self.process.mailbox_await_parked = false;
+                    self.process.x_regs[0] = reply;
                 }
                 Some(dreamvm_process::MailboxAwaitResolution::StillWaiting) if observable_exit => {
                     // Trap-exit survivor: the exit converted to a buffered message.
@@ -11519,13 +11532,24 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // the `{'EXIT', ..}` message stays buffered for the native code
                     // to drain. `resolve_mailbox_await` re-installed the state on
                     // StillWaiting, so clear it here.
-                    if let Some(proc) = self
+                    let spec = self
                         .proc_ctx
                         .as_deref_mut()
                         .and_then(|ctx| ctx.current_process_mut_or(&fallback))
-                    {
-                        proc.mailbox_await = None;
-                        proc.trap_wants_mailbox = false;
+                        .and_then(|proc| {
+                            let state = proc.mailbox_await.take();
+                            proc.trap_wants_mailbox = false;
+                            state.map(|state| state.spec)
+                        });
+                    if let Some(spec) = spec {
+                        dreamvm_bif_erlang::process::cleanup_mailbox_await(
+                            &fallback,
+                            &spec,
+                            self.proc_ctx
+                                .as_deref_mut()
+                                .expect("mailbox await requires a process context")
+                                .table,
+                        );
                     }
                     self.process.mailbox_await_parked = false;
                     self.process.x_regs[0] = Term::atom(

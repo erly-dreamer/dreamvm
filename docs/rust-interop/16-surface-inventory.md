@@ -24,7 +24,7 @@ SDK module that lands without a `stability:` tag fails the check.
 | `experimental` | Still growing. Expect the shape to move; pin a version if you depend on it. |
 | `internal` | VM plumbing, not an author surface. Reachable, but not for you -- the row names what to call instead. |
 
-## The BEAM-visible surface (11 verbs)
+## The BEAM-visible surface (13 verbs)
 
 First-party verbs, additive to OTP: pure-BEAM code never calls these, and
 no OTP analogue exists to differentially match (CLAUDE.md: extensions are
@@ -43,8 +43,10 @@ additive). Erlang-visible names are `dreamvm*` by the naming law.
 | `dreamvm:spawn_native/2` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm:spawn_native/3` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_dist:connect_node/1` | `internal` | `dreamvm-bif-erlang` |
+| `dreamvm_native:get_state/1` | `experimental` | `dreamvm-bif-erlang` |
+| `dreamvm_native:get_state/2` | `experimental` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface -- `dreamvm-native` (147 items, 12 modules)
+## The Rust SDK surface -- `dreamvm-native` (146 items, 12 modules)
 
 `dreamvm-native` assembles its author surface from re-exports, so the
 crate an item comes FROM is the subsystem that owns it. Doc-hidden
@@ -52,7 +54,7 @@ macro plumbing is not part of this inventory.
 
 **The prelude is exactly the union of the non-internal modules -- a checked
 law, not a convention.** `use dreamvm_native::prelude::*` names the
-113 ordinary author items below. Internal modules remain available
+112 ordinary author items below. Internal modules remain available
 through explicit imports. `cargo xtask surface-inventory` fails if either set
 drifts.
 
@@ -254,14 +256,13 @@ drifts.
 | `ResourceState` | `dreamvm-nif` |
 | `resource` | `dreamvm-nif-derive` |
 
-### `dreamvm_native::introspection` -- tier `experimental` (4 items)
+### `dreamvm_native::introspection` -- tier `experimental` (3 items)
 
 | Item | Owning subsystem |
 | --- | --- |
+| `IntrospectionError` | `dreamvm-host-runtime` |
 | `MemoryStats` | `dreamvm-bif-traits` |
 | `ProcessSummary` | `dreamvm-bif-traits` |
-| `TypedTable` | `dreamvm-host-runtime` |
-| `TypedTableError` | `dreamvm-host-runtime` |
 
 ## Enforcement
 
@@ -299,12 +300,6 @@ information honestly in the meantime.
 
 ## What this page deliberately does NOT list
 
-- **`dreamvm_native:get_state/1`** -- specified in `08-observability.md`
-and named by the SDK's `Inspect` docs, but NOT shipped: the transport
-landed (OTP `sys:get_state/1` already renders a native typed server's
-state) and only the `'$busy'`-softening client verb is owed. It is a
-named residual in `known-issues.md`, not a surface. Listing it here
-would be a fabrication.
 - **The `#[bif]` BIF surface at large** -- the OTP-shaped BIFs
 (`erlang:*`, `lists:*`, …) are DREAM answering OTP's surface, not
 offering its own. That is what `docs/beam-compat-matrix.md` is for.

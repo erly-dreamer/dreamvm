@@ -16,6 +16,7 @@
 //! `erly-genserver-core` dispatch.
 
 use std::time::Duration;
+use std::{path::PathBuf, process::Command, sync::Arc};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
@@ -23,6 +24,7 @@ use dreamvm_host_runtime::{
     HandleCall, NoMessage, SchedulerRuntime, TypedAction, TypedCallReply, TypedGenServer, calls,
     spawn_registered_typed_gen_server, spawn_typed_gen_server,
 };
+use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_messaging::Request;
 use dreamvm_nif::{Decode, Encode, Inspect, TermRef};
 use dreamvm_process::{ProcessStatus, RegName, SpawnOpts};
@@ -50,6 +52,53 @@ fn runtime() -> Runtime {
         .enable_all()
         .build()
         .expect("runtime builds")
+}
+
+struct TableLowerer<'a>(&'a AtomTable);
+
+impl AtomLowerer for TableLowerer<'_> {
+    fn lower_atom(&self, atom: &Atom) -> AtomIndex {
+        self.0.intern(atom.as_str()).expect("atom table cap")
+    }
+}
+
+fn load_get_state_probe(sched: &mut Scheduler) -> bool {
+    let Some(home) = std::env::var_os("HOME") else {
+        return false;
+    };
+    let erlc = PathBuf::from(home).join(".local/share/mise/installs/erlang/29.0.1/bin/erlc");
+    if !erlc.is_file() {
+        return false;
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "dreamvm-get-state-probe-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("create probe dir");
+    let source = dir.join("native_get_state_probe.erl");
+    std::fs::write(
+        &source,
+        "-module(native_get_state_probe).\n-export([get_state/1, busy/1]).\nget_state(Pid) -> dreamvm_native:get_state(Pid).\nbusy(Pid) -> dreamvm_native:get_state(Pid, 10).\n",
+    )
+    .expect("write probe");
+    let status = Command::new(erlc)
+        .arg("-o")
+        .arg(&dir)
+        .arg(&source)
+        .status()
+        .expect("run erlc");
+    assert!(status.success(), "compile get_state probe");
+    let bytes = std::fs::read(dir.join("native_get_state_probe.beam")).expect("read probe");
+    let repr = dreamvm_loader::parse_beam(&bytes).expect("parse probe");
+    let module: DreamModule =
+        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower probe");
+    sched.register_module(Arc::new(module));
+    let _ = std::fs::remove_dir_all(dir);
+    true
 }
 
 // ===========================================================================
@@ -556,4 +605,101 @@ fn sys_get_state_returns_the_inspect_rendered_state() {
     );
 
     drop(rt);
+}
+
+/// The DREAM wrapper uses the same real system-message transport, but returns
+/// the state directly so application diagnostics do not need to unpack the
+/// internal `{ok, State}` acknowledgement.
+#[test]
+fn dreamvm_native_get_state_returns_the_rendered_state() {
+    let rt = runtime();
+    let bifs = BifTable::new();
+    assert!(
+        dreamvm_bif_erlang::process::ProcessBifTable::new()
+            .lookup("dreamvm_native", "get_state", 1)
+            .is_some()
+    );
+    let mut sched = Scheduler::with_node(AtomTable::default(), bifs, Some(NODE));
+    if !load_get_state_probe(&mut sched) {
+        eprintln!("skip: pinned erlc not installed");
+        return;
+    }
+
+    let pid = spawn_typed_gen_server(
+        &mut sched,
+        atom("session"),
+        Session {
+            state: SessionState {
+                hits: 3,
+                token: 999,
+            },
+        },
+        rt.handle(),
+    )
+    .expect("spawn session");
+
+    let vm = SchedulerRuntime::spawn_with_handle(sched, rt.handle().clone());
+    let process = vm.node().bind_pid(pid);
+    let state: dreamvm_nif::OwnedTerm = vm
+        .node()
+        .eval_blocking("native_get_state_probe", "get_state", &[process])
+        .expect("get_state succeeds");
+    let raw = state.borrow().raw();
+    let ReprView::Map(map) = raw.view() else {
+        panic!("expected rendered state map, got {:?}", raw.view())
+    };
+    let field = |name: &str| {
+        map.as_slice()
+            .iter()
+            .find(|(key, _)| {
+                matches!(key.view(), ReprView::Atom(atom) if atom.atom().as_str() == name)
+            })
+            .map(|(_, value)| value.clone())
+            .unwrap_or_else(|| panic!("missing {name}"))
+    };
+    assert_eq!(field("hits"), DreamTerm::from(3_i64));
+    assert!(matches!(field("token").view(), ReprView::Atom(a) if a.atom().as_str() == "$redacted"));
+}
+
+#[test]
+fn dreamvm_native_get_state_softens_timeout_to_busy() {
+    let rt = runtime();
+    let bifs = BifTable::new();
+    let mut sched = Scheduler::with_node(AtomTable::default(), bifs, Some(NODE));
+    if !load_get_state_probe(&mut sched) {
+        eprintln!("skip: pinned erlc not installed");
+        return;
+    }
+    let silent = sched.process_table_mut().spawn(SpawnOpts::default());
+    let vm = SchedulerRuntime::spawn_with_handle(sched, rt.handle().clone());
+    let process = vm.node().bind_pid(silent);
+
+    let result: Atom = vm
+        .node()
+        .eval_blocking("native_get_state_probe", "busy", &[process])
+        .expect("timeout is a value, not an exception");
+    assert_eq!(result.as_str(), "$busy");
+}
+
+#[test]
+fn dreamvm_native_get_state_returns_undefined_for_a_dead_process() {
+    let rt = runtime();
+    let bifs = BifTable::new();
+    let mut sched = Scheduler::with_node(AtomTable::default(), bifs, Some(NODE));
+    if !load_get_state_probe(&mut sched) {
+        eprintln!("skip: pinned erlc not installed");
+        return;
+    }
+    let dead = sched.process_table_mut().spawn(SpawnOpts::default());
+    sched
+        .process_table_mut()
+        .exit_process(&dead, dreamvm_process::ExitReason::Normal);
+    let vm = SchedulerRuntime::spawn_with_handle(sched, rt.handle().clone());
+    let process = vm.node().bind_pid(dead);
+
+    let result: Atom = vm
+        .node()
+        .eval_blocking("native_get_state_probe", "get_state", &[process])
+        .expect("a dead process is a soft result");
+    assert_eq!(result.as_str(), "undefined");
 }

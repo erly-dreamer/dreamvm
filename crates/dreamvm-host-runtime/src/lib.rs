@@ -183,8 +183,8 @@ pub use embed::{
 };
 pub use net_kernel_host::{NetKernelHostInbound, SupervisedNetKernelHost, install_net_kernel_host};
 pub use node::{
-    CallError, EvalError, IntoNodeDest, Node, NodeDest, NodeDestError, ProcessHandle, ProcessHome,
-    ResolveError, SendError, SpawnError, SpawnProcessError,
+    CallError, EvalError, IntoNodeDest, IntrospectionError, Node, NodeDest, NodeDestError,
+    ProcessHandle, ProcessHome, ResolveError, SendError, SpawnError, SpawnProcessError,
 };
 // v0.8 D1/D2: the async + thread process tiers (Home 3 / Home 4). A native
 // closure that IS a pid, waiting on its mailbox off the VM's suspend seam.

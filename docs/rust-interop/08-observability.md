@@ -198,13 +198,23 @@ Rendering happens in the service task, where the state lives.
 From BEAM code:
 
 ```erlang
-#{count := Count, access_token := '$redacted'} = sys:get_state(CounterPid).
+#{count := Count, access_token := '$redacted'} =
+    dreamvm_native:get_state(CounterPid).
 ```
 
 If a typed service does not opt in through `inspect_state`, its state is
-`'$opaque'`. `sys:get_state/1` keeps OTP's failure behavior, including exiting
-the caller on timeout or a missing process. The planned
-`dreamvm_native:get_state/1` wrapper with a `'$busy'` result is not shipped.
+`'$opaque'`. The wrapper uses the same system-message transport as
+`sys:get_state/1`, but is friendlier to diagnostic callers:
+
+- a reply returns the state directly;
+- no reply within five seconds returns `'$busy'`;
+- a process that is gone, or exits during the query, returns `undefined`.
+
+Use `dreamvm_native:get_state(Pid, Timeout)` to supply a non-negative timeout
+in milliseconds or `infinity`. Invalid arguments raise `badarg`. The call uses
+a short-lived reply alias, so a reply that arrives after a timeout is dropped
+instead of being left in the caller's mailbox. `sys:get_state/1` remains
+available when OTP's exit-on-timeout behavior is desired.
 
 ## Trace messages across the boundary
 
@@ -265,11 +275,24 @@ let lens: OwnedTerm = node
     .await?;
 ```
 
-The facade exports `ProcessSummary` and `MemoryStats` value types, but `Node`
-does not yet expose direct typed readers for them. It also exports `TypedTable`,
-whose registry-backed constructors are not currently reachable through the
-one-dependency application facade. These gaps are tracked in the [interop issue
-register](known-issues.md).
+For common reads, stay in typed Rust:
+
+```rust
+let Some(summary) = process.summary()? else {
+    // The process exited before the scheduler handled the query.
+    return Ok(());
+};
+
+println!("mailbox depth: {}", summary.message_queue_len);
+
+let memory = node.memory_stats()?;
+println!("process heap words: {}", memory.total_heap_words);
+```
+
+These methods ask the owning scheduler for a point-in-time value. A process
+handle from another VM returns `IntrospectionError::ForeignProcessHandle`.
+The memory totals cover VM-managed process heaps and mailboxes, not Rust
+allocations, ETS storage, or binary carriers.
 
 For how Rust panics and BEAM exits appear to linked processes and monitors, see
 [Failures, exits, and cancellation](05-lifecycle.md).

@@ -144,31 +144,6 @@ implementations for `Node` and `EnvImportHost`, and the import boot/reload tests
 Owner: native import facade and host-runtime configuration in the
 [interop backlog](../process/backlog.md#1-the-interop-buildout).
 
-### `dreamvm_native:get_state/1` has no client wrapper
-
-OTP `sys:get_state/1` can inspect a typed native gen_server today. The planned
-DREAM wrapper, which returns `'$busy'` instead of exiting on timeout, still
-needs a trapping client request and timeout path. It is not part of the shipped
-surface.
-
-Evidence: the omission is enforced by the generated surface inventory. Owner:
-native observability in the
-[interop backlog](../process/backlog.md#1-the-interop-buildout).
-
-### Rust introspection types have no application-facing readers
-
-`dreamvm-native` exports `ProcessSummary` and `MemoryStats`, but the direct
-read methods live on component-level `Env` and `DreamSubstrateTx` types. The
-application-facing `Node` has no corresponding methods. `TypedTable` is also
-exported, but its constructors require the ETS registry and options types, and
-`Dream` and `Node` do not provide an application-facing registry handle.
-
-An application can query the BEAM functions through `Node::eval`, but it
-cannot use these typed exports through the one-dependency facade.
-
-Owner: native facade and host-runtime introspection in the
-[interop backlog](../process/backlog.md#1-the-interop-buildout).
-
 ## Test and runtime sharp edges
 
 ### Native process homes lack a shared end-to-end performance rig

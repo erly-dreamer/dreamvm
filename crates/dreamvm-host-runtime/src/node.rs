@@ -36,7 +36,7 @@ use dreamvm_nif::{
     BeamException, ConvError, Decode, Encode, ExceptionClass, OwnedTerm, TermBuilder, TermRef,
     encode_owned_to_term, encode_to_term,
 };
-use dreamvm_node_substrate::{EvalDispatchError, EvalHandle, SendDest};
+use dreamvm_node_substrate::{EvalDispatchError, EvalHandle, QueryError, QueryHandle, SendDest};
 use dreamvm_process::CompletionSender;
 use dreamvm_sched::{ChildSpawnError, Scheduler, SpawnChildFactory, SpawnChildRequest};
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
@@ -102,6 +102,7 @@ impl std::error::Error for EvalError {
 #[derive(Clone)]
 pub struct Node {
     eval: EvalHandle,
+    query: QueryHandle,
     spawn_child: StdSender<SpawnChildRequest>,
     thread_pool: Arc<ThreadTierPool>,
 }
@@ -118,6 +119,17 @@ pub struct ProcessHandle {
     pid: Pid,
 }
 
+/// Why an application-facing runtime-state read could not be completed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum IntrospectionError {
+    /// The process handle belongs to a different VM.
+    #[error("process handle belongs to another VM")]
+    ForeignProcessHandle,
+    /// The VM stopped before its scheduler could answer.
+    #[error(transparent)]
+    SchedulerStopped(#[from] QueryError),
+}
+
 impl ProcessHandle {
     /// Borrow the canonical BEAM pid carried by this handle.
     pub fn pid(&self) -> &Pid {
@@ -127,6 +139,15 @@ impl ProcessHandle {
     /// Consume the handle and return its canonical BEAM pid.
     pub fn into_pid(self) -> Pid {
         self.pid
+    }
+
+    /// Read this process's current BEAM-visible state.
+    ///
+    /// Returns `Ok(None)` when the process is no longer alive.
+    pub fn summary(
+        &self,
+    ) -> Result<Option<dreamvm_bif_traits::ProcessSummary>, IntrospectionError> {
+        self.node.process_summary(self)
     }
 
     /// Call this process and decode its typed reply.
@@ -273,14 +294,40 @@ impl Node {
     /// [`ThreadTierPool`](crate::ThreadTierPool).
     pub fn new(
         eval: EvalHandle,
+        query: QueryHandle,
         spawn_child: StdSender<SpawnChildRequest>,
         thread_pool: Arc<ThreadTierPool>,
     ) -> Self {
         Self {
             eval,
+            query,
             spawn_child,
             thread_pool,
         }
+    }
+
+    /// Read one process's current BEAM-visible state.
+    ///
+    /// The handle must belong to this VM. `Ok(None)` means the process exited
+    /// before the scheduler handled the query.
+    pub fn process_summary(
+        &self,
+        process: &ProcessHandle,
+    ) -> Result<Option<dreamvm_bif_traits::ProcessSummary>, IntrospectionError> {
+        if !process.belongs_to(self) {
+            return Err(IntrospectionError::ForeignProcessHandle);
+        }
+        self.query
+            .process_summary(process.pid())
+            .map_err(IntrospectionError::from)
+    }
+
+    /// Read node-wide process memory totals.
+    ///
+    /// These totals cover VM-managed process heaps and mailbox lengths. They do
+    /// not include Rust allocations, ETS storage, or binary carrier memory.
+    pub fn memory_stats(&self) -> Result<dreamvm_bif_traits::MemoryStats, IntrospectionError> {
+        self.query.memory().map_err(IntrospectionError::from)
     }
 
     /// Explicitly bind a canonical pid to this VM's off-VM address space.

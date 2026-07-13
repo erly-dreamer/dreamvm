@@ -391,23 +391,18 @@ pub mod resources {
 }
 
 pub mod introspection {
-    //! Candidate typed views of BEAM runtime state.
+    //! Typed views of BEAM runtime state.
     //!
-    //! **Stability: experimental.** These values are used by runtime
-    //! integration, but the application facade is not complete.
+    //! **Stability: experimental.** Field sets and names may still change.
     //!
     //! [`ProcessSummary`] and [`MemoryStats`] describe scheduler-owned state.
-    //! The lower-level runtime can read them directly or through its substrate
-    //! query channel. [`TypedTable::size`] and [`TypedTable::memory_words`]
-    //! expose the corresponding ETS measurements.
-    //!
-    //! `Node` does not yet expose direct readers for the summary types, and
-    //! applications cannot obtain the registry needed to construct a
-    //! [`TypedTable`] through this facade. Use `Node::eval` with the BEAM
-    //! introspection functions until that API is complete. Rust-owned heap
-    //! memory is not included in these values.
+    //! [`ProcessHandle::summary`](crate::process::ProcessHandle::summary) reads
+    //! one process. [`Node::memory_stats`](crate::process::Node::memory_stats)
+    //! reads process-tier totals for the VM. Both ask the scheduler for a
+    //! point-in-time value; neither exposes scheduler-owned tables directly.
+    //! Rust-owned heap memory is not included.
     pub use dreamvm_bif_traits::{MemoryStats, ProcessSummary};
-    pub use dreamvm_host_runtime::{TypedTable, TypedTableError};
+    pub use dreamvm_host_runtime::IntrospectionError;
 }
 
 /// The curated author prelude: `use dreamvm_native::prelude::*;`.
@@ -440,7 +435,7 @@ pub mod prelude {
     pub use crate::env::{BifEnv, CanSuspend, Env, IsSuspendable, NoSuspend, Pole};
     pub use crate::imports::{ImportError, beam_module};
     pub use crate::interception::register_nif_interception;
-    pub use crate::introspection::{MemoryStats, ProcessSummary, TypedTable, TypedTableError};
+    pub use crate::introspection::{IntrospectionError, MemoryStats, ProcessSummary};
     pub use crate::messaging::{
         Delivery, Dest, DestError, IntoDest, OffHeapTerm, ReplyError, ReplyTo, Request, classify,
     };

@@ -1,0 +1,41 @@
+//! Application-facing introspection through a running [`Node`].
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_host_runtime::{IntrospectionError, SchedulerRuntime};
+use dreamvm_process::SpawnOpts;
+use dreamvm_sched::Scheduler;
+
+#[test]
+fn node_reads_process_and_memory_state_without_raw_terms() {
+    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let pid = scheduler.process_table_mut().spawn(SpawnOpts::default());
+    let vm = SchedulerRuntime::spawn(scheduler);
+    let process = vm.node().bind_pid(pid.clone());
+
+    let summary = process
+        .summary()
+        .expect("scheduler answers")
+        .expect("process is alive");
+    assert_eq!(summary.pid, pid);
+    assert_eq!(summary.message_queue_len, 0);
+
+    let memory = vm.node().memory_stats().expect("scheduler answers");
+    assert!(memory.process_count >= 1);
+    assert_eq!(memory.total_message_queue_len, 0);
+}
+
+#[test]
+fn process_reads_reject_a_handle_from_another_vm() {
+    let mut first = Scheduler::new(AtomTable::default(), BifTable::new());
+    let first_pid = first.process_table_mut().spawn(SpawnOpts::default());
+    let first = SchedulerRuntime::spawn(first);
+
+    let second = SchedulerRuntime::spawn(Scheduler::new(AtomTable::default(), BifTable::new()));
+    let foreign = first.node().bind_pid(first_pid);
+
+    assert!(matches!(
+        second.node().process_summary(&foreign),
+        Err(IntrospectionError::ForeignProcessHandle)
+    ));
+}

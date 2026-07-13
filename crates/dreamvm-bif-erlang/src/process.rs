@@ -3496,7 +3496,7 @@ pub fn setup_remote_name_monitor(
 /// `erts_monitor_create`, so `make_down_message` reads it on every DOWN,
 /// including the immediate `before_alive` one;
 /// `erts/emulator/beam/bif.c::erts_monitor` / `erl_proc_sig_queue.c`.)
-fn monitor_setup(
+pub(crate) fn monitor_setup(
     caller: &Pid,
     monitor_type: Term,
     target: Term,
@@ -3860,6 +3860,39 @@ fn monitor_setup(
     }
 
     Ok(term_ref)
+}
+
+/// Release protocol-owned routing state after a native mailbox await resolves.
+pub fn cleanup_mailbox_await(
+    caller: &ErlPid,
+    spec: &dreamvm_error::MailboxAwait,
+    table: &mut ProcessTable,
+) {
+    let dreamvm_error::MailboxAwaitResult::GetState {
+        alias,
+        monitor,
+        target,
+    } = &spec.result
+    else {
+        return;
+    };
+    if target.node() != table.local_node() {
+        table
+            .pending_dist_demonitors
+            .push(dreamvm_process::PendingDistDemonitor {
+                target_node: target.node().as_str().to_owned(),
+                watcher: caller.clone(),
+                target: target.clone(),
+                ref_: monitor.clone(),
+            });
+    } else {
+        table.try_route_cross_sched(CrossSchedSignal::Demonitor {
+            target: Pid::new(target.clone()),
+            mref: Ref::new(monitor.clone()),
+        });
+    }
+    table.demonitor(caller, target, &MonitorRef(monitor.clone()), true);
+    table.remove_alias(alias);
 }
 
 // ---------------------------------------------------------------------------
