@@ -193,38 +193,24 @@ impl Scheduler {
                 Some(ProcessStatus::TrapWaiting) => {
                     // K1 contract: a trap-parked process must NOT wake on an
                     // ordinary message/DOWN -- it resumes only when its trap
-                    // future resolves (`resume_completed_traps`). An EXIT signal
-                    // is the exception: the process is blocked inside an async-I/O
-                    // BIF (e.g. `gen_tcp:accept` at `infinity`) whose future may
-                    // never resolve (the listen socket is being torn down), so the
-                    // exit could never be observed while parked. That deadlocks a
-                    // supervisor that waits for the child to terminate (the
-                    // ThousandIsland/Bandit `application:stop` hang). OTP avoids
-                    // the deadlock differently per class -- a non-trapping
-                    // process dies at signal handling even mid-op; a completed
-                    // dirty NIF / yielding BIF delivers its real result to a
-                    // survivor; a trapping survivor blocked in message-driven
-                    // I/O (prim_inet accept) is simply NOT interrupted (the
-                    // EXIT message sits in the mailbox; supervisors fall back
-                    // to the shutdown-timeout kill). DREAM resolves all three
-                    // shapes at one seam: `interrupt_trap_with_exit_signal`
-                    // polls the trap once, delivering a completed op's REAL
-                    // result (OTP-faithful) and abandoning a still-pending op
-                    // with `{error, closed}` (the documented promptness
-                    // deviation; see ADR 0030). Either way the
-                    // process resumes, re-enters its loop, and drains the exit
-                    // signal at its next receive (where the up-to-date
-                    // `trap_exit` flag decides terminate-vs-message, per A.15).
+                    // future resolves (`resume_completed_traps`). Fatal exits
+                    // interrupt immediately. DREAM also interrupts a direct
+                    // `exit/2` so a supervised accept loop can shut down
+                    // promptly. A trapped LINKED exit stays queued until the I/O
+                    // completes, matching OTP ordering. This distinction is
+                    // load-bearing for `mod_esi`: its callback exits while the
+                    // linked parent is sending the last body chunk; abandoning
+                    // that send closes the socket before the final HTTP chunk.
                     let interrupt = self
                         .table
                         .get(&pid)
-                        .map(|p| p.has_pending_observable_exit())
+                        .map(|p| p.has_pending_trap_interrupt_exit())
                         .unwrap_or(false);
                     if interrupt {
                         self.interrupt_trap_with_exit_signal(&pid);
                     }
-                    // No pending exit: honour the K1 skip (non-exit signal was
-                    // delivered to the mailbox; the process sees it post-resume).
+                    // No interrupting exit: honour the K1 skip. Ordinary signals
+                    // and trapped linked exits are observed after I/O resumes.
                 }
                 // Running: already in a slot -- signal will be drained at its
                 //   next LoopRec boundary; no re-enqueue needed.
@@ -5625,7 +5611,7 @@ impl Scheduler {
         self.pool.wake(pid.clone());
     }
 
-    /// Interrupt a trap-parked process so it can observe a queued exit signal:
+    /// Interrupt a trap-parked process for a fatal or direct exit signal:
     /// poll its pending trap ONCE, then either deliver the completed op's real
     /// outcome or abandon the still-pending op with `{error, closed}`.
     ///
@@ -5635,7 +5621,7 @@ impl Scheduler {
     /// (the supervisor-shutdown `exit(Pid, shutdown)` to a child) the only way it
     /// can ever be observed is to resume the process.
     ///
-    /// The poll-once is the A2 exit-interrupt NARROWING (ADR 0030): an op that
+    /// The poll-once is the A2 exit-interrupt narrowing (ADR 0030): an op that
     /// already COMPLETED delivers its real result/exception through the shared
     /// [`Self::resolve_ready_trap`] tail -- matching OTP, where a completed
     /// dirty NIF's result reaches a `trap_exit` survivor (`erl_nif.c`
@@ -5649,8 +5635,8 @@ impl Scheduler {
     /// (the shape a real socket close yields), so user code on its
     /// `{error, _}` clause handles it without a special case.
     ///
-    /// The abandon arm is a deliberate, caller-visible deviation from OTP,
-    /// stated per class under "Exit signals while trapped" in
+    /// The abandon arm for a non-fatal DIRECT `exit/2` is a deliberate,
+    /// caller-visible deviation from OTP, stated under "Exit signals while trapped" in
     /// `docs/design/native-boundary-substrate.md`: OTP
     /// either delivers the real result later (dirty NIFs, yielding BIFs) or
     /// never interrupts the blocking op at all (message-driven I/O like
@@ -5674,9 +5660,10 @@ impl Scheduler {
         // call) before finally dying at its next receive. OTP runs nothing.
         //
         // So: drop the trap and let the signal drain kill the process. The
-        // poll-once resume below is for TRAPPABLE exits only, where the process
-        // legitimately survives to see an `{'EXIT', ..}` message and the
-        // promptness deviation (substrate 1.5 / ADR 0030) applies.
+        // poll-once resume below is for a TRAPPABLE DIRECT exit, where the
+        // process legitimately survives to see an `{'EXIT', ..}` message and
+        // the promptness deviation (substrate 1.5 / ADR 0030) applies. Trapped
+        // linked exits never call this function; they stay queued behind I/O.
         //
         // Found by the E5 acceptance demo: a `kill` mid-dirty-BIF resumed the
         // victim, which then `send`-ed to a LiveView from beyond the grave.

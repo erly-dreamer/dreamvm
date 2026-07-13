@@ -146,16 +146,21 @@ protocol while keeping an unexpected task death visible in logs.
 
 ### Exit signals while trapped
 
-An exit signal may arrive while a process is waiting on an operation that will
-never complete, such as an accept on a socket being torn down. DREAM polls the
-trap once:
+A fatal or direct `exit/2` signal may arrive while a process is waiting on an
+operation that will never complete, such as an accept on a socket being torn
+down. DREAM polls the trap once:
 
 - A completed operation keeps its actual result or exception.
 - A still-pending operation is abandoned with the operation's closed result,
   then the process resumes and handles the exit signal.
 
-The second case deliberately favors prompt shutdown. Stock OTP has different
-behavior for dirty NIFs, yielding BIF continuations, and message-driven I/O;
+The second case deliberately favors prompt shutdown for direct exits. A trapped
+linked exit remains queued until the I/O completes, matching OTP's ordering
+between a process's last message and its linked EXIT. This matters when the
+trapping process is itself inside a send: abandoning the send can report
+`{error, closed}` after the bytes were written and make the caller close the
+protocol before its terminator. Stock OTP has different behavior for dirty
+NIFs, yielding BIF continuations, and message-driven I/O;
 [ADR 0030](../decisions/0030-exit-interrupt-narrowing.md) records the
 comparison and the remaining deviation.
 

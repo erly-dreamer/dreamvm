@@ -3027,13 +3027,13 @@ impl Scheduler {
     /// transition for integration tests that push signals directly via
     /// `process_table_mut().get_mut(pid).push_signal(...)` without an active
     /// BIF slot -- INCLUDING the production drain's `TrapWaiting` arm: a
-    /// trap-parked process with a pending OBSERVABLE exit is routed through
+    /// trap-parked process with a fatal or direct exit is routed through
     /// `interrupt_trap_with_exit_signal` (the A2 poll-once), exactly as the
     /// in-slot drain routes it. Before that arm was mirrored here, this seam
     /// silently no-oped for `TrapWaiting` targets -- a trap for test authors,
     /// since `wake_eligible()` correctly refuses ordinary wakes for them.
     ///
-    /// No-op if the process is not parked, has no observable exit while
+    /// No-op if the process is not parked, has no interrupting exit while
     /// trap-parked, or is not in the table.
     ///
     /// OTP: mirrors `erts_proc_notify_new_sig` in `erl_proc_sig_queue.c`,
@@ -3054,13 +3054,14 @@ impl Scheduler {
             return;
         }
         // The production signal drain's TrapWaiting arm (`run_loop/drain.rs`):
-        // an observable exit must interrupt a trap-parked process -- it can
-        // never be acted on while the process is parked on a trap.
+        // fatal exits and direct exit/2 interrupt. A trapped linked exit waits
+        // for the I/O result, preserving OTP's signal ordering.
         let interrupt = self
             .table
             .get(&pid)
             .map(|p| {
-                matches!(p.status, ProcessStatus::TrapWaiting) && p.has_pending_observable_exit()
+                matches!(p.status, ProcessStatus::TrapWaiting)
+                    && p.has_pending_trap_interrupt_exit()
             })
             .unwrap_or(false);
         if interrupt {

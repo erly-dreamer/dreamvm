@@ -8,8 +8,9 @@
 //! boundaries before scanning for messages). This module defines the `Signal`
 //! enum, the message constructors (`down_message*`), and the shared drain
 //! decision tables (`pending_fatal_exit_over`, `has_pending_observable_exit_over`,
-//! `is_high_priority`). The per-process queue that holds signals interleaved
-//! with messages in arrival order is the unified [`crate::inbox::Inbox`].
+//! `has_pending_trap_interrupt_exit_over`, `is_high_priority`). The per-process
+//! queue that holds signals interleaved with messages in arrival order is the
+//! unified [`crate::inbox::Inbox`].
 //!
 //! # OTP signal taxonomy (cite `erl_proc_sig_queue.h`)
 //!
@@ -536,17 +537,15 @@ pub(crate) fn pending_fatal_exit_over<'a>(
 /// Scan `signals` (in drain order) for the first exit signal that would be
 /// *observed* by the owner (terminate, or with `trap_exit` become a message).
 ///
-/// The shared decision table behind
-/// [`crate::inbox::Inbox::has_pending_observable_exit`], used by the scheduler
-/// to decide whether to interrupt a trap-parked (`TrapWaiting`) process. A
-/// process blocked inside an async-I/O BIF trap (e.g. `gen_tcp:accept` at
-/// `infinity`) has no Erlang-level `receive` boundary to absorb a signal and
-/// its trap future may never resolve, so DREAM must abandon the trap and resume
-/// the process when an observable exit lands -- mirroring OTP's "an exit signal
-/// aborts a blocking BIF". This extends [`pending_fatal_exit_over`]'s table by
-/// additionally returning `true` for a *trapped* exit (one that becomes a
-/// message). A silently-consumed `normal` exit is drained without effect, so
-/// the scan continues past it.
+/// This is the shared decision table behind
+/// [`crate::inbox::Inbox::has_pending_observable_exit`]. It is used for native
+/// fibers whose trap represents a mailbox wait: a trapped exit becomes a
+/// message and therefore makes that wait ready. Ordinary I/O traps use
+/// [`has_pending_trap_interrupt_exit_over`] instead, because linked exits must
+/// remain ordered behind the operation. This table extends
+/// [`pending_fatal_exit_over`] by additionally returning `true` for a trapped
+/// exit. A silently consumed `normal` exit is not observable, so the scan
+/// continues past it.
 pub(crate) fn has_pending_observable_exit_over<'a>(
     signals: impl Iterator<Item = &'a Signal>,
     trap_exit: bool,
@@ -575,6 +574,47 @@ pub(crate) fn has_pending_observable_exit_over<'a>(
                 // signal that matters -- returning here is correct.
                 ExitReason::Abnormal(_) | ExitReason::Kill => return true,
             }
+        }
+    }
+    false
+}
+
+/// Whether a queued exit should interrupt a process parked in an ordinary I/O
+/// trap.
+///
+/// Fatal exits always interrupt so the process dies without running its
+/// continuation. A non-fatal direct `exit/2` also interrupts: DREAM retains
+/// that prompt-shutdown extension for supervised accept loops. A trapped
+/// linked exit does not interrupt. OTP keeps linked lifecycle signals ordered
+/// behind the in-flight operation; abandoning a send when its linked child
+/// exits can turn a successfully-written response into `{error, closed}` and
+/// close the socket before the protocol writes its terminator.
+pub(crate) fn has_pending_trap_interrupt_exit_over<'a>(
+    signals: impl Iterator<Item = &'a Signal>,
+    trap_exit: bool,
+) -> bool {
+    for signal in signals {
+        let Signal::Exit {
+            reason,
+            link_exit,
+            normal_kills,
+            ..
+        } = signal
+        else {
+            continue;
+        };
+
+        if !link_exit {
+            return true;
+        }
+
+        if !trap_exit
+            && match reason {
+                ExitReason::Normal => *normal_kills,
+                ExitReason::Abnormal(_) | ExitReason::Kill => true,
+            }
+        {
+            return true;
         }
     }
     false

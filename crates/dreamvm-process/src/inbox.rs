@@ -22,7 +22,8 @@ use dreamvm_mailbox::{RecvResult, SweepAction, SweepRemoval};
 
 use crate::process::{MsgToken, SeqTraceToken};
 use crate::signal_queue::{
-    Signal, has_pending_observable_exit_over, is_high_priority, pending_fatal_exit_over,
+    Signal, has_pending_observable_exit_over, has_pending_trap_interrupt_exit_over,
+    is_high_priority, pending_fatal_exit_over,
 };
 
 /// The outcome of a native selective-receive scan ([`Inbox::take_matching`],
@@ -1287,6 +1288,11 @@ impl Inbox {
         has_pending_observable_exit_over(self.signal_iter(), trap_exit)
     }
 
+    /// Whether a queued exit should interrupt an ordinary I/O trap.
+    pub fn has_pending_trap_interrupt_exit(&self, trap_exit: bool) -> bool {
+        has_pending_trap_interrupt_exit_over(self.signal_iter(), trap_exit)
+    }
+
     /// Remove the first `Signal::Down` whose `ref_id` matches `target_ref`
     /// (backs `demonitor(Ref, [flush])`'s in-flight-DOWN scrub). Down signals
     /// are never high-priority, so only the arrival-ordered deque is scanned.
@@ -1727,6 +1733,31 @@ mod tests {
         ib.push_signal(exit_sig(ExitReason::Abnormal(int(1)), true));
         assert!(ib.pending_fatal_exit(false));
         assert!(!ib.pending_fatal_exit(true));
+    }
+
+    #[test]
+    fn trapped_link_exit_waits_for_io_but_direct_exit_interrupts() {
+        let mut linked = Inbox::new();
+        linked.push_signal(exit_sig(ExitReason::Normal, true));
+        assert!(linked.has_pending_observable_exit(true));
+        assert!(
+            !linked.has_pending_trap_interrupt_exit(true),
+            "a trapped linked EXIT stays ordered behind the in-flight I/O"
+        );
+
+        let mut direct = Inbox::new();
+        direct.push_signal(exit_sig(ExitReason::Abnormal(int(1)), false));
+        assert!(
+            direct.has_pending_trap_interrupt_exit(true),
+            "a direct exit/2 keeps DREAM's prompt-shutdown interrupt"
+        );
+
+        let mut fatal_link = Inbox::new();
+        fatal_link.push_signal(exit_sig(ExitReason::Abnormal(int(1)), true));
+        assert!(
+            fatal_link.has_pending_trap_interrupt_exit(false),
+            "a linked exit that is fatal still interrupts the trap"
+        );
     }
 
     #[test]

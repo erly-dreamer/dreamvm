@@ -3384,6 +3384,16 @@ impl Process {
         self.inbox.has_pending_observable_exit(self.flags.trap_exit)
     }
 
+    /// Whether a queued exit should interrupt this process's ordinary I/O trap.
+    ///
+    /// Fatal exits and direct `exit/2` requests interrupt. Trapped linked exits
+    /// remain queued until the operation completes, preserving OTP's ordering
+    /// between a child's last message, its linked EXIT, and the parent's I/O.
+    pub fn has_pending_trap_interrupt_exit(&self) -> bool {
+        self.inbox
+            .has_pending_trap_interrupt_exit(self.flags.trap_exit)
+    }
+
     /// Whether a queued exit signal would TERMINATE this process at its next
     /// drain (as opposed to merely being observed as an `{'EXIT', ..}` message
     /// under `trap_exit`). The narrower half of

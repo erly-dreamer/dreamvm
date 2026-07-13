@@ -2154,15 +2154,13 @@ impl Scheduler {
                         // A trap-parked process (blocked in an async-I/O BIF, e.g. a
                         // supervised acceptor in `gen_tcp:accept`) cannot reach a
                         // receive boundary, and its trap future may never resolve.
-                        // An EXIT signal (the supervisor-shutdown
-                        // `exit(Pid, shutdown)`) must still be observed, so abort the
-                        // BIF and resume -- the same way OTP's exit signal interrupts
-                        // a blocking BIF. Non-exit signals keep the K1 skip. Mirrors
-                        // the `TrapWaiting` arm of `drain_table_signal_wakeups`.
+                        // Fatal exits and direct `exit(Pid, shutdown)` interrupt;
+                        // trapped linked exits remain ordered behind the I/O.
+                        // Mirrors `drain_table_signal_wakeups`.
                         let interrupt = self
                             .table
                             .get(&wake_pid)
-                            .map(|p| p.has_pending_observable_exit())
+                            .map(|p| p.has_pending_trap_interrupt_exit())
                             .unwrap_or(false);
                         if interrupt {
                             self.interrupt_trap_with_exit_signal(&wake_pid);
