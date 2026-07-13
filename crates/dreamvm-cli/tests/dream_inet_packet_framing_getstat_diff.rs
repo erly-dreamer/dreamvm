@@ -29,25 +29,12 @@
 //! comparison is exact. Skips when the mise-pinned OTP is not installed (CI
 //! without `mise install`).
 
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The `mise`-pinned OTP install root. `None` when not installed.
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
+use support::{dream_bin, mise_otp_root, otp_bin};
 
 /// Probe for residual 1: a `{packet, 2}` sender's wire bytes, read raw by the
 /// peer. OTP frames `<<"abc">>` as `<<0,3,97,98,99>>`; an unframed DREAM send
@@ -160,7 +147,7 @@ fn run_both(otp_root: &Path, script: &Path) -> (String, String) {
 #[test]
 fn packet2_send_frames_length_prefix_like_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: packet2_send_* requires mise OTP 29.0.1");
+        eprintln!("skip: packet2_send_* requires the pinned OTP toolchain");
         return;
     };
     let script = write_probe("inet-packet-framing", PROBE_FRAMING);
@@ -191,7 +178,7 @@ fn packet2_send_frames_length_prefix_like_otp() {
 #[test]
 fn getstat_returns_counters_like_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: getstat_* requires mise OTP 29.0.1");
+        eprintln!("skip: getstat_* requires the pinned OTP toolchain");
         return;
     };
     let script = write_probe("inet-getstat", PROBE_GETSTAT);

@@ -42,25 +42,12 @@
 //! Skips when the mise-pinned OTP 29.0.1 is not installed (CI without
 //! `mise install`).
 
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The `mise`-pinned OTP install root. `None` when not installed.
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
-fn otp_escript(otp_root: &Path) -> PathBuf {
-    otp_root.join("bin").join("escript")
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
+use support::{dream_bin, mise_otp_root, otp_bin};
 
 /// The DNS codec probe: `inet_dns:encode/1` (hex bytes) and `decode/1` on a
 /// battery of canned wire messages. Every printed `Label=...` line is byte- or
@@ -426,7 +413,7 @@ fn flat_records(stdout: &[u8]) -> Vec<String> {
 }
 
 fn run_otp(otp_root: &Path, script: &Path) -> Vec<String> {
-    let out = Command::new(otp_escript(otp_root))
+    let out = Command::new(otp_bin(otp_root, "escript"))
         .arg(script)
         .output()
         .expect("spawn OTP escript");
@@ -451,7 +438,7 @@ fn run_dream(otp_root: &Path, script: &Path) -> Vec<String> {
 #[test]
 fn dns_codec_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dns_codec_matches_otp requires mise OTP 29.0.1");
+        eprintln!("skip: dns_codec_matches_otp requires the pinned OTP toolchain");
         return;
     };
     let script = write_probe("codec", CODEC_PROBE);
@@ -488,7 +475,7 @@ fn dns_codec_matches_otp() {
 #[test]
 fn resolver_query_path_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: resolver_query_path_matches_otp requires mise OTP 29.0.1");
+        eprintln!("skip: resolver_query_path_matches_otp requires the pinned OTP toolchain");
         return;
     };
     let script = write_probe("resolver", RESOLVER_PROBE);

@@ -26,14 +26,12 @@
 //! Run with `cargo test -- --ignored` (spawns a subprocess, allocates a few
 //! hundred MiB under the bug) or via `just acceptance`.
 
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
+use support::dream_bin;
 
 /// The recv-loop escript. `Mode` (`list` | `binary`) sets the accepted socket's
 /// `{mode, _}`; a feeder hoses `Rounds` payloads of `PayloadKiB` KiB under

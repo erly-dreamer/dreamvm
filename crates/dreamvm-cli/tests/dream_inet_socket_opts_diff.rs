@@ -29,26 +29,12 @@
 //! live socket option. OTP runs live as the oracle so a baseline drift fails
 //! loudly.
 
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The `mise`-pinned OTP install root. `None` when not installed (CI without
-/// `mise install` skips rather than fails).
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
+use support::{dream_bin, mise_otp_root, otp_bin};
 
 /// The socket-option driver. Each probe prints one `<tag>|<term>` line via
 /// `p/2`. All sockets are loopback + ephemeral; every op closes its sockets so
@@ -184,7 +170,7 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
 #[test]
 fn dream_inet_socket_opts_match_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_inet_socket_opts_match_otp requires mise OTP 29.0.1");
+        eprintln!("skip: dream_inet_socket_opts_match_otp requires the pinned OTP toolchain");
         return;
     };
     let script = write_driver();

@@ -1,19 +1,10 @@
-//! Shared support for `dreamvm-cli`'s OTP-vs-DREAM escript differential
-//! tests. This crate's `tests/` directory has ~120 integration-test files;
-//! before this module, each one hand-rolled its OWN copy of
-//! `mise_otp_root()` / `dream_bin()` / `tempdir()` (verified identical
-//! byte-for-byte across dozens of files -- see item 47,
-//! `docs/process/backlog.md` "Test-infra + oracle discipline"). Centralizing
-//! here removes that duplication for every NEW differential test; migrating
-//! the ~110 pre-existing files is tracked as a follow-on (out of scope for
-//! this pass -- a mechanical, high-file-count, low-risk-per-file cleanup, not
-//! a correctness fix).
+//! Shared fixtures and oracle helpers for `dreamvm-cli` integration tests.
 //!
-//! `tests/support/mod.rs` (not `tests/support.rs`) is the Cargo-idiomatic
-//! shape for code shared between integration-test binaries: Cargo treats
-//! every direct `tests/*.rs` file as its own test crate, but a `mod.rs`
-//! inside a subdirectory is not itself compiled as a test -- each test file
-//! opts in with `mod support;` (a `#[path]` include, not a dependency).
+//! Tests opt in with `mod support;`. Toolchain helpers read the workspace pins
+//! from `mise.toml`, honor explicit DREAM root overrides, and reject roots that
+//! do not match the pinned versions. A differential test must never drift to a
+//! different reference implementation just because another tool happens to be
+//! first on `PATH`.
 //!
 //! ## Bindings-aware oracle comparison
 //!
@@ -32,25 +23,117 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The `mise`-pinned OTP 29.0.1 install root, or `None` if not installed
-/// (differential tests that need it should skip with a message rather than
-/// fail -- see callers).
-pub fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
+const MISE_CONFIG: &str = include_str!("../../../../mise.toml");
+
+fn pinned_version(tool: &str) -> String {
+    let config: toml::Value = MISE_CONFIG
+        .parse()
+        .expect("workspace mise.toml must be valid TOML");
+    config
+        .get("tools")
+        .and_then(|tools| tools.get(tool))
+        .and_then(toml::Value::as_str)
+        .unwrap_or_else(|| panic!("workspace mise.toml must pin {tool} as a string"))
+        .to_owned()
 }
 
-/// The `mise`-pinned Elixir install root (matches the version pinned in the
-/// workspace `mise.toml`).
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn mise_root(tool: &str, version: &str) -> Option<PathBuf> {
+    let specification = format!("{tool}@{version}");
+    let output = match Command::new("mise")
+        .args(["where", "-C"])
+        .arg(workspace_root())
+        .arg(&specification)
+        .output()
+    {
+        Ok(output) => output,
+        Err(error) => {
+            eprintln!("skip: cannot ask mise for {specification}: {error}");
+            return None;
+        }
+    };
+    if !output.status.success() {
+        eprintln!(
+            "skip: mise could not locate {specification}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        return None;
+    }
+
+    let root = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    if root.as_os_str().is_empty() {
+        eprintln!("skip: mise returned an empty root for {specification}");
+        return None;
+    }
+    Some(root)
+}
+
+fn otp_root_matches(root: &Path, version: &str) -> bool {
+    let Some(major) = version.split('.').next() else {
+        return false;
+    };
+    let version_file = root.join("releases").join(major).join("OTP_VERSION");
+    std::fs::read_to_string(version_file).is_ok_and(|installed| installed.trim() == version)
+        && root.join("bin/erl").is_file()
+        && root.join("bin/escript").is_file()
+        && root.join("lib").is_dir()
+}
+
+fn elixir_release_version(version: &str) -> &str {
+    version
+        .rsplit_once("-otp-")
+        .map_or(version, |(release, _)| release)
+}
+
+fn elixir_root_matches(root: &Path, version: &str) -> bool {
+    std::fs::read_to_string(root.join("VERSION"))
+        .is_ok_and(|installed| installed.trim() == elixir_release_version(version))
+        && root.join("bin/elixir").is_file()
+        && root.join("bin/mix").is_file()
+        && root.join("lib/elixir/ebin").is_dir()
+}
+
+fn discover_pinned_root(
+    tool: &str,
+    override_name: &str,
+    matches: impl FnOnce(&Path, &str) -> bool,
+) -> Option<PathBuf> {
+    let version = pinned_version(tool);
+    let (root, source) = if let Some(root) = std::env::var_os(override_name) {
+        (PathBuf::from(root), override_name)
+    } else {
+        (mise_root(tool, &version)?, "mise")
+    };
+    if matches(&root, &version) {
+        Some(root)
+    } else {
+        eprintln!(
+            "skip: {source} resolved {} to {}, but that root does not match pinned version {version}",
+            tool,
+            root.display()
+        );
+        None
+    }
+}
+
+/// The OTP root pinned by `mise.toml`, or `None` when it is unavailable.
+///
+/// `DREAM_OTP_ROOT` takes precedence when set, but must contain the exact
+/// pinned release. Otherwise this asks `mise where` for that explicit version;
+/// it does not depend on mise's on-disk installation layout.
+pub fn mise_otp_root() -> Option<PathBuf> {
+    discover_pinned_root("erlang", "DREAM_OTP_ROOT", otp_root_matches)
+}
+
+/// The Elixir root pinned by `mise.toml`, or `None` when it is unavailable.
+///
+/// `DREAM_ELIXIR_ROOT` takes precedence when set and receives the same version
+/// validation as a root returned by `mise where`.
 pub fn mise_elixir_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/elixir/1.20.0-rc.6-otp-29");
-    root.join("lib")
-        .join("elixir")
-        .join("ebin")
-        .is_dir()
-        .then_some(root)
+    discover_pinned_root("elixir", "DREAM_ELIXIR_ROOT", elixir_root_matches)
 }
 
 /// Resolve a binary named `name` inside an OTP (or Elixir) install root's

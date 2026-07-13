@@ -18,25 +18,12 @@
 //!
 //! Skips when the mise-pinned OTP is not installed (CI without `mise install`).
 
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The `mise`-pinned OTP install root. `None` when not installed.
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
+use support::{dream_bin, mise_otp_root, otp_bin};
 
 /// One escript that drives four active-mode HTTP exchanges and prints the
 /// collected `Parsed` terms (socket handle stripped) for each. Exercises: a
@@ -141,10 +128,10 @@ fn run_both(otp_root: &Path, script: &Path) -> (String, String) {
 /// `{http_header,...}` / `http_eoh` tuples, with `http` charlist string fields
 /// and `http_bin` binary string fields.
 #[test]
-#[ignore = "requires the mise-pinned OTP 29.0.1 and spawns escript subprocesses; run via `cargo test -- --ignored` or `just acceptance`"]
+#[ignore = "requires the pinned OTP toolchain and spawns escript subprocesses; run via `cargo test -- --ignored` or `just acceptance`"]
 fn active_http_delivery_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: active_http_delivery_matches_otp requires mise OTP 29.0.1");
+        eprintln!("skip: active_http_delivery_matches_otp requires the pinned OTP toolchain");
         return;
     };
     let script = write_probe("http-active-diff", PROBE_HTTP_ACTIVE);

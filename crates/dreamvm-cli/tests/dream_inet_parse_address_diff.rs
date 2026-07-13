@@ -48,25 +48,12 @@
 //! Skips when the mise-pinned OTP 29.0.1 is not installed (CI without
 //! `mise install`).
 
-use std::path::{Path, PathBuf};
+mod support;
+
+use std::path::PathBuf;
 use std::process::Command;
 
-/// The `mise`-pinned OTP install root. `None` when not installed.
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
-fn otp_escript(otp_root: &Path) -> PathBuf {
-    otp_root.join("bin").join("escript")
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
+use support::{dream_bin, mise_otp_root, otp_bin};
 
 /// The probe: every `Label=...` line is a deterministic parse / format /
 /// classify result that must match byte-for-byte between DREAM and OTP.
@@ -215,12 +202,12 @@ fn result_lines(stdout: &[u8]) -> Vec<String> {
 #[test]
 fn dream_inet_parse_address_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_inet_parse_address_matches_otp requires mise OTP 29.0.1");
+        eprintln!("skip: dream_inet_parse_address_matches_otp requires the pinned OTP toolchain");
         return;
     };
     let script = write_probe();
 
-    let otp_out = Command::new(otp_escript(&otp_root))
+    let otp_out = Command::new(otp_bin(&otp_root, "escript"))
         .arg(&script)
         .output()
         .expect("spawn OTP escript");
