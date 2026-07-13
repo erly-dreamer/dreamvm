@@ -669,15 +669,15 @@ fn generate_key_eddsa_ed448_returns_notsup() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn generate_key_unknown_curve_returns_notsup() {
+#[cfg(not(feature = "c-openssl"))]
+fn generate_key_x448_without_openssl_returns_notsup() {
     let bif_table = BifTable::new();
     let bif_ref = bif_table
         .lookup("crypto", "generate_key", 2)
         .expect("generate_key/2 registered");
 
-    // x448 remains deferred (no Rust X448 backend); it raises notsup like OTP
-    // does on an OpenSSL build without the curve. (x25519 IS backed -- see the
-    // X25519 KAT tests below.)
+    // The default build has no X448 backend. It raises notsup like OTP does on
+    // an OpenSSL build without the curve.
     let result =
         unwrap_result(bif_table.dispatch(bif_ref, &[atom_term("ecdh"), atom_term("x448")]));
 
@@ -688,10 +688,10 @@ fn generate_key_unknown_curve_returns_notsup() {
     };
     assert_eq!(
         reason, "notsup",
-        "x448 must raise error:notsup (deferred curve)"
+        "x448 must raise error:notsup without the optional backend"
     );
 
-    eprintln!("generate_key_unknown_curve_returns_notsup: error:notsup as expected");
+    eprintln!("generate_key_x448_without_openssl_returns_notsup: error:notsup as expected");
 }
 
 // ---------------------------------------------------------------------------

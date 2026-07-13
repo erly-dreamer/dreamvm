@@ -27,6 +27,7 @@
 //!
 //! - ECDSA + ECDH over brainpool (`brainpoolP256/320/384/512 r1|t1`) and binary
 //!   (`sect*`/`c2*`) curves.
+//! - X448 key generation and agreement.
 //! - Ed448 sign / verify / generate.
 //! - DSS/DSA sign / verify / generate.
 //!
@@ -159,6 +160,37 @@ pub(crate) fn ecdh_compute(
     {
         let _ = (curve, others_pub, my_priv);
         Ok(None)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// X448 (the caller has already gated `curve == x448`).
+// ---------------------------------------------------------------------------
+
+/// X448 keypair as raw 56-byte RFC 7748 encodings. `seed = None` generates a
+/// fresh private key; `Some(seed)` re-derives its public key.
+pub(crate) fn x448_generate(seed: Option<&[u8]>) -> Result<KeyPair, Exception> {
+    #[cfg(feature = "c-openssl")]
+    {
+        imp::x448_generate(seed)
+    }
+    #[cfg(not(feature = "c-openssl"))]
+    {
+        let _ = seed;
+        Err(notsup())
+    }
+}
+
+/// Derive the raw 56-byte X448 shared secret.
+pub(crate) fn x448_compute(others_public: &[u8], my_private: &[u8]) -> Result<Vec<u8>, Exception> {
+    #[cfg(feature = "c-openssl")]
+    {
+        imp::x448_compute(others_public, my_private)
+    }
+    #[cfg(not(feature = "c-openssl"))]
+    {
+        let _ = (others_public, my_private);
+        Err(notsup())
     }
 }
 
@@ -521,6 +553,29 @@ mod imp {
         let mut deriver = Deriver::new(&my_pkey).map_err(|_| badarg())?;
         deriver.set_peer(&peer_pkey).map_err(|_| badarg())?;
         Ok(Some(deriver.derive_to_vec().map_err(|_| badarg())?))
+    }
+
+    pub(super) fn x448_generate(seed: Option<&[u8]>) -> Result<KeyPair, Exception> {
+        let pkey = match seed {
+            None => PKey::generate_x448().map_err(|_| notsup())?,
+            Some(seed) => PKey::private_key_from_raw_bytes(seed, Id::X448).map_err(|_| badarg())?,
+        };
+        let public = pkey.raw_public_key().map_err(|_| badarg())?;
+        let private = pkey.raw_private_key().map_err(|_| badarg())?;
+        Ok((public, private))
+    }
+
+    pub(super) fn x448_compute(
+        others_public: &[u8],
+        my_private: &[u8],
+    ) -> Result<Vec<u8>, Exception> {
+        let private =
+            PKey::private_key_from_raw_bytes(my_private, Id::X448).map_err(|_| badarg())?;
+        let public =
+            PKey::public_key_from_raw_bytes(others_public, Id::X448).map_err(|_| badarg())?;
+        let mut deriver = Deriver::new(&private).map_err(|_| badarg())?;
+        deriver.set_peer(&public).map_err(|_| badarg())?;
+        deriver.derive_to_vec().map_err(|_| badarg())
     }
 
     pub(super) fn ed448_sign(msg: &[u8], priv_be: &[u8]) -> Result<Vec<u8>, Exception> {

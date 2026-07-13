@@ -535,6 +535,7 @@ fn supports_reflects_c_openssl_algorithms() {
 
     let curves = supports(&tbl, "curves");
     for want in [
+        "x448",
         "ed448",
         "brainpoolP160r1",
         "brainpoolP224t1",

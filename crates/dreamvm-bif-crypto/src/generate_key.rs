@@ -116,11 +116,11 @@
 //! Backend: `x25519-dalek` (its raw byte encoding matches OTP byte-for-byte).
 //! OTP source: `lib/crypto/c_src/ec.c` (X25519 `EVP_PKEY_X25519` path).
 //!
-//! ## Deferred types
+//! ## Optional and deferred types
 //!
-//! `x448` / `srp` -- deferred. Raises `error:notsup` rather than `badarg`,
-//! matching OTP behaviour when the NIF is present but the curve is unsupported
-//! by the OpenSSL build in use.
+//! X448 uses the optional OpenSSL backend. Without that feature it raises
+//! `error:notsup`, matching OTP builds whose crypto backend lacks the curve.
+//! SRP remains unsupported.
 
 use std::sync::OnceLock;
 
@@ -799,7 +799,11 @@ fn dispatch_generate_key(
                 "secp521r1" => ecdh_p521_generate(priv_in),
                 "secp256k1" => ecdh_k256_generate(priv_in),
                 "x25519" => x25519_generate(priv_in),
-                // x448 deferred: no Rust X448 backend is a workspace dependency.
+                "x448" => {
+                    let (public, private) =
+                        crate::backend::x448_generate(ecdh_priv_scalar(priv_in)?.as_deref())?;
+                    Ok(make_tuple2(Term::binary(public), Term::binary(private)))
+                }
                 // Brainpool + binary (sect*/c2*) curves are closed by the
                 // optional OpenSSL C backend when `c-openssl` is on (ADR 0026);
                 // the default build gets `Ok(None)` and keeps `notsup`.
@@ -942,6 +946,20 @@ pub fn bif_compute_key_4(
                 "secp384r1" => ecdh_p384_compute(&others_pub, &my_priv),
                 "secp521r1" => ecdh_p521_compute(&others_pub, &my_priv),
                 "secp256k1" => ecdh_k256_compute(&others_pub, &my_priv),
+                "x448" => {
+                    let others_bytes = match others_pub.view() {
+                        ReprView::Binary(bytes) => bytes.to_vec(),
+                        _ => key_integer_to_biguint(&others_pub)?.to_bytes_be(),
+                    };
+                    let private_bytes = match my_priv.view() {
+                        ReprView::Binary(bytes) => bytes.to_vec(),
+                        _ => key_integer_to_biguint(&my_priv)?.to_bytes_be(),
+                    };
+                    Ok(Term::binary(crate::backend::x448_compute(
+                        &others_bytes,
+                        &private_bytes,
+                    )?))
+                }
                 // Brainpool + binary curves via the optional OpenSSL C backend
                 // (ADR 0026); default build -> notsup.
                 other => {

@@ -501,8 +501,9 @@ erly FIRST when authorized.
 - **[Crypto/P0]** Reopen the crypto `notsup` tail against the pinned OTP build.
   The current crate scope and tests treated several backend gaps as acceptable,
   but the standing parity rule does not. The pinned `crypto:supports/0`
-  advertises `rsa_x931_padding`, X448, and SRP, while DREAM has explicit
-  `notsup` paths for them. Add failing differentials before each fix, then audit
+  advertises `rsa_x931_padding` and SRP, while DREAM has explicit `notsup`
+  paths for them. X448 is closed by the optional OpenSSL backend. Add failing
+  differentials before each fix, then audit
   every remaining intentional `notsup` in
   `dreamvm-bif-crypto` against the pinned build. The optional `c-openssl`
   backend already closes DSS, Ed448, and the brainpool/binary-curve families;

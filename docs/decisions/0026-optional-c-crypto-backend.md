@@ -28,6 +28,7 @@ pure-Rust crate covers at the project's stable-release maturity bar:
 - **Binary / characteristic-2 EC curves** (`sect*`, `c2*`) -- GF(2^m)
   arithmetic; no maintained pure-Rust ECDSA backend exists.
 - **Ed448** -- `ed448-goldilocks` is pre-release.
+- **X448** -- no stable, maintained pure-Rust implementation is available.
 - **DSS / DSA** -- `dsa` 0.7 is stable but legacy; deferred as a pure-Rust dep.
 - **SLH-DSA** (FIPS 205) -- `slh-dsa` is RC-only.
 
@@ -142,7 +143,8 @@ pure-Rust ecosystem.
   differential test suite) so the C path cannot rot silently.
 - Newly reachable under `c-openssl`: ECDSA + ECDH over the full brainpool set
   (`brainpoolP160/192/224/256/320/384/512 r1|t1`) and the binary (`sect*`/`c2*`)
-  curves; Ed448 sign/verify/generate; DSS/DSA sign/verify/generate. Advertised in
+  curves; X448 key generation/agreement; Ed448 sign/verify/generate; DSS/DSA
+  sign/verify/generate. Advertised in
   `supports(curves)` / `supports(public_keys)` (`+ ec_gf2m`, `+ dss`) only in
   that build. (The `P160/192/224` sizes were closed after this ADR's initial
   draft -- see the correction below.)

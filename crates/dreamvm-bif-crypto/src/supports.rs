@@ -330,11 +330,13 @@ fn curve_atoms() -> Vec<Term> {
         Term::atom(cached_atom(&C, "x25519")),
         Term::atom(cached_atom(&D, "ed25519")),
     ];
-    // The optional OpenSSL C backend (ADR 0026) adds Ed448 plus the brainpool
-    // and binary (`sect*`/`c2*`) curves it can actually sign/verify/agree over.
+    // The optional OpenSSL C backend (ADR 0026) adds X448, Ed448, and the
+    // brainpool and binary (`sect*`/`c2*`) curves it can actually operate over.
     // Advertised ONLY in a `c-openssl` build.
     if crate::backend::c_openssl_enabled() {
+        static X448: OnceLock<Atom> = OnceLock::new();
         static ED448: OnceLock<Atom> = OnceLock::new();
+        v.push(Term::atom(cached_atom(&X448, "x448")));
         v.push(Term::atom(cached_atom(&ED448, "ed448")));
         for name in crate::backend::backed_ec_curve_names() {
             v.push(Term::atom(name.parse::<Atom>().expect("valid curve atom")));
