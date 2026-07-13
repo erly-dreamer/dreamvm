@@ -1,12 +1,4 @@
-//! v0.5 Phase 4 follow-up: prove that user-installed handlers fire on a log
-//! call now that the native `logger:*` BIF intercepts have been dropped.
-//!
-//! ## What this proves
-//!
-//! Option (a) from `docs/process/backlog.md`: DREAM drops the `logger:*` BIF
-//! intercepts and lets `logger.beam` drive the handler chain. User-installed
-//! handlers (including DREAM's own `dream_log_handler`) must fire when
-//! `logger:log/2` is called.
+//! Proves that user-installed OTP logger handlers fire on a log call.
 //!
 //! The test boots `:logger` (the same setup as Phase 4) and then calls
 //! `logger:log(info, <<"probe: user handler fires">>)` via the OTP logger API.
@@ -15,16 +7,13 @@
 //! those handlers; its `log/2` calls `dream_internal:emit_log_event/1` which
 //! pushes to `backend::ring`. The assertion: the event reaches the ring buffer.
 //!
-//! ## Skipped when the pinned toolchain is not installed
-//!
-//! `mise install` provisions OTP 28.3 + Elixir 1.19.4-otp-28; when either is
-//! absent the test prints a notice and returns cleanly.
+//! The test skips when the `mise.toml`-pinned OTP or Elixir installation is
+//! absent.
 
 use std::path::{Path, PathBuf};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
-use dreamvm_logging::backend;
 use dreamvm_sched::{
     BootExecutor, Scheduler, kernel_app_keys_from_code_path, pack_app_descriptor_etf,
 };
@@ -74,24 +63,20 @@ fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("ascii atom")
 }
 
-/// Phase 4 follow-up: user-installed handlers fire through `logger.beam`'s
-/// handler chain (option (a): native BIF intercepts dropped).
+/// User-installed handlers fire through `logger.beam`'s handler chain.
 ///
 /// Boots `:logger` (same preamble as `phase4_elixir_boot.rs`), then calls
 /// `logger:log(info, <<"probe: user handler fires">>)` and asserts the event
 /// reaches DREAM's ring buffer via `dream_log_handler:log/2`.
 ///
-/// OTP 29.0.1 regression: `prim_tty` NIF cascade fails kernel boot. Same
-/// root cause as phase3/phase4 probes. Re-enable after prim_tty fix (backlog).
 #[test]
-
 fn phase4_user_handler_fires_on_log_call() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("skipping phase4_user_handler_fires: mise OTP 29.0.1 not installed");
         return;
     };
     let Some(elixir_root) = mise_elixir_root() else {
-        eprintln!("skipping phase4_user_handler_fires: mise Elixir 1.19.4-otp-28 not installed");
+        eprintln!("skipping phase4_user_handler_fires: pinned mise Elixir not installed");
         return;
     };
 
@@ -100,6 +85,7 @@ fn phase4_user_handler_fires_on_log_call() {
     assert!(!ebins.is_empty(), "expected ebin dirs from OTP + Elixir");
 
     let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let logging = sched.logging_backend();
     for ebin in &ebins {
         sched.code_path_mut().add_pathz(ebin.clone());
     }
@@ -150,9 +136,11 @@ fn phase4_user_handler_fires_on_log_call() {
         instructions,
     };
 
-    // Snapshot the ring before the log call to detect the new event.
-    // The ring is process-global; other tests may have emitted events too.
-    let before_count = backend::recent_events()
+    // Retain the VM-owned backend across the boot driver's context boundary.
+    // Reading `backend::recent_events()` after the run would inspect the
+    // calling thread's standalone fallback, not this scheduler's ring.
+    let before_count = logging
+        .recent_events()
         .iter()
         .filter(|e| e.message.contains("probe: user handler fires"))
         .count();
@@ -178,7 +166,8 @@ fn phase4_user_handler_fires_on_log_call() {
     }
 
     // Assert the log event reached the ring buffer via the handler chain.
-    let after_count = backend::recent_events()
+    let after_count = logging
+        .recent_events()
         .iter()
         .filter(|e| e.message.contains("probe: user handler fires"))
         .count();
