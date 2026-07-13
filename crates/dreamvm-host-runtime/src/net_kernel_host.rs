@@ -75,9 +75,16 @@
 //! host owns the registered `net_kernel`, not the `dreamvm_net_kernel` BEAM shim
 //! -- dial out from BEAM. See [`spawn_connect_reply`].
 //!
+//! LANDED (tick-time synchronization): `{new_ticktime, T, _}` returns
+//! `unchanged` when `T` already matches the configured interval. OTP's remote
+//! shell performs this idempotent synchronization before starting its group
+//! leader, even when both nodes use the default. A request that would actually
+//! change DREAM's distribution timers remains unsupported; acknowledging it
+//! without changing the transport would be a lie.
+//!
 //! DEFERRED (replied `{error, not_supported}`, never faked or hung): the
-//! REMAINING connection-control surface (`{disconnect, Node}` /
-//! `{new_ticktime, ...}` / `setopts` / `getopts` / `{allow, Nodes}` /
+//! REMAINING connection-control surface (`{disconnect, Node}` / tick-time
+//! mutation / `setopts` / `getopts` / `{allow, Nodes}` /
 //! the kernel-spawn calls). DREAM's existing dist control owns connection
 //! lifecycle + tick management today; moving those onto the host is a follow-on
 //! once a consumer needs net_kernel-as-controller (the same "no consumer yet"
@@ -263,9 +270,11 @@ impl dreamvm_rust_process::RustProcess for SupervisedNetKernelHost {
 /// state-query protocol (`nodename` / `get_state` / `ticktime` / `longnames`).
 /// It serves ONE connection-control call -- `{connect, _, Node}` (outbound dial,
 /// parked on this VM's connect queue and answered async); the remaining control
-/// calls (`{disconnect, Node}` / tick management) stay on the existing Rust dist
-/// path and are replied `{error, not_supported}` via the host -- explicit, never
-/// silent.
+/// calls (`{disconnect, Node}` / tick-time mutation) stay on the existing Rust
+/// dist path and are replied `{error, not_supported}` via the host -- explicit,
+/// never silent. An idempotent `{new_ticktime, Current, _}` is answered
+/// `unchanged`, matching OTP and allowing remote-shell startup to synchronize
+/// equal intervals.
 ///
 /// No-collide contract: if `net_kernel` is already registered (e.g. the
 /// `dreamvm_net_kernel` BEAM shim started it), the caller must NOT call this
@@ -570,6 +579,10 @@ enum NetKernelRequest {
     /// `ticktime` / `get_net_ticktime` -> the net tick time in milliseconds
     /// (`net_kernel.erl:1256`; `get_net_ticktime/0` divides by 1000 for seconds).
     Ticktime,
+    /// `{new_ticktime, Milliseconds, TransitionMilliseconds}`. DREAM can answer
+    /// the idempotent same-value case exactly; a real mutation remains
+    /// unsupported until the distribution transport exposes live timer updates.
+    NewTicktime { milliseconds: i32 },
     /// `longnames` -> the long/short-names boolean (`net_kernel.erl:1239`).
     Longnames,
     /// `{monitor_nodes, Flag}` -> subscribe (`true`) / unsubscribe (`false`)
@@ -607,6 +620,11 @@ impl NetKernelRequest {
                     return None;
                 };
                 match (tag.as_str(), elems.len()) {
+                    ("new_ticktime", 3) => {
+                        let milliseconds = positive_i32_of(&elems[1])?;
+                        let _transition_milliseconds = non_negative_i32_of(&elems[2])?;
+                        Some(NetKernelRequest::NewTicktime { milliseconds })
+                    }
                     ("monitor_nodes", 2) => {
                         let flag = bool_of(&elems[1])?;
                         Some(NetKernelRequest::MonitorNodes { flag })
@@ -621,6 +639,22 @@ impl NetKernelRequest {
             _ => None,
         }
     }
+}
+
+/// Decode a non-negative ETF integer that fits the OTP request's machine-sized
+/// value. The public `net_kernel` wrapper has already checked these guards, but
+/// the host also rejects malformed direct gen-calls instead of accepting a
+/// shape OTP could not produce.
+fn non_negative_i32_of(term: &EtfTerm) -> Option<i32> {
+    match term {
+        EtfTerm::SmallInteger(value) => Some(i32::from(*value)),
+        EtfTerm::Integer(value) if *value >= 0 => Some(*value),
+        _ => None,
+    }
+}
+
+fn positive_i32_of(term: &EtfTerm) -> Option<i32> {
+    non_negative_i32_of(term).filter(|value| *value > 0)
 }
 
 /// Decode an Erlang boolean atom (`true` / `false`) to a Rust `bool`.
@@ -660,6 +694,14 @@ fn serve(
         // `T > 0` guard then fails). Scale to ms here, matching the
         // `dreamvm_net_kernel` shim's `ticktime` reply.
         NetKernelRequest::Ticktime => EtfTerm::Integer(config.net_ticktime * 1000),
+        NetKernelRequest::NewTicktime { milliseconds }
+            if milliseconds == config.net_ticktime * 1000 =>
+        {
+            atom("unchanged")
+        }
+        NetKernelRequest::NewTicktime { .. } => {
+            EtfTerm::Tuple(vec![atom("error"), atom("not_supported")])
+        }
         // net_kernel.erl:1239 -- handle_call(longnames, ...) -> get(longnames).
         NetKernelRequest::Longnames => atom(if config.longnames { "true" } else { "false" }),
         // net_kernel.erl:1322 -- handle_call(get_state, ...) -> the state map.

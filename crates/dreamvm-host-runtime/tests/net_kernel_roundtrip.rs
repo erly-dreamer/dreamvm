@@ -22,6 +22,8 @@
 //!    to `SubstrateEvent::NodeUp` and sends `{nodeup, peer}` to the subscriber.
 //! 3. `apply_dist_events([NodeDown{peer}])` -> symmetric `{nodedown, peer}`.
 //! 4. A `nodename` gen_call -> the node name (the state-query surface).
+//! 5. `{new_ticktime, Current, _}` -> `unchanged`, while a request that would
+//!    mutate the transport remains explicitly unsupported.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -284,7 +286,7 @@ fn node_event_forwards_to_net_kernel_monitor_nodes_subscriber() {
 }
 
 #[test]
-fn nodename_gen_call_returns_the_node_name() {
+fn state_queries_and_idempotent_ticktime_sync_round_trip() {
     let rt = runtime();
     let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
@@ -330,6 +332,55 @@ fn nodename_gen_call_returns_the_node_name() {
     assert!(
         matches!(reply.view(), ReprView::Atom(a) if a.atom().as_str() == NODE),
         "nodename must reply the node name atom, got {reply:?}"
+    );
+
+    // OTP's remote-shell handoff always synchronizes its local tick interval
+    // with the target. The common equal-value case is a real net_kernel
+    // operation, not an unsupported mutation.
+    let same_tick_ref = ErlRef::new(atom(NODE), 0, &[10, 0, 0]).expect("ref");
+    sched.process_table_mut().get_mut(&caller).unwrap().status = ProcessStatus::Waiting;
+    send_gen_call(
+        &mut sched,
+        &server_pid,
+        &caller,
+        &same_tick_ref,
+        DreamTerm::tuple(vec![
+            atom_term("new_ticktime"),
+            DreamTerm::from(i64::from(NET_TICKTIME) * 1000),
+            DreamTerm::from(60_000_i64),
+        ]),
+    );
+    let _ = host.drive(sched.process_table_mut());
+    let same_tick_reply = poll_for_reply(&mut sched, &caller, &same_tick_ref, 300);
+    assert!(
+        matches!(same_tick_reply.view(), ReprView::Atom(a) if a.atom().as_str() == "unchanged"),
+        "same-value new_ticktime must reply `unchanged`, got {same_tick_reply:?}"
+    );
+
+    // A different value would require updating every live distribution
+    // connection. Until that transport operation exists, fail visibly rather
+    // than claiming the change happened while retaining the old deadline.
+    let changed_tick_ref = ErlRef::new(atom(NODE), 0, &[11, 0, 0]).expect("ref");
+    sched.process_table_mut().get_mut(&caller).unwrap().status = ProcessStatus::Waiting;
+    send_gen_call(
+        &mut sched,
+        &server_pid,
+        &caller,
+        &changed_tick_ref,
+        DreamTerm::tuple(vec![
+            atom_term("new_ticktime"),
+            DreamTerm::from(30_000_i64),
+            DreamTerm::from(60_000_i64),
+        ]),
+    );
+    let _ = host.drive(sched.process_table_mut());
+    let changed_tick_reply = poll_for_reply(&mut sched, &caller, &changed_tick_ref, 300);
+    assert!(
+        matches!(changed_tick_reply.view(), ReprView::Tuple(pair)
+            if pair.len() == 2
+                && matches!(pair[0].view(), ReprView::Atom(a) if a.atom().as_str() == "error")
+                && matches!(pair[1].view(), ReprView::Atom(a) if a.atom().as_str() == "not_supported")),
+        "tick-time mutation must remain explicit, got {changed_tick_reply:?}"
     );
 
     drop(rt);

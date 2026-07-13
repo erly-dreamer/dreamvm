@@ -3318,7 +3318,9 @@ async fn run_node(
     // listener is bound and the sync_nodes barrier has run by here, so the
     // child's connect-back has a reachable origin the instant the serve loop
     // services its parked connect request.
-    if let Some(user_mod) = custom_user_mod(&scheduler) {
+    if !matches!(deferred_remsh.as_ref(), Some(DeferredRemoteShell::Iex(_)))
+        && let Some(user_mod) = custom_user_mod(&scheduler)
+    {
         spawn_custom_user_process_concurrent(&mut scheduler, &user_mod)?;
     }
 
@@ -3327,8 +3329,8 @@ async fn run_node(
     // the remote shell concurrently only now: `user_drv:start_shell/1` may
     // park on `net_kernel:connect_node/1`, and the immediately-following
     // `run_until_signal` iteration can then perform that dial.
-    if let Some(target) = deferred_remsh.as_deref() {
-        spawn_remote_shell_concurrent(&mut scheduler, target)?;
+    if let Some(shell) = deferred_remsh.as_ref() {
+        spawn_remote_shell_concurrent(&mut scheduler, shell)?;
     }
 
     // DIST-STARTUP ORDERING: the deferred `-eval`/`-s`/`-run` shim MFAs. Spawn
@@ -4326,12 +4328,18 @@ fn local_hostname_for_node(erl_flags: &[String]) -> String {
 /// References: `lib/kernel/src/erl_distribution.erl:37-38,110-132` (the
 /// `init:get_argument(sname|name)` -> `ignore` path),
 /// `lib/kernel/src/net_kernel.erl` (`prim_inet:open` via `inet_tcp_dist`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum DeferredRemoteShell {
+    Erlang(String),
+    Iex(String),
+}
+
 fn configure_init_args(
     scheduler: &mut Scheduler,
     args: &DaemonArgs,
     effective_vm_args: Option<&Path>,
     native_dist_owns: bool,
-) -> Result<Option<String>, DaemonError> {
+) -> Result<Option<DeferredRemoteShell>, DaemonError> {
     let mut heart_seen = false;
     let mut pairs: Vec<(String, Vec<String>)> = Vec::new();
 
@@ -4469,21 +4477,22 @@ fn configure_init_args(
         );
     }
 
-    // OTP normally lets `user_drv:start/0` consume `-remsh` while user_sup is
-    // booting. DREAM cannot do that when its native distribution owns the
-    // node: the connection request is serviced by the daemon serve loop, and
-    // that loop starts only after the boot executor returns. Start user_drv in
-    // a temporary no-shell mode instead, then ask the live driver to start the
-    // remote shell once distribution is ready (see
-    // `spawn_remote_shell_concurrent`). Explicit user/shell-control flags keep
-    // their ordinary OTP ordering and are therefore not rewritten here.
+    // A remote shell cannot connect while the synchronous boot executor owns
+    // the scheduler because DREAM's native distribution transport is serviced
+    // by the later daemon loop. Erlang names its target in the `-remsh` init
+    // argument. IEx takes a separate route: `-user elixir` calls `iex:shell/0`,
+    // which reads `--remsh` from the plain arguments after `-extra`.
+    //
+    // Start the real user_drv in a temporary no-shell mode for either shape,
+    // then hand it the appropriate shell specification once distribution is
+    // ready. Other explicit user/shell-control flags retain OTP source order.
     let explicit_user_mode = pairs.iter().any(|(name, _)| {
         matches!(
             name.trim_start_matches(['-', '+']),
             "user" | "nouser" | "noshell" | "noinput" | "oldshell" | "master"
         )
     });
-    let deferred_remsh = (native_dist_owns && args.shell && !explicit_user_mode)
+    let erl_remsh = (native_dist_owns && args.shell && !explicit_user_mode)
         .then(|| {
             pairs
                 .iter()
@@ -4491,7 +4500,31 @@ fn configure_init_args(
                 .and_then(|(_, values)| values.first())
                 .cloned()
         })
-        .flatten();
+        .flatten()
+        .map(DeferredRemoteShell::Erlang);
+
+    let effective_user_is_elixir = pairs
+        .iter()
+        .rev()
+        .find_map(|(name, values)| match name.trim_start_matches(['-', '+']) {
+            "user" => Some(values.first().is_some_and(|value| value == "elixir")),
+            "nouser" | "noshell" | "noinput" | "oldshell" | "master" => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false);
+    let iex_remsh = (native_dist_owns
+        && effective_user_is_elixir
+        && plain_args.iter().any(|argument| argument == "+iex"))
+    .then(|| {
+        plain_args
+            .windows(2)
+            .find(|arguments| arguments[0] == "--remsh")
+            .map(|arguments| arguments[1].clone())
+    })
+    .flatten()
+    .map(DeferredRemoteShell::Iex);
+
+    let deferred_remsh = iex_remsh.or(erl_remsh);
     if deferred_remsh.is_some() {
         // Appended last because user_sup uses last matching shell-control flag.
         pairs.push(("-noshell".to_owned(), Vec::new()));
@@ -6775,31 +6808,42 @@ fn spawn_custom_user_process_concurrent(
 /// the resulting native connect request and carries the remote group protocol.
 fn spawn_remote_shell_concurrent(
     scheduler: &mut Scheduler,
-    target: &str,
+    shell: &DeferredRemoteShell,
 ) -> Result<(), DaemonError> {
     use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
     use dreamvm_sched::BootExecutor;
     use erly_symbols::Atom;
 
     let atom = |name: &'static [u8]| Atom::from_utf8(name).expect("static atom");
-    let target_charlist = erly_etf::Term::List {
-        elements: target
-            .chars()
-            .map(|codepoint| {
-                let codepoint = codepoint as u32;
-                if codepoint <= u8::MAX as u32 {
-                    erly_etf::Term::SmallInteger(codepoint as u8)
-                } else {
-                    erly_etf::Term::Integer(codepoint as i32)
-                }
-            })
-            .collect(),
-        tail: Box::new(erly_etf::Term::Nil),
+    let (target, module, function, arguments) = match shell {
+        DeferredRemoteShell::Erlang(target) => {
+            let target_charlist = erly_etf::Term::List {
+                elements: target
+                    .chars()
+                    .map(|codepoint| {
+                        let codepoint = codepoint as u32;
+                        if codepoint <= u8::MAX as u32 {
+                            erly_etf::Term::SmallInteger(codepoint as u8)
+                        } else {
+                            erly_etf::Term::Integer(codepoint as i32)
+                        }
+                    })
+                    .collect(),
+                tail: Box::new(erly_etf::Term::Nil),
+            };
+            let args = erly_etf::Term::Map(vec![(
+                erly_etf::Term::Atom(atom(b"initial_shell")),
+                erly_etf::Term::Tuple(vec![erly_etf::Term::Atom(atom(b"remote")), target_charlist]),
+            )]);
+            (target, atom(b"user_drv"), atom(b"start_shell"), vec![args])
+        }
+        DeferredRemoteShell::Iex(target) => (
+            target,
+            atom(b"dreamvm_user_io"),
+            atom(b"start_iex_shell"),
+            Vec::new(),
+        ),
     };
-    let args = erly_etf::Term::Map(vec![(
-        erly_etf::Term::Atom(atom(b"initial_shell")),
-        erly_etf::Term::Tuple(vec![erly_etf::Term::Atom(atom(b"remote")), target_charlist]),
-    )]);
     let script = BootScript {
         name: "remsh_spawn".into(),
         version: "1.0".into(),
@@ -6807,10 +6851,10 @@ fn spawn_remote_shell_concurrent(
             module: atom(b"erlang"),
             function: atom(b"spawn"),
             args: vec![
-                erly_etf::Term::Atom(atom(b"user_drv")),
-                erly_etf::Term::Atom(atom(b"start_shell")),
+                erly_etf::Term::Atom(module),
+                erly_etf::Term::Atom(function),
                 erly_etf::Term::List {
-                    elements: vec![args],
+                    elements: arguments,
                     tail: Box::new(erly_etf::Term::Nil),
                 },
             ],
@@ -6819,7 +6863,7 @@ fn spawn_remote_shell_concurrent(
 
     BootExecutor::new(scheduler)
         .run(&script)
-        .map_err(|e| DaemonError::load(format!("-remsh {target} spawn: {e}")))?;
+        .map_err(|e| DaemonError::load(format!("remote shell {target} spawn: {e}")))?;
     Ok(())
 }
 
@@ -6830,15 +6874,22 @@ fn spawn_remote_shell_concurrent(
 fn clear_deferred_remsh_noshell(scheduler: &mut Scheduler) {
     let current = Arc::clone(&*scheduler.init_args());
     let mut flags = current.flags.clone();
-    flags.remove("noshell");
+    if let Some(values) = flags.get_mut("noshell") {
+        values.pop();
+        if values.is_empty() {
+            flags.remove("noshell");
+        }
+    }
+    let mut ordered_flags = current.ordered_flags.clone();
+    if let Some(index) = ordered_flags
+        .iter()
+        .rposition(|(name, _)| name == "noshell")
+    {
+        ordered_flags.remove(index);
+    }
     let updated = dreamvm_interp::InitArgs {
         flags,
-        ordered_flags: current
-            .ordered_flags
-            .iter()
-            .filter(|(name, _)| name != "noshell")
-            .cloned()
-            .collect(),
+        ordered_flags,
         plain_arguments: current.plain_arguments.clone(),
         interactive_shell: current.interactive_shell,
     };
@@ -13530,7 +13581,10 @@ mod tests {
         let deferred = configure_init_args(&mut sched, &args, None, true)
             .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
 
-        assert_eq!(deferred.as_deref(), Some("target@host"));
+        assert_eq!(
+            deferred,
+            Some(DeferredRemoteShell::Erlang("target@host".to_owned()))
+        );
         assert_eq!(sched.init_args().get("noshell"), Some(&vec![Vec::new()]));
 
         clear_deferred_remsh_noshell(&mut sched);
@@ -13559,6 +13613,44 @@ mod tests {
 
         assert_eq!(deferred, None);
         assert_eq!(sched.init_args().get("noshell"), Some(&vec![Vec::new()]));
+    }
+
+    /// IEx reads `--remsh` from the plain arguments returned by
+    /// `init:get_plain_arguments/0`. Its `-user elixir` startup must be held in
+    /// no-shell mode until native distribution can service the connection.
+    #[test]
+    fn configure_init_args_defers_iex_remsh_plain_argument() {
+        let mut args = bare_daemon_args();
+        args.erl_flags = vec![
+            "-noshell".to_owned(),
+            "-user".to_owned(),
+            "elixir".to_owned(),
+            "-extra".to_owned(),
+            "--no-halt".to_owned(),
+            "+iex".to_owned(),
+            "--remsh".to_owned(),
+            "target@host".to_owned(),
+        ];
+        let mut sched = test_scheduler();
+
+        let deferred = configure_init_args(&mut sched, &args, None, true)
+            .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
+
+        assert_eq!(
+            deferred,
+            Some(DeferredRemoteShell::Iex("target@host".to_owned()))
+        );
+        assert_eq!(
+            sched.init_args().get("noshell"),
+            Some(&vec![Vec::new(), Vec::new()])
+        );
+
+        clear_deferred_remsh_noshell(&mut sched);
+        assert_eq!(sched.init_args().get("noshell"), Some(&vec![Vec::new()]));
+        assert_eq!(
+            sched.init_args().plain_arguments,
+            vec!["--no-halt", "+iex", "--remsh", "target@host"]
+        );
     }
 
     // -- configure_init_args: -extra / plain_arguments routing ------------------

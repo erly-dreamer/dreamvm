@@ -51,6 +51,7 @@
          start_standard_error/0, start_standard_error_link/0,
          ensure_kernel_io/0, ensure_kernel_io_no_user/0,
          start_user_process/1,
+         start_iex_shell/0,
          start_user_drv/0,
          start_init_sink/0,
          loop/2, user_drv_loop/1, init_sink_loop/0]).
@@ -186,6 +187,18 @@ ensure_kernel_io_no_user() ->
 start_user_process(Mod) ->
     _ = apply(Mod, start, []),
     settle_user_process(80).
+
+%% Start IEx after DREAM's native distribution loop is available.
+%%
+%% Elixir's `elixir:start/0` normally calls `user_drv:start/1` with the result
+%% of `iex:shell/0`. During a DREAM distributed boot the real `user_drv` is
+%% already alive in temporary no-shell mode, so use its supported live handoff
+%% instead. Calling `iex:shell/0` here preserves Elixir's local CLI processing
+%% and its remote `sync_remote/2` handshake; constructing a simpler remote MFA
+%% would incorrectly run options such as `-e` on the target node.
+-spec start_iex_shell() -> ok | {error, term()}.
+start_iex_shell() ->
+    user_drv:start_shell(#{initial_shell => iex:shell()}).
 
 %% Poll `whereis(user)` until the custom user process has registered the name,
 %% then run ONE more drive tick so the just-registered io_server (whose

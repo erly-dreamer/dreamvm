@@ -124,15 +124,15 @@ supported surface and calls out known gaps. Exit status, standard output, and
 standard error follow the language tool when they are part of its command-line
 contract.
 
-An Erlang shell may act as either side of a remote shell connection:
+Erlang and IEx shells may act as either side of a remote shell connection:
 
 ```console
 $ dreamvm erl --name console@127.0.0.1 --cookie local-dev \
     -- -remsh api@127.0.0.1
-```
 
-IEx uses a different startup path; see `dreamvm iex --help` for its current
-remote-shell support.
+$ dreamvm iex --name console@127.0.0.1 --cookie local-dev \
+    --remsh api@127.0.0.1
+```
 
 ### Compatibility command names
 

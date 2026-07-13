@@ -594,8 +594,11 @@ surface is still future work.
     `ELIXIR_CLI_DRY_RUN=1`). Needed so doctests have a compiled `.beam` with
     its `Docs` chunk (an in-memory `.exs` cannot surface `@doc`).
   - `iex`: dedicated launcher (`iex_erl_flags`), the interactive variant
-    (`-user elixir +iex`). Regression coverage pins `dream iex --version`
-    exiting successfully through the real Elixir user-shell path.
+    (`-user elixir +iex`). `--remsh` keeps IEx's local `sync_remote/2`
+    callback but defers the `user_drv` handoff until native distribution is
+    running. A real-PTY differential compares prompt identity, remote
+    evaluation, and history with pinned IEx against the same Elixir target.
+    Version coverage also runs through the real Elixir user-shell path.
   - `mix` -- dedicated launcher (`mix_erl_flags`): evaluates the real
     `bin/mix` body, `Mix.CLI.main()`, and forwards user arguments after `--`.
     It deliberately avoids `-S mix`: with the compat directory first on

@@ -240,7 +240,7 @@ the VM-wide teardown fallback and reports `shutdown`.
 | `install_code_host` | Read-only `code_server` query facade for `get_object_code` and `all_loaded` snapshots |
 | `install_io_host` | `group_leader` I/O protocol device; the convenience installer uses `DiscardSink` |
 | `install_global_host` | Local-node `global_name_server` registration, lookup, unregister, and send |
-| `install_net_kernel_host` | `net_kernel` state queries, connect requests, and nodeup/nodedown subscription forwarding |
+| `install_net_kernel_host` | `net_kernel` state queries, connect requests, equal-value tick synchronization, and nodeup/nodedown subscription forwarding |
 | `install_erpc_host` | Substrate-backed handler for inbound `erpc:execute_call/4` spawn requests |
 
 The lower-level `Supervised*Host` and `*Inbound` types exist for runtime
@@ -336,9 +336,10 @@ whether their command was accepted by a live task. `PgHostEvents` and
   the scheduler-side `CodeServer` path.
 - The global host is local-node only. It does not implement OTP's distributed
   lock-set and cluster conflict protocol.
-- The net_kernel host supports connect requests, but not disconnect, tick-time
-  mutation, socket options, allow lists, or kernel-spawn control calls. Those
-  requests return `{error, not_supported}`.
+- The net_kernel host supports connect requests and answers an equal-value
+  tick-time synchronization with `unchanged`. Disconnect, tick-time mutation,
+  socket options, allow lists, and kernel-spawn control calls return
+  `{error, not_supported}`.
 - The daemon currently installs the erpc host as an inert supervised presence;
   inbound erpc requests continue through the working BEAM-native distribution
   path until the scheduler producer is switched to `ErpcHostHandle`.

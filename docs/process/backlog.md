@@ -202,9 +202,6 @@ Current quality-of-life candidates:
 - **Mixed-language assembly completion.** Add pinned toolchain acquisition,
   isolated online/offline object reuse, and filesystem development overlays
   with defined precedence and reload invalidation.
-- **CLI tooling follow-ups.** Replace the stale public CLI reference with the
-  current command and launcher surfaces, and verify IEx's separate `--remsh`
-  startup path with a real PTY differential.
 - **Callback hibernation action.** Add the OTP `hibernate` action to
   `erly-genserver-core`, then expose it through DREAM's native service replies;
   `hibernate_after` already covers idle hibernation.

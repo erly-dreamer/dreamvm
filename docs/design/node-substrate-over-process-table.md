@@ -1152,12 +1152,14 @@ hook guards it.
   drives the real scheduler `apply_dist_events([NodeUp/NodeDown])` ->
   forward -> host -> `{nodeup/nodedown, peer}` to a real subscriber.
 
-  **Deferred (replied `{error, not_supported}`, never faked or hung):**
-  the connection-*control* surface (`{connect, ...}` / `{disconnect,
-  Node}` / `{new_ticktime, ...}` / `setopts` / `getopts` / `{allow,
-  Nodes}` / the kernel-spawn calls). DREAM's existing dist control owns
-  connection lifecycle + tick management today; moving those onto the host
-  is a follow-on once a consumer needs net_kernel-as-controller. The
+  `{connect, ...}` now parks a dial on the VM's connect queue and replies when
+  the native distribution loop resolves it. `{new_ticktime, Current, _}`
+  returns `unchanged`, which is the idempotent synchronization used by remote
+  shells. **Deferred (replied `{error, not_supported}`, never faked or hung):**
+  `{disconnect, Node}`, tick-time mutation, `setopts`, `getopts`, `{allow,
+  Nodes}`, and the kernel-spawn calls. DREAM's existing distribution control
+  owns connection lifecycle and live timers; the host must not report a change
+  until that state can be updated. The
   `{nodeup, Node, Info}` / `{nodedown, Node, Info}` info-list form
   (`monitor_nodes/2` options) stays on the EMULATOR path (the scheduler's
   `apply_nodeup_to_subscribers` info fan-out) and is not re-implemented at

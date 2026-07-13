@@ -422,8 +422,7 @@ const IEX_HELP: &str = r#"IEx options:
                       Defaults to .iex.exs or ~/.iex.exs when FILE is omitted
   --remsh NAME        Connect to NAME with a remote shell"#;
 
-const IEX_LIMITATIONS: &str = r#"DREAM limitations:
-  The IEx --remsh startup path is not yet covered by a PTY differential.
+const IEX_LIMITATIONS: &str = r#"DREAM limitation:
   The --pipe-to launcher mode is unavailable and exits with status 2."#;
 
 #[cfg(test)]
@@ -466,6 +465,6 @@ mod tests {
         assert!(ELIXIR_SHARED_HELP.contains("--pipe-to"));
         assert!(ELIXIR_LIMITATIONS.contains("unavailable"));
         assert!(IEX_HELP.contains("--remsh"));
-        assert!(IEX_LIMITATIONS.contains("not yet covered"));
+        assert!(IEX_LIMITATIONS.contains("unavailable"));
     }
 }

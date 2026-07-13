@@ -51,19 +51,28 @@ synchronous boot executor owns the scheduler. DREAM advertises
 `DFLAG_UNICODE_IO`, so the OTP target keeps modern encoded I/O requests instead
 of downgrading them to pre-R16 tuple shapes.
 
-The real-PTY differential runs both OTP and DREAM clients against the same
-pinned OTP target. It requires the target prompt, verifies `node()` runs on the
-target, evaluates an expression, and recalls it from shell history.
+The real-PTY differentials run the pinned language client and DREAM against the
+same pinned target. They require the target prompt, verify `node()` runs on the
+target, evaluate an expression, and recall it from shell history.
 
-This support statement is for the Erlang shell. IEx uses its own `-user elixir`
-startup path and still needs a separate PTY differential.
+IEx reaches the same deferred handoff through its own startup protocol. The
+launcher starts as `-user elixir`; `iex:shell/0` reads `--remsh` from the plain
+arguments and builds a local synchronization callback. DREAM preserves that
+callback and starts it only after native distribution can service the dial.
+During the handoff, OTP also calls `net_kernel:set_net_ticktime/1` with the
+target's interval. DREAM answers the equal-value case with OTP's `unchanged`;
+an actual timer change remains unsupported until live connections can be
+retimed honestly.
 
 ## Relevant implementation
 
 - `crates/dreamvm-bif-erlang/src/prim_tty.rs` implements the terminal NIFs.
 - `crates/dreamvm-sched/sources/dreamvm_user_io.erl` implements no-TTY user I/O.
 - `crates/dreamvm-interp/src/lib.rs` selects the configured user-I/O path.
-- `crates/dreamvm-cli/tests/dream_remsh_target_pty.rs` proves both remsh roles.
+- `crates/dreamvm-cli/tests/dream_remsh_target_pty.rs` proves both Erlang remsh
+  roles.
+- `crates/dreamvm-cli/tests/dream_iex_remsh_pty.rs` compares DREAM and pinned
+  IEx clients against the same pinned Elixir target.
 - `crates/dreamvm-cli/tests/dream_erl_lineedit_diff.rs` and the IEx PTY tests
   prove the local interactive stack.
 
