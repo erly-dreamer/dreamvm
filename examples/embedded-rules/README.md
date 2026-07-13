@@ -9,7 +9,10 @@ The manifest has one dependency, `dreamvm-native`. Its default `beam` feature
 is the smallest SDK capability that can execute OTP bytecode.
 
 The Erlang source is included in the executable and compiled by OTP modules
-running inside DREAM; compilation does not invoke `erlc` or start another VM.
+running inside DREAM through `compile_and_load_blocking`; this synchronous
+example runs on its main OS thread. Tokio applications use the async
+`compile_and_load` method with a timeout. Compilation does not invoke `erlc` or
+start another VM.
 This development setup reads the OTP modules from an installed code path. When
 `DREAM_OTP_ROOT` is unset, the example asks `erl` once for that path. Use a
 `RuntimeBundle::otp` archive or `dreamvm build` when the result must carry OTP

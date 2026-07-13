@@ -52,8 +52,8 @@ fn run(bundle: RuntimeBundle) -> Result<(), Box<dyn std::error::Error>> {
     let first = start(bundle.clone(), policy.clone())?;
     let second = start(bundle, policy)?;
 
-    let first_module = first.node().compile_and_load(PROBE)?;
-    let second_module = second.node().compile_and_load(PROBE)?;
+    let first_module = first.node().compile_and_load_blocking(PROBE)?;
+    let second_module = second.node().compile_and_load_blocking(PROBE)?;
     assert_eq!(first_module, "child_tool_probe");
     assert_eq!(second_module, "child_tool_probe");
 

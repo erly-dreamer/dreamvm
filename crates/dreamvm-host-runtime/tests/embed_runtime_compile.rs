@@ -1,30 +1,14 @@
-//! Embedded mode, the full round trip: **a Rust binary hosts DREAM, writes
-//! Erlang into it at runtime, calls it, and the Erlang calls back into Rust.**
+//! Runtime-backed tests for compiling Erlang source inside an embedded DREAM.
 //!
-//! No files. No `erlc`. No toolchain invocation. One process. Everything below
-//! goes through the PUBLIC embedding surface (`Dream::start` / `DreamConfig` /
-//! `Dream::node`), which is what a `main()` that links DREAM would write:
-//!
-//! 1. Boot an embedded DREAM with an OTP code path (`DreamConfig::library_dir`).
-//! 2. Register a native Rust gen_server on it, by name.
-//! 3. DEFINE an Erlang module at runtime -- `erl_scan` -> `erl_parse` ->
-//!    `compile:forms/2` -> `erlang:load_module/2`, the OTP compiler executing
-//!    *inside DREAM* -- whose body `gen_server:call`s that Rust server.
-//! 4. Call the freshly defined module.
-//! 5. Get the Rust server's answer back.
-//!
-//! The Elixir seam, for the record: DREAM runs Elixir's EVALUATOR fine
-//! (`Code.eval_string`, incl. `GenServer.call` into a native Rust server), but
-//! `defmodule` / `Code.compile_string` additionally needs the `:elixir`
-//! APPLICATION started -- it reads an `elixir_config` ETS table the application
-//! creates -- and no profile here boots an application controller. So step 3 is
-//! written in Erlang.
+//! The tests boot a VM with an installed OTP code path. OTP's scanner, parser,
+//! and compiler modules run inside DREAM; no `erlc` process is started. The
+//! loaded modules then call a Rust gen_server through the public facade.
 
 #![cfg(feature = "beam")]
 
 use std::path::PathBuf;
 
-use dreamvm_host_runtime::{Dream, DreamConfig, Node};
+use dreamvm_host_runtime::{CompileError, Dream, DreamConfig, Node};
 use dreamvm_nif::{ImportError, OwnedTerm, beam_module};
 use dreamvm_term::Term;
 use erly_etf::Term as EtfTerm;
@@ -42,10 +26,6 @@ fn exclusive_vm() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
-
-// ---------------------------------------------------------------------------
-// 2. The embedded business logic: a native Rust gen_server.
-// ---------------------------------------------------------------------------
 
 /// Answers `{add, A, B}` with `A + B`. Registered as `adder`; BEAM code reaches
 /// it with an ordinary `gen_server:call/2`.
@@ -89,10 +69,6 @@ impl GenServer for Adder {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Term helpers (the `Node::eval_blocking_terms` argument shapes).
-// ---------------------------------------------------------------------------
-
 fn atom(s: &str) -> Term {
     Term::atom(Atom::known(s))
 }
@@ -104,8 +80,7 @@ fn list(items: Vec<Term>) -> Term {
         .fold(Term::nil(), |acc, t| Term::cons(t, acc))
 }
 
-/// An Erlang STRING (a list of codepoints) -- what `erl_scan:string/1` takes.
-/// Not a binary.
+/// An Erlang string (a list of codepoints), as expected by `erl_scan:string/1`.
 fn erl_string(s: &str) -> Term {
     list(s.chars().map(|c| Term::int(c as i64)).collect())
 }
@@ -148,18 +123,12 @@ fn eval_terms(node: &Node, module: &str, function: &str, args: Vec<Term>) -> Ter
     .unwrap_or_else(|error| panic!("{module}:{function} failed: {error}"))
 }
 
-// ---------------------------------------------------------------------------
-// 3. Define an Erlang module at runtime, with DREAM's own hosted OTP compiler.
-// ---------------------------------------------------------------------------
-
 /// `erl_scan` -> `erl_parse:parse_form` per form -> `compile:forms/2` ->
-/// `erlang:load_module/2`. Every step is OTP code, executed BY DREAM.
+/// `erlang:load_module/2`, all running inside the embedded VM.
 fn define_erlang_module(node: &Node, src: &str) -> String {
-    // Scan.
     let scanned = eval_terms(node, "erl_scan", "string", vec![erl_string(src)]);
     let tokens = to_vec(&expect_tagged(&scanned, "ok")[1]);
 
-    // Split on `dot` tokens; parse each form.
     let mut forms = Vec::new();
     let mut chunk = Vec::new();
     for t in tokens {
@@ -180,7 +149,6 @@ fn define_erlang_module(node: &Node, src: &str) -> String {
         }
     }
 
-    // Compile, in memory.
     let opts = list(vec![atom("binary"), atom("return_errors")]);
     let compiled = eval_terms(node, "compile", "forms", vec![list(forms), opts]);
     let ok = expect_tagged(&compiled, "ok");
@@ -194,10 +162,7 @@ fn define_erlang_module(node: &Node, src: &str) -> String {
         "compile:forms/2 must return a binary image"
     );
 
-    // Load it into the running VM. `erlang:load_module/2` is OTP bytecode that
-    // guards `Prep when erlang:is_reference(Prep)` on the prepared-code handle
-    // (erlang.erl:7513) -- DREAM's handle is a reference, per OTP's
-    // `-opaque prepared_code() :: reference()` (erlang.erl:394).
+    // OTP represents prepared code as a reference, so DREAM's loader does too.
     let loaded = eval_terms(node, "erlang", "load_module", vec![ok[1].clone(), beam]);
     let m = expect_tagged(&loaded, "module");
     assert!(is_atom(&m[1], &module));
@@ -227,10 +192,6 @@ fn otp_root() -> Option<PathBuf> {
         .then(|| PathBuf::from(String::from_utf8(out.stdout).expect("utf8 root_dir").trim()))
 }
 
-// ---------------------------------------------------------------------------
-// The round trip.
-// ---------------------------------------------------------------------------
-
 #[test]
 fn a_rust_binary_writes_erlang_into_its_embedded_vm_and_the_erlang_calls_rust_back() {
     let Some(otp) = otp_root() else {
@@ -239,17 +200,13 @@ fn a_rust_binary_writes_erlang_into_its_embedded_vm_and_the_erlang_calls_rust_ba
     };
     let _vm = exclusive_vm();
 
-    // 1. Boot the embedded VM with an OTP code path. Without a library
-    //    directory the module set is empty and not even `lists` resolves.
     let dream = Dream::start(DreamConfig::new().library_dir(otp.join("lib")))
         .expect("embedded DREAM boots");
     let node = dream.node();
 
-    // 2. The Rust service, registered under a name BEAM code can reach.
     node.spawn_gen_server::<Adder>("adder".parse().unwrap(), EtfTerm::Nil)
         .expect("spawn the native gen_server");
 
-    // 3. Write Erlang, at runtime, from Rust. Its body calls the Rust server.
     let module = define_erlang_module(
         node,
         "-module(bridge).\n\
@@ -258,7 +215,6 @@ fn a_rust_binary_writes_erlang_into_its_embedded_vm_and_the_erlang_calls_rust_ba
     );
     assert_eq!(module, "bridge");
 
-    // 4. + 5. Call the freshly defined Erlang, which calls back into Rust.
     let sum: i64 = node
         .eval_blocking("bridge", "add", &[2i64, 40i64])
         .expect("bridge:add/2 -> gen_server:call(adder, ..) -> the Rust server");
@@ -283,14 +239,9 @@ fn default_config_without_library_dirs_reaches_no_beam_module() {
     dream.stop();
 }
 
-/// The same round trip, through the PROMOTED one-liner: `Node::compile_and_load`.
-///
-/// The scan / parse / compile / load pipeline is a capability an embedder wants,
-/// not a test convenience, so it lives on `Node`. This is the exact shape the
-/// README shows: a Rust binary compiles Erlang into its own embedded VM, and
-/// that Erlang calls straight back into a supervised Rust gen_server.
+/// The async facade compiles, loads, and calls a module on one running VM.
 #[test]
-fn compile_and_load_is_the_whole_round_trip_in_one_call() {
+fn compile_and_load_async_runs_the_complete_pipeline() {
     let Some(otp) = otp_root() else {
         eprintln!("SKIP: no OTP root");
         return;
@@ -304,30 +255,31 @@ fn compile_and_load_is_the_whole_round_trip_in_one_call() {
     node.spawn_gen_server::<Adder>("adder".parse().unwrap(), EtfTerm::Nil)
         .expect("the native Rust gen_server starts");
 
-    let module = node
-        .compile_and_load(
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("Tokio runtime builds");
+    let module = runtime
+        .block_on(node.compile_and_load(
             "-module(bridge).\n\
              -export([add/2]).\n\
              add(A, B) -> gen_server:call(adder, {add, A, B}).\n",
-        )
+            std::time::Duration::from_secs(10),
+        ))
         .expect("DREAM compiles and loads Erlang it was handed at runtime");
     assert_eq!(module, "bridge");
 
     let sum: i64 = node
         .eval_blocking("bridge", "add", &[2i64, 40i64])
         .expect("the freshly-compiled Erlang calls the Rust server");
-    assert_eq!(
-        sum, 42,
-        "2 + 40, via Erlang DREAM compiled, answered by Rust"
-    );
+    assert_eq!(sum, 42);
 
     dream.stop();
 }
 
-/// A compile error comes back as an `Err` carrying the compiler's own
-/// diagnostics -- not a panic, and not a silently-empty module.
+/// Compiler diagnostics retain OTP's structured error and warning terms.
 #[test]
-fn compile_and_load_surfaces_compiler_errors() {
+fn compile_and_load_async_surfaces_compiler_errors() {
     let Some(otp) = otp_root() else {
         eprintln!("SKIP: no OTP root");
         return;
@@ -338,13 +290,19 @@ fn compile_and_load_surfaces_compiler_errors() {
         .expect("embedded DREAM boots");
     let node = dream.node();
 
-    let err = node
-        .compile_and_load("-module(broken).\n-export([f/0]).\nf() -> undefined_fun().\n")
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("Tokio runtime builds");
+    let err = runtime
+        .block_on(node.compile_and_load(
+            "-module(broken).\n-export([f/0]).\nf() -> undefined_fun().\n",
+            std::time::Duration::from_secs(10),
+        ))
         .expect_err("a call to an undefined local function must not compile");
-    let rendered = format!("{err:?}");
     assert!(
-        rendered.contains("compile:forms/2 failed"),
-        "the compiler's own diagnostics should survive: {rendered}"
+        matches!(err, CompileError::Compiler { .. }),
+        "expected compiler diagnostics, got {err:?}"
     );
 
     dream.stop();
@@ -373,7 +331,7 @@ fn dream_config_controls_breaking_import_reloads() {
     .expect("strict embedded DREAM boots");
     strict
         .node()
-        .compile_and_load(good)
+        .compile_and_load_blocking(good)
         .expect("initial import target loads");
     assert_eq!(
         strict_import::value(strict.node()).expect("initial import works"),
@@ -381,7 +339,7 @@ fn dream_config_controls_breaking_import_reloads() {
     );
     let rejection = strict
         .node()
-        .compile_and_load(breaking)
+        .compile_and_load_blocking(breaking)
         .expect_err("strict mode rejects a breaking reload");
     assert!(
         rejection.to_string().contains("native_imports"),
@@ -401,11 +359,11 @@ fn dream_config_controls_breaking_import_reloads() {
     .expect("permissive embedded DREAM boots");
     permissive
         .node()
-        .compile_and_load(good)
+        .compile_and_load_blocking(good)
         .expect("initial import target loads");
     permissive
         .node()
-        .compile_and_load(breaking)
+        .compile_and_load_blocking(breaking)
         .expect("permissive mode accepts a breaking reload");
     assert!(matches!(
         strict_import::value(permissive.node()),

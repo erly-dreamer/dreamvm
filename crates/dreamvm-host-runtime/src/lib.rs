@@ -201,12 +201,12 @@ pub use embed::{
 pub use embed::{BootError, Dream, DreamConfig};
 #[cfg(feature = "beam")]
 pub use net_kernel_host::{NetKernelHostInbound, SupervisedNetKernelHost, install_net_kernel_host};
-#[cfg(feature = "beam")]
-pub use node::EvalError;
 pub use node::{
     CallError, IntoNodeDest, IntrospectionError, Node, NodeDest, NodeDestError, ProcessHandle,
     ProcessHome, ResolveError, SendError, SpawnError, SpawnProcessError,
 };
+#[cfg(feature = "beam")]
+pub use node::{CompileError, EvalError};
 // Async and bounded-thread process homes.
 pub use process_tier::{
     AsyncCtx, DEFAULT_THREAD_CEILING, ExitReasonExt, ProcessSpec, RecvTimeout,

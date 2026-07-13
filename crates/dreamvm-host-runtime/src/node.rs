@@ -14,6 +14,9 @@
 //!   capacity then the reply under a caller timeout (cancelling + killing the
 //!   runner on expiry or future drop). The blocking form is for ordinary OS
 //!   threads.
+//! - [`Node::compile_and_load`] and [`Node::compile_and_load_blocking`] compile
+//!   a small Erlang source module with the compiler running inside this VM,
+//!   then install it. The async form has one timeout for the complete pipeline.
 //! - [`Node::call`] and [`Node::call_blocking`] make a `gen_call` to an existing
 //!   process using the OTP 24+ alias-form envelope.
 //! - [`Node::send`] is fire-and-forget `!` (a gen_server sees it as
@@ -106,6 +109,55 @@ impl std::error::Error for EvalError {
             _ => None,
         }
     }
+}
+
+/// Why [`Node::compile_and_load`] could not install an Erlang module.
+#[cfg(feature = "beam")]
+#[derive(Debug, thiserror::Error)]
+pub enum CompileError {
+    /// One stage could not run to completion in the VM.
+    #[error("{stage} failed: {source}")]
+    Eval {
+        /// The compiler pipeline stage being evaluated.
+        stage: &'static str,
+        /// The underlying eval failure.
+        #[source]
+        source: EvalError,
+    },
+    /// `erl_scan:string/1` rejected the source text.
+    #[error("Erlang scanner rejected the source: {reply:?}")]
+    Scan {
+        /// The scanner's detached error reply.
+        reply: OwnedTerm,
+    },
+    /// `erl_parse:parse_form/1` rejected one source form.
+    #[error("Erlang parser rejected a source form: {reply:?}")]
+    Parse {
+        /// The parser's detached error reply.
+        reply: OwnedTerm,
+    },
+    /// `compile:forms/2` returned compiler diagnostics.
+    #[error("Erlang compilation failed: {errors:?}")]
+    Compiler {
+        /// Compiler errors in OTP's native diagnostic shape.
+        errors: OwnedTerm,
+        /// Compiler warnings returned with the errors.
+        warnings: OwnedTerm,
+    },
+    /// `erlang:load_module/2` rejected the compiled module.
+    #[error("Erlang module loading failed: {reply:?}")]
+    Load {
+        /// The loader's detached error reply.
+        reply: OwnedTerm,
+    },
+    /// A compiler stage returned a value outside its documented protocol.
+    #[error("{stage} returned an unexpected value: {reply:?}")]
+    Protocol {
+        /// The stage whose result could not be decoded.
+        stage: &'static str,
+        /// The detached reply received from the VM.
+        reply: OwnedTerm,
+    },
 }
 
 /// A cloneable, `Send` handle into a running DREAM VM for off-VM callers.
@@ -496,7 +548,7 @@ impl Node {
             .map(|term| OwnedTerm::from_raw(&term))
     }
 
-    /// Raw-term implementation for [`Self::compile_and_load`] and
+    /// Raw-term implementation for [`Self::compile_and_load_blocking`] and
     /// [`Self::eval_blocking_terms`].
     #[cfg(feature = "beam")]
     fn eval_blocking_raw_terms(
@@ -536,92 +588,144 @@ impl Node {
         }
     }
 
+    /// Run one compiler stage within the remaining compile timeout.
+    #[cfg(feature = "beam")]
+    async fn compile_eval(
+        &self,
+        stage: CompileStage,
+        args: Vec<Term>,
+        started: tokio::time::Instant,
+        timeout: Duration,
+    ) -> Result<Term, CompileError> {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(CompileError::Eval {
+                stage: stage.label(),
+                source: EvalError::Timeout,
+            });
+        }
+        let args = args
+            .iter()
+            .map(|term| OffHeapTerm::detach(term).into_term())
+            .collect();
+        let (module, function) = stage.mfa();
+        match tokio::time::timeout(
+            remaining,
+            self.eval_outcome(module, function, args, remaining),
+        )
+        .await
+        {
+            Ok(result) => result.map_err(|source| CompileError::Eval {
+                stage: stage.label(),
+                source,
+            }),
+            Err(_elapsed) => Err(CompileError::Eval {
+                stage: stage.label(),
+                source: EvalError::Timeout,
+            }),
+        }
+    }
+
     /// Compile Erlang source with the compiler modules loaded in this VM, load
     /// the result, and return its module name.
     ///
     /// The pipeline is `erl_scan:string/1` -> `erl_parse:parse_form/1` per
     /// form -> `compile:forms/2` -> `erlang:load_module/2`. The VM's code path
-    /// must include the OTP `compiler` and `stdlib` modules. Once this returns,
-    /// the module is available to [`Self::eval_blocking`] and BEAM processes.
+    /// must include the OTP `compiler` and `stdlib` modules. `timeout` covers
+    /// the complete scan, parse, compile, and load pipeline. Once this returns,
+    /// the module is available to [`Self::eval`] and BEAM processes.
     ///
-    /// This method blocks while it runs several evaluations. Do not call it on
-    /// a Tokio worker thread; use a dedicated thread or `spawn_blocking`.
+    /// # Errors
+    ///
+    /// Returns [`CompileError::Compiler`] with OTP's detached error and warning
+    /// terms when the source does not compile. Eval, scanner, parser, loader,
+    /// and protocol failures retain the stage that produced them.
     ///
     /// This is not a replacement for `erlc` in a build. `compile:forms/2` has no
     /// `epp` file context, so filesystem includes are not resolved and the
     /// generated module has no source-named chunks.
     ///
+    /// # Cancellation
+    ///
+    /// Dropping the future cancels the currently running compiler stage and
+    /// unregisters its reply alias. Stages that already completed are not
+    /// rolled back. In particular, cancellation can race with the final load:
+    /// if `erlang:load_module/2` has already installed the module, dropping its
+    /// reply does not unload it.
+    #[cfg(feature = "beam")]
+    pub async fn compile_and_load(
+        &self,
+        src: &str,
+        timeout: Duration,
+    ) -> Result<String, CompileError> {
+        let started = tokio::time::Instant::now();
+        let chars = compile_source_chars(src);
+        let scanned = self
+            .compile_eval(CompileStage::Scan, vec![chars], started, timeout)
+            .await?;
+        let tokens = compile_scan_result(&scanned)?;
+
+        let mut forms = Vec::new();
+        for form_tokens in compile_form_tokens(&tokens) {
+            let parsed = self
+                .compile_eval(CompileStage::Parse, vec![form_tokens], started, timeout)
+                .await?;
+            forms.push(compile_parse_result(&parsed)?);
+        }
+
+        let compiled = self
+            .compile_eval(
+                CompileStage::Compile,
+                compile_forms_args(forms),
+                started,
+                timeout,
+            )
+            .await?;
+        let (module, beam, name) = compile_result(&compiled)?;
+        let loaded = self
+            .compile_eval(CompileStage::Load, vec![module, beam], started, timeout)
+            .await?;
+        validate_loaded_module(&loaded, &name)?;
+        Ok(name)
+    }
+
+    /// Blocking counterpart to [`Self::compile_and_load`] for an ordinary OS
+    /// thread. It has no timeout and may remain parked while compiler code is
+    /// running.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same structured [`CompileError`] variants as the async
+    /// method. A full ingress lane is reported through [`CompileError::Eval`]
+    /// because the blocking path does not wait for channel capacity.
+    ///
     /// # Panics
     ///
-    /// Panics when called from a Tokio async execution context.
+    /// Panics when called from a Tokio async execution context. Use
+    /// [`Self::compile_and_load`] there, or move this call to
+    /// `tokio::task::spawn_blocking`.
     #[cfg(feature = "beam")]
-    pub fn compile_and_load(&self, src: &str) -> Result<String, EvalError> {
-        fn decode_err(what: &str, got: &Term) -> EvalError {
-            EvalError::InvalidReply(format!("{what}: unexpected {got:?}"))
-        }
-        fn erl_list(items: Vec<Term>) -> Term {
-            items
-                .into_iter()
-                .rev()
-                .fold(Term::nil(), |acc, t| Term::cons(t, acc))
-        }
-        fn elem(t: &Term, tag: &str, idx: usize, what: &str) -> Result<Term, EvalError> {
-            t.as_tuple()
-                .filter(|e| e.first().is_some_and(|h| is_atom(h, tag)))
-                .and_then(|e| e.get(idx).cloned())
-                .ok_or_else(|| decode_err(what, t))
-        }
-
-        // `erl_scan:string/1` takes an Erlang STRING (a list of codepoints),
-        // NOT a binary.
-        let chars = erl_list(src.chars().map(|c| Term::int(c as i64)).collect());
-        let scanned = self.eval_blocking_raw_terms("erl_scan", "string", vec![chars])?;
-        let tokens = elem(&scanned, "ok", 1, "erl_scan:string/1")?;
-
-        // A form is `dot`-terminated: split the token list on `dot`, parse each
-        // chunk into an abstract form.
-        let mut forms = Vec::new();
-        let mut chunk = Vec::new();
-        for token in cons_iter(&tokens) {
-            let is_dot = token
-                .as_tuple()
-                .and_then(|e| e.first().cloned())
-                .is_some_and(|h| is_atom(&h, "dot"));
-            chunk.push(token);
-            if is_dot {
-                let form_tokens = erl_list(std::mem::take(&mut chunk));
-                let parsed =
-                    self.eval_blocking_raw_terms("erl_parse", "parse_form", vec![form_tokens])?;
-                forms.push(elem(&parsed, "ok", 1, "erl_parse:parse_form/1")?);
-            }
-        }
-
-        let opts = erl_list(vec![
-            Term::atom(mfa_atom("binary")),
-            Term::atom(mfa_atom("return_errors")),
-        ]);
-        let compiled =
-            self.eval_blocking_raw_terms("compile", "forms", vec![erl_list(forms), opts])?;
-
-        // `{ok, Module, Beam}`, or `{error, Errors, Warnings}` carrying the
-        // compiler's own diagnostics -- far more use than a flattened string,
-        // so surface them rather than swallowing them.
-        let module = elem(&compiled, "ok", 1, "compile:forms/2").map_err(|_| {
-            EvalError::InvalidReply(format!("compile:forms/2 failed: {compiled:?}"))
-        })?;
-        let beam = elem(&compiled, "ok", 2, "compile:forms/2")?;
-        let name = match module.view() {
-            dreamvm_term::ReprView::Atom(a) => a.atom().as_str().to_string(),
-            _ => return Err(decode_err("compile:forms/2 module name", &module)),
+    pub fn compile_and_load_blocking(&self, src: &str) -> Result<String, CompileError> {
+        let eval = |stage: CompileStage, args: Vec<Term>| {
+            let (module, function) = stage.mfa();
+            self.eval_blocking_raw_terms(module, function, args)
+                .map_err(|source| CompileError::Eval {
+                    stage: stage.label(),
+                    source,
+                })
         };
 
-        // `erlang:load_module/2` is OTP BYTECODE, not a BIF, and it guards its
-        // prepared-code handle on `is_reference/1` (erlang.erl:7513, per
-        // `-opaque prepared_code() :: reference()` at erlang.erl:394).
-        let loaded = self.eval_blocking_raw_terms("erlang", "load_module", vec![module, beam])?;
-        elem(&loaded, "module", 1, "erlang:load_module/2").map_err(|_| {
-            EvalError::InvalidReply(format!("erlang:load_module/2 failed: {loaded:?}"))
-        })?;
+        let scanned = eval(CompileStage::Scan, vec![compile_source_chars(src)])?;
+        let tokens = compile_scan_result(&scanned)?;
+        let mut forms = Vec::new();
+        for form_tokens in compile_form_tokens(&tokens) {
+            let parsed = eval(CompileStage::Parse, vec![form_tokens])?;
+            forms.push(compile_parse_result(&parsed)?);
+        }
+        let compiled = eval(CompileStage::Compile, compile_forms_args(forms))?;
+        let (module, beam, name) = compile_result(&compiled)?;
+        let loaded = eval(CompileStage::Load, vec![module, beam])?;
+        validate_loaded_module(&loaded, &name)?;
         Ok(name)
     }
 
@@ -1662,6 +1766,160 @@ fn cons_iter(list: &Term) -> Vec<Term> {
         cur = next;
     }
     out
+}
+
+#[cfg(feature = "beam")]
+#[derive(Clone, Copy)]
+enum CompileStage {
+    Scan,
+    Parse,
+    Compile,
+    Load,
+}
+
+#[cfg(feature = "beam")]
+impl CompileStage {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Scan => "erl_scan:string/1",
+            Self::Parse => "erl_parse:parse_form/1",
+            Self::Compile => "compile:forms/2",
+            Self::Load => "erlang:load_module/2",
+        }
+    }
+
+    fn mfa(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Scan => ("erl_scan", "string"),
+            Self::Parse => ("erl_parse", "parse_form"),
+            Self::Compile => ("compile", "forms"),
+            Self::Load => ("erlang", "load_module"),
+        }
+    }
+}
+
+#[cfg(feature = "beam")]
+fn compile_list(items: Vec<Term>) -> Term {
+    items
+        .into_iter()
+        .rev()
+        .fold(Term::nil(), |tail, head| Term::cons(head, tail))
+}
+
+#[cfg(feature = "beam")]
+fn compile_source_chars(source: &str) -> Term {
+    // erl_scan:string/1 accepts an Erlang string: a list of codepoints.
+    compile_list(source.chars().map(|ch| Term::int(ch as i64)).collect())
+}
+
+#[cfg(feature = "beam")]
+fn compile_tagged_value(reply: &Term, tag: &str, index: usize) -> Option<Term> {
+    reply
+        .as_tuple()
+        .filter(|elements| elements.first().is_some_and(|head| is_atom(head, tag)))
+        .and_then(|elements| elements.get(index).cloned())
+}
+
+#[cfg(feature = "beam")]
+fn compile_protocol_error(stage: &'static str, reply: &Term) -> CompileError {
+    CompileError::Protocol {
+        stage,
+        reply: OwnedTerm::from_raw(reply),
+    }
+}
+
+#[cfg(feature = "beam")]
+fn compile_scan_result(reply: &Term) -> Result<Term, CompileError> {
+    if let Some(tokens) = compile_tagged_value(reply, "ok", 1) {
+        return Ok(tokens);
+    }
+    if compile_tagged_value(reply, "error", 1).is_some() {
+        return Err(CompileError::Scan {
+            reply: OwnedTerm::from_raw(reply),
+        });
+    }
+    Err(compile_protocol_error("erl_scan:string/1", reply))
+}
+
+#[cfg(feature = "beam")]
+fn compile_parse_result(reply: &Term) -> Result<Term, CompileError> {
+    if let Some(form) = compile_tagged_value(reply, "ok", 1) {
+        return Ok(form);
+    }
+    if compile_tagged_value(reply, "error", 1).is_some() {
+        return Err(CompileError::Parse {
+            reply: OwnedTerm::from_raw(reply),
+        });
+    }
+    Err(compile_protocol_error("erl_parse:parse_form/1", reply))
+}
+
+#[cfg(feature = "beam")]
+fn compile_form_tokens(tokens: &Term) -> Vec<Term> {
+    let mut forms = Vec::new();
+    let mut current = Vec::new();
+    for token in cons_iter(tokens) {
+        let is_dot = token
+            .as_tuple()
+            .and_then(|elements| elements.first().cloned())
+            .is_some_and(|head| is_atom(&head, "dot"));
+        current.push(token);
+        if is_dot {
+            forms.push(compile_list(std::mem::take(&mut current)));
+        }
+    }
+    forms
+}
+
+#[cfg(feature = "beam")]
+fn compile_forms_args(forms: Vec<Term>) -> Vec<Term> {
+    let options = compile_list(vec![
+        Term::atom(mfa_atom("binary")),
+        Term::atom(mfa_atom("return_errors")),
+    ]);
+    vec![compile_list(forms), options]
+}
+
+#[cfg(feature = "beam")]
+fn compile_result(reply: &Term) -> Result<(Term, Term, String), CompileError> {
+    if let (Some(module), Some(beam)) = (
+        compile_tagged_value(reply, "ok", 1),
+        compile_tagged_value(reply, "ok", 2),
+    ) {
+        let ReprView::Atom(atom) = module.view() else {
+            return Err(compile_protocol_error("compile:forms/2", reply));
+        };
+        let name = atom.atom().as_str().to_owned();
+        return Ok((module, beam, name));
+    }
+
+    if let (Some(errors), Some(warnings)) = (
+        compile_tagged_value(reply, "error", 1),
+        compile_tagged_value(reply, "error", 2),
+    ) {
+        return Err(CompileError::Compiler {
+            errors: OwnedTerm::from_raw(&errors),
+            warnings: OwnedTerm::from_raw(&warnings),
+        });
+    }
+
+    Err(compile_protocol_error("compile:forms/2", reply))
+}
+
+#[cfg(feature = "beam")]
+fn validate_loaded_module(reply: &Term, expected: &str) -> Result<(), CompileError> {
+    if let Some(module) = compile_tagged_value(reply, "module", 1) {
+        if matches!(module.view(), ReprView::Atom(atom) if atom.atom().as_str() == expected) {
+            return Ok(());
+        }
+        return Err(compile_protocol_error("erlang:load_module/2", reply));
+    }
+    if compile_tagged_value(reply, "error", 1).is_some() {
+        return Err(CompileError::Load {
+            reply: OwnedTerm::from_raw(reply),
+        });
+    }
+    Err(compile_protocol_error("erlang:load_module/2", reply))
 }
 
 /// Blocking typed imports use the same isolated runner as

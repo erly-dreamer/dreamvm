@@ -243,8 +243,9 @@ safe.
   Rust blocks the entire VM scheduler thread.
 - Use `ProcessSpec::async_task` for async libraries and
   `ProcessSpec::thread` for truly blocking or thread-affine libraries.
-- Do not use `Node::eval_blocking` or `Node::call_blocking` from a Tokio worker
-  or scheduler-owned context.
+- Do not use `Node::eval_blocking`, `Node::call_blocking`, or
+  `Node::compile_and_load_blocking` from a Tokio worker or scheduler-owned
+  context.
 - Do not move or poll a fiber from another thread. DREAM pins each fiber to its
   first scheduler and enforces that invariant at runtime.
 - Keep values crossing traps, threads, and off-VM channels owned. Use codec

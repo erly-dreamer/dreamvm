@@ -72,7 +72,7 @@ pages are reserved, but `dreamvm lint` does not emit them yet.
 | `DVM-L010` | `panic-in-drop` | built in | `panic!`, `unwrap`, or `expect` inside `Drop`. |
 | `DVM-L011` | `process-exit-in-native` | built in | Process code that exits or aborts the host OS process. |
 | `DVM-L012` | `spawn-outside-the-model` | built in | A bare OS-thread or Tokio-runtime spawn inside native process code. |
-| `DVM-L020` | `blocking-twin-in-wrong-tier` | built in | `call_blocking`, `eval_blocking`, or `send_blocking` from async or scheduler code. |
+| `DVM-L020` | `blocking-twin-in-wrong-tier` | built in | A blocking facade method, including `compile_and_load_blocking`, from async or scheduler code. |
 | `DVM-L021` | `ambient-clock-in-process` | built in | Direct wall or monotonic clock reads where the process environment should supply time. |
 | `DVM-L030` | `persistent-term-put-in-loop` | built in | A `persistent_term:put` evaluation inside a loop. |
 | `DVM-L031` | `big-parent-pinned` | catalog only, advisory | A small borrowed slice that keeps a large binary alive. |

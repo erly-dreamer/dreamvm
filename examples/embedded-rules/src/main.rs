@@ -109,7 +109,7 @@ fn run() -> Result<Quote, Box<dyn std::error::Error>> {
 
     // The source is part of this Rust binary. OTP's compiler modules execute
     // inside DREAM; this does not invoke erlc or start another VM.
-    let module = node.compile_and_load(include_str!("../beam/order_rules.erl"))?;
+    let module = node.compile_and_load_blocking(include_str!("../beam/order_rules.erl"))?;
     if module != "order_rules" {
         return Err(io::Error::other(format!("loaded unexpected module {module}")).into());
     }

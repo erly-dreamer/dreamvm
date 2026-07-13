@@ -438,6 +438,7 @@ impl Scanner {
 const ENV_EFFECT_VERBS: &[&str] = &[
     "offload",
     "call_blocking",
+    "compile_and_load_blocking",
     "eval_blocking",
     "send_blocking",
     "call_nb",
@@ -449,6 +450,7 @@ const ENV_EFFECT_VERBS: &[&str] = &[
 /// The blocking twins (L020). DREAM-distinctive, so name-matching is safe.
 const BLOCKING_TWINS: &[&str] = &[
     "call_blocking",
+    "compile_and_load_blocking",
     "eval_blocking",
     "send_blocking",
     "multi_call_blocking",
@@ -676,6 +678,11 @@ mod tests {
         assert!(
             fires(pos_bif, "DVM-L020"),
             "eval_blocking in a #[bif] must fire"
+        );
+        let pos_compile = r#"async fn f(node: Node) { node.compile_and_load_blocking(src); }"#;
+        assert!(
+            fires(pos_compile, "DVM-L020"),
+            "compile_and_load_blocking in async must fire"
         );
         // Negative: the blocking twin on the thread tier (a plain sync fn) is fine.
         let neg = r#"fn f(env: E) { env.call_blocking(x); }"#;

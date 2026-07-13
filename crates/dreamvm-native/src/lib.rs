@@ -370,7 +370,7 @@ pub mod process {
         TypedGenServer, TypedHibernate, calls,
     };
     #[cfg(feature = "beam")]
-    pub use dreamvm_host_runtime::{EvalError, NativeFiber, register_native_fiber};
+    pub use dreamvm_host_runtime::{CompileError, EvalError, NativeFiber, register_native_fiber};
     // The fiber timeout is re-exported under a distinct name. The thread
     // context's channel-backed timeout also carries `Closed`, while a fiber
     // mailbox does not close.
@@ -555,7 +555,8 @@ pub mod prelude {
     };
     #[cfg(feature = "beam")]
     pub use crate::process::{
-        EvalError, NativeFiber, register_native_fiber, register_native_typed_gen_server,
+        CompileError, EvalError, NativeFiber, register_native_fiber,
+        register_native_typed_gen_server,
     };
     pub use crate::resources::{
         NifResource, OnOwnerDown, Resource, ResourceError, ResourceRef, ResourceState, resource,

@@ -197,21 +197,23 @@ one-shot escapes to a pool via `env.offload`. Both are visible to the VM.",
         slug: "blocking-twin-in-wrong-tier",
         tier: Tier::A,
         default: DefaultLevel::Warn,
-        title: "call_blocking/eval_blocking/send_blocking in an async or in-scheduler body",
-        blessed: "use the async twin (call / eval / send) off the Env in these tiers",
-        doc: "03-env-and-suspend.md, 06-imports.md",
+        title: "blocking facade method in an async or in-scheduler body",
+        blessed: "use the async counterpart in these tiers",
+        doc: "03-env-and-suspend.md, 06-imports.md, 14-embedding.md",
         explain: "\
 The `*_blocking` twins park the calling THREAD until the reply lands. That is\n\
 correct on the thread tier. Inside an `async fn` or an in-scheduler `#[bif]`\n\
-callback it parks a shared carrier -- exactly the misuse the type system\n\
-documents it cannot catch (both tiers see the same `Env`-shaped surface).\n\
+callback it parks a shared carrier. The type system cannot reject every call\n\
+because the same facade handles are also valid on ordinary OS threads.\n\
 \n\
-Flagged: `call_blocking`, `eval_blocking`, `send_blocking` (and\n\
-`multi_call_blocking`) called inside an `async fn` or a `#[bif]` fn.\n\
+Flagged: `call_blocking`, `compile_and_load_blocking`, `eval_blocking`,\n\
+`send_blocking`, and `multi_call_blocking` called inside an `async fn` or a\n\
+`#[bif]` fn.\n\
 \n\
-Blessed: use the async twin (`call`, `eval`, `send`, `call_nb`) so the runtime\n\
-suspends the process instead of pinning a carrier. The watchdog is the runtime\n\
-backstop; this lint catches the common shapes before they ship.",
+Blessed: use the async twin (`call`, `compile_and_load`, `eval`, `send`,\n\
+`call_nb`) so the runtime suspends the process instead of pinning a carrier.\n\
+The watchdog is the runtime backstop; this lint catches the common shapes\n\
+before they ship.",
     },
     LintDef {
         id: "DVM-L021",
@@ -331,8 +333,8 @@ GC, mid unwind, on any thread. Reaching an `Env` capability from there\n\
 time against a process that may already be gone.\n\
 \n\
 Flagged inside a `Drop` impl: distinctive Env-effect verbs -- offload,\n\
-call_blocking, eval_blocking, send_blocking, call_nb, monotonic_time,\n\
-system_time, checkpoint.\n\
+call_blocking, compile_and_load_blocking, eval_blocking, send_blocking,\n\
+call_nb, monotonic_time, system_time, checkpoint.\n\
 \n\
 Blessed: Drop is memory only. Effects that must run when an owner dies belong\n\
 in `on_owner_down`, which the runtime calls at a defined point with a live\n\

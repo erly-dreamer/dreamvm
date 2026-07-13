@@ -235,15 +235,18 @@ and supervision APIs.
 
 ## Cancellation, quiescence, and shutdown
 
-Async calls and evals wait for bounded ingress capacity. A call timeout or
-future drop unregisters its reply alias. Eval cancellation additionally kills
-the transient BEAM runner. Sends complete once the scheduler accepts the
-message; they do not wait for the receiver to consume it.
+Async calls, evals, and source compilation wait for bounded ingress capacity.
+A call timeout or future drop unregisters its reply alias. Eval cancellation
+additionally kills the transient BEAM runner. Source compilation uses the eval
+runner protocol for each stage and applies one timeout to the complete
+pipeline. A cancelled final load can still have installed the module before
+its reply was dropped. Sends complete once the scheduler accepts the message;
+they do not wait for the receiver to consume it.
 
-The blocking call and eval variants park the calling OS thread and must not run
-on a Tokio worker. Public spawn operations are blocking setup calls;
-process-home spawns also wait for their initialization handshake. Async callers
-should use `tokio::task::spawn_blocking` for this setup work.
+The blocking call, eval, and source-compilation variants park the calling OS
+thread and must not run on a Tokio worker. Public spawn operations are blocking
+setup calls; process-home spawns also wait for their initialization handshake.
+Async callers should use `tokio::task::spawn_blocking` for this setup work.
 
 `SchedulerRuntime::quiesce` fences work already accepted on the same HostOp
 lane and drives finite runnable work until the scheduler reports drained.
@@ -271,8 +274,9 @@ runtime remains the embedder's responsibility.
   making large fan-outs O(n) per poll. Off-VM `Node` calls to global and `via`
   destinations require its async BEAM resolver; fibers run the same callbacks
   through the scheduler.
-- `compile_and_load` has no filesystem or epp context. It does not resolve
-  includes or preserve source-file chunks like `erlc`.
+- `compile_and_load` and `compile_and_load_blocking` have no filesystem or epp
+  context. They do not resolve includes or preserve source-file chunks like
+  `erlc`.
 - Typed gen_servers do not expose deferred replies. Applications needing
   `CallReply::Defer` must use the raw gen_server API. A foreign typed call that
   returns `Continue` remains unanswered.

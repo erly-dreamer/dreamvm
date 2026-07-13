@@ -236,15 +236,20 @@ The async `Node` methods own their explicit timeout:
 
 - `Node::eval(..., timeout)` unregisters its reply alias and kills the temporary
   eval runner when the timeout expires or the pending Rust future is dropped.
+- `Node::compile_and_load(..., timeout)` applies one timeout to scanning,
+  parsing, compiling, and loading. Dropping it cancels the active eval runner.
+  Completed stages are not rolled back, so cancellation can race with a final
+  module load that already took effect.
 - `Node::call(..., timeout)` unregisters its reply alias. A late reply is
   dropped; dropping the pending Rust future performs the same alias cleanup,
   and the target server is not killed.
 - Fiber call deadlines remove their pending reply and monitor state. A timeout
   does not kill the target.
 
-`eval_blocking` and `call_blocking` have no timeout. They park the calling OS
-thread until a reply arrives or the VM closes the channel, and they must not be
-called from a Tokio worker. Use the async methods when a bounded wait matters.
+`eval_blocking`, `call_blocking`, and `compile_and_load_blocking` have no
+timeout. They park the calling OS thread until a reply arrives or the VM closes
+the channel, and they must not be called from a Tokio worker. Use the async
+methods when a bounded wait matters.
 
 Cancellation cleanup never blocks a dropping Rust task. A VM-scoped guard
 queues the alias unregister on the scheduler's cleanup ingress; eval cleanup

@@ -239,6 +239,7 @@ pub fn assert_public_error_contracts() {
 
     assert_error::<AppEnvError>();
     assert_error::<CallError>();
+    assert_error::<CompileError>();
     assert_error::<ConvError>();
     assert_error::<DestError>();
     assert_error::<EvalDispatchError>();

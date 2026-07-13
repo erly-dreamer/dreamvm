@@ -97,6 +97,41 @@ This mode depends on the files remaining installed on the host. It is useful
 for local development and tests. Use an immutable runtime bundle or
 [`dreamvm build`](07-assembly.md) when the executable must carry its code.
 
+Small Erlang modules can be compiled directly into a running VM. This is handy
+for generated rules, test protocols, and other source that does not need
+`-include` files or `epp` macros:
+
+```rust,no_run
+use std::time::Duration;
+use dreamvm_native::prelude::*;
+
+const SOURCE: &str = r#"
+-module(example_rules).
+-export([discount/1]).
+discount(Total) when Total >= 100 -> 10;
+discount(_) -> 0.
+"#;
+
+async fn install_rules(node: &Node) -> Result<(), CompileError> {
+    let module = node
+        .compile_and_load(SOURCE, Duration::from_secs(5))
+        .await?;
+    assert_eq!(module, "example_rules");
+    Ok(())
+}
+```
+
+The timeout covers scanning, parsing, compilation, and loading. Cancelling the
+future stops the active compiler runner, but it cannot undo stages that already
+completed. If cancellation races with the final load, the module may already be
+installed. `CompileError::Compiler` retains OTP's error and warning terms.
+
+On an ordinary OS thread, use `compile_and_load_blocking`. It has no timeout
+and panics if called from a Tokio task. Both methods run OTP's compiler modules
+inside DREAM; they do not invoke `erlc` or start another VM. The
+[embedded rules example](../../examples/embedded-rules/) shows the blocking
+form with source included in the Rust binary.
+
 Adding modules to the code path does not start the applications that own them.
 Name the application when the VM should boot it before returning:
 
