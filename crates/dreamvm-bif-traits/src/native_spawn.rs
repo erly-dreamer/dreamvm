@@ -71,8 +71,9 @@ pub trait NativeSpawner: Send + Sync {
     /// `name`, when given, is registered onto the child atomically BEFORE its
     /// `init` runs (OTP's `gen:init_it` contract: a collision fails the start,
     /// it does not leave an unregistered server running). `link_to` is linked to
-    /// the child inside the factory, so `start_link` semantics hold even if the
-    /// caller dies between the spawn and the reply.
+    /// the child before a successful reply resolves. Homes whose init completes
+    /// asynchronously defer that link until the init acknowledgement, so a
+    /// pre-ack failure is a start failure rather than a linked crash.
     ///
     /// Returns the channel the reply arrives on. `Err` here means the request
     /// was never issued (see [`NativeSpawnError`]).

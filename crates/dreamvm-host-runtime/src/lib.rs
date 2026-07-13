@@ -126,7 +126,7 @@ pub use hibernate::{Hibernate, HibernateAfter};
 // The reachability unblock (v0.8): the child-type registry + the daemon's
 // spawn seam that `dreamvm:spawn_native/2,3` reaches through `Env`.
 pub use native_spawn_host::{
-    NativeChildFactory, NativeChildType, NativeFiber, SchedulerNativeSpawner,
+    NativeChildFactory, NativeChildStart, NativeChildType, NativeFiber, SchedulerNativeSpawner,
     install_native_spawner, spawn_native_fiber,
 };
 #[doc(hidden)]

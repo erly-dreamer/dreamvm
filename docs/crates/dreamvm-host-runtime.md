@@ -139,7 +139,12 @@ fiber stack size is a compile-time-home-specific option. A body returns
 The init handshake distinguishes a failure before readiness from a process that
 started and later crashed. `AsyncCtx::ready`, `ThreadCtx::ready`, or the first
 receive acknowledges readiness. Fiber receive operations provide the same
-handshake.
+handshake. A BEAM-triggered runtime-phase fiber spawn waits for that
+acknowledgement on the existing off-scheduler bridge, then schedules its link
+under the scheduler before returning `{ok, Pid}`. The scheduler thread never
+waits. During the daemon's pre-relocation boot phase, ADR 0033 forbids the
+fiber's first poll; boot-time fiber children therefore retain an explicit early
+acknowledgement until boot itself moves onto the scheduler's final thread.
 
 ### Supervision
 
@@ -281,10 +286,11 @@ whether their command was accepted by a live task. `PgHostEvents` and
   Native and nested Rust-defined children are supported.
 - `TypedTable::select_where` performs an O(n) scan and decodes every row. There
   is no typed match-spec pushdown.
-- A BEAM-spawned native fiber reports success once its pid is installed and
-  linked. It cannot wait for the fiber's init acknowledgment while running on
-  the scheduler thread; a pre-receive failure is therefore observed as an
-  immediate process exit, not a start failure.
+- A fiber spawned during the daemon's pre-relocation boot phase reports success
+  once its pid is installed and linked. ADR 0033 forbids polling its body on
+  that temporary thread, so a pre-receive failure in this phase is observed as
+  an immediate process exit rather than a start failure. Runtime-phase
+  BEAM-triggered spawns use the full init handshake.
 - The code host is a snapshot query facade. Dynamic loading and purge remain on
   the scheduler-side `CodeServer` path.
 - The global host is local-node only. It does not implement OTP's distributed

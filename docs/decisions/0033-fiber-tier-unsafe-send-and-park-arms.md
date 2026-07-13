@@ -124,16 +124,16 @@ boot" but:
   its whole life, and the default `false` keeps them byte-identical.
 
 **The residual, stated rather than hidden.** A fiber's BODY does not run
-during a deferred phase. `dreamvm:spawn_native` is unaffected -- the fiber
-arm does not await the body's init ack (it cannot: the factory runs ON the
-scheduler that would have to poll it), so a supervised fiber child starts
-and is simply idle until the drive loop takes over, a few milliseconds
-later. But code that spawns a fiber AND WAITS ON IT inside the daemon's
-synchronous `-eval`/`-s`/`-run` shim -- which runs on the boot thread,
-before the relocation -- will not get an answer during the shim. If that
-shim then halts the VM, the fiber never runs at all. Closing that means
-running boot on the scheduler's final thread, which is a daemon
-threading-model change, not a fiber change. Filed in
+during a deferred phase. The `dreamvm:spawn_native` fiber arm explicitly
+detects that phase and acknowledges after pid/name/link
+creation rather than waiting for a body that cannot run. Runtime-phase spawns
+use the proc_lib-shaped handshake: an off-scheduler bridge waits for the body's
+ack, then schedules the link before returning success. Thus only boot-deferred
+children retain the early-ack deviation, and code that spawns a fiber AND waits
+on its work inside the synchronous `-eval`/`-s`/`-run` shim still cannot get an
+answer before relocation. If that shim then halts the VM, the fiber never runs
+at all. Closing both residuals means running boot on the scheduler's final
+thread, which is a daemon threading-model change, not a fiber change. Filed in
 `docs/rust-interop/known-issues.md`.
 
 Proof: `dreamvm-sched/tests/fiber_thread_pin.rs` holds both ends against

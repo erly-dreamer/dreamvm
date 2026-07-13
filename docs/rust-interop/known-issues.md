@@ -22,18 +22,12 @@ Evidence: `Scheduler::set_defer_fiber_polls` documents the behavior and
 `daemon_cmd.rs` brackets boot with that mechanism. Owner: CLI scheduler
 lifecycle; tracked in the [interop backlog](../process/backlog.md#1-the-interop-buildout).
 
-### BEAM-spawned fibers acknowledge before their body initializes
-
-`dreamvm:spawn_native` creates, names, and links a fiber on the scheduler
-thread. That same scheduler must poll the body, so the factory cannot wait for
-the body's init acknowledgement without deadlocking. It returns `{ok, Pid}`
-first; an immediate init failure arrives later as an exit signal. This differs
-from `start_link` and from host-side `Node::spawn_process`, which can wait for
-`InitFailed` or `InitTimeout`.
-
-Evidence: `spawn_native_fiber` states the contract and discards the init-ack
-receiver. Owner: host-runtime and scheduler spawn protocol; tracked in the
-[interop backlog](../process/backlog.md#1-the-interop-buildout).
+The same constraint is the sole init-handshake exception for
+`dreamvm:spawn_native`: runtime-phase fiber spawns wait off-scheduler for the
+body acknowledgement, but a boot-deferred fiber must acknowledge after
+pid/name/link creation because its body cannot legally run yet. A pre-ack body
+failure during that phase therefore remains a later linked exit. Closing the
+exception requires running boot on the scheduler's final thread.
 
 ## Missing runtime mechanisms
 

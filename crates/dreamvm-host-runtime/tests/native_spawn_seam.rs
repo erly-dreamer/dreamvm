@@ -283,6 +283,113 @@ enum PingReply {
 
 register_native_fiber!(pinger, Pinger);
 
+/// A fiber whose body fails before its first receive/init acknowledgement.
+struct InitFailingFiber;
+
+impl NativeFiber for InitFailingFiber {
+    fn run(
+        _fib: &mut dreamvm_host_runtime::Fiber<'_>,
+        _node: dreamvm_host_runtime::Node,
+        _init_args: EtfTerm,
+    ) -> Result<(), dreamvm_process::ExitReason> {
+        Err(dreamvm_process::ExitReason::Abnormal(DreamTerm::atom(
+            atom("fiber_init_failed"),
+        )))
+    }
+}
+
+register_native_fiber!(init_failing_fiber, InitFailingFiber);
+
+#[test]
+fn spawn_native_fiber_waits_for_the_body_init_acknowledgement() {
+    let rt = runtime();
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    install_native_spawner(&mut sched, rt.handle());
+    let spawner = Arc::clone(
+        sched
+            .process_table()
+            .native_spawner()
+            .expect("the hook the BIF reads through"),
+    );
+    let caller = sched.process_table_mut().spawn(SpawnOpts::default());
+    let mut rx = spawner
+        .request_spawn(
+            "init_failing_fiber",
+            vec![131, 106],
+            Some(atom("init_failing_fiber")),
+            caller.clone(),
+        )
+        .expect("a registered fiber type issues a request");
+
+    let reply = pump_until(&mut sched, 400, |_sched| match rx.try_recv() {
+        Ok(reply) => Some(reply),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty) => None,
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+            panic!("the spawn reply channel closed")
+        }
+    })
+    .expect("the spawn reply must arrive after the body runs");
+
+    let reason = reply.expect_err("a pre-ack body failure is a start failure, not a live pid");
+    assert!(
+        reason.contains("fiber_init_failed"),
+        "the start failure must preserve the body's reason, got {reason:?}"
+    );
+    assert!(
+        whereis(&sched, "init_failing_fiber").is_none(),
+        "the failed fiber must not remain registered"
+    );
+    assert!(
+        sched.process_table().is_alive(&caller),
+        "a pre-ack failure must not become a linked post-start crash"
+    );
+    drop(rt);
+}
+
+#[test]
+fn boot_deferred_fiber_uses_the_explicit_early_ack_exception() {
+    let rt = runtime();
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    sched.set_defer_fiber_polls(true);
+    install_native_spawner(&mut sched, rt.handle());
+    let spawner = Arc::clone(
+        sched
+            .process_table()
+            .native_spawner()
+            .expect("the hook the BIF reads through"),
+    );
+    let caller = sched.process_table_mut().spawn(SpawnOpts::default());
+    let mut rx = spawner
+        .request_spawn(
+            "init_failing_fiber",
+            vec![131, 106],
+            Some(atom("boot_deferred_fiber")),
+            caller.clone(),
+        )
+        .expect("a registered fiber type issues a request");
+
+    let pid = pump_until(&mut sched, 400, |_sched| match rx.try_recv() {
+        Ok(reply) => Some(reply.expect("deferred boot acknowledges the installed child")),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty) => None,
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+            panic!("the spawn reply channel closed")
+        }
+    })
+    .expect("the boot-deferred spawn must not wait for an illegal first poll");
+
+    assert!(sched.process_table().is_alive(&pid));
+    assert!(
+        sched
+            .process_table()
+            .get(&caller)
+            .expect("caller alive")
+            .rare_opt()
+            .is_some_and(|rare| rare.links.contains(&pid)),
+        "the early boot acknowledgement is still start_link-shaped"
+    );
+    drop(rt);
+}
+
 /// The fiber arm end to end: link-time registration -> the erased hook -> the C1
 /// seam -> a registered, LINKED, callable pid whose body is a coroutine.
 #[test]
@@ -306,7 +413,7 @@ fn spawn_native_seam_starts_a_registered_linked_callable_rust_fiber() {
     );
 
     let caller = sched.process_table_mut().spawn(SpawnOpts::default());
-    let rx = spawner
+    let mut rx = spawner
         .request_spawn(
             "pinger",
             vec![131, 106],
@@ -318,11 +425,14 @@ fn spawn_native_seam_starts_a_registered_linked_callable_rust_fiber() {
     let pid = pump_until(&mut sched, 400, |s| whereis(s, "pinger"))
         .expect("the drained factory must spawn and register the fiber");
 
-    let replied = rt
-        .block_on(async { tokio::time::timeout(std::time::Duration::from_secs(5), rx).await })
-        .expect("the reply must arrive")
-        .expect("the oneshot must not be dropped")
-        .expect("the fiber must start");
+    let replied = pump_until(&mut sched, 400, |_sched| match rx.try_recv() {
+        Ok(reply) => Some(reply.expect("the fiber must start")),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty) => None,
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+            panic!("the spawn reply channel closed")
+        }
+    })
+    .expect("the init acknowledgement and scheduler-side link must complete");
     assert_eq!(replied, pid, "the seam hands back the pid it registered");
 
     // The VM knows it is a FIBER, not a host-runtime task. This flag is what

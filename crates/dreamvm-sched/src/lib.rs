@@ -2336,11 +2336,12 @@ impl Scheduler {
     /// (empty stack) and the move is trivially safe.
     ///
     /// A fiber's BODY therefore does not run during a deferred phase. That is
-    /// visible only to code that spawns a fiber AND waits on it within that same
-    /// phase (a daemon boot script, or the synchronous `-eval` shim); an ordinary
-    /// supervised `dreamvm:spawn_native` child is unaffected, because the fiber
-    /// arm of the spawn seam does not await the body's init ack (it cannot -- it
-    /// runs on the very scheduler that would have to poll it).
+    /// visible to code that spawns a fiber within that same phase (a daemon boot
+    /// script, synchronous `-eval`, or a boot-time native child spec). The
+    /// `dreamvm:spawn_native` bridge explicitly acknowledges such a child when
+    /// its pid/name/link exist rather than waiting for a body that cannot run.
+    /// Runtime-phase fiber spawns do await the body init acknowledgement off the
+    /// scheduler thread.
     pub fn set_defer_fiber_polls(&mut self, defer: bool) {
         self.defer_fiber_polls = defer;
     }

@@ -230,6 +230,12 @@ pub fn bif_dreamvm_native_types_0(env: &mut dyn EnvOps) -> Result<Term, Exceptio
 /// (`{unknown_native_type, Type, Known}` -- the message names every type the
 /// binary registers, because the cause is a typo or a native crate that was
 /// never linked in). A node with no native host installed answers `notsup`.
+/// Fiber homes acknowledge body init before returning success. Their body runs
+/// on later scheduler slots while an off-scheduler bridge waits, so the
+/// scheduler thread never blocks. The daemon's pre-relocation boot phase is the
+/// one explicit exception: ADR 0033 forbids polling a fiber before the scheduler
+/// reaches its final OS thread, so boot-time fiber children acknowledge after
+/// pid/name/link creation and begin running after relocation.
 ///
 /// stability: experimental
 #[dreamvm_bif_macro::bif(
