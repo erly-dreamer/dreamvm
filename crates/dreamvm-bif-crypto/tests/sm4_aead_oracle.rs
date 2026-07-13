@@ -385,8 +385,11 @@ fn sm4_aead_modes_are_rejected_by_non_aead_entry_points() {
             &[atom(cipher), bin(KEY), bin(IV12), atom("true")],
         )
         .expect_err("crypto_init rejects AEAD modes");
+        let ReprView::Tuple(parts) = error.value.view() else {
+            panic!("crypto_init returns OTP's structured badarg")
+        };
         assert!(
-            matches!(error.value.view(), ReprView::Atom(value) if value.atom().as_str() == "badarg")
+            matches!(parts[0].view(), ReprView::Atom(value) if value.atom().as_str() == "badarg")
         );
 
         let error = dispatch(

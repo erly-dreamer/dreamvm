@@ -18,9 +18,9 @@ use crate::cacerts::{
     bif_cacerts_load_1_shim,
 };
 use crate::cipher::{
-    bif_crypto_final_1_shim, bif_crypto_init_3_shim, bif_crypto_init_4_shim,
-    bif_crypto_one_time_4_shim, bif_crypto_one_time_5_shim, bif_crypto_one_time_aead_6_shim,
-    bif_crypto_one_time_aead_7_shim, bif_crypto_update_2_shim,
+    bif_crypto_final_1_shim, bif_crypto_get_data_1_shim, bif_crypto_init_3_shim,
+    bif_crypto_init_4_shim, bif_crypto_one_time_4_shim, bif_crypto_one_time_5_shim,
+    bif_crypto_one_time_aead_6_shim, bif_crypto_one_time_aead_7_shim, bif_crypto_update_2_shim,
 };
 use crate::exor::bif_exor_2_shim;
 use crate::generate_key::{
@@ -103,6 +103,9 @@ const CRYPTO_CIPHER_UPDATE_COST: u32 = 15;
 
 /// Baseline cost for `crypto_final/1` (flush; cheap on no-padding path).
 const CRYPTO_CIPHER_FINAL_COST: u32 = 8;
+
+/// Baseline cost for reading four scalar cipher-state fields.
+const CRYPTO_CIPHER_GET_DATA_COST: u32 = 3;
 
 /// Baseline cost for `crypto_one_time/{4,5}` (init + encrypt/decrypt in one call).
 const CRYPTO_ONE_TIME_COST: u32 = 20;
@@ -354,6 +357,13 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: CRYPTO_CIPHER_FINAL_COST,
         func: bif_crypto_final_1_shim,
+    },
+    BifEntry {
+        module: "crypto",
+        function: "crypto_get_data",
+        arity: 1,
+        cost: CRYPTO_CIPHER_GET_DATA_COST,
+        func: bif_crypto_get_data_1_shim,
     },
     BifEntry {
         module: "crypto",

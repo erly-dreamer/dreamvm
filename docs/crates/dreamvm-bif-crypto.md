@@ -107,6 +107,15 @@ last block, while explicit `none` reports an error. PKCS padding is removed on
 decryption; zero and random padding remain in the decrypted output, matching
 OTP's contract.
 
+`crypto_get_data/1` reports the state's input byte count, direction, padding
+type, and most recently calculated padding size. The initial padding size is
+`-1`, matching the native OTP resource rather than the prose in OTP's API
+reference. `crypto_final/1` does not consume a state: stream and PKCS encryption
+states can continue, an unfilled `none` state can accept the bytes needed to
+complete its block, and repeated final calls follow the selected padding mode.
+Stateful failures carry the public wrapper's EEP-54 argument metadata as well
+as the native `api_ng.c` reason tuple.
+
 ## Public-key and post-quantum operations
 
 RSA operations cover PKCS#1, PSS, OAEP, and raw modular forms where OTP exposes
@@ -179,6 +188,10 @@ requires reviewing zeroization behavior.
 - The pinned OTP build advertises `rsa_x931_padding`, X448, and SRP. DREAM
   still has explicit unsupported paths for these.
 - SLH-DSA waits on a stable safe backend.
+- A PKCS decryption state does not yet reproduce OpenSSL's update behavior
+  after finalization has inspected and rejected invalid padding. Ordinary
+  invalid-padding failure, repeated finalization, and successful-state reuse
+  match OTP; the remaining post-error transition is tracked in the backlog.
 - Reduction costs are mostly class baselines rather than proportional to input
   bytes, PBKDF2 iterations, or key-generation work. The crypto performance and
   accounting sweep remains open.
@@ -207,7 +220,7 @@ The most useful focused suites are:
 - `oracle`, `streaming_hash_oracle`, `mac_oracle`, and
   `error_class_parity` for hashes, MACs, and exception shapes;
 - `cipher_oracle`, `cipher_mode_kat`, `cipher_padding_oracle`,
-  `crypto_update_buffer`, `sm4_aead_oracle`,
+  `cipher_lifecycle_oracle`, `crypto_update_buffer`, `sm4_aead_oracle`,
   `gcm_variv_kat`, `legacy_ciphers`, and `rc4` for symmetric crypto;
 - `pbkdf2_oracle`, `hash_equals_oracle`, and `oneshot_sweep_oracle` for
   utility operations;

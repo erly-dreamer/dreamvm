@@ -810,6 +810,12 @@ struct StreamState {
     inner: CipherStateInner,
     residual: Vec<u8>,
     options: CipherOptions,
+    // OTP's `evp_cipher_ctx.size` is an `unsigned int`. Its `+= size_t`
+    // update therefore wraps at 32 bits when the accumulated input crosses
+    // `UINT_MAX`.
+    size: u32,
+    padded_size: i64,
+    otp_padding_applied: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -841,6 +847,9 @@ impl CipherStateResource {
                 inner,
                 residual: Vec::new(),
                 options,
+                size: 0,
+                padded_size: -1,
+                otp_padding_applied: false,
             })),
         })
     }
@@ -853,6 +862,7 @@ impl CipherStateResource {
         let st = guard
             .as_mut()
             .ok_or_else(|| Exception::error(Term::atom(atom_badarg().clone())))?;
+        st.size = st.size.wrapping_add(data.len() as u32);
 
         match st.inner.residual_block_size() {
             // Stream modes carry a byte offset internally; feed straight through.
@@ -902,8 +912,26 @@ impl CipherStateResource {
             .as_mut()
             .ok_or_else(|| Exception::error(Term::atom(atom_badarg().clone())))?;
         let Some(block_size) = st.inner.residual_block_size() else {
+            st.padded_size = 0;
             return Ok(Vec::new());
         };
+
+        if st.options.encrypt {
+            let remainder = st.size as usize % block_size;
+            let padding_size = if remainder == 0 {
+                0
+            } else {
+                block_size - remainder
+            };
+            st.padded_size = match st.options.padding {
+                CipherPadding::Pkcs if padding_size == 0 => block_size as i64,
+                _ => padding_size as i64,
+            };
+        }
+
+        if st.otp_padding_applied {
+            return Err(crypto_api_error("error", 612, "Padding failed"));
+        }
 
         match (st.options.encrypt, st.options.padding) {
             // OTP's default is deliberately distinct from explicit `none`:
@@ -935,7 +963,9 @@ impl CipherStateResource {
                     use rand::RngCore;
                     rand::rngs::OsRng.fill_bytes(&mut block[start..start + padding_len]);
                 }
-                st.inner.update(&block)
+                let output = st.inner.update(&block)?;
+                st.otp_padding_applied = true;
+                Ok(output)
             }
             (true, CipherPadding::Pkcs) => {
                 let mut block = std::mem::take(&mut st.residual);
@@ -973,6 +1003,31 @@ impl CipherStateResource {
     fn into_resource_ref(self: Arc<Self>) -> ResourceRef {
         let erased: Arc<dyn ErasedResource> = self;
         ResourceRef::from_erased(erased, std::any::type_name::<CipherStateResource>())
+    }
+
+    fn data(&self) -> Result<Term, Exception> {
+        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let st = guard
+            .as_ref()
+            .ok_or_else(|| Exception::error(Term::atom(atom_badarg().clone())))?;
+        let padding_type = match st.options.padding {
+            CipherPadding::Undefined => "undefined",
+            CipherPadding::None => "none",
+            CipherPadding::Pkcs => "pkcs_padding",
+            CipherPadding::Zero => "zero",
+            CipherPadding::Random => "random",
+        };
+        Ok(Term::map_from_pairs(vec![
+            // `ng_crypto_get_data_nif` passes the unsigned field to
+            // `enif_make_int`, whose argument is a signed C `int`.
+            (crypto_atom("size"), Term::int((st.size as i32) as i64)),
+            (crypto_atom("padding_size"), Term::int(st.padded_size)),
+            (crypto_atom("padding_type"), crypto_atom(padding_type)),
+            (
+                crypto_atom("encrypt"),
+                crypto_atom(if st.options.encrypt { "true" } else { "false" }),
+            ),
+        ]))
     }
 }
 
@@ -1160,20 +1215,44 @@ fn aead_nif_error(id: &str, line: i64, message: &str) -> Exception {
     crypto_nif_error("aead.c", id, line, message)
 }
 
+fn crypto_atom(name: &str) -> Term {
+    Term::atom(
+        name.parse::<erly_symbols::Atom>()
+            .expect("crypto atoms are valid"),
+    )
+}
+
+fn proper_list(items: impl IntoIterator<Item = Term>) -> Term {
+    let items: Vec<_> = items.into_iter().collect();
+    items
+        .into_iter()
+        .rev()
+        .fold(Term::nil(), |tail, head| Term::cons(head, tail))
+}
+
+/// Reproduce the public `crypto.erl` wrapper's EEP-54 re-raise around a NIF
+/// error. `erl_arg_num` is already remapped from the C NIF argument position
+/// to the public Erlang function's argument position.
+fn with_crypto_error_context(
+    error: Exception,
+    reported_args: impl IntoIterator<Item = Term>,
+    erl_arg_num: Option<i64>,
+) -> Exception {
+    let error_info = Term::map_from_pairs(vec![(
+        crypto_atom("erl_function_arg_num"),
+        erl_arg_num.map_or_else(|| crypto_atom("undefined"), Term::int),
+    )]);
+    Exception::error_3(error.value, proper_list(reported_args), error_info)
+}
+
 fn crypto_nif_error(file: &str, id: &str, line: i64, message: &str) -> Exception {
-    let atom = |name: &str| {
-        Term::atom(
-            name.parse::<erly_symbols::Atom>()
-                .expect("crypto error atoms are valid"),
-        )
-    };
     let charlist = |value: &str| {
         value.bytes().rev().fold(Term::nil(), |tail, byte| {
             Term::cons(Term::int(byte as i64), tail)
         })
     };
     Exception::error(Term::tuple(vec![
-        atom(id),
+        crypto_atom(id),
         Term::tuple(vec![charlist(file), Term::int(line)]),
         charlist(message),
     ]))
@@ -1376,6 +1455,45 @@ fn resolve_cipher(name: &str, key_len: usize) -> Result<CipherKind, Exception> {
             LegacyModeKind::Ctr,
         )),
         _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
+    }
+}
+
+/// Return the key-length contract for a cipher name, or `None` when OTP does
+/// not know the name. This mirrors the provider lookup performed before IV
+/// validation by `api_ng.c:get_init_args`.
+fn cipher_key_len_is_valid(name: &str, key_len: usize) -> Option<bool> {
+    let valid = match name {
+        "aes_128_cbc" | "aes_128_ctr" | "aes_128_ecb" | "aes_128_cfb8" | "aes_128_cfb128"
+        | "aes_128_ofb" | "aes_128_gcm" | "aes_128_ccm" => key_len == 16,
+        "aes_192_cbc" | "aes_192_ctr" | "aes_192_ecb" | "aes_192_cfb8" | "aes_192_cfb128"
+        | "aes_192_ofb" | "aes_192_gcm" | "aes_192_ccm" => key_len == 24,
+        "aes_256_cbc" | "aes_256_ctr" | "aes_256_ecb" | "aes_256_cfb8" | "aes_256_cfb128"
+        | "aes_256_ofb" | "aes_256_gcm" | "aes_256_ccm" => key_len == 32,
+        "aes_cbc" | "aes_ctr" | "aes_ecb" | "aes_cfb8" | "aes_cfb128" | "aes_ofb" | "aes_gcm"
+        | "aes_ccm" => matches!(key_len, 16 | 24 | 32),
+        "chacha20" | "chacha20_poly1305" => key_len == 32,
+        "des_ede3_cbc" | "des3_cbc" | "des_ede3_cfb" => key_len == 24,
+        "des_cbc" | "des_ecb" | "des_cfb" => key_len == 8,
+        "sm4_cbc" | "sm4_ecb" | "sm4_cfb" | "sm4_ofb" | "sm4_ctr" | "sm4_gcm" | "sm4_ccm" => {
+            key_len == 16
+        }
+        "blowfish_cbc" | "blowfish_ecb" | "blowfish_cfb64" | "blowfish_ofb64" => {
+            (4..=56).contains(&key_len)
+        }
+        "rc2_cbc" => (1..=128).contains(&key_len),
+        "rc4" => key_len > 0,
+        _ => return None,
+    };
+    Some(valid)
+}
+
+fn cipher_iv_len(name: &str) -> usize {
+    match name {
+        "aes_128_ecb" | "aes_192_ecb" | "aes_256_ecb" | "aes_ecb" | "des_ecb" | "blowfish_ecb"
+        | "sm4_ecb" | "rc4" => 0,
+        "des_cbc" | "des_cfb" | "des_ede3_cbc" | "des3_cbc" | "des_ede3_cfb" | "blowfish_cbc"
+        | "blowfish_cfb64" | "blowfish_ofb64" | "rc2_cbc" => 8,
+        _ => 16,
     }
 }
 
@@ -1636,7 +1754,7 @@ fn build_cipher_state(
 #[dreamvm_bif_macro::bif(module = "crypto", name = "crypto_init", arity = 3, cost = 10)]
 pub fn bif_crypto_init_3(cipher: Term, key: Term, flag_or_opts: Term) -> Result<Term, Exception> {
     let iv = Term::binary(Vec::new());
-    crypto_init_impl(cipher, key, iv, flag_or_opts)
+    crypto_init_impl(cipher, key, iv, flag_or_opts, None, 3)
 }
 
 // ---------------------------------------------------------------------------
@@ -1653,7 +1771,7 @@ pub fn bif_crypto_init_4(
     iv: Term,
     flag_or_opts: Term,
 ) -> Result<Term, Exception> {
-    crypto_init_impl(cipher, key, iv, flag_or_opts)
+    crypto_init_impl(cipher, key, iv, flag_or_opts, Some(3), 4)
 }
 
 fn crypto_init_impl(
@@ -1661,16 +1779,66 @@ fn crypto_init_impl(
     key: Term,
     iv: Term,
     flag_or_opts: Term,
+    iv_erl_arg_num: Option<i64>,
+    options_erl_arg_num: i64,
 ) -> Result<Term, Exception> {
+    // OTP's crypto_init/3 stack frame reports the four native call arguments,
+    // including the synthetic empty IV. Its ArgMap changes only
+    // `erl_function_arg_num`, not this reported argument list.
+    let reported_args = [
+        cipher.clone(),
+        key.clone(),
+        iv.clone(),
+        flag_or_opts.clone(),
+    ];
     let name = match cipher.view() {
-        ReprView::Atom(a) => a.atom().as_str().to_string(),
-        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+        ReprView::Atom(value) => value.atom().as_str().to_string(),
+        _ => {
+            return Err(with_crypto_error_context(
+                crypto_api_error("badarg", 707, "Expected cipher name atom"),
+                reported_args,
+                Some(1),
+            ));
+        }
     };
-    let key_bytes = flatten_iodata(&key)?;
-    let iv_bytes = flatten_iodata(&iv)?;
-    let options = parse_cipher_options(&flag_or_opts)?;
+    // For an atom-valued cipher name, OTP validates options before key,
+    // provider lookup, and IV in get_init_args.
+    let options = parse_cipher_options(&flag_or_opts).map_err(|error| {
+        with_crypto_error_context(error, reported_args.clone(), Some(options_erl_arg_num))
+    })?;
+    let key_bytes = flatten_iodata(&key).map_err(|_| {
+        with_crypto_error_context(
+            crypto_api_error("badarg", 230, "Bad key"),
+            reported_args.clone(),
+            Some(2),
+        )
+    })?;
 
-    let kind = resolve_cipher(&name, key_bytes.len())?;
+    match cipher_key_len_is_valid(&name, key_bytes.len()) {
+        None => {
+            return Err(with_crypto_error_context(
+                crypto_api_error("badarg", 244, "Unknown cipher"),
+                reported_args,
+                Some(1),
+            ));
+        }
+        Some(false) => {
+            return Err(with_crypto_error_context(
+                crypto_api_error("badarg", 246, "Bad key size"),
+                reported_args,
+                Some(2),
+            ));
+        }
+        Some(true) => {}
+    }
+
+    let kind = resolve_cipher(&name, key_bytes.len()).map_err(|_| {
+        with_crypto_error_context(
+            crypto_api_error("badarg", 244, "Unknown cipher"),
+            reported_args.clone(),
+            Some(1),
+        )
+    })?;
     // OTP rejects AEAD ciphers in the streaming init path: `ng_crypto_init_nif`
     // raises `badarg` via the `AEAD_CIPHER` guard
     // (lib/crypto/c_src/api_ng.c:240-251). Accepting AEAD here would NOT be an
@@ -1679,9 +1847,39 @@ fn crypto_init_impl(
     // violates BEAM-compat. AEAD is reached only through the dedicated
     // `crypto_one_time_aead/{6,7}` MFAs (which OTP also uses).
     if matches!(kind, CipherKind::Aead) {
-        return Err(Exception::error(Term::atom(atom_badarg().clone())));
+        return Err(with_crypto_error_context(
+            crypto_api_error("badarg", 252, "Missing arguments for this cipher"),
+            reported_args,
+            Some(1),
+        ));
     }
-    let inner = build_cipher_state(kind, &key_bytes, &iv_bytes, options.encrypt)?;
+    let expected_iv_len = cipher_iv_len(&name);
+    let iv_bytes = if expected_iv_len == 0 {
+        Cow::Borrowed(&[][..])
+    } else {
+        let bytes = flatten_iodata(&iv).map_err(|_| {
+            with_crypto_error_context(
+                crypto_api_error("badarg", 303, "Bad iv type"),
+                reported_args.clone(),
+                iv_erl_arg_num,
+            )
+        })?;
+        if bytes.len() != expected_iv_len {
+            return Err(with_crypto_error_context(
+                crypto_api_error("badarg", 309, "Bad iv size"),
+                reported_args,
+                iv_erl_arg_num,
+            ));
+        }
+        bytes
+    };
+    let inner = build_cipher_state(kind, &key_bytes, &iv_bytes, options.encrypt).map_err(|_| {
+        with_crypto_error_context(
+            crypto_api_error("error", 356, "Can't initialize context, step 1"),
+            reported_args,
+            None,
+        )
+    })?;
     let arc = CipherStateResource::new(inner, options);
     Ok(Term::resource(arc.into_resource_ref()))
 }
@@ -1697,13 +1895,35 @@ fn crypto_init_impl(
 /// OTP source: `lib/crypto/src/crypto.erl:crypto_update/2`
 #[dreamvm_bif_macro::bif(module = "crypto", name = "crypto_update", arity = 2, cost = 15)]
 pub fn bif_crypto_update_2(state: Term, data: Term) -> Result<Term, Exception> {
-    let data_bytes = flatten_iodata(&data)?;
+    let reported_args = [state.clone(), data.clone()];
+    // The scheduling wrapper validates Data before the worker validates State.
+    let data_bytes = flatten_iodata(&data).map_err(|_| {
+        with_crypto_error_context(
+            crypto_api_error("badarg", 745, "expected binary"),
+            reported_args.clone(),
+            Some(2),
+        )
+    })?;
     let rr = match state.view() {
         ReprView::Resource(r) => r,
-        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+        _ => {
+            return Err(with_crypto_error_context(
+                crypto_api_error("badarg", 729, "Bad State"),
+                reported_args,
+                Some(1),
+            ));
+        }
     };
-    let cs = downcast_cipher_resource(rr)?;
-    let out = cs.update(&data_bytes)?;
+    let cs = downcast_cipher_resource(rr).map_err(|_| {
+        with_crypto_error_context(
+            crypto_api_error("badarg", 729, "Bad State"),
+            reported_args.clone(),
+            Some(1),
+        )
+    })?;
+    let out = cs
+        .update(&data_bytes)
+        .map_err(|error| with_crypto_error_context(error, reported_args.clone(), None))?;
     Ok(Term::binary(out))
 }
 
@@ -1722,12 +1942,60 @@ pub fn bif_crypto_update_2(state: Term, data: Term) -> Result<Term, Exception> {
 /// OTP source: `lib/crypto/src/crypto.erl:crypto_final/1`
 #[dreamvm_bif_macro::bif(module = "crypto", name = "crypto_final", arity = 1, cost = 8)]
 pub fn bif_crypto_final_1(state: Term) -> Result<Term, Exception> {
+    let reported_args = [state.clone()];
     let rr = match state.view() {
         ReprView::Resource(r) => r,
-        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+        _ => {
+            return Err(with_crypto_error_context(
+                crypto_api_error("badarg", 771, "Bad State"),
+                reported_args,
+                Some(1),
+            ));
+        }
     };
-    let cs = downcast_cipher_resource(rr)?;
+    let cs = downcast_cipher_resource(rr).map_err(|_| {
+        with_crypto_error_context(
+            crypto_api_error("badarg", 771, "Bad State"),
+            reported_args.clone(),
+            Some(1),
+        )
+    })?;
     cs.finalize_term()
+        .map_err(|error| with_crypto_error_context(error, reported_args, None))
+}
+
+// ---------------------------------------------------------------------------
+// BIF: crypto_get_data/1
+// ---------------------------------------------------------------------------
+
+/// `crypto:crypto_get_data(State) -> map()`
+///
+/// Returns the input byte count, the most recently calculated padding size,
+/// the configured padding type, and the operation direction. OTP initializes
+/// `padding_size` to `-1` and updates it during `crypto_final/1`.
+///
+/// OTP source: `lib/crypto/c_src/api_ng.c:ng_crypto_get_data_nif`
+#[dreamvm_bif_macro::bif(module = "crypto", name = "crypto_get_data", arity = 1, cost = 3)]
+pub fn bif_crypto_get_data_1(state: Term) -> Result<Term, Exception> {
+    let reported_args = [state.clone()];
+    let rr = match state.view() {
+        ReprView::Resource(resource) => resource,
+        _ => {
+            return Err(with_crypto_error_context(
+                crypto_api_error("badarg", 882, "Bad State"),
+                reported_args,
+                Some(1),
+            ));
+        }
+    };
+    let state = downcast_cipher_resource(rr).map_err(|_| {
+        with_crypto_error_context(
+            crypto_api_error("badarg", 882, "Bad State"),
+            reported_args.clone(),
+            Some(1),
+        )
+    })?;
+    state.data()
 }
 
 // ---------------------------------------------------------------------------

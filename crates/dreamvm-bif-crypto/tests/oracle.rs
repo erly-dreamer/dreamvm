@@ -1272,12 +1272,12 @@ fn crypto_init_rejects_aead_ciphers_with_badarg() {
         );
         match res {
             Err(e) => match e.value.view() {
-                ReprView::Atom(a) => assert_eq!(
-                    a.atom().as_str(),
-                    "badarg",
-                    "crypto_init({cipher}, ...) must raise error:badarg"
-                ),
-                other => panic!("expected badarg atom for {cipher}, got {other:?}"),
+                ReprView::Tuple(parts) => {
+                    assert!(
+                        matches!(parts[0].view(), ReprView::Atom(a) if a.atom().as_str() == "badarg")
+                    );
+                }
+                other => panic!("expected OTP's structured badarg for {cipher}, got {other:?}"),
             },
             Ok(_) => panic!("crypto_init({cipher}, ...) must raise badarg, not succeed"),
         }
