@@ -544,12 +544,12 @@ fn phase2_executor_registers_kernel_processes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Phase A (user-drv remsh investigation): `dreamvm_user_io` is pre-loaded as
-/// an embedded module; a synthetic `kernelProcess` boot directive invoking
-/// `dreamvm_user_io:start_link/0` registers a live process as `user`.
+/// `dreamvm_user_io` is pre-loaded as an embedded module; a synthetic
+/// `kernelProcess` boot directive invoking `dreamvm_user_io:start_link/0`
+/// registers a live process as `user`.
 ///
-/// This pins the acceptance criterion for Phase A:
-///   - `whereis(user)` returns a live pid after the boot directive runs.
+/// This pins the no-TTY boot contract: `whereis(user)` returns a live pid
+/// after the boot directive runs.
 ///
 /// No erlc required: `dreamvm_user_io.beam` is an embedded fixture
 /// pre-loaded by `Scheduler::new`, so the test runs without a toolchain.
@@ -559,8 +559,6 @@ fn phase2_executor_registers_kernel_processes() {
 ///   `wait_for_user_p` polls `whereis(user)` until a pid is registered.
 ///   `lib/kernel/src/user_sup.erl::check_flags/3` -- `{user, [User]}` arm
 ///   calls `{list_to_atom(User), start, []}`.
-///
-/// Phase A of `docs/process/user-drv-remsh-investigation.md`.
 #[test]
 fn dreamvm_user_io_kernel_process_registers_user() {
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
@@ -575,7 +573,7 @@ fn dreamvm_user_io_kernel_process_registers_user() {
 
     BootExecutor::new(&mut sched)
         .run(&script)
-        .expect("Phase A: dreamvm_user_io:start_link/0 must succeed as a kernelProcess");
+        .expect("dreamvm_user_io:start_link/0 must succeed as a kernelProcess");
 
     // `dreamvm_user_io:start_link/0` calls `register(user, Pid)` internally.
     // Verify that `user` is now registered and the pid is alive.
@@ -583,13 +581,13 @@ fn dreamvm_user_io_kernel_process_registers_user() {
     let resolved = sched
         .process_table()
         .whereis_name(&user_idx)
-        .expect("Phase A: `user` must be registered after dreamvm_user_io:start_link/0");
+        .expect("`user` must be registered after dreamvm_user_io:start_link/0");
     let pid = match resolved {
         dreamvm_process::RegName::Pid(p) => p,
         other => panic!("expected RegName::Pid for `user`, got {other:?}"),
     };
     assert!(
         sched.process_table().get(&pid).is_some(),
-        "Phase A: the `user` process must be alive in the process table"
+        "the `user` process must be alive in the process table"
     );
 }

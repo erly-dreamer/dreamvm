@@ -12859,8 +12859,8 @@ mod tests {
     //
     // The `--shell` boolean on `DaemonArgs` flows through to
     // `InitArgs::interactive_shell`, which is the substrate switch the
-    // `init:get_argument(user)` arm checks in `dreamvm-interp`. See Phase 2
-    // of `docs/design/interactive-erl-shell.md`.
+    // `init:get_argument(user)` arm checks in `dreamvm-interp`; see
+    // `docs/design/interactive-erl-shell.md`.
 
     /// `--shell` off (the default): `InitArgs::interactive_shell` is false,
     /// selecting the default no-TTY `dreamvm_user_io` process.
@@ -13536,8 +13536,6 @@ mod tests {
 
     /// `-remsh n@host` in `erl_flags` is forwarded to `init_args` so that
     /// `init:get_argument(remsh)` answers `{ok, [["n@host"]]}`.
-    ///
-    /// Phase D of `docs/process/user-drv-remsh-investigation.md`.
     #[test]
     fn configure_init_args_remsh_flag_flows_to_init_args() {
         let mut args = bare_daemon_args();

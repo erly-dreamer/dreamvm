@@ -4027,7 +4027,8 @@ fn derive_otp_root_from_code_path(code_path: &dreamvm_code_server::CodePath) -> 
 /// - `user` -> checks `init_args` first (so `-user peer` from peer.erl wins);
 ///   falls back to `{ok, [["dreamvm_user_io"]]}` -- directs `user_sup` to
 ///   call `dreamvm_user_io:start/0`, which registers a lightweight io_server
-///   as `user`. See Phase A in `docs/process/user-drv-remsh-investigation.md`.
+///   as `user`. Interactive boots leave the flag unset so OTP starts its real
+///   `user_drv` stack; see `docs/design/interactive-erl-shell.md`.
 ///
 /// `None` (fall-through) on a non-atom input mirrors OTP's behaviour
 /// faithfully: in OTP, `init ! {self(), {get_argument, NotAnAtom}}` is
@@ -4148,16 +4149,13 @@ fn init_get_argument_answer(
         // and calls `dreamvm_user_io:start/0`, which registers itself as
         // `user` and enters the io_server loop.
         //
-        // Interactive-shell mode (Phase 2 of the interactive-erl-shell path):
-        // when `InitArgs::interactive_shell` is `true` and no explicit `-user`
-        // flag was passed, return `error` (OTP's "flag not set" shape). That
-        // lets `user_sup:check_flags/3` fall through to its default of
-        // `{user_drv, start, []}` -- the real OTP shell stack on top of
-        // `prim_tty`. See `docs/design/interactive-erl-shell.md` Phase 2.
+        // In interactive-shell mode, no explicit `-user` flag means `error`
+        // (OTP's "flag not set" shape). This lets `user_sup:check_flags/3`
+        // choose its default `{user_drv, start, []}` child and run the real
+        // OTP shell stack on top of `prim_tty`.
         //
         // OTP authority: `lib/kernel/src/user_sup.erl::check_flags/3` --
         //   `{user, [User]} -> {list_to_atom(User), start, []}`.
-        // Phase A of `docs/process/user-drv-remsh-investigation.md`.
         "user" => {
             if let Some(args) = init_args
                 && let Some(occurrences) = args.get("user")
@@ -4839,7 +4837,6 @@ fn init_get_arguments_answer(root: Option<&str>, init_args: Option<&InitArgs>) -
     //
     // If the operator passed an explicit `-user <mod>` flag, that wins
     // over the synthesised default (skipped in the loop below).
-    // Phase A of `docs/process/user-drv-remsh-investigation.md`.
     let mut entries: Vec<Term> = Vec::new();
     if let Some(r) = root {
         entries.push(Term::tuple(vec![atom("root"), singleton_charlist(r)]));
@@ -29684,7 +29681,6 @@ mod tests {
         // When no `-user` flag is passed, the synthesised list MUST include
         // `{user, ["dreamvm_user_io"]}` so user_sup:check_flags/3 picks the
         // `{user, [User]}` arm and calls `dreamvm_user_io:start/0`.
-        // Phase A of `docs/process/user-drv-remsh-investigation.md`.
         let answer = init_get_arguments_answer(None, None);
         assert!(
             get_arguments_contains_key(answer.clone(), "user"),
@@ -29692,7 +29688,7 @@ mod tests {
         );
         assert!(
             !get_arguments_contains_key(answer, "nouser"),
-            "get_arguments list must NOT include a {{nouser, []}} entry after Phase A"
+            "get_arguments list must NOT include a {{nouser, []}} entry"
         );
     }
 
@@ -29780,7 +29776,6 @@ mod tests {
     // `-user` flag is in init_args, the arm falls back to the DREAM default
     // `{ok, [["dreamvm_user_io"]]}` so user_sup:check_flags/3 sees
     // `{user, ["dreamvm_user_io"]}` and calls `dreamvm_user_io:start/0`.
-    // Phase A of `docs/process/user-drv-remsh-investigation.md`.
     // -----------------------------------------------------------------------
 
     #[test]
@@ -29822,7 +29817,6 @@ mod tests {
         // `{ok, [["dreamvm_user_io"]]}` so user_sup:check_flags/3 sees
         // `{user, ["dreamvm_user_io"]}` and calls `dreamvm_user_io:start/0`,
         // registering a lightweight io_server as `user`.
-        // Phase A of `docs/process/user-drv-remsh-investigation.md`.
         let flag = Term::atom(erly_symbols::Atom::from_utf8(b"user").unwrap());
         let answer = init_get_argument_answer(&flag, None, None).expect("Some(...)");
 
@@ -29899,15 +29893,15 @@ mod tests {
     // no explicit `-user` flag was passed, drop the synthesised
     // `dreamvm_user_io` answer so `user_sup:check_flags/3` falls through to
     // `{user_drv, start, []}` -- the real OTP shell stack on top of
-    // `prim_tty`. See Phase 2 of `docs/design/interactive-erl-shell.md`.
+    // `prim_tty`. See `docs/design/interactive-erl-shell.md`.
     // -----------------------------------------------------------------------
 
     #[test]
     fn init_get_argument_user_returns_error_when_interactive_shell_and_no_user_flag() {
-        // Phase 2 gate: `init:get_argument(user)` must report "flag not set"
-        // (atom `error`) when interactive_shell is on, so `user_sup:init/1`
-        // sees no `{user, [_]}` entry and check_flags/3 falls through to its
-        // default `{user_drv, start, []}` initial value.
+        // `init:get_argument(user)` must report "flag not set" (atom `error`)
+        // when interactive_shell is on, so `user_sup:init/1` sees no
+        // `{user, [_]}` entry and check_flags/3 falls through to its default
+        // `{user_drv, start, []}` initial value.
         let init_args = InitArgs::default().with_interactive_shell(true);
         let flag = Term::atom(erly_symbols::Atom::from_utf8(b"user").unwrap());
         let answer = init_get_argument_answer(&flag, None, Some(&init_args));
@@ -30013,9 +30007,8 @@ mod tests {
 
     #[test]
     fn init_get_arguments_includes_user_entry_when_interactive_shell_is_off() {
-        // Regression: the default (non-interactive) path keeps the
-        // `dreamvm_user_io` injection that Phase A wired in. Pairs with the
-        // assertion above.
+        // Regression: the default non-interactive path keeps the
+        // `dreamvm_user_io` injection. Pairs with the assertion above.
         let init_args = InitArgs::default(); // interactive_shell: false
         let answer = init_get_arguments_answer(None, Some(&init_args));
         assert!(

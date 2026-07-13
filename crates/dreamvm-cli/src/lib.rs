@@ -1607,10 +1607,10 @@ pub fn run_with_bundle(bundle: RuntimeBundle) -> ExitCode {
             // but the shell decision must respect OTP's shell-suppressor flags.
             // Bare `dream erl` opens the REPL (`erl_shim_wants_shell([]) == true`);
             // `-noshell`/`-noinput`/`-nouser`/`-user` defer to the flag-derived
-            // decision so the headless `dreamvm_user_io` server (latin1 std_io)
+            // decision so the no-TTY `dreamvm_user_io` server (latin1 std_io)
             // is installed instead of the interactive UTF-8 `user_drv`. Without
             // this, `-noshell` printed UTF-8 where C BEAM down-codes to latin1.
-            // Phase 2 of `docs/design/interactive-erl-shell.md`.
+            // See `docs/design/interactive-erl-shell.md`.
             args.shell = args.shell || daemon_cmd::erl_shim_wants_shell(&args.erl_flags);
             // KA-5: a scripted `dream erl -noshell -eval Expr` (or `-run`/`-s`)
             // must boot the real `application_controller`, exactly as OTP's

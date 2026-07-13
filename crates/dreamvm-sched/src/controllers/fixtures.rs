@@ -66,11 +66,9 @@ pub const APP_MASTER_BEAM: &[u8] = include_bytes!("../../fixtures/dreamvm_app_ma
 /// registered, under `user` (output to host stdout). The result:
 /// `whereis(standard_error)` + `whereis(user)` return live pids after boot --
 /// so `erl_compile`'s `group_leader(whereis(standard_error), self())` and
-/// every `io:format/2` route correctly without the full OTP `user_drv` +
-/// `group` + `prim_tty` stack (which DREAM does not implement: OTP's real
-/// `standard_error` kernel_sup child dies on the `prim_tty` NIF load --
-/// see `docs/process/user-drv-remsh-investigation.md` Phase A and
-/// `docs/design/compat-binary-tree.md` CB-1).
+/// every `io:format/2` route correctly without starting the interactive OTP
+/// `user_drv` + `group` + `prim_tty` stack. Interactive commands use that
+/// real stack separately; see `docs/design/interactive-erl-shell.md`.
 pub const USER_IO_BEAM: &[u8] = include_bytes!("../../fixtures/dreamvm_user_io.beam");
 
 /// DREAM-shipped distributed-application controller skeleton
@@ -206,9 +204,8 @@ pub fn preload_dream_fixtures(
             // Lightweight io_server for `user` (stdout) + `standard_error`
             // (stderr). The daemon boot calls `dreamvm_user_io:
             // ensure_kernel_io/0` to register both names for the compat
-            // tools (`erlc`/`escript`/Elixir IO). See Phase A in
-            // `docs/process/user-drv-remsh-investigation.md` and
-            // `docs/design/compat-binary-tree.md` CB-1.
+            // tools (`erlc`/`escript`/Elixir IO). Interactive commands choose
+            // the real OTP user_drv path instead.
             ("dreamvm_user_io", user_io_repr()),
             // The distributed-application controller skeleton. Registered as
             // `dreamvm_dist_ac` so boot scripts can start it; it self-
