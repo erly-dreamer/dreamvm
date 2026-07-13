@@ -420,6 +420,8 @@ fn cmd_preflight() -> Result<(), String> {
                 "dreamvm-test",
                 "-p",
                 "dreamvm-bif-erlang",
+                "-p",
+                "dreamvm-interp",
             ],
             None,
         ),

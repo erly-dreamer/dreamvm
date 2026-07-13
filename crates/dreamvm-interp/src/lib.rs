@@ -1,14 +1,22 @@
-//! `dreamvm-interp`: DREAM bytecode interpreter.
+//! DREAM's BEAM bytecode interpreter.
 //!
-//! Drives the DREAM IR end-to-end: one synchronous dispatch loop, one process,
-//! no scheduler. v0.1 target: `factorial(20)` returns `Term::Int(2432902008176640000)`.
+//! This crate executes lowered [`DreamModule`] instructions for one process
+//! slot. It owns register and call-stack state, bytecode control flow,
+//! exception unwinding, reduction charging, and the typed outcomes that return
+//! control to the scheduler.
 //!
-//! v0.2 substrate: [`ProcessImpl`] and [`Dispatcher`] are now generic over
-//! [`SchedulingPolicy`]. The concrete [`LatencyPolicy`] implementation produces
-//! identical codegen to the v0.1 hand-written single-policy version (zero vtable,
-//! all consts folded). The public [`Process`] type alias preserves the v0.1 surface.
+//! [`ProcessImpl`] holds the execution state of a BEAM process. [`Dispatcher`]
+//! drives it until the process returns, raises, yields, parks on a mailbox or
+//! timer, traps on asynchronous work, hibernates, or asks the scheduler to load
+//! code. [`ProcessBifCtx`] lends the current slot access to VM-owned services
+//! such as the process table, code server, ETS, ports, timers, and tracing.
 //!
-//! See `docs/crates/dreamvm-interp.md` for scope and design rationale.
+//! `dreamvm-sched` owns run queues and lifecycle. `dreamvm-loader` and
+//! `dreamvm-ir` own parsing and lowering. The optional JIT may execute eligible
+//! regions, but returns here for unsupported operations and observable paths.
+//!
+//! See `docs/crates/dreamvm-interp.md` for the maintainer guide and verification
+//! map.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};

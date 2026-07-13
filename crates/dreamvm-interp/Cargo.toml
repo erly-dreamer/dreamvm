@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "DREAM bytecode interpreter -- the v0.1 execution engine"
+description = "DREAM's BEAM bytecode interpreter and scheduler handoff layer"
 
 [features]
 unsafe-arena = [
@@ -12,12 +12,9 @@ unsafe-arena = [
     "dreamvm-bif-erlang/unsafe-arena",
     "dreamvm-mailbox/unsafe-arena",
 ]
-# S7 JIT live-wiring SEAM (ADR 0009; default OFF). Compiles the `LeafJitHook`
-# inversion-of-control trait + the per-thread hook + the factory slot + the
-# `op_call` interception. NO new dependency -- the seam is self-contained;
-# `dreamvm-jit-cranelift` (which depends on THIS crate) implements the trait and
-# the top-level `dreamvm` crate registers the factory, breaking the cycle. The
-# default build sees none of this.
+# Expose the interpreter-to-JIT inversion point. `dreamvm-jit-cranelift`
+# depends on this crate and implements the hook; the top-level runtime registers
+# it without introducing a dependency cycle. Default builds omit the seam.
 unsafe-jit = []
 
 [dependencies]

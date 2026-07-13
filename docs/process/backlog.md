@@ -635,6 +635,20 @@ means isolation is incomplete).
   internal dispatch protocol. Remaining structural cleanup: split the
   `ProcessBifCtx` field sprawl and make the `try_intercept_*` dispatch tables
   declarative.
+- **[Interp]** Replace the synchronous nested `apply_fun` recursion with an
+  explicit continuation trampoline. The current path consumes the native Rust
+  stack and caps nesting at 256 with a catchable `system_limit`; OTP-scale
+  recursive closure chains should yield and resume like ordinary BEAM calls.
+- **[Interp/design-debt]** Reassess the scheduling-policy generic surface before
+  extending it. `LatencyPolicy` is the only production specialization and
+  `GcStrategy` remains a marker, so either a second real scheduler policy must
+  justify the abstraction or the interpreter should collapse it to the shape
+  it actually uses.
+- **[Interp/design-debt]** Continue splitting the 45k-line interpreter only at
+  real ownership seams. Guards, maps, data, binary work, and runtime helpers
+  have owners; call, receive, exception, trace, debugger, and scheduler-handoff
+  logic still share live process state. Extracting a coherent process-execution
+  kernel is useful; moving match arms between files is not.
 
 # CONTINGENT -- fix-on-trigger (NARROWED: non-surprises only)
 

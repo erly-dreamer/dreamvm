@@ -46,7 +46,7 @@ _guard-cargo-target:
 gate: _guard-cargo-target
     cargo fmt --check --all
     cargo clippy --workspace --all-targets -- -D warnings
-    cargo --config 'build.rustdocflags=["-D","warnings"]' doc --no-deps -p dreamvm-native -p dreamvm-messaging -p dreamvm-host-runtime -p dreamvm-fiber -p dreamvm-node -p dreamvm-test -p dreamvm-bif-erlang
+    cargo --config 'build.rustdocflags=["-D","warnings"]' doc --no-deps -p dreamvm-native -p dreamvm-messaging -p dreamvm-host-runtime -p dreamvm-fiber -p dreamvm-node -p dreamvm-test -p dreamvm-bif-erlang -p dreamvm-interp
     cargo xtask check-layers
     cargo xtask check-bif-duplicates
     cargo xtask check-shim-callers
