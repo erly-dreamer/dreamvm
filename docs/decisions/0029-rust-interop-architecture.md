@@ -41,10 +41,10 @@ citable independently of the design prose.
    non-suspending BIF context. It does not expose a future-shaped suspension
    pole. Blocking-looking suspend-and-resume code runs as a `Fiber`, whose
    handle provides receive, call, sleep, and related effects across explicit
-   park points. `AwaitMailbox` remains an internal, call-through outcome for
-   the in-scheduler specialist rather than a resumable Rust stack. The
-   internal outcome protocol (`NativeOutcome`) is interpreter-internal, not
-   author-facing.
+   park points. `AwaitMailbox` remains internal to the in-scheduler specialist.
+   It may finish one call through a single-use continuation, but it is not a
+   resumable Rust stack or an author-facing suspension context. The internal
+   outcome protocol (`NativeOutcome`) is interpreter-internal.
 4. **The borrow law.** Borrow lifetime equals backing lifetime.
    `TermRef<'a>` is the borrowed public view; `OwnedTerm` is detached and
    `Send`. A BIF cannot carry a slot borrow beyond its return, and dirty work

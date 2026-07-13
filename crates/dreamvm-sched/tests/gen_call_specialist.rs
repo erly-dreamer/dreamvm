@@ -16,18 +16,16 @@
 //!   (`ReplyTo::into_reply_message`, the shared core of `ReplyTo::reply`);
 //! - the client resumes off the A5 await and the reply decodes to `Pong`.
 //!
-//! The two verbs a scheduler test cannot drive in-process are `gen_call_send`'s
-//! `Env::monitor`/`Env::send` and `ReplyTo::reply`'s `Env::send` -- trivial
-//! `Env` forwards proven against a real `Env` in `dreamvm-messaging`'s own unit
-//! tests (`gen_call_send_emits_the_plain_ref_envelope_and_returns_the_ref`,
-//! `reply_plain_form_sends_ref_reply_tuple_to_the_caller_pid`). Here the wire
-//! those verbs would send is driven directly against the real `ProcessTable`,
-//! so the classify + ReplyTo + A5 await + typed-decode loop is exercised
-//! end-to-end.
+//! This test drives the wire operations directly against the real
+//! `ProcessTable`. The `Env` forwarding methods themselves are covered in
+//! `dreamvm-messaging`; here the useful proof is the classify + ReplyTo + A5
+//! await + typed-decode loop, including monitor cleanup.
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::{BifFn, BifTable};
-use dreamvm_error::{MailboxAwait, NativeOutcome};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use dreamvm_error::{Exception, MailboxAwait, MailboxAwaitEvent, NativeOutcome};
 use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label};
 use dreamvm_messaging::{Delivery, classify};
 use dreamvm_nif::{Decode, Encode, TermBuilder, TermRef as NifTermRef};
@@ -51,9 +49,11 @@ struct Pong {
 
 // --- the client await BIF (the A5 seam, mirroring dreamvm-sched's A5 test) ---
 
+static RESUMED_SEQUENCE: AtomicU32 = AtomicU32::new(0);
+
 /// `test_await:await/3(Ref1, Ref2, Deadline)` -> `NativeOutcome::AwaitMailbox`.
-/// The client parks watching the gen_call correlation ref; the matched reply
-/// lands in `X[0]` and becomes the process's return value.
+/// The client parks watching the gen_call correlation ref. Its native
+/// continuation decodes the reply before bytecode resumes.
 fn await_bif(args: &[Term]) -> NativeOutcome {
     let refs: Vec<dreamvm_term::Ref> = args
         .iter()
@@ -67,7 +67,26 @@ fn await_bif(args: &[Term]) -> NativeOutcome {
         Some(ReprView::Int(ms)) if ms >= 0 => Some(ms as u64),
         _ => None,
     };
-    NativeOutcome::AwaitMailbox(MailboxAwait::new(refs, deadline_ms))
+    NativeOutcome::AwaitMailbox(MailboxAwait::resume(
+        refs,
+        deadline_ms,
+        |event| match event {
+            MailboxAwaitEvent::Message(message) => {
+                let ReprView::Tuple(reply) = message.view() else {
+                    return Err(Exception::badarg_no_interner());
+                };
+                if reply.len() != 2 {
+                    return Err(Exception::badarg_no_interner());
+                }
+                let pong = Pong::decode(NifTermRef::new(&reply[1]))
+                    .map_err(|_| Exception::badarg_no_interner())?;
+                RESUMED_SEQUENCE.store(pong.seq, Ordering::SeqCst);
+                Ok(Term::int(pong.seq as i64))
+            }
+            MailboxAwaitEvent::TimedOut => Ok(atom(b"native_timeout")),
+            MailboxAwaitEvent::Interrupted => Ok(atom(b"native_interrupted")),
+        },
+    ))
 }
 
 fn bif_table() -> BifTable {
@@ -137,7 +156,7 @@ fn encode_term(v: &impl Encode) -> Term {
 
 /// Spawn the client watching `mref` (`infinity` deadline) and drive it to the
 /// `TrapWaiting` park. Returns the scheduler and the parked client pid.
-fn spawn_client(mref: &erly_symbols::Ref) -> (Scheduler, erly_symbols::Pid) {
+fn spawn_client(mref: &erly_symbols::Ref, deadline: Term) -> (Scheduler, erly_symbols::Pid) {
     let mut sched = Scheduler::new(AtomTable::default(), bif_table());
     let atoms = AtomTable::default();
     let (module, fun) = await_module(&atoms);
@@ -145,7 +164,7 @@ fn spawn_client(mref: &erly_symbols::Ref) -> (Scheduler, erly_symbols::Pid) {
         module,
         EntryPoint {
             function: fun,
-            args: vec![ref_term(mref), atom(b"nil"), atom(b"infinity")],
+            args: vec![ref_term(mref), atom(b"nil"), deadline],
         },
         SpawnOpts::default(),
     );
@@ -184,13 +203,28 @@ fn drive_until_exit(
 
 #[test]
 fn gen_call_over_await_delivers_a_typed_reply_end_to_end() {
+    RESUMED_SEQUENCE.store(0, Ordering::SeqCst);
     // The gen_call correlation ref (what gen_call_send mints via Env::monitor;
     // in local-infinity it is BOTH the reply tag and the monitor ref).
     let mref = ref_n(1);
-    let (mut sched, client) = spawn_client(&mref);
+    let (mut sched, client) = spawn_client(&mref, atom(b"infinity"));
 
     // A server process to receive the request (a real process with a mailbox).
     let server = sched.process_table_mut().spawn(SpawnOpts::default());
+    assert!(
+        sched
+            .process_table_mut()
+            .monitor(&client, &server, mref.clone())
+            .is_some(),
+        "the call monitor must be installed before sending"
+    );
+    let await_state = sched
+        .process_table_mut()
+        .get_mut(&client)
+        .and_then(|process| process.mailbox_await.as_mut())
+        .expect("the client has an installed mailbox await");
+    let spec = std::mem::replace(&mut await_state.spec, MailboxAwait::new([], None));
+    await_state.spec = spec.with_monitor_cleanup(mref.clone(), server.clone(), None);
 
     // 1) The client's outbound request: the OTP local-infinity envelope
     //    `{'$gen_call', {client, Mref}, encode(Ping)}` that gen_call_send emits.
@@ -231,29 +265,76 @@ fn gen_call_over_await_delivers_a_typed_reply_end_to_end() {
         "the reply must reach the parked client"
     );
 
-    // 4) The client resumes off the A5 await; the resolution is `{ok, Msg}`
-    //    where `Msg` is the matched reply `{Mref, Reply}`, whose payload decodes
-    //    to the typed Pong -- call-over-await, end to end.
+    // 4) The native continuation resumes off the await, decodes `Pong`, updates
+    //    Rust state, and returns only its sequence to bytecode.
     let (reason, val) = drive_until_exit(&mut sched, &client, 200)
         .expect("the client must resume when its watched reply arrives");
     assert_eq!(reason, ExitReason::Normal);
-    let ReprView::Tuple(ok) = val.view() else {
-        panic!("the A5 resolution is `{{ok, Msg}}`, got {val:?}");
-    };
-    assert!(
-        matches!(ok[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
-        "the await resolves `{{ok, Msg}}`: {val:?}"
-    );
-    let ReprView::Tuple(reply) = ok[1].view() else {
-        panic!("Msg is the `{{Mref, Reply}}` reply tuple, got {val:?}");
-    };
-    assert!(
-        matches!(reply[0].view(), ReprView::Ref(r) if r.inner() == &mref),
-        "the reply carries the watched correlation ref: {val:?}"
-    );
+    assert_eq!(val, Term::int(7), "bytecode sees the decoded native result");
     assert_eq!(
-        Pong::decode(NifTermRef::new(&reply[1])).expect("reply payload decodes"),
-        Pong { seq: 7 },
-        "the typed reply flows through the A5 await"
+        RESUMED_SEQUENCE.load(Ordering::SeqCst),
+        7,
+        "the native continuation ran and updated Rust state"
     );
+    assert!(
+        sched.process_table().get(&server).is_some_and(|process| {
+            process
+                .rare
+                .as_deref()
+                .is_none_or(|rare| rare.monitors_in.is_empty())
+        }),
+        "resuming the call must remove its target-side monitor"
+    );
+}
+
+#[test]
+fn resumed_native_await_observes_its_deadline() {
+    let mref = ref_n(2);
+    let (mut sched, client) = spawn_client(&mref, Term::int(10));
+
+    let (reason, value) = drive_until_exit(&mut sched, &client, 500)
+        .expect("the await deadline must resume the native continuation");
+    assert_eq!(reason, ExitReason::Normal);
+    assert_eq!(value, atom(b"native_timeout"));
+}
+
+#[test]
+fn resumed_native_await_observes_a_trapped_link_exit() {
+    let mref = ref_n(3);
+    let (mut sched, client) = spawn_client(&mref, atom(b"infinity"));
+    sched
+        .process_table_mut()
+        .get_mut(&client)
+        .expect("client exists")
+        .flags
+        .trap_exit = true;
+
+    let peer = sched.process_table_mut().spawn(SpawnOpts::default());
+    assert!(sched.process_table_mut().link(&client, &peer));
+    sched
+        .process_table_mut()
+        .exit_process(&peer, ExitReason::Abnormal(atom(b"boom")));
+
+    let (reason, value) = drive_until_exit(&mut sched, &client, 200)
+        .expect("a trapped linked exit must resume the native continuation");
+    assert_eq!(reason, ExitReason::Normal);
+    assert_eq!(value, atom(b"native_interrupted"));
+}
+
+#[test]
+fn resumed_native_await_can_raise_after_decoding_the_reply() {
+    let mref = ref_n(4);
+    let (mut sched, client) = spawn_client(&mref, atom(b"infinity"));
+    let malformed = Term::tuple2(ref_term(&mref), atom(b"not_a_pong"));
+    assert!(sched.process_table_mut().deliver_routed(&client, malformed));
+
+    let raised = (0..200).any(|_| match sched.run_one() {
+        RunResult::Exception(pid, _) if pid == client => true,
+        RunResult::Drained => {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            false
+        }
+        _ => false,
+    });
+    assert!(raised, "the native decode failure must raise in the caller");
 }

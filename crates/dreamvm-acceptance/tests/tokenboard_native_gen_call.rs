@@ -13,8 +13,9 @@
 //! 3. `DreamAcceptance.ConfigServer` -- a plain Elixir `GenServer` with no idea
 //!    its caller is Rust -- replies `{:reply, 8_388_608, state}`. OTP's `gen`
 //!    sends `{Mref, 8388608}`.
-//! 4. The slot-entry scan matches the ref and resumes the process with
-//!    `{ok, {Mref, 8388608}}`.
+//! 4. The slot-entry scan matches the ref. A single-use Rust continuation
+//!    decodes the reply, removes the monitor, and resumes the process with
+//!    `{ok, 8388608}`.
 //!
 //! The expected value exists only in the Elixir config server's map. Reading it
 //! back checks the request envelope, reply routing, and mailbox reference match.
@@ -207,17 +208,16 @@ fn an_in_scheduler_native_parks_on_the_await_seam_and_an_elixir_gen_server_answe
 
         assert!(
             scrape_bool(&fetched, "awaited"),
-            "gen_call: the await must resolve as `{{ok, {{Ref, Value}}}}` -- the shape \
-             the A5 seam writes into the resumed process's X[0]. got: {fetched}"
+            "gen_call: the native continuation must decode the reply before the \
+             caller resumes. got: {fetched}"
         );
         assert_eq!(
             scrape_int(&fetched, "value"),
             8_388_608,
             "gen_call: the value must be the one that exists ONLY in the Elixir config \
-             server's map. Reading it back through a native call is the whole round trip \
-             in one number: the `$gen_call` envelope was well-formed enough for OTP's own \
-             gen_server to accept it, the reply came back tagged with the correlation ref, \
-             and the ref-match scan resumed the parked process with it. got: {fetched}"
+             server's map. The `$gen_call` envelope reached OTP's gen_server, the \
+             ref-match scan resumed Rust, and Rust decoded the reply before returning. \
+             got: {fetched}"
         );
 
         // ==================================================================

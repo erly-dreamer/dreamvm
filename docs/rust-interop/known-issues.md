@@ -41,18 +41,6 @@ their typed source chain.
 Owner: Rust supervision lifecycle and public error cleanup in the
 [interop backlog](../process/backlog.md#1-the-interop-buildout).
 
-### `AwaitMailbox` is call-through, not native suspend-and-resume
-
-A BIF returning `NativeOutcome::AwaitMailbox` parks the BEAM caller and later
-places the matching reply in that caller's `X[0]`. The native body is not
-resumed, so it cannot decode the reply, update native state, or demonitor. Use a
-fiber when native code must continue after the reply.
-
-Evidence: `dreamvm-tokenboard::config_cache` demonstrates the boundary and
-`tokenboard_native_gen_call` covers the caller-facing path. Owner: the
-in-scheduler native receive context in the
-[interop backlog](../process/backlog.md#1-the-interop-buildout).
-
 ### Embedded distribution has no reusable driver
 
 `DreamConfig` starts local VMs. Node naming, EPMD, listeners, distribution

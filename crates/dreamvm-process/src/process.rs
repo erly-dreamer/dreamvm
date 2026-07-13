@@ -82,26 +82,27 @@ pub struct MailboxAwaitState {
 /// ([`Process::resolve_mailbox_await`], v0.8 A5).
 #[derive(Debug)]
 pub enum MailboxAwaitResolution {
-    /// A watched message matched and was removed from the inbox; `X[0]` should
-    /// become `reply` (`{ok, Msg}`, the A5-internal resolution shape). `message`
-    /// and `token` are retained so the caller can apply the same seq-trace
-    /// semantics as the interpreter's `remove_message` opcode. Ordinary receive
-    /// tracing already happened when the message entered the mailbox.
+    /// A watched message matched and was removed from the inbox. `reply` is the
+    /// raw protocol result; a resumed specialist may replace it by running the
+    /// continuation in `spec`. `message` and `token` are retained so the caller
+    /// can apply the same seq-trace semantics as the interpreter's
+    /// `remove_message` opcode. Ordinary receive tracing already happened when
+    /// the message entered the mailbox.
     Matched {
-        /// The A5-internal `{ok, Msg}` result returned to the native caller.
+        /// The raw result returned when the await has no continuation.
         reply: Term,
         /// The bare consumed message, retained for sequential trace events.
         message: Term,
         /// The three-state seq-trace token attached to the consumed entry.
         token: MsgToken,
-        /// The completed await, retained for protocol-specific cleanup.
+        /// The completed await, including result policy and protocol cleanup.
         spec: dreamvm_error::MailboxAwait,
     },
     /// The deadline fired with no match.
     TimedOut {
         /// The value to return to the native caller.
         reply: Term,
-        /// The completed await, retained for protocol-specific cleanup.
+        /// The completed await, including result policy and protocol cleanup.
         spec: dreamvm_error::MailboxAwait,
     },
     /// No match and no timeout yet (a spurious arrival wake): the caller must
@@ -115,8 +116,10 @@ fn static_atom(name: &str) -> Term {
 
 fn mailbox_await_reply(spec: &dreamvm_error::MailboxAwait, message: &Term) -> Term {
     match &spec.result {
-        dreamvm_error::MailboxAwaitResult::Raw => Term::tuple2(static_atom("ok"), message.clone()),
-        dreamvm_error::MailboxAwaitResult::GetState { .. } => {
+        dreamvm_error::MailboxAwaitResult::Raw | dreamvm_error::MailboxAwaitResult::Resume(_) => {
+            Term::tuple2(static_atom("ok"), message.clone())
+        }
+        dreamvm_error::MailboxAwaitResult::GetState => {
             let ReprView::Tuple(parts) = message.view() else {
                 return invalid_get_state_reply(message);
             };
@@ -3003,9 +3006,10 @@ impl Process {
                 state.removals_snapshot = self.inbox.removals();
                 if state.timed_out {
                     self.trap_wants_mailbox = false;
-                    let reply = match state.spec.result {
-                        dreamvm_error::MailboxAwaitResult::Raw => static_atom("timeout"),
-                        dreamvm_error::MailboxAwaitResult::GetState { .. } => static_atom("$busy"),
+                    let reply = match &state.spec.result {
+                        dreamvm_error::MailboxAwaitResult::Raw
+                        | dreamvm_error::MailboxAwaitResult::Resume(_) => static_atom("timeout"),
+                        dreamvm_error::MailboxAwaitResult::GetState => static_atom("$busy"),
                     };
                     Some(MailboxAwaitResolution::TimedOut {
                         reply,

@@ -261,22 +261,14 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
   # `ExTokenize.config_fetch/2` is a native BIF that runs on the scheduler
   # thread. It sends OTP's local-infinity `$gen_call` envelope to
   # `:config_server`, an ordinary Elixir GenServer, and then parks this process
-  # on its mailbox watching the
-  # correlation ref, with a deadline. The VM resumes us with the matched reply
-  # (`{:ok, {ref, value}}`) or `:timeout`.
+  # on its mailbox watching the correlation ref, with a deadline. A single-use
+  # Rust continuation decodes the matched reply and removes its monitor before
+  # the VM resumes us with `{:ok, value}`, `{:error, reason}`, `:timeout`, or
+  # `:interrupted`.
   #
-  # Two things are deliberately visible rather than hidden:
-  #
-  #   * The correlation ref comes back in the tuple. A native await resolves into
-  #     the CALLER's return value -- there is no hook that re-enters the Rust body
-  #     with the reply -- so the native cannot strip the wire tag. It also cannot
-  #     demonitor, which is why we do that here. Both are the same root gap, and
-  #     the demo states it rather than papering over it with an Elixir wrapper
-  #     that pretends the shape is prettier than it is.
-  #
-  #   * `"black_hole"` is a key the config server accepts and never answers, so
-  #     the deadline is exercised by a request that never receives a reply rather
-  #     than by killing the server (which would prove the monitor's DOWN instead).
+  # `"black_hole"` is a key the config server accepts and never answers, so the
+  # deadline is exercised by a request that never receives a reply rather than
+  # by killing the server (which would prove the monitor's DOWN instead).
   @impl true
   def handle_event("config_fetch", %{"key" => key, "ms" => ms}, socket) do
     {:reply, await_config(key, String.to_integer(ms)), socket}
@@ -302,20 +294,21 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
     {:reply, reply, socket}
   end
 
-  # The native await, and what its two resolutions mean.
-  #
-  # `{:ok, {ref, value}}` -- the config server answered. The correlation ref is
-  # ALSO the monitor ref (OTP's local-infinity `gen:do_call/4` uses one for both),
-  # and a native await has no resume hook to demonitor from, so the caller owns
-  # the cleanup. `:timeout` -- the deadline elapsed.
+  # The native continuation returns a decoded value rather than exposing the
+  # `$gen_call` wire tuple to this caller.
   defp await_config(key, delay_ms) do
     case ExTokenize.config_fetch(key, delay_ms) do
-      {:ok, {ref, value}} when is_reference(ref) ->
-        Process.demonitor(ref, [:flush])
+      {:ok, value} ->
         %{"value" => value, "awaited" => true}
 
       :timeout ->
         %{"timed_out" => true}
+
+      {:error, reason} ->
+        %{"failed" => inspect(reason)}
+
+      :interrupted ->
+        %{"interrupted" => true}
     end
   end
 

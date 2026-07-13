@@ -15,7 +15,7 @@ happens when a wait is cancelled or fails.
 | --- | --- | --- |
 | Synchronous BIF | It does not wait | Not applicable |
 | Trapping BIF | Returns a trap future | No; the future produces the BIF result |
-| Internal mailbox await | Returns `AwaitMailbox` | No; the BEAM caller resumes |
+| Internal mailbox await | Returns `AwaitMailbox` | A one-shot continuation can finish the call |
 | `ProcessSpec::fiber` | Calls a `Fiber` method | Yes |
 | `ProcessSpec::async_task` | Uses `.await` | Yes |
 | `ProcessSpec::thread` | Uses blocking APIs | Yes |
@@ -130,7 +130,7 @@ future must be `Send + 'static`, and polling it must not block. Move blocking
 work to the appropriate pool before returning the future rather than hiding a
 blocking operation inside `Future::poll`.
 
-### `AwaitMailbox` is call-through
+### `AwaitMailbox` resumes one internal continuation
 
 `AwaitMailbox` is an internal selective-receive outcome. It watches references
 at fixed OTP reply positions:
@@ -142,16 +142,18 @@ It does not run a user predicate in the inbox and does not express a general
 Rust receive loop. A deadline resolves to `timeout`; an observable exit can
 resolve to `interrupted`.
 
-Most importantly, the Rust BIF body is not resumed. The dispatcher parks the
-calling BEAM process and later writes `{ok, Message}`, `timeout`, or
-`interrupted` as that BIF call's result. Native code therefore cannot decode
-the eventual reply, update Rust state, or perform cleanup after it arrives.
-The current gen_call demonstration consequently returns its monitor reference
-to BEAM code so the BEAM caller can demonitor it.
+An internal specialist can attach a single-use continuation with
+`MailboxAwait::resume`. The scheduler invokes it after a watched message,
+deadline, or exit interruption resolves the await. That continuation can
+decode the owned reply, update captured Rust state, release protocol-owned
+routing state, and return either the BIF's final term or an exception. It runs
+on the scheduler thread, so it must remain short and must not block or suspend.
 
-Use a fiber when Rust must continue on the other side of a mailbox wait.
-`AwaitMailbox` is runtime plumbing for call-through operations, not the public
-native suspend-and-resume API.
+The continuation does not turn a BIF into a resumable Rust stack. Local
+variables from the original BIF body are gone unless they were moved into the
+callback, and the callback runs only once. Use a fiber when Rust needs a receive
+loop, several waits, or blocking-looking control flow. `AwaitMailbox` remains
+internal runtime plumbing rather than an application-facing suspension API.
 
 ## Fibers resume the Rust body
 

@@ -190,10 +190,14 @@ does not wake merely because a message arrived. Deadlines use an
 `AwaitTimeout` timer carrying a unique ref; a stale timer cannot complete a
 later await.
 
-The result is delivered at slot entry. A match returns the selected message,
-a deadline returns `timeout`, and an observable exit interrupts an otherwise
-unbounded wait. [ADR 0031](../decisions/0031-native-selective-receive.md)
-defines the exact precedence and cleanup rules.
+The result is delivered at slot entry. A raw await returns the selected
+message, `timeout`, or `interrupted`. An internal specialist can instead attach
+a single-use continuation. It receives an owned match, timeout, or interruption
+event and returns the final term or exception before bytecode continues.
+Protocol-owned monitors and aliases are released on every terminal path before
+that continuation runs. No continuation runs during the inbox scan.
+[ADR 0031](../decisions/0031-native-selective-receive.md) defines the exact
+precedence and cleanup rules.
 
 ## Fibers
 

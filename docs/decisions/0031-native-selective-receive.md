@@ -35,12 +35,11 @@ would be a soundness and fairness hazard.
 
 ## Decision
 
-**The await is a STATE on the process, not a boxed future.** Inhabit the
-reserved variant as `AwaitMailbox(MailboxAwait { refs: SmallVec<[Ref; 2]>,
-deadline_ms: Option<u64> })` (the compiler then surfaces every dispatch
-site that discharged the reserved arm; each mirrors its `Trap` arm --
-`unreachable!` where `Trap` was, a park where `Trap` parks). Matching is
-**ref-EQUALITY at fixed tuple positions ONLY**: element 0 of a 2-tuple
+**The await is state on the process, not a boxed future.** `MailboxAwait`
+carries its watched refs, deadline, result policy, and protocol cleanup. The
+compiler surfaces every dispatch site that must either reject or park an
+`AwaitMailbox`. Matching uses reference equality at fixed tuple positions:
+element 0 of a 2-tuple
 (`{Ref, Reply}`), element 1 of a 3-or-more-tuple (`{'DOWN', Ref, ..}`,
 `{timeout, Ref, ..}`). No user predicate runs in the inbox path.
 
@@ -64,10 +63,12 @@ different, non-scheduler-path mechanism).
   (a monitor DOWN / trapped EXIT becomes a matchable message; an untrapped
   abnormal exit propagates, terminating the awaiter -- link/monitor death
   reaches native code), then scan from the watermark (a full re-scan first
-  if the `removals` counter moved). HIT -> `X[0] = {ok, Msg}`; MISS +
-  timed out -> `X[0] = timeout`; MISS + an OBSERVABLE PENDING EXIT ->
-  `X[0] = interrupted` (see below); MISS + none of these (a genuine spurious
-  arrival wake) -> re-park `TrapWaiting` via
+  if the `removals` counter moved). A match, timeout, or observable pending
+  exit produces the raw `{ok, Msg}`, `timeout`, or `interrupted` result. A
+  `MailboxAwait::resume` policy instead invokes its single-use callback with
+  `Message`, `TimedOut`, or `Interrupted` and installs the callback's returned
+  term or exception. Monitor and alias cleanup runs before either result is
+  exposed. A genuine spurious wake re-parks `TrapWaiting` via
   `InterpError::MailboxAwaitContinue`, burning no slot body.
 - **Observable-exit interrupt (promptness, extends ADR 0030 to this seam).**
   Inhabiting `trap_wants_mailbox` makes `classify_exit_signal`'s trap arm
@@ -123,6 +124,9 @@ untouched.
   and the unit-level `take_matching` proofs (save_ptr-undisturbed, watermark,
   wrapped-non-watched-ref non-interference) in
   `dreamvm-process/src/inbox.rs`.
+- The gen-call specialist gate (`dreamvm-sched/tests/gen_call_specialist.rs`)
+  covers a typed resumed reply, monitor cleanup, deadline, trapped-exit
+  interruption, and a continuation-raised exception.
 - The native-boundary reference describes the shipped shape: state on
   `Process`, with `Inbox` in `crates/dreamvm-process/src/inbox.rs`.
 - The JIT `bif` shims deopt to the interpreter on an `AwaitMailbox` return,

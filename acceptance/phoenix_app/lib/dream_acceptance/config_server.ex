@@ -14,7 +14,8 @@ defmodule DreamAcceptance.ConfigServer do
       local-infinity `{:"$gen_call", {self(), Mref}, {:get, key}}` envelope and
       then PARKS ON ITS MAILBOX watching `Mref` (DREAM's A5 native-await seam).
       This module replies with a plain `{:reply, value, state}`; OTP's `gen`
-      sends `{Mref, value}`; the parked native caller resumes with it.
+      sends `{Mref, value}`; the parked native continuation decodes the value
+      and removes its monitor before bytecode resumes.
 
     * **4(a), the off-VM channel-alias wait.** The Rust pool manager's callback
       calls this server through the `Node` handle, whose reply routes back over

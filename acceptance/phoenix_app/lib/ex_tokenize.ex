@@ -97,14 +97,10 @@ defmodule ExTokenize do
   deadline -- the VM's native-await seam. No scheduler thread is blocked, and no
   other message in the mailbox is disturbed.
 
-  Returns `{:ok, {ref, value}}` on a reply, or `:timeout` when `timeout_ms`
-  elapses first. `timeout_ms` may also be `:infinity`.
-
-  **The caller owns the reference.** It is both the reply tag and the monitor
-  reference (OTP's local-infinity `gen:do_call/4` uses one ref for both), and a
-  native await has no resume hook to demonitor it from -- so the caller must
-  `Process.demonitor(ref, [:flush])`, exactly as it would after a hand-rolled
-  `receive`-based call.
+  Returns `{:ok, value}` on a reply, `{:error, reason}` if the monitored server
+  exits, or `:timeout` when `timeout_ms` elapses first. `timeout_ms` may also be
+  `:infinity`. DREAM resumes a short Rust continuation to decode the reply and
+  release the call monitor before this function returns.
   """
   def config_fetch(_key, _timeout_ms), do: :erlang.nif_error(:nif_not_loaded)
 

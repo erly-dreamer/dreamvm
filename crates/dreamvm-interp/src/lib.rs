@@ -11650,14 +11650,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // parked on this process before the slot body runs -- the same slot-entry
         // point that drains a pending exception below. Gated by a ProcessImpl-
         // local hint, so a non-awaiting slot pays only a bool read (no keyed
-        // table probe). A match writes `{ok, Msg}` and a fired deadline writes
-        // `timeout` into `x_regs[0]`, then falls through to the one-shots +
-        // dispatch loop at `resume_ip` exactly as a resolved trap does; a
-        // spurious arrival wake (no match, no timeout) re-parks via
-        // `MailboxAwaitContinue`, burning no slot body. The `{ok, Msg}` tuple is
-        // consed in this process's own arena (installed by the scheduler at slot
-        // entry), and the matched message already lives in this process's heap,
-        // so no cross-process homing is needed.
+        // table probe). A raw match writes `{ok, Msg}` and a fired deadline
+        // writes `timeout` into `x_regs[0]`. A resumed specialist runs its
+        // single-use continuation and installs that term or exception instead.
+        // Both then fall through to the one-shots + dispatch loop at `resume_ip`
+        // exactly as a resolved trap does; a spurious arrival wake re-parks via
+        // `MailboxAwaitContinue`, burning no slot body. Raw result terms are
+        // built in this process's own arena, and the matched message already
+        // lives in this process's heap, so no cross-process homing is needed.
         if self.process.mailbox_await_parked {
             let fallback = self.process.pid.inner().clone();
             // OBSERVABLE-EXIT interrupt (the A5 promptness contract, extending A2's
@@ -11721,7 +11721,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             .table,
                     );
                     self.process.mailbox_await_parked = false;
-                    self.process.x_regs[0] = reply;
+                    match spec.finish(dreamvm_error::MailboxAwaitEvent::Message(message), reply) {
+                        Ok(reply) => self.process.x_regs[0] = reply,
+                        Err(exception) => self.process.exception = Some(exception),
+                    }
                 }
                 Some(dreamvm_process::MailboxAwaitResolution::TimedOut { reply, spec }) => {
                     dreamvm_bif_erlang::process::cleanup_mailbox_await(
@@ -11733,7 +11736,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             .table,
                     );
                     self.process.mailbox_await_parked = false;
-                    self.process.x_regs[0] = reply;
+                    match spec.finish(dreamvm_error::MailboxAwaitEvent::TimedOut, reply) {
+                        Ok(reply) => self.process.x_regs[0] = reply,
+                        Err(exception) => self.process.exception = Some(exception),
+                    }
                 }
                 Some(dreamvm_process::MailboxAwaitResolution::StillWaiting) if observable_exit => {
                     // Trap-exit survivor: the exit converted to a buffered message.
@@ -11750,7 +11756,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             proc.trap_wants_mailbox = false;
                             state.map(|state| state.spec)
                         });
-                    if let Some(spec) = spec {
+                    let interrupted = Term::atom(
+                        "interrupted"
+                            .parse::<erly_symbols::Atom>()
+                            .expect("static atom"),
+                    );
+                    let result = if let Some(spec) = spec {
                         dreamvm_bif_erlang::process::cleanup_mailbox_await(
                             &fallback,
                             &spec,
@@ -11759,13 +11770,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 .expect("mailbox await requires a process context")
                                 .table,
                         );
-                    }
+                        spec.finish(dreamvm_error::MailboxAwaitEvent::Interrupted, interrupted)
+                    } else {
+                        Ok(interrupted)
+                    };
                     self.process.mailbox_await_parked = false;
-                    self.process.x_regs[0] = Term::atom(
-                        "interrupted"
-                            .parse::<erly_symbols::Atom>()
-                            .expect("static atom"),
-                    );
+                    match result {
+                        Ok(reply) => self.process.x_regs[0] = reply,
+                        Err(exception) => self.process.exception = Some(exception),
+                    }
                 }
                 Some(dreamvm_process::MailboxAwaitResolution::StillWaiting) => {
                     // `Dispatcher::new` consumed `dispatch_module` when this

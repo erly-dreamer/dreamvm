@@ -5941,11 +5941,14 @@ impl Scheduler {
                         token,
                     );
                     dreamvm_bif_erlang::process::cleanup_mailbox_await(pid, &spec, &mut self.table);
-                    reply
+                    spec.finish(
+                        dreamvm_error::MailboxAwaitEvent::Message(message),
+                        reply,
+                    )
                 }
                 dreamvm_process::MailboxAwaitResolution::TimedOut { reply, spec } => {
                     dreamvm_bif_erlang::process::cleanup_mailbox_await(pid, &spec, &mut self.table);
-                    reply
+                    spec.finish(dreamvm_error::MailboxAwaitEvent::TimedOut, reply)
                 }
                 // StillWaiting (or a self-healed empty state): force-abandon.
                 // `resolve_mailbox_await` left the state installed on
@@ -5956,14 +5959,20 @@ impl Scheduler {
                         proc.trap_wants_mailbox = false;
                         state.map(|state| state.spec)
                     });
+                    let interrupted = atom(b"interrupted");
                     if let Some(spec) = spec {
                         dreamvm_bif_erlang::process::cleanup_mailbox_await(
                             pid,
                             &spec,
                             &mut self.table,
                         );
+                        spec.finish(
+                            dreamvm_error::MailboxAwaitEvent::Interrupted,
+                            interrupted,
+                        )
+                    } else {
+                        Ok(interrupted)
                     }
-                    atom(b"interrupted")
                 }
             };
             if let Some(proc) = self.table.get_mut(pid) {
@@ -5973,7 +5982,10 @@ impl Scheduler {
         });
         if let Some(result) = mailbox_result {
             if let Some(task) = self.pool.get_task_mut(pid) {
-                task.interp.x_regs[0] = result;
+                match result {
+                    Ok(result) => task.interp.x_regs[0] = result,
+                    Err(exception) => task.interp.exception = Some(exception),
+                }
             }
             self.sync_task_priority(pid);
             tracing::trace!(

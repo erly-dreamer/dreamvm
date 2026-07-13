@@ -602,7 +602,7 @@ pub enum NativeOutcome {
 /// idiom watches the reply-ref and the monitor-ref together; OTP's reply shapes
 /// put the ref first in `{Ref, Reply}` and second in `{'DOWN', Ref, ..}` /
 /// `{timeout, Ref, ..}`, which is the fixed shape-probe the scan applies.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct MailboxAwait {
     /// The refs to watch, by equality, at the fixed tuple positions. At most two
     /// in every current consumer (reply-ref + monitor-ref); a `SmallVec` keeps
@@ -614,23 +614,70 @@ pub struct MailboxAwait {
     pub deadline_ms: Option<u64>,
     /// How the runtime presents a match or timeout back to the native caller.
     pub result: MailboxAwaitResult,
+    /// Routing state the runtime releases after any terminal outcome.
+    pub cleanup: MailboxAwaitCleanup,
 }
 
-/// Result shaping for the runtime's small set of native mailbox protocols.
-#[derive(Debug, Clone)]
+/// Runtime-owned cleanup attached to a native mailbox protocol.
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum MailboxAwaitCleanup {
+    /// The await owns no monitor or alias routing state.
+    None,
+    /// Remove a process monitor and, when present, its reply alias.
+    Monitor(Box<MailboxAwaitMonitorCleanup>),
+}
+
+/// Process-monitor routing state owned by an internal mailbox protocol.
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct MailboxAwaitMonitorCleanup {
+    /// Optional reply alias registered for the caller.
+    pub alias: Option<erly_symbols::Ref>,
+    /// Monitor reference to remove with flush semantics.
+    pub monitor: erly_symbols::Ref,
+    /// Process monitored by `monitor`.
+    pub target: erly_symbols::Pid,
+}
+
+/// Why a native mailbox continuation resumed.
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum MailboxAwaitEvent {
+    /// A watched message arrived. The term is the bare mailbox message, before
+    /// any runtime result wrapper is applied.
+    Message(dreamvm_term::Term),
+    /// The await deadline elapsed before a watched message arrived.
+    TimedOut,
+    /// An observable exit interrupted an otherwise unresolved await.
+    Interrupted,
+}
+
+/// A single-use continuation for an internal native mailbox protocol.
+#[doc(hidden)]
+pub type MailboxAwaitContinuation =
+    Box<dyn FnOnce(MailboxAwaitEvent) -> Result<dreamvm_term::Term, Exception> + Send + 'static>;
+
+#[doc(hidden)]
 pub enum MailboxAwaitResult {
     /// Return `{ok, Message}` on a match and `timeout` at the deadline.
     Raw,
-    /// Unwrap a `dreamvm_native:get_state` system reply and clean up its alias
-    /// monitor when the await finishes.
-    GetState {
-        /// The local alias used as the reply route.
-        alias: erly_symbols::Ref,
-        /// The separate process monitor used for target-death detection.
-        monitor: erly_symbols::Ref,
-        /// The process being inspected.
-        target: erly_symbols::Pid,
-    },
+    /// Unwrap a `dreamvm_native:get_state` system reply.
+    GetState,
+    /// Resume a single-use native continuation with the mailbox outcome before
+    /// bytecode continues. This is for internal scheduler-bound specialists;
+    /// application code should use a process home such as `Fiber`.
+    Resume(MailboxAwaitContinuation),
+}
+
+impl std::fmt::Debug for MailboxAwaitResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Raw => f.write_str("Raw"),
+            Self::GetState => f.write_str("GetState"),
+            Self::Resume(_) => f.write_str("Resume(<continuation>)"),
+        }
+    }
 }
 
 impl MailboxAwait {
@@ -644,6 +691,7 @@ impl MailboxAwait {
             refs: refs.into_iter().collect(),
             deadline_ms,
             result: MailboxAwaitResult::Raw,
+            cleanup: MailboxAwaitCleanup::None,
         }
     }
 
@@ -660,11 +708,71 @@ impl MailboxAwait {
                 dreamvm_term::Ref::new(monitor.clone()),
             ],
             deadline_ms,
-            result: MailboxAwaitResult::GetState {
-                alias,
+            result: MailboxAwaitResult::GetState,
+            cleanup: MailboxAwaitCleanup::Monitor(Box::new(MailboxAwaitMonitorCleanup {
+                alias: Some(alias),
                 monitor,
                 target,
-            },
+            })),
+        }
+    }
+
+    /// Build an internal mailbox await that resumes native code before the
+    /// calling BEAM process continues.
+    ///
+    /// The continuation runs once on the scheduler thread. It receives the
+    /// matched message, timeout, or exit interruption as an owned event and
+    /// returns the term or exception that the original native call exposes to
+    /// bytecode. It must not block. Use a native process home when the resumed
+    /// work itself needs to suspend.
+    pub fn resume<F>(
+        refs: impl IntoIterator<Item = dreamvm_term::Ref>,
+        deadline_ms: Option<u64>,
+        continuation: F,
+    ) -> Self
+    where
+        F: FnOnce(MailboxAwaitEvent) -> Result<dreamvm_term::Term, Exception> + Send + 'static,
+    {
+        Self {
+            refs: refs.into_iter().collect(),
+            deadline_ms,
+            result: MailboxAwaitResult::Resume(Box::new(continuation)),
+            cleanup: MailboxAwaitCleanup::None,
+        }
+    }
+
+    /// Arrange for the runtime to remove a protocol-owned process monitor when
+    /// this await completes, times out, or is interrupted.
+    ///
+    /// `alias` is the optional reply alias associated with the monitor. The
+    /// local plain-reference `$gen_call` form passes `None`.
+    pub fn with_monitor_cleanup(
+        mut self,
+        monitor: erly_symbols::Ref,
+        target: erly_symbols::Pid,
+        alias: Option<erly_symbols::Ref>,
+    ) -> Self {
+        self.cleanup = MailboxAwaitCleanup::Monitor(Box::new(MailboxAwaitMonitorCleanup {
+            alias,
+            monitor,
+            target,
+        }));
+        self
+    }
+
+    /// Apply this await's result policy to one resolution.
+    ///
+    /// `default` is the existing BEAM-facing result for the raw and built-in
+    /// protocols. A resumed native continuation instead receives `event` and
+    /// supplies the final value or exception.
+    pub fn finish(
+        self,
+        event: MailboxAwaitEvent,
+        default: dreamvm_term::Term,
+    ) -> Result<dreamvm_term::Term, Exception> {
+        match self.result {
+            MailboxAwaitResult::Resume(continuation) => continuation(event),
+            MailboxAwaitResult::Raw | MailboxAwaitResult::GetState => Ok(default),
         }
     }
 }

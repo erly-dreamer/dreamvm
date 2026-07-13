@@ -1,68 +1,28 @@
-//! `config_cache` -- the IN-SCHEDULER SPECIALIST of acceptance element 4(b):
-//! a native gen_call round trip over the A5 NATIVE AWAIT seam
-//! (`docs/rust-interop/09-acceptance.md`, `04-messaging.md`).
-//!
-//! # What this is, and why it gates
-//!
-//! Element 4 wants the same synchronous call made under BOTH physics. Physics
-//! (a) is the off-VM channel-alias wait (an R1 `Node::call` from a Home-1
-//! callback). Physics (b) -- this module -- is the latency-coupled shape that
-//! runs ON the scheduler thread and parks on the MAILBOX:
+//! A scheduler-bound native call to an ordinary Elixir `GenServer`.
 //!
 //! 1. [`gen_call_send`] mints the correlation ref, monitors the server, and
 //!    emits OTP's local-infinity plain-ref envelope
-//!    `{'$gen_call', {self(), Mref}, Req}`. The server is an ORDINARY Elixir
+//!    `{'$gen_call', {self(), Mref}, Req}`. The server is an ordinary Elixir
 //!    `GenServer` (`DreamAcceptance.ConfigServer`) -- it has no idea its caller
 //!    is Rust, and it replies with a plain `{:reply, Value, state}`.
-//! 2. The BIF returns [`NativeOutcome::AwaitMailbox`], the one new VM seam of
-//!    v0.8 (A5): the calling process parks `TrapWaiting` watching that ref, with
-//!    a deadline. No scheduler thread is blocked; no user code runs in the
-//!    inbox path (matching is ref-EQUALITY at the fixed tuple position OTP's own
-//!    reply shape puts the ref at).
-//! 3. The reply arrives, the slot-entry scan matches it, and the parked process
-//!    resumes with `{ok, {Mref, Value}}` in `X[0]` -- or the atom `timeout` if
-//!    the deadline elapsed first.
-//!
-//! This is A5's v0.8-GATING consumer (the fiber tier consumes the same seam but
-//! does not gate). It is the reason the seam exists.
-//!
-//! # Two things the shipped seam does NOT give this tier -- stated, not hidden
-//!
-//! **The native never sees its own reply.** `AwaitMailbox` resolves into the
-//! calling process's `X[0]`, which IS the BIF call's return value: there is no
-//! hook that re-enters the native body with the matched message. So this
-//! specialist cannot decode the reply into a typed `Reply`, cannot populate a
-//! native cache with it, and cannot strip the correlation ref off the wire tuple
-//! -- the `{ok, {Mref, Value}}` shape reaches BEAM verbatim. (The FIBER tier,
-//! being `CanSuspend`, resumes inside the Rust body and does decode its reply.
-//! The BIF pole cannot: a BIF expresses waiting through its RETURN VALUE, and it
-//! only has one.) That is why this module is a config FETCH and not the
-//! config CACHE the acceptance sketch names -- a cache would need the fetched
-//! value back in Rust.
-//!
-//! **The monitor is the caller's to release.** `gen_call_send` monitors the
-//! server (that is what mints the correlation ref, and it is what OTP's
-//! `gen:do_call/4` does). OTP then demonitors with `[flush]` after the reply --
-//! on the caller's own stack, which this body cannot reach for the same reason.
-//! So the returned ref is handed back to the BEAM caller, and the caller
-//! demonitors it (the demo's LiveView does). Both consequences are the same root
-//! gap: a BIF-tier native await has no resume.
+//! 2. The BIF returns [`NativeOutcome::AwaitMailbox`]. The calling process parks
+//!    `TrapWaiting` on that ref with a deadline. No scheduler thread is blocked,
+//!    and the inbox scan only compares refs at OTP's fixed reply positions.
+//! 3. The reply, timeout, or exit interruption resumes a single-use Rust
+//!    continuation. It decodes the typed reply, removes the protocol monitor,
+//!    and returns the application-facing result before bytecode continues.
 
 use dreamvm_bif_macro::bif;
 use dreamvm_bif_traits::EnvOps;
-use dreamvm_error::{Exception, MailboxAwait, NativeOutcome};
+use dreamvm_error::{Exception, MailboxAwait, MailboxAwaitEvent, NativeOutcome};
 use dreamvm_messaging::{Dest, GenCallError, Request, gen_call_send};
 use dreamvm_nif::{Bytes, Decode, Encode};
 use dreamvm_term::{ReprView, Term};
 
-/// The config server's request protocol -- ONE definition, and the Elixir server
+/// The config server's request protocol. The Elixir server
 /// on the other end reads exactly the wire it produces: `{:get, <<"key">>}`.
 ///
-/// The declared `Reply` is `i64` because the server answers a plain integer. It
-/// is nominal at this tier (the BIF pole never decodes its own reply -- see the
-/// module docs); it is load-bearing for any `CanSuspend` consumer of the same
-/// protocol, which is exactly why the protocol is typed here rather than
-/// hand-built as a term.
+/// The declared `Reply` is `i64` because the server answers a plain integer.
 #[derive(Encode, Decode, Request, Clone)]
 #[reply(i64)]
 pub enum ConfigCall {
@@ -79,10 +39,10 @@ const CONFIG_SERVER: &str = "config_server";
 /// `key` is a binary; `timeout_ms` is a non-negative integer deadline or the
 /// atom `infinity`. Returns:
 ///
-/// - `{ok, {Ref, Value}}` -- the server replied. `Ref` is the correlation ref
-///   AND the monitor ref (the plain-ref form uses one ref for both), which the
-///   caller should `erlang:demonitor(Ref, [flush])`.
+/// - `{ok, Value}` -- the server replied and the Rust continuation decoded it.
+/// - `{error, Reason}` -- the monitored server stopped before replying.
 /// - `timeout` -- the deadline elapsed with no matching reply.
+/// - `interrupted` -- a trapped exit interrupted the wait.
 ///
 /// A missing config server is `error:noproc` -- the honest BEAM answer for a
 /// call to a name nothing is registered under, and the same one
@@ -118,7 +78,7 @@ fn config_fetch(
         .resolve(env)
         .map_err(|_| noproc())?;
 
-    // The SEND half of the round trip: monitor + `{'$gen_call', {self, Mref}, Req}`.
+    // Monitor the server and send `{'$gen_call', {self, Mref}, Req}`.
     let refs = match gen_call_send(env, &server, ConfigCall::Get(key)) {
         Ok(refs) => refs,
         // The server died between `whereis` and the monitor: nothing to call and
@@ -127,12 +87,37 @@ fn config_fetch(
         Err(GenCallError::SendFailed) => return Err(Exception::badarg_no_interner()),
     };
 
-    // The AWAIT half: park on the mailbox watching exactly those refs. The
-    // process resumes with `{ok, Msg}` (the matched reply) or `timeout`.
-    Ok(NativeOutcome::AwaitMailbox(MailboxAwait::new(
-        refs.watch(),
-        deadline_ms,
-    )))
+    let monitor = refs.monitor.inner().clone();
+    let await_reply = MailboxAwait::resume(refs.watch(), deadline_ms, resume_config_reply)
+        .with_monitor_cleanup(monitor, server, None);
+    Ok(NativeOutcome::AwaitMailbox(await_reply))
+}
+
+fn resume_config_reply(event: MailboxAwaitEvent) -> Result<Term, Exception> {
+    match event {
+        MailboxAwaitEvent::TimedOut => Ok(atom("timeout")),
+        MailboxAwaitEvent::Interrupted => Ok(atom("interrupted")),
+        MailboxAwaitEvent::Message(message) => {
+            let ReprView::Tuple(parts) = message.view() else {
+                return Err(Exception::badarg_no_interner());
+            };
+            if parts.len() == 5
+                && matches!(parts[0].view(), ReprView::Atom(a) if a.atom().as_str() == "DOWN")
+            {
+                return Ok(Term::tuple2(atom("error"), parts[4].clone()));
+            }
+            if parts.len() != 2 {
+                return Err(Exception::badarg_no_interner());
+            }
+            let value = i64::decode(dreamvm_nif::TermRef::new(&parts[1]))
+                .map_err(|_| Exception::badarg_no_interner())?;
+            Ok(Term::tuple2(atom("ok"), Term::int(value)))
+        }
+    }
+}
+
+fn atom(name: &str) -> Term {
+    Term::atom(erly_symbols::Atom::known(name))
 }
 
 /// `error:noproc` -- a call to a name nothing is registered under.

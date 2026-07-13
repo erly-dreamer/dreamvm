@@ -196,10 +196,12 @@ Sits at layer 5, above `dreamvm-term` (which it depends on for
     `Result` so an async error can inject an exception at resume. The
     dispatcher installs it on `Process.pending_trap` (routed via
     `InterpError::Trapped`); BIF bodies emit it via `trap_io`.
-  - `AwaitMailbox(AwaitReserved)` -- RESERVED for the v0.8 native-process
-    tier; the payload (`AwaitReserved`) is an uninhabited empty enum, so the
-    variant is named + documented but **impossible to construct** until the
-    tier fills it in (the wake plumbing already shipped in NIF-1 checkpoint 1).
+  - `AwaitMailbox(MailboxAwait)` -- park the calling process on an internal,
+    reference-shaped selective receive. A raw await returns its match, timeout,
+    or interruption result. An internal specialist can attach a single-use
+    continuation that decodes the owned outcome and returns a final term or
+    exception before bytecode continues. `MailboxAwait` also carries any
+    monitor or alias cleanup owned by the protocol.
   Plus one INTERNAL, `#[doc(hidden)]` variant not part of the author surface:
   - `ApplyFunCall { cont: ApplyFunContinuation }` -- the interpreter's
     higher-order-BIF resume mechanism (`maps:update_with`, `ets:foldl`/`foldr`,

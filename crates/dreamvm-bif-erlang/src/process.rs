@@ -3868,14 +3868,12 @@ pub fn cleanup_mailbox_await(
     spec: &dreamvm_error::MailboxAwait,
     table: &mut ProcessTable,
 ) {
-    let dreamvm_error::MailboxAwaitResult::GetState {
-        alias,
-        monitor,
-        target,
-    } = &spec.result
-    else {
+    let dreamvm_error::MailboxAwaitCleanup::Monitor(cleanup) = &spec.cleanup else {
         return;
     };
+    let alias = &cleanup.alias;
+    let monitor = &cleanup.monitor;
+    let target = &cleanup.target;
     if target.node() != table.local_node() {
         table
             .pending_dist_demonitors
@@ -3893,7 +3891,9 @@ pub fn cleanup_mailbox_await(
         });
     }
     table.demonitor(caller, target, &MonitorRef(monitor.clone()), true);
-    table.remove_alias(alias);
+    if let Some(alias) = alias {
+        table.remove_alias(alias);
+    }
 }
 
 // ---------------------------------------------------------------------------
