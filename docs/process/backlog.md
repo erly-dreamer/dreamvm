@@ -171,6 +171,14 @@ Current quality-of-life candidates:
   the policy gap where public `Term::atom`/`AtomRegistry` calls can bypass the
   per-VM atom limit and reach a process-wide panic instead of a typed
   `system_limit` result.
+- **Term thread-transfer soundness.** `Term(u64)` is automatically `Send + Sync`,
+  but an `unsafe-arena` process may store boxed payloads behind a non-atomic
+  `Rc`. The runtime convention is to copy values into `Arena::off_heap()` (or
+  construct them under `with_shared_boxes`) before a cross-thread handoff, but
+  the type system does not enforce that convention. Audit every channel and
+  shared container carrying `Term`, then make process-local terms non-sendable
+  or require an owned/off-heap transfer type such as `OwnedTerm`. A runtime
+  `is_atomically_boxed()` check is useful diagnostics, not a soundness boundary.
 - **Finish the shared process-kernel extraction.** The coarse, additive
   `native-processes` -> `beam` feature boundary, native-only example, forbidden
   dependency checks, and feature-unification fixture are implemented. The
