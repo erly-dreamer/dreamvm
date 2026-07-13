@@ -1,51 +1,28 @@
-//! Native panic contract primitives (P4 / P6).
+//! Native panic containment primitives.
 //!
 //! The native panic contract (`docs/stewardship/resilience.md`) turns a Rust
 //! `panic!` inside DREAM's native surface into a *contained, typed* fault rather
-//! than a VM crash. P1/P2 (loud host-task supervision) live in
-//! `dreamvm-host-runtime`; P3/P7 (poisoned-resource close + caught destructor)
-//! live in [`crate::resource`]; P5 (crash-path-only backtrace) lives with the
-//! crash writer in `dreamvm-logging`. This module is the shared low-tier home
-//! for the two pieces every synchronous native catch site AND the daemon panic
-//! hook must agree on -- so it sits below the BIF surface (layer 6), the
-//! native-process tier, and the CLI hook (all of which reach downward to it):
+//! than a VM crash. This module provides the two pieces that synchronous native
+//! catch sites and the daemon panic hook must agree on:
 //!
-//! - **P4** -- [`rust_panic_reason`]: a caught native-process panic surfaces to
-//!   BEAM as `{rust_panic, Msg}`, with `Msg` the panic message as a binary,
+//! - [`rust_panic_reason`] turns a caught native-process panic into the BEAM
+//!   term `{rust_panic, Msg}`, with `Msg` encoded as a binary and
 //!   hard-capped at [`MAX_PANIC_MSG_BYTES`] so a runaway (bug- or
 //!   attacker-supplied) payload cannot bloat the exit signal that propagates to
-//!   every linked / monitoring process. The cap is a correctness bound, not a
-//!   hint.
+//!   linked and monitoring processes.
 //!
-//! - **P6** -- [`CaughtDispatch`] / [`in_caught_dispatch`]: a thread-local guard
-//!   the *synchronous* catch sites hold across their `catch_unwind`. The
-//!   established sites are: `RustProcessHost::drive` (native-process tier),
-//!   the `#[bif]` dispatch macro, and the cranelift JIT `finalize_definitions`
-//!   catch in `dreamvm-jit-cranelift` (a backend panic there -- typically an
-//!   x86_64 PC-relative relocation overflowing `i32` when ASLR places the
-//!   JIT'd code >2 GiB from a host symbol -- degrades to interpreter-only, it
-//!   is not a VM crash). The daemon's `std::panic::set_hook` runs on the
-//!   panicking thread *before* the stack unwinds into `catch_unwind`, so it
-//!   can read this flag and stay quiet: a panic that is about to be caught +
-//!   isolated must not overwrite the crash dump or spam stderr with a PANIC
-//!   banner meant for a genuine VM crash.
-//!
-//! ## Wiring
-//!
-//! `RustProcessHost::drive` (the native-process tier) holds a [`CaughtDispatch`]
-//! over its dispatch catch_unwind and builds its abnormal-exit reason with
-//! [`rust_panic_reason`]. The two remaining consumers each adopt this with one
-//! line: the `#[bif]` dispatch macro (`dreamvm-bif-macro`) wraps its catch with
-//! `let _g = CaughtDispatch::new();`, and the daemon panic hook (`dreamvm-cli`)
-//! opens with `if in_caught_dispatch() { return; }` and passes
-//! `!in_caught_dispatch()` to `dreamvm_logging::capture_crash_backtrace` (P5).
+//! - [`CaughtDispatch`] and [`in_caught_dispatch`] mark a synchronous
+//!   `catch_unwind` region. The process host, BIF dispatch macro, and JIT use
+//!   this guard. Because Rust's panic hook runs before unwinding reaches the
+//!   catcher, the daemon hook checks the flag and avoids writing a crash dump
+//!   for a panic that is about to be contained.
 
 use std::cell::Cell;
 
 use dreamvm_term::Term;
 use erly_symbols::Atom;
 
-/// Hard cap on the byte length of a `{rust_panic, Msg}` message (P4).
+/// Hard cap on the byte length of a `{rust_panic, Msg}` message.
 ///
 /// A panic message is diagnostic; bounding it keeps a runaway payload from
 /// bloating the exit signal that propagates to every linked / monitoring
@@ -69,7 +46,7 @@ pub fn truncate_panic_message(msg: &str) -> &str {
     &msg[..end]
 }
 
-/// Build the P4 abnormal-exit reason `{rust_panic, Msg}` for a caught
+/// Build the abnormal-exit reason `{rust_panic, Msg}` for a caught
 /// native-process panic, with `Msg` the (truncated) panic message as a binary.
 ///
 /// Used by `RustProcessHost::drive` when a `RustProcess` body panics. The pure
@@ -97,7 +74,7 @@ thread_local! {
 /// Hold it across the `catch_unwind` (drop after it returns). While at least one
 /// is live on a thread, [`in_caught_dispatch`] returns `true`, telling the
 /// daemon panic hook that a panic on this thread is being isolated and must not
-/// trigger the real-crash path (P6). The counter is decremented in `Drop`, which
+/// trigger the real-crash path. The counter is decremented in `Drop`, which
 /// runs even when the guarded region unwinds, so the flag is self-healing.
 #[derive(Debug)]
 pub struct CaughtDispatch {
@@ -133,8 +110,8 @@ impl Drop for CaughtDispatch {
 /// Is a synchronous native catch_unwind in progress on the current thread?
 ///
 /// The daemon panic hook consults this to skip the crash-dump / stderr path for
-/// a panic that is about to be caught + isolated (P6); the crash-backtrace
-/// capture (P5, `dreamvm-logging`) skips when this is `true`.
+/// a panic that is about to be caught and isolated; crash-backtrace capture
+/// skips when this is `true`.
 pub fn in_caught_dispatch() -> bool {
     CAUGHT_DEPTH.with(|d| d.get() > 0)
 }

@@ -2,19 +2,19 @@
 //!
 //! # What this is
 //!
-//! A per-VM registry (task #39e -- Phase 2) that bridges socket reader tasks
-//! (which live in the socket BIF crates `dreamvm-bif-inet` /
+//! A per-VM registry that bridges socket reader tasks (which live in the socket
+//! BIF crates `dreamvm-bif-inet` /
 //! `dreamvm-bif-ssl`, where the `OwnedReadHalf` / TLS `ReadHalf` are owned) to
 //! the scheduler's mailbox delivery loop (`dreamvm-sched`). It is the socket
 //! analogue of `dreamvm_port::PortTable::drain_port_messages`.
 //!
-//! Each `Scheduler` owns one [`SocketDeliveryRegistry`] inside an `Arc`. The
-//! Scheduler installs that Arc into the slot-scoped thread-local
-//! [`CURRENT_REGISTRY`] at the top of every dispatch slot and clears it at the
-//! bottom, mirroring `dreamvm_bif_erlang::vm_registries::CURRENT_VM`. Two VMs
+//! Each VM environment owns one [`SocketDeliveryRegistry`] inside an `Arc`,
+//! shared by its scheduler siblings. A scheduler installs that Arc into the
+//! slot-scoped thread-local registry at the top of every dispatch slot and
+//! clears it at the bottom, alongside the other VM-scoped runtime handles. Two VMs
 //! in the same process see distinct registration ids, distinct buffered
-//! messages, and never cross-deliver. Off-slot callers (unit tests, daemon
-//! pre-slot wiring) fall back to a process-wide instance.
+//! messages, and never cross-deliver. Off-slot callers use a per-thread
+//! fallback.
 //!
 //! # Why it lives here (layer placement)
 //!
@@ -120,7 +120,7 @@ pub enum SocketMessage {
     /// The payload is a binary (`Arc`-boxed, freed on drop), so this variant is
     /// leak-safe off-slot. The `{mode, list}` charlist framings use
     /// [`Self::FramedList`] and the HTTP framings use [`Self::FramedHttp`], both
-    /// of which defer their cons spine to in-slot delivery (task #47 / #60).
+    /// of which defer their cons spine to in-slot delivery.
     Framed {
         /// The already-framed binary payload term.
         payload: Term,
@@ -130,7 +130,7 @@ pub enum SocketMessage {
     /// delivery, with the owner process's young `Region` installed -- rather than
     /// pre-built off-slot on the reader task (which strands it in the immortal
     /// `Box`-RAII form the Cheney GC never reclaims: the active-mode analogue of
-    /// the passive-recv leak, task #47). Binary-mode framings keep [`Self::Framed`]
+    /// the passive-receive leak). Binary-mode framings keep [`Self::Framed`]
     /// (their payload is an `Arc`-backed binary, freed on drop). Spends one
     /// active-mode credit exactly like `Framed` / `Data`.
     FramedList(Vec<u8>),
@@ -140,8 +140,8 @@ pub enum SocketMessage {
     /// fields' cons spines -- are built in [`message_term`], on the scheduler
     /// thread at delivery with the owner's young `Region` installed. Building the
     /// charlist strings off-slot on the reader task would strand them in the
-    /// immortal `Box`-RAII form the Cheney GC never reclaims (task #60, the HTTP
-    /// analogue of the [`Self::FramedList`] list-mode leak). `http_bin` payloads
+    /// immortal `Box`-RAII form the Cheney GC never reclaims. This is the HTTP
+    /// analogue of the [`Self::FramedList`] list-mode leak. `http_bin` payloads
     /// are binaries and were already leak-safe, but route through here too for a
     /// single deferred-build path. `message_term` wraps as `{http, Socket, _}`
     /// (`{https, ...}` for SSL), OTP `http_request_inetdrv` (`inet_drv.c:2925`).
@@ -328,18 +328,13 @@ impl SocketDeliveryWaker {
 /// Per-VM active-mode socket-delivery registry, keyed by a monotonically-issued
 /// registration id.
 ///
-/// # Per-VM ownership (task #39e -- Phase 2)
+/// # Per-VM ownership
 ///
-/// Previously this struct lived behind a process-wide `OnceLock<Mutex<_>>`
-/// static, making the registry a single point of cross-VM contamination: two
-/// Schedulers in the same process would have shared the same registration ids,
-/// the same owner pids, and the same buffered messages. Phase 2 lifts it to
-/// per-VM by giving each `Scheduler` its own `Arc<SocketDeliveryRegistry>`
-/// installed into a thread-local slot around every dispatch step. The free
+/// A VM environment owns the registry in an `Arc` shared by its scheduler
+/// siblings. Each scheduler installs that `Arc` while dispatching, so the free
 /// functions in this module (`register`, `arm`, `active_mode`, `set_owner`,
-/// `deregister`, `drain`) delegate to [`current_or_fallback`] so on-slot BIFs
-/// see *their* Scheduler's registry. Off-slot callers (unit tests, daemon
-/// pre-slot wiring) fall back to a process-wide instance.
+/// `deregister`, and `drain`) resolve to the current VM. Off-slot callers use a
+/// per-thread fallback intended for tests and compatibility paths.
 ///
 /// The Scheduler also drains its own Arc directly via
 /// [`SocketDeliveryRegistry::drain`] each slot, avoiding the thread-local
@@ -358,8 +353,7 @@ pub struct SocketDeliveryRegistry {
     /// wakeup seam). Empty until a scheduler installs one via
     /// [`Self::register_waker`]; the reader fans out via [`Self::waker`].
     wakers: Arc<Mutex<Vec<SocketDeliveryWakeFn>>>,
-    /// Total active-mode messages ever delivered across all sockets (monotonic,
-    /// resilience metric, item #203).
+    /// Total active-mode messages ever delivered across all sockets.
     delivered_total: AtomicU64,
     /// Largest number of messages pulled in a single [`Self::drain_where`] call
     /// (monotonic gauge). For an `{active, true}` socket a drain pulls the whole
@@ -389,7 +383,7 @@ impl SocketDeliveryRegistry {
     }
 
     /// Total active-mode messages ever delivered across all sockets on this
-    /// registry (monotonic; resilience metric, item #203).
+    /// registry (monotonic).
     pub fn delivered_total(&self) -> u64 {
         self.delivered_total.load(Ordering::Relaxed)
     }
@@ -651,7 +645,7 @@ impl SocketDeliveryRegistry {
             }
         }
 
-        // Record the resilience depth metrics (item #203). `out.len()` is the
+        // Record the resilience depth metrics. `out.len()` is the
         // number of messages pulled off the per-socket channels this slot; for
         // an `{active, true}` socket that is the whole buffered backlog, so the
         // high-water gauge is the peak observed channel depth.
@@ -718,8 +712,8 @@ pub fn current_registry() -> Option<Arc<SocketDeliveryRegistry>> {
 /// paths land here.  The fallback is **per OS thread** rather than
 /// process-wide so parallel cargo-test threads don't share registration
 /// state -- preserving the implicit isolation `cargo test` parallelism
-/// requires.  Pre-1.0 we accept that off-slot callers on the *same* thread
-/// share state; multi-tenant is explicitly v0.6-OUT (CLAUDE.md trust model).
+/// requires. Off-slot callers on the same OS thread share the fallback, so it
+/// is not an embedding or isolation boundary.
 #[cfg(not(loom))]
 pub fn fallback_registry() -> Arc<SocketDeliveryRegistry> {
     thread_local! {

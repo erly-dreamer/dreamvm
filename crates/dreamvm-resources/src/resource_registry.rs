@@ -16,7 +16,7 @@
 //! ## Install discipline
 //!
 //! Each `Scheduler` owns one [`ResourceOwnerRegistry`] in an `Arc` and installs
-//! it into a slot-scoped thread-local ([`CURRENT_REGISTRY`]) every dispatch
+//! it into a slot-scoped thread-local registry every dispatch
 //! step, mirroring `async_bif` / `socket_delivery`. Resource *creation* (in a
 //! BIF body) registers through the thread-local; the scheduler *fires* through
 //! its own `Arc` directly at exit -- both reach the same instance because the

@@ -1,49 +1,18 @@
-//! Process-ownership attribution for async-BIF resource handles (K1 remnant).
+//! Scheduler-slot attribution for resources created by asynchronous BIFs.
 //!
-//! The K1 trap substrate was migrated from a global `Mutex<HashMap<Pid,
-//! PendingTrap>>` registry to per-process `pending_trap` futures in task #4
-//! (chunks 1-6). This module now holds only the per-VM current-pid attribution
-//! that lets blocking BIFs record socket-handle ownership at construction time
-//! (`tcp.rs`, `tls.rs`).
+//! Each scheduler owns an [`AsyncBifVmState`] and installs it while running.
+//! At dispatch time the scheduler publishes the current pid and marks itself
+//! as executing. BIFs use [`owning_pid_attribution`] to stamp new socket and
+//! TLS resources with their owner, which lets process exit close those
+//! resources. Scheduler statistics use the executing flag.
 //!
-//! # Per-VM attribution (task #39e -- Phase 2)
+//! The state is scheduler-local even when several schedulers share an OS
+//! thread. Installing it at the run-loop boundary prevents work stealing or
+//! thread reuse from leaking attribution between schedulers or VMs. Off-slot
+//! callers use a per-thread fallback for isolated tests.
 //!
-//! The current-pid slot used to be a bare `thread_local!` (`CURRENT_PID`).
-//! With single-pool DREAM that gave effective per-scheduler isolation because
-//! each scheduler owned its OS thread, but the model would break the moment
-//! two schedulers shared a thread (multi-pool, work-stealing). Phase 2 lifts
-//! the slot onto a per-VM [`AsyncBifVmState`] struct that each `Scheduler`
-//! owns in an `Arc` and installs into the slot-scoped thread-local
-//! [`CURRENT_VM_STATE`] alongside the [`VmRegistries`] and
-//! [`SocketDeliveryRegistry`] arcs (Phase 1.5 / Phase 2 of the per-VM chain).
-//!
-//! Cross-VM isolation contract: two Schedulers in the same process each carry
-//! their own `Arc<AsyncBifVmState>` and install distinct arcs per slot. The
-//! scheduler hot path publishes the current pid in a slot-local thread cell and
-//! marks the owning `AsyncBifVmState` as executing. An
-//! `owning_pid_attribution()` read inside a slot returns the pid stamped for
-//! that slot, never a pid from a sibling VM.
-//!
-//! # Attribution-only contract
-//!
-//! [`owning_pid_attribution`] returns the pid of the process the scheduler is
-//! currently driving. BIFs use it to stamp new socket/TLS resources with their
-//! owner so that `close_owned_sockets_for_owner` can clean up on process exit.
-//! This is the **only** surviving use of the current-pid slot; all trap-arming
-//! uses (`arm`, `drain`, `cancel`, `set_pending_trap`, `take_pending_trap`)
-//! were deleted in task #4 chunk 6.
-//!
-//! # What was deleted (task #4 chunk 6)
-//!
-//! - `TrapResult`, `PendingTrap`, `CompletedTrap` types.
-//! - Global `Registry` (`Mutex<HashMap<Pid, PendingTrap>>`).
-//! - `arm`, `drain`, `has_pending`, `cancel`, `retain` functions.
-//! - `PENDING_TRAP` thread-local (`Cell<bool>`).
-//! - `set_pending_trap`, `take_pending_trap` functions.
-//!
-//! The per-process `Process.pending_trap` field (installed by the interpreter
-//! when a BIF returns `NativeOutcome::Trap(future)`) and the per-process polling
-//! loop in `Scheduler::resume_completed_traps` are the surviving substrate.
+//! Pending BIF futures do not live here. They belong to the process and are
+//! polled by the scheduler.
 
 use std::cell::RefCell;
 use std::sync::{
@@ -186,9 +155,8 @@ pub fn current_vm_state() -> Option<Arc<AsyncBifVmState>> {
 /// `set_current_pid` / `clear_current_pid` -- preserving the implicit
 /// isolation the old bare `thread_local! CURRENT_PID` gave us.
 ///
-/// Pre-1.0 we accept that off-slot callers on the *same* thread share state;
-/// they did before this migration too, via the thread-local. Multi-tenant is
-/// explicitly v0.6-OUT (CLAUDE.md trust model).
+/// Off-slot callers on the same OS thread share the fallback, so it is not an
+/// embedding or isolation boundary.
 pub fn fallback_vm_state() -> Arc<AsyncBifVmState> {
     thread_local! {
         static THREAD_FALLBACK: Arc<AsyncBifVmState> =
@@ -219,8 +187,8 @@ pub fn set_current_slot(state: Arc<AsyncBifVmState>, pid: Pid) {
 ///
 /// Avoids the per-slot `Arc::clone` + `RefCell` swap that
 /// [`set_current_slot`] pays, at the cost of requiring the caller to guarantee
-/// `CURRENT_VM_STATE` is already `Some` (via [`set_current_vm_state`] or
-/// [`install_slot_vm_state`]). The `executing` flag is toggled directly on
+/// the slot state is already installed via [`set_current_vm_state`]. The
+/// `executing` flag is toggled directly on
 /// `state` without going through the thread-local.
 #[inline]
 pub fn set_slot_pid_only(state: &AsyncBifVmState, pid: Pid) {
@@ -286,9 +254,9 @@ pub fn current_pid() -> Option<Pid> {
 
 /// The pid of the process whose socket resources are being attributed.
 ///
-/// Attribution-only surface for [`current_pid`]. **MUST NOT be used for trap
-/// arming** -- that mechanism was deleted in task #4 chunk 6. The sole valid
-/// use is recording socket/TLS handle ownership at resource-construction time
+/// Attribution-only surface for [`current_pid`]. It must not be used for trap
+/// arming. Its sole purpose is recording socket/TLS handle ownership at
+/// resource-construction time
 /// (e.g. `tcp.rs:340`, `tls.rs:419`), so that `close_owned_sockets_for_owner`
 /// can clean up on process exit. `None` when called off a scheduler slot
 /// (unit tests, HO-BIF re-entries), in which case resource attribution is

@@ -1,47 +1,30 @@
-//! Real-daemon per-ref alias-reply timeline capture (HOP 11 instrument).
+//! Optional per-reference tracing for alias replies.
 //!
-//! # Why this exists
-//!
-//! Ten prior "hops" (`docs/perf/experiments/serving-multisched-stall.md`) proved
-//! every INDIVIDUAL mechanism on the serving delivery/wakeup seam robust in
-//! isolation -- deterministic strand tests, two `loom` scenarios, a real-thread
-//! fault-injection rig over 320k migrations, and a live-interp `.beam` fixture.
-//! None reproduced the ~1/36k orphaned `gen_server:call` reply that survives in
-//! the FULL +S4 Phoenix serving daemon. That residual is a composition-under-
-//! real-load race the models never constructed.
-//!
-//! This module is a different instrument: it records a lightweight per-ref
-//! timeline of the REAL daemon's alias-reply lifecycle -- stage (sender side),
-//! convert (receiver-side signal->message fold), and consume (the selective
-//! `receive` that finally matches it out) -- and, when a reply is consumed
-//! anomalously LATE (the orphan signature: delivered, scannable, but the parked
-//! receive skips it and it surfaces ~27ms later in `handle_info`), DUMPS the
-//! full captured timeline for that ref. That dump is the full-state snapshot at
-//! the actual failure that no model could produce: the real ordered
-//! (event, slot, save_ptr, status, home, wake-target) sequence from ingest to
-//! the late consume.
+//! The trace follows an alias reply as it is staged by the sender, converted
+//! into a mailbox message, and consumed by selective receive. It is intended
+//! for diagnosing late or apparently orphaned `gen_server:call` replies in a
+//! live multi-scheduler node. Events include the scheduler slot, save pointer,
+//! process status, process home, and wake target.
 //!
 //! # Zero-cost when off
 //!
-//! Gated on the `DREAM_ALIAS_TRACE` env var, read ONCE into a relaxed atomic at
+//! Gated on the `DREAM_ALIAS_TRACE` environment variable, read once into a
+//! relaxed atomic at
 //! [`init_from_env`] (called from daemon boot). Every production call site is
 //! `if alias_trace::enabled() { ... }` -- a single relaxed load and a
 //! predictable-not-taken branch when disabled; the timeline key/event are never
 //! even constructed. Nothing here is reachable unless the operator sets the env
-//! var, so a shipped binary that never sets it pays only the branch. This is the
-//! same discipline as [`crate::fault_inject`].
+//! variable, so a normal build pays only for the branch.
 //!
 //! # Sink
 //!
 //! `DREAM_ALIAS_TRACE=<path>` writes timeline dumps to `<path>` (append). The
-//! sink is a plain file opened in Rust -- independent of the tracing subscriber /
-//! `DREAM_LOG_FILE` capture divergence documented in HOP 3 -- so the snapshot is
-//! reliably captured on the serve-loop/endpoint boot path where the daemon's own
-//! stdout is reopened. Set it to any value without a `/` (e.g. `1`) to dump to
+//! sink is a plain append-only file and does not depend on the tracing
+//! subscriber. Set it to a value without a `/` (for example, `1`) to write to
 //! stderr instead.
 
-// The instrument is compiled ONLY under the `alias-trace` feature (HOP 15). With
-// it off (the shipped default) the `off` stub module below supplies inline no-op
+// The instrument is compiled only under the `alias-trace` feature. With it off
+// (the shipped default), the `off` stub module below supplies inline no-op
 // entry points, so every call site is dead-code-eliminated and the binary
 // carries no instrument symbols.
 #[cfg(not(feature = "alias-trace"))]

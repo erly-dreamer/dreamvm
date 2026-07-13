@@ -15,34 +15,18 @@
 //! equivalent. If a third non-inet producer appears, rename this module
 //! to reflect the generic task-to-mailbox delivery role.
 //!
-//! # Per-VM ownership (mirrors [`crate::socket_delivery`]'s Phase 2 lift)
+//! # Ownership and routing
 //!
-//! This inbox used to live behind a process-wide `OnceLock<Mutex<Vec>>`
-//! static, making it a single point of cross-VM contamination: two
-//! `Scheduler`s in the same OS process (the cargo-test-parallelism case, and
-//! any multi-VM-per-process scenario) shared one buffer. Because each
-//! `Scheduler::new` mints pids from its *own* `PidGenerator` under the same
-//! `nonode@nohost` node atom, the two VMs' pid namespaces collide on
-//! `(id, serial)`, and `ProcessTable::contains` normalises a pid's creation
-//! away before lookup ([`dreamvm_process::ProcessTable::localize_pid_for_lookup`]).
-//! So scheduler A's `contains` could match a completion addressed to scheduler
-//! B's like-numbered pid, steal it, and deliver it to A's unrelated process --
-//! B's listener then sees `{error, closed}`. That was the intermittent
-//! cross-test failure the eldap / ftp lanes worked around by serialising.
+//! Each VM environment owns one [`InetAsyncInbox`] shared by its scheduler
+//! siblings. A BIF captures that `Arc` before starting an asynchronous task;
+//! the completed task pushes to the captured inbox. Each scheduler drains only
+//! messages for pids it owns through [`drain_where`], leaving the rest for a
+//! sibling. Different VMs never share an inbox, even when their local pid
+//! numbers happen to match.
 //!
-//! Lifting the inbox to per-VM closes the seam structurally: each `Scheduler`
-//! carries its own `Arc<InetAsyncInbox>` (shared across the N sibling
-//! schedulers of ONE VM via `Environment`) and installs it into the
-//! slot-scoped thread-local [`CURRENT_INBOX`] around every dispatch step,
-//! mirroring `socket_delivery::CURRENT_REGISTRY`. The push free function
-//! resolves to *this* VM's inbox; off-slot callers fall back to a per-thread
-//! instance so parallel cargo-test threads still isolate.
-//!
-//! Within ONE VM at `+S>1` the routing was already correct (the N siblings
-//! share one `Arc<PidGenerator>`, so every local pid is globally unique and
-//! lives in exactly one sibling's table; [`drain_where`] with
-//! `ProcessTable::contains` routes each completion to its owner). The per-VM
-//! lift is about multi-VM-in-one-process isolation, not `+S>1` correctness.
+//! The free-function compatibility surface resolves through a slot-local
+//! installation. Off-slot callers use a per-thread fallback so isolated tests
+//! do not share completion state.
 //!
 //! # Why it lives here (layer placement)
 //!
@@ -75,7 +59,7 @@ use std::sync::{Arc, Mutex};
 use dreamvm_term::{Pid, Term};
 
 /// Soft-cap depth at which the inet-async inbox flags backlog on its
-/// `soft_cap_hits` counter (resilience metric, item #203).
+/// `soft_cap_hits` counter.
 ///
 /// A *depth metric threshold*, not a hard bound. A completion here is a fully
 /// formed `{inet_async, LSock, Ref, Result}` reply owed to a specific waiting
@@ -102,9 +86,8 @@ pub struct InetAsyncCompletion {
 
 /// Per-VM async-completion inbox backed by a `Mutex<Vec>`.
 ///
-/// Each `Scheduler` owns one inside an `Arc` (shared across the N siblings of
-/// one VM via `Environment`), installs it into [`CURRENT_INBOX`] for the slot,
-/// and drains its own `Arc` directly at slot entry.
+/// A VM environment owns one inside an `Arc`, shared by its scheduler siblings.
+/// Schedulers drain that same `Arc` directly at slot entry.
 #[derive(Default)]
 pub struct InetAsyncInbox {
     buf: Mutex<Vec<InetAsyncCompletion>>,
@@ -113,7 +96,7 @@ pub struct InetAsyncInbox {
     /// Mirrors `buf.len()` so scheduler slot drains can skip the mutex on the
     /// common no-completion path.
     queued: AtomicUsize,
-    /// Highest queued depth ever observed (monotonic gauge, item #203).
+    /// Highest queued depth ever observed (monotonic gauge).
     high_water: AtomicUsize,
     /// Count of pushes that landed while the inbox was at or over
     /// [`INET_ASYNC_SOFT_CAP`] (monotonic).
@@ -149,7 +132,7 @@ impl InetAsyncInbox {
     }
 
     /// Current number of undrained completions -- the live inbox depth
-    /// (resilience metric, item #203).
+    /// (resilience metric).
     pub fn len(&self) -> usize {
         self.queued.load(Ordering::Relaxed)
     }

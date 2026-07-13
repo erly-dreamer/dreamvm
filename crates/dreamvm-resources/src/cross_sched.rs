@@ -511,8 +511,8 @@ pub enum CrossSchedSignal {
         requester_home: usize,
     },
 
-    /// A migration *handoff* (multi-scheduler M1): the victim hands the packed
-    /// [`Process`] + [`Task`] records to the thief. The thief installs them into
+    /// A migration handoff: the victim hands the packed process and task
+    /// records to the thief. The thief installs them into
     /// its own tables under its `&mut` at its next drain and enqueues the pid on
     /// its run queue.
     ///
