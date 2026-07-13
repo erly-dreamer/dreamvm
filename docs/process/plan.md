@@ -32,9 +32,10 @@ concurrently with independent lifecycle and VM state.
 
 `dreamvm build` selects explicit minimal, OTP, or Elixir runtime contents and
 packs ordered application graphs into one executable. A locked production Mix
-project can now enter that same canonical packer through `[[beam_projects]]`.
-rebar3/Gleam producers, toolchain acquisition, offline reuse, and development
-overlays remain active assembly work.
+project, locked rebar3 project, or Gleam Erlang shipment can enter that same
+canonical packer through `[[beam_projects]]`. Toolchain acquisition, offline
+reuse, development overlays, and measured minimal-build capability boundaries
+remain active assembly work.
 
 Use `just gate` before routine commits and `just preflight` at integration and
 release checkpoints. The durable milestone queue remains in
