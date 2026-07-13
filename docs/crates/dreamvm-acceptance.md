@@ -88,16 +88,6 @@ The main groups are:
 Read the test module documentation for the exact scenario and oracle. Tests
 are expected to explain the user-visible behavior they prove.
 
-## Current known failure
-
-The HTTP/2 test negotiates `h2`, but the request path currently reaches a known
-sub-byte literal matching defect in `dreamvm-interp`. The test reports this as
-pending when run directly, so `just acceptance` fails until the interpreter
-behavior is fixed. See [Known limitations](../known-limitations.md#sub-byte-literal-matching).
-
-This is intentional. A release check should not pass because a confirmed
-compatibility defect was printed instead of asserted.
-
 ## Ownership boundaries
 
 This crate owns system assembly and observable behavior, not the implementation

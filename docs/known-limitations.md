@@ -21,16 +21,6 @@ contributors validating a source-development toolchain.
 
 ## BEAM compatibility gaps
 
-### Sub-byte literal matching
-
-The interpreter does not yet execute `i_bs_match_string` for a literal whose
-length is not byte-aligned. Other sub-byte construction and matching paths are
-implemented. A function clause containing that literal pattern can raise
-`UnsupportedInstruction`.
-
-Where practical, match the value as an integer segment instead of a literal
-bitstring prefix.
-
 ### Native coverage counters
 
 DREAM loads and executes coverage-related line opcodes, but it does not collect

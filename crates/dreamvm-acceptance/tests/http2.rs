@@ -145,46 +145,17 @@ fn http2_alpn_negotiate_and_get() {
         && stdout.contains("DREAM_HTTP_CODE=200")
         && stdout.contains("id=\"counter\"");
 
-    if http2_ok {
-        eprintln!("http2: curl --http2 GET / -> HTTP/2 200 with LiveView render (end-to-end OK)");
-        return;
-    }
-
-    // ------------------------------------------------------------------
-    // Documented pending state (mirrors `tls_client::https_connect`'s idiom):
-    // the HTTP/2 *request* path is blocked by a confirmed `dreamvm-interp`
-    // bit-syntax defect, NOT by the ssl/ALPN work this test's Leg 1 proves.
-    //
-    // Root cause (differential vs OTP 29.0.1, both on real `.beam` fixtures):
-    // when a function clause whose head is a sub-byte literal bit-segment
-    // FAILS to match, DREAM leaks an advanced binary match-offset into the
-    // next clause, so the fall-through clause sees a corrupted (apparently
-    // empty) binary. hpax's `decode_headers` is built entirely on such
-    // clauses (`<<0b1::1, rest>>`, `<<0b001::3, rest>>`, ...), so DREAM
-    // silently decodes ZERO headers -> Bandit sees an empty `:path` pseudo-
-    // header -> HTTP/2 stream reset (PROTOCOL_ERROR). C BEAM serves HTTP/2
-    // 200 for the identical request.
-    //
-    // Minimal erlc-compiled repro (no Elixir):
-    //   f(<<2#001:3, _/bitstring>>) -> matched;
-    //   f(B) when is_binary(B) -> {fallthrough, byte_size(B)}.
-    //   f(<<130>>):  OTP -> {fallthrough,1}   DREAM -> {fallthrough,0}
-    //
-    // Filed in `docs/process/backlog.md` (Stdlib BIFs / interp section).
-    // When that interp bug is fixed this branch stops being taken and the
-    // test asserts the real HTTP/2 200 on the next run -- it auto-tightens.
-    eprintln!(
-        "http2: PENDING -- ALPN negotiated h2 (Leg 1 OK), but the HTTP/2 \
-         request did not complete on DREAM.\n\
-         This is the known `dreamvm-interp` sub-byte-literal bit-match \
-         fall-through corruption (hpax decodes 0 headers -> empty :path -> \
-         PROTOCOL_ERROR), filed in docs/process/backlog.md. Not an ssl/ALPN \
-         regression.\n\
-         curl stdout: {}\n\
-         curl stderr: {}",
+    assert!(
+        http2_ok,
+        "curl did not receive the expected HTTP/2 LiveView response\n\
+         status: {}\n\
+         stdout: {}\n\
+         stderr: {}",
+        out.status,
         stdout.trim(),
         stderr.trim()
     );
+    eprintln!("http2: curl --http2 GET / -> HTTP/2 200 with LiveView render (end-to-end OK)");
 }
 
 /// Whether a `curl` on PATH advertises HTTP/2 (nghttp2) in `curl --version`.
