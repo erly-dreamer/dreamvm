@@ -10,17 +10,19 @@ not keep resolved items.
 
 ## Correctness defects
 
-### Rust supervisor shutdown can leave live children behind
+### Rust `GenServer` traps exits by default
 
-When restart intensity or `auto_shutdown` stops a Rust-authored supervisor, the
-bridge exits the supervisor pid without first terminating its surviving
-children. This differs from an OTP supervisor shutdown and can orphan work that
-the caller reasonably expects the tree to own.
+`erly_genserver_core::GenServer::trap_exit()` defaults to `true` and its docs
+say this matches OTP because `proc_lib` enables trapping before `init`. OTP does
+not do that for a `gen_server`; the ordinary process default is `false` unless
+the callback enables trapping itself. A linked abnormal exit can therefore be
+delivered to a Rust gen_server's `handle_info` when the equivalent OTP server
+would stop.
 
-The Rust authoring facade exposes only `one_for_one` while this lifecycle is
-repaired. `one_for_all` and `rest_for_one` were removed after behavioral tests
-showed that group restarts did not complete through the bridge;
-`simple_one_for_one` also lacked dynamic-child operations.
+The Rust supervisor shutdown bridge does not rely on this incorrect default:
+it tears down its owned Rust hosts through the scheduler and delivers the
+configured reason to `terminate`. Correct the default and its erly docs with a
+behavioral link-exit differential before widening the Rust supervision facade.
 
 Owner: Rust supervision lifecycle in the
 [interop backlog](../process/backlog.md#1-the-interop-buildout).

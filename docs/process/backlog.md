@@ -195,10 +195,10 @@ Current quality-of-life candidates:
   `one_for_all` and `rest_for_one` only after group restarts progress through
   child exits and are covered behaviorally; add explicit dynamic-child
   operations before restoring `simple_one_for_one`. Before widening the
-  surface, make supervisor startup acknowledge settled initial children,
-  terminate every surviving child when intensity or `auto_shutdown` stops the
-  tree, and preserve typed spawn/init causes instead of rendering them into
-  `SpecError::StartFailed { reason: String }`. Keep scheduler-level
+  surface, correct the Rust gen_server's non-OTP `trap_exit` default, make
+  supervisor startup acknowledge settled initial children, and preserve typed
+  spawn/init causes instead of rendering them into the stringly
+  `SpecError::StartFailed` variant. Keep scheduler-level
   `ChildFactory`, `Scheduler`, and raw start functions out of the application
   facade while doing this.
 - **Reusable distribution composition.** Move node identity, EPMD and listener

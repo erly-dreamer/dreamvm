@@ -40,7 +40,8 @@ use erly_etf::Term as EtfTerm;
 use erly_genserver_core::GenServerError;
 use erly_node_substrate::{SubstrateEvent, try_from_down_object};
 use erly_supervisor_host_core::{
-    AutoShutdown, ChildSpec, RestartStrategy, SupervisorHost, SupervisorHostError,
+    AutoShutdown, ChildSpec, ChildStatus, RestartStrategy, Shutdown, SupervisorHost,
+    SupervisorHostError,
 };
 use erly_symbols::{Atom, Pid as ErlPid};
 use tokio::runtime::Handle;
@@ -384,24 +385,82 @@ fn drive_retries_until_settled(
     Ok(())
 }
 
-/// Exit the supervisor process abnormally when it stops (restart intensity
-/// exceeded / `auto_shutdown`), OTP's `{shutdown, reached_max_restart_intensity}`
-/// exit, so its linked / monitoring peers see the reason. The drive task cannot
-/// hold `&mut Scheduler`, so it queues a [`HostOp::TerminateLocal`] the scheduler
-/// drain applies.
+/// Exit the supervisor with OTP's externally observable `shutdown` reason.
+///
+/// Restart-intensity exhaustion is reported as `reached_max_restart_intensity`
+/// by OTP's supervisor report, but `supervisor.erl` returns `{stop, shutdown,
+/// State}` to `gen_server`; linked and monitoring peers therefore observe bare
+/// `shutdown`. `auto_shutdown` uses the same stop reason.
 fn stop_supervisor(host_op_tx: &HostOpSender, supervisor_pid: &ErlPid) {
-    let reason = DreamTerm::tuple(vec![
-        DreamTerm::atom_indexed(dreamvm_term::AtomIndex::pack(Atom::known("shutdown"), 0, 0)),
-        DreamTerm::atom_indexed(dreamvm_term::AtomIndex::pack(
-            Atom::known("reached_max_restart_intensity"),
-            0,
-            0,
-        )),
-    ]);
+    let reason = exit_atom("shutdown");
     let _ = host_op_tx.send(HostOp::TerminateLocal {
         pid: supervisor_pid.clone(),
         reason: Some(reason),
     });
+}
+
+fn exit_atom(name: &'static str) -> DreamTerm {
+    DreamTerm::atom_indexed(dreamvm_term::AtomIndex::pack(Atom::known(name), 0, 0))
+}
+
+/// Terminate the supervisor-owned Rust children in reverse start order.
+///
+/// OTP's `supervisor:terminate/2` walks the child list in reverse and waits for
+/// each child before moving to the previous one. A DREAM Rust host needs a
+/// scheduler-owned table teardown rather than a trappable mailbox EXIT: the
+/// teardown forwards the exact reason through `RustProcess::handle_exit`, then
+/// fires the monitor DOWN which releases this off-scheduler loop. This keeps
+/// child callbacks off the scheduler while preserving the externally visible
+/// `shutdown` / `killed` reasons.
+async fn terminate_surviving_children(
+    sup: &SupervisorHost<HostMailbox>,
+    inbound_rx: &mut UnboundedReceiver<DreamTerm>,
+    host_op_tx: &HostOpSender,
+    atom_table: &AtomTable,
+) {
+    let children: Vec<(ErlPid, Shutdown)> = sup
+        .which_children()
+        .into_iter()
+        .enumerate()
+        .rev()
+        .filter_map(|(idx, child)| match child.status {
+            ChildStatus::Running(pid) => Some((pid, sup.spec_at(idx).shutdown)),
+            ChildStatus::Restarting | ChildStatus::NotRunning => None,
+        })
+        .collect();
+
+    for (pid, shutdown) in children {
+        let reason = match shutdown {
+            Shutdown::BrutalKill => exit_atom("kill"),
+            Shutdown::Timeout(_) | Shutdown::Infinity => exit_atom("shutdown"),
+        };
+        if host_op_tx
+            .send(HostOp::TerminateLocal {
+                pid: pid.clone(),
+                reason: Some(reason),
+            })
+            .is_err()
+        {
+            return;
+        }
+
+        // The supervisor installed a pid monitor when it registered the child.
+        // Wait for that exact DOWN before terminating the next child. Other
+        // traffic is irrelevant because the supervisor is committed to stop.
+        while let Some(dream_term) = inbound_rx.recv().await {
+            let Ok(etf) = dream_to_etf(&dream_term, atom_table) else {
+                continue;
+            };
+            let Some(SubstrateEvent::MonitorDown { target, .. }) = decode_supervisor_event(&etf)
+            else {
+                continue;
+            };
+            if matches!(target, erly_node_substrate::MonitorDownTarget::Pid(ref down_pid) if down_pid == &pid)
+            {
+                break;
+            }
+        }
+    }
 }
 
 /// Decode one inbound mailbox term into the [`SubstrateEvent`] the supervisor
@@ -491,6 +550,7 @@ async fn drive(
     // retries exhaust intensity before the first message, stop now.
     if drive_retries_until_settled(&mut sup, &mut tx, &spawn_child_tx, &starters).is_err() {
         tracing::warn!("supervisor: stopping at init (restart intensity exceeded)");
+        terminate_surviving_children(&sup, &mut inbound_rx, &stop_host_op_tx, &atom_table).await;
         stop_supervisor(&stop_host_op_tx, &sup_pid_for_stop);
         return;
     }
@@ -516,10 +576,9 @@ async fn drive(
         };
         let _ = sup.take_events();
         if stop {
-            // OTP: the supervisor exits {shutdown, reached_max_restart_intensity}.
-            // The current bridge exits the supervisor without first terminating
-            // its surviving children.
             tracing::warn!("supervisor: stopping (restart intensity / auto_shutdown)");
+            terminate_surviving_children(&sup, &mut inbound_rx, &stop_host_op_tx, &atom_table)
+                .await;
             stop_supervisor(&stop_host_op_tx, &sup_pid_for_stop);
             return;
         }

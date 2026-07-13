@@ -30,15 +30,16 @@ use dreamvm_host_runtime::{
     ChildFactory, StartedChild, SupervisedChildSpec, spawn_gen_server, spawn_supervisor,
 };
 use dreamvm_process::{ExitReason, RegName};
+use dreamvm_rust_process::{RustProcess, spawn_rust_process};
 use dreamvm_sched::Scheduler;
-use dreamvm_term::AtomIndex;
+use dreamvm_term::{AtomIndex, ReprView, Term as DreamTerm};
 use erly_etf::Term as EtfTerm;
 use erly_genserver_core::{CallReply, CastReply, GenServer, InfoReply};
 use erly_node_substrate::GenCallEnvelope;
 use erly_supervisor_host_core::{
     AutoShutdown, ChildSpec, ChildType, Modules, RestartType, Shutdown,
 };
-use erly_symbols::{Atom, Pid as ErlPid};
+use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
 use tokio::runtime::Runtime;
 
 const NODE: &str = "dream@127.0.0.1";
@@ -79,6 +80,35 @@ impl GenServer for Worker {
     fn handle_info(state: Self::State, _msg: EtfTerm) -> InfoReply<Self::State> {
         InfoReply::Continue { state }
     }
+}
+
+struct MonitorProbe {
+    messages: Arc<std::sync::Mutex<Vec<DreamTerm>>>,
+}
+
+impl RustProcess for MonitorProbe {
+    fn handle_message(&mut self, msg: DreamTerm) -> Vec<DreamTerm> {
+        self.messages.lock().expect("monitor probe lock").push(msg);
+        Vec::new()
+    }
+}
+
+fn down_pid_and_reason(term: &DreamTerm) -> Option<(ErlPid, String)> {
+    let ReprView::Tuple(fields) = term.view() else {
+        return None;
+    };
+    if fields.len() != 5
+        || !matches!(fields[0].view(), ReprView::Atom(a) if a.atom().as_str() == "DOWN")
+    {
+        return None;
+    }
+    let ReprView::Pid(pid) = fields[3].view() else {
+        return None;
+    };
+    let ReprView::Atom(reason) = fields[4].view() else {
+        return None;
+    };
+    Some((pid.inner().clone(), reason.atom().as_str().to_owned()))
 }
 
 /// Resolve `name` to its pid, or `None`.
@@ -305,7 +335,8 @@ fn panicking_child_factory_is_a_start_failure_not_a_scheduler_death() {
 fn repeated_restart_failure_counts_against_intensity_and_stops_the_supervisor() {
     // OTP: a start that returns {error, _} is NOT a crash -- it counts against
     // restart intensity, and when intensity is exceeded the supervisor exits
-    // {shutdown, reached_max_restart_intensity}. A flaky child that starts once
+    // with shutdown (the supervisor report names reached_max_restart_intensity).
+    // A flaky child that starts once
     // but fails every RESTART must, after its first crash, exhaust the (small)
     // intensity and take the supervisor down with it.
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -314,6 +345,22 @@ fn repeated_restart_failure_counts_against_intensity_and_stops_the_supervisor() 
     let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
     let rt_handle = rt.handle().clone();
+    let stable_factory: ChildFactory = {
+        let rt_handle = rt_handle.clone();
+        Arc::new(move |sched: &mut Scheduler| {
+            spawn_gen_server::<Worker>(sched, atom("stable"), EtfTerm::Nil, &rt_handle)
+                .map_err(|e| format!("{e}").into())
+                .map(StartedChild::ready)
+        })
+    };
+    let stable_spec = ChildSpec {
+        id: atom("stable"),
+        restart_type: RestartType::Permanent,
+        shutdown: Shutdown::BrutalKill,
+        child_type: ChildType::Worker,
+        modules: Modules::Dynamic,
+        significant: false,
+    };
     let attempts = Arc::new(AtomicUsize::new(0));
     let attempts_f = Arc::clone(&attempts);
     let factory: ChildFactory = Arc::new(move |sched: &mut Scheduler| {
@@ -342,12 +389,19 @@ fn repeated_restart_failure_counts_against_intensity_and_stops_the_supervisor() 
         2,
         60,
         AutoShutdown::Never,
-        vec![SupervisedChildSpec { spec, factory }],
+        vec![
+            SupervisedChildSpec {
+                spec: stable_spec,
+                factory: stable_factory,
+            },
+            SupervisedChildSpec { spec, factory },
+        ],
         rt.handle(),
     )
     .expect("supervisor starts");
 
     // The initial start (attempt 0) succeeds.
+    let stable_pid = poll_until_pid(&mut sched, "stable", |_| true, 400, "stable initial start");
     let pid1 = poll_until_pid(&mut sched, "flaky", |_| true, 400, "initial start");
     for _ in 0..40 {
         let _ = sched.run_one();
@@ -378,11 +432,191 @@ fn repeated_restart_failure_counts_against_intensity_and_stops_the_supervisor() 
         whereis(&sched, "flaky").is_none(),
         "the flaky child must not be left running after the supervisor gave up"
     );
+    assert!(
+        whereis(&sched, "stable").is_none() && !sched.process_table().is_alive(&stable_pid),
+        "restart-intensity shutdown must terminate the supervisor's surviving children"
+    );
     // The factory was called more than once (the initial start + >=1 restart
     // attempt) -- proving the failed restarts were actually attempted + counted.
     assert!(
         attempts.load(Ordering::Relaxed) >= 2,
         "the supervisor must have attempted at least one restart before giving up"
+    );
+
+    drop(rt);
+}
+
+#[test]
+fn auto_shutdown_terminates_surviving_children() {
+    let rt = runtime();
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+
+    let stable_factory: ChildFactory = {
+        let rt_handle = rt.handle().clone();
+        Arc::new(move |sched: &mut Scheduler| {
+            spawn_gen_server::<Worker>(sched, atom("auto_stable"), EtfTerm::Nil, &rt_handle)
+                .map_err(|e| format!("{e}").into())
+                .map(StartedChild::ready)
+        })
+    };
+    let second_factory: ChildFactory = {
+        let rt_handle = rt.handle().clone();
+        Arc::new(move |sched: &mut Scheduler| {
+            spawn_gen_server::<Worker>(sched, atom("auto_second"), EtfTerm::Nil, &rt_handle)
+                .map_err(|e| format!("{e}").into())
+                .map(StartedChild::ready)
+        })
+    };
+    let trigger_factory: ChildFactory = {
+        let rt_handle = rt.handle().clone();
+        Arc::new(move |sched: &mut Scheduler| {
+            spawn_gen_server::<Worker>(sched, atom("auto_trigger"), EtfTerm::Nil, &rt_handle)
+                .map_err(|e| format!("{e}").into())
+                .map(StartedChild::ready)
+        })
+    };
+
+    let sup_pid = spawn_supervisor(
+        &mut sched,
+        Some(atom("auto_sup")),
+        5,
+        60,
+        AutoShutdown::AnySignificant,
+        vec![
+            SupervisedChildSpec {
+                spec: ChildSpec {
+                    id: atom("auto_stable"),
+                    restart_type: RestartType::Permanent,
+                    shutdown: Shutdown::Timeout(5_000),
+                    child_type: ChildType::Worker,
+                    modules: Modules::Dynamic,
+                    significant: false,
+                },
+                factory: stable_factory,
+            },
+            SupervisedChildSpec {
+                spec: ChildSpec {
+                    id: atom("auto_second"),
+                    restart_type: RestartType::Permanent,
+                    shutdown: Shutdown::BrutalKill,
+                    child_type: ChildType::Worker,
+                    modules: Modules::Dynamic,
+                    significant: false,
+                },
+                factory: second_factory,
+            },
+            SupervisedChildSpec {
+                spec: ChildSpec {
+                    id: atom("auto_trigger"),
+                    restart_type: RestartType::Transient,
+                    shutdown: Shutdown::BrutalKill,
+                    child_type: ChildType::Worker,
+                    modules: Modules::Dynamic,
+                    significant: true,
+                },
+                factory: trigger_factory,
+            },
+        ],
+        rt.handle(),
+    )
+    .expect("supervisor starts");
+
+    let stable_pid = poll_until_pid(
+        &mut sched,
+        "auto_stable",
+        |_| true,
+        400,
+        "stable initial start",
+    );
+    let trigger_pid = poll_until_pid(
+        &mut sched,
+        "auto_trigger",
+        |_| true,
+        400,
+        "significant initial start",
+    );
+    let second_pid = poll_until_pid(
+        &mut sched,
+        "auto_second",
+        |_| true,
+        400,
+        "second stable initial start",
+    );
+
+    let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (observer_pid, observer_host) = spawn_rust_process(
+        MonitorProbe {
+            messages: Arc::clone(&observed),
+        },
+        dreamvm_process::SpawnOpts::default(),
+        sched.process_table_mut(),
+    );
+    sched.install_rust_host(Box::new(observer_host), "supervisor-shutdown-monitor");
+    for (n, child) in [
+        (101, &stable_pid),
+        (102, &second_pid),
+        (103, &trigger_pid),
+        (104, &sup_pid),
+    ] {
+        let mref = ErlRef::new(atom(NODE), 0, &[n, 0, 0]).expect("monitor ref");
+        assert!(
+            sched
+                .process_table_mut()
+                .monitor(&observer_pid, child, mref)
+                .is_some(),
+            "test observer must monitor every child"
+        );
+    }
+    for _ in 0..40 {
+        let _ = sched.run_one();
+        std::thread::sleep(Duration::from_millis(3));
+    }
+
+    sched
+        .process_table_mut()
+        .exit_process(&trigger_pid, ExitReason::Normal);
+
+    let mut stopped = false;
+    for _ in 0..400 {
+        let _ = sched.run_one();
+        std::thread::sleep(Duration::from_millis(5));
+        if !sched.process_table().is_alive(&sup_pid) {
+            stopped = true;
+            break;
+        }
+    }
+    assert!(stopped, "auto_shutdown must stop the supervisor");
+    assert!(
+        whereis(&sched, "auto_stable").is_none() && !sched.process_table().is_alive(&stable_pid),
+        "auto_shutdown must terminate the supervisor's surviving children"
+    );
+    assert!(
+        whereis(&sched, "auto_second").is_none() && !sched.process_table().is_alive(&second_pid),
+        "auto_shutdown must terminate every surviving child"
+    );
+
+    for _ in 0..100 {
+        let _ = sched.run_one();
+        if observed.lock().expect("monitor probe lock").len() >= 4 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let downs: Vec<_> = observed
+        .lock()
+        .expect("monitor probe lock")
+        .iter()
+        .filter_map(down_pid_and_reason)
+        .collect();
+    assert_eq!(
+        downs,
+        vec![
+            (trigger_pid, "normal".to_owned()),
+            (second_pid, "killed".to_owned()),
+            (stable_pid, "shutdown".to_owned()),
+            (sup_pid, "shutdown".to_owned()),
+        ],
+        "OTP shutdown is sequential in reverse start order and preserves child and supervisor reasons"
     );
 
     drop(rt);
