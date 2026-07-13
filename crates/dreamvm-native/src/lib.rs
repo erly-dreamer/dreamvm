@@ -95,8 +95,8 @@ pub mod interception {
 pub mod codec {
     //! Terms and the typed codec (from `dreamvm-nif`).
     //!
-    //! **Stability: candidate.** The B1/B2 conversion substrate; shape is
-    //! settled.
+    //! **Stability: candidate.** The API is usable now but may still change
+    //! before 1.0.
     //!
     //! `#[derive(Encode, Decode)]` turns your Rust types into BEAM terms and
     //! back. The one line to internalise: `Vec<u8>` is a LIST, not a binary --
@@ -376,8 +376,7 @@ pub mod config {
 pub mod resources {
     //! Shared Rust state behind a BEAM handle (via `dreamvm-nif`).
     //!
-    //! **Stability: experimental.** The resource surface grows with the
-    //! Phase D tiers.
+    //! **Stability: experimental.** Resource ergonomics are still evolving.
     //!
     //! A [`Resource`] wraps `Send + Sync + 'static` state. The
     //! [`macro@resource`] attribute implements [`NifResource`], and

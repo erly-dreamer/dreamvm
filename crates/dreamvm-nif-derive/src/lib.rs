@@ -1,8 +1,6 @@
-//! `#[derive(Decode, DecodeRef, Encode)]` for `dreamvm-nif` -- the codec derive
-//! layer of the v0.8 interop surface (`docs/rust-interop/02-terms-and-codec.md`;
-//! ADR 0025 NIF-2, reworked at increment B1).
+//! Derive macros for DREAM's typed Rust and BEAM boundary.
 //!
-//! The six frozen grammar rules this layer implements:
+//! The codec derives use these wire shapes:
 //!
 //! - **struct with named fields -> map** (`#{field => value}`, the default).
 //!   Map-shaped protocols tolerate field addition: an `Option<T>` field decodes
@@ -18,10 +16,7 @@
 //! - **`#[term(untagged)]` -> a decode-ONLY union** over structurally distinct
 //!   NEWTYPE variants (first-match structural decode). Encoding is ambiguous by
 //!   construction, so `Encode` on an untagged enum is a compile error.
-//! - Encodings are canonical, ETF-compatible shapes.
-//! - **Diagnostics are part of the contract**: the traits carry
-//!   `#[diagnostic::on_unimplemented]` guidance, and misuse of the derive fails
-//!   with a message that reads like documentation.
+//! - Encodings use canonical, ETF-compatible shapes.
 //!
 //! Field / variant `#[term(...)]` overrides: `rename = "erl_name"` (map key or
 //! variant tag), `default` (missing map key -> `Default::default()`),
@@ -600,23 +595,38 @@ fn encode_enum_body(e: &syn::DataEnum, owned: bool) -> syn::Result<TokenStream2>
                         ]),
                     }
                 } else {
-                    let mut pairs = Vec::new();
+                    let mut pushes = Vec::new();
                     for f in &named.named {
                         let id = f.ident.as_ref().unwrap();
                         let fattrs = parse_term_attrs(&f.attrs)?;
                         let key = fattrs.rename.unwrap_or_else(|| id.to_string());
-                        pairs.push(quote! {
-                            (
-                                dreamvm_nif::__private::atom(#key),
-                                dreamvm_nif::__private::#encode(#id),
-                            )
-                        });
+                        if option_inner(&f.ty).is_some() {
+                            pushes.push(quote! {
+                                if let ::core::option::Option::Some(__v) = #id {
+                                    __pairs.push((
+                                        dreamvm_nif::__private::atom(#key),
+                                        dreamvm_nif::__private::#encode(__v),
+                                    ));
+                                }
+                            });
+                        } else {
+                            pushes.push(quote! {
+                                __pairs.push((
+                                    dreamvm_nif::__private::atom(#key),
+                                    dreamvm_nif::__private::#encode(#id),
+                                ));
+                            });
+                        }
                     }
                     quote! {
-                        Self::#vid { #(#ids),* } => dreamvm_nif::__private::tuple(::std::vec![
-                            dreamvm_nif::__private::atom(#tag),
-                            dreamvm_nif::__private::map(::std::vec![ #(#pairs),* ]),
-                        ]),
+                        Self::#vid { #(#ids),* } => {
+                            let mut __pairs = ::std::vec::Vec::new();
+                            #(#pushes)*
+                            dreamvm_nif::__private::tuple(::std::vec![
+                                dreamvm_nif::__private::atom(#tag),
+                                dreamvm_nif::__private::map(__pairs),
+                            ])
+                        },
                     }
                 }
             }
@@ -849,7 +859,10 @@ fn decode_struct_body(
             };
             inits.push(quote!( #id: #getter ));
         }
-        Ok(quote! { ::core::result::Result::Ok(Self { #(#inits),* }) })
+        Ok(quote! {
+            dreamvm_nif::__private::validate_struct_map(__term)?;
+            ::core::result::Result::Ok(Self { #(#inits),* })
+        })
     }
 }
 
@@ -912,7 +925,10 @@ fn decode_enum_body(
                         let id = f.ident.as_ref().unwrap();
                         let fattrs = parse_term_attrs(&f.attrs)?;
                         let key = fattrs.rename.unwrap_or_else(|| id.to_string());
-                        let getter = if fattrs.default {
+                        let getter = if option_inner(&f.ty).is_some() {
+                            let opt_helper = mode.opt_helper();
+                            quote! { dreamvm_nif::__private::#opt_helper(__payload, #key)? }
+                        } else if fattrs.default {
                             quote! { dreamvm_nif::__private::#default_helper(__payload, #key)? }
                         } else {
                             quote! { dreamvm_nif::__private::#req_helper(__payload, #key)? }
@@ -924,6 +940,7 @@ fn decode_enum_body(
                             let __elems =
                                 dreamvm_nif::__private::tuple_of_arity(__term, 2usize)?;
                             let __payload = &__elems[1];
+                            dreamvm_nif::__private::validate_struct_map(__payload)?;
                             return ::core::result::Result::Ok(Self::#vid { #(#inits),* });
                         }
                     });
@@ -1069,11 +1086,11 @@ fn expand_request(input: DeriveInput, target: ExpansionTarget) -> syn::Result<To
 }
 
 // ===========================================================================
-// #[resource] / #[resource(name = "...")] (NIF-3) -- unchanged from B1 core.
+// #[resource] / #[resource(name = "...")]
 // ===========================================================================
 
 /// `#[resource]` / `#[resource(name = "...")]`: mark a type as a NIF resource
-/// so it is counted by `dreamvm:resource_info` (NIF-3).
+/// so it is counted by `dreamvm:resource_info`.
 ///
 /// Generates the mechanical [`NifResource`] impl -- the reported name (default:
 /// snake_case of the type ident; override with `name = "..."`) and a private

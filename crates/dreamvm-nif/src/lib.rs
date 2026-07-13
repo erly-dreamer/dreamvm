@@ -1,73 +1,34 @@
-//! `dreamvm-nif` -- the typed conversion layer of the native boundary
-//! (ADR 0025 NIF-2; reworked to the v0.8 interop codec at increment B1,
-//! `docs/rust-interop/02-terms-and-codec.md`).
+//! Typed conversion between Rust values and BEAM terms.
 //!
-//! The public surface is the VIEW type plus three traits:
+//! The main API consists of a term view and three conversion traits:
 //!
-//! - [`TermRef`] -- THE borrowed view of a term. Read-only, `Copy`,
-//!   word-sized, `!Send`. Its lifetime names the backing that keeps the
-//!   bytes alive (a call slot, a received message, a detached term).
-//! - [`Decode`] -- decode an OWNED Rust value out of a [`TermRef`]. The
-//!   tier-portable bound: a handler generic over `Decode` runs unchanged
-//!   on every process tier.
-//! - [`DecodeRef`] -- decode a BORROWED value (`&'a str`, `&'a [u8]`)
-//!   zero-copy. Honestly tier-bound: you can only borrow where a backing
-//!   exists.
-//! - [`Encode`] -- encode a Rust value into the opaque [`TermBuilder`]
-//!   sink. Most types derive it. A hand-written implementation can delegate
-//!   to another `Encode` value without exposing DREAM's internal term word.
+//! - [`TermRef`] is a read-only, `Copy`, non-`Send` view. Its lifetime belongs
+//!   to the call slot, message, or owned term that keeps the data alive.
+//! - [`Decode`] produces an owned Rust value from a [`TermRef`].
+//! - [`DecodeRef`] may borrow `&str` or `&[u8]` from the term backing.
+//! - [`Encode`] writes a Rust value to the opaque [`TermBuilder`] sink.
 //!
-//! plus `#[derive(Decode, DecodeRef, Encode)]` (the `derive` feature, on by
-//! default) for structs and enums.
+//! The default `derive` feature provides `#[derive(Decode, DecodeRef, Encode)]`
+//! for structs and enums.
 //!
-//! ## The law: borrow lifetime == backing lifetime
+//! ## Borrowing
 //!
-//! There is no public bare term word in this API. A borrowed view is always
-//! `TermRef<'a>` (or a decoded borrow carrying the same `'a`), and `'a`
-//! names the thing that keeps the bytes alive. Slot-backed borrows are
-//! lifetime-invalidated by any suspend (the suspend verbs take `&mut Env`);
-//! message-backed borrows survive suspends because their backing is
-//! detached storage no collection moves. See
-//! `docs/rust-interop/03-env-and-suspend.md`. (The VM-internal `Term(u64)`
-//! word continues to exist below the boundary; the `#[doc(hidden)]` seams
-//! here are how the dispatch layer and the derives reach it.)
+//! A borrow never outlives its backing. Slot-backed data must be decoded or
+//! detached before suspension. Message-backed data remains valid while the
+//! received message owns it. [`OwnedTerm`] is the owning, thread-safe form for
+//! arbitrary terms that must cross that boundary.
 //!
-//! ## Decode is atom-table-free (the atom-safety invariant)
+//! ## Atom safety
 //!
-//! The conversion layer never creates atoms from decoded input; an unknown
-//! atom decodes to an error, so untrusted input cannot grow the atom table.
-//! Structurally guaranteed here: `erly_symbols::Atom` is an `Arc<str>` with
-//! content-based equality, so atom-typed decode compares **by string
-//! content** -- it touches neither the atom table nor any interner. Encode
-//! interns only first-party compile-time names (`Atom::known`), bounded by
-//! the type, not by input.
+//! Decoding never interns atoms from input. Derived map keys and enum tags are
+//! fixed by the Rust type, and input atoms are compared with those names.
 //!
-//! ## The arena precondition for `Encode`
+//! ## Binary and container shapes
 //!
-//! Encoding allocates through the per-thread term arena / cons pool, so it
-//! must run on a thread that has one: every scheduler slot, and -- for
-//! tests -- any thread (the pool lazy-initialises per thread).
-//!
-//! ## Encode-side cost legibility
-//!
-//! Encoding borrowed bytes (`&[u8]`, `&str`) is deliberately NOT
-//! implemented: the old typed layer silently copied them. Encode an owned
-//! buffer ([`Bytes`], `String`) -- or make the copy explicit with `.to_vec()`
-//! at the call site. Under the `&self` [`Encode::encode`] an owned buffer
-//! still copies into the term arena (the one visible transfer); the by-value
-//! [`Encode::encode_owned`] seam (driven by `send`/`reply`/`call` when they
-//! OWN the payload) MOVES the buffer instead, eliding even that copy. This is
-//! B2's encode-legibility refinement.
-//!
-//! ## The container shapes (v0.8 B2)
-//!
-//! `Vec<T>` <-> a proper LIST, tuples `(A, ..)` <-> `{A, ..}`, `Option<T>`
-//! <-> the value or the atom `nil`, `HashMap`/`BTreeMap` <-> a map. A byte
-//! buffer is therefore [`Bytes`] (or `&[u8]`), NOT `Vec<u8>` -- `Vec<u8>` is a
-//! list of small integers, mirroring the `serde_bytes` split (a coherence
-//! requirement: a blanket `Vec<T>` list impl and a `Vec<u8>` binary impl
-//! cannot coexist). Bignum targets are `i128`/`u128`/[`BigInt`]; [`IoData`]
-//! is the decode-only iodata/iolist flatten target.
+//! `Vec<T>` is a proper list, tuples retain their arity, `Option<T>` uses the
+//! atom `nil`, and `HashMap`/`BTreeMap` are maps. Binary data uses [`Bytes`] or
+//! borrowed `&[u8]`; `Vec<u8>` remains a list of integers. [`BigInt`] handles
+//! arbitrary-precision integers and [`IoData`] flattens iodata while decoding.
 
 extern crate self as dreamvm_nif;
 
@@ -129,14 +90,11 @@ pub use traits::{Decode, DecodeRef, Encode, Inspect};
 // TermRef -- the borrowed view
 // ---------------------------------------------------------------------------
 
-/// THE borrowed view of a term (v0.8 B1, `02-terms-and-codec.md`).
+/// A borrowed, read-only view of a BEAM term.
 ///
-/// Read-only, `Copy`, word-sized. `'a` is the lifetime of the term's
-/// BACKING -- the call slot, received message, or detached owner that keeps
-/// the bytes alive. `TermRef` is deliberately **`!Send`**: a borrowed view
-/// must never cross threads (the only term shape that may is a detached
-/// owner), and the compile error this produces is a load-bearing part of
-/// the borrow law (tribunal case F5).
+/// It is `Copy` but deliberately neither `Send` nor `Sync`. The lifetime is
+/// tied to the call slot, received message, or [`OwnedTerm`] that keeps its
+/// backing storage alive.
 #[derive(Clone, Copy)]
 pub struct TermRef<'a> {
     term: &'a Term,
@@ -439,11 +397,9 @@ pub enum ConvError {
     },
     /// A derived enum tag atom matched no variant.
     UnknownVariant,
-    /// A derived struct source map had a non-atom key.
+    /// A derived struct or named enum payload had a non-atom map key.
     NonAtomKey,
-    /// A `Vec<T>` decode walked an IMPROPER list (`[a | b]`): the cons spine
-    /// ended in a non-nil, non-cons tail. A proper list is required -- the tail
-    /// is never silently truncated (B6 codec rule, `02-terms-and-codec.md`).
+    /// A `Vec<T>` decode found an improper list (`[a | b]`).
     ImproperList,
 }
 
@@ -749,15 +705,10 @@ impl<'a> DecodeRef<'a> for &'a str {
 /// An owned byte buffer that decodes from / encodes to a BEAM **binary**
 /// (`<<...>>`).
 ///
-/// **Reach for `Bytes` (or `&[u8]`) for binary data.** It is the owned
+/// Reach for `Bytes` (or `&[u8]`) for binary data. It is the owned
 /// counterpart of the borrowed [`&[u8]`](DecodeRef), and distinct from
-/// `Vec<u8>` -- which is the proper-LIST container (`[b0, b1, ...]`), so
-/// encoding a byte buffer as `Vec<u8>` yields a bloated list of integers, not
-/// a binary (the quiet footgun the reserved lint `DVM-L050` targets). This is
-/// the same split the Rust ecosystem draws with `serde_bytes::ByteBuf`: a
-/// vector of bytes is a sequence, a binary is its own type. `Bytes` also
-/// carries the encode-side owned handoff: its [`encode_owned`](Encode::encode_owned)
-/// MOVES the buffer into the term arena with no intermediate copy.
+/// `Vec<u8>`, which is the proper-list container (`[b0, b1, ...]`). By-value
+/// encoding avoids cloning the `Vec` before DREAM constructs the term binary.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct Bytes(pub Vec<u8>);
 
@@ -811,16 +762,13 @@ impl Decode for Bytes {
 }
 
 impl Encode for Bytes {
-    /// `&self`: copies the buffer into the term arena (one visible, unavoidable
-    /// transfer -- the byte data must land on the term heap).
+    /// Encoding by reference clones the buffer before constructing the term.
     #[inline]
     fn encode(&self, b: &mut TermBuilder) {
         b.produce(Term::binary(self.0.clone()))
     }
 
-    /// By value: MOVES the buffer into the term arena, eliding the `&self`
-    /// clone (the encode-legibility win). `send`/`reply`/`call` drive this when
-    /// they own the payload.
+    /// Encoding by value avoids the preliminary buffer clone.
     #[inline]
     fn encode_owned(self, b: &mut TermBuilder) {
         b.produce(Term::binary(self.0))
@@ -835,14 +783,13 @@ impl Decode for String {
 }
 
 impl Encode for String {
-    /// `&self`: copies the bytes into the term arena (see [`Bytes`]).
+    /// Encoding by reference copies the string bytes.
     #[inline]
     fn encode(&self, b: &mut TermBuilder) {
         b.produce(Term::binary(self.as_bytes().to_vec()))
     }
 
-    /// By value: MOVES the string's buffer into the term arena via
-    /// `into_bytes`, eliding the `&self` copy.
+    /// Encoding by value avoids the preliminary string copy.
     #[inline]
     fn encode_owned(self, b: &mut TermBuilder) {
         b.produce(Term::binary(self.into_bytes()))
@@ -882,12 +829,8 @@ impl Encode for BigInt {
 
 // --- containers (v0.8 B2 -- the demo-blocking build) -----------------------
 //
-// DecodeRef is deliberately NOT implemented for `Vec<T>`, the maps, or the
-// bignum targets: they own their output by construction (a fresh collection /
-// heap integer), so there is no term backing to borrow -- the honest borrow
-// is at the ELEMENT (`Vec<&str>` decodes each `&str` zero-copy). Tuples and
-// `Option` DO borrow (their shape is fixed, no owning collection), so they
-// carry a DecodeRef impl.
+// DecodeRef is deliberately not implemented for Vec<T>, maps, or bignums:
+// they allocate owned output. Tuples and Option borrow when their elements do.
 
 /// `Vec<T>` <-> a proper Erlang list (`[e0, e1, ...]`). Decode walks the cons
 /// spine ITERATIVELY (no native recursion, so a 10M-element list cannot blow
@@ -1371,6 +1314,23 @@ pub mod __private {
                 .find(|(k, _)| atom_name_is(k, name))
                 .map(|(_, v)| v),
             _ => None,
+        }
+    }
+
+    /// Validate the map shape used by a derived struct or named enum payload.
+    /// Struct keys are field names, so every source key must be an atom.
+    #[inline]
+    pub fn validate_struct_map(map: &Term) -> Result<(), ConvError> {
+        let all_keys_are_atoms = match map.view() {
+            ReprView::Map(sm) => sm.as_slice().iter().all(|(key, _)| key.is_atom()),
+            ReprView::HamtMap(h) => h.iter().all(|(key, _)| key.is_atom()),
+            _ => return Err(ConvError::WrongType { expected: "map" }),
+        };
+
+        if all_keys_are_atoms {
+            Ok(())
+        } else {
+            Err(ConvError::NonAtomKey)
         }
     }
 

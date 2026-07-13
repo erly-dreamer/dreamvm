@@ -206,6 +206,11 @@ enum Msg {
     Goodbye,
 }
 
+#[derive(Debug, PartialEq, Decode, Encode)]
+enum OptionalPayload {
+    Configure { retries: u32, note: Option<String> },
+}
+
 #[test]
 fn struct_map_default_round_trips() {
     let p = Point { x: 3, y: -4 };
@@ -224,6 +229,24 @@ fn struct_missing_key_is_missing_key_error() {
     assert_eq!(
         Point::decode(TermRef::new(&t)),
         Err(ConvError::MissingKey { key: "y" })
+    );
+}
+
+#[test]
+fn struct_rejects_non_map_and_non_atom_keys() {
+    assert_eq!(
+        Point::decode(TermRef::new(&42i64.to_term())),
+        Err(ConvError::WrongType { expected: "map" })
+    );
+
+    let map = Term::map_from_pairs(vec![
+        (atom_key("x"), 1i64.to_term()),
+        (atom_key("y"), 2i64.to_term()),
+        (3i64.to_term(), 4i64.to_term()),
+    ]);
+    assert_eq!(
+        Point::decode(TermRef::new(&map)),
+        Err(ConvError::NonAtomKey)
     );
 }
 
@@ -333,6 +356,48 @@ fn enum_struct_variant_default_is_map_payload_tuple_override_is_positional() {
     assert_eq!(elems.len(), 3);
     assert_eq!(elems[0].as_atom().map(|a| a.atom().as_str()), Some("raw"));
     assert_eq!(elems[1].as_int(), Some(1));
+}
+
+#[test]
+fn enum_struct_variant_optional_field_may_be_absent_and_is_omitted() {
+    let encoded_by_ref = OptionalPayload::Configure {
+        retries: 3,
+        note: None,
+    }
+    .to_term();
+    let encoded_owned = OptionalPayload::Configure {
+        retries: 3,
+        note: None,
+    }
+    .into_term();
+
+    for encoded in [encoded_by_ref, encoded_owned] {
+        let elems = encoded.as_tuple().expect("tagged tuple");
+        let payload = &elems[1];
+        assert!(dreamvm_nif::__private::map_get(payload, "note").is_none());
+        assert_eq!(
+            OptionalPayload::decode(TermRef::new(&encoded)),
+            Ok(OptionalPayload::Configure {
+                retries: 3,
+                note: None,
+            })
+        );
+    }
+}
+
+#[test]
+fn enum_struct_variant_rejects_non_atom_payload_keys() {
+    let encoded = Term::tuple(vec![
+        atom_key("configure"),
+        Term::map_from_pairs(vec![
+            (atom_key("retries"), 3u32.to_term()),
+            (9u32.to_term(), 10u32.to_term()),
+        ]),
+    ]);
+    assert_eq!(
+        OptionalPayload::decode(TermRef::new(&encoded)),
+        Err(ConvError::NonAtomKey)
+    );
 }
 
 #[test]

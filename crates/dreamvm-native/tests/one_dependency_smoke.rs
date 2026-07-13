@@ -132,9 +132,28 @@ mod author_surface {
 
     type NamesResource<T> = Resource<T>;
     fn names_on_owner_down<T: OnOwnerDown>() {}
-    // The `#[resource]` attribute macro is re-exported too (proven by the glob
-    // import compiling); applying it needs a full ResourceState type, which the
-    // Phase-D resource tests own.
+
+    #[resource(name = "shared_counter")]
+    struct SharedCounter(std::sync::atomic::AtomicU64);
+
+    #[test]
+    fn typed_resource_term_shares_its_rust_state() {
+        let counter = Resource::new_nif(SharedCounter(std::sync::atomic::AtomicU64::new(1)));
+        let term = OwnedTerm::encode(&counter);
+        let decoded: Resource<SharedCounter> = term.decode().expect("typed resource");
+
+        decoded
+            .with_value(|state| {
+                state.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            })
+            .expect("open resource");
+        assert_eq!(
+            counter
+                .with_value(|state| state.0.load(std::sync::atomic::Ordering::Relaxed))
+                .expect("open resource"),
+            2
+        );
+    }
 
     // --- introspection: the typed BEAM-side reads (E3). The `Env` verbs
     //     (`registered` / `nodes` / `process_summary` / `memory`) are inherent
