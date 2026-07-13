@@ -107,7 +107,7 @@ supervised-counter: _guard-cargo-target
 # Strict launcher differential. Unlike the embedded-runtime tests, this needs
 # the pinned OTP, Elixir, and Gleam development tools installed through mise.
 compat-cli: _guard-cargo-target
-    cargo test -p dreamvm-cli --test integration compatibility_launchers_match_the_pinned_tools -- --ignored --nocapture --test-threads=1
+    cargo test -p dreamvm-cli --test integration compatibility_ -- --ignored --nocapture --test-threads=1
 
 # Measure the maintained Rust/BEAM boundary matrix. Criterion builds with the
 # optimized bench profile. VM boot and service spawn are outside timed regions;
