@@ -138,8 +138,14 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
   semantics. `CodePath::read_module_bytes` is the read primitive (replaces
   `std::fs::read` for callers that may encounter archive-backed paths).
   OTP reference: `init:archive_extension/0`, `erl_prim_loader.erl:1509-1553`.
-- **Embedded OTP** (`embedded` module, `EmbeddedOtp`): a self-contained OTP
-  `lib/` tree served from an in-memory deflate ZIP blob, so a `dreamvm` binary
+- **Embedded archive registry** (`embedded` and `application_bundle` modules,
+  `EmbeddedArchive`, `ApplicationBundle`): `CodePath` owns an ordered registry
+  of immutable in-memory ZIP handles. OTP and Elixir runtime archives retain
+  their existing virtual roots and path precedence; assembled applications add
+  one virtual `<name>-<version>/ebin` entry without hard-coding another archive
+  slot into `CodePath`. Archive absence falls through to the filesystem.
+  A self-contained OTP `lib/` tree therefore remains served from an in-memory
+  deflate ZIP blob, so a `dreamvm` binary
   built with the `embedded-otp` feature boots with no OTP install on disk. The
   blob is presented as a *virtual OTP root* (`EMBEDDED_OTP_ROOT =
   "/__dream_embedded_otp__"`): code-path entries under that prefix
@@ -147,8 +153,8 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
   blob, named-boot scripts from `<root>/bin/*.boot`, and so every existing
   resolution path (`which`, `read_module_bytes`, `where_is_file`, the
   boot-script `$ROOT` expansion, `erl_prim_loader:list_dir/read_file/get_file`)
-  works unchanged against it. Registered on a `CodePath` via `set_embedded_otp`;
-  checked before the on-disk read, so absence falls through to the filesystem.
+  works unchanged against it. Registered on a `CodePath` via
+  `add_embedded_archive`.
   Same in-memory-ZIP pattern as the escript primary archive. The CLI's
   `build.rs` packs the blob at build time; the runtime decompresses each module
   lazily on first reference (no pre-parsed IR cache -- boot is dominated by the
@@ -162,6 +168,14 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
   embedded bytes to a temp file and lets the normal device-open path run; the
   whole-file `file:read_file`/`erl_prim_loader:read_file`/`get_file` reads are
   served directly from the blob. See `dreamvm-interp::try_intercept_embedded_file`.
+  Application archives carry a canonical `.dreamvm/index` binding explicit
+  manifest name/version to every normalized file path, size, mode, and SHA-256.
+  Construction rejects malformed/duplicate paths, non-canonical indexes,
+  `.app` identity disagreement, payload tampering, an `.app` above 1 MiB, more
+  than 16,384 entries, other entries above 128 MiB, or more than 512 MiB
+  uncompressed total. Validation
+  eagerly inflates and hashes that bounded payload once; subsequent module and
+  resource reads use the archive's lazy lookup path.
 - **Lazy on-disk loading** (`CodeServer::ensure_loaded`, v0.5 D1): `code:
   ensure_loaded/1`. Short-circuits if already loaded; else resolves via the
   code path (including `.ez` archive entries), reads + parses

@@ -152,7 +152,10 @@ pub mod embed {
     //! `dreamvm::Dream` resolves HERE (the SDK is the embedder's one
     //! dependency); the type's home crate is layering-derived
     //! (`docs/crates/dreamvm-host-runtime.md`).
-    pub use dreamvm_host_runtime::{BootError, Dream, DreamConfig, ShutdownOutcome};
+    pub use dreamvm_host_runtime::{
+        ApplicationBundle, ApplicationBundleError, BootError, Dream, DreamConfig,
+        EmbeddedApplication, ShutdownOutcome,
+    };
 }
 
 pub mod process {
@@ -343,7 +346,10 @@ pub mod prelude {
         Inspect, IoData, OwnedTerm, TermBuilder, TermRef,
     };
     pub use crate::config::{AppEnvError, AppEnvHost, app_env};
-    pub use crate::embed::{BootError, Dream, DreamConfig, ShutdownOutcome};
+    pub use crate::embed::{
+        ApplicationBundle, ApplicationBundleError, BootError, Dream, DreamConfig,
+        EmbeddedApplication, ShutdownOutcome,
+    };
     pub use crate::env::{BifEnv, CanSuspend, Env, IsSuspendable, NoSuspend, Pole};
     pub use crate::imports::{ImportError, beam_module};
     pub use crate::introspection::{MemoryStats, ProcessSummary, TypedTable, TypedTableError};

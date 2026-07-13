@@ -29,10 +29,28 @@ crates = [
   { name = "acme_hsm",           git = "...", rev = "..." },
   { name = "my_app_native",      path = "native/my_app_native" },
 ]
+
+# Optional: an already-built OTP application tree containing ebin/ and priv/.
+[application]
+name = "my_app"
+version = "1.2.3"
+path = "_build/prod/lib/my_app"
 ```
 
 Local paths are resolved relative to `dream.build.toml`, not the generated
 Cargo project's temporary directory.
+
+When `[application]` is present, its name and literal version must match
+`ebin/<name>.app`. The builder packages `ebin/` and optional `priv/` into a
+deterministic archive with normalized paths, modes, ordering, and per-file
+SHA-256 records. Symlinks and path traversal are rejected. The resulting
+executable needs neither the application tree nor Erlang/Elixir tooling at
+runtime; modules, the `.app` resource, and `code:priv_dir/1` data are served
+from the embedded archive. This slice carries one application and makes it
+loadable; it does not automatically start the application. Normalization
+applies to the archive container, not bytes inside `.beam` or other payload
+files. Producers remain responsible for reproducible compiler flags and for
+excluding build-machine paths from payload metadata.
 
 `dreamvm build` (1) generates a thin bin crate -- one `use <crate> as _;`
 per entry (link-time inventory registration does the rest) around
@@ -45,8 +63,9 @@ package normally, with the generator patching that facade to the bundled source
 until publication; (3) runs `cargo build --release`, emitting the
 binary as `dreamvm` beside the manifest and committing the resolved lockfile as
 `dream.build.lock`; (4) stamps
-`dreamvm:build_info/0` with manifest + lockfile hashes so a running node
-records the native inputs used to assemble that node. The generator shells out
+`dreamvm:build_info/0` with manifest + lockfile hashes and, when present, the
+canonical application archive hash, so a running node records the inputs used
+to assemble that node and payload changes remain distinguishable. The generator shells out
 to Cargo rather than embedding it, and the produced binary is
 runtime-only. Generated binaries omit the source bundle, so their build
 subcommand reports that a distribution build is required instead of recursively
@@ -78,8 +97,9 @@ is boot-consumed VM configuration with a strict unknown-field-rejecting
 parser. Keeping build inputs separate preserves strict validation for both
 files:
 
-- **`dream.build.toml`** -- the `[native]` crate list and prebuilt
-  flavor config. Consumed by `dreamvm build` only.
+- **`dream.build.toml`** -- the `[native]` crate list, optional single
+  `[application]` payload, and prebuilt flavor config. Consumed by
+  `dreamvm build` only.
 - **Runtime `dream.toml`** gains one small, genuinely-runtime block:
   `[native] verified_against` -- the boot-time two-sided version
   binding (the Rust crate was built against Elixir wrapper version X;

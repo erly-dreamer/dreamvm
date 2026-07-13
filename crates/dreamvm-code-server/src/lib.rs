@@ -73,6 +73,7 @@
 //!
 //! See `docs/crates/dreamvm-code-server.md` for the canonical scope doc.
 
+pub mod application_bundle;
 pub mod artifacts;
 pub mod async_loader;
 pub mod boot;
@@ -83,6 +84,11 @@ pub mod nif_interception;
 pub mod purger;
 pub mod registry;
 
+pub use application_bundle::{
+    APPLICATION_FILE_MODE, APPLICATION_INDEX_HEADER, ApplicationBundle, ApplicationBundleError,
+    EmbeddedApplication, MAX_APP_RESOURCE_BYTES, MAX_APPLICATION_FILE_BYTES, MAX_APPLICATION_FILES,
+    MAX_APPLICATION_TOTAL_BYTES,
+};
 pub use artifacts::{
     App, AppResourceError, SysConfig, SysConfigError, VmArgs, VmArgsError, parse_app_resource,
     parse_sys_config, parse_vm_args, vm_args_code_dirs,
@@ -93,7 +99,7 @@ pub use boot::{
     ResolveError, interpret_boot_script, parse_boot_script,
 };
 pub use code_path::{CodePath, CodePathSources, OBJFILE_EXTENSION};
-pub use embedded::{EMBEDDED_ELIXIR_ROOT, EMBEDDED_OTP_ROOT, EmbeddedOtp};
+pub use embedded::{EMBEDDED_ELIXIR_ROOT, EMBEDDED_OTP_ROOT, EmbeddedArchive};
 pub use purger::{OnLoadResult, PurgerState};
 pub use registry::{
     CodeServer, CodeServerError, EnsureLoaded, LoadResult, LoadedFilename, ModuleEntry,

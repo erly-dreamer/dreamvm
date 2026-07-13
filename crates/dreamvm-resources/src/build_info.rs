@@ -53,6 +53,9 @@ pub struct BuildInfo {
     /// SHA-256 (lowercase hex) of the `Cargo.lock` committed beside the
     /// manifest -- the exact dependency closure that was compiled.
     pub lockfile_sha256: String,
+    /// SHA-256 (lowercase hex) of the canonical embedded application archive,
+    /// or `None` when the build manifest carries no application payload.
+    pub application_sha256: Option<String>,
     /// The native crates compiled in, in manifest order.
     pub natives: Vec<NativeCrate>,
 }
@@ -89,6 +92,7 @@ mod tests {
         set_build_info(BuildInfo {
             manifest_sha256: "aa".into(),
             lockfile_sha256: "bb".into(),
+            application_sha256: Some("app".into()),
             natives: vec![NativeCrate {
                 name: "ex_tokenize_native".into(),
                 source: "1.3.0".into(),
@@ -98,6 +102,7 @@ mod tests {
         let got = build_info().expect("stamped");
         assert_eq!(got.manifest_sha256, "aa");
         assert_eq!(got.lockfile_sha256, "bb");
+        assert_eq!(got.application_sha256.as_deref(), Some("app"));
         assert_eq!(
             got.natives,
             vec![NativeCrate {
@@ -111,6 +116,7 @@ mod tests {
         set_build_info(BuildInfo {
             manifest_sha256: "cc".into(),
             lockfile_sha256: "dd".into(),
+            application_sha256: None,
             natives: vec![],
         });
         assert_eq!(build_info().unwrap().manifest_sha256, "aa");

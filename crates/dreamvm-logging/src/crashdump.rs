@@ -374,6 +374,9 @@ pub struct BuildInfoSection {
     pub manifest_sha256: Option<String>,
     /// The SHA-256 of the generated lockfile, if generated.
     pub lockfile_sha256: Option<String>,
+    /// The SHA-256 of the embedded application archive, when one is present.
+    #[serde(default)]
+    pub application_sha256: Option<String>,
     /// The compiled-in native crates in manifest order (empty when not
     /// generated).
     #[serde(default)]
@@ -1052,6 +1055,7 @@ mod tests {
             generated: true,
             manifest_sha256: Some("deadbeef".to_string()),
             lockfile_sha256: Some("cafef00d".to_string()),
+            application_sha256: Some("appfeed".to_string()),
             natives: vec![NativeCrateEntry {
                 name: "ex_tokenize_native".to_string(),
                 source: "1.3.0".to_string(),
@@ -1069,6 +1073,7 @@ mod tests {
         let json = crashdump_to_json(&dump);
         assert!(json.contains("ex_tokenize_native"), "{json}");
         assert!(json.contains("deadbeef"), "{json}");
+        assert!(json.contains("appfeed"), "{json}");
     }
 
     #[test]

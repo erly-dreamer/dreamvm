@@ -61,7 +61,7 @@ pub(crate) fn pretty_format_result(vm: &mut Vm, result: &Term) -> Option<String>
     let embedded = crate::embedded_otp::embedded_otp()?;
     let mut code_path = CodePath::from_sources(&CodePathSources::default());
     code_path.set_path(embedded.lib_ebin_dirs());
-    code_path.set_embedded_otp(embedded);
+    code_path.add_embedded_archive(embedded);
 
     // `io_lib` must be the *entry* module of the format call: `run_scheduled`
     // only lazy-loads callees, never the entry. Read its bytes from the blob and

@@ -111,18 +111,18 @@ static SHELL_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// are demoted exactly like shell mode: `daemon_note!`/`daemon_enote!` route to
 /// `tracing::info!` (off by default; recoverable via `DREAM_LOG=info`).
 ///
-/// Set by [`run_as_erl`] for every launcher invocation; never set for the
-/// long-lived `daemon` subcommand, whose operator-facing progress lines are
-/// scraped by the integration tests.
+/// Set by the OTP-tool launcher for every launcher invocation; never set for
+/// the long-lived `daemon` subcommand, whose operator-facing progress lines
+/// are scraped by the integration tests.
 static QUIET_LAUNCHER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Mark this run as an OTP-tool launcher invocation so the DREAM banner and
 /// `dreamvm daemon: ...` progress notes are demoted to `tracing` (off by
 /// default; `DREAM_LOG=info` recovers them).
 ///
-/// `run_as_erl_tool` sets this for `erlc`/`escript`/`iex`/... The `dream erl`
-/// arm in `main.rs` routes through `run` (not `run_as_erl_tool`) to preserve
-/// the interactive REPL, so it must set the flag itself. Without this, a
+/// The OTP-tool launcher sets this for `erlc`/`escript`/`iex`/... The
+/// `dream erl` arm routes directly through the daemon path to preserve the
+/// interactive REPL, so it must set the flag itself. Without this, a
 /// `-noshell` `dream erl` (shell=false, so SHELL_MODE off) would leak the
 /// banner + boot notes onto stdout, corrupting the `-eval` output contract.
 pub(crate) fn mark_quiet_launcher() {
@@ -411,9 +411,12 @@ pub struct DaemonArgs {
     pub erl_flags: Vec<String>,
 }
 
-/// Run the daemon. Returns the process exit code.
-pub fn run(args: DaemonArgs) -> std::process::ExitCode {
-    let result = run_inner(args);
+/// Run a daemon with immutable applications supplied by the embedding binary.
+pub(crate) fn run_with_bundle(
+    args: DaemonArgs,
+    bundle: dreamvm_code_server::ApplicationBundle,
+) -> std::process::ExitCode {
+    let result = run_inner(args, bundle);
     // The VM is done. Restore cooked tty unconditionally before returning the
     // ExitCode -- the interactive `halt`/`init:stop` and post-boot SIGTERM
     // paths terminate by returning from `main` (the interp halt-drain surfaces
@@ -431,15 +434,8 @@ pub fn run(args: DaemonArgs) -> std::process::ExitCode {
     }
 }
 
-/// OTP-compat entry point: invoked when the binary is called as `erl`.
-///
-/// Dedicated OTP-tool launchers should call [`run_as_erl_tool`] with their
-/// stable tool name so compatibility diagnostics name the user-facing binary.
-pub fn run_as_erl(erl_flags: Vec<String>) -> std::process::ExitCode {
-    run_as_erl_tool("erl", erl_flags)
-}
-
-/// OTP-compat entry point for a named compat tool (`erlc`, `escript`, etc.).
+/// Bundle-aware OTP-compat entry point for a named tool (`erl`, `erlc`,
+/// `escript`, etc.).
 ///
 /// The entire argv (everything after `argv[0]`) is treated as OTP-style flags
 /// -- no clap subcommand prefix required. This is exactly the `daemon` path
@@ -464,15 +460,20 @@ pub fn run_as_erl(erl_flags: Vec<String>) -> std::process::ExitCode {
 /// The Elixir family is unaffected: `bin/elixir` always injects
 /// `-noshell` (and `iex` adds `-user elixir`, which the explicit-`-user`
 /// precedence in `init:get_argument(user)` honours), and `mix` is an
-/// `elixir` escript.
-pub fn run_as_erl_tool(tool: &'static str, erl_flags: Vec<String>) -> std::process::ExitCode {
+/// `elixir` escript. The bundle belongs to this composition-root invocation
+/// and is propagated to peer children without a process-global registry.
+pub(crate) fn run_as_erl_tool_with_bundle(
+    tool: &'static str,
+    erl_flags: Vec<String>,
+    bundle: dreamvm_code_server::ApplicationBundle,
+) -> std::process::ExitCode {
     // OTP-tool launcher: suppress the DREAM banner + daemon progress notes.
     // `erl`/`erlc`/`escript`/`iex`/`elixir`/`mix` all reach the VM through this
     // entry, and none of them print the `dreamvm daemon: ...` lines OTP itself
     // would never emit -- stdout belongs to the program (escript output, an
     // `-eval` result, the interactive shell). The notes are recoverable via
     // `DREAM_LOG=info`. The long-lived `daemon` subcommand does NOT call
-    // `run_as_erl`, so its operator-facing progress lines (scraped by the
+    // the OTP-tool launcher, so its operator-facing progress lines (scraped by the
     // integration tests) are unaffected.
     QUIET_LAUNCHER.store(true, std::sync::atomic::Ordering::Relaxed);
     // Expand any -args_file tokens before the shell decision: a -noshell (or any
@@ -582,7 +583,7 @@ pub fn run_as_erl_tool(tool: &'static str, erl_flags: Vec<String>) -> std::proce
         crashdump_format: None,
         erl_flags,
     };
-    let result = run_inner(args);
+    let result = run_inner(args, bundle);
     // VM finished. Restore cooked tty before returning (the launcher half of our
     // `sys_tty_reset`): `iex`/`erl`/`elixir` exit interactively via the interp
     // halt-drain (`HaltRequested`) which returns up this stack rather than
@@ -1185,14 +1186,17 @@ fn validate_native_boot_registrations(scheduler: &mut Scheduler) -> Result<(), D
     Ok(())
 }
 
-fn run_inner(args: DaemonArgs) -> Result<u8, DaemonError> {
+fn run_inner(
+    args: DaemonArgs,
+    bundle: dreamvm_code_server::ApplicationBundle,
+) -> Result<u8, DaemonError> {
     // 0. Expand any -args_file tokens in the trailing erl_flags before any flag
     //    interpretation. OTP's erlexec.c::initial_argv_massage does this before
     //    the entire flag-scan loop, so a -noshell (or any flag) inside a
     //    command-line-referenced args file is visible to all downstream consumers
     //    (projected_vm_args, collect_vm_args_flags, configure_init_args, ...).
-    //    run_as_erl already expands before building DaemonArgs so the re-scan
-    //    here is a no-op for that path.
+    //    The OTP-tool launcher already expands before building DaemonArgs, so
+    //    the re-scan here is a no-op for that path.
     let args = {
         let expanded = expand_args_file_in_erl_flags(args.erl_flags)?;
         DaemonArgs {
@@ -1248,7 +1252,7 @@ fn run_inner(args: DaemonArgs) -> Result<u8, DaemonError> {
         // emit them, and the launcher fmt layer writes to the process stdout
         // the program owns. OTP's `erl`/`elixir` print none of those lines.
         // `notes_quiet()` is the exact predicate (`SHELL_MODE` set above |
-        // `QUIET_LAUNCHER` set by `run_as_erl_tool`); keying only on
+        // `QUIET_LAUNCHER` set by the OTP-tool launcher); keying only on
         // `args.shell` missed every launcher. `DREAM_LOG=info` still recovers
         // the stream (`build_filter` checks the env before this default).
         let default_directive = if notes_quiet() {
@@ -1455,7 +1459,13 @@ fn run_inner(args: DaemonArgs) -> Result<u8, DaemonError> {
         .build()
         .map_err(|e| DaemonError::load(format!("failed to build tokio runtime: {e}")))?;
 
-    let result = runtime.block_on(run_node(args, config, release_layout, panic_backend_slot));
+    let result = runtime.block_on(run_node(
+        args,
+        config,
+        release_layout,
+        panic_backend_slot,
+        bundle,
+    ));
 
     // Fatal-boot teardown. A boot-apply failure (e.g. `dreamvm elixir` with no
     // Elixir install -> `elixir:start_cli/0` undef) short-circuits `run_node`
@@ -2261,6 +2271,7 @@ async fn run_node(
     config: VmConfig,
     release_layout: Option<crate::release_layout::ReleaseLayout>,
     panic_backend_slot: Arc<std::sync::OnceLock<Arc<dreamvm_logging::Backend>>>,
+    bundle: dreamvm_code_server::ApplicationBundle,
 ) -> Result<u8, DaemonError> {
     // Effective vm.args path: CLI `--vm-args` wins; fall back to the
     // release-discovered vm.args (when a layout was found). This is the same
@@ -2392,7 +2403,7 @@ async fn run_node(
     // module resolves its `.beam` on disk (the auto-load hook). Without this
     // the daemon could not load a second module on demand -- Phoenix loads
     // hundreds of modules lazily on first call.
-    configure_code_path(&mut scheduler, &args, &config, effective_vm_args)?;
+    configure_code_path(&mut scheduler, &args, &config, effective_vm_args, &bundle)?;
 
     // GAP-13: seed the `erl_prim_loader` loader config unconditionally, before
     // any boot/start path runs. In C BEAM the emulator starts `erl_prim_loader`
@@ -3408,6 +3419,7 @@ fn configure_code_path(
     args: &DaemonArgs,
     config: &VmConfig,
     effective_vm_args: Option<&Path>,
+    bundle: &dreamvm_code_server::ApplicationBundle,
 ) -> Result<(), DaemonError> {
     use dreamvm_code_server::{CodePath, CodePathSources, vm_args_code_dirs};
 
@@ -3444,7 +3456,8 @@ fn configure_code_path(
         // ordering; they are not pre-seeded here.
         boot_paths: Vec::new(),
     };
-    let path = CodePath::from_sources(&sources);
+    let mut path = CodePath::from_sources(&sources);
+    bundle.append_code_paths(&mut path);
     let mut entries: Vec<PathBuf> = path.get_path().to_vec();
 
     // Interactive-shell mode boots the real OTP user_drv/group/shell
@@ -3476,7 +3489,7 @@ fn configure_code_path(
     // The embedded OTP set to register on the code path (when the resolved
     // source is the in-memory blob). Set so virtual `<EMBEDDED_OTP_ROOT>/lib/...`
     // code-path entries resolve their bytes from the blob.
-    let mut embedded_otp: Option<dreamvm_code_server::EmbeddedOtp> = None;
+    let mut embedded_otp: Option<dreamvm_code_server::EmbeddedArchive> = None;
     let mut discovered_otp_lib_ebins: Option<Vec<PathBuf>> = None;
     let needs_otp_libs = args.shell || args.boot.is_some() || !args.erl_flags.is_empty();
     if needs_otp_libs && !entries.iter().any(|p| is_app_ebin(p, "kernel")) {
@@ -3543,8 +3556,11 @@ fn configure_code_path(
     // resolve from the in-memory blob (after `set_path`, which replaces the
     // dir list but leaves the embedded source untouched).
     if let Some(embedded) = &embedded_otp {
-        scheduler.code_path_mut().set_embedded_otp(embedded.clone());
+        scheduler
+            .code_path_mut()
+            .add_embedded_archive(embedded.clone());
     }
+    bundle.register_archives(&mut scheduler.code_path_mut());
 
     // Register the embedded Elixir set so virtual `<EMBEDDED_ELIXIR_ROOT>/...`
     // entries -- added to the path at runtime by `elixir:start/2`'s
@@ -3555,7 +3571,7 @@ fn configure_code_path(
     // disjoint virtual root, so registering it unconditionally is safe (and
     // cheap: the central directory is parsed lazily on first lookup).
     if let Some(elixir) = crate::embedded_elixir::embedded_elixir() {
-        scheduler.code_path_mut().set_embedded_elixir(elixir);
+        scheduler.code_path_mut().add_embedded_archive(elixir);
     }
 
     // Sticky-dir and preloaded-module initialisation for OTP lib dirs.
@@ -3595,7 +3611,7 @@ fn configure_code_path(
 fn init_otp_sticky_and_preloaded(
     scheduler: &mut dreamvm_sched::Scheduler,
     otp_lib_ebins: &[PathBuf],
-    embedded: Option<&dreamvm_code_server::EmbeddedOtp>,
+    embedded: Option<&dreamvm_code_server::EmbeddedArchive>,
 ) {
     let mut cs = scheduler.code_server();
     for ebin_dir in otp_lib_ebins {
@@ -3683,7 +3699,7 @@ enum OtpSource {
     OnDisk(PathBuf),
     /// The build-time-embedded OTP set. Served from the in-memory blob; the
     /// virtual root is [`dreamvm_code_server::EMBEDDED_OTP_ROOT`].
-    Embedded(dreamvm_code_server::EmbeddedOtp),
+    Embedded(dreamvm_code_server::EmbeddedArchive),
 }
 
 /// Resolve which OTP the runtime should use, per the precedence in
@@ -3752,7 +3768,7 @@ fn resolve_otp_source_opt(otp_root: Option<&str>) -> Result<OtpSource, DaemonErr
 /// Locate an OTP installation's `lib/*/ebin` dirs for interactive-shell
 /// mode. Returns `(root, ebins)` or `None` when no usable install is
 /// found. Only consults on-disk installs (the embedded set enumerates its own
-/// virtual ebin dirs via `EmbeddedOtp::lib_ebin_dirs`).
+/// virtual ebin dirs via `EmbeddedArchive::lib_ebin_dirs`).
 fn otp_lib_ebins_on_disk(root: &Path) -> Option<Vec<PathBuf>> {
     let mut ebins: Vec<PathBuf> = std::fs::read_dir(root.join("lib"))
         .ok()?
@@ -3807,7 +3823,7 @@ pub(crate) fn augment_run_code_path_with_otp_libs(code_path: &mut dreamvm_code_s
             code_path.add_paths(embedded.lib_ebin_dirs());
             // Register the blob so the virtual `<EMBEDDED_OTP_ROOT>/lib/...`
             // entries resolve their bytes from memory (as the daemon does).
-            code_path.set_embedded_otp(embedded);
+            code_path.add_embedded_archive(embedded);
         }
         // No embedded OTP and no `DREAM_OTP_ROOT`: run with only the user path,
         // exactly as `run` behaved before this discovery was wired in.
@@ -3878,7 +3894,7 @@ fn path_candidates(name: &str) -> Vec<PathBuf> {
 
 /// Return `true` if the flag token stream contains any scripting-mode entry
 /// (`-eval`, `-run`, or `-s`) before `-extra`. Used by the CB-Gleam boot
-/// injection in `run_as_erl_tool` to decide whether kernel/AC is needed.
+/// injection in the OTP-tool launcher to decide whether kernel/AC is needed.
 fn erl_flags_has_eval_or_run(tokens: &[String]) -> bool {
     tokens
         .iter()
@@ -3890,9 +3906,9 @@ fn erl_flags_has_eval_or_run(tokens: &[String]) -> bool {
 /// `-extra`; post-`-extra` tokens are plain args, not flags). OTP's `peer`
 /// self-spawn re-execs the emulator with `-user peer`, and the Elixir family
 /// passes `-user elixir`; a custom user replaces DREAM's default headless
-/// `dreamvm_user_io`. Used by `run_as_erl_tool` to suppress `$HOME/.erlang`
-/// evaluation on those launchers -- peer children and custom-user launchers keep
-/// the historical no-erlangrc / unconditional-`started` behaviour.
+/// `dreamvm_user_io`. Used by the OTP-tool launcher to suppress `$HOME/.erlang`
+/// evaluation on those launchers -- peer children and custom-user launchers
+/// keep the historical no-erlangrc / unconditional-`started` behaviour.
 fn erl_flags_have_custom_user(tokens: &[String]) -> bool {
     tokens
         .iter()
@@ -3926,8 +3942,8 @@ fn erl_flags_have_custom_user(tokens: &[String]) -> bool {
 ///     `dream erl` subcommands parse into `DaemonArgs::boot` separately from the
 ///     trailing `erl_flags`.
 ///
-/// Both the basename-`erl` launcher ([`run_as_erl_tool`]) and the `dream erl`
-/// subcommand call this so the real AC boots identically on every scripted
+/// Both the basename-`erl` launcher and the `dream erl` subcommand call this so
+/// the real AC boots identically on every scripted
 /// `erl` path -- the asymmetry KA-5 closed was the subcommand bypassing it.
 pub(crate) fn inject_scripted_boot(erl_flags: Vec<String>, clap_boot_present: bool) -> Vec<String> {
     let already_booted = clap_boot_present || extract_boot_flag(&erl_flags).is_some();
@@ -10474,6 +10490,7 @@ pub fn write_crashdump_now(
             generated: true,
             manifest_sha256: Some(bi.manifest_sha256.clone()),
             lockfile_sha256: Some(bi.lockfile_sha256.clone()),
+            application_sha256: bi.application_sha256.clone(),
             natives: bi
                 .natives
                 .iter()
@@ -10487,6 +10504,7 @@ pub fn write_crashdump_now(
             generated: false,
             manifest_sha256: None,
             lockfile_sha256: None,
+            application_sha256: None,
             natives: Vec::new(),
         },
     });

@@ -1024,6 +1024,7 @@ dependencies = [
  "erly-config",
  "erly-etf",
  "erly-symbols",
+ "sha2",
  "thiserror",
  "tokio",
  "tracing",

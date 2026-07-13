@@ -176,7 +176,9 @@ pub use scheduler_runtime::{DEFAULT_SHUTDOWN_TIMEOUT, ShutdownOutcome};
 // Embedded mode (v0.8 E7): the public embedding surface -- DREAM as a crate a
 // Rust binary links, the way SQLite links into an app (14-embedding.md).
 pub use dreamvm_node_substrate::EvalDispatchError;
-pub use embed::{BootError, Dream, DreamConfig};
+pub use embed::{
+    ApplicationBundle, ApplicationBundleError, BootError, Dream, DreamConfig, EmbeddedApplication,
+};
 pub use net_kernel_host::{NetKernelHostInbound, SupervisedNetKernelHost, install_net_kernel_host};
 pub use node::{
     CallError, EvalError, Node, ProcessHome, ResolveError, SendError, SpawnError, SpawnProcessError,

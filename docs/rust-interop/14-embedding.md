@@ -54,8 +54,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 Each entry follows the `ERL_LIBS` layout and contains application directories
-with `ebin` children. DREAM does not currently bundle these libraries for the
-embedding API.
+with `ebin` children. A host can instead carry the canonical archive emitted by
+DREAM's assembly tooling, using only the SDK facade:
+
+```rust,no_run
+use dreamvm_native::prelude::*;
+
+fn config() -> Result<DreamConfig, ApplicationBundleError> {
+    let application = EmbeddedApplication::from_zip_bytes(
+        "my_app",
+        "1.2.3",
+        include_bytes!("application.zip").as_slice(),
+    )?;
+    let bundle = ApplicationBundle::new([application])?;
+    Ok(DreamConfig::new().application_bundle(bundle))
+}
+```
+
+The archive is validated before installation and belongs to that VM
+configuration; there is no process-global application-bundle registry.
 
 Adding a code path makes modules loadable; it does not boot the OTP application
 controller or start applications. Features that depend on a normal application
@@ -131,7 +148,8 @@ remaining work.
 - Embedded operation is currently single-node; distribution is not configured
   through `DreamConfig` yet.
 - One VM per host process.
-- External OTP/Elixir library directories are required for BEAM code.
+- BEAM code must come from external OTP/Elixir library directories or a
+  validated application bundle.
 - Adding libraries does not start OTP or Elixir applications.
 - Shutdown drains registered application masters; detached processes remain the
   host application's responsibility.

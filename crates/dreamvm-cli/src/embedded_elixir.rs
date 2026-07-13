@@ -3,7 +3,7 @@
 //! `build.rs` packs the pinned Elixir `lib/{elixir,eex,ex_unit,iex,logger,mix}`
 //! tree into `$OUT_DIR/embedded_elixir.zip` when the `embedded-elixir` feature
 //! is ON. This module `include_bytes!`s that blob and hands it to the
-//! code-server as an [`EmbeddedOtp`](dreamvm_code_server::EmbeddedOtp) served
+//! code-server as an [`EmbeddedArchive`](dreamvm_code_server::EmbeddedArchive) served
 //! under [`EMBEDDED_ELIXIR_ROOT`](dreamvm_code_server::EMBEDDED_ELIXIR_ROOT), so
 //! `elixir`/`iex`/`mix` resolve their stdlib with no Elixir install on disk.
 //!
@@ -16,7 +16,7 @@
 //! back to an on-disk Elixir root (or fail with a clear message).
 
 #[cfg(feature = "embedded-elixir")]
-use dreamvm_code_server::{EMBEDDED_ELIXIR_ROOT, EmbeddedOtp};
+use dreamvm_code_server::{EMBEDDED_ELIXIR_ROOT, EmbeddedArchive};
 
 /// The packed Elixir blob, embedded at build time (deflate ZIP).
 #[cfg(feature = "embedded-elixir")]
@@ -29,7 +29,7 @@ static EMBEDDED_ELIXIR_ZIP: &[u8] =
 /// Cheap, idempotent: the returned handle is `Arc`-backed and clones share the
 /// one process-global blob.
 #[cfg(feature = "embedded-elixir")]
-pub(crate) fn embedded_elixir() -> Option<EmbeddedOtp> {
+pub(crate) fn embedded_elixir() -> Option<EmbeddedArchive> {
     // A zero-length blob means the feature was on but the build wrote a
     // placeholder (should not happen -- build.rs panics when Elixir is
     // unfindable with the feature on). Guard anyway so an empty embed degrades
@@ -37,7 +37,7 @@ pub(crate) fn embedded_elixir() -> Option<EmbeddedOtp> {
     if EMBEDDED_ELIXIR_ZIP.is_empty() {
         return None;
     }
-    Some(EmbeddedOtp::from_zip_bytes_with_root(
+    Some(EmbeddedArchive::from_zip_bytes(
         EMBEDDED_ELIXIR_ZIP,
         EMBEDDED_ELIXIR_ROOT,
     ))
@@ -45,6 +45,6 @@ pub(crate) fn embedded_elixir() -> Option<EmbeddedOtp> {
 
 /// No embedded Elixir: this build dropped the feature.
 #[cfg(not(feature = "embedded-elixir"))]
-pub(crate) fn embedded_elixir() -> Option<dreamvm_code_server::EmbeddedOtp> {
+pub(crate) fn embedded_elixir() -> Option<dreamvm_code_server::EmbeddedArchive> {
     None
 }

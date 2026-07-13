@@ -1,39 +1,21 @@
-//! Embedded OTP: a self-contained, in-memory OTP `lib/` tree served from a
-//! single compressed (deflate) ZIP blob.
+//! Immutable ZIP-backed file trees served from synthetic runtime roots.
 //!
-//! # Why this exists
-//!
-//! A `dreamvm` binary built with the `embedded-otp` feature carries the full
-//! OTP `.beam` set (the ~1300 modules under `<root>/lib/*/ebin`, plus the
-//! `.app` resources and `releases/<vsn>/*.boot` scripts) inside the executable.
-//! That lets the binary boot on a host with no OTP install on disk and no
-//! `DREAM_OTP_ROOT` set: the runtime presents the embedded blob as a *virtual
-//! OTP root* and every existing resolution path -- the boot-script `$ROOT`
-//! expansion, `code:which/1`, `code:ensure_loaded/1`, `where_is_file/1` --
-//! resolves against it unchanged.
+//! OTP, Elixir, and assembled applications all use the same archive handle.
+//! Each archive owns one disjoint virtual root. Module lookup, `.app` loading,
+//! boot scripts, headers, and `priv` reads therefore use the ordinary code-path
+//! resolver without requiring loose runtime files.
 //!
 //! # The virtual-root convention
 //!
-//! Embedded files are keyed by their path relative to the OTP root, with `/`
-//! separators (the ZIP entry convention): for example
-//! `lib/kernel-11.0.1/ebin/kernel.beam` or `releases/29/no_dot_erlang.boot`.
-//!
-//! The runtime hands [`CodePath`](crate::CodePath) virtual code-path entries of
-//! the form `<EMBEDDED_OTP_ROOT>/lib/<app>-<vsn>/ebin`, and resolves a `-boot`
-//! value against `<EMBEDDED_OTP_ROOT>/bin/<name>.boot` etc. When such a path is
-//! looked up, the resolver strips the [`EMBEDDED_OTP_ROOT`] prefix and reads the
-//! remainder from the in-memory ZIP. Like the existing primary-archive (escript
-//! ZIP) machinery in `code_path`, the bytes are held in memory; the ZIP central
-//! directory is parsed once and cached (see [`EmbeddedOtp::archive`]), and each
-//! entry is inflated on demand.
+//! Files are keyed by normalized paths relative to the virtual root, with `/`
+//! separators. A lookup strips the root and reads the remaining ZIP entry. The
+//! central directory is parsed once and cached; each entry is inflated on
+//! demand.
 //!
 //! # Compression
 //!
-//! The blob is a deflate ZIP. The full OTP `.beam` set is ~50 MB raw and
-//! ~15-20 MB compressed; the loader takes raw `.beam` bytes, so a module is
-//! decompressed lazily on first reference (profiling showed startup is
-//! dominated by the interpreted boot *sequence*, not parsing, so there is no
-//! pre-parsed/serialized-IR cache -- raw beam + lazy parse is correct).
+//! The loader consumes raw `.beam` bytes, so archives use deflate and inflate a
+//! module only when it is first loaded. There is no serialized-IR cache.
 
 use std::io::{Cursor, Read};
 use std::path::Path;
@@ -52,7 +34,7 @@ pub const EMBEDDED_OTP_ROOT: &str = "/__dream_embedded_otp__";
 /// Elixir ships as a set of OTP applications (`elixir`, `eex`, `ex_unit`,
 /// `iex`, `logger`, `mix`) under `<install>/lib/<app>/ebin` -- the exact same
 /// layout as OTP's own `lib/`. The embedded Elixir blob therefore reuses
-/// [`EmbeddedOtp`] verbatim, distinguished only by this root: code-path entries
+/// [`EmbeddedArchive`] verbatim, distinguished only by this root: code-path entries
 /// and `-elixir_root`-expanded paths that begin with this prefix are served
 /// from the embedded Elixir ZIP. Kept disjoint from [`EMBEDDED_OTP_ROOT`] so a
 /// single [`CodePath`](crate::CodePath) can register both blobs and route each
@@ -60,7 +42,7 @@ pub const EMBEDDED_OTP_ROOT: &str = "/__dream_embedded_otp__";
 pub const EMBEDDED_ELIXIR_ROOT: &str = "/__dream_embedded_elixir__";
 
 /// Owns an `Arc` clone of the blob so the cached [`zip::ZipArchive`] is not
-/// self-referential (it would otherwise borrow `EmbeddedOtp::blob`). Derefs to
+/// self-referential (it would otherwise borrow `EmbeddedArchive::blob`). Derefs to
 /// the byte slice, satisfying `Cursor`'s `AsRef<[u8]>` bound.
 struct BlobBytes(Arc<std::borrow::Cow<'static, [u8]>>);
 
@@ -73,19 +55,18 @@ impl AsRef<[u8]> for BlobBytes {
 /// The cached, parsed-once ZIP reader over the embedded blob.
 type CachedArchive = zip::ZipArchive<Cursor<BlobBytes>>;
 
-/// An in-memory, compressed OTP `lib/` tree.
+/// An immutable file tree served from a synthetic runtime root.
 ///
 /// Cheap to clone (the blob and the parsed central directory are held behind
-/// [`Arc`]s). Construct from the build-time-embedded bytes via
-/// [`EmbeddedOtp::from_zip_bytes`].
+/// [`Arc`]s). OTP, Elixir, and assembled applications all use this type; only
+/// their virtual roots and archive layouts differ.
 #[derive(Clone)]
-pub struct EmbeddedOtp {
-    /// The virtual root this archive answers to (one of [`EMBEDDED_OTP_ROOT`]
-    /// or [`EMBEDDED_ELIXIR_ROOT`]). A path is "owned" by this archive only when
-    /// it lives under this prefix; the prefix is stripped to form the in-archive
-    /// entry key. Lets one type back both the embedded OTP and Elixir blobs.
-    root: &'static str,
-    /// The deflate ZIP blob: entries keyed by path-relative-to-OTP-root.
+pub struct EmbeddedArchive {
+    /// The virtual root this archive answers to. A path is "owned" by this
+    /// archive only when it lives under this prefix; the prefix is stripped to
+    /// form the in-archive entry key.
+    root: Arc<str>,
+    /// The deflate ZIP blob: entries keyed by path relative to `root`.
     blob: Arc<std::borrow::Cow<'static, [u8]>>,
     /// The ZIP central directory, parsed ONCE and shared across clones.
     ///
@@ -101,56 +82,48 @@ pub struct EmbeddedOtp {
     archive: Arc<std::sync::OnceLock<Option<std::sync::Mutex<CachedArchive>>>>,
 }
 
-impl std::fmt::Debug for EmbeddedOtp {
+impl std::fmt::Debug for EmbeddedArchive {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("EmbeddedOtp")
+        f.debug_struct("EmbeddedArchive")
+            .field("root", &self.root)
             .field("blob_len", &self.blob.len())
             .finish()
     }
 }
 
-impl PartialEq for EmbeddedOtp {
+impl PartialEq for EmbeddedArchive {
     /// Identity comparison: two handles are equal when they share the same
     /// `Arc` allocation. The embedded blob is process-global and never mutated,
     /// so pointer identity is the meaningful equality (and avoids comparing tens
     /// of megabytes). Distinct allocations carrying the same bytes compare
     /// unequal -- acceptable, as the runtime constructs exactly one handle.
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.blob, &other.blob)
+        self.root == other.root && Arc::ptr_eq(&self.blob, &other.blob)
     }
 }
 
-impl Eq for EmbeddedOtp {}
+impl Eq for EmbeddedArchive {}
 
-impl EmbeddedOtp {
-    /// Build an embedded-OTP handle from a deflate ZIP blob.
+impl EmbeddedArchive {
+    /// Build an archive handle from a deflate ZIP blob and virtual root.
     ///
-    /// `bytes` is typically the `include_bytes!`-embedded build output
-    /// (`&'static [u8]`), but an owned `Vec<u8>` works too (tests, a runtime
-    /// archive read from disk). The bytes are validated lazily on first lookup.
-    pub fn from_zip_bytes(bytes: impl Into<std::borrow::Cow<'static, [u8]>>) -> Self {
-        Self::from_zip_bytes_with_root(bytes, EMBEDDED_OTP_ROOT)
-    }
-
-    /// Build an embedded handle from a deflate ZIP blob served under `root`.
-    ///
-    /// Same as [`from_zip_bytes`](Self::from_zip_bytes) but with an explicit
-    /// virtual root, so the Elixir blob can be registered under
-    /// [`EMBEDDED_ELIXIR_ROOT`] while the OTP blob keeps [`EMBEDDED_OTP_ROOT`].
-    pub fn from_zip_bytes_with_root(
+    /// `bytes` is typically an `include_bytes!` build output, but an owned
+    /// `Vec<u8>` works for generated and test payloads. The central directory
+    /// is parsed lazily on first lookup.
+    pub fn from_zip_bytes(
         bytes: impl Into<std::borrow::Cow<'static, [u8]>>,
-        root: &'static str,
+        root: impl Into<Arc<str>>,
     ) -> Self {
         Self {
-            root,
+            root: root.into(),
             blob: Arc::new(bytes.into()),
             archive: Arc::new(std::sync::OnceLock::new()),
         }
     }
 
     /// The virtual root this archive answers to.
-    pub fn root(&self) -> &'static str {
-        self.root
+    pub fn root(&self) -> &str {
+        &self.root
     }
 
     /// Run `f` against the parsed-once ZIP archive, initializing it on first use.
@@ -219,7 +192,7 @@ impl EmbeddedOtp {
         self.read_entry(rel.trim_end_matches('/'))
     }
 
-    /// True when `path` is (or lives under) the embedded virtual OTP root.
+    /// True when `path` is or lives under this archive's virtual root.
     pub fn owns(&self, path: &Path) -> bool {
         self.strip_root(path).is_some()
     }
@@ -240,7 +213,7 @@ impl EmbeddedOtp {
             }
             Some(
                 dirs.into_iter()
-                    .map(|rel| Path::new(self.root).join(rel))
+                    .map(|rel| Path::new(self.root.as_ref()).join(rel))
                     .collect(),
             )
         })
@@ -309,7 +282,7 @@ impl EmbeddedOtp {
     /// relative path with forward slashes, or `None` if `path` is not under the
     /// embedded root.
     fn strip_root(&self, path: &Path) -> Option<String> {
-        let rel = path.strip_prefix(self.root).ok()?;
+        let rel = path.strip_prefix(self.root.as_ref()).ok()?;
         // ZIP entries use forward slashes; on the platforms DREAM targets
         // `PathBuf` already uses `/`, but normalise to be explicit.
         Some(rel.to_string_lossy().replace('\\', "/"))
@@ -351,7 +324,7 @@ mod tests {
     #[test]
     fn reads_module_bytes_under_virtual_lib_ebin() {
         let blob = make_zip(&[("lib/kernel-11.0.1/ebin/kernel.beam", b"BEAMfake")]);
-        let otp = EmbeddedOtp::from_zip_bytes(blob);
+        let otp = EmbeddedArchive::from_zip_bytes(blob, EMBEDDED_OTP_ROOT);
         let dir = Path::new(EMBEDDED_OTP_ROOT).join("lib/kernel-11.0.1/ebin");
         assert_eq!(
             otp.read_module_bytes(&dir, "kernel").as_deref(),
@@ -372,7 +345,7 @@ mod tests {
             ("lib/kernel-11.0.1/ebin/kernel.beam", b"K"),
             ("lib/stdlib-7.0/ebin/lists.beam", b"L"),
         ]);
-        let otp = EmbeddedOtp::from_zip_bytes(blob);
+        let otp = EmbeddedArchive::from_zip_bytes(blob, EMBEDDED_OTP_ROOT);
         // Lazy: nothing parsed until the first lookup.
         assert!(otp.archive.get().is_none(), "archive must be parsed lazily");
 
@@ -404,7 +377,7 @@ mod tests {
 
     #[test]
     fn non_embedded_dir_is_not_owned() {
-        let otp = EmbeddedOtp::from_zip_bytes(make_zip(&[]));
+        let otp = EmbeddedArchive::from_zip_bytes(make_zip(&[]), EMBEDDED_OTP_ROOT);
         assert!(!otp.owns(Path::new("/usr/lib/erlang/lib/kernel/ebin")));
         assert!(
             otp.read_module_bytes(Path::new("/real/ebin"), "lists")
@@ -418,7 +391,7 @@ mod tests {
             "lib/stdlib-8.0/ebin/stdlib.app",
             b"{application,stdlib,[]}.",
         )]);
-        let otp = EmbeddedOtp::from_zip_bytes(blob);
+        let otp = EmbeddedArchive::from_zip_bytes(blob, EMBEDDED_OTP_ROOT);
         let p = Path::new(EMBEDDED_OTP_ROOT).join("lib/stdlib-8.0/ebin/stdlib.app");
         assert_eq!(
             otp.read_file(&p).as_deref(),
@@ -429,7 +402,7 @@ mod tests {
     #[test]
     fn reads_boot_script_under_releases() {
         let blob = make_zip(&[("releases/29/no_dot_erlang.boot", b"\x83fakebootetf")]);
-        let otp = EmbeddedOtp::from_zip_bytes(blob);
+        let otp = EmbeddedArchive::from_zip_bytes(blob, EMBEDDED_OTP_ROOT);
         let p = Path::new(EMBEDDED_OTP_ROOT).join("releases/29/no_dot_erlang.boot");
         assert_eq!(otp.read_file(&p).as_deref(), Some(&b"\x83fakebootetf"[..]));
     }
@@ -442,7 +415,7 @@ mod tests {
             ("lib/kernel-11.0.1/ebin/code.beam", b"z"),
             ("releases/29/start.boot", b"b"),
         ]);
-        let otp = EmbeddedOtp::from_zip_bytes(blob);
+        let otp = EmbeddedArchive::from_zip_bytes(blob, EMBEDDED_OTP_ROOT);
         let dirs = otp.lib_ebin_dirs();
         assert_eq!(
             dirs,
@@ -460,7 +433,7 @@ mod tests {
     #[test]
     fn elixir_root_archive_owns_only_its_prefix() {
         let blob = make_zip(&[("lib/elixir/ebin/Elixir.Enum.beam", b"ENUM")]);
-        let elixir = EmbeddedOtp::from_zip_bytes_with_root(blob, EMBEDDED_ELIXIR_ROOT);
+        let elixir = EmbeddedArchive::from_zip_bytes(blob, EMBEDDED_ELIXIR_ROOT);
         assert_eq!(elixir.root(), EMBEDDED_ELIXIR_ROOT);
 
         let dir = Path::new(EMBEDDED_ELIXIR_ROOT).join("lib/elixir/ebin");
@@ -477,10 +450,10 @@ mod tests {
 
     #[test]
     fn ptr_eq_identity() {
-        let a = EmbeddedOtp::from_zip_bytes(make_zip(&[]));
+        let a = EmbeddedArchive::from_zip_bytes(make_zip(&[]), EMBEDDED_OTP_ROOT);
         let b = a.clone();
         assert_eq!(a, b, "clone shares the Arc -> equal");
-        let c = EmbeddedOtp::from_zip_bytes(make_zip(&[]));
+        let c = EmbeddedArchive::from_zip_bytes(make_zip(&[]), EMBEDDED_OTP_ROOT);
         assert_ne!(a, c, "distinct allocations compare unequal");
     }
 }

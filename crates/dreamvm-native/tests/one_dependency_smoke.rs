@@ -118,6 +118,9 @@ mod author_surface {
     type NamesDream = Dream;
     type NamesDreamConfig = DreamConfig;
     type NamesBootError = BootError;
+    type NamesApplicationBundle = ApplicationBundle;
+    type NamesEmbeddedApplication = EmbeddedApplication;
+    type NamesApplicationBundleError = ApplicationBundleError;
 
     // C6: the typed BEAM-config surface (the imports' config twin).
     type NamesAppEnvError = AppEnvError;

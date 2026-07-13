@@ -21,8 +21,9 @@
 //!
 //! [`DreamConfig::new`] starts one local scheduler with an empty BEAM code path.
 //! Add OTP-style library directories with [`DreamConfig::erl_libs`] when BEAM
-//! modules need to be loadable. Distribution, EPMD, signal handling, and full
-//! OTP application boot are not installed implicitly.
+//! modules need to be loadable, or install an immutable application payload
+//! with [`DreamConfig::application_bundle`]. Distribution, EPMD, signal
+//! handling, and full OTP application boot are not installed implicitly.
 //!
 //! # Runtime ownership
 //!
@@ -44,6 +45,14 @@ use crate::node::Node;
 use crate::process_tier::DEFAULT_THREAD_CEILING;
 use crate::scheduler_runtime::SchedulerRuntime;
 pub use crate::scheduler_runtime::ShutdownOutcome;
+
+/// An immutable set of already-built OTP applications for one embedded VM.
+pub use dreamvm_code_server::ApplicationBundle;
+/// Validation failure while binding an already-built application archive.
+pub use dreamvm_code_server::ApplicationBundleError;
+/// One validated OTP application archive, ready to add to an
+/// [`ApplicationBundle`].
+pub use dreamvm_code_server::EmbeddedApplication;
 
 /// Process-global guard enforcing the one-`Dream`-per-process rule.
 ///
@@ -101,6 +110,8 @@ pub struct DreamConfig {
     /// `:`-separated OTP-style LIBRARY dirs (the `ERL_LIBS` rule). `None` (the
     /// default) means an empty code path: no BEAM module is resolvable at all.
     erl_libs: Option<String>,
+    /// Immutable applications linked into or supplied by the host.
+    application_bundle: ApplicationBundle,
     /// Explicit overall shutdown deadline. `None` lets the kernel
     /// `shutdown_timeout` environment value win, then falls back to five seconds.
     shutdown_timeout: Option<Duration>,
@@ -117,6 +128,7 @@ impl DreamConfig {
             tokio_handle: None,
             thread_ceiling: DEFAULT_THREAD_CEILING,
             erl_libs: None,
+            application_bundle: ApplicationBundle::empty(),
             shutdown_timeout: None,
         }
     }
@@ -150,6 +162,20 @@ impl DreamConfig {
     /// Code becomes reachable, not started.
     pub fn erl_libs(mut self, erl_libs: impl Into<String>) -> Self {
         self.erl_libs = Some(erl_libs.into());
+        self
+    }
+
+    /// Install immutable OTP application code and resources in this VM.
+    ///
+    /// Build an [`EmbeddedApplication`] from the generated archive bytes, add
+    /// it to an [`ApplicationBundle`], and pass that bundle here. The same
+    /// handle shape is consumed by generated CLI applications. It is owned by
+    /// this configuration and copied into the VM's code path without
+    /// process-global registration.
+    /// This makes modules and `.app`/`priv` files reachable; it does not start
+    /// the OTP application controller or application callbacks.
+    pub fn application_bundle(mut self, bundle: ApplicationBundle) -> Self {
+        self.application_bundle = bundle;
         self
     }
 
@@ -249,8 +275,10 @@ impl Dream {
         // `Send` (SchedulerRuntime already moves it onto its drive thread), so it
         // returns across the join.
         let erl_libs = config.erl_libs.clone();
+        let application_bundle = config.application_bundle.clone();
         let mut scheduler = std::thread::spawn(move || {
             let mut vm = dreamvm::Vm::new();
+            let mut code_path = dreamvm_code_server::CodePath::new();
             if let Some(erl_libs) = erl_libs {
                 // The code server owns the ERL_LIBS rule: each library dir's
                 // `<app>/ebin` children. Do not fork that lookup here.
@@ -258,7 +286,11 @@ impl Dream {
                     erl_libs: Some(erl_libs),
                     ..Default::default()
                 };
-                vm.configure_code_path(dreamvm_code_server::CodePath::from_sources(&sources));
+                code_path = dreamvm_code_server::CodePath::from_sources(&sources);
+            }
+            application_bundle.install(&mut code_path);
+            if !code_path.is_empty() {
+                vm.configure_code_path(code_path);
             }
             vm.build_persistent_scheduler()
         })

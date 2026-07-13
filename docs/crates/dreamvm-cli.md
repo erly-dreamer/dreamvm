@@ -52,7 +52,7 @@ In addition, when the binary is invoked under an OTP-shim name
 symlink), `argv[0]`-aware dispatch bypasses clap. Pure `erl` feeds the
 entire argv into the daemon's OTP-flag parser; the launchers prepend their
 OTP-compatible fixed flag prefixes and then route through the same
-`run_as_erl` path.
+bundle-aware OTP-tool launcher.
 
 This crate is the CLI skin over the `dreamvm` library and the runtime
 crates (`dreamvm-sched`, `dreamvm-node`, `dreamvm-config`); it owns the
@@ -69,8 +69,8 @@ surface is still future work.
 ## Scope
 
 - **Library + binary targets:** the crate builds a `dreamvm_cli` library
-  (exposing `run()`, `register_build_info`, and the re-exported
-  `BuildInfo`/`NativeCrate`) plus a three-line `dreamvm` binary shim over
+  (exposing `run()`, `run_with_bundle()`, `register_build_info`, and the
+  re-exported application/build-info types) plus a three-line `dreamvm` binary shim over
   `run()`. The lib is the seam a `dreamvm build`-generated bin crate
   delegates to (E1 assembly, ADR 0032). The crate package name stays
   `dreamvm-cli` (ADR 0006); only the `[[bin]] name` is `dreamvm`.
@@ -534,8 +534,8 @@ surface is still future work.
   without a subcommand prefix.
 
   Launcher chain:
-  - `erl` -- pure pass-through shim (`OTP_SHIM_NAMES`); routes entire argv
-    to `daemon_cmd::run_as_erl`.
+  - `erl` -- pure pass-through shim (`OTP_SHIM_NAMES`); routes the entire argv
+    and this invocation's application bundle to the internal OTP-tool launcher.
   - `erlc` -- dedicated launcher (`erlc_erl_flags`): prepends `-noinput
     -mode minimal -boot no_dot_erlang -s erl_compile compile_cmdline -extra`.
   - `escript` -- dedicated launcher (`escript_erl_flags`): prepends
@@ -593,9 +593,9 @@ surface is still future work.
   development use.  The `cargo xtask install` path copies them into the
   FHS layout under `~/.local/share/dream/<vsn>/bin/`.
 
-  **CB-4f support-class discovery.** All compat launchers route through
-  `daemon_cmd::run_as_erl_tool(<tool>, Flags)` after their fixed OTP prefix is
-  assembled. The named entry point validates the expanded pre-`-extra` flag
+  **CB-4f support-class discovery.** All compat launchers route through the
+  internal bundle-aware OTP-tool launcher after their fixed OTP prefix is
+  assembled. That entry point validates the expanded pre-`-extra` flag
   stream before boot: supported flags continue, passthrough flags remain
   visible to boot / `init:get_argument/1`, and recognised unsupported OTP
   launcher flags fail with `dream: <tool>: flag '<flag>' not yet supported`.
@@ -701,12 +701,15 @@ surface is still future work.
 
 - **`dreamvm build [--manifest FILE] [--eject DIR]` (v0.8 E1).** The thin
   native-assembly generator (ADR 0032, `docs/rust-interop/07-assembly.md`).
-  Reads a `dream.build.toml` manifest (a strict `[native] crates` list),
+  Reads a `dream.build.toml` manifest (a strict `[native] crates` list and an
+  optional single `[application]` with explicit name, version, and already-built
+  application path),
   refuses `panic = "abort"`, emits a thin bin crate (one `use <crate> as _;`
   link line per entry around `dreamvm_cli::run()`, plus a `Cargo.toml`
   pinning `dreamvm-cli` exact, preserving registry/git entries, and rebasing
   local native paths relative to the generated crate), resolves + commits
-  the lockfile, hashes the manifest + lockfile, and stamps
+  the lockfile, hashes the manifest + lockfile + optional canonical application
+  archive, and stamps
   `dreamvm:build_info/0` via a generated `register_build_info` call. Shells
   out to `cargo build --release`; never links cargo. Because the workspace is
   not published yet, distribution builds embed the DREAM + erly compilation
@@ -716,7 +719,16 @@ surface is still future work.
   Cargo workspaces and patches the exact public `dreamvm-native` package to the
   bundled facade until publication. The bundled workspace lock seeds the first
   assembly; a committed `dream.build.lock` seeds later assemblies. Generated
-  application binaries exclude that source bundle and are runtime-only. Exit 2
+  application binaries exclude that source bundle and are runtime-only. An
+  application payload packages sorted `ebin/` and optional `priv/` files with
+  normalized paths/modes and a per-file SHA-256 index; the generated executable
+  serves those files without the source tree or an OTP/Elixir runtime install.
+  Payload identity is checked against `ebin/<name>.app`; symlinks, malformed
+  paths, duplicate destinations, index mismatches, and bounded-size violations
+  fail the build or runtime validation. Container normalization does not rewrite
+  payload internals such as BEAM compile-info paths; producers must compile
+  reproducibly. Assembly makes the application loadable
+  but does not automatically start it. Exit 2
   for a manifest/usage error, 5 for a build or
   missing-packaging-prerequisite failure. Lives in `build_cmd`. After a
   successful build it runs the E6

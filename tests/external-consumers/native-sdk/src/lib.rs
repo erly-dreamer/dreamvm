@@ -1,5 +1,15 @@
 use sdk::prelude::*;
 
+/// Configure an application archive using only the one-dependency SDK facade.
+/// The bytes are the canonical archive emitted by DREAM's assembly tooling.
+pub fn configure_application_bundle(
+    bytes: &'static [u8],
+) -> Result<DreamConfig, ApplicationBundleError> {
+    let application = EmbeddedApplication::from_zip_bytes("consumer", "1.0.0", bytes)?;
+    let bundle = ApplicationBundle::new([application])?;
+    Ok(DreamConfig::new().application_bundle(bundle))
+}
+
 #[derive(Clone, Debug, Decode, Encode, Request)]
 #[term(tuple)]
 #[reply(Pong)]

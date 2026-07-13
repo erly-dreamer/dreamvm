@@ -126,7 +126,10 @@ dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-ir = { path = "../dreamvm-ir" }
 dreamvm-error = { path = "../dreamvm-error" }
+dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-mailbox = { path = "../dreamvm-mailbox" }
+sha2 = { workspace = true }
+zip = { workspace = true }
 # The process-home typestate contract: home-specific builders must stay absent
 # from specs for other homes.
 trybuild = { workspace = true }

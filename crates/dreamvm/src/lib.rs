@@ -730,7 +730,7 @@ impl Vm {
         // already-registered modules only -- preserving the prior behaviour.
         //
         // Transfer the whole `CodePath`, not just its directory list: an embedded
-        // OTP set (the in-memory stdlib blob registered via `set_embedded_otp`)
+        // OTP set (the in-memory stdlib blob registered as an embedded archive)
         // is the *byte source* for its virtual `<EMBEDDED_OTP_ROOT>/lib/*/ebin`
         // dirs. Copying only `get_path()` left those dirs on the scheduler with
         // no archive behind them, so callee auto-load found the virtual dir but

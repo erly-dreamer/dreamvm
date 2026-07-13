@@ -72,6 +72,10 @@ cooperate through the fiber receive, sleep, send, and call operations.
   with `DreamConfig::tokio_handle`.
 - `DreamConfig::erl_libs` adds OTP-style library roots to the lazy-load code
   path. It makes modules reachable; it does not start OTP applications.
+- `DreamConfig::application_bundle` installs the same immutable, validated
+  application payload handle used by generated CLI binaries. Its virtual
+  `ebin` path and `priv` files are available to lazy loading without
+  process-global bundle state; it likewise does not start the application.
 - `DreamConfig::thread_ceiling` bounds concurrent thread-home processes.
 - `SchedulerRuntime` is the lower-level wrapper for callers that already have a
   seeded `Scheduler`.
@@ -229,6 +233,10 @@ whether their command was accepted by a live task. `PgHostEvents` and
   script, or automatic OTP application startup. Only one `Dream` may be live
   in a process. `Dream::stop` drains registered application masters under a
   deadline, joins the scheduler, and releases a DREAM-owned runtime.
+- Application-bundle construction eagerly validates and hashes a bounded
+  archive (at most 16,384 entries, 1 MiB for the `.app`, 128 MiB for any other
+  entry, and 512 MiB total uncompressed); ordinary module and resource reads
+  remain lazy afterward.
 - `Node::*_blocking` methods must run off Tokio worker threads.
   `eval_blocking` and `call_blocking` have no caller timeout;
   `multi_call_blocking` uses one shared deadline. Blocking call and multi-call

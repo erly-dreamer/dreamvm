@@ -48,6 +48,7 @@ use std::process::ExitCode;
 // Build-info stamping, re-exported so a `dreamvm build`-generated bin crate
 // depends only on `dreamvm-cli` (not `dreamvm-resources` directly) to record
 // its provenance before `run()`. See `build_cmd` + `docs/rust-interop/07`.
+pub use dreamvm_code_server::{ApplicationBundle, EmbeddedApplication};
 pub use dreamvm_resources::{BuildInfo, NativeCrate};
 
 /// Stamp the build provenance for `dreamvm:build_info/0`.
@@ -78,9 +79,9 @@ pub fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
 ///
 /// When `bin/erl` (or `bin/iex`) is a symlink to `dreamvm-cli`, `argv[0]`
 /// contains `"erl"` or `"iex"` as the basename. These names bypass clap
-/// subcommand parsing and route to `daemon_cmd::run_as_erl`, which feeds the
-/// entire argv into the existing OTP-flag parser the `daemon` subcommand uses
-/// for its `-- ERL_FLAGS...` trailing tokens.
+/// subcommand parsing and route to the bundle-aware OTP launcher, which feeds
+/// the entire argv into the existing OTP-flag parser the `daemon` subcommand
+/// uses for its `-- ERL_FLAGS...` trailing tokens.
 ///
 /// `erl` is the only pure pass-through shim: its argv is OTP-flag-shaped
 /// already, so it routes straight into the OTP-flag parser.
@@ -94,8 +95,7 @@ pub fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
 /// -pa <root>/lib/elixir/ebin -s elixir start_cli -extra` ([`elixir_erl_flags`]);
 /// `iex` is `elixir` in interactive mode (`-user elixir +iex`,
 /// [`iex_erl_flags`]); `mix` is `elixir -S mix <args>` ([`mix_erl_flags`]).
-/// Each dispatches via its flag-assembler -> [`daemon_cmd::run_as_erl`] in
-/// `main`.
+/// Each dispatches via its flag assembler into the same bundle-aware launcher.
 const OTP_SHIM_NAMES: &[&str] = &["erl"];
 
 /// CB-1: assemble the `erl_flags` vector for an `erlc` invocation, consuming
@@ -228,12 +228,12 @@ fn escript_erl_flags(user_args: Vec<String>) -> Vec<String> {
     flags
 }
 
-fn run_as_escript(user_args: Vec<String>) -> ExitCode {
+fn run_as_escript(user_args: Vec<String>, bundle: ApplicationBundle) -> ExitCode {
     if split_escript_args(&user_args).is_none() {
         eprintln!("escript: Missing filename\n");
         return ExitCode::FAILURE;
     }
-    daemon_cmd::run_as_erl_tool("escript", escript_erl_flags(user_args))
+    daemon_cmd::run_as_erl_tool_with_bundle("escript", escript_erl_flags(user_args), bundle)
 }
 
 fn split_escript_args(user_args: &[String]) -> Option<(Vec<String>, String, Vec<String>)> {
@@ -1409,6 +1409,15 @@ enum InspectWhat {
 /// and a `dreamvm_cli::register_build_info` stamp (E1 assembly,
 /// `docs/rust-interop/07-assembly.md`).
 pub fn run() -> ExitCode {
+    run_with_bundle(ApplicationBundle::empty())
+}
+
+/// Run the command-line application with an immutable application payload.
+///
+/// Generated `dreamvm build` executables pass their bundle here by value. The
+/// bundle is installed only into VMs created by this invocation; no
+/// process-global bundle registry is used.
+pub fn run_with_bundle(bundle: ApplicationBundle) -> ExitCode {
     // HOP 11 serving-flip repro instrument: arm the per-ref alias-reply timeline
     // capture if `DREAM_ALIAS_TRACE` is set (a sink path, or any non-path value
     // for stderr). Zero-cost when the env var is absent -- the gate stays a
@@ -1440,52 +1449,65 @@ pub fn run() -> ExitCode {
     // in `daemon_cmd`; we just expose it at the top level when `erl`-invoked.
     // CB-1: `erlc` launcher. When the binary is invoked as `erlc` (a symlink
     // to `dream`, or `dream erlc ...`), assemble OTP's erlc flag prefix and
-    // route the user's compile args through the same `run_as_erl` path the
-    // other shims use. Per ADR 0012 DREAM consumes OTP's `erl_compile.beam` --
-    // it does not reimplement the compiler.
+    // route the user's compile args through the same bundle-aware OTP-tool
+    // launcher the other shims use. Per ADR 0012 DREAM consumes OTP's
+    // `erl_compile.beam` -- it does not reimplement the compiler.
     if let Some(argv0) = std::env::args().next()
         && argv0_basename(&argv0) == "erlc"
     {
         let user_args: Vec<String> = std::env::args().skip(1).collect();
-        return daemon_cmd::run_as_erl_tool("erlc", erlc_erl_flags(user_args));
+        return daemon_cmd::run_as_erl_tool_with_bundle(
+            "erlc",
+            erlc_erl_flags(user_args),
+            bundle.clone(),
+        );
     }
 
     // CB-2: `escript` launcher. When invoked as `escript` (a symlink to
     // `dream`, or `dream escript ...`), assemble OTP's escript flag prefix
     // (`-noshell -boot no_dot_erlang -run escript start -extra <script> ...`)
-    // and route the script name + user args through `run_as_erl`. Per ADR 0012
-    // DREAM consumes OTP's own `escript.beam` -- it does not reimplement the
-    // escript runtime.
+    // and route the script name + user args through the OTP-tool launcher. Per
+    // ADR 0012 DREAM consumes OTP's own `escript.beam` -- it does not
+    // reimplement the escript runtime.
     if let Some(argv0) = std::env::args().next()
         && argv0_basename(&argv0) == "escript"
     {
         let user_args: Vec<String> = std::env::args().skip(1).collect();
-        return run_as_escript(user_args);
+        return run_as_escript(user_args, bundle.clone());
     }
 
     // DT-CT-1: `ct_run` launcher. When invoked as `ct_run` (a symlink to
     // `dream`, or `dream ct_run ...`), assemble OTP's ct_run flag prefix
     // (`-sname ct -s ct_run script_start -s erlang halt <translated flags>`),
-    // apply the `ct_run.c` flag-rename pass, and route through `run_as_erl`. Per
-    // ADR 0012 DREAM consumes OTP's own `ct_run.beam` + the `common_test` app --
-    // it does not reimplement common_test.
+    // apply the `ct_run.c` flag-rename pass, and route through the OTP-tool
+    // launcher. Per ADR 0012 DREAM consumes OTP's own `ct_run.beam` + the
+    // `common_test` app -- it does not reimplement common_test.
     if let Some(argv0) = std::env::args().next()
         && argv0_basename(&argv0) == "ct_run"
     {
         let user_args: Vec<String> = std::env::args().skip(1).collect();
-        return daemon_cmd::run_as_erl_tool("ct_run", ct_run_erl_flags(user_args));
+        return daemon_cmd::run_as_erl_tool_with_bundle(
+            "ct_run",
+            ct_run_erl_flags(user_args),
+            bundle.clone(),
+        );
     }
 
     // DT-1: `dialyzer` launcher. When invoked as `dialyzer` (a symlink to
     // `dream`, or `dream dialyzer ...`), assemble OTP's dialyzer flag prefix
     // (`-noinput -boot no_dot_erlang -run dialyzer plain_cl -extra <args>`) and
-    // route the user's args through `run_as_erl`. Per ADR 0012 DREAM consumes
-    // OTP's own `dialyzer.beam` -- it does not reimplement the analyzer.
+    // route the user's args through the OTP-tool launcher. Per ADR 0012 DREAM
+    // consumes OTP's own `dialyzer.beam` -- it does not reimplement the
+    // analyzer.
     if let Some(argv0) = std::env::args().next()
         && argv0_basename(&argv0) == "dialyzer"
     {
         let user_args: Vec<String> = std::env::args().skip(1).collect();
-        return daemon_cmd::run_as_erl_tool("dialyzer", dialyzer_erl_flags(user_args));
+        return daemon_cmd::run_as_erl_tool_with_bundle(
+            "dialyzer",
+            dialyzer_erl_flags(user_args),
+            bundle.clone(),
+        );
     }
 
     // DT-1: `typer` launcher. Same shape as dialyzer, invoking `typer:start/0`.
@@ -1493,19 +1515,27 @@ pub fn run() -> ExitCode {
         && argv0_basename(&argv0) == "typer"
     {
         let user_args: Vec<String> = std::env::args().skip(1).collect();
-        return daemon_cmd::run_as_erl_tool("typer", typer_erl_flags(user_args));
+        return daemon_cmd::run_as_erl_tool_with_bundle(
+            "typer",
+            typer_erl_flags(user_args),
+            bundle.clone(),
+        );
     }
 
     // CB-3: `elixir` launcher. When invoked as `elixir` (a symlink to `dream`,
     // or `dream elixir ...`), assemble Elixir's flag prefix (`-noshell
     // -elixir_root <root>/lib -pa <root>/lib/elixir/ebin -s elixir start_cli
-    // -extra <args>`) and route through `run_as_erl`, consuming Elixir's own
-    // `.beam` set (ADR 0012).
+    // -extra <args>`) and route through the OTP-tool launcher, consuming
+    // Elixir's own `.beam` set (ADR 0012).
     if let Some(argv0) = std::env::args().next()
         && argv0_basename(&argv0) == "elixir"
     {
         let user_args: Vec<String> = std::env::args().skip(1).collect();
-        return daemon_cmd::run_as_erl_tool("elixir", elixir_erl_flags(user_args));
+        return daemon_cmd::run_as_erl_tool_with_bundle(
+            "elixir",
+            elixir_erl_flags(user_args),
+            bundle.clone(),
+        );
     }
 
     // CB-3: `elixirc` launcher. The batch-compiler variant of `elixir`
@@ -1514,7 +1544,11 @@ pub fn run() -> ExitCode {
         && argv0_basename(&argv0) == "elixirc"
     {
         let user_args: Vec<String> = std::env::args().skip(1).collect();
-        return daemon_cmd::run_as_erl_tool("elixirc", elixirc_erl_flags(user_args));
+        return daemon_cmd::run_as_erl_tool_with_bundle(
+            "elixirc",
+            elixirc_erl_flags(user_args),
+            bundle.clone(),
+        );
     }
 
     // CB-3: `iex` launcher. The interactive-shell variant of `elixir`
@@ -1523,7 +1557,11 @@ pub fn run() -> ExitCode {
         && argv0_basename(&argv0) == "iex"
     {
         let user_args: Vec<String> = std::env::args().skip(1).collect();
-        return daemon_cmd::run_as_erl_tool("iex", iex_erl_flags(user_args));
+        return daemon_cmd::run_as_erl_tool_with_bundle(
+            "iex",
+            iex_erl_flags(user_args),
+            bundle.clone(),
+        );
     }
 
     // CB-3: `mix` launcher. Equivalent to `elixir -S mix <args>`: the `-S`
@@ -1533,7 +1571,11 @@ pub fn run() -> ExitCode {
         && argv0_basename(&argv0) == "mix"
     {
         let user_args: Vec<String> = std::env::args().skip(1).collect();
-        return daemon_cmd::run_as_erl_tool("mix", mix_erl_flags(user_args));
+        return daemon_cmd::run_as_erl_tool_with_bundle(
+            "mix",
+            mix_erl_flags(user_args),
+            bundle.clone(),
+        );
     }
 
     if is_otp_shim_invocation() {
@@ -1551,7 +1593,7 @@ pub fn run() -> ExitCode {
         }
         // Skip argv[0]; everything else is OTP-style flags.
         let erl_flags: Vec<String> = std::env::args().skip(1).collect();
-        return daemon_cmd::run_as_erl(erl_flags);
+        return daemon_cmd::run_as_erl_tool_with_bundle("erl", erl_flags, bundle.clone());
     }
 
     // PEER-1: `peer:start(#{connection => standard_io})` self-spawn. OTP's
@@ -1560,12 +1602,13 @@ pub fn run() -> ExitCode {
     // installs peer's stdio control user. The child argv has no clap subcommand
     // token, so without this it falls into clap parsing and exits with a usage
     // error -- the child never writes `{started, node()}` back and `peer:start`
-    // times out. Route it through the same OTP-flag parser the `erl` shim uses.
+    // times out. Route it through the same bundle-aware OTP-flag parser the
+    // `erl` shim uses, so the child sees the composed executable's application.
     // See `is_peer_self_spawn` for why the gate is inert for daemon/ct_run.
     {
         let args: Vec<String> = std::env::args().skip(1).collect();
         if is_peer_self_spawn(&args) {
-            return daemon_cmd::run_as_erl(args);
+            return daemon_cmd::run_as_erl_tool_with_bundle("erl", args, bundle.clone());
         }
     }
 
@@ -1579,10 +1622,21 @@ pub fn run() -> ExitCode {
             pz,
             config,
             log_level,
-        } => cmd_run(beam_file, &mfa, &args, pa, pz, config, log_level),
+        } => cmd_run(
+            beam_file,
+            &mfa,
+            &args,
+            RunCodeSources {
+                pa,
+                pz,
+                bundle: bundle.clone(),
+            },
+            config,
+            log_level,
+        ),
         Command::Inspect { what } => cmd_inspect(what),
         Command::Crashdump(args) => crashdump_cmd::run(&args.file),
-        Command::Daemon(args) => daemon_cmd::run(args),
+        Command::Daemon(args) => daemon_cmd::run_with_bundle(args, bundle.clone()),
         Command::Cluster(args) => cluster_cmd::run(args),
         Command::Doctor(args) => doctor_cmd::run(args),
         Command::Erl(mut args) => {
@@ -1598,7 +1652,8 @@ pub fn run() -> ExitCode {
             // KA-5: a scripted `dream erl -noshell -eval Expr` (or `-run`/`-s`)
             // must boot the real `application_controller`, exactly as OTP's
             // `erl` does via its default `.boot` script. The basename-`erl`
-            // launcher (`run_as_erl_tool`) already injects `-boot no_dot_erlang`
+            // bundle-aware OTP-tool launcher already injects
+            // `-boot no_dot_erlang`
             // for these; the `dream erl` subcommand bypassed that path and ran
             // with no boot, so the AC never started and the script wedged on
             // `gen_server:call(application_controller, ...)` -> `{noproc, ...}`.
@@ -1644,24 +1699,45 @@ pub fn run() -> ExitCode {
             // (the REPL, or an `-eval` result), never the `dreamvm daemon: ...`
             // boot notes. Shell mode already demotes them via SHELL_MODE, but a
             // `-noshell` run (shell=false) must too -- otherwise the banner +
-            // boot notes leak onto the `-eval` stdout contract. `run_as_erl_tool`
-            // sets this for the other launchers; the `erl` arm bypasses it.
+            // boot notes leak onto the `-eval` stdout contract. The OTP-tool
+            // launcher sets this for the other launchers; the `erl` arm
+            // bypasses it.
             daemon_cmd::mark_quiet_launcher();
-            daemon_cmd::run(args)
+            daemon_cmd::run_with_bundle(args, bundle)
         }
-        Command::Erlc { args } => daemon_cmd::run_as_erl_tool("erlc", erlc_erl_flags(args)),
-        Command::Escript { args } => run_as_escript(args),
-        Command::CtRun { args } => daemon_cmd::run_as_erl_tool("ct_run", ct_run_erl_flags(args)),
-        Command::Dialyzer { args } => {
-            daemon_cmd::run_as_erl_tool("dialyzer", dialyzer_erl_flags(args))
+        Command::Erlc { args } => {
+            daemon_cmd::run_as_erl_tool_with_bundle("erlc", erlc_erl_flags(args), bundle.clone())
         }
-        Command::Typer { args } => daemon_cmd::run_as_erl_tool("typer", typer_erl_flags(args)),
-        Command::Elixir { args } => daemon_cmd::run_as_erl_tool("elixir", elixir_erl_flags(args)),
-        Command::Elixirc { args } => {
-            daemon_cmd::run_as_erl_tool("elixirc", elixirc_erl_flags(args))
+        Command::Escript { args } => run_as_escript(args, bundle.clone()),
+        Command::CtRun { args } => daemon_cmd::run_as_erl_tool_with_bundle(
+            "ct_run",
+            ct_run_erl_flags(args),
+            bundle.clone(),
+        ),
+        Command::Dialyzer { args } => daemon_cmd::run_as_erl_tool_with_bundle(
+            "dialyzer",
+            dialyzer_erl_flags(args),
+            bundle.clone(),
+        ),
+        Command::Typer { args } => {
+            daemon_cmd::run_as_erl_tool_with_bundle("typer", typer_erl_flags(args), bundle.clone())
         }
-        Command::Iex { args } => daemon_cmd::run_as_erl_tool("iex", iex_erl_flags(args)),
-        Command::Mix { args } => daemon_cmd::run_as_erl_tool("mix", mix_erl_flags(args)),
+        Command::Elixir { args } => daemon_cmd::run_as_erl_tool_with_bundle(
+            "elixir",
+            elixir_erl_flags(args),
+            bundle.clone(),
+        ),
+        Command::Elixirc { args } => daemon_cmd::run_as_erl_tool_with_bundle(
+            "elixirc",
+            elixirc_erl_flags(args),
+            bundle.clone(),
+        ),
+        Command::Iex { args } => {
+            daemon_cmd::run_as_erl_tool_with_bundle("iex", iex_erl_flags(args), bundle.clone())
+        }
+        Command::Mix { args } => {
+            daemon_cmd::run_as_erl_tool_with_bundle("mix", mix_erl_flags(args), bundle.clone())
+        }
         Command::Link(args) => link_cmd::run(&args),
         Command::Build(args) => build_cmd::run(args),
         Command::Lint(args) => lint_cmd::run(args),
@@ -1973,12 +2049,17 @@ fn resolve_run_target(arg: &Path, path: &dreamvm_code_server::CodePath) -> Optio
     path.which(&atom)
 }
 
+struct RunCodeSources {
+    pa: Vec<PathBuf>,
+    pz: Vec<PathBuf>,
+    bundle: ApplicationBundle,
+}
+
 fn cmd_run(
     beam_file: PathBuf,
     mfa: &str,
     raw_args: &[String],
-    pa: Vec<PathBuf>,
-    pz: Vec<PathBuf>,
+    code_sources: RunCodeSources,
     config: Option<PathBuf>,
     log_level: Option<String>,
 ) -> ExitCode {
@@ -2051,7 +2132,15 @@ fn cmd_run(
     // 4. Resolve the target to a concrete .beam file: an explicit path if it
     //    exists, otherwise a module name looked up on the code search path
     //    (`-pa` / `-pz` / `ERL_LIBS`), the way `erl` resolves modules.
-    let mut code_path = build_code_path(pa, pz, vm_config.code_paths.clone());
+    let mut code_path = build_code_path(
+        code_sources.pa,
+        code_sources.pz,
+        vm_config.code_paths.clone(),
+    );
+
+    // Explicit user paths retain precedence. Bundled application ebins follow
+    // them and precede the embedded OTP runtime appended below.
+    code_sources.bundle.install(&mut code_path);
 
     // Auto-discover the OTP stdlib/kernel `ebin` dirs and append them to the
     // default code path so a pure-Erlang stdlib call (`lists:foldl/3`,
@@ -2087,7 +2176,24 @@ fn cmd_run(
         vm.configure_logging(vm_config.logging.ring_capacity, threshold);
     }
 
-    if let Err(e) = vm.load(&resolved) {
+    let load_result = if resolved.is_file() {
+        vm.load(&resolved)
+    } else {
+        let module_name = beam_file
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default();
+        let module = erly_symbols::Atom::from_utf8(module_name.as_bytes())
+            .expect("resolved module name is a valid atom");
+        match code_path.read_module_bytes(&module) {
+            Some(bytes) => vm.load_bytes(&bytes),
+            None => {
+                eprintln!("error: bundled module {module_name:?} disappeared during load");
+                return ExitCode::from(EXIT_LOAD_ERROR);
+            }
+        }
+    };
+    if let Err(e) = load_result {
         eprintln!("error: load failed for {}: {e}", resolved.display());
         return ExitCode::from(EXIT_LOAD_ERROR);
     }

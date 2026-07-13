@@ -22,6 +22,7 @@ erly-boot-script = { workspace = true }
 erly-config = { workspace = true }
 erly-app-resource = { workspace = true }
 thiserror = { workspace = true }
+sha2 = { workspace = true }
 tracing = { workspace = true }
 # Async file I/O for non-blocking module loading (G3 Item 1).
 # tokio is an allowed dep at layer 7 per ADR 0002 (the sans-io discipline

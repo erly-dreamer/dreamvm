@@ -1655,6 +1655,7 @@ dependencies = [
  "erly-etf",
  "erly-symbols",
  "serde",
+ "sha2",
  "tempfile",
  "thiserror",
  "tokio",
@@ -1824,6 +1825,7 @@ dependencies = [
  "dreamvm-rust-process",
  "dreamvm-sched",
  "dreamvm-term",
+ "dreamvm-test-fixtures",
  "erly-code-host-core",
  "erly-erpc-host-tokio",
  "erly-etf",
@@ -1838,11 +1840,13 @@ dependencies = [
  "erly-symbols",
  "futures-util",
  "inventory",
+ "sha2",
  "tempfile",
  "thiserror",
  "tokio",
  "tracing",
  "trybuild",
+ "zip",
 ]
 
 [[package]]

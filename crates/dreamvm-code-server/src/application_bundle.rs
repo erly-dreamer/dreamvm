@@ -1,0 +1,721 @@
+//! Immutable OTP application payloads linked into a DREAM executable.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Cursor, Read};
+use std::path::{Component, Path};
+use std::sync::Arc;
+
+use erly_app_resource::Vsn;
+use sha2::{Digest, Sha256};
+
+use crate::{EmbeddedArchive, parse_app_resource};
+
+/// The marker stored at the start of every assembled application index.
+pub const APPLICATION_INDEX_HEADER: &str = "DREAM_APPLICATION_BUNDLE_V1";
+
+/// The normalized mode currently supported for application payload files.
+pub const APPLICATION_FILE_MODE: u32 = 0o644;
+
+/// Maximum ZIP entries, including the generated `.dreamvm/index`.
+pub const MAX_APPLICATION_FILES: usize = 16_384;
+/// Maximum uncompressed bytes in one archive entry.
+pub const MAX_APPLICATION_FILE_BYTES: u64 = 128 * 1024 * 1024;
+/// Maximum aggregate uncompressed bytes across all archive entries.
+pub const MAX_APPLICATION_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum uncompressed bytes in the application's `.app` resource.
+pub const MAX_APP_RESOURCE_BYTES: usize = 1024 * 1024;
+
+/// One immutable OTP application carried by an executable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmbeddedApplication {
+    name: Arc<str>,
+    version: Arc<str>,
+    archive: EmbeddedArchive,
+}
+
+/// A malformed assembled application payload.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ApplicationBundleError {
+    /// The application name or version cannot safely form a virtual path.
+    #[error("invalid embedded application identity {name:?} version {version:?}")]
+    InvalidIdentity {
+        /// Application atom name.
+        name: String,
+        /// Application version.
+        version: String,
+    },
+    /// The ZIP container is malformed.
+    #[error("invalid embedded application archive: {0}")]
+    InvalidArchive(String),
+    /// An archive entry is not a normalized relative path.
+    #[error("invalid embedded application path {0:?}")]
+    InvalidPath(String),
+    /// Two ZIP entries name the same destination.
+    #[error("duplicate embedded application path {0:?}")]
+    DuplicatePath(String),
+    /// The archive has no generated index.
+    #[error("embedded application archive has no .dreamvm/index")]
+    MissingIndex,
+    /// The generated index is malformed or non-canonical.
+    #[error("invalid embedded application index: {0}")]
+    InvalidIndex(String),
+    /// Manifest, index, and `.app` identity do not agree.
+    #[error("embedded application identity mismatch: {0}")]
+    IdentityMismatch(String),
+    /// An indexed payload is absent, unexpected, or has different metadata.
+    #[error("embedded application payload mismatch for {path:?}: {reason}")]
+    PayloadMismatch {
+        /// Normalized relative path.
+        path: String,
+        /// Mismatch description.
+        reason: String,
+    },
+    /// The `.app` resource is malformed.
+    #[error("invalid embedded application resource: {0}")]
+    InvalidAppResource(String),
+    /// An application name appears more than once in a bundle.
+    #[error("embedded application {0} appears more than once")]
+    DuplicateApplication(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IndexedFile {
+    size: u64,
+    mode: u32,
+    sha256: String,
+}
+
+#[derive(Debug)]
+struct ArchiveFile {
+    bytes: Vec<u8>,
+    mode: u32,
+}
+
+impl EmbeddedApplication {
+    /// Validate and bind one generated application archive.
+    ///
+    /// Every payload is checked against the canonical index before the handle
+    /// can be installed. The manifest identity, index identity, and parsed
+    /// `ebin/<name>.app` name/version must agree.
+    pub fn from_zip_bytes(
+        name: impl Into<String>,
+        version: impl Into<String>,
+        bytes: impl Into<std::borrow::Cow<'static, [u8]>>,
+    ) -> Result<Self, ApplicationBundleError> {
+        let name = name.into();
+        let version = version.into();
+        if !valid_identity_part(&name) || !valid_identity_part(&version) {
+            return Err(ApplicationBundleError::InvalidIdentity { name, version });
+        }
+        let bytes = bytes.into();
+        validate_archive(&name, &version, bytes.as_ref())?;
+
+        let root: Arc<str> = format!("/__dream_embedded_app__/{name}-{version}").into();
+        Ok(Self {
+            name: name.into(),
+            version: version.into(),
+            archive: EmbeddedArchive::from_zip_bytes(bytes, root),
+        })
+    }
+
+    /// The OTP application name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The application version verified against its `.app` resource.
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    /// The synthetic immutable application root.
+    pub fn root(&self) -> &str {
+        self.archive.root()
+    }
+
+    /// The application's virtual `ebin` directory.
+    pub fn ebin_dir(&self) -> std::path::PathBuf {
+        Path::new(self.root()).join("ebin")
+    }
+}
+
+fn validate_archive(
+    expected_name: &str,
+    expected_version: &str,
+    bytes: &[u8],
+) -> Result<(), ApplicationBundleError> {
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes))
+        .map_err(|error| ApplicationBundleError::InvalidArchive(error.to_string()))?;
+    if zip.len() > MAX_APPLICATION_FILES {
+        return Err(ApplicationBundleError::InvalidArchive(format!(
+            "{} entries exceeds the {MAX_APPLICATION_FILES} entry limit",
+            zip.len()
+        )));
+    }
+    let mut files = BTreeMap::new();
+    let mut declared_total_bytes = 0_u64;
+    let mut inflated_total_bytes = 0_u64;
+    let app_path = format!("ebin/{expected_name}.app");
+    for position in 0..zip.len() {
+        let mut entry = zip
+            .by_index(position)
+            .map_err(|error| ApplicationBundleError::InvalidArchive(error.to_string()))?;
+        let path = entry.name().to_string();
+        validate_relative_path(&path)?;
+        let unix_mode = entry.unix_mode().unwrap_or(0);
+        if unix_mode & 0o170000 != 0o100000 {
+            return Err(ApplicationBundleError::InvalidArchive(format!(
+                "entry {path:?} is not a regular file"
+            )));
+        }
+        if entry.size() > MAX_APPLICATION_FILE_BYTES {
+            return Err(ApplicationBundleError::InvalidArchive(format!(
+                "entry {path:?} exceeds the {MAX_APPLICATION_FILE_BYTES} byte limit"
+            )));
+        }
+        if path == app_path && entry.size() > MAX_APP_RESOURCE_BYTES as u64 {
+            return Err(ApplicationBundleError::InvalidAppResource(format!(
+                "resource is {} bytes; limit is {MAX_APP_RESOURCE_BYTES} bytes",
+                entry.size()
+            )));
+        }
+        declared_total_bytes = declared_total_bytes
+            .checked_add(entry.size())
+            .ok_or_else(|| {
+                ApplicationBundleError::InvalidArchive("total entry size overflow".to_string())
+            })?;
+        if declared_total_bytes > MAX_APPLICATION_TOTAL_BYTES {
+            return Err(ApplicationBundleError::InvalidArchive(format!(
+                "payload exceeds the {MAX_APPLICATION_TOTAL_BYTES} byte limit"
+            )));
+        }
+        let mode = unix_mode & 0o777;
+        let read_limit = if path == app_path {
+            MAX_APP_RESOURCE_BYTES as u64
+        } else {
+            MAX_APPLICATION_FILE_BYTES
+        };
+        let mut payload = Vec::with_capacity(entry.size() as usize);
+        (&mut entry)
+            .take(read_limit + 1)
+            .read_to_end(&mut payload)
+            .map_err(|error| ApplicationBundleError::InvalidArchive(error.to_string()))?;
+        if payload.len() as u64 > read_limit {
+            if path == app_path {
+                return Err(ApplicationBundleError::InvalidAppResource(format!(
+                    "resource expands beyond the {MAX_APP_RESOURCE_BYTES} byte limit"
+                )));
+            }
+            return Err(ApplicationBundleError::InvalidArchive(format!(
+                "entry {path:?} expands beyond the file-size limit"
+            )));
+        }
+        inflated_total_bytes = inflated_total_bytes
+            .checked_add(payload.len() as u64)
+            .ok_or_else(|| {
+                ApplicationBundleError::InvalidArchive("inflated payload size overflow".to_string())
+            })?;
+        if inflated_total_bytes > MAX_APPLICATION_TOTAL_BYTES {
+            return Err(ApplicationBundleError::InvalidArchive(format!(
+                "inflated payload exceeds the {MAX_APPLICATION_TOTAL_BYTES} byte limit"
+            )));
+        }
+        if files
+            .insert(
+                path.clone(),
+                ArchiveFile {
+                    bytes: payload,
+                    mode,
+                },
+            )
+            .is_some()
+        {
+            return Err(ApplicationBundleError::DuplicatePath(path));
+        }
+    }
+
+    let index_bytes = files
+        .remove(".dreamvm/index")
+        .ok_or(ApplicationBundleError::MissingIndex)?;
+    if index_bytes.mode != APPLICATION_FILE_MODE {
+        return Err(ApplicationBundleError::InvalidIndex(format!(
+            ".dreamvm/index mode {:o} is not the required {:o}",
+            index_bytes.mode, APPLICATION_FILE_MODE
+        )));
+    }
+    let index = std::str::from_utf8(&index_bytes.bytes)
+        .map_err(|error| ApplicationBundleError::InvalidIndex(error.to_string()))?;
+    let indexed = parse_index(expected_name, expected_version, index)?;
+
+    let mut app_resource = None;
+
+    for (path, expected) in &indexed {
+        let actual = files
+            .remove(path)
+            .ok_or_else(|| ApplicationBundleError::PayloadMismatch {
+                path: path.clone(),
+                reason: "indexed file is absent".to_string(),
+            })?;
+        if actual.bytes.len() as u64 != expected.size {
+            return Err(ApplicationBundleError::PayloadMismatch {
+                path: path.clone(),
+                reason: format!("size {} != {}", actual.bytes.len(), expected.size),
+            });
+        }
+        if actual.mode != expected.mode {
+            return Err(ApplicationBundleError::PayloadMismatch {
+                path: path.clone(),
+                reason: format!("mode {:o} != {:o}", actual.mode, expected.mode),
+            });
+        }
+        let digest = sha256_hex(&actual.bytes);
+        if digest != expected.sha256 {
+            return Err(ApplicationBundleError::PayloadMismatch {
+                path: path.clone(),
+                reason: "SHA-256 digest differs".to_string(),
+            });
+        }
+        if path == &app_path {
+            app_resource = Some(actual.bytes);
+        }
+    }
+    if let Some((path, _)) = files.into_iter().next() {
+        return Err(ApplicationBundleError::PayloadMismatch {
+            path,
+            reason: "archive file is not indexed".to_string(),
+        });
+    }
+
+    let app = app_resource.ok_or_else(|| ApplicationBundleError::PayloadMismatch {
+        path: app_path,
+        reason: "required application resource is absent".to_string(),
+    })?;
+    if app.len() > MAX_APP_RESOURCE_BYTES {
+        return Err(ApplicationBundleError::InvalidAppResource(format!(
+            "resource exceeds the {MAX_APP_RESOURCE_BYTES} byte limit"
+        )));
+    }
+    let resource = parse_app_resource(&app)
+        .map_err(|error| ApplicationBundleError::InvalidAppResource(error.to_string()))?;
+
+    if resource.name.as_str() != expected_name {
+        return Err(ApplicationBundleError::IdentityMismatch(format!(
+            "manifest/index name {expected_name:?}, .app name {:?}",
+            resource.name.as_str()
+        )));
+    }
+    match resource.vsn {
+        Some(Vsn::Literal(ref actual)) if actual == expected_version => {}
+        Some(Vsn::Literal(actual)) => {
+            return Err(ApplicationBundleError::IdentityMismatch(format!(
+                "manifest/index version {expected_version:?}, .app version {actual:?}"
+            )));
+        }
+        _ => {
+            return Err(ApplicationBundleError::IdentityMismatch(
+                ".app must contain a literal version".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_relative_path(path: &str) -> Result<(), ApplicationBundleError> {
+    if path.is_empty()
+        || path.contains('\\')
+        || path.starts_with('/')
+        || path.ends_with('/')
+        || path
+            .split('/')
+            .any(|component| component.is_empty() || component == "." || component == "..")
+    {
+        return Err(ApplicationBundleError::InvalidPath(path.to_string()));
+    }
+    let parsed = Path::new(path);
+    if parsed.components().any(|component| {
+        !matches!(component, Component::Normal(_))
+            || component.as_os_str().is_empty()
+            || component.as_os_str() == "."
+            || component.as_os_str() == ".."
+    }) {
+        return Err(ApplicationBundleError::InvalidPath(path.to_string()));
+    }
+    Ok(())
+}
+
+fn parse_index(
+    expected_name: &str,
+    expected_version: &str,
+    index: &str,
+) -> Result<BTreeMap<String, IndexedFile>, ApplicationBundleError> {
+    if !index.ends_with('\n') {
+        return Err(ApplicationBundleError::InvalidIndex(
+            "index must end with a newline".to_string(),
+        ));
+    }
+    let mut lines = index.lines();
+    if lines.next() != Some(APPLICATION_INDEX_HEADER) {
+        return Err(ApplicationBundleError::InvalidIndex(
+            "unsupported header".to_string(),
+        ));
+    }
+    if lines.next() != Some(&format!("name={expected_name}"))
+        || lines.next() != Some(&format!("version={expected_version}"))
+    {
+        return Err(ApplicationBundleError::IdentityMismatch(
+            "manifest and index name/version differ".to_string(),
+        ));
+    }
+    let mut indexed = BTreeMap::new();
+    let mut previous: Option<String> = None;
+    for line in lines {
+        let record = line.strip_prefix("file=").ok_or_else(|| {
+            ApplicationBundleError::InvalidIndex(format!("unknown record {line:?}"))
+        })?;
+        let mut fields = record.split('\t');
+        let path = fields.next().unwrap_or_default().to_string();
+        validate_relative_path(&path)?;
+        let size = fields
+            .next()
+            .and_then(|value| value.parse::<u64>().ok())
+            .ok_or_else(|| ApplicationBundleError::InvalidIndex(format!("bad size for {path}")))?;
+        let mode = fields
+            .next()
+            .and_then(|value| u32::from_str_radix(value, 8).ok())
+            .filter(|mode| *mode == APPLICATION_FILE_MODE)
+            .ok_or_else(|| ApplicationBundleError::InvalidIndex(format!("bad mode for {path}")))?;
+        let sha256 = fields.next().unwrap_or_default().to_string();
+        if fields.next().is_some()
+            || sha256.len() != 64
+            || !sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        {
+            return Err(ApplicationBundleError::InvalidIndex(format!(
+                "bad digest for {path}"
+            )));
+        }
+        if previous
+            .as_deref()
+            .is_some_and(|prior| prior >= path.as_str())
+        {
+            return Err(ApplicationBundleError::InvalidIndex(
+                "file records are not strictly sorted".to_string(),
+            ));
+        }
+        previous = Some(path.clone());
+        if indexed
+            .insert(path.clone(), IndexedFile { size, mode, sha256 })
+            .is_some()
+        {
+            return Err(ApplicationBundleError::DuplicatePath(path));
+        }
+    }
+    Ok(indexed)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn valid_identity_part(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+        && value != "."
+        && value != ".."
+}
+
+/// An immutable set of applications installed into one VM code path.
+///
+/// The handle owns no process-global state. Clones share only immutable archive
+/// bytes and their parsed ZIP directories.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ApplicationBundle {
+    applications: Arc<[EmbeddedApplication]>,
+}
+
+impl ApplicationBundle {
+    /// An empty application bundle.
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Build a bundle, rejecting duplicate application identities.
+    pub fn new(
+        applications: impl IntoIterator<Item = EmbeddedApplication>,
+    ) -> Result<Self, ApplicationBundleError> {
+        let applications: Vec<_> = applications.into_iter().collect();
+        let mut names = BTreeSet::new();
+        for application in &applications {
+            if !names.insert(application.name().to_owned()) {
+                return Err(ApplicationBundleError::DuplicateApplication(
+                    application.name().to_owned(),
+                ));
+            }
+        }
+        Ok(Self {
+            applications: applications.into(),
+        })
+    }
+
+    /// The applications in deterministic bundle order.
+    pub fn applications(&self) -> &[EmbeddedApplication] {
+        &self.applications
+    }
+
+    /// Add application ebins and archives behind existing user paths.
+    pub fn install(&self, path: &mut crate::CodePath) {
+        self.append_code_paths(path);
+        self.register_archives(path);
+    }
+
+    /// Append each application's virtual ebin without registering bytes yet.
+    ///
+    /// Composition roots that finish assembling path precedence before
+    /// installing archive handles can use this half of [`Self::install`].
+    pub fn append_code_paths(&self, path: &mut crate::CodePath) {
+        for application in self.applications.iter() {
+            path.add_pathz(application.ebin_dir());
+        }
+    }
+
+    /// Register the immutable archives without changing path order.
+    pub fn register_archives(&self, path: &mut crate::CodePath) {
+        for application in self.applications.iter() {
+            path.add_embedded_archive(application.archive.clone());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use super::*;
+
+    const APP: &[u8] = br#"{application, probe,
+        [{description, "probe"},
+         {vsn, "1.0.0"},
+         {modules, [probe]},
+         {applications, [kernel, stdlib]}]}."#;
+
+    fn indexed_zip(
+        indexed: &[(&str, &[u8])],
+        actual: &[(&str, &[u8])],
+        name: &str,
+        version: &str,
+    ) -> Vec<u8> {
+        let mut indexed = indexed.to_vec();
+        indexed.sort_by_key(|(path, _)| *path);
+        let mut index = format!("{APPLICATION_INDEX_HEADER}\nname={name}\nversion={version}\n");
+        for (path, bytes) in indexed {
+            index.push_str(&format!(
+                "file={path}\t{}\t{:o}\t{}\n",
+                bytes.len(),
+                APPLICATION_FILE_MODE,
+                sha256_hex(bytes)
+            ));
+        }
+        zip_with_index(index.as_bytes(), actual)
+    }
+
+    fn zip_with_index(index: &[u8], actual: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut output = Vec::new();
+        {
+            let mut zip = zip::ZipWriter::new(Cursor::new(&mut output));
+            let options = zip::write::FileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated)
+                .last_modified_time(zip::DateTime::default())
+                .unix_permissions(APPLICATION_FILE_MODE);
+            zip.start_file(".dreamvm/index", options).unwrap();
+            zip.write_all(index).unwrap();
+            for (path, bytes) in actual {
+                zip.start_file(*path, options).unwrap();
+                zip.write_all(bytes).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        output
+    }
+
+    #[test]
+    fn validated_application_installs_one_virtual_ebin() {
+        let entries = [
+            ("ebin/probe.app", APP),
+            ("ebin/probe.beam", b"FOR1fake" as &[u8]),
+            ("priv/message.txt", b"hello" as &[u8]),
+        ];
+        let application = EmbeddedApplication::from_zip_bytes(
+            "probe",
+            "1.0.0",
+            indexed_zip(&entries, &entries, "probe", "1.0.0"),
+        )
+        .unwrap();
+        let bundle = ApplicationBundle::new([application.clone()]).unwrap();
+        let mut path = crate::CodePath::from_dirs(["/operator".into()]);
+        bundle.install(&mut path);
+
+        assert_eq!(application.root(), "/__dream_embedded_app__/probe-1.0.0");
+        assert_eq!(
+            path.get_path(),
+            &[
+                std::path::PathBuf::from("/operator"),
+                std::path::PathBuf::from("/__dream_embedded_app__/probe-1.0.0/ebin"),
+            ]
+        );
+        assert_eq!(
+            path.embedded_read_file(Path::new(
+                "/__dream_embedded_app__/probe-1.0.0/priv/message.txt"
+            )),
+            Some(b"hello".to_vec())
+        );
+    }
+
+    #[test]
+    fn rejects_tampered_payload_digest() {
+        let indexed = [("ebin/probe.app", APP)];
+        let actual = [("ebin/probe.app", b"tampered" as &[u8])];
+        let error = EmbeddedApplication::from_zip_bytes(
+            "probe",
+            "1.0.0",
+            indexed_zip(&indexed, &actual, "probe", "1.0.0"),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            ApplicationBundleError::PayloadMismatch { .. }
+        ));
+    }
+
+    #[test]
+    fn rejects_app_resource_identity_mismatch() {
+        let wrong = br#"{application, other, [{vsn, "1.0.0"}]} ."#;
+        let entries = [("ebin/probe.app", wrong as &[u8])];
+        let error = EmbeddedApplication::from_zip_bytes(
+            "probe",
+            "1.0.0",
+            indexed_zip(&entries, &entries, "probe", "1.0.0"),
+        )
+        .unwrap_err();
+        assert!(matches!(error, ApplicationBundleError::IdentityMismatch(_)));
+    }
+
+    #[test]
+    fn rejects_path_traversal_before_install() {
+        let index = format!("{APPLICATION_INDEX_HEADER}\nname=probe\nversion=1.0.0\n");
+        let archive = zip_with_index(index.as_bytes(), &[("../escape", b"bad")]);
+        assert!(matches!(
+            EmbeddedApplication::from_zip_bytes("probe", "1.0.0", archive),
+            Err(ApplicationBundleError::InvalidPath(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_duplicate_archive_destinations() {
+        let index = format!("{APPLICATION_INDEX_HEADER}\nname=probe\nversion=1.0.0\n");
+        let archive = zip_with_index(
+            index.as_bytes(),
+            &[("ebin/probe.app", APP), ("ebin/probe.app", APP)],
+        );
+        assert!(matches!(
+            EmbeddedApplication::from_zip_bytes("probe", "1.0.0", archive),
+            Err(ApplicationBundleError::DuplicatePath(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_symlink_entries_before_install() {
+        let link_target = b"message.txt";
+        let indexed = [
+            ("ebin/probe.app", APP),
+            ("priv/link", link_target.as_slice()),
+        ];
+        let mut indexed = indexed.to_vec();
+        indexed.sort_by_key(|(path, _)| *path);
+        let mut index = format!("{APPLICATION_INDEX_HEADER}\nname=probe\nversion=1.0.0\n");
+        for (path, bytes) in indexed {
+            index.push_str(&format!(
+                "file={path}\t{}\t{:o}\t{}\n",
+                bytes.len(),
+                APPLICATION_FILE_MODE,
+                sha256_hex(bytes)
+            ));
+        }
+
+        let mut output = Vec::new();
+        {
+            let mut zip = zip::ZipWriter::new(Cursor::new(&mut output));
+            let options = zip::write::FileOptions::default()
+                .last_modified_time(zip::DateTime::default())
+                .unix_permissions(APPLICATION_FILE_MODE);
+            zip.start_file(".dreamvm/index", options).unwrap();
+            zip.write_all(index.as_bytes()).unwrap();
+            zip.start_file("ebin/probe.app", options).unwrap();
+            zip.write_all(APP).unwrap();
+            zip.add_symlink("priv/link", "message.txt", options)
+                .unwrap();
+            zip.finish().unwrap();
+        }
+
+        let mut reader = zip::ZipArchive::new(Cursor::new(&output)).unwrap();
+        let link = reader.by_name("priv/link").unwrap();
+        assert_eq!(
+            link.unix_mode().unwrap() & 0o170000,
+            0o120000,
+            "test archive entry must be a symlink"
+        );
+        drop(link);
+        drop(reader);
+
+        let error = EmbeddedApplication::from_zip_bytes("probe", "1.0.0", output).unwrap_err();
+        assert!(
+            matches!(error, ApplicationBundleError::InvalidArchive(ref reason)
+                if reason.contains("priv/link") && reason.contains("not a regular file")),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn rejects_oversized_app_resource_before_install() {
+        let oversized = vec![b'x'; MAX_APP_RESOURCE_BYTES + 1];
+        let entries = [("ebin/probe.app", oversized.as_slice())];
+
+        let error = EmbeddedApplication::from_zip_bytes(
+            "probe",
+            "1.0.0",
+            indexed_zip(&entries, &entries, "probe", "1.0.0"),
+        )
+        .unwrap_err();
+        let ApplicationBundleError::InvalidAppResource(reason) = error else {
+            panic!("unexpected error: {error}");
+        };
+        assert!(reason.contains("limit"), "{reason}");
+        assert!(
+            reason.contains(&MAX_APP_RESOURCE_BYTES.to_string()),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn rejects_noncanonical_index_order() {
+        let index = format!(
+            "{APPLICATION_INDEX_HEADER}\nname=probe\nversion=1.0.0\n\
+             file=priv/z\t1\t644\t{}\n\
+             file=ebin/probe.app\t{}\t644\t{}\n",
+            sha256_hex(b"z"),
+            APP.len(),
+            sha256_hex(APP)
+        );
+        let archive = zip_with_index(
+            index.as_bytes(),
+            &[("priv/z", b"z"), ("ebin/probe.app", APP)],
+        );
+        assert!(matches!(
+            EmbeddedApplication::from_zip_bytes("probe", "1.0.0", archive),
+            Err(ApplicationBundleError::InvalidIndex(_))
+        ));
+    }
+}

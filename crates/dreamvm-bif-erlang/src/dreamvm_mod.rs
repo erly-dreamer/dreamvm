@@ -82,6 +82,7 @@ pub fn bif_dreamvm_resource_info_1(type_name: Term) -> Result<Term, Exception> {
 /// #{generated => true,
 ///   manifest_sha256 => <<"...">>,
 ///   lockfile_sha256 => <<"...">>,
+///   application_sha256 => <<"...">> | undefined,
 ///   natives => [#{name => <<"ex_tokenize_native">>, source => <<"1.3.0">>}]}
 /// ```
 ///
@@ -92,7 +93,8 @@ pub fn bif_dreamvm_resource_info_1(type_name: Term) -> Result<Term, Exception> {
 /// match); pure-BEAM code never calls it.
 ///
 /// stability: experimental -- ADR 0032 records that this map's wire format
-/// (`generated` / `manifest_sha256` / `lockfile_sha256` / `natives`) was pinned
+/// (`generated` / `manifest_sha256` / `lockfile_sha256` /
+/// `application_sha256` / `natives`) was pinned
 /// by E1 as cargo/Elixir-facing precedent where the design chapter left it
 /// unpinned, and is "pre-1.0 and revisable". A format under review is not a
 /// settled shape.
@@ -103,12 +105,20 @@ pub fn bif_dreamvm_build_info_0() -> Result<Term, Exception> {
             (atom("generated"), atom("false")),
             (atom("manifest_sha256"), atom("undefined")),
             (atom("lockfile_sha256"), atom("undefined")),
+            (atom("application_sha256"), atom("undefined")),
             (atom("natives"), Term::nil()),
         ],
         Some(info) => vec![
             (atom("generated"), atom("true")),
             (atom("manifest_sha256"), binary(&info.manifest_sha256)),
             (atom("lockfile_sha256"), binary(&info.lockfile_sha256)),
+            (
+                atom("application_sha256"),
+                info.application_sha256
+                    .as_deref()
+                    .map(binary)
+                    .unwrap_or_else(|| atom("undefined")),
+            ),
             (atom("natives"), native_list(&info.natives)),
         ],
     };
@@ -486,6 +496,10 @@ mod tests {
         assert!(
             map_get(&info, "manifest_sha256") == atom("undefined"),
             "no manifest hash without a manifest"
+        );
+        assert!(
+            map_get(&info, "application_sha256") == atom("undefined"),
+            "no application hash without an embedded application"
         );
         assert!(
             map_get(&info, "natives") == Term::nil(),
