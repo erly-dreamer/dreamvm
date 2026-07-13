@@ -1,8 +1,13 @@
 # dreamvm-interp
 
-Status: ready
-Milestone: v0.2 (A1 substrate landed; grew at v0.3 D1 ring.beam fix, E2 signal queue drain); v0.4 (A1a-d 31 opcodes, A1c apply_fun real impl, G1c-f BIFs/fixes, G2-main stacktrace, A4-fixup BifCtx); v0.5 (A1 real binary pattern matching: bs_match command interpreter, bs_start_match3/4, bs_get_tail, bs_get/set_position; A3 float-arithmetic opcode family: fconv/fmove/fadd/fsub/fmul/fdiv/fnegate + per-op finite-check badarith); v0.5 K1 (InterpError::Trapped blocking-BIF trap signal + per-BIF/ETS-scan reduction charging); v0.6 (caught_stacktrace field + get_stacktrace/0 intercept; Chain B call event hook: maybe_emit_call_trace at CallExt + user-module dispatch)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
+
+## Prepared module loading
+
+`ProcessBifCtx` carries the VM's typed prepared-code registry into
+`finish_loading/1`. The prepare and finish calls need not run in one scheduler
+slot or on one sibling scheduler. Finishing consumes the reference exactly
+once, then parses, lowers, and commits through the normal code-loading pipeline.
 
 ## Gate-2 dispatch performance -- current state + path to parity (canonical home)
 

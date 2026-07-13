@@ -1,9 +1,5 @@
 # dreamvm-bif-erlang
 
-Status: ready
-Milestone: v0.3 (F1: process BIF expansion landed); v0.4 (A5 sweep, G1b-G1f new BIFs);
-  post-v0.4 audit (error/2, badmap, raise/3 validation, port registration, fun_info/2);
-  v0.5 B4 (counters:* + erlang time/unique_integer BIFs for Phoenix LiveView)
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -19,6 +15,21 @@ the explicit exception documented here. The BIF surface at v0.1
 is capped at what factorial requires: integer arithmetic, integer
 comparison, a pair of type-test guards, and the three
 exception-raising BIFs.
+
+## Prepared code ownership
+
+`erlang:prepare_loading/2` returns the reference handle OTP code expects and
+stores the validated module image in a `PreparedCodeRegistry` owned by the VM.
+Sibling schedulers share the registry. Independent VMs cannot inspect or spend
+one another's handles, even if constructed local identities collide.
+
+`has_prepared_code_on_load/1` reads without consuming; `finish_loading/1`
+consumes through an explicit registry handle carried by the interpreter slot.
+This remains valid across yields and scheduler moves. VM teardown drops all
+abandoned images. Within a live VM, a reference that becomes unreachable
+without `finish_loading/1` has no finalizer and retains its image until teardown.
+Canonical reference minting remains process-wide identity infrastructure; only
+the mutable loader state is VM-owned.
 
 ## Scope
 

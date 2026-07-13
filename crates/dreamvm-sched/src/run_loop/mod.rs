@@ -1367,6 +1367,7 @@ impl Scheduler {
                     }),
                     process_bif_table: &self.env.bifs.process_bif_table,
                     atom_table: &self.env.atom_table,
+                    prepared_code: Arc::clone(&self.env.vm_registries.prepared_code),
                     // Seed from the per-scheduler scratch (mem::take leaves an empty
                     // Vec in its place) so the slot reuses the prior slot's capacity
                     // instead of reallocating from zero. The drained buffer is handed

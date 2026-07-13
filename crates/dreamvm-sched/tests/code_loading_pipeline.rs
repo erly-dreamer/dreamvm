@@ -1,5 +1,4 @@
-//! v0.5 Phase 2 batch 4: end-to-end proof of the code-loading pipeline BIFs
-//! in `dreamvm-interp::dispatch_erlang_runtime_bif`:
+//! End-to-end proof of the code-loading pipeline BIFs:
 //!   `erlang:prepare_loading/2`, `erlang:has_prepared_code_on_load/1`,
 //!   `erlang:finish_loading/1`, `erlang:finish_after_on_load/2`.
 //!
@@ -10,8 +9,9 @@
 //! Pipeline under test:
 //!   1. `erlang:prepare_loading(Mod, Binary)` -> Handle
 //!   2. `erlang:has_prepared_code_on_load(Handle)` -> false
-//!   3. `erlang:finish_loading([Handle])` -> ok
-//!   4. `erlang:module_loaded(Mod)` -> true (verify the module landed)
+//!   3. yield the running process so finish executes in a later scheduler slot
+//!   4. `erlang:finish_loading([Handle])` -> ok
+//!   5. `erlang:module_loaded(Mod)` -> true (verify the module landed)
 //!
 //! A separate test validates `finish_after_on_load/2` as a no-op stub.
 
@@ -309,6 +309,7 @@ fn code_loading_pipeline_end_to_end() {
              Bytes = <<{byte_list}>>,\n\
              Handle = erlang:prepare_loading(target_mod_pipeline, Bytes),\n\
              _HasOnLoad = erlang:has_prepared_code_on_load(Handle),\n\
+             _ = erlang:yield(),\n\
              ok = erlang:finish_loading([Handle]),\n\
              erlang:module_loaded(target_mod_pipeline).\n"
     );

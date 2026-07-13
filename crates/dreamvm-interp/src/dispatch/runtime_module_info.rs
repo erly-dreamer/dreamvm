@@ -128,20 +128,23 @@ pub(crate) fn module_info_answer(
 /// yielding the validated image it names.
 ///
 /// The handle is a reference (OTP: `-opaque prepared_code() :: reference()`), and
-/// the loader state lives in `dreamvm_bif_erlang::prepared_code` -- the same
-/// shape as OTP's magic ref onto an `erts_alloc_loader_state` allocation. The
-/// load spends it, exactly as OTP's `finish_loading` spends its loader state.
+/// the loader state lives in the supplied VM-owned registry -- the same shape
+/// as OTP's magic ref onto an `erts_alloc_loader_state` allocation. Passing the
+/// registry explicitly keeps the load correct after a yield or scheduler move.
+/// The load spends it exactly once.
 ///
 /// Returns `(bytes, module_atom)` on success. `Err(())` if the term is not a
 /// reference or names no live entry (a double `finish_loading` on one handle);
 /// the caller maps that to `badarg`.
 pub(crate) fn extract_prepared_code_bytes(
+    registry: &dreamvm_bif_erlang::prepared_code::PreparedCodeRegistry,
     handle: &Term,
 ) -> Result<(Vec<u8>, erly_symbols::Atom), ()> {
     let ReprView::Ref(r) = handle.view() else {
         return Err(());
     };
-    dreamvm_bif_erlang::prepared_code::take(r.inner())
+    registry
+        .take(r.inner())
         .map(|(module, beam)| (beam, module))
         .ok_or(())
 }

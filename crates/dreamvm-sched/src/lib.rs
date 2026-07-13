@@ -5583,6 +5583,17 @@ mod tests {
         );
     }
 
+    #[test]
+    fn sibling_schedulers_share_prepared_code_registry() {
+        let primary = make_scheduler_with_atom_table(AtomTable::default());
+        let sibling = primary.new_sibling(SchedulerId(2));
+
+        assert!(Arc::ptr_eq(
+            &primary.vm_registries().prepared_code,
+            &sibling.vm_registries().prepared_code,
+        ));
+    }
+
     /// A `monitor_nodes` MAP-option subscriber
     /// (`net_kernel:monitor_nodes(true, #{connection_id => true})`, which is
     /// what OTP 29's `global_name_server` uses) must receive a MAP-shaped

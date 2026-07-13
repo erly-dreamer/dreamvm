@@ -1,78 +1,144 @@
-//! The `erlang:prepare_loading/2` handle registry.
+//! VM-owned state behind `erlang:prepare_loading/2` handles.
 //!
-//! OTP's prepared-code handle is **a reference**:
+//! OTP exposes prepared code as an opaque reference. DREAM likewise mints a
+//! canonical reference and stores the validated module image off-heap. The
+//! reference generator remains process-wide identity infrastructure; the state
+//! named by that reference belongs to one VM through [`PreparedCodeRegistry`].
 //!
-//! ```erlang
-//! -opaque prepared_code() :: reference().
-//! ```
-//!
-//! (`erts/preloaded/src/erlang.erl:394`), and OTP's own `erlang.erl` GUARDS on
-//! that:
-//!
-//! ```erlang
-//! load_module(Mod, Code) ->
-//!     case erlang:prepare_loading(Mod, Code) of
-//!         {error,_}=Error -> Error;
-//!         Prep when erlang:is_reference(Prep) -> ...
-//!     end.
-//! ```
-//!
-//! (`erlang.erl:7513`). DREAM used to return a `{'$dream_prepared_code', Module,
-//! Beam}` tuple instead, on the reasoning that a tuple round-trips through the
-//! term heap. It does -- but it fails that `is_reference` guard, so
-//! `erlang:load_module/2` (running OTP's REAL `erlang.erl` bytecode) raised
-//! `case_clause` on DREAM where C BEAM returns `{module, Module}`. That is a
-//! parity bug, and this registry is the fix: the handle is a genuine reference,
-//! and the loader state it names lives here.
-//!
-//! The emulator holds OTP's loader state off the process heap too (an
-//! `erts_alloc_loader_state` allocation the magic reference points at); this is
-//! the same shape, in safe Rust.
-//!
-//! **Lifetime deviation (documented, not silent).** OTP frees an abandoned
-//! loader state when its reference is garbage-collected. DREAM has no finalizer
-//! on a plain reference, so an entry stashed by `prepare_loading` and never
-//! passed to `finish_loading` retains its `.beam` bytes for the life of the VM.
-//! Every in-tree consumer (the boot loader, `code_server`, `erlang:load_module`)
-//! finishes what it prepares in the same call sequence, so nothing accumulates
-//! in practice.
+//! `finish_loading/1` consumes an entry. An abandoned entry is reclaimed when
+//! its VM drops. Within a live VM, DREAM still has no reference finalizer, so an
+//! entry whose handle becomes unreachable without `finish_loading/1` remains
+//! until VM teardown.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use erly_symbols::{Atom, Ref};
 
 /// A prepared, validated module image awaiting `finish_loading/1`.
-type Prepared = (Atom, Vec<u8>);
+pub type Prepared = (Atom, Vec<u8>);
 
-fn registry() -> &'static Mutex<HashMap<Ref, Prepared>> {
-    static REGISTRY: OnceLock<Mutex<HashMap<Ref, Prepared>>> = OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+/// Prepared loader state owned by one VM and shared by its schedulers.
+#[derive(Debug, Default)]
+pub struct PreparedCodeRegistry {
+    entries: Mutex<HashMap<Ref, Prepared>>,
 }
 
-/// Stash a validated image under a freshly minted `handle` (`prepare_loading`).
-pub fn stash(handle: Ref, module: Atom, beam: Vec<u8>) {
-    registry()
-        .lock()
-        .expect("prepared-code registry is not poisoned")
-        .insert(handle, (module, beam));
+impl PreparedCodeRegistry {
+    /// Construct an empty registry.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Stash a validated image under a freshly minted handle.
+    pub fn stash(&self, handle: Ref, module: Atom, beam: Vec<u8>) {
+        self.entries
+            .lock()
+            .expect("prepared-code registry is not poisoned")
+            .insert(handle, (module, beam));
+    }
+
+    /// Read a stashed image without consuming it.
+    pub fn peek(&self, handle: &Ref) -> Option<Prepared> {
+        self.entries
+            .lock()
+            .expect("prepared-code registry is not poisoned")
+            .get(handle)
+            .cloned()
+    }
+
+    /// Consume a stashed image.
+    pub fn take(&self, handle: &Ref) -> Option<Prepared> {
+        self.entries
+            .lock()
+            .expect("prepared-code registry is not poisoned")
+            .remove(handle)
+    }
+
+    /// Number of prepared images retained by this VM.
+    pub fn len(&self) -> usize {
+        self.entries
+            .lock()
+            .expect("prepared-code registry is not poisoned")
+            .len()
+    }
+
+    /// Whether the registry is empty.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
-/// Read a stashed image WITHOUT consuming it
-/// (`has_prepared_code_on_load/1`, which OTP calls before `finish_loading/1`).
-pub fn peek(handle: &Ref) -> Option<Prepared> {
-    registry()
-        .lock()
-        .expect("prepared-code registry is not poisoned")
-        .get(handle)
-        .cloned()
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
 
-/// CONSUME a stashed image (`finish_loading/1`): the loader state is spent by
-/// the load, exactly as OTP's is.
-pub fn take(handle: &Ref) -> Option<Prepared> {
-    registry()
-        .lock()
-        .expect("prepared-code registry is not poisoned")
-        .remove(handle)
+    use dreamvm_term::Term;
+
+    fn atom(name: &str) -> Atom {
+        Atom::from_utf8(name.as_bytes()).unwrap()
+    }
+
+    fn handle(id: u32) -> Ref {
+        Ref::new(atom("nonode@nohost"), 0, &[id, 0, 0]).unwrap()
+    }
+
+    #[test]
+    fn alternating_vms_with_the_same_nonode_handle_are_isolated() {
+        let vm_a = crate::VmRegistries::new();
+        let vm_b = crate::VmRegistries::new();
+        let reference = handle(7);
+        vm_a.prepared_code
+            .stash(reference.clone(), atom("alpha"), vec![1]);
+        vm_b.prepared_code
+            .stash(reference.clone(), atom("beta"), vec![2]);
+
+        assert_eq!(vm_a.prepared_code.peek(&reference).unwrap().1, vec![1]);
+        assert_eq!(vm_b.prepared_code.peek(&reference).unwrap().1, vec![2]);
+        assert_eq!(vm_a.prepared_code.take(&reference).unwrap().1, vec![1]);
+        assert!(vm_a.prepared_code.peek(&reference).is_none());
+        assert_eq!(vm_b.prepared_code.take(&reference).unwrap().1, vec![2]);
+    }
+
+    #[test]
+    fn recreated_registry_starts_empty() {
+        let reference = handle(9);
+        let old_vm = crate::VmRegistries::new();
+        old_vm
+            .prepared_code
+            .stash(reference.clone(), atom("old"), vec![1]);
+        drop(old_vm);
+
+        let recreated_vm = crate::VmRegistries::new();
+        assert!(recreated_vm.prepared_code.peek(&reference).is_none());
+    }
+
+    #[test]
+    fn prepared_handle_is_visible_only_in_the_vm_that_created_it() {
+        fn in_vm<R>(vm: Arc<crate::VmRegistries>, f: impl FnOnce() -> R) -> R {
+            crate::vm_registries::set_current_vm(vm);
+            let result = f();
+            crate::vm_registries::clear_current_vm();
+            result
+        }
+
+        let vm_a = Arc::new(crate::VmRegistries::new());
+        let vm_b = Arc::new(crate::VmRegistries::new());
+        let module = Term::atom(atom("factorial"));
+        let beam = Term::binary(dreamvm_test_fixtures::fixture_bytes("factorial").to_vec());
+        let prepared = in_vm(Arc::clone(&vm_a), || {
+            crate::stdlib::prepare_loading_impl(&module, &beam).unwrap()
+        });
+
+        assert!(in_vm(Arc::clone(&vm_b), || {
+            crate::stdlib::bif_has_prepared_code_on_load_inner(prepared.clone()).is_err()
+        }));
+        assert_eq!(
+            in_vm(vm_a, || {
+                crate::stdlib::bif_has_prepared_code_on_load_inner(prepared).unwrap()
+            }),
+            Term::atom(atom("false")),
+        );
+    }
 }

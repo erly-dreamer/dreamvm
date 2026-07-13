@@ -68,9 +68,8 @@ mod exc;
 pub mod export_registry;
 mod int_fast;
 pub(crate) mod io_format;
-// The `erlang:prepare_loading/2` loader-state registry: the handle is a
-// REFERENCE (OTP `-opaque prepared_code() :: reference()`), and this is the
-// state it names. `dreamvm-interp`'s `finish_loading/1` intercept consumes it.
+// VM-owned state named by `erlang:prepare_loading/2` reference handles.
+// `dreamvm-interp` receives the typed owner explicitly for `finish_loading/1`.
 pub mod lifecycle;
 mod magic_ref;
 mod math_mod;

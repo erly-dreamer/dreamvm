@@ -723,6 +723,10 @@ pub struct ProcessBifCtx<'a> {
     /// Reason}`). Carried here rather than as a separate parameter so the
     /// `dispatch_loop` signature stays stable.
     pub atom_table: &'a AtomTable,
+    /// VM-owned prepared loader state. Kept as an explicit handle because
+    /// `finish_loading/1` may execute after the prepare call's scheduler context
+    /// has unwound or on a sibling scheduler.
+    pub prepared_code: Arc<dreamvm_bif_erlang::prepared_code::PreparedCodeRegistry>,
     /// PIDs of processes that were sent a message this slot.
     ///
     /// The scheduler drains this after each `run_one` slot and (re-)enqueues each
@@ -1374,6 +1378,7 @@ impl<'a> ProcessBifCtx<'a> {
             running_slot: None,
             process_bif_table,
             atom_table,
+            prepared_code: Arc::new(dreamvm_bif_erlang::prepared_code::PreparedCodeRegistry::new()),
             wakeups: Vec::new(),
             signal_wakeups: Vec::new(),
             lists_ho_bif_table: None,

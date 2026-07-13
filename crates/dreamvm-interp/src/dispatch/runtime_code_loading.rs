@@ -275,7 +275,7 @@ pub(crate) fn dispatch_code_loading_bif(
                     ReprOwned::Nil => break,
                     ReprOwned::Cons(cell_h, cell_t) => {
                         let (head, tail) = (cell_h, cell_t);
-                        match extract_prepared_code_bytes(&head) {
+                        match extract_prepared_code_bytes(&ctx.prepared_code, &head) {
                             Ok((bytes, mod_atom)) => {
                                 prepared.push((bytes, mod_atom));
                             }

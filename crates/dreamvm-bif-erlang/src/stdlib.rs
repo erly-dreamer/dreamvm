@@ -5148,7 +5148,8 @@ pub fn bif_load_nif_2(_path: Term, _load_info: Term) -> Result<Term, Exception> 
 /// (`-opaque prepared_code() :: reference()`, `erlang.erl:394`) naming a loader
 /// state the emulator holds off-heap. DREAM matches that: the handle is a freshly
 /// minted reference and the validated image lives in
-/// [`crate::prepared_code`]'s registry until `finish_loading/1` consumes it.
+/// the current VM's [`crate::prepared_code::PreparedCodeRegistry`] until
+/// `finish_loading/1` consumes it.
 ///
 /// **This must stay a reference.** OTP's own `erlang.erl` guards on it --
 /// `load_module/2` matches `Prep when erlang:is_reference(Prep)`
@@ -5196,7 +5197,9 @@ pub(crate) fn prepare_loading_impl(module: &Term, beam_binary: &Term) -> Result<
     // Mint the handle (the same 3-word local ref `erlang:make_ref/0` builds) and
     // stash the validated image under it.
     let handle = mint_local_ref();
-    crate::prepared_code::stash(handle.clone(), module_atom, bytes);
+    crate::vm_registries::current_or_fallback()
+        .prepared_code
+        .stash(handle.clone(), module_atom, bytes);
     Ok(Term::reference(dreamvm_term::Ref::new(handle)))
 }
 
@@ -5251,7 +5254,9 @@ fn extract_prepared_beam(handle: &Term) -> Result<Vec<u8>, Exception> {
     let ReprView::Ref(r) = handle.view() else {
         return Err(Exception::badarg_no_interner());
     };
-    crate::prepared_code::peek(r.inner())
+    crate::vm_registries::current_or_fallback()
+        .prepared_code
+        .peek(r.inner())
         .map(|(_module, beam)| beam)
         .ok_or_else(Exception::badarg_no_interner)
 }
