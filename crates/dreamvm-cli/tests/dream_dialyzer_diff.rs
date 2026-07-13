@@ -1,9 +1,7 @@
-//! End-to-end differential for `dream dialyzer`: analyse a module against a
+//! End-to-end differential for `dreamvm dialyzer`: analyse a module against a
 //! prebuilt classic PLT and prove DREAM's warnings + exit codes match OTP-29's
-//! own `dialyzer` on the identical inputs. This is the DT-3 MVP from
-//! `docs/design/dialyzer-typer-compat.md`: dialyzer runs as a drop-in on
-//! DREAM's VM consuming OTP's own `dialyzer.beam` (ADR 0012) -- it is not
-//! reimplemented. The launcher (`main.rs::dialyzer_erl_flags`) assembles
+//! own `dialyzer` on the identical inputs. DREAM consumes OTP's own
+//! `dialyzer.beam` rather than reimplementing it. The launcher assembles
 //! `-noinput -boot no_dot_erlang -run dialyzer plain_cl -extra <args>`
 //! (mirroring `erts/etc/common/dialyzer.c:254-274`).
 //!
@@ -19,27 +17,25 @@
 //! This exercises the full path: the launcher + boot + arg parse, the PLT read
 //! (`dialyzer_cplt`: `binary_to_term` + `erlang:md5` implementation-md5 check),
 //! `beam_lib:chunks(F, [debug_info]) -> erl_abstract_code:debug_info(core_v1)`
-//! (DT-2), and the analysis modules (`dialyzer_dep`, `dialyzer_succ_typings`,
+//! and the analysis modules (`dialyzer_dep`, `dialyzer_succ_typings`,
 //! `dialyzer_codeserver`, `digraph_utils`, ...) running on DREAM's interpreter.
 //!
-//! ## Indentation: both modes are byte-exact
+//! ## Warning formatting
 //!
 //! The default warning formatter wraps the success-typing signature across
 //! lines via `dialyzer.erl:sig/2`'s indent path (`pp_spec` -> `re:run` over an
-//! `erl_pp` deep iolist). That path is now byte-exact on DREAM: the GAP-8
-//! `re:run` iolist-subject fix (`dreamvm-bif-erlang`) made `pp_spec` return the
-//! wrapped signature, so DREAM's *default*-indent warning matches OTP including
-//! the line-wrap and intra-tuple spacing (`{'tuple', 'here'}`). The
+//! `erl_pp` deep iolist). DREAM's default warning matches OTP, including the
+//! line wrap and intra-tuple spacing (`{'tuple', 'here'}`). The
 //! `--no_indentation` differential below pins the single-line form
 //! (`dialyzer.erl:sig(Src, false) -> Src`) for a stable assertion; the
 //! `default_indentation_matches` variant proves the wrapped form matches too.
 //!
 //! ## Default vs release/nightly coverage
 //!
-//! The default test suite keeps the DT-3 prebuilt-PLT differential below: it
-//! proves `dream dialyzer` can read a C-BEAM-built classic PLT and produce the
-//! same warnings and exit codes as OTP. The much heavier DT-4 test builds the
-//! PLT on DREAM itself; that takes minutes and is `#[ignore]`d for explicit
+//! The default test suite keeps the prebuilt-PLT differential below. It proves
+//! `dreamvm dialyzer` can read a C-BEAM-built classic PLT and produce the same
+//! warnings and exit codes as OTP. The heavier test builds the PLT on DREAM
+//! itself; that takes minutes and is `#[ignore]`d for explicit
 //! nightly / release-candidate runs.
 //!
 //! Run it with:

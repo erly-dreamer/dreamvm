@@ -622,9 +622,7 @@ never a grep). See `docs/perf/experiments/serving-multisched-stall.md`
    `old_boxed_interior_young_edge_is_rewritten_across_consecutive_minor_gcs`
    regression test proves the boxed-interior old->young edge is rewritten
    across consecutive minor GCs (the inets/dialyzer shape) and is Miri-clean.
-   The invariant's missing precondition was rootset completeness, owned by
-   the scheduler -- now restored. See `docs/process/backlog.md` GAP-9 and
-   `docs/design/dialyzer-typer-compat.md`.
+   Rootset completeness is owned by the scheduler.
 
 1. **`unsafe` raw-pointer copying for the promotion path.** At v0.2,
    "copying" a live term is moving the Rust-owned `Term` value from the

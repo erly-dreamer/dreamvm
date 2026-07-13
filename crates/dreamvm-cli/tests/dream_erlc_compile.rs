@@ -1,9 +1,8 @@
-//! End-to-end differential test for `dream erlc`: compile a real `.erl` to
+//! End-to-end differential test for `dreamvm erlc`: compile a real `.erl` to
 //! `.beam` and prove behavioural equality with OTP-29's own `erlc`.
 //!
-//! This is the CB-1 DoD (`docs/design/compat-binary-tree.md`): `dream erlc
-//! <file.erl>` compiles a real source to bytecode without a system OTP
-//! emulator -- consuming OTP's own `erl_compile.beam`/`compile.beam` on
+//! `dreamvm erlc <file.erl>` compiles a real source to bytecode without a
+//! system OTP emulator, consuming OTP's own `erl_compile.beam`/`compile.beam` on
 //! DREAM's VM (ADR 0012). The launcher (`main.rs::erlc_erl_flags`) assembles
 //! `-noinput -mode minimal -boot no_dot_erlang -s erl_compile compile_cmdline
 //! -extra <args>` (mirroring `erts/etc/common/erlc.c:307-311`) and runs it

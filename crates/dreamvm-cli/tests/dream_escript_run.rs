@@ -1,9 +1,9 @@
-//! End-to-end differential test for `dream escript` (CB-2): run real escripts
+//! End-to-end differential test for `dreamvm escript`: run real escripts
 //! of all three script kinds and prove DREAM's stdout + exit code match OTP-29's
 //! own `escript`.
 //!
-//! This is the CB-2 DoD (`docs/design/compat-binary-tree.md`): `dream escript
-//! <file>` runs an escript without a system OTP emulator -- consuming OTP's own
+//! `dreamvm escript <file>` runs an escript without a system OTP emulator,
+//! consuming OTP's own
 //! `escript.beam` on DREAM's VM (ADR 0012). The launcher
 //! (`main.rs::escript_erl_flags`) assembles `-noshell -boot no_dot_erlang
 //! [%%!-row args] -run escript start -extra <script> <args>` (mirroring

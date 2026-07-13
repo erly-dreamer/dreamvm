@@ -755,14 +755,23 @@ is a fix-now bug under the standing parity bar, never a CONTINGENT entry.
 - **[Observability]** `system_info(info)` text dump -- OTP's ~1 MB crashdump-style `=memory` + per-allocator `alloc_util`/`alloc_util` block/carrier breakdown (`erl_bif_info.c` `am_info` -> `info` binary). BLOCKED on substrate DREAM does not have: the ERTS `alloc_util` allocator framework (`mbcs`/`sbcs` carriers, per-instance block/carrier size counters). DREAM allocates via Rust's global allocator with no per-allocator carrier accounting, so the numeric memory breakdown cannot be reproduced faithfully -- and a partial/fabricated diagnostic dump is worse than an honest `badarg` (an explicit anti-pattern). Kept honest-`badarg`, red-guard-tested (`runtime_system_info.rs::info_dump_remains_badarg`). Its sibling text dumps `system_info(loaded)` + `system_info(dist)` ARE landed (their underlying data is reachable). Trigger: DREAM grows an `alloc_util`-shaped allocator instrumentation layer. Handler: `dreamvm-interp/src/dispatch/runtime_system_info.rs`.
 - **[Stdlib]** json atom-keyed map encode order follows DREAM's term order, not OTP's non-portable atom-table-index order (pinned `known_divergence`; binary- and integer-keyed maps match byte-for-byte). Promote per consumer.
 - **[Stdlib]** `maps:filter/2` iterator arg -- native fast paths for `map/2`/`filter/2`/`fold/3`/`foreach/2`/`filtermap/2` were dropped (auto-load through `maps.beam` works). Promote when the perf bar measures it.
-- **[Stdlib]** `OTP_VERSION` file at install root for release tooling (`mix`/`kerl`/`mise`/`asdf`) -- folded into the CB-4b install layout (`compat-binary-install-and-arity.md` section 2.2). Packaging.
+- **[Packaging]** Write `OTP_VERSION` and the standard OTP root layout for
+  release tooling such as Mix, kerl, mise, and asdf.
 - **[Stdlib]** Native coverage COLLECTION (OTP 27+ `code:get_coverage`/`set_coverage_mode` + per-line counters): the `executable_line`/`debug_line` opcodes load + run but bump no counter. The `cover` module reports correctly via the form-patch fallback (so `mix test --cover` / rebar3 cover have no app-facing gap) and the BIF surface byte-matches the oracle -- the missing piece is the native counter substrate. Becomes a fix-now parity bug if the native `code:get_coverage` path is ever observably wrong for real tooling.
 - **[Stdlib-datastruct]** `rand:` handler-map closures + `max` key: the handler map omits the `next`/`uniform`/`uniform_n`/`jump` fun values (cannot mint callable funs from the BIF surface) + adds a `max` key to the 58-bit algs. Data fields match; unrepresentable until the BIF surface can mint fun values. The seeded-reproducibility spine is faithful.
 - **[App/OTP]** `global:trans`-serialised concurrent multi-app takeover races: a rolling upgrade across 3 nodes + net partition + heal needs cluster-wide `global:trans` serialisation. A future `global`-host (C10) conformance item, not a NodeSubstrate seam gap. See `release-handling-and-dist-applications.md`.
 - **[pg]** Formalized dist-acceptor-wire oracle for the native `PgHost` dist acceptor (Z3 scope boundary, `dreamvm-bif-pg.md:209-213`), deferred behind C5 (TLS dist) + D3 (canary/rollback). Real cross-node pg wire behaviour is already covered without it, and the native `PgHostBifDispatch` is deliberately unwired (wiring would shadow working `pg.beam`). Promote only if the native substrate path is revived; else retire with it.
 - **[mnesia/test-env]** `mnesia_dist` env-specific loopback-heal TEST blocker (NOT a parity gap): `two_node_mnesia_add_table_copy_set_master_partition_matching_otp` (`mnesia_dist`, `#[ignore]`d) times out at the kill9->restart->rejoin HEAL on this box's partially-capable loopback. Scoped narrowly to the kill9/restart/rejoin path: every non-heal 2-node shape (cluster form, replicated placement, `add_table_copy`, and -- NEW -- `mnesia_frag` `node_pool` multi-node fragment distribution via `two_node_mnesia_frag_distributes_matching_otp`) forms + differentials green on this box. Fix-on-trigger: investigate loopback epmd-pinned-rejoin timing or tighten the self-skip. `docs/design/mnesia.md`.
-- **[Compat-tree]** CB-4b (FHS/`$ROOT` install layout, de-emphasised -- a test PATH dir suffices; a real installer is packaging) + CB-4d (`erts-<vsn>` shim) + CB-6 (`erl_call` subcommand over `erly-rpc-tokio`, ERLY-owned; ships no io-server per the remsh forward-constraint above). Benign residual: the `+s*/+h*/+r*/+z* <val>` / `+pc`/`+pad`/`+c true` families consume a token in `erlexec` but the shim's positional scan treats them as arity-0 (shell-decision + classifier neutral; VM-flag application is delegated to `dreamvm_config::parse_vm_flags`) -- widen the `+` table only if a consumer needs it.
-- **[Compat-tree]** P2 own-sub-design tail: CB-7 `heart` native helper, CB-8 `run_erl`/`to_erl`, CB-11 asdf/mise plugin (`gleam` is external -- DREAM provides the targets, smoke after the launcher seams). NB the live slices of this cluster are CB-9 DT-6 full-PLT *perf* (erts build ~525x C BEAM on the interpreter -- rides the dispatch lever in the v0.8-parallel ledger; `dialyzer-typer-compat.md`) + CB-10 ct_run's active DT-CT-2..5 differential sequence (`ct-run-compat.md`, gate B-CT-IOFMT section 10).
+- **[Compat tools]** Complete the standard install layout, including the
+  `erts-<version>` shim directory, `erl_call`, `heart`, `run_erl`, and
+  `to_erl`. Add mise/asdf integration after the installed layout is stable.
+  The remaining erlexec `+`-flag arity differences do not affect shell
+  selection or VM flag parsing; extend the table when a real launcher needs
+  one of those forms.
+- **[Common Test]** Add differentials for distributed `ct_peer`/`ct_master`
+  suites, hooks, cover, event handlers, the non-standard shell/vts modes, and
+  large-suite soak. The ordinary single-node runner, runtime suite compilation,
+  callbacks, configuration, skips, logs, and exit status are already covered.
 - **[Compat-tree]** VM flag wiring from `vm.args`: `+Bd`/`+Bi`/`+Bc` (break mode), `+K`, `+M*` -- accepted + logged, explicitly not wired (break mode needs a SIGINT handler install at daemon startup, observable only via a live pty; do not destabilise the v0.5 handler).
 - **[Observability]** `prim_tty:wcswidth/1` arg-shape (NIF-surface sweep residual): OTP's C NIF takes a binary of 4-byte-LE wchar_t; DREAM takes a codepoint-integer list. Off all boot paths (internal uses go through wcwidth); fixing it would break DREAM's own callers -- coordinate if ever wired.
 - **[OOM]** `std::alloc::set_alloc_error_hook` (`oom-hook` infra in place) -- stabilise when Rust `alloc_error_hook` (#51245) ships stable.
@@ -803,7 +812,6 @@ is a fix-now bug under the standing parity bar, never a CONTINGENT entry.
 - **[NIF]** C NIF ABI compatibility -- curated Rust reimplementation is the strategy (ADR 0025).
 - **[Scope]** Reimplementing every OTP module from scratch -- DREAM consumes OTP `.beam` where possible; native fast paths only where measured.
 - **[VM-ext]** `mFn:M:F/A` proprietary VM extension hooks.
-- **[Crate-org]** `dreamvm-compat-bins` umbrella crate DECLINED -- single multi-call `dream` binary + basename symlinks (busybox pattern) chosen instead. `docs/design/compat-binary-tree.md`.
 
 # Reference -- recurring research leads + standing methodology
 
@@ -830,8 +838,8 @@ is a fix-now bug under the standing parity bar, never a CONTINGENT entry.
     and dynamic membership (`docs/process/cluster-ops-smoke-plan.md`);
   - direct rebar3 regressions for `new`, Common Test, release construction,
     interactive `shell`, and online dependencies;
-  - Dialyzer and Typer (`docs/design/dialyzer-typer-compat.md`);
-  - Common Test through `ct_run` (`docs/design/ct-run-compat.md`);
+  - Dialyzer and Typer on representative project PLTs;
+  - distributed and hooked Common Test suites through `ct_run`;
   - sustained Phoenix soak and structured reporting. The current VM-core,
     distribution, and callback-heavy GC rigs are documented in
     `docs/process/stress-soak-plan.md`;

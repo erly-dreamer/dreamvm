@@ -1,29 +1,20 @@
-//! ct_run BIF probe (v0.6 re-investigation after B1-B4 fixes).
+//! Common Test runtime smoke probe.
 //!
-//! Tests the four BIF fixes that unblocked ct_run startup on DREAM.
-//! Each step exercises the exact code path the original investigation
-//! identified as blocked.
+//! Exercises the runtime calls Common Test uses while starting its logging and
+//! test-server processes.
 //!
-//! | Blocker | BIF                       | Fix | Test step |
-//! |---------|---------------------------|-----|-----------|
-//! | B1      | os:timestamp/0            | delegates to erlang:timestamp/0 | test_b1_os_timestamp |
-//! | B2      | init:script_id/0          | synthetic {dream, OtpRelease}   | test_b2_init_script_id |
-//! | B3      | code:objfile_extension/0  | returns ".beam" charlist        | test_b3_code_objfile_extension |
-//! | B4      | io:format/3 + prim_file   | routes through prim_file:write  | test_b4_io_format_prim_file_fd |
+//! The probe covers `os:timestamp/0`, `init:script_id/0`,
+//! `code:objfile_extension/0`, and formatted output through a `prim_file`
+//! device.
 //!
-//! Plus a `ct_logs:log_timestamp/1` smoke test that exercises the exact
-//! B1 crash path (`?now` macro at ct_logs.erl:780 in the logger process).
+//! It also calls `ct_logs:log_timestamp/1` in the logger process.
 //!
 //! ## OTP source citations
 //!
-//! - `kernel/src/os.erl:284` -- `os:timestamp/0` nif stub (B1)
-//! - `erts/preloaded/src/init.erl:402` -- `init:script_id/0` (B2)
-//! - `kernel/src/code.erl:541-542` -- `code:objfile_extension/0` (B3)
-//! - `ct_logs.erl:85,780` -- `?now` macro + logger startup (B1 path)
-//!
-//! ## Investigation reference
-//!
-//! `docs/design/ct-run-compat.md`
+//! - `kernel/src/os.erl:284` -- `os:timestamp/0` NIF stub
+//! - `erts/preloaded/src/init.erl:402` -- `init:script_id/0`
+//! - `kernel/src/code.erl:541-542` -- `code:objfile_extension/0`
+//! - `ct_logs.erl:85,780` -- timestamp macro and logger startup
 //!
 //! ## Skips cleanly when OTP 29.0.1 is not installed
 //!
@@ -86,24 +77,24 @@ fn preload_bytes(sched: &mut Scheduler, label: &str, bytes: &[u8]) {
 // Probe
 // ---------------------------------------------------------------------------
 
-/// ct_run B1-B4 BIF probe: verifies all four blockers are resolved.
+/// Common Test runtime smoke probe.
 ///
 /// Steps:
-///   B1: os:timestamp/0 returns a valid {MegaSecs, Secs, MicroSecs} triple.
-///   B2: init:script_id/0 returns a {_, OtpRelease} tuple.
-///   B3: code:objfile_extension/0 returns the charlist ".beam".
-///   B4: io:format/3 with a prim_file fd writes to the file (not stdout).
-///   ct_logs:log_timestamp/1 smoke: exercises the exact B1 crash path.
+/// - `os:timestamp/0` returns a valid timestamp triple.
+/// - `init:script_id/0` returns the script identifier and OTP release.
+/// - `code:objfile_extension/0` returns the charlist `".beam"`.
+/// - `io:format/3` writes through a `prim_file` device rather than stdout.
+/// - `ct_logs:log_timestamp/1` runs in the logger process.
 ///
 /// Run with:
 ///
-///   cargo test -p dreamvm --test ct_util_probe ct_run_b1_b4_bif_probe
+///   cargo test -p dreamvm --test ct_util_probe common_test_runtime_smoke
 ///
 /// Or for a full dispatch trace:
 ///
-///   DREAMVM_TRACE_DISPATCH=1 cargo test -p dreamvm --test ct_util_probe ct_run_b1_b4_bif_probe -- --nocapture
+///   DREAMVM_TRACE_DISPATCH=1 cargo test -p dreamvm --test ct_util_probe common_test_runtime_smoke -- --nocapture
 #[test]
-fn ct_run_b1_b4_bif_probe() {
+fn common_test_runtime_smoke() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
             "skipping ct_util_probe: mise OTP 29.0.1 not installed. \
@@ -154,12 +145,11 @@ fn ct_run_b1_b4_bif_probe() {
 
     if let Err(e) = outcome {
         panic!(
-            "ct_run_b1_b4_bif_probe: probe failed.\n\
-             Steps: B1 os:timestamp/0 / B2 init:script_id/0 / B3 code:objfile_extension/0 \
-             / B4 io:format/3+prim_file / ct_logs:log_timestamp/1 smoke\n\
+            "Common Test runtime smoke probe failed.\n\
+             Steps: os:timestamp/0 / init:script_id/0 / code:objfile_extension/0 \
+             / io:format/3+prim_file / ct_logs:log_timestamp/1\n\
              First failure:\n  {e}\n\n\
-             Hint: run with DREAMVM_TRACE_DISPATCH=1 for a full dispatch trace.\n\
-             See docs/design/ct-run-compat.md (ct-run blocker history in git)."
+             Hint: run with DREAMVM_TRACE_DISPATCH=1 for a full dispatch trace."
         );
     }
 }
