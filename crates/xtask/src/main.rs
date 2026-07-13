@@ -400,7 +400,7 @@ fn cmd_preflight() -> Result<(), String> {
             None,
         ),
         (
-            "interop rustdoc",
+            "strict rustdoc",
             &[
                 "--config",
                 "build.rustdocflags=[\"-D\",\"warnings\"]",
@@ -418,6 +418,8 @@ fn cmd_preflight() -> Result<(), String> {
                 "dreamvm-node",
                 "-p",
                 "dreamvm-test",
+                "-p",
+                "dreamvm-bif-erlang",
             ],
             None,
         ),

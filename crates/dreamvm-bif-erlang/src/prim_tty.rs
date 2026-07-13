@@ -79,7 +79,7 @@
 //! destructors -- so `erlang:halt`, the break-menu abort keys, signal handlers,
 //! and panics would otherwise strand the terminal in raw mode (typed chars
 //! hidden until a manual `reset`). For those, `tty_init` also records the
-//! initial cooked termios in a process-global snapshot ([`INITIAL_TTY_MODE`])
+//! initial cooked termios in a process-global snapshot (`INITIAL_TTY_MODE`)
 //! and every VM exit path calls [`force_restore_tty`] before exiting. This
 //! mirrors ERTS's `erl_sys_initial_tty_mode` + `sys_tty_reset()`, which ERTS
 //! invokes before EVERY `exit()` (`erts/emulator/sys/unix/sys.c`,

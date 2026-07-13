@@ -2396,10 +2396,8 @@ the relevant commits for diffs and per-iter context.
   (CallFun / CallFun2 via `signal_autoload` to the dispatcher;
   `apply_fun_inner` via `inline_load_module` synchronously) and
   retries before declaring badfun. The two CallFun arms have
-  near-duplicate logic; a `dispatch_external_fun` helper is queued
-  in `dreamvm-bif-erlang.md`'s post-iter-52 issues list (mirrors
-  the architecture-follow-ups pattern of intercept-helper extraction
-  noted at iter 42).
+  near-duplicate logic. Any extraction should stay local to the interpreter;
+  the BIF crate does not own external-fun dispatch.
 
 - **CallFun autoload retry preserves caller registers.** Direct
   `CallFun` / `CallFun2` now resolves the target module, including any

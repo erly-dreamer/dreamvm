@@ -161,8 +161,8 @@ driver (`erts/emulator/sys/unix/sys_drivers.c` `open_driver`):
    is then applied on top of that base via `cmd.env` / `cmd.env_remove`,
    preserving OTP's merge-and-remove semantics.
 
-See `docs/crates/dreamvm-bif-erlang.md` ("the VM-owned env table") for the
-env model and the documented `std::env` boundary. The crate depends on
+See `docs/crates/dreamvm-bif-erlang.md` ("BEAM environment") for the env model
+and the process-environment boundary. The crate depends on
 `dreamvm-resources` (layer 5, downward) for `EnvStore`. Fd ports wrap existing
 descriptors and create no child, so they do not carry an environment handle.
 - `port_command/2`: async stdin write via `trap_io` / `BifReturn::Trap`.

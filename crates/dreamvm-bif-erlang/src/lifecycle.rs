@@ -1221,7 +1221,7 @@ pub fn bif_dreamvm_dist_connect_node(node: Term) -> Result<NativeOutcome, Except
 /// thread that owns the `Scheduler`. The intercept therefore queues this request
 /// and traps; the drive loop drains it via [`drain_net_kernel_start_requests`],
 /// brings distribution up, and answers on `reply`. This mirrors the
-/// [`disconnect_queue`] / node-flag-queue pattern, with the addition of a
+/// existing disconnect and node-flag queue pattern, with the addition of a
 /// per-request oneshot so the trapped caller resolves with the started
 /// `net_kernel` supervisor pid (or an error reason).
 pub struct NetKernelStartReq {

@@ -4,7 +4,7 @@
 //!
 //! Each VM owns one [`VmRegistries`] inside an `Arc`, shared by its scheduler
 //! threads. A scheduler installs that Arc into the slot-scoped thread-local
-//! [`CURRENT_VM`] at the top of every dispatch slot and clears it at the
+//! the private `CURRENT_VM` thread-local at the top of every dispatch slot and clears it at the
 //! bottom. Synchronous BIFs resolve the VM through that context. Async and
 //! off-slot runtime work must capture the owning `Arc` explicitly.
 //!

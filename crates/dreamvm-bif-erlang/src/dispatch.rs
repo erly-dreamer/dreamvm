@@ -316,7 +316,7 @@ impl BifTable {
     /// Panics (always-on, not debug-only) if the same MFA appears twice in the
     /// inventory: a duplicate registration is a build-time invariant violation.
     ///
-    /// Also pre-computes [`BifTable::pdict_bifs`] by looking up each of the
+    /// Also pre-computes the private process-dictionary BIF set by looking up each of the
     /// known pdict MFAs. All seven are registered, so the lookups always
     /// succeed; an MFA missing from the registry is skipped with a
     /// `tracing::warn!` so a registration regression or a future OTP bump
@@ -492,8 +492,8 @@ impl BifTable {
     /// slices even when some of those BIFs were already registered via the
     /// inventory (because the crate's object files were included by the linker).
     ///
-    /// Use [`extend_strict`] if you need a panic on duplicate (e.g. in tests
-    /// that verify no two crates claim the same MFA).
+    /// Tests that need duplicate detection use the test-only `extend_strict`
+    /// helper.
     pub fn extend(
         &mut self,
         entries: impl IntoIterator<
@@ -582,7 +582,7 @@ impl BifTable {
     ///
     /// Returns `None` if the index is out of range. Only covers
     /// inventory-collected entries (indices 0..inventory_len). For ext entries
-    /// added via [`extend`], use [`entry_view`] which covers all indices.
+    /// added via [`Self::extend`], use [`Self::entry_view`] which covers all indices.
     pub fn entry(&self, bif: BifRef) -> Option<&BifEntry> {
         self.entries.get(bif.index() as usize)
     }
@@ -636,7 +636,7 @@ impl BifTable {
     /// the interpreter should only dispatch valid refs).
     ///
     /// Panics with a descriptive diagnostic if `bif` is a process-BIF
-    /// sentinel (index >= [`PROCESS_BIF_SENTINEL_BASE`]): those BIFs require
+    /// sentinel (index at or above the private process-BIF sentinel base): those BIFs require
     /// `ProcessTable` access and must be dispatched via the
     /// `ProcessBifCtx` path, not the `BifFn` path.
     pub fn dispatch(&self, bif: BifRef, args: &[Term]) -> dreamvm_error::NativeOutcome {
@@ -702,7 +702,8 @@ impl BifTable {
     ///
     /// After this call, [`BifTable::resolve_bif`] returns `Some(BifRef)` for
     /// every MFA in [`crate::process::PROCESS_BIF_REGISTRY`]. The returned
-    /// [`BifRef`] values use sentinel indices (>= [`PROCESS_BIF_SENTINEL_BASE`])
+    /// [`BifRef`] values use indices at or above the private process-BIF
+    /// sentinel base,
     /// that are outside the normal dispatch range.
     ///
     /// **This does NOT touch the static BIF dispatch path.**
@@ -798,7 +799,7 @@ impl BifResolver for BifTable {
             })
     }
 
-    /// Static-table-only resolution for [`dreamvm_ir::ExtFunc::bif_ref`].
+    /// Static-table-only resolution for the IR external-function BIF cache.
     ///
     /// Consults [`BifTable::lookup`] (the `by_mfa` static + ext index) and
     /// intentionally NOT the process-resolver: process BIFs dispatch through
@@ -813,7 +814,7 @@ impl BifResolver for BifTable {
     /// Process-BIF-table-only resolution for direct `call_ext` hints.
     ///
     /// [`BifTable::extend_process_bif_resolver`] stores sentinel [`BifRef`]
-    /// values whose offset from [`PROCESS_BIF_SENTINEL_BASE`] is the matching
+    /// values whose offset from the private process-BIF sentinel base is the matching
     /// [`crate::process::PROCESS_BIF_REGISTRY`] index. `ProcessBifTable::new`
     /// builds from the same registry order, so the offset is also the dispatch
     /// slot index.

@@ -262,8 +262,10 @@ runtime remains the embedder's responsibility.
   subscriber, CPU topology, and other process-wide facilities. This is not a
   hostile-tenant or crash-isolation boundary.
 - Blocking eval and call have no caller timeout. Blocking multi-call uses one
-  shared deadline. Off-VM `Node` calls to global and `via` destinations require
-  its async BEAM resolver; fibers run the same callbacks through the scheduler.
+  shared deadline and currently polls outstanding receivers every millisecond,
+  making large fan-outs O(n) per poll. Off-VM `Node` calls to global and `via`
+  destinations require its async BEAM resolver; fibers run the same callbacks
+  through the scheduler.
 - `compile_and_load` has no filesystem or epp context. It does not resolve
   includes or preserve source-file chunks like `erlc`.
 - Typed gen_servers do not expose deferred replies. Applications needing

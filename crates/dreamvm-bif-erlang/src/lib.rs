@@ -1,52 +1,38 @@
-//! `dreamvm-bif-erlang`: `erlang:` module BIFs, v0.2.
-// Safe Rust is the default. The workspace forbids `unsafe`; this crate downgrades
-// that to `unsafe_code = "deny"` (in `Cargo.toml`) so two audited modules can each
-// open it with a narrow `#[allow(unsafe_code)]`:
-// - `zlib_deflate_ffi` wraps libz-sys's `z_stream` for `zlib:deflateParams/3`
-//   mid-stream continuity, the ONLY way to match OTP's live `deflateParams` (no
-//   safe wrapper exists; the C zlib backend errors and the pure-Rust zlib-rs
-//   backend is not byte-identical to OTP).
-// - `wcwidth_ffi` calls the host libc `wcwidth(3)` for `prim_tty:wcwidth/1` so
-//   REPL column math matches the same host's C BEAM glibc tables (no safe wrapper
-//   exists; `unicode-width`'s UAX#11 disagrees with glibc).
-// Both are necessary-FFI unsafe per ADR 0021, NOT perf-unsafe (ADR 0009). No
-// `unsafe` appears anywhere else in the crate.
+//! BIF implementations for Erlang and closely related runtime modules.
 //!
-//! ## What this crate is
+//! This crate contains arithmetic, comparison, process, tracing, code-loading,
+//! binary, Unicode, regular-expression, terminal, and zlib operations used by
+//! DREAM's BEAM runtime. BIFs are registered by module/function/arity and
+//! resolved into a VM-local [`BifTable`] during startup.
 //!
-//! Native Rust implementations of the 18 `erlang:` BIFs exercised by the
-//! factorial run path: integer arithmetic, integer comparison, two type-test
-//! guards, and the three exception-raising BIFs.
+//! Most BIF bodies use `#[dreamvm_bif_macro::bif]`. The macro generates the
+//! scheduler wrapper, reduction-cost function, and link-time registration.
+//! Operations that require a process table or an [`Env`](dreamvm_bif_traits::Env)
+//! use the separate process-aware registries exported by this crate.
 //!
-//! v0.2: all BIF bodies are written via `#[dreamvm_bif_macro::bif]` (ADR 0003).
-//! The macro generates:
-//! - `<name>_inner(arg1, ...) -> Result<Term, Exception>` -- the raw body.
-//! - `<name>_cost(&arg1, ...) -> u32` -- the cost function.
-//! - `<name>_bif<P, Proc>(process: &mut Proc, args: &[Term]) -> Term` -- the
-//!   per-pool generic wrapper (P: SchedulingPolicy, Proc: BifProcess).
+//! ## Runtime boundaries
 //!
-//! The shim (`<name>_shim`) is submitted to the inventory via
-//! `inventory::submit!{ BifRegistration { ... } }`. The `_bif` wrappers are
-//! available for direct use by callers with a concrete `Proc` type.
+//! The scheduler remains the owner of process state. Process-aware BIFs receive
+//! that state through explicit traits and tables rather than reaching into the
+//! interpreter. I/O-capable operations either return a trap for asynchronous
+//! work or use the runtime-owned host abstractions for their subsystem.
 //!
-//! ## Dispatch model (v0.2+)
+//! Safe Rust is the default. Two modules contain narrowly scoped FFI under ADR
+//! 0021: `zlib_deflate_ffi` preserves live `deflateParams/3` stream semantics,
+//! and `wcwidth_ffi` uses the same host `wcwidth(3)` behavior as OTP's terminal
+//! code. The optional `c-pcre2` feature uses PCRE2 through its safe Rust wrapper
+//! for regex features the default backend cannot represent.
 //!
-//! Each `#[bif]`-annotated function emits an `inventory::submit!` at link
-//! time. At VM startup, [`BifTable::new`] walks `inventory::iter()` and
-//! builds a [`HashMap`] keyed by `(module, function, arity)` MFA. The
-//! returned [`BifRef`] is an index into the table's internal Vec; it is
-//! stable within a VM instance but re-resolved on restart.
+//! ## Verification
 //!
-//! ## Layer
-//!
-//! Layer 6 (see ADR 0001 and `crates/xtask/src/main.rs::layer_map`). Depends
-//! on `dreamvm-bif-traits` (layer 5), `dreamvm-term` (layer 4), and
-//! `dreamvm-error` (layer 5). Does not depend on `dreamvm-interp`; the
-//! dependency flows the other way.
-//!
-//! ## Runtime stance
-//!
-//! Sans-io. Pure function calls; no I/O, no async, no `tokio`. Per ADR 0002.
+//! Unit and integration tests cover dispatch shape and local invariants. Oracle
+//! and differential tests compare BEAM-visible results with the OTP version
+//! pinned by `mise.toml`. Run `cargo test -p dreamvm-bif-erlang`; enable
+//! `c-pcre2` separately when changing the optional regex backend.
+
+// Safe Rust is the default. The crate uses `unsafe_code = "deny"` so the two
+// ADR 0021 FFI modules can open only their own audited blocks. No other module
+// should contain unsafe code.
 
 mod arith;
 mod binary_mod;
@@ -124,7 +110,7 @@ pub use process::{
     EXIT_SIGNAL_COST,
     EXIT2_COST,
     FUNCTION_EXPORTED_COST,
-    // v0.5 Phase 2 batch 5: group_leader + garbage_collect costs.
+    // Process ownership and garbage-collection costs.
     GARBAGE_COLLECT0_COST,
     GARBAGE_COLLECT1_COST,
     GROUP_LEADER0_COST,
@@ -137,14 +123,14 @@ pub use process::{
     PROCESS_INFO_COST,
     ProcessBifKind,
     ProcessBifTable,
-    // v0.4 name registry BIF costs.
+    // Name-registry BIF costs.
     REGISTER_COST,
     REGISTERED_COST,
-    // Reduction costs for the migrated v0.2 BIFs (preserved for backward compat).
+    // Core process BIF costs.
     SELF_COST,
     SEND_AFTER_COST,
     SEND_COST,
-    // v0.3 BIF costs.
+    // Spawn and messaging costs.
     SEND3_COST,
     SPAWN_COST,
     SPAWN_LINK_COST,
@@ -164,12 +150,9 @@ pub use process::{
 };
 pub use vm_registries::{VmRegistries, clear_current_vm, current_vm, set_current_vm};
 
-// v0.8 B6 term services: Rust-callable twins of the observability/codec BIFs,
-// exposed at the same layer as the BIF bodies they share machinery with (the
-// public interop crate re-exports these once it is born in B1). `phash2` lets
-// native code join the BEAM cluster's portable-hash ring; the encode surface
-// gives content-addressing / signing consumers the `term_to_binary` guarantees
-// by name.
+// Rust-callable twins of term services implemented by this crate. `phash2`
+// lets native code use BEAM's portable hash; the encoding surface exposes the
+// same external-term options as `term_to_binary`.
 pub use dreamvm_etf::MinorVersion;
 pub use phash2::{phash2, phash2_range};
 pub use term_to_binary::{EncodeError, EncodeOptions, term_to_external};

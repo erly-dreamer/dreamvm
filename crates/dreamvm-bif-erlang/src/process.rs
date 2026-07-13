@@ -10599,7 +10599,7 @@ impl ProcessBifTable {
     ///
     /// The `Env`-pole twin of [`Self::dispatch`]: same index space, same cost
     /// accounting, same panic isolation -- the body just receives the erased
-    /// [`EnvOps`](dreamvm_bif_traits::EnvOps) handle instead of a raw
+    /// [`EnvOps`] handle instead of a raw
     /// `&mut ProcessTable`. The caller (the interpreter) owns constructing the
     /// `Env`, because only it can name the concrete `ProcessImpl` / `ProcessBifCtx`
     /// pair the `Env` borrows.
