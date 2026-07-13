@@ -122,15 +122,20 @@ Fixture management:
   under each fixture location's `sources/` via the mise-pinned
   `erlc`, and rewrite `.provenance.toml`. Provenance covers `.erl`
   and `.S` (hand-crafted assembly) sources that have a committed
-  `.beam`. The provenance is rewritten when any source hash, the
-  pinned OTP version, or the git commit differs from the recorded
-  values.
+  `.beam`. Source, OTP-version, or compile-pipeline changes trigger a
+  rebuild; `--force` rebuilds unconditionally.
 - `verify-fixtures` -- read-only: confirm each recorded `.erl`/`.S`
   hash still matches its source (no OTP toolchain needed).
+- `verify-fixtures-deep [STEM ...]` -- read-only: recompile all Erlang
+  fixtures, or only the named stems, through the pinned pipeline and
+  byte-compare them with the committed files. A full run is deliberately
+  opt-in because it starts hundreds of compiler processes.
 - `verify-otp-fixtures` -- byte-compare each committed `otp/<mod>.beam`
   against the pinned OTP install's copy (OTP-pin drift check).
-- `refresh-fixture-provenance` -- recompute source hashes and rewrite
-  `.provenance.toml` without recompiling any `.beam` (no OTP needed).
+- `refresh-fixture-provenance` -- record new precompiled fixtures and
+  recipe-generated assembly/escript fixtures without OTP. It refuses to
+  update a changed, previously recorded `.erl` source because a hash-only
+  refresh cannot prove that its `.beam` was rebuilt.
 
 Reporting + lifecycle:
 
@@ -211,8 +216,10 @@ Reporting + lifecycle:
   pinned-launcher differential on Unix.
 - The oracle commands drive the pinned OTP toolchain; `gen-all-oracles`
   is verification-only and leaves the worktree clean.
-- `gen-fixtures` records `.erl` and `.S` provenance and refreshes it
-  on any source / OTP-version / git-commit change.
+- `gen-fixtures` records `.erl` and `.S` provenance and refreshes it on a
+  source, OTP-version, or compile-pipeline change. `verify-fixtures-deep`
+  byte-compares canonical recompilation when a release or fixture change needs
+  the stronger check.
 - `prune-worktrees` never deletes the worktree it runs from.
 - The load-bearing pure logic (layer-map coverage, upward-violation
   detection, `bif-gap-sweep` caller-union and known-BIF aggregation,

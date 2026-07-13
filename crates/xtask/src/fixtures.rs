@@ -34,7 +34,7 @@
 //! An OTP pin bump triggers both recompilation and a fresh provenance write
 //! (BC F-0001). A compile-flag change does the same (BC F-0002).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
@@ -334,7 +334,9 @@ fn gen_one_location(
         );
         std::fs::write(&provenance_path, &provenance)
             .map_err(|e| format!("writing {}: {e}", provenance_path.display()))?;
-        let reason = if hashes_changed {
+        let reason = if force {
+            "forced rebuild"
+        } else if hashes_changed {
             "source hashes changed"
         } else if otp_changed {
             "OTP version changed"
@@ -534,6 +536,119 @@ pub fn cmd_verify_fixtures() -> Result<(), String> {
             mismatches.len()
         ))
     }
+}
+
+/// Recompile committed Erlang fixtures and compare the resulting bytes.
+///
+/// This is the read-only counterpart to [`cmd_gen_fixtures`]. It uses the
+/// same pinned compiler, flags, working directory, and scrubbed environment,
+/// but writes into temporary directories. An empty `filters` slice checks the
+/// whole corpus. Otherwise, each entry selects one fixture stem.
+pub fn cmd_verify_fixtures_deep(filters: &[String]) -> Result<(), String> {
+    if !mise_available() {
+        return Err(
+            "mise not found on PATH; verify-fixtures-deep needs the pinned OTP toolchain. \
+             Install it with `mise install`, then retry."
+                .to_string(),
+        );
+    }
+
+    let workspace_root = workspace_root()?;
+    let otp_version = read_pinned_otp_version(&workspace_root)?;
+    let requested: HashSet<&str> = filters.iter().map(String::as_str).collect();
+    let mut found: HashSet<String> = HashSet::new();
+    let mut mismatches = Vec::new();
+    let mut checked = 0usize;
+
+    for loc in fixture_locations(&workspace_root) {
+        let generated = tempfile::tempdir()
+            .map_err(|e| format!("creating temporary fixture output for {}: {e}", loc.label))?;
+        let entries = std::fs::read_dir(&loc.sources_dir)
+            .map_err(|e| format!("reading {}: {e}", loc.sources_dir.display()))?;
+        let mut sources = Vec::new();
+        for entry in entries {
+            let path = entry
+                .map_err(|e| format!("reading {} entry: {e}", loc.sources_dir.display()))?
+                .path();
+            if path.extension().and_then(|ext| ext.to_str()) == Some("erl") {
+                sources.push(path);
+            }
+        }
+        sources.sort();
+
+        for source in sources {
+            let stem = source
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .ok_or_else(|| format!("source has no UTF-8 stem: {}", source.display()))?;
+            if !requested.is_empty() && !requested.contains(stem) {
+                continue;
+            }
+            found.insert(stem.to_string());
+
+            compile_erl(&source, &loc.sources_dir, generated.path())?;
+            let generated_beam = generated.path().join(format!("{stem}.beam"));
+            let committed_beam = loc.fixtures_dir.join(format!("{stem}.beam"));
+            let generated_bytes = std::fs::read(&generated_beam)
+                .map_err(|e| format!("reading generated {}: {e}", generated_beam.display()))?;
+            let committed_bytes = match std::fs::read(&committed_beam) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    mismatches.push(format!(
+                        "MISSING [{}]: {} ({e})",
+                        loc.label,
+                        committed_beam.display()
+                    ));
+                    continue;
+                }
+            };
+
+            if let Some((committed_hash, generated_hash)) =
+                fixture_byte_mismatch(&committed_bytes, &generated_bytes)
+            {
+                mismatches.push(format!(
+                    "BYTE MISMATCH [{}]: {stem}.beam\n  committed: {committed_hash}\n  generated: {generated_hash}",
+                    loc.label
+                ));
+            } else {
+                eprintln!("verify-fixtures-deep [{}]: ok  {stem}", loc.label);
+                checked += 1;
+            }
+        }
+    }
+
+    let mut missing_filters = requested
+        .iter()
+        .filter(|stem| !found.contains(**stem))
+        .copied()
+        .collect::<Vec<_>>();
+    missing_filters.sort();
+    if !missing_filters.is_empty() {
+        return Err(format!(
+            "verify-fixtures-deep: unknown fixture stem(s): {}",
+            missing_filters.join(", ")
+        ));
+    }
+
+    if mismatches.is_empty() {
+        eprintln!(
+            "verify-fixtures-deep: all {checked} selected fixture(s) byte-match OTP {otp_version} -- ok"
+        );
+        Ok(())
+    } else {
+        for mismatch in &mismatches {
+            eprintln!("{mismatch}");
+        }
+        Err(format!(
+            "verify-fixtures-deep: {} fixture(s) differ; regenerate with \
+             `cargo xtask gen-fixtures --force` and review every changed blob",
+            mismatches.len()
+        ))
+    }
+}
+
+fn fixture_byte_mismatch(committed: &[u8], generated: &[u8]) -> Option<(String, String)> {
+    (committed != generated).then(|| (sha256_of_bytes(committed), sha256_of_bytes(generated)))
 }
 
 /// Verify each committed `fixtures/otp/<mod>.beam` against the byte-for-byte
@@ -1114,13 +1229,16 @@ pub fn cmd_check_fixture_provenance() -> Result<(), String> {
 /// ## When to use instead of `gen-fixtures`
 ///
 /// `gen-fixtures` requires the mise-pinned OTP toolchain (it runs `erlc`).
-/// `refresh-fixture-provenance` only needs the `.erl` sources -- no OTP
-/// installation required. Use it when:
+/// `refresh-fixture-provenance` does not need an OTP installation. Use it when:
 ///
 /// - You added a pre-compiled `.beam` to the fixtures directory alongside its
 ///   `.erl` source and want to record the provenance without a full regen.
-/// - The OTP toolchain is unavailable in the current environment (e.g. CI
-///   runner without mise) and you need to update hash records only.
+/// - You regenerated an assembly- or escript-backed fixture through its own
+///   recipe and need to update the recipe hash.
+///
+/// It refuses to bless a changed, previously recorded `.erl` source. Only the
+/// pinned compiler can prove that the committed `.beam` corresponds to that
+/// source; use `gen-fixtures` for those changes.
 ///
 /// ## What it writes
 ///
@@ -1143,6 +1261,7 @@ pub fn cmd_refresh_fixture_provenance() -> Result<(), String> {
 
 fn refresh_one_location(loc: &FixtureLocation, workspace_root: &Path) -> Result<(), String> {
     let provenance_path = loc.fixtures_dir.join(".provenance.toml");
+    let recorded_hashes = read_existing_source_hashes(&provenance_path);
 
     // Preserve otp_version from existing provenance if present.
     let otp_version = read_otp_version_from_provenance(&provenance_path)
@@ -1190,6 +1309,13 @@ fn refresh_one_location(loc: &FixtureLocation, workspace_root: &Path) -> Result<
                 }
             }
             let sha256_hex = sha256_of_file(&path)?;
+            ensure_refresh_does_not_bless_changed_erl(
+                loc.label,
+                &stem,
+                ext,
+                recorded_hashes.get(&stem).map(String::as_str),
+                &sha256_hex,
+            )?;
             source_hashes.push((stem, sha256_hex));
         }
     }
@@ -1245,6 +1371,25 @@ fn refresh_one_location(loc: &FixtureLocation, workspace_root: &Path) -> Result<
         path = provenance_path.display()
     );
 
+    Ok(())
+}
+
+fn ensure_refresh_does_not_bless_changed_erl(
+    location: &str,
+    stem: &str,
+    extension: &str,
+    recorded_hash: Option<&str>,
+    current_hash: &str,
+) -> Result<(), String> {
+    if extension == "erl"
+        && let Some(recorded_hash) = recorded_hash
+        && recorded_hash != current_hash
+    {
+        return Err(format!(
+            "refresh-fixture-provenance [{location}]: refusing to update changed source \
+             {stem}.erl without recompiling its .beam; run `cargo xtask gen-fixtures`"
+        ));
+    }
     Ok(())
 }
 
@@ -2153,6 +2298,76 @@ arith     = \"cafebabe\"\n\
         assert!(
             read_escript_fixtures(fixtures).is_err(),
             "malformed manifest must error, not be silently skipped"
+        );
+    }
+
+    #[test]
+    fn deep_fixture_comparison_accepts_identical_bytes() {
+        assert_eq!(fixture_byte_mismatch(b"same beam", b"same beam"), None);
+    }
+
+    #[test]
+    fn deep_fixture_comparison_reports_both_hashes_for_drift() {
+        let (committed, generated) =
+            fixture_byte_mismatch(b"stale beam", b"current beam").expect("bytes differ");
+
+        assert_eq!(committed, sha256_of_bytes(b"stale beam"));
+        assert_eq!(generated, sha256_of_bytes(b"current beam"));
+        assert_ne!(committed, generated);
+    }
+
+    #[test]
+    fn hash_only_refresh_rejects_a_changed_existing_erlang_source() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sources_dir = dir.path().join("sources");
+        let fixtures_dir = dir.path().join("fixtures");
+        std::fs::create_dir(&sources_dir).expect("sources dir");
+        std::fs::create_dir(&fixtures_dir).expect("fixtures dir");
+        std::fs::write(
+            sources_dir.join("cfg_reload_driver.erl"),
+            b"-module(cfg_reload_driver).\n%% changed source\n",
+        )
+        .expect("source");
+        std::fs::write(fixtures_dir.join("cfg_reload_driver.beam"), b"stale beam").expect("beam");
+        std::fs::write(
+            fixtures_dir.join(".provenance.toml"),
+            "otp_version = \"29.0.1\"\n\n[sources]\ncfg_reload_driver = \"old-source-hash\"\n",
+        )
+        .expect("provenance");
+        let location = FixtureLocation {
+            label: "test-fixtures",
+            sources_dir,
+            fixtures_dir,
+        };
+
+        let error = refresh_one_location(&location, dir.path())
+            .expect_err("a source-only refresh would hide bytecode drift");
+
+        assert!(error.contains("gen-fixtures"));
+        assert!(error.contains("cfg_reload_driver.erl"));
+    }
+
+    #[test]
+    fn hash_only_refresh_accepts_new_and_recipe_generated_fixtures() {
+        assert!(
+            ensure_refresh_does_not_bless_changed_erl(
+                "test-fixtures",
+                "new_fixture",
+                "erl",
+                None,
+                "new-source-hash",
+            )
+            .is_ok()
+        );
+        assert!(
+            ensure_refresh_does_not_bless_changed_erl(
+                "test-fixtures",
+                "assembly_fixture",
+                "S",
+                Some("old-recipe-hash"),
+                "new-recipe-hash",
+            )
+            .is_ok()
         );
     }
 }

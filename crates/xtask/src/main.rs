@@ -121,14 +121,19 @@
 //! - `verify-fixtures`    -- verify that every committed `.erl` source matches
 //!   its recorded sha256 in `.provenance.toml`. Read-only; safe for CI.
 //!   Reports mismatches (source edited without re-running gen-fixtures).
+//! - `verify-fixtures-deep [STEM ...]` -- recompile Erlang fixtures through the
+//!   pinned pipeline and byte-compare them with the committed `.beam` files.
+//!   Read-only and intentionally opt-in because a full run starts hundreds of
+//!   compiler processes.
 //! - `check-fixture-provenance` -- for every `.beam` in the fixture directories,
 //!   assert a provenance entry exists and the `.erl` source SHA-256 matches the
 //!   recorded hash. Beam-centric complement to `verify-fixtures` (which is
 //!   provenance-centric). Wired into `just gate`.
 //! - `refresh-fixture-provenance` -- recompute the SHA-256 of every `.erl`
 //!   source and update `.provenance.toml` without recompiling any `.beam`.
-//!   OTP toolchain not required. Use after adding a pre-compiled fixture or
-//!   when the OTP toolchain is unavailable.
+//!   OTP toolchain not required. It accepts new pre-compiled fixtures and
+//!   recipe-generated fixtures, but refuses changed, previously recorded
+//!   Erlang sources because a hash-only refresh cannot prove the bytecode.
 //! - `check-bif-duplicates` -- walk the inventory-collected BIFs and the
 //!   static `PROCESS_BIF_REGISTRY`, assert each `(module, name, arity)` triple
 //!   appears exactly once. Duplicate `#[bif]` annotations (the `crc32` clash
@@ -194,6 +199,10 @@ fn main() {
             exit_on_err(fixtures::cmd_gen_fixtures(force))
         }
         Some("verify-fixtures") => exit_on_err(fixtures::cmd_verify_fixtures()),
+        Some("verify-fixtures-deep") => {
+            let filters = args.collect::<Vec<_>>();
+            exit_on_err(fixtures::cmd_verify_fixtures_deep(&filters))
+        }
         Some("verify-otp-fixtures") => exit_on_err(fixtures::cmd_verify_otp_fixtures()),
         Some("check-fixture-provenance") => exit_on_err(fixtures::cmd_check_fixture_provenance()),
         Some("refresh-fixture-provenance") => {
@@ -349,6 +358,9 @@ fn usage() {
     );
     eprintln!("  verify-fixtures    verify .erl sha256 matches provenance (read-only; CI-safe)");
     eprintln!(
+        "  verify-fixtures-deep [STEM ...]  recompile and byte-compare committed Erlang fixtures"
+    );
+    eprintln!(
         "  verify-otp-fixtures  verify committed otp/*.beam match the pinned OTP install (drift check)"
     );
     eprintln!(
@@ -356,8 +368,8 @@ fn usage() {
          provenance entry and its .erl source hash must match; wired into `just gate`"
     );
     eprintln!(
-        "  refresh-fixture-provenance  update .provenance.toml source hashes without \
-         recompiling (no OTP toolchain needed)"
+        "  refresh-fixture-provenance  record new precompiled/recipe fixture hashes without \
+         recompiling; refuses changed Erlang sources"
     );
     eprintln!(
         "  install              produce the OTP-compatible DREAM install tree under \
