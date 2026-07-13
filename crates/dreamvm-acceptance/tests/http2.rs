@@ -43,6 +43,7 @@ use std::time::Duration;
 
 mod harness;
 
+use dreamvm_acceptance::prerequisite::unavailable;
 use harness::start_single_daemon_no_dist_with_acceptance_app;
 
 /// HTTP/2-over-TLS: ALPN negotiates `h2`, then a real `curl --http2` request
@@ -53,11 +54,10 @@ fn http2_alpn_negotiate_and_get() {
         return;
     };
 
-    // curl is the external HTTP/2 client. Skip green if it is absent or lacks
-    // the nghttp2 feature -- this box (and CI) ship it, but a stripped
-    // environment should not red the gate.
+    // curl is the external HTTP/2 client. Direct cargo runs may skip when it is
+    // absent; `just acceptance` treats the same condition as a failure.
     if !curl_supports_http2() {
-        eprintln!("SKIP: `curl` with HTTP/2 (nghttp2) support not found on PATH");
+        unavailable("`curl` with HTTP/2 support is not available on PATH");
         return;
     }
 

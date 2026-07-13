@@ -209,9 +209,12 @@ _acceptance-runtime: _guard-cargo-target
 # Example:
 #   just acceptance-test tokenboard_native_gen_call
 acceptance-test test filter="": _acceptance-runtime
-    target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAM_CLI_BIN="$target_dir/release/dreamvm-tokenboard" RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test "{{ test }}" "{{ filter }}" -- --test-threads=1 --nocapture
+    target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAM_ACCEPTANCE_STRICT=1 DREAM_CLI_BIN="$target_dir/release/dreamvm-tokenboard" RUSTFLAGS="--cfg acceptance" bash scripts/strict-test.sh cargo test -p dreamvm-acceptance --test "{{ test }}" "{{ filter }}" -- --test-threads=1 --nocapture
 
 acceptance: _acceptance-runtime
+    DREAM_ACCEPTANCE_STRICT=1 bash scripts/strict-test.sh just _acceptance-suite
+
+_acceptance-suite:
     RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test cluster -- --test-threads=1
     cargo test -p dreamvm-acceptance --test multi_peer_remote_monitor -- --test-threads=1
     RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test channels -- --test-threads=1

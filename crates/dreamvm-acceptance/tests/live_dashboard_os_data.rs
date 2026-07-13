@@ -28,14 +28,15 @@
 //!
 //! `#![cfg(acceptance)]` (same as `phoenix_features.rs`). Run via
 //! `RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance
-//! --test live_dashboard_os_data`. Self-skips green when the toolchain / ebins
-//! / release binary / `curl` are absent.
+//! --test live_dashboard_os_data`. Direct cargo runs may skip when an external
+//! prerequisite is absent; `just acceptance` treats that as a failure.
 #![cfg(acceptance)]
 
 use std::process::Command;
 
 mod harness;
 
+use dreamvm_acceptance::prerequisite::unavailable;
 use harness::start_single_daemon_no_dist_with_acceptance_app;
 
 /// `curl` GET over the cluster CA against the daemon's HTTPS endpoint, on
@@ -65,7 +66,7 @@ fn live_dashboard_os_data_page_renders() {
         return;
     };
     if Command::new("curl").arg("--version").output().is_err() {
-        eprintln!("SKIP: `curl` not found on PATH");
+        unavailable("`curl` is not available on PATH");
         return;
     }
 

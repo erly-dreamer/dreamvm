@@ -1,7 +1,7 @@
-//! OS-process orchestration support for the G1 acceptance cluster.
+//! OS-process orchestration support for acceptance clusters.
 //!
 //! Everything here drives *real* processes and sockets: a private `epmd`, three
-//! `dreamvm-cli daemon` children, and (for the G1b seam) a TLS client. Nothing
+//! `dreamvm daemon` children, and TLS clients. Nothing
 //! is mocked. The guards (`EpmdGuard`, `DaemonGuard`) tear their process down on
 //! drop, so a panicking assertion still cleans up -- no leaked daemons or held
 //! EPMD port. `Cluster` owns all the guards and drops them in declaration order
@@ -21,6 +21,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use dreamvm_acceptance::pki::ClusterPki;
+use dreamvm_acceptance::prerequisite::{require, unavailable};
 
 /// The shared cluster cookie. All three daemons + any prober use this.
 pub const COOKIE: &str = "g1acceptancecookie";
@@ -31,7 +32,7 @@ pub const COOKIE: &str = "g1acceptancecookie";
 pub const NODE_NAMES: [&str; 3] = ["n1@127.0.0.1", "n2@127.0.0.1", "n3@127.0.0.1"];
 
 // ---------------------------------------------------------------------------
-// Toolchain discovery + self-skip
+// Toolchain discovery and prerequisite reporting
 // ---------------------------------------------------------------------------
 
 /// Build a `Command` for an OTP program, routed through `mise exec` when
@@ -58,9 +59,8 @@ pub fn epmd_available() -> bool {
     match otp_command("epmd").arg("-version").output() {
         Ok(out) => out.status.success() || !out.stderr.is_empty() || !out.stdout.is_empty(),
         Err(_) => {
-            eprintln!(
-                "SKIP: `epmd` not runnable on PATH (install the mise OTP toolchain via \
-                 `mise install` to run the G1 acceptance cluster)"
+            unavailable(
+                "`epmd` is not runnable on PATH; run `mise install` to install the pinned OTP toolchain",
             );
             false
         }
@@ -553,9 +553,8 @@ pub fn start_single_daemon_with_acceptance_app() -> Option<SingleDaemon> {
     let ebins = match acceptance_ebins() {
         Some(e) => e,
         None => {
-            eprintln!(
-                "SKIP: acceptance ebins not built. Run `just acceptance-fixtures` to \
-                 provision OTP / Elixir / dream_acceptance ebin directories."
+            unavailable(
+                "acceptance ebins are not built; run `just acceptance-fixtures` to provision OTP, Elixir, and dream_acceptance",
             );
             return None;
         }
@@ -563,9 +562,8 @@ pub fn start_single_daemon_with_acceptance_app() -> Option<SingleDaemon> {
     let bin = match dream_cli_bin() {
         Some(b) => b,
         None => {
-            eprintln!(
-                "SKIP: `dreamvm-cli` release binary not found. Run \
-                 `cargo build --release -p dreamvm-cli`."
+            unavailable(
+                "the dreamvm release binary was not found; run `cargo build --release -p dreamvm-cli`",
             );
             return None;
         }
@@ -576,7 +574,7 @@ pub fn start_single_daemon_with_acceptance_app() -> Option<SingleDaemon> {
     // in (without a node name, daemon_cmd's run_node skips the loop
     // and just parks on wait_for_shutdown, which means no one drives
     // the bandit acceptors).
-    let epmd = EpmdGuard::start()?;
+    let epmd = require(EpmdGuard::start(), "could not start a private EPMD")?;
     let epmd_addr = epmd.address();
     let pki = ClusterPki::generate("single", 1);
     let dir = TempDir::new("single");
@@ -620,7 +618,9 @@ pub fn start_single_daemon_with_acceptance_app() -> Option<SingleDaemon> {
     match check {
         Ok(status) if status.success() => {}
         other => {
-            eprintln!("SKIP: `dreamvm-cli daemon --check` did not exit 0: {other:?}");
+            unavailable(format!(
+                "`dreamvm daemon --check` did not succeed: {other:?}"
+            ));
             return None;
         }
     }
@@ -634,8 +634,8 @@ pub fn start_single_daemon_with_acceptance_app() -> Option<SingleDaemon> {
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
-        .spawn()
-        .ok()?;
+        .spawn();
+    let child = require(child.ok(), "could not start the single DREAM daemon")?;
 
     Some(SingleDaemon {
         daemon: DaemonGuard {
@@ -679,9 +679,8 @@ pub fn start_single_daemon_no_dist_with_acceptance_app() -> Option<SingleDaemon>
     let ebins = match acceptance_ebins() {
         Some(e) => e,
         None => {
-            eprintln!(
-                "SKIP: acceptance ebins not built. Run `just acceptance-fixtures` to \
-                 provision OTP / Elixir / dream_acceptance ebin directories."
+            unavailable(
+                "acceptance ebins are not built; run `just acceptance-fixtures` to provision OTP, Elixir, and dream_acceptance",
             );
             return None;
         }
@@ -689,9 +688,8 @@ pub fn start_single_daemon_no_dist_with_acceptance_app() -> Option<SingleDaemon>
     let bin = match dream_cli_bin() {
         Some(b) => b,
         None => {
-            eprintln!(
-                "SKIP: `dreamvm-cli` release binary not found. Run \
-                 `cargo build --release -p dreamvm-cli`."
+            unavailable(
+                "the dreamvm release binary was not found; run `cargo build --release -p dreamvm-cli`",
             );
             return None;
         }
@@ -725,7 +723,9 @@ pub fn start_single_daemon_no_dist_with_acceptance_app() -> Option<SingleDaemon>
     match check {
         Ok(status) if status.success() => {}
         other => {
-            eprintln!("SKIP: `dreamvm-cli daemon --check` did not exit 0: {other:?}");
+            unavailable(format!(
+                "`dreamvm daemon --check` did not succeed: {other:?}"
+            ));
             return None;
         }
     }
@@ -739,15 +739,15 @@ pub fn start_single_daemon_no_dist_with_acceptance_app() -> Option<SingleDaemon>
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
-        .spawn()
-        .ok()?;
+        .spawn();
+    let child = require(child.ok(), "could not start the dist-less DREAM daemon")?;
 
     // EpmdGuard:start() spawns a private epmd, but the no-dist daemon
     // doesn't need it. Reuse the existing SingleDaemon shape; the
     // `_epmd` field is `Option`-shaped via the same drop-on-scope
     // pattern as the dist-enabled variant. To keep the struct
     // signature aligned, start one EpmdGuard and let it idle.
-    let epmd = EpmdGuard::start()?;
+    let epmd = require(EpmdGuard::start(), "could not start a private EPMD")?;
     Some(SingleDaemon {
         daemon: DaemonGuard {
             node: NO_DIST_LABEL.to_string(),
@@ -792,9 +792,8 @@ pub fn start_captured_serving_daemon_at(schedulers: usize) -> Option<CapturedDae
     let ebins = match acceptance_ebins() {
         Some(e) => e,
         None => {
-            eprintln!(
-                "SKIP: acceptance ebins not built. Run `just acceptance-fixtures` to \
-                 provision OTP / Elixir / dream_acceptance ebin directories."
+            unavailable(
+                "acceptance ebins are not built; run `just acceptance-fixtures` to provision OTP, Elixir, and dream_acceptance",
             );
             return None;
         }
@@ -802,9 +801,8 @@ pub fn start_captured_serving_daemon_at(schedulers: usize) -> Option<CapturedDae
     let bin = match dream_cli_bin() {
         Some(b) => b,
         None => {
-            eprintln!(
-                "SKIP: `dreamvm-cli` release binary not found. Run \
-                 `cargo build --release -p dreamvm-cli`."
+            unavailable(
+                "the dreamvm release binary was not found; run `cargo build --release -p dreamvm-cli`",
             );
             return None;
         }
@@ -851,7 +849,9 @@ pub fn start_captured_serving_daemon_at(schedulers: usize) -> Option<CapturedDae
     match check {
         Ok(status) if status.success() => {}
         other => {
-            eprintln!("SKIP: `dreamvm-cli daemon --check` did not exit 0: {other:?}");
+            unavailable(format!(
+                "`dreamvm daemon --check` did not succeed: {other:?}"
+            ));
             return None;
         }
     }
@@ -882,10 +882,10 @@ pub fn start_captured_serving_daemon_at(schedulers: usize) -> Option<CapturedDae
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .spawn();
+    let child = require(child.ok(), "could not start the captured DREAM daemon")?;
 
-    let epmd = EpmdGuard::start()?;
+    let epmd = require(EpmdGuard::start(), "could not start a private EPMD")?;
     Some(CapturedDaemon {
         single: SingleDaemon {
             daemon: DaemonGuard {
@@ -1012,9 +1012,8 @@ pub fn start_cluster_with_acceptance_app() -> Option<Cluster> {
     let ebins = match acceptance_ebins() {
         Some(e) => e,
         None => {
-            eprintln!(
-                "SKIP: acceptance ebins not built. Run `just acceptance-fixtures` to \
-                 provision OTP / Elixir / dream_acceptance ebin directories."
+            unavailable(
+                "acceptance ebins are not built; run `just acceptance-fixtures` to provision OTP, Elixir, and dream_acceptance",
             );
             return None;
         }
@@ -1029,15 +1028,14 @@ fn start_cluster_inner(code_paths: Option<Vec<PathBuf>>) -> Option<Cluster> {
     let bin = match dream_cli_bin() {
         Some(b) => b,
         None => {
-            eprintln!(
-                "SKIP: `dreamvm-cli` release binary not found. Run \
-                 `cargo build --release -p dreamvm-cli` (the `just acceptance` recipe does this)."
+            unavailable(
+                "the dreamvm release binary was not found; run `cargo build --release -p dreamvm-cli`",
             );
             return None;
         }
     };
 
-    let epmd = EpmdGuard::start()?;
+    let epmd = require(EpmdGuard::start(), "could not start a private EPMD")?;
     let epmd_addr = epmd.address();
     let epmd_port = epmd.port;
     let pki = ClusterPki::generate("cluster", NODE_NAMES.len());
@@ -1096,7 +1094,9 @@ fn start_cluster_inner(code_paths: Option<Vec<PathBuf>>) -> Option<Cluster> {
     match check {
         Ok(status) if status.success() => {}
         other => {
-            eprintln!("SKIP: `dreamvm-cli daemon --check` did not exit 0: {other:?}");
+            unavailable(format!(
+                "`dreamvm daemon --check` did not succeed: {other:?}"
+            ));
             return None;
         }
     }
@@ -1147,8 +1147,8 @@ fn start_cluster_inner(code_paths: Option<Vec<PathBuf>>) -> Option<Cluster> {
             // visible in the test output (it is dev tooling; loud is good).
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
-            .spawn()
-            .ok()?;
+            .spawn();
+        let child = require(child.ok(), format!("could not start DREAM daemon {node}"))?;
         daemons.push(DaemonGuard {
             node: node.to_string(),
             dist_port,

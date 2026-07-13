@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "v0.5 G1 acceptance harness: spawns a 3-node DREAM cluster (real OS processes) over TLS dist and asserts cluster-formation + crash-handling"
+description = "Whole-system acceptance support for DREAM clusters and mixed Rust/BEAM applications"
 
 # Test-infra crate (ADR 0005 justification in docs/crates/dreamvm-acceptance.md):
 # it links no runtime crate into a shipped artifact -- the OS-process suite
