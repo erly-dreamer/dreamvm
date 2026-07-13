@@ -198,11 +198,10 @@ Errors report dispatch or destination-resolution failures, not remote process
 liveness. Calls can additionally fail on timeout, VM shutdown, an invalid
 reply envelope, or reply decoding.
 
-Blocking callers use `ProcessHandle::call_blocking` or
-`Node::call_blocking`. These variants have no timeout and must not run on a
-Tokio worker. There is currently no blocking general-purpose `send` operation;
-thread-home bodies can make blocking calls and use `ReplyTo::reply_via`, but
-ordinary outbound sends need an async owner.
+Blocking callers use `ProcessHandle::call_blocking`, `Node::call_blocking`, or
+their `send_blocking` counterparts. A blocking send waits for ingress capacity,
+not for the receiver to consume the message. These methods must not run on a
+Tokio worker.
 
 Fibers have scheduler-integrated `send` and `call` methods:
 
@@ -247,8 +246,8 @@ needed in a message or log; `ProcessHandle` also implements `Encode` as that
 pid.
 
 Async `Node::send` and `Node::call` resolve `global` and `via` destinations by
-calling the registry's `whereis_name/1`. Blocking calls cannot run that async
-resolver and return `NeedsAsyncResolver` for those two forms.
+calling the registry's `whereis_name/1`. Blocking sends and calls cannot run
+that async resolver and return `NeedsAsyncResolver` for those two forms.
 
 ### `Dest` inside a fiber
 

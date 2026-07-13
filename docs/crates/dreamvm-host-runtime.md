@@ -97,6 +97,9 @@ cooperate through the fiber receive, sleep, send, and call operations.
   pid is accepted only through the explicit `Node::bind_pid` operation.
 - `Node::send` uses the same destination rules and implements fire-and-forget
   BEAM send semantics.
+- `Node::send_blocking` is the OS-thread counterpart. It waits for bounded
+  ingress capacity but not receiver consumption; like other blocking methods,
+  global and `via` destinations still require the async resolver.
 - `Node::compile_and_load` compiles in-memory Erlang source through the OTP
   compiler running inside DREAM, then loads the resulting module.
 - `Node::spawn_gen_server`, `spawn_typed_gen_server`, and `spawn_process` expose

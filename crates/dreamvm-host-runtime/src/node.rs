@@ -144,6 +144,11 @@ impl ProcessHandle {
         self.node.send(self, msg).await
     }
 
+    /// Blocking counterpart to [`Self::send`] for an ordinary OS thread.
+    pub fn send_blocking(&self, msg: impl Encode) -> Result<(), SendError> {
+        self.node.send_blocking(self, msg)
+    }
+
     fn belongs_to(&self, node: &Node) -> bool {
         self.node.eval.shares_vm_ingress_with(&node.eval)
     }
@@ -748,6 +753,23 @@ impl Node {
         self.eval
             .send(dest, term)
             .await
+            .map_err(SendError::Dispatch)
+    }
+
+    /// Send `msg` from an ordinary OS thread, waiting only for VM ingress
+    /// capacity. The message is fire-and-forget once queued.
+    ///
+    /// Process handles, local names, and `{Name, Node}` destinations are
+    /// supported. Global and `via` names require the async resolver and return
+    /// [`SendError::Destination`]. Calling this method from a Tokio async
+    /// execution context panics; use [`Self::send`] there.
+    pub fn send_blocking(&self, to: impl IntoNodeDest, msg: impl Encode) -> Result<(), SendError> {
+        let term = OffHeapTerm::detach(&encode_owned_to_term(msg)).into_term();
+        let dest = self
+            .resolve_dest_blocking(to.into_node_dest())
+            .map_err(SendError::Destination)?;
+        self.eval
+            .send_blocking(dest, term)
             .map_err(SendError::Dispatch)
     }
 
@@ -1357,6 +1379,9 @@ pub enum SendError {
     Dispatch(EvalDispatchError),
     /// A `{global,_}`/`{via,_,_}` dest could not be resolved to a pid.
     Resolve(ResolveError),
+    /// The blocking path was given a destination that needs async resolution,
+    /// or a process handle belonging to another VM.
+    Destination(NodeDestError),
     /// A `reply_via` target term was neither a pid nor an alias ref (a
     /// structurally invalid reply target -- unreachable for a `ReplyTo` built by
     /// `classify`, kept honest for the trait's open surface).
@@ -1368,6 +1393,7 @@ impl std::fmt::Display for SendError {
         match self {
             Self::Dispatch(e) => write!(f, "send dispatch failed: {e}"),
             Self::Resolve(error) => write!(f, "send destination resolution failed: {error}"),
+            Self::Destination(error) => write!(f, "send destination invalid: {error}"),
             Self::BadReplyTarget => {
                 write!(f, "reply_via target was neither a pid nor an alias ref")
             }
@@ -1380,6 +1406,7 @@ impl std::error::Error for SendError {
         match self {
             Self::Dispatch(error) => Some(error),
             Self::Resolve(error) => Some(error),
+            Self::Destination(error) => Some(error),
             _ => None,
         }
     }

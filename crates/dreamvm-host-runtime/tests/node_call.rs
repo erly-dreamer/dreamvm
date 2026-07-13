@@ -352,6 +352,30 @@ async fn send_reaches_a_gen_server_as_handle_info() {
     drop(vm);
 }
 
+#[test]
+fn send_blocking_reaches_a_gen_server_from_an_os_thread() {
+    let rt = runtime();
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    spawn_gen_server::<InfoCounter>(&mut sched, atom("blocking_ic"), EtfTerm::Nil, rt.handle())
+        .expect("spawn info counter");
+    let vm = SchedulerRuntime::spawn(sched);
+
+    for _ in 0..3 {
+        vm.node()
+            .send_blocking(atom("blocking_ic"), Ping {})
+            .expect("queue blocking send");
+    }
+
+    let count: i64 = vm
+        .node()
+        .call_blocking(atom("blocking_ic"), Count {})
+        .expect("count call");
+    assert_eq!(count, 3, "each blocking send arrived as handle_info");
+
+    drop(vm);
+    drop(rt);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn embedded_runtime_borrows_the_host_runtime() {
     // The `14-embedding.md` lent-runtime mode: the host owns the tokio runtime

@@ -106,8 +106,7 @@ Fibers provide receive, sleep, self, send, call, multi-call, and PG monitoring.
 They do not yet expose eval, standalone links or process monitoring,
 demonitoring, or native timer verbs. Async and thread contexts expose self and
 receive; they use a captured `Node` for calls and replies, but likewise have no
-standalone lifecycle effects. Thread homes also lack a blocking
-fire-and-forget send operation.
+standalone lifecycle effects.
 
 Evidence: `dreamvm-fiber::handle`, `AsyncCtx`, `ThreadCtx`, and `Node` enumerate
 the current effect surfaces. Owner: native process homes in the

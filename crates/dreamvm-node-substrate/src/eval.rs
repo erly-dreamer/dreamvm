@@ -319,6 +319,23 @@ impl EvalHandle {
         result.map_err(|_| EvalDispatchError::SchedulerGone)
     }
 
+    /// Blocking counterpart to [`Self::send`]. Waits for bounded ingress
+    /// capacity, then returns once the send has been queued. The scheduler
+    /// delivers it asynchronously; this method does not wait for the receiver
+    /// to consume the message.
+    ///
+    /// Panics when called from an asynchronous Tokio execution context. It is
+    /// intended for ordinary OS threads and DREAM's thread process home.
+    pub fn send_blocking(&self, dest: SendDest, msg: DreamTerm) -> Result<(), EvalDispatchError> {
+        let result = self.ingress.blocking_send(HostOp::Send {
+            from: self.caller.clone(),
+            dest,
+            msg,
+        });
+        self.wake();
+        result.map_err(|_| EvalDispatchError::SchedulerGone)
+    }
+
     /// The non-blocking sibling of [`Self::send`].
     pub fn try_send(&self, dest: SendDest, msg: DreamTerm) -> Result<(), EvalDispatchError> {
         let result = self.ingress.try_send(HostOp::Send {
