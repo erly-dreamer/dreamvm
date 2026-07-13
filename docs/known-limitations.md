@@ -74,15 +74,16 @@ surfaces, but that does not imply arbitrary third-party NIF binaries can load.
 
 The Rust SDK is active pre-1.0 work. Important current limits include:
 
-- embedded `Dream` supports a headless single-node profile only;
-- the embedded profile does not boot the OTP application controller or Elixir
-  applications merely by adding their code paths;
-- `Dream::stop` tears down the scheduler and runtime but does not perform a
-  graceful supervision-tree shutdown;
-- scheduler fibers reject remote pids instead of routing distributed sends and
-  calls;
-- some eval, import, and process-start errors still render BEAM exception terms
-  instead of preserving structured class and reason values.
+- only one embedded `Dream` may run in a host process;
+- embedded configuration is local-only; it does not yet configure distribution
+  or EPMD;
+- adding code paths makes modules available but does not boot the OTP
+  application controller or start applications;
+- graceful shutdown covers registered application masters and the kernel
+  shutdown hook, but detached and unsupervised processes remain the host
+  application's responsibility;
+- resolver-backed destinations such as `{Name, Node}`, `global`, and `via`
+  remain local-only. Concrete remote pids use the normal distribution path.
 
 The maintainer-level [Rust interop issue register](rust-interop/known-issues.md)
 contains the detailed evidence. The public surface remains subject to redesign
@@ -105,15 +106,15 @@ known bottlenecks, and benchmark commands live under [docs/perf](perf/README.md)
 Do not use an old milestone ratio or a microbenchmark as a general workload
 claim.
 
-## Deliberate non-goals
+## Not currently supported
 
 - General C NIF ABI compatibility.
-- Multi-tenant isolation and hostile-tenant sandboxing. DREAM's current trust
-  model is single-tenant.
-- wxErlang and GUI runtime integration. DREAM targets headless systems.
+- Hostile-tenant isolation inside one process. Separate-process sandboxing and
+  restricted cluster gateways are design work, not current runtime features.
+- wxErlang and GUI runtime integration.
 
-WASM guests, serverless snapshots, and similar possible future work are parked
-ideas, not supported features and not permanent project non-goals.
+WASM guests, serverless snapshots, and similar ideas are not supported
+features. Their presence in design notes is not a delivery commitment.
 
 ## Reporting a discrepancy
 
