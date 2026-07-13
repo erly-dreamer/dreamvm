@@ -214,7 +214,7 @@ run(Mod) -> Mod:answer().
 }
 
 fn native_answer(_args: &[Term]) -> NativeOutcome {
-    NativeOutcome::Return(Term::int(42))
+    NativeOutcome::Return(Term::int(84))
 }
 
 /// Runtime intercepts are emulator services, not native-backed wrapper calls.
@@ -308,41 +308,16 @@ fn runtime_intercept_precedes_unrelated_wrapper_autoload() {
 /// implementation becomes callable only after that transaction commits.
 #[test]
 fn native_backed_call_loads_wrapper_and_runs_on_load_first() {
-    let erlc = match erlc_path() {
-        Some(path) => path,
-        None => {
-            eprintln!("skipped: mise erlc 29.0.1 not found");
-            return;
-        }
-    };
-
     let dir = unique_tmpdir("native_backed_on_load");
-    let wrapper_src = r#"-module(native_on_load).
--export([answer/0, init/0]).
--on_load(init/0).
-init() -> persistent_term:put(native_on_load_key, on_load_ran), ok.
-answer() -> erlang:nif_error(nif_not_loaded).
-"#;
-    let driver_src = r#"-module(native_on_load_driver).
--export([run/0]).
-run() -> native_on_load:answer().
-"#;
-    let wrapper_erl = dir.join("native_on_load.erl");
-    let driver_erl = dir.join("native_on_load_driver.erl");
-    std::fs::write(&wrapper_erl, wrapper_src).expect("write wrapper .erl");
-    std::fs::write(&driver_erl, driver_src).expect("write driver .erl");
-    let status = std::process::Command::new(&erlc)
-        .arg("-o")
-        .arg(&dir)
-        .arg(&wrapper_erl)
-        .arg(&driver_erl)
-        .status()
-        .expect("spawn erlc");
-    assert!(status.success(), "erlc failed for native on_load fixture");
+    std::fs::write(
+        dir.join("on_load_ok.beam"),
+        dreamvm_test_fixtures::fixture_bytes("on_load_ok"),
+    )
+    .expect("write wrapper beam");
 
     let mut bif_table = bif_table_with_persistent_term();
     bif_table.extend([(
-        "native_on_load",
+        "on_load_ok",
         "answer",
         0,
         1,
@@ -351,11 +326,23 @@ run() -> native_on_load:answer().
     let mut sched = Scheduler::new(AtomTable::default(), bif_table.clone());
     sched.code_path_mut().add_pathz(dir.clone());
 
-    let driver_bytes =
-        std::fs::read(dir.join("native_on_load_driver.beam")).expect("read driver beam");
-    let driver_repr = dreamvm_loader::parse_beam(&driver_bytes).expect("parse driver");
+    let driver_bytes = dreamvm_test_fixtures::fixture_bytes("native_wrapper_call");
+    let driver_repr = dreamvm_loader::parse_beam(driver_bytes).expect("parse driver");
     let driver_module: DreamModule =
         lower(&driver_repr, &TableLowerer(sched.atom_table()), &bif_table).expect("lower driver");
+    assert!(
+        driver_module.instructions.iter().any(|instruction| {
+            matches!(
+                instruction,
+                dreamvm_ir::Instruction::CallExt { dest, .. }
+                    | dreamvm_ir::Instruction::CallExtOnly { dest, .. }
+                    if dest.module.atom().as_str() == "on_load_ok"
+                        && dest.function.atom().as_str() == "answer"
+                        && dest.bif_ref().is_some()
+            )
+        }),
+        "the regression must exercise a caller lowered directly to BifRef"
+    );
     sched.register_module(Arc::new(driver_module.clone()));
 
     let run = sched.atom_table().intern("run").expect("intern run");
@@ -368,15 +355,24 @@ run() -> native_on_load:answer().
         SpawnOpts::default(),
     );
 
-    assert_eq!(drive_to_exit(&mut sched, &entry_pid), Term::int(42));
-
-    let key = Term::atom(erly_symbols::Atom::from_utf8(b"native_on_load_key").expect("atom"));
-    let stored = dreamvm_persistent_term::diag_get(&key, sched.persistent_term_table());
+    let result = drive_to_exit(&mut sched, &entry_pid);
+    let ReprView::Tuple(parts) = result.view() else {
+        panic!("native wrapper probe must return a tuple, got {result:?}");
+    };
+    assert_eq!(parts.len(), 4);
     assert_eq!(
-        stored,
-        Some(Term::atom(
-            erly_symbols::Atom::from_utf8(b"on_load_ran").expect("atom")
-        )),
+        parts[0].as_atom().map(|atom| atom.atom().as_str()),
+        Some("false")
+    );
+    assert_eq!(parts[1].as_int(), Some(84), "the native body must dispatch");
+    assert!(
+        matches!(parts[2].view(), ReprView::Tuple(loaded) if loaded.len() == 2),
+        "code:is_loaded/1 must observe the wrapper after the call: {}",
+        parts[2]
+    );
+    assert_eq!(
+        parts[3].as_atom().map(|atom| atom.atom().as_str()),
+        Some("on_load_ran"),
         "the wrapper's on_load side effect must happen before native dispatch"
     );
 }

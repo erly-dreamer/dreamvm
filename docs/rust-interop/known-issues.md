@@ -10,19 +10,6 @@ not keep resolved items.
 
 ## Correctness defects
 
-### Calling a BIF-backed module does not load its wrapper
-
-The loader can lower a caller directly to a native `BifRef`. The callee's
-`.beam` file is then never loaded, so its `-on_load` hook does not run and
-`code:is_loaded/1` remains `false`. OTP loads an unloaded module before its first
-call. This also means a curated NIF interception is not observed unless code
-explicitly loads the wrapper.
-
-Evidence: `tokenboard_seams.rs` and `tokenboard_observability.rs` explicitly
-load `ExTokenize` and assert both the wrapper and interception state. Owner:
-loader and code-server call resolution. This is an OTP parity bug and should be
-fixed directly rather than deferred in the backlog.
-
 ### Fibers cannot run during the daemon's synchronous boot shim
 
 The daemon drives boot on one thread and later moves the scheduler to its final

@@ -264,24 +264,17 @@ fn the_observability_panel_renders_the_real_native_tier_and_its_honest_sentinels
 
         // ---- The panel shows the REAL native tier -------------------------
         //
-        // First, the precondition the panel depends on -- and which the demo did
-        // NOT satisfy until element 7 went looking for it.
-        //
-        // DREAM lowers a call to a BIF-backed MFA into a direct `BifRef` when it
-        // loads the CALLER, so `ExTokenize.version()` reaches its Rust body
-        // without ex_tokenize.beam ever being read. Nothing in the app therefore
-        // loaded the wrapper module: its `@on_load` never ran, `:erlang.load_nif/2`
-        // was never called, and the code server never observed the interception --
-        // so this panel had nothing to report. `DreamAcceptance.Application` now
-        // loads it deliberately at boot (`Code.ensure_loaded!/1`), which is what
-        // makes the assertion below possible AND what finally exercises element 1's
-        // second half. See docs/rust-interop/known-issues.md.
+        // `ExTokenize.version/0` is lowered to a direct native BifRef, but the
+        // dispatch path must still load ex_tokenize.beam first. That runs the
+        // wrapper's `@on_load`, exercises the registered `load_nif/2`
+        // interception, and makes both observations below true. The application
+        // does not call `Code.ensure_loaded!/1`; the ordinary first call owns the
+        // proof.
         let loaded = scrape_div(&html, "tb-ex-tokenize-loaded");
         assert_eq!(
             loaded, "true",
-            "panel: the ex_tokenize WRAPPER MODULE must be loaded. It is not loaded by \
-             being CALLED -- DREAM resolves the call to a BifRef in the caller -- so the \
-             app loads it explicitly at boot. A `false` here means the `@on_load` never \
+            "panel: the ex_tokenize WRAPPER MODULE must be loaded by its first native-backed \
+             call. A `false` here means the `@on_load` never \
              ran, so the load_nif fake-ok was never exercised and the interception below \
              cannot have been observed. got: {loaded:?}"
         );

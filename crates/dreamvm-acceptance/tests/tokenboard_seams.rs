@@ -11,38 +11,24 @@
 //! **Element 1 -- the ported NIF package (`ex_tokenize`).**
 //! `ExTokenize`'s Elixir source is byte-identical to what stock BEAM would run:
 //! an `@on_load` calling `:erlang.load_nif/2` and function bodies that are
-//! nothing but `:erlang.nif_error/1` stubs. DREAM intercepts it in TWO
-//! INDEPENDENT ways, and the tokens below prove exactly one of them:
+//! nothing but `:erlang.nif_error/1` stubs. The first call proves the complete
+//! load and dispatch transaction:
 //!
-//!   1. **The MFA dispatched natively** -- what the tokens prove. Every
-//!      `ExTokenize.f/N` is a `#[bif]`, and the loader resolves a cross-module
-//!      call to a BIF-backed MFA into a direct `BifRef` when it lowers the
-//!      CALLER. The Elixir stub raises `nif_error`, so a token list can ONLY
+//!   1. **The wrapper loads first.** Every `ExTokenize.f/N` is a `#[bif]`, and
+//!      the loader resolves a cross-module call to a BIF-backed MFA into a
+//!      direct `BifRef` when it lowers the caller. Dispatch still autoloads
+//!      `ex_tokenize.beam`. Its `@on_load`
+//!      calls `load_nif/2`; DREAM's registered interception answers `ok`, so
+//!      the module commits before the call continues.
+//!   2. **The MFA dispatches natively.** The Elixir stub raises `nif_error`, so
+//!      a token list can only
 //!      come from the Rust body in `dreamvm-tokenboard`. There is no path by
 //!      which this assertion passes with the native half absent -- which is the
 //!      property that makes it a seam proof rather than a smoke test.
-//!   2. **The `load_nif/2` fake-ok** -- which the tokens do NOT prove, and this
-//!      file used to claim they did. Because of (1), calling `ExTokenize` never
-//!      reads `ex_tokenize.beam`: its `@on_load` never runs, `load_nif/2` is
-//!      never called, and the module is not even loaded (`code:is_loaded/1` was
-//!      `false` on a node that had been tokenizing all day). The tokens would
-//!      arrive identically if the interception entry were deleted.
-//!
-//!      So the load half is proven where it actually happens:
-//!      `DreamAcceptance.Application` calls `Code.ensure_loaded!(ExTokenize)` at
-//!      boot. If DREAM answered `load_nif` honestly
-//!      (`{error, {load, not_supported}}`), the `@on_load` would fail, the
-//!      module would roll back exactly as C BEAM rolls back a failed on_load,
-//!      and THE APP WOULD NOT START -- so every test in this file would fail at
-//!      the dead render rather than at an assertion. Element 7's panel then
-//!      shows the interception the code server observed
-//!      (`tokenboard_observability.rs`).
-//!
-//! The gap between (1) and (2) is a real DREAM-vs-OTP divergence, filed in
-//! `docs/rust-interop/known-issues.md`: on stock BEAM the first call to an
-//! unloaded module lazily loads it (`error_handler`), so the `@on_load` always
-//! runs; on DREAM a BIF-backed module can be called forever without ever being
-//! loaded.
+//!   3. **The load is observable.** Element 7 asserts that `code:is_loaded/1`
+//!      sees the wrapper and that the code server recorded the interception
+//!      (`tokenboard_observability.rs`). There is no explicit `ensure_loaded`
+//!      in the application to make those assertions pass.
 //!
 //! The sample deliberately contains `parseHTTPResponse`, which the **1.2** rule
 //! leaves as ONE token. Stage 3 rolls the crate to 1.3, which splits camelCase;

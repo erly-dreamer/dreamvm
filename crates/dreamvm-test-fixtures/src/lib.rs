@@ -509,6 +509,7 @@ static NIF_RESOURCE_FIXTURE_BEAM: &[u8] = include_bytes!("../fixtures/nif_resour
 
 static ON_LOAD_OK_BEAM: &[u8] = include_bytes!("../fixtures/on_load_ok.beam");
 static ON_LOAD_FAIL_BEAM: &[u8] = include_bytes!("../fixtures/on_load_fail.beam");
+static NATIVE_WRAPPER_CALL_BEAM: &[u8] = include_bytes!("../fixtures/native_wrapper_call.beam");
 
 // ---------------------------------------------------------------------------
 // BigInt literal coverage fixture.
@@ -1993,6 +1994,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         // v0.6 G1: on_load actual execution fixtures.
         "on_load_ok" => ON_LOAD_OK_BEAM,
         "on_load_fail" => ON_LOAD_FAIL_BEAM,
+        "native_wrapper_call" => NATIVE_WRAPPER_CALL_BEAM,
         // BigInt ETF-literal loader coverage.
         "bin_match" => BIN_MATCH_BEAM,
         // v0.6 bit-binary chunk 2: sub-byte BitBinary match tails.
@@ -2569,6 +2571,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "max_heap_size_offheap_mailbox",
         "meck_apply_fun_trap_test",
         "native_records",
+        "native_wrapper_call",
         "nested_ho_bif_test",
         "nested_receive_saveptr",
         "nif_convert_fixture",

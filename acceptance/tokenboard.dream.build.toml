@@ -1,3 +1,6 @@
+[runtime]
+profile = "elixir"
+
 [native]
 crates = [
   { name = "dreamvm-tokenboard", path = "../crates/dreamvm-tokenboard" },
