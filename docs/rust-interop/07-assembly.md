@@ -92,6 +92,30 @@ crates are compiled for the selected target. Native libraries and executable
 ports inside BEAM application payloads remain unsupported because DREAM cannot
 yet verify and materialize matching target assets.
 
+### Build scratch
+
+Without `--eject`, DREAM creates a self-cleaning build workspace under the
+user's cache directory. It uses `$XDG_CACHE_HOME/dreamvm/build` when
+`XDG_CACHE_HOME` is set, otherwise `$HOME/.cache/dreamvm/build`. The generated
+crate, its Cargo target, and normalized BEAM application trees share that
+workspace and are removed when the build finishes or fails.
+
+Use `--scratch-dir` when that cache filesystem does not have enough space:
+
+```console
+dreamvm build \
+  --manifest dream.build.toml \
+  --scratch-dir /mnt/build-scratch \
+  --output build/bin/my_app
+```
+
+`DREAM_BUILD_SCRATCH_DIR` provides the same host-level setting for scripts and
+CI. The command-line option takes precedence. This location is deliberately not
+part of `dream.build.toml`: it affects where a build runs, not what goes into
+the executable. DREAM does not fall back to the system temporary directory; if
+neither cache variable is available, the error explains how to choose a
+scratch directory.
+
 The Mix producer runs these commands with `MIX_ENV=prod`:
 
 ```console

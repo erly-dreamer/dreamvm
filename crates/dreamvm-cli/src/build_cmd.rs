@@ -1009,9 +1009,13 @@ pub struct BuildArgs {
     )]
     manifest: PathBuf,
     /// Keep the generated Rust binary crate at DIR for inspection or
-    /// customization instead of using a temporary directory.
+    /// customization instead of using a self-cleaning build workspace.
     #[arg(long = "eject", value_name = "DIR")]
     eject: Option<PathBuf>,
+    /// Parent directory for the self-cleaning generated build workspace.
+    /// Overrides DREAM_BUILD_SCRATCH_DIR and the user cache directory.
+    #[arg(long = "scratch-dir", value_name = "DIR", conflicts_with = "eject")]
+    scratch_dir: Option<PathBuf>,
     /// Copy the assembled release binary to FILE. By default DREAM uses the
     /// name `dreamvm` with the target's executable suffix, beside the manifest.
     #[arg(long = "output", value_name = "FILE")]
@@ -1082,6 +1086,7 @@ pub fn run(args: BuildArgs) -> ExitCode {
         &manifest,
         &manifest_bytes,
         args.eject.as_deref(),
+        args.scratch_dir.as_deref(),
         &args.manifest,
         args.output.as_deref(),
         args.target.as_deref(),
@@ -1100,6 +1105,7 @@ fn generate_and_build(
     manifest: &BuildManifest,
     manifest_bytes: &[u8],
     eject: Option<&Path>,
+    scratch_dir: Option<&Path>,
     manifest_path: &Path,
     output: Option<&Path>,
     target: Option<&str>,
@@ -1119,9 +1125,17 @@ fn generate_and_build(
             })?
             .join(manifest_dir)
     };
+    let crate_dir = match resolve_crate_dir(eject, scratch_dir) {
+        Ok(directory) => directory,
+        Err(error) => {
+            eprintln!("dreamvm build: {error}");
+            return Err(EXIT_BUILD_FAILED);
+        }
+    };
+
     let mut effective_manifest = manifest.clone();
-    let produced =
-        beam_project::produce(&manifest.beam_projects, &manifest_dir).map_err(|error| {
+    let produced = beam_project::produce(&manifest.beam_projects, &manifest_dir, crate_dir.path())
+        .map_err(|error| {
             eprintln!("dreamvm build: {error}");
             EXIT_BUILD_FAILED
         })?;
@@ -1141,13 +1155,6 @@ fn generate_and_build(
         },
     )?;
 
-    let crate_dir = match resolve_crate_dir(eject) {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("dreamvm build: {e}");
-            return Err(EXIT_BUILD_FAILED);
-        }
-    };
     let src_dir = crate_dir.path().join("src");
     if let Err(e) = std::fs::create_dir_all(&src_dir) {
         eprintln!("dreamvm build: cannot create {}: {e}", src_dir.display());
@@ -1831,8 +1838,35 @@ fn locate_native_sources(crate_dir: &Path, manifest: &BuildManifest) -> Vec<(Str
     result
 }
 
+const BUILD_SCRATCH_ENV: &str = "DREAM_BUILD_SCRATCH_DIR";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuildScratchSource {
+    Cli,
+    Environment,
+    XdgCache,
+    HomeCache,
+}
+
+impl std::fmt::Display for BuildScratchSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Cli => "--scratch-dir",
+            Self::Environment => BUILD_SCRATCH_ENV,
+            Self::XdgCache => "XDG_CACHE_HOME",
+            Self::HomeCache => "HOME",
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BuildScratchSelection {
+    root: PathBuf,
+    source: BuildScratchSource,
+}
+
 /// A generated-crate directory: either a caller-owned `--eject` path or a
-/// self-cleaning temp dir.
+/// self-cleaning workspace under the user's build scratch root.
 enum CrateDir {
     Ejected(PathBuf),
     Temp(tempfile::TempDir),
@@ -1847,13 +1881,114 @@ impl CrateDir {
     }
 }
 
-fn resolve_crate_dir(eject: Option<&Path>) -> std::io::Result<CrateDir> {
+fn select_build_scratch_root(
+    explicit: Option<&Path>,
+    configured: Option<&std::ffi::OsStr>,
+    xdg_cache_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Result<BuildScratchSelection, String> {
+    if let Some(root) = explicit {
+        if root.as_os_str().is_empty() {
+            return Err("--scratch-dir requires a non-empty path".to_string());
+        }
+        return Ok(BuildScratchSelection {
+            root: root.to_path_buf(),
+            source: BuildScratchSource::Cli,
+        });
+    }
+    if let Some(root) = configured {
+        if root.is_empty() {
+            return Err(format!(
+                "{BUILD_SCRATCH_ENV} is empty; set it to a directory or remove it"
+            ));
+        }
+        return Ok(BuildScratchSelection {
+            root: PathBuf::from(root),
+            source: BuildScratchSource::Environment,
+        });
+    }
+    if let Some(root) = xdg_cache_home.filter(|root| !root.is_empty()) {
+        let root = PathBuf::from(root);
+        if !root.is_absolute() {
+            return Err(format!(
+                "XDG_CACHE_HOME must be an absolute path, got {}; pass --scratch-dir DIR or set {BUILD_SCRATCH_ENV}",
+                root.display()
+            ));
+        }
+        return Ok(BuildScratchSelection {
+            root: root.join("dreamvm/build"),
+            source: BuildScratchSource::XdgCache,
+        });
+    }
+    if let Some(root) = home.filter(|root| !root.is_empty()) {
+        let root = PathBuf::from(root);
+        if !root.is_absolute() {
+            return Err(format!(
+                "HOME must be an absolute path, got {}; pass --scratch-dir DIR or set {BUILD_SCRATCH_ENV}",
+                root.display()
+            ));
+        }
+        return Ok(BuildScratchSelection {
+            root: root.join(".cache/dreamvm/build"),
+            source: BuildScratchSource::HomeCache,
+        });
+    }
+    Err(format!(
+        "cannot choose a build scratch directory because XDG_CACHE_HOME and HOME are unset; pass --scratch-dir DIR or set {BUILD_SCRATCH_ENV}"
+    ))
+}
+
+fn configured_build_scratch_root(explicit: Option<&Path>) -> Result<BuildScratchSelection, String> {
+    let configured = std::env::var_os(BUILD_SCRATCH_ENV);
+    let xdg_cache_home = std::env::var_os("XDG_CACHE_HOME");
+    let home = std::env::var_os("HOME");
+    select_build_scratch_root(
+        explicit,
+        configured.as_deref(),
+        xdg_cache_home.as_deref(),
+        home.as_deref(),
+    )
+}
+
+fn resolve_crate_dir(eject: Option<&Path>, scratch: Option<&Path>) -> Result<CrateDir, String> {
     match eject {
         Some(dir) => {
-            std::fs::create_dir_all(dir)?;
+            std::fs::create_dir_all(dir).map_err(|error| {
+                format!(
+                    "cannot create ejected build directory {}: {error}",
+                    dir.display()
+                )
+            })?;
             Ok(CrateDir::Ejected(dir.to_path_buf()))
         }
-        None => Ok(CrateDir::Temp(tempfile::tempdir()?)),
+        None => {
+            let selection = configured_build_scratch_root(scratch)?;
+            let root = std::path::absolute(&selection.root).map_err(|error| {
+                format!(
+                    "cannot resolve build scratch directory {} selected by {}: {error}",
+                    selection.root.display(),
+                    selection.source
+                )
+            })?;
+            std::fs::create_dir_all(&root).map_err(|error| {
+                format!(
+                    "cannot create build scratch directory {} selected by {}: {error}",
+                    root.display(),
+                    selection.source
+                )
+            })?;
+            tempfile::Builder::new()
+                .prefix("dreamvm-build-")
+                .tempdir_in(&root)
+                .map(CrateDir::Temp)
+                .map_err(|error| {
+                    format!(
+                        "cannot create build workspace in {} selected by {}: {error}",
+                        root.display(),
+                        selection.source
+                    )
+                })
+        }
     }
 }
 
@@ -2048,6 +2183,77 @@ mod tests {
         assert!(parse_target_triple("../target.json").is_err());
         assert!(parse_target_triple("x86_64/unknown").is_err());
         assert!(parse_target_triple("").is_err());
+    }
+
+    #[test]
+    fn build_scratch_defaults_to_the_user_cache_directory() {
+        let xdg = select_build_scratch_root(
+            None,
+            None,
+            Some(std::ffi::OsStr::new("/var/cache/alice")),
+            Some(std::ffi::OsStr::new("/home/alice")),
+        )
+        .unwrap();
+        assert_eq!(xdg.root, Path::new("/var/cache/alice/dreamvm/build"));
+        assert_eq!(xdg.source, BuildScratchSource::XdgCache);
+
+        let home =
+            select_build_scratch_root(None, None, None, Some(std::ffi::OsStr::new("/home/alice")))
+                .unwrap();
+        assert_eq!(home.root, Path::new("/home/alice/.cache/dreamvm/build"));
+        assert_eq!(home.source, BuildScratchSource::HomeCache);
+    }
+
+    #[test]
+    fn build_scratch_override_precedence_is_cli_then_environment() {
+        let cli = select_build_scratch_root(
+            Some(Path::new("build/scratch")),
+            Some(std::ffi::OsStr::new("/env/scratch")),
+            Some(std::ffi::OsStr::new("/xdg")),
+            Some(std::ffi::OsStr::new("/home/alice")),
+        )
+        .unwrap();
+        assert_eq!(cli.root, Path::new("build/scratch"));
+        assert_eq!(cli.source, BuildScratchSource::Cli);
+
+        let environment = select_build_scratch_root(
+            None,
+            Some(std::ffi::OsStr::new("/env/scratch")),
+            Some(std::ffi::OsStr::new("/xdg")),
+            Some(std::ffi::OsStr::new("/home/alice")),
+        )
+        .unwrap();
+        assert_eq!(environment.root, Path::new("/env/scratch"));
+        assert_eq!(environment.source, BuildScratchSource::Environment);
+    }
+
+    #[test]
+    fn generated_build_workspace_is_removed_when_its_owner_drops() {
+        let scratch = tempfile::tempdir().unwrap();
+        let workspace = resolve_crate_dir(None, Some(scratch.path())).unwrap();
+        let workspace_path = workspace.path().to_path_buf();
+
+        assert_eq!(workspace_path.parent(), Some(scratch.path()));
+        assert!(workspace_path.is_dir());
+        drop(workspace);
+        assert!(!workspace_path.exists());
+        assert!(scratch.path().is_dir());
+    }
+
+    #[test]
+    fn build_scratch_errors_explain_how_to_configure_it() {
+        let error = select_build_scratch_root(None, None, None, None).unwrap_err();
+        assert!(error.contains("--scratch-dir"));
+        assert!(error.contains(BUILD_SCRATCH_ENV));
+
+        let error = select_build_scratch_root(
+            None,
+            None,
+            Some(std::ffi::OsStr::new("relative/cache")),
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("XDG_CACHE_HOME must be an absolute path"));
     }
 
     #[test]

@@ -197,13 +197,19 @@ impl ProducerCommand {
 pub(super) fn produce(
     projects: &[BeamProjectSection],
     manifest_dir: &Path,
+    build_workspace: &Path,
 ) -> Result<ProducedApplications, BuildError> {
     let normalized_roots = (!projects.is_empty())
-        .then(tempfile::tempdir)
+        .then(|| {
+            tempfile::Builder::new()
+                .prefix(".dreamvm-applications-")
+                .tempdir_in(build_workspace)
+        })
         .transpose()
         .map_err(|error| {
             BuildError::BadProducer(format!(
-                "cannot create temporary normalized application roots: {error}"
+                "cannot create normalized application roots in {}: {error}",
+                build_workspace.display()
             ))
         })?;
     let mut applications = Vec::new();

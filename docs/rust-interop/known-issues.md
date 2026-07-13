@@ -59,11 +59,6 @@ and package caches, or offer a locked offline mode. It can select an explicit
 Rust target, but `dream.build.lock` still records only the generated Cargo
 graph; each BEAM producer keeps its own native lock.
 
-Without `--eject`, the generated Cargo project and its release target use the
-system temporary directory. That is self-cleaning, but on hosts where `/tmp` is
-RAM-backed, an assembly build can consume many gigabytes of memory. Assembly
-needs a configurable, disk-backed scratch or object-cache location.
-
 The carried runtime archives solve reconstruction of an ordinary assembled
 application. Creating a distribution with a different OTP or Elixir version
 still relies on host-supplied inputs; pinned runtime acquisition and a

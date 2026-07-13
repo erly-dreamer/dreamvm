@@ -953,6 +953,8 @@ fn gleam_is_documented_as_a_build_time_producer_not_a_runtime_command() {
     let help_words = help.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(help.contains("`[[beam_projects]] kind = \"gleam\"`"));
     assert!(help.contains("gleam export erlang-shipment"));
+    assert!(help.contains("--scratch-dir <DIR>"));
+    assert!(help.contains("DREAM_BUILD_SCRATCH_DIR"));
     assert!(help_words.contains(
         "Explicit Mix tools, rebar3, and Gleam must be installed while assembling the executable"
     ));

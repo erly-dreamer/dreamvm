@@ -208,11 +208,7 @@ Current quality-of-life candidates:
   customizing a DREAM distribution also needs pinned OTP and Elixir source or
   archive acquisition plus a deliberate runtime-content manifest. A compiled
   Gleam application and `gleam_stdlib` remain ordinary application bundles of
-  BEAM modules; they do not need a separate runtime archive. Move non-ejected
-  generated Cargo projects and their release targets out of the system
-  temporary directory into a configurable disk-backed scratch or object
-  cache; a RAM-backed `/tmp` can otherwise absorb many gigabytes during
-  assembly.
+  BEAM modules; they do not need a separate runtime archive.
 - **Runtime child-command policy.** Move DREAM-family command resolution beyond
   PATH-only temporary symlinks into a per-VM resolver at the port-spawn
   boundary. Preserve ordinary OS child-process behavior by default, while

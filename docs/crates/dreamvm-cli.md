@@ -238,6 +238,12 @@ or Gleam. It reads `dream.build.toml`, invokes the selected build tools, checks
 their lockfiles and output layout, packages complete OTP applications, emits a
 small Rust binary crate, and asks Cargo to build it.
 
+Non-ejected builds use a self-cleaning workspace under
+`$XDG_CACHE_HOME/dreamvm/build` or `$HOME/.cache/dreamvm/build`; they never
+silently place the generated Cargo target in the system temporary directory.
+`--scratch-dir` overrides `DREAM_BUILD_SCRATCH_DIR`, which overrides that
+default. Scratch placement is build-host policy and is not a manifest field.
+
 The chosen Rust target and any explicitly selected external producer tools are
 build-host requirements. Omitted Mix tools route through the current DREAM
 executable; rebar3 and Gleam remain external today. None of those tools are

@@ -29,14 +29,6 @@ fn build(profile: &str, application: bool) -> (tempfile::TempDir, PathBuf) {
         .expect("runtime profile project");
     let manifest = project.path().join("dream.build.toml");
     let output = project.path().join("dist/dreamvm");
-    // `dreamvm build` uses a self-cleaning generated crate, including its
-    // release target. Keep that heavy scratch tree beside Cargo's disk-backed
-    // target instead of the system `/tmp`, which is a RAM-backed tmpfs in the
-    // agent environment.
-    let build_scratch = tempfile::Builder::new()
-        .prefix("dream-runtime-profile-build-")
-        .tempdir_in(cargo_target_root())
-        .expect("disk-backed generated build scratch");
     let application = application.then(|| {
         format!(
             "\n[[applications]]\nname = \"bundle_probe\"\nversion = \"1.0.0\"\npath = {:?}\n",
@@ -57,7 +49,8 @@ fn build(profile: &str, application: bool) -> (tempfile::TempDir, PathBuf) {
         .arg(&manifest)
         .args(["--output"])
         .arg(&output)
-        .env("TMPDIR", build_scratch.path())
+        .args(["--scratch-dir"])
+        .arg(cargo_target_root())
         .timeout(Duration::from_secs(1800))
         .output()
         .unwrap();
