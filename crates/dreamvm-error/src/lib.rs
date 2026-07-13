@@ -521,34 +521,25 @@ impl ApplyFunContinuation {
     }
 }
 
-/// The outcome of a native BIF dispatch -- the single "native outcome protocol"
-/// every native call resolves to (NIF-1, ADR 0025).
+/// The interpreter's outcome protocol for native BIF dispatch.
 ///
 /// This is the FULL-entry return type: the per-arity shim the `#[bif]` macro
 /// emits (held in [`BifRegistration::func`], typed [`BifFn`]) returns it
-/// directly, and `BifTable::dispatch` forwards it to the interpreter / JIT
-/// dispatch sites. It folds what used to be `Result<NativeOutcome, Exception>` into
-/// ONE enum: the synchronous-raise path is the [`Except`](Self::Except) variant,
-/// so a dispatch site matches one exhaustive protocol rather than an outer
-/// `Result` wrapping an inner enum.
+/// directly, and `BifTable::dispatch` forwards it to the interpreter and JIT
+/// dispatch sites. The synchronous raise path is the
+/// [`Except`](Self::Except) variant, so dispatch matches one exhaustive
+/// protocol rather than an outer `Result` around an inner enum.
 ///
-/// The author-facing protocol is four outcomes -- [`Return`](Self::Return) /
-/// [`Except`](Self::Except) / [`Trap`](Self::Trap) /
-/// [`AwaitMailbox`](Self::AwaitMailbox). [`ApplyFunCall`](Self::ApplyFunCall)
-/// is an additional INTERNAL variant (the interpreter's higher-order-BIF resume
-/// mechanism), doc-hidden because no NIF author constructs it.
+/// Application code does not match this protocol directly. `#[bif]` shims and
+/// runtime trap helpers construct it; [`ApplyFunCall`](Self::ApplyFunCall) and
+/// [`AwaitMailbox`](Self::AwaitMailbox) are interpreter mechanisms.
 ///
 /// `Debug` is implemented manually because the `Trap` variant holds a boxed
-/// future that is not `Debug`. The type is deliberately NOT `Clone` -- see the
-/// note below the impls.
+/// future that is not `Debug`. The type deliberately does not implement
+/// `Clone` because a trap future is live, single-owner state.
 ///
-/// INTERPRETER-INTERNAL (v0.8 B3, ADR 0029): reclassified out of the
-/// author-facing surface. A native author's outcomes are `Result<Term,
-/// Exception>` bodies plus the trap/await seam helpers; the exhaustive
-/// dispatch protocol below is the runtime's own (`pub` remains for the
-/// cross-crate dispatch sites and first-party bif crates -- the visibility
-/// POSTURE is `pub(crate)`-equivalent, enforced by doc-hiding and the
-/// stability-tier registry (E3b), not by the module system).
+/// The type remains `pub` because dispatch crosses crate boundaries, but ADR
+/// 0029 keeps it out of the application facade and stability inventory.
 #[doc(hidden)]
 pub enum NativeOutcome {
     /// BIF produced a value normally.
@@ -573,12 +564,12 @@ pub enum NativeOutcome {
             >,
         >,
     ),
-    /// INTERNAL (not part of the NIF author surface): a higher-order BIF set up
+    /// Internal: a higher-order BIF set up
     /// closure entry on the process and wants the dispatcher to run the closure
     /// body through the normal preemptible dispatch loop, resuming the HO BIF
     /// with the closure's result. The continuation carries the HO BIF's
-    /// iteration state. Emitted by the lists/maps/ETS HO BIFs; never by a NIF
-    /// author -- hence `#[doc(hidden)]`.
+    /// iteration state. Emitted by the lists/maps/ETS higher-order BIFs, not by
+    /// application code.
     #[doc(hidden)]
     ApplyFunCall {
         /// The HO BIF's saved iteration state. Installed on
@@ -587,19 +578,18 @@ pub enum NativeOutcome {
         /// hook with the closure's result.
         cont: ApplyFunContinuation,
     },
-    /// The native selective-receive seam (v0.8 A5): a native call that parks
+    /// The native selective-receive seam: a native call that parks
     /// awaiting a mailbox message whose term carries one of the watched refs at
     /// a fixed position. The dispatcher installs the [`MailboxAwait`] spec as
     /// `Process::mailbox_await` state, sets `trap_wants_mailbox`, and parks the
-    /// caller `TrapWaiting`; the shipped wake machinery
-    /// ([`crate`]-external `Process::wake_eligible()` + `trap_wants_mailbox`,
-    /// NIF-1 checkpoint 1) covers the arrival wakes, and slot-entry resolution
+    /// caller `TrapWaiting`; `Process::wake_eligible()` and
+    /// `trap_wants_mailbox` cover the arrival wakes, and slot-entry resolution
     /// scans the inbox and writes the matched message (or `timeout`) into
-    /// `X[0]`. The await is a STATE on the process, not a boxed future: a
+    /// `X[0]`. The await is state on the process, not a boxed future: a
     /// `Send + 'static` trap future cannot borrow the process's `Inbox` (owned
     /// by the table, polled under a `&mut proc` borrow), so the outer `Trap`
     /// sketch cannot be literal for a mailbox scan. See
-    /// `docs/design/native-boundary-substrate.md` 3.2 and ADR 0031.
+    /// `docs/design/native-boundary-substrate.md` and ADR 0031.
     AwaitMailbox(MailboxAwait),
 }
 

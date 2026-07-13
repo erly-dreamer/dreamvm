@@ -704,7 +704,8 @@ fn exit_interrupt_delivers_completed_trap_result() {
 
 /// A2 counterpart: an exit signal that lands while the op is STILL PENDING
 /// keeps the documented `{error, closed}` abandon (the deliberate promptness
-/// deviation -- `docs/design/native-boundary-substrate.md` 1.5). The recv
+/// deviation described under "Exit signals while trapped" in
+/// `docs/design/native-boundary-substrate.md`). The recv
 /// future here is the real one, genuinely pending (no data was written), so
 /// the poll-once observes `Pending` for real.
 #[test]

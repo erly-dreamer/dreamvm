@@ -5,8 +5,8 @@ Date: 2026-07-11
 
 Relates to: ADR 0029 (the v0.8 interop architecture -- this is
 companion ADR 3 of its four), ADR 0025 (the native-call boundary that
-owns the trap seam). Amends the exit-during-trap deviation stated in
-`docs/design/native-boundary-substrate.md` 1.5.
+owns the trap seam). Amends the exit-during-trap behavior described under
+"Exit signals while trapped" in `docs/design/native-boundary-substrate.md`.
 
 ## Context
 
@@ -75,7 +75,8 @@ tests.
   `exit_interrupt_abandons_pending_trap_with_error_closed`
   (`dreamvm-sched/tests/async_bif_trap.rs`).
 - The `{error, closed}` abandon remains excluded from the differential
-  suites, now stated per-class in the substrate doc 1.5.
+  suites and is documented per operation class in the native-boundary
+  reference.
 - Native code written against the v0.8 interop layer observes the same
   contract: a suspend verb interrupted by an exit delivers the real
   result if the op completed, a typed cancellation error otherwise.

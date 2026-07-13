@@ -2718,8 +2718,9 @@ pub struct Process {
     /// `Some` iff `status == ProcessStatus::TrapWaiting`. Installed by the
     /// scheduler when the interpreter raises `InterpError::Trapped { future }`;
     /// polled at slot entry by `Scheduler::resume_completed_traps` with a
-    /// no-op `Waker` (every trap future resolves via a tokio channel that
-    /// becomes ready independently, so the no-op waker suffices).
+    /// no-op `Waker`. Ordinary async traps remain published while pending;
+    /// fibers leave the publication set after recording a park desire and are
+    /// republished by the matching mailbox or timer event.
     ///
     /// Replaces the global `async_bif::Registry` per task #4. The per-process
     /// slot is the multi-scheduler-ready shape: each scheduler polls only the
@@ -2729,22 +2730,13 @@ pub struct Process {
     /// resume (the old `TrapResult = Term` channel could only return a value).
     pub pending_trap: Option<TrapFuture>,
 
-    /// Whether a mailbox-await trap (`NativeOutcome::AwaitMailbox`, NIF-1) is
-    /// parked on this process.
+    /// Whether this trap depends on mailbox or signal arrivals.
     ///
-    /// RESERVED for the v0.8 native selective-receive path. `AwaitMailbox` is
-    /// named but not yet constructible (NIF-1 ships the outcome variant and
-    /// this wake bit; the selective-receive IMPLEMENTATION is v0.8), so this
-    /// bit is presently NEVER set and [`Process::wake_eligible`] behaves
-    /// identically to a bare `status == Waiting` check.
-    ///
-    /// When a mailbox-await trap IS installed, this bit is set alongside
-    /// `pending_trap`/`TrapWaiting` and cleared on resume. It is the one thing
-    /// that lets [`Process::wake_eligible`] distinguish a plain I/O trap (only
-    /// `resume_completed_traps` wakes it) from a mailbox-await trap (which must
-    /// also wake on message / DOWN / EXIT / timer arrivals, exactly like
-    /// `Waiting`). See the NIF-1 wake-consolidation notes in
-    /// `docs/perf/experiments/nif-abi.md`.
+    /// Set for `NativeOutcome::AwaitMailbox` and for fiber parks whose next
+    /// result may come from the mailbox. It lets [`Process::wake_eligible`]
+    /// distinguish those waits from a plain I/O trap, which must ignore
+    /// ordinary message and monitor arrivals until its future completes.
+    /// Cleared whenever the await or fiber park resolves.
     pub trap_wants_mailbox: bool,
 
     /// The native selective-receive (`NativeOutcome::AwaitMailbox`) state this
@@ -2760,7 +2752,7 @@ pub struct Process {
     /// the armed timer's ref (for the stale-ref guard). Cleared on resolution.
     ///
     /// See [`Process::resolve_mailbox_await`] and
-    /// `docs/design/native-boundary-substrate.md` 3.2.
+    /// `docs/design/native-boundary-substrate.md`.
     ///
     /// BOXED so the (rare) await state costs the hot `Process` record only an
     /// 8-byte `Option<Box<..>>` slot -- the state is allocated at most once per
@@ -2918,28 +2910,23 @@ impl Process {
     /// mailbox-eligible trap state and silently drops that arrival kind; routing
     /// them all through here makes the eligibility rule single-sourced.
     ///
-    /// Today it returns exactly what a bare `== Waiting` returned:
-    ///
     /// - [`ProcessStatus::Waiting`] -- a `receive` parked on the mailbox; any
     ///   arrival wakes it (BEAM `Waiting -> Runnable` at the `LoopRec`
     ///   boundary).
     /// - [`ProcessStatus::TrapWaiting`] with [`Process::trap_wants_mailbox`] set
-    ///   -- a mailbox-await trap (`NativeOutcome::AwaitMailbox`). The bit is
-    ///   never set yet (`AwaitMailbox` is reserved, not constructible until
-    ///   v0.8), so this arm is presently unreachable and behavior is identical
-    ///   to the old checks. When v0.8 lands native selective-receive, setting
-    ///   the bit is all that is needed for every wake path to wake the trap.
+    ///   -- a native selective receive or fiber park that asked to wake on an
+    ///   arrival.
     ///
     /// A plain I/O `TrapWaiting` (no `trap_wants_mailbox`) stays NON-eligible:
     /// only `Scheduler::resume_completed_traps` wakes it (ADR 0014). Likewise
     /// `Hibernated`, `Suspended`, `Created`, `Running`, `Exiting`, `Exited` are
     /// never wake-eligible here.
     ///
-    /// NOTE (forward-hook): `ApplyFunWaiting` is deliberately NOT covered. Today
-    /// no process is ever parked in that state -- the `ApplyFunRequested` path
+    /// `ApplyFunWaiting` is deliberately not covered. No process is currently
+    /// parked in that state: the `ApplyFunRequested` path
     /// re-enqueues as `Runnable`/`Yielded` immediately and `wait_signal` is only
-    /// ever `None`, so no wake gate keys on it. If v0.8 wires real
-    /// `ApplyFunWaiting` parking (a closure parked on `receive`), THAT work must
+    /// ever `None`, so no wake gate keys on it. If real `ApplyFunWaiting`
+    /// parking is added, the work must
     /// extend this predicate to return `true` for an `ApplyFunWaiting` whose top
     /// `pending_apply_fun.wait_signal` is `Receive`/`ReceiveTimeout` (and
     /// `false` for `AsyncTrap`), mirroring the `TrapWaiting` split above.

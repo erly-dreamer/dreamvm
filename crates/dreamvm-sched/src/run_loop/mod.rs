@@ -2138,7 +2138,7 @@ impl Scheduler {
                     .map(|p| (Some(p.status.clone()), p.wake_eligible()))
                     .unwrap_or((None, false));
                 match status {
-                    // Plain `Waiting`, or a mailbox-await trap (never set today);
+                    // Plain `Waiting`, or a mailbox-aware trap;
                     // the guard runs ahead of the `TrapWaiting` arm so a
                     // mailbox-await trap wakes on the signal like `Waiting`.
                     Some(_) if wake_eligible => {

@@ -1673,7 +1673,9 @@ fn check_result(
     let term_result: Result<&Term, &dreamvm_error::Exception> = match result {
         Ok(NativeOutcome::Return(t)) => Ok(t),
         Ok(NativeOutcome::Except(e)) => Err(e),
-        Ok(NativeOutcome::AwaitMailbox(_)) => unreachable!("AwaitMailbox is reserved (v0.8)"),
+        Ok(NativeOutcome::AwaitMailbox(_)) => {
+            unreachable!("crypto BIFs do not use native selective receive")
+        }
         Ok(NativeOutcome::Trap(_)) => unreachable!(
             "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
         ),

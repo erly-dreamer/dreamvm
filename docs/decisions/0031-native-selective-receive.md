@@ -123,9 +123,8 @@ untouched.
   and the unit-level `take_matching` proofs (save_ptr-undisturbed, watermark,
   wrapped-non-watched-ref non-interference) in
   `dreamvm-process/src/inbox.rs`.
-- The substrate doc 3.2 mechanism + `Inbox`-crate references are corrected
-  to the shipped shape (state-on-Process, `Inbox` in
-  `crates/dreamvm-process/src/inbox.rs`).
+- The native-boundary reference describes the shipped shape: state on
+  `Process`, with `Inbox` in `crates/dreamvm-process/src/inbox.rs`.
 - The JIT `bif` shims deopt to the interpreter on an `AwaitMailbox` return,
   like `Trap` (a JIT'd shim cannot carry the await state across the C ABI);
   structurally unreachable through real bytecode, defense-in-depth per

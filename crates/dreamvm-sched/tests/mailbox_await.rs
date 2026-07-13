@@ -2,8 +2,8 @@
 //!
 //! These tests drive the *real* scheduler: a process calls a test BIF that
 //! returns `NativeOutcome::AwaitMailbox`, parks on the native selective receive,
-//! and is resumed by each arrival class. The keystone is the KILL-STORM gate
-//! (`docs/design/native-boundary-substrate.md` 3.2): a mailbox-await park is
+//! and is resumed by each arrival class. The cross-arrival regression covers
+//! the contract in `docs/design/native-boundary-substrate.md`: a mailbox-await park is
 //! resumed by (a) a monitor DOWN carrying a watched ref, (b) a link EXIT (the
 //! A2 interrupt / signal-drain path), (c) its own `AwaitTimeout` firing, and (d)
 //! a plain send whose term carries a watched ref -- all four must resolve or

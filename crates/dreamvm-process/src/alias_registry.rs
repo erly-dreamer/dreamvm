@@ -45,7 +45,9 @@
 //! so a late second reply resolves to nothing and drops -- the same silent-drop
 //! hygiene BEAM applies to a deactivated reply tag. Channel aliases are never
 //! BEAM-visible: no BEAM code mints or observes one, so pure-BEAM alias semantics
-//! are unchanged. See `docs/design/native-boundary-substrate.md` Part 3.1 (R1).
+//! are unchanged. See the "Native selective receive" section of
+//! `docs/design/native-boundary-substrate.md` for the reply path that consumes
+//! these aliases.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;

@@ -3221,8 +3221,8 @@ fn system_limit_exception() -> Exception {
     dreamvm_error::Exception::error(Term::atom(atom))
 }
 
-/// The catchable fault for a suspend inside an INLINE synchronous apply (R6,
-/// `native-boundary-substrate.md` Part 2.3, ADR 0029).
+/// The catchable fault for a suspend inside synchronous inline apply
+/// ([ADR 0029](../../../docs/decisions/0029-rust-interop-architecture.md)).
 ///
 /// A non-`Exception` `InterpError` (a `Trapped` / `WaitingForMessage` /
 /// `AwaitingMailbox` / `ApplyFunRequested` control signal) escaping the

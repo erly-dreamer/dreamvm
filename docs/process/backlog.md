@@ -687,7 +687,11 @@ means isolation is incomplete).
   known.
 - **[Crate-org]** `dreamvm-etf` vs `erly-etf` overlap -- walk `dreamvm-etf` exports, decide per-symbol (upstream / DREAM-side / merge into `dreamvm-distribution`). Pre-1.0 cleanup pass when other distribution work touches it.
 - **[Design-debt]** Build a dependency DAG before the next big substrate chunk (multi-scheduler gates K3 reduction / GC root-narrowing / signal MPSC / per-VM isolation; term-repr blocks `bs_*`; `apply_fun` external-fun trap unblocks telemetry-intercept removal) if sequencing becomes the bottleneck.
-- **[Design-debt]** `apply_fun`/outcome-surface redesign: ADJUDICATED by `docs/design/native-boundary-substrate.md` Part 2 (adopt the typestate Env; keep the fold; reclassify `NativeOutcome` interpreter-internal) and EXECUTED by the interop increments (B3, C5/R6). Remaining v0.9 slice is only the §3.4 structural cleanups the interop does not force: the `ProcessBifCtx` field-sprawl split (item 6) + declarative `try_intercept_*` (item 8).
+- **[Design-debt]** The outcome surface now keeps `Env` non-suspending,
+  presents `Fiber` as the resumable Rust API, and treats `NativeOutcome` as an
+  internal dispatch protocol. Remaining structural cleanup: split the
+  `ProcessBifCtx` field sprawl and make the `try_intercept_*` dispatch tables
+  declarative.
 
 # CONTINGENT -- fix-on-trigger (NARROWED: non-surprises only)
 

@@ -1,6 +1,5 @@
-//! The R3 native-drive ledger: per-scheduler timing + reduction attribution
-//! for the native-process drive pass (substrate delta R3,
-//! `docs/design/native-boundary-substrate.md` Part 3.1).
+//! Per-scheduler timing and reduction attribution for the native-process drive
+//! pass.
 //!
 //! `drive_rust_hosts` (`run_loop/drain.rs`) flushes every installed supervised
 //! host's mailbox once per slot. Before this ledger the pass had no timing and

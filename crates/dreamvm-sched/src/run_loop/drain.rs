@@ -145,11 +145,10 @@ impl Scheduler {
             }
             match status {
                 // Wake-eligible: a plain `Waiting` (Category B producer) OR a
-                // mailbox-await trap (`TrapWaiting` + `trap_wants_mailbox`). The
+                // mailbox-aware trap (`TrapWaiting` + `trap_wants_mailbox`). The
                 // guard catches the latter BEFORE the `TrapWaiting` arm below so a
-                // mailbox-await trap wakes on message/DOWN like `Waiting` rather
-                // than being confined to the EXIT-only trap arm. The bit is never
-                // set today, so this fires exactly when `status == Waiting`.
+                // mailbox-aware trap wakes on message/DOWN like `Waiting` rather
+                // than being confined to the EXIT-only trap arm.
                 Some(_) if wake_eligible => {
                     // Status not pre-flipped. Flip here so pool.wake sees
                     // Runnable and can enqueue.
@@ -209,7 +208,7 @@ impl Scheduler {
                     // polls the trap once, delivering a completed op's REAL
                     // result (OTP-faithful) and abandoning a still-pending op
                     // with `{error, closed}` (the documented promptness
-                    // deviation; substrate doc 1.5, ADR 0030). Either way the
+                    // deviation; see ADR 0030). Either way the
                     // process resumes, re-enters its loop, and drains the exit
                     // signal at its next receive (where the up-to-date
                     // `trap_exit` flag decides terminate-vs-message, per A.15).
@@ -5544,7 +5543,8 @@ impl Scheduler {
     /// `{error, _}` clause handles it without a special case.
     ///
     /// The abandon arm is a deliberate, caller-visible deviation from OTP,
-    /// stated per-class in `docs/design/native-boundary-substrate.md` 1.5: OTP
+    /// stated per class under "Exit signals while trapped" in
+    /// `docs/design/native-boundary-substrate.md`: OTP
     /// either delivers the real result later (dirty NIFs, yielding BIFs) or
     /// never interrupts the blocking op at all (message-driven I/O like
     /// `prim_inet` accept, where a survivor's `{'EXIT',..}` sits unmatched in
