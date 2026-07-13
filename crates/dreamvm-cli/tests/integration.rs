@@ -1632,6 +1632,77 @@ IO.puts("DREAM_SELF_MIX_CHILD_OK")
     );
 }
 
+/// A hermetic VM drops the host environment without making DREAM's bundled
+/// language tools disappear. An explicitly supplied PATH remains available
+/// after DREAM's private tool directory.
+#[cfg(unix)]
+#[test]
+fn beam_env_empty_keeps_self_tools_ahead_of_an_explicit_path() {
+    let explicit_path = tempfile::TempDir::new().expect("create explicit BEAM path");
+    let expression = format!(
+        r#"
+HostOnly = os:getenv("HOST_ONLY"),
+ExplicitValue = os:getenv("EXPLICIT"),
+PathValue = os:getenv("PATH"),
+Entries = case PathValue of
+    false -> [];
+    _ -> string:split(PathValue, ":", all)
+end,
+{{Tools, Explicit}} = case Entries of
+    [ToolEntry, ExplicitEntry] -> {{ToolEntry, ExplicitEntry}};
+    _ -> {{"", ""}}
+end,
+Home = os:getenv("HOME"),
+Mix = os:find_executable("mix"),
+Ok = HostOnly =:= false
+     andalso ExplicitValue =:= "kept"
+     andalso Explicit =:= "{explicit}"
+     andalso is_list(Home)
+     andalso filename:dirname(Tools) =:= filename:dirname(Home)
+     andalso is_list(Mix)
+     andalso lists:prefix(Tools ++ "/", Mix),
+io:format("HERMETIC_ENV host=~p explicit=~p path=~p home=~p mix=~p~n",
+          [HostOnly, ExplicitValue, PathValue, Home, Mix]),
+case Ok of
+    true -> io:format("HERMETIC_SELF_TOOLS=~ts~n", [Mix]), halt(0);
+    false -> halt(19)
+end
+"#,
+        explicit = explicit_path.path().display()
+    );
+
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm");
+    let mut command = std::process::Command::new(bin);
+    command
+        .args([
+            "erl",
+            "--beam-env",
+            "empty",
+            "--beam-env-set",
+            "EXPLICIT=kept",
+            "--beam-env-set",
+        ])
+        .arg(format!("PATH={}", explicit_path.path().display()))
+        .args(["--", "-noshell", "-eval", &expression])
+        .env_clear()
+        .env("HOST_ONLY", "must-not-leak")
+        .env("PATH", "/host/path/must-not-leak");
+    let output = command_output_with_timeout(
+        command,
+        std::time::Duration::from_secs(30),
+        "hermetic VM discovering its own Mix entry point",
+    );
+
+    assert!(
+        output.status.success(),
+        "hermetic child-tool probe failed\nstdout:\n{}\nstderr:\n{}",
+        output.stdout,
+        output.stderr
+    );
+    assert!(output.stdout.contains("HERMETIC_SELF_TOOLS="));
+    assert!(!output.stdout.contains("/host/path/must-not-leak"));
+}
+
 // ---------------------------------------------------------------------------
 // `run` with the code search path (-pa / -pz / ERL_LIBS), ADR 0010 / D1.
 //

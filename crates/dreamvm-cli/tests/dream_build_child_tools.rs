@@ -264,6 +264,60 @@ fn generated_application_keeps_mix_help_and_child_tools_self_contained() {
         String::from_utf8_lossy(&elixir_mix.stdout)
     );
 
+    // Hermetic mode keeps the generated application's own language tools but
+    // does not inherit host variables. Launch Mix directly through a port so
+    // the probe needs no shell or other host executable.
+    let hermetic_mix = generated_tool(&binary, &runtime, &empty_path, "erl")
+        .args([
+            "--beam-env",
+            "empty",
+            "--",
+            "-noshell",
+            "-eval",
+            r#"
+Mix = os:find_executable("mix"),
+Home = os:getenv("HOME"),
+true = filename:dirname(filename:dirname(Mix)) =:= filename:dirname(Home),
+Port = open_port({spawn_executable, Mix},
+                 [{args, ["--version"]}, binary, exit_status,
+                  use_stdio, stderr_to_stdout]),
+Collect = fun Self(Chunks) ->
+    receive
+        {Port, {data, Data}} -> Self([Data | Chunks]);
+        {Port, {exit_status, Status}} ->
+            {Status, iolist_to_binary(lists:reverse(Chunks))}
+    after 30000 ->
+        erlang:error(child_mix_timeout)
+    end
+end,
+case Collect([]) of
+    {0, Output} ->
+        case binary:match(Output, <<"Mix ">>) of
+            nomatch -> io:format("unexpected Mix output: ~ts~n", [Output]), halt(18);
+            _ -> io:format("HERMETIC_CHILD_MIX_OK~n"), halt(0)
+        end;
+    {Status, Output} ->
+        io:format("child Mix failed (~p): ~ts~n", [Status, Output]),
+        halt(17)
+end
+"#,
+        ])
+        .output()
+        .expect("run generated hermetic Mix child");
+    assert!(
+        hermetic_mix.status.success(),
+        "generated hermetic Mix child failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&hermetic_mix.stdout),
+        String::from_utf8_lossy(&hermetic_mix.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&hermetic_mix.stdout)
+            .lines()
+            .any(|line| line == "HERMETIC_CHILD_MIX_OK"),
+        "generated hermetic Mix child did not report success:\n{}",
+        String::from_utf8_lossy(&hermetic_mix.stdout)
+    );
+
     // IEx stays interactive after Mix returns, so make the Mix task halt after
     // writing an observable result. Reaching that expression proves `iex -S
     // mix` loaded Mix from the single executable with the host PATH empty.
