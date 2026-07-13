@@ -1,9 +1,9 @@
 //! Run an OTP-style supervisor over Rust children.
 //!
 //! This module connects `erly-supervisor-host-core`'s substrate-generic
-//! [`SupervisorHost`] to DREAM's [`DreamSubstrateTx`]. The bridge supports
-//! `one_for_one` trees, restart types, shutdown escalation, `auto_shutdown`,
-//! and restart intensity.
+//! [`SupervisorHost`] to DREAM's [`DreamSubstrateTx`]. The bridge supports the
+//! fixed-tree `one_for_one`, `one_for_all`, and `rest_for_one` strategies,
+//! restart types, shutdown escalation, `auto_shutdown`, and restart intensity.
 //!
 //! # The runtime child-spawn seam
 //!
@@ -25,20 +25,22 @@
 //!   seam.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver as StdReceiver, Sender as StdSender};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_etf::dream_to_etf;
-use dreamvm_node_substrate::{DreamSubstrateTx, HostMailbox, HostOp, HostOpSender, SubstrateError};
+use dreamvm_node_substrate::{
+    DreamSubstrateTx, HostExitControl, HostMailbox, HostOp, HostOpSender, SubstrateError,
+};
 use dreamvm_process::{ExitReason, PidGenerator, SpawnOpts};
 use dreamvm_rust_process::{RustProcess, spawn_rust_process};
 use dreamvm_sched::{ChildSpawnError, Scheduler, SpawnChildRequest};
 use dreamvm_term::Term as DreamTerm;
 use erly_etf::Term as EtfTerm;
 use erly_genserver_core::GenServerError;
-use erly_node_substrate::{SubstrateEvent, try_from_down_object};
+use erly_node_substrate::{NodeSubstrate, SubstrateEvent, try_from_down_object};
 use erly_supervisor_host_core::{
     AutoShutdown, ChildSpec, ChildStatus, RestartStrategy, Shutdown, SupervisorHost,
     SupervisorHostError,
@@ -59,6 +61,8 @@ use crate::supervisor_spec::{SupervisorChildStartError, SupervisorStartError};
 pub struct StartedChild {
     pid: ErlPid,
     init: Option<ChildInitialization>,
+    nested_parent: Option<Arc<OnceLock<ErlPid>>>,
+    nested_exit: Option<Arc<dyn HostExitControl>>,
 }
 
 enum ChildInitialization {
@@ -69,7 +73,12 @@ enum ChildInitialization {
 impl StartedChild {
     /// A child whose start function has already completed initialization.
     pub fn ready(pid: ErlPid) -> Self {
-        Self { pid, init: None }
+        Self {
+            pid,
+            init: None,
+            nested_parent: None,
+            nested_exit: None,
+        }
     }
 
     pub(crate) fn initializing(
@@ -80,6 +89,17 @@ impl StartedChild {
         Self {
             pid,
             init: Some(ChildInitialization::Process(init, timeout)),
+            nested_parent: None,
+            nested_exit: None,
+        }
+    }
+
+    fn set_nested_parent(&self, parent: ErlPid) {
+        if let Some(slot) = &self.nested_parent {
+            // A started child belongs to exactly one supervisor. Treat a
+            // repeated assignment as harmless so a failed acknowledgement
+            // cannot turn cleanup into a panic.
+            let _ = slot.set(parent);
         }
     }
 }
@@ -92,6 +112,8 @@ impl StartedChild {
 pub(crate) struct StartedSupervisor {
     pid: ErlPid,
     init: StdReceiver<Result<(), SupervisorStartError>>,
+    parent: Arc<OnceLock<ErlPid>>,
+    nested_exit: Arc<dyn HostExitControl>,
 }
 
 impl StartedSupervisor {
@@ -107,6 +129,8 @@ impl StartedSupervisor {
         StartedChild {
             pid: self.pid,
             init: Some(ChildInitialization::Supervisor(self.init)),
+            nested_parent: Some(self.parent),
+            nested_exit: Some(self.nested_exit),
         }
     }
 
@@ -117,6 +141,19 @@ impl StartedSupervisor {
             Err(_) => Err(SupervisorStartError::AcknowledgementLost),
         }
     }
+}
+
+struct NestedExitSender(UnboundedSender<EtfTerm>);
+
+impl HostExitControl for NestedExitSender {
+    fn request_exit(&self, reason: EtfTerm) -> bool {
+        self.0.send(reason).is_ok()
+    }
+}
+
+struct SpawnedChild {
+    pid: ErlPid,
+    nested_exit: Option<Arc<dyn HostExitControl>>,
 }
 
 /// A factory that spawns one instance of a supervised child on the scheduler
@@ -188,6 +225,8 @@ impl RustProcess for SupervisedSupervisor {
 /// The children are started asynchronously by the drive task (each through the
 /// scheduler spawn seam), so this returns as soon as the supervisor process is
 /// installed; a caller polling the scheduler drives the initial child spawns.
+/// Application code uses [`SupervisorSpec`](crate::SupervisorSpec), whose
+/// strategy builder also reaches the group-restart driver.
 ///
 /// A `name` collision fails the start with the OTP `{already_started, Pid}`
 /// reason (the minted pid is torn down) -- a silently unregistered supervisor
@@ -205,6 +244,7 @@ pub fn spawn_supervisor(
     spawn_supervisor_initializing(
         sched,
         name,
+        RestartStrategy::OneForOne,
         max_restarts,
         max_seconds,
         auto_shutdown,
@@ -223,6 +263,7 @@ pub fn spawn_supervisor(
 pub(crate) fn spawn_supervisor_initializing(
     sched: &mut Scheduler,
     name: Option<Atom>,
+    strategy: RestartStrategy,
     max_restarts: u32,
     max_seconds: u64,
     auto_shutdown: AutoShutdown,
@@ -231,6 +272,9 @@ pub(crate) fn spawn_supervisor_initializing(
 ) -> Result<StartedSupervisor, GenServerError<SubstrateError>> {
     let (supervised, inbound) = SupervisedSupervisor::new();
     let (startup_tx, startup_rx) = std::sync::mpsc::channel();
+    let parent = Arc::new(OnceLock::new());
+    let (nested_exit_tx, nested_exit_rx) = unbounded_channel();
+    let nested_exit: Arc<dyn HostExitControl> = Arc::new(NestedExitSender(nested_exit_tx.clone()));
     let (supervisor_pid, host) =
         spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut());
 
@@ -286,6 +330,10 @@ pub(crate) fn spawn_supervisor_initializing(
             pid_gen,
             atom_table,
             supervisor_pid.clone(),
+            Arc::clone(&parent),
+            nested_exit_rx,
+            nested_exit_tx,
+            strategy,
             max_restarts,
             max_seconds,
             auto_shutdown,
@@ -297,6 +345,8 @@ pub(crate) fn spawn_supervisor_initializing(
     Ok(StartedSupervisor {
         pid: supervisor_pid,
         init: startup_rx,
+        parent,
+        nested_exit,
     })
 }
 
@@ -311,11 +361,13 @@ pub(crate) fn spawn_supervisor_initializing(
 async fn spawn_child_via_scheduler(
     spawn_child_tx: &StdSender<SpawnChildRequest>,
     factory: &ChildFactory,
-) -> Result<ErlPid, SupervisorChildStartError> {
+    supervisor_pid: &ErlPid,
+) -> Result<SpawnedChild, SupervisorChildStartError> {
     let factory = Arc::clone(factory);
     let spawn_child_tx = spawn_child_tx.clone();
+    let supervisor_pid = supervisor_pid.clone();
     tokio::task::spawn_blocking(move || {
-        spawn_child_via_scheduler_blocking(&spawn_child_tx, &factory)
+        spawn_child_via_scheduler_blocking(&spawn_child_tx, &factory, &supervisor_pid)
     })
     .await
     .map_err(|source| SupervisorChildStartError::Spawn {
@@ -326,13 +378,16 @@ async fn spawn_child_via_scheduler(
 fn spawn_child_via_scheduler_blocking(
     spawn_child_tx: &StdSender<SpawnChildRequest>,
     factory: &ChildFactory,
-) -> Result<ErlPid, SupervisorChildStartError> {
+    supervisor_pid: &ErlPid,
+) -> Result<SpawnedChild, SupervisorChildStartError> {
     let factory = Arc::clone(factory);
+    let supervisor_pid = supervisor_pid.clone();
     let (reply_tx, reply_rx) = std::sync::mpsc::channel();
     let (started_tx, started_rx) = std::sync::mpsc::channel();
     let request = SpawnChildRequest {
         factory: Box::new(move |sched| {
             let started = factory(sched)?;
+            started.set_nested_parent(supervisor_pid.clone());
             let pid = started.pid.clone();
             started_tx.send(started).map_err(|_| -> ChildSpawnError {
                 "supervisor stopped during child start".into()
@@ -353,8 +408,12 @@ fn spawn_child_via_scheduler_blocking(
     let started = started_rx
         .recv()
         .map_err(|_| SupervisorChildStartError::AcknowledgementLost)?;
+    let spawned = SpawnedChild {
+        pid: pid.clone(),
+        nested_exit: started.nested_exit,
+    };
     let Some(init) = started.init else {
-        return Ok(pid);
+        return Ok(spawned);
     };
 
     match init {
@@ -373,7 +432,7 @@ fn spawn_child_via_scheduler_blocking(
                     .map_err(|_| SupervisorChildStartError::AcknowledgementLost),
             };
             match ack {
-                Ok(InitAck::Ready) => Ok(pid),
+                Ok(InitAck::Ready) => Ok(spawned),
                 Ok(InitAck::Failed(reason)) => {
                     let _ = terminate_child_via_scheduler_blocking(spawn_child_tx, pid);
                     Err(SupervisorChildStartError::InitFailed { reason })
@@ -385,7 +444,7 @@ fn spawn_child_via_scheduler_blocking(
             }
         }
         ChildInitialization::Supervisor(init) => match init.recv() {
-            Ok(Ok(())) => Ok(pid),
+            Ok(Ok(())) => Ok(spawned),
             Ok(Err(source)) => Err(SupervisorChildStartError::NestedSupervisor {
                 source: Box::new(source),
             }),
@@ -493,14 +552,23 @@ async fn drain_pending_starts(
     sup: &mut SupervisorHost<HostMailbox>,
     tx: &mut DreamSubstrateTx,
     spawn_child_tx: &StdSender<SpawnChildRequest>,
+    supervisor_pid: &ErlPid,
     starters: &HashMap<Atom, ChildFactory>,
 ) {
     while let Some(idx) = sup.next_pending_start() {
         let id = sup.spec_at(idx).id.clone();
         let result = match starters.get(&id) {
-            Some(factory) => spawn_child_via_scheduler(spawn_child_tx, factory)
-                .await
-                .map_err(|reason| start_failed(id.clone(), boxed_child_start_error(reason))),
+            Some(factory) => {
+                match spawn_child_via_scheduler(spawn_child_tx, factory, supervisor_pid).await {
+                    Ok(spawned) => {
+                        if let Some(control) = spawned.nested_exit {
+                            tx.register_controlled_exit(spawned.pid.clone(), control);
+                        }
+                        Ok(spawned.pid)
+                    }
+                    Err(reason) => Err(start_failed(id.clone(), boxed_child_start_error(reason))),
+                }
+            }
             None => Err(start_failed(id.clone(), "no starter registered".into())),
         };
         // apply_start_result installs the monitor on success or schedules a
@@ -515,21 +583,27 @@ async fn start_initial_child(
     sup: &mut SupervisorHost<HostMailbox>,
     tx: &mut DreamSubstrateTx,
     spawn_child_tx: &StdSender<SpawnChildRequest>,
+    supervisor_pid: &ErlPid,
     starters: &mut HashMap<Atom, ChildFactory>,
     spec: ChildSpec,
     factory: ChildFactory,
 ) -> Result<(), SupervisorHostError<dreamvm_node_substrate::SubstrateError>> {
     sup.validate_for_start(&spec)?;
-    let pid = spawn_child_via_scheduler(spawn_child_tx, &factory)
+    let spawned = spawn_child_via_scheduler(spawn_child_tx, &factory, supervisor_pid)
         .await
         .map_err(|reason| start_failed(spec.id.clone(), boxed_child_start_error(reason)))?;
+    let pid = spawned.pid;
+    if let Some(control) = spawned.nested_exit {
+        tx.register_controlled_exit(pid.clone(), control);
+    }
     starters.insert(spec.id.clone(), factory);
     if let Err(error) = sup.register_started_child(tx, spec.clone(), pid.clone()) {
+        tx.unregister_controlled_exit(&pid);
         starters.remove(&spec.id);
         let _ = terminate_child_via_scheduler(spawn_child_tx, pid).await;
         return Err(error);
     }
-    drain_pending_starts(sup, tx, spawn_child_tx, starters).await;
+    drain_pending_starts(sup, tx, spawn_child_tx, supervisor_pid, starters).await;
     Ok(())
 }
 
@@ -545,26 +619,87 @@ async fn drive_retries_until_settled(
     sup: &mut SupervisorHost<HostMailbox>,
     tx: &mut DreamSubstrateTx,
     spawn_child_tx: &StdSender<SpawnChildRequest>,
+    supervisor_pid: &ErlPid,
     starters: &HashMap<Atom, ChildFactory>,
 ) -> Result<(), SupervisorHostError<dreamvm_node_substrate::SubstrateError>> {
     while sup.has_pending_retries() {
         sup.drive_retries(tx)?;
-        drain_pending_starts(sup, tx, spawn_child_tx, starters).await;
+        drain_pending_starts(sup, tx, spawn_child_tx, supervisor_pid, starters).await;
     }
     Ok(())
 }
 
-/// Exit the supervisor with OTP's externally observable `shutdown` reason.
+/// Apply one mailbox event and drive every synchronous consequence until the
+/// core needs another child DOWN (or becomes idle again).
 ///
-/// Restart-intensity exhaustion is reported as `reached_max_restart_intensity`
-/// by OTP's supervisor report, but `supervisor.erl` returns `{stop, shutdown,
-/// State}` to `gen_server`; linked and monitoring peers therefore observe bare
-/// `shutdown`. `auto_shutdown` uses the same stop reason.
-fn stop_supervisor(host_op_tx: &HostOpSender, supervisor_pid: &ErlPid) {
-    let reason = exit_atom("shutdown");
+/// OTP's shutdown loop uses a selective receive. The core preserves unrelated
+/// events while that loop is in flight; once the group restart settles, this
+/// bridge must replay them before waiting on the mailbox again.
+async fn apply_event_until_blocked(
+    sup: &mut SupervisorHost<HostMailbox>,
+    tx: &mut DreamSubstrateTx,
+    spawn_child_tx: &StdSender<SpawnChildRequest>,
+    supervisor_pid: &ErlPid,
+    starters: &HashMap<Atom, ChildFactory>,
+    event: SubstrateEvent,
+) -> Result<(), SupervisorHostError<dreamvm_node_substrate::SubstrateError>> {
+    let mut next = Some(event);
+    while let Some(event) = next {
+        if let SubstrateEvent::MonitorDown {
+            target: erly_node_substrate::MonitorDownTarget::Pid(pid),
+            ..
+        } = &event
+        {
+            tx.unregister_controlled_exit(pid);
+        }
+        sup.handle_event(tx, event)?;
+        if sup.has_pending_termination() {
+            return Ok(());
+        }
+
+        drain_pending_starts(sup, tx, spawn_child_tx, supervisor_pid, starters).await;
+        drive_retries_until_settled(sup, tx, spawn_child_tx, supervisor_pid, starters).await?;
+        if sup.has_pending_termination() {
+            return Ok(());
+        }
+        next = sup.next_buffered();
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TreeExitMode {
+    Shutdown,
+    Killed,
+}
+
+impl TreeExitMode {
+    fn from_request(reason: &EtfTerm) -> Self {
+        if matches!(reason, EtfTerm::Atom(atom) if atom.as_str() == "kill") {
+            Self::Killed
+        } else {
+            Self::Shutdown
+        }
+    }
+
+    fn final_reason(self) -> DreamTerm {
+        match self {
+            Self::Shutdown => exit_atom("shutdown"),
+            Self::Killed => exit_atom("killed"),
+        }
+    }
+}
+
+/// Exit the supervisor after its owned tree has settled.
+///
+/// Restart-intensity exhaustion and ordinary parent shutdown expose
+/// `shutdown`. A controlled `kill` request exposes `killed`, matching the
+/// direct `exit(Pid, kill)` result after the bridge has recursively released
+/// the non-linked Rust subtree.
+fn stop_supervisor(host_op_tx: &HostOpSender, supervisor_pid: &ErlPid, mode: TreeExitMode) {
     let _ = host_op_tx.send(HostOp::TerminateLocal {
         pid: supervisor_pid.clone(),
-        reason: Some(reason),
+        reason: Some(mode.final_reason()),
     });
 }
 
@@ -574,19 +709,20 @@ fn exit_atom(name: &'static str) -> DreamTerm {
 
 /// Terminate the supervisor-owned Rust children in reverse start order.
 ///
-/// OTP's `supervisor:terminate/2` walks the child list in reverse and waits for
-/// each child before moving to the previous one. A DREAM Rust host needs a
-/// scheduler-owned table teardown rather than a trappable mailbox EXIT: the
-/// teardown forwards the exact reason through `RustProcess::handle_exit`, then
-/// fires the monitor DOWN which releases this off-scheduler loop. This keeps
-/// child callbacks off the scheduler while preserving the externally visible
-/// `shutdown` / `killed` reasons.
+/// Ordinary shutdown applies each child spec's `shutdown` policy, including
+/// timeout escalation. A `kill` of a nested supervisor switches the whole
+/// remaining subtree to `kill`; the bridge waits for descendants before
+/// publishing the nested supervisor's `killed` DOWN. OTP gets that ownership
+/// cascade from links. DREAM's Rust trees are monitor-owned, so the private
+/// controlled-exit route provides the same no-orphan boundary explicitly.
 async fn terminate_surviving_children(
     sup: &SupervisorHost<HostMailbox>,
     inbound_rx: &mut UnboundedReceiver<DreamTerm>,
-    host_op_tx: &HostOpSender,
+    nested_exit_rx: &mut UnboundedReceiver<EtfTerm>,
+    tx: &mut DreamSubstrateTx,
     atom_table: &AtomTable,
-) {
+    mut mode: TreeExitMode,
+) -> TreeExitMode {
     let children: Vec<(ErlPid, Shutdown)> = sup
         .which_children()
         .into_iter()
@@ -599,24 +735,73 @@ async fn terminate_surviving_children(
         .collect();
 
     for (pid, shutdown) in children {
-        let reason = match shutdown {
-            Shutdown::BrutalKill => exit_atom("kill"),
-            Shutdown::Timeout(_) | Shutdown::Infinity => exit_atom("shutdown"),
+        let initial_kill = mode == TreeExitMode::Killed || matches!(shutdown, Shutdown::BrutalKill);
+        let initial = if initial_kill {
+            EtfTerm::Atom(Atom::known("kill"))
+        } else {
+            EtfTerm::Atom(Atom::known("shutdown"))
         };
-        if host_op_tx
-            .send(HostOp::TerminateLocal {
-                pid: pid.clone(),
-                reason: Some(reason),
-            })
-            .is_err()
-        {
-            return;
+        if tx.exit(pid.clone(), initial).is_err() {
+            return mode;
         }
+        let mut escalated = initial_kill;
+        let mut deadline = match (mode, shutdown) {
+            (TreeExitMode::Shutdown, Shutdown::Timeout(timeout_ms)) if !escalated => {
+                Some(tokio::time::Instant::now() + Duration::from_millis(timeout_ms))
+            }
+            _ => None,
+        };
 
         // The supervisor installed a pid monitor when it registered the child.
-        // Wait for that exact DOWN before terminating the next child. Other
-        // traffic is irrelevant because the supervisor is committed to stop.
-        while let Some(dream_term) = inbound_rx.recv().await {
+        // Wait for that exact DOWN before terminating the next child. A parent
+        // kill can interrupt an in-progress graceful nested shutdown.
+        loop {
+            enum WaitInput {
+                Mailbox(Option<DreamTerm>),
+                NestedExit(EtfTerm),
+                Timeout,
+            }
+            let input = match deadline {
+                Some(deadline) => tokio::select! {
+                    term = inbound_rx.recv() => WaitInput::Mailbox(term),
+                    request = nested_exit_rx.recv() => match request {
+                        Some(reason) => WaitInput::NestedExit(reason),
+                        None => continue,
+                    },
+                    _ = tokio::time::sleep_until(deadline) => WaitInput::Timeout,
+                },
+                None => tokio::select! {
+                    term = inbound_rx.recv() => WaitInput::Mailbox(term),
+                    request = nested_exit_rx.recv() => match request {
+                        Some(reason) => WaitInput::NestedExit(reason),
+                        None => continue,
+                    },
+                },
+            };
+            let dream_term = match input {
+                WaitInput::NestedExit(reason)
+                    if TreeExitMode::from_request(&reason) == TreeExitMode::Killed =>
+                {
+                    mode = TreeExitMode::Killed;
+                    deadline = None;
+                    if !escalated {
+                        let _ = tx.exit(pid.clone(), EtfTerm::Atom(Atom::known("kill")));
+                        escalated = true;
+                    }
+                    continue;
+                }
+                WaitInput::NestedExit(_) => continue,
+                WaitInput::Timeout => {
+                    deadline = None;
+                    if !escalated {
+                        let _ = tx.exit(pid.clone(), EtfTerm::Atom(Atom::known("kill")));
+                        escalated = true;
+                    }
+                    continue;
+                }
+                WaitInput::Mailbox(Some(term)) => term,
+                WaitInput::Mailbox(None) => return mode,
+            };
             let Ok(etf) = dream_to_etf(&dream_term, atom_table) else {
                 continue;
             };
@@ -630,6 +815,7 @@ async fn terminate_surviving_children(
             }
         }
     }
+    mode
 }
 
 /// Decode one inbound mailbox term into the [`SubstrateEvent`] the supervisor
@@ -676,6 +862,10 @@ async fn drive(
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
     supervisor_pid: ErlPid,
+    parent: Arc<OnceLock<ErlPid>>,
+    mut nested_exit_rx: UnboundedReceiver<EtfTerm>,
+    _nested_exit_keepalive: UnboundedSender<EtfTerm>,
+    strategy: RestartStrategy,
     max_restarts: u32,
     max_seconds: u64,
     auto_shutdown: AutoShutdown,
@@ -688,16 +878,22 @@ async fn drive(
     let stop_host_op_tx = host_op_tx.clone();
     let sup_pid_for_stop = supervisor_pid.clone();
 
-    let mut tx = DreamSubstrateTx::new(host_op_tx, Arc::clone(&pid_gen), Arc::clone(&atom_table));
+    let mut tx = DreamSubstrateTx::with_self_pid(
+        host_op_tx,
+        Arc::clone(&pid_gen),
+        Arc::clone(&atom_table),
+        supervisor_pid.clone(),
+    );
     let mut sup = SupervisorHost::<HostMailbox>::with_pid(
         supervisor_pid,
         HostMailbox,
-        RestartStrategy::OneForOne,
+        strategy,
         max_restarts,
         max_seconds,
     );
-    // one_for_one accepts auto_shutdown. Keep the error path because the lower
-    // core owns validation and may add another constraint later.
+    // Every fixed-tree strategy accepts auto_shutdown. Keep the error path
+    // because the lower core owns validation and may add another constraint
+    // later.
     if let Err(error) =
         sup.set_auto_shutdown::<dreamvm_node_substrate::SubstrateError>(auto_shutdown)
     {
@@ -716,6 +912,7 @@ async fn drive(
             &mut sup,
             &mut tx,
             &spawn_child_tx,
+            &sup_pid_for_stop,
             &mut starters,
             child.spec,
             child.factory,
@@ -723,8 +920,15 @@ async fn drive(
         .await
         {
             let error = initial_start_error(error);
-            terminate_surviving_children(&sup, &mut inbound_rx, &stop_host_op_tx, &atom_table)
-                .await;
+            terminate_surviving_children(
+                &sup,
+                &mut inbound_rx,
+                &mut nested_exit_rx,
+                &mut tx,
+                &atom_table,
+                TreeExitMode::Shutdown,
+            )
+            .await;
             let _ =
                 terminate_initial_supervisor_via_scheduler(&spawn_child_tx, sup_pid_for_stop).await;
             let _ = startup_tx.send(Err(error));
@@ -734,32 +938,123 @@ async fn drive(
     let _ = sup.take_events();
     let _ = startup_tx.send(Ok(()));
 
-    while let Some(dream_term) = inbound_rx.recv().await {
+    let mut shutdown_deadline = None;
+    loop {
+        enum DriveInput {
+            Mailbox(Option<DreamTerm>),
+            NestedExit(EtfTerm),
+            Timeout,
+        }
+        let input = match sup.pending_await() {
+            Some(pending)
+                if !pending.escalated && matches!(pending.shutdown, Shutdown::Timeout(_)) =>
+            {
+                let Shutdown::Timeout(timeout_ms) = pending.shutdown else {
+                    unreachable!("guard matched timeout shutdown")
+                };
+                let deadline = match &shutdown_deadline {
+                    Some((ref_, deadline)) if ref_ == &pending.mon_ref => *deadline,
+                    _ => {
+                        let deadline =
+                            tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+                        shutdown_deadline = Some((pending.mon_ref.clone(), deadline));
+                        deadline
+                    }
+                };
+                tokio::select! {
+                    term = inbound_rx.recv() => DriveInput::Mailbox(term),
+                    request = nested_exit_rx.recv() => DriveInput::NestedExit(
+                        request.expect("supervisor keeps its nested-exit sender alive")
+                    ),
+                    _ = tokio::time::sleep_until(deadline) => DriveInput::Timeout,
+                }
+            }
+            _ => {
+                shutdown_deadline = None;
+                tokio::select! {
+                    term = inbound_rx.recv() => DriveInput::Mailbox(term),
+                    request = nested_exit_rx.recv() => DriveInput::NestedExit(
+                        request.expect("supervisor keeps its nested-exit sender alive")
+                    ),
+                }
+            }
+        };
+        let dream_term = match input {
+            DriveInput::Timeout => {
+                let _ = sup.escalate_in_flight(&mut tx);
+                shutdown_deadline = None;
+                continue;
+            }
+            DriveInput::NestedExit(reason) => {
+                let mode = TreeExitMode::from_request(&reason);
+                let mode = terminate_surviving_children(
+                    &sup,
+                    &mut inbound_rx,
+                    &mut nested_exit_rx,
+                    &mut tx,
+                    &atom_table,
+                    mode,
+                )
+                .await;
+                stop_supervisor(&stop_host_op_tx, &sup_pid_for_stop, mode);
+                return;
+            }
+            DriveInput::Mailbox(Some(term)) => term,
+            DriveInput::Mailbox(None) => return,
+        };
         let Ok(etf) = dream_to_etf(&dream_term, &atom_table) else {
             continue;
         };
         let Some(event) = decode_supervisor_event(&etf) else {
             continue;
         };
+
+        // A nested supervisor receives its exact parent's shutdown as a
+        // trapped EXIT. Unknown EXIT senders remain ordinary supervisor events
+        // and are ignored by the core, matching supervisor.erl.
+        if let SubstrateEvent::Exit { from, .. } = &event
+            && parent.get().is_some_and(|parent| parent == from)
+        {
+            let mode = terminate_surviving_children(
+                &sup,
+                &mut inbound_rx,
+                &mut nested_exit_rx,
+                &mut tx,
+                &atom_table,
+                TreeExitMode::Shutdown,
+            )
+            .await;
+            stop_supervisor(&stop_host_op_tx, &sup_pid_for_stop, mode);
+            return;
+        }
+
         // A child DOWN either restarts or, if starts keep failing and exhaust
         // restart intensity, stops the supervisor. `handle_event` reports an
         // immediate intensity or auto_shutdown stop; the retry drive reports a
         // deferred start-failure stop.
-        let stop = match sup.handle_event(&mut tx, event) {
-            Ok(()) => {
-                drain_pending_starts(&mut sup, &mut tx, &spawn_child_tx, &starters).await;
-                drive_retries_until_settled(&mut sup, &mut tx, &spawn_child_tx, &starters)
-                    .await
-                    .is_err()
-            }
-            Err(_) => true,
-        };
+        let stop = apply_event_until_blocked(
+            &mut sup,
+            &mut tx,
+            &spawn_child_tx,
+            &sup_pid_for_stop,
+            &starters,
+            event,
+        )
+        .await
+        .is_err();
         let _ = sup.take_events();
         if stop {
             tracing::warn!("supervisor: stopping (restart intensity / auto_shutdown)");
-            terminate_surviving_children(&sup, &mut inbound_rx, &stop_host_op_tx, &atom_table)
-                .await;
-            stop_supervisor(&stop_host_op_tx, &sup_pid_for_stop);
+            let mode = terminate_surviving_children(
+                &sup,
+                &mut inbound_rx,
+                &mut nested_exit_rx,
+                &mut tx,
+                &atom_table,
+                TreeExitMode::Shutdown,
+            )
+            .await;
+            stop_supervisor(&stop_host_op_tx, &sup_pid_for_stop, mode);
             return;
         }
     }

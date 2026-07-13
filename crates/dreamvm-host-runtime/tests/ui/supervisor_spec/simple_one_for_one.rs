@@ -1,5 +1,5 @@
-use dreamvm_host_runtime::{RestartStrategy, SupervisorSpec};
+use dreamvm_host_runtime::{SupervisorSpec, SupervisorStrategy};
 
 fn main() {
-    let _ = SupervisorSpec::new(RestartStrategy::SimpleOneForOne);
+    let _ = SupervisorSpec::new().strategy(SupervisorStrategy::SimpleOneForOne);
 }

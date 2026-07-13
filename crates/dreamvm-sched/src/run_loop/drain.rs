@@ -2675,13 +2675,13 @@ impl Scheduler {
             // unconditionally reclaims the slot. Mirrors `do_exit_2` in
             // `dreamvm-bif-erlang` without the self-exit `normal_kills` quirk
             // (the host is the sender, never the target).
-            HostOp::Exit { to, reason } => {
+            HostOp::Exit { from, to, reason } => {
                 let exit_reason = term_to_exit_reason_sched(reason);
                 if self.table.is_alive(&to)
                     && let Some(proc) = self.table.get_mut(&to)
                 {
                     proc.push_signal(Signal::Exit {
-                        from: DreamPid::new(to.clone()),
+                        from: DreamPid::new(from),
                         reason: exit_reason,
                         link_exit: false,
                         normal_kills: false,

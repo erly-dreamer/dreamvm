@@ -1,25 +1,5 @@
-error[E0432]: unresolved import `dreamvm_host_runtime::RestartStrategy`
- --> tests/ui/supervisor_spec/simple_one_for_one.rs:1:28
+error[E0599]: no variant or associated item named `SimpleOneForOne` found for enum `SupervisorStrategy` in the current scope
+ --> tests/ui/supervisor_spec/simple_one_for_one.rs:4:64
   |
-1 | use dreamvm_host_runtime::{RestartStrategy, SupervisorSpec};
-  |                            ^^^^^^^^^^^^^^^ no `RestartStrategy` in the root
-  |
-  = help: consider importing this enum instead:
-          erly_supervisor_host_core::RestartStrategy
-
-error[E0061]: this function takes 0 arguments but 1 argument was supplied
- --> tests/ui/supervisor_spec/simple_one_for_one.rs:4:13
-  |
-4 |     let _ = SupervisorSpec::new(RestartStrategy::SimpleOneForOne);
-  |             ^^^^^^^^^^^^^^^^^^^ -------------------------------- unexpected argument
-  |
-note: associated function defined here
- --> src/supervisor_spec.rs
-  |
-  |     pub fn new() -> Self {
-  |            ^^^
-help: remove the extra argument
-  |
-4 -     let _ = SupervisorSpec::new(RestartStrategy::SimpleOneForOne);
-4 +     let _ = SupervisorSpec::new();
-  |
+4 |     let _ = SupervisorSpec::new().strategy(SupervisorStrategy::SimpleOneForOne);
+  |                                                                ^^^^^^^^^^^^^^^ variant or associated item not found in `SupervisorStrategy`

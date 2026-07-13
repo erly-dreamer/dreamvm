@@ -190,9 +190,15 @@ when a transient child should be restarted.
 
 Rust-authored trees use `Child::process` and `Node::spawn_supervisor`. The child
 factory must return a fresh `ProcessSpec` because every restart needs a fresh
-`FnOnce` body. Rust-authored trees currently use `one_for_one`. The runnable
-[`process-homes` example](../../examples/process-homes/) demonstrates an
-abnormal thread-child exit, a trapping linked peer, and a supervisor restart.
+`FnOnce` body. `SupervisorStrategy` offers the fixed-tree `OneForOne`,
+`OneForAll`, and `RestForOne` strategies. Group strategies stop affected
+siblings in reverse order, wait for each to terminate according to its
+`Shutdown` policy, and restart non-temporary children in forward order. Nested
+supervisors finish their own subtree before the parent advances; brutal kill
+and timeout escalation apply recursively without leaving owned processes
+behind. The runnable [`process-homes` example](../../examples/process-homes/)
+demonstrates an abnormal thread-child exit, a trapping linked peer, and a
+supervisor restart.
 
 Startup follows the OTP initial-child contract. Children start in specification
 order, and the call returns only after all of them acknowledge initialization.

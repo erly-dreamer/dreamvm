@@ -34,7 +34,7 @@ use dreamvm_sched::{ChildSpawnError, Scheduler};
 use erly_etf::Term as EtfTerm;
 use erly_genserver_core::GenServer;
 use erly_supervisor_host_core::{
-    AutoShutdown, ChildSpec, ChildType, Modules, RestartType, Shutdown,
+    AutoShutdown, ChildSpec, ChildType, Modules, RestartStrategy, RestartType, Shutdown,
 };
 use erly_symbols::{Atom, Pid as ErlPid};
 use thiserror::Error;
@@ -60,6 +60,32 @@ const DEFAULT_MAX_SECONDS: u64 = 5;
 /// then escalate to `kill`. A `supervisor` child defaults to `infinity`
 /// (`supervisor.erl:268`).
 const DEFAULT_WORKER_SHUTDOWN_MS: u64 = 5000;
+
+/// How a Rust-authored supervisor restarts children after one child fails.
+///
+/// These are the fixed-tree strategies DREAM drives end to end. Dynamic
+/// children and OTP's retired `simple_one_for_one` strategy are intentionally
+/// separate from this surface.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SupervisorStrategy {
+    /// Restart only the failed child.
+    #[default]
+    OneForOne,
+    /// Stop every surviving child, then restart the complete tree.
+    OneForAll,
+    /// Stop and restart the failed child and every child after it.
+    RestForOne,
+}
+
+impl SupervisorStrategy {
+    fn into_core(self) -> RestartStrategy {
+        match self {
+            Self::OneForOne => RestartStrategy::OneForOne,
+            Self::OneForAll => RestartStrategy::OneForAll,
+            Self::RestForOne => RestartStrategy::RestForOne,
+        }
+    }
+}
 
 /// Why a [`SupervisorSpec`] was invalid or could not start.
 ///
@@ -316,6 +342,7 @@ impl Child {
 #[derive(Clone)]
 pub struct SupervisorSpec {
     name: Option<Atom>,
+    strategy: SupervisorStrategy,
     max_restarts: u32,
     max_seconds: u64,
     auto_shutdown: AutoShutdown,
@@ -335,6 +362,7 @@ impl SupervisorSpec {
     pub fn new() -> Self {
         Self {
             name: None,
+            strategy: SupervisorStrategy::OneForOne,
             max_restarts: DEFAULT_MAX_RESTARTS,
             max_seconds: DEFAULT_MAX_SECONDS,
             auto_shutdown: AutoShutdown::Never,
@@ -345,6 +373,12 @@ impl SupervisorSpec {
     /// Register the supervisor process under `name`.
     pub fn named(mut self, name: Atom) -> Self {
         self.name = Some(name);
+        self
+    }
+
+    /// Set the restart strategy. Defaults to [`SupervisorStrategy::OneForOne`].
+    pub fn strategy(mut self, strategy: SupervisorStrategy) -> Self {
+        self.strategy = strategy;
         self
     }
 
@@ -382,6 +416,11 @@ impl SupervisorSpec {
     /// The restart-intensity bounds `(max_restarts, max_seconds)`.
     pub fn intensity_bounds(&self) -> (u32, u64) {
         (self.max_restarts, self.max_seconds)
+    }
+
+    /// The configured fixed-tree restart strategy.
+    pub fn restart_strategy(&self) -> SupervisorStrategy {
+        self.strategy
     }
 
     /// The configured `auto_shutdown` policy.
@@ -456,6 +495,7 @@ impl SupervisorSpec {
         spawn_supervisor_initializing(
             sched,
             self.name.clone(),
+            self.strategy.into_core(),
             self.max_restarts,
             self.max_seconds,
             self.auto_shutdown,

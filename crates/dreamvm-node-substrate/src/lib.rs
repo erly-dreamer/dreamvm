@@ -113,6 +113,20 @@ pub enum SubstrateError {
     TermConversion(String),
 }
 
+/// Private exit control for a composite native process.
+///
+/// A composite host may need to release owned processes before its own pid
+/// becomes dead. Registering one of these routes lets the host consume an exit
+/// request, including untrappable `kill`, and publish its final process exit
+/// only after that cleanup has completed. Ordinary BEAM and native processes
+/// continue through [`HostOp::Exit`].
+pub trait HostExitControl: Send + Sync {
+    /// Deliver an exit request. Returns `false` when the control owner has
+    /// already stopped, in which case the substrate falls back to the ordinary
+    /// exit signal path.
+    fn request_exit(&self, reason: EtfTerm) -> bool;
+}
+
 /// The push-only DREAM-side [`NodeSubstrate`]: a tokio host task's handle onto
 /// DREAM's process substrate.
 ///
@@ -146,6 +160,9 @@ pub struct DreamSubstrateTx {
     /// this -- every host spawns its self-pid in `with_substrate` before it can
     /// receive an event to reply to).
     self_pid: Mutex<Option<Pid>>,
+    /// Composite native processes whose exit is settled by their owning host
+    /// before the scheduler publishes DOWN.
+    controlled_exits: Mutex<HashMap<Pid, Arc<dyn HostExitControl>>>,
     /// The authoritative-read query channel (ADR 0015 C10), or `None` for a
     /// push-only host.
     ///
@@ -180,8 +197,27 @@ impl DreamSubstrateTx {
             atom_table,
             own_names: Mutex::new(HashMap::new()),
             self_pid: Mutex::new(None),
+            controlled_exits: Mutex::new(HashMap::new()),
             query_tx: None,
         }
+    }
+
+    /// Build a substrate handle for a host process that was installed outside
+    /// [`NodeSubstrate::spawn_local`].
+    ///
+    /// Most erly hosts let the substrate mint their pid and therefore record
+    /// it during `spawn_local`. DREAM's supervisor bridge installs its Rust
+    /// process directly in the scheduler first, so it supplies that existing
+    /// pid here. Outbound send and exit effects then carry the real sender.
+    pub fn with_self_pid(
+        tx: HostOpSender,
+        pid_gen: Arc<PidGenerator>,
+        atom_table: Arc<AtomTable>,
+        self_pid: Pid,
+    ) -> Self {
+        let substrate = Self::new(tx, pid_gen, atom_table);
+        substrate.record_self_pid(&self_pid);
+        substrate
     }
 
     /// Build a substrate handle wired to the authoritative-read query channel
@@ -207,8 +243,29 @@ impl DreamSubstrateTx {
             atom_table,
             own_names: Mutex::new(HashMap::new()),
             self_pid: Mutex::new(None),
+            controlled_exits: Mutex::new(HashMap::new()),
             query_tx: Some(query_tx),
         }
+    }
+
+    /// Route exit requests for `pid` through a composite native host.
+    ///
+    /// The supervisor bridge uses this for nested supervisors so a parent
+    /// cannot publish the nested supervisor's DOWN before its descendants have
+    /// been released.
+    pub fn register_controlled_exit(&self, pid: Pid, control: Arc<dyn HostExitControl>) {
+        self.controlled_exits
+            .lock()
+            .expect("controlled_exits mutex poisoned")
+            .insert(pid, control);
+    }
+
+    /// Remove a composite exit route after the process's DOWN is observed.
+    pub fn unregister_controlled_exit(&self, pid: &Pid) {
+        self.controlled_exits
+            .lock()
+            .expect("controlled_exits mutex poisoned")
+            .remove(pid);
     }
 
     /// Record the host's self-pid the first time it spawns, for outbound
@@ -478,8 +535,23 @@ impl NodeSubstrate for DreamSubstrateTx {
     }
 
     fn exit(&mut self, to: Pid, reason: EtfTerm) -> Result<(), Self::Error> {
+        let control = self
+            .controlled_exits
+            .lock()
+            .expect("controlled_exits mutex poisoned")
+            .get(&to)
+            .cloned();
+        if let Some(control) = control
+            && control.request_exit(reason.clone())
+        {
+            return Ok(());
+        }
         let reason = self.to_dream(&reason)?;
-        self.push(HostOp::Exit { to, reason })
+        self.push(HostOp::Exit {
+            from: self.send_from(),
+            to,
+            reason,
+        })
     }
 
     fn register(&mut self, name: Atom, pid: Pid) -> Result<(), Self::Error> {

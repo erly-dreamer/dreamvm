@@ -43,13 +43,13 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_native:get_state/1` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_native:get_state/2` | `experimental` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface -- `dreamvm-native` (132 items, 11 modules)
+## The Rust SDK surface -- `dreamvm-native` (133 items, 11 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
 macro plumbing is not part of this inventory.
 
-`use dreamvm_native::prelude::*` names the 132 items from
+`use dreamvm_native::prelude::*` names the 133 items from
 non-internal modules below. Internal modules remain available through
 explicit imports. The inventory check requires the prelude and the union of
 non-internal modules to match.
@@ -137,7 +137,7 @@ non-internal modules to match.
 | `RuntimeProfile` | `dreamvm-host-runtime` |
 | `ShutdownOutcome` | `dreamvm-host-runtime` |
 
-### `dreamvm_native::process` -- tier `experimental` (63 items)
+### `dreamvm_native::process` -- tier `experimental` (64 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -192,6 +192,7 @@ non-internal modules to match.
 | `SupervisorChildStartError` | `dreamvm-host-runtime` |
 | `SupervisorSpec` | `dreamvm-host-runtime` |
 | `SupervisorStartError` | `dreamvm-host-runtime` |
+| `SupervisorStrategy` | `dreamvm-host-runtime` |
 | `SysReply` | `erly-genserver-core` |
 | `SystemMessage` | `erly-genserver-core` |
 | `ThreadCtx` | `dreamvm-host-runtime` |

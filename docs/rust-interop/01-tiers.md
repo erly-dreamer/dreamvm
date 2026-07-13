@@ -266,7 +266,9 @@ let supervisor = node.spawn_supervisor(
 
 `Node::spawn_supervisor` returns a VM-scoped `ProcessHandle` after every initial
 child has acknowledged initialization. If an initial child fails, it returns a
-typed `SpecError::StartFailed` after rolling back the partial tree. The
+typed `SpecError::StartFailed` after rolling back the partial tree. Omit
+`strategy` for the default `OneForOne`; fixed trees can also choose `OneForAll`
+or `RestForOne`. The
 [`process-homes`](../../examples/process-homes/) test exercises all three bare
 homes, a linked exit, a supervisor restart, thread admission, and a no-OTP
 runtime through this public API.

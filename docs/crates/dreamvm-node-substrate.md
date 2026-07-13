@@ -76,6 +76,12 @@ after the scheduler parks; the notify makes that reply visible within the next
 loop trip rather than at the park timeout. Bare synchronous test drivers may
 construct `DreamSubstrateTx` from a raw sender because they do not park.
 
+`HostOp::Exit` carries the host's actual sender pid. Composite native processes
+may also register a private controlled-exit route. The Rust supervisor bridge
+uses it for nested trees: even an untrappable `kill` first disposes the owned
+subtree, then publishes the nested supervisor's `killed` DOWN. Ordinary process
+exits continue through the normal signal path.
+
 ## What this crate is (and why it is documented now, not built now)
 
 The DREAM-side implementation of erly's `NodeSubstrate` trait: DREAM's

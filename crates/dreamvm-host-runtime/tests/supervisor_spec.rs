@@ -11,7 +11,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
     AutoShutdown, Child, ChildType, Modules, RestartType, SchedulerRuntime, Shutdown, SpecError,
-    SupervisorChildStartError, SupervisorSpec, SupervisorStartError,
+    SupervisorChildStartError, SupervisorSpec, SupervisorStartError, SupervisorStrategy,
 };
 use dreamvm_node_substrate::SubstrateError;
 use dreamvm_process::{ExitReason, RegName};
@@ -377,6 +377,10 @@ fn child_and_tree_knobs_map_to_otp_values() {
     // Tree-level defaults: one_for_one, intensity 1-in-5, and auto_shutdown
     // never (OTP ?default_flags).
     let default_tree = SupervisorSpec::new();
+    assert_eq!(
+        default_tree.restart_strategy(),
+        SupervisorStrategy::OneForOne
+    );
     assert_eq!(default_tree.intensity_bounds(), (1, 5));
     assert_eq!(default_tree.auto_shutdown_policy(), AutoShutdown::Never);
     assert!(default_tree.name().is_none());
@@ -384,6 +388,7 @@ fn child_and_tree_knobs_map_to_otp_values() {
     // Tree-level overrides.
     let tuned_tree = SupervisorSpec::new()
         .named(atom("sup"))
+        .strategy(SupervisorStrategy::RestForOne)
         .intensity(7, 11)
         .auto_shutdown(AutoShutdown::AllSignificant);
     assert_eq!(tuned_tree.intensity_bounds(), (7, 11));
@@ -392,6 +397,10 @@ fn child_and_tree_knobs_map_to_otp_values() {
         AutoShutdown::AllSignificant
     );
     assert_eq!(tuned_tree.name(), Some(&atom("sup")));
+    assert_eq!(
+        tuned_tree.restart_strategy(),
+        SupervisorStrategy::RestForOne
+    );
 }
 
 // Invalid trees fail validation before startup.

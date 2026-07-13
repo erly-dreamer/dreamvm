@@ -207,11 +207,11 @@ Current quality-of-life candidates:
   exposing scheduler-owned state to host tasks. The daemon now boots on the
   scheduler's final thread, and internal `AwaitMailbox` specialists can resume
   one short continuation before bytecode continues.
-- **Rust supervision strategies.** Keep the application facade on
+- **Rust supervision dynamic children.** Keep the application facade on
   `Node::spawn_supervisor`, without exposing scheduler-level factories or raw
-  start machinery. Restore `one_for_all` and `rest_for_one` only after group
-  restarts progress through child exits and are covered behaviorally; add
-  explicit dynamic-child operations before restoring `simple_one_for_one`.
+  start machinery. Add explicit dynamic-child operations before considering a
+  `simple_one_for_one` compatibility surface; do not expose the lower core's
+  enum merely because it contains that variant.
 - **Reusable distribution composition.** Move node identity, EPMD and listener
   setup, distribution polling and queue drains, reconnects, and shutdown behind
   host-runtime before adding named distributed `DreamConfig` or an in-process

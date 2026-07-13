@@ -295,6 +295,26 @@ fn send_carries_the_host_self_pid_as_from() {
 }
 
 #[test]
+fn exit_carries_the_host_self_pid_as_from() {
+    let (mut sub, rx) = substrate();
+    let (self_pid, _mailbox) = sub
+        .spawn_local(SpawnOptions::default())
+        .expect("host spawns its self-pid");
+    let target = test_pid(99);
+
+    sub.exit(target.clone(), EtfTerm::Atom(atom("shutdown")))
+        .expect("exit queues");
+
+    match rx.try_recv().expect("exit pushed a HostOp") {
+        HostOp::Exit { from, to, .. } => {
+            assert_eq!(from, self_pid, "exit signals retain their real sender");
+            assert_eq!(to, target);
+        }
+        other => panic!("expected HostOp::Exit, got {other:?}"),
+    }
+}
+
+#[test]
 fn spawn_local_named_pushes_register_and_resolves_via_whereis() {
     let (mut sub, rx) = substrate();
     let name = atom("file_server_2");

@@ -148,10 +148,21 @@ in with `TypedHibernate` and
 
 `SupervisorSpec` and `Child` provide Rust authoring over
 `erly-supervisor-host-core`. They apply OTP defaults, validate the tree, and
-support `one_for_one` trees containing native services, process-home factories,
-and nested Rust supervisors. `Child::process` invokes its factory for the
-initial child and every restart so each instance receives a fresh `ProcessSpec`
-and `FnOnce` body.
+support fixed `one_for_one`, `one_for_all`, and `rest_for_one` trees containing
+native services, process-home factories, and nested Rust supervisors.
+`Child::process` invokes its factory for the initial child and every restart so
+each instance receives a fresh `ProcessSpec` and `FnOnce` body.
+
+Group restarts stop affected siblings in reverse specification order, wait for
+each monitor DOWN, and restart non-temporary children in forward order. A
+finite `Shutdown::Timeout` escalates to `kill`; unrelated child exits received
+during that selective wait are replayed after the current group settles. A
+nested Rust supervisor participates as one child and finishes stopping its own
+tree before its parent continues. Its configured policy is preserved:
+`BrutalKill` recursively kills the subtree, while a finite timeout begins with
+`shutdown` and escalates the remaining subtree only when the deadline expires.
+The nested supervisor publishes `killed` after escalation, as OTP does for
+`exit(Pid, kill)`.
 
 `Node::spawn_supervisor` starts initial children in specification order and
 returns only after the complete tree acknowledges initialization. If an
@@ -289,9 +300,8 @@ runtime remains the embedder's responsibility.
 - A foreign typed call whose `handle_foreign` callback returns `Continue`
   remains unanswered. Use a reply or stop action when that caller needs a
   terminal result.
-- Rust-authored supervisors use `one_for_one` fixed trees. Other restart
-  strategies, dynamic child operations, and `{M, F, A}` child starts remain
-  BEAM-side.
+- Rust-authored supervisors use fixed trees. Dynamic child operations,
+  `simple_one_for_one`, and `{M, F, A}` child starts remain BEAM-side.
 - The BEAM scheduler still duplicates common process ownership and driving
   instead of delegating to `ProcessKernel`; the capability-boundary design
   tracks this drift risk.

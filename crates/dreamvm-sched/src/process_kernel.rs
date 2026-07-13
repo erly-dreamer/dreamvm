@@ -446,10 +446,10 @@ impl ProcessKernel {
                     ack.complete(outcome);
                 }
             }
-            HostOp::Exit { to, reason } => {
+            HostOp::Exit { from, to, reason } => {
                 if let Some(process) = self.table.get_mut(&to) {
                     process.push_signal(Signal::Exit {
-                        from: DreamPid::new(to.clone()),
+                        from: DreamPid::new(from),
                         reason: ExitReason::from_exit_term(reason),
                         link_exit: false,
                         normal_kills: false,

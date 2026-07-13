@@ -429,6 +429,8 @@ pub enum HostOp {
     /// trap_exit process may catch); it does not unconditionally reclaim a
     /// slot.
     Exit {
+        /// The process sending the exit signal.
+        from: Pid,
         /// The pid to signal.
         to: Pid,
         /// The exit reason term (already DREAM-converted).
