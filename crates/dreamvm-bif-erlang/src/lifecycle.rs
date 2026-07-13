@@ -65,7 +65,7 @@
 //! category (`visible`, `hidden`, `connected`, `this`, `known`).  The BIF
 //! layer (layer 6) has no direct access to the distribution pool which lives
 //! in `dreamvm-node` (layer 9).  Instead, the daemon pushes a snapshot after
-//! each `poll_all` cycle via [`update_node_pool`].  The BIFs read from the
+//! each `poll_all` cycle via [`update_node_pool_on`]. The BIFs read from the
 //! snapshot.  This mirrors the OTP `net_kernel` `connections` ETS table
 //! that `nodes/1` is implemented against; DREAM's approximation is eventually-
 //! consistent within one poll cycle (50ms window) rather than strictly
@@ -83,7 +83,7 @@
 //!   it as an extension for tooling compatibility.
 //! - `listen`: when `false`, stop accepting new inbound distribution
 //!   connections (existing connections persist).  The daemon drains the flag
-//!   change queue via [`drain_node_flag_changes`] and calls
+//!   change queue via [`drain_node_flag_changes_on`] and calls
 //!   `DreamNode::stop_listening`.
 //!
 //! The flag changes are queued (via the same pattern as `disconnect_node/1`)
@@ -157,7 +157,7 @@ pub fn get_default_cookie_for(vm: &std::sync::Arc<crate::vm_registries::VmRegist
 /// Snapshot of connected peers, split by visibility category, with connection IDs.
 ///
 /// The daemon pushes an updated snapshot after each `DreamNode::poll_all`
-/// cycle via [`update_node_pool`]. The `nodes/{0,1,2}` BIFs read from here.
+/// cycle via [`update_node_pool_on`]. The `nodes/{0,1,2}` BIFs read from here.
 /// Lives per-VM on [`VmRegistries::node_pool`].
 #[derive(Default, Clone)]
 pub(crate) struct NodePoolView {
@@ -353,7 +353,7 @@ pub(crate) fn local_node_term() -> dreamvm_term::Term {
 
 /// A pending node-flag change queued by `set_node_flag/2`.
 ///
-/// The daemon's event loop drains these via [`drain_node_flag_changes`] and
+/// The daemon's event loop drains these via [`drain_node_flag_changes_on`] and
 /// applies each to the live `DreamNode`.
 #[derive(Debug, Clone)]
 pub enum NodeFlagChange {
@@ -383,13 +383,11 @@ impl Default for NodeFlags {
     }
 }
 
-/// Drain all pending node-flag changes.
-///
-/// Called by the daemon's event loop to apply flag changes that BIF calls
-/// have queued since the last iteration. Routes through
-/// [`current_or_fallback`]; the daemon (off-slot) uses
-/// [`drain_node_flag_changes_on`] with the scheduler's explicit Arc.
-pub fn drain_node_flag_changes() -> Vec<NodeFlagChange> {
+/// Drain standalone-test node-flag changes without constructing a scheduler.
+/// Runtime distribution loops use [`drain_node_flag_changes_on`] with their
+/// explicit VM handle.
+#[cfg(test)]
+fn drain_node_flag_changes() -> Vec<NodeFlagChange> {
     drain_node_flag_changes_on(&current_or_fallback())
 }
 
@@ -1047,15 +1045,11 @@ fn push_disconnect_request(node_name: &str) -> bool {
     }
 }
 
-/// Drain all pending disconnect requests from the queue.
-///
-/// Called by the daemon's event loop to process disconnect requests
-/// that BIF calls have queued since the last iteration. Routes through
-/// [`current_or_fallback`]; the daemon (off-slot) uses
-/// [`drain_disconnect_requests_on`] with the scheduler's explicit Arc.
-///
-/// Returns the drained list of node names to disconnect.
-pub fn drain_disconnect_requests() -> Vec<String> {
+/// Drain standalone-test disconnect requests without constructing a scheduler.
+/// Runtime distribution loops use [`drain_disconnect_requests_on`] with their
+/// explicit VM handle.
+#[cfg(test)]
+fn drain_disconnect_requests() -> Vec<String> {
     drain_disconnect_requests_on(&current_or_fallback())
 }
 

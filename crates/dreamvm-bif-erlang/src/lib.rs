@@ -105,9 +105,8 @@ pub use export_registry::ExportRegistry;
 pub use int_fast::IntFastOp;
 pub use lifecycle::{
     ConnectReq, ConnectedPeers, HaltAction, NetKernelStartQueue, NetKernelStartReq, NodeFlagChange,
-    connected_peers_snapshot, drain_disconnect_requests, drain_net_kernel_start_requests,
-    drain_node_flag_changes, get_default_cookie, parse_halt_options, parse_halt_status,
-    request_net_kernel_start, update_node_pool,
+    connected_peers_snapshot, drain_net_kernel_start_requests, get_default_cookie,
+    parse_halt_options, parse_halt_status, request_net_kernel_start, update_node_pool,
 };
 /// The scheduler-callable OS-signal watcher arming used by `Env::trap_signal`.
 pub use stdlib::arm_signal_watcher;

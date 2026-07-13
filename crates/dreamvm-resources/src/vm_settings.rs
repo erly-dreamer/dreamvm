@@ -205,12 +205,14 @@ thread_local! {
         crate::os_monitor::OsMonitorState::default();
 }
 
+// Compatibility state for direct synchronous-BIF tests that do not construct
+// a scheduler. Runtime composition never treats this as a VM ownership root.
 static FALLBACK: OnceLock<Arc<VmSettings>> = OnceLock::new();
 
 /// Install the context for the VM currently executing on this thread.
 ///
-/// The context carries scalar settings, attached higher-layer services, and
-/// typed OS-monitor state, and socket-wire accounting.
+/// The context carries scalar settings, the logging bridge, typed OS-monitor
+/// state, and socket-wire accounting.
 #[doc(hidden)]
 pub fn set_current(
     settings: Arc<VmSettings>,
@@ -236,9 +238,9 @@ pub fn clear_current() {
 
 /// Return the current VM's scalar settings.
 ///
-/// Direct unit tests that invoke scalar-setting BIFs without a scheduler share
-/// a process-wide settings fallback. Production boot and scheduler paths use
-/// explicit per-VM handles.
+/// Direct tests that invoke scalar-setting BIFs without a scheduler share
+/// compatibility state. Runtime boot and off-slot paths use explicit per-VM
+/// handles; scheduler slots install their current VM before dispatch.
 #[must_use]
 pub fn current_or_fallback() -> Arc<VmSettings> {
     CURRENT

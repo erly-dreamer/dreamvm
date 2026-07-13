@@ -1,5 +1,4 @@
-//! Per-VM `Environment` -- the shared state that all schedulers in a VM
-//! instance will eventually reference via `Arc<Environment>`.
+//! Per-VM state shared by all scheduler threads through `Arc<Environment>`.
 //!
 //! ## Global lock ordering
 //!
@@ -12,28 +11,7 @@
 //! Any acquisition that inverts this order is a deadlock. The `controllers`
 //! mutex lives on `Scheduler`, not `Environment`, but it is the outermost
 //! lock in the global chain; never acquire it while holding any
-//! `Environment` lock. See `Scheduler::controllers` field doc and
-//! `docs/design/scheduler-environment-decomposition.md` Chunk 6.
-//!
-//! ## Chunk history
-//!
-//! Chunk 2 converts the three boot-time scalar fields to interior-mutable
-//! types:
-//!
-//! - `boot_mode`: `AtomicBootMode` (an `AtomicU8` newtype); load/store use
-//!   `Ordering::Relaxed` because these scalars are independent config values
-//!   written once before BEAM code runs and read on the hot path. There is no
-//!   happens-before dependency between them and any other shared state, so
-//!   Relaxed is correct and avoids unnecessary memory barriers on the hot
-//!   scheduler path (per the design doc's ordering note).
-//! - `dist_buf_busy_limit`: `AtomicU64`; same Relaxed rationale.
-//! - `init_args`: `RwLock<InitArgs>`; read-mostly (set once at boot, read once
-//!   per slot to build `ProcessBifCtx`). `RwLock` is chosen over `ArcSwap`
-//!   to avoid adding a new dependency (the design doc, Open Question 1,
-//!   defaults to `RwLock<Arc<T>>` unless a benchmark shows it matters).
-//!
-//! See `docs/design/scheduler-environment-decomposition.md` for the
-//! full rationale and migration sequence.
+//! `Environment` lock. See the `Scheduler::controllers` field documentation.
 
 use std::sync::{
     Arc, Mutex, RwLock,
@@ -59,7 +37,7 @@ use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;
 use crate::module_registry::ModuleRegistry;
 
 // ---------------------------------------------------------------------------
-// AtomicBootMode -- atomic wrapper for BootMode (Chunk 2)
+// AtomicBootMode -- atomic wrapper for BootMode
 // ---------------------------------------------------------------------------
 
 /// Interior-mutable wrapper for [`BootMode`] backed by an `AtomicU8`.
@@ -73,8 +51,7 @@ use crate::module_registry::ModuleRegistry;
 /// scalar written **once** at boot (before any BEAM code runs) and read on
 /// the hot scheduler path with no ordering dependency on any other shared
 /// state. `Relaxed` is correct and avoids unnecessary memory barriers on
-/// every scheduler slot entry (see `docs/design/scheduler-environment-decomposition.md`
-/// Chunk 2).
+/// every scheduler slot entry.
 pub struct AtomicBootMode(AtomicU8);
 
 impl AtomicBootMode {
@@ -96,7 +73,7 @@ impl AtomicBootMode {
 }
 
 // ---------------------------------------------------------------------------
-// SharedHaltCell -- VM-global halt trigger (multi-scheduler R5 / decomp H7)
+// SharedHaltCell -- VM-global halt trigger
 // ---------------------------------------------------------------------------
 
 /// VM-global halt trigger shared across every scheduler thread.
@@ -120,9 +97,8 @@ impl AtomicBootMode {
 /// At **N=1** this cell is published *and* read by the same scheduler that runs
 /// the halt, and that scheduler's existing `pending_halt -> halt_drain` path
 /// already armed the drain before the poll runs -- so the poll is a strict
-/// no-op and N=1 behaviour is byte-identical. The cell becomes load-bearing
-/// only at the R6 N>1 flip, where sibling schedulers have no local
-/// `pending_halt` and learn of the halt solely through this poll.
+/// no-op and N=1 behaviour is unchanged. Sibling schedulers have no local
+/// `pending_halt` and learn of the halt through this poll.
 pub struct SharedHaltCell(AtomicI64);
 
 impl SharedHaltCell {
@@ -171,10 +147,8 @@ impl Default for SharedHaltCell {
 /// never mutated during execution.
 ///
 /// Grouping them here makes the "frozen, no lock needed" contract explicit in
-/// the type and allows the tables to be shared across N scheduler threads via
-/// `Arc<BifDispatch>` without any lock. This resolves sched-decomposition
-/// Open Question 1 in favour of a peer struct (Chunk 1 of
-/// `docs/design/scheduler-environment-decomposition.md`).
+/// the type and allows the tables to be shared across scheduler threads via
+/// `Arc<BifDispatch>` without any lock.
 ///
 /// Accessors: `env.bifs.bif_table`, `env.bifs.process_bif_table`, etc.
 pub struct BifDispatch {
@@ -197,20 +171,20 @@ pub struct BifDispatch {
     /// which the pure `BifFn` type cannot accommodate.
     pub process_bif_table: ProcessBifTable,
 
-    /// Higher-order `lists:*` BIF dispatch table (v0.4 A4).
+    /// Higher-order `lists:*` BIF dispatch table.
     pub lists_ho_bif_table: ListsHoBifTable,
 
-    /// Higher-order `maps:*` BIF dispatch table (v0.4 A4).
+    /// Higher-order `maps:*` BIF dispatch table.
     pub maps_ho_bif_table: MapsHoBifTable,
 
-    /// ETS BIF dispatch table (A5 fix-pass).
+    /// ETS BIF dispatch table.
     ///
     /// Routes `ets:*` external calls (new, insert, lookup, ...) through the
     /// `EtsRegistry` at execution time. Shared read-only; each slot's
     /// `ProcessBifCtx` borrows from this.
     pub ets_bif_table: EtsBifTable,
 
-    /// ETS higher-order BIF dispatch table (A5 fix-pass: ets:foldl/3, ets:foldr/3).
+    /// ETS higher-order BIF dispatch table (`ets:foldl/3`, `ets:foldr/3`).
     pub ets_ho_bif_table: EtsHoBifTable,
 
     /// Higher-order `ssl:*` BIF dispatch table.
@@ -223,17 +197,11 @@ pub struct BifDispatch {
 // Environment
 // ---------------------------------------------------------------------------
 
-/// VM environment: the subset of `Scheduler` state that should be shared
-/// across schedulers once multi-scheduler is introduced.
+/// State owned by one VM and shared by all of its scheduler threads.
 ///
-/// At Phase 3 this is owned directly by `Scheduler`. At Phase 5 it becomes
-/// `Arc<Environment>` (and the mutable interior fields gain `Mutex` /
-/// `AtomicU64` / `AtomicCell` wrappers for safe concurrent access).
-///
-/// The `bifs` field holds all 7 frozen-after-build BIF dispatch tables behind
-/// a single `Arc<BifDispatch>`, enabling future scheduler threads to share them
-/// by `Arc::clone` with no locking (Chunk 1 of the multi-scheduler readiness
-/// series; see `docs/design/scheduler-environment-decomposition.md`).
+/// Mutable fields provide their own synchronization. Immutable dispatch tables
+/// and registries use `Arc` so scheduler slots can cheaply capture owned
+/// handles without borrowing the environment for the duration of a slot.
 pub struct Environment {
     // -----------------------------------------------------------------------
     // Atom table
@@ -251,14 +219,14 @@ pub struct Environment {
     // -----------------------------------------------------------------------
     /// All 7 BIF dispatch tables, frozen after `Scheduler::build`.
     ///
-    /// Behind `Arc` so future scheduler threads can share them by clone
+    /// Behind `Arc` so scheduler threads can share them by clone
     /// without locking. Access via `self.env.bifs.bif_table` etc.
     pub bifs: Arc<BifDispatch>,
 
     // -----------------------------------------------------------------------
     // Mutable VM-wide state
     // -----------------------------------------------------------------------
-    /// Per-VM ETS registry (A5 fix-pass; Chunk 3 of sched-decomposition).
+    /// Per-VM ETS registry.
     ///
     /// Owns all live ETS tables for this scheduler's VM.  The directory
     /// (table map, name map, next-id counter) is behind an `RwLock`:
@@ -276,23 +244,17 @@ pub struct Environment {
     /// snapshot; the read guard is dropped before re-entering the interpreter
     /// to eliminate any risk of re-entrant acquisition.
     ///
-    /// Chunk 8: wrapped in `Arc` so the per-slot `ProcessBifCtx` holds an owned
-    /// `Arc<RwLock<EtsRegistry>>` clone (a cheap `Arc::clone`, no borrow of the
-    /// shared `Environment`). With `Environment` now `Arc<Environment>`, the
-    /// `&Environment` reached through the outer `Arc` cannot hand out an
-    /// `&'a RwLock` tied to a slot; the inner `Arc` clone is the share handle.
+    /// The inner `Arc` lets a slot own the registry handle without retaining an
+    /// `Environment` borrow.
     pub ets_registry: Arc<RwLock<EtsRegistry>>,
 
-    /// Per-Scheduler module + export view (Phase 1 of the dreamvm-sched
-    /// god-object decomposition; see `docs/design/sched-decomposition.md`).
+    /// Per-VM module and export view.
     ///
     /// Bundles the cross-module dispatch table (used by `CallExt` /
     /// `CallExtOnly` and by `register_module`) with the per-Scheduler
     /// `erlang:function_exported/3` answer-set.
     ///
-    /// Wrapped in `RwLock` for `Arc<Environment>` readiness (Chunk 5 of
-    /// `docs/design/scheduler-environment-decomposition.md`). The lock
-    /// disciplines the OTP code-index reader-snapshot invariant: callers that
+    /// The lock disciplines the OTP code-index reader-snapshot invariant: callers that
     /// need the dispatch table for a slot take a **read** lock only long enough
     /// to `Arc::clone` the inner `Arc<HashMap>`, then release the lock and run
     /// against that lock-free snapshot for the rest of the slot. A load / purge
@@ -325,9 +287,7 @@ pub struct Environment {
     /// `code_server` (the two-version registry, for purge/reload) AND
     /// `module_table` (the interpreter's dispatch table), then re-runs the slot.
     ///
-    /// Wrapped in `Mutex<CodeServer>` for `Arc<Environment>` readiness (Chunk 4
-    /// of `docs/design/scheduler-environment-decomposition.md`). Load/purge
-    /// operations are serialised VM-wide, matching OTP's code-change model where
+    /// Load and purge operations are serialized VM-wide, matching OTP's code-change model where
     /// code loading is a global staging operation (`code_ix.h`). The mutex is
     /// held only for the duration of the operation (load, purge, finish_after_on_load),
     /// not for the full scheduler slot.
@@ -335,26 +295,25 @@ pub struct Environment {
     /// Lock ordering (per the design doc):
     ///   controllers -> ets_registry -> **code_server** -> code_path -> modules
     ///
-    /// Chunk 8: wrapped in `Arc` so the per-slot `ProcessBifCtx` holds an owned
-    /// `Arc<Mutex<CodeServer>>` clone instead of an `&'a Mutex` borrow.
+    /// The inner `Arc` lets a slot own the handle without retaining an
+    /// `Environment` borrow.
     pub code_server: Arc<Mutex<CodeServer>>,
 
     /// The ordered list of `ebin` directories searched for `<module>.beam`.
     ///
-    /// Wrapped in `RwLock<CodePath>` for `Arc<Environment>` readiness (Chunk 4
-    /// of `docs/design/scheduler-environment-decomposition.md`). Reads are
+    /// Reads are
     /// frequent (every on-demand load resolution); writes are rare (only
     /// `code:add_path*/1` and boot-time `set_path`). A `RwLock` gives
-    /// lock-free concurrent reads once multi-scheduler is active.
+    /// concurrent reads across scheduler threads.
     ///
     /// Lock ordering (per the design doc):
     ///   controllers -> ets_registry -> code_server -> **code_path** -> modules
     ///
-    /// Chunk 8: wrapped in `Arc` so the per-slot `ProcessBifCtx` holds an owned
-    /// `Arc<RwLock<CodePath>>` clone instead of an `&'a RwLock` borrow.
+    /// The inner `Arc` lets a slot own the handle without retaining an
+    /// `Environment` borrow.
     pub code_path: Arc<RwLock<CodePath>>,
 
-    /// Per-VM persistent-term store (Chain S Phase 1).
+    /// Per-VM persistent-term store.
     pub persistent_term_table: Arc<PtTable>,
 
     /// Per-VM diagnostics and strict posture for linked native imports.
@@ -363,15 +322,10 @@ pub struct Environment {
     /// results depend on this VM's loaded modules and therefore live here.
     pub native_imports: Arc<NativeImportState>,
 
-    /// Per-VM lifecycle + trace registries (task #39 -- Phase 1.5).
+    /// Per-VM BIF lifecycle, observability, environment, and policy state.
     ///
-    /// Holds the cookie store, `is_alive` override, live-node atom, and
-    /// trace pattern registry that previously lived as process-wide
-    /// `OnceLock` statics in `dreamvm_bif_erlang::{lifecycle, trace}`.
-    /// The Scheduler installs this Arc into the per-thread
-    /// `vm_registries::CURRENT_VM` slot around every dispatch step so
-    /// BIFs that previously read the static globals now route through
-    /// the VM-local state.
+    /// The scheduler installs this handle in the current-VM context for each
+    /// dispatch slot. Off-slot runtime work must capture the handle explicitly.
     pub vm_registries: Arc<VmRegistries>,
 
     /// Per-VM structured logging backend. The same handle is attached to
@@ -379,16 +333,13 @@ pub struct Environment {
     /// the existing current-VM context without another thread-local source.
     pub logging_backend: Arc<dreamvm_logging::Backend>,
 
-    /// Per-VM socket-delivery registry (task #39e -- Phase 2).
+    /// Per-VM active-mode socket delivery registry.
     ///
-    /// Holds the active-mode socket registration table that previously lived
-    /// as `dreamvm_resources::socket_delivery::REGISTRY`, a process-wide
-    /// `OnceLock<Mutex<_>>`. The Scheduler installs this `Arc` into the
-    /// per-thread `socket_delivery::CURRENT_REGISTRY` slot around every
-    /// dispatch step, mirroring the `VmRegistries` discipline.
+    /// The scheduler installs this handle in the slot context; async producers
+    /// capture it before leaving the slot.
     pub socket_delivery_registry: Arc<SocketDeliveryRegistry>,
 
-    /// Per-VM owner-down registry for NIF resources (NIF-3).
+    /// Per-VM owner-down registry for NIF resources.
     ///
     /// Maps an owning pid to the `OnOwnerDown` resources it created (as `Weak`
     /// handles). The Scheduler installs this `Arc` into the per-thread
@@ -401,15 +352,8 @@ pub struct Environment {
 
     /// Per-VM `prim_inet:async_accept/2` completion inbox.
     ///
-    /// Holds the `{inet_async, ...}` (and `prim_tty` `enif_select`) completion
-    /// buffer that previously lived as a process-wide `OnceLock<Mutex<Vec>>`
-    /// in `dreamvm_resources::inet_async_inbox`. The Scheduler installs this
-    /// `Arc` into the per-thread `inet_async_inbox::CURRENT_INBOX` slot around
-    /// every dispatch step, mirroring the `socket_delivery_registry`
-    /// discipline. Lifting it per-VM stops two Schedulers sharing one process
-    /// from stealing each other's like-numbered-pid completions (the
-    /// intermittent `{error, closed}` the eldap / ftp lanes hit under parallel
-    /// cargo-test threads).
+    /// The scheduler installs this handle in the slot context; async accept and
+    /// TTY-select producers capture it before leaving the slot.
     pub inet_async_inbox: Arc<InetAsyncInbox>,
 
     /// Live UDP resources owned by this VM.
@@ -429,13 +373,10 @@ pub struct Environment {
     /// Defaults to empty. The CLI calls `Scheduler::set_init_args` after
     /// it parses the `--vm-args` file and any inline `-flag value` tokens.
     ///
-    /// Wrapped in `RwLock<Arc<InitArgs>>` for `Arc<Environment>` readiness
-    /// (Chunk 2 + Chunk 7 of `docs/design/scheduler-environment-decomposition.md`).
-    /// Written once at boot before BEAM code runs. At slot entry the scheduler
+    /// Written at boot before BEAM code runs. At slot entry the scheduler
     /// takes a **brief** read lock, clones the `Arc<InitArgs>`, and drops the
-    /// lock -- the slot's `ProcessBifCtx` holds the `Arc` snapshot for the rest
-    /// of the slot without holding any lock (Chunk 7 per-op discipline: no
-    /// slot-long Environment borrow).
+    /// lock. The slot's `ProcessBifCtx` holds the `Arc` snapshot for the rest
+    /// of the slot without holding an environment lock.
     ///
     /// `RwLock<Arc<T>>` (not `ArcSwap`) per design doc Open Question 1:
     /// dependency-free unless a slot-entry microbenchmark shows the read lock
@@ -461,8 +402,7 @@ pub struct Environment {
     /// `Interactive` (the default) enables on-demand loading.
     /// `Embedded` disables on-demand loading.
     ///
-    /// `AtomicBootMode` for `Arc<Environment>` readiness (Chunk 2).
-    /// Load/store use `Ordering::Relaxed`; see `AtomicBootMode` doc.
+    /// Load/store use `Ordering::Relaxed`; see `AtomicBootMode` documentation.
     pub boot_mode: AtomicBootMode,
 
     /// Distribution buffer busy limit in bytes, from `+zdbbl`.
@@ -471,8 +411,8 @@ pub struct Environment {
     /// `erlang:system_info(dist_buf_busy_limit)` returns the configured value.
     /// Default: 1 048 576 (OTP's `ERTS_DE_BUSY_LIMIT`, dist.h:213).
     ///
-    /// `AtomicU64` for `Arc<Environment>` readiness (Chunk 2). Load/store
-    /// use `Ordering::Relaxed`; see module-level doc for ordering rationale.
+    /// Load/store use `Ordering::Relaxed`; the value has no ordering dependency
+    /// on other state.
     pub dist_buf_busy_limit: AtomicU64,
 
     /// DREAM-only mailbox hard cap (`[resilience] max_message_queue_len`).
@@ -484,17 +424,15 @@ pub struct Environment {
     /// scheduler slot boundary (the O3-colocated check in `run_loop`). Messages
     /// are never dropped or reordered.
     ///
-    /// VM-wide rather than per-process: there is no per-process override in
-    /// v0.6 scope (deferred in the design -- a `process_flag` C BEAM rejects
-    /// with `badarg` would be non-additive), so a per-process field that every
-    /// process shares unchanged would be a costume. The single-tenant
-    /// operator sets one policy; this atomic is its single source of truth.
+    /// VM-wide rather than per-process: a `process_flag` C BEAM rejects with
+    /// `badarg` would be non-additive. The operator sets one VM policy; this
+    /// atomic is its single source of truth.
     ///
     /// `AtomicU64` for `Arc<Environment>` readiness; `Ordering::Relaxed` per
     /// the module-level rationale. See `docs/design/mailbox-oom-resilience.md`.
     pub max_message_queue_len: AtomicU64,
 
-    /// DREAM-only off-heap (in-transit) signal-queue hard cap (M5; the
+    /// DREAM-only off-heap (in-transit) signal-queue hard cap (the
     /// `max_message_queue_len` sibling for the outer signal queue).
     ///
     /// `0` (the default) means OFF / unbounded: the signal-queue path is
@@ -508,7 +446,7 @@ pub struct Environment {
     /// (`Process::signal_queue` -- the not-yet-folded Exit / Down / Monitor /
     /// Link / Unlink signals) reaches `N` is terminated with
     /// `{signal_queue_overflow, N}` at its next scheduler slot boundary (the
-    /// M3-colocated check in `run_loop`). Signals are never dropped or
+    /// slot-boundary check in `run_loop`). Signals are never dropped or
     /// reordered: the whole queue is reclaimed as part of teardown. Every
     /// signal push that targets a parked process wakes it (Waiting -> Runnable),
     /// so a flooded target always gets a slot for the check to fire.
@@ -520,7 +458,7 @@ pub struct Environment {
     /// module-level rationale.
     pub max_signal_queue_len: AtomicU64,
 
-    /// VM-global halt trigger (multi-scheduler R5 / decomposition H7).
+    /// VM-global halt trigger.
     ///
     /// Set by whichever scheduler observes a halt request (`init:stop`,
     /// `init:reboot`, `erlang:halt`); polled by every scheduler at slot entry so
@@ -531,21 +469,17 @@ pub struct Environment {
     pub halt_cell: SharedHaltCell,
 
     /// Runtime BEAM-scheduler count (`+S`), the single source of truth for
-    /// `erlang:system_info(schedulers / schedulers_online)` (multi-scheduler
-    /// R5). Each slot copies this into `ProcessBifCtx::scheduler_info` so the
-    /// `system_info` reader returns the live value rather than a literal. At
-    /// v0.6 R5 this is fixed at 1; the R6 N>1 flip sets it once here when
-    /// spawning N scheduler threads, and every `system_info` reply follows.
+    /// `erlang:system_info(schedulers / schedulers_online)`. Each slot copies
+    /// this into `ProcessBifCtx::scheduler_info`.
     ///
     /// `AtomicU32` for `Arc<Environment>` readiness; `Relaxed` load/store --
     /// the count is set once at boot before BEAM code runs and never races a
     /// reader after that.
     pub scheduler_count: AtomicU32,
 
-    /// Post-migration `pid -> home-scheduler-index` override directory
-    /// (multi-scheduler M1, the "sharded override" ADR 0014 reserved).
+    /// Post-migration `pid -> home-scheduler-index` override directory.
     ///
-    /// R6's home resolver is the pure function `pid.id() % N`. Once a process
+    /// The default home resolver is the pure function `pid.id() % N`. Once a process
     /// migrates off its spawn scheduler it no longer lives where that function
     /// says, so the resolver consults this directory after the pure function:
     /// `home_of(pid) = override.get(pid).unwrap_or(pid.id() % N)`.
@@ -555,13 +489,13 @@ pub struct Environment {
     /// halt cell and scheduler count live). It is **empty until the first
     /// migration**: at N=1 nothing migrates, so no entry is ever written, the
     /// `is_empty()` fast-path guard is always true, and the resolver is
-    /// byte-identical to R6's pure function. See
+    /// identical to the pure function. See
     /// [`dreamvm_resources::cross_sched::MigrationOverride`].
     pub migration_override: Arc<MigrationOverride>,
 
-    /// Total cross-table migrations applied across the VM's lifetime
-    /// (multi-scheduler M2). Incremented once per `Migrate` handoff a thief
-    /// installs (`install_migration`). The fairness oracle (M4) asserts this stays
+    /// Total cross-table migrations applied across the VM's lifetime.
+    /// Incremented once per `Migrate` handoff a thief installs
+    /// (`install_migration`). The fairness oracle asserts this stays
     /// under a `K * M` ceiling -- a livelocking steal policy would blow it, the
     /// anti-thrash guards keep it bounded. `AtomicU64` because N scheduler threads
     /// increment it; `Relaxed` is sufficient (a monotonic counter with no
@@ -673,12 +607,12 @@ impl Environment {
             max_message_queue_len: AtomicU64::new(0),
             max_signal_queue_len: AtomicU64::new(0),
             halt_cell: SharedHaltCell::new(),
-            // R5: single-scheduler at v0.6. The R6 flip sets this to `+S`.
+            // Scheduler-set construction replaces this with the configured `+S`.
             scheduler_count: AtomicU32::new(1),
-            // M1: empty until the first cross-table migration registers an entry.
+            // Empty until the first cross-table migration registers an entry.
             // At N=1 it stays empty forever -- the byte-identical fast path.
             migration_override: Arc::new(MigrationOverride::new()),
-            // M2: 0 until the first steal-on-idle migration installs.
+            // Zero until the first steal-on-idle migration installs.
             migration_count: AtomicU64::new(0),
             // No scheduler is active until one picks up work under an attached
             // profiler; stays 0 whenever no profiler is attached.
@@ -688,12 +622,10 @@ impl Environment {
 }
 
 // ---------------------------------------------------------------------------
-// Send + Sync gate (Chunk 8)
+// Send + Sync gate
 // ---------------------------------------------------------------------------
 
-/// Compile-time proof that `Environment` is `Send + Sync`, the precondition for
-/// wrapping it in `Arc<Environment>` and sharing it across scheduler threads
-/// (Chunk 8 of `docs/design/scheduler-environment-decomposition.md`).
+/// Compile-time proof that `Environment` can be shared across scheduler threads.
 ///
 /// Every field reduces to a `Send + Sync` building block: `Arc<T: Send + Sync>`,
 /// `RwLock<T: Send>`, `Mutex<T: Send>`, or an atomic. If a future field
