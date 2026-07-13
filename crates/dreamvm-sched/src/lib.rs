@@ -1093,7 +1093,7 @@ impl Scheduler {
         let mut table = ProcessTable::with_arc_pid_gen_and_spawn_defaults(
             pid_gen,
             Arc::clone(&atom_table),
-            Arc::clone(&env.spawn_defaults),
+            Arc::clone(&env.vm_registries.spawn_defaults),
         );
         table.set_os_signal_inbox(Arc::clone(&env.vm_registries.os_signal_inbox));
         if let Some(lookup) = self.table.export_lookup() {
@@ -1284,7 +1284,7 @@ impl Scheduler {
 
     /// Clone this VM's process spawn-default store.
     pub fn spawn_defaults_store(&self) -> Arc<dreamvm_process::SpawnDefaultsStore> {
-        Arc::clone(&self.env.spawn_defaults)
+        Arc::clone(&self.env.vm_registries.spawn_defaults)
     }
 
     /// Clone this VM's native-import diagnostics and strict-mode state.

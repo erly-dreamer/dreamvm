@@ -51,7 +51,6 @@ use dreamvm_config::BootMode;
 use dreamvm_ets::{EtsBifTable, EtsHoBifTable, EtsRegistry};
 use dreamvm_nif::imports::NativeImportState;
 use dreamvm_persistent_term::PersistentTermTable as PtTable;
-use dreamvm_process::SpawnDefaultsStore;
 use dreamvm_resources::ResourceOwnerRegistry;
 use dreamvm_resources::cross_sched::MigrationOverride;
 use dreamvm_resources::inet_async_inbox::InetAsyncInbox;
@@ -358,12 +357,6 @@ pub struct Environment {
     /// Per-VM persistent-term store (Chain S Phase 1).
     pub persistent_term_table: Arc<PtTable>,
 
-    /// Process defaults changed by `erlang:system_flag/2` in this VM.
-    ///
-    /// Process-table shards and [`VmRegistries`] hold clones of this exact
-    /// `Arc`, joining spawn-time application with stacktrace construction.
-    pub spawn_defaults: Arc<SpawnDefaultsStore>,
-
     /// Per-VM diagnostics and strict posture for linked native imports.
     ///
     /// The registration inventory is immutable process-wide data; validation
@@ -662,7 +655,6 @@ impl Environment {
             code_server: Arc::new(Mutex::new(CodeServer::new())),
             code_path: Arc::new(RwLock::new(CodePath::new())),
             persistent_term_table: Arc::new(PtTable::new()),
-            spawn_defaults: Arc::clone(&vm_registries.spawn_defaults),
             native_imports: Arc::new(NativeImportState::from_env()),
             vm_registries,
             logging_backend,
