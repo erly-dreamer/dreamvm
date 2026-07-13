@@ -1099,29 +1099,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // G1: OTP behaviour acceptance tests (v0.3 milestone criteria)
-    //
-    // C1 (gen_server): DEFERRED to v0.4.  gen_server.beam needs 31 opcodes
-    //   not yet in dreamvm-interp (full list in docs/crates/dreamvm-interp.md
-    //   "v0.4 opcode coverage" section).  What ships: g1_counter callback
-    //   bodies verified directly (init/1, handle_call/3, etc.) -- callback-
-    //   body verification, not the gen_server behaviour loop.
-    //
-    // C2 (supervisor restart): DEFERRED to v0.4 (same opcode gap as C1).
-    //   What ships: g1_crasher and g1_supervisor load and lower to IR;
-    //   callback bodies verified directly.
-    //
-    // C3 (distribution): DEFERRED to v0.4.  dreamvm-distribution +
-    //   dreamvm-node ship the initiator client, dist handshake, and SEND-
-    //   wakeup wiring.  Missing: a sibling-`erl`-spawn integration test
-    //   that verifies round-trip message delivery end-to-end.
-    //
-    // C4 (crypto): PASS (B4 shipped; oracle in dreamvm-bif-crypto).
-    //
-    // C5 (jiffy): PASS (B5 shipped; oracle in dreamvm-bif-jiffy).
-    //
-    // C6 (application): DEFERRED to v0.4 (same opcode gap + ETS BIF surface).
-    //   What ships: g1_app.beam loads and lowers to IR correctly.
+    // OTP behavior callback fixtures
     // -----------------------------------------------------------------------
 
     /// Build an atom term using the VM's own atom table.
@@ -1131,11 +1109,8 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // G1 fixture loading: verify all user-written callback modules parse and
-    // lower to IR without error. This exercises the IR path for the callback
-    // module opcodes (call_ext_only, func_info, gc_bif2, label, line, move,
-    // put_tuple2, select_val, is_nil, test_heap), plus the new map literal
-    // path in erly_etf_term_to_dream_term added in this G1 chunk.
+    // Verify that the callback modules parse and lower before exercising their
+    // individual callback contracts below.
     //
     // OTP citation: g1_counter.erl uses gen_server callbacks as defined in
     //   ~/github/erlang/otp/lib/stdlib/src/gen_server.erl (init/1,
@@ -1143,7 +1118,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn g1_counter_loads_and_lowers_to_ir() {
+    fn counter_callback_loads_and_lowers_to_ir() {
         let mut vm = Vm::new();
         let bytes = dreamvm_test_fixtures::fixture_bytes("g1_counter");
         vm.load_bytes(bytes)
@@ -1151,7 +1126,7 @@ mod tests {
     }
 
     #[test]
-    fn g1_crasher_loads_and_lowers_to_ir() {
+    fn crashing_callback_loads_and_lowers_to_ir() {
         let mut vm = Vm::new();
         let bytes = dreamvm_test_fixtures::fixture_bytes("g1_crasher");
         vm.load_bytes(bytes)
@@ -1159,9 +1134,8 @@ mod tests {
     }
 
     #[test]
-    fn g1_supervisor_loads_and_lowers_to_ir() {
-        // g1_supervisor.erl uses a map literal for SupFlags; this exercises
-        // the Map literal path in erly_etf_term_to_dream_term added in G1.
+    fn supervisor_callback_loads_and_lowers_to_ir() {
+        // g1_supervisor.erl uses a map literal for its supervisor flags.
         let mut vm = Vm::new();
         let bytes = dreamvm_test_fixtures::fixture_bytes("g1_supervisor");
         vm.load_bytes(bytes)
@@ -1169,7 +1143,7 @@ mod tests {
     }
 
     #[test]
-    fn g1_app_loads_and_lowers_to_ir() {
+    fn application_callback_loads_and_lowers_to_ir() {
         let mut vm = Vm::new();
         let bytes = dreamvm_test_fixtures::fixture_bytes("g1_app");
         vm.load_bytes(bytes)
@@ -1177,13 +1151,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // C1 partial: g1_counter callback logic (direct invocation).
-    //
-    // The gen_server wrapper (gen_server:call, gen_server:start_link) is not
-    // yet executable on DREAM's substrate (opcode gap). Instead, we verify
-    // the callback functions individually, which is the unit-level behavioural
-    // oracle: given the same inputs that gen_server.erl would supply, the
-    // callback must return the expected shapes.
+    // Counter callback contracts under the arguments supplied by gen_server.
     //
     // OTP citation: gen_server.erl handle_msg/5 calls handle_call/3 with the
     //   raw Request, a {Pid, Tag} From tuple, and the current State. The
@@ -1191,8 +1159,8 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn g1_counter_init_returns_ok_zero() {
-        // C1 partial: init/1 called with [] must return {ok, 0}.
+    fn counter_init_returns_ok_zero() {
+        // init/1 called with [] must return {ok, 0}.
         // OTP: gen_server.erl init_it/6 calls Module:init(Args) and expects
         //   {ok, State} | {ok, State, ...} | {stop, Reason} | ignore.
         let mut vm = Vm::new();
@@ -1221,8 +1189,8 @@ mod tests {
     }
 
     #[test]
-    fn g1_counter_handle_call_increment_returns_reply_ok_incremented() {
-        // C1 partial: handle_call(increment, From, State) -> {reply, ok, State+1}.
+    fn counter_handle_call_increment_returns_reply_ok_incremented() {
+        // handle_call(increment, From, State) -> {reply, ok, State+1}.
         let mut vm = Vm::new();
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g1_counter"))
             .unwrap();
@@ -1260,8 +1228,8 @@ mod tests {
     }
 
     #[test]
-    fn g1_counter_handle_call_get_count_returns_reply_state_state() {
-        // C1 partial: handle_call(get_count, From, State) -> {reply, State, State}.
+    fn counter_handle_call_get_count_returns_reply_state_state() {
+        // handle_call(get_count, From, State) -> {reply, State, State}.
         let mut vm = Vm::new();
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g1_counter"))
             .unwrap();
@@ -1296,8 +1264,8 @@ mod tests {
     }
 
     #[test]
-    fn g1_counter_handle_cast_noreply() {
-        // C1 partial: handle_cast(_, State) -> {noreply, State}.
+    fn counter_handle_cast_returns_noreply() {
+        // handle_cast(_, State) -> {noreply, State}.
         let mut vm = Vm::new();
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g1_counter"))
             .unwrap();
@@ -1323,8 +1291,8 @@ mod tests {
     }
 
     #[test]
-    fn g1_counter_terminate_returns_ok() {
-        // C1 partial: terminate(Reason, State) -> ok.
+    fn counter_terminate_returns_ok() {
+        // terminate(Reason, State) -> ok.
         let mut vm = Vm::new();
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g1_counter"))
             .unwrap();
@@ -1344,7 +1312,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // C2 partial: g1_crasher callback logic (direct invocation).
+    // Crashing-worker callback contracts used by the supervisor fixtures.
     //
     // OTP citation: supervisor.erl restart_child/2 restarts a child after
     //   an exit signal. The supervisor calls child_spec.start = {M, F, A}
@@ -1352,8 +1320,8 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn g1_crasher_init_returns_ok_alive() {
-        // C2 partial: init/1 must return {ok, alive}.
+    fn crashing_worker_init_returns_ok_alive() {
+        // init/1 must return {ok, alive}.
         let mut vm = Vm::new();
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g1_crasher"))
             .unwrap();
@@ -1378,8 +1346,8 @@ mod tests {
     }
 
     #[test]
-    fn g1_crasher_ping_returns_pong() {
-        // C2 partial: handle_call(ping, _, State) -> {reply, pong, State}.
+    fn crashing_worker_ping_returns_pong() {
+        // handle_call(ping, _, State) -> {reply, pong, State}.
         let mut vm = Vm::new();
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g1_crasher"))
             .unwrap();
@@ -1407,15 +1375,15 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // C6 partial: g1_app callback module surface.
+    // Application callback exports.
     //
     // OTP citation: application.erl start/2 calls the application callback
     //   Module:start(Type, StartArgs) which must return {ok, Pid}.
     // -----------------------------------------------------------------------
 
     #[test]
-    fn g1_app_start_callback_is_exported() {
-        // C6 partial: g1_app:start/2 must exist in the loaded module.
+    fn application_start_and_stop_callbacks_are_exported() {
+        // The application module must expose both OTP callbacks.
         let bytes = dreamvm_test_fixtures::fixture_bytes("g1_app");
         let module_repr =
             dreamvm_loader::parse_beam(bytes).expect("g1_app.beam must parse without error");
@@ -1440,18 +1408,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // G1: OTP stdlib IR lowering (v0.4 G1 deliverable).
-    //
-    // All 6 core OTP behaviour modules (gen_server, gen, proc_lib, supervisor,
-    // gen_statem, application) must lower to DREAM IR without error.  This
-    // required adding the following opcode/literal support in this G1 chunk:
-    //   - try_case_end (opcode 107), if_end (opcode 73)
-    //   - has_map_fields (opcode 157), get_map_elements with register keys
-    //   - DisasmOperand::String -> Repr::Binary literal
-    //   - DisasmOperand::Lambda -> FunClosure literal
-    //   - erly_etf::Term::Export + NewFun -> FunClosure literal
-    //   - 15 stdlib BIFs: hd, tl, length, element, map_size, map_get,
-    //     is_map_key, max, min, and, or, raise, node/1, get/1, put/2
+    // Core OTP behavior modules must parse and lower to DREAM IR.
     //
     // OTP citation: gen_server.erl, gen.erl, proc_lib.erl, supervisor.erl,
     //   gen_statem.erl, application.erl from ~/github/erlang/otp/lib/stdlib/.
