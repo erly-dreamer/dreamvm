@@ -6,23 +6,21 @@ SDK. Erlang, Elixir, and Gleam code sees ordinary BEAM terms and protocols.
 
 ## Start with a working example
 
-Create a Rust-only starter when you want to begin with DREAM's native process
-model:
+From a DREAM source checkout, run the smallest typed Rust service:
 
 ```console
-dreamvm new --native sample-service
-cd sample-service
-cargo test
+cargo run --manifest-path examples/native-counter/Cargo.toml
 ```
 
-The generated test boots a live VM, starts a typed Rust service, and calls it
-through the public SDK. The project selects the `native-processes` feature, so
-its normal build excludes the BEAM bytecode engine.
+The example selects the `native-processes` feature, so it boots a live process
+runtime without linking the BEAM bytecode engine. Once `dreamvm` is
+[installed](../install.md), `dreamvm new --native PATH` creates a standalone
+project with the same capability and a live-VM test.
 
 Choose the example closest to the application you are building:
 
 - [Native counter](../../examples/native-counter/) is the smallest typed Rust
-  service hosted by an embedded DREAM VM.
+  service hosted by a native-only DREAM runtime.
 - [Tokio host](../../examples/tokio-host/) lends an existing runtime to DREAM,
   awaits a typed call, and performs graceful shutdown off the async workers.
 - [Native supervision](../../examples/native-supervision/) restarts a failed

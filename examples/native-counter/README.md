@@ -20,6 +20,7 @@ Expected output:
 
 ```text
 count: 42
+shutdown: Drained
 ```
 
 The example is also an automated test:
@@ -28,11 +29,14 @@ The example is also an automated test:
 cargo test --manifest-path examples/native-counter/Cargo.toml
 ```
 
-This first example uses `dreamvm-native` with its default BEAM-capable feature
-set. That keeps the dependency declaration simple and leaves room to add BEAM
-modules without changing features. If the application will remain Rust-only,
-the [native supervision example](../native-supervision/) shows the smaller
-`native-processes` dependency and adds restart policy.
+The manifest enables only `dreamvm-native`'s `native-processes` feature. That
+keeps pids, mailboxes, links, monitors, supervision, and Rust process homes
+without linking the BEAM bytecode engine, BIFs, ETS, ports, distribution, or
+code loading. Enable the default `beam` feature when the application also needs
+to run Erlang, Elixir, or Gleam modules.
+
+The program checks the result of `Dream::stop`; `Drained` means the scheduler
+completed its bounded shutdown work.
 
 Next, read the
 [Rust interop guide](../../docs/rust-interop/11-coming-from-rust.md) to choose

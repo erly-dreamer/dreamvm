@@ -14,22 +14,15 @@ OTP 29.0.1.
 
 ## Run a typed Rust service
 
-Create a native Rust project with a typed service and a live-VM test:
+From a source checkout, run the native counter example:
 
 ```console
-dreamvm new --native sample-service
-cd sample-service
-cargo test
+cargo run --manifest-path examples/native-counter/Cargo.toml
 ```
 
-The starter uses DREAM's native process runtime without the BEAM bytecode
-engine. Because DREAM's crates are not published yet, it carries the exact SDK
-sources bundled with the `dreamvm` executable instead of referring back to the
-source checkout.
-
-The [native counter example](examples/native-counter/) starts DREAM inside a
-Rust application, spawns a typed Rust gen server, and calls it through the
-public SDK:
+The [complete program](examples/native-counter/) starts DREAM inside a Rust
+application, spawns a typed Rust gen server, and calls it through the public
+SDK:
 
 ```rust
 let dream = Dream::start(DreamConfig::new())?;
@@ -38,25 +31,39 @@ let node = dream.node();
 let counter = node.spawn_typed_gen_server(name, Counter { value: 0 })?;
 let count: Count = counter.call_blocking(Increment { by: 42 })?;
 
-dream.stop();
+assert_eq!(dream.stop(), ShutdownOutcome::Drained);
 ```
 
-Run the complete example from a source checkout:
+It prints:
+
+```text
+count: 42
+shutdown: Drained
+```
+
+The example has one production dependency, `dreamvm-native`, with only the
+`native-processes` feature enabled. It leaves out the BEAM bytecode engine and
+does not require Erlang or Elixir at runtime. `just gate` checks both the
+program and its dependency graph.
+
+After [building and installing `dreamvm`](docs/install.md), create a new native
+project with the same capability:
 
 ```console
-cargo run --manifest-path examples/native-counter/Cargo.toml
+dreamvm new --native sample-service
+cd sample-service
+cargo test
 ```
 
-It prints `count: 42`. The example has one production dependency,
-`dreamvm-native`, and is run by `just gate` as an external-shaped project. It
-does not require Erlang or Elixir at runtime.
+The generated project carries the exact SDK sources bundled with the `dreamvm`
+executable while DREAM's crates remain unpublished.
 
 The [native supervision example](examples/native-supervision/) is the next
 Rust-only step. It restarts a failed async worker behind one registered name
 without loading an OTP runtime payload.
 
-Applications that only need DREAM's Rust process model can also leave the BEAM
-engine out of the executable:
+Applications that only need DREAM's Rust process model leave the BEAM engine
+out of the executable with the same dependency declaration:
 
 ```toml
 [dependencies]
@@ -68,8 +75,8 @@ thread, and fiber process homes. It leaves out bytecode execution, BIFs, ETS,
 ports, distribution, code loading, and runtime bundles. The ordinary
 `dreamvm-native = "..."` declaration still enables the complete BEAM-capable
 runtime. DREAM's crates are currently source-only, so the path points into a
-checkout. See the [process homes example](examples/process-homes/) for a
-checked native-only application.
+checkout. See the [process homes example](examples/process-homes/) for the
+async, thread, and fiber homes in a checked native-only application.
 
 The [embedded rules example](examples/embedded-rules/) adds an OTP code path,
 loads Erlang source into an application-owned VM, and demonstrates typed calls

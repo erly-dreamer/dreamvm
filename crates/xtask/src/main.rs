@@ -809,7 +809,10 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
             ));
         }
 
-        if matches!(*name, "native-supervision" | "process-homes" | "tokio-host") {
+        if matches!(
+            *name,
+            "native-counter" | "native-supervision" | "process-homes" | "tokio-host"
+        ) {
             let sdk = example_package
                 .dependencies
                 .iter()
@@ -848,7 +851,10 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
             ));
         }
 
-        if matches!(*name, "native-supervision" | "process-homes" | "tokio-host") {
+        if matches!(
+            *name,
+            "native-counter" | "native-supervision" | "process-homes" | "tokio-host"
+        ) {
             let forbidden_native_packages = [
                 "dreamvm",
                 "dreamvm-interp",

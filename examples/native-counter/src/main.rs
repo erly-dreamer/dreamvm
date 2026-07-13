@@ -28,6 +28,13 @@ struct Counter {
     value: u64,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct RunReport {
+    incremented: Count,
+    current: CurrentCount,
+    shutdown: ShutdownOutcome,
+}
+
 impl TypedGenServer for Counter {
     type Calls = calls![Increment, Get];
     type Cast = NoMessage;
@@ -51,26 +58,39 @@ impl HandleCall<Get> for Counter {
     }
 }
 
-fn run() -> Result<(Count, CurrentCount), Box<dyn std::error::Error>> {
-    // Native processes need no OTP code path. Add one only when the application
-    // calls BEAM modules.
+fn run() -> Result<RunReport, Box<dyn std::error::Error>> {
+    // This build contains only DREAM's native process runtime. Enable the
+    // default `beam` feature when an application also needs BEAM modules.
     let dream = Dream::start(DreamConfig::new())?;
     let node = dream.node();
     let name = Atom::from_utf8(b"counter").expect("counter is a valid atom");
 
     // The handle keeps off-VM routing attached to this DREAM instance. Its
-    // `pid()` remains the ordinary canonical BEAM pid used on the wire.
+    // `pid()` remains the canonical pid encoded into process protocols.
     let counter = node.spawn_typed_gen_server(name, Counter { value: 0 })?;
     let incremented = counter.call_blocking(Increment { by: 42 })?;
     let current = counter.call_blocking(Get)?;
 
-    dream.stop();
-    Ok((incremented, current))
+    let shutdown = dream.stop();
+    Ok(RunReport {
+        incremented,
+        current,
+        shutdown,
+    })
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let (_, current) = run()?;
-    println!("count: {}", current.value);
+    let report = run()?;
+    if report.shutdown != ShutdownOutcome::Drained {
+        return Err(std::io::Error::other(format!(
+            "DREAM stopped without a clean drain: {:?}",
+            report.shutdown
+        ))
+        .into());
+    }
+
+    println!("count: {}", report.current.value);
+    println!("shutdown: {:?}", report.shutdown);
     Ok(())
 }
 
@@ -82,7 +102,11 @@ mod tests {
     fn typed_counter_runs_through_the_public_sdk() {
         assert_eq!(
             run().expect("example runs"),
-            (Count { value: 42 }, CurrentCount { value: 42 })
+            RunReport {
+                incremented: Count { value: 42 },
+                current: CurrentCount { value: 42 },
+                shutdown: ShutdownOutcome::Drained,
+            }
         );
     }
 }

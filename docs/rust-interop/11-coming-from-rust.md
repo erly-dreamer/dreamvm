@@ -29,27 +29,22 @@ the same protocols on both sides.
 
 ## Run the smallest service
 
-Create a Rust-only project and run its generated test:
-
-```console
-dreamvm new --native sample-service
-cd sample-service
-cargo test
-```
-
-The starter defines a tagged request and reply, starts the service in a live
-`dreamvm-test` VM, and makes a typed call. Its normal dependency graph uses
-only the `native-processes` capability. The generated `.dreamvm/source`
-directory carries the SDK sources until DREAM's crates are published.
-
-To inspect a complete application from the DREAM source tree instead:
+From the DREAM source tree, run the checked native-only example:
 
 ```console
 cargo run --manifest-path examples/native-counter/Cargo.toml
 ```
 
-The program prints `count: 42`. It defines a typed request and reply, starts an
-embedded VM, and calls the service through the returned process handle:
+It prints:
+
+```text
+count: 42
+shutdown: Drained
+```
+
+The program defines a typed request and reply, starts an embedded process
+runtime, calls the service through its VM-scoped handle, and checks that
+shutdown drains cleanly:
 
 ```rust
 use dreamvm_native::prelude::*;
@@ -103,8 +98,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 The [complete example](../../examples/native-counter/src/main.rs) adds a
-second request that reads the state. Its manifest uses the SDK's default
-`beam` feature, although this particular program does not load BEAM modules.
+second request that reads the state. Its manifest enables only the
+`native-processes` feature.
+
+After [installing `dreamvm`](../install.md), generate a standalone project with
+the same capability:
+
+```console
+dreamvm new --native sample-service
+cd sample-service
+cargo test
+```
+
+The generated test boots a live VM and makes a typed call. Its
+`.dreamvm/source` directory carries the SDK sources until DREAM's crates are
+published.
 
 ## Choose the dependency features
 
