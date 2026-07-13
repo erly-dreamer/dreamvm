@@ -209,6 +209,12 @@ impl CodePath {
         self.embedded_archives().find_map(|e| e.list_dir(path))
     }
 
+    /// Read the exact metadata available for a virtual file or directory from
+    /// whichever embedded archive owns `path`.
+    pub fn embedded_metadata(&self, path: &std::path::Path) -> Option<crate::EmbeddedFileMetadata> {
+        self.embedded_archives().find_map(|e| e.metadata(path))
+    }
+
     /// True when `path` lives under any registered embedded archive's virtual
     /// root.
     pub fn embedded_owns(&self, path: &std::path::Path) -> bool {

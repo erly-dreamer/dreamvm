@@ -101,6 +101,8 @@ pub use dispatch::{BIF_REGISTRY, BifEntry};
 pub use encoding::{
     FilenameWarningMode, NativeNameEncoding, set_filename_warning_mode, set_native_name_encoding,
 };
+pub use ops::virtual_read_file_info;
+pub use reply::{VirtualFileInfo, VirtualFileType};
 
 /// Extract a signed file offset (i64) from a `Location`/`Offset` argument,
 /// accepting both the immediate small-int and the boxed-bignum representations.

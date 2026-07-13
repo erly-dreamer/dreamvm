@@ -220,11 +220,11 @@ Current quality-of-life candidates:
   customizing a DREAM distribution also needs pinned OTP and Elixir source or
   archive acquisition plus a deliberate runtime-content manifest. A compiled
   Gleam application and `gleam_stdlib` remain ordinary application bundles of
-  BEAM modules; they do not need a separate runtime archive. Complete the
-  virtual resource surface too: bundled paths support reads, read-only opens,
-  and directory listings, but metadata calls such as `file:read_file_info/1`
-  still fall through to the host filesystem, so `File.stat/1` and filelib
-  predicates can disagree with a successful bundled read.
+  BEAM modules; they do not need a separate runtime archive. The remaining
+  virtual-resource compatibility work is narrower: `read_link_info` and the
+  raw `erl_prim_loader:read_file_info/1` facade do not yet consult embedded
+  archives. Bundles reject symlinks, so any lstat support should preserve that
+  regular-file/directory model rather than imply archive symlink support.
 - **Runtime child-command policy.** `DreamConfig::child_commands` now gives a
   custom embedder the same VM-private PATH re-entry used by generated binaries.
   The remaining work is to move command resolution beyond temporary links into

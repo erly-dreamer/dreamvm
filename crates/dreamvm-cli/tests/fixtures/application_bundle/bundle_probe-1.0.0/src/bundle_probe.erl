@@ -25,10 +25,27 @@ probe() ->
         sorted_list_dir(fun prim_file:list_dir_all/1, Priv ++ "/templates"),
     {error, enotdir} = file:list_dir(Priv ++ "/message.txt"),
     {error, enoent} = prim_file:list_dir(Priv ++ "/missing"),
-    {ok, <<"hello from nested priv\n">>} =
-        file:read_file(Priv ++ "/templates/welcome.txt"),
-    {error, enoent} =
-        file:read_file(filename:dirname(Priv) ++ "/src/bundle_probe.erl"),
+    Templates = Priv ++ "/templates",
+    Welcome = Templates ++ "/welcome.txt",
+    ExcludedSource = filename:dirname(Priv) ++ "/src/bundle_probe.erl",
+    {ok, <<"hello from nested priv\n">>} = file:read_file(Welcome),
+    WelcomeInfo = archive_info(23, regular, 8#100644),
+    {ok, WelcomeInfo} =
+        file:read_file_info(Welcome, [{time, universal}]),
+    TemplatesInfo = archive_info(0, directory, 8#40755),
+    {ok, TemplatesInfo} =
+        prim_file:read_file_info(Templates, [{time, posix}]),
+    true = filelib:is_file(Welcome),
+    true = filelib:is_regular(Welcome),
+    false = filelib:is_dir(Welcome),
+    true = filelib:is_file(Templates),
+    false = filelib:is_regular(Templates),
+    true = filelib:is_dir(Templates),
+    23 = filelib:file_size(Welcome),
+    {error, enoent} = file:read_file_info(Priv ++ "/missing"),
+    {error, enoent} = prim_file:read_file_info(ExcludedSource),
+    false = filelib:is_file(ExcludedSource),
+    {error, enoent} = file:read_file(ExcludedSource),
     {bundle_probe, dependency_probe:probe()}.
 
 sorted_list_dir(ListDir, Path) ->
@@ -36,3 +53,8 @@ sorted_list_dir(ListDir, Path) ->
         {ok, Names} -> {ok, lists:sort(Names)};
         Error -> Error
     end.
+
+archive_info(Size, Type, Mode) ->
+    {file_info, Size, Type, read,
+     undefined, undefined, undefined,
+     Mode, 1, 0, 0, 0, 0, 0}.

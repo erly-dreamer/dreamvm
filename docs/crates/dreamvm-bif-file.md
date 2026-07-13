@@ -106,6 +106,14 @@ The reply-encoding (atom() error name) lives in `erly_file::PosixError`'s
 `to_atom_str` helper; the reply *term* construction (the `{ok, ...}` /
 `{error, ...}` shape) is this crate's responsibility.
 
+Archive-backed paths use the same reply construction and option semantics but
+do not pretend to be host files. Their `#file_info{}` records carry exact
+uncompressed size, file or directory type, and normalized mode. Access is
+`read`; unavailable timestamps are `undefined`; the link count is one; device,
+inode, uid, and gid are zero. The interpreter applies this bridge only beneath
+a registered virtual root, so ordinary paths continue through the filesystem
+implementation.
+
 ## Scope (v0.6 Chain F -- shipped)
 
 ### prim_file write side

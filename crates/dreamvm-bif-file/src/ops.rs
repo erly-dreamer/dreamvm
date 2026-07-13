@@ -56,8 +56,9 @@ use crate::handles;
 use crate::iolist::flatten_iolist;
 use crate::path::extract_path;
 use crate::reply::{
-    InvalidName, error_atom, error_named_reason, error_posix, list_dir_invalid_name, ok_atom,
-    ok_binary, ok_charlist, ok_dir_names, ok_file_info,
+    InvalidName, VirtualFileInfo, error_atom, error_named_reason, error_posix,
+    list_dir_invalid_name, ok_atom, ok_binary, ok_charlist, ok_dir_names, ok_file_info,
+    ok_virtual_file_info,
 };
 
 // Reduction costs are inlined into the #[bif(..., cost = N)] attributes and
@@ -182,6 +183,30 @@ fn read_file_info_with_time_opt(filename: &Term, time_opt: TimeOpt) -> Result<Te
         Ok(info) => Ok(ok_file_info(info)),
         Err(p) => Ok(error_posix(p)),
     }
+}
+
+/// Render metadata for a path owned by an immutable virtual archive.
+///
+/// `info` is `None` when the path is below the archive's virtual root but has
+/// no file or directory entry. Option parsing and error order match
+/// `prim_file:read_file_info/{1,2}`: a malformed options list raises before the
+/// stat result is considered, an unknown time value returns `badarg` only for
+/// an existing path, and a missing path returns `enoent`.
+pub fn virtual_read_file_info(
+    info: Option<VirtualFileInfo>,
+    opts: Option<&Term>,
+) -> Result<Term, Exception> {
+    let time_opt = match opts {
+        Some(opts) => time_opt_from_opts(opts)?,
+        None => TimeOpt::Known(FileTimeFormat::Local),
+    };
+    let Some(info) = info else {
+        return Ok(error_named_reason("enoent"));
+    };
+    if matches!(time_opt, TimeOpt::Badarg) {
+        return Ok(error_named_reason("badarg"));
+    }
+    Ok(ok_virtual_file_info(info))
 }
 
 /// The resolved `{time, _}` value from a `read_file_info/2` / `read_link_info/2`

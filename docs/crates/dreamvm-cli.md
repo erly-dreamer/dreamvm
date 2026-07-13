@@ -261,10 +261,11 @@ runtime requirements of the resulting executable. Already-built OTP application
 trees can be embedded directly. Assembly recursively carries the regular files
 below each application's `ebin` and optional `priv` tree; it does not sweep in
 other source-tree directories. Bundled resources support whole-file reads,
-read-only opens, and directory enumeration through the ordinary `file` and
-`prim_file` interfaces. Loose `ebin` paths remain ahead of bundle paths for
-development and release layouts where filesystem-based code loading and reload
-workflows are preferable.
+read-only opens, directory enumeration, and stat queries through the ordinary
+`file` and `prim_file` interfaces. Stat results carry exact archive size, type,
+and mode without inventing host timestamps or identity. Loose `ebin` paths
+remain ahead of bundle paths for development and release layouts where
+filesystem-based code loading and reload workflows are preferable.
 
 Each producer command has a 30-minute default deadline. A `beam_projects`
 entry can set `timeout_seconds` for slower or deliberately shorter builds.

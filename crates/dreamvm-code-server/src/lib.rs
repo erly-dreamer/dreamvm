@@ -102,7 +102,10 @@ pub use boot::{
     ResolveError, interpret_boot_script, parse_boot_script,
 };
 pub use code_path::{CodePath, CodePathSources, OBJFILE_EXTENSION};
-pub use embedded::{EMBEDDED_ELIXIR_ROOT, EMBEDDED_OTP_ROOT, EmbeddedArchive};
+pub use embedded::{
+    EMBEDDED_ELIXIR_ROOT, EMBEDDED_OTP_ROOT, EmbeddedArchive, EmbeddedFileMetadata,
+    EmbeddedFileType,
+};
 pub use purger::{OnLoadResult, PurgerState};
 pub use registry::{
     CodeServer, CodeServerError, EnsureLoaded, LoadResult, LoadedFilename, ModuleEntry,

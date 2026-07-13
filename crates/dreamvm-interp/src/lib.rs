@@ -16251,8 +16251,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// emulator startup; DREAM doesn't run that process, so calls would
     /// hang. The intercept resolves the small subset code_server's init
     /// sequence touches against DREAM's own code_path + file primitives.
-    /// Intercept `file:*` / `prim_file:*` reads and directory listings that
-    /// target a virtual embedded path, serving them from the in-memory blob.
+    /// Intercept `file:*` / `prim_file:*` reads, metadata queries, and
+    /// directory listings that target a virtual embedded path, serving them
+    /// from the in-memory blob.
     /// Returns `None` for any non-embedded path so the call falls through to
     /// the normal on-disk `file`/`prim_file` surface.
     ///
@@ -16270,6 +16271,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///   - `list_dir/1` and `list_dir_all/1`: immediate children -- served as
     ///     `{ok, [Charlist]}`. Embedded archive names are normalized UTF-8, so
     ///     the two OTP variants have identical results here.
+    ///   - `read_file_info/1,2`: exact archive size, entry type, and mode in an
+    ///     OTP `#file_info{}` shape. The immutable archive reports read access,
+    ///     leaves unavailable timestamps undefined, and uses zero for host
+    ///     filesystem identity fields.
     ///   - `open/2` (read mode): epp opens an include header *non-raw* and then
     ///     drives the result with `io:request`, which needs a real
     ///     `file_io_server` device pid (not a raw `#file_descriptor{}`). Rather
@@ -16291,9 +16296,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return None;
         }
         let is_read_file = func_name == "read_file" && arity == 1;
+        let is_read_file_info = func_name == "read_file_info" && matches!(arity, 1 | 2);
         let is_list_dir = matches!(func_name, "list_dir" | "list_dir_all") && arity == 1;
         let is_open = func_name == "open" && arity == 2;
-        if !is_read_file && !is_list_dir && !is_open {
+        if !is_read_file && !is_read_file_info && !is_list_dir && !is_open {
             return None;
         }
 
@@ -16304,18 +16310,28 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // Pull the archive entries while holding one read lock. A path owned
         // by an embedded archive must not fall through to the host filesystem:
         // that could expose an unrelated host path beneath the virtual root.
-        let (bytes, directory_entries) = {
+        let (bytes, directory_entries, metadata) = {
             let ctx = self.proc_ctx.as_ref()?;
             let cp = ctx.code_path.as_deref()?.read().unwrap();
             if !cp.embedded_owns(virtual_path) {
                 return None;
             }
+            let bytes = if is_read_file || is_open {
+                cp.embedded_read_file(virtual_path)
+            } else {
+                None
+            };
             let directory_entries = if is_list_dir {
                 cp.embedded_list_dir(virtual_path)
             } else {
                 None
             };
-            (cp.embedded_read_file(virtual_path), directory_entries)
+            let metadata = if is_list_dir || is_read_file_info {
+                cp.embedded_metadata(virtual_path)
+            } else {
+                None
+            };
+            (bytes, directory_entries, metadata)
         };
 
         if is_list_dir {
@@ -16333,7 +16349,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     ])
                 }
                 None => {
-                    let reason: &[u8] = if bytes.is_some() {
+                    let reason: &[u8] = if metadata.is_some_and(|info| {
+                        info.file_type == dreamvm_code_server::EmbeddedFileType::Regular
+                    }) {
                         b"enotdir"
                     } else {
                         b"enoent"
@@ -16343,6 +16361,28 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         Term::atom(erly_symbols::Atom::from_utf8(reason).expect("atom")),
                     ])
                 }
+            };
+            trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
+            return Some(self.finish_intercept_value(value, is_tail));
+        }
+
+        if is_read_file_info {
+            let info = metadata.map(|info| dreamvm_bif_file::VirtualFileInfo {
+                size: info.size,
+                file_type: match info.file_type {
+                    dreamvm_code_server::EmbeddedFileType::Regular => {
+                        dreamvm_bif_file::VirtualFileType::Regular
+                    }
+                    dreamvm_code_server::EmbeddedFileType::Directory => {
+                        dreamvm_bif_file::VirtualFileType::Directory
+                    }
+                },
+                mode: info.mode,
+            });
+            let opts = (arity == 2).then(|| &self.process.x_regs[1]);
+            let value = match dreamvm_bif_file::virtual_read_file_info(info, opts) {
+                Ok(value) => value,
+                Err(error) => return Some(Err(InterpError::Exception(error))),
             };
             trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
             return Some(self.finish_intercept_value(value, is_tail));

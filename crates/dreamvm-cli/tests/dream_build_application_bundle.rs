@@ -59,7 +59,7 @@ fn assembled_binary_runs_bundled_application_without_loose_files() {
             "erl",
             "-noshell",
             "-eval",
-            "Info = dreamvm:build_info(), [AppA, AppB] = maps:get(applications, Info), io:format(\"PROFILE=~s~n\", [maps:get(runtime_profile, Info)]), io:format(\"BUNDLE_SHA=~s~n\", [maps:get(application_bundle_sha256, Info)]), io:format(\"APPS=~s:~s:~B,~s:~s:~B~n\", [maps:get(name, AppA), maps:get(version, AppA), byte_size(maps:get(sha256, AppA)), maps:get(name, AppB), maps:get(version, AppB), byte_size(maps:get(sha256, AppB))]), io:format(\"RESULT=~p~n\", [bundle_probe:probe()]), halt(0).",
+            "Info = dreamvm:build_info(), [AppA, AppB] = maps:get(applications, Info), io:format(\"PROFILE=~s~n\", [maps:get(runtime_profile, Info)]), io:format(\"BUNDLE_SHA=~s~n\", [maps:get(application_bundle_sha256, Info)]), io:format(\"APPS=~s:~s:~B,~s:~s:~B~n\", [maps:get(name, AppA), maps:get(version, AppA), byte_size(maps:get(sha256, AppA)), maps:get(name, AppB), maps:get(version, AppB), byte_size(maps:get(sha256, AppB))]), case catch bundle_probe:probe() of {'EXIT', Reason} -> io:format(\"PROBE_ERROR=~p~n\", [Reason]), halt(1); Result -> io:format(\"RESULT=~p~n\", [Result]), halt(0) end.",
         ])
         .current_dir(&clean)
         .env_remove("DREAM_OTP_ROOT")

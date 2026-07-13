@@ -176,7 +176,11 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
   than 16,384 entries, other entries above 128 MiB, or more than 512 MiB
   uncompressed total. Validation
   eagerly inflates and hashes that bounded payload once; subsequent module and
-  resource reads use the archive's lazy lookup path.
+  resource reads use the archive's lazy lookup path. `EmbeddedArchive::metadata`
+  also describes regular files and explicit or implied directories without
+  inflating their contents. It exposes only the stable archive facts needed by
+  the BEAM file facade: uncompressed size, kind, and normalized POSIX-style
+  mode.
 - **Lazy on-disk loading** (`CodeServer::ensure_loaded`, v0.5 D1): `code:
   ensure_loaded/1`. Short-circuits if already loaded; else resolves via the
   code path (including `.ez` archive entries), reads + parses

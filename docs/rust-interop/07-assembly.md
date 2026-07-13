@@ -276,8 +276,12 @@ The application payload is exact: DREAM includes every regular file below
 as `src/`, `test/`, or `doc/`. Application code can read bundled files with
 `file:read_file/1` or a read-only `file:open/2`, enumerate directories with
 `file:list_dir/1` and `file:list_dir_all/1`, and use the equivalent
-`prim_file` calls. `code:priv_dir/1` returns the virtual `priv` path used by
-those functions. No extraction beside the executable is required.
+`prim_file` calls. Metadata reads through `file:read_file_info/1,2`,
+`File.stat/1`, and `filelib` report the archive's exact size, file type, and
+mode. An archive is not a host filesystem: access is `read`, unavailable
+timestamps are `undefined`, and host-only identity fields are zero.
+`code:priv_dir/1` returns the virtual `priv` path used by those functions. No
+extraction beside the executable is required.
 
 The packer rejects overlapping roots, symlinks, path traversal, native
 libraries, executable ports, and duplicate application identities. It

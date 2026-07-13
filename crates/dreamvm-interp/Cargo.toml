@@ -23,6 +23,9 @@ unsafe-jit = []
 [dependencies]
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
+# Embedded archive metadata is rendered through the same `#file_info{}`
+# marshalling and option semantics as the on-disk prim_file surface.
+dreamvm-bif-file = { path = "../dreamvm-bif-file" }
 # gen_tcp:controlling_process/2 flush leg: the `is_sync_input_message` predicate
 # (OTP `tcp_sync_input/3`'s message-shape match) lives in dreamvm-bif-inet (L6);
 # interp (L7) drives the actual self-mailbox sweep with it. Same posture as the

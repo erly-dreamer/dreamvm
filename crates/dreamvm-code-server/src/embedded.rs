@@ -57,6 +57,58 @@ impl AsRef<[u8]> for BlobBytes {
 /// The cached, parsed-once ZIP reader over the embedded blob.
 type CachedArchive = zip::ZipArchive<Cursor<BlobBytes>>;
 
+/// The two entry kinds an embedded archive can expose.
+///
+/// Runtime and application archives contain regular files. Directories are
+/// also visible when implied by a file path, even though the ZIP has no
+/// explicit directory entry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EmbeddedFileType {
+    /// A regular file stored in the archive.
+    Regular,
+    /// An explicit or implied directory.
+    Directory,
+}
+
+/// Metadata the embedded archive can state without pretending to be a host
+/// filesystem.
+///
+/// Size and permission bits come from a regular file's ZIP entry. The mode
+/// includes the POSIX file-type bits expected by `#file_info{}`. Implied
+/// directories have size zero and mode `0o040755`. Timestamps and host
+/// identity fields are deliberately absent; the BEAM file facade renders
+/// those as `undefined` and zero respectively.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EmbeddedFileMetadata {
+    /// Uncompressed file size, or zero for a directory.
+    pub size: u64,
+    /// Whether this path names a regular file or directory.
+    pub file_type: EmbeddedFileType,
+    /// POSIX-style file mode, including file-type and permission bits.
+    pub mode: u32,
+}
+
+fn metadata_from_zip_file(file: zip::read::ZipFile<'_>) -> EmbeddedFileMetadata {
+    let file_type = if file.is_dir() {
+        EmbeddedFileType::Directory
+    } else {
+        EmbeddedFileType::Regular
+    };
+    let (type_bits, default_permissions) = match file_type {
+        EmbeddedFileType::Regular => (0o100000, 0o644),
+        EmbeddedFileType::Directory => (0o040000, 0o755),
+    };
+    EmbeddedFileMetadata {
+        size: if file_type == EmbeddedFileType::Regular {
+            file.size()
+        } else {
+            0
+        },
+        file_type,
+        mode: type_bits | (file.unix_mode().unwrap_or(default_permissions) & 0o777),
+    }
+}
+
 /// An immutable file tree served from a synthetic runtime root.
 ///
 /// Cheap to clone (the blob and the parsed central directory are held behind
@@ -214,6 +266,41 @@ impl EmbeddedArchive {
             return None;
         }
         self.read_entry(rel.trim_end_matches('/'))
+    }
+
+    /// Return the metadata available for a virtual file or directory.
+    ///
+    /// Regular files use their central-directory size and permission bits.
+    /// Directories may be explicit ZIP entries or may exist only because a
+    /// file is stored below them. The archive does not invent timestamps,
+    /// inode numbers, owners, or device identifiers.
+    pub fn metadata(&self, path: &Path) -> Option<EmbeddedFileMetadata> {
+        let rel = self.strip_root(path)?;
+        if rel.is_empty() {
+            return Some(EmbeddedFileMetadata {
+                size: 0,
+                file_type: EmbeddedFileType::Directory,
+                mode: 0o040755,
+            });
+        }
+        let entry = rel.trim_end_matches('/');
+        self.with_archive(|zip| {
+            if let Ok(file) = zip.by_name(entry) {
+                return Some(metadata_from_zip_file(file));
+            }
+            if let Ok(file) = zip.by_name(&format!("{entry}/")) {
+                return Some(metadata_from_zip_file(file));
+            }
+
+            let prefix = format!("{entry}/");
+            zip.file_names()
+                .any(|name| name.starts_with(&prefix))
+                .then_some(EmbeddedFileMetadata {
+                    size: 0,
+                    file_type: EmbeddedFileType::Directory,
+                    mode: 0o040755,
+                })
+        })
     }
 
     /// True when `path` is or lives under this archive's virtual root.
@@ -430,6 +517,39 @@ mod tests {
             otp.read_file(&p).as_deref(),
             Some(&b"{application,stdlib,[]}."[..])
         );
+    }
+
+    #[test]
+    fn metadata_distinguishes_files_implied_directories_and_missing_paths() {
+        let blob = make_zip(&[("priv/templates/welcome.txt", b"hello")]);
+        let archive = EmbeddedArchive::from_zip_bytes(blob, "/bundle");
+
+        assert_eq!(
+            archive.metadata(Path::new("/bundle/priv/templates/welcome.txt")),
+            Some(EmbeddedFileMetadata {
+                size: 5,
+                file_type: EmbeddedFileType::Regular,
+                mode: 0o100644,
+            })
+        );
+        assert_eq!(
+            archive.metadata(Path::new("/bundle/priv/templates")),
+            Some(EmbeddedFileMetadata {
+                size: 0,
+                file_type: EmbeddedFileType::Directory,
+                mode: 0o040755,
+            })
+        );
+        assert_eq!(
+            archive.metadata(Path::new("/bundle")),
+            Some(EmbeddedFileMetadata {
+                size: 0,
+                file_type: EmbeddedFileType::Directory,
+                mode: 0o040755,
+            })
+        );
+        assert_eq!(archive.metadata(Path::new("/bundle/priv/missing")), None);
+        assert_eq!(archive.metadata(Path::new("/outside/priv")), None);
     }
 
     #[test]

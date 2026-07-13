@@ -219,6 +219,58 @@ pub(crate) fn ok_file_info(info: FileInfo) -> Term {
     Term::tuple(vec![term_atom(atom_ok()), file_info_to_record(info)])
 }
 
+/// The subset of `#file_info{}` an immutable virtual archive can supply.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VirtualFileType {
+    /// A regular file stored in the archive.
+    Regular,
+    /// An explicit or implied archive directory.
+    Directory,
+}
+
+/// Stable metadata for a path in an immutable virtual archive.
+///
+/// Archives provide an uncompressed size, an entry type, and a POSIX-style
+/// mode including the matching file-type bits.
+/// They do not provide host filesystem timestamps, ownership, device identity,
+/// or inode identity. Those fields are rendered as `undefined` or zero rather
+/// than fabricated.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VirtualFileInfo {
+    /// Uncompressed file size, or zero for a directory.
+    pub size: u64,
+    /// Whether the path names a regular file or directory.
+    pub file_type: VirtualFileType,
+    /// POSIX-style mode, including file-type and permission bits.
+    pub mode: u32,
+}
+
+/// `{ok, #file_info{}}` for an immutable virtual archive entry.
+pub(crate) fn ok_virtual_file_info(info: VirtualFileInfo) -> Term {
+    let undefined = || term_named_atom("undefined");
+    let file_type = match info.file_type {
+        VirtualFileType::Regular => term_atom(atom_regular()),
+        VirtualFileType::Directory => term_atom(atom_directory()),
+    };
+    let record = Term::tuple(vec![
+        term_atom(atom_file_info()),
+        u64_term(info.size),
+        file_type,
+        term_atom(atom_read()),
+        undefined(),
+        undefined(),
+        undefined(),
+        Term::from(info.mode),
+        Term::from(1i64),
+        Term::from(0i64),
+        Term::from(0i64),
+        Term::from(0i64),
+        Term::from(0i64),
+        Term::from(0i64),
+    ]);
+    Term::tuple(vec![term_atom(atom_ok()), record])
+}
+
 /// `{error, Posix}` for a failed verb.
 pub(crate) fn error_posix(err: PosixError) -> Term {
     Term::tuple(vec![term_atom(atom_error()), term_posix(err)])
