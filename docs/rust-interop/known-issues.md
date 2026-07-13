@@ -98,15 +98,17 @@ routing path.
 Owner: fiber effects and host-runtime routing in the
 [interop backlog](../process/backlog.md#1-the-interop-buildout).
 
-### The fiber effect surface is incomplete
+### The process-home effect surfaces are incomplete
 
 Fibers provide receive, sleep, self, send, call, multi-call, and PG monitoring.
-They do not yet expose eval, standalone process monitoring, demonitoring, or
-native timer verbs. Those effects require new scheduler-side desire and resume
-arms; they cannot be implemented by giving the coroutine direct process access.
+They do not yet expose eval, standalone links or process monitoring,
+demonitoring, or native timer verbs. Async and thread contexts expose self and
+receive; they use a captured `Node` for calls and replies, but likewise have no
+standalone lifecycle effects. Thread homes also lack a blocking
+fire-and-forget send operation.
 
-Evidence: `dreamvm-fiber::handle` enumerates the current effect surface. Owner:
-experimental fiber runtime in the
+Evidence: `dreamvm-fiber::handle`, `AsyncCtx`, `ThreadCtx`, and `Node` enumerate
+the current effect surfaces. Owner: native process homes in the
 [interop backlog](../process/backlog.md#1-the-interop-buildout).
 
 ### `dreamvm_native:get_state/1` has no client wrapper

@@ -193,8 +193,9 @@ Current quality-of-life candidates:
   on the scheduler's final thread; replace `LiveVm::drain`'s sleep with a
   quiescence barrier; republish parked fibers from mailbox and timer wake sites;
   and add resolver-backed remote destinations without forking the existing
-  routing contracts. Complete the remaining fiber eval, monitor, demonitor, and native
-  timer effects through the same scheduler-side desire and resume protocol.
+  routing contracts. Complete the remaining process-home eval, standalone
+  link/monitor/demonitor, native timer, and thread-safe blocking-send effects
+  without exposing scheduler-owned state to host tasks.
 - **Native observability completion.** Add the `dreamvm_native:get_state/1`
   timeout-softening client wrapper over the working `sys:get_state/1` transport.
 - **Reusable distribution composition.** Move node identity, EPMD and listener

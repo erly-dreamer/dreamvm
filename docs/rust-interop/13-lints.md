@@ -124,7 +124,8 @@ Resources (`02`, substrate 1.8):
 - **DVM-L043 await-call-holding-from** (warn). Awaiting/parking on an
   outbound `call` inside a callback or receive arm that holds an
   un-replied `ReplyTo` -- the reentrancy deadlock (`04-messaging.md`
-  "The defer discipline"). Blessed: `call_nb` + stash the `ReplyTo`.
+  "Reply now or later"). Blessed: start the outbound work independently,
+  stash the `ReplyTo`, and answer after the receive loop observes the result.
   [A for the literal shapes; B for call-graph depth]
 
 Codec (`02`, container coverage B2):
