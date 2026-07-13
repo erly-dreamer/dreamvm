@@ -5004,23 +5004,41 @@ fn is_prim_file_descriptor_term(t: &Term) -> bool {
 }
 
 /// `lib/kernel/src/file.erl:2272-2283` -- `consult/1` + `consult_stream/1`.
+enum EmbeddedConsultBytes {
+    NotOwned,
+    Missing,
+    File(Vec<u8>),
+}
+
 fn dispatch_file_consult(
     filename_arg: &Term,
     bif_table: &dreamvm_bif_erlang::BifTable,
     atom_table: &AtomTable,
+    embedded_bytes: EmbeddedConsultBytes,
 ) -> Result<Term, Exception> {
     let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
 
-    // Read the file bytes via prim_file:read_file/1.
-    // prim_file BIFs are synchronous and do not trap.
-    let read_result = bif_table
-        .lookup("prim_file", "read_file", 1)
-        .and_then(|bif_ref| {
-            match bif_table.dispatch(bif_ref, std::slice::from_ref(filename_arg)) {
-                NativeOutcome::Return(t) => Some(t),
-                _ => None,
-            }
-        });
+    // This native consult path bypasses normal external-call interception, so
+    // it must consult the embedded code path before dispatching the host-backed
+    // prim_file BIF. A missing archive entry must not fall through to a
+    // coincident host path.
+    let read_result = match embedded_bytes {
+        EmbeddedConsultBytes::File(bytes) => {
+            Some(Term::tuple(vec![atom("ok"), Term::binary(bytes)]))
+        }
+        EmbeddedConsultBytes::Missing => Some(Term::tuple(vec![atom("error"), atom("enoent")])),
+        EmbeddedConsultBytes::NotOwned => {
+            // prim_file BIFs are synchronous and do not trap.
+            bif_table
+                .lookup("prim_file", "read_file", 1)
+                .and_then(|bif_ref| {
+                    match bif_table.dispatch(bif_ref, std::slice::from_ref(filename_arg)) {
+                        NativeOutcome::Return(t) => Some(t),
+                        _ => None,
+                    }
+                })
+        }
+    };
 
     let bytes = match read_result {
         None => {
@@ -16735,7 +16753,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // fall through to the generic dispatch which will raise noproc --
             // the same outcome as before this intercept was added.
             let ctx = self.proc_ctx.as_ref()?;
-            let file_result = dispatch_file_consult(&args[0], bif_table, ctx.atom_table);
+            let embedded_bytes = term_to_path_string(&args[0])
+                .and_then(|path| {
+                    let code_path = ctx.code_path.as_deref()?.read().unwrap();
+                    let path = std::path::Path::new(&path);
+                    code_path.embedded_owns(path).then(|| {
+                        code_path
+                            .embedded_read_file(path)
+                            .map_or(EmbeddedConsultBytes::Missing, EmbeddedConsultBytes::File)
+                    })
+                })
+                .unwrap_or(EmbeddedConsultBytes::NotOwned);
+            let file_result =
+                dispatch_file_consult(&args[0], bif_table, ctx.atom_table, embedded_bytes);
             trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
             return Some(match file_result {
                 Ok(v) => self.finish_intercept_value(v, is_tail),

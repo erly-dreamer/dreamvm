@@ -111,6 +111,25 @@ fn run_escript_simple(bin: &Path, prefix_args: &[&str], script: &Path) -> String
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
+/// Run `system_information:sanity_check/0` with the pinned Elixir code path.
+///
+/// The shipped DREAM binary includes Elixir applications even when entered as
+/// `escript`. The matching reference is therefore Elixir, not bare OTP:
+/// prerelease Elixir versions are reported as invalid application versions by
+/// OTP's numeric-only runtime dependency checker.
+fn run_elixir_sanity_check() -> Option<String> {
+    let out = Command::new("elixir")
+        .args([
+            "-e",
+            ":io.format('sanity_check=~p~n', [:system_information.sanity_check()])",
+        ])
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 /// Extract lines that start with a given label prefix like "KEY=".
 fn line_value<'a>(stdout: &'a str, key: &str) -> Option<&'a str> {
     stdout
@@ -496,12 +515,22 @@ fn dream_system_information_matches_otp() {
     let dream_out = run_escript_simple(&dream_bin(), &["escript"], &script);
     let _ = std::fs::remove_file(&script);
 
-    for key in &["sanity_check=", "load_report="] {
-        let otp_val = line_value(&otp_out, key);
-        let dream_val = line_value(&dream_out, key);
+    let Some(elixir_out) = run_elixir_sanity_check() else {
+        eprintln!("skip sanity_check comparison: pinned Elixir is not on PATH");
         assert_eq!(
-            otp_val, dream_val,
-            "system_information divergence on {key}\notp={otp_out}\ndream={dream_out}"
+            line_value(&otp_out, "load_report="),
+            line_value(&dream_out, "load_report=")
         );
-    }
+        return;
+    };
+    assert_eq!(
+        line_value(&elixir_out, "sanity_check="),
+        line_value(&dream_out, "sanity_check="),
+        "system_information sanity_check divergence\nelixir={elixir_out}\ndream={dream_out}"
+    );
+    assert_eq!(
+        line_value(&otp_out, "load_report="),
+        line_value(&dream_out, "load_report="),
+        "system_information load_report divergence\notp={otp_out}\ndream={dream_out}"
+    );
 }
