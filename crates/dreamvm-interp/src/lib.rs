@@ -26778,7 +26778,7 @@ fn drain_signals(
             }
             Signal::Down {
                 ref_id,
-                pid,
+                object,
                 reason,
             } => {
                 // HOP 11: record a DOWN drained for this monitor/alias ref, so a
@@ -26838,26 +26838,11 @@ fn drain_signals(
                             *guard = Some(error_term);
                         }
                     }
-                    // The DOWN `Object`: for a remote `monitor(process, {Name,
-                    // Node})` name-target monitor it is `{Name, Node}` (OTP keeps
-                    // `ERTS_ML_FLG_NAME` on the origin and `make_down_message`
-                    // builds `{Name, node}` regardless of the resolved pid -- the
-                    // wire `DOP_MONITOR_P_EXIT` / nodedown carries a pid, but the
-                    // watcher reports the name form). Absent from `name_monitors_
-                    // out` -> a plain pid-target monitor reports the pid.
-                    let name_object = ctx
-                        .current_process_or(caller_erl_pid)
-                        .and_then(|proc| {
-                            proc.rare_opt()
-                                .and_then(|r| r.name_monitors_out.get(&ref_id).cloned())
-                        })
-                        .map(|(name_idx, node_idx)| {
-                            Term::tuple(vec![
-                                Term::atom_indexed(name_idx),
-                                Term::atom_indexed(node_idx),
-                            ])
-                        });
-                    let object = name_object.unwrap_or_else(|| Term::pid(pid.clone()));
+                    // The producer captures the monitor object while the
+                    // connection/name binding is still authoritative. In
+                    // particular, registered-name monitors retain `{Name,
+                    // Node}` across unregister/re-register and nodedown.
+                    let object = object.into_term();
                     // OTP 24+ `monitor/3 {tag, T}`: take the custom DOWN tag (a
                     // one-shot, so `remove` both reads it and cleans it up) and use
                     // it as the message's first element; absent -> default `'DOWN'`.
@@ -38525,7 +38510,7 @@ mod tests {
                 .insert(mon_ref.clone(), sender_pid.inner().clone());
             proc.push_signal(Signal::Down {
                 ref_id: mon_ref.clone(),
-                pid: sender_pid.clone(),
+                object: dreamvm_process::MonitorObject::Pid(sender_pid.clone()),
                 reason: reason.clone(),
             });
         }
@@ -38617,7 +38602,10 @@ mod tests {
                 .insert(mon_ref.clone(), (name_idx.clone(), node_idx.clone()));
             proc.push_signal(Signal::Down {
                 ref_id: mon_ref.clone(),
-                pid: resolved_pid.clone(),
+                object: dreamvm_process::MonitorObject::Name {
+                    name: name_idx.clone(),
+                    node: node_idx.clone(),
+                },
                 reason: reason.clone(),
             });
         }
@@ -38856,7 +38844,7 @@ mod tests {
             }
             proc.push_signal(Signal::Down {
                 ref_id: mref.clone(),
-                pid: target.clone(),
+                object: dreamvm_process::MonitorObject::Pid(target.clone()),
                 reason: Term::from(42i64),
             });
         }
@@ -38903,7 +38891,7 @@ mod tests {
             // No priority mark.
             proc.push_signal(Signal::Down {
                 ref_id: mref.clone(),
-                pid: target.clone(),
+                object: dreamvm_process::MonitorObject::Pid(target.clone()),
                 reason: Term::from(42i64),
             });
         }
@@ -38959,7 +38947,7 @@ mod tests {
             }
             proc.push_signal(Signal::Down {
                 ref_id: mref.clone(),
-                pid: target.clone(),
+                object: dreamvm_process::MonitorObject::Pid(target.clone()),
                 reason: Term::from(42i64),
             });
         }
@@ -39022,7 +39010,7 @@ mod tests {
             // Deliberately NOT inserted into alias_monitors_out.
             proc.push_signal(Signal::Down {
                 ref_id: mref.clone(),
-                pid: target.clone(),
+                object: dreamvm_process::MonitorObject::Pid(target.clone()),
                 reason: Term::from(42i64),
             });
         }
@@ -39111,7 +39099,7 @@ mod tests {
             // reply in the one shared arrival-ordered queue.
             proc.push_signal(Signal::Down {
                 ref_id: mref.clone(),
-                pid: server.clone(),
+                object: dreamvm_process::MonitorObject::Pid(server.clone()),
                 reason: Term::from(42i64),
             });
             proc.push_signal(Signal::AliasMsg {
@@ -39184,7 +39172,7 @@ mod tests {
             });
             proc.push_signal(Signal::Down {
                 ref_id: mref.clone(),
-                pid: server.clone(),
+                object: dreamvm_process::MonitorObject::Pid(server.clone()),
                 reason: Term::from(42i64),
             });
         }

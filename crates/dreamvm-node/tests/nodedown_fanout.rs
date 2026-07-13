@@ -166,7 +166,11 @@ async fn peer_disconnect_fans_out_noconnection_and_nodedown() {
     let down = drain_find(watcher_proc, |s| matches!(s, Signal::Down { .. }))
         .expect("watcher must receive a nodedown DOWN signal");
     match down {
-        Signal::Down { reason, pid, .. } => {
+        Signal::Down {
+            reason,
+            object: dreamvm_process::MonitorObject::Pid(pid),
+            ..
+        } => {
             assert_reason_atom(&reason, &atom_table, "noconnection");
             assert_eq!(
                 pid.inner(),
@@ -174,7 +178,7 @@ async fn peer_disconnect_fans_out_noconnection_and_nodedown() {
                 "DOWN must name the monitored remote pid"
             );
         }
-        _ => unreachable!(),
+        other => panic!("expected pid-target DOWN, got {other:?}"),
     }
 
     // 3. The subscriber received {nodedown, Node}.

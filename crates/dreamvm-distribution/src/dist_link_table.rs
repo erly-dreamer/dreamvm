@@ -144,8 +144,20 @@ impl DistLinkTable {
 /// `DOP_MONITOR_P_EXIT`.
 #[derive(Debug, Default)]
 pub struct DistMonitorTable {
-    /// Each entry is `(monitor_ref, local_pid, remote_watcher_pid)`.
-    monitors: Vec<(ErlRef, ErlPid, ErlPid)>,
+    monitors: Vec<RemoteMonitorEntry>,
+}
+
+#[derive(Debug)]
+struct RemoteMonitorEntry {
+    ref_: ErlRef,
+    /// The process selected when MONITOR_P arrived. Name monitors start
+    /// unresolved and are bound by the scheduler after its authoritative name
+    /// lookup.
+    local_target: Option<ErlPid>,
+    /// The exact pid-or-name value from the wire. A target exit must echo this
+    /// value in MONITOR_P_EXIT.
+    wire_target: MonitorTarget,
+    remote_watcher: ErlPid,
 }
 
 impl DistMonitorTable {
@@ -156,23 +168,54 @@ impl DistMonitorTable {
 
     /// Record a monitor placed by `watcher_pid` on `local_pid` under `ref_`.
     pub fn insert(&mut self, ref_: ErlRef, local_pid: ErlPid, watcher_pid: ErlPid) {
-        self.monitors.push((ref_, local_pid, watcher_pid));
+        self.monitors.push(RemoteMonitorEntry {
+            ref_,
+            local_target: Some(local_pid.clone()),
+            wire_target: MonitorTarget::Pid(local_pid),
+            remote_watcher: watcher_pid,
+        });
+    }
+
+    /// Record an inbound registered-name monitor before the scheduler resolves
+    /// the name. The ref reserves the connection entry immediately, so a
+    /// same-poll DEMONITOR_P can cancel it before name resolution completes.
+    pub fn insert_named(&mut self, ref_: ErlRef, name: erly_symbols::Atom, watcher_pid: ErlPid) {
+        self.monitors.push(RemoteMonitorEntry {
+            ref_,
+            local_target: None,
+            wire_target: MonitorTarget::Name(name),
+            remote_watcher: watcher_pid,
+        });
+    }
+
+    /// Bind an unresolved name monitor to the process selected when MONITOR_P
+    /// was applied. Returns false when the ref was already demonitored.
+    pub fn bind_named(&mut self, ref_: &ErlRef, local_pid: ErlPid) -> bool {
+        let Some(entry) = self.monitors.iter_mut().find(|entry| &entry.ref_ == ref_) else {
+            return false;
+        };
+        if !matches!(entry.wire_target, MonitorTarget::Name(_)) {
+            return false;
+        }
+        entry.local_target = Some(local_pid);
+        true
     }
 
     /// Remove a monitor by reference (e.g. on `DEMONITOR_P`).
     pub fn remove(&mut self, ref_: &ErlRef) {
-        self.monitors.retain(|(r, _, _)| r != ref_);
+        self.monitors.retain(|entry| &entry.ref_ != ref_);
     }
 
     /// Remove every monitor entry whose monitored process is `local_pid`
     /// (used after the reverse `DOP_MONITOR_P_EXIT` flush on local exit).
     pub fn remove_local(&mut self, local_pid: &ErlPid) {
-        self.monitors.retain(|(_, l, _)| l != local_pid);
+        self.monitors
+            .retain(|entry| entry.local_target.as_ref() != Some(local_pid));
     }
 
     /// Whether the table holds a monitor under `ref_`.
     pub fn contains(&self, ref_: &ErlRef) -> bool {
-        self.monitors.iter().any(|(r, _, _)| r == ref_)
+        self.monitors.iter().any(|entry| &entry.ref_ == ref_)
     }
 
     /// The `DOP_MONITOR_P_EXIT` messages to send when `local_pid` exits.
@@ -184,11 +227,11 @@ impl DistMonitorTable {
     pub fn monitors_to_notify(&self, local_pid: &ErlPid, reason: EtfTerm) -> Vec<DistMessage> {
         self.monitors
             .iter()
-            .filter(|(_, l, _)| l == local_pid)
-            .map(|(ref_, l, watcher)| DistMessage::MonitorPExit {
-                from: MonitorTarget::Pid(l.clone()),
-                to: watcher.clone(),
-                ref_: ref_.clone(),
+            .filter(|entry| entry.local_target.as_ref() == Some(local_pid))
+            .map(|entry| DistMessage::MonitorPExit {
+                from: entry.wire_target.clone(),
+                to: entry.remote_watcher.clone(),
+                ref_: entry.ref_.clone(),
                 reason: reason.clone(),
             })
             .collect()
@@ -243,8 +286,6 @@ struct LocalMonitorEntry {
     watcher: ErlPid,
     /// The exact pid-or-name target used by MONITOR_P and DEMONITOR_P.
     wire_target: MonitorTarget,
-    /// The pid-shaped object used by the existing local nodedown signal path.
-    down_pid: ErlPid,
 }
 
 impl DistLocalMonitorTable {
@@ -258,8 +299,7 @@ impl DistLocalMonitorTable {
         self.monitors.push(LocalMonitorEntry {
             ref_,
             watcher: watcher_pid,
-            wire_target: MonitorTarget::Pid(target_pid.clone()),
-            down_pid: target_pid,
+            wire_target: MonitorTarget::Pid(target_pid),
         });
     }
 
@@ -268,14 +308,12 @@ impl DistLocalMonitorTable {
         &mut self,
         ref_: ErlRef,
         watcher_pid: ErlPid,
-        placeholder_pid: ErlPid,
         watched_name: erly_symbols::Atom,
     ) {
         self.monitors.push(LocalMonitorEntry {
             ref_,
             watcher: watcher_pid,
             wire_target: MonitorTarget::Name(watched_name),
-            down_pid: placeholder_pid,
         });
     }
 
@@ -293,16 +331,16 @@ impl DistLocalMonitorTable {
     ///
     /// One per monitor a local watcher placed across this connection: each is
     /// `(local_watcher, monitor_ref, remote_target)`, which the node coordinator
-    /// turns into a `Signal::Down { ref_id, pid: remote_target, reason }` for the
+    /// turns into a `Signal::Down` carrying the original monitor object for the
     /// local watcher (reason = `noconnection` / `net_tick_timeout`).
-    pub fn downs_on_nodedown(&self) -> Vec<(ErlPid, ErlRef, ErlPid)> {
+    pub fn downs_on_nodedown(&self) -> Vec<(ErlPid, ErlRef, MonitorTarget)> {
         self.monitors
             .iter()
             .map(|entry| {
                 (
                     entry.watcher.clone(),
                     entry.ref_.clone(),
-                    entry.down_pid.clone(),
+                    entry.wire_target.clone(),
                 )
             })
             .collect()
@@ -463,6 +501,33 @@ mod tests {
     }
 
     #[test]
+    fn name_monitor_binds_by_ref_and_echoes_the_wire_name() {
+        let mut table = DistMonitorTable::new();
+        let target = pid("dream@host", 1);
+        let watcher = pid("otp@host", 2);
+        let ref_ = mref(8);
+        let name: ErlAtom = "worker".parse().unwrap();
+        let reason = EtfTerm::Atom(ErlAtom::from_utf8(b"normal").unwrap());
+
+        table.insert_named(ref_.clone(), name.clone(), watcher.clone());
+        assert!(
+            table.monitors_to_notify(&target, reason.clone()).is_empty(),
+            "an unresolved name monitor is not attached to an arbitrary pid"
+        );
+        assert!(table.bind_named(&ref_, target.clone()));
+        let messages = table.monitors_to_notify(&target, reason);
+        assert!(matches!(
+            messages.as_slice(),
+            [DistMessage::MonitorPExit {
+                from: MonitorTarget::Name(wire_name),
+                to,
+                ref_: wire_ref,
+                ..
+            }] if wire_name == &name && to == &watcher && wire_ref == &ref_
+        ));
+    }
+
+    #[test]
     fn monitor_table_remove_by_ref() {
         let mut t = DistMonitorTable::new();
         let local = pid("dream@host", 1);
@@ -505,10 +570,26 @@ mod tests {
 
         let downs = t.downs_on_nodedown();
         assert_eq!(downs.len(), 1);
-        assert_eq!(downs[0], (watcher, ref_.clone(), target));
+        assert_eq!(
+            downs[0],
+            (watcher, ref_.clone(), MonitorTarget::Pid(target))
+        );
 
         t.remove(&ref_);
         assert!(t.is_empty(), "demonitor drops the local-origin entry");
+    }
+
+    #[test]
+    fn local_name_monitor_keeps_name_for_nodedown() {
+        let mut table = DistLocalMonitorTable::new();
+        let watcher = pid("dream@host", 1);
+        let ref_ = mref(9);
+        let name: ErlAtom = "worker".parse().unwrap();
+        table.insert_named(ref_.clone(), watcher.clone(), name.clone());
+        assert_eq!(
+            table.downs_on_nodedown(),
+            vec![(watcher, ref_, MonitorTarget::Name(name))]
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -561,11 +642,10 @@ mod tests {
     fn drain_by_watcher_preserves_a_registered_name_wire_target() {
         let mut table = DistLocalMonitorTable::new();
         let watcher = pid("dream@host", 1);
-        let placeholder = pid("otp@host", 0);
         let ref_ = mref(1);
         let name: ErlAtom = "worker".parse().unwrap();
 
-        table.insert_named(ref_.clone(), watcher.clone(), placeholder, name.clone());
+        table.insert_named(ref_.clone(), watcher.clone(), name.clone());
 
         assert_eq!(
             table.drain_by_watcher(&watcher),

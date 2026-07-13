@@ -386,7 +386,7 @@ fn linked_abnormal_exit_delivers_message_when_trapping() {
 // Expected:
 //   - A monitors B with ref R.
 //   - B exits with reason `oops`.
-//   - A's signal queue receives Signal::Down { ref_id: R, pid: B, reason: oops }.
+//   - A's signal queue receives Signal::Down { ref_id: R, object: Pid(B), reason: oops }.
 //   - A is woken, drains -> {'DOWN', R, process, B, oops} in mailbox.
 //   - A then matches the DOWN message and exits normally.
 // ---------------------------------------------------------------------------

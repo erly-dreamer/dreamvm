@@ -5077,13 +5077,13 @@ mod tests {
         );
     }
 
-    /// `apply_dist_events` with `DistEvent::DemonitorPName` to a live registered
-    /// name removes the matching `monitors_in` entry on the named process.
+    /// `DemonitorPName` targets the process selected at monitor time even when
+    /// the registered name has since moved.
     ///
     /// OTP: dist.c:2440-2456 (`is_atom(watched)` -> delete the name-keyed
     /// monitor by ref).
     #[test]
-    fn apply_demonitor_p_name_live_name_removes_entry() {
+    fn apply_demonitor_p_name_uses_original_ref_binding_after_rename() {
         use dreamvm_term::Ref as DreamRef;
 
         let atom_table = AtomTable::default();
@@ -5091,14 +5091,19 @@ mod tests {
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
         let target = spawn_waiting_pid(&mut sched);
+        let replacement = spawn_waiting_pid(&mut sched);
         sched
             .process_table_mut()
-            .register_name(name_idx, target.clone())
+            .register_name(name_idx.clone(), target.clone())
             .unwrap();
         let watcher = make_erl_pid_remote("watcher@host");
         let ref_ = make_erl_ref_sched(83);
 
-        // Pre-populate monitors_in as the MonitorPName drain path would.
+        sched.process_table_mut().bind_inbound_dist_name_monitor(
+            "watcher@host".to_owned(),
+            ref_.clone(),
+            target.clone(),
+        );
         sched
             .process_table_mut()
             .get_mut(&target)
@@ -5106,20 +5111,36 @@ mod tests {
             .rare_mut()
             .monitors_in
             .insert(ref_.clone(), watcher);
+        assert!(sched.process_table_mut().unregister_name(&name_idx));
+        sched
+            .process_table_mut()
+            .register_name(name_idx, replacement.clone())
+            .unwrap();
 
         sched.apply_dist_events(vec![DistEvent::DemonitorPName {
             name: "mon_target".to_string(),
             ref_: DreamRef::new(ref_.clone()),
         }]);
 
-        assert!(
-            !sched
+        let signal = sched
+            .process_table_mut()
+            .get_mut(&target)
+            .unwrap()
+            .next_signal()
+            .expect("original target receives the demonitor signal");
+        assert!(matches!(
+            signal,
+            dreamvm_process::Signal::Demonitor { ref_id } if ref_id == ref_
+        ));
+        assert_eq!(
+            sched
                 .process_table()
-                .get(&target)
+                .get(&replacement)
                 .unwrap()
-                .rare_opt()
-                .is_some_and(|r| r.monitors_in.contains_key(&ref_)),
-            "DemonitorPName must remove the name-resolved monitors_in entry"
+                .inbox
+                .signal_len(),
+            0,
+            "replacement owner must not receive the old monitor's demonitor"
         );
     }
 
@@ -5216,7 +5237,7 @@ mod tests {
         sched.apply_dist_events(vec![DistEvent::MonitorPExit {
             to: DreamPid::new(watcher_pid.clone()),
             ref_: DreamRef::new(ref_),
-            from: DreamPid::new(watched),
+            from: dreamvm_resources::DistMonitorObject::Pid(DreamPid::new(watched)),
             reason,
         }]);
 
@@ -5252,7 +5273,7 @@ mod tests {
         sched.apply_dist_events(vec![DistEvent::MonitorPExit {
             to: DreamPid::new(dead),
             ref_: DreamRef::new(ref_),
-            from: DreamPid::new(watched),
+            from: dreamvm_resources::DistMonitorObject::Pid(DreamPid::new(watched)),
             reason,
         }]);
 
@@ -6294,7 +6315,7 @@ mod tests {
             local_monitors: vec![(
                 DreamPid::new(watcher.clone()),
                 DreamRef::new(monitor_ref.clone()),
-                DreamPid::new(remote.clone()),
+                dreamvm_resources::DistMonitorObject::Pid(DreamPid::new(remote.clone())),
             )],
         }]);
 

@@ -46,7 +46,8 @@ use crate::dist_out_queue::DistOutQueue;
 use crate::error::DistError;
 use crate::local_identity::LocalNodeIdentity;
 use crate::router::{
-    RouteOutcome, apply_events_to_table, collect_dist_events, normalize_inbound_pid, route_message,
+    RouteOutcome, apply_events_to_table, collect_dist_events, normalize_inbound_pid,
+    normalize_inbound_ref, route_message,
 };
 use crate::term_conv::dream_to_etf;
 use crate::tls_config::DistTlsConfig;
@@ -577,9 +578,31 @@ impl PeerConnection {
                                 self.dist_monitors.insert(ref_.clone(), key, from.clone());
                             }
                         }
+                        DistMessage::MonitorP {
+                            from,
+                            to: MonitorTarget::Name(name),
+                            ref_,
+                        } => {
+                            // Reserve the ref immediately. The scheduler binds
+                            // it to the process selected by the authoritative
+                            // name lookup after it applies MonitorPName.
+                            self.dist_monitors.insert_named(
+                                ref_.clone(),
+                                name.clone(),
+                                from.clone(),
+                            );
+                        }
                         DistMessage::DemonitorP { ref_, .. } => {
                             // Removal: strip unconditionally (idempotent).
                             self.dist_monitors.remove(ref_);
+                        }
+                        DistMessage::MonitorPExit { ref_, .. }
+                        | DistMessage::PayloadMonitorPExit { ref_, .. } => {
+                            // A DOWN is one-shot. Retire the local-origin
+                            // connection record as soon as the decoded frame is
+                            // accepted, before it reaches the scheduler.
+                            self.local_monitors
+                                .remove(&normalize_inbound_ref(ref_.clone(), self.local_creation));
                         }
                         _ => {}
                     }
@@ -654,6 +677,13 @@ impl PeerConnection {
                             self.dist_monitors.insert(spawn_ref, child, remote_watcher);
                         }
 
+                        // Name lookup happened in apply_events_to_table. Bind
+                        // the reserved ref to that exact process now; demonitor
+                        // must not repeat the name lookup after a re-registration.
+                        for (_, ref_, target) in outcome.name_monitor_binds {
+                            self.dist_monitors.bind_named(&ref_, target);
+                        }
+
                         // Flush any wire-level replies (UNLINK_ID_ACK, noproc
                         // MONITOR_P_EXIT) back to the peer.
                         //
@@ -663,6 +693,13 @@ impl PeerConnection {
                         // monitored), which already carry DREAM's registered node as
                         // the peer observed them on the inbound frame.
                         for reply in outcome.replies {
+                            if let DistMessage::MonitorPExit { ref_, .. }
+                            | DistMessage::PayloadMonitorPExit { ref_, .. } = &reply
+                            {
+                                // The optimistic inbound monitor reservation is
+                                // finished by an immediate noproc reply.
+                                self.dist_monitors.remove(ref_);
+                            }
                             self.conn.send(reply).await?;
                         }
                     } else {
@@ -824,9 +861,25 @@ impl PeerConnection {
                                 self.dist_monitors.insert(ref_.clone(), key, from.clone());
                             }
                         }
+                        DistMessage::MonitorP {
+                            from,
+                            to: MonitorTarget::Name(name),
+                            ref_,
+                        } => {
+                            self.dist_monitors.insert_named(
+                                ref_.clone(),
+                                name.clone(),
+                                from.clone(),
+                            );
+                        }
                         DistMessage::DemonitorP { ref_, .. } => {
                             // Removal is idempotent; strip unconditionally.
                             self.dist_monitors.remove(ref_);
+                        }
+                        DistMessage::MonitorPExit { ref_, .. }
+                        | DistMessage::PayloadMonitorPExit { ref_, .. } => {
+                            self.local_monitors
+                                .remove(&normalize_inbound_ref(ref_.clone(), self.local_creation));
                         }
                         _ => {}
                     }
@@ -1029,17 +1082,24 @@ impl PeerConnection {
             .await?;
         // Record after successful send so a send failure leaves no stale entry.
         match watched_name {
-            Some(name) => self.local_monitors.insert_named(
-                ref_,
-                watcher.clone(),
-                target.clone(),
-                name.clone(),
-            ),
+            Some(name) => self
+                .local_monitors
+                .insert_named(ref_, watcher.clone(), name.clone()),
             None => self
                 .local_monitors
                 .insert(ref_, watcher.clone(), target.clone()),
         }
         Ok(())
+    }
+
+    /// Bind an inbound registered-name monitor to the process selected when
+    /// the scheduler applied the corresponding `MONITOR_P` event.
+    ///
+    /// Returns `false` when a same-window `DEMONITOR_P` already removed the
+    /// reserved ref. In that case the scheduler-side monitor is cancelled by
+    /// its ordered demonitor event and the connection entry must stay absent.
+    pub fn bind_inbound_name_monitor(&mut self, ref_: &ErlRef, target: ErlPid) -> bool {
+        self.dist_monitors.bind_named(ref_, target)
     }
 
     /// Send `DOP_DEMONITOR_P` to the peer and remove the local-origin entry.

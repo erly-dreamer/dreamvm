@@ -360,7 +360,11 @@ fn monitor_down_cascade_reaches_sibling_scheduler_watcher() {
     let signal_present = p_proc.inbox.signal_iter().any(|s| {
         matches!(
             s,
-            Signal::Down { ref_id, pid, .. }
+            Signal::Down {
+                ref_id,
+                object: dreamvm_process::MonitorObject::Pid(pid),
+                ..
+            }
                 if ref_id == &mref && pid.inner() == &q
         )
     });

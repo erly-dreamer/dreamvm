@@ -106,8 +106,9 @@ use dreamvm_distribution::{
 use dreamvm_host_runtime::{PgHostHandle, PgOutboundEvents};
 use dreamvm_process::signal_queue::Signal;
 use dreamvm_process::{ExitReason, MonitorNodesOpts, NodeTypeOpt, ProcessTable};
-use dreamvm_resources::{DistEvent, DistInboxNodeDownCause, DistInboxSender};
+use dreamvm_resources::{DistEvent, DistInboxNodeDownCause, DistInboxSender, DistMonitorObject};
 use dreamvm_term::{Pid as DreamPid, Term};
+use erly_erldist_tokio::MonitorTarget;
 use erly_symbols::{NodeName, Pid as ErlPid, Ref as ErlRef};
 use futures_util::future::join_all;
 
@@ -243,7 +244,7 @@ struct PendingRestartFanout {
     /// `(local_pid, remote_pid)` pairs from the old connection's `dist_links`.
     link_pairs: Vec<(ErlPid, ErlPid)>,
     /// `(watcher, ref_, target)` triples from the old connection's `local_monitors`.
-    local_monitors: Vec<(ErlPid, ErlRef, ErlPid)>,
+    local_monitors: Vec<(ErlPid, ErlRef, MonitorTarget)>,
 }
 
 /// Monotonic counter for `connection_id` tracking.
@@ -2250,6 +2251,24 @@ impl DreamNode {
         }
     }
 
+    /// Bind a reserved inbound registered-name monitor to the process selected
+    /// by the scheduler's name lookup.
+    ///
+    /// The connection reserves the ref while decoding `DOP_MONITOR_P`; this
+    /// second phase supplies the process identity without making the wire layer
+    /// depend on the process registry. A missing ref means a same-window
+    /// demonitor already retired it.
+    pub fn bind_inbound_name_monitor(
+        &mut self,
+        peer_node: &str,
+        ref_: &ErlRef,
+        target: ErlPid,
+    ) -> bool {
+        self.pool
+            .get_mut(peer_node)
+            .is_some_and(|peer| peer.conn.bind_inbound_name_monitor(ref_, target))
+    }
+
     /// Send `DOP_DEMONITOR_P` to the peer owning `target_node` and remove the
     /// local-origin monitor from the connection's `local_monitors` table.
     ///
@@ -3403,7 +3422,14 @@ impl DreamNode {
                         (
                             DreamPid::new(watcher),
                             DreamRef::new(ref_),
-                            DreamPid::new(target),
+                            match target {
+                                MonitorTarget::Pid(pid) => {
+                                    DistMonitorObject::Pid(DreamPid::new(pid))
+                                }
+                                MonitorTarget::Name(name) => {
+                                    DistMonitorObject::Name(name.as_str().to_owned())
+                                }
+                            },
                         )
                     })
                     .collect(),
@@ -3708,7 +3734,12 @@ impl DreamNode {
                     (
                         DreamPid::new(watcher),
                         DreamRef::new(ref_),
-                        DreamPid::new(target),
+                        match target {
+                            MonitorTarget::Pid(pid) => DistMonitorObject::Pid(DreamPid::new(pid)),
+                            MonitorTarget::Name(name) => {
+                                DistMonitorObject::Name(name.as_str().to_owned())
+                            }
+                        },
                     )
                 })
                 .collect(),
@@ -4047,7 +4078,7 @@ mod tests {
             &pid,
             Signal::Down {
                 ref_id: ref_id.clone(),
-                pid: monitored,
+                object: dreamvm_process::MonitorObject::Pid(monitored),
                 reason: dreamvm_term::Term::nil(),
             },
             &mut pt,
@@ -4690,7 +4721,7 @@ mod tests {
             &watcher,
             Signal::Down {
                 ref_id: ref_id.clone(),
-                pid: remote_target.clone(),
+                object: dreamvm_process::MonitorObject::Pid(remote_target.clone()),
                 reason: dreamvm_term::Term::nil(),
             },
             &mut pt,
@@ -4699,7 +4730,9 @@ mod tests {
         let proc = pt.get_mut(&watcher).unwrap();
         match proc.next_signal().unwrap() {
             Signal::Down {
-                ref_id: r, pid: p, ..
+                ref_id: r,
+                object: dreamvm_process::MonitorObject::Pid(p),
+                ..
             } => {
                 assert_eq!(r, ref_id, "DOWN ref must match the monitor ref");
                 assert_eq!(p, remote_target, "DOWN pid must be the remote target");
@@ -4765,7 +4798,10 @@ mod tests {
             &watcher,
             Signal::Down {
                 ref_id: ref_id.clone(),
-                pid: dream_pid(remote_target.node().as_str(), remote_target.id()),
+                object: dreamvm_process::MonitorObject::Pid(dream_pid(
+                    remote_target.node().as_str(),
+                    remote_target.id(),
+                )),
                 reason: dreamvm_term::Term::atom_indexed(noconnection_idx),
             },
             &mut pt,
@@ -5041,7 +5077,18 @@ mod tests {
                             (
                                 DreamPid::new(w),
                                 dreamvm_term::Ref::new(r),
-                                DreamPid::new(t),
+                                match t {
+                                    erly_erldist_tokio::MonitorTarget::Pid(pid) => {
+                                        dreamvm_resources::DistMonitorObject::Pid(DreamPid::new(
+                                            pid,
+                                        ))
+                                    }
+                                    erly_erldist_tokio::MonitorTarget::Name(name) => {
+                                        dreamvm_resources::DistMonitorObject::Name(
+                                            name.as_str().to_owned(),
+                                        )
+                                    }
+                                },
                             )
                         })
                         .collect(),

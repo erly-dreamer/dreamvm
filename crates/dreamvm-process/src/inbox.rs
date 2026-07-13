@@ -1770,7 +1770,7 @@ mod tests {
         let mut ib = Inbox::new();
         ib.push_signal(Signal::Down {
             ref_id: r.clone(),
-            pid: make_pid(),
+            object: crate::MonitorObject::Pid(make_pid()),
             reason: Term::nil(),
         });
         assert_eq!(ib.signal_len(), 1);
@@ -1807,7 +1807,7 @@ mod tests {
         check(&ib, 2);
         ib.push_signal(Signal::Down {
             ref_id: down_ref.clone(),
-            pid: make_pid(),
+            object: crate::MonitorObject::Pid(make_pid()),
             reason: Term::nil(),
         });
         check(&ib, 3);

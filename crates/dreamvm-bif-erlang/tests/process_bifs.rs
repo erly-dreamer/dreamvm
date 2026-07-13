@@ -1418,7 +1418,11 @@ fn spawn_monitor_3_child_exit_delivers_down_with_returned_ref() {
         .next_signal()
         .expect("caller must have a queued DOWN signal after child exit");
     match down {
-        Signal::Down { ref_id, pid, .. } => {
+        Signal::Down {
+            ref_id,
+            object: dreamvm_process::MonitorObject::Pid(pid),
+            ..
+        } => {
             assert_eq!(
                 ref_id, mref,
                 "DOWN must carry the ref returned by spawn_monitor/3"

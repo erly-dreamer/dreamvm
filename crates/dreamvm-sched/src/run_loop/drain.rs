@@ -13,7 +13,7 @@ use dreamvm_interp::{LatencyPolicy, ProcessImpl, SchedulingPolicy, process_has_l
 use dreamvm_ir::DreamModule;
 use dreamvm_node_substrate::{HostMonitorTarget, HostOp, SendDest, SpawnReplyResponse};
 use dreamvm_port::PortMessage;
-use dreamvm_process::signal_queue::{Signal, down_message};
+use dreamvm_process::signal_queue::{MonitorObject, Signal};
 use dreamvm_process::{
     DistSendTarget, ExitReason, FiberCallTarget, FiberDeliver, FiberPark, MailboxAwaitResolution,
     MailboxAwaitState, MonitorRef, MsgToken, PendingDistDemonitor, PendingDistMonitor,
@@ -21,7 +21,7 @@ use dreamvm_process::{
     SpawnOpts,
 };
 use dreamvm_resources::cross_sched::CrossSchedSignal;
-use dreamvm_resources::{DistEvent, socket_delivery};
+use dreamvm_resources::{DistEvent, DistMonitorObject, socket_delivery};
 use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
 use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 
@@ -1100,7 +1100,7 @@ impl Scheduler {
                         if let Some(proc) = self.table.get_mut(&wkey) {
                             proc.push_signal(Signal::Down {
                                 ref_id: mref.into_inner(),
-                                pid: target,
+                                object: MonitorObject::Pid(target),
                                 reason: noproc,
                             });
                             self.table.pending_wakeups.push(wkey);
@@ -1127,7 +1127,7 @@ impl Scheduler {
                 if let Some(proc) = self.table.get_mut(&key) {
                     proc.push_signal(Signal::Down {
                         ref_id: mref.into_inner(),
-                        pid: watched,
+                        object: MonitorObject::Pid(watched),
                         reason,
                     });
                     self.table.pending_wakeups.push(key);
@@ -2201,7 +2201,7 @@ impl Scheduler {
             match signal {
                 Signal::Down {
                     ref_id,
-                    pid: watched,
+                    object,
                     reason,
                 } => {
                     // Deliver only while the monitor is still live (interp B1):
@@ -2215,10 +2215,23 @@ impl Scheduler {
                         })
                         .unwrap_or(false);
                     if still_subscribed {
-                        let msg = down_message(&ref_id, &watched, reason, &at);
+                        let msg = dreamvm_process::signal_queue::down_message_with_object(
+                            &ref_id,
+                            object.into_term(),
+                            reason,
+                            &at,
+                        );
+                        let mut deactivate_alias = false;
                         if let Some(proc) = self.table.get_mut(pid) {
                             proc.push_with_token(msg.clone(), None);
-                            proc.rare_mut().monitors_out.remove(&ref_id);
+                            let rare = proc.rare_mut();
+                            rare.monitors_out.remove(&ref_id);
+                            rare.name_monitors_out.remove(&ref_id);
+                            rare.priority_monitors_out.remove(&ref_id);
+                            deactivate_alias = rare.alias_monitors_out.remove(&ref_id);
+                        }
+                        if deactivate_alias {
+                            self.table.remove_alias(&ref_id);
                         }
                         self.table.trace_message_enqueued(pid, &msg);
                     }
@@ -3651,24 +3664,20 @@ impl Scheduler {
                     }
                 }
 
-                // DemonitorPName -- DOP_DEMONITOR_P targeting a registered name.
-                // Resolve the name; remove the matching `monitors_in` entry on
-                // the named process. Unresolved name is a no-op.
-                //
-                // OTP: dist.c:2440-2456 (`is_atom(watched)` branch -- look up
-                // the name-keyed monitor by ref and delete it).
-                DistEvent::DemonitorPName { name, ref_ } => {
-                    let Some(name_idx) = self.env.atom_table.by_name(&name) else {
-                        continue; // name never interned: cannot be registered
-                    };
-                    let Some(dreamvm_process::RegName::Pid(target)) =
-                        self.table.whereis_name(&name_idx)
+                // OTP's inbound registered-name monitor is keyed by ref and
+                // remains attached to the process selected at monitor time.
+                DistEvent::DemonitorPName { name: _, ref_ } => {
+                    let Some(target) = self
+                        .table
+                        .cancel_inbound_dist_name_monitor(ref_.inner())
                     else {
-                        continue; // unregistered name or port target: no-op
+                        continue;
                     };
                     if let Some(proc) = self.table.get_mut(&target) {
-                        proc.rare_opt_mut()
-                            .map(|r| r.monitors_in.remove(ref_.inner()));
+                        proc.push_signal(Signal::Demonitor {
+                            ref_id: ref_.into_inner(),
+                        });
+                        self.table.pending_wakeups.push(target);
                     }
                 }
 
@@ -3681,11 +3690,22 @@ impl Scheduler {
                     // Already stripped at collect time; unwrap wrapper only.
                     let key = to.clone().into_inner();
                     if let Some(proc) = self.table.get_mut(&key) {
-                        // `Signal::Down.ref_id` is `erly_symbols::Ref`;
-                        // `.pid` is `dreamvm_term::Pid`.
+                        let object = match from {
+                            DistMonitorObject::Pid(pid) => MonitorObject::Pid(pid),
+                            DistMonitorObject::Name(_) => {
+                                let Some((name, node)) = proc
+                                    .rare_opt()
+                                    .and_then(|rare| rare.name_monitors_out.get(ref_.inner()))
+                                    .cloned()
+                                else {
+                                    continue;
+                                };
+                                MonitorObject::Name { name, node }
+                            }
+                        };
                         let signal = Signal::Down {
                             ref_id: ref_.into_inner(),
-                            pid: from,
+                            object,
                             reason,
                         };
                         proc.push_signal(signal);
@@ -3788,13 +3808,19 @@ impl Scheduler {
                     };
                     match target_pid_opt {
                         Some(target) => {
+                            let peer_node = by.inner().node().as_str().to_owned();
                             let signal = Signal::Monitor {
                                 ref_id: ref_.clone().into_inner(),
                                 by,
                             };
                             if let Some(proc) = self.table.get_mut(&target) {
                                 proc.push_signal(signal);
-                                self.table.pending_wakeups.push(target);
+                                self.table.pending_wakeups.push(target.clone());
+                                self.table.bind_inbound_dist_name_monitor(
+                                    peer_node,
+                                    ref_.inner().clone(),
+                                    target,
+                                );
                             } else {
                                 // Name resolved but process gone: noproc.
                                 self.io.pending_dist_replies.push(noproc_reply(target));

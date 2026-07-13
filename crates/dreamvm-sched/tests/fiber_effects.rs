@@ -447,6 +447,75 @@ fn fiber_remote_registered_call_timeout_cancels_both_unflushed_halves() {
 }
 
 #[test]
+fn fiber_remote_registered_call_timeout_after_flush_keeps_name_demonitor() {
+    let (mut sched, sibling_mod) = build_fiber_sched();
+    let _distributed = DistributedVmGuard::install(&sched, "peer@host");
+    let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
+    let service = erly_symbols::Atom::known("worker");
+    let remote_node = erly_symbols::Atom::known("peer@host");
+    let destination = (service.clone(), remote_node);
+
+    let fiber_pid = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("remote-registered-timeout-flushed"), move |fib| {
+            assert!(matches!(
+                fib.call(destination, Ping { seq: 10 }, Deadline::ms(0)),
+                Err(CallError::Timeout)
+            ));
+            // Stay alive so monitor cleanup can be inspected independently of
+            // the watcher-exit path.
+            let _ = fib.recv::<u32>();
+            Ok(normal_result_term())
+        })
+        .expect("stack alloc"),
+    );
+
+    for _ in 0..20_000 {
+        let _ = sched.run_one();
+        if !sched.process_table().pending_dist_monitors.is_empty() {
+            break;
+        }
+    }
+    let monitor = sched
+        .process_table_mut()
+        .take_pending_dist_monitors()
+        .pop()
+        .expect("registered-name monitor reached the distribution flush");
+    assert_eq!(
+        sched.process_table_mut().take_pending_dist_sends().len(),
+        1,
+        "the request was flushed with its monitor"
+    );
+
+    for _ in 0..20_000 {
+        let _ = sched.run_one();
+        if sched
+            .process_table()
+            .get(&fiber_pid)
+            .is_some_and(|process| {
+                matches!(
+                    process.fiber_park(),
+                    Some(dreamvm_process::FiberPark::RecvAny { .. })
+                )
+            })
+        {
+            break;
+        }
+    }
+    let demonitors = sched.process_table_mut().take_pending_dist_demonitors();
+    assert_eq!(demonitors.len(), 1);
+    assert_eq!(demonitors[0].ref_, monitor.ref_);
+    assert_eq!(
+        demonitors[0]
+            .watched_name
+            .as_ref()
+            .map(|name| name.as_str()),
+        Some(service.as_str()),
+        "timeout after the queue flush must demonitor the original name target"
+    );
+}
+
+#[test]
 fn fiber_remote_registered_call_matches_name_target_down() {
     let (mut sched, sibling_mod) = build_fiber_sched();
     let _distributed = DistributedVmGuard::install(&sched, "peer@host");

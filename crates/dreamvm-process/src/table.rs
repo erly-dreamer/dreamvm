@@ -700,6 +700,24 @@ impl PendingDistMonitor {
     }
 }
 
+/// One inbound registered-name monitor whose wire record is waiting for the
+/// scheduler's authoritative name lookup.
+///
+/// The distribution connection reserves the reference as soon as it decodes
+/// `DOP_MONITOR_P`. Once the scheduler resolves the name, the daemon binds that
+/// record to the process which owned the name at monitor time. This mirrors
+/// OTP's ref-keyed `orig_name_monitors`: a later demonitor must detach from the
+/// original process even if the name has since been registered elsewhere.
+#[derive(Debug, Clone)]
+pub struct PendingDistNameMonitorBind {
+    /// Peer connection which owns the inbound monitor.
+    pub peer_node: String,
+    /// Monitor reference reserved on that connection.
+    pub ref_: ErlRef,
+    /// Process selected by the registered-name lookup at monitor time.
+    pub target: ErlPid,
+}
+
 /// Normalize an inbound `{io_reply, ReplyAs, _}` ref back to the creation-0 mint
 /// shape so it matches a [`ProcessTable::send_with_token`] `io_reply_waiters`
 /// key.
@@ -1456,6 +1474,14 @@ pub struct ProcessTable {
     /// with reason `noconnection` to the watcher.
     pub pending_dist_monitors: Vec<PendingDistMonitor>,
 
+    /// Resolved inbound name monitors waiting to be bound into their peer
+    /// connection records. Drained before local-exit fanout each daemon turn.
+    pub pending_dist_name_monitor_binds: Vec<PendingDistNameMonitorBind>,
+
+    /// Original process selected by each inbound registered-name monitor.
+    /// `DOP_DEMONITOR_P` is ref-keyed in OTP and must not repeat `whereis`.
+    dist_name_monitor_targets: HashMap<ErlRef, ErlPid>,
+
     /// Pending outbound `DOP_DEMONITOR_P` requests accumulated by
     /// `erlang:demonitor/{1,2}` when the monitor's target is a remote
     /// pid. Mirrors `pending_dist_monitors`.
@@ -1802,6 +1828,8 @@ impl ProcessTable {
             pending_self_signal_drain: false,
             pending_dist_sends: Vec::new(),
             pending_dist_monitors: Vec::new(),
+            pending_dist_name_monitor_binds: Vec::new(),
+            dist_name_monitor_targets: HashMap::new(),
             pending_dist_demonitors: Vec::new(),
             pending_dist_links: Vec::new(),
             pending_dist_exits: Vec::new(),
@@ -1886,6 +1914,8 @@ impl ProcessTable {
             pending_self_signal_drain: false,
             pending_dist_sends: Vec::new(),
             pending_dist_monitors: Vec::new(),
+            pending_dist_name_monitor_binds: Vec::new(),
+            dist_name_monitor_targets: HashMap::new(),
             pending_dist_demonitors: Vec::new(),
             pending_dist_links: Vec::new(),
             pending_dist_exits: Vec::new(),
@@ -2219,6 +2249,46 @@ impl ProcessTable {
     /// `local_monitors` table for later DOWN delivery.
     pub fn take_pending_dist_monitors(&mut self) -> Vec<PendingDistMonitor> {
         std::mem::take(&mut self.pending_dist_monitors)
+    }
+
+    /// Remember which process an inbound registered-name monitor selected and
+    /// queue the corresponding connection-table bind.
+    pub fn bind_inbound_dist_name_monitor(
+        &mut self,
+        peer_node: String,
+        ref_: ErlRef,
+        target: ErlPid,
+    ) {
+        self.remember_inbound_dist_name_monitor(ref_.clone(), target.clone());
+        self.pending_dist_name_monitor_binds
+            .push(PendingDistNameMonitorBind {
+                peer_node,
+                ref_,
+                target,
+            });
+    }
+
+    /// Remember which process an inbound registered-name monitor selected.
+    ///
+    /// Compatibility routing uses this form because its caller owns the peer
+    /// connection and can bind the connection table directly. Scheduler-side
+    /// routing uses [`Self::bind_inbound_dist_name_monitor`] to queue that
+    /// second step for the daemon.
+    pub fn remember_inbound_dist_name_monitor(&mut self, ref_: ErlRef, target: ErlPid) {
+        self.dist_name_monitor_targets.insert(ref_, target);
+    }
+
+    /// Return the process originally selected by a registered-name monitor.
+    ///
+    /// This consumes the binding because an inbound demonitor retires the
+    /// monitor regardless of whether the name still exists or who owns it now.
+    pub fn cancel_inbound_dist_name_monitor(&mut self, ref_: &ErlRef) -> Option<ErlPid> {
+        self.dist_name_monitor_targets.remove(ref_)
+    }
+
+    /// Drain resolved inbound registered-name monitor bindings for the daemon.
+    pub fn take_pending_dist_name_monitor_binds(&mut self) -> Vec<PendingDistNameMonitorBind> {
+        std::mem::take(&mut self.pending_dist_name_monitor_binds)
     }
 
     /// Cancel a distributed gen_call that has not reached the daemon yet.
@@ -3484,7 +3554,7 @@ impl ProcessTable {
                 ..
             } => producer.stage_signal(Signal::Down {
                 ref_id: mref.into_inner(),
-                pid: watched,
+                object: crate::MonitorObject::Pid(watched),
                 reason,
             }),
             CrossSchedSignal::GroupLeader { group_leader, .. } => {
@@ -3527,7 +3597,7 @@ impl ProcessTable {
             Term::atom_indexed(self.atom_table().intern("noproc").expect("atom table cap"));
         producer.stage_signal(Signal::Down {
             ref_id: mref.into_inner(),
-            pid: watched,
+            object: crate::MonitorObject::Pid(watched),
             reason: noproc,
         });
         self.post_wake(outbox, watcher_home, watcher);
@@ -5828,6 +5898,12 @@ impl ProcessTable {
             )
         };
 
+        // The selected process is gone, so no later DEMONITOR_P should target
+        // it through the scheduler-side ref binding. The connection table owns
+        // the reverse MONITOR_P_EXIT and retires its corresponding entries.
+        self.dist_name_monitor_targets
+            .retain(|_, target| target != pid);
+
         // Symmetric cleanup of monitors_out: the dying process was the
         // watcher; each target's monitors_in still references this
         // about-to-die pid. Drop those entries now so a later exit on the
@@ -6258,7 +6334,7 @@ impl ProcessTable {
             if let Some(observer_proc) = self.processes.get_mut(observer_pid) {
                 observer_proc.push_signal(Signal::Down {
                     ref_id: monitor_ref.clone(),
-                    pid: exit_pid_term.clone(),
+                    object: crate::MonitorObject::Pid(exit_pid_term.clone()),
                     reason: reason_term.clone(),
                 });
                 // Re-enqueue Waiting observers: they are parked at a receive

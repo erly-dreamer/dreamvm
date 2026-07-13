@@ -65,7 +65,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_etf::dream_to_etf;
 use dreamvm_mailbox::RecvResult;
 use dreamvm_node_substrate::DreamSubstrateTx;
-use dreamvm_process::signal_queue::{Signal, down_message};
+use dreamvm_process::signal_queue::{MonitorObject, Signal, down_message_with_object};
 use dreamvm_process::{ExitReason, ProcessStatus, RegName, SignalDispatch, SpawnOpts};
 use dreamvm_sched::Scheduler;
 use dreamvm_term::{AtomIndex, ReprView, Term as DreamTerm};
@@ -214,9 +214,9 @@ impl DreamConformance {
             } => self.apply_exit_signal(pid, from, reason, link_exit, normal_kills),
             Signal::Down {
                 ref_id,
-                pid: watched,
+                object,
                 reason,
-            } => self.apply_down_signal(pid, ref_id, watched, reason),
+            } => self.apply_down_signal(pid, ref_id, object, reason),
             Signal::Monitor { ref_id, by } => {
                 if let Some(p) = self.sched.process_table_mut().get_mut(pid) {
                     p.rare_mut().monitors_in.insert(ref_id, by.inner().clone());
@@ -297,7 +297,7 @@ impl DreamConformance {
         &mut self,
         pid: &ErlPid,
         ref_id: ErlRef,
-        watched: dreamvm_term::Pid,
+        object: MonitorObject,
         reason: DreamTerm,
     ) {
         let at = self.sched.arc_atom_table();
@@ -313,7 +313,7 @@ impl DreamConformance {
         if !still_subscribed {
             return;
         }
-        let msg = down_message(&ref_id, &watched, reason, &at);
+        let msg = down_message_with_object(&ref_id, object.into_term(), reason, &at);
         if let Some(proc) = self.sched.process_table_mut().get_mut(pid) {
             proc.push_with_token(msg, None);
             proc.rare_mut().monitors_out.remove(&ref_id);
@@ -321,11 +321,9 @@ impl DreamConformance {
         // The DOWN is now a mailbox message; `collect_mailbox_messages` folds it
         // into the sink as `Observed::Down` (classify recognizes the
         // `{'DOWN', Ref, process, Object, Reason}` shape). This arm handles the
-        // pid-target `Signal::Down` only -- a NAME-target monitor's DOWN
-        // (`{Name, node()}` object) is delivered directly as a mailbox message
-        // by the exit-walk (ADR 0015 C10), not as a `Signal::Down`, so it is
-        // folded by `collect_mailbox_messages` and classified by its object
-        // shape.
+        // Both pid and registered-name objects are carried explicitly by the
+        // signal producer, so classification observes the original monitor
+        // target without repeating a mutable name lookup.
         self.collect_mailbox_messages();
     }
 

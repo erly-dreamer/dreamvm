@@ -85,6 +85,38 @@ use erly_symbols::Ref as ErlRef;
 use crate::process::{MsgToken, SeqTraceToken};
 use crate::signals::ExitReason;
 
+/// The object reported in a process monitor's `DOWN` message.
+///
+/// A monitor placed directly on a pid reports that pid. A monitor placed on a
+/// registered name reports `{Name, Node}` even if the name is later
+/// unregistered or rebound to another process. Keeping this on the signal
+/// makes the monitor's creation-time identity explicit instead of asking the
+/// receiver to repeat a mutable name lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MonitorObject {
+    /// A monitor placed directly on a process pid.
+    Pid(Pid),
+    /// A monitor placed on a registered process name at a node.
+    Name {
+        /// Registered name from the original monitor target.
+        name: AtomIndex,
+        /// Node named by the original monitor target.
+        node: AtomIndex,
+    },
+}
+
+impl MonitorObject {
+    /// Convert the stored monitor object into its BEAM term shape.
+    pub fn into_term(self) -> Term {
+        match self {
+            Self::Pid(pid) => Term::pid(pid),
+            Self::Name { name, node } => {
+                Term::tuple2(Term::atom_indexed(name), Term::atom_indexed(node))
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // SystemTaskKind
 // ---------------------------------------------------------------------------
@@ -201,23 +233,21 @@ pub enum Signal {
 
     /// A monitor-down notification: the monitored process exited.
     ///
-    /// Always converts to `{'DOWN', Ref, process, Pid, Reason}` in the
+    /// Always converts to `{'DOWN', Ref, process, Object, Reason}` in the
     /// message mailbox regardless of `trap_exit`.
     ///
-    /// A monitor placed on a *registered name* delivers `{Name, node()}` as the
-    /// DOWN object rather than the pid (ADR 0015 C10 / C5 GAP 2). That case does
-    /// NOT travel through this signal: the exit-walk delivers the name-target
-    /// DOWN as a pre-built mailbox message directly (see
-    /// `ProcessTable::exit_process`'s name-monitor arm), because the name->object
-    /// resolution needs the registered name the signal does not carry. This
-    /// variant stays the pid-target shape, untouched.
+    /// A pid monitor carries [`MonitorObject::Pid`]. A registered-name monitor
+    /// carries [`MonitorObject::Name`], preserving `{Name, Node}` after the name
+    /// moves or the peer disconnects. The local exit walk still uses a direct
+    /// mailbox delivery for its local-name fast path; distributed name monitors
+    /// use this explicit object.
     ///
     /// OTP: `erl_proc_sig_queue.h:178` -- `ERTS_SIG_Q_OP_MONITOR_DOWN` (2).
     Down {
         /// The monitor reference originally issued by `monitor/2`.
         ref_id: ErlRef,
-        /// The PID of the process that exited (the monitored process).
-        pid: Pid,
+        /// The creation-time monitor object.
+        object: MonitorObject,
         /// The exit reason of the monitored process.
         reason: Term,
     },
@@ -737,7 +767,7 @@ mod tests {
             },
             Signal::Down {
                 ref_id: r.clone(),
-                pid: pid.clone(),
+                object: MonitorObject::Pid(pid.clone()),
                 reason: Term::nil(),
             },
             Signal::Monitor {

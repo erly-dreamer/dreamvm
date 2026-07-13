@@ -87,11 +87,12 @@ pub use process::{
     time_warp_mode_atom_name, trace_control_word,
 };
 pub use process_bif::{ProcessBifFn, ProcessBifRegistration};
-pub use signal_queue::{Signal, SystemTaskKind};
+pub use signal_queue::{MonitorObject, Signal, SystemTaskKind};
 pub use signals::{ExitDelivery, ExitReason, MonitorRef, SignalDispatch};
 pub use table::{
     DistExitTarget, DistSendTarget, DistSpawnOutcome, DistSpawnReplyState, FastSend, LocalPidKey,
     NameRegError, PendingDistDemonitor, PendingDistExit, PendingDistLink, PendingDistLinkExit,
-    PendingDistMonitor, PendingDistSend, PendingDistSpawnReply, PendingDistSpawnRequest,
-    PendingDistUnlink, ProcessSnapshot, ProcessTable, RegName, SendError, SpawnLimitError,
+    PendingDistMonitor, PendingDistNameMonitorBind, PendingDistSend, PendingDistSpawnReply,
+    PendingDistSpawnRequest, PendingDistUnlink, ProcessSnapshot, ProcessTable, RegName, SendError,
+    SpawnLimitError,
 };

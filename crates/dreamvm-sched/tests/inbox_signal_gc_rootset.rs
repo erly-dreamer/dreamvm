@@ -175,7 +175,7 @@ fn heap_message_and_signal_coexist_in_inbox_across_self_gc() {
         proc.push_with_token(msg_payload, None);
         proc.push_signal(Signal::Down {
             ref_id: down_ref,
-            pid: sender_pid(42),
+            object: dreamvm_process::MonitorObject::Pid(sender_pid(42)),
             reason: down_reason,
         });
     }

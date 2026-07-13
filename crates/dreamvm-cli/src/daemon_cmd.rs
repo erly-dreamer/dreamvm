@@ -8824,6 +8824,7 @@ async fn run_until_signal(
         // child runs; flushing the reply before the exit recovers that ordering.
         flush_pending_dist_spawn_requests(node, scheduler).await;
         flush_pending_dist_spawn_req_replies(node, scheduler).await;
+        flush_pending_dist_name_monitor_binds(node, scheduler);
         flush_pending_dist_link_exits(node, scheduler).await;
         flush_pending_dist_unlinks(node, scheduler).await;
         flush_pending_dist_noproc_replies(node, scheduler).await;
@@ -9385,6 +9386,7 @@ async fn serve_on_demand_dist_step(dist: &mut OnDemandDist, scheduler: &mut Sche
     flush_pending_dist_exits(node, scheduler).await;
     flush_pending_dist_spawn_requests(node, scheduler).await;
     flush_pending_dist_spawn_req_replies(node, scheduler).await;
+    flush_pending_dist_name_monitor_binds(node, scheduler);
     flush_pending_dist_link_exits(node, scheduler).await;
     flush_pending_dist_unlinks(node, scheduler).await;
     flush_pending_dist_noproc_replies(node, scheduler).await;
@@ -10214,6 +10216,17 @@ async fn flush_pending_dist_monitors(node: &mut DreamNode, scheduler: &mut Sched
             let mref = dreamvm_process::MonitorRef(entry.ref_.clone());
             table.demonitor(&entry.watcher, &entry.target, &mref, false);
         }
+    }
+}
+
+/// Bind inbound registered-name monitors after the scheduler has resolved the
+/// name and before local-exit fanout consults the connection monitor table.
+fn flush_pending_dist_name_monitor_binds(node: &mut DreamNode, scheduler: &mut Scheduler) {
+    let pending = scheduler
+        .process_table_mut()
+        .take_pending_dist_name_monitor_binds();
+    for entry in pending {
+        node.bind_inbound_name_monitor(&entry.peer_node, &entry.ref_, entry.target);
     }
 }
 

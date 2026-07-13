@@ -86,8 +86,8 @@ use dreamvm_bif_erlang::PROCESS_BIF_REGISTRY;
 use dreamvm_distribution::{DistTlsConfig, apply_events_to_table};
 use dreamvm_node::DreamNode;
 use dreamvm_process::{
-    ExitReason, MonitorRef, PendingDistMonitor, PidGenerator, ProcessTable, SpawnOpts,
-    signal_queue::Signal,
+    ExitReason, MonitorObject, MonitorRef, PendingDistMonitor, PidGenerator, ProcessTable,
+    SpawnOpts, signal_queue::Signal,
 };
 use dreamvm_resources::{DistEvent, DistInbox, DistInboxNodeDownCause};
 use dreamvm_term::{Pid as DvmPid, ReprView, Term};
@@ -190,6 +190,17 @@ impl MonitorNode {
             .unwrap_or(0)
     }
 
+    /// Apply every decoded distribution event and complete the second phase of
+    /// inbound registered-name monitor setup.
+    fn apply_received(&mut self) {
+        let outcome =
+            apply_events_to_table(self.dist_rx.drain(), &mut self.proc_table, &self.atoms);
+        for (peer_node, ref_, target) in outcome.name_monitor_binds {
+            self.node
+                .bind_inbound_name_monitor(&peer_node, &ref_, target);
+        }
+    }
+
     /// Poll the peer pool until `pred` returns `true` or `max_iters` is
     /// exhausted, sleeping a short interval between iterations.
     async fn poll_until<F>(&mut self, max_iters: usize, mut pred: F) -> bool
@@ -198,7 +209,7 @@ impl MonitorNode {
     {
         for _ in 0..max_iters {
             let _ = self.node.poll_all(&self.dist_tx).await;
-            apply_events_to_table(self.dist_rx.drain(), &mut self.proc_table, &self.atoms);
+            self.apply_received();
             if pred(self) {
                 return true;
             }
@@ -243,6 +254,61 @@ async fn link(dialer: &mut MonitorNode, target: &mut MonitorNode) {
 fn make_ref(node_name: &str, serial: u32) -> erly_symbols::Ref {
     let na: Atom = node_name.parse().expect("valid node name atom");
     erly_symbols::Ref::new(na, 0, &[serial]).expect("valid ref")
+}
+
+/// Record the origin half of a registered-name monitor and put its MONITOR_P
+/// frame on the real distribution connection.
+async fn send_name_monitor(
+    origin: &mut MonitorNode,
+    remote_node: &str,
+    watcher: &ErlPid,
+    name: &str,
+    ref_: erly_symbols::Ref,
+) -> ErlPid {
+    let remote_atom: Atom = remote_node.parse().expect("valid remote node atom");
+    let watched_name: Atom = name.parse().expect("valid registered name atom");
+    let placeholder = ErlPid::new(remote_atom, 0, 0, 0);
+    let name_idx = origin.atoms.intern(name).expect("intern monitor name");
+    let node_idx = origin
+        .atoms
+        .intern(remote_node)
+        .expect("intern monitor node");
+    let watcher_proc = origin
+        .proc_table
+        .get_mut(watcher)
+        .expect("watcher process exists");
+    let rare = watcher_proc.rare_mut();
+    rare.monitors_out.insert(ref_.clone(), placeholder.clone());
+    rare.name_monitors_out
+        .insert(ref_.clone(), (name_idx, node_idx));
+
+    assert!(
+        origin
+            .node
+            .send_monitor_p_named(
+                remote_node,
+                watcher,
+                &placeholder,
+                ref_,
+                Some(&watched_name),
+            )
+            .await
+            .expect("name MONITOR_P send must succeed"),
+        "peer must be connected"
+    );
+    placeholder
+}
+
+fn assert_name_object(node: &MonitorNode, object: &MonitorObject, name: &str, peer: &str) {
+    let MonitorObject::Name {
+        name: name_idx,
+        node: node_idx,
+    } = object
+    else {
+        panic!("expected registered-name monitor object, got {object:?}");
+    };
+    assert_eq!(node.atoms.by_index(name_idx.clone()).as_deref(), Some(name));
+    assert_eq!(node.atoms.by_index(node_idx.clone()).as_deref(), Some(peer));
 }
 
 // ---------------------------------------------------------------------------
@@ -1276,4 +1342,243 @@ async fn pending_dist_monitor_reconnect_race_no_phantom() {
         n2.node.disconnect(&peer).await;
     }
     n2.node.stop_listening();
+}
+
+/// Registered-name monitors retain the name object and bind cancellation to
+/// the process selected at monitor time.
+///
+/// This runs each edge through the TLS distribution decoder, connection
+/// bookkeeping, inbox router, and process-table apply path. It covers absent
+/// names, target exit, unregister/re-register before demonitor, watcher exit,
+/// and nodedown. The last nodedown also proves earlier MONITOR_P_EXIT frames
+/// retired their local connection records: they must not fire twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn registered_name_monitor_lifecycle_is_ref_owned() {
+    if !epmd_available() {
+        return;
+    }
+    let Some(epmd) = EpmdGuard::start() else {
+        eprintln!("SKIP: could not start a private epmd");
+        return;
+    };
+    let epmd_addr: SocketAddr = epmd.address().parse().expect("epmd addr parses");
+    let pki = ClusterPki::generate("monitor-name-lifecycle", NODE_NAMES.len());
+    let (c0, k0, ca) = leaf_paths(&pki, 0);
+    let mut n1 = MonitorNode::start(NODE_NAMES[0], epmd_addr, c0, k0, ca).await;
+    let (c1, k1, _) = leaf_paths(&pki, 1);
+    let mut n2 = MonitorNode::start(NODE_NAMES[1], epmd_addr, c1, k1, ca).await;
+    link(&mut n1, &mut n2).await;
+
+    // An absent name returns noproc with the original {Name, Node} object.
+    let absent_watcher = n1.spawn();
+    let absent_ref = make_ref(NODE_NAMES[0], 101);
+    let absent_placeholder = send_name_monitor(
+        &mut n1,
+        NODE_NAMES[1],
+        &absent_watcher,
+        "missing_worker",
+        absent_ref.clone(),
+    )
+    .await;
+    for _ in 0..10 {
+        let _ = n2.node.poll_all(&n2.dist_tx).await;
+        n2.apply_received();
+    }
+    assert!(
+        n2.node
+            .send_monitor_p_exit_noproc(
+                NODE_NAMES[0],
+                &absent_placeholder,
+                &absent_watcher,
+                &absent_ref,
+                Some("missing_worker"),
+            )
+            .await
+            .expect("name noproc reply must send")
+    );
+    let mut absent_down = None;
+    assert!(
+        n1.poll_until(100, |node| {
+            absent_down = node.take_down_signal(&absent_watcher);
+            absent_down.is_some()
+        })
+        .await
+    );
+    let Signal::Down { object, reason, .. } = absent_down.unwrap() else {
+        unreachable!()
+    };
+    assert_name_object(&n1, &object, "missing_worker", NODE_NAMES[1]);
+    assert!(matches!(reason.view(), ReprView::Atom(a) if a.atom().as_str() == "noproc"));
+
+    // A live target exit echoes the name on MONITOR_P_EXIT, not its resolved pid.
+    let exit_target = n2.spawn();
+    let exit_name = n2.atoms.intern("exit_worker").unwrap();
+    n2.proc_table
+        .register_name(exit_name, exit_target.clone())
+        .unwrap();
+    let exit_watcher = n1.spawn();
+    let exit_ref = make_ref(NODE_NAMES[0], 102);
+    send_name_monitor(
+        &mut n1,
+        NODE_NAMES[1],
+        &exit_watcher,
+        "exit_worker",
+        exit_ref,
+    )
+    .await;
+    assert!(
+        n2.poll_until(100, |node| node.pending_signal_count(&exit_target) > 0)
+            .await
+    );
+    n2.node
+        .exit_local_process(&exit_target, ExitReason::Normal, &mut n2.proc_table)
+        .await
+        .unwrap();
+    let mut exit_down = None;
+    assert!(
+        n1.poll_until(100, |node| {
+            exit_down = node.take_down_signal(&exit_watcher);
+            exit_down.is_some()
+        })
+        .await
+    );
+    let Signal::Down { object, .. } = exit_down.unwrap() else {
+        unreachable!()
+    };
+    assert_name_object(&n1, &object, "exit_worker", NODE_NAMES[1]);
+
+    // Demonitor remains attached to the original process after the name moves.
+    let old_target = n2.spawn();
+    let replacement = n2.spawn();
+    let moving_name = n2.atoms.intern("moving_worker").unwrap();
+    n2.proc_table
+        .register_name(moving_name.clone(), old_target.clone())
+        .unwrap();
+    let moving_watcher = n1.spawn();
+    let moving_ref = make_ref(NODE_NAMES[0], 103);
+    let moving_placeholder = send_name_monitor(
+        &mut n1,
+        NODE_NAMES[1],
+        &moving_watcher,
+        "moving_worker",
+        moving_ref.clone(),
+    )
+    .await;
+    assert!(
+        n2.poll_until(100, |node| node.pending_signal_count(&old_target) > 0)
+            .await
+    );
+    assert!(n2.proc_table.unregister_name(&moving_name));
+    n2.proc_table
+        .register_name(moving_name, replacement.clone())
+        .unwrap();
+    let moving_atom: Atom = "moving_worker".parse().unwrap();
+    assert!(
+        n1.node
+            .send_demonitor_p_named(
+                NODE_NAMES[1],
+                &moving_watcher,
+                &moving_placeholder,
+                &moving_ref,
+                Some(&moving_atom),
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        n2.poll_until(100, |node| {
+            node.proc_table.get(&old_target).is_some_and(|process| {
+                process
+                    .inbox
+                    .signal_iter()
+                    .any(|signal| matches!(signal, Signal::Demonitor { ref_id } if ref_id == &moving_ref))
+            })
+        })
+        .await
+    );
+    assert_eq!(
+        n2.pending_signal_count(&replacement),
+        0,
+        "replacement owner must not receive the original monitor's demonitor"
+    );
+
+    // Exiting a watcher emits a name-target DEMONITOR_P to the selected target.
+    let watched_after_exit = n2.spawn();
+    let watcher_exit_name = n2.atoms.intern("watcher_exit_worker").unwrap();
+    n2.proc_table
+        .register_name(watcher_exit_name, watched_after_exit.clone())
+        .unwrap();
+    let dead_watcher = n1.spawn();
+    let watcher_exit_ref = make_ref(NODE_NAMES[0], 104);
+    send_name_monitor(
+        &mut n1,
+        NODE_NAMES[1],
+        &dead_watcher,
+        "watcher_exit_worker",
+        watcher_exit_ref.clone(),
+    )
+    .await;
+    assert!(
+        n2.poll_until(100, |node| node.pending_signal_count(&watched_after_exit)
+            > 0)
+            .await
+    );
+    n1.node
+        .exit_local_process(&dead_watcher, ExitReason::Normal, &mut n1.proc_table)
+        .await
+        .unwrap();
+    assert!(
+        n2.poll_until(100, |node| {
+            node.proc_table
+                .get(&watched_after_exit)
+                .is_some_and(|process| {
+                    process.inbox.signal_iter().any(|signal| {
+                        matches!(signal, Signal::Demonitor { ref_id } if ref_id == &watcher_exit_ref)
+                    })
+                })
+        })
+        .await
+    );
+
+    // Nodedown retains {Name, Node}; previously-fired monitors do not repeat.
+    let down_target = n2.spawn();
+    let down_name = n2.atoms.intern("down_worker").unwrap();
+    n2.proc_table
+        .register_name(down_name, down_target.clone())
+        .unwrap();
+    let down_watcher = n1.spawn();
+    let down_ref = make_ref(NODE_NAMES[0], 105);
+    send_name_monitor(
+        &mut n1,
+        NODE_NAMES[1],
+        &down_watcher,
+        "down_worker",
+        down_ref,
+    )
+    .await;
+    assert!(
+        n2.poll_until(100, |node| node.pending_signal_count(&down_target) > 0)
+            .await
+    );
+    for peer in n2.node.nodes_connected() {
+        n2.node.disconnect(&peer).await;
+    }
+    n2.node.stop_listening();
+    let mut nodedown = None;
+    assert!(
+        n1.poll_until(200, |node| {
+            nodedown = node.take_down_signal(&down_watcher);
+            nodedown.is_some()
+        })
+        .await
+    );
+    let Signal::Down { object, reason, .. } = nodedown.unwrap() else {
+        unreachable!()
+    };
+    assert_name_object(&n1, &object, "down_worker", NODE_NAMES[1]);
+    assert!(matches!(reason.view(), ReprView::Atom(a) if a.atom().as_str() == "noconnection"));
+    assert_eq!(n1.pending_signal_count(&absent_watcher), 0);
+    assert_eq!(n1.pending_signal_count(&exit_watcher), 0);
+
+    n1.node.stop_listening();
 }

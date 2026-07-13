@@ -79,7 +79,7 @@ pub use cross_sched::{
 };
 pub use dist_inbox::{
     DistEvent, DistInbox, DistInboxNodeDownCause, DistInboxReceiver, DistInboxRouter,
-    DistInboxSender,
+    DistInboxSender, DistMonitorObject,
 };
 pub use error::ResourceError;
 pub use inet_async_inbox::{InetAsyncCompletion, InetAsyncInbox};

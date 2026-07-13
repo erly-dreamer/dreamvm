@@ -314,8 +314,12 @@ pub enum DistEvent {
         to: ErlPid,
         /// The monitor reference.
         ref_: ErlRef,
-        /// The remote watched pid that exited.
-        from: ErlPid,
+        /// The remote object that was monitored.
+        ///
+        /// Name targets remain names on the distribution wire. The scheduler
+        /// combines the name with the origin monitor's stored node to build
+        /// the OTP `{Name, Node}` DOWN object.
+        from: DistMonitorObject,
         /// Raw exit reason term; scheduler converts to `ExitReason`.
         reason: Term,
     },
@@ -678,9 +682,22 @@ pub enum DistEvent {
         is_hidden: bool,
         /// `(local_pid, remote_pid)` pairs with a live link.
         link_pairs: Vec<(ErlPid, ErlPid)>,
-        /// `(local_watcher_pid, ref, remote_watched_pid)` triples.
-        local_monitors: Vec<(ErlPid, ErlRef, ErlPid)>,
+        /// `(local_watcher_pid, ref, remote_watched_object)` triples.
+        local_monitors: Vec<(ErlPid, ErlRef, DistMonitorObject)>,
     },
+}
+
+/// The pid-or-registered-name object carried by a distributed process monitor.
+///
+/// Kept in the layer-5 inbox rather than using the wire crate's
+/// `MonitorTarget`, so scheduler delivery does not introduce an upward
+/// dependency on `dreamvm-distribution`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DistMonitorObject {
+    /// A process monitor placed directly on a pid.
+    Pid(ErlPid),
+    /// A process monitor placed on a registered name.
+    Name(String),
 }
 
 /// Shared inner storage for the sender/receiver halves.

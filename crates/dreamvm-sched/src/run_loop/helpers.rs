@@ -5,7 +5,8 @@
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_ir::DreamModule;
-use dreamvm_process::{ExitReason, MonitorNodesOpts, ProcessTable};
+use dreamvm_process::{ExitReason, MonitorNodesOpts, MonitorObject, ProcessTable};
+use dreamvm_resources::DistMonitorObject;
 use dreamvm_term::{AtomIndex, ReprView, Term};
 use erly_symbols::Pid as ErlPid;
 
@@ -697,7 +698,11 @@ pub(super) fn apply_nodedown_to_table(
     cause: dreamvm_resources::DistInboxNodeDownCause,
     is_hidden: bool,
     link_pairs: Vec<(dreamvm_term::Pid, dreamvm_term::Pid)>,
-    local_monitors: Vec<(dreamvm_term::Pid, dreamvm_term::Ref, dreamvm_term::Pid)>,
+    local_monitors: Vec<(
+        dreamvm_term::Pid,
+        dreamvm_term::Ref,
+        DistMonitorObject,
+    )>,
     table: &mut ProcessTable,
     atom_table: &AtomTable,
 ) {
@@ -734,9 +739,19 @@ pub(super) fn apply_nodedown_to_table(
     // 2. Local-origin monitors -> Signal::Down { reason: noconnection }
     for (watcher, ref_, remote_target) in local_monitors {
         let key = watcher.into_inner();
+        let object = match remote_target {
+            DistMonitorObject::Pid(pid) => MonitorObject::Pid(pid),
+            DistMonitorObject::Name(name) => {
+                let (Ok(name), Ok(node)) = (atom_table.intern(&name), atom_table.intern(node))
+                else {
+                    continue;
+                };
+                MonitorObject::Name { name, node }
+            }
+        };
         let signal = Signal::Down {
             ref_id: ref_.into_inner(),
-            pid: remote_target,
+            object,
             reason: reason_atom.clone(),
         };
         if let Some(proc) = table.get_mut(&key) {
@@ -777,9 +792,21 @@ pub(super) fn apply_nodedown_to_table(
     table.pending_dist_monitors = keep;
     for entry in stale_pending {
         let key = entry.watcher.clone();
+        let object = match entry.watched_name {
+            Some(name) => {
+                let (Ok(name), Ok(node)) = (
+                    atom_table.intern(name.as_str()),
+                    atom_table.intern(&entry.target_node),
+                ) else {
+                    continue;
+                };
+                MonitorObject::Name { name, node }
+            }
+            None => MonitorObject::Pid(dreamvm_term::Pid::new(entry.target)),
+        };
         let signal = Signal::Down {
             ref_id: entry.ref_,
-            pid: dreamvm_term::Pid::new(entry.target),
+            object,
             reason: reason_atom.clone(),
         };
         if let Some(proc) = table.get_mut(&key) {

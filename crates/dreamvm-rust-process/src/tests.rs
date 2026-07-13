@@ -324,7 +324,11 @@ fn drive_contains_a_handle_message_panic_as_abnormal_exit() {
         .next_signal()
         .expect("observer must have a Signal::Down after the target's abnormal exit");
     match sig {
-        Signal::Down { reason, pid, .. } => {
+        Signal::Down {
+            reason,
+            object: dreamvm_process::MonitorObject::Pid(pid),
+            ..
+        } => {
             assert_eq!(pid.0, target, "DOWN must name the panicking process");
             let elems = match reason.view() {
                 ReprView::Tuple(es) => es.to_vec(),
@@ -351,7 +355,7 @@ fn drive_contains_a_handle_message_panic_as_abnormal_exit() {
                 other => panic!("Msg must be a binary; got {other:?}"),
             }
         }
-        other => panic!("pending signal must be Signal::Down; got {other:?}"),
+        other => panic!("pending signal must be pid-target Signal::Down; got {other:?}"),
     }
 }
 

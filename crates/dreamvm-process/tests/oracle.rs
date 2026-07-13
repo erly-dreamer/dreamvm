@@ -125,7 +125,11 @@ fn count_down_signals(
     let mut drained = Vec::new();
     let mut count = 0;
     while let Some(sig) = observer.next_signal() {
-        if let Signal::Down { ref_id, pid, .. } = &sig
+        if let Signal::Down {
+            ref_id,
+            object: dreamvm_process::MonitorObject::Pid(pid),
+            ..
+        } = &sig
             && ref_id == monitor_ref
             && pid.inner() == target
         {

@@ -30,10 +30,10 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_process::{
-    DistSpawnOutcome, ExitReason, MonitorNodesOpts, ProcessTable, RegName, SeqTraceToken,
-    signal_queue::Signal,
+    DistSpawnOutcome, ExitReason, MonitorNodesOpts, MonitorObject, ProcessTable, RegName,
+    SeqTraceToken, signal_queue::Signal,
 };
-use dreamvm_resources::{DistEvent, DistInboxNodeDownCause, DistInboxSender};
+use dreamvm_resources::{DistEvent, DistInboxNodeDownCause, DistInboxSender, DistMonitorObject};
 use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, ReprView, Term};
 use erly_erldist::{AltactTarget, SpawnOption, SpawnReplyFlags, SpawnResult};
 use erly_erldist_tokio::{DistMessage, MonitorTarget};
@@ -1013,9 +1013,9 @@ pub fn collect_dist_events(
             ref_,
             reason,
         } => {
-            let from_pid = match from {
-                MonitorTarget::Pid(p) => p.clone(),
-                MonitorTarget::Name(_) => return Ok(false),
+            let from = match from {
+                MonitorTarget::Pid(p) => DistMonitorObject::Pid(p.clone().into()),
+                MonitorTarget::Name(name) => DistMonitorObject::Name(name.as_str().to_owned()),
             };
             let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
                 return Ok(false); // stale pid: watcher is on a previous incarnation, drop
@@ -1032,7 +1032,7 @@ pub fn collect_dist_events(
                         // the inbound cross-node DOWN misses and is silently
                         // dropped -- the demonitor divergence this fix closes.
                         ref_: normalize_inbound_ref(ref_.clone(), local_creation).into(),
-                        from: from_pid.into(),
+                        from,
                         reason: reason_term,
                     });
                     Ok(true)
@@ -1056,9 +1056,9 @@ pub fn collect_dist_events(
             ref_,
             reason,
         } => {
-            let from_pid = match from {
-                MonitorTarget::Pid(p) => p.clone(),
-                MonitorTarget::Name(_) => return Ok(false),
+            let from = match from {
+                MonitorTarget::Pid(p) => DistMonitorObject::Pid(p.clone().into()),
+                MonitorTarget::Name(name) => DistMonitorObject::Name(name.as_str().to_owned()),
             };
             let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
                 return Ok(false); // stale pid: watcher is on a previous incarnation, drop
@@ -1075,7 +1075,7 @@ pub fn collect_dist_events(
                         // the inbound cross-node DOWN misses and is silently
                         // dropped -- the demonitor divergence this fix closes.
                         ref_: normalize_inbound_ref(ref_.clone(), local_creation).into(),
-                        from: from_pid.into(),
+                        from,
                         reason: reason_term,
                     });
                     Ok(true)
@@ -1487,6 +1487,11 @@ pub struct ApplyOutcome {
     /// to `spawn_links`. OTP analogue: `erts_monitor_dist_insert` on the
     /// child's `ERTS_MON_TYPE_DIST_PROC` monitor (`erl_process.c:13077`).
     pub spawn_monitors: Vec<(erly_symbols::Ref, erly_symbols::Pid, erly_symbols::Pid)>,
+    /// Registered-name monitors resolved by the compatibility router. The
+    /// caller binds each ref to the selected process in its peer connection;
+    /// later demonitor operations remain tied to that process even if the name
+    /// is unregistered or registered to somebody else.
+    pub name_monitor_binds: Vec<(String, erly_symbols::Ref, erly_symbols::Pid)>,
 }
 
 /// Apply a batch of [`DistEvent`]s to the local `ProcessTable`.
@@ -1718,10 +1723,22 @@ pub fn apply_events_to_table(
                 // Already stripped at collect time; unwrap wrapper only.
                 let key = to.clone().into_inner();
                 if let Some(proc) = table.get_mut(&key) {
-                    // `Signal::Down.ref_id` is `erly_symbols::Ref`; `pid` is `dreamvm_term::Pid`.
+                    let object = match from {
+                        DistMonitorObject::Pid(pid) => MonitorObject::Pid(pid),
+                        DistMonitorObject::Name(_) => {
+                            let Some((name, node)) = proc
+                                .rare_opt()
+                                .and_then(|rare| rare.name_monitors_out.get(ref_.inner()))
+                                .cloned()
+                            else {
+                                continue;
+                            };
+                            MonitorObject::Name { name, node }
+                        }
+                    };
                     let signal = Signal::Down {
                         ref_id: ref_.into_inner(),
-                        pid: from,
+                        object,
                         reason,
                     };
                     proc.push_signal(signal);
@@ -1821,7 +1838,16 @@ pub fn apply_events_to_table(
                         };
                         if let Some(proc) = table.get_mut(&target) {
                             proc.push_signal(signal);
-                            table.pending_wakeups.push(target);
+                            table.pending_wakeups.push(target.clone());
+                            table.remember_inbound_dist_name_monitor(
+                                ref_.inner().clone(),
+                                target.clone(),
+                            );
+                            outcome.name_monitor_binds.push((
+                                by.inner().node().as_str().to_owned(),
+                                ref_.inner().clone(),
+                                target,
+                            ));
                             outcome.delivered += 1;
                         } else {
                             // Name resolved but process already gone: noproc.
@@ -2210,19 +2236,17 @@ pub fn apply_events_to_table(
                 }
             }
 
-            // DemonitorPName -- DOP_DEMONITOR_P to a registered name. Resolve
-            // the name; remove the matching `monitors_in` entry on the named
-            // process. Unresolved name: no-op (`dist.c:2440-2456`).
-            DistEvent::DemonitorPName { name, ref_ } => {
-                let Some(name_idx) = atom_table.by_name(&name) else {
-                    continue;
-                };
-                let Some(RegName::Pid(target)) = table.whereis_name(&name_idx) else {
+            // OTP keys inbound name monitors by ref. Repeating `whereis` here
+            // would demonitor a replacement owner after unregister/re-register.
+            DistEvent::DemonitorPName { name: _, ref_ } => {
+                let Some(target) = table.cancel_inbound_dist_name_monitor(ref_.inner()) else {
                     continue;
                 };
                 if let Some(proc) = table.get_mut(&target) {
-                    proc.rare_opt_mut()
-                        .map(|r| r.monitors_in.remove(ref_.inner()));
+                    proc.push_signal(Signal::Demonitor {
+                        ref_id: ref_.into_inner(),
+                    });
+                    table.pending_wakeups.push(target);
                     outcome.delivered += 1;
                 }
             }
@@ -2433,7 +2457,7 @@ fn deliver_nodedown(
     cause: DistInboxNodeDownCause,
     is_hidden: bool,
     link_pairs: Vec<(DreamPid, DreamPid)>,
-    local_monitors: Vec<(DreamPid, DreamRef, DreamPid)>,
+    local_monitors: Vec<(DreamPid, DreamRef, DistMonitorObject)>,
     table: &mut ProcessTable,
     atom_table: &Arc<AtomTable>,
 ) {
@@ -2465,9 +2489,19 @@ fn deliver_nodedown(
     // 2. Local-origin monitors -> Signal::Down { reason: noconnection }
     for (watcher, ref_, remote_target) in local_monitors {
         let key = watcher.into_inner();
+        let object = match remote_target {
+            DistMonitorObject::Pid(pid) => MonitorObject::Pid(pid),
+            DistMonitorObject::Name(name) => {
+                let (Ok(name), Ok(node)) = (atom_table.intern(&name), atom_table.intern(node))
+                else {
+                    continue;
+                };
+                MonitorObject::Name { name, node }
+            }
+        };
         let signal = Signal::Down {
             ref_id: ref_.into_inner(),
-            pid: remote_target,
+            object,
             reason: reason_atom.clone(),
         };
         if let Some(proc) = table.get_mut(&key) {
@@ -2491,9 +2525,21 @@ fn deliver_nodedown(
     table.pending_dist_monitors = keep;
     for entry in stale_pending {
         let key = entry.watcher.clone();
+        let object = match entry.watched_name {
+            Some(name) => {
+                let (Ok(name), Ok(node)) = (
+                    atom_table.intern(name.as_str()),
+                    atom_table.intern(&entry.target_node),
+                ) else {
+                    continue;
+                };
+                MonitorObject::Name { name, node }
+            }
+            None => MonitorObject::Pid(DreamPid::new(entry.target)),
+        };
         let signal = Signal::Down {
             ref_id: entry.ref_,
-            pid: DreamPid::new(entry.target),
+            object,
             reason: reason_atom.clone(),
         };
         if let Some(proc) = table.get_mut(&key) {
@@ -3013,11 +3059,19 @@ pub fn route_message(
                                 ref_id: ref_.clone(),
                                 by: DreamPid::new(from.clone()),
                             };
-                            match push_signal_to(table, &target, signal) {
+                            let routed = push_signal_to(table, &target, signal);
+                            match routed {
                                 RouteOutcome::Dropped => RouteOutcome::ReplyOnly {
                                     reply: noproc_reply(),
                                 },
-                                other => other,
+                                other => {
+                                    table.bind_inbound_dist_name_monitor(
+                                        from.node().as_str().to_owned(),
+                                        ref_.clone(),
+                                        target,
+                                    );
+                                    other
+                                }
                             }
                         }
                         // Unregistered name or port: noproc.
@@ -3060,10 +3114,16 @@ pub fn route_message(
                     RouteOutcome::Dropped
                 }
             }
-            MonitorTarget::Name(_) => RouteOutcome::Skipped {
-                reason: "DEMONITOR_P with name target: registered-name resolution \
-                         handled by the node coordinator (REG_SEND path)",
-            },
+            MonitorTarget::Name(_) => {
+                let normalized_ref = strip_ref_creation(&ref_);
+                let Some(target) = table.cancel_inbound_dist_name_monitor(&normalized_ref) else {
+                    return RouteOutcome::Dropped;
+                };
+                let signal = Signal::Demonitor {
+                    ref_id: normalized_ref,
+                };
+                push_signal_to(table, &target, signal)
+            }
         },
 
         // -----------------------------------------------------------------------
@@ -3078,20 +3138,27 @@ pub fn route_message(
             ref_,
             reason,
         } => {
-            let from_pid = match from {
-                MonitorTarget::Pid(p) => p,
+            let normalized_ref = strip_ref_creation(&ref_);
+            let object = match from {
+                MonitorTarget::Pid(pid) => MonitorObject::Pid(DreamPid::new(pid)),
                 MonitorTarget::Name(_) => {
-                    return RouteOutcome::Skipped {
-                        reason: "MONITOR_P_EXIT with name target: unreachable at v0.3 \
-                                 (registered-name table deferred to C2)",
+                    let key = strip_creation(to.clone());
+                    let Some((name, node)) = table
+                        .get(&key)
+                        .and_then(|proc| proc.rare_opt())
+                        .and_then(|rare| rare.name_monitors_out.get(&normalized_ref))
+                        .cloned()
+                    else {
+                        return RouteOutcome::Dropped;
                     };
+                    MonitorObject::Name { name, node }
                 }
             };
             match etf_to_dream(&reason, atom_table) {
                 Ok(reason_term) => {
                     let signal = Signal::Down {
-                        ref_id: ref_,
-                        pid: DreamPid::new(from_pid),
+                        ref_id: normalized_ref,
+                        object,
                         reason: reason_term,
                     };
                     push_signal_to(table, &to, signal)
@@ -3113,20 +3180,27 @@ pub fn route_message(
             ref_,
             reason,
         } => {
-            let from_pid = match from {
-                MonitorTarget::Pid(p) => p,
+            let normalized_ref = strip_ref_creation(&ref_);
+            let object = match from {
+                MonitorTarget::Pid(pid) => MonitorObject::Pid(DreamPid::new(pid)),
                 MonitorTarget::Name(_) => {
-                    return RouteOutcome::Skipped {
-                        reason: "PAYLOAD_MONITOR_P_EXIT with name target: unreachable at v0.3 \
-                                 (registered-name table deferred to C2)",
+                    let key = strip_creation(to.clone());
+                    let Some((name, node)) = table
+                        .get(&key)
+                        .and_then(|proc| proc.rare_opt())
+                        .and_then(|rare| rare.name_monitors_out.get(&normalized_ref))
+                        .cloned()
+                    else {
+                        return RouteOutcome::Dropped;
                     };
+                    MonitorObject::Name { name, node }
                 }
             };
             match etf_to_dream(&reason, atom_table) {
                 Ok(reason_term) => {
                     let signal = Signal::Down {
-                        ref_id: ref_,
-                        pid: DreamPid::new(from_pid),
+                        ref_id: normalized_ref,
+                        object,
                         reason: reason_term,
                     };
                     push_signal_to(table, &to, signal)
@@ -5836,7 +5910,11 @@ mod tests {
             } => {
                 assert_eq!(to.inner(), &local_watcher, "watcher pid preserved");
                 assert_eq!(r.inner(), &ref_, "monitor ref preserved");
-                assert_eq!(from.inner(), &remote_watched, "watched pid preserved");
+                assert_eq!(
+                    from,
+                    &DistMonitorObject::Pid(DreamPid::new(remote_watched)),
+                    "watched pid preserved"
+                );
                 // The reason must be a raw DREAM Term (an atom in this case).
                 assert!(
                     matches!(reason.view(), ReprView::Atom(_)),
@@ -5844,6 +5922,90 @@ mod tests {
                 );
             }
             other => panic!("expected DistEvent::MonitorPExit; got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn collect_monitor_p_exit_preserves_name_for_plain_and_payload_variants() {
+        use dreamvm_resources::{DistEvent, DistInbox, DistMonitorObject};
+
+        let at = atom_table();
+        let watcher = make_erl_pid("dream@host");
+        let ref_ = make_erl_ref(78);
+        let name: ErlAtom = "worker".parse().unwrap();
+        let reason = EtfTerm::Atom(ErlAtom::from_utf8(b"normal").unwrap());
+        let messages = [
+            DistMessage::MonitorPExit {
+                from: MonitorTarget::Name(name.clone()),
+                to: watcher.clone(),
+                ref_: ref_.clone(),
+                reason: reason.clone(),
+            },
+            DistMessage::PayloadMonitorPExit {
+                from: MonitorTarget::Name(name.clone()),
+                to: watcher,
+                ref_,
+                reason,
+            },
+        ];
+
+        for message in messages {
+            let (tx, rx) = DistInbox::new();
+            assert!(collect_dist_events(&message, &at, &tx, None, 0).unwrap());
+            drop(tx);
+            let events = rx.drain();
+            let [DistEvent::MonitorPExit { from, .. }] = events.as_slice() else {
+                panic!("expected one monitor-exit event");
+            };
+            assert_eq!(from, &DistMonitorObject::Name("worker".to_owned()));
+        }
+    }
+
+    #[test]
+    fn legacy_router_delivers_name_monitor_exit_object_for_plain_and_payload() {
+        use dreamvm_process::MonitorObject;
+
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let watcher = spawn_pid(&mut table);
+        let ref_ = make_erl_ref(79);
+        let placeholder = make_erl_pid("remote@host");
+        let name_idx = at.intern("worker").unwrap();
+        let node_idx = at.intern("remote@host").unwrap();
+        let watcher_proc = table.get_mut(&watcher).unwrap();
+        let rare = watcher_proc.rare_mut();
+        rare.monitors_out.insert(ref_.clone(), placeholder);
+        rare.name_monitors_out
+            .insert(ref_.clone(), (name_idx.clone(), node_idx.clone()));
+
+        let name: ErlAtom = "worker".parse().unwrap();
+        let reason = EtfTerm::Atom(ErlAtom::from_utf8(b"normal").unwrap());
+        for message in [
+            DistMessage::MonitorPExit {
+                from: MonitorTarget::Name(name.clone()),
+                to: watcher.clone(),
+                ref_: ref_.clone(),
+                reason: reason.clone(),
+            },
+            DistMessage::PayloadMonitorPExit {
+                from: MonitorTarget::Name(name.clone()),
+                to: watcher.clone(),
+                ref_: ref_.clone(),
+                reason: reason.clone(),
+            },
+        ] {
+            assert!(matches!(
+                route_message(Box::new(message), &mut table, &at),
+                RouteOutcome::SignalPushed { .. }
+            ));
+            let signal = table.get_mut(&watcher).unwrap().next_signal().unwrap();
+            assert!(matches!(
+                signal,
+                Signal::Down {
+                    object: MonitorObject::Name { name, node },
+                    ..
+                } if name == name_idx && node == node_idx
+            ));
         }
     }
 

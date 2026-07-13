@@ -14,7 +14,7 @@ use dreamvm_fiber::{Desire, FiberFuture, Resume};
 use dreamvm_node_substrate::{
     EvalHandle, EvalPending, HostMonitorTarget, HostOp, SendDest, SubstrateQuery,
 };
-use dreamvm_process::signal_queue::{Signal, down_message};
+use dreamvm_process::signal_queue::{Signal, down_message_with_object};
 use dreamvm_process::{
     ExitReason, MailboxAwaitResolution, MailboxAwaitState, MonitorRef, ProcessStatus, ProcessTable,
     RegName, SignalDispatch, SpawnDefaultsStore, SpawnOpts,
@@ -571,13 +571,26 @@ impl ProcessKernel {
                 match signal {
                     Signal::Down {
                         ref_id,
-                        pid: watched,
+                        object,
                         reason,
                     } => {
-                        let message = down_message(&ref_id, &watched, reason, &self.atom_table);
+                        let message = down_message_with_object(
+                            &ref_id,
+                            object.into_term(),
+                            reason,
+                            &self.atom_table,
+                        );
+                        let mut deactivate_alias = false;
                         if let Some(process) = self.table.get_mut(&pid) {
                             process.push_with_token(message, None);
-                            process.rare_mut().monitors_out.remove(&ref_id);
+                            let rare = process.rare_mut();
+                            rare.monitors_out.remove(&ref_id);
+                            rare.name_monitors_out.remove(&ref_id);
+                            rare.priority_monitors_out.remove(&ref_id);
+                            deactivate_alias = rare.alias_monitors_out.remove(&ref_id);
+                        }
+                        if deactivate_alias {
+                            self.table.remove_alias(&ref_id);
                         }
                     }
                     Signal::Exit {
