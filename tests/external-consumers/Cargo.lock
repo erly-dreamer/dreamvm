@@ -1505,6 +1505,7 @@ dependencies = [
  "dreamvm",
  "dreamvm-code-server",
  "dreamvm-host-runtime",
+ "dreamvm-messaging",
  "dreamvm-nif",
  "dreamvm-node-substrate",
  "dreamvm-process",

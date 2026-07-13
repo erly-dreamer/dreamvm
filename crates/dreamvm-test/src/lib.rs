@@ -10,6 +10,11 @@
 //! [`dreamvm_test_harness`]'s committed-TOML parser and assertion primitives
 //! verbatim. No new execution path, no second copy of the oracle format.
 //!
+//! Use [`LiveVm`] when the test needs running processes. [`stub_server`] starts
+//! a typed callback under a registered name using DREAM's ordinary gen-server
+//! path, so Rust and BEAM callers exercise the same request and reply terms as
+//! the application.
+//!
 //! # Two boot modes
 //!
 //! ```no_run
@@ -35,13 +40,18 @@ use dreamvm_code_server::{CodePath, CodePathSources};
 
 mod live;
 pub mod source;
+mod stub;
 
 pub use dreamvm::{Term, VmError};
 /// Structured failure from an eval performed through [`LiveVm`].
 pub use dreamvm_host_runtime::EvalError;
+/// The VM-scoped handle returned by [`stub_server`].
+pub use dreamvm_host_runtime::ProcessHandle;
+/// Associate a typed request with the reply its server returns.
+pub use dreamvm_messaging::traits::Request;
 /// The shipped codec traits, re-exported so an out-of-tree consumer depends
 /// only on `dreamvm-test` to build args and decode results.
-pub use dreamvm_nif::{ConvError, Decode, DecodeRef, Encode, TermRef};
+pub use dreamvm_nif::{ConvError, Decode, DecodeRef, Encode, TermBuilder, TermRef};
 /// The `#[dreamvm_test::test]` attribute (see [`Vm::boot_test`]).
 pub use dreamvm_test_macro::test;
 /// The persistent-VM facade cluster (v0.8 C3): `LiveVm` + `assert_received` /
@@ -50,6 +60,7 @@ pub use live::LiveVm;
 /// A module compiled from inline Erlang source by DREAM's own hosted OTP
 /// compiler (v0.8 QoL rung 4).
 pub use source::Compiled;
+pub use stub::{StubServerError, stub_server};
 
 // ---------------------------------------------------------------------------
 // Errors

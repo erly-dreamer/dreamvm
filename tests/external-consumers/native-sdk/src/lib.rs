@@ -301,6 +301,7 @@ register_native_fiber!(native_sdk_watcher, Watcher);
 mod tests {
     use std::error::Error;
 
+    use crate::{Ping, Pong};
     use sdk::prelude::*;
 
     #[test]
@@ -310,6 +311,20 @@ mod tests {
         fn assert_error<E: std::error::Error>() {}
         assert_error::<dreamvm_test::TestVmError>();
         let _structured_eval: Option<dreamvm_test::EvalError> = None;
+    }
+
+    #[test]
+    fn test_facade_stubs_the_application_protocol_on_a_real_vm() {
+        let vm = dreamvm_test::LiveVm::new();
+        let server = dreamvm_test::stub_server::<Ping>(&vm, "ping_stub", |request| Pong {
+            sequence: request.sequence + 1,
+        })
+        .expect("start typed protocol stub");
+
+        let reply = server
+            .call_blocking(Ping { sequence: 41 })
+            .expect("call typed protocol stub");
+        assert_eq!(reply.sequence, 42);
     }
 
     #[test]

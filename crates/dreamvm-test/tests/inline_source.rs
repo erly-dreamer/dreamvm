@@ -19,10 +19,9 @@
 //! 7. The Elixir boundary, asserted rather than assumed: `defmodule` needs the
 //!    `:elixir` application started, which this facade does not do.
 
-use dreamvm_test::{EvalError, LiveVm, Term, TestVmError, Vm};
-use erly_etf::Term as EtfTerm;
-use erly_genserver_core::{CallReply, CastReply, GenServer, InfoReply};
-use erly_node_substrate::GenCallEnvelope;
+use dreamvm_test::{
+    Decode, Encode, EvalError, LiveVm, Request, Term, TestVmError, Vm, stub_server,
+};
 
 /// Every test self-skips without a toolchain (the `NoOtpRoot` contract), so the
 /// suite still runs on a box with no OTP.
@@ -267,55 +266,18 @@ fn inline_erlang_calls_a_native_rust_gen_server_on_a_live_vm() {
     );
 }
 
-/// A native Rust gen_server that answers `{add, A, B}` with `A + B`.
-struct Adder;
-
-impl GenServer for Adder {
-    type State = ();
-
-    fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
-        Ok(())
-    }
-
-    fn handle_call(state: Self::State, envelope: GenCallEnvelope) -> CallReply<Self::State> {
-        match &envelope.request {
-            EtfTerm::Tuple(els)
-                if els.len() == 3 && matches!(&els[0], EtfTerm::Atom(a) if a.as_str() == "add") =>
-            {
-                let n = |t: &EtfTerm| match t {
-                    EtfTerm::SmallInteger(n) => i64::from(*n),
-                    EtfTerm::Integer(n) => i64::from(*n),
-                    other => panic!("not an integer: {other:?}"),
-                };
-                CallReply::Reply {
-                    reply_term: EtfTerm::Integer((n(&els[1]) + n(&els[2])) as i32),
-                    state,
-                }
-            }
-            _ => CallReply::Reply {
-                reply_term: EtfTerm::Atom("bad_request".parse().unwrap()),
-                state,
-            },
-        }
-    }
-
-    fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {
-        CastReply::Continue { state }
-    }
-
-    fn handle_info(state: Self::State, _msg: EtfTerm) -> InfoReply<Self::State> {
-        InfoReply::Continue { state }
-    }
+#[derive(Encode, Decode)]
+#[term(tuple)]
+struct Add {
+    left: i64,
+    right: i64,
 }
 
-/// THE ERGONOMICS PAYOFF. Inline Erlang -- written right here in the Rust test,
-/// no `.beam` fixture committed, no `erlc` -- `gen_server:call`s a **native Rust
-/// gen_server** running on the live VM, and DREAM's own `gen_server.beam` does
-/// the calling.
-///
-/// Compare with the ritual this replaces: an `.erl` source constant, a hardcoded
-/// pinned-`erlc` path, a tempdir, a subprocess, a lower + register dance -- ~40
-/// lines before the first assertion.
+impl Request for Add {
+    type Reply = i64;
+}
+
+/// Inline Erlang calls a typed Rust stub through the ordinary gen-server wire.
 #[test]
 fn inline_erlang_gen_server_calls_a_native_rust_server() {
     let vm = match LiveVm::with_otp() {
@@ -327,9 +289,8 @@ fn inline_erlang_gen_server_calls_a_native_rust_server() {
         Err(e) => panic!("{e}"),
     };
 
-    vm.node()
-        .spawn_gen_server::<Adder>("adder".parse().unwrap(), EtfTerm::Nil)
-        .expect("spawn the native gen_server");
+    let _adder = stub_server::<Add>(&vm, "adder", |request| request.left + request.right)
+        .expect("start typed adder stub");
 
     let registered = vm
         .eval_erl("erlang:whereis(adder).")
@@ -466,8 +427,7 @@ fn dream_evaluates_inline_elixir_expressions() {
     );
 }
 
-/// Inline **Elixir**, against a live VM, `GenServer.call`ing a native Rust
-/// gen_server -- the Elixir twin of the Erlang payoff test.
+/// Inline Elixir calls the same ordinary typed stub from `GenServer.call/2`.
 #[test]
 fn inline_elixir_gen_server_calls_a_native_rust_server() {
     let vm = match LiveVm::with_elixir() {
@@ -479,9 +439,8 @@ fn inline_elixir_gen_server_calls_a_native_rust_server() {
         Err(e) => panic!("{e}"),
     };
 
-    vm.node()
-        .spawn_gen_server::<Adder>("adder".parse().unwrap(), EtfTerm::Nil)
-        .expect("spawn the native gen_server");
+    let _adder = stub_server::<Add>(&vm, "adder", |request| request.left + request.right)
+        .expect("start typed adder stub");
 
     let sum = vm
         .eval_ex("GenServer.call(:adder, {:add, 2, 40})")

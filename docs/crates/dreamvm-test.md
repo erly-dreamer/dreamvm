@@ -168,6 +168,16 @@ the oracle format -- it is composition, not reimplementation.
   single-process `dreamvm::Vm::call` does not lazy-load, so it is not the
   facade's execution path.)
 
+- **`stub_server::<R>(&LiveVm, name, handler)`** -- start a typed test server
+  under a real registered name. `R: Request + Decode` determines the closure
+  argument, and its associated reply type determines the result. The returned
+  `ProcessHandle` uses the ordinary typed call API. The implementation delegates
+  to `Node::spawn_typed_gen_server`, so registration, mailboxes, monitors, and
+  gen-server replies are runtime behavior rather than a mock. The closure is
+  `FnMut`, allowing small stateful fakes without defining a service type.
+  Invalid atom names and runtime spawn failures are returned as
+  `StubServerError`.
+
 - **`pub fn replay(vm, module, function, oracle_path) -> Result<(), TestVmError>`**
   (experimental; renamed from `replay_oracle` in B5 to match
   07-assembly.md) -- replay a committed differential-oracle file (the
@@ -193,9 +203,9 @@ the oracle format -- it is composition, not reimplementation.
   consumer needs to build arguments and inspect results, re-exported so
   an out-of-tree crate depends only on `dreamvm-test`.
 
-- **`pub use dreamvm_nif::{FromTerm, IntoTerm}`** -- the shipped codec
-  traits, re-exported so a consumer builds args (`IntoTerm`) and decodes
-  results (`FromTerm` / `Vm::decode`) depending only on `dreamvm-test`.
+- **Codec re-exports** -- `Decode`, `DecodeRef`, `Encode`, `TermBuilder`, and
+  `TermRef`, so test helpers can use the same conversion boundary without a
+  second component dependency.
 
 - **`pub use dreamvm_test_macro::test`** -- the `#[dreamvm_test::test]`
   attribute (above).
@@ -289,10 +299,12 @@ Recorded here so the next increment picks it up deliberately, not by surprise.
   advance time deterministically. This remains scheduler work, not a facade
   helper.
 
-- **`call_typed::<R: Request>` + `stub_server::<R>`.** *Engineering reason:*
-  both need C2's `Request` trait, which does not exist yet. A costume trait
-  now would be worse than the seam. Left as a commented reservation; lands with
-  C2.
+- **`Vm::call_typed::<R: Request>`.** The old shared blocker with
+  `stub_server` is gone: `Request`, typed runtime calls, and the live stub now
+  exist. The stateless `Vm` API still applies an MFA rather than addressing a
+  server. Persistent typed tests call the `ProcessHandle` returned by
+  `stub_server`; add a second call surface only if a distinct stateless use case
+  appears.
 
 - **The `Peer` multi-node API.** *Engineering reason:* it boots a second node
   and forwards I/O; it has no consumer until the first cross-node test
@@ -386,6 +398,10 @@ the story a third-party native-crate author reads top to bottom:
    OTP callee lazy-loads on first reference (the entry module itself is not
    lazy-loaded -- `run_scheduled` requires it present). Self-skips cleanly
    when no OTP toolchain is present (`TestVmError::NoOtpRoot`).
+- **Typed server stub** -- start a stateful `stub_server::<R>` in a live VM,
+  call it through its returned `ProcessHandle`, and verify that inline Erlang
+  and Elixir can call the same registered server through `gen_server:call` and
+  `GenServer.call`.
 
 The fixture is reused from `dreamvm-test-fixtures`; no new `.beam` is
 added. The oracle file is the base (single-function) `OracleFile` shape;

@@ -101,13 +101,16 @@ manifest.
 ## Test both sides without a mock
 
 For a small protocol module, add `dreamvm-test` as a Rust development
-dependency and compile the Erlang source in a live test VM:
+dependency. A typed stub can stand in for the Rust service while the Erlang
+code runs in a live test VM:
 
 ```rust
-use dreamvm_test::LiveVm;
+use dreamvm_test::{LiveVm, stub_server};
 
 let vm = LiveVm::with_otp()?;
-vm.node().spawn_typed_gen_server(name, Service)?;
+let _pricing = stub_server::<PriceRequest>(&vm, "pricing", |request| {
+    Price { cents: request.quantity * 125 }
+})?;
 vm.load_erl(include_str!("../beam/client.erl"))?;
 
 let result = vm.eval_erl("client:run().")?;
