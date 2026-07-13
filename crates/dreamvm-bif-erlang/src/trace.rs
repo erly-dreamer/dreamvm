@@ -4015,7 +4015,7 @@ pub fn emit_exception_from_event(
 
 /// Emit a `{trace, From, send, Msg, To}` event to the tracer.
 ///
-/// Called from `op_send` after the message has been delivered when the
+/// Called immediately before delivery when the
 /// sender's `TRACE_SEND` flag is set.
 ///
 /// OTP: `trace_send` / `trace_send_session` in `erl_trace.c:777`.

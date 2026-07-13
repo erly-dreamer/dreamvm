@@ -29,7 +29,7 @@
 //!   `FileHost::handle_event(&mut tx, ev)`. The host serves the fs op on this
 //!   tokio task (so the `std::fs` call never blocks the scheduler thread, the
 //!   `Handle::block_on` ban) and calls `tx.reply_gen_call(envelope, reply)`,
-//!   which pushes `HostOp::Reply { to: from_pid, msg: {Tag, Reply} }` onto the
+//!   which pushes `HostOp::Reply { from: server_pid, to: caller_pid, ... }` onto the
 //!   scheduler's `HostOp` channel. C2's `drain_host_ops` delivers `{Tag, Reply}`
 //!   into the caller's mailbox and unparks it; the parked
 //!   `receive {Tag, Reply}` re-runs.

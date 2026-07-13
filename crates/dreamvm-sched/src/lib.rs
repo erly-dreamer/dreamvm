@@ -6492,6 +6492,7 @@ mod tests {
 
         let tx = sched.host_op_sender();
         tx.send(HostOp::Reply {
+            from: pid.clone(),
             to: pid.clone(),
             msg: reply_term,
         })
@@ -6541,6 +6542,101 @@ mod tests {
             proc.inbox.message_len(),
             1,
             "HostOp::Send LocalPid must land in the target mailbox"
+        );
+    }
+
+    #[test]
+    fn host_op_send_emits_the_native_senders_trace_event() {
+        use dreamvm_node_substrate::{HostOp, SendDest};
+        use dreamvm_term::ReprView;
+
+        let mut sched = make_scheduler_with_atom_table(AtomTable::default());
+        let sender = sched.process_table_mut().spawn(SpawnOpts::default());
+        let target = sched.process_table_mut().spawn(SpawnOpts::default());
+        let tracer = sched.process_table_mut().spawn(SpawnOpts::default());
+        {
+            let process = sched
+                .process_table_mut()
+                .get_mut(&sender)
+                .expect("native sender exists");
+            process.flags.trace_flags |= dreamvm_trace::flags::TRACE_SEND;
+            process.flags.tracer = Some(tracer.clone());
+        }
+
+        sched
+            .host_op_sender()
+            .send(HostOp::Send {
+                from: sender.clone(),
+                dest: SendDest::LocalPid(target.clone()),
+                msg: Term::int(42),
+            })
+            .expect("scheduler holds the host-op receiver");
+        let _ = sched.run_one();
+
+        let events = sched
+            .process_table()
+            .get(&tracer)
+            .expect("tracer exists")
+            .inbox
+            .peek_all();
+        assert!(
+            events.iter().any(|event| {
+                matches!(event.view(), ReprView::Tuple(fields)
+                    if fields.len() == 5
+                        && matches!(fields[1].view(), ReprView::Pid(pid) if pid.inner() == &sender)
+                        && matches!(fields[2].view(), ReprView::Atom(atom) if atom.atom().as_str() == "send")
+                        && matches!(fields[3].view(), ReprView::Int(42))
+                        && matches!(fields[4].view(), ReprView::Pid(pid) if pid.inner() == &target))
+            }),
+            "the traced native sender must emit the ordinary send event; got {events:?}"
+        );
+    }
+
+    #[test]
+    fn host_op_reply_emits_the_native_senders_trace_event() {
+        use dreamvm_node_substrate::HostOp;
+        use dreamvm_term::ReprView;
+
+        let mut sched = make_scheduler_with_atom_table(AtomTable::default());
+        let sender = sched.process_table_mut().spawn(SpawnOpts::default());
+        let caller = sched.process_table_mut().spawn(SpawnOpts::default());
+        let tracer = sched.process_table_mut().spawn(SpawnOpts::default());
+        {
+            let process = sched
+                .process_table_mut()
+                .get_mut(&sender)
+                .expect("native sender exists");
+            process.flags.trace_flags |= dreamvm_trace::flags::TRACE_SEND;
+            process.flags.tracer = Some(tracer.clone());
+        }
+
+        let reply = Term::tuple2(Term::int(7), Term::int(42));
+        sched
+            .host_op_sender()
+            .send(HostOp::Reply {
+                from: sender.clone(),
+                to: caller.clone(),
+                msg: reply.clone(),
+            })
+            .expect("scheduler holds the host-op receiver");
+        let _ = sched.run_one();
+
+        let events = sched
+            .process_table()
+            .get(&tracer)
+            .expect("tracer exists")
+            .inbox
+            .peek_all();
+        assert!(
+            events.iter().any(|event| {
+                matches!(event.view(), ReprView::Tuple(fields)
+                    if fields.len() == 5
+                        && matches!(fields[1].view(), ReprView::Pid(pid) if pid.inner() == &sender)
+                        && matches!(fields[2].view(), ReprView::Atom(atom) if atom.atom().as_str() == "send")
+                        && fields[3] == reply
+                        && matches!(fields[4].view(), ReprView::Pid(pid) if pid.inner() == &caller))
+            }),
+            "a traced native gen_server reply must emit a send event; got {events:?}"
         );
     }
 

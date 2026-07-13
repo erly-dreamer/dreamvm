@@ -247,10 +247,11 @@ sender reports the ordinary event when it sends to a native pid:
 %% {trace, BeamSenderPid, send, Message, NativePid}
 ```
 
-Outbound sends originating from native process homes do not all emit the
-corresponding sender-side event yet. In particular, fiber sends and messages
-routed through the host ingress bypass the interpreter's send-trace hook. This
-gap is tracked in the [interop issue register](known-issues.md).
+The same event is emitted when a traced fiber, async process, thread process,
+or hosted service sends through the native effect boundary. `From` is that
+process's real pid, and `To` retains the destination form used by the send: pid,
+registered name, `{Name, Node}`, or alias. The event is queued before the
+payload is routed, matching the bytecode send path.
 
 DREAM does not yet emit a separate Rust/BEAM boundary event or provide mixed
 Rust and BEAM stack traces. Message tracing shows the shared process boundary;

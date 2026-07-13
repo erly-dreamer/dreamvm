@@ -205,6 +205,7 @@ fn fiber_send_and_self_pid_effect_verbs() {
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
 
     let collector = sched.process_table_mut().spawn(SpawnOpts::default());
+    let tracer = sched.process_table_mut().spawn(SpawnOpts::default());
 
     let collector_for_fiber = collector.clone();
     let body = move |fib: &mut Fiber| -> FiberOutcome {
@@ -219,6 +220,14 @@ fn fiber_send_and_self_pid_effect_verbs() {
         &mut sched,
         FiberFuture::from_body(build("effects"), body).expect("stack alloc"),
     );
+    {
+        let process = sched
+            .process_table_mut()
+            .get_mut(&fiber_pid)
+            .expect("fiber process exists");
+        process.flags.trace_flags |= dreamvm_trace::flags::TRACE_SEND;
+        process.flags.tracer = Some(tracer.clone());
+    }
 
     let (reason, _val) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
         .expect("the fiber must complete after its effects");
@@ -233,6 +242,24 @@ fn fiber_send_and_self_pid_effect_verbs() {
     assert!(
         matches!(got.view(), ReprView::Int(42)),
         "fib.send delivered the message; got {got:?}"
+    );
+
+    let trace_events = sched
+        .process_table()
+        .get(&tracer)
+        .expect("tracer exists")
+        .inbox
+        .peek_all();
+    assert!(
+        trace_events.iter().any(|event| {
+            matches!(event.view(), ReprView::Tuple(fields)
+                if fields.len() == 5
+                    && matches!(fields[1].view(), ReprView::Pid(pid) if pid.inner() == &fiber_pid)
+                    && matches!(fields[2].view(), ReprView::Atom(atom) if atom.atom().as_str() == "send")
+                    && matches!(fields[3].view(), ReprView::Int(42))
+                    && matches!(fields[4].view(), ReprView::Pid(pid) if pid.inner() == &collector))
+        }),
+        "the traced fiber send must emit the ordinary sender-side event; got {trace_events:?}"
     );
 }
 

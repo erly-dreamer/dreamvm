@@ -152,6 +152,11 @@ a selective receive. Sequential-trace token handling remains at matched
 removal, both for bridged homes and fibers. Removing a message does not emit a
 second ordinary trace event.
 
+Ordinary `send` tracing is likewise process-shaped rather than
+implementation-shaped. A traced async, thread, fiber, or hosted service emits
+`{trace, From, send, Message, To}` with its real pid before the scheduler routes
+the message.
+
 The init handshake distinguishes a failure before readiness from a process that
 started and later crashed. `AsyncCtx::ready`, `ThreadCtx::ready`, or the first
 receive acknowledges readiness. Fiber receive operations provide the same

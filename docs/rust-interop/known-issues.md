@@ -10,20 +10,6 @@ not keep resolved items.
 
 ## Correctness defects
 
-### Native outbound sends bypass sender-side trace events
-
-Receive tracing works across the async, thread, fiber, and typed gen-server
-homes. A traced BEAM sender also emits the ordinary `send` event when its
-destination is native. Outbound native sends are incomplete: fiber
-`Desire::Send` and host `HostOp::Send` routes deliver outside the interpreter
-hook that emits `erlang:trace/3` sender events.
-
-Evidence: `native_receive_trace.rs` covers native receives,
-`send_trace_fires_when_the_target_is_a_native_process` covers a BEAM sender,
-and the scheduler's `Desire::Send` and `apply_host_send` paths have no matching
-send-event emission. Owner: native send routing and tracing in the
-[interop backlog](../process/backlog.md#1-the-interop-buildout).
-
 ### Fibers cannot run during the daemon's synchronous boot shim
 
 The daemon drives boot on one thread and later moves the scheduler to its final

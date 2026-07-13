@@ -199,8 +199,6 @@ Current quality-of-life candidates:
   explicit and consistent for every public host, and expose strict import
   validation through `DreamConfig` instead of requiring a process environment
   variable.
-- **Native observability completion.** Emit sender-side `erlang:trace/3` events
-  for fiber and host-originated sends with the real native pid as sender.
 - **Reusable distribution composition.** Move node identity, EPMD and listener
   setup, distribution polling and queue drains, reconnects, and shutdown behind
   host-runtime before adding named distributed `DreamConfig` or an in-process

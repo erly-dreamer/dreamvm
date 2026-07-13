@@ -208,8 +208,8 @@ impl DreamSubstrateTx {
         }
     }
 
-    /// Record the host's self-pid the first time it spawns, for the
-    /// [`HostOp::Send`] dist `From` (ADR 0015 Decision 2a). Idempotent on
+    /// Record the host's self-pid the first time it spawns, for outbound
+    /// [`HostOp::Send`] and [`HostOp::Reply`] effects. Idempotent on
     /// repeat: the first spawn is the host's own pid (`with_substrate` spawns
     /// itself before any other `spawn_local`); later child spawns do not
     /// reassign it.
@@ -220,9 +220,9 @@ impl DreamSubstrateTx {
         }
     }
 
-    /// The dist `From` for a [`HostOp::Send`]: the host's recorded self-pid, or
-    /// a node-local sentinel if the host has not spawned yet (no v0.6 host hits
-    /// the sentinel -- see the field doc).
+    /// The sender for an outbound host effect: the host's recorded self-pid,
+    /// or a node-local sentinel if the host has not spawned yet (no v0.6 host
+    /// hits the sentinel -- see the field doc).
     fn send_from(&self) -> Pid {
         self.self_pid
             .lock()
@@ -590,6 +590,7 @@ impl NodeSubstrate for DreamSubstrateTx {
                 // shape), a DOP_SEND to the caller pid for a remote one.
                 if self.is_local_pid(&envelope.from_pid) {
                     self.push(HostOp::Reply {
+                        from: self.send_from(),
                         to: envelope.from_pid.clone(),
                         msg,
                     })

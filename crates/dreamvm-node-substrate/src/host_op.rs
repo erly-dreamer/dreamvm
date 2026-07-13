@@ -168,14 +168,17 @@ pub enum SendDest {
 pub enum HostOp {
     /// The crux: deliver a `'$gen_call'` reply into the caller's mailbox.
     ///
-    /// `msg` is the fully-built, already-DREAM-converted wire term
-    /// (`{Mref, Reply}` for the bare-tag path, `{[alias|Mref], Reply}` for the
-    /// alias-routed path -- see [`crate::DreamSubstrateTx::reply_gen_call`]).
+    /// `msg` is the fully-built, already-DREAM-converted `{Mref, Reply}` wire
+    /// term. Alias tags route through [`HostOp::Send`] so the alias registry or
+    /// distribution path can apply its normal delivery rules.
     /// The drain does `ProcessTable::send(&to, msg)` + a `pending_wakeups`
     /// entry so the parked `receive {Tag, Reply}` re-runs. `send` returning
     /// `false` for an already-exited caller is the benign no-op BEAM's "reply
     /// to a dead caller is dropped" prescribes.
     Reply {
+        /// The replying host process. This is the sender in ordinary
+        /// `erlang:trace/3` send events.
+        from: Pid,
         /// The caller pid (`envelope.from_pid`) to enqueue into.
         to: Pid,
         /// The pre-built `{Tag, Reply}` reply term.

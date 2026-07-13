@@ -72,10 +72,11 @@ fn reply_gen_call_mref_builds_two_tuple_with_bare_ref() {
         .expect("reply queues");
 
     let op = rx.try_recv().expect("a HostOp was pushed");
-    let (to, msg) = match op {
-        HostOp::Reply { to, msg } => (to, msg),
+    let (from, to, msg) = match op {
+        HostOp::Reply { from, to, msg } => (from, to, msg),
         other => panic!("expected HostOp::Reply, got {other:?}"),
     };
+    assert_eq!(from, test_pid(0), "reply retains the host sender pid");
     assert_eq!(to, caller, "reply targets the caller pid");
 
     // {Mref, pong} -- match by reference; `Term` is `Drop`, so its `Repr`
@@ -457,6 +458,7 @@ fn host_op_variants_are_clone_and_eq() {
     // The drain matches and applies these; pin that the wire enum is a plain
     // value type (Clone + PartialEq) so C2 can pattern-match + test against it.
     let reply = HostOp::Reply {
+        from: test_pid(2),
         to: test_pid(1),
         msg: DreamTerm::atom_indexed(dreamvm_term::AtomIndex::pack(atom("ok"), 0, 0)),
     };

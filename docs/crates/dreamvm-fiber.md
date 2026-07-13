@@ -69,6 +69,8 @@ demonitor paths as BEAM code. A peer disconnect or remote process exit returns
 `CallError::Timeout`. Resolver-backed destinations such as `{global, Name}`,
 `{via, Module, Name}`, and `{Name, Node}` are not available from a fiber because
 the fiber surface cannot run their resolver contracts. Use a concrete pid.
+When send tracing is enabled for the fiber pid, `send` emits the ordinary
+sender-side `erlang:trace/3` event before delivery.
 
 Standalone monitor, demonitor, eval, and node-monitoring methods remain
 missing. A fiber can answer a received call through a captured `Node` and

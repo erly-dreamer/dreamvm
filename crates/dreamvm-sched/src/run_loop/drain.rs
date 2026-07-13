@@ -2523,7 +2523,12 @@ impl Scheduler {
             //
             // N>1 seam: at N>1 route to `to`'s home scheduler's inbox instead
             // of the local table (see the method-level seam note).
-            HostOp::Reply { to, msg } => {
+            HostOp::Reply { from, to, msg } => {
+                self.emit_native_send_trace(
+                    &from,
+                    Term::pid(DreamPid::new(to.clone())),
+                    msg.clone(),
+                );
                 if self.table.send(&to, msg) {
                     self.table.pending_wakeups.push(to);
                 }
@@ -3312,6 +3317,20 @@ impl Scheduler {
     /// `From` of the wire frame, replacing the node-local sentinel the drain
     /// used before this widening.
     fn apply_host_send(&mut self, from: ErlPid, dest: SendDest, msg: Term) {
+        let trace_target = match &dest {
+            SendDest::LocalPid(pid) | SendDest::RemotePid(pid) => {
+                Term::pid(DreamPid::new(pid.clone()))
+            }
+            SendDest::LocalName(name) => Term::atom(name.clone()),
+            SendDest::RemoteName { node, name } => {
+                Term::tuple2(Term::atom(name.clone()), Term::atom(node.clone()))
+            }
+            SendDest::AliasRef { alias_ref, .. } | SendDest::LocalAliasRef { alias_ref } => {
+                Term::reference(DreamRef::new(alias_ref.clone()))
+            }
+        };
+        self.emit_native_send_trace(&from, trace_target, msg.clone());
+
         match dest {
             SendDest::LocalPid(pid) => {
                 if self.table.send(&pid, msg) {
@@ -5041,6 +5060,7 @@ impl Scheduler {
                 // Use the ordinary process send primitive so local routing,
                 // remote distribution, wakeups, and seq-trace token handling
                 // stay identical to a BEAM process executing `!`.
+                self.emit_native_send_trace(pid, dest.clone(), msg.clone());
                 let _ = self.table.deliver_send(pid, &dest, &msg, true);
                 if let Some(proc) = self.table.get_mut(pid) {
                     proc.set_fiber_park(FiberPark::Deliver(FiberDeliver::EffectDone));
@@ -5056,6 +5076,24 @@ impl Scheduler {
                 req,
                 deadline_ms,
             } => self.apply_fiber_multi_call(pid, servers, req, deadline_ms),
+        }
+    }
+
+    /// Emit the ordinary sender-side `erlang:trace/3` event for a send that
+    /// originates outside the bytecode interpreter.
+    ///
+    /// Fiber and host-process effects still act on behalf of a real process.
+    /// Reading that process's trace state here keeps their sends observable at
+    /// the same pre-delivery point as the interpreter's `send` opcode.
+    fn emit_native_send_trace(&mut self, sender: &ErlPid, to: Term, msg: Term) {
+        use dreamvm_bif_erlang::trace::{emit_send_event, process_trace_pair};
+        use dreamvm_trace::flags::TRACE_SEND;
+
+        let (flags, tracer) = process_trace_pair(&self.table, sender);
+        if flags & TRACE_SEND != 0
+            && let Some(tracer) = tracer
+        {
+            emit_send_event(&mut self.table, sender, &tracer, msg, to);
         }
     }
 

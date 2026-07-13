@@ -25,7 +25,7 @@
 //! 4. `RustProcessHost::drive` flushes the supervisor's mailbox ->
 //!    `handle_message` forwards the envelope to the drive task.
 //! 5. The drive task decodes the envelope, reads the file, and replies via the
-//!    substrate -> `HostOp::Reply { to: CallerPid, msg: {Mref, {ok, Bin}} }`.
+//!    substrate -> `HostOp::Reply { from: ServerPid, to: CallerPid, ... }`.
 //! 6. `run_one` drains the reply: it lands in the caller's mailbox and flips
 //!    the caller `Waiting -> Runnable` (the parked `receive {Mref, Reply}`
 //!    would now match).
