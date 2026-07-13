@@ -1178,19 +1178,18 @@ pub fn bif_nodes_2(arg: Term, opts: Term) -> Result<Term, Exception> {
 ///   integer value is accepted and `0` is returned (the current count).
 ///
 /// - `schedulers_online` -- runtime-adjustable online scheduler count.
-///   DREAM is single-scheduler (count is always 1), so `1` is the only valid
-///   value: any `N < 1` or `N > 1` raises `badarg`, matching OTP's
-///   `erts_set_schedulers_online` EINVAL bounds check
-///   (`erl_process.c:8241-8246`). Returns the prior online count, always `1`.
+///   Values from one through the VM's configured scheduler count are accepted;
+///   values outside that range raise `badarg`. Returns the prior online count.
 ///   OTP: `bif.c::system_flag_2` `am_schedulers_online` ->
-///   `erts_set_schedulers_online`. Pool resize is a no-op (single-scheduler).
+///   `erts_set_schedulers_online`.
 ///
 /// - `cpu_topology` -- set the CPU topology used by the scheduler bind logic.
 ///   Deprecated in OTP 17, removed in OTP 18, but still present in some
 ///   Erlang code that probes the VM. DREAM has no scheduler binding; any
 ///   term is accepted and the prior value is returned.
 ///   OTP: `bif.c::system_flag_2` `cpu_topology` -> `erts_set_cpu_topology`.
-///   STUB: stored in a static cell; never consulted by the scheduler.
+///   The value is stored per VM for honest read-back; DREAM does not currently
+///   use it to bind scheduler threads.
 ///
 /// - `microstate_accounting` -- enable/disable/reset per-thread microstate
 ///   accounting (`msacc`). Accepted values: `true`, `false`, `reset`. Returns
@@ -1204,9 +1203,10 @@ pub fn bif_nodes_2(arg: Term, opts: Term) -> Result<Term, Exception> {
 /// - `error_logger` -- set or clear the legacy error_logger process/atom.
 ///   OTP 21+ uses `logger`; this flag is the backward-compat surface.
 ///   Accepts `silent`, `tty`, `false`, or a PID/port; tracks the value
-///   in a static cell and returns the prior value.
+///   per VM and returns the prior value.
 ///
-/// - `system_logger` -- see prior art (system-level log sink, iter 57).
+/// - `system_logger` -- stores the VM's system-level log destination and
+///   returns the prior value.
 ///
 /// All other flags raise `badarg`, matching OTP's runtime behaviour for
 /// unknown flags.
@@ -1225,15 +1225,6 @@ pub fn bif_system_flag_2(
     value: Term,
     table: &mut dreamvm_process::ProcessTable,
 ) -> Result<Term, Exception> {
-    use std::sync::{Mutex, OnceLock};
-
-    static SYSTEM_LOGGER: OnceLock<Mutex<Term>> = OnceLock::new();
-    static ERROR_LOGGER: OnceLock<Mutex<Term>> = OnceLock::new();
-    // VM-global outstanding-system-request limit. Default 64 (OTP
-    // `erts_beam_bif_load_init` initial value). No cross-crate read side yet.
-    static OUTSTANDING_SYS_REQ_LIMIT: std::sync::atomic::AtomicUsize =
-        std::sync::atomic::AtomicUsize::new(64);
-
     match flag.view() {
         ReprView::Atom(a) => {
             let name = a.atom().as_str();
@@ -1386,8 +1377,10 @@ pub fn bif_system_flag_2(
                     if !(1..=ERTS_MAX_PROCESSES).contains(&n) {
                         return Err(Exception::badarg_no_interner());
                     }
-                    let prev = OUTSTANDING_SYS_REQ_LIMIT
-                        .swap(n as usize, std::sync::atomic::Ordering::AcqRel);
+                    let prev = crate::vm_registries::with_current_or_fallback(|vm| {
+                        vm.system_flags
+                            .swap_outstanding_system_requests_limit(n as usize)
+                    });
                     Ok(Term::from(prev as i64))
                 }
 
@@ -1476,20 +1469,10 @@ pub fn bif_system_flag_2(
                 // "cpu_topology" branch (~line 5254).
                 // ----------------------------------------------------------
                 "cpu_topology" => {
-                    static CPU_TOPOLOGY: OnceLock<Mutex<Term>> = OnceLock::new();
-                    let cell = CPU_TOPOLOGY.get_or_init(|| Mutex::new(atom_named("undefined")));
-                    let mut guard = cell.lock().expect("cpu_topology lock poisoned");
-                    // Detach off-heap before storing in the process-independent
-                    // CPU_TOPOLOGY static: the setter's arena is freed on its exit
-                    // (or next major GC), so a raw process-heap box would dangle --
-                    // heap-use-after-free on read-back. Off-heap is heap-independent
-                    // AND atomic, the ETS / persistent_term / timer-wheel rule.
-                    // No-op-shaped under the Box-RAII flip. See trace.rs
-                    // set_system_monitor for the same fix on the monitor store.
-                    let value = value.copy_into(&mut dreamvm_term::Arena::off_heap());
-                    let prev = std::mem::replace(&mut *guard, value);
                     // STUB: stored for honest read-back; DREAM has no CPU binding.
-                    Ok(prev)
+                    Ok(crate::vm_registries::with_current_or_fallback(|vm| {
+                        vm.system_flags.swap_cpu_topology(&value)
+                    }))
                 }
 
                 // ----------------------------------------------------------
@@ -1622,17 +1605,9 @@ pub fn bif_system_flag_2(
                         ReprView::Tuple(v) if v.len() == 2 => {}
                         _ => return Err(Exception::badarg_no_interner()),
                     }
-                    let cell = ERROR_LOGGER.get_or_init(|| Mutex::new(atom_false()));
-                    let mut guard = cell.lock().expect("error_logger lock poisoned");
-                    // Detach off-heap before storing in the process-independent
-                    // ERROR_LOGGER static: a raw process-heap box (the `{file,
-                    // Filename}` tuple) dangles once the setter's arena is freed --
-                    // heap-use-after-free on read-back. Off-heap is heap-independent
-                    // + atomic (the ETS / persistent_term rule); no-op-shaped under
-                    // the Box-RAII flip. See trace.rs set_system_monitor.
-                    let value = value.copy_into(&mut dreamvm_term::Arena::off_heap());
-                    let prev = std::mem::replace(&mut *guard, value);
-                    Ok(prev)
+                    Ok(crate::vm_registries::with_current_or_fallback(|vm| {
+                        vm.system_flags.swap_error_logger(&value)
+                    }))
                 }
 
                 // ----------------------------------------------------------
@@ -1735,21 +1710,11 @@ pub fn bif_system_flag_2(
                 },
 
                 // ----------------------------------------------------------
-                // system_logger -- system-level log sink (iter 57).
+                // system_logger -- system-level log destination.
                 // ----------------------------------------------------------
-                "system_logger" => {
-                    let cell = SYSTEM_LOGGER.get_or_init(|| Mutex::new(atom_undefined()));
-                    let mut guard = cell.lock().expect("system_logger lock poisoned");
-                    // Detach off-heap before storing in the process-independent
-                    // SYSTEM_LOGGER static: a raw process-heap box dangles once the
-                    // setter's arena is freed -- heap-use-after-free on read-back.
-                    // Off-heap is heap-independent + atomic (the ETS /
-                    // persistent_term rule); no-op-shaped under the Box-RAII flip.
-                    // See trace.rs set_system_monitor.
-                    let value = value.copy_into(&mut dreamvm_term::Arena::off_heap());
-                    let prev = std::mem::replace(&mut *guard, value);
-                    Ok(prev)
-                }
+                "system_logger" => Ok(crate::vm_registries::with_current_or_fallback(|vm| {
+                    vm.system_flags.swap_system_logger(&value)
+                })),
 
                 _ => Err(Exception::badarg_no_interner()),
             }
@@ -7113,6 +7078,29 @@ mod phase4_iter_tests {
         let pid = table.spawn(dreamvm_process::SpawnOpts::default());
         bif_system_flag_2_inner(&dreamvm_term::Pid::new(pid), flag, value, &mut table)
     }
+
+    fn sysflag_on_vm(
+        vm: std::sync::Arc<crate::vm_registries::VmRegistries>,
+        flag: Term,
+        value: Term,
+    ) -> Result<Term, Exception> {
+        struct ClearVm;
+        impl Drop for ClearVm {
+            fn drop(&mut self) {
+                crate::vm_registries::clear_current_vm();
+            }
+        }
+
+        let atom_table = std::sync::Arc::new(dreamvm_atom_table::AtomTable::default());
+        let mut table = dreamvm_process::ProcessTable::new_with_spawn_defaults(
+            atom_table,
+            std::sync::Arc::clone(&vm.spawn_defaults),
+        );
+        let pid = table.spawn(dreamvm_process::SpawnOpts::default());
+        crate::vm_registries::set_current_vm(vm);
+        let _clear = ClearVm;
+        bif_system_flag_2_inner(&dreamvm_term::Pid::new(pid), flag, value, &mut table)
+    }
     fn bin(s: &str) -> Term {
         Term::binary(s.as_bytes().to_vec())
     }
@@ -8594,8 +8582,6 @@ mod phase4_iter_tests {
 
     #[test]
     fn system_flag_outstanding_system_requests_limit() {
-        // Store/prior + bounds in one test: both share the process-global
-        // OUTSTANDING_SYS_REQ_LIMIT static, so serialising here avoids races.
         let a = atom("outstanding_system_requests_limit");
 
         // Bounds: 0 / -1 / ERTS_MAX_PROCESSES+1 -> badarg; the max is accepted.
@@ -8627,6 +8613,75 @@ mod phase4_iter_tests {
 
         // Restore the default.
         let _ = sysflag(a, Term::int(64));
+    }
+
+    #[test]
+    fn stored_system_flags_are_isolated_per_vm() {
+        let vm_a = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
+        let vm_b = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
+
+        let file_destination = Term::tuple(vec![atom("file"), bin("a.log")]);
+        let prior_a = sysflag_on_vm(
+            std::sync::Arc::clone(&vm_a),
+            atom("error_logger"),
+            file_destination,
+        )
+        .unwrap();
+        assert_eq!(prior_a, atom("false"));
+
+        let prior_b = sysflag_on_vm(
+            std::sync::Arc::clone(&vm_b),
+            atom("error_logger"),
+            atom("silent"),
+        )
+        .unwrap();
+        assert_eq!(prior_b, atom("false"));
+
+        let stored_a = sysflag_on_vm(
+            std::sync::Arc::clone(&vm_a),
+            atom("error_logger"),
+            atom("tty"),
+        )
+        .unwrap();
+        assert_eq!(stored_a, Term::tuple(vec![atom("file"), bin("a.log")]));
+
+        let prior_limit_a = sysflag_on_vm(
+            std::sync::Arc::clone(&vm_a),
+            atom("outstanding_system_requests_limit"),
+            Term::int(100),
+        )
+        .unwrap();
+        let prior_limit_b = sysflag_on_vm(
+            std::sync::Arc::clone(&vm_b),
+            atom("outstanding_system_requests_limit"),
+            Term::int(200),
+        )
+        .unwrap();
+        assert_eq!(prior_limit_a, Term::int(64));
+        assert_eq!(prior_limit_b, Term::int(64));
+
+        let prior_system_logger = sysflag_on_vm(
+            std::sync::Arc::clone(&vm_a),
+            atom("system_logger"),
+            Term::tuple(vec![atom("file"), bin("system.log")]),
+        )
+        .unwrap();
+        assert_eq!(prior_system_logger, atom("undefined"));
+
+        let prior_topology_a = sysflag_on_vm(
+            vm_a,
+            atom("cpu_topology"),
+            Term::cons(atom("node_a"), Term::nil()),
+        )
+        .unwrap();
+        let prior_topology_b = sysflag_on_vm(
+            vm_b,
+            atom("cpu_topology"),
+            Term::cons(atom("node_b"), Term::nil()),
+        )
+        .unwrap();
+        assert_eq!(prior_topology_a, atom("undefined"));
+        assert_eq!(prior_topology_b, atom("undefined"));
     }
 
     // -- trace_control_word --

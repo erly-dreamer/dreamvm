@@ -62,6 +62,84 @@ use std::sync::{Arc, RwLock};
 use dreamvm_process::SpawnDefaultsStore;
 use dreamvm_trace::registry::SessionMap;
 
+/// Mutable `erlang:system_flag/2` values that belong to one VM.
+///
+/// Logger destinations are detached from the calling process heap before they
+/// enter this store. That matters for tuple values such as `{file, Path}`:
+/// retaining the caller's boxed term would leave a dangling heap reference
+/// after that process collects.
+pub struct SystemFlagState {
+    error_logger: std::sync::Mutex<dreamvm_term::OffHeapTerm>,
+    system_logger: std::sync::Mutex<dreamvm_term::OffHeapTerm>,
+    cpu_topology: std::sync::Mutex<dreamvm_term::OffHeapTerm>,
+    outstanding_system_requests_limit: AtomicUsize,
+}
+
+impl SystemFlagState {
+    fn new() -> Self {
+        let atom = |name: &[u8]| {
+            dreamvm_term::Term::atom(
+                erly_symbols::Atom::from_utf8(name).expect("system flag default atom"),
+            )
+        };
+        Self {
+            error_logger: std::sync::Mutex::new(dreamvm_term::OffHeapTerm::detach(&atom(b"false"))),
+            system_logger: std::sync::Mutex::new(dreamvm_term::OffHeapTerm::detach(&atom(
+                b"undefined",
+            ))),
+            cpu_topology: std::sync::Mutex::new(dreamvm_term::OffHeapTerm::detach(&atom(
+                b"undefined",
+            ))),
+            outstanding_system_requests_limit: AtomicUsize::new(64),
+        }
+    }
+
+    /// Replace the legacy error-logger destination and return its prior value.
+    pub fn swap_error_logger(&self, value: &dreamvm_term::Term) -> dreamvm_term::Term {
+        let detached = dreamvm_term::OffHeapTerm::detach(value);
+        std::mem::replace(
+            &mut *self
+                .error_logger
+                .lock()
+                .expect("error_logger lock poisoned"),
+            detached,
+        )
+        .into_term()
+    }
+
+    /// Replace the system-logger destination and return its prior value.
+    pub fn swap_system_logger(&self, value: &dreamvm_term::Term) -> dreamvm_term::Term {
+        let detached = dreamvm_term::OffHeapTerm::detach(value);
+        std::mem::replace(
+            &mut *self
+                .system_logger
+                .lock()
+                .expect("system_logger lock poisoned"),
+            detached,
+        )
+        .into_term()
+    }
+
+    /// Replace the VM's logical CPU topology and return its prior value.
+    pub fn swap_cpu_topology(&self, value: &dreamvm_term::Term) -> dreamvm_term::Term {
+        let detached = dreamvm_term::OffHeapTerm::detach(value);
+        std::mem::replace(
+            &mut *self
+                .cpu_topology
+                .lock()
+                .expect("CPU topology lock poisoned"),
+            detached,
+        )
+        .into_term()
+    }
+
+    /// Replace the outstanding-system-request limit and return its prior value.
+    pub fn swap_outstanding_system_requests_limit(&self, value: usize) -> usize {
+        self.outstanding_system_requests_limit
+            .swap(value, Ordering::AcqRel)
+    }
+}
+
 /// Cookie store: VM-wide default + per-node overrides.
 ///
 /// Mirrors OTP's `auth` gen_server state: one default cookie returned by
@@ -102,6 +180,8 @@ pub struct VmRegistries {
     /// `erlang:statistics(wall_clock | runtime | reductions |
     /// exact_reductions)`. Shared by sibling schedulers, never between VMs.
     pub runtime_metrics: Arc<dreamvm_resources::runtime_metrics::RuntimeMetrics>,
+    /// Mutable `system_flag/2` values and heap-independent logger destinations.
+    pub system_flags: Arc<SystemFlagState>,
     /// Defaults applied to processes spawned by this VM and the stacktrace
     /// depth consulted while its scheduler slot is active.
     pub spawn_defaults: Arc<SpawnDefaultsStore>,
@@ -608,6 +688,7 @@ impl VmRegistries {
             prepared_code: Arc::new(crate::prepared_code::PreparedCodeRegistry::new()),
             gc_accounting: Arc::new(dreamvm_gc::GcAccounting::new()),
             runtime_metrics: Arc::new(dreamvm_resources::runtime_metrics::RuntimeMetrics::new()),
+            system_flags: Arc::new(SystemFlagState::new()),
             spawn_defaults,
             cookies: RwLock::new(CookieStore::default()),
             is_alive: std::sync::atomic::AtomicBool::new(false),

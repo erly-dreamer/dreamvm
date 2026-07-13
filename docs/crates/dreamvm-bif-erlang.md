@@ -1668,14 +1668,20 @@ Keys implemented:
   the OTP-shaped `[#{type=>scheduler, id=>Id, counters=>#{State=>Ns,...}}]`
   list. See the `msacc` section below.
 
-Delta tracking uses per-key `AtomicI64` process-globals in the
-`stats_last_call` module; thread-safe under single-scheduler model.
+Delta tracking lives in the VM-owned runtime metrics handle. Independent VMs
+have independent totals and destructive last-call baselines.
 
 Unrecognised keys raise `badarg` (BEAM-compat: OTP `statistics_1` in
 `bif.c` ends with `BIF_ERROR(BIF_P, BADARG)`).
 
 Test coverage: `erlang_statistics_wall_clock_runtime_reductions_shapes`,
 `erlang_statistics_other_keys_return_without_raising`.
+
+Mutable `system_flag/2` values also follow VM ownership. Legacy
+`error_logger` and `system_logger` destinations and the logical CPU topology
+are stored as heap-independent terms, so boxed values remain valid after the
+setting process collects. The outstanding-system-request limit is isolated in
+the same store.
 
 ### Microstate accounting (`msacc`)
 
