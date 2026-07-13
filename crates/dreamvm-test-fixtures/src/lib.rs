@@ -188,6 +188,10 @@ static FACTORIAL_BEAM: &[u8] = include_bytes!("../fixtures/factorial.beam");
 /// so the emitted `.beam` carries no typed-register operands (empty operand
 /// type-fact table on lowering). See `sources/factorial_no_type_opt.erl`.
 static FACTORIAL_NO_TYPE_OPT_BEAM: &[u8] = include_bytes!("../fixtures/factorial_no_type_opt.beam");
+// Fiber process-home resolver callbacks. These deliberately return a pid from
+// a non-pid name so tests cannot pass without executing whereis_name/1.
+static FIBER_VIA_REGISTRY_BEAM: &[u8] = include_bytes!("../fixtures/fiber_via_registry.beam");
+static GLOBAL_BEAM: &[u8] = include_bytes!("../fixtures/global.beam");
 /// NIF-5 zstd differential driver (`zstd:compress`/`decompress` via bytecode).
 static ZSTD_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/zstd_probe.beam");
 // v0.5 Phase 1 (task #70) driver: exercises the prim_file:* +
@@ -1833,6 +1837,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "xcache_target_gen2" => XCACHE_TARGET_GEN2_BEAM,
         "factorial" => FACTORIAL_BEAM,
         "factorial_no_type_opt" => FACTORIAL_NO_TYPE_OPT_BEAM,
+        "fiber_via_registry" => FIBER_VIA_REGISTRY_BEAM,
+        "global" => GLOBAL_BEAM,
         "zstd_probe" => ZSTD_PROBE_BEAM,
         "file_bif_test" => FILE_BIF_TEST_BEAM,
         "gc_stats_probe" => GC_STATS_PROBE_BEAM,
@@ -2434,6 +2440,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "fairness_producer_consumer",
         "fairness_spawn_burst",
         "fib",
+        "fiber_via_registry",
         "file_bif_test",
         "float_arith",
         "foldl_closure_env_test",
@@ -2485,6 +2492,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "gc_stats_probe",
         "gc_stress",
         "gen_event_probe",
+        "global",
         "groups_SUITE",
         "guards",
         "hibernate_reclaim",

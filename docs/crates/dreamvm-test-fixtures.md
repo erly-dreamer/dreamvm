@@ -247,10 +247,12 @@ signal to revisit.
   reachable through `fixture_bytes` is listed (no orphaned fixture
   escapes coverage). These tests are fast and have no external
   dependencies.
-- **Integration consumers**: `dreamvm-loader`, `dreamvm-interp`, and
-  `dreamvm-bif-erlang` use these fixtures as their primary real-input
-  source. Those crates' tests are the functional validation; this
-  crate's tests only verify the loader API surface.
+- **Integration consumers**: `dreamvm-loader`, `dreamvm-interp`,
+  `dreamvm-bif-erlang`, and `dreamvm-host-runtime` use these fixtures as
+  real-input sources. The host runtime's process-home coverage uses the
+  committed `global` and `fiber_via_registry` callbacks so resolver tests do
+  not discover or run a compiler. Consumer tests provide the functional
+  validation; this crate's tests only verify the loader API surface.
 - **No differential oracle here.** This crate is infrastructure; it
   has no BEAM-observable behaviour to pin. The oracle discipline (per
   ADR 0008) applies to the consuming crates, not the fixture store.

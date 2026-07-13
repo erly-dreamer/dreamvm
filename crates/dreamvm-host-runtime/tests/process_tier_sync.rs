@@ -10,10 +10,6 @@ use std::sync::mpsc::channel;
 use std::time::Duration;
 
 #[cfg(feature = "beam")]
-use std::path::{Path, PathBuf};
-#[cfg(feature = "beam")]
-use std::process::Command;
-#[cfg(feature = "beam")]
 use std::sync::Arc;
 
 #[cfg(feature = "beam")]
@@ -54,13 +50,6 @@ fn booted_vm() -> SchedulerRuntime {
 }
 
 #[cfg(feature = "beam")]
-fn erlc_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let erlc = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1/bin/erlc");
-    erlc.is_file().then_some(erlc)
-}
-
-#[cfg(feature = "beam")]
 struct TableLowerer<'a>(&'a AtomTable);
 
 #[cfg(feature = "beam")]
@@ -71,28 +60,9 @@ impl AtomLowerer for TableLowerer<'_> {
 }
 
 #[cfg(feature = "beam")]
-fn compile_resolver(sched: &mut Scheduler, erlc: &Path, module: &str) {
-    let dir = tempfile::tempdir().expect("resolver tempdir");
-    let source = format!(
-        "-module({module}).\n-export([whereis_name/1]).\n\
-         whereis_name({{Pid, resolver_probe}}) when is_pid(Pid) ->\n\
-             Pid.\n"
-    );
-    let erl = dir.path().join(format!("{module}.erl"));
-    std::fs::write(&erl, source).expect("write resolver source");
-    assert!(
-        Command::new(erlc)
-            .arg("-o")
-            .arg(dir.path())
-            .arg(&erl)
-            .status()
-            .expect("run erlc")
-            .success(),
-        "erlc failed for {module}"
-    );
-    let bytes =
-        std::fs::read(dir.path().join(format!("{module}.beam"))).expect("read resolver beam");
-    let repr = dreamvm_loader::parse_beam(&bytes).expect("parse resolver beam");
+fn install_resolver_fixture(sched: &mut Scheduler, module: &str) {
+    let bytes = dreamvm_test_fixtures::fixture_bytes(module);
+    let repr = dreamvm_loader::parse_beam(bytes).expect("parse resolver beam");
     let lowered: DreamModule = lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new())
         .expect("lower resolver beam");
     sched.register_module(Arc::new(lowered));
@@ -219,13 +189,9 @@ fn fiber_name_on_node_send_and_call_use_the_registered_process() {
 #[cfg(feature = "beam")]
 #[test]
 fn fiber_global_and_via_destinations_run_beam_resolvers_then_resume() {
-    let Some(erlc) = erlc_path() else {
-        eprintln!("skip: pinned erlc not installed");
-        return;
-    };
     let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
-    compile_resolver(&mut sched, &erlc, "global");
-    compile_resolver(&mut sched, &erlc, "fiber_via_registry");
+    install_resolver_fixture(&mut sched, "global");
+    install_resolver_fixture(&mut sched, "fiber_via_registry");
     let vm = SchedulerRuntime::spawn(sched);
     let node = vm.node().clone();
     let reply_node = node.clone();

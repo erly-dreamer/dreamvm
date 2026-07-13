@@ -827,7 +827,13 @@ is a fix-now bug under the standing parity bar, never a CONTINGENT entry.
 - **[Perf/sched]** Acceptor-pool single-mutex scale-out (Phase 6.2 fixed the deadlock). Trigger: load characterisation. Per-pool GC variation -- trigger: pool-policy diversity in scheduler design.
 - **[Perf/unsafe]** `unsafe-gc` arena, `unsafe-threaded-dispatch`, `unsafe-mailbox-linked-list` -- ADR 0009: feature-gated, default off, criterion evidence >=20% on a realistic workload.
 - **[Perf/load]** Streaming/mmap `.beam` load path (trigger: load time in benchmarks); `SelectVal Box<[...]>` vs Vec (trigger: criterion data).
-- **[Test-infra]** Opt-in `cargo xtask verify-fixtures-deep` (byte-for-byte recompile-and-compare of every committed `.beam`, ~288 erlc, too slow for `just gate`). Revisit only if a real same-config byte drift is observed.
+- **[Test-infra]** Add an opt-in `cargo xtask verify-fixtures-deep` that
+  recompiles and byte-compares every committed `.beam`; it is too slow for
+  `just gate`. The trigger has fired: a canonical regeneration under the
+  recorded OTP and compile-pipeline fingerprint changed
+  `cfg_reload_driver.beam` while every other existing fixture stayed stable.
+  First determine whether that blob was stale or the source exposes compiler
+  nondeterminism, then use the deep check to find any other mismatches.
 - **[Single-binary]** Tiny executable-wrapper fallback for filesystems without
   symlink support (the `dreamvm link` alternative). Implement when a target
   filesystem requires it.

@@ -8,8 +8,8 @@
 
 otp_version      = "29.0.1"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-07-13T11:36:05Z"
-git_commit       = "b10fd041904bf4cd2cff2ec55602b2ea21fbf07a"
+generated_at     = "2026-07-13T19:00:24Z"
+git_commit       = "047819cb505d85627e4b2c665adb9d3e1fa1c987"
 
 [sources]
 alloc_pressure_probe = "97c2e4bf3ab50d50e07c8655a86987b892ffade14778dd2e76f07688b0f221d8"
@@ -79,6 +79,7 @@ fairness_balanced = "6ca61b508ecda7064ac35d49ca8e242fb014d2049eb9d2a80c25f681c2f
 fairness_producer_consumer = "8a219efa6b705248c1b6fb66ca18fea0550f580b6bec07d1f6dec518710a5a9e"
 fairness_spawn_burst = "da53467c0bacf409aaf05e0497b9c71161475f962e39240f1ca60078bf6897c9"
 fib = "ee5692f7e8d156c4a589635ce529c0b841a70faec8195498306abc6828547c50"
+fiber_via_registry = "a49b5686218e563552b5caccb76d2ea3add62e0ac616d319247447e779abf994"
 file_bif_test = "aa5a25def7b6db46992308a169233e441fc0ea6479657a6802f0980dae838859"
 file_diff_oracle = "a8e76d9b2043262ae6c3c89610b78b1e04a21bcf53f9713b953ab040e4f59591"
 float_arith = "4cb9239cbd888dc4af013fde84e7ca3abbfed4149f134bb6762b6d4932f24202"
@@ -145,6 +146,7 @@ gc_stress = "0093ca377626ebe2ef4ff94fe17470a321b5640797939ac991f0aaaccac5d360"
 ge_sup_driver = "07d3003c017362392af8eaee37d85289b7cb9aea06eac59543c9ba9e00e092dd"
 gen_call_error_driver = "8fce0b509b66244fd215ad897c56250978b09995749b535388e99c59956f4483"
 gen_event_probe = "2b84b48b0e60fe976d3bb8cb8bba5cbbbc7a9daad9f9baa4f3f502b6aba08218"
+global = "a2ec21b06fbed7b20aed9c213af23c96d0a65af4d32ffcb3da91e5e7348b57ca"
 groups_SUITE = "0f99e4e19bbcc545ab913f469300fe79eb5ca72ac484078979a35abafbc6f286"
 gss_composed_driver = "bc8b15552381265b9c3db767eeb68f521b84a9363e08546c3196cc26613335de"
 gss_fs2_driver = "ec19d89e7f0b47b4d016613e12834c74ba02aafb7fedb4ac09d945f66e15ca7a"
