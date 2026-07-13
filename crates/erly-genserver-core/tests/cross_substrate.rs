@@ -65,6 +65,44 @@ impl GenServer for Counter {
     }
 }
 
+#[test]
+fn exit_trapping_is_explicit_opt_in() {
+    struct Trapping;
+
+    impl GenServer for Trapping {
+        type State = ();
+
+        fn init(_args: Term) -> Result<Self::State, Term> {
+            Ok(())
+        }
+
+        fn trap_exit() -> bool {
+            true
+        }
+
+        fn handle_call(state: Self::State, _envelope: GenCallEnvelope) -> CallReply<Self::State> {
+            CallReply::Reply {
+                reply_term: Term::Nil,
+                state,
+            }
+        }
+
+        fn handle_cast(state: Self::State, _msg: Term) -> CastReply<Self::State> {
+            CastReply::Continue { state }
+        }
+
+        fn handle_info(state: Self::State, _msg: Term) -> InfoReply<Self::State> {
+            InfoReply::Continue { state }
+        }
+    }
+
+    assert!(
+        !Counter::trap_exit(),
+        "the default must match OTP's non-trapping gen_server process"
+    );
+    assert!(Trapping::trap_exit(), "callbacks can opt in explicitly");
+}
+
 /// Build a `'$gen_call'` envelope carrying `request`, tagged so the stub can
 /// record the reply target.
 fn gen_call(request: Term) -> SubstrateEvent {

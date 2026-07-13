@@ -383,8 +383,8 @@ pub fn dispatch_continue<G: GenServer>(state: G::State, cont: Term) -> ContinueA
 /// 1. Allocate a fresh local pid and register it under `name` atomically via
 ///    [`NodeSubstrate::spawn_local_named`], so no peer can race a
 ///    `gen_server:call` to the name before the mailbox is live. The
-///    `trap_exit` flag is taken from [`GenServer::trap_exit`] (default `true`,
-///    matching OTP's `proc_lib`-based spawn semantics).
+///    `trap_exit` flag is taken from [`GenServer::trap_exit`] (default `false`,
+///    matching OTP's ordinary process default).
 /// 2. Call `G::init(init_args)` on the caller's thread. On failure, tear the
 ///    process down via [`NodeSubstrate::terminate_local`] -- which unregisters
 ///    the name AND frees the mailbox slot, exactly as OTP's `init_it/6` does --

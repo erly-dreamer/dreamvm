@@ -106,9 +106,12 @@ model ("which callback, with what").
 ```text
 // callback.rs
 trait GenServer { type State; init; init_timeout (default Infinity);
+                  init_continue (default None);
+                  handle_continue (default stop);
                   handle_call; handle_cast; handle_info;
                   handle_sys (default ignore);
-                  trap_exit (default true); terminate }
+                  trap_exit (default false); terminate }
+enum ContinueReply<S> { NoReply, NoReplyTimeout, Hibernate, Continue, Stop }
 enum CallReply<S> { Reply, ReplyTimeout, ReplyHibernate,
                     Defer, DeferTimeout, DeferHibernate, Stop, StopNoReply }
 enum CastReply<S> { Continue, ContinueTimeout, Hibernate, Stop }
@@ -145,6 +148,9 @@ enum ApplyResult<S> {
     StopWithReply { envelope: Box<GenCallEnvelope>, reply_term: Term,
                     reason: Term, state: S },
 }
+enum ContinueApply<S> { Done, Timeout, Hibernate, Chain, Stop }
+fn dispatch_continue<G: GenServer>(state: G::State, cont: Term)
+    -> ContinueApply<G::State>
 fn outcome_from_call_reply<St>(CallReply<St>, GenCallEnvelope) -> Outcome<St>
 fn outcome_from_cast_reply<St>(CastReply<St>) -> Outcome<St>
 fn outcome_from_info_reply<St>(InfoReply<St>) -> Outcome<St>
@@ -183,16 +189,6 @@ pub use erly_node_substrate::SystemMessage;
   pump node events. A proper fix needs the tokio awaitable node-event
   primitive (a node-tier change); tracked in `backlog.md` (latent bugs
   #1/#2).
-
-- **`handle_continue` support.** OTP's `gen_server` supports returning
-  `{continue, Continue}` from any callback to trigger `handle_continue/2`
-  before the next external message is processed (`gen_server.erl:439-442`,
-  `:2290-2299`). This requires a new `HandleContinueReply` variant, a new
-  callback, new `Outcome` plumbing through `apply_outcome`, and new drive
-  loop integration in the blocking and tokio bridges. None of this exists
-  yet. Trigger: a consumer building a stateful protocol gen_server where
-  init-time work must yield to the message loop quickly without blocking
-  the mailbox.
 
 - **Named-timeout actions (`{timeout, T, Msg}`).**
   The **integer receive-timeout** leg (`{noreply, State, Timeout}` /

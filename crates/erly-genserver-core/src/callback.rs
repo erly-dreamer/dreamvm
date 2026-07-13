@@ -399,17 +399,16 @@ pub trait GenServer: Send + 'static {
 
     /// Whether the process should trap EXIT signals.
     ///
-    /// When `true` (the default), EXIT signals from linked processes are
+    /// When `true`, EXIT signals from linked processes are
     /// converted to `{'EXIT', From, Reason}` messages and delivered via
-    /// [`GenServer::handle_info`], matching OTP's `gen_server` behaviour:
-    /// OTP spawns gen_server processes via `proc_lib`, which sets
-    /// `process_flag(trap_exit, true)` before calling `init` so the
-    /// supervisor link does not kill the gen_server on a linked-process exit.
+    /// [`GenServer::handle_info`].
     ///
-    /// Override to return `false` if the process should propagate EXIT signals
-    /// instead of converting them to messages.
+    /// The default is `false`, matching OTP's ordinary process default.
+    /// `proc_lib` links a `gen_server` to its parent but does not enable
+    /// `trap_exit`; an abnormal exit from a linked process therefore stops the
+    /// server unless its callback explicitly opts in.
     fn trap_exit() -> bool {
-        true
+        false
     }
 
     /// Called when the server is stopping. `reason` is the stop reason
