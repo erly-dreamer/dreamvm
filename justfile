@@ -223,6 +223,7 @@ acceptance: _acceptance-runtime
     # parallel-load flakes; run serially here under their own --test-threads=1.
     cargo test -p dreamvm-cli --test dream_build_application_bundle -- --ignored --test-threads=1
     cargo test -p dreamvm-cli --test dream_build_mix_producer -- --ignored --test-threads=1
+    cargo test -p dreamvm-cli --test dream_build_beam_projects -- --ignored --test-threads=1
     cargo test -p dreamvm-cli --test dream_build_runtime_profiles -- --ignored --test-threads=1
     cargo test -p dreamvm-cli --test dream_erl_smoke -- --ignored --test-threads=1
     cargo test -p dreamvm-cli --test dream_application_crash_node_down_diff -- --ignored --test-threads=1
