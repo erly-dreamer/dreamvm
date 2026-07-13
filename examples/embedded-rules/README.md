@@ -1,18 +1,21 @@
 # Embed Erlang rules in a Rust application
 
 This example starts an OTP-capable DREAM VM inside a Rust program. Rust calls
-`order_rules:quote/2` with typed arguments. The Erlang function makes an
-ordinary `gen_server:call/2` back to a typed Rust service, then returns a tuple
-that Rust decodes as `Quote`.
+`order_rules:quote/2` through a generated typed import. The Erlang function
+makes an ordinary `gen_server:call/2` back to a typed Rust service, then
+returns a tuple that Rust decodes as `Quote`.
 
 The manifest has one dependency, `dreamvm-native`. Its default `beam` feature
 is the smallest SDK capability that can execute OTP bytecode.
 
+The `#[beam_module]` declaration records the MFA and its Rust argument and
+return types. Its generated blocking wrapper is appropriate here because the
+example runs on its main OS thread; async applications use the generated
+`quote_async` wrapper with a timeout.
+
 The Erlang source is included in the executable and compiled by OTP modules
-running inside DREAM through `compile_and_load_blocking`; this synchronous
-example runs on its main OS thread. Tokio applications use the async
-`compile_and_load` method with a timeout. Compilation does not invoke `erlc` or
-start another VM.
+running inside DREAM through `compile_and_load_blocking`. Compilation does not
+invoke `erlc` or start another VM.
 This development setup reads the OTP modules from an installed code path. When
 `DREAM_OTP_ROOT` is unset, the example asks `erl` once for that path. Use a
 `RuntimeBundle::otp` archive or `dreamvm build` when the result must carry OTP

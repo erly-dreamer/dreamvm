@@ -26,6 +26,13 @@ struct Quote {
     total: u64,
 }
 
+#[beam_module("order_rules")]
+mod order_rules {
+    /// Calculate an order quote through the bundled Erlang rules module.
+    #[import]
+    pub fn quote(subtotal: u64, credits: u64) -> Quote;
+}
+
 struct DiscountRules;
 
 impl TypedGenServer for DiscountRules {
@@ -114,16 +121,15 @@ fn run() -> Result<Quote, Box<dyn std::error::Error>> {
         return Err(io::Error::other(format!("loaded unexpected module {module}")).into());
     }
 
-    // Rust calls Erlang with typed arguments and decodes the returned tuple.
+    // The generated import gives this stable MFA an ordinary Rust signature.
     // order_rules:quote/2 calls the typed Rust service before it replies.
-    let quote = node.eval_blocking("order_rules", "quote", &[120_u64, 20_u64])?;
+    let quote = order_rules::quote(node, 120, 20)?;
 
     let shutdown = dream.stop();
     if shutdown != ShutdownOutcome::Drained {
-        return Err(io::Error::other(format!(
-            "DREAM did not shut down cleanly: {shutdown:?}"
-        ))
-        .into());
+        return Err(
+            io::Error::other(format!("DREAM did not shut down cleanly: {shutdown:?}")).into(),
+        );
     }
     Ok(quote)
 }

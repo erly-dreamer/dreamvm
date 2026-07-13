@@ -59,6 +59,10 @@ imports generate both `quote` and `quote_async`; the declaration remains an
 ordinary function signature because the macro owns both implementations.
 Visibility and rustdoc comments on the module and functions are preserved.
 
+The checked [embedded-rules example](../../examples/embedded-rules/) uses this
+declaration against an Erlang module compiled into a live DREAM VM. That module
+calls a typed Rust service before returning its decoded result.
+
 ## Model application results as terms
 
 `ImportError` describes failure of the call boundary. It does not represent an
