@@ -15,6 +15,7 @@ the complete options accepted by one command.
 | Start a long-lived node | `dreamvm daemon` |
 | Open an Erlang or Elixir shell | `dreamvm erl`, `dreamvm iex` |
 | Use an Erlang or Elixir tool | `dreamvm erlc`, `escript`, `ct_run`, `dialyzer`, `typer`, `elixir`, `elixirc`, or `mix` |
+| Create a native Rust project | `dreamvm new --native` |
 | Assemble a self-contained executable | `dreamvm build` |
 | Install compatibility command names | `dreamvm link` |
 | Inspect a BEAM file | `dreamvm inspect` |
@@ -22,6 +23,26 @@ the complete options accepted by one command.
 | Check a local installation | `dreamvm doctor` |
 | Read a DREAM crashdump | `dreamvm crashdump` |
 | Check native Rust code | `dreamvm lint` |
+
+## Create a native Rust project
+
+`dreamvm new --native` creates a small library that uses DREAM's Rust process
+model without the BEAM bytecode engine. The starter includes a typed request
+and reply, a native service, and a `dreamvm-test` integration test.
+
+```console
+$ dreamvm new --native sample-service
+$ cd sample-service
+$ cargo test
+```
+
+The destination must not already exist. Its directory name becomes the Cargo
+package name; use `--name NAME` when they should differ.
+
+DREAM's crates are not published yet, so the generated `.dreamvm/source`
+directory contains the exact SDK sources bundled with the `dreamvm` executable.
+The Cargo manifest uses only paths inside the generated project. Keep that
+directory with the project and treat it as generated code.
 
 ## Run a BEAM function
 

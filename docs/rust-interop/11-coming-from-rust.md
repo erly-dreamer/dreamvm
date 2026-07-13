@@ -29,7 +29,20 @@ the same protocols on both sides.
 
 ## Run the smallest service
 
-From the DREAM source tree:
+Create a Rust-only project and run its generated test:
+
+```console
+dreamvm new --native sample-service
+cd sample-service
+cargo test
+```
+
+The starter defines a tagged request and reply, starts the service in a live
+`dreamvm-test` VM, and makes a typed call. Its normal dependency graph uses
+only the `native-processes` capability. The generated `.dreamvm/source`
+directory carries the SDK sources until DREAM's crates are published.
+
+To inspect a complete application from the DREAM source tree instead:
 
 ```console
 cargo run --manifest-path examples/native-counter/Cargo.toml

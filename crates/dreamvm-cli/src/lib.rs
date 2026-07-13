@@ -1149,6 +1149,9 @@ pub(crate) mod release_layout;
 // The `build` native-assembly generator (E1): parses dream.build.toml and
 // emits + compiles a thin bin crate linking the declared native crates.
 mod build_cmd;
+// Native Rust project starter. It reuses the source bundle carried for
+// assembly so generated projects do not retain paths into this checkout.
+mod new_cmd;
 // The `lint` Tier-A footgun scanner (E6, docs/rust-interop/13-lints.md): the
 // syn-based DVM-L0xx catalog scanner behind `dreamvm lint` and the `dreamvm
 // build` warn hook. `pub(crate)` so `build_cmd` can call the warn hook.
@@ -1329,6 +1332,8 @@ enum Command {
     Link(link_cmd::LinkArgs),
     /// Build a self-contained DREAM executable from `dream.build.toml`.
     Build(build_cmd::BuildArgs),
+    /// Create a Rust project using DREAM's native process runtime.
+    New(new_cmd::NewArgs),
     /// Check native Rust code for DREAM-specific mistakes.
     Lint(lint_cmd::LintArgs),
 }
@@ -1726,6 +1731,7 @@ pub fn run_with_bundle(bundle: RuntimeBundle) -> ExitCode {
         ),
         Command::Link(args) => link_cmd::run(&args),
         Command::Build(args) => build_cmd::run(args),
+        Command::New(args) => new_cmd::run(args),
         Command::Lint(args) => lint_cmd::run(args),
     }
 }

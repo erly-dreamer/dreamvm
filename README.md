@@ -14,6 +14,19 @@ OTP 29.0.1.
 
 ## Run a typed Rust service
 
+Create a native Rust project with a typed service and a live-VM test:
+
+```console
+dreamvm new --native sample-service
+cd sample-service
+cargo test
+```
+
+The starter uses DREAM's native process runtime without the BEAM bytecode
+engine. Because DREAM's crates are not published yet, it carries the exact SDK
+sources bundled with the `dreamvm` executable instead of referring back to the
+source checkout.
+
 The [native counter example](examples/native-counter/) starts DREAM inside a
 Rust application, spawns a typed Rust gen server, and calls it through the
 public SDK:

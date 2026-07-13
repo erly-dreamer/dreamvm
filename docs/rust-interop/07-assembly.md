@@ -10,6 +10,11 @@ The [supervised counter](../../examples/supervised-counter/) is a complete Mix
 example. Its Elixir supervisor starts a Rust service linked into the assembled
 executable, and its test runs that executable from a clean directory.
 
+If the application needs only DREAM's Rust process model, start with
+`dreamvm new --native PATH` instead. That command creates a native-only Cargo
+project with a typed service and a live-VM test. Return to this guide when the
+application needs bundled Erlang, Elixir, or Gleam code.
+
 ## Before you build
 
 Assembly currently requires:
@@ -106,7 +111,8 @@ its own `erl`, `mix`, `elixir`, and other supported multi-call names to BEAM
 child processes. `System.cmd("mix", ...)` and Mix tasks that spawn another
 language tool therefore return to the same application binary even when only
 that one file was distributed. This uses a private temporary link directory;
-an explicitly empty BEAM environment disables the implicit `PATH` entry.
+an explicitly empty BEAM environment gets a private `PATH` containing only
+DREAM's compatibility commands.
 Acceptance coverage exercises both a custom Mix alias that starts a second
 `mix` OS process and Mix's partitioned dependency compiler, with the host tool
 path removed. Child standard input, output, exit status, and executable

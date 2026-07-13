@@ -6,6 +6,19 @@ SDK. Erlang, Elixir, and Gleam code sees ordinary BEAM terms and protocols.
 
 ## Start with a working example
 
+Create a Rust-only starter when you want to begin with DREAM's native process
+model:
+
+```console
+dreamvm new --native sample-service
+cd sample-service
+cargo test
+```
+
+The generated test boots a live VM, starts a typed Rust service, and calls it
+through the public SDK. The project selects the `native-processes` feature, so
+its normal build excludes the BEAM bytecode engine.
+
 Choose the example closest to the application you are building:
 
 - [Native counter](../../examples/native-counter/) is the smallest typed Rust

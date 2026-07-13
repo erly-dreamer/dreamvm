@@ -228,9 +228,6 @@ Current quality-of-life candidates:
 - **Callback hibernation action.** Add the OTP `hibernate` action to
   `erly-genserver-core`, then expose it through DREAM's native service replies;
   `hibernate_after` already covers idle hibernation.
-- A native-crate starter template (cargo-generate or a `dreamvm new
-  --native` subcommand) built from the `dreamvm build --eject` shape:
-  manifest + lib skeleton + a Request protocol + a dreamvm-test test.
 - A `docs/rust-interop/cookbook.md`: the receive idioms (stash,
   drain-at-shutdown), reply_via patterns, supervision-tree recipes
   that today live scattered in 04/05 prose.

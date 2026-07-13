@@ -54,6 +54,7 @@ behavior change.
 | `erlc`, `escript`, `ct_run`, `dialyzer`, `typer` | Run the corresponding Erlang modules on DREAM. |
 | `elixir`, `elixirc`, `iex`, `mix` | Run the corresponding Elixir modules on DREAM. |
 | `link` | Create relative compatibility-name symlinks to the current executable. |
+| `new --native` | Create a copyable Rust project using the native process runtime and public SDK. |
 | `build` | Assemble selected Rust and BEAM projects into an application-specific executable. |
 | `lint` | Scan native Rust source for DREAM-specific mistakes. |
 
@@ -73,7 +74,9 @@ This crate owns:
 - Tokio runtime ownership for commands that drive asynchronous node or
   distribution work;
 - language-tool launcher prefixes and their CLI compatibility behavior;
-- the assembly driver that invokes Cargo and configured BEAM build tools; and
+- the native project starter and assembly driver that emit copyable Cargo
+  projects from the bundled SDK sources;
+- invocation of Cargo and configured BEAM build tools during assembly; and
 - the native-source lint command and the warn-only lint pass used by
   `dreamvm build`.
 
@@ -297,10 +300,10 @@ feature set.
 
 Tests are grouped by the boundary they protect:
 
-- unit tests cover parsers, launch-prefix assembly, basename dispatch, bundle
+- unit tests cover parsers, launch-prefix assembly, basename dispatch, project
   generation, lints, release discovery, health probes, and lifecycle helpers;
 - CLI integration tests cover help, output streams, exit status, symlink
-  behavior, builds, and real `.beam` execution;
+  behavior, generated native projects, builds, and real `.beam` execution;
 - differential tests compare language tools and runtime behavior with the
   pinned OTP and Elixir versions;
 - daemon and acceptance tests exercise PTYs, signals, EPMD, distribution,

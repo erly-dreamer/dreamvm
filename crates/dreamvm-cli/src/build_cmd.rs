@@ -597,14 +597,14 @@ fn native_facade_patch() -> String {
 static EMBEDDED_SOURCE_ZIP: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/embedded_source.zip"));
 
-fn materialize_runtime_source(crate_dir: &Path) -> Result<(), String> {
+pub(crate) fn materialize_runtime_source(crate_dir: &Path) -> Result<(), String> {
     materialize_runtime_source_from(crate_dir, EMBEDDED_SOURCE_ZIP)
 }
 
 fn materialize_runtime_source_from(crate_dir: &Path, archive_bytes: &[u8]) -> Result<(), String> {
     if archive_bytes.is_empty() {
         return Err(
-            "this dreamvm executable was built without the `embedded-source` feature; install a distribution build that includes assembly sources"
+            "this dreamvm executable was built without the `embedded-source` feature; install a distribution build that includes project-generation sources"
                 .to_string(),
         );
     }
