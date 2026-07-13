@@ -53,7 +53,7 @@ thread_local! {
 
 /// Clone the current VM's handle at a synchronous construction boundary.
 ///
-/// Direct no-scheduler socket tests receive a per-thread standalone handle.
+/// Direct no-scheduler I/O tests receive a per-thread standalone handle.
 /// Callers must move the returned `Arc` into any async or background object.
 #[must_use]
 pub fn current_or_standalone() -> Arc<IoAccounting> {

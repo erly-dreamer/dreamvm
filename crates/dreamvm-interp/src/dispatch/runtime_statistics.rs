@@ -192,7 +192,7 @@ pub(crate) fn statistics_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Ter
         //
         // OTP: `erl_bif_info.c::statistics_1` (`am_io` arm) sums the global
         // `bytes_in` / `bytes_out` aggregates -- every byte that crossed the
-        // port I/O layer. DREAM splits that flow across three chokepoints, all
+        // port I/O layer. DREAM splits that flow across two chokepoints, both
         // summed here:
         //
         //   1. The console (`standard_io` / `standard_error` / host stdin)
@@ -202,16 +202,15 @@ pub(crate) fn statistics_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Ter
         //      Without this term a `-noshell` `io:format` -- the common case --
         //      left the output counter frozen at 0.
         //   2. the current VM's typed `IoAccounting` -- bytes through spawned
-        //      and fd ports plus the `gen_tcp` / `gen_udp` sockets. In C BEAM
-        //      these are
-        //      `inet_drv` ports, so their wire bytes count toward
+        //      and fd ports plus the `gen_tcp` / `gen_udp` sockets. In C BEAM,
+        //      these are `inet_drv` ports, so their wire bytes count toward
         //      `statistics(io)` (verified against a live OTP 29 oracle: a
         //      `gen_tcp:send` of N advances the output total by N). DREAM's
         //      native tokio sockets bypass the port layer, so `dreamvm-bif-inet`
         //      captures this VM-owned handle in each socket before send/recv
         //      completions move off the scheduler slot.
         //
-        // The three sources are disjoint (a given byte takes exactly one path),
+        // The two sources are disjoint (a given byte takes exactly one path),
         // so summing does not double-count. Deliberately still NOT counted,
         // matching live OTP oracles: file I/O via the `file` BIFs (a 100 MB
         // `file:write` moves `statistics(io)` by 0 -- the `efile` NIF does not
