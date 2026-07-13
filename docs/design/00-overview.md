@@ -1,120 +1,102 @@
 # Design overview
 
-DREAM (Daniel's Rusty Erlang Abstract Machine) is a Rust BEAM-
-compatible VM. It loads `.beam` files compiled by the canonical
-Erlang / Elixir / Gleam toolchains, speaks Erlang distribution
-(EPMD + dist + RPC), and participates as a real BEAM node in
-clusters.
+DREAM is a Rust implementation of a BEAM-compatible virtual machine. It loads
+`.beam` modules, runs Erlang and Elixir applications, speaks Erlang
+distribution, and lets Rust services participate in the same process model.
+It is a new VM implementation, not a port of the C BEAM and not a new source
+language.
 
-## Why DREAM
+This page introduces the main design boundaries. See the
+[architecture guide](01-architecture.md) for the crate and dependency layout,
+and the [Rust interoperability guide](../rust-interop/README.md) for the public
+application API.
 
-Prior Rust BEAM-runtime attempts (Lumen, Erjang) stalled before
-becoming production tools. What's different now:
+## One process model
 
-- **erly exists.** Foundation crates (`erly-symbols`, `erly-etf`,
-  `erly-beam-format`, `erly-beam-disasm`, `erly-erldist`,
-  `erly-types`, plus the host-tier crates DREAM consumes for file
-  I/O, pg, RPC, EPMD, observability, and crash-dump generation)
-  handle protocol / format / identity / type-lattice work that
-  prior attempts built from scratch. DREAM starts with a substantial
-  fraction of the C BEAM's substrate already implemented in Rust.
-- **Cranelift is production-grade.** Wasmtime-backed, mature,
-  ergonomic. Lumen used MLIR; Cranelift was not production-shape
-  when Lumen started. DREAM gets a better JIT substrate than any
-  prior attempt.
-- **OTP's own JIT (`beam_asm`, OTP 24+) is documented.** The
-  implementation is open-source; the design decisions are written
-  down. DREAM can study the modern hot path rather than guessing.
-- **erly-types lattice.** Set-theoretic type lattice from erly
-  feeds DREAM at JIT time: type-specialized dispatch, BIF
-  runtime-check elision, dead-code elimination at load.
-- **Pre-1.0 design freedom.** No backcompat constraints
-  pre-1.0; design decisions can move freely.
+BEAM and native Rust processes use the same pids, mailboxes, links, monitors,
+registration, and supervision protocols. A Rust service can receive an
+ordinary `gen_server:call/2`, and BEAM code does not need a second bridge
+protocol to identify or address it.
 
-These don't guarantee success but they make the starting position
-much further along.
+Rust applications use the `dreamvm-native` SDK. It provides three process
+homes for different kinds of work:
 
-## The compatibility contract
+- async tasks for I/O-oriented work on a host async runtime;
+- bounded OS threads for blocking work; and
+- scheduler fibers for resumable work owned by the VM scheduler.
 
-DREAM is BEAM-compatible by design. `.beam` files DREAM loads
-produce behaviourally-equivalent results to C BEAM on the same
-inputs. Where DREAM extends BEAM (typed mailboxes, native Rust
-processes, pluggable schedulers, JIT-specialized dispatch), the
-extensions are **additive**: pure-BEAM code observes BEAM semantics
-unchanged.
+Applications that only need this native process model can omit the bytecode
+engine and OTP runtime content. The default SDK feature set includes the full
+BEAM-capable VM. The [process homes guide](../rust-interop/01-tiers.md) explains
+when to choose each home and the [embedding guide](../rust-interop/14-embedding.md)
+covers VM ownership and shutdown.
 
-The discipline that holds this up is differential testing against
-the pinned OTP version (ADR 0008). Every BIF, every observable
-bytecode behaviour, every protocol-format interaction has a
-committed oracle file produced by driving real `erl -noshell`
-against curated inputs. Tests assert DREAM matches; diffs to the
-oracle are audited explicitly.
+## BEAM compatibility
 
-## Where DREAM is today
+Code compiled for DREAM's pinned OTP version should observe the same behavior
+under DREAM and the reference VM. This includes bytecode execution, BIFs,
+mailbox ordering, errors, code loading, and distribution protocols. DREAM-only
+features are additive: using a native Rust process must not change the behavior
+seen by otherwise ordinary BEAM code.
 
-`v0.7.0` is the latest tagged internal milestone. It delivered the
-performance and native-code program: the type-specializing JIT,
-multi-scheduler scaling, and the curated Rust-native NIF boundary. Detailed
-tag history lives in `CHANGELOG.md` and the annotated tag; current measurements
-live under `docs/perf/`.
+Compatibility-sensitive work uses real `.beam` fixtures and differential
+tests against the OTP version pinned in `mise.toml`. When the two VMs disagree,
+the implementation or the expectation is investigated against OTP source; the
+oracle is not adjusted merely to make a test pass. The full policy is in
+[BEAM compatibility](../stewardship/beam-compatibility.md) and
+[test discipline](../stewardship/test-discipline.md).
 
-v0.8 is the current target. It focuses on Rust and BEAM interoperability: the
-`dreamvm-native` SDK, native process homes and lifecycle, mixed-language
-assembly, embedding, examples, documentation, and test-suite work. Current
-priorities live in `docs/process/plan.md`; the durable unfinished queue lives in
-`docs/process/backlog.md`.
+## Runtime structure
 
-DREAM is still pre-1.0 and built from source. Read
-`docs/known-limitations.md` before treating a milestone summary as a deployment
-claim.
+DREAM is a layered Cargo workspace. Lower layers own data formats and pure
+runtime values. Higher layers add bytecode execution, processes, VM services,
+distribution, embedding, and command-line applications. The dependency rule
+is checked by `cargo xtask check-layers`.
 
-## Architecture in one paragraph
+The main boundaries are:
 
-DREAM is structured as a layered Cargo workspace. The foundation
-layers (4-5) own term representation, atom tables, exception
-machinery, and `.beam` loading -- consuming only erly crates. The
-runtime layer (6-7) owns IR, BIFs, the interpreter, and the top-
-level library facade. The application layer (8) is the CLI binary.
-Distribution (layer 10) shipped at v0.3; JIT (layer 11) shipped at
-v0.4; the `dreamvm-node-substrate` seam (layer 7+) is the
-post-v0.5 north star that converges DREAM onto erly's OTP-service
-hosts.
+- **Foundation:** terms, atoms, errors, `.beam` loading, and other data
+  structures. These crates do not depend on an async runtime.
+- **Execution:** IR, the interpreter, BIFs, process state, scheduling, garbage
+  collection, ETS, code loading, and ports.
+- **VM services:** node coordination, distribution, JIT integration, runtime
+  configuration, and the embeddable VM facade.
+- **Application API:** `dreamvm-native` for Rust applications and
+  `dreamvm-cli` for the stock command-line application.
 
-The layer rule is enforced by `cargo xtask check-layers`; see
-ADR 0001 and `docs/design/01-architecture.md` for the layer map.
+Canonical identities such as atoms, pids, references, ports, and node names
+come from `erly-symbols`. DREAM may wrap an identity to store it efficiently
+inside the VM, but it does not create a second identity system. Protocol and
+format crates from erly are reused at the corresponding lower layers.
 
-## What ships when
+See [Architecture](01-architecture.md) for the enforced layer map and the
+[crate index](../crates/) for the responsibility of each workspace crate.
 
-The milestone arc (full detail in `docs/design/02-roadmap.md`):
+## Embedding and application assembly
 
-- **v0.1**: factorial end-to-end. Loader + IR + interpreter + ~10
-  BIFs. Shipped.
-- **v0.2**: real processes. Spawn / send / receive / link /
-  monitor. Generational GC. `#[bif]` macro. Shipped.
-- **v0.3**: distribution begins. OTP behaviours (gen_server,
-  supervisor, gen_statem, application). First curated NIFs.
-  Shipped.
-- **v0.4**: Cranelift JIT (Tier 1). TLS dist. pg cluster groups.
-  Hot reload polish. Shipped.
-- **v0.5**: Phoenix LiveView acceptance test. Full Phoenix stack
-  clustered. Shipped.
-- **v0.6**: OTP-fidelity milestone, compatibility command tree, and
-  multi-node Phoenix acceptance. Shipped.
-- **v0.7**: performance, multi-scheduler scaling, and the curated
-  Rust-native code boundary. Shipped.
-- **v0.8**: Rust and BEAM interoperability, assembly, embedding,
-  examples, and test-suite work. Current.
-- **v0.9**: additive DREAM extensions and pre-1.0 structural polish.
-- **v1.0**: stability commitment when ADR 0007's external-use, soak,
-  and coordinated API-review conditions are met.
+`Dream::start` creates an application-owned VM. Multiple VMs may run in one
+host process with separate VM state and lifecycle, including on a shared Tokio
+runtime. This is useful for local isolation and controlled workloads, but it
+does not provide process crash isolation or a security sandbox.
 
-## Design docs in this directory
+`dreamvm build` assembles a Rust executable with explicit `minimal`, `otp`, or
+`elixir` runtime content. Erlang, Elixir, and Gleam application modules and
+resources enter the same application bundle. The production bundle is an
+immutable baseline; development overlays and fully pinned, offline toolchain
+acquisition are still being completed.
 
-- `docs/design/00-overview.md` -- this file.
-- `docs/design/01-architecture.md` -- crate map and layer tiers.
-- `docs/design/02-roadmap.md` -- concise milestone map.
-- `docs/design/03-concurrency-run-loop.md` -- the K1 unified run loop:
-  BIF trap-and-resume, reduction accounting, combined node drive.
-- `docs/design/cluster-atomic-load.md` -- `code:atomic_load/1` single-
-  node semantics, cross-node atomicity options (OTP `release_handler`
-  vs DREAM 2PC), `restart_emulator` / `restart_new_emulator` handling.
+The [assembly guide](../rust-interop/07-assembly.md) describes the supported
+project shapes. Current deployment constraints are kept in
+[Known limitations](../known-limitations.md).
+
+## Current work
+
+The latest tagged internal milestone is v0.7.0. v0.8 focuses on the Rust SDK,
+native process lifecycle, mixed-language assembly, embedding, examples, and
+the tests that make those workflows dependable. DREAM remains pre-1.0 and is
+currently built from source.
+
+Use the [roadmap](02-roadmap.md) for milestone outcomes, the
+[current plan](../process/plan.md) for orientation, and the
+[backlog](../process/backlog.md) for unfinished engineering work. Release
+history belongs in [CHANGELOG.md](../../CHANGELOG.md), not in design guides.
