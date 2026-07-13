@@ -859,9 +859,8 @@ surface is still future work.
   = the syn rules).
 
 - **`dreamvm --version`** -- print the compiled-in package version
-  and exit 0. Reports `dreamvm 0.0.0` during development; becomes
-  `dreamvm 0.1.0` after the v0.1.0 tag lands (chunk C5 per
-  `docs/process/plan.md`).
+  and exit 0. Development builds include a `-dev` suffix; tagged release
+  builds report the matching milestone version.
 - **`dreamvm --help`** -- print top-level help.
 
 - **Term-literal arg parser** (internal; used by `run` with integer
@@ -1128,8 +1127,8 @@ the external-fails-without-epmd and ERL_DIST_PORT-skips-epmd guards.
   for internal DREAM bugs (no reachable path at v0.1; tested when a
   real internal-error path surfaces -- see Deferred above).
 - `--version` prints the compiled-in package version and exits 0.
-  Reports `0.0.0` during development; becomes `0.1.0` after the v0.1.0
-  tag lands (chunk C5 per `docs/process/plan.md`).
+  Development builds include a `-dev` suffix; tagged release builds report
+  the matching milestone version.
 - `--help` prints usage and exits 0.
 - `inspect chunks` and `inspect atoms` work against the factorial fixture.
 - `inspect ir factorial.beam factorial:fact/1` dumps DREAM IR for `fact/1`.
@@ -1280,8 +1279,8 @@ Rationale:
    considered but rejected: it requires root on most distros and is
    unnecessary for a developer tool.
 
-3. **Multiple DREAM versions coexist.** `~/.local/share/dream/0.4.0/` and
-   `~/.local/share/dream/0.6.0/` are distinct trees; `PATH` picks the active
+3. **Multiple DREAM versions coexist.** `~/.local/share/dream/0.7.0/` and
+   `~/.local/share/dream/0.8.0-dev/` are distinct trees; `PATH` picks the active
    one. A `~/.local/share/dream/current` symlink (not yet in the install
    recipe but reserved) would let operators set a default without `PATH`
    surgery.

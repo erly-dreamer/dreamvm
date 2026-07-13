@@ -12,9 +12,6 @@ DREAM is pre-1.0. APIs and packaging may change before the stability gate in
   are no supported prebuilt archives.
 - The source workspace expects erly at `../erly/` and uses `mise.toml` for the
   tested Rust, Erlang, Elixir, and Gleam toolchains.
-- Workspace package versions and project milestone tags are not yet presented
-  as one public release stream. Do not infer feature support from the Cargo
-  package version alone.
 
 See [Installing DREAM](install.md) for the current supported path.
 

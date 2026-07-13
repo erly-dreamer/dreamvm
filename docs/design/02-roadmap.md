@@ -7,9 +7,9 @@ lives under [docs/perf](../perf/README.md).
 
 ## Current position
 
-`v0.7.0` is the latest tagged internal milestone. v0.8 is the current target.
-The workspace package version is managed separately from milestone tags, so it
-is not a reliable statement of project capability.
+`v0.7.0` is the latest tagged internal milestone. v0.8 is the current target,
+and development builds report `0.8.0-dev`. The release cut removes the `-dev`
+suffix and tags the same version.
 
 DREAM remains pre-1.0. BEAM compatibility is a standing requirement rather
 than a milestone that can later be relaxed: code compiled for the pinned OTP

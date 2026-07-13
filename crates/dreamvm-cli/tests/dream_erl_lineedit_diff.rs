@@ -23,7 +23,7 @@
 //!       backspace run OTP emits, and delete-forward redraws the tail + trailing
 //!       space + cursor-restore identically.
 //!
-//! The shell BANNER differs by design (DREAM prints `DREAM 0.6.0-dev ...`, OTP prints
+//! The shell banner differs by design (DREAM identifies itself, while OTP prints
 //! `Erlang/OTP 29 ...`), so the driver drains and DISCARDS everything up to and
 //! including the first `1> ` prompt, then compares ONLY the per-keystroke edit
 //! responses. After the prompt both VMs run identical OTP `edlin` bytecode over

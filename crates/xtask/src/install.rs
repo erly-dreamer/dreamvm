@@ -704,9 +704,9 @@ gleam = "1.15.0"
     #[test]
     fn start_erl_data_content_matches_otp_format() {
         let erts_vsn = "17.0.1";
-        let dream_vsn = "0.6.0";
+        let dream_vsn = "9.8.7";
         let content = format!("{erts_vsn} {dream_vsn}\n");
-        assert_eq!(content, "17.0.1 0.6.0\n");
+        assert_eq!(content, "17.0.1 9.8.7\n");
         let mut parts = content.split_whitespace();
         assert_eq!(
             parts.next(),
@@ -715,7 +715,7 @@ gleam = "1.15.0"
         );
         assert_eq!(
             parts.next(),
-            Some("0.6.0"),
+            Some("9.8.7"),
             "second token must be the release version"
         );
     }
