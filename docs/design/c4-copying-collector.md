@@ -32,8 +32,9 @@ the C12 X-reg rootset gap = GAP-9). The class is a RECURRING long tail, not
 closed, and only the *signal* boundary is guarded by construction
 (`push_signal` auto-`detach_terms`); every other boundary relies on
 per-call-site `copy_into`/detach that regresses silently (flip-ON-only,
-ASan-only UAF). See `docs/process/design-review-2026-06-15.md` finding #1 for
-the re-opened audit + the choke-point-convergence + debug-checker plan.
+ASan-only UAF). The remaining design work is to enumerate every ownership
+boundary, converge manual detaches onto guarded choke points, and add a debug
+check for terms that retain pointers into another process's collectable arena.
 The boxed-from-cons lifetime hole (9.10.1's residual ~7 binaries) was RESOLVED by
 DESIGN (section 9.11) and **C3 (the `Arc<Boxed>` refcount swap) is BUILT (section
 9.11.7).** **C5 (section 9.11.8) then root-caused + FIXED
@@ -127,7 +128,7 @@ N=2000 ~25x (96% compute-subtracted); ring flat (dispatch-bound); factorial no
 regression. Miri UB-clean on the live-flip paths. The rootset audit + the
 term-escape long tail was declared CLOSED (9.10.1: 12 of ~20 integration
 binaries green) -- but 5 more escapes surfaced 2026-06-15 (see the note at the
-top of this doc + `docs/process/design-review-2026-06-15.md` #1); treat the
+top of this doc); treat the
 class as a recurring long tail needing a systematic guard, not closed.
 The residual ~7 binaries (compile_forms / inets x2 / phase4_elixir_boot / tprof /
 the dream_erl REPL pair) were root-caused to the boxed-from-cons lifetime hole in

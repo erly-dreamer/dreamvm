@@ -26,12 +26,8 @@ The discipline anchors:
 - **simplicity.md** -- reuse the CB-1 launcher seam; do not add a second
   binary or a parallel launcher path.
 
-This doc supersedes the *scoping* role of
-`docs/process/dialyzer-empirical-investigation.md`, which traced the
-full BIF surface module-by-module. That investigation remains the
-authoritative dependency *map*; this doc carries the launcher decision,
-the re-verified readiness (several of its named blockers are now closed
-in code), the chunk sequence, and the differential gates it lacked.
+This document owns the launcher decision, runtime dependency map, verified
+readiness, and differential gates for both tools.
 
 ## 1. How dialyzer + typer run on a BEAM node
 
@@ -88,10 +84,8 @@ Erlang and auto-load on DREAM's interpreter -- there is no native code
 to port. They land on the code path automatically because DREAM's
 `discover_otp_lib_ebins` globs every `$ROOT/lib/*/ebin`
 (`daemon_cmd.rs:2024-2042`), which includes `dialyzer/ebin`,
-`compiler/ebin`, `syntax_tools/ebin`, `parsetools/ebin`. The module
-inventory and per-module status is enumerated in
-`docs/process/dialyzer-empirical-investigation.md` (all AUTO-LOAD); it
-is not repeated here.
+`compiler/ebin`, `syntax_tools/ebin`, `parsetools/ebin`. These are ordinary
+Erlang modules and auto-load through the normal code server.
 
 The work is therefore **not** "load these modules"; it is "the BIFs and
 stdlib helpers those modules call must behave like C BEAM's", plus the
@@ -813,10 +807,5 @@ MVP (DT-3) is green and a real consumer needs a full PLT.
 
 ## 6. Pointers
 
-- BIF-surface dependency map (per-module, all AUTO-LOAD):
-  `docs/process/dialyzer-empirical-investigation.md`. Note: its named
-  Blockers 1 and 3 and the iplt `term_to_binary` uncertainty are
-  **closed in code** (see s2 above); treat it as the dependency map, this
-  doc as the launcher + sequence + readiness-as-of-now.
 - Launcher seam + Class-A framing: `docs/design/compat-binary-tree.md`
   (CB-0 named-boot resolver, CB-1 erlc, CB-9 this sub-design).
