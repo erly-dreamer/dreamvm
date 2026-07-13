@@ -2416,14 +2416,13 @@ returns `18446744073709551615` (2^64-1, a bignum) for unsigned atomics.
 DREAM clamps to `i64::MAX`. Already documented in the v0.5 deferred
 section above; confirmed by the sweep.
 
-## v0.6 os environment BIFs: the VM-owned env table
+## OS environment BIFs: the VM-owned env table
 
-`os:env/0`, `os:getenv/{1,2}`, `os:putenv/2`, and `os:unsetenv/1` all
-read and write a single **VM-owned environment table**
-(`dreamvm_resources::env_store`), not the C `environ`. The table is an
-ordered `BTreeMap<String, String>` behind an `RwLock`, seeded from
-`std::env::vars()` on first access, so a fresh VM sees exactly the host
-environment.
+`os:env/0`, `os:getenv/{1,2}`, `os:putenv/2`, and `os:unsetenv/1` read and
+write the current VM's `dreamvm_resources::env_store::EnvStore`, not the C
+`environ`. `VmRegistries` owns the typed handle. Normal construction samples
+`std::env::vars()` once; internal composition can provide an empty or curated
+table instead.
 
 ### Why a VM table and not the C environ
 
@@ -2477,18 +2476,14 @@ specs); `erts/emulator/beam/erl_bif_os.c` (`os_env_0`, `os_getenv_1`,
 `convert_value_to_native` rejects atoms, `erts_osenv_unset_native`
 succeeds on absent).
 
-### The documented `std::env` boundary (additive, single-tenant)
+### The `std::env` boundary
 
 After a `putenv`, the change is visible to `os:getenv`, `os:cmd`, and
-port spawns -- the paths that consult the table. It is **not** visible to
+port spawns -- the paths that consult that VM's table. It is **not** visible to
 Rust / NIF code that reads `std::env::var` directly, because DREAM
-deliberately does not (cannot soundly) write the C environ. This is an
-acceptable, documented additive boundary for single-tenant v0.6: the
-common BEAM consumers all route through the table, and the inverse
-(reading a host var set before the VM started) works because the table is
-seeded from `std::env::vars()` on first access. Multi-tenant is
-explicitly v0.6-OUT; OTP itself keeps exactly one `global_env`, so a
-single process-global table is the faithful analogue.
+deliberately does not write the C environ. BEAM consumers route through the
+typed store. Each normal VM sees the host snapshot taken at its construction;
+subsequent mutations in one VM are invisible to other live or recreated VMs.
 
 ### Test coverage
 
@@ -2504,11 +2499,10 @@ single process-global table is the faithful analogue.
 - `putenv_key_with_equals_is_badarg`, `putenv_atom_value_is_badarg`,
   `putenv_non_string_key_is_badarg`, `unsetenv_key_with_equals_is_badarg`.
 
-`dreamvm-resources` `env_store` unit tests cover the store directly
-(round-trip, overwrite, unset, absent-unset no-op, key-sorted snapshot,
-host seeding). `dreamvm-port` `open_port_child_sees_vm_env_table_putenv`
-proves a child spawned via `open_port` (no per-port `{env, ...}`
-override) sees a var written with `env_store::put`.
+`dreamvm-resources` tests cover independent stores, sorted snapshots, and host
+seeding. `dreamvm-bif-erlang` alternates two installed VM registries and drives
+real `os:cmd` children. `dreamvm-sched` covers curated construction, sibling
+sharing, drop/recreate isolation, and real spawned-port inheritance.
 
 ## v0.6 stdlib coverage sweep: small-BIF batch (gaps #2, #3, #6, #7)
 

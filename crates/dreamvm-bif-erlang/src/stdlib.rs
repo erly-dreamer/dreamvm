@@ -5326,7 +5326,11 @@ pub fn bif_erlang_pre_loaded_0() -> Result<Term, Exception> {
 // os:env/0  (the NIF primitive; os:getenv/0 is a pure-Erlang wrapper over it)
 // ---------------------------------------------------------------------------
 
-/// `os:env/0` -- return all process environment variables as a proper list of
+fn current_environment() -> std::sync::Arc<dreamvm_resources::env_store::EnvStore> {
+    std::sync::Arc::clone(&crate::vm_registries::current_or_fallback().environment)
+}
+
+/// `os:env/0` -- return all VM environment variables as a proper list of
 /// `{KeyCharlist, ValueCharlist}` 2-tuples.
 ///
 /// This is the NIF primitive that `os:getenv/0` (pure Erlang in `os.erl`)
@@ -5346,32 +5350,16 @@ pub fn bif_erlang_pre_loaded_0() -> Result<Term, Exception> {
 /// in the `"KEY=VALUE"` form is done by the pure-Erlang `getenv/0` wrapper,
 /// not here.
 ///
-/// ## Env model: a VM-owned table, not the C environ
-///
-/// `os:env/0`, `os:getenv/{1,2}`, `os:putenv/2`, and `os:unsetenv/1` all read
-/// and write a single VM-owned environment table
-/// ([`dreamvm_resources::env_store`]) -- they do *not* touch the C `environ`.
-/// This mirrors OTP, which keeps its environment in `erts_osenv_t`
-/// (`erts_sys_rlock_global_osenv` in `erl_bif_os.c`), and is also the only
-/// sound option for DREAM: `std::env::set_var` / `remove_var` are `unsafe fn`
-/// in Rust edition 2024 (concurrent `setenv`/`getenv` is UB) and DREAM is
-/// multi-scheduler, so mutating the global environ from a BIF body would be
-/// genuinely unsound.  The table is plain safe Rust behind an `RwLock`, keeping
-/// this crate's `#![forbid(unsafe_code)]`.
-///
-/// The table is seeded from `std::env::vars()` on first access, so a fresh VM
-/// sees exactly the host environment.  Port spawns (`open_port({spawn, ...})`)
-/// and `os:cmd` use the table as the child's base environment, so a `putenv`
-/// then a port spawn makes the child see the var.  The one documented boundary:
-/// a Rust/NIF path that reads `std::env::var` directly will *not* see `putenv`
-/// changes -- acceptable and additive for single-tenant v0.6, since the common
-/// BEAM consumers (`os:getenv`, `os:cmd`, `open_port`) all consult the table.
+/// The `os:*` environment BIFs use the current VM's typed
+/// [`dreamvm_resources::env_store::EnvStore`]. VM construction seeds that
+/// table, and child processes spawned by `os:cmd` or ports inherit a snapshot.
+/// Neither reads nor writes go through the host C `environ` after construction.
 #[dreamvm_bif_macro::bif(module = "os", name = "env", arity = 0, cost = 10)]
 pub fn bif_os_env_0() -> Result<Term, Exception> {
     let mut list = Term::nil();
     // Collect from the VM env table in reverse so the final list preserves
     // the table's key-sorted iteration order.
-    let pairs = dreamvm_resources::env_store::snapshot();
+    let pairs = current_environment().snapshot();
     for (key, val) in pairs.into_iter().rev() {
         let key_cl = string_to_charlist(&key);
         let val_cl = string_to_charlist(&val);
@@ -5450,7 +5438,7 @@ pub(crate) fn string_to_charlist(s: &str) -> Term {
 #[dreamvm_bif_macro::bif(module = "os", name = "getenv", arity = 1, cost = 1)]
 pub fn bif_os_getenv_1(var_name: Term) -> Result<Term, Exception> {
     let name = term_to_env_name(&var_name)?;
-    match dreamvm_resources::env_store::get(&name) {
+    match current_environment().get(&name) {
         Some(val) => Ok(string_to_charlist(&val)),
         None => Ok(atom_false()),
     }
@@ -5466,7 +5454,7 @@ pub fn bif_os_getenv_1(var_name: Term) -> Result<Term, Exception> {
 #[dreamvm_bif_macro::bif(module = "os", name = "getenv", arity = 2, cost = 1)]
 pub fn bif_os_getenv_2(var_name: Term, default: Term) -> Result<Term, Exception> {
     let name = term_to_env_name(&var_name)?;
-    match dreamvm_resources::env_store::get(&name) {
+    match current_environment().get(&name) {
         Some(val) => Ok(string_to_charlist(&val)),
         None => Ok(default),
     }
@@ -5547,7 +5535,7 @@ fn term_to_env_key(key: &Term) -> Result<String, Exception> {
 pub fn bif_os_putenv_2(var_name: Term, value: Term) -> Result<Term, Exception> {
     let key = term_to_env_key(&var_name)?;
     let val = term_to_env_value(&value)?;
-    dreamvm_resources::env_store::put(key, val);
+    current_environment().put(key, val);
     Ok(atom_true())
 }
 
@@ -5562,7 +5550,7 @@ pub fn bif_os_putenv_2(var_name: Term, value: Term) -> Result<Term, Exception> {
 #[dreamvm_bif_macro::bif(module = "os", name = "unsetenv", arity = 1, cost = 10)]
 pub fn bif_os_unsetenv_1(var_name: Term) -> Result<Term, Exception> {
     let key = term_to_env_key(&var_name)?;
-    dreamvm_resources::env_store::unset(&key);
+    current_environment().unset(&key);
     Ok(atom_true())
 }
 
@@ -5766,7 +5754,7 @@ fn run_cmd(cmd_str: &str, opts: &CmdOpts) -> Result<Term, Exception> {
         // block on an inherited descriptor when os:cmd runs outside escript.
         .stdin(std::process::Stdio::null())
         .env_clear();
-    for (key, val) in dreamvm_resources::env_store::snapshot() {
+    for (key, val) in current_environment().snapshot() {
         command.env(key, val);
     }
     let output = command

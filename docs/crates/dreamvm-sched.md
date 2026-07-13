@@ -1145,7 +1145,9 @@ Boot, code loading, and I/O hub:
   cross-module dispatch miss (the `error_handler` auto-load hook).
 - `dreamvm-port`. `PortTable` for `open_port`/`port_command`/etc. Each sibling
   table is constructed with the owning environment's shared typed
-  `IoAccounting`; separate scheduler environments receive separate handles.
+  `IoAccounting` and `EnvStore`; separate scheduler environments receive
+  separate handles. `Scheduler::with_environment` is the internal typed seam
+  for a curated initial environment; ordinary construction samples the host.
 - `dreamvm-resources`. Resource table for `Repr::Resource` terms.
 - `dreamvm-bif-inet`, `dreamvm-bif-ssl`. Owner-EOL socket/listener
   cleanup and the `gen_tcp`/`ssl` BIF surface.

@@ -124,14 +124,15 @@ command.
 A spawned child's environment is built in two steps, matching OTP's port
 driver (`erts/emulator/sys/unix/sys_drivers.c` `open_driver`):
 
-1. **Base**: the VM-owned env table (`dreamvm_resources::env_store`), not
+1. **Base**: the VM-owned `EnvStore`, not
    the parent's C `environ`. `os:putenv/2` writes that table rather than the
    C environ (mutating `environ` from a multi-scheduler VM is unsound --
    `std::env::set_var` is `unsafe` in edition 2024). So `Port::spawn` calls
    `cmd.env_clear()` and re-seeds every `(key, value)` from the table
-   snapshot. The table is itself seeded from `std::env::vars()` on first
-   access, so a child still sees the host environment the VM was started
-   with. Net effect: `os:putenv("K","V")` then `open_port({spawn, ...})`
+   snapshot captured explicitly by `PortTable`. The normal table is seeded
+   from `std::env::vars()` when the VM is constructed, so a child sees that
+   VM's initial host snapshot plus its later BIF mutations. Net effect:
+   `os:putenv("K","V")` then `open_port({spawn, ...})`
    makes the child see `K=V` (the primary use case, e.g. `release_handler`).
 2. **Overrides**: the per-port `{env, [{Key, Val}]}` / `{Key, false}` option
    is then applied on top of that base via `cmd.env` / `cmd.env_remove`,
@@ -139,7 +140,8 @@ driver (`erts/emulator/sys/unix/sys_drivers.c` `open_driver`):
 
 See `docs/crates/dreamvm-bif-erlang.md` ("the VM-owned env table") for the
 env model and the documented `std::env` boundary. The crate depends on
-`dreamvm-resources` (layer 5, downward) for `env_store`.
+`dreamvm-resources` (layer 5, downward) for `EnvStore`. Fd ports wrap existing
+descriptors and create no child, so they do not carry an environment handle.
 - `port_command/2`: async stdin write via `trap_io` / `BifReturn::Trap`.
 - `port_close/1`: close the port and propagate the `normal` port-exit over the
   open-time owner<->port link. A trapping owner receives `{'EXIT', Port, normal}`

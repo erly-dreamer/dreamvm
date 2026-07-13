@@ -173,6 +173,11 @@ pub struct VmRegistries {
     /// resolve its requests.
     pub connect_state: Arc<dreamvm_resources::connect_queue::ConnectState>,
 
+    /// Environment table sampled from the host when this VM is constructed.
+    /// OS BIF mutations and child-process inheritance stay scoped to this
+    /// handle and never mutate the process C environment.
+    pub environment: Arc<dreamvm_resources::env_store::EnvStore>,
+
     /// BEAM-visible scalar policies fixed at boot or refreshed from application
     /// environment. Synchronous BIFs reach this handle through the current-VM
     /// installation; off-slot boot code receives an explicit clone.
@@ -576,6 +581,17 @@ impl VmRegistries {
 
     /// Create registries around an explicitly owned spawn-default store.
     pub fn with_spawn_defaults(spawn_defaults: Arc<SpawnDefaultsStore>) -> Self {
+        Self::with_spawn_defaults_and_environment(
+            spawn_defaults,
+            Arc::new(dreamvm_resources::env_store::EnvStore::from_host()),
+        )
+    }
+
+    /// Create registries with an explicitly supplied VM environment.
+    pub fn with_spawn_defaults_and_environment(
+        spawn_defaults: Arc<SpawnDefaultsStore>,
+        environment: Arc<dreamvm_resources::env_store::EnvStore>,
+    ) -> Self {
         Self {
             runtime_metrics: Arc::new(dreamvm_resources::runtime_metrics::RuntimeMetrics::new()),
             spawn_defaults,
@@ -589,6 +605,7 @@ impl VmRegistries {
             node_flag_queue: std::sync::Mutex::new(Vec::new()),
             disconnect_queue: std::sync::Mutex::new(Vec::new()),
             connect_state: Arc::new(dreamvm_resources::connect_queue::ConnectState::new()),
+            environment,
             settings: Arc::new(dreamvm_resources::vm_settings::VmSettings::new()),
             os_monitor: Arc::new(dreamvm_resources::os_monitor::OsMonitorState::default()),
             io_accounting: Arc::new(dreamvm_resources::io_accounting::IoAccounting::default()),

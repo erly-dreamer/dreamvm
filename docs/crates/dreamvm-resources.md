@@ -128,7 +128,7 @@ becomes a priority.
   events delivered to the signal-handler process. See below.
 - `io_accounting` module: typed per-VM host-I/O byte totals used by
   `statistics(io)`. See below.
-- `env_store` module (v0.6): the VM-owned environment-variable table backing
+- `env_store` module: the VM-owned environment-variable table backing
   `os:getenv/{0,1,2}`, `os:putenv/2`, `os:unsetenv/1`, and the child-spawn base
   environment. See below.
 - `nif_resource` module (v0.7 NIF-3): the NIF resource lifecycle traits
@@ -149,16 +149,17 @@ becomes a priority.
   surface (6), the native-process tier, and the CLI hook all reach it without an
   upward edge -- the same rationale as `connect_queue`. See below.
 
-## `env_store` -- VM-owned environment table (v0.6)
+## `env_store` -- per-VM environment table
 
-The `env_store` module is the single process-global environment table that
-backs the `os:*` env BIFs and supplies the base environment for children
-spawned via `open_port({spawn, ...})` and `os:cmd`. It is a
-`BTreeMap<String, String>` behind an `RwLock` in a `OnceLock`, seeded from
-`std::env::vars()` on first access.
+`EnvStore` is a typed environment table owned by `VmRegistries`. A normal VM
+samples `std::env::vars()` once during construction; an internal composition
+seam can instead supply an empty or curated table. The `os:*` environment BIFs
+read and mutate the installed VM's handle. `os:cmd` and spawned ports inherit a
+snapshot of that same handle. Sibling schedulers share it; independent and
+recreated VMs do not.
 
-API: `get(&str) -> Option<String>`, `snapshot() -> Vec<(String, String)>`
-(key-sorted), `put(String, String)`, `unset(&str)`. Argument validation
+API: `EnvStore::from_host`, `EnvStore::from_pairs`, `get`, `snapshot`
+(key-sorted), `put`, and `unset`. Argument validation
 (rejecting a key with `=`, rejecting atom values, etc.) lives in the BIF
 bodies next to their OTP citations, not here -- this store accepts owned
 strings.
@@ -177,12 +178,12 @@ soundly mutate the C `environ` because `std::env::set_var` / `remove_var` are
 scheduler threads is UB). The table is plain safe Rust, keeping
 `dreamvm-bif-erlang`'s `#![forbid(unsafe_code)]`.
 
-Single-tenant scope: unlike the per-VM registries threaded through
-`CURRENT_VM`, this is one process-global instance. DREAM is single-tenant for
-v0.6 (multi-tenant is v0.6-OUT), and OTP keeps exactly one `global_env`, so a
-process-global table is the faithful analogue. The documented `std::env`
-boundary (a Rust/NIF path reading `std::env::var` directly does not see
-`putenv` changes) is covered in `docs/crates/dreamvm-bif-erlang.md`.
+The host process environment is an input boundary, not mutable VM state. DREAM
+never writes the C `environ`; Rust or NIF code that calls `std::env::var`
+directly therefore does not see later `os:putenv` changes. The public
+`DreamConfig` facade does not yet expose the curated-environment seam; adding
+that profile option is follow-up composition work, separate from capability
+allowlists or OS sandboxing.
 
 ## `async_bif` -- async-BIF ownership attribution (K1 remnant)
 

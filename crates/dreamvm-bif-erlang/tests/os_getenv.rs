@@ -10,6 +10,7 @@
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_term::{ReprOwned, Term};
 use erly_symbols::Atom;
+use std::sync::Arc;
 
 fn atom_term(name: &str) -> Term {
     Term::atom(Atom::from_utf8(name.as_bytes()).expect("valid atom"))
@@ -231,10 +232,10 @@ fn env_0_values_preserve_equals_signs() {
 // ---------------------------------------------------------------------------
 // os:putenv/2 + os:unsetenv/1 -- mutate the VM-owned env table
 //
-// These BIFs write a VM table (`dreamvm_resources::env_store`), not the C
-// environ, so the tests can round-trip through the real registered BIFs
-// without any unsafe `set_var`.  Each test uses a unique key to avoid
-// cross-test interference on the shared process-global table.
+// These BIFs write a VM `EnvStore`, not the C environ, so the tests can
+// round-trip through the real registered BIFs without any unsafe `set_var`.
+// Direct off-slot calls use the test fallback registry, so each test retains a
+// unique key; the two-VM test below installs explicit registries.
 //
 // OTP semantics matched (confirmed against the pinned OTP + `erl_bif_os.c` /
 // `erl_osenv.c`): putenv returns `true`; getenv after putenv sees the value;
@@ -346,6 +347,58 @@ fn putenv_value_is_visible_to_os_cmd_child() {
     .expect("os:cmd reads child env");
     let s = flatten_charlist(&got).expect("charlist");
     assert_eq!(s, "seen", "os:cmd child must see the putenv'd value");
+}
+
+/// Two live VM registry sets alternate OS BIF calls on one thread. Each BIF
+/// must resolve the currently installed typed environment, and each real
+/// `os:cmd` child must inherit only that VM's snapshot.
+#[cfg(unix)]
+#[test]
+fn two_vm_environment_bifs_and_children_are_isolated() {
+    use dreamvm_bif_erlang::vm_registries::{VmRegistries, clear_current_vm, set_current_vm};
+
+    const KEY: &str = "DREAMVM_TEST_TWO_VM_ENV_91d6";
+    let table = BifTable::new();
+    let a = Arc::new(VmRegistries::new());
+    let b = Arc::new(VmRegistries::new());
+    assert!(!Arc::ptr_eq(&a.environment, &b.environment));
+
+    set_current_vm(Arc::clone(&a));
+    call_os(&table, "putenv", &[charlist(KEY), charlist("alpha")]).expect("VM A putenv");
+
+    set_current_vm(Arc::clone(&b));
+    assert_eq!(
+        call_os(&table, "getenv", &[charlist(KEY)]).expect("VM B getenv"),
+        atom_term("false")
+    );
+    call_os(&table, "putenv", &[charlist(KEY), charlist("beta")]).expect("VM B putenv");
+    let b_child = call_os(
+        &table,
+        "cmd",
+        &[charlist("printf %s \"$DREAMVM_TEST_TWO_VM_ENV_91d6\"")],
+    )
+    .expect("VM B os:cmd");
+    assert_eq!(flatten_charlist(&b_child).as_deref(), Some("beta"));
+
+    set_current_vm(Arc::clone(&a));
+    assert_eq!(
+        flatten_charlist(&call_os(&table, "getenv", &[charlist(KEY)]).expect("VM A getenv"))
+            .as_deref(),
+        Some("alpha")
+    );
+    let a_child = call_os(
+        &table,
+        "cmd",
+        &[charlist("printf %s \"$DREAMVM_TEST_TWO_VM_ENV_91d6\"")],
+    )
+    .expect("VM A os:cmd");
+    assert_eq!(flatten_charlist(&a_child).as_deref(), Some("alpha"));
+
+    clear_current_vm();
+    drop(a);
+    let recreated = VmRegistries::new();
+    assert_eq!(recreated.environment.get(KEY), None);
+    assert_eq!(b.environment.get(KEY).as_deref(), Some("beta"));
 }
 
 #[test]

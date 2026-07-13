@@ -2467,18 +2467,22 @@ mod tests {
 
     #[test]
     fn open_port_child_sees_vm_env_table_putenv() {
-        // The real use case: `os:putenv("K","V")` writes the VM env table
-        // (`dreamvm_resources::env_store`), and a child spawned via open_port
+        // The real use case: `os:putenv("K","V")` writes one VM's env table,
+        // and a child spawned via open_port
         // (with NO per-port {env,...} override) must see K=V because the spawn
         // path uses the table as the child's base environment.
         //
         // OTP: the port driver spawns the child with the global erts_osenv_t as
         // its base, so a prior os:putenv is visible to the child.
         let key = "DREAMVM_TEST_PORT_TABLE_BASE_5d2c";
-        dreamvm_resources::env_store::put(key.to_string(), "from-table".to_string());
+        let environment = std::sync::Arc::new(dreamvm_resources::env_store::EnvStore::from_host());
+        environment.put(key.to_string(), "from-table".to_string());
 
         let handle = local_handle();
-        let mut table = PortTable::new();
+        let mut table = PortTable::with_vm_resources(
+            std::sync::Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+            std::sync::Arc::clone(&environment),
+        );
         let port_name = Term::tuple(vec![
             atom_term("spawn_executable"),
             Term::binary(b"/usr/bin/env".to_vec()),
@@ -2515,8 +2519,7 @@ mod tests {
         );
         table.close_port(port_id, &handle);
 
-        // Clean up the shared process-global table for sibling tests.
-        dreamvm_resources::env_store::unset(key);
+        assert_eq!(environment.get(key).as_deref(), Some("from-table"));
     }
 
     // ------------------------------------------------------------------

@@ -813,7 +813,7 @@ impl Scheduler {
     /// classifies local pids correctly, and the dist wire encode does not
     /// silently rewrite every local pid).
     pub fn new(atom_table: AtomTable, bif_table: BifTable) -> Self {
-        Self::build(atom_table, bif_table, None, None)
+        Self::build(atom_table, bif_table, None, None, None)
     }
 
     /// Create a scheduler whose PID generator stamps `node_name` onto every
@@ -836,7 +836,7 @@ impl Scheduler {
     ///
     /// Reverts to the [`Scheduler::new`] default if `node_name` is `None`.
     pub fn with_node(atom_table: AtomTable, bif_table: BifTable, node_name: Option<&str>) -> Self {
-        Self::build(atom_table, bif_table, node_name, None)
+        Self::build(atom_table, bif_table, node_name, None, None)
     }
 
     /// Construct a scheduler using a backend already owned by its VM facade.
@@ -846,7 +846,20 @@ impl Scheduler {
         bif_table: BifTable,
         logging_backend: Arc<dreamvm_logging::Backend>,
     ) -> Self {
-        Self::build(atom_table, bif_table, None, Some(logging_backend))
+        Self::build(atom_table, bif_table, None, Some(logging_backend), None)
+    }
+
+    /// Construct a scheduler with an explicitly curated VM environment.
+    ///
+    /// Tests and embedding layers use this to provide an empty or curated
+    /// environment. The ordinary constructors snapshot the host environment.
+    #[doc(hidden)]
+    pub fn with_environment(
+        atom_table: AtomTable,
+        bif_table: BifTable,
+        environment: Arc<dreamvm_resources::env_store::EnvStore>,
+    ) -> Self {
+        Self::build(atom_table, bif_table, None, None, Some(environment))
     }
 
     fn build(
@@ -854,6 +867,7 @@ impl Scheduler {
         mut bif_table: BifTable,
         node_name: Option<&str>,
         logging_backend: Option<Arc<dreamvm_logging::Backend>>,
+        environment: Option<Arc<dreamvm_resources::env_store::EnvStore>>,
     ) -> Self {
         let atom_table = Arc::new(atom_table);
         let spawn_defaults = Arc::new(dreamvm_process::SpawnDefaultsStore::new());
@@ -941,20 +955,27 @@ impl Scheduler {
             controller_pid,
         )));
 
-        // Bundle the 17 VM-environment fields into an `Environment` value.
-        // The `dispatch_table` Arc<HashMap> and `export_registry` Arc are passed
-        // into `Environment::new` which wraps them in a `ModuleRegistry`.
+        // Compose the VM-owned registries before bundling the scheduler
+        // environment. Environment::new wraps the dispatch and export tables
+        // in its ModuleRegistry.
+        let environment = environment
+            .unwrap_or_else(|| Arc::new(dreamvm_resources::env_store::EnvStore::from_host()));
+        let vm_registries = Arc::new(VmRegistries::with_spawn_defaults_and_environment(
+            spawn_defaults,
+            environment,
+        ));
         let env = Environment::new(
             Arc::clone(&atom_table),
             bif_table,
             dispatch_table,
             export_registry,
             EtsRegistry::new(),
-            spawn_defaults,
+            vm_registries,
             logging_backend.unwrap_or_else(|| Arc::new(dreamvm_logging::Backend::default())),
         );
         let slot_context_cache = SlotContextCache::new(&env);
         let io_accounting = Arc::clone(&env.vm_registries.io_accounting);
+        let environment = Arc::clone(&env.vm_registries.environment);
 
         let mut sched = Self {
             pool: Pool::new(),
@@ -962,7 +983,7 @@ impl Scheduler {
             env: Arc::new(env),
             slot_context_cache,
             controllers,
-            io: SchedulerIo::new(io_accounting),
+            io: SchedulerIo::new(io_accounting, environment),
             // Single scheduler today (N=1). SchedulerId::FIRST == 1, matching
             // OTP's 1-based scheduler numbering. The multi-scheduler runtime
             // (ADR 0014) mints SchedulerId(2..=N) for the additional threads.
@@ -1034,6 +1055,7 @@ impl Scheduler {
         let env = Arc::clone(&self.env);
         let slot_context_cache = SlotContextCache::new(&env);
         let io_accounting = Arc::clone(&env.vm_registries.io_accounting);
+        let environment = Arc::clone(&env.vm_registries.environment);
         let pid_gen = self.table.arc_pid_gen();
         let atom_table = Arc::clone(&env.atom_table);
         let mut table = ProcessTable::with_arc_pid_gen_and_spawn_defaults(
@@ -1079,7 +1101,7 @@ impl Scheduler {
             controllers: Mutex::new(ControllerSet::new(ApplicationController::new(
                 controller_pid,
             ))),
-            io: SchedulerIo::new(io_accounting),
+            io: SchedulerIo::new(io_accounting, environment),
             id,
             slot_clock: 0,
             // Each sibling owns its own scratch (never shared with the primary
@@ -1176,6 +1198,11 @@ impl Scheduler {
     /// BEAM-visible scalar settings owned by this VM.
     pub fn vm_settings(&self) -> Arc<dreamvm_resources::vm_settings::VmSettings> {
         Arc::clone(&self.env.vm_registries.settings)
+    }
+
+    /// Environment table sampled and owned by this VM.
+    pub fn environment(&self) -> Arc<dreamvm_resources::env_store::EnvStore> {
+        Arc::clone(&self.env.vm_registries.environment)
     }
 
     /// Clone this VM's port and native-transport I/O accounting handle.

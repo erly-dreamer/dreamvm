@@ -452,7 +452,10 @@ pub struct HaltDrain {
 
 impl SchedulerIo {
     /// Construct a `SchedulerIo` with fresh channel halves and empty queues.
-    pub fn new(io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>) -> Self {
+    pub fn new(
+        io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
+        environment: Arc<dreamvm_resources::env_store::EnvStore>,
+    ) -> Self {
         let (dist_inbox_tx, dist_inbox_rx) = DistInbox::new();
         let (host_op_tx, host_op_rx) = std::sync::mpsc::channel();
         let (host_op_bounded_tx, host_op_bounded_rx) =
@@ -461,7 +464,7 @@ impl SchedulerIo {
         let (spawn_child_tx, spawn_child_rx) = std::sync::mpsc::channel();
         let (sched_inbox_tx, sched_inbox_rx) = Channel::<CrossSchedSignal>::new();
         Self {
-            port_table: PortTable::with_io_accounting(io_accounting),
+            port_table: PortTable::with_vm_resources(io_accounting, environment),
             dist_inbox_tx,
             dist_inbox_rx,
             dist_inbox_notify: Arc::new(tokio::sync::Notify::new()),

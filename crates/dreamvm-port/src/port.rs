@@ -45,6 +45,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_process::ExitReason;
+use dreamvm_resources::env_store::EnvStore;
 use dreamvm_resources::io_accounting::IoAccounting;
 use dreamvm_term::Term;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -563,12 +564,14 @@ impl Port {
         handle: &tokio::runtime::Handle,
         data_notify: Arc<Notify>,
     ) -> Result<Self, std::io::Error> {
+        let environment = EnvStore::from_host();
         Self::spawn_with_pending_counter(
             config,
             id,
             owner_pid,
             handle,
             PortDeliverySignals::isolated(data_notify),
+            &environment,
         )
     }
 
@@ -579,6 +582,7 @@ impl Port {
         owner_pid: ErlPid,
         handle: &tokio::runtime::Handle,
         signals: PortDeliverySignals,
+        environment: &EnvStore,
     ) -> Result<Self, std::io::Error> {
         use tokio::process::Command;
 
@@ -622,21 +626,20 @@ impl Port {
 
         // Base environment: the VM-owned env table, NOT the C environ.
         //
-        // `os:putenv/2` writes a VM table (`dreamvm_resources::env_store`)
+        // `os:putenv/2` writes the owning VM's `EnvStore`
         // rather than the global C environ -- mutating `environ` from a multi-
         // scheduler VM would be unsound (`std::env::set_var` is `unsafe` in
         // edition 2024).  So a child must take its base environment from that
         // table, otherwise `os:putenv("K","V")` followed by
-        // `open_port({spawn, ...})` would not show `K` to the child.  We clear
-        // the inherited environ and re-seed from the table snapshot; the table
-        // is itself seeded from `std::env::vars()` on first access, so a child
-        // still sees the host environment a fresh VM was started with.
+        // `open_port({spawn, ...})` would not show `K` to the child. We clear
+        // the inherited environ and re-seed from the table snapshot. Normal VM
+        // construction samples `std::env::vars()` once, before any BIF changes.
         //
         // OTP: the port driver spawns the child with the global `erts_osenv_t`
         // (`erts/emulator/sys/unix/sys_drivers.c` `open_driver`) as the base,
         // then merges the per-port `{env, [...]}` overrides on top.
         cmd.env_clear();
-        for (key, val) in dreamvm_resources::env_store::snapshot() {
+        for (key, val) in environment.snapshot() {
             cmd.env(key, val);
         }
 

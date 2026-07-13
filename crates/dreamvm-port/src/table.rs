@@ -30,6 +30,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use dreamvm_error::{Exception, NativeOutcome};
+use dreamvm_resources::env_store::EnvStore;
 use dreamvm_resources::io_accounting::IoAccounting;
 use erly_symbols::{Pid as ErlPid, Port as ErlPort};
 use tokio::sync::Notify;
@@ -63,6 +64,8 @@ use crate::ram_file::RamFilePort;
 /// it (via `select!`) so the thread wakes immediately when port data arrives
 /// rather than sleeping until the next timer deadline.
 pub struct PortTable {
+    /// Environment inherited by children spawned from this VM.
+    environment: Arc<EnvStore>,
     /// VM-owned aggregate used by `statistics(io)`.
     io_accounting: Arc<IoAccounting>,
     ports: HashMap<u64, Port>,
@@ -203,12 +206,16 @@ impl PortTable {
 
     /// Create an empty port table with a fresh ID generator.
     pub fn new() -> Self {
-        Self::with_io_accounting(Arc::new(IoAccounting::new()))
+        Self::with_vm_resources(
+            Arc::new(IoAccounting::new()),
+            Arc::new(EnvStore::from_host()),
+        )
     }
 
-    /// Create an empty port table owned by `io_accounting`'s VM.
-    pub fn with_io_accounting(io_accounting: Arc<IoAccounting>) -> Self {
+    /// Create an empty port table with its owning VM's resource handles.
+    pub fn with_vm_resources(io_accounting: Arc<IoAccounting>, environment: Arc<EnvStore>) -> Self {
         Self {
+            environment,
             io_accounting,
             ports: HashMap::new(),
             ip_tracers: HashMap::new(),
@@ -355,8 +362,14 @@ impl PortTable {
         let notify = Arc::clone(&self.data_notify);
         let pending = Arc::clone(&self.pending_messages);
         let signals = PortDeliverySignals::shared(notify, pending, Arc::clone(&self.io_accounting));
-        let port =
-            Port::spawn_with_pending_counter(config, id.clone(), owner_pid, handle, signals)?;
+        let port = Port::spawn_with_pending_counter(
+            config,
+            id.clone(),
+            owner_pid,
+            handle,
+            signals,
+            &self.environment,
+        )?;
         let key = id.id();
         self.ports.insert(key, port);
         Ok(id)

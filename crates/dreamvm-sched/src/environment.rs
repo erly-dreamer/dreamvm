@@ -601,7 +601,7 @@ impl Environment {
         >,
         export_registry: Arc<ExportRegistry>,
         ets_registry: EtsRegistry,
-        spawn_defaults: Arc<SpawnDefaultsStore>,
+        vm_registries: Arc<VmRegistries>,
         logging_backend: Arc<dreamvm_logging::Backend>,
     ) -> Self {
         // Process-aware BIFs: `ProcessBifTable::new` collects the entire
@@ -624,9 +624,6 @@ impl Environment {
             ets_ho_bif_table: EtsHoBifTable::new(),
             ssl_ho_bif_table: SslHoBifTable::new(),
         });
-        let vm_registries = Arc::new(VmRegistries::with_spawn_defaults(Arc::clone(
-            &spawn_defaults,
-        )));
         vm_registries
             .services
             .install_logging(Arc::clone(&logging_backend))
@@ -641,7 +638,7 @@ impl Environment {
             code_server: Arc::new(Mutex::new(CodeServer::new())),
             code_path: Arc::new(RwLock::new(CodePath::new())),
             persistent_term_table: Arc::new(PtTable::new()),
-            spawn_defaults: Arc::clone(&spawn_defaults),
+            spawn_defaults: Arc::clone(&vm_registries.spawn_defaults),
             native_imports: Arc::new(NativeImportState::from_env()),
             vm_registries,
             logging_backend,
