@@ -53,7 +53,8 @@ fn assembled_binary_runs_bundled_application_without_loose_files() {
     let binary = clean.join("dreamvm");
     std::fs::copy(&output, &binary).expect("copy only assembled binary");
 
-    let runtime = Command::new(&binary)
+    let mut runtime = assert_cmd::Command::new(&binary);
+    runtime
         .args([
             "erl",
             "-noshell",
@@ -67,8 +68,8 @@ fn assembled_binary_runs_bundled_application_without_loose_files() {
         .env_remove("DREAM_EMBED_ELIXIR_ROOT")
         .env("ERL_LIBS", "")
         .env("PATH", &clean)
-        .output()
-        .expect("run copied executable");
+        .timeout(Duration::from_secs(120));
+    let runtime = runtime.output().expect("run copied executable");
 
     assert!(
         runtime.status.success(),

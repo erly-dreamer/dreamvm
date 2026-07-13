@@ -15,4 +15,24 @@ probe() ->
     true = lists:suffix("/bundle_probe-1.0.0/priv", Priv),
     {ok, <<"payload from the executable\n">>} =
         file:read_file(Priv ++ "/message.txt"),
+    {ok, ["message.txt", "templates"]} =
+        sorted_list_dir(fun file:list_dir/1, Priv),
+    {ok, ["welcome.txt"]} =
+        sorted_list_dir(fun prim_file:list_dir/1, Priv ++ "/templates"),
+    {ok, ["welcome.txt"]} =
+        sorted_list_dir(fun file:list_dir_all/1, Priv ++ "/templates"),
+    {ok, ["welcome.txt"]} =
+        sorted_list_dir(fun prim_file:list_dir_all/1, Priv ++ "/templates"),
+    {error, enotdir} = file:list_dir(Priv ++ "/message.txt"),
+    {error, enoent} = prim_file:list_dir(Priv ++ "/missing"),
+    {ok, <<"hello from nested priv\n">>} =
+        file:read_file(Priv ++ "/templates/welcome.txt"),
+    {error, enoent} =
+        file:read_file(filename:dirname(Priv) ++ "/src/bundle_probe.erl"),
     {bundle_probe, dependency_probe:probe()}.
+
+sorted_list_dir(ListDir, Path) ->
+    case ListDir(Path) of
+        {ok, Names} -> {ok, lists:sort(Names)};
+        Error -> Error
+    end.

@@ -220,7 +220,11 @@ Current quality-of-life candidates:
   customizing a DREAM distribution also needs pinned OTP and Elixir source or
   archive acquisition plus a deliberate runtime-content manifest. A compiled
   Gleam application and `gleam_stdlib` remain ordinary application bundles of
-  BEAM modules; they do not need a separate runtime archive.
+  BEAM modules; they do not need a separate runtime archive. Complete the
+  virtual resource surface too: bundled paths support reads, read-only opens,
+  and directory listings, but metadata calls such as `file:read_file_info/1`
+  still fall through to the host filesystem, so `File.stat/1` and filelib
+  predicates can disagree with a successful bundled read.
 - **Runtime child-command policy.** Move DREAM-family command resolution beyond
   PATH-only temporary symlinks into a per-VM resolver at the port-spawn
   boundary. Preserve ordinary OS child-process behavior by default, while

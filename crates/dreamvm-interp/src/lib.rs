@@ -16251,21 +16251,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// emulator startup; DREAM doesn't run that process, so calls would
     /// hang. The intercept resolves the small subset code_server's init
     /// sequence touches against DREAM's own code_path + file primitives.
-    /// Intercept `file:*` / `prim_file:*` *read* calls that target a virtual
-    /// embedded-OTP path (under `EMBEDDED_OTP_ROOT`), serving the bytes from the
-    /// in-memory blob. Returns `None` for any non-embedded path so the call
-    /// falls through to the normal on-disk `file`/`prim_file` surface.
+    /// Intercept `file:*` / `prim_file:*` reads and directory listings that
+    /// target a virtual embedded path, serving them from the in-memory blob.
+    /// Returns `None` for any non-embedded path so the call falls through to
+    /// the normal on-disk `file`/`prim_file` surface.
     ///
     /// Without this, a header read via `-include_lib("kernel/include/file.hrl")`
     /// (epp resolves it to `<embedded_root>/lib/kernel-VSN/include/file.hrl` and
     /// `file:open`s it) or a `priv/` data file read hits the on-disk `file`/
-    /// `prim_file` surface for a path that does not exist, failing `enoent`. The
-    /// escript/`erl_prim_loader:read_file` path is handled separately in
-    /// `dispatch_erl_prim_loader`; this covers the `file`/`prim_file` modules
-    /// epp and `filelib`/`file:read_file` consumers use.
+    /// `prim_file` surface for a path that does not exist, failing `enoent`.
+    /// The same applies to applications which discover `priv/` resources with
+    /// `file:list_dir/1`. The escript/`erl_prim_loader` path is handled
+    /// separately in `dispatch_erl_prim_loader`; this covers the `file` and
+    /// `prim_file` modules application code, epp, and filelib use.
     ///
-    /// Two read shapes:
+    /// Supported shapes:
     ///   - `read_file/1`: whole-file read -- served directly as `{ok, Binary}`.
+    ///   - `list_dir/1` and `list_dir_all/1`: immediate children -- served as
+    ///     `{ok, [Charlist]}`. Embedded archive names are normalized UTF-8, so
+    ///     the two OTP variants have identical results here.
     ///   - `open/2` (read mode): epp opens an include header *non-raw* and then
     ///     drives the result with `io:request`, which needs a real
     ///     `file_io_server` device pid (not a raw `#file_descriptor{}`). Rather
@@ -16287,8 +16291,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return None;
         }
         let is_read_file = func_name == "read_file" && arity == 1;
+        let is_list_dir = matches!(func_name, "list_dir" | "list_dir_all") && arity == 1;
         let is_open = func_name == "open" && arity == 2;
-        if !is_read_file && !is_open {
+        if !is_read_file && !is_list_dir && !is_open {
             return None;
         }
 
@@ -16296,16 +16301,52 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let path = term_to_path_string(&arg0)?;
         let virtual_path = std::path::Path::new(&path);
 
-        // Pull the bytes from the embedded blob; `None` (not an embedded path,
-        // or absent entry) falls through to the on-disk surface.
-        let bytes = {
+        // Pull the archive entries while holding one read lock. A path owned
+        // by an embedded archive must not fall through to the host filesystem:
+        // that could expose an unrelated host path beneath the virtual root.
+        let (bytes, directory_entries) = {
             let ctx = self.proc_ctx.as_ref()?;
             let cp = ctx.code_path.as_deref()?.read().unwrap();
             if !cp.embedded_owns(virtual_path) {
                 return None;
             }
-            cp.embedded_read_file(virtual_path)
+            let directory_entries = if is_list_dir {
+                cp.embedded_list_dir(virtual_path)
+            } else {
+                None
+            };
+            (cp.embedded_read_file(virtual_path), directory_entries)
         };
+
+        if is_list_dir {
+            // Existing files are `enotdir`; absent descendants of an embedded
+            // root are `enoent`. This matches prim_file on ordinary paths.
+            let value = match directory_entries {
+                Some(names) => {
+                    let mut list = Term::nil();
+                    for name in names.into_iter().rev() {
+                        list = Term::cons(charlist_from_str(&name), list);
+                    }
+                    Term::tuple(vec![
+                        Term::atom(erly_symbols::Atom::from_utf8(b"ok").expect("atom")),
+                        list,
+                    ])
+                }
+                None => {
+                    let reason: &[u8] = if bytes.is_some() {
+                        b"enotdir"
+                    } else {
+                        b"enoent"
+                    };
+                    Term::tuple(vec![
+                        Term::atom(erly_symbols::Atom::from_utf8(b"error").expect("atom")),
+                        Term::atom(erly_symbols::Atom::from_utf8(reason).expect("atom")),
+                    ])
+                }
+            };
+            trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
+            return Some(self.finish_intercept_value(value, is_tail));
+        }
 
         if is_read_file {
             // file/prim_file:read_file -> {ok, Binary} | {error, enoent}.

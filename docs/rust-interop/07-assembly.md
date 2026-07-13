@@ -271,11 +271,25 @@ version must match the manifest. `ebin` is required and `priv` is optional.
 Explicit applications keep manifest order. Their names must not collide with
 each other or with applications discovered from a BEAM project.
 
+The application payload is exact: DREAM includes every regular file below
+`ebin/` and `priv/`, recursively, and does not include sibling directories such
+as `src/`, `test/`, or `doc/`. Application code can read bundled files with
+`file:read_file/1` or a read-only `file:open/2`, enumerate directories with
+`file:list_dir/1` and `file:list_dir_all/1`, and use the equivalent
+`prim_file` calls. `code:priv_dir/1` returns the virtual `priv` path used by
+those functions. No extraction beside the executable is required.
+
 The packer rejects overlapping roots, symlinks, path traversal, native
 libraries, executable ports, and duplicate application identities. It
 normalizes archive paths, file modes, timestamps, and ordering, but does not
 rewrite `.beam` compile metadata or other file contents. Reproducible payload
 bytes still depend on the language compiler and its flags.
+
+Bundling is the redistribution path, not a requirement for the edit-compile-run
+loop. Ordinary filesystem code paths supplied with `-pa`, `ERL_LIBS`, or
+`dream.toml` remain ahead of the bundled application paths. Point one of those
+at the current build output to reload code and resources from disk while the
+bundle remains the fallback release snapshot.
 
 One executable is limited to 256 applications, 1 GiB of compressed application
 archives, 2 GiB uncompressed, and 65,536 archive entries. One application is
