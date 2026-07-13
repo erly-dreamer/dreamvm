@@ -22,8 +22,8 @@ public SDK:
 let dream = Dream::start(DreamConfig::new())?;
 let node = dream.node();
 
-let pid = node.spawn_typed_gen_server(name, Counter { value: 0 })?;
-let count: Count = node.call_blocking(pid, Increment { by: 42 })?;
+let counter = node.spawn_typed_gen_server(name, Counter { value: 0 })?;
+let count: Count = counter.call_blocking(Increment { by: 42 })?;
 
 dream.stop();
 ```

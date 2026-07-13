@@ -26,7 +26,15 @@ public SDK errors use standard Rust error contracts with inspectable sources.
 The default prelude is application-facing; scheduler-level gen_server and
 supervisor integration lives under `dreamvm_native::host`. `OwnedTerm` keeps
 arbitrary detached BEAM values nameable without exposing the VM's packed term
-word, including heterogeneous blocking eval calls.
+word, including heterogeneous blocking eval calls. Host-side process handles
+are scoped to the VM that created them, and multiple `Dream` instances may run
+concurrently with independent lifecycle and VM state.
+
+`dreamvm build` selects explicit minimal, OTP, or Elixir runtime contents and
+packs ordered application graphs into one executable. A locked production Mix
+project can now enter that same canonical packer through `[[beam_projects]]`.
+rebar3/Gleam producers, toolchain acquisition, offline reuse, and development
+overlays remain active assembly work.
 
 Use `just gate` before routine commits and `just preflight` at integration and
 release checkpoints. The durable milestone queue remains in
