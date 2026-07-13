@@ -1,52 +1,38 @@
-//! `cargo xtask surface-inventory` -- generate + check the E3b surface page.
+//! Generate and check the public DREAM extension and Rust SDK inventory.
 //!
-//! The v0.8 acceptance gate 4 (`docs/rust-interop/09-acceptance.md`) demands
-//! that every public `dreamvm:*` function and every `dreamvm-native` API carry a
-//! stability tier from day one. This command is the artifact that gate cashes
-//! out to: it renders `docs/rust-interop/16-surface-inventory.md` from the
-//! SOURCE OF TRUTH and, in `--check` mode, fails if the committed page has
-//! drifted. A hand-maintained list would rot silently; this one cannot.
+//! `cargo xtask surface-inventory --write` renders
+//! `docs/rust-interop/16-surface-inventory.md` from the implementation.
+//! Without `--write`, the command checks the committed page and requires every
+//! public `dreamvm:*` function and `dreamvm-native` module to name a stability
+//! tier.
 //!
 //! ## Where each fact comes from
 //!
-//! 1. **The BEAM-visible verbs** -- a `syn` parse of every `#[bif(module =
-//!    "dream…", …)]` attribute in the workspace. The attribute gives the exact
-//!    MFA; the `stability:` tag in the function's own rustdoc gives the tier.
-//!    The tag is REQUIRED: a first-party BIF without one fails this check, so a
-//!    new verb cannot ship untiered.
+//! - BEAM-visible verbs come from every `#[bif(module = "dream…", …)]`
+//!   attribute in the workspace. The attribute supplies the MFA and the
+//!   function's `stability:` rustdoc tag supplies the tier.
 //!
-//! 2. **The interpreter's `dreamvm:*` interceptions** -- `native_info/0,1` is
-//!    not in any BIF registry (it is a layer-7 runtime interception), so its
-//!    truth is the `INTERCEPTS` table in
-//!    `dreamvm-interp/src/dispatch/runtime_native_info.rs`. That table is
-//!    load-bearing, not a mirror: `runtime_bif_may_intercept` answers FROM it,
-//!    and it carries the tier inline.
+//! - Interpreter interceptions such as `native_info/0,1` come from the
+//!   `INTERCEPTS` table in
+//!   `dreamvm-interp/src/dispatch/runtime_native_info.rs`.
 //!
-//! 3. **The Rust SDK surface** -- a `syn` parse of `dreamvm-native/src/lib.rs`:
-//!    each author-facing `pub mod`, the `**Stability: …**` tier in its header, and the items it
-//!    re-exports. `dreamvm-native`'s author surface is pure assembly, so its
-//!    re-export tree IS the author surface and the crate each item comes from IS
-//!    its owning subsystem. Doc-hidden macro plumbing is excluded.
+//! - The Rust SDK surface comes from `dreamvm-native/src/lib.rs`: each public
+//!   module, its `Stability:` rustdoc tag, and its re-exported items. Doc-hidden
+//!   macro plumbing is excluded.
 //!
-//!    The PRELUDE LAW is enforced here (`enforce_prelude_is_the_union`): the
-//!    prelude must be exactly the union of non-internal modules. A generator can
-//!    only render what `lib.rs` exports, so surface a module exposes but the
-//!    prelude omits is invisible both to the page and to an author following the
-//!    documented `use dreamvm_native::prelude::*` -- which is precisely the gap
-//!    the inventory exists to catch.
+//! The prelude must be exactly the union of non-internal modules. The check
+//! catches both public items missing from the prelude and prelude names with no
+//! owning public module.
 //!
 //! ## The cross-check that keeps the parse honest
 //!
-//! A source scan can drift from what actually links. So every first-party entry
-//! in the BIF registries xtask LINKS (`dreamvm-bif-erlang` et al -- the same
-//! statics `bif-gap-sweep` walks) must also appear in the source scan. If a
-//! `dreamvm:*` BIF is registered but the scan missed it -- or it landed with no
-//! `stability:` tag -- this fails.
+//! Every first-party entry in the BIF registries linked by xtask must also
+//! appear in the source scan. This catches registered BIFs that the attribute
+//! scan missed or that lack a tier.
 //!
-//! One honest limit, stated rather than papered over: `dreamvm-logging` is not
-//! among xtask's linked crates, so `dreamvm_internal:*` is covered by the source
-//! scan alone (no registry oracle behind it). Everything under `dreamvm:*` and
-//! `dreamvm_dist:*` lives in `dreamvm-bif-erlang`, which IS linked.
+//! `dreamvm-logging` is not linked into xtask, so `dreamvm_internal:*` is
+//! covered by the source scan only. `dreamvm:*` and `dreamvm_dist:*` live in
+//! the linked `dreamvm-bif-erlang` registry.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -54,10 +40,9 @@ use std::path::{Path, PathBuf};
 
 use dreamvm_bif_erlang::BIF_REGISTRY;
 
-/// The tier vocabulary. `internal` is not in gate 4's author-facing triple
-/// (`experimental` / `candidate` / `stable`) on purpose: some first-party verbs
-/// are VM plumbing behind an OTP-shaped surrogate and are not an author surface
-/// at all. Saying so beats forcing them into an author tier they do not hold.
+/// The stability tiers accepted by the inventory.
+///
+/// `internal` covers reachable VM plumbing that is not a supported author API.
 const TIERS: &[&str] = &["internal", "experimental", "candidate", "stable"];
 
 /// The generated page's path, relative to the workspace root.
@@ -82,12 +67,14 @@ struct BeamVerb {
     home: String,
 }
 
-/// One re-exported item on the Rust SDK surface. There is no `in_prelude` flag:
-/// the prelude LAW (see [`enforce_prelude_is_the_union`]) makes it always true.
+/// One re-exported item on the Rust SDK surface.
+///
+/// There is no `in_prelude` flag because [`enforce_prelude_is_the_union`]
+/// checks that relationship separately.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct RustItem {
     name: String,
-    /// The crate it is re-exported FROM -- the owning subsystem.
+    /// The crate it is re-exported from -- the owning subsystem.
     origin: String,
 }
 
@@ -608,39 +595,36 @@ fn render(verbs: &[BeamVerb], modules: &[SdkModule]) -> String {
 
     let _ = writeln!(s, "{BANNER}");
     let _ = writeln!(s);
-    let _ = writeln!(s, "# The surface inventory (v0.8 E3b)");
+    let _ = writeln!(s, "# Public API surface inventory");
     let _ = writeln!(s);
     let _ = writeln!(
         s,
-        "The compat matrix pointed inward. `docs/beam-compat-matrix.md` tells an\n\
-         operator what DREAM answers of *OTP's* surface; this page tells an author\n\
-         what DREAM offers of *its own* -- every first-party BEAM verb and every\n\
-         item the `dreamvm-native` SDK re-exports, each with the stability tier it\n\
-         carries and the subsystem that owns it. It is the artifact acceptance\n\
-         gate 4 (`09-acceptance.md`) cashes out to."
+        "This page lists DREAM's BEAM-visible extensions and the public items\n\
+         re-exported by `dreamvm-native`. Each entry names its current stability\n\
+         tier and owning subsystem. For compatibility with OTP's existing surface,\n\
+         see `docs/beam-compat-matrix.md`."
     );
     let _ = writeln!(s);
     let _ = writeln!(
         s,
-        "Generated by `cargo xtask surface-inventory --write` and verified in\n\
-         preflight, so it cannot drift from the shipped tree: the BEAM verbs come\n\
-         from the `#[bif]` attributes and the interpreter's `INTERCEPTS` table, the\n\
-         SDK items from `dreamvm-native`'s re-export tree. A first-party verb or an\n\
-         SDK module that lands without a `stability:` tag fails the check."
+        "`cargo xtask surface-inventory --write` generates this file from BIF\n\
+         attributes, interpreter interceptions, and `dreamvm-native` re-exports.\n\
+         `just gate` checks that the file is current and that each public module or\n\
+         extension declares a tier."
     );
     let _ = writeln!(s);
 
     // --- tiers ---
-    let _ = writeln!(s, "## The tiers");
+    let _ = writeln!(s, "## Stability tiers");
     let _ = writeln!(s);
     let _ = writeln!(
         s,
         "| Tier | Contract |\n\
          | --- | --- |\n\
-         | `stable` | Breaking changes need a major version. **Nothing holds this tier yet** -- the whole interop surface is pre-1.0 and unshipped (ADR 0007: the stability obligation begins at 1.0). |\n\
+         | `stable` | Breaking changes require a major version. No API holds this tier before 1.0. |\n\
          | `candidate` | The shape is settled and we expect to keep it; changes are deliberate and noted. |\n\
          | `experimental` | Still growing. Expect the shape to move; pin a version if you depend on it. |\n\
-         | `internal` | VM plumbing, not an author surface. Reachable, but not for you -- the row names what to call instead. |"
+         | `internal` | Reachable VM plumbing that is not a supported application API. |"
     );
     let _ = writeln!(s);
 
@@ -649,9 +633,9 @@ fn render(verbs: &[BeamVerb], modules: &[SdkModule]) -> String {
     let _ = writeln!(s);
     let _ = writeln!(
         s,
-        "First-party verbs, additive to OTP: pure-BEAM code never calls these, and\n\
-         no OTP analogue exists to differentially match (CLAUDE.md: extensions are\n\
-         additive). Erlang-visible names are `dreamvm*` by the naming law."
+        "These DREAM-specific functions are additive to OTP, so they have no OTP\n\
+         analogue for differential testing. Public Erlang-visible extensions use a\n\
+         `dreamvm` module prefix."
     );
     let _ = writeln!(s);
     let _ = writeln!(s, "| Verb | Tier | Owning subsystem |");
@@ -674,18 +658,17 @@ fn render(verbs: &[BeamVerb], modules: &[SdkModule]) -> String {
     let _ = writeln!(s);
     let _ = writeln!(
         s,
-        "`dreamvm-native` assembles its author surface from re-exports, so the\n\
-         crate an item comes FROM is the subsystem that owns it. Doc-hidden\n\
+        "`dreamvm-native` assembles its application API from re-exports, so the\n\
+         crate an item comes from is the subsystem that owns it. Doc-hidden\n\
          macro plumbing is not part of this inventory."
     );
     let _ = writeln!(s);
     let _ = writeln!(
         s,
-        "**The prelude is exactly the union of the non-internal modules -- a checked\n\
-         law, not a convention.** `use dreamvm_native::prelude::*` names the\n\
-         {prelude_items} ordinary author items below. Internal modules remain available\n\
-         through explicit imports. `cargo xtask surface-inventory` fails if either set\n\
-         drifts."
+        "`use dreamvm_native::prelude::*` names the {prelude_items} items from\n\
+         non-internal modules below. Internal modules remain available through\n\
+         explicit imports. The inventory check requires the prelude and the union of\n\
+         non-internal modules to match."
     );
     let _ = writeln!(s);
 
@@ -711,55 +694,43 @@ fn render(verbs: &[BeamVerb], modules: &[SdkModule]) -> String {
     let _ = writeln!(s);
     let _ = writeln!(
         s,
-        "**Tier marking is checked, not aspirational.** `cargo xtask\n\
-         surface-inventory` fails preflight if a first-party BIF, an interpreter\n\
-         interception, or an SDK module ships without a `stability:` tag, and fails\n\
-         again if this page has drifted from the tree. The registry oracle closes\n\
-         the loop: every first-party verb in the BIF registries xtask links must\n\
-         also appear in the source scan, so a verb cannot hide from the tier gate\n\
-         by evading the parse."
+        "`cargo xtask surface-inventory` fails when a first-party BIF, interpreter\n\
+         interception, or SDK module lacks a `stability:` tag, or when this page has\n\
+         drifted from the source tree. It also checks the source scan against the BIF\n\
+         registries linked by xtask."
     );
     let _ = writeln!(s);
     let _ = writeln!(
         s,
-        "**The prelude law is enforced in both directions.** An item a tiered module\n\
-         exports but the prelude omits fails the check (unreachable surface); a\n\
-         prelude name no module exports fails it too (a name with no tier and no\n\
-         owner). This is the check that catches the gap a generator otherwise cannot\n\
-         see -- it can only render what `lib.rs` exports, so unexported surface is\n\
-         invisible to it."
+        "The prelude check runs in both directions. It rejects an application item\n\
+         omitted from the prelude and a prelude name that has no tiered owning\n\
+         module."
     );
     let _ = writeln!(s);
     let _ = writeln!(
         s,
-        "**Sealing is applied where an impl would be nonsense, and nowhere else.**\n\
-         A sealed trait cannot be implemented downstream. `ExitReasonExt` holds\n\
-         that seal today: it is sugar over the one concrete `ExitReason`; nothing\n\
-         consumes it generically, so a downstream impl could never be called.\n\
-         Every other author-facing trait -- `Encode`, `Decode`, `DecodeRef`,\n\
-         `Inspect`, `Request`, `TypedGenServer`, `GenServer`, `Resource`,\n\
-         `ChildFactory`, `IntoDest` -- is one you are MEANT to implement, and stays\n\
-         open."
+        "`ExitReasonExt` is sealed because it is an extension trait for the concrete\n\
+         `ExitReason` type and no generic API consumes downstream implementations.\n\
+         Application traits such as `Encode`, `Decode`, `Request`,\n\
+         `TypedGenServer`, `Resource`, `ChildFactory`, and `IntoDest` remain open\n\
+         for downstream implementations."
     );
     let _ = writeln!(s);
     let _ = writeln!(
         s,
-        "**`#[non_exhaustive]` is deliberately NOT swept across this surface.** ADR\n\
-         0007 puts API hardening in the 1.0 sweep, and pre-1.0 DREAM has no\n\
-         backcompat obligation to harden against -- adding it now would buy nothing\n\
-         and cost every author a wildcard arm. The tier tag carries the same\n\
-         information honestly in the meantime."
+        "DREAM does not apply `#[non_exhaustive]` across the API before 1.0. ADR\n\
+         0007 places compatibility hardening at the 1.0 boundary; until then, the\n\
+         stability tier states how much change to expect."
     );
     let _ = writeln!(s);
 
-    // --- honest gaps ---
-    let _ = writeln!(s, "## What this page deliberately does NOT list");
+    // --- scope ---
+    let _ = writeln!(s, "## Scope");
     let _ = writeln!(s);
     let _ = writeln!(
         s,
-        "- **The `#[bif]` BIF surface at large** -- the OTP-shaped BIFs\n\
-           (`erlang:*`, `lists:*`, …) are DREAM answering OTP's surface, not\n\
-           offering its own. That is what `docs/beam-compat-matrix.md` is for."
+        "This inventory omits OTP-shaped BIFs such as `erlang:*` and `lists:*`.\n\
+         Those are covered by `docs/beam-compat-matrix.md`."
     );
 
     s

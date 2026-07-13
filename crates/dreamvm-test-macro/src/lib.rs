@@ -1,8 +1,7 @@
 //! `dreamvm-test-macro` -- the `#[dreamvm_test::test]` attribute.
 //!
-//! **Experimental (E3b tier).** The one macro of the `dreamvm-test` facade
-//! (v0.8 B5): a `tokio::test`-feel attribute that hands the test body a fresh
-//! minimal VM. It expands
+//! This experimental attribute hands the test body a fresh minimal VM. It
+//! expands
 //!
 //! ```ignore
 //! #[dreamvm_test::test]
@@ -24,13 +23,12 @@
 //! }
 //! ```
 //!
-//! killing the per-test `let mut vm = Vm::new();` boilerplate. Low-risk,
-//! proven shape (07-assembly.md); re-exported as `dreamvm_test::test`, so a
-//! consumer never names this crate directly.
+//! The attribute removes the repeated `let mut vm = Vm::new();` setup. It is
+//! re-exported as `dreamvm_test::test`, so applications do not depend on this
+//! macro crate directly.
 //!
 //! The test body takes the VM by `&mut Vm` (loading a `.beam` needs `&mut`),
-//! which is the one reconciliation with the design doc's `fn t(vm: &Vm)`
-//! sketch -- the facade's honest signature wins pre-1.0.
+//! because loading a `.beam` module mutates the VM.
 
 use proc_macro::TokenStream;
 use quote::quote;

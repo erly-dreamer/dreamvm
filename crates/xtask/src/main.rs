@@ -144,7 +144,7 @@
 //!   entry), stale rows (matrix claims native BIFs but none are registered),
 //!   and status mismatches (matrix says `auto-loaded`/`unimplemented` but
 //!   native BIFs exist). Wired into `just gate`.
-//! - `surface-inventory [--write]` -- the v0.8 E3b tier gate. Renders
+//! - `surface-inventory [--write]` -- renders
 //!   `docs/rust-interop/16-surface-inventory.md` from the shipped surface (the
 //!   `#[bif]` attributes + their `stability:` tags, the interpreter's
 //!   `INTERCEPTS` table, and `dreamvm-native`'s re-export tree) and, without

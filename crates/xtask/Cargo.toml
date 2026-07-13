@@ -33,9 +33,9 @@ dreamvm-bif-file = { path = "../dreamvm-bif-file" }
 # BifTable::new() panic during cargo test.
 dreamvm-bif-jiffy = { path = "../dreamvm-bif-jiffy" }
 
-# `surface-inventory` (v0.8 E3b) parses the `#[bif]` attributes + their
-# `stability:` doc tags and the SDK's re-export tree out of the actual source,
-# then cross-checks the result against the LINKED BIF registries above.
+# `surface-inventory` parses `#[bif]` attributes, their `stability:` rustdoc
+# tags, and the SDK re-export tree, then checks the result against the BIF
+# registries linked above.
 syn = { workspace = true }
 
 tempfile = { workspace = true }
