@@ -38,7 +38,9 @@ git update-ref "refs/heads/$slot_branch" "$main_sha"
 
 # Refresh the slot's working tree to match the new branch tip.
 #
-# `git reset --hard` rewrites .cargo/config.toml back to the committed
+# A task may have renamed or switched away from the long-lived slot branch.
+# Switch back explicitly so the next handoff always works on `agent-slot-N`.
+# `git switch --force` also rewrites .cargo/config.toml back to the committed
 # `[alias]`-only content, stripping the per-slot `[build] target-dir`
 # entry set by agent-pool-init.sh. After reset we rewrite the per-slot
 # override so the slot keeps its isolated cargo target dir (and the
@@ -58,6 +60,7 @@ case "$fstype" in
 esac
 (
     cd "$slot_dir"
+    git switch --force "$slot_branch" >/dev/null
     git reset --hard "$slot_branch" >/dev/null
     # NOTE: --exclude=target protects an in-worktree target/ if one exists,
     # which also means a mid-lane .cargo/config.toml clobber (observed: the
