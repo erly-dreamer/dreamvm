@@ -13,8 +13,8 @@ non-objectives it declines work against.
   starts. v0.1 = factorial end-to-end; v0.5 = Phoenix LiveView
   clustered (shipped); v0.6 = full OTP parity, production-grade
   perf (see `docs/design/02-roadmap.md`).
-- **Sub-millisecond startup.** v0.1 target: `dreamvm-cli run
-  factorial.beam fact 20` completes in <50ms cold, <5ms warm.
+- **Sub-millisecond startup.** v0.1 target: `dreamvm run
+  factorial.beam factorial:fact/1 20` completes in <50ms cold, <5ms warm.
   Distinguishes DREAM from the C BEAM operationally.
 - **Honest performance.** Per-crate performance budget, declared
   in the scope doc with workload + bound + benchmark

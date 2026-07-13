@@ -1,29 +1,28 @@
-//! `dreamvm-cli daemon`: the long-lived node-runner mode (v0.5 Z1).
+//! `dreamvm daemon`: the long-lived node-runner.
 //!
-//! This is the process the v0.5 acceptance harness (G1) spawns three times to
-//! form a cluster. One invocation:
+//! One invocation:
 //!
-//! 1. Resolves a [`VmConfig`] via B2's precedence chain
-//!    (`CLI flags > env > dream.toml > defaults`), reading an optional
-//!    `dream.toml` (`--config`) and projecting any OTP `vm.args`-style
-//!    forward-compat flags through `CliOverrides::from_vm_args`.
-//! 2. Boots a [`Scheduler`] (the VM substrate: it owns the `ProcessTable` the
-//!    node routes incoming dist messages into, and the `ac_tab` the B2 seeders
-//!    write into), configures that VM's logging backend, and seeds `sys.config`
-//!    / `.app` env into that controller at boot order via B2's
-//!    `collect_daemon_env_tuples`.
-//! 4. Constructs a [`DreamNode`] from the resolved node name + cookie, enabling
-//!    TLS distribution (the C5 seam) when `dream.toml [dist]` carries TLS
-//!    material, and -- when a node name is configured -- `listen`s (binding a
-//!    dist listener + registering with EPMD).
-//! 5. Prints a startup banner (node name, version, OTP-compat line).
-//! 6. Runs the accept + poll loop until SIGTERM/SIGINT, then shuts down
-//!    cleanly: `stop_listening` (unregister EPMD) + disconnect peers.
+//! - Resolves a [`VmConfig`] through the configuration precedence chain
+//!   (`CLI flags > env > dream.toml > defaults`), reading an optional
+//!   `dream.toml` (`--config`) and projecting any OTP `vm.args`-style
+//!   forward-compat flags through `CliOverrides::from_vm_args`.
+//! - Boots a [`Scheduler`] (the VM substrate: it owns the `ProcessTable` the
+//!   node routes incoming dist messages into, and the `ac_tab` the B2 seeders
+//!   write into), configures that VM's logging backend, and seeds `sys.config`
+//!   / `.app` env into that controller at boot order via B2's
+//!   `collect_daemon_env_tuples`.
+//! - Constructs a [`DreamNode`] from the resolved node name and cookie, enabling
+//!   TLS distribution (the C5 seam) when `dream.toml [dist]` carries TLS
+//!   material, and -- when a node name is configured -- `listen`s (binding a
+//!   dist listener + registering with EPMD).
+//! - Prints a startup banner (node name, version, OTP-compat line).
+//! - Runs the accept + poll loop until SIGTERM/SIGINT, then shuts down
+//!   cleanly: `stop_listening` (unregister EPMD) + disconnect peers.
 //!
 //! `--check` performs steps 1-2 + the banner, then parses the same
 //! `--boot-app` / `--sys-config` (+ vm.args `-config`) env-config files the
 //! launch path reads, and exits 0 without binding any socket: a dry-run that
-//! validates the real launch config and is the G1 health-check hook.
+//! validates the real launch configuration.
 //!
 //! ## On-demand code loading (D1b)
 //!
@@ -5542,13 +5541,13 @@ fn extract_atom_table_size(args: &DaemonArgs, effective_vm_args: Option<&Path>) 
 /// | Flag       | Wired today?                                               |
 /// |------------|------------------------------------------------------------|
 /// | `+P`       | Yes. Wires into `ProcessTable::set_max_processes`.         |
-/// | `+Q`       | No. Logged; port table cap not yet exposed.                |
-/// | `+S`       | Logged; multi-scheduler is a v0.6 target.                  |
+/// | `+Q`       | Yes. Wires into `PortTable::set_max_ports`.                |
+/// | `+S`       | Yes. Selects the runtime BEAM scheduler count.             |
 /// | `+t`       | Yes. Wired at scheduler construction via `extract_atom_table_size`. |
 /// | `+A`       | Yes. Wired at runtime construction in `run_inner`.         |
 /// | `+zdbbl`   | Yes. Wires into `set_dist_buf_busy_limit`.                 |
 /// | `+Bd/i/c`  | No. Logged; Ctrl-C handler shape fixed at v0.5.            |
-/// | `+W`       | No. Logged; port warning mode not yet wired.               |
+/// | `+W`       | Yes. Sets the legacy `error_logger` warning map.           |
 fn configure_vm_flags(
     scheduler: &mut Scheduler,
     args: &DaemonArgs,

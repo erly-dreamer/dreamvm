@@ -1,9 +1,8 @@
 //! `dreamvm-cli`: the DREAM command-line entry point.
 //!
-//! The original v0.1 success criterion still holds --
-//!   `dreamvm-cli run factorial.beam factorial:fact/1 20`
-//! prints `2432902008176640000` and exits 0 -- but the binary now also
-//! ships the operator/runtime surface: the `daemon` node-runner (erl-style
+//! `dreamvm run factorial.beam factorial:fact/1 20` prints
+//! `2432902008176640000` and exits 0. The binary also ships the
+//! operator/runtime surface: the `daemon` node-runner (erl-style
 //! flag parsing, sys.config/vm.args ingestion, release-layout discovery,
 //! dist/TLS, signal handling), the `erl` interactive-shell alias, the
 //! `cluster` and `doctor` probes, `crashdump` inspection, and argv[0]-aware
@@ -80,7 +79,7 @@ pub fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
 
 /// The set of binary names that trigger OTP-compat argument parsing.
 ///
-/// When `bin/erl` (or `bin/iex`) is a symlink to `dreamvm-cli`, `argv[0]`
+/// When `bin/erl` (or `bin/iex`) is a symlink to `dreamvm`, `argv[0]`
 /// contains `"erl"` or `"iex"` as the basename. These names bypass clap
 /// subcommand parsing and route to the bundle-aware OTP launcher, which feeds
 /// the entire argv into the existing OTP-flag parser the `daemon` subcommand

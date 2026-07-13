@@ -62,7 +62,7 @@ EPMD registration follows `lib/kernel/src/erl_epmd.erl` (`?EPMD_ALIVE2_REQ`).
   erly (`erly-epmd-tokio` client, `erly-epmd-host-{core,tokio}` daemon);
   this crate only orchestrates the daemon for tests and wraps the client.
 - **The production daemon's embedded EPMD.** Embedding the in-process
-  EPMD host in the `dreamvm-cli daemon` (so a deployed DREAM node hosts
+  EPMD host in `dreamvm daemon` (so a deployed DREAM node hosts
   its own EPMD without the external binary) is a separate chunk owned
   elsewhere; this crate is the test-harness half only.
 - **A differential oracle.** This is test scaffolding, not a

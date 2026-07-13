@@ -1,6 +1,6 @@
 # DREAM deploy guide
 
-Operator-facing guide to running `dreamvm-cli daemon` as a managed
+Operator-facing guide to running `dreamvm daemon` as a managed
 long-lived service. Covers systemd, Kubernetes, signal semantics, and
 the crash/restart story.
 
@@ -11,7 +11,7 @@ For VM flag tuning (`+P`, `+S`, `-mode`, etc.), see `docs/vm-tuning-guide.md`.
 
 ## Foreground / signal / exit-code contract
 
-`dreamvm-cli daemon` is a foreground process. There is no background-mode
+`dreamvm daemon` is a foreground process. There is no background-mode
 flag; process management is delegated to systemd, a container runtime, or
 equivalent.
 
@@ -21,11 +21,10 @@ equivalent.
 | ------ | --------- |
 | `SIGTERM` | Graceful shutdown. Unregisters from EPMD, closes all peer connections, then exits 0. |
 | `SIGINT` (Ctrl-C) | Same as `SIGTERM`: graceful shutdown and exit 0. |
+| `SIGUSR1` | Writes a best-effort live crashdump without stopping the VM. |
+| `SIGHUP` | Flushes stderr and, on Linux when stderr names a file, reopens it for log rotation. It does not reload configuration. |
+| `SIGUSR2` | Reserved for the unimplemented `heart` protocol; logged and ignored. |
 | A second `SIGTERM` / `SIGINT` during the disconnect drain | Hard-kills the process mid-drain. The double-tap is an accepted operator override. |
-
-No other signals have defined semantics at v0.5. `SIGHUP` is not
-intercepted (no config reload; restart the daemon to pick up config
-changes).
 
 ### Exit codes (daemon subcommand)
 
@@ -46,10 +45,10 @@ and prints a backtrace to stderr. That is always a DREAM bug; file a report.
 - **Working directory:** the daemon inherits the shell's working directory.
   Relative paths in `dream.toml` (e.g., `[code] paths`) resolve relative
   to that directory. Set `WorkingDirectory` in the unit file.
-- **Log destination:** all OTP-layer log events go to **stderr**, emitted by
-  `dreamvm-logging`'s ring buffer backend. Substrate-level `DREAMVM_TRACE_*`
-  output also goes to stderr. There is no separate log file; redirect or
-  capture stderr at the process management layer (systemd, docker logs).
+- **Log destination:** `DREAM_LOG_FILE` overrides `[logging] file`; when
+  neither is set, logs go to stderr. Text and JSON formats are supported.
+  Capture the stderr fallback at the process-management layer. Diagnostic
+  targets selected through `DREAM_LOG` use the same configured destination.
 
 ---
 
@@ -60,7 +59,7 @@ your deployment.
 
     [Unit]
     Description=DREAM VM node n1
-    After=network-online.target epmd.service
+    After=network-online.target
     Wants=network-online.target
 
     [Service]
@@ -68,7 +67,7 @@ your deployment.
     User=dream
     Group=dream
     WorkingDirectory=/opt/dream/nodes/n1
-    ExecStart=/usr/local/bin/dreamvm-cli daemon --config /etc/dream/n1.toml
+    ExecStart=/usr/local/bin/dreamvm daemon --config /etc/dream/n1.toml
     ExecReload=/bin/kill -HUP $MAINPID
 
     # Environment overrides (alternative to dream.toml entries)
@@ -100,11 +99,11 @@ your deployment.
   A clean SIGTERM (code 0) does not trigger a restart. `RestartSec=2s` adds
   a brief cooling-off window between restarts to prevent rapid-restart spirals
   on a persistent boot error.
-- `ExecReload`: sending `SIGHUP` to the process has no defined DREAM
-  semantics at v0.5. The `ExecReload` entry above allows `systemctl reload`
-  to send `SIGHUP` without error, but DREAM does not reload config on that
-  signal. Restart the unit to pick up config changes.
-- Logs are captured by journald via `StandardError=journal`. Access them:
+- `ExecReload`: `SIGHUP` asks DREAM to flush and, when possible, reopen
+  stderr for log rotation. It does not reload `dream.toml`; restart the unit
+  to pick up configuration changes.
+- With no configured log file, logs are captured by journald through
+  `StandardError=journal`. Access them:
 
       journalctl -u dream-n1 -f
       journalctl -u dream-n1 --since "5 minutes ago"
@@ -169,15 +168,19 @@ image, and config-map names for your environment.
             - name: dream
               image: my-registry/dream-app:latest
               command:
-                - dreamvm-cli
+                - dreamvm
                 - daemon
                 - --config
                 - /etc/dream/dream.toml
+                - --healthz-addr
+                - 0.0.0.0:9090
               ports:
                 - name: http
                   containerPort: 4000
                 - name: dist
                   containerPort: 9100
+                - name: health
+                  containerPort: 9090
               env:
                 - name: DREAM_LOG_LEVEL
                   value: info
@@ -185,14 +188,16 @@ image, and config-map names for your environment.
                 - name: config
                   mountPath: /etc/dream
               readinessProbe:
-                tcpSocket:
-                  port: 4000
+                httpGet:
+                  path: /readyz
+                  port: health
                 initialDelaySeconds: 5
                 periodSeconds: 2
               livenessProbe:
-                tcpSocket:
-                  port: 4000
-                initialDelaySeconds: 30
+                httpGet:
+                  path: /healthz
+                  port: health
+                initialDelaySeconds: 5
                 periodSeconds: 10
               resources:
                 requests:
@@ -227,9 +232,10 @@ image, and config-map names for your environment.
 - `replicas: 1`: a DREAM node is a stateful single process; do not scale
   this deployment horizontally. Run multiple single-replica deployments with
   distinct node names to form a cluster.
-- There is no `--check` liveness hook wired in yet; the TCP probe on port
-  4000 is the only readiness signal. A `dreamvm-cli daemon --check` side-car
-  is a clean future shape.
+- `--healthz-addr` exposes `/healthz` as liveness and `/readyz` as readiness.
+  The readiness endpoint returns 200 only after configured applications have
+  started. `dreamvm daemon --check` validates startup configuration without
+  binding sockets; it is a deployment gate, not a recurring liveness probe.
 - Crashdumps land in `/tmp` (ephemeral per container). Mount a persistent
   volume at that path if you need post-mortem access after a pod restart.
 - EPMD: the manifest assumes a separate EPMD service (`dream-epmd`). Deploy
@@ -250,10 +256,10 @@ For systemd deployments:
     journalctl -u dream-n1 -n 100
 
     # Config validation without starting the daemon
-    dreamvm-cli daemon --config /etc/dream/n1.toml --check
+    dreamvm daemon --config /etc/dream/n1.toml --check
 
 For Kubernetes:
 
     kubectl logs -n dream deployment/dream-n1 --tail=100
     kubectl exec -n dream deployment/dream-n1 -- \
-      dreamvm-cli daemon --config /etc/dream/dream.toml --check
+      dreamvm daemon --config /etc/dream/dream.toml --check

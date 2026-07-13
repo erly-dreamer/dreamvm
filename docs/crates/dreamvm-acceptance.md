@@ -14,7 +14,7 @@ Layer: test-infra (excluded from the xtask layer map -- see below)
 ## What this crate is
 
 The v0.5 headline acceptance harness. It drives the milestone's headline test:
-a 3-node DREAM cluster, formed from three real `dreamvm-cli daemon` OS
+a 3-node DREAM cluster, formed from three real `dreamvm daemon` OS
 processes, over TLS distribution, against a real `epmd`. It is the
 whole-system tier of the test pyramid -- above the per-crate integration tests,
 it asserts that the shipped binary, spawned three times and wired to a private
@@ -27,7 +27,7 @@ rolling code reload that keeps live sessions.
 In:
 
 - **OS-process cluster orchestration.** Spawn a private `epmd` on an ephemeral
-  port, spawn three real `dreamvm-cli daemon` processes wired to a private PKI,
+  port, spawn three real `dreamvm daemon` processes wired to a private PKI,
   form a TLS-dist mesh, and tear them all down on drop. The reusable building
   blocks (PKI, EPMD guard, daemon spawn/teardown, `dream.toml` / `sys.config`
   writers, toolchain discovery + self-skip) live in `tests/harness/`.
@@ -120,7 +120,7 @@ v0.5 (G1), all shipped:
 ## Performance budget
 
 - **Cold start.** `g3a_cold_start_under_threshold` (`tests/perf.rs`) times from
-  `Command::spawn` of a release-build `dreamvm-cli daemon` (the dist-less
+  `Command::spawn` of a release-build `dreamvm daemon` (the dist-less
   single-daemon variant, the simplest representative boot shape) to the first
   successful TCP connect on the Phoenix endpoint port. Under the default
   `--cfg acceptance` it PRINTS the number and asserts only a soft deadline so a

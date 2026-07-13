@@ -2440,7 +2440,7 @@ impl Scheduler {
     /// to the ETS registry lock, for boot-time config seeders and AC-state
     /// inspection.
     ///
-    /// The `dreamvm-cli daemon` boot path drives `seed_sys_config` /
+    /// The `dreamvm daemon` boot path drives `seed_sys_config` /
     /// `seed_app_env` into the scheduler's own `ac_tab` before applications
     /// start, so a later `application:get_env` -- routed through the
     /// interception against this same controller -- observes the seeded value.

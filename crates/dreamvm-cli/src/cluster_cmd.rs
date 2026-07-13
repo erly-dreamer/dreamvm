@@ -1,7 +1,6 @@
-//! `dreamvm-cli cluster`: operator surface to inspect / drive the cluster
-//! (v0.5 Z1).
+//! `dreamvm cluster`: operator surface to inspect and drive the cluster.
 //!
-//! ## Honest scope
+//! ## Scope
 //!
 //! DREAM has no node-local control-plane socket yet, so `cluster` cannot attach
 //! to a *separately running* `dreamvm daemon` and ask it for its peer list.

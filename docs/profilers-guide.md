@@ -220,7 +220,7 @@ drop the `#[ignore]` from the test and wire the Scheduler harness.
 **Workaround:** use DREAM's substrate trace variables for production
 call tracing:
 
-    DREAMVM_TRACE_DISPATCH=1 dreamvm-cli daemon ...
+    DREAMVM_TRACE_DISPATCH=1 dreamvm daemon ...
 
 Pipe through `grep MyModule` to filter. Volume is high on a busy node;
 use in short bursts.

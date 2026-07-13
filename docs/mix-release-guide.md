@@ -1,12 +1,12 @@
 # `mix release` -> DREAM runtime guide
 
-How an Elixir team points an existing `mix release` flow at DREAM instead
-of the C BEAM. This is a v0.6+-era workflow: the guide documents what works
-today and is explicit about what does not.
+How an Elixir team can run an existing `mix release` tree on DREAM instead
+of the C BEAM. This guide describes the current direct-launch workflow and
+calls out the parts of the generated release script that DREAM does not use.
 
 Cross-references:
 - `docs/dream-toml-schema.md` -- full schema for `dream.toml`
-- `docs/dreamvm-cli-help.md` -- flag inventory for `dreamvm-cli daemon`
+- `docs/dreamvm-cli-help.md` -- flag inventory for `dreamvm daemon`
 - `docs/vm-tuning-guide.md` -- `vm.args` flag support levels and production tuning advice
 
 ---
@@ -25,30 +25,30 @@ Cross-references:
 
 The startup script in `bin/<app>` shells out to the ERTS binary
 (`$ROOTDIR/erts-<vsn>/bin/erl`) with the flags from `vm.args`. Pointing
-this at DREAM requires replacing that binary with `dreamvm-cli` and
-translating `vm.args` entries into DREAM's flag vocabulary.
+the generated script at DREAM is not a binary swap: run the `dreamvm`
+executable directly and point it at the release's configuration and boot files.
 
 ---
 
 ## ERTS_BIN / ROOTDIR swap mechanics
 
 `mix release` writes the ERTS path into `bin/<app>` at build time as a
-relative reference to the bundled ERTS. To use DREAM you need `dreamvm-cli`
-on `PATH` and the `bin/<app>` script to call it.
+relative reference to the bundled ERTS. DREAM does not currently rewrite that
+script. Put `dreamvm` on `PATH` and launch the release with a small service
+wrapper or process-manager command instead.
 
 There is no first-class DREAM integration in `mix release` today. The
 supported path is:
 
 1. Build with the stock `mix release` (produces the `.beam` files and
    `sys.config`).
-2. Use the release tree's `lib/*/ebin` directories as DREAM's code path.
-3. Run `dreamvm-cli daemon` directly instead of `bin/<app>`.
+2. Keep the release tree intact so its `lib/` code and `releases/` configuration
+   remain together.
+3. Run `dreamvm daemon` directly instead of `bin/<app>`.
 
-**What does NOT work yet:** calling the generated `bin/<app>` script
-unmodified; it hardcodes the C BEAM path and ERTS flags that DREAM
-does not recognise verbatim. A `REL_VSN_DIR`-aware wrapper that calls
-`dreamvm-cli daemon` instead is the right long-term shape but is not
-shipped as part of DREAM today.  (deferred to v0.6)
+Calling the generated `bin/<app>` script unmodified does not work because it
+hardcodes the C BEAM path. DREAM accepts the common release flags, but the
+script still launches the wrong executable.
 
 ---
 
@@ -65,30 +65,30 @@ their DREAM equivalents:
 | `-config sys.config` | `--sys-config releases/<vsn>/sys.config` |
 | `-boot releases/<vsn>/<app>` | `--boot releases/<vsn>/<app>.boot` |
 | `+S N` | `dream.toml: [scheduler] schedulers = N` |
-| `-pa extra/ebin` | `--pa extra/ebin` (or `dream.toml: [code] paths = [...]`) |
-| `-pz extra/ebin` | `--pz extra/ebin` |
+| `-pa extra/ebin` | trailing `-- -pa extra/ebin` or `dream.toml: [code] paths = [...]` |
+| `-pz extra/ebin` | trailing `-- -pz extra/ebin` |
 
 The full translation table for the `dream.toml` schema is in
 `docs/dream-toml-schema.md`.
 
-### Flags that do NOT map today
+### Common flags without a direct `dream.toml` equivalent
 
 | `vm.args` entry | Status |
 | --------------- | ------ |
-| `+P N` (max processes) | No equivalent; process table is unbounded. (deferred to v0.6) |
-| `+K true` (kernel polling) | DREAM uses tokio's async I/O model; no `+K` knob exists. |
-| `+A N` (async threads) | Tokio worker threads are the DREAM equivalent; controlled by the tokio builder, not `dream.toml`. (deferred to v0.6) |
-| `+Bi` (break on interrupt) | No equivalent. |
-| `-heart` | No equivalent; use systemd's `Restart=on-failure`. (deferred to v0.6) |
-| `-loader embedded` | No equivalent; DREAM always does lazy on-demand loading. |
+| `+P N` (max processes) | Honoured; `[scheduler] max_processes = N` is the `dream.toml` equivalent. |
+| `+K true` (kernel polling) | Accepted as a no-op because DREAM uses Tokio for I/O. |
+| `+A N` (async threads) | Honoured as the Tokio runtime worker count; no `dream.toml` equivalent yet. |
+| `+Bi` (break on interrupt) | Parsed and reported, but daemon signal handling does not yet change with this flag. |
+| `-heart` | Accepted with a warning; use the process manager's restart policy because the heart protocol is not implemented. |
+| `-loader embedded` | No direct loader selection; use the supported `-mode embedded` release mode. |
 | `-proto_dist inet_tls` | TLS dist is enabled via `dream.toml [dist] tls_cert/key/ca`, not via `-proto_dist`. |
-| `+hms N` (heap min size) | No per-process heap size knob. (deferred to v0.6) |
+| `+hms N` (heap min size) | Not implemented; DREAM warns for this unrecognised VM flag. |
 
 Forward-compat flags (`-name`, `-setcookie`, `-config`, `-pa`, `-pz`,
-`-boot`, `-mode`) ARE accepted by `dreamvm-cli daemon -- <flags>` and fed
-into the precedence chain. Unknown flags are accepted-and-ignored, so a
-`vm.args` file passed verbatim via `-- $(cat vm.args)` will not choke, but
-only the recognised subset feeds the config.
+`-boot`, `-mode`) are accepted by `dreamvm daemon -- <flags>` and feed the
+configuration precedence chain. Unrecognised `+` flags produce warnings by
+default and fail startup when `DREAM_STRICT_VM_FLAGS=1`. Prefer `--vm-args`
+over shell expansion so quoting and nested `-args_file` entries are preserved.
 
 ---
 
@@ -112,7 +112,8 @@ in a wrapper or supply them as CLI flags.
 
 Given a release tree at `_build/prod/rel/my_app/`:
 
-    dreamvm-cli daemon \
+    dreamvm daemon \
+      --release-root _build/prod/rel/my_app \
       --name my_app@127.0.0.1 \
       --cookie "$(cat ~/.erlang.cookie)" \
       --sys-config _build/prod/rel/my_app/releases/1.0.0/sys.config \
@@ -136,7 +137,8 @@ Or equivalently with a `dream.toml`:
 
 Then:
 
-    dreamvm-cli daemon \
+    dreamvm daemon \
+      --release-root _build/prod/rel/my_app \
       --config dream.toml \
       --sys-config _build/prod/rel/my_app/releases/1.0.0/sys.config
 
@@ -144,33 +146,28 @@ Then:
 
 ## Hot upgrade
 
-### Why `release_handler` / `relup` / `appup` are not the v0.6 path
+### Why `release_handler` / `relup` / `appup` are not the current path
 
 OTP's hot-upgrade protocol (`release_handler`, `relup` scripts, `appup` files)
 requires in-process emulator upgrade support -- including `restart_new_emulator`
 which hot-swaps the ERTS binary itself. DREAM deliberately does not implement
-this path in v0.6.
+this path.
 
-Two reasons:
+There are two practical constraints:
 
-1. **ADR 0007 (versioning and 1.0 stability):** v0.6's production-grade gate is
-   full OTP behavioural parity, not API freeze. The `release_handler` surface is
-   in scope for v0.6, but the emulator-restart half of a relup (`restart_new_emulator`)
-   is a different contract: it requires the new binary to continue the upgrade
-   after restart. DREAM delegates restart to the process manager; there is no
-   in-process continuation mechanism.
+1. **Emulator restart:** `restart_new_emulator` requires the replacement binary
+   to continue the upgrade. DREAM delegates binary replacement and restart to
+   the process manager, so it has no in-process continuation mechanism.
 
-2. **Restart semantics:** when a relup script fires `restart_new_emulator`, DREAM
-   returns `{error, no_erts_upgrade_path}` and logs loudly rather than attempting a
-   silent in-process swap that would leave the heap in an undefined state. This is
-   the correct model for a containerised Rust binary without an external watchdog
-   loop. See `docs/design/cluster-atomic-load.md` section 3 for the full
+2. **Failure behavior:** when a relup script requests `restart_new_emulator`,
+   DREAM returns `{error, no_erts_upgrade_path}`. See
+   `docs/design/cluster-atomic-load.md` section 3 for the full
    `restart_emulator` / `restart_new_emulator` contract.
 
 The `bin/<app> upgrade` command generated by `mix release` relies on the
-`release_handler` protocol end-to-end. Do not use it against DREAM v0.6.
+`release_handler` protocol end-to-end. Do not use it against DREAM today.
 
-### Rolling-restart procedure (v0.6 workaround)
+### Rolling-restart procedure
 
 A rolling restart preserves availability across a DREAM version upgrade when you
 have two or more nodes behind a load balancer. Each node is updated in turn; the
@@ -179,7 +176,7 @@ rest of the cluster keeps serving traffic.
 **Prerequisites:**
 
 - A load balancer (nginx, HAProxy, k8s Service) routing traffic to DREAM nodes.
-- Nodes are running `dreamvm-cli daemon --healthz-addr 0.0.0.0:8088` (or the
+- Nodes are running `dreamvm daemon --healthz-addr 0.0.0.0:8088` (or the
   `[health]` section in `dream.toml`), exposing `/healthz` (liveness) and
   `/readyz` (readiness) endpoints.
 - Nodes joined to an Erlang distribution cluster so state is replicated or can be
@@ -219,7 +216,7 @@ rest of the cluster keeps serving traffic.
    `shutdown_func` kernel env hook fires first and can do application-level
    cleanup (e.g. flush queues, notify a supervisor).
 
-5. **Update the binary and config.** Replace `dreamvm-cli` with the new build and
+5. **Update the binary and config.** Replace `dreamvm` with the new build and
    update `dream.toml` / `sys.config` as needed.
 
 6. **Start the node and verify health.**
@@ -265,8 +262,8 @@ in-memory state from the previous incarnation.
   reloaded from disk or replicated state in `init/1`, or use a permanent ETS
   owner process that survives application restarts.
 
-- **`persistent_term`:** survives within a node's lifetime but is reset on
-  process-restart. Re-seed from your authoritative source in the supervision
+- **`persistent_term`:** survives process restarts but is reset when the node
+  restarts. Re-seed from your authoritative source in the supervision
   tree's `init/1` path.
 
 For any state that must survive a rolling restart, the OTP discipline is
@@ -289,19 +286,19 @@ that cannot tolerate partial-cluster commits.
 
 The following `mix release`-related features are not yet implemented in DREAM:
 
-- **`bin/<app> start` / `bin/<app> remote`** -- no OTP remote shell or
-  attach equivalent. (deferred to v0.6)
-- **`bin/<app> rpc`** -- no equivalent to `erl_call` or `release remote_rpc`.
-  (deferred to v0.6)
+- **`bin/<app> start` / `bin/<app> remote`** -- the generated commands are not
+  wired to DREAM. Start the node with `dreamvm daemon`. To attach an Erlang
+  remote shell manually, run:
+
+      dreamvm erl --name console@host --cookie COOKIE -- -remsh app@host
+- **`bin/<app> rpc`** -- the generated command is not wired to DREAM. For simple
+  atom, integer, and string arguments, use `dreamvm cluster rpc`; complex term
+  arguments are not supported by that command yet.
 - **Hot upgrade / `bin/<app> upgrade`** -- the `release_handler` OTP module
   and BEAM-native hot upgrade protocol. DREAM supports hot code reload via
   the `code:load_file/1` path; `release_handler`-driven upgrade with
-  `appup` scripts is not implemented. (deferred to v0.6)
-- **`mix release` embedded mode** -- `--boot` can drive a standard `.boot`
-  script, but the `embedded` mode assumptions (no code server, all modules
-  preloaded) do not match DREAM's lazy-load model. (deferred to v0.6)
-- **Windows releases** -- DREAM is Linux/macOS only at v0.6.
+  `appup` scripts is not implemented.
+- **Windows releases** -- DREAM currently targets Linux and macOS.
 
-For v0.5 use cases: build with `mix release`, take the `.beam` tree, and
-drive DREAM directly with `dreamvm-cli daemon` using the translation table
-above.
+Build with `mix release`, keep the resulting tree intact, and drive it with
+`dreamvm daemon` using the translation table above.

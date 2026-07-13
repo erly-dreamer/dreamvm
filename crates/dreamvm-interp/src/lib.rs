@@ -513,7 +513,7 @@ pub struct InitArgs {
     /// falls through to `{user_drv, start, []}` -- the real OTP shell stack
     /// driving `prim_tty`.
     ///
-    /// Set from the CLI by `dreamvm-cli erl` and by the `daemon --shell` flag.
+    /// Set from the CLI by `dreamvm erl` and by the `daemon --shell` flag.
     /// Not a `-flag` value in `flags`: there is no `-interactive_shell` token
     /// in OTP; this is DREAM's substrate switch for choosing between the
     /// non-interactive and interactive `user`-process arms.

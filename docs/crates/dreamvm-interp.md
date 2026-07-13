@@ -2150,7 +2150,7 @@ registered native BIF wins even after the module is auto-loaded.**
 Companion landings:
 
 - `dreamvm::build_bif_table` is the canonical builder, exposed
-  publicly. The daemon (`dreamvm-cli daemon`) and the `inspect ir`
+  publicly. The daemon (`dreamvm daemon`) and the `inspect ir`
   subcommand now construct schedulers through it. Bare
   `BifTable::new()` survives for unit-tests that exercise only the
   built-in `erlang:*` set. `dreamvm-bif-jiffy` joins the merged table.

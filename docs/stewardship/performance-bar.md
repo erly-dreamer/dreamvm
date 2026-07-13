@@ -148,7 +148,7 @@ a hard prerequisite (v0.6-IN backlog item).
 
 The operator-facing latency:
 
-- `dreamvm-cli daemon` boot to ready state (no app start).
+- `dreamvm daemon` boot to ready state (no app start).
 - Phoenix acceptance app cold start (full OTP boot + Phoenix
   endpoint listening).
 
@@ -316,7 +316,7 @@ reviewers can re-run the numbers.
 
 The throughput comparison harness lives at `scripts/perf-
 throughput.sh` (sibling to the per-crate `criterion` benches).
-It drives the same `.beam` modules through both `dreamvm-cli`
+It drives the same `.beam` modules through both the `dreamvm` executable
 and `erl -noshell` against the pinned OTP, with one wall-clock
 oracle per workload class.
 

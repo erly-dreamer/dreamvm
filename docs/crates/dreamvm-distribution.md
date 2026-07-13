@@ -250,7 +250,7 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
 
   **Live 2-daemon differential -- PINNED (the wire-codec residual is closed).**
   `dreamvm-acceptance/tests/dist_exit_link_e2e.rs` boots two real
-  `dreamvm-cli daemon` OS processes loading the `dist_exit_link_drv` fixture and
+  `dreamvm daemon` OS processes loading the `dist_exit_link_drv` fixture and
   drives the live round-trips over `rpc:call` (n1 is the actor, acting on a pid
   hosted by n2), asserting each observable against the committed C BEAM oracle
   `fixtures/dist_exit_link/exit_link.oracle`

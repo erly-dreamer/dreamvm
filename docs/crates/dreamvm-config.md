@@ -1,6 +1,6 @@
 # dreamvm-config
 
-Status: ready (Z1 wired the pending consumer: `dreamvm-cli daemon` drives
+Status: ready (Z1 wired the pending consumer: `dreamvm daemon` drives
 `resolve` + the env tuple-collectors (`collect_env_tuples_from_sys_config` /
 `collect_env_tuples_from_app`) + `CliOverrides::from_vm_args` at boot order, and
 turns the `[dist]` TLS material into a `dreamvm_distribution::DistTlsConfig`.
@@ -305,7 +305,7 @@ code-server resolver and `dreamvm_logging::configure`.
       direct `ac_tab` lookup helper (an internal-shape check, not an end-to-end
       `application:get_env` proof; the live `get_env` read path is the OTP
       controller's and is covered by the acceptance tier). Z1's
-      `dreamvm-cli daemon` is the production consumer: it reads the
+      `dreamvm daemon` is the production consumer: it reads the
       `--sys-config` / `--boot-app` files and threads the collected tuples into
       the boot script at boot order, before the node idles/serves.
 - [x] `vm.args` parsing feeding the precedence chain

@@ -1,7 +1,7 @@
 //! v0.5 G1 acceptance harness building blocks.
 //!
 //! This crate drives the v0.5 headline acceptance test: a 3-node DREAM cluster
-//! formed from three real `dreamvm-cli daemon` OS processes, over TLS
+//! formed from three real `dreamvm daemon` OS processes, over TLS
 //! distribution, against a real `epmd`. It speaks to the cluster the way an
 //! operator does: it spawns the shipped binary, it talks to real sockets, and
 //! it inspects exit codes and stdout. The one exception is the dist-TLS

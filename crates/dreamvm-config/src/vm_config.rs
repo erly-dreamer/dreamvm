@@ -643,7 +643,7 @@ pub struct DistConfig {
     /// TLS material for node-to-node distribution (the `-proto_dist inet_tls`
     /// equivalent, v0.5 C5). `None` -> plaintext dist (the default). `Some`
     /// carries the cert/key/CA PEM paths + verify posture; the boot path
-    /// (`dreamvm-cli daemon`, an L9 consumer) builds a
+    /// (`dreamvm daemon`, an L9 consumer) builds a
     /// `dreamvm_distribution::DistTlsConfig` from it and calls
     /// `DreamNode::with_tls`. This crate deliberately does not depend on
     /// `dreamvm-distribution`, so it carries the parsed material forward as

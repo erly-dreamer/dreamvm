@@ -215,10 +215,10 @@ machinery sits behind an opaque `ProcessHandle` for v0.2+ growth.
 
 ## CLI
 
-`dreamvm-cli` is the v0.1 success-criterion binary:
+The `dreamvm-cli` crate provides the `dreamvm` binary:
 
 ```sh
-dreamvm-cli run factorial.beam fact 20
+dreamvm run factorial.beam factorial:fact/1 20
 ```
 
 The CLI surface (subcommands, flags, exit codes) is documented in
