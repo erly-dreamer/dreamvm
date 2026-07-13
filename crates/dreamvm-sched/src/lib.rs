@@ -853,6 +853,17 @@ impl Scheduler {
         Self::build(atom_table, bif_table, node_name, None, None)
     }
 
+    /// Create a named scheduler with an explicitly supplied VM environment.
+    #[doc(hidden)]
+    pub fn with_node_and_environment(
+        atom_table: AtomTable,
+        bif_table: BifTable,
+        node_name: Option<&str>,
+        environment: Arc<dreamvm_resources::env_store::EnvStore>,
+    ) -> Self {
+        Self::build(atom_table, bif_table, node_name, None, Some(environment))
+    }
+
     /// Construct a scheduler using a backend already owned by its VM facade.
     #[doc(hidden)]
     pub fn with_logging_backend(

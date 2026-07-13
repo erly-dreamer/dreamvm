@@ -5,18 +5,19 @@
 //! table into child-port environments. DREAM follows the same boundary for
 //! each VM instance: [`EnvStore::from_host`] samples the host once at VM
 //! construction, and all later reads and writes stay in the owned table.
-//! DREAM never mutates the process C `environ`. The term model currently holds
-//! UTF-8 strings, so host entries whose key or value is not Unicode are skipped
-//! rather than making VM boot panic.
+//! DREAM never mutates the process C `environ`. The table stores native
+//! [`OsString`] values so a Unix host snapshot and child environment keep bytes
+//! that are not valid UTF-8. The `os:*` BIF boundary is responsible for
+//! converting between native strings and BEAM charlists.
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::sync::RwLock;
 
 /// Ordered environment variables owned by one VM.
 #[derive(Debug)]
 pub struct EnvStore {
-    values: RwLock<BTreeMap<String, String>>,
+    values: RwLock<BTreeMap<OsString, OsString>>,
 }
 
 impl EnvStore {
@@ -27,34 +28,40 @@ impl EnvStore {
     }
 
     fn from_host_pairs(pairs: impl IntoIterator<Item = (OsString, OsString)>) -> Self {
-        Self::from_pairs(
-            pairs.into_iter().filter_map(|(key, value)| {
-                Some((key.into_string().ok()?, value.into_string().ok()?))
-            }),
-        )
+        Self::from_pairs(pairs)
     }
 
     /// Construct a table from explicit pairs.
     ///
     /// This is primarily useful for deterministic composition and tests that
     /// must not mutate the process environment.
-    pub fn from_pairs(pairs: impl IntoIterator<Item = (String, String)>) -> Self {
+    pub fn from_pairs<I, K, V>(pairs: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<OsString>,
+        V: Into<OsString>,
+    {
         Self {
-            values: RwLock::new(pairs.into_iter().collect()),
+            values: RwLock::new(
+                pairs
+                    .into_iter()
+                    .map(|(key, value)| (key.into(), value.into()))
+                    .collect(),
+            ),
         }
     }
 
     /// Look up `key`, returning its owned value if present.
-    pub fn get(&self, key: &str) -> Option<String> {
+    pub fn get(&self, key: impl AsRef<OsStr>) -> Option<OsString> {
         self.values
             .read()
             .expect("VM environment lock poisoned")
-            .get(key)
+            .get(key.as_ref())
             .cloned()
     }
 
     /// Snapshot every pair in key-sorted order.
-    pub fn snapshot(&self) -> Vec<(String, String)> {
+    pub fn snapshot(&self) -> Vec<(OsString, OsString)> {
         self.values
             .read()
             .expect("VM environment lock poisoned")
@@ -64,19 +71,19 @@ impl EnvStore {
     }
 
     /// Insert or overwrite `key` with `value`.
-    pub fn put(&self, key: String, value: String) {
+    pub fn put(&self, key: impl Into<OsString>, value: impl Into<OsString>) {
         self.values
             .write()
             .expect("VM environment lock poisoned")
-            .insert(key, value);
+            .insert(key.into(), value.into());
     }
 
     /// Remove `key`. Missing keys are a no-op.
-    pub fn unset(&self, key: &str) {
+    pub fn unset(&self, key: impl AsRef<OsStr>) {
         self.values
             .write()
             .expect("VM environment lock poisoned")
-            .remove(key);
+            .remove(key.as_ref());
     }
 }
 
@@ -99,18 +106,21 @@ mod tests {
         ]);
         let b = EnvStore::from_pairs([("A".to_string(), "b-a".to_string())]);
 
-        a.put("ONLY_A".to_string(), "yes".to_string());
+        a.put("ONLY_A", "yes");
         b.unset("A");
 
-        assert_eq!(a.get("A").as_deref(), Some("a-a"));
-        assert_eq!(a.get("ONLY_A").as_deref(), Some("yes"));
+        assert_eq!(a.get("A").as_deref(), Some(std::ffi::OsStr::new("a-a")));
+        assert_eq!(
+            a.get("ONLY_A").as_deref(),
+            Some(std::ffi::OsStr::new("yes"))
+        );
         assert_eq!(b.get("A"), None);
         assert_eq!(
             a.snapshot(),
             vec![
-                ("A".to_string(), "a-a".to_string()),
-                ("B".to_string(), "a-b".to_string()),
-                ("ONLY_A".to_string(), "yes".to_string()),
+                ("A".into(), "a-a".into()),
+                ("B".into(), "a-b".into()),
+                ("ONLY_A".into(), "yes".into()),
             ]
         );
     }
@@ -118,12 +128,12 @@ mod tests {
     #[test]
     fn fresh_store_samples_host_environment() {
         let store = EnvStore::from_host();
-        assert_eq!(store.get("PATH"), std::env::var("PATH").ok());
+        assert_eq!(store.get("PATH"), std::env::var_os("PATH"));
     }
 
     #[cfg(unix)]
     #[test]
-    fn host_snapshot_skips_non_unicode_pairs() {
+    fn host_snapshot_preserves_non_unicode_pairs() {
         use std::os::unix::ffi::OsStringExt;
 
         let store = EnvStore::from_host_pairs([
@@ -138,6 +148,19 @@ mod tests {
             ),
         ]);
 
-        assert_eq!(store.snapshot(), vec![("VISIBLE".into(), "yes".into())]);
+        assert_eq!(
+            store.snapshot(),
+            vec![
+                (
+                    OsString::from("ALSO_HIDDEN"),
+                    OsString::from_vec(vec![0xff])
+                ),
+                (
+                    OsString::from_vec(vec![b'B', 0xff]),
+                    OsString::from("hidden")
+                ),
+                (OsString::from("VISIBLE"), OsString::from("yes")),
+            ]
+        );
     }
 }

@@ -154,16 +154,18 @@ fn config() -> Result<DreamConfig, BeamEnvironmentError> {
 
 Choose one source:
 
-- `BeamEnvironment::host_snapshot()` copies the host's Unicode environment at
-  VM startup and is the default.
+- `BeamEnvironment::host_snapshot()` copies the host's native environment at
+  VM startup and is the default. Unix entries that are not valid UTF-8 are
+  retained byte-for-byte.
 - `BeamEnvironment::empty()` starts with no variables.
 - `BeamEnvironment::from_pairs(...)` installs a complete replacement. It does
   not merge with the host snapshot, and the last duplicate key wins.
 
 Direct Rust code and NIFs that use `std::env` still see the process environment.
-BEAM `os:putenv` and `os:unsetenv` do not mutate it. The VM environment stores
-Unicode strings; a host snapshot skips entries whose key or value is not valid
-Unicode.
+BEAM `os:putenv` and `os:unsetenv` do not mutate it. On Unix, `os:env/0`
+reports an invalid UTF-8 native string as one charlist integer per byte, and
+programs launched by the VM receive the original bytes. This is the same
+fallback OTP uses.
 
 ## Choose Tokio runtime ownership
 
@@ -279,7 +281,6 @@ depends on unwinding.
 - Runtime profiles make code available but do not boot OTP or Elixir
   applications.
 - Coexisting VMs share the host process and are not security sandboxes.
-- Host environment entries that are not Unicode are omitted from snapshots.
 - Runtime ZIP constructors do not yet validate their input bytes.
 - Graceful shutdown covers registered application masters, not arbitrary
   detached work.

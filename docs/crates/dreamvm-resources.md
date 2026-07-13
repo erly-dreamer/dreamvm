@@ -149,8 +149,8 @@ becomes a priority.
 ## `env_store` -- per-VM environment table
 
 `EnvStore` is a typed environment table owned by `VmRegistries`. A normal VM
-samples `std::env::vars()` once during construction; an internal composition
-seam can instead supply an empty or curated table. The `os:*` environment BIFs
+samples `std::env::vars_os()` once during construction; embedding and CLI
+composition can instead supply an empty or curated table. The `os:*` environment BIFs
 read and mutate the installed VM's handle. `os:cmd` and spawned ports inherit a
 snapshot of that same handle. Sibling schedulers share it; independent and
 recreated VMs do not.
@@ -158,8 +158,9 @@ recreated VMs do not.
 API: `EnvStore::from_host`, `EnvStore::from_pairs`, `get`, `snapshot`
 (key-sorted), `put`, and `unset`. Argument validation
 (rejecting a key with `=`, rejecting atom values, etc.) lives in the BIF
-bodies next to their OTP citations, not here -- this store accepts owned
-strings.
+bodies next to their OTP citations, not here. The store accepts owned native
+`OsString` values. On Unix this preserves non-UTF-8 host entries for
+`os:env/0` and child processes, matching OTP's byte-owning `erts_osenv_t`.
 
 Why it lives here (layer placement): two crates need the table and they do
 not depend on each other -- `dreamvm-bif-erlang` (L6) owns the `os:*` BIFs
@@ -177,10 +178,9 @@ scheduler threads is UB). The table is plain safe Rust, keeping
 
 The host process environment is an input boundary, not mutable VM state. DREAM
 never writes the C `environ`; Rust or NIF code that calls `std::env::var`
-directly therefore does not see later `os:putenv` changes. The public
-`DreamConfig` facade does not yet expose the curated-environment seam; adding
-that profile option is follow-up composition work, separate from capability
-allowlists or OS sandboxing.
+directly therefore does not see later `os:putenv` changes.
+`DreamConfig::beam_environment` and the stock CLI's `--beam-env` /
+`--beam-env-set` options select the initial table without touching the host.
 
 ## `async_bif` -- async-BIF ownership attribution (K1 remnant)
 

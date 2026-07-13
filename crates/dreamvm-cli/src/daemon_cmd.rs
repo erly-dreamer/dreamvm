@@ -202,6 +202,16 @@ macro_rules! daemon_enote {
     };
 }
 
+/// Initial environment policy for a CLI-started VM.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, clap::ValueEnum)]
+pub enum BeamEnvMode {
+    /// Snapshot the command's host environment when the VM starts.
+    #[default]
+    Inherit,
+    /// Start the VM with no environment variables.
+    Empty,
+}
+
 /// Arguments for `dreamvm-cli daemon`.
 #[derive(Args, Debug)]
 pub struct DaemonArgs {
@@ -223,6 +233,15 @@ pub struct DaemonArgs {
     /// Override the primary log level (`emergency`..`debug`, or `none`/`all`).
     #[arg(long = "log-level", value_name = "LEVEL")]
     pub log_level: Option<String>,
+
+    /// Initial environment visible to BEAM code and programs it starts.
+    #[arg(long = "beam-env", value_enum, default_value_t = BeamEnvMode::Inherit)]
+    pub beam_env: BeamEnvMode,
+
+    /// Set one variable in the VM environment after applying --beam-env.
+    /// Repeat for additional variables. The first '=' separates name and value.
+    #[arg(long = "beam-env-set", value_name = "NAME=VALUE")]
+    pub beam_env_set: Vec<String>,
 
     /// OTP release root directory. When set, DREAM reads
     /// `releases/start_erl.data` to find the active release version and
@@ -400,9 +419,10 @@ pub struct DaemonArgs {
     /// `dreamvm_user_io` registers as `user` at boot (Phase A of
     /// `docs/process/user-drv-remsh-investigation.md`). No special `-remsh`
     /// handling is required on the target; the flag is accepted-and-ignored as
-    /// any other unknown OTP flag. The *client* role (DREAM itself running
-    /// `erl -remsh n@host`) requires `user_drv` + `prim_tty` -- not implemented;
-    /// use OTP's `erl` binary as the client.
+    /// any other unknown OTP flag. DREAM's client path now has the required
+    /// `user_drv` and `prim_tty` substrate, but it does not yet have a PTY
+    /// differential. Use OTP's `erl` as the known-good client until that test
+    /// closes the remaining verification gap.
     #[arg(
         trailing_var_arg = true,
         allow_hyphen_values = true,
@@ -574,6 +594,8 @@ pub(crate) fn run_as_erl_tool_with_bundle(
         name: None,
         cookie: None,
         log_level: None,
+        beam_env: BeamEnvMode::Inherit,
+        beam_env_set: Vec::new(),
         release_root: None,
         otp_root: None,
         vm_args: None,
@@ -1247,6 +1269,7 @@ fn run_inner(
     //     `resolve` (thin-shell discipline). The release layout is passed so the
     //     discovered vm.args participates in the CliOverrides projection.
     let config = resolve_config(&args, release_layout.as_ref())?;
+    validate_beam_environment_assignments(&args.beam_env_set)?;
 
     // 2b. Install the tracing subscriber with the resolved output format.
     //     `DREAM_LOG_FORMAT=json` / `dream.toml [logging] format = "json"` select
@@ -2291,6 +2314,49 @@ fn resolve_scheduler_count(scheduler_count: Option<u32>) -> usize {
         .max(1)
 }
 
+fn build_beam_environment(
+    mode: BeamEnvMode,
+    assignments: &[String],
+) -> Result<Arc<dreamvm_resources::env_store::EnvStore>, DaemonError> {
+    validate_beam_environment_assignments(assignments)?;
+    let environment = match mode {
+        BeamEnvMode::Inherit => dreamvm_resources::env_store::EnvStore::from_host(),
+        BeamEnvMode::Empty => dreamvm_resources::env_store::EnvStore::from_pairs(
+            std::iter::empty::<(String, String)>(),
+        ),
+    };
+
+    for assignment in assignments {
+        let (key, value) = assignment
+            .split_once('=')
+            .expect("BEAM environment assignment validated above");
+        environment.put(key, value);
+    }
+
+    Ok(Arc::new(environment))
+}
+
+fn validate_beam_environment_assignments(assignments: &[String]) -> Result<(), DaemonError> {
+    for assignment in assignments {
+        let Some((key, value)) = assignment.split_once('=') else {
+            return Err(DaemonError::usage(format!(
+                "--beam-env-set expects NAME=VALUE, got {assignment:?}"
+            )));
+        };
+        if key.is_empty() {
+            return Err(DaemonError::usage(
+                "--beam-env-set requires a non-empty variable name",
+            ));
+        }
+        if key.contains('\0') || value.contains('\0') {
+            return Err(DaemonError::usage(
+                "--beam-env-set cannot contain a NUL byte",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Boot the scheduler + node and run the lifecycle until a shutdown signal.
 async fn run_node(
     args: DaemonArgs,
@@ -2380,8 +2446,13 @@ async fn run_node(
         }
         None => dreamvm_atom_table::AtomTable::default(),
     };
-    let mut scheduler =
-        Scheduler::with_node(atom_table, crate::build_bif_table(), config.node.as_deref());
+    let environment = build_beam_environment(args.beam_env, &args.beam_env_set)?;
+    let mut scheduler = Scheduler::with_node_and_environment(
+        atom_table,
+        crate::build_bif_table(),
+        config.node.as_deref(),
+        environment,
+    );
     scheduler.configure_blocking_pool_size(Some(BLOCKING_POOL_SIZE));
     // Capture the exact VM boot gate up front. Boot completion may run after a
     // scheduler slot has cleared its ambient VM context; this owned handle keeps
@@ -12502,6 +12573,8 @@ mod tests {
             name: None,
             cookie: None,
             log_level: None,
+            beam_env: BeamEnvMode::Inherit,
+            beam_env_set: Vec::new(),
             release_root: None,
             otp_root: None,
             vm_args: None,
@@ -12521,6 +12594,37 @@ mod tests {
             crashdump_format: None,
             erl_flags: Vec::new(),
         }
+    }
+
+    #[test]
+    fn beam_environment_policy_builds_a_curated_vm_table() {
+        let environment = build_beam_environment(
+            BeamEnvMode::Empty,
+            &["MODE=dev".into(), "TOKEN=a=b".into(), "MODE=test".into()],
+        )
+        .expect("valid CLI environment");
+
+        assert_eq!(environment.snapshot().len(), 2);
+        assert_eq!(
+            environment.get("MODE").as_deref(),
+            Some(std::ffi::OsStr::new("test"))
+        );
+        assert_eq!(
+            environment.get("TOKEN").as_deref(),
+            Some(std::ffi::OsStr::new("a=b"))
+        );
+        assert_eq!(environment.get("PATH"), None);
+    }
+
+    #[test]
+    fn beam_environment_policy_reports_malformed_assignments() {
+        let missing_equals = build_beam_environment(BeamEnvMode::Empty, &["MODE".into()])
+            .expect_err("assignment without '=' must fail");
+        assert!(missing_equals.message.contains("NAME=VALUE"));
+
+        let empty_name = build_beam_environment(BeamEnvMode::Empty, &["=value".into()])
+            .expect_err("empty variable name must fail");
+        assert!(empty_name.message.contains("non-empty"));
     }
 
     /// Helper: build a minimal Scheduler for testing `configure_init_args`.

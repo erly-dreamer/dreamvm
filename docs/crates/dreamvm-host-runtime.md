@@ -268,9 +268,9 @@ whether their command was accepted by a live task. `PgHostEvents` and
   `panic = "abort"`.
 - `DreamConfig::runtime_bundle` owns one immutable `RuntimeBundle`; embedding
   never consults process-global runtime-profile or archive-selection state.
-- The default BEAM environment snapshot skips non-Unicode host entries because
-  the VM store currently holds `String` pairs. It must never panic VM boot on
-  an `OsString` that cannot be represented.
+- The default BEAM environment snapshot retains native `OsString` entries.
+  Unix bytes that are not valid UTF-8 remain available to child processes and
+  appear through `os:env/0` as byte-valued charlists, matching OTP.
 - Gen_call replies preserve alias routing. Cancelling a timed-out call removes
   the alias so late replies are dropped instead of becoming mailbox garbage.
 - Installer call sites must avoid replacing an already registered OTP service.

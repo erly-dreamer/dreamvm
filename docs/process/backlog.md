@@ -212,9 +212,6 @@ Current quality-of-life candidates:
 - **CLI tooling follow-ups.** Replace the stale public CLI reference with the
   current command and launcher surfaces, and provide a useful DREAM-native
   remsh client story for single-binary deployments.
-- **Environment fidelity and policy.** Decide whether Unix VM environments need
-  byte-faithful `OsString` storage, and expose the embedding API's empty or
-  explicit environment policy through the stock CLI.
 - **Callback hibernation action.** Add the OTP `hibernate` action to
   `erly-genserver-core`, then expose it through DREAM's native service replies;
   `hibernate_after` already covers idle hibernation.

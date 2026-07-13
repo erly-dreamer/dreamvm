@@ -633,7 +633,7 @@ impl Port {
         // table, otherwise `os:putenv("K","V")` followed by
         // `open_port({spawn, ...})` would not show `K` to the child. We clear
         // the inherited environ and re-seed from the table snapshot. Normal VM
-        // construction samples `std::env::vars()` once, before any BIF changes.
+        // construction samples `std::env::vars_os()` once, before any BIF changes.
         //
         // OTP: the port driver spawns the child with the global `erts_osenv_t`
         // (`erts/emulator/sys/unix/sys_drivers.c` `open_driver`) as the base,

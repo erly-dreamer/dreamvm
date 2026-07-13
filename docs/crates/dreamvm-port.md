@@ -130,7 +130,7 @@ driver (`erts/emulator/sys/unix/sys_drivers.c` `open_driver`):
    `std::env::set_var` is `unsafe` in edition 2024). So `Port::spawn` calls
    `cmd.env_clear()` and re-seeds every `(key, value)` from the table
    snapshot captured explicitly by `PortTable`. The normal table is seeded
-   from `std::env::vars()` when the VM is constructed, so a child sees that
+   from `std::env::vars_os()` when the VM is constructed, so a child sees that
    VM's initial host snapshot plus its later BIF mutations. Net effect:
    `os:putenv("K","V")` then `open_port({spawn, ...})`
    makes the child see `K=V` (the primary use case, e.g. `release_handler`).

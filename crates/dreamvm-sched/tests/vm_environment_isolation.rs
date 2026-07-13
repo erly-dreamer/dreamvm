@@ -84,12 +84,19 @@ fn curated_environments_are_isolated_and_inherited_by_real_children() {
     assert_eq!(b_output, b"beta");
 
     a_environment.put(KEY.to_string(), "alpha-2".to_string());
-    assert_eq!(b_environment.get(KEY).as_deref(), Some("beta"));
+    assert_eq!(
+        b_environment.get(KEY).as_deref(),
+        Some(std::ffi::OsStr::new("beta"))
+    );
 
     drop(a);
-    let recreated_environment = Arc::new(EnvStore::from_pairs(std::iter::empty()));
+    let recreated_environment =
+        Arc::new(EnvStore::from_pairs(std::iter::empty::<(String, String)>()));
     let recreated = scheduler(Arc::clone(&recreated_environment));
     assert!(!Arc::ptr_eq(&a_environment, &recreated.environment()));
     assert_eq!(recreated.environment().get(KEY), None);
-    assert_eq!(b.environment().get(KEY).as_deref(), Some("beta"));
+    assert_eq!(
+        b.environment().get(KEY).as_deref(),
+        Some(std::ffi::OsStr::new("beta"))
+    );
 }

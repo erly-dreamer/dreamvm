@@ -398,7 +398,53 @@ fn two_vm_environment_bifs_and_children_are_isolated() {
     drop(a);
     let recreated = VmRegistries::new();
     assert_eq!(recreated.environment.get(KEY), None);
-    assert_eq!(b.environment.get(KEY).as_deref(), Some("beta"));
+    assert_eq!(
+        b.environment.get(KEY).as_deref(),
+        Some(std::ffi::OsStr::new("beta"))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn env_and_children_preserve_non_utf8_host_bytes() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    use dreamvm_bif_erlang::vm_registries::{VmRegistries, clear_current_vm, set_current_vm};
+    use dreamvm_process::SpawnDefaultsStore;
+    use dreamvm_resources::env_store::EnvStore;
+
+    let environment = Arc::new(EnvStore::from_pairs([(
+        OsString::from_vec(vec![b'B', b'A', b'D', 0xff]),
+        OsString::from_vec(vec![b'V', 0xfe]),
+    )]));
+    let registries = Arc::new(VmRegistries::with_spawn_defaults_and_environment(
+        Arc::new(SpawnDefaultsStore::new()),
+        environment,
+    ));
+    set_current_vm(registries);
+
+    let table = BifTable::new();
+    let result = call_os(&table, "env", &[]).expect("os:env/0");
+    let mut found = false;
+    walk_env_list(result, |key, value| {
+        found |= key == "BAD\u{ff}" && value == "V\u{fe}";
+    });
+    assert!(
+        found,
+        "os:env/0 must expose invalid UTF-8 as byte codepoints"
+    );
+
+    let child = call_os(&table, "cmd", &[charlist("/usr/bin/env")])
+        .expect("os:cmd child inherits native environment bytes");
+    assert!(
+        flatten_charlist(&child)
+            .expect("os:cmd result is a charlist")
+            .contains("BAD\u{ff}=V\u{fe}\n"),
+        "child must receive the original native bytes"
+    );
+
+    clear_current_vm();
 }
 
 #[test]

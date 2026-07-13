@@ -2519,7 +2519,10 @@ mod tests {
         );
         table.close_port(port_id, &handle);
 
-        assert_eq!(environment.get(key).as_deref(), Some("from-table"));
+        assert_eq!(
+            environment.get(key).as_deref(),
+            Some(std::ffi::OsStr::new("from-table"))
+        );
     }
 
     // ------------------------------------------------------------------

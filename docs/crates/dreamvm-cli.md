@@ -156,6 +156,11 @@ surface is still future work.
   - `--config <FILE>` -- `dream.toml` path (default-discovers `./dream.toml`).
   - `--name <NODE>` / `--cookie <COOKIE>` / `--log-level <LEVEL>` --
     highest-precedence overrides (the explicit CLI rung).
+  - `--beam-env <inherit|empty>` selects the VM environment's base. The
+    default snapshots the command's host environment once; `empty` is useful
+    for deterministic or isolated runs. Repeat `--beam-env-set NAME=VALUE` to
+    apply overrides after that base. These affect BEAM `os:*` and child ports,
+    never the Rust process environment.
   - `--vm-args <FILE>` -- OTP `vm.args` file (`-args_file`), projected
     through B2's `CliOverrides::from_vm_args`.
   - `--sys-config <FILE>` / `--boot-app <FILE>` (repeatable) -- the env

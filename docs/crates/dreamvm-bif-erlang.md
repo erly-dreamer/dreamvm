@@ -2456,7 +2456,7 @@ section above; confirmed by the sweep.
 `os:env/0`, `os:getenv/{1,2}`, `os:putenv/2`, and `os:unsetenv/1` read and
 write the current VM's `dreamvm_resources::env_store::EnvStore`, not the C
 `environ`. `VmRegistries` owns the typed handle. Normal construction samples
-`std::env::vars()` once; internal composition can provide an empty or curated
+`std::env::vars_os()` once; embedding and CLI composition can provide an empty or curated
 table instead.
 
 ### Why a VM table and not the C environ
@@ -2483,7 +2483,9 @@ placement reasoning that put `socket_delivery` there.
 - `os:env/0` -- returns `[{KeyCharlist, ValueCharlist}]`: a proper list
   of 2-tuples, sourced from the table snapshot (key-sorted). Values that
   contain `=` are preserved intact; the `=`-joining into `"KEY=VALUE"`
-  form is done by the pure-Erlang `os:getenv/0` wrapper, not here.
+  form is done by the pure-Erlang `os:getenv/0` wrapper, not here. On Unix,
+  valid UTF-8 native strings decode as Unicode; an invalid sequence falls back
+  to one charlist integer per byte, as `erts_convert_native_to_filename` does.
 - `os:getenv/1` -- table lookup; value charlist on hit, `false` on miss.
 - `os:getenv/2` -- table lookup; value charlist on hit, the default term
   on miss.

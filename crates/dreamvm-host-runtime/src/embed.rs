@@ -63,7 +63,7 @@ pub use dreamvm_code_server::{
 /// Initial environment visible to BEAM code and VM-spawned child programs.
 ///
 /// The default, [`BeamEnvironment::host_snapshot`], snapshots the host process's
-/// UTF-8 environment when [`Dream::start`] is called. Use [`Self::empty`] for
+/// native environment when [`Dream::start`] is called. Use [`Self::empty`] for
 /// isolation or [`Self::from_pairs`] for a deterministic replacement:
 ///
 /// ```
@@ -96,7 +96,7 @@ pub enum BeamEnvironmentError {
     #[error("BEAM environment key {key:?} contains '='")]
     KeyContainsEquals {
         /// The rejected key.
-        key: String,
+        key: std::ffi::OsString,
     },
     /// OS child-process APIs cannot represent a NUL in an environment key.
     #[error("BEAM environment key contains a NUL byte")]
@@ -105,7 +105,7 @@ pub enum BeamEnvironmentError {
     #[error("BEAM environment value for {key:?} contains a NUL byte")]
     ValueContainsNul {
         /// The key whose value was rejected.
-        key: String,
+        key: std::ffi::OsString,
     },
 }
 
@@ -113,7 +113,7 @@ pub enum BeamEnvironmentError {
 enum BeamEnvironmentSource {
     #[default]
     HostSnapshot,
-    Explicit(Vec<(String, String)>),
+    Explicit(Vec<(std::ffi::OsString, std::ffi::OsString)>),
 }
 
 impl BeamEnvironment {
@@ -145,8 +145,8 @@ impl BeamEnvironment {
     pub fn from_pairs<I, K, V>(pairs: I) -> Result<Self, BeamEnvironmentError>
     where
         I: IntoIterator<Item = (K, V)>,
-        K: Into<String>,
-        V: Into<String>,
+        K: Into<std::ffi::OsString>,
+        V: Into<std::ffi::OsString>,
     {
         let pairs = pairs
             .into_iter()
@@ -174,20 +174,46 @@ impl BeamEnvironment {
     }
 }
 
-fn validate_environment_pair(key: &str, value: &str) -> Result<(), BeamEnvironmentError> {
+fn validate_environment_pair(
+    key: &std::ffi::OsStr,
+    value: &std::ffi::OsStr,
+) -> Result<(), BeamEnvironmentError> {
     if key.is_empty() {
         return Err(BeamEnvironmentError::EmptyKey);
     }
-    if key.contains('\0') {
+    if native_string_contains(key, 0) {
         return Err(BeamEnvironmentError::KeyContainsNul);
     }
-    if key.contains('=') {
+    if native_string_contains(key, b'=' as u32) {
         return Err(BeamEnvironmentError::KeyContainsEquals { key: key.into() });
     }
-    if value.contains('\0') {
+    if native_string_contains(value, 0) {
         return Err(BeamEnvironmentError::ValueContainsNul { key: key.into() });
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn native_string_contains(value: &std::ffi::OsStr, needle: u32) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+
+    u8::try_from(needle)
+        .ok()
+        .is_some_and(|needle| value.as_bytes().contains(&needle))
+}
+
+#[cfg(windows)]
+fn native_string_contains(value: &std::ffi::OsStr, needle: u32) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+
+    u16::try_from(needle)
+        .ok()
+        .is_some_and(|needle| value.encode_wide().any(|unit| unit == needle))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn native_string_contains(value: &std::ffi::OsStr, needle: u32) -> bool {
+    char::from_u32(needle).is_some_and(|needle| value.to_string_lossy().contains(needle))
 }
 
 /// Why an embedded [`Dream::start`] refused to boot.
@@ -512,12 +538,36 @@ mod tests {
 
         let alpha_store = alpha.beam_environment.store();
         let beta_store = beta.beam_environment.store();
-        alpha_store.put("ONLY_ALPHA".into(), "yes".into());
+        alpha_store.put("ONLY_ALPHA", "yes");
 
-        assert_eq!(alpha_store.get("MODE").as_deref(), Some("last-wins"));
-        assert_eq!(alpha_store.get("ONLY_ALPHA").as_deref(), Some("yes"));
-        assert_eq!(beta_store.get("MODE").as_deref(), Some("beta"));
+        assert_eq!(
+            alpha_store.get("MODE").as_deref(),
+            Some(std::ffi::OsStr::new("last-wins"))
+        );
+        assert_eq!(
+            alpha_store.get("ONLY_ALPHA").as_deref(),
+            Some(std::ffi::OsStr::new("yes"))
+        );
+        assert_eq!(
+            beta_store.get("MODE").as_deref(),
+            Some(std::ffi::OsStr::new("beta"))
+        );
         assert_eq!(beta_store.get("ONLY_ALPHA"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_environment_preserves_native_strings() {
+        use std::ffi::{OsStr, OsString};
+        use std::os::unix::ffi::OsStringExt;
+
+        let key = OsString::from_vec(vec![b'B', b'A', b'D', 0xff]);
+        let value = OsString::from_vec(vec![b'V', 0xfe]);
+        let environment = BeamEnvironment::from_pairs([(key.clone(), value.clone())])
+            .expect("Unix environment bytes without NUL or '=' are valid");
+        let store = environment.store();
+
+        assert_eq!(store.get(OsStr::new(&key)), Some(value));
     }
 
     #[test]

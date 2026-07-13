@@ -5331,8 +5331,8 @@ pub fn bif_os_env_0() -> Result<Term, Exception> {
     // the table's key-sorted iteration order.
     let pairs = current_environment().snapshot();
     for (key, val) in pairs.into_iter().rev() {
-        let key_cl = string_to_charlist(&key);
-        let val_cl = string_to_charlist(&val);
+        let key_cl = native_string_to_charlist(&key);
+        let val_cl = native_string_to_charlist(&val);
         let pair = Term::tuple(vec![key_cl, val_cl]);
         list = Term::cons(pair, list);
     }
@@ -5397,6 +5397,34 @@ pub(crate) fn string_to_charlist(s: &str) -> Term {
     list
 }
 
+/// Convert one native environment string to the charlist shape used by OTP.
+///
+/// On Unix, OTP decodes a valid UTF-8 native string as Unicode. If the bytes
+/// are not valid UTF-8 it falls back to one list integer per byte. Keeping that
+/// fallback matters for `os:env/0`: the VM imports every entry from `environ`,
+/// including entries that Rust cannot represent as `String`.
+fn native_string_to_charlist(s: &std::ffi::OsStr) -> Term {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+
+        let bytes = s.as_bytes();
+        match std::str::from_utf8(bytes) {
+            Ok(text) => string_to_charlist(text),
+            Err(_) => {
+                let mut list = Term::nil();
+                for byte in bytes.iter().rev() {
+                    list = Term::cons(Term::int(i64::from(*byte)), list);
+                }
+                list
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    string_to_charlist(&s.to_string_lossy())
+}
+
 /// `os:getenv/1` -- look up an environment variable by name.
 ///
 /// Returns the value as a charlist on hit, the atom `false` on miss. The OTP
@@ -5408,8 +5436,8 @@ pub(crate) fn string_to_charlist(s: &str) -> Term {
 #[dreamvm_bif_macro::bif(module = "os", name = "getenv", arity = 1, cost = 1)]
 pub fn bif_os_getenv_1(var_name: Term) -> Result<Term, Exception> {
     let name = term_to_env_name(&var_name)?;
-    match current_environment().get(&name) {
-        Some(val) => Ok(string_to_charlist(&val)),
+    match current_environment().get(std::ffi::OsStr::new(&name)) {
+        Some(val) => Ok(native_string_to_charlist(&val)),
         None => Ok(atom_false()),
     }
 }
@@ -5424,8 +5452,8 @@ pub fn bif_os_getenv_1(var_name: Term) -> Result<Term, Exception> {
 #[dreamvm_bif_macro::bif(module = "os", name = "getenv", arity = 2, cost = 1)]
 pub fn bif_os_getenv_2(var_name: Term, default: Term) -> Result<Term, Exception> {
     let name = term_to_env_name(&var_name)?;
-    match current_environment().get(&name) {
-        Some(val) => Ok(string_to_charlist(&val)),
+    match current_environment().get(std::ffi::OsStr::new(&name)) {
+        Some(val) => Ok(native_string_to_charlist(&val)),
         None => Ok(default),
     }
 }
@@ -5520,7 +5548,7 @@ pub fn bif_os_putenv_2(var_name: Term, value: Term) -> Result<Term, Exception> {
 #[dreamvm_bif_macro::bif(module = "os", name = "unsetenv", arity = 1, cost = 10)]
 pub fn bif_os_unsetenv_1(var_name: Term) -> Result<Term, Exception> {
     let key = term_to_env_key(&var_name)?;
-    current_environment().unset(&key);
+    current_environment().unset(std::ffi::OsStr::new(&key));
     Ok(atom_true())
 }
 

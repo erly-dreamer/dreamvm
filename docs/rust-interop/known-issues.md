@@ -175,17 +175,6 @@ Evidence: `resume_completed_traps` and `poll_fiber_trap` in
 `dreamvm-sched`. Owner: experimental fiber runtime in the
 [interop backlog](../process/backlog.md#1-the-interop-buildout).
 
-### VM environments are Unicode-only
-
-The VM environment store uses `String`. A host snapshot skips Unix entries with
-non-Unicode keys or values, so child processes may receive less environment data
-than a process spawned directly by the host. The stock CLI also has no empty or
-explicit environment policy corresponding to `DreamConfig::beam_environment`.
-
-Evidence: `env_store::host_snapshot_skips_non_unicode_pairs` and
-`environment_config.rs`. Owner: environment boundary in the
-[interop backlog](../process/backlog.md#1-the-interop-buildout).
-
 ### DREAM-as-remsh-client is not verified
 
 The CLI forwards `-remsh`, and OTP-client-to-DREAM-target behavior is covered.
