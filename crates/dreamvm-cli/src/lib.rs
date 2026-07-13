@@ -462,23 +462,30 @@ fn iex_erl_flags_for_bundle(user_args: Vec<String>, bundle: &RuntimeBundle) -> V
 /// recursive path lookup.
 #[cfg(test)]
 fn mix_erl_flags(user_args: Vec<String>) -> Vec<String> {
-    let mut args = vec![
-        "-e".to_string(),
-        "Mix.CLI.main()".to_string(),
-        "--".to_string(),
-    ];
-    args.extend(user_args);
-    assemble_elixir_launcher(args, true)
+    assemble_elixir_launcher(direct_mix_cli_args(user_args), true)
 }
 
 fn mix_erl_flags_for_bundle(user_args: Vec<String>, bundle: &RuntimeBundle) -> Vec<String> {
+    assemble_elixir_launcher(direct_mix_cli_args(user_args), bundle.has_elixir())
+}
+
+/// Build the Elixir CLI tail that runs Mix without resolving its launcher on
+/// `PATH`.
+///
+/// A normal Elixir installation implements `mix` as a one-line Elixir script
+/// containing `Mix.CLI.main()`. DREAM's compatibility commands are names of a
+/// single multi-call executable, so asking `Kernel.CLI` to find and require
+/// that `mix` path would read the DREAM executable as Elixir source. Evaluating
+/// the script body directly preserves Mix's `System.argv/0` contract without
+/// depending on a loose launcher file.
+fn direct_mix_cli_args(user_args: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut args = vec![
         "-e".to_string(),
         "Mix.CLI.main()".to_string(),
         "--".to_string(),
     ];
     args.extend(user_args);
-    assemble_elixir_launcher(args, bundle.has_elixir())
+    args
 }
 
 /// The two argument buckets the `bin/elixir` shell launcher's parse loop
@@ -624,8 +631,20 @@ fn parse_elixir_launcher_args(user_args: Vec<String>) -> ElixirLauncherArgs {
             //
             // First unrecognised token: copy it and everything after it past
             // `-extra` and stop parsing (the launcher's `*` default case).
+            //
+            // One multi-call-executable adjustment is required. Upstream
+            // `elixir -S mix ARGS` finds the installed `bin/mix` script and
+            // requires its one-line `Mix.CLI.main()` body. DREAM's `mix` path
+            // is instead a symlink to this executable, so requiring it would
+            // parse the ELF as Elixir source. Replace only a leading `-S mix`
+            // script tail; a `-S mix` after `--` or a positional script remains
+            // ordinary user argv, exactly as upstream treats it.
             _ => {
-                elixir_post.extend(user_args[i..].iter().cloned());
+                if arg == "-S" && user_args.get(i + 1).is_some_and(|script| script == "mix") {
+                    elixir_post.extend(direct_mix_cli_args(user_args[i + 2..].iter().cloned()));
+                } else {
+                    elixir_post.extend(user_args[i..].iter().cloned());
+                }
                 break;
             }
         }
@@ -3548,7 +3567,8 @@ mod unit_tests {
     #[test]
     fn iex_sname_translates_before_extra_keeps_iex_tail() {
         // iex --sname x --cookie ck -S mix
-        //   -> -user elixir -sname x -setcookie ck -extra --no-halt +iex -S mix
+        //   -> -user elixir -sname x -setcookie ck -extra
+        //      --no-halt +iex -e Mix.CLI.main() --
         let flags = iex_erl_flags(vec![
             "--sname".into(),
             "x".into(),
@@ -3563,7 +3583,52 @@ mod unit_tests {
         assert_eq!(erl_pre_of(&flags), vec!["-sname", "x", "-setcookie", "ck"]);
         assert_eq!(
             elixir_post_of(&flags),
-            vec!["--no-halt", "+iex", "-S", "mix"]
+            vec!["--no-halt", "+iex", "-e", "Mix.CLI.main()", "--"]
+        );
+    }
+
+    #[test]
+    fn elixir_s_mix_runs_the_embedded_mix_entry_point() {
+        let flags = elixir_erl_flags(vec![
+            "--name".into(),
+            "build@host".into(),
+            "-S".into(),
+            "mix".into(),
+            "test".into(),
+            "--trace".into(),
+        ]);
+
+        assert_eq!(erl_pre_of(&flags), vec!["-name", "build@host"]);
+        assert_eq!(
+            elixir_post_of(&flags),
+            vec!["-e", "Mix.CLI.main()", "--", "test", "--trace"]
+        );
+    }
+
+    #[test]
+    fn elixir_s_only_rewrites_the_bare_mix_launcher() {
+        let other_script = elixir_erl_flags(vec!["-S".into(), "project_tool".into(), "arg".into()]);
+        assert_eq!(
+            elixir_post_of(&other_script),
+            vec!["-S", "project_tool", "arg"]
+        );
+
+        let after_separator =
+            elixir_erl_flags(vec!["--".into(), "-S".into(), "mix".into(), "arg".into()]);
+        assert_eq!(
+            elixir_post_of(&after_separator),
+            vec!["--", "-S", "mix", "arg"]
+        );
+
+        let script_argument = elixir_erl_flags(vec![
+            "program.exs".into(),
+            "-S".into(),
+            "mix".into(),
+            "arg".into(),
+        ]);
+        assert_eq!(
+            elixir_post_of(&script_argument),
+            vec!["program.exs", "-S", "mix", "arg"]
         );
     }
 
@@ -3588,7 +3653,10 @@ mod unit_tests {
             "compile".into(),
         ]);
         assert_eq!(erl_pre_of(&flags2), vec!["-name", "foo@h"]);
-        assert_eq!(elixir_post_of(&flags2), vec!["-S", "mix", "compile"]);
+        assert_eq!(
+            elixir_post_of(&flags2),
+            vec!["-e", "Mix.CLI.main()", "--", "compile"]
+        );
     }
 
     #[test]

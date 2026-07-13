@@ -146,14 +146,23 @@ end
 }
 
 fn generated_mix(binary: &Path, project: &Path, empty_path: &Path) -> assert_cmd::Command {
+    generated_tool(binary, project, empty_path, "mix")
+}
+
+fn generated_tool(
+    binary: &Path,
+    working_dir: &Path,
+    empty_path: &Path,
+    tool: &str,
+) -> assert_cmd::Command {
     let mut command = assert_cmd::Command::new(binary);
     command
-        .arg("mix")
-        .current_dir(project)
+        .arg(tool)
+        .current_dir(working_dir)
         .env_clear()
-        .env("HOME", project.join(".home"))
-        .env("MIX_HOME", project.join(".mix"))
-        .env("HEX_HOME", project.join(".hex"))
+        .env("HOME", working_dir.join(".home"))
+        .env("MIX_HOME", working_dir.join(".mix"))
+        .env("HEX_HOME", working_dir.join(".hex"))
         .env("PATH", empty_path)
         .env("DREAM_LOG", "warn")
         .timeout(Duration::from_secs(240));
@@ -232,6 +241,56 @@ fn generated_application_keeps_mix_help_and_child_tools_self_contained() {
     assert_eq!(actual_help.status.code(), expected_help.status.code());
     assert_eq!(actual_help.stdout, expected_help.stdout);
     assert_eq!(actual_help.stderr, expected_help.stderr);
+
+    // `-S mix` normally asks Elixir to require the installed `bin/mix` script.
+    // A generated application has only this executable, so the launcher must
+    // call the equivalent embedded Mix entry point instead of finding a
+    // `mix -> guide` link and parsing the ELF as Elixir source.
+    let elixir_mix = generated_tool(&binary, &runtime, &empty_path, "elixir")
+        .args(["-S", "mix", "--version"])
+        .output()
+        .expect("run generated elixir -S mix");
+    assert!(
+        elixir_mix.status.success(),
+        "generated elixir -S mix failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&elixir_mix.stdout),
+        String::from_utf8_lossy(&elixir_mix.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&elixir_mix.stdout)
+            .lines()
+            .any(|line| line.starts_with("Mix ")),
+        "generated elixir -S mix did not reach bundled Mix:\n{}",
+        String::from_utf8_lossy(&elixir_mix.stdout)
+    );
+
+    // IEx stays interactive after Mix returns, so make the Mix task halt after
+    // writing an observable result. Reaching that expression proves `iex -S
+    // mix` loaded Mix from the single executable with the host PATH empty.
+    let iex_mix = generated_tool(&binary, &runtime, &empty_path, "iex")
+        .args([
+            "-S",
+            "mix",
+            "run",
+            "--no-mix-exs",
+            "-e",
+            r#"IO.puts("IEX_MIX_OK"); System.halt(0)"#,
+        ])
+        .output()
+        .expect("run generated iex -S mix");
+    assert!(
+        iex_mix.status.success(),
+        "generated iex -S mix failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&iex_mix.stdout),
+        String::from_utf8_lossy(&iex_mix.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&iex_mix.stdout)
+            .lines()
+            .any(|line| line == "IEX_MIX_OK"),
+        "generated iex -S mix did not run its Mix task:\n{}",
+        String::from_utf8_lossy(&iex_mix.stdout)
+    );
 
     let alias_project = runtime.join("alias-project");
     let marker = write_alias_project(&alias_project);

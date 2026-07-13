@@ -1017,8 +1017,9 @@ fn is_supported_filename_encoding_flag(tok: &str) -> bool {
 /// tokens the `:elixir` CLI receives via `init:get_plain_arguments/0`) and
 /// mirrors the `bin/elixir` launcher's own argument grouping. For `iex` that
 /// slice begins with the assembler's injected `--no-halt +iex` (both
-/// passthrough); for `mix` it begins with `-S mix`, and `-S` ends the scan so
-/// the per-task mix args are left untouched (the scoped follow-up).
+/// passthrough). The dedicated Mix launcher, and the `elixir`/`iex -S mix`
+/// compatibility path, evaluate `Mix.CLI.main()` followed by `--`; the
+/// separator ends this scan before any task arguments.
 ///
 /// ## Authority -- the `bin/elixir` argument scanner
 ///
@@ -1055,10 +1056,9 @@ fn is_supported_filename_encoding_flag(tok: &str) -> bool {
 ///
 /// `iex` is `elixir --no-halt --erl "-user elixir" +iex "$@"` (`bin/iex`), so its
 /// user flags (`--dot-iex`/`--remsh`/`--dbg`) are already in this table. `mix` is
-/// `elixir -S mix <args>` (`bin/mix` is `#!/usr/bin/env elixir` running
-/// `Mix.CLI.main()`), so the mix-LEVEL surface is just `elixir` plus the `-S mix`
-/// tail; per-task mix flags are consumed by the task past the script break and
-/// are out of scope here (scoped follow-up).
+/// an Elixir script whose body calls `Mix.CLI.main()`. DREAM evaluates that body
+/// directly because every compatibility name points to one executable;
+/// per-task Mix flags follow `--` and are out of scope here.
 ///
 /// ## Support classes
 ///
@@ -14078,10 +14078,18 @@ mod tests {
     /// script tail must therefore NOT raise.
     #[test]
     fn elixir_cli_stops_at_script_tail() {
-        // `mix`'s assembled tail: `-S mix <task args>`. The `-S` ends the scan,
-        // so a later flag-looking token is the task's argument, not a gap.
-        check_elixir_cli_flag_support("mix", &flags(&["-S", "mix", "deps.get", "--pipe-to"]))
-            .expect("-S ends the Elixir-level scan; the task tail is not classified");
+        // A normal -S script tail ends the scan before its arguments.
+        check_elixir_cli_flag_support(
+            "elixir",
+            &flags(&["-S", "project_tool", "deps.get", "--pipe-to"]),
+        )
+        .expect("-S ends the Elixir-level scan; the script tail is not classified");
+        // DREAM's direct Mix tail ends at `--` for the same reason.
+        check_elixir_cli_flag_support(
+            "mix",
+            &flags(&["-e", "Mix.CLI.main()", "--", "deps.get", "--pipe-to"]),
+        )
+        .expect("-- ends the Elixir-level scan; the Mix task tail is not classified");
         // A bare script path likewise ends the scan.
         check_elixir_cli_flag_support("elixir", &flags(&["script.exs", "--pipe-to"]))
             .expect("the script path ends the scan; its args are not classified");

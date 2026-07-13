@@ -1161,6 +1161,83 @@ fn compatibility_launchers_match_the_pinned_tools() {
         assert_eq!(actual.stderr, expected.stderr, "{tool} {args:?} stderr");
     }
 
+    // `-S mix` is a script lookup in upstream Elixir. DREAM's compatibility
+    // names all point to one executable, so it must evaluate the installed
+    // script's `Mix.CLI.main()` body directly. Compare the stable task output
+    // while allowing each VM to keep its own runtime banner.
+    struct MixScriptCase {
+        tool: &'static str,
+        args: &'static [&'static str],
+        stable_line_prefix: &'static str,
+    }
+    let mix_script_cases = [
+        MixScriptCase {
+            tool: "elixir",
+            args: &["-S", "mix", "--version"],
+            stable_line_prefix: "Mix ",
+        },
+        MixScriptCase {
+            tool: "iex",
+            args: &[
+                "-S",
+                "mix",
+                "run",
+                "--no-mix-exs",
+                "-e",
+                r#"IO.puts("IEX_MIX_OK"); System.halt(0)"#,
+            ],
+            stable_line_prefix: "IEX_MIX_OK",
+        },
+    ];
+    let upstream_path = std::env::join_paths(
+        [elixir_root.join("bin"), otp_root.join("bin")]
+            .into_iter()
+            .chain(
+                std::env::var_os("PATH")
+                    .into_iter()
+                    .flat_map(|value| std::env::split_paths(&value).collect::<Vec<_>>()),
+            ),
+    )
+    .expect("construct pinned Elixir PATH");
+    for case in mix_script_cases {
+        let expected = std::process::Command::new(elixir_root.join("bin").join(case.tool))
+            .args(case.args)
+            .env("PATH", &upstream_path)
+            .output()
+            .unwrap_or_else(|error| panic!("run pinned {} {:?}: {error}", case.tool, case.args));
+        let actual = dream_path_command(case.tool, &path)
+            .args(case.args)
+            .output()
+            .unwrap_or_else(|error| panic!("run DREAM {} {:?}: {error}", case.tool, case.args));
+
+        let stable_lines = |bytes: &[u8]| {
+            String::from_utf8_lossy(bytes)
+                .lines()
+                .filter(|line| line.starts_with(case.stable_line_prefix))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            actual.status.code(),
+            expected.status.code(),
+            "{} {:?} status",
+            case.tool,
+            case.args
+        );
+        assert_eq!(
+            stable_lines(&actual.stdout),
+            stable_lines(&expected.stdout),
+            "{} {:?} stable stdout",
+            case.tool,
+            case.args
+        );
+        assert_eq!(
+            actual.stderr, expected.stderr,
+            "{} {:?} stderr",
+            case.tool, case.args
+        );
+    }
+
     // Elixir's shell launchers own their help in wrapper scripts. DREAM keeps
     // the same command shape, option names, value slots, stream, and status,
     // but uses shorter descriptions and states its unsupported modes. This

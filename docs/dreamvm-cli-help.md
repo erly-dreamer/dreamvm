@@ -111,12 +111,16 @@ $ dreamvm elixir -e 'IO.puts(Enum.sum([1, 2, 3]))'
 6
 
 $ dreamvm mix test
+
+$ dreamvm iex -S mix
 ```
 
 Mix accepts `-h` or `--help` for its top-level help and `-v` or `--version`
 for version information. Task-specific options follow the task name. Use
 `dreamvm mix help TASK` for one task, or `dreamvm mix help --search PATTERN`,
 `--names`, or `--aliases` to explore the available tasks and project aliases.
+The familiar `elixir -S mix` and `iex -S mix` forms use the same bundled Mix
+entry point. They do not need a separate `mix` script beside the executable.
 
 The available commands are:
 
