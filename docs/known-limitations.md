@@ -91,10 +91,10 @@ The Rust SDK is active pre-1.0 work. Important current limits include:
 - graceful shutdown covers registered application masters and the kernel
   shutdown hook, but detached and unsupervised processes remain the host
   application's responsibility;
-- Fiber sends support remote pids and `{Name, Node}`. Fiber calls support remote
-  pids, but remote registered names are not yet complete across the full
-  distribution monitor lifecycle. `global` and `via` also need a callback into
-  BEAM to run their resolver contracts.
+- Fiber sends and calls support remote pids and `{Name, Node}`, including
+  distribution monitor cleanup on replies, cancellation, and node loss.
+  `global` and `via` still need a callback into BEAM to run their resolver
+  contracts.
 
 The maintainer-level [Rust interop issue register](rust-interop/known-issues.md)
 contains the detailed evidence. The public surface remains subject to redesign

@@ -201,7 +201,10 @@ Current quality-of-life candidates:
   local-cluster facade.
 - **Mixed-language assembly completion.** Add pinned toolchain acquisition,
   isolated online/offline object reuse, and filesystem development overlays
-  with defined precedence and reload invalidation.
+  with defined precedence and reload invalidation. Acquisition covers the
+  Erlang, Elixir, Mix, Hex, rebar3, and Gleam build tools. A compiled Gleam
+  application and `gleam_stdlib` remain ordinary application bundles of BEAM
+  modules; they do not need a separate runtime archive.
 - **Callback hibernation action.** Add the OTP `hibernate` action to
   `erly-genserver-core`, then expose it through DREAM's native service replies;
   `hibernate_after` already covers idle hibernation.
@@ -776,7 +779,9 @@ is a fix-now bug under the standing parity bar, never a CONTINGENT entry.
 - **[Perf/unsafe]** `unsafe-gc` arena, `unsafe-threaded-dispatch`, `unsafe-mailbox-linked-list` -- ADR 0009: feature-gated, default off, criterion evidence >=20% on a realistic workload.
 - **[Perf/load]** Streaming/mmap `.beam` load path (trigger: load time in benchmarks); `SelectVal Box<[...]>` vs Vec (trigger: criterion data).
 - **[Test-infra]** Opt-in `cargo xtask verify-fixtures-deep` (byte-for-byte recompile-and-compare of every committed `.beam`, ~288 erlc, too slow for `just gate`). Revisit only if a real same-config byte drift is observed.
-- **[Single-binary]** Gleam embedding declined (no system-installed runtime stdlib; a compiled Gleam program vendors `gleam_stdlib` as plain `.beam` that DREAM already runs). Revisit only if a concrete "run a Gleam build with zero on-disk deps" need appears. Tiny-exec-wrapper fallback for symlink-less filesystems (the `dreamvm link` alternative) -- documented, not implemented; trigger: such a filesystem.
+- **[Single-binary]** Tiny executable-wrapper fallback for filesystems without
+  symlink support (the `dreamvm link` alternative). Implement when a target
+  filesystem requires it.
 - **[Perf/dialyzer]** DT-6 full-PLT perf: erts PLT build ~525x C BEAM on the interpreter -- rides the dispatch lever, not a dialyzer-specific fix.
 - **[Design-debt]** Per-surface key parity (process_info/statistics/port_info/system_info) re-verifies on every OTP bump (`bif-gap-sweep` catches new MFAs but not new keys). Checklist `docs/process/otp-bump-procedure.md`. Trigger: OTP bump.
 - **[Multi-tenant]** Multi-tenant primitives (per-tenant atom partitioning, ETS quotas, reduction budgets, sandbox, audit log) -- CONTINGENT (trigger: a multi-tenant deployment target; re-pulled from external sources then). Design is single-tenant-FIRST.

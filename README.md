@@ -72,11 +72,11 @@ application that starts a typed Rust service as an OTP child. Its ExUnit test
 crashes that service, observes the supervisor replace it with a new pid and
 fresh state, then calls it again.
 
-The installed distribution CLI can assemble that binary with `dreamvm build`.
-Its ejected Cargo project carries relative, bundled sources while DREAM's crates
-remain unpublished, so the project can be copied away from the original source
-checkout and built normally. See the [assembly guide](docs/rust-interop/07-assembly.md)
-and [installation requirements](docs/install.md).
+`dreamvm build` can assemble that application into a standalone executable.
+The generated Cargo project includes DREAM's currently unpublished sources, so
+it can be copied away from the original checkout and built there. See the
+[assembly guide](docs/rust-interop/07-assembly.md) and
+[installation requirements](docs/install.md).
 
 ## Run BEAM code
 
