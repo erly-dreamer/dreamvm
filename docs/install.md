@@ -7,7 +7,8 @@ crates.io and there are no supported prebuilt release archives yet.
 
 A source checkout needs:
 
-- stable Rust 1.85 or newer;
+- the Rust toolchain pinned in `mise.toml` and `rust-toolchain.toml` (currently
+  Rust 1.94);
 - the DREAM repository and its sibling erly checkout at `../erly/`;
 - `mise` for the Rust, Erlang, Elixir, and Gleam versions pinned in
   `mise.toml`;
@@ -79,11 +80,11 @@ cargo check --manifest-path /another/workspace/my-app/build/dreamvm/Cargo.toml
 ```
 
 Assembly runs Cargo and currently recompiles the CLI, including its embedded
-OTP and Elixir archives. Install stable Rust and the `mise.toml`-pinned OTP and
-Elixir versions on the build host. Missing source packaging or toolchains fail
-with an explicit build error. The assembled application is runtime-only and
-does not carry another copy of the source bundle; use the installed distribution
-binary for subsequent assembly.
+OTP and Elixir archives. Install the toolchains pinned in `mise.toml` on the
+build host. Missing source packaging or toolchains fail with an explicit build
+error. The assembled application is runtime-only and does not carry another
+copy of the source bundle; use the installed distribution binary for subsequent
+assembly.
 
 These compatibility names do not constitute every file in a conventional OTP
 installation. Keep the pinned toolchain available when a build system needs an
@@ -110,8 +111,13 @@ from the pinned OTP installation when building the tree.
 ## Add application code
 
 Default builds contain OTP and Elixir, but not your application or third-party
-dependencies. Add their `ebin` directories with the ordinary code-path
-mechanisms:
+dependencies. For a distributable application, use `dreamvm build` with a
+`[[beam_projects]]` Mix entry or explicit `[[applications]]` trees. The output
+contains the selected runtime, application modules, dependency modules, and
+`priv` resources; see the [assembly guide](rust-interop/07-assembly.md).
+
+For development and existing loose release trees, add `ebin` directories with
+the ordinary code-path mechanisms:
 
 - `-pa <dir>` or `-pz <dir>`;
 - `ERL_LIBS` for OTP-style library directories;
