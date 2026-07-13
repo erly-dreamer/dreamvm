@@ -25,6 +25,12 @@ to the same `dreamvm_cli::run` entry point generated application binaries use.
 Another Rust application may expose all of these commands, a subset, or its own
 interface without changing the VM itself.
 
+Interactive `erl` boot captures the scheduler's typed init-started gate before
+boot begins. The CLI arms only that handle, runs `.erlang`, then marks and
+drains the same handle before delivering `{init, started}` to parked shell
+processes. Completion does not depend on ambient scheduler context, and
+non-interactive launchers leave their fresh per-VM gate disarmed.
+
 The command surface includes:
 
 - `run` (v0.1) -- load a `.beam` file (or resolve a module on the code

@@ -12,6 +12,14 @@ OTP-truth flip; the daemon spawns `+S` threads, default 1 -- multi-scheduler
 runtime COMPLETE)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
+## Shared init boot gate
+
+`Environment` owns one `Arc<InitStartedGate>` per VM. Every scheduler slot
+clones it into `ProcessBifCtx`, and `Scheduler::init_started_gate` exposes the
+same typed handle to boot drivers. Sibling schedulers therefore share boot
+status without allowing independent VMs with overlapping pid spaces to share
+subscribers.
+
 ## R6 parallel scaling -- v0.7 headline (co-equal with the JIT)
 
 > **v0.7 LANDED (2026-07-01) -- COMPUTE-parallel half done; SERVING half remains.**

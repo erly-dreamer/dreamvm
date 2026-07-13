@@ -445,6 +445,13 @@ pub struct Environment {
     /// matters.
     pub init_args: RwLock<Arc<dreamvm_interp::InitArgs>>,
 
+    /// Interactive boot-completion state shared by this VM's schedulers.
+    ///
+    /// Fresh VMs start disarmed. The interactive CLI explicitly arms its
+    /// scheduler's handle; each process slot carries the same handle into the
+    /// `init:notify_when_started/1` intercept.
+    pub init_started_gate: Arc<dreamvm_interp::InitStartedGate>,
+
     /// Generation for the init-argument snapshot.
     ///
     /// Written with `set_init_args` and read by scheduler slot caches. This
@@ -662,6 +669,7 @@ impl Environment {
             prim_socket_registry: Arc::new(dreamvm_bif_inet::PrimSocketRegistry::new()),
             tls_registry: Arc::new(dreamvm_bif_ssl::TlsRegistry::new()),
             init_args: RwLock::new(Arc::new(dreamvm_interp::InitArgs::new())),
+            init_started_gate: Arc::new(dreamvm_interp::InitStartedGate::new()),
             init_args_generation: AtomicU64::new(0),
             boot_mode: AtomicBootMode::new(BootMode::Interactive),
             dist_buf_busy_limit: AtomicU64::new(1_048_576),

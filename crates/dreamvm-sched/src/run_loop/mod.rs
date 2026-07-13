@@ -1395,6 +1395,7 @@ impl Scheduler {
                     loaded_modules: std::mem::take(&mut self.loaded_modules_scratch),
                     deleted_modules: std::mem::take(&mut self.deleted_modules_scratch),
                     init_args: Some(init_args_arc),
+                    init_started_gate: Arc::clone(&self.env.init_started_gate),
                     // Port BIF dispatch: wire the port table so open_port/2,
                     // port_command/2, port_close/1, port_connect/2, and
                     // port_info/1,2 reach the scheduler's PortTable.

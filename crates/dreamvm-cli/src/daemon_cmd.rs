@@ -546,9 +546,9 @@ pub(crate) fn run_as_erl_tool_with_bundle(
     //     `-user peer` and must keep the historical no-erlangrc / unconditional-
     //     `started` behaviour (a peer child must not run the operator's interactive
     //     `.erlang`); other custom-user launchers are treated the same.
-    // When `eval_erlangrc && shell`, `run_inner` arms `INIT_STARTED_GATE` so the
-    // interactive first input line gates on erlangrc completion; a `-noshell` run
-    // (shell=false) skips the gate but still evaluates erlangrc, matching OTP's
+    // When `eval_erlangrc && shell`, `run_inner` arms that scheduler's typed boot
+    // gate so the interactive first input line waits for erlangrc completion; a
+    // `-noshell` run skips the gate but still evaluates erlangrc, matching OTP's
     // ordering. Pinned by `dream_dot_erlang_startup_diff` (erl-symlink cases).
     let eval_erlangrc = tool == "erl"
         && extract_boot_flag(&erl_flags).is_none()
@@ -2356,6 +2356,10 @@ async fn run_node(
     let mut scheduler =
         Scheduler::with_node(atom_table, crate::build_bif_table(), config.node.as_deref());
     scheduler.configure_blocking_pool_size(Some(BLOCKING_POOL_SIZE));
+    // Capture the exact VM boot gate up front. Boot completion may run after a
+    // scheduler slot has cleared its ambient VM context; this owned handle keeps
+    // both transitions pinned to this scheduler's Environment.
+    let init_started_gate = scheduler.init_started_gate();
     if let Some(threshold) = dreamvm_logging::Threshold::from_atom_name(&config.logging.level) {
         scheduler
             .logging_backend()
@@ -2585,16 +2589,16 @@ async fn run_node(
         })
     };
 
-    // #191/#120: arm the interactive-shell `.erlang`-ordering gate BEFORE the
+    // Arm the interactive-shell `.erlang`-ordering gate BEFORE the
     // boot brings up `user_drv`/`shell`. Once armed, a shell that reaches
     // `init:notify_when_started/1` during boot parks in
     // `init:wait_until_started/0` instead of racing ahead of erlangrc; the gate
     // is released post-erlangrc below. Only for the interactive default-boot
     // path that actually evaluates `.erlang` (`args.shell && args.eval_erlangrc`);
     // every other path leaves `notify_when_started/1` at its historical
-    // unconditional `started` answer. See `dreamvm_interp::arm_init_started_gate`.
+    // unconditional `started` answer.
     if args.shell && args.eval_erlangrc {
-        dreamvm_interp::arm_init_started_gate();
+        init_started_gate.arm();
     }
 
     // v0.8 (the reachability unblock): install the native child-spawn seam, which
@@ -2749,17 +2753,17 @@ async fn run_node(
     // `.erlang` does not depend on distribution.
     if args.eval_erlangrc {
         read_erlang_startup_file(&mut scheduler);
-        // #191/#120: the interactive REPL gates its first evaluated line on
+        // The interactive REPL gates its first evaluated line on
         // erlangrc completion. OTP's `shell:server/1` parks in
         // `init:wait_until_started/0` until `init` reports `started` (which OTP
         // does only after the boot script's trailing `{apply,{c,erlangrc,[]}}`).
-        // DREAM's `dispatch_init` mirrors that via `INIT_STARTED_GATE`, armed
-        // above for this path. Now that erlangrc has run, signal boot complete
+        // DREAM's `dispatch_init` mirrors that via the VM-owned gate armed above
+        // for this path. Now that erlangrc has run, signal boot complete
         // and deliver `{init, started}` to any shell parked in
         // `wait_until_started/0`. Inert on the `-noshell` path (no shell parks;
         // the gate was never armed unless `args.shell`).
         if args.shell {
-            release_init_started_gate(&mut scheduler);
+            release_init_started_gate(&mut scheduler, &init_started_gate);
         }
     }
 
@@ -5156,7 +5160,7 @@ fn read_erlang_startup_file(scheduler: &mut Scheduler) {
     }
 }
 
-/// Release the interactive-shell `.erlang`-ordering gate (#191/#120): mark boot
+/// Release this VM's interactive-shell `.erlang`-ordering gate: mark boot
 /// complete and deliver `{init, started}` to every shell parked in
 /// `init:wait_until_started/0`.
 ///
@@ -5176,11 +5180,14 @@ fn read_erlang_startup_file(scheduler: &mut Scheduler) {
 /// A no-op (empty subscriber set) when no shell parked -- including the common
 /// no-`.erlang` boot, where the gate must still be released so the shell is not
 /// stranded.
-fn release_init_started_gate(scheduler: &mut Scheduler) {
+fn release_init_started_gate(
+    scheduler: &mut Scheduler,
+    init_started_gate: &dreamvm_interp::InitStartedGate,
+) {
     use dreamvm_term::Term;
     use erly_symbols::Atom;
 
-    let subscribers = dreamvm_interp::mark_init_started();
+    let subscribers = init_started_gate.mark_started();
     if subscribers.is_empty() {
         return;
     }

@@ -2,6 +2,16 @@
 
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
+## Per-VM init boot gate
+
+Interactive boot uses a typed `InitStartedGate` instead of process-global
+state. Each VM constructs one disarmed gate in its scheduler environment;
+sibling schedulers share it, while independent or recreated VMs receive fresh
+instances. The scheduler clones the gate into `ProcessBifCtx`, so
+`init:notify_when_started/1` always subscribes against the caller's exact VM.
+Peer, `-noshell`, and tool-launcher paths leave their gates disarmed and retain
+the immediate `started` response.
+
 ## Prepared module loading
 
 `ProcessBifCtx` carries the VM's typed prepared-code registry into

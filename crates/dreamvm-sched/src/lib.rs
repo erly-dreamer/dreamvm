@@ -1233,6 +1233,11 @@ impl Scheduler {
         Arc::clone(&self.env.vm_registries.net_kernel_start_queue)
     }
 
+    /// Per-VM interactive boot-completion gate.
+    pub fn init_started_gate(&self) -> Arc<dreamvm_interp::InitStartedGate> {
+        Arc::clone(&self.env.init_started_gate)
+    }
+
     /// BEAM-visible scalar settings owned by this VM.
     pub fn vm_settings(&self) -> Arc<dreamvm_resources::vm_settings::VmSettings> {
         Arc::clone(&self.env.vm_registries.settings)
