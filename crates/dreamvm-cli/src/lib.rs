@@ -2509,13 +2509,18 @@ mod unit_tests {
             "the Tokenboard demo BIFs belong to an explicit native assembly"
         );
 
-        let native_types: Vec<_> =
+        // Inventory is link-unit-wide. This unit-test binary deliberately
+        // registers `boot_action_fiber` in daemon_cmd's test module to prove
+        // synchronous boot can drive a native fiber. That registration is
+        // behind `cfg(test)` and cannot enter the stock executable.
+        let unexpected_native_types: Vec<_> =
             dreamvm_host_runtime::inventory::iter::<dreamvm_host_runtime::NativeChildType>()
                 .map(|registration| registration.name)
+                .filter(|name| *name != "boot_action_fiber")
                 .collect();
         assert!(
-            native_types.is_empty(),
-            "the stock CLI must not carry demo native child types: {native_types:?}"
+            unexpected_native_types.is_empty(),
+            "the stock CLI must not carry demo native child types: {unexpected_native_types:?}"
         );
         assert!(
             dreamvm_resources::build_info().is_none(),
