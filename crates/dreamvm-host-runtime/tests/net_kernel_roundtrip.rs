@@ -25,6 +25,8 @@
 //! 5. `{new_ticktime, Current, _}` -> `unchanged`, while a request that would
 //!    mutate the transport remains explicitly unsupported.
 
+#![cfg(feature = "beam")]
+
 use std::sync::Arc;
 use std::time::Duration;
 

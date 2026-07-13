@@ -22,6 +22,8 @@
 //! and `peer_node == requester.node()`, which is exactly what makes the reply
 //! deliverable back to the parked requester.
 
+#![cfg(feature = "beam")]
+
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;

@@ -25,6 +25,8 @@
 //! No mocks, no manual `host.drive`: the scheduler drives the host, which is the
 //! exact wiring a booted node relies on.
 
+#![cfg(feature = "beam")]
+
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;

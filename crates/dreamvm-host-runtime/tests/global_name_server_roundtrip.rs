@@ -21,6 +21,8 @@
 //!    gate calling `is_process_alive` over the SubstrateQuery hatch (reading the
 //!    real table, not the Tx snapshot).
 
+#![cfg(feature = "beam")]
+
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;

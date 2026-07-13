@@ -7,7 +7,9 @@
 
 use std::time::Duration;
 
+#[cfg(feature = "beam")]
 use dreamvm_atom_table::AtomTable;
+#[cfg(feature = "beam")]
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
     ExitReason, ExitReasonExt, ProcessSpec, SchedulerRuntime, SpawnProcessError,
@@ -17,14 +19,20 @@ use dreamvm_nif::{Bytes, Decode, Encode};
 use dreamvm_sched::Scheduler;
 use erly_symbols::Atom;
 
+#[cfg(feature = "beam")]
 const NODE: &str = "dream@127.0.0.1";
+#[cfg(not(feature = "beam"))]
+const NODE: &str = "nonode@nohost";
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid atom")
 }
 
 fn booted_vm() -> SchedulerRuntime {
+    #[cfg(feature = "beam")]
     let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    #[cfg(not(feature = "beam"))]
+    let sched = Scheduler::new();
     SchedulerRuntime::spawn(sched)
 }
 

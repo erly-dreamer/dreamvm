@@ -1,5 +1,7 @@
 //! Embedded shutdown command wiring and kernel-hook execution.
 
+#![cfg(feature = "beam")]
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 

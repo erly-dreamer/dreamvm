@@ -20,6 +20,8 @@
 //! dispatching and its `Env` verbs reaching the live `ProcessTable`) is proved in
 //! `dreamvm-interp`'s `wants_env_bif_dispatches_through_the_production_path_and_sends`.
 
+#![cfg(feature = "beam")]
+
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;

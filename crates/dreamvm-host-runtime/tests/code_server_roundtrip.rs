@@ -24,6 +24,8 @@
 //! Skips when the pinned `erlc` is absent (the same gate the code-loading
 //! pipeline tests use).
 
+#![cfg(feature = "beam")]
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;

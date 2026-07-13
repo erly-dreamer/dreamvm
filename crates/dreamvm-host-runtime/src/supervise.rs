@@ -160,11 +160,13 @@ pub(crate) mod test_hook {
 
     /// Install the observation hook. One test installs it at a time; call
     /// [`clear`] at the end so a later test starts clean.
+    #[cfg(feature = "beam")]
     pub(crate) fn install(hook: impl Fn(&HostTaskPanic) + Send + Sync + 'static) {
         *HOOK.lock().unwrap() = Some(Box::new(hook));
     }
 
     /// Remove any installed hook.
+    #[cfg(feature = "beam")]
     pub(crate) fn clear() {
         *HOOK.lock().unwrap() = None;
     }

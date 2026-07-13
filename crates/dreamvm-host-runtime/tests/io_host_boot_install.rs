@@ -20,6 +20,8 @@
 //! (`dream_logger_surface` / `dream_logger_handler_runtime`), which stay green
 //! with the install wired into boot.
 
+#![cfg(feature = "beam")]
+
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;

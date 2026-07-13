@@ -20,6 +20,8 @@
 //! creates -- and no profile here boots an application controller. So step 3 is
 //! written in Erlang.
 
+#![cfg(feature = "beam")]
+
 use std::path::PathBuf;
 
 use dreamvm_host_runtime::{Dream, DreamConfig, Node};

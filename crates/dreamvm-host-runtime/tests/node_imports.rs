@@ -7,6 +7,8 @@
 //!
 //! Skips when the pinned `erlc` is absent, matching the repo's erlc-gated tests.
 
+#![cfg(feature = "beam")]
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;

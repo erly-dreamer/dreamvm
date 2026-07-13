@@ -1,6 +1,8 @@
 //! Off-VM process handles keep colliding local pid values attached to one VM.
 
+#[cfg(feature = "beam")]
 use dreamvm_atom_table::AtomTable;
+#[cfg(feature = "beam")]
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
     CallError, HandleCall, IntoNodeDest, NoMessage, NodeDest, NodeDestError, SchedulerRuntime,
@@ -51,7 +53,11 @@ fn atom(name: &str) -> Atom {
 }
 
 fn runtime() -> SchedulerRuntime {
-    SchedulerRuntime::spawn(Scheduler::new(AtomTable::default(), BifTable::new()))
+    #[cfg(feature = "beam")]
+    let scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    #[cfg(not(feature = "beam"))]
+    let scheduler = Scheduler::new();
+    SchedulerRuntime::spawn(scheduler)
 }
 
 #[test]

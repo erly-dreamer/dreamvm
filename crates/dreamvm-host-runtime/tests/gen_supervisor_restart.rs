@@ -19,6 +19,8 @@
 //! (through the scheduler spawn seam) registered under the same name with a NEW
 //! pid -- the observable restart.
 
+#![cfg(feature = "beam")]
+
 use std::sync::Arc;
 use std::time::Duration;
 

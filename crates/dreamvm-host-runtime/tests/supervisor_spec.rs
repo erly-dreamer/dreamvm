@@ -11,7 +11,9 @@
 
 use std::time::Duration;
 
+#[cfg(feature = "beam")]
 use dreamvm_atom_table::AtomTable;
+#[cfg(feature = "beam")]
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
     AutoShutdown, Child, ChildType, Modules, RestartStrategy, RestartType, Shutdown, SpecError,
@@ -26,7 +28,16 @@ use erly_node_substrate::GenCallEnvelope;
 use erly_symbols::{Atom, Pid as ErlPid};
 use tokio::runtime::Runtime;
 
+#[cfg(feature = "beam")]
 const NODE: &str = "dream@127.0.0.1";
+
+fn scheduler() -> Scheduler {
+    #[cfg(feature = "beam")]
+    let scheduler = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    #[cfg(not(feature = "beam"))]
+    let scheduler = Scheduler::new();
+    scheduler
+}
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid atom")
@@ -109,7 +120,7 @@ fn settle(sched: &mut Scheduler) {
 #[test]
 fn mixed_tree_starts_native_and_nested_children_and_restarts_both() {
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = scheduler();
 
     // A one_for_one top supervisor with two children:
     //   - a native gen_server child `top_worker`;
@@ -346,6 +357,7 @@ fn simple_one_for_one_is_not_yet_supported() {
 }
 
 #[test]
+#[cfg(feature = "beam")]
 fn beam_children_are_rejected_pending_c3() {
     let err = SupervisorSpec::new(RestartStrategy::OneForOne)
         .child(Child::beam(
@@ -385,7 +397,7 @@ fn start_rejects_an_invalid_tree_without_spawning() {
     // start() runs validate() first: an invalid tree returns the SpecError
     // rather than spawning a half-built supervisor.
     let rt = runtime();
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let mut sched = scheduler();
     let err = SupervisorSpec::new(RestartStrategy::SimpleOneForOne)
         .start(&mut sched, rt.handle())
         .expect_err("start must reject an invalid tree");

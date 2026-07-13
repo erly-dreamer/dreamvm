@@ -21,6 +21,8 @@
 //! 4. The supervisor stays alive across many `run_one` slots (the inert drive
 //!    loop idles; it does not exit just because no request ever arrives).
 
+#![cfg(feature = "beam")]
+
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;

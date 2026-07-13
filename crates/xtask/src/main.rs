@@ -819,6 +819,27 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
         }
     }
 
+    let host_runtime_status = Command::new("cargo")
+        .current_dir(&root.workspace_root)
+        .env("CARGO_TARGET_DIR", root.target_directory.as_str())
+        .args([
+            "test",
+            "--frozen",
+            "-p",
+            "dreamvm-host-runtime",
+            "--no-default-features",
+            "--features",
+            "native-processes",
+        ])
+        .status()
+        .map_err(|error| format!("failed to run native-only host-runtime tests: {error}"))?;
+    if !host_runtime_status.success() {
+        return Err(format!(
+            "native-only host-runtime tests failed (exit {})",
+            host_runtime_status.code().unwrap_or(-1)
+        ));
+    }
+
     // Compile this library without dev dependencies first. The fixture exists
     // to catch macros accidentally resolving through its dev-only component.
     let normal_build = Command::new("cargo")

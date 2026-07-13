@@ -1750,6 +1750,7 @@ mod destination_tests {
     }
 
     #[test]
+    #[cfg(feature = "beam")]
     fn named_destination_uses_locality() {
         let local_node = atom("dream@127.0.0.1");
         let service = atom("service");

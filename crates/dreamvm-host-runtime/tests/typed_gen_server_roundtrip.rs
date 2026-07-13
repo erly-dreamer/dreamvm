@@ -15,6 +15,8 @@
 //! `spawn_typed_gen_server` install over the C1 home, the real
 //! `erly-genserver-core` dispatch.
 
+#![cfg(feature = "beam")]
+
 use std::time::Duration;
 use std::{path::PathBuf, process::Command, sync::Arc};
 

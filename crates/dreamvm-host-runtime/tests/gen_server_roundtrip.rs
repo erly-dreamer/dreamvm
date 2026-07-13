@@ -22,6 +22,8 @@
 //! `gen_server:call` differential, loading gen/gen_server under a running
 //! daemon, is the acceptance-tier proof the file host defers to "C4").
 
+#![cfg(feature = "beam")]
+
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;

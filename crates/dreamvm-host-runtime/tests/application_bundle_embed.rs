@@ -1,5 +1,7 @@
 //! The embedding facade consumes the same immutable bundle handle as the CLI.
 
+#![cfg(feature = "beam")]
+
 use std::io::{Cursor, Write};
 
 use dreamvm_code_server::{APPLICATION_FILE_MODE, APPLICATION_INDEX_HEADER};

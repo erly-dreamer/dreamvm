@@ -1,15 +1,23 @@
+#[cfg(feature = "beam")]
 use std::path::{Path, PathBuf};
+#[cfg(feature = "beam")]
 use std::process::Command;
-use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(feature = "beam")]
+use std::sync::Arc;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+#[cfg(feature = "beam")]
 use dreamvm_atom_table::AtomTable;
+#[cfg(feature = "beam")]
 use dreamvm_bif_erlang::BifTable;
+#[cfg(feature = "beam")]
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_messaging::Request;
 use dreamvm_nif::{Decode, Encode};
 use dreamvm_node_substrate::DreamSubstrateTx;
 use dreamvm_sched::Scheduler;
+#[cfg(feature = "beam")]
 use dreamvm_term::AtomIndex;
 use erly_etf::Term as EtfTerm;
 use erly_genserver_core::{CallReply, CastReply, GenServer, InfoReply};
@@ -19,7 +27,9 @@ use erly_symbols::Atom;
 use super::{RuntimeCancellationState, SchedulerRuntime};
 use crate::spawn_gen_server;
 
+#[cfg(feature = "beam")]
 const NODE: &str = "cancel@127.0.0.1";
+#[cfg(feature = "beam")]
 const PROBE_SRC: &str = "\
 -module(cancel_eval_probe).\n\
 -export([stuck/0]).\n\
@@ -29,12 +39,14 @@ fn atom(name: &str) -> Atom {
     Atom::from_utf8(name.as_bytes()).expect("valid atom")
 }
 
+#[cfg(feature = "beam")]
 fn erlc_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
     let erlc = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1/bin/erlc");
     erlc.is_file().then_some(erlc)
 }
 
+#[cfg(feature = "beam")]
 fn unique_tmpdir(tag: &str) -> PathBuf {
     let mut path = std::env::temp_dir();
     path.push(format!(
@@ -49,14 +61,17 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
     path
 }
 
+#[cfg(feature = "beam")]
 struct TableLowerer<'a>(&'a AtomTable);
 
+#[cfg(feature = "beam")]
 impl AtomLowerer for TableLowerer<'_> {
     fn lower_atom(&self, atom: &Atom) -> AtomIndex {
         self.0.intern(atom.as_str()).expect("atom table capacity")
     }
 }
 
+#[cfg(feature = "beam")]
 fn scheduler_with_eval_probe(dir: &Path, erlc: &Path) -> Scheduler {
     let source = dir.join("cancel_eval_probe.erl");
     std::fs::write(&source, PROBE_SRC).expect("write eval probe");
@@ -82,6 +97,7 @@ fn scheduler_with_eval_probe(dir: &Path, erlc: &Path) -> Scheduler {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg(feature = "beam")]
 async fn dropping_pending_eval_reclaims_its_alias_and_runner() {
     let Some(erlc) = erlc_path() else {
         eprintln!("skip: pinned erlc not installed");
@@ -165,7 +181,10 @@ async fn dropping_pending_call_reclaims_alias_and_drops_a_late_reply() {
         .lock()
         .expect("deferred-call sender poisoned") = Some(envelope_tx);
 
+    #[cfg(feature = "beam")]
     let mut scheduler = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    #[cfg(not(feature = "beam"))]
+    let mut scheduler = Scheduler::new();
     spawn_gen_server::<DeferredServer>(
         &mut scheduler,
         atom("deferred_server"),

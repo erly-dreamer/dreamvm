@@ -6,6 +6,8 @@
 //! Callback replies separately prove that tracing does not disturb the native
 //! body's message handling.
 
+#![cfg(feature = "beam")]
+
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};

@@ -1,5 +1,7 @@
 //! The public embedded boot boundary rejects a dangling typed import.
 
+#![cfg(feature = "beam")]
+
 use dreamvm_host_runtime::{BootError, Dream, DreamConfig};
 use dreamvm_nif::beam_module;
 

@@ -19,6 +19,8 @@
 //! `{io_reply, MRef, ok}` reached the caller (the Decision-2a `HostOp::Send`
 //! round-trip).
 
+#![cfg(feature = "beam")]
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 

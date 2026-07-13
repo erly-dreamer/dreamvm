@@ -1,5 +1,7 @@
 //! Public embedding tests for the VM-owned BEAM environment.
 
+#![cfg(feature = "beam")]
+
 use dreamvm_host_runtime::{BeamEnvironment, Dream, DreamConfig};
 use dreamvm_nif::IoData;
 use erly_symbols::Atom;

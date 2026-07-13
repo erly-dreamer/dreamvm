@@ -268,7 +268,7 @@ Run focused tests for both feature modes:
 
 ```console
 cargo test -p dreamvm-host-runtime
-cargo check -p dreamvm-host-runtime --no-default-features --features native-processes
+cargo test -p dreamvm-host-runtime --no-default-features --features native-processes
 cargo test --manifest-path examples/native-supervision/Cargo.toml
 cargo test --manifest-path examples/process-homes/Cargo.toml
 ```

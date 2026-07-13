@@ -26,6 +26,8 @@
 //! toolchain). This test proves the device-drive over the *native* erly host,
 //! which the bare-VM (no-kernel) path uses.
 
+#![cfg(feature = "beam")]
+
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;

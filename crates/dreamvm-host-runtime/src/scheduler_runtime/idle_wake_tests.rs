@@ -1,7 +1,9 @@
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+#[cfg(feature = "beam")]
 use dreamvm_atom_table::AtomTable;
+#[cfg(feature = "beam")]
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_messaging::Request;
 use dreamvm_nif::{Decode, Encode, TermRef};
@@ -13,6 +15,7 @@ use crate::{
     HandleCall, NoMessage, TypedAction, TypedCallReply, TypedGenServer, spawn_typed_gen_server,
 };
 
+#[cfg(feature = "beam")]
 const NODE: &str = "idle-wake@127.0.0.1";
 
 fn atom(name: &str) -> Atom {
@@ -63,7 +66,10 @@ fn typed_gen_server_reply_wakes_an_idle_scheduler() {
         .expect("runtime builds");
     let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
     let release = Arc::new((Mutex::new(false), Condvar::new()));
+    #[cfg(feature = "beam")]
     let mut scheduler = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    #[cfg(not(feature = "beam"))]
+    let mut scheduler = Scheduler::new();
     spawn_typed_gen_server(
         &mut scheduler,
         atom("delayed_reply"),

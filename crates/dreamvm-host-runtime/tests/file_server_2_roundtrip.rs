@@ -30,6 +30,8 @@
 //!    the caller `Waiting -> Runnable` (the parked `receive {Mref, Reply}`
 //!    would now match).
 
+#![cfg(feature = "beam")]
+
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;

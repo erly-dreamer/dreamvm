@@ -11,6 +11,8 @@
 //! answering via its ordinary `gen:reply`, and the alias-tagged reply routing
 //! back through the channel alias to the off-VM caller.
 
+#![cfg(feature = "beam")]
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;

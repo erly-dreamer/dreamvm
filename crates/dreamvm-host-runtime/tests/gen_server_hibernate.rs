@@ -21,6 +21,8 @@
 //! Nothing is mocked: a real `Scheduler`, the real `spawn_hibernating_gen_server`
 //! install path, a real tokio runtime, the real `erly-genserver-core` dispatch.
 
+#![cfg(feature = "beam")]
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
