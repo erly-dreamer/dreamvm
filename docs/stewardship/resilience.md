@@ -197,22 +197,21 @@ For BIFs that ARE genuinely async (recv, send, accept, pg query):
 return `BifReturn::Trap(future)` and let the scheduler drive it
 without blocking other processes.
 
-`run_blocking_io` (the `block_in_place` + `Handle::block_on`
-helper) is a stopgap, not a target shape. Each new BIF should
-classify as fake-async (refactor to std) or real-async (use
-trap). The aggregate of `run_blocking_io` callsites is tracked
-in `docs/design/substrate-cleanup-01-no-block-on-in-bifs.md`.
+The old `run_blocking_io` helper combined `block_in_place` with
+`Handle::block_on`; it has been removed. Each new BIF must still classify its
+operation explicitly: use the synchronous standard-library API when the work is
+synchronous, or return a trap for work that genuinely waits on asynchronous I/O.
+The `dreamvm-bif-inet` resource modules and `dreamvm-bif-file::trap` document
+the current boundary-specific patterns.
 
-## Substrate decisions get the smoke-test discipline
+## Review substrate decisions through user journeys
 
-`docs/process/smoke-test-discipline.md` is for milestone
-acceptance, but substrate refactors deserve the same treatment.
-"If I move trap state onto Process, what does a Phoenix-dev
-persona see differently? What does an embedded operator see?
-What does a security reviewer see?" pulls subtle UX/operator
-concerns up earlier than the empirical loop does. Apply the
-discipline at substrate-decision time, not just at milestone
-acceptance.
+Substrate refactors can change application behavior even when their types stay
+internal. Use the [user-journey smoke test](../process/smoke-test-discipline.md)
+while designing them: check the effect on an application using the process
+model, an embedder driving lifecycle, and an operator diagnosing failure. This
+brings API and operational consequences into the design before they become
+compatibility bugs.
 
 ## Model-checking with loom
 
