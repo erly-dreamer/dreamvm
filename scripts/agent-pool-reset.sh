@@ -81,6 +81,8 @@ EOF
     git update-index --assume-unchanged .cargo/config.toml
 )
 
+bash "$repo_root/scripts/check-worktree-cargo-target.sh" "$slot_dir"
+
 # btrfs reflink seeding: a freshly-pruned slot target cold-builds 40-60G.
 # The host FS is btrfs, so seed an EMPTY slot target from the main
 # checkout's warm target via reflink -- metadata-only copy, near-instant,

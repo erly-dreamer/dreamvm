@@ -311,6 +311,21 @@ contains a `target-dir` entry back to `main`. The committed
 `.cargo/config.toml` carries only `[alias]`; `target-dir` is
 per-worktree only.
 
+**Pre-build guard:** every top-level `just` recipe that compiles Rust runs
+`scripts/check-worktree-cargo-target.sh` first. In an agent-pool slot it rejects
+a missing target, an in-worktree target, a RAM-backed target, or any path other
+than `$HOME/dream-slot-N-disk`. This catches the important failure mode where
+`git rebase` replaces the assume-unchanged local config with the committed
+alias-only file. Repair it before building:
+
+```bash
+bash scripts/init-worktree-cargo.sh
+```
+
+Direct `cargo ...` commands cannot be intercepted by the repository. After a
+rebase/reset, either use the guarded `just` entrypoints or run the repair/guard
+scripts explicitly before invoking Cargo.
+
 **Manual invocation** (if the hook did not fire):
 
 ```bash

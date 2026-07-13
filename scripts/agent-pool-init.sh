@@ -84,6 +84,7 @@ EOF
 
     # Mark the file --assume-unchanged so it never appears in git status.
     (cd "$slot_dir" && git update-index --assume-unchanged .cargo/config.toml)
+    bash "$repo_root/scripts/check-worktree-cargo-target.sh" "$slot_dir"
 
     echo "slot $i created: $slot_dir (target=$slot_target)"
 done

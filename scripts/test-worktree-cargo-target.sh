@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# Synthetic tests for check-worktree-cargo-target.sh. No live worktree or
+# Cargo configuration is modified.
+
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+guard="${script_dir}/check-worktree-cargo-target.sh"
+scratch="$(mktemp -d "${HOME}/dream-target-guard-test.XXXXXX")"
+trap 'rm -rf "$scratch"' EXIT
+
+home="${scratch}/home"
+pool="${scratch}/repo/.claude/agent-pool"
+slot="${pool}/slot-3"
+mkdir -p "$home" "$slot/.cargo"
+
+write_config() {
+    local target="$1"
+    cat >"$slot/.cargo/config.toml" <<EOF
+[alias]
+xtask = "run --quiet -p xtask --"
+
+[build]
+target-dir = "$target"
+EOF
+}
+
+expect_ok() {
+    local label="$1"
+    shift
+    if ! output="$("$@" 2>&1)"; then
+        echo "FAIL: ${label}: expected success" >&2
+        echo "$output" >&2
+        exit 1
+    fi
+}
+
+expect_fail() {
+    local label="$1"
+    local needle="$2"
+    shift 2
+    if output="$("$@" 2>&1)"; then
+        echo "FAIL: ${label}: expected failure" >&2
+        exit 1
+    fi
+    if [[ "$output" != *"$needle"* || "$output" != *"repair: bash scripts/init-worktree-cargo.sh"* ]]; then
+        echo "FAIL: ${label}: wrong diagnostic" >&2
+        echo "$output" >&2
+        exit 1
+    fi
+}
+
+# Main and ordinary non-pool worktrees remain unrestricted.
+expect_ok "ordinary checkout" env HOME="$home" "$guard" "${scratch}/repo"
+
+expected="${home}/dream-slot-3-disk"
+mkdir -p "$expected"
+write_config "$expected"
+expect_ok "canonical pool target" env HOME="$home" "$guard" "$slot"
+
+rm "$slot/.cargo/config.toml"
+expect_fail "missing target-dir" "no [build] target-dir" env HOME="$home" "$guard" "$slot"
+
+write_config "$expected"
+rmdir "$expected"
+expect_fail "missing target directory" "target directory does not exist" \
+    env HOME="$home" "$guard" "$slot"
+mkdir -p "$expected"
+
+inside="$slot/target"
+mkdir -p "$inside"
+write_config "$inside"
+expect_fail "in-worktree target" "target is inside the worktree" env HOME="$home" "$guard" "$slot"
+
+wrong="${home}/some-other-target"
+mkdir -p "$wrong"
+write_config "$wrong"
+expect_fail "wrong external target" "resolves to ${wrong}" env HOME="$home" "$guard" "$slot"
+
+write_config "$expected"
+expect_fail "environment override" "CARGO_TARGET_DIR resolves to ${wrong}" \
+    env HOME="$home" CARGO_TARGET_DIR="$wrong" "$guard" "$slot"
+
+# Inject a fake stat command so the tmpfs case is deterministic on hosts whose
+# /tmp is not RAM-backed.
+fakebin="${scratch}/fakebin"
+mkdir -p "$fakebin"
+cat >"$fakebin/stat" <<'EOF'
+#!/usr/bin/env bash
+echo tmpfs
+EOF
+chmod +x "$fakebin/stat"
+expect_fail "RAM-backed target" "target is on RAM-backed tmpfs" \
+    env HOME="$home" PATH="$fakebin:$PATH" "$guard" "$slot"
+
+echo "worktree Cargo target guard: all scenarios passed"

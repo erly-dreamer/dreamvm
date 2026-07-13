@@ -29,8 +29,15 @@
 default:
     @just --list
 
+# Agent-pool slots must build into their stable external per-slot target. A
+# rebase can silently restore the committed alias-only Cargo config; catch that
+# before the first Cargo command creates a large in-worktree target directory.
+[private]
+_guard-cargo-target:
+    bash scripts/check-worktree-cargo-target.sh
+
 # Fast pre-commit gate. Keep this list in sync with xtask preflight.
-gate:
+gate: _guard-cargo-target
     cargo fmt --check --all
     cargo clippy --workspace --all-targets -- -D warnings
     cargo xtask check-layers
@@ -53,18 +60,18 @@ check: gate
 # Full local CI sweep: fmt-check, build, clippy, nextest + doctests, and the
 # full `just gate` integrity set.
 # Requires cargo-nextest (`cargo install cargo-nextest`); see CLAUDE.md.
-preflight:
+preflight: _guard-cargo-target
     cargo xtask preflight
 
 # Release/nightly dialyzer PLT gate. Builds an erts classic PLT on DREAM,
 # verifies OTP can read it, and compares DREAM-vs-OTP analysis output using
 # that DREAM-built PLT. This takes several minutes and is intentionally ignored
 # by the default nextest/preflight suite.
-plt-check:
+plt-check: _guard-cargo-target
     cargo nextest run -p dreamvm-cli --test dream_dialyzer_diff dream_built_plt_matches_otp_analysis --run-ignored only --test-threads=1
 
 # Layer rule only.
-check-layers:
+check-layers: _guard-cargo-target
     cargo xtask check-layers
 
 # Format the workspace.
@@ -76,21 +83,21 @@ fmt-check:
     cargo fmt --check --all
 
 # Clippy `-D warnings` only.
-lint:
+lint: _guard-cargo-target
     cargo clippy --workspace --all-targets -- -D warnings
 
 # Compile true external consumers and run the standalone SDK example. Their
 # manifests deliberately cannot see the root workspace's direct dependencies.
-check-sdk-consumer:
+check-sdk-consumer: _guard-cargo-target
     cargo xtask check-sdk-consumer
 
 # Assemble the external-shaped Mix application and run its lifecycle test.
 # This is a slow example/release gate and intentionally stays out of `just gate`.
-supervised-counter:
+supervised-counter: _guard-cargo-target
     cargo xtask check-supervised-counter
 
 # Run the full test suite.
-test:
+test: _guard-cargo-target
     cargo test --workspace
 
 # DREAM-vs-C-BEAM wall-clock perf oracle (manual; NOT in preflight/CI).
@@ -103,7 +110,7 @@ test:
 # not a gate -- it spawns an external OTP toolchain and takes tens of seconds.
 # Env knobs: REPS (median over N, default 7), WARMUP, BAR, DREAM_BIN, FIXTURES.
 # See scripts/perf-throughput.sh header + docs/perf/status.md.
-perf-throughput:
+perf-throughput: _guard-cargo-target
     bash scripts/perf-throughput.sh
 
 # Provision the acceptance-app build tree (ADR 0010).
@@ -138,18 +145,18 @@ acceptance-fixtures:
 # After install, add ~/.local/share/dream/<vsn>/bin to PATH to use `erl` as
 # the DREAM binary.  Mix release boot scripts resolve $ROOTDIR from the
 # installed tree.  See `docs/crates/dreamvm-cli.md` "FHS layout decision".
-install:
+install: _guard-cargo-target
     cargo build --release -p dreamvm-cli
     cargo xtask install
 
 # Remove stale agent worktrees whose commits are all in main + their /tmp caches.
 # Prints a per-worktree status line and a final "Pruned N / freed ~K MB" summary.
 # Always run `just prune-worktrees-dry` first to confirm the hit set.
-prune-worktrees:
+prune-worktrees: _guard-cargo-target
     cargo xtask prune-worktrees --keep-current
 
 # Dry-run version: shows what would be pruned without deleting anything.
-prune-worktrees-dry:
+prune-worktrees-dry: _guard-cargo-target
     cargo xtask prune-worktrees --dry-run --keep-current
 
 # v0.5 G1 acceptance harness: spawn a 3-node DREAM cluster (real OS processes)
@@ -165,7 +172,7 @@ prune-worktrees-dry:
 # (reports green with a reason) when `epmd`/the mise OTP toolchain is absent.
 # Run `mise install` first on a fresh box. The active cluster and LiveView
 # assertions run serially because they share OS ports and daemon resources.
-_acceptance-runtime:
+_acceptance-runtime: _guard-cargo-target
     cargo build --release -p dreamvm-cli
     target/release/dreamvm build --manifest acceptance/tokenboard.dream.build.toml --output target/release/dreamvm-tokenboard
     # Recompile the acceptance app's prod ebin so the harness never boots a
@@ -254,7 +261,7 @@ acceptance: _acceptance-runtime
 # version-matched llvm-profdata; the system one may be a different LLVM).
 # ~10 min (two full release builds + training runs). The final binary is
 # `target/release/dreamvm`.
-release-pgo:
+release-pgo: _guard-cargo-target
     #!/usr/bin/env bash
     set -euo pipefail
     PROFDIR=$(mktemp -d /tmp/dream-pgo-XXXXXX)

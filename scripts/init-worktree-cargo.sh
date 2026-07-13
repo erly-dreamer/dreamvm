@@ -87,4 +87,8 @@ EOF
 # flag; it does not affect other checkouts or the committed file on main.
 git -C "${REPO_ROOT}" update-index --assume-unchanged .cargo/config.toml 2>/dev/null || true
 
+# Keep the writer and the pre-build check on one contract. This catches a
+# future naming/path change here before an agent starts compiling.
+bash "${SCRIPT_DIR}/check-worktree-cargo-target.sh" "${REPO_ROOT}"
+
 echo "dream-wt: target-dir set to ${TARGET_DIR}" >&2
