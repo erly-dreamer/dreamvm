@@ -5,7 +5,7 @@ Milestone: v0.4 (A6); post-v0.4 audit (iodata send, atom/tuple addresses,
   service-name port atoms, live peername/sockname, recv drain); v0.5 A6
   follow-ups (controlling_process/2, read/write half split, drop-on-drop close,
   async DNS); v0.5 K1 (blocking BIFs trap instead of block_on; shared `trap_io`;
-  shared TCP/socket resource tables); per-VM UDP resource ownership
+  shared `prim_socket` resource table); per-VM TCP and UDP resource ownership
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -677,7 +677,7 @@ maps its rejected shapes to the OTP-correct outcome) with the
   outbound interface is set via the kernel `setsockopt`; IPv6 still returns
   `{error, einval}` (no interface index from the 2-tuple form).
 - **UDP `inet:getopts/2`** -- CLOSED. `bif_getopts_2` in `tcp.rs` now falls
-  through to `udp::try_udp_active_mode` when the socket is not in `SOCKET_TABLE`,
+  through to `udp::try_udp_active_mode` when the socket is not in `TcpRegistry`,
   returning the live `{active, _}` state for UDP sockets.
 - **`inet:port/1` / `inet:sockname/1` for UDP** -- CLOSED. Both BIFs now check
   `udp::try_udp_local_addr` as a final fallback after the TCP/listener paths,
@@ -1032,14 +1032,11 @@ uses `tokio::net` directly.
   `SocketState` expose `clone_inner()` which clones the inner
   `Arc<Mutex<...>>`, allowing async I/O to be driven outside the closure (now
   inside the trap driver task).
-- **Shared TCP resource tables.** `LISTENER_TABLE` and
-  `SOCKET_TABLE` are now `OnceLock<Mutex<HashMap<usize, Resource<T>>>>` (were
-  `thread_local!`). The trap driver task runs on a tokio worker thread, not the
-  scheduler thread, and must register the accepted/connected socket + build the
-  `{ok, Socket}` result itself; a thread-local table is invisible to it. This is
-  the `Arc<Mutex<...>>` migration the prior note anticipated for multi-threaded
-  scheduling. UDP resources use the per-VM `UdpRegistry`; the TCP and `socket`
-  tables remain process-wide and are separate migration seams.
+- **Per-VM TCP resource registry.** Each VM owns one `Arc<TcpRegistry>` for
+  listeners and connected sockets. Sibling schedulers share it. Accept,
+  async-accept, and connect tasks capture the registry before leaving scheduler
+  context, while send, recv, and active readers capture typed socket state.
+  The separate `prim_socket` reference table remains process-wide.
 - **BIF dispatch.** `BIF_REGISTRY: &[BifEntry]` + `BifTable` +
   `BifResolver` trait in `dispatch.rs`. One macro-generated shim per BIF;
   the registry now covers the `gen_tcp:*` / `inet:*` TCP surface plus the
@@ -1146,17 +1143,17 @@ Arming requires a recorded owner. The owner is set by `controlling_process/2`
   reader is armed -- same caller-pid gap. The handoff path the acceptance test
   uses always records the owner first.
 
-- **Resource tables keyed by `ResourceRef::as_ptr()`.**
-  `LISTENER_TABLE` and `SOCKET_TABLE` in `tcp.rs` are `OnceLock<Mutex<HashMap>>`
-  so trap driver tasks can register accepted sockets. UDP uses a per-VM typed
-  registry. The TCP tables still need equivalent VM ownership.
+- **Resource registries keyed by `ResourceRef::as_ptr()`.** TCP and UDP use
+  typed per-VM registries. Off-thread TCP registration receives the owning
+  registry explicitly; worker threads never infer VM ownership from fallback
+  state.
 
 ## Owner-EOL sweep -- `close_owned_sockets_for_owner` (task #63)
 
 `pub fn close_owned_sockets_for_owner(owner: &dreamvm_term::Pid, handle: &tokio::runtime::Handle) -> usize`
 (in `crates/dreamvm-bif-inet/src/tcp.rs`, re-exported from `crates/dreamvm-bif-inet/src/lib.rs`)
 is called by the scheduler's `close_owned_ports` on process exit. It
-scans `SOCKET_TABLE` and `LISTENER_TABLE` and, for every entry whose
+scans the supplied VM's `TcpRegistry` and, for every entry whose
 recorded owner pid matches the dying process:
 
 1. Deregisters active-mode delivery (`socket_delivery::deregister(id)`)

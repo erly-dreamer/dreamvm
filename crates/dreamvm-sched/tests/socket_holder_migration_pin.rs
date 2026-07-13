@@ -138,6 +138,7 @@ fn socket_holder_now_migrates() {
     const VICTIM: usize = 0;
     const THIEF: usize = 1;
     let (mut scheds, placement) = build_two_schedulers();
+    let tcp_registry = scheds[VICTIM].tcp_registry();
 
     let p = spawn_migration_candidate(&mut scheds[VICTIM], "holder");
     placement
@@ -148,9 +149,10 @@ fn socket_holder_now_migrates() {
     // Register a REAL listener resource in the live LISTENER_TABLE owned by P.
     // The handle term is kept alive for the duration of the test so the resource
     // is not collected; the table holds its own clone regardless.
-    let _listener = dreamvm_bif_inet::test_register_listener_owned(DreamPid::new(p.clone()));
+    let listener =
+        dreamvm_bif_inet::test_register_listener_owned(&tcp_registry, DreamPid::new(p.clone()));
     assert!(
-        dreamvm_bif_inet::any_socket_owned_by(&DreamPid::new(p.clone())),
+        dreamvm_bif_inet::any_socket_owned_by(&tcp_registry, &DreamPid::new(p.clone())),
         "sanity: P must own the listener we just registered"
     );
 
@@ -187,9 +189,9 @@ fn socket_holder_now_migrates() {
     // Tear down the listener: the LISTENER_TABLE is a process-global static, so
     // a leaked entry would pollute the owner scan of sibling tests in this
     // binary.
-    dreamvm_bif_inet::test_close_listener(&_listener);
+    dreamvm_bif_inet::test_close_listener(&tcp_registry, &listener);
     assert!(
-        !dreamvm_bif_inet::any_socket_owned_by(&DreamPid::new(p.clone())),
+        !dreamvm_bif_inet::any_socket_owned_by(&tcp_registry, &DreamPid::new(p.clone())),
         "the listener must be gone from the table after close"
     );
 }
@@ -203,6 +205,7 @@ fn non_socket_holder_is_still_stolen() {
     const VICTIM: usize = 0;
     const THIEF: usize = 1;
     let (mut scheds, placement) = build_two_schedulers();
+    let tcp_registry = scheds[VICTIM].tcp_registry();
 
     let q = spawn_migration_candidate(&mut scheds[VICTIM], "compute");
     placement
@@ -212,7 +215,7 @@ fn non_socket_holder_is_still_stolen() {
 
     // Q owns NO socket.
     assert!(
-        !dreamvm_bif_inet::any_socket_owned_by(&DreamPid::new(q.clone())),
+        !dreamvm_bif_inet::any_socket_owned_by(&tcp_registry, &DreamPid::new(q.clone())),
         "sanity: the control process owns no socket"
     );
 

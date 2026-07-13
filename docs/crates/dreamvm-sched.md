@@ -1455,9 +1455,9 @@ reduction-accounting cluster (see the K3 deferral below).
   `tokio::runtime::Handle::try_current()` guard that already protects the
   `PortTable::close_ports_for_owner` call. All three sweeps run inside the same
   guard, so the tokio `Handle` is obtained exactly once per exit. The inet sweep
-  covers `SOCKET_TABLE` + `LISTENER_TABLE` (TCP); the UDP sweep receives the
-  VM's `UdpRegistry` explicitly; and the ssl sweep covers `TLS_SOCKET_TABLE` +
-  `TLS_LISTENER_TABLE`. All use the same `dreamvm_term::Pid` wrapper of the
+  passes the VM's `TcpRegistry` and `UdpRegistry` explicitly; the ssl sweep
+  covers `TLS_SOCKET_TABLE` + `TLS_LISTENER_TABLE`. All use the same
+  `dreamvm_term::Pid` wrapper of the
   dying process's `ErlPid`.
 
   These calls are what make the sched crate depend on `dreamvm-bif-inet`

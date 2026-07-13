@@ -39,6 +39,7 @@
 //! - `inet:sockname/1`:     `lib/kernel/src/inet.erl:sockname/1`
 //! - `inet:port/1`:         `lib/kernel/src/inet.erl:port/1`
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -69,32 +70,108 @@ use crate::resource::{
 use crate::trap::{trap_io, trap_io_build};
 
 // ---------------------------------------------------------------------------
-// Resource tables (v0.4 bridging pattern)
+// Per-VM TCP resource registry
 // ---------------------------------------------------------------------------
 //
-// `Resource<T>` wraps the state in `Arc<ResourceInner<T>>`. The term layer
-// stores a type-erased `ResourceRef`. To get a typed `Resource<T>` back from
-// a `ResourceRef` we maintain thread-local tables keyed by Arc pointer
-// address. At v0.5 a proper `ResourceTable` in `dreamvm-resources` will
-// replace this pattern with a typed-downcast API.
-//
-// Thread-local is correct at v0.4: the single-threaded BEAM scheduler runs
-// all BIF calls on one thread. If v0.5 introduces multi-threaded scheduling,
-// this table must become an `Arc<Mutex<...>>` shared across threads.
+// `ResourceRef` erases the concrete resource type. This registry keeps the
+// typed `Resource<T>` owners needed to recover listener and socket state. Each
+// VM owns one registry; accept/connect tasks capture its Arc before leaving the
+// scheduler thread and register their completed sockets through that handle.
+/// Live TCP listeners and connected sockets owned by one VM.
+pub struct TcpRegistry {
+    listeners: StdMutex<HashMap<usize, Resource<ListenerState>>>,
+    sockets: StdMutex<HashMap<usize, Resource<SocketState>>>,
+}
 
-// K1 made these process-global (`Mutex<HashMap>`) instead of thread-local.
-// Rationale: a blocking BIF that traps (`accept`/`recv`/`connect`) spawns a
-// tokio driver task that runs on a *worker* thread, not the scheduler thread.
-// That task must register the freshly-accepted socket and build the
-// `{ok, Socket}` result term itself (the scheduler resumes the process with a
-// ready Term and has no inet-specific resource knowledge). A thread-local table
-// is invisible to the worker thread, so the tables move to a shared `Mutex`. The
-// crate scope doc anticipated exactly this ("if v0.5 introduces multi-threaded
-// scheduling, this table must become an `Arc<Mutex<...>>`"). The single
-// scheduler thread plus tokio worker threads is precisely that condition.
-static LISTENER_TABLE: OnceLock<StdMutex<HashMap<usize, Resource<ListenerState>>>> =
-    OnceLock::new();
-static SOCKET_TABLE: OnceLock<StdMutex<HashMap<usize, Resource<SocketState>>>> = OnceLock::new();
+impl TcpRegistry {
+    /// Create an empty TCP registry for one VM.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            listeners: StdMutex::new(HashMap::new()),
+            sockets: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    fn insert_listener(&self, key: usize, resource: Resource<ListenerState>) {
+        self.listeners
+            .lock()
+            .expect("TCP listener registry poisoned")
+            .insert(key, resource);
+    }
+
+    fn insert_socket(&self, key: usize, resource: Resource<SocketState>) {
+        self.sockets
+            .lock()
+            .expect("TCP socket registry poisoned")
+            .insert(key, resource);
+    }
+
+    fn listener(&self, key: usize) -> Option<Resource<ListenerState>> {
+        self.listeners
+            .lock()
+            .expect("TCP listener registry poisoned")
+            .get(&key)
+            .cloned()
+    }
+
+    fn socket(&self, key: usize) -> Option<Resource<SocketState>> {
+        self.sockets
+            .lock()
+            .expect("TCP socket registry poisoned")
+            .get(&key)
+            .cloned()
+    }
+
+    fn remove_listener(&self, key: usize) -> Option<Resource<ListenerState>> {
+        self.listeners
+            .lock()
+            .expect("TCP listener registry poisoned")
+            .remove(&key)
+    }
+
+    fn remove_socket(&self, key: usize) -> Option<Resource<SocketState>> {
+        self.sockets
+            .lock()
+            .expect("TCP socket registry poisoned")
+            .remove(&key)
+    }
+}
+
+impl Default for TcpRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+thread_local! {
+    static CURRENT_TCP_REGISTRY: RefCell<Option<Arc<TcpRegistry>>> = const { RefCell::new(None) };
+    static STANDALONE_TCP_REGISTRY: Arc<TcpRegistry> = Arc::new(TcpRegistry::new());
+}
+
+/// Install the TCP registry for BIFs running on this scheduler thread.
+pub fn set_current_tcp_registry(registry: Arc<TcpRegistry>) {
+    CURRENT_TCP_REGISTRY.with(|current| *current.borrow_mut() = Some(registry));
+}
+
+/// Clear the scheduler thread's TCP registry.
+pub fn clear_current_tcp_registry() {
+    CURRENT_TCP_REGISTRY.with(|current| *current.borrow_mut() = None);
+}
+
+/// Resolve the scheduler-installed registry.
+///
+/// The per-thread standalone registry exists for direct BIF unit tests. Tokio
+/// tasks must capture the VM's `Arc<TcpRegistry>` or a typed resource before
+/// leaving scheduler context.
+fn current_or_standalone_tcp_registry() -> Arc<TcpRegistry> {
+    CURRENT_TCP_REGISTRY.with(|current| {
+        current
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| STANDALONE_TCP_REGISTRY.with(Arc::clone))
+    })
+}
 
 // Closed-handle classification.
 //
@@ -142,50 +219,43 @@ pub(crate) fn is_closed_handle_pub(rref: &dreamvm_term::ResourceRef) -> bool {
     is_closed_handle(rref)
 }
 
-fn listener_table() -> &'static StdMutex<HashMap<usize, Resource<ListenerState>>> {
-    LISTENER_TABLE.get_or_init(|| StdMutex::new(HashMap::new()))
-}
-
-fn socket_table() -> &'static StdMutex<HashMap<usize, Resource<SocketState>>> {
-    SOCKET_TABLE.get_or_init(|| StdMutex::new(HashMap::new()))
-}
-
 fn register_listener(res: Resource<ListenerState>) -> (usize, dreamvm_term::ResourceRef) {
+    register_listener_on(&current_or_standalone_tcp_registry(), res)
+}
+
+fn register_listener_on(
+    registry: &TcpRegistry,
+    res: Resource<ListenerState>,
+) -> (usize, dreamvm_term::ResourceRef) {
     let rref = res.as_resource_ref();
     let key = rref.as_ptr() as usize;
-    listener_table()
-        .lock()
-        .expect("listener table poisoned")
-        .insert(key, res);
+    registry.insert_listener(key, res);
     (key, rref)
 }
 
+#[cfg(test)]
 fn register_socket(res: Resource<SocketState>) -> (usize, dreamvm_term::ResourceRef) {
+    register_socket_on(&current_or_standalone_tcp_registry(), res)
+}
+
+fn register_socket_on(
+    registry: &TcpRegistry,
+    res: Resource<SocketState>,
+) -> (usize, dreamvm_term::ResourceRef) {
     let rref = res.as_resource_ref();
     let key = rref.as_ptr() as usize;
-    socket_table()
-        .lock()
-        .expect("socket table poisoned")
-        .insert(key, res);
+    registry.insert_socket(key, res);
     (key, rref)
 }
 
 fn lookup_listener(rref: &dreamvm_term::ResourceRef) -> Option<Resource<ListenerState>> {
     let key = rref.as_ptr() as usize;
-    listener_table()
-        .lock()
-        .expect("listener table poisoned")
-        .get(&key)
-        .cloned()
+    current_or_standalone_tcp_registry().listener(key)
 }
 
 fn lookup_socket(rref: &dreamvm_term::ResourceRef) -> Option<Resource<SocketState>> {
     let key = rref.as_ptr() as usize;
-    socket_table()
-        .lock()
-        .expect("socket table poisoned")
-        .get(&key)
-        .cloned()
+    current_or_standalone_tcp_registry().socket(key)
 }
 
 // ---------------------------------------------------------------------------
@@ -656,6 +726,7 @@ fn active_mode_from_listen_opts(opts: &Term) -> ActiveMode {
 /// round-trip). The pending-arm record is only set for active modes; a passive
 /// connect leaves it `None`.
 fn register_and_arm_connected_socket(
+    registry: &TcpRegistry,
     state: SocketState,
     _owner: Option<dreamvm_term::Pid>,
     mode: ActiveMode,
@@ -663,7 +734,7 @@ fn register_and_arm_connected_socket(
     if mode.is_active() {
         state.set_pending_active(mode);
     }
-    let (_key, rref) = register_socket(Resource::new(state));
+    let (_key, rref) = register_socket_on(registry, Resource::new(state));
     ok_tuple(Term::resource(rref))
 }
 
@@ -854,9 +925,11 @@ pub fn bif_accept_1(listener_term: Term) -> Result<NativeOutcome, Exception> {
     // trap task runs on a tokio worker thread (where `owning_pid_attribution()`
     // is not the caller). It seeds the new socket's owner for the owner-EOL sweep.
     let owner = async_bif::owning_pid_attribution();
+    let registry = current_or_standalone_tcp_registry();
 
     // K1: trap via NativeOutcome::Trap. The driver task awaits the accept, and on
-    // completion registers the new socket resource (the tables are now global)
+    // completion registers the new socket resource through the captured VM
+    // registry
     // and builds the `{ok, Socket}` / `{error, Reason}` term itself. The
     // scheduler parks the caller and resumes it with this term.
     trap_io(async move {
@@ -876,7 +949,7 @@ pub fn bif_accept_1(listener_term: Term) -> Result<NativeOutcome, Exception> {
                 if listen_active.is_active() {
                     state.set_pending_active(listen_active);
                 }
-                let (_key, rref) = register_socket(Resource::new(state));
+                let (_key, rref) = register_socket_on(&registry, Resource::new(state));
                 ok_tuple(Term::resource(rref))
             }
             Err(e) => error_tuple(io_error_term(&e)),
@@ -924,6 +997,7 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<NativeOut
 
     // Capture the accepting pid on the scheduler slot (see accept/1).
     let owner = async_bif::owning_pid_attribution();
+    let registry = current_or_standalone_tcp_registry();
 
     // K1: trap via NativeOutcome::Trap (with the optional timeout inside the driver future).
     trap_io(async move {
@@ -953,7 +1027,7 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<NativeOut
                 if listen_active.is_active() {
                     state.set_pending_active(listen_active);
                 }
-                let (_key, rref) = register_socket(Resource::new(state));
+                let (_key, rref) = register_socket_on(&registry, Resource::new(state));
                 ok_tuple(Term::resource(rref))
             }
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
@@ -1108,6 +1182,7 @@ pub fn bif_prim_inet_async_accept_2(
     // `spawn_socket_reader` uses for its `SocketDeliveryWaker` handle: capture
     // the per-VM handle on-slot, push to it off-slot.
     let inbox = dreamvm_resources::inet_async_inbox::current_or_fallback();
+    let registry = current_or_standalone_tcp_registry();
 
     // The async ref was minted from this listener's own counter above (a u16
     // integer, matching OTP's 2-byte wire encoding in
@@ -1160,7 +1235,7 @@ pub fn bif_prim_inet_async_accept_2(
             Ok((stream, _peer)) => {
                 let state = SocketState::new(stream, owner, io_accounting);
                 state.set_soft_opts(soft_opts);
-                let (_key, accepted_rref) = register_socket(Resource::new(state));
+                let (_key, accepted_rref) = register_socket_on(&registry, Resource::new(state));
                 ok_tuple(Term::resource(accepted_rref))
             }
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
@@ -1294,6 +1369,7 @@ pub fn bif_connect_3(
     // Capture the connecting pid on the scheduler slot (see accept/1).
     let owner = async_bif::owning_pid_attribution();
     let io_accounting = dreamvm_resources::io_accounting::current_or_standalone();
+    let registry = current_or_standalone_tcp_registry();
 
     // K1: trap via NativeOutcome::Trap. The driver future resolves the host (DNS
     // may block), connects, and on success registers the socket + builds `{ok, Socket}`.
@@ -1347,7 +1423,7 @@ pub fn bif_connect_3(
             Ok(stream) => {
                 let state = SocketState::new(stream, owner.clone(), io_accounting);
                 state.set_soft_opts(open_soft_opts);
-                register_and_arm_connected_socket(state, owner, active_mode)
+                register_and_arm_connected_socket(&registry, state, owner, active_mode)
             }
             Err(ConnectError::NxDomain) => error_tuple(Term::atom(crate::atoms::atom_nxdomain())),
             // connect/3 has no timeout: this arm is unreachable but required for exhaustiveness.
@@ -1410,6 +1486,7 @@ pub fn bif_connect_4(
 
     let owner = async_bif::owning_pid_attribution();
     let io_accounting = dreamvm_resources::io_accounting::current_or_standalone();
+    let registry = current_or_standalone_tcp_registry();
 
     trap_io(async move {
         let connect_fut = async {
@@ -1464,7 +1541,7 @@ pub fn bif_connect_4(
             Ok(stream) => {
                 let state = SocketState::new(stream, owner.clone(), io_accounting);
                 state.set_soft_opts(open_soft_opts);
-                register_and_arm_connected_socket(state, owner, active_mode)
+                register_and_arm_connected_socket(&registry, state, owner, active_mode)
             }
             Err(ConnectError::NxDomain) => error_tuple(Term::atom(crate::atoms::atom_nxdomain())),
             Err(ConnectError::Timeout) => error_tuple(Term::atom(atom_timeout())),
@@ -1972,19 +2049,16 @@ pub fn bif_close_1(socket_term: Term) -> Result<Term, Exception> {
     };
 
     let key = rref.as_ptr() as usize;
+    let registry = current_or_standalone_tcp_registry();
 
     // Try as a socket first, then as a listener. close/1 is synchronous
     // (signals shutdown + removes the table entry; the fd closes when the
     // last Arc clone of the inner halves releases). Only the wait-for-peer
     // BIFs (accept/recv/send/connect) trap.
-    let socket_handles = socket_table()
-        .lock()
-        .expect("socket table poisoned")
-        .get(&key)
-        .and_then(|res| {
-            res.with_value(|ss| (ss.clone_inner(), ss.delivery_id()))
-                .ok()
-        });
+    let socket_handles = registry.socket(key).and_then(|res| {
+        res.with_value(|ss| (ss.clone_inner(), ss.delivery_id()))
+            .ok()
+    });
 
     if let Some((inner, delivery_id)) = socket_handles {
         // Deregister active-mode delivery (drops the channel receiver, which
@@ -1993,22 +2067,15 @@ pub fn bif_close_1(socket_term: Term) -> Result<Term, Exception> {
             socket_delivery::deregister(id);
         }
         socket_close(&inner);
-        socket_table()
-            .lock()
-            .expect("socket table poisoned")
-            .remove(&key);
+        registry.remove_socket(key);
         mark_closed(&rref);
         return Ok(Term::atom(atom_ok()));
     }
 
-    let listener_info = listener_table()
-        .lock()
-        .expect("listener table poisoned")
-        .get(&key)
-        .and_then(|res| {
-            res.with_value(|ls| (ls.clone_inner(), ls.owner(), ls.local_addr()))
-                .ok()
-        });
+    let listener_info = registry.listener(key).and_then(|res| {
+        res.with_value(|ls| (ls.clone_inner(), ls.owner(), ls.local_addr()))
+            .ok()
+    });
 
     if let Some((cell, owner, local_addr)) = listener_info {
         // Listener-close trace: emit a pid-keyed event so the corresponding
@@ -2026,10 +2093,7 @@ pub fn bif_close_1(socket_term: Term) -> Result<Term, Exception> {
             "listener_close",
         );
         listener_close(&cell);
-        listener_table()
-            .lock()
-            .expect("listener table poisoned")
-            .remove(&key);
+        registry.remove_listener(key);
         mark_closed(&rref);
     }
 
@@ -2063,11 +2127,7 @@ pub fn bif_shutdown_2(socket_term: Term, how_term: Term) -> Result<Term, Excepti
 
     let key = rref.as_ptr() as usize;
 
-    if listener_table()
-        .lock()
-        .expect("listener table poisoned")
-        .contains_key(&key)
-    {
+    if current_or_standalone_tcp_registry().listener(key).is_some() {
         return Ok(error_tuple(Term::atom(atom_enotconn())));
     }
 
@@ -2120,37 +2180,27 @@ pub fn bif_inet_close_1(socket_term: Term) -> Result<Term, Exception> {
     };
 
     let key = rref.as_ptr() as usize;
+    let registry = current_or_standalone_tcp_registry();
 
-    let socket_handles = socket_table()
-        .lock()
-        .expect("socket table poisoned")
-        .get(&key)
-        .and_then(|res| {
-            res.with_value(|ss| (ss.clone_inner(), ss.delivery_id()))
-                .ok()
-        });
+    let socket_handles = registry.socket(key).and_then(|res| {
+        res.with_value(|ss| (ss.clone_inner(), ss.delivery_id()))
+            .ok()
+    });
 
     if let Some((inner, delivery_id)) = socket_handles {
         if let Some(id) = delivery_id {
             socket_delivery::deregister(id);
         }
         socket_close(&inner);
-        socket_table()
-            .lock()
-            .expect("socket table poisoned")
-            .remove(&key);
+        registry.remove_socket(key);
         mark_closed(&rref);
         return Ok(Term::atom(atom_ok()));
     }
 
-    let listener_info = listener_table()
-        .lock()
-        .expect("listener table poisoned")
-        .get(&key)
-        .and_then(|res| {
-            res.with_value(|ls| (ls.clone_inner(), ls.owner(), ls.local_addr()))
-                .ok()
-        });
+    let listener_info = registry.listener(key).and_then(|res| {
+        res.with_value(|ls| (ls.clone_inner(), ls.owner(), ls.local_addr()))
+            .ok()
+    });
 
     if let Some((cell, owner, local_addr)) = listener_info {
         tracing::trace!(
@@ -2162,10 +2212,7 @@ pub fn bif_inet_close_1(socket_term: Term) -> Result<Term, Exception> {
             "listener_close",
         );
         listener_close(&cell);
-        listener_table()
-            .lock()
-            .expect("listener table poisoned")
-            .remove(&key);
+        registry.remove_listener(key);
         mark_closed(&rref);
     }
 
@@ -2219,6 +2266,7 @@ pub fn bif_inet_close_1(socket_term: Term) -> Result<Term, Exception> {
 /// OTP: `erts/emulator/beam/erl_process.c` `erts_do_exit_process` ->
 /// driver/port release; sockets follow the same owner-release discipline.
 pub fn close_owned_sockets_for_owner(
+    registry: &TcpRegistry,
     owner: &dreamvm_term::Pid,
     _handle: &tokio::runtime::Handle,
 ) -> usize {
@@ -2228,9 +2276,10 @@ pub fn close_owned_sockets_for_owner(
     // the lock, then close + remove. Snapshot first so the table lock is
     // not held across the close operations.
     let socket_victims: Vec<(usize, dreamvm_term::ResourceRef, SocketInner, Option<u64>)> =
-        socket_table()
+        registry
+            .sockets
             .lock()
-            .expect("socket table poisoned")
+            .expect("TCP socket registry poisoned")
             .iter()
             .filter_map(|(key, res)| {
                 res.with_value(|ss| {
@@ -2255,10 +2304,7 @@ pub fn close_owned_sockets_for_owner(
             socket_delivery::deregister(id);
         }
         socket_close(&inner);
-        socket_table()
-            .lock()
-            .expect("socket table poisoned")
-            .remove(&key);
+        registry.remove_socket(key);
         mark_closed(&rref);
         closed += 1;
     }
@@ -2269,9 +2315,10 @@ pub fn close_owned_sockets_for_owner(
         dreamvm_term::ResourceRef,
         ListenerCell,
         std::net::SocketAddr,
-    )> = listener_table()
+    )> = registry
+        .listeners
         .lock()
-        .expect("listener table poisoned")
+        .expect("TCP listener registry poisoned")
         .iter()
         .filter_map(|(key, res)| {
             res.with_value(|ls| {
@@ -2301,10 +2348,7 @@ pub fn close_owned_sockets_for_owner(
             "listener_close",
         );
         listener_close(&cell);
-        listener_table()
-            .lock()
-            .expect("listener table poisoned")
-            .remove(&key);
+        registry.remove_listener(key);
         mark_closed(&rref);
         closed += 1;
     }
@@ -2332,10 +2376,11 @@ pub fn close_owned_sockets_for_owner(
 /// (one per stolen candidate), so the scan is off the hot path. Short-circuits
 /// on the first match. A socket handed off via `controlling_process/2` is
 /// attributed to its NEW owner, so the pin follows the live controlling process.
-pub fn any_socket_owned_by(owner: &dreamvm_term::Pid) -> bool {
-    let owns_socket = socket_table()
+pub fn any_socket_owned_by(registry: &TcpRegistry, owner: &dreamvm_term::Pid) -> bool {
+    let owns_socket = registry
+        .sockets
         .lock()
-        .expect("socket table poisoned")
+        .expect("TCP socket registry poisoned")
         .values()
         .any(|res| {
             res.with_value(|ss| ss.owner().as_ref() == Some(owner))
@@ -2344,9 +2389,10 @@ pub fn any_socket_owned_by(owner: &dreamvm_term::Pid) -> bool {
     if owns_socket {
         return true;
     }
-    listener_table()
+    registry
+        .listeners
         .lock()
-        .expect("listener table poisoned")
+        .expect("TCP listener registry poisoned")
         .values()
         .any(|res| {
             res.with_value(|ls| ls.owner().as_ref() == Some(owner))
@@ -2355,15 +2401,15 @@ pub fn any_socket_owned_by(owner: &dreamvm_term::Pid) -> bool {
 }
 
 /// Test-support: bind a fresh listener on an ephemeral loopback port and
-/// register it in the live `LISTENER_TABLE` owned by `owner`, returning the
-/// listener resource `Term`. The cross-crate analogue of the in-module
+/// register it in `registry` under `owner`, returning the listener resource
+/// `Term`. The cross-crate analogue of the in-module
 /// `register_listener_owned` test helper, exposed so the `dreamvm-sched`
 /// migration-pin integration test (K-A chunk 5h) can seed a real socket-holder
 /// against the production resource table. NOT a production API -- it exists only
 /// to make the socket-holder pin testable end-to-end through the real registry
 /// rather than a mock.
 #[doc(hidden)]
-pub fn test_register_listener_owned(owner: dreamvm_term::Pid) -> Term {
+pub fn test_register_listener_owned(registry: &TcpRegistry, owner: dreamvm_term::Pid) -> Term {
     let listener = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -2382,26 +2428,21 @@ pub fn test_register_listener_owned(owner: dreamvm_term::Pid) -> Term {
         crate::resource::SoftOpts::default(),
         Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
     ));
-    let (_key, rref) = register_listener(state);
+    let (_key, rref) = register_listener_on(registry, state);
     Term::resource(rref)
 }
 
 /// Test-support companion to [`test_register_listener_owned`]: close and remove
-/// the listener resource `term` from the live `LISTENER_TABLE`. The process-
-/// global table outlives a single test in a multi-test binary, so a test that
-/// seeds a listener must tear it down to keep sibling tests' owner scans clean.
+/// the listener resource `term` from `registry`. A test that seeds a listener
+/// must tear it down so its owner scans remain local and deterministic.
 /// `#[doc(hidden)]`, not a production API.
 #[doc(hidden)]
-pub fn test_close_listener(term: &Term) {
+pub fn test_close_listener(registry: &TcpRegistry, term: &Term) {
     let ReprView::Resource(rref) = term.view() else {
         return;
     };
     let key = rref.as_ptr() as usize;
-    if let Some(res) = listener_table()
-        .lock()
-        .expect("listener table poisoned")
-        .remove(&key)
-    {
+    if let Some(res) = registry.remove_listener(key) {
         let cell = res.with_value(|ls| ls.clone_inner()).ok();
         if let Some(cell) = cell {
             listener_close(&cell);
@@ -4549,16 +4590,11 @@ fn sockaddr_to_term(addr: SocketAddr) -> Term {
 mod tests {
     //! Integration tests for `dreamvm-bif-inet`.
     //!
-    //! ## Thread-local resource table and test design
+    //! ## Registry and runtime test design
     //!
-    //! `SOCKET_TABLE` and `LISTENER_TABLE` are thread-local. All resource
-    //! registrations (listen, accept, connect) and BIF calls (send, recv,
-    //! close) must happen on the same OS thread.
-    //!
-    //! Tests that need a connected pair (client + server) use a raw tokio
-    //! `TcpStream::connect` in a separate thread, send the stream back to the
-    //! test thread via a `std::sync::mpsc` channel, and register it locally
-    //! with `register_socket`. This keeps all registrations on the test thread.
+    //! Direct BIF tests use a per-thread standalone `TcpRegistry`. Isolation
+    //! tests install explicit registries, and worker-boundary tests verify that
+    //! accept/connect tasks register through captured VM handles.
     //!
     //! Runtimes are created with `Runtime::new()` (multi-thread) stored in a
     //! `OnceLock` so all tests in the same process share one runtime. The
@@ -4719,7 +4755,7 @@ mod tests {
 
     /// Connect to `port` via a stdlib `TcpStream` on a background thread;
     /// deliver the stream to the calling thread via a channel; convert it to a
-    /// tokio `TcpStream` and register it in the calling thread's `SOCKET_TABLE`.
+    /// tokio `TcpStream` and register it in the current test registry.
     ///
     /// Using `std::net::TcpStream` (blocking connect) avoids tying the stream
     /// to a background thread's tokio runtime. The test thread's shared runtime
@@ -4839,7 +4875,7 @@ mod tests {
         let port = expect_ok_int(port_result) as u16;
 
         // 3. Connect from a background thread; the stream comes back to this
-        //    thread so it is registered in this thread's SOCKET_TABLE.
+        //    thread so it is registered in this test's TCP registry.
         let client_rref_t = raw_connect_and_register(port);
 
         // 4. Accept the connection on this thread.
@@ -5162,7 +5198,7 @@ mod tests {
 
     /// Connect a real socket pair and return the server-side resource term plus
     /// the listener term (caller closes both). The returned socket lives in the
-    /// thread-local `SOCKET_TABLE` with a real fd, so fd-level options apply.
+    /// current test registry with a real fd, so fd-level options apply.
     fn connected_server_socket() -> (Term, Term) {
         let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
         let listener_rref_t = rref_term(&listen_result);
@@ -7249,10 +7285,7 @@ mod tests {
             ReprView::Resource(r) => r.as_ptr() as usize,
             _ => unreachable!(),
         };
-        let removed = socket_table()
-            .lock()
-            .expect("socket table poisoned")
-            .remove(&server_key);
+        let removed = current_or_standalone_tcp_registry().remove_socket(server_key);
         // Dropping `removed` here drops the last clone -> halves drop -> fd close.
         drop(removed);
         drop(server);
@@ -7495,7 +7528,7 @@ mod tests {
 
     /// Bind a fresh listener on an ephemeral port and register it owned by
     /// `owner`. Returns the listener resource term and its bound port. Uses the
-    /// real `register_listener` path, so the entry lands in `LISTENER_TABLE`
+    /// real `register_listener` path, so the entry lands in the current registry
     /// exactly as production does.
     fn register_listener_owned(owner: dreamvm_term::Pid) -> (Term, u16) {
         let listener = rt()
@@ -7514,28 +7547,22 @@ mod tests {
         (Term::resource(rref), port)
     }
 
-    /// Is the listener handle still present in `LISTENER_TABLE`?
+    /// Is the listener handle still present in the current registry?
     fn listener_in_table(listener_term: &Term) -> bool {
         let ReprView::Resource(rref) = listener_term.view() else {
             panic!("expected resource term");
         };
         let key = rref.as_ptr() as usize;
-        listener_table()
-            .lock()
-            .expect("listener table poisoned")
-            .contains_key(&key)
+        current_or_standalone_tcp_registry().listener(key).is_some()
     }
 
-    /// Is the socket handle still present in `SOCKET_TABLE`?
+    /// Is the socket handle still present in the current registry?
     fn socket_in_table(socket_term: &Term) -> bool {
         let ReprView::Resource(rref) = socket_term.view() else {
             panic!("expected resource term");
         };
         let key = rref.as_ptr() as usize;
-        socket_table()
-            .lock()
-            .expect("socket table poisoned")
-            .contains_key(&key)
+        current_or_standalone_tcp_registry().socket(key).is_some()
     }
 
     /// A bound port is re-bindable iff its fd was actually closed. This is the
@@ -7563,7 +7590,8 @@ mod tests {
 
         // The worker dies without gen_tcp:close/1 -- the scheduler's exit path
         // calls this sweep.
-        let closed = close_owned_sockets_for_owner(&pid_of(&worker), rt.handle());
+        let registry = current_or_standalone_tcp_registry();
+        let closed = close_owned_sockets_for_owner(&registry, &pid_of(&worker), rt.handle());
 
         assert_eq!(closed, 1, "exactly the worker's listener was closed");
         assert!(
@@ -7599,7 +7627,8 @@ mod tests {
         );
         assert!(socket_in_table(&server), "socket must be registered");
 
-        let closed = close_owned_sockets_for_owner(&pid_of(&worker), rt.handle());
+        let registry = current_or_standalone_tcp_registry();
+        let closed = close_owned_sockets_for_owner(&registry, &pid_of(&worker), rt.handle());
 
         assert_eq!(closed, 1, "exactly the worker's socket was closed");
         assert!(
@@ -7623,7 +7652,8 @@ mod tests {
         let (dying_listener, dying_port) = register_listener_owned(pid_of(&dying));
         let (survivor_listener, survivor_port) = register_listener_owned(pid_of(&survivor));
 
-        let closed = close_owned_sockets_for_owner(&pid_of(&dying), rt.handle());
+        let registry = current_or_standalone_tcp_registry();
+        let closed = close_owned_sockets_for_owner(&registry, &pid_of(&dying), rt.handle());
 
         assert_eq!(closed, 1, "only the dying pid's listener was closed");
         assert!(
@@ -7667,8 +7697,118 @@ mod tests {
         assert!(port_is_rebindable(port), "close/1 freed the fd");
 
         // The later owner-EOL sweep is a clean no-op.
-        let closed = close_owned_sockets_for_owner(&pid_of(&worker), rt.handle());
+        let registry = current_or_standalone_tcp_registry();
+        let closed = close_owned_sockets_for_owner(&registry, &pid_of(&worker), rt.handle());
         assert_eq!(closed, 0, "nothing left to close after explicit close/1");
+    }
+
+    #[test]
+    fn two_vm_tcp_registries_isolate_live_resources_and_recreation() {
+        let rt = rt();
+        let _enter = rt.enter();
+        let vm_a = Arc::new(TcpRegistry::new());
+        let vm_b = Arc::new(TcpRegistry::new());
+        let owner = pid_of(&pid_term(1));
+
+        set_current_tcp_registry(Arc::clone(&vm_a));
+        let listener_a = test_register_listener_owned(&vm_a, owner.clone());
+        let port_a = expect_ok_int(bif_port_1_inner(listener_a).expect("VM A port")) as u16;
+        let socket_a = raw_connect_and_register(port_a);
+        let ref_a = match socket_a.view() {
+            ReprView::Resource(resource) => resource.clone(),
+            _ => panic!("VM A socket must be a resource"),
+        };
+        lookup_socket(&ref_a)
+            .expect("VM A socket registered")
+            .with_value(|socket| socket.set_owner(owner.clone()))
+            .expect("typed VM A socket");
+
+        set_current_tcp_registry(Arc::clone(&vm_b));
+        assert!(
+            lookup_socket(&ref_a).is_none(),
+            "VM B must not resolve VM A's socket"
+        );
+        let listener_b = test_register_listener_owned(&vm_b, owner.clone());
+        let port_b = expect_ok_int(bif_port_1_inner(listener_b).expect("VM B port")) as u16;
+        let socket_b = raw_connect_and_register(port_b);
+        let ref_b = match socket_b.view() {
+            ReprView::Resource(resource) => resource.clone(),
+            _ => panic!("VM B socket must be a resource"),
+        };
+        lookup_socket(&ref_b)
+            .expect("VM B socket registered")
+            .with_value(|socket| socket.set_owner(owner.clone()))
+            .expect("typed VM B socket");
+
+        set_current_tcp_registry(Arc::clone(&vm_a));
+        assert!(lookup_socket(&ref_a).is_some());
+        assert!(lookup_socket(&ref_b).is_none());
+        assert_eq!(close_owned_sockets_for_owner(&vm_a, &owner, rt.handle()), 2);
+
+        set_current_tcp_registry(Arc::clone(&vm_b));
+        assert!(lookup_socket(&ref_a).is_none());
+        assert!(lookup_socket(&ref_b).is_some());
+
+        clear_current_tcp_registry();
+        drop(vm_a);
+        let recreated_a = Arc::new(TcpRegistry::new());
+        set_current_tcp_registry(recreated_a);
+        assert!(lookup_socket(&ref_a).is_none());
+        assert!(lookup_socket(&ref_b).is_none());
+
+        assert_eq!(close_owned_sockets_for_owner(&vm_b, &owner, rt.handle()), 2);
+        clear_current_tcp_registry();
+    }
+
+    #[test]
+    fn connect_completion_registers_through_its_captured_vm_registry() {
+        let rt = rt();
+        let _enter = rt.enter();
+        let vm_a = Arc::new(TcpRegistry::new());
+        let vm_b = Arc::new(TcpRegistry::new());
+        set_current_tcp_registry(Arc::clone(&vm_a));
+
+        let listener =
+            std::net::TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+                .expect("bind peer listener");
+        let port = listener.local_addr().expect("peer address").port();
+        let accept = std::thread::spawn(move || listener.accept().expect("accept peer").0);
+        let client =
+            std::net::TcpStream::connect(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))
+                .expect("connect peer");
+        let peer = accept.join().expect("peer thread");
+        client.set_nonblocking(true).expect("nonblocking client");
+        let stream = tokio::net::TcpStream::from_std(client).expect("tokio client");
+        let registry = Arc::clone(&vm_a);
+
+        clear_current_tcp_registry();
+        let connected = rt.block_on(async move {
+            tokio::spawn(async move {
+                tokio::task::yield_now().await;
+                let state = SocketState::new(
+                    stream,
+                    None,
+                    Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+                );
+                register_and_arm_connected_socket(&registry, state, None, ActiveMode::Passive)
+            })
+            .await
+            .expect("connect completion task")
+        });
+        let connected = rref_term(&connected);
+        let connected_ref = match connected.view() {
+            ReprView::Resource(resource) => resource.clone(),
+            _ => panic!("connected socket must be a resource"),
+        };
+
+        set_current_tcp_registry(vm_b);
+        assert!(lookup_socket(&connected_ref).is_none());
+        set_current_tcp_registry(vm_a);
+        assert!(lookup_socket(&connected_ref).is_some());
+
+        let _ = bif_close_1_inner(connected);
+        drop(peer);
+        clear_current_tcp_registry();
     }
 
     // -----------------------------------------------------------------------
@@ -8576,6 +8716,67 @@ mod tests {
         }
 
         let _ = bif_close_1_inner(lrref);
+    }
+
+    #[test]
+    fn async_accept_registers_through_its_captured_vm_registry() {
+        use dreamvm_resources::async_bif;
+
+        let rt = rt();
+        let _enter = rt.enter();
+        let vm_a = Arc::new(TcpRegistry::new());
+        let vm_b = Arc::new(TcpRegistry::new());
+        set_current_tcp_registry(Arc::clone(&vm_a));
+
+        let listen = bif_listen_2_inner(int(0), nil()).expect("VM A listen");
+        let listener = rref_term(&listen);
+        let port = expect_ok_int(bif_port_1_inner(listener.clone()).expect("VM A port")) as u16;
+        let caller = pid_of(&pid_term(77881));
+        async_bif::set_current_pid(caller.clone());
+        bif_prim_inet_async_accept_2_inner(listener.clone(), int(5000)).expect("VM A async accept");
+        async_bif::clear_current_pid();
+
+        // The accept task is now off-thread. Switching scheduler context must
+        // not redirect its eventual registration into VM B.
+        set_current_tcp_registry(Arc::clone(&vm_b));
+        let client =
+            std::net::TcpStream::connect(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))
+                .expect("connect to VM A listener");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let completion = loop {
+            if let Some(completion) = drain_own(&caller).into_iter().next() {
+                break completion;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "accept completion timed out"
+            );
+            rt.block_on(tokio::time::sleep(std::time::Duration::from_millis(10)));
+        };
+        let accepted = match completion.msg.view() {
+            ReprView::Tuple(message) if message.len() == 4 => match message[3].view() {
+                ReprView::Tuple(result) if result.len() == 2 => result[1].clone(),
+                _ => panic!("accept result must be {{ok, Socket}}"),
+            },
+            _ => panic!("completion must be an inet_async tuple"),
+        };
+        let accepted_ref = match accepted.view() {
+            ReprView::Resource(resource) => resource.clone(),
+            _ => panic!("accepted socket must be a resource"),
+        };
+
+        assert!(
+            lookup_socket(&accepted_ref).is_none(),
+            "VM B must not receive VM A's off-thread registration"
+        );
+        set_current_tcp_registry(Arc::clone(&vm_a));
+        assert!(lookup_socket(&accepted_ref).is_some());
+
+        drop(client);
+        let _ = bif_close_1_inner(accepted);
+        let _ = bif_close_1_inner(listener);
+        clear_current_tcp_registry();
     }
 
     /// Two listeners' delivered `{inet_async, L, Ref, {ok, Socket}}` messages

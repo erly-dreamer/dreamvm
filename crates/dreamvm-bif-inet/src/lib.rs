@@ -102,6 +102,7 @@ pub use resource::{ListenerState, SocketState};
 // Owner-EOL cleanup: closes sockets/listeners owned by an exiting process.
 // Called from the scheduler's process-exit path.
 pub use tcp::close_owned_sockets_for_owner;
+pub use tcp::{TcpRegistry, clear_current_tcp_registry, set_current_tcp_registry};
 // Socket-holder migration pin (K-A chunk 5h): true iff the pid owns any live
 // TCP socket/listener resource. The scheduler's migration-grant predicate
 // consults this to keep a serving-I/O process pinned to its home scheduler
