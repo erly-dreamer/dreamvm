@@ -9,12 +9,15 @@
 //! child-spec list; an embedder (`14`, E7 rung 1) has no Elixir side to author
 //! on. This module is that authoring surface for Rust.
 //!
-//! [`SupervisorSpec`] is a builder carrying OTP-faithful sup flags (strategy,
-//! intensity, `auto_shutdown`) and a list of [`Child`]ren. A child is one of
-//! three kinds mixed freely in one tree:
+//! [`SupervisorSpec`] is a builder carrying OTP supervisor flags (strategy,
+//! intensity, `auto_shutdown`) and a list of [`Child`]ren. Applications start
+//! it through [`Node::spawn_supervisor`](crate::Node::spawn_supervisor). A child
+//! is one of four kinds mixed freely in one tree:
 //!
 //! - a **native** Rust `gen_server` ([`Child::gen_server`], over C1's
 //!   [`spawn_gen_server`]);
+//! - a restartable async, thread, or fiber [`ProcessSpec`] factory
+//!   ([`Child::process`]);
 //! - a **nested** Rust-defined supervisor ([`Child::supervisor`], a whole
 //!   `SupervisorSpec` subtree);
 //! - a **BEAM `{M, F, A}`** child ([`Child::beam`]) -- authorable today but not
@@ -28,13 +31,12 @@
 //! machinery. Values and semantics are OTP's, cited against
 //! `stdlib/src/supervisor.erl` per knob.
 //!
-//! # Runtime-agnostic tree, runtime-bound start
+//! # Runtime-agnostic tree
 //!
-//! The tree definition holds no tokio [`Handle`]: native child factories and
-//! nested subtrees are lowered against the runtime supplied at
-//! [`SupervisorSpec::start`] time. So the same [`SupervisorSpec`] value can be
-//! authored once (e.g. in a `const`-shaped fn) and started on whatever runtime
-//! the embedder brings up.
+//! The tree definition holds no Tokio [`Handle`]. `Node::spawn_supervisor`
+//! binds native child factories and nested subtrees to that VM's runtime and
+//! thread-process pool. Runtime hosts that already own a scheduler may use
+//! [`SupervisorSpec::start`] directly.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -49,7 +51,14 @@ use erly_symbols::{Atom, Pid as ErlPid};
 use tokio::runtime::Handle;
 
 use crate::gen_server_host::spawn_gen_server;
-use crate::gen_supervisor_host::{ChildFactory, SupervisedChildSpec, spawn_supervisor};
+use crate::gen_supervisor_host::{
+    ChildFactory, StartedChild, SupervisedChildSpec, spawn_supervisor,
+};
+use crate::process_tier::{
+    DEFAULT_THREAD_CEILING, ProcessSpec, SupervisedProcessHome, ThreadTierPool,
+};
+
+type RuntimeChildFactory = Arc<dyn Fn(&Handle, Arc<ThreadTierPool>) -> ChildFactory + Send + Sync>;
 
 /// OTP `?default_flags` restart intensity (`supervisor.erl:444`): at most 1
 /// restart in a 5-second window.
@@ -169,7 +178,7 @@ pub struct BeamMfa {
 enum ChildSource {
     /// A native process: given the runtime handle, yields the restart-safe
     /// [`ChildFactory`] the supervisor calls on every (re)start.
-    Native(Arc<dyn Fn(&Handle) -> ChildFactory + Send + Sync>),
+    Native(RuntimeChildFactory),
     /// A nested Rust-defined supervisor: a whole subtree, re-lowered on each
     /// (re)start of the nested-supervisor child.
     Nested(Box<SupervisorSpec>),
@@ -201,17 +210,17 @@ impl Child {
     /// differ.
     pub fn gen_server<G: GenServer>(name: Atom, init_args: EtfTerm) -> Self {
         let reg_name = name.clone();
-        let start: Arc<dyn Fn(&Handle) -> ChildFactory + Send + Sync> =
-            Arc::new(move |rt: &Handle| {
-                let name = reg_name.clone();
-                let init_args = init_args.clone();
-                let rt = rt.clone();
-                let factory: ChildFactory = Arc::new(move |sched: &mut Scheduler| {
-                    spawn_gen_server::<G>(sched, name.clone(), init_args.clone(), &rt)
-                        .map_err(|e| -> ChildSpawnError { format!("{e}").into() })
-                });
-                factory
+        let start: RuntimeChildFactory = Arc::new(move |rt: &Handle, _thread_pool| {
+            let name = reg_name.clone();
+            let init_args = init_args.clone();
+            let rt = rt.clone();
+            let factory: ChildFactory = Arc::new(move |sched: &mut Scheduler| {
+                spawn_gen_server::<G>(sched, name.clone(), init_args.clone(), &rt)
+                    .map_err(|e| -> ChildSpawnError { format!("{e}").into() })
+                    .map(StartedChild::ready)
             });
+            factory
+        });
         Self {
             spec: default_child_spec(name, ChildType::Worker),
             source: ChildSource::Native(start),
@@ -223,8 +232,29 @@ impl Child {
     /// non-gen_server native process). `id` names the child in the tree.
     /// Defaults to a `worker`.
     pub fn native(id: Atom, factory: ChildFactory) -> Self {
-        let start: Arc<dyn Fn(&Handle) -> ChildFactory + Send + Sync> =
-            Arc::new(move |_rt: &Handle| factory.clone());
+        let start: RuntimeChildFactory =
+            Arc::new(move |_rt: &Handle, _thread_pool| factory.clone());
+        Self {
+            spec: default_child_spec(id, ChildType::Worker),
+            source: ChildSource::Native(start),
+        }
+    }
+
+    /// A restartable async, thread, or fiber process child.
+    ///
+    /// `make_spec` is called for the initial start and every restart. It must
+    /// return a fresh [`ProcessSpec`], which lets each instance own its
+    /// `FnOnce` body while the supervisor retains a reusable factory. The
+    /// child id is independent of the process's registered name.
+    pub fn process<H, F>(id: Atom, make_spec: F) -> Self
+    where
+        H: SupervisedProcessHome,
+        F: Fn() -> ProcessSpec<H> + Send + Sync + 'static,
+    {
+        let make_spec: Arc<dyn Fn() -> ProcessSpec<H> + Send + Sync> = Arc::new(make_spec);
+        let start: RuntimeChildFactory = Arc::new(move |_runtime, thread_pool| {
+            H::supervised_factory(Arc::clone(&make_spec), thread_pool)
+        });
         Self {
             spec: default_child_spec(id, ChildType::Worker),
             source: ChildSource::Native(start),
@@ -304,8 +334,8 @@ impl Child {
     }
 }
 
-/// A Rust-side OTP supervision tree, built fluently and lowered onto C1's
-/// [`spawn_supervisor`] machinery by [`SupervisorSpec::start`].
+/// A Rust-side OTP supervision tree, built fluently and started through
+/// [`Node::spawn_supervisor`](crate::Node::spawn_supervisor).
 ///
 /// Cloneable: a nested-supervisor child holds a `SupervisorSpec` that is
 /// re-lowered on each (re)start of that child.
@@ -440,8 +470,17 @@ impl SupervisorSpec {
     /// [`spawn_supervisor`], children start asynchronously via the drive task;
     /// a caller polling the scheduler drives the initial spawns.
     pub fn start(self, sched: &mut Scheduler, runtime: &Handle) -> Result<ErlPid, SpecError> {
+        self.start_with_thread_pool(sched, runtime, ThreadTierPool::new(DEFAULT_THREAD_CEILING))
+    }
+
+    pub(crate) fn start_with_thread_pool(
+        self,
+        sched: &mut Scheduler,
+        runtime: &Handle,
+        thread_pool: Arc<ThreadTierPool>,
+    ) -> Result<ErlPid, SpecError> {
         self.validate()?;
-        let children = self.lower_children(runtime);
+        let children = self.lower_children(runtime, thread_pool);
         spawn_supervisor(
             sched,
             self.name.clone(),
@@ -461,12 +500,16 @@ impl SupervisorSpec {
     /// Infallible: [`validate`](Self::validate) has already rejected the
     /// unsupported arms, so BEAM children never reach here (the defensive arm
     /// in [`ChildSource::lower`] guards a logic drift without panicking).
-    fn lower_children(&self, runtime: &Handle) -> Vec<SupervisedChildSpec> {
+    fn lower_children(
+        &self,
+        runtime: &Handle,
+        thread_pool: Arc<ThreadTierPool>,
+    ) -> Vec<SupervisedChildSpec> {
         self.children
             .iter()
             .map(|child| SupervisedChildSpec {
                 spec: child.spec.clone(),
-                factory: child.source.lower(runtime),
+                factory: child.source.lower(runtime, Arc::clone(&thread_pool)),
             })
             .collect()
     }
@@ -475,10 +518,12 @@ impl SupervisorSpec {
 impl ChildSource {
     /// Bind this source to `runtime`, yielding the [`ChildFactory`] the
     /// supervisor calls on every (re)start.
-    fn lower(&self, runtime: &Handle) -> ChildFactory {
+    fn lower(&self, runtime: &Handle, thread_pool: Arc<ThreadTierPool>) -> ChildFactory {
         match self {
-            ChildSource::Native(start) => start(runtime),
-            ChildSource::Nested(sub) => nested_factory((**sub).clone(), runtime.clone()),
+            ChildSource::Native(start) => start(runtime, thread_pool),
+            ChildSource::Nested(sub) => {
+                nested_factory((**sub).clone(), runtime.clone(), thread_pool)
+            }
             // Unreachable in a started tree (`validate` rejects BEAM children).
             // Kept as a typed start failure -- never a panic on a library path.
             ChildSource::Beam(mfa) => beam_stub_factory(mfa.clone()),
@@ -489,9 +534,13 @@ impl ChildSource {
 /// The [`ChildFactory`] for a nested supervisor: re-lower the subtree and spawn
 /// it. Called on the scheduler thread on each (re)start of the nested-supervisor
 /// child, minting a fresh nested supervisor pid.
-fn nested_factory(spec: SupervisorSpec, runtime: Handle) -> ChildFactory {
+fn nested_factory(
+    spec: SupervisorSpec,
+    runtime: Handle,
+    thread_pool: Arc<ThreadTierPool>,
+) -> ChildFactory {
     Arc::new(move |sched: &mut Scheduler| {
-        let children = spec.lower_children(&runtime);
+        let children = spec.lower_children(&runtime, Arc::clone(&thread_pool));
         spawn_supervisor(
             sched,
             spec.name.clone(),
@@ -503,6 +552,7 @@ fn nested_factory(spec: SupervisorSpec, runtime: Handle) -> ChildFactory {
             &runtime,
         )
         .map_err(|e| -> ChildSpawnError { format!("nested supervisor start failed: {e:?}").into() })
+        .map(StartedChild::ready)
     })
 }
 

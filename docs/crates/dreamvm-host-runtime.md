@@ -149,8 +149,11 @@ escalation, restart intensity, and `auto_shutdown`.
 
 `SupervisorSpec` and `Child` provide the Rust authoring layer. They apply OTP
 defaults, validate duplicate ids and invalid significant-child combinations,
-and lower native gen_servers and nested supervisors to the same runtime
-machinery.
+and lower native gen_servers, process-home factories, and nested supervisors to
+the same runtime machinery. Applications call `Node::spawn_supervisor`; it
+returns a VM-scoped `ProcessHandle` and keeps scheduler and Tokio handles behind
+the facade. `Child::process` calls its factory for every start so each async,
+thread, or fiber instance receives a fresh `ProcessSpec` and `FnOnce` body.
 
 ### Native child registration
 

@@ -149,7 +149,7 @@ pub use typed_gen_server::{
 // v0.8 C1 (supervisor half): run an OTP supervisor tree over Rust gen_server
 // services via the scheduler child-spawn seam.
 pub use gen_supervisor_host::{
-    ChildFactory, SupervisedChildSpec, SupervisedSupervisor, spawn_supervisor,
+    ChildFactory, StartedChild, SupervisedChildSpec, SupervisedSupervisor, spawn_supervisor,
 };
 // v0.8 C1b: supervision-tree authoring sugar over the C1 machinery. The
 // `SupervisorSpec` builder + `Child` kinds, plus the OTP spec vocabulary
@@ -188,8 +188,8 @@ pub use node::{
 // v0.8 D1/D2: the async + thread process tiers (Home 3 / Home 4). A native
 // closure that IS a pid, waiting on its mailbox off the VM's suspend seam.
 pub use process_tier::{
-    AsyncCtx, DEFAULT_THREAD_CEILING, ExitReasonExt, ProcessSpec, RecvTimeout, ThreadCtx,
-    ThreadTierPool,
+    AsyncCtx, DEFAULT_THREAD_CEILING, ExitReasonExt, ProcessSpec, RecvTimeout,
+    SupervisedProcessHome, ThreadCtx, ThreadTierPool,
 };
 // Re-export the process `ExitReason` a tier body returns (`Result<(), ExitReason>`),
 // so authors reach it (and `ExitReasonExt`'s ergonomic constructors) from here.

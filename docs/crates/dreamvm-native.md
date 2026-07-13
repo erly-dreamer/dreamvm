@@ -30,8 +30,9 @@ through `dreamvm_native::prelude::*`:
   VM-scoped `ProcessHandle`, host-side `NodeDest` / `IntoNodeDest`,
   `TypedGenServer`, `calls!`, `HandleCall`, `TypedCallReply`, and
   `TypedAction`, plus the async, fiber, and bounded-thread process APIs.
-  Scheduler-level gen_server and supervisor integration is available through
-  the explicit `dreamvm_native::host` namespace, not the prelude.
+  `SupervisorSpec` / `Child` and `Node::spawn_supervisor` supervise those
+  services without exposing the scheduler. Lower-level host integration stays
+  in the explicit `dreamvm_native::host` namespace.
 - **resources** (via `dreamvm-nif`'s re-exports): `Resource`, the
   `#[resource]` attribute macro, `OnOwnerDown`.
 

@@ -159,12 +159,31 @@ in `01-tiers.md`): `init` failure semantics, `terminate` on shutdown
 with the BrutalKill/Timeout/Infinity ladder, `handle_sys` so `:sys`
 tooling works.
 
-**Rust as supervisor:** v0.8 ships Rust processes as *children* of BEAM
-supervisors and, through the erly supervisor-host core, supervision
-*of* Rust service trees where the whole subtree is Rust. A Rust process
-supervising arbitrary BEAM children is not a v0.8 surface (the erly
-core makes it reachable later without new seam capability; trigger: a
-real consumer).
+**Rust as supervisor:** build a `SupervisorSpec`, add gen-server children or
+restartable process-home children with `Child::process`, and start it through
+`Node::spawn_supervisor`. The returned `ProcessHandle` belongs to the same VM as
+the `Node`. A process-home child is a factory, not a single `ProcessSpec`,
+because every restart needs a fresh `FnOnce` body:
+
+```rust
+let worker = Child::process(worker_id, move || {
+    ProcessSpec::thread(worker_name.clone(), move |mut ctx| {
+        // ... blocking receive loop ...
+        Ok(())
+    })
+})
+.restart(RestartType::Transient);
+
+let supervisor = node.spawn_supervisor(
+    SupervisorSpec::new(RestartStrategy::OneForOne).child(worker),
+)?;
+```
+
+Process-home init acknowledgements are awaited by the supervisor task, not by
+the scheduler thread. Thread children share the `DreamConfig::thread_ceiling`
+configured for their `Node`. Rust-authored supervisors do not require an OTP
+code path. Supervising arbitrary BEAM `{M, F, A}` children is not yet exposed;
+the erly core makes that reachable later without a second supervisor engine.
 
 ## Restart-time state (the code_change question)
 

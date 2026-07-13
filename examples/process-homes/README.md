@@ -3,7 +3,7 @@
 This example runs one small job through DREAM's three bare Rust process homes:
 
 - a thread process owns a blocking operation, replies, and then exits with a
-  shutdown reason;
+  failure reason; its Rust-authored supervisor creates a fresh instance;
 - an async process waits for that operation and sends its result onward;
 - a linked fiber waits for the result with straight-line, blocking-looking code
   and observes the worker's exit while the scheduler continues running other
@@ -29,6 +29,7 @@ job result: 42
 runtime: minimal
 thread overflow: rejected
 worker exit: observed
+worker restart: observed
 shutdown: Drained
 ```
 
@@ -37,6 +38,27 @@ The checked test makes the same assertions:
 ```console
 cargo test --manifest-path examples/process-homes/Cargo.toml
 ```
+
+The blocking worker is a transient supervisor child:
+
+```rust
+let child = Child::process(atom("blocking_worker"), move || {
+    ProcessSpec::thread(atom("blocking_worker"), move |mut ctx| {
+        // ... receive one job ...
+        Err(ExitReason::stop("job_worker_retired".to_owned()))
+    })
+})
+.restart(RestartType::Transient);
+
+let supervisor = node.spawn_supervisor(
+    SupervisorSpec::new(RestartStrategy::OneForOne).child(child),
+)?;
+```
+
+`Child::process` takes a factory because a `ProcessSpec` owns an `FnOnce` body.
+The factory returns a fresh spec for the initial start and every restart.
+`spawn_supervisor` returns a VM-scoped `ProcessHandle`; applications never need
+the scheduler or the Tokio handle that drives the supervisor internally.
 
 Tokio remains the engine beneath `ProcessSpec::async_task`; DREAM does not
 replace it. DREAM adds the process policy this example would otherwise assemble
@@ -56,13 +78,8 @@ These are observations from an x86-64 Linux release build, not performance
 gates. Re-run them on the target system before making deployment decisions.
 
 - `cargo build --release --frozen --manifest-path
-  examples/process-homes/Cargo.toml` produced a 29,470,992-byte executable
-  (28.1 MiB).
-- Five instrumented runs measured 4.7-8.3 ms from entering `run_job` through
-  `Dream::start` and all three process init handshakes (6.8 ms median).
-- Three `/proc/<pid>/status` samples taken after those handshakes and before
-  starting the job reported 15.6-15.8 MiB resident, including 2.7 MiB anonymous
-  memory. File-backed executable pages account for the remainder.
+  examples/process-homes/Cargo.toml` produced a 29,792,088-byte executable
+  (28.4 MiB).
 
 The checked dependency graph rejects `dreamvm-cli`, `embedded-otp`, and
 `embedded-elixir`. The runtime check independently calls `lists:reverse/1` and

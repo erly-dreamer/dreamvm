@@ -44,7 +44,7 @@ additive). Erlang-visible names are `dreamvm*` by the naming law.
 | `dreamvm:spawn_native/3` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_dist:connect_node/1` | `internal` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface -- `dreamvm-native` (128 items, 10 modules)
+## The Rust SDK surface -- `dreamvm-native` (137 items, 10 modules)
 
 `dreamvm-native` assembles its author surface from re-exports, so the
 crate an item comes FROM is the subsystem that owns it. Doc-hidden
@@ -52,7 +52,7 @@ macro plumbing is not part of this inventory.
 
 **The prelude is exactly the union of the non-internal modules -- a checked
 law, not a convention.** `use dreamvm_native::prelude::*` names the
-94 ordinary author items below. Internal modules remain available
+103 ordinary author items below. Internal modules remain available
 through explicit imports. `cargo xtask surface-inventory` fails if either set
 drifts.
 
@@ -116,13 +116,16 @@ drifts.
 | `RuntimeProfile` | `dreamvm-host-runtime` |
 | `ShutdownOutcome` | `dreamvm-host-runtime` |
 
-### `dreamvm_native::process` -- tier `experimental` (38 items)
+### `dreamvm_native::process` -- tier `experimental` (47 items)
 
 | Item | Owning subsystem |
 | --- | --- |
 | `AsyncCtx` | `dreamvm-host-runtime` |
 | `Atom` | `erly-symbols` |
+| `AutoShutdown` | `dreamvm-host-runtime` |
 | `CallError` | `dreamvm-host-runtime` |
+| `Child` | `dreamvm-host-runtime` |
+| `ChildType` | `dreamvm-host-runtime` |
 | `Deadline` | `dreamvm-fiber` |
 | `EtfTerm` | `erly-etf` |
 | `EvalDispatchError` | `dreamvm-host-runtime` |
@@ -135,6 +138,7 @@ drifts.
 | `FiberUnroutableDest` | `dreamvm-fiber` |
 | `HandleCall` | `dreamvm-host-runtime` |
 | `IntoNodeDest` | `dreamvm-host-runtime` |
+| `Modules` | `dreamvm-host-runtime` |
 | `NativeFiber` | `dreamvm-host-runtime` |
 | `NoMessage` | `dreamvm-host-runtime` |
 | `Node` | `dreamvm-host-runtime` |
@@ -148,9 +152,14 @@ drifts.
 | `RecvTimeout` | `dreamvm-host-runtime` |
 | `Ref` | `erly-symbols` |
 | `ResolveError` | `dreamvm-host-runtime` |
+| `RestartStrategy` | `dreamvm-host-runtime` |
+| `RestartType` | `dreamvm-host-runtime` |
 | `SendError` | `dreamvm-host-runtime` |
+| `Shutdown` | `dreamvm-host-runtime` |
 | `SpawnError` | `dreamvm-host-runtime` |
 | `SpawnProcessError` | `dreamvm-host-runtime` |
+| `SpecError` | `dreamvm-host-runtime` |
+| `SupervisorSpec` | `dreamvm-host-runtime` |
 | `ThreadCtx` | `dreamvm-host-runtime` |
 | `TypedAction` | `dreamvm-host-runtime` |
 | `TypedCallReply` | `dreamvm-host-runtime` |

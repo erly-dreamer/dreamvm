@@ -49,6 +49,7 @@ use crate::process_tier::{
     thread_spawn_factory,
 };
 use crate::spawn_gen_server;
+use crate::supervisor_spec::{SpecError, SupervisorSpec};
 use crate::typed_gen_server::TypedGenServer;
 
 /// Why an [`Node::eval`] did not produce a decoded value.
@@ -875,6 +876,48 @@ impl Node {
             .recv()
             .map_err(|_| SpawnError::SchedulerGone)?
             .map_err(map_gen_server_spawn_error)?;
+        Ok(self.bind_pid(pid))
+    }
+
+    /// Start a Rust-authored supervision tree in this VM.
+    ///
+    /// The supervisor and every child receive ordinary BEAM pids. A
+    /// [`Child::process`](crate::Child::process) factory creates a fresh
+    /// [`ProcessSpec`] for the initial start and each restart, while thread
+    /// children share this node's configured thread ceiling.
+    ///
+    /// Blocking setup: this parks until the scheduler installs the supervisor.
+    /// Initial children start asynchronously under that supervisor. Call this
+    /// outside a Tokio worker or use `tokio::task::spawn_blocking`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpecError`] when the tree is invalid, its registered name is
+    /// already taken, or the VM stops during the start request.
+    pub fn spawn_supervisor(&self, spec: SupervisorSpec) -> Result<ProcessHandle, SpecError> {
+        spec.validate()?;
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        let thread_pool = Arc::clone(&self.thread_pool);
+        let factory: SpawnChildFactory = Box::new(move |scheduler: &mut Scheduler| {
+            spec.start_with_thread_pool(scheduler, &tokio::runtime::Handle::current(), thread_pool)
+                .map_err(|error| -> ChildSpawnError { Box::new(error) })
+        });
+        self.spawn_child
+            .send(SpawnChildRequest {
+                factory,
+                reply: reply_tx,
+            })
+            .map_err(|_| SpecError::StartFailed {
+                reason: "scheduler is no longer running".to_owned(),
+            })?;
+        let pid = reply_rx
+            .recv()
+            .map_err(|_| SpecError::StartFailed {
+                reason: "scheduler stopped before replying".to_owned(),
+            })?
+            .map_err(|error| SpecError::StartFailed {
+                reason: error.to_string(),
+            })?;
         Ok(self.bind_pid(pid))
     }
 

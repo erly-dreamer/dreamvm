@@ -24,6 +24,7 @@ struct RunReport {
     otp_modules_unavailable: bool,
     thread_overflow_rejected: bool,
     worker_exit_observed: bool,
+    worker_restarted: bool,
     shutdown: ShutdownOutcome,
 }
 
@@ -50,6 +51,7 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
 
     let (fiber_waiting_tx, fiber_waiting_rx) = mpsc::channel();
     let (worker_exit_tx, worker_exit_rx) = mpsc::channel();
+    let (worker_started_tx, worker_started_rx) = mpsc::channel();
     let fiber_node = node.clone();
     let result_board = node.spawn_process(
         ProcessSpec::fiber(atom("result_board"), move |fiber| {
@@ -90,9 +92,15 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
         .init_timeout(Duration::from_secs(1)),
     )?;
 
-    let thread_node = node.clone();
-    let blocking_worker = node.spawn_process(
+    let worker_node = node.clone();
+    let result_board_pid = result_board.pid().clone();
+    let worker_child = Child::process(atom("blocking_worker"), move || {
+        let thread_node = worker_node.clone();
+        let result_board_pid = result_board_pid.clone();
+        let worker_started_tx = worker_started_tx.clone();
         ProcessSpec::thread(atom("blocking_worker"), move |mut ctx| {
+            ctx.ready();
+            worker_started_tx.send(()).ok();
             loop {
                 match ctx.recv::<JobProtocol>() {
                     Some(Delivery::Call {
@@ -105,19 +113,27 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
                         let result = JobResult { value: input * 2 };
                         let _ = from.reply_via(&thread_node, result);
 
-                        // The fault is isolated to this process. Its linked,
-                        // trap-exit peer observes the lifecycle event while the
-                        // coordinator and VM continue running.
-                        return Err(ExitReason::shutdown("job_worker_retired".to_owned()));
+                        // A transient child restarts after this abnormal,
+                        // non-shutdown exit. The linked result board observes
+                        // the same lifecycle event independently.
+                        return Err(ExitReason::stop("job_worker_retired".to_owned()));
                     }
                     Some(_) => {}
                     None => return Ok(()),
                 }
             }
         })
-        .link_to_parent(result_board.pid().clone())
-        .init_timeout(Duration::from_secs(1)),
+        .link_to_parent(result_board_pid)
+        .init_timeout(Duration::from_secs(1))
+    })
+    .restart(RestartType::Transient);
+    let _supervisor = node.spawn_supervisor(
+        SupervisorSpec::new(RestartStrategy::OneForOne)
+            .named(atom("job_supervisor"))
+            .intensity(5, 60)
+            .child(worker_child),
     )?;
+    worker_started_rx.recv_timeout(Duration::from_secs(1))?;
 
     // The worker holds the only thread permit for its lifetime. Admission is
     // immediate and explicit: this second process is rejected, not queued.
@@ -131,7 +147,6 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
     );
 
     let async_node = node.clone();
-    let async_worker = blocking_worker.clone();
     let async_result_board = result_board.clone();
     let coordinator = node.spawn_process(
         ProcessSpec::async_task(atom("coordinator"), move |mut ctx| async move {
@@ -143,8 +158,12 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
                     }) => {
                         // The async home can await another process without
                         // occupying a scheduler thread or an OS worker thread.
-                        let result = async_worker
-                            .call(JobProtocol::Block(input), Duration::from_secs(1))
+                        let result = async_node
+                            .call(
+                                atom("blocking_worker"),
+                                JobProtocol::Block(input),
+                                Duration::from_secs(1),
+                            )
                             .await
                             .map_err(|error| {
                                 ExitReason::shutdown(format!("blocking worker failed: {error}"))
@@ -179,12 +198,20 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
     worker_exit_rx.recv_timeout(Duration::from_secs(1))?;
     assert_eq!(coordinator_result, fiber_result);
 
+    // The supervisor creates a fresh ProcessSpec and a fresh pid after the
+    // first worker exits. A second job resolves the registered name again and
+    // therefore reaches the restarted instance rather than a stale handle.
+    worker_started_rx.recv_timeout(Duration::from_secs(1))?;
+    let restarted_result = coordinator.call_blocking(JobProtocol::Run(input))?;
+    assert_eq!(restarted_result, coordinator_result);
+
     let shutdown = dream.stop();
     Ok(RunReport {
         result: fiber_result,
         otp_modules_unavailable,
         thread_overflow_rejected,
         worker_exit_observed: true,
+        worker_restarted: true,
         shutdown,
     })
 }
@@ -202,6 +229,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     );
     println!("worker exit: observed");
+    println!("worker restart: observed");
     println!("shutdown: {:?}", report.shutdown);
     Ok(())
 }
@@ -219,6 +247,7 @@ mod tests {
                 otp_modules_unavailable: true,
                 thread_overflow_rejected: true,
                 worker_exit_observed: true,
+                worker_restarted: true,
                 shutdown: ShutdownOutcome::Drained,
             }
         );

@@ -27,9 +27,9 @@
 //!   list.
 //! - [`messaging`] provides typed requests, destinations, deliveries, and reply
 //!   capabilities.
-//! - [`process`] provides typed services plus async, scheduler-fiber, and
-//!   bounded OS-thread process homes. Runtime-host integration is under
-//!   [`host`].
+//! - [`process`] provides typed services, supervision, and async,
+//!   scheduler-fiber, and bounded OS-thread process homes. Runtime-host
+//!   integration is under [`host`].
 //! - [`embed`] runs DREAM inside a Rust program.
 //! - [`imports`] calls BEAM functions through typed Rust declarations.
 //! - [`config`] reads BEAM application environment values.
@@ -195,6 +195,16 @@ pub mod process {
     //! passed to [`Node::spawn_process`], which reports a [`SpawnProcessError`]
     //! on init failure, timeout, or a saturated thread pool.
     //!
+    //! ## Supervision
+    //!
+    //! Build a [`SupervisorSpec`] and start it with
+    //! [`Node::spawn_supervisor`]. [`Child::process`] accepts a factory that
+    //! returns a fresh `ProcessSpec` for every restart; this is required because
+    //! each spec owns an `FnOnce` body. Restart strategy, restart type, shutdown
+    //! policy, intensity, and nested supervisors use the ordinary OTP
+    //! supervisor vocabulary. No OTP code path is required for a Rust-only
+    //! tree.
+    //!
     //! ## Typed callbacks (reach for these first)
     //!
     //! Implement [`TypedGenServer`], construct the service as an ordinary Rust
@@ -213,10 +223,11 @@ pub mod process {
     //! [`Atom`], [`NodeName`], [`Pid`], [`Port`], and [`Ref`] are the identity
     //! types the host API speaks.
     pub use dreamvm_host_runtime::{
-        AsyncCtx, CallError, EvalDispatchError, EvalError, ExitReason, ExitReasonExt, HandleCall,
-        IntoNodeDest, NativeFiber, NoMessage, Node, NodeDest, NodeDestError, ProcessHandle,
-        ProcessSpec, RecvTimeout, ResolveError, SendError, SpawnError, SpawnProcessError,
-        ThreadCtx, TypedAction, TypedCallReply, TypedGenServer, calls,
+        AsyncCtx, AutoShutdown, CallError, Child, ChildType, EvalDispatchError, EvalError,
+        ExitReason, ExitReasonExt, HandleCall, IntoNodeDest, Modules, NativeFiber, NoMessage, Node,
+        NodeDest, NodeDestError, ProcessHandle, ProcessSpec, RecvTimeout, ResolveError,
+        RestartStrategy, RestartType, SendError, Shutdown, SpawnError, SpawnProcessError,
+        SpecError, SupervisorSpec, ThreadCtx, TypedAction, TypedCallReply, TypedGenServer, calls,
     };
     pub use dreamvm_host_runtime::{register_native_fiber, register_native_typed_gen_server};
     // The fiber (`sync`) tier's body handle + verbs (v0.8 D3). The fiber's own
@@ -234,9 +245,10 @@ pub mod process {
 pub mod host {
     //! Scheduler-level gen_server and supervisor integration.
     //!
-    //! **Stability: internal.** Most applications should spawn services and
-    //! process tiers through [`Node`](crate::process::Node). This namespace is
-    //! for runtime hosts that own a [`Scheduler`] and Tokio runtime handle.
+    //! **Stability: internal.** Applications should spawn services, process
+    //! tiers, and supervisors through [`Node`](crate::process::Node). This
+    //! namespace is for runtime hosts that own a [`Scheduler`] and Tokio runtime
+    //! handle.
     pub use dreamvm_host_runtime::{
         AutoShutdown, BeamMfa, Child, ChildFactory, ChildType, Hibernate, HibernateAfter, Modules,
         RestartStrategy, RestartType, Shutdown, SpecError, SupervisedChildSpec, SupervisorSpec,
@@ -366,12 +378,14 @@ pub mod prelude {
         Delivery, Dest, DestError, IntoDest, OffHeapTerm, ReplyError, ReplyTo, Request, classify,
     };
     pub use crate::process::{
-        AsyncCtx, Atom, CallError, Deadline, EtfTerm, EvalDispatchError, EvalError, ExitReason,
-        ExitReasonExt, Fiber, FiberCallError, FiberRecvTimeout, FiberUnroutableDest, HandleCall,
-        IntoNodeDest, NativeFiber, NoMessage, Node, NodeDest, NodeDestError, NodeName, Pid, Port,
-        ProcessHandle, ProcessSpec, RecvTimeout, Ref, ResolveError, SendError, SpawnError,
-        SpawnProcessError, ThreadCtx, TypedAction, TypedCallReply, TypedGenServer, calls,
-        register_native_fiber, register_native_typed_gen_server,
+        AsyncCtx, Atom, AutoShutdown, CallError, Child, ChildType, Deadline, EtfTerm,
+        EvalDispatchError, EvalError, ExitReason, ExitReasonExt, Fiber, FiberCallError,
+        FiberRecvTimeout, FiberUnroutableDest, HandleCall, IntoNodeDest, Modules, NativeFiber,
+        NoMessage, Node, NodeDest, NodeDestError, NodeName, Pid, Port, ProcessHandle, ProcessSpec,
+        RecvTimeout, Ref, ResolveError, RestartStrategy, RestartType, SendError, Shutdown,
+        SpawnError, SpawnProcessError, SpecError, SupervisorSpec, ThreadCtx, TypedAction,
+        TypedCallReply, TypedGenServer, calls, register_native_fiber,
+        register_native_typed_gen_server,
     };
     pub use crate::resources::{
         NifResource, OnOwnerDown, Resource, ResourceError, ResourceRef, ResourceState, resource,

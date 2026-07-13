@@ -24,7 +24,9 @@ use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_host_runtime::{ChildFactory, SupervisedChildSpec, spawn_gen_server, spawn_supervisor};
+use dreamvm_host_runtime::{
+    ChildFactory, StartedChild, SupervisedChildSpec, spawn_gen_server, spawn_supervisor,
+};
 use dreamvm_process::{ExitReason, RegName};
 use dreamvm_sched::Scheduler;
 use dreamvm_term::AtomIndex;
@@ -119,6 +121,7 @@ fn one_for_one_supervisor_restarts_a_crashed_child() {
     let factory: ChildFactory = Arc::new(move |sched: &mut Scheduler| {
         spawn_gen_server::<Worker>(sched, atom("worker"), EtfTerm::Nil, &rt_handle)
             .map_err(|e| format!("{e}").into())
+            .map(StartedChild::ready)
     });
 
     let spec = ChildSpec {
@@ -199,6 +202,7 @@ fn supervisor_restarts_the_child_more_than_once() {
     let factory: ChildFactory = Arc::new(move |sched: &mut Scheduler| {
         spawn_gen_server::<Worker>(sched, atom("worker2"), EtfTerm::Nil, &rt_handle)
             .map_err(|e| format!("{e}").into())
+            .map(StartedChild::ready)
     });
     let spec = ChildSpec {
         id: atom("worker2"),
@@ -317,6 +321,7 @@ fn repeated_restart_failure_counts_against_intensity_and_stops_the_supervisor() 
         if attempts_f.fetch_add(1, Ordering::Relaxed) == 0 {
             spawn_gen_server::<Worker>(sched, atom("flaky"), EtfTerm::Nil, &rt_handle)
                 .map_err(|e| format!("{e}").into())
+                .map(StartedChild::ready)
         } else {
             Err("flaky child refuses to restart".into())
         }
@@ -405,6 +410,7 @@ fn a_panicking_child_factory_is_caught_not_a_scheduler_death() {
         if attempts_f.fetch_add(1, Ordering::Relaxed) == 0 {
             spawn_gen_server::<Worker>(sched, atom("panicky"), EtfTerm::Nil, &rt_handle)
                 .map_err(|e| format!("{e}").into())
+                .map(StartedChild::ready)
         } else {
             panic!("child factory boom (must be caught, not fatal)");
         }

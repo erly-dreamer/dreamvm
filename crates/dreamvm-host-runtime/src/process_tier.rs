@@ -65,6 +65,8 @@ use erly_symbols::{Atom, Pid as ErlPid};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use crate::gen_supervisor_host::{ChildFactory, StartedChild};
+
 /// A body's boxed async closure: `FnOnce(AsyncCtx) -> impl Future`.
 pub(crate) type AsyncBody = Box<
     dyn FnOnce(AsyncCtx) -> Pin<Box<dyn Future<Output = Result<(), ExitReason>> + Send>> + Send,
@@ -564,6 +566,116 @@ impl<H> ProcessSpec<H> {
     pub fn init_timeout(mut self, timeout: Duration) -> Self {
         self.init_timeout = Some(timeout);
         self
+    }
+}
+
+mod sealed_supervised_home {
+    pub trait Sealed {}
+
+    impl Sealed for crate::home::AsyncTask {}
+    impl Sealed for crate::home::Thread {}
+    impl Sealed for crate::home::Fiber {}
+}
+
+/// A process home that can create a fresh supervised child from a
+/// restart-safe [`ProcessSpec`] factory.
+///
+/// This trait is sealed. Applications select it by returning one of the three
+/// `ProcessSpec` home types from [`Child::process`](crate::Child::process).
+#[doc(hidden)]
+pub trait SupervisedProcessHome: sealed_supervised_home::Sealed + Sized + 'static {
+    #[doc(hidden)]
+    fn supervised_factory(
+        make_spec: Arc<dyn Fn() -> ProcessSpec<Self> + Send + Sync>,
+        thread_pool: Arc<ThreadTierPool>,
+    ) -> ChildFactory;
+}
+
+impl SupervisedProcessHome for crate::home::AsyncTask {
+    fn supervised_factory(
+        make_spec: Arc<dyn Fn() -> ProcessSpec<Self> + Send + Sync>,
+        _thread_pool: Arc<ThreadTierPool>,
+    ) -> ChildFactory {
+        Arc::new(move |sched| {
+            let ProcessSpec {
+                name,
+                home,
+                link_to_parent,
+                trap_exit,
+                init_timeout,
+            } = make_spec();
+            let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+            let factory = async_spawn_factory(
+                home.body,
+                name,
+                link_to_parent,
+                trap_exit,
+                AckLatch::new(ack_tx),
+            );
+            let pid = factory(sched)?;
+            Ok(StartedChild::initializing(pid, ack_rx, init_timeout))
+        })
+    }
+}
+
+impl SupervisedProcessHome for crate::home::Thread {
+    fn supervised_factory(
+        make_spec: Arc<dyn Fn() -> ProcessSpec<Self> + Send + Sync>,
+        thread_pool: Arc<ThreadTierPool>,
+    ) -> ChildFactory {
+        Arc::new(move |sched| {
+            let permit = thread_pool
+                .try_acquire()
+                .ok_or_else(|| -> ChildSpawnError { "thread process pool is saturated".into() })?;
+            let ProcessSpec {
+                name,
+                home,
+                link_to_parent,
+                trap_exit,
+                init_timeout,
+            } = make_spec();
+            let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+            let factory = thread_spawn_factory(
+                home.body,
+                name,
+                link_to_parent,
+                trap_exit,
+                AckLatch::new(ack_tx),
+                permit,
+            );
+            let pid = factory(sched)?;
+            Ok(StartedChild::initializing(pid, ack_rx, init_timeout))
+        })
+    }
+}
+
+impl SupervisedProcessHome for crate::home::Fiber {
+    fn supervised_factory(
+        make_spec: Arc<dyn Fn() -> ProcessSpec<Self> + Send + Sync>,
+        _thread_pool: Arc<ThreadTierPool>,
+    ) -> ChildFactory {
+        Arc::new(move |sched| {
+            let ProcessSpec {
+                name,
+                home,
+                link_to_parent,
+                trap_exit,
+                init_timeout,
+            } = make_spec();
+            let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+            let factory = sync_spawn_factory(
+                home.body,
+                name,
+                link_to_parent,
+                trap_exit,
+                home.stack_bytes
+                    .unwrap_or(dreamvm_fiber::DEFAULT_STACK_BYTES),
+                AckLatch::new(ack_tx),
+            )
+            .map_err(|error| -> ChildSpawnError { Box::new(error) })?;
+            let pid = factory(sched)?;
+            Ok(StartedChild::initializing(pid, ack_rx, init_timeout))
+        })
     }
 }
 

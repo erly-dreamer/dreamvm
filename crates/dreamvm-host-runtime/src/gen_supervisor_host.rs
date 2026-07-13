@@ -45,12 +45,13 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::mpsc::Sender as StdSender;
+use std::sync::mpsc::{Receiver as StdReceiver, Sender as StdSender};
+use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_etf::dream_to_etf;
 use dreamvm_node_substrate::{DreamSubstrateTx, HostMailbox, HostOp, SubstrateError};
-use dreamvm_process::{PidGenerator, SpawnOpts};
+use dreamvm_process::{ExitReason, PidGenerator, SpawnOpts};
 use dreamvm_rust_process::{RustProcess, spawn_rust_process};
 use dreamvm_sched::{ChildSpawnError, Scheduler, SpawnChildRequest};
 use dreamvm_term::Term as DreamTerm;
@@ -64,8 +65,40 @@ use erly_symbols::{Atom, Pid as ErlPid};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
+use crate::process_tier::InitAck;
+
+/// One child instance created by a [`ChildFactory`].
+///
+/// Most host children finish initialization inside their scheduler-side start
+/// function and use [`Self::ready`]. Process-home children start their body on
+/// a fiber, Tokio task, or OS thread, so they carry an init acknowledgement for
+/// the supervisor drive task to await off the scheduler thread.
+pub struct StartedChild {
+    pid: ErlPid,
+    init: Option<(StdReceiver<InitAck>, Option<Duration>)>,
+}
+
+impl StartedChild {
+    /// A child whose start function has already completed initialization.
+    pub fn ready(pid: ErlPid) -> Self {
+        Self { pid, init: None }
+    }
+
+    pub(crate) fn initializing(
+        pid: ErlPid,
+        init: StdReceiver<InitAck>,
+        timeout: Option<Duration>,
+    ) -> Self {
+        Self {
+            pid,
+            init: Some((init, timeout)),
+        }
+    }
+}
+
 /// A factory that spawns one instance of a supervised child on the scheduler
-/// thread, returning its pid or a **typed** start failure.
+/// thread, returning its pid, optional init acknowledgement, or a typed start
+/// failure.
 ///
 /// Called once per (re)start -- for a gen_server child the body is
 /// `spawn_gen_server::<ChildG>(sched, name, args, &runtime)`. `Fn` (not
@@ -75,7 +108,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 /// OTP's `{error, _}`, which counts against restart intensity and is NOT a crash
 /// -- flows back typed, not as a lossy string.
 pub type ChildFactory =
-    Arc<dyn Fn(&mut Scheduler) -> Result<ErlPid, ChildSpawnError> + Send + Sync>;
+    Arc<dyn Fn(&mut Scheduler) -> Result<StartedChild, ChildSpawnError> + Send + Sync>;
 
 /// A child of a [`spawn_supervisor`] tree: its OTP [`ChildSpec`] metadata plus
 /// the [`ChildFactory`] that (re)starts it.
@@ -229,16 +262,78 @@ fn spawn_child_via_scheduler(
 ) -> Result<ErlPid, ChildSpawnError> {
     let factory = Arc::clone(factory);
     let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
     let request = SpawnChildRequest {
-        factory: Box::new(move |sched| factory(sched)),
+        factory: Box::new(move |sched| {
+            let started = factory(sched)?;
+            let pid = started.pid.clone();
+            started_tx.send(started).map_err(|_| -> ChildSpawnError {
+                "supervisor stopped during child start".into()
+            })?;
+            Ok(pid)
+        }),
         reply: reply_tx,
     };
     if spawn_child_tx.send(request).is_err() {
         return Err("scheduler spawn-child channel closed".into());
     }
+    let pid = reply_rx
+        .recv()
+        .unwrap_or_else(|_| Err("scheduler dropped the spawn-child reply".into()))?;
+    let started = started_rx
+        .recv()
+        .map_err(|_| -> ChildSpawnError { "child start details were dropped".into() })?;
+    let Some((init, timeout)) = started.init else {
+        return Ok(pid);
+    };
+
+    let ack = match timeout {
+        Some(timeout) => init.recv_timeout(timeout).map_err(|error| match error {
+            std::sync::mpsc::RecvTimeoutError::Timeout => {
+                format!("child init timed out after {timeout:?}")
+            }
+            std::sync::mpsc::RecvTimeoutError::Disconnected => {
+                "child init acknowledgement channel closed".to_owned()
+            }
+        }),
+        None => init
+            .recv()
+            .map_err(|_| "child init acknowledgement channel closed".to_owned()),
+    };
+    match ack {
+        Ok(InitAck::Ready) => Ok(pid),
+        Ok(InitAck::Failed(reason)) => {
+            terminate_child_via_scheduler(spawn_child_tx, pid)?;
+            Err(format!("child init failed: {reason:?}").into())
+        }
+        Err(reason) => {
+            terminate_child_via_scheduler(spawn_child_tx, pid)?;
+            Err(reason.into())
+        }
+    }
+}
+
+fn terminate_child_via_scheduler(
+    spawn_child_tx: &StdSender<SpawnChildRequest>,
+    pid: ErlPid,
+) -> Result<(), ChildSpawnError> {
+    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+    let request_pid = pid.clone();
+    spawn_child_tx
+        .send(SpawnChildRequest {
+            factory: Box::new(move |sched| {
+                sched
+                    .process_table_mut()
+                    .exit_process(&request_pid, ExitReason::Kill);
+                Ok(request_pid)
+            }),
+            reply: reply_tx,
+        })
+        .map_err(|_| -> ChildSpawnError { "scheduler closed while stopping child".into() })?;
     reply_rx
         .recv()
-        .unwrap_or_else(|_| Err("scheduler dropped the spawn-child reply".into()))
+        .map_err(|_| -> ChildSpawnError { "scheduler dropped child-stop reply".into() })??;
+    Ok(())
 }
 
 /// Map a typed spawn-seam failure to the core's `ChildStartFailed` (which
