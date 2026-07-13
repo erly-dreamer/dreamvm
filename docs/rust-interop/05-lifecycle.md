@@ -18,6 +18,7 @@ selection and supervision setup, see [Where Rust code runs](01-tiers.md).
 | Typed BEAM import | Declared Rust return type | `ImportError` |
 | `Node::call` | `Request::Reply` | `CallError` |
 | `ProcessSpec` body | `Ok(())` exits `normal` | `Err(ExitReason)` exits the process |
+| `Node::spawn_supervisor` | Settled initial tree | `SpecError::StartFailed` with a typed cause |
 | Typed gen_server callback | `TypedCallReply` or `TypedAction` | Stop action or process panic |
 
 Use the error enum instead of parsing its `Display` text. Public boundary
@@ -192,6 +193,14 @@ factory must return a fresh `ProcessSpec` because every restart needs a fresh
 `FnOnce` body. Rust-authored trees currently use `one_for_one`. The runnable
 [`process-homes` example](../../examples/process-homes/) demonstrates an
 abnormal thread-child exit, a trapping linked peer, and a supervisor restart.
+
+Startup follows the OTP initial-child contract. Children start in specification
+order, and the call returns only after all of them acknowledge initialization.
+The first failure stops startup, skips later children, terminates children that
+already started, and removes the failed supervisor. Match
+`SpecError::StartFailed` to inspect the child id and its typed
+`SupervisorChildStartError`; nested trees retain that source chain rather than
+flattening it into text.
 
 Keep ownership aligned with the tree's author. Rust-authored trees supervise
 Rust services, process homes, and nested Rust supervisors. Put BEAM `{M, F, A}`

@@ -48,6 +48,7 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::process_tier::InitAck;
+use crate::supervisor_spec::{SupervisorChildStartError, SupervisorStartError};
 
 /// One child instance created by a [`ChildFactory`].
 ///
@@ -57,7 +58,12 @@ use crate::process_tier::InitAck;
 /// the supervisor drive task to await off the scheduler thread.
 pub struct StartedChild {
     pid: ErlPid,
-    init: Option<(StdReceiver<InitAck>, Option<Duration>)>,
+    init: Option<ChildInitialization>,
+}
+
+enum ChildInitialization {
+    Process(StdReceiver<InitAck>, Option<Duration>),
+    Supervisor(StdReceiver<Result<(), SupervisorStartError>>),
 }
 
 impl StartedChild {
@@ -73,7 +79,42 @@ impl StartedChild {
     ) -> Self {
         Self {
             pid,
-            init: Some((init, timeout)),
+            init: Some(ChildInitialization::Process(init, timeout)),
+        }
+    }
+}
+
+/// A supervisor process plus the drive task's initial-children acknowledgement.
+///
+/// The scheduler-side spawn returns this immediately so the scheduler can keep
+/// running. The off-scheduler caller then waits for `init`, while the drive task
+/// uses the scheduler child-spawn seam to start each child in order.
+pub(crate) struct StartedSupervisor {
+    pid: ErlPid,
+    init: StdReceiver<Result<(), SupervisorStartError>>,
+}
+
+impl StartedSupervisor {
+    pub(crate) fn pid(&self) -> &ErlPid {
+        &self.pid
+    }
+
+    pub(crate) fn into_pid(self) -> ErlPid {
+        self.pid
+    }
+
+    pub(crate) fn into_child(self) -> StartedChild {
+        StartedChild {
+            pid: self.pid,
+            init: Some(ChildInitialization::Supervisor(self.init)),
+        }
+    }
+
+    pub(crate) fn wait(self) -> Result<ErlPid, SupervisorStartError> {
+        match self.init.recv() {
+            Ok(Ok(())) => Ok(self.pid),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(SupervisorStartError::AcknowledgementLost),
         }
     }
 }
@@ -161,7 +202,35 @@ pub fn spawn_supervisor(
     children: Vec<SupervisedChildSpec>,
     runtime: &Handle,
 ) -> Result<ErlPid, GenServerError<SubstrateError>> {
+    spawn_supervisor_initializing(
+        sched,
+        name,
+        max_restarts,
+        max_seconds,
+        auto_shutdown,
+        children,
+        runtime,
+    )
+    .map(StartedSupervisor::into_pid)
+}
+
+/// Install a supervisor process and return its initial-children handshake.
+///
+/// Application-facing starts wait on the returned acknowledgement off the
+/// scheduler thread. The raw [`spawn_supervisor`] wrapper retains its historical
+/// scheduler-level behavior for focused runtime integrations.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_supervisor_initializing(
+    sched: &mut Scheduler,
+    name: Option<Atom>,
+    max_restarts: u32,
+    max_seconds: u64,
+    auto_shutdown: AutoShutdown,
+    children: Vec<SupervisedChildSpec>,
+    runtime: &Handle,
+) -> Result<StartedSupervisor, GenServerError<SubstrateError>> {
     let (supervised, inbound) = SupervisedSupervisor::new();
+    let (startup_tx, startup_rx) = std::sync::mpsc::channel();
     let (supervisor_pid, host) =
         spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut());
 
@@ -221,21 +290,43 @@ pub fn spawn_supervisor(
             max_seconds,
             auto_shutdown,
             children,
+            startup_tx,
         ),
     );
 
-    Ok(supervisor_pid)
+    Ok(StartedSupervisor {
+        pid: supervisor_pid,
+        init: startup_rx,
+    })
 }
 
 /// Spawn one child on the scheduler thread via the [`SpawnChildRequest`]
-/// round-trip, blocking the drive-task thread on the reply.
+/// round-trip.
 ///
-/// This waits on a Tokio worker, not the scheduler thread that answers. The
-/// scheduler keeps running and drains the request at its slot boundary.
-fn spawn_child_via_scheduler(
+/// The standard-channel waits run on Tokio's blocking pool. This matters for a
+/// nested supervisor: its parent waits for the nested tree's acknowledgement,
+/// while that nested tree needs an ordinary Tokio worker to drive its own
+/// starts. Blocking an ordinary worker here can deadlock a single-worker
+/// runtime and can exhaust a larger pool with sufficiently deep nesting.
+async fn spawn_child_via_scheduler(
     spawn_child_tx: &StdSender<SpawnChildRequest>,
     factory: &ChildFactory,
-) -> Result<ErlPid, ChildSpawnError> {
+) -> Result<ErlPid, SupervisorChildStartError> {
+    let factory = Arc::clone(factory);
+    let spawn_child_tx = spawn_child_tx.clone();
+    tokio::task::spawn_blocking(move || {
+        spawn_child_via_scheduler_blocking(&spawn_child_tx, &factory)
+    })
+    .await
+    .map_err(|source| SupervisorChildStartError::Spawn {
+        source: Box::new(source),
+    })?
+}
+
+fn spawn_child_via_scheduler_blocking(
+    spawn_child_tx: &StdSender<SpawnChildRequest>,
+    factory: &ChildFactory,
+) -> Result<ErlPid, SupervisorChildStartError> {
     let factory = Arc::clone(factory);
     let (reply_tx, reply_rx) = std::sync::mpsc::channel();
     let (started_tx, started_rx) = std::sync::mpsc::channel();
@@ -251,56 +342,128 @@ fn spawn_child_via_scheduler(
         reply: reply_tx,
     };
     if spawn_child_tx.send(request).is_err() {
-        return Err("scheduler spawn-child channel closed".into());
+        return Err(SupervisorChildStartError::Spawn {
+            source: "scheduler spawn-child channel closed".into(),
+        });
     }
     let pid = reply_rx
         .recv()
-        .unwrap_or_else(|_| Err("scheduler dropped the spawn-child reply".into()))?;
+        .unwrap_or_else(|_| Err("scheduler dropped the spawn-child reply".into()))
+        .map_err(|source| SupervisorChildStartError::Spawn { source })?;
     let started = started_rx
         .recv()
-        .map_err(|_| -> ChildSpawnError { "child start details were dropped".into() })?;
-    let Some((init, timeout)) = started.init else {
+        .map_err(|_| SupervisorChildStartError::AcknowledgementLost)?;
+    let Some(init) = started.init else {
         return Ok(pid);
     };
 
-    let ack = match timeout {
-        Some(timeout) => init.recv_timeout(timeout).map_err(|error| match error {
-            std::sync::mpsc::RecvTimeoutError::Timeout => {
-                format!("child init timed out after {timeout:?}")
+    match init {
+        ChildInitialization::Process(init, timeout) => {
+            let ack = match timeout {
+                Some(timeout) => init.recv_timeout(timeout).map_err(|error| match error {
+                    std::sync::mpsc::RecvTimeoutError::Timeout => {
+                        SupervisorChildStartError::InitTimeout { timeout }
+                    }
+                    std::sync::mpsc::RecvTimeoutError::Disconnected => {
+                        SupervisorChildStartError::AcknowledgementLost
+                    }
+                }),
+                None => init
+                    .recv()
+                    .map_err(|_| SupervisorChildStartError::AcknowledgementLost),
+            };
+            match ack {
+                Ok(InitAck::Ready) => Ok(pid),
+                Ok(InitAck::Failed(reason)) => {
+                    let _ = terminate_child_via_scheduler_blocking(spawn_child_tx, pid);
+                    Err(SupervisorChildStartError::InitFailed { reason })
+                }
+                Err(error) => {
+                    let _ = terminate_child_via_scheduler_blocking(spawn_child_tx, pid);
+                    Err(error)
+                }
             }
-            std::sync::mpsc::RecvTimeoutError::Disconnected => {
-                "child init acknowledgement channel closed".to_owned()
+        }
+        ChildInitialization::Supervisor(init) => match init.recv() {
+            Ok(Ok(())) => Ok(pid),
+            Ok(Err(source)) => Err(SupervisorChildStartError::NestedSupervisor {
+                source: Box::new(source),
+            }),
+            Err(_) => {
+                let _ = terminate_child_via_scheduler_blocking(spawn_child_tx, pid);
+                Err(SupervisorChildStartError::AcknowledgementLost)
             }
-        }),
-        None => init
-            .recv()
-            .map_err(|_| "child init acknowledgement channel closed".to_owned()),
-    };
-    match ack {
-        Ok(InitAck::Ready) => Ok(pid),
-        Ok(InitAck::Failed(reason)) => {
-            terminate_child_via_scheduler(spawn_child_tx, pid)?;
-            Err(format!("child init failed: {reason:?}").into())
-        }
-        Err(reason) => {
-            terminate_child_via_scheduler(spawn_child_tx, pid)?;
-            Err(reason.into())
-        }
+        },
     }
 }
 
-fn terminate_child_via_scheduler(
+fn boxed_child_start_error(error: SupervisorChildStartError) -> ChildSpawnError {
+    Box::new(error)
+}
+
+fn initial_start_error(
+    error: SupervisorHostError<dreamvm_node_substrate::SubstrateError>,
+) -> SupervisorStartError {
+    match error {
+        SupervisorHostError::ChildStartFailed { id, source } => {
+            let source = match source.downcast::<SupervisorChildStartError>() {
+                Ok(source) => *source,
+                Err(source) => SupervisorChildStartError::Spawn { source },
+            };
+            SupervisorStartError::InitialChild { id, source }
+        }
+        other => SupervisorStartError::Process {
+            source: Box::new(other),
+        },
+    }
+}
+
+fn terminate_child_via_scheduler_blocking(
     spawn_child_tx: &StdSender<SpawnChildRequest>,
     pid: ErlPid,
+) -> Result<(), ChildSpawnError> {
+    terminate_process_via_scheduler_blocking(spawn_child_tx, pid, ExitReason::Kill)
+}
+
+async fn terminate_child_via_scheduler(
+    spawn_child_tx: &StdSender<SpawnChildRequest>,
+    pid: ErlPid,
+) -> Result<(), ChildSpawnError> {
+    let spawn_child_tx = spawn_child_tx.clone();
+    tokio::task::spawn_blocking(move || {
+        terminate_child_via_scheduler_blocking(&spawn_child_tx, pid)
+    })
+    .await
+    .map_err(|source| -> ChildSpawnError { Box::new(source) })?
+}
+
+async fn terminate_initial_supervisor_via_scheduler(
+    spawn_child_tx: &StdSender<SpawnChildRequest>,
+    pid: ErlPid,
+) -> Result<(), ChildSpawnError> {
+    let spawn_child_tx = spawn_child_tx.clone();
+    tokio::task::spawn_blocking(move || {
+        terminate_process_via_scheduler_blocking(
+            &spawn_child_tx,
+            pid,
+            ExitReason::Abnormal(exit_atom("shutdown")),
+        )
+    })
+    .await
+    .map_err(|source| -> ChildSpawnError { Box::new(source) })?
+}
+
+fn terminate_process_via_scheduler_blocking(
+    spawn_child_tx: &StdSender<SpawnChildRequest>,
+    pid: ErlPid,
+    reason: ExitReason,
 ) -> Result<(), ChildSpawnError> {
     let (reply_tx, reply_rx) = std::sync::mpsc::channel();
     let request_pid = pid.clone();
     spawn_child_tx
         .send(SpawnChildRequest {
             factory: Box::new(move |sched| {
-                sched
-                    .process_table_mut()
-                    .exit_process(&request_pid, ExitReason::Kill);
+                sched.process_table_mut().exit_process(&request_pid, reason);
                 Ok(request_pid)
             }),
             reply: reply_tx,
@@ -326,7 +489,7 @@ fn start_failed(
 
 /// Drain every queued (re)start the core requested, spawning each child through
 /// the scheduler seam and feeding the result back via `apply_start_result`.
-fn drain_pending_starts(
+async fn drain_pending_starts(
     sup: &mut SupervisorHost<HostMailbox>,
     tx: &mut DreamSubstrateTx,
     spawn_child_tx: &StdSender<SpawnChildRequest>,
@@ -336,7 +499,8 @@ fn drain_pending_starts(
         let id = sup.spec_at(idx).id.clone();
         let result = match starters.get(&id) {
             Some(factory) => spawn_child_via_scheduler(spawn_child_tx, factory)
-                .map_err(|reason| start_failed(id.clone(), reason)),
+                .await
+                .map_err(|reason| start_failed(id.clone(), boxed_child_start_error(reason))),
             None => Err(start_failed(id.clone(), "no starter registered".into())),
         };
         // apply_start_result installs the monitor on success or schedules a
@@ -347,7 +511,7 @@ fn drain_pending_starts(
 
 /// Start one initial named child: validate, spawn through the seam, register
 /// (installs the monitor), then drain any follow-on starts.
-fn start_initial_child(
+async fn start_initial_child(
     sup: &mut SupervisorHost<HostMailbox>,
     tx: &mut DreamSubstrateTx,
     spawn_child_tx: &StdSender<SpawnChildRequest>,
@@ -357,10 +521,15 @@ fn start_initial_child(
 ) -> Result<(), SupervisorHostError<dreamvm_node_substrate::SubstrateError>> {
     sup.validate_for_start(&spec)?;
     let pid = spawn_child_via_scheduler(spawn_child_tx, &factory)
-        .map_err(|reason| start_failed(spec.id.clone(), reason))?;
+        .await
+        .map_err(|reason| start_failed(spec.id.clone(), boxed_child_start_error(reason)))?;
     starters.insert(spec.id.clone(), factory);
-    sup.register_started_child(tx, spec, pid)?;
-    drain_pending_starts(sup, tx, spawn_child_tx, starters);
+    if let Err(error) = sup.register_started_child(tx, spec.clone(), pid.clone()) {
+        starters.remove(&spec.id);
+        let _ = terminate_child_via_scheduler(spawn_child_tx, pid).await;
+        return Err(error);
+    }
+    drain_pending_starts(sup, tx, spawn_child_tx, starters).await;
     Ok(())
 }
 
@@ -372,7 +541,7 @@ fn start_initial_child(
 /// configured intensity and re-queues the child. The loop ends when all starts
 /// settle or `drive_retries` reports `MaxRestartIntensityExceeded`, so the
 /// configured intensity also bounds the loop.
-fn drive_retries_until_settled(
+async fn drive_retries_until_settled(
     sup: &mut SupervisorHost<HostMailbox>,
     tx: &mut DreamSubstrateTx,
     spawn_child_tx: &StdSender<SpawnChildRequest>,
@@ -380,7 +549,7 @@ fn drive_retries_until_settled(
 ) -> Result<(), SupervisorHostError<dreamvm_node_substrate::SubstrateError>> {
     while sup.has_pending_retries() {
         sup.drive_retries(tx)?;
-        drain_pending_starts(sup, tx, spawn_child_tx, starters);
+        drain_pending_starts(sup, tx, spawn_child_tx, starters).await;
     }
     Ok(())
 }
@@ -511,6 +680,7 @@ async fn drive(
     max_seconds: u64,
     auto_shutdown: AutoShutdown,
     children: Vec<SupervisedChildSpec>,
+    startup_tx: StdSender<Result<(), SupervisorStartError>>,
 ) {
     // Keep the raw HostOp sender + a pid copy for the supervisor's own
     // stop-exit (the drive task can't hold &mut Scheduler); `tx` consumes the
@@ -528,33 +698,41 @@ async fn drive(
     );
     // one_for_one accepts auto_shutdown. Keep the error path because the lower
     // core owns validation and may add another constraint later.
-    if let Err(e) = sup.set_auto_shutdown::<dreamvm_node_substrate::SubstrateError>(auto_shutdown) {
-        tracing::error!(error = %e, "supervisor: auto_shutdown rejected, staying never");
+    if let Err(error) =
+        sup.set_auto_shutdown::<dreamvm_node_substrate::SubstrateError>(auto_shutdown)
+    {
+        let error = SupervisorStartError::Process {
+            source: Box::new(error),
+        };
+        let _ = terminate_initial_supervisor_via_scheduler(&spawn_child_tx, sup_pid_for_stop).await;
+        let _ = startup_tx.send(Err(error));
+        return;
     }
     let mut starters: HashMap<Atom, ChildFactory> = HashMap::new();
 
     // Initial starts, in order (through the scheduler spawn seam).
     for child in children {
-        if let Err(e) = start_initial_child(
+        if let Err(error) = start_initial_child(
             &mut sup,
             &mut tx,
             &spawn_child_tx,
             &mut starters,
             child.spec,
             child.factory,
-        ) {
-            tracing::error!(error = %e, "supervisor: initial child start failed");
+        )
+        .await
+        {
+            let error = initial_start_error(error);
+            terminate_surviving_children(&sup, &mut inbound_rx, &stop_host_op_tx, &atom_table)
+                .await;
+            let _ =
+                terminate_initial_supervisor_via_scheduler(&spawn_child_tx, sup_pid_for_stop).await;
+            let _ = startup_tx.send(Err(error));
+            return;
         }
     }
-    // An initial start failure may have scheduled a retry; drive it. If the
-    // retries exhaust intensity before the first message, stop now.
-    if drive_retries_until_settled(&mut sup, &mut tx, &spawn_child_tx, &starters).is_err() {
-        tracing::warn!("supervisor: stopping at init (restart intensity exceeded)");
-        terminate_surviving_children(&sup, &mut inbound_rx, &stop_host_op_tx, &atom_table).await;
-        stop_supervisor(&stop_host_op_tx, &sup_pid_for_stop);
-        return;
-    }
     let _ = sup.take_events();
+    let _ = startup_tx.send(Ok(()));
 
     while let Some(dream_term) = inbound_rx.recv().await {
         let Ok(etf) = dream_to_etf(&dream_term, &atom_table) else {
@@ -569,8 +747,10 @@ async fn drive(
         // deferred start-failure stop.
         let stop = match sup.handle_event(&mut tx, event) {
             Ok(()) => {
-                drain_pending_starts(&mut sup, &mut tx, &spawn_child_tx, &starters);
-                drive_retries_until_settled(&mut sup, &mut tx, &spawn_child_tx, &starters).is_err()
+                drain_pending_starts(&mut sup, &mut tx, &spawn_child_tx, &starters).await;
+                drive_retries_until_settled(&mut sup, &mut tx, &spawn_child_tx, &starters)
+                    .await
+                    .is_err()
             }
             Err(_) => true,
         };

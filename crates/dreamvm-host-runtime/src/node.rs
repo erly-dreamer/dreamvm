@@ -53,6 +53,7 @@ use erly_etf::Term as EtfTerm;
 use erly_genserver_core::{GenServer, GenServerError};
 use erly_symbols::{Atom, Pid, Ref};
 
+use crate::gen_supervisor_host::StartedSupervisor;
 use crate::hibernate::HibernateAfter;
 use crate::home;
 use crate::process_tier::{
@@ -60,7 +61,7 @@ use crate::process_tier::{
     thread_spawn_factory,
 };
 use crate::spawn_gen_server;
-use crate::supervisor_spec::{SpecError, SupervisorSpec};
+use crate::supervisor_spec::{SpecError, SupervisorSpec, SupervisorStartError};
 use crate::typed_gen_server::{TypedGenServer, TypedHibernate};
 
 /// Why an [`Node::eval`] did not produce a decoded value.
@@ -1240,21 +1241,30 @@ impl Node {
     /// [`ProcessSpec`] for the initial start and each restart, while thread
     /// children share this node's configured thread ceiling.
     ///
-    /// Blocking setup: this parks until the scheduler installs the supervisor.
-    /// Initial children start asynchronously under that supervisor. Call this
+    /// Blocking setup: this parks until the scheduler installs the supervisor
+    /// and every initial child has acknowledged initialization. Call this
     /// outside a Tokio worker or use `tokio::task::spawn_blocking`.
     ///
     /// # Errors
     ///
     /// Returns [`SpecError`] when the tree is invalid, its registered name is
-    /// already taken, or the VM stops during the start request.
+    /// already taken, an initial child fails to initialize, or the VM stops
+    /// during the start request. Runtime failures retain their typed source
+    /// chain through [`SupervisorStartError`].
     pub fn spawn_supervisor(&self, spec: SupervisorSpec) -> Result<ProcessHandle, SpecError> {
         spec.validate()?;
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<StartedSupervisor>();
         let thread_pool = Arc::clone(&self.thread_pool);
         let factory: SpawnChildFactory = Box::new(move |scheduler: &mut Scheduler| {
-            spec.start_with_thread_pool(scheduler, &tokio::runtime::Handle::current(), thread_pool)
-                .map_err(|error| -> ChildSpawnError { Box::new(error) })
+            let started = spec
+                .start_with_thread_pool(scheduler, &tokio::runtime::Handle::current(), thread_pool)
+                .map_err(|error| -> ChildSpawnError { Box::new(error) })?;
+            let pid = started.pid().clone();
+            started_tx.send(started).map_err(|_| -> ChildSpawnError {
+                Box::new(SupervisorStartError::AcknowledgementLost)
+            })?;
+            Ok(pid)
         });
         self.spawn_child
             .send(SpawnChildRequest {
@@ -1262,16 +1272,20 @@ impl Node {
                 reply: reply_tx,
             })
             .map_err(|_| SpecError::StartFailed {
-                reason: "scheduler is no longer running".to_owned(),
+                source: SupervisorStartError::VmStopped,
             })?;
-        let pid = reply_rx
+        reply_rx
             .recv()
             .map_err(|_| SpecError::StartFailed {
-                reason: "scheduler stopped before replying".to_owned(),
+                source: SupervisorStartError::VmStopped,
             })?
-            .map_err(|error| SpecError::StartFailed {
-                reason: error.to_string(),
-            })?;
+            .map_err(map_supervisor_spawn_error)?;
+        let started = started_rx.recv().map_err(|_| SpecError::StartFailed {
+            source: SupervisorStartError::AcknowledgementLost,
+        })?;
+        let pid = started
+            .wait()
+            .map_err(|source| SpecError::StartFailed { source })?;
         Ok(self.bind_pid(pid))
     }
 
@@ -1463,6 +1477,18 @@ fn reply_target_to_send_dest(target: &Term, local_node: &Atom) -> Result<SendDes
         });
     }
     Err(SendError::BadReplyTarget)
+}
+
+fn map_supervisor_spawn_error(error: ChildSpawnError) -> SpecError {
+    let error = match error.downcast::<SpecError>() {
+        Ok(error) => return *error,
+        Err(error) => error,
+    };
+    let source = match error.downcast::<SupervisorStartError>() {
+        Ok(source) => *source,
+        Err(source) => SupervisorStartError::Process { source },
+    };
+    SpecError::StartFailed { source }
 }
 
 /// Why [`Node::spawn_process`] did not produce a live process.

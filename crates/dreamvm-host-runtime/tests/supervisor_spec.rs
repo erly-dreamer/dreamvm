@@ -10,8 +10,10 @@ use dreamvm_atom_table::AtomTable;
 #[cfg(feature = "beam")]
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
-    AutoShutdown, Child, ChildType, Modules, RestartType, Shutdown, SpecError, SupervisorSpec,
+    AutoShutdown, Child, ChildType, Modules, RestartType, SchedulerRuntime, Shutdown, SpecError,
+    SupervisorChildStartError, SupervisorSpec, SupervisorStartError,
 };
+use dreamvm_node_substrate::SubstrateError;
 use dreamvm_process::{ExitReason, RegName};
 use dreamvm_sched::Scheduler;
 use dreamvm_term::AtomIndex;
@@ -70,6 +72,31 @@ impl GenServer for Worker {
     }
 }
 
+struct FailingWorker;
+
+impl GenServer for FailingWorker {
+    type State = ();
+
+    fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
+        Err(EtfTerm::Atom(atom("bad_configuration")))
+    }
+
+    fn handle_call(state: Self::State, _envelope: GenCallEnvelope) -> CallReply<Self::State> {
+        CallReply::Reply {
+            reply_term: EtfTerm::Nil,
+            state,
+        }
+    }
+
+    fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {
+        CastReply::Continue { state }
+    }
+
+    fn handle_info(state: Self::State, _msg: EtfTerm) -> InfoReply<Self::State> {
+        InfoReply::Continue { state }
+    }
+}
+
 fn whereis(sched: &Scheduler, name: &str) -> Option<ErlPid> {
     match sched
         .process_table()
@@ -106,6 +133,100 @@ fn settle(sched: &mut Scheduler) {
         let _ = sched.run_one();
         std::thread::sleep(Duration::from_millis(3));
     }
+}
+
+#[test]
+fn node_start_preserves_the_gen_server_init_error_source() {
+    let vm = SchedulerRuntime::spawn(scheduler());
+    let error = vm
+        .node()
+        .spawn_supervisor(
+            SupervisorSpec::new().child(Child::gen_server::<FailingWorker>(
+                atom("failing_worker"),
+                EtfTerm::Nil,
+            )),
+        )
+        .expect_err("an initial gen_server init error fails the tree start");
+
+    let SpecError::StartFailed {
+        source:
+            SupervisorStartError::InitialChild {
+                id,
+                source: SupervisorChildStartError::Spawn { source },
+            },
+    } = error
+    else {
+        panic!("expected a typed initial gen_server failure, got {error:?}");
+    };
+    assert_eq!(id, atom("failing_worker"));
+    let source = source
+        .downcast::<erly_genserver_core::GenServerError<SubstrateError>>()
+        .expect("the concrete gen_server error remains downcastable");
+    assert!(matches!(
+        *source,
+        erly_genserver_core::GenServerError::InitFailed {
+            reason: EtfTerm::Atom(ref reason)
+        } if reason == &atom("bad_configuration")
+    ));
+
+    drop(vm);
+}
+
+#[test]
+fn nested_initial_failure_reaches_the_top_level_start_call() {
+    let vm = SchedulerRuntime::spawn(scheduler());
+    let nested = SupervisorSpec::new()
+        .named(atom("nested_supervisor"))
+        .child(Child::gen_server::<Worker>(
+            atom("nested_started_child"),
+            EtfTerm::Nil,
+        ))
+        .child(Child::gen_server::<FailingWorker>(
+            atom("bad_grandchild"),
+            EtfTerm::Nil,
+        ));
+    let error = vm
+        .node()
+        .spawn_supervisor(
+            SupervisorSpec::new()
+                .named(atom("top_supervisor"))
+                .child(Child::supervisor(atom("nested"), nested)),
+        )
+        .expect_err("a nested initial failure fails the whole tree start");
+
+    assert!(matches!(
+        error,
+        SpecError::StartFailed {
+            source: SupervisorStartError::InitialChild {
+                id,
+                source: SupervisorChildStartError::NestedSupervisor { source },
+            },
+        } if id == atom("nested")
+            && matches!(
+                *source,
+                SupervisorStartError::InitialChild { ref id, .. }
+                    if id == &atom("bad_grandchild")
+            )
+    ));
+
+    // Both supervisor processes and the grandchild started before the failure
+    // are gone before the call returns. Reusing every registered name proves
+    // the nested cleanup is transactional, not an unobserved background stop.
+    let replacement_nested = SupervisorSpec::new()
+        .named(atom("nested_supervisor"))
+        .child(Child::gen_server::<Worker>(
+            atom("nested_started_child"),
+            EtfTerm::Nil,
+        ));
+    vm.node()
+        .spawn_supervisor(
+            SupervisorSpec::new()
+                .named(atom("top_supervisor"))
+                .child(Child::supervisor(atom("nested"), replacement_nested)),
+        )
+        .expect("failed nested startup releases every registered name");
+
+    drop(vm);
 }
 
 // A mixed tree starts and restarts per strategy.
@@ -287,10 +408,10 @@ fn significant_child_requires_auto_shutdown() {
         )
         .validate()
         .expect_err("significant + never must be rejected");
-    assert_eq!(
+    assert!(matches!(
         err,
-        SpecError::SignificantRequiresAutoShutdown { id: atom("w") }
-    );
+        SpecError::SignificantRequiresAutoShutdown { id } if id == atom("w")
+    ));
 }
 
 #[test]
@@ -306,10 +427,10 @@ fn significant_child_cannot_be_permanent() {
         )
         .validate()
         .expect_err("significant + permanent must be rejected");
-    assert_eq!(
+    assert!(matches!(
         err,
-        SpecError::SignificantChildCannotBePermanent { id: atom("w") }
-    );
+        SpecError::SignificantChildCannotBePermanent { id } if id == atom("w")
+    ));
 }
 
 #[test]
@@ -333,7 +454,10 @@ fn duplicate_child_ids_are_rejected() {
         .child(Child::gen_server::<Worker>(atom("dup"), EtfTerm::Nil))
         .validate()
         .expect_err("duplicate ids must be rejected");
-    assert_eq!(err, SpecError::DuplicateChildId { id: atom("dup") });
+    assert!(matches!(
+        err,
+        SpecError::DuplicateChildId { id } if id == atom("dup")
+    ));
 }
 
 #[test]
@@ -348,10 +472,10 @@ fn nested_bad_combination_fails_the_whole_tree() {
         .child(Child::supervisor(atom("sub"), bad_sub))
         .validate()
         .expect_err("a bad nested child must fail the whole tree");
-    assert_eq!(
+    assert!(matches!(
         err,
-        SpecError::SignificantRequiresAutoShutdown { id: atom("g") }
-    );
+        SpecError::SignificantRequiresAutoShutdown { id } if id == atom("g")
+    ));
 }
 
 #[test]
@@ -368,12 +492,10 @@ fn start_rejects_an_invalid_tree_without_spawning() {
         )
         .start(&mut sched, rt.handle())
         .expect_err("start must reject an invalid tree");
-    assert_eq!(
+    assert!(matches!(
         err,
-        SpecError::SignificantRequiresAutoShutdown {
-            id: atom("never_started")
-        }
-    );
+        SpecError::SignificantRequiresAutoShutdown { id } if id == atom("never_started")
+    ));
     assert!(
         whereis(&sched, "never_started").is_none(),
         "nothing was spawned for the rejected tree"

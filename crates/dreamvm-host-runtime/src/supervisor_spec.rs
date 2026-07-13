@@ -14,20 +14,22 @@
 //! Elixir supervisor, where their `{M, F, A}` startup contract can use the
 //! ordinary OTP `start_link` handshake.
 //!
-//! [`SupervisorSpec::start`] validates the tree against OTP's child-spec rules
-//! and starts it through [`spawn_supervisor`]. The builder does not introduce a
-//! second supervision model.
+//! [`Node::spawn_supervisor`](crate::Node::spawn_supervisor) validates the tree,
+//! starts every initial child in order, and returns only after the whole tree
+//! acknowledges initialization. The builder does not introduce a second
+//! supervision model.
 //!
 //! # Runtime-agnostic tree
 //!
 //! The tree definition holds no Tokio [`Handle`]. `Node::spawn_supervisor`
 //! binds native child factories and nested subtrees to that VM's runtime and
-//! thread-process pool. Runtime hosts that already own a scheduler may use
-//! [`SupervisorSpec::start`] directly.
+//! thread-process pool. Runtime hosts that already own and drive a scheduler
+//! may use the lower-level [`SupervisorSpec::start`] entry point.
 
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use dreamvm_nif::OwnedTerm;
 use dreamvm_sched::{ChildSpawnError, Scheduler};
 use erly_etf::Term as EtfTerm;
 use erly_genserver_core::GenServer;
@@ -35,11 +37,13 @@ use erly_supervisor_host_core::{
     AutoShutdown, ChildSpec, ChildType, Modules, RestartType, Shutdown,
 };
 use erly_symbols::{Atom, Pid as ErlPid};
+use thiserror::Error;
 use tokio::runtime::Handle;
 
 use crate::gen_server_host::spawn_gen_server;
 use crate::gen_supervisor_host::{
-    ChildFactory, StartedChild, SupervisedChildSpec, spawn_supervisor,
+    ChildFactory, StartedChild, StartedSupervisor, SupervisedChildSpec,
+    spawn_supervisor_initializing,
 };
 use crate::process_tier::{
     DEFAULT_THREAD_CEILING, ProcessSpec, SupervisedProcessHome, ThreadTierPool,
@@ -57,15 +61,15 @@ const DEFAULT_MAX_SECONDS: u64 = 5;
 /// (`supervisor.erl:268`).
 const DEFAULT_WORKER_SHUTDOWN_MS: u64 = 5000;
 
-/// A validation failure raised at tree-build time by [`SupervisorSpec::validate`]
-/// / [`SupervisorSpec::start`], before anything is spawned.
+/// Why a [`SupervisorSpec`] was invalid or could not start.
 ///
 /// The significant-child and duplicate-id variants mirror OTP's child-spec
 /// validation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Error)]
 pub enum SpecError {
     /// Two children in one supervisor share an id. OTP requires unique child
     /// ids (`supervisor.erl` `check_startspec` -> `already_present`).
+    #[error("duplicate child id `{}` in supervisor spec", id.as_str())]
     DuplicateChildId {
         /// The repeated child id.
         id: Atom,
@@ -73,6 +77,7 @@ pub enum SpecError {
     /// A `significant` child under `auto_shutdown: never`. A significant child
     /// is meaningless if the supervisor never auto-shuts
     /// (`supervisor.erl:2207-2208`).
+    #[error("child `{}` is significant but auto_shutdown is never", id.as_str())]
     SignificantRequiresAutoShutdown {
         /// The offending child id.
         id: Atom,
@@ -80,42 +85,83 @@ pub enum SpecError {
     /// A `significant` child that is also `permanent`. A permanent child is
     /// always restarted, so it can never *trigger* a shutdown
     /// (`supervisor.erl:2209-2210`).
+    #[error(
+        "child `{}` is significant and permanent (a permanent child is always restarted)",
+        id.as_str()
+    )]
     SignificantChildCannotBePermanent {
         /// The offending child id.
         id: Atom,
     },
-    /// The validated tree could not start. `reason` contains the runtime's
-    /// start-failure detail.
+    /// The validated tree could not start.
+    #[error("supervisor tree failed to start")]
     StartFailed {
-        /// The rendered start-failure reason.
-        reason: String,
+        /// The typed runtime or initial-child failure.
+        #[source]
+        source: SupervisorStartError,
     },
 }
 
-impl std::fmt::Display for SpecError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            SpecError::DuplicateChildId { id } => {
-                write!(f, "duplicate child id `{}` in supervisor spec", id.as_str())
-            }
-            SpecError::SignificantRequiresAutoShutdown { id } => write!(
-                f,
-                "child `{}` is significant but auto_shutdown is never",
-                id.as_str()
-            ),
-            SpecError::SignificantChildCannotBePermanent { id } => write!(
-                f,
-                "child `{}` is significant and permanent (a permanent child is always restarted)",
-                id.as_str()
-            ),
-            SpecError::StartFailed { reason } => {
-                write!(f, "supervisor tree failed to start: {reason}")
-            }
-        }
-    }
+/// Why a validated supervisor tree could not finish starting.
+#[derive(Debug, Error)]
+pub enum SupervisorStartError {
+    /// The VM stopped before it could run or answer the supervisor start.
+    #[error("the VM stopped during supervisor startup")]
+    VmStopped,
+    /// The supervisor process itself could not be installed or registered.
+    #[error("the supervisor process could not start")]
+    Process {
+        /// The process-spawn or registration failure.
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+    /// An initial child failed before the tree became live.
+    #[error("initial child `{}` failed to start", id.as_str())]
+    InitialChild {
+        /// The child id from the supervisor specification.
+        id: Atom,
+        /// The typed child startup failure.
+        #[source]
+        source: SupervisorChildStartError,
+    },
+    /// The supervisor drive ended without reporting whether startup succeeded.
+    #[error("the supervisor startup acknowledgement was lost")]
+    AcknowledgementLost,
 }
 
-impl std::error::Error for SpecError {}
+/// Why one supervised child did not finish its initial start.
+#[derive(Debug, Error)]
+pub enum SupervisorChildStartError {
+    /// The scheduler-side child factory failed before producing a process.
+    #[error("the child process could not be spawned")]
+    Spawn {
+        /// The original factory error, retained for downcasting and diagnostics.
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+    /// A process-home body failed before acknowledging initialization.
+    #[error("the child process rejected initialization: {reason:?}")]
+    InitFailed {
+        /// The exact owned BEAM reason returned by the process body.
+        reason: OwnedTerm,
+    },
+    /// A process-home body exceeded its configured initialization timeout.
+    #[error("the child process did not initialize within {timeout:?}")]
+    InitTimeout {
+        /// The configured initialization timeout.
+        timeout: std::time::Duration,
+    },
+    /// The process disappeared without acknowledging initialization.
+    #[error("the child initialization acknowledgement was lost")]
+    AcknowledgementLost,
+    /// A nested Rust supervisor failed while starting its own initial children.
+    #[error("the nested supervisor failed to start")]
+    NestedSupervisor {
+        /// The nested tree's typed startup failure.
+        #[source]
+        source: Box<SupervisorStartError>,
+    },
+}
 
 /// How a [`Child`] is (re)started when the tree runs. Lowered against the tokio
 /// runtime at [`SupervisorSpec::start`] time.
@@ -161,7 +207,7 @@ impl Child {
             let rt = rt.clone();
             let factory: ChildFactory = Arc::new(move |sched: &mut Scheduler| {
                 spawn_gen_server::<G>(sched, name.clone(), init_args.clone(), &rt)
-                    .map_err(|e| -> ChildSpawnError { format!("{e}").into() })
+                    .map_err(|e| -> ChildSpawnError { Box::new(e) })
                     .map(StartedChild::ready)
             });
             factory
@@ -380,7 +426,7 @@ impl SupervisorSpec {
         Ok(())
     }
 
-    /// Validate and start the tree, returning the supervisor's pid.
+    /// Install a tree directly on a caller-owned scheduler and return its pid.
     ///
     /// # Errors
     ///
@@ -388,11 +434,15 @@ impl SupervisorSpec {
     /// start failure.
     ///
     /// `runtime` is bound into every native child factory and nested subtree
-    /// here (the tree definition is runtime-agnostic until this point). As with
-    /// [`spawn_supervisor`], children start asynchronously via the drive task;
-    /// a caller polling the scheduler drives the initial spawns.
+    /// here (the tree definition is runtime-agnostic until this point).
+    /// Initial children start asynchronously because this method borrows the
+    /// scheduler that must answer their spawn requests. The caller must keep
+    /// polling that scheduler. Use [`Node::spawn_supervisor`](crate::Node::spawn_supervisor)
+    /// for the application-facing contract that waits until every initial
+    /// child has acknowledged initialization and returns typed startup errors.
     pub fn start(self, sched: &mut Scheduler, runtime: &Handle) -> Result<ErlPid, SpecError> {
         self.start_with_thread_pool(sched, runtime, ThreadTierPool::new(DEFAULT_THREAD_CEILING))
+            .map(StartedSupervisor::into_pid)
     }
 
     pub(crate) fn start_with_thread_pool(
@@ -400,10 +450,10 @@ impl SupervisorSpec {
         sched: &mut Scheduler,
         runtime: &Handle,
         thread_pool: Arc<ThreadTierPool>,
-    ) -> Result<ErlPid, SpecError> {
+    ) -> Result<StartedSupervisor, SpecError> {
         self.validate()?;
         let children = self.lower_children(runtime, thread_pool);
-        spawn_supervisor(
+        spawn_supervisor_initializing(
             sched,
             self.name.clone(),
             self.max_restarts,
@@ -413,7 +463,9 @@ impl SupervisorSpec {
             runtime,
         )
         .map_err(|e| SpecError::StartFailed {
-            reason: format!("{e:?}"),
+            source: SupervisorStartError::Process {
+                source: Box::new(e),
+            },
         })
     }
 
@@ -456,18 +508,10 @@ fn nested_factory(
     thread_pool: Arc<ThreadTierPool>,
 ) -> ChildFactory {
     Arc::new(move |sched: &mut Scheduler| {
-        let children = spec.lower_children(&runtime, Arc::clone(&thread_pool));
-        spawn_supervisor(
-            sched,
-            spec.name.clone(),
-            spec.max_restarts,
-            spec.max_seconds,
-            spec.auto_shutdown,
-            children,
-            &runtime,
-        )
-        .map_err(|e| -> ChildSpawnError { format!("nested supervisor start failed: {e:?}").into() })
-        .map(StartedChild::ready)
+        spec.clone()
+            .start_with_thread_pool(sched, &runtime, Arc::clone(&thread_pool))
+            .map(StartedSupervisor::into_child)
+            .map_err(|e| -> ChildSpawnError { Box::new(e) })
     })
 }
 

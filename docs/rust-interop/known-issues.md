@@ -10,18 +10,6 @@ not keep resolved items.
 
 ## Missing runtime mechanisms
 
-### Rust supervisor startup does not await its initial children
-
-`Node::spawn_supervisor` waits until the supervisor process is installed, then
-returns while the drive task starts its initial children asynchronously. A
-child init failure therefore cannot be reported by that call even though the
-public error type names a tree start failure. Runtime start causes that do
-reach `SpecError::StartFailed` are rendered into a `String`, which also loses
-their typed source chain.
-
-Owner: Rust supervision lifecycle and public error cleanup in the
-[interop backlog](../process/backlog.md#1-the-interop-buildout).
-
 ### Embedded distribution has no reusable driver
 
 `DreamConfig` starts local VMs. Node naming, EPMD, listeners, distribution

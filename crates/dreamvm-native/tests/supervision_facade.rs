@@ -22,6 +22,80 @@ fn atom(name: &str) -> Atom {
 }
 
 #[test]
+fn initial_child_init_failure_fails_the_supervisor_start() {
+    let dream = Dream::start(DreamConfig::new()).expect("start minimal VM");
+    let node = dream.node().clone();
+    let later_attempts = Arc::new(AtomicUsize::new(0));
+
+    let started = Child::process(atom("started_before_failure"), || {
+        ProcessSpec::async_task(atom("started_before_failure"), |mut ctx| async move {
+            ctx.ready();
+            while ctx.recv::<Stop>().await.is_some() {}
+            Ok(())
+        })
+    });
+
+    let cannot_start = Child::process(atom("cannot_start"), || {
+        ProcessSpec::async_task(atom("cannot_start"), |_ctx| async {
+            Err(ExitReason::stop("configuration_rejected".to_owned()))
+        })
+    });
+
+    let later_attempts_for_child = Arc::clone(&later_attempts);
+    let must_not_start = Child::process(atom("must_not_start"), move || {
+        later_attempts_for_child.fetch_add(1, Ordering::SeqCst);
+        ProcessSpec::async_task(atom("must_not_start"), |_ctx| async { Ok(()) })
+    });
+
+    let error = node
+        .spawn_supervisor(
+            SupervisorSpec::new()
+                .named(atom("failed_start_sup"))
+                .children([started, cannot_start, must_not_start]),
+        )
+        .expect_err("an initial child init failure must fail the supervisor start call");
+    match error {
+        SpecError::StartFailed {
+            source:
+                SupervisorStartError::InitialChild {
+                    id,
+                    source: SupervisorChildStartError::InitFailed { reason },
+                },
+        } => {
+            assert_eq!(id, atom("cannot_start"));
+            assert_eq!(reason.decode::<String>().unwrap(), "configuration_rejected");
+        }
+        other => panic!("expected the typed initial-child failure, got {other:?}"),
+    }
+    assert_eq!(
+        later_attempts.load(Ordering::SeqCst),
+        0,
+        "OTP stops at the first failed initial child"
+    );
+
+    // A failed OTP supervisor init terminates already-started children and
+    // removes its registered name before start_link returns. Reusing both names
+    // proves the failed tree is gone, not merely failing later in an unobserved
+    // drive task.
+    let replacement_child = Child::process(atom("started_before_failure"), || {
+        ProcessSpec::async_task(atom("started_before_failure"), |mut ctx| async move {
+            ctx.ready();
+            while ctx.recv::<Stop>().await.is_some() {}
+            Ok(())
+        })
+    });
+    let _replacement = node
+        .spawn_supervisor(
+            SupervisorSpec::new()
+                .named(atom("failed_start_sup"))
+                .child(replacement_child),
+        )
+        .expect("failed startup releases the supervisor and child names");
+
+    assert_eq!(dream.stop(), ShutdownOutcome::Drained);
+}
+
+#[test]
 fn a_minimal_native_application_restarts_a_process_spec_child() {
     let dream = Dream::start(DreamConfig::new().thread_ceiling(1)).expect("start minimal VM");
     let node = dream.node().clone();

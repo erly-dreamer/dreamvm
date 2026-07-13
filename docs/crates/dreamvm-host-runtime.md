@@ -153,6 +153,13 @@ and nested Rust supervisors. `Child::process` invokes its factory for the
 initial child and every restart so each instance receives a fresh `ProcessSpec`
 and `FnOnce` body.
 
+`Node::spawn_supervisor` starts initial children in specification order and
+returns only after the complete tree acknowledges initialization. If an
+initial child fails, later children are not started, already-started children
+are stopped in reverse order, and the supervisor is removed before the error
+returns. `SpecError::StartFailed` retains the child id and typed spawn, init,
+timeout, or nested-supervisor cause.
+
 Rust-authored trees accept Rust children only. BEAM `{M, F, A}` child starts
 belong in an Erlang or Elixir supervisor, which owns the OTP `start_link`
 handshake. A BEAM supervisor can still own a registered Rust service through
@@ -279,9 +286,9 @@ runtime remains the embedder's responsibility.
 - `compile_and_load` and `compile_and_load_blocking` have no filesystem or epp
   context. They do not resolve includes or preserve source-file chunks like
   `erlc`.
-- Typed gen_servers do not expose deferred replies. Applications needing
-  `CallReply::Defer` must use the raw gen_server API. A foreign typed call that
-  returns `Continue` remains unanswered.
+- A foreign typed call whose `handle_foreign` callback returns `Continue`
+  remains unanswered. Use a reply or stop action when that caller needs a
+  terminal result.
 - Rust-authored supervisors use `one_for_one` fixed trees. Other restart
   strategies, dynamic child operations, and `{M, F, A}` child starts remain
   BEAM-side.
