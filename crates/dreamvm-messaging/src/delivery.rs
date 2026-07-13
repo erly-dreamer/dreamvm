@@ -1,4 +1,4 @@
-//! [`Delivery<T>`] and [`classify`] -- the OTP envelope unwrapped exactly once.
+//! Decode received terms into typed mailbox deliveries.
 
 use dreamvm_bif_traits::{KernelMask, Sig};
 use dreamvm_nif::{Decode, TermRef};
@@ -8,26 +8,16 @@ use erly_symbols::{Atom, Pid, Ref};
 use crate::kernel::NodeInfo;
 use crate::reply::ReplyTo;
 
-/// A received message, with its OTP envelope unwrapped exactly once.
+/// A received message after classifying its OTP envelope.
 ///
-/// OWNED: a `Delivery` borrows NOTHING from the fiber or its `Env` -- the
-/// term-bearing arms ([`Foreign`](Delivery::Foreign), and the `Down`/`Exit`
-/// reasons) hold detached [`OffHeapTerm`] backings. This is the owned-delivery
-/// invariant the suspend borrow law rests on (`03-env-and-suspend.md`).
+/// The term-bearing variants own detached [`OffHeapTerm`] values. A delivery
+/// may therefore live across a cooperative suspension without borrowing from a
+/// process heap. [`Foreign`](Delivery::Foreign) preserves any message that did
+/// not decode as `T`, so protocol enums do not need their own catch-all variant.
 ///
-/// [`Foreign`](Delivery::Foreign) is a variant of the enum ITSELF, so an
-/// exhaustive match cannot skip the open world -- a term that decoded as none
-/// of your protocol lands there with its bytes intact. The protocol enum `T`
-/// therefore carries NO catch-all variant (adding one would double-model the
-/// open world).
-///
-/// The kernel-event arms (`Signal`/`NodeUp`/`NodeDown`/`PgJoin`/`PgLeave`) are
-/// produced by [`classify_with_kernel`] only when the receiving process has
-/// armed the matching [`KernelMask`] source (C7,
-/// `04-messaging.md`). Pre-1.0, additive variants are deliberately
-/// compile-visible to exhaustive matches (the open world is MATCHED, never
-/// silently grown), so this enum carries no `#[non_exhaustive]` (ADR 0007; and
-/// it would break the Foreign-enforcement-by-exhaustiveness law).
+/// [`classify`] produces the call, cast, info, down, exit, and foreign variants.
+/// [`classify_with_kernel`] can also produce signal, node, and pg variants when
+/// their source is enabled in [`KernelMask`].
 pub enum Delivery<T> {
     /// A `{'$gen_call', {FromPid, Tag}, Msg}` -- a synchronous request. `msg`
     /// is the decoded protocol value; `from` is the typed reply capability.
@@ -99,14 +89,10 @@ pub enum Delivery<T> {
 }
 
 impl<T> Delivery<T> {
-    /// FALLIBLE borrow of the raw backing. Only the term-bearing arm
-    /// ([`Foreign`](Delivery::Foreign)) carries one -- `Down`/`Exit` reasons are
-    /// already owned typed slots, and the decoded arms hold `T`, not a term.
+    /// Borrow the raw term held by [`Delivery::Foreign`].
     ///
-    /// `Option`, not `Result` (a landed-shape refinement of `03`'s "fallible"
-    /// wording): there is no error to report, just arms with no raw backing.
-    /// The prototyped-and-rejected alternative (per-variant `Msg<T>` wrappers)
-    /// is documented in `03`; do not resurrect it.
+    /// Other variants return `None`: decoded messages contain `T`, while down
+    /// and exit reasons are exposed through their own fields.
     #[inline]
     pub fn borrow(&self) -> Option<TermRef<'_>> {
         match self {
@@ -116,20 +102,15 @@ impl<T> Delivery<T> {
     }
 }
 
-/// THE envelope unwrap, exactly once. Used by every native receiver (fiber
-/// recv, in-scheduler specialist, test facade). NOT used by the erly
-/// `GenServer` core, which owns its own service-side classify -- they coexist
-/// by design (`04-messaging.md`).
+/// Classify one owned mailbox term.
 ///
 /// Recognised envelopes:
 ///
-/// - `{'$gen_call', {FromPid, Tag}, Msg}` -> [`Call`](Delivery::Call). `Tag` is
-///   EITHER a plain `reference()` OR the OTP-24+ `[alias | Ref]` improper list
-///   (`gen.erl` `do_call/4`, lines 239-268; the alias form is what a modern
-///   `GenServer.call` emits). A `Call` whose inner `Msg` fails to decode
-///   becomes [`Foreign`](Delivery::Foreign) with the whole original term and
-///   the `ReplyTo` NOT extracted -- an un-replied foreign call times out
-///   caller-side, BEAM-faithfully.
+/// - `{'$gen_call', {FromPid, Tag}, Msg}` becomes
+///   [`Call`](Delivery::Call). `Tag` may be a plain reference or the OTP 24+
+///   `[alias | Ref]` form. If `Msg` does not decode as `T`, the complete
+///   envelope becomes [`Foreign`](Delivery::Foreign) and no reply capability
+///   is extracted.
 /// - `{'$gen_cast', Msg}` -> [`Cast`](Delivery::Cast).
 /// - `{'DOWN', Ref, process, Pid, Reason}` -> [`Down`](Delivery::Down).
 /// - `{'EXIT', Pid, Reason}` -> [`Exit`](Delivery::Exit).
@@ -150,8 +131,8 @@ pub fn classify<T: Decode>(msg: OffHeapTerm) -> Delivery<T> {
     }
 }
 
-/// [`classify`] with kernel-event recognition gated by `mask` (C7,
-/// `04-messaging.md` "The kernel is message-shaped").
+/// Classify one mailbox term and recognize the kernel sources enabled by
+/// `mask`.
 ///
 /// When a source's [`KernelMask`] bit is set, the matching wire shape is
 /// recognised BEFORE the protocol decode and yields its kernel arm:
@@ -164,11 +145,10 @@ pub fn classify<T: Decode>(msg: OffHeapTerm) -> Delivery<T> {
 ///   [`PgJoin`](Delivery::PgJoin) / [`PgLeave`](Delivery::PgLeave)
 ///   (`pg.erl` `notify/5`).
 ///
-/// A shape whose source bit is NOT set falls through to [`classify`] unchanged
-/// -- so a user protocol carrying a `{nodeup, X}`-shaped `Info` term is only
-/// ever misread as a kernel event if the process actually opted into that
-/// source. `classify(msg)` is exactly `classify_with_kernel(msg,
-/// KernelMask::EMPTY)`.
+/// A shape whose source bit is not set falls through to [`classify`] unchanged.
+/// A user protocol may therefore use a kernel-like tuple without it becoming a
+/// kernel event unless the process subscribed to that source. Calling
+/// `classify(msg)` is equivalent to using an empty mask.
 pub fn classify_with_kernel<T: Decode>(msg: OffHeapTerm, mask: KernelMask) -> Delivery<T> {
     // Kernel arms are decided from a borrow and carry only OWNED values (Sig,
     // detached refs/pids/terms), so a miss leaves `msg` untouched to hand to

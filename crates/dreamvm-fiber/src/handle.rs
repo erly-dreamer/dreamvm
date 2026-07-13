@@ -516,20 +516,14 @@ impl<'y> Fiber<'y> {
     ///
     /// Arms this fiber's PG kernel-mask bit first, so subsequent
     /// `{Ref, join|leave, Group, Pids}` deltas classify as
-    /// [`Delivery::PgJoin`](dreamvm_messaging::Delivery::PgJoin) /
+    /// [`Delivery::PgJoin`] /
     /// `PgLeave`, then gen_calls the
     /// registered `scope` process with OTP-29's real protocol and returns its
     /// snapshot.
     ///
-    /// OTP-29 wire (cited, `~/github/erlang/otp` @ OTP-29.0): the pg scope
-    /// process is a `data_publisher` gen_server (`pg.erl:214` ->
-    /// `data_publisher:start_link(Scope, pg)`); `pg:monitor(Scope, Group)` is
-    /// `data_publisher:subscribe(Scope, {group, Group})` (`pg.erl:331`) =
-    /// `gen_server:call(Scope, {subscribe, {group, Group}}, infinity)`
-    /// (`data_publisher.erl:153`), replying `{Ref, [Pids]}` (`pg.erl:556`
-    /// `new_subscription({group, Group}, _) -> get_members(Scope, Group)`). NOT
-    /// the pre-OTP-25 `{monitor, Group}` shape. Deltas ride
-    /// `erlang:send(Pid, {Ref, join, Group, Pids})` (`pg.erl:644`).
+    /// The call uses OTP 29's `{subscribe, {group, Group}}` protocol. The
+    /// returned reference also tags subsequent
+    /// `{Ref, join|leave, Group, Pids}` deliveries.
     pub fn pg_monitor(
         &mut self,
         scope: erly_symbols::Atom,

@@ -143,8 +143,8 @@ use crate::SubstrateWiring;
 ///
 /// Its `ProcessTable` pid is the identity `code_server` is registered to, so
 /// inbound `'$gen_call'` / `{code_call, ...}` terms land in this process's
-/// mailbox; the scheduler drives them through [`Self::handle_message`], which
-/// forwards each to the tokio task. Its lifecycle owns the task's: on exit,
+/// mailbox; its `RustProcess` implementation forwards each message to the
+/// Tokio task. Its lifecycle owns the task's: on exit,
 /// `Drop` closes the inbound channel and the drive loop ends.
 ///
 /// Built in two steps -- [`Self::new`] (before `spawn_rust_process`, to obtain
@@ -277,8 +277,8 @@ impl dreamvm_rust_process::RustProcess for SupervisedCodeHost {
 /// remains the authoritative front door for dynamic loading; this host is the
 /// gen_server *query* facade for `get_object_code` / `all_loaded`.
 ///
-/// Follows the same 4-step pattern as [`install_file_server_2`] /
-/// [`install_erpc_host`] / [`install_io_host`]: new -> spawn -> start -> settle.
+/// It uses the same construction order as the other runtime hosts: create the
+/// bridge, spawn its process, start the task, then let the scheduler settle.
 pub fn install_code_host(sched: &mut Scheduler, runtime: &Handle) -> ErlPid {
     use dreamvm_code_server::LoadedFilename;
     use std::path::PathBuf;

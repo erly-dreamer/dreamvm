@@ -1,35 +1,22 @@
-//! Rust-side supervision-tree authoring sugar (v0.8 C1b).
-//!
-//! C1 shipped the machinery -- [`spawn_supervisor`] over
-//! `erly-supervisor-host-core`, driving OTP restart strategies, restart types,
-//! shutdown escalation, `auto_shutdown`, and restart intensity. But authoring a
-//! tree over it meant hand-rolling `Vec<SupervisedChildSpec>`, wiring each
-//! [`ChildFactory`] closure, and getting the OTP child-spec defaults right by
-//! hand. On the BEAM side you author with `supervisor:start_link/2` + a
-//! child-spec list; an embedder (`14`, E7 rung 1) has no Elixir side to author
-//! on. This module is that authoring surface for Rust.
+//! Build OTP-style supervision trees in Rust.
 //!
 //! [`SupervisorSpec`] is a builder carrying OTP supervisor flags (strategy,
 //! intensity, `auto_shutdown`) and a list of [`Child`]ren. Applications start
 //! it through [`Node::spawn_supervisor`](crate::Node::spawn_supervisor). A child
-//! is one of four kinds mixed freely in one tree:
+//! may be:
 //!
-//! - a **native** Rust `gen_server` ([`Child::gen_server`], over C1's
-//!   [`spawn_gen_server`]);
+//! - a Rust gen_server created with [`Child::gen_server`];
 //! - a restartable async, thread, or fiber [`ProcessSpec`] factory
 //!   ([`Child::process`]);
-//! - a **nested** Rust-defined supervisor ([`Child::supervisor`], a whole
-//!   `SupervisorSpec` subtree);
+//! - a nested Rust-defined supervisor ([`Child::supervisor`]).
 //!
 //! With the `beam` feature, a tree can also describe a BEAM `{M, F, A}` child.
 //! That child shape is authorable but not yet startable from Rust supervision;
 //! validation returns `SpecError::BeamChildNotYetSupported`.
 //!
-//! This is **sugar only**: no new runtime semantics. [`SupervisorSpec::start`]
-//! validates the tree against OTP's spec rules, then lowers it onto the exact
-//! C1 [`spawn_supervisor`] / [`SpawnChildRequest`](dreamvm_sched::SpawnChildRequest)
-//! machinery. Values and semantics are OTP's, cited against
-//! `stdlib/src/supervisor.erl` per knob.
+//! [`SupervisorSpec::start`] validates the tree against OTP's child-spec rules
+//! and starts it through [`spawn_supervisor`]. The builder does not introduce a
+//! second supervision model.
 //!
 //! # Runtime-agnostic tree
 //!
@@ -73,10 +60,9 @@ const DEFAULT_WORKER_SHUTDOWN_MS: u64 = 5000;
 /// A validation failure raised at tree-build time by [`SupervisorSpec::validate`]
 /// / [`SupervisorSpec::start`], before anything is spawned.
 ///
-/// The `Significant*` / duplicate-id variants mirror OTP's `start_child`
-/// spec checks (`supervisor.erl:2200-2210`, `check_startspec`); the
-/// `*NotYetSupported` variants are DREAM capability gaps that ride later
-/// increments.
+/// The significant-child and duplicate-id variants mirror OTP's child-spec
+/// validation. The `*NotYetSupported` variants identify currently unsupported
+/// DREAM capabilities.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpecError {
     /// Two children in one supervisor share an id. OTP requires unique child
@@ -99,19 +85,18 @@ pub enum SpecError {
         /// The offending child id.
         id: Atom,
     },
-    /// A `simple_one_for_one` tree. Dynamic children are not yet startable
-    /// through the C1 supervisor seam (a bounded C1 follow-up).
+    /// A `simple_one_for_one` tree. Rust supervision does not yet expose its
+    /// dynamic-child operations.
     SimpleOneForOneNotYetSupported,
-    /// A BEAM `{M, F, A}` child. Starting arbitrary `M:F(A)` from the native
-    /// side needs the C3 `eval` boundary; the child is otherwise a valid spec.
+    /// A BEAM `{M, F, A}` child. Rust supervision cannot start this child kind
+    /// yet.
     #[cfg(feature = "beam")]
     BeamChildNotYetSupported {
         /// The child id that carried the BEAM start.
         id: Atom,
     },
-    /// The validated tree failed to START -- today only a supervisor name
-    /// collision (the OTP `{already_started, Pid}` posture). `reason` is the
-    /// rendered start-failure reason.
+    /// The validated tree could not start. `reason` contains the runtime's
+    /// start-failure detail.
     StartFailed {
         /// The rendered start-failure reason.
         reason: String,
@@ -156,8 +141,7 @@ impl std::fmt::Display for SpecError {
 
 impl std::error::Error for SpecError {}
 
-/// A BEAM `{Module, Function, Args}` child start (OTP `apply(M, F, A)`),
-/// carried until the C3 `eval` boundary can run it.
+/// A BEAM `{Module, Function, Args}` child start (OTP `apply(M, F, A)`).
 #[derive(Debug, Clone)]
 #[cfg(feature = "beam")]
 pub struct BeamMfa {
@@ -207,8 +191,7 @@ pub struct Child {
 }
 
 impl Child {
-    /// A native Rust `gen_server` child (the default service home), registered
-    /// under `name` and started through C1's [`spawn_gen_server`]. Defaults to
+    /// A native Rust `gen_server` child registered under `name`. Defaults to
     /// a `worker` (5000ms shutdown). The child id is `name`; override it with
     /// [`Child::id`] if the registered name and the supervisor-internal id must
     /// differ.
@@ -231,7 +214,7 @@ impl Child {
         }
     }
 
-    /// A native child started by a raw [`ChildFactory`] (the C1 primitive), for
+    /// A native child started by a raw [`ChildFactory`], for
     /// cases the `gen_server` helper does not cover (a hand-built factory, a
     /// non-gen_server native process). `id` names the child in the tree.
     /// Defaults to a `worker`.
@@ -276,11 +259,11 @@ impl Child {
         }
     }
 
-    /// A BEAM `{Module, Function, Args}` child. Authorable today so a tree can
-    /// be written against the final mixed-child surface, but NOT yet startable
-    /// from native supervision -- [`SupervisorSpec::start`] rejects a tree
-    /// containing one with [`SpecError::BeamChildNotYetSupported`] (rides C3).
-    /// Defaults to a `worker`.
+    /// A BEAM `{Module, Function, Args}` child.
+    ///
+    /// Native supervision cannot start this child kind yet.
+    /// [`SupervisorSpec::start`] rejects the tree with
+    /// [`SpecError::BeamChildNotYetSupported`]. Defaults to a `worker`.
     #[cfg(feature = "beam")]
     pub fn beam(id: Atom, module: Atom, function: Atom, args: Vec<EtfTerm>) -> Self {
         Self {
@@ -421,13 +404,13 @@ impl SupervisorSpec {
         self.auto_shutdown
     }
 
-    /// Validate the tree against OTP's supervisor spec rules WITHOUT starting
-    /// it -- the build-time gate [`start`](Self::start) runs first. Recurses
+    /// Validate the tree against OTP's supervisor spec rules without starting
+    /// it. [`start`](Self::start) performs the same validation first. Recurses
     /// into nested supervisors, so a bad grandchild fails the whole tree.
     ///
     /// Rejects: `simple_one_for_one` (not yet supported), duplicate child ids,
     /// the two `significant` bad-combinations (`supervisor.erl:2207-2210`), and
-    /// BEAM `{M, F, A}` children (rides C3).
+    /// BEAM `{M, F, A}` children.
     pub fn validate(&self) -> Result<(), SpecError> {
         // OTP allows simple_one_for_one, but the C1 seam has no dynamic-child
         // path yet, so a tree that names it cannot be lowered.
@@ -468,8 +451,12 @@ impl SupervisorSpec {
         Ok(())
     }
 
-    /// Validate, lower onto C1's [`spawn_supervisor`] machinery, and start the
-    /// tree, returning the supervisor's pid.
+    /// Validate and start the tree, returning the supervisor's pid.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpecError`] for invalid child specifications, unsupported
+    /// child kinds, or a runtime start failure.
     ///
     /// `runtime` is bound into every native child factory and nested subtree
     /// here (the tree definition is runtime-agnostic until this point). As with
@@ -502,7 +489,7 @@ impl SupervisorSpec {
         })
     }
 
-    /// Lower each [`Child`] to a C1 [`SupervisedChildSpec`] against `runtime`.
+    /// Lower each [`Child`] to a [`SupervisedChildSpec`] against `runtime`.
     /// Infallible: [`validate`](Self::validate) has already rejected the
     /// unsupported arms, so BEAM children never reach here (the defensive arm
     /// in [`ChildSource::lower`] guards a logic drift without panicking).

@@ -1,50 +1,13 @@
-//! The default service home: a supervised Rust `gen_server` on DREAM's
-//! substrate (v0.8 C1, the two-home rule's Home 1).
+//! Hosted Rust services using the standard `gen_server` protocol.
 //!
-//! This is the wiring that makes `erly-genserver-core`'s substrate-generic
-//! [`GenServer`] callback model the DEFAULT home for a supervised Rust service
-//! on DREAM (`docs/rust-interop/01-tiers.md`, "Home 1 -- erly-hosted service").
-//! A Rust developer implements the `GenServer` trait (init / handle_call /
-//! handle_cast / handle_info / handle_continue / handle_sys / terminate) and
-//! calls [`spawn_gen_server`]; the service then runs as a supervised
-//! [`RustProcess`] with a real pid, reachable from BEAM with an ordinary
-//! `gen_server:call` / `gen_server:cast` to its registered name, with full
-//! call / cast / receive-timeout / continue semantics.
+//! Implement [`GenServer`] and call [`spawn_gen_server`] to create a supervised
+//! process with a real pid and registered name. BEAM callers use ordinary
+//! `gen_server:call/2` and `gen_server:cast/2`; DREAM forwards the protocol to
+//! the substrate-neutral callbacks in `erly-genserver-core`.
 //!
-//! It is **wiring, not new design**: the gen_server behaviour lives entirely in
-//! `erly-genserver-core` (the single behaviour layer -- duplicating it over
-//! `NativeProcess` is exactly what ADR 0012 retired), and DREAM contributes only
-//! the drive loop that produces [`SubstrateEvent`]s from the process mailbox and
-//! threads them through the core's [`dispatch_event`] + [`apply_outcome`].
-//!
-//! # The shape (mirrors `SupervisedNetKernelHost`, C11)
-//!
-//! - [`spawn_gen_server`] runs `G::init` on the caller's thread (OTP's
-//!   `init_it/6` simplification the core already documents), registers the name
-//!   atomically onto a mint-first [`RustProcess`] pid so no caller can race a
-//!   `gen_server:call` before the mailbox is live, and launches the tokio drive
-//!   task. On `init` failure it tears the process down (unregister + exit) and
-//!   returns [`GenServerError::InitFailed`], never leaking a slot -- exactly
-//!   OTP's `gen_server:init_it/6`.
-//! - The [`RustProcess`] ([`SupervisedGenServer`]) forwards each inbound mailbox
-//!   term (a `'$gen_call'` / `'$gen_cast'` / `{system, ...}` / plain message /
-//!   fired-timer message) to the drive task; the scheduler drives its mailbox
-//!   like any other native process. On process exit `Drop` closes the inbound
-//!   channel and the drive loop ends.
-//! - The tokio drive task ([`drive`], private) owns a [`DreamSubstrateTx`] +
-//!   the callback state + a [`TimeoutTimer`]. It decodes each inbound term into a
-//!   [`SubstrateEvent`], arbitrates it against the receive-timeout, dispatches it
-//!   through the callbacks, and applies the reply via the substrate. The
-//!   `{noreply, State, Timeout}` receive-timeout rides A6's wheel through the
-//!   push-only substrate timer op (`DreamSubstrateTx::start_timer`).
-//!
-//! # Supervision
-//!
-//! The service is supervised the way every host in this crate is: its lifecycle
-//! is tied to its [`RustProcess`], a panic in a callback is surfaced loudly and
-//! (P2 exit-to-peers) translated into a real `{rust_panic, Msg}` BEAM exit so
-//! linked / monitoring peers see a reason. A Rust-side OTP supervisor *tree*
-//! over these services is `gen_supervisor_host` (C1's second half).
+//! Initialization runs before the drive task starts. A failed initialization
+//! removes the registered name and process slot. Callback panics become BEAM
+//! exit reasons so links, monitors, and supervisors observe the failure.
 
 use std::sync::Arc;
 
@@ -276,8 +239,8 @@ struct GenServerBoot<S> {
     init_continue: Option<EtfTerm>,
 }
 
-/// Spawn a supervised Rust gen_server as the default DREAM service, registered
-/// under `name`, and return its pid (v0.8 C1).
+/// Spawn a supervised Rust gen_server, register it under `name`, and return its
+/// pid.
 ///
 /// The generic service-home entry point: `G` is any `erly-genserver-core`
 /// [`GenServer`]. The service runs supervised with a real pid and answers
@@ -347,17 +310,15 @@ where
 }
 
 /// Spawn a supervised Rust gen_server that sheds its working state after
-/// `hibernate_after` of idleness (v0.8 F1).
+/// `hibernate_after` of idleness.
 ///
-/// Identical to [`spawn_gen_server`] in every BEAM-visible respect -- same pid,
-/// same registered name, same call/cast/info semantics -- plus the
-/// [`Hibernate`] contract: after an idle stretch the drive task trades `G::State`
-/// for `G::Dormant`, drops the working state (Rust frees its allocations), and
-/// parks; the next message rebuilds it. OTP's `hibernate_after` option
-/// (`gen_server.erl:2324`), for the Rust service tier.
+/// Calls, casts, and ordinary messages behave as they do for
+/// [`spawn_gen_server`]. After the idle period, the runtime converts `G::State`
+/// into `G::Dormant`; the next message resumes the working state before it is
+/// dispatched.
 ///
-/// `HibernateAfter::Never` is accepted and simply never fires -- so a caller can
-/// plumb the policy through from config without branching.
+/// [`HibernateAfter::Never`] disables hibernation without requiring a separate
+/// spawn path.
 pub fn spawn_hibernating_gen_server<G: Hibernate>(
     sched: &mut Scheduler,
     name: Atom,

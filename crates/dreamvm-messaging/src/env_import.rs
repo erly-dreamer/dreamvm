@@ -4,27 +4,17 @@
 //! calling BEAM process through [`EnvOps::apply`]. The callee shares that
 //! process's reductions and failure boundary.
 //!
-//! # Why this lives in `dreamvm-messaging`
-//!
-//! `dreamvm-messaging` already bridges `EnvOps` and the typed codec, so it can
-//! provide this host without adding an upward dependency to the environment
-//! crate.
-//!
-//! # Why `RefCell`
+//! # Borrowing
 //!
 //! [`InlineImportHost::invoke_import_inline`] takes `&self` (the generated
 //! wrapper holds the host by shared reference), while [`EnvOps::apply`] needs
-//! `&mut`. The
-//! borrow is uncontended by construction -- an import call is not re-entrant into
-//! this host from the same thread while the `apply` is running, because the
-//! applied code runs on the interpreter's own dispatch loop, not through this
-//! type -- so a `RefCell` is the honest, checked way to bridge the two. A
-//! double-borrow would be a real invariant violation, and it would panic loudly
-//! rather than silently aliasing.
+//! `&mut`. A `RefCell` performs that checked borrow. Calls are not re-entrant
+//! through this host while the interpreter applies the target, so a double
+//! borrow indicates an internal invariant violation.
 //!
 //! # Suspension
 //!
-//! `Env::apply` runs the callee INLINE, on the caller's stack. A callee that
+//! `EnvOps::apply` runs the callee inline on the caller's stack. A callee that
 //! tries to suspend (a `receive`, a trap) has nowhere to park, so the
 //! interpreter raises the catchable `error:{inline_apply_suspended, {M, F, A}}`.
 //! This host recognises that reason structurally and surfaces it as
@@ -44,7 +34,7 @@ use dreamvm_term::{AtomIndex, FunClosure, FunKind, ReprView, Term};
 use dreamvm_bif_traits::EnvOps;
 
 /// The in-scheduler [`InlineImportHost`]: runs an `#[import(inline)]` MFA through
-/// [`Env::apply`] on the calling process.
+/// [`EnvOps::apply`] on the calling process.
 ///
 /// Built from the `&mut dyn EnvOps` a `#[bif(wants_env = true)]` body holds:
 ///
@@ -104,8 +94,8 @@ fn external_fun(reg: &BeamImportRegistration) -> Term {
 
 /// Map the raised exception onto the import boundary's typed error.
 ///
-/// Both special shapes are recognised STRUCTURALLY -- from the reason term, and
-/// only when it names THIS import's own target. A callee that itself hit an
+/// Both special shapes are recognized from the reason term and only when it
+/// names this import's own target. A callee that itself hit an
 /// `undef` deeper in its call chain is the callee's raised exception, not a
 /// stale import target, which is the same discipline `Node`'s import host
 /// applies.
@@ -136,8 +126,7 @@ fn beam_exception(exc: &Exception) -> BeamException {
     }
 }
 
-/// `{inline_apply_suspended, {M, F, A}}` naming this import's target -- the R6
-/// fault: the callee tried to park while running on the caller's own stack.
+/// Recognize `{inline_apply_suspended, {M, F, A}}` for this import target.
 fn inline_suspended(reason: &Term, reg: &BeamImportRegistration) -> Option<ImportError> {
     let ReprView::Tuple(elems) = reason.view() else {
         return None;

@@ -88,8 +88,8 @@ pub enum HostCommand {
     /// `pg:monitor_scope(Scope)` -- subscribe `subscriber` to every group.
     ///
     /// Replies with the fresh monitor `Ref` and the current scope snapshot.
-    /// Subsequent membership changes arrive as [`HostEvent::Notification`]s
-    /// carrying this `Ref`.
+    /// Subsequent membership changes arrive as [`HostEvent`] values carrying
+    /// this `Ref` in their notification term.
     MonitorScope {
         /// The scope registry to subscribe to.
         scope: Atom,

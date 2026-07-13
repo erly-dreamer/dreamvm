@@ -1,46 +1,22 @@
-//! The async and thread process tiers (v0.8 D1/D2, `docs/rust-interop/01-tiers.md`
-//! Home 3 + Home 4): a tokio task, or a bounded-pool OS thread, that IS a pid.
+//! Native processes backed by Tokio tasks, OS threads, or stackful fibers.
 //!
-//! Both tiers share one physics: they NEVER touch the native-await (A5/fiber)
-//! seam -- they wait on a channel, and answer a `Delivery::Call` off `Env` via
-//! [`ReplyTo::reply_via`](dreamvm_messaging::ReplyTo::reply_via) through the
-//! `Node` handle (`03-env-and-suspend.md`, "Who may suspend"). The stack lives
-//! on tokio (async) or the OS (thread); everything else -- pid, mailbox, links,
-//! monitors, supervision, the init handshake, the exit contract -- is identical
-//! to every other process home by construction.
+//! Each process has an ordinary pid and mailbox. The scheduler forwards
+//! messages to the selected execution home over a channel; the process answers
+//! calls through its captured [`Node`](crate::Node) handle rather than a BIF
+//! call environment.
 //!
-//! # The shape (reuses the C1 gen_server bridge verbatim)
+//! Spawning uses a separate initialization acknowledgement so the scheduler
+//! never waits for code which it must itself drive. The body acknowledges by
+//! calling `ready`, receiving its first message, or returning. Errors and
+//! panics before that point are reported as initialization failures.
 //!
-//! A spawned tier process is a [`SupervisedGenServer`](crate::gen_server_host)-shaped
-//! bridge: a [`RustProcess`] whose state is one channel sender. The scheduler
-//! drives its mailbox; [`handle_message`](RustProcess::handle_message) forwards
-//! each inbound term to the tier's own task/thread verbatim; `Drop` closes the
-//! channel, so a torn-down pid's task observes `recv() -> None` and returns.
+//! # Exit behavior
 //!
-//! # The init handshake (P3, the scheduler-safety law)
-//!
-//! The spawn factory runs ON the scheduler thread (via the C1
-//! [`SpawnChildRequest`](dreamvm_sched::SpawnChildRequest) seam), so it must
-//! never block on the task's init. It mints the pid, sets flags + links, installs
-//! the host, spawns the task, and returns the pid immediately. The init-ACK
-//! travels a separate caller-side channel: [`Node::spawn_process`](crate::Node)
-//! (off the scheduler) blocks on it under the init timeout, and the tier's ctx
-//! fires it at whichever comes first -- the body's first [`AsyncCtx::recv`],
-//! an explicit [`AsyncCtx::ready`], or body completion. A body `Err`/panic
-//! BEFORE the ack becomes a typed init failure to the spawner (the pid torn
-//! down), distinguishing "init failed" from "crashed immediately" exactly as
-//! `proc_lib:start_link` does.
-//!
-//! # The exit contract (P1/P5)
-//!
-//! A body returns `Result<(), ExitReason>`: `Ok` exits `normal`, `Err(reason)`
-//! exits with that reason, a panic exits `{rust_panic, Msg}` -- the closure's
-//! return value IS the exit reason (`05-lifecycle.md`). A trapping tier process
-//! reads [`Delivery::Exit`](dreamvm_messaging::Delivery::Exit) from its mailbox;
-//! a non-trapping one is torn down VM-side and its channel closes, so the body's
-//! `recv()` returns `None` and it must return promptly (its cleanup runs; the
-//! exit reason is already applied). `trap_exit` defaults FALSE (the OTP process
-//! default; the gen_server's `true` is its own home's choice).
+//! `Ok(())` exits normally, `Err(reason)` uses that reason, and a panic exits
+//! with `{rust_panic, Message}`. A process trapping exits receives
+//! [`Delivery::Exit`](dreamvm_messaging::Delivery::Exit). Otherwise the VM
+//! closes its channel and the body should return promptly. `trap_exit` defaults
+//! to `false`.
 
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
@@ -78,10 +54,10 @@ pub(crate) type AsyncBody = Box<
 pub(crate) type ThreadBody = Box<dyn FnOnce(ThreadCtx) -> Result<(), ExitReason> + Send>;
 
 /// A fiber body's boxed closure: `FnOnce(&mut Fiber) -> Result<(), ExitReason>`
-/// (Home 2). The body's ONE argument is `&mut Fiber` (03's ownership triangle);
+/// The body's argument is `&mut Fiber`;
 /// it waits on its mailbox with the `Fiber` receive verbs (`recv` / `recv_for`
 /// / `recv_refs` / `sleep`) and returns `Result<(), ExitReason>` -- the
-/// closure's return IS the exit reason, exactly like the async/thread tiers.
+/// closure's return is the exit reason, like the async and thread homes.
 pub(crate) type FiberBody =
     Box<dyn for<'y> FnOnce(&mut Fiber<'y>) -> Result<(), ExitReason> + Send>;
 
@@ -100,15 +76,15 @@ mod sealed_exit_reason {
     impl Sealed for dreamvm_process::ExitReason {}
 }
 
-/// Ergonomic [`ExitReason`] constructors for tier bodies. `ExitReason` lives in
-/// `dreamvm-process` (identity is not forked, ADR 0004-in-spirit); this adds the
-/// `05-lifecycle.md` spellings (`ExitReason::shutdown("x")`) as an extension
-/// trait, so a body reads `Err(ExitReason::shutdown(..))` with the trait in
-/// scope.
+/// Convenient [`ExitReason`] constructors for native process bodies.
+///
+/// With this extension trait in scope, a body may return
+/// `Err(ExitReason::shutdown("reason"))` or
+/// `Err(ExitReason::stop("reason"))` without constructing raw terms.
 ///
 /// Sealed: implemented for `ExitReason` and nothing else.
 ///
-/// stability: experimental
+/// **Stability: experimental.** The constructors may change before 1.0.
 pub trait ExitReasonExt: sealed_exit_reason::Sealed {
     /// `{shutdown, Reason}` -- the supervisor-honoured graceful stop
     /// (`:transient` restart reads it exactly as an Elixir child's).
@@ -223,11 +199,11 @@ fn fresh_monitor_ref(node: &Atom) -> ErlRef {
 // The async ctx
 // ---------------------------------------------------------------------------
 
-/// The handle an async-tier body receives: its pid, its mailbox, and the init
-/// ack. The async tier waits on the channel (`.await`); it never suspends
-/// through the VM, so it has no `Env` and no suspend verbs -- replies go through
-/// [`ReplyTo::reply_via`](dreamvm_messaging::ReplyTo::reply_via) + a captured
-/// `Node`.
+/// The pid, mailbox, and lifecycle effects available to an async process body.
+///
+/// Receiving awaits a Tokio channel rather than suspending through a VM `Env`.
+/// Reply to a captured call with
+/// [`ReplyTo::reply_via`](dreamvm_messaging::ReplyTo::reply_via) and a `Node`.
 pub struct AsyncCtx {
     pid: ErlPid,
     inbound: UnboundedReceiver<Term>,
@@ -310,7 +286,7 @@ impl AsyncCtx {
     }
 
     /// Await the next message, classified into a typed [`Delivery`]. The first
-    /// call acks init success (P3). Returns `None` when the mailbox channel
+    /// call acknowledges successful initialization. Returns `None` when the mailbox channel
     /// closes -- the pid was torn down VM-side (a non-trapping exit, or VM
     /// shutdown); the body must return promptly.
     ///
@@ -349,11 +325,11 @@ impl std::fmt::Display for RecvTimeout {
 
 impl std::error::Error for RecvTimeout {}
 
-/// The handle a thread-tier body receives: its pid, its mailbox, and the init
-/// ack. The thread tier waits on the channel by BLOCKING the OS thread (genuine
-/// blocking is legal here); it never suspends through the VM, so it has no `Env`
-/// -- replies go through [`ReplyTo::reply_via`](dreamvm_messaging::ReplyTo::reply_via)
-/// + a captured `Node`.
+/// The pid, mailbox, and lifecycle effects available to a thread process body.
+///
+/// Receiving blocks this process's admitted OS thread. It does not suspend
+/// through a VM `Env`. Reply to a captured call with
+/// [`ReplyTo::reply_via`](dreamvm_messaging::ReplyTo::reply_via) and a `Node`.
 pub struct ThreadCtx {
     pid: ErlPid,
     inbound: StdReceiver<Term>,
@@ -440,7 +416,7 @@ impl ThreadCtx {
     }
 
     /// Block until the next message, classified into a typed [`Delivery`]. The
-    /// first call acks init success (P3). Returns `None` when the mailbox
+    /// first call acknowledges successful initialization. Returns `None` when the mailbox
     /// channel closes -- the pid was torn down VM-side; the body must return
     /// promptly.
     pub fn recv<T: Decode>(&mut self) -> Option<Delivery<T>> {
@@ -450,8 +426,9 @@ impl ThreadCtx {
     }
 
     /// Block for at most `timeout` for the next message (the thread-tier
-    /// receive-timeout idiom -- there is no `recv_for` verb; the async tier
-    /// composes `tokio::time::timeout` instead). The first call acks init.
+    /// receive-timeout operation. The async home composes
+    /// `tokio::time::timeout` around `recv` instead. The first call acknowledges
+    /// successful initialization.
     pub fn recv_timeout<T: Decode>(
         &mut self,
         timeout: Duration,
@@ -589,10 +566,10 @@ pub struct ProcessSpec<H> {
 }
 
 impl ProcessSpec<crate::home::AsyncTask> {
-    /// A Home 3 async task that IS a pid: `|ctx| async move { .. }`. The body
-    /// runs as a tokio task, waits on its mailbox with `ctx.recv().await`, and
-    /// returns `Result<(), ExitReason>` (the closure's return value IS the exit
-    /// reason). `name` is registered so the process is addressable by name
+    /// Create a process whose body runs as a Tokio task.
+    ///
+    /// The body receives with `ctx.recv().await` and returns
+    /// `Result<(), ExitReason>`. `name` is registered so the process is addressable by name
     /// (`Node::call(name, ..)`) as well as by the pid
     /// [`Node::spawn_process`](crate::Node::spawn_process) returns.
     pub fn async_task<F, Fut>(name: Atom, body: F) -> Self
@@ -613,14 +590,13 @@ impl ProcessSpec<crate::home::AsyncTask> {
 }
 
 impl ProcessSpec<crate::home::Thread> {
-    /// A Home 4 OS-thread process that IS a pid: `|ctx| { .. }`. The body runs
-    /// on a real, named OS thread from the bounded thread-tier pool (genuine
-    /// blocking is legal), waits on its mailbox with `ctx.recv()` /
-    /// `ctx.recv_timeout(..)`, and returns `Result<(), ExitReason>`. The home for
-    /// FFI-heavy and blocking-C-library code; `Node::*_blocking` are its call
-    /// twins. Spawning past the pool ceiling is a loud
-    /// [`SpawnProcessError::PoolSaturated`](crate::SpawnProcessError), never
-    /// thread-per-call.
+    /// Create a process whose body runs on an admitted OS thread.
+    ///
+    /// Choose this home for blocking libraries, FFI, or thread-affine work. The
+    /// body receives with `ctx.recv()` or `ctx.recv_timeout(..)` and returns
+    /// `Result<(), ExitReason>`. Spawning past the configured thread ceiling
+    /// returns [`SpawnProcessError::PoolSaturated`](crate::SpawnProcessError)
+    /// instead of queueing an unbounded thread.
     pub fn thread<F>(name: Atom, body: F) -> Self
     where
         F: FnOnce(ThreadCtx) -> Result<(), ExitReason> + Send + 'static,
@@ -638,12 +614,13 @@ impl ProcessSpec<crate::home::Thread> {
 }
 
 impl ProcessSpec<crate::home::Fiber> {
-    /// A Home 2 FIBER process that IS a pid (v0.8 D3): `|fib| { .. }`. The body
-    /// runs as blocking-STYLE Rust on a VM-owned coroutine stack, IN the
-    /// scheduler; it waits on its mailbox with the [`Fiber`] receive verbs
+    /// Create a process whose body runs on a VM-owned coroutine stack.
+    ///
+    /// The body uses blocking-style Rust while cooperating with the scheduler.
+    /// It waits on its mailbox with the [`Fiber`] receive methods
     /// (`fib.recv()` / `recv_for` / `recv_refs` / `sleep`) and returns
-    /// `Result<(), ExitReason>` (the closure's return value IS the exit reason).
-    /// The home for latency-coupled receive loops that want a straight-line
+    /// `Result<(), ExitReason>`. Choose this home for short, latency-coupled
+    /// receive loops that benefit from a straight-line
     /// stack rather than a callback state machine.
     ///
     /// `name` is registered so the process is addressable by name
@@ -652,12 +629,10 @@ impl ProcessSpec<crate::home::Fiber> {
     /// [`link_to_parent`](Self::link_to_parent), [`trap_exit`](Self::trap_exit),
     /// [`init_timeout`](Self::init_timeout).
     ///
-    /// The fiber body reaches VM effects through the [`Fiber`] handle: the
-    /// receive verbs (`recv`/`try_recv`/`recv_for`/`recv_refs`/`sleep`) plus the
-    /// effect verbs `self_pid` / `send` / `call` (D3 inc 6). To REPLY it routes
-    /// through a captured [`Node`](crate::Node) (`ReplyTo::reply_via`) -- 03
-    /// keeps the Env-pole `reply` out; `eval`/`monitor`/timers are still
-    /// deferred (`docs/rust-interop/known-issues.md`).
+    /// The [`Fiber`] handle also provides pid, send, call, link, monitor, and
+    /// demonitor operations. Reply to a captured call with `ReplyTo::reply_via`
+    /// and a [`Node`](crate::Node). Eval, unlink, native timers, and node
+    /// monitoring are not available from a fiber.
     pub fn fiber<F>(name: Atom, body: F) -> Self
     where
         F: for<'y> FnOnce(&mut Fiber<'y>) -> Result<(), ExitReason> + Send + 'static,
@@ -917,15 +892,12 @@ pub(crate) fn async_spawn_factory(
 // The thread tier (Home 4): a bounded OS-thread pool (P6)
 // ---------------------------------------------------------------------------
 
-/// The bounded thread-tier pool (P6). One named OS thread PER thread-tier
-/// process under a hard ceiling of permits: the tier hosts long-lived processes,
-/// so "never thread-per-call" forbids per-message threads, not per-process ones.
-/// A spawn past the ceiling is a loud [`SpawnProcessError::PoolSaturated`](crate::SpawnProcessError)
-/// -- no silent queueing. A thread's permit is returned when it exits.
+/// Admission control for thread-home processes.
 ///
-/// The ceiling is programmatic (a `SchedulerRuntime` / spawn-surface parameter,
-/// default [`DEFAULT_THREAD_CEILING`]); the `dream.toml` config key is a named
-/// residual for the config-validation increment.
+/// Each process owns one named OS thread while it runs. A hard permit ceiling
+/// prevents unbounded thread creation, and a permit returns to the pool when
+/// its process exits. Spawning at capacity returns
+/// [`SpawnProcessError::PoolSaturated`](crate::SpawnProcessError).
 pub struct ThreadTierPool {
     permits: Arc<Semaphore>,
 }

@@ -1,19 +1,18 @@
-//! [`ReplyTo`] -- the typed reply capability (DATA, not a connection).
+//! Reply capabilities for received gen_call requests.
 
 use dreamvm_bif_traits::EnvOps;
 use dreamvm_nif::Encode;
 use dreamvm_term::{Pid, Ref, ReprView, Term};
 
-/// The typed reply capability carried by [`Delivery::Call`](crate::Delivery::Call).
+/// The reply capability carried by [`Delivery::Call`](crate::Delivery::Call).
 ///
-/// DATA, not a connection: the receiver answers without knowing who asked or
-/// what language they speak. A deferred reply is just keeping the `ReplyTo` and
-/// answering later -- no machinery. On the wire this is the gen_call reply
-/// idiom, so a late reply after a caller timeout drops silently,
-/// BEAM-faithfully.
+/// The receiver can answer without knowing whether the caller is Rust, Erlang,
+/// or Elixir. Keep the value to reply later. A reply sent after the caller's
+/// alias expires is dropped, matching OTP's gen_call behavior.
 ///
-/// Private: an alias-or-pid reply target plus the correlation ref. Constructed
-/// only by [`classify`](crate::classify) via [`ReplyTo::from_wire`].
+/// The capability contains an alias-or-pid reply target and its correlation
+/// ref. [`classify`](crate::classify) constructs it from a valid gen_call
+/// envelope.
 pub struct ReplyTo {
     /// The caller pid (element 0 of the `{FromPid, Tag}` From tuple). The reply
     /// TARGET for the plain-ref form.
@@ -27,34 +26,28 @@ pub struct ReplyTo {
     alias: bool,
 }
 
-/// The off-`Env` reply-delivery seam (v0.8 D1): the runtime capability
-/// [`ReplyTo::reply_via`] hands its built `{Tag, Reply}` pair to.
+/// A runtime capable of delivering a reply outside an [`EnvOps`] callback.
 ///
-/// Inverts the dependency the way the typed-import host traits do -- `dreamvm-messaging`
-/// names the capability, the runtime (`dreamvm-host-runtime`'s `Node`)
-/// implements it -- so this crate never depends on the runtime. The `Node`
-/// impl routes `target` by shape, matching `reply_gen_call`'s alias-vs-pid
-/// split: a pid target is a local/remote mailbox send, an alias-ref target
-/// routes through the local (or peer) alias registry.
+/// `dreamvm-host-runtime` implements this trait for `Node`, allowing async,
+/// thread, and fiber process homes to answer a captured [`ReplyTo`] without
+/// depending on an in-scheduler environment.
 pub trait ReplyHost {
     /// Why a delivery failed (the host's own transport error).
     type Error;
 
-    /// Deliver the pre-built reply `msg` to `target`. `target` is a pid term
-    /// (plain-ref reply form -> the caller's mailbox) or an alias-ref term
-    /// (OTP 24+ alias form -> the alias registry, which reaches a live pid
-    /// alias's owner or an off-VM caller's reply channel, or drops a spent
-    /// alias BEAM-faithfully).
+    /// Deliver the pre-built reply `msg` to `target`.
+    ///
+    /// `target` is either the caller pid for the plain-reference form or a
+    /// process alias reference for the OTP 24+ alias form. Delivery to a spent
+    /// alias succeeds without producing a mailbox message.
     fn deliver(&self, target: Term, msg: Term) -> Result<(), Self::Error>;
 }
 
 /// Why [`ReplyTo::reply`] could not deliver.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplyError {
-    /// The reply target was structurally invalid (`erlang:send` badarg). A
-    /// merely DEAD target is NOT an error -- BEAM drops that reply silently, so
-    /// [`ReplyTo::reply`] returns `Ok(())` for it (the late-reply-drop
-    /// semantics come free from the alias wire idiom).
+    /// The reply target was structurally invalid. A dead pid or spent alias is
+    /// not an error; the reply is dropped.
     BadTarget,
 }
 
@@ -88,22 +81,21 @@ impl ReplyTo {
         })
     }
 
-    /// POLE-GENERIC: a reply is a SEND, not a suspend, so a `NoSuspend` callback
-    /// replies exactly like a fiber. Consumes `self` -- one reply per capability
-    /// (a late reply drops BEAM-faithfully because the alias/monitor is spent
-    /// caller-side, not because of anything here).
+    /// Reply through an in-scheduler environment.
+    ///
+    /// The method consumes the capability, allowing one reply. It does not
+    /// suspend, so it is available from non-suspending callbacks.
     ///
     /// On the wire this sends `{Tag, Reply}` -- to the caller pid for the plain
     /// form, or to the alias ref (which routes to the owner) for the alias form
     /// (`gen.erl` `reply/2`, lines 549-554).
     ///
-    /// Generic over `E: EnvOps + ?Sized` (not the concrete `Env`) for the reason
-    /// [`gen_call_send`](crate::gen_call_send) is: the only production
-    /// `Env`-holder is a `#[bif(wants_env)]` body, which holds `&mut dyn EnvOps`.
-    /// A concrete `Env` still satisfies the bound, so both poles keep ONE
-    /// spelling -- and the pole law is preserved by ABSENCE (the trait carries no
-    /// suspend verb), which is what makes replying-from-a-NoSuspend-callback
-    /// type-check without weakening anything.
+    /// The generic accepts both concrete environments and `&mut dyn EnvOps`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReplyError::BadTarget`] when the environment rejects the
+    /// reply target as structurally invalid.
     pub fn reply<E: EnvOps + ?Sized>(
         self,
         env: &mut E,
@@ -113,32 +105,20 @@ impl ReplyTo {
         env.send(&target, msg).map_err(|_| ReplyError::BadTarget)
     }
 
-    /// Answer off `Env`, through a runtime [`ReplyHost`] (v0.8 D1,
-    /// `04-messaging.md`'s `from.reply_via(&node, value)`).
+    /// Reply through a runtime [`ReplyHost`].
     ///
-    /// The async and thread tiers never touch the `Env`/suspend seam -- they
-    /// wait on channels and have no `Env` -- so they cannot use
-    /// [`reply`](Self::reply). `reply_via` builds the SAME `{Tag, Reply}` wire
-    /// pair [`reply`](Self::reply) does (via [`into_reply_message`](Self::into_reply_message))
-    /// and hands the `(target, msg)` to a host that owns VM delivery -- the C3
-    /// `Node`. Consumes `self`: one reply per capability, a late reply dropping
-    /// BEAM-faithfully because the alias/monitor is spent caller-side, not here.
-    ///
-    /// The inversion mirrors the typed-import host traits: this crate names the
-    /// capability, the runtime implements it, so `dreamvm-messaging` gains no
-    /// dependency on the runtime.
+    /// Use this form from async, thread, or fiber processes that do not hold an
+    /// [`EnvOps`] callback context. The method consumes the capability and
+    /// returns the host's delivery error unchanged.
     pub fn reply_via<H: ReplyHost>(self, host: &H, value: impl Encode) -> Result<(), H::Error> {
         let (target, msg) = self.into_reply_message(value);
         host.deliver(target, msg)
     }
 
-    /// Build the reply's `(target, {Tag, Reply})` wire pair, consuming the
-    /// capability. The shared core of [`reply`](Self::reply) (which then just
-    /// `env.send`s the pair) -- and the seam an OFF-`Env` relay context uses
-    /// (the in-scheduler specialist proof drives the reply through this pair
-    /// against the real `ProcessTable`, since a scheduler test has no `Env`).
-    /// Doc-hidden: not a stable author-facing API; authors reply through
-    /// [`reply`](Self::reply).
+    /// Build the encoded `(target, {Tag, Reply})` pair used by reply hosts.
+    ///
+    /// This is runtime plumbing. Application code should use
+    /// [`reply`](Self::reply) or [`reply_via`](Self::reply_via).
     #[doc(hidden)]
     pub fn into_reply_message(self, value: impl Encode) -> (Term, Term) {
         let reply_term = dreamvm_nif::encode_owned_to_term(value);

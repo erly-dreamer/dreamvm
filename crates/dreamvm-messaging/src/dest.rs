@@ -1,23 +1,18 @@
-//! [`Dest`] / [`IntoDest`] -- the full OTP destination grammar, and its
-//! context-provided resolution.
+//! Destination forms used by native sends and calls.
 
 use dreamvm_bif_traits::EnvOps;
 use dreamvm_term::OffHeapTerm;
 use erly_symbols::{Atom, Pid};
 
-/// The full OTP send/call destination grammar -- so idiomatic Elixir addressing
-/// (a pid, a registered name, `{name, node}`, `{global, Name}`, a via-tuple)
-/// reaches native processes and vice versa.
+/// An OTP process destination.
 ///
-/// Resolution is CONTEXT-PROVIDED ([`Dest::resolve`]): a local pid/name
-/// resolves directly; `{global, _}` / `{via, M, N}` resolve through the
-/// resolver (`global:whereis_name/1` / `M:whereis_name/1`, exactly as OTP's
-/// `gen` does). This grammar is NOT baked into the term-level `!` send path
-/// (C6's finding: `!` does not resolve `{global,_}`/`{via,_,_}` -- doing so
-/// would be a BEAM divergence; that is `gen`'s job).
+/// Pids and local names resolve directly. Global and `via` destinations require
+/// a runtime that can call their BEAM resolver functions. The term-level `!`
+/// operator does not resolve global or `via` names; that behavior belongs to
+/// OTP's `gen` call path.
 ///
-/// `Clone` so a scatter caller ([`Node::multi_call`](../dreamvm_host_runtime/index.html))
-/// can address the same dest it also returns in its result.
+/// The type is cloneable so a multi-call can retain each destination alongside
+/// its result.
 #[derive(Clone)]
 pub enum Dest {
     /// A process id -- resolves to itself.
@@ -107,9 +102,7 @@ impl Dest {
     /// [`Via`](Dest::Via) require the async resolver and return
     /// [`DestError::NeedsResolver`] here.
     ///
-    /// Generic over `E: EnvOps + ?Sized` for the same reason
-    /// [`gen_call_send`](crate::gen_call_send) is: the one production
-    /// `Env`-holder is a `#[bif(wants_env)]` body holding `&mut dyn EnvOps`.
+    /// The generic accepts both a concrete environment and `&mut dyn EnvOps`.
     pub fn resolve<E: EnvOps + ?Sized>(&self, env: &mut E) -> Result<Pid, DestError> {
         match self {
             Dest::Pid(pid) => Ok(pid.clone()),

@@ -152,25 +152,22 @@ macro_rules! register_native_typed_gen_server {
 // The FIBER arm of the registry (v0.8 E5, acceptance element 8)
 // ---------------------------------------------------------------------------
 
-/// A fiber-tier (Home 2) service that BEAM code can spawn by name, the way
+/// A fiber-backed service that BEAM code can spawn by name, the way
 /// [`register_native_gen_server!`](crate::register_native_gen_server) makes a
 /// gen_server spawnable.
 ///
-/// The body is blocking-STYLE straight-line Rust on a VM-owned coroutine stack,
-/// polled IN the scheduler: it waits on its mailbox with the [`Fiber`] receive
-/// verbs and returns `Result<(), ExitReason>` (the return value IS the exit
-/// reason). It is handed a [`Node`] because a fiber has no `Env` in this
-/// increment, so it answers a `Delivery::Call` off-`Env` through
-/// `ReplyTo::reply_via` -- exactly the async/thread-tier idiom
-/// (`process_tier_sync.rs`).
+/// The body is blocking-style straight-line Rust on a VM-owned coroutine stack,
+/// polled in the scheduler. It waits on its mailbox through
+/// [`dreamvm_fiber::Fiber`] and returns `Result<(), ExitReason>`. An error is
+/// the process exit reason. The body also receives a [`crate::Node`] so it can
+/// answer a `Delivery::Call` through `ReplyTo::reply_via` without an `Env`.
 ///
-/// `init_args` is the term the `dreamvm:spawn_native/2,3` caller passed, i.e.
-/// whatever the Elixir child spec named -- the same argument a `GenServer`'s
-/// `init/1` would receive.
+/// `init_args` is the term passed to `dreamvm:spawn_native/2,3`, including the
+/// argument from an Elixir child specification.
 ///
-/// **The tier is EXPERIMENTAL** (`09-acceptance.md` element 8 does not gate).
-/// See [`spawn_native_fiber`] for the daemon boot-phase exception to its init
-/// handshake.
+/// # Stability
+///
+/// This API is experimental.
 pub trait NativeFiber: 'static {
     /// The fiber body. Runs until it returns; a returned `Err(reason)` is an
     /// abnormal exit that reaches links and monitors.
@@ -186,22 +183,17 @@ pub trait NativeFiber: 'static {
 ///
 /// ## Scheduler-safe init handshake
 ///
-/// This factory runs ON the scheduler thread, under `&mut Scheduler`, inside
-/// `drain_spawn_child_requests`; waiting here would deadlock because the fiber
-/// is polled by that same scheduler. It therefore returns the pid plus the init
-/// receiver. `SchedulerNativeSpawner` hands the pid back to an off-scheduler
-/// blocking task, which waits while subsequent scheduler slots poll the body.
+/// This factory runs on the scheduler thread. Waiting there would deadlock
+/// because the same scheduler polls the fiber, so it returns the pid and an
+/// initialization receiver. `SchedulerNativeSpawner` waits for that receiver
+/// off the scheduler thread while later scheduler slots poll the body.
 /// A successful ack schedules the link on the scheduler and only then resolves
 /// the BIF's trap with `{ok, Pid}`. A pre-ack body error resolves `{error,
 /// Reason}` without ever linking the failed child to its caller.
 ///
-/// A host explicitly relocating a scheduler under ADR 0033 is the deliberate
-/// exception. While fiber polls are deferred, the coroutine must remain
-/// unstarted until the scheduler reaches its final OS thread; waiting for the
-/// body would wedge the phase that must finish before that move. In that phase
-/// only, the bridge acknowledges pid/name/link creation before body init. The
-/// CLI daemon does not take this path: its scheduler is already on its final
-/// thread during boot.
+/// A host which defers fiber polling while moving the scheduler to its final OS
+/// thread acknowledges pid, name, and link creation before the body starts.
+/// Ordinary spawns wait for the body acknowledgement.
 pub fn spawn_native_fiber<F: NativeFiber>(
     sched: &mut Scheduler,
     name: Atom,
@@ -256,15 +248,20 @@ pub fn spawn_native_fiber<F: NativeFiber>(
     })
 }
 
-/// Register a [`NativeFiber`] as a spawnable native child type -- the fiber-tier
-/// twin of [`register_native_gen_server!`](crate::register_native_gen_server).
+/// Register a [`NativeFiber`] as a spawnable native child type.
+///
+/// The macro submits a [`NativeChildType`] to the link-time registry. BEAM code
+/// can then start the type with `dreamvm:spawn_native/2,3` using `$name` as the
+/// type atom.
 ///
 /// ```ignore
 /// register_native_fiber!(doc_watcher, DocWatcher);
 /// // => :dreamvm.spawn_native(:doc_watcher, InitArgs)
 /// ```
 ///
-/// Experimental: the fiber tier does not gate v0.8 (`09-acceptance.md`).
+/// # Stability
+///
+/// This API is experimental.
 #[macro_export]
 macro_rules! register_native_fiber {
     ($name:ident, $ty:ty) => {
@@ -425,14 +422,10 @@ impl NativeSpawner for SchedulerNativeSpawner {
     }
 }
 
-/// Install the native child-spawn seam on `sched`, making
-/// `dreamvm:spawn_native/2,3` (and every native substrate behind it) reachable
-/// from BEAM code running in the daemon.
+/// Install native child spawning on `sched`.
 ///
-/// Called at daemon boot alongside `install_native_file_server_2` /
-/// `install_native_erpc_host` / `install_native_io_host` /
-/// `install_native_code_host` -- the same `&mut Scheduler` seam, one more
-/// install.
+/// After installation, BEAM code can start types from the link-time registry
+/// through `dreamvm:spawn_native/2,3`.
 pub fn install_native_spawner(sched: &mut Scheduler, runtime: &Handle) {
     let spawner = Arc::new(SchedulerNativeSpawner {
         spawn_child: sched.spawn_child_sender(),

@@ -1,13 +1,11 @@
-//! Kernel-event decode-result types for [`Delivery`](crate::Delivery): the
-//! typed node topology info produced by
-//! [`classify_with_kernel`](crate::classify_with_kernel) (v0.8 C7,
-//! `04-messaging.md` "The kernel is message-shaped").
+//! Node-topology values produced by
+//! [`classify_with_kernel`](crate::classify_with_kernel).
 //!
 //! The verb-argument + process-stored types ([`Sig`](crate::Sig) /
 //! [`KernelMask`](crate::KernelMask)) live in `dreamvm-bif-traits` -- the
-//! lowest layer that both the `Env` verbs and `ProcessFlags` can name -- and
-//! are re-exported from this crate's root. The [`NodeType`] / [`NodeDownReason`]
-//! / [`NodeInfo`] result types below are decode-side only and live here.
+//! lowest layer shared by environment verbs and process flags. This crate
+//! re-exports them alongside the decode-side [`NodeType`], [`NodeDownReason`],
+//! and [`NodeInfo`] values.
 
 use dreamvm_term::{OffHeapTerm, ReprView, Term};
 

@@ -12,13 +12,28 @@
 //! wrapper to its scheduler is audited in [`future`] and protected by runtime
 //! poll and drop checks.
 //!
+//! Process bodies normally receive a [`Fiber`] through
+//! `dreamvm_native::process::ProcessSpec::fiber`. The handle can also be used
+//! in runtime integrations that define the body elsewhere:
+//!
+//! ```
+//! use dreamvm_fiber::Fiber;
+//! use dreamvm_messaging::Delivery;
+//!
+//! fn receive_one(fiber: &mut Fiber<'_>) {
+//!     match fiber.recv::<u64>() {
+//!         Delivery::Call { .. } | Delivery::Cast(_) | Delivery::Info(_) => {}
+//!         _ => {}
+//!     }
+//! }
+//! ```
+//!
 //! See `docs/crates/dreamvm-fiber.md` for the crate contract and
 //! `docs/rust-interop/03-env-and-suspend.md` for author guidance.
 
-// The ONE unsafe this crate carries is the pinning-justified
-// `unsafe impl Send` on the dedicated fiber-future newtype (ADR 0033),
-// scoped to `future.rs` (module-level `allow` with the audit in its
-// docs + debug thread-identity assertions). Everything else denies.
+// The only unsafe code is the pinning-justified `Send` implementation on the
+// fiber-future wrapper. `future.rs` documents the invariant and enforces thread
+// identity on poll and drop. Everything else denies unsafe code.
 #![deny(unsafe_code)]
 
 pub mod channel;

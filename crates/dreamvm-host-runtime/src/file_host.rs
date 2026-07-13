@@ -155,8 +155,8 @@ use tokio::sync::mpsc::{
 ///
 /// Its `ProcessTable` pid is the identity `file_server_2` is registered to, so
 /// inbound `'$gen_call'` envelopes land in this process's mailbox; the
-/// scheduler drives them through [`Self::handle_message`], which forwards each
-/// to the tokio task. Its lifecycle owns the task's: on exit, `Drop` closes the
+/// `RustProcess` implementation forwards each message to the Tokio task. Its
+/// lifecycle owns the task's: on exit, `Drop` closes the
 /// inbound channel and the drive loop ends.
 ///
 /// Built in two steps -- [`Self::new`] (before `spawn_rust_process`, to obtain

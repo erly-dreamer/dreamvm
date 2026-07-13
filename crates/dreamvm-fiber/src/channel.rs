@@ -14,8 +14,7 @@ use std::cell::RefCell;
 use dreamvm_term::{OffHeapTerm, Pid, Ref, Term};
 use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 
-/// What the parked verb's completion delivers INTO a resume: the payload the
-/// scheduler resolved on the fiber's behalf while it was parked.
+/// The result the scheduler provides when resuming a parked fiber operation.
 #[derive(Debug)]
 pub enum Resume {
     /// First poll: no verb is parked; the body (or its next segment) just runs.
@@ -31,8 +30,7 @@ pub enum Resume {
     /// A non-value VM effect (`send`) completed: the fiber resumes and
     /// continues (the effect-surface counterpart of `Message`, carrying no
     /// payload). The effect took place scheduler-side while the fiber was
-    /// parked one slot -- the honest first-cut latency of routing effects
-    /// through the ambient channel rather than a captured ingress sender.
+    /// parked.
     EffectDone,
     /// A lifecycle target did not exist when the effect was applied.
     EffectNoProcess,

@@ -1,48 +1,24 @@
-//! `FiberFuture` -- the corosensei coroutine wrapped as the shipped trap
-//! future, and the crate's ONE `unsafe impl Send` (ADR 0033).
+//! Adapt a stackful coroutine to DREAM's trap-future interface.
 //!
-//! # The Send assertion and why it is sound
+//! # Safety
 //!
-//! A corosensei [`Coroutine`] is `!Send` BY CONSTRUCTION -- the design leans
-//! on that (thread migration of a running stack is type-forbidden). The
-//! shipped trap slot (`Process.pending_trap`) requires `Send + 'static`.
-//! This module asserts `Send` over the wrapper, sound under two invariants:
+//! A corosensei [`Coroutine`] is not `Send`, while the scheduler's trap slot
+//! requires `Send + 'static`. [`FiberFuture`] supplies a narrow `Send`
+//! implementation under these invariants:
 //!
-//! 1. **Polls happen on the pinned thread.** The thread is stamped at the
-//!    FIRST poll. Two mechanisms keep every later poll on it:
-//!    - The R5 non-stealable pin keeps a fiber-carrying process on its owning
-//!      scheduler: the fiber pin joins the scheduler-bound-I/O pin at BOTH
-//!      migration exits (`grant_migration` pull + `try_push_rebalance` push).
-//!    - `Scheduler::set_defer_fiber_polls` protects an embedding host that must
-//!      relocate an unstarted scheduler. R5 pins a fiber to a *`Scheduler`*,
-//!      which is the same claim only if that scheduler never changes OS thread.
-//!      A relocating host defers fiber polling until the final thread, so the
-//!      FIRST poll -- and therefore the pin -- lands there. An un-started
-//!      coroutine has an empty stack, so the move itself is trivially safe. The
-//!      CLI daemon does not relocate: it constructs, boots, drives, and drops
-//!      each primary scheduler on one dedicated OS thread.
-//! 2. **Drops happen on the pinned thread.** Exits route through the owning
-//!    scheduler's drain (`exit_process` runs under that scheduler's
-//!    `&mut`); the VM-halt teardown is the one documented exception, after
-//!    sibling schedulers are joined. A fiber that was deferred and never
-//!    polled has no pin at all, so its drop stamps rather than asserts --
-//!    which is correct: an un-started coroutine is thread-agnostic.
+//! - The first poll records the owning thread. Every later poll happens on that
+//!   thread because a scheduler does not migrate a process carrying a fiber.
+//! - An embedding host that moves an unstarted scheduler defers fiber polling
+//!   until the scheduler reaches its final drive thread.
+//! - Process exit and VM teardown drop a started fiber on its owning scheduler
+//!   thread.
+//! - Values held across a suspension are owned; no process-heap borrow enters
+//!   the coroutine stack.
 //!
-//! Both invariants carry thread-identity assertions: the owning thread is
-//! stamped at first poll and asserted on every poll and in `Drop`. A violated
-//! assertion is an invariant break in the scheduler, not user error.
-//!
-//! # Why the pin at all, when corosensei says a suspended stack can move?
-//!
-//! corosensei documents (`src/coroutine.rs`) that a `Coroutine` may be sent to
-//! another thread IF every value live on its stack at the suspend point is
-//! `Send` -- there is just no way to express that in the type system, which is
-//! why `Coroutine` is `!Send` by construction. We do NOT lean on that weaker
-//! rule, because a STACKFUL coroutine erases the check that makes async Rust's
-//! `Send` inference work: if a user's fiber body holds an `Rc` across a park,
-//! nothing catches it, and a relocation becomes genuine UB. So the tier takes
-//! the STRONG, machine-checkable invariant (thread-pinning, asserted) over the
-//! WEAK, unenforceable one (all live stack data is `Send`). See ADR 0033.
+//! Poll and drop perform release-build thread checks. An unpolled coroutine has
+//! no live user stack and records its thread when first polled or dropped.
+//! Thread pinning is required because a stackful body may hold `!Send` values,
+//! such as `Rc`, across a suspension. ADR 0033 records the decision.
 #![allow(unsafe_code)]
 
 use std::future::Future;
@@ -60,15 +36,16 @@ use dreamvm_term::Term;
 use crate::channel;
 use crate::handle::Fiber;
 
-/// The default fiber stack: 1 MiB, corosensei's own `DefaultStack` default
-/// (`spikes/fiber-corosensei` claim 4). `ProcessSpec::fiber`'s `stack_size`
-/// builder overrides it.
+/// The default fiber stack size: 1 MiB.
+///
+/// `ProcessSpec::fiber` uses this value unless its `stack_size` builder
+/// overrides it.
 pub const DEFAULT_STACK_BYTES: usize = 1024 * 1024;
 
-/// What a fiber body's completion hands the trap seam: the ordinary trap
-/// outcome (`resolve_ready_trap` consumes it). `Ok(term)` is the fiber's
-/// result term; `Err(exception)` is its abnormal exit (a body error or a
-/// caught panic).
+/// The result produced when a fiber body finishes.
+///
+/// `Ok(term)` is the normal trap result. `Err(exception)` becomes the
+/// process's abnormal exit.
 pub type FiberOutcome = Result<Term, Exception>;
 
 /// The coroutine shape: resume/yield payloads travel over the ambient
@@ -76,29 +53,19 @@ pub type FiberOutcome = Result<Term, Exception>;
 /// unit -- the yield is just "I parked; the desire is in the channel".
 type FiberCoroutine = Coroutine<(), (), FiberOutcome>;
 
-/// The fiber-as-trap-future. Install into `Process.pending_trap`; the
-/// scheduler's `resume_completed_traps` polls it each slot with the ambient
-/// channel installed around the poll.
+/// A fiber body adapted to the scheduler's trap-future interface.
+///
+/// Runtime code installs this value as a process's pending trap. The scheduler
+/// polls it with the ambient resume channel installed.
 pub struct FiberFuture {
     coroutine: FiberCoroutine,
-    /// The pinned thread, stamped at FIRST POLL. `None` until then -- and that
-    /// is load-bearing, not incidental: the future is created on whatever thread
-    /// the spawn factory ran on, which is NOT necessarily the thread that will
-    /// poll it (the daemon builds fibers during boot, on a scheduler it then
-    /// moves onto its own OS thread). Until the first poll the coroutine is
-    /// un-started -- an empty stack -- so it may be created, deposited, and
-    /// moved freely. The pin is anchored where it actually matters: the moment
-    /// the stack acquires content.
+    /// The owning thread, recorded on first poll. An unstarted coroutine has no
+    /// live user stack and may move before this value is set.
     pinned_to: Option<ThreadId>,
     /// The process label, for assertion messages only.
     label: String,
-    /// Fired ONCE if the body ends by a CAUGHT PANIC (the `poll` catch_unwind
-    /// arm): the init-handshake's pre-ack-fault hook. A pre-ack panic then
-    /// surfaces as a typed `InitFailed` to the spawner rather than a lost
-    /// child, mirroring the async home's drive-boundary catch. Idempotent by the
-    /// latch it drives, so firing it on a POST-ack panic is a harmless no-op
-    /// (the abnormal exit reaches links/monitors regardless). `None` for a
-    /// fiber spawned without a handshake (the raw scheduler-test path).
+    /// Called when the body panics so the spawn handshake can report a failure
+    /// before initialization. `None` for a fiber created without a handshake.
     on_pre_ack_fault: Option<Box<dyn FnOnce(OwnedTerm) + Send>>,
 }
 
@@ -113,14 +80,13 @@ pub struct FiberBuild {
     /// Fired at the body's first receive verb (the init-done ack). See
     /// [`Fiber`].
     pub on_init_ack: Option<Box<dyn FnOnce() + Send>>,
-    /// Fired if the body ends by a caught panic (the pre-ack-fault hook). See
-    /// [`FiberFuture::on_pre_ack_fault`].
+    /// Fired if the body ends by a caught panic before initialization is
+    /// acknowledged.
     pub on_pre_ack_fault: Option<Box<dyn FnOnce(OwnedTerm) + Send>>,
 }
 
-// THE ONE UNSAFE (ADR 0033): sound under the R5 pin (polls) + the
-// home-thread exit routing (drops), both debug-asserted below. See the
-// module docs for the full audit shape.
+// SAFETY: the module-level safety section states the poll and drop invariants;
+// `assert_pinned_thread` enforces them in release builds.
 unsafe impl Send for FiberFuture {}
 
 impl FiberFuture {
@@ -146,8 +112,8 @@ impl FiberFuture {
     /// (host-side, since `ExitReason` is above this layer): `Ok` -> a normal
     /// result term, `Err`/verb-error -> the exit exception. A panic inside the
     /// body is caught by [`poll`](Future::poll) as `{rust_panic, Msg}` (and
-    /// fires [`on_pre_ack_fault`](Self::on_pre_ack_fault) if the init ack had
-    /// not yet fired).
+    /// invokes the configured pre-ack fault hook if initialization has not yet
+    /// been acknowledged).
     ///
     /// Fails only if the stack allocation fails (`DefaultStack::new`).
     pub fn from_body<F>(build: FiberBuild, body: F) -> std::io::Result<Self>
@@ -181,15 +147,8 @@ impl FiberFuture {
         let here = std::thread::current().id();
         match self.pinned_to {
             None => self.pinned_to = Some(here),
-            // HARD assert, not `debug_assert`: this guards the soundness of the
-            // crate's ONE `unsafe impl Send` (ADR 0033 invariant 1). A
-            // wrong-thread poll resumes a coroutine stack whose live values were
-            // never checked for `Send` -- and if it is compiled out, it does so
-            // SILENTLY in release. A loud abort is strictly better. E5 Stage 2
-            // found the real breach this way. The daemon now keeps boot and
-            // serving on one thread; explicit scheduler relocators use
-            // `set_defer_fiber_polls`. `dreamvm-sched`'s `fiber_thread_pin`
-            // tests hold both ends of the invariant.
+            // This must remain a release-build assertion: polling on another
+            // thread could resume a stack containing unchecked `!Send` values.
             Some(pinned) => assert!(
                 pinned == here,
                 "fiber '{}' {} on thread {:?} but is pinned to {:?} -- an R5 \
@@ -215,11 +174,9 @@ impl Future for FiberFuture {
         let this = unsafe { self.get_unchecked_mut() };
         this.assert_pinned_thread("polled");
 
-        // The body runs USER code on the coroutine stack: a panic must cross
+        // The body runs user code on the coroutine stack: a panic must cross
         // back as a caught outcome, not unwind into the scheduler slot
-        // (resume_completed_traps carries no catch_unwind of its own --
-        // shipped trap futures panic on tokio workers, fibers panic IN the
-        // poll; spike work item 2).
+        // (`resume_completed_traps` carries no catch_unwind of its own).
         let resumed = std::panic::catch_unwind(AssertUnwindSafe(|| this.coroutine.resume(())));
         match resumed {
             Ok(CoroutineResult::Yield(())) => Poll::Pending,
@@ -239,10 +196,8 @@ impl Future for FiberFuture {
                 if let Some(fault) = this.on_pre_ack_fault.take() {
                     fault(reason.clone());
                 }
-                // The SHIPPED bounded reason builder (256B cap -- every linked
-                // process receives it) + exit class: the reason propagates
-                // BARE ({rust_panic, Msg}, the host-watcher shape), where an
-                // error-class exception would wrap it in a stacktrace tuple.
+                // Keep the bounded `{rust_panic, Message}` reason bare so links
+                // and monitors observe the same exit shape as other Rust homes.
                 Poll::Ready(Err(Exception::exit(reason.into_raw())))
             }
         }

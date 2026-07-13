@@ -4,6 +4,22 @@
 //! scheduler. Application code normally uses the curated `dreamvm-native`
 //! facade instead.
 //!
+//! Runtime integrations that depend on this crate directly use [`Dream`] to
+//! own a local runtime and [`Node`] for off-VM access:
+//!
+//! ```no_run
+//! use dreamvm_host_runtime::{Dream, DreamConfig, ShutdownOutcome};
+//!
+//! fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     let dream = Dream::start(DreamConfig::new())?;
+//!     let node = dream.node().clone();
+//!     // Spawn native processes or make VM calls through `node`.
+//!     drop(node);
+//!     assert_eq!(dream.stop(), ShutdownOutcome::Drained);
+//!     Ok(())
+//! }
+//! ```
+//!
 //! The `native-processes` feature provides local embedding, `Node`, typed and
 //! raw gen servers, supervision, and the async, thread, and fiber process homes.
 //! The default `beam` feature is additive: it adds eval, runtime bundles, code
@@ -70,34 +86,30 @@ mod typed_gen_server;
 /// private implementation module. Authors normally do not name them.
 #[doc(hidden)]
 pub mod home {
-    /// A Tokio task process (Home 3).
+    /// A process backed by a Tokio task.
     pub struct AsyncTask {
         pub(crate) body: crate::process_tier::AsyncBody,
     }
 
-    /// A bounded-pool OS thread process (Home 4).
+    /// A process backed by a bounded-pool OS thread.
     pub struct Thread {
         pub(crate) body: crate::process_tier::ThreadBody,
     }
 
-    /// A VM-owned stackful fiber process (Home 2).
+    /// A process backed by a VM-owned stackful fiber.
     pub struct Fiber {
         pub(crate) body: crate::process_tier::FiberBody,
         pub(crate) stack_bytes: Option<usize>,
     }
 }
 
-// ADR 0015 C7: the code_server query host. `install_code_host` is the K-C C-4
-// 4-step boot installer (bare-VM path only; no-collide guard at the daemon call
-// site). The struct exports are for the existing round-trip test.
+// The code_server query host and its boot installer.
 #[cfg(feature = "beam")]
 pub use code_host::{CodeHostInbound, SupervisedCodeHost, install_code_host};
 #[cfg(feature = "beam")]
 pub use command::{HostCommand, HostEvent, PgOutbound};
-// ADR 0015 C9: the erpc spawn-request host. `ErpcCall` is the decoded
-// `erpc:execute_call/4` the consumer's async handler receives; `ErpcHostHandle`
-// is the producer the scheduler dist drain (follow-on) forwards inbound erpc
-// spawn requests onto.
+// The erpc spawn-request host. `ErpcCall` is the decoded
+// `erpc:execute_call/4` request received by the async handler.
 #[cfg(feature = "beam")]
 pub use erpc_host::{
     ErpcCall, ErpcHostHandle, ErpcHostInbound, SupervisedErpcHost, install_erpc_host,
@@ -120,12 +132,11 @@ pub struct SubstrateWiring {
     /// Optional authoritative process-query lane.
     pub query_tx: Option<std::sync::mpsc::Sender<dreamvm_node_substrate::SubstrateQuery>>,
 }
-// v0.8 C1: the default service home -- spawn any `erly-genserver-core`
-// `GenServer` as a supervised DREAM service reachable by BEAM `gen_server:call`.
+// Host any `erly-genserver-core` service as a DREAM process reachable through
+// ordinary gen_call messages.
 pub use gen_server_host::{SupervisedGenServer, spawn_gen_server, spawn_hibernating_gen_server};
 pub use hibernate::{Hibernate, HibernateAfter};
-// The reachability unblock (v0.8): the child-type registry + the daemon's
-// spawn seam that `dreamvm:spawn_native/2,3` reaches through `Env`.
+// Native child registration reached by `dreamvm:spawn_native/2,3`.
 #[cfg(feature = "beam")]
 pub use native_spawn_host::{
     NativeChildFactory, NativeChildStart, NativeChildType, NativeFiber, SchedulerNativeSpawner,
@@ -149,40 +160,30 @@ pub use typed_gen_server::{
     CallCons, CallSet, CastReply, HandleCall, InfoReply, NoMessage, TypedAction, TypedCallReply,
     TypedGenServer, spawn_registered_typed_gen_server, spawn_typed_gen_server,
 };
-// v0.8 C1 (supervisor half): run an OTP supervisor tree over Rust gen_server
-// services via the scheduler child-spawn seam.
+// Run an OTP-style supervisor tree over Rust services.
 pub use gen_supervisor_host::{
     ChildFactory, StartedChild, SupervisedChildSpec, SupervisedSupervisor, spawn_supervisor,
 };
-// v0.8 C1b: supervision-tree authoring sugar over the C1 machinery. The
-// `SupervisorSpec` builder + `Child` kinds, plus the OTP spec vocabulary
-// re-exported from `erly-supervisor-host-core` so the surface is self-contained
-// (curated into the C3b SDK prelude later).
+// Rust supervision builders plus the shared OTP child-spec vocabulary.
 pub use erly_supervisor_host_core::{
     AutoShutdown, ChildType, Modules, RestartStrategy, RestartType, Shutdown,
 };
 #[cfg(feature = "beam")]
 pub use supervisor_spec::BeamMfa;
 pub use supervisor_spec::{Child, SpecError, SupervisorSpec};
-// ADR 0015 C10: the global_name_server local-registry host. `install_global_host`
-// is the K-C C-4 boot installer with the query hatch wired for the
-// dead-pid-frees-the-name liveness gate.
+// The local global_name_server registry host.
 #[cfg(feature = "beam")]
 pub use global_host::{GlobalHostInbound, SupervisedGlobalHost, install_global_host};
 #[cfg(feature = "beam")]
 pub use handle::{PgHostEvents, PgHostHandle, PgOutboundEvents, SupervisedPgHost};
 #[cfg(feature = "beam")]
 pub use io_host::{DiscardSink, IoHostInbound, SupervisedIoHost, install_io_host};
-// ADR 0015 C11: the net_kernel host. `install_net_kernel_host` is the K-C C-4
-// boot installer. The nodeup/nodedown forwarding sentinels the scheduler's
-// `forward_node_event_to_net_kernel` producer must match live on the seam crate
-// (`dreamvm_node_substrate::NODEUP_FORWARD_SENTINEL` / `NODEDOWN_FORWARD_SENTINEL`)
-// so both sides share one contract.
+// The net_kernel host. Node event sentinels live in dreamvm-node-substrate so
+// the scheduler producer and this host share one contract.
 #[doc(hidden)]
 pub use scheduler_runtime::SchedulerRuntime;
 pub use scheduler_runtime::{DEFAULT_SHUTDOWN_TIMEOUT, ShutdownOutcome};
-// Embedded mode (v0.8 E7): the public embedding surface -- DREAM as a crate a
-// Rust binary links, the way SQLite links into an app (14-embedding.md).
+// Public embedding surface.
 pub use dreamvm_node_substrate::EvalDispatchError;
 #[cfg(feature = "beam")]
 pub use embed::{
@@ -200,8 +201,7 @@ pub use node::{
     CallError, IntoNodeDest, IntrospectionError, Node, NodeDest, NodeDestError, ProcessHandle,
     ProcessHome, ResolveError, SendError, SpawnError, SpawnProcessError,
 };
-// v0.8 D1/D2: the async + thread process tiers (Home 3 / Home 4). A native
-// closure that IS a pid, waiting on its mailbox off the VM's suspend seam.
+// Async and bounded-thread process homes.
 pub use process_tier::{
     AsyncCtx, DEFAULT_THREAD_CEILING, ExitReasonExt, ProcessSpec, RecvTimeout,
     SupervisedProcessHome, ThreadCtx, ThreadTierPool,

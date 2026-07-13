@@ -1,14 +1,15 @@
-//! [`gen_call_send`] -- the internal gen_call CLIENT wire helper the tiers wrap.
+//! Build the in-scheduler side of an OTP gen_call.
 
 use dreamvm_bif_traits::EnvOps;
 use dreamvm_term::{Pid as TermPid, Ref as TermRef, Term};
 
 use crate::request::Request;
 
-/// The correlation refs [`gen_call_send`] hands back. The caller wraps the
-/// AWAIT half per physics: the in-scheduler specialist builds a
-/// `NativeOutcome::AwaitMailbox` watching these ([`GenCallRefs::watch`]); an
-/// off-VM caller waits on the R1 channel-alias (C3). See [`gen_call_send`].
+/// The correlation refs returned by [`gen_call_send`].
+///
+/// An in-scheduler caller watches these refs for either `{Ref, Reply}` or a
+/// matching process `DOWN`. Off-VM callers use the runtime's alias-backed call
+/// path instead.
 #[derive(Debug, Clone)]
 pub struct GenCallRefs {
     /// The reply ref -- matched at element 0 of the `{Ref, Reply}` reply.
@@ -19,8 +20,7 @@ pub struct GenCallRefs {
 }
 
 impl GenCallRefs {
-    /// The refs to watch on the A5 await, de-duplicated (in the local-infinity
-    /// form the reply and monitor refs are the same ref).
+    /// Return the distinct refs that an awaiting mailbox scan must watch.
     pub fn watch(&self) -> Vec<TermRef> {
         if self.reply == self.monitor {
             vec![self.reply.clone()]
@@ -40,28 +40,22 @@ pub enum GenCallError {
     SendFailed,
 }
 
-/// Mint the client correlation ref, emit the `$gen_call` request to `server`,
-/// and hand back the refs to await on (`04-messaging.md`; internal -- tiers
-/// wrap it).
+/// Monitor `server`, send an OTP `$gen_call` request, and return the refs the
+/// caller must await.
 ///
-/// This emits OTP's **local-infinity plain-ref From form**
+/// This emits OTP's local-infinity plain-reference form
 /// (`{'$gen_call', {self, Mref}, Req}`), where `Mref = monitor(process,
-/// Server)` is BOTH the reply tag and the DOWN ref (`gen.erl` `do_call/4`,
-/// lines 239-250). Its reply `{Mref, Reply}` is exactly the shape the shipped
-/// A5 `take_matching` scan matches at tuple element 0 -- so the in-scheduler
-/// specialist can park on it. (The alias-form From `{self, [alias|Ref]}` is the
-/// OFF-VM caller path over the R1 channel-alias, C3; it needs an alias-mint
-/// `Env` verb and an A5 scan that probes inside `[alias|Ref]`, neither of which
-/// the shipped in-scheduler seam provides -- see the crate doc.)
-/// The `Env` is taken as `&mut E where E: EnvOps + ?Sized`, not as a concrete
-/// `&mut Env<..>`: the ONLY production `Env`-holder is a `#[bif(wants_env)]`
-/// body, which holds the object-safe erasure `&mut dyn EnvOps` (the layer DAG
-/// forces it -- see `dreamvm-bif-traits`'s `env_bif` module). A vocabulary
-/// generic over the concrete `Env` would therefore be unreachable from the one
-/// context that can call it. `?Sized` is what admits `dyn EnvOps`; a concrete
-/// `Env` still satisfies the bound through its blanket `EnvOps` impl, so the
-/// in-scheduler specialist and a future `CanSuspend` fiber body share ONE
-/// spelling.
+/// Server)` is both the reply tag and the monitor ref. The reply is
+/// `{Mref, Reply}`. The alias form used by timeout-aware and off-VM callers is
+/// handled by the runtime call path instead.
+///
+/// The generic environment accepts concrete implementations and
+/// `&mut dyn EnvOps`, which is the form available to BIF bodies.
+///
+/// # Errors
+///
+/// Returns [`GenCallError::NoProc`] when the target cannot be monitored and
+/// [`GenCallError::SendFailed`] when the request cannot be sent.
 pub fn gen_call_send<E: EnvOps + ?Sized, R: Request>(
     env: &mut E,
     server: &erly_symbols::Pid,

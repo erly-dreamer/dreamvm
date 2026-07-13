@@ -1,32 +1,22 @@
-//! The one-shot pending-fiber registry and the capture-free bootstrap BIF.
+//! One-shot handoff from fiber construction to the bootstrap BIF.
 //!
-//! A fiber process is an ordinary BEAM process whose SYNTHETIC entry
-//! (`dreamvm_fiber:boot/1`) calls this bootstrap BIF, which pops the built
-//! [`FiberFuture`] and returns it as the trap future -- so the process parks
-//! `TrapWaiting` on its own body and its exit rides bytecode (the trap
-//! resolves, `X[0]` holds the result, `Return` runs, the process exits through
-//! the SHIPPED normal/abnormal paths). No new resolution seam (ADR 0033; the
-//! composition the fiber-integration spike proved).
+//! A fiber is an ordinary BEAM process whose synthetic
+//! `dreamvm_fiber:boot/1` entry calls [`fiber_bootstrap`]. The bootstrap removes
+//! its prepared [`FiberFuture`] from this registry and returns it as a trap
+//! future. Normal process return and exit handling then applies when the body
+//! completes.
 //!
 //! # Why a token, not a pid
 //!
-//! A `BifFn` is a bare `fn(&[Term]) -> NativeOutcome`: it receives ONLY its
-//! arguments, never the caller pid (`current_pid()` is not installed at
-//! dispatch -- the async I/O BIFs identify their target through the socket
-//! resource, not an ambient pid). So the spawn factory mints a one-shot
-//! `token`, deposits the built fiber under it, and the synthetic entry passes
-//! the token AS ITS ARGUMENT. The bootstrap BIF reads `args[0]` and pops the
-//! matching fiber. The token travels as data; no ambient-pid magic.
+//! A BIF function receives its arguments but not an ambient caller pid. The
+//! spawn factory therefore deposits the prepared future under a one-shot token,
+//! and the synthetic entry passes that token to the bootstrap BIF.
 //!
 //! # Thread confinement
 //!
-//! The registry is a `thread_local`: a [`FiberFuture`] is thread-affine (its
-//! `Send` is the pinning-justified `unsafe impl` of ADR 0033, sound only while
-//! it never changes threads). Deposit and take BOTH run on the owning
-//! scheduler thread -- the spawn factory runs on the scheduler that will host
-//! the fiber (R5-pinned), and the bootstrap BIF runs in that scheduler's slot.
-//! Keeping the map thread-local makes that confinement structural rather than
-//! a convention over a shared `Mutex`.
+//! The registry is thread-local because a started [`FiberFuture`] is
+//! thread-affine. Construction and bootstrap run on the owning scheduler
+//! thread, making the handoff local without a shared mutex.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -53,9 +43,8 @@ thread_local! {
 /// returning the one-shot `token` the synthetic entry (`dreamvm_fiber:boot/1`)
 /// must pass as its argument so [`fiber_bootstrap`] can pop it.
 ///
-/// Call on the owning scheduler thread, BEFORE the fiber process runs its
-/// first slot (the body first runs inside the first trap poll, one+ slots
-/// after spawn -- so the deposit always precedes the bootstrap).
+/// Call on the owning scheduler thread before the fiber process runs its first
+/// slot.
 pub fn deposit_pending_fiber(fiber: FiberFuture) -> u64 {
     let token = NEXT_TOKEN.with(|c| {
         let t = c.get();
@@ -87,12 +76,12 @@ fn bootstrap_error(what: &[u8]) -> NativeOutcome {
 /// Its single argument is the deposit token (a small integer). It pops the
 /// [`FiberFuture`] deposited under that token and returns it as the trap
 /// future, so the calling process parks on its own body. Capture-free: all
-/// state travels through the token argument + the thread-local registry, so it
+/// state travels through the token argument and thread-local registry, so it
 /// registers as a plain `BifFn` pointer.
 ///
 /// A missing token or a non-integer argument is a spawn-factory wiring bug; it
-/// surfaces as a loud `{dreamvm_fiber_bootstrap, _}` error (a typed exception,
-/// not a VM crash -- resilience: a bad bootstrap kills the one process).
+/// becomes a `{dreamvm_fiber_bootstrap, _}` process exception rather than a VM
+/// crash.
 pub fn fiber_bootstrap(args: &[Term]) -> NativeOutcome {
     let token = match args.first().map(Term::view) {
         Some(ReprView::Int(n)) if n >= 0 => n as u64,

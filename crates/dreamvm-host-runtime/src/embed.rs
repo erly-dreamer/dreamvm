@@ -79,7 +79,7 @@ pub use dreamvm_code_server::{
 ///
 /// BEAM `os:getenv`, `os:putenv`, and `os:unsetenv` operate on this VM-owned
 /// copy. Programs launched by BEAM ports or `os:cmd` inherit its current
-/// contents. Direct Rust code, including NIF code that calls [`std::env`],
+/// contents. Direct Rust code, including NIF code that calls [`mod@std::env`],
 /// continues to see the host process environment; VM mutations never change it.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct BeamEnvironment {

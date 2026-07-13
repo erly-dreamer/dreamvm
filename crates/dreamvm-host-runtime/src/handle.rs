@@ -69,7 +69,7 @@ impl PgHostHandle {
     /// the host's pg-scope bookkeeping needs a `Node` for member monitoring and
     /// notification delivery, but the *wire* transport is the DREAM
     /// coordinator's job), creates the *default*-scope [`PgHost`] for `scope`,
-    /// and spawns [`task::run`] onto `runtime`.
+    /// and spawns its drive task onto `runtime`.
     ///
     /// `scope` is the *default* scope (conventionally `pg`, matching OTP's
     /// `pg:start_link/0` = `?DEFAULT_SCOPE`, `pg.erl:194-195`). It is the scope
@@ -514,22 +514,9 @@ impl PgOutboundEvents {
 /// start/link/monitor/shutdown/restart-on-crash tie the scope doc requires: the
 /// host task lives exactly as long as this DREAM process.
 ///
-/// # Monitor / DOWN forwarding (deferred D3-era pg unit)
-///
-/// DREAM-side supervision (a supervisor monitoring THIS process, restarting it
-/// on crash) is standard `dreamvm-process` machinery once the pg host gets its
-/// production install. The pg host
-/// has zero production installs in either world (the booted daemon serves pg
-/// via loaded `pg.beam` bytecode), so the mint-first spawn + `HostExitRoute` +
-/// the `PgHostEvents` drain-and-enqueue defer as one unit to the D3 fiber-await
-/// tier (the `pg_monitor` verb's snapshot needs the in-scheduler gen_call
-/// await). The reverse direction -- forwarding a DREAM monitor DOWN of a
-/// *member* pid into `PgHost` so it drops the member -- is already covered
-/// inside the host task: `PgHost::ensure_monitored` monitors each member via its
-/// own erly `Node`, and the member's exit fires a `MonitorDown` the task
-/// services. No extra DREAM->host DOWN plumbing is needed for member departure;
-/// the only open wire is delivering the harvested notifications into DREAM
-/// mailboxes, which is that D3-era unit's `drain` + enqueue.
+/// The host monitors group members through its erly node and removes them when
+/// it observes `DOWN`. Membership notifications are exposed separately through
+/// [`PgHostEvents`](crate::PgHostEvents) for the scheduler to deliver.
 pub struct SupervisedPgHost {
     handle: PgHostHandle,
     /// Atom table for converting an inbound REG_SEND DREAM term to ETF before
@@ -543,9 +530,9 @@ impl SupervisedPgHost {
     /// The returned value is passed to
     /// `dreamvm_rust_process::spawn_rust_process` to register it in the
     /// `ProcessTable` and obtain its supervising `RustProcessHost`. C7 then
-    /// registers the scope name -> this process's pid in the `ProcessTable`, so
+    /// registers the scope name to this process's pid in the `ProcessTable`, so
     /// an inbound REG_SEND to the scope name lands in this process's mailbox and
-    /// is forwarded into the host via [`Self::handle_message`].
+    /// its `RustProcess` implementation forwards the message to the host.
     ///
     /// `atom_table` must be the VM's shared atom table (the same one the node
     /// coordinator's router converts inbound terms against), so the inbound
@@ -557,7 +544,7 @@ impl SupervisedPgHost {
         Self { handle, atom_table }
     }
 
-    /// A clone of the driving handle, for the BIF surface (C7) to hold.
+    /// Return a clone of the host's driving handle.
     pub fn handle(&self) -> PgHostHandle {
         self.handle.clone()
     }

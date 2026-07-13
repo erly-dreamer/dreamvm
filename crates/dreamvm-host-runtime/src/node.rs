@@ -530,25 +530,20 @@ impl Node {
         }
     }
 
-    /// Compile Erlang SOURCE into this running VM and load it, returning the
-    /// module name. No file, no `erlc`, no toolchain on the machine: DREAM
-    /// hosts the OTP compiler, so every step here is OTP code that DREAM is
-    /// executing.
+    /// Compile Erlang source with the compiler modules loaded in this VM, load
+    /// the result, and return its module name.
     ///
     /// The pipeline is `erl_scan:string/1` -> `erl_parse:parse_form/1` per
-    /// form -> `compile:forms/2` -> `erlang:load_module/2`. The module is live
-    /// the moment this returns: call it with [`Self::eval_blocking`], let BEAM
-    /// code call it, or let it call back into a native Rust process. It needs a
-    /// code path that reaches the `compiler` and `stdlib` applications (see
-    /// `DreamConfig::erl_libs` for an embedded VM).
+    /// form -> `compile:forms/2` -> `erlang:load_module/2`. The VM's code path
+    /// must include the OTP `compiler` and `stdlib` modules. Once this returns,
+    /// the module is available to [`Self::eval_blocking`] and BEAM processes.
     ///
-    /// BLOCKS the calling thread (it is a series of evals), so the
-    /// [`Self::eval_blocking`] rule applies: must run OFF any tokio worker.
+    /// This method blocks while it runs several evaluations. Do not call it on
+    /// a Tokio worker thread; use a dedicated thread or `spawn_blocking`.
     ///
-    /// NOT a substitute for `erlc` in a build. This compiles through
-    /// `compile:forms/2`, which sees no `epp` file context: no `-include`
-    /// resolution against the filesystem, and no source-named chunks in the
-    /// image. It is for source you have in hand, at runtime.
+    /// This is not a replacement for `erlc` in a build. `compile:forms/2` has no
+    /// `epp` file context, so filesystem includes are not resolved and the
+    /// generated module has no source-named chunks.
     #[cfg(feature = "beam")]
     pub fn compile_and_load(&self, src: &str) -> Result<String, EvalError> {
         fn decode_err(what: &str, got: &Term) -> EvalError {
@@ -1199,12 +1194,12 @@ impl ProcessHome for home::Fiber {
     }
 }
 
-/// The runtime side of the [`ReplyHost`] inversion (v0.8 D1): a `Node` delivers
-/// an off-`Env` tier reply. Routes `target` by shape, matching
-/// `reply_gen_call`'s alias-vs-pid split -- a pid target is a local/remote
-/// mailbox send, an alias-ref target routes through the local (or peer) alias
-/// registry so the OTP 24+ deactivate-on-timeout hygiene holds (a late reply to
-/// a spent alias drops BEAM-faithfully).
+/// Deliver replies from native process tiers which do not have a BIF call
+/// environment.
+///
+/// Pid targets use ordinary local or remote mailbox routing. Alias references
+/// use the local or peer alias registry, so replies arriving after an alias has
+/// been deactivated are dropped.
 impl ReplyHost for Node {
     type Error = SendError;
 

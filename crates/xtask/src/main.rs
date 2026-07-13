@@ -387,6 +387,24 @@ fn cmd_preflight() -> Result<(), String> {
             ],
             None,
         ),
+        (
+            "interop rustdoc",
+            &[
+                "--config",
+                "build.rustdocflags=[\"-D\",\"warnings\"]",
+                "doc",
+                "--no-deps",
+                "-p",
+                "dreamvm-native",
+                "-p",
+                "dreamvm-messaging",
+                "-p",
+                "dreamvm-host-runtime",
+                "-p",
+                "dreamvm-fiber",
+            ],
+            None,
+        ),
         // The dreamvm-acceptance cluster/channels/liveview harnesses sit behind
         // `#![cfg(acceptance)]`, so the `--workspace --all-targets` clippy above
         // never compiles them -- a clippy error inside an acceptance test is

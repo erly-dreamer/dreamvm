@@ -95,9 +95,9 @@ const GLOBAL_NAME_SERVER: &[u8] = b"global_name_server";
 /// The `RustProcess` that supervises the `global_name_server` drive task.
 ///
 /// Its `ProcessTable` pid is the identity `global_name_server` resolves to, so
-/// inbound `'$gen_call'` envelopes land in this process's mailbox; the scheduler
-/// drives them through [`Self::handle_message`], which forwards each to the
-/// tokio task. Its lifecycle owns the task's: on exit, `Drop` closes the inbound
+/// inbound `'$gen_call'` envelopes land in this process's mailbox; its
+/// `RustProcess` implementation forwards each message to the Tokio task. Its
+/// lifecycle owns the task's: on exit, `Drop` closes the inbound
 /// channel and the drive loop ends.
 ///
 /// Built in two steps -- [`Self::new`] (before `spawn_rust_process`, to obtain

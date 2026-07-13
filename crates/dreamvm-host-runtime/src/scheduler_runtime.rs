@@ -86,10 +86,11 @@ impl SchedulerRuntime {
         Self::spawn_with_thread_ceiling(scheduler, DEFAULT_THREAD_CEILING)
     }
 
-    /// [`spawn`](Self::spawn) with an explicit thread-tier pool ceiling (P6): the
-    /// maximum number of concurrent [`Node::spawn_process`](crate::Node) OS-thread
-    /// processes before a spawn returns `PoolSaturated`. The default
-    /// ([`spawn`](Self::spawn)) is `128`.
+    /// [`spawn`](Self::spawn) with an explicit thread-tier pool ceiling.
+    ///
+    /// The ceiling is the maximum number of concurrent
+    /// [`Node::spawn_process`](crate::Node) OS-thread processes. Further spawns
+    /// return `PoolSaturated`. [`spawn`](Self::spawn) uses `128`.
     pub fn spawn_with_thread_ceiling(scheduler: Scheduler, thread_ceiling: usize) -> Self {
         // A multi-thread runtime the scheduler thread enters: async BIFs offload
         // onto it, and a spawned gen_server's drive task rides it.
