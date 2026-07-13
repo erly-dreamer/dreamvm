@@ -43,8 +43,8 @@ processes created during one call do not remain available to the next call.
 Use `LiveVm` when processes and registered names must survive across test
 operations.
 
-- `LiveVm::new`, `with_otp`, and `with_elixir` mirror the code-path choices
-  above and start a persistent scheduler runtime.
+- `LiveVm::new`, `with_otp`, `with_otp_root`, and `with_elixir` mirror the
+  code-path choices above and start a persistent scheduler runtime.
 - `node` exposes the application-facing host-runtime `Node` handle.
 - `stub_server` starts a typed closure under a real registered name and returns
   a `ProcessHandle` for ordinary typed calls.
@@ -57,9 +57,10 @@ operations.
 - `load_erl`, `eval_erl`, and `eval_ex` run against the persistent VM, so inline
   code can call registered native services.
 
-`LiveVm::start(dreamvm::Vm)` is an advanced constructor for a consumer that
-also depends directly on `dreamvm`. The normal constructors keep a test's only
-DREAM-specific development dependency at `dreamvm-test`.
+`LiveVm::start(Vm)` turns an already configured stateless facade into a
+persistent runtime. This is useful after selecting an explicit root or loading
+modules. It does not require a direct dependency on DREAM's lower-level VM
+crate.
 
 ## Runtime contents
 

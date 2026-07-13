@@ -2,12 +2,11 @@
 //! / drain / kill over a REAL running scheduler, nothing mocked. A `Node::send`
 //! lands in the facade's sink process; the facade reads it back and asserts.
 //!
-//! The tests are synchronous (`#[test]`): `LiveVm::start` consumes a
-//! `dreamvm::Vm`, whose `current_thread` runtime must not be dropped inside an
-//! async context, so the async `Node::send` is driven through a local runtime's
-//! `block_on` rather than an `#[tokio::test]` body.
+//! The tests are synchronous (`#[test]`) because the VM runtime must not be
+//! dropped inside an async context. Async `Node::send` calls are driven through
+//! a local runtime's `block_on` rather than an `#[tokio::test]` body.
 
-use dreamvm_test::LiveVm;
+use dreamvm_test::{LiveVm, Vm};
 use tokio::runtime::Runtime;
 
 fn rt() -> Runtime {
@@ -41,8 +40,24 @@ fn assert_received_reads_a_message_and_assert_no_message_confirms_quiet() {
 }
 
 #[test]
+fn loaded_modules_survive_the_transition_to_a_live_vm() {
+    let mut configured = Vm::new();
+    configured
+        .load_beam(dreamvm_test_fixtures::fixture_bytes("factorial"))
+        .expect("factorial fixture loads");
+
+    let vm = LiveVm::start(configured);
+    let result: i64 = vm
+        .node()
+        .eval_blocking("factorial", "fact", &[5_i64])
+        .expect("loaded module remains available to the live runtime");
+
+    assert_eq!(result, 120);
+}
+
+#[test]
 fn kill_removes_a_process_so_messages_no_longer_reach_it() {
-    let vm = LiveVm::start(dreamvm::Vm::new());
+    let vm = LiveVm::start(Vm::new());
     let node = vm.node().clone();
     let rt = rt();
 

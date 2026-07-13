@@ -316,6 +316,14 @@ mod tests {
     }
 
     #[test]
+    fn configured_test_vm_starts_a_persistent_runtime() {
+        let configured = dreamvm_test::Vm::new();
+        let vm = dreamvm_test::LiveVm::start(configured);
+
+        assert_eq!(vm.sink().as_str(), "dreamvm_test_sink");
+    }
+
+    #[test]
     fn test_facade_stubs_the_application_protocol_on_a_real_vm() {
         let vm = dreamvm_test::LiveVm::new();
         let server = dreamvm_test::stub_server::<Ping>(&vm, "ping_stub", |request| Pong {

@@ -27,7 +27,8 @@
 //!
 //! [`Vm::new`] and [`LiveVm::new`] have no OTP code path. The `with_otp`
 //! constructors discover an OTP installation from `DREAM_OTP_ROOT` or `erl` on
-//! `PATH`; the `with_elixir` constructors also use `DREAM_ELIXIR_ROOT` or
+//! `PATH`; [`Vm::with_otp_root`] and [`LiveVm::with_otp_root`] select one
+//! explicitly. The `with_elixir` constructors also use `DREAM_ELIXIR_ROOT` or
 //! `elixir` on `PATH`. These modes make modules available but do not boot the
 //! OTP application controller or supervision trees.
 //!

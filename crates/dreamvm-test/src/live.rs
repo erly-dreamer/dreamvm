@@ -11,6 +11,7 @@
 //!   scheduler work and native mailbox delivery to quiesce.
 //! - [`LiveVm::kill`] terminates a local pid.
 
+use std::path::Path;
 use std::sync::mpsc::{Receiver as StdReceiver, Sender as StdSender};
 use std::time::Duration;
 
@@ -65,7 +66,7 @@ impl LiveVm {
     /// This is sufficient for native services and [`Node`] operations.
     /// [`Default::default`] is equivalent.
     pub fn new() -> Self {
-        Self::start(dreamvm::Vm::new())
+        Self::start(crate::Vm::new())
     }
 
     /// Create a persistent VM whose code path can resolve installed OTP modules.
@@ -82,8 +83,22 @@ impl LiveVm {
     /// [`TestVmError::EmptyOtpRoot`](crate::TestVmError::EmptyOtpRoot) when the
     /// selected root contains no usable code directories.
     pub fn with_otp() -> Result<Self, crate::TestVmError> {
-        let vm = crate::Vm::with_otp()?;
-        Ok(Self::start(vm.into_inner()))
+        Ok(Self::start(crate::Vm::with_otp()?))
+    }
+
+    /// Create a persistent VM whose OTP code path comes from an explicit
+    /// installation root.
+    ///
+    /// This is the persistent counterpart to [`crate::Vm::with_otp_root`]. It
+    /// avoids environment and `PATH` discovery, which is useful for hermetic
+    /// tests and toolchain-managed builds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TestVmError::EmptyOtpRoot`](crate::TestVmError::EmptyOtpRoot)
+    /// when `root` contains no usable OTP code directories.
+    pub fn with_otp_root(root: impl AsRef<Path>) -> Result<Self, crate::TestVmError> {
+        Ok(Self::start(crate::Vm::with_otp_root(root)?))
     }
 
     /// Create a persistent VM whose code path can resolve installed OTP and
@@ -93,17 +108,23 @@ impl LiveVm {
     ///
     /// Returns the discovery errors documented by [`crate::Vm::with_elixir`].
     pub fn with_elixir() -> Result<Self, crate::TestVmError> {
-        let vm = crate::Vm::with_elixir()?;
-        Ok(Self::start(vm.into_inner()))
+        Ok(Self::start(crate::Vm::with_elixir()?))
     }
 
-    /// Start a persistent runtime from a configured [`dreamvm::Vm`].
+    /// Start a persistent runtime from a configured test [`Vm`](crate::Vm).
     ///
-    /// This advanced constructor requires a direct `dreamvm` dependency. Most
-    /// tests use [`LiveVm::new`], [`LiveVm::with_otp`], or
-    /// [`LiveVm::with_elixir`].
-    pub fn start(vm: dreamvm::Vm) -> Self {
-        Self::start_scheduler(vm.build_persistent_scheduler())
+    /// Use this when the stateless facade has already been configured with an
+    /// explicit runtime root or loaded modules:
+    ///
+    /// ```
+    /// use dreamvm_test::{LiveVm, Vm};
+    ///
+    /// let configured = Vm::new();
+    /// let live = LiveVm::start(configured);
+    /// assert_eq!(live.sink().as_str(), "dreamvm_test_sink");
+    /// ```
+    pub fn start(vm: crate::Vm) -> Self {
+        Self::start_scheduler(vm.into_inner().build_persistent_scheduler())
     }
 
     fn start_scheduler(mut scheduler: dreamvm_sched::Scheduler) -> Self {
