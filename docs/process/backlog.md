@@ -216,6 +216,16 @@ Current quality-of-life candidates:
   Cargo projects and their release targets out of the system temporary
   directory into a configurable disk-backed scratch or object cache; a
   RAM-backed `/tmp` can otherwise absorb many gigabytes during assembly.
+- **Runtime child-command policy.** Move DREAM-family command resolution beyond
+  PATH-only temporary symlinks into a per-VM resolver at the port-spawn
+  boundary. Preserve ordinary OS child-process behavior by default, while
+  letting embedders allow, deny, or redirect named commands. DREAM's own
+  `erl`, `elixir`, `mix`, and related entry points should resolve to the
+  application-provided runtime; external tools such as `git`, `make`, rebar3,
+  native compilers, and custom ports must be declared, packaged, delegated to
+  the host, or rejected clearly. A no-process platform needs an explicit
+  in-process provider rather than an accidental claim that PATH shims supply
+  process semantics on a unikernel.
 - **Callback hibernation action.** Add the OTP `hibernate` action to
   `erly-genserver-core`, then expose it through DREAM's native service replies;
   `hibernate_after` already covers idle hibernation.

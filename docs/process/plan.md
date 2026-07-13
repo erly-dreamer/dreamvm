@@ -33,9 +33,14 @@ concurrently with independent lifecycle and VM state.
 `dreamvm build` selects explicit minimal, OTP, or Elixir runtime contents and
 packs ordered application graphs into one executable. A locked production Mix
 project, locked rebar3 project, or Gleam Erlang shipment can enter that same
-canonical packer through `[[beam_projects]]`. Toolchain acquisition, offline
-reuse, development overlays, and measured minimal-build capability boundaries
-remain active assembly work.
+canonical packer through `[[beam_projects]]`. Generated crates carry the exact
+runtime archives selected by the distribution; their digests are exposed in
+build info and independently checked by `dreamvm doctor`. Nested Erlang and
+Elixir tools route back through the assembled executable. A VM with an empty
+host environment gets a private self-tool `PATH` and writable `HOME`, so a
+bundled Mix task can start a child Mix VM without borrowing host tools or user
+caches. Toolchain acquisition, offline reuse, development overlays, and
+measured minimal-build capability boundaries remain active assembly work.
 
 Use `just gate` before routine commits and `just preflight` at integration and
 release checkpoints. The durable milestone queue remains in
