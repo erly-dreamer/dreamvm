@@ -20,6 +20,12 @@ struct ProducerCommand {
     env_remove: Vec<std::ffi::OsString>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedMixTool {
+    program: PathBuf,
+    prefix_args: Vec<std::ffi::OsString>,
+}
+
 pub(super) struct ProducedApplications {
     applications: Vec<ApplicationSection>,
     _normalized_roots: Option<tempfile::TempDir>,
@@ -32,10 +38,12 @@ impl ProducedApplications {
 }
 
 impl ProducerCommand {
-    fn mix(program: PathBuf, project: &Path, args: &[&str]) -> Self {
+    fn mix(tool: &ResolvedMixTool, project: &Path, args: &[&str]) -> Self {
+        let mut command_args = tool.prefix_args.clone();
+        command_args.extend(args.iter().map(std::ffi::OsString::from));
         Self {
-            program,
-            args: args.iter().map(std::ffi::OsString::from).collect(),
+            program: tool.program.clone(),
+            args: command_args,
             current_dir: project.to_path_buf(),
             env: [(
                 std::ffi::OsString::from("MIX_ENV"),
@@ -185,7 +193,7 @@ fn run_mix_producer(
     normalized_root: &Path,
 ) -> Result<Vec<ApplicationSection>, BuildError> {
     let project = resolve_project(manifest_dir, &producer.project, "Mix", "mix.exs")?;
-    let tool = resolve_tool(manifest_dir, &producer.tool);
+    let tool = resolve_mix_tool(manifest_dir, producer.tool.as_deref())?;
     let lock_path = project.join("mix.lock");
     let lock_before = read_lock(&lock_path, "Mix")?;
     let has_dependencies = mix_project_has_dependencies(&tool, &project)?;
@@ -198,13 +206,13 @@ fn run_mix_producer(
     }
 
     if has_dependencies {
-        let deps = ProducerCommand::mix(tool.clone(), &project, &["deps.get", "--check-locked"]);
+        let deps = ProducerCommand::mix(&tool, &project, &["deps.get", "--check-locked"]);
         let deps_result = run_producer_command(&deps);
         ensure_lock_unchanged(&lock_path, lock_before.as_deref(), "Mix")?;
         deps_result?;
     }
 
-    let compile = ProducerCommand::mix(tool, &project, &["compile"]);
+    let compile = ProducerCommand::mix(&tool, &project, &["compile"]);
     let compile_result = run_producer_command(&compile);
     ensure_lock_unchanged(&lock_path, lock_before.as_deref(), "Mix")?;
     compile_result?;
@@ -225,6 +233,26 @@ fn resolve_tool(manifest_dir: &Path, tool: &Path) -> PathBuf {
         tool.to_path_buf()
     } else {
         manifest_dir.join(tool)
+    }
+}
+
+fn resolve_mix_tool(
+    manifest_dir: &Path,
+    configured: Option<&Path>,
+) -> Result<ResolvedMixTool, BuildError> {
+    match configured {
+        Some(tool) => Ok(ResolvedMixTool {
+            program: resolve_tool(manifest_dir, tool),
+            prefix_args: Vec::new(),
+        }),
+        None => Ok(ResolvedMixTool {
+            program: std::env::current_exe().map_err(|error| {
+                BuildError::BadProducer(format!(
+                    "cannot locate the current DREAM executable for the default Mix tool: {error}; set `tool` explicitly"
+                ))
+            })?,
+            prefix_args: vec![std::ffi::OsString::from("mix")],
+        }),
     }
 }
 
@@ -330,8 +358,11 @@ fn producer_command_failure(
     ))
 }
 
-fn mix_project_has_dependencies(tool: &Path, project: &Path) -> Result<bool, BuildError> {
-    let command = ProducerCommand::mix(tool.to_path_buf(), project, &["deps", "--all"]);
+fn mix_project_has_dependencies(
+    tool: &ResolvedMixTool,
+    project: &Path,
+) -> Result<bool, BuildError> {
+    let command = ProducerCommand::mix(tool, project, &["deps", "--all"]);
     let output = execute_producer_command(&command)?;
     if !output.status.success() {
         return Err(producer_command_failure(&command, &output));
@@ -816,8 +847,12 @@ mod tests {
 
     #[test]
     fn mix_command_plan_is_structured_and_forces_production() {
+        let tool = ResolvedMixTool {
+            program: PathBuf::from("/opt/pinned/bin/mix"),
+            prefix_args: Vec::new(),
+        };
         let command = ProducerCommand::mix(
-            PathBuf::from("/opt/pinned/bin/mix"),
+            &tool,
             Path::new("/srv/ledger"),
             &["deps.get", "--check-locked"],
         );
@@ -836,13 +871,33 @@ mod tests {
             vec![std::ffi::OsString::from("MIX_BUILD_PATH")]
         );
 
-        let compile =
-            ProducerCommand::mix(PathBuf::from("mix"), Path::new("/srv/ledger"), &["compile"]);
+        let compile = ProducerCommand::mix(&tool, Path::new("/srv/ledger"), &["compile"]);
         assert_eq!(compile.args, ["compile"].map(std::ffi::OsString::from));
         assert!(mix_deps_output_has_entries(
             b"* telemetry 1.4.1 (Hex package)\n"
         ));
         assert!(!mix_deps_output_has_entries(b""));
+    }
+
+    #[test]
+    fn omitted_mix_tool_routes_through_the_current_dream_executable() {
+        let tool = resolve_mix_tool(Path::new("/unused"), None).unwrap();
+        let command = ProducerCommand::mix(&tool, Path::new("/srv/ledger"), &["compile"]);
+
+        assert_eq!(command.program, std::env::current_exe().unwrap());
+        assert_eq!(
+            command.args,
+            ["mix", "compile"].map(std::ffi::OsString::from)
+        );
+
+        let explicit = resolve_mix_tool(
+            Path::new("/srv/ledger"),
+            Some(Path::new("tools/pinned-mix")),
+        )
+        .unwrap();
+        let command = ProducerCommand::mix(&explicit, Path::new("/srv/ledger"), &["compile"]);
+        assert_eq!(command.program, Path::new("/srv/ledger/tools/pinned-mix"));
+        assert_eq!(command.args, ["compile"].map(std::ffi::OsString::from));
     }
 
     #[test]
@@ -1026,7 +1081,7 @@ mod tests {
         let applications = run_mix_producer(
             &MixProjectSection {
                 project: project.path().to_path_buf(),
-                tool: mix,
+                tool: Some(mix),
             },
             Path::new("/unused"),
             normalized.path(),
@@ -1047,7 +1102,11 @@ mod tests {
         let mix = project.path().join("mix-fixture");
         write_executable(&mix, "#!/bin/sh\necho '* partial dependency'\nexit 17\n");
 
-        let error = mix_project_has_dependencies(&mix, project.path()).unwrap_err();
+        let tool = ResolvedMixTool {
+            program: mix,
+            prefix_args: Vec::new(),
+        };
+        let error = mix_project_has_dependencies(&tool, project.path()).unwrap_err();
 
         assert!(error.to_string().contains("failed with"));
         assert!(error.to_string().contains("partial dependency"));

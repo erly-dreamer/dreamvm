@@ -201,10 +201,15 @@ Current quality-of-life candidates:
   local-cluster facade.
 - **Mixed-language assembly completion.** Add pinned toolchain acquisition,
   isolated online/offline object reuse, and filesystem development overlays
-  with defined precedence and reload invalidation. Acquisition covers the
-  Erlang, Elixir, Mix, Hex, rebar3, and Gleam build tools. A compiled Gleam
-  application and `gleam_stdlib` remain ordinary application bundles of BEAM
-  modules; they do not need a separate runtime archive.
+  with defined precedence and reload invalidation. Generated crates already
+  carry the distribution's exact OTP and Elixir archives, and the default Mix
+  producer runs through that distribution. Ordinary application assembly still
+  needs acquisition and offline policy for the Rust toolchain, Hex and package
+  caches, rebar3, Gleam, and explicit producer overrides. Creating or
+  customizing a DREAM distribution also needs pinned OTP and Elixir source or
+  archive acquisition plus a deliberate runtime-content manifest. A compiled
+  Gleam application and `gleam_stdlib` remain ordinary application bundles of
+  BEAM modules; they do not need a separate runtime archive.
 - **Callback hibernation action.** Add the OTP `hibernate` action to
   `erly-genserver-core`, then expose it through DREAM's native service replies;
   `hibernate_after` already covers idle hibernation.

@@ -183,17 +183,19 @@ unsafe-jit = [
 # Embed the full OTP `.beam` set (lib/*/ebin, named-boot scripts, .app
 # resources) into the binary as a compressed (deflate) ZIP, so `dreamvm` boots
 # with no OTP install on disk and no DREAM_OTP_ROOT set. DEFAULT ON. The blob is
-# built by `build.rs` from the build-time OTP root (DREAM_OTP_ROOT /
-# DREAM_EMBED_OTP_ROOT, else the `erl` on PATH); the runtime serves it via an
-# in-memory module map, lazily decompressed + parsed on first load. Build with
+# installed by `build.rs` from DREAM_EMBED_OTP_ARCHIVE when provided, or packed
+# from the build-time OTP root (DREAM_OTP_ROOT / DREAM_EMBED_OTP_ROOT, else the
+# `erl` on PATH); the runtime serves it via an in-memory module map, lazily
+# decompressed + parsed on first load. Build with
 # `--no-default-features` (or without this feature) to drop the build-time OTP
 # dependency entirely; such a build boots only with an explicit OTP root.
 embedded-otp = []
 # Embed the pinned Elixir stdlib (`lib/{elixir,eex,ex_unit,iex,logger,mix}/ebin`
 # + each app's `priv`) into the binary as a compressed (deflate) ZIP, mirroring
 # `embedded-otp`, so `elixir`/`iex`/`mix` run with no Elixir install on disk and
-# no DREAM_ELIXIR_ROOT set. DEFAULT ON. Built by `build.rs` from the build-time
-# Elixir root (DREAM_ELIXIR_ROOT / DREAM_EMBED_ELIXIR_ROOT, else the
+# no DREAM_ELIXIR_ROOT set. DEFAULT ON. Installed by `build.rs` from
+# DREAM_EMBED_ELIXIR_ARCHIVE when provided, or packed from the build-time Elixir
+# root (DREAM_ELIXIR_ROOT / DREAM_EMBED_ELIXIR_ROOT, else the
 # `elixir`/`iex`/`mix` on PATH); served under a virtual root distinct from OTP's.
 # Build with `--no-default-features` (or without this feature) to drop the
 # build-time Elixir dependency; such a build runs Elixir only with a disk install.

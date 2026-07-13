@@ -17,12 +17,18 @@ Assembly currently requires:
 - a DREAM distribution executable built with the default `embedded-source`
   feature;
 - the Rust toolchain used by the bundled DREAM source; and
-- each BEAM build tool selected in `dream.build.toml`.
+- external rebar3 and Gleam tools when those producers are selected.
 
-The selected runtime profile may add build-time requirements. The `otp` profile
-needs the pinned OTP installation, and `elixir` needs both the pinned OTP and
-Elixir installations. A Mix, rebar3, or Gleam producer also needs its named tool
-and whatever locked package cache that tool normally uses.
+The distribution executable supplies the exact OTP and Elixir archives selected
+by the runtime profile. Rebuilding an ejected project does not need OTP or
+Elixir installed. A Mix producer uses the distribution executable's own `mix`
+command unless `tool` overrides it. Producers still use their normal dependency
+caches and may need network access when locked packages are missing.
+
+This is the application-assembly path. Building a DREAM distribution with a
+different OTP or Elixir version still needs those inputs on the build host.
+Automatic pinned acquisition and finer-grained runtime-content selection are
+not implemented yet.
 
 DREAM's crates are not published yet. A normal source build of `dreamvm-cli`
 contains the DREAM and erly sources used by assembly. A generated application
@@ -113,8 +119,9 @@ exposes it deliberately. Prefer doing build-only orchestration before assembly.
 Runtime tools should be treated as application resources with an explicit
 target and provenance, not inferred from shell commands in `mix.exs`.
 
-`project` defaults to the manifest directory and `tool` defaults to `mix`.
-Both can be set explicitly:
+`project` defaults to the manifest directory. When `tool` is omitted, DREAM
+runs the current executable with its `mix` command. Set `tool` only to override
+that behavior:
 
 ```toml
 [[beam_projects]]
@@ -291,10 +298,13 @@ dreamvm build \
   --output build/bin/my_app
 ```
 
-The ejected project contains its own workspace and the bundled DREAM and erly
-sources under `.dreamvm/source`. It can be copied away from the checkout that
-created it. If the manifest uses local native paths, copy the surrounding
-application tree as well so those relative paths still resolve.
+The ejected project contains its own workspace, the bundled DREAM and erly
+sources under `.dreamvm/source`, and the selected runtime archives under
+`.dreamvm/runtime`. Its generated Cargo configuration points at those archives
+with project-relative paths. It can be copied away from the checkout that
+created it and rebuilt without an OTP or Elixir installation. If the manifest
+uses local native paths, copy the surrounding application tree as well so those
+relative paths still resolve.
 
 For an OTP or Elixir profile, the assembled executable exposes its provenance
 through `dreamvm:build_info/0`:
@@ -313,9 +323,9 @@ report an unstamped build instead.
 
 - DREAM's crates and release binaries are not published yet, so assembly starts
   from a source-built distribution executable carrying the compilation bundle.
-- `dreamvm build` has no toolchain downloader, isolated object cache, or locked
-  offline mode. Cargo and each BEAM build tool use the host environment and
-  their native caches.
+- DREAM has no toolchain downloader, isolated object cache, or locked offline
+  mode. Application assembly uses host Cargo and producer caches; distribution
+  builds also rely on host-supplied OTP and Elixir inputs.
 - Filesystem development overlays and reload invalidation are not part of the
   build manifest yet.
 - Native libraries and executable ports inside BEAM application payloads are

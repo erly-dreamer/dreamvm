@@ -75,19 +75,15 @@ pub struct MixProjectSection {
     /// Defaults to the manifest directory.
     #[serde(default = "default_mix_project")]
     pub project: PathBuf,
-    /// Mix executable to invoke. A relative path containing a separator is
-    /// resolved from the build manifest; a bare name is resolved through PATH.
-    /// Defaults to `mix`.
-    #[serde(default = "default_mix_tool")]
-    pub tool: PathBuf,
+    /// Optional Mix executable override. A relative path containing a separator
+    /// is resolved from the build manifest; a bare name is resolved through
+    /// PATH. When omitted, DREAM runs the current executable's `mix` command.
+    #[serde(default)]
+    pub tool: Option<PathBuf>,
 }
 
 fn default_mix_project() -> PathBuf {
     PathBuf::from(".")
-}
-
-fn default_mix_tool() -> PathBuf {
-    PathBuf::from("mix")
 }
 
 /// One rebar3 project.
@@ -372,10 +368,14 @@ impl BuildManifest {
         for producer in &manifest.beam_projects {
             match producer {
                 BeamProjectSection::Mix(producer) => {
-                    validate_beam_project_paths("Mix", &producer.project, &producer.tool)?;
+                    validate_beam_project_project("Mix", &producer.project)?;
+                    if let Some(tool) = &producer.tool {
+                        validate_beam_project_tool("Mix", tool)?;
+                    }
                 }
                 BeamProjectSection::Rebar3(producer) => {
-                    validate_beam_project_paths("rebar3", &producer.project, &producer.tool)?;
+                    validate_beam_project_project("rebar3", &producer.project)?;
+                    validate_beam_project_tool("rebar3", &producer.tool)?;
                     if !valid_application_identity(&producer.profile) {
                         return Err(BuildError::BadProducer(format!(
                             "invalid rebar3 profile {:?}; use a simple profile name such as `default` or `prod`",
@@ -384,7 +384,8 @@ impl BuildManifest {
                     }
                 }
                 BeamProjectSection::Gleam(producer) => {
-                    validate_beam_project_paths("Gleam", &producer.project, &producer.tool)?;
+                    validate_beam_project_project("Gleam", &producer.project)?;
+                    validate_beam_project_tool("Gleam", &producer.tool)?;
                 }
             }
         }
@@ -489,12 +490,16 @@ impl BuildManifest {
     }
 }
 
-fn validate_beam_project_paths(label: &str, project: &Path, tool: &Path) -> Result<(), BuildError> {
+fn validate_beam_project_project(label: &str, project: &Path) -> Result<(), BuildError> {
     if project.as_os_str().is_empty() {
         return Err(BuildError::BadProducer(format!(
             "{label} project must not be empty"
         )));
     }
+    Ok(())
+}
+
+fn validate_beam_project_tool(label: &str, tool: &Path) -> Result<(), BuildError> {
     if tool.as_os_str().is_empty() {
         return Err(BuildError::BadProducer(format!(
             "{label} tool must not be empty; name the executable to use"
@@ -653,6 +658,112 @@ fn materialize_runtime_source_from(crate_dir: &Path, archive_bytes: &[u8]) -> Re
     std::fs::write(&hash_marker, format!("{archive_hash}\n"))
         .map_err(|error| format!("cannot write {}: {error}", hash_marker.display()))?;
     Ok(())
+}
+
+fn materialize_runtime_archives(
+    crate_dir: &Path,
+    profile: ManifestRuntimeProfile,
+) -> Result<(), String> {
+    materialize_runtime_archives_from(
+        crate_dir,
+        profile,
+        crate::embedded_otp::embedded_otp_zip(),
+        crate::embedded_elixir::embedded_elixir_zip(),
+    )
+}
+
+fn materialize_runtime_archives_from(
+    crate_dir: &Path,
+    profile: ManifestRuntimeProfile,
+    otp_archive: Option<&[u8]>,
+    elixir_archive: Option<&[u8]>,
+) -> Result<(), String> {
+    let runtime_dir = crate_dir.join(".dreamvm/runtime");
+    std::fs::create_dir_all(&runtime_dir).map_err(|error| {
+        format!(
+            "cannot create generated runtime directory {}: {error}",
+            runtime_dir.display()
+        )
+    })?;
+
+    let otp_path = runtime_dir.join("otp.zip");
+    let elixir_path = runtime_dir.join("elixir.zip");
+    match profile {
+        ManifestRuntimeProfile::Minimal => {
+            remove_generated_file(&otp_path)?;
+            remove_generated_file(&elixir_path)?;
+        }
+        ManifestRuntimeProfile::Otp => {
+            write_carried_archive(&otp_path, otp_archive, "OTP", "embedded-otp")?;
+            remove_generated_file(&elixir_path)?;
+        }
+        ManifestRuntimeProfile::Elixir => {
+            write_carried_archive(&otp_path, otp_archive, "OTP", "embedded-otp")?;
+            write_carried_archive(&elixir_path, elixir_archive, "Elixir", "embedded-elixir")?;
+        }
+    }
+
+    let cargo_dir = crate_dir.join(".cargo");
+    std::fs::create_dir_all(&cargo_dir).map_err(|error| {
+        format!(
+            "cannot create generated Cargo configuration directory {}: {error}",
+            cargo_dir.display()
+        )
+    })?;
+    let mut config = String::from(
+        "# GENERATED by `dreamvm build` -- do not edit.\n\
+         [env]\n",
+    );
+    if matches!(
+        profile,
+        ManifestRuntimeProfile::Otp | ManifestRuntimeProfile::Elixir
+    ) {
+        config.push_str(
+            "DREAM_EMBED_OTP_ARCHIVE = { value = \".dreamvm/runtime/otp.zip\", relative = true, force = true }\n",
+        );
+    }
+    if profile == ManifestRuntimeProfile::Elixir {
+        config.push_str(
+            "DREAM_EMBED_ELIXIR_ARCHIVE = { value = \".dreamvm/runtime/elixir.zip\", relative = true, force = true }\n",
+        );
+    }
+    std::fs::write(cargo_dir.join("config.toml"), config).map_err(|error| {
+        format!(
+            "cannot write generated Cargo runtime configuration {}: {error}",
+            cargo_dir.join("config.toml").display()
+        )
+    })?;
+    Ok(())
+}
+
+fn write_carried_archive(
+    path: &Path,
+    bytes: Option<&[u8]>,
+    runtime_name: &str,
+    feature: &str,
+) -> Result<(), String> {
+    let bytes = bytes.ok_or_else(|| {
+        format!(
+            "the selected runtime needs {runtime_name}, but this distribution executable was built without `{feature}`; use a DREAM distribution that carries the selected runtime"
+        )
+    })?;
+    std::fs::write(path, bytes).map_err(|error| {
+        format!(
+            "cannot write carried runtime archive {}: {error}",
+            path.display()
+        )
+    })
+}
+
+fn remove_generated_file(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "cannot remove stale generated runtime archive {}: {error}",
+            path.display()
+        )),
+    }
 }
 
 /// Generate the `Cargo.toml` for the thin bin crate.
@@ -828,9 +939,10 @@ pub fn generate_main_rs(
   `[[beam_projects]] kind = "rebar3"` compiles a rebar3 project.
   `[[beam_projects]] kind = "gleam"` runs `gleam export erlang-shipment`.
 
-The selected build tool must be installed while assembling the executable.
-The resulting executable contains the produced OTP applications and does not
-need Mix, rebar3, or Gleam at runtime."#)]
+An omitted Mix tool uses this executable's `mix` command. Explicit Mix tools,
+rebar3, and Gleam must be installed while assembling the executable. The
+resulting executable contains the produced OTP applications and does not need
+those build tools at runtime."#)]
 pub struct BuildArgs {
     /// The build manifest. Default: `dream.build.toml` in the current
     /// directory.
@@ -987,6 +1099,12 @@ fn generate_and_build(
     }
     if let Err(error) = materialize_runtime_source(crate_dir.path()) {
         eprintln!("dreamvm build: cannot prepare distributable runtime sources: {error}");
+        return Err(EXIT_BUILD_FAILED);
+    }
+    if let Err(error) =
+        materialize_runtime_archives(crate_dir.path(), effective_manifest.runtime.profile)
+    {
+        eprintln!("dreamvm build: cannot prepare runtime archives: {error}");
         return Err(EXIT_BUILD_FAILED);
     }
 
@@ -2005,7 +2123,7 @@ mod tests {
             common.beam_projects,
             vec![BeamProjectSection::Mix(MixProjectSection {
                 project: PathBuf::from("."),
-                tool: PathBuf::from("mix"),
+                tool: None,
             })]
         );
 
@@ -2017,7 +2135,7 @@ mod tests {
             manifest.beam_projects,
             vec![BeamProjectSection::Mix(MixProjectSection {
                 project: PathBuf::from("."),
-                tool: PathBuf::from(".mise/shims/mix"),
+                tool: Some(PathBuf::from(".mise/shims/mix")),
             })]
         );
 
@@ -2296,6 +2414,51 @@ mod tests {
         assert!(error.contains("install a distribution build"));
     }
 
+    #[test]
+    fn selected_runtime_archives_are_carried_byte_for_byte() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        materialize_runtime_archives_from(
+            temp.path(),
+            ManifestRuntimeProfile::Elixir,
+            Some(b"exact-otp-archive"),
+            Some(b"exact-elixir-archive"),
+        )
+        .unwrap();
+
+        assert_eq!(
+            std::fs::read(temp.path().join(".dreamvm/runtime/otp.zip")).unwrap(),
+            b"exact-otp-archive"
+        );
+        assert_eq!(
+            std::fs::read(temp.path().join(".dreamvm/runtime/elixir.zip")).unwrap(),
+            b"exact-elixir-archive"
+        );
+        let config = std::fs::read_to_string(temp.path().join(".cargo/config.toml")).unwrap();
+        assert!(config.contains("DREAM_EMBED_OTP_ARCHIVE"));
+        assert!(config.contains("DREAM_EMBED_ELIXIR_ARCHIVE"));
+        assert_eq!(config.matches("relative = true").count(), 2);
+        assert_eq!(config.matches("force = true").count(), 2);
+
+        materialize_runtime_archives_from(temp.path(), ManifestRuntimeProfile::Minimal, None, None)
+            .unwrap();
+        assert!(!temp.path().join(".dreamvm/runtime/otp.zip").exists());
+        assert!(!temp.path().join(".dreamvm/runtime/elixir.zip").exists());
+        let config = std::fs::read_to_string(temp.path().join(".cargo/config.toml")).unwrap();
+        assert!(!config.contains("DREAM_EMBED_OTP_ARCHIVE"));
+        assert!(!config.contains("DREAM_EMBED_ELIXIR_ARCHIVE"));
+    }
+
+    #[test]
+    fn selected_runtime_requires_a_distribution_that_carries_it() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let error =
+            materialize_runtime_archives_from(temp.path(), ManifestRuntimeProfile::Otp, None, None)
+                .unwrap_err();
+
+        assert!(error.contains("selected runtime needs OTP"));
+        assert!(error.contains("built without `embedded-otp`"));
+    }
+
     /// Exercise the ejected project as an external Cargo consumer. The source
     /// directory that generated it is removed before Cargo runs, so every path
     /// needed by `cargo check` must travel inside the copied project.
@@ -2316,6 +2479,8 @@ mod tests {
         .expect("native Cargo.toml");
         std::fs::write(native.join("src/lib.rs"), "pub fn linked() {}\n").expect("native lib.rs");
         materialize_runtime_source(&generated).expect("extract runtime source bundle");
+        materialize_runtime_archives(&generated, ManifestRuntimeProfile::Otp)
+            .expect("carry the distribution OTP archive");
         let bundled_dream = generated.join(".dreamvm/source/dreamvm");
         assert!(bundled_dream.join("LICENSE").is_file());
         assert!(bundled_dream.join("NOTICE").is_file());
@@ -2327,7 +2492,7 @@ mod tests {
         );
 
         let manifest = BuildManifest::parse(
-            "[runtime]\nprofile = \"minimal\"\n[native]\ncrates = [{ name = \"local-native\", path = \"native/local-native\" }]\n",
+            "[runtime]\nprofile = \"otp\"\n[native]\ncrates = [{ name = \"local-native\", path = \"native/local-native\" }]\n",
         )
         .expect("local native manifest");
         std::fs::write(
@@ -2354,6 +2519,15 @@ mod tests {
             .args(["check", "--offline"])
             .current_dir(&copied)
             .env("CARGO_TARGET_DIR", target)
+            .env("DREAM_OTP_ROOT", copied.join("missing-otp-root"))
+            .env(
+                "DREAM_EMBED_OTP_ROOT",
+                copied.join("missing-embed-otp-root"),
+            )
+            .env(
+                "DREAM_EMBED_OTP_ARCHIVE",
+                copied.join("wrong-ambient-otp.zip"),
+            )
             .output()
             .expect("run cargo check on copied project");
         assert!(

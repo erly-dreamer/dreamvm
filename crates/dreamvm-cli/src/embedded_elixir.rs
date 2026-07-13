@@ -23,6 +23,20 @@ use dreamvm_code_server::{EMBEDDED_ELIXIR_ROOT, EmbeddedArchive};
 static EMBEDDED_ELIXIR_ZIP: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/embedded_elixir.zip"));
 
+/// The exact Elixir archive carried by this executable.
+///
+/// Assembly copies these bytes into generated crates so rebuilding an ejected
+/// project does not depend on an Elixir installation on the host.
+#[cfg(feature = "embedded-elixir")]
+pub(crate) fn embedded_elixir_zip() -> Option<&'static [u8]> {
+    (!EMBEDDED_ELIXIR_ZIP.is_empty()).then_some(EMBEDDED_ELIXIR_ZIP)
+}
+
+#[cfg(not(feature = "embedded-elixir"))]
+pub(crate) fn embedded_elixir_zip() -> Option<&'static [u8]> {
+    None
+}
+
 /// The embedded Elixir set for this build, or `None` when built
 /// `--no-default-features` (feature off).
 ///
@@ -34,13 +48,8 @@ pub(crate) fn embedded_elixir() -> Option<EmbeddedArchive> {
     // placeholder (should not happen -- build.rs panics when Elixir is
     // unfindable with the feature on). Guard anyway so an empty embed degrades
     // to "no embedded Elixir" rather than a malformed-archive surprise.
-    if EMBEDDED_ELIXIR_ZIP.is_empty() {
-        return None;
-    }
-    Some(EmbeddedArchive::from_zip_bytes(
-        EMBEDDED_ELIXIR_ZIP,
-        EMBEDDED_ELIXIR_ROOT,
-    ))
+    let bytes = embedded_elixir_zip()?;
+    Some(EmbeddedArchive::from_zip_bytes(bytes, EMBEDDED_ELIXIR_ROOT))
 }
 
 /// No embedded Elixir: this build dropped the feature.

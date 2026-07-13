@@ -124,6 +124,12 @@ features and carries an empty application bundle. An executable produced by
 - constructs an immutable application bundle from embedded archives; and
 - calls `run_with_bundle()` with that payload.
 
+The generator copies the distribution executable's exact OTP and Elixir ZIPs
+into `.dreamvm/runtime` and writes relative Cargo environment configuration for
+the extracted `dreamvm-cli` build script. Rebuilding a copied or ejected project
+therefore does not rediscover an ambient language installation or repack
+different runtime bytes.
+
 See [Building a mixed Rust and BEAM application](../rust-interop/07-assembly.md)
 for the supported manifest and deployment workflow.
 
@@ -217,11 +223,13 @@ or Gleam. It reads `dream.build.toml`, invokes the selected build tools, checks
 their lockfiles and output layout, packages complete OTP applications, emits a
 small Rust binary crate, and asks Cargo to build it.
 
-Mix, rebar3, Gleam, and the chosen Rust target are build-host requirements.
-They are not runtime requirements of the resulting executable. Already-built
-OTP application trees can be embedded directly. Loose `ebin` paths remain
-available for development and release layouts where filesystem-based code
-loading is preferable.
+The chosen Rust target and any explicitly selected external producer tools are
+build-host requirements. Omitted Mix tools route through the current DREAM
+executable; rebar3 and Gleam remain external today. None of those tools are
+runtime requirements of the resulting executable. Already-built OTP application
+trees can be embedded directly. Loose `ebin` paths remain available for
+development and release layouts where filesystem-based code loading is
+preferable.
 
 ## Invariants and failure behavior
 

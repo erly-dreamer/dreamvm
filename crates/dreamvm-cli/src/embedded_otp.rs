@@ -16,6 +16,20 @@ use dreamvm_code_server::EmbeddedArchive;
 #[cfg(feature = "embedded-otp")]
 static EMBEDDED_OTP_ZIP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/embedded_otp.zip"));
 
+/// The exact OTP archive carried by this executable.
+///
+/// Assembly copies these bytes into generated crates so rebuilding an ejected
+/// project does not rediscover or repack an OTP installation from the host.
+#[cfg(feature = "embedded-otp")]
+pub(crate) fn embedded_otp_zip() -> Option<&'static [u8]> {
+    (!EMBEDDED_OTP_ZIP.is_empty()).then_some(EMBEDDED_OTP_ZIP)
+}
+
+#[cfg(not(feature = "embedded-otp"))]
+pub(crate) fn embedded_otp_zip() -> Option<&'static [u8]> {
+    None
+}
+
 /// The embedded OTP set for this build, or `None` when built
 /// `--no-default-features` (feature off).
 ///
@@ -27,11 +41,9 @@ pub(crate) fn embedded_otp() -> Option<EmbeddedArchive> {
     // placeholder (should not happen -- build.rs panics when OTP is unfindable
     // with the feature on). Guard anyway so an empty embed degrades to "no
     // embedded OTP" rather than a malformed-archive surprise at first lookup.
-    if EMBEDDED_OTP_ZIP.is_empty() {
-        return None;
-    }
+    let bytes = embedded_otp_zip()?;
     Some(EmbeddedArchive::from_zip_bytes(
-        EMBEDDED_OTP_ZIP,
+        bytes,
         dreamvm_code_server::EMBEDDED_OTP_ROOT,
     ))
 }

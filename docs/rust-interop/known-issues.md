@@ -71,11 +71,17 @@ Runtime inspection is self-contained: `dreamvm doctor` validates the selected
 embedded profile and assembled provenance without requiring the build checkout
 or external BEAM tools. The remaining issue is on the production side:
 
-`dreamvm build` drives host-installed Cargo, Mix, rebar3, and Gleam tools. It
-does not acquire pinned toolchains, isolate or replay their object caches, or
-offer a locked offline mode. It can select an explicit Rust target, but
-`dream.build.lock` still records only the generated Cargo graph; each BEAM
-producer keeps its own native lock.
+`dreamvm build` drives host-installed Cargo and any selected external rebar3,
+Gleam, or Mix override. Its default Mix producer uses the current DREAM
+executable. It does not acquire pinned external tools, isolate or replay build
+and package caches, or offer a locked offline mode. It can select an explicit
+Rust target, but `dream.build.lock` still records only the generated Cargo
+graph; each BEAM producer keeps its own native lock.
+
+The carried runtime archives solve reconstruction of an ordinary assembled
+application. Creating a distribution with a different OTP or Elixir version
+still relies on host-supplied inputs; pinned runtime acquisition and a
+fine-grained content manifest remain open.
 
 The application bundle is an immutable production baseline. Loose `-pa`,
 `-pz`, `ERL_LIBS`, and configured code paths work separately, but the assembly
