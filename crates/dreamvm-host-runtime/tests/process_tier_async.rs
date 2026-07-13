@@ -97,6 +97,41 @@ fn async_tier_serves_a_call_via_reply_via() {
 }
 
 #[test]
+fn async_context_sends_a_typed_message() {
+    let vm = booted_vm();
+    let node = vm.node().clone();
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+    node.spawn_process(ProcessSpec::async_task(
+        atom("async_send_target"),
+        move |mut ctx| async move {
+            if let Some(Delivery::Info(value)) = ctx.recv::<u64>().await {
+                seen_tx.send(value).expect("report received value");
+            }
+            Ok(())
+        },
+    ))
+    .expect("spawn send target");
+
+    node.spawn_process(ProcessSpec::async_task(
+        atom("async_sender"),
+        move |ctx| async move {
+            ctx.send(atom("async_send_target"), 42_u64)
+                .expect("send from async body");
+            Ok(())
+        },
+    ))
+    .expect("spawn async sender");
+
+    assert_eq!(
+        seen_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("target receives message"),
+        42
+    );
+    drop(vm);
+}
+
+#[test]
 fn init_ack_on_ready_for_a_loopless_body() {
     let vm = booted_vm();
     let node = vm.node().clone();

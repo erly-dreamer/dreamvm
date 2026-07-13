@@ -313,6 +313,8 @@ pub mod process {
     //! provides [`recv_timeout`](ThreadCtx::recv_timeout) and [`RecvTimeout`].
     //! A fiber body receives a [`Fiber`] with straight-line `recv`,
     //! [`recv_for`](Fiber::recv_for), `recv_refs`, and `sleep` operations. Use
+    //! any context's `send` method for typed pid or registered-name messages;
+    //! all three also provide local-pid link and monitor effects. Use
     //! [`reply_via`](crate::messaging::ReplyTo::reply_via) with a captured
     //! [`Node`] to answer a call from any of these homes.
     //!

@@ -30,10 +30,10 @@ use dreamvm_fiber::{
 };
 
 use crate::node::SpawnProcessError;
-use dreamvm_messaging::{Delivery, ProcessEffectError, ProcessMonitor, classify};
-use dreamvm_nif::{Decode, Encode, OwnedTerm};
+use dreamvm_messaging::{Delivery, Dest, IntoDest, ProcessEffectError, ProcessMonitor, classify};
+use dreamvm_nif::{Decode, Encode, OwnedTerm, encode_owned_to_term};
 use dreamvm_node_substrate::{
-    HostMonitorTarget, HostOp, HostOpSender, ProcessEffectAck, ProcessEffectOutcome,
+    HostMonitorTarget, HostOp, HostOpSender, ProcessEffectAck, ProcessEffectOutcome, SendDest,
 };
 use dreamvm_process::{ExitReason, SpawnOpts};
 use dreamvm_rust_process::{RustProcess, spawn_rust_process};
@@ -195,11 +195,37 @@ fn fresh_monitor_ref(node: &Atom) -> ErlRef {
         .expect("fresh process monitor ref uses valid words")
 }
 
+fn send_from_process_home(
+    from: &ErlPid,
+    host_op_tx: &HostOpSender,
+    dest: impl IntoDest,
+    msg: impl Encode,
+) -> Result<(), ProcessEffectError> {
+    let dest = match dest.into_dest() {
+        Dest::Pid(pid) if pid.node() == from.node() => SendDest::LocalPid(pid),
+        Dest::Pid(pid) => SendDest::RemotePid(pid),
+        Dest::Name(name) => SendDest::LocalName(name),
+        Dest::NameOnNode(name, node) if &node == from.node() => SendDest::LocalName(name),
+        Dest::NameOnNode(name, node) => SendDest::RemoteName { node, name },
+        Dest::Global(_) | Dest::Via(..) => {
+            return Err(ProcessEffectError::UnroutableDestination);
+        }
+    };
+    host_op_tx
+        .send(HostOp::Send {
+            from: from.clone(),
+            dest,
+            msg: encode_owned_to_term(msg),
+        })
+        .map_err(|_| ProcessEffectError::RuntimeStopped)
+}
+
 // ---------------------------------------------------------------------------
 // The async ctx
 // ---------------------------------------------------------------------------
 
-/// The pid, mailbox, and lifecycle effects available to an async process body.
+/// The pid, mailbox, messaging, and lifecycle effects available to an async
+/// process body.
 ///
 /// Receiving awaits a Tokio channel rather than suspending through a VM `Env`.
 /// Reply to a captured call with
@@ -221,6 +247,18 @@ impl AsyncCtx {
     /// [`recv`](Self::recv) before doing its work). Idempotent.
     pub fn ready(&mut self) {
         self.ack.fire(InitAck::Ready);
+    }
+
+    /// Send a typed message to a pid or registered name.
+    ///
+    /// This has OTP `!` semantics: the message is fire-and-forget, and sending
+    /// to a pid that has already exited still succeeds.
+    ///
+    /// Local and remote pids, local names, and `{name, node}` destinations use
+    /// the runtime's ordinary send path. `global` and `via` need a callback
+    /// into BEAM and return [`ProcessEffectError::UnroutableDestination`].
+    pub fn send(&self, dest: impl IntoDest, msg: impl Encode) -> Result<(), ProcessEffectError> {
+        send_from_process_home(&self.pid, &self.host_op_tx, dest, msg)
     }
 
     /// Establish a bidirectional link to a local process.
@@ -349,7 +387,8 @@ impl std::fmt::Display for RecvTimeout {
 
 impl std::error::Error for RecvTimeout {}
 
-/// The pid, mailbox, and lifecycle effects available to a thread process body.
+/// The pid, mailbox, messaging, and lifecycle effects available to a thread
+/// process body.
 ///
 /// Receiving blocks this process's admitted OS thread. It does not suspend
 /// through a VM `Env`. Reply to a captured call with
@@ -370,6 +409,18 @@ impl ThreadCtx {
     /// Explicitly ack init success for a loop-less body. Idempotent.
     pub fn ready(&mut self) {
         self.ack.fire(InitAck::Ready);
+    }
+
+    /// Send a typed message to a pid or registered name.
+    ///
+    /// This has OTP `!` semantics: the message is fire-and-forget, and sending
+    /// to a pid that has already exited still succeeds.
+    ///
+    /// Local and remote pids, local names, and `{name, node}` destinations use
+    /// the runtime's ordinary send path. `global` and `via` need a callback
+    /// into BEAM and return [`ProcessEffectError::UnroutableDestination`].
+    pub fn send(&self, dest: impl IntoDest, msg: impl Encode) -> Result<(), ProcessEffectError> {
+        send_from_process_home(&self.pid, &self.host_op_tx, dest, msg)
     }
 
     /// Establish a bidirectional link to a local process.

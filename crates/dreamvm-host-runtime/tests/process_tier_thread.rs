@@ -85,6 +85,38 @@ fn thread_tier_serves_a_call_via_reply_via_with_blocking_recv() {
 }
 
 #[test]
+fn thread_context_sends_a_typed_message() {
+    let vm = vm_with_ceiling(4);
+    let node = vm.node().clone();
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+    node.spawn_process(ProcessSpec::thread(
+        atom("thread_send_target"),
+        move |mut ctx| {
+            if let Some(Delivery::Info(value)) = ctx.recv::<u64>() {
+                seen_tx.send(value).expect("report received value");
+            }
+            Ok(())
+        },
+    ))
+    .expect("spawn send target");
+
+    node.spawn_process(ProcessSpec::thread(atom("thread_sender"), move |ctx| {
+        ctx.send((atom("thread_send_target"), atom(NODE)), 42_u64)
+            .expect("send from thread body");
+        Ok(())
+    }))
+    .expect("spawn thread sender");
+
+    assert_eq!(
+        seen_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("target receives message"),
+        42
+    );
+    drop(vm);
+}
+
+#[test]
 fn thread_context_can_link_to_a_live_process() {
     let vm = vm_with_ceiling(4);
     let node = vm.node().clone();

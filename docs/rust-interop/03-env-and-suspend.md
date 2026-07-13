@@ -179,9 +179,9 @@ let spec = ProcessSpec::fiber(name, move |fiber| {
 ```
 
 The current `Fiber` surface provides receive, timed receive, reference-selective
-receive, sleep, self pid, send, call, local multi-call, and pg monitoring. It
-does not dereference to `Env` and does not yet provide eval, standalone process
-monitoring, demonitoring, or native timer methods. The
+receive, sleep, self pid, send, call, local multi-call, pg monitoring, and
+local-pid lifecycle effects. It does not dereference to `Env` and does not yet
+provide eval, remote standalone lifecycle effects, or native timer methods. The
 [interop issue register](known-issues.md) tracks that incomplete effect
 surface.
 

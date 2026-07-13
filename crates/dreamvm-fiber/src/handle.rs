@@ -87,14 +87,13 @@ impl std::fmt::Display for RecvTimeout {
 
 impl std::error::Error for RecvTimeout {}
 
-/// A [`Fiber`] destination could not be routed by its scheduler-side effect
-/// surface.
+/// A [`Fiber::call`] destination could not be routed by its scheduler-side
+/// effect surface.
 ///
-/// [`Fiber::send`] accepts local and remote pids, locally registered names, and
-/// `{name, node}` destinations. [`Fiber::call`] accepts the same process
-/// destinations; a native-only runtime reports remote destinations as
-/// unroutable because it has no distribution driver. `global` and `via` need a
-/// callback into BEAM to run their resolver contracts.
+/// Calls accept local and remote pids, locally registered names, and
+/// `{name, node}` destinations. A native-only runtime reports remote
+/// destinations as unroutable because it has no distribution driver. `global`
+/// and `via` need a callback into BEAM to run their resolver contracts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnroutableDest;
 
@@ -325,9 +324,14 @@ impl<'y> Fiber<'y> {
     /// `&mut Scheduler`, so the fiber currently parks one slot while it
     /// happens. Local and remote pids plus `{name, node}` use the scheduler's
     /// normal send routing; remote registered names become distribution
-    /// `REG_SEND` operations. `global` and `via` return [`UnroutableDest`]
-    /// until fibers can run their BEAM resolver contracts.
-    pub fn send(&mut self, dest: impl IntoDest, msg: impl Encode) -> Result<(), UnroutableDest> {
+    /// `REG_SEND` operations. `global` and `via` return
+    /// [`ProcessEffectError::UnroutableDestination`] until fibers can run their
+    /// BEAM resolver contracts.
+    pub fn send(
+        &mut self,
+        dest: impl IntoDest,
+        msg: impl Encode,
+    ) -> Result<(), ProcessEffectError> {
         let dest = self.send_dest_to_term(dest.into_dest())?;
         let msg = encode_owned_to_term(msg);
         channel::record_desire(Desire::Send { dest, msg });
@@ -573,12 +577,12 @@ impl<'y> Fiber<'y> {
 
     /// Lower a destination the fiber scheduler can route through the canonical
     /// send path today.
-    fn send_dest_to_term(&self, dest: Dest) -> Result<Term, UnroutableDest> {
+    fn send_dest_to_term(&self, dest: Dest) -> Result<Term, ProcessEffectError> {
         match dest {
             Dest::Pid(pid) => Ok(Term::pid(DreamPid::new(pid))),
             Dest::Name(name) => Ok(Term::atom(name)),
             Dest::NameOnNode(name, node) => Ok(Term::tuple2(Term::atom(name), Term::atom(node))),
-            Dest::Global(_) | Dest::Via(..) => Err(UnroutableDest),
+            Dest::Global(_) | Dest::Via(..) => Err(ProcessEffectError::UnroutableDestination),
         }
     }
 

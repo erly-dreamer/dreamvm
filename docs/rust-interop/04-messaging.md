@@ -249,12 +249,13 @@ Async `Node::send` and `Node::call` resolve `global` and `via` destinations by
 calling the registry's `whereis_name/1`. Blocking sends and calls cannot run
 that async resolver and return `NeedsAsyncResolver` for those two forms.
 
-### `Dest` inside a fiber
+### `Dest` inside a process home
 
-`Fiber::send` and `Fiber::call` accept `IntoDest`. A `Pid`, `&Pid`, or local
-registered-name `Atom` works directly. `Dest` also represents `(name, node)`,
-`global`, and `via`, but the current fiber runtime cannot resolve those forms
-and returns `FiberUnroutableDest`. Concrete remote pids are supported.
+Every process-home `send` and `Fiber::call` accept `IntoDest`. A `Pid`, `&Pid`,
+local registered-name `Atom`, or `(name, node)` works directly. `global` and
+`via` need a BEAM resolver callback. Sends return
+`ProcessEffectError::UnroutableDestination` for those two forms; fiber calls
+return `FiberUnroutableDest`. Concrete remote pids are supported.
 
 ## Receive with a deadline or a reference set
 

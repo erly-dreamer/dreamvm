@@ -149,10 +149,12 @@ thread bodies acknowledge initialization with `ready()` or their first
 receive; fibers use the corresponding receive handshake. A failed or timed-out
 initialization fails the spawn rather than leaving an unowned process behind.
 
-`AsyncCtx`, `ThreadCtx`, and `Fiber` expose the same local-pid lifecycle
-operations: `link`, `unlink`, `monitor`, and `demonitor`. Async operations are
-awaited; thread and fiber operations follow their homes' blocking-looking
-style. A link to a missing pid returns `ProcessEffectError::NoProcess`.
+`AsyncCtx`, `ThreadCtx`, and `Fiber` expose the same typed `send` operation for
+pids and registered names, plus the same local-pid lifecycle operations:
+`link`, `unlink`, `monitor`, and `demonitor`. Sends are fire-and-forget. Async
+lifecycle operations are awaited; thread and fiber operations follow their
+homes' blocking-looking style. A link to a missing pid returns
+`ProcessEffectError::NoProcess`.
 `unlink` succeeds when the link or peer is already gone, as BEAM's `unlink/1`
 does. Monitoring a missing pid succeeds and queues the usual `Delivery::Down`
 with reason `noproc`. `demonitor` returns whether the monitor was still active.

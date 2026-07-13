@@ -1,4 +1,4 @@
-//! Typed process-lifecycle effects shared by native process homes.
+//! Typed process effects shared by native process homes.
 
 use erly_symbols::Ref;
 
@@ -35,7 +35,7 @@ impl AsRef<Ref> for ProcessMonitor {
     }
 }
 
-/// Why a native process lifecycle effect could not be applied.
+/// Why a native process messaging or lifecycle effect could not be applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessEffectError {
     /// The calling process no longer exists in the runtime.
@@ -44,6 +44,8 @@ pub enum ProcessEffectError {
     NoProcess,
     /// This process home currently accepts local pids only for this effect.
     RemoteUnsupported,
+    /// The destination needs a BEAM callback that process homes cannot run yet.
+    UnroutableDestination,
     /// The runtime stopped before applying the queued effect.
     RuntimeStopped,
 }
@@ -55,6 +57,9 @@ impl std::fmt::Display for ProcessEffectError {
             Self::NoProcess => f.write_str("the target process does not exist"),
             Self::RemoteUnsupported => {
                 f.write_str("remote standalone lifecycle effects are not supported yet")
+            }
+            Self::UnroutableDestination => {
+                f.write_str("destination requires a BEAM resolver callback")
             }
             Self::RuntimeStopped => f.write_str("the runtime stopped before applying the effect"),
         }
