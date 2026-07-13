@@ -768,7 +768,9 @@ impl Node {
     /// deadline (the VM drives each reply from its own thread). A dest that does
     /// not reply by the deadline, whose call errors, or that needs the off-VM
     /// resolver (`{global,_}`/`{via,_,_}`) lands in `failed`. Once the method
-    /// returns, a late reply cannot appear in the returned result.
+    /// returns, each unfinished reply alias has been unregistered and a late
+    /// reply is discarded. Completed reply aliases finish normally and are not
+    /// cancelled.
     pub fn multi_call_blocking<R: Request + Clone>(
         &self,
         dests: Vec<NodeDest>,
@@ -782,13 +784,14 @@ impl Node {
 
         // Scatter: sync-resolve + non-blocking send per dest, keeping each dest
         // paired with its reply receiver.
-        let mut pending: Vec<(NodeDest, tokio::sync::oneshot::Receiver<Term>)> = Vec::new();
+        let mut pending = Vec::new();
         for dest in dests {
             let Ok(send_dest) = self.resolve_dest_blocking(dest.clone()) else {
                 failed.push(dest); // {global,_}/{via,_,_}: no blocking resolver
                 continue;
             };
             let alias = self.eval.mint_alias();
+            let mut cancellation = self.eval.cancel_on_drop(alias.clone());
             let envelope = build_gen_call_envelope(self.eval.caller(), &alias, req.clone());
             let (tx, rx) = tokio::sync::oneshot::channel::<Term>();
             let sender = CompletionSender::new(move |term| {
@@ -798,8 +801,11 @@ impl Node {
                 .eval
                 .try_request_call(alias, sender, send_dest, envelope)
             {
-                Ok(()) => pending.push((dest, rx)),
-                Err(_) => failed.push(dest),
+                Ok(()) => pending.push((dest, rx, cancellation)),
+                Err(_) => {
+                    cancellation.disarm();
+                    failed.push(dest);
+                }
             }
         }
 
@@ -807,14 +813,20 @@ impl Node {
         let deadline = std::time::Instant::now() + timeout;
         while !pending.is_empty() {
             let mut still = Vec::with_capacity(pending.len());
-            for (dest, mut rx) in pending.drain(..) {
+            for (dest, mut rx, mut cancellation) in pending.drain(..) {
                 match rx.try_recv() {
-                    Ok(term) => match decode_call_reply::<R::Reply>(&term) {
-                        Ok(reply) => replies.push((dest, reply)),
-                        Err(_) => failed.push(dest),
-                    },
-                    Err(TryRecvError::Empty) => still.push((dest, rx)),
-                    Err(TryRecvError::Closed) => failed.push(dest),
+                    Ok(term) => {
+                        cancellation.disarm();
+                        match decode_call_reply::<R::Reply>(&term) {
+                            Ok(reply) => replies.push((dest, reply)),
+                            Err(_) => failed.push(dest),
+                        }
+                    }
+                    Err(TryRecvError::Empty) => still.push((dest, rx, cancellation)),
+                    Err(TryRecvError::Closed) => {
+                        cancellation.cancel();
+                        failed.push(dest);
+                    }
                 }
             }
             pending = still;
@@ -822,7 +834,10 @@ impl Node {
                 break;
             }
             if std::time::Instant::now() >= deadline {
-                failed.extend(pending.drain(..).map(|(dest, _rx)| dest));
+                for (dest, _rx, mut cancellation) in pending.drain(..) {
+                    cancellation.cancel();
+                    failed.push(dest);
+                }
                 break;
             }
             std::thread::sleep(Duration::from_millis(1));

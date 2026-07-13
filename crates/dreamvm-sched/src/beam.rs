@@ -2128,6 +2128,20 @@ impl Scheduler {
         self.io.eval_runners.len()
     }
 
+    /// Number of off-VM reply senders waiting for the scheduler to accept
+    /// their eval or call operation.
+    ///
+    /// Runtime-boundary cancellation tests use this to distinguish an ingress
+    /// handoff leak from an already-registered channel alias.
+    #[doc(hidden)]
+    pub fn off_vm_eval_pending_count(&self) -> usize {
+        self.io
+            .eval_pending
+            .lock()
+            .expect("eval pending poisoned")
+            .len()
+    }
+
     /// Install a supervised erly host so the scheduler drives its mailbox each
     /// slot (ADR 0015 host seam).
     ///

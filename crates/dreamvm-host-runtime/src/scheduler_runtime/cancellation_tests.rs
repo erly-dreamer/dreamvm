@@ -25,7 +25,7 @@ use erly_node_substrate::{GenCallEnvelope, NodeSubstrate};
 use erly_symbols::Atom;
 
 use super::{RuntimeCancellationState, SchedulerRuntime};
-use crate::spawn_gen_server;
+use crate::{NodeDest, spawn_gen_server};
 
 #[cfg(feature = "beam")]
 const NODE: &str = "cancel@127.0.0.1";
@@ -118,6 +118,7 @@ async fn dropping_pending_eval_reclaims_its_alias_and_runner() {
     assert_eq!(
         vm.quiesce_state(),
         Some(RuntimeCancellationState {
+            eval_pending: baseline.eval_pending,
             channel_aliases: baseline.channel_aliases + 1,
             eval_runners: baseline.eval_runners + 1,
         }),
@@ -168,10 +169,149 @@ impl GenServer for DeferredServer {
     }
 }
 
-#[derive(Encode, Decode, Request)]
+#[derive(Clone, Encode, Decode, Request)]
 #[term(tuple)]
 #[reply(i64)]
 struct Hold;
+
+static BLOCKING_MULTI_CALL: OnceLock<Mutex<Option<std::sync::mpsc::Sender<GenCallEnvelope>>>> =
+    OnceLock::new();
+
+struct BlockingDeferredServer;
+
+impl GenServer for BlockingDeferredServer {
+    type State = ();
+
+    fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
+        Ok(())
+    }
+
+    fn handle_call(state: Self::State, envelope: GenCallEnvelope) -> CallReply<Self::State> {
+        BLOCKING_MULTI_CALL
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .expect("blocking multi-call sender poisoned")
+            .as_ref()
+            .expect("test installed blocking multi-call sender")
+            .send(envelope.clone())
+            .expect("test receives blocking multi-call envelope");
+        CallReply::Defer { envelope, state }
+    }
+
+    fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {
+        CastReply::Continue { state }
+    }
+
+    fn handle_info(state: Self::State, _msg: EtfTerm) -> InfoReply<Self::State> {
+        InfoReply::Continue { state }
+    }
+}
+
+struct ImmediateServer;
+
+impl GenServer for ImmediateServer {
+    type State = ();
+
+    fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
+        Ok(())
+    }
+
+    fn handle_call(state: Self::State, _envelope: GenCallEnvelope) -> CallReply<Self::State> {
+        CallReply::Reply {
+            reply_term: EtfTerm::Integer(7),
+            state,
+        }
+    }
+
+    fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {
+        CastReply::Continue { state }
+    }
+
+    fn handle_info(state: Self::State, _msg: EtfTerm) -> InfoReply<Self::State> {
+        InfoReply::Continue { state }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocking_multi_call_timeout_reclaims_pending_alias_and_drops_late_reply() {
+    let (envelope_tx, envelope_rx) = std::sync::mpsc::channel();
+    *BLOCKING_MULTI_CALL
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .expect("blocking multi-call sender poisoned") = Some(envelope_tx);
+
+    #[cfg(feature = "beam")]
+    let mut scheduler = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    #[cfg(not(feature = "beam"))]
+    let mut scheduler = Scheduler::new();
+    spawn_gen_server::<BlockingDeferredServer>(
+        &mut scheduler,
+        atom("blocking_deferred"),
+        EtfTerm::Nil,
+        &tokio::runtime::Handle::current(),
+    )
+    .expect("spawn deferred server");
+    spawn_gen_server::<ImmediateServer>(
+        &mut scheduler,
+        atom("immediate"),
+        EtfTerm::Nil,
+        &tokio::runtime::Handle::current(),
+    )
+    .expect("spawn immediate server");
+    let mut late_reply = DreamSubstrateTx::new(
+        scheduler.host_op_sender(),
+        scheduler.arc_pid_gen(),
+        scheduler.arc_atom_table(),
+    );
+    let vm = SchedulerRuntime::spawn_with_handle(scheduler, tokio::runtime::Handle::current());
+    let baseline = vm.quiesce_state().expect("scheduler running");
+    let node = vm.node().clone();
+
+    let (replies, failed) = tokio::task::spawn_blocking(move || {
+        node.multi_call_blocking::<Hold>(
+            vec![
+                NodeDest::Name(atom("blocking_deferred")),
+                NodeDest::Name(atom("immediate")),
+            ],
+            Hold,
+            Duration::from_millis(250),
+        )
+    })
+    .await
+    .expect("blocking multi-call task");
+
+    assert_eq!(replies.len(), 1, "the completed reply remains successful");
+    assert_eq!(replies[0].1, 7);
+    assert!(matches!(&replies[0].0, NodeDest::Name(name) if name.as_str() == "immediate"));
+    assert_eq!(failed.len(), 1, "the deferred destination times out");
+    assert!(matches!(&failed[0], NodeDest::Name(name) if name.as_str() == "blocking_deferred"));
+
+    let envelope = envelope_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("deferred server observed the call");
+    assert_eq!(
+        vm.quiesce_state(),
+        Some(baseline),
+        "timeout must reclaim the pending sender and registered reply alias"
+    );
+
+    late_reply
+        .reply_gen_call(&envelope, EtfTerm::Integer(42))
+        .expect("queue deliberately late reply");
+    assert!(vm.quiesce(), "scheduler accepts the late reply fence");
+    assert_eq!(
+        vm.quiesce_state(),
+        Some(baseline),
+        "a late reply to the timed-out alias must remain discarded"
+    );
+
+    *BLOCKING_MULTI_CALL
+        .get()
+        .expect("blocking multi-call sender initialized")
+        .lock()
+        .expect("blocking multi-call sender poisoned") = None;
+    drop(vm);
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropping_pending_call_reclaims_alias_and_drops_a_late_reply() {
@@ -212,6 +352,7 @@ async fn dropping_pending_call_reclaims_alias_and_drops_a_late_reply() {
     assert_eq!(
         vm.quiesce_state(),
         Some(RuntimeCancellationState {
+            eval_pending: baseline.eval_pending,
             channel_aliases: baseline.channel_aliases + 1,
             eval_runners: baseline.eval_runners,
         }),

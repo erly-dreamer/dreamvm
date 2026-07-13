@@ -211,6 +211,17 @@ impl ProcessKernel {
         0
     }
 
+    /// Number of off-VM reply senders waiting for the process kernel to accept
+    /// their call operation.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn off_vm_eval_pending_count(&self) -> usize {
+        self.eval_pending
+            .lock()
+            .expect("eval pending poisoned")
+            .len()
+    }
+
     /// Native process homes do not consume Tokio's blocking pool directly.
     pub fn configure_blocking_pool_size(&self, _pool_size: Option<usize>) {}
 

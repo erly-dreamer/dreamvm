@@ -47,6 +47,7 @@ struct QuiescenceRequest {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RuntimeCancellationState {
+    eval_pending: usize,
     channel_aliases: usize,
     eval_runners: usize,
 }
@@ -258,6 +259,7 @@ impl SchedulerRuntime {
                             .expect("alias registry poisoned")
                             .len();
                         let _ = request.reply.send(RuntimeCancellationState {
+                            eval_pending: scheduler.off_vm_eval_pending_count(),
                             channel_aliases,
                             eval_runners: scheduler.off_vm_eval_runner_count(),
                         });
