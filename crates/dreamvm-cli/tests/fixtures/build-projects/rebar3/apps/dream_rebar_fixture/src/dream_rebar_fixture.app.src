@@ -1,0 +1,5 @@
+{application, dream_rebar_fixture,
+ [{description, "DREAM rebar3 producer fixture"},
+  {vsn, "0.1.0"},
+  {applications, [kernel, stdlib, dream_rebar_dep]},
+  {modules, [dream_rebar_fixture]}]}.

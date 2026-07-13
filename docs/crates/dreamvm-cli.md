@@ -759,6 +759,15 @@ surface is still future work.
   identities, incomplete outputs, native libraries, and executable ports.
   DREAM does not resolve Mix dependencies or acquire Mix/Hex/toolchain objects.
 
+  `kind = "rebar3"` runs `rebar3 compile` under the `default` profile unless a
+  different profile is named, then consumes `_build/<profile>/lib`.
+  `kind = "gleam"` runs `gleam export erlang-shipment` and consumes
+  `build/erlang-shipment`. Both preserve their native lock files, normalize
+  top-level `priv` links, sort the complete application graph by `.app`
+  identity, and hand the roots to the same packer. Gleam requires
+  `manifest.toml`; rebar3 accepts a lock-free project only when compilation
+  leaves `rebar.lock` absent.
+
 - **`dreamvm lint [PATH..] [--explain ID] [--list] [--deny-lints]
   [--advisory]` (v0.8 E6).** The Tier-A footgun scanner
   (`docs/rust-interop/13-lints.md`). A syn-based scan over the `.rs` sources

@@ -29,6 +29,8 @@ erlang = "29.0.1"
 
 # Elixir release compiled for the pinned OTP. The version string's
 # `-otp-NN` suffix must match the major OTP above.
+# This installation also carries the rebar3 3.25.1 escript used by the
+# rebar3 producer acceptance tests.
 elixir = "1.20.0-rc.6-otp-29"
 
 # Gleam release. Bumped deliberately when a fixture needs a newer

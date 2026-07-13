@@ -61,6 +61,10 @@ pub struct BuildManifest {
 pub enum BeamProjectSection {
     /// A Mix project compiled with `MIX_ENV=prod`.
     Mix(MixProjectSection),
+    /// A rebar3 project compiled under its selected profile.
+    Rebar3(Rebar3ProjectSection),
+    /// A Gleam project exported as a production Erlang shipment.
+    Gleam(GleamProjectSection),
 }
 
 /// One production Mix project.
@@ -84,6 +88,52 @@ fn default_mix_project() -> PathBuf {
 
 fn default_mix_tool() -> PathBuf {
     PathBuf::from("mix")
+}
+
+/// One rebar3 project.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rebar3ProjectSection {
+    /// Project directory containing `rebar.config`, relative to the build
+    /// manifest. Defaults to the manifest directory.
+    #[serde(default = "default_beam_project")]
+    pub project: PathBuf,
+    /// rebar3 executable to invoke. Defaults to `rebar3`.
+    #[serde(default = "default_rebar3_tool")]
+    pub tool: PathBuf,
+    /// rebar3 profile to compile. The default profile invokes `rebar3 compile`
+    /// without an `as` clause.
+    #[serde(default = "default_rebar3_profile")]
+    pub profile: String,
+}
+
+fn default_rebar3_tool() -> PathBuf {
+    PathBuf::from("rebar3")
+}
+
+fn default_rebar3_profile() -> String {
+    "default".to_string()
+}
+
+/// One Gleam project exported for the Erlang target.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GleamProjectSection {
+    /// Project directory containing `gleam.toml`, relative to the build
+    /// manifest. Defaults to the manifest directory.
+    #[serde(default = "default_beam_project")]
+    pub project: PathBuf,
+    /// Gleam executable to invoke. Defaults to `gleam`.
+    #[serde(default = "default_gleam_tool")]
+    pub tool: PathBuf,
+}
+
+fn default_beam_project() -> PathBuf {
+    PathBuf::from(".")
+}
+
+fn default_gleam_tool() -> PathBuf {
+    PathBuf::from("gleam")
 }
 
 /// Runtime selection for an assembled executable.
@@ -289,17 +339,19 @@ impl BuildManifest {
         for producer in &manifest.beam_projects {
             match producer {
                 BeamProjectSection::Mix(producer) => {
-                    if producer.project.as_os_str().is_empty() {
-                        return Err(BuildError::BadProducer(
-                            "Mix project must not be empty".to_string(),
-                        ));
+                    validate_beam_project_paths("Mix", &producer.project, &producer.tool)?;
+                }
+                BeamProjectSection::Rebar3(producer) => {
+                    validate_beam_project_paths("rebar3", &producer.project, &producer.tool)?;
+                    if !valid_application_identity(&producer.profile) {
+                        return Err(BuildError::BadProducer(format!(
+                            "invalid rebar3 profile {:?}; use a simple profile name such as `default` or `prod`",
+                            producer.profile
+                        )));
                     }
-                    if producer.tool.as_os_str().is_empty() {
-                        return Err(BuildError::BadProducer(
-                            "Mix tool must not be empty; name the pinned/local Mix executable"
-                                .to_string(),
-                        ));
-                    }
+                }
+                BeamProjectSection::Gleam(producer) => {
+                    validate_beam_project_paths("Gleam", &producer.project, &producer.tool)?;
                 }
             }
         }
@@ -402,6 +454,20 @@ impl BuildManifest {
         }
         Ok(manifest)
     }
+}
+
+fn validate_beam_project_paths(label: &str, project: &Path, tool: &Path) -> Result<(), BuildError> {
+    if project.as_os_str().is_empty() {
+        return Err(BuildError::BadProducer(format!(
+            "{label} project must not be empty"
+        )));
+    }
+    if tool.as_os_str().is_empty() {
+        return Err(BuildError::BadProducer(format!(
+            "{label} tool must not be empty; name the executable to use"
+        )));
+    }
+    Ok(())
 }
 
 fn valid_application_identity(value: &str) -> bool {
@@ -1615,7 +1681,7 @@ mod tests {
     }
 
     #[test]
-    fn manifest_parses_an_explicit_mix_producer() {
+    fn manifest_parses_beam_project_producers() {
         let common = BuildManifest::parse(
             "[runtime]\nprofile = \"elixir\"\n[[beam_projects]]\nkind = \"mix\"\n",
         )
@@ -1645,6 +1711,31 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("Mix tool must not be empty"));
+
+        let manifest = BuildManifest::parse(
+            "[runtime]\nprofile = \"otp\"\n[[beam_projects]]\nkind = \"rebar3\"\n[[beam_projects]]\nkind = \"gleam\"\nproject = \"rules\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            manifest.beam_projects,
+            vec![
+                BeamProjectSection::Rebar3(Rebar3ProjectSection {
+                    project: PathBuf::from("."),
+                    tool: PathBuf::from("rebar3"),
+                    profile: "default".to_string(),
+                }),
+                BeamProjectSection::Gleam(GleamProjectSection {
+                    project: PathBuf::from("rules"),
+                    tool: PathBuf::from("gleam"),
+                }),
+            ]
+        );
+
+        let error = BuildManifest::parse(
+            "[runtime]\nprofile = \"otp\"\n[[beam_projects]]\nkind = \"rebar3\"\nprofile = \"../prod\"\n",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("invalid rebar3 profile"));
     }
 
     #[test]

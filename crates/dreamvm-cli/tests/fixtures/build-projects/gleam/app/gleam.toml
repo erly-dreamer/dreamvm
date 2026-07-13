@@ -1,0 +1,6 @@
+name = "dream_gleam_fixture"
+version = "0.1.0"
+target = "erlang"
+
+[dependencies]
+dream_gleam_dep = { path = "../dep" }

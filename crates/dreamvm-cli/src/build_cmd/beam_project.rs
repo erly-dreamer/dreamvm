@@ -7,7 +7,8 @@
 use std::path::{Path, PathBuf};
 
 use super::{
-    ApplicationSection, BeamProjectSection, BuildError, MixProjectSection, read_bounded_file,
+    ApplicationSection, BeamProjectSection, BuildError, GleamProjectSection, MixProjectSection,
+    Rebar3ProjectSection, read_bounded_file,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +47,37 @@ impl ProducerCommand {
         }
     }
 
+    fn rebar3(program: PathBuf, project: &Path, profile: &str) -> Self {
+        let args = if profile == "default" {
+            ["compile"].into_iter().map(Into::into).collect()
+        } else {
+            ["as", profile, "compile"]
+                .into_iter()
+                .map(Into::into)
+                .collect()
+        };
+        Self {
+            program,
+            args,
+            current_dir: project.to_path_buf(),
+            env: Default::default(),
+            env_remove: vec![std::ffi::OsString::from("REBAR_BASE_DIR")],
+        }
+    }
+
+    fn gleam(program: PathBuf, project: &Path) -> Self {
+        Self {
+            program,
+            args: ["export", "erlang-shipment"]
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+            current_dir: project.to_path_buf(),
+            env: Default::default(),
+            env_remove: Vec::new(),
+        }
+    }
+
     fn label(&self) -> String {
         let args = self
             .args
@@ -71,14 +103,20 @@ pub(super) fn produce(
         })?;
     let mut applications = Vec::new();
     for (index, producer) in projects.iter().enumerate() {
+        let staging = normalized_roots
+            .as_ref()
+            .expect("non-empty producer list has staging")
+            .path()
+            .join(index.to_string());
         match producer {
             BeamProjectSection::Mix(producer) => {
-                let staging = normalized_roots
-                    .as_ref()
-                    .expect("non-empty producer list has staging")
-                    .path()
-                    .join(index.to_string());
                 applications.extend(run_mix_producer(producer, manifest_dir, &staging)?);
+            }
+            BeamProjectSection::Rebar3(producer) => {
+                applications.extend(run_rebar3_producer(producer, manifest_dir, &staging)?);
+            }
+            BeamProjectSection::Gleam(producer) => {
+                applications.extend(run_gleam_producer(producer, manifest_dir, &staging)?);
             }
         }
     }
@@ -88,29 +126,68 @@ pub(super) fn produce(
     })
 }
 
+fn run_rebar3_producer(
+    producer: &Rebar3ProjectSection,
+    manifest_dir: &Path,
+    normalized_root: &Path,
+) -> Result<Vec<ApplicationSection>, BuildError> {
+    let project = resolve_project(manifest_dir, &producer.project, "rebar3", "rebar.config")?;
+    let tool = resolve_tool(manifest_dir, &producer.tool);
+    let lock_path = project.join("rebar.lock");
+    let lock_before = read_lock(&lock_path, "rebar3")?;
+    let command = ProducerCommand::rebar3(tool, &project, &producer.profile);
+    let result = run_producer_command(&command);
+    ensure_lock_unchanged(&lock_path, lock_before.as_deref(), "rebar3")?;
+    result?;
+
+    discover_application_graph(
+        &project.join("_build").join(&producer.profile).join("lib"),
+        normalized_root,
+        "rebar3",
+        |name| name == ".rebar3",
+        false,
+    )
+}
+
+fn run_gleam_producer(
+    producer: &GleamProjectSection,
+    manifest_dir: &Path,
+    normalized_root: &Path,
+) -> Result<Vec<ApplicationSection>, BuildError> {
+    let project = resolve_project(manifest_dir, &producer.project, "Gleam", "gleam.toml")?;
+    let tool = resolve_tool(manifest_dir, &producer.tool);
+    let lock_path = project.join("manifest.toml");
+    let lock_before = read_lock(&lock_path, "Gleam")?;
+    if lock_before.is_none() {
+        return Err(BuildError::BadProducer(format!(
+            "Gleam project {} has no {}; run `gleam deps download`, review the manifest, and rebuild",
+            project.display(),
+            lock_path.display()
+        )));
+    }
+    let command = ProducerCommand::gleam(tool, &project);
+    let result = run_producer_command(&command);
+    ensure_lock_unchanged(&lock_path, lock_before.as_deref(), "Gleam")?;
+    result?;
+
+    discover_application_graph(
+        &project.join("build/erlang-shipment"),
+        normalized_root,
+        "Gleam",
+        |name| matches!(name, "entrypoint.sh" | "entrypoint.ps1"),
+        false,
+    )
+}
+
 fn run_mix_producer(
     producer: &MixProjectSection,
     manifest_dir: &Path,
     normalized_root: &Path,
 ) -> Result<Vec<ApplicationSection>, BuildError> {
-    let project = resolve_manifest_path(manifest_dir, &producer.project);
-    let project = std::fs::canonicalize(&project).map_err(|error| {
-        BuildError::BadProducer(format!(
-            "cannot resolve Mix project {}: {error}",
-            project.display()
-        ))
-    })?;
-    if !project.join("mix.exs").is_file() {
-        return Err(BuildError::BadProducer(format!(
-            "Mix project {} has no mix.exs",
-            project.display()
-        )));
-    }
-    let tool = resolve_mix_tool(manifest_dir, &producer.tool);
+    let project = resolve_project(manifest_dir, &producer.project, "Mix", "mix.exs")?;
+    let tool = resolve_tool(manifest_dir, &producer.tool);
     let lock_path = project.join("mix.lock");
-    let lock_before = read_optional_file(&lock_path).map_err(|error| {
-        BuildError::BadProducer(format!("cannot read {}: {error}", lock_path.display()))
-    })?;
+    let lock_before = read_lock(&lock_path, "Mix")?;
     let has_dependencies = mix_project_has_dependencies(&tool, &project)?;
     if lock_before.is_none() && has_dependencies {
         return Err(BuildError::BadProducer(format!(
@@ -123,13 +200,13 @@ fn run_mix_producer(
     if has_dependencies {
         let deps = ProducerCommand::mix(tool.clone(), &project, &["deps.get", "--check-locked"]);
         let deps_result = run_producer_command(&deps);
-        ensure_lock_unchanged(&lock_path, lock_before.as_deref())?;
+        ensure_lock_unchanged(&lock_path, lock_before.as_deref(), "Mix")?;
         deps_result?;
     }
 
     let compile = ProducerCommand::mix(tool, &project, &["compile"]);
     let compile_result = run_producer_command(&compile);
-    ensure_lock_unchanged(&lock_path, lock_before.as_deref())?;
+    ensure_lock_unchanged(&lock_path, lock_before.as_deref(), "Mix")?;
     compile_result?;
 
     discover_mix_applications(&project, normalized_root)
@@ -143,12 +220,34 @@ fn resolve_manifest_path(manifest_dir: &Path, path: &Path) -> PathBuf {
     }
 }
 
-fn resolve_mix_tool(manifest_dir: &Path, tool: &Path) -> PathBuf {
+fn resolve_tool(manifest_dir: &Path, tool: &Path) -> PathBuf {
     if tool.is_absolute() || tool.components().count() == 1 {
         tool.to_path_buf()
     } else {
         manifest_dir.join(tool)
     }
+}
+
+fn resolve_project(
+    manifest_dir: &Path,
+    configured: &Path,
+    label: &str,
+    marker: &str,
+) -> Result<PathBuf, BuildError> {
+    let project = resolve_manifest_path(manifest_dir, configured);
+    let project = std::fs::canonicalize(&project).map_err(|error| {
+        BuildError::BadProducer(format!(
+            "cannot resolve {label} project {}: {error}",
+            project.display()
+        ))
+    })?;
+    if !project.join(marker).is_file() {
+        return Err(BuildError::BadProducer(format!(
+            "{label} project {} has no {marker}",
+            project.display()
+        )));
+    }
+    Ok(project)
 }
 
 fn read_optional_file(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
@@ -159,14 +258,27 @@ fn read_optional_file(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
     }
 }
 
-fn ensure_lock_unchanged(path: &Path, before: Option<&[u8]>) -> Result<(), BuildError> {
+fn read_lock(path: &Path, label: &str) -> Result<Option<Vec<u8>>, BuildError> {
+    read_optional_file(path).map_err(|error| {
+        BuildError::BadProducer(format!(
+            "cannot read {label} lock {}: {error}",
+            path.display()
+        ))
+    })
+}
+
+fn ensure_lock_unchanged(
+    path: &Path,
+    before: Option<&[u8]>,
+    label: &str,
+) -> Result<(), BuildError> {
     let after = read_optional_file(path).map_err(|error| {
         BuildError::BadProducer(format!("cannot re-read {}: {error}", path.display()))
     })?;
     if after.as_deref() != before {
         return Err(BuildError::BadProducer(format!(
-            "Mix changed {}; restore the lock, then rebuild",
-            path.display()
+            "{label} changed {}; review or restore the lock, then rebuild",
+            path.display(),
         )));
     }
     Ok(())
@@ -193,7 +305,7 @@ fn execute_producer_command(command: &ProducerCommand) -> Result<std::process::O
     }
     child.output().map_err(|error| {
         let hint = if error.kind() == std::io::ErrorKind::NotFound {
-            "; install the pinned Elixir/Mix toolchain or set `tool` to its executable"
+            "; install the project build tool or set `tool` to its executable"
         } else {
             ""
         };
@@ -237,19 +349,37 @@ fn discover_mix_applications(
     project: &Path,
     normalized_root: &Path,
 ) -> Result<Vec<ApplicationSection>, BuildError> {
-    let lib = project.join("_build/prod/lib");
-    let entries = std::fs::read_dir(&lib).map_err(|error| {
+    discover_application_graph(
+        &project.join("_build/prod/lib"),
+        normalized_root,
+        "Mix",
+        |_| false,
+        true,
+    )
+}
+
+fn discover_application_graph(
+    root: &Path,
+    normalized_root: &Path,
+    label: &str,
+    ignore: impl Fn(&str) -> bool,
+    include_consolidated: bool,
+) -> Result<Vec<ApplicationSection>, BuildError> {
+    let entries = std::fs::read_dir(root).map_err(|error| {
         BuildError::BadProducer(format!(
-            "Mix produced no application graph at {}: {error}",
-            lib.display()
+            "{label} produced no application graph at {}: {error}",
+            root.display()
         ))
     })?;
     let mut roots = entries.collect::<Result<Vec<_>, _>>().map_err(|error| {
-        BuildError::BadProducer(format!("cannot inspect {}: {error}", lib.display()))
+        BuildError::BadProducer(format!("cannot inspect {}: {error}", root.display()))
     })?;
     roots.sort_by_key(std::fs::DirEntry::file_name);
     let mut applications = Vec::with_capacity(roots.len());
     for entry in roots {
+        if entry.file_name().to_str().is_some_and(&ignore) {
+            continue;
+        }
         if !entry
             .file_type()
             .map_err(|error| {
@@ -261,31 +391,38 @@ fn discover_mix_applications(
             .is_dir()
         {
             return Err(BuildError::BadProducer(format!(
-                "unexpected non-directory in Mix application graph: {}",
+                "unexpected non-directory in {label} application graph: {}",
                 entry.path().display()
             )));
         }
-        applications.push(discover_mix_application(&entry.path(), normalized_root)?);
+        applications.push(discover_application(
+            &entry.path(),
+            normalized_root,
+            label,
+            include_consolidated,
+        )?);
     }
     if applications.is_empty() {
         return Err(BuildError::BadProducer(format!(
-            "Mix application graph {} is empty",
-            lib.display()
+            "{label} application graph {} is empty",
+            root.display()
         )));
     }
     applications.sort_by(|left, right| left.name.as_bytes().cmp(right.name.as_bytes()));
     Ok(applications)
 }
 
-fn discover_mix_application(
+fn discover_application(
     root: &Path,
     normalized_root: &Path,
+    label: &str,
+    include_consolidated: bool,
 ) -> Result<ApplicationSection, BuildError> {
-    validate_mix_application_layout(root)?;
+    validate_application_layout(root, label, include_consolidated)?;
     let ebin = root.join("ebin");
     if !ebin.is_dir() {
         return Err(BuildError::BadProducer(format!(
-            "Mix application {} has no ebin directory",
+            "{label} application {} has no ebin directory",
             root.display()
         )));
     }
@@ -306,7 +443,7 @@ fn discover_mix_application(
     app_resources.sort_by_key(std::fs::DirEntry::file_name);
     if app_resources.len() != 1 {
         return Err(BuildError::BadProducer(format!(
-            "Mix application {} must contain exactly one ebin/*.app resource; found {}",
+            "{label} application {} must contain exactly one ebin/*.app resource; found {}",
             root.display(),
             app_resources.len()
         )));
@@ -335,7 +472,7 @@ fn discover_mix_application(
     let name = resource.name.as_str().to_string();
     if root.file_name().and_then(|value| value.to_str()) != Some(name.as_str()) {
         return Err(BuildError::BadProducer(format!(
-            "Mix output directory {} does not match .app identity {name:?}",
+            "{label} output directory {} does not match .app identity {name:?}",
             root.display()
         )));
     }
@@ -352,11 +489,11 @@ fn discover_mix_application(
         });
     if !has_beam {
         return Err(BuildError::BadProducer(format!(
-            "Mix application {name:?} has no compiled ebin/*.beam output"
+            "{label} application {name:?} has no compiled ebin/*.beam output"
         )));
     }
     let normalized = normalized_root.join(&name);
-    normalize_mix_application(root, &normalized)?;
+    normalize_application(root, &normalized, label, include_consolidated)?;
     Ok(ApplicationSection {
         name,
         version,
@@ -364,7 +501,11 @@ fn discover_mix_application(
     })
 }
 
-fn validate_mix_application_layout(root: &Path) -> Result<(), BuildError> {
+fn validate_application_layout(
+    root: &Path,
+    label: &str,
+    include_consolidated: bool,
+) -> Result<(), BuildError> {
     let entries = std::fs::read_dir(root).map_err(|error| {
         BuildError::BadProducer(format!("cannot inspect {}: {error}", root.display()))
     })?;
@@ -375,42 +516,47 @@ fn validate_mix_application_layout(root: &Path) -> Result<(), BuildError> {
         let name = entry.file_name();
         if name != "ebin"
             && name != "priv"
-            && name != "consolidated"
+            && !(include_consolidated && name == "consolidated")
             && name != ".mix"
             && name != "src"
             && name != "include"
             && name != "mix.rebar.config"
         {
             return Err(BuildError::BadProducer(format!(
-                "Mix application {} contains unsupported output {}; only complete ebin/ and priv/ trees can be bundled",
+                "{label} application {} contains unsupported output {}; only complete ebin/ and priv/ trees can be bundled",
                 root.display(),
                 entry.path().display()
             )));
         }
     }
-    reject_unsupported_native_assets(root, &root.join("ebin"))?;
+    reject_unsupported_native_assets(root, &root.join("ebin"), label)?;
     let consolidated = root.join("consolidated");
     if consolidated.exists() {
-        reject_unsupported_native_assets(root, &consolidated)?;
+        reject_unsupported_native_assets(root, &consolidated, label)?;
     }
     let priv_dir = root.join("priv");
     if priv_dir.exists() {
         let canonical_priv = std::fs::canonicalize(&priv_dir).map_err(|error| {
             BuildError::BadProducer(format!("cannot resolve {}: {error}", priv_dir.display()))
         })?;
-        reject_unsupported_native_assets(&canonical_priv, &canonical_priv)?;
+        reject_unsupported_native_assets(&canonical_priv, &canonical_priv, label)?;
     }
     Ok(())
 }
 
-fn normalize_mix_application(root: &Path, normalized: &Path) -> Result<(), BuildError> {
+fn normalize_application(
+    root: &Path,
+    normalized: &Path,
+    label: &str,
+    include_consolidated: bool,
+) -> Result<(), BuildError> {
     let ebin = normalized.join("ebin");
     std::fs::create_dir_all(&ebin).map_err(|error| {
         BuildError::BadProducer(format!("cannot create {}: {error}", ebin.display()))
     })?;
-    copy_mix_tree(&root.join("ebin"), &ebin)?;
+    copy_application_tree(&root.join("ebin"), &ebin, label)?;
     let consolidated = root.join("consolidated");
-    if consolidated.is_dir() {
+    if include_consolidated && consolidated.is_dir() {
         copy_mix_consolidated(&consolidated, &ebin)?;
     }
     let priv_dir = root.join("priv");
@@ -418,7 +564,7 @@ fn normalize_mix_application(root: &Path, normalized: &Path) -> Result<(), Build
         let canonical_priv = std::fs::canonicalize(&priv_dir).map_err(|error| {
             BuildError::BadProducer(format!("cannot resolve {}: {error}", priv_dir.display()))
         })?;
-        copy_mix_tree(&canonical_priv, &normalized.join("priv"))?;
+        copy_application_tree(&canonical_priv, &normalized.join("priv"), label)?;
     }
     Ok(())
 }
@@ -466,7 +612,7 @@ fn copy_mix_consolidated(source: &Path, ebin: &Path) -> Result<(), BuildError> {
     Ok(())
 }
 
-fn copy_mix_tree(source: &Path, destination: &Path) -> Result<(), BuildError> {
+fn copy_application_tree(source: &Path, destination: &Path, label: &str) -> Result<(), BuildError> {
     std::fs::create_dir_all(destination).map_err(|error| {
         BuildError::BadProducer(format!("cannot create {}: {error}", destination.display()))
     })?;
@@ -488,24 +634,24 @@ fn copy_mix_tree(source: &Path, destination: &Path) -> Result<(), BuildError> {
         })?;
         if file_type.is_symlink() {
             return Err(BuildError::BadProducer(format!(
-                "Mix application contains an internal symbolic link, which cannot be normalized safely: {}",
+                "{label} application contains an internal symbolic link, which cannot be normalized safely: {}",
                 entry.path().display()
             )));
         }
         let target = destination.join(entry.file_name());
         if file_type.is_dir() {
-            copy_mix_tree(&entry.path(), &target)?;
+            copy_application_tree(&entry.path(), &target, label)?;
             continue;
         }
         if !file_type.is_file() {
             return Err(BuildError::BadProducer(format!(
-                "Mix application contains an unsupported filesystem entry: {}",
+                "{label} application contains an unsupported filesystem entry: {}",
                 entry.path().display()
             )));
         }
         if target.exists() {
             return Err(BuildError::BadProducer(format!(
-                "Mix application output would create duplicate normalized path {}",
+                "{label} application output would create duplicate normalized path {}",
                 target.display()
             )));
         }
@@ -520,7 +666,11 @@ fn copy_mix_tree(source: &Path, destination: &Path) -> Result<(), BuildError> {
     Ok(())
 }
 
-fn reject_unsupported_native_assets(root: &Path, directory: &Path) -> Result<(), BuildError> {
+fn reject_unsupported_native_assets(
+    root: &Path,
+    directory: &Path,
+    label: &str,
+) -> Result<(), BuildError> {
     if !directory.exists() {
         return Ok(());
     }
@@ -538,17 +688,17 @@ fn reject_unsupported_native_assets(root: &Path, directory: &Path) -> Result<(),
         })?;
         if file_type.is_symlink() {
             return Err(BuildError::BadProducer(format!(
-                "Mix application contains a symbolic link, which is not a normalized bundle input: {}",
+                "{label} application contains a symbolic link, which is not a normalized bundle input: {}",
                 entry.path().display()
             )));
         }
         if file_type.is_dir() {
-            reject_unsupported_native_assets(root, &entry.path())?;
+            reject_unsupported_native_assets(root, &entry.path(), label)?;
             continue;
         }
         if !file_type.is_file() {
             return Err(BuildError::BadProducer(format!(
-                "Mix application contains an unsupported filesystem entry: {}",
+                "{label} application contains an unsupported filesystem entry: {}",
                 entry.path().display()
             )));
         }
@@ -587,7 +737,7 @@ fn reject_unsupported_native_assets(root: &Path, directory: &Path) -> Result<(),
             .to_path_buf();
         if native_extension || (executable && relative.starts_with("priv")) {
             return Err(BuildError::BadProducer(format!(
-                "Mix application contains unsupported native asset or executable port {}",
+                "{label} application contains unsupported native asset or executable port {}",
                 entry.path().display()
             )));
         }
@@ -598,6 +748,55 @@ fn reject_unsupported_native_assets(root: &Path, directory: &Path) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn copy_tree(source: &Path, destination: &Path) {
+        std::fs::create_dir_all(destination).unwrap();
+        for entry in std::fs::read_dir(source).unwrap() {
+            let entry = entry.unwrap();
+            let target = destination.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_tree(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
+    fn assert_canonical_packer_accepts(applications: &[ApplicationSection]) {
+        for application in applications {
+            let archive = super::super::pack_application(application, &application.path).unwrap();
+            assert!(!archive.is_empty());
+        }
+    }
+
+    #[cfg(unix)]
+    fn mise_tool(name: &str) -> Option<PathBuf> {
+        let output = std::process::Command::new("mise")
+            .args(["which", name])
+            .output()
+            .ok()?;
+        output
+            .status
+            .success()
+            .then(|| PathBuf::from(String::from_utf8_lossy(&output.stdout).trim()))
+    }
+
+    #[cfg(unix)]
+    fn pinned_rebar3() -> Option<PathBuf> {
+        let output = std::process::Command::new("mise")
+            .args(["where", "elixir"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let root = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+        let versions = std::fs::read_dir(root.join(".mix/elixir")).ok()?;
+        versions
+            .filter_map(Result::ok)
+            .map(|entry| entry.path().join("rebar3"))
+            .find(|path| path.is_file())
+    }
 
     fn write_compiled_application(project: &Path, name: &str) {
         let ebin = project.join("_build/prod/lib").join(name).join("ebin");
@@ -649,6 +848,127 @@ mod tests {
             b"* telemetry 1.4.1 (Hex package)\n"
         ));
         assert!(!mix_deps_output_has_entries(b""));
+    }
+
+    #[test]
+    fn rebar3_and_gleam_command_plans_are_structured() {
+        let rebar = ProducerCommand::rebar3(
+            PathBuf::from("/opt/rebar3"),
+            Path::new("/srv/ledger"),
+            "default",
+        );
+        assert_eq!(rebar.args, ["compile"].map(std::ffi::OsString::from));
+        assert_eq!(rebar.current_dir, Path::new("/srv/ledger"));
+        assert!(rebar.env.is_empty());
+        assert_eq!(
+            rebar.env_remove,
+            [std::ffi::OsString::from("REBAR_BASE_DIR")]
+        );
+
+        let prod =
+            ProducerCommand::rebar3(PathBuf::from("rebar3"), Path::new("/srv/ledger"), "prod");
+        assert_eq!(
+            prod.args,
+            ["as", "prod", "compile"].map(std::ffi::OsString::from)
+        );
+
+        let gleam = ProducerCommand::gleam(PathBuf::from("/opt/gleam"), Path::new("/srv/rules"));
+        assert_eq!(
+            gleam.args,
+            ["export", "erlang-shipment"].map(std::ffi::OsString::from)
+        );
+        assert_eq!(gleam.current_dir, Path::new("/srv/rules"));
+        assert!(gleam.env.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rebar3_clean_copy_produces_an_ordered_application_graph_with_priv() {
+        let Some(tool) = pinned_rebar3() else {
+            eprintln!("skip: pinned rebar3 from the mise Elixir install is unavailable");
+            return;
+        };
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/build-projects/rebar3");
+        let project = tempfile::tempdir().unwrap();
+        copy_tree(&source, project.path());
+        let lock_before = std::fs::read(project.path().join("rebar.lock")).unwrap();
+        let normalized = tempfile::tempdir().unwrap();
+
+        let applications = run_rebar3_producer(
+            &Rebar3ProjectSection {
+                project: project.path().to_path_buf(),
+                tool,
+                profile: "default".to_string(),
+            },
+            Path::new("/unused"),
+            normalized.path(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            applications
+                .iter()
+                .map(|application| application.name.as_str())
+                .collect::<Vec<_>>(),
+            ["dream_rebar_dep", "dream_rebar_fixture"]
+        );
+        assert_canonical_packer_accepts(&applications);
+        assert!(
+            normalized
+                .path()
+                .join("dream_rebar_fixture/priv/message.txt")
+                .is_file()
+        );
+        assert_eq!(
+            std::fs::read(project.path().join("rebar.lock")).unwrap(),
+            lock_before
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gleam_clean_copy_exports_locked_dependencies_and_priv() {
+        let Some(tool) = mise_tool("gleam") else {
+            eprintln!("skip: pinned Gleam tool is unavailable");
+            return;
+        };
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/build-projects/gleam");
+        let fixture = tempfile::tempdir().unwrap();
+        copy_tree(&source, fixture.path());
+        let project = fixture.path().join("app");
+        let lock_before = std::fs::read(project.join("manifest.toml")).unwrap();
+        let normalized = tempfile::tempdir().unwrap();
+
+        let applications = run_gleam_producer(
+            &GleamProjectSection {
+                project: project.clone(),
+                tool,
+            },
+            Path::new("/unused"),
+            normalized.path(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            applications
+                .iter()
+                .map(|application| application.name.as_str())
+                .collect::<Vec<_>>(),
+            ["dream_gleam_dep", "dream_gleam_fixture"]
+        );
+        assert_canonical_packer_accepts(&applications);
+        assert!(
+            normalized
+                .path()
+                .join("dream_gleam_fixture/priv/message.txt")
+                .is_file()
+        );
+        assert_eq!(
+            std::fs::read(project.join("manifest.toml")).unwrap(),
+            lock_before
+        );
     }
 
     #[test]
@@ -765,9 +1085,9 @@ mod tests {
         let lock = project.path().join("mix.lock");
         std::fs::write(&lock, b"%{}\n").unwrap();
         let before = std::fs::read(&lock).unwrap();
-        ensure_lock_unchanged(&lock, Some(&before)).unwrap();
+        ensure_lock_unchanged(&lock, Some(&before), "Mix").unwrap();
         std::fs::write(&lock, b"%{changed: true}\n").unwrap();
-        let error = ensure_lock_unchanged(&lock, Some(&before)).unwrap_err();
+        let error = ensure_lock_unchanged(&lock, Some(&before), "Mix").unwrap_err();
         assert!(error.to_string().contains("restore the lock"));
     }
 }

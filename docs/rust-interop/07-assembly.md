@@ -84,13 +84,42 @@ temporary tree, and folds Mix's consolidated protocol BEAMs into that tree's
 `ebin`. Applications enter the code path in bytewise identity order, then use
 the same validation, bounds, hashing, and packing path as `[[applications]]`.
 
-Missing Mix/Elixir, missing required locks, lock changes during assembly,
-duplicate identities,
-incomplete `.app`/`ebin`/`priv` output, symlinks inside runtime payloads, native
-libraries, and executable ports fail with the project and offending path.
-Mix/Hex tool acquisition, a DREAM-owned offline object cache, rebar3/Gleam
-adapters, and development reload remain separate work. Tool and project paths
-are build inputs only; they are not written to runtime provenance.
+rebar3 and Gleam projects use the same manifest section:
+
+```toml
+[[beam_projects]]
+kind = "rebar3"
+project = "services/catalog" # defaults to "."
+
+[[beam_projects]]
+kind = "gleam"
+project = "services/rules"   # defaults to "."
+```
+
+Use `[runtime] profile = "otp"` for applications that depend only on Erlang/OTP;
+choose `elixir` when any application in the graph depends on Elixir.
+
+The rebar3 adapter runs `rebar3 compile` and reads `_build/default/lib`. Set
+`profile = "prod"` to run `rebar3 as prod compile` and read
+`_build/prod/lib`; DREAM does not assume that every project defines a `prod`
+profile. `tool` defaults to `rebar3`.
+
+The Gleam adapter runs `gleam export erlang-shipment`, which builds the Erlang
+target in production mode and exports every runtime dependency. A
+`manifest.toml` is required and `tool` defaults to `gleam`.
+
+The adapters preserve `rebar.lock` and `manifest.toml` byte for byte. If a
+rebar3 build creates a missing lock, review it and run the build again. Each
+adapter copies `ebin` and `priv` from its complete application graph and sorts
+applications by their `.app` identity before packing.
+
+Missing build tools, missing required locks, lock changes during assembly,
+duplicate identities, incomplete `.app`/`ebin`/`priv` output, symlinks inside
+runtime payloads, native libraries, and executable ports fail with the project
+and offending path.
+Tool acquisition, a DREAM-owned offline object cache, and development reload
+remain separate work. Tool and project paths are build inputs only; they are
+not written to runtime provenance.
 
 `[runtime].profile` selects the linked runtime contents. `minimal` links no OTP
 or Elixir archive but may carry a self-contained application; `otp` links the
@@ -146,10 +175,9 @@ the generated Cargo project for teams that want to maintain or inspect it. The
 project declares its own Cargo workspace, so ejecting beneath another workspace
 does not accidentally inherit that workspace's package settings.
 
-`dreamvm build` can drive the production Mix adapter above or consume explicit
-already-built trees. It does not implement a dependency resolver: Mix and the
-project's `mix.lock` remain authoritative. rebar3 and Gleam projects still use
-explicit `[[applications]]` until their adapters exist.
+`dreamvm build` can drive Mix, rebar3, and Gleam projects or consume explicit
+already-built trees. It does not implement a dependency resolver: each build
+tool and its native lock remain authoritative.
 
 **The escape hatch: `dreamvm build --eject`** leaves the generated bin
 crate on disk. A hand-maintained bin crate is ejected output, not a
