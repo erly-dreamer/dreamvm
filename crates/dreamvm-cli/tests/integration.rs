@@ -944,17 +944,21 @@ fn namespaced_dialyzer_help_covers_the_otp_29_option_model() {
 
 #[test]
 fn gleam_is_documented_as_a_build_time_producer_not_a_runtime_command() {
-    dreamvm_cli()
+    let output = dreamvm_cli()
         .args(["build", "--help"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains(
-            "`[[beam_projects]] kind = \"gleam\"`",
-        ))
-        .stdout(predicate::str::contains("gleam export erlang-shipment"))
-        .stdout(predicate::str::contains(
-            "need Mix, rebar3, or Gleam at runtime",
-        ));
+        .output()
+        .expect("run dreamvm build --help");
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).expect("build help is UTF-8");
+    let help_words = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(help.contains("`[[beam_projects]] kind = \"gleam\"`"));
+    assert!(help.contains("gleam export erlang-shipment"));
+    assert!(help_words.contains(
+        "Explicit Mix tools, rebar3, and Gleam must be installed while assembling the executable"
+    ));
+    assert!(help_words.contains(
+        "resulting executable contains the produced OTP applications and does not need those build tools at runtime"
+    ));
 
     dreamvm_cli()
         .arg("gleam")
@@ -1426,8 +1430,17 @@ fn compatibility_launchers_match_the_pinned_tools() {
         .expect("run dreamvm build --help");
     assert!(dream_build.status.success());
     let dream_build_help = String::from_utf8_lossy(&dream_build.stdout);
+    let dream_build_words = dream_build_help
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     assert!(dream_build_help.contains("gleam export erlang-shipment"));
-    assert!(dream_build_help.contains("need Mix, rebar3, or Gleam at runtime"));
+    assert!(dream_build_words.contains(
+        "Explicit Mix tools, rebar3, and Gleam must be installed while assembling the executable"
+    ));
+    assert!(dream_build_words.contains(
+        "resulting executable contains the produced OTP applications and does not need those build tools at runtime"
+    ));
 
     // The namespaced guide is deliberately shorter than OTP's prose, but its
     // option inventory must remain a subset of the pinned parser's public
