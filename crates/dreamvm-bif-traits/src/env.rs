@@ -1,42 +1,17 @@
-//! `Env` -- the native-BIF call context (NIF-1, ADR 0025).
+//! The concrete native-BIF call context.
 //!
-//! `Env` is the single handle a native BIF body reaches every privileged VM
-//! effect through: reduction charging, exception recording, self-identity, the
-//! yield check, the cross-process verbs (send / link / monitor / demonitor /
-//! exit), and `apply` (re-entering the dispatch loop for a user fun).
+//! `Env` forwards process effects such as reduction charging, identity,
+//! sending, links, monitors, timers, and inline `apply` through [`BifProcess`].
+//! A `#[bif(wants_env = true)]` body sees this surface through the object-safe
+//! [`crate::EnvOps`] facade because a lower-layer BIF crate cannot name the
+//! interpreter's concrete process and context types.
 //!
-//! ## Shape: a zero-cost two-tier forwarder
+//! `Env` stores mutable references to the executing process and its opaque
+//! per-call context, plus the caller pid. Methods that need both use disjoint
+//! borrows of those fields. Pure BIFs do not construct an environment.
 //!
-//! `Env` is a plain struct of two references plus a `Pid` over the exact parts
-//! the `#[bif(wants_process = true)]` wrapper already holds -- the executing
-//! `proc: &mut Proc` (the self-directed tier: charge / set_exception /
-//! should_yield / apply) and `ctx: &mut Proc::Ctx<'_>` (the cross-process tier:
-//! the `ProcessTable` the verbs drive). Construction is a field move the
-//! optimizer erases; every method is an `#[inline]` forward to the exact call
-//! the hand-written body already makes, so there is no added indirection,
-//! bounds check, or allocation. A pure BIF that never asks for `Env` gets none
-//! constructed -- the macro selects the fast entry statically.
-//!
-//! ## Why the verbs live on `BifProcess`, not here
-//!
-//! At layer 5 `Proc::Ctx<'a>` is an OPAQUE associated type -- `Env` cannot name
-//! its `ProcessTable` or call `.deliver_send`. Only the interpreter (which sets
-//! `Ctx = ProcessBifCtx`) can drive a verb, so each verb is a defaulted
-//! [`BifProcess`] method that takes the `ctx`; `Env` is a thin generic
-//! forwarder that pairs `self.proc` with `self.ctx` in a disjoint split borrow.
-//! `apply` uses the same split (`self.proc.apply_fun(.., Some(&mut *self.ctx))`)
-//! under the two-lifetime signature `Env<'e, 'a>` that dodges the invariant
-//! `&'a mut Ctx<'a>` lifetime trap. This is the shape the `perf/nif1-env-*`
-//! prototype compile-proved; see `docs/perf/experiments/nif-1-env-prototype-
-//! findings.md`.
-//!
-//! ## Ambient term construction (no `heap()` method)
-//!
-//! `Env` deliberately has no `heap()` / builder handle. Term construction is
-//! ambient -- `Term::tuple/cons/binary/reference` take no heap argument (the
-//! per-slot thread-local arena) -- so a body freely interleaves self-directed
-//! charges, cross-process verbs, and term building with no borrow held across
-//! the boundary.
+//! Term construction remains independent of this handle: `Term` constructors
+//! use the active slot arena and do not require a `heap()` method.
 
 use dreamvm_error::Exception;
 use dreamvm_term::Term;
@@ -93,13 +68,10 @@ pub enum RegisterError {
 /// kept distinct from `'e` so the ctx borrow is `&'e mut Ctx<'a>`, never the
 /// invariant `&'a mut Ctx<'a>`.
 ///
-/// `S` is the suspend-capability typestate (v0.8 B3,
-/// [`crate::pole`]): [`CanSuspend`] (the default -- fiber tier /
-/// in-scheduler receive, phases C/D construct it) or [`NoSuspend`] (the
-/// `#[bif]` pole, via the [`BifEnv`] alias and [`Env::new_bif`]). The
-/// suspend verbs carry per-METHOD `where S: IsSuspendable` bounds -- the
-/// spike-verified encoding that keeps misuse an E0277 with a rendered
-/// diagnostic, never a terse E0599.
+/// `S` is the suspend-capability typestate ([`crate::pole`]): [`NoSuspend`] is
+/// the implemented `#[bif]` pole, via [`BifEnv`] and [`Env::new_bif`].
+/// [`CanSuspend`] reserves the type-level shape for a future activation with a
+/// real suspension carrier; no application-facing runtime constructs it today.
 pub struct Env<'e, 'a, Proc: BifProcess, S: Pole = CanSuspend> {
     /// Self-directed tier: reduction charging, exception recording, yield
     /// check, and `apply` re-entry.
@@ -113,11 +85,9 @@ pub struct Env<'e, 'a, Proc: BifProcess, S: Pole = CanSuspend> {
     /// carrying an owned clone here costs a cheap interned-handle copy.
     caller: Pid,
     /// The pole's suspension seam: type-level ABSENT (`()`) on `NoSuspend`,
-    /// the yield handle on `CanSuspend` (inhabited by phases C/D). Unified
-    /// with `'e` -- the carrier lives exactly as long as the activation's
-    /// `Env` borrow (the carrier-lifetime stress test proved the borrow law
-    /// identical under this encoding).
-    #[allow(dead_code)] // read by the suspend verbs (phase C/D); shape lands at B3
+    /// the placeholder carrier on `CanSuspend`. Unified with `'e`, so a future
+    /// real carrier cannot outlive the activation's `Env` borrow.
+    #[allow(dead_code)]
     carrier: S::Carrier<'e>,
 }
 
@@ -144,13 +114,9 @@ impl<'e, 'a, Proc: BifProcess> Env<'e, 'a, Proc, NoSuspend> {
 impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
     /// TEST/TRIBUNAL SEAM (doc-hidden): the suspend-verb encoding probe.
     ///
-    /// The real suspend verbs (`call`/`eval`/`offload`/`sleep`/`checkpoint`,
-    /// `03-env-and-suspend.md`) land with their substrate in phases C/D.
-    /// This probe pins their LOAD-BEARING ENCODING now -- a per-METHOD
-    /// `where S: IsSuspendable` bound on the generic impl -- so the promoted
-    /// tribunal case (a `#[bif]` body naming a suspend verb fails as E0277
-    /// with the `IsSuspendable` diagnostic rendered) guards the typestate
-    /// from B3 onward. Replaced by the first real verb; do not call.
+    /// This probe pins the intended per-method `where S: IsSuspendable`
+    /// encoding and its compiler diagnostic until a real suspend method exists.
+    /// It has no runtime behavior and must not be called by application code.
     #[doc(hidden)]
     #[inline]
     pub fn __suspend_probe(&mut self)

@@ -5,7 +5,7 @@ error[E0277]: a `#[bif]` body cannot suspend: `NoSuspend` is the non-suspending 
    |         ^^^^^^^^^^^^^^^ this verb parks the process, which a BIF must never do
    |
    = help: the trait `IsSuspendable` is not implemented for `NoSuspend`
-   = note: a BIF expresses waiting through its RETURN VALUE (the trap / await seam helpers), never by parking. Suspend verbs exist only on `Env<.., CanSuspend>` -- the fiber tier and the in-scheduler native-receive context (docs/rust-interop/03-env-and-suspend.md)
+   = note: a BIF expresses waiting through its return value, never by parking. Use a trapping or dirty BIF, or move the work into a process home; see docs/rust-interop/03-env-and-suspend.md
 help: the trait `IsSuspendable` is implemented for `CanSuspend`
   --> src/pole.rs
    |

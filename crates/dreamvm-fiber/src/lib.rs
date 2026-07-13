@@ -1,26 +1,19 @@
-//! `dreamvm-fiber` -- the fiber process tier (v0.8 D3, experimental).
+//! Blocking-style Rust processes on VM-owned coroutine stacks.
 //!
-//! A fiber is a BEAM-visible process whose body is blocking-STYLE Rust on a
-//! VM-owned stack: a [`corosensei`] coroutine wrapped as the trap future
-//! living in the SHIPPED `Process.pending_trap` slot, polled by the
-//! scheduler's `resume_completed_traps` -- the composition proven by
-//! `spikes/fiber-integration` with zero new VM seams.
+//! A fiber has a BEAM pid and mailbox. Its body calls methods on [`Fiber`] to
+//! receive, sleep, send, or call. Those methods yield the coroutine; the
+//! scheduler performs the requested effect and later resumes the same Rust
+//! stack. The coroutine never holds direct process-table access.
 //!
-//! The tier contract, the ownership triangle (`Fiber` derefs to its
-//! `Env<CanSuspend>`; `Delivery` is fully owned), the borrow law, and the
-//! ONE audited `unsafe impl Send` (sound under the R5 pin + home-thread
-//! drops) are specified in `docs/crates/dreamvm-fiber.md` and
-//! `docs/rust-interop/03-env-and-suspend.md`. The resume protocol mirrors
-//! the shipped per-poll ambient-arena mechanism: the poller installs an
-//! ambient fiber channel around each poll; a suspending verb writes its
-//! park DESIRE there and yields; the poller (which holds `&mut Process`)
-//! applies the desire to process state -- the future itself never touches
-//! the `Process`.
+//! Received deliveries own detached term storage, so a parked fiber does not
+//! retain a borrow into a movable process heap. Fibers are pinned to the
+//! scheduler thread that first polls them, which permits ordinary `!Send`
+//! locals inside the body. The narrow `unsafe impl Send` used to hand the
+//! wrapper to its scheduler is audited in [`future`] and protected by runtime
+//! poll and drop checks.
 //!
-//! Build order (session plan `d3-fiber-impl-plan.md`): the `FiberFuture`
-//! core + resume protocol land next; then the suspend verbs (recv -> A5
-//! AwaitMailbox, sleep -> timer, call -> gen_call + refs await, eval ->
-//! HostOp::Eval), the R5 pin, and the panic/kill paths.
+//! See `docs/crates/dreamvm-fiber.md` for the crate contract and
+//! `docs/rust-interop/03-env-and-suspend.md` for author guidance.
 
 // The ONE unsafe this crate carries is the pinning-justified
 // `unsafe impl Send` on the dedicated fiber-future newtype (ADR 0033),

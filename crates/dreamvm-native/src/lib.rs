@@ -136,17 +136,17 @@ pub mod messaging {
 }
 
 pub mod env {
-    //! The native call context and its suspend poles (from
-    //! `dreamvm-bif-traits`).
+    //! Candidate types for the native BIF call context.
     //!
-    //! **Stability: candidate.** The typestate Env facade; the pole model is
-    //! settled.
+    //! **Stability: candidate.** [`NoSuspend`] is the concrete BIF capability
+    //! state. [`CanSuspend`] reserves a future environment shape, but no public
+    //! activation constructs it and fibers use their own scheduler protocol.
     //!
-    //! [`Env`] is the one privileged seam a native body reaches through, typed
-    //! by a pole: [`CanSuspend`] (the fiber / in-scheduler receiver, may
-    //! suspend) or [`NoSuspend`] (the `#[bif]` pole, may not). [`BifEnv`] is
-    //! the `NoSuspend` spelling. [`Pole`] and [`IsSuspendable`] are the
-    //! governing marker traits; the suspend verbs are gated on the latter.
+    //! The application-facing facade does not yet reexport the `#[bif]` macro
+    //! or its object-safe `EnvOps` argument. Interception metadata is available
+    //! through [`crate::register_nif_interception!`], but these exports still
+    //! describe the type contract rather than a complete one-dependency BIF
+    //! workflow. See `docs/rust-interop/03-env-and-suspend.md`.
     pub use dreamvm_bif_traits::pole::{CanSuspend, IsSuspendable, NoSuspend, Pole};
     pub use dreamvm_bif_traits::{BifEnv, Env};
 }
@@ -200,9 +200,10 @@ pub mod process {
     //! body's ONE argument is [`Fiber`], with straight-line receive verbs
     //! (`fib.recv()` / [`recv_for`](Fiber::recv_for) with a [`Deadline`] /
     //! `recv_refs` / `sleep`) instead of a callback state machine. All answer a
-    //! `Delivery::Call` off-`Env` via
-    //! [`reply_via`](crate::messaging::ReplyTo::reply_via) + a captured [`Node`]
-    //! (the fiber has no `Env`/effect surface in this increment). The body
+    //! `Delivery::Call` without an `Env` via
+    //! [`reply_via`](crate::messaging::ReplyTo::reply_via) and a captured
+    //! [`Node`]. A fiber has scheduler-resolved effect methods, but no `Env` or
+    //! direct reply method today. The body
     //! returns `Result<(), `[`ExitReason`]`>` -- the closure's return IS the exit
     //! reason ([`ExitReasonExt`] adds `shutdown`/`stop`). Every typed spec is
     //! passed to [`Node::spawn_process`], which reports a [`SpawnProcessError`]

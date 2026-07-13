@@ -1,38 +1,16 @@
-//! `EnvOps` -- the object-safe `Env` facade a `#[bif(wants_env = true)]` body
-//! holds, plus the registration type its dispatch table is built from.
+//! The object-safe environment facade for `#[bif(wants_env = true)]`.
 //!
-//! ## Why an object-safe facade exists at all
+//! The interpreter's concrete [`Env`](crate::Env) names process and context
+//! types that lower-layer BIF crates cannot depend on. [`EnvOps`] erases those
+//! types into a normal function-pointer shape that inventory can register.
+//! It exposes the non-suspending environment effects without changing their
+//! behavior.
 //!
-//! [`Env`](crate::Env) is `Env<'e, 'a, Proc: BifProcess, S: Pole>`. Its `Proc`
-//! is the INTERPRETER's `ProcessImpl<P>` and its `Proc::Ctx<'a>` is the
-//! interpreter's `ProcessBifCtx<'a>` -- both layer-7 types. A BIF crate
-//! (`dreamvm-bif-erlang`, layer 6) therefore cannot NAME a concrete `Env`, and
-//! `inventory` can only collect a value of a CONCRETE type: a generic
-//! `fn(&mut Env<'_, '_, P, NoSuspend>, ..)` is not a function pointer, so it
-//! cannot be registered. The two constraints together mean the BIF body must
-//! hold the `Env` through an erasure that layer 5 owns.
-//!
-//! `EnvOps` is that erasure. It carries the whole `NoSuspend` verb set (the
-//! `Env` surface minus the suspend verbs), is implemented for `Env` at every
-//! pole, and is object-safe -- so `EnvBifFn` is a plain function pointer and
-//! [`EnvBifRegistration`] collects like every other BIF registration.
-//!
-//! ## The pole law is preserved, structurally
-//!
-//! The suspend verbs (`call` / `eval` / `offload` / `sleep` / `checkpoint`,
-//! `03-env-and-suspend.md`) are NOT on this trait and never will be: they need
-//! the `CanSuspend` carrier, which a `#[bif]` activation does not have. A BIF
-//! body holding `&mut dyn EnvOps` therefore cannot even NAME a suspend verb --
-//! B3's law ("a `#[bif]` may not suspend") enforced by absence rather than by
-//! an unsatisfiable bound. The concrete `Env`'s per-method `where S:
-//! IsSuspendable` bound (and its rendered diagnostic) still governs the
-//! CanSuspend contexts that hold a concrete `Env`; the two mechanisms agree.
-//!
-//! ## Cost
-//!
-//! One vtable indirection per verb, on a path that already went through a
-//! table lookup and a function-pointer call. The verbs themselves are
-//! `ProcessTable` mutations; the indirection is not the cost that matters here.
+//! Suspend methods are not on this trait: they require a `CanSuspend` carrier,
+//! which a `#[bif]` activation does not have. A BIF body holding
+//! `&mut dyn EnvOps` therefore cannot name a suspend method. The concrete
+//! `Env` compile-test probe carries the same `S: IsSuspendable` constraint for
+//! the reserved `CanSuspend` shape.
 
 use std::sync::Arc;
 

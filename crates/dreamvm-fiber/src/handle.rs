@@ -9,25 +9,17 @@
 //! coroutine, and reads the scheduler's resolution back off the channel on the
 //! next poll -- the resume protocol `channel.rs` documents.
 //!
-//! # The effect surface (03's verbs, resolved scheduler-side)
+//! # Effects resolved by the scheduler
 //!
-//! `03-env-and-suspend.md` specifies `Fiber` deriving (`Deref`) to an owned
-//! `Env<CanSuspend>`, so `fib.send(..)` / `fib.call(..)` resolve by auto-deref.
-//! That shape needs `Env` to be constructible for the fiber's whole body life,
-//! but the LANDED resume machinery gives the coroutine body NO process access
-//! at any point -- resolution is entirely scheduler-side (`poll_fiber_trap`
-//! holds `&mut Process`; the coroutine only speaks the ambient channel). So an
-//! owned `Env` is not expressible on the landed seam, and the effect verbs take
-//! the SAME per-verb-shim shape the receive verbs do: each records an effect
-//! [`Desire`] and yields, and the poll wrap resolves it with the process's real
-//! VM access. This increment lands [`self_pid`](Fiber::self_pid),
-//! [`send`](Fiber::send), [`call`](Fiber::call), the
-//! [`multi_call`](Fiber::multi_call) scatter/gather, and
-//! [`pg_monitor`](Fiber::pg_monitor) (the C7 riders' gate); the rest of the
-//! surface (`eval`, `monitor`, timers, `reply`) is still deferred
-//! (`docs/rust-interop/known-issues.md`). A fiber still REPLIES through a
-//! captured `Node` (`ReplyTo::reply_via`) -- `03` keeps the Env-pole `reply`
-//! out.
+//! A fiber does not hold or dereference to an `Env`. The coroutine has no
+//! direct process-table access: each effect method records a [`Desire`] and
+//! yields, then the scheduler performs the effect while it owns the process.
+//! The current surface provides [`self_pid`](Fiber::self_pid),
+//! [`send`](Fiber::send), [`call`](Fiber::call),
+//! [`multi_call`](Fiber::multi_call), and [`pg_monitor`](Fiber::pg_monitor).
+//! Eval, standalone monitoring, demonitoring, and native timer methods are not
+//! implemented yet; `docs/rust-interop/known-issues.md` tracks that gap. A
+//! fiber replies through a captured `Node` with `ReplyTo::reply_via` today.
 //!
 //! The RECEIVE verbs classify WITH this fiber's kernel-event mask
 //! (`classify_with_kernel`), so once [`pg_monitor`](Fiber::pg_monitor) arms
@@ -35,11 +27,10 @@
 //! [`Delivery::PgJoin`]/`PgLeave` rather than `Foreign`. The mask is mirrored
 //! fiber-local (only this fiber's own verbs arm it).
 //!
-//! Effect-verb latency is honest: `send` and `self_pid` are non-suspending in
-//! BEAM, but here they park the fiber ONE slot (the poller applies the effect,
-//! then resumes on the next poll). `call` must park regardless (it awaits a
-//! reply), so its wire-out folds into the same park at no extra cost. A
-//! captured-ingress zero-yield route for `send` is a named follow-up.
+//! `send` and the first `self_pid` query are immediate operations in BEAM code,
+//! but currently park the fiber for a scheduler slot so the poller can perform
+//! them. Callers should treat every effect method as a cooperative scheduling
+//! point rather than depend on its current poll count.
 
 use corosensei::Yielder;
 use dreamvm_error::Exception;
@@ -329,10 +320,9 @@ impl<'y> Fiber<'y> {
     ///
     /// Fire-and-forget: sending to a dead pid succeeds silently (BEAM
     /// semantics). The effect is resolved scheduler-side under the poller's
-    /// `&mut Scheduler`; the fiber parks one slot while it happens (the honest
-    /// first-cut latency of the ambient-channel effect route -- a captured
-    /// ingress sender would make `send` zero-yield, a named follow-up). Errors
-    /// only on a destination this surface cannot route ([`UnroutableDest`]:
+    /// `&mut Scheduler`, so the fiber currently parks one slot while it
+    /// happens. Errors occur only for a destination this surface cannot route
+    /// ([`UnroutableDest`]:
     /// `{name, node}`, `{global, _}`, or `{via, _, _}`). Local and remote pids
     /// use the same API; the scheduler hands remote delivery to distribution.
     pub fn send(&mut self, dest: impl IntoDest, msg: impl Encode) -> Result<(), UnroutableDest> {
