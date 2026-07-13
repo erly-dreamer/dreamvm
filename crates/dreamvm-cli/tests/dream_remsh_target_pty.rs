@@ -1,46 +1,21 @@
-//! Real-PTY end-to-end test for DREAM as an `erl -remsh` TARGET node.
+//! Real-PTY end-to-end test for DREAM as an `erl -remsh` target.
 //!
-//! `erl -remsh <node>` is the highest-value daily-ops path: an operator points a
-//! local `erl` at a live node and gets an interactive remote shell. DREAM-as-
-//! CLIENT is principled OUT (a headless VM has no local `user_drv`/`prim_tty`/
-//! `group` TTY stack). DREAM-as-TARGET is the supported direction, and its
-//! machinery -- the `user` process, the synchronous `io_request` round-trip, and
-//! `io:get_line`/`get_chars` routing -- is wired. What this test proves is the
-//! remaining unproven piece: a REAL interactive remsh session over a PTY, where
-//! the remote shell runs ON the DREAM node and the OTP client drives it.
+//! A pinned OTP `erl` client connects to a named DREAM node and drives the
+//! remote shell through a real pseudoterminal. The test covers prompt startup,
+//! evaluation, and history recall. DREAM as the connecting client needs its own
+//! PTY differential and is not claimed here.
 //!
-//! Topology:
-//!   * A dedicated `epmd` on a free port (both nodes point `ERL_EPMD_PORT` at it).
-//!   * A DREAM target node: `dream erl -name <n>@127.0.0.1 -noshell` (a named,
-//!     shell-less distributed node -- a valid remsh target with the full
-//!     kernel/`user`/`net_kernel` stack up).
-//!   * The mise-pinned OTP `erl` as the remsh CLIENT, driven over a PTY:
-//!     `erl -name <c>@127.0.0.1 -remsh <n>@127.0.0.1`.
+//! Both nodes use a dedicated `epmd` port. DREAM runs as a named `-noshell`
+//! target; the OTP client runs `erl -remsh` under the PTY driver.
 //!
-//! Assertions (all on the remsh'd shell, which executes on the DREAM node):
-//!   * The remote shell prompt `(<node>)1>` is reached (remsh connected -- this
-//!     is the regression guard for the fix in this lane: `user_drv:init_remote_shell/3`
-//!     calls `erpc:call(Node, net_kernel, get_net_ticktime, [])` and feeds the
-//!     result to `net_kernel:set_net_ticktime/1`, so the DREAM target's
-//!     `net_kernel` MUST answer `get_net_ticktime` with the tick time in SECONDS
-//!     (a positive integer), not `{error, unsupported}` and not `0`. Both DREAM
-//!     `net_kernel` handlers -- the `dreamvm_net_kernel` shim and the native
-//!     `net_kernel_host` -- were fixed to reply the tick time in MILLISECONDS
-//!     (`ticktime_res/1` divides by 1000); before the fix the client crashed in
-//!     `user_drv:init_remote_shell/3` before the prompt.
-//!   * An eval (`1+2.`) returns `3`.
-//!   * Up-arrow history recalls the prior line and re-evaluates it.
+//! Reaching the prompt also verifies that `net_kernel:get_net_ticktime/0`
+//! returns the positive seconds value expected by `user_drv`. Tab completion is
+//! outside this test: the target's code-documentation cache does not yet satisfy
+//! `edlin_expand`, and that gap is tracked separately.
 //!
-//! NOT asserted here: tab completion on the remsh'd shell. It exercises a
-//! SEPARATE, deeper DREAM-side gap unrelated to the remsh transport this lane
-//! owns -- `edlin_expand:expand_name/5` -> `code:get_doc/1` -> an `ets:lookup`
-//! that raises `badarg` on the DREAM node (the completion doc/exports cache is
-//! not populated). That is a code-server/doc-cache gap, tracked separately; this
-//! test stays scoped to the remsh input/output/history fidelity the lane proves.
-//!
-//! The PTY plumbing is an embedded Python `pty` driver (forking with a
-//! controlling terminal needs `unsafe`, forbidden by ADR 0009; Python is
-//! mise-pinned). The driver parses the tty stream and emits plain status tokens.
+//! The PTY plumbing is an embedded Python `pty` driver, keeping the `unsafe`
+//! fork-and-controlling-terminal setup outside the Rust test crate. The driver
+//! parses the terminal stream and emits plain status tokens.
 //! Hard wall-clock caps wrap every step. Skips cleanly where `/dev/ptmx`,
 //! python3, or the pinned OTP is unavailable.
 

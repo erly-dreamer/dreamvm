@@ -1,22 +1,19 @@
-//! Differential test for the headless `user_drv` raw-mode probe responder.
-//!
-//! ## The gap this closes
+//! Differential test for the no-TTY `user_drv` raw-mode probe responder.
 //!
 //! OTP 26+ made `user_drv` a `gen_statem`, and `shell:start_interactive/1`
 //! (`lib/stdlib/src/shell.erl`) is a thin wrapper over
 //! `user_drv:start_shell/1`, which is `gen_statem:call(user_drv, {start_shell,
-//! Args})`. On a real OTP node the `user_drv` gen_statem is ALWAYS running (even
-//! under `-noshell`, started by `user_sup`), so the call resolves and answers:
+//! Args})`. On an OTP node the `user_drv` gen_statem also runs under
+//! `-noshell`, started by `user_sup`, so the call resolves and answers:
 //!
 //!   - `{noshell, raw}`    on a non-tty -> `{error, enotsup}`
 //!   - `{noshell, cooked}` on a non-tty -> `ok`
 //!
-//! DREAM is headless and installs `dreamvm_user_io` as `user` instead of the
-//! full `user_drv`/`group`/`prim_tty` tty stack. Before this fix
+//! In non-interactive launch modes DREAM installs `dreamvm_user_io` as `user`
+//! instead of starting the full terminal stack. Without the responder,
 //! `whereis(user_drv)` was `undefined`, so `gen_statem:call(user_drv, ...)`
-//! exited `{noproc, ...}` -- crashing every caller of
-//! `shell:start_interactive/1`. The headline casualty is `etop:start/1`
-//! (`lib/observer/src/etop.erl:237`), which probes
+//! exits `{noproc, ...}` and crashes callers of `shell:start_interactive/1`.
+//! `etop:start/1` probes
 //! `shell:start_interactive({noshell, raw})` and expects `{error, _}` (not a
 //! crash) so it can fall back to its non-raw text report.
 //!
@@ -24,16 +21,14 @@
 //! (`dreamvm_user_io:start_user_drv/0`, wired through `ensure_kernel_io/0` in
 //! the daemon's `register_kernel_io_processes`) that speaks the `gen_statem:call`
 //! wire protocol for `{start_shell, Args}` and replies with OTP's exact value
-//! for the headless case. It does NOT bring up a tty / line editor / job control
-//! -- that full `user_drv` gen_statem + interactive `prim_tty` stack is a
-//! separate, deep effort (documented as v0.6 follow-up). Here we close the
-//! tractable part: the raw-mode probe answer, so etop and friends stop crashing.
+//! for the no-TTY case. Interactive `dream erl` and `dream iex` use the full
+//! `user_drv`/`group`/`prim_tty` stack instead.
 //!
 //! ## Why differential, not golden
 //!
-//! The reply shapes ARE OTP's; we assert DREAM produces the same `RES:` result
-//! lines as OTP-29's own `escript` on the same probe, so the test tracks OTP if
-//! its behaviour ever shifts rather than pinning a hand-copied golden.
+//! The test compares DREAM's result lines with the pinned OTP `escript` on the
+//! same probe, so an OTP behavior change is visible without a hand-copied
+//! golden.
 //!
 //! OTP citation: OTP 29.0.1.
 
@@ -188,7 +183,7 @@ fn start_interactive_noshell_raw_matches_otp() {
 /// call and `{error, already_started}` on the second, matching OTP 29's real
 /// `user_drv` non-tty behaviour.
 ///
-/// Root cause: DREAM's headless `user_drv` responder
+/// Root cause: DREAM's no-TTY `user_drv` responder
 /// (`dreamvm_user_io:handle_start_shell/2`) had no `undefined` clause for the
 /// `initial_shell` key. When `rebar3 shell` calls `shell:start_interactive/0`,
 /// which calls `user_drv:start_shell(#{})` (no `initial_shell` key), the map

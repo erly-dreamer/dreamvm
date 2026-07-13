@@ -1,59 +1,22 @@
-//! `io:` formatting BIFs: `io:format/1,2,3` and `io:fwrite/1,2,3`.
+//! Native support for OTP's `io` formatting and io_server protocol.
 //!
-//! Phoenix logging, OTP crash reports, and ordinary `io:format/2` debugging
-//! all route through these. v0.5 Phase 1 (plan: erly-first I/O primitives)
-//! retires the in-tree control-sequence interpreter subset that lived here
-//! through v0.4 and delegates to [`erly_io_lib::format`] -- the complete,
-//! oracle-tested OTP port. DREAM keeps only the thin BIF-side surface:
-//! extract the format string from a Term (charlist / binary / atom rejection),
-//! flatten the args list, convert each arg to `erly_etf::Term`, hand the pair
-//! to erly, and write the rendered output to the chosen device.
+//! Formatting is delegated to `erly-io-lib`. This module validates BEAM terms,
+//! maps formatting errors to OTP exceptions, applies the device encoding, and
+//! routes the result:
 //!
-//! ## OTP behaviour matched (at the BIF boundary)
+//! - default output follows the caller's group leader;
+//! - pid and registered io_servers receive the normal function-form
+//!   `io_request`, with the caller parked until `io_reply` arrives;
+//! - DREAM's host stdout/stderr sinks write directly, avoiding a request loop
+//!   inside the no-TTY server;
+//! - raw `prim_file` handles write through the file substrate.
 //!
-//! - Arg-count mismatch -> `error:badarg`. OTP raises `badarg` from
-//!   `io_lib_format:collect_cc/2` when a control char has no argument, and
-//!   the calling `io:format/2` surfaces it. erly-io-lib reports the same
-//!   conditions as typed `IoLibError` variants; this module maps every
-//!   variant onto `badarg` for OTP fidelity at the BIF boundary.
-//! - Format must be a string (char-code list) or binary. A bare atom Format
-//!   is the deprecated `io:format(atom)` form; OTP treats a non-list/binary
-//!   Format as `badarg` in `io_lib:format/2`, so we do too.
-//! - `standard_error` (atom or `{standard_error, _}` tagged tuple form)
-//!   routes to stderr; everything else collapses to stdout under the
-//!   fast-path, UNLESS a custom group leader is set on the caller.
+//! The same request/reply machinery backs input, options, and remote group
+//! leaders. Format strings must be lists or binaries, and missing arguments or
+//! malformed terms raise `badarg` as they do on OTP.
 //!
-//! ## Group-leader routing (v0.6)
-//!
-//! OTP's `io:format/1,2` delegates to `default_output()` which is
-//! `group_leader()` -- every process has a GL that owns its I/O.
-//! `io:format/3` with `standard_io` as the device is an alias for GL too
-//! (per `lib/stdlib/src/io.erl::request/3`: `standard_io -> group_leader()`).
-//!
-//! DREAM now routes based on GL:
-//!
-//! - **Fast path** (GL is `None` / self, or the named atoms `standard_io` /
-//!   `user` with no explicit GL set): write directly to host stdout, matching
-//!   v0.5 behaviour. This covers every process that has never called
-//!   `erlang:group_leader/2`.
-//!
-//! - **Custom GL path**: when a process has an explicit group leader that is
-//!   a different live process, DREAM sends the formatted output as an
-//!   `{io_request, From, From, {put_chars, unicode, Chars}}` message to that
-//!   process's mailbox (best-effort, no round-trip wait). The `From` field
-//!   carries the caller's own pid so the GL can reply -- DREAM does not block
-//!   waiting for `{io_reply, ...}` here. This is a known divergence: OTP's
-//!   `execute_request` blocks until the GL replies; the synchronous
-//!   round-trip is deferred until a consumer (eunit per-test capture, or a
-//!   custom logger handler) surfaces the need. When it does, the BIF will
-//!   need to trap (return `NativeOutcome::Trap(future)`) and that future awaits
-//!   the reply. Tracked in the backlog as "io:format synchronous GL
-//!   round-trip".
-//!
-//! OTP source of truth: `lib/stdlib/src/io.erl` `format/1,2,3` /
-//! `default_output/0` / `request/3` / `execute_request/3`;
-//! `lib/stdlib/src/io_lib_format.erl` (the interpreter, now in erly-io-lib);
-//! `lib/stdlib/src/io_lib_pretty.erl` for `~p`.
+//! Behavior is checked against `lib/stdlib/src/io.erl`,
+//! `io_lib_format.erl`, and `io_lib_pretty.erl` from the pinned OTP release.
 
 use std::io::Write as _;
 use std::pin::Pin;
@@ -127,7 +90,7 @@ fn classify_device(device: &Term) -> Device {
     if let ReprView::Atom(a) = device.view() {
         match a.atom().as_str() {
             "standard_error" => return Device::Stderr,
-            // DREAM-private sentinels: `dreamvm_user_io`'s headless io_server
+            // DREAM-private sentinels: the no-TTY `dreamvm_user_io` server
             // uses these as its host sink so its own `io:put_chars` writes the
             // already-down-coded bytes straight to fd 1 / fd 2 without
             // re-entering the `standard_io` -> group_leader resolution (which
@@ -186,15 +149,15 @@ fn resolve_gl_device(caller: &Pid, table: &ProcessTable) -> Device {
 /// device to `group_leader()` and send the `{io_request, _, _, {setopts, Opts}}`
 /// to that io_server (`lib/stdlib/src/io.erl::request/3` ->
 /// `standard_io -> group_leader()`). DREAM's per-process opt store is a shim
-/// for the headless case where the group leader is the process itself (no real
+/// for the no-io_server case where the group leader is the process itself.
 /// io_server). When the caller has a *distinct, live, local* group leader -- the
 /// interactive `group.erl` io_server, or any user-installed io_server -- the
-/// request MUST reach it: that is where `expand_fun`, `echo`, `encoding`, ...
+/// request must reach it: that is where `expand_fun`, `echo`, `encoding`, ...
 /// actually live for an interactive shell.
 ///
 /// Returns `Some(gl_pid_term)` only when the group leader is a separate live
 /// local process; `None` when the GL is self, absent, dead, or remote (the
-/// per-process store fast-path then applies, preserving the headless
+/// per-process store fast-path then applies, preserving the no-TTY
 /// `getopts`-after-`setopts` round-trip).
 fn gl_io_server_target(caller: &Pid, table: &ProcessTable) -> Option<Term> {
     let caller_erl = caller.inner();
@@ -1377,28 +1340,11 @@ pub fn bif_io_fwrite_3(
 // io:put_chars -- write IoData to a device (without format-string parsing).
 // ---------------------------------------------------------------------------
 //
-// OTP's `io:put_chars/{1,2}` (`lib/stdlib/src/io.erl::put_chars/_`) routes
-// through `request(Io, {put_chars, Encoding, Chars})` -- a message-passing
-// round-trip with the io_server registered as `standard_io` / `standard_error`
-// / a user-supplied pid. DREAM has no io_server at v0.5: `whereis(standard_io)`
-// and `whereis(standard_error)` both return `undefined`, so OTP's `io:request`
-// returns `{error, arguments}` and OTP raises `badarg`. The
-// `io:put_chars(standard_error, "Failed to write log message to stdout, trying
-// stderr\n")` fallback in `logger_std_h` then ALSO raises badarg, which crashes
-// the handler -- and a kernel-removed handler shuts down `logger_std_h`'s
-// `?LOGGER_TABLE` indirectly (via cascade on `logger_server`), making every
-// subsequent `logger_config:get/2` raise badarg too. The whole boot-tree
-// unwinds.
-//
-// Intercept `io:put_chars/{1,2}` and write directly to the host's stdout /
-// stderr. Matches the existing `io:format` shim's stance: DREAM is
-// single-tenant at v0.5, the io_server protocol is not yet wired, so the
-// shim's "write to host stdio" stands in for the round-trip.
-//
-// Trigger for a real implementation: a Phase 5+ consumer that genuinely
-// relies on `io:get_chars` / `io:get_line` / interactive io-server semantics
-// -- none on the v0.5 critical path; the headless daemon never reads from
-// standard_io and never needs an io_server reply.
+// OTP's `io:put_chars/{1,2}` routes through
+// `request(Io, {put_chars, Encoding, Chars})`. DREAM follows that protocol for
+// pid and registered io_server destinations. The default host stdout/stderr
+// sinks use direct native writes so the no-TTY server can emit bytes without
+// routing its own request back to itself.
 
 /// Render an IoData term (binary, charlist, or nested iolist) to bytes.
 ///
@@ -1897,12 +1843,11 @@ fn build_getopts_reply(caller: &Pid, table: &mut ProcessTable) -> Term {
 }
 
 /// The OTP-default getopts key set, matching `group.erl::getopts/1` for a
-/// `-noshell` io_server whose driver is not a terminal (DREAM is always
-/// headless).
+/// `-noshell` io_server whose driver is not a terminal.
 ///
 /// C BEAM's `getopts/1` builds, in order, `[{expand_fun,Exp}, {echo,Echo},
 /// {line_history,LineHist}, {log,Log}, {binary,Bin}, {encoding,Uni},
-/// {terminal,T} | maps:to_list(Terminal)]`. For the headless non-tty noshell
+/// {terminal,T} | maps:to_list(Terminal)]`. For the non-TTY noshell
 /// case: `echo` = `not Dumb` (noshell is dumb, so `false`); `line_history`
 /// (`save_history`) = `false`; and `get_terminal_state/1` returns
 /// `#{stdin=>false, stdout=>false, stderr=>false}`, so `{terminal,
@@ -2038,10 +1983,9 @@ fn atom_index(name: &str) -> AtomIndex {
 // `{io_reply, ReplyAs, Data}`. Data is a string charlist, binary, `eof`, or
 // `{error, Reason}`. DREAM returns the reply as-is (no conversion).
 //
-// For the fast path (GL == self / no GL set): DREAM is headless; there is
-// no stdin to read from. Return `eof` immediately, matching the behaviour
-// of OTP's noshell group (`lib/kernel/src/group.erl` dumb/3 state) and the
-// `dreamvm_user_io` shim.
+// With no distinct group leader there is no input route, so return `eof`.
+// This matches OTP's noshell group (`lib/kernel/src/group.erl` dumb/3 state)
+// and the `dreamvm_user_io` no-TTY server.
 //
 // For a live local GL: send `{io_request, From, ReplyAs, Request}` and
 // trap via `IoReplyPassthrough`. The GL (dreamvm_user_io or a custom
@@ -2066,7 +2010,7 @@ fn atom_index(name: &str) -> AtomIndex {
 /// io_request to the caller's group leader and trap-wait for the reply.
 ///
 /// Returns:
-///   - `NativeOutcome::Return(eof)` if there is no custom GL (headless fast path),
+///   - `NativeOutcome::Return(eof)` if there is no custom group leader,
 ///     or the GL is remote on a non-distributed node (can never reply).
 ///   - `NativeOutcome::Trap(future)` if the GL is a live local process OR a remote
 ///     io-server reachable over distribution. The future resolves with the
@@ -2084,10 +2028,10 @@ fn send_input_request(
 ) -> Result<NativeOutcome, Exception> {
     let device = resolve_gl_device(caller, table);
     match device {
-        // No custom GL -> headless: eof immediately.
+        // No custom group leader: there is no input route, so return eof.
         // PrimFileFd is never produced by resolve_gl_device (only by
         // classify_device for explicit device args), so it is treated as
-        // the headless fast path here.
+        // the no-input fast path here.
         Device::Stdout | Device::Stderr | Device::PrimFileFd(_) => {
             Ok(NativeOutcome::Return(term_atom("eof")))
         }
@@ -2358,14 +2302,11 @@ pub fn bif_io_get_chars_3(
 // OTP source: `lib/stdlib/src/io.erl::rows/0,1` and `columns/0,1`.
 // In OTP, these send `{get_geometry, rows|columns}` to the group leader and
 // return `{ok, N}` when the io_server is a real terminal, or `{error, enotsup}`
-// otherwise. In DREAM's headless single-tenant posture there is no TTY-backed
-// io_server; `{error, enotsup}` is the honest answer -- identical to what
-// C BEAM returns on a non-tty (redirected) stdout. `observer_cli:check_auto_row/0`
-// matches `{error, _}` and falls back to a fixed row count, so this is
-// the correct compat value.
-//
-// The device argument in the arity-1 forms is accepted but ignored:
-// DREAM has no TTY server to dispatch to regardless of the device.
+// otherwise. These native fallbacks currently return `{error, enotsup}` and
+// ignore the arity-1 device. That is correct for no-TTY servers, but an
+// interactive group leader may have geometry. Keep the limitation explicit
+// until these calls route through the io_server protocol or defer to OTP's
+// `io` module.
 //
 // OTP type specs:
 //   rows()  -> {ok, pos_integer()} | {error, enotsup}.
@@ -2381,17 +2322,17 @@ fn enotsup_tuple() -> Term {
     Term::tuple(vec![error, enotsup])
 }
 
-/// `io:rows/0` -- return `{error, enotsup}` (headless / non-tty DREAM node).
+/// `io:rows/0` -- return `{error, enotsup}` from the native fallback.
 ///
 /// OTP source: `lib/stdlib/src/io.erl::rows/0` -- sends `{get_geometry, rows}`
 /// to the group leader and returns `{ok, N}` for a real tty, `{error, enotsup}`
-/// otherwise. DREAM has no tty io_server, so this always returns `{error, enotsup}`.
+/// otherwise. Interactive group-leader routing is not implemented here yet.
 #[dreamvm_bif_macro::bif(module = "io", name = "rows", arity = 0, cost = 1)]
 pub fn bif_io_rows_0() -> Result<Term, Exception> {
     Ok(enotsup_tuple())
 }
 
-/// `io:rows/1` -- return `{error, enotsup}` for any device (headless DREAM).
+/// `io:rows/1` -- return `{error, enotsup}` for any device.
 ///
 /// OTP source: `lib/stdlib/src/io.erl::rows/1`.
 #[dreamvm_bif_macro::bif(module = "io", name = "rows", arity = 1, cost = 1)]
@@ -2399,7 +2340,7 @@ pub fn bif_io_rows_1(_device: Term) -> Result<Term, Exception> {
     Ok(enotsup_tuple())
 }
 
-/// `io:columns/0` -- return `{error, enotsup}` (headless / non-tty DREAM node).
+/// `io:columns/0` -- return `{error, enotsup}` from the native fallback.
 ///
 /// OTP source: `lib/stdlib/src/io.erl::columns/0`.
 #[dreamvm_bif_macro::bif(module = "io", name = "columns", arity = 0, cost = 1)]
@@ -2407,7 +2348,7 @@ pub fn bif_io_columns_0() -> Result<Term, Exception> {
     Ok(enotsup_tuple())
 }
 
-/// `io:columns/1` -- return `{error, enotsup}` for any device (headless DREAM).
+/// `io:columns/1` -- return `{error, enotsup}` for any device.
 ///
 /// OTP source: `lib/stdlib/src/io.erl::columns/1`.
 #[dreamvm_bif_macro::bif(module = "io", name = "columns", arity = 1, cost = 1)]
@@ -3329,10 +3270,11 @@ mod phase4_iter_tests {
     }
 
     // -----------------------------------------------------------------------
-    // io:rows/0 and io:columns/0 (B1: headless stub)
+    // io:rows/0 and io:columns/0 native fallback
     // -----------------------------------------------------------------------
     //
-    // In DREAM's headless posture these always return `{error, enotsup}`.
+    // These currently return `{error, enotsup}` without consulting an
+    // interactive group leader.
     // OTP source: `lib/stdlib/src/io.erl::rows/0`, `columns/0`.
 
     #[test]
@@ -4181,9 +4123,9 @@ mod gl_routing_tests {
 // io:get_line / io:get_chars tests
 // ---------------------------------------------------------------------------
 //
-// Phase C: verify that get_line/1,2 and get_chars/2,3 behave correctly
-// when the caller's group leader is dreamvm_user_io (which always replies
-// `eof` for input requests -- matching the noshell headless posture).
+// Verify that get_line/1,2 and get_chars/2,3 behave correctly when the caller's
+// group leader is dreamvm_user_io, which replies `eof` because it has no input
+// device.
 //
 // OTP source:
 //   lib/stdlib/src/io.erl::get_line/{1,2}, get_chars/{2,3}
@@ -4241,11 +4183,11 @@ mod get_line_get_chars_tests {
         true
     }
 
-    // --- get_line fast path (no GL set -> headless) --------------------------
+    // --- get_line with no group leader ---------------------------------------
 
     #[test]
     fn get_line_1_no_gl_returns_eof() {
-        // Fast path: no GL set (GL == self). DREAM is headless -> eof.
+        // No distinct GL means no input route, so return eof.
         // OTP: noshell group returns eof after buffer exhausted.
         let (mut table, caller) = make_table_with_caller();
         let r = bif_io_get_line_1_inner(&caller, atom("prompt"), &mut table).unwrap();

@@ -497,8 +497,8 @@ pub struct InitArgs {
     /// `-extra` flag was present. Returned as-is by
     /// `init:get_plain_arguments/0`.
     pub plain_arguments: Vec<String>,
-    /// Boot DREAM as an interactive Erlang shell (Phase 2 of the interactive
-    /// shell path -- see `docs/design/interactive-erl-shell.md`).
+    /// Select the interactive Erlang shell path documented in
+    /// `docs/design/interactive-erl-shell.md`.
     ///
     /// When `false` (the default), DREAM injects `-user dreamvm_user_io` so
     /// OTP's `user_sup:check_flags/3` registers the lightweight DREAM
@@ -511,7 +511,7 @@ pub struct InitArgs {
     /// Set from the CLI by `dreamvm-cli erl` and by the `daemon --shell` flag.
     /// Not a `-flag` value in `flags`: there is no `-interactive_shell` token
     /// in OTP; this is DREAM's substrate switch for choosing between the
-    /// headless and interactive `user`-process arms.
+    /// non-interactive and interactive `user`-process arms.
     pub interactive_shell: bool,
 }
 
@@ -4896,7 +4896,7 @@ fn init_get_arguments_answer(root: Option<&str>, init_args: Option<&InitArgs>) -
     // `user_sup:init/1` actually runs `check_flags`) tripped exactly this; the
     // lazy-load `erl -noshell` path was unaffected because it skips
     // `user_sup` and installs `dreamvm_user_io` directly. Appending the
-    // synthetic entry last makes `dreamvm_user_io` (the headless latin1
+    // synthetic entry last makes `dreamvm_user_io` (the no-TTY latin1
     // standard_io server) win the fold over the shell-suppressors, so every
     // `-noshell`/non-interactive boot routes output through the same latin1
     // server -- matching C BEAM. See the
@@ -16416,46 +16416,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         })
     }
 
-    /// Intercept `standard_error:start_link/0` -- return `ignore` so
-    /// `kernel_sup` removes the temporary child cleanly instead of letting
-    /// the supervisor_bridge crash cascade.
-    ///
-    /// ## Why `ignore` here, not in `standard_error.erl`
-    ///
-    /// OTP's `standard_error:init/1` does `case (catch start()) of ...` where
-    /// `start/0` returns a pid immediately (it just `spawn`s the server loop).
-    /// So the `catch` always sees a pid -- `init/1` returns `{ok, Pid, Pid}`
-    /// unconditionally.  The server loop then calls `prim_tty:load/0`, which
-    /// calls `erlang:load_nif/2`.  DREAM has no NIF runtime, so `load_nif/2`
-    /// raises `error:undefined`.  The spawned server crashes; the EXIT signal
-    /// reaches the supervisor_bridge (linked to the server); the bridge logs
-    /// `gen_server:terminate` and crashes; `kernel_sup` logs
-    /// `child_terminated`.  The log flood blindfolds substrate work.
-    ///
-    /// OTP's `kernel.erl` has NO gate for `standard_error` on `-nouser`
-    /// or `-noshell` -- it always starts the child.  That works in OTP
-    /// because the `prim_tty` NIF actually loads.  In DREAM's headless
-    /// mode, the child cannot boot, and returning `ignore` from
-    /// `start_link/0` is the correct BEAM signal: `supervisor_bridge`
-    /// converts `ignore` to a normal shutdown, and `kernel_sup`'s
-    /// `temporary` restart strategy removes the child without error.
-    ///
-    /// DREAM already routes all I/O through its own native Rust stderr
-    /// surface (`dreamvm-bif-erlang::io_format`), so `standard_error`
-    /// being absent does not break anything in the boot path.
-    ///
-    /// OTP reference: `lib/kernel/src/standard_error.erl` `start_link/0`
-    /// and `init/1`; `lib/stdlib/src/supervisor_bridge.erl` `init/1`
-    /// (the `ignore` -> normal-shutdown arm); `lib/kernel/src/kernel.erl`
-    /// child spec (`restart => temporary`).
-    ///
-    /// ## Remove when
-    ///
-    /// Either (a) DREAM ships a native `prim_tty` NIF or equivalent TTY
-    /// surface so `standard_error:server/0` can boot, OR (b) OTP gates the
-    /// `standard_error` child spec on `-nouser` / `-noshell` in
-    /// `kernel.erl` so the cascade never starts in headless mode (file
-    /// an OTP issue if this remains a real-world pain point).
     /// Intercept `application_controller:get_env/2,3` -- return `undefined`
     /// (for /2) or `Default` (for /3) when `ac_tab` does not exist.
     ///
@@ -16694,6 +16654,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         dreamvm_logging::backend::set_format_depth(depth);
     }
 
+    /// DREAM installs `dreamvm_user_io` as `standard_error` before kernel boot,
+    /// so OTP's `standard_error` child would be redundant. Returning `ignore`
+    /// lets `kernel_sup` discard that temporary child normally. Interactive
+    /// launchers replace the `user` side with the real
+    /// `user_drv`/`group`/`prim_tty` stack; stderr keeps its dedicated host
+    /// sink.
     fn try_intercept_standard_error(
         &mut self,
         module_name: &str,
@@ -29935,7 +29901,7 @@ mod tests {
         assert!(
             get_arguments_contains_key(answer, "user"),
             "init:get_arguments/0 must keep the synthesised {{user, [\"dreamvm_user_io\"]}} \
-             entry when interactive_shell is off (the default headless boot)"
+             entry when interactive_shell is off (the non-interactive default)"
         );
     }
 

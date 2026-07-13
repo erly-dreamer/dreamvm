@@ -897,12 +897,12 @@ fn compat_flag_support(tok: &str) -> Option<CompatFlagSupport> {
         //
         // `-detached` (erlexec.c -- run the VM in the background, detached from
         // the controlling terminal, injecting `-noshell -noinput`). DREAM owns
-        // its own process lifecycle and already honours the headless intent via
+        // its own process lifecycle and already honours the no-shell intent via
         // `erl_shim_wants_shell` (the `-detached` arm forces no-shell/no-input).
         // The peer-node default-distribution path spawns the child with
         // `-detached -peer_detached`; the origin manages the spawn_executable
         // port and the child connects back over Erlang distribution, so faithful
-        // behaviour is to accept the flag and run headless, not to refuse it.
+        // behaviour is to accept the flag and run without a shell or input.
         | "-smp" | "-smpenable" | "-smpauto" | "-nohup" | "-no_epmd"
         | "-detached" => Passthrough,
 
@@ -2664,18 +2664,10 @@ async fn run_node(
         native_dist_owns,
     )?;
 
-    // Bring up the headless kernel IO process tree (`standard_error` + `user`)
-    // before any `-s`/`-run`/`-eval` dispatch. OTP's real `standard_error`
-    // kernel_sup child drives the `prim_tty` NIF stack, which DREAM does not
-    // load, so its `restart => temporary` child dies during boot and
-    // `whereis(standard_error)` stays `undefined`. Compat tools read it before
-    // writing: `erl_compile:compile_cmdline1/1` (the `erlc` worker) does
-    // `group_leader(whereis(standard_error), self())`, which raises `badarg`
-    // when the name is unbound -- failing the compile before any `.beam` is
-    // written. Registering a faithful headless io_server under that name (and
-    // `user`, when no real one exists) closes the gap for erlc/escript/Elixir
-    // IO. Idempotent: each name is `whereis`-guarded, so a prior real
-    // registration (e.g. an interactive `user_drv` that took `user`) wins.
+    // Install the kernel I/O names before any `-s`/`-run`/`-eval` dispatch.
+    // `standard_error` always gets a host-backed io_server. `user` gets the
+    // no-TTY server unless an interactive or custom user process already owns
+    // it. Each registration is guarded, so this is safe after a boot script.
     register_kernel_io_processes(&mut scheduler)?;
 
     // Mark the VM ready for traffic: /readyz now returns 200. Called after
@@ -3906,7 +3898,7 @@ fn erl_flags_has_eval_or_run(tokens: &[String]) -> bool {
 /// True when the flag stream installs a custom `-user <Mod>` process (before
 /// `-extra`; post-`-extra` tokens are plain args, not flags). OTP's `peer`
 /// self-spawn re-execs the emulator with `-user peer`, and the Elixir family
-/// passes `-user elixir`; a custom user replaces DREAM's default headless
+/// passes `-user elixir`; a custom user replaces DREAM's default non-interactive
 /// `dreamvm_user_io`. Used by the OTP-tool launcher to suppress `$HOME/.erlang`
 /// evaluation on those launchers -- peer children and custom-user launchers
 /// keep the historical no-erlangrc / unconditional-`started` behaviour.
@@ -5593,7 +5585,7 @@ fn configure_vm_flags(
     } else {
         dreamvm_resources::vm_settings::StdioEncoding::Latin1
     });
-    // (2) The headless `dreamvm_user_io` io_server (the `-noshell` standard_io /
+    // (2) The no-TTY `dreamvm_user_io` server (the `-noshell` standard_io /
     //     standard_error / user server) reads its default encoding from this
     //     persistent_term at start -- the same Rust->Erlang boot seam the loader
     //     config uses (`seed_prim_loader_config`). `latin1`/`unicode` atoms.
@@ -5637,7 +5629,7 @@ fn host_locale_codeset_is_utf8() -> bool {
 }
 
 /// Seed `persistent_term:put({dreamvm_user_io, encoding}, latin1 | unicode)` so
-/// the headless `dreamvm_user_io` io_server picks the boot-resolved locale
+/// the no-TTY `dreamvm_user_io` server picks the boot-resolved locale
 /// default for its `?DEFAULT_OPTS` `{encoding, _}` entry at `start/0`. Mirrors
 /// [`seed_prim_loader_config`]'s Rust->Erlang boot seam; the io_server reads it
 /// with `persistent_term:get({dreamvm_user_io, encoding}, latin1)`, so an unset
@@ -6406,7 +6398,7 @@ fn distributed_app_names(env_tuples: &[EnvTuple]) -> Vec<String> {
         .collect()
 }
 
-/// Register the headless kernel IO process tree (`standard_error` + `user`).
+/// Register the kernel I/O processes used before user startup.
 ///
 /// Dispatches `dreamvm_user_io:ensure_kernel_io/0` through the boot executor.
 /// That function spawns + registers a lightweight io_server under
@@ -6420,21 +6412,11 @@ fn distributed_app_names(env_tuples: &[EnvTuple]) -> Vec<String> {
 ///
 /// # Why this exists
 ///
-/// OTP brings `standard_error` up as an unconditional `kernel_sup` child
-/// (`{standard_error, start_link, []}`, `lib/kernel/src/kernel.erl`), backed by
-/// `standard_error:server/0` -> `prim_tty:init(#{output => cooked, ofd =>
-/// stderr})` (`lib/kernel/src/standard_error.erl`). DREAM does not load the
-/// `prim_tty_nif.so` NIF library, so OTP's `standard_error:start/0` raises
-/// inside `prim_tty:init/1`; its `restart => temporary` child dies and the
-/// `standard_error` name is never bound. Any compat tool that reads
-/// `whereis(standard_error)` -- `erl_compile:compile_cmdline1/1` (erlc),
-/// `escript`, Elixir's IO setup -- then trips a `badarg` (e.g.
-/// `group_leader(undefined, self())`) before producing output.
-///
-/// This is the faithful headless subset of the kernel IO tree (ADR 0012's
-/// "consume OTP `.beam` where possible" yields to the NIF gap here): the full
-/// `prim_tty`-backed `standard_error`/`user_drv` stack is a documented
-/// follow-up; the registered names + io_server protocol shapes match OTP.
+/// Non-interactive launch modes still need live `user` and `standard_error`
+/// names because tools such as `erlc`, `escript`, and Elixir's I/O setup route
+/// ordinary io_server requests through them. `dreamvm_user_io` supplies that
+/// no-TTY protocol. Interactive launch modes start OTP's full
+/// `user_drv`/`group` stack over DREAM's native `prim_tty` implementation.
 fn register_kernel_io_processes(scheduler: &mut Scheduler) -> Result<(), DaemonError> {
     use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
     use dreamvm_sched::BootExecutor;
@@ -6443,11 +6425,12 @@ fn register_kernel_io_processes(scheduler: &mut Scheduler) -> Result<(), DaemonE
     // OTP's `-user <Mod>` boot flag selects the user-process module:
     // `user_sup:check_flags/3` maps `{user, [User]}` -> `{list_to_atom(User),
     // start, []}` and `start_user/3` does `apply(Mod, start, [])`
-    // (lib/kernel/src/user_sup.erl). The headline case is `peer:start/0` --
+    // (lib/kernel/src/user_sup.erl). A common case is `peer:start/0`:
     // `peer:start(#{connection => standard_io})` re-execs this binary with
     // `-user peer` so the child's `user` process is peer's stdio control
     // io_server (it reads the fd0 control stream and writes `{started, node()}`
-    // back to the origin). DREAM's default headless `user` is `dreamvm_user_io`;
+    // back to the origin). DREAM's default non-interactive `user` is
+    // `dreamvm_user_io`;
     // honour a custom, loadable `-user <Mod>` by yielding the `user` slot to it.
     //
     // `init_args().get("user")` is `Some([["peer"]])` for `-user peer` and
@@ -6627,7 +6610,7 @@ fn spawn_custom_user_process_concurrent(
 
 /// Read the custom `-user <Mod>` flag (non-default) from the scheduler's init
 /// args, if present. `None` for a default boot or an explicit
-/// `-user dreamvm_user_io` (both stay on the built-in headless `user` path).
+/// `-user dreamvm_user_io` (both stay on the built-in non-interactive path).
 fn custom_user_mod(scheduler: &Scheduler) -> Option<String> {
     scheduler
         .init_args()
@@ -11152,7 +11135,7 @@ mod tests {
         );
     }
 
-    // The standard_io / standard_error default encoding the headless
+    // The standard_io / standard_error default encoding the no-TTY
     // `dreamvm_user_io` io_server reads at start must be seeded into
     // `persistent_term:put({dreamvm_user_io, encoding}, latin1 | unicode)` from
     // the boot-resolved host locale codeset. `unicode=true` installs `unicode`;
@@ -12503,7 +12486,7 @@ mod tests {
     // of `docs/design/interactive-erl-shell.md`.
 
     /// `--shell` off (the default): `InitArgs::interactive_shell` is false,
-    /// preserving the v0.5 headless `-user dreamvm_user_io` injection.
+    /// selecting the default no-TTY `dreamvm_user_io` process.
     #[test]
     fn configure_init_args_interactive_shell_off_by_default() {
         let args = bare_daemon_args();
@@ -12514,7 +12497,7 @@ mod tests {
 
         assert!(
             !sched.init_args().interactive_shell,
-            "InitArgs::interactive_shell must default to false (headless boot)"
+            "InitArgs::interactive_shell must default to false"
         );
     }
 
@@ -12618,7 +12601,7 @@ mod tests {
     /// `dream erl` computes its shell flag from `erl_shim_wants_shell` so the
     /// `Command::Erl` arm in main.rs no longer hardcodes `shell = true`. Bare
     /// `dream erl` keeps the REPL on; `dream erl -noshell ...` defers to the
-    /// flag-derived decision (off) so the headless latin1 std_io server is
+    /// flag-derived decision (off) so the no-TTY latin1 stdio server is
     /// installed instead of the interactive UTF-8 `user_drv`. Guards the
     /// `-noshell` ~ts down-code fix without an OTP install.
     #[test]
@@ -12749,7 +12732,8 @@ mod tests {
         ])));
     }
 
-    /// The Elixir-family invocations stay headless: `elixir` always injects
+    /// The Elixir-family invocations run without the Erlang shell: `elixir`
+    /// injects
     /// `-noshell`, and `iex` adds `-user elixir` on top.
     #[test]
     fn erl_shim_elixir_and_iex_invocations_disable_shell() {
@@ -12938,7 +12922,7 @@ mod tests {
 
     /// `-detached` is a recognised passthrough flag: erlexec runs the VM in the
     /// background detached from the terminal and injects `-noshell -noinput`.
-    /// DREAM owns its own process lifecycle and honours the headless intent via
+    /// DREAM owns its own process lifecycle and honours the no-shell intent via
     /// `erl_shim_wants_shell` (`-detached` forces no-shell/no-input), so the
     /// faithful response is to accept it, not refuse it. The peer-node
     /// default-distribution path spawns the child with `-detached -peer_detached`.
@@ -12950,7 +12934,7 @@ mod tests {
         // -noshell -noinput; user_sup's keymember(detached, ...) gate).
         assert!(
             !erl_shim_wants_shell(&flags(&["-detached"])),
-            "-detached must run headless (no shell/input)"
+            "-detached must run without a shell or input"
         );
     }
 

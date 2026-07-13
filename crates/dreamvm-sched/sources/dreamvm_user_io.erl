@@ -1,22 +1,12 @@
-%% Minimal io_server registered as `user` (and `standard_error`) for DREAM
-%% nodes.
+%% Minimal io_server used by DREAM's non-interactive launch modes.
 %%
-%% OTP's full `user_drv` + `group` stack is a TTY controller that manages
-%% readline editing, history, job control, and terminal geometry, and a
-%% separate `standard_error` server (`lib/kernel/src/standard_error.erl`)
-%% drives `prim_tty` with `ofd => stderr`. DREAM is headless and does not
-%% load `prim_tty_nif.so`, so neither of those NIF-backed servers comes up:
-%% OTP's `standard_error:start/0` raises inside `prim_tty:init/1`, its
-%% `restart => temporary` kernel_sup child dies, and `whereis(standard_error)`
-%% stays `undefined`. That breaks every compat tool that touches stderr before
-%% writing output -- notably `erl_compile:compile_cmdline1/1` (the `erlc`
-%% worker), which does `StdError = whereis(standard_error), group_leader(
-%% StdError, self())`: with `StdError =:= undefined`, `group_leader/2` raises
-%% `badarg` before any `.beam` is written.
+%% Interactive `dream erl` and `dream iex` use OTP's `user_drv` + `group`
+%% stack over DREAM's native `prim_tty` implementation. `-noshell`, `-noinput`,
+%% and other no-TTY modes instead register this server as `user` and
+%% `standard_error`. Compat tools can then use the ordinary io_server protocol
+%% without requiring a controlling terminal.
 %%
-%% This module is the faithful headless subset: a single io_server loop that
-%% can be registered under either name. What it needs to speak is the io_server
-%% protocol -- specifically:
+%% The supported requests are:
 %%
 %%   - Output: `{io_request, From, ReplyAs, {put_chars, Encoding, Chars}}`
 %%             Write Chars to stdout; reply `{io_reply, ReplyAs, ok}`.
@@ -27,8 +17,8 @@
 %%   - Opts:   `{io_request, From, ReplyAs, getopts}`
 %%             Return the stored opts or OTP defaults.
 %%   - Input:  `{io_request, From, ReplyAs, {get_line | get_chars | get_until, ...}}`
-%%             DREAM is headless: reply `{io_reply, ReplyAs, eof}` for now.
-%%             Phase C of the remsh plan wires real get_line via a trap-future.
+%%             Reply `{io_reply, ReplyAs, eof}` because this server has no
+%%             input device.
 %%   - Unknown: reply `{io_reply, ReplyAs, {error, request}}`.
 %%
 %% OTP source authority:
@@ -76,9 +66,8 @@
 %% (noshell is dumb, so `false`), `line_history` (save_history) is `false`, and
 %% `get_terminal_state/1` reports a `#{stdin|stdout|stderr => false}` map that
 %% `getopts/1` flattens in (with `{terminal, maps:get(stdout, Terminal)}` ->
-%% `{terminal,false}`). DREAM is always headless, so these are the fixed reply.
-%% Earlier this list reported `echo => true` and omitted the terminal keys,
-%% diverging from C BEAM's `io:getopts()`.
+%% `{terminal,false}`). This server is only installed for that non-interactive
+%% path, so these are its fixed defaults.
 %%
 %% Order is irrelevant (callers use `proplists`/`lists:sort`); the key/value set
 %% must match.
@@ -106,26 +95,23 @@
 %% that probe once at boot and seeds the result into
 %% `persistent_term:put({dreamvm_user_io, encoding}, latin1 | unicode)`
 %% (see `dreamvm-cli`'s `seed_stdio_default_encoding`). Reading it here keeps the
-%% headless io_server's default encoding in lockstep with the Rust BIF-intercept
+%% non-interactive io_server's default encoding in lockstep with the Rust
+%% BIF-intercept
 %% fast path. An unset key (older boot path / a test harness that did not seed
 %% it) falls back to `latin1` -- the OTP value for the POSIX / no-locale case.
 default_opts() ->
     Enc = persistent_term:get({?MODULE, encoding}, latin1),
     lists:keystore(encoding, 1, ?DEFAULT_OPTS, {encoding, Enc}).
 
-%% --- boot entry: register the headless kernel IO tree ----------------------
+%% --- boot entry: register the non-interactive kernel I/O tree ---------------
 %%
 %% Idempotent bring-up of the two named IO servers a `-noinput`/`-noshell`
 %% compat boot needs:
 %%
-%%   * `standard_error` -- always registered if absent. OTP's real
-%%     `standard_error` kernel_sup child (`restart => temporary`) dies on
-%%     DREAM because it drives the `prim_tty` NIF stack, leaving the name
-%%     unbound. Compat tools (`erlc`, `escript`, Elixir's IO) read
-%%     `whereis(standard_error)` and route errors there, so it MUST exist.
+%%   * `standard_error` -- always registered if absent. Compat tools (`erlc`,
+%%     `escript`, Elixir's IO) resolve this name even without a terminal.
 %%   * `user` -- registered only if absent, so a later/real `user` (e.g. an
-%%     interactive `user_drv`) wins. A bare daemon boot has none, so the
-%%     headless server fills the slot.
+%%     interactive `user_drv`) wins. A non-interactive boot uses this server.
 %%
 %% Each `whereis/1` guard makes a double call (e.g. AC re-running kernel boot,
 %% or a `.boot` script that did register `user`) a no-op rather than a
@@ -268,22 +254,17 @@ start_standard_error_link() ->
 %%   * a real interactive shell request on a non-tty -> falls back to the
 %%     `old` shell and answers `ok` (it would actually start a tty shell).
 %%
-%% DREAM is headless and installs `dreamvm_user_io` as `user` instead of the
-%% full `user_drv`/`group`/`prim_tty` tty stack, so `whereis(user_drv)` is
-%% `undefined` and `gen_statem:call(user_drv, ...)` exits `noproc`. That
-%% crashes every caller of `shell:start_interactive/1` -- notably
-%% `etop:start/1`, which does `shell:start_interactive({noshell, raw})` and
-%% expects `{error, _}` (not a crash) to fall back to its non-raw text report
-%% (lib/observer/src/etop.erl:237).
+%% In a no-TTY launch this module replaces the full stack, so it also installs
+%% a small `user_drv` responder. Without one, `gen_statem:call(user_drv, ...)`
+%% exits `noproc`; `etop:start/1`, for example, expects its
+%% `{noshell, raw}` probe to return `{error, _}` and then selects text output.
 %%
 %% This responder is the tractable, BEAM-faithful subset: a process registered
 %% as `user_drv` that speaks the `gen:call/3` wire protocol for the
 %% `{start_shell, Args}` request and replies with OTP's exact value for the
-%% headless case, computed with the same `prim_tty:isatty/1` primitive OTP's
+%% non-TTY case, computed with the same `prim_tty:isatty/1` primitive OTP's
 %% own `server` clause uses. It does NOT bring up a tty / line editor / job
-%% control -- that full `user_drv` gen_statem + `prim_tty` interactive stack is
-%% a separate, deep effort. Here we only answer the raw-mode probe so the
-%% common `{noshell, raw|cooked}` callers (etop and friends) stop crashing.
+%% control. Interactive launch modes use the full stack instead.
 %%
 %% Wire protocol (`lib/stdlib/src/gen.erl::do_call/4`, the `infinity` path that
 %% `gen_statem:call/2` uses by default): the caller monitors this process and
@@ -345,7 +326,7 @@ init_sink_loop() ->
     init_sink_loop().
 
 %% `ShellStarted` mirrors OTP's `#state.shell_started` field: `false` while no
-%% real shell has been started (the headless steady state -- repeated
+%% real shell has been started (the non-interactive steady state -- repeated
 %% `{noshell, _}` probes keep re-evaluating), or `true` once a real interactive
 %% shell was requested (subsequent calls answer `{error, already_started}`,
 %% matching OTP's second `server({call,_}, {start_shell,_}, _State)` clause).
@@ -356,7 +337,7 @@ user_drv_loop(ShellStarted) ->
             {Reply, NewShellStarted} = handle_start_shell(Args, ShellStarted),
             From ! {Tag, Reply},
             user_drv_loop(NewShellStarted);
-        %% Any other gen_statem:call is not modelled by the headless responder;
+        %% Any other gen_statem:call is not modelled by this responder;
         %% answer the BEAM-shaped "unsupported here" rather than letting the
         %% caller block forever on a reply that never comes.
         {'$gen_call', {From, Tag}, _Other} ->
@@ -366,7 +347,7 @@ user_drv_loop(ShellStarted) ->
             user_drv_loop(ShellStarted)
     end.
 
-%% Compute OTP's `{start_shell, Args}` reply for DREAM's headless context.
+%% Compute OTP's `{start_shell, Args}` reply for a no-TTY launch.
 %%
 %% Faithful to `user_drv:server({call,_}, {start_shell, Args}, ...)`:
 %%   - A real shell already started -> `{error, already_started}`.
@@ -403,7 +384,7 @@ handle_start_shell(Args, false) ->
             %% `not IsTTY andalso StartShell` raises `enotsup`, the catch arm
             %% sets `shell_started = old`, and then the `undefined` case in the
             %% `{Result, Reply}` match calls `init_local_shell` and replies `ok`.
-            %% Subsequent calls hit the `shell_started /= false` guard (line 465)
+            %% Subsequent calls hit the `shell_started /= false` guard
             %% and reply `{error, already_started}`.
             %%
             %% OTP authority: lib/kernel/src/user_drv.erl lines 387-464 (OTP 29.0.1).
@@ -412,7 +393,7 @@ handle_start_shell(Args, false) ->
             %% the next call returns `already_started`.
             {ok, true};
         _Other ->
-            %% A named or `{remote, Node}` shell was requested. The headless
+            %% A named or `{remote, Node}` shell was requested. This minimal
             %% responder does not implement the tty shell stack; answer enotsup.
             {{error, enotsup}, false}
     end.
@@ -475,15 +456,14 @@ loop(Opts, Device) ->
         %% -- geometry / terminal state ----------------------------------------
 
         {io_request, From, ReplyAs, {get_geometry, _What}} ->
-            %% DREAM is headless; no terminal dimensions.
+            %% This server has no terminal dimensions.
             reply(From, ReplyAs, {error, enotsup}),
             loop(Opts, Device);
 
-        %% -- input requests (headless: eof) -----------------------------------
+        %% -- input requests (no input device: eof) ----------------------------
         %%
-        %% Phase C of the remsh plan replaces these with trap-future BIFs that
-        %% await input from the remote group leader. For now, eof is the
-        %% BEAM-standard response from a noshell io_server with no stdin.
+        %% `eof` is the BEAM-standard response from a noshell io_server after
+        %% its input buffer is exhausted.
         %%
         %% OTP reference: `lib/kernel/src/group.erl` dumb/3 state: when
         %% `shell =:= noshell` the group responds to get_line with eof after the
@@ -560,15 +540,14 @@ handle_requests([_ | Rest], From, ReplyAs, Opts, Device) ->
 %% `ProcessTable::send_with_token` intercepts an `{io_reply, Ref, _}` addressed
 %% to that pid and fills the trap slot. A reply sent to the bare ref instead
 %% routes through the alias table (where the ref is not registered) and is
-%% silently dropped -- the caller's io trap never resolves and any process tree
-%% doing io:format under this server wedges (the B-CT-GL boot symptom).
+%% silently dropped, leaving the caller's I/O request waiting forever.
 reply(From, ReplyAs, Reply) ->
     try From ! {io_reply, ReplyAs, Reply} catch _:_ -> ok end,
     ok.
 
 %% Write IoData (binary, charlist, iolist) to the configured host sink.
 %%
-%% DREAM is headless: there is no real TTY driver. `Device` is one of the
+%% This no-TTY server writes through one of the
 %% DREAM-private sentinels `dreamvm_host_stdout` / `dreamvm_host_stderr`, which
 %% `classify_device` (io_format.rs) maps straight to `std::io::stdout` /
 %% `std::io::stderr`.
