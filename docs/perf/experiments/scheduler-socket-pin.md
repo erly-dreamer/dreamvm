@@ -35,7 +35,8 @@ TCP/UDP socket/listener (`dreamvm_bif_inet::any_socket_owned_by`,
 completion routing are bound to the origin scheduler's per-VM registries."
 
 **That rationale is contradicted by an in-tree corrected analysis**
-(`dreamvm-sched.md:612-651`, the M6 root-cause CORRECTION, verified against code):
+(`dreamvm-sched.md`, "Multiple schedulers and migration", and
+`run_loop/drain.rs::holds_scheduler_bound_io`, verified against code):
 
 - ONE shared `Builder::new_multi_thread()` tokio runtime; scheduler threads only
   `Handle::enter()` it (`daemon_cmd.rs:4223`). **No scheduler owns an I/O driver.**

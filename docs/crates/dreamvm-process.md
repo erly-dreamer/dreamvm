@@ -906,13 +906,14 @@ crates.
 
 Items deferred from v0.3/v0.4 that need v0.5 attention.
 
-- **Unbounded signal queue** (post-mortem D) -- **RESOLVED via M5.** The
+- **Unbounded signal queue** (post-mortem D) -- **RESOLVED.** The
   in-transit `VecDeque<Signal>` is bounded by the additive, default-OFF
   `max_signal_queue_len` cap, enforced at slot entry in `dreamvm-sched`'s
   `run_one` (a process whose signal queue reaches `N` is terminated with the
   trappable `{signal_queue_overflow, N}`). OTP places no length bound on its own
   `sig_inq`, so this is a DREAM-only correctness bound. See
-  `docs/crates/dreamvm-sched.md` "M5" and `tests/signal_queue_cap.rs`.
+  `docs/crates/dreamvm-sched.md` "Garbage collection and limits" and
+  `tests/signal_queue_cap.rs`.
 - **`pending_signal_wakeups` renamed to `pending_wakeups`** (post-mortem #6,
   resolved). C2 fix-pass reused the field for message-arrival wakeups;
   the name was misleading so it was renamed to `pending_wakeups`

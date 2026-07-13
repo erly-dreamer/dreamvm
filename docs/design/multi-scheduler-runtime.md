@@ -111,7 +111,7 @@ tokio tasks) has a real future home: **dirty schedulers**. OTP's dirty
 CPU/IO schedulers (`+SDcpu`/`+SDio`) run blocking NIFs off the normal
 schedulers. When DREAM grows a NIF ABI, dirty-scheduler work is a
 natural fit for tokio's `spawn_blocking` pool. But that is a *separate,
-later* axis (scope doc `dreamvm-sched.md` "Dirty schedulers" deferral),
+later* axis (this ADR's "Neutral" consequences),
 and folding it into the core multi-scheduler decision now would be
 exactly the "we might need this someday" abstraction the simplicity
 stewardship doc warns against. The core BEAM schedulers are dedicated

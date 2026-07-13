@@ -147,7 +147,8 @@ workloads (the R6 headline lever).
 
 ## Current state -- why stealing is OFF (the flat-+S serialization root)
 
-R1-R6 + the migration series M1-M5 all LANDED (`dreamvm-sched.md:275-575`): the
+R1-R6 + the migration series M1-M5 all LANDED (see `dreamvm-sched.md`,
+"Multiple schedulers and migration"): the
 parallel machinery works and is loom+stress proven. **But steal is forced OFF**
 (`dreamvm-sched/src/lib.rs:722,812`; daemon re-asserts `steal_on=false`,
 `daemon_cmd.rs:6987`). Reason: the per-scheduler MPSC inbox is the *delivery*

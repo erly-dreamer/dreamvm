@@ -21,7 +21,7 @@ homes:
 - **The levers (analysis + path-to-parity):** the owner crate docs --
   `docs/crates/dreamvm-interp.md` ("Gate-2 dispatch performance"),
   `docs/crates/dreamvm-jit-cranelift.md` ("Current state -> Gate-2"),
-  `docs/crates/dreamvm-sched.md` ("Gate-2 parallelism -- R6").
+  `docs/crates/dreamvm-sched.md` ("Multiple schedulers and migration").
 - **The decision:** ADR 0017 (JIT Tier 2 deferred until narrow-`Term` landed --
   a template JIT over a boxed `Term` buys only ~2x; specialization needs the
   narrow word *first*). That precondition is now MET (the `Term` flip shipped),

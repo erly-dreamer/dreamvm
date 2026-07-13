@@ -973,7 +973,7 @@ over-full scheduler pushes its tail toward its shortest sibling over the M1
 handoff (push direction), un-ignoring `fairness_producer_consumer.beam`
 (`producer_consumer_redistributes_under_push_rebalance`) GREEN -- the runtime now
 balances via both pull AND push. The scope doc
-(`docs/crates/dreamvm-sched.md`) "Cross-pool migration" entry + the
+(`docs/crates/dreamvm-sched.md`) "Multiple schedulers and migration" entry + the
 multi-scheduler deferral note update as each chunk lands.
 
 ## References
