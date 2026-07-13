@@ -19,11 +19,11 @@
 
 /// Packed `freason` flags and pre-built exception code index.
 ///
-/// Wraps a `u16` carrying the flag bits (bits [9:2]) and the pre-built
-/// exception code index (bits [14:10]) from OTP's `freason` layout.
+/// Wraps a `u16` carrying the flag bits (bits `9:2`) and the pre-built
+/// exception code index (bits `14:10`) from OTP's `freason` layout.
 /// Zero is the "plain unadorned exception" value.
 ///
-/// The two class-tag bits (`freason` bits [1:0]) are NOT stored here;
+/// The two class-tag bits (`freason` bits `1:0`) are not stored here;
 /// they are the domain of [`Class`](crate::Class).
 ///
 /// OTP source: `erts/emulator/beam/error.h` lines 46-100.
@@ -41,7 +41,7 @@ impl ExceptionFlags {
     // Exposed as a mask constant for completeness.
     // -----------------------------------------------------------------------
 
-    /// Mask for the two exception-class bits (bits [1:0]).
+    /// Mask for the two exception-class bits (bits `1:0`).
     ///
     /// OTP: `EXC_CLASSBITS` (`error.h` line 58).
     pub const CLASS_MASK: u16 = 0b11;
@@ -101,20 +101,19 @@ impl ExceptionFlags {
     // Pre-built exception code index (bits [14:10])
     // -----------------------------------------------------------------------
 
-    /// Shift to reach the pre-built exception code index in bits [14:10].
+    /// Shift to reach the pre-built exception code index in bits `14:10`.
     ///
     /// OTP: `EXC_OFFSET` (`error.h` line 94).
     pub const REASON_CODE_SHIFT: u16 = 10;
 
     /// Mask for the 5-bit pre-built exception code index.
     ///
-    /// Covers bits [14:10] (5 bits at `EXC_OFFSET = 10`). Bit 15 is reserved
+    /// Covers bits `14:10` (5 bits at `EXC_OFFSET = 10`). Bit 15 is reserved
     /// and zero per OTP (`error.h`): `EXC_INDEXBITS = ((1<<(5+10))-1) & ~((1<<10)-1)
     /// = 0x7C00`.
     ///
-    /// OTP: `EXC_BITS = 5` (`error.h` line 95); 23 codes defined (indices 0-22).
-    /// Prior to G2-main this was incorrectly set to `0xFC00` (6 bits, spanning
-    /// reserved bit 15). Corrected to `0x7C00` (5 bits, matching OTP exactly).
+    /// OTP: `EXC_BITS = 5` (`error.h` line 95); 23 codes are defined (indices
+    /// 0-22).
     pub const REASON_CODE_MASK: u16 = 0b0111_1100_0000_0000;
 
     // -----------------------------------------------------------------------
@@ -156,7 +155,7 @@ impl ExceptionFlags {
         self.0 & Self::FLAG_ARGLIST != 0
     }
 
-    /// Returns the pre-built exception code index from bits [14:10].
+    /// Returns the pre-built exception code index from bits `14:10`.
     ///
     /// Returns `0` when no pre-built code is set (generic exception).
     pub fn reason_code_index(self) -> u8 {

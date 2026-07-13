@@ -831,8 +831,9 @@ inventory::collect!(BifRegistration);
 /// work the BIF body already does.
 ///
 /// Instead, the BIF body -- which already walks every node -- reports the work
-/// it did via [`charge_extra_reductions`], and the interpreter's dispatch path
-/// drains it with [`take_extra_reductions`] *after* the body returns, charging
+/// it did via [`extra_reductions::charge_extra_reductions`], and the
+/// interpreter's dispatch path drains it with
+/// [`extra_reductions::take_extra_reductions`] after the body returns, charging
 /// it on top of the BIF's flat base cost. The count is the BIF's own traversal
 /// count (one increment per node visited), so there is no second walk.
 ///

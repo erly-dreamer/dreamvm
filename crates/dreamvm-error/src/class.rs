@@ -5,7 +5,7 @@
 /// Maps directly to BEAM's `EXTAG_*` constants in
 /// `erts/emulator/beam/error.h`:
 ///
-/// | Variant  | `freason` bits [1:0] | OTP macro     |
+/// | Variant  | `freason` bits `1:0` | OTP macro     |
 /// |----------|----------------------|---------------|
 /// | `Error`  | `0b00`               | `EXTAG_ERROR` |
 /// | `Exit`   | `0b01`               | `EXTAG_EXIT`  |
@@ -38,7 +38,7 @@ impl Class {
         }
     }
 
-    /// The `freason` class tag bits (bits [1:0]).
+    /// The `freason` class tag bits (bits `1:0`).
     ///
     /// Used by `dreamvm-interp` when packing the raw `freason` integer
     /// for a running process.
