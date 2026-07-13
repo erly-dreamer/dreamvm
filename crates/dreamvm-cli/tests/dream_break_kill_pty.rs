@@ -180,7 +180,10 @@ os.write(fd, b"k"); time.sleep(0.3)
 killed = False; steps = 0
 while steps < 60 and not killed:
     steps += 1
-    block = drain(1.5)
+    # The scheduler answers the initial process-list query asynchronously. A
+    # fixed read window races that reply under a busy full-suite run, so wait
+    # for the actual per-process prompt within the test's hard deadline.
+    block = waitfor(b"(k)ill (n)ext (r)eturn:", 10.0)
     if b"(k)ill" not in block:
         os.write(fd, b"r"); break            # list ended: return to shell
     ids = re.findall(rb"=proc:<[^.>]*\.(\d+)\.\d+>", block)

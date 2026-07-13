@@ -223,12 +223,26 @@ pub fn force_restore_tty() {
 /// break handler before it returns control to the shell (the `c`ontinue path).
 static BREAK_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+/// Serializes the shell's non-blocking stdin read with break-menu ownership.
+///
+/// Setting [`BREAK_ACTIVE`] prevents new shell reads, but a read which checked
+/// the flag just before it changed could still consume the menu keystroke. The
+/// break handler uses this mutex as a barrier after setting the flag so every
+/// earlier read has completed before it prints the menu.
+static STDIN_READ_GATE: Mutex<()> = Mutex::new(());
+
 /// Set/clear the break-active gate. Called by the ERTS break handler in
 /// `dreamvm-cli` around the menu-key read so the BEAM tty reader does not race
 /// it for the abort keystroke (OTP achieves the same by blocking thread
 /// progress during `do_break`).
 pub fn set_break_active(active: bool) {
     BREAK_ACTIVE.store(active, Ordering::SeqCst);
+    if active {
+        // Wait out a read that passed the old `false` value. A later reader can
+        // acquire the gate first, but it will see `BREAK_ACTIVE` and return an
+        // empty read without touching stdin.
+        drop(STDIN_READ_GATE.lock().unwrap_or_else(|p| p.into_inner()));
+    }
 }
 
 /// True when an interactive tty REPL is up: `tty_init/2` applied raw mode to a
@@ -894,16 +908,18 @@ pub fn bif_prim_tty_read_nif(tty: Term, reader_ref: Term, n: Term) -> Result<Ter
 
     let fd_in_raw = with_state(&tty, |state| Ok(state.fd_in))?;
 
-    // Break handler owns the tty: yield an empty read + re-arm so the BEAM
-    // reader bounces back into its receive without consuming the menu keystroke
-    // (see `BREAK_ACTIVE`). Mirrors OTP's thread-progress block during
-    // `do_break`, where the reader thread is paused.
+    // Serialize the flag check and read with the break handler's ownership
+    // barrier. Without this guard, a read could observe `false`, get descheduled,
+    // and later steal a key after the break menu was already visible.
+    let stdin_read_guard = STDIN_READ_GATE.lock().unwrap_or_else(|p| p.into_inner());
     if BREAK_ACTIVE.load(Ordering::SeqCst) {
+        drop(stdin_read_guard);
         arm_select_watcher(&tty, &reader_ref);
         return Ok(ok_tuple(Term::binary(Vec::new())));
     }
 
     let (result, rearm) = read_once(std_borrowed_fd(fd_in_raw), n_req);
+    drop(stdin_read_guard);
     if rearm {
         arm_select_watcher(&tty, &reader_ref);
     }

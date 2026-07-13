@@ -9675,7 +9675,11 @@ impl ShutdownSignals {
                 Received::Terminate => return,
                 Received::Interrupt => {
                     if dreamvm_bif_erlang::prim_tty::raw_tty_active() {
-                        handle_break_signal();
+                        // The menu performs synchronous tty reads and scheduler
+                        // query round-trips. Mark that blocking section so a
+                        // single-worker runtime supplies a replacement worker
+                        // for the scheduler's idle-park timers and I/O tasks.
+                        tokio::task::block_in_place(handle_break_signal);
                     } else {
                         return;
                     }
