@@ -318,6 +318,7 @@ fn outbound_send_pg_protocol_reg_send_reaches_peer() {
             Term::pid(from.clone()),
             Term::int(1),
         ]);
+        let discover = dreamvm_term::OffHeapTerm::detach(&discover);
         node.send_pg_protocol(peer_node, SCOPE, &discover, &from)
             .await
             .expect("send_pg_protocol flushes a REG_SEND");

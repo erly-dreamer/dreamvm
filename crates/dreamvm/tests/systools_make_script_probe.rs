@@ -354,7 +354,8 @@ fn run_make_script_differential(
         );
     }
 
-    let result: Result<Term, String> = std::thread::scope(|s| {
+    let args = [rel_arg, out_arg, path_arg].map(|term| dreamvm_term::OffHeapTerm::detach(&term));
+    let result: Result<dreamvm_term::OffHeapTerm, String> = std::thread::scope(|s| {
         std::thread::Builder::new()
             .name("systools-make-script-probe".into())
             .stack_size(BEAM_INTERP_STACK_SIZE)
@@ -363,16 +364,18 @@ fn run_make_script_differential(
                     driver_mod,
                     EntryPoint {
                         function: run_fn,
-                        args: vec![rel_arg, out_arg, path_arg],
+                        args: args.into_iter().map(|term| term.into_term()).collect(),
                     },
                     SpawnOpts::default(),
                 );
                 drive_to_exit(&mut sched, &entry)
+                    .map(|term| dreamvm_term::OffHeapTerm::detach(&term))
             })
             .expect("spawn systools-make-script probe thread")
             .join()
             .expect("systools-make-script probe thread panicked")
     });
+    let result = result.map(|term| term.into_term());
 
     let value = result.unwrap_or_else(|e| {
         let _ = std::fs::remove_dir_all(work);

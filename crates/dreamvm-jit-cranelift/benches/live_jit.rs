@@ -118,11 +118,11 @@ fn caller_and_chain(
     // n_calls sequential call blocks (3 instrs each): set args, call chain.
     for _ in 0..n_calls {
         instrs.push(Instruction::Move {
-            src: Operand::Literal(Term::int(3)),
+            src: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::int(3))),
             dst: Register::X(0),
         });
         instrs.push(Instruction::Move {
-            src: Operand::Literal(Term::int(4)),
+            src: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::int(4))),
             dst: Register::X(1),
         });
         instrs.push(Instruction::Call {

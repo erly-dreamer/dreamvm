@@ -414,10 +414,13 @@ fn recv_trace_event_emitted_for_native_process() {
 
     use dreamvm_rust_process::{RustProcess, spawn_rust_process};
 
-    struct Recorder(Arc<Mutex<Vec<Term>>>);
+    struct Recorder(Arc<Mutex<Vec<dreamvm_term::OffHeapTerm>>>);
     impl RustProcess for Recorder {
         fn handle_message(&mut self, msg: Term) -> Vec<Term> {
-            self.0.lock().expect("recorder lock").push(msg);
+            self.0
+                .lock()
+                .expect("recorder lock")
+                .push(dreamvm_term::OffHeapTerm::detach(&msg));
             Vec::new()
         }
     }
@@ -448,7 +451,7 @@ fn recv_trace_event_emitted_for_native_process() {
 
     assert_eq!(
         *seen.lock().expect("recorder lock"),
-        vec![Term::int(123)],
+        vec![dreamvm_term::OffHeapTerm::detach(&Term::int(123))],
         "native body receives the original term"
     );
     let events = sched

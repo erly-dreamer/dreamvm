@@ -469,7 +469,7 @@ substrate (O4a) lands first and the keys hang off it.
   the intercept parks directly onto the local target (the routing
   function returns FIRST for every pid), so the drain arm lies dormant.
   *Reply transport decision:* the N=1 reply rides an `IntrospectReply`
-  cell (an `Arc<Mutex<Option<Term>>>` the trap future polls) rather than a
+  cell (an `Arc<Mutex<Option<OffHeapTerm>>>` the trap future polls) rather than a
   mailbox message -- it reuses the existing trap-resume path exactly (no
   new "BIF parks on a selective receive" primitive) and stays on-thread.
   The mailbox `{req_ref, Result}` route the design sketched is the N>1

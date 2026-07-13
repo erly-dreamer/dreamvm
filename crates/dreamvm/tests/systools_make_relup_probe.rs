@@ -65,7 +65,7 @@ use dreamvm_sched::{
     BEAM_INTERP_STACK_SIZE, BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts,
     kernel_app_keys_from_code_path, pack_app_descriptor_etf,
 };
-use dreamvm_term::{ReprView, Term};
+use dreamvm_term::{OffHeapTerm, ReprView, Term};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
@@ -443,11 +443,13 @@ fn systools_make_relup_term_bytes_match_c_beam() {
 
     // ---- Run make_relup on DREAM ------------------------------------------
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let to_arg = charlist_from_str(to_stem.to_str().expect("to stem utf8"));
-    let from_arg = charlist_from_str(from_stem.to_str().expect("from stem utf8"));
-    let path_arg = charlist_list(&path_dirs);
+    let to_arg = OffHeapTerm::detach(&charlist_from_str(to_stem.to_str().expect("to stem utf8")));
+    let from_arg = OffHeapTerm::detach(&charlist_from_str(
+        from_stem.to_str().expect("from stem utf8"),
+    ));
+    let path_arg = OffHeapTerm::detach(&charlist_list(&path_dirs));
 
-    let result: Result<Term, String> = std::thread::scope(|s| {
+    let result: Result<OffHeapTerm, String> = std::thread::scope(|s| {
         std::thread::Builder::new()
             .name("systools-make-relup-probe".into())
             .stack_size(BEAM_INTERP_STACK_SIZE)
@@ -456,28 +458,34 @@ fn systools_make_relup_term_bytes_match_c_beam() {
                     driver_mod,
                     EntryPoint {
                         function: run_fn,
-                        args: vec![to_arg, from_arg, path_arg],
+                        args: vec![
+                            to_arg.as_term().clone(),
+                            from_arg.as_term().clone(),
+                            path_arg.as_term().clone(),
+                        ],
                     },
                     SpawnOpts::default(),
                 );
-                drive_to_exit(&mut sched, &entry)
+                drive_to_exit(&mut sched, &entry).map(|term| OffHeapTerm::detach(&term))
             })
             .expect("spawn systools-make-relup probe thread")
             .join()
             .expect("systools-make-relup probe thread panicked")
     });
 
-    let value = result.unwrap_or_else(|e| {
-        let _ = std::fs::remove_dir_all(&work);
-        panic!(
-            "systools_make_relup_probe: the driver did not return cleanly.\n\
+    let value = result
+        .unwrap_or_else(|e| {
+            let _ = std::fs::remove_dir_all(&work);
+            panic!(
+                "systools_make_relup_probe: the driver did not return cleanly.\n\
              systools:make_relup/4 either errored (a bad .rel/.appup, an \
              unresolvable .app on the code path, an appup-version mismatch) or \
              crashed in systools_rc instruction expansion.\n\
              First failure:\n  {e}\n\n\
              Hint: DREAMVM_TRACE_DISPATCH=1 for a dispatch trace."
-        )
-    });
+            )
+        })
+        .into_term();
 
     // ---- Extract {ok, RelupBin, Relup, Warnings} --------------------------
     let ReprView::Tuple(top) = value.view() else {

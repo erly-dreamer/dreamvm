@@ -432,10 +432,9 @@ impl Scheduler {
     /// - [`CrossSchedSignal::MonitorDown`] -> `Signal::Down` into the watcher's
     ///   queue + wakeup, matching `DistEvent::MonitorPExit`.
     /// - [`CrossSchedSignal::Exit`] -> `Signal::Exit` into the target's queue +
-    ///   wakeup, matching `DistEvent::Exit` (the raw-`Term` reason is converted
-    ///   to `ExitReason` here via `term_to_exit_reason_sched`, exactly as the
-    ///   dist Exit path does -- the conversion happens at the drain site so the
-    ///   transport stays a cheap `Send` `Term`).
+    ///   wakeup, matching `DistEvent::Exit` (the detached reason is materialized
+    ///   and converted to `ExitReason` here via `term_to_exit_reason_sched`,
+    ///   exactly as the dist Exit path does).
     /// - [`CrossSchedSignal::GroupLeader`] -> `Signal::SetGroupLeader` into the
     ///   target's queue + wakeup, matching `DistEvent::SetGroupLeader`.
     pub(super) fn drain_scheduler_inbox(&mut self) {
@@ -522,7 +521,7 @@ impl Scheduler {
             }
             IntrospectItems::Dictionary => Term::tuple(vec![atom(b"dictionary"), Term::nil()]),
             IntrospectItems::DictionaryKey(lookup_key) => Term::tuple(vec![
-                Term::tuple(vec![atom(b"dictionary"), lookup_key.clone()]),
+                Term::tuple(vec![atom(b"dictionary"), lookup_key.as_term().clone()]),
                 undefined(),
             ]),
             IntrospectItems::StackSize => Term::tuple(vec![atom(b"stack_size"), Term::int(0)]),
@@ -549,12 +548,12 @@ impl Scheduler {
                 let mut list = Term::nil();
                 for item in list_items.iter().rev() {
                     let entry = match item {
-                        KeyListItem::Resolved(term) => term.clone(),
+                        KeyListItem::Resolved(term) => term.as_term().clone(),
                         KeyListItem::Snapshot(snap) => Self::frameless_introspect_reply(snap),
                         // K-A 5f: pre-resolved before parking, so unreachable here;
                         // emit `{Key, []}` defensively rather than panic.
                         KeyListItem::OwnerResolve(key) => {
-                            Term::tuple(vec![key.clone(), Term::nil()])
+                            Term::tuple(vec![key.as_term().clone(), Term::nil()])
                         }
                     };
                     list = Term::cons(entry, list);
@@ -601,21 +600,21 @@ impl Scheduler {
                     let resolved = match process_info_single_key(
                         requester,
                         target_pid_term.clone(),
-                        key.clone(),
+                        key.as_term().clone(),
                         &mut self.table,
                     ) {
                         Ok(v) => v,
-                        Err(_) => Term::tuple(vec![key.clone(), Term::nil()]),
+                        Err(_) => {
+                            Term::tuple(vec![key.as_term().clone(), Term::nil()])
+                        }
                     };
                     let wrapped = match resolved.view() {
                         ReprView::Tuple(_) => resolved,
-                        _ => Term::tuple(vec![key.clone(), resolved]),
+                        _ => Term::tuple(vec![key.as_term().clone(), resolved]),
                     };
                     // The reply leaves this process's arena via the cross-sched
                     // inbox; detach off-heap ahead of any GC (flip-OFF: no-op).
-                    #[cfg(feature = "unsafe-arena")]
-                    let wrapped = wrapped.copy_into(&mut dreamvm_term::Arena::off_heap());
-                    KeyListItem::Resolved(wrapped)
+                    KeyListItem::Resolved(dreamvm_term::OffHeapTerm::detach(&wrapped))
                 }
                 other => other,
             })
@@ -666,7 +665,7 @@ impl Scheduler {
         let signal = CrossSchedSignal::IntrospectReply {
             target: requester.clone(),
             req_ref: req_ref.clone(),
-            result: result.clone(),
+            result: dreamvm_term::OffHeapTerm::detach(&result),
         };
         if self.table.try_route_cross_sched(signal) {
             return;
@@ -679,7 +678,7 @@ impl Scheduler {
                 .and_then(|r| r.introspect_reply_waiters.remove(req_ref.inner()))
             && let Ok(mut guard) = slot.lock()
         {
-            *guard = Some(result);
+            *guard = Some(dreamvm_term::OffHeapTerm::detach(&result));
             self.table.pending_wakeups.push(requester.inner().clone());
         }
     }
@@ -1124,7 +1123,7 @@ impl Scheduler {
                             target: from.clone(),
                             mref: mref.clone(),
                             watched: target.clone(),
-                            reason: noproc.clone(),
+                            reason: dreamvm_term::OffHeapTerm::detach(&noproc),
                         });
                     if !routed {
                         // The watcher is owned by THIS scheduler: deliver the
@@ -1162,7 +1161,7 @@ impl Scheduler {
                     proc.push_signal(Signal::Down {
                         ref_id: mref.into_inner(),
                         object: MonitorObject::Pid(watched),
-                        reason,
+                        reason: reason.into_term(),
                     });
                     self.table.pending_wakeups.push(key);
                 }
@@ -1175,15 +1174,15 @@ impl Scheduler {
                 link_exit,
                 priority,
             } => {
-                // Convert the raw-`Term` reason to `ExitReason` at the drain
-                // site (the transport carries a cheap `Send` `Term`; the
-                // conversion mirrors `DistEvent::Exit`'s `term_to_exit_reason_sched`).
+                // Materialize the detached reason and convert it to `ExitReason`
+                // at the receiving scheduler's drain site, mirroring
+                // `DistEvent::Exit`'s `term_to_exit_reason_sched` conversion.
                 // `link_exit` rides the envelope (multi-scheduler K-A 5b): a
                 // link-propagated exit from a crashing peer on a sibling
                 // scheduler must apply the same trap semantics it would locally
                 // (a `normal` link-exit is inert against a non-trapping partner;
                 // the EXIT-message tagging differs from a direct `exit/2`).
-                let exit_reason = term_to_exit_reason_sched(reason);
+                let exit_reason = term_to_exit_reason_sched(reason.into_term());
                 let key = target.into_inner();
                 if let Some(proc) = self.table.get_mut(&key) {
                     proc.push_signal(Signal::Exit {
@@ -1302,7 +1301,7 @@ impl Scheduler {
                         let value = self.resolve_owner_layer6_single(
                             &requester,
                             target_pid_term,
-                            layer6_key,
+                            layer6_key.into_term(),
                         );
                         self.route_introspect_reply_back(&requester, &req_ref, value);
                     }
@@ -2572,6 +2571,7 @@ impl Scheduler {
             // N>1 seam: at N>1 route to `to`'s home scheduler's inbox instead
             // of the local table (see the method-level seam note).
             HostOp::Reply { from, to, msg } => {
+                let msg = msg.into_term();
                 self.emit_native_send_trace(
                     &from,
                     Term::pid(DreamPid::new(to.clone())),
@@ -2585,7 +2585,9 @@ impl Scheduler {
             // Fire-and-forget send (OTP `!`). Local targets land in a mailbox +
             // wakeup; remote targets route onto the existing `pending_dist_sends`
             // queue the daemon already flushes.
-            HostOp::Send { from, dest, msg } => self.apply_host_send(from, dest, msg),
+            HostOp::Send { from, dest, msg } => {
+                self.apply_host_send(from, dest, msg.into_term())
+            }
 
             // Bind `name` -> `pid` in the scheduler's OWN name table (closing
             // the disjoint-name-table gap, ADR 0015 step 2). A duplicate
@@ -2617,7 +2619,7 @@ impl Scheduler {
             HostOp::TerminateLocal { pid, reason } => {
                 let exit_reason = match reason {
                     None => ExitReason::Normal,
-                    Some(term) => term_to_exit_reason_sched(term),
+                    Some(term) => term_to_exit_reason_sched(term.into_term()),
                 };
                 self.table.exit_process(&pid, exit_reason);
             }
@@ -2676,7 +2678,7 @@ impl Scheduler {
             // `dreamvm-bif-erlang` without the self-exit `normal_kills` quirk
             // (the host is the sender, never the target).
             HostOp::Exit { from, to, reason } => {
-                let exit_reason = term_to_exit_reason_sched(reason);
+                let exit_reason = term_to_exit_reason_sched(reason.into_term());
                 if self.table.is_alive(&to)
                     && let Some(proc) = self.table.get_mut(&to)
                 {
@@ -2745,7 +2747,13 @@ impl Scheduler {
                 module,
                 function,
                 args,
-            } => self.apply_host_apply_mfa(device_pid, token, module, function, args),
+            } => self.apply_host_apply_mfa(
+                device_pid,
+                token,
+                module,
+                function,
+                args.into_iter().map(dreamvm_term::OffHeapTerm::into_term).collect(),
+            ),
 
             // Native-callback-into-BEAM (dist coordinator / TLS hook / socket
             // op): evaluate `catch module:function(args)` and hand the outcome
@@ -2755,14 +2763,23 @@ impl Scheduler {
                 module,
                 function,
                 args,
-            } => self.apply_host_apply_mfa_native(token, module, function, args),
+            } => self.apply_host_apply_mfa_native(
+                token,
+                module,
+                function,
+                args.into_iter().map(dreamvm_term::OffHeapTerm::into_term).collect(),
+            ),
 
             // Native-callback-into-BEAM, fun form (a TLS `sni_fun` / `verify_fun`
             // -- a closure value, not an `M:F`): enter the closure body and hand
             // the outcome back through a native one-shot channel. See
             // `apply_host_apply_fun_native`.
             HostOp::ApplyFunNative { token, fun, args } => {
-                self.apply_host_apply_fun_native(token, fun, args)
+                self.apply_host_apply_fun_native(
+                    token,
+                    fun.into_term(),
+                    args.into_iter().map(dreamvm_term::OffHeapTerm::into_term).collect(),
+                )
             }
 
             // Arm a native timer in this scheduler's wheel under the ref minted
@@ -2778,7 +2795,13 @@ impl Scheduler {
             } => {
                 let outcome = self
                     .table
-                    .arm_native_timer_with_ref(ref_, &dest, after_ms, msg, wrapped)
+                    .arm_native_timer_with_ref(
+                        ref_,
+                        dest.as_term(),
+                        after_ms,
+                        msg.into_term(),
+                        wrapped,
+                    )
                     .map(|()| ProcessEffectOutcome::Done)
                     .map_err(|_| ProcessEffectError::UnroutableDestination);
                 if let Some(ack) = ack {
@@ -2808,7 +2831,12 @@ impl Scheduler {
                 module,
                 function,
                 args,
-            } => self.apply_host_eval(alias, module, function, args),
+            } => self.apply_host_eval(
+                alias,
+                module,
+                function,
+                args.into_iter().map(dreamvm_term::OffHeapTerm::into_term).collect(),
+            ),
 
             // Cancel a timed-out eval: unregister the alias and kill the runner.
             // See `apply_host_cancel_eval`.
@@ -2821,7 +2849,7 @@ impl Scheduler {
                 from,
                 dest,
                 envelope,
-            } => self.apply_host_call(alias, from, dest, envelope),
+            } => self.apply_host_call(alias, from, dest, envelope.into_term()),
             HostOp::QuiescenceFence { ack } => {
                 self.io.pending_quiescence_acks.push(ack);
             }
@@ -3538,7 +3566,7 @@ impl Scheduler {
         self.table.pending_dist_sends.push(PendingDistSend {
             target,
             from,
-            msg,
+            msg: dreamvm_term::OffHeapTerm::detach(&msg),
             trace_token: None,
         });
     }
@@ -3712,7 +3740,11 @@ impl Scheduler {
                     // (`None` -> RESET, `Some` -> INSTALL) -- never PRESERVE (the
                     // #96a inbound-dist reset residual).
                     self.table
-                        .deliver_external_user(to.inner(), msg, trace_token);
+                        .deliver_external_user(
+                            to.inner(),
+                            msg.into_term(),
+                            trace_token.map(dreamvm_term::OffHeapTerm::into_term),
+                        );
                 }
 
                 DistEvent::RegSend {
@@ -3736,7 +3768,11 @@ impl Scheduler {
                     // is a USER message: `deliver_external_user` INSTALLS the carried
                     // `_TT` token and RESETS on the tokenless (`NIL`) plain send --
                     // the receiver never PRESERVES for a user message (#96a).
-                    self.table.deliver_external_user(&target, msg, trace_token);
+                    self.table.deliver_external_user(
+                        &target,
+                        msg.into_term(),
+                        trace_token.map(dreamvm_term::OffHeapTerm::into_term),
+                    );
                 }
 
                 DistEvent::Exit {
@@ -3746,13 +3782,13 @@ impl Scheduler {
                     link_exit,
                     trace_token,
                 } => {
-                    let exit_reason = term_to_exit_reason_sched(reason_term);
+                    let exit_reason = term_to_exit_reason_sched(reason_term.into_term());
                     // Decode the raw trace token Term (from DOP_EXIT_TT / DOP_EXIT2_TT)
                     // to SeqTraceToken. The sched layer imports SeqTraceToken from
                     // dreamvm-process.
                     let decoded_token = trace_token
                         .as_ref()
-                        .and_then(SeqTraceToken::try_from_dist_term);
+                        .and_then(|term| SeqTraceToken::try_from_dist_term(term.as_term()));
                     // `Signal::Exit.from` is `dreamvm_term::Pid` -- `from` already is.
                     let signal = Signal::Exit {
                         from,
@@ -3868,7 +3904,7 @@ impl Scheduler {
                         let signal = Signal::Down {
                             ref_id: ref_.into_inner(),
                             object,
-                            reason,
+                            reason: reason.into_term(),
                         };
                         proc.push_signal(signal);
                         self.table.pending_wakeups.push(key);
@@ -4019,7 +4055,7 @@ impl Scheduler {
                     else {
                         continue; // unregistered name or port target: drop
                     };
-                    let exit_reason = term_to_exit_reason_sched(reason_term);
+                    let exit_reason = term_to_exit_reason_sched(reason_term.into_term());
                     let signal = Signal::Exit {
                         from,
                         reason: exit_reason,
@@ -4060,7 +4096,7 @@ impl Scheduler {
                     // `erl_proc_sig_queue.c:4670`) -- the exit-signal twin of the
                     // AliasSend priority gate below.
                     let is_prio = priority && self.table.is_priority_alias(&alias_inner);
-                    let exit_reason = term_to_exit_reason_sched(reason_term);
+                    let exit_reason = term_to_exit_reason_sched(reason_term.into_term());
                     let signal = Signal::Exit {
                         from,
                         reason: exit_reason,
@@ -4094,7 +4130,8 @@ impl Scheduler {
                     // `prio & ERTS_ML_FLG_PRIO_ALIAS` receiver-side gate).
                     let is_prio = priority && self.table.is_priority_alias(&alias_inner);
                     if let Some(owner) = self.table.resolve_alias(&alias_inner) {
-                        self.table.deliver_external_prio(&owner, msg, is_prio);
+                        self.table
+                            .deliver_external_prio(&owner, msg.into_term(), is_prio);
                     }
                     // Alias absent or owner dead: silent drop.
                 }
@@ -4351,7 +4388,7 @@ impl Scheduler {
 
                     // Build the reply with the recorded tag (default `spawn_reply`).
                     let reply_tag = match reply_state.as_ref().map(|s| s.reply_tag.clone()) {
-                        Some(t) => t,
+                        Some(t) => t.into_term(),
                         None => {
                             let Ok(idx) = self.env.atom_table.intern("spawn_reply") else {
                                 continue;
@@ -4607,7 +4644,7 @@ impl Scheduler {
             if self.table.get(&owner).is_none() {
                 continue; // owner exited before completion; drop silently
             }
-            self.deliver_to_mailbox(&owner, completion.msg);
+            self.deliver_to_mailbox(&owner, completion.msg.into_term());
         }
 
         // --- Ports (fix: drain_port_messages was never called) ---
@@ -4621,7 +4658,7 @@ impl Scheduler {
                     // leak. (`close_ports_for_owner` already ran on owner exit for
                     // ports that were still open then, but an EOF event can arrive
                     // a slot later.)
-                    if matches!(msg, PortMessage::Exit(_)) {
+                    if matches!(msg, PortMessage::Exit) {
                         self.io.port_table.remove_port(port.id());
                     }
                     continue;
@@ -4631,8 +4668,12 @@ impl Scheduler {
                     // terminates and the owner receives a port-exit *signal*, not a
                     // mailbox tuple. OTP: `erts_deliver_port_exit(prt,
                     // prt->common.id, am_normal, 0, 0)` (`io.c`).
-                    PortMessage::Exit(reason) => {
-                        self.deliver_port_exit_signal(&port, &owner_pid, reason);
+                    PortMessage::Exit => {
+                        self.deliver_port_exit_signal(
+                            &port,
+                            &owner_pid,
+                            ExitReason::Normal,
+                        );
                         // The terminated port leaves the table (OTP `terminate_port`).
                         self.io.port_table.remove_port(port.id());
                     }
@@ -6161,7 +6202,7 @@ impl Scheduler {
             PortMessage::Closed => Term::tuple(vec![port_term.clone(), self.intern_atom("closed")]),
             // `Exit` is a port-exit signal, not a mailbox tuple. The drain loop
             // routes it to `deliver_port_exit_signal` before reaching here.
-            PortMessage::Exit(_) => {
+            PortMessage::Exit => {
                 unreachable!("PortMessage::Exit is handled as a signal, not a mailbox term")
             }
         }

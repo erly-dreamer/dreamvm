@@ -58,6 +58,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_etf::{EtfError, etf_to_dream};
+use dreamvm_term::OffHeapTerm;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 use tokio::sync::oneshot;
@@ -166,7 +167,7 @@ impl NativeCallbackHandle {
                 token,
                 module,
                 function,
-                args: dream_args,
+                args: dream_args.iter().map(OffHeapTerm::detach).collect(),
             })
             .map_err(|_| {
                 // Scheduler gone: reclaim the deposited sender so it does not leak.
@@ -231,8 +232,8 @@ impl NativeCallbackHandle {
         self.host_op_tx
             .send(HostOp::ApplyFunNative {
                 token,
-                fun: dream_fun,
-                args: dream_args,
+                fun: OffHeapTerm::detach(&dream_fun),
+                args: dream_args.iter().map(OffHeapTerm::detach).collect(),
             })
             .map_err(|_| {
                 self.pending

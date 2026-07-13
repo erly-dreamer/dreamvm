@@ -165,7 +165,7 @@ use tokio::sync::mpsc::{
 pub struct SupervisedFileHost {
     /// The inbound bridge to the drive task: each mailbox message (a
     /// `'$gen_call'` envelope, as a DREAM term) is forwarded here.
-    inbound_tx: UnboundedSender<DreamTerm>,
+    inbound_tx: UnboundedSender<dreamvm_term::OffHeapTerm>,
 }
 
 /// The receiver half of the inbound bridge, returned by
@@ -175,7 +175,7 @@ pub struct SupervisedFileHost {
 /// [`SupervisedFileHost`] into the process table) so the drive task can be
 /// launched once the supervisor pid is known.
 pub struct FileHostInbound {
-    rx: UnboundedReceiver<DreamTerm>,
+    rx: UnboundedReceiver<dreamvm_term::OffHeapTerm>,
 }
 
 /// The scheduler-side wiring a [`SupervisedFileHost`] needs to talk to the
@@ -217,7 +217,7 @@ impl SupervisedFileHost {
     /// launch the drive task.
     #[must_use]
     pub fn new() -> (Self, FileHostInbound) {
-        let (inbound_tx, rx) = tokio_unbounded_channel::<DreamTerm>();
+        let (inbound_tx, rx) = tokio_unbounded_channel::<dreamvm_term::OffHeapTerm>();
         (Self { inbound_tx }, FileHostInbound { rx })
     }
 
@@ -277,7 +277,8 @@ impl SupervisedFileHost {
         // drains; device mailbox messages flow tokio-bound over an unbounded
         // tokio channel the drive task selects on alongside the envelopes.
         let (lifecycle_tx, lifecycle_rx) = std_channel::<DeviceLifecycle>();
-        let (device_msg_tx, device_msg_rx) = tokio_unbounded_channel::<(ErlPid, DreamTerm)>();
+        let (device_msg_tx, device_msg_rx) =
+            tokio_unbounded_channel::<(ErlPid, dreamvm_term::OffHeapTerm)>();
 
         // P2 exit-to-peers: the supervisor pid was minted (spawn_rust_process)
         // before this task starts, so the watcher can exit it abnormally on a
@@ -397,7 +398,9 @@ impl dreamvm_rust_process::RustProcess for SupervisedFileHost {
     /// fires the caller's monitor `noproc`). Returns no inline replies: the
     /// reply path is the `HostOp::Reply` channel, not a `handle_message` return.
     fn handle_message(&mut self, msg: DreamTerm) -> Vec<DreamTerm> {
-        let _ = self.inbound_tx.send(msg);
+        let _ = self
+            .inbound_tx
+            .send(dreamvm_term::OffHeapTerm::detach(&msg));
         Vec::new()
     }
 }
@@ -451,7 +454,7 @@ pub struct FileDeviceDriver {
     /// Device births/deaths from the tokio drive task's [`DeviceObservingTx`].
     lifecycle_rx: StdReceiver<DeviceLifecycle>,
     /// The tokio-bound channel device mailbox messages are shipped on.
-    device_msg_tx: UnboundedSender<(ErlPid, DreamTerm)>,
+    device_msg_tx: UnboundedSender<(ErlPid, dreamvm_term::OffHeapTerm)>,
     /// The device pids with a live mailbox slot this driver drains each slot.
     devices: Vec<ErlPid>,
     /// Set once the lifecycle channel disconnects (the drive task ended).
@@ -462,7 +465,7 @@ impl FileDeviceDriver {
     fn new(
         supervisor_pid: ErlPid,
         lifecycle_rx: StdReceiver<DeviceLifecycle>,
-        device_msg_tx: UnboundedSender<(ErlPid, DreamTerm)>,
+        device_msg_tx: UnboundedSender<(ErlPid, dreamvm_term::OffHeapTerm)>,
     ) -> Self {
         Self {
             supervisor_pid,
@@ -541,7 +544,11 @@ impl DriveRustProcess for FileDeviceDriver {
                 // A closed device_msg channel means the drive task ended; stop
                 // draining (the next slot's apply_lifecycle sees the disconnect
                 // and marks us closed).
-                if self.device_msg_tx.send((pid.clone(), msg)).is_err() {
+                if self
+                    .device_msg_tx
+                    .send((pid.clone(), dreamvm_term::OffHeapTerm::detach(&msg)))
+                    .is_err()
+                {
                     self.closed = true;
                     break;
                 }
@@ -726,8 +733,8 @@ impl NodeSubstrate for DeviceObservingTx<'_> {
 ///   device teardown's `terminate_local` is observed).
 #[allow(clippy::too_many_arguments)]
 async fn drive(
-    mut inbound_rx: UnboundedReceiver<DreamTerm>,
-    mut device_msg_rx: UnboundedReceiver<(ErlPid, DreamTerm)>,
+    mut inbound_rx: UnboundedReceiver<dreamvm_term::OffHeapTerm>,
+    mut device_msg_rx: UnboundedReceiver<(ErlPid, dreamvm_term::OffHeapTerm)>,
     lifecycle_tx: StdSender<DeviceLifecycle>,
     host_op_tx: HostOpSender,
     pid_gen: Arc<PidGenerator>,
@@ -761,7 +768,13 @@ async fn drive(
                     // which marks the FileDeviceDriver closed on its next slot.
                     return;
                 };
-                serve_gen_call(&mut host, &mut tx, &lifecycle_tx, &atom_table, &dream_term);
+                serve_gen_call(
+                    &mut host,
+                    &mut tx,
+                    &lifecycle_tx,
+                    &atom_table,
+                    dream_term.as_term(),
+                );
             }
             device_msg = device_msg_rx.recv() => {
                 let Some((device_pid, dream_term)) = device_msg else {
@@ -770,7 +783,12 @@ async fn drive(
                     return;
                 };
                 serve_device_message(
-                    &mut host, &mut tx, &lifecycle_tx, &atom_table, &device_pid, &dream_term,
+                    &mut host,
+                    &mut tx,
+                    &lifecycle_tx,
+                    &atom_table,
+                    &device_pid,
+                    dream_term.as_term(),
                 );
             }
         }

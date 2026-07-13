@@ -34,7 +34,12 @@ use dreamvm_process::{
     SeqTraceToken, signal_queue::Signal,
 };
 use dreamvm_resources::{DistEvent, DistInboxNodeDownCause, DistInboxSender, DistMonitorObject};
-use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, ReprView, Term};
+use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
+
+#[inline]
+fn transfer_term(term: Term) -> OffHeapTerm {
+    OffHeapTerm::detach(&term)
+}
 use erly_erldist::{AltactTarget, SpawnOption, SpawnReplyFlags, SpawnResult};
 use erly_erldist_tokio::{DistMessage, MonitorTarget};
 use erly_symbols::{Atom as ErlAtom, Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
@@ -698,8 +703,8 @@ pub fn collect_dist_events(
                 Some(dream_msg) => {
                     inbox.push(DistEvent::Send {
                         to: normalized_to.into(),
-                        msg: dream_msg,
-                        trace_token: token_term,
+                        msg: transfer_term(dream_msg),
+                        trace_token: token_term.map(transfer_term),
                     });
                     Ok(true)
                 }
@@ -733,8 +738,8 @@ pub fn collect_dist_events(
                 Some(dream_msg) => {
                     inbox.push(DistEvent::Send {
                         to: normalized_to.into(),
-                        msg: dream_msg,
-                        trace_token: token_term,
+                        msg: transfer_term(dream_msg),
+                        trace_token: token_term.map(transfer_term),
                     });
                     Ok(true)
                 }
@@ -785,8 +790,8 @@ pub fn collect_dist_events(
                 Ok(Some(dream_msg)) => {
                     inbox.push(DistEvent::RegSend {
                         to_name: to_name.as_str().to_owned(),
-                        msg: dream_msg,
-                        trace_token: token_term,
+                        msg: transfer_term(dream_msg),
+                        trace_token: token_term.map(transfer_term),
                     });
                     Ok(true)
                 }
@@ -834,9 +839,9 @@ pub fn collect_dist_events(
             inbox.push(DistEvent::Exit {
                 to: normalized_to.into(),
                 from: from.clone().into(),
-                reason: reason_term,
+                reason: transfer_term(reason_term),
                 link_exit: true,
-                trace_token: token_term,
+                trace_token: token_term.map(transfer_term),
             });
             Ok(true)
         }
@@ -864,9 +869,9 @@ pub fn collect_dist_events(
             inbox.push(DistEvent::Exit {
                 to: normalized_to.into(),
                 from: from.clone().into(),
-                reason: reason_term,
+                reason: transfer_term(reason_term),
                 link_exit: false,
-                trace_token: token_term,
+                trace_token: token_term.map(transfer_term),
             });
             Ok(true)
         }
@@ -892,9 +897,9 @@ pub fn collect_dist_events(
             inbox.push(DistEvent::Exit {
                 to: normalized_to.into(),
                 from: from.clone().into(),
-                reason: reason_term,
+                reason: transfer_term(reason_term),
                 link_exit: true,
-                trace_token: token_term,
+                trace_token: token_term.map(transfer_term),
             });
             Ok(true)
         }
@@ -916,9 +921,9 @@ pub fn collect_dist_events(
             inbox.push(DistEvent::Exit {
                 to: normalized_to.into(),
                 from: from.clone().into(),
-                reason: reason_term,
+                reason: transfer_term(reason_term),
                 link_exit: false,
-                trace_token: token_term,
+                trace_token: token_term.map(transfer_term),
             });
             Ok(true)
         }
@@ -1033,7 +1038,7 @@ pub fn collect_dist_events(
                         // dropped -- the demonitor divergence this fix closes.
                         ref_: normalize_inbound_ref(ref_.clone(), local_creation).into(),
                         from,
-                        reason: reason_term,
+                        reason: transfer_term(reason_term),
                     });
                     Ok(true)
                 }
@@ -1076,7 +1081,7 @@ pub fn collect_dist_events(
                         // dropped -- the demonitor divergence this fix closes.
                         ref_: normalize_inbound_ref(ref_.clone(), local_creation).into(),
                         from,
-                        reason: reason_term,
+                        reason: transfer_term(reason_term),
                     });
                     Ok(true)
                 }
@@ -1161,7 +1166,7 @@ pub fn collect_dist_events(
                         // Normalize the wire alias ref to the creation-0 key the
                         // alias was registered under in `alias_table`.
                         alias: normalize_inbound_ref(alias.clone(), local_creation).into(),
-                        msg: dream_msg,
+                        msg: transfer_term(dream_msg),
                         // Legacy DOP_ALIAS_SEND (op 33/34) has no priority form on
                         // the wire: always ordinary. A priority alias-send arrives
                         // as DOP_ALTACT_SIG_SEND (op 37) instead.
@@ -1219,7 +1224,7 @@ pub fn collect_dist_events(
                         module: module.as_str().to_owned(),
                         function: function.as_str().to_owned(),
                         arity: *arity,
-                        args: args_term,
+                        args: transfer_term(args_term),
                         link,
                         monitor,
                     });
@@ -1332,8 +1337,8 @@ pub fn collect_dist_events(
                         Some(dream_msg) => {
                             inbox.push(DistEvent::Send {
                                 to: normalized_to.into(),
-                                msg: dream_msg,
-                                trace_token: token_term,
+                                msg: transfer_term(dream_msg),
+                                trace_token: token_term.map(transfer_term),
                             });
                             Ok(true)
                         }
@@ -1356,8 +1361,8 @@ pub fn collect_dist_events(
                         Some(dream_msg) => {
                             inbox.push(DistEvent::RegSend {
                                 to_name: name.as_str().to_owned(),
-                                msg: dream_msg,
-                                trace_token: token_term,
+                                msg: transfer_term(dream_msg),
+                                trace_token: token_term.map(transfer_term),
                             });
                             Ok(true)
                         }
@@ -1375,7 +1380,7 @@ pub fn collect_dist_events(
                         Some(dream_msg) => {
                             inbox.push(DistEvent::AliasSend {
                                 alias: normalize_inbound_ref(alias.clone(), local_creation).into(),
-                                msg: dream_msg,
+                                msg: transfer_term(dream_msg),
                                 priority: *prio,
                             });
                             Ok(true)
@@ -1398,7 +1403,7 @@ pub fn collect_dist_events(
                     inbox.push(DistEvent::Exit {
                         to: normalized_to.into(),
                         from: from.clone().into(),
-                        reason: reason_term,
+                        reason: transfer_term(reason_term),
                         link_exit: false, // EXIT2 semantics: direct, not link-propagated
                         trace_token: None,
                     });
@@ -1418,7 +1423,7 @@ pub fn collect_dist_events(
                     inbox.push(DistEvent::RegExit {
                         name: name.as_str().to_owned(),
                         from: from.clone().into(),
-                        reason: reason_term,
+                        reason: transfer_term(reason_term),
                     });
                     Ok(true)
                 }
@@ -1435,7 +1440,7 @@ pub fn collect_dist_events(
                     inbox.push(DistEvent::AliasExit {
                         alias: normalize_inbound_ref(alias.clone(), local_creation).into(),
                         from: from.clone().into(),
-                        reason: reason_term,
+                        reason: transfer_term(reason_term),
                         priority: *prio,
                     });
                     Ok(true)
@@ -1560,7 +1565,11 @@ pub fn apply_events_to_table(
                 // (non-`_TT`) RESETS -- OTP queues a tokenless inbound send with a
                 // `NIL` token (`dist.c:2493`), so a token-holding receiver resets to
                 // `[]` on receive, never PRESERVES (the #96a residual).
-                if table.deliver_external_user(to.inner(), msg, trace_token) {
+                if table.deliver_external_user(
+                    to.inner(),
+                    msg.into_term(),
+                    trace_token.map(OffHeapTerm::into_term),
+                ) {
                     outcome.delivered += 1;
                 }
             }
@@ -1585,7 +1594,11 @@ pub fn apply_events_to_table(
                 // USER message: `deliver_external_user` INSTALLs the `_TT` token and
                 // RESETS on the tokenless (`NIL`) plain send -- the receiver never
                 // PRESERVES for a user message (#96a; OTP `dist.c case DOP_REG_SEND`).
-                if table.deliver_external_user(&target, msg, trace_token) {
+                if table.deliver_external_user(
+                    &target,
+                    msg.into_term(),
+                    trace_token.map(OffHeapTerm::into_term),
+                ) {
                     outcome.delivered += 1;
                 }
             }
@@ -1628,13 +1641,13 @@ pub fn apply_events_to_table(
                         );
                     }
                 }
-                let exit_reason = term_to_exit_reason(reason_term);
+                let exit_reason = term_to_exit_reason(reason_term.into_term());
                 // Decode the raw trace token Term to a SeqTraceToken. A decode
                 // failure silently drops the token (exit still delivered),
                 // matching OTP's resilience policy.
                 let decoded_token = trace_token
                     .as_ref()
-                    .and_then(SeqTraceToken::try_from_dist_term);
+                    .and_then(|term| SeqTraceToken::try_from_dist_term(term.as_term()));
                 // `Signal::Exit.from` is `dreamvm_term::Pid` -- `from` is already that.
                 let signal = Signal::Exit {
                     from,
@@ -1739,7 +1752,7 @@ pub fn apply_events_to_table(
                     let signal = Signal::Down {
                         ref_id: ref_.into_inner(),
                         object,
-                        reason,
+                        reason: reason.into_term(),
                     };
                     proc.push_signal(signal);
                     table.pending_wakeups.push(key);
@@ -1885,7 +1898,7 @@ pub fn apply_events_to_table(
                 // is an ordinary message.
                 let is_prio = priority && table.is_priority_alias(&alias_inner);
                 if let Some(owner) = table.resolve_alias(&alias_inner)
-                    && table.deliver_external_prio(&owner, msg, is_prio)
+                    && table.deliver_external_prio(&owner, msg.into_term(), is_prio)
                 {
                     outcome.delivered += 1;
                 }
@@ -1935,9 +1948,9 @@ pub fn apply_events_to_table(
                 };
 
                 // Collect the ETF-derived arg list (already a DREAM Term).
-                let spawn_args = match args.view() {
+                let spawn_args = match args.as_term().view() {
                     ReprView::Cons(_, _) => {
-                        let mut cur = &args;
+                        let mut cur = args.as_term();
                         let mut v = Vec::new();
                         while let ReprView::Cons(pair_h, pair_t) = cur.view() {
                             v.push(pair_h.clone());
@@ -2096,7 +2109,7 @@ pub fn apply_events_to_table(
                 // Build {Tag, Ref, ok|error, Pid|Reason} with the recorded tag
                 // (default `spawn_reply`).
                 let reply_tag = match reply_state.as_ref().map(|s| s.reply_tag.clone()) {
-                    Some(t) => t,
+                    Some(t) => t.into_term(),
                     None => {
                         let Ok(idx) = atom_table.intern("spawn_reply") else {
                             continue; // atom table full -- drop (shouldn't happen)
@@ -2182,7 +2195,7 @@ pub fn apply_events_to_table(
                 let Some(RegName::Pid(target)) = table.whereis_name(&name_idx) else {
                     continue;
                 };
-                let exit_reason = term_to_exit_reason(reason_term);
+                let exit_reason = term_to_exit_reason(reason_term.into_term());
                 let signal = Signal::Exit {
                     from,
                     reason: exit_reason,
@@ -2220,7 +2233,7 @@ pub fn apply_events_to_table(
                 // trapping owner then gets the `{'EXIT', ...}` message in its
                 // priority prefix; a non-trapping owner dies/absorbs as usual.
                 let is_prio = priority && table.is_priority_alias(&alias_inner);
-                let exit_reason = term_to_exit_reason(reason_term);
+                let exit_reason = term_to_exit_reason(reason_term.into_term());
                 let signal = Signal::Exit {
                     from,
                     reason: exit_reason,
@@ -3811,6 +3824,10 @@ mod tests {
         table.spawn(SpawnOpts::default())
     }
 
+    fn off(term: dreamvm_term::Term) -> dreamvm_term::OffHeapTerm {
+        dreamvm_term::OffHeapTerm::detach(&term)
+    }
+
     // -----------------------------------------------------------------------
     // SEND routing
     // -----------------------------------------------------------------------
@@ -4671,9 +4688,9 @@ mod tests {
         }
     }
 
-    /// `EXIT` on the wire pushes `DistEvent::Exit` with the reason as a raw
-    /// `Term`, not an `ExitReason`. This is the Q5 design choice: `DistEvent`
-    /// stays at layer 5 by carrying raw `Term`s for exit reasons.
+    /// `EXIT` on the wire pushes `DistEvent::Exit` with a detached term reason,
+    /// not an `ExitReason`. This keeps `DistEvent` at layer 5 while making its
+    /// thread-transfer ownership explicit.
     ///
     /// Also confirms `link_exit` is set correctly for DOP_EXIT vs DOP_EXIT2:
     /// - `DOP_EXIT` (link-propagated) sets `link_exit = true`.
@@ -4687,7 +4704,7 @@ mod tests {
         let to_pid = make_erl_pid("nonode@nohost");
         let from_pid = make_erl_pid("remote@host");
 
-        // DOP_EXIT -> link_exit = true, reason as Term (not ExitReason).
+        // DOP_EXIT -> link_exit = true, detached term reason (not ExitReason).
         let msg_link = DistMessage::Exit {
             from: from_pid.clone(),
             to: to_pid.clone(),
@@ -4705,10 +4722,10 @@ mod tests {
                 reason,
                 ..
             } => {
-                // Reason must be a Term (atom `shutdown`), not ExitReason.
+                // Reason must hold the term atom `shutdown`, not ExitReason.
                 assert!(
                     matches!(reason.view(), ReprView::Atom(_)),
-                    "exit reason must be a raw Term atom"
+                    "exit reason must be a detached term atom"
                 );
             }
             other => panic!("DOP_EXIT must push Exit{{link_exit:true}}; got {other:?}"),
@@ -4772,7 +4789,7 @@ mod tests {
 
         let event = DistEvent::Send {
             to: dream_pid,
-            msg: dreamvm_term::Term::int(77),
+            msg: off(dreamvm_term::Term::int(77)),
             trace_token: None,
         };
 
@@ -4872,7 +4889,7 @@ mod tests {
 
         let event = DistEvent::Send {
             to: DreamPid::new(dead),
-            msg: dreamvm_term::Term::int(99),
+            msg: off(dreamvm_term::Term::int(99)),
             trace_token: None,
         };
 
@@ -4897,7 +4914,7 @@ mod tests {
 
         let event = DistEvent::RegSend {
             to_name: "unbound_name".to_string(),
-            msg: dreamvm_term::Term::int(11),
+            msg: off(dreamvm_term::Term::int(11)),
             trace_token: None,
         };
 
@@ -5915,10 +5932,10 @@ mod tests {
                     &DistMonitorObject::Pid(DreamPid::new(remote_watched)),
                     "watched pid preserved"
                 );
-                // The reason must be a raw DREAM Term (an atom in this case).
+                // The reason must be a detached DREAM term (an atom here).
                 assert!(
                     matches!(reason.view(), ReprView::Atom(_)),
-                    "reason must be a raw Term atom, not ExitReason"
+                    "reason must be a detached term atom, not ExitReason"
                 );
             }
             other => panic!("expected DistEvent::MonitorPExit; got {other:?}"),
@@ -6531,7 +6548,7 @@ mod tests {
             module: "erlang".to_owned(),
             function: "apply".to_owned(),
             arity: 0,
-            args: dreamvm_term::Term::nil(),
+            args: off(dreamvm_term::Term::nil()),
             link: true,
             monitor: false,
         };
@@ -6610,7 +6627,7 @@ mod tests {
             module: "erlang".to_owned(),
             function: "apply".to_owned(),
             arity: 0,
-            args: dreamvm_term::Term::nil(),
+            args: off(dreamvm_term::Term::nil()),
             link: false,
             monitor: true,
         };
@@ -6682,7 +6699,7 @@ mod tests {
             module: "erlang".to_owned(),
             function: "apply".to_owned(),
             arity: 0,
-            args: dreamvm_term::Term::nil(),
+            args: off(dreamvm_term::Term::nil()),
             link: true,
             monitor: true,
         };
@@ -6744,7 +6761,7 @@ mod tests {
             module: "erlang".to_owned(),
             function: "apply".to_owned(),
             arity: 0,
-            args: dreamvm_term::Term::nil(),
+            args: off(dreamvm_term::Term::nil()),
             link: false,
             monitor: false,
         };
@@ -6816,7 +6833,9 @@ mod tests {
         table.dist_spawn_reply_state.insert(
             spawn_ref.clone(),
             DistSpawnReplyState {
-                reply_tag: dreamvm_term::Term::atom_indexed(at.intern("spawn_reply").unwrap()),
+                reply_tag: off(dreamvm_term::Term::atom_indexed(
+                    at.intern("spawn_reply").unwrap(),
+                )),
                 no_smsg: true,
                 no_emsg: false,
                 monitor: true,
@@ -6869,11 +6888,11 @@ mod tests {
         table.dist_spawn_reply_state.insert(
             spawn_ref.clone(),
             DistSpawnReplyState {
-                reply_tag: mytag.clone(),
+                reply_tag: off(mytag.clone()),
                 no_smsg: true, // error_only
                 no_emsg: false,
                 monitor: true,
-                monitor_tag: Some(mytag.clone()),
+                monitor_tag: Some(off(mytag.clone())),
             },
         );
 

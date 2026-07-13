@@ -14,7 +14,7 @@ use dreamvm_ir::{
     Register, TypeFactKind, lower,
 };
 use dreamvm_loader::{Opcode, Operand as DisasmOperand, parse_beam};
-use dreamvm_term::{AtomIndex, BifResolver, ReprView, Term};
+use dreamvm_term::{AtomIndex, BifResolver, OffHeapTerm, ReprView, Term};
 use erly_beam_disasm::Instruction as DisasmInstruction;
 use erly_symbols::Atom;
 
@@ -24,6 +24,10 @@ use erly_symbols::Atom;
 
 /// Panics on cap-exceeded (tests don't hit the cap).
 struct TableLowerer<'a>(&'a AtomTable);
+
+fn off(term: Term) -> OffHeapTerm {
+    OffHeapTerm::detach(&term)
+}
 
 impl AtomLowerer for TableLowerer<'_> {
     fn lower_atom(&self, atom: &Atom) -> AtomIndex {
@@ -240,7 +244,7 @@ fn integer_operand_lowers_to_literal_int() {
         .find(|i| matches!(i, Instruction::Move { .. }))
         .unwrap();
     if let Instruction::Move { src, .. } = move_instr {
-        assert_eq!(*src, Operand::Literal(Term::from(42i64)));
+        assert_eq!(*src, Operand::Literal(off(Term::from(42i64))));
     }
 }
 
@@ -289,7 +293,7 @@ fn atom_operand_lowers_to_literal_atom() {
         .unwrap();
     if let Instruction::Move { src, .. } = move_instr {
         let ok_idx = table.intern("ok").unwrap();
-        assert_eq!(*src, Operand::Literal(Term::from(ok_idx)));
+        assert_eq!(*src, Operand::Literal(off(Term::from(ok_idx))));
     }
 }
 
@@ -334,7 +338,7 @@ fn nil_atom_operand_lowers_to_literal_nil() {
         .find(|i| matches!(i, Instruction::Move { .. }))
         .unwrap();
     if let Instruction::Move { src, .. } = move_instr {
-        assert_eq!(*src, Operand::Literal(Term::nil()));
+        assert_eq!(*src, Operand::Literal(off(Term::nil())));
     }
 }
 
@@ -686,7 +690,7 @@ fn is_eq_exact_lowers_correctly() {
     if let Instruction::IsEqExact { fail, a, b } = found {
         assert_eq!(*fail, Label(5));
         assert_eq!(*a, Operand::Register(Register::X(0)));
-        assert_eq!(*b, Operand::Literal(Term::from(0i64)));
+        assert_eq!(*b, Operand::Literal(off(Term::from(0i64))));
     }
 }
 
@@ -2200,7 +2204,7 @@ fn bignum_inline_fixture_lowers_inline_operands_to_bigint() {
         .expect("bignum_inline.beam must lower (Operand::BigInteger path)");
 
     // Every distinct integer literal moved into a register across all clauses.
-    let moved_ints: Vec<&Term> = dm
+    let moved_ints: Vec<&OffHeapTerm> = dm
         .instructions
         .iter()
         .filter_map(|i| match i {
@@ -2317,7 +2321,7 @@ fn fmove_into_freg_lowers_to_fmove_to_freg() {
         .find(|i| matches!(i, Instruction::FmoveToFReg { .. }))
         .expect("fmove-to-FR lowered");
     if let Instruction::FmoveToFReg { src, dst } = found {
-        assert_eq!(*src, Operand::Literal(Term::from(2.0f64)));
+        assert_eq!(*src, Operand::Literal(off(Term::from(2.0f64))));
         assert_eq!(*dst, FReg(1));
     }
 }

@@ -45,7 +45,7 @@ mod stack_trace;
 pub use app_env::AppEnvLookupError;
 pub use catch_frame::CatchFrame;
 pub use class::Class;
-pub use exception::Exception;
+pub use exception::{Exception, OffHeapException};
 pub use flags::ExceptionFlags;
 pub use interner::AtomInterner;
 pub use stack_trace::{Location, StackFrame, StackTrace};

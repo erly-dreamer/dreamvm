@@ -51,7 +51,7 @@ use dreamvm_process::{
     DebugFuture, ExitDelivery, LocalPidKey, ProcessTable, Signal, SignalDispatch, SystemTaskKind,
 };
 use dreamvm_term::{
-    AtomIndex, BifRef, FunClosure, Pid, Port as DreamPort, ReprOwned, ReprView, Term,
+    AtomIndex, BifRef, FunClosure, OffHeapTerm, Pid, Port as DreamPort, ReprOwned, ReprView, Term,
 };
 use thiserror::Error;
 
@@ -159,7 +159,7 @@ pub fn build_created_record(
         if let Some((_, v)) = supplied.iter().find(|(k, _)| *k == field_def.name) {
             fields.push((field_def.name.clone(), v.clone()));
         } else if let Some(default) = &field_def.default {
-            fields.push((field_def.name.clone(), default.clone()));
+            fields.push((field_def.name.clone(), default.as_term().clone()));
         } else {
             // Mandatory field left unset; record the first, keep going so a
             // later badfield can still take priority.
@@ -15895,7 +15895,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 dreamvm_process::PendingIntrospect {
                     requester: requester.clone(),
                     req_ref,
-                    items: IntrospectItems::CheckProcessCode(module_term.clone()),
+                    items: IntrospectItems::CheckProcessCode(dreamvm_term::OffHeapTerm::detach(
+                        &module_term,
+                    )),
                     reply: reply.clone(),
                 },
             ) {
@@ -18760,9 +18762,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 ReprView::Tuple(_) => resolved,
                                 _ => Term::tuple(vec![key.clone(), resolved]),
                             };
-                            #[cfg(feature = "unsafe-arena")]
-                            let wrapped = wrapped.copy_into(&mut dreamvm_term::Arena::off_heap());
-                            list_items.push(KeyListItem::Resolved(wrapped));
+                            list_items.push(KeyListItem::Resolved(
+                                dreamvm_term::OffHeapTerm::detach(&wrapped),
+                            ));
                         }
                     }
                     IntrospectItems::KeyList(list_items)
@@ -18809,14 +18811,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             None => match key_term_to_snapshot_item(&key_term) {
                 Some(snap) => snap,
                 // Layer-6 single key -> resolved by the owner, replied bare.
-                None => IntrospectItems::OwnerLayer6(key_term.clone()),
+                None => IntrospectItems::OwnerLayer6(dreamvm_term::OffHeapTerm::detach(&key_term)),
             },
             Some(keys) => {
                 let mut list_items: Vec<KeyListItem> = Vec::with_capacity(keys.len());
                 for key in keys {
                     match key_term_to_snapshot_item(&key) {
                         Some(snap) => list_items.push(KeyListItem::Snapshot(snap)),
-                        None => list_items.push(KeyListItem::OwnerResolve(key)),
+                        None => list_items.push(KeyListItem::OwnerResolve(
+                            dreamvm_term::OffHeapTerm::detach(&key),
+                        )),
                     }
                 }
                 IntrospectItems::KeyList(list_items)
@@ -18829,7 +18833,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // Register the requester-side reply slot (the io_reply mechanism), keyed by
         // req_ref. The owner serve point routes a `CrossSchedSignal::IntrospectReply`
         // back; this scheduler's drain fills the slot; the trap future resolves.
-        let slot: std::sync::Arc<std::sync::Mutex<Option<Term>>> =
+        let slot: std::sync::Arc<std::sync::Mutex<Option<dreamvm_term::OffHeapTerm>>> =
             std::sync::Arc::new(std::sync::Mutex::new(None));
         if let Some(self_proc) = ctx.table.get_mut(caller.inner()) {
             self_proc
@@ -18898,17 +18902,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// `CrossSchedSignal::IntrospectReply` drain fills this requester-side
     /// `introspect_reply_waiters` slot. Same `bif_trap_step` tail-vs-non-tail
     /// discipline as [`Self::park_on_introspect_reply_cell`]; only the reply
-    /// transport differs (an `Arc<Mutex<Option<Term>>>` slot vs. the in-process
+    /// transport differs (an `Arc<Mutex<Option<OffHeapTerm>>>` slot vs. the in-process
     /// poll-cell) -- exactly mirroring the `io_reply_waiters` round-trip.
     fn park_on_introspect_slot(
         &mut self,
-        slot: std::sync::Arc<std::sync::Mutex<Option<Term>>>,
+        slot: std::sync::Arc<std::sync::Mutex<Option<dreamvm_term::OffHeapTerm>>>,
         is_tail: bool,
     ) -> Result<DispatchStep, InterpError> {
         let trap_future: dreamvm_process::TrapFuture = Box::pin(async move {
             std::future::poll_fn(move |_cx| {
                 match slot.lock().expect("introspect reply slot poisoned").take() {
-                    Some(result) => std::task::Poll::Ready(Ok(result)),
+                    Some(result) => std::task::Poll::Ready(Ok(result.into_term())),
                     None => std::task::Poll::Pending,
                 }
             })
@@ -19049,7 +19053,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             dreamvm_process::PendingIntrospect {
                 requester,
                 req_ref,
-                items: IntrospectItems::CheckProcessCode(module_term),
+                items: IntrospectItems::CheckProcessCode(dreamvm_term::OffHeapTerm::detach(
+                    &module_term,
+                )),
                 reply: reply.clone(),
             },
         ) {
@@ -22769,7 +22775,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         &mut self,
         src: &Operand,
         fail: &Label,
-        cases: &Vec<(Term, Label)>,
+        cases: &Vec<(OffHeapTerm, Label)>,
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         // Read-only scrutinee: borrow it, never clone. `select_val` only
@@ -22824,7 +22830,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         ip: usize,
         value: &Term,
         fail: Label,
-        cases: &[(Term, Label)],
+        cases: &[(OffHeapTerm, Label)],
     ) -> Label {
         match module.select_val_index_lookup(ip, value) {
             Some(Some(label)) => label,
@@ -22834,7 +22840,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     #[inline(always)]
-    fn select_val_linear_target(cases: &[(Term, Label)], value: &Term, fail: Label) -> Label {
+    fn select_val_linear_target(
+        cases: &[(OffHeapTerm, Label)],
+        value: &Term,
+        fail: Label,
+    ) -> Label {
         cases
             .iter()
             .find(|(case_val, _)| case_val == value)
@@ -27153,7 +27163,7 @@ fn drain_signals(
                         );
                         let error_term = Term::tuple(vec![error_atom, terminated_atom]);
                         if let Ok(mut guard) = slot.lock() {
-                            *guard = Some(error_term);
+                            *guard = Some(dreamvm_term::OffHeapTerm::detach(&error_term));
                         }
                     }
                     // The producer captures the monitor object while the
@@ -27168,7 +27178,7 @@ fn drain_signals(
                         Some(tag) => {
                             dreamvm_process::signal_queue::down_message_with_object_tagged(
                                 &ref_id,
-                                tag,
+                                tag.into_term(),
                                 object,
                                 reason,
                                 ctx.atom_table,
@@ -27647,7 +27657,7 @@ fn eval_operand<P: SchedulingPolicy>(
     process: &ProcessImpl<P>,
 ) -> Result<Term, InterpError> {
     match op {
-        Operand::Literal(t) => Ok(t.clone()),
+        Operand::Literal(t) => Ok(t.as_term().clone()),
         Operand::Register(reg @ Register::X(idx)) => {
             let idx = *idx as usize;
             // An X read of an allocated slot returns it; a read of a
@@ -27699,7 +27709,7 @@ fn peek_operand<'a, P: SchedulingPolicy>(
     process: &'a ProcessImpl<P>,
 ) -> Result<&'a Term, InterpError> {
     match op {
-        Operand::Literal(t) => Ok(t),
+        Operand::Literal(t) => Ok(t.as_term()),
         Operand::Register(reg @ Register::X(idx)) => {
             let idx = *idx as usize;
             // A read of a valid-but-never-written index (>= len, < X_REG_COUNT)
@@ -27737,8 +27747,9 @@ fn peek_operand<'a, P: SchedulingPolicy>(
 /// -- no `unsafe`, no per-thread duplication.
 #[inline]
 fn unwritten_x_nil() -> &'static Term {
-    static NIL: std::sync::OnceLock<Term> = std::sync::OnceLock::new();
-    NIL.get_or_init(Term::nil)
+    static NIL: std::sync::OnceLock<dreamvm_term::OffHeapTerm> = std::sync::OnceLock::new();
+    NIL.get_or_init(|| dreamvm_term::OffHeapTerm::detach(&Term::nil()))
+        .as_term()
 }
 
 // ---------------------------------------------------------------------------
@@ -27757,7 +27768,7 @@ fn unwritten_x_nil() -> &'static Term {
 #[inline]
 fn peek_int_operand<P: SchedulingPolicy>(op: &Operand, process: &ProcessImpl<P>) -> Option<i64> {
     let term = match op {
-        Operand::Literal(t) => t,
+        Operand::Literal(t) => t.as_term(),
         Operand::Register(Register::X(idx)) => process.x_regs.get(*idx as usize)?,
         Operand::Register(Register::Y(idx)) => {
             let y_top = process.y_top;
@@ -28901,7 +28912,7 @@ fn serve_introspect_items(
                     erly_symbols::Atom::from_utf8(b"dictionary")
                         .expect("dictionary is a valid ASCII atom"),
                 ),
-                lookup_key.clone(),
+                lookup_key.as_term().clone(),
             ])
         }
         IntrospectItems::StackSize => Term::atom(
@@ -28950,7 +28961,7 @@ fn serve_introspect_items(
         // reaches this layer-7-only term builder. Degrade to `[]` rather than
         // panic if a future path ever routes it here (resilience.md).
         IntrospectItems::OwnerLayer6(layer6_key) => {
-            return Term::tuple(vec![layer6_key.clone(), Term::nil()]);
+            return Term::tuple(vec![layer6_key.as_term().clone(), Term::nil()]);
         }
     };
     process_info_self_exec_state(&key, state).unwrap_or_else(|| Term::tuple(vec![key, Term::nil()]))
@@ -28999,7 +29010,9 @@ fn key_term_to_snapshot_item(
                 && matches!(elems[0].view(), ReprView::Atom(a)
                     if a.atom().as_str() == "dictionary") =>
         {
-            Some(IntrospectItems::DictionaryKey(elems[1].clone()))
+            Some(IntrospectItems::DictionaryKey(
+                dreamvm_term::OffHeapTerm::detach(&elems[1]),
+            ))
         }
         _ => None,
     }
@@ -29038,12 +29051,12 @@ fn serve_introspect_key_list(
     for item in items {
         let entry = match item {
             KeyListItem::Snapshot(snap) => serve_introspect_items(snap, state),
-            KeyListItem::Resolved(term) => term.clone(),
+            KeyListItem::Resolved(term) => term.as_term().clone(),
             // K-A 5f: `OwnerResolve` layer-6 entries are pre-resolved to
             // `Resolved` by the owner's `IntrospectRequest` drain arm before the
             // request is parked, so the serve point never sees one. Emit the raw
             // key wrapped as `{Key, []}` defensively rather than panic.
-            KeyListItem::OwnerResolve(key) => Term::tuple(vec![key.clone(), Term::nil()]),
+            KeyListItem::OwnerResolve(key) => Term::tuple(vec![key.as_term().clone(), Term::nil()]),
         };
         entries.push(entry);
     }
@@ -29151,12 +29164,14 @@ fn serve_introspect_items_hibernate_aware(
             let entries: Vec<Term> = list_items
                 .iter()
                 .map(|item| match item {
-                    KeyListItem::Resolved(term) => term.clone(),
+                    KeyListItem::Resolved(term) => term.as_term().clone(),
                     KeyListItem::Snapshot(snap) => hibernated_introspect_override(snap)
                         .unwrap_or_else(|| serve_introspect_items(snap, state)),
                     // K-A 5f: pre-resolved at the owner drain before parking;
                     // unreachable here. Emit `{Key, []}` defensively.
-                    KeyListItem::OwnerResolve(key) => Term::tuple(vec![key.clone(), Term::nil()]),
+                    KeyListItem::OwnerResolve(key) => {
+                        Term::tuple(vec![key.as_term().clone(), Term::nil()])
+                    }
                 })
                 .collect();
             let mut list = Term::nil();
@@ -29590,6 +29605,16 @@ mod tests {
     use dreamvm_ir::{AtomLowerer, DreamModule, Instruction, Label, Operand, Register, lower};
     use dreamvm_loader::parse_beam;
     use dreamvm_term::{AtomIndex, FunClosure, ReprOwned, ReprView, Term};
+
+    macro_rules! lit {
+        ($term:expr) => {
+            Operand::Literal(dreamvm_term::OffHeapTerm::detach(&$term))
+        };
+    }
+
+    fn off(term: Term) -> dreamvm_term::OffHeapTerm {
+        dreamvm_term::OffHeapTerm::detach(&term)
+    }
 
     // -----------------------------------------------------------------------
     // R6 -- the inline-apply suspend fault (native-boundary-substrate 2.3)
@@ -31577,10 +31602,10 @@ mod tests {
         // Attributes: [{vsn, [1]}] -- a typical OTP attribute shape.
         let vsn_atom = Term::atom(Sym::from_utf8(b"vsn").unwrap());
         let vsn_list = Term::cons(Term::from(1i64), Term::nil());
-        let attributes = Some(Term::cons(
+        let attributes = Some(off(Term::cons(
             Term::tuple(vec![vsn_atom, vsn_list]),
             Term::nil(),
-        ));
+        )));
 
         let metadata = ModuleMetadata {
             exports,
@@ -31987,15 +32012,15 @@ mod tests {
         let instructions = vec![
             Instruction::Label { n: 1 },
             Instruction::Move {
-                src: Operand::Literal(Term::atom_indexed(target_mod.clone())),
+                src: lit!(Term::atom_indexed(target_mod.clone())),
                 dst: Register::X(0),
             },
             Instruction::Move {
-                src: Operand::Literal(Term::atom_indexed(target_fun.clone())),
+                src: lit!(Term::atom_indexed(target_fun.clone())),
                 dst: Register::X(1),
             },
             Instruction::Move {
-                src: Operand::Literal(target_args.clone()),
+                src: lit!(target_args.clone()),
                 dst: Register::X(2),
             },
             Instruction::CallExt {
@@ -32088,11 +32113,11 @@ mod tests {
         let instructions = vec![
             Instruction::Label { n: 1 },
             Instruction::Move {
-                src: Operand::Literal(external_fun.clone()),
+                src: lit!(external_fun.clone()),
                 dst: Register::X(0),
             },
             Instruction::Move {
-                src: Operand::Literal(target_args.clone()),
+                src: lit!(target_args.clone()),
                 dst: Register::X(1),
             },
             Instruction::CallExt {
@@ -32199,7 +32224,7 @@ mod tests {
         let bif_table = BifTable::new();
         let module = minimal_module(vec![
             Instruction::Move {
-                src: Operand::Literal(Term::from(42i64)),
+                src: lit!(Term::from(42i64)),
                 dst: Register::X(1),
             },
             Instruction::Return,
@@ -32225,7 +32250,7 @@ mod tests {
                 live: 0,
             },
             Instruction::Move {
-                src: Operand::Literal(Term::from(7i64)),
+                src: lit!(Term::from(7i64)),
                 dst: Register::Y(0),
             },
             Instruction::Return,
@@ -32317,7 +32342,7 @@ mod tests {
             },
             // ip 1
             Instruction::Move {
-                src: Operand::Literal(Term::from(42i64)),
+                src: lit!(Term::from(42i64)),
                 dst: Register::Y(2),
             },
             // ip 2 -- outer catch (handler = label 20)
@@ -32332,15 +32357,15 @@ mod tests {
             },
             // ip 4..7 -- raise inner exception
             Instruction::Move {
-                src: Operand::Literal(error_atom.clone()),
+                src: lit!(error_atom.clone()),
                 dst: Register::X(0),
             },
             Instruction::Move {
-                src: Operand::Literal(reason1.clone()),
+                src: lit!(reason1.clone()),
                 dst: Register::X(1),
             },
             Instruction::Move {
-                src: Operand::Literal(Term::nil()),
+                src: lit!(Term::nil()),
                 dst: Register::X(2),
             },
             Instruction::RawRaise, // ip 7
@@ -32351,15 +32376,15 @@ mod tests {
             Instruction::Deallocate { n: 2 }, // ip 11: y_top = 1
             // ip 12..15 -- raise outer exception
             Instruction::Move {
-                src: Operand::Literal(error_atom.clone()),
+                src: lit!(error_atom.clone()),
                 dst: Register::X(0),
             },
             Instruction::Move {
-                src: Operand::Literal(reason2.clone()),
+                src: lit!(reason2.clone()),
                 dst: Register::X(1),
             },
             Instruction::Move {
-                src: Operand::Literal(Term::nil()),
+                src: lit!(Term::nil()),
                 dst: Register::X(2),
             },
             Instruction::RawRaise, // ip 15
@@ -32405,15 +32430,15 @@ mod tests {
 
         let module = minimal_module(vec![
             Instruction::Move {
-                src: Operand::Literal(bad_class),
+                src: lit!(bad_class),
                 dst: Register::X(0),
             },
             Instruction::Move {
-                src: Operand::Literal(reason),
+                src: lit!(reason),
                 dst: Register::X(1),
             },
             Instruction::Move {
-                src: Operand::Literal(Term::nil()),
+                src: lit!(Term::nil()),
                 dst: Register::X(2),
             },
             Instruction::RawRaise,
@@ -32442,12 +32467,12 @@ mod tests {
             // ip 0
             Instruction::IsEqExact {
                 fail: Label(1),
-                a: Operand::Literal(Term::from(5i64)),
-                b: Operand::Literal(Term::from(5i64)),
+                a: lit!(Term::from(5i64)),
+                b: lit!(Term::from(5i64)),
             },
             // ip 1
             Instruction::Move {
-                src: Operand::Literal(Term::from(42i64)),
+                src: lit!(Term::from(42i64)),
                 dst: Register::X(0),
             },
             // ip 2
@@ -32456,7 +32481,7 @@ mod tests {
             Instruction::Label { n: 1 },
             // ip 4
             Instruction::Move {
-                src: Operand::Literal(Term::from(-1i64)),
+                src: lit!(Term::from(-1i64)),
                 dst: Register::X(0),
             },
             // ip 5
@@ -32482,12 +32507,12 @@ mod tests {
             // ip 0
             Instruction::IsEqExact {
                 fail: Label(1),
-                a: Operand::Literal(Term::from(1i64)),
-                b: Operand::Literal(Term::from(2i64)),
+                a: lit!(Term::from(1i64)),
+                b: lit!(Term::from(2i64)),
             },
             // ip 1: normal fall-through path (should not reach here)
             Instruction::Move {
-                src: Operand::Literal(Term::from(0i64)),
+                src: lit!(Term::from(0i64)),
                 dst: Register::X(0),
             },
             // ip 2
@@ -32496,7 +32521,7 @@ mod tests {
             Instruction::Label { n: 1 },
             // ip 4
             Instruction::Move {
-                src: Operand::Literal(Term::from(99i64)),
+                src: lit!(Term::from(99i64)),
                 dst: Register::X(0),
             },
             // ip 5
@@ -32520,8 +32545,8 @@ mod tests {
 
         let module = minimal_module(vec![Instruction::IsEqExact {
             fail: Label::NO_FAIL,
-            a: Operand::Literal(Term::from(1i64)),
-            b: Operand::Literal(Term::from(2i64)),
+            a: lit!(Term::from(1i64)),
+            b: lit!(Term::from(2i64)),
         }]);
         let mut process = make_process();
         process.ip = 0;
@@ -32542,16 +32567,16 @@ mod tests {
             Instruction::IsEqExact {
                 fail: Label(1),
                 a: Operand::Register(Register::X(900)),
-                b: Operand::Literal(Term::nil()),
+                b: lit!(Term::nil()),
             },
             Instruction::Move {
-                src: Operand::Literal(Term::from(1i64)),
+                src: lit!(Term::from(1i64)),
                 dst: Register::X(0),
             },
             Instruction::Return,
             Instruction::Label { n: 1 },
             Instruction::Move {
-                src: Operand::Literal(Term::from(0i64)),
+                src: lit!(Term::from(0i64)),
                 dst: Register::X(0),
             },
             Instruction::Return,
@@ -32584,8 +32609,8 @@ mod tests {
                 fail: Label::NO_FAIL,
                 live: 2,
                 bif: add_ref,
-                a: Operand::Literal(Term::from(3i64)),
-                b: Operand::Literal(Term::from(4i64)),
+                a: lit!(Term::from(3i64)),
+                b: lit!(Term::from(4i64)),
                 dst: Register::X(0),
             },
             Instruction::Return,
@@ -32617,13 +32642,13 @@ mod tests {
                 fail: Label(1),
                 live: 1,
                 bif: add_ref,
-                a: Operand::Literal(bad_arg),
-                b: Operand::Literal(Term::from(1i64)),
+                a: lit!(bad_arg),
+                b: lit!(Term::from(1i64)),
                 dst: Register::X(0),
             },
             // ip 1: normal fall-through (must NOT be reached)
             Instruction::Move {
-                src: Operand::Literal(Term::from(0i64)),
+                src: lit!(Term::from(0i64)),
                 dst: Register::X(0),
             },
             Instruction::Return,
@@ -32631,7 +32656,7 @@ mod tests {
             Instruction::Label { n: 1 },
             // ip 4
             Instruction::Move {
-                src: Operand::Literal(Term::from(-1i64)),
+                src: lit!(Term::from(-1i64)),
                 dst: Register::X(0),
             },
             Instruction::Return,
@@ -32665,8 +32690,8 @@ mod tests {
                 fail: Label::NO_FAIL,
                 live: 1,
                 bif: add_ref,
-                a: Operand::Literal(bad_arg),
-                b: Operand::Literal(Term::from(1i64)),
+                a: lit!(bad_arg),
+                b: lit!(Term::from(1i64)),
                 dst: Register::X(0),
             },
             Instruction::Return,
@@ -32689,26 +32714,29 @@ mod tests {
         let module = minimal_module(vec![
             // ip 0: X[0] = 2; then select_val X[0]
             Instruction::Move {
-                src: Operand::Literal(Term::from(2i64)),
+                src: lit!(Term::from(2i64)),
                 dst: Register::X(0),
             },
             // ip 1
             Instruction::SelectVal {
                 src: Operand::Register(Register::X(0)),
                 fail: Label(99),
-                cases: vec![(Term::from(1i64), Label(1)), (Term::from(2i64), Label(2))],
+                cases: vec![
+                    (off(Term::from(1i64)), Label(1)),
+                    (off(Term::from(2i64)), Label(2)),
+                ],
             },
             // ip 2: Label(1) -- case 1 (should not reach)
             Instruction::Label { n: 1 },
             Instruction::Move {
-                src: Operand::Literal(Term::from(10i64)),
+                src: lit!(Term::from(10i64)),
                 dst: Register::X(0),
             },
             Instruction::Return,
             // ip 5: Label(2) -- case 2 (should reach)
             Instruction::Label { n: 2 },
             Instruction::Move {
-                src: Operand::Literal(Term::from(20i64)),
+                src: lit!(Term::from(20i64)),
                 dst: Register::X(0),
             },
             Instruction::Return,
@@ -32725,14 +32753,14 @@ mod tests {
         let bif_table = BifTable::new();
 
         let mut cases = Vec::new();
-        cases.push((Term::from(7i64), Label(1)));
+        cases.push((off(Term::from(7i64)), Label(1)));
         for n in 0..DreamModule::SELECT_VAL_INDEX_MIN_CASES {
-            cases.push((Term::from(n as i64), Label(2)));
+            cases.push((off(Term::from(n as i64)), Label(2)));
         }
 
         let module = minimal_module(vec![
             Instruction::Move {
-                src: Operand::Literal(Term::from(7i64)),
+                src: lit!(Term::from(7i64)),
                 dst: Register::X(0),
             },
             Instruction::SelectVal {
@@ -32742,13 +32770,13 @@ mod tests {
             },
             Instruction::Label { n: 1 },
             Instruction::Move {
-                src: Operand::Literal(Term::from(10i64)),
+                src: lit!(Term::from(10i64)),
                 dst: Register::X(0),
             },
             Instruction::Return,
             Instruction::Label { n: 2 },
             Instruction::Move {
-                src: Operand::Literal(Term::from(20i64)),
+                src: lit!(Term::from(20i64)),
                 dst: Register::X(0),
             },
             Instruction::Return,
@@ -32768,26 +32796,26 @@ mod tests {
         let module = minimal_module(vec![
             // ip 0
             Instruction::Move {
-                src: Operand::Literal(Term::from(99i64)),
+                src: lit!(Term::from(99i64)),
                 dst: Register::X(0),
             },
             // ip 1: no case matches 99
             Instruction::SelectVal {
                 src: Operand::Register(Register::X(0)),
                 fail: Label(1),
-                cases: vec![(Term::from(1i64), Label(2))],
+                cases: vec![(off(Term::from(1i64)), Label(2))],
             },
             // ip 2: Label(2) -- case (unreachable here)
             Instruction::Label { n: 2 },
             Instruction::Move {
-                src: Operand::Literal(Term::from(0i64)),
+                src: lit!(Term::from(0i64)),
                 dst: Register::X(0),
             },
             Instruction::Return,
             // ip 5: Label(1) -- fail
             Instruction::Label { n: 1 },
             Instruction::Move {
-                src: Operand::Literal(Term::from(-1i64)),
+                src: lit!(Term::from(-1i64)),
                 dst: Register::X(0),
             },
             Instruction::Return,
@@ -32822,7 +32850,7 @@ mod tests {
             Instruction::Label { n: 2 }, // ip 3
             Instruction::Move {
                 // ip 4
-                src: Operand::Literal(Term::from(7i64)),
+                src: lit!(Term::from(7i64)),
                 dst: Register::X(0),
             },
             Instruction::Return, // ip 5
@@ -32851,7 +32879,7 @@ mod tests {
             Instruction::Label { n: 2 }, // ip 3
             Instruction::Move {
                 // ip 4
-                src: Operand::Literal(Term::from(42i64)),
+                src: lit!(Term::from(42i64)),
                 dst: Register::X(0),
             },
             Instruction::Return, // ip 5
@@ -32873,16 +32901,16 @@ mod tests {
         let module = minimal_module(vec![
             Instruction::IsInteger {
                 fail: Label(1),
-                src: Operand::Literal(Term::from(5i64)),
+                src: lit!(Term::from(5i64)),
             },
             Instruction::Move {
-                src: Operand::Literal(Term::from(1i64)),
+                src: lit!(Term::from(1i64)),
                 dst: Register::X(0),
             },
             Instruction::Return,
             Instruction::Label { n: 1 },
             Instruction::Move {
-                src: Operand::Literal(Term::from(0i64)),
+                src: lit!(Term::from(0i64)),
                 dst: Register::X(0),
             },
             Instruction::Return,
@@ -32909,16 +32937,16 @@ mod tests {
         let module = minimal_module(vec![
             Instruction::IsInteger {
                 fail: Label(1),
-                src: Operand::Literal(big),
+                src: lit!(big),
             },
             Instruction::Move {
-                src: Operand::Literal(Term::from(1i64)),
+                src: lit!(Term::from(1i64)),
                 dst: Register::X(0),
             },
             Instruction::Return,
             Instruction::Label { n: 1 },
             Instruction::Move {
-                src: Operand::Literal(Term::from(0i64)),
+                src: lit!(Term::from(0i64)),
                 dst: Register::X(0),
             },
             Instruction::Return,
@@ -32955,16 +32983,16 @@ mod tests {
         let module = minimal_module(vec![
             Instruction::IsMap {
                 fail: Label(1),
-                src: Operand::Literal(big_map),
+                src: lit!(big_map),
             },
             Instruction::Move {
-                src: Operand::Literal(Term::from(1i64)),
+                src: lit!(Term::from(1i64)),
                 dst: Register::X(0),
             },
             Instruction::Return,
             Instruction::Label { n: 1 },
             Instruction::Move {
-                src: Operand::Literal(Term::from(0i64)),
+                src: lit!(Term::from(0i64)),
                 dst: Register::X(0),
             },
             Instruction::Return,
@@ -32992,16 +33020,16 @@ mod tests {
         let module = minimal_module(vec![
             Instruction::IsInteger {
                 fail: Label(1),
-                src: Operand::Literal(atom_val),
+                src: lit!(atom_val),
             },
             Instruction::Move {
-                src: Operand::Literal(Term::from(1i64)),
+                src: lit!(Term::from(1i64)),
                 dst: Register::X(0),
             },
             Instruction::Return,
             Instruction::Label { n: 1 },
             Instruction::Move {
-                src: Operand::Literal(Term::from(0i64)),
+                src: lit!(Term::from(0i64)),
                 dst: Register::X(0),
             },
             Instruction::Return,
@@ -33025,16 +33053,16 @@ mod tests {
         let module = minimal_module(vec![
             Instruction::IsAtom {
                 fail: Label(1),
-                src: Operand::Literal(atom_val),
+                src: lit!(atom_val),
             },
             Instruction::Move {
-                src: Operand::Literal(Term::from(1i64)),
+                src: lit!(Term::from(1i64)),
                 dst: Register::X(0),
             },
             Instruction::Return,
             Instruction::Label { n: 1 },
             Instruction::Move {
-                src: Operand::Literal(Term::from(0i64)),
+                src: lit!(Term::from(0i64)),
                 dst: Register::X(0),
             },
             Instruction::Return,
@@ -33054,16 +33082,16 @@ mod tests {
         let module = minimal_module(vec![
             Instruction::IsAtom {
                 fail: Label(1),
-                src: Operand::Literal(Term::from(42i64)),
+                src: lit!(Term::from(42i64)),
             },
             Instruction::Move {
-                src: Operand::Literal(Term::from(1i64)),
+                src: lit!(Term::from(1i64)),
                 dst: Register::X(0),
             },
             Instruction::Return,
             Instruction::Label { n: 1 },
             Instruction::Move {
-                src: Operand::Literal(Term::from(0i64)),
+                src: lit!(Term::from(0i64)),
                 dst: Register::X(0),
             },
             Instruction::Return,
@@ -33593,7 +33621,7 @@ mod tests {
             },
             Instruction::Label { n: 2 },
             Instruction::Move {
-                src: Operand::Literal(Term::int(0)),
+                src: lit!(Term::int(0)),
                 dst: Register::X(0),
             },
             Instruction::Call {
@@ -33609,7 +33637,7 @@ mod tests {
             },
             Instruction::Label { n: 4 },
             Instruction::Move {
-                src: Operand::Literal(Term::int(7)),
+                src: lit!(Term::int(7)),
                 dst: Register::X(0),
             },
             Instruction::Return,
@@ -33684,7 +33712,7 @@ mod tests {
             fi(&leaf),
             Instruction::Label { n: 6 },
             Instruction::Move {
-                src: Operand::Literal(Term::int(7)),
+                src: lit!(Term::int(7)),
                 dst: Register::X(0),
             }, // real body returns 7
             Instruction::Return,
@@ -33782,7 +33810,7 @@ mod tests {
             },
             Instruction::Label { n: 2 },
             Instruction::Move {
-                src: Operand::Literal(Term::int(7)),
+                src: lit!(Term::int(7)),
                 dst: Register::X(0),
             },
             Instruction::Return,
@@ -33851,7 +33879,7 @@ mod tests {
         // X(9999) is past the logical X_REG_COUNT (1024): genuinely out of
         // bounds, so the write errors rather than growing the bank.
         let module = minimal_module(vec![Instruction::Move {
-            src: Operand::Literal(Term::from(1i64)),
+            src: lit!(Term::from(1i64)),
             dst: Register::X(9999),
         }]);
         let mut process = make_process();
@@ -33911,7 +33939,7 @@ mod tests {
         //   ip 5: Return             -- return from inner stub
         let module = minimal_module(vec![
             Instruction::Move {
-                src: Operand::Literal(Term::from(42i64)),
+                src: lit!(Term::from(42i64)),
                 dst: Register::X(0),
             },
             Instruction::Call {
@@ -34707,11 +34735,11 @@ mod tests {
                 fail: Label(30),
             },
             Instruction::Move {
-                src: Operand::Literal(foo),
+                src: lit!(foo),
                 dst: Register::X(0),
             },
             Instruction::Move {
-                src: Operand::Literal(bar),
+                src: lit!(bar),
                 dst: Register::X(1),
             },
             Instruction::Call {
@@ -34817,15 +34845,15 @@ mod tests {
                 fail: Label(20),
             },
             Instruction::Move {
-                src: Operand::Literal(atom(b"erlang")),
+                src: lit!(atom(b"erlang")),
                 dst: Register::X(0),
             },
             Instruction::Move {
-                src: Operand::Literal(atom(b"term_to_binary")),
+                src: lit!(atom(b"term_to_binary")),
                 dst: Register::X(1),
             },
             Instruction::Move {
-                src: Operand::Literal(args.clone()),
+                src: lit!(args.clone()),
                 dst: Register::X(2),
             },
             Instruction::CallExt {
@@ -34926,19 +34954,19 @@ mod tests {
                 fail: Label(20),
             },
             Instruction::Move {
-                src: Operand::Literal(foo),
+                src: lit!(foo),
                 dst: Register::X(0),
             },
             Instruction::Move {
-                src: Operand::Literal(bar),
+                src: lit!(bar),
                 dst: Register::X(1),
             },
             Instruction::Move {
-                src: Operand::Literal(atom(b"erlang")),
+                src: lit!(atom(b"erlang")),
                 dst: Register::X(2),
             },
             Instruction::Move {
-                src: Operand::Literal(atom(b"term_to_binary")),
+                src: lit!(atom(b"term_to_binary")),
                 dst: Register::X(3),
             },
             Instruction::Apply { arity: 2 },
@@ -35053,8 +35081,8 @@ mod tests {
                 fail: Label::NO_FAIL,
                 live: 0,
                 bif: div_bif,
-                a: Operand::Literal(Term::int(1)),
-                b: Operand::Literal(Term::int(0)),
+                a: lit!(Term::int(1)),
+                b: lit!(Term::int(0)),
                 dst: Register::X(0),
             },
             Instruction::CatchEnd { y: 0 },
@@ -35205,11 +35233,11 @@ mod tests {
                 fail: Label(20),
             },
             Instruction::Move {
-                src: Operand::Literal(bin.clone()),
+                src: lit!(bin.clone()),
                 dst: Register::X(0),
             },
             Instruction::Move {
-                src: Operand::Literal(bad_range.clone()),
+                src: lit!(bad_range.clone()),
                 dst: Register::X(1),
             },
             Instruction::CallExt { arity: 2, dest },
@@ -35416,8 +35444,8 @@ mod tests {
                 fail: Label::NO_FAIL,
                 live: 0,
                 bif: div_bif,
-                a: Operand::Literal(Term::int(1)),
-                b: Operand::Literal(Term::int(0)),
+                a: lit!(Term::int(1)),
+                b: lit!(Term::int(0)),
                 dst: Register::X(0),
             },
             Instruction::Return,
@@ -36052,13 +36080,13 @@ mod tests {
             Instruction::Jump { label: Label(2) }, // ip 0: jump past ip 1
             Instruction::Move {
                 // ip 1: never reached
-                src: Operand::Literal(Term::from(0i64)),
+                src: lit!(Term::from(0i64)),
                 dst: Register::X(0),
             },
             Instruction::Label { n: 2 }, // ip 2
             Instruction::Move {
                 // ip 3
-                src: Operand::Literal(Term::from(42i64)),
+                src: lit!(Term::from(42i64)),
                 dst: Register::X(0),
             },
             Instruction::Return, // ip 4
@@ -36075,7 +36103,7 @@ mod tests {
         use dreamvm_error::Class;
         let bif_table = BifTable::new();
         let module = minimal_module(vec![Instruction::CaseEnd {
-            src: Operand::Literal(Term::from(99i64)),
+            src: lit!(Term::from(99i64)),
         }]);
         let mut process = make_process();
         process.ip = 0;
@@ -36124,7 +36152,7 @@ mod tests {
                 fail: Label(1),
             },
             Instruction::CaseEnd {
-                src: Operand::Literal(Term::from(99i64)),
+                src: lit!(Term::from(99i64)),
             },
             Instruction::Return,
             Instruction::Label { n: 1 },
@@ -36231,13 +36259,13 @@ mod tests {
                 src: Operand::Register(Register::X(0)),
             },
             Instruction::Move {
-                src: Operand::Literal(Term::from(42i64)),
+                src: lit!(Term::from(42i64)),
                 dst: Register::X(0),
             },
             Instruction::Return,
             Instruction::Label { n: 1 },
             Instruction::Move {
-                src: Operand::Literal(Term::from(-1i64)),
+                src: lit!(Term::from(-1i64)),
                 dst: Register::X(0),
             },
             Instruction::Return,
@@ -36271,13 +36299,13 @@ mod tests {
                 src: Operand::Register(Register::X(0)),
             },
             Instruction::Move {
-                src: Operand::Literal(Term::from(1i64)),
+                src: lit!(Term::from(1i64)),
                 dst: Register::X(0),
             },
             Instruction::Return,
             Instruction::Label { n: 1 },
             Instruction::Move {
-                src: Operand::Literal(Term::from(0i64)),
+                src: lit!(Term::from(0i64)),
                 dst: Register::X(0),
             },
             Instruction::Return,
@@ -36326,13 +36354,13 @@ mod tests {
                 src: Operand::Register(Register::X(0)),
             },
             Instruction::Move {
-                src: Operand::Literal(Term::from(1i64)),
+                src: lit!(Term::from(1i64)),
                 dst: Register::X(0),
             },
             Instruction::Return,
             Instruction::Label { n: 1 },
             Instruction::Move {
-                src: Operand::Literal(Term::from(0i64)),
+                src: lit!(Term::from(0i64)),
                 dst: Register::X(0),
             },
             Instruction::Return,
@@ -36374,21 +36402,21 @@ mod tests {
             // ip 1: Label(1) -- arity 1 branch
             Instruction::Label { n: 1 },
             Instruction::Move {
-                src: Operand::Literal(Term::from(100i64)),
+                src: lit!(Term::from(100i64)),
                 dst: Register::X(0),
             },
             Instruction::Return,
             // ip 4: Label(2) -- arity 2 branch
             Instruction::Label { n: 2 },
             Instruction::Move {
-                src: Operand::Literal(Term::from(200i64)),
+                src: lit!(Term::from(200i64)),
                 dst: Register::X(0),
             },
             Instruction::Return,
             // ip 7: Label(3) -- fail/other branch
             Instruction::Label { n: 3 },
             Instruction::Move {
-                src: Operand::Literal(Term::from(-1i64)),
+                src: lit!(Term::from(-1i64)),
                 dst: Register::X(0),
             },
             Instruction::Return,
@@ -36433,15 +36461,15 @@ mod tests {
                 live: 0,
             },
             Instruction::Move {
-                src: Operand::Literal(Term::from(10i64)),
+                src: lit!(Term::from(10i64)),
                 dst: Register::Y(0),
             },
             Instruction::Move {
-                src: Operand::Literal(Term::from(20i64)),
+                src: lit!(Term::from(20i64)),
                 dst: Register::Y(1),
             },
             Instruction::Move {
-                src: Operand::Literal(Term::from(30i64)),
+                src: lit!(Term::from(30i64)),
                 dst: Register::Y(2),
             },
             Instruction::Trim {
@@ -36495,11 +36523,11 @@ mod tests {
                 live: 0,
             },
             Instruction::Move {
-                src: Operand::Literal(big.clone()),
+                src: lit!(big.clone()),
                 dst: Register::Y(0),
             },
             Instruction::Move {
-                src: Operand::Literal(Term::from(7i64)),
+                src: lit!(Term::from(7i64)),
                 dst: Register::Y(1),
             },
             Instruction::Trim {
@@ -36546,12 +36574,12 @@ mod tests {
             Instruction::GetMapElements {
                 fail: Label(1),
                 src: Operand::Register(Register::X(0)),
-                pairs: vec![(Operand::Literal(key_term), Register::X(1))],
+                pairs: vec![(lit!(key_term), Register::X(1))],
             },
             Instruction::Return,
             Instruction::Label { n: 1 },
             Instruction::Move {
-                src: Operand::Literal(Term::from(-1i64)),
+                src: lit!(Term::from(-1i64)),
                 dst: Register::X(0),
             },
             Instruction::Return,
@@ -36580,7 +36608,7 @@ mod tests {
             Instruction::GetMapElements {
                 fail: Label(1),
                 src: Operand::Register(Register::X(0)),
-                pairs: vec![(Operand::Literal(absent.clone()), Register::X(1))],
+                pairs: vec![(lit!(absent.clone()), Register::X(1))],
             },
             Instruction::Return,
             Instruction::Label { n: 1 },
@@ -36604,8 +36632,8 @@ mod tests {
                 fail: Label(1),
                 src: Operand::Register(Register::X(0)),
                 pairs: vec![
-                    (Operand::Literal(present.clone()), Register::X(1)),
-                    (Operand::Literal(absent.clone()), Register::X(2)),
+                    (lit!(present.clone()), Register::X(1)),
+                    (lit!(absent.clone()), Register::X(2)),
                 ],
             },
             Instruction::Return,
@@ -36641,10 +36669,7 @@ mod tests {
                 fail: Label::NO_FAIL,
                 src: Operand::Register(Register::X(0)),
                 dst: Register::X(0),
-                pairs: vec![(
-                    Operand::Literal(key.clone()),
-                    Operand::Literal(new_val.clone()),
-                )],
+                pairs: vec![(lit!(key.clone()), lit!(new_val.clone()))],
             },
             Instruction::Return,
         ]);
@@ -36675,7 +36700,7 @@ mod tests {
                 size: 3,
                 src: Operand::Register(Register::X(0)),
                 dst: Register::X(0),
-                updates: vec![(2, Operand::Literal(Term::from(99i64)))],
+                updates: vec![(2, lit!(Term::from(99i64)))],
             },
             Instruction::Return,
         ]);
@@ -36832,13 +36857,13 @@ mod tests {
                 src: Operand::Register(Register::X(0)),
             },
             Instruction::Move {
-                src: Operand::Literal(Term::from(1i64)),
+                src: lit!(Term::from(1i64)),
                 dst: Register::X(0),
             },
             Instruction::Return,
             Instruction::Label { n: 1 },
             Instruction::Move {
-                src: Operand::Literal(Term::from(0i64)),
+                src: lit!(Term::from(0i64)),
                 dst: Register::X(0),
             },
             Instruction::Return,
@@ -36893,7 +36918,7 @@ mod tests {
             },
             // unreachable: move 0 then return would be "no-exception path"
             Instruction::Move {
-                src: Operand::Literal(Term::from(0i64)),
+                src: lit!(Term::from(0i64)),
                 dst: Register::X(0),
             },
             Instruction::Return,
@@ -36950,14 +36975,14 @@ mod tests {
                 fail: Label(1),
             },
             Instruction::Move {
-                src: Operand::Literal(Term::from(99i64)),
+                src: lit!(Term::from(99i64)),
                 dst: Register::X(0),
             },
             Instruction::CatchEnd { y: 0 },
             Instruction::Return,
             Instruction::Label { n: 1 },
             Instruction::Move {
-                src: Operand::Literal(Term::from(-1i64)),
+                src: lit!(Term::from(-1i64)),
                 dst: Register::X(0),
             },
             Instruction::Return,
@@ -37077,14 +37102,14 @@ mod tests {
                 fail: Label(1),
             },
             Instruction::Move {
-                src: Operand::Literal(Term::from(55i64)),
+                src: lit!(Term::from(55i64)),
                 dst: Register::X(0),
             },
             Instruction::TryEnd { y: 0 },
             Instruction::Return,
             Instruction::Label { n: 1 },
             Instruction::Move {
-                src: Operand::Literal(Term::from(-1i64)),
+                src: lit!(Term::from(-1i64)),
                 dst: Register::X(0),
             },
             Instruction::Return,
@@ -38412,11 +38437,11 @@ mod tests {
         // Op path: `Name ! Msg` via Instruction::Send (X[0]=Name, X[1]=Msg).
         let op_body = vec![
             Instruction::Move {
-                src: Operand::Literal(Term::atom_indexed(name.clone())),
+                src: lit!(Term::atom_indexed(name.clone())),
                 dst: Register::X(0),
             },
             Instruction::Move {
-                src: Operand::Literal(Term::from(1i64)),
+                src: lit!(Term::from(1i64)),
                 dst: Register::X(1),
             },
             Instruction::Send,
@@ -38429,11 +38454,11 @@ mod tests {
         let send_atom = atom_table.intern("send").unwrap();
         let bif_body = vec![
             Instruction::Move {
-                src: Operand::Literal(Term::atom_indexed(name.clone())),
+                src: lit!(Term::atom_indexed(name.clone())),
                 dst: Register::X(0),
             },
             Instruction::Move {
-                src: Operand::Literal(Term::from(1i64)),
+                src: lit!(Term::from(1i64)),
                 dst: Register::X(1),
             },
             Instruction::CallExt {
@@ -40328,7 +40353,7 @@ mod tests {
                 },
                 Instruction::Timeout,
                 Instruction::Move {
-                    src: Operand::Literal(Term::atom_indexed(ok)),
+                    src: lit!(Term::atom_indexed(ok)),
                     dst: Register::X(0),
                 },
                 Instruction::Return,
@@ -40392,7 +40417,7 @@ mod tests {
     fn wait_timeout_infinity_parks_without_timer() {
         let atom_table = make_atom_table();
         let infinity = atom_table.intern("infinity").unwrap();
-        match run_wait_timeout(Operand::Literal(Term::atom_indexed(infinity))) {
+        match run_wait_timeout(lit!(Term::atom_indexed(infinity))) {
             Err(InterpError::WaitingForMessage { resume_ip }) => {
                 assert_eq!(resume_ip, 0, "infinity must park at the LoopRec head");
             }
@@ -40402,7 +40427,7 @@ mod tests {
 
     #[test]
     fn wait_timeout_positive_arms_receive_timer() {
-        match run_wait_timeout(Operand::Literal(Term::from(50i64))) {
+        match run_wait_timeout(lit!(Term::from(50i64))) {
             Err(InterpError::WaitingForTimeout {
                 resume_ip,
                 timeout_ip,
@@ -40422,7 +40447,7 @@ mod tests {
     #[test]
     fn wait_timeout_no_clause_ignores_queued_message() {
         let (result, mut process_table, caller_erl_pid) =
-            run_wait_timeout_with_setup(Operand::Literal(Term::from(50i64)), |table, caller| {
+            run_wait_timeout_with_setup(lit!(Term::from(50i64)), |table, caller| {
                 table
                     .get_mut(caller)
                     .expect("caller process exists")
@@ -40458,7 +40483,7 @@ mod tests {
         let sender = make_signal_sender_pid();
         let sender_for_signal = sender.clone();
         let (result, process_table, caller_erl_pid) =
-            run_wait_timeout_with_setup(Operand::Literal(Term::from(50i64)), |table, caller| {
+            run_wait_timeout_with_setup(lit!(Term::from(50i64)), |table, caller| {
                 table
                     .get_mut(caller)
                     .expect("caller process exists")
@@ -40509,7 +40534,7 @@ mod tests {
         let sender = make_signal_sender_pid();
         let sender_for_signal = sender.clone();
         let (result, process_table, caller_erl_pid) =
-            run_wait_timeout_with_setup(Operand::Literal(Term::from(50i64)), |table, caller| {
+            run_wait_timeout_with_setup(lit!(Term::from(50i64)), |table, caller| {
                 // Stage through the producer end -- the cross-scheduler path --
                 // instead of pushing straight into the inner deque.
                 table
@@ -40545,7 +40570,7 @@ mod tests {
     fn wait_timeout_zero_runs_after_clause_immediately() {
         // `after 0` does not park: it falls through to `timeout` and runs the
         // after-clause body, returning `ok`.
-        match run_wait_timeout(Operand::Literal(Term::from(0i64))) {
+        match run_wait_timeout(lit!(Term::from(0i64))) {
             Ok(v) => assert!(
                 matches!(v.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
                 "`after 0` must run the after-clause and return ok, got {v:?}"
@@ -40557,7 +40582,7 @@ mod tests {
     #[test]
     fn wait_timeout_negative_raises_timeout_value() {
         use dreamvm_error::Class;
-        match run_wait_timeout(Operand::Literal(Term::from(-1i64))) {
+        match run_wait_timeout(lit!(Term::from(-1i64))) {
             Err(InterpError::Exception(exc)) => {
                 assert_eq!(exc.class, Class::Error);
                 assert!(
@@ -40820,7 +40845,7 @@ mod tests {
             // --- done/0 (entry Label 2) ---
             Instruction::Label { n: 2 },
             Instruction::Move {
-                src: Operand::Literal(Term::atom(ok_atom.clone())),
+                src: lit!(Term::atom(ok_atom.clone())),
                 dst: Register::X(0),
             },
             Instruction::Return,
@@ -40932,7 +40957,7 @@ mod tests {
             },
             // Overwrite X[1] with the bad position literal.
             Instruction::Move {
-                src: Operand::Literal(Term::from(bad_pos)),
+                src: lit!(Term::from(bad_pos)),
                 dst: Register::X(1),
             },
             // bs_set_position: try to set the context to `bad_pos`.
@@ -41097,7 +41122,7 @@ mod tests {
             // Fail branch sentinel.
             Instruction::Label { n: 1 },
             Instruction::Move {
-                src: Operand::Literal(Term::from(-1i64)),
+                src: lit!(Term::from(-1i64)),
                 dst: Register::X(1),
             },
             Instruction::Label { n: 2 },
@@ -41116,7 +41141,7 @@ mod tests {
     #[test]
     fn bs_skip_bits2_advances_position() {
         // Skip 2*8 = 16 bits of a 4-byte input; the position should be 16.
-        let module = bs_skip_bits2_module(Operand::Literal(Term::from(2i64)), 8);
+        let module = bs_skip_bits2_module(lit!(Term::from(2i64)), 8);
         let bif_table = BifTable::new();
         let mut process = make_process();
         process.x_regs[0] = Term::binary(vec![0xAA, 0xBB, 0xCC, 0xDD]);
@@ -41129,7 +41154,7 @@ mod tests {
     #[test]
     fn bs_skip_bits2_shortfall_branches_to_fail() {
         // Skip 5*8 = 40 bits of a 4-byte (32-bit) input -- shortfall.
-        let module = bs_skip_bits2_module(Operand::Literal(Term::from(5i64)), 8);
+        let module = bs_skip_bits2_module(lit!(Term::from(5i64)), 8);
         let bif_table = BifTable::new();
         let mut process = make_process();
         process.x_regs[0] = Term::binary(vec![0xAA, 0xBB, 0xCC, 0xDD]);
@@ -41141,7 +41166,7 @@ mod tests {
 
     #[test]
     fn bs_skip_bits2_negative_size_branches_to_fail() {
-        let module = bs_skip_bits2_module(Operand::Literal(Term::from(-1i64)), 8);
+        let module = bs_skip_bits2_module(lit!(Term::from(-1i64)), 8);
         let bif_table = BifTable::new();
         let mut process = make_process();
         process.x_regs[0] = Term::binary(vec![0xAA, 0xBB, 0xCC, 0xDD]);
@@ -41194,7 +41219,7 @@ mod tests {
             // so the test can distinguish success from branch.
             Instruction::Label { n: 1 },
             Instruction::Move {
-                src: Operand::Literal(Term::from(-1i64)),
+                src: lit!(Term::from(-1i64)),
                 dst: Register::X(1),
             },
             Instruction::Label { n: 2 },
@@ -41215,7 +41240,7 @@ mod tests {
     fn bs_get_binary2_fixed_size_extracts_prefix() {
         // 4-byte input; extract 2 bytes (size=2, unit=8 = 16 bits).
         // Expect X[1] to hold the first 2 bytes as a binary.
-        let module = bs_get_binary2_module(Operand::Literal(Term::from(2i64)), false);
+        let module = bs_get_binary2_module(lit!(Term::from(2i64)), false);
         let bif_table = BifTable::new();
         let mut process = make_process();
         process.x_regs[0] = Term::binary(vec![0xAA, 0xBB, 0xCC, 0xDD]);
@@ -41232,7 +41257,7 @@ mod tests {
     #[test]
     fn bs_get_binary2_shortfall_branches_to_fail() {
         // 4-byte input; ask for 5 bytes (40 bits). Must branch to fail.
-        let module = bs_get_binary2_module(Operand::Literal(Term::from(5i64)), false);
+        let module = bs_get_binary2_module(lit!(Term::from(5i64)), false);
         let bif_table = BifTable::new();
         let mut process = make_process();
         process.x_regs[0] = Term::binary(vec![0xAA, 0xBB, 0xCC, 0xDD]);
@@ -41252,7 +41277,7 @@ mod tests {
     fn bs_get_binary2_size_all_takes_remainder() {
         // size_all extracts the whole remaining tail. With a fresh context
         // that's the whole 4-byte input.
-        let module = bs_get_binary2_module(Operand::Literal(Term::from(0i64)), true);
+        let module = bs_get_binary2_module(lit!(Term::from(0i64)), true);
         let bif_table = BifTable::new();
         let mut process = make_process();
         process.x_regs[0] = Term::binary(vec![0x01, 0x02, 0x03, 0x04]);
@@ -41270,7 +41295,7 @@ mod tests {
     fn bs_get_binary2_negative_size_branches_to_fail() {
         // A negative size is invalid in BEAM; the match fails (no badarg
         // raised) -- mirrors the C-side behaviour of erts_bs_get_binary_2.
-        let module = bs_get_binary2_module(Operand::Literal(Term::from(-1i64)), false);
+        let module = bs_get_binary2_module(lit!(Term::from(-1i64)), false);
         let bif_table = BifTable::new();
         let mut process = make_process();
         process.x_regs[0] = Term::binary(vec![0xAA, 0xBB, 0xCC, 0xDD]);
@@ -41312,7 +41337,7 @@ mod tests {
             },
             Instruction::Label { n: 1 },
             Instruction::Move {
-                src: Operand::Literal(Term::from(-1i64)),
+                src: lit!(Term::from(-1i64)),
                 dst: Register::X(1),
             },
             Instruction::Label { n: 2 },
@@ -41420,7 +41445,7 @@ mod tests {
             },
             Instruction::Label { n: 1 },
             Instruction::Move {
-                src: Operand::Literal(Term::from(-1i64)),
+                src: lit!(Term::from(-1i64)),
                 dst: Register::X(1),
             },
             Instruction::Label { n: 2 },
@@ -41534,7 +41559,7 @@ mod tests {
             },
             Instruction::Label { n: 1 },
             Instruction::Move {
-                src: Operand::Literal(Term::from(-1i64)),
+                src: lit!(Term::from(-1i64)),
                 dst: Register::X(1),
             },
             Instruction::Label { n: 2 },
@@ -41781,7 +41806,7 @@ mod tests {
                     // ip 2 -- guard: x0 == go?
                     fail: Label(2),
                     a: Operand::Register(Register::X(0)),
-                    b: Operand::Literal(Term::atom_indexed(go)),
+                    b: lit!(Term::atom_indexed(go)),
                 },
                 Instruction::RemoveMessage,  // ip 3
                 Instruction::Return,         // ip 4 -- returns X(0) = go
@@ -43593,14 +43618,14 @@ mod tests {
             },
             Instruction::PutRecord {
                 fail: Label::NO_FAIL,
-                id: Operand::Literal(id_term.clone()),
-                src: Operand::Literal(Term::nil()), // creation form (Src=nil)
+                id: lit!(id_term.clone()),
+                src: lit!(Term::nil()), // creation form (Src=nil)
                 dst: Register::X(0),
                 updates: Vec::new(),
             },
             // Unreachable normal-path fallthrough.
             Instruction::Move {
-                src: Operand::Literal(Term::from(0i64)),
+                src: lit!(Term::from(0i64)),
                 dst: Register::X(0),
             },
             Instruction::Return,
@@ -44092,8 +44117,8 @@ mod tests {
                 fail: Label::NO_FAIL,
                 live: 3,
                 bif: add_ref,
-                a: Operand::Literal(Term::from(1i64)),
-                b: Operand::Literal(Term::from(2i64)),
+                a: lit!(Term::from(1i64)),
+                b: lit!(Term::from(2i64)),
                 dst: Register::X(0),
             },
             Instruction::Return,
@@ -44251,7 +44276,7 @@ mod tests {
                 fail: Label::NO_FAIL,
                 live: 2,
                 bif: BifTable::new().lookup("erlang", "abs", 1).unwrap(),
-                a: Operand::Literal(Term::from(1i64)),
+                a: lit!(Term::from(1i64)),
                 dst: Register::X(0),
             }),
             Some(2)

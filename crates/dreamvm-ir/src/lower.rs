@@ -5,7 +5,7 @@
 //! and builds the flat instruction vector plus the `Label -> offset` table.
 
 use dreamvm_loader::ModuleRepr;
-use dreamvm_term::{AtomIndex, BifRef, BifResolver, Term};
+use dreamvm_term::{AtomIndex, BifRef, BifResolver, OffHeapTerm, Term};
 use erly_beam_disasm::{Opcode, Operand as DisasmOperand};
 use erly_symbols::Atom;
 
@@ -258,19 +258,19 @@ pub fn lower(
     // literals have no owning opcode, so we use the `Chunk` context which
     // wraps unsupported-variant failures as `IrError::ChunkDecode`.
     let attributes = match &module.attributes {
-        Some(t) => Some(convert_etf_to_term(
+        Some(t) => Some(OffHeapTerm::detach(&convert_etf_to_term(
             LiteralContext::Chunk("attributes"),
             t,
             atom_table,
-        )?),
+        )?)),
         None => None,
     };
     let compile = match &module.compile_info {
-        Some(t) => Some(convert_etf_to_term(
+        Some(t) => Some(OffHeapTerm::detach(&convert_etf_to_term(
             LiteralContext::Chunk("compile_info"),
             t,
             atom_table,
-        )?),
+        )?)),
         None => None,
     };
 
@@ -362,11 +362,11 @@ fn lower_record_defs(
         for field in &def.fields {
             let field_name = atom_table.try_lower_atom(&field.name)?;
             let default = match &field.default {
-                Some(etf) => Some(convert_etf_to_term(
+                Some(etf) => Some(OffHeapTerm::detach(&convert_etf_to_term(
                     LiteralContext::Chunk("Recs"),
                     etf,
                     atom_table,
-                )?),
+                )?)),
                 None => None,
             };
             fields.push(RecordFieldDef {
@@ -2610,7 +2610,7 @@ fn lower_instruction_into(
             let (size, size_all) = match get_arg(op, args, 3, "size")? {
                 DisasmOperand::Atom(Some(a)) if a.to_string() == "all" => {
                     // Placeholder size operand; ignored when size_all is set.
-                    (Operand::Literal(Term::from(0i64)), true)
+                    (owned_literal(Term::from(0i64)), true)
                 }
                 raw => (lower_operand_val(op, raw, "size", atom_table)?, false),
             };
@@ -3415,6 +3415,10 @@ fn bs_construct_size_or_all(
 // Operand lowering helpers
 // ---------------------------------------------------------------------------
 
+fn owned_literal(term: Term) -> Operand {
+    Operand::Literal(OffHeapTerm::detach(&term))
+}
+
 /// Lower one disasm operand at position `pos` into a DREAM `Operand`.
 ///
 /// Handles `XReg`, `YReg`, `Atom`, `Integer`, `Literal`, `Nil`, `Char`,
@@ -3449,26 +3453,26 @@ fn lower_operand_val(
         }
         DisasmOperand::Atom(Some(atom)) => {
             let atom_idx = atom_table.try_lower_atom(atom)?;
-            Ok(Operand::Literal(Term::atom_indexed(atom_idx)))
+            Ok(owned_literal(Term::atom_indexed(atom_idx)))
         }
         DisasmOperand::Atom(None) => {
             // Nil atom -- maps to Term::Nil (the empty list, per BEAM convention).
-            Ok(Operand::Literal(term_nil()))
+            Ok(owned_literal(term_nil()))
         }
-        DisasmOperand::Integer(n) => Ok(Operand::Literal(Term::from(*n))),
-        DisasmOperand::BigInteger(b) => Ok(Operand::Literal(bigint_to_term(b))),
-        DisasmOperand::Float(v) => Ok(Operand::Literal(Term::from(*v))),
+        DisasmOperand::Integer(n) => Ok(owned_literal(Term::from(*n))),
+        DisasmOperand::BigInteger(b) => Ok(owned_literal(bigint_to_term(b))),
+        DisasmOperand::Float(v) => Ok(owned_literal(Term::from(*v))),
         DisasmOperand::U(n) => {
             // Bare unsigned integer in operand position: treat as integer literal.
             // (Rare in real code but valid for some opcodes like `line`.)
             let signed =
                 i64::try_from(*n).map_err(|_| mismatch(op, name, "U value overflows i64"))?;
-            Ok(Operand::Literal(Term::from(signed)))
+            Ok(owned_literal(Term::from(signed)))
         }
         DisasmOperand::Literal(term) => {
             let dream_term =
                 convert_etf_to_term(LiteralContext::Operand { op, name }, term, atom_table)?;
-            Ok(Operand::Literal(dream_term))
+            Ok(owned_literal(dream_term))
         }
         DisasmOperand::TypedReg { reg, .. } => {
             // Strip the type annotation; the underlying register is what matters.
@@ -3477,12 +3481,12 @@ fn lower_operand_val(
         DisasmOperand::Char(cp) => {
             // Character codepoint: represent as integer (BEAM uses small-int).
             let n = i64::from(*cp);
-            Ok(Operand::Literal(Term::from(n)))
+            Ok(owned_literal(Term::from(n)))
         }
         DisasmOperand::String(bytes) => {
             // Inline binary string (from bs_put_string / move of a binary literal).
             // Represented as a Binary term.
-            Ok(Operand::Literal(Term::binary(bytes.clone())))
+            Ok(owned_literal(Term::binary(bytes.clone())))
         }
         DisasmOperand::Lambda(lambda) => {
             // Fun/lambda reference. Lowered to a FunClosure literal so it
@@ -3496,7 +3500,7 @@ fn lower_operand_val(
             let module = atom_table.try_lower_atom(&lambda.module)?;
             let function = atom_table.try_lower_atom(&lambda.function)?;
             let callable_arity = lambda.arity.saturating_sub(lambda.num_free);
-            Ok(Operand::Literal(Term::fun(dreamvm_term::FunClosure {
+            Ok(owned_literal(Term::fun(dreamvm_term::FunClosure {
                 module,
                 function,
                 arity: callable_arity,
@@ -3855,7 +3859,7 @@ fn lower_select_list(
     args: &[DisasmOperand],
     pos: usize,
     atom_table: &impl AtomLowerer,
-) -> Result<Vec<(Term, Label)>, IrError> {
+) -> Result<Vec<(OffHeapTerm, Label)>, IrError> {
     let raw = get_arg(op, args, pos, "cases")?;
     let items = match raw {
         DisasmOperand::List(items) => items,
@@ -3897,7 +3901,7 @@ fn lower_select_list(
                 ));
             }
         };
-        cases.push((term, label));
+        cases.push((OffHeapTerm::detach(&term), label));
     }
     Ok(cases)
 }

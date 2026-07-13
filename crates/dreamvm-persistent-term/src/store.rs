@@ -204,7 +204,7 @@ type OffHeap = OffHeapTerm;
 /// [`OffHeap`], guaranteeing at compile time that no stored value shares a
 /// process-collectable arena cell.
 pub struct PersistentTermTable {
-    inner: RwLock<HashMap<Term, OffHeap>>,
+    inner: RwLock<HashMap<OffHeap, OffHeap>>,
 }
 
 impl PersistentTermTable {
@@ -216,12 +216,12 @@ impl PersistentTermTable {
     }
 
     /// Acquire a shared (read) lock. Panics on lock poisoning.
-    fn read(&self) -> RwLockReadGuard<'_, HashMap<Term, OffHeap>> {
+    fn read(&self) -> RwLockReadGuard<'_, HashMap<OffHeap, OffHeap>> {
         self.inner.read().expect("persistent-term RwLock poisoned")
     }
 
     /// Acquire an exclusive (write) lock. Panics on lock poisoning.
-    fn write(&self) -> RwLockWriteGuard<'_, HashMap<Term, OffHeap>> {
+    fn write(&self) -> RwLockWriteGuard<'_, HashMap<OffHeap, OffHeap>> {
         self.inner.write().expect("persistent-term RwLock poisoned")
     }
 
@@ -237,8 +237,7 @@ impl PersistentTermTable {
     /// divergence (the `erl_features:keywords` failure the compiler hit). Under
     /// flip-OFF `copy_into` is behaviourally `clone`, so this is inert there.
     pub fn put(&self, key: Term, value: Term) -> Option<Term> {
-        let key = key.copy_into(&mut Arena::off_heap());
-        key.debug_assert_off_heap("persistent_term:put key");
+        let key = OffHeap::detach(&key);
         self.write()
             .insert(key, OffHeap::detach(&value))
             .map(OffHeap::into_term)
@@ -261,8 +260,7 @@ impl PersistentTermTable {
         // Off-heap before storage (see `put` -- same table-owned discipline).
         // The `=:=` compare against the incoming `value` is value-based, so
         // off-heaping first does not change the present-with-same-value branch.
-        let key = key.copy_into(&mut Arena::off_heap());
-        key.debug_assert_off_heap("persistent_term:put_new key");
+        let key = OffHeap::detach(&key);
         let value = OffHeap::detach(&value);
         let mut guard = self.write();
         match guard.entry(key) {

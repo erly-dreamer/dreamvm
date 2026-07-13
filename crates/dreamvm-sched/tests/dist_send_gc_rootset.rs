@@ -18,10 +18,9 @@
 //!
 //! # The fix
 //!
-//! The scheduler folds `ProcessTable::pending_dist_term_roots_mut()` into the
-//! slot-boundary GC rootset (alongside `pending_apply_fun` / `pending_pdict_writes`,
-//! the other park-across-a-GC term holders), so the Cheney pass traces + rewrites
-//! the parked message like any live term.
+//! The send boundary copies the message into an `OffHeapTerm`. The parked value
+//! therefore owns storage independent of the sender's young and old regions;
+//! it needs no entry in the sender's slot-boundary GC root set.
 //!
 //! # What this test does
 //!
@@ -68,8 +67,8 @@ fn dist_send_gc_module(atom_table: &AtomTable) -> (DreamModule, dreamvm_term::At
         Instruction::Label { n: 1 },
         // X(1) = [42] -- the arena cons cell we will park for the remote peer.
         Instruction::PutList {
-            head: Operand::Literal(Term::int(42)),
-            tail: Operand::Literal(Term::nil()),
+            head: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::int(42))),
+            tail: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::nil())),
             dst: Register::X(1),
         },
         // erlang:send(X(0)=RemotePid, X(1)=[42]) -> parks on pending_dist_sends
@@ -97,7 +96,9 @@ fn dist_send_gc_module(atom_table: &AtomTable) -> (DreamModule, dreamvm_term::At
         },
         // Return `ok`.
         Instruction::Move {
-            src: Operand::Literal(Term::atom_indexed(ok_idx)),
+            src: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::atom_indexed(
+                ok_idx,
+            ))),
             dst: Register::X(0),
         },
         Instruction::Return,

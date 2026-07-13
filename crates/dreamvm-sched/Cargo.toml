@@ -194,10 +194,13 @@ harness = false
 # `*const Scheduler`. A crate cannot both inherit `[lints] workspace = true` and
 # override `unsafe_code`, so the workspace rust lints are inlined here with
 # `unsafe_code = "deny"` (the audited-kernel posture, mirroring `dreamvm-gc`).
-# `unsafe-arena` adds one audited call that homes a completed trap result into
-# the resuming process's region. A build with neither feature re-forbids unsafe
-# code in `lib.rs`. Keep in sync with `[workspace.lints.rust]` in the root
-# Cargo.toml.
+# The native process kernel also has one audited `Send` certification for its
+# exclusive ownership graph: process Regions and every raw term move together
+# into the scheduler thread. `unsafe-arena` adds one audited call that homes a
+# completed trap result into the resuming process's region. A build with neither
+# feature keeps unsafe denied in `lib.rs`, with local allowances only at those
+# audited boundaries. Keep this table in sync with `[workspace.lints.rust]` in
+# the root Cargo.toml.
 [lints.rust]
 unsafe_code = "deny"
 missing_docs = "warn"

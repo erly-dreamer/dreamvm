@@ -58,7 +58,8 @@ disassembler through the loader and into IR lowering:
 
 ### What the IR must carry it in (side table, not a wider operand)
 
-DREAM's IR `Operand` is a two-variant enum, `Literal(Term) | Register(Register)`
+DREAM's IR `Operand` is a two-variant enum,
+`Literal(OffHeapTerm) | Register(Register)`
 (`crates/dreamvm-ir/src/lib.rs:199-208`). The naive move -- add a
 `TypedRegister { reg, fact }` variant -- is BLOCKED by the density invariant:
 `instruction_stays_dense` asserts `size_of::<Instruction>() <= 72`

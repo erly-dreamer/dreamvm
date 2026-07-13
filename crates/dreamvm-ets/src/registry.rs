@@ -183,7 +183,7 @@ pub struct EtsRegistry {
     /// (`is_reference(Tid)` is `true`, matching OTP 27+); `tid_term_for`
     /// hands it back to BIF shims and the `ets:all/0` / `whereis` / ETS-TRANSFER
     /// surfaces. N5 (ADR 0013 section 3); OTP `erl_db.c::make_tid`.
-    tid_refs: HashMap<TableId, Term>,
+    tid_refs: HashMap<TableId, dreamvm_term::OffHeapTerm>,
     /// Reverse index: the minted tid ref -> `TableId`, keyed on the canonical
     /// `erly_symbols::Ref` (creation-free local identity). `resolve` consults
     /// this so every `ets:*` BIF accepts the reference tid. The integer-tid
@@ -195,7 +195,7 @@ pub struct EtsRegistry {
     /// `is_reference`-true like OTP's magic ref; `match_spec_run/2` and
     /// `is_compiled_ms/1` resolve it here. N5 (ADR 0013 section 3); OTP
     /// `erl_db.c::ets_match_spec_compile_1` (a magic-binary ref).
-    compiled_ms: HashMap<ErlRef, Term>,
+    compiled_ms: HashMap<ErlRef, dreamvm_term::OffHeapTerm>,
     /// Monotonically increasing ID counter.
     next_id: u64,
     /// Maximum number of simultaneously existing tables (`+e`).
@@ -323,7 +323,8 @@ impl EtsRegistry {
         let er = mint_local_ref();
         self.ref_to_id.insert(er.clone(), id);
         let tid_term = dreamvm_term::with_shared_boxes(|| Term::reference(DreamRef::new(er)));
-        self.tid_refs.insert(id, tid_term.clone());
+        self.tid_refs
+            .insert(id, dreamvm_term::OffHeapTerm::detach(&tid_term));
 
         // Store the tid reference inside the table so `ets:info(T, id)` can
         // return it directly. OTP `erl_db.c::ets_info_2` `am_id` case:
@@ -341,7 +342,7 @@ impl EtsRegistry {
     /// table, and what `ets:all/0` / `ets:whereis/1` / the ETS-TRANSFER message
     /// report. `None` only for an unknown id. N5 (ADR 0013 section 3).
     pub fn tid_term_for(&self, id: TableId) -> Option<Term> {
-        self.tid_refs.get(&id).cloned()
+        self.tid_refs.get(&id).map(|term| term.as_term().clone())
     }
 
     // -----------------------------------------------------------------------
@@ -421,7 +422,7 @@ impl EtsRegistry {
         let table = &*arc;
         if table.options.named_table
             && let Some(name) = &*table.name.read().unwrap()
-            && let Some(s) = atom_name_str(name)
+            && let Some(s) = atom_name_str(name.as_term())
         {
             self.named.remove(&s);
         }
@@ -634,7 +635,7 @@ impl EtsRegistry {
             // tables; a renamed unnamed table stays a tid. Verified live on
             // OTP 29.0.1.
             match &*t.name.read().unwrap() {
-                Some(name_term) if t.options.named_table => out.push(name_term.clone()),
+                Some(name_term) if t.options.named_table => out.push(name_term.as_term().clone()),
                 _ => out.push(self.tid_term_for(*id).unwrap_or_else(|| id.to_term())),
             }
         }
@@ -665,7 +666,7 @@ impl EtsRegistry {
             // metadata, but the crashdump identifier for an unnamed table is its
             // tid (mirrors OTP's crashdump `=ets:` slot).
             let name = match &*t.name.read().unwrap() {
-                Some(n) if t.options.named_table => format!("{n}"),
+                Some(n) if t.options.named_table => format!("{}", n.as_term()),
                 _ => format!("{}", t.id),
             };
             let owner = format!("{}", t.owner.read().unwrap());
@@ -1013,7 +1014,12 @@ impl EtsRegistry {
         t.check_read(caller)?;
         let objects = t.tab2list();
         let meta = Tab2FileMeta {
-            name: t.name.read().unwrap().clone(),
+            name: t
+                .name
+                .read()
+                .unwrap()
+                .as_ref()
+                .map(|name| name.as_term().clone()),
             table_type: t.options.table_type,
             access: AccessMode::from_u8(t.access.load(std::sync::atomic::Ordering::Acquire)),
             named_table: t.options.named_table,
@@ -1968,7 +1974,12 @@ impl EtsRegistry {
         let (is_named, old_name_str) = {
             let t = &*arc;
             let named = t.options.named_table;
-            let old = t.name.read().unwrap().as_ref().and_then(atom_name_str);
+            let old = t
+                .name
+                .read()
+                .unwrap()
+                .as_ref()
+                .and_then(|name| atom_name_str(name.as_term()));
             (named, old)
         };
 
@@ -1991,12 +2002,12 @@ impl EtsRegistry {
             self.named.insert(new_name_str, self_id);
 
             // Update the stored name term in the table.
-            *arc.name.write().unwrap() = Some(new_name.clone());
+            *arc.name.write().unwrap() = Some(dreamvm_term::OffHeapTerm::detach(&new_name));
 
             Ok(new_name)
         } else {
             // Non-named table: just update internal name field; return tid.
-            *arc.name.write().unwrap() = Some(new_name);
+            *arc.name.write().unwrap() = Some(dreamvm_term::OffHeapTerm::detach(&new_name));
             Ok(tid.clone())
         }
     }
@@ -2248,7 +2259,8 @@ impl EtsRegistry {
         compile_match_spec(spec_term).map_err(|_| EtsError::BadArg)?;
         // Mint an opaque reference handle and remember its source spec.
         let er = mint_local_ref();
-        self.compiled_ms.insert(er.clone(), spec_term.clone());
+        self.compiled_ms
+            .insert(er.clone(), dreamvm_term::OffHeapTerm::detach(spec_term));
         Ok(Term::reference(DreamRef::new(er)))
     }
 
@@ -2286,7 +2298,7 @@ impl EtsRegistry {
         let ReprView::Ref(r) = term.view() else {
             return None;
         };
-        self.compiled_ms.get(r.inner())
+        self.compiled_ms.get(r.inner()).map(|term| term.as_term())
     }
 
     // -----------------------------------------------------------------------

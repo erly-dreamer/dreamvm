@@ -34,7 +34,7 @@ use std::fmt;
 use std::num::NonZeroU32;
 use std::sync::{Arc, OnceLock};
 
-use dreamvm_term::{AtomIndex, BifRef, Term};
+use dreamvm_term::{AtomIndex, BifRef, OffHeapTerm, Term};
 use erly_symbols::Atom;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -206,7 +206,7 @@ pub enum Operand {
     ///
     /// Produced from `Atom`, `Integer`, `Literal`, `Nil`, and `Char`
     /// operands in the raw disassembly.
-    Literal(Term),
+    Literal(OffHeapTerm),
     /// A register reference (X or Y).
     Register(Register),
 }
@@ -779,7 +779,7 @@ pub enum Instruction {
         /// Default (no-match) branch target.
         fail: Label,
         /// The case table: (value, label) pairs.
-        cases: Vec<(Term, Label)>,
+        cases: Vec<(OffHeapTerm, Label)>,
     },
 
     /// `put_list {head, tail, dst}` -- build a cons cell.
@@ -1002,7 +1002,7 @@ pub enum Instruction {
         /// literal for external records).
         id: Operand,
         /// Source register (the existing record for an update), or
-        /// `Operand::Literal(Term::nil())` for a fresh creation.
+        /// an `Operand::Literal` containing `Term::nil()` for a fresh creation.
         src: Operand,
         /// Destination register to write the resulting record into.
         dst: Register,
@@ -2888,12 +2888,12 @@ pub struct ModuleMetadata {
     /// `erly_etf::Term` to a `dreamvm_term::Term` at load time so the
     /// runtime can return it verbatim from `module_info(attributes)`.
     /// `None` when the source `.beam` had no `Attr` chunk.
-    pub attributes: Option<Term>,
+    pub attributes: Option<OffHeapTerm>,
     /// Compile info from the `CInf` chunk -- the OTP compile-time
     /// proplist returned by `module_info(compile)`. Same lowering shape
     /// as `attributes`. `None` when the source `.beam` had no `CInf`
     /// chunk (rare; OTP-compiled modules always carry one).
-    pub compile: Option<Term>,
+    pub compile: Option<OffHeapTerm>,
     /// Module identity digest per `beam_lib:md5/1`. Zero array means
     /// "not preserved" -- distinct from the all-zero hash a 0-byte
     /// chunk would emit (which never happens for a real `.beam`).
@@ -3071,7 +3071,7 @@ pub struct RecordFieldDef {
     /// is off-heap-detached at lowering time (module-owned, process-independent
     /// -- the arc-A discipline), so it is safe to share into a process-heap
     /// record instance at creation and is never freed by a process GC.
-    pub default: Option<Term>,
+    pub default: Option<OffHeapTerm>,
 }
 
 #[derive(Debug, Clone)]
@@ -3119,7 +3119,7 @@ fn build_select_val_indices(instructions: &[Instruction]) -> (Vec<u32>, Vec<Sele
     (slots, indices)
 }
 
-fn build_dense_int_select_val_index(cases: &[(Term, Label)]) -> Option<SelectValIndex> {
+fn build_dense_int_select_val_index(cases: &[(OffHeapTerm, Label)]) -> Option<SelectValIndex> {
     let mut min = i64::MAX;
     let mut max = i64::MIN;
     for (case, _) in cases {

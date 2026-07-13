@@ -85,8 +85,22 @@ pub(crate) fn module_info_answer(
             "module" => Some(Term::atom(module_atom.clone())),
             "exports" => Some(exports_list()),
             "functions" => Some(functions_list()),
-            "attributes" => Some(module.metadata.attributes.clone().unwrap_or_else(Term::nil)),
-            "compile" => Some(module.metadata.compile.clone().unwrap_or_else(Term::nil)),
+            "attributes" => Some(
+                module
+                    .metadata
+                    .attributes
+                    .as_ref()
+                    .map(|term| term.as_term().clone())
+                    .unwrap_or_else(Term::nil),
+            ),
+            "compile" => Some(
+                module
+                    .metadata
+                    .compile
+                    .as_ref()
+                    .map(|term| term.as_term().clone())
+                    .unwrap_or_else(Term::nil),
+            ),
             "md5" => Some(Term::binary(module.metadata.md5.to_vec())),
             "native" => Some(atom("false")),
             "nifs" | "deprecated" => Some(Term::nil()),

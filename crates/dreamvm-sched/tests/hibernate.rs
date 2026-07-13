@@ -26,7 +26,11 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, Operand, Register};
 use dreamvm_process::{ProcessStatus, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{AtomIndex, ReprView, Term};
+use dreamvm_term::{AtomIndex, OffHeapTerm, ReprView, Term};
+
+fn literal(term: Term) -> Operand {
+    Operand::Literal(OffHeapTerm::detach(&term))
+}
 
 /// Build a list `Term` from elements (a proper list ending in `[]`).
 fn list_of(elems: Vec<Term>) -> Term {
@@ -54,15 +58,15 @@ fn hibernator_module(
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::Move {
-            src: Operand::Literal(m_atom),
+            src: literal(m_atom),
             dst: Register::X(0),
         },
         Instruction::Move {
-            src: Operand::Literal(f_atom),
+            src: literal(f_atom),
             dst: Register::X(1),
         },
         Instruction::Move {
-            src: Operand::Literal(args_term),
+            src: literal(args_term),
             dst: Register::X(2),
         },
         Instruction::CallExt {
@@ -79,7 +83,7 @@ fn hibernator_module(
         // fixture-shaped `ip+1` bug) instead of at the MFA, the exit value would
         // be this sentinel, not the MFA result.
         Instruction::Move {
-            src: Operand::Literal(Term::from(-1i64)),
+            src: literal(Term::from(-1i64)),
             dst: Register::X(0),
         },
         Instruction::Return,
@@ -261,15 +265,15 @@ fn hibernate3_non_atom_module_raises_badarg() {
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::Move {
-            src: Operand::Literal(Term::from(42i64)), // Module is NOT an atom
+            src: literal(Term::from(42i64)), // Module is NOT an atom
             dst: Register::X(0),
         },
         Instruction::Move {
-            src: Operand::Literal(Term::atom(erly_symbols::Atom::from_utf8(b"wake").unwrap())),
+            src: literal(Term::atom(erly_symbols::Atom::from_utf8(b"wake").unwrap())),
             dst: Register::X(1),
         },
         Instruction::Move {
-            src: Operand::Literal(Term::nil()),
+            src: literal(Term::nil()),
             dst: Register::X(2),
         },
         Instruction::CallExt {

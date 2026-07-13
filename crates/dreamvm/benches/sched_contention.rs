@@ -67,7 +67,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
 use dreamvm_sched::{CrossSchedSignal, EntryPoint, RunResult, Scheduler, SchedulerSet, SpawnOpts};
-use dreamvm_term::Term;
+use dreamvm_term::{OffHeapTerm, Term};
 use erly_symbols::Pid as ErlPid;
 
 // ---------------------------------------------------------------------------
@@ -312,7 +312,7 @@ fn setup_msg_storm(n: usize) -> Vec<Scheduler> {
                     .process_table()
                     .try_route_cross_sched(CrossSchedSignal::Send {
                         target: dreamvm_term::Pid::new(target.clone()),
-                        msg: Term::int(m as i64),
+                        msg: OffHeapTerm::detach(&Term::int(m as i64)),
                         token: dreamvm_sched::StagedToken::Preserve,
                         priority: false,
                     });

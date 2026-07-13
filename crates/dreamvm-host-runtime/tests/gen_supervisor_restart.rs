@@ -32,7 +32,7 @@ use dreamvm_host_runtime::{
 use dreamvm_process::{ExitReason, RegName};
 use dreamvm_rust_process::{RustProcess, spawn_rust_process};
 use dreamvm_sched::Scheduler;
-use dreamvm_term::{AtomIndex, ReprView, Term as DreamTerm};
+use dreamvm_term::{AtomIndex, OffHeapTerm, ReprView, Term as DreamTerm};
 use erly_etf::Term as EtfTerm;
 use erly_genserver_core::{CallReply, CastReply, GenServer, InfoReply};
 use erly_node_substrate::GenCallEnvelope;
@@ -83,18 +83,21 @@ impl GenServer for Worker {
 }
 
 struct MonitorProbe {
-    messages: Arc<std::sync::Mutex<Vec<DreamTerm>>>,
+    messages: Arc<std::sync::Mutex<Vec<OffHeapTerm>>>,
 }
 
 impl RustProcess for MonitorProbe {
     fn handle_message(&mut self, msg: DreamTerm) -> Vec<DreamTerm> {
-        self.messages.lock().expect("monitor probe lock").push(msg);
+        self.messages
+            .lock()
+            .expect("monitor probe lock")
+            .push(OffHeapTerm::detach(&msg));
         Vec::new()
     }
 }
 
-fn down_pid_and_reason(term: &DreamTerm) -> Option<(ErlPid, String)> {
-    let ReprView::Tuple(fields) = term.view() else {
+fn down_pid_and_reason(term: &OffHeapTerm) -> Option<(ErlPid, String)> {
+    let ReprView::Tuple(fields) = term.as_term().view() else {
         return None;
     };
     if fields.len() != 5

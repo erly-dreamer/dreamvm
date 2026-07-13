@@ -18,7 +18,7 @@
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
 
-use dreamvm_term::{ErasedResource, Term};
+use dreamvm_term::{ErasedResource, OffHeapTerm};
 use erly_symbols::Pid as ErlPid;
 
 /// The `MatchSpec` value stored per MFA.
@@ -36,7 +36,7 @@ pub enum MatchSpecValue {
     /// Call tracing disabled for this MFA.
     Disable,
     /// Full match-spec stored for read-back; evaluated at the call site.
-    MatchSpec(Term),
+    MatchSpec(OffHeapTerm),
 }
 
 /// A per-pid call-time accumulator: how many times the MFA was entered in that

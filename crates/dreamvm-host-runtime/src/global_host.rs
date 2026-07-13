@@ -106,13 +106,13 @@ const GLOBAL_NAME_SERVER: &[u8] = b"global_name_server";
 pub struct SupervisedGlobalHost {
     /// The inbound bridge to the drive task: each mailbox message (a
     /// `'$gen_call'` envelope, as a DREAM term) is forwarded here.
-    inbound_tx: UnboundedSender<DreamTerm>,
+    inbound_tx: UnboundedSender<dreamvm_term::OffHeapTerm>,
 }
 
 /// The receiver half of the inbound bridge, returned by
 /// [`SupervisedGlobalHost::new`] and consumed by [`SupervisedGlobalHost::start`].
 pub struct GlobalHostInbound {
-    rx: UnboundedReceiver<DreamTerm>,
+    rx: UnboundedReceiver<dreamvm_term::OffHeapTerm>,
 }
 
 impl SupervisedGlobalHost {
@@ -125,7 +125,7 @@ impl SupervisedGlobalHost {
     /// launch the drive task.
     #[must_use]
     pub fn new() -> (Self, GlobalHostInbound) {
-        let (inbound_tx, rx) = unbounded_channel::<DreamTerm>();
+        let (inbound_tx, rx) = unbounded_channel::<dreamvm_term::OffHeapTerm>();
         (Self { inbound_tx }, GlobalHostInbound { rx })
     }
 
@@ -203,7 +203,9 @@ impl dreamvm_rust_process::RustProcess for SupervisedGlobalHost {
     /// (`gen_server:call` to a dead server fires the caller's monitor `noproc`).
     /// Returns no inline replies: the reply path is the `HostOp` channel.
     fn handle_message(&mut self, msg: DreamTerm) -> Vec<DreamTerm> {
-        let _ = self.inbound_tx.send(msg);
+        let _ = self
+            .inbound_tx
+            .send(dreamvm_term::OffHeapTerm::detach(&msg));
         Vec::new()
     }
 }
@@ -315,7 +317,7 @@ impl GlobalRequest {
 /// (`GlobalHost::new()`), so there is no `with_substrate` self-registration --
 /// the supervisor's `HostOp::Register` (in `start`) is the sole name binding.
 async fn drive(
-    mut inbound_rx: UnboundedReceiver<DreamTerm>,
+    mut inbound_rx: UnboundedReceiver<dreamvm_term::OffHeapTerm>,
     host_op_tx: HostOpSender,
     query_tx: Option<StdSender<SubstrateQuery>>,
     pid_gen: Arc<PidGenerator>,
@@ -335,7 +337,7 @@ async fn drive(
         // Convert the DREAM mailbox term to erly's etf::Term, then decode the
         // '$gen_call' envelope. A term that does not convert, or is not a
         // gen_call shape, is dropped (a non-call info message gets no reply).
-        let Ok(etf_term) = dream_to_etf(&dream_term, &atom_table) else {
+        let Ok(etf_term) = dream_to_etf(dream_term.as_term(), &atom_table) else {
             continue;
         };
         let Some(envelope) = GenCallEnvelope::try_from_term(&etf_term) else {

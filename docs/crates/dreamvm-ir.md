@@ -41,7 +41,7 @@ directly.
   - `IsGe { fail: Label, a: Operand, b: Operand }`
   - `IsInteger { fail: Label, src: Operand }`
   - `IsAtom { fail: Label, src: Operand }`
-  - `SelectVal { src: Operand, fail: Label, cases: Vec<(Term, Label)> }`
+  - `SelectVal { src: Operand, fail: Label, cases: Vec<(OffHeapTerm, Label)> }`
   - `Call { arity: u32, label: Label }`
   - `CallOnly { arity: u32, label: Label }` (also handles `call_last`; see below)
   - `CallExt { arity: u32, dest: ExtFunc }`
@@ -65,7 +65,8 @@ directly.
   remaining gap is full BEAM opcode coverage, tracked under Deferred.
 
 - **`pub enum Operand`** -- an IR source operand.
-  - `Literal(Term)` -- a resolved literal value (integer, atom, nil, etc.)
+  - `Literal(OffHeapTerm)` -- a resolved, process-independent literal value
+    (integer, atom, nil, etc.)
   - `Register(Register)` -- an X or Y register reference
 
 - **`pub enum Register`** -- the in-VM register identifier.
@@ -401,7 +402,7 @@ directly.
   deck #4 `RegisterFile` struct was never extracted as a separate type;
   the fields live inline on `ProcessImpl<P>`.
 - **`SelectVal` case table storage.** The IR still stores the source case
-  list as `Vec<(Term, Label)>` because the case count is variable. A
+  list as `Vec<(OffHeapTerm, Label)>` because the case count is variable. A
   separate dense-small-integer dispatch index now exists for large bounded
   tables, so the old "separately stored table" question is resolved for that
   measured shape. Remaining storage questions are narrower: boxed slice or
@@ -550,10 +551,10 @@ make a naive pass a correctness bug, and any real pass must respect them:
 
 **Operand pre-resolution (the adjacent ADR 0018 sub-lever).** Already
 fully exploited and contained in this crate's output: an `Operand` is a
-two-variant enum (`Literal(Term)` | `Register(X|Y)`) the interpreter
+two-variant enum (`Literal(OffHeapTerm)` | `Register(X|Y)`) the interpreter
 reads with a single match plus a direct register-file index; atoms are
 pre-interned to `AtomIndex`, BIF MFA triples to `BifRef`, literals to
-`Term`, and labels resolve through the dense `LabelOffsets` array (no
+`OffHeapTerm`, and labels resolve through the dense `LabelOffsets` array (no
 per-dispatch hashing, the "A3" optimization). There is no per-execution
 operand decode left to hoist into lower time. No follow-up filed: the
 sub-lever has no remaining shovel-ready work in `dreamvm-ir`.

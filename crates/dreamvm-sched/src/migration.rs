@@ -55,6 +55,14 @@ use crate::queue::{Priority, StealHandles};
 /// interp execution state -- lives *in* these two records, so it all follows the
 /// process to its new home with zero rewriting (identities are
 /// location-independent: a link/monitor names a pid/ref, not a table slot).
+/// The envelope deliberately cannot be cloned: duplicating it would duplicate
+/// one live process identity and its arena ownership.
+///
+/// ```compile_fail
+/// use dreamvm_sched::MigratableProcess;
+/// fn requires_clone<T: Clone>() {}
+/// requires_clone::<MigratableProcess>();
+/// ```
 ///
 /// [`CrossSchedSignal::Migrate`]: dreamvm_resources::cross_sched::CrossSchedSignal::Migrate
 pub struct MigratableProcess {
@@ -76,6 +84,22 @@ pub struct MigratableProcess {
     /// candidate). `T` enqueues `P` iff `runnable`.
     pub runnable: bool,
 }
+
+// SAFETY: a migration handoff removes both records from the victim before the
+// channel can publish them, and the thief installs the moved records before
+// making the process runnable. No process-local term is accessed concurrently;
+// its arena and every raw term that points into it move as one exclusive owner.
+// Shared module data is lowered into process-independent storage before it is
+// installed in an `Arc`. The payload cannot be cloned in production (see
+// `clone_box`), so this certification applies only to the single ownership
+// transfer represented by `MigratableProcess`.
+#[allow(unsafe_code)]
+unsafe impl Send for MigratableProcess {}
+
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    assert_send::<MigratableProcess>();
+};
 
 impl MigratableProcess {
     /// Pack the two records (and the runnable flag) into the migratable envelope.

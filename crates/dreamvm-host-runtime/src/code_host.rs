@@ -153,7 +153,7 @@ use crate::SubstrateWiring;
 pub struct SupervisedCodeHost {
     /// The inbound bridge to the drive task: each mailbox message (a
     /// `'$gen_call'` envelope or a `{code_call, ...}` term) is forwarded here.
-    inbound_tx: UnboundedSender<DreamTerm>,
+    inbound_tx: UnboundedSender<dreamvm_term::OffHeapTerm>,
 }
 
 /// The receiver half of the inbound bridge, returned by
@@ -163,7 +163,7 @@ pub struct SupervisedCodeHost {
 /// [`SupervisedCodeHost`] into the process table) so the drive task can be
 /// launched once the supervisor pid is known.
 pub struct CodeHostInbound {
-    rx: UnboundedReceiver<DreamTerm>,
+    rx: UnboundedReceiver<dreamvm_term::OffHeapTerm>,
 }
 
 impl SupervisedCodeHost {
@@ -176,7 +176,7 @@ impl SupervisedCodeHost {
     /// the drive task.
     #[must_use]
     pub fn new() -> (Self, CodeHostInbound) {
-        let (inbound_tx, rx) = unbounded_channel::<DreamTerm>();
+        let (inbound_tx, rx) = unbounded_channel::<dreamvm_term::OffHeapTerm>();
         (Self { inbound_tx }, CodeHostInbound { rx })
     }
 
@@ -258,7 +258,9 @@ impl dreamvm_rust_process::RustProcess for SupervisedCodeHost {
     /// replies: the reply path is the `HostOp` channel, not a `handle_message`
     /// return.
     fn handle_message(&mut self, msg: DreamTerm) -> Vec<DreamTerm> {
-        let _ = self.inbound_tx.send(msg);
+        let _ = self
+            .inbound_tx
+            .send(dreamvm_term::OffHeapTerm::detach(&msg));
         Vec::new()
     }
 }
@@ -337,7 +339,7 @@ pub fn install_code_host(sched: &mut Scheduler, runtime: &Handle) -> ErlPid {
 /// loses to the supervisor's -- see the module doc) and sets `trap_exit: true`
 /// (OTP `code_server.erl:92-93`).
 async fn drive(
-    mut inbound_rx: UnboundedReceiver<DreamTerm>,
+    mut inbound_rx: UnboundedReceiver<dreamvm_term::OffHeapTerm>,
     host_op_tx: HostOpSender,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
@@ -358,7 +360,7 @@ async fn drive(
         // Convert the DREAM mailbox term to erly's etf::Term. A term that does
         // not convert is dropped (the host's gen_server default clause: an
         // undecodable info message gets no reply).
-        let Ok(etf_term) = dream_to_etf(&dream_term, &atom_table) else {
+        let Ok(etf_term) = dream_to_etf(dream_term.as_term(), &atom_table) else {
             continue;
         };
 

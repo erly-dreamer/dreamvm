@@ -701,6 +701,30 @@ pub struct Scheduler {
     drive_ledger: crate::drive_ledger::DriveLedger,
 }
 
+// SAFETY: `Scheduler` is the narrow ownership boundary that can be certified
+// for thread relocation. Its `Pool` holds interpreter registers containing raw
+// `Term`s while its `ProcessTable` owns the corresponding process Regions; a
+// term in the former may point into an arena in the latter. Certifying either
+// field independently would be false because Rust could then move it without
+// its pointee owner. Starting a scheduler thread instead moves the whole graph,
+// including the port table, as one value; stopping and joining can move it back
+// only after that thread has ended. No API clones a scheduler or exposes
+// concurrent access to its raw terms.
+//
+// This impl deliberately does not certify `Sync`: the graph always has one
+// mutable owner. New Scheduler fields must be either part of this exclusive
+// graph or independently `Send`; cross-thread shared fields must store detached
+// terms. `scheduler_ownership_graph_survives_exclusive_thread_move` is the
+// unsafe-arena maintenance tripwire for the move-out/use/move-back lifecycle.
+#[allow(unsafe_code)]
+unsafe impl Send for Scheduler {}
+
+#[allow(dead_code)]
+fn assert_scheduler_is_send() {
+    fn assert_send<T: Send>() {}
+    assert_send::<Scheduler>();
+}
+
 /// A read-only snapshot of a task's interpreter *resume frame*: the exact
 /// continuation a parked (or yielded) process would re-enter on its next slot.
 ///
@@ -3321,6 +3345,16 @@ mod tests {
     use dreamvm_resources::DistEvent;
     use dreamvm_term::{AtomIndex, Term};
 
+    macro_rules! lit {
+        ($term:expr) => {
+            Operand::Literal(dreamvm_term::OffHeapTerm::detach(&$term))
+        };
+    }
+
+    fn off(term: Term) -> dreamvm_term::OffHeapTerm {
+        dreamvm_term::OffHeapTerm::detach(&term)
+    }
+
     // -----------------------------------------------------------------------
     // Test helpers
     // -----------------------------------------------------------------------
@@ -3371,7 +3405,7 @@ mod tests {
             vec![
                 Instruction::Label { n: 1 },
                 Instruction::Move {
-                    src: Operand::Literal(Term::from(value)),
+                    src: lit!(Term::from(value)),
                     dst: Register::X(0),
                 },
                 Instruction::Return,
@@ -3426,7 +3460,7 @@ mod tests {
                     },
                 },
                 Instruction::Move {
-                    src: Operand::Literal(Term::atom_indexed(ok)),
+                    src: lit!(Term::atom_indexed(ok)),
                     dst: Register::X(0),
                 },
                 Instruction::Return,
@@ -3474,7 +3508,7 @@ mod tests {
                 // (which lands exactly on zero). This makes the overshoot
                 // deterministic.
                 Instruction::Move {
-                    src: Operand::Literal(Term::from(ok)),
+                    src: lit!(Term::from(ok)),
                     dst: Register::X(0),
                 },
                 timestamp_call(os.clone(), timestamp_fn.clone()),
@@ -3541,6 +3575,36 @@ mod tests {
             sched.process_table().contains(&pid),
             "pid must be in process table"
         );
+    }
+
+    /// Exercises the exact unsafe `Send` lifecycle: the interpreter record and
+    /// its process-owned arena move to another OS thread together, are used
+    /// there, and the drained scheduler moves back only after that thread ends.
+    #[test]
+    fn scheduler_ownership_graph_survives_exclusive_thread_move() {
+        let atom_table = AtomTable::default();
+        let (module, func_idx) = trivial_module(&atom_table, "thread_move", 42);
+        let mut scheduler = make_scheduler_with_atom_table(atom_table);
+        scheduler.spawn(
+            module,
+            EntryPoint {
+                function: func_idx,
+                args: vec![],
+            },
+            SpawnOpts::default(),
+        );
+
+        let scheduler = std::thread::spawn(move || {
+            assert!(matches!(
+                scheduler.run_one(),
+                RunResult::Exited(_, ExitReason::Normal, ref value) if value.as_int() == Some(42)
+            ));
+            scheduler
+        })
+        .join()
+        .expect("scheduler thread must not panic");
+
+        assert_eq!(scheduler.process_count(), 0);
     }
 
     // -----------------------------------------------------------------------
@@ -4171,7 +4235,7 @@ mod tests {
             vec![
                 Instruction::Label { n: 1 },
                 Instruction::Move {
-                    src: Operand::Literal(Term::atom_indexed(normal)),
+                    src: lit!(Term::atom_indexed(normal)),
                     dst: Register::X(0),
                 },
                 Instruction::CallExt {
@@ -4413,7 +4477,7 @@ mod tests {
 
         sched.apply_dist_events(vec![DistEvent::Send {
             to: dream_pid,
-            msg: Term::int(42),
+            msg: off(Term::int(42)),
             trace_token: None,
         }]);
 
@@ -4440,7 +4504,7 @@ mod tests {
 
         sched.apply_dist_events(vec![DistEvent::Send {
             to: DreamPid::new(dead),
-            msg: Term::int(1),
+            msg: off(Term::int(1)),
             trace_token: None,
         }]);
 
@@ -4466,7 +4530,7 @@ mod tests {
 
         sched.apply_dist_events(vec![DistEvent::RegSend {
             to_name: "my_service".to_string(),
-            msg: Term::int(77),
+            msg: off(Term::int(77)),
             trace_token: None,
         }]);
 
@@ -4486,7 +4550,7 @@ mod tests {
 
         sched.apply_dist_events(vec![DistEvent::RegSend {
             to_name: "nobody_registered_this".to_string(),
-            msg: Term::int(0),
+            msg: off(Term::int(0)),
             trace_token: None,
         }]);
 
@@ -4518,7 +4582,7 @@ mod tests {
         sched.apply_dist_events(vec![DistEvent::Exit {
             to: DreamPid::new(pid.clone()),
             from: from_dream,
-            reason: reason_term,
+            reason: off(reason_term),
             link_exit: true,
             trace_token: None,
         }]);
@@ -4558,7 +4622,7 @@ mod tests {
         sched.apply_dist_events(vec![DistEvent::Exit {
             to: DreamPid::new(dead),
             from: DreamPid::new(from),
-            reason: reason_term,
+            reason: off(reason_term),
             link_exit: false,
             trace_token: None,
         }]);
@@ -4832,7 +4896,7 @@ mod tests {
         sched.apply_dist_events(vec![DistEvent::RegExit {
             name: "exit_target".to_string(),
             from: DreamPid::new(from),
-            reason: reason_term,
+            reason: off(reason_term),
         }]);
 
         let proc = sched.process_table_mut().get_mut(&target).unwrap();
@@ -4874,7 +4938,7 @@ mod tests {
         sched.apply_dist_events(vec![DistEvent::RegExit {
             name: "nobody".to_string(),
             from: DreamPid::new(from),
-            reason: reason_term,
+            reason: off(reason_term),
         }]);
 
         assert!(
@@ -4914,7 +4978,7 @@ mod tests {
         sched.apply_dist_events(vec![DistEvent::AliasExit {
             alias: DreamRef::new(alias_ref),
             from: DreamPid::new(from),
-            reason: reason_term,
+            reason: off(reason_term),
             priority: false,
         }]);
 
@@ -4950,7 +5014,7 @@ mod tests {
         sched.apply_dist_events(vec![DistEvent::AliasExit {
             alias: DreamRef::new(alias_ref),
             from: DreamPid::new(from),
-            reason: reason_term,
+            reason: off(reason_term),
             priority: false,
         }]);
 
@@ -5121,7 +5185,7 @@ mod tests {
             to: DreamPid::new(watcher_pid.clone()),
             ref_: DreamRef::new(ref_),
             from: dreamvm_resources::DistMonitorObject::Pid(DreamPid::new(watched)),
-            reason,
+            reason: off(reason),
         }]);
 
         let proc = sched.process_table_mut().get_mut(&watcher_pid).unwrap();
@@ -5157,7 +5221,7 @@ mod tests {
             to: DreamPid::new(dead),
             ref_: DreamRef::new(ref_),
             from: dreamvm_resources::DistMonitorObject::Pid(DreamPid::new(watched)),
-            reason,
+            reason: off(reason),
         }]);
 
         assert!(
@@ -6306,7 +6370,7 @@ mod tests {
         // chunk 4 once route_events is fully migrated.
         tx.push(DistEvent::Send {
             to: dream_pid,
-            msg: dreamvm_term::Term::int(99),
+            msg: off(dreamvm_term::Term::int(99)),
             trace_token: None,
         });
 
@@ -6356,7 +6420,7 @@ mod tests {
         tx.send(HostOp::Reply {
             from: pid.clone(),
             to: pid.clone(),
-            msg: reply_term,
+            msg: off(reply_term),
         })
         .expect("scheduler holds the receiver");
 
@@ -6393,7 +6457,7 @@ mod tests {
         tx.send(HostOp::Send {
             from: pid.clone(),
             dest: SendDest::LocalPid(pid.clone()),
-            msg: DreamTerm::int(42),
+            msg: off(DreamTerm::int(42)),
         })
         .expect("scheduler holds the receiver");
 
@@ -6430,7 +6494,7 @@ mod tests {
             .send(HostOp::Send {
                 from: sender.clone(),
                 dest: SendDest::LocalPid(target.clone()),
-                msg: Term::int(42),
+                msg: off(Term::int(42)),
             })
             .expect("scheduler holds the host-op receiver");
         let _ = sched.run_one();
@@ -6478,7 +6542,7 @@ mod tests {
             .send(HostOp::Reply {
                 from: sender.clone(),
                 to: caller.clone(),
-                msg: reply.clone(),
+                msg: off(reply.clone()),
             })
             .expect("scheduler holds the host-op receiver");
         let _ = sched.run_one();
@@ -6569,7 +6633,7 @@ mod tests {
         let tx = sched.host_op_sender();
         tx.send(HostOp::TerminateLocal {
             pid: host.clone(),
-            reason: Some(reason),
+            reason: Some(off(reason)),
         })
         .expect("scheduler holds the receiver");
 
@@ -6717,7 +6781,7 @@ mod tests {
         tx.try_send(HostOp::Send {
             from: pid.clone(),
             dest: SendDest::LocalPid(pid.clone()),
-            msg: DreamTerm::int(42),
+            msg: off(DreamTerm::int(42)),
         })
         .expect("under-capacity send must not block");
 
@@ -6752,14 +6816,14 @@ mod tests {
             .send(HostOp::Send {
                 from: pid.clone(),
                 dest: SendDest::LocalPid(pid.clone()),
-                msg: DreamTerm::int(1),
+                msg: off(DreamTerm::int(1)),
             })
             .expect("scheduler holds the first-party receiver");
         bounded
             .try_send(HostOp::Send {
                 from: pid.clone(),
                 dest: SendDest::LocalPid(pid.clone()),
-                msg: DreamTerm::int(2),
+                msg: off(DreamTerm::int(2)),
             })
             .expect("under-capacity send must not block");
 
@@ -6810,7 +6874,7 @@ mod tests {
             tx.try_send(HostOp::Send {
                 from: pid.clone(),
                 dest: SendDest::LocalPid(pid.clone()),
-                msg: DreamTerm::int(n as i64),
+                msg: off(DreamTerm::int(n as i64)),
             })
             .expect("widened test buffer holds the whole burst");
         }
@@ -6867,7 +6931,7 @@ mod tests {
         let op = |n: i64| HostOp::Send {
             from: pid.clone(),
             dest: SendDest::LocalPid(pid.clone()),
-            msg: DreamTerm::int(n),
+            msg: off(DreamTerm::int(n)),
         };
 
         // Fill the single buffer slot.
@@ -7162,7 +7226,7 @@ mod tests {
         let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("atom");
         tx.push(DistEvent::Send {
             to: DreamPid::new(erly_symbols::Pid::new(node, 1, 0, 0)),
-            msg: dreamvm_term::Term::int(42),
+            msg: off(dreamvm_term::Term::int(42)),
             trace_token: None,
         });
         notify.notify_one();

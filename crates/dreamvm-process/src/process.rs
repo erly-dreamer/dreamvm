@@ -1609,10 +1609,8 @@ impl MsgToken {
             MsgToken::Undefined => StagedToken::Preserve,
             MsgToken::Nil => StagedToken::Reset,
             MsgToken::Token(t) => {
-                let tuple = t
-                    .to_token_tuple(fallback_owner)
-                    .copy_into(&mut dreamvm_term::Arena::off_heap());
-                StagedToken::Install(tuple)
+                let tuple = t.to_token_tuple(fallback_owner);
+                StagedToken::Install(dreamvm_term::OffHeapTerm::detach(&tuple))
             }
         }
     }
@@ -1629,7 +1627,7 @@ impl MsgToken {
             StagedToken::Preserve => MsgToken::Undefined,
             StagedToken::Reset => MsgToken::Nil,
             StagedToken::Install(term) => {
-                MsgToken::from_user_send(SeqTraceToken::try_from_dist_term(&term))
+                MsgToken::from_user_send(SeqTraceToken::try_from_dist_term(term.as_term()))
             }
         }
     }
@@ -2486,11 +2484,11 @@ pub struct ProcessRareState {
     /// `io:format` round-trip (Phase B). Keyed by the minted ref; the shared
     /// slot is filled when `{io_reply, Ref, Reply}` arrives. OTP:
     /// `lib/stdlib/src/io.erl::execute_request/3`.
-    pub io_reply_waiters: HashMap<ErlRef, Arc<Mutex<Option<Term>>>>,
+    pub io_reply_waiters: HashMap<ErlRef, Arc<Mutex<Option<dreamvm_term::OffHeapTerm>>>>,
 
     /// Pending cross-scheduler `process_info` / `check_process_code` reply
     /// waiters (the N>1 RESUME leg). At N=1 this is never populated.
-    pub introspect_reply_waiters: HashMap<ErlRef, Arc<Mutex<Option<Term>>>>,
+    pub introspect_reply_waiters: HashMap<ErlRef, Arc<Mutex<Option<dreamvm_term::OffHeapTerm>>>>,
 
     /// In-flight `soft_purge` / `purge` fan-out state (observability O4d).
     /// `Some` only while this process is trapped mid-purge.

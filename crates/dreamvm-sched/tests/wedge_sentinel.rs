@@ -52,7 +52,9 @@ fn receive_any_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
         },
         Instruction::RemoveMessage,
         Instruction::Move {
-            src: Operand::Literal(Term::atom_indexed(ok_idx)),
+            src: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::atom_indexed(
+                ok_idx,
+            ))),
             dst: Register::X(0),
         },
         Instruction::Return,
@@ -234,7 +236,7 @@ fn inbound_dist_send_wakes_parked_process_without_wedge() {
     let ok_atom = sched.atom_table().intern("ok").expect("intern ok");
     sched.dist_inbox_sender().push(DistEvent::Send {
         to: sched.process_table().get(&pid).unwrap().pid.clone(),
-        msg: Term::atom_indexed(ok_atom),
+        msg: dreamvm_term::OffHeapTerm::detach(&Term::atom_indexed(ok_atom)),
         trace_token: None,
     });
 

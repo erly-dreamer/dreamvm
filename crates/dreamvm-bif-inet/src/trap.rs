@@ -68,7 +68,7 @@ use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_resources::CancelOnDrop;
 use dreamvm_resources::async_bif;
 use dreamvm_resources::socket_delivery::{self, SocketDeliveryWaker};
-use dreamvm_term::Term;
+use dreamvm_term::{OffHeapTerm, Term};
 
 /// The type every trap future resolves to.
 type TrapResult = Result<Term, Exception>;
@@ -289,7 +289,17 @@ pub fn trap_io<F>(fut: F) -> Result<NativeOutcome, Exception>
 where
     F: Future<Output = Term> + Send + 'static,
 {
-    trap_future_with(fut, Ok, closed_dead)
+    // A raw `Term` is scheduler-local. Detach on the worker before placing the
+    // result in the shared completion slot, then unwrap only from the
+    // scheduler's resume poll.
+    trap_future_with(
+        async move {
+            let term = fut.await;
+            OffHeapTerm::detach(&term)
+        },
+        |term| Ok(term.into_term()),
+        closed_dead,
+    )
 }
 
 /// A blocking-I/O trap that SPLITS the async I/O from the result-term BUILD, so
@@ -322,6 +332,14 @@ mod tests {
         Term::atom(erly_symbols::Atom::from_utf8(b"ok").expect("atom"))
     }
 
+    fn detached_ok_atom() -> OffHeapTerm {
+        OffHeapTerm::detach(&ok_atom())
+    }
+
+    fn materialize(term: OffHeapTerm) -> Result<Term, Exception> {
+        Ok(term.into_term())
+    }
+
     /// The shared future-spawn arm resolves a trap first-polled mid-flight.
     ///
     /// The socket / sendfile / copy / pg producers all funnel through
@@ -336,9 +354,9 @@ mod tests {
         let outcome = trap_future_with(
             async {
                 tokio::time::sleep(Duration::from_millis(80)).await;
-                ok_atom()
+                detached_ok_atom()
             },
-            Ok,
+            materialize,
             closed_dead,
         )
         .expect("traps under a slot");
@@ -375,9 +393,9 @@ mod tests {
         let _outcome = trap_future_with(
             async {
                 tokio::time::sleep(Duration::from_millis(40)).await;
-                ok_atom()
+                detached_ok_atom()
             },
-            Ok,
+            materialize,
             closed_dead,
         )
         .expect("traps under a slot");
@@ -406,7 +424,7 @@ mod tests {
         let _guard = rt.enter();
 
         // No `set_current_pid`: attribution is None on this test thread.
-        let outcome = trap_future_with(async { ok_atom() }, Ok, closed_dead)
+        let outcome = trap_future_with(async { detached_ok_atom() }, materialize, closed_dead)
             .expect("off-slot drives synchronously");
         match outcome {
             NativeOutcome::Return(t) => assert_eq!(t, ok_atom()),
@@ -475,9 +493,9 @@ mod tests {
             async {
                 panic!("simulated trap task failure");
                 #[allow(unreachable_code)]
-                ok_atom()
+                detached_ok_atom()
             },
-            Ok,
+            materialize,
             closed_dead,
         )
         .expect("traps under a slot");

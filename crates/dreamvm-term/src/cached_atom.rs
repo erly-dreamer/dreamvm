@@ -10,18 +10,16 @@
 //! `docs/perf/runs/counters-perop-cost-2026-07-10.md`) that per-call lookup adds
 //! up.
 //!
-//! These helpers cache the fully-built immediate `Term` for the handful of atoms
-//! that dominate BIF returns and interpreter control flow, and hand out a
-//! `.clone()` -- a bare word copy, with NO registry lookup, NO allocation, and a
-//! no-op drop.
+//! These helpers cache the canonical registry index for the handful of atoms
+//! that dominate BIF returns and interpreter control flow, then encode a fresh
+//! immediate word on each call. That is a bare integer operation with no
+//! registry lookup, allocation, or drop work.
 //!
 //! # Cross-scheduler safety
 //!
-//! The cache lives in a process-independent `static` shared by EVERY scheduler
-//! thread. Immediate atoms carry no refcount, so a cached atom is trivially safe
-//! to clone/drop across scheduler threads -- the arc-A boxed-atom double-free
-//! class (a process-local `Rc` box in a shared `static`) does not exist for
-//! immediates. `cached_atoms_are_shareable_immediates` pins this.
+//! The cache lives in a process-independent `static` shared by every scheduler
+//! thread. It stores only a `u32` registry index, never the process-local
+//! [`Term`] wrapper. Immediate atoms carry no allocation or refcount.
 //!
 //! # Representation identity
 //!
@@ -38,24 +36,23 @@ use erly_symbols::Atom;
 use crate::term::Term;
 
 /// Define one `Term`-returning associated fn per cached atom name, each backed
-/// by its own process-wide `OnceLock<Term>`.
+/// by its own process-wide `OnceLock<u32>` registry index.
 macro_rules! cached_atoms {
     ($($(#[$doc:meta])* $method:ident => $name:literal),+ $(,)?) => {
         impl Term {
             $(
                 $(#[$doc])*
-                #[doc = concat!("Returns a clone of the process-wide cached `",
-                    $name, "` atom (atomically boxed; see the module docs).")]
+                #[doc = concat!("Returns the process-wide cached `",
+                    $name, "` immediate atom; see the module docs.")]
                 #[inline]
                 pub fn $method() -> Term {
-                    static CELL: OnceLock<Term> = OnceLock::new();
-                    CELL.get_or_init(|| {
-                        // An immediate atom word (no box, no refcount): shared
-                        // safely across scheduler threads. `Atom::known` is safe
-                        // for these compile-time names (all under the 255-char cap).
-                        Term::atom(Atom::known($name))
-                    })
-                    .clone()
+                    static CELL: OnceLock<u32> = OnceLock::new();
+                    let index = *CELL.get_or_init(|| {
+                        // `Atom::known` is safe for these compile-time names
+                        // (all are below the 255-character atom limit).
+                        crate::atom_registry::intern_atom(&Atom::known($name)).index()
+                    });
+                    Term::from_raw_word(crate::tagged::atom_encode(index))
                 }
             )+
         }
@@ -122,7 +119,7 @@ mod tests {
 
     #[test]
     fn repeated_calls_return_equal_terms() {
-        // Idempotent: the OnceLock hands out equal clones every time.
+        // Idempotent: the OnceLock hands out the same canonical index every time.
         assert_eq!(Term::cached_ok(), Term::cached_ok());
     }
 

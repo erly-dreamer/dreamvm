@@ -47,7 +47,11 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
 use dreamvm_process::{MsgToken, ProcessStatus};
 use dreamvm_sched::{CrossSchedSignal, EntryPoint, RunResult, Scheduler, SchedulerSet, SpawnOpts};
-use dreamvm_term::{Pid as DreamPid, ReprView, Term};
+use dreamvm_term::{OffHeapTerm, Pid as DreamPid, ReprView, Term};
+
+fn off(term: Term) -> OffHeapTerm {
+    OffHeapTerm::detach(&term)
+}
 use erly_symbols::Pid as ErlPid;
 
 const VICTIM: usize = 0;
@@ -217,7 +221,7 @@ fn reply_send_racing_ahead_of_migrate_handoff_is_not_stranded() {
         .cross_sched_inbox_sender()
         .send(CrossSchedSignal::Send {
             target: DreamPid::new(p.clone()),
-            msg: Term::from(42i64),
+            msg: off(Term::from(42i64)),
             token: dreamvm_sched::StagedToken::Preserve,
             priority: false,
         });
@@ -307,7 +311,7 @@ fn reply_send_buffered_across_passes_until_migrate_installs() {
         .cross_sched_inbox_sender()
         .send(CrossSchedSignal::Send {
             target: DreamPid::new(p.clone()),
-            msg: Term::from(7i64),
+            msg: off(Term::from(7i64)),
             token: dreamvm_sched::StagedToken::Preserve,
             priority: false,
         });
@@ -384,7 +388,7 @@ fn send_to_dead_pid_homed_here_is_dropped_not_buffered() {
         .cross_sched_inbox_sender()
         .send(CrossSchedSignal::Send {
             target: DreamPid::new(ghost.clone()),
-            msg: Term::from(99i64),
+            msg: off(Term::from(99i64)),
             token: dreamvm_sched::StagedToken::Preserve,
             priority: false,
         });
@@ -443,7 +447,7 @@ fn transit_buffered_reply_rearms_the_parked_receive_scan() {
         .cross_sched_inbox_sender()
         .send(CrossSchedSignal::Send {
             target: DreamPid::new(p.clone()),
-            msg: Term::from(42i64),
+            msg: off(Term::from(42i64)),
             token: dreamvm_sched::StagedToken::Preserve,
             priority: false,
         });

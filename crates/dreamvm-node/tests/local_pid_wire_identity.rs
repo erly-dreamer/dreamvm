@@ -181,6 +181,7 @@ async fn registered_local_pid_resolves_on_wire() {
     // freshly minted local pid (nonode@nohost / 0).
     let from = local_pid(7);
     let msg = Term::int(4242);
+    let msg = dreamvm_term::OffHeapTerm::detach(&msg);
     node.send_reg(&peer_key, "peer_proc", &msg, &from)
         .await
         .expect("DREAM REG_SEND must flush");
@@ -272,6 +273,7 @@ async fn registered_payload_nested_pids_resolve_on_wire() {
     ]);
 
     let from = local_pid(20);
+    let payload = dreamvm_term::OffHeapTerm::detach(&payload);
     node.send_reg(&peer_key, "peer_proc", &payload, &from)
         .await
         .expect("DREAM REG_SEND must flush");
@@ -373,6 +375,7 @@ async fn pre_registration_local_pid_stays_nonode() {
 
     let from = local_pid(11);
     let msg = Term::int(99);
+    let msg = dreamvm_term::OffHeapTerm::detach(&msg);
     node.send_reg("erlyacc_c4c@127.0.0.1", "peer_proc", &msg, &from)
         .await
         .expect("DREAM REG_SEND must flush");

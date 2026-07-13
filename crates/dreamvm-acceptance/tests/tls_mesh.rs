@@ -274,6 +274,7 @@ async fn three_node_tls_mesh_forms_converges_and_nodedowns() {
             Term::atom_indexed(m1.atoms.intern("ping").unwrap()),
             Term::int(42),
         ]);
+        let msg = dreamvm_term::OffHeapTerm::detach(&msg);
         let sent = m1
             .node
             .broadcast("mesh_rx", &msg, &from)

@@ -80,7 +80,7 @@ use dreamvm_sched::{
     BEAM_INTERP_STACK_SIZE, BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts,
     kernel_app_keys_from_code_path, pack_app_descriptor_etf,
 };
-use dreamvm_term::{ReprView, Term};
+use dreamvm_term::{OffHeapTerm, ReprView, Term};
 use erly_etf::Term as EtfTerm;
 use erly_release::ReleaseStatus;
 use erly_symbols::Atom;
@@ -426,10 +426,12 @@ fn r3_install_release_gen_server_state_matches_c_beam() {
 
     // ---- Drive the relup --------------------------------------------------
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let relup_arg = charlist_from_str(relup_path.to_str().expect("relup path utf8"));
-    let lib_arg = charlist_from_str(v2_lib.to_str().expect("lib path utf8"));
+    let relup_arg = OffHeapTerm::detach(&charlist_from_str(
+        relup_path.to_str().expect("relup path utf8"),
+    ));
+    let lib_arg = OffHeapTerm::detach(&charlist_from_str(v2_lib.to_str().expect("lib path utf8")));
 
-    let result: Result<Term, String> = std::thread::scope(|s| {
+    let result: Result<OffHeapTerm, String> = std::thread::scope(|s| {
         std::thread::Builder::new()
             .name("r3-install-release-probe".into())
             .stack_size(BEAM_INTERP_STACK_SIZE)
@@ -438,21 +440,22 @@ fn r3_install_release_gen_server_state_matches_c_beam() {
                     driver_mod,
                     EntryPoint {
                         function: run_fn,
-                        args: vec![relup_arg, lib_arg],
+                        args: vec![relup_arg.as_term().clone(), lib_arg.as_term().clone()],
                     },
                     SpawnOpts::default(),
                 );
-                drive_to_exit(&mut sched, &entry)
+                drive_to_exit(&mut sched, &entry).map(|term| OffHeapTerm::detach(&term))
             })
             .expect("spawn r3-install-release probe thread")
             .join()
             .expect("r3-install-release probe thread panicked")
     });
 
-    let value = result.unwrap_or_else(|e| {
-        let _ = std::fs::remove_dir_all(&work);
-        panic!(
-            "r3_install_release_probe: the driver did not return cleanly.\n\
+    let value = result
+        .unwrap_or_else(|e| {
+            let _ = std::fs::remove_dir_all(&work);
+            panic!(
+                "r3_install_release_probe: the driver did not return cleanly.\n\
              The driver crashes with a badmatch on ANY relup divergence: a suspend \
              that found no supervised procs (get_supervised_procs returned []), a \
              load that did not demote v1 to old, a code_change that did not fire \
@@ -460,8 +463,9 @@ fn r3_install_release_gen_server_state_matches_c_beam() {
              server that stopped answering after resume.\n\
              First failure:\n  {e}\n\n\
              Hint: DREAMVM_TRACE_DISPATCH=1 for a dispatch trace."
-        )
-    });
+            )
+        })
+        .into_term();
 
     // ---- Assert the differential gate -------------------------------------
     // Driver returns {pass, PreState, PostState, {ok, Unpurged}}.

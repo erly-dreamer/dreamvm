@@ -304,7 +304,7 @@ defined in `dreamvm-resources` and implemented by the concrete
 `MigratableProcess` struct in `dreamvm-sched`/`dreamvm-process` (which
 owns the `Process` + `Task`). The transport carries the trait object;
 the drain in `dreamvm-sched` downcasts it back. This mirrors how the
-inbox already carries raw `Term` payloads it does not interpret -- the
+inbox carries detached term payloads it does not interpret -- the
 records are opaque cargo to the channel, materialised only at the
 owner's drain. (If the `dyn`-dispatch downcast proves a measurable cost,
 an alternative is a dedicated migration channel separate from the signal

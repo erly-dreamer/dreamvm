@@ -466,7 +466,10 @@ impl Node {
         args: Vec<OwnedTerm>,
         timeout: Duration,
     ) -> Result<OwnedTerm, EvalError> {
-        let args = args.into_iter().map(OwnedTerm::into_raw).collect();
+        let args = args
+            .into_iter()
+            .map(|arg| OffHeapTerm::detach(&arg.into_raw()))
+            .collect();
         self.eval_outcome(module, function, args, timeout)
             .await
             .map(|term| OwnedTerm::from_raw(&term))
@@ -481,15 +484,12 @@ impl Node {
         &self,
         module: &str,
         function: &str,
-        args: Vec<Term>,
+        args: Vec<OffHeapTerm>,
         timeout: Duration,
     ) -> Result<Term, EvalError> {
         let alias = self.eval.mint_alias();
         let mut cancellation = self.eval.cancel_on_drop(alias.clone());
-        let (tx, rx) = tokio::sync::oneshot::channel::<Term>();
-        let sender = CompletionSender::new(move |term| {
-            let _ = tx.send(term);
-        });
+        let (sender, rx) = completion_channel();
         if let Err(error) = self
             .eval
             .request(
@@ -508,7 +508,7 @@ impl Node {
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(reply)) => {
                 cancellation.disarm();
-                outcome_of(&reply)
+                outcome_of(reply.as_term())
             }
             Ok(Err(_closed)) => {
                 cancellation.disarm();
@@ -542,10 +542,7 @@ impl Node {
         args: &[A],
     ) -> Result<T, EvalError> {
         let alias = self.eval.mint_alias();
-        let (tx, rx) = tokio::sync::oneshot::channel::<Term>();
-        let sender = CompletionSender::new(move |term| {
-            let _ = tx.send(term);
-        });
+        let (sender, rx) = completion_channel();
         self.eval
             .try_request(
                 alias,
@@ -557,7 +554,7 @@ impl Node {
             .map_err(EvalError::Dispatch)?;
 
         match rx.blocking_recv() {
-            Ok(reply) => decode_reply::<T>(&reply),
+            Ok(reply) => decode_reply::<T>(reply.as_term()),
             Err(_closed) => Err(EvalError::Closed),
         }
     }
@@ -580,7 +577,10 @@ impl Node {
         function: &str,
         args: Vec<OwnedTerm>,
     ) -> Result<OwnedTerm, EvalError> {
-        let args = args.into_iter().map(OwnedTerm::into_raw).collect();
+        let args = args
+            .into_iter()
+            .map(|arg| OffHeapTerm::detach(&arg.into_raw()))
+            .collect();
         self.eval_blocking_detached_terms(module, function, args)
             .map(|term| OwnedTerm::from_raw(&term))
     }
@@ -592,13 +592,9 @@ impl Node {
         &self,
         module: &str,
         function: &str,
-        args: Vec<Term>,
+        args: Vec<OffHeapTerm>,
     ) -> Result<Term, EvalError> {
-        let detached: Vec<Term> = args
-            .iter()
-            .map(|t| OffHeapTerm::detach(t).into_term())
-            .collect();
-        self.eval_blocking_detached_terms(module, function, detached)
+        self.eval_blocking_detached_terms(module, function, args)
     }
 
     /// Execute a blocking eval after the arguments have crossed the ownership
@@ -609,18 +605,15 @@ impl Node {
         &self,
         module: &str,
         function: &str,
-        args: Vec<Term>,
+        args: Vec<OffHeapTerm>,
     ) -> Result<Term, EvalError> {
         let alias = self.eval.mint_alias();
-        let (tx, rx) = tokio::sync::oneshot::channel::<Term>();
-        let sender = CompletionSender::new(move |term| {
-            let _ = tx.send(term);
-        });
+        let (sender, rx) = completion_channel();
         self.eval
             .try_request(alias, sender, mfa_atom(module), mfa_atom(function), args)
             .map_err(EvalError::Dispatch)?;
         match rx.blocking_recv() {
-            Ok(reply) => outcome_of(&reply),
+            Ok(reply) => outcome_of(reply.as_term()),
             Err(_closed) => Err(EvalError::Closed),
         }
     }
@@ -630,10 +623,10 @@ impl Node {
     async fn compile_eval(
         &self,
         stage: CompileStage,
-        args: Vec<Term>,
+        args: Vec<OffHeapTerm>,
         started: tokio::time::Instant,
         timeout: Duration,
-    ) -> Result<Term, CompileError> {
+    ) -> Result<OffHeapTerm, CompileError> {
         let remaining = timeout.saturating_sub(started.elapsed());
         if remaining.is_zero() {
             return Err(CompileError::Eval {
@@ -641,10 +634,6 @@ impl Node {
                 source: EvalError::Timeout,
             });
         }
-        let args = args
-            .iter()
-            .map(|term| OffHeapTerm::detach(term).into_term())
-            .collect();
         let (module, function) = stage.mfa();
         match tokio::time::timeout(
             remaining,
@@ -652,10 +641,12 @@ impl Node {
         )
         .await
         {
-            Ok(result) => result.map_err(|source| CompileError::Eval {
-                stage: stage.label(),
-                source,
-            }),
+            Ok(result) => result
+                .map(|term| OffHeapTerm::detach(&term))
+                .map_err(|source| CompileError::Eval {
+                    stage: stage.label(),
+                    source,
+                }),
             Err(_elapsed) => Err(CompileError::Eval {
                 stage: stage.label(),
                 source: EvalError::Timeout,
@@ -696,33 +687,48 @@ impl Node {
         timeout: Duration,
     ) -> Result<String, CompileError> {
         let started = tokio::time::Instant::now();
-        let chars = compile_source_chars(src);
+        let chars = OffHeapTerm::detach(&compile_source_chars(src));
         let scanned = self
             .compile_eval(CompileStage::Scan, vec![chars], started, timeout)
             .await?;
-        let tokens = compile_scan_result(&scanned)?;
+        let tokens = OffHeapTerm::detach(&compile_scan_result(scanned.as_term())?);
 
+        let form_tokens = compile_form_tokens(tokens.as_term())
+            .into_iter()
+            .map(|term| OffHeapTerm::detach(&term))
+            .collect::<Vec<_>>();
         let mut forms = Vec::new();
-        for form_tokens in compile_form_tokens(&tokens) {
+        for form_tokens in form_tokens {
             let parsed = self
                 .compile_eval(CompileStage::Parse, vec![form_tokens], started, timeout)
                 .await?;
-            forms.push(compile_parse_result(&parsed)?);
+            forms.push(OffHeapTerm::detach(&compile_parse_result(
+                parsed.as_term(),
+            )?));
         }
 
+        let compile_args = {
+            let forms = forms.iter().map(|term| term.as_term().clone()).collect();
+            compile_forms_args(forms)
+                .into_iter()
+                .map(|term| OffHeapTerm::detach(&term))
+                .collect()
+        };
         let compiled = self
-            .compile_eval(
-                CompileStage::Compile,
-                compile_forms_args(forms),
-                started,
-                timeout,
-            )
+            .compile_eval(CompileStage::Compile, compile_args, started, timeout)
             .await?;
-        let (module, beam, name) = compile_result(&compiled)?;
+        let (module, beam, name) = {
+            let (module, beam, name) = compile_result(compiled.as_term())?;
+            (
+                OffHeapTerm::detach(&module),
+                OffHeapTerm::detach(&beam),
+                name,
+            )
+        };
         let loaded = self
             .compile_eval(CompileStage::Load, vec![module, beam], started, timeout)
             .await?;
-        validate_loaded_module(&loaded, &name)?;
+        validate_loaded_module(loaded.as_term(), &name)?;
         Ok(name)
     }
 
@@ -745,11 +751,15 @@ impl Node {
     pub fn compile_and_load_blocking(&self, src: &str) -> Result<String, CompileError> {
         let eval = |stage: CompileStage, args: Vec<Term>| {
             let (module, function) = stage.mfa();
-            self.eval_blocking_raw_terms(module, function, args)
-                .map_err(|source| CompileError::Eval {
-                    stage: stage.label(),
-                    source,
-                })
+            self.eval_blocking_raw_terms(
+                module,
+                function,
+                args.iter().map(OffHeapTerm::detach).collect(),
+            )
+            .map_err(|source| CompileError::Eval {
+                stage: stage.label(),
+                source,
+            })
         };
 
         let scanned = eval(CompileStage::Scan, vec![compile_source_chars(src)])?;
@@ -792,11 +802,9 @@ impl Node {
             .map_err(CallError::Resolve)?;
         let alias = self.eval.mint_alias();
         let mut cancellation = self.eval.cancel_on_drop(alias.clone());
-        let envelope = build_gen_call_envelope(self.eval.caller(), &alias, req);
-        let (tx, rx) = tokio::sync::oneshot::channel::<Term>();
-        let sender = CompletionSender::new(move |term| {
-            let _ = tx.send(term);
-        });
+        let envelope =
+            OffHeapTerm::detach(&build_gen_call_envelope(self.eval.caller(), &alias, req));
+        let (sender, rx) = completion_channel();
         if let Err(error) = self
             .eval
             .request_call(alias.clone(), sender, dest, envelope)
@@ -809,7 +817,7 @@ impl Node {
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(reply)) => {
                 cancellation.disarm();
-                decode_call_reply::<R::Reply>(&reply)
+                decode_call_reply::<R::Reply>(reply.as_term())
             }
             Ok(Err(_closed)) => {
                 cancellation.disarm();
@@ -840,16 +848,13 @@ impl Node {
             .map_err(CallError::Destination)?;
         let alias = self.eval.mint_alias();
         let envelope = build_gen_call_envelope(self.eval.caller(), &alias, req);
-        let (tx, rx) = tokio::sync::oneshot::channel::<Term>();
-        let sender = CompletionSender::new(move |term| {
-            let _ = tx.send(term);
-        });
+        let (sender, rx) = completion_channel();
         self.eval
-            .try_request_call(alias, sender, dest, envelope)
+            .try_request_call(alias, sender, dest, OffHeapTerm::detach(&envelope))
             .map_err(CallError::Dispatch)?;
 
         match rx.blocking_recv() {
-            Ok(reply) => decode_call_reply::<R::Reply>(&reply),
+            Ok(reply) => decode_call_reply::<R::Reply>(reply.as_term()),
             Err(_closed) => Err(CallError::Closed),
         }
     }
@@ -934,14 +939,13 @@ impl Node {
             let alias = self.eval.mint_alias();
             let mut cancellation = self.eval.cancel_on_drop(alias.clone());
             let envelope = build_gen_call_envelope(self.eval.caller(), &alias, req.clone());
-            let (tx, rx) = tokio::sync::oneshot::channel::<Term>();
-            let sender = CompletionSender::new(move |term| {
-                let _ = tx.send(term);
-            });
-            match self
-                .eval
-                .try_request_call(alias, sender, send_dest, envelope)
-            {
+            let (sender, rx) = completion_channel();
+            match self.eval.try_request_call(
+                alias,
+                sender,
+                send_dest,
+                OffHeapTerm::detach(&envelope),
+            ) {
                 Ok(()) => pending.push((dest, rx, cancellation)),
                 Err(_) => {
                     cancellation.disarm();
@@ -958,7 +962,7 @@ impl Node {
                 match rx.try_recv() {
                     Ok(term) => {
                         cancellation.disarm();
-                        match decode_call_reply::<R::Reply>(&term) {
+                        match decode_call_reply::<R::Reply>(term.as_term()) {
                             Ok(reply) => replies.push((dest, reply)),
                             Err(_) => failed.push(dest),
                         }
@@ -999,7 +1003,7 @@ impl Node {
     /// operation. Once it returns `Ok(())`, the message is queued and cannot be
     /// recalled.
     pub async fn send(&self, to: impl IntoNodeDest, msg: impl Encode) -> Result<(), SendError> {
-        let term = OffHeapTerm::detach(&encode_owned_to_term(msg)).into_term();
+        let term = OffHeapTerm::detach(&encode_owned_to_term(msg));
         let dest = self
             .resolve_dest(to.into_node_dest(), Self::RESOLVE_TIMEOUT)
             .await
@@ -1096,12 +1100,7 @@ impl Node {
         timeout: Duration,
     ) -> Result<SendDest, ResolveError> {
         let outcome = self
-            .eval_outcome(
-                module,
-                "whereis_name",
-                vec![name.as_term().clone()],
-                timeout,
-            )
+            .eval_outcome(module, "whereis_name", vec![name.clone()], timeout)
             .await
             .map_err(|source| ResolveError::Eval {
                 module: module.to_owned(),
@@ -1995,10 +1994,7 @@ impl BlockingImportHost for Node {
     ) -> Result<Term, ImportError> {
         // Detach the wrapper-built arg terms off-heap before handing them to the
         // scheduler thread (the boundary-detach discipline).
-        let detached: Vec<Term> = args
-            .iter()
-            .map(|t| OffHeapTerm::detach(t).into_term())
-            .collect();
+        let detached: Vec<OffHeapTerm> = args.iter().map(OffHeapTerm::detach).collect();
         self.eval_blocking_detached_terms(reg.module, reg.function, detached)
             .map_err(|error| eval_error_to_import(error, reg))
     }
@@ -2011,18 +2007,20 @@ impl AsyncImportHost for Node {
     fn invoke_import_async(
         &self,
         reg: &'static BeamImportRegistration,
-        args: Vec<Term>,
+        args: Vec<OwnedTerm>,
         timeout: Duration,
-    ) -> impl Future<Output = Result<Term, ImportError>> + Send + '_ {
-        // Detach before returning the future. Nothing tied to the caller's
-        // ambient term arena may survive the first await.
-        let detached: Vec<Term> = args
-            .iter()
-            .map(|term| OffHeapTerm::detach(term).into_term())
+    ) -> impl Future<Output = Result<OwnedTerm, ImportError>> + Send + '_ {
+        let detached: Vec<OffHeapTerm> = args
+            .into_iter()
+            .map(|arg| {
+                let raw = arg.into_raw();
+                OffHeapTerm::detach(&raw)
+            })
             .collect();
         async move {
             self.eval_outcome(reg.module, reg.function, detached, timeout)
                 .await
+                .map(|term| OwnedTerm::from_raw(&term))
                 .map_err(|error| eval_error_to_import(error, reg))
         }
     }
@@ -2076,14 +2074,25 @@ fn undef_names_target(exception: &BeamException, reg: &BeamImportRegistration) -
 /// arena flip (the boundary-detach discipline; a no-op-shaped clone under the
 /// default build).
 #[cfg(feature = "beam")]
-fn encode_args<A: Encode>(args: &[A]) -> Vec<Term> {
+fn encode_args<A: Encode>(args: &[A]) -> Vec<OffHeapTerm> {
     args.iter()
-        .map(|a| OffHeapTerm::detach(&encode_to_term(a)).into_term())
+        .map(|a| OffHeapTerm::detach(&encode_to_term(a)))
         .collect()
 }
 
 /// Decode the internal eval wire: `{Ref, {return, Value}}` or
 /// `{Ref, {raise, Class, Reason, Stacktrace}}`.
+fn completion_channel() -> (
+    CompletionSender,
+    tokio::sync::oneshot::Receiver<OffHeapTerm>,
+) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let sender = CompletionSender::new(move |term| {
+        let _ = tx.send(term);
+    });
+    (sender, rx)
+}
+
 #[cfg(feature = "beam")]
 fn outcome_of(reply: &Term) -> Result<Term, EvalError> {
     let ReprView::Tuple(outer) = reply.view() else {

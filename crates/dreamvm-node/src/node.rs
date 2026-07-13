@@ -26,7 +26,7 @@ use dreamvm_host_runtime::{PgHostHandle, PgOutboundEvents};
 use dreamvm_process::signal_queue::Signal;
 use dreamvm_process::{ExitReason, MonitorNodesOpts, NodeTypeOpt, ProcessTable};
 use dreamvm_resources::{DistEvent, DistInboxNodeDownCause, DistInboxSender, DistMonitorObject};
-use dreamvm_term::{Pid as DreamPid, Term};
+use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Term};
 use erly_erldist_tokio::MonitorTarget;
 use erly_symbols::{NodeName, Pid as ErlPid, Ref as ErlRef};
 use futures_util::future::join_all;
@@ -954,7 +954,7 @@ impl DreamNode {
         &mut self,
         peer_node: &str,
         scope_name: &str,
-        msg: &Term,
+        msg: &OffHeapTerm,
         from: &DreamPid,
     ) -> Result<(), NodeCoordError> {
         let atom_table = Arc::clone(&self.atom_table);
@@ -1968,7 +1968,7 @@ impl DreamNode {
             // The host emits ETF; convert to a DREAM term against the shared
             // atom table (the same table C7's inbound path converts against).
             let term = match etf_to_dream(&send.term, &self.atom_table) {
-                Ok(t) => t,
+                Ok(t) => OffHeapTerm::detach(&t),
                 // A term we cannot represent is not a protocol message we can
                 // re-emit; the host would not have produced one, so this is a
                 // belt-and-braces drop rather than a hard error.
@@ -2669,7 +2669,7 @@ impl DreamNode {
     // Outbound
     // -----------------------------------------------------------------------
 
-    /// Send a DREAM `Term` message to a remote `ErlPid`.
+    /// Send a detached DREAM term message to a remote `ErlPid`.
     ///
     /// Routes via the peer connection for the node that owns `to`. Returns
     /// `Err(NoConnection)` if DREAM is not connected to that peer.
@@ -2692,9 +2692,9 @@ impl DreamNode {
     pub async fn send(
         &mut self,
         to: &ErlPid,
-        msg: &Term,
+        msg: &OffHeapTerm,
         from: Option<&DreamPid>,
-        trace_token: Option<&dreamvm_process::SeqTraceToken>,
+        trace_token: Option<&OffHeapTerm>,
     ) -> Result<(), NodeCoordError> {
         let peer_name = to.node().as_str().to_owned();
         let atom_table = Arc::clone(&self.atom_table);
@@ -2716,7 +2716,7 @@ impl DreamNode {
     // Broadcast fan-out over the pool (v0.5 C3 -- D2 consumes this)
     // -----------------------------------------------------------------------
 
-    /// Fan a DREAM `Term` out to a registered name on *every* peer in the pool.
+    /// Fan a detached DREAM term out to a registered name on *every* peer in the pool.
     ///
     /// Sends `msg` as a REG_SEND message to the process registered as
     /// `to_name` on each connected peer, regardless of connection direction.
@@ -2737,7 +2737,7 @@ impl DreamNode {
     pub async fn broadcast(
         &mut self,
         to_name: &str,
-        msg: &Term,
+        msg: &OffHeapTerm,
         from: &DreamPid,
     ) -> Result<usize, NodeCoordError> {
         let atom_table = Arc::clone(&self.atom_table);
@@ -2752,7 +2752,7 @@ impl DreamNode {
         Ok(sent)
     }
 
-    /// Send a DREAM `Term` to a *registered name* on a *single* named peer.
+    /// Send a detached DREAM term to a *registered name* on a *single* named peer.
     ///
     /// The directed counterpart of [`DreamNode::broadcast`]. Returns
     /// [`NodeCoordError::NoConnection`] if `peer_node` is not connected.
@@ -2765,7 +2765,7 @@ impl DreamNode {
         &mut self,
         peer_node: &str,
         to_name: &str,
-        msg: &Term,
+        msg: &OffHeapTerm,
         from: &DreamPid,
     ) -> Result<(), NodeCoordError> {
         let atom_table = Arc::clone(&self.atom_table);
@@ -2782,7 +2782,7 @@ impl DreamNode {
             .map_err(Into::into)
     }
 
-    /// Send a DREAM `Term` to a remote process alias.
+    /// Send a detached DREAM term to a remote process alias.
     ///
     /// The target peer is selected from `alias.node()`.
     ///
@@ -2807,7 +2807,7 @@ impl DreamNode {
     pub async fn send_alias(
         &mut self,
         alias: ErlRef,
-        msg: &Term,
+        msg: &OffHeapTerm,
         from: &DreamPid,
         priority: bool,
     ) -> Result<bool, NodeCoordError> {
@@ -3980,7 +3980,7 @@ mod tests {
         let at = atom_table();
         let mut node = dream_node(&at);
         let to = remote_pid("ghost@elsewhere", 7);
-        let msg = dreamvm_term::Term::int(1);
+        let msg = dreamvm_term::OffHeapTerm::detach(&dreamvm_term::Term::int(1));
 
         let err = node.send(&to, &msg, None, None).await;
         match err {
@@ -4128,7 +4128,7 @@ mod tests {
         let at = atom_table();
         let mut node = dream_node(&at);
         let from = spawn_dream_pid();
-        let msg = dreamvm_term::Term::int(1);
+        let msg = dreamvm_term::OffHeapTerm::detach(&dreamvm_term::Term::int(1));
         let sent = node
             .broadcast("some_name", &msg, &from)
             .await
@@ -4143,7 +4143,7 @@ mod tests {
         let at = atom_table();
         let mut node = dream_node(&at);
         let from = spawn_dream_pid();
-        let msg = dreamvm_term::Term::int(1);
+        let msg = dreamvm_term::OffHeapTerm::detach(&dreamvm_term::Term::int(1));
         let err = node
             .send_reg("absent@host", "some_name", &msg, &from)
             .await

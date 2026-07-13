@@ -97,7 +97,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use dreamvm_error::Exception;
-use dreamvm_term::{ErasedResource, ReprView, ResourceRef, SortedMap, Term};
+use dreamvm_term::{ErasedResource, OffHeapTerm, ReprView, ResourceRef, SortedMap, Term};
 use rustix::termios::{self, OptionalActions, Termios};
 
 // ---------------------------------------------------------------------------
@@ -776,8 +776,8 @@ fn arm_select_watcher(tty: &Term, reader_ref: &Term) {
     let Ok(fd_in_raw) = with_state(tty, |s| Ok(s.fd_in)) else {
         return;
     };
-    let tty = tty.clone();
-    let reader_ref = reader_ref.clone();
+    let tty = OffHeapTerm::detach(tty);
+    let reader_ref = OffHeapTerm::detach(reader_ref);
     // Capture *this VM's* completion inbox on the scheduler thread, before the
     // spawn. The watcher task runs on a tokio worker thread without the
     // scheduler's slot-installed `CURRENT_INBOX`; resolving the inbox there
@@ -789,11 +789,11 @@ fn arm_select_watcher(tty: &Term, reader_ref: &Term) {
         if await_readable(std_borrowed_fd(fd_in_raw)).await {
             let msg = Term::tuple(vec![
                 cached_atom!(SELECT, b"select"),
-                tty,
-                reader_ref,
+                tty.as_term().clone(),
+                reader_ref.as_term().clone(),
                 cached_atom!(READY_INPUT, b"ready_input"),
             ]);
-            inbox.push(to, msg);
+            inbox.push(to, OffHeapTerm::detach(&msg));
         }
         // Reactor registration failure / shutdown: deliver nothing. The
         // reader stays parked and is reaped at teardown. Pushing here

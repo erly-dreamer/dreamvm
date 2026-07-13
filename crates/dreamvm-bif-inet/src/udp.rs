@@ -2319,7 +2319,7 @@ pub fn bif_ip_1(arg: Term) -> Result<NativeOutcome, Exception> {
     // A literal IP string short-circuits with no network round-trip.
     if let Ok(ip) = name.parse::<IpAddr>() {
         let tuple = ip_addr_to_tuple(ip);
-        return trap_io(async move { ok_tuple(tuple) });
+        return Ok(NativeOutcome::Return(ok_tuple(tuple)));
     }
 
     trap_io(async move {
@@ -2351,7 +2351,7 @@ fn bif_gethostbyname_impl(hostname: Term, want_v6: bool) -> Result<NativeOutcome
     // immediately with no network round-trip.
     if let Ok(ip) = name.parse::<IpAddr>() {
         let hostent = build_hostent(&name, ip);
-        return trap_io(async move { ok_tuple(hostent) });
+        return Ok(NativeOutcome::Return(ok_tuple(hostent)));
     }
 
     // Resolve fresh on every call. OTP deliberately does not cache hostnames

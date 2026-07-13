@@ -82,6 +82,7 @@ mod identity;
 mod magic;
 pub mod match_context;
 pub mod node_index;
+#[allow(unsafe_code)]
 mod off_heap;
 mod repr_view;
 pub mod resource;

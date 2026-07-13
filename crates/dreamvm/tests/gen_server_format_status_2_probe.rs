@@ -49,7 +49,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{AtomLowerer, DreamModule};
 use dreamvm_process::ExitReason;
 use dreamvm_sched::{BEAM_INTERP_STACK_SIZE, EntryPoint, RunResult, Scheduler, SpawnOpts};
-use dreamvm_term::{ReprView, Term};
+use dreamvm_term::{OffHeapTerm, ReprView, Term};
 
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
@@ -161,7 +161,7 @@ fn gen_server_legacy_format_status_2_customizes_get_status() {
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
 
-    let result: Result<Term, String> = std::thread::scope(|s| {
+    let result: Result<OffHeapTerm, String> = std::thread::scope(|s| {
         std::thread::Builder::new()
             .name("fs2-probe".into())
             .stack_size(BEAM_INTERP_STACK_SIZE)
@@ -174,23 +174,25 @@ fn gen_server_legacy_format_status_2_customizes_get_status() {
                     },
                     SpawnOpts::default(),
                 );
-                drive_to_exit(&mut sched, &entry)
+                drive_to_exit(&mut sched, &entry).map(|term| OffHeapTerm::detach(&term))
             })
             .expect("spawn fs2-probe thread")
             .join()
             .expect("fs2-probe thread panicked")
     });
 
-    let value = result.unwrap_or_else(|e| {
-        panic!(
-            "gen_server_format_status_2_probe: the driver did not return cleanly.\n\
+    let value = result
+        .unwrap_or_else(|e| {
+            panic!(
+                "gen_server_format_status_2_probe: the driver did not return cleanly.\n\
              It crashes with a badmatch naming the failed step on ANY divergence \
              from OTP 29.0.1: the legacy format_status/2 callback not invoked, a \
              wrong sys:get_status status-tuple shape, or an unscrubbed secret in \
              the reported state.\n\
              First failure:\n  {e}"
-        )
-    });
+            )
+        })
+        .into_term();
 
     match value.view() {
         ReprView::Atom(a) if a.atom().as_str() == "pass" => {}

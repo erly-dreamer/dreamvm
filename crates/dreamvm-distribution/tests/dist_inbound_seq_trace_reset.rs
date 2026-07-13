@@ -30,7 +30,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_distribution::apply_events_to_table;
 use dreamvm_process::{MsgToken, ProcessTable, SeqTraceToken, SpawnOpts};
 use dreamvm_resources::DistEvent;
-use dreamvm_term::{Pid as DreamPid, Term};
+use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Term};
 use erly_symbols::Pid as ErlPid;
 
 /// A fresh table with one parked receiver that holds an active seq_trace token
@@ -71,6 +71,10 @@ fn wire_token(sender: &ErlPid) -> Term {
     tok.to_token_tuple(&DreamPid::new(sender.clone()))
 }
 
+fn off(term: Term) -> OffHeapTerm {
+    OffHeapTerm::detach(&term)
+}
+
 // ---------------------------------------------------------------------------
 // DOP_SEND (op 2) -- tokenless inbound user send RESETS
 // ---------------------------------------------------------------------------
@@ -81,7 +85,7 @@ fn inbound_tokenless_send_resets_the_receiver_token() {
 
     let events = vec![DistEvent::Send {
         to: DreamPid::new(pid.clone()),
-        msg: Term::int(1),
+        msg: off(Term::int(1)),
         trace_token: None, // non-`_TT` opcode -> OTP attaches NIL -> RESET
     }];
     let outcome = apply_events_to_table(events, &mut table, &at);
@@ -106,8 +110,8 @@ fn inbound_tokened_send_installs_the_wire_token() {
 
     let events = vec![DistEvent::Send {
         to: DreamPid::new(pid.clone()),
-        msg: Term::int(2),
-        trace_token: Some(token_term),
+        msg: off(Term::int(2)),
+        trace_token: Some(off(token_term)),
     }];
     let outcome = apply_events_to_table(events, &mut table, &at);
     assert_eq!(outcome.delivered, 1);
@@ -136,7 +140,7 @@ fn inbound_tokenless_reg_send_resets_the_receiver_token() {
 
     let events = vec![DistEvent::RegSend {
         to_name: "a_registered_server".to_string(),
-        msg: Term::int(3),
+        msg: off(Term::int(3)),
         trace_token: None,
     }];
     let outcome = apply_events_to_table(events, &mut table, &at);
@@ -165,7 +169,7 @@ fn inbound_tokenless_alias_send_resets_the_receiver_token() {
 
     let events = vec![DistEvent::AliasSend {
         alias: dreamvm_term::Ref::new(alias),
-        msg: Term::int(4),
+        msg: off(Term::int(4)),
         priority: false,
     }];
     let outcome = apply_events_to_table(events, &mut table, &at);

@@ -56,7 +56,7 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use dreamvm_term::{Pid, Term};
+use dreamvm_term::{OffHeapTerm, Pid};
 
 /// Soft-cap depth at which the inet-async inbox flags backlog on its
 /// `soft_cap_hits` counter.
@@ -81,7 +81,7 @@ pub struct InetAsyncCompletion {
     pub to: Pid,
     /// The fully-formed `{inet_async, ListenSocket, Ref, Result}` term ready
     /// for insertion into the caller's mailbox.
-    pub msg: Term,
+    pub msg: OffHeapTerm,
 }
 
 /// Per-VM async-completion inbox backed by a `Mutex<Vec>`.
@@ -118,7 +118,7 @@ impl InetAsyncInbox {
     /// [`INET_ASYNC_SOFT_CAP`] overflow counter). The completion is always
     /// enqueued -- never dropped -- because it is a reply owed to a specific
     /// waiting acceptor; see [`INET_ASYNC_SOFT_CAP`].
-    pub fn push(&self, to: Pid, msg: Term) {
+    pub fn push(&self, to: Pid, msg: OffHeapTerm) {
         let depth = {
             let mut buf = self.buf.lock().expect("inet_async_inbox poisoned");
             buf.push(InetAsyncCompletion { to, msg });
@@ -244,7 +244,7 @@ pub fn current_or_fallback() -> Arc<InetAsyncInbox> {
 ///
 /// Called from a tokio worker task after the accept future resolves.
 /// See [`InetAsyncInbox::push`].
-pub fn push(to: Pid, msg: Term) {
+pub fn push(to: Pid, msg: OffHeapTerm) {
     current_or_fallback().push(to, msg);
 }
 
@@ -286,8 +286,10 @@ mod tests {
         Pid::new(erly_symbols::Pid::new(node, n, 0, 0))
     }
 
-    fn dummy_msg(tag: &str) -> Term {
-        Term::atom(erly_symbols::Atom::from_utf8(tag.as_bytes()).expect("atom"))
+    fn dummy_msg(tag: &str) -> OffHeapTerm {
+        OffHeapTerm::detach(&dreamvm_term::Term::atom(
+            erly_symbols::Atom::from_utf8(tag.as_bytes()).expect("atom"),
+        ))
     }
 
     #[test]

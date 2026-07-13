@@ -19,7 +19,7 @@ use dreamvm_nif::imports::{
     AsyncImportHost, BeamImportRegistration, BlockingImportHost, ImportTargetStatus,
     InlineImportHost, NativeImportState, registered_imports,
 };
-use dreamvm_nif::{ImportError, TermRef, beam_module, encode_to_term};
+use dreamvm_nif::{ImportError, OwnedTerm, TermRef, beam_module, encode_to_term};
 
 // The imported surface: an isolated import and an inline import.
 #[beam_module("arith")]
@@ -64,10 +64,14 @@ impl AsyncImportHost for MockHost {
     fn invoke_import_async(
         &self,
         reg: &'static BeamImportRegistration,
-        args: Vec<Term>,
+        args: Vec<OwnedTerm>,
         _timeout: std::time::Duration,
-    ) -> impl Future<Output = Result<Term, ImportError>> + Send + '_ {
-        std::future::ready(self.invoke_import(reg, &args))
+    ) -> impl Future<Output = Result<OwnedTerm, ImportError>> + Send + '_ {
+        let args: Vec<Term> = args.into_iter().map(OwnedTerm::into_raw).collect();
+        std::future::ready(
+            self.invoke_import(reg, &args)
+                .map(|term| OwnedTerm::from_raw(&term)),
+        )
     }
 }
 

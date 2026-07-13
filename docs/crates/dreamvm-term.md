@@ -105,13 +105,12 @@ collection rewrites it, or prove those terms unobservable before reclaiming the
 region. A term must never be read after its region is reclaimed. This capability
 is for the scheduler and GC, not application code.
 
-The low-level `Term(u64)` type auto-implements `Send + Sync`, so its Rust type
-does not encode process-local versus detached ownership. The arena build can
-nevertheless use non-atomic `Rc` counts for process-local boxed payloads. A
-runtime probe such as `is_atomically_boxed()` can detect the representation but
-cannot make an unsafe transfer sound. Runtime code must detach or
-destination-copy a value before sharing it across scheduler threads. The
-application-facing owned-term API exists to make that boundary easier to use.
+The low-level `Term(u64)` type is deliberately `!Send + !Sync`. A raw term may
+point into a process-owned region or use non-atomic ownership, so Rust must not
+allow it to cross or be shared across scheduler threads. Runtime code detaches
+or destination-copies a value before a thread handoff. `OffHeapTerm` certifies
+that VM-internal boundary; the application-facing `OwnedTerm` provides the same
+detached ownership guarantee without exposing raw terms.
 
 ## Cargo features
 
@@ -178,9 +177,9 @@ facade.
 - `NodeIndexTable`, `PackedWord`, and the generation-bearing packing helpers
   remain public despite having no active pid/port representation consumer.
   Their final visibility should follow the first real runtime use.
-- Process-local versus detached ownership is a runtime contract rather than a
-  property expressed by `Term`'s Rust type. Cross-thread APIs must continue to
-  expose detached owned values rather than raw process terms.
+- Raw `Term` values are deliberately `!Send + !Sync`. Cross-thread APIs use
+  `OffHeapTerm` (or the public NIF facade's `OwnedTerm`), whose constructors
+  detach the value from process-owned regions before transfer.
 
 ## Verification
 

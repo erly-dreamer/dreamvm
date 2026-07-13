@@ -57,8 +57,8 @@ struct GenServerInbound {
 /// Scheduler-to-task events. A terminal event carries the exact reason while
 /// ordinary sender closure remains the fallback for VM-wide shutdown.
 enum GenServerInboundEvent {
-    Message(DreamTerm),
-    Exit(DreamTerm),
+    Message(dreamvm_term::OffHeapTerm),
+    Exit(dreamvm_term::OffHeapTerm),
 }
 
 impl SupervisedGenServer {
@@ -82,12 +82,16 @@ impl RustProcess for SupervisedGenServer {
     /// the drive task already ended; drop the message. The reply path is the
     /// `HostOp` channel, so no inline replies are returned.
     fn handle_message(&mut self, msg: DreamTerm) -> Vec<DreamTerm> {
-        let _ = self.inbound_tx.send(GenServerInboundEvent::Message(msg));
+        let _ = self.inbound_tx.send(GenServerInboundEvent::Message(
+            dreamvm_term::OffHeapTerm::detach(&msg),
+        ));
         Vec::new()
     }
 
     fn handle_exit(&mut self, reason: DreamTerm) {
-        let _ = self.inbound_tx.send(GenServerInboundEvent::Exit(reason));
+        let _ = self.inbound_tx.send(GenServerInboundEvent::Exit(
+            dreamvm_term::OffHeapTerm::detach(&reason),
+        ));
     }
 }
 
@@ -493,13 +497,20 @@ async fn drive<G: GenServer>(
     while let Some(event) = inbound_rx.recv().await {
         match event {
             GenServerInboundEvent::Message(dream_term) => {
-                match serve_one::<G>(&mut tx, &mut timer, &pid, &atom_table, state, dream_term) {
+                match serve_one::<G>(
+                    &mut tx,
+                    &mut timer,
+                    &pid,
+                    &atom_table,
+                    state,
+                    dream_term.into_term(),
+                ) {
                     Served::Continue(next) | Served::Hibernate(next) => state = next,
                     Served::Stopped => return,
                 }
             }
             GenServerInboundEvent::Exit(reason) => {
-                terminate_from_vm_exit::<G>(&atom_table, reason, state);
+                terminate_from_vm_exit::<G>(&atom_table, reason.into_term(), state);
                 return;
             }
         }
@@ -616,7 +627,14 @@ async fn drive_hibernating<G: Hibernate>(
         let Some(event) = next else { break };
         match event {
             GenServerInboundEvent::Message(dream_term) => {
-                match serve_one::<G>(&mut tx, &mut timer, &pid, &atom_table, state, dream_term) {
+                match serve_one::<G>(
+                    &mut tx,
+                    &mut timer,
+                    &pid,
+                    &atom_table,
+                    state,
+                    dream_term.into_term(),
+                ) {
                     Served::Continue(nxt) => state = nxt,
                     Served::Hibernate(nxt) => {
                         state = nxt;
@@ -626,7 +644,7 @@ async fn drive_hibernating<G: Hibernate>(
                 }
             }
             GenServerInboundEvent::Exit(reason) => {
-                terminate_from_vm_exit::<G>(&atom_table, reason, state);
+                terminate_from_vm_exit::<G>(&atom_table, reason.into_term(), state);
                 return;
             }
         }

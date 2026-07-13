@@ -25,6 +25,23 @@ use crate::term::Term;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OffHeapTerm(Term);
 
+// SAFETY: `OffHeapTerm` can only be created by copying through
+// `Arena::off_heap`. That destination never allocates in a process Region:
+// cons cells use immutable heap-independent storage and every boxed payload
+// uses atomic `Arc` ownership. The private field and detaching mutator preserve
+// that invariant, so moving or sharing the owner between threads cannot expose
+// a process-local `Rc` or collectable cell.
+unsafe impl Send for OffHeapTerm {}
+// SAFETY: the same detached-storage invariant applies to shared access. The
+// wrapper exposes only `&Term`; its sole mutation API requires `&mut self` and
+// detaches the replacement before storing it.
+unsafe impl Sync for OffHeapTerm {}
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<OffHeapTerm>();
+};
+
 impl OffHeapTerm {
     /// Detach `t` into heap-independent storage.
     ///
@@ -72,6 +89,20 @@ impl std::ops::Deref for OffHeapTerm {
     #[inline]
     fn deref(&self) -> &Term {
         &self.0
+    }
+}
+
+impl std::borrow::Borrow<Term> for OffHeapTerm {
+    #[inline]
+    fn borrow(&self) -> &Term {
+        self.as_term()
+    }
+}
+
+impl std::hash::Hash for OffHeapTerm {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
     }
 }
 

@@ -358,7 +358,7 @@ fn tprof_profile_all_types_match_otp() {
     );
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let result: Result<Term, String> = std::thread::scope(|s| {
+    let result: Result<dreamvm_term::OffHeapTerm, String> = std::thread::scope(|s| {
         std::thread::Builder::new()
             .name("tprof-differential-probe".into())
             .stack_size(BEAM_INTERP_STACK_SIZE)
@@ -372,11 +372,13 @@ fn tprof_profile_all_types_match_otp() {
                     SpawnOpts::default(),
                 );
                 drive_to_exit(&mut sched, &entry)
+                    .map(|term| dreamvm_term::OffHeapTerm::detach(&term))
             })
             .expect("spawn tprof probe thread")
             .join()
             .expect("tprof probe thread panicked")
     });
+    let result = result.map(|term| term.into_term());
 
     let profile = result.unwrap_or_else(|e| {
         panic!(

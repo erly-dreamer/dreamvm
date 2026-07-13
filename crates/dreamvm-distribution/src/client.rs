@@ -29,7 +29,7 @@ use dreamvm_process::ProcessTable;
 // `DreamDistEvent` = the DREAM-internal event type from `dreamvm-resources`.
 // `DistEvent` from `erly_erldist_tokio` is the wire-level event (Message / Closed / Tick).
 use dreamvm_resources::{DistEvent as DreamDistEvent, DistInbox, DistInboxSender};
-use dreamvm_term::{Pid as DreamPid, Term};
+use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Term};
 use erly_erldist::AltactTarget;
 use erly_erldist_tls_tokio::{
     TlsConnectOptions, connect as tls_connect, connect_at as tls_connect_at,
@@ -1368,7 +1368,7 @@ impl PeerConnection {
         Ok(())
     }
 
-    /// Send a DREAM `Term` message to `to` over this connection.
+    /// Send a detached DREAM term message to `to` over this connection.
     ///
     /// Encodes `msg` to ETF and wraps it in a `DOP_SEND_SENDER_TT` when the peer
     /// negotiated `DFLAG_SEND_SENDER` and a `from` pid is supplied AND `trace_token`
@@ -1377,10 +1377,10 @@ impl PeerConnection {
     /// otherwise plain `DOP_SEND`. The single-peer outbound primitive the node pool
     /// routes through after resolving `to.node()` to this connection.
     ///
-    /// `trace_token` carries the sender's active `seq_trace` token (already updated
-    /// via `SeqTraceToken::update_serial_for_send`). When `Some`, the token is
-    /// serialized as a 5-tuple `{Flags, Label, Serial, SenderPid, LastCnt}` using
-    /// `SeqTraceToken::to_token_tuple` and attached to the control message, causing the
+    /// `trace_token` carries the sender's active `seq_trace` token, already
+    /// updated and serialized as the detached 5-tuple
+    /// `{Flags, Label, Serial, SenderPid, LastCnt}`. When present, it is attached
+    /// to the control message, causing the
     /// peer to decode a `DOP_SEND_TT` / `DOP_SEND_SENDER_TT` opcode and install the
     /// token on the receiving process via `ERL_MESSAGE_TOKEN`.
     ///
@@ -1401,13 +1401,13 @@ impl PeerConnection {
     pub async fn send_term(
         &mut self,
         to: &ErlPid,
-        msg: &Term,
+        msg: &OffHeapTerm,
         from: Option<&DreamPid>,
         local_id: Option<&LocalNodeIdentity>,
         atom_table: &Arc<AtomTable>,
-        trace_token: Option<&dreamvm_process::SeqTraceToken>,
+        trace_token: Option<&OffHeapTerm>,
     ) -> Result<(), DistError> {
-        let etf_msg = resolve_local(dream_to_etf(msg, atom_table)?, local_id);
+        let etf_msg = resolve_local(dream_to_etf(msg.as_term(), atom_table)?, local_id);
         crate::router::trace_pg_payload(&etf_msg, "send_term", to.node().as_str(), to.id());
 
         // Serialize the trace token as a DREAM Term 5-tuple, then convert to ETF.
@@ -1418,15 +1418,8 @@ impl PeerConnection {
         //
         // OTP: `seq_trace_update_serial` sets `SEQ_TRACE_TOKEN_SENDER(p) = p->common.id`
         // before building the control tuple (`dist.c:1611-1615`).
-        let etf_token: Option<erly_etf::Term> = if let Some(token) = trace_token {
-            let sender_pid = from
-                .cloned()
-                .unwrap_or_else(|| dreamvm_term::Pid::new(to.clone()));
-            let token_term = token.to_token_tuple(&sender_pid);
-            dream_to_etf(&token_term, atom_table).ok()
-        } else {
-            None
-        };
+        let etf_token =
+            trace_token.and_then(|token| dream_to_etf(token.as_term(), atom_table).ok());
 
         let dist_msg = if self.negotiated_flags.contains(DFlag::SendSender)
             && let Some(from_pid) = from
@@ -1494,16 +1487,16 @@ impl PeerConnection {
         Ok(())
     }
 
-    /// Send a DREAM `Term` to a *registered name* on the peer.
+    /// Send a detached DREAM term to a *registered name* on the peer.
     ///
     /// The named-destination counterpart of [`PeerConnection::send_term`]: the
     /// message is addressed to the process registered as `to_name` on the peer
     /// node, not to a concrete pid. The node coordinator's `broadcast` fan-out
     /// (the D2 cross-node hot-reload seam) routes through this per peer.
     ///
-    /// When `trace_token` is `Some`, the sender has an active seq_trace token;
-    /// the token is serialized as a 5-tuple `{Flags, Label, Serial, SenderPid,
-    /// LastCnt}` via `SeqTraceToken::to_token_tuple` and the wire opcode is
+    /// When `trace_token` is `Some`, the sender has an active seq_trace token
+    /// represented by its detached 5-tuple `{Flags, Label, Serial, SenderPid,
+    /// LastCnt}`, and the wire opcode is
     /// `DOP_REG_SEND_TT` (op 16).  Without a token, the plain `DOP_REG_SEND`
     /// (op 6) opcode is used.  The erly encoder picks the opcode automatically
     /// based on whether `trace_token` is `Some`.
@@ -1524,10 +1517,10 @@ impl PeerConnection {
         &mut self,
         to_name: &str,
         from: &DreamPid,
-        msg: &Term,
+        msg: &OffHeapTerm,
         local_id: Option<&LocalNodeIdentity>,
         atom_table: &Arc<AtomTable>,
-        trace_token: Option<&dreamvm_process::SeqTraceToken>,
+        trace_token: Option<&OffHeapTerm>,
     ) -> Result<(), DistError> {
         let etf_msg = resolve_local(dream_to_etf(msg, atom_table)?, local_id);
         crate::router::trace_pg_payload(&etf_msg, "send_reg", to_name, 0);
@@ -1544,13 +1537,8 @@ impl PeerConnection {
         //
         // OTP: `dist.c:1669-1673` (`erts_dsig_send_reg_msg`): when `send_token`,
         // emits `{DOP_REG_SEND_TT, sender, am_Empty, remote, token}`.
-        let etf_token: Option<erly_etf::Term> = if let Some(token) = trace_token {
-            let sender_pid = from.clone();
-            let token_term = token.to_token_tuple(&sender_pid);
-            dream_to_etf(&token_term, atom_table).ok()
-        } else {
-            None
-        };
+        let etf_token =
+            trace_token.and_then(|token| dream_to_etf(token.as_term(), atom_table).ok());
 
         // `+zdbbl` back-pressure on the registered-name send path: same model as
         // `send_term` -- accumulating producer for plaintext (park on the busy
@@ -1733,7 +1721,7 @@ impl PeerConnection {
         Ok(true)
     }
 
-    /// Send a DREAM `Term` to a remote process alias (`DOP_ALIAS_SEND`, op 33).
+    /// Send a detached DREAM term to a remote process alias (`DOP_ALIAS_SEND`, op 33).
     ///
     /// Used when a BEAM process on this node does `Alias ! Msg` and `Alias` is a
     /// ref minted on a remote node (its `node()` field names the peer). The peer's
@@ -1770,7 +1758,7 @@ impl PeerConnection {
     pub async fn send_alias(
         &mut self,
         alias: ErlRef,
-        msg: &Term,
+        msg: &OffHeapTerm,
         from: &DreamPid,
         local_id: Option<&LocalNodeIdentity>,
         atom_table: &Arc<AtomTable>,
@@ -1783,7 +1771,7 @@ impl PeerConnection {
             return Ok(false);
         }
 
-        let etf_msg = resolve_local(dream_to_etf(msg, atom_table)?, local_id);
+        let etf_msg = resolve_local(dream_to_etf(msg.as_term(), atom_table)?, local_id);
         let from_resolved = resolve_local_pid(from.inner().clone(), local_id);
 
         let wire = match form {
@@ -2233,7 +2221,7 @@ impl DistClient {
     pub async fn send(
         &mut self,
         to: &ErlPid,
-        msg: &Term,
+        msg: &OffHeapTerm,
         from: Option<&DreamPid>,
     ) -> Result<(), DistError> {
         let node_str = to.node().as_str().to_owned();

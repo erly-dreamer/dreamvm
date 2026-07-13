@@ -122,8 +122,10 @@ fn install_pattern(sched: &Scheduler, ms_term: Term) {
             function: "classify".to_string(),
             arity: 1,
         };
-        reg.patterns
-            .insert(key.clone(), MatchSpecValue::MatchSpec(ms_term));
+        reg.patterns.insert(
+            key.clone(),
+            MatchSpecValue::MatchSpec(dreamvm_term::OffHeapTerm::detach(&ms_term)),
+        );
         // `[local]` scope (the helper's doc + the OTP probe both use `dbg:tpl`).
         // `return_to` only arms for LOCAL breakpoints (OTP `erl_trace.c:1300`),
         // so the scope must be recorded here or the `return_to` scenarios see a
@@ -932,7 +934,7 @@ fn run_boom(entry_fn: &str) -> Vec<Term> {
                     function: "boom".to_string(),
                     arity: 1,
                 },
-                MatchSpecValue::MatchSpec(ms_exception_trace()),
+                MatchSpecValue::MatchSpec(dreamvm_term::OffHeapTerm::detach(&ms_exception_trace())),
             );
         }
         vm.sessions_with_patterns.fetch_add(1, Ordering::Relaxed);

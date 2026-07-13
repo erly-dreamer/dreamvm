@@ -9,7 +9,7 @@
 
 #![cfg_attr(
     not(any(feature = "unsafe-jit", feature = "unsafe-arena")),
-    forbid(unsafe_code)
+    deny(unsafe_code)
 )]
 
 #[cfg(not(any(feature = "native-processes", feature = "beam")))]

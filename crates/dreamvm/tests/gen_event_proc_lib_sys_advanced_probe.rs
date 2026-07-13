@@ -43,7 +43,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{AtomLowerer, DreamModule};
 use dreamvm_process::ExitReason;
 use dreamvm_sched::{BEAM_INTERP_STACK_SIZE, EntryPoint, RunResult, Scheduler, SpawnOpts};
-use dreamvm_term::{ReprView, Term};
+use dreamvm_term::{OffHeapTerm, ReprView, Term};
 
 // ---------------------------------------------------------------------------
 // Helpers (same shape as gen_event_probe.rs / r2_sys_chain_probe.rs)
@@ -182,12 +182,13 @@ fn run_driver(driver: &str, extra_fixtures: &[&str]) -> Result<Term, String> {
                     },
                     SpawnOpts::default(),
                 );
-                drive_to_exit(&mut sched, &entry)
+                drive_to_exit(&mut sched, &entry).map(|term| OffHeapTerm::detach(&term))
             })
             .expect("spawn probe thread")
             .join()
             .expect("probe thread panicked")
     })
+    .map(OffHeapTerm::into_term)
 }
 
 /// Assert the driver returned the bare atom `ok` (its self-asserting success

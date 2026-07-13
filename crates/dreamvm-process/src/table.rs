@@ -419,25 +419,15 @@ pub enum SendError {
 /// Copying into the heap-independent off-heap `Box`-RAII form here makes the
 /// parked message survive detached from any process arena, exactly as
 /// `Process::push_with_token` copies a LOCAL message into the receiver's arena
-/// and as the message / ETS / exception escape boundaries already do (C4 design
-/// section 3 / 9.10 gap 2). The scheduler ALSO roots `pending_dist_sends` across
-/// the slot-boundary GC (`pending_dist_term_roots_mut`), but rooting alone is
-/// insufficient: the GC rewrites the parked term to its promoted old-gen
-/// address, and the process exit then drops the OLD region too -- the off-heap
-/// detach is what lets the message outlive the producing process entirely.
+/// and as the message / ETS / exception escape boundaries already do. The
+/// resulting [`dreamvm_term::OffHeapTerm`] is not a process GC root: it owns
+/// heap-independent storage and can outlive both the slot and the sender.
 ///
 /// Under flip-OFF `copy_into` is behaviourally `clone`, so this is a deep copy
 /// of an already-heap-independent term: correct and behaviour-identical.
 #[inline]
-fn detach_remote_msg(msg: &Term) -> Term {
-    #[cfg(feature = "unsafe-arena")]
-    {
-        msg.copy_into(&mut dreamvm_term::Arena::off_heap())
-    }
-    #[cfg(not(feature = "unsafe-arena"))]
-    {
-        msg.clone()
-    }
+fn detach_remote_msg(msg: &Term) -> dreamvm_term::OffHeapTerm {
+    dreamvm_term::OffHeapTerm::detach(msg)
 }
 
 fn pending_gen_call_matches(
@@ -554,7 +544,7 @@ pub struct PendingDistSend {
     /// SEND control tuple.
     pub from: ErlPid,
     /// The message term being delivered.
-    pub msg: Term,
+    pub msg: dreamvm_term::OffHeapTerm,
     /// Active seq_trace token of the sender at send time, if any.
     ///
     /// Already updated via `SeqTraceToken::update_serial_for_send` before
@@ -563,15 +553,9 @@ pub struct PendingDistSend {
 }
 
 impl PendingDistSend {
-    /// C4 copying-collector flip: the message term as a mutable GC root.
-    ///
-    /// `bif_send`/`bif_send_3` build `msg` inside the sending process's slot, so
-    /// under `unsafe-arena` its cons cells are arena-resident in that process's
-    /// young `Region`. The entry is parked here and drained by the daemon loop
-    /// AFTER the slot's boundary GC, so without rooting it the GC reclaims the
-    /// arena cells `msg` points to and the daemon then ETF-encodes a dangling
-    /// term -- the GAP-9-class use-after-free that segfaults under inbound dist
-    /// churn. Rooting it makes the GC trace + rewrite `msg` like any live term.
+    /// This pending send owns a detached message and therefore has no process-GC
+    /// roots. The wrapper makes that property structural: the queue may cross a
+    /// scheduler-thread boundary without exposing a process-local term.
     ///
     /// EXHAUSTIVE DESTRUCTURE (the rootset safety property, mirroring
     /// `Signal::detach_terms`): the
@@ -583,10 +567,10 @@ impl PendingDistSend {
         let Self {
             target: _target,
             from: _from,
-            msg,
+            msg: _msg,
             trace_token: _trace_token,
         } = self;
-        std::iter::once(msg)
+        std::iter::empty()
     }
 }
 
@@ -834,7 +818,7 @@ pub struct PendingDistExit {
     /// The remote process (pid) or alias (ref) receiving the exit2 signal.
     pub to: DistExitTarget,
     /// The exit reason term (in-VM form; ETF-encoded at send time).
-    pub reason: Term,
+    pub reason: dreamvm_term::OffHeapTerm,
     /// EEP-76 `[priority]` flag, carried verbatim onto the wire for an ALIAS
     /// target: `DreamNode::send_exit2_alias` sets `ERTS_DOP_ALTACT_SIG_FLG_PRIO`
     /// when this is `true` and the peer negotiated `DFLAG_ALTACT_SIG`. The
@@ -848,13 +832,7 @@ pub struct PendingDistExit {
 }
 
 impl PendingDistExit {
-    /// C4 copying-collector flip: the `reason` term as a mutable GC root.
-    ///
-    /// `erlang:exit/2` builds `reason` inside its slot (arena-resident under
-    /// `unsafe-arena`); the entry is drained by the daemon loop after the
-    /// boundary GC. Root it so the GC does not reclaim the arena cells it
-    /// points to (the GAP-9-class dist-churn UAF). See [`PendingDistSend`].
-    ///
+    /// This pending exit owns a detached reason and has no process-GC roots.
     /// Exhaustive destructure -- see [`PendingDistSend::term_roots_mut`] for the
     /// rootset safety property (a new field fails to compile until rooted).
     pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
@@ -862,10 +840,10 @@ impl PendingDistExit {
             target_node: _target_node,
             from: _from,
             to: _to,
-            reason,
+            reason: _reason,
             priority: _priority,
         } = self;
-        std::iter::once(reason)
+        std::iter::empty()
     }
 }
 
@@ -898,22 +876,19 @@ pub struct PendingDistLinkExit {
     /// The dying local process whose death must back-propagate to remote linkers.
     pub pid: ErlPid,
     /// The exit reason term (in-VM form; ETF-encoded at send time).
-    pub reason: Term,
+    pub reason: dreamvm_term::OffHeapTerm,
 }
 
 impl PendingDistLinkExit {
-    /// C4 copying-collector flip: the `reason` term as a mutable GC root.
-    ///
-    /// Parked by `exit_process` when a dying local process has remote links;
-    /// drained by the daemon loop after the boundary GC. The reason term can be
-    /// arena-resident (the dying process's slot built it), so root it to avoid
-    /// the GAP-9-class dist-churn UAF. See [`PendingDistSend`].
-    ///
+    /// This pending link exit owns a detached reason and has no process-GC roots.
     /// Exhaustive destructure -- see [`PendingDistSend::term_roots_mut`] for the
     /// rootset safety property (a new field fails to compile until rooted).
     pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
-        let Self { pid: _pid, reason } = self;
-        std::iter::once(reason)
+        let Self {
+            pid: _pid,
+            reason: _reason,
+        } = self;
+        std::iter::empty()
     }
 }
 
@@ -1036,8 +1011,8 @@ pub struct PendingDistSpawnRequest {
     pub function: erly_symbols::Atom,
     /// The arity (number of arguments).
     pub arity: u32,
-    /// The argument list term. Carried as a raw `Term` (the in-VM form).
-    pub args: Term,
+    /// The detached argument-list term, materialized by the receiving scheduler.
+    pub args: dreamvm_term::OffHeapTerm,
     /// The correlation reference. The calling process receives
     /// `{spawn_reply, Ref, ok, Pid}` once the remote side replies. This ref
     /// is generated by the BIF before queuing.
@@ -1053,18 +1028,10 @@ pub struct PendingDistSpawnRequest {
 }
 
 impl PendingDistSpawnRequest {
-    /// C4 copying-collector flip: the `args` list term as a mutable GC root.
-    ///
-    /// `erts_internal:dist_spawn_request/4` builds `args` inside its slot
-    /// (arena-resident under `unsafe-arena`); drained by the daemon loop after
-    /// the boundary GC. Root it so the GC does not reclaim the arena cells the
-    /// arg-list spine points to (the GAP-9-class dist-churn UAF). See
-    /// [`PendingDistSend`].
-    ///
+    /// This pending request owns detached arguments and has no process-GC roots.
     /// Exhaustive destructure -- see [`PendingDistSend::term_roots_mut`] for the
-    /// rootset safety property. `link`/`monitor` (the spawn_reply round-trip
-    /// bools) are non-Term, so they bind to `_link`/`_monitor` and root nothing;
-    /// only `args` is rooted.
+    /// rootset safety property. Every field is bound explicitly so adding a raw
+    /// term forces this boundary to be reviewed.
     pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
         let Self {
             target_node: _target_node,
@@ -1073,12 +1040,12 @@ impl PendingDistSpawnRequest {
             module: _module,
             function: _function,
             arity: _arity,
-            args,
+            args: _args,
             request_ref: _request_ref,
             link: _link,
             monitor: _monitor,
         } = self;
-        std::iter::once(args)
+        std::iter::empty()
     }
 }
 
@@ -1109,7 +1076,7 @@ impl PendingDistSpawnRequest {
 pub struct DistSpawnReplyState {
     /// The reply message tag (`{Tag, Ref, ok|error, Pid|Reason}`). Default
     /// `spawn_reply`; overridden by `{reply_tag, T}`. Detached off-heap.
-    pub reply_tag: Term,
+    pub reply_tag: dreamvm_term::OffHeapTerm,
     /// `SPAWN_NO_SMSG`: suppress the SUCCESS reply (`{reply, error_only}` /
     /// `{reply, no}`).
     pub no_smsg: bool,
@@ -1123,7 +1090,7 @@ pub struct DistSpawnReplyState {
     /// `monitor_tags` keyed by the spawn ref when the confirming reply installs
     /// the origin monitor, so the reverse `DOP_MONITOR_P_EXIT` Down carries `T`
     /// instead of `'DOWN'`. Detached off-heap.
-    pub monitor_tag: Option<Term>,
+    pub monitor_tag: Option<dreamvm_term::OffHeapTerm>,
 }
 
 /// A `Hasher` that stores a single `u64` verbatim -- an identity hash for the
@@ -1569,7 +1536,7 @@ pub struct ProcessTable {
     ///
     /// OTP: `erts/emulator/beam/erl_monitor_link.h` `ErtsMonitorDataExtended`
     /// `u.refc` + the `tag` term; `erts_monitor_opts` `am_tag`.
-    pub monitor_tags: HashMap<ErlRef, Term>,
+    pub monitor_tags: HashMap<ErlRef, dreamvm_term::OffHeapTerm>,
 
     /// Initiator-side reply state for outstanding distributed `spawn_request`s,
     /// keyed by the spawn correlation ref: `request_ref -> DistSpawnReplyState`.
@@ -2081,39 +2048,13 @@ impl ProcessTable {
         std::mem::take(&mut self.pending_dist_sends)
     }
 
-    /// C4 copying-collector flip: every `Term` parked in the table-global
-    /// outbound-dist queues, as mutable GC roots.
+    /// Compatibility seam for the slot-boundary GC root builder.
     ///
-    /// These queues hold terms a BIF built INSIDE a process slot (so, under
-    /// `unsafe-arena`, arena-resident in that process's young `Region`) and that
-    /// the daemon loop drains AFTER the slot's boundary GC. Without rooting them
-    /// the GC reclaims the arena cells they point to and the daemon then
-    /// ETF-encodes a dangling term -- the GAP-9-class use-after-free that
-    /// segfaults under inbound dist churn (a remote send / exit / spawn while
-    /// the sending process keeps allocating across slots). The scheduler folds
-    /// this into the slot-boundary rootset alongside `pending_apply_fun` /
-    /// `pending_pdict_writes` (the other park-across-a-GC term holders).
-    ///
-    /// Cheap when empty (the common no-dist case): four `Vec::iter_mut` over
-    /// empty Vecs yields nothing, so the rootset is unchanged. A term that does
-    /// not point into the collecting process's from-space is a scan-in-place
-    /// no-op in the Cheney pass, so rooting the whole table-global set on every
-    /// process's GC is correct, not just the sending process's.
-    ///
-    /// OTP roots in-transit signal payloads + NIF/BIF trap state the same way
-    /// (`erl_gc.c::setup_rootset`); these queues are DREAM's layer-7/8 split of
-    /// "a signal payload built but not yet handed to the transport."
-    ///
-    /// COMPILE-ENFORCED COMPLETENESS: this folds in EVERY `pending_dist_*` queue,
-    /// not just the four that carry a `Term` today. Each queue's element exposes
-    /// a `term_roots_mut` whose body is an exhaustive `let Self { .. }`
-    /// destructure (no `..`) -- the Term-free ops yield nothing but still bind
-    /// every field. So adding a `Term` field to ANY `Pending*` (or a whole new
-    /// Term-carrying `Pending*` wired here) fails to compile at its destructure
-    /// until the author roots it, mirroring `Signal::detach_terms`'s exhaustive
-    /// match. The rooted
-    /// set is unchanged from the hand-maintained version (msg / reason / reason /
-    /// args); only the MAINTENANCE is now compile-enforced.
+    /// Outbound distribution queues now store [`dreamvm_term::OffHeapTerm`], so
+    /// they contribute no process-arena roots. The exhaustive per-record
+    /// `term_roots_mut` methods remain wired here as a maintenance tripwire: a
+    /// future raw `Term` field cannot be added silently without revisiting its
+    /// transfer ownership.
     pub fn pending_dist_term_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
         std::iter::empty()
             .chain(
@@ -2163,18 +2104,8 @@ impl ProcessTable {
             )
     }
 
-    /// Split-borrow the collecting process AND the table-global outbound-dist
-    /// term roots in one call, for the slot-boundary GC.
-    ///
-    /// The scheduler holds `&mut Process` (from `get_mut`) for the duration of
-    /// the rootset build, which exclusively borrows the whole `ProcessTable` and
-    /// so blocks a second `self.table.pending_dist_term_roots_mut()` call. This
-    /// method reaches the `processes` map and the four `pending_dist_*` Vecs as
-    /// DISJOINT struct fields, so both `&mut` borrows co-exist -- the same
-    /// disjoint-field-borrow trick the scheduler uses across `self.pool` /
-    /// `self.table`. Returns the process (if present) and an iterator over every
-    /// parked-dist `Term` as a `&mut` GC root. See
-    /// [`Self::pending_dist_term_roots_mut`] for why these must be rooted.
+    /// Split-borrow the collecting process and the outbound-distribution root
+    /// seam. The second item is empty while every queued payload is detached.
     pub fn get_mut_with_pending_dist_roots(
         &mut self,
         pid: &ErlPid,
@@ -2832,7 +2763,7 @@ impl ProcessTable {
                 // Pid micro-path above is untouched: this cold arm only runs once
                 // `resolve_alias` has already answered "no live pid alias".
                 if let Some(sender) = self.take_channel_alias(&inner) {
-                    sender.send(detach_remote_msg(msg));
+                    sender.send(detach_remote_msg(msg).into_term());
                     return Ok(None);
                 }
                 // Genuinely unregistered (a deactivated reply tag, or a spent
@@ -2886,7 +2817,7 @@ impl ProcessTable {
             let transient = msg.clone();
             if self.try_route_cross_sched(CrossSchedSignal::Send {
                 target: Pid::new(target.clone()),
-                msg: transient,
+                msg: dreamvm_term::OffHeapTerm::detach(&transient),
                 // Carry the sender's three-state token across the scheduler seam
                 // in the layer-4 transport shape, so a tokenless USER send RESETS
                 // (and an active one INSTALLS) the sibling receiver exactly as the
@@ -3515,7 +3446,11 @@ impl ProcessTable {
                 // reset across the seam. EEP-76: a priority-alias send stages into
                 // the receiver's priority prefix (via the `priority` flag), not the
                 // tail; ordinary sends (`priority == false`) tail-append as before.
-                producer.stage_message_token(msg, MsgToken::from_staged(token), priority)
+                producer.stage_message_token(
+                    msg.into_term(),
+                    MsgToken::from_staged(token),
+                    priority,
+                )
             }
             CrossSchedSignal::Exit {
                 from,
@@ -3525,7 +3460,7 @@ impl ProcessTable {
                 ..
             } => producer.stage_signal(Signal::Exit {
                 from,
-                reason: ExitReason::from_exit_term(reason),
+                reason: ExitReason::from_exit_term(reason.into_term()),
                 link_exit,
                 normal_kills: false,
                 trace_token: None,
@@ -3555,7 +3490,7 @@ impl ProcessTable {
             } => producer.stage_signal(Signal::Down {
                 ref_id: mref.into_inner(),
                 object: crate::MonitorObject::Pid(watched),
-                reason,
+                reason: reason.into_term(),
             }),
             CrossSchedSignal::GroupLeader { group_leader, .. } => {
                 producer.stage_signal(Signal::SetGroupLeader {
@@ -3660,11 +3595,11 @@ impl ProcessTable {
                     // scheduler seam (residual: a priority-alias send resolving to
                     // a sibling now stays priority instead of collapsing to
                     // ordinary).
-                    self.send_msg_token_prio(pid, &term, token, priority);
+                    self.send_msg_token_prio(pid, &term, token.into_token(), priority);
                 }
                 StagedEntry::Signal(signal) => {
                     if let Some(proc) = self.processes.get_mut(pid) {
-                        proc.inbox.push_signal(*signal);
+                        proc.inbox.push_signal((*signal).into_signal());
                     }
                 }
             }
@@ -3694,11 +3629,11 @@ impl ProcessTable {
                     token,
                     priority,
                 } => {
-                    self.send_msg_token_prio(&pid, &term, token, priority);
+                    self.send_msg_token_prio(&pid, &term, token.into_token(), priority);
                 }
                 StagedEntry::Signal(signal) => {
                     if let Some(proc) = self.processes.get_mut_by_key(key) {
-                        proc.inbox.push_signal(*signal);
+                        proc.inbox.push_signal((*signal).into_signal());
                     }
                 }
             }
@@ -3729,11 +3664,11 @@ impl ProcessTable {
                     token,
                     priority,
                 } => {
-                    self.send_msg_token_prio(&pid, &term, token, priority);
+                    self.send_msg_token_prio(&pid, &term, token.into_token(), priority);
                 }
                 StagedEntry::Signal(signal) => {
                     if let Some(proc) = self.processes.get_mut_by_key(key) {
-                        proc.inbox.push_signal(*signal);
+                        proc.inbox.push_signal((*signal).into_signal());
                     }
                 }
             }
@@ -3798,7 +3733,7 @@ impl ProcessTable {
         let signal = CrossSchedSignal::IntrospectReply {
             target: requester.clone(),
             req_ref: req_ref.clone(),
-            result: result.clone(),
+            result: dreamvm_term::OffHeapTerm::detach(&result),
         };
         if !self.try_route_cross_sched(signal) {
             cell.deliver(result);
@@ -5107,10 +5042,7 @@ impl ProcessTable {
                     // Copy it into the heap-independent off-heap `Box`-RAII form
                     // so it survives detached from any process arena (the same
                     // escape the message/ETS/exception boundaries already use).
-                    #[cfg(feature = "unsafe-arena")]
-                    let reply = fields[2].copy_into(&mut dreamvm_term::Arena::off_heap());
-                    #[cfg(not(feature = "unsafe-arena"))]
-                    let reply = fields[2].clone();
+                    let reply = dreamvm_term::OffHeapTerm::detach(&fields[2]);
                     if let Ok(mut guard) = slot.lock() {
                         *guard = Some(reply);
                     }
@@ -5522,7 +5454,7 @@ impl ProcessTable {
         let down = match self.monitor_tags.remove(monitor_ref) {
             Some(tag) => crate::signal_queue::down_message_with_object_tagged(
                 monitor_ref,
-                tag,
+                tag.into_term(),
                 object,
                 reason_term,
                 &self.atom_table,
@@ -6104,7 +6036,7 @@ impl ProcessTable {
             let exit_signal = CrossSchedSignal::Exit {
                 target: Pid::new(link_pid.clone()),
                 from: exit_pid_term.clone(),
-                reason: detach_remote_msg(&reason_term),
+                reason: dreamvm_term::OffHeapTerm::detach(&reason_term),
                 // Link propagation: the receiver applies link-exit trap
                 // semantics (a `normal` link-exit is inert against a
                 // non-trapping partner).
@@ -6292,7 +6224,7 @@ impl ProcessTable {
                 let down = match self.monitor_tags.remove(monitor_ref) {
                     Some(tag) => crate::signal_queue::down_message_with_object_tagged(
                         monitor_ref,
-                        tag,
+                        tag.into_term(),
                         object,
                         reason_term.clone(),
                         &self.atom_table,
@@ -6366,7 +6298,7 @@ impl ProcessTable {
                 target: Pid::new(observer_pid.clone()),
                 mref: dreamvm_term::Ref::new(monitor_ref.clone()),
                 watched: exit_pid_term.clone(),
-                reason: detach_remote_msg(&reason_term),
+                reason: dreamvm_term::OffHeapTerm::detach(&reason_term),
             }) {
                 continue;
             }
@@ -7477,6 +7409,10 @@ mod tests {
         ProcessTable::new(Arc::new(AtomTable::default()))
     }
 
+    fn off(term: Term) -> dreamvm_term::OffHeapTerm {
+        dreamvm_term::OffHeapTerm::detach(&term)
+    }
+
     fn make_ref(n: u32) -> ErlRef {
         let node = "nonode@nohost"
             .parse::<Atom>()
@@ -8158,7 +8094,7 @@ mod tests {
 
         // Register a reply-slot on the target process (mirrors what the
         // io:format BIF does before returning NativeOutcome::Trap).
-        let slot: Arc<Mutex<Option<Term>>> = Arc::new(Mutex::new(None));
+        let slot: Arc<Mutex<Option<dreamvm_term::OffHeapTerm>>> = Arc::new(Mutex::new(None));
         t.get_mut(&target)
             .unwrap()
             .rare_mut()
@@ -8179,7 +8115,7 @@ mod tests {
         let guard = slot.lock().unwrap();
         assert_eq!(
             guard.as_ref(),
-            Some(&ok_term),
+            Some(&off(ok_term.clone())),
             "slot must contain the reply body"
         );
         drop(guard);
@@ -8396,7 +8332,7 @@ mod tests {
 
         // The scheduler / host layer would wrap its reply channel here; a test
         // closure into a shared sink stands in for the caller's oneshot.
-        let sink: Arc<Mutex<Vec<Term>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink: Arc<Mutex<Vec<dreamvm_term::OffHeapTerm>>> = Arc::new(Mutex::new(Vec::new()));
         let sink_w = Arc::clone(&sink);
         t.insert_channel_alias(
             erl_ref.clone(),
@@ -8410,7 +8346,7 @@ mod tests {
         assert_eq!(result.unwrap(), None, "channel alias: no pid delivery");
         assert_eq!(
             *sink.lock().expect("sink lock"),
-            vec![Term::from(88i64)],
+            vec![off(Term::from(88i64))],
             "the reply term reached the channel"
         );
         assert!(
@@ -10906,7 +10842,7 @@ mod tests {
         );
         let routed = t.try_route_cross_sched(CrossSchedSignal::Send {
             target: Pid::new(pid),
-            msg: Term::from(1i64),
+            msg: off(Term::from(1i64)),
             token: dreamvm_resources::StagedToken::Preserve,
             priority: false,
         });
@@ -10963,7 +10899,7 @@ mod tests {
         let msg = Term::from(42i64);
         let routed = sched_a.try_route_cross_sched(CrossSchedSignal::Send {
             target: Pid::new(receiver.clone()),
-            msg: msg.clone(),
+            msg: off(msg.clone()),
             token: dreamvm_resources::StagedToken::Preserve,
             priority: false,
         });
@@ -10982,7 +10918,7 @@ mod tests {
             match signal {
                 CrossSchedSignal::Send { target, msg, .. } => {
                     let key = target.into_inner();
-                    if sched_b.send(&key, msg) {
+                    if sched_b.send(&key, msg.into_term()) {
                         sched_b.pending_wakeups.push(key);
                     }
                 }
@@ -11048,7 +10984,7 @@ mod tests {
         let msg = Term::from(42i64);
         let routed = sched_a.try_route_cross_sched(CrossSchedSignal::Send {
             target: Pid::new(receiver.clone()),
-            msg: msg.clone(),
+            msg: off(msg.clone()),
             token: dreamvm_resources::StagedToken::Preserve,
             priority: false,
         });
@@ -11135,7 +11071,7 @@ mod tests {
         let prio_msg = Term::from(99i64);
         let routed = sched_a.try_route_cross_sched(CrossSchedSignal::Send {
             target: Pid::new(receiver.clone()),
-            msg: prio_msg.clone(),
+            msg: off(prio_msg.clone()),
             token: dreamvm_resources::StagedToken::Preserve,
             priority: true,
         });
@@ -12245,43 +12181,31 @@ mod tests {
         assert!(t.take_pending_wakeups().is_empty());
     }
 
-    /// The `pending_dist_*` rootset must surface EXACTLY the terms carried by the
-    /// Term-bearing `Pending*` queues (Send.msg / Exit.reason / LinkExit.reason /
-    /// SpawnRequest.args) and NOTHING from the Term-free ones (Monitor /
-    /// Demonitor / Link / Unlink / SpawnReply -- pids/refs/atoms/strings/bools).
-    ///
-    /// This pins the behaviour the exhaustive-destructure refactor preserves: the
-    /// compile guard (a new `Term` field fails to build until rooted) is the
-    /// *maintenance* property; this test is the *behaviour* property -- the same
-    /// four terms get rooted, no more, no fewer. Every queue carries one entry so
-    /// a Term-free queue silently leaking a root would show up as a 5th element.
+    /// Pending distribution payloads own detached copies, so process GC has no
+    /// table-global term roots to rewrite.
     #[test]
-    fn pending_dist_rootset_covers_exactly_the_term_carriers() {
+    fn pending_dist_payloads_are_detached_and_not_process_roots() {
         let mut t = table();
-
-        // Distinguishable sentinels so we can assert the exact set by value.
         let msg = Term::int(1001);
         let exit_reason = Term::int(1002);
         let linkexit_reason = Term::int(1003);
         let spawn_args = Term::int(1004);
-
-        // The four Term-carrying queues.
         t.pending_dist_sends.push(PendingDistSend {
             target: DistSendTarget::Pid(pid(1)),
             from: pid(2),
-            msg: msg.clone(),
+            msg: off(msg.clone()),
             trace_token: None,
         });
         t.pending_dist_exits.push(PendingDistExit {
             target_node: "n@h".to_string(),
             from: pid(3),
             to: DistExitTarget::Pid(pid(4)),
-            reason: exit_reason.clone(),
+            reason: off(exit_reason.clone()),
             priority: false,
         });
         t.pending_dist_link_exits.push(PendingDistLinkExit {
             pid: pid(5),
-            reason: linkexit_reason.clone(),
+            reason: off(linkexit_reason.clone()),
         });
         t.pending_dist_spawn_requests.push(PendingDistSpawnRequest {
             target_node: "n@h".to_string(),
@@ -12290,125 +12214,21 @@ mod tests {
             module: "m".parse().expect("atom"),
             function: "f".parse().expect("atom"),
             arity: 0,
-            args: spawn_args.clone(),
+            args: off(spawn_args.clone()),
             request_ref: make_ref(1),
             link: false,
             monitor: true,
         });
 
-        // The five Term-free queues -- each populated, so a leaked root would
-        // appear as an extra element in the rootset below.
-        t.pending_dist_demonitors.push(PendingDistDemonitor {
-            target_node: "n@h".to_string(),
-            watcher: pid(8),
-            target: pid(9),
-            ref_: make_ref(2),
-            watched_name: None,
-        });
-        t.pending_dist_monitors.push(PendingDistMonitor {
-            target_node: "n@h".to_string(),
-            watcher: pid(10),
-            target: pid(11),
-            ref_: make_ref(3),
-            watched_name: None,
-        });
-        t.pending_dist_links.push(PendingDistLink {
-            target_node: "n@h".to_string(),
-            local: pid(12),
-            remote: pid(13),
-        });
-        t.pending_dist_unlinks.push(PendingDistUnlink {
-            target_node: "n@h".to_string(),
-            id: 7,
-            local: pid(14),
-            remote: pid(15),
-        });
-        t.pending_dist_spawn_req_replies
-            .push(PendingDistSpawnReply {
-                peer_node: "n@h".to_string(),
-                to: pid(16),
-                request_id: make_ref(4),
-                result: Some(pid(17)),
-                error_reason: String::new(),
-                link_setup: false,
-                monitor_setup: false,
-            });
+        assert!(t.pending_dist_term_roots_mut().next().is_none());
+        assert_eq!(t.pending_dist_sends[0].msg, msg);
+        assert_eq!(t.pending_dist_exits[0].reason, exit_reason);
+        assert_eq!(t.pending_dist_link_exits[0].reason, linkexit_reason);
+        assert_eq!(t.pending_dist_spawn_requests[0].args, spawn_args);
 
-        let roots: Vec<Term> = t
-            .pending_dist_term_roots_mut()
-            .map(|term| term.clone())
-            .collect();
-
-        assert_eq!(
-            roots.len(),
-            4,
-            "exactly the four Term-carrying Pending* contribute a root; \
-             the five Term-free queues contribute none"
-        );
-        // Order follows the queue chain in `pending_dist_term_roots_mut`:
-        // sends, (demonitors, monitors, links =0), exits, link_exits,
-        // (unlinks =0), spawn_requests, (spawn_replies =0).
-        assert_eq!(roots, vec![msg, exit_reason, linkexit_reason, spawn_args]);
-    }
-
-    /// The rootset hands back `&mut` aliases of the IN-PLACE stored terms (so the
-    /// Cheney pass can rewrite a moved arena cell in the live queue, not a copy).
-    /// Mutating through a root must be visible in the queue.
-    #[test]
-    fn pending_dist_root_is_a_live_in_place_alias() {
-        let mut t = table();
-        t.pending_dist_sends.push(PendingDistSend {
-            target: DistSendTarget::Pid(pid(1)),
-            from: pid(2),
-            msg: Term::int(1),
-            trace_token: None,
-        });
-
-        let root = t
-            .pending_dist_term_roots_mut()
-            .next()
-            .expect("the single queued send contributes one root");
-        *root = Term::int(42);
-
-        assert_eq!(
-            t.pending_dist_sends[0].msg,
-            Term::int(42),
-            "writing through the GC root rewrites the queued term in place"
-        );
-    }
-
-    /// Sibling assertion for `get_mut_with_pending_dist_roots`: it folds in the
-    /// same nine queues and returns the same rooted set as
-    /// `pending_dist_term_roots_mut` (its split-borrow co-exists with the
-    /// process borrow but the rooting is identical).
-    #[test]
-    fn get_mut_with_pending_dist_roots_roots_the_same_terms() {
-        let mut t = table();
         let p = t.spawn(SpawnOpts::default());
-
-        t.pending_dist_sends.push(PendingDistSend {
-            target: DistSendTarget::Pid(pid(1)),
-            from: pid(2),
-            msg: Term::int(7),
-            trace_token: None,
-        });
-        t.pending_dist_link_exits.push(PendingDistLinkExit {
-            pid: pid(3),
-            reason: Term::int(8),
-        });
-        // A Term-free queue populated to prove it contributes no root.
-        t.pending_dist_links.push(PendingDistLink {
-            target_node: "n@h".to_string(),
-            local: pid(4),
-            remote: pid(5),
-        });
-
         let (proc, roots) = t.get_mut_with_pending_dist_roots(&p);
-        assert!(
-            proc.is_some(),
-            "the live process is returned alongside roots"
-        );
-        let values: Vec<Term> = roots.iter().map(|r| (*r).clone()).collect();
-        assert_eq!(values, vec![Term::int(7), Term::int(8)]);
+        assert!(proc.is_some());
+        assert!(roots.is_empty());
     }
 }

@@ -4479,7 +4479,7 @@ mod same_process_continuation_tests {
             },
             Instruction::RemoveMessage,
             Instruction::Move {
-                src: Operand::Literal(Term::atom_indexed(ok)),
+                src: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::atom_indexed(ok))),
                 dst: Register::X(0),
             },
             Instruction::Return,
@@ -4526,7 +4526,7 @@ mod same_process_continuation_tests {
             Instruction::Label { n: 1 },
             // X0 = target pid (entry arg); put the message in X1 and send it.
             Instruction::Move {
-                src: Operand::Literal(Term::atom_indexed(ping)),
+                src: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::atom_indexed(ping))),
                 dst: Register::X(1),
             },
             Instruction::Send,
@@ -4976,7 +4976,7 @@ mod native_resume_probe_tests {
             .cross_sched_inbox_sender()
             .send(CrossSchedSignal::Send {
                 target: bare_local_pid(&sched),
-                msg: Term::from(1i64),
+                msg: dreamvm_term::OffHeapTerm::detach(&Term::from(1i64)),
                 token: dreamvm_resources::StagedToken::Preserve,
                 priority: false,
             });

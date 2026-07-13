@@ -152,6 +152,7 @@ async fn oversized_dist_send_drains_a_busy_dist_port_event() {
     // oversized message trips busy" case). 1.5 MiB of payload => a > 1 MiB wire
     // frame after ETF framing.
     let big = Term::binary(vec![0xABu8; 1536 * 1024]);
+    let big = dreamvm_term::OffHeapTerm::detach(&big);
 
     // Drain the initiator in the background so the large write cannot block on a
     // full loopback send buffer, then send. The traffic observer records the
@@ -225,6 +226,7 @@ async fn sub_limit_dist_send_drains_no_event() {
 
     // Well under the 1 MiB default `+zdbbl`.
     let small = Term::binary(vec![0x01u8; 4096]);
+    let small = dreamvm_term::OffHeapTerm::detach(&small);
 
     let reader = spawn_initiator_reader(initiator);
     node.send(&target, &small, Some(&sender), None)
@@ -282,6 +284,7 @@ async fn configured_zdbbl_lowers_the_per_peer_busy_watermark() {
     // but comfortably BELOW the 1 MiB default. With the flag wired this crosses
     // the busy watermark; without it (the default) it would not.
     let mid = Term::binary(vec![0x5Au8; 256 * 1024]);
+    let mid = dreamvm_term::OffHeapTerm::detach(&mid);
 
     let reader = spawn_initiator_reader(initiator);
     node.send(&target, &mid, Some(&sender), None)

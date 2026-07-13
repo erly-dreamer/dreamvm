@@ -223,7 +223,7 @@ fn n_schedulers_cross_thread_delivery_loses_nothing_and_duplicates_nothing() {
                                 .process_table()
                                 .try_route_cross_sched(CrossSchedSignal::Send {
                                     target: dreamvm_term::Pid::new(target.clone()),
-                                    msg: Term::from(payload),
+                                    msg: dreamvm_term::OffHeapTerm::detach(&Term::from(payload)),
                                     token: dreamvm_sched::StagedToken::Preserve,
                                     priority: false,
                                 });

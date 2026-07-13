@@ -123,8 +123,14 @@ fn two_schedulers_have_disjoint_async_inboxes_even_with_colliding_pids() {
 
     // Deliberately COLLIDING destination pid -- same number in both VMs.
     let colliding = make_pid(7);
-    inbox_a.push(colliding.clone(), dummy_socket_term("alpha"));
-    inbox_b.push(colliding.clone(), dummy_socket_term("beta"));
+    inbox_a.push(
+        colliding.clone(),
+        dreamvm_term::OffHeapTerm::detach(&dummy_socket_term("alpha")),
+    );
+    inbox_b.push(
+        colliding.clone(),
+        dreamvm_term::OffHeapTerm::detach(&dummy_socket_term("beta")),
+    );
 
     // Each VM, draining its own inbox with a "take everything local" filter,
     // sees ONLY its own completion. (`drain_where(|_| true)` is the N=1 call

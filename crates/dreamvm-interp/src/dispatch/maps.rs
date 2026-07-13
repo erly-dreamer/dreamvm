@@ -421,6 +421,12 @@ mod tests {
     use dreamvm_ir::{DreamModule, Label, Operand, Register};
     use dreamvm_term::{AtomIndex, ReprView, Term};
 
+    macro_rules! lit {
+        ($term:expr) => {
+            Operand::Literal(dreamvm_term::OffHeapTerm::detach(&$term))
+        };
+    }
+
     use crate::Process;
     use crate::dispatch::maps::{get_map_elements, has_map_fields, put_map_assoc, put_map_exact};
 
@@ -466,8 +472,8 @@ mod tests {
     fn hamt_get_single_key_direct_lookup() {
         let src = large_hamt(50);
         // Key 7 -> value 70.
-        let src_op = Operand::Literal(src);
-        let key_op = Operand::Literal(Term::int(7));
+        let src_op = lit!(src);
+        let key_op = lit!(Term::int(7));
         let dst = Register::X(0);
         let mut proc = make_proc();
         let module = empty_module();
@@ -487,11 +493,11 @@ mod tests {
     fn hamt_get_multi_key_all_found() {
         let src = large_hamt(50);
         let pairs = vec![
-            (Operand::Literal(Term::int(3)), Register::X(0)),
-            (Operand::Literal(Term::int(40)), Register::X(1)),
-            (Operand::Literal(Term::int(1)), Register::X(2)),
+            (lit!(Term::int(3)), Register::X(0)),
+            (lit!(Term::int(40)), Register::X(1)),
+            (lit!(Term::int(1)), Register::X(2)),
         ];
-        let src_op = Operand::Literal(src);
+        let src_op = lit!(src);
         let mut proc = make_proc();
         let module = empty_module();
         get_map_elements(&mut proc, &module, Label::NO_FAIL, &src_op, &pairs)
@@ -507,9 +513,9 @@ mod tests {
     fn get_multi_key_spill_path_writes_all_dsts() {
         let src = large_hamt(50);
         let pairs: Vec<(Operand, Register)> = (0..10)
-            .map(|k| (Operand::Literal(Term::int(k)), Register::X(k as u16)))
+            .map(|k| (lit!(Term::int(k)), Register::X(k as u16)))
             .collect();
-        let src_op = Operand::Literal(src);
+        let src_op = lit!(src);
         let mut proc = make_proc();
         let module = empty_module();
         get_map_elements(&mut proc, &module, Label::NO_FAIL, &src_op, &pairs)
@@ -524,8 +530,8 @@ mod tests {
     fn hamt_get_missing_key_raises_badmatch() {
         let src = large_hamt(50);
         // Key 999 does not exist.
-        let pairs = vec![(Operand::Literal(Term::int(999)), Register::X(0))];
-        let src_op = Operand::Literal(src);
+        let pairs = vec![(lit!(Term::int(999)), Register::X(0))];
+        let src_op = lit!(src);
         let mut proc = make_proc();
         let module = empty_module();
         let err = get_map_elements(&mut proc, &module, Label::NO_FAIL, &src_op, &pairs)
@@ -545,12 +551,8 @@ mod tests {
     #[test]
     fn hamt_has_map_fields_all_present() {
         let src = large_hamt(50);
-        let keys = vec![
-            Operand::Literal(Term::int(0)),
-            Operand::Literal(Term::int(25)),
-            Operand::Literal(Term::int(49)),
-        ];
-        let src_op = Operand::Literal(src);
+        let keys = vec![lit!(Term::int(0)), lit!(Term::int(25)), lit!(Term::int(49))];
+        let src_op = lit!(src);
         let mut proc = make_proc();
         let module = empty_module();
         let ip_before = proc.ip;
@@ -563,8 +565,8 @@ mod tests {
     #[test]
     fn hamt_has_map_fields_missing_key_raises() {
         let src = large_hamt(50);
-        let keys = vec![Operand::Literal(Term::int(999))];
-        let src_op = Operand::Literal(src);
+        let keys = vec![lit!(Term::int(999))];
+        let src_op = lit!(src);
         let mut proc = make_proc();
         let module = empty_module();
         let ip_before = proc.ip;
@@ -581,11 +583,8 @@ mod tests {
     #[test]
     fn hamt_put_assoc_insert_new_key() {
         let src = large_hamt(50);
-        let pairs = vec![(
-            Operand::Literal(Term::int(100)),
-            Operand::Literal(Term::int(999)),
-        )];
-        let src_op = Operand::Literal(src);
+        let pairs = vec![(lit!(Term::int(100)), lit!(Term::int(999)))];
+        let src_op = lit!(src);
         let dst = Register::X(0);
         let mut proc = make_proc();
         let module = empty_module();
@@ -604,11 +603,8 @@ mod tests {
     #[test]
     fn hamt_put_assoc_update_existing_key() {
         let src = large_hamt(50);
-        let pairs = vec![(
-            Operand::Literal(Term::int(5)),
-            Operand::Literal(Term::int(555)),
-        )];
-        let src_op = Operand::Literal(src);
+        let pairs = vec![(lit!(Term::int(5)), lit!(Term::int(555)))];
+        let src_op = lit!(src);
         let dst = Register::X(0);
         let mut proc = make_proc();
         let module = empty_module();
@@ -628,11 +624,8 @@ mod tests {
     #[test]
     fn hamt_put_exact_update_existing_key() {
         let src = large_hamt(50);
-        let pairs = vec![(
-            Operand::Literal(Term::int(10)),
-            Operand::Literal(Term::int(777)),
-        )];
-        let src_op = Operand::Literal(src);
+        let pairs = vec![(lit!(Term::int(10)), lit!(Term::int(777)))];
+        let src_op = lit!(src);
         let dst = Register::X(0);
         let mut proc = make_proc();
         let module = empty_module();
@@ -653,11 +646,8 @@ mod tests {
     fn hamt_put_exact_missing_key_raises_badkey_with_key() {
         let src = large_hamt(50);
         // Key 999 does not exist in a 50-entry map keyed 0..49.
-        let pairs = vec![(
-            Operand::Literal(Term::int(999)),
-            Operand::Literal(Term::int(1)),
-        )];
-        let src_op = Operand::Literal(src);
+        let pairs = vec![(lit!(Term::int(999)), lit!(Term::int(1)))];
+        let src_op = lit!(src);
         let dst = Register::X(0);
         let mut proc = make_proc();
         let module = empty_module();
@@ -689,13 +679,10 @@ mod tests {
     /// for a non-map src (erl_map.c:2241-2243).
     #[test]
     fn put_exact_nonmap_src_raises_badmap() {
-        let src_op = Operand::Literal(Term::atom(
+        let src_op = lit!(Term::atom(
             erly_symbols::Atom::from_utf8(b"not_a_map").unwrap(),
         ));
-        let pairs = vec![(
-            Operand::Literal(Term::int(1)),
-            Operand::Literal(Term::int(2)),
-        )];
+        let pairs = vec![(lit!(Term::int(1)), lit!(Term::int(2)))];
         let mut proc = make_proc();
         let module = empty_module();
         let err = put_map_exact(
@@ -725,13 +712,10 @@ mod tests {
     /// `Map#{K => V}` on a non-map src raises `{badmap, Map}`, NOT badarg.
     #[test]
     fn put_assoc_nonmap_src_raises_badmap() {
-        let src_op = Operand::Literal(Term::atom(
+        let src_op = lit!(Term::atom(
             erly_symbols::Atom::from_utf8(b"not_a_map").unwrap(),
         ));
-        let pairs = vec![(
-            Operand::Literal(Term::int(1)),
-            Operand::Literal(Term::int(2)),
-        )];
+        let pairs = vec![(lit!(Term::int(1)), lit!(Term::int(2)))];
         let mut proc = make_proc();
         let module = empty_module();
         let err = put_map_assoc(

@@ -39,7 +39,7 @@
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_resources::async_bif;
 use dreamvm_resources::cancel::{CancelOnDrop, CancelToken};
-use dreamvm_term::Term;
+use dreamvm_term::{OffHeapTerm, Term};
 
 /// Offload a blocking prim_file op to the tokio blocking pool behind a
 /// cancellable trap.
@@ -61,8 +61,13 @@ pub(crate) fn trap_io_cancellable<F>(op: F) -> Result<NativeOutcome, Exception>
 where
     F: FnOnce(CancelToken) -> Term + Send + 'static,
 {
-    // Identity build: the blocking closure already yields the final term.
-    trap_io_cancellable_build(op, |term| term)
+    // The blocking worker may build the result term, but the shared trap slot
+    // only carries certified detached owners. Unwrap after the scheduler takes
+    // the slot at resume.
+    trap_io_cancellable_build(
+        move |token| OffHeapTerm::detach(&op(token)),
+        OffHeapTerm::into_term,
+    )
 }
 
 /// A cancellable dirty-I/O trap that SPLITS the blocking op from the result-term

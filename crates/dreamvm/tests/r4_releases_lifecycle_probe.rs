@@ -68,7 +68,7 @@ use dreamvm_sched::{
     BEAM_INTERP_STACK_SIZE, BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts,
     kernel_app_keys_from_code_path, pack_app_descriptor_etf,
 };
-use dreamvm_term::{ReprView, Term};
+use dreamvm_term::{OffHeapTerm, ReprView, Term};
 use dreamvm_test_fixtures::R4ReleasesStep;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
@@ -320,9 +320,11 @@ fn r4_releases_file_bytes_match_c_beam_after_each_transition() {
 
     // ---- Drive the lifecycle ----------------------------------------------
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let rel_dir_arg = charlist_from_str(rel_dir.to_str().expect("rel_dir path utf8"));
+    let rel_dir_arg = OffHeapTerm::detach(&charlist_from_str(
+        rel_dir.to_str().expect("rel_dir path utf8"),
+    ));
 
-    let result: Result<Term, String> = std::thread::scope(|s| {
+    let result: Result<OffHeapTerm, String> = std::thread::scope(|s| {
         std::thread::Builder::new()
             .name("r4-releases-lifecycle-probe".into())
             .stack_size(BEAM_INTERP_STACK_SIZE)
@@ -331,28 +333,30 @@ fn r4_releases_file_bytes_match_c_beam_after_each_transition() {
                     driver_mod,
                     EntryPoint {
                         function: run_fn,
-                        args: vec![rel_dir_arg],
+                        args: vec![rel_dir_arg.as_term().clone()],
                     },
                     SpawnOpts::default(),
                 );
-                drive_to_exit(&mut sched, &entry)
+                drive_to_exit(&mut sched, &entry).map(|term| OffHeapTerm::detach(&term))
             })
             .expect("spawn r4-releases-lifecycle probe thread")
             .join()
             .expect("r4-releases-lifecycle probe thread panicked")
     });
 
-    let value = result.unwrap_or_else(|e| {
-        let _ = std::fs::remove_dir_all(&work);
-        panic!(
-            "r4_releases_lifecycle_probe: the driver did not return cleanly.\n\
+    let value = result
+        .unwrap_or_else(|e| {
+            let _ = std::fs::remove_dir_all(&work);
+            panic!(
+                "r4_releases_lifecycle_probe: the driver did not return cleanly.\n\
              The driver crashes with a badmatch if any set_status/3 transition \
              produced the wrong status set (the state-machine semantics R4 \
              proves), or if do_write_release/3 / file:read_file failed.\n\
              First failure:\n  {e}\n\n\
              Hint: DREAMVM_TRACE_DISPATCH=1 for a dispatch trace."
-        )
-    });
+            )
+        })
+        .into_term();
 
     // ---- Assert the differential gate -------------------------------------
     // Driver returns {pass, [{set_unpacked, B0}, {make_permanent, B1},
@@ -461,9 +465,11 @@ fn r4_rename_and_make_link_are_callable_in_release_handler_context() {
         .atom_table()
         .intern("rename_and_link_smoke")
         .expect("intern rename_and_link_smoke");
-    let rel_dir_arg = charlist_from_str(rel_dir.to_str().expect("rel_dir path utf8"));
+    let rel_dir_arg = OffHeapTerm::detach(&charlist_from_str(
+        rel_dir.to_str().expect("rel_dir path utf8"),
+    ));
 
-    let result: Result<Term, String> = std::thread::scope(|s| {
+    let result: Result<OffHeapTerm, String> = std::thread::scope(|s| {
         std::thread::Builder::new()
             .name("r4-rename-link-smoke".into())
             .stack_size(BEAM_INTERP_STACK_SIZE)
@@ -472,21 +478,23 @@ fn r4_rename_and_make_link_are_callable_in_release_handler_context() {
                     driver_mod,
                     EntryPoint {
                         function: smoke_fn,
-                        args: vec![rel_dir_arg],
+                        args: vec![rel_dir_arg.as_term().clone()],
                     },
                     SpawnOpts::default(),
                 );
-                drive_to_exit(&mut sched, &entry)
+                drive_to_exit(&mut sched, &entry).map(|term| OffHeapTerm::detach(&term))
             })
             .expect("spawn r4-rename-link-smoke thread")
             .join()
             .expect("r4-rename-link-smoke thread panicked")
     });
 
-    let value = result.unwrap_or_else(|e| {
-        let _ = std::fs::remove_dir_all(&work);
-        panic!("rename_and_link_smoke/1 did not return cleanly: {e}");
-    });
+    let value = result
+        .unwrap_or_else(|e| {
+            let _ = std::fs::remove_dir_all(&work);
+            panic!("rename_and_link_smoke/1 did not return cleanly: {e}");
+        })
+        .into_term();
 
     // {RenameResult, LinkResult} -- both must be plain `ok`.
     let ReprView::Tuple(top) = value.view() else {

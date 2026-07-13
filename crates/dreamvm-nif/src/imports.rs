@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::__private::Term;
-use crate::{BeamException, ConvError};
+use crate::{BeamException, ConvError, OwnedTerm};
 
 /// Why a typed import did not produce its value.
 ///
@@ -179,9 +179,9 @@ pub trait AsyncImportHost {
     fn invoke_import_async(
         &self,
         reg: &'static BeamImportRegistration,
-        args: Vec<Term>,
+        args: Vec<OwnedTerm>,
         timeout: Duration,
-    ) -> impl Future<Output = Result<Term, ImportError>> + Send + '_;
+    ) -> impl Future<Output = Result<OwnedTerm, ImportError>> + Send + '_;
 }
 
 /// The in-scheduler apply seam used only by `#[import(inline)]` wrappers.
@@ -213,13 +213,11 @@ pub fn invoke_and_decode<T: crate::Decode, H: BlockingImportHost>(
 pub async fn invoke_and_decode_async<T: crate::Decode, H: AsyncImportHost>(
     host: &H,
     reg: &'static BeamImportRegistration,
-    args: Vec<Term>,
+    args: Vec<OwnedTerm>,
     timeout: Duration,
 ) -> Result<T, ImportError> {
     let outcome = host.invoke_import_async(reg, args, timeout).await?;
-    crate::TermRef::new(&outcome)
-        .decode::<T>()
-        .map_err(ImportError::Decode)
+    outcome.decode::<T>().map_err(ImportError::Decode)
 }
 
 /// Invoke an inline import and decode its result. Generated-code seam.

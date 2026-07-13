@@ -22,9 +22,10 @@ use dreamvm_mailbox::{RecvResult, SweepAction, SweepRemoval};
 
 use crate::process::{MsgToken, SeqTraceToken};
 use crate::signal_queue::{
-    Signal, has_pending_observable_exit_over, has_pending_trap_interrupt_exit_over,
-    is_high_priority, pending_fatal_exit_over,
+    MonitorObject, Signal, SystemTaskKind, has_pending_observable_exit_over,
+    has_pending_trap_interrupt_exit_over, is_high_priority, pending_fatal_exit_over,
 };
+use crate::signals::ExitReason;
 
 /// The outcome of a native selective-receive scan ([`Inbox::take_matching`],
 /// v0.8 A5).
@@ -143,16 +144,306 @@ pub enum StagedEntry {
     Message {
         /// The message term (heap-independent per the producer's off-heap
         /// detach contract).
-        term: Term,
+        term: dreamvm_term::OffHeapTerm,
         /// The three-state seq_trace token attached at stage time.
-        token: MsgToken,
+        token: StagedMsgToken,
         /// `true` when this was staged by the priority-alias cross-scheduler
         /// path (`erlang:send(PrioAlias, Msg, [priority])` resolving to a
         /// sibling); folds via [`Inbox::push_priority_message`].
         priority: bool,
     },
     /// A staged control signal (folds verbatim, arrival-ordered).
-    Signal(Box<Signal>),
+    Signal(Box<StagedSignal>),
+}
+
+#[derive(Debug)]
+struct StagedSeqTraceToken {
+    label: dreamvm_term::OffHeapTerm,
+    serial_prev: i64,
+    serial_curr: i64,
+    send: bool,
+    recv: bool,
+    print: bool,
+    timestamp: bool,
+    monotonic_timestamp: bool,
+    strict_monotonic_timestamp: bool,
+    sender: Option<dreamvm_term::Pid>,
+}
+
+impl StagedSeqTraceToken {
+    fn detach(token: SeqTraceToken) -> Self {
+        Self {
+            label: dreamvm_term::OffHeapTerm::detach(&token.label),
+            serial_prev: token.serial_prev,
+            serial_curr: token.serial_curr,
+            send: token.send,
+            recv: token.recv,
+            print: token.print,
+            timestamp: token.timestamp,
+            monotonic_timestamp: token.monotonic_timestamp,
+            strict_monotonic_timestamp: token.strict_monotonic_timestamp,
+            sender: token.sender,
+        }
+    }
+
+    fn into_token(self) -> SeqTraceToken {
+        SeqTraceToken {
+            label: self.label.into_term(),
+            serial_prev: self.serial_prev,
+            serial_curr: self.serial_curr,
+            send: self.send,
+            recv: self.recv,
+            print: self.print,
+            timestamp: self.timestamp,
+            monotonic_timestamp: self.monotonic_timestamp,
+            strict_monotonic_timestamp: self.strict_monotonic_timestamp,
+            sender: self.sender,
+        }
+    }
+}
+
+/// A detached seq-trace token carried by a staged message.
+#[derive(Debug)]
+pub struct StagedMsgToken(StagedMsgTokenKind);
+
+#[derive(Debug)]
+enum StagedMsgTokenKind {
+    Undefined,
+    Nil,
+    Token(Box<StagedSeqTraceToken>),
+}
+
+impl StagedMsgToken {
+    fn detach(token: MsgToken) -> Self {
+        Self(match token {
+            MsgToken::Undefined => StagedMsgTokenKind::Undefined,
+            MsgToken::Nil => StagedMsgTokenKind::Nil,
+            MsgToken::Token(token) => {
+                StagedMsgTokenKind::Token(Box::new(StagedSeqTraceToken::detach(*token)))
+            }
+        })
+    }
+
+    /// Materialize the process-local token on the receiving owner thread.
+    pub fn into_token(self) -> MsgToken {
+        match self.0 {
+            StagedMsgTokenKind::Undefined => MsgToken::Undefined,
+            StagedMsgTokenKind::Nil => MsgToken::Nil,
+            StagedMsgTokenKind::Token(token) => MsgToken::Token(Box::new(token.into_token())),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum StagedExitReason {
+    Normal,
+    Abnormal(dreamvm_term::OffHeapTerm),
+    Kill,
+}
+
+impl StagedExitReason {
+    fn detach(reason: ExitReason) -> Self {
+        match reason {
+            ExitReason::Normal => Self::Normal,
+            ExitReason::Abnormal(term) => Self::Abnormal(dreamvm_term::OffHeapTerm::detach(&term)),
+            ExitReason::Kill => Self::Kill,
+        }
+    }
+
+    fn into_reason(self) -> ExitReason {
+        match self {
+            Self::Normal => ExitReason::Normal,
+            Self::Abnormal(term) => ExitReason::Abnormal(term.into_term()),
+            Self::Kill => ExitReason::Kill,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum StagedSystemTaskKind {
+    GarbageCollect,
+    CheckProcessCode,
+    Other(dreamvm_term::OffHeapTerm),
+}
+
+/// A signal whose term payloads use detached transfer representations.
+#[derive(Debug)]
+pub struct StagedSignal(StagedSignalKind);
+
+#[derive(Debug)]
+enum StagedSignalKind {
+    Exit {
+        from: dreamvm_term::Pid,
+        reason: StagedExitReason,
+        link_exit: bool,
+        normal_kills: bool,
+        trace_token: Option<StagedSeqTraceToken>,
+        priority: bool,
+    },
+    Down {
+        ref_id: erly_symbols::Ref,
+        object: MonitorObject,
+        reason: dreamvm_term::OffHeapTerm,
+    },
+    Monitor {
+        ref_id: erly_symbols::Ref,
+        by: dreamvm_term::Pid,
+    },
+    Demonitor {
+        ref_id: erly_symbols::Ref,
+    },
+    Link {
+        from: dreamvm_term::Pid,
+    },
+    Unlink {
+        from: dreamvm_term::Pid,
+        id: u64,
+    },
+    UnlinkAck {
+        from: dreamvm_term::Pid,
+        id: u64,
+    },
+    SetGroupLeader {
+        new_leader: dreamvm_term::Pid,
+    },
+    SystemTask {
+        request_id: dreamvm_term::OffHeapTerm,
+        requester: dreamvm_term::Pid,
+        kind: StagedSystemTaskKind,
+    },
+    AliasMsg {
+        alias: erly_symbols::Ref,
+        msg: dreamvm_term::OffHeapTerm,
+        token: StagedMsgToken,
+        priority: bool,
+    },
+}
+
+impl StagedSignal {
+    fn detach(signal: Signal) -> Self {
+        Self(match signal {
+            Signal::Exit {
+                from,
+                reason,
+                link_exit,
+                normal_kills,
+                trace_token,
+                priority,
+            } => StagedSignalKind::Exit {
+                from,
+                reason: StagedExitReason::detach(reason),
+                link_exit,
+                normal_kills,
+                trace_token: trace_token.map(StagedSeqTraceToken::detach),
+                priority,
+            },
+            Signal::Down {
+                ref_id,
+                object,
+                reason,
+            } => StagedSignalKind::Down {
+                ref_id,
+                object,
+                reason: dreamvm_term::OffHeapTerm::detach(&reason),
+            },
+            Signal::Monitor { ref_id, by } => StagedSignalKind::Monitor { ref_id, by },
+            Signal::Demonitor { ref_id } => StagedSignalKind::Demonitor { ref_id },
+            Signal::Link { from } => StagedSignalKind::Link { from },
+            Signal::Unlink { from, id } => StagedSignalKind::Unlink { from, id },
+            Signal::UnlinkAck { from, id } => StagedSignalKind::UnlinkAck { from, id },
+            Signal::SetGroupLeader { new_leader } => {
+                StagedSignalKind::SetGroupLeader { new_leader }
+            }
+            Signal::SystemTask {
+                request_id,
+                requester,
+                kind,
+            } => StagedSignalKind::SystemTask {
+                request_id: dreamvm_term::OffHeapTerm::detach(&request_id),
+                requester,
+                kind: match kind {
+                    SystemTaskKind::GarbageCollect => StagedSystemTaskKind::GarbageCollect,
+                    SystemTaskKind::CheckProcessCode => StagedSystemTaskKind::CheckProcessCode,
+                    SystemTaskKind::Other(term) => {
+                        StagedSystemTaskKind::Other(dreamvm_term::OffHeapTerm::detach(&term))
+                    }
+                },
+            },
+            Signal::AliasMsg {
+                alias,
+                msg,
+                token,
+                priority,
+            } => StagedSignalKind::AliasMsg {
+                alias,
+                msg: dreamvm_term::OffHeapTerm::detach(&msg),
+                token: StagedMsgToken::detach(token),
+                priority,
+            },
+        })
+    }
+
+    /// Materialize the raw signal on the receiving owner thread.
+    pub fn into_signal(self) -> Signal {
+        match self.0 {
+            StagedSignalKind::Exit {
+                from,
+                reason,
+                link_exit,
+                normal_kills,
+                trace_token,
+                priority,
+            } => Signal::Exit {
+                from,
+                reason: reason.into_reason(),
+                link_exit,
+                normal_kills,
+                trace_token: trace_token.map(StagedSeqTraceToken::into_token),
+                priority,
+            },
+            StagedSignalKind::Down {
+                ref_id,
+                object,
+                reason,
+            } => Signal::Down {
+                ref_id,
+                object,
+                reason: reason.into_term(),
+            },
+            StagedSignalKind::Monitor { ref_id, by } => Signal::Monitor { ref_id, by },
+            StagedSignalKind::Demonitor { ref_id } => Signal::Demonitor { ref_id },
+            StagedSignalKind::Link { from } => Signal::Link { from },
+            StagedSignalKind::Unlink { from, id } => Signal::Unlink { from, id },
+            StagedSignalKind::UnlinkAck { from, id } => Signal::UnlinkAck { from, id },
+            StagedSignalKind::SetGroupLeader { new_leader } => {
+                Signal::SetGroupLeader { new_leader }
+            }
+            StagedSignalKind::SystemTask {
+                request_id,
+                requester,
+                kind,
+            } => Signal::SystemTask {
+                request_id: request_id.into_term(),
+                requester,
+                kind: match kind {
+                    StagedSystemTaskKind::GarbageCollect => SystemTaskKind::GarbageCollect,
+                    StagedSystemTaskKind::CheckProcessCode => SystemTaskKind::CheckProcessCode,
+                    StagedSystemTaskKind::Other(term) => SystemTaskKind::Other(term.into_term()),
+                },
+            },
+            StagedSignalKind::AliasMsg {
+                alias,
+                msg,
+                token,
+                priority,
+            } => Signal::AliasMsg {
+                alias,
+                msg: msg.into_term(),
+                token: token.into_token(),
+                priority,
+            },
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -175,10 +466,10 @@ pub enum StagedEntry {
 /// First cut: `Mutex<Vec<InboxEntry>>` (the ADR-0022-sanctioned shape, mirroring
 /// the existing per-scheduler `cross_sched::Channel`). A lock-free MPSC swap
 /// behind this same boundary is a later, loom-gated change that needs no
-/// DREAM-side `unsafe`. `InboxEntry` is `Send` (its `Term` is a tagged `u64`;
-/// heap-independence across the thread hop is the caller's off-heap-detach
-/// discipline -- identical to the cross-sched `Send` contract), so the buffer is
-/// `Send + Sync` with no wrapper.
+/// DREAM-side `unsafe`. The staging buffer is `Send + Sync` because every
+/// staged term is represented by [`dreamvm_term::OffHeapTerm`]; the consumer
+/// materializes raw process-local terms only after taking ownership on its
+/// scheduler thread.
 ///
 /// Producers MUST off-heap-detach any heap-carried term BEFORE staging it (the
 /// same contract `ProcessTable`'s cross-sched send already honours), so the
@@ -248,8 +539,8 @@ impl InboxProducer {
     pub fn stage_message_token(&self, term: Term, token: MsgToken, priority: bool) {
         let mut guard = self.staged.lock().expect("inbox producer poisoned");
         guard.push(StagedEntry::Message {
-            term,
-            token,
+            term: dreamvm_term::OffHeapTerm::detach(&term),
+            token: StagedMsgToken::detach(token),
             priority,
         });
         // Published under the lock so a lock-free `take_staged` reader that
@@ -263,7 +554,7 @@ impl InboxProducer {
     /// at fold time, so it is identical to a directly-pushed signal.
     pub fn stage_signal(&self, signal: Signal) {
         let mut guard = self.staged.lock().expect("inbox producer poisoned");
-        guard.push(StagedEntry::Signal(Box::new(signal)));
+        guard.push(StagedEntry::Signal(Box::new(StagedSignal::detach(signal))));
         self.staged_len.store(guard.len(), Ordering::Release);
     }
 
@@ -451,13 +742,13 @@ impl Inbox {
                 term,
                 token,
                 priority: false,
-            } => self.push_message(term, token),
+            } => self.push_message(term.into_term(), token.into_token()),
             StagedEntry::Message {
                 term,
                 token,
                 priority: true,
-            } => self.push_priority_message(term, token),
-            StagedEntry::Signal(signal) => self.push_signal(*signal),
+            } => self.push_priority_message(term.into_term(), token.into_token()),
+            StagedEntry::Signal(signal) => self.push_signal((*signal).into_signal()),
         }
     }
 
@@ -487,13 +778,13 @@ impl Inbox {
                     term,
                     token,
                     priority: false,
-                } => self.push_message(term, token),
+                } => self.push_message(term.into_term(), token.into_token()),
                 StagedEntry::Message {
                     term,
                     token,
                     priority: true,
-                } => self.push_priority_message(term, token),
-                StagedEntry::Signal(signal) => self.push_signal(*signal),
+                } => self.push_priority_message(term.into_term(), token.into_token()),
+                StagedEntry::Signal(signal) => self.push_signal((*signal).into_signal()),
             }
         }
     }

@@ -1548,8 +1548,10 @@ fn expand_beam_module(
                     #(#async_arg_decls,)*
                     __timeout: ::core::time::Duration,
                 ) -> ::core::result::Result<#ok_ty, dreamvm_nif::ImportError> {
-                    let __args: ::std::vec::Vec<dreamvm_nif::__private::Term> =
-                        ::std::vec![ #(#async_arg_encodes),* ];
+                    let __args: ::std::vec::Vec<dreamvm_nif::OwnedTerm> =
+                        ::std::vec![ #(
+                            dreamvm_nif::OwnedTerm::from_raw(&#async_arg_encodes)
+                        ),* ];
                     dreamvm_nif::imports::invoke_and_decode_async(
                         host,
                         &#reg_name,

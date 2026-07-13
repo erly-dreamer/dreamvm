@@ -108,11 +108,11 @@ fn driver_outer_head(
     });
     instrs.push(Instruction::Label { n: 6 }); // head entry
     instrs.push(Instruction::Move {
-        src: Operand::Literal(Term::int(3)),
+        src: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::int(3))),
         dst: Register::X(0),
     });
     instrs.push(Instruction::Move {
-        src: Operand::Literal(Term::int(4)),
+        src: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::int(4))),
         dst: Register::X(1),
     });
     for _ in 0..head_ops {

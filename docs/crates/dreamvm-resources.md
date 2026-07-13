@@ -111,7 +111,7 @@ becomes a priority.
   `CrossSchedSignal::CheckProcessCode { target, requester, req_ref,
   module }` (the N>1 envelope for the O4d fan-out, dormant at N=1) and
   `IntrospectReply` (the on-scheduler-thread reply cell, an
-  `Arc<Mutex<Option<Term>>>` the trapped requester's future polls and the
+  `Arc<Mutex<Option<OffHeapTerm>>>` the trapped requester's future polls and the
   target's serve point fills -- a hand-rolled cell, not tokio oneshot, to stay
   loom-buildable). Loom-checked by `tests/loom_introspect_reply.rs` (no-loss +
   exactly-once on the reply cell). See

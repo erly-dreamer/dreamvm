@@ -443,7 +443,14 @@ impl CodeServer {
         // Tier-0 interception announcement: if a NIF-backed package DREAM
         // substitutes native kernels for is committing here, say so loudly
         // (once) and check the loaded version against verified_against.
-        self.note_nif_interception(name.as_str(), module.metadata.attributes.as_ref());
+        self.note_nif_interception(
+            name.as_str(),
+            module
+                .metadata
+                .attributes
+                .as_ref()
+                .map(|attributes| attributes.as_term()),
+        );
         let entry = self
             .modules
             .entry(name.clone())

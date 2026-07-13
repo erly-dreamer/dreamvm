@@ -12,7 +12,7 @@ struct Point {
     y: i64,
 }
 
-fn assert_send<T: Send>() {}
+fn assert_send_sync<T: Send + Sync>() {}
 
 struct OwnedOnly(String);
 
@@ -44,7 +44,7 @@ struct NestedOwnedValues {
 
 #[test]
 fn owned_term_round_trips_through_the_public_codec() {
-    assert_send::<OwnedTerm>();
+    assert_send_sync::<OwnedTerm>();
 
     let term = OwnedTerm::encode(&Point { x: 4, y: 9 });
     assert_eq!(term.decode::<Point>(), Ok(Point { x: 4, y: 9 }));

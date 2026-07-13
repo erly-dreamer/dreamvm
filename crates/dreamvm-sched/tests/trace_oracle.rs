@@ -322,7 +322,7 @@ fn run_matchspec(ms_term: Term) -> Vec<String> {
                 function: "classify".to_string(),
                 arity: 1,
             },
-            MatchSpecValue::MatchSpec(ms_term),
+            MatchSpecValue::MatchSpec(dreamvm_term::OffHeapTerm::detach(&ms_term)),
         );
         vm.sessions_with_patterns
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

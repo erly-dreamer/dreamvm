@@ -70,7 +70,7 @@ impl IoSink for BoxedSink {
 pub struct SupervisedIoHost {
     /// The inbound bridge to the drive task: each mailbox message (an
     /// `{io_request, ...}` term) is forwarded here.
-    inbound_tx: UnboundedSender<DreamTerm>,
+    inbound_tx: UnboundedSender<dreamvm_term::OffHeapTerm>,
 }
 
 /// The receiver half of the inbound bridge, returned by
@@ -80,7 +80,7 @@ pub struct SupervisedIoHost {
 /// [`SupervisedIoHost`] into the process table) so the drive task can be
 /// launched once the supervisor pid is known.
 pub struct IoHostInbound {
-    rx: UnboundedReceiver<DreamTerm>,
+    rx: UnboundedReceiver<dreamvm_term::OffHeapTerm>,
 }
 
 impl SupervisedIoHost {
@@ -93,7 +93,7 @@ impl SupervisedIoHost {
     /// the drive task.
     #[must_use]
     pub fn new() -> (Self, IoHostInbound) {
-        let (inbound_tx, rx) = unbounded_channel::<DreamTerm>();
+        let (inbound_tx, rx) = unbounded_channel::<dreamvm_term::OffHeapTerm>();
         (Self { inbound_tx }, IoHostInbound { rx })
     }
 
@@ -172,7 +172,9 @@ impl dreamvm_rust_process::RustProcess for SupervisedIoHost {
     /// down), so the message is dropped. Returns no inline replies: the reply
     /// path is the `HostOp::Send` channel, not a `handle_message` return.
     fn handle_message(&mut self, msg: DreamTerm) -> Vec<DreamTerm> {
-        let _ = self.inbound_tx.send(msg);
+        let _ = self
+            .inbound_tx
+            .send(dreamvm_term::OffHeapTerm::detach(&msg));
         Vec::new()
     }
 }
@@ -223,7 +225,7 @@ pub fn install_io_host(sched: &mut Scheduler, runtime: &Handle) -> ErlPid {
 /// the host's own `register("group_leader", _)` (the duplicate registration
 /// that loses to the supervisor's earlier one -- see the module doc).
 async fn drive(
-    mut inbound_rx: UnboundedReceiver<DreamTerm>,
+    mut inbound_rx: UnboundedReceiver<dreamvm_term::OffHeapTerm>,
     host_op_tx: HostOpSender,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
@@ -244,7 +246,7 @@ async fn drive(
     while let Some(dream_term) = inbound_rx.recv().await {
         // Convert the DREAM mailbox term to erly's etf::Term. A term that does
         // not convert is dropped (a non-io_request info message gets no reply).
-        let Ok(etf_term) = dream_to_etf(&dream_term, &atom_table) else {
+        let Ok(etf_term) = dream_to_etf(dream_term.as_term(), &atom_table) else {
             continue;
         };
 

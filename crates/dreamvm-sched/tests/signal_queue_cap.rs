@@ -65,7 +65,9 @@ fn receive_any_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
         },
         Instruction::RemoveMessage,
         Instruction::Move {
-            src: Operand::Literal(Term::atom_indexed(ok_idx.clone())),
+            src: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::atom_indexed(
+                ok_idx.clone(),
+            ))),
             dst: Register::X(0),
         },
         Instruction::Return,

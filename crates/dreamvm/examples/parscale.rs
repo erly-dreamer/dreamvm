@@ -69,7 +69,7 @@ fn countdown_module(
         // if NOT (0 < X0) jump to done (Label 2)
         Instruction::IsLt {
             fail: Label(2),
-            a: Operand::Literal(Term::int(0)),
+            a: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::int(0))),
             b: Operand::Register(Register::X(0)),
         },
         // X0 = X0 - 1
@@ -78,7 +78,7 @@ fn countdown_module(
             live: 1,
             bif: minus,
             a: Operand::Register(Register::X(0)),
-            b: Operand::Literal(Term::int(1)),
+            b: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::int(1))),
             dst: Register::X(0),
         },
         // self-tail call: one LOCAL CALL per iteration (exercises the trace gate)

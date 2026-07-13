@@ -167,12 +167,13 @@ impl AckLatch {
 /// satisfy the `RustProcess: Sync` bound (the send is a low-frequency mailbox
 /// forward, not a hot path).
 enum TaskBridge {
-    Async(UnboundedSender<Term>),
-    Thread(Mutex<StdSender<Term>>),
+    Async(UnboundedSender<OffHeapTerm>),
+    Thread(Mutex<StdSender<OffHeapTerm>>),
 }
 
 impl RustProcess for TaskBridge {
     fn handle_message(&mut self, msg: Term) -> Vec<Term> {
+        let msg = OffHeapTerm::detach(&msg);
         // A send failure means the task/thread already ended; drop the message
         // (the same fail-quiet the gen_server bridge uses).
         match self {
@@ -229,7 +230,7 @@ fn send_from_process_home(
         .send(HostOp::Send {
             from: from.clone(),
             dest,
-            msg: encode_owned_to_term(msg),
+            msg: OffHeapTerm::detach(&encode_owned_to_term(msg)),
         })
         .map_err(|_| ProcessEffectError::RuntimeStopped)
 }
@@ -246,7 +247,7 @@ fn send_from_process_home(
 /// [`ReplyTo::reply_via`](dreamvm_messaging::ReplyTo::reply_via) and a `Node`.
 pub struct AsyncCtx {
     pid: ErlPid,
-    inbound: UnboundedReceiver<Term>,
+    inbound: UnboundedReceiver<OffHeapTerm>,
     ack: AckLatch,
     host_op_tx: HostOpSender,
 }
@@ -302,7 +303,7 @@ impl AsyncCtx {
         msg: impl Encode,
         wrapped: bool,
     ) -> Result<ErlRef, ProcessEffectError> {
-        let dest = timer_dest_to_term(&self.pid, dest)?;
+        let dest = OffHeapTerm::detach(&timer_dest_to_term(&self.pid, dest)?);
         let reference = fresh_process_ref(self.pid.node());
         let (ack, rx) = ProcessEffectAck::channel();
         self.host_op_tx
@@ -310,7 +311,7 @@ impl AsyncCtx {
                 ref_: reference.clone(),
                 dest,
                 after_ms: duration_ms(delay),
-                msg: encode_owned_to_term(msg),
+                msg: OffHeapTerm::detach(&encode_owned_to_term(msg)),
                 wrapped,
                 ack: Some(ack),
             })
@@ -458,7 +459,7 @@ impl AsyncCtx {
     pub async fn recv<T: Decode>(&mut self) -> Option<Delivery<T>> {
         self.ack.fire(InitAck::Ready);
         let raw = self.inbound.recv().await?;
-        Some(classify::<T>(OffHeapTerm::detach(&raw)))
+        Some(classify::<T>(raw))
     }
 }
 
@@ -495,7 +496,7 @@ impl std::error::Error for RecvTimeout {}
 /// [`ReplyTo::reply_via`](dreamvm_messaging::ReplyTo::reply_via) and a `Node`.
 pub struct ThreadCtx {
     pid: ErlPid,
-    inbound: StdReceiver<Term>,
+    inbound: StdReceiver<OffHeapTerm>,
     ack: AckLatch,
     host_op_tx: HostOpSender,
 }
@@ -556,9 +557,9 @@ impl ThreadCtx {
         self.host_op_tx
             .send(HostOp::ArmNativeTimer {
                 ref_: reference.clone(),
-                dest,
+                dest: OffHeapTerm::detach(&dest),
                 after_ms: duration_ms(delay),
-                msg: encode_owned_to_term(msg),
+                msg: OffHeapTerm::detach(&encode_owned_to_term(msg)),
                 wrapped,
                 ack: Some(ack),
             })
@@ -710,7 +711,7 @@ impl ThreadCtx {
     pub fn recv<T: Decode>(&mut self) -> Option<Delivery<T>> {
         self.ack.fire(InitAck::Ready);
         let raw = self.inbound.recv().ok()?;
-        Some(classify::<T>(OffHeapTerm::detach(&raw)))
+        Some(classify::<T>(raw))
     }
 
     /// Block for at most `timeout` for the next message (the thread-tier
@@ -723,7 +724,7 @@ impl ThreadCtx {
     ) -> Result<Delivery<T>, RecvTimeout> {
         self.ack.fire(InitAck::Ready);
         match self.inbound.recv_timeout(timeout) {
-            Ok(raw) => Ok(classify::<T>(OffHeapTerm::detach(&raw))),
+            Ok(raw) => Ok(classify::<T>(raw)),
             Err(RecvTimeoutError::Timeout) => Err(RecvTimeout::Timeout),
             Err(RecvTimeoutError::Disconnected) => Err(RecvTimeout::Closed),
         }
@@ -775,7 +776,7 @@ fn finalize(
             // Pre-ack -> InitFailed to the spawner (no-op if already acked, i.e.
             // a post-ack fault, which instead reaches peers via the exit below).
             latch.fire(InitAck::Failed(reason.clone()));
-            Some(reason.into_raw())
+            Some(OffHeapTerm::detach(&reason.into_raw()))
         }
     };
     let _ = host_op_tx.send(HostOp::TerminateLocal {
@@ -784,10 +785,8 @@ fn finalize(
     });
 }
 
-/// Drive an async-tier body to completion inside its own tokio task, catching a
-/// panic (a `JoinError`) so it becomes the `{rust_panic, Msg}` exit rather than
-/// aborting a worker (the tier's own catch, since `resume_completed_traps` has
-/// none). Runtime-shutdown cancellation is quiet.
+/// Drive an async-tier body to completion, catching a panic so it becomes the
+/// `{rust_panic, Msg}` exit rather than aborting a runtime worker.
 async fn drive_async(
     fut: Pin<Box<dyn Future<Output = Result<(), ExitReason>> + Send>>,
     latch: AckLatch,
@@ -795,8 +794,8 @@ async fn drive_async(
     pid: ErlPid,
     service: String,
 ) {
-    let inner = tokio::spawn(fut);
-    match inner.await {
+    use futures_util::FutureExt as _;
+    match AssertUnwindSafe(fut).catch_unwind().await {
         Ok(Ok(())) => finalize(Ok(()), &latch, &host_op_tx, &pid, &service),
         Ok(Err(reason)) => finalize(
             Err(TaskFault::Exit(reason)),
@@ -805,10 +804,9 @@ async fn drive_async(
             &pid,
             &service,
         ),
-        Err(join_err) if join_err.is_panic() => {
+        Err(payload) => {
             let msg =
-                dreamvm_resources::truncate_panic_message(&payload_string(join_err.into_panic()))
-                    .to_owned();
+                dreamvm_resources::truncate_panic_message(&payload_string(payload)).to_owned();
             finalize(
                 Err(TaskFault::Panic(msg)),
                 &latch,
@@ -817,9 +815,6 @@ async fn drive_async(
                 &service,
             );
         }
-        // Cancelled (runtime shutdown): not a fault. The pid teardown rides the
-        // scheduler shutdown.
-        Err(_cancelled) => {}
     }
 }
 
@@ -1146,7 +1141,7 @@ pub(crate) fn async_spawn_factory(
 ) -> SpawnChildFactory {
     Box::new(
         move |sched: &mut Scheduler| -> Result<ErlPid, ChildSpawnError> {
-            let (inbound_tx, inbound_rx) = unbounded_channel::<Term>();
+            let (inbound_tx, inbound_rx) = unbounded_channel::<OffHeapTerm>();
             let (pid, host_op_tx) = install_tier_bridge(
                 sched,
                 TaskBridge::Async(inbound_tx),
@@ -1224,7 +1219,7 @@ pub(crate) fn thread_spawn_factory(
 ) -> SpawnChildFactory {
     Box::new(
         move |sched: &mut Scheduler| -> Result<ErlPid, ChildSpawnError> {
-            let (inbound_tx, inbound_rx) = std::sync::mpsc::channel::<Term>();
+            let (inbound_tx, inbound_rx) = std::sync::mpsc::channel::<OffHeapTerm>();
             let (pid, host_op_tx) = install_tier_bridge(
                 sched,
                 TaskBridge::Thread(Mutex::new(inbound_tx)),

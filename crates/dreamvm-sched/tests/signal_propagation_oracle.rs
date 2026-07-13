@@ -81,7 +81,9 @@ fn recv_any_module(atom_table: &AtomTable, mod_suffix: &str) -> (DreamModule, At
         },
         Instruction::RemoveMessage,
         Instruction::Move {
-            src: Operand::Literal(Term::atom_indexed(ok_idx)),
+            src: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::atom_indexed(
+                ok_idx,
+            ))),
             dst: Register::X(0),
         },
         Instruction::Return,
@@ -799,7 +801,9 @@ fn return_ok_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::Move {
-            src: Operand::Literal(Term::atom_indexed(ok_idx)),
+            src: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::atom_indexed(
+                ok_idx,
+            ))),
             dst: Register::X(0),
         },
         Instruction::Return,

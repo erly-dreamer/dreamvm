@@ -186,17 +186,17 @@ pub struct SupervisedChildSpec {
 /// [`Self::handle_message`], which forwards each to the drive task. On exit
 /// `Drop` closes the inbound channel and the drive loop ends.
 pub struct SupervisedSupervisor {
-    inbound_tx: UnboundedSender<DreamTerm>,
+    inbound_tx: UnboundedSender<dreamvm_term::OffHeapTerm>,
 }
 
 /// The receiver half of the inbound bridge, handed to the drive task.
 struct SupervisorInbound {
-    rx: UnboundedReceiver<DreamTerm>,
+    rx: UnboundedReceiver<dreamvm_term::OffHeapTerm>,
 }
 
 impl SupervisedSupervisor {
     fn new() -> (Self, SupervisorInbound) {
-        let (inbound_tx, rx) = unbounded_channel::<DreamTerm>();
+        let (inbound_tx, rx) = unbounded_channel::<dreamvm_term::OffHeapTerm>();
         (Self { inbound_tx }, SupervisorInbound { rx })
     }
 }
@@ -209,7 +209,9 @@ impl Drop for SupervisedSupervisor {
 
 impl RustProcess for SupervisedSupervisor {
     fn handle_message(&mut self, msg: DreamTerm) -> Vec<DreamTerm> {
-        let _ = self.inbound_tx.send(msg);
+        let _ = self
+            .inbound_tx
+            .send(dreamvm_term::OffHeapTerm::detach(&msg));
         Vec::new()
     }
 }
@@ -517,11 +519,22 @@ fn terminate_process_via_scheduler_blocking(
     pid: ErlPid,
     reason: ExitReason,
 ) -> Result<(), ChildSpawnError> {
+    let reason = match reason {
+        ExitReason::Normal => None,
+        ExitReason::Kill => Some((true, None)),
+        ExitReason::Abnormal(term) => Some((false, Some(dreamvm_term::OffHeapTerm::detach(&term)))),
+    };
     let (reply_tx, reply_rx) = std::sync::mpsc::channel();
     let request_pid = pid.clone();
     spawn_child_tx
         .send(SpawnChildRequest {
             factory: Box::new(move |sched| {
+                let reason = match reason {
+                    None => ExitReason::Normal,
+                    Some((true, _)) => ExitReason::Kill,
+                    Some((false, Some(term))) => ExitReason::Abnormal(term.into_term()),
+                    Some((false, None)) => unreachable!("abnormal exit carries a reason"),
+                };
                 sched.process_table_mut().exit_process(&request_pid, reason);
                 Ok(request_pid)
             }),
@@ -699,7 +712,7 @@ impl TreeExitMode {
 fn stop_supervisor(host_op_tx: &HostOpSender, supervisor_pid: &ErlPid, mode: TreeExitMode) {
     let _ = host_op_tx.send(HostOp::TerminateLocal {
         pid: supervisor_pid.clone(),
-        reason: Some(mode.final_reason()),
+        reason: Some(dreamvm_term::OffHeapTerm::detach(&mode.final_reason())),
     });
 }
 
@@ -717,7 +730,7 @@ fn exit_atom(name: &'static str) -> DreamTerm {
 /// controlled-exit route provides the same no-orphan boundary explicitly.
 async fn terminate_surviving_children(
     sup: &SupervisorHost<HostMailbox>,
-    inbound_rx: &mut UnboundedReceiver<DreamTerm>,
+    inbound_rx: &mut UnboundedReceiver<dreamvm_term::OffHeapTerm>,
     nested_exit_rx: &mut UnboundedReceiver<EtfTerm>,
     tx: &mut DreamSubstrateTx,
     atom_table: &AtomTable,
@@ -757,7 +770,7 @@ async fn terminate_surviving_children(
         // kill can interrupt an in-progress graceful nested shutdown.
         loop {
             enum WaitInput {
-                Mailbox(Option<DreamTerm>),
+                Mailbox(Option<dreamvm_term::OffHeapTerm>),
                 NestedExit(EtfTerm),
                 Timeout,
             }
@@ -802,7 +815,7 @@ async fn terminate_surviving_children(
                 WaitInput::Mailbox(Some(term)) => term,
                 WaitInput::Mailbox(None) => return mode,
             };
-            let Ok(etf) = dream_to_etf(&dream_term, atom_table) else {
+            let Ok(etf) = dream_to_etf(dream_term.as_term(), atom_table) else {
                 continue;
             };
             let Some(SubstrateEvent::MonitorDown { target, .. }) = decode_supervisor_event(&etf)
@@ -856,7 +869,7 @@ fn decode_supervisor_event(etf: &EtfTerm) -> Option<SubstrateEvent> {
 /// core's `handle_event` + the spawn-seam (re)start drain.
 #[allow(clippy::too_many_arguments)]
 async fn drive(
-    mut inbound_rx: UnboundedReceiver<DreamTerm>,
+    mut inbound_rx: UnboundedReceiver<dreamvm_term::OffHeapTerm>,
     host_op_tx: HostOpSender,
     spawn_child_tx: StdSender<SpawnChildRequest>,
     pid_gen: Arc<PidGenerator>,
@@ -941,7 +954,7 @@ async fn drive(
     let mut shutdown_deadline = None;
     loop {
         enum DriveInput {
-            Mailbox(Option<DreamTerm>),
+            Mailbox(Option<dreamvm_term::OffHeapTerm>),
             NestedExit(EtfTerm),
             Timeout,
         }
@@ -1002,7 +1015,7 @@ async fn drive(
             DriveInput::Mailbox(Some(term)) => term,
             DriveInput::Mailbox(None) => return,
         };
-        let Ok(etf) = dream_to_etf(&dream_term, &atom_table) else {
+        let Ok(etf) = dream_to_etf(dream_term.as_term(), &atom_table) else {
             continue;
         };
         let Some(event) = decode_supervisor_event(&etf) else {

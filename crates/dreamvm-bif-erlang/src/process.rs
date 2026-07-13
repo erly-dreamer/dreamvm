@@ -3135,7 +3135,7 @@ pub fn do_exit_2(
                 target_node: target.node().as_str().to_string(),
                 from: caller.inner().clone(),
                 to: dreamvm_process::DistExitTarget::Pid(target.clone()),
-                reason: reason_term,
+                reason: dreamvm_term::OffHeapTerm::detach(&reason_term),
                 // A plain remote-pid `exit/2` is never delivered priority (OTP
                 // reads the prio bit only for the alias-exit / link-exit
                 // branches); a priority alias exit takes the alias path in
@@ -3207,7 +3207,7 @@ pub fn do_exit_2(
         && table.try_route_cross_sched(CrossSchedSignal::Exit {
             target: Pid::new(target.clone()),
             from: caller.clone(),
-            reason: reason_term.copy_into(&mut Arena::off_heap()),
+            reason: dreamvm_term::OffHeapTerm::detach(&reason_term),
             // exit/2 is a direct exit signal, not link propagation.
             link_exit: false,
             // EEP-76: carry the priority-alias flag to the sibling scheduler so
@@ -3335,7 +3335,7 @@ fn route_exit_to_alias(
             target_node: alias.node().as_str().to_string(),
             from: caller.inner().clone(),
             to: dreamvm_process::DistExitTarget::Alias(alias.clone()),
-            reason,
+            reason: dreamvm_term::OffHeapTerm::detach(&reason),
             priority,
         });
     Ok(cached_atom!("true"))
@@ -3551,7 +3551,9 @@ pub(crate) fn monitor_setup(
     // (detached by `bif_monitor_3`), so storing it here shares no collectable
     // arena with the monitoring process.
     if let Some(tag_off) = tag {
-        table.monitor_tags.insert(mref.clone(), tag_off);
+        table
+            .monitor_tags
+            .insert(mref.clone(), dreamvm_term::OffHeapTerm::detach(&tag_off));
     }
 
     // `monitor_name` is `Some(Name)` when the monitor is created by a
@@ -8007,13 +8009,8 @@ fn bif_erts_internal_dist_spawn_request_4(
         || monitor_tag.is_some()
         || !matches!(reply_tag.view(), ReprView::Atom(a) if a.atom().as_str() == "spawn_reply")
     {
-        let reply_tag_off = reply_tag.copy_into(&mut Arena::off_heap());
-        reply_tag_off.debug_assert_off_heap("dist_spawn_request reply_tag");
-        let monitor_tag_off = monitor_tag.map(|t| {
-            let off = t.copy_into(&mut Arena::off_heap());
-            off.debug_assert_off_heap("dist_spawn_request monitor tag");
-            off
-        });
+        let reply_tag_off = dreamvm_term::OffHeapTerm::detach(&reply_tag);
+        let monitor_tag_off = monitor_tag.as_ref().map(dreamvm_term::OffHeapTerm::detach);
         table.dist_spawn_reply_state.insert(
             request_ref.clone(),
             dreamvm_process::DistSpawnReplyState {
@@ -8036,7 +8033,7 @@ fn bif_erts_internal_dist_spawn_request_4(
             module: module_atom,
             function: function_atom,
             arity,
-            args,
+            args: dreamvm_term::OffHeapTerm::detach(&args),
             request_ref: request_ref.clone(),
             link: has_link,
             monitor: has_monitor,
@@ -8402,8 +8399,7 @@ fn bif_erts_internal_spawn_request_4(
         // off-heap (retained until the monitor fires/demonitors -- the same
         // discipline as `erlang:monitor/3`'s tag).
         if let Some(tag) = monitor_tag {
-            let tag_off = tag.copy_into(&mut Arena::off_heap());
-            tag_off.debug_assert_off_heap("erts_internal:spawn_request/4 monitor tag");
+            let tag_off = dreamvm_term::OffHeapTerm::detach(&tag);
             table.monitor_tags.insert(request_ref, tag_off);
         }
     }
@@ -8540,9 +8536,9 @@ fn record_sibling_suspend(caller: &Pid, table: &mut ProcessTable, target: &ErlPi
 fn register_sibling_ack_slot(
     caller: &Pid,
     table: &mut ProcessTable,
-) -> Option<(Ref, Arc<Mutex<Option<Term>>>)> {
+) -> Option<(Ref, Arc<Mutex<Option<dreamvm_term::OffHeapTerm>>>)> {
     let req_ref = Ref::new(fresh_ref());
-    let slot: Arc<Mutex<Option<Term>>> = Arc::new(Mutex::new(None));
+    let slot: Arc<Mutex<Option<dreamvm_term::OffHeapTerm>>> = Arc::new(Mutex::new(None));
     let proc = table.get_mut(caller.inner())?;
     proc.rare_mut()
         .introspect_reply_waiters
@@ -8562,13 +8558,16 @@ fn deregister_sibling_ack_slot(caller: &Pid, table: &mut ProcessTable, req_ref: 
 /// Build the trap future that resolves when the owner's `IntrospectReply` fills
 /// `slot`. Polled each `resume_completed_traps` pass; the ack term is mapped
 /// through [`map_sibling_ack`] per `kind`.
-fn sibling_ack_trap(slot: Arc<Mutex<Option<Term>>>, kind: SiblingAckKind) -> NativeOutcome {
+fn sibling_ack_trap(
+    slot: Arc<Mutex<Option<dreamvm_term::OffHeapTerm>>>,
+    kind: SiblingAckKind,
+) -> NativeOutcome {
     let fut: std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>,
     > = Box::pin(async move {
         std::future::poll_fn(move |_cx| {
             match slot.lock().expect("sibling ack slot poisoned").take() {
-                Some(ack) => std::task::Poll::Ready(map_sibling_ack(&ack, kind)),
+                Some(ack) => std::task::Poll::Ready(map_sibling_ack(ack.as_term(), kind)),
                 None => std::task::Poll::Pending,
             }
         })
@@ -8989,6 +8988,7 @@ fn deliver_immediate_down_term(
     let tag = table
         .monitor_tags
         .remove(mref)
+        .map(dreamvm_term::OffHeapTerm::into_term)
         .unwrap_or_else(|| cached_atom!("DOWN"));
     if let Some(caller_proc) = table.get_mut(&caller_erl) {
         let reason_atom =
@@ -12780,7 +12780,7 @@ mod tests {
         pt.dist_spawn_reply_state.insert(
             r.clone(),
             dreamvm_process::DistSpawnReplyState {
-                reply_tag: cached_atom!("spawn_reply"),
+                reply_tag: dreamvm_term::OffHeapTerm::detach(&cached_atom!("spawn_reply")),
                 no_smsg: true,
                 no_emsg: false,
                 monitor: true,

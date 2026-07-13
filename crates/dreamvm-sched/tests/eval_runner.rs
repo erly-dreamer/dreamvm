@@ -99,8 +99,11 @@ fn atom(name: &str) -> Atom {
 
 /// Build a `CompletionSender` that forwards the eval reply term down a one-shot,
 /// the shape a real `Node` uses to bridge the channel alias to an off-VM caller.
-fn reply_channel() -> (CompletionSender, oneshot::Receiver<Term>) {
-    let (tx, rx) = oneshot::channel::<Term>();
+fn reply_channel() -> (
+    CompletionSender,
+    oneshot::Receiver<dreamvm_term::OffHeapTerm>,
+) {
+    let (tx, rx) = oneshot::channel::<dreamvm_term::OffHeapTerm>();
     let sender = CompletionSender::new(move |term| {
         let _ = tx.send(term);
     });
@@ -108,11 +111,14 @@ fn reply_channel() -> (CompletionSender, oneshot::Receiver<Term>) {
 }
 
 /// Pump the scheduler until the eval reply arrives on `rx`.
-fn pump_until_term(sched: &mut Scheduler, mut rx: oneshot::Receiver<Term>) -> Term {
+fn pump_until_term(
+    sched: &mut Scheduler,
+    mut rx: oneshot::Receiver<dreamvm_term::OffHeapTerm>,
+) -> Term {
     for _ in 0..10_000 {
         let _ = sched.run_one();
         match rx.try_recv() {
-            Ok(term) => return term,
+            Ok(term) => return term.into_term(),
             Err(oneshot::error::TryRecvError::Empty) => continue,
             Err(oneshot::error::TryRecvError::Closed) => {
                 panic!("eval reply channel closed with no value")
@@ -129,7 +135,15 @@ fn eval(sched: &mut Scheduler, function: &str, args: Vec<Term>) -> Term {
     let alias = handle.mint_alias();
     let (sender, rx) = reply_channel();
     handle
-        .try_request(alias, sender, atom("eval_probe"), atom(function), args)
+        .try_request(
+            alias,
+            sender,
+            atom("eval_probe"),
+            atom(function),
+            args.into_iter()
+                .map(|term| dreamvm_term::OffHeapTerm::detach(&term))
+                .collect(),
+        )
         .expect("eval queued");
     pump_until_term(sched, rx)
 }
@@ -334,7 +348,10 @@ fn cancel_racing_ahead_of_the_eval_drain_drops_silently() {
             sender,
             atom("eval_probe"),
             atom("add"),
-            vec![Term::int(1), Term::int(2)],
+            vec![
+                dreamvm_term::OffHeapTerm::detach(&Term::int(1)),
+                dreamvm_term::OffHeapTerm::detach(&Term::int(2)),
+            ],
         )
         .expect("eval queued");
     handle.try_cancel(alias);

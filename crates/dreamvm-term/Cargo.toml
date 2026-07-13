@@ -71,7 +71,10 @@ harness = false
 # The crate keeps `unsafe` denied except in its audited representation and
 # allocation kernels and the lifetime-bound `Arena::for_region` constructor.
 # Cargo does not allow inheriting the workspace lint table and overriding one
-# entry, so this table mirrors `[workspace.lints.rust]`.
+# entry, so this table mirrors `[workspace.lints.rust]`. The audited
+# `OffHeapTerm` Send/Sync certification restores transferability after raw
+# `Term` becomes process-local; its private detached-storage invariant is the
+# safety boundary.
 [lints.rust]
 unsafe_code = "deny"
 missing_docs = "warn"

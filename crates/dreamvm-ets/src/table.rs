@@ -507,7 +507,7 @@ pub(crate) enum TableBackend {
     /// differ run-to-run on DREAM while staying stable on C BEAM). A fixed seed
     /// removes that nondeterminism without paying for a full db_hash port; tests
     /// that need a portable order across the two VMs still sort.
-    Hash(RwLock<HashMap<Term, Vec<Stored>, DetHasher>>),
+    Hash(RwLock<HashMap<OffHeapTerm, Vec<Stored>, DetHasher>>),
     /// `set` / `bag` / `duplicate_bag` backed by a fixed array of shards, each
     /// its own `RwLock<HashMap>`. Selected at `ets:new/2` time ONLY when the
     /// table is `set`/`bag`/`duplicate_bag` AND `{read_concurrency, true}` is
@@ -580,7 +580,7 @@ pub(crate) struct Shards {
 }
 
 /// The per-shard `HashMap` value type alias (kept short for readability).
-type ShardMap = HashMap<Term, Vec<Stored>, DetHasher>;
+type ShardMap = HashMap<OffHeapTerm, Vec<Stored>, DetHasher>;
 
 impl Shards {
     /// Shard count. A power of two so `idx` is a cheap bitmask. 16 keeps the
@@ -625,7 +625,7 @@ impl Shards {
         for shard in self.shards.iter() {
             let g = shard.read().unwrap();
             if let Some(k) = g.keys().next() {
-                return Some(k.clone());
+                return Some(k.as_term().clone());
             }
         }
         None
@@ -643,9 +643,9 @@ impl Shards {
             let g = self.shards[idx].read().unwrap();
             for k in g.keys() {
                 if found {
-                    return Some(k.clone());
+                    return Some(k.as_term().clone());
                 }
-                if k == key {
+                if k.as_term() == key {
                     found = true;
                 }
             }
@@ -659,7 +659,7 @@ impl Shards {
         for shard in self.shards[idx + 1..].iter() {
             let g = shard.read().unwrap();
             if let Some(k) = g.keys().next() {
-                return Some(k.clone());
+                return Some(k.as_term().clone());
             }
         }
         None
@@ -989,7 +989,17 @@ impl<'a> BTreeMapsView<'a> {
 /// OTP source: `erts/emulator/beam/erl_db_tree.c::cmp_key_eq` (line 758:
 /// `is_same(key, obj_key) || CMP(key, obj_key) == 0`) and `cmp_key`.
 #[derive(Clone, Debug)]
-pub(crate) struct OrderedKey(pub(crate) Term);
+pub(crate) struct OrderedKey(pub(crate) OffHeapTerm);
+
+impl OrderedKey {
+    fn detach(term: &Term) -> Self {
+        Self(OffHeapTerm::detach(term))
+    }
+
+    fn as_term(&self) -> &Term {
+        self.0.as_term()
+    }
+}
 
 impl PartialEq for OrderedKey {
     fn eq(&self, other: &Self) -> bool {
@@ -1011,10 +1021,10 @@ impl Ord for OrderedKey {
         // to `Equal`. `cmp_equiv_eq` is OTP `==`; for numeric pairs it returns
         // true exactly when `Term::cmp` would otherwise apply the Int<Float
         // tie-break. Every other pair defers to the BEAM total term order.
-        if self.0.cmp_equiv_eq(&other.0) {
+        if self.as_term().cmp_equiv_eq(other.as_term()) {
             std::cmp::Ordering::Equal
         } else {
-            self.0.cmp(&other.0)
+            self.as_term().cmp(other.as_term())
         }
     }
 }
@@ -1069,14 +1079,14 @@ pub struct Table {
     /// `None` only for tables created directly in unit tests (before the
     /// registry mint is available). The registry sets it once, right after
     /// creation, via [`Table::set_tid_ref`].
-    pub(crate) tid_ref: RwLock<Option<Term>>,
+    pub(crate) tid_ref: RwLock<Option<OffHeapTerm>>,
 
     /// The table's creation-name: the `ets:new/2` first arg, recorded for
     /// EVERY table as the `ets:info(T, name)` value (updated by `rename/2`).
     /// This is metadata only -- by-name LOOKUP lives in `EtsRegistry::named`,
     /// populated solely for `named_table` tables. `None` only for the
     /// registry's own unit-test tables that build a `Table` directly.
-    pub(crate) name: RwLock<Option<Term>>,
+    pub(crate) name: RwLock<Option<OffHeapTerm>>,
 
     /// The owning process's canonical PID.
     ///
@@ -1257,7 +1267,7 @@ impl Table {
         Self {
             id,
             tid_ref: RwLock::new(None),
-            name: RwLock::new(name),
+            name: RwLock::new(name.as_ref().map(OffHeapTerm::detach)),
             owner: RwLock::new(owner),
             options: opts,
             access,
@@ -1274,7 +1284,7 @@ impl Table {
     /// Operates on the interior `RwLock` so the registry need not hold any
     /// table-wide lock to set it.
     pub(crate) fn set_tid_ref(&self, r: Term) {
-        *self.tid_ref.write().unwrap() = Some(r);
+        *self.tid_ref.write().unwrap() = Some(OffHeapTerm::detach(&r));
     }
 
     fn record_inserted(&self, count: u64) {
@@ -1389,16 +1399,17 @@ impl Table {
             // (map.insert/entry consume it), so the shard lookup borrows a clone
             // (Term is Arc-backed, so this is a refcount bump).
             let key_for_shard = key.clone();
+            let owned_key = OffHeapTerm::detach(&key);
             let delta = self
                 .storage
                 .with_keyed_hash_write(&key_for_shard, |map| match ttype {
                     TableType::Set => {
                         let existed = map.contains_key(&key);
-                        map.insert(key, vec![stored]);
+                        map.insert(owned_key, vec![stored]);
                         if existed { 0 } else { 1 }
                     }
                     TableType::Bag => {
-                        let entry = map.entry(key).or_default();
+                        let entry = map.entry(owned_key).or_default();
                         // Dedup: do not insert if identical object already present.
                         if entry.contains(&stored) {
                             0
@@ -1408,7 +1419,7 @@ impl Table {
                         }
                     }
                     TableType::DuplicateBag => {
-                        map.entry(key).or_default().push(stored);
+                        map.entry(owned_key).or_default().push(stored);
                         1
                     }
                     TableType::OrderedSet => unreachable!("BTreeMap backend"),
@@ -1427,7 +1438,7 @@ impl Table {
             // Arc-bump clone used for routing while `key` moves into the closure.
             let route_key = key.clone();
             let delta = self.storage.with_keyed_btree_write(&route_key, |map| {
-                let okey = OrderedKey(key);
+                let okey = OrderedKey::detach(&key);
                 let existed = map.remove(&okey).is_some();
                 map.insert(okey, vec![stored]);
                 if existed { 0 } else { 1 }
@@ -1464,7 +1475,7 @@ impl Table {
                 .with_keyed_hash_read(key, |map| map.get(key).map(copy_out).unwrap_or_default())
         } else {
             self.storage.with_keyed_btree_read(key, |map| {
-                map.get(&OrderedKey(key.clone()))
+                map.get(&OrderedKey::detach(key))
                     .map(copy_out)
                     .unwrap_or_default()
             })
@@ -1485,8 +1496,8 @@ impl Table {
             return None;
         }
         let to_ok = |b: Bound<Term>| match b {
-            Bound::Included(t) => Bound::Included(OrderedKey(t)),
-            Bound::Excluded(t) => Bound::Excluded(OrderedKey(t)),
+            Bound::Included(t) => Bound::Included(OrderedKey::detach(&t)),
+            Bound::Excluded(t) => Bound::Excluded(OrderedKey::detach(&t)),
             Bound::Unbounded => Bound::Unbounded,
         };
         let lo = to_ok(lower);
@@ -1532,7 +1543,7 @@ impl Table {
                 .with_keyed_hash_read(key, |map| map.contains_key(key))
         } else {
             self.storage
-                .with_keyed_btree_read(key, |map| map.contains_key(&OrderedKey(key.clone())))
+                .with_keyed_btree_read(key, |map| map.contains_key(&OrderedKey::detach(key)))
         }
     }
 
@@ -1554,7 +1565,7 @@ impl Table {
             })
         } else {
             self.storage.with_keyed_btree_write(key, |map| {
-                map.remove(&OrderedKey(key.clone()))
+                map.remove(&OrderedKey::detach(key))
                     .map(|v| v.len() as i64)
                     .unwrap_or(0)
             })
@@ -1591,7 +1602,7 @@ impl Table {
             })
         } else {
             self.storage.with_keyed_btree_write(&key, |map| {
-                let okey = OrderedKey(key.clone());
+                let okey = OrderedKey::detach(&key);
                 if let Some(entries) = map.get_mut(&okey) {
                     let before = entries.len();
                     entries.retain(|e| e != obj);
@@ -1684,7 +1695,12 @@ impl Table {
     /// OTP source: `erl_db_hash.c::db_first_hash` and `erl_db_tree.c::db_first_tree`.
     pub(crate) fn first(&self) -> Option<Term> {
         match &self.storage {
-            TableBackend::Hash(l) => l.read().unwrap().keys().next().cloned(),
+            TableBackend::Hash(l) => l
+                .read()
+                .unwrap()
+                .keys()
+                .next()
+                .map(|key| key.as_term().clone()),
             TableBackend::ShardedHash(s) => s.first_key(),
             // ordered_set (BTree + ShardedBTree): smallest key per BEAM term
             // order. For ShardedBTree the min is taken across every shard's
@@ -1695,7 +1711,7 @@ impl Table {
                     .iter()
                     .filter_map(|m| m.keys().next())
                     .min()
-                    .map(|k| k.0.clone())
+                    .map(|k| k.as_term().clone())
             }),
         }
     }
@@ -1714,7 +1730,12 @@ impl Table {
     pub(crate) fn last(&self) -> Option<Term> {
         match &self.storage {
             // last == first for hash tables per OTP erl_db_hash.c dispatch.
-            TableBackend::Hash(l) => l.read().unwrap().keys().next().cloned(),
+            TableBackend::Hash(l) => l
+                .read()
+                .unwrap()
+                .keys()
+                .next()
+                .map(|key| key.as_term().clone()),
             TableBackend::ShardedHash(s) => s.first_key(),
             // ordered_set (BTree + ShardedBTree): largest key globally. For
             // ShardedBTree the max is across every shard's last key.
@@ -1723,7 +1744,7 @@ impl Table {
                     .iter()
                     .filter_map(|m| m.keys().next_back())
                     .max()
-                    .map(|k| k.0.clone())
+                    .map(|k| k.as_term().clone())
             }),
         }
     }
@@ -1756,12 +1777,12 @@ impl Table {
                     view.maps()
                         .iter()
                         .filter_map(|m| {
-                            m.range((Bound::Excluded(OrderedKey(key.clone())), Bound::Unbounded))
+                            m.range((Bound::Excluded(OrderedKey::detach(key)), Bound::Unbounded))
                                 .next()
                                 .map(|(k, _)| k)
                         })
                         .min()
-                        .map(|k| k.0.clone())
+                        .map(|k| k.as_term().clone())
                 })
             }
         }
@@ -1797,12 +1818,12 @@ impl Table {
                     view.maps()
                         .iter()
                         .filter_map(|m| {
-                            m.range((Bound::Unbounded, Bound::Excluded(OrderedKey(key.clone()))))
+                            m.range((Bound::Unbounded, Bound::Excluded(OrderedKey::detach(key))))
                                 .next_back()
                                 .map(|(k, _)| k)
                         })
                         .max()
-                        .map(|k| k.0.clone())
+                        .map(|k| k.as_term().clone())
                 })
             }
         }
@@ -1968,7 +1989,7 @@ impl Table {
                 });
             } else {
                 self.storage.with_keyed_btree_write(&key, |map| {
-                    let ok = OrderedKey(key.clone());
+                    let ok = OrderedKey::detach(&key);
                     if let Some(entries) = map.get_mut(&ok) {
                         retain_matching_delete(entries, ms, env, &mut deleted);
                         if entries.is_empty() {
@@ -2088,7 +2109,7 @@ impl Table {
                 });
             } else {
                 self.storage.with_keyed_btree_write(&key, |map| {
-                    if let Some(entries) = map.get_mut(&OrderedKey(key.clone()))
+                    if let Some(entries) = map.get_mut(&OrderedKey::detach(&key))
                         && let Err(e) = replace_entries(entries, ms, env, keypos, &mut replaced)
                     {
                         err = Some(e);
@@ -2185,7 +2206,7 @@ impl Table {
                 .with_keyed_hash_write(key, |map| apply_update_element(map.get_mut(key), updates))
         } else {
             self.storage.with_keyed_btree_write(key, |map| {
-                apply_update_element(map.get_mut(&OrderedKey(key.clone())), updates)
+                apply_update_element(map.get_mut(&OrderedKey::detach(key)), updates)
             })
         }
     }
@@ -2239,7 +2260,7 @@ impl Table {
             })
         } else {
             self.storage.with_keyed_btree_write(key, |map| {
-                apply_update_counter(map.get_mut(&OrderedKey(key.clone())), ops, keypos)
+                apply_update_counter(map.get_mut(&OrderedKey::detach(key)), ops, keypos)
             })
         }
     }
@@ -2466,7 +2487,8 @@ impl Table {
             .name
             .read()
             .unwrap()
-            .clone()
+            .as_ref()
+            .map(|name| name.as_term().clone())
             .unwrap_or_else(|| atom_term("undefined"));
         // `ets:info(T, heir)` -- the heir pid or `none` (erl_db.c am_heir case).
         let heir_term = match &*self.heir.read().unwrap() {
@@ -2486,7 +2508,8 @@ impl Table {
             .tid_ref
             .read()
             .unwrap()
-            .clone()
+            .as_ref()
+            .map(|tid| tid.as_term().clone())
             .unwrap_or_else(|| Term::int(self.id as i64));
         // `ets:info(T, node)` -- the node the table lives on.
         let node_term = Term::atom(self.owner.read().unwrap().node().clone());
@@ -2645,13 +2668,13 @@ fn is_true_atom(t: &Term) -> bool {
 /// Hash-backend `next`/`prev` core: scan `keys` and return the first key that
 /// follows `key`, or `None` if `key` is last or absent. Both `next` and `prev`
 /// use this on hash-backed tables (OTP `erl_db_hash.c` wires `prev == next`).
-fn hash_next_after<'a, I: Iterator<Item = &'a Term>>(keys: I, key: &Term) -> Option<Term> {
+fn hash_next_after<'a, I: Iterator<Item = &'a OffHeapTerm>>(keys: I, key: &Term) -> Option<Term> {
     let mut found = false;
     for k in keys {
         if found {
-            return Some(k.clone());
+            return Some(k.as_term().clone());
         }
-        if k == key {
+        if k.as_term() == key {
             found = true;
         }
     }

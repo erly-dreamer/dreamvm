@@ -45,7 +45,7 @@
 use std::sync::Arc;
 
 use dreamvm_ets::{EtsRegistry, TableOptions, TableType};
-use dreamvm_term::{ReprView, Term};
+use dreamvm_term::{OffHeapTerm, ReprView, Term};
 use erly_symbols::Pid as ErlPid;
 
 // ---------------------------------------------------------------------------
@@ -109,7 +109,7 @@ fn stress_concurrent_writers_set() {
     let mut handles = Vec::with_capacity(NUM_THREADS as usize);
     for t in 0..NUM_THREADS {
         let reg = Arc::clone(&reg);
-        let tid = tid.clone();
+        let tid = OffHeapTerm::detach(&tid);
         let pid = make_pid(t + 1);
 
         let handle = std::thread::spawn(move || {
@@ -222,7 +222,7 @@ fn stress_concurrent_readers_and_writers_set() {
     // Writer threads: overwrite keys [0, WRITES_PER_WRITER) repeatedly.
     for t in 0..NUM_WRITERS {
         let reg = Arc::clone(&reg);
-        let tid = tid.clone();
+        let tid = OffHeapTerm::detach(&tid);
         let pid = make_pid(t + 1);
         let handle = std::thread::spawn(move || {
             for _round in 0..10 {
@@ -240,7 +240,7 @@ fn stress_concurrent_readers_and_writers_set() {
     // is a structurally valid list containing valid tuples.
     for r in 0..NUM_READERS {
         let reg = Arc::clone(&reg);
-        let tid = tid.clone();
+        let tid = OffHeapTerm::detach(&tid);
         let pid = make_pid(NUM_WRITERS + r + 1);
         let handle = std::thread::spawn(move || {
             use dreamvm_ets::term_to_list;
@@ -316,7 +316,7 @@ fn stress_update_counter_atomic() {
     let mut handles = Vec::with_capacity(NUM_THREADS as usize);
     for t in 0..NUM_THREADS {
         let reg = Arc::clone(&reg);
-        let tid = tid.clone();
+        let tid = OffHeapTerm::detach(&tid);
         let pid = make_pid(t + 1);
         let handle = std::thread::spawn(move || {
             // update_counter: {pos=2, incr=1}
@@ -378,7 +378,7 @@ fn stress_concurrent_writers_ordered_set() {
     let mut handles = Vec::with_capacity(NUM_THREADS as usize);
     for t in 0..NUM_THREADS {
         let reg = Arc::clone(&reg);
-        let tid = tid.clone();
+        let tid = OffHeapTerm::detach(&tid);
         let pid = make_pid(t + 1);
         let handle = std::thread::spawn(move || {
             let base = (t as i64) * WRITES_PER_THREAD;
@@ -484,7 +484,7 @@ fn stress_interleaved_read_modify_write() {
     let mut handles = Vec::with_capacity(NUM_THREADS as usize);
     for t in 0..NUM_THREADS {
         let reg = Arc::clone(&reg);
-        let tid = tid.clone();
+        let tid = OffHeapTerm::detach(&tid);
         let pid = make_pid(t + 1);
         let handle = std::thread::spawn(move || {
             use dreamvm_ets::term_to_list;
@@ -694,7 +694,7 @@ fn stress_ordered_set_read_concurrency_multi_reader() {
     // churned but consistently-shaped table. Key 5 is hammered too.
     for w in 0..NUM_WRITERS {
         let reg = Arc::clone(&reg);
-        let tid = tid.clone();
+        let tid = OffHeapTerm::detach(&tid);
         let pid = make_pid(w + 1);
         handles.push(std::thread::spawn(move || {
             for i in 0..WRITES_PER_WRITER {
@@ -712,7 +712,7 @@ fn stress_ordered_set_read_concurrency_multi_reader() {
     // routing bug surfaces as a panic or an assertion failure.
     for r in 0..NUM_READERS {
         let reg = Arc::clone(&reg);
-        let tid = tid.clone();
+        let tid = OffHeapTerm::detach(&tid);
         let pid = make_pid(NUM_WRITERS + r + 1);
         handles.push(std::thread::spawn(move || {
             use dreamvm_ets::term_to_list;

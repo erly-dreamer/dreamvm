@@ -81,7 +81,9 @@ fn receive_any_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
         },
         Instruction::RemoveMessage,
         Instruction::Move {
-            src: Operand::Literal(Term::atom_indexed(ok_idx.clone())),
+            src: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::atom_indexed(
+                ok_idx.clone(),
+            ))),
             dst: Register::X(0),
         },
         Instruction::Return,
@@ -325,7 +327,9 @@ fn noop_shutdown_func_module(atom_table: &AtomTable, mod_name: &str) -> (DreamMo
         Instruction::Label { n: 1 },
         // X[0] holds the `shutdown` argument; discard it and return `ok`.
         Instruction::Move {
-            src: Operand::Literal(Term::atom_indexed(ok_idx)),
+            src: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::atom_indexed(
+                ok_idx,
+            ))),
             dst: Register::X(0),
         },
         Instruction::Return,

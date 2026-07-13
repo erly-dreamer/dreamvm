@@ -24,7 +24,7 @@ use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register}
 use dreamvm_process::{ExitReason, ProcessStatus, SpawnOpts};
 use dreamvm_resources::socket_delivery::{ActiveMode, SocketKind, SocketMessage};
 use dreamvm_sched::{EntryPoint, Scheduler};
-use dreamvm_term::{AtomIndex, ReprOwned, ReprView, Term};
+use dreamvm_term::{AtomIndex, OffHeapTerm, ReprOwned, ReprView, Term};
 
 /// Build a "return a constant" module so the scheduler has a runnable process
 /// to slot (driving the per-slot async-IO drain).
@@ -34,7 +34,7 @@ fn trivial_module(atom_table: &AtomTable, name: &str) -> (DreamModule, AtomIndex
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::Move {
-            src: Operand::Literal(Term::from(1i64)),
+            src: Operand::Literal(OffHeapTerm::detach(&Term::from(1i64))),
             dst: Register::X(0),
         },
         Instruction::Return,

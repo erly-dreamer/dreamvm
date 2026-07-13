@@ -418,6 +418,56 @@ pub enum Signal {
 }
 
 impl Signal {
+    /// Detach every term payload before the signal enters cross-thread storage.
+    #[cfg(feature = "unsafe-arena")]
+    pub(crate) fn detach_for_transfer(&mut self) {
+        fn detach(term: &mut Term) {
+            *term = dreamvm_term::OffHeapTerm::detach(term).into_term();
+        }
+        fn detach_token(token: &mut SeqTraceToken) {
+            detach(&mut token.label);
+        }
+        fn detach_msg_token(token: &mut MsgToken) {
+            if let MsgToken::Token(token) = token {
+                detach_token(token);
+            }
+        }
+
+        match self {
+            Signal::Exit {
+                reason,
+                trace_token,
+                ..
+            } => {
+                if let ExitReason::Abnormal(term) = reason {
+                    detach(term);
+                }
+                if let Some(token) = trace_token {
+                    detach_token(token);
+                }
+            }
+            Signal::Down { reason, .. } => detach(reason),
+            Signal::SystemTask {
+                request_id, kind, ..
+            } => {
+                detach(request_id);
+                if let SystemTaskKind::Other(term) = kind {
+                    detach(term);
+                }
+            }
+            Signal::AliasMsg { msg, token, .. } => {
+                detach(msg);
+                detach_msg_token(token);
+            }
+            Signal::Monitor { .. }
+            | Signal::Demonitor { .. }
+            | Signal::Link { .. }
+            | Signal::Unlink { .. }
+            | Signal::UnlinkAck { .. }
+            | Signal::SetGroupLeader { .. } => {}
+        }
+    }
+
     /// C4 copying-collector flip (design section 3 / 9.10 gap 2): detach every
     /// `Term` this signal carries from the SENDER's collectable arena into the
     /// heap-independent off-heap `Box`-RAII form.
@@ -436,34 +486,7 @@ impl Signal {
     /// (off-heap copy of an already-off-heap term is a no-op-shaped deep copy).
     #[cfg(feature = "unsafe-arena")]
     pub fn detach_terms(&mut self) {
-        let mut off = dreamvm_term::Arena::off_heap();
-        match self {
-            Signal::Exit {
-                reason: ExitReason::Abnormal(t),
-                ..
-            } => *t = t.copy_into(&mut off),
-            Signal::Down { reason, .. } => *reason = reason.copy_into(&mut off),
-            Signal::AliasMsg { msg, .. } => *msg = msg.copy_into(&mut off),
-            Signal::SystemTask {
-                request_id, kind, ..
-            } => {
-                *request_id = request_id.copy_into(&mut off);
-                if let SystemTaskKind::Other(t) = kind {
-                    *t = t.copy_into(&mut off);
-                }
-            }
-            // No collectable `Term`: nothing to detach.
-            Signal::Exit {
-                reason: ExitReason::Normal | ExitReason::Kill,
-                ..
-            }
-            | Signal::Monitor { .. }
-            | Signal::Demonitor { .. }
-            | Signal::Link { .. }
-            | Signal::Unlink { .. }
-            | Signal::UnlinkAck { .. }
-            | Signal::SetGroupLeader { .. } => {}
-        }
+        self.detach_for_transfer();
     }
 }
 

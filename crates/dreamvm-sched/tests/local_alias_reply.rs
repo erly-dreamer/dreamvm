@@ -19,12 +19,12 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_node_substrate::{HostOp, SendDest};
 use dreamvm_process::CompletionSender;
 use dreamvm_sched::Scheduler;
-use dreamvm_term::Term;
+use dreamvm_term::{OffHeapTerm, Term};
 use erly_symbols::Pid;
 use tokio::sync::oneshot;
 
-fn reply_channel() -> (CompletionSender, oneshot::Receiver<Term>) {
-    let (tx, rx) = oneshot::channel::<Term>();
+fn reply_channel() -> (CompletionSender, oneshot::Receiver<OffHeapTerm>) {
+    let (tx, rx) = oneshot::channel::<OffHeapTerm>();
     let sender = CompletionSender::new(move |term| {
         let _ = tx.send(term);
     });
@@ -39,7 +39,7 @@ fn send_to_local_alias(sched: &mut Scheduler, alias: erly_symbols::Ref, msg: Ter
         .send(HostOp::Send {
             from,
             dest: SendDest::LocalAliasRef { alias_ref: alias },
-            msg,
+            msg: OffHeapTerm::detach(&msg),
         })
         .expect("host op queued");
     for _ in 0..10 {
@@ -64,7 +64,8 @@ fn local_alias_reply_reaches_an_off_vm_channel_caller() {
 
     assert_eq!(
         rx.try_recv()
-            .expect("the channel caller received its reply"),
+            .expect("the channel caller received its reply")
+            .into_term(),
         Term::int(42),
     );
 }

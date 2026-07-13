@@ -27,6 +27,8 @@ fn exclusive_vm() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+fn assert_send<T: Send>(_: &T) {}
+
 /// Answers `{add, A, B}` with `A + B`. Registered as `adder`; BEAM code reaches
 /// it with an ordinary `gen_server:call/2`.
 struct Adder;
@@ -259,13 +261,15 @@ fn compile_and_load_async_runs_the_complete_pipeline() {
         .enable_time()
         .build()
         .expect("Tokio runtime builds");
+    let compile = node.compile_and_load(
+        "-module(bridge).\n\
+         -export([add/2]).\n\
+         add(A, B) -> gen_server:call(adder, {add, A, B}).\n",
+        std::time::Duration::from_secs(10),
+    );
+    assert_send(&compile);
     let module = runtime
-        .block_on(node.compile_and_load(
-            "-module(bridge).\n\
-             -export([add/2]).\n\
-             add(A, B) -> gen_server:call(adder, {add, A, B}).\n",
-            std::time::Duration::from_secs(10),
-        ))
+        .block_on(compile)
         .expect("DREAM compiles and loads Erlang it was handed at runtime");
     assert_eq!(module, "bridge");
 

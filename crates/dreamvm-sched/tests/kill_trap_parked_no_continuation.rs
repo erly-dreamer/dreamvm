@@ -84,7 +84,9 @@ fn victim_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
             dst: Register::X(0),
         },
         Instruction::Move {
-            src: Operand::Literal(Term::atom_indexed(done_idx)),
+            src: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::atom_indexed(
+                done_idx,
+            ))),
             dst: Register::X(1),
         },
         Instruction::Send,
@@ -121,7 +123,9 @@ fn watcher_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
         },
         Instruction::RemoveMessage,
         Instruction::Move {
-            src: Operand::Literal(Term::atom_indexed(ok_idx)),
+            src: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::atom_indexed(
+                ok_idx,
+            ))),
             dst: Register::X(0),
         },
         Instruction::Return,

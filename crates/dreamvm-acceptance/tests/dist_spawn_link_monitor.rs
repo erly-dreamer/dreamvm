@@ -284,7 +284,7 @@ impl TargetNode {
                                 group_leader,
                                 &module,
                                 &function,
-                                args,
+                                args.into_term(),
                                 link,
                                 monitor,
                             )

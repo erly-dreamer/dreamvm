@@ -1216,7 +1216,9 @@ fn parse_match_spec(ms: &Term) -> Result<MatchSpecValue, Exception> {
         // specifying [{'_', [], []}] */ on = 1; }`.
         ReprView::Nil => Ok(MatchSpecValue::Enable),
         // A NON-empty list is a real match-spec; compile + run it per-call.
-        ReprView::Cons(_, _) => Ok(MatchSpecValue::MatchSpec(ms.clone())),
+        ReprView::Cons(_, _) => Ok(MatchSpecValue::MatchSpec(
+            dreamvm_term::OffHeapTerm::detach(ms),
+        )),
         _ => Err(Exception::badarg_no_interner()),
     }
 }
@@ -1963,7 +1965,7 @@ pub(crate) fn trace_info_body(
                 // `Enable` (trace_pattern(send|receive, true, [])): OTP returns
                 // the atom `true` -- not `[]` as it does for MFA patterns.
                 Some((MatchSpecValue::Enable, _)) => atom_named("true"),
-                Some((MatchSpecValue::MatchSpec(ms), _)) => ms,
+                Some((MatchSpecValue::MatchSpec(ms), _)) => ms.into_term(),
                 // Uninstalled or Disable.
                 Some((MatchSpecValue::Disable, _)) | None => atom_named("false"),
             };
@@ -2301,7 +2303,7 @@ fn trace_info_mfa_match_spec(key: &MfaKey, session_id: u64) -> Term {
         // `trace_pattern(MFA, true, _)` -> Enable -> read back `[]` (OTP returns
         // the empty match-spec list, not the atom `true`).
         Some((MatchSpecValue::Enable, _)) => term_nil(),
-        Some((MatchSpecValue::MatchSpec(ms), _)) => ms,
+        Some((MatchSpecValue::MatchSpec(ms), _)) => ms.into_term(),
         // Disable is filtered out by resolve_mfa_pattern (returns None).
         Some((MatchSpecValue::Disable, _)) | None => atom_named("false"),
     }
@@ -2489,7 +2491,7 @@ pub fn bif_system_profile_0() -> Result<Term, Exception> {
         None => Ok(atom_undefined()),
         Some((pid, opts)) => Ok(Term::tuple(vec![
             Term::pid(DreamPid::new(pid.clone())),
-            opts.clone(),
+            opts.as_term().clone(),
         ])),
     }
 }
@@ -2570,7 +2572,10 @@ pub fn bif_system_profile_2(profiler_pid: Term, options: Term) -> Result<Term, E
     let mut guard = vm.system_profile.write().unwrap();
     let prev = match guard.as_ref() {
         None => atom_undefined(),
-        Some((pid, opts)) => Term::tuple(vec![Term::pid(DreamPid::new(pid.clone())), opts.clone()]),
+        Some((pid, opts)) => Term::tuple(vec![
+            Term::pid(DreamPid::new(pid.clone())),
+            opts.as_term().clone(),
+        ]),
     };
     // OTP `system_profile_2`: `profiler == undefined` OR an EMPTY option list
     // both CLEAR the profiler (the `am_undefined || list == NIL` arm).
@@ -2596,7 +2601,7 @@ pub fn bif_system_profile_2(profiler_pid: Term, options: Term) -> Result<Term, E
             // flip). Detach off-heap so the box is heap-independent AND atomic
             // -- the same rule ETS / persistent_term / the timer wheel follow.
             // No-op-shaped under the Box-RAII flip.
-            let canon = canon.copy_into(&mut dreamvm_term::Arena::off_heap());
+            let canon = dreamvm_term::OffHeapTerm::detach(&canon);
             *guard = Some((p.inner().clone(), canon));
             vm.system_profile_active
                 .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -2628,7 +2633,7 @@ pub fn system_profile_target_on(vm: &crate::vm_registries::VmRegistries) -> Opti
         .read()
         .unwrap()
         .as_ref()
-        .map(|(pid, opts)| (pid.clone(), opts.clone()))
+        .map(|(pid, opts)| (pid.clone(), opts.as_term().clone()))
 }
 
 // ---------------------------------------------------------------------------
@@ -2650,7 +2655,10 @@ pub fn set_system_monitor(pid: Option<ErlPid>, opts: Term) -> Term {
     let mut guard = vm.system_monitor.write().unwrap();
     let prev = match guard.as_ref() {
         None => atom_undefined(),
-        Some((p, o)) => Term::tuple(vec![Term::pid(DreamPid::new(p.clone())), o.clone()]),
+        Some((p, o)) => Term::tuple(vec![
+            Term::pid(DreamPid::new(p.clone())),
+            o.as_term().clone(),
+        ]),
     };
     let feature_mask = match pid {
         None => {
@@ -2665,8 +2673,8 @@ pub fn set_system_monitor(pid: Option<ErlPid>, opts: Term) -> Term {
         // race). Off-heap is heap-independent + atomic, like ETS /
         // persistent_term / the timer wheel. No-op-shaped under the Box-RAII flip.
         Some(p) => {
-            let stored_opts = opts.copy_into(&mut dreamvm_term::Arena::off_heap());
-            let feature_mask = system_monitor_feature_mask(&stored_opts);
+            let stored_opts = dreamvm_term::OffHeapTerm::detach(&opts);
+            let feature_mask = system_monitor_feature_mask(stored_opts.as_term());
             *guard = Some((p, stored_opts));
             feature_mask
         }
@@ -2686,7 +2694,7 @@ pub fn read_system_monitor() -> Result<Term, Exception> {
         None => Ok(atom_undefined()),
         Some((pid, opts)) => Ok(Term::tuple(vec![
             Term::pid(DreamPid::new(pid.clone())),
-            opts.clone(),
+            opts.as_term().clone(),
         ])),
     }
 }
@@ -2730,7 +2738,7 @@ pub fn get_system_monitor_snapshot_on(
     //   - `{Tag, N}` 2-tuples: large_heap / long_gc / long_schedule thresholds;
     //   - `{long_message_queue, {Off, On}}`: the watermark pair;
     //   - bare atoms `busy_port` / `busy_dist_port`: boolean flags.
-    let mut cur = opts;
+    let mut cur = opts.as_term().clone();
     while let ReprView::Cons(boxed_h, boxed_t) = cur.view() {
         let (head, tail) = (boxed_h, boxed_t);
         match head.view() {
@@ -3771,7 +3779,7 @@ pub fn emit_call_event_ms_silent(
                 // A real match-spec: evaluate it against the args via the
                 // interpreter-supplied evaluator (the shared ETS engine).
                 Some(MatchSpecValue::MatchSpec(ms_term)) => {
-                    let d = eval_ms(ms_term, &args_list);
+                    let d = eval_ms(ms_term.as_term(), &args_list);
                     if !d.emit {
                         // pam_result == am_false: suppress this session's
                         // message, but still surface return_trace/silent --

@@ -58,7 +58,8 @@ fn intercepted_module_load_records_collision_and_detects_drift() {
     // The `zstd` interception exists and the loaded module's vsn is outside it.
     let entry = by_module("zstd").expect("zstd is an intercepted package");
     let loaded_vsn =
-        vsn_from_attributes(dm.metadata.attributes.as_ref()).expect("fixture carries a -vsn");
+        vsn_from_attributes(dm.metadata.attributes.as_ref().map(|term| term.as_term()))
+            .expect("fixture carries a -vsn");
     assert_eq!(
         loaded_vsn, "0.0.1",
         "extracted from the real lowered Attr chunk"

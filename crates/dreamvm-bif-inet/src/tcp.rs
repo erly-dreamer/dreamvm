@@ -49,7 +49,7 @@ use std::sync::OnceLock;
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_resources::Resource;
 use dreamvm_resources::async_bif;
-use dreamvm_term::{ReprView, Term};
+use dreamvm_term::{OffHeapTerm, ReprView, Term};
 use tokio::net::TcpListener;
 
 use crate::atoms::{
@@ -1192,8 +1192,8 @@ pub fn bif_prim_inet_async_accept_2(
     // Snapshot the listener_term (resource handle) for inclusion in the
     // {inet_async, ListenSocket, Integer, ...} message.  `listener_term` is
     // `Repr::Resource(rref)` -- already validated above.
-    let listener_term_snap = listener_term.clone();
-    let ref_term_snap = ref_term.clone();
+    let listener_term_snap = OffHeapTerm::detach(&listener_term);
+    let ref_term_snap = OffHeapTerm::detach(&ref_term);
 
     // Capture owner for the accepted socket (same convention as accept/1).
     let owner = caller_pid.clone();
@@ -1247,13 +1247,13 @@ pub fn bif_prim_inet_async_accept_2(
         // {inet_async, ListenSocket, Ref, Result}
         let msg = Term::tuple(vec![
             Term::atom(atom_inet_async()),
-            listener_term_snap,
-            ref_term_snap,
+            listener_term_snap.as_term().clone(),
+            ref_term_snap.as_term().clone(),
             result_elem,
         ]);
 
         if let Some(to) = caller_pid {
-            inbox.push(to, msg);
+            inbox.push(to, OffHeapTerm::detach(&msg));
         }
     });
 
@@ -5587,7 +5587,8 @@ mod tests {
             other => panic!("expected a Framed header payload, got {other:?}"),
         };
         // Re-wrap as {ok, Payload} to reuse the split assertion.
-        let (prefix, tail) = ok_header_split(Term::tuple(vec![atom_term("ok"), payload]));
+        let (prefix, tail) =
+            ok_header_split(Term::tuple(vec![atom_term("ok"), payload.into_term()]));
         assert_eq!(prefix, b"abc");
         assert_eq!(tail, b"defgh");
 
@@ -6702,11 +6703,15 @@ mod tests {
                 "test thread must have no entered runtime"
             );
             bif_listen_2_inner(int(0), nil())
+                .map(|term| OffHeapTerm::detach(&term))
+                .map_err(dreamvm_error::OffHeapException::detach)
         })
         .join()
         .expect("worker thread must not panic");
 
-        let exc = outcome.expect_err("listen with no runtime must return an exception, not Ok");
+        let exc = outcome
+            .expect_err("listen with no runtime must return an exception, not Ok")
+            .into_exception();
         match exc.value.view() {
             ReprView::Atom(a) => assert_eq!(
                 a.atom().as_str(),
@@ -7782,19 +7787,26 @@ mod tests {
         let registry = Arc::clone(&vm_a);
 
         clear_current_tcp_registry();
-        let connected = rt.block_on(async move {
-            tokio::spawn(async move {
-                tokio::task::yield_now().await;
-                let state = SocketState::new(
-                    stream,
-                    None,
-                    Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
-                );
-                register_and_arm_connected_socket(&registry, state, None, ActiveMode::Passive)
+        let connected = rt
+            .block_on(async move {
+                tokio::spawn(async move {
+                    tokio::task::yield_now().await;
+                    let state = SocketState::new(
+                        stream,
+                        None,
+                        Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+                    );
+                    OffHeapTerm::detach(&register_and_arm_connected_socket(
+                        &registry,
+                        state,
+                        None,
+                        ActiveMode::Passive,
+                    ))
+                })
+                .await
+                .expect("connect completion task")
             })
-            .await
-            .expect("connect completion task")
-        });
+            .into_term();
         let connected = rref_term(&connected);
         let connected_ref = match connected.view() {
             ReprView::Resource(resource) => resource.clone(),

@@ -30,7 +30,7 @@ use dreamvm_ir::{
     lower,
 };
 use dreamvm_loader::parse_beam;
-use dreamvm_term::{AtomIndex, Term};
+use dreamvm_term::{AtomIndex, OffHeapTerm, Term};
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -252,14 +252,14 @@ impl SelectValFixture {
         label_offsets.insert(entry_label, 0);
         instructions.push(Instruction::Label { n: entry_label.0 });
         instructions.push(Instruction::Move {
-            src: Operand::Literal(Term::from(value)),
+            src: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::from(value))),
             dst: Register::X(0),
         });
 
         for i in 0..SELECT_VAL_REPETITIONS {
             let after = Label(2 + i as u32);
             let cases = (0..SELECT_VAL_CASES)
-                .map(|case| (Term::from(case as i64), after))
+                .map(|case| (OffHeapTerm::detach(&Term::from(case as i64)), after))
                 .collect();
             instructions.push(Instruction::SelectVal {
                 src: Operand::Register(Register::X(0)),

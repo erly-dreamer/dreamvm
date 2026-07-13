@@ -20,7 +20,8 @@
 //! payload's producers (BIFs at layer 6, the scheduler at layer 7, tokio I/O
 //! tasks) and its single consumer (the owning scheduler) already reach down to.
 //! `DistEvent`/`DistInbox` live here for exactly this reason -- a cross-thread
-//! payload carried by raw `Term`/`Pid`/`Ref` (layer 4) with no upward edge.
+//! payload carried by detached terms plus `Pid`/`Ref` identities (layer 4) with
+//! no upward edge.
 //!
 //! It also keeps the transport **loom-buildable**: `dreamvm-sched` transitively
 //! depends on `tokio::net` (via `dreamvm-bif-inet`/`-ssl`/`-port`), and
@@ -38,7 +39,7 @@
 //! and `Arc` only under the normal build, loom's model-checked equivalents under
 //! `cfg(loom)`. No tokio, no `.await`.
 
-use dreamvm_term::{Pid, Ref, Term};
+use dreamvm_term::{OffHeapTerm, Pid, Ref, Term};
 
 #[cfg(not(loom))]
 use std::sync::{
@@ -68,7 +69,7 @@ use loom::sync::{
 /// This enum is the layer-4 TRANSPORT projection of that three-state token, so
 /// the cross-scheduler envelope can carry it without depending on the layer-6
 /// `MsgToken` (which would invert the layer DAG). It mirrors the established
-/// idiom where [`CrossSchedSignal::Exit`] carries a raw `Term` reason and the
+/// idiom where [`CrossSchedSignal::Exit`] carries a detached term reason and the
 /// drain converts it to the layer-6 `ExitReason`: `dreamvm-process` converts
 /// `MsgToken` <-> `StagedToken` at the process boundary. The `Install` payload is
 /// the token's canonical 5-tuple wire term (the same form `DOP_SEND_TT` carries),
@@ -89,7 +90,7 @@ pub enum StagedToken {
     /// A live 5-tuple wire token: install it (and emit the RECEIVE event) on
     /// receive. Carried as its canonical `{Flags, Label, Serial, Sender, LastCnt}`
     /// term, off-heap-detached for the thread hop.
-    Install(Term),
+    Install(OffHeapTerm),
 }
 
 /// A signal destined for a process owned by a (possibly different) scheduler.
@@ -110,11 +111,12 @@ pub enum StagedToken {
 ///
 /// # Layer note
 ///
-/// Payloads use the layer-4 in-VM wrappers (`Term`, `Pid`, `Ref`) and never the
-/// layer-6 `ExitReason` / `Signal` types: `CrossSchedSignal` must stay `Send`
-/// and cheap to move across the inbox, exactly as [`crate::dist_inbox::DistEvent`]
-/// carries a raw `Term` exit reason and converts at the drain site. The R2 drain
-/// converts `Term` -> `ExitReason` before writing to the table.
+/// Payloads use layer-4 identities plus [`OffHeapTerm`] and never the layer-6
+/// `ExitReason` / `Signal` types: `CrossSchedSignal` must stay `Send` and cheap
+/// to move across the inbox, exactly as [`crate::dist_inbox::DistEvent`] carries
+/// a detached exit reason and converts it at the drain site. The R2 drain
+/// materializes the term and converts it to `ExitReason` before writing to the
+/// table.
 #[derive(Debug, Clone)]
 pub enum CrossSchedSignal {
     /// A message sent to `target`'s mailbox (`Pid ! Msg`, `erlang:send/2,3`,
@@ -123,7 +125,7 @@ pub enum CrossSchedSignal {
         /// The owning-scheduler-local destination pid.
         target: Pid,
         /// The message term.
-        msg: Term,
+        msg: OffHeapTerm,
         /// The three-state seq_trace message token (PRESERVE / RESET / INSTALL),
         /// in the layer-4 transport shape. `dreamvm-process` converts the sender's
         /// `MsgToken` into this at the routing site and back at the drain, so a
@@ -203,7 +205,7 @@ pub enum CrossSchedSignal {
         /// The monitored process that went down.
         watched: Pid,
         /// The exit reason term (converted to `ExitReason` at the drain site).
-        reason: Term,
+        reason: OffHeapTerm,
     },
     /// An exit signal (`erlang:exit/2`, link propagation across schedulers).
     /// `target` is the recipient; `from` is the signalling process; `reason` is
@@ -214,7 +216,7 @@ pub enum CrossSchedSignal {
         /// The process sending the exit signal.
         from: Pid,
         /// The exit reason term.
-        reason: Term,
+        reason: OffHeapTerm,
         /// Whether this exit is a *link-propagated* exit (a linked peer died)
         /// rather than a direct `erlang:exit/2`. The receiver's signal drain
         /// reads this to apply OTP's link-exit trap semantics: a `normal`
@@ -322,7 +324,7 @@ pub enum CrossSchedSignal {
         req_ref: Ref,
         /// The computed reply term (a `process_info` snapshot proplist/tuple or a
         /// `check_process_code` boolean), built by the owner serve point.
-        result: Term,
+        result: OffHeapTerm,
     },
     /// A `check_process_code` live-frame request (`soft_purge` / `purge`,
     /// observability O4d, ADR 0016 / `docs/design/observability-o4-introspection.md`).
@@ -353,7 +355,7 @@ pub enum CrossSchedSignal {
         /// Correlates the reply to the trapped purge BIF.
         req_ref: Ref,
         /// The module whose OLD instance the scan looks for (name atom).
-        module: Term,
+        module: OffHeapTerm,
     },
 
     /// A `suspend_process` request routed to the owning scheduler of a
@@ -520,7 +522,7 @@ pub enum CrossSchedSignal {
     /// it carries (`Process` is layer 6, `Task` is layer 7) cannot be named by
     /// `dreamvm-resources` (layer 5). The transport moves the trait object
     /// without inspecting it -- the same discipline by which the inbox carries
-    /// raw `Term` payloads it does not interpret; the drain in `dreamvm-sched`
+    /// detached term payloads it does not interpret; the drain in `dreamvm-sched`
     /// downcasts back to the concrete `MigratableProcess`. This reuses the one
     /// inbox notify/drain seam (the design's decided default; a dedicated typed
     /// migration channel is the measured-cost alternative, deferred).
@@ -554,7 +556,7 @@ pub enum IntrospectItems {
     /// (OTP `ERTS_PI_IX_DICTIONARY_LOOKUP`, the `ERTS_PI_FLAG_KEY_TUPLE2`
     /// arm). It is a plain `Term` carried by the layer-4 envelope, exactly as
     /// [`CrossSchedSignal::Send`]'s `msg` is -- it stays `Send` + `Clone`.
-    DictionaryKey(Term),
+    DictionaryKey(OffHeapTerm),
     /// `process_info(Pid, stack_size)` -- the target's stack size in words
     /// (O4b). OTP `ERTS_PI_IX_STACK_SIZE` (`STACK_START - stop`); DREAM serves
     /// it via the snapshot because the Y-stack lives in the layer-7
@@ -606,7 +608,7 @@ pub enum IntrospectItems {
     /// the `process_info` snapshot keys, this one fans out to EVERY process and
     /// the orchestrator collects (a barrier over N replies), not a single-target
     /// request/reply (O4 design section 3).
-    CheckProcessCode(Term),
+    CheckProcessCode(OffHeapTerm),
     /// `process_info(Pid, [Key, ...])` -- the LIST-of-keys form (DT-CT-3). The
     /// carried `Vec` holds one [`KeyListItem`] per requested key, IN REQUEST
     /// ORDER. Each item is either a layer-7 [`Snapshot`](KeyListItem::Snapshot)
@@ -641,7 +643,7 @@ pub enum IntrospectItems {
     /// (NOT `{Key, Value}`-wrapped), matching the single-key `process_info/2`
     /// shape. Never appears at N=1 / for a self-owned target (the requester reads
     /// its own table directly there -- the local fast path / generic BIF).
-    OwnerLayer6(Term),
+    OwnerLayer6(OffHeapTerm),
 }
 
 /// One element of a [`IntrospectItems::KeyList`] (DT-CT-3), in request order.
@@ -655,14 +657,14 @@ pub enum KeyListItem {
     /// parked). The carried `Term` is the FINAL `{Key, Value}` entry, emitted
     /// verbatim by the serve point. Used on the LOCAL/self path, where the
     /// requester's table holds the target's record.
-    Resolved(Term),
+    Resolved(OffHeapTerm),
     /// A layer-6 key routed to a SIBLING-owned target's owning scheduler for
     /// resolution (K-A 5f). The carried `Term` is the raw key; the owning
     /// scheduler resolves it (via the layer-6 BIF, ALWAYS_WRAP) against its table
     /// at request-arrival time -- while the target is parked -- and folds it into
     /// the list. The requester cannot pre-resolve it (its table lacks the sibling
     /// target's record), so unlike `Resolved` the value is filled at the owner.
-    OwnerResolve(Term),
+    OwnerResolve(OffHeapTerm),
 }
 /// (observability O4a).
 ///
@@ -673,7 +675,7 @@ pub enum KeyListItem {
 /// landed trap substrate) with a noop waker, so no real waker wiring is needed
 /// -- a filled cell is observed on the next poll.
 ///
-/// # Why a hand-rolled `Arc<Mutex<Option<Term>>>` and not `tokio::sync::oneshot`
+/// # Why a hand-rolled `Arc<Mutex<Option<OffHeapTerm>>>` and not `tokio::sync::oneshot`
 ///
 /// `dreamvm-resources` is layer 5 and stays tokio-free so its loom suite
 /// compiles under `--cfg loom` (the same reason `CrossSchedSignal` lives here).
@@ -691,7 +693,7 @@ pub enum KeyListItem {
 /// loom round-trip proof.
 #[derive(Clone)]
 pub struct IntrospectReply {
-    cell: Arc<Mutex<Option<Term>>>,
+    cell: Arc<Mutex<Option<OffHeapTerm>>>,
 }
 
 impl IntrospectReply {
@@ -708,7 +710,8 @@ impl IntrospectReply {
     /// interpreter slot once it has snapshotted its own execution state. A
     /// second `deliver` overwrites (never happens: one request, one serve).
     pub fn deliver(&self, result: Term) {
-        *self.cell.lock().expect("introspect reply cell poisoned") = Some(result);
+        *self.cell.lock().expect("introspect reply cell poisoned") =
+            Some(OffHeapTerm::detach(&result));
     }
 
     /// Take the result if it has been delivered, leaving the cell empty.
@@ -719,6 +722,7 @@ impl IntrospectReply {
             .lock()
             .expect("introspect reply cell poisoned")
             .take()
+            .map(OffHeapTerm::into_term)
     }
 
     /// `true` once the serve point has filled the cell, WITHOUT consuming it.
@@ -1089,6 +1093,10 @@ impl<T> Receiver<T> {
 mod tests {
     use super::*;
 
+    fn off(term: Term) -> OffHeapTerm {
+        OffHeapTerm::detach(&term)
+    }
+
     fn test_pid(n: u32) -> Pid {
         let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid atom");
         Pid::new(erly_symbols::Pid::new(node, n, 0, 0))
@@ -1099,7 +1107,9 @@ mod tests {
         let p = test_pid(7);
         let sig = CrossSchedSignal::Send {
             target: p.clone(),
-            msg: Term::atom(erly_symbols::Atom::from_utf8(b"hello").expect("valid")),
+            msg: off(Term::atom(
+                erly_symbols::Atom::from_utf8(b"hello").expect("valid"),
+            )),
             token: StagedToken::Reset,
             priority: false,
         };
@@ -1154,11 +1164,15 @@ mod tests {
         // The `{dictionary, Key}` form (O4b) carries the looked-up key in the
         // request envelope -- a plain `Term`, like `Send`'s `msg`. The variant
         // stays `Clone` + `PartialEq` so the request can be parked and compared.
-        let lookup_key = Term::atom(erly_symbols::Atom::from_utf8(b"colour").expect("valid"));
+        let lookup_key = off(Term::atom(
+            erly_symbols::Atom::from_utf8(b"colour").expect("valid"),
+        ));
         let item = IntrospectItems::DictionaryKey(lookup_key.clone());
         assert_eq!(item.clone(), IntrospectItems::DictionaryKey(lookup_key));
         // A different key is a different item (PartialEq is structural).
-        let other = Term::atom(erly_symbols::Atom::from_utf8(b"count").expect("valid"));
+        let other = off(Term::atom(
+            erly_symbols::Atom::from_utf8(b"count").expect("valid"),
+        ));
         assert_ne!(item, IntrospectItems::DictionaryKey(other));
     }
 
@@ -1177,7 +1191,9 @@ mod tests {
             )
             .expect("valid ref"),
         );
-        let module = Term::atom(erly_symbols::Atom::from_utf8(b"phoenix_worker").expect("valid"));
+        let module = off(Term::atom(
+            erly_symbols::Atom::from_utf8(b"phoenix_worker").expect("valid"),
+        ));
         let sig = CrossSchedSignal::CheckProcessCode {
             target: target.clone(),
             requester,
@@ -1191,14 +1207,18 @@ mod tests {
     fn check_process_code_item_carries_module_name() {
         // The boolean op carries only the layer-4 module-name atom; the
         // OLD-instance Arc identity is resolved at the interp serve point.
-        let m = Term::atom(erly_symbols::Atom::from_utf8(b"phoenix_worker").expect("valid"));
+        let m = off(Term::atom(
+            erly_symbols::Atom::from_utf8(b"phoenix_worker").expect("valid"),
+        ));
         let item = IntrospectItems::CheckProcessCode(m.clone());
         assert_eq!(item.clone(), IntrospectItems::CheckProcessCode(m));
-        let other = Term::atom(erly_symbols::Atom::from_utf8(b"other_mod").expect("valid"));
+        let other = off(Term::atom(
+            erly_symbols::Atom::from_utf8(b"other_mod").expect("valid"),
+        ));
         assert_ne!(
-            IntrospectItems::CheckProcessCode(Term::atom(
-                erly_symbols::Atom::from_utf8(b"phoenix_worker").expect("valid")
-            )),
+            IntrospectItems::CheckProcessCode(off(Term::atom(
+                erly_symbols::Atom::from_utf8(b"phoenix_worker").expect("valid"),
+            ))),
             IntrospectItems::CheckProcessCode(other)
         );
     }

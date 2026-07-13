@@ -72,7 +72,7 @@ use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_resources::async_bif;
 use dreamvm_resources::inet_async_inbox::{self, InetAsyncInbox};
 use dreamvm_resources::socket_delivery::{self, SocketDeliveryWaker};
-use dreamvm_term::{Pid, ReprView, Term};
+use dreamvm_term::{OffHeapTerm, Pid, ReprView, Term};
 use erly_symbols::Atom;
 use tokio::io::AsyncWriteExt;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -217,7 +217,7 @@ where
     let waker: SocketDeliveryWaker = socket_delivery::waker();
     handle.spawn(async move {
         if let Some(msg) = fut.await {
-            inbox.push(to, msg);
+            inbox.push(to, OffHeapTerm::detach(&msg));
             waker.wake();
         }
     });
@@ -309,7 +309,7 @@ struct Slot {
     /// exposes no non-consuming readiness wait, so the readiness future performs
     /// the real `accept(2)` and stashes the accepted socket here; the retry pops
     /// it. Empty for non-listeners.
-    pending_accepts: Mutex<std::collections::VecDeque<Term>>,
+    pending_accepts: Mutex<std::collections::VecDeque<OffHeapTerm>>,
 }
 
 impl Slot {
@@ -810,7 +810,7 @@ pub fn bif_ps_accept_2(lref: Term, accref: Term) -> Result<NativeOutcome, Except
     //    back before touching the listener (this is the caller's retry after a
     //    `select` message).
     if let Some(ref_term) = slot.pending_accepts.lock().expect("pending").pop_front() {
-        return Ok(NativeOutcome::Return(ok_tuple(ref_term)));
+        return Ok(NativeOutcome::Return(ok_tuple(ref_term.into_term())));
     }
     // 2. Non-blocking accept attempt.
     match try_accept_now(&listener) {
@@ -824,7 +824,8 @@ pub fn bif_ps_accept_2(lref: Term, accref: Term) -> Result<NativeOutcome, Except
             //    the select message. `TcpListener` exposes no non-consuming
             //    readiness wait, so the future does the accept itself.
             let to = async_bif::owning_pid_attribution();
-            let lref_c = lref.clone();
+            let lref_c = OffHeapTerm::detach(&lref);
+            let accref = OffHeapTerm::detach(&accref);
             let slot_c = slot.clone();
             arm_ready(to, async move {
                 match listener.accept().await {
@@ -834,15 +835,19 @@ pub fn bif_ps_accept_2(lref: Term, accref: Term) -> Result<NativeOutcome, Except
                             .pending_accepts
                             .lock()
                             .expect("pending")
-                            .push_back(ref_term);
-                        Some(socket_async_msg(&lref_c, "select", accref))
+                            .push_back(OffHeapTerm::detach(&ref_term));
+                        Some(socket_async_msg(
+                            lref_c.as_term(),
+                            "select",
+                            accref.as_term().clone(),
+                        ))
                     }
                     // Accept error: surface it as an `abort` so `socket.erl`'s
                     // `accept_deadline` abort clause returns `{error, Reason}`.
                     Err(e) => Some(socket_async_msg(
-                        &lref_c,
+                        lref_c.as_term(),
                         "abort",
-                        Term::tuple(vec![accref, atom(io_reason(&e))]),
+                        Term::tuple(vec![accref.as_term().clone(), atom(io_reason(&e))]),
                     )),
                 }
             });
@@ -973,7 +978,8 @@ pub fn bif_ps_connect_3(sref: Term, cref: Term, addr: Term) -> Result<NativeOutc
     // EINPROGRESS: arm a writability future that finalizes (or aborts) the
     // connection and delivers the select/abort message.
     let to = async_bif::owning_pid_attribution();
-    let sref_c = sref.clone();
+    let sref_c = OffHeapTerm::detach(&sref);
+    let cref = OffHeapTerm::detach(&cref);
     let slot_c = slot.clone();
     arm_ready(to, async move {
         // Writable => the non-blocking connect has completed (success or error).
@@ -982,22 +988,26 @@ pub fn bif_ps_connect_3(sref: Term, cref: Term, addr: Term) -> Result<NativeOutc
                 Ok(Some(err)) => {
                     *slot_c.state.lock().expect("slot") = SockState::Closed;
                     Some(socket_async_msg(
-                        &sref_c,
+                        sref_c.as_term(),
                         "abort",
-                        Term::tuple(vec![cref, atom(io_reason(&err))]),
+                        Term::tuple(vec![cref.as_term().clone(), atom(io_reason(&err))]),
                     ))
                 }
                 _ => {
                     *slot_c.state.lock().expect("slot") = make_stream_state(stream);
-                    Some(socket_async_msg(&sref_c, "select", cref))
+                    Some(socket_async_msg(
+                        sref_c.as_term(),
+                        "select",
+                        cref.as_term().clone(),
+                    ))
                 }
             },
             Err(err) => {
                 *slot_c.state.lock().expect("slot") = SockState::Closed;
                 Some(socket_async_msg(
-                    &sref_c,
+                    sref_c.as_term(),
                     "abort",
-                    Term::tuple(vec![cref, atom(io_reason(&err))]),
+                    Term::tuple(vec![cref.as_term().clone(), atom(io_reason(&err))]),
                 ))
             }
         }
@@ -1122,7 +1132,8 @@ pub fn bif_ps_recv_4(
             // Async/select mode: arm readiness, return `select` / `{select, Bin}`.
             Some(handle) => {
                 let to = async_bif::owning_pid_attribution();
-                let sref_c = sref.clone();
+                let sref_c = OffHeapTerm::detach(&sref);
+                let handle = OffHeapTerm::detach(&handle);
                 let rd_c = Arc::clone(&rd);
                 arm_ready(to, async move {
                     // Await readability without consuming: the caller's retry
@@ -1132,7 +1143,11 @@ pub fn bif_ps_recv_4(
                         let g = rd_c.lock().await;
                         let _ = g.readable().await;
                     }
-                    Some(socket_async_msg(&sref_c, "select", handle))
+                    Some(socket_async_msg(
+                        sref_c.as_term(),
+                        "select",
+                        handle.as_term().clone(),
+                    ))
                 });
                 Ok(NativeOutcome::Return(select_or_partial("select", partial)))
             }
@@ -1723,14 +1738,21 @@ mod tests {
         let registry = Arc::clone(&vm_a);
 
         clear_current_prim_socket_registry();
-        let accepted_ref = runtime.block_on(async move {
-            tokio::spawn(async move {
-                tokio::task::yield_now().await;
-                register_accepted(&registry, stream, SockDomain::Inet, None)
+        let accepted_ref = runtime
+            .block_on(async move {
+                tokio::spawn(async move {
+                    tokio::task::yield_now().await;
+                    OffHeapTerm::detach(&register_accepted(
+                        &registry,
+                        stream,
+                        SockDomain::Inet,
+                        None,
+                    ))
+                })
+                .await
+                .expect("registration task")
             })
-            .await
-            .expect("registration task")
-        });
+            .into_term();
 
         set_current_prim_socket_registry(vm_b);
         assert!(get_slot(&accepted_ref).is_none());

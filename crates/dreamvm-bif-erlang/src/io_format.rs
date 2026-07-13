@@ -625,7 +625,7 @@ fn format_and_write(
 /// DREAM skips the `convert_binaries` step: the reply is returned as the
 /// io_server produced it, which is correct for a unicode-capable server.
 struct IoReplyPassthrough {
-    slot: Arc<Mutex<Option<Term>>>,
+    slot: Arc<Mutex<Option<dreamvm_term::OffHeapTerm>>>,
 }
 
 impl std::future::Future for IoReplyPassthrough {
@@ -640,7 +640,7 @@ impl std::future::Future for IoReplyPassthrough {
             Err(_) => return std::task::Poll::Pending,
         };
         match guard.take() {
-            Some(reply) => std::task::Poll::Ready(Ok(reply)),
+            Some(reply) => std::task::Poll::Ready(Ok(reply.into_term())),
             None => std::task::Poll::Pending,
         }
     }
@@ -677,7 +677,7 @@ fn undelivered_io_request(mode: IoReplyMode) -> Result<NativeOutcome, Exception>
 /// `io:rows` / `io:columns` result. OTP accepts only a positive integer and
 /// maps every other reply to `{error, enotsup}`.
 struct IoReplyGeometry {
-    slot: Arc<Mutex<Option<Term>>>,
+    slot: Arc<Mutex<Option<dreamvm_term::OffHeapTerm>>>,
 }
 
 impl std::future::Future for IoReplyGeometry {
@@ -693,7 +693,7 @@ impl std::future::Future for IoReplyGeometry {
         };
         match guard.take() {
             Some(reply) if reply.as_int().is_some_and(|value| value > 0) => {
-                std::task::Poll::Ready(Ok(Term::tuple(vec![term_atom("ok"), reply])))
+                std::task::Poll::Ready(Ok(Term::tuple(vec![term_atom("ok"), reply.into_term()])))
             }
             Some(_) => std::task::Poll::Ready(Ok(enotsup_tuple())),
             None => std::task::Poll::Pending,
@@ -709,7 +709,7 @@ impl std::future::Future for IoReplyGeometry {
 /// instead of silently succeeding.
 ///
 struct IoReplyORequest {
-    slot: Arc<Mutex<Option<Term>>>,
+    slot: Arc<Mutex<Option<dreamvm_term::OffHeapTerm>>>,
 }
 
 impl std::future::Future for IoReplyORequest {
@@ -926,7 +926,7 @@ fn send_io_request_to_pid(
         // rides `deliver_external_with_token -> send_with_token`, which fills this
         // slot and short-circuits the mailbox (the same intercept as the local
         // path).
-        let slot: Arc<Mutex<Option<Term>>> = Arc::new(Mutex::new(None));
+        let slot: Arc<Mutex<Option<dreamvm_term::OffHeapTerm>>> = Arc::new(Mutex::new(None));
         if let Some(proc) = table.get_mut(caller.inner()) {
             proc.rare_mut()
                 .io_reply_waiters
@@ -977,7 +977,7 @@ fn send_io_request_to_pid(
     }
 
     // Register reply slot keyed by ref; monitor the io_pid for early death.
-    let slot: Arc<Mutex<Option<Term>>> = Arc::new(Mutex::new(None));
+    let slot: Arc<Mutex<Option<dreamvm_term::OffHeapTerm>>> = Arc::new(Mutex::new(None));
     if let Some(proc) = table.get_mut(caller.inner()) {
         proc.rare_mut()
             .io_reply_waiters
@@ -2041,7 +2041,7 @@ fn send_input_request(
             }
 
             // Register the reply-slot.
-            let slot: Arc<Mutex<Option<Term>>> = Arc::new(Mutex::new(None));
+            let slot: Arc<Mutex<Option<dreamvm_term::OffHeapTerm>>> = Arc::new(Mutex::new(None));
             if let Some(proc) = table.get_mut(caller.inner()) {
                 proc.rare_mut()
                     .io_reply_waiters
@@ -2098,7 +2098,7 @@ fn send_input_request_to_device(
             return Ok(NativeOutcome::Return(term_atom("eof")));
         }
 
-        let slot: Arc<Mutex<Option<Term>>> = Arc::new(Mutex::new(None));
+        let slot: Arc<Mutex<Option<dreamvm_term::OffHeapTerm>>> = Arc::new(Mutex::new(None));
         if let Some(proc) = table.get_mut(caller.inner()) {
             proc.rare_mut()
                 .io_reply_waiters
@@ -4096,7 +4096,7 @@ mod gl_routing_tests {
         let slot = waiter_slot.expect("io_reply_waiters slot must exist when DOWN arrives");
         {
             let error_term = Term::tuple(vec![atom("error"), atom("terminated")]);
-            *slot.lock().unwrap() = Some(error_term);
+            *slot.lock().unwrap() = Some(dreamvm_term::OffHeapTerm::detach(&error_term));
         }
 
         // Slot is now removed from io_reply_waiters.

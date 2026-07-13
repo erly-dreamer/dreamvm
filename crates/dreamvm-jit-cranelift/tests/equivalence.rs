@@ -54,6 +54,12 @@ use dreamvm_jit_cranelift::lattice_activations;
 use dreamvm_jit_cranelift::{JitCache, JitCompiler, run_or_interpret};
 use dreamvm_term::Term;
 
+macro_rules! lit {
+    ($term:expr) => {
+        Operand::Literal(dreamvm_term::OffHeapTerm::detach(&$term))
+    };
+}
+
 // ---------------------------------------------------------------------------
 // Harness
 // ---------------------------------------------------------------------------
@@ -143,13 +149,13 @@ fn branch_module(
         Instruction::Label { n: 2 },
         test(Label(4)),
         Instruction::Move {
-            src: Operand::Literal(pass_val),
+            src: lit!(pass_val),
             dst: Register::X(0),
         },
         Instruction::Return,
         Instruction::Label { n: 4 },
         Instruction::Move {
-            src: Operand::Literal(fail_val),
+            src: lit!(fail_val),
             dst: Register::X(0),
         },
         Instruction::Return,
@@ -505,16 +511,16 @@ fn chained_is_integer_then_is_ge_equivalence() {
         Instruction::IsGe {
             fail: Label(4),
             a: Operand::Register(Register::X(0)),
-            b: Operand::Literal(Term::int(10)),
+            b: lit!(Term::int(10)),
         },
         Instruction::Move {
-            src: Operand::Literal(Term::int(1)),
+            src: lit!(Term::int(1)),
             dst: Register::X(0),
         },
         Instruction::Return,
         Instruction::Label { n: 4 },
         Instruction::Move {
-            src: Operand::Literal(Term::int(0)),
+            src: lit!(Term::int(0)),
             dst: Register::X(0),
         },
         Instruction::Return,
@@ -931,7 +937,7 @@ fn is_function2_equivalence() {
         |fail| Instruction::IsFunction2 {
             fail,
             src: Operand::Register(Register::X(0)),
-            arity: Operand::Literal(Term::int(1)),
+            arity: lit!(Term::int(1)),
         },
         &[
             (fun_term(&table, 1), true),  // arity-1 fun matches required arity 1
@@ -996,19 +1002,19 @@ fn select_tuple_arity_equivalence() {
         },
         Instruction::Label { n: 4 },
         Instruction::Move {
-            src: Operand::Literal(Term::int(2)),
+            src: lit!(Term::int(2)),
             dst: Register::X(0),
         },
         Instruction::Return,
         Instruction::Label { n: 6 },
         Instruction::Move {
-            src: Operand::Literal(Term::int(3)),
+            src: lit!(Term::int(3)),
             dst: Register::X(0),
         },
         Instruction::Return,
         Instruction::Label { n: 8 },
         Instruction::Move {
-            src: Operand::Literal(Term::int(0)),
+            src: lit!(Term::int(0)),
             dst: Register::X(0),
         },
         Instruction::Return,
@@ -1253,7 +1259,7 @@ fn put_tuple_equivalence() {
             elements: vec![
                 Operand::Register(Register::X(0)),
                 Operand::Register(Register::X(1)),
-                Operand::Literal(Term::int(99)),
+                lit!(Term::int(99)),
             ],
         },
         Instruction::Return,
@@ -1344,8 +1350,8 @@ fn get_map_elements_equivalence() {
             fail: Label(4),
             src: Operand::Register(Register::X(0)),
             pairs: vec![
-                (Operand::Literal(key_a.clone()), Register::X(1)),
-                (Operand::Literal(key_b.clone()), Register::X(2)),
+                (lit!(key_a.clone()), Register::X(1)),
+                (lit!(key_b.clone()), Register::X(2)),
             ],
         },
         Instruction::Move {
@@ -1355,7 +1361,7 @@ fn get_map_elements_equivalence() {
         Instruction::Return,
         Instruction::Label { n: 4 },
         Instruction::Move {
-            src: Operand::Literal(Term::int(0)),
+            src: lit!(Term::int(0)),
             dst: Register::X(0),
         },
         Instruction::Return,
@@ -1449,7 +1455,7 @@ fn put_map_module(
         Instruction::Return,
         Instruction::Label { n: 4 }, // the fail target (unreached for small maps)
         Instruction::Move {
-            src: Operand::Literal(Term::int(0)),
+            src: lit!(Term::int(0)),
             dst: Register::X(0),
         },
         Instruction::Return,
@@ -1489,14 +1495,8 @@ fn put_map_assoc_equivalence() {
             src: Operand::Register(Register::X(0)),
             dst: Register::X(0),
             pairs: vec![
-                (
-                    Operand::Literal(key_a.clone()),
-                    Operand::Literal(Term::int(10)),
-                ),
-                (
-                    Operand::Literal(key_c.clone()),
-                    Operand::Literal(Term::int(30)),
-                ),
+                (lit!(key_a.clone()), lit!(Term::int(10))),
+                (lit!(key_c.clone()), lit!(Term::int(30))),
             ],
         },
     );
@@ -1530,14 +1530,8 @@ fn put_map_exact_equivalence() {
             src: Operand::Register(Register::X(0)),
             dst: Register::X(0),
             pairs: vec![
-                (
-                    Operand::Literal(key_a.clone()),
-                    Operand::Literal(Term::int(10)),
-                ),
-                (
-                    Operand::Literal(key_b.clone()),
-                    Operand::Literal(Term::int(20)),
-                ),
+                (lit!(key_a.clone()), lit!(Term::int(10))),
+                (lit!(key_b.clone()), lit!(Term::int(20))),
             ],
         },
     );
@@ -1571,10 +1565,7 @@ fn has_map_fields_equivalence() {
         |fail| Instruction::HasMapFields {
             fail,
             src: Operand::Register(Register::X(0)),
-            keys: vec![
-                Operand::Literal(key_a.clone()),
-                Operand::Literal(key_b.clone()),
-            ],
+            keys: vec![lit!(key_a.clone()), lit!(key_b.clone())],
         },
     );
     let both = Term::map_from_pairs(vec![
@@ -1677,13 +1668,13 @@ fn chained_is_list_then_is_nonempty_list_equivalence() {
             src: Operand::Register(Register::X(0)),
         },
         Instruction::Move {
-            src: Operand::Literal(Term::int(1)),
+            src: lit!(Term::int(1)),
             dst: Register::X(0),
         },
         Instruction::Return,
         Instruction::Label { n: 4 },
         Instruction::Move {
-            src: Operand::Literal(Term::int(0)),
+            src: lit!(Term::int(0)),
             dst: Register::X(0),
         },
         Instruction::Return,
@@ -1788,13 +1779,10 @@ fn record_read_and_put_record_both_compile() {
         Instruction::Label { n: 2 },
         Instruction::PutRecord {
             fail: Label(0),
-            id: Operand::Literal(atom_term(&table, "point")),
-            src: Operand::Literal(Term::nil()),
+            id: lit!(atom_term(&table, "point")),
+            src: lit!(Term::nil()),
             dst: Register::X(0),
-            updates: vec![(
-                Operand::Literal(atom_term(&table, "x")),
-                Operand::Literal(Term::int(1)),
-            )],
+            updates: vec![(lit!(atom_term(&table, "x")), lit!(Term::int(1)))],
         },
         Instruction::Return,
     ];
@@ -1832,12 +1820,12 @@ fn record_read_and_put_record_both_compile() {
         Instruction::Label { n: 2 },
         Instruction::PutRecord {
             fail: Label(0),
-            id: Operand::Literal(atom_term(&table, "point")),
-            src: Operand::Literal(Term::nil()),
+            id: lit!(atom_term(&table, "point")),
+            src: lit!(Term::nil()),
             dst: Register::X(0),
             // A Y-register value operand -> deopt.
             updates: vec![(
-                Operand::Literal(atom_term(&table, "x")),
+                lit!(atom_term(&table, "x")),
                 Operand::Register(Register::Y(0)),
             )],
         },
@@ -1892,7 +1880,7 @@ fn cranelift_leaf_jit_runs_a_leaf_and_declines_a_non_leaf() {
         },
         Instruction::Label { n: 2 },
         Instruction::Move {
-            src: Operand::Literal(Term::int(42)),
+            src: lit!(Term::int(42)),
             dst: Register::X(0),
         },
         Instruction::Return,
@@ -2077,7 +2065,7 @@ fn s7_live_call_function_runs_a_jitted_leaf() {
         },
         Instruction::Label { n: 4 },
         Instruction::Move {
-            src: Operand::Literal(Term::int(42)),
+            src: lit!(Term::int(42)),
             dst: Register::X(0),
         },
         Instruction::Return,
@@ -2338,7 +2326,7 @@ fn s3a_nested_inline_leaf_calls_leaf() {
         Instruction::Label { n: 4 },
         Instruction::PutList {
             head: Operand::Register(Register::X(0)),
-            tail: Operand::Literal(Term::nil()),
+            tail: lit!(Term::nil()),
             dst: Register::X(0),
         },
         Instruction::Call {
@@ -2356,7 +2344,7 @@ fn s3a_nested_inline_leaf_calls_leaf() {
         Instruction::Label { n: 6 },
         Instruction::PutList {
             head: Operand::Register(Register::X(0)),
-            tail: Operand::Literal(Term::nil()),
+            tail: lit!(Term::nil()),
             dst: Register::X(0),
         },
         Instruction::Return,
@@ -2435,10 +2423,7 @@ fn s3a_deopt_reruns_whole_region() {
             fail: Label(0),
             src: Operand::Register(Register::X(0)),
             dst: Register::X(0),
-            pairs: vec![(
-                Operand::Literal(key_new.clone()),
-                Operand::Literal(Term::int(99)),
-            )],
+            pairs: vec![(lit!(key_new.clone()), lit!(Term::int(99)))],
         },
         Instruction::Return,
     ];
@@ -2514,7 +2499,7 @@ fn recursion_mode_list_walker_matches_interpreter() {
             src: Operand::Register(Register::X(0)),
         },
         Instruction::Move {
-            src: Operand::Literal(Term::atom_indexed(done.clone())),
+            src: lit!(Term::atom_indexed(done.clone())),
             dst: Register::X(0),
         },
         Instruction::Return,
@@ -2715,7 +2700,7 @@ fn s3d_native_call_repeated_callee_matches_interp() {
         Instruction::Label { n: 4 },
         Instruction::PutList {
             head: Operand::Register(Register::X(0)),
-            tail: Operand::Literal(Term::nil()),
+            tail: lit!(Term::nil()),
             dst: Register::X(0),
         },
         Instruction::Return,
@@ -2793,10 +2778,7 @@ fn s3d_deopt_inside_native_callee_reruns_whole_region() {
             fail: Label(0),
             src: Operand::Register(Register::X(0)),
             dst: Register::X(0),
-            pairs: vec![(
-                Operand::Literal(key_new.clone()),
-                Operand::Literal(Term::int(99)),
-            )],
+            pairs: vec![(lit!(key_new.clone()), lit!(Term::int(99)))],
         },
         Instruction::Return,
     ];
@@ -2889,7 +2871,7 @@ fn tier2_y_operand_add_matches_interpreter_and_deopts_on_float() {
             live: 1,
             bif: plus2,
             a: Operand::Register(Register::Y(0)),
-            b: Operand::Literal(Term::int(1)),
+            b: lit!(Term::int(1)),
             dst: Register::X(0),
         },
         Instruction::Deallocate { n: 1 },
@@ -3005,8 +2987,8 @@ fn is_native_record_equivalence() {
     // (mirrors `op_is_native_record`). module/name are atom literals.
     let table = AtomTable::default();
     let bif = BifTable::new();
-    let module_lit = Operand::Literal(atom_term(&table, "m"));
-    let name_lit = Operand::Literal(atom_term(&table, "point"));
+    let module_lit = lit!(atom_term(&table, "m"));
+    let name_lit = lit!(atom_term(&table, "point"));
     let (module, func) = branch_module(
         &table,
         "inr_mod",
@@ -3045,8 +3027,8 @@ fn get_record_elements_equivalence() {
     // (mirrors `op_get_record_elements`).
     let table = AtomTable::default();
     let bif = BifTable::new();
-    let field_a = Operand::Literal(atom_term(&table, "a"));
-    let field_b = Operand::Literal(atom_term(&table, "b"));
+    let field_a = lit!(atom_term(&table, "a"));
+    let field_b = lit!(atom_term(&table, "b"));
     let module_atom = table.intern("gre_mod").expect("intern module");
     let func_atom = table.intern("gre_fn").expect("intern func");
     let instrs = vec![
@@ -3072,7 +3054,7 @@ fn get_record_elements_equivalence() {
         Instruction::Return,
         Instruction::Label { n: 4 },
         Instruction::Move {
-            src: Operand::Literal(Term::int(0)),
+            src: lit!(Term::int(0)),
             dst: Register::X(0),
         },
         Instruction::Return,
@@ -3142,7 +3124,7 @@ fn is_record_accessible_equivalence() {
     let bif = BifTable::new();
 
     // external scope: exported record passes, non-exported fails.
-    let ext_scope = Operand::Literal(atom_term(&table, "external"));
+    let ext_scope = lit!(atom_term(&table, "external"));
     let (m_ext, f_ext) = branch_module(
         &table,
         "irac_mod",
@@ -3180,7 +3162,7 @@ fn is_record_accessible_equivalence() {
     // Wildcard scope (the executing module name): a non-exported record DEFINED
     // in the current module ("irac_mod") is accessible; one from another module
     // is not.
-    let wild_scope = Operand::Literal(atom_term(&table, "irac_mod"));
+    let wild_scope = lit!(atom_term(&table, "irac_mod"));
     let (m_wild, f_wild) = branch_module(
         &table,
         "irac_mod",
@@ -3230,8 +3212,8 @@ fn get_record_field_success_equivalence() {
         Instruction::GetRecordField {
             fail: Label(0), // NO_FAIL: body context
             rec: Operand::Register(Register::X(0)),
-            id: Operand::Literal(atom_term(&table, "point")),
-            field: Operand::Literal(atom_term(&table, "x")),
+            id: lit!(atom_term(&table, "point")),
+            field: lit!(atom_term(&table, "x")),
             dst: Register::X(0),
         },
     );
@@ -3270,8 +3252,8 @@ fn get_record_field_guard_fail_deopts_to_interp() {
         Instruction::GetRecordField {
             fail: Label(4),
             rec: Operand::Register(Register::X(0)),
-            id: Operand::Literal(atom_term(&table, "point")),
-            field: Operand::Literal(atom_term(&table, "x")),
+            id: lit!(atom_term(&table, "point")),
+            field: lit!(atom_term(&table, "x")),
             dst: Register::X(1),
         },
         Instruction::Move {
@@ -3281,7 +3263,7 @@ fn get_record_field_guard_fail_deopts_to_interp() {
         Instruction::Return,
         Instruction::Label { n: 4 },
         Instruction::Move {
-            src: Operand::Literal(Term::int(0)),
+            src: lit!(Term::int(0)),
             dst: Register::X(0),
         },
         Instruction::Return,
@@ -3367,7 +3349,7 @@ fn point_record_def(table: &AtomTable) -> dreamvm_ir::RecordDef {
             },
             dreamvm_ir::RecordFieldDef {
                 name: table.intern("y").expect("intern y"),
-                default: Some(Term::int(7)),
+                default: Some(dreamvm_term::OffHeapTerm::detach(&Term::int(7))),
             },
         ],
     }
@@ -3391,11 +3373,11 @@ fn put_record_create_equivalence() {
         Instruction::Label { n: 2 },
         Instruction::PutRecord {
             fail: Label(0),
-            id: Operand::Literal(atom_term(&table, "point")),
-            src: Operand::Literal(Term::nil()),
+            id: lit!(atom_term(&table, "point")),
+            src: lit!(Term::nil()),
             dst: Register::X(1),
             updates: vec![(
-                Operand::Literal(atom_term(&table, "x")),
+                lit!(atom_term(&table, "x")),
                 Operand::Register(Register::X(0)),
             )],
         },
@@ -3458,19 +3440,19 @@ fn put_record_create_then_read_back_equivalence() {
         Instruction::Label { n: 2 },
         Instruction::PutRecord {
             fail: Label(0),
-            id: Operand::Literal(atom_term(&table, "point")),
-            src: Operand::Literal(Term::nil()),
+            id: lit!(atom_term(&table, "point")),
+            src: lit!(Term::nil()),
             dst: Register::X(1),
             updates: vec![(
-                Operand::Literal(atom_term(&table, "x")),
+                lit!(atom_term(&table, "x")),
                 Operand::Register(Register::X(0)),
             )],
         },
         Instruction::GetRecordField {
             fail: Label(0), // body context
             rec: Operand::Register(Register::X(1)),
-            id: Operand::Literal(atom_term(&table, "point")),
-            field: Operand::Literal(atom_term(&table, "y")),
+            id: lit!(atom_term(&table, "point")),
+            field: lit!(atom_term(&table, "y")),
             dst: Register::X(0),
         },
         Instruction::Return,
@@ -3517,11 +3499,11 @@ fn put_record_update_equivalence() {
         Instruction::Label { n: 2 },
         Instruction::PutRecord {
             fail: Label(0),
-            id: Operand::Literal(atom_term(&table, "point")),
+            id: lit!(atom_term(&table, "point")),
             src: Operand::Register(Register::X(0)),
             dst: Register::X(2),
             updates: vec![(
-                Operand::Literal(atom_term(&table, "x")),
+                lit!(atom_term(&table, "x")),
                 Operand::Register(Register::X(1)),
             )],
         },
@@ -3624,7 +3606,7 @@ fn is_record_bif2_equivalence() {
             fail: Label(0),
             bif: is_record_2,
             a: Operand::Register(Register::X(0)),
-            b: Operand::Literal(atom_term(&table, "point")),
+            b: lit!(atom_term(&table, "point")),
             dst: Register::X(0),
         },
     );
@@ -3782,7 +3764,7 @@ fn arith_x0(bif: dreamvm_term::BifRef, lit: i64) -> Instruction {
         live: 2,
         bif,
         a: Operand::Register(Register::X(0)),
-        b: Operand::Literal(Term::int(lit)),
+        b: lit!(Term::int(lit)),
         dst: Register::X(0),
     }
 }
@@ -3867,11 +3849,11 @@ fn tail_call_with_base_case_return_stays_in_jit() {
                 Instruction::IsEqExact {
                     fail: Label(100),
                     a: Operand::Register(Register::X(0)),
-                    b: Operand::Literal(Term::int(0)),
+                    b: lit!(Term::int(0)),
                 },
                 // X0 == 0: return 0.
                 Instruction::Move {
-                    src: Operand::Literal(Term::int(0)),
+                    src: lit!(Term::int(0)),
                     dst: Register::X(0),
                 },
                 Instruction::Return,
@@ -3955,7 +3937,7 @@ fn self_tail_loop_with_general_tail_call_stays_in_jit() {
                     Instruction::IsEqExact {
                         fail: Label(100),
                         a: Operand::Register(Register::X(0)),
-                        b: Operand::Literal(Term::int(0)),
+                        b: lit!(Term::int(0)),
                     },
                     // N == 0: X0 = Acc (X1), then tail-call finish(Acc).
                     Instruction::Move {
@@ -3973,7 +3955,7 @@ fn self_tail_loop_with_general_tail_call_stays_in_jit() {
                         live: 2,
                         bif: minus(&bif),
                         a: Operand::Register(Register::X(0)),
-                        b: Operand::Literal(Term::int(1)),
+                        b: lit!(Term::int(1)),
                         dst: Register::X(0),
                     },
                     Instruction::GcBif2 {
@@ -3981,7 +3963,7 @@ fn self_tail_loop_with_general_tail_call_stays_in_jit() {
                         live: 2,
                         bif: plus(&bif),
                         a: Operand::Register(Register::X(1)),
-                        b: Operand::Literal(Term::int(1)),
+                        b: lit!(Term::int(1)),
                         dst: Register::X(1),
                     },
                     Instruction::CallOnly {
@@ -4038,7 +4020,7 @@ fn lattice_active_self_tail_loop_flushes_before_native_tail_exit() {
                     Instruction::IsLt {
                         fail: Label(100),
                         a: Operand::Register(Register::X(0)),
-                        b: Operand::Literal(Term::int(1)),
+                        b: lit!(Term::int(1)),
                     },
                     // N < 1 exit: X0 = Acc (X1), then tail-call finish(Acc).
                     // The Move propagates X1's raw lattice value to X0 WITHOUT
@@ -4059,7 +4041,7 @@ fn lattice_active_self_tail_loop_flushes_before_native_tail_exit() {
                         live: 2,
                         bif: minus(&bif),
                         a: Operand::Register(Register::X(0)),
-                        b: Operand::Literal(Term::int(1)),
+                        b: lit!(Term::int(1)),
                         dst: Register::X(0),
                     },
                     Instruction::GcBif2 {
@@ -4067,7 +4049,7 @@ fn lattice_active_self_tail_loop_flushes_before_native_tail_exit() {
                         live: 2,
                         bif: plus(&bif),
                         a: Operand::Register(Register::X(1)),
-                        b: Operand::Literal(Term::int(1)),
+                        b: lit!(Term::int(1)),
                         dst: Register::X(1),
                     },
                     Instruction::CallOnly {
@@ -4124,7 +4106,7 @@ fn lattice_active_self_tail_loop_with_small_int_select_header() {
                     Instruction::SelectVal {
                         src: Operand::Register(Register::X(0)),
                         fail: Label(100),
-                        cases: vec![(Term::int(0), Label(101))],
+                        cases: vec![(dreamvm_term::OffHeapTerm::detach(&Term::int(0)), Label(101))],
                     },
                     // Exit: X0 = Acc (X1), then tail-call finish(Acc). The Move
                     // propagates the lattice raw value; the tail call must flush.
@@ -4144,7 +4126,7 @@ fn lattice_active_self_tail_loop_with_small_int_select_header() {
                         live: 2,
                         bif: minus(&bif),
                         a: Operand::Register(Register::X(0)),
-                        b: Operand::Literal(Term::int(1)),
+                        b: lit!(Term::int(1)),
                         dst: Register::X(0),
                     },
                     Instruction::GcBif2 {
@@ -4152,7 +4134,7 @@ fn lattice_active_self_tail_loop_with_small_int_select_header() {
                         live: 2,
                         bif: plus(&bif),
                         a: Operand::Register(Register::X(1)),
-                        b: Operand::Literal(Term::int(1)),
+                        b: lit!(Term::int(1)),
                         dst: Register::X(1),
                     },
                     Instruction::CallOnly {
@@ -4208,12 +4190,12 @@ fn lattice_allows_nonfixnum_accumulator_write_on_base_case_exit() {
             Instruction::IsLt {
                 fail: Label(100),
                 a: Operand::Register(Register::X(0)),
-                b: Operand::Literal(Term::int(1)),
+                b: lit!(Term::int(1)),
             },
             // Base-case exit: write a non-fixnum to an accumulator and return.
             // This path cannot reach the self-tail backedge.
             Instruction::Move {
-                src: Operand::Literal(Term::atom_indexed(done.clone())),
+                src: lit!(Term::atom_indexed(done.clone())),
                 dst: Register::X(0),
             },
             Instruction::Return,
@@ -4224,7 +4206,7 @@ fn lattice_allows_nonfixnum_accumulator_write_on_base_case_exit() {
                 live: 2,
                 bif: minus(&bif),
                 a: Operand::Register(Register::X(0)),
-                b: Operand::Literal(Term::int(1)),
+                b: lit!(Term::int(1)),
                 dst: Register::X(0),
             },
             Instruction::GcBif2 {
@@ -4232,7 +4214,7 @@ fn lattice_allows_nonfixnum_accumulator_write_on_base_case_exit() {
                 live: 2,
                 bif: plus(&bif),
                 a: Operand::Register(Register::X(1)),
-                b: Operand::Literal(Term::int(1)),
+                b: lit!(Term::int(1)),
                 dst: Register::X(1),
             },
             Instruction::CallOnly {
@@ -4271,7 +4253,7 @@ fn mutual_tail_recursion_compiles_and_matches_interpreter() {
             Instruction::IsEqExact {
                 fail: Label(100),
                 a: Operand::Register(Register::X(0)),
-                b: Operand::Literal(Term::int(0)),
+                b: lit!(Term::int(0)),
             },
             // N == 0: return Acc (X1).
             Instruction::Move {
@@ -4286,7 +4268,7 @@ fn mutual_tail_recursion_compiles_and_matches_interpreter() {
                 live: 2,
                 bif: minus(&bif),
                 a: Operand::Register(Register::X(0)),
-                b: Operand::Literal(Term::int(1)),
+                b: lit!(Term::int(1)),
                 dst: Register::X(0),
             },
             Instruction::GcBif2 {
@@ -4294,7 +4276,7 @@ fn mutual_tail_recursion_compiles_and_matches_interpreter() {
                 live: 2,
                 bif: plus(&bif),
                 a: Operand::Register(Register::X(1)),
-                b: Operand::Literal(Term::int(1)),
+                b: lit!(Term::int(1)),
                 dst: Register::X(1),
             },
             Instruction::CallOnly {
@@ -4353,7 +4335,7 @@ fn three_function_tail_cycle_compiles_and_matches_interpreter() {
             Instruction::IsEqExact {
                 fail: Label(100),
                 a: Operand::Register(Register::X(0)),
-                b: Operand::Literal(Term::int(0)),
+                b: lit!(Term::int(0)),
             },
             Instruction::Move {
                 src: Operand::Register(Register::X(1)),
@@ -4366,7 +4348,7 @@ fn three_function_tail_cycle_compiles_and_matches_interpreter() {
                 live: 2,
                 bif: minus(&bif),
                 a: Operand::Register(Register::X(0)),
-                b: Operand::Literal(Term::int(1)),
+                b: lit!(Term::int(1)),
                 dst: Register::X(0),
             },
             Instruction::GcBif2 {
@@ -4374,7 +4356,7 @@ fn three_function_tail_cycle_compiles_and_matches_interpreter() {
                 live: 2,
                 bif: plus(&bif),
                 a: Operand::Register(Register::X(1)),
-                b: Operand::Literal(Term::int(1)),
+                b: lit!(Term::int(1)),
                 dst: Register::X(1),
             },
             Instruction::CallOnly {
@@ -4429,7 +4411,7 @@ fn heap_term_survives_tail_cycle() {
             Instruction::IsEqExact {
                 fail: Label(100),
                 a: Operand::Register(Register::X(0)),
-                b: Operand::Literal(Term::int(0)),
+                b: lit!(Term::int(0)),
             },
             // N == 0: return T (X1).
             Instruction::Move {
@@ -4444,7 +4426,7 @@ fn heap_term_survives_tail_cycle() {
                 live: 2,
                 bif: minus(&bif),
                 a: Operand::Register(Register::X(0)),
-                b: Operand::Literal(Term::int(1)),
+                b: lit!(Term::int(1)),
                 dst: Register::X(0),
             },
             Instruction::CallOnly {
@@ -4493,7 +4475,7 @@ fn tail_cycle_reaching_an_unsupported_op_stays_on_deopt_but_matches() {
             Instruction::IsEqExact {
                 fail: Label(100),
                 a: Operand::Register(Register::X(0)),
-                b: Operand::Literal(Term::int(0)),
+                b: lit!(Term::int(0)),
             },
             Instruction::Move {
                 src: Operand::Register(Register::X(1)),
@@ -4506,7 +4488,7 @@ fn tail_cycle_reaching_an_unsupported_op_stays_on_deopt_but_matches() {
                 live: 2,
                 bif: minus(&bif),
                 a: Operand::Register(Register::X(0)),
-                b: Operand::Literal(Term::int(1)),
+                b: lit!(Term::int(1)),
                 dst: Register::X(0),
             },
             Instruction::GcBif2 {
@@ -4514,7 +4496,7 @@ fn tail_cycle_reaching_an_unsupported_op_stays_on_deopt_but_matches() {
                 live: 2,
                 bif: plus(&bif),
                 a: Operand::Register(Register::X(1)),
-                b: Operand::Literal(Term::int(1)),
+                b: lit!(Term::int(1)),
                 dst: Register::X(1),
             },
             Instruction::CallOnly {
@@ -4540,7 +4522,7 @@ fn tail_cycle_reaching_an_unsupported_op_stays_on_deopt_but_matches() {
                 Instruction::IsEqExact {
                     fail: Label(100),
                     a: Operand::Register(Register::X(0)),
-                    b: Operand::Literal(Term::int(0)),
+                    b: lit!(Term::int(0)),
                 },
                 Instruction::Move {
                     src: Operand::Register(Register::X(1)),
@@ -4553,7 +4535,7 @@ fn tail_cycle_reaching_an_unsupported_op_stays_on_deopt_but_matches() {
                     live: 2,
                     bif: minus(&bif),
                     a: Operand::Register(Register::X(0)),
-                    b: Operand::Literal(Term::int(1)),
+                    b: lit!(Term::int(1)),
                     dst: Register::X(0),
                 },
                 Instruction::GcBif2 {
@@ -4561,7 +4543,7 @@ fn tail_cycle_reaching_an_unsupported_op_stays_on_deopt_but_matches() {
                     live: 2,
                     bif: plus(&bif),
                     a: Operand::Register(Register::X(1)),
-                    b: Operand::Literal(Term::int(1)),
+                    b: lit!(Term::int(1)),
                     dst: Register::X(1),
                 },
                 Instruction::CallExt {
@@ -4930,7 +4912,7 @@ mod callext_native {
                     live: 2,
                     bif: plus(&bif),
                     a: Operand::Register(Register::X(0)),
-                    b: Operand::Literal(Term::int(1)),
+                    b: lit!(Term::int(1)),
                     dst: Register::X(0),
                 },
                 Instruction::Return,
@@ -4971,7 +4953,7 @@ mod callext_native {
                     live: 2,
                     bif: plus(&bif),
                     a: Operand::Register(Register::X(0)),
-                    b: Operand::Literal(Term::int(1000)),
+                    b: lit!(Term::int(1000)),
                     dst: Register::X(0),
                 },
                 Instruction::Return,
@@ -5002,7 +4984,7 @@ mod callext_native {
                     live: 2,
                     bif: plus(&bif),
                     a: Operand::Register(Register::X(0)),
-                    b: Operand::Literal(Term::int(1000)),
+                    b: lit!(Term::int(1000)),
                     dst: Register::X(0),
                 },
                 Instruction::Return,
@@ -5019,7 +5001,7 @@ mod callext_native {
                     live: 2,
                     bif: plus(&bif),
                     a: Operand::Register(Register::X(0)),
-                    b: Operand::Literal(Term::int(1)),
+                    b: lit!(Term::int(1)),
                     dst: Register::X(0),
                 },
                 Instruction::Return,
@@ -5080,7 +5062,7 @@ mod callext_native {
                     live: 2,
                     bif: times(&bif),
                     a: Operand::Register(Register::X(0)),
-                    b: Operand::Literal(Term::int(2)),
+                    b: lit!(Term::int(2)),
                     dst: Register::X(0),
                 },
                 Instruction::Return,
@@ -5142,7 +5124,7 @@ mod callext_native {
                     live: 2,
                     bif: times(&bif),
                     a: Operand::Register(Register::X(0)),
-                    b: Operand::Literal(Term::int(2)),
+                    b: lit!(Term::int(2)),
                     dst: Register::X(0),
                 },
                 Instruction::Return,
@@ -5229,7 +5211,7 @@ mod callext_native {
             bif_slot: None,
         };
         let set_x1 = |n: i64| Instruction::Move {
-            src: Operand::Literal(Term::int(n)),
+            src: lit!(Term::int(n)),
             dst: Register::X(1),
         };
         let (amod, _a_name, hot) = leaf_module(

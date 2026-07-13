@@ -56,7 +56,7 @@ use dreamvm_sched::{
     BEAM_INTERP_STACK_SIZE, BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts,
     kernel_app_keys_from_code_path, pack_app_descriptor_etf,
 };
-use dreamvm_term::{ReprView, Term};
+use dreamvm_term::{OffHeapTerm, ReprView, Term};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
@@ -248,7 +248,7 @@ fn cprof_analyse_call_counts_match_otp() {
     );
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let result: Result<Term, String> = std::thread::scope(|s| {
+    let result: Result<OffHeapTerm, String> = std::thread::scope(|s| {
         std::thread::Builder::new()
             .name("cprof-differential-probe".into())
             .stack_size(BEAM_INTERP_STACK_SIZE)
@@ -261,19 +261,21 @@ fn cprof_analyse_call_counts_match_otp() {
                     },
                     SpawnOpts::default(),
                 );
-                drive_to_exit(&mut sched, &entry)
+                drive_to_exit(&mut sched, &entry).map(|term| OffHeapTerm::detach(&term))
             })
             .expect("spawn cprof probe thread")
             .join()
             .expect("cprof probe thread panicked")
     });
 
-    let analysis = result.unwrap_or_else(|e| {
-        panic!(
-            "cprof_driver:run/0 failed on DREAM (cprof relies on \
+    let analysis = result
+        .unwrap_or_else(|e| {
+            panic!(
+                "cprof_driver:run/0 failed on DREAM (cprof relies on \
              trace_pattern([call_count]) + trace_info(call_count)):\n  {e}"
-        );
-    });
+            );
+        })
+        .into_term();
 
     // Expected C BEAM oracle (OTP 29.0.1):
     //   {cprof_driver, 41, [{{cprof_driver,go,1},21},{{cprof_driver,helper,1},20}]}

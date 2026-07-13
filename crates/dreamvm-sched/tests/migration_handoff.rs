@@ -192,7 +192,7 @@ fn migrate_process_moves_records_mailbox_links_monitors_and_forwards_on_miss() {
         .cross_sched_inbox_sender()
         .send(CrossSchedSignal::Send {
             target: DreamPid::new(p.clone()),
-            msg: Term::from(3i64),
+            msg: dreamvm_term::OffHeapTerm::detach(&Term::from(3i64)),
             token: dreamvm_sched::StagedToken::Preserve,
             priority: false,
         });

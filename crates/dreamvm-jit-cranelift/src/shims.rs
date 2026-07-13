@@ -73,7 +73,7 @@ mod shims_impl {
     use dreamvm_error::NativeOutcome;
     use dreamvm_ir::{BsMatchCommand, Register};
     use dreamvm_term::{
-        BifRef, BinaryMatchContext, ReprView, Term,
+        BifRef, BinaryMatchContext, OffHeapTerm, ReprView, Term,
         fixnum::{FIXNUM_MAX, FIXNUM_MIN, HEAP_TAG_MAX, SMALL_TAG, TAG_MASK, TAG_SHIFT},
     };
 
@@ -374,8 +374,8 @@ mod shims_impl {
         dst: u64,
         _unused: u64,
     ) -> u64 {
-        static TRUE_TERM: OnceLock<Term> = OnceLock::new();
-        static FALSE_TERM: OnceLock<Term> = OnceLock::new();
+        static TRUE_TERM: OnceLock<OffHeapTerm> = OnceLock::new();
+        static FALSE_TERM: OnceLock<OffHeapTerm> = OnceLock::new();
 
         // These terms live in a process-independent `static` and are cloned into
         // a register on EVERY scheduler thread that runs this shim, so the cached
@@ -387,18 +387,16 @@ mod shims_impl {
         let term = if result != 0 {
             TRUE_TERM
                 .get_or_init(|| {
-                    dreamvm_term::with_shared_boxes(|| {
-                        Term::atom("true".parse().expect("valid boolean atom"))
-                    })
+                    OffHeapTerm::detach(&Term::atom("true".parse().expect("valid boolean atom")))
                 })
+                .as_term()
                 .clone()
         } else {
             FALSE_TERM
                 .get_or_init(|| {
-                    dreamvm_term::with_shared_boxes(|| {
-                        Term::atom("false".parse().expect("valid boolean atom"))
-                    })
+                    OffHeapTerm::detach(&Term::atom("false".parse().expect("valid boolean atom")))
                 })
+                .as_term()
                 .clone()
         };
         // SAFETY: frame is a valid JitFrame pointer.

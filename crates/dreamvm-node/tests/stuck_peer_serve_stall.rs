@@ -105,6 +105,7 @@ async fn stuck_peer_does_not_wedge_healthy_peer_delivery() {
         0,
     );
     let big = Term::binary(vec![0x5Au8; 1024 * 1024]);
+    let big = dreamvm_term::OffHeapTerm::detach(&big);
     let mut queued = 0u64;
     for _ in 0..40 {
         if node.send(&stuck_pid, &big, None, None).await.is_err() {

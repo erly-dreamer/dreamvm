@@ -10126,8 +10126,12 @@ async fn flush_pending_dist_sends(node: &mut DreamNode, scheduler: &mut Schedule
                     from = from.inner().id(),
                     "dist_send",
                 );
+                let trace_token = send
+                    .trace_token
+                    .as_ref()
+                    .map(|token| dreamvm_term::OffHeapTerm::detach(&token.to_token_tuple(&from)));
                 let res = node
-                    .send(&target, &send.msg, Some(&from), send.trace_token.as_ref())
+                    .send(&target, &send.msg, Some(&from), trace_token.as_ref())
                     .await;
                 if let Err(ref e) = res {
                     tracing::trace!(
@@ -10715,7 +10719,7 @@ fn deliver_noconnection_spawn_reply(
     // `T`); fall back to the default `spawn_reply` atom when no state was
     // recorded (a plain `spawn_request` with the default reply config).
     let reply_tag = match reply_state.map(|s| s.reply_tag) {
-        Some(t) => t,
+        Some(t) => t.into_term(),
         None => {
             let Ok(spawn_reply_idx) = atom_table.intern("spawn_reply") else {
                 return;
@@ -11961,11 +11965,11 @@ mod tests {
         scheduler.process_table_mut().dist_spawn_reply_state.insert(
             spawn_ref.clone(),
             DistSpawnReplyState {
-                reply_tag: custom_tag.clone(),
+                reply_tag: dreamvm_term::OffHeapTerm::detach(&custom_tag),
                 no_smsg: true,
                 no_emsg: false,
                 monitor: true,
-                monitor_tag: Some(custom_tag.clone()),
+                monitor_tag: Some(dreamvm_term::OffHeapTerm::detach(&custom_tag)),
             },
         );
 
@@ -12080,7 +12084,7 @@ mod tests {
         scheduler.process_table_mut().dist_spawn_reply_state.insert(
             spawn_ref.clone(),
             DistSpawnReplyState {
-                reply_tag: tag,
+                reply_tag: dreamvm_term::OffHeapTerm::detach(&tag),
                 no_smsg: false,
                 no_emsg: true, // success_only: suppress the error reply
                 monitor: false,

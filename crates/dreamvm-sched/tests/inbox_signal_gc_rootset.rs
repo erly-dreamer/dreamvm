@@ -67,17 +67,17 @@ fn inbox_gc_module(atom_table: &AtomTable) -> (DreamModule, dreamvm_term::AtomIn
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::PutList {
-            head: Operand::Literal(Term::int(3)),
-            tail: Operand::Literal(Term::nil()),
+            head: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::int(3))),
+            tail: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::nil())),
             dst: Register::X(2),
         },
         Instruction::PutList {
-            head: Operand::Literal(Term::int(2)),
+            head: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::int(2))),
             tail: Operand::Register(Register::X(2)),
             dst: Register::X(2),
         },
         Instruction::PutList {
-            head: Operand::Literal(Term::int(1)),
+            head: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::int(1))),
             tail: Operand::Register(Register::X(2)),
             dst: Register::X(2),
         },

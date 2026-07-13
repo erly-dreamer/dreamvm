@@ -15,7 +15,7 @@ use std::sync::mpsc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_process::PidGenerator;
-use dreamvm_term::{ReprView, Term as DreamTerm};
+use dreamvm_term::{OffHeapTerm, ReprView, Term as DreamTerm};
 use erly_etf::Term as EtfTerm;
 use erly_node_substrate::{
     GenCallEnvelope, GenCallTag, LinkTarget, NodeSubstrate, SendTarget, SpawnOptions,
@@ -32,6 +32,10 @@ const NODE: &str = "dream@host";
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid atom")
+}
+
+fn off(term: DreamTerm) -> OffHeapTerm {
+    OffHeapTerm::detach(&term)
 }
 
 fn test_pid(id: u32) -> Pid {
@@ -488,7 +492,11 @@ fn host_op_variants_are_clone_and_eq() {
     let reply = HostOp::Reply {
         from: test_pid(2),
         to: test_pid(1),
-        msg: DreamTerm::atom_indexed(dreamvm_term::AtomIndex::pack(atom("ok"), 0, 0)),
+        msg: off(DreamTerm::atom_indexed(dreamvm_term::AtomIndex::pack(
+            atom("ok"),
+            0,
+            0,
+        ))),
     };
     assert_eq!(reply.clone(), reply);
 
@@ -498,7 +506,7 @@ fn host_op_variants_are_clone_and_eq() {
             node: atom("n@h"),
             name: atom("svc"),
         },
-        msg: DreamTerm::nil(),
+        msg: off(DreamTerm::nil()),
     };
     assert_eq!(send.clone(), send);
     assert_ne!(reply, send);

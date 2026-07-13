@@ -59,7 +59,7 @@ use std::thread::{self, JoinHandle};
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use dreamvm_ets::{EtsRegistry, TableOptions, TableType, vec_to_list};
-use dreamvm_term::Term;
+use dreamvm_term::{OffHeapTerm, Term};
 use erly_symbols::{Atom, Pid as ErlPid};
 
 /// Lookups EACH worker performs per timed iteration (keyed shape). Fixed across
@@ -239,7 +239,10 @@ fn bench_combo<M: criterion::measurement::Measurement>(
     let reg = registry_with_table(&format!("{table_tag}_{suffix}"), ttype, read_conc);
     let (ops, spec) = match shape {
         Shape::Keyed => (PER_THREAD_OPS_KEYED, None),
-        Shape::Range => (PER_THREAD_OPS_RANGE, Some(range_spec(RANGE_LO, RANGE_HI))),
+        Shape::Range => (
+            PER_THREAD_OPS_RANGE,
+            Some(OffHeapTerm::detach(&range_spec(RANGE_LO, RANGE_HI))),
+        ),
     };
     for &threads in reader_counts {
         let label = format!("{table_tag}/{threads}r_{suffix}");
@@ -254,7 +257,7 @@ fn bench_combo<M: criterion::measurement::Measurement>(
                     &format!("{table_tag}_{suffix}"),
                     &owner,
                     ops,
-                    spec.as_ref().expect("range spec built above"),
+                    spec.as_ref().expect("range spec built above").as_term(),
                 ),
             })
         };

@@ -74,7 +74,7 @@ pub use alias_registry::{AliasRegistry, AliasTarget, CompletionSender, SharedAli
 // the scheduler's fiber effect arms) should not require a `dreamvm-bif-traits`
 // edge on every consumer.
 pub use dreamvm_bif_traits::KernelMask;
-pub use inbox::{Inbox, InboxEntry, StagedEntry, TakeMatching};
+pub use inbox::{Inbox, InboxEntry, StagedEntry, StagedMsgToken, StagedSignal, TakeMatching};
 pub use live_set::{LiveSet, SharedLiveSet};
 pub use name_registry::{NameRegistry, SharedNameRegistry};
 pub use pid_gen::PidGenerator;

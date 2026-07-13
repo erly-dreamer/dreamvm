@@ -244,7 +244,8 @@ fn run_placement(otp_ebins: &[PathBuf], mode: &str) -> (bool, bool) {
     let run_fn = sched.atom_table().intern("run").expect("intern run");
     let mode_atom = Term::atom_indexed(sched.atom_table().intern(mode).expect("intern mode"));
 
-    let result: Result<Term, String> = std::thread::scope(|s| {
+    let mode_atom = dreamvm_term::OffHeapTerm::detach(&mode_atom);
+    let result: Result<dreamvm_term::OffHeapTerm, String> = std::thread::scope(|s| {
         std::thread::Builder::new()
             .name(format!("r5-placement-{mode}"))
             .stack_size(BEAM_INTERP_STACK_SIZE)
@@ -253,16 +254,18 @@ fn run_placement(otp_ebins: &[PathBuf], mode: &str) -> (bool, bool) {
                     driver_mod,
                     EntryPoint {
                         function: run_fn,
-                        args: vec![mode_atom],
+                        args: vec![mode_atom.into_term()],
                     },
                     SpawnOpts::default(),
                 );
                 drive_to_exit(&mut sched, &entry)
+                    .map(|term| dreamvm_term::OffHeapTerm::detach(&term))
             })
             .expect("spawn r5-placement probe thread")
             .join()
             .expect("r5-placement probe thread panicked")
     });
+    let result = result.map(|term| term.into_term());
 
     let value = result.unwrap_or_else(|e| {
         panic!(

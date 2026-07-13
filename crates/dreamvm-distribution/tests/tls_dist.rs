@@ -153,6 +153,7 @@ async fn tls_mutual_auth_roundtrip() {
     // acceptor's `poll_all` routes it into the mailbox via the same
     // `router::route_message` path a plaintext peer uses.
     let msg = Term::int(4242);
+    let msg = dreamvm_term::OffHeapTerm::detach(&msg);
     peer.send_term(&target_pid, &msg, None, None, &atom_table, None)
         .await
         .expect("initiator TLS SEND must flush");
@@ -354,6 +355,7 @@ async fn tls_busy_dist_port_parks_then_resumes() {
     // the limit AND any plausible loopback socket buffer, so the residual STAYS
     // queued past the inline `try_flush` and the sender parks.
     let big = Term::binary(vec![0xC3u8; 4 * 1024 * 1024]);
+    let big = dreamvm_term::OffHeapTerm::detach(&big);
 
     // The acceptor is NOT polled yet -> it never reads. The old synchronous TLS
     // send (`write_all`) would DEADLOCK on the full socket; the accumulating

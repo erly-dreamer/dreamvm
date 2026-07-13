@@ -165,11 +165,15 @@ fn run_fixture_scoped(
         std::thread::Builder::new()
             .name("release-restart-intercept-probe".into())
             .stack_size(BEAM_INTERP_STACK_SIZE)
-            .spawn_scoped(s, || run_fixture(sched, module, function))
+            .spawn_scoped(s, || {
+                run_fixture(sched, module, function)
+                    .map(|term| dreamvm_term::OffHeapTerm::detach(&term))
+            })
             .expect("spawn probe thread")
             .join()
             .expect("probe thread panicked")
     })
+    .map(|term| term.into_term())
 }
 
 fn assert_error_tuple(term: &Term, expected_reason: &str) {

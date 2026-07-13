@@ -18,11 +18,11 @@
 //!
 //! # Type choices
 //!
-//! - [`DistEvent::Exit`] / [`DistEvent::MonitorPExit`] carry a raw
-//!   [`Term`] for the exit reason rather than `dreamvm-process`'s
-//!   `ExitReason`. That type lives at layer 6; pulling it here would
-//!   create a layer cycle. The scheduler drain site in chunk 3 converts
-//!   `Term` -> `ExitReason` before writing to `ProcessTable`.
+//! - [`DistEvent::Exit`] / [`DistEvent::MonitorPExit`] carry a detached
+//!   [`OffHeapTerm`] for the exit reason rather than `dreamvm-process`'s
+//!   `ExitReason`. That type lives at layer 6; pulling it here would create a
+//!   layer cycle. The scheduler materializes a process-local term and converts
+//!   it to `ExitReason` before writing to `ProcessTable`.
 //!
 //! - Pids / refs use the in-VM wrappers [`dreamvm_term::Pid`] /
 //!   [`dreamvm_term::Ref`] -- `erly_symbols` canonical types wrapped per
@@ -50,7 +50,7 @@
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use dreamvm_term::{Pid, Port, Ref, Term};
+use dreamvm_term::{OffHeapTerm, Pid, Port, Ref};
 
 /// Soft-cap depth at which the dist inbox flags backlog on the `soft_cap_hits`
 /// counter (resilience metric, item #203).
@@ -197,8 +197,8 @@ impl DistInboxNodeDownCause {
 /// ETF -> DREAM term conversion and `strip_creation` normalization happen
 /// on the dist side before push; the scheduler receives ready-to-apply values.
 ///
-/// Exit reasons are carried as raw [`Term`] and converted to the
-/// process-layer's `ExitReason` at the scheduler drain site (chunk 3).
+/// Term payloads are detached before enqueue and materialized by the receiving
+/// scheduler. Exit reasons are then converted to process-layer `ExitReason`.
 /// This keeps `DistEvent` at layer 5, free of any layer-6 dependency.
 #[derive(Debug, Clone)]
 pub enum DistEvent {
@@ -210,7 +210,7 @@ pub enum DistEvent {
     /// via `deliver_external_with_token` so the receiver can install it
     /// on `remove_message` -- matching OTP's `ERL_MESSAGE_TOKEN` mechanism.
     ///
-    /// Carried as a raw DREAM `Term` (a 5-tuple `{Flags, Label, Serial,
+    /// Carried as a detached DREAM term (a 5-tuple `{Flags, Label, Serial,
     /// Sender, LastCnt}`) rather than the layer-6 `SeqTraceToken` type
     /// to avoid an upward layer dependency. The apply path at layer 6+
     /// converts it via `SeqTraceToken::try_from_term`. This mirrors the
@@ -223,18 +223,18 @@ pub enum DistEvent {
         /// The local destination pid.
         to: ErlPid,
         /// The message term, already converted from ETF.
-        msg: Term,
+        msg: OffHeapTerm,
         /// Seq-trace token from the remote sender, raw 5-tuple term, if any.
-        trace_token: Option<Term>,
+        trace_token: Option<OffHeapTerm>,
     },
     /// An exit signal arriving from a remote peer, either a direct
     /// `EXIT` or a link propagation.
     ///
-    /// `reason` is a raw `Term`; the scheduler converts it to
+    /// `reason` is detached; the scheduler materializes and converts it to
     /// `ExitReason` before writing to `ProcessTable`.
     ///
     /// `trace_token` is `Some` when the wire opcode was `DOP_EXIT_TT` (op 13)
-    /// or `DOP_EXIT2_TT` (op 18).  Carried as a raw DREAM `Term` (a 5-tuple
+    /// or `DOP_EXIT2_TT` (op 18). Carried as a detached DREAM term (a 5-tuple
     /// `{Flags, Label, Serial, Sender, LastCnt}`) for the same layer-separation
     /// reason as [`DistEvent::Send::trace_token`].
     ///
@@ -248,8 +248,8 @@ pub enum DistEvent {
         to: ErlPid,
         /// The remote sender pid.
         from: ErlPid,
-        /// Raw exit reason term; scheduler converts to `ExitReason`.
-        reason: Term,
+        /// Detached exit reason; scheduler converts to `ExitReason`.
+        reason: OffHeapTerm,
         /// `true` if propagated over a link (OTP `EXIT2`); `false`
         /// for a direct `EXIT` (not via link).
         link_exit: bool,
@@ -257,7 +257,7 @@ pub enum DistEvent {
         ///
         /// `Some` when the wire opcode was `DOP_EXIT_TT` (op 13) or
         /// `DOP_EXIT2_TT` (op 18); `None` for plain `DOP_EXIT` / `DOP_EXIT2`.
-        trace_token: Option<Term>,
+        trace_token: Option<OffHeapTerm>,
     },
     /// A remote node established a link to a local process.
     Link {
@@ -308,7 +308,7 @@ pub enum DistEvent {
     },
     /// A `DOWN` signal for a monitor held by a local process.
     ///
-    /// `reason` is a raw `Term`; the scheduler converts before applying.
+    /// `reason` is detached; the scheduler materializes and converts it.
     MonitorPExit {
         /// The local watcher pid that holds the monitor.
         to: ErlPid,
@@ -320,8 +320,8 @@ pub enum DistEvent {
         /// combines the name with the origin monitor's stored node to build
         /// the OTP `{Name, Node}` DOWN object.
         from: DistMonitorObject,
-        /// Raw exit reason term; scheduler converts to `ExitReason`.
-        reason: Term,
+        /// Detached exit reason; scheduler converts to `ExitReason`.
+        reason: OffHeapTerm,
     },
     /// A message sent to a *registered name* on the local node from a remote
     /// peer (`DOP_REG_SEND` op 6 / `DOP_REG_SEND_TT` op 16).
@@ -338,7 +338,7 @@ pub enum DistEvent {
     /// `erts_queue_dist_message(..., token, ...)` call in
     /// `dist.c case DOP_REG_SEND_TT`: `token = tuple[5]`.
     ///
-    /// Carried as a raw DREAM `Term` (a 5-tuple `{Flags, Label, Serial,
+    /// Carried as a detached DREAM term (a 5-tuple `{Flags, Label, Serial,
     /// Sender, LastCnt}`) for the same layer-separation reason as
     /// [`DistEvent::Send::trace_token`].
     ///
@@ -348,14 +348,14 @@ pub enum DistEvent {
         /// The registered name on the local node (e.g. `"pg"`).
         to_name: String,
         /// The message term, already converted from ETF.
-        msg: Term,
+        msg: OffHeapTerm,
         /// Seq-trace token from the remote sender, raw 5-tuple term, if any.
         ///
         /// `Some` when the wire opcode was `DOP_REG_SEND_TT` (op 16); `None`
         /// for plain `DOP_REG_SEND` (op 6). OTP reference: `dist.c` case
         /// `DOP_REG_SEND_TT`: `token = tuple[5]`, then passed to
         /// `erts_queue_dist_message`.
-        trace_token: Option<Term>,
+        trace_token: Option<OffHeapTerm>,
     },
     /// A previously-down (or new) remote node became reachable.
     NodeUp {
@@ -431,7 +431,7 @@ pub enum DistEvent {
     /// the name with `erts_whereis_name_to_id` and drops the message when the
     /// result is not an internal pid (no noproc reply for an ALTACT name exit).
     ///
-    /// `reason` is a raw `Term` (already converted from ETF at collect time);
+    /// `reason` is detached after conversion from ETF at collect time;
     /// the scheduler converts it to `ExitReason` before applying.
     ///
     /// OTP citation: `dist.c:2654-2683` (`DOP_ALTACT_SIG_SEND`,
@@ -442,8 +442,8 @@ pub enum DistEvent {
         name: String,
         /// The remote sender pid (the `from` of the exit).
         from: ErlPid,
-        /// Raw exit reason term; the scheduler converts to `ExitReason`.
-        reason: Term,
+        /// Detached exit reason; the scheduler converts to `ExitReason`.
+        reason: OffHeapTerm,
     },
 
     /// An exit signal targeting a *process alias* on the local node, carried over
@@ -456,7 +456,7 @@ pub enum DistEvent {
     /// unaliased ref is a no-op, matching OTP -- which passes the ref to
     /// `erts_proc_sig_send_dist_exit` and resolves the owner at delivery time.
     ///
-    /// `reason` is a raw `Term` (already converted from ETF at collect time);
+    /// `reason` is detached after conversion from ETF at collect time;
     /// the scheduler converts it to `ExitReason` before applying.
     ///
     /// OTP citation: `dist.c:2649-2683` (`DOP_ALTACT_SIG_SEND`,
@@ -467,8 +467,8 @@ pub enum DistEvent {
         alias: ErlRef,
         /// The remote sender pid (the `from` of the exit).
         from: ErlPid,
-        /// Raw exit reason term; the scheduler converts to `ExitReason`.
-        reason: Term,
+        /// Detached exit reason; the scheduler converts to `ExitReason`.
+        reason: OffHeapTerm,
         /// EEP-76 wire priority flag (`ERTS_DOP_ALTACT_SIG_FLG_PRIO`), carried
         /// verbatim from the inbound `DOP_ALTACT_SIG_SEND` exit. The drain
         /// honours it only when the resolved alias is itself an active priority
@@ -512,7 +512,7 @@ pub enum DistEvent {
         /// The process alias reference on the local node.
         alias: ErlRef,
         /// The message payload, already converted from ETF.
-        msg: Term,
+        msg: OffHeapTerm,
         /// EEP-76 priority flag. `true` only when the message arrived via
         /// `DOP_ALTACT_SIG_SEND` (op 37) with the `ERTS_DOP_ALTACT_SIG_FLG_PRIO`
         /// bit set. The apply site delivers it as a priority message ONLY when
@@ -545,8 +545,8 @@ pub enum DistEvent {
         function: String,
         /// Arity of the function.
         arity: u32,
-        /// Argument list as a `Term` (already converted from ETF).
-        args: Term,
+        /// Detached argument list (already converted from ETF).
+        args: OffHeapTerm,
         /// Whether a link should be established (from the Opts list).
         ///
         /// OTP: `SpawnOption::Link` -> `SPO_LINK`; the reply sets
@@ -877,6 +877,7 @@ impl DistInboxRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dreamvm_term::Term;
 
     fn pid(n: u32) -> ErlPid {
         let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("atom");
@@ -890,7 +891,7 @@ mod tests {
     fn send_event(to_n: u32) -> DistEvent {
         DistEvent::Send {
             to: pid(to_n),
-            msg: atom_term("hello"),
+            msg: OffHeapTerm::detach(&atom_term("hello")),
             trace_token: None,
         }
     }

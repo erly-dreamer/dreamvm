@@ -901,11 +901,13 @@ async fn dream_emits_seq_trace_token_on_remote_send() {
         sender: None,
     };
     token.update_serial_for_send(&from);
+    let token = dreamvm_term::OffHeapTerm::detach(&token.to_token_tuple(&from));
+    let message = dreamvm_term::OffHeapTerm::detach(&dreamvm_term::Term::int(1234));
 
     dream_peer
         .send_term(
             &target,
-            &dreamvm_term::Term::int(1234),
+            &message,
             Some(&from),
             None, // local_id: non-registered local node -> nonode@nohost shapes (fine for this assertion)
             &atom_table,

@@ -86,13 +86,13 @@ pub fn new_shared() -> SharedAliasRegistry {
 /// `Send + Sync` because the whole registry is shared across scheduler threads
 /// behind an `Arc<RwLock<_>>` ([`SharedAliasRegistry`]); the reply channels this
 /// wraps (e.g. `tokio::sync::oneshot::Sender`) are themselves `Send + Sync`.
-pub struct CompletionSender(Box<dyn FnOnce(Term) + Send + Sync>);
+pub struct CompletionSender(Box<dyn FnOnce(dreamvm_term::OffHeapTerm) + Send + Sync>);
 
 impl CompletionSender {
     /// Wrap a non-blocking, one-shot send closure. The scheduler / host layer
     /// builds this around its reply channel (e.g. `tokio::sync::oneshot::Sender`)
     /// so the runtime dependency never reaches this crate.
-    pub fn new(send: impl FnOnce(Term) + Send + Sync + 'static) -> Self {
+    pub fn new(send: impl FnOnce(dreamvm_term::OffHeapTerm) + Send + Sync + 'static) -> Self {
         Self(Box::new(send))
     }
 
@@ -100,7 +100,7 @@ impl CompletionSender {
     /// caller gave up) is a silent no-op, matching BEAM's drop of a reply to a
     /// departed process.
     pub fn send(self, term: Term) {
-        (self.0)(term)
+        (self.0)(dreamvm_term::OffHeapTerm::detach(&term))
     }
 }
 
@@ -280,7 +280,7 @@ mod tests {
     /// sender unregisters the alias in the same step.
     #[test]
     fn channel_alias_receives_term_and_unregisters() {
-        let sink: Arc<Mutex<Vec<Term>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink: Arc<Mutex<Vec<dreamvm_term::OffHeapTerm>>> = Arc::new(Mutex::new(Vec::new()));
         let mut reg = AliasRegistry::default();
         let a = alias_ref(2);
 
@@ -296,7 +296,7 @@ mod tests {
 
         assert_eq!(
             *sink.lock().expect("sink lock"),
-            vec![Term::from(42i64)],
+            vec![dreamvm_term::OffHeapTerm::detach(&Term::from(42i64))],
             "the reply term reached the channel"
         );
         assert!(reg.is_empty(), "taking the sender unregistered the alias");
@@ -306,7 +306,7 @@ mod tests {
     /// (c) A late second reply to a spent channel alias finds nothing and drops.
     #[test]
     fn late_reply_to_spent_channel_alias_drops_silently() {
-        let sink: Arc<Mutex<Vec<Term>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink: Arc<Mutex<Vec<dreamvm_term::OffHeapTerm>>> = Arc::new(Mutex::new(Vec::new()));
         let mut reg = AliasRegistry::default();
         let a = alias_ref(3);
 

@@ -109,7 +109,7 @@ pub(crate) fn spawn_supervised<F>(
                     let reason = dreamvm_resources::rust_panic_reason(&payload);
                     let _ = route.host_op_tx.send(HostOp::TerminateLocal {
                         pid: route.pid,
-                        reason: Some(reason),
+                        reason: Some(dreamvm_term::OffHeapTerm::detach(&reason)),
                     });
                 }
             }

@@ -455,7 +455,7 @@ pub struct VmRegistries {
     /// OTP analog: `erts_system_monitor` global in `erl_bif_trace.c`, set by
     /// `set_system_monitor` and read by `system_monitor_get` / the GC and
     /// scheduler probe sites.
-    pub system_monitor: RwLock<Option<(erly_symbols::Pid, dreamvm_term::Term)>>,
+    pub system_monitor: RwLock<Option<(erly_symbols::Pid, dreamvm_term::OffHeapTerm)>>,
 
     /// Parsed feature bits for the active system monitor options.
     ///
@@ -475,7 +475,7 @@ pub struct VmRegistries {
     ///
     /// OTP analog: `system_profile` global in `erl_bif_trace.c`, set by
     /// `system_profile_2` and read by `system_profile_get`.
-    pub system_profile: RwLock<Option<(erly_symbols::Pid, dreamvm_term::Term)>>,
+    pub system_profile: RwLock<Option<(erly_symbols::Pid, dreamvm_term::OffHeapTerm)>>,
 
     /// Cheap "is any system_profile target registered" gate mirroring the
     /// `Option` in [`Self::system_profile`]. The scheduler consults

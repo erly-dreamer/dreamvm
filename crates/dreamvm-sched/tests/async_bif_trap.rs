@@ -27,7 +27,7 @@ use dreamvm_error::NativeOutcome;
 use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, Operand, Register};
 use dreamvm_process::{ProcessStatus, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{AtomIndex, ReprView, Term};
+use dreamvm_term::{AtomIndex, OffHeapTerm, ReprView, Term};
 
 /// Extract a `Term` from `NativeOutcome::Return`, panicking on `Trap`.
 ///
@@ -123,7 +123,7 @@ fn worker_module(atom_table: &AtomTable, name: &str) -> (DreamModule, AtomIndex)
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::Move {
-            src: Operand::Literal(Term::from(99i64)),
+            src: Operand::Literal(OffHeapTerm::detach(&Term::from(99i64))),
             dst: Register::X(0),
         },
         Instruction::Return,
@@ -678,7 +678,9 @@ fn exit_interrupt_delivers_completed_trap_result() {
     // The op completes: replace the (genuinely pending) recv future with an
     // already-Ready one. Dropping the real future cancels its I/O task, which
     // is fine -- the process is still TrapWaiting on `pending_trap`.
-    let marker = Term::atom(erly_symbols::Atom::from_utf8(b"a2_completed_result").expect("atom"));
+    let marker = OffHeapTerm::detach(&Term::atom(
+        erly_symbols::Atom::from_utf8(b"a2_completed_result").expect("atom"),
+    ));
     {
         let proc = sched
             .process_table_mut()
@@ -688,7 +690,7 @@ fn exit_interrupt_delivers_completed_trap_result() {
             proc.pending_trap.is_some(),
             "setup must leave a real trap installed"
         );
-        proc.pending_trap = Some(Box::pin(std::future::ready(Ok(marker))));
+        proc.pending_trap = Some(Box::pin(async move { Ok(marker.into_term()) }));
     }
 
     push_abnormal_exit(&mut sched, &receiver);
@@ -771,16 +773,17 @@ fn exit_interrupt_delivers_completed_trap_exception() {
         .flags
         .trap_exit = true;
 
-    let marker =
-        Term::atom(erly_symbols::Atom::from_utf8(b"a2_completed_exception").expect("atom"));
+    let marker = OffHeapTerm::detach(&Term::atom(
+        erly_symbols::Atom::from_utf8(b"a2_completed_exception").expect("atom"),
+    ));
     {
         let proc = sched
             .process_table_mut()
             .get_mut(&receiver)
             .expect("receiver in table");
-        proc.pending_trap = Some(Box::pin(std::future::ready(Err(
-            dreamvm_error::Exception::exit(marker),
-        ))));
+        proc.pending_trap = Some(Box::pin(async move {
+            Err(dreamvm_error::Exception::exit(marker.into_term()))
+        }));
     }
 
     push_abnormal_exit(&mut sched, &receiver);
@@ -850,7 +853,7 @@ fn tail_cross_process_info_module(
         // --- helper/1 ---
         Instruction::Label { n: 2 },
         Instruction::Move {
-            src: Operand::Literal(dictionary),
+            src: Operand::Literal(OffHeapTerm::detach(&dictionary)),
             dst: Register::X(1),
         },
         Instruction::CallExtOnly {

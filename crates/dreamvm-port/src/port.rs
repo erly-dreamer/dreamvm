@@ -46,7 +46,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 #[cfg(unix)]
 use command_fds::{CommandFdExt, FdMapping};
 use dreamvm_error::{Exception, NativeOutcome};
-use dreamvm_process::ExitReason;
 use dreamvm_resources::env_store::EnvStore;
 use dreamvm_resources::io_accounting::IoAccounting;
 use dreamvm_term::Term;
@@ -367,8 +366,9 @@ impl PortConfig {
 ///   `exit_status` option).
 /// - `{Port, closed}` -- port was closed (by `port_close/1` or owner exit).
 /// - `Exit` -- the port terminated on natural child EOF without the `eof`
-///   option. Carries an [`ExitReason`] (`normal` for a clean EOF). This is
-///   *not* a mailbox message: the scheduler converts it into a port-exit
+///   option. This payload-free marker always means `normal`; abnormal child
+///   status travels separately as `ExitStatus`. It is *not* a mailbox message:
+///   the scheduler converts it into a port-exit
 ///   signal to the owner (`{'EXIT', Port, Reason}` to a trapping owner, or a
 ///   silent unlink for a non-trapping owner on a `normal` reason). OTP:
 ///   `driver_failure_eof` -> `driver_failure_term(ix, NIL, 1)` ->
@@ -403,10 +403,19 @@ pub enum PortMessage {
     ExitStatus(i32),
     /// Port was closed (port_close/1 or owner exit).
     Closed,
-    /// The port terminated on natural child EOF (no `eof` option). Carries the
-    /// port-exit reason (`ExitReason::Normal` for a clean EOF). Delivered to
-    /// the owner as a port-exit *signal*, not a mailbox tuple.
-    Exit(ExitReason),
+    /// The port terminated on natural EOF (no `eof` option).
+    ///
+    /// Both producers are clean-EOF paths and therefore always mean the atom
+    /// `normal`: the spawned-child reader after EOF and the fd-reader after
+    /// EOF. Abnormal child status is reported separately as [`ExitStatus`],
+    /// and explicit closes use [`Closed`]. The scheduler reconstructs the
+    /// `normal` exit reason when it turns this marker into a port-exit signal.
+    /// Keeping this variant payload-free also keeps raw VM terms out of the
+    /// reader-task channel.
+    ///
+    /// [`ExitStatus`]: Self::ExitStatus
+    /// [`Closed`]: Self::Closed
+    Exit,
 }
 
 /// Shared delivery-side signals for a port reader.
@@ -918,7 +927,7 @@ impl Port {
                 } else {
                     // No `eof` option: the port terminates on EOF and the
                     // owner receives a port-exit signal with reason `normal`.
-                    if tx.send(PortMessage::Exit(ExitReason::Normal)).await.is_ok() {
+                    if tx.send(PortMessage::Exit).await.is_ok() {
                         note_message_pending(&pending_for_task, &notify_for_task);
                     }
                 }
@@ -1099,7 +1108,7 @@ impl Port {
                 if tx.send(PortMessage::Eof).await.is_ok() {
                     note_message_pending(&pending_for_task, &notify_for_task);
                 }
-            } else if tx.send(PortMessage::Exit(ExitReason::Normal)).await.is_ok() {
+            } else if tx.send(PortMessage::Exit).await.is_ok() {
                 note_message_pending(&pending_for_task, &notify_for_task);
             }
         });
@@ -1275,11 +1284,6 @@ impl Port {
         let busy = Arc::clone(&self.busy);
         let busy_notify = Arc::clone(&self.busy_notify);
         let fut = async move {
-            let true_atom =
-                Term::atom(erly_symbols::Atom::from_utf8(b"true").expect("static atom"));
-            let error_atom =
-                Term::atom(erly_symbols::Atom::from_utf8(b"error").expect("static atom"));
-
             // Chunk 2 -- suspend the sender on a busy port. This is DREAM's
             // analogue of OTP's `erts_suspend(BIF_P, .., prt)`: the process parks
             // (as an async trap) until the port drains below the low watermark
@@ -1309,7 +1313,7 @@ impl Port {
                 None => {
                     // Stdin was already closed (port closed or prior write error).
                     // Return the error atom; the caller raises `badarg`.
-                    error_atom
+                    Term::atom(erly_symbols::Atom::from_utf8(b"error").expect("static atom"))
                 }
                 Some(stdin) => match stdin.write_all(&framed).await {
                     Ok(()) => match stdin.flush().await {
@@ -1329,18 +1333,20 @@ impl Port {
                             // on the other end (the peer origin) blocks. For a
                             // spawned-child stdin pipe the flush is a no-op.
                             bytes_out.fetch_add(payload_len as u64, Ordering::Relaxed);
-                            true_atom
+                            Term::atom(erly_symbols::Atom::from_utf8(b"true").expect("static atom"))
                         }
                         Err(_) => {
                             *guard = None;
-                            error_atom
+                            Term::atom(
+                                erly_symbols::Atom::from_utf8(b"error").expect("static atom"),
+                            )
                         }
                     },
                     Err(_) => {
                         // Broken pipe: clear the handle so subsequent writes
                         // immediately fail rather than hanging on a closed pipe.
                         *guard = None;
-                        error_atom
+                        Term::atom(erly_symbols::Atom::from_utf8(b"error").expect("static atom"))
                     }
                 },
             };
@@ -2274,7 +2280,7 @@ mod tests {
     #[test]
     fn natural_eof_emits_port_exit_normal_without_options() {
         // No `eof`, no `exit_status`: a clean child EOF emits a single
-        // `PortMessage::Exit(Normal)` -- the port-exit signal the scheduler
+        // `PortMessage::Exit` -- the normal port-exit signal the scheduler
         // delivers to the owner. OTP: `driver_failure_eof` ->
         // `erts_deliver_port_exit(prt, id, am_normal, 0, 0)`.
         let handle = local_handle();
@@ -2287,17 +2293,9 @@ mod tests {
         handle.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(200)).await });
 
         let msgs = port.drain_messages();
-        let exit_reason = msgs.iter().find_map(|m| {
-            if let PortMessage::Exit(r) = m {
-                Some(r.clone())
-            } else {
-                None
-            }
-        });
-        assert_eq!(
-            exit_reason,
-            Some(ExitReason::Normal),
-            "natural EOF without options must emit Exit(Normal), got {msgs:?}"
+        assert!(
+            msgs.iter().any(|m| matches!(m, PortMessage::Exit)),
+            "natural EOF without options must emit the normal Exit marker, got {msgs:?}"
         );
         assert!(
             !msgs.iter().any(|m| matches!(m, PortMessage::Eof)),
@@ -2331,7 +2329,7 @@ mod tests {
             "`eof` option must deliver {{Port, eof}}, got {msgs:?}"
         );
         assert!(
-            !msgs.iter().any(|m| matches!(m, PortMessage::Exit(_))),
+            !msgs.iter().any(|m| matches!(m, PortMessage::Exit)),
             "`eof` option must suppress the port-exit signal, got {msgs:?}"
         );
     }
@@ -2357,7 +2355,7 @@ mod tests {
                 empty_streak = 0;
                 let saw_exit = batch
                     .iter()
-                    .any(|m| matches!(m, PortMessage::Exit(_) | PortMessage::Eof));
+                    .any(|m| matches!(m, PortMessage::Exit | PortMessage::Eof));
                 all.extend(batch);
                 if saw_exit {
                     break;
@@ -2717,15 +2715,14 @@ mod tests {
             "exit_status:true must deliver ExitStatus(0), got {msgs:?}"
         );
         assert!(
-            msgs.iter()
-                .any(|m| matches!(m, PortMessage::Exit(ExitReason::Normal))),
+            msgs.iter().any(|m| matches!(m, PortMessage::Exit)),
             "exit_status does not replace the port-exit signal, got {msgs:?}"
         );
         // Ordering: the status message precedes the exit signal.
         let status_pos = msgs
             .iter()
             .position(|m| matches!(m, PortMessage::ExitStatus(_)));
-        let exit_pos = msgs.iter().position(|m| matches!(m, PortMessage::Exit(_)));
+        let exit_pos = msgs.iter().position(|m| matches!(m, PortMessage::Exit));
         assert!(
             status_pos < exit_pos,
             "{{Port,{{exit_status,N}}}} must precede the exit signal, got {msgs:?}"
@@ -2817,7 +2814,7 @@ mod tests {
             "closing the In pipe with eof:true must deliver Eof, got {msgs:?}"
         );
         assert!(
-            !msgs.iter().any(|m| matches!(m, PortMessage::Exit(_))),
+            !msgs.iter().any(|m| matches!(m, PortMessage::Exit)),
             "eof:true must suppress the terminating Exit signal, got {msgs:?}"
         );
 

@@ -88,7 +88,7 @@ use std::sync::{Arc, Mutex};
 #[cfg(loom)]
 use loom::sync::{Arc, Mutex};
 
-use dreamvm_term::{Pid, Term};
+use dreamvm_term::{OffHeapTerm, Pid, Term};
 
 use crate::http_delivery::{HttpParsed, http_parsed_to_term};
 
@@ -123,7 +123,7 @@ pub enum SocketMessage {
     /// of which defer their cons spine to in-slot delivery.
     Framed {
         /// The already-framed binary payload term.
-        payload: Term,
+        payload: OffHeapTerm,
     },
     /// A de-framed `{mode, list}` payload carried as RAW BYTES, so its charlist
     /// cons spine is built in [`message_term`] -- on the scheduler thread at
@@ -241,7 +241,7 @@ struct SocketRegistration {
     owner: Pid,
     /// The socket term handle (`Repr::Resource`) that user code matches on as
     /// the `Socket` element of each message tuple.
-    socket_term: Term,
+    socket_term: OffHeapTerm,
     /// TCP vs TLS: selects the atom family.
     kind: SocketKind,
     /// Current active-mode state.
@@ -436,7 +436,7 @@ impl SocketDeliveryRegistry {
             id,
             SocketRegistration {
                 owner,
-                socket_term,
+                socket_term: OffHeapTerm::detach(&socket_term),
                 kind,
                 active: ActiveMode::Passive,
                 rx: None,
@@ -586,7 +586,7 @@ impl SocketDeliveryRegistry {
                         let emit_passive = s.active.consume_one();
                         out.push(PendingDelivery {
                             owner: s.owner.clone(),
-                            socket_term: s.socket_term.clone(),
+                            socket_term: s.socket_term.as_term().clone(),
                             kind: s.kind,
                             message: SocketMessage::Data(bytes),
                             emit_passive,
@@ -605,7 +605,7 @@ impl SocketDeliveryRegistry {
                         let emit_passive = s.active.consume_one();
                         out.push(PendingDelivery {
                             owner: s.owner.clone(),
-                            socket_term: s.socket_term.clone(),
+                            socket_term: s.socket_term.as_term().clone(),
                             kind: s.kind,
                             message: framed,
                             emit_passive,
@@ -620,7 +620,7 @@ impl SocketDeliveryRegistry {
                         let emit_passive = s.active.consume_one();
                         out.push(PendingDelivery {
                             owner: s.owner.clone(),
-                            socket_term: s.socket_term.clone(),
+                            socket_term: s.socket_term.as_term().clone(),
                             kind: s.kind,
                             message: SocketMessage::Datagram { from, data, list },
                             emit_passive,
@@ -633,7 +633,7 @@ impl SocketDeliveryRegistry {
                         // active messages.
                         out.push(PendingDelivery {
                             owner: s.owner.clone(),
-                            socket_term: s.socket_term.clone(),
+                            socket_term: s.socket_term.as_term().clone(),
                             kind: s.kind,
                             message: close_or_err,
                             emit_passive: false,
@@ -842,7 +842,7 @@ where
             Term::tuple(vec![
                 atom(data_atom),
                 delivery.socket_term.clone(),
-                payload.clone(),
+                payload.as_term().clone(),
             ])
         }
         SocketMessage::FramedHttp { parsed, binary } => {

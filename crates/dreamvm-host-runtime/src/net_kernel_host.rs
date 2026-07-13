@@ -134,14 +134,14 @@ const NET_KERNEL: &[u8] = b"net_kernel";
 pub struct SupervisedNetKernelHost {
     /// The inbound bridge to the drive task: each mailbox message (a
     /// `'$gen_call'` envelope or a node-event sentinel) is forwarded here.
-    inbound_tx: UnboundedSender<DreamTerm>,
+    inbound_tx: UnboundedSender<dreamvm_term::OffHeapTerm>,
 }
 
 /// The receiver half of the inbound bridge, returned by
 /// [`SupervisedNetKernelHost::new`] and consumed by
 /// [`SupervisedNetKernelHost::start`].
 pub struct NetKernelHostInbound {
-    rx: UnboundedReceiver<DreamTerm>,
+    rx: UnboundedReceiver<dreamvm_term::OffHeapTerm>,
     connect_state: Arc<ConnectState>,
 }
 
@@ -156,7 +156,7 @@ impl SupervisedNetKernelHost {
     /// will own the host; the inbound half carries it into the async task.
     #[must_use]
     pub fn new(connect_state: Arc<ConnectState>) -> (Self, NetKernelHostInbound) {
-        let (inbound_tx, rx) = unbounded_channel::<DreamTerm>();
+        let (inbound_tx, rx) = unbounded_channel::<dreamvm_term::OffHeapTerm>();
         (
             Self { inbound_tx },
             NetKernelHostInbound { rx, connect_state },
@@ -255,7 +255,9 @@ impl dreamvm_rust_process::RustProcess for SupervisedNetKernelHost {
     /// host is shutting down), so the message is dropped. Returns no inline
     /// replies: the reply path is the `HostOp` channel.
     fn handle_message(&mut self, msg: DreamTerm) -> Vec<DreamTerm> {
-        let _ = self.inbound_tx.send(msg);
+        let _ = self
+            .inbound_tx
+            .send(dreamvm_term::OffHeapTerm::detach(&msg));
         Vec::new()
     }
 }
@@ -356,7 +358,7 @@ impl NetKernelState {
 /// to a [`SubstrateEvent`] and applied), a `'$gen_call'` (served + replied), or
 /// anything else (dropped without reply, like any non-protocol info message).
 async fn drive(
-    mut inbound_rx: UnboundedReceiver<DreamTerm>,
+    mut inbound_rx: UnboundedReceiver<dreamvm_term::OffHeapTerm>,
     host_op_tx: HostOpSender,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
@@ -374,7 +376,7 @@ async fn drive(
         // Convert the DREAM mailbox term to erly's etf::Term, then route it. A
         // term that does not convert is dropped (a non-protocol info message
         // gets no reply).
-        let Ok(etf_term) = dream_to_etf(&dream_term, &atom_table) else {
+        let Ok(etf_term) = dream_to_etf(dream_term.as_term(), &atom_table) else {
             continue;
         };
 

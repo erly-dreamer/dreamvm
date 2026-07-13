@@ -45,6 +45,12 @@ use dreamvm_jit_cranelift::{
 use dreamvm_loader::parse_beam;
 use dreamvm_term::{AtomIndex, Term};
 
+macro_rules! lit {
+    ($term:expr) => {
+        Operand::Literal(dreamvm_term::OffHeapTerm::detach(&$term))
+    };
+}
+
 // ---------------------------------------------------------------------------
 // Test helpers
 // ---------------------------------------------------------------------------
@@ -422,7 +428,7 @@ fn recursion_segment_lattice_flushes_before_allocate_deopt() {
         Instruction::IsEqExact {
             fail: Label(3),
             a: Operand::Register(Register::X(0)),
-            b: Operand::Literal(Term::int(0)),
+            b: lit!(Term::int(0)),
         },
         Instruction::Return,
         Instruction::Label { n: 3 },
@@ -431,7 +437,7 @@ fn recursion_segment_lattice_flushes_before_allocate_deopt() {
             live: 1,
             bif: minus,
             a: Operand::Register(Register::X(0)),
-            b: Operand::Literal(Term::int(1)),
+            b: lit!(Term::int(1)),
             dst: Register::X(1),
         },
         // The JIT scratch Y stack has 256 slots, so this forces
@@ -886,7 +892,7 @@ fn is_eq_exact_with_y_reg_operand_deopts() {
         Instruction::IsEqExact {
             fail: Label(0),
             a: Operand::Register(Register::Y(0)),
-            b: Operand::Literal(Term::int(42)),
+            b: lit!(Term::int(42)),
         },
         Instruction::Return,
     ];
@@ -1098,7 +1104,7 @@ fn is_ge_and_is_lt_with_y_reg_operand_deopt() {
             Instruction::IsGe {
                 fail: Label(0),
                 a: Operand::Register(Register::Y(0)),
-                b: Operand::Literal(Term::int(0)),
+                b: lit!(Term::int(0)),
             },
             Instruction::Return,
         ];
@@ -1138,7 +1144,7 @@ fn is_ge_and_is_lt_with_y_reg_operand_deopt() {
             Instruction::Label { n: 4 },
             Instruction::IsLt {
                 fail: Label(0),
-                a: Operand::Literal(Term::int(0)),
+                a: lit!(Term::int(0)),
                 b: Operand::Register(Register::Y(0)),
             },
             Instruction::Return,
@@ -1474,19 +1480,22 @@ fn select_val_float_key_does_not_match_int_scrutinee() {
         Instruction::SelectVal {
             src: Operand::Register(Register::X(0)),
             fail: Label(4),
-            cases: vec![(Term::float(1.0), Label(3))],
+            cases: vec![(
+                dreamvm_term::OffHeapTerm::detach(&Term::float(1.0)),
+                Label(3),
+            )],
         },
         Instruction::Label { n: 3 },
         // Reached only if Int(1) matched Float(1.0) -- wrong; result 42 flags the bug.
         Instruction::Move {
-            src: Operand::Literal(Term::int(42)),
+            src: lit!(Term::int(42)),
             dst: Register::X(0),
         },
         Instruction::Return,
         Instruction::Label { n: 4 },
         // Reached when no case matched -- correct =:= behaviour; result 99.
         Instruction::Move {
-            src: Operand::Literal(Term::int(99)),
+            src: lit!(Term::int(99)),
             dst: Register::X(0),
         },
         Instruction::Return,
@@ -1691,7 +1700,7 @@ fn cache_keys_on_module_identity_not_just_name_arity() {
             },
             Instruction::Label { n: 2 },
             Instruction::Move {
-                src: Operand::Literal(Term::int(1)),
+                src: lit!(Term::int(1)),
                 dst: Register::X(0),
             },
             Instruction::Return,

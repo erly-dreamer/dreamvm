@@ -59,7 +59,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{AtomLowerer, DreamModule};
 use dreamvm_process::ExitReason;
 use dreamvm_sched::{BEAM_INTERP_STACK_SIZE, EntryPoint, RunResult, Scheduler, SpawnOpts};
-use dreamvm_term::{ReprView, Term};
+use dreamvm_term::{OffHeapTerm, ReprView, Term};
 
 // ---------------------------------------------------------------------------
 // Helpers (same shape as gen_event_probe.rs)
@@ -276,7 +276,7 @@ fn r2_sys_chain_suspend_change_code_resume() {
 
     // The sys-chain involves selective receives (every gen:call) which needs
     // the full interp stack, so spawn + drive on a large-stack thread.
-    let result: Result<Term, String> = std::thread::scope(|s| {
+    let result: Result<OffHeapTerm, String> = std::thread::scope(|s| {
         std::thread::Builder::new()
             .name("r2-sys-chain-probe".into())
             .stack_size(BEAM_INTERP_STACK_SIZE)
@@ -289,24 +289,26 @@ fn r2_sys_chain_suspend_change_code_resume() {
                     },
                     SpawnOpts::default(),
                 );
-                drive_to_exit(&mut sched, &entry)
+                drive_to_exit(&mut sched, &entry).map(|term| OffHeapTerm::detach(&term))
             })
             .expect("spawn r2-sys-chain probe thread")
             .join()
             .expect("r2-sys-chain probe thread panicked")
     });
 
-    let value = result.unwrap_or_else(|e| {
-        panic!(
-            "r2_sys_chain_probe: the driver did not return cleanly.\n\
+    let value = result
+        .unwrap_or_else(|e| {
+            panic!(
+                "r2_sys_chain_probe: the driver did not return cleanly.\n\
              The driver crashes with a badmatch on ANY sys-chain divergence: a \
              wrong sys:get_status shape, a SysState not flipping to suspended/back \
              to running, a code_change callback that did not fire with the right \
              (OldVsn, Extra), or a behaviour-routing mistake (code_change/3 vs /4).\n\
              First failure:\n  {e}\n\n\
              Hint: DREAMVM_TRACE_DISPATCH=1 for a dispatch trace."
-        )
-    });
+            )
+        })
+        .into_term();
 
     // The driver returns {pass, [{gen_server, GSStatus}, {gen_statem, STStatus},
     // {supervisor, SVStatus}]}. Re-assert the top-level pass tag here so a

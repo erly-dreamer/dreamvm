@@ -9713,12 +9713,16 @@ mod tests {
                 tokio::runtime::Handle::try_current().is_err(),
                 "test thread must have no entered runtime"
             );
-            tokio_handle().map(|_| ())
+            tokio_handle()
+                .map(|_| ())
+                .map_err(dreamvm_error::OffHeapException::detach)
         })
         .join()
         .expect("worker thread must not panic");
 
-        let exc = outcome.expect_err("tokio_handle with no runtime must return an exception");
+        let exc = outcome
+            .expect_err("tokio_handle with no runtime must return an exception")
+            .into_exception();
         match exc.value.view() {
             ReprView::Atom(a) => assert_eq!(
                 a.atom().as_str(),
@@ -9789,16 +9793,16 @@ mod tests {
 
         // Accept on a helper thread: the accept also traps, and its synchronous
         // off-slot fallback would otherwise deadlock against the connect below.
-        let listener_for_accept = listener_rref_t.clone();
+        let listener_for_accept = dreamvm_term::OffHeapTerm::detach(&listener_rref_t);
         let accept_registry = current_or_standalone_tls_registry();
         let (srv_tx, srv_rx) = std::sync::mpsc::channel::<()>();
         let accept_handle = std::thread::spawn(move || {
             let _enter = rt().enter();
             set_current_tls_registry(accept_registry);
-            let r = t_accept_1(listener_for_accept).expect("accept must not raise");
+            let r = t_accept_1(listener_for_accept.into_term()).expect("accept must not raise");
             clear_current_tls_registry();
             srv_tx.send(()).ok();
-            r
+            dreamvm_term::OffHeapTerm::detach(&r)
         });
 
         // Give the acceptor a beat to reach its await before connecting.
@@ -9813,7 +9817,7 @@ mod tests {
         );
         let client_rref_t = rref_term(&connect_result);
 
-        let server_rref_t = rref_term(&accept_handle.join().expect("accept thread"));
+        let server_rref_t = rref_term(&accept_handle.join().expect("accept thread").into_term());
         (listener_rref_t, server_rref_t, client_rref_t)
     }
 

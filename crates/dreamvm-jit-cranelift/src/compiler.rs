@@ -1435,7 +1435,7 @@ fn encode_cmp_operand(state: &mut State, op: &Operand) -> u64 {
             // somehow reached; the function should have been rejected earlier.
             state.pin_literal(Term::nil()) | LIT_FLAG
         }
-        Operand::Literal(t) => state.pin_literal(t.clone()) | LIT_FLAG,
+        Operand::Literal(t) => state.pin_literal(t.as_term().clone()) | LIT_FLAG,
     }
 }
 
@@ -1443,7 +1443,7 @@ fn encode_process_operand(state: &mut State, op: &Operand) -> u64 {
     match op {
         Operand::Register(Register::X(i)) => *i as u64,
         Operand::Register(Register::Y(i)) => Y_REG_FLAG | u64::from(*i),
-        Operand::Literal(t) => state.pin_literal(t.clone()) | LIT_FLAG,
+        Operand::Literal(t) => state.pin_literal(t.as_term().clone()) | LIT_FLAG,
     }
 }
 
@@ -6925,8 +6925,12 @@ fn emit_instrs(
                 let src_e = encode_cmp_operand(state, src);
                 let sv = builder.ins().iconst(I64, src_e as i64);
                 let av = builder.ins().iconst(I64, *arity as i64);
-                let tag_e =
-                    encode_cmp_operand(state, &Operand::Literal(Term::atom_indexed(tag.clone())));
+                let tag_e = encode_cmp_operand(
+                    state,
+                    &Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::atom_indexed(
+                        tag.clone(),
+                    ))),
+                );
                 let tv = builder.ins().iconst(I64, tag_e as i64);
                 let ret = call_shim!(
                     builder,
@@ -7042,8 +7046,10 @@ fn emit_instrs(
                 );
                 let src_e = encode_cmp_operand(state, src);
                 let sv = builder.ins().iconst(I64, src_e as i64);
-                let case_pairs: Vec<(Term, u32)> =
-                    cases.iter().map(|(t, l)| (t.clone(), l.0)).collect();
+                let case_pairs: Vec<(Term, u32)> = cases
+                    .iter()
+                    .map(|(t, l)| (t.as_term().clone(), l.0))
+                    .collect();
                 let cases_len = case_pairs.len();
                 let cptr = state.pin_cases(case_pairs);
                 let cpv = builder.ins().iconst(I64, cptr as i64);
@@ -9470,7 +9476,7 @@ fn emit_move(
             );
         }
         (Operand::Literal(t), Register::X(d)) => {
-            let ptr = state.pin_literal(t.clone());
+            let ptr = state.pin_literal(t.as_term().clone());
             let pv = builder.ins().iconst(I64, ptr as i64);
             let dv = builder.ins().iconst(I64, d as i64);
             call_shim!(
@@ -9485,7 +9491,7 @@ fn emit_move(
             );
         }
         (Operand::Literal(t), Register::Y(d)) => {
-            let ptr = state.pin_literal(t.clone());
+            let ptr = state.pin_literal(t.as_term().clone());
             let pv = builder.ins().iconst(I64, ptr as i64);
             let dv = builder.ins().iconst(I64, d as i64);
             call_shim!(
@@ -10798,7 +10804,9 @@ fn fixnum_cmp_cc(op: IntFastOp) -> Option<IntCC> {
     }
 }
 
-fn small_int_select_cases(cases: &[(Term, Label)]) -> Option<Vec<(i64, Label)>> {
+fn small_int_select_cases(
+    cases: &[(dreamvm_term::OffHeapTerm, Label)],
+) -> Option<Vec<(i64, Label)>> {
     if cases.is_empty() || cases.len() > JIT_SMALL_INT_SELECT_MAX_CASES {
         return None;
     }
@@ -11177,7 +11185,7 @@ fn materialize_two(
             1022
         }
         Operand::Literal(t) => {
-            let ptr = state.pin_literal(t.clone());
+            let ptr = state.pin_literal(t.as_term().clone());
             let pv = builder.ins().iconst(I64, ptr as i64);
             let dv = builder.ins().iconst(I64, 1022i64);
             call_shim!(
@@ -11213,7 +11221,7 @@ fn materialize_two(
             1021
         }
         Operand::Literal(t) => {
-            let ptr = state.pin_literal(t.clone());
+            let ptr = state.pin_literal(t.as_term().clone());
             let pv = builder.ins().iconst(I64, ptr as i64);
             let dv = builder.ins().iconst(I64, 1021i64);
             call_shim!(
@@ -11261,7 +11269,7 @@ fn materialize_one(
             1022
         }
         Operand::Literal(t) => {
-            let ptr = state.pin_literal(t.clone());
+            let ptr = state.pin_literal(t.as_term().clone());
             let pv = builder.ins().iconst(I64, ptr as i64);
             let dv = builder.ins().iconst(I64, 1022i64);
             call_shim!(
@@ -13655,9 +13663,13 @@ mod tests {
             .unwrap_or_else(|| panic!("erlang:{name}/2 must be registered"))
     }
 
-    fn atom_lit(name: &str) -> Term {
+    fn lit(term: Term) -> dreamvm_term::OffHeapTerm {
+        dreamvm_term::OffHeapTerm::detach(&term)
+    }
+
+    fn atom_lit(name: &str) -> dreamvm_term::OffHeapTerm {
         let atom = name.parse::<erly_symbols::Atom>().expect("valid atom");
-        Term::atom_indexed(AtomIndex::pack(atom, 1, 0))
+        lit(Term::atom_indexed(AtomIndex::pack(atom, 1, 0)))
     }
 
     fn atom_index(name: &str) -> AtomIndex {
@@ -13682,7 +13694,7 @@ mod tests {
                 dst: Register::X(0),
             },
             Instruction::Move {
-                src: Operand::Literal(Term::nil()),
+                src: Operand::Literal(lit(Term::nil())),
                 dst: Register::X(1),
             },
             Instruction::CallExt {
@@ -13722,7 +13734,7 @@ mod tests {
                 dst: Register::X(0),
             },
             Instruction::Move {
-                src: Operand::Literal(Term::nil()),
+                src: Operand::Literal(lit(Term::nil())),
                 dst: Register::X(1),
             },
             Instruction::CallExt {
@@ -13859,7 +13871,7 @@ mod tests {
             Instruction::IsLt {
                 fail: Label(100),
                 a: Operand::Register(Register::X(0)),
-                b: Operand::Literal(Term::int(1)),
+                b: Operand::Literal(lit(Term::int(1))),
             },
             Instruction::Move {
                 src: Operand::Literal(atom_lit("done")),
@@ -13872,7 +13884,7 @@ mod tests {
                 live: 2,
                 bif: test_bif(&bif_table, "-"),
                 a: Operand::Register(Register::X(0)),
-                b: Operand::Literal(Term::int(1)),
+                b: Operand::Literal(lit(Term::int(1))),
                 dst: Register::X(0),
             },
             Instruction::GcBif2 {
@@ -13880,7 +13892,7 @@ mod tests {
                 live: 2,
                 bif: test_bif(&bif_table, "+"),
                 a: Operand::Register(Register::X(1)),
-                b: Operand::Literal(Term::int(1)),
+                b: Operand::Literal(lit(Term::int(1))),
                 dst: Register::X(1),
             },
             Instruction::CallOnly {
@@ -13904,7 +13916,7 @@ mod tests {
             Instruction::IsLt {
                 fail: Label(100),
                 a: Operand::Register(Register::X(0)),
-                b: Operand::Literal(Term::int(1)),
+                b: Operand::Literal(lit(Term::int(1))),
             },
             Instruction::Return,
             Instruction::Label { n: 100 },
@@ -13917,7 +13929,7 @@ mod tests {
                 live: 2,
                 bif: test_bif(&bif_table, "-"),
                 a: Operand::Register(Register::X(0)),
-                b: Operand::Literal(Term::int(1)),
+                b: Operand::Literal(lit(Term::int(1))),
                 dst: Register::X(0),
             },
             Instruction::CallOnly {
@@ -13950,7 +13962,7 @@ mod tests {
                 live: 2,
                 bif: test_bif(&bif_table, "-"),
                 a: Operand::Register(Register::X(0)),
-                b: Operand::Literal(Term::int(1)),
+                b: Operand::Literal(lit(Term::int(1))),
                 dst: Register::X(0),
             },
             Instruction::CallOnly {

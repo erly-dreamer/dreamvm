@@ -47,7 +47,7 @@ use std::sync::{Arc, Mutex};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_etf::etf_to_dream;
 use dreamvm_process::PidGenerator;
-use dreamvm_term::{Term as DreamTerm, next_ref_counter, ref_counter_words};
+use dreamvm_term::{OffHeapTerm, Term as DreamTerm, next_ref_counter, ref_counter_words};
 use erly_etf::Term as EtfTerm;
 use erly_node_substrate::{
     GenCallEnvelope, GenCallTag, LinkTarget, NodeSubstrate, SendTarget, SpawnOptions,
@@ -480,7 +480,7 @@ impl NodeSubstrate for DreamSubstrateTx {
         self.push(HostOp::Send {
             from: self.send_from(),
             dest,
-            msg,
+            msg: OffHeapTerm::detach(&msg),
         })
     }
 
@@ -550,7 +550,7 @@ impl NodeSubstrate for DreamSubstrateTx {
         self.push(HostOp::Exit {
             from: self.send_from(),
             to,
-            reason,
+            reason: OffHeapTerm::detach(&reason),
         })
     }
 
@@ -630,7 +630,7 @@ impl NodeSubstrate for DreamSubstrateTx {
         reply: EtfTerm,
     ) -> Result<(), Self::Error> {
         let reply = self.to_dream(&reply)?;
-        let msg = Self::build_gen_reply(&envelope.tag, reply);
+        let msg = OffHeapTerm::detach(&Self::build_gen_reply(&envelope.tag, reply));
 
         // Route the reply the way OTP `gen:reply/2` does
         // (`lib/stdlib/src/gen.erl`), keyed on the TAG shape, not on caller
@@ -723,7 +723,7 @@ impl NodeSubstrate for DreamSubstrateTx {
         // drain then spawns the transient applier with no further conversion.
         let args = args
             .iter()
-            .map(|arg| self.to_dream(arg))
+            .map(|arg| self.to_dream(arg).map(|term| OffHeapTerm::detach(&term)))
             .collect::<Result<Vec<_>, _>>()?;
         self.push(HostOp::ApplyMfa {
             device_pid: device,
@@ -760,9 +760,9 @@ impl NodeSubstrate for DreamSubstrateTx {
             .expect("3-word timer ref is always constructible");
         self.push(HostOp::ArmNativeTimer {
             ref_: ref_.clone(),
-            dest: DreamTerm::pid(dreamvm_term::Pid::new(dest)),
+            dest: OffHeapTerm::detach(&DreamTerm::pid(dreamvm_term::Pid::new(dest))),
             after_ms,
-            msg,
+            msg: OffHeapTerm::detach(&msg),
             wrapped,
             ack: None,
         })

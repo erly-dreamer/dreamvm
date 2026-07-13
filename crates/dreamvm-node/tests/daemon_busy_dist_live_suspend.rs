@@ -120,6 +120,7 @@ async fn fast_peer_never_parks_and_stays_fast() {
     let sender = DreamPid::new(ErlPid::new(node_name.parse().unwrap(), 11, 0, 0));
     let target = ErlPid::new(peer_node.parse().unwrap(), 100, 0, 0);
     let payload = Term::binary(vec![0x42u8; 8 * 1024]); // 8 KiB, well under 1 MiB.
+    let payload = dreamvm_term::OffHeapTerm::detach(&payload);
 
     // Drain the initiator continuously so the peer is genuinely fast.
     let reader = tokio::spawn(async move {
@@ -185,6 +186,7 @@ async fn slow_peer_parks_then_resumes_end_to_end() {
     // 4 MiB payload -> a > 4 MiB wire frame: far above the 1 MiB +zdbbl and any
     // loopback kernel send buffer, so try_flush leaves the bulk queued.
     let big = Term::binary(vec![0xC3u8; 4 * 1024 * 1024]);
+    let big = dreamvm_term::OffHeapTerm::detach(&big);
 
     // The peer is NOT polled here, so it never reads. The old synchronous
     // write_all send would DEADLOCK on the full socket; the accumulating path

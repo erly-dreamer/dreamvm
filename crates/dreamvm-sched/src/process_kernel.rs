@@ -89,6 +89,26 @@ pub struct ProcessKernel {
     external_ingress_notify: Arc<tokio::sync::Notify>,
 }
 
+// SAFETY: `ProcessKernel` is the native runtime's exclusive ownership
+// boundary. `ProcessTable` owns every process Region while the table's process
+// records and `NativeFiber::resume` may hold raw `Term`s that point into that
+// owned storage. Moving either field separately would therefore be unsound;
+// moving the complete kernel preserves the ownership graph. The runtime moves
+// the kernel into its scheduler thread before driving it, gives that thread the
+// only mutable reference, and can recover it only after joining the thread.
+//
+// This deliberately does not certify `Sync`. Shared ingress and query handles
+// are independently synchronized and carry detached terms; raw terms remain
+// under the kernel's single mutable owner. New fields must preserve that rule.
+#[allow(unsafe_code)]
+unsafe impl Send for ProcessKernel {}
+
+#[allow(dead_code)]
+fn assert_process_kernel_is_send() {
+    fn assert_send<T: Send>() {}
+    assert_send::<ProcessKernel>();
+}
+
 impl ProcessKernel {
     /// Construct a native process kernel on the non-distributed local node.
     #[must_use]
@@ -353,8 +373,8 @@ impl ProcessKernel {
 
     fn apply_host_op(&mut self, op: HostOp) {
         match op {
-            HostOp::Reply { to, msg, .. } => self.send_pid(to, msg),
-            HostOp::Send { from, dest, msg } => self.send(from, dest, msg),
+            HostOp::Reply { to, msg, .. } => self.send_pid(to, msg.into_term()),
+            HostOp::Send { from, dest, msg } => self.send(from, dest, msg.into_term()),
             HostOp::Register { name, pid } => {
                 let _ = self.table.register_name(AtomIndex::pack(name, 0, 0), pid);
             }
@@ -364,7 +384,9 @@ impl ProcessKernel {
             HostOp::TerminateLocal { pid, reason } => {
                 self.table.exit_process(
                     &pid,
-                    reason.map_or(ExitReason::Normal, ExitReason::from_exit_term),
+                    reason.map_or(ExitReason::Normal, |term| {
+                        ExitReason::from_exit_term(term.into_term())
+                    }),
                 );
             }
             HostOp::Monitor {
@@ -450,7 +472,7 @@ impl ProcessKernel {
                 if let Some(process) = self.table.get_mut(&to) {
                     process.push_signal(Signal::Exit {
                         from: DreamPid::new(from),
-                        reason: ExitReason::from_exit_term(reason),
+                        reason: ExitReason::from_exit_term(reason.into_term()),
                         link_exit: false,
                         normal_kills: false,
                         trace_token: None,
@@ -468,7 +490,7 @@ impl ProcessKernel {
             } => {
                 let outcome = self
                     .table
-                    .arm_native_timer_with_ref(ref_, &dest, after_ms, msg, wrapped)
+                    .arm_native_timer_with_ref(ref_, &dest, after_ms, msg.into_term(), wrapped)
                     .map(|()| ProcessEffectOutcome::Done)
                     .map_err(|_| ProcessEffectError::UnroutableDestination);
                 if let Some(ack) = ack {
@@ -498,7 +520,7 @@ impl ProcessKernel {
                     .remove(&alias);
                 if let Some(sender) = sender {
                     self.table.insert_channel_alias(alias, sender);
-                    self.send(from, dest, envelope);
+                    self.send(from, dest, envelope.into_term());
                 }
             }
             HostOp::CancelEval { alias } => {
@@ -1234,6 +1256,36 @@ mod tests {
     use dreamvm_process::SpawnOpts;
 
     use super::*;
+
+    #[test]
+    fn ownership_graph_survives_exclusive_thread_move() {
+        let mut kernel = ProcessKernel::new();
+        let pid = kernel.table.spawn(SpawnOpts::default());
+        assert!(kernel.table.send(
+            &pid,
+            Term::tuple2(
+                Term::atom(erly_symbols::Atom::known("message")),
+                Term::int(42)
+            ),
+        ));
+
+        let (kernel, pid) = std::thread::spawn(move || {
+            assert_eq!(
+                kernel
+                    .table
+                    .get(&pid)
+                    .expect("process moves with the kernel")
+                    .inbox
+                    .message_len(),
+                1,
+            );
+            (kernel, pid)
+        })
+        .join()
+        .expect("kernel thread must not panic");
+
+        assert!(kernel.table.get(&pid).is_some());
+    }
 
     #[test]
     fn local_name_on_node_call_resolves_in_the_native_process_kernel() {

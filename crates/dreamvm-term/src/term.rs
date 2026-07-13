@@ -36,6 +36,8 @@
 
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
+use std::marker::PhantomData;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use erly_symbols::Atom;
@@ -481,8 +483,24 @@ impl NativeRecord {
 /// native `load.i64` at an 8-byte stride (bypassing the shim) to test the fixnum
 /// tag and extract the value. `#[repr(transparent)]` makes that a language
 /// guarantee rather than an incidental property of a single-field newtype.
+///
+/// A raw VM term is process-local and cannot cross a thread boundary:
+///
+/// ```compile_fail
+/// # use dreamvm_term::Term;
+/// fn assert_send<T: Send>() {}
+/// assert_send::<Term>();
+/// ```
+///
+/// Nor can a raw term be shared across threads:
+///
+/// ```compile_fail
+/// # use dreamvm_term::Term;
+/// fn assert_sync<T: Sync>() {}
+/// assert_sync::<Term>();
+/// ```
 #[repr(transparent)]
-pub struct Term(u64);
+pub struct Term(u64, PhantomData<Rc<()>>);
 
 // ---------------------------------------------------------------------------
 // Term / word size assertion -- narrow-Term N3 step 4 (ADR 0013).
@@ -504,7 +522,7 @@ impl Term {
     /// owns any heap payload the word points to.
     #[inline]
     pub(crate) fn from_raw_word(w: u64) -> Term {
-        Term(w)
+        Term(w, PhantomData)
     }
 
     /// The raw tagged word, by copy. The borrow does NOT transfer ownership;
@@ -526,7 +544,7 @@ impl Term {
     /// Construct a `Term` from a boxed heap payload (the `0b000` tag).
     #[inline]
     pub(crate) fn from_boxed(b: tagged::Boxed) -> Term {
-        Term(tagged::boxed_alloc(b))
+        Term(tagged::boxed_alloc(b), PhantomData)
     }
 
     /// Wrap a raw word for a non-owning leak-diagnostic scan.
@@ -535,7 +553,7 @@ impl Term {
     /// payload owned elsewhere.
     #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
     pub fn from_raw_word_for_scan(w: u64) -> Term {
-        Term(w)
+        Term(w, PhantomData)
     }
 
     /// Leak diagnostic: `true`
@@ -648,7 +666,7 @@ impl Term {
     /// Corresponds conceptually to BEAM's `THE_NON_VALUE` sentinel
     /// (`0xFFFFFFFFFFFFFFC0` on 64-bit BEAM). DREAM uses its own reserved
     /// immediate word.
-    pub const NON_VALUE: Term = Term(tagged::NON_VALUE_WORD);
+    pub const NON_VALUE: Term = Term(tagged::NON_VALUE_WORD, PhantomData);
 
     /// Returns `true` iff this term is the internal `NON_VALUE` sentinel.
     ///
@@ -1031,7 +1049,7 @@ impl Term {
     /// Every proper list terminates with `nil()`.
     #[inline]
     pub fn nil() -> Term {
-        Term(tagged::NIL_WORD)
+        Term(tagged::NIL_WORD, PhantomData)
     }
 
     /// Construct an integer `Term` from an `i64`.
@@ -1046,7 +1064,7 @@ impl Term {
     #[inline]
     pub fn int(n: i64) -> Term {
         match tagged::small_encode(n) {
-            Some(w) => Term(w),
+            Some(w) => Term(w, PhantomData),
             // Out of i61 range: box as a bignum carrying the exact i64 value.
             None => Term::from_boxed(Boxed::BigInt(NumBigInt::from(n))),
         }
@@ -1335,7 +1353,7 @@ impl Term {
     /// with a non-nil tail.
     #[inline]
     pub fn cons(head: Term, tail: Term) -> Term {
-        Term(tagged::cons_alloc(head, tail))
+        Term(tagged::cons_alloc(head, tail), PhantomData)
     }
 
     /// Construct a tuple `Term` from its elements.
@@ -4146,7 +4164,7 @@ impl Clone for Term {
         // `Clone`); a cons spine is rebuilt ITERATIVELY (collect-heads-then-
         // fold) so a long list does not overflow the stack. See
         // `tagged::clone_word`.
-        Term(tagged::clone_word(self.0))
+        Term(tagged::clone_word(self.0), PhantomData)
     }
 }
 

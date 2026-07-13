@@ -316,6 +316,7 @@ async fn dream_connects_to_real_cbeam_and_round_trips() {
         Term::atom(erly_symbols::Atom::from_utf8(b"whoami").expect("atom")),
         Term::int(7),
     ]);
+    let whoami_payload = dreamvm_term::OffHeapTerm::detach(&whoami_payload);
     peer.send_reg("echo", &from, &whoami_payload, None, &atom_table, None)
         .await
         .expect("whoami REG_SEND must flush");
@@ -358,6 +359,7 @@ async fn dream_connects_to_real_cbeam_and_round_trips() {
         Term::pid(dreamvm_term::Pid::new(reply_pid.clone())),
         Term::int(99),
     ]);
+    let deliver_payload = dreamvm_term::OffHeapTerm::detach(&deliver_payload);
     peer.send_reg("echo", &from, &deliver_payload, None, &atom_table, None)
         .await
         .expect("deliver REG_SEND must flush");
@@ -454,6 +456,7 @@ async fn echo_round_trip(
         Term::pid(dreamvm_term::Pid::new(reply_pid.clone())),
         msg,
     ]);
+    let payload = dreamvm_term::OffHeapTerm::detach(&payload);
     peer.send_reg("echo", from, &payload, None, atom_table, None)
         .await
         .expect("REG_SEND to the C-BEAM echo process must flush");

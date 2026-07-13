@@ -1359,8 +1359,9 @@ fn build_dirty_shim_fn(
         })
         .collect();
 
-    // The inner call in the spawn_blocking closure, normalised to
-    // `Result<Term, Exception>` so the trap future has one output type.
+    // The inner call in the spawn_blocking closure, normalised to an owned,
+    // transferable result. Raw `Term` and `Exception` are process-local and
+    // must not become the blocking task's `Send` output.
     let spawn_call = if is_result {
         quote! { #inner_name( #( #erlang_param_names, )* __closure_token ) }
     } else {
@@ -1449,7 +1450,11 @@ fn build_dirty_shim_fn(
                 let __join_handle = __handle.spawn_blocking(move || {
                     ::dreamvm_resources::blocking_pool::run_tracked(
                         __blocking_pool.as_deref(),
-                        move || #spawn_call,
+                        move || {
+                            #spawn_call
+                                .map(|__term| ::dreamvm_term::OffHeapTerm::detach(&__term))
+                                .map_err(::dreamvm_error::OffHeapException::detach)
+                        },
                     )
                 });
                 // Guard OUTSIDE the async block: captured at future creation,
@@ -1469,7 +1474,12 @@ fn build_dirty_shim_fn(
                 > = ::std::boxed::Box::pin(async move {
                     let _guard = __guard;
                     match __join_handle.await {
-                        ::std::result::Result::Ok(__r) => __r,
+                        ::std::result::Result::Ok(::std::result::Result::Ok(__term)) => {
+                            ::std::result::Result::Ok(__term.into_term())
+                        }
+                        ::std::result::Result::Ok(::std::result::Result::Err(__exc)) => {
+                            ::std::result::Result::Err(__exc.into_exception())
+                        }
                         ::std::result::Result::Err(_) => {
                             ::std::result::Result::Err(#rust_panic_exc)
                         }

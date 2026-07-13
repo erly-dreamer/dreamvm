@@ -42,7 +42,7 @@
 //! `Exception::nocatch(V)` constructs the post-promotion shape directly.
 //! The promotion itself is a dispatch-loop concern in `dreamvm-interp`.
 
-use dreamvm_term::Term;
+use dreamvm_term::{OffHeapTerm, Term};
 
 use crate::class::Class;
 use crate::flags::ExceptionFlags;
@@ -200,6 +200,93 @@ pub struct Exception {
     /// within the running function, which stays on the stack).
     pub omit_raise_site_frame: bool,
 }
+
+/// An exception detached from process-local term storage for ownership transfer.
+///
+/// [`Exception`] deliberately remains process-local because each term it carries
+/// may point into a process arena or use non-atomic reference counting. Dirty
+/// schedulers use this representation while an exception crosses back to the
+/// scheduler thread, then call [`Self::into_exception`] at the receiving
+/// ownership boundary.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OffHeapException {
+    class: Class,
+    flags: ExceptionFlags,
+    value: OffHeapTerm,
+    stack_trace: StackTrace,
+    top_frame_args: Option<Box<OffHeapTerm>>,
+    synthetic_top_frame: Option<Box<(OffHeapTerm, OffHeapTerm, OffHeapTerm)>>,
+    captured_stack: Option<Box<OffHeapTerm>>,
+    top_frame_error_info: Option<Box<OffHeapTerm>>,
+    provided_stacktrace: Option<Box<OffHeapTerm>>,
+    omit_raise_site_frame: bool,
+}
+
+impl OffHeapException {
+    /// Copy every term payload into independently owned storage.
+    pub fn detach(exception: Exception) -> Self {
+        let Exception {
+            class,
+            flags,
+            value,
+            stack_trace,
+            top_frame_args,
+            synthetic_top_frame,
+            captured_stack,
+            top_frame_error_info,
+            provided_stacktrace,
+            omit_raise_site_frame,
+        } = exception;
+        Self {
+            class,
+            flags,
+            value: OffHeapTerm::detach(&value),
+            stack_trace,
+            top_frame_args: top_frame_args.map(|term| Box::new(OffHeapTerm::detach(term.as_ref()))),
+            synthetic_top_frame: synthetic_top_frame.map(|terms| {
+                Box::new((
+                    OffHeapTerm::detach(&terms.0),
+                    OffHeapTerm::detach(&terms.1),
+                    OffHeapTerm::detach(&terms.2),
+                ))
+            }),
+            captured_stack: captured_stack.map(|term| Box::new(OffHeapTerm::detach(term.as_ref()))),
+            top_frame_error_info: top_frame_error_info
+                .map(|term| Box::new(OffHeapTerm::detach(term.as_ref()))),
+            provided_stacktrace: provided_stacktrace
+                .map(|term| Box::new(OffHeapTerm::detach(term.as_ref()))),
+            omit_raise_site_frame,
+        }
+    }
+
+    /// Materialize the process-local exception on the receiving owner thread.
+    pub fn into_exception(self) -> Exception {
+        Exception {
+            class: self.class,
+            flags: self.flags,
+            value: self.value.into_term(),
+            stack_trace: self.stack_trace,
+            top_frame_args: self.top_frame_args.map(|term| Box::new(term.into_term())),
+            synthetic_top_frame: self.synthetic_top_frame.map(|terms| {
+                let (module, function, args) = *terms;
+                Box::new((module.into_term(), function.into_term(), args.into_term()))
+            }),
+            captured_stack: self.captured_stack.map(|term| Box::new(term.into_term())),
+            top_frame_error_info: self
+                .top_frame_error_info
+                .map(|term| Box::new(term.into_term())),
+            provided_stacktrace: self
+                .provided_stacktrace
+                .map(|term| Box::new(term.into_term())),
+            omit_raise_site_frame: self.omit_raise_site_frame,
+        }
+    }
+}
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<OffHeapException>();
+};
 
 impl Exception {
     /// C4 copying-collector flip: detach every reason/stacktrace `Term` this

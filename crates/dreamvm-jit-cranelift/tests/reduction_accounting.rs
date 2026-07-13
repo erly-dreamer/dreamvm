@@ -38,6 +38,12 @@ use dreamvm_jit_cranelift::{JitCompiler, execute_jit};
 use dreamvm_loader::parse_beam;
 use dreamvm_term::{AtomIndex, Term};
 
+macro_rules! lit {
+    ($term:expr) => {
+        Operand::Literal(dreamvm_term::OffHeapTerm::detach(&$term))
+    };
+}
+
 /// The X-register slab the JIT frame requires (matches `frame::X_REG_COUNT`,
 /// which is crate-private). `execute_jit` debug-asserts `x_regs.len() >= 1024`.
 const X_REG_SLAB: usize = 1024;
@@ -69,7 +75,7 @@ fn straight_line_leaf(
             fail: Label(0),
             bif: plus,
             a: Operand::Register(Register::X(0)),
-            b: Operand::Literal(Term::int(1)),
+            b: lit!(Term::int(1)),
             dst: Register::X(0),
         });
     }
@@ -247,7 +253,7 @@ fn branchy_fn(
                 fail: Label(0),
                 bif: plus,
                 a: Operand::Register(Register::X(0)),
-                b: Operand::Literal(Term::int(1)),
+                b: lit!(Term::int(1)),
                 dst: Register::X(0),
             });
         }
@@ -384,7 +390,7 @@ fn inlined_callee_fn(
             fail: Label(0),
             bif: plus,
             a: Operand::Register(Register::X(0)),
-            b: Operand::Literal(Term::int(1)),
+            b: lit!(Term::int(1)),
             dst: Register::X(0),
         });
     }
@@ -455,7 +461,7 @@ fn branchy_loop_fn(
                 fail: Label(0),
                 bif: plus,
                 a: Operand::Register(Register::X(1)),
-                b: Operand::Literal(Term::int(1)),
+                b: lit!(Term::int(1)),
                 dst: Register::X(1),
             });
         }
@@ -466,7 +472,7 @@ fn branchy_loop_fn(
             fail: Label(0),
             bif: minus,
             a: Operand::Register(Register::X(0)),
-            b: Operand::Literal(Term::int(1)),
+            b: lit!(Term::int(1)),
             dst: Register::X(0),
         });
         instrs.push(Instruction::CallOnly {
@@ -487,7 +493,7 @@ fn branchy_loop_fn(
         Instruction::IsEqExact {
             fail: Label(3),
             a: Operand::Register(Register::X(0)),
-            b: Operand::Literal(Term::int(0)),
+            b: lit!(Term::int(0)),
         },
         Instruction::Move {
             src: Operand::Register(Register::X(1)),
@@ -499,7 +505,7 @@ fn branchy_loop_fn(
         Instruction::IsLt {
             fail: Label(5),
             a: Operand::Register(Register::X(0)),
-            b: Operand::Literal(Term::int(threshold)),
+            b: lit!(Term::int(threshold)),
         },
     ];
     inc_acc(&mut instrs, long_incs);

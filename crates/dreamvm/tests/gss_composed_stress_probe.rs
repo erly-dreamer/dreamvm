@@ -59,7 +59,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{AtomLowerer, DreamModule};
 use dreamvm_process::ExitReason;
 use dreamvm_sched::{BEAM_INTERP_STACK_SIZE, EntryPoint, RunResult, Scheduler, SpawnOpts};
-use dreamvm_term::{ReprView, Term};
+use dreamvm_term::{OffHeapTerm, ReprView, Term};
 
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
@@ -189,7 +189,7 @@ fn gss_composed_gen_server_sys_proc_lib_stress() {
 
     // The composed legs involve deep selective receives (every gen:call), so
     // spawn + drive on a large-stack thread (the R2 probe pattern).
-    let result: Result<Term, String> = std::thread::scope(|s| {
+    let result: Result<OffHeapTerm, String> = std::thread::scope(|s| {
         std::thread::Builder::new()
             .name("gss-composed-stress-probe".into())
             .stack_size(BEAM_INTERP_STACK_SIZE)
@@ -202,16 +202,17 @@ fn gss_composed_gen_server_sys_proc_lib_stress() {
                     },
                     SpawnOpts::default(),
                 );
-                drive_to_exit(&mut sched, &entry)
+                drive_to_exit(&mut sched, &entry).map(|term| OffHeapTerm::detach(&term))
             })
             .expect("spawn gss-composed-stress probe thread")
             .join()
             .expect("gss-composed-stress probe thread panicked")
     });
 
-    let value = result.unwrap_or_else(|e| {
-        panic!(
-            "gss_composed_stress_probe: the driver did not return cleanly.\n\
+    let value = result
+        .unwrap_or_else(|e| {
+            panic!(
+                "gss_composed_stress_probe: the driver did not return cleanly.\n\
              The driver crashes with a descriptive {{Leg, Got}} reason on ANY \
              divergence from OTP 29.0.1: a wrong callback order, a dropped or \
              mis-routed reply, a premature/missing monitor DOWN around \
@@ -219,8 +220,9 @@ fn gss_composed_gen_server_sys_proc_lib_stress() {
              shape, or a format_status override that did not fire.\n\
              First failure:\n  {e}\n\n\
              Hint: DREAMVM_TRACE_DISPATCH=1 for a dispatch trace."
-        )
-    });
+            )
+        })
+        .into_term();
 
     // The driver returns the bare atom `pass` on a full match.
     match value.view() {

@@ -50,7 +50,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use dreamvm_process::CompletionSender;
-use dreamvm_term::{Term as DreamTerm, next_ref_counter, ref_counter_words};
+use dreamvm_term::{OffHeapTerm, Term as DreamTerm, next_ref_counter, ref_counter_words};
 use erly_symbols::{Atom, Pid, Ref};
 
 use crate::{HostOp, SendDest};
@@ -203,7 +203,7 @@ impl EvalHandle {
         reply: CompletionSender,
         module: Atom,
         function: Atom,
-        args: Vec<DreamTerm>,
+        args: Vec<OffHeapTerm>,
     ) -> Result<(), EvalDispatchError> {
         let op = self.deposit(alias.clone(), reply, module, function, args);
         let result = self.ingress.send(op).await;
@@ -223,7 +223,7 @@ impl EvalHandle {
         reply: CompletionSender,
         module: Atom,
         function: Atom,
-        args: Vec<DreamTerm>,
+        args: Vec<OffHeapTerm>,
     ) -> Result<(), EvalDispatchError> {
         let op = self.deposit(alias.clone(), reply, module, function, args);
         let result = self.ingress.try_send(op);
@@ -271,7 +271,7 @@ impl EvalHandle {
         alias: Ref,
         reply: CompletionSender,
         dest: SendDest,
-        envelope: DreamTerm,
+        envelope: OffHeapTerm,
     ) -> Result<(), EvalDispatchError> {
         let op = self.deposit_call(alias.clone(), reply, dest, envelope);
         let result = self.ingress.send(op).await;
@@ -288,7 +288,7 @@ impl EvalHandle {
         alias: Ref,
         reply: CompletionSender,
         dest: SendDest,
-        envelope: DreamTerm,
+        envelope: OffHeapTerm,
     ) -> Result<(), EvalDispatchError> {
         let op = self.deposit_call(alias.clone(), reply, dest, envelope);
         let result = self.ingress.try_send(op);
@@ -306,7 +306,7 @@ impl EvalHandle {
 
     /// Send `msg` to `dest` from the synthetic off-VM caller (no reply). AWAITS
     /// ingress capacity (backpressure).
-    pub async fn send(&self, dest: SendDest, msg: DreamTerm) -> Result<(), EvalDispatchError> {
+    pub async fn send(&self, dest: SendDest, msg: OffHeapTerm) -> Result<(), EvalDispatchError> {
         let result = self
             .ingress
             .send(HostOp::Send {
@@ -330,7 +330,7 @@ impl EvalHandle {
         let result = self.ingress.blocking_send(HostOp::Send {
             from: self.caller.clone(),
             dest,
-            msg,
+            msg: OffHeapTerm::detach(&msg),
         });
         self.wake();
         result.map_err(|_| EvalDispatchError::SchedulerGone)
@@ -341,7 +341,7 @@ impl EvalHandle {
         let result = self.ingress.try_send(HostOp::Send {
             from: self.caller.clone(),
             dest,
-            msg,
+            msg: OffHeapTerm::detach(&msg),
         });
         self.wake();
         result.map_err(|e| match e {
@@ -356,7 +356,7 @@ impl EvalHandle {
         alias: Ref,
         reply: CompletionSender,
         dest: SendDest,
-        envelope: DreamTerm,
+        envelope: OffHeapTerm,
     ) -> HostOp {
         self.pending
             .lock()
@@ -379,7 +379,7 @@ impl EvalHandle {
         reply: CompletionSender,
         module: Atom,
         function: Atom,
-        args: Vec<DreamTerm>,
+        args: Vec<OffHeapTerm>,
     ) -> HostOp {
         self.pending
             .lock()

@@ -17,7 +17,7 @@
 //! existing `ProcessTable` primitive (see the per-variant docs).
 
 use dreamvm_messaging::ProcessEffectError;
-use dreamvm_term::Term as DreamTerm;
+use dreamvm_term::OffHeapTerm;
 use erly_symbols::{Atom, Pid, Ref};
 
 /// A trusted host-effect sender that wakes the scheduler after queueing work.
@@ -303,7 +303,7 @@ pub enum HostOp {
         /// The caller pid (`envelope.from_pid`) to enqueue into.
         to: Pid,
         /// The pre-built `{Tag, Reply}` reply term.
-        msg: DreamTerm,
+        msg: OffHeapTerm,
     },
 
     /// Fire-and-forget `send` (OTP `!`).
@@ -328,7 +328,7 @@ pub enum HostOp {
         /// Where the message goes.
         dest: SendDest,
         /// The already-DREAM-converted message term.
-        msg: DreamTerm,
+        msg: OffHeapTerm,
     },
 
     /// Register `pid` under `name` (`ProcessTable::register_name`).
@@ -374,7 +374,7 @@ pub enum HostOp {
         pid: Pid,
         /// The exit reason: `None` for a `Normal` teardown, `Some(term)` for an
         /// abnormal exit carrying `term`.
-        reason: Option<DreamTerm>,
+        reason: Option<OffHeapTerm>,
     },
 
     /// Establish a monitor from `from` to `target`, recorded under `ref_`.
@@ -434,7 +434,7 @@ pub enum HostOp {
         /// The pid to signal.
         to: Pid,
         /// The exit reason term (already DREAM-converted).
-        reason: DreamTerm,
+        reason: OffHeapTerm,
     },
 
     /// Reply to an inbound `SPAWN_REQUEST` (erpc), routed onto the existing
@@ -484,7 +484,7 @@ pub enum HostOp {
         /// The tokenizer function (e.g. `get_until`).
         function: Atom,
         /// The apply args (`[S, Data1, Enc, Xtra]`), already DREAM-converted.
-        args: Vec<DreamTerm>,
+        args: Vec<OffHeapTerm>,
     },
 
     /// Evaluate `catch module:function(args)` on the VM and hand the outcome
@@ -519,7 +519,7 @@ pub enum HostOp {
         /// The function to apply.
         function: Atom,
         /// The apply args, already DREAM-converted.
-        args: Vec<DreamTerm>,
+        args: Vec<OffHeapTerm>,
     },
 
     /// Apply an Erlang CLOSURE (a fun VALUE, not an `M:F`) on the VM and hand the
@@ -550,9 +550,9 @@ pub enum HostOp {
         /// scheduler's native-apply registry.
         token: u64,
         /// The closure to apply (a DREAM fun term).
-        fun: DreamTerm,
+        fun: OffHeapTerm,
         /// The args to apply the closure to, already DREAM-converted.
-        args: Vec<DreamTerm>,
+        args: Vec<OffHeapTerm>,
     },
 
     /// Arm a native one-shot timer in the draining scheduler's wheel, keyed by
@@ -574,11 +574,11 @@ pub enum HostOp {
         /// same ref matches).
         ref_: Ref,
         /// The local pid or registered name that receives the fired message.
-        dest: DreamTerm,
+        dest: OffHeapTerm,
         /// Milliseconds until the timer fires.
         after_ms: u64,
         /// The already-DREAM-converted message term.
-        msg: DreamTerm,
+        msg: OffHeapTerm,
         /// `true` -> `{timeout, Ref, Msg}`; `false` -> bare `Msg`.
         wrapped: bool,
         /// Optional result channel for a public process-home call.
@@ -642,7 +642,7 @@ pub enum HostOp {
         /// The function to apply.
         function: Atom,
         /// The args to apply, already DREAM-converted / detached.
-        args: Vec<DreamTerm>,
+        args: Vec<OffHeapTerm>,
     },
 
     /// Cancel the eval keyed by the channel alias `alias` (v0.8 C3).
@@ -687,7 +687,7 @@ pub enum HostOp {
         /// Where the `'$gen_call'` envelope is delivered (the resolved server).
         dest: SendDest,
         /// The fully-built `{'$gen_call', {From, [alias | Ref]}, Req}` term.
-        envelope: DreamTerm,
+        envelope: OffHeapTerm,
     },
 
     /// Ordered marker on the external-ingress lane. The scheduler defers the

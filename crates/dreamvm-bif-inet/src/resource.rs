@@ -103,7 +103,7 @@ use std::net::SocketAddr;
 use std::os::unix::io::OwnedFd;
 use std::sync::Arc;
 
-use dreamvm_term::{Pid, Term};
+use dreamvm_term::{OffHeapTerm, Pid, Term};
 use tokio::net::TcpListener;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::Mutex as TokioMutex;
@@ -1448,7 +1448,7 @@ fn drain_active_frames(
                 SocketMessage::Data(data)
             } else {
                 SocketMessage::Framed {
-                    payload: binary_payload_with_header(&data, header),
+                    payload: OffHeapTerm::detach(&binary_payload_with_header(&data, header)),
                 }
             }
         } else {
@@ -1521,7 +1521,7 @@ fn drain_active_frames(
                 // delivery, not off-slot here (task #47).
                 let msg = if binary_mode {
                     SocketMessage::Framed {
-                        payload: binary_payload_with_header(&frame, header),
+                        payload: OffHeapTerm::detach(&binary_payload_with_header(&frame, header)),
                     }
                 } else {
                     SocketMessage::FramedList(frame)

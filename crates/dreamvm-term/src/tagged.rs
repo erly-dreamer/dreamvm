@@ -466,11 +466,16 @@ unsafe fn cons_ptr(w: u64) -> *mut ConsCell {
 ///   makes a fresh box -- SE-10).
 #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
 #[inline]
+#[allow(clippy::arc_with_non_send_sync)]
 pub(crate) fn boxed_alloc(b: Boxed) -> u64 {
     // arc A: a SHARED-cross-thread box (module literal / off-heap, marked by
     // `with_shared_boxes`) is refcounted by an ATOMIC `Arc` and carries
     // `BOXED_ATOMIC_FLAG`; a process-local box uses a NON-ATOMIC `Rc` (the win --
     // no atomic RMW on the single-scheduler-thread clone/drop hot path).
+    // `Boxed` is structurally !Send because nested raw `Term`s carry the same
+    // process-local marker. The Arc is intentionally erased to a tagged raw
+    // word here; only `OffHeapTerm` certifies that the complete nested graph was
+    // allocated with atomic backing before it can cross a thread boundary.
     if ALLOC_ATOMIC.with(|c| c.get()) {
         let addr = std::sync::Arc::into_raw(std::sync::Arc::new(b)).expose_provenance() as u64;
         debug_assert_eq!(
