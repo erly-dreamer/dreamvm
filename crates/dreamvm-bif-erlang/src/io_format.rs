@@ -613,54 +613,12 @@ fn format_and_write(
     }
 }
 
-// ---------------------------------------------------------------------------
-// IoReplyFuture -- trap future for the synchronous io_request round-trip
-// ---------------------------------------------------------------------------
-
-/// A `Future` that resolves once the io_server has sent `{io_reply, Ref, ok}`
-/// and `ProcessTable::send_with_token` has filled the shared reply-slot.
-///
-/// Polled by `Scheduler::resume_completed_traps` on every scheduler slot
-/// using a noop waker. No tokio spawn is required because the slot is filled
-/// on the scheduler thread itself (in the message-delivery path), and the
-/// noop-waker poll happens on the same thread immediately afterward.
-///
-/// OTP source: `lib/stdlib/src/io.erl::execute_request/3` -- the blocking
-/// `receive {io_reply, MRef, _Reply} -> ok end` that DREAM replaces with
-/// this future so the caller process is parked (not blocking the scheduler
-/// thread) while the GL handles the request.
-struct IoReplyFuture {
-    slot: Arc<Mutex<Option<Term>>>,
-}
-
-impl std::future::Future for IoReplyFuture {
-    type Output = Result<Term, Exception>;
-
-    fn poll(
-        self: Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Self::Output> {
-        match self.slot.lock() {
-            Ok(guard) if guard.is_some() => {
-                // The reply arrived (ProcessTable::send_with_token filled the
-                // slot). Return ok -- the reply body is discarded because
-                // io:format/1,2,3 always returns `ok` regardless of the
-                // io_server's reply value (OTP: execute_request returns the
-                // Reply but io:format ignores it for put_chars).
-                std::task::Poll::Ready(Ok(atom_ok()))
-            }
-            _ => std::task::Poll::Pending,
-        }
-    }
-}
-
 /// A `Future` that resolves once the io_server has sent `{io_reply, Ref, Data}`
 /// and returns the `Data` term directly as the BIF result.
 ///
 /// Used by `io:get_line`, `io:get_chars`, and `io:getopts`, all of which
 /// return the io_server's reply value verbatim (a charlist, binary, opts list,
-/// `eof`, or `{error, Reason}`). Unlike `IoReplyFuture` (which always returns
-/// `ok`), this variant passes the reply body through unmodified.
+/// `eof`, or `{error, Reason}`).
 ///
 /// OTP source: `lib/stdlib/src/io.erl::execute_request/3` -- returns
 /// `convert_binaries(Reply)` for input requests (MaybeConvert = true).
@@ -689,26 +647,58 @@ impl std::future::Future for IoReplyPassthrough {
 }
 
 /// How the io_request trap future interprets the io_server's `{io_reply, Ref,
-/// Reply}` body. The three io_request shapes have *different* error semantics in
-/// OTP, so they must NOT share one future:
+/// Reply}` body. OTP applies different result rules to each request family:
 ///
-/// - `DiscardOk` (`io:setopts`): the reply is discarded; the BIF returns `ok`
-///   regardless of the body (DREAM's per-process setopts model only ever yields
-///   `ok` here).
 /// - `ORequest` (`io:format` / `io:fwrite`): OTP's `o_request/2` raises
 ///   `error:conv_reason(Reason)` on an `{error, Reason}` device reply and
 ///   returns `ok` otherwise.
 /// - `Passthrough` (`io:getopts`): the reply body is returned verbatim.
-///
-/// The reverted attempt folded the `ORequest` raise into the shared
-/// `DiscardOk` future, which wedged `io:setopts` (and the normal `ok`
-/// completion path) by raising on replies OTP returns as values. Keeping the
-/// modes distinct is what makes the fix surgical.
+/// - `Geometry` (`io:rows` / `io:columns`): a positive integer becomes
+///   `{ok, N}` and any other reply becomes `{error, enotsup}`.
 #[derive(Clone, Copy)]
 enum IoReplyMode {
-    DiscardOk,
     ORequest,
     Passthrough,
+    Geometry,
+}
+
+fn undelivered_io_request(mode: IoReplyMode) -> Result<NativeOutcome, Exception> {
+    match mode {
+        IoReplyMode::ORequest => Err(Exception::error(term_atom("terminated"))),
+        IoReplyMode::Passthrough => Ok(NativeOutcome::Return(Term::tuple(vec![
+            term_atom("error"),
+            term_atom("terminated"),
+        ]))),
+        IoReplyMode::Geometry => Ok(NativeOutcome::Return(enotsup_tuple())),
+    }
+}
+
+/// Convert a `{get_geometry, rows | columns}` io_server reply to the public
+/// `io:rows` / `io:columns` result. OTP accepts only a positive integer and
+/// maps every other reply to `{error, enotsup}`.
+struct IoReplyGeometry {
+    slot: Arc<Mutex<Option<Term>>>,
+}
+
+impl std::future::Future for IoReplyGeometry {
+    type Output = Result<Term, Exception>;
+
+    fn poll(
+        self: Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let mut guard = match self.slot.lock() {
+            Ok(guard) => guard,
+            Err(_) => return std::task::Poll::Pending,
+        };
+        match guard.take() {
+            Some(reply) if reply.as_int().is_some_and(|value| value > 0) => {
+                std::task::Poll::Ready(Ok(Term::tuple(vec![term_atom("ok"), reply])))
+            }
+            Some(_) => std::task::Poll::Ready(Ok(enotsup_tuple())),
+            None => std::task::Poll::Pending,
+        }
+    }
 }
 
 /// A `Future` for the `io:format` / `io:fwrite` round-trip -- OTP's `o_request`
@@ -718,10 +708,6 @@ enum IoReplyMode {
 /// argument carried a codepoint > 255), it raises `error:conv_reason(Reason)`
 /// instead of silently succeeding.
 ///
-/// Distinct from [`IoReplyFuture`] (the `DiscardOk` mode, which discards the
-/// reply and always returns `ok`, for `io:setopts`): only the `o_request`
-/// output functions convert a device `{error, _}` reply into a raise. Sharing
-/// one future across both was the bug in the reverted attempt.
 struct IoReplyORequest {
     slot: Arc<Mutex<Option<Term>>>,
 }
@@ -875,13 +861,14 @@ fn deliver_io_request_to_local_pid(
 ///
 /// `caller` is the `dreamvm_term::Pid` of the calling BIF process.
 /// `io_pid_term` must be a `Repr::Pid` term; `Err(badarg)` otherwise.
-/// Returns `Ok(NativeOutcome::Return(ok))` if the delivery fails (pid is dead).
+/// If delivery fails, request-style calls return `{error, terminated}`, output
+/// helpers raise `terminated`, and geometry returns `{error, enotsup}`.
 ///
 /// `mode` selects how the trap future interprets the reply (see
-/// [`IoReplyMode`]): `DiscardOk` always resolves `ok` (`io:setopts`),
-/// `ORequest` raises `error:conv_reason(Reason)` on an `{error, Reason}` reply
-/// (`io:format` / `io:fwrite`), and `Passthrough` returns the reply body
-/// verbatim (`io:getopts`).
+/// [`IoReplyMode`]): `ORequest` raises `error:conv_reason(Reason)` on an
+/// `{error, Reason}` reply (`io:format` / `io:fwrite` / `io:put_chars`),
+/// `Passthrough` returns the reply body verbatim (`io:setopts` / `io:getopts`),
+/// and `Geometry` validates and wraps a terminal dimension.
 ///
 /// Implements OTP `io.erl::execute_request/3` (`lib/stdlib/src/io.erl:1654`):
 ///   `Mref = erlang:monitor(process, Pid); Pid ! {io_request, self(), Mref, Req};
@@ -926,7 +913,7 @@ fn send_io_request_to_pid(
         // the prior fire-and-forget `ok` rather than trap the caller forever.
         if !crate::lifecycle::is_alive_override() {
             let _ = table.deliver_send(caller.inner(), io_pid_term, &msg, true);
-            return Ok(NativeOutcome::Return(atom_ok()));
+            return undelivered_io_request(mode);
         }
 
         // Route the io_request over distribution. `deliver_send` queues a
@@ -975,24 +962,18 @@ fn send_io_request_to_pid(
         > = match mode {
             IoReplyMode::Passthrough => Box::pin(IoReplyPassthrough { slot }),
             IoReplyMode::ORequest => Box::pin(IoReplyORequest { slot }),
-            IoReplyMode::DiscardOk => Box::pin(IoReplyFuture { slot }),
+            IoReplyMode::Geometry => Box::pin(IoReplyGeometry { slot }),
         };
         return Ok(NativeOutcome::Trap(fut));
     }
 
     let delivered = deliver_io_request_to_local_pid(caller, io_pid_term, msg, table);
     if !delivered {
-        // io_pid is dead or unknown (deliver_send returns None or Err).
-        // Both outcomes collapse to the same observable: return `ok`. This
-        // matches OTP's io.erl::execute_request/3 DOWN fallback for setopts
-        // (which discards the reply). For getopts the caller pattern-matches
-        // on the opts list; returning `ok` will crash the caller -- but a
-        // dead io_server is already an error path, so the crash is
-        // acceptable and mirrors what would happen in OTP (the monitor DOWN
-        // surfaces before the getopts reply). A future cleanup could return
-        // `{error, terminated}` for the `Passthrough` mode to more closely
-        // mirror OTP's DOWN arm. See fresh-eyes-v5-findings.md F9.
-        return Ok(NativeOutcome::Return(atom_ok()));
+        // OTP's execute_request/3 receives a monitor DOWN and returns
+        // `{error, terminated}`. Output helpers convert that result to an
+        // exception; request-style helpers return it as a value; geometry maps
+        // it to `{error, enotsup}`.
+        return undelivered_io_request(mode);
     }
 
     // Register reply slot keyed by ref; monitor the io_pid for early death.
@@ -1012,8 +993,9 @@ fn send_io_request_to_pid(
             // io:format / io:fwrite: `ok` on success, else raise
             // error:conv_reason(Reason) on an `{error, Reason}` device reply.
             IoReplyMode::ORequest => Box::pin(IoReplyORequest { slot }),
-            // Always return ok (for io:setopts; reply body discarded).
-            IoReplyMode::DiscardOk => Box::pin(IoReplyFuture { slot }),
+            // io:rows / io:columns: wrap a positive integer, map anything else
+            // to {error, enotsup}.
+            IoReplyMode::Geometry => Box::pin(IoReplyGeometry { slot }),
         };
     Ok(NativeOutcome::Trap(fut))
 }
@@ -1126,10 +1108,7 @@ fn put_chars_to_io_pid(
         term_atom("unicode"),
         put_chars_payload(chars),
     ]);
-    // io:put_chars returns ok; DREAM discards the reply body here (the
-    // chardata-validation `{error, _}` raise path is not yet mirrored -- a
-    // focused follow-up, separate from the io:format ~s latin1 fix).
-    send_io_request_to_pid(caller, io_pid_term, request, IoReplyMode::DiscardOk, table)
+    send_io_request_to_pid(caller, io_pid_term, request, IoReplyMode::ORequest, table)
 }
 
 /// The empty argument list, used by the arity-1 forms.
@@ -1509,44 +1488,13 @@ pub fn bif_io_put_chars_2(
 // user-facing `io` function.
 
 // ---------------------------------------------------------------------------
-// io:setopts / io:getopts -- io-server option BIFs (per-process storage)
+// io:setopts / io:getopts -- io-server options
 // ---------------------------------------------------------------------------
 //
-// OTP's `io:setopts/2` (`lib/stdlib/src/io.erl::setopts/2`) and
-// `io:getopts/{0,1}` dispatch through `io:request/3` -> `execute_request/3`,
-// which sends an `{io_request, Self, Mref, {setopts, Opts} | getopts}`
-// message to the target io_server and blocks in `receive` for the reply.
-// The default standard_io io_server -- `lib/kernel/src/group.erl` -- handles
-// the request in `handle_info({io_request, From, ReplyAs, {setopts, Opts}},
-// Data)` and `handle_info({io_request, From, ReplyAs, getopts}, Data)`,
-// storing parsed opts on the `#state{}` record (`read_type`, `encoding`,
-// `echo`, `expand_fun`, `save_history`, `log`).
-//
-// DREAM has no standard_io io_server at v0.5: the placeholder group leader
-// never replies to `{io_request, ...}`, so the user-module path hangs
-// forever after Phase 4's elixir:start hits `ok = io:setopts(standard_io,
-// [binary])`. The BIFs are intercepted at the dispatch boundary to
-// short-circuit the round-trip.
-//
-// The previous intercept stored nothing: `io:setopts/{1,2}` returned `ok`
-// and threw the opts away; `io:getopts/{0,1}` returned the static defaults.
-// A `.beam` caller that did `io:setopts(standard_io, [binary])` then
-// pattern-matched `io:getopts(standard_io)` against the stored value got
-// the stale default -- silent BEAM divergence.
-//
-// THIS chunk closes the divergence with the minimum substrate: per-process
-// opts storage on `Process::io_opts`. The IoDevice argument to the arity-2
-// forms is IGNORED -- single-tenant v0.5 has one effective io_server, so
-// every caller talks to the same logical opt store, projected through its
-// own process. The full io-server (with cross-process opt visibility and
-// `io:put_chars` / `io:get_chars` working end-to-end) is the followup
-// landing in a later Phase 4/5 substrate chunk.
-//
-// Default opt values returned by `io:getopts` when nothing has been set
-// match OTP `group.erl::getopts/1` for a freshly-started shell-less io_server
-// on a non-tty driver (see `default_getopts` for the full key set and the
-// OTP-29 differential): `binary/echo/line_history/expand_fun/terminal/
-// stdin/stdout/stderr -> false`, `encoding -> latin1`, `log -> none`.
+// A live pid, registered server, or distinct group leader receives the normal
+// request and the caller parks until its reply. With no io_server, DREAM keeps
+// the option state on the caller process; the defaults match OTP's noshell
+// group on a non-TTY driver. See `default_getopts` for the complete key set.
 
 /// `io:setopts/2` -- configure io-server options.
 ///
@@ -1557,9 +1505,8 @@ pub fn bif_io_put_chars_2(
 /// `io:setopts(File, [binary, {encoding, latin1}])` to configure the file
 /// io_server before reading.
 ///
-/// For non-Pid devices (standard_io, standard_error, prim_file fds), stores
-/// the opts locally on the caller's process and returns `ok` immediately --
-/// the v0.5 per-process storage behaviour.
+/// For devices without a live io_server, stores the opts on the caller process
+/// and returns `ok` immediately.
 ///
 /// OTP source: `lib/stdlib/src/io.erl::setopts/2` -> `request(Io, {setopts, Opts})`
 /// -> `execute_request/3` -> `{io_request, Self, Mref, {setopts, Opts}}` to
@@ -1580,9 +1527,8 @@ pub fn bif_io_setopts_2(
 ) -> Result<NativeOutcome, Exception> {
     if matches!(io.view(), ReprView::Pid(_)) {
         // Forward to the io_server Pid via io_request round-trip.
-        // setopts always returns ok; use the DiscardOk future.
         let request = Term::tuple(vec![term_atom("setopts"), opts]);
-        return send_io_request_to_pid(caller, &io, request, IoReplyMode::DiscardOk, table);
+        return send_io_request_to_pid(caller, &io, request, IoReplyMode::Passthrough, table);
     }
     match resolve_io_device(&io, table) {
         // `standard_io` = group_leader(): a live interactive io_server
@@ -1597,7 +1543,7 @@ pub fn bif_io_setopts_2(
         // Registered name: forward the io_request to the resolved process.
         IoDeviceTarget::Pid(pid) => {
             let request = Term::tuple(vec![term_atom("setopts"), opts]);
-            send_io_request_to_pid(caller, &pid, request, IoReplyMode::DiscardOk, table)
+            send_io_request_to_pid(caller, &pid, request, IoReplyMode::Passthrough, table)
         }
         // Unregistered/invalid device: OTP returns {error, arguments}.
         IoDeviceTarget::Unknown => Ok(NativeOutcome::Return(io_error_arguments())),
@@ -1720,7 +1666,7 @@ fn forward_setopts_to_gl_or_store(
 ) -> Result<NativeOutcome, Exception> {
     if let Some(gl) = gl_io_server_target(caller, table) {
         let request = Term::tuple(vec![term_atom("setopts"), opts]);
-        return send_io_request_to_pid(caller, &gl, request, IoReplyMode::DiscardOk, table);
+        return send_io_request_to_pid(caller, &gl, request, IoReplyMode::Passthrough, table);
     }
     apply_setopts(caller, &opts, table).map(NativeOutcome::Return)
 }
@@ -2302,11 +2248,9 @@ pub fn bif_io_get_chars_3(
 // OTP source: `lib/stdlib/src/io.erl::rows/0,1` and `columns/0,1`.
 // In OTP, these send `{get_geometry, rows|columns}` to the group leader and
 // return `{ok, N}` when the io_server is a real terminal, or `{error, enotsup}`
-// otherwise. These native fallbacks currently return `{error, enotsup}` and
-// ignore the arity-1 device. That is correct for no-TTY servers, but an
-// interactive group leader may have geometry. Keep the limitation explicit
-// until these calls route through the io_server protocol or defer to OTP's
-// `io` module.
+// otherwise. DREAM sends the same request through the existing io_request trap
+// path, then wraps a positive integer as `{ok, N}`. A missing, self, or
+// non-terminal device returns `{error, enotsup}`.
 //
 // OTP type specs:
 //   rows()  -> {ok, pos_integer()} | {error, enotsup}.
@@ -2322,38 +2266,104 @@ fn enotsup_tuple() -> Term {
     Term::tuple(vec![error, enotsup])
 }
 
-/// `io:rows/0` -- return `{error, enotsup}` from the native fallback.
+fn request_geometry(
+    caller: &Pid,
+    device: &Term,
+    what: &str,
+    table: &mut ProcessTable,
+) -> Result<NativeOutcome, Exception> {
+    let target = match device.view() {
+        ReprView::Pid(pid) if pid.inner() != caller.inner() => Some(device.clone()),
+        ReprView::Pid(_) => None,
+        ReprView::Atom(atom) if atom.atom().as_str() == "standard_io" => {
+            match resolve_gl_device(caller, table) {
+                Device::IoServer(pid) if &pid != caller.inner() => Some(Term::pid(Pid::new(pid))),
+                _ => None,
+            }
+        }
+        ReprView::Atom(atom) => match table.whereis_name(atom) {
+            Some(dreamvm_process::RegName::Pid(pid)) if &pid != caller.inner() => {
+                Some(Term::pid(Pid::new(pid)))
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+
+    let Some(target) = target else {
+        return Ok(NativeOutcome::Return(enotsup_tuple()));
+    };
+    let request = Term::tuple(vec![term_atom("get_geometry"), term_atom(what)]);
+    send_io_request_to_pid(caller, &target, request, IoReplyMode::Geometry, table)
+}
+
+/// `io:rows/0` -- ask the caller's group leader for terminal height.
 ///
 /// OTP source: `lib/stdlib/src/io.erl::rows/0` -- sends `{get_geometry, rows}`
 /// to the group leader and returns `{ok, N}` for a real tty, `{error, enotsup}`
-/// otherwise. Interactive group-leader routing is not implemented here yet.
-#[dreamvm_bif_macro::bif(module = "io", name = "rows", arity = 0, cost = 1)]
-pub fn bif_io_rows_0() -> Result<Term, Exception> {
-    Ok(enotsup_tuple())
+/// otherwise.
+#[dreamvm_bif_macro::bif(
+    module = "io",
+    name = "rows",
+    arity = 0,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_io_rows_0(caller: &Pid, table: &mut ProcessTable) -> Result<NativeOutcome, Exception> {
+    request_geometry(caller, &term_atom("standard_io"), "rows", table)
 }
 
-/// `io:rows/1` -- return `{error, enotsup}` for any device.
+/// `io:rows/1` -- ask `device` for terminal height.
 ///
 /// OTP source: `lib/stdlib/src/io.erl::rows/1`.
-#[dreamvm_bif_macro::bif(module = "io", name = "rows", arity = 1, cost = 1)]
-pub fn bif_io_rows_1(_device: Term) -> Result<Term, Exception> {
-    Ok(enotsup_tuple())
+#[dreamvm_bif_macro::bif(
+    module = "io",
+    name = "rows",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_io_rows_1(
+    caller: &Pid,
+    device: Term,
+    table: &mut ProcessTable,
+) -> Result<NativeOutcome, Exception> {
+    request_geometry(caller, &device, "rows", table)
 }
 
-/// `io:columns/0` -- return `{error, enotsup}` from the native fallback.
+/// `io:columns/0` -- ask the caller's group leader for terminal width.
 ///
 /// OTP source: `lib/stdlib/src/io.erl::columns/0`.
-#[dreamvm_bif_macro::bif(module = "io", name = "columns", arity = 0, cost = 1)]
-pub fn bif_io_columns_0() -> Result<Term, Exception> {
-    Ok(enotsup_tuple())
+#[dreamvm_bif_macro::bif(
+    module = "io",
+    name = "columns",
+    arity = 0,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_io_columns_0(
+    caller: &Pid,
+    table: &mut ProcessTable,
+) -> Result<NativeOutcome, Exception> {
+    request_geometry(caller, &term_atom("standard_io"), "columns", table)
 }
 
-/// `io:columns/1` -- return `{error, enotsup}` for any device.
+/// `io:columns/1` -- ask `device` for terminal width.
 ///
 /// OTP source: `lib/stdlib/src/io.erl::columns/1`.
-#[dreamvm_bif_macro::bif(module = "io", name = "columns", arity = 1, cost = 1)]
-pub fn bif_io_columns_1(_device: Term) -> Result<Term, Exception> {
-    Ok(enotsup_tuple())
+#[dreamvm_bif_macro::bif(
+    module = "io",
+    name = "columns",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_io_columns_1(
+    caller: &Pid,
+    device: Term,
+    table: &mut ProcessTable,
+) -> Result<NativeOutcome, Exception> {
+    request_geometry(caller, &device, "columns", table)
 }
 
 // ---------------------------------------------------------------------------
@@ -3215,6 +3225,48 @@ mod phase4_iter_tests {
     }
 
     #[test]
+    fn setopts_pid_returns_the_io_server_reply() {
+        use std::future::Future;
+        use std::task::{Context, Poll};
+
+        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+        let caller_erl = table.spawn(SpawnOpts::default());
+        let server_erl = table.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+
+        let NativeOutcome::Trap(mut future) = bif_io_setopts_2_inner(
+            &caller,
+            Term::pid(Pid::new(server_erl.clone())),
+            elist(vec![atom("binary")]),
+            &mut table,
+        )
+        .expect("setopts request") else {
+            panic!("setopts to a pid must wait for its io_reply");
+        };
+        let request = table
+            .get(&server_erl)
+            .and_then(|process| process.inbox.peek_all().into_iter().next())
+            .expect("io_server receives setopts");
+        let ReprView::Tuple(fields) = request.view() else {
+            panic!("io_request must be a tuple");
+        };
+        let device_error = Term::tuple(vec![atom("error"), atom("enotsup")]);
+        let reply = Term::tuple(vec![
+            atom("io_reply"),
+            fields[2].clone(),
+            device_error.clone(),
+        ]);
+        table.send_with_token(&caller_erl, reply, None);
+
+        let waker = futures_util::task::noop_waker_ref();
+        let mut context = Context::from_waker(waker);
+        let Poll::Ready(result) = Future::poll(future.as_mut(), &mut context) else {
+            panic!("setopts reply must complete the trap");
+        };
+        assert_eq!(result.expect("setopts reply"), device_error);
+    }
+
+    #[test]
     fn getopts_1_unknown_atom_device_is_error_arguments() {
         let (mut table, caller) = make_table_with_caller();
         let r = unwrap_term(bif_io_getopts_1_inner(
@@ -3270,16 +3322,15 @@ mod phase4_iter_tests {
     }
 
     // -----------------------------------------------------------------------
-    // io:rows/0 and io:columns/0 native fallback
+    // io:rows and io:columns
     // -----------------------------------------------------------------------
     //
-    // These currently return `{error, enotsup}` without consulting an
-    // interactive group leader.
     // OTP source: `lib/stdlib/src/io.erl::rows/0`, `columns/0`.
 
     #[test]
-    fn io_rows_0_returns_error_enotsup() {
-        let r = bif_io_rows_0_inner().unwrap();
+    fn io_rows_0_without_group_leader_returns_error_enotsup() {
+        let (mut table, caller) = make_table_with_caller();
+        let r = unwrap_term(bif_io_rows_0_inner(&caller, &mut table));
         match r.view() {
             ReprView::Tuple(elems) if elems.len() == 2 => {
                 match (elems[0].view(), elems[1].view()) {
@@ -3293,8 +3344,9 @@ mod phase4_iter_tests {
     }
 
     #[test]
-    fn io_columns_0_returns_error_enotsup() {
-        let r = bif_io_columns_0_inner().unwrap();
+    fn io_columns_0_without_group_leader_returns_error_enotsup() {
+        let (mut table, caller) = make_table_with_caller();
+        let r = unwrap_term(bif_io_columns_0_inner(&caller, &mut table));
         match r.view() {
             ReprView::Tuple(elems) if elems.len() == 2 => {
                 match (elems[0].view(), elems[1].view()) {
@@ -3308,8 +3360,13 @@ mod phase4_iter_tests {
     }
 
     #[test]
-    fn io_rows_1_returns_error_enotsup_for_any_device() {
-        let r = bif_io_rows_1_inner(atom("standard_io")).unwrap();
+    fn io_rows_1_returns_error_enotsup_for_non_terminal_device() {
+        let (mut table, caller) = make_table_with_caller();
+        let r = unwrap_term(bif_io_rows_1_inner(
+            &caller,
+            atom("standard_io"),
+            &mut table,
+        ));
         match r.view() {
             ReprView::Tuple(elems) if elems.len() == 2 => {
                 match (elems[0].view(), elems[1].view()) {
@@ -3320,6 +3377,48 @@ mod phase4_iter_tests {
             }
             _ => panic!("expected 2-tuple, got {:?}", r),
         }
+    }
+
+    #[test]
+    fn io_columns_0_uses_group_leader_geometry() {
+        use std::future::Future;
+        use std::task::{Context, Poll};
+
+        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+        let caller_erl = table.spawn(SpawnOpts::default());
+        let gl_erl = table.spawn(SpawnOpts::default());
+        table.get_mut(&caller_erl).unwrap().group_leader = Some(gl_erl.clone());
+        let caller = Pid::new(caller_erl.clone());
+
+        let NativeOutcome::Trap(mut future) =
+            bif_io_columns_0_inner(&caller, &mut table).expect("geometry request")
+        else {
+            panic!("geometry request must wait for its io_reply");
+        };
+
+        let request = table
+            .get(&gl_erl)
+            .and_then(|process| process.inbox.peek_all().into_iter().next())
+            .expect("group leader receives get_geometry");
+        let ReprView::Tuple(fields) = request.view() else {
+            panic!("io_request must be a tuple");
+        };
+        assert_eq!(
+            fields[3],
+            Term::tuple(vec![atom("get_geometry"), atom("columns")])
+        );
+        let reply = Term::tuple(vec![atom("io_reply"), fields[2].clone(), Term::int(132)]);
+        table.send_with_token(&caller_erl, reply, None);
+
+        let waker = futures_util::task::noop_waker_ref();
+        let mut context = Context::from_waker(waker);
+        let Poll::Ready(result) = Future::poll(future.as_mut(), &mut context) else {
+            panic!("geometry reply must complete the trap");
+        };
+        assert_eq!(
+            result.expect("geometry reply"),
+            Term::tuple(vec![atom("ok"), Term::int(132)])
+        );
     }
 }
 
@@ -3421,7 +3520,7 @@ mod gl_routing_tests {
         //
         // OTP source: lib/stdlib/src/io.erl::execute_request/3 sends
         // `{io_request, self(), MRef, Converted}` and blocks for the reply.
-        // Phase B wires the synchronous round-trip via a trap future.
+        // The synchronous round-trip is represented by a trap future.
         let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
         let caller_erl = table.spawn(SpawnOpts::default());
         let gl_erl = table.spawn(SpawnOpts::default());
@@ -3435,7 +3534,7 @@ mod gl_routing_tests {
         }
 
         let r = bif_io_format_1_inner(&caller, estr("hi"), &mut table).unwrap();
-        // Phase B: io:format with a live local GL returns Trap (not Term(ok)).
+        // io:format with a live local GL returns Trap (not Term(ok)).
         assert!(
             matches!(r, NativeOutcome::Trap(_)),
             "io:format with live local GL must return NativeOutcome::Trap, got {r:?}"
@@ -3448,7 +3547,7 @@ mod gl_routing_tests {
         // Verify shape: {io_request, CallerPid, ReplyAsRef,
         //   {put_chars, unicode, io_lib, format, ["hi", []]}} -- function form,
         //   Format/Args UNEVALUATED.
-        // Phase B: ReplyAs is a unique Ref (not the caller pid) so it is
+        // ReplyAs is a unique Ref (not the caller pid) so it is
         // unambiguous across concurrent io_requests.
         let msg = &messages[0];
         let ReprView::Tuple(fields) = msg.view() else {
@@ -3458,7 +3557,7 @@ mod gl_routing_tests {
         assert_eq!(fields[0], atom("io_request"));
         // From is the caller pid.
         assert_eq!(fields[1], Term::pid(caller.clone()));
-        // ReplyAs is a ref (not the caller pid -- that was the Phase A shape).
+        // ReplyAs is a ref, not the caller pid.
         assert!(
             matches!(fields[2].view(), ReprView::Ref(_)),
             "ReplyAs must be a Ref, got {:?}",
@@ -3479,7 +3578,7 @@ mod gl_routing_tests {
     #[test]
     fn format_2_custom_gl_sends_io_request_to_gl() {
         // Same as format_1_custom_gl but for io:format/2 with an arg.
-        // Phase B: returns Trap, not Term(ok).
+        // A synchronous io_request returns Trap, not Term(ok).
         let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
         let caller_erl = table.spawn(SpawnOpts::default());
         let gl_erl = table.spawn(SpawnOpts::default());
@@ -3509,7 +3608,7 @@ mod gl_routing_tests {
             panic!("expected tuple");
         };
         assert_eq!(fields[0], atom("io_request"));
-        // ReplyAs is a Ref (Phase B shape).
+        // ReplyAs is a Ref.
         assert!(
             matches!(fields[2].view(), ReprView::Ref(_)),
             "ReplyAs must be a Ref"
@@ -3533,7 +3632,7 @@ mod gl_routing_tests {
     fn format_3_standard_io_device_resolves_to_gl() {
         // io:format(standard_io, Format, Args) is an alias for
         // io:format(group_leader(), Format, Args) per OTP io.erl::request/3.
-        // Phase B: routes to GL and returns Trap.
+        // The request routes to the GL and returns Trap.
         let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
         let caller_erl = table.spawn(SpawnOpts::default());
         let gl_erl = table.spawn(SpawnOpts::default());
@@ -3579,10 +3678,7 @@ mod gl_routing_tests {
     }
 
     #[test]
-    fn format_1_dead_gl_drops_silently() {
-        // If the GL pid is set but the process is dead/not in the table,
-        // the send fails and the BIF falls back to NativeOutcome::Return(ok)
-        // immediately (no trap -- the reply can never arrive from a dead GL).
+    fn format_1_dead_gl_raises_terminated() {
         let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
         let caller_erl = table.spawn(SpawnOpts::default());
         let caller = Pid::new(caller_erl.clone());
@@ -3598,9 +3694,9 @@ mod gl_routing_tests {
             proc.group_leader = Some(gl_erl.clone());
         }
 
-        // Dead GL -> fast-path fallback: NativeOutcome::Return(ok), never Trap.
-        let r = bif_io_format_1_inner(&caller, estr("lost"), &mut table).unwrap();
-        assert_eq!(r, NativeOutcome::Return(atom("ok")));
+        let error = bif_io_format_1_inner(&caller, estr("lost"), &mut table)
+            .expect_err("OTP o_request raises when its io_server is dead");
+        assert_eq!(error.value, atom("terminated"));
     }
 
     #[test]
@@ -3609,9 +3705,6 @@ mod gl_routing_tests {
         // queue the io_request as a pending dist send (pending_dist_sends)
         // rather than silently dropping it.  The daemon's dist-send drain
         // then routes it over the wire.
-        //
-        // Remote GLs use fire-and-forget (no trap): the reply arrives over
-        // the distribution channel and cannot fire a local reply-slot.
         //
         // OTP citation: lib/stdlib/src/io.erl::execute_request/3 sends
         // {io_request, self(), Mref, Converted} to the GL pid regardless of
@@ -3630,13 +3723,9 @@ mod gl_routing_tests {
             proc.group_leader = Some(gl_erl.clone());
         }
 
-        let r = bif_io_format_1_inner(&caller, estr("hello"), &mut table).unwrap();
-        // Remote GL: fire-and-forget, no trap.
-        assert_eq!(
-            r,
-            NativeOutcome::Return(atom("ok")),
-            "io:format with remote GL must return NativeOutcome::Return(ok) immediately"
-        );
+        let error = bif_io_format_1_inner(&caller, estr("hello"), &mut table)
+            .expect_err("a remote pid cannot reply while distribution is stopped");
+        assert_eq!(error.value, atom("terminated"));
 
         // The io_request must be queued as a pending dist send, not dropped.
         let pending = table.take_pending_dist_sends();
@@ -3682,7 +3771,7 @@ mod gl_routing_tests {
         assert_eq!(inner[4], elist(vec![estr("hello"), elist(vec![])]));
     }
 
-    // --- Phase B: synchronous io_request round-trip test ---------------------
+    // --- synchronous io_request round-trip -----------------------------------
 
     /// Verify the full io:format synchronous round-trip with a live local GL:
     ///
@@ -3699,7 +3788,7 @@ mod gl_routing_tests {
     /// future-polling mechanics in isolation.
     ///
     /// OTP source: lib/stdlib/src/io.erl::execute_request/3 -- the full
-    /// `send -> receive` round-trip that Phase B wires as a trap future.
+    /// `send -> receive` round-trip represented by a trap future.
     #[test]
     fn io_format_sync_round_trip_via_gl_reply() {
         use std::future::Future;
@@ -3895,7 +3984,7 @@ mod gl_routing_tests {
             proc.group_leader = Some(gl_erl.clone());
         }
 
-        let _ = bif_io_format_1_inner(&caller, estr("msg"), &mut table).unwrap();
+        let _ = bif_io_format_1_inner(&caller, estr("msg"), &mut table);
         let pending = table.take_pending_dist_sends();
         assert_eq!(pending.len(), 1);
 
@@ -4941,31 +5030,21 @@ mod pid_device_routing_tests {
     }
 
     #[test]
-    fn io_format_3_to_dead_pid_device_returns_ok_without_hanging() {
-        // A pid that names no live process: deliver_send fails, the BIF returns
-        // ok immediately (the caller is never parked on a reply that can't come).
-        // OTP's execute_request/3 surfaces {error, terminated} via the monitor
-        // DOWN; DREAM's resilience posture degrades to ok rather than hanging.
+    fn io_format_3_to_dead_pid_device_raises_terminated() {
         let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
         let caller = Pid::new(table.spawn(SpawnOpts::default()));
         let dead = Pid::new(table.spawn(SpawnOpts::default()));
         table.exit_process(dead.inner(), dreamvm_process::ExitReason::Normal);
 
-        let ret = bif_io_format_3_inner(
+        let error = bif_io_format_3_inner(
             &caller,
             Term::pid(dead),
             estr("~p~n"),
             elist(vec![atom("x")]),
             &mut table,
         )
-        .expect("format to a dead device pid must not error");
-        match ret {
-            NativeOutcome::Return(t) => assert!(
-                matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
-                "dead device pid must return ok, got {t:?}"
-            ),
-            other => panic!("dead device pid must return Term(ok), got {other:?}"),
-        }
+        .expect_err("OTP o_request raises when its io device is dead");
+        assert_eq!(error.value, atom("terminated"));
     }
 
     /// Read `erlang:statistics(io)`'s `{{input,In},{output,Out}}` shape via the

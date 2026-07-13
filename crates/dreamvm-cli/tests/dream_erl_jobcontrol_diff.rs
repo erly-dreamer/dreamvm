@@ -217,7 +217,7 @@ fn line_value(stdout: &str, key: &str) -> Option<String> {
 /// settle, then type 50 `a`s and capture the echo. Output line:
 ///   `ECHO_HEX=<hex>`  -- the per-keystroke echo bytes after the resize.
 const PTY_DRIVER_WINCH: &str = r#"
-import os, sys, pty, select, time, signal, errno, struct, fcntl, termios
+import os, sys, pty, select, time, signal, errno, struct, fcntl, termios, re
 CMD = sys.argv[1:]
 HARD_CAP = 50.0
 PROMPT_WAIT = 40.0
@@ -254,6 +254,13 @@ while b"1>" not in buf:
 set_winsize(fd, 24, 30)   # narrow -> SIGWINCH to the child's foreground pgrp
 time.sleep(1.5)           # let the os:set_signal -> inbox -> sighandler chain settle
 drain(0.5)                # discard any spontaneous resize output
+os.write(fd, b"{io:columns(),io:rows()}.\r")
+geometry = b""
+geometry_deadline = time.time() + 5.0
+while b"2>" not in geometry and time.time() < geometry_deadline:
+    geometry += drain(0.25)
+match = re.search(rb"\{\{ok,[0-9]+\},\{ok,[0-9]+\}\}", geometry)
+geometry_result = match.group(0).decode("ascii") if match else "missing"
 out = b""
 for _ in range(50):
     os.write(fd, b"a"); time.sleep(0.03); out += drain(0.3)
@@ -262,6 +269,7 @@ try:
 except OSError:
     pass
 kill()
+sys.stdout.write("GEOMETRY=" + geometry_result + "\n")
 sys.stdout.write("ECHO_HEX=" + out.hex() + "\n")
 "#;
 
@@ -277,11 +285,12 @@ fn sigwinch_resize_rewrap_matches_otp() {
     };
     let dir = tempdir("winch");
 
-    let otp = line_value(
-        &run_driver(&py, PTY_DRIVER_WINCH, &otp_erl, false, &dir),
-        "ECHO_HEX",
-    )
-    .expect("OTP erl produced no ECHO_HEX (oracle failed to reach a prompt over the pty)");
+    let otp_run = run_driver(&py, PTY_DRIVER_WINCH, &otp_erl, false, &dir);
+    let otp_geometry =
+        line_value(&otp_run, "GEOMETRY").expect("OTP erl produced no GEOMETRY result over the pty");
+    assert_eq!(otp_geometry, "{{ok,30},{ok,24}}");
+    let otp = line_value(&otp_run, "ECHO_HEX")
+        .expect("OTP erl produced no ECHO_HEX (oracle failed to reach a prompt over the pty)");
 
     // Guard against a vacuous pass: the OTP oracle MUST show the auto-margin wrap
     // (`\x20\x08`) that only appears once the line crosses the narrowed width.
@@ -301,11 +310,12 @@ fn sigwinch_resize_rewrap_matches_otp() {
          margin wrap at col 30); ECHO_HEX={otp}"
     );
 
-    let dream = line_value(
-        &run_driver(&py, PTY_DRIVER_WINCH, &dream_bin(), true, &dir),
-        "ECHO_HEX",
-    )
-    .expect("DREAM erl produced no ECHO_HEX (failed to reach a prompt over the pty)");
+    let dream_run = run_driver(&py, PTY_DRIVER_WINCH, &dream_bin(), true, &dir);
+    let dream_geometry = line_value(&dream_run, "GEOMETRY")
+        .expect("DREAM erl produced no GEOMETRY result over the pty");
+    assert_eq!(dream_geometry, otp_geometry);
+    let dream = line_value(&dream_run, "ECHO_HEX")
+        .expect("DREAM erl produced no ECHO_HEX (failed to reach a prompt over the pty)");
 
     assert_eq!(
         dream, otp,
