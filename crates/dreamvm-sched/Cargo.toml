@@ -128,9 +128,9 @@ dreamvm-node-substrate = { path = "../dreamvm-node-substrate" }
 # below 7, and does NOT name dreamvm-sched), so the same-layer DAG stays
 # acyclic -- verified by `cargo xtask check-layers`.
 dreamvm-rust-process = { path = "../dreamvm-rust-process", default-features = false }
-# OTP-path boot executor: converts ETF args from .boot apply/kernelProcess
-# directives into DREAM Terms before spawning. Now unconditional (ADR 0012:
-# the OTP path is the only path; the otp-interp-boot feature gate is gone).
+# The canonical boot executor converts ETF arguments from `.boot`
+# apply/kernelProcess directives into DREAM terms before spawning them through
+# the embedded BEAM interpreter (ADR 0012).
 dreamvm-etf = { path = "../dreamvm-etf", optional = true }
 erly-etf = { workspace = true, optional = true }
 erly-symbols = { workspace = true }

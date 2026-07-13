@@ -4654,11 +4654,12 @@ fn configure_init_args(
 /// `-eval` is also recorded in `init_args` so `init:get_argument(eval)`
 /// answers correctly. See `run_erl_shim_inner` for the dispatch.
 ///
-/// ## Requires `otp-interp-boot`
+/// ## Interpreter execution
 ///
 /// The dispatch mechanism is the same `BootExecutor::run` that `run_start_apps`
-/// uses. When the feature is off, `-s`/`-run` are logged-and-skipped rather
-/// than silently ignored.
+/// uses. `-s`, `-run`, and `-eval` always execute through the embedded BEAM
+/// interpreter; a boot-executor failure fails the launch rather than skipping
+/// a requested action.
 /// The N-1 sibling scheduler threads spawned to make the synchronous `-eval`/
 /// `-run`/`-s` shim scale at `+S N` (K-A). The threads are spawned BEFORE the
 /// shim runs (so the shim's spawned compute children are stolen onto them) and

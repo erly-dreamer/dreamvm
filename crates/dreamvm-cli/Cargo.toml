@@ -199,10 +199,6 @@ embedded-elixir = ["embedded-otp"]
 # Distribution builds keep this enabled. A custom minimal CLI may disable it,
 # in which case the build subcommand fails with an actionable error.
 embedded-source = []
-# Enable the OTP-interpreter boot path (loads application_controller.beam
-# instead of the Rust-AC stub). Off by default during the Chain A transition;
-# flip once the OTP AC gen_server boot is wired end-to-end.
-otp-interp-boot = []
 # Enable the OOM crashdump hook via `std::alloc::set_alloc_error_hook`.
 # Requires the `alloc_error_hook` Rust nightly feature (tracking issue #51245);
 # the feature is OFF by default so the binary compiles on stable Rust.

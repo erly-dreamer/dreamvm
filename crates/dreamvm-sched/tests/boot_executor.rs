@@ -12,7 +12,7 @@
 //! Skipped (not failed) when `erlc` is not on disk; the `acceptance` cfg or
 //! a `mise install` cures it locally and CI ensures it.
 
-// ADR 0012: otp-interp-boot feature gate removed; boot executor is unconditional.
+// ADR 0012: the interpreted OTP application-controller path is canonical.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

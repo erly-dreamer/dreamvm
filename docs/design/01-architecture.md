@@ -222,9 +222,9 @@ dreamvm run factorial.beam factorial:fact/1 20
 ```
 
 The CLI surface (subcommands, flags, exit codes) is documented in
-`docs/crates/dreamvm-cli.md`. v0.1 shipped the `run` subcommand;
-later milestones added `inspect`, `daemon`, `run-release`, `reload`,
-`migrate`.
+`docs/crates/dreamvm-cli.md`. Its current command families cover one-shot
+execution and inspection, long-lived nodes and shells, Erlang and Elixir
+tools, cluster and diagnostic probes, and mixed-language assembly and linting.
 
 ## Test infrastructure
 

@@ -9,10 +9,8 @@ Milestone: v0.3; v0.4 (G3 async loader); post-v0.4 audit (on_load detection
   cluster-reload rollback); v0.5 boot-substrate Phase 2 (scaffolding LANDED --
   `BootContext` trait/seam stays here; the live `.boot` executor (a `BootContext`
   impl that drives `Scheduler::ensure_module_loaded` / `Scheduler::spawn` /
-  `Scheduler::run_one`) ships in `dreamvm-sched::boot_executor`. ADR 0012 sunset
-  the Rust-AC: the OTP `.boot` path is now the only path -- the `otp-interp-boot`
-  Cargo feature gate and the `dream.toml [boot] controller = "otp" | "rust"`
-  selector are removed.)
+  `Scheduler::run_one`) ships in `dreamvm-sched::boot_executor`. ADR 0012 made
+  interpreted OTP `init` and `application_controller` the only boot path.)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -108,13 +106,12 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
   + applies) lives in `dreamvm-sched::boot_executor` -- it needs
   `Scheduler::ensure_module_loaded` / `spawn` / `run_one`, which are above this
   layer-7 crate.
-- **Boot path is canonical (ADR 0012).** ADR 0012 sunset the Rust-AC. There is
-  no longer a runtime controller selector: the OTP `.boot` executor's
-  load+spawn+apply of `init` / `application_controller` is the only path. The
-  `otp-interp-boot` Cargo feature gate and the `dream.toml [boot] controller =
-  "otp" | "rust"` knob are both removed from `main`. The live boot config carries
-  only `start_apps` and `boot_mode` (`dreamvm-config::vm_config`). The Rust-AC
-  shape is preserved on the `rust-ac` branch; a revival needs a fresh ADR.
+- **Boot path is canonical (ADR 0012).** The OTP `.boot` executor loads and
+  spawns interpreted `init` and `application_controller`; there is no runtime
+  controller selector. The live boot config carries only `start_apps` and
+  `boot_mode` (`dreamvm-config::vm_config`). The retired standalone Rust
+  controller path is preserved on the `rust-ac` branch; a revival needs a
+  fresh ADR.
 - **Runtime code search path** (`code_path.rs`, v0.5 D1 + v0.6 cs-1, ADR 0010):
   a real on-disk resolver. `CodePath` holds an ordered list of `ebin` dirs;
   `which(module)` returns the first `<dir>/<module>.beam` that exists

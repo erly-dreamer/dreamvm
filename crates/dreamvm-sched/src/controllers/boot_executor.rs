@@ -47,14 +47,12 @@
 //! catch) collapses to [`BootExecError::ApplyFailed`] with the formatted
 //! reason.
 //!
-//! ## Cargo feature gate
+//! ## Runtime path
 //!
-//! The executor lives behind the `otp-interp-boot` feature on
-//! `dreamvm-sched`. The pure-Rust single-binary build excludes the feature
-//! and links only `dreamvm-application`'s Rust-native controller. The
-//! workstation default has both compiled in; the
-//! `dream.toml [boot] controller = "otp" | "rust"` knob picks at boot which
-//! one drives.
+//! This is the canonical boot-script executor when the scheduler's `beam`
+//! capability is enabled. It runs OTP's `init` and `application_controller`
+//! modules through the embedded BEAM interpreter. There is no alternate
+//! boot-script executor or runtime controller selector on `main` (ADR 0012).
 
 use std::sync::Arc;
 
