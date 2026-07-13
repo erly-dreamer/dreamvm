@@ -25,6 +25,8 @@
 #                     against freshly built runtime and Phoenix artifacts.
 # `just check-sdk-consumer` -- compile the standalone Rust consumer fixtures.
 # `just supervised-counter` -- assemble and test the Elixir supervision example.
+# `just compat-cli` -- compare launcher help, version, status, and streams with
+#                     the OTP and Elixir tools selected by mise.
 
 # Default recipe -- list recipes when `just` is invoked with no args.
 default:
@@ -97,6 +99,11 @@ check-sdk-consumer: _guard-cargo-target
 # This is a slow example/release gate and intentionally stays out of `just gate`.
 supervised-counter: _guard-cargo-target
     cargo xtask check-supervised-counter
+
+# Strict launcher differential. Unlike the embedded-runtime tests, this needs
+# the pinned OTP and Elixir development tools installed through mise.
+compat-cli: _guard-cargo-target
+    cargo test -p dreamvm-cli --test integration compatibility_launchers_match_the_pinned_tools -- --ignored --nocapture --test-threads=1
 
 # Run the full test suite.
 test: _guard-cargo-target

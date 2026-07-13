@@ -597,32 +597,38 @@ surface is still future work.
 
   **Help and version contract.** Namespaced commands use conventional
   `dreamvm <tool> --help` spelling and print a checked-in guide without
-  starting the VM. Compatibility basenames retain the pinned launcher's
+  starting the VM. Successful namespaced help goes to stdout. Calling
+  `dreamvm elixir` or `dreamvm elixirc` without arguments retains the launcher
+  contract instead: it prints help to stderr and exits 1, with the invocation
+  rewritten to the DREAM command the developer actually ran.
+
+  Compatibility basenames retain the pinned launcher's
   spelling, stream, and exit status, including the awkward cases rather than
   pretending the tools have one shared protocol:
 
   | Launcher | Help | Version | Compatibility behavior |
   |----------|------|---------|------------------------|
-  | `erl` | no standalone switch | `-version` | Arguments are emulator flags; `-help` and `--help` are not help aliases. |
+  | `erl` | no standalone switch | `-version`, stderr, exit 0 | DREAM preserves OTP's process contract but identifies itself and the compatible OTP release rather than claiming to be ERTS. `-help` and `--help` remain emulator arguments. |
   | `erlc` | `-help`, stderr, exit 1 | no standalone switch | `--help` and version-like flags are compiler errors. |
   | `escript` | none | none | Help- or version-like leading arguments leave no script filename and report that error. |
   | `ct_run` | `-help` | no standalone switch | `--help` remains an Erlang emulator argument. |
   | `dialyzer` | `--help` or `-h` | `--version` or `-v` | Forwarded to OTP Dialyzer. |
   | `typer` | `--help` or `-h` | `--version` or `-v` | Forwarded to OTP TypEr. |
-  | `elixir` | `--help` or `-h`, stderr, exit 1 | `--version`, `-v`, or `--short-version` | Standalone options keep Elixir's combination rules. |
-  | `elixirc` | `--help` or `-h`, stderr, exit 1 | `--version` or `-v` | Standalone options keep Elixir's combination rules. |
+  | `elixir` | empty, `--help`, or `-h`, stderr, exit 1 | `--version`, `-v`, or `--short-version` | Standalone options keep Elixir's combination rules. |
+  | `elixirc` | empty, `--help`, or `-h`, stderr, exit 1 | `--version` or `-v` | Standalone options keep Elixir's combination rules. |
   | `iex` | `--help` or `-h`, stderr, exit 1 | `--version` or `-v` | Help is recognized only as the first launcher argument. |
   | `mix` | `--help` | `--version` | Mix owns task-specific help after dispatch. |
 
-  The opt-in strict differential
-  `compatibility_basename_help_matches_the_pinned_launchers` checks the pinned
-  OTP and Elixir help and version surfaces byte-for-byte. It deliberately fails
-  when those exact installs are unavailable. Runtime-identifying banner lines
-  are excluded from Elixir-family version output and `ct_run`; every byte after
-  the banner remains exact, including `ct_run`'s blank preamble and the absence
-  of an Eshell prompt. The same real-boundary differential verifies that
-  non-TTY `erl -help` exits cleanly when stdin is already at EOF; `-help`
-  remains an emulator argument, not a fabricated help alias.
+  `just compat-cli` runs the opt-in strict differential against the OTP and
+  Elixir installations selected by `mise.toml`. Its declarative matrix compares
+  empty, help, and version queries byte-for-byte where there is no runtime
+  branding, including exit status and both output streams. Runtime-identifying
+  banner lines are excluded from Elixir-family version output and `ct_run`;
+  every byte after the banner remains exact. `erl -version` instead compares
+  the process contract and checks DREAM's honest runtime identity. The same
+  real-boundary differential verifies that non-TTY `erl -help` exits cleanly
+  when stdin is already at EOF; `-help` remains an emulator argument, not a
+  fabricated help alias.
 
   **`bin/erl` and `bin/iex` symlinks** live at the workspace root
   `bin/` directory (pointing at `../target/debug/dreamvm`) for

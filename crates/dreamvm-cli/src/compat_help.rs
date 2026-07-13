@@ -1,9 +1,13 @@
+// SPDX-FileCopyrightText: 2021 The Elixir Team
+// SPDX-FileCopyrightText: 2012 Plataformatec
 // SPDX-License-Identifier: Apache-2.0
 //
-// The option descriptions mirror OTP 29.0.1 and Elixir 1.20.0-rc.6. See
-// licenses/otp/LICENSE and licenses/elixir/LICENSE. Keeping this small launcher
-// layer in Rust lets a minimal DREAM binary explain itself without finding a
-// language tool on PATH or booting the VM.
+// The Elixir launcher help below is adapted from Elixir 1.20.0-rc.6. The OTP
+// option descriptions mirror OTP 29.0.1. DREAM-specific notes and invocation
+// names are modifications. See licenses/elixir/LICENSE and
+// licenses/otp/LICENSE.txt. Keeping this small launcher layer in Rust lets a
+// minimal DREAM binary explain itself without finding a language tool on PATH
+// or booting the VM.
 
 use std::process::ExitCode;
 
@@ -36,11 +40,29 @@ pub(crate) fn dispatch() -> Option<ExitCode> {
     if CompatTool::from_name(basename).is_none() {
         let tool = CompatTool::from_name(args.get(1)?.as_str())?;
         let tool_args = &args[2..];
+        let invocation = format!("{basename} {}", args[1]);
         if matches!(tool_args, [arg] if arg == "-h" || arg == "--help") {
-            print_namespaced_help(tool, &format!("{basename} {}", args[1]));
+            println!("{}", namespaced_help(tool, &invocation));
             return Some(ExitCode::SUCCESS);
         }
+        if tool == CompatTool::Erl
+            && matches!(tool_args, [arg] if matches!(arg.as_str(), "-version" | "--version" | "-V"))
+        {
+            println!("{}", dream_version());
+            return Some(ExitCode::SUCCESS);
+        }
+        if tool_args.is_empty() && matches!(tool, CompatTool::Elixir | CompatTool::Elixirc) {
+            eprintln!("{}", namespaced_help(tool, &invocation));
+            return Some(ExitCode::from(1));
+        }
         return None;
+    }
+
+    if basename == "erl" && matches!(&args[1..], [arg] if arg == "-version") {
+        // OTP's erl launcher writes this one successful query to stderr.
+        // Preserve that contract without pretending DREAM is ERTS.
+        eprint!("{}\r\n", dream_version());
+        return Some(ExitCode::SUCCESS);
     }
 
     let tool = match basename {
@@ -51,7 +73,7 @@ pub(crate) fn dispatch() -> Option<ExitCode> {
     };
     let tool_args = &args[1..];
     if wants_help(tool, tool_args) {
-        print_help(tool, basename);
+        eprintln!("{}", compatibility_help(tool, basename));
         return Some(ExitCode::from(1));
     }
     None
@@ -66,52 +88,58 @@ fn wants_help(tool: CompatTool, args: &[String]) -> bool {
         // `bin/iex` tests its first argument before delegating to `elixir`.
         CompatTool::Iex => matches!(args.first().map(String::as_str), Some("-h" | "--help")),
         CompatTool::Elixirc => {
-            matches!(args, [arg] if arg == "-h" || arg == "--help")
+            args.is_empty() || matches!(args, [arg] if arg == "-h" || arg == "--help")
         }
         _ => false,
     }
 }
 
-fn print_help(tool: CompatTool, invocation: &str) {
+fn compatibility_help(tool: CompatTool, invocation: &str) -> String {
     match tool {
-        CompatTool::Elixir => eprintln!("Usage: {invocation}{ELIXIR_HELP}"),
-        CompatTool::Elixirc => eprintln!("Usage: {invocation}{ELIXIRC_HELP}"),
+        CompatTool::Elixir => format!("Usage: {invocation}{ELIXIR_HELP}"),
+        CompatTool::Elixirc => format!("Usage: {invocation}{ELIXIRC_HELP}"),
         CompatTool::Iex => {
-            eprintln!("Usage: {invocation}{IEX_HELP_PREFIX}");
-            if invocation == "iex" {
-                eprintln!("It accepts all other options listed by \"elixir --help\".");
+            let other_options = if invocation == "iex" {
+                "It accepts all other options listed by \"elixir --help\".".to_owned()
             } else {
                 let cli = invocation.strip_suffix(" iex").unwrap_or("dreamvm");
-                eprintln!("It accepts all other options listed by \"{cli} elixir --help\".");
-            }
+                format!("It accepts all other options listed by \"{cli} elixir --help\".")
+            };
+            format!("Usage: {invocation}{IEX_HELP_PREFIX}\n{other_options}")
         }
         _ => unreachable!("basename help is intercepted only for Elixir launchers"),
     }
 }
 
-fn print_namespaced_help(tool: CompatTool, invocation: &str) {
+fn namespaced_help(tool: CompatTool, invocation: &str) -> String {
     match tool {
-        CompatTool::Elixir | CompatTool::Elixirc => {
-            print_help(tool, invocation);
-            eprintln!("\nDREAM note: the release-only --pipe-to option is not yet supported.");
-        }
-        CompatTool::Iex => {
-            print_help(tool, invocation);
-            eprintln!(
-                "\nDREAM note: --pipe-to is not yet supported, and DREAM's --remsh client role is not yet verified."
-            );
-        }
-        CompatTool::Erl => eprintln!("Usage: {invocation}{ERL_HELP}"),
-        CompatTool::Erlc => eprintln!("Usage: {invocation}{ERLC_HELP}"),
-        CompatTool::Escript => eprintln!("Usage: {invocation}{ESCRIPT_HELP}"),
-        CompatTool::CtRun => eprintln!("Usage: {invocation}{CT_RUN_HELP}"),
-        CompatTool::Dialyzer => eprintln!("Usage: {invocation}{DIALYZER_HELP}"),
-        CompatTool::Typer => eprintln!("Usage: {invocation}{TYPER_HELP}"),
-        CompatTool::Mix => eprintln!(
+        CompatTool::Elixir | CompatTool::Elixirc => format!(
+            "{}\n\nDREAM note: the release-only --pipe-to option is not yet supported.",
+            compatibility_help(tool, invocation)
+        ),
+        CompatTool::Iex => format!(
+            "{}\n\nDREAM note: --pipe-to is not yet supported, and DREAM's --remsh client role is not yet verified.",
+            compatibility_help(tool, invocation)
+        ),
+        CompatTool::Erl => format!("Usage: {invocation}{ERL_HELP}"),
+        CompatTool::Erlc => format!("Usage: {invocation}{ERLC_HELP}"),
+        CompatTool::Escript => format!("Usage: {invocation}{ESCRIPT_HELP}"),
+        CompatTool::CtRun => format!("Usage: {invocation}{CT_RUN_HELP}"),
+        CompatTool::Dialyzer => format!("Usage: {invocation}{DIALYZER_HELP}"),
+        CompatTool::Typer => format!("Usage: {invocation}{TYPER_HELP}"),
+        CompatTool::Mix => format!(
             "Usage: {invocation}{}",
             MIX_HELP.replace("dreamvm mix", invocation)
         ),
     }
+}
+
+fn dream_version() -> String {
+    format!(
+        "DREAM emulator version {} (OTP-{} compatible)",
+        env!("CARGO_PKG_VERSION"),
+        dreamvm_interp::pinned_otp_version()
+    )
 }
 
 impl CompatTool {
@@ -137,6 +165,8 @@ const ERL_HELP: &str = r#" [DREAM OPTIONS] [-- ERL FLAGS...]
 Starts an interactive Erlang shell on DREAM. DREAM options configure the
 runtime, application boot, distribution, and logging. Arguments after `--`
 use the usual Erlang spelling, including:
+
+  -version, -V, --version    Print the DREAM and compatible OTP versions
 
   -name NAME, -sname NAME      Start a distributed node
   -setcookie COOKIE            Set its distribution cookie

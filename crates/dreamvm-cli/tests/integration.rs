@@ -532,13 +532,14 @@ fn namespaced_elixir_help_is_self_contained() {
         .args(["elixir", "--help"])
         .assert()
         .success()
-        .stderr(predicate::str::contains("Usage: dreamvm elixir [options]"))
-        .stderr(predicate::str::contains("--rpc-eval NODE"))
-        .stderr(predicate::str::contains(
+        .stdout(predicate::str::contains("Usage: dreamvm elixir [options]"))
+        .stdout(predicate::str::contains("--rpc-eval NODE"))
+        .stdout(predicate::str::contains(
             "--pipe-to option is not yet supported",
         ))
-        .stderr(predicate::str::contains("-extra").not())
-        .stderr(predicate::str::contains("ADR").not());
+        .stdout(predicate::str::contains("-extra").not())
+        .stdout(predicate::str::contains("ADR").not())
+        .stderr(predicate::str::is_empty());
 }
 
 #[test]
@@ -556,11 +557,12 @@ fn namespaced_compatibility_help_explains_each_launcher_without_booting_the_vm()
             .args([tool, "--help"])
             .assert()
             .success()
-            .stderr(predicate::str::contains(format!("Usage: dreamvm {tool}")))
-            .stderr(predicate::str::contains(expected))
-            .stderr(predicate::str::contains("ADR").not())
-            .stderr(predicate::str::contains("CB-").not())
-            .stderr(predicate::str::contains("DT-").not());
+            .stdout(predicate::str::contains(format!("Usage: dreamvm {tool}")))
+            .stdout(predicate::str::contains(expected))
+            .stdout(predicate::str::contains("ADR").not())
+            .stdout(predicate::str::contains("CB-").not())
+            .stdout(predicate::str::contains("DT-").not())
+            .stderr(predicate::str::is_empty());
     }
 }
 
@@ -614,74 +616,199 @@ fn elixir_family_basename_help_matches_the_launcher_contract() {
     }
 }
 
+#[test]
+fn namespaced_compatibility_help_uses_dream_invocations_and_standard_streams() {
+    for tool in [
+        "erl", "erlc", "escript", "ct_run", "dialyzer", "typer", "elixir", "elixirc", "iex", "mix",
+    ] {
+        dreamvm_cli()
+            .args([tool, "--help"])
+            .assert()
+            .success()
+            .stdout(predicate::str::starts_with(format!(
+                "Usage: dreamvm {tool}"
+            )))
+            .stderr(predicate::str::is_empty());
+    }
+}
+
+#[test]
+fn empty_namespaced_elixir_compilers_keep_the_launcher_failure_contract() {
+    for tool in ["elixir", "elixirc"] {
+        dreamvm_cli()
+            .arg(tool)
+            .assert()
+            .code(1)
+            .stdout(predicate::str::is_empty())
+            .stderr(predicate::str::starts_with(format!(
+                "Usage: dreamvm {tool}"
+            )));
+    }
+}
+
+#[test]
+fn namespaced_erl_version_identifies_dream_and_the_compatible_otp_release() {
+    for version_arg in ["-version", "--version", "-V"] {
+        dreamvm_cli()
+            .args(["erl", version_arg])
+            .assert()
+            .success()
+            .stdout(predicate::str::starts_with("DREAM emulator version "))
+            .stdout(predicate::str::contains("(OTP-"))
+            .stdout(predicate::str::contains(" compatible)"))
+            .stderr(predicate::str::is_empty());
+    }
+}
+
 /// Strict launcher differential for the pinned toolchain. This is deliberately
 /// opt-in: unlike the fast embedded-runtime tests, it requires the exact mise
 /// installs named in `mise.toml`. Missing tools are failures, not skips.
 #[cfg(unix)]
 #[test]
 #[ignore = "requires the pinned OTP and Elixir tools; run as a strict compatibility check"]
-fn compatibility_basename_help_matches_the_pinned_launchers() {
-    let otp_root = mise_otp_root_dir().expect("pinned OTP 29.0.1 install is required");
-    let elixir_root =
-        mise_elixir_root_dir().expect("pinned Elixir 1.20.0-rc.6-otp-29 install is required");
+fn compatibility_launchers_match_the_pinned_tools() {
+    let otp_root = mise_otp_root_dir().expect("mise-selected OTP install is required");
+    let elixir_root = mise_elixir_root_dir().expect("mise-selected Elixir install is required");
     let symlinks = compat_path_symlink_dir();
     let path = path_with_prepended(symlinks.path());
 
-    for (tool, arg, upstream) in [
-        ("erlc", "-help", otp_root.join("bin/erlc")),
-        ("escript", "--help", otp_root.join("bin/escript")),
-        ("dialyzer", "--help", otp_root.join("bin/dialyzer")),
-        ("typer", "--help", otp_root.join("bin/typer")),
-        ("elixir", "--help", elixir_root.join("bin/elixir")),
-        ("elixirc", "--help", elixir_root.join("bin/elixirc")),
-        ("iex", "--help", elixir_root.join("bin/iex")),
-        ("mix", "--help", elixir_root.join("bin/mix")),
-    ] {
+    #[derive(Clone, Copy)]
+    enum Toolchain {
+        Otp,
+        Elixir,
+    }
+
+    struct ExactCase {
+        tool: &'static str,
+        args: &'static [&'static str],
+        toolchain: Toolchain,
+    }
+
+    // These queries have no VM branding. Status and both streams are exact;
+    // the matrix intentionally includes empty, help, and version forms.
+    let exact_cases = [
+        ExactCase {
+            tool: "erlc",
+            args: &["-help"],
+            toolchain: Toolchain::Otp,
+        },
+        ExactCase {
+            tool: "escript",
+            args: &["--help"],
+            toolchain: Toolchain::Otp,
+        },
+        ExactCase {
+            tool: "dialyzer",
+            args: &["--help"],
+            toolchain: Toolchain::Otp,
+        },
+        ExactCase {
+            tool: "typer",
+            args: &["--help"],
+            toolchain: Toolchain::Otp,
+        },
+        ExactCase {
+            tool: "elixir",
+            args: &[],
+            toolchain: Toolchain::Elixir,
+        },
+        ExactCase {
+            tool: "elixir",
+            args: &["--help"],
+            toolchain: Toolchain::Elixir,
+        },
+        ExactCase {
+            tool: "elixirc",
+            args: &[],
+            toolchain: Toolchain::Elixir,
+        },
+        ExactCase {
+            tool: "elixirc",
+            args: &["--help"],
+            toolchain: Toolchain::Elixir,
+        },
+        ExactCase {
+            tool: "iex",
+            args: &["--help"],
+            toolchain: Toolchain::Elixir,
+        },
+        ExactCase {
+            tool: "mix",
+            args: &["--help"],
+            toolchain: Toolchain::Elixir,
+        },
+        ExactCase {
+            tool: "erlc",
+            args: &["--version"],
+            toolchain: Toolchain::Otp,
+        },
+        ExactCase {
+            tool: "escript",
+            args: &["--version"],
+            toolchain: Toolchain::Otp,
+        },
+        ExactCase {
+            tool: "dialyzer",
+            args: &["--version"],
+            toolchain: Toolchain::Otp,
+        },
+        ExactCase {
+            tool: "typer",
+            args: &["--version"],
+            toolchain: Toolchain::Otp,
+        },
+    ];
+    for case in exact_cases {
+        let root = match case.toolchain {
+            Toolchain::Otp => &otp_root,
+            Toolchain::Elixir => &elixir_root,
+        };
+        let tool = case.tool;
+        let args = case.args;
+        let upstream = root.join("bin").join(tool);
         assert!(
             upstream.is_file(),
             "missing pinned launcher: {}",
             upstream.display()
         );
         let expected = std::process::Command::new(&upstream)
-            .arg(arg)
+            .args(args)
             .output()
-            .unwrap_or_else(|e| panic!("run {} {arg}: {e}", upstream.display()));
+            .unwrap_or_else(|e| panic!("run {} {args:?}: {e}", upstream.display()));
         let actual = dream_path_command(tool, &path)
-            .arg(arg)
+            .args(args)
             .output()
-            .unwrap_or_else(|e| panic!("run DREAM {tool} {arg}: {e}"));
+            .unwrap_or_else(|e| panic!("run DREAM {tool} {args:?}: {e}"));
 
         assert_eq!(
             actual.status.code(),
             expected.status.code(),
-            "{tool} status"
+            "{tool} {args:?} status"
         );
-        assert_eq!(actual.stdout, expected.stdout, "{tool} stdout");
-        assert_eq!(actual.stderr, expected.stderr, "{tool} stderr");
+        assert_eq!(actual.stdout, expected.stdout, "{tool} {args:?} stdout");
+        assert_eq!(actual.stderr, expected.stderr, "{tool} {args:?} stderr");
     }
 
-    for (tool, upstream) in [
-        ("erlc", otp_root.join("bin/erlc")),
-        ("escript", otp_root.join("bin/escript")),
-        ("dialyzer", otp_root.join("bin/dialyzer")),
-        ("typer", otp_root.join("bin/typer")),
-    ] {
-        let expected = std::process::Command::new(&upstream)
-            .arg("--version")
-            .output()
-            .unwrap_or_else(|e| panic!("run {} --version: {e}", upstream.display()));
-        let actual = dream_path_command(tool, &path)
-            .arg("--version")
-            .output()
-            .unwrap_or_else(|e| panic!("run DREAM {tool} --version: {e}"));
-        assert_eq!(
-            actual.status.code(),
-            expected.status.code(),
-            "{tool} version status"
-        );
-        assert_eq!(actual.stdout, expected.stdout, "{tool} version stdout");
-        assert_eq!(actual.stderr, expected.stderr, "{tool} version stderr");
-    }
+    // `erl -version` is a successful stderr query in OTP. DREAM retains that
+    // process contract but names itself instead of counterfeiting an ERTS
+    // version string.
+    let upstream = otp_root.join("bin/erl");
+    let expected = std::process::Command::new(&upstream)
+        .arg("-version")
+        .output()
+        .expect("run pinned erl -version");
+    let actual = dream_path_command("erl", &path)
+        .arg("-version")
+        .output()
+        .expect("run DREAM erl -version");
+    assert_eq!(actual.status.code(), expected.status.code());
+    assert!(actual.stdout.is_empty());
+    assert_eq!(actual.stdout, expected.stdout);
+    assert!(!expected.stderr.is_empty());
+    let actual_version = String::from_utf8_lossy(&actual.stderr);
+    assert!(actual_version.starts_with("DREAM emulator version "));
+    assert!(actual_version.contains("(OTP-"));
+    assert!(actual_version.contains(" compatible)"));
 
     // Elixir and Mix report their own version after the host VM banner. DREAM
     // identifies itself there instead of claiming to be ERTS; the tool-owned
@@ -1357,18 +1484,27 @@ fn collect_ebins_from_root(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     out
 }
 
-/// Locate the mise OTP 28.3 install root.
+/// Locate the OTP install selected by this workspace's mise configuration.
 fn mise_otp_root_dir() -> Option<std::path::PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = std::path::Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
+    static ROOT: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| mise_tool_root("erlang")).clone()
 }
 
-/// Locate the mise Elixir 1.19.4-otp-28 install root.
+/// Locate the Elixir install selected by this workspace's mise configuration.
 fn mise_elixir_root_dir() -> Option<std::path::PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root =
-        std::path::Path::new(&home).join(".local/share/mise/installs/elixir/1.20.0-rc.6-otp-29");
+    static ROOT: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| mise_tool_root("elixir")).clone()
+}
+
+fn mise_tool_root(tool: &str) -> Option<std::path::PathBuf> {
+    let output = std::process::Command::new("mise")
+        .args(["where", tool])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let root = std::path::PathBuf::from(String::from_utf8(output.stdout).ok()?.trim());
     root.is_dir().then_some(root)
 }
 

@@ -20,3 +20,17 @@ Source: https://github.com/erlang/otp (pinned version per `mise.toml`).
 To build without bundling OTP, compile `dreamvm-cli` with
 `--no-default-features`; such a build carries no OTP artifacts and boots only
 against an explicit on-disk OTP install (`DREAM_OTP_ROOT` / `--otp-root`).
+
+Bundled Elixir
+--------------
+
+When built with the default `embedded-elixir` feature, the `dreamvm` binary
+embeds and redistributes Elixir `.beam` object files and application resources
+so Elixir applications can run without a separate Elixir install on disk.
+
+Elixir is Copyright the Elixir Team and Plataformatec and is licensed under
+the Apache License, Version 2.0. The upstream license text travels with this
+repository in `licenses/elixir/LICENSE` and is embedded alongside the Elixir
+artifacts in the binary blob.
+
+Source: https://github.com/elixir-lang/elixir (pinned version per `mise.toml`).
