@@ -60,9 +60,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 With the `native-processes` feature, `DreamConfig::new()` starts the Rust
 process kernel. With the default `beam` feature, it starts a local VM with an
-empty code path and a minimal empty runtime bundle. Neither mode discovers a
-host OTP installation, starts distribution or EPMD, installs signal handlers,
-or starts an OTP application controller.
+empty code path and a minimal empty runtime bundle. A bare configuration does
+not discover a host OTP installation, start distribution or EPMD, install
+signal handlers, or start an OTP application controller.
 
 `Dream::stop` consumes the VM, performs a bounded drain, and joins its
 scheduler thread. See [Shut down explicitly](#shut-down-explicitly) for the
@@ -99,18 +99,41 @@ for local development and tests. Use an immutable runtime bundle or
 [`dreamvm build`](07-assembly.md) when the executable must carry its code.
 
 Adding modules to the code path does not start the applications that own them.
-Calls that depend on application processes or initialized application state
-still fail until that application is booted through a supported host path.
+Name the application when the VM should boot it before returning:
+
+```rust,no_run
+use dreamvm_native::prelude::*;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let dream = Dream::start(
+        DreamConfig::new()
+            .erl_libs("/usr/lib/erlang/lib:/usr/lib/elixir/lib")
+            .start_application("elixir"),
+    )?;
+
+    let modules: OwnedTerm = dream.node().eval_blocking(
+        "Elixir.Code",
+        "compile_string",
+        &["defmodule Sample do\n  def answer, do: 42\nend".to_owned()],
+    )?;
+    drop(modules);
+    let _ = dream.stop();
+    Ok(())
+}
+```
+
+`start_application` uses OTP's `application:ensure_all_started/1`, so declared
+dependencies start first. Repeated calls retain the first requested order.
 
 ## Install immutable runtime contents
 
 `RuntimeBundle` selects the code carried by one BEAM-capable VM:
 
-| Constructor | Contents |
+| Constructor | Contents and embedded startup |
 | --- | --- |
-| `RuntimeBundle::minimal(applications)` | Application archives without bundled OTP or Elixir |
-| `RuntimeBundle::otp(otp, applications)` | OTP plus application archives |
-| `RuntimeBundle::elixir(otp, elixir, applications)` | OTP, Elixir, and application archives |
+| `RuntimeBundle::minimal(applications)` | Application archives without bundled OTP or Elixir; load-only by default |
+| `RuntimeBundle::otp(otp, applications)` | OTP plus application archives; starts `kernel` and `stdlib` |
+| `RuntimeBundle::elixir(otp, elixir, applications)` | OTP, Elixir, and application archives; also starts `elixir` |
 
 The selection belongs to `DreamConfig`; it is not process-global. Cloned
 bundles share immutable archive bytes.
@@ -129,7 +152,9 @@ fn config(
     )?;
     let applications = ApplicationBundle::new([application])?;
     let runtime = RuntimeBundle::otp(otp_zip, applications)?;
-    Ok(DreamConfig::new().runtime_bundle(runtime))
+    Ok(DreamConfig::new()
+        .runtime_bundle(runtime)
+        .start_application("my_app"))
 }
 ```
 
@@ -140,10 +165,11 @@ sizes, modes, and payload hashes before it can enter an `ApplicationBundle`.
 ZIPs, unsafe or duplicate paths, non-file entries, and archives without a
 `lib/<application>/ebin/<file>` payload.
 
-Installing an OTP or Elixir runtime bundle makes modules loadable. Embedded
-mode does not currently run an OTP boot script or start the application
-controller, so APIs that require application-owned state are not available
-merely because their modules are present.
+`Dream::start` runs the selected profile's base applications through the real
+OTP application controller before returning. Additional application archives
+remain loadable but stopped until `start_application` names them. This keeps
+library-only dependencies available without assuming that every bundled
+application should run.
 
 ## Configure the BEAM environment
 
@@ -220,7 +246,7 @@ the other VMs running.
 
 Multiple `Dream` instances can run concurrently in one process. Each has its
 own scheduler, process table, VM services, shutdown state, and, for a
-BEAM-capable build, code path and BEAM environment.
+BEAM-capable build, code path, application controller, and BEAM environment.
 
 Local pid values can collide between these VMs. Keep the `ProcessHandle`
 returned by a spawn and use it for calls and sends. The handle remembers its
@@ -280,8 +306,10 @@ application-master drain. The final binary must use `panic = "unwind"`;
 
 - Embedded configuration is local-only and does not configure distribution or
   EPMD.
-- Runtime bundles and filesystem code paths make modules available but do not
-  boot OTP or Elixir applications.
+- Filesystem code paths and minimal bundles are load-only unless
+  `start_application` names an application.
+- Embedded application startup supports runtime profiles and ordered
+  `ensure_all_started` requests, not arbitrary release boot scripts.
 - Multiple VMs in one process are not security sandboxes or independent crash
   domains.
 - Graceful shutdown does not promise termination callbacks for arbitrary

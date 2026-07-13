@@ -102,11 +102,15 @@ The `beam` configuration additionally owns:
 
 - an optional `ERL_LIBS`-style code path;
 - one immutable runtime and application bundle;
+- ordered application startup requests;
 - a VM-local BEAM environment; and
 - native import validation policy.
 
-These settings belong to one `Dream`; they are not process-global. Code paths
-and bundles make modules available but do not start their OTP applications.
+These settings belong to one `Dream`; they are not process-global. Filesystem
+code paths are load-only unless `DreamConfig::start_application` names an
+application. An OTP runtime bundle starts `kernel` and `stdlib`; an Elixir
+runtime bundle starts those applications and `elixir`. Additional bundled
+applications start only when named explicitly.
 
 `SchedulerRuntime` is the lower-level bridge used by `Dream` and
 `dreamvm-test`. It drives a compile-selected `Scheduler` on a dedicated OS
@@ -223,8 +227,9 @@ runtime remains the embedder's responsibility.
 ## Current limitations
 
 - Embedded configuration is local-only. It does not configure distribution,
-  EPMD, a boot script, or automatic OTP application startup. Multiple `Dream`
-  instances are independent local VMs, not a cluster.
+  EPMD, or an arbitrary release boot script. Runtime-profile and explicitly
+  requested applications use the real OTP application controller. Multiple
+  `Dream` instances are independent local VMs, not a cluster.
 - Coexisting VMs share one OS process, allocator, native code, tracing
   subscriber, CPU topology, and other process-wide facilities. This is not a
   hostile-tenant or crash-isolation boundary.
@@ -281,8 +286,9 @@ cargo test --manifest-path examples/process-homes/Cargo.toml
 The integration tests are grouped by responsibility:
 
 - embedding and `Node`: `embed_gateway.rs`, `embed_runtime_compile.rs`,
-  `environment_config.rs`, `node_eval.rs`, `node_call.rs`, `node_imports.rs`,
-  `node_introspection.rs`, and `process_handle_isolation.rs`;
+  `embedded_application_boot.rs`, `environment_config.rs`, `node_eval.rs`,
+  `node_call.rs`, `node_imports.rs`, `node_introspection.rs`, and
+  `process_handle_isolation.rs`;
 - services and supervision: `gen_server_roundtrip.rs`,
   `typed_gen_server_roundtrip.rs`, `gen_server_hibernate.rs`,
   `gen_supervisor_restart.rs`, and `supervisor_spec.rs`;

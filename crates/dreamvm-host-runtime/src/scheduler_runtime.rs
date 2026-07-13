@@ -92,6 +92,21 @@ impl SchedulerRuntime {
     /// [`Node::spawn_process`](crate::Node) OS-thread processes. Further spawns
     /// return `PoolSaturated`. [`spawn`](Self::spawn) uses `128`.
     pub fn spawn_with_thread_ceiling(scheduler: Scheduler, thread_ceiling: usize) -> Self {
+        Self::try_spawn_with_thread_ceiling(scheduler, thread_ceiling, |_, _| {
+            Ok::<(), std::convert::Infallible>(())
+        })
+        .expect("infallible scheduler boot")
+    }
+
+    pub(crate) fn try_spawn_with_thread_ceiling<E, F>(
+        scheduler: Scheduler,
+        thread_ceiling: usize,
+        boot: F,
+    ) -> Result<Self, E>
+    where
+        E: Send + 'static,
+        F: FnOnce(&mut Scheduler, &tokio::runtime::Handle) -> Result<(), E> + Send + 'static,
+    {
         // A multi-thread runtime the scheduler thread enters: async BIFs offload
         // onto it, and a spawned gen_server's drive task rides it.
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -102,7 +117,7 @@ impl SchedulerRuntime {
             .expect("scheduler tokio runtime builds");
         let handle = runtime.handle().clone();
         scheduler.configure_blocking_pool_size(Some(OWNED_BLOCKING_POOL_SIZE));
-        Self::spawn_inner(scheduler, handle, Some(runtime), thread_ceiling)
+        Self::try_spawn_inner(scheduler, handle, Some(runtime), thread_ceiling, boot)
     }
 
     /// Run a seeded scheduler on a dedicated thread using the host's Tokio
@@ -116,30 +131,85 @@ impl SchedulerRuntime {
         handle: tokio::runtime::Handle,
         thread_ceiling: usize,
     ) -> Self {
+        Self::try_spawn_with_handle_and_thread_ceiling(scheduler, handle, thread_ceiling, |_, _| {
+            Ok::<(), std::convert::Infallible>(())
+        })
+        .expect("infallible scheduler boot")
+    }
+
+    pub(crate) fn try_spawn_with_handle_and_thread_ceiling<E, F>(
+        scheduler: Scheduler,
+        handle: tokio::runtime::Handle,
+        thread_ceiling: usize,
+        boot: F,
+    ) -> Result<Self, E>
+    where
+        E: Send + 'static,
+        F: FnOnce(&mut Scheduler, &tokio::runtime::Handle) -> Result<(), E> + Send + 'static,
+    {
         scheduler.configure_blocking_pool_size(None);
-        Self::spawn_inner(scheduler, handle, None, thread_ceiling)
+        Self::try_spawn_inner(scheduler, handle, None, thread_ceiling, boot)
     }
 
     /// Shared spine: clone the `Node`'s senders, then drive the scheduler on a
     /// dedicated thread entered into `handle`. `owned_runtime` is `Some` only when
     /// DREAM built the runtime (torn down at shutdown); `None` for a lent handle.
-    fn spawn_inner(
+    fn try_spawn_inner<E, F>(
         scheduler: Scheduler,
         handle: tokio::runtime::Handle,
         owned_runtime: Option<tokio::runtime::Runtime>,
         thread_ceiling: usize,
-    ) -> Self {
-        Self::spawn_inner_with_idle_park(scheduler, handle, owned_runtime, thread_ceiling, 1, None)
+        boot: F,
+    ) -> Result<Self, E>
+    where
+        E: Send + 'static,
+        F: FnOnce(&mut Scheduler, &tokio::runtime::Handle) -> Result<(), E> + Send + 'static,
+    {
+        Self::try_spawn_inner_with_idle_park(
+            scheduler,
+            handle,
+            owned_runtime,
+            thread_ceiling,
+            1,
+            None,
+            boot,
+        )
     }
 
+    #[cfg(test)]
     fn spawn_inner_with_idle_park(
-        mut scheduler: Scheduler,
+        scheduler: Scheduler,
         handle: tokio::runtime::Handle,
         owned_runtime: Option<tokio::runtime::Runtime>,
         thread_ceiling: usize,
         idle_park_ms: u64,
         idle_park_tx: Option<std::sync::mpsc::Sender<()>>,
     ) -> Self {
+        Self::try_spawn_inner_with_idle_park(
+            scheduler,
+            handle,
+            owned_runtime,
+            thread_ceiling,
+            idle_park_ms,
+            idle_park_tx,
+            |_, _| Ok::<(), std::convert::Infallible>(()),
+        )
+        .expect("infallible scheduler boot")
+    }
+
+    fn try_spawn_inner_with_idle_park<E, F>(
+        mut scheduler: Scheduler,
+        handle: tokio::runtime::Handle,
+        mut owned_runtime: Option<tokio::runtime::Runtime>,
+        thread_ceiling: usize,
+        idle_park_ms: u64,
+        idle_park_tx: Option<std::sync::mpsc::Sender<()>>,
+        boot: F,
+    ) -> Result<Self, E>
+    where
+        E: Send + 'static,
+        F: FnOnce(&mut Scheduler, &tokio::runtime::Handle) -> Result<(), E> + Send + 'static,
+    {
         let ingress_tx = scheduler.host_op_bounded_sender();
         let node = Node::new(
             scheduler.eval_handle(),
@@ -152,13 +222,26 @@ impl SchedulerRuntime {
         let stop_thread = Arc::clone(&stop);
         let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel::<ShutdownRequest>();
         let (quiescence_tx, quiescence_rx) = std::sync::mpsc::channel::<QuiescenceRequest>();
+        let (boot_tx, boot_rx) = std::sync::mpsc::sync_channel(1);
+        let drive_handle = handle.clone();
         let thread = std::thread::Builder::new()
             .name("dreamvm-scheduler".into())
             .stack_size(scheduler_stack_size())
             .spawn(move || {
                 // Enter the runtime so `Handle::current()` resolves on this
                 // thread (async-BIF offload; gen_server drive-task spawn).
-                let _guard = handle.enter();
+                let _guard = drive_handle.enter();
+                #[cfg(feature = "beam")]
+                scheduler.claim_fiber_home_thread();
+                match boot(&mut scheduler, &drive_handle) {
+                    Ok(()) => {
+                        let _ = boot_tx.send(Ok(()));
+                    }
+                    Err(error) => {
+                        let _ = boot_tx.send(Err(error));
+                        return;
+                    }
+                }
                 while !stop_thread.load(Ordering::Relaxed) {
                     if let Ok(request) = shutdown_rx.try_recv() {
                         let outcome =
@@ -192,7 +275,18 @@ impl SchedulerRuntime {
             })
             .expect("spawn scheduler thread");
 
-        Self {
+        if let Err(error) = boot_rx
+            .recv()
+            .expect("scheduler boot thread stopped without reporting an outcome")
+        {
+            let _ = thread.join();
+            if let Some(runtime) = owned_runtime.take() {
+                runtime.shutdown_background();
+            }
+            return Err(error);
+        }
+
+        Ok(Self {
             node,
             stop,
             shutdown_tx,
@@ -200,7 +294,7 @@ impl SchedulerRuntime {
             ingress_tx,
             thread: Some(thread),
             runtime: owned_runtime,
-        }
+        })
     }
 
     /// The [`Node`] handle into this running VM. Cheap to clone; hand clones to

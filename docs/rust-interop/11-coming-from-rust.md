@@ -233,11 +233,13 @@ call the same stub through `gen_server:call` or `GenServer.call`.
 
 ## Add BEAM code deliberately
 
-With the default `beam` feature, `DreamConfig::new()` still starts with an
-empty code path and no OTP application boot. Add an OTP-style filesystem code
-path for development, or install an immutable `RuntimeBundle` when the
-executable carries its runtime. Making modules loadable does not start the OTP
-application controller or the applications in the bundle.
+With the default `beam` feature, `DreamConfig::new()` starts with an empty code
+path and no OTP application boot. Add an OTP-style filesystem code path for
+development, or install an immutable `RuntimeBundle` when the executable
+carries its runtime. OTP and Elixir bundle profiles start their base
+applications. For a filesystem path or application payload, add
+`DreamConfig::start_application("my_app")` when the application should be
+running before `Dream::start` returns.
 
 Continue with [Embedding DREAM](14-embedding.md) for host-owned VMs or
 [Building a mixed application](07-assembly.md) for a redistributed executable.

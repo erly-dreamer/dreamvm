@@ -281,20 +281,6 @@ Current quality-of-life candidates:
   path that is explicitly not perf-sensitive -- do not build it without a
   measured need.
 
-- **The `:elixir` application boot gap (found by the rung-15 work,
-  2026-07-12).** DREAM runs Elixir's EVALUATOR on a code-path-configured
-  VM (`Code.eval_string`: `Enum`, bindings, interpolation, pids, and a
-  `GenServer.call` straight into a native Rust gen_server). It does NOT
-  run `defmodule` / `Code.compile_string`: those read an `elixir_config`
-  ETS table that the **`:elixir` application** creates, and starting any
-  application needs an application controller
-  (`application:ensure_all_started(elixir)` -> `noproc` on
-  `application_controller`). A BOOT-PROFILE gap, not a capability gap.
-  The fix is an embedded/test boot profile that can start OTP
-  applications (kernel + stdlib + elixir). Sizeable enough to want its
-  own lane; "an embedded DREAM that cannot start OTP applications" is a
-  surprise, and the bar is no surprises.
-
 ## 2. v0.8-PARALLEL -- the perf-parity completion program
 
 Continues past the v0.7 tag per the ADR 0023 amendment (delegable;

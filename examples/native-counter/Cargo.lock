@@ -1164,6 +1164,7 @@ dependencies = [
  "dreamvm-etf",
  "dreamvm-ets",
  "dreamvm-fiber",
+ "dreamvm-logging",
  "dreamvm-messaging",
  "dreamvm-nif",
  "dreamvm-node-substrate",

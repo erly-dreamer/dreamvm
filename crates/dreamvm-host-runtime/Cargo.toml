@@ -18,6 +18,7 @@ beam = [
     "dep:dreamvm-code-server",
     "dep:dreamvm-distribution",
     "dep:dreamvm-ets",
+    "dep:dreamvm-logging",
     "dep:erly-code-host-core",
     "dep:erly-erpc-host-tokio",
     "dep:erly-file-host-core",
@@ -66,6 +67,7 @@ dreamvm-messaging = { path = "../dreamvm-messaging" }
 # registry. dreamvm-ets is layer 7; this crate is layer 8, so the edge is
 # downward and acyclic.
 dreamvm-ets = { path = "../dreamvm-ets", optional = true }
+dreamvm-logging = { path = "../dreamvm-logging", optional = true }
 # The shared BEAM-triggered connect queue (`connect_queue`): the native
 # net_kernel host parks a `{connect, _, Node}` dial here, drained by the daemon
 # serve loop. Lives in dreamvm-resources (layer 5) so this host (8) and the BIF

@@ -67,7 +67,9 @@ pub fn configure_application_bundle(
         EmbeddedApplication::from_zip_bytes("consumer_dependency", "2.0.0", dependency_bytes)?;
     let applications = ApplicationBundle::new([application, dependency])?;
     let bundle = RuntimeBundle::otp(otp_bytes, applications)?;
-    Ok(DreamConfig::new().runtime_bundle(bundle))
+    Ok(DreamConfig::new()
+        .runtime_bundle(bundle)
+        .start_application("consumer"))
 }
 
 /// Every runtime profile is constructible through the one-dependency facade.

@@ -48,17 +48,6 @@ launcher. The gap is specifically child-process re-entry. Owner: the runtime
 child-command policy in the
 [interop backlog](../process/backlog.md#1-the-interop-buildout).
 
-### Embedded profiles do not boot applications
-
-Adding OTP or Elixir code paths makes modules loadable but does not start the
-application controller. APIs such as `Code.compile_string/1` that depend on the
-`:elixir` application's ETS state therefore fail even though evaluator-only
-Elixir code works.
-
-Evidence: the backlog records the `application_controller` `noproc` result and
-the working evaluator path. Owner: embedded boot profiles in the
-[interop backlog](../process/backlog.md#1-the-interop-buildout).
-
 ### Assembly is not hermetic or development-aware
 
 Runtime inspection is self-contained: `dreamvm doctor` validates the selected

@@ -1832,6 +1832,7 @@ dependencies = [
  "dreamvm-fiber",
  "dreamvm-ir",
  "dreamvm-loader",
+ "dreamvm-logging",
  "dreamvm-mailbox",
  "dreamvm-messaging",
  "dreamvm-nif",

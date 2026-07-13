@@ -2595,6 +2595,34 @@ impl Scheduler {
         // absent, so no additional setup is needed for the allow gate.
     }
 
+    /// Remove the synthetic logger table before starting OTP's real
+    /// `logger_server`.
+    ///
+    /// [`Self::init_otp_logger_ets`] keeps isolated module calls usable when no
+    /// application system exists. A full application boot must hand ownership
+    /// back to `logger_server:init/1`, which creates the same named table. Call
+    /// this only during fresh VM boot, before application code can observe the
+    /// table.
+    #[doc(hidden)]
+    pub fn remove_synthetic_otp_logger_ets(&mut self) {
+        use dreamvm_term::Term;
+        use erly_symbols::Pid as ErlPid;
+
+        let logger = Term::atom_indexed(
+            self.env
+                .atom_table
+                .intern("logger")
+                .expect("atom table cap exceeded for 'logger'"),
+        );
+        let owner = ErlPid::new(self.process_table().local_node().clone(), 0, 0, 0);
+        let _ = self
+            .env
+            .ets_registry
+            .write()
+            .expect("ets registry lock poisoned")
+            .delete(&logger, &owner);
+    }
+
     /// Pre-seed the OTP `application_controller` ETS table (`ac_tab`) so
     /// that `application:get_env/2` returns values rather than raising
     /// `badarg` in isolated test harnesses (no `application_controller`

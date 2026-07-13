@@ -25,7 +25,9 @@
 //! with [`DreamConfig::runtime_bundle`]. The VM takes a one-time host
 //! environment snapshot by default; [`DreamConfig::beam_environment`] selects
 //! an empty or explicit environment instead. Distribution, EPMD, signal
-//! handling, and full OTP application boot are not installed implicitly.
+//! handling is not installed implicitly. OTP and Elixir runtime profiles boot
+//! their base applications; [`DreamConfig::start_application`] starts
+//! application code from either a bundle or filesystem code path.
 //!
 //! # Runtime ownership
 //!
@@ -233,6 +235,15 @@ pub enum BootError {
     #[error("DREAM boot panicked before the VM came up")]
     BootPanicked,
 
+    /// The selected runtime profile or an explicitly requested application
+    /// could not start through OTP's application controller.
+    #[error("DREAM could not start its embedded applications: {reason}")]
+    ApplicationBoot {
+        /// The application-level boot failure without scheduler internals in
+        /// the public error shape.
+        reason: String,
+    },
+
     /// A typed import names a loaded BEAM module which does not export the
     /// declared function and arity.
     #[error("DREAM boot found missing native import targets: {targets}")]
@@ -261,6 +272,9 @@ pub struct DreamConfig {
     erl_libs: Option<String>,
     /// Immutable runtime content linked into or supplied by the host.
     runtime_bundle: RuntimeBundle,
+    /// Applications the embedder explicitly asked OTP to start after the
+    /// runtime profile's own base applications.
+    start_applications: Vec<String>,
     /// Initial VM-owned environment.
     beam_environment: BeamEnvironment,
     /// Explicit native-import reload posture. `None` preserves the
@@ -283,6 +297,7 @@ impl DreamConfig {
             thread_ceiling: DEFAULT_THREAD_CEILING,
             erl_libs: None,
             runtime_bundle: RuntimeBundle::minimal(ApplicationBundle::empty()),
+            start_applications: Vec::new(),
             beam_environment: BeamEnvironment::default(),
             strict_imports: None,
             shutdown_timeout: None,
@@ -314,8 +329,9 @@ impl DreamConfig {
     /// ```
     ///
     /// Modules lazy-load from here on first reference, exactly as in the daemon.
-    /// This does not boot the application controller or any OTP application.
-    /// Code becomes reachable, not started.
+    /// This does not boot the application controller or any OTP application by
+    /// itself. Add [`Self::start_application`] when a filesystem-backed
+    /// application should start before [`Dream::start`] returns.
     pub fn erl_libs(mut self, erl_libs: impl Into<String>) -> Self {
         self.erl_libs = Some(erl_libs.into());
         self
@@ -325,9 +341,48 @@ impl DreamConfig {
     ///
     /// The same [`RuntimeBundle`] shape is consumed by generated CLI binaries.
     /// Selection is owned by this configuration; no process-global runtime
-    /// mode or archive registry is consulted.
+    /// mode or archive registry is consulted. The OTP profile starts `kernel`
+    /// and `stdlib`; the Elixir profile also starts `elixir`. A minimal bundle
+    /// stays load-only unless [`Self::start_application`] names an application.
     pub fn runtime_bundle(mut self, bundle: RuntimeBundle) -> Self {
         self.runtime_bundle = bundle;
+        self
+    }
+
+    /// Start an OTP application before [`Dream::start`] returns.
+    ///
+    /// DREAM starts dependencies through `application:ensure_all_started/1`.
+    /// The application and its `.app` resource must be available through the
+    /// runtime bundle or [`Self::erl_libs`]. Repeating a name is harmless; the
+    /// first occurrence determines startup order.
+    ///
+    /// OTP and Elixir runtime profiles already start their base applications.
+    /// Use this for application code carried beside the runtime, or when a
+    /// filesystem code path should be more than load-only.
+    pub fn start_application(mut self, application: impl Into<String>) -> Self {
+        let application = application.into();
+        if !self.start_applications.contains(&application) {
+            self.start_applications.push(application);
+        }
+        self
+    }
+
+    /// Start several OTP applications in the supplied order.
+    ///
+    /// This is the repeated form of [`Self::start_application`]. Dependencies
+    /// are still resolved by OTP, so callers normally name only their top-level
+    /// application.
+    pub fn start_applications<I, S>(mut self, applications: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        for application in applications {
+            let application = application.into();
+            if !self.start_applications.contains(&application) {
+                self.start_applications.push(application);
+            }
+        }
         self
     }
 
@@ -410,6 +465,9 @@ impl Dream {
     ///
     /// - [`BootError::PanicAbort`] if the binary is compiled `panic = "abort"`
     ///   (the native-call contract requires unwinding).
+    /// - [`BootError::ApplicationBoot`] if a runtime-profile application or an
+    ///   application requested through [`DreamConfig::start_application`] cannot
+    ///   start.
     pub fn start(config: DreamConfig) -> Result<Self, BootError> {
         check_panic_strategy(cfg!(panic = "abort"))?;
         let runtime = Self::boot(&config)?;
@@ -433,6 +491,8 @@ impl Dream {
         // returns across the join.
         let erl_libs = config.erl_libs.clone();
         let runtime_bundle = config.runtime_bundle.clone();
+        let runtime_profile = runtime_bundle.profile();
+        let start_applications = config.start_applications.clone();
         let environment = config.beam_environment.store();
         let mut scheduler = std::thread::spawn(move || {
             let mut vm = dreamvm::Vm::new();
@@ -474,16 +534,29 @@ impl Dream {
             });
         }
 
+        let boot = move |scheduler: &mut dreamvm_sched::Scheduler,
+                         handle: &tokio::runtime::Handle| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::install_native_spawner(scheduler, handle);
+                boot_applications(scheduler, runtime_profile, start_applications)
+            }))
+            .map_err(|_| BootError::BootPanicked)?
+        };
         let runtime = match &config.tokio_handle {
             // Host lends a runtime: DREAM's tasks ride the host's handle.
-            Some(handle) => SchedulerRuntime::spawn_with_handle_and_thread_ceiling(
+            Some(handle) => SchedulerRuntime::try_spawn_with_handle_and_thread_ceiling(
                 scheduler,
                 handle.clone(),
                 config.thread_ceiling,
+                boot,
             ),
             // DREAM owns a runtime (default).
-            None => SchedulerRuntime::spawn_with_thread_ceiling(scheduler, config.thread_ceiling),
-        };
+            None => SchedulerRuntime::try_spawn_with_thread_ceiling(
+                scheduler,
+                config.thread_ceiling,
+                boot,
+            ),
+        }?;
         Ok(runtime)
     }
 
@@ -515,6 +588,93 @@ impl Dream {
     pub fn stop(mut self) -> ShutdownOutcome {
         self.runtime.shutdown_with_timeout(self.shutdown_timeout)
     }
+}
+
+fn boot_applications(
+    scheduler: &mut dreamvm_sched::Scheduler,
+    profile: RuntimeProfile,
+    requested: Vec<String>,
+) -> Result<(), BootError> {
+    use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
+    use dreamvm_sched::{BootExecutor, kernel_app_keys_from_code_path, pack_app_descriptor_etf};
+    use erly_etf::Term as EtfTerm;
+    use erly_symbols::Atom;
+
+    let mut applications = Vec::new();
+    let needs_application_system = profile != RuntimeProfile::Minimal || !requested.is_empty();
+    if needs_application_system {
+        applications.extend(["kernel".to_owned(), "stdlib".to_owned()]);
+    }
+    if profile == RuntimeProfile::Elixir {
+        applications.push("elixir".to_owned());
+    }
+    for application in requested {
+        if !applications.contains(&application) {
+            applications.push(application);
+        }
+    }
+    if applications.is_empty() {
+        return Ok(());
+    }
+
+    seed_prim_loader_config(scheduler);
+    scheduler.remove_synthetic_otp_logger_ets();
+    let atoms = scheduler.arc_atom_table();
+    let kernel_keys =
+        kernel_app_keys_from_code_path(&scheduler.code_path(), &atoms).map_err(|error| {
+            BootError::ApplicationBoot {
+                reason: format!("kernel.app is not available on the configured code path: {error}"),
+            }
+        })?;
+    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
+
+    let atom = |name: &str| {
+        Atom::from_utf8(name.as_bytes()).map_err(|error| BootError::ApplicationBoot {
+            reason: format!("invalid application name {name:?}: {error}"),
+        })
+    };
+    let mut instructions = vec![BootInstruction::KernelProcess(KernelProcessEntry {
+        name: atom("application_controller")?,
+        module: atom("application_controller")?,
+        function: atom("start")?,
+        args: vec![packed_kernel],
+    })];
+    instructions.extend(dreamvm_logging::make_logger_preamble(true));
+    for application in &applications {
+        instructions.push(BootInstruction::Apply(ApplyEntry {
+            module: atom("application")?,
+            function: atom("ensure_all_started")?,
+            args: vec![EtfTerm::Atom(atom(application)?)],
+        }));
+    }
+
+    BootExecutor::new(scheduler)
+        .run(&BootScript {
+            name: "embedded_applications".into(),
+            version: "1.0".into(),
+            instructions,
+        })
+        .map_err(|error| BootError::ApplicationBoot {
+            reason: error.to_string(),
+        })
+}
+
+fn seed_prim_loader_config(scheduler: &mut dreamvm_sched::Scheduler) {
+    use dreamvm_term::Term;
+
+    let intern = |name: &str| {
+        scheduler
+            .atom_table()
+            .intern(name)
+            .expect("atom cap exceeded while seeding embedded application boot")
+    };
+    scheduler.persistent_term_table().put(
+        Term::atom_indexed(intern("erl_prim_loader")),
+        Term::tuple(vec![
+            Term::atom_indexed(intern("efile")),
+            Term::atom_indexed(intern("undefined")),
+        ]),
+    );
 }
 
 impl Drop for Dream {
