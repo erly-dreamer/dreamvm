@@ -10,9 +10,9 @@
 //!   ([`Child::process`]);
 //! - a nested Rust-defined supervisor ([`Child::supervisor`]).
 //!
-//! With the `beam` feature, a tree can also describe a BEAM `{M, F, A}` child.
-//! That child shape is authorable but not yet startable from Rust supervision;
-//! validation returns `SpecError::BeamChildNotYetSupported`.
+//! This builder is for Rust-owned trees. Put BEAM children under an Erlang or
+//! Elixir supervisor, where their `{M, F, A}` startup contract can use the
+//! ordinary OTP `start_link` handshake.
 //!
 //! [`SupervisorSpec::start`] validates the tree against OTP's child-spec rules
 //! and starts it through [`spawn_supervisor`]. The builder does not introduce a
@@ -61,8 +61,8 @@ const DEFAULT_WORKER_SHUTDOWN_MS: u64 = 5000;
 /// / [`SupervisorSpec::start`], before anything is spawned.
 ///
 /// The significant-child and duplicate-id variants mirror OTP's child-spec
-/// validation. The `*NotYetSupported` variants identify currently unsupported
-/// DREAM capabilities.
+/// validation. The `SimpleOneForOneNotYetSupported` variant identifies a
+/// currently unsupported DREAM capability.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpecError {
     /// Two children in one supervisor share an id. OTP requires unique child
@@ -88,13 +88,6 @@ pub enum SpecError {
     /// A `simple_one_for_one` tree. Rust supervision does not yet expose its
     /// dynamic-child operations.
     SimpleOneForOneNotYetSupported,
-    /// A BEAM `{M, F, A}` child. Rust supervision cannot start this child kind
-    /// yet.
-    #[cfg(feature = "beam")]
-    BeamChildNotYetSupported {
-        /// The child id that carried the BEAM start.
-        id: Atom,
-    },
     /// The validated tree could not start. `reason` contains the runtime's
     /// start-failure detail.
     StartFailed {
@@ -128,31 +121,11 @@ impl std::fmt::Display for SpecError {
             SpecError::StartFailed { reason } => {
                 write!(f, "supervisor tree failed to start: {reason}")
             }
-            #[cfg(feature = "beam")]
-            SpecError::BeamChildNotYetSupported { id } => write!(
-                f,
-                "BEAM {{M, F, A}} child `{}` is not yet startable from native supervision",
-                id.as_str()
-            ),
         }
     }
 }
 
 impl std::error::Error for SpecError {}
-
-/// A BEAM `{Module, Function, Args}` child start (OTP `apply(M, F, A)`).
-#[derive(Debug, Clone)]
-#[cfg(feature = "beam")]
-pub struct BeamMfa {
-    /// The child id (kept so a validation error can name the child).
-    id: Atom,
-    /// The module to apply.
-    pub module: Atom,
-    /// The function to apply.
-    pub function: Atom,
-    /// The argument list, as ETF terms.
-    pub args: Vec<EtfTerm>,
-}
 
 /// How a [`Child`] is (re)started when the tree runs. Lowered against the tokio
 /// runtime at [`SupervisorSpec::start`] time.
@@ -168,10 +141,6 @@ enum ChildSource {
     /// A nested Rust-defined supervisor: a whole subtree, re-lowered on each
     /// (re)start of the nested-supervisor child.
     Nested(Box<SupervisorSpec>),
-    /// A BEAM `{M, F, A}` child. Rejected at [`SupervisorSpec::start`]; kept in
-    /// the source so a tree can be *authored* against the final surface today.
-    #[cfg(feature = "beam")]
-    Beam(BeamMfa),
 }
 
 /// One child in a [`SupervisorSpec`], built fluently.
@@ -255,24 +224,6 @@ impl Child {
         Self {
             spec: default_child_spec(id, ChildType::Supervisor),
             source: ChildSource::Nested(Box::new(spec)),
-        }
-    }
-
-    /// A BEAM `{Module, Function, Args}` child.
-    ///
-    /// Native supervision cannot start this child kind yet.
-    /// [`SupervisorSpec::start`] rejects the tree with
-    /// [`SpecError::BeamChildNotYetSupported`]. Defaults to a `worker`.
-    #[cfg(feature = "beam")]
-    pub fn beam(id: Atom, module: Atom, function: Atom, args: Vec<EtfTerm>) -> Self {
-        Self {
-            spec: default_child_spec(id.clone(), ChildType::Worker),
-            source: ChildSource::Beam(BeamMfa {
-                id,
-                module,
-                function,
-                args,
-            }),
         }
     }
 
@@ -407,9 +358,9 @@ impl SupervisorSpec {
     /// it. [`start`](Self::start) performs the same validation first. Recurses
     /// into nested supervisors, so a bad grandchild fails the whole tree.
     ///
-    /// Rejects: `simple_one_for_one` (not yet supported), duplicate child ids,
-    /// the two `significant` bad-combinations (`supervisor.erl:2207-2210`), and
-    /// BEAM `{M, F, A}` children.
+    /// Rejects `simple_one_for_one` (not yet supported), duplicate child ids,
+    /// and the two `significant` bad-combinations
+    /// (`supervisor.erl:2207-2210`).
     pub fn validate(&self) -> Result<(), SpecError> {
         // OTP allows simple_one_for_one, but native supervision has no
         // dynamic-child path yet, so a tree that names it cannot be lowered.
@@ -439,10 +390,6 @@ impl SupervisorSpec {
                 }
             }
             match &child.source {
-                #[cfg(feature = "beam")]
-                ChildSource::Beam(mfa) => {
-                    return Err(SpecError::BeamChildNotYetSupported { id: mfa.id.clone() });
-                }
                 ChildSource::Nested(sub) => sub.validate()?,
                 ChildSource::Native(_) => {}
             }
@@ -489,9 +436,7 @@ impl SupervisorSpec {
     }
 
     /// Lower each [`Child`] to a [`SupervisedChildSpec`] against `runtime`.
-    /// Infallible: [`validate`](Self::validate) has already rejected the
-    /// unsupported arms, so BEAM children never reach here (the defensive arm
-    /// in [`ChildSource::lower`] guards a logic drift without panicking).
+    /// Infallible after [`validate`](Self::validate) succeeds.
     fn lower_children(
         &self,
         runtime: &Handle,
@@ -516,10 +461,6 @@ impl ChildSource {
             ChildSource::Nested(sub) => {
                 nested_factory((**sub).clone(), runtime.clone(), thread_pool)
             }
-            // Unreachable in a started tree (`validate` rejects BEAM children).
-            // Kept as a typed start failure -- never a panic on a library path.
-            #[cfg(feature = "beam")]
-            ChildSource::Beam(mfa) => beam_stub_factory(mfa.clone()),
         }
     }
 }
@@ -546,20 +487,6 @@ fn nested_factory(
         )
         .map_err(|e| -> ChildSpawnError { format!("nested supervisor start failed: {e:?}").into() })
         .map(StartedChild::ready)
-    })
-}
-
-/// A defensive [`ChildFactory`] for a BEAM child that slipped past validation:
-/// a typed not-yet-supported start failure. Never reached on the normal path.
-#[cfg(feature = "beam")]
-fn beam_stub_factory(mfa: BeamMfa) -> ChildFactory {
-    Arc::new(move |_sched: &mut Scheduler| {
-        Err(format!(
-            "BEAM {{{}, {}, _}} child is not yet startable from native supervision",
-            mfa.module.as_str(),
-            mfa.function.as_str()
-        )
-        .into())
     })
 }
 

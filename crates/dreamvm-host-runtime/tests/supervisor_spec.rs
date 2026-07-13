@@ -1,13 +1,7 @@
-//! v0.8 C1b proof: the `SupervisorSpec` authoring sugar builds an OTP-faithful
-//! supervision tree, lowers it onto the C1 `spawn_supervisor` machinery, and
-//! behaves exactly like a hand-wired tree -- a MIXED tree (a native gen_server
-//! child beside a NESTED Rust-defined supervisor) starts and restarts per
-//! strategy, every knob maps to its OTP value, and bad combinations are
-//! rejected at BUILD time with the OTP reasons.
+//! Behavioral tests for Rust-authored supervision trees.
 //!
-//! The runtime behaviour tests reuse the C1 gate machinery (a real
-//! `dreamvm_sched::Scheduler` + a real tokio runtime, nothing mocked); the
-//! spec-mapping and validation tests are pure builder assertions.
+//! Runtime tests use a real scheduler and Tokio runtime. Builder tests cover
+//! OTP defaults and validation without starting a tree.
 
 use std::time::Duration;
 
@@ -115,18 +109,15 @@ fn settle(sched: &mut Scheduler) {
     }
 }
 
-// --- Behaviour: a mixed tree starts and restarts per strategy ---------------
+// A mixed tree starts and restarts per strategy.
 
 #[test]
 fn mixed_tree_starts_native_and_nested_children_and_restarts_both() {
     let rt = runtime();
     let mut sched = scheduler();
 
-    // A one_for_one top supervisor with two children:
-    //   - a native gen_server child `top_worker`;
-    //   - a NESTED supervisor `subtree` that itself supervises a gen_server
-    //     `sub_worker`.
-    // Authored entirely through the sugar; lowered onto spawn_supervisor.
+    // A one_for_one top supervisor owns a native gen_server and a nested
+    // supervisor whose child is another gen_server.
     let subtree = SupervisorSpec::new(RestartStrategy::OneForOne)
         .named(atom("subtree"))
         .child(Child::gen_server::<Worker>(
@@ -174,7 +165,7 @@ fn mixed_tree_starts_native_and_nested_children_and_restarts_both() {
 
     settle(&mut sched);
 
-    // Crash the native child: the TOP supervisor restarts it (one_for_one).
+    // The top supervisor restarts its direct child.
     sched
         .process_table_mut()
         .exit_process(&top1, ExitReason::Kill);
@@ -189,8 +180,8 @@ fn mixed_tree_starts_native_and_nested_children_and_restarts_both() {
 
     settle(&mut sched);
 
-    // Crash the nested child: the NESTED supervisor (not the top) restarts it,
-    // proving the nested tree is a real, driven supervisor.
+    // The nested supervisor, rather than the top supervisor, restarts its
+    // child.
     sched
         .process_table_mut()
         .exit_process(&sub1, ExitReason::Kill);
@@ -210,7 +201,7 @@ fn mixed_tree_starts_native_and_nested_children_and_restarts_both() {
     drop(rt);
 }
 
-// --- Spec mapping: every knob maps to its OTP value -------------------------
+// Child and tree settings preserve OTP values.
 
 #[test]
 fn child_and_tree_knobs_map_to_otp_values() {
@@ -285,7 +276,7 @@ fn child_and_tree_knobs_map_to_otp_values() {
     assert_eq!(tuned_tree.name(), Some(&atom("sup")));
 }
 
-// --- Validation: bad combinations rejected at BUILD time --------------------
+// Invalid trees fail validation before startup.
 
 #[test]
 fn significant_child_requires_auto_shutdown() {
@@ -354,24 +345,6 @@ fn simple_one_for_one_is_not_yet_supported() {
         .validate()
         .expect_err("simple_one_for_one must be rejected");
     assert_eq!(err, SpecError::SimpleOneForOneNotYetSupported);
-}
-
-#[test]
-#[cfg(feature = "beam")]
-fn beam_children_are_rejected_pending_c3() {
-    let err = SupervisorSpec::new(RestartStrategy::OneForOne)
-        .child(Child::beam(
-            atom("legacy"),
-            atom("gen_server"),
-            atom("start_link"),
-            vec![EtfTerm::Nil],
-        ))
-        .validate()
-        .expect_err("a BEAM {M,F,A} child must be rejected pending C3");
-    assert_eq!(
-        err,
-        SpecError::BeamChildNotYetSupported { id: atom("legacy") }
-    );
 }
 
 #[test]

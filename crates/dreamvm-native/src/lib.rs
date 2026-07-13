@@ -389,14 +389,14 @@ pub mod host {
     //! tiers, and supervisors through [`Node`](crate::process::Node). This
     //! namespace is for runtime hosts that own a [`Scheduler`] and Tokio runtime
     //! handle.
+    #[cfg(feature = "beam")]
+    pub use dreamvm_host_runtime::register_native_gen_server;
     pub use dreamvm_host_runtime::{
         AutoShutdown, Child, ChildFactory, ChildType, Hibernate, HibernateAfter, Modules,
         RestartStrategy, RestartType, Shutdown, SpecError, SupervisedChildSpec, SupervisorSpec,
         spawn_gen_server, spawn_hibernating_gen_server, spawn_hibernating_typed_gen_server,
         spawn_supervisor, spawn_typed_gen_server,
     };
-    #[cfg(feature = "beam")]
-    pub use dreamvm_host_runtime::{BeamMfa, register_native_gen_server};
     pub use dreamvm_sched::{ChildSpawnError, Scheduler};
     pub use erly_genserver_core::{
         CallReply, CastReply, ContinueReply, GenServer, GenServerError, InfoReply, SysReply,

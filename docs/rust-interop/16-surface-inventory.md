@@ -43,7 +43,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_native:get_state/1` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_native:get_state/2` | `experimental` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface -- `dreamvm-native` (156 items, 12 modules)
+## The Rust SDK surface -- `dreamvm-native` (155 items, 12 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
@@ -194,12 +194,11 @@ non-internal modules to match.
 | `register_native_fiber` | `dreamvm-host-runtime` |
 | `register_native_typed_gen_server` | `dreamvm-host-runtime` |
 
-### `dreamvm_native::host` -- tier `internal` (35 items)
+### `dreamvm_native::host` -- tier `internal` (34 items)
 
 | Item | Owning subsystem |
 | --- | --- |
 | `AutoShutdown` | `dreamvm-host-runtime` |
-| `BeamMfa` | `dreamvm-host-runtime` |
 | `CallReply` | `erly-genserver-core` |
 | `CastReply` | `erly-genserver-core` |
 | `Child` | `dreamvm-host-runtime` |

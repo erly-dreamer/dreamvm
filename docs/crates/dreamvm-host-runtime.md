@@ -151,6 +151,11 @@ support native services, process-home factories, and nested Rust supervisors.
 `Child::process` invokes its factory for the initial child and every restart so
 each instance receives a fresh `ProcessSpec` and `FnOnce` body.
 
+Rust-authored trees accept Rust children only. BEAM `{M, F, A}` child starts
+belong in an Erlang or Elixir supervisor, which owns the OTP `start_link`
+handshake. A BEAM supervisor can still own a registered Rust service through
+`dreamvm:spawn_native/3`.
+
 ### Process homes
 
 `ProcessSpec` selects an execution home at construction:
@@ -271,8 +276,8 @@ runtime remains the embedder's responsibility.
 - Typed gen_servers do not expose deferred replies. Applications needing
   `CallReply::Defer` must use the raw gen_server API. A foreign typed call that
   returns `Continue` remains unanswered.
-- Rust-authored supervisors reject `simple_one_for_one`. With `beam` enabled,
-  a `Child::beam` value can be described but cannot yet be started.
+- Rust-authored supervisors reject `simple_one_for_one` and do not author BEAM
+  `{M, F, A}` child starts.
 - The BEAM scheduler still duplicates common process ownership and driving
   instead of delegating to `ProcessKernel`; the capability-boundary design
   tracks this drift risk.

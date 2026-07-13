@@ -193,6 +193,14 @@ factory must return a fresh `ProcessSpec` because every restart needs a fresh
 [`process-homes` example](../../examples/process-homes/) demonstrates an
 abnormal thread-child exit, a trapping linked peer, and a supervisor restart.
 
+Keep ownership aligned with the tree's author. Rust-authored trees supervise
+Rust services, process homes, and nested Rust supervisors. Put BEAM `{M, F, A}`
+children under an Erlang or Elixir supervisor so OTP owns the `start_link`
+handshake. That BEAM tree can supervise a registered Rust service through
+`dreamvm:spawn_native/3`; the
+[`supervised-counter` example](../../examples/supervised-counter/) shows the
+complete shape.
+
 ## Panic containment
 
 DREAM catches unwinding panics at its supported native boundaries:

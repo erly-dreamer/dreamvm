@@ -176,8 +176,6 @@ pub use gen_supervisor_host::{
 pub use erly_supervisor_host_core::{
     AutoShutdown, ChildType, Modules, RestartStrategy, RestartType, Shutdown,
 };
-#[cfg(feature = "beam")]
-pub use supervisor_spec::BeamMfa;
 pub use supervisor_spec::{Child, SpecError, SupervisorSpec};
 // The local global_name_server registry host.
 #[cfg(feature = "beam")]

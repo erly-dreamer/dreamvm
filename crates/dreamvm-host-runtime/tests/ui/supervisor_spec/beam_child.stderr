@@ -1,0 +1,27 @@
+error[E0599]: no function or associated item named `beam` found for struct `dreamvm_host_runtime::Child` in the current scope
+ --> tests/ui/supervisor_spec/beam_child.rs:9:20
+  |
+9 |     let _ = Child::beam(
+  |                    ^^^^ function or associated item not found in `dreamvm_host_runtime::Child`
+  |
+note: if you're trying to build a new `dreamvm_host_runtime::Child` consider using one of the following associated functions:
+      dreamvm_host_runtime::Child::gen_server
+      dreamvm_host_runtime::Child::native
+      dreamvm_host_runtime::Child::process
+      dreamvm_host_runtime::Child::supervisor
+ --> src/supervisor_spec.rs
+  |
+  |       pub fn gen_server<G: GenServer>(name: Atom, init_args: EtfTerm) -> Self {
+  |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+  |       pub fn native(id: Atom, factory: ChildFactory) -> Self {
+  |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+  | /     pub fn process<H, F>(id: Atom, make_spec: F) -> Self
+  | |     where
+  | |         H: SupervisedProcessHome,
+  | |         F: Fn() -> ProcessSpec<H> + Send + Sync + 'static,
+  | |__________________________________________________________^
+...
+  |       pub fn supervisor(id: Atom, spec: SupervisorSpec) -> Self {
+  |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
