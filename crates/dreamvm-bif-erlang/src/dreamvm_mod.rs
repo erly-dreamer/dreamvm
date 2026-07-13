@@ -14,7 +14,9 @@
 use dreamvm_bif_traits::{EnvOps, NativeSpawnError};
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_process::ProcessTable;
-use dreamvm_resources::{NativeCrate, build_info, resource_info_all, resource_info_one};
+use dreamvm_resources::{
+    ApplicationBuildInfo, NativeCrate, build_info, resource_info_all, resource_info_one,
+};
 use dreamvm_term::{Pid, Term};
 use erly_symbols::Atom;
 
@@ -70,35 +72,27 @@ pub fn bif_dreamvm_resource_info_1(type_name: Term) -> Result<Term, Exception> {
     }
 }
 
-/// `dreamvm:build_info/0` -- the truthful answer to "what native crates does
-/// this binary carry."
+/// `dreamvm:build_info/0` -- describe an assembled executable's inputs.
 ///
-/// A binary built with `dreamvm build` (E1 assembly,
-/// `docs/rust-interop/07-assembly.md`) stamps the manifest + lockfile hashes
-/// and the compiled-in crate set into the process-wide build-info registry
-/// before the CLI runs; this BIF projects that registry as a map:
+/// A binary built with `dreamvm build` records its manifest, resolved lockfile,
+/// application archives, and compiled-in native crates before the CLI runs.
+/// This BIF projects that record as a map:
 ///
 /// ```erlang
 /// #{generated => true,
 ///   runtime_profile => <<"elixir">>,
 ///   manifest_sha256 => <<"...">>,
 ///   lockfile_sha256 => <<"...">>,
-///   application_sha256 => <<"...">> | undefined,
+///   application_bundle_sha256 => <<"...">> | undefined,
+///   applications => [#{name => <<"my_app">>, version => <<"1.2.3">>, sha256 => <<"...">>}],
 ///   natives => [#{name => <<"ex_tokenize_native">>, source => <<"1.3.0">>}]}
 /// ```
 ///
-/// The plain downloadable `dreamvm` binary never ran the generator, so it
-/// reports `generated => false`, `undefined` hashes, and an empty native list
-/// -- there is genuinely nothing compiled in beyond the first-party surface.
-/// This is an additive DREAM-native surface (no OTP analogue to differentially
-/// match); pure-BEAM code never calls it.
+/// A plain distribution binary reports `generated => false`, `undefined`
+/// hashes, and empty application and native lists. This is a DREAM extension;
+/// OTP has no corresponding BIF.
 ///
-/// stability: experimental -- ADR 0032 records that this map's wire format
-/// (`generated` / `runtime_profile` / `manifest_sha256` / `lockfile_sha256` /
-/// `application_sha256` / `natives`) was pinned
-/// by E1 as cargo/Elixir-facing precedent where the design chapter left it
-/// unpinned, and is "pre-1.0 and revisable". A format under review is not a
-/// settled shape.
+/// stability: experimental
 #[dreamvm_bif_macro::bif(module = "dreamvm", name = "build_info", arity = 0, cost = 1)]
 pub fn bif_dreamvm_build_info_0() -> Result<Term, Exception> {
     let pairs = match build_info() {
@@ -107,7 +101,8 @@ pub fn bif_dreamvm_build_info_0() -> Result<Term, Exception> {
             (atom("runtime_profile"), atom("undefined")),
             (atom("manifest_sha256"), atom("undefined")),
             (atom("lockfile_sha256"), atom("undefined")),
-            (atom("application_sha256"), atom("undefined")),
+            (atom("application_bundle_sha256"), atom("undefined")),
+            (atom("applications"), Term::nil()),
             (atom("natives"), Term::nil()),
         ],
         Some(info) => vec![
@@ -116,12 +111,13 @@ pub fn bif_dreamvm_build_info_0() -> Result<Term, Exception> {
             (atom("manifest_sha256"), binary(&info.manifest_sha256)),
             (atom("lockfile_sha256"), binary(&info.lockfile_sha256)),
             (
-                atom("application_sha256"),
-                info.application_sha256
+                atom("application_bundle_sha256"),
+                info.application_bundle_sha256
                     .as_deref()
                     .map(binary)
                     .unwrap_or_else(|| atom("undefined")),
             ),
+            (atom("applications"), application_list(&info.applications)),
             (atom("natives"), native_list(&info.natives)),
         ],
     };
@@ -382,6 +378,19 @@ fn native_list(natives: &[NativeCrate]) -> Term {
     list
 }
 
+fn application_list(applications: &[ApplicationBuildInfo]) -> Term {
+    let mut list = Term::nil();
+    for application in applications.iter().rev() {
+        let entry = Term::map_from_pairs(vec![
+            (atom("name"), binary(&application.name)),
+            (atom("version"), binary(&application.version)),
+            (atom("sha256"), binary(&application.sha256)),
+        ]);
+        list = Term::cons(entry, list);
+    }
+    list
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -501,9 +510,10 @@ mod tests {
             "no manifest hash without a manifest"
         );
         assert!(
-            map_get(&info, "application_sha256") == atom("undefined"),
-            "no application hash without an embedded application"
+            map_get(&info, "application_bundle_sha256") == atom("undefined"),
+            "no application hash without embedded applications"
         );
+        assert_eq!(map_get(&info, "applications"), Term::nil());
         assert!(
             map_get(&info, "natives") == Term::nil(),
             "nothing third-party is compiled in"

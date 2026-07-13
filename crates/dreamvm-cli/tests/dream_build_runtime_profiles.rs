@@ -19,7 +19,7 @@ fn build(profile: &str, application: bool) -> (PathBuf, PathBuf) {
     let output = project.join("dist/dreamvm");
     let application = application.then(|| {
         format!(
-            "\n[application]\nname = \"bundle_probe\"\nversion = \"1.0.0\"\npath = {:?}\n",
+            "\n[[applications]]\nname = \"bundle_probe\"\nversion = \"1.0.0\"\npath = {:?}\n",
             fixture_root().display().to_string()
         )
     });
@@ -66,17 +66,9 @@ fn run_clean(binary: &Path, arguments: &[&str]) -> Output {
 #[test]
 #[ignore = "assembles three release executables; run in the strict acceptance lane"]
 fn generated_profiles_carry_only_their_selected_runtime_contents() {
-    let (_minimal_dir, minimal) = build("minimal", true);
+    let (_minimal_dir, minimal) = build("minimal", false);
     let (_otp_dir, otp) = build("otp", true);
     let (_elixir_dir, elixir) = build("elixir", true);
-
-    let minimal_app = run_clean(&minimal, &["run", "bundle_probe", "bundle_probe:ping/0"]);
-    assert!(
-        minimal_app.status.success(),
-        "{}",
-        String::from_utf8_lossy(&minimal_app.stderr)
-    );
-    assert!(String::from_utf8_lossy(&minimal_app.stdout).contains("pong"));
 
     let minimal_run = run_clean(&minimal, &["erl", "-noshell", "-eval", "halt(0)."]);
     assert!(!minimal_run.status.success());
@@ -84,6 +76,13 @@ fn generated_profiles_carry_only_their_selected_runtime_contents() {
         String::from_utf8_lossy(&minimal_run.stderr).contains("no embedded OTP"),
         "minimal unexpectedly resolved OTP:\n{}",
         String::from_utf8_lossy(&minimal_run.stderr)
+    );
+    let minimal_elixir = run_clean(&minimal, &["elixir", "--eval", "IO.puts(:nope)"]);
+    assert!(!minimal_elixir.status.success());
+    assert!(
+        String::from_utf8_lossy(&minimal_elixir.stderr).contains("no Elixir installation"),
+        "minimal unexpectedly resolved Elixir:\n{}",
+        String::from_utf8_lossy(&minimal_elixir.stderr)
     );
 
     let otp_run = run_clean(

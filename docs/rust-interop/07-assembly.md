@@ -33,11 +33,17 @@ crates = [
   { name = "my_app_native",      path = "native/my_app_native" },
 ]
 
-# Optional: an already-built OTP application tree containing ebin/ and priv/.
-[application]
+# Optional: already-built OTP application trees containing ebin/ and priv/.
+# Order is preserved on the generated executable's code path.
+[[applications]]
 name = "my_app"
 version = "1.2.3"
 path = "_build/prod/lib/my_app"
+
+[[applications]]
+name = "my_dependency"
+version = "2.0.0"
+path = "_build/prod/lib/my_dependency"
 ```
 
 Local paths are resolved relative to `dream.build.toml`, not the generated
@@ -46,24 +52,30 @@ Cargo project's temporary directory.
 `[runtime].profile` selects the linked runtime contents. `minimal` links no OTP
 or Elixir archive but may carry a self-contained application; `otp` links the
 pinned OTP archive and may carry the application; `elixir` links the same OTP
-archive plus the pinned Elixir archive. Omitting `[runtime]` defaults to `elixir` to preserve
-the pre-profile build workflow. Generated Cargo features are exact: none of the
+archive plus the pinned Elixir archive. The section and profile are required;
+an omitted runtime is an error rather than an implicit large build. Generated Cargo features are exact: none of the
 three profiles link `embedded-source`, `minimal` names neither runtime archive
 feature, and `otp` does not name `embedded-elixir`.
-Pure Rust is `minimal` with no `[application]`. A custom BEAM payload that does
-not need OTP or Elixir is `minimal` with `[application]`.
+Pure Rust is `minimal` with no `[[applications]]`. A custom BEAM payload that
+does not need OTP or Elixir can use `minimal` when all dependencies named by
+its `.app` resources are also declared as application payloads.
 
-When `[application]` is present, its name and literal version must match
-`ebin/<name>.app`. The builder packages `ebin/` and optional `priv/` into a
+Each application's name and literal version must match `ebin/<name>.app`.
+Names and canonical source roots must be unique; overlapping roots are
+rejected. The builder packages each `ebin/` and optional `priv/` into a
 deterministic archive with normalized paths, modes, ordering, and per-file
 SHA-256 records. Symlinks and path traversal are rejected. The resulting
 executable needs neither the application tree nor Erlang/Elixir tooling at
 runtime; modules, the `.app` resource, and `code:priv_dir/1` data are served
-from the embedded archive. This slice carries one application and makes it
-loadable; it does not automatically start the application. Normalization
+from the embedded archives. Declared order is code-path order. Assembly makes
+the applications loadable; it does not automatically start them. Normalization
 applies to the archive container, not bytes inside `.beam` or other payload
 files. Producers remain responsible for reproducible compiler flags and for
 excluding build-machine paths from payload metadata.
+
+One executable accepts at most 256 applications, 1 GiB of aggregate compressed
+application archives, 2 GiB of aggregate uncompressed content, and 65,536
+aggregate archive entries. Per-application file and size limits still apply.
 
 `dreamvm build` (1) generates a thin bin crate -- one `use <crate> as _;`
 per entry (link-time inventory registration does the rest) around
@@ -76,9 +88,9 @@ package normally, with the generator patching that facade to the bundled source
 until publication; (3) runs `cargo build --release`, emitting the
 binary as `dreamvm` beside the manifest and committing the resolved lockfile as
 `dream.build.lock`; (4) stamps
-`dreamvm:build_info/0` with the runtime profile, manifest + lockfile hashes and,
-when present, the canonical application archive hash, so a running node records
-the inputs used to assemble that node and payload changes remain distinguishable. The generator shells out
+`dreamvm:build_info/0` with the runtime profile, manifest + lockfile hashes,
+an ordered `applications` list containing each name, version, and archive hash,
+and an aggregate `application_bundle_sha256`. The generator shells out
 to Cargo rather than embedding it, and the produced binary is
 runtime-only. Generated binaries omit the source bundle, so their build
 subcommand reports that a distribution build is required instead of recursively
@@ -91,10 +103,12 @@ the generated Cargo project for teams that want to maintain or inspect it. The
 project declares its own Cargo workspace, so ejecting beneath another workspace
 does not accidentally inherit that workspace's package settings.
 
-**The sugar (later): `mix dream.build`** derives the manifest from hex
-package metadata and drives the same generator -- the Elixir-native
-workflow face, shipped after the wrapper-package pattern is proven a
-couple of times.
+`dreamvm build` consumes already-built trees. It does not run Mix, Hex, rebar3,
+or Gleam, acquire dependencies, or resolve an application's dependency graph.
+Today the project build must produce every tree and list it explicitly. The
+next integration seam is a producer adapter that turns a tool's resolved build
+graph into these ordered `[[applications]]` entries and then invokes the same
+packer.
 
 **The escape hatch: `dreamvm build --eject`** leaves the generated bin
 crate on disk. A hand-maintained bin crate is ejected output, not a
@@ -111,7 +125,7 @@ parser. Keeping build inputs separate preserves strict validation for both
 files:
 
 - **`dream.build.toml`** -- the explicit `[runtime]` profile, `[native]` crate
-  list, and optional single `[application]` payload. Consumed by
+  list, and ordered `[[applications]]` payloads. Consumed by
   `dreamvm build` only.
 - **Runtime `dream.toml`** gains one small, genuinely-runtime block:
   `[native] verified_against` -- the boot-time two-sided version

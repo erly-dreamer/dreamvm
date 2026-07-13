@@ -1,8 +1,8 @@
-//! A generated DREAM executable carries an OTP application's code and data.
+//! A generated DREAM executable carries an application's dependency closure.
 //!
 //! This test deliberately runs the published binary from an otherwise empty
-//! directory. The fixture module loads its own `.app` metadata, resolves its
-//! `priv` directory, and reads a resource before returning `pong`.
+//! directory. Application A calls application B, and both verify their `.app`
+//! metadata and `priv` resources from the executable.
 
 mod support;
 
@@ -12,9 +12,10 @@ use std::time::Duration;
 
 use support::{dream_bin, tempdir};
 
-fn fixture_root() -> PathBuf {
+fn fixture_root(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/application_bundle/bundle_probe-1.0.0")
+        .join("tests/fixtures/application_bundle")
+        .join(name)
 }
 
 #[test]
@@ -26,8 +27,9 @@ fn assembled_binary_runs_bundled_application_without_loose_files() {
     std::fs::write(
         &manifest,
         format!(
-            "[runtime]\nprofile = \"otp\"\n\n[application]\nname = \"bundle_probe\"\nversion = \"1.0.0\"\npath = {:?}\n",
-            fixture_root().display().to_string()
+            "[runtime]\nprofile = \"otp\"\n\n[[applications]]\nname = \"bundle_probe\"\nversion = \"1.0.0\"\npath = {:?}\n\n[[applications]]\nname = \"dependency_probe\"\nversion = \"2.0.0\"\npath = {:?}\n",
+            fixture_root("bundle_probe-1.0.0").display().to_string(),
+            fixture_root("dependency_probe-2.0.0").display().to_string()
         ),
     )
     .expect("write build manifest");
@@ -56,7 +58,7 @@ fn assembled_binary_runs_bundled_application_without_loose_files() {
             "erl",
             "-noshell",
             "-eval",
-            "Info = dreamvm:build_info(), io:format(\"PROFILE=~s~n\", [maps:get(runtime_profile, Info)]), io:format(\"APP_SHA=~s~n\", [maps:get(application_sha256, Info)]), io:format(\"~p~n\", [bundle_probe:probe()]), halt(0).",
+            "Info = dreamvm:build_info(), [AppA, AppB] = maps:get(applications, Info), io:format(\"PROFILE=~s~n\", [maps:get(runtime_profile, Info)]), io:format(\"BUNDLE_SHA=~s~n\", [maps:get(application_bundle_sha256, Info)]), io:format(\"APPS=~s:~s:~B,~s:~s:~B~n\", [maps:get(name, AppA), maps:get(version, AppA), byte_size(maps:get(sha256, AppA)), maps:get(name, AppB), maps:get(version, AppB), byte_size(maps:get(sha256, AppB))]), io:format(\"RESULT=~p~n\", [bundle_probe:probe()]), halt(0).",
         ])
         .current_dir(&clean)
         .env_remove("DREAM_OTP_ROOT")
@@ -77,21 +79,25 @@ fn assembled_binary_runs_bundled_application_without_loose_files() {
     assert!(
         String::from_utf8_lossy(&runtime.stdout)
             .lines()
-            .any(|line| line.trim() == "pong"),
-        "fixture did not complete its bundled metadata/resource probe"
+            .any(|line| line.trim() == "RESULT={bundle_probe,dependency_probe}"),
+        "fixtures did not complete both bundled metadata/resource probes"
     );
     let stdout = String::from_utf8_lossy(&runtime.stdout);
     assert!(stdout.lines().any(|line| line == "PROFILE=otp"));
     let digest = stdout
         .lines()
-        .find_map(|line| line.strip_prefix("APP_SHA="))
-        .expect("generated build info must report the application archive digest");
-    assert_eq!(digest.len(), 64, "application digest must be SHA-256 hex");
+        .find_map(|line| line.strip_prefix("BUNDLE_SHA="))
+        .expect("generated build info must report the aggregate bundle digest");
+    assert_eq!(digest.len(), 64, "bundle digest must be SHA-256 hex");
     assert!(
         digest
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()),
-        "application digest must be lowercase hex: {digest}"
+        "bundle digest must be lowercase hex: {digest}"
+    );
+    assert!(
+        stdout.contains("APPS=bundle_probe:1.0.0:64,dependency_probe:2.0.0:64"),
+        "application provenance lost manifest order: {stdout}"
     );
     assert_eq!(
         std::fs::read_dir(&clean)

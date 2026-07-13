@@ -15,4 +15,4 @@ probe() ->
     true = lists:suffix("/bundle_probe-1.0.0/priv", Priv),
     {ok, <<"payload from the executable\n">>} =
         file:read_file(Priv ++ "/message.txt"),
-    pong.
+    {bundle_probe, dependency_probe:probe()}.

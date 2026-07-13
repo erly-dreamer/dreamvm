@@ -10489,7 +10489,18 @@ pub fn write_crashdump_now(
             runtime_profile: Some(bi.runtime_profile.clone()),
             manifest_sha256: Some(bi.manifest_sha256.clone()),
             lockfile_sha256: Some(bi.lockfile_sha256.clone()),
-            application_sha256: bi.application_sha256.clone(),
+            applications: bi
+                .applications
+                .iter()
+                .map(
+                    |application| dreamvm_logging::crashdump::ApplicationBuildEntry {
+                        name: application.name.clone(),
+                        version: application.version.clone(),
+                        sha256: application.sha256.clone(),
+                    },
+                )
+                .collect(),
+            application_bundle_sha256: bi.application_bundle_sha256.clone(),
             natives: bi
                 .natives
                 .iter()
@@ -10504,7 +10515,8 @@ pub fn write_crashdump_now(
             runtime_profile: None,
             manifest_sha256: None,
             lockfile_sha256: None,
-            application_sha256: None,
+            applications: Vec::new(),
+            application_bundle_sha256: None,
             natives: Vec::new(),
         },
     });

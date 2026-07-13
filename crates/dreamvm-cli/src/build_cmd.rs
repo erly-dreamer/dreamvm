@@ -1,7 +1,7 @@
 //! Assemble a self-contained DREAM executable from `dream.build.toml`.
 //!
 //! The manifest selects minimal, OTP, or Elixir runtime contents and may add
-//! one already-built BEAM application plus native Rust crates. `dreamvm build`
+//! ordered already-built BEAM applications plus native Rust crates. `dreamvm build`
 //! validates those inputs, emits a small Cargo binary around the shared CLI,
 //! resolves and records its dependency lockfile, and stamps runtime profile,
 //! application, and native-crate provenance into the executable. Generated
@@ -21,41 +21,51 @@ use crate::{EXIT_SUCCESS, EXIT_USAGE};
 /// can tell "you wrote the manifest wrong" from "the build broke."
 const EXIT_BUILD_FAILED: u8 = 5;
 
+/// Maximum application archives carried by one generated executable.
+pub const MAX_BUNDLED_APPLICATIONS: usize = 256;
+/// Maximum aggregate compressed archive bytes carried by one executable.
+pub const MAX_APPLICATION_BUNDLE_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
+/// Maximum aggregate uncompressed bytes across all application archives.
+pub const MAX_APPLICATION_BUNDLE_UNCOMPRESSED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Maximum aggregate ZIP entries across every application archive.
+pub const MAX_APPLICATION_BUNDLE_FILES: usize = 65_536;
+
 // ---------------------------------------------------------------------------
 // The build manifest (dream.build.toml)
 // ---------------------------------------------------------------------------
 
 /// The parsed `dream.build.toml`. Strict: an unknown top-level key is a loud
 /// error, pointing a confused operator at the runtime/`dream.toml` split.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields, default)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BuildManifest {
     /// Runtime contents selected for the generated executable.
     pub runtime: RuntimeSection,
-    /// The optional pre-built OTP application to carry in the executable.
-    pub application: Option<ApplicationSection>,
+    /// Already-built OTP applications, in deterministic code-path order.
+    #[serde(default)]
+    pub applications: Vec<ApplicationSection>,
     /// The `[native]` section.
+    #[serde(default)]
     pub native: NativeSection,
 }
 
 /// Runtime selection for an assembled executable.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields, default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RuntimeSection {
     /// `minimal`, `otp`, or `elixir`.
     pub profile: ManifestRuntimeProfile,
 }
 
 /// Strict manifest spelling for [`dreamvm_code_server::RuntimeProfile`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ManifestRuntimeProfile {
     /// No bundled OTP or Elixir; may carry a self-contained application.
     Minimal,
-    /// OTP and the optional application payload.
+    /// OTP and optional application payloads.
     Otp,
-    /// OTP, Elixir, and the optional application payload.
-    #[default]
+    /// OTP, Elixir, and optional application payloads.
     Elixir,
 }
 
@@ -186,8 +196,23 @@ pub enum BuildError {
     /// A `[native] crates` entry has an invalid source declaration.
     #[error("dream.build.toml [native]: {0}")]
     BadEntry(String),
-    /// The assembled OTP application declaration or tree is invalid.
-    #[error("dream.build.toml [application]: {0}")]
+    /// The manifest omitted the required runtime selection.
+    #[error(
+        "dream.build.toml requires an explicit [runtime] section; add `profile = \"minimal\"`, `profile = \"otp\"`, or `profile = \"elixir\"`"
+    )]
+    MissingRuntime,
+    /// The runtime section omitted its required profile.
+    #[error(
+        "dream.build.toml [runtime] requires `profile = \"minimal\"`, `profile = \"otp\"`, or `profile = \"elixir\"`"
+    )]
+    MissingRuntimeProfile,
+    /// The retired one-application manifest shape was used.
+    #[error(
+        "dream.build.toml no longer accepts [application]; use one or more [[applications]] entries"
+    )]
+    RetiredApplicationShape,
+    /// An assembled OTP application declaration or tree is invalid.
+    #[error("dream.build.toml [[applications]]: {0}")]
     BadApplication(String),
     /// The build environment forces `panic = "abort"`, which breaks the native
     /// panic contract (a Rust panic must unwind to the catch at the call
@@ -204,8 +229,24 @@ impl BuildManifest {
     /// Parse + validate a `dream.build.toml`. Every entry must name exactly one
     /// source.
     pub fn parse(text: &str) -> Result<Self, BuildError> {
+        let value: toml::Value = toml::from_str(text)?;
+        let table = value.as_table().expect("a TOML document is a table");
+        if table.contains_key("application") {
+            return Err(BuildError::RetiredApplicationShape);
+        }
+        let Some(runtime) = table.get("runtime") else {
+            return Err(BuildError::MissingRuntime);
+        };
+        if runtime
+            .as_table()
+            .is_some_and(|runtime| !runtime.contains_key("profile"))
+        {
+            return Err(BuildError::MissingRuntimeProfile);
+        }
         let manifest: BuildManifest = toml::from_str(text)?;
-        if let Some(application) = &manifest.application {
+        enforce_application_bundle_limits(manifest.applications.len(), 0, 0, 0)?;
+        let mut application_names = std::collections::BTreeSet::new();
+        for application in &manifest.applications {
             if !valid_application_identity(&application.name) {
                 return Err(BuildError::BadApplication(format!(
                     "invalid name {:?}",
@@ -222,6 +263,12 @@ impl BuildManifest {
                 return Err(BuildError::BadApplication(
                     "path must not be empty".to_string(),
                 ));
+            }
+            if !application_names.insert(application.name.clone()) {
+                return Err(BuildError::BadApplication(format!(
+                    "application name {:?} is declared more than once",
+                    application.name
+                )));
             }
         }
         for entry in &manifest.native.crates {
@@ -511,7 +558,8 @@ pub fn generate_main_rs(
     manifest: &BuildManifest,
     manifest_sha256: &str,
     lockfile_sha256: &str,
-    application_sha256: Option<&str>,
+    application_provenance: &[dreamvm_resources::ApplicationBuildInfo],
+    application_bundle_sha256: Option<&str>,
 ) -> String {
     let mut uses = String::new();
     for entry in &manifest.native.crates {
@@ -528,18 +576,22 @@ pub fn generate_main_rs(
         ));
     }
 
-    let applications = match &manifest.application {
-        Some(application) => format!(
-            r#"    let application = dreamvm_cli::EmbeddedApplication::from_zip_bytes(
-        {:?},
-        {:?},
-        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/.dreamvm/application.zip")),
-    ).expect("generated application payload must be valid");
-    let applications = dreamvm_cli::ApplicationBundle::new([application])
-        .expect("generated application identities must be unique")"#,
-            application.name, application.version
-        ),
-        None => "    let applications = dreamvm_cli::ApplicationBundle::empty()".to_string(),
+    let applications = if manifest.applications.is_empty() {
+        "    let applications = dreamvm_cli::ApplicationBundle::empty()".to_string()
+    } else {
+        let mut source =
+            "    let applications = dreamvm_cli::ApplicationBundle::new([\n".to_string();
+        for application in &manifest.applications {
+            let archive = format!("{}-{}.zip", application.name, application.version);
+            source.push_str(&format!(
+                "        dreamvm_cli::EmbeddedApplication::from_zip_bytes({:?}, {:?}, include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), {:?}))).expect(\"generated application payload must be valid\"),\n",
+                application.name,
+                application.version,
+                format!("/.dreamvm/applications/{archive}")
+            ));
+        }
+        source.push_str("    ]).expect(\"generated application identities must be unique\")");
+        source
     };
     let profile = match manifest.runtime.profile {
         ManifestRuntimeProfile::Minimal => "Minimal",
@@ -549,10 +601,17 @@ pub fn generate_main_rs(
     let run_call = format!(
         "{applications};\n    let bundle = dreamvm_cli::compiled_runtime_bundle(\n        dreamvm_cli::RuntimeProfile::{profile},\n        applications,\n    ).expect(\"generated runtime profile must match compiled archives\");\n    dreamvm_cli::run_with_bundle(bundle)"
     );
-    let application_sha256 = match application_sha256 {
+    let application_bundle_sha256 = match application_bundle_sha256 {
         Some(digest) => format!("Some({digest:?}.to_string())"),
         None => "None".to_string(),
     };
+    let mut application_build_info = String::new();
+    for application in application_provenance {
+        application_build_info.push_str(&format!(
+            "            dreamvm_cli::ApplicationBuildInfo {{ name: {:?}.to_string(), version: {:?}.to_string(), sha256: {:?}.to_string() }},\n",
+            application.name, application.version, application.sha256
+        ));
+    }
 
     format!(
         "//! GENERATED by `dreamvm build` -- do not edit.\n\
@@ -564,7 +623,10 @@ pub fn generate_main_rs(
          \x20       runtime_profile: {runtime_profile:?}.to_string(),\n\
          \x20       manifest_sha256: {manifest_sha256:?}.to_string(),\n\
          \x20       lockfile_sha256: {lockfile_sha256:?}.to_string(),\n\
-         \x20       application_sha256: {application_sha256},\n\
+         \x20       applications: vec![\n\
+         {application_build_info}\
+         \x20       ],\n\
+         \x20       application_bundle_sha256: {application_bundle_sha256},\n\
          \x20       natives: vec![\n\
          {natives}\
          \x20       ],\n\
@@ -704,9 +766,9 @@ fn generate_and_build(
         );
         EXIT_BUILD_FAILED
     })?;
-    let application_sha =
+    let application_bundle =
         match materialize_application_bundle(manifest, &manifest_dir, crate_dir.path()) {
-            Ok(digest) => digest,
+            Ok(bundle) => bundle,
             Err(error) => {
                 eprintln!("dreamvm build: {error}");
                 return Err(EXIT_BUILD_FAILED);
@@ -721,7 +783,8 @@ fn generate_and_build(
         manifest,
         &manifest_sha,
         "pending",
-        application_sha.as_deref(),
+        &application_bundle.applications,
+        application_bundle.bundle_sha256.as_deref(),
     );
     write_file(&src_dir.join("main.rs"), placeholder.as_bytes())?;
 
@@ -753,7 +816,8 @@ fn generate_and_build(
         manifest,
         &manifest_sha,
         &lockfile_sha,
-        application_sha.as_deref(),
+        &application_bundle.applications,
+        application_bundle.bundle_sha256.as_deref(),
     );
     write_file(&src_dir.join("main.rs"), stamped.as_bytes())?;
 
@@ -785,46 +849,167 @@ fn generate_and_build(
     Ok(())
 }
 
+#[derive(Debug, Default)]
+struct MaterializedApplicationBundle {
+    applications: Vec<dreamvm_resources::ApplicationBuildInfo>,
+    bundle_sha256: Option<String>,
+}
+
+fn enforce_application_bundle_limits(
+    application_count: usize,
+    archive_bytes: u64,
+    uncompressed_bytes: u64,
+    archive_entries: usize,
+) -> Result<(), BuildError> {
+    if application_count > MAX_BUNDLED_APPLICATIONS {
+        return Err(BuildError::BadApplication(format!(
+            "bundle declares {application_count} applications; limit is {MAX_BUNDLED_APPLICATIONS}"
+        )));
+    }
+    if archive_bytes > MAX_APPLICATION_BUNDLE_ARCHIVE_BYTES {
+        return Err(BuildError::BadApplication(format!(
+            "bundle archives total {archive_bytes} bytes; limit is {MAX_APPLICATION_BUNDLE_ARCHIVE_BYTES} bytes"
+        )));
+    }
+    if uncompressed_bytes > MAX_APPLICATION_BUNDLE_UNCOMPRESSED_BYTES {
+        return Err(BuildError::BadApplication(format!(
+            "bundle contents total {uncompressed_bytes} uncompressed bytes; limit is {MAX_APPLICATION_BUNDLE_UNCOMPRESSED_BYTES} bytes"
+        )));
+    }
+    if archive_entries > MAX_APPLICATION_BUNDLE_FILES {
+        return Err(BuildError::BadApplication(format!(
+            "bundle archives contain {archive_entries} files; limit is {MAX_APPLICATION_BUNDLE_FILES}"
+        )));
+    }
+    Ok(())
+}
+
 fn materialize_application_bundle(
     manifest: &BuildManifest,
     manifest_dir: &Path,
     crate_dir: &Path,
-) -> Result<Option<String>, BuildError> {
-    let Some(application) = &manifest.application else {
-        return Ok(None);
-    };
-    let root = if application.path.is_absolute() {
-        application.path.clone()
-    } else {
-        manifest_dir.join(&application.path)
-    };
-    if !root.is_dir() {
-        return Err(BuildError::BadApplication(format!(
-            "{} is not a directory",
-            root.display()
-        )));
+) -> Result<MaterializedApplicationBundle, BuildError> {
+    if manifest.applications.is_empty() {
+        return Ok(MaterializedApplicationBundle::default());
     }
-    validate_application_resource(application, manifest.runtime.profile, &root)?;
-    let bytes = pack_application(application, &root).map_err(|error| {
-        BuildError::BadApplication(format!("cannot pack {}: {error}", root.display()))
+    let destination_dir = crate_dir.join(".dreamvm/applications");
+    std::fs::create_dir_all(&destination_dir).map_err(|error| {
+        BuildError::BadApplication(format!(
+            "cannot create {}: {error}",
+            destination_dir.display()
+        ))
     })?;
-    let destination = crate_dir.join(".dreamvm/application.zip");
-    if let Some(parent) = destination.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| {
-            BuildError::BadApplication(format!("cannot create {}: {error}", parent.display()))
+    let bundled_names: std::collections::BTreeSet<_> = manifest
+        .applications
+        .iter()
+        .map(|application| application.name.as_str())
+        .collect();
+    let mut roots = Vec::<(PathBuf, &str)>::new();
+    let mut applications = Vec::with_capacity(manifest.applications.len());
+    let mut archive_bytes = 0_u64;
+    let mut uncompressed_bytes = 0_u64;
+    let mut archive_entries = 0_usize;
+    for application in &manifest.applications {
+        let root = if application.path.is_absolute() {
+            application.path.clone()
+        } else {
+            manifest_dir.join(&application.path)
+        };
+        let canonical_root = std::fs::canonicalize(&root).map_err(|error| {
+            BuildError::BadApplication(format!("cannot resolve {}: {error}", root.display()))
         })?;
+        if !canonical_root.is_dir() {
+            return Err(BuildError::BadApplication(format!(
+                "{} is not a directory",
+                root.display()
+            )));
+        }
+        if let Some((other_root, other_name)) = roots.iter().find(|(other_root, _)| {
+            canonical_root == *other_root
+                || canonical_root.starts_with(other_root)
+                || other_root.starts_with(&canonical_root)
+        }) {
+            return Err(BuildError::BadApplication(format!(
+                "archive roots for {:?} ({}) and {:?} ({}) overlap",
+                other_name,
+                other_root.display(),
+                application.name,
+                canonical_root.display()
+            )));
+        }
+        roots.push((canonical_root.clone(), application.name.as_str()));
+        validate_application_resource(
+            application,
+            manifest.runtime.profile,
+            &canonical_root,
+            &bundled_names,
+        )?;
+        let bytes = pack_application(application, &canonical_root).map_err(|error| {
+            BuildError::BadApplication(format!("cannot pack {}: {error}", canonical_root.display()))
+        })?;
+        let digest = sha256_hex(&bytes);
+        archive_bytes = archive_bytes
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| {
+                BuildError::BadApplication("bundle archive byte count overflow".to_string())
+            })?;
+        let mut archive =
+            zip::ZipArchive::new(std::io::Cursor::new(bytes.as_slice())).map_err(|error| {
+                BuildError::BadApplication(format!(
+                    "cannot inspect packed archive for {:?}: {error}",
+                    application.name
+                ))
+            })?;
+        let entry_count = archive.len();
+        for index in 0..entry_count {
+            let file = archive.by_index(index).map_err(|error| {
+                BuildError::BadApplication(format!(
+                    "cannot inspect packed archive entry for {:?}: {error}",
+                    application.name
+                ))
+            })?;
+            uncompressed_bytes = uncompressed_bytes.checked_add(file.size()).ok_or_else(|| {
+                BuildError::BadApplication("bundle uncompressed byte count overflow".to_string())
+            })?;
+        }
+        archive_entries = archive_entries.checked_add(entry_count).ok_or_else(|| {
+            BuildError::BadApplication("bundle archive file count overflow".to_string())
+        })?;
+        enforce_application_bundle_limits(
+            manifest.applications.len(),
+            archive_bytes,
+            uncompressed_bytes,
+            archive_entries,
+        )?;
+        let destination =
+            destination_dir.join(format!("{}-{}.zip", application.name, application.version));
+        std::fs::write(&destination, bytes).map_err(|error| {
+            BuildError::BadApplication(format!("cannot write {}: {error}", destination.display()))
+        })?;
+        applications.push(dreamvm_resources::ApplicationBuildInfo {
+            name: application.name.clone(),
+            version: application.version.clone(),
+            sha256: digest,
+        });
     }
-    let digest = sha256_hex(&bytes);
-    std::fs::write(&destination, bytes).map_err(|error| {
-        BuildError::BadApplication(format!("cannot write {}: {error}", destination.display()))
-    })?;
-    Ok(Some(digest))
+    let mut identity = String::from("DREAM_APPLICATION_BUNDLE_PROVENANCE_V1\n");
+    for application in &applications {
+        identity.push_str(&format!(
+            "{}\t{}\t{}\n",
+            application.name, application.version, application.sha256
+        ));
+    }
+    Ok(MaterializedApplicationBundle {
+        bundle_sha256: Some(sha256_hex(identity.as_bytes())),
+        applications,
+    })
 }
 
 fn validate_application_resource(
     application: &ApplicationSection,
     profile: ManifestRuntimeProfile,
     root: &Path,
+    bundled_names: &std::collections::BTreeSet<&str>,
 ) -> Result<(), BuildError> {
     let resource_path = root.join("ebin").join(format!("{}.app", application.name));
     let bytes = read_bounded_file(
@@ -856,6 +1041,19 @@ fn validate_application_resource(
             ".app requires the elixir application, but [runtime].profile is \"otp\"; use profile = \"elixir\""
                 .to_string(),
         ));
+    }
+    if profile == ManifestRuntimeProfile::Minimal
+        && let Some(dependency) = resource
+            .applications
+            .iter()
+            .chain(&resource.included_applications)
+            .find(|dependency| !bundled_names.contains(dependency.as_str()))
+    {
+        return Err(BuildError::BadApplication(format!(
+            "{} requires application {:?}, but the minimal profile contains only declared [[applications]] payloads",
+            application.name,
+            dependency.as_str()
+        )));
     }
     match resource.vsn {
         Some(erly_app_resource::Vsn::Literal(ref version)) if version == &application.version => {
@@ -1205,6 +1403,9 @@ mod tests {
     use super::*;
 
     const SAMPLE: &str = r#"
+        [runtime]
+        profile = "elixir"
+
         [native]
         crates = [
           { name = "ex_tokenize_native", version = "1.3.0" },
@@ -1258,50 +1459,139 @@ mod tests {
     #[test]
     fn minimal_profile_accepts_a_self_contained_beam_application() {
         let manifest = BuildManifest::parse(
-            "[runtime]\nprofile = \"minimal\"\n[application]\nname = \"probe\"\nversion = \"1\"\npath = \"probe\"\n",
+            "[runtime]\nprofile = \"minimal\"\n[[applications]]\nname = \"probe\"\nversion = \"1\"\npath = \"probe\"\n",
         )
         .unwrap();
-        assert!(manifest.application.is_some());
+        assert_eq!(manifest.applications.len(), 1);
+    }
+
+    #[test]
+    fn manifest_requires_an_explicit_runtime_profile() {
+        assert!(matches!(
+            BuildManifest::parse(""),
+            Err(BuildError::MissingRuntime)
+        ));
+        assert!(matches!(
+            BuildManifest::parse("[runtime]\n"),
+            Err(BuildError::MissingRuntimeProfile)
+        ));
+    }
+
+    #[test]
+    fn manifest_rejects_the_retired_single_application_shape() {
+        let error = BuildManifest::parse(
+            "[runtime]\nprofile = \"otp\"\n[application]\nname = \"probe\"\nversion = \"1\"\npath = \"probe\"\n",
+        )
+        .unwrap_err();
+        assert!(matches!(error, BuildError::RetiredApplicationShape));
     }
 
     #[test]
     fn manifest_unknown_key_is_a_loud_error() {
         // A build-time key in the wrong file (or a typo) fails loud.
-        let err = BuildManifest::parse("[native]\nverified_against = {}\n").unwrap_err();
+        let err = BuildManifest::parse(
+            "[runtime]\nprofile = \"minimal\"\n[native]\nverified_against = {}\n",
+        )
+        .unwrap_err();
         assert!(matches!(err, BuildError::Toml(_)));
     }
 
     #[test]
     fn manifest_parses_explicit_application_identity() {
         let manifest = BuildManifest::parse(
-            "[application]\nname = \"probe\"\nversion = \"1.0.0\"\npath = \"build/probe\"\n",
+            "[runtime]\nprofile = \"otp\"\n[[applications]]\nname = \"probe\"\nversion = \"1.0.0\"\npath = \"build/probe\"\n",
         )
         .unwrap();
-        let application = manifest.application.unwrap();
+        let application = &manifest.applications[0];
         assert_eq!(application.name, "probe");
         assert_eq!(application.version, "1.0.0");
         assert_eq!(application.path, Path::new("build/probe"));
     }
 
     #[test]
+    fn manifest_preserves_application_order_and_rejects_duplicate_names() {
+        let manifest = BuildManifest::parse(
+            "[runtime]\nprofile = \"otp\"\n[[applications]]\nname = \"app_a\"\nversion = \"1\"\npath = \"a\"\n[[applications]]\nname = \"app_b\"\nversion = \"2\"\npath = \"b\"\n",
+        )
+        .unwrap();
+        assert_eq!(manifest.applications[0].name, "app_a");
+        assert_eq!(manifest.applications[1].name, "app_b");
+
+        let duplicate = BuildManifest::parse(
+            "[runtime]\nprofile = \"otp\"\n[[applications]]\nname = \"app_a\"\nversion = \"1\"\npath = \"a\"\n[[applications]]\nname = \"app_a\"\nversion = \"2\"\npath = \"b\"\n",
+        )
+        .unwrap_err();
+        assert!(duplicate.to_string().contains("declared more than once"));
+    }
+
+    #[test]
+    fn application_bundle_aggregate_limits_fail_loudly() {
+        assert!(
+            enforce_application_bundle_limits(MAX_BUNDLED_APPLICATIONS + 1, 0, 0, 0)
+                .unwrap_err()
+                .to_string()
+                .contains("applications; limit")
+        );
+        assert!(
+            enforce_application_bundle_limits(1, MAX_APPLICATION_BUNDLE_ARCHIVE_BYTES + 1, 0, 1,)
+                .unwrap_err()
+                .to_string()
+                .contains("bytes; limit")
+        );
+        assert!(
+            enforce_application_bundle_limits(
+                1,
+                1,
+                MAX_APPLICATION_BUNDLE_UNCOMPRESSED_BYTES + 1,
+                1,
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("uncompressed bytes; limit")
+        );
+        assert!(
+            enforce_application_bundle_limits(1, 1, 1, MAX_APPLICATION_BUNDLE_FILES + 1)
+                .unwrap_err()
+                .to_string()
+                .contains("files; limit")
+        );
+
+        let mut manifest = String::from("[runtime]\nprofile = \"minimal\"\n");
+        for index in 0..=MAX_BUNDLED_APPLICATIONS {
+            manifest.push_str(&format!(
+                "[[applications]]\nname = \"app_{index}\"\nversion = \"1\"\npath = \"app_{index}\"\n"
+            ));
+        }
+        assert!(
+            BuildManifest::parse(&manifest)
+                .unwrap_err()
+                .to_string()
+                .contains("applications; limit")
+        );
+    }
+
+    #[test]
     fn manifest_entry_needs_exactly_one_source() {
-        let none = BuildManifest::parse("[native]\ncrates = [{ name = \"x\" }]\n").unwrap_err();
+        let none = BuildManifest::parse(
+            "[runtime]\nprofile = \"minimal\"\n[native]\ncrates = [{ name = \"x\" }]\n",
+        )
+        .unwrap_err();
         assert!(matches!(none, BuildError::BadEntry(_)));
 
         let both = BuildManifest::parse(
-            "[native]\ncrates = [{ name = \"x\", version = \"1.0\", git = \"g\" }]\n",
+            "[runtime]\nprofile = \"minimal\"\n[native]\ncrates = [{ name = \"x\", version = \"1.0\", git = \"g\" }]\n",
         )
         .unwrap_err();
         assert!(matches!(both, BuildError::BadEntry(_)));
 
         let stray_rev = BuildManifest::parse(
-            "[native]\ncrates = [{ name = \"x\", version = \"1.0\", rev = \"abc\" }]\n",
+            "[runtime]\nprofile = \"minimal\"\n[native]\ncrates = [{ name = \"x\", version = \"1.0\", rev = \"abc\" }]\n",
         )
         .unwrap_err();
         assert!(matches!(stray_rev, BuildError::BadEntry(_)));
 
         let empty_path =
-            BuildManifest::parse("[native]\ncrates = [{ name = \"x\", path = \"\" }]\n")
+            BuildManifest::parse("[runtime]\nprofile = \"minimal\"\n[native]\ncrates = [{ name = \"x\", path = \"\" }]\n")
                 .unwrap_err();
         assert!(matches!(empty_path, BuildError::BadEntry(_)));
     }
@@ -1309,7 +1599,7 @@ mod tests {
     #[test]
     fn local_path_sources_are_resolved_from_the_build_manifest() {
         let manifest = BuildManifest::parse(
-            "[native]\ncrates = [{ name = \"local-worker\", path = \"native/worker\" }]\n",
+            "[runtime]\nprofile = \"minimal\"\n[native]\ncrates = [{ name = \"local-worker\", path = \"native/worker\" }]\n",
         )
         .expect("local path manifest");
 
@@ -1324,7 +1614,7 @@ mod tests {
             "path:native/worker"
         );
 
-        let main = generate_main_rs(&manifest, "aa", "bb", None);
+        let main = generate_main_rs(&manifest, "aa", "bb", &[], None);
         assert!(main.contains("use local_worker as _;"));
     }
 
@@ -1394,7 +1684,7 @@ mod tests {
     #[test]
     fn generated_cargo_toml_is_not_tied_to_the_generators_checkout() {
         let toml = generate_cargo_toml(
-            &BuildManifest::default(),
+            &BuildManifest::parse("[runtime]\nprofile = \"minimal\"\n").unwrap(),
             Path::new("/elsewhere/app"),
             Path::new("/elsewhere/app/build/dreamvm"),
         );
@@ -1447,7 +1737,7 @@ mod tests {
         );
 
         let manifest = BuildManifest::parse(
-            "[native]\ncrates = [{ name = \"local-native\", path = \"native/local-native\" }]\n",
+            "[runtime]\nprofile = \"minimal\"\n[native]\ncrates = [{ name = \"local-native\", path = \"native/local-native\" }]\n",
         )
         .expect("local native manifest");
         std::fs::write(
@@ -1457,7 +1747,7 @@ mod tests {
         .expect("generated Cargo.toml");
         std::fs::write(
             generated.join("src/main.rs"),
-            generate_main_rs(&manifest, "", "", None),
+            generate_main_rs(&manifest, "", "", &[], None),
         )
         .expect("generated main.rs");
 
@@ -1499,14 +1789,15 @@ mod tests {
     #[test]
     fn generated_main_links_natives_and_stamps_build_info() {
         let m = BuildManifest::parse(SAMPLE).unwrap();
-        let main = generate_main_rs(&m, "aa11", "bb22", None);
+        let main = generate_main_rs(&m, "aa11", "bb22", &[], None);
         // One link line per native crate, purely for its inventory registration.
         assert!(main.contains("use ex_tokenize_native as _;"));
         assert!(main.contains("use acme_hsm as _;"));
         // The provenance stamp carries the hashes and the source labels.
         assert!(main.contains("manifest_sha256: \"aa11\".to_string()"));
         assert!(main.contains("lockfile_sha256: \"bb22\".to_string()"));
-        assert!(main.contains("application_sha256: None"));
+        assert!(main.contains("applications: vec!["));
+        assert!(main.contains("application_bundle_sha256: None"));
         assert!(main.contains(
             "dreamvm_cli::NativeCrate { name: \"ex_tokenize_native\".to_string(), source: \"1.3.0\".to_string() }"
         ));
@@ -1553,14 +1844,48 @@ mod tests {
         );
 
         let manifest = BuildManifest {
-            runtime: RuntimeSection::default(),
-            application: Some(application),
+            runtime: RuntimeSection {
+                profile: ManifestRuntimeProfile::Minimal,
+            },
+            applications: vec![application],
             native: NativeSection::default(),
         };
-        let main = generate_main_rs(&manifest, "manifest", "lock", Some(&changed_sha));
-        assert!(main.contains(&format!(
-            "application_sha256: Some({changed_sha:?}.to_string())"
-        )));
+        let provenance = [dreamvm_resources::ApplicationBuildInfo {
+            name: "probe".into(),
+            version: "1.0.0".into(),
+            sha256: changed_sha.clone(),
+        }];
+        let main = generate_main_rs(
+            &manifest,
+            "manifest",
+            "lock",
+            &provenance,
+            Some("bundle-sha"),
+        );
+        assert!(main.contains(&format!("sha256: {changed_sha:?}.to_string()")));
+        assert!(main.contains("application_bundle_sha256: Some(\"bundle-sha\".to_string())"));
+    }
+
+    #[test]
+    fn application_bundle_rejects_overlapping_archive_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("shared");
+        std::fs::create_dir_all(root.join("ebin")).unwrap();
+        std::fs::write(
+            root.join("ebin/app_a.app"),
+            b"{application, app_a, [{vsn, \"1\"}, {applications, [kernel, stdlib]}]}.",
+        )
+        .unwrap();
+        let manifest = BuildManifest::parse(&format!(
+            "[runtime]\nprofile = \"otp\"\n[[applications]]\nname = \"app_a\"\nversion = \"1\"\npath = {:?}\n[[applications]]\nname = \"app_b\"\nversion = \"2\"\npath = {:?}\n",
+            root.display().to_string(),
+            root.display().to_string()
+        ))
+        .unwrap();
+        let generated = dir.path().join("generated");
+        let error = materialize_application_bundle(&manifest, dir.path(), &generated).unwrap_err();
+        assert!(error.to_string().contains("archive roots"));
+        assert!(error.to_string().contains("overlap"));
     }
 
     #[test]
@@ -1597,9 +1922,13 @@ mod tests {
             path: dir.path().to_path_buf(),
         };
 
-        let error =
-            validate_application_resource(&application, ManifestRuntimeProfile::Elixir, dir.path())
-                .unwrap_err();
+        let error = validate_application_resource(
+            &application,
+            ManifestRuntimeProfile::Elixir,
+            dir.path(),
+            &std::collections::BTreeSet::from(["probe"]),
+        )
+        .unwrap_err();
         let message = error.to_string();
         assert!(message.contains("probe.app"));
         assert!(message.contains(".app resource limit"));
@@ -1628,9 +1957,13 @@ mod tests {
             version: "1.0.0".to_string(),
             path: dir.path().to_path_buf(),
         };
-        let error =
-            validate_application_resource(&application, ManifestRuntimeProfile::Elixir, dir.path())
-                .unwrap_err();
+        let error = validate_application_resource(
+            &application,
+            ManifestRuntimeProfile::Elixir,
+            dir.path(),
+            &std::collections::BTreeSet::from(["probe"]),
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("does not match .app version"));
     }
 
@@ -1648,10 +1981,39 @@ mod tests {
             version: "1.0.0".to_string(),
             path: dir.path().to_path_buf(),
         };
-        let error =
-            validate_application_resource(&application, ManifestRuntimeProfile::Otp, dir.path())
-                .unwrap_err();
+        let error = validate_application_resource(
+            &application,
+            ManifestRuntimeProfile::Otp,
+            dir.path(),
+            &std::collections::BTreeSet::from(["probe"]),
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("use profile = \"elixir\""));
+    }
+
+    #[test]
+    fn minimal_profile_requires_declared_application_dependencies() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("ebin")).unwrap();
+        std::fs::write(
+            dir.path().join("ebin/probe.app"),
+            b"{application, probe, [{vsn, \"1.0.0\"}, {applications, [missing_app]}]}.",
+        )
+        .unwrap();
+        let application = ApplicationSection {
+            name: "probe".to_string(),
+            version: "1.0.0".to_string(),
+            path: dir.path().to_path_buf(),
+        };
+        let error = validate_application_resource(
+            &application,
+            ManifestRuntimeProfile::Minimal,
+            dir.path(),
+            &std::collections::BTreeSet::from(["probe"]),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("missing_app"));
+        assert!(error.to_string().contains("only declared [[applications]]"));
     }
 
     #[test]
@@ -1660,8 +2022,8 @@ mod tests {
         // Rust -- catches a stray brace / quote in the generator before the
         // (unsandboxable) real cargo build would.
         let m = BuildManifest::parse(SAMPLE).unwrap();
-        let main = generate_main_rs(&m, "aa", "bb", Some("cc33"));
-        assert!(main.contains("application_sha256: Some(\"cc33\".to_string())"));
+        let main = generate_main_rs(&m, "aa", "bb", &[], Some("cc33"));
+        assert!(main.contains("application_bundle_sha256: Some(\"cc33\".to_string())"));
         syn::parse_file(&main).expect("generated main.rs must be valid Rust");
         let toml = generate_cargo_toml(
             &m,
@@ -1715,7 +2077,7 @@ mod tests {
         materialize_runtime_source(&dir).expect("extract runtime source bundle");
 
         // A manifest with NO native crates: the CLI dep alone is what broke.
-        let manifest = BuildManifest::default();
+        let manifest = BuildManifest::parse("[runtime]\nprofile = \"minimal\"\n").unwrap();
         std::fs::write(
             dir.join("Cargo.toml"),
             generate_cargo_toml(&manifest, &dir, &dir),
@@ -1723,7 +2085,7 @@ mod tests {
         .expect("write toml");
         std::fs::write(
             dir.join("src/main.rs"),
-            generate_main_rs(&manifest, "", "", None),
+            generate_main_rs(&manifest, "", "", &[], None),
         )
         .expect("write main");
 

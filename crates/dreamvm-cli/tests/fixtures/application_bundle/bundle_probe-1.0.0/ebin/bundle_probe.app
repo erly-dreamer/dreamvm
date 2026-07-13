@@ -3,4 +3,4 @@
   {vsn, "1.0.0"},
   {modules, [bundle_probe]},
   {registered, []},
-  {applications, [kernel, stdlib]}]}.
+  {applications, [kernel, stdlib, dependency_probe]}]}.

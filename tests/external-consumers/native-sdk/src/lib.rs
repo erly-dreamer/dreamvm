@@ -4,10 +4,14 @@ use sdk::prelude::*;
 /// The bytes are the canonical archive emitted by DREAM's assembly tooling.
 pub fn configure_application_bundle(
     otp_bytes: &'static [u8],
-    bytes: &'static [u8],
+    application_bytes: &'static [u8],
+    dependency_bytes: &'static [u8],
 ) -> Result<DreamConfig, ApplicationBundleError> {
-    let application = EmbeddedApplication::from_zip_bytes("consumer", "1.0.0", bytes)?;
-    let applications = ApplicationBundle::new([application])?;
+    let application =
+        EmbeddedApplication::from_zip_bytes("consumer", "1.0.0", application_bytes)?;
+    let dependency =
+        EmbeddedApplication::from_zip_bytes("consumer_dependency", "2.0.0", dependency_bytes)?;
+    let applications = ApplicationBundle::new([application, dependency])?;
     let bundle = RuntimeBundle::otp(otp_bytes, applications);
     Ok(DreamConfig::new().runtime_bundle(bundle))
 }

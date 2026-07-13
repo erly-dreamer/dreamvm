@@ -356,6 +356,17 @@ pub struct NativeCrateEntry {
     pub source: String,
 }
 
+/// One application archive carried by an assembled binary.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApplicationBuildEntry {
+    /// OTP application name.
+    pub name: String,
+    /// Version verified against the `.app` resource.
+    pub version: String,
+    /// SHA-256 of the canonical archive.
+    pub sha256: String,
+}
+
 /// The native build manifest -- "which native crate versions was this node
 /// running", answered at the crash site instead of being a forensic question.
 ///
@@ -377,9 +388,12 @@ pub struct BuildInfoSection {
     pub manifest_sha256: Option<String>,
     /// The SHA-256 of the generated lockfile, if generated.
     pub lockfile_sha256: Option<String>,
-    /// The SHA-256 of the embedded application archive, when one is present.
+    /// Ordered application payloads matching code-path order.
     #[serde(default)]
-    pub application_sha256: Option<String>,
+    pub applications: Vec<ApplicationBuildEntry>,
+    /// SHA-256 over the ordered application identities and archive digests.
+    #[serde(default)]
+    pub application_bundle_sha256: Option<String>,
     /// The compiled-in native crates in manifest order (empty when not
     /// generated).
     #[serde(default)]
@@ -1059,7 +1073,12 @@ mod tests {
             runtime_profile: Some("elixir".to_string()),
             manifest_sha256: Some("deadbeef".to_string()),
             lockfile_sha256: Some("cafef00d".to_string()),
-            application_sha256: Some("appfeed".to_string()),
+            applications: vec![ApplicationBuildEntry {
+                name: "probe".to_string(),
+                version: "1.0.0".to_string(),
+                sha256: "appfeed".to_string(),
+            }],
+            application_bundle_sha256: Some("bundlefeed".to_string()),
             natives: vec![NativeCrateEntry {
                 name: "ex_tokenize_native".to_string(),
                 source: "1.3.0".to_string(),
@@ -1078,6 +1097,7 @@ mod tests {
         assert!(json.contains("ex_tokenize_native"), "{json}");
         assert!(json.contains("deadbeef"), "{json}");
         assert!(json.contains("appfeed"), "{json}");
+        assert!(json.contains("bundlefeed"), "{json}");
     }
 
     #[test]

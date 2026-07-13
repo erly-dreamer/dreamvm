@@ -51,7 +51,7 @@ use std::process::ExitCode;
 pub use dreamvm_code_server::{
     ApplicationBundle, EmbeddedApplication, RuntimeBundle, RuntimeBundleError, RuntimeProfile,
 };
-pub use dreamvm_resources::{BuildInfo, NativeCrate};
+pub use dreamvm_resources::{ApplicationBuildInfo, BuildInfo, NativeCrate};
 
 /// Stamp the build provenance for `dreamvm:build_info/0`.
 ///

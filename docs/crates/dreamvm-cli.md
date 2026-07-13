@@ -702,17 +702,17 @@ surface is still future work.
 
 - **`dreamvm build [--manifest FILE] [--eject DIR]` (v0.8 E1).** The thin
   native-assembly generator (ADR 0032, `docs/rust-interop/07-assembly.md`).
-  Reads a `dream.build.toml` manifest (a strict `[runtime] profile`, a
-  `[native] crates` list, and an
-  optional single `[application]` with explicit name, version, and already-built
-  application path),
+  Reads a `dream.build.toml` manifest (a required `[runtime] profile`, a
+  `[native] crates` list, and ordered `[[applications]]` entries with explicit
+  names, versions, and already-built application paths),
   refuses `panic = "abort"`, emits a thin bin crate (one `use <crate> as _;`
   link line per entry around `dreamvm_cli::run()`, plus a `Cargo.toml`
   pinning `dreamvm-cli` exact, preserving registry/git entries, and rebasing
   local native paths relative to the generated crate), resolves + commits
-  the lockfile, hashes the manifest + lockfile + optional canonical application
-  archive, and stamps the selected runtime profile plus
-  `dreamvm:build_info/0` via a generated `register_build_info` call. Shells
+  the lockfile, hashes the manifest + lockfile + canonical application archives,
+  and stamps the selected runtime profile, ordered application provenance, and
+  aggregate bundle identity in `dreamvm:build_info/0` via a generated
+  `register_build_info` call. Shells
   out to `cargo build --release`; never links cargo. Because the workspace is
   not published yet, distribution builds embed the DREAM + erly compilation
   sources and extract them under the generated crate's `.dreamvm/source`.
@@ -721,19 +721,19 @@ surface is still future work.
   Cargo workspaces and patches the exact public `dreamvm-native` package to the
   bundled facade until publication. The bundled workspace lock seeds the first
   assembly; a committed `dream.build.lock` seeds later assemblies. Generated
-  application binaries exclude that source bundle and are runtime-only. An
+  application binaries exclude that source bundle and are runtime-only. Each
   application payload packages sorted `ebin/` and optional `priv/` files with
   normalized paths/modes and a per-file SHA-256 index; the generated executable
   serves those files without the source tree or an OTP/Elixir runtime install.
-  Payload identity is checked against `ebin/<name>.app`; symlinks, malformed
-  paths, duplicate destinations, index mismatches, and bounded-size violations
-  fail the build or runtime validation. Container normalization does not rewrite
+  Payload identity is checked against `ebin/<name>.app`; duplicate names,
+  overlapping roots, symlinks, malformed paths, duplicate destinations, index
+  mismatches, and per-application or aggregate bounded-size violations fail the
+  build or runtime validation. Container normalization does not rewrite
   payload internals such as BEAM compile-info paths; producers must compile
-  reproducibly. `minimal` carries neither OTP nor Elixir but may carry a
-  self-contained application payload; `otp` carries OTP only; `elixir` carries
-  OTP and Elixir.
-  Omitting `[runtime]` defaults to `elixir` for compatibility. Assembly makes
-  the application loadable but does not automatically start it. Exit 2
+  reproducibly. `minimal` carries neither OTP nor Elixir but may carry
+  self-contained application payloads; `otp` carries OTP only; `elixir` carries
+  OTP and Elixir. Omitting `[runtime]` is an error. Assembly makes applications
+  loadable but does not automatically start them. Exit 2
   for a manifest/usage error, 5 for a build or
   missing-packaging-prerequisite failure. Lives in `build_cmd`. After a
   successful build it runs the E6

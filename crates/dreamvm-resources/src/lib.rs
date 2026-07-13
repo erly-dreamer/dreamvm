@@ -72,7 +72,7 @@ pub mod socket_delivery;
 pub mod vm_services;
 pub mod vm_settings;
 
-pub use build_info::{BuildInfo, NativeCrate, build_info, set_build_info};
+pub use build_info::{ApplicationBuildInfo, BuildInfo, NativeCrate, build_info, set_build_info};
 pub use cancel::{CancelOnDrop, CancelToken};
 pub use cross_sched::{
     Channel, CrossSchedSignal, IntrospectItems, IntrospectReply, Receiver, Sender, StagedToken,
