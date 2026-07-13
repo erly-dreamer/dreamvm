@@ -5289,10 +5289,11 @@ impl Scheduler {
         }
     }
 
-    /// Resolve a fiber `send`/`call` destination term to a concrete pid. Direct
-    /// pids may be local or remote; registered-name atoms are deliberately
-    /// local-only because this surface has no resolver for `{Name, Node}`,
-    /// `global`, or `via` destinations.
+    /// Resolve a fiber call destination term to a concrete pid. Direct pids may
+    /// be local or remote. Registered-name atoms and a `{Name, Node}` naming
+    /// this VM resolve through the canonical local registry. A remote
+    /// `{Name, Node}` needs name-target monitor bookkeeping rather than pid
+    /// resolution and is rejected until the call path can carry that target.
     fn resolve_fiber_dest(&self, dest: &Term) -> Option<ErlPid> {
         match dest.view() {
             ReprView::Pid(p) => Some(p.inner().clone()),
@@ -5300,6 +5301,20 @@ impl Scheduler {
                 let idx = AtomIndex::pack(a.atom().clone(), 0, 0);
                 match self.table.whereis_name(&idx)? {
                     RegName::Pid(p) => Some(p),
+                    _ => None,
+                }
+            }
+            ReprView::Tuple(fields) if fields.len() == 2 => {
+                let (ReprView::Atom(name), ReprView::Atom(node)) =
+                    (fields[0].view(), fields[1].view())
+                else {
+                    return None;
+                };
+                if node.atom() != self.table.local_node() {
+                    return None;
+                }
+                match self.table.whereis_name(name)? {
+                    RegName::Pid(pid) => Some(pid),
                     _ => None,
                 }
             }

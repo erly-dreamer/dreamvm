@@ -932,6 +932,20 @@ impl ProcessKernel {
                     _ => None,
                 }
             }
+            ReprView::Tuple(fields) if fields.len() == 2 => {
+                let (ReprView::Atom(name), ReprView::Atom(node)) =
+                    (fields[0].view(), fields[1].view())
+                else {
+                    return None;
+                };
+                if node.atom() != self.table.local_node() {
+                    return None;
+                }
+                match self.table.whereis_name(name)? {
+                    RegName::Pid(pid) => Some(pid),
+                    _ => None,
+                }
+            }
             _ => None,
         }
     }
@@ -1030,6 +1044,30 @@ fn build_multi_call_done(replies: Vec<(ErlPid, OffHeapTerm)>, failed: Vec<ErlPid
 impl Default for ProcessKernel {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use dreamvm_process::SpawnOpts;
+
+    use super::*;
+
+    #[test]
+    fn local_name_on_node_call_resolves_in_the_native_process_kernel() {
+        let mut kernel = ProcessKernel::new();
+        let pid = kernel.table.spawn(SpawnOpts::default());
+        let name = erly_symbols::Atom::known("worker");
+        kernel
+            .table
+            .register_name(AtomIndex::pack(name.clone(), 17, 0), pid.clone())
+            .expect("register worker");
+        let destination = Term::tuple2(
+            Term::atom(name),
+            Term::atom(kernel.table.local_node().clone()),
+        );
+
+        assert_eq!(kernel.resolve_fiber_dest(&destination), Some(pid));
     }
 }
 

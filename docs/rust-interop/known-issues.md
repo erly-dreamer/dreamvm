@@ -95,14 +95,22 @@ Evidence: `dreamvm-host-runtime::hibernate` documents the missing action.
 Owner: `erly-genserver-core`, tracked in the
 [interop backlog](../process/backlog.md#1-the-interop-buildout).
 
-### Resolver-backed fiber destinations remain local-only
+### Some fiber destination contracts need runtime support
 
-Fibers can send and call concrete remote pids. Destinations requiring runtime
-resolution, including `{Name, Node}`, `global`, and `via`, resolve only locally.
-The SDK must reuse the existing resolution contracts rather than add a second
-routing path.
+Fiber sends use the process table's canonical route for concrete pids, local
+names, and `{Name, Node}`. That route resolves a local tuple through the node
+registry and queues a remote tuple as a distribution `REG_SEND`. Fiber calls
+support concrete local or remote pids, local names, and local `{Name, Node}`.
 
-Owner: fiber effects and host-runtime routing in the
+A remote `{Name, Node}` call needs a name-target distribution monitor plus
+target-aware cancellation and cleanup. The parked fiber call currently stores
+only a concrete pid, so treating this as ordinary pid resolution would lose
+required semantics. `global` and `via` have a different dependency: their
+documented resolver callbacks must run inside BEAM, and fibers cannot initiate
+and resume from such a callback yet. Both gaps must reuse those canonical
+contracts rather than add a Rust-only resolver.
+
+Owner: fiber call state and callback-to-BEAM effects in the
 [interop backlog](../process/backlog.md#1-the-interop-buildout).
 
 ### The process-home effect surfaces are incomplete

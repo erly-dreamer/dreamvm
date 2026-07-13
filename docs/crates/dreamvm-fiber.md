@@ -57,18 +57,26 @@ Fiber processes also use off-heap message queues for the same ownership reason.
 - `recv`, `try_recv`, `recv_for`, and `recv_refs`;
 - `sleep`;
 - a cached `self_pid` query;
-- fire-and-forget `send` to local or remote pids and local registered names;
-- typed `call` to local or remote pids and local names;
+- fire-and-forget `send` to local or remote pids, local registered names, and
+  local or remote `{Name, Node}` destinations;
+- typed `call` to local or remote pids, local names, and local `{Name, Node}`
+  destinations;
 - typed local `multi_call`;
 - `pg_monitor`, including typed membership updates through `Delivery`.
 
-`send` hands remote pid delivery to the scheduler's normal distribution queue.
+`send` uses the process table's normal routing. Remote pids become distributed
+pid sends, and remote `{Name, Node}` destinations become `REG_SEND` operations.
 `call` uses the same distributed monitor, send, reply-correlation, and
-demonitor paths as BEAM code. A peer disconnect or remote process exit returns
-`CallError::ServerDown` with the owned BEAM reason; a deadline returns
-`CallError::Timeout`. Resolver-backed destinations such as `{global, Name}`,
-`{via, Module, Name}`, and `{Name, Node}` are not available from a fiber because
-the fiber surface cannot run their resolver contracts. Use a concrete pid.
+demonitor paths as BEAM code for concrete pids. A peer disconnect or remote
+process exit returns `CallError::ServerDown` with the owned BEAM reason; a
+deadline returns `CallError::Timeout`.
+
+A remote `{Name, Node}` call is not pid resolution: it needs a distributed
+monitor whose target remains a registered name through cancellation and
+cleanup. The fiber's parked-call state does not carry that target yet, so the
+call returns `CallError::Unroutable`. `global` and `via` need to execute their
+BEAM resolver callbacks and are likewise unavailable. Neither case should grow
+a second Rust-side resolver.
 When send tracing is enabled for the fiber pid, `send` emits the ordinary
 sender-side `erlang:trace/3` event before delivery.
 
@@ -137,7 +145,7 @@ fibers or its own scheduler.
 - `crates/dreamvm-sched/tests/fiber_integration.rs` covers bootstrap and process
   lifecycle on a real scheduler.
 - `crates/dreamvm-sched/tests/fiber_effects.rs` covers local and remote calls,
-  terminal-path monitor cleanup, local and remote sends, scatter/gather, and pg
-  subscription behavior.
+  terminal-path monitor cleanup, local and remote pid/registered-name sends,
+  scatter/gather, and pg subscription behavior.
 - Host-runtime process-tier tests cover spawn handshakes, timeouts, links,
   replies, and failure propagation through the public API.

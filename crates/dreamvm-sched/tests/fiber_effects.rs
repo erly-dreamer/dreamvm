@@ -1,27 +1,8 @@
-//! v0.8 D3 (increment 6): the fiber EFFECT surface against the REAL scheduler.
+//! Fiber effects against a real scheduler and process table.
 //!
-//! Increment 5 landed the receive verbs; this proves the effect verbs the C7
-//! riders gate on -- `self_pid`, `send`, and the marquee `call` -- resolved
-//! scheduler-side by the fiber poll wrap (the coroutine body has no process
-//! access, so the poller hand-rolls the gen_call wire against the real
-//! `ProcessTable`, exactly as `gen_call_send` would against an `Env`). Each
-//! proof keeps a CPU-bound co-runner sibling alive so the trap keeps being
-//! polled across the effect parks (the D3 co-runner discipline).
-//!
-//! Coverage:
-//! - `fiber_call_wires_out_gen_call_and_resumes_with_typed_reply`: `fib.call`
-//!   mints the correlation ref, monitors + sends the OTP local-infinity
-//!   `{'$gen_call', {self, Mref}, Ping}` envelope, parks on the reply, and
-//!   resumes with the typed `Pong` -- and the envelope's `From` pid is the
-//!   fiber's own pid (the poller's `self`).
-//! - `fiber_send_and_self_pid_effect_verbs`: `fib.self_pid` resolves + caches
-//!   (two calls agree), and `fib.send` routes a message to a live collector.
-//! - `fiber_multi_call_scatters_and_gathers_typed_replies`: `fib.multi_call`
-//!   scatters to two servers and gathers both typed `Pong` replies across polls.
-//! - `fiber_pg_monitor_subscribes_and_classifies_a_join_delta`: `fib.pg_monitor`
-//!   issues OTP-29's real `{subscribe, {group, Group}}` gen_call, decodes the
-//!   `{Ref, [Pids]}` snapshot, and a later `{Ref, join, Group, Pids}` delta
-//!   classifies as `Delivery::PgJoin` (the armed PG kernel mask).
+//! The tests exercise self lookup, local and distributed sends, typed calls,
+//! monitor cleanup, scatter/gather, and pg subscriptions. A CPU-bound sibling
+//! keeps the scheduler active while the coroutine parks and resumes.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -298,6 +279,78 @@ fn fiber_remote_send_uses_the_distribution_queue() {
     let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
         .expect("the fiber resumes after queueing the send");
     assert_eq!(reason, ExitReason::Normal);
+}
+
+#[test]
+fn fiber_remote_registered_send_uses_the_distribution_queue() {
+    let (mut sched, sibling_mod) = build_fiber_sched();
+    let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
+    let service = erly_symbols::Atom::known("worker");
+    let remote_node = erly_symbols::Atom::known("peer@host");
+    let destination = (service.clone(), remote_node.clone());
+
+    let fiber_pid = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("remote-registered-send"), move |fib| {
+            fib.send(destination, 42_u32)
+                .expect("a remote {Name, Node} is a routable send target");
+            Ok(normal_result_term())
+        })
+        .expect("stack alloc"),
+    );
+
+    for _ in 0..20_000 {
+        let _ = sched.run_one();
+        if !sched.process_table().pending_dist_sends.is_empty() {
+            break;
+        }
+    }
+    let pending = sched.process_table_mut().take_pending_dist_sends();
+    assert_eq!(
+        pending.len(),
+        1,
+        "one registered remote send must be queued"
+    );
+    assert_eq!(pending[0].from, fiber_pid);
+    assert!(
+        matches!(&pending[0].target,
+            DistSendTarget::RegName { name, node }
+                if name.atom() == &service && node.atom() == &remote_node),
+        "the distribution target must preserve the registered name and node"
+    );
+    assert!(matches!(pending[0].msg.view(), ReprView::Int(42)));
+
+    let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
+        .expect("the fiber resumes after queueing the registered send");
+    assert_eq!(reason, ExitReason::Normal);
+}
+
+#[test]
+fn fiber_remote_registered_call_is_rejected_before_wire_out() {
+    let (mut sched, sibling_mod) = build_fiber_sched();
+    let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
+    let destination = (
+        erly_symbols::Atom::known("worker"),
+        erly_symbols::Atom::known("peer@host"),
+    );
+
+    let fiber_pid = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("remote-registered-call"), move |fib| {
+            assert!(matches!(
+                fib.call(destination, Ping { seq: 7 }, Deadline::infinity()),
+                Err(CallError::Unroutable(_))
+            ));
+            Ok(normal_result_term())
+        })
+        .expect("stack alloc"),
+    );
+
+    let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
+        .expect("the unsupported call returns without parking");
+    assert_eq!(reason, ExitReason::Normal);
+    assert!(sched.process_table().pending_dist_monitors.is_empty());
+    assert!(sched.process_table().pending_dist_sends.is_empty());
 }
 
 #[test]

@@ -1,13 +1,11 @@
-//! [`Fiber`] -- the fiber body's ONE argument, and the mailbox verbs it carries.
+//! [`Fiber`] is the fiber body's handle for mailbox operations and VM effects.
 //!
-//! A `ProcessSpec::fiber` body receives `&mut Fiber` and nothing else (`03`'s
-//! ownership triangle). `Fiber` owns the RECEIVE verbs (receiving consumes the
-//! mailbox, not the VM-effect capability): [`recv`](Fiber::recv),
+//! A `ProcessSpec::fiber` body receives `&mut Fiber`. The handle provides
+//! [`recv`](Fiber::recv),
 //! [`try_recv`](Fiber::try_recv), [`recv_for`](Fiber::recv_for),
 //! [`recv_refs`](Fiber::recv_refs), and [`sleep`](Fiber::sleep). Each verb
-//! records its park [`Desire`] on the ambient per-poll channel, yields the
-//! coroutine, and reads the scheduler's resolution back off the channel on the
-//! next poll -- the resume protocol `channel.rs` documents.
+//! records a [`Desire`] on the per-poll channel, yields the coroutine, and reads
+//! the scheduler's result when it resumes.
 //!
 //! # Effects resolved by the scheduler
 //!
@@ -21,8 +19,8 @@
 //! implemented yet; `docs/rust-interop/known-issues.md` tracks that gap. A
 //! fiber replies through a captured `Node` with `ReplyTo::reply_via` today.
 //!
-//! The RECEIVE verbs classify WITH this fiber's kernel-event mask
-//! (`classify_with_kernel`), so once [`pg_monitor`](Fiber::pg_monitor) arms
+//! Receive methods classify with this fiber's kernel-event mask. Once
+//! [`pg_monitor`](Fiber::pg_monitor) arms
 //! `KernelMask::PG` a `{Ref, join|leave, Group, Pids}` delta becomes
 //! [`Delivery::PgJoin`]/`PgLeave` rather than `Foreign`. The mask is mirrored
 //! fiber-local (only this fiber's own verbs arm it).
@@ -87,10 +85,11 @@ impl std::error::Error for RecvTimeout {}
 /// A [`Fiber`] destination could not be routed by its scheduler-side effect
 /// surface.
 ///
-/// [`Fiber::send`] accepts local and remote pids plus locally registered names.
-/// [`Fiber::call`] accepts local or remote pids and locally registered names.
-/// Resolver-backed destinations (`{name, node}`, `{global, _}`, and
-/// `{via, _, _}`) are not available from a fiber yet.
+/// [`Fiber::send`] accepts local and remote pids, locally registered names, and
+/// `{name, node}` destinations. [`Fiber::call`] also accepts a local
+/// `{name, node}`; a remote registered-name call needs distribution-monitor
+/// support that the fiber call state does not carry yet. `global` and `via`
+/// destinations need a callback into BEAM to run their resolver contracts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnroutableDest;
 
@@ -105,7 +104,7 @@ impl std::error::Error for UnroutableDest {}
 /// Why a [`Fiber::call`] did not return a reply.
 #[derive(Debug)]
 pub enum CallError {
-    /// The destination is not a concrete pid or locally registered name.
+    /// The destination is not supported by the fiber call path.
     Unroutable(UnroutableDest),
     /// The server could not be monitored (`noproc` or `noconnection`), or it
     /// exited mid-call carrying `reason` (the gen_call `DOWN`). The reason term
@@ -150,10 +149,9 @@ impl std::error::Error for CallError {
 pub struct Fiber<'y> {
     /// The coroutine yield handle: a suspend verb parks by `yielder.suspend(())`.
     yielder: &'y Yielder<(), ()>,
-    /// Fired ONCE, at the first receive verb: the init-handshake ack (the body
-    /// reached its receive loop, so init is done -- `05-lifecycle.md`). `None`
-    /// for a fiber spawned without a handshake (the raw scheduler-test path).
-    /// A `sleep` does NOT fire it (a body sleeping during init is not yet
+    /// Fired once, at the first receive verb: the init-handshake ack. `None`
+    /// for a fiber spawned without a handshake. A `sleep` does not fire it
+    /// because a body sleeping during initialization is not yet
     /// "ready"), which is what lets a finite init-timeout be observed.
     on_init_ack: Option<Box<dyn FnOnce() + Send>>,
     /// The fiber's own pid, cached after the first [`self_pid`](Fiber::self_pid)
@@ -253,14 +251,14 @@ impl<'y> Fiber<'y> {
         }
     }
 
-    /// Selective receive by reference equality (`04-messaging.md`): park until a
-    /// message carrying one of `refs` at a fixed OTP reply position arrives
-    /// (gen_call reply refs, monitor refs, timer refs), removing THAT message
+    /// Selective receive by reference equality: park until a message carrying
+    /// one of `refs` at a fixed OTP reply position arrives (gen_call reply refs,
+    /// monitor refs, or timer refs), removing that message
     /// only, or `Err(RecvTimeout)` on the deadline. The gather half of a
     /// scatter-gather. The first `recv_refs` acks init.
     ///
-    /// The A5 `{ok, Msg}` internal wrap is unwrapped scheduler-side, so the
-    /// delivered term is the bare matched message.
+    /// The scheduler unwraps its internal `{ok, Msg}` result, so the delivered
+    /// term is the matched message itself.
     pub fn recv_refs<T: Decode>(
         &mut self,
         refs: &[Ref],
@@ -282,7 +280,7 @@ impl<'y> Fiber<'y> {
         }
     }
 
-    /// Park for `ms` monotonic milliseconds (`03`'s `sleep` verb). Does NOT ack
+    /// Park for `ms` monotonic milliseconds. This does not acknowledge
     /// init: a body sleeping before its receive loop is not yet "ready" (which
     /// is what makes a finite init-timeout observable).
     pub fn sleep(&mut self, ms: u64) {
@@ -294,12 +292,11 @@ impl<'y> Fiber<'y> {
         }
     }
 
-    /// This fiber's own pid (`03`'s `self_pid` Env verb).
+    /// This fiber's own pid.
     ///
-    /// The landed resume seam gives the coroutine body no process access, so the
-    /// pid is resolved scheduler-side (the poller knows the pid it polls by) and
-    /// cached: the FIRST call parks one slot to fetch it; every later call is
-    /// free.
+    /// The coroutine body has no direct process access, so the scheduler
+    /// resolves the pid and caches it. The first call parks one slot; later
+    /// calls are free.
     pub fn self_pid(&mut self) -> Pid {
         if let Some(pid) = &self.self_pid_cache {
             return pid.clone();
@@ -316,15 +313,15 @@ impl<'y> Fiber<'y> {
         }
     }
 
-    /// Send `msg` to `dest` (`03`/`04`'s `send` Env verb; OTP `!`).
+    /// Send `msg` to `dest` with OTP `!` semantics.
     ///
     /// Fire-and-forget: sending to a dead pid succeeds silently (BEAM
     /// semantics). The effect is resolved scheduler-side under the poller's
     /// `&mut Scheduler`, so the fiber currently parks one slot while it
-    /// happens. Errors occur only for a destination this surface cannot route
-    /// ([`UnroutableDest`]:
-    /// `{name, node}`, `{global, _}`, or `{via, _, _}`). Local and remote pids
-    /// use the same API; the scheduler hands remote delivery to distribution.
+    /// happens. Local and remote pids plus `{name, node}` use the scheduler's
+    /// normal send routing; remote registered names become distribution
+    /// `REG_SEND` operations. `global` and `via` return [`UnroutableDest`]
+    /// until fibers can run their BEAM resolver contracts.
     pub fn send(&mut self, dest: impl IntoDest, msg: impl Encode) -> Result<(), UnroutableDest> {
         let dest = self.send_dest_to_term(dest.into_dest())?;
         let msg = encode_owned_to_term(msg);
@@ -336,17 +333,20 @@ impl<'y> Fiber<'y> {
         }
     }
 
-    /// Issue a typed gen_call to `dest` and park for the typed reply (`03`'s
-    /// `call` Env verb; the fiber twin of `gen_server:call`).
+    /// Issue a typed gen_call to `dest` and park for the typed reply. This is
+    /// the fiber counterpart of `gen_server:call`.
     ///
     /// The gen_call wire-out (mint the correlation ref, monitor the server, send
     /// the `{'$gen_call', {self, Mref}, Req}` envelope -- OTP's local-infinity
-    /// plain-ref From, the C2 in-scheduler adjudication) and the reply await both
-    /// resolve scheduler-side, on the same A5 `mailbox_await` machinery
-    /// `recv_refs` rides (ADR 0033). A dead / unmonitorable server is
+    /// plain-ref From) and the reply await both resolve scheduler-side on the
+    /// same selective mailbox machinery as `recv_refs`. A dead or
+    /// unmonitorable server is
     /// [`CallError::ServerDown`] (via the monitor `DOWN`), not a hang; the
     /// deadline arm is [`CallError::Timeout`]. For a remote pid, `noconnection`
-    /// and the remote exit reason are preserved in `ServerDown`.
+    /// and the remote exit reason are preserved in `ServerDown`. A local
+    /// `{name, node}` resolves through the same registry as a bare local name.
+    /// Remote registered-name calls return [`CallError::Unroutable`] until the
+    /// parked call state can track a name-target distribution monitor.
     ///
     /// # Cancellation
     ///
@@ -369,11 +369,12 @@ impl<'y> Fiber<'y> {
             .map_err(CallError::Decode)
     }
 
-    /// The raw gen_call: wire out to `server` (a pid or registered-name atom
-    /// term) and park for the BARE reply term (the `{Mref, Reply}` unwrap already
-    /// done scheduler-side). Shared by [`call`](Self::call) (which decodes it) and
-    /// [`pg_monitor`](Self::pg_monitor) (which inspects the `{Ref, [Pids]}`
-    /// snapshot). `server`/`req` are already lowered to terms.
+    /// The raw gen_call: wire out to `server` (a pid, registered-name atom, or
+    /// local `{Name, Node}` term) and park for the reply term (the
+    /// `{Mref, Reply}` unwrap already done scheduler-side). Shared by
+    /// [`call`](Self::call) (which decodes it) and [`pg_monitor`](Self::pg_monitor)
+    /// (which inspects the `{Ref, [Pids]}` snapshot). `server`/`req` are already
+    /// lowered to terms.
     fn gen_call_raw(
         &mut self,
         server: Term,
@@ -397,11 +398,11 @@ impl<'y> Fiber<'y> {
     }
 
     /// Scatter `req` to every server and gather all replies under one shared
-    /// `deadline` -- the `gen_server:multi_call` shape (a C7 rider).
+    /// `deadline`, following the `gen_server:multi_call` shape.
     ///
     /// Each server gets its own gen_call wire-out ([`call`](Self::call)'s
-    /// machinery, N-wide); the gather rides the same A5 await, accumulated
-    /// scheduler-side across polls, and demonitors each server as it answers.
+    /// machinery); the scheduler accumulates replies across polls and
+    /// demonitors each server as it answers.
     /// Returns `(replies, failed)`: `replies` pairs each answering server with
     /// its decoded `R::Reply` (arrival order); `failed` lists the servers that
     /// were unmonitorable (dead), died mid-call (a `DOWN`), missed the deadline,
@@ -455,14 +456,14 @@ impl<'y> Fiber<'y> {
         }
     }
 
-    /// Subscribe to pg group membership (`pg:monitor(Scope, Group)`) -- a C7
-    /// rider. Returns the subscription `Ref` (correlates the delta stream) and
-    /// the group's current members.
+    /// Subscribe to pg group membership (`pg:monitor(Scope, Group)`). Returns
+    /// the subscription `Ref`, which correlates the delta stream, and the
+    /// group's current members.
     ///
-    /// Arms this fiber's PG kernel-mask bit FIRST (so subsequent
+    /// Arms this fiber's PG kernel-mask bit first, so subsequent
     /// `{Ref, join|leave, Group, Pids}` deltas classify as
     /// [`Delivery::PgJoin`](dreamvm_messaging::Delivery::PgJoin) /
-    /// `PgLeave` -- the landed C7 mask-gated classify), then gen_calls the
+    /// `PgLeave`, then gen_calls the
     /// registered `scope` process with OTP-29's real protocol and returns its
     /// snapshot.
     ///
@@ -504,22 +505,26 @@ impl<'y> Fiber<'y> {
         }
     }
 
-    /// Lower a destination the fiber scheduler can route today. Fetching the
-    /// fiber's own pid on the first direct-pid use supplies the local node name
-    /// and is then cached.
+    /// Lower a destination the fiber scheduler can route through the canonical
+    /// send path today.
     fn send_dest_to_term(&self, dest: Dest) -> Result<Term, UnroutableDest> {
         match dest {
             Dest::Pid(pid) => Ok(Term::pid(DreamPid::new(pid))),
             Dest::Name(name) => Ok(Term::atom(name)),
-            Dest::NameOnNode(..) | Dest::Global(_) | Dest::Via(..) => Err(UnroutableDest),
+            Dest::NameOnNode(name, node) => Ok(Term::tuple2(Term::atom(name), Term::atom(node))),
+            Dest::Global(_) | Dest::Via(..) => Err(UnroutableDest),
         }
     }
 
-    fn call_dest_to_term(&self, dest: Dest) -> Result<Term, UnroutableDest> {
+    fn call_dest_to_term(&mut self, dest: Dest) -> Result<Term, UnroutableDest> {
         match dest {
             Dest::Pid(pid) => Ok(Term::pid(DreamPid::new(pid))),
             Dest::Name(name) => Ok(Term::atom(name)),
-            Dest::NameOnNode(..) | Dest::Global(_) | Dest::Via(..) => Err(UnroutableDest),
+            Dest::NameOnNode(name, node) if &node == self.self_pid().node() => {
+                Ok(Term::tuple2(Term::atom(name), Term::atom(node)))
+            }
+            Dest::NameOnNode(..) => Err(UnroutableDest),
+            Dest::Global(_) | Dest::Via(..) => Err(UnroutableDest),
         }
     }
 }
@@ -558,8 +563,8 @@ fn pg_snapshot(reply: &Term) -> Option<(Ref, Vec<Pid>)> {
     ))
 }
 
-/// The normal-exit result term a `sync` body's `Ok(())` maps to. A fiber's exit
-/// REASON is `normal` regardless of the `X[0]` value the trap resolves to (a
+/// The normal-exit result term a fiber body's `Ok(())` maps to. A fiber's exit
+/// reason is `normal` regardless of the `X[0]` value the trap resolves to (a
 /// bytecode `Return` is a normal exit); this is the cosmetic placeholder.
 pub fn normal_result_term() -> Term {
     Term::atom(erly_symbols::Atom::known("normal"))
@@ -568,7 +573,8 @@ pub fn normal_result_term() -> Term {
 /// The abnormal-exit [`FiberOutcome`] a `sync` body's `Err(reason)` maps to:
 /// `Err(Exception::exit(reason_term))`. `reason_term` is the exit reason as a
 /// term (the host tier maps its `ExitReason` to a term, since `ExitReason`
-/// lives above this layer). `exit`-class, so the reason propagates BARE (the
+/// lives above this layer). This is an `exit`-class exception, so the reason
+/// propagates directly (the
 /// supervisor/link-propagation shape), where an `error`-class exception would
 /// wrap it in a stacktrace tuple.
 pub fn exit_outcome(reason_term: Term) -> FiberOutcome {

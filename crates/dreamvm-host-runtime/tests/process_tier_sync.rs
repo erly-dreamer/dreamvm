@@ -1,18 +1,10 @@
-//! End-to-end proofs of the fiber (`sync`) process tier (v0.8 D3, Home 2): a
-//! `ProcessSpec::fiber` fiber that IS a pid, spawned off-VM through the `Node`,
-//! serving a `Node::call` from a straight-line receive loop, plus the
-//! init-handshake matrix (P3) and the exit contract. Nothing mocked: a real
-//! `SchedulerRuntime` scheduler thread, a real spawn through the C1
-//! `SpawnChildRequest` seam onto the baked-in fiber tier, a real corosensei
-//! coroutine polled by `resume_completed_traps`, and the alias-form gen_call
-//! reply routing back through the channel alias.
+//! End-to-end tests for the fiber process home through the public host runtime.
 //!
-//! FLAGGED (03's Env residual): a fiber has no `Env`/effect surface in this
-//! increment, so it answers a `Delivery::Call` off-`Env` through a captured
-//! `Node` (`ReplyTo::reply_via`) -- EXACTLY the async/thread-tier idiom. The
-//! reply routes onto the scheduler ingress from inside the poll (next-drain
-//! latency); the pole-generic `ReplyTo::reply` (over an `Env`) lands with the
-//! deferred fiber effect surface.
+//! These use a real scheduler thread and coroutine-backed process. They cover
+//! spawning, registered-name routing, calls and replies, initialization,
+//! timeouts, links, and exit propagation. A fiber currently answers a received
+//! call through a captured `Node` and `ReplyTo::reply_via`; a direct fiber reply
+//! effect is still missing.
 
 use std::sync::mpsc::channel;
 use std::time::Duration;
@@ -95,6 +87,58 @@ fn sync_tier_serves_a_call_via_reply_via() {
     assert_eq!(again, 3);
 
     drop(vm);
+}
+
+#[test]
+fn fiber_name_on_node_send_and_call_use_the_registered_process() {
+    let vm = booted_vm();
+    let node = vm.node().clone();
+    let reply_node = node.clone();
+    let (info_tx, info_rx) = channel();
+
+    let server = ProcessSpec::fiber(atom("named_fiber_server"), move |fib| {
+        loop {
+            match fib.recv::<AddReq>() {
+                Delivery::Call { msg, from } => {
+                    let _ = from.reply_via(&reply_node, msg.a + msg.b);
+                }
+                Delivery::Info(msg) => {
+                    let _ = info_tx.send(msg.a + msg.b);
+                }
+                Delivery::Foreign(_) => {}
+                _ => {}
+            }
+        }
+    });
+    node.spawn_process(server)
+        .expect("spawn named fiber server");
+
+    let (reply_tx, reply_rx) = channel();
+    let caller = ProcessSpec::fiber(atom("name_on_node_caller"), move |fib| {
+        // Acknowledge startup before the body parks in its outbound call.
+        let _ = fib.try_recv::<u8>();
+        let destination = (atom("named_fiber_server"), atom(NODE));
+        fib.send(destination.clone(), AddReq { a: 10, b: 11 })
+            .expect("the local {Name, Node} send routes");
+        let reply = fib
+            .call(destination, AddReq { a: 20, b: 22 }, Deadline::ms(1_000))
+            .expect("the local {Name, Node} call routes");
+        let _ = reply_tx.send(reply);
+        Ok(())
+    });
+    node.spawn_process(caller)
+        .expect("spawn tuple-address caller");
+
+    assert_eq!(
+        info_rx.recv_timeout(Duration::from_secs(5)),
+        Ok(21),
+        "the tuple-addressed send reaches the registered process"
+    );
+    assert_eq!(
+        reply_rx.recv_timeout(Duration::from_secs(5)),
+        Ok(42),
+        "the tuple-addressed call reaches the same registered process"
+    );
 }
 
 // ===========================================================================

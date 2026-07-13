@@ -2576,8 +2576,10 @@ impl ProcessTable {
                 else {
                     return Err(SendError::BadTarget);
                 };
-                let local_node_idx = self.atom_table.by_name(self.local_node().as_str());
-                if Some(node_idx) == local_node_idx.as_ref() {
+                // Compare canonical atom identity, not table-local indexes. A
+                // host/fiber term may carry an AtomIndex created outside this
+                // table even though it names this exact node.
+                if node_idx.atom() == self.local_node() {
                     // Local `{Name, Node}`: resolve via the node-global registry and
                     // route to the home scheduler if the pid is sibling-owned (the
                     // same chunk-5d seam as the bare-atom arm above).

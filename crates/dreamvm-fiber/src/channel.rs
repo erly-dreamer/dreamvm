@@ -1,14 +1,9 @@
 //! The ambient per-poll fiber channel (the resume protocol's transport).
 //!
-//! Mirrors the shipped per-poll ambient-arena mechanism (`#47`:
-//! `set_current_arena` before the poll, cleared after): the POLLER -- which
-//! holds `&mut Process` -- installs this thread-local channel around each
-//! poll of a fiber-carrying trap; the fiber's suspend verbs, running INSIDE
-//! that poll on the coroutine stack, read their completion payload from it
-//! and write their park DESIRE to it. The future itself never touches the
-//! `Process`; the poller applies the desire to process state after a
-//! `Pending` poll (ADR 0031 mailbox-await, timer arm, ...), exactly as A5's
-//! scheduler-side resolution already works.
+//! The poller, which holds `&mut Process`, installs this thread-local channel
+//! around each fiber poll. A suspending method reads its completion payload,
+//! records its next request, and yields. The future never touches the process;
+//! after a pending poll, the scheduler applies the request to process state.
 //!
 //! Plain `thread_local` + `RefCell`: fibers poll at slot cadence, so there
 //! is no perf case for raw pointers here, and the slot is empty except
@@ -61,25 +56,21 @@ pub enum Resume {
     },
 }
 
-/// What a suspending verb asks the POLLER to arm before parking: the park
-/// desire, applied to `Process` state by the code that holds `&mut Process`.
+/// What a suspending method asks the poller to arm before parking. The poller
+/// applies it while holding `&mut Process`.
 ///
-/// Two mailbox forms, resolved by DIFFERENT shipped seams (ADR 0033, the D3
-/// mailbox adjudication):
+/// The two mailbox forms have intentionally different behavior:
 ///
 /// - [`MailboxAny`](Self::MailboxAny) -- the plain `receive Msg -> Msg end`:
-///   take the HEAD of the queue regardless of shape. Resolved scheduler-side
-///   by `Inbox::try_receive` (head-of-queue FIFO), delivering the BARE term.
-///   A5's `mailbox_await` is ref-SELECTIVE by construction and cannot express
-///   this, so this is a distinct take-first resolution arm beside it.
+///   take the head of the queue regardless of shape. `Inbox::try_receive`
+///   provides this head-of-queue FIFO behavior.
 /// - [`MailboxRefs`](Self::MailboxRefs) -- `recv_refs` / the gen_call reply
 ///   await: take the first message carrying one of `refs` at the fixed OTP
-///   reply position. Maps 1:1 onto the A5 `MailboxAwait` machinery
-///   (`take_matching`); the `{ok, Msg}` A5 wrap is unwrapped at the fiber
-///   boundary so the verb delivers the bare reply.
+///   reply position. This uses `MailboxAwait::take_matching`; the fiber
+///   boundary unwraps its `{ok, Msg}` result.
 #[derive(Debug)]
 pub enum Desire {
-    /// Park on the mailbox until ANY message arrives (head of queue).
+    /// Park on the mailbox until any message arrives (head of queue).
     MailboxAny {
         /// Relative timeout in monotonic milliseconds, or `None` for an
         /// `infinity` `recv`. `Some(ms)` is a `recv_for` resolving to
@@ -102,41 +93,40 @@ pub enum Desire {
     SelfPid,
     /// `pg_monitor` setup: arm the process's PG kernel-mask bit so subsequent
     /// `{Ref, join|leave, Group, Pids}` deltas classify as
-    /// `Delivery::PgJoin`/`PgLeave` (the C7 mask-gated classify). Resolves to
+    /// `Delivery::PgJoin`/`PgLeave`. Resolves to
     /// [`Resume::EffectDone`]; the `{subscribe, ..}` gen_call rides a separate
     /// [`GenCall`](Self::GenCall) after it (so deltas from subscription onward
     /// are already recognised).
     ArmPgMask,
-    /// `send`: hand a fire-and-forget message out. The poller resolves `dest`
-    /// (a pid term or a locally-registered-name atom) and delivers `msg` under
-    /// its `&mut Scheduler`, then resumes with [`Resume::EffectDone`]. Both
-    /// terms are already encoded by the verb.
+    /// `send`: hand a fire-and-forget message out. The poller routes `dest` (a
+    /// pid, local registered-name atom, or `{Name, Node}` term) through the
+    /// process table and delivers `msg` under its `&mut Scheduler`, then resumes
+    /// with [`Resume::EffectDone`]. Both terms are already encoded by the verb.
     Send {
-        /// The destination: a pid term or a registered-name atom term.
+        /// The destination: a pid, registered-name atom, or `{Name, Node}` term.
         dest: Term,
         /// The already-encoded message term.
         msg: Term,
     },
     /// `call`: the gen_call client wire-out + reply await, resolved
     /// scheduler-side. The poller mints a monitor ref, monitors `server`, sends
-    /// the `{'$gen_call', {self, Mref}, req}` envelope (OTP local-infinity
-    /// plain-ref From -- the C2 in-scheduler adjudication), and parks the fiber
+    /// the `{'$gen_call', {self, Mref}, req}` envelope with OTP's plain-ref From,
+    /// and parks the fiber
     /// on the reply/`DOWN` ref. Resolves to [`Resume::Message`] (the bare
     /// reply), [`Resume::CallFailed`] (the server died / is not monitorable), or
     /// [`Resume::TimedOut`].
     GenCall {
-        /// The server: a pid term or a registered-name atom term.
+        /// The server: a pid, registered-name atom, or local `{Name, Node}` term.
         server: Term,
         /// The already-encoded request term (the `Req` of the envelope).
         req: Term,
         /// Relative reply timeout in monotonic ms, or `None` for `infinity`.
         deadline_ms: Option<u64>,
     },
-    /// `multi_call`: scatter the SAME `req` to every server (each its own
+    /// `multi_call`: scatter the same `req` to every server (each its own
     /// gen_call wire-out) and gather all replies scheduler-side under one shared
     /// `deadline_ms`. Resolves to [`Resume::MultiCallDone`]. The gather rides the
-    /// same A5 machinery `GenCall` does, over the whole ref set, accumulating
-    /// across polls.
+    /// same selective mailbox machinery as `GenCall`, over the whole ref set.
     MultiCall {
         /// The servers: pid terms or registered-name atom terms.
         servers: Vec<Term>,
