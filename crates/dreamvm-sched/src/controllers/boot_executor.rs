@@ -64,7 +64,7 @@ use erly_symbols::{Atom, Pid as ErlPid};
 
 use crate::{EntryPoint, InterpError, RunResult, Scheduler};
 
-/// A caller-supplied idle hook invoked by [`drive_until_exit`] each time the
+/// A caller-supplied idle hook invoked by `drive_until_exit` each time the
 /// run queue drains while the boot driver is still alive.
 ///
 /// The hook is handed the live `&mut Scheduler` and returns `true` when it made

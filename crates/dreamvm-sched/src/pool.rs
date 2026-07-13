@@ -117,7 +117,7 @@ impl<P: SchedulingPolicy> Pool<P> {
 
     /// Enqueue a task at the **front** of its priority sub-queue.
     ///
-    /// Identical to [`enqueue`] except the PID is placed at the front of
+    /// Identical to [`Self::enqueue`] except the PID is placed at the front of
     /// its priority sub-queue so it runs before any process that was already
     /// queued at the same priority.  Used by `drain_spawn_intents` to give
     /// freshly spawned processes priority over already-runnable processes,
@@ -246,10 +246,10 @@ impl<P: SchedulingPolicy> Pool<P> {
     /// authoritative priority off the `Process` while it holds that borrow, so
     /// the scheduler never re-enters the process table for this wake. `prio` is
     /// that already-read priority; this seats it on the `Task` and enqueues in
-    /// one `tasks` probe, versus [`wake`]'s read-then-enqueue after a separate
+    /// one `tasks` probe, versus [`Self::wake`]'s read-then-enqueue after a separate
     /// `sync_task_priority` lookup.
     ///
-    /// Idempotent on a PID already in the run queue, exactly like [`wake`]: the
+    /// Idempotent on a PID already in the run queue, exactly like [`Self::wake`]: the
     /// `in_queue` guard skips the re-push (a second same-slot send to the same
     /// now-Runnable receiver classifies as a plain wake, but this keeps the
     /// invariant even if two preflips ever raced).

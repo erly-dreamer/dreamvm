@@ -3536,7 +3536,7 @@ impl Scheduler {
     ///
     /// At chunk 2 this method was also called directly by the node coordinator's
     /// `poll_all` compatibility path via `process_table_mut()`. In chunk 3 the
-    /// primary call site moves to [`Self::drain_dist_inbox`] (slot entry).
+    /// primary call site moves to `Self::drain_dist_inbox` (slot entry).
     /// The `&mut ProcessTable` compat path in `DreamNode::poll_all` remains
     /// as bridge state until chunk 4 removes it.
     ///

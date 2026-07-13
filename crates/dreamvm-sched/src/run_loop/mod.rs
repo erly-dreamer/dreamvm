@@ -492,7 +492,8 @@ impl Scheduler {
     /// `run_one`: the online schedulers carry all the work. When it is OFFLINE
     /// (`id > schedulers_online`, i.e. one of the surplus `N - M` schedulers a
     /// reduced online count parks) it does NOT pull the next process. Instead it
-    /// [evacuates](Self::evacuate_offline_to_online) its runnable processes onto
+    /// evacuates its runnable processes through
+    /// `Self::evacuate_offline_to_online` onto
     /// the online schedulers so none are stranded, then:
     ///
     /// - if pinned residue remains runnable (a port owner / mid-trap process that

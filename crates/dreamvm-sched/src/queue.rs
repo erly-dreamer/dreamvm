@@ -196,7 +196,7 @@ impl PriorityQueue {
 
     /// Enqueue `pid` at the **front** of its priority sub-queue.
     ///
-    /// Semantics are identical to [`enqueue`] except the PID is inserted at
+    /// Semantics are identical to [`Self::enqueue`] except the PID is inserted at
     /// the front rather than the back of its priority sub-queue.  Used by
     /// `drain_spawn_intents` to give newly spawned processes priority over
     /// processes that were already runnable when the spawn was drained.

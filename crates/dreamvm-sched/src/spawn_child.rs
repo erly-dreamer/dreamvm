@@ -52,7 +52,7 @@ pub type ChildSpawnError = Box<dyn std::error::Error + Send + Sync>;
 /// A request to spawn a supervised child process on the scheduler thread.
 ///
 /// The `factory` is invoked once, under `&mut Scheduler`, by
-/// [`Scheduler::drain_spawn_child_requests`] -- **inside a `catch_unwind`**, so a
+/// `Scheduler::drain_spawn_child_requests` -- inside a `catch_unwind`, so a
 /// panicking factory becomes a child-start failure delivered on `reply`, never a
 /// scheduler-thread death (the P-family rule: the scheduler survives everything a
 /// child does). Its returned pid (or error) is sent back on `reply`. A

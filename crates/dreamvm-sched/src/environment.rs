@@ -458,7 +458,7 @@ pub struct Environment {
     ///
     /// Set by whichever scheduler observes a halt request (`init:stop`,
     /// `init:reboot`, `erlang:halt`); polled by every scheduler at slot entry so
-    /// a sibling's halt arms a drain on all of them. See [`SharedHaltCell`].
+    /// a sibling's halt arms a drain on all of them. See `SharedHaltCell`.
     /// N=1 byte-identical: the publishing scheduler already armed its own drain
     /// via the existing `pending_halt` path before its poll runs, so the poll
     /// is a no-op until N>1.

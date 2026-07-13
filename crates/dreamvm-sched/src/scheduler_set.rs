@@ -246,7 +246,7 @@ impl SchedulerSet {
     /// `enable_steal` controls whether the steal-on-idle probe is wired (the
     /// daemon passes `true` so idle siblings pull runnable compute off the busy
     /// primary). The production `pid.id() % n` resolver is installed (same as
-    /// [`build`]). At `n <= 1` this returns an empty vec and installs nothing --
+    /// [`Self::build`]). At `n <= 1` this returns an empty vec and installs nothing --
     /// byte-identical to the single-scheduler path.
     pub fn build_siblings_for(
         primary: &mut Scheduler,

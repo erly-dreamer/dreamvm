@@ -142,7 +142,7 @@ pub struct SchedulerIo {
     /// self-throttle. A runaway producer AWAITS on a full buffer
     /// (`Sender::send().await`) instead of growing VM memory, while the six
     /// compiled-in first-party hosts keep the unbounded `host_op_tx`. The bound
-    /// is [`EXTERNAL_INGRESS_BOUND`]; see it for the trust rationale.
+    /// is `EXTERNAL_INGRESS_BOUND`; see it for the trust rationale.
     ///
     /// Exposed via `Scheduler::host_op_bounded_sender`, which latches
     /// `external_ingress_active` on so the drain only inspects this lane once an
@@ -350,7 +350,7 @@ pub struct SchedulerIo {
     /// sender here BEFORE pushing the `ApplyMfaNative` op; the drain pops it back
     /// out (a one-shot sender cannot ride the `Clone + Eq` `HostOp` wire enum, so
     /// `token` is the indirection) and moves it into an
-    /// [`ApplyResultRoute::Native`]. Shared `Arc` so the handle (which may run on
+    /// `ApplyResultRoute::Native`. Shared `Arc` so the handle (which may run on
     /// any tokio thread) and the scheduler thread both reach it. Empty for every
     /// scheduler with no native-callback consumer.
     pub native_apply_pending: NativeApplyPending,
@@ -363,7 +363,7 @@ pub struct SchedulerIo {
     /// [`NativeCallbackHandle::new`](dreamvm_node_substrate::NativeCallbackHandle::new).
     pub native_apply_token: Arc<std::sync::atomic::AtomicU64>,
 
-    /// Reply senders an off-VM eval caller ([`Node::eval`]) deposited while
+    /// Reply senders an off-VM eval caller (`Node::eval`) deposited while
     /// awaiting a [`HostOp::Eval`], keyed on the caller-minted channel-alias ref.
     ///
     /// The [`EvalHandle`](dreamvm_node_substrate::EvalHandle) inserts a

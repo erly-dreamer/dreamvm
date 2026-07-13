@@ -995,7 +995,7 @@ impl Scheduler {
     /// [`SchedulerId`] (multi-scheduler R6).
     ///
     /// This is the cardinality constructor: the *primary* scheduler is built the
-    /// usual way ([`Scheduler::new`] / [`with_node`]) and preloads the boot
+    /// usual way ([`Scheduler::new`] / [`Scheduler::with_node`]) and preloads the boot
     /// fixtures + the application controller into a fresh `Environment`; each
     /// additional scheduler thread is built here, sharing that one `Environment`
     /// (atoms, frozen BIF tables, ETS, code server, persistent terms, VM
@@ -1310,7 +1310,7 @@ impl Scheduler {
 
     /// Return the configured distribution buffer busy limit (bytes).
     ///
-    /// Companion getter for [`set_dist_buf_busy_limit`]. Exposed so
+    /// Companion getter for [`Self::set_dist_buf_busy_limit`]. Exposed so
     /// `configure_vm_flags` unit tests can assert that `+zdbbl` is wired
     /// through to the scheduler without driving a full BIF invocation.
     pub fn dist_buf_busy_limit(&self) -> u64 {
@@ -1329,7 +1329,7 @@ impl Scheduler {
     /// default (`None` -> `0`) the mailbox path stays byte-for-byte C BEAM.
     ///
     /// Takes `&self` (interior mutability via `AtomicU64`), like
-    /// [`set_dist_buf_busy_limit`].
+    /// [`Self::set_dist_buf_busy_limit`].
     pub fn set_max_message_queue_len(&self, cap: u64) {
         self.env
             .max_message_queue_len
@@ -1337,7 +1337,7 @@ impl Scheduler {
     }
 
     /// Return the configured mailbox hard cap (`0` = OFF). Companion getter for
-    /// [`set_max_message_queue_len`].
+    /// [`Self::set_max_message_queue_len`].
     pub fn max_message_queue_len(&self) -> u64 {
         self.env
             .max_message_queue_len
@@ -1941,8 +1941,8 @@ impl Scheduler {
     /// The dist coordinator (daemon, future per-connection routing tasks)
     /// calls this once after construction and holds the clone for the
     /// lifetime of the connection. Each `push` on the returned sender
-    /// enqueues a [`DistEvent`] for the scheduler to drain at the next
-    /// [`Self::run_one`] slot entry via [`Self::drain_dist_inbox`].
+    /// enqueues a `DistEvent` for the scheduler to drain at the next
+    /// [`Self::run_one`] slot entry via `Self::drain_dist_inbox`.
     ///
     /// Multiple clones may push concurrently; the backing `Arc<Mutex<Vec>>`
     /// keeps the inbox consistent.
@@ -1971,7 +1971,7 @@ impl Scheduler {
     ///
     /// Mirrors [`Self::dist_inbox_notify`]: a socket reader task that pushes a
     /// [`dreamvm_resources::socket_delivery::SocketMessage`] fires the registered
-    /// waker (installed by [`Self::register_socket_delivery_waker`]), which pokes
+    /// waker (installed by `Self::register_socket_delivery_waker`), which pokes
     /// this `Notify`. The daemon's idle-select and `park_for_io` await it so a
     /// scheduler parked idle drains the delivery within one loop trip instead of
     /// waiting out its bounded re-poll -- the active-mode delivery wakeup seam.
@@ -2035,7 +2035,7 @@ impl Scheduler {
     /// [`SpawnChildRequest`] (a factory + a one-shot reply), pushes it here, and
     /// blocks on the reply for the spawned child's pid; the scheduler runs the
     /// factory under `&mut Scheduler` at the slot boundary via
-    /// [`Self::drain_spawn_child_requests`]. The exact request/reply sibling of
+    /// `Self::drain_spawn_child_requests`. The exact request/reply sibling of
     /// [`Self::substrate_query_sender`], for the one host-side action that needs
     /// `&mut Scheduler` (spawning a real child process) rather than a table read.
     pub fn spawn_child_sender(&self) -> std::sync::mpsc::Sender<SpawnChildRequest> {
@@ -2051,7 +2051,7 @@ impl Scheduler {
     /// of growing VM memory, while the six compiled-in first-party hosts keep the
     /// unbounded [`Self::host_op_sender`] lane. Both lanes are drained by the same
     /// `drain_host_ops` pass under `&mut ProcessTable`, round-robined so neither
-    /// starves. The bound is [`crate::io::EXTERNAL_INGRESS_BOUND`].
+    /// starves. The bound is `crate::io::EXTERNAL_INGRESS_BOUND`.
     ///
     /// Calling this latches the external-ingress lane ON: until the first
     /// external sender is handed out the bounded lane is provably empty and the
@@ -2088,7 +2088,8 @@ impl Scheduler {
         )
     }
 
-    /// An [`EvalHandle`] for the off-VM `eval` primitive (v0.8 C3): a `Node`
+    /// A `dreamvm_node_substrate::EvalHandle` for the off-VM `eval` primitive:
+    /// a `Node`
     /// handle running `M:F(Args)` on a crash-isolated, BEAM-visible transient
     /// process and receiving a tagged return or raised exception through a
     /// channel alias.

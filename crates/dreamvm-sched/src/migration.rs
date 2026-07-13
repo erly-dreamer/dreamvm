@@ -14,7 +14,7 @@
 //! [`CrossSchedSignal`](dreamvm_resources::cross_sched::CrossSchedSignal) surface
 //! already uses, as one heavier variant: the victim packs the two records into a
 //! [`MigratableProcess`], wraps it in the opaque
-//! [`MigrationPayload`](dreamvm_resources::cross_sched::MigrationPayload) trait
+//! [`MigrationPayload`] trait
 //! object the layer-5 transport carries without inspecting, and enqueues a
 //! `CrossSchedSignal::Migrate` onto the thief's inbox. The thief downcasts back
 //! to `MigratableProcess` at its drain and installs the records under its own
@@ -321,11 +321,11 @@ impl StealState {
     ///
     /// Probe order is randomised-by-cursor so N idle schedulers do not all hammer
     /// scheduler 0. The probe budget is bounded to `N - 1` siblings (one sweep),
-    /// stopping at the first sibling with a lane over the [`STEAL_MIN_VICTIM_LEN`]
+    /// stopping at the first sibling with a lane over the `STEAL_MIN_VICTIM_LEN`
     /// watermark. Candidate selection prefers the victim's LOWER-priority lane
     /// (`normal` before `high` before `max`) -- you take a busy sibling's
     /// *background* work, not the foreground work it is about to run -- and pulls a
-    /// half-the-lane batch capped at [`STEAL_BATCH_CAP`].
+    /// half-the-lane batch capped at `STEAL_BATCH_CAP`.
     ///
     /// The popped pids are the *candidates* only: the actual transfer is the
     /// request/handoff exchange (only the victim can lawfully remove the records
@@ -366,7 +366,7 @@ impl StealState {
     /// inspects THIS scheduler's own queue (`stealers[home]`) for an over-full
     /// condition and, when found, picks the LEAST-loaded sibling as the push
     /// target. It fires only when `own_depth - shortest_sibling_depth` exceeds
-    /// [`PUSH_IMBALANCE_WATERMARK`] -- a persistent imbalance steal-on-idle did not
+    /// `PUSH_IMBALANCE_WATERMARK` -- a persistent imbalance steal-on-idle did not
     /// correct (because no sibling ever idled to steal).
     ///
     /// The candidates are drawn from this scheduler's LOWER-priority lane first
