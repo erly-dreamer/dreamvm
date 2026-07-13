@@ -102,9 +102,9 @@ use crate::live_set::SharedLiveSet;
 use crate::name_registry::SharedNameRegistry;
 use crate::pid_gen::PidGenerator;
 use crate::process::{
-    ExitStatusReason, FiberPark, MsgToken, PendingIntrospect, Process, ProcessPriority,
-    ProcessStatus, SeqTraceToken, SpawnDefaultsStore, SpawnIntent, SpawnOpts, TrapFuture,
-    process_status_atom_name,
+    ExitStatusReason, FiberCallTarget, FiberPark, MsgToken, PendingIntrospect, Process,
+    ProcessPriority, ProcessStatus, SeqTraceToken, SpawnDefaultsStore, SpawnIntent, SpawnOpts,
+    TrapFuture, process_status_atom_name,
 };
 use crate::signal_queue::Signal;
 use crate::signals::{ExitReason, MonitorRef, SignalDispatch};
@@ -443,10 +443,21 @@ fn detach_remote_msg(msg: &Term) -> Term {
 fn pending_gen_call_matches(
     send: &PendingDistSend,
     caller: &ErlPid,
-    server: &ErlPid,
+    server: &FiberCallTarget,
     reply_ref: &ErlRef,
 ) -> bool {
-    if send.from != *caller || !matches!(&send.target, DistSendTarget::Pid(pid) if pid == server) {
+    let target_matches = match (&send.target, server) {
+        (DistSendTarget::Pid(pid), FiberCallTarget::Pid(server)) => pid == server,
+        (
+            DistSendTarget::RegName { name, node },
+            FiberCallTarget::RemoteName {
+                name: server_name,
+                node: server_node,
+            },
+        ) => name == server_name && node == server_node,
+        _ => false,
+    };
+    if send.from != *caller || !target_matches {
         return false;
     }
     let ReprView::Tuple(envelope) = send.msg.view() else {
@@ -581,12 +592,9 @@ impl PendingDistSend {
 
 /// One pending outbound `DOP_DEMONITOR_P` to a remote peer.
 ///
-/// Produced by `erlang:demonitor/1,2` when the monitor's target pid lives
-/// on a remote node. The BIF only sees `&mut ProcessTable`, so it parks
-/// the demonitor intent here; the daemon drains the queue and calls
-/// `DreamNode::send_demonitor_p(target_node, &watcher, &target, ref_)`
-/// which both emits the wire frame and removes the local-origin entry
-/// from the connection's `local_monitors` table.
+/// Produced when a remote process monitor is cancelled. The daemon drains the
+/// queue, emits `DOP_DEMONITOR_P`, and removes the corresponding local-origin
+/// entry from the connection's monitor table.
 ///
 /// Mirrors the `PendingDistMonitor` queue that the setup half uses.
 #[derive(Debug, Clone)]
@@ -599,6 +607,9 @@ pub struct PendingDistDemonitor {
     pub target: ErlPid,
     /// The monitor reference being cancelled.
     pub ref_: ErlRef,
+    /// The registered name to put on the wire for a remote name monitor.
+    /// `None` denotes an ordinary pid monitor.
+    pub watched_name: Option<erly_symbols::Atom>,
 }
 
 impl PendingDistDemonitor {
@@ -615,6 +626,7 @@ impl PendingDistDemonitor {
             watcher: _watcher,
             target: _target,
             ref_: _ref_,
+            watched_name: _watched_name,
         } = self;
         std::iter::empty()
     }
@@ -2216,12 +2228,21 @@ impl ProcessTable {
     pub fn cancel_pending_dist_gen_call(
         &mut self,
         caller: &ErlPid,
-        server: &ErlPid,
+        server: &FiberCallTarget,
         reply_ref: &ErlRef,
     ) -> bool {
         let before = self.pending_dist_monitors.len();
         self.pending_dist_monitors.retain(|monitor| {
-            !(monitor.watcher == *caller && monitor.target == *server && monitor.ref_ == *reply_ref)
+            let target_matches = match server {
+                FiberCallTarget::Pid(pid) => {
+                    monitor.target == *pid && monitor.watched_name.is_none()
+                }
+                FiberCallTarget::RemoteName { name, node } => {
+                    monitor.target.node() == node.atom()
+                        && monitor.watched_name.as_ref() == Some(name.atom())
+                }
+            };
+            !(monitor.watcher == *caller && target_matches && monitor.ref_ == *reply_ref)
         });
         let removed = self.pending_dist_monitors.len() != before;
         if removed {
@@ -5057,6 +5078,7 @@ impl ProcessTable {
                                 watcher: observer.clone(),
                                 target: mon_target.clone(),
                                 ref_: erl_ref.clone(),
+                                watched_name: None,
                             });
                         }
                         self.demonitor(&observer, &mon_target, &MonitorRef(erl_ref), true);
@@ -5627,6 +5649,7 @@ impl ProcessTable {
             // Clear any demonitor-class alias mark alongside the monitor (the
             // alias itself is removed by the demonitor BIF's `remove_alias`).
             r.alias_monitors_out.remove(monitor_ref);
+            r.name_monitors_out.remove(monitor_ref);
             removed
         };
         if flush {
@@ -5704,8 +5727,9 @@ impl ProcessTable {
             self.pending_dist_demonitors.push(PendingDistDemonitor {
                 target_node: server.node().as_str().to_owned(),
                 watcher: pid.clone(),
-                target: server,
+                target: server.monitor_pid(),
                 ref_: reply_ref,
+                watched_name: server.watched_name().cloned(),
             });
         }
 
@@ -12023,6 +12047,7 @@ mod tests {
             watcher: pid(8),
             target: pid(9),
             ref_: make_ref(2),
+            watched_name: None,
         });
         t.pending_dist_monitors.push(PendingDistMonitor {
             target_node: "n@h".to_string(),

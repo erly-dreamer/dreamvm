@@ -3884,6 +3884,7 @@ pub fn cleanup_mailbox_await(
                 watcher: caller.clone(),
                 target: target.clone(),
                 ref_: monitor.clone(),
+                watched_name: None,
             });
     } else {
         table.try_route_cross_sched(CrossSchedSignal::Demonitor {
@@ -4244,9 +4245,15 @@ pub fn demonitor_impl(
     let mref = MonitorRef(erl_ref.clone());
 
     // Find the target pid from the caller's monitors_out.
-    let target_erl = table.get(&caller_erl).and_then(|p| {
-        p.rare_opt()
-            .and_then(|r| r.monitors_out.get(&erl_ref).cloned())
+    let (target_erl, watched_name) = table.get(&caller_erl).map_or((None, None), |p| {
+        p.rare_opt().map_or((None, None), |r| {
+            (
+                r.monitors_out.get(&erl_ref).cloned(),
+                r.name_monitors_out
+                    .get(&erl_ref)
+                    .map(|(name, _node)| name.atom().clone()),
+            )
+        })
     });
 
     let was_active = if let Some(tgt) = target_erl {
@@ -4266,6 +4273,7 @@ pub fn demonitor_impl(
                     watcher: caller_erl.clone(),
                     target: tgt.clone(),
                     ref_: erl_ref.clone(),
+                    watched_name,
                 });
         } else {
             // Cross-scheduler demonitor (multi-scheduler K-A cluster sweep): a
@@ -8157,6 +8165,7 @@ fn bif_spawn_request_abandon_1(
                         watcher: caller_erl.clone(),
                         target: tgt.clone(),
                         ref_: req_ref.clone(),
+                        watched_name: None,
                     });
             }
             let mref = MonitorRef(req_ref.clone());
@@ -12484,6 +12493,29 @@ mod tests {
             caller_proc.inbox.message_len(),
             0,
             "a remote name monitor must not deliver an immediate DOWN"
+        );
+        let _ = caller_proc;
+
+        demonitor_impl(
+            &caller,
+            Term::reference(Ref::new(ref_id.clone())),
+            true,
+            false,
+            &mut pt,
+        )
+        .expect("demonitoring a remote registered name succeeds");
+        let pending = pt.take_pending_dist_demonitors();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            pending[0].watched_name.as_ref().map(|name| name.as_str()),
+            Some("some_server"),
+            "DOP_DEMONITOR_P must use the same name target as DOP_MONITOR_P"
+        );
+        assert!(
+            pt.get(&caller_erl)
+                .and_then(|process| process.rare_opt())
+                .is_none_or(|rare| !rare.name_monitors_out.contains_key(&ref_id)),
+            "demonitor must clear name-monitor side-channel state"
         );
     }
 

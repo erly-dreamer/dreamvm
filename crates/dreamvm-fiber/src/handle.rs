@@ -86,10 +86,10 @@ impl std::error::Error for RecvTimeout {}
 /// surface.
 ///
 /// [`Fiber::send`] accepts local and remote pids, locally registered names, and
-/// `{name, node}` destinations. [`Fiber::call`] also accepts a local
-/// `{name, node}`; a remote registered-name call needs distribution-monitor
-/// support that the fiber call state does not carry yet. `global` and `via`
-/// destinations need a callback into BEAM to run their resolver contracts.
+/// `{name, node}` destinations. [`Fiber::call`] accepts the same process
+/// destinations; a native-only runtime reports remote destinations as
+/// unroutable because it has no distribution driver. `global` and `via` need a
+/// callback into BEAM to run their resolver contracts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnroutableDest;
 
@@ -345,8 +345,9 @@ impl<'y> Fiber<'y> {
     /// deadline arm is [`CallError::Timeout`]. For a remote pid, `noconnection`
     /// and the remote exit reason are preserved in `ServerDown`. A local
     /// `{name, node}` resolves through the same registry as a bare local name.
-    /// Remote registered-name calls return [`CallError::Unroutable`] until the
-    /// parked call state can track a name-target distribution monitor.
+    /// Remote registered-name calls use a name-target distribution monitor.
+    /// A native-only runtime returns [`CallError::Unroutable`] because it has no
+    /// distribution driver.
     ///
     /// # Cancellation
     ///
@@ -370,7 +371,7 @@ impl<'y> Fiber<'y> {
     }
 
     /// The raw gen_call: wire out to `server` (a pid, registered-name atom, or
-    /// local `{Name, Node}` term) and park for the reply term (the
+    /// `{Name, Node}` term) and park for the reply term (the
     /// `{Mref, Reply}` unwrap already done scheduler-side). Shared by
     /// [`call`](Self::call) (which decodes it) and [`pg_monitor`](Self::pg_monitor)
     /// (which inspects the `{Ref, [Pids]}` snapshot). `server`/`req` are already
@@ -390,9 +391,10 @@ impl<'y> Fiber<'y> {
         match channel::take_resume() {
             Resume::Message(reply) => Ok(reply),
             Resume::CallFailed(reason) => Err(CallError::ServerDown(OffHeapTerm::detach(&reason))),
+            Resume::CallUnroutable => Err(CallError::Unroutable(UnroutableDest)),
             Resume::TimedOut => Err(CallError::Timeout),
             other => unreachable!(
-                "call resumed with {other:?}, expected Message | CallFailed | TimedOut"
+                "call resumed with {other:?}, expected Message | CallFailed | CallUnroutable | TimedOut"
             ),
         }
     }
@@ -516,14 +518,11 @@ impl<'y> Fiber<'y> {
         }
     }
 
-    fn call_dest_to_term(&mut self, dest: Dest) -> Result<Term, UnroutableDest> {
+    fn call_dest_to_term(&self, dest: Dest) -> Result<Term, UnroutableDest> {
         match dest {
             Dest::Pid(pid) => Ok(Term::pid(DreamPid::new(pid))),
             Dest::Name(name) => Ok(Term::atom(name)),
-            Dest::NameOnNode(name, node) if &node == self.self_pid().node() => {
-                Ok(Term::tuple2(Term::atom(name), Term::atom(node)))
-            }
-            Dest::NameOnNode(..) => Err(UnroutableDest),
+            Dest::NameOnNode(name, node) => Ok(Term::tuple2(Term::atom(name), Term::atom(node))),
             Dest::Global(_) | Dest::Via(..) => Err(UnroutableDest),
         }
     }

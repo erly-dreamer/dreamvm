@@ -151,11 +151,58 @@ fn invalid_get_state_reply(message: &Term) -> Term {
 }
 
 // ---------------------------------------------------------------------------
-// FiberPark -- what a suspended fiber (v0.8 D3) waits on across trap polls
+// FiberPark -- what a suspended fiber waits on across trap polls
 // ---------------------------------------------------------------------------
 
+/// The server identity retained while a fiber waits for a gen_call reply.
+///
+/// Local registered names are resolved to [`Pid`] before parking. A remote
+/// registered name cannot be resolved locally: the name itself must remain the
+/// target of `DOP_MONITOR_P`, `REG_SEND`, and any later `DOP_DEMONITOR_P`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FiberCallTarget {
+    /// A concrete local or remote pid.
+    Pid(ErlPid),
+    /// A registered name on a remote node.
+    RemoteName {
+        /// The registered process name.
+        name: AtomIndex,
+        /// The remote node name.
+        node: AtomIndex,
+    },
+}
+
+impl FiberCallTarget {
+    /// The node that owns the target.
+    pub fn node(&self) -> &erly_symbols::Atom {
+        match self {
+            Self::Pid(pid) => pid.node(),
+            Self::RemoteName { node, .. } => node.atom(),
+        }
+    }
+
+    /// The pid-shaped key used by process-local monitor bookkeeping.
+    ///
+    /// Distributed name monitors are keyed by ref; the placeholder's node is
+    /// sufficient for local cleanup and matches the canonical monitor BIF path.
+    pub fn monitor_pid(&self) -> ErlPid {
+        match self {
+            Self::Pid(pid) => pid.clone(),
+            Self::RemoteName { node, .. } => ErlPid::new(node.atom().clone(), 0, 0, 0),
+        }
+    }
+
+    /// The registered name to place on distribution monitor frames.
+    pub fn watched_name(&self) -> Option<&erly_symbols::Atom> {
+        match self {
+            Self::Pid(_) => None,
+            Self::RemoteName { name, .. } => Some(name.atom()),
+        }
+    }
+}
+
 /// The wake condition a suspended fiber is parked on, stored on
-/// [`Process::fiber_park`] (v0.8 D3).
+/// [`Process::fiber_park`].
 ///
 /// A fiber IS a `Process` whose entire execution is one `FiberFuture` in
 /// `pending_trap`; it resumes by RE-POLLING that future, not by running
@@ -180,11 +227,11 @@ pub enum FiberPark {
         deadline_ms: Option<u64>,
     },
     /// `recv_refs`: the watched-ref await. The scan state (refs, watermark,
-    /// deadline, timer ref) lives on [`Process::mailbox_await`], reusing the A5
-    /// machinery ([`Process::resolve_mailbox_await`]); this variant is the
-    /// marker that routes the poll wrap there.
+    /// deadline, timer ref) lives on [`Process::mailbox_await`], reusing the
+    /// selective reference scan in [`Process::resolve_mailbox_await`]; this
+    /// variant routes the scheduler there.
     RecvRefs,
-    /// `call`: the gen_call reply await (v0.8 D3 effect surface). Like
+    /// `call`: the gen_call reply await. Like
     /// [`RecvRefs`](Self::RecvRefs) the scan state lives on
     /// [`Process::mailbox_await`] (the poller armed it on `[reply_ref]` at
     /// wire-out), but the poll wrap interprets the matched term as a gen_call
@@ -196,17 +243,17 @@ pub enum FiberPark {
         /// The gen_call correlation ref: the reply tag and the monitor `DOWN`
         /// ref (equal in the local-infinity plain-ref From).
         reply_ref: ErlRef,
-        /// The monitored server, so the poll wrap can demonitor (with flush)
-        /// once the reply lands -- OTP `gen:call`'s post-reply cleanup, without
-        /// which a long-lived calling fiber would leak a monitor per call.
-        server: ErlPid,
+        /// The monitored server, retained without resolving a remote
+        /// registered name to a fabricated pid so cleanup uses the same target
+        /// as monitor setup.
+        server: FiberCallTarget,
     },
     /// An effect that resolved scheduler-side while the fiber parked one slot:
     /// resume on the next poll with the carried outcome (`self_pid`, a
     /// completed `send`, or a `call` that could not even monitor its server).
     Deliver(FiberDeliver),
     /// `multi_call`: the poller's scatter/gather accumulator. The scatter wired
-    /// out one gen_call per server (arming the A5 await on every `pending` ref);
+    /// out one gen_call per server and armed the reference wait for each one;
     /// each poll drains one more matched reply / `DOWN` off that await into
     /// `replies` / `failed`, re-arming on the shrinking `pending` set, until it
     /// is empty (or the shared deadline fires -- the remaining `pending` then all
@@ -229,7 +276,7 @@ pub enum FiberPark {
 
 /// The resolved outcome of a non-await fiber effect, carried by
 /// [`FiberPark::Deliver`] across the one-slot park the ambient-channel effect
-/// route costs. The scheduler's fiber poll wrap maps each arm to the matching
+/// route costs. The scheduler maps each arm to the matching
 /// `dreamvm_fiber::Resume` when it resumes the coroutine.
 #[derive(Debug)]
 pub enum FiberDeliver {
@@ -240,6 +287,9 @@ pub enum FiberDeliver {
     /// A `call`'s server was not a monitorable local process
     /// (`Resume::CallFailed(noproc)`).
     CallNoProc,
+    /// A `call` names a remote destination but this runtime cannot route it
+    /// (`Resume::CallUnroutable`).
+    CallUnroutable,
 }
 
 // ---------------------------------------------------------------------------

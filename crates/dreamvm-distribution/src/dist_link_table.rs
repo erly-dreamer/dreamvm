@@ -210,8 +210,7 @@ impl DistMonitorTable {
 /// The directional mirror of [`DistMonitorTable`]: that table records monitors
 /// a *remote* watcher placed on a *local* process (driving the reverse
 /// `DOP_MONITOR_P_EXIT` on local exit); this one records monitors a *local*
-/// watcher placed on a *remote* process across this connection. Entries are
-/// `(ref, local_watcher, remote_target)`.
+/// watcher placed on a *remote* process across this connection.
 ///
 /// # Why a second table
 ///
@@ -235,8 +234,17 @@ impl DistMonitorTable {
 /// (`erts_proc_sig_send_monitor_down` with reason `am_noconnection`).
 #[derive(Debug, Default)]
 pub struct DistLocalMonitorTable {
-    /// Each entry is `(monitor_ref, local_watcher_pid, remote_target_pid)`.
-    monitors: Vec<(ErlRef, ErlPid, ErlPid)>,
+    monitors: Vec<LocalMonitorEntry>,
+}
+
+#[derive(Debug)]
+struct LocalMonitorEntry {
+    ref_: ErlRef,
+    watcher: ErlPid,
+    /// The exact pid-or-name target used by MONITOR_P and DEMONITOR_P.
+    wire_target: MonitorTarget,
+    /// The pid-shaped object used by the existing local nodedown signal path.
+    down_pid: ErlPid,
 }
 
 impl DistLocalMonitorTable {
@@ -247,17 +255,38 @@ impl DistLocalMonitorTable {
 
     /// Record that local `watcher_pid` monitors remote `target_pid` under `ref_`.
     pub fn insert(&mut self, ref_: ErlRef, watcher_pid: ErlPid, target_pid: ErlPid) {
-        self.monitors.push((ref_, watcher_pid, target_pid));
+        self.monitors.push(LocalMonitorEntry {
+            ref_,
+            watcher: watcher_pid,
+            wire_target: MonitorTarget::Pid(target_pid.clone()),
+            down_pid: target_pid,
+        });
+    }
+
+    /// Record a remote registered-name monitor without losing its wire target.
+    pub fn insert_named(
+        &mut self,
+        ref_: ErlRef,
+        watcher_pid: ErlPid,
+        placeholder_pid: ErlPid,
+        watched_name: erly_symbols::Atom,
+    ) {
+        self.monitors.push(LocalMonitorEntry {
+            ref_,
+            watcher: watcher_pid,
+            wire_target: MonitorTarget::Name(watched_name),
+            down_pid: placeholder_pid,
+        });
     }
 
     /// Remove a monitor by reference (e.g. on local `demonitor/1`).
     pub fn remove(&mut self, ref_: &ErlRef) {
-        self.monitors.retain(|(r, _, _)| r != ref_);
+        self.monitors.retain(|entry| &entry.ref_ != ref_);
     }
 
     /// Whether the table holds a monitor under `ref_`.
     pub fn contains(&self, ref_: &ErlRef) -> bool {
-        self.monitors.iter().any(|(r, _, _)| r == ref_)
+        self.monitors.iter().any(|entry| &entry.ref_ == ref_)
     }
 
     /// The local `DOWN` notifications to deliver when this connection drops.
@@ -269,13 +298,19 @@ impl DistLocalMonitorTable {
     pub fn downs_on_nodedown(&self) -> Vec<(ErlPid, ErlRef, ErlPid)> {
         self.monitors
             .iter()
-            .map(|(ref_, watcher, target)| (watcher.clone(), ref_.clone(), target.clone()))
+            .map(|entry| {
+                (
+                    entry.watcher.clone(),
+                    entry.ref_.clone(),
+                    entry.down_pid.clone(),
+                )
+            })
             .collect()
     }
 
     /// Drain all entries where the watcher is `watcher_pid`.
     ///
-    /// Returns the drained `(ref, remote_target)` pairs. Used when the local
+    /// Returns the drained `(ref, wire_target)` pairs. Used when the local
     /// watcher exits: DREAM must send `DOP_DEMONITOR_P` to the remote peer for
     /// each outstanding monitor, so the peer can clean up the monitored process's
     /// `monitors_in` entry rather than holding a stale monitor forever.
@@ -285,11 +320,11 @@ impl DistLocalMonitorTable {
     /// `erl_proc_sig_queue.c::erts_proc_exit_handle_monitor`: when the watcher
     /// (origin) exits, OTP walks the origin monitor set and, for each remote
     /// target, calls `erts_dsig_send_demonitor` (which emits `DOP_DEMONITOR_P`).
-    pub fn drain_by_watcher(&mut self, watcher_pid: &ErlPid) -> Vec<(ErlRef, ErlPid)> {
+    pub fn drain_by_watcher(&mut self, watcher_pid: &ErlPid) -> Vec<(ErlRef, MonitorTarget)> {
         let mut drained = Vec::new();
-        self.monitors.retain(|(ref_, watcher, target)| {
-            if watcher == watcher_pid {
-                drained.push((ref_.clone(), target.clone()));
+        self.monitors.retain(|entry| {
+            if &entry.watcher == watcher_pid {
+                drained.push((entry.ref_.clone(), entry.wire_target.clone()));
                 false
             } else {
                 true
@@ -503,8 +538,16 @@ mod tests {
         // Drain watcher1's two monitors.
         let drained = t.drain_by_watcher(&watcher1);
         assert_eq!(drained.len(), 2, "both watcher1 monitors must be drained");
-        assert!(drained.iter().any(|(r, t)| r == &ref1 && t == &target1));
-        assert!(drained.iter().any(|(r, t)| r == &ref2 && t == &target2));
+        assert!(
+            drained
+                .iter()
+                .any(|(r, t)| r == &ref1 && t == &MonitorTarget::Pid(target1.clone()))
+        );
+        assert!(
+            drained
+                .iter()
+                .any(|(r, t)| r == &ref2 && t == &MonitorTarget::Pid(target2.clone()))
+        );
 
         // watcher2's entry must survive.
         assert_eq!(t.len(), 1, "only watcher2's monitor remains");
@@ -512,6 +555,23 @@ mod tests {
             t.contains(&ref3),
             "watcher2's ref must still be in the table"
         );
+    }
+
+    #[test]
+    fn drain_by_watcher_preserves_a_registered_name_wire_target() {
+        let mut table = DistLocalMonitorTable::new();
+        let watcher = pid("dream@host", 1);
+        let placeholder = pid("otp@host", 0);
+        let ref_ = mref(1);
+        let name: ErlAtom = "worker".parse().unwrap();
+
+        table.insert_named(ref_.clone(), watcher.clone(), placeholder, name.clone());
+
+        assert_eq!(
+            table.drain_by_watcher(&watcher),
+            vec![(ref_, MonitorTarget::Name(name))]
+        );
+        assert!(table.is_empty());
     }
 
     /// `drain_by_watcher` on a watcher with no entries returns an empty vec

@@ -40,6 +40,9 @@ pub enum Resume {
     /// (`noproc`) or died mid-call (a `DOWN` reason). The verb maps this to
     /// `CallError`.
     CallFailed(Term),
+    /// The runtime does not provide the routing mechanism required by the call
+    /// destination (for example, a remote name in a native-only process kernel).
+    CallUnroutable,
     /// A `multi_call` scatter/gather finished: the poller accumulated every
     /// reply and failure over the shared deadline (`gen_server:multi_call`
     /// shape). `replies` carries each answering server + its bare reply term

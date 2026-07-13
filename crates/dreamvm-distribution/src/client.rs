@@ -1028,8 +1028,17 @@ impl PeerConnection {
             })
             .await?;
         // Record after successful send so a send failure leaves no stale entry.
-        self.local_monitors
-            .insert(ref_, watcher.clone(), target.clone());
+        match watched_name {
+            Some(name) => self.local_monitors.insert_named(
+                ref_,
+                watcher.clone(),
+                target.clone(),
+                name.clone(),
+            ),
+            None => self
+                .local_monitors
+                .insert(ref_, watcher.clone(), target.clone()),
+        }
         Ok(())
     }
 
@@ -1057,11 +1066,28 @@ impl PeerConnection {
         ref_: &ErlRef,
         local_id: Option<&LocalNodeIdentity>,
     ) -> Result<(), DistError> {
+        self.send_demonitor_p_named(watcher, target, ref_, None, local_id)
+            .await
+    }
+
+    /// Send `DOP_DEMONITOR_P`, preserving a registered-name monitor target.
+    pub async fn send_demonitor_p_named(
+        &mut self,
+        watcher: &ErlPid,
+        target: &ErlPid,
+        ref_: &ErlRef,
+        watched_name: Option<&Atom>,
+        local_id: Option<&LocalNodeIdentity>,
+    ) -> Result<(), DistError> {
         let wire_watcher = resolve_local_pid(watcher.clone(), local_id);
+        let wire_target = match watched_name {
+            Some(name) => MonitorTarget::Name(name.clone()),
+            None => MonitorTarget::Pid(target.clone()),
+        };
         self.conn
             .send(DistMessage::DemonitorP {
                 from: wire_watcher,
-                to: MonitorTarget::Pid(target.clone()),
+                to: wire_target,
                 ref_: ref_.clone(),
             })
             .await?;

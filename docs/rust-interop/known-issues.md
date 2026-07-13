@@ -95,22 +95,18 @@ Evidence: `dreamvm-host-runtime::hibernate` documents the missing action.
 Owner: `erly-genserver-core`, tracked in the
 [interop backlog](../process/backlog.md#1-the-interop-buildout).
 
-### Some fiber destination contracts need runtime support
+### `global` and `via` fiber destinations need callback support
 
-Fiber sends use the process table's canonical route for concrete pids, local
-names, and `{Name, Node}`. That route resolves a local tuple through the node
-registry and queues a remote tuple as a distribution `REG_SEND`. Fiber calls
-support concrete local or remote pids, local names, and local `{Name, Node}`.
+Fiber sends and calls use the process table's canonical route for concrete
+pids, local names, and `{Name, Node}`. A local tuple resolves through the node
+registry. A remote tuple uses a name-target distribution monitor and `REG_SEND`;
+cancellation and cleanup preserve the name on `DEMONITOR_P`.
 
-A remote `{Name, Node}` call needs a name-target distribution monitor plus
-target-aware cancellation and cleanup. The parked fiber call currently stores
-only a concrete pid, so treating this as ordinary pid resolution would lose
-required semantics. `global` and `via` have a different dependency: their
-documented resolver callbacks must run inside BEAM, and fibers cannot initiate
-and resume from such a callback yet. Both gaps must reuse those canonical
-contracts rather than add a Rust-only resolver.
+`global` and `via` still need their documented resolver callbacks to run inside
+BEAM. Fibers cannot initiate and resume from such a callback yet. This should
+reuse the BEAM contract rather than add a Rust-only resolver.
 
-Owner: fiber call state and callback-to-BEAM effects in the
+Owner: callback-to-BEAM effects in the
 [interop backlog](../process/backlog.md#1-the-interop-buildout).
 
 ### The process-home effect surfaces are incomplete

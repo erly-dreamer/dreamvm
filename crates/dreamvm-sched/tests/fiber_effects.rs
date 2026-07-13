@@ -83,6 +83,23 @@ fn build(label: &str) -> FiberBuild {
     }
 }
 
+struct DistributedVmGuard;
+
+impl DistributedVmGuard {
+    fn install(sched: &Scheduler, peer: &str) -> Self {
+        dreamvm_bif_erlang::vm_registries::set_current_vm(sched.vm_registries());
+        dreamvm_bif_erlang::lifecycle::seed_node_alive(&sched.vm_registries(), true);
+        dreamvm_bif_erlang::lifecycle::update_node_pool(vec![(peer.to_owned(), 1)], Vec::new());
+        Self
+    }
+}
+
+impl Drop for DistributedVmGuard {
+    fn drop(&mut self) {
+        dreamvm_bif_erlang::vm_registries::clear_current_vm();
+    }
+}
+
 /// Run `sched` up to `slots` times, returning the exit `(reason, value)` when
 /// `pid` exits (sleeping on a drained run queue so the parked fiber's trap keeps
 /// getting polled).
@@ -326,8 +343,83 @@ fn fiber_remote_registered_send_uses_the_distribution_queue() {
 }
 
 #[test]
-fn fiber_remote_registered_call_is_rejected_before_wire_out() {
+fn fiber_remote_registered_call_uses_name_monitor_and_reg_send() {
     let (mut sched, sibling_mod) = build_fiber_sched();
+    let _distributed = DistributedVmGuard::install(&sched, "peer@host");
+    let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
+    let service = erly_symbols::Atom::known("worker");
+    let remote_node = erly_symbols::Atom::known("peer@host");
+    let destination = (service.clone(), remote_node.clone());
+
+    let fiber_pid = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("remote-registered-call"), move |fib| {
+            let pong = fib
+                .call(destination, Ping { seq: 7 }, Deadline::infinity())
+                .expect("a remote registered name is a routable call target");
+            assert_eq!(pong, Pong { seq: 7 });
+            Ok(normal_result_term())
+        })
+        .expect("stack alloc"),
+    );
+
+    for _ in 0..20_000 {
+        let _ = sched.run_one();
+        if !sched.process_table().pending_dist_monitors.is_empty()
+            && !sched.process_table().pending_dist_sends.is_empty()
+        {
+            break;
+        }
+    }
+
+    let monitor = sched
+        .process_table_mut()
+        .take_pending_dist_monitors()
+        .pop()
+        .expect("the name-target monitor is queued");
+    assert_eq!(monitor.target_node, remote_node.as_str());
+    assert_eq!(
+        monitor.watched_name.as_ref().map(|name| name.as_str()),
+        Some(service.as_str())
+    );
+
+    let send = sched
+        .process_table_mut()
+        .take_pending_dist_sends()
+        .pop()
+        .expect("the registered-name request is queued");
+    assert!(matches!(
+        &send.target,
+        DistSendTarget::RegName { name, node }
+            if name.atom() == &service && node.atom() == &remote_node
+    ));
+
+    let reply = Term::tuple2(
+        Term::reference(dreamvm_term::Ref::new(monitor.ref_.clone())),
+        dreamvm_nif::encode_owned_to_term(Pong { seq: 7 }),
+    );
+    assert!(sched.process_table_mut().deliver_routed(&fiber_pid, reply));
+
+    let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
+        .expect("the registered-name call resumes on its reply");
+    assert_eq!(reason, ExitReason::Normal);
+    let demonitors = sched.process_table_mut().take_pending_dist_demonitors();
+    assert_eq!(demonitors.len(), 1, "reply cleanup queues DEMONITOR_P");
+    assert_eq!(demonitors[0].ref_, monitor.ref_);
+    assert_eq!(
+        demonitors[0]
+            .watched_name
+            .as_ref()
+            .map(|name| name.as_str()),
+        Some(service.as_str()),
+        "DEMONITOR_P must keep the registered name as its wire target"
+    );
+}
+
+#[test]
+fn fiber_remote_registered_call_timeout_cancels_both_unflushed_halves() {
+    let (mut sched, sibling_mod) = build_fiber_sched();
+    let _distributed = DistributedVmGuard::install(&sched, "peer@host");
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
     let destination = (
         erly_symbols::Atom::known("worker"),
@@ -336,10 +428,10 @@ fn fiber_remote_registered_call_is_rejected_before_wire_out() {
 
     let fiber_pid = spawn_fiber(
         &mut sched,
-        FiberFuture::from_body(build("remote-registered-call"), move |fib| {
+        FiberFuture::from_body(build("remote-registered-timeout"), move |fib| {
             assert!(matches!(
-                fib.call(destination, Ping { seq: 7 }, Deadline::infinity()),
-                Err(CallError::Unroutable(_))
+                fib.call(destination, Ping { seq: 8 }, Deadline::ms(0)),
+                Err(CallError::Timeout)
             ));
             Ok(normal_result_term())
         })
@@ -347,10 +439,61 @@ fn fiber_remote_registered_call_is_rejected_before_wire_out() {
     );
 
     let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
-        .expect("the unsupported call returns without parking");
+        .expect("the zero-deadline registered-name call must time out");
     assert_eq!(reason, ExitReason::Normal);
     assert!(sched.process_table().pending_dist_monitors.is_empty());
     assert!(sched.process_table().pending_dist_sends.is_empty());
+    assert!(sched.process_table().pending_dist_demonitors.is_empty());
+}
+
+#[test]
+fn fiber_remote_registered_call_matches_name_target_down() {
+    let (mut sched, sibling_mod) = build_fiber_sched();
+    let _distributed = DistributedVmGuard::install(&sched, "peer@host");
+    let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
+    let service = erly_symbols::Atom::known("worker");
+    let remote_node = erly_symbols::Atom::known("peer@host");
+    let destination = (service.clone(), remote_node.clone());
+
+    let fiber_pid = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("remote-registered-down"), move |fib| {
+            match fib.call(destination, Ping { seq: 9 }, Deadline::infinity()) {
+                Err(CallError::ServerDown(reason)) => assert!(
+                    matches!(reason.as_term().view(), ReprView::Atom(atom) if atom.atom().as_str() == "noconnection")
+                ),
+                other => panic!("expected noconnection ServerDown, got {other:?}"),
+            }
+            Ok(normal_result_term())
+        })
+        .expect("stack alloc"),
+    );
+
+    for _ in 0..20_000 {
+        let _ = sched.run_one();
+        if !sched.process_table().pending_dist_monitors.is_empty() {
+            break;
+        }
+    }
+    let monitor = sched
+        .process_table_mut()
+        .take_pending_dist_monitors()
+        .pop()
+        .expect("remote name monitor queued");
+    let _request = sched.process_table_mut().take_pending_dist_sends();
+    let down = Term::tuple(vec![
+        atom_b(b"DOWN"),
+        Term::reference(dreamvm_term::Ref::new(monitor.ref_)),
+        atom_b(b"process"),
+        Term::tuple2(Term::atom(service), Term::atom(remote_node)),
+        atom_b(b"noconnection"),
+    ]);
+    assert!(sched.process_table_mut().deliver_routed(&fiber_pid, down));
+
+    let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
+        .expect("the name-target DOWN must resume the fiber");
+    assert_eq!(reason, ExitReason::Normal);
+    assert!(sched.process_table().pending_dist_demonitors.is_empty());
 }
 
 #[test]

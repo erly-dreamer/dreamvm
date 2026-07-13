@@ -868,6 +868,10 @@ impl ProcessKernel {
         request: Term,
         deadline_ms: Option<u64>,
     ) -> NativeFiberPark {
+        if self.fiber_dest_is_remote(&server) {
+            self.fibers.get_mut(caller).expect("fiber exists").resume = Resume::CallUnroutable;
+            return NativeFiberPark::Ready;
+        }
         let Some(server) = self.resolve_fiber_dest(&server) else {
             self.fibers.get_mut(caller).expect("fiber exists").resume =
                 Resume::CallFailed(atom_term("noproc"));
@@ -947,6 +951,16 @@ impl ProcessKernel {
                 }
             }
             _ => None,
+        }
+    }
+
+    fn fiber_dest_is_remote(&self, destination: &Term) -> bool {
+        match destination.view() {
+            ReprView::Pid(pid) => pid.inner().node() != self.table.local_node(),
+            ReprView::Tuple(fields) if fields.len() == 2 => {
+                matches!(fields[1].view(), ReprView::Atom(node) if node.atom() != self.table.local_node())
+            }
+            _ => false,
         }
     }
 
@@ -1068,6 +1082,18 @@ mod tests {
         );
 
         assert_eq!(kernel.resolve_fiber_dest(&destination), Some(pid));
+    }
+
+    #[test]
+    fn remote_name_on_node_is_unroutable_in_the_native_process_kernel() {
+        let kernel = ProcessKernel::new();
+        let destination = Term::tuple2(
+            Term::atom(erly_symbols::Atom::known("worker")),
+            Term::atom(erly_symbols::Atom::known("peer@host")),
+        );
+
+        assert!(kernel.fiber_dest_is_remote(&destination));
+        assert_eq!(kernel.resolve_fiber_dest(&destination), None);
     }
 }
 

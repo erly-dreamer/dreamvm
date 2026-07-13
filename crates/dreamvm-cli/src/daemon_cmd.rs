@@ -10239,11 +10239,12 @@ async fn flush_pending_dist_demonitors(node: &mut DreamNode, scheduler: &mut Sch
     }
     for entry in pending {
         match node
-            .send_demonitor_p(
+            .send_demonitor_p_named(
                 &entry.target_node,
                 &entry.watcher,
                 &entry.target,
                 &entry.ref_,
+                entry.watched_name.as_ref(),
             )
             .await
         {

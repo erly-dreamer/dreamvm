@@ -15,9 +15,10 @@ use dreamvm_node_substrate::{HostMonitorTarget, HostOp, SendDest, SpawnReplyResp
 use dreamvm_port::PortMessage;
 use dreamvm_process::signal_queue::{Signal, down_message};
 use dreamvm_process::{
-    DistSendTarget, ExitReason, FiberDeliver, FiberPark, MailboxAwaitResolution, MailboxAwaitState,
-    MonitorRef, MsgToken, PendingDistDemonitor, PendingDistMonitor, PendingDistSend,
-    PendingDistSpawnReply, ProcessStatus, RegName, SeqTraceToken, SignalDispatch, SpawnOpts,
+    DistSendTarget, ExitReason, FiberCallTarget, FiberDeliver, FiberPark, MailboxAwaitResolution,
+    MailboxAwaitState, MonitorRef, MsgToken, PendingDistDemonitor, PendingDistMonitor,
+    PendingDistSend, PendingDistSpawnReply, ProcessStatus, RegName, SeqTraceToken, SignalDispatch,
+    SpawnOpts,
 };
 use dreamvm_resources::cross_sched::CrossSchedSignal;
 use dreamvm_resources::{DistEvent, socket_delivery};
@@ -3471,6 +3472,7 @@ impl Scheduler {
                     // the unused `target` field (the ref is the key).
                     target: ErlPid::new(ref_.node().clone(), 0, 0, 0),
                     ref_,
+                    watched_name: None,
                 });
             return;
         }
@@ -4857,10 +4859,11 @@ impl Scheduler {
                 }
             }
             FiberPark::GenCall { reply_ref, server } => {
-                // Same A5 machinery as RecvRefs, but the matched term is a
-                // gen_call reply or a monitor DOWN (the poller armed the await on
-                // the single correlation ref at wire-out). Interpret it into a
-                // typed call outcome rather than delivering it bare.
+                // Same selective reference wait as RecvRefs, but the matched
+                // term is a gen_call reply or a monitor DOWN (the poller armed
+                // the await on the single correlation ref at wire-out).
+                // Interpret it into a typed call outcome rather than delivering
+                // it bare.
                 let resolution = {
                     let proc = self.table.get_mut(pid)?;
                     #[cfg(feature = "unsafe-arena")]
@@ -4922,6 +4925,7 @@ impl Scheduler {
                 FiberDeliver::CallNoProc => Resume::CallFailed(Term::atom(
                     erly_symbols::Atom::from_utf8(b"noproc").expect("static ascii atom"),
                 )),
+                FiberDeliver::CallUnroutable => Resume::CallUnroutable,
             }),
             FiberPark::MultiCall {
                 mut pending,
@@ -5097,45 +5101,55 @@ impl Scheduler {
         }
     }
 
-    /// The gen_call wire-out for a fiber `call`/`multi_call` (v0.8 D3),
-    /// hand-rolled against the `ProcessTable` exactly as
+    /// The gen_call wire-out for a fiber `call` or `multi_call`, implemented
+    /// against the `ProcessTable` as
     /// `dreamvm_messaging::gen_call_send` would against an `Env` (the poller has
     /// no `Env`, but it holds `&mut Scheduler`): mint the correlation ref,
     /// monitor `server_pid`, and send OTP's local-infinity plain-ref
-    /// `{'$gen_call', {caller, Mref}, Req}` envelope. Remote pids use the same
-    /// pending distribution monitor/send queues as BEAM `monitor/2` and `!`.
+    /// `{'$gen_call', {caller, Mref}, Req}` envelope. Remote destinations use
+    /// the same distribution monitor/send queues as BEAM `monitor/2` and `!`.
     /// Returns the correlation ref (the reply tag / `DOWN` ref), or `None` if a
     /// local server is not monitorable (nothing to await).
     fn wire_out_gen_call(
         &mut self,
         caller: &ErlPid,
-        server_pid: &ErlPid,
+        server: &FiberCallTarget,
         req: Term,
     ) -> Option<ErlRef> {
         let counter = dreamvm_term::next_ref_counter();
         let (lo, hi) = dreamvm_term::ref_counter_words(counter);
         let node = self.table.local_node().clone();
         let mref = ErlRef::new(node, 0, &[lo, hi, 0]).expect("fresh monitor ref: valid words");
-        let remote = server_pid.node() != self.table.local_node();
-        if remote {
-            let caller_proc = self.table.get_mut(caller)?;
-            caller_proc
-                .rare_mut()
-                .monitors_out
-                .insert(mref.clone(), server_pid.clone());
-            self.table.pending_dist_monitors.push(PendingDistMonitor {
-                target_node: server_pid.node().as_str().to_owned(),
-                watcher: caller.clone(),
-                target: server_pid.clone(),
-                ref_: mref.clone(),
-                watched_name: None,
-            });
-            // The per-VM connect state deduplicates this request and ignores an
-            // already-connected peer. The daemon drains it before the monitor
-            // and request queues.
-            dreamvm_bif_erlang::lifecycle::enqueue_auto_connect(server_pid.node().as_str());
-        } else {
-            self.table.monitor(caller, server_pid, mref.clone())?;
+        let remote = server.node() != self.table.local_node();
+        match server {
+            FiberCallTarget::Pid(server_pid) if remote => {
+                let caller_proc = self.table.get_mut(caller)?;
+                caller_proc
+                    .rare_mut()
+                    .monitors_out
+                    .insert(mref.clone(), server_pid.clone());
+                self.table.pending_dist_monitors.push(PendingDistMonitor {
+                    target_node: server_pid.node().as_str().to_owned(),
+                    watcher: caller.clone(),
+                    target: server_pid.clone(),
+                    ref_: mref.clone(),
+                    watched_name: None,
+                });
+                dreamvm_bif_erlang::lifecycle::enqueue_auto_connect(server_pid.node().as_str());
+            }
+            FiberCallTarget::Pid(server_pid) => {
+                self.table.monitor(caller, server_pid, mref.clone())?;
+            }
+            FiberCallTarget::RemoteName { name, node } => {
+                dreamvm_bif_erlang::process::setup_remote_name_monitor(
+                    &mut self.table,
+                    caller,
+                    name,
+                    node,
+                    &mref,
+                )
+                .ok()?;
+            }
         }
         // {'$gen_call', {self(), Mref}, Req}
         let from = Term::tuple2(
@@ -5144,14 +5158,21 @@ impl Scheduler {
         );
         let gen_call = Term::atom(erly_symbols::Atom::known("$gen_call"));
         let envelope = Term::tuple3(gen_call, from, req);
-        if remote {
-            let target = Term::pid(DreamPid::new(server_pid.clone()));
-            // A concrete remote pid takes the ordinary distribution send path,
-            // preserving tracing and transport behavior. The monitor queue is
-            // appended first, matching `gen:call`'s monitor-before-send order.
-            let _ = self.table.deliver_send(caller, &target, &envelope, true);
-        } else {
-            self.table.send(server_pid, envelope);
+        match server {
+            FiberCallTarget::Pid(server_pid) if remote => {
+                let target = Term::pid(DreamPid::new(server_pid.clone()));
+                let _ = self.table.deliver_send(caller, &target, &envelope, true);
+            }
+            FiberCallTarget::Pid(server_pid) => {
+                self.table.send(server_pid, envelope);
+            }
+            FiberCallTarget::RemoteName { name, node } => {
+                let target = Term::tuple2(
+                    Term::atom_indexed(name.clone()),
+                    Term::atom_indexed(node.clone()),
+                );
+                let _ = self.table.deliver_send(caller, &target, &envelope, true);
+            }
         }
         Some(mref)
     }
@@ -5163,7 +5184,7 @@ impl Scheduler {
     fn cleanup_fiber_gen_call_monitor(
         &mut self,
         caller: &ErlPid,
-        server: &ErlPid,
+        server: &FiberCallTarget,
         mref: ErlRef,
         flush: bool,
         notify_remote: bool,
@@ -5179,15 +5200,16 @@ impl Scheduler {
                 .push(PendingDistDemonitor {
                     target_node: server.node().as_str().to_owned(),
                     watcher: caller.clone(),
-                    target: server.clone(),
+                    target: server.monitor_pid(),
                     ref_: mref.clone(),
+                    watched_name: server.watched_name().cloned(),
                 });
         }
         self.table
-            .demonitor(caller, server, &MonitorRef(mref), flush);
+            .demonitor(caller, &server.monitor_pid(), &MonitorRef(mref), flush);
     }
 
-    /// Install the A5 `mailbox_await` scan for `pid` watching exactly `refs` (no
+    /// Install the `mailbox_await` scan for `pid` watching exactly `refs` (no
     /// wheel timeout -- the fiber deadline arms are checked per poll in
     /// [`Self::resolve_fiber_wake`], mirroring the `RecvAny` deadline).
     fn install_fiber_ref_await(&mut self, pid: &ErlPid, refs: Vec<DreamRef>) {
@@ -5214,20 +5236,27 @@ impl Scheduler {
         req: Term,
         deadline_ms: Option<u64>,
     ) {
-        let park_noproc = |table: &mut dreamvm_process::ProcessTable| {
+        let park = |table: &mut dreamvm_process::ProcessTable, deliver| {
             if let Some(proc) = table.get_mut(pid) {
-                proc.set_fiber_park(FiberPark::Deliver(FiberDeliver::CallNoProc));
+                proc.set_fiber_park(FiberPark::Deliver(deliver));
             }
         };
-        let Some(server_pid) = self.resolve_fiber_dest(&server) else {
-            park_noproc(&mut self.table);
+        let server = match self.resolve_fiber_dest(&server) {
+            Ok(server) => server,
+            Err(deliver) => {
+                park(&mut self.table, deliver);
+                return;
+            }
+        };
+        let Some(mref) = self.wire_out_gen_call(pid, &server, req) else {
+            let failure = match server {
+                FiberCallTarget::RemoteName { .. } => FiberDeliver::CallUnroutable,
+                FiberCallTarget::Pid(_) => FiberDeliver::CallNoProc,
+            };
+            park(&mut self.table, failure);
             return;
         };
-        let Some(mref) = self.wire_out_gen_call(pid, &server_pid, req) else {
-            park_noproc(&mut self.table);
-            return;
-        };
-        // Arm the deadline + the A5 await on the correlation ref, then park.
+        // Arm the deadline and selective reference wait, then park.
         let now = dreamvm_timer::now_ms();
         let deadline = deadline_ms.map(|ms| now + ms);
         let timeout_ref = deadline.and_then(|d| self.table.arm_await_timeout(pid, d));
@@ -5242,13 +5271,13 @@ impl Scheduler {
             }));
             proc.set_fiber_park(FiberPark::GenCall {
                 reply_ref: mref,
-                server: server_pid,
+                server,
             });
         }
     }
 
-    /// The `multi_call` scatter (v0.8 D3): one gen_call wire-out per server, all
-    /// watched by a single A5 await, gathered scheduler-side across polls by
+    /// The `multi_call` scatter: one gen_call wire-out per server, all watched
+    /// by a single selective reference wait and gathered across polls by
     /// [`Self::resolve_fiber_wake`]'s `MultiCall` arm under one shared deadline.
     /// Servers that cannot be monitored fail up front.
     fn apply_fiber_multi_call(
@@ -5263,10 +5292,14 @@ impl Scheduler {
         for server in servers {
             // `multi_call` addresses servers by pid, so resolution never needs
             // whereis -- an unresolvable term is skipped defensively.
-            let Some(server_pid) = self.resolve_fiber_dest(&server) else {
+            let Ok(FiberCallTarget::Pid(server_pid)) = self.resolve_fiber_dest(&server) else {
                 continue;
             };
-            match self.wire_out_gen_call(pid, &server_pid, req.clone()) {
+            match self.wire_out_gen_call(
+                pid,
+                &FiberCallTarget::Pid(server_pid.clone()),
+                req.clone(),
+            ) {
                 Some(mref) => pending.push((mref, server_pid)),
                 None => failed.push(server_pid),
             }
@@ -5289,36 +5322,35 @@ impl Scheduler {
         }
     }
 
-    /// Resolve a fiber call destination term to a concrete pid. Direct pids may
-    /// be local or remote. Registered-name atoms and a `{Name, Node}` naming
-    /// this VM resolve through the canonical local registry. A remote
-    /// `{Name, Node}` needs name-target monitor bookkeeping rather than pid
-    /// resolution and is rejected until the call path can carry that target.
-    fn resolve_fiber_dest(&self, dest: &Term) -> Option<ErlPid> {
+    /// Resolve a fiber call destination without losing remote registered names.
+    fn resolve_fiber_dest(&self, dest: &Term) -> Result<FiberCallTarget, FiberDeliver> {
         match dest.view() {
-            ReprView::Pid(p) => Some(p.inner().clone()),
+            ReprView::Pid(p) => Ok(FiberCallTarget::Pid(p.inner().clone())),
             ReprView::Atom(a) => {
                 let idx = AtomIndex::pack(a.atom().clone(), 0, 0);
-                match self.table.whereis_name(&idx)? {
-                    RegName::Pid(p) => Some(p),
-                    _ => None,
+                match self.table.whereis_name(&idx) {
+                    Some(RegName::Pid(p)) => Ok(FiberCallTarget::Pid(p)),
+                    _ => Err(FiberDeliver::CallNoProc),
                 }
             }
             ReprView::Tuple(fields) if fields.len() == 2 => {
                 let (ReprView::Atom(name), ReprView::Atom(node)) =
                     (fields[0].view(), fields[1].view())
                 else {
-                    return None;
+                    return Err(FiberDeliver::CallNoProc);
                 };
                 if node.atom() != self.table.local_node() {
-                    return None;
+                    return Ok(FiberCallTarget::RemoteName {
+                        name: name.clone(),
+                        node: node.clone(),
+                    });
                 }
-                match self.table.whereis_name(name)? {
-                    RegName::Pid(pid) => Some(pid),
-                    _ => None,
+                match self.table.whereis_name(name) {
+                    Some(RegName::Pid(pid)) => Ok(FiberCallTarget::Pid(pid)),
+                    _ => Err(FiberDeliver::CallNoProc),
                 }
             }
-            _ => None,
+            _ => Err(FiberDeliver::CallNoProc),
         }
     }
 

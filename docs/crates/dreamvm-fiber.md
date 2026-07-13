@@ -59,24 +59,24 @@ Fiber processes also use off-heap message queues for the same ownership reason.
 - a cached `self_pid` query;
 - fire-and-forget `send` to local or remote pids, local registered names, and
   local or remote `{Name, Node}` destinations;
-- typed `call` to local or remote pids, local names, and local `{Name, Node}`
-  destinations;
+- typed `call` to local or remote pids, local names, and local or remote
+  `{Name, Node}` destinations;
 - typed local `multi_call`;
 - `pg_monitor`, including typed membership updates through `Delivery`.
 
 `send` uses the process table's normal routing. Remote pids become distributed
 pid sends, and remote `{Name, Node}` destinations become `REG_SEND` operations.
 `call` uses the same distributed monitor, send, reply-correlation, and
-demonitor paths as BEAM code for concrete pids. A peer disconnect or remote
-process exit returns `CallError::ServerDown` with the owned BEAM reason; a
-deadline returns `CallError::Timeout`.
+demonitor paths as BEAM code. A remote registered name stays a name target on
+`MONITOR_P`, `REG_SEND`, and `DEMONITOR_P`; DREAM does not invent a pid for it.
+A peer disconnect or remote process exit returns `CallError::ServerDown` with
+the owned BEAM reason; a deadline returns `CallError::Timeout`. A native-only
+runtime returns `CallError::Unroutable` for remote destinations because it has
+no distribution driver.
 
-A remote `{Name, Node}` call is not pid resolution: it needs a distributed
-monitor whose target remains a registered name through cancellation and
-cleanup. The fiber's parked-call state does not carry that target yet, so the
-call returns `CallError::Unroutable`. `global` and `via` need to execute their
-BEAM resolver callbacks and are likewise unavailable. Neither case should grow
-a second Rust-side resolver.
+`global` and `via` remain unavailable because their documented resolver
+callbacks must execute inside BEAM. They should use that callback contract when
+fibers gain a callback-to-BEAM effect, rather than adding a Rust-only resolver.
 When send tracing is enabled for the fiber pid, `send` emits the ordinary
 sender-side `erlang:trace/3` event before delivery.
 
