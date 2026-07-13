@@ -117,15 +117,15 @@ impl Label {
 ///
 /// # Layout
 ///
-/// `dense[n]` holds the instruction offset for `Label(n)`, or [`Self::NONE`]
-/// (`usize::MAX`) when no such label exists. `usize::MAX` is not a reachable
+/// `dense[n]` holds the instruction offset for `Label(n)`, or `usize::MAX`
+/// when no such label exists. `usize::MAX` is not a reachable
 /// instruction offset (a module that large cannot be loaded), so it is a
 /// safe sentinel. The vector grows to `max_label + 1` on insert; sparse gaps
 /// cost one `usize` slot each, which is negligible for the dense label
 /// numbering BEAM emits.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LabelOffsets {
-    /// `dense[label_number]` -> instruction offset, or [`Self::NONE`].
+    /// `dense[label_number]` -> instruction offset, or `usize::MAX`.
     dense: Vec<usize>,
 }
 
@@ -270,8 +270,8 @@ impl ExtFunc {
     /// The cached static-BIF resolution, if this MFA resolved to a static
     /// [`BifRef`] at IR-lowering time.
     ///
-    /// `Some(bif_ref)` => this MFA is registered in the static
-    /// [`dreamvm_bif_erlang::BifTab`]; the interpreter's `call_ext` path
+    /// `Some(bif_ref)` => this MFA is registered in the static BIF table; the
+    /// interpreter's `call_ext` path
     /// dispatches directly via this index, skipping the per-call
     /// `BifTable::lookup` (two `String` allocations + a `HashMap` probe).
     /// `None` => the MFA is NOT known to be in the static table. It may still
@@ -464,9 +464,9 @@ pub enum Instruction {
     /// But an **intra-module local call** (`call`/`call_only`) bypasses
     /// `op_call_ext` and jumps straight to the function entry: the
     /// marker then has to do the BIF dispatch itself, otherwise the
-    /// `nif_error(undef)` stub runs. See [`NifStartBifIntercept`] for the
-    /// dispatching variant emitted by the lowerer when a native BIF is
-    /// registered for the function's MFA.
+    /// `nif_error(undef)` stub runs. See
+    /// [`Instruction::NifStartBifIntercept`] for the dispatching variant emitted
+    /// by the lowerer when a native BIF is registered for the function's MFA.
     ///
     /// `NifStart` (no operands) is retained for functions whose MFA has
     /// no native BIF coverage; the stub then runs and surfaces `undef`,
@@ -1040,10 +1040,10 @@ pub enum Instruction {
         regs: Vec<u16>,
     },
 
-    /// `send` -- send the message in X[1] to the process in X[0].
+    /// `send` -- send the message in `X[1]` to the process in `X[0]`.
     ///
-    /// BEAM opcode form (not a `call_ext`). X[0] is the target Pid; X[1] is
-    /// the message. Returns the message in X[0] per BEAM semantics (same as
+    /// BEAM opcode form (not a `call_ext`). `X[0]` is the target Pid; `X[1]` is
+    /// the message. Returns the message in `X[0]` per BEAM semantics (same as
     /// `erlang:send/2`). This is the instruction emitted for the `!` operator
     /// in compiled Erlang code.
     ///
@@ -1054,7 +1054,7 @@ pub enum Instruction {
 
     /// `loop_rec {fail, dst}` -- receive-loop entry.
     ///
-    /// If the mailbox has a message, copy it into `dst` (X[0] by BEAM
+    /// If the mailbox has a message, copy it into `dst` (`X[0]` by BEAM
     /// convention) and fall through. If no message is available, jump to
     /// `fail` (which leads to a `Wait` instruction).
     ///
@@ -1383,7 +1383,7 @@ pub enum Instruction {
     /// this frame and jumps to `fail`.
     ///
     /// DREAM stores a `CatchFrame` on `process.catch_stack` and stores the
-    /// label number in Y[y] (as a sentinel; the label is also in the frame).
+    /// label number in `Y[y]` (as a sentinel; the label is also in the frame).
     ///
     /// OTP source: `erts/emulator/beam/emu/instrs.tab` `catch/2`.
     /// Semantics: `c_p->catches++; $Y = $Fail;`
@@ -1396,10 +1396,10 @@ pub enum Instruction {
 
     /// `catch_end {y}` -- pop the catch frame; transform exception if present.
     ///
-    /// If X[0] is NON_VALUE on entry (exception path), transforms the
+    /// If `X[0]` is NON_VALUE on entry (exception path), transforms the
     /// registers based on exception class:
-    /// - `throw`: X[0] = X[1] (the thrown value)
-    /// - `error`/`exit`: X[0] = `{'EXIT', X[1]}`
+    /// - `throw`: `X[0]` = `X[1]` (the thrown value)
+    /// - `error`/`exit`: `X[0]` = `{'EXIT', X[1]}`
     ///
     /// OTP source: `erts/emulator/beam/emu/instrs.tab` `catch_end/1`.
     CatchEnd {
@@ -1410,7 +1410,7 @@ pub enum Instruction {
     /// `try {y, fail}` -- push a try frame; store handler label in Y register.
     ///
     /// Like `catch` but uses `try` semantics: on exception, registers are set
-    /// up as X[0]=class, X[1]=reason, X[2]=stacktrace before jumping to fail.
+    /// up as `X[0]`=class, `X[1]`=reason, `X[2]`=stacktrace before jumping to fail.
     /// No automatic `{'EXIT', Reason}` wrapping; the handler code inspects the
     /// class explicitly.
     ///
@@ -1426,8 +1426,8 @@ pub enum Instruction {
 
     /// `try_case {y}` -- enter the try exception handler.
     ///
-    /// Pops the try frame and moves the exception class from X[3] to X[0],
-    /// leaving X[0]=class, X[1]=reason, X[2]=stacktrace for the handler body.
+    /// Pops the try frame and moves the exception class from `X[3]` to `X[0]`,
+    /// leaving `X[0]`=class, `X[1]`=reason, `X[2]`=stacktrace for the handler body.
     ///
     /// OTP source: `erts/emulator/beam/emu/instrs.tab` `try_case/1`.
     /// Semantics: `$try_end($Y); x(0) = x(3);`
@@ -1450,18 +1450,18 @@ pub enum Instruction {
     /// `raise/2` -- re-raise an exception using class/reason/trace from registers.
     ///
     /// Emitted as opcode 108 (`raise/2`) with operands `[trace_src, reason_src]`.
-    /// The exception class is taken from X[0] (set by a preceding `try_case`).
+    /// The exception class is taken from `X[0]` (set by a preceding `try_case`).
     ///
     /// OTP source: `erts/emulator/beam/emu/instrs.tab` `i_raise`.
     /// Semantics: `raise_trace = x(2); raise_value = x(1); goto find_func_info;`
     ///
-    /// DREAM: re-raise via `raise_exception` using class from X[0], reason from
+    /// DREAM: re-raise via `raise_exception` using class from `X[0]`, reason from
     /// `reason`, trace from `trace`. Routes through `catch_stack` if a frame is
     /// present; otherwise propagates as `InterpError::Exception`.
     Raise {
-        /// Source for the stacktrace (typically X[2] or a literal nil).
+        /// Source for the stacktrace (typically `X[2]` or a literal nil).
         trace: Operand,
-        /// Source for the exception value/reason (typically X[1]).
+        /// Source for the exception value/reason (typically `X[1]`).
         reason: Operand,
     },
 
@@ -1477,7 +1477,7 @@ pub enum Instruction {
     /// old_uniq, num_free) comes from the `FunT` table resolved at load time.
     ///
     /// OTP source: `erts/emulator/beam/emu/instrs.tab` `i_make_fun3`.
-    /// Semantics: allocate `ErlFunThing` with `num_free` env slots from X[0..].
+    /// Semantics: allocate `ErlFunThing` with `num_free` env slots from `X[0..]`.
     ///
     /// BOXED payload ([`MakeFun3Args`]): closure construction is RARE, but its
     /// two `AtomIndex` (24B each) + env `Vec` made this the single 96B variant
@@ -1487,10 +1487,10 @@ pub enum Instruction {
     /// applied to the IR -- see `docs/perf/investigate-later.md`).
     MakeFun3(Box<MakeFun3Args>),
 
-    /// `call_fun {arity}` -- call the fun in X[arity] with X[0..arity-1] as args.
+    /// `call_fun {arity}` -- call the fun in `X[arity]` with `X[0..arity-1]` as args.
     ///
-    /// The fun term is in X[arity]. Arguments are in X[0..arity-1].
-    /// Raises `error:badfun` if X[arity] is not a fun, `error:badarity` if the
+    /// The fun term is in `X[arity]`. Arguments are in `X[0..arity-1]`.
+    /// Raises `error:badfun` if `X[arity]` is not a fun, `error:badarity` if the
     /// fun's arity does not match.
     ///
     /// OTP source: `erts/emulator/beam/emu/instrs.tab` `i_call_fun`.
@@ -1516,10 +1516,10 @@ pub enum Instruction {
     },
 
     /// `call_fun {arity} | deallocate D | return` -- tail-call the fun in
-    /// X[arity] with X[0..arity-1] as args, releasing `dealloc` Y-slots first.
+    /// `X[arity]` with `X[0..arity-1]` as args, releasing `dealloc` Y-slots first.
     ///
-    /// The fused last-call form of [`CallFun`]. The C BEAM loader collapses a
-    /// `call_fun Arity | deallocate D | return` triple into a single
+    /// The fused last-call form of [`Instruction::CallFun`]. The C BEAM loader
+    /// collapses a `call_fun Arity | deallocate D | return` triple into a single
     /// `i_call_fun_last Arity D` (`erts/emulator/beam/emu/ops.tab`); DREAM
     /// mirrors that fusion so a fun call in tail position grows no stack frame
     /// (O(1) tail loops) and leaves no caller frame in the callee's
@@ -1533,7 +1533,7 @@ pub enum Instruction {
     },
 
     /// `call_fun2 {tag, arity, fun_reg} | deallocate D | return` -- the fused
-    /// last-call form of [`CallFun2`].
+    /// last-call form of [`Instruction::CallFun2`].
     ///
     /// OTP source: `erts/emulator/beam/emu/ops.tab`
     /// `call_fun2 Tag Arity Func | deallocate D | return =>
@@ -1547,14 +1547,14 @@ pub enum Instruction {
         dealloc: u16,
     },
 
-    /// `apply {arity}` -- apply M:F(args) where M=X[arity], F=X[arity+1].
+    /// `apply {arity}` -- apply M:F(args) where M=`X[arity]`, F=`X[arity+1]`.
     ///
-    /// X[0..arity-1] are the arguments; X[arity] is the module atom; X[arity+1]
+    /// `X[0..arity-1]` are the arguments; `X[arity]` is the module atom; `X[arity+1]`
     /// is the function name atom. Dispatches via the interpreter's function
     /// resolution path. Raises `error:badarg` if M or F are not atoms.
     ///
     /// OTP source: `erts/emulator/beam/emu/instrs.tab` `i_apply`.
-    /// Semantics: M = reg(arity), F = reg(arity+1), call M:F(X[0..arity-1]).
+    /// Semantics: M = reg(arity), F = reg(arity+1), call M:F(`X[0..arity-1]`).
     Apply {
         /// Number of arguments (also the X-register offset for M and F).
         arity: u32,
@@ -2494,19 +2494,19 @@ pub enum Instruction {
         src: Operand,
     },
 
-    /// `raw_raise` -- re-raise the current exception from X[0]/X[1]/X[2].
+    /// `raw_raise` -- re-raise the current exception from `X[0]`/`X[1]`/`X[2]`.
     ///
     /// Used in `gen_statem` and other OTP modules to re-raise exceptions
     /// from within `try...catch` handlers.
     ///
-    /// X[0] = class atom (error/exit/throw), X[1] = reason, X[2] = stacktrace.
+    /// `X[0]` = class atom (error/exit/throw), `X[1]` = reason, `X[2]` = stacktrace.
     ///
     /// OTP source: opcode 161.
     RawRaise,
 
-    /// `build_stacktrace` -- replace X[0] with a proper stacktrace list.
+    /// `build_stacktrace` -- replace `X[0]` with a proper stacktrace list.
     ///
-    /// Takes the saved raw stacktrace from X[0] and builds a proper
+    /// Takes the saved raw stacktrace from `X[0]` and builds a proper
     /// `[{Mod,Fun,Arity,Loc}]` list from it.
     ///
     /// At v0.4, returns nil `[]` (no real stacktrace support).
@@ -3224,9 +3224,8 @@ impl DreamModule {
     /// `ip` is the caller instruction offset. `code_epoch` is the VM-global
     /// code-load epoch observed by the interpreter, and `module_table_id` is the
     /// identity of the module-table snapshot it is dispatching against. Both must
-    /// match the cached slot for the offset to be trusted; the caller then
-    /// re-derives the target module from the same snapshot (see
-    /// [`ExportCallCacheSlot`]).
+    /// match the cached slot for the offset to be trusted. The caller then
+    /// re-derives the target module from the same snapshot.
     #[inline]
     pub fn export_call_cache_get(
         &self,
@@ -3352,7 +3351,7 @@ impl DreamModule {
     /// Resolve a target `(name, arity)` to its entry instruction offset.
     ///
     /// O(1) after the first call into this module: the first invocation
-    /// builds the [`function_index`](Self::function_index) cache (O(n) over
+    /// builds the private `function_index` cache (O(n) over
     /// `functions`, paid once), every later one is a single hash probe.
     /// Returns `None` when no function with that name/arity exists or its
     /// entry label is absent from `label_offsets`.
@@ -3580,9 +3579,9 @@ pub struct ResolvedLocation {
 /// largest entry whose IP is `<= ip` -- the active location for any
 /// instruction between two `line` markers.
 ///
-/// File names are interned into [`Self::files`] so the many frames sharing a
-/// module's source path do not each heap-allocate a copy; entries reference
-/// a file by index.
+/// File names are interned into the map's private `files` table so frames
+/// sharing a module's source path do not each heap-allocate a copy; entries
+/// reference a file by index.
 ///
 /// Empty when the module was compiled without a `Line` chunk (e.g. `+slim`),
 /// or hand-synthesised in a test. The interpreter then falls back to the
