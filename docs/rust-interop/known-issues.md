@@ -15,6 +15,22 @@ defects and warts.
 
 ## Bugs / parity divergences (fix; these are wrong, not just ugly)
 
+- **An Elixir function that starts applications and reads virtual `priv` data
+  can stall when loaded from an embedded application archive.** The Mix
+  producer acceptance proves the component operations independently and proves
+  an archived Elixir function can call its locked `telemetry` dependency, but
+  the fixture's combined `MixProducerProbe.full_probe/0` does not return.
+  The identical BEAM loads from a loose `-pa` directory; its archive bytes are
+  readable, and `application:load`, `application:ensure_all_started`,
+  `code:priv_dir`, `file:read_file`, and `telemetry:list_handlers` each finish
+  when driven from Erlang eval. This is therefore below Mix discovery and
+  normalization, likely in the archived-module execution/load interaction.
+  Reproduce with the ignored
+  `dream_build_mix_elixir_virtual_io_regression` test. Next diagnostic: reduce
+  `full_probe/0` instruction by instruction while tracing scheduler state after
+  archive autoload. [severity: packaging acceptance gap; owner: interpreter /
+  code loading]
+
 - **A BIF-tier native await has no RESUME.** `AwaitMailbox` resolves into the
   CALLER's `X[0]`, so the awaiting native body never sees its own reply. It
   therefore cannot decode a typed `Reply`, cannot populate a cache, cannot strip

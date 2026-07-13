@@ -19,12 +19,24 @@ Adding native Rust code changes the application assembly, not the VM model.
 `dreamvm build` generates the same small command application with the selected
 native crates linked into it.
 
-The common path is a build manifest plus `dreamvm build`:
+The usual Mix project needs only this build manifest plus `dreamvm build`:
 
 ```toml
 # dream.build.toml -- the BUILD-time manifest (NOT runtime config)
 [runtime]
 profile = "elixir" # minimal | otp | elixir
+
+# Build the Mix project beside this manifest with MIX_ENV=prod.
+[[beam_projects]]
+kind = "mix"
+```
+
+Native crates and explicitly prebuilt application trees compose in the same
+manifest when needed:
+
+```toml
+[runtime]
+profile = "elixir"
 
 [native]
 crates = [
@@ -33,7 +45,7 @@ crates = [
   { name = "my_app_native",      path = "native/my_app_native" },
 ]
 
-# Optional: already-built OTP application trees containing ebin/ and priv/.
+# Optional alternative/addition: already-built OTP application trees.
 # Order is preserved on the generated executable's code path.
 [[applications]]
 name = "my_app"
@@ -48,6 +60,37 @@ path = "_build/prod/lib/my_dependency"
 
 Local paths are resolved relative to `dream.build.toml`, not the generated
 Cargo project's temporary directory.
+
+For the usual Mix project, `project = "."` and `tool = "mix"` are defaults.
+Set either field when the project lives elsewhere or the build must invoke a
+specific local executable:
+
+```toml
+[[beam_projects]]
+kind = "mix"
+project = "apps/web"
+tool = ".mise/shims/mix"
+```
+
+The Mix adapter inspects the declared dependencies, runs
+`mix deps.get --check-locked` when any are present, and then runs `mix compile`
+with `MIX_ENV=prod`. Dependency-bearing projects must carry their existing
+`mix.lock`; DREAM neither resolves nor translates the dependency graph. In a
+Git worktree the lock must be tracked and clean, and its bytes must remain
+unchanged across both commands. A source archive without Git metadata is
+accepted when the lock exists and remains unchanged. The adapter discovers
+`_build/prod/lib/*` in bytewise name order, reads each identity from its sole
+`.app` resource, dereferences Mix's top-level `priv` link into a normalized
+temporary tree, and folds Mix's consolidated protocol BEAMs into that tree's
+`ebin`. Those roots then enter the exact same validation, bounds, hashing, and
+packing path as `[[applications]]`.
+
+Missing Mix/Elixir, missing or dirty required locks, duplicate identities,
+incomplete `.app`/`ebin`/`priv` output, symlinks inside runtime payloads, native
+libraries, and executable ports fail with the project and offending path.
+Mix/Hex tool acquisition, a DREAM-owned offline object cache, rebar3/Gleam
+adapters, and development reload remain separate work. Tool and project paths
+are build inputs only; they are not written to runtime provenance.
 
 `[runtime].profile` selects the linked runtime contents. `minimal` links no OTP
 or Elixir archive but may carry a self-contained application; `otp` links the
@@ -103,12 +146,10 @@ the generated Cargo project for teams that want to maintain or inspect it. The
 project declares its own Cargo workspace, so ejecting beneath another workspace
 does not accidentally inherit that workspace's package settings.
 
-`dreamvm build` consumes already-built trees. It does not run Mix, Hex, rebar3,
-or Gleam, acquire dependencies, or resolve an application's dependency graph.
-Today the project build must produce every tree and list it explicitly. The
-next integration seam is a producer adapter that turns a tool's resolved build
-graph into these ordered `[[applications]]` entries and then invokes the same
-packer.
+`dreamvm build` can drive the production Mix adapter above or consume explicit
+already-built trees. It does not implement a dependency resolver: Mix and the
+committed `mix.lock` remain authoritative. rebar3 and Gleam projects still use
+explicit `[[applications]]` until their adapters exist.
 
 **The escape hatch: `dreamvm build --eject`** leaves the generated bin
 crate on disk. A hand-maintained bin crate is ejected output, not a
@@ -124,8 +165,8 @@ is boot-consumed VM configuration with a strict unknown-field-rejecting
 parser. Keeping build inputs separate preserves strict validation for both
 files:
 
-- **`dream.build.toml`** -- the explicit `[runtime]` profile, `[native]` crate
-  list, and ordered `[[applications]]` payloads. Consumed by
+- **`dream.build.toml`** -- the explicit `[runtime]` profile, optional ordered
+  `[[beam_projects]]` and `[[applications]]`, and `[native]` crate list. Consumed by
   `dreamvm build` only.
 - **Runtime `dream.toml`** gains one small, genuinely-runtime block:
   `[native] verified_against` -- the boot-time two-sided version

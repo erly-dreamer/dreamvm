@@ -708,9 +708,9 @@ surface is still future work.
 
 - **`dreamvm build [--manifest FILE] [--eject DIR]` (v0.8 E1).** The thin
   native-assembly generator (ADR 0032, `docs/rust-interop/07-assembly.md`).
-  Reads a `dream.build.toml` manifest (a required `[runtime] profile`, a
-  `[native] crates` list, and ordered `[[applications]]` entries with explicit
-  names, versions, and already-built application paths),
+  Reads a `dream.build.toml` manifest (a required `[runtime] profile`, optional
+  ordered `[[beam_projects]]` / `[[applications]]`, and a `[native] crates`
+  list),
   refuses `panic = "abort"`, emits a thin bin crate (one `use <crate> as _;`
   link line per entry around `dreamvm_cli::run()`, plus a `Cargo.toml`
   pinning `dreamvm-cli` exact, preserving registry/git entries, and rebasing
@@ -746,6 +746,18 @@ surface is still future work.
   lint warn hook (below) over the named native crates' sources, located via
   `cargo metadata` -- warn-only, best-effort, never fails a build that
   compiled.
+
+  A `[[beam_projects]] kind = "mix"` entry drives the declared project with
+  structured `mix deps --all`, dependency-bearing
+  `mix deps.get --check-locked`, and `mix compile` invocations under
+  `MIX_ENV=prod`; project and tool default to `.` and `mix`, respectively.
+  Dependency-bearing projects require an unchanged native `mix.lock` (tracked
+  and clean when Git metadata is available). The adapter deterministically
+  discovers `_build/prod/lib`, normalizes Mix's top-level `priv` links and
+  consolidated protocol output into temporary application roots, and sends
+  those roots through the same canonical packer above. It rejects duplicate
+  identities, incomplete outputs, native libraries, and executable ports.
+  DREAM does not resolve Mix dependencies or acquire Mix/Hex/toolchain objects.
 
 - **`dreamvm lint [PATH..] [--explain ID] [--list] [--deny-lints]
   [--advisory]` (v0.8 E6).** The Tier-A footgun scanner
