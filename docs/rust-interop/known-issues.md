@@ -10,6 +10,20 @@ not keep resolved items.
 
 ## Correctness defects
 
+### Native outbound sends bypass sender-side trace events
+
+Receive tracing works across the async, thread, fiber, and typed gen-server
+homes. A traced BEAM sender also emits the ordinary `send` event when its
+destination is native. Outbound native sends are incomplete: fiber
+`Desire::Send` and host `HostOp::Send` routes deliver outside the interpreter
+hook that emits `erlang:trace/3` sender events.
+
+Evidence: `native_receive_trace.rs` covers native receives,
+`send_trace_fires_when_the_target_is_a_native_process` covers a BEAM sender,
+and the scheduler's `Desire::Send` and `apply_host_send` paths have no matching
+send-event emission. Owner: native send routing and tracing in the
+[interop backlog](../process/backlog.md#1-the-interop-buildout).
+
 ### Fibers cannot run during the daemon's synchronous boot shim
 
 The daemon drives boot on one thread and later moves the scheduler to its final
@@ -139,6 +153,20 @@ surface.
 
 Evidence: the omission is enforced by the generated surface inventory. Owner:
 native observability in the
+[interop backlog](../process/backlog.md#1-the-interop-buildout).
+
+### Rust introspection types have no application-facing readers
+
+`dreamvm-native` exports `ProcessSummary` and `MemoryStats`, but the direct
+read methods live on component-level `Env` and `DreamSubstrateTx` types. The
+application-facing `Node` has no corresponding methods. `TypedTable` is also
+exported, but its constructors require the ETS registry and options types, and
+`Dream` and `Node` do not provide an application-facing registry handle.
+
+An application can query the BEAM functions through `Node::eval`, but it
+cannot use these typed exports through the one-dependency facade.
+
+Owner: native facade and host-runtime introspection in the
 [interop backlog](../process/backlog.md#1-the-interop-buildout).
 
 ## Test and runtime sharp edges

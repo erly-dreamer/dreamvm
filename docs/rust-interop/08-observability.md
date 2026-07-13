@@ -1,211 +1,275 @@
-# 08 -- Observability: native pids that never lie
+# Observing native processes
 
-Principle: mirror the BEAM surface where the underlying data is real,
-extend under `dreamvm:*` where it is not, and NEVER fabricate -- a marked
-sentinel beats a plausible lie. The existing ecosystem tooling
-(observer_cli, recon, etop -- all pure Erlang over `process_info` /
-`statistics` / `system_info`) must work on a node full of native pids
-without crashing, without special-casing, and without being lied to.
+Native Rust processes are ordinary BEAM processes for messaging, links,
+monitors, supervision, and tracing. Start with the usual BEAM tools. Use the
+`dreamvm` module when you need information that has no OTP equivalent, such as
+the Rust process home or the build manifest.
 
-## `process_info` on a native pid
+The examples on this page use Erlang syntax. Elixir code can call the same
+functions as `:erlang.process_info/2`, `:sys.get_state/1`, and
+`:dreamvm.native_info/1`.
 
-- REAL (the data exists): `message_queue_len`, `messages`, `links`,
-  `monitors`, `monitored_by`, `registered_name`, `trap_exit`,
-  `priority`, `group_leader`; `status` for in-scheduler processes
-  (honest sentinel for host-driven ones).
-- SCOPED: `memory` / `heap_size` / `stack_size` report the VM-tracked
-  portion only -- Rust-side state is system-heap and explicitly NOT
-  included (that number lives in `dreamvm:native_info`, honestly labeled).
-- SENTINELED: `current_function` on a native pid is `undefined` -- the
-  in-contract value OTP itself uses when there is no meaningful current
-  function, which every tool already handles. (Not a fake MFA and not a
-  negative arity: `-1` violates the `arity()` type and trips typed
-  consumers.) The type identity lives where identity belongs:
-  `initial_call` = `{dreamvm_native, TypeName, 0}`-shaped with a valid
-  arity, plus `dreamvm:native_info/1`.
-- `dictionary` = `[]` (native code has no pdict; the shape stays a
-  proplist).
-- RULE: no `process_info` field ERRORS on a native pid. This surface is
-  additive/DREAM-only and never differentially compared against OTP.
+## Read the BEAM process view
 
-## `dreamvm:native_info` -- the native-tier lens
+`process_info/2` works for native pids because every native process has a
+mailbox and an entry in the VM process table:
 
-- `dreamvm:native_info/1` -> `#{type, home => scheduler | host_runtime,
-  crate (name+version), rust_memory (bytes | unknown), pending => none |
-  trap | await, resources => [{TypeName, Count}]}`. `rust_memory` is
-  `unknown` at v1, and `resources` is `[]`. Both are the SAME question --
-  what is inside this process's Rust state -- and the VM cannot see inside
-  it: a native process's state is Rust values, not BEAM terms. Reporting a
-  useful number therefore needs an explicit design, such as process
-  self-reporting or allocator instrumentation; the first release reports
-  `unknown`. Also lists currently-dangling native imports after a breaking
-  reload (`06-imports.md`).
-- `dreamvm:native_info/0` enumerates native pids by type;
-  `dreamvm:resource_info/1` reports live resource counts by type;
-  `dreamvm:build_info/0` reports the native manifest (`07-assembly.md`).
-- **`dreamvm:blocking_pool_info/0`** -- in-flight dirty/offload count +
-  pool size. Small, honest, and the one introspection surface the
-  acceptance demo's cancellation beat actually depends on ("kill the
-  request, watch the pool free"). `in_flight` is a real per-VM count of
-  DREAM closures currently running on blocking-pool threads; async socket/TLS
-  waits and unrelated host jobs are not included. `pool_size` is real when
-  DREAM built the runtime and supplied the same value it configured through
-  `max_blocking_threads`. A host-lent or shared runtime answers `unknown` unless
-  its host supplied a trustworthy cap. Tokio exposes only the pool's momentary
-  population, never its ceiling, and DREAM does not relabel one as the other.
+```erlang
+process_info(Pid, [
+    status,
+    message_queue_len,
+    links,
+    monitors,
+    monitored_by,
+    initial_call,
+    reductions,
+    memory
+]).
+```
 
-## The verb contract: costs, bounds, one API
+These fields describe the BEAM-visible process. In particular, `memory`,
+`heap_size`, and `stack_size` cover VM-managed storage. They do not include
+memory owned by the Rust service, its async task, or its OS thread.
 
-Rules for the whole `dreamvm:*` family, mined from the
-agent-operability design and applied from day one:
+A native process has no useful BEAM instruction pointer while its Rust body is
+running, so `current_function` may be `undefined`. Native bodies have no BEAM
+process dictionary, so `dictionary` reports an empty list. Treat these as
+process-model answers, not a Rust stack or Rust heap profiler.
 
-- **Every verb carries a cost class** (runtime: O(1) / O(n)-capped /
-  heavy / stop-the-world; plus resource footprint where it arms
-  anything). The poster child: `get_state/1` LOOKS like a read but is
-  a control-message round trip with a `'$busy'` timeout -- its docs
-  say so. No verb ships without its class.
-- **Enumeration verbs are bounded by default.** `native_info/0` and
-  `resource_info/1` return capped pages with a continuation, not an
-  unbounded table walk -- neither a REPL user nor a future agent
-  should be able to exhaust a large node by enumerating it.
-- **One API for humans and agents.** No parallel machine-facing verb
-  set: whatever a future MCP/agent surface projects, it projects THESE
-  verbs, so guardrails and docs cannot drift apart.
-- **Rankings carry the victim-vs-culprit caveat.** The process with
-  the largest `rust_memory` may be a backpressure VICTIM of an
-  upstream producer, not the leak; tooling built over these verbs
-  presents caller/callee context, not bare top-N lists.
+`process_info/2` returns `undefined` after the process exits, as it does for any
+other pid.
 
-## The boundary-cross event (the trace vocabulary's native entries)
+## Read the native process view
 
-The prototype archaeology named it twice independently: the canonical
-cross-language provenance event. Every native boundary crossing --
-import call out, BEAM-to-native call in, trap/offload submit + resume
--- is a first-class trace event carrying direction, tier, MFA (or
-native type + fn), duration, and trap-vs-immediate. Two consumers from
-day one: the trace/3-compatible surface (so `:dbg` shows boundary
-crossings inline with sends/receives) and the deschedule-reason
-vocabulary (schedule-out events say WHY: preempt / receive-block /
-trap-or-offload -- which is exactly where suspended fibers and parked
-traps become visible to profiling instead of vanishing).
+`dreamvm:native_info/0` enumerates native pids in pages:
 
-The same events make **wait profiles** answerable: "why is my Rust
-process slow" decomposes into time-in-run-queue / time-receive-blocked
-/ time-in-trap-or-offload / time-executing -- the time-attributed
-history behind `native_info`'s point-in-time `pending` field. Profile
-first, then this is the four-bucket answer the point sample cannot
-give.
+```erlang
+{Page, Continuation} = dreamvm:native_info().
+%% Page = [{Pid, Type}, ...]
+```
 
-## State inspection: `#[derive(Inspect)]`
+Each page contains at most 256 entries. `Continuation` is
+`'$end_of_natives'` when the walk is complete. Otherwise pass the opaque value
+back to `native_info/1`:
 
-One derive renders a process's Rust state as a map-shaped term on
-demand -- serving `dreamvm_native:get_state/1` (the `:sys.get_state`
-analog), the crash dump, and any future frozen-process debugger from
-the same rendering. `#[inspect(redact(field))]` renders `'$redacted'`;
-no derive renders `'$opaque'`.
+```erlang
+{NextPage, NextContinuation} = dreamvm:native_info(Continuation).
+```
 
-Rendering runs WHERE the state lives -- a fiber answers at its next
-suspend point, a thread-tier process via control message, an async task
-on its runtime -- never by another thread poking `!Send` state. A busy
-process that does not reach a suspend within the timeout returns
-`'$busy'` (a deliberate softening of `:sys`'s exit-on-timeout: an
-introspection tool should degrade, not kill). All three sentinels are
-documented atoms: no lies, visibly.
+The enumeration is live rather than snapshot-based. Each continuation reads
+the current process table again. If native processes start or stop during a
+multi-page walk, restart the walk when an exact current set matters.
 
-## Crash forensics
+Pass a pid to `native_info/1` for the native-only fields:
 
-**The proc_lib-shaped crash report.** A native process's abnormal exit
-routes through the SAME logger crash-report path OTP processes use --
-`initial_call` (`{dreamvm_native, Type, 0}`), ancestors, the reason --
-so recon, logger handlers, and every crash-report consumer see native
-crashes in the format they already parse. Small, and on-principle: an
-operator's tooling must not need a second format for the native tier.
+```erlang
+#{
+    type := Type,
+    home := Home,
+    crate := Crate,
+    rust_memory := RustMemory,
+    pending := Pending,
+    resources := Resources,
+    dangling_imports := DanglingImports,
+    nif_interceptions := NifInterceptions
+} = dreamvm:native_info(Pid).
+```
 
-The BEAM-visible exit reason stays terse (`{rust_panic, Msg}`, bounded)
--- it fans out to every linked process. The crash DUMP carries the fat
-context: the captured Rust backtrace, the `Inspect`-rendered (redacted)
-state of the dying process, and the `build_info` manifest in every
-dump, so "which native crate versions was this node running" is never a
-forensic question. This is the same terse-reason / fat-dump split BEAM
-already practices.
+The fields are:
 
-**The tiered cross-language stack model** (the mined design, adopted):
+| Field | Meaning |
+| --- | --- |
+| `type` | The registered native process type, or `fiber` for a fiber process. |
+| `home` | `scheduler` for fibers; `host_runtime` for the other native homes. |
+| `crate` | The DREAM tier crate and version, or `unknown` when the type is not recognized. This is not the application crate that defined the service. |
+| `rust_memory` | `unknown`; DREAM does not attribute system-heap memory to individual processes yet. |
+| `pending` | `none`, `trap`, or `await`, derived from the current park state. |
+| `resources` | `unknown`; resources are counted by type at node scope, not attributed to a process. |
+| `dangling_imports` | Imports whose target disappeared after a module reload. This list is VM-wide. |
+| `nif_interceptions` | NIF packages whose `load_nif/2` call DREAM observed. This list is VM-wide. |
 
-- **Tier 1 -- crash-time stitching (cheap, ships with E3).** A stitched
-  trace is one list interleaving BEAM frames
-  (`{Module, Fun, Arity, [{file, _}, {line, _}]}`), boundary markers
-  (`{dream_boundary, import | bif | spawn, MFA}`), and Rust frames
-  (`{rust, PathBinary, [{file, _}, {line, _}]}`) -- tag-dispatchable by
-  ordinary pattern match, so existing formatters degrade gracefully
-  and native-aware ones render the whole story. (Depth default is
-  generous -- callback stacks eat frames faster than pure code.)
-- **Tier 2 -- live mixed stacks for suspended fibers.** A parked fiber
-  has a complete, walkable native stack at its suspend point; the sync
-  tier can answer "where is this process" with a genuinely mixed LIVE
-  stack, not just a crash-time one. The coroutine library documents
-  parent-stack linkage from the last resume point; NOT yet
-  spike-verified (the fiber spike tested cancellation/panic/cost, not
-  backtraces) -- verify during D3 before claiming.
-- **Tier 3 -- step-across debugging in one session:** research-grade,
-  explicitly not promised.
+A dead pid or an ordinary BEAM pid returns `undefined`. Any argument that is
+neither a pid nor a continuation raises `badarg`.
 
-Two more crash-forensics mechanisms adopted from the mining pass:
-**send-ring provenance** -- the crash path freezes a bounded
-recent-senders ring so the native crash report can answer "who sent
-this pid what, recently" without live tracing having been on; and
-**crash-loop re-arming** -- a bounded recently-crashed set means the
-SECOND crash of a crash-looping native process comes up pre-armed
-(deeper backtrace, state capture on), so the diagnostics you wish you
-had are on by the time the loop repeats.
+`native_info/0` and continuation calls scan the process table. The result is
+bounded, but the scan is O(number of processes). A pid lookup is O(1), plus
+the small registered import and interception lists included in its result.
 
-The canonical native-boundary failure of other
-ecosystems is observability that "feathers out" at the seam; DREAM
-treats cross-boundary attribution (the stitched stacks, boundary-cross
-events, reduction accounting via substrate delta R3, watchdog naming
-the native type + function on a long schedule) as part of the product,
-not tooling polish. One honest asymmetry to state with the rest:
-`process_info(group_leader)` is real on native pids, and the Logger
-bridge routes through it -- raw `println!`/stderr from native code does
-NOT follow group-leader redirection (it is host stdout); the bridge is
-the blessed path for output that should behave like BEAM IO.
+## Check resources, blocking work, and build provenance
 
-## The operator's existing tools work (verified, then claimed loudly)
+`dreamvm:resource_info/0` returns the current number of live resources for
+every registered resource type:
 
-Two mechanisms are nearly free because native processes share the BEAM
-seams by construction; both were probed as part of the E3 observability
-increment:
+```erlang
+#{socket_handle := 12, parser_state := 0} = dreamvm:resource_info().
 
-- **`erlang:trace/3` `send` on native pids -- VERIFIED and CLAIMED.**
-  Message tracing observes the mailbox seams, which native processes
-  share with BEAM processes. The `send` hook fires on the SENDER's
-  `send` opcode, before the shared `deliver_send`, so it is
-  target-agnostic: `:dbg` on a message flow INTO a Rust pid works with
-  zero native-specific machinery. Proven by
-  `send_trace_fires_when_the_target_is_a_native_process`
-  (`dreamvm-sched/tests/trace_hooks.rs`): a bytecode sender with
-  `TRACE_SEND` at a native host produces `{trace, From, send, Msg,
-  NativePid}`.
-- **`erlang:trace/3` `receive` on native pids -- VERIFIED and CLAIMED.**
-  Native receives emit at the scheduler-owned mailbox visibility seam, before
-  a detached term crosses to an async task, OS thread, or gen_server drive
-  task. This matches OTP's
-  `erl_proc_sig_queue.c::handle_message_enqueued_tracing`, which calls
-  `trace_receive` when a message becomes visible to the process. Every home
-  therefore produces `{trace, Pid, 'receive', Msg}` once per enqueued message,
-  including messages skipped by a selective receive. Sequential-trace token
-  handling stays at matched removal, matching `msg_instrs.tab::remove_message`.
-  `native_receive_trace.rs` proves exact shape and FIFO event order through the
-  public async, thread, fiber, and native gen_server boundaries;
-  `fiber_recv_refs_resolves_on_watched_reply` proves that an unmatched enqueue
-  is traced and later removal does not double-emit. The lower-level specialist
-  and sequential-token paths remain covered by `trace_hooks.rs`.
-- **seq_trace continuity** (`04-messaging.md`): the token crosses the
-  boundary invisibly, so seq-trace-based causal tooling sees one
-  system.
+12 = dreamvm:resource_info(socket_handle).
+undefined = dreamvm:resource_info(unregistered_type).
+```
 
-## Out of scope (deliberate)
+The type registry is fixed by the linked Rust binary. Types with no live
+instances remain in the map with a count of zero. `resource_info/1` expects an
+atom and raises `badarg` for other values.
 
-Live native stack traces off the crash path; cross-node aggregated
-views; any write/control surface (this family is read-only); per-fiber
-live stack-depth metrics (the debug-build red-zone probe is a build
-tool, not a runtime surface).
+`dreamvm:blocking_pool_info/0` reports DREAM work currently executing on Tokio
+blocking-pool threads:
+
+```erlang
+#{in_flight := InFlight, pool_size := PoolSize} =
+    dreamvm:blocking_pool_info().
+```
+
+`in_flight` does not include async socket waits or unrelated host tasks.
+`pool_size` is an integer when DREAM configured the runtime and knows its
+ceiling. It is `unknown` for a host-supplied or shared runtime unless the host
+provided a trustworthy limit.
+
+`dreamvm:build_info/0` identifies the inputs to an executable assembled by
+`dreamvm build`:
+
+```erlang
+Info = dreamvm:build_info(),
+#{
+    generated := Generated,
+    runtime_profile := RuntimeProfile,
+    manifest_sha256 := ManifestHash,
+    lockfile_sha256 := LockfileHash,
+    application_bundle_sha256 := BundleHash,
+    applications := Applications,
+    natives := NativeCrates
+} = Info.
+```
+
+An assembled executable reports `generated => true` and uses binaries for
+profiles, names, versions, and hashes. A normal workspace binary reports
+`generated => false`, `undefined` for unavailable provenance fields, and empty
+application and native lists. See [Building mixed-language
+applications](07-assembly.md) for the manifest and bundle formats.
+
+## Expose typed service state
+
+Derive `Inspect` for state that should be available through `sys:get_state/1`.
+Mark secrets with `#[inspect(redact)]`:
+
+```rust
+use dreamvm_native::prelude::*;
+
+#[derive(Inspect)]
+struct CounterState {
+    count: u64,
+    #[inspect(redact)]
+    access_token: String,
+}
+
+struct Counter {
+    state: CounterState,
+}
+
+#[derive(Clone, Decode, Encode, Request)]
+#[term(tuple)]
+#[reply(u64)]
+struct GetCount;
+
+impl TypedGenServer for Counter {
+    type Calls = GetCount;
+    type Cast = NoMessage;
+    type Info = NoMessage;
+
+    fn handle_foreign(&mut self, _term: TermRef<'_>) -> TypedAction {
+        TypedAction::Continue
+    }
+
+    fn inspect_state(&self) -> Option<&dyn Inspect> {
+        Some(&self.state)
+    }
+}
+
+impl HandleCall<GetCount> for Counter {
+    fn handle_call(&mut self, _request: GetCount) -> TypedCallReply<u64> {
+        TypedCallReply::Reply(self.state.count)
+    }
+}
+```
+
+The derived value is a map whose atom keys are the Rust field names.
+Non-redacted fields use `Encode`; the marked field becomes `'$redacted'`.
+Rendering happens in the service task, where the state lives.
+
+From BEAM code:
+
+```erlang
+#{count := Count, access_token := '$redacted'} = sys:get_state(CounterPid).
+```
+
+If a typed service does not opt in through `inspect_state`, its state is
+`'$opaque'`. `sys:get_state/1` keeps OTP's failure behavior, including exiting
+the caller on timeout or a missing process. The planned
+`dreamvm_native:get_state/1` wrapper with a `'$busy'` result is not shipped.
+
+## Trace messages across the boundary
+
+Receive tracing works across every public native process home:
+
+```erlang
+1 = erlang:trace(NativePid, true, [
+    'receive',
+    {tracer, TracerPid}
+]).
+```
+
+Receive events have the ordinary shape:
+
+```erlang
+{trace, NativePid, 'receive', Message}
+```
+
+For native process homes, the receive event is emitted when the message
+becomes visible in the mailbox, before it crosses to the async task, thread,
+fiber, or typed gen server. A message skipped by selective receive is therefore
+traced once when it arrives, not again when it is later selected. Sequential
+trace tokens are applied when the matched message is removed.
+
+Send tracing is attached to the sender, not the destination. A traced BEAM
+sender reports the ordinary event when it sends to a native pid:
+
+```erlang
+1 = erlang:trace(BeamSenderPid, true, [send, {tracer, TracerPid}]).
+%% {trace, BeamSenderPid, send, Message, NativePid}
+```
+
+Outbound sends originating from native process homes do not all emit the
+corresponding sender-side event yet. In particular, fiber sends and messages
+routed through the host ingress bypass the interpreter's send-trace hook. This
+gap is tracked in the [interop issue register](known-issues.md).
+
+DREAM does not yet emit a separate Rust/BEAM boundary event or provide mixed
+Rust and BEAM stack traces. Message tracing shows the shared process boundary;
+it does not profile time spent inside a Rust callback or offload.
+
+## Query from Rust
+
+An off-VM Rust caller can invoke the same BEAM functions through `Node::eval`.
+Use `OwnedTerm` when the result is intentionally open-ended:
+
+```rust
+use std::time::Duration;
+use dreamvm_native::prelude::*;
+
+let lens: OwnedTerm = node
+    .eval(
+        "dreamvm",
+        "native_info",
+        std::slice::from_ref(&process),
+        Duration::from_secs(2),
+    )
+    .await?;
+```
+
+The facade exports `ProcessSummary` and `MemoryStats` value types, but `Node`
+does not yet expose direct typed readers for them. It also exports `TypedTable`,
+whose registry-backed constructors are not currently reachable through the
+one-dependency application facade. These gaps are tracked in the [interop issue
+register](known-issues.md).
+
+For how Rust panics and BEAM exits appear to linked processes and monitors, see
+[Failures, exits, and cancellation](05-lifecycle.md).

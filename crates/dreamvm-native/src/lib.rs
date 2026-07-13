@@ -110,9 +110,9 @@ pub mod codec {
     //! implementation. Most protocol types should derive `Encode`; transparent
     //! wrappers can implement it by delegating to their inner value.
     //!
-    //! [`Inspect`] (`#[derive(Inspect)]`) is the observability sibling: it
-    //! renders a process's state as a map for `dreamvm_native:get_state/1` / the
-    //! crash dump, with `#[inspect(redact)]` fields hidden behind `'$redacted'`.
+    //! [`Inspect`] (`#[derive(Inspect)]`) renders typed service state as a map
+    //! for `sys:get_state/1`, with `#[inspect(redact)]` fields hidden behind
+    //! `'$redacted'`.
     pub use dreamvm_nif::traits::{Decode, DecodeRef, Encode, Inspect};
     pub use dreamvm_nif::{
         BeamException, BigInt, Bytes, ConvError, ExceptionClass, IoData, OwnedTerm, TermBuilder,
@@ -391,26 +391,21 @@ pub mod resources {
 }
 
 pub mod introspection {
-    //! Typed reads of the BEAM side from Rust -- the E3 introspection twin
-    //! (from `dreamvm-bif-traits` + `dreamvm-host-runtime`).
+    //! Candidate typed views of BEAM runtime state.
     //!
-    //! **Stability: experimental.** The E3 observability surface; grows as more
-    //! typed reads land.
+    //! **Stability: experimental.** These values are used by runtime
+    //! integration, but the application facade is not complete.
     //!
-    //! Direct, typed reads with NO eval hop, in two caller contexts. On the
-    //! scheduler thread, an [`Env`](crate::env::Env) reads the authoritative
-    //! `ProcessTable` in place -- `env.registered()`, `env.nodes()`,
-    //! `env.process_summary(pid)`, `env.memory()`, all returning the typed
-    //! [`ProcessSummary`] / [`MemoryStats`] here. Off the VM, the same reads are
-    //! a stated `SubstrateQuery` round-trip on the host substrate handle (a
-    //! cross-process `process_info` is scheduler-owned state, so the honest form
-    //! is a round-trip, never a racy raw read). For ETS, [`TypedTable::size`] /
-    //! [`TypedTable::memory_words`] are the typed `ets:info` reads
-    //! ([`TypedTableError`] on a decode/registry failure).
+    //! [`ProcessSummary`] and [`MemoryStats`] describe scheduler-owned state.
+    //! The lower-level runtime can read them directly or through its substrate
+    //! query channel. [`TypedTable::size`] and [`TypedTable::memory_words`]
+    //! expose the corresponding ETS measurements.
     //!
-    //! Honesty rule (`08-observability.md`): every field is REAL VM-tracked
-    //! state. Rust-side (system-heap) state is NOT here -- that lives in
-    //! `dreamvm:native_info`, honestly labelled.
+    //! `Node` does not yet expose direct readers for the summary types, and
+    //! applications cannot obtain the registry needed to construct a
+    //! [`TypedTable`] through this facade. Use `Node::eval` with the BEAM
+    //! introspection functions until that API is complete. Rust-owned heap
+    //! memory is not included in these values.
     pub use dreamvm_bif_traits::{MemoryStats, ProcessSummary};
     pub use dreamvm_host_runtime::{TypedTable, TypedTableError};
 }

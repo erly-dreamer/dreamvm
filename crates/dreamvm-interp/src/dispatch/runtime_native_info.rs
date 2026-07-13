@@ -1,4 +1,4 @@
-//! `dreamvm:native_info/0,1` -- the native-tier lens (v0.8 E3).
+//! Runtime support for `dreamvm:native_info/0,1`.
 //!
 //! The point-in-time introspection surface for DREAM's native (Rust-tier)
 //! processes: which pids are native, what kind each is, where its body runs,
@@ -7,23 +7,18 @@
 //! native pid (per `08-observability.md`), `native_info` answers the
 //! native-only fields that have no BEAM analogue.
 //!
-//! This is homed in `dreamvm-interp` (layer 7), NOT in the `dreamvm-bif-erlang`
-//! (layer 6) `dreamvm_mod` where its siblings (`resource_info`, `build_info`,
-//! `blocking_pool_info`) live, because it aggregates two layer-7-reachable
-//! sources a layer-6 BIF body cannot see: the code server's observed NIF
-//! interceptions and the native-import registry's dangling imports (the E2
-//! layering breadcrumb). It mirrors `dispatch::runtime_system_info`'s
-//! `erlang:system_info/1` interception precedent exactly: a runtime-BIF
-//! interception threaded the `ProcessBifCtx`, gated by
-//! [`super::super::runtime_bif_may_intercept`] and routed from
+//! This lives in `dreamvm-interp` rather than the lower-layer
+//! `dreamvm-bif-erlang` module because it reads two interpreter-owned sources:
+//! the code server's observed NIF interceptions and the native-import
+//! registry's dangling imports. It follows `runtime_system_info`'s
+//! interception pattern: the dispatcher threads a `ProcessBifCtx`, gates it
+//! with [`super::super::runtime_bif_may_intercept`], and routes it from
 //! [`super::super::dispatch_runtime_bif`].
 //!
-//! Honesty posture (`08-observability.md`): a marked sentinel beats a plausible
-//! lie. `rust_memory` is the atom `unknown` (no per-process system-heap
-//! attribution at v1); `resources` is `[]` (resource ownership is not attributed
-//! per-process -- the node-wide counts live in `dreamvm:resource_info/0`);
-//! `crate` is the atom `unknown` for an unrecognised native type rather than a
-//! guessed crate. Nothing here is fabricated.
+//! Fields DREAM cannot measure use the atom `unknown`. This currently applies
+//! to per-process system-heap memory, per-process resource attribution, and the
+//! crate for an unrecognised native type. Node-wide resource counts remain
+//! available through `dreamvm:resource_info/0`.
 
 use dreamvm_error::Exception;
 use dreamvm_process::{Process, ProcessStatus};
@@ -34,13 +29,11 @@ use crate::ProcessBifCtx;
 
 /// The module atom `install_rust_host` stamps onto a native pid's
 /// `initial_call` (`{dreamvm_native, TypeName, 0}`). The middle element is the
-/// E3 native TypeName.
+/// registered native type name.
 const NATIVE_MODULE: &str = "dreamvm_native";
 
-/// The per-page cap on `native_info/0` enumeration. The verb contract
-/// (`08-observability.md`) bounds enumeration verbs so neither a REPL user nor a
-/// future agent can materialise an unbounded term by walking a large node; the
-/// underlying scan is O(n_processes) but the RESULT is capped and continued.
+/// The per-page cap on `native_info/0` enumeration. The underlying scan is
+/// O(number of processes), but the returned term is bounded and continued.
 const NATIVE_INFO_PAGE: usize = 256;
 
 /// The opaque continuation head returned by `native_info/0` and consumed by
@@ -48,19 +41,15 @@ const NATIVE_INFO_PAGE: usize = 256;
 /// `native_info/0` starts the walk, `native_info(Continuation)` resumes it.
 const CONT_TAG: &str = "$dreamvm_native_info_cont";
 
-/// The `dreamvm:*` names this layer-7 lens owns, each with its stability tier.
+/// The `dreamvm:*` names this runtime hook owns, with their stability tier.
 ///
-/// This is the SINGLE SOURCE OF TRUTH for the interception, not a mirror of it:
+/// This is the source of truth for the interception:
 /// [`super::super::runtime_bif_may_intercept`] answers from this table, so a
 /// name absent here is not intercepted at all. `cargo xtask surface-inventory`
-/// reads the same table to render the E3b surface page -- an interception can
-/// therefore never ship without a tier, and the page can never drift from the
-/// gate.
+/// reads the same table, keeping the generated surface inventory in sync.
 ///
-/// The tiers carry the `09-acceptance.md` gate-4 vocabulary
-/// (experimental / candidate / stable); `native_info` is `experimental` because
-/// its paged-continuation shape is one release old and its per-process
-/// descriptor is still growing (`08-observability.md`).
+/// `native_info` remains experimental because its per-process descriptor is
+/// still growing.
 pub(crate) const INTERCEPTS: &[(&str, u32, &str)] = &[
     ("native_info", 0, "experimental"),
     ("native_info", 1, "experimental"),
@@ -80,11 +69,11 @@ fn binary(s: &str) -> Term {
     Term::binary(s.as_bytes().to_vec())
 }
 
-/// The E3 native TypeName for a process, or `None` if it is not a native pid.
+/// The registered native type for a process, or `None` for a BEAM process.
 ///
 /// Two markers make a pid native, matching the two spawn paths:
 /// - `flags.is_fiber` -- a fiber process (its synthetic `dreamvm_fiber:boot/1`
-///   `initial_call` does NOT carry the `dreamvm_native` stamp, so the fiber flag
+///   `initial_call` does not carry the `dreamvm_native` stamp, so the fiber flag
 ///   is the authoritative marker);
 /// - `initial_call == {dreamvm_native, TypeName, 0}` -- every host installed
 ///   through `Scheduler::install_rust_host` (gen_server / supervisor / async /
@@ -101,12 +90,9 @@ fn native_type_of(proc: &Process) -> Option<String> {
     }
 }
 
-/// `home => scheduler | host_runtime`: WHERE a native type's body runs. A fiber
-/// is polled in-scheduler (permanently `TrapWaiting`, R5-pinned, driven on the
-/// scheduler thread via `poll_fiber_trap`); every other native tier runs in the
-/// `dreamvm-host-runtime` layer (tokio-driven gen_server / async / thread tasks
-/// and the drive-pass-driven system hosts). A real structural property of the
-/// tier, not a fabricated field.
+/// `home => scheduler | host_runtime`: where a native type's body runs. A fiber
+/// is polled on the scheduler thread through `poll_fiber_trap`; every other
+/// native type runs through `dreamvm-host-runtime`.
 fn native_home(type_name: &str) -> &'static str {
     match type_name {
         "fiber" => "scheduler",
@@ -116,13 +102,10 @@ fn native_home(type_name: &str) -> &'static str {
 
 /// `crate` -- the DREAM crate a native type's code lives in, as
 /// `#{name => Binary, version => Binary}`, or the atom `unknown` for an
-/// unrecognised type (no guessing -- the no-fabrication rule). The version is
-/// the DREAM workspace version (every first-party crate versions together).
+/// unrecognised type. The version is the DREAM workspace version.
 ///
-/// This reports the TIER crate, not a third-party consumer crate: a ported
-/// native crate runs AS one of these tiers, so the honest answer to "what native
-/// code executes this pid" at the tier boundary is the tier crate. Per-consumer
-/// attribution is not tracked at v1 (the same posture as `rust_memory`).
+/// This reports the runtime-tier crate, not the application crate that defined
+/// the service. Per-application attribution is not currently tracked.
 fn native_crate(type_name: &str) -> Term {
     let name = match type_name {
         "fiber" => "dreamvm-fiber",
@@ -139,16 +122,18 @@ fn native_crate(type_name: &str) -> Term {
 }
 
 /// `pending => none | trap | await`: the momentary deschedule state, derived
-/// from the real park machinery (never a guess). The A5 native mailbox-await
-/// takes precedence (it is the native-await seam), then a blocking-I/O trap,
-/// then a parked fiber (awaiting its resume condition), else `none`.
+/// from the process's park machinery. A native mailbox wait takes precedence,
+/// followed by a parked fiber, then an ordinary async trap.
 fn native_pending(proc: &Process) -> &'static str {
     if proc.mailbox_await.is_some() {
         "await"
+    } else if proc.flags.is_fiber && proc.fiber_park().is_some() {
+        // A fiber keeps its coroutine driver in `pending_trap` for its entire
+        // lifetime. The more specific park record describes what it is
+        // actually waiting for and must take precedence over that carrier.
+        "await"
     } else if proc.status == ProcessStatus::TrapWaiting && proc.pending_trap.is_some() {
         "trap"
-    } else if proc.flags.is_fiber && proc.fiber_park().is_some() {
-        "await"
     } else {
         "none"
     }
@@ -177,9 +162,8 @@ fn dangling_imports_term(ctx: &ProcessBifCtx<'_>) -> Term {
 }
 
 /// The node-wide observed NIF interceptions (the code server's load-time
-/// fake-ok set) as `[Binary]` of package names. The second of the two E3
-/// aggregation sources (the C4 breadcrumb); read off `ctx.code_server` under
-/// the same lock the `system_info(loaded)` arm uses.
+/// fake-ok set) as `[Binary]` of package names. This uses the same code-server
+/// lock as the `system_info(loaded)` arm.
 fn nif_interceptions_term(ctx: &ProcessBifCtx<'_>) -> Term {
     let guard = ctx
         .code_server
@@ -199,7 +183,7 @@ fn nif_interceptions_term(ctx: &ProcessBifCtx<'_>) -> Term {
 }
 
 /// Collect the native pids in a stable (pid-sorted) order, paired with their
-/// TypeName. Full O(n_processes) scan; the caller pages the RESULT.
+/// type name. This scans the process table; the caller pages the result.
 fn collect_natives(ctx: &ProcessBifCtx<'_>) -> Vec<(ErlPid, String)> {
     let mut natives: Vec<(ErlPid, String)> = ctx
         .table
@@ -255,16 +239,15 @@ fn pid_lens(ctx: &ProcessBifCtx<'_>, pid: &ErlPid) -> Term {
         (atom("type"), atom(&ty)),
         (atom("home"), atom(native_home(&ty))),
         (atom("crate"), native_crate(&ty)),
-        // No per-process system-heap attribution at v1 (an opt-in
-        // counting-allocator build can upgrade this later, never by default).
+        // DREAM does not attribute system-heap memory to individual processes.
         (atom("rust_memory"), atom("unknown")),
         (atom("pending"), atom(pending)),
-        // Resource ownership is not attributed per-process at v1; the node-wide
-        // counts live in `dreamvm:resource_info/0`.
-        (atom("resources"), Term::nil()),
-        // The two-source node-wide native-health aggregation (the C4
-        // breadcrumb): surfaced on the native lens because "which native imports
-        // are broken" is exactly the question a native pid's failing call raises.
+        // Resource ownership is not attributed per-process. An empty list would
+        // look like a measured zero, so use the same explicit sentinel as the
+        // unavailable memory measurement.
+        (atom("resources"), atom("unknown")),
+        // These node-wide fields help diagnose native calls even though their
+        // values are not specific to this process.
         (atom("dangling_imports"), dangling_imports_term(ctx)),
         (atom("nif_interceptions"), nif_interceptions_term(ctx)),
     ])
@@ -272,9 +255,8 @@ fn pid_lens(ctx: &ProcessBifCtx<'_>, pid: &ErlPid) -> Term {
 
 /// `dreamvm:native_info/0,1` interception.
 ///
-/// Cost classes (the `08-observability.md` verb contract -- every verb carries
-/// one):
-/// - `native_info/0`: **O(n_processes)** table scan; the RESULT is bounded to
+/// Cost classes:
+/// - `native_info/0`: **O(n_processes)** table scan; the result is bounded to
 ///   [`NATIVE_INFO_PAGE`] entries with a continuation.
 /// - `native_info(Pid)`: **O(1)** process lookup + O(dangling_imports) +
 ///   O(interceptions) node-wide reads (both small, registry-bounded).
@@ -321,7 +303,7 @@ mod tests {
     use crate::ProcessBifCtx;
     use dreamvm_atom_table::AtomTable;
     use dreamvm_bif_erlang::ProcessBifTable;
-    use dreamvm_process::{ProcessTable, SpawnOpts};
+    use dreamvm_process::{FiberPark, ProcessTable, SpawnOpts};
     use dreamvm_term::{AtomIndex, Pid, ReprView};
     use std::sync::Arc;
 
@@ -410,8 +392,8 @@ mod tests {
         assert!(types.contains(&"fiber".to_string()));
     }
 
-    /// native_info(Pid) on a host reports the full 08 shape with honest
-    /// sentinels; the fiber reports the scheduler home + dreamvm-fiber crate.
+    /// A host reports the complete process lens; a fiber reports its scheduler
+    /// home and `dreamvm-fiber` crate.
     #[test]
     fn native_info_1_pid_lens_shape() {
         let atoms = Arc::new(AtomTable::default());
@@ -433,7 +415,7 @@ mod tests {
         assert_eq!(map_get(&lens, "home"), atom("host_runtime"));
         assert_eq!(map_get(&lens, "rust_memory"), atom("unknown"));
         assert_eq!(map_get(&lens, "pending"), atom("none"));
-        assert_eq!(map_get(&lens, "resources"), Term::nil());
+        assert_eq!(map_get(&lens, "resources"), atom("unknown"));
         assert_eq!(map_get(&lens, "dangling_imports"), Term::nil());
         // crate => #{name => <<"dreamvm-host-runtime">>, version => _}
         let crate_map = map_get(&lens, "crate");
@@ -459,6 +441,36 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(ans, atom("undefined"));
+    }
+
+    #[test]
+    fn native_pending_distinguishes_a_fiber_park_from_an_ordinary_trap() {
+        let atoms = Arc::new(AtomTable::default());
+        let mut table = ProcessTable::new(Arc::clone(&atoms));
+        let fiber = table.spawn(SpawnOpts::default());
+        let trapped = table.spawn(SpawnOpts::default());
+
+        for pid in [&fiber, &trapped] {
+            let future: dreamvm_process::TrapFuture = Box::pin(async { Ok(Term::nil()) });
+            assert!(table.install_pending_trap(pid, future));
+        }
+        let fiber_proc = table.get_mut(&fiber).expect("fiber exists");
+        fiber_proc.flags.is_fiber = true;
+        fiber_proc.set_fiber_park(FiberPark::Sleep { deadline_ms: 10 });
+        stamp_native(&mut table, &trapped, "async");
+
+        let bt = ProcessBifTable::new();
+        let ctx = ProcessBifCtx::for_test(&mut table, &bt, &atoms);
+
+        let fiber_lens = dispatch("native_info", 1, &[Term::pid(Pid::new(fiber))], &ctx)
+            .expect("native_info is intercepted")
+            .expect("fiber lens succeeds");
+        assert_eq!(map_get(&fiber_lens, "pending"), atom("await"));
+
+        let trap_lens = dispatch("native_info", 1, &[Term::pid(Pid::new(trapped))], &ctx)
+            .expect("native_info is intercepted")
+            .expect("trap lens succeeds");
+        assert_eq!(map_get(&trap_lens, "pending"), atom("trap"));
     }
 
     /// A non-pid, non-continuation argument is `badarg`.

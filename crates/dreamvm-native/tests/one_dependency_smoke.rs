@@ -55,7 +55,7 @@ mod author_surface {
     type NamesIoData = IoData;
     fn names_decode_ref<'a, T: DecodeRef<'a>>() {}
 
-    // E3: the Inspect derive + trait (state -> map for get_state / crash dump).
+    // The Inspect derive and trait render typed state for sys:get_state/1.
     #[derive(Inspect)]
     struct Rendered {
         n: u32,

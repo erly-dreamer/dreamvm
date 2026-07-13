@@ -67,7 +67,7 @@ impl<T: Encode + ?Sized> Encode for &T {
     }
 }
 
-/// Render process state as a map-shaped BEAM term for diagnostics.
+/// Render typed service state as a map-shaped BEAM term for `sys:get_state/1`.
 ///
 /// `#[derive(Inspect)]` uses field names as keys. `#[inspect(redact)]` replaces
 /// a value with `'$redacted'`; state without an inspector renders as

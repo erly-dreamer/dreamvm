@@ -201,6 +201,11 @@ Current quality-of-life candidates:
   variable.
 - **Native observability completion.** Add the `dreamvm_native:get_state/1`
   timeout-softening client wrapper over the working `sys:get_state/1` transport.
+  Emit sender-side `erlang:trace/3` events for fiber and host-originated sends
+  with the real native pid as sender.
+  Give `Node` application-facing typed process and memory reads, and either
+  provide an application-owned route to construct `TypedTable` or remove the
+  currently unreachable introspection exports from the facade.
 - **Reusable distribution composition.** Move node identity, EPMD and listener
   setup, distribution polling and queue drains, reconnects, and shutdown behind
   host-runtime before adding named distributed `DreamConfig` or an in-process

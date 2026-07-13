@@ -442,11 +442,11 @@ fn encode_struct_owned_body(
 // #[derive(Inspect)]
 // ===========================================================================
 
-/// Derive `Inspect`: render this struct's state as a map-shaped term for
-/// `dreamvm_native:get_state/1` / the crash dump (v0.8 E3). Each named field
-/// renders `field => value` (the value via its `Encode`); a field marked
-/// `#[inspect(redact)]` renders `field => '$redacted'` instead. Structs only --
-/// process state is a struct, and a map needs field names.
+/// Derive `Inspect` for typed service state exposed through `sys:get_state/1`.
+///
+/// Each named field renders as `field => value` through its `Encode`
+/// implementation. `#[inspect(redact)]` renders that field as `'$redacted'`.
+/// Only structs with named fields are supported.
 #[proc_macro_derive(Inspect, attributes(inspect))]
 pub fn derive_inspect(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);

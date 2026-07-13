@@ -530,7 +530,7 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
     <div id="tb-dangling-imports">{@panel["lens"]["dangling_imports"]}</div>
     <div id="tb-ex-tokenize-loaded">{to_string(@panel["ex_tokenize_loaded"])}</div>
 
-    <h2>honest sentinels -- the VM does not know these, and says so</h2>
+    <h2>runtime measurements and unavailable values</h2>
     <div id="tb-rust-memory">{@panel["lens"]["rust_memory"]}</div>
     <div id="tb-native-resources">{@panel["lens"]["resources"]}</div>
     <div id="tb-pool-size">{@panel["pool_size"]}</div>
@@ -628,11 +628,10 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
       # "0 bytes of Rust memory" would be a fabrication with a plausible face.
       "rust_memory" => honest(Map.fetch!(lens, :rust_memory)),
       "pending" => honest(Map.fetch!(lens, :pending)),
-      # Also a sentinel, and a subtler one: `[]` here does NOT mean "holds no
-      # resources", it means "resource ownership is not attributed per-process".
-      # Rendering it as a count of zero would invent an attribution the VM does
-      # not perform, so it is labelled rather than counted.
-      "resources" => honest_resources(Map.fetch!(lens, :resources)),
+      # Resource ownership is not attributed per process. Keep the VM's
+      # `unknown` sentinel instead of presenting the missing measurement as an
+      # empty collection.
+      "resources" => honest(Map.fetch!(lens, :resources)),
       "dangling_imports" => length(Map.fetch!(lens, :dangling_imports)),
       # The panel's tie back to element 1: `ex_tokenize`'s `load_nif` was
       # intercepted at load, and the VM remembers that it was.
@@ -660,10 +659,6 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
   defp honest(v) when is_integer(v), do: Integer.to_string(v)
   defp honest(v) when is_binary(v), do: v
   defp honest(v) when is_atom(v), do: Atom.to_string(v)
-
-  # `resources => []` is a "not measured" sentinel, not a zero. Say so.
-  defp honest_resources([]), do: "[] (not attributed per-process)"
-  defp honest_resources(list), do: Enum.map_join(list, ",", &to_string/1)
 
   # The registered native process, as a string the wire can carry. `nil` while a
   # restart is in flight, which is a real state the test has to be able to see.

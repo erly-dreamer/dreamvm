@@ -1,9 +1,9 @@
-//! `#[derive(Inspect)]` + the `'$redacted'` / `'$opaque'` sentinels (v0.8 E3).
+//! `#[derive(Inspect)]` and the `'$redacted'` / `'$opaque'` sentinels.
 //!
 //! Inspect renders a struct's state as a map-shaped term for
-//! `dreamvm_native:get_state/1` / the crash dump; a `#[inspect(redact)]` field
-//! renders `'$redacted'`. The `'$opaque'` fallback for a non-Inspect state is
-//! the `inspect_state` render-hook default, tested at the gen_server host tier.
+//! `sys:get_state/1`; a `#[inspect(redact)]` field renders `'$redacted'`. The
+//! `'$opaque'` fallback for a non-Inspect state is the `inspect_state`
+//! render-hook default, tested at the gen_server host tier.
 
 use dreamvm_nif::{Encode, Inspect};
 use dreamvm_term::{ReprView, Term};
