@@ -53,8 +53,9 @@
 //! `connection_information`, `cipher_suites`, `getstat`) stay synchronous; the
 //! sync syscalls they make (`getsockopt`/`setsockopt`, local-addr reads) use
 //! `std`/`socket2` types directly rather than blocking on a tokio future.  The
-//! TLS resource tables are global (`OnceLock<Mutex<HashMap>>`) so a worker
-//! thread can resolve a socket handle.  See
+//! TLS resources and client sessions live in the current VM's `TlsRegistry`.
+//! Accept/connect futures capture that registry before moving to a worker, so
+//! off-thread completion never depends on thread-local ambient state. See
 //! `docs/design/03-concurrency-run-loop.md`.
 //!
 //! ## Layer
@@ -92,6 +93,7 @@ pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable, SslHoBifTable};
 // client) can drive the exact accept path `transport_accept` traps into.
 pub use resource::{SniFunState, TlsListenerCell};
 pub use tls::tls_listener_accept_sni;
+pub use tls::{TlsRegistry, clear_current_tls_registry, set_current_tls_registry};
 // End-to-end proof seam for `{verify_fun, {F, InitState}}`: runs the fun per
 // presented certificate on the VM through the native-callback handle (the exact
 // logic the rustls verifier wrappers run). Exposed (doc-hidden) so a real

@@ -5,7 +5,7 @@ Milestone: v0.4 (C2); post-v0.4 audit (iodata send, option-error shapes,
   function_clause guard, buffered recv, oracle reason-checks); v0.5 A6
   follow-ups (controlling_process/2 owner re-target, read/write half split);
   v0.5 K1 (transport_accept/accept/recv/send trap via the shared
-  `dreamvm_bif_inet::trap_io`; global TLS resource tables);
+  `dreamvm_bif_inet::trap_io`; VM-owned TLS registry);
   v0.6 Network/TLS surface (ssl:connect/3,4; setopts/getopts real kernel
   socket options; ssl:cipher_suites/2,3; ssl:filter_cipher_suites/2;
   ssl:connection_information/1,2; ssl:getstat/{1,2} stub counters;
@@ -133,8 +133,9 @@ configured -- see *Server-side mutual TLS* below.
   on a tokio worker task; the scheduler parks the caller and resumes it with the
   result) rather than `Handle::block_on`-ing the scheduler thread. `close`,
   `peercert`, `setopts`, `getopts`, `handshake` stay synchronous (no peer wait).
-  The TLS resource tables moved thread-local -> `OnceLock<Mutex<HashMap>>` for
-  the same worker-thread reason as `dreamvm-bif-inet`. Convention:
+  TLS listeners, sockets, and client session stores now live in one VM-owned
+  `TlsRegistry`. Accept/connect futures capture its `Arc` before crossing to a
+  worker, then register completion through that explicit owner. Convention:
   `docs/design/03-concurrency-run-loop.md`.
 
 ## Out of scope
@@ -355,17 +356,17 @@ pid not threaded through the BIF surface) -- same as `dreamvm-bif-inet`.
 
 ## Owner-EOL sweep -- `close_owned_sockets_for_owner` (task #63)
 
-`pub fn close_owned_sockets_for_owner(owner: &dreamvm_term::Pid, handle: &tokio::runtime::Handle) -> usize`
+`pub fn close_owned_sockets_for_owner(registry: &TlsRegistry, owner: &dreamvm_term::Pid, handle: &tokio::runtime::Handle) -> usize`
 (in `crates/dreamvm-bif-ssl/src/tls.rs`, re-exported from `crates/dreamvm-bif-ssl/src/lib.rs`)
 is the TLS counterpart of `dreamvm_bif_inet::close_owned_sockets_for_owner`.
 It is called from the same scheduler `close_owned_ports` path on process exit.
-For every entry in `TLS_SOCKET_TABLE` / `TLS_LISTENER_TABLE` whose recorded
+For every socket/listener entry in that VM registry whose recorded
 owner matches the dying pid it:
 
 1. Deregisters active-mode delivery (`socket_delivery::deregister(id)`).
 2. Closes the fd via `tls_socket_close` / `tls_listener_close` on the
    inner `Arc<Mutex<...>>` handles (the `ssl:close/1` path).
-3. Removes the table entry, dropping the table's `Resource<T>` clone.
+3. Removes the registry entry, dropping the registry's `Resource<T>` clone.
 
 Removing the table entry releases the refcount floor that kept
 `ForceCloseResourceDropHook` from firing; the GC can then free the
@@ -602,7 +603,7 @@ handshake on a verify reject -- see the backlog `Network / TLS` entry; the
 oracle uses single-shot responders to stay green.
 
 The underlying socket is wrapped in `TlsStreamWrapper::Client` and
-registered in `TLS_SOCKET_TABLE`. All post-connect BIFs (send/recv/close/
+registered in the current VM's `TlsRegistry`. All post-connect BIFs (send/recv/close/
 setopts/getopts/peercert/connection_information) work on client sockets
 identically to server sockets.
 
@@ -1281,9 +1282,9 @@ OTP: `ssl:connect/3,4` client cert options `lib/ssl/src/ssl.erl:1091-1095`;
 The OTP-observable *automatic* resumption modes are wired:
 
 - **Client `{session_tickets, auto}` (TLS 1.3)** and **`{reuse_sessions, true}`
-  (TLS 1.2)** install resumption over a **process-global shared
-  `ClientSessionStore`** (`CLIENT_SESSION_STORE`, a 256-entry in-memory cache
-  -- rustls's recommended default), so a later `ssl:connect` to the same server
+  (TLS 1.2)** install resumption over the **current VM's shared
+  `ClientSessionStore`** (a 256-entry in-memory cache -- rustls's recommended
+  default), so a later `ssl:connect` in that VM to the same server
   reuses an earlier connection's ticket / session id and performs an
   abbreviated handshake. This mirrors OTP's per-VM `ssl_session_cache`. The
   store is keyed internally by server name, so different hosts do not
@@ -1294,7 +1295,7 @@ The OTP-observable *automatic* resumption modes are wired:
   `ServerCertVerifier` and `ResolvesClientCert` `Arc`s it was created with
   (`persist::compatible_config` uses `Weak::ptr_eq`). Because DREAM rebuilds
   `ClientConfig` per `ssl:connect`, the resumption path reuses **shared `Arc`s**:
-  a process-global `VerifyNone` + no-auth resolver for `verify_none`, and a
+  an immutable process-global `VerifyNone` + no-auth resolver for `verify_none`, and a
   per-root-set-cached `WebPkiServerVerifier` (`VERIFY_PEER_VERIFIERS`, keyed by
   the sorted trust-anchor DER bytes) for `verify_peer`. Without this, every
   connect would build a fresh verifier and resumption would never engage.

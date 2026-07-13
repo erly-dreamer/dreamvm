@@ -41,6 +41,7 @@
 //! - `ssl:setopts/2`:           `lib/ssl/src/ssl.erl:setopts/2`
 //! - `ssl:getopts/2`:           `lib/ssl/src/ssl.erl:getopts/2`
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::BufReader;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -86,51 +87,27 @@ use crate::resource::{
 use dreamvm_bif_inet::{trap_io, trap_io_build};
 
 // ---------------------------------------------------------------------------
-// Resource tables (v0.4 bridging pattern)
+// VM-owned TLS resources and session state
 // ---------------------------------------------------------------------------
-//
-// Mirrors the thread-local table pattern from `dreamvm-bif-inet::tcp`.
-// At v0.5 a proper typed-downcast API in `dreamvm-resources` will replace this.
 
-// K1: process-global (`Mutex<HashMap>`) rather than thread-local, for the same
-// reason as `dreamvm-bif-inet::tcp` -- a trapping blocking BIF spawns a tokio
-// driver task on a worker thread that must register the accepted socket and
-// build the result term itself. See the inet table comment for the full
-// rationale.
-static TLS_LISTENER_TABLE: OnceLock<StdMutex<HashMap<usize, Resource<TlsListenerState>>>> =
-    OnceLock::new();
-static TLS_SOCKET_TABLE: OnceLock<StdMutex<HashMap<usize, Resource<TlsSocketState>>>> =
-    OnceLock::new();
-
-/// Process-global client session store for TLS session resumption.
+/// Client session store for TLS session resumption within one VM.
 ///
 /// rustls's resumption is keyed off a `ClientSessionStore` carried by the
 /// `ClientConfig`. DREAM rebuilds a fresh `ClientConfig` on every
 /// `ssl:connect/3,4` call, so a per-config store (rustls's default) is
 /// created and dropped each call -- a second connect could never reuse the
-/// first connect's ticket/session. Sharing one process-global store across
-/// every `ssl:connect` makes resumption observable: the ticket a server
+/// first connect's ticket/session. Sharing one store across every
+/// `ssl:connect` in the same VM makes resumption observable: the ticket a server
 /// issues on the first connection is found and offered on the second.
 ///
 /// This mirrors OTP's per-VM session cache (`ssl_session_cache`), which is a
-/// single process-wide table the client consults across `ssl:connect` calls.
+/// single VM-wide table the client consults across `ssl:connect` calls.
 /// The store is keyed internally by server name, so connections to different
 /// hosts do not cross-contaminate. 256 entries matches rustls's own default
 /// (`Resumption::in_memory_sessions`).
 ///
 /// OTP: `ssl_manager` / `ssl_session_cache` (`lib/ssl/src/ssl_session.erl`);
 /// `{reuse_sessions, true}` and `{session_tickets, auto}` consult this cache.
-static CLIENT_SESSION_STORE: OnceLock<Arc<dyn rustls::client::ClientSessionStore>> =
-    OnceLock::new();
-
-/// Return the shared process-global client session store, initialising it on
-/// first use with a 256-entry in-memory cache (rustls's recommended default).
-fn client_session_store() -> Arc<dyn rustls::client::ClientSessionStore> {
-    CLIENT_SESSION_STORE
-        .get_or_init(|| Arc::new(rustls::client::ClientSessionMemoryCache::new(256)))
-        .clone()
-}
-
 /// A `ClientSessionStore` wrapper implementing OTP's `{session_tickets, manual}`
 /// *receive-but-never-auto-resume* policy.
 ///
@@ -232,21 +209,122 @@ impl rustls::client::ClientSessionStore for ManualTicketStore {
     }
 }
 
-/// Process-global `{session_tickets, manual}` store -- the shared cache wrapped
-/// so received tickets are stored but never auto-taken (see `ManualTicketStore`).
-static MANUAL_TICKET_STORE: OnceLock<Arc<dyn rustls::client::ClientSessionStore>> = OnceLock::new();
+/// Live TLS resources and session resumption state owned by one VM.
+pub struct TlsRegistry {
+    listeners: StdMutex<HashMap<usize, Resource<TlsListenerState>>>,
+    sockets: StdMutex<HashMap<usize, Resource<TlsSocketState>>>,
+    client_session_store: Arc<dyn rustls::client::ClientSessionStore>,
+    manual_ticket_store: Arc<dyn rustls::client::ClientSessionStore>,
+}
 
-/// Return the shared process-global *manual-mode* client session store. Wraps
-/// the same inner cache `client_session_store()` returns, so the `auto` and
-/// `manual` paths share storage but differ in take policy.
-fn manual_ticket_store() -> Arc<dyn rustls::client::ClientSessionStore> {
-    MANUAL_TICKET_STORE
-        .get_or_init(|| {
+impl TlsRegistry {
+    /// Create an empty registry and fresh session cache for one VM.
+    #[must_use]
+    pub fn new() -> Self {
+        let client_session_store: Arc<dyn rustls::client::ClientSessionStore> =
+            Arc::new(rustls::client::ClientSessionMemoryCache::new(256));
+        let manual_ticket_store: Arc<dyn rustls::client::ClientSessionStore> =
             Arc::new(ManualTicketStore {
-                inner: client_session_store(),
-            })
-        })
-        .clone()
+                inner: Arc::clone(&client_session_store),
+            });
+        Self {
+            listeners: StdMutex::new(HashMap::new()),
+            sockets: StdMutex::new(HashMap::new()),
+            client_session_store,
+            manual_ticket_store,
+        }
+    }
+
+    fn register_listener(
+        &self,
+        res: Resource<TlsListenerState>,
+    ) -> (usize, dreamvm_term::ResourceRef) {
+        let rref = res.as_resource_ref();
+        let key = rref.as_ptr() as usize;
+        self.listeners
+            .lock()
+            .expect("tls listener registry poisoned")
+            .insert(key, res);
+        (key, rref)
+    }
+
+    fn register_socket(&self, res: Resource<TlsSocketState>) -> (usize, dreamvm_term::ResourceRef) {
+        let rref = res.as_resource_ref();
+        let key = rref.as_ptr() as usize;
+        self.sockets
+            .lock()
+            .expect("tls socket registry poisoned")
+            .insert(key, res);
+        (key, rref)
+    }
+
+    fn listener(&self, key: usize) -> Option<Resource<TlsListenerState>> {
+        self.listeners
+            .lock()
+            .expect("tls listener registry poisoned")
+            .get(&key)
+            .cloned()
+    }
+
+    fn socket(&self, key: usize) -> Option<Resource<TlsSocketState>> {
+        self.sockets
+            .lock()
+            .expect("tls socket registry poisoned")
+            .get(&key)
+            .cloned()
+    }
+
+    fn remove_listener(&self, key: usize) -> Option<Resource<TlsListenerState>> {
+        self.listeners
+            .lock()
+            .expect("tls listener registry poisoned")
+            .remove(&key)
+    }
+
+    fn remove_socket(&self, key: usize) -> Option<Resource<TlsSocketState>> {
+        self.sockets
+            .lock()
+            .expect("tls socket registry poisoned")
+            .remove(&key)
+    }
+
+    fn client_session_store(&self) -> Arc<dyn rustls::client::ClientSessionStore> {
+        Arc::clone(&self.client_session_store)
+    }
+
+    fn manual_ticket_store(&self) -> Arc<dyn rustls::client::ClientSessionStore> {
+        Arc::clone(&self.manual_ticket_store)
+    }
+}
+
+impl Default for TlsRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+thread_local! {
+    static CURRENT_TLS_REGISTRY: RefCell<Option<Arc<TlsRegistry>>> = const { RefCell::new(None) };
+    static STANDALONE_TLS_REGISTRY: Arc<TlsRegistry> = Arc::new(TlsRegistry::new());
+}
+
+/// Install this VM's TLS registry on the current scheduler thread.
+pub fn set_current_tls_registry(registry: Arc<TlsRegistry>) {
+    CURRENT_TLS_REGISTRY.with(|current| *current.borrow_mut() = Some(registry));
+}
+
+/// Clear the scheduler thread's current TLS registry.
+pub fn clear_current_tls_registry() {
+    CURRENT_TLS_REGISTRY.with(|current| *current.borrow_mut() = None);
+}
+
+fn current_or_standalone_tls_registry() -> Arc<TlsRegistry> {
+    CURRENT_TLS_REGISTRY.with(|current| {
+        current
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| STANDALONE_TLS_REGISTRY.with(Arc::clone))
+    })
 }
 
 /// A `ServerCertVerifier` that accepts any server certificate.
@@ -884,50 +962,25 @@ fn root_set_key(ders: &[Vec<u8>]) -> Vec<u8> {
     key
 }
 
-fn tls_listener_table() -> &'static StdMutex<HashMap<usize, Resource<TlsListenerState>>> {
-    TLS_LISTENER_TABLE.get_or_init(|| StdMutex::new(HashMap::new()))
-}
-
-fn tls_socket_table() -> &'static StdMutex<HashMap<usize, Resource<TlsSocketState>>> {
-    TLS_SOCKET_TABLE.get_or_init(|| StdMutex::new(HashMap::new()))
-}
-
 fn register_tls_listener(res: Resource<TlsListenerState>) -> (usize, dreamvm_term::ResourceRef) {
-    let rref = res.as_resource_ref();
-    let key = rref.as_ptr() as usize;
-    tls_listener_table()
-        .lock()
-        .expect("tls listener table poisoned")
-        .insert(key, res);
-    (key, rref)
+    current_or_standalone_tls_registry().register_listener(res)
 }
 
-fn register_tls_socket(res: Resource<TlsSocketState>) -> (usize, dreamvm_term::ResourceRef) {
-    let rref = res.as_resource_ref();
-    let key = rref.as_ptr() as usize;
-    tls_socket_table()
-        .lock()
-        .expect("tls socket table poisoned")
-        .insert(key, res);
-    (key, rref)
+fn register_tls_socket(
+    registry: &TlsRegistry,
+    res: Resource<TlsSocketState>,
+) -> (usize, dreamvm_term::ResourceRef) {
+    registry.register_socket(res)
 }
 
 fn lookup_tls_listener(rref: &dreamvm_term::ResourceRef) -> Option<Resource<TlsListenerState>> {
     let key = rref.as_ptr() as usize;
-    tls_listener_table()
-        .lock()
-        .expect("tls listener table poisoned")
-        .get(&key)
-        .cloned()
+    current_or_standalone_tls_registry().listener(key)
 }
 
 fn lookup_tls_socket(rref: &dreamvm_term::ResourceRef) -> Option<Resource<TlsSocketState>> {
     let key = rref.as_ptr() as usize;
-    tls_socket_table()
-        .lock()
-        .expect("tls socket table poisoned")
-        .get(&key)
-        .cloned()
+    current_or_standalone_tls_registry().socket(key)
 }
 
 // ---------------------------------------------------------------------------
@@ -2997,6 +3050,7 @@ pub fn bif_transport_accept_1(listener_term: Term) -> Result<NativeOutcome, Exce
     // Capture the accepting pid on the scheduler slot before the trap task runs
     // on a tokio worker thread; it seeds the new socket's owner for the sweep.
     let owner = async_bif::owning_pid_attribution();
+    let tls_registry = current_or_standalone_tls_registry();
     // Grab the native-callback handle on-slot (the per-slot thread-local) so the
     // dynamic `sni_fun` accept path can apply the fun on the VM from the trap
     // task. `None` off-slot -> the static accept path (a listener carrying a
@@ -3042,7 +3096,7 @@ pub fn bif_transport_accept_1(listener_term: Term) -> Result<NativeOutcome, Exce
                 if listen_active.is_active() {
                     state.set_pending_active(listen_active);
                 }
-                let (_key, rref) = register_tls_socket(Resource::new(state));
+                let (_key, rref) = register_tls_socket(&tls_registry, Resource::new(state));
                 ok_tuple(Term::resource(rref))
             }
             // A handshake-phase failure (e.g. the client's cert is rejected
@@ -3233,6 +3287,7 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<NativeOut
 
     // Capture the accepting pid on the scheduler slot (see transport_accept/1).
     let owner = async_bif::owning_pid_attribution();
+    let tls_registry = current_or_standalone_tls_registry();
     // Native-callback handle for the dynamic `sni_fun` path (see transport_accept/1).
     let native_handle = dreamvm_node_substrate::current_native_callback_handle();
 
@@ -3278,7 +3333,7 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<NativeOut
                 if listen_active.is_active() {
                     state.set_pending_active(listen_active);
                 }
-                let (_key, rref) = register_tls_socket(Resource::new(state));
+                let (_key, rref) = register_tls_socket(&tls_registry, Resource::new(state));
                 ok_tuple(Term::resource(rref))
             }
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
@@ -3498,6 +3553,7 @@ pub fn bif_close_1(socket_term: Term) -> Result<NativeOutcome, Exception> {
     };
 
     let key = rref.as_ptr() as usize;
+    let registry = current_or_standalone_tls_registry();
 
     // Try as a TLS socket first, then as a TLS listener.
     //
@@ -3508,23 +3564,16 @@ pub fn bif_close_1(socket_term: Term) -> Result<NativeOutcome, Exception> {
     //
     // Listener close: sync (just takes the TcpListener out of the cell; the fd
     // closes when the last Arc drops).
-    let socket_handles = tls_socket_table()
-        .lock()
-        .expect("tls socket table poisoned")
-        .get(&key)
-        .and_then(|res| {
-            res.with_value(|ss| (ss.clone_inner(), ss.delivery_id()))
-                .ok()
-        });
+    let socket_handles = registry.socket(key).and_then(|res| {
+        res.with_value(|ss| (ss.clone_inner(), ss.delivery_id()))
+            .ok()
+    });
 
     if let Some((inner, delivery_id)) = socket_handles {
         if let Some(id) = delivery_id {
             socket_delivery::deregister(id);
         }
-        tls_socket_table()
-            .lock()
-            .expect("tls socket table poisoned")
-            .remove(&key);
+        registry.remove_socket(key);
         // K1: trap so close_notify goes on the wire without blocking the
         // scheduler thread. OTP: `ssl:close/1` -> `ssl_gen_statem:close/2`.
         return trap_io(async move {
@@ -3533,17 +3582,13 @@ pub fn bif_close_1(socket_term: Term) -> Result<NativeOutcome, Exception> {
         });
     }
 
-    let listener_info = tls_listener_table()
-        .lock()
-        .expect("tls listener table poisoned")
-        .get(&key)
-        .and_then(|res| {
-            res.with_value(|ls| {
-                let (cell, _acceptor, _io_accounting) = ls.clone_inner();
-                (cell, ls.owner(), ls.local_addr())
-            })
-            .ok()
-        });
+    let listener_info = registry.listener(key).and_then(|res| {
+        res.with_value(|ls| {
+            let (cell, _acceptor, _io_accounting) = ls.clone_inner();
+            (cell, ls.owner(), ls.local_addr())
+        })
+        .ok()
+    });
 
     if let Some((cell, owner, local_addr)) = listener_info {
         // Listener-close trace: see matching comment in
@@ -3560,10 +3605,7 @@ pub fn bif_close_1(socket_term: Term) -> Result<NativeOutcome, Exception> {
         );
         // Sync: takes the Option<Arc<TcpListener>> out of the cell.
         tls_listener_close(&cell);
-        tls_listener_table()
-            .lock()
-            .expect("tls listener table poisoned")
-            .remove(&key);
+        registry.remove_listener(key);
     }
 
     // Unknown / already-closed handles return ok at v0.4 (best-effort close).
@@ -3729,6 +3771,7 @@ pub fn bif_shutdown_2(socket_term: Term, how_term: Term) -> Result<NativeOutcome
 /// OTP: `lib/ssl/src/ssl_connection.erl` owner-monitor terminate path; the fd is
 /// released when the owning process goes down.
 pub fn close_owned_sockets_for_owner(
+    registry: &TlsRegistry,
     owner: &dreamvm_term::Pid,
     handle: &tokio::runtime::Handle,
 ) -> usize {
@@ -3739,9 +3782,10 @@ pub fn close_owned_sockets_for_owner(
     // spawn a fire-and-forget close task for the async close_notify. The
     // process is already dead; there is no caller to resume, so fire-and-forget
     // is the correct shape (no trap_io -- that needs a live process slot).
-    let socket_victims: Vec<(usize, TlsSocketInner, Option<u64>)> = tls_socket_table()
+    let socket_victims: Vec<(usize, TlsSocketInner, Option<u64>)> = registry
+        .sockets
         .lock()
-        .expect("tls socket table poisoned")
+        .expect("tls socket registry poisoned")
         .iter()
         .filter_map(|(key, res)| {
             res.with_value(|ss| {
@@ -3760,10 +3804,7 @@ pub fn close_owned_sockets_for_owner(
         if let Some(id) = delivery_id {
             socket_delivery::deregister(id);
         }
-        tls_socket_table()
-            .lock()
-            .expect("tls socket table poisoned")
-            .remove(&key);
+        registry.remove_socket(key);
         // Fire-and-forget: the process is dead; we just need the close_notify
         // to eventually go on the wire. The `inner` Arc keeps the halves alive
         // until the spawned task finishes.
@@ -3773,24 +3814,24 @@ pub fn close_owned_sockets_for_owner(
 
     // Listeners: same shape, no delivery registration to clear.
     // tls_listener_close is synchronous (no async I/O).
-    let listener_victims: Vec<(usize, TlsListenerCell, std::net::SocketAddr)> =
-        tls_listener_table()
-            .lock()
-            .expect("tls listener table poisoned")
-            .iter()
-            .filter_map(|(key, res)| {
-                res.with_value(|ls| {
-                    if ls.owner().as_ref() == Some(owner) {
-                        let (cell, _acceptor, _io_accounting) = ls.clone_inner();
-                        Some((*key, cell, ls.local_addr()))
-                    } else {
-                        None
-                    }
-                })
-                .ok()
-                .flatten()
+    let listener_victims: Vec<(usize, TlsListenerCell, std::net::SocketAddr)> = registry
+        .listeners
+        .lock()
+        .expect("tls listener registry poisoned")
+        .iter()
+        .filter_map(|(key, res)| {
+            res.with_value(|ls| {
+                if ls.owner().as_ref() == Some(owner) {
+                    let (cell, _acceptor, _io_accounting) = ls.clone_inner();
+                    Some((*key, cell, ls.local_addr()))
+                } else {
+                    None
+                }
             })
-            .collect();
+            .ok()
+            .flatten()
+        })
+        .collect();
 
     for (key, cell, local_addr) in listener_victims {
         tracing::trace!(
@@ -3802,10 +3843,7 @@ pub fn close_owned_sockets_for_owner(
             "listener_close",
         );
         tls_listener_close(&cell);
-        tls_listener_table()
-            .lock()
-            .expect("tls listener table poisoned")
-            .remove(&key);
+        registry.remove_listener(key);
         closed += 1;
     }
 
@@ -3822,10 +3860,11 @@ pub fn close_owned_sockets_for_owner(
 /// migration-grant predicate ANDs this with the TCP/UDP socket-pins, the
 /// port-pin, and `Process::is_migratable`. Same owner-match scan as
 /// [`close_owned_sockets_for_owner`]; short-circuits on the first match.
-pub fn any_socket_owned_by(owner: &dreamvm_term::Pid) -> bool {
-    let owns_socket = tls_socket_table()
+pub fn any_socket_owned_by(registry: &TlsRegistry, owner: &dreamvm_term::Pid) -> bool {
+    let owns_socket = registry
+        .sockets
         .lock()
-        .expect("tls socket table poisoned")
+        .expect("tls socket registry poisoned")
         .values()
         .any(|res| {
             res.with_value(|ss| ss.owner().as_ref() == Some(owner))
@@ -3834,9 +3873,10 @@ pub fn any_socket_owned_by(owner: &dreamvm_term::Pid) -> bool {
     if owns_socket {
         return true;
     }
-    tls_listener_table()
+    registry
+        .listeners
         .lock()
-        .expect("tls listener table poisoned")
+        .expect("tls listener registry poisoned")
         .values()
         .any(|res| {
             res.with_value(|ls| ls.owner().as_ref() == Some(owner))
@@ -4013,10 +4053,11 @@ fn bif_connect_inner(
     let open_kopts = OpenKernelOpts::from_opts(&opts_term);
 
     let owner = async_bif::owning_pid_attribution();
+    let tls_registry = current_or_standalone_tls_registry();
     let io_accounting = dreamvm_resources::io_accounting::current_or_standalone();
     trap_io(async move {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let client_config = match build_client_config(&connect_opts) {
+        let client_config = match build_client_config(&connect_opts, &tls_registry) {
             Ok(cfg) => cfg,
             Err(e) => return e,
         };
@@ -4114,7 +4155,7 @@ fn bif_connect_inner(
             inner_state.set_pending_active(mode);
         }
 
-        let (_key, rref) = register_tls_socket(Resource::new(inner_state));
+        let (_key, rref) = register_tls_socket(&tls_registry, Resource::new(inner_state));
         ok_tuple(Term::resource(rref))
     })
 }
@@ -4280,7 +4321,7 @@ struct TlsConnectOpts {
 /// option pair.
 ///
 /// DREAM implements the *automatic* resumption modes -- the ones rustls can
-/// drive transparently against the process-global session store:
+/// drive transparently against the current VM's session store:
 ///
 /// - `{session_tickets, auto}` (TLS 1.3) and `{reuse_sessions, true}`
 ///   (TLS 1.2) enable resumption: the store is installed so a later connect
@@ -4329,8 +4370,8 @@ impl ResumptionPolicy {
     /// `None` => leave rustls's `ClientConfig` default in place (which is a
     /// per-config in-memory cache that DREAM's per-connect rebuild renders
     /// inert -- effectively no resumption). `Some(r)` => install our explicit
-    /// policy over the process-global store.
-    fn to_rustls(self) -> Option<rustls::client::Resumption> {
+    /// policy over the current VM's store.
+    fn to_rustls(self, registry: &TlsRegistry) -> Option<rustls::client::Resumption> {
         use rustls::client::{Resumption, Tls12Resumption};
         // If neither knob was supplied, do not override rustls defaults.
         if !self.tls13_seen && !self.tls12_seen {
@@ -4349,9 +4390,9 @@ impl ResumptionPolicy {
         // never auto-takes a TLS 1.3 ticket -- matching OTP `manual`, where the
         // user must opt in per-connect via `{use_ticket, _}` (scoped out).
         let store = if self.tls13_manual {
-            manual_ticket_store()
+            registry.manual_ticket_store()
         } else {
-            client_session_store()
+            registry.client_session_store()
         };
         let resumption = Resumption::store(store);
         let resumption = if self.tls12_reuse {
@@ -4748,7 +4789,10 @@ fn depth_limited(inner: SharedServerVerifier, depth: usize) -> SharedServerVerif
 /// sent (`with_no_client_auth`).
 ///
 /// OTP: `lib/ssl/src/ssl.erl` connect/3,4 options processing.
-fn build_client_config(opts: &TlsConnectOpts) -> Result<rustls::ClientConfig, Term> {
+fn build_client_config(
+    opts: &TlsConnectOpts,
+    registry: &TlsRegistry,
+) -> Result<rustls::ClientConfig, Term> {
     // Resolve client-cert material upfront so we can branch cleanly below.
     let client_cert_material: Option<(
         Vec<rustls::pki_types::CertificateDer<'static>>,
@@ -4815,7 +4859,7 @@ fn build_client_config(opts: &TlsConnectOpts) -> Result<rustls::ClientConfig, Te
         if !opts.alpn_protocols.is_empty() {
             cfg.alpn_protocols = opts.alpn_protocols.clone();
         }
-        if let Some(resumption) = opts.resumption.to_rustls() {
+        if let Some(resumption) = opts.resumption.to_rustls(registry) {
             cfg.resumption = resumption;
         }
         return Ok(cfg);
@@ -4890,7 +4934,7 @@ fn build_client_config(opts: &TlsConnectOpts) -> Result<rustls::ClientConfig, Te
     // a fresh per-connect `Arc` (incompatible with the resumption-shared cached
     // verifier), and it must wrap the depth/stapling verifier the fresh path
     // builds.
-    let want_resumption = opts.resumption.to_rustls().is_some();
+    let want_resumption = opts.resumption.to_rustls(registry).is_some();
     let shared_verifier = if want_resumption
         && client_cert_material.is_none()
         && !opts.stapling
@@ -4954,7 +4998,7 @@ fn build_client_config(opts: &TlsConnectOpts) -> Result<rustls::ClientConfig, Te
     if !opts.alpn_protocols.is_empty() {
         cfg.alpn_protocols = opts.alpn_protocols.clone();
     }
-    if let Some(resumption) = opts.resumption.to_rustls() {
+    if let Some(resumption) = opts.resumption.to_rustls(registry) {
         cfg.resumption = resumption;
     }
     Ok(cfg)
@@ -7790,10 +7834,11 @@ mod tests {
     //! Using `rcgen` avoids committing raw DER/PEM bytes to the repository and
     //! keeps the generated cert fresh (avoids stale `NotBefore`/`NotAfter`).
     //!
-    //! ## Thread-local resource table and test design
+    //! ## VM-owned resource registry and test design
     //!
-    //! `TLS_LISTENER_TABLE` and `TLS_SOCKET_TABLE` are thread-local.  All
-    //! resource registrations and BIF calls must happen on the same OS thread.
+    //! Each test uses the standalone registry unless it explicitly installs a
+    //! VM registry. Helper threads that call TLS BIFs receive that registry
+    //! explicitly, matching the scheduler's production installation discipline.
     //!
     //! The TLS client in each test lives entirely in a background thread: it
     //! connects, completes the TLS handshake, and communicates with the test
@@ -8235,10 +8280,8 @@ mod tests {
             ReprView::Resource(r) => r.clone(),
             _ => panic!("expected Resource"),
         };
-        tls_listener_table()
-            .lock()
-            .expect("tls listener table poisoned")
-            .get(&(listener_rref.as_ptr() as usize))
+        current_or_standalone_tls_registry()
+            .listener(listener_rref.as_ptr() as usize)
             .and_then(|res| res.with_value(|ls| ls.local_addr()).ok())
             .map(|addr| addr.port())
             .expect("port from listener")
@@ -9747,10 +9790,13 @@ mod tests {
         // Accept on a helper thread: the accept also traps, and its synchronous
         // off-slot fallback would otherwise deadlock against the connect below.
         let listener_for_accept = listener_rref_t.clone();
+        let accept_registry = current_or_standalone_tls_registry();
         let (srv_tx, srv_rx) = std::sync::mpsc::channel::<()>();
         let accept_handle = std::thread::spawn(move || {
             let _enter = rt().enter();
+            set_current_tls_registry(accept_registry);
             let r = t_accept_1(listener_for_accept).expect("accept must not raise");
+            clear_current_tls_registry();
             srv_tx.send(()).ok();
             r
         });
@@ -9912,7 +9958,7 @@ mod tests {
     fn controlling_process_unknown_socket_returns_einval() {
         let rt = rt();
         let _g = rt.enter();
-        // A TLS listener handle is a Resource but is not in TLS_SOCKET_TABLE, so
+        // A TLS listener handle is a Resource but is not in the socket registry, so
         // it is an unknown *socket* handle -> {error, einval}.
         let (cert_pem, key_pem) = gen_self_signed();
         let cert_path = write_temp_pem("cert-cp-ein", &cert_pem);
@@ -10966,8 +11012,8 @@ mod tests {
 
     /// Bind a fresh TLS listener on an ephemeral port and register it owned by
     /// `owner`. Returns the listener resource term and its bound port. Uses the
-    /// real `register_tls_listener` path, so the entry lands in
-    /// `TLS_LISTENER_TABLE` exactly as production does.
+    /// real `register_tls_listener` path, so the entry lands in the current
+    /// VM registry exactly as production does.
     fn register_tls_listener_owned(owner: dreamvm_term::Pid) -> (Term, u16) {
         let (cert_pem, key_pem) = gen_self_signed();
         let cert_path = write_temp_pem("cert-sweep", &cert_pem);
@@ -11003,10 +11049,7 @@ mod tests {
             panic!("expected resource term");
         };
         let key = rref.as_ptr() as usize;
-        tls_listener_table()
-            .lock()
-            .expect("tls listener table poisoned")
-            .contains_key(&key)
+        current_or_standalone_tls_registry().listener(key).is_some()
     }
 
     fn tls_socket_in_table(socket_term: &Term) -> bool {
@@ -11014,10 +11057,7 @@ mod tests {
             panic!("expected resource term");
         };
         let key = rref.as_ptr() as usize;
-        tls_socket_table()
-            .lock()
-            .expect("tls socket table poisoned")
-            .contains_key(&key)
+        current_or_standalone_tls_registry().socket(key).is_some()
     }
 
     /// A bound port is re-bindable iff its fd was actually closed -- the
@@ -11027,6 +11067,106 @@ mod tests {
             TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)).await
         })
         .is_ok()
+    }
+
+    #[test]
+    fn two_vm_tls_registries_isolate_resources_sessions_and_recreation() {
+        let rt = rt();
+        let _enter = rt.enter();
+        let vm_a = Arc::new(TlsRegistry::new());
+        let vm_b = Arc::new(TlsRegistry::new());
+        let owner = pid_of(&pid_term(63100));
+
+        assert!(!Arc::ptr_eq(
+            &vm_a.client_session_store,
+            &vm_b.client_session_store
+        ));
+        assert!(!Arc::ptr_eq(
+            &vm_a.manual_ticket_store,
+            &vm_b.manual_ticket_store
+        ));
+
+        set_current_tls_registry(Arc::clone(&vm_a));
+        let (listener_a, port_a) = register_tls_listener_owned(owner.clone());
+        assert!(tls_listener_in_table(&listener_a));
+
+        set_current_tls_registry(Arc::clone(&vm_b));
+        assert!(!tls_listener_in_table(&listener_a));
+        assert_eq!(close_owned_sockets_for_owner(&vm_b, &owner, rt.handle()), 0);
+        assert!(!port_is_rebindable(port_a));
+
+        set_current_tls_registry(Arc::clone(&vm_a));
+        assert!(tls_listener_in_table(&listener_a));
+        assert_eq!(close_owned_sockets_for_owner(&vm_a, &owner, rt.handle()), 1);
+        assert!(port_is_rebindable(port_a));
+
+        clear_current_tls_registry();
+        drop(vm_a);
+        let recreated_a = Arc::new(TlsRegistry::new());
+        set_current_tls_registry(recreated_a);
+        assert!(!tls_listener_in_table(&listener_a));
+        clear_current_tls_registry();
+    }
+
+    #[test]
+    fn accepted_socket_registration_uses_captured_vm_after_context_clear() {
+        let rt = rt();
+        let _enter = rt.enter();
+        let vm_a = Arc::new(TlsRegistry::new());
+        let vm_b = Arc::new(TlsRegistry::new());
+        set_current_tls_registry(Arc::clone(&vm_a));
+
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("captured-registry-cert", &cert_pem);
+        let key_path = write_temp_pem("captured-registry-key", &key_pem);
+        let listen_result =
+            bif_listen_2_inner(int(0), listen_opts(&cert_path, &key_path)).expect("listen");
+        let listener = rref_term(&listen_result);
+        let port = listener_port(&listener);
+        let (ready_rx, data_tx, _done_rx) = spawn_tls_client(port);
+
+        let owner = pid_of(&pid_term(63106));
+        async_bif::set_current_pid(owner);
+        let outcome = bif_transport_accept_1_inner(listener.clone()).expect("transport_accept");
+        async_bif::clear_current_pid();
+        clear_current_tls_registry();
+
+        let NativeOutcome::Trap(mut future) = outcome else {
+            panic!("transport_accept must trap in-slot");
+        };
+        ready_rx.recv().expect("client handshake ready");
+        let accepted = rt.block_on(async {
+            loop {
+                let polled = std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(match std::future::Future::poll(future.as_mut(), cx) {
+                        std::task::Poll::Ready(result) => Some(result),
+                        std::task::Poll::Pending => None,
+                    })
+                })
+                .await;
+                if let Some(result) = polled {
+                    break result.expect("accept trap result");
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        });
+        let accepted = rref_term(&accepted);
+
+        set_current_tls_registry(vm_b);
+        assert!(!tls_socket_in_table(&accepted));
+        assert!(is_ok_atom(
+            &t_close_1(accepted.clone()).expect("foreign close")
+        ));
+        assert!(
+            bif_handshake_cancel_1_inner(accepted.clone()).is_err(),
+            "foreign cancel must not classify as a live socket"
+        );
+        set_current_tls_registry(Arc::clone(&vm_a));
+        assert!(tls_socket_in_table(&accepted));
+        let _ = t_close_1(accepted);
+        let _ = t_close_1(listener);
+        drop(data_tx);
+        clear_current_tls_registry();
     }
 
     #[test]
@@ -11045,7 +11185,11 @@ mod tests {
             "port is still bound while the listener is live"
         );
 
-        let closed = close_owned_sockets_for_owner(&pid_of(&worker), rt.handle());
+        let closed = close_owned_sockets_for_owner(
+            &current_or_standalone_tls_registry(),
+            &pid_of(&worker),
+            rt.handle(),
+        );
 
         assert_eq!(closed, 1, "exactly the worker's TLS listener was closed");
         assert!(
@@ -11080,7 +11224,11 @@ mod tests {
             "TLS socket must be registered"
         );
 
-        let closed = close_owned_sockets_for_owner(&pid_of(&worker), rt.handle());
+        let closed = close_owned_sockets_for_owner(
+            &current_or_standalone_tls_registry(),
+            &pid_of(&worker),
+            rt.handle(),
+        );
 
         assert_eq!(closed, 1, "exactly the worker's TLS socket was closed");
         assert!(
@@ -11102,7 +11250,11 @@ mod tests {
         let (dying_listener, dying_port) = register_tls_listener_owned(pid_of(&dying));
         let (survivor_listener, survivor_port) = register_tls_listener_owned(pid_of(&survivor));
 
-        let closed = close_owned_sockets_for_owner(&pid_of(&dying), rt.handle());
+        let closed = close_owned_sockets_for_owner(
+            &current_or_standalone_tls_registry(),
+            &pid_of(&dying),
+            rt.handle(),
+        );
 
         assert_eq!(closed, 1, "only the dying pid's TLS listener was closed");
         assert!(
@@ -11142,7 +11294,11 @@ mod tests {
         );
         assert!(port_is_rebindable(port), "ssl:close/1 freed the fd");
 
-        let closed = close_owned_sockets_for_owner(&pid_of(&worker), rt.handle());
+        let closed = close_owned_sockets_for_owner(
+            &current_or_standalone_tls_registry(),
+            &pid_of(&worker),
+            rt.handle(),
+        );
         assert_eq!(
             closed, 0,
             "nothing left to close after explicit ssl:close/1"
@@ -13242,7 +13398,7 @@ mod tests {
             atom_term("verify"),
             atom_term("verify_peer"),
         ])]));
-        let err = build_client_config(&opts)
+        let err = build_client_config(&opts, &TlsRegistry::new())
             .expect_err("verify_peer with no roots must reject before connecting");
         assert_options_incompatible(&err);
     }
@@ -13256,7 +13412,7 @@ mod tests {
     #[test]
     fn build_client_config_bare_without_roots_is_incompatible() {
         let opts = parse_connect_opts(&list(vec![]));
-        let err = build_client_config(&opts)
+        let err = build_client_config(&opts, &TlsRegistry::new())
             .expect_err("bare connect (verify_peer default) with no roots must reject");
         assert_options_incompatible(&err);
     }
@@ -13273,7 +13429,7 @@ mod tests {
             atom_term("verify"),
             atom_term("verify_none"),
         ])]));
-        let cfg = build_client_config(&opts);
+        let cfg = build_client_config(&opts, &TlsRegistry::new());
         assert!(
             cfg.is_ok(),
             "verify_none must build a client config without roots: {cfg:?}"
@@ -13732,7 +13888,7 @@ mod tests {
             "auto must enable tls13 resume"
         );
         assert!(
-            parsed.resumption.to_rustls().is_some(),
+            parsed.resumption.to_rustls(&TlsRegistry::new()).is_some(),
             "auto must install a resumption policy"
         );
     }
@@ -13771,7 +13927,7 @@ mod tests {
             "manual must NOT set the auto knob"
         );
         assert!(
-            parsed.resumption.to_rustls().is_some(),
+            parsed.resumption.to_rustls(&TlsRegistry::new()).is_some(),
             "manual must install a (receive-only) resumption policy"
         );
     }
@@ -13786,7 +13942,7 @@ mod tests {
         let parsed = parse_connect_opts(&opts);
         assert!(parsed.resumption.tls12_seen);
         assert!(parsed.resumption.tls12_reuse);
-        assert!(parsed.resumption.to_rustls().is_some());
+        assert!(parsed.resumption.to_rustls(&TlsRegistry::new()).is_some());
     }
 
     /// `{reuse_sessions, false}` is seen but disables TLS 1.2 reuse.
@@ -13813,7 +13969,7 @@ mod tests {
         assert!(!parsed.resumption.tls13_seen);
         assert!(!parsed.resumption.tls12_seen);
         assert!(
-            parsed.resumption.to_rustls().is_none(),
+            parsed.resumption.to_rustls(&TlsRegistry::new()).is_none(),
             "absent resumption knobs must not override rustls defaults"
         );
     }
@@ -13897,7 +14053,7 @@ mod tests {
     ///
     /// The first connect performs a full handshake and (after reading the
     /// post-handshake NewSessionTicket) stores the ticket in the shared
-    /// process-global client session store. The second connect to the SAME
+    /// current VM's client session store. The second connect to the SAME
     /// server name finds the ticket, offers a PSK, and the server accepts it:
     /// `connection_information/2` then reports `{session_resumption, true}`.
     ///
@@ -13912,7 +14068,7 @@ mod tests {
         let (server_port, stop_tx) = spawn_resumption_tls13_server();
 
         // Connect twice with the SAME options through the shared store. A
-        // test-unique SNI keys the shared session store distinctly from other
+        // test-unique SNI keys the VM session store distinctly from other
         // resumption tests that also reach a `localhost` server in parallel
         // (the store is keyed by server name; verify_none ignores cert/SNI
         // match, so any name works here).
@@ -13953,7 +14109,7 @@ mod tests {
         // arrives. In rustls TLS 1.3 the NewSessionTicket is emitted with the
         // server's first write flush, ahead of the app data, so by the time
         // `read_exact(5)` returns the client has processed and stored the
-        // ticket in the shared session store.
+        // ticket in the VM session store.
         let payload = t_recv_2(first_sock.clone(), int(5)).expect("recv must not raise");
         assert_eq!(
             expect_ok_binary(payload),
@@ -13983,6 +14139,82 @@ mod tests {
         );
         let _ = t_close_1(second_sock);
 
+        let _ = stop_tx.send(());
+    }
+
+    #[test]
+    fn tls13_client_sessions_do_not_cross_vm_boundaries() {
+        let rt = rt();
+        let _g = rt.enter();
+        let vm_a = Arc::new(TlsRegistry::new());
+        let vm_b = Arc::new(TlsRegistry::new());
+        let (server_port, stop_tx) = spawn_resumption_tls13_server();
+        let connect_opts = || {
+            list(vec![
+                Term::tuple(vec![atom_term("verify"), atom_term("verify_none")]),
+                Term::tuple(vec![
+                    atom_term("server_name_indication"),
+                    binary(b"per-vm-resumption.test"),
+                ]),
+                atom_term("binary"),
+                Term::tuple(vec![atom_term("session_tickets"), atom_term("auto")]),
+                Term::tuple(vec![
+                    atom_term("versions"),
+                    list(vec![atom_term("tlsv1.3")]),
+                ]),
+            ])
+        };
+
+        set_current_tls_registry(Arc::clone(&vm_a));
+        let first = term_of(
+            bif_connect_3_inner(
+                binary(b"localhost"),
+                int(server_port as i64),
+                connect_opts(),
+            )
+            .expect("VM A first connect"),
+        );
+        let first_sock = rref_term(&first);
+        assert!(!read_session_resumption(&first_sock));
+        assert_eq!(
+            expect_ok_binary(t_recv_2(first_sock.clone(), int(5)).expect("VM A recv")),
+            b"hello".to_vec()
+        );
+        let _ = t_close_1(first_sock);
+
+        set_current_tls_registry(Arc::clone(&vm_b));
+        let foreign = term_of(
+            bif_connect_3_inner(
+                binary(b"localhost"),
+                int(server_port as i64),
+                connect_opts(),
+            )
+            .expect("VM B connect"),
+        );
+        let foreign_sock = rref_term(&foreign);
+        assert!(
+            !read_session_resumption(&foreign_sock),
+            "VM B must not reuse VM A's ticket"
+        );
+        let _ = t_close_1(foreign_sock);
+
+        set_current_tls_registry(Arc::clone(&vm_a));
+        let resumed = term_of(
+            bif_connect_3_inner(
+                binary(b"localhost"),
+                int(server_port as i64),
+                connect_opts(),
+            )
+            .expect("VM A resumed connect"),
+        );
+        let resumed_sock = rref_term(&resumed);
+        assert!(
+            read_session_resumption(&resumed_sock),
+            "VM A must retain its own ticket across VM B's connection"
+        );
+        let _ = t_close_1(resumed_sock);
+
+        clear_current_tls_registry();
         let _ = stop_tx.send(());
     }
 

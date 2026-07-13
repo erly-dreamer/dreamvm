@@ -59,7 +59,11 @@ impl Scheduler {
                 &term_pid,
                 &handle,
             );
-            dreamvm_bif_ssl::close_owned_sockets_for_owner(&term_pid, &handle);
+            dreamvm_bif_ssl::close_owned_sockets_for_owner(
+                &self.env.tls_registry,
+                &term_pid,
+                &handle,
+            );
             dreamvm_bif_inet::close_owned_udp_for_owner(&self.env.udp_registry, &term_pid, &handle);
         }
         // A raw prim_socket can be opened without a tokio runtime.

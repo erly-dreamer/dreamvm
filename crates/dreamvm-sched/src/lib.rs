@@ -1242,6 +1242,12 @@ impl Scheduler {
         Arc::clone(&self.env.prim_socket_registry)
     }
 
+    /// Clone this VM's TLS resource and session-state registry.
+    #[doc(hidden)]
+    pub fn tls_registry(&self) -> Arc<dreamvm_bif_ssl::TlsRegistry> {
+        Arc::clone(&self.env.tls_registry)
+    }
+
     /// Clone this VM's port and native-transport I/O accounting handle.
     pub fn io_accounting(&self) -> Arc<dreamvm_resources::io_accounting::IoAccounting> {
         Arc::clone(&self.env.vm_registries.io_accounting)

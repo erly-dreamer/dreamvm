@@ -424,6 +424,9 @@ pub struct Environment {
     /// Live modern `socket` resources owned by this VM.
     pub prim_socket_registry: Arc<dreamvm_bif_inet::PrimSocketRegistry>,
 
+    /// Live TLS resources and client session state owned by this VM.
+    pub tls_registry: Arc<dreamvm_bif_ssl::TlsRegistry>,
+
     /// The parsed command-line flags `init:get_argument/1` reads back.
     ///
     /// Defaults to empty. The CLI calls `Scheduler::set_init_args` after
@@ -657,6 +660,7 @@ impl Environment {
             udp_registry: Arc::new(dreamvm_bif_inet::UdpRegistry::new()),
             tcp_registry: Arc::new(dreamvm_bif_inet::TcpRegistry::new()),
             prim_socket_registry: Arc::new(dreamvm_bif_inet::PrimSocketRegistry::new()),
+            tls_registry: Arc::new(dreamvm_bif_ssl::TlsRegistry::new()),
             init_args: RwLock::new(Arc::new(dreamvm_interp::InitArgs::new())),
             init_args_generation: AtomicU64::new(0),
             boot_mode: AtomicBootMode::new(BootMode::Interactive),
