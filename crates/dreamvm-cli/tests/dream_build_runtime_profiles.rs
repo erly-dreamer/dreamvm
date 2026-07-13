@@ -6,17 +6,37 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
 
-use support::{dream_bin, tempdir};
+use support::dream_bin;
 
 fn fixture_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/application_bundle/bundle_probe-1.0.0")
 }
 
-fn build(profile: &str, application: bool) -> (PathBuf, PathBuf) {
-    let project = tempdir(&format!("runtime-profile-{profile}"));
-    let manifest = project.join("dream.build.toml");
-    let output = project.join("dist/dreamvm");
+fn cargo_target_root() -> PathBuf {
+    std::env::current_exe()
+        .expect("test executable")
+        .ancestors()
+        .nth(3)
+        .expect("Cargo target root")
+        .to_path_buf()
+}
+
+fn build(profile: &str, application: bool) -> (tempfile::TempDir, PathBuf) {
+    let project = tempfile::Builder::new()
+        .prefix(&format!("dream-runtime-profile-{profile}-"))
+        .tempdir()
+        .expect("runtime profile project");
+    let manifest = project.path().join("dream.build.toml");
+    let output = project.path().join("dist/dreamvm");
+    // `dreamvm build` uses a self-cleaning generated crate, including its
+    // release target. Keep that heavy scratch tree beside Cargo's disk-backed
+    // target instead of the system `/tmp`, which is a RAM-backed tmpfs in the
+    // agent environment.
+    let build_scratch = tempfile::Builder::new()
+        .prefix("dream-runtime-profile-build-")
+        .tempdir_in(cargo_target_root())
+        .expect("disk-backed generated build scratch");
     let application = application.then(|| {
         format!(
             "\n[[applications]]\nname = \"bundle_probe\"\nversion = \"1.0.0\"\npath = {:?}\n",
@@ -37,6 +57,7 @@ fn build(profile: &str, application: bool) -> (PathBuf, PathBuf) {
         .arg(&manifest)
         .args(["--output"])
         .arg(&output)
+        .env("TMPDIR", build_scratch.path())
         .timeout(Duration::from_secs(1800))
         .output()
         .unwrap();
@@ -49,18 +70,38 @@ fn build(profile: &str, application: bool) -> (PathBuf, PathBuf) {
 }
 
 fn run_clean(binary: &Path, arguments: &[&str]) -> Output {
-    let clean = tempdir("runtime-profile-clean-copy");
-    let copied = clean.join("dreamvm");
+    let clean = tempfile::Builder::new()
+        .prefix("dream-runtime-profile-clean-copy-")
+        .tempdir()
+        .expect("clean runtime directory");
+    let copied = clean.path().join("dreamvm");
     std::fs::copy(binary, &copied).unwrap();
     Command::new(copied)
         .args(arguments)
-        .current_dir(&clean)
+        .current_dir(clean.path())
         .env_clear()
-        .env("PATH", &clean)
-        .env("HOME", &clean)
+        .env("PATH", clean.path())
+        .env("HOME", clean.path())
         .env("ERL_LIBS", "")
         .output()
         .unwrap()
+}
+
+fn assert_doctor_reports(binary: &Path, expected: &[&str]) -> String {
+    let output = run_clean(binary, &["doctor"]);
+    assert!(
+        output.status.success(),
+        "doctor failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("doctor output is UTF-8");
+    for needle in expected {
+        assert!(
+            stdout.contains(needle),
+            "doctor output omitted {needle:?}:\n{stdout}"
+        );
+    }
+    stdout
 }
 
 #[test]
@@ -70,6 +111,7 @@ fn generated_profiles_carry_only_their_selected_runtime_contents() {
     let (_otp_dir, otp) = build("otp", true);
     let (_elixir_dir, elixir) = build("elixir", true);
 
+    assert_doctor_reports(&minimal, &["no runtime archives"]);
     let minimal_run = run_clean(&minimal, &["erl", "-noshell", "-eval", "halt(0)."]);
     assert!(!minimal_run.status.success());
     assert!(
@@ -91,7 +133,7 @@ fn generated_profiles_carry_only_their_selected_runtime_contents() {
             "erl",
             "-noshell",
             "-eval",
-            "I=dreamvm:build_info(),io:format(\"PROFILE=~s APP=~p~n\",[maps:get(runtime_profile,I),bundle_probe:ping()]),halt(0).",
+            "I=dreamvm:build_info(),io:format(\"PROFILE=~s OTP_SHA=~B ELIXIR_SHA=~p APP=~p~n\",[maps:get(runtime_profile,I),byte_size(maps:get(otp_archive_sha256,I)),maps:get(elixir_archive_sha256,I),bundle_probe:ping()]),halt(0).",
         ],
     );
     assert!(
@@ -99,7 +141,11 @@ fn generated_profiles_carry_only_their_selected_runtime_contents() {
         "{}",
         String::from_utf8_lossy(&otp_run.stderr)
     );
-    assert!(String::from_utf8_lossy(&otp_run.stdout).contains("PROFILE=otp APP=pong"));
+    assert!(
+        String::from_utf8_lossy(&otp_run.stdout)
+            .contains("PROFILE=otp OTP_SHA=64 ELIXIR_SHA=undefined APP=pong")
+    );
+    assert_doctor_reports(&otp, &["OTP archive"]);
     let otp_elixir = run_clean(&otp, &["elixir", "--eval", "IO.puts(Enum.sum([1,2]))"]);
     assert!(!otp_elixir.status.success());
     assert!(String::from_utf8_lossy(&otp_elixir.stderr).contains("no Elixir installation"));
@@ -109,7 +155,7 @@ fn generated_profiles_carry_only_their_selected_runtime_contents() {
         &[
             "elixir",
             "--eval",
-            "IO.puts(\"ELIXIR=#{Enum.sum([1,2,3])}\")",
+            "info = :dreamvm.build_info(); IO.puts(\"ELIXIR=#{Enum.sum([1,2,3])} OTP_SHA=#{byte_size(info.otp_archive_sha256)} ELIXIR_SHA=#{byte_size(info.elixir_archive_sha256)}\")",
         ],
     );
     assert!(
@@ -117,7 +163,10 @@ fn generated_profiles_carry_only_their_selected_runtime_contents() {
         "{}",
         String::from_utf8_lossy(&elixir_run.stderr)
     );
-    assert!(String::from_utf8_lossy(&elixir_run.stdout).contains("ELIXIR=6"));
+    assert!(
+        String::from_utf8_lossy(&elixir_run.stdout).contains("ELIXIR=6 OTP_SHA=64 ELIXIR_SHA=64")
+    );
+    assert_doctor_reports(&elixir, &["OTP archive", "Elixir archive"]);
 
     let minimal_size = std::fs::metadata(minimal).unwrap().len();
     let otp_size = std::fs::metadata(otp).unwrap().len();

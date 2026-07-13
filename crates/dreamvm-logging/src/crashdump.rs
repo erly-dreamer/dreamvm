@@ -385,6 +385,12 @@ pub struct BuildInfoSection {
     /// The selected generated runtime profile.
     #[serde(default)]
     pub runtime_profile: Option<String>,
+    /// SHA-256 of the exact compressed OTP runtime archive.
+    #[serde(default)]
+    pub otp_archive_sha256: Option<String>,
+    /// SHA-256 of the exact compressed Elixir runtime archive.
+    #[serde(default)]
+    pub elixir_archive_sha256: Option<String>,
     /// The Rust target triple selected for the generated executable.
     #[serde(default)]
     pub rust_target: Option<String>,
@@ -1075,6 +1081,8 @@ mod tests {
         dump.build_info = Some(BuildInfoSection {
             generated: true,
             runtime_profile: Some("elixir".to_string()),
+            otp_archive_sha256: Some("otpfeed".to_string()),
+            elixir_archive_sha256: Some("elixirfeed".to_string()),
             rust_target: Some("x86_64-unknown-linux-gnu".to_string()),
             manifest_sha256: Some("deadbeef".to_string()),
             lockfile_sha256: Some("cafef00d".to_string()),
@@ -1103,6 +1111,8 @@ mod tests {
         assert!(json.contains("deadbeef"), "{json}");
         assert!(json.contains("appfeed"), "{json}");
         assert!(json.contains("bundlefeed"), "{json}");
+        assert!(json.contains("otpfeed"), "{json}");
+        assert!(json.contains("elixirfeed"), "{json}");
     }
 
     #[test]

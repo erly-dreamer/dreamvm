@@ -142,7 +142,9 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
   OTP and Elixir byte constructors are fallible: they eagerly reject malformed
   ZIPs, non-normalized or duplicate paths, non-file entries, and archives with
   no `lib/<application>/ebin/<file>` payload. Construction from compiled-in
-  `EmbeddedArchive` handles applies the same validation.
+  `EmbeddedArchive` handles applies the same validation. `EmbeddedArchive::sha256`
+  hashes the exact compressed bytes so generated build provenance and `doctor`
+  can agree without repacking the archive.
   A self-contained OTP `lib/` tree therefore remains served from an in-memory
   deflate ZIP blob, so a `dreamvm` binary
   built with the `embedded-otp` feature boots with no OTP install on disk. The

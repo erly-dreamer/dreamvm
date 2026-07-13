@@ -203,7 +203,9 @@ $ dreamvm doctor
 `doctor` checks the embedded runtime, build provenance, EPMD, the distribution
 cookie, and host services used by the VM. Add `--mise-toml mise.toml` when you
 also want to check the source-development toolchain. An assembled executable
-does not need `mise` or a separate `erl` at runtime.
+does not need `mise` or a separate `erl` at runtime. For assembled builds,
+`doctor` verifies the exact OTP and Elixir archive digests recorded at build
+time; a `minimal` build reports that it carries no runtime archives.
 
 ### Read a crashdump
 

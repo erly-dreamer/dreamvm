@@ -228,6 +228,21 @@ fn check_build_provenance(
         );
     }
 
+    let otp_archive_sha256 = bundle.otp_archive().map(|archive| archive.sha256());
+    if build_info.otp_archive_sha256.as_deref() != otp_archive_sha256.as_deref() {
+        return Check::fail(
+            "build provenance",
+            "stamped OTP archive digest does not match the executable payload",
+        );
+    }
+    let elixir_archive_sha256 = bundle.elixir_archive().map(|archive| archive.sha256());
+    if build_info.elixir_archive_sha256.as_deref() != elixir_archive_sha256.as_deref() {
+        return Check::fail(
+            "build provenance",
+            "stamped Elixir archive digest does not match the executable payload",
+        );
+    }
+
     let bundled_apps = bundle.applications().applications();
     let app_identity_matches = build_info.applications.len() == bundled_apps.len()
         && build_info
@@ -255,14 +270,31 @@ fn check_build_provenance(
     Check::pass(
         "build provenance",
         format!(
-            "assembled executable for {}; manifest {}, lockfile {}, {} application(s), {} native crate(s)",
+            "assembled executable for {}; manifest {}, lockfile {}, {}; {} application(s), {} native crate(s)",
             build_info.rust_target,
             abbreviated_hash(&build_info.manifest_sha256),
             abbreviated_hash(&build_info.lockfile_sha256),
+            runtime_archive_summary(
+                otp_archive_sha256.as_deref(),
+                elixir_archive_sha256.as_deref()
+            ),
             bundled_apps.len(),
             build_info.natives.len()
         ),
     )
+}
+
+fn runtime_archive_summary(otp: Option<&str>, elixir: Option<&str>) -> String {
+    match (otp, elixir) {
+        (None, None) => "no runtime archives".to_string(),
+        (Some(otp), None) => format!("OTP archive {}", abbreviated_hash(otp)),
+        (Some(otp), Some(elixir)) => format!(
+            "OTP archive {}, Elixir archive {}",
+            abbreviated_hash(otp),
+            abbreviated_hash(elixir)
+        ),
+        (None, Some(elixir)) => format!("Elixir archive {} without OTP", abbreviated_hash(elixir)),
+    }
 }
 
 fn abbreviated_hash(hash: &str) -> &str {
@@ -653,6 +685,8 @@ mod tests {
         );
         let info = dreamvm_resources::BuildInfo {
             runtime_profile: "minimal".into(),
+            otp_archive_sha256: None,
+            elixir_archive_sha256: None,
             rust_target: "x86_64-unknown-linux-gnu".into(),
             manifest_sha256: "aaaaaaaaaaaaaaaa".into(),
             lockfile_sha256: "bbbbbbbbbbbbbbbb".into(),
@@ -668,13 +702,53 @@ mod tests {
         assert!(check.pass, "{}", check.reason);
         assert!(check.reason.contains("assembled executable"));
         assert!(check.reason.contains("x86_64-unknown-linux-gnu"));
+        assert!(check.reason.contains("no runtime archives"));
         assert!(check.reason.contains("1 native crate(s)"));
+
+        let mut wrong_digest = info.clone();
+        wrong_digest.otp_archive_sha256 = Some("not-present".into());
+        let check = check_build_provenance(&bundle, Some(&wrong_digest));
+        assert!(!check.pass);
+        assert!(check.reason.contains("OTP archive digest"));
 
         let mut wrong_profile = info;
         wrong_profile.runtime_profile = "otp".into();
         let check = check_build_provenance(&bundle, Some(&wrong_profile));
         assert!(!check.pass);
         assert!(check.reason.contains("stamp declares profile"));
+    }
+
+    #[test]
+    fn assembled_provenance_verifies_the_exact_compiled_archives() {
+        let bundle = crate::compiled_runtime_bundle(
+            dreamvm_code_server::RuntimeProfile::Elixir,
+            dreamvm_code_server::ApplicationBundle::empty(),
+        )
+        .expect("default test build embeds OTP and Elixir");
+        let otp_sha256 = bundle.otp_archive().unwrap().sha256();
+        let elixir_sha256 = bundle.elixir_archive().unwrap().sha256();
+        let info = dreamvm_resources::BuildInfo {
+            runtime_profile: "elixir".into(),
+            otp_archive_sha256: Some(otp_sha256.clone()),
+            elixir_archive_sha256: Some(elixir_sha256.clone()),
+            rust_target: "x86_64-unknown-linux-gnu".into(),
+            manifest_sha256: "aaaaaaaaaaaaaaaa".into(),
+            lockfile_sha256: "bbbbbbbbbbbbbbbb".into(),
+            applications: vec![],
+            application_bundle_sha256: None,
+            natives: vec![],
+        };
+
+        let check = check_build_provenance(&bundle, Some(&info));
+        assert!(check.pass, "{}", check.reason);
+        assert!(check.reason.contains(abbreviated_hash(&otp_sha256)));
+        assert!(check.reason.contains(abbreviated_hash(&elixir_sha256)));
+
+        let mut changed = info;
+        changed.elixir_archive_sha256 = Some("different".into());
+        let check = check_build_provenance(&bundle, Some(&changed));
+        assert!(!check.pass);
+        assert!(check.reason.contains("Elixir archive digest"));
     }
 
     #[test]

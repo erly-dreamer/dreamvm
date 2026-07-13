@@ -163,8 +163,11 @@ The original OTP severity is preserved as a `tracing` field
   modules + ETS + distribution + recent-log sections, mirroring OTP's
   `erl_crash.dump` section set), a versioned, self-describing `ciborium` writer
   (`write_crashdump`), and the reader the `dream crashdump` CLI subcommand
-  consumes (`read_crashdump` -> `crashdump_to_json`). See the Z2 subsection
-  below for what is captured vs deferred-with-reason and the CLI wiring seam.
+  consumes (`read_crashdump` -> `crashdump_to_json`). Generated build
+  provenance includes the selected runtime profile and its exact OTP and Elixir
+  archive digests, matching `dreamvm:build_info/0` and `doctor`. See the Z2
+  subsection below for what is captured vs deferred-with-reason and the CLI
+  wiring seam.
 
 ## Out of scope
 

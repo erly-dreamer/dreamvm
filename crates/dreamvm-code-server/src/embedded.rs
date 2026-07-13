@@ -21,6 +21,8 @@ use std::io::{Cursor, Read};
 use std::path::Path;
 use std::sync::Arc;
 
+use sha2::{Digest, Sha256};
+
 /// The sentinel virtual OTP root for the embedded set.
 ///
 /// Chosen to be an absolute, clearly-synthetic path that cannot collide with a
@@ -148,6 +150,20 @@ impl EmbeddedArchive {
     /// Number of bytes in the embedded (compressed) blob.
     pub fn blob_len(&self) -> usize {
         self.blob.len()
+    }
+
+    /// SHA-256 of the exact compressed archive bytes, as lowercase hex.
+    ///
+    /// This identifies the runtime payload itself rather than its expanded
+    /// file tree. Generated build provenance and `dreamvm doctor` use the same
+    /// digest so a copied executable can verify which archive it carries.
+    pub fn sha256(&self) -> String {
+        let digest = Sha256::digest(self.blob.as_ref().as_ref());
+        let mut output = String::with_capacity(64);
+        for byte in digest {
+            output.push_str(&format!("{byte:02x}"));
+        }
+        output
     }
 
     /// Read the `.beam` bytes for `module` under the virtual code-path entry
@@ -390,6 +406,15 @@ mod tests {
         assert!(
             otp.read_module_bytes(Path::new("/real/ebin"), "lists")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn archive_digest_hashes_the_exact_compressed_bytes() {
+        let archive = EmbeddedArchive::from_zip_bytes(b"abc".as_slice(), EMBEDDED_OTP_ROOT);
+        assert_eq!(
+            archive.sha256(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
     }
 

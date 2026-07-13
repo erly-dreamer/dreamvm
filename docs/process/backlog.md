@@ -209,7 +209,13 @@ Current quality-of-life candidates:
   customizing a DREAM distribution also needs pinned OTP and Elixir source or
   archive acquisition plus a deliberate runtime-content manifest. A compiled
   Gleam application and `gleam_stdlib` remain ordinary application bundles of
-  BEAM modules; they do not need a separate runtime archive.
+  BEAM modules; they do not need a separate runtime archive. Bound producer
+  execution with an explicit timeout or cancellation contract and streamed,
+  size-limited stdout and stderr capture; the current all-at-once capture can
+  hang indefinitely or retain unbounded diagnostics. Move non-ejected generated
+  Cargo projects and their release targets out of the system temporary
+  directory into a configurable disk-backed scratch or object cache; a
+  RAM-backed `/tmp` can otherwise absorb many gigabytes during assembly.
 - **Callback hibernation action.** Add the OTP `hibernate` action to
   `erly-genserver-core`, then expose it through DREAM's native service replies;
   `hibernate_after` already covers idle hibernation.
@@ -586,6 +592,10 @@ means isolation is incomplete).
   hand-written fixtures nor unit properties reach.
 - **[Test-infra]** `two_sessions_with_different_patterns_each_receive_own_events` flaky under parallel exec (trace-registry global-state contention; passes isolated). Root fix: stop sharing `VmRegistries` across tests; workaround `--test-threads=1` for trace tests.
 - **[BEAM-compat]** `dreamvm-cli/tests/support` migration (item 47, started). ~114 of ~120 files hand-roll `mise_otp_root()`/`dream_bin()`/`tempdir()` instead of the shared `tests/support/mod.rs` (which adds `normalize_escript_module_names`). Mechanical, low-risk-per-file; do opportunistically when touching a test file, NOT a bulk sweep.
+- **[Test-infra]** Replace `dreamvm-cli/tests/support::tempdir`'s raw `PathBuf`
+  return with a self-cleaning temporary-directory guard and migrate its callers.
+  The current helper leaves every fixture tree behind unless each test removes
+  it manually; subprocess-heavy runs accumulate copied executables quickly.
 - **[Tooling/rebar3]** Turn the remaining manual rebar3 coverage into strict,
   maintained differentials. Compile plus green/failing eunit is already pinned
   by `dream_rebar3_compile_and_eunit_matches_otp`; archive startup, Common Test,

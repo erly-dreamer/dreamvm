@@ -663,7 +663,7 @@ fn materialize_runtime_source_from(crate_dir: &Path, archive_bytes: &[u8]) -> Re
 fn materialize_runtime_archives(
     crate_dir: &Path,
     profile: ManifestRuntimeProfile,
-) -> Result<(), String> {
+) -> Result<MaterializedRuntimeArchives, String> {
     materialize_runtime_archives_from(
         crate_dir,
         profile,
@@ -677,7 +677,7 @@ fn materialize_runtime_archives_from(
     profile: ManifestRuntimeProfile,
     otp_archive: Option<&[u8]>,
     elixir_archive: Option<&[u8]>,
-) -> Result<(), String> {
+) -> Result<MaterializedRuntimeArchives, String> {
     let runtime_dir = crate_dir.join(".dreamvm/runtime");
     std::fs::create_dir_all(&runtime_dir).map_err(|error| {
         format!(
@@ -688,20 +688,30 @@ fn materialize_runtime_archives_from(
 
     let otp_path = runtime_dir.join("otp.zip");
     let elixir_path = runtime_dir.join("elixir.zip");
-    match profile {
+    let provenance = match profile {
         ManifestRuntimeProfile::Minimal => {
             remove_generated_file(&otp_path)?;
             remove_generated_file(&elixir_path)?;
+            MaterializedRuntimeArchives::default()
         }
         ManifestRuntimeProfile::Otp => {
-            write_carried_archive(&otp_path, otp_archive, "OTP", "embedded-otp")?;
+            let otp_sha256 = write_carried_archive(&otp_path, otp_archive, "OTP", "embedded-otp")?;
             remove_generated_file(&elixir_path)?;
+            MaterializedRuntimeArchives {
+                otp_sha256: Some(otp_sha256),
+                elixir_sha256: None,
+            }
         }
         ManifestRuntimeProfile::Elixir => {
-            write_carried_archive(&otp_path, otp_archive, "OTP", "embedded-otp")?;
-            write_carried_archive(&elixir_path, elixir_archive, "Elixir", "embedded-elixir")?;
+            let otp_sha256 = write_carried_archive(&otp_path, otp_archive, "OTP", "embedded-otp")?;
+            let elixir_sha256 =
+                write_carried_archive(&elixir_path, elixir_archive, "Elixir", "embedded-elixir")?;
+            MaterializedRuntimeArchives {
+                otp_sha256: Some(otp_sha256),
+                elixir_sha256: Some(elixir_sha256),
+            }
         }
-    }
+    };
 
     let cargo_dir = crate_dir.join(".cargo");
     std::fs::create_dir_all(&cargo_dir).map_err(|error| {
@@ -733,7 +743,13 @@ fn materialize_runtime_archives_from(
             cargo_dir.join("config.toml").display()
         )
     })?;
-    Ok(())
+    Ok(provenance)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MaterializedRuntimeArchives {
+    otp_sha256: Option<String>,
+    elixir_sha256: Option<String>,
 }
 
 fn write_carried_archive(
@@ -741,7 +757,7 @@ fn write_carried_archive(
     bytes: Option<&[u8]>,
     runtime_name: &str,
     feature: &str,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let bytes = bytes.ok_or_else(|| {
         format!(
             "the selected runtime needs {runtime_name}, but this distribution executable was built without `{feature}`; use a DREAM distribution that carries the selected runtime"
@@ -752,7 +768,8 @@ fn write_carried_archive(
             "cannot write carried runtime archive {}: {error}",
             path.display()
         )
-    })
+    })?;
+    Ok(sha256_hex(bytes))
 }
 
 fn remove_generated_file(path: &Path) -> Result<(), String> {
@@ -848,6 +865,7 @@ pub fn generate_main_rs(
     rust_target: &str,
     manifest_sha256: &str,
     lockfile_sha256: &str,
+    runtime_archives: &MaterializedRuntimeArchives,
     application_provenance: &[dreamvm_resources::ApplicationBuildInfo],
     application_bundle_sha256: Option<&str>,
 ) -> String {
@@ -895,6 +913,8 @@ pub fn generate_main_rs(
         Some(digest) => format!("Some({digest:?}.to_string())"),
         None => "None".to_string(),
     };
+    let otp_archive_sha256 = option_string(runtime_archives.otp_sha256.as_deref());
+    let elixir_archive_sha256 = option_string(runtime_archives.elixir_sha256.as_deref());
     let mut application_build_info = String::new();
     for application in application_provenance {
         application_build_info.push_str(&format!(
@@ -911,6 +931,8 @@ pub fn generate_main_rs(
          fn main() -> std::process::ExitCode {{\n\
          \x20   dreamvm_cli::register_build_info(dreamvm_cli::BuildInfo {{\n\
          \x20       runtime_profile: {runtime_profile:?}.to_string(),\n\
+         \x20       otp_archive_sha256: {otp_archive_sha256},\n\
+         \x20       elixir_archive_sha256: {elixir_archive_sha256},\n\
          \x20       rust_target: {rust_target:?}.to_string(),\n\
          \x20       manifest_sha256: {manifest_sha256:?}.to_string(),\n\
          \x20       lockfile_sha256: {lockfile_sha256:?}.to_string(),\n\
@@ -926,6 +948,13 @@ pub fn generate_main_rs(
          }}\n",
         runtime_profile = manifest.runtime.profile.runtime_profile().as_str(),
     )
+}
+
+fn option_string(value: Option<&str>) -> String {
+    match value {
+        Some(value) => format!("Some({value:?}.to_string())"),
+        None => "None".to_string(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1101,12 +1130,14 @@ fn generate_and_build(
         eprintln!("dreamvm build: cannot prepare distributable runtime sources: {error}");
         return Err(EXIT_BUILD_FAILED);
     }
-    if let Err(error) =
-        materialize_runtime_archives(crate_dir.path(), effective_manifest.runtime.profile)
-    {
-        eprintln!("dreamvm build: cannot prepare runtime archives: {error}");
-        return Err(EXIT_BUILD_FAILED);
-    }
+    let runtime_archives =
+        match materialize_runtime_archives(crate_dir.path(), effective_manifest.runtime.profile) {
+            Ok(provenance) => provenance,
+            Err(error) => {
+                eprintln!("dreamvm build: cannot prepare runtime archives: {error}");
+                return Err(EXIT_BUILD_FAILED);
+            }
+        };
 
     let generated_dir = std::path::absolute(crate_dir.path()).map_err(|error| {
         eprintln!(
@@ -1136,6 +1167,7 @@ fn generate_and_build(
         &target,
         &manifest_sha,
         "pending",
+        &runtime_archives,
         &application_bundle.applications,
         application_bundle.bundle_sha256.as_deref(),
     );
@@ -1171,6 +1203,7 @@ fn generate_and_build(
         &target,
         &manifest_sha,
         &lockfile_sha,
+        &runtime_archives,
         &application_bundle.applications,
         application_bundle.bundle_sha256.as_deref(),
     );
@@ -2295,7 +2328,15 @@ mod tests {
             "path:native/worker"
         );
 
-        let main = generate_main_rs(&manifest, "x86_64-unknown-linux-gnu", "aa", "bb", &[], None);
+        let main = generate_main_rs(
+            &manifest,
+            "x86_64-unknown-linux-gnu",
+            "aa",
+            "bb",
+            &MaterializedRuntimeArchives::default(),
+            &[],
+            None,
+        );
         assert!(main.contains("use local_worker as _;"));
     }
 
@@ -2417,7 +2458,7 @@ mod tests {
     #[test]
     fn selected_runtime_archives_are_carried_byte_for_byte() {
         let temp = tempfile::tempdir().expect("tempdir");
-        materialize_runtime_archives_from(
+        let provenance = materialize_runtime_archives_from(
             temp.path(),
             ManifestRuntimeProfile::Elixir,
             Some(b"exact-otp-archive"),
@@ -2438,9 +2479,23 @@ mod tests {
         assert!(config.contains("DREAM_EMBED_ELIXIR_ARCHIVE"));
         assert_eq!(config.matches("relative = true").count(), 2);
         assert_eq!(config.matches("force = true").count(), 2);
+        assert_eq!(
+            provenance.otp_sha256.as_deref(),
+            Some(sha256_hex(b"exact-otp-archive").as_str())
+        );
+        assert_eq!(
+            provenance.elixir_sha256.as_deref(),
+            Some(sha256_hex(b"exact-elixir-archive").as_str())
+        );
 
-        materialize_runtime_archives_from(temp.path(), ManifestRuntimeProfile::Minimal, None, None)
-            .unwrap();
+        let minimal = materialize_runtime_archives_from(
+            temp.path(),
+            ManifestRuntimeProfile::Minimal,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(minimal, MaterializedRuntimeArchives::default());
         assert!(!temp.path().join(".dreamvm/runtime/otp.zip").exists());
         assert!(!temp.path().join(".dreamvm/runtime/elixir.zip").exists());
         let config = std::fs::read_to_string(temp.path().join(".cargo/config.toml")).unwrap();
@@ -2479,8 +2534,9 @@ mod tests {
         .expect("native Cargo.toml");
         std::fs::write(native.join("src/lib.rs"), "pub fn linked() {}\n").expect("native lib.rs");
         materialize_runtime_source(&generated).expect("extract runtime source bundle");
-        materialize_runtime_archives(&generated, ManifestRuntimeProfile::Otp)
-            .expect("carry the distribution OTP archive");
+        let runtime_archives =
+            materialize_runtime_archives(&generated, ManifestRuntimeProfile::Otp)
+                .expect("carry the distribution OTP archive");
         let bundled_dream = generated.join(".dreamvm/source/dreamvm");
         assert!(bundled_dream.join("LICENSE").is_file());
         assert!(bundled_dream.join("NOTICE").is_file());
@@ -2502,12 +2558,32 @@ mod tests {
         .expect("generated Cargo.toml");
         std::fs::write(
             generated.join("src/main.rs"),
-            generate_main_rs(&manifest, "x86_64-unknown-linux-gnu", "", "", &[], None),
+            generate_main_rs(
+                &manifest,
+                "x86_64-unknown-linux-gnu",
+                "",
+                "",
+                &runtime_archives,
+                &[],
+                None,
+            ),
         )
         .expect("generated main.rs");
 
         copy_dir(&original_app, &copied_app);
         std::fs::remove_dir_all(&original_app).expect("remove generator-side application");
+        let copied_otp = std::fs::read(copied.join(".dreamvm/runtime/otp.zip")).unwrap();
+        assert_eq!(
+            runtime_archives.otp_sha256.as_deref(),
+            Some(sha256_hex(&copied_otp).as_str()),
+            "copied archive bytes must retain the stamped digest"
+        );
+        assert!(
+            std::fs::read_to_string(copied.join("src/main.rs"))
+                .unwrap()
+                .contains(runtime_archives.otp_sha256.as_deref().unwrap()),
+            "copied generated source must retain the archive digest stamp"
+        );
 
         let target = std::env::current_exe()
             .expect("test executable")
@@ -2553,7 +2629,19 @@ mod tests {
     #[test]
     fn generated_main_links_natives_and_stamps_build_info() {
         let m = BuildManifest::parse(SAMPLE).unwrap();
-        let main = generate_main_rs(&m, "x86_64-unknown-linux-gnu", "aa11", "bb22", &[], None);
+        let runtime_archives = MaterializedRuntimeArchives {
+            otp_sha256: Some("otp-sha".into()),
+            elixir_sha256: Some("elixir-sha".into()),
+        };
+        let main = generate_main_rs(
+            &m,
+            "x86_64-unknown-linux-gnu",
+            "aa11",
+            "bb22",
+            &runtime_archives,
+            &[],
+            None,
+        );
         // One link line per native crate, purely for its inventory registration.
         assert!(main.contains("use ex_tokenize_native as _;"));
         assert!(main.contains("use acme_hsm as _;"));
@@ -2561,6 +2649,8 @@ mod tests {
         assert!(main.contains("manifest_sha256: \"aa11\".to_string()"));
         assert!(main.contains("lockfile_sha256: \"bb22\".to_string()"));
         assert!(main.contains("rust_target: \"x86_64-unknown-linux-gnu\".to_string()"));
+        assert!(main.contains("otp_archive_sha256: Some(\"otp-sha\".to_string())"));
+        assert!(main.contains("elixir_archive_sha256: Some(\"elixir-sha\".to_string())"));
         assert!(main.contains("applications: vec!["));
         assert!(main.contains("application_bundle_sha256: None"));
         assert!(main.contains(
@@ -2626,6 +2716,7 @@ mod tests {
             "x86_64-unknown-linux-gnu",
             "manifest",
             "lock",
+            &MaterializedRuntimeArchives::default(),
             &provenance,
             Some("bundle-sha"),
         );
@@ -2832,6 +2923,7 @@ mod tests {
             "x86_64-unknown-linux-gnu",
             "aa",
             "bb",
+            &MaterializedRuntimeArchives::default(),
             &[],
             Some("cc33"),
         );
@@ -2885,7 +2977,15 @@ mod tests {
         .expect("write toml");
         std::fs::write(
             dir.join("src/main.rs"),
-            generate_main_rs(&manifest, "x86_64-unknown-linux-gnu", "", "", &[], None),
+            generate_main_rs(
+                &manifest,
+                "x86_64-unknown-linux-gnu",
+                "",
+                "",
+                &MaterializedRuntimeArchives::default(),
+                &[],
+                None,
+            ),
         )
         .expect("write main");
 

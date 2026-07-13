@@ -316,8 +316,12 @@ through `dreamvm:build_info/0`:
 
 The map reports the runtime profile, Rust target, manifest and Cargo lock
 hashes, native crate source labels, ordered applications and their archive
-hashes, and the aggregate application-bundle hash. Plain distribution binaries
-report an unstamped build instead.
+hashes, and the aggregate application-bundle hash. It also reports SHA-256
+digests for the exact compressed OTP and Elixir archives carried by the
+selected profile. `minimal` reports neither archive, `otp` reports only OTP,
+and `elixir` reports both. `doctor` hashes the embedded bytes again and rejects
+a provenance mismatch. Plain distribution binaries report an unstamped build
+instead.
 
 ## Current limitations
 
@@ -326,6 +330,9 @@ report an unstamped build instead.
 - DREAM has no toolchain downloader, isolated object cache, or locked offline
   mode. Application assembly uses host Cargo and producer caches; distribution
   builds also rely on host-supplied OTP and Elixir inputs.
+- Producer subprocesses have no execution deadline and capture their complete
+  output in memory. A stuck producer can therefore hold a build indefinitely,
+  while a noisy one can consume unnecessary memory.
 - Filesystem development overlays and reload invalidation are not part of the
   build manifest yet.
 - Native libraries and executable ports inside BEAM application payloads are

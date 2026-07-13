@@ -119,8 +119,8 @@ features and carries an empty application bundle. An executable produced by
 
 - links each declared native crate so its BIF registrations enter the
   inventory;
-- records the runtime profile, target, lockfile, applications, and native
-  crates in `dreamvm:build_info/0`;
+- records the runtime profile, target, lockfile, exact runtime archive digests,
+  applications, and native crates in `dreamvm:build_info/0`;
 - constructs an immutable application bundle from embedded archives; and
 - calls `run_with_bundle()` with that payload.
 
@@ -129,6 +129,10 @@ into `.dreamvm/runtime` and writes relative Cargo environment configuration for
 the extracted `dreamvm-cli` build script. Rebuilding a copied or ejected project
 therefore does not rediscover an ambient language installation or repack
 different runtime bytes.
+
+`doctor` hashes those carried bytes independently and compares them with the
+generated provenance. The `minimal` profile records no runtime archive, `otp`
+records the OTP archive, and `elixir` records both OTP and Elixir.
 
 See [Building a mixed Rust and BEAM application](../rust-interop/07-assembly.md)
 for the supported manifest and deployment workflow.

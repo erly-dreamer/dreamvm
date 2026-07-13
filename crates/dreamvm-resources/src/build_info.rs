@@ -44,6 +44,11 @@ pub struct ApplicationBuildInfo {
 pub struct BuildInfo {
     /// Runtime profile selected by the build manifest.
     pub runtime_profile: String,
+    /// SHA-256 of the exact compressed OTP archive, or `None` for `minimal`.
+    pub otp_archive_sha256: Option<String>,
+    /// SHA-256 of the exact compressed Elixir archive, or `None` unless the
+    /// `elixir` profile is selected.
+    pub elixir_archive_sha256: Option<String>,
     /// Rust target triple selected for the assembled executable.
     pub rust_target: String,
     /// SHA-256 (lowercase hex) of the `dream.build.toml` the binary was built
@@ -92,6 +97,8 @@ mod tests {
 
         set_build_info(BuildInfo {
             runtime_profile: "otp".into(),
+            otp_archive_sha256: Some("otp".into()),
+            elixir_archive_sha256: None,
             rust_target: "x86_64-unknown-linux-gnu".into(),
             manifest_sha256: "aa".into(),
             lockfile_sha256: "bb".into(),
@@ -110,6 +117,8 @@ mod tests {
         let got = build_info().expect("stamped");
         assert_eq!(got.manifest_sha256, "aa");
         assert_eq!(got.runtime_profile, "otp");
+        assert_eq!(got.otp_archive_sha256.as_deref(), Some("otp"));
+        assert_eq!(got.elixir_archive_sha256, None);
         assert_eq!(got.rust_target, "x86_64-unknown-linux-gnu");
         assert_eq!(got.lockfile_sha256, "bb");
         assert_eq!(got.applications[0].sha256, "app");
@@ -126,6 +135,8 @@ mod tests {
         // call cannot rewrite the answer a running node gives.
         set_build_info(BuildInfo {
             runtime_profile: "minimal".into(),
+            otp_archive_sha256: None,
+            elixir_archive_sha256: None,
             rust_target: "aarch64-unknown-linux-musl".into(),
             manifest_sha256: "cc".into(),
             lockfile_sha256: "dd".into(),
