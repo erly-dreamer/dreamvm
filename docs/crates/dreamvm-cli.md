@@ -158,6 +158,14 @@ order it:
 - drives scheduler, distribution, signal, and reconnect work; and
 - unregisters the node and shuts down on process termination.
 
+The daemon constructs and drives the primary scheduler on one dedicated
+`dreamvm-scheduler` OS thread. Boot scripts, synchronous `-eval`, `-s`, and
+`-run` actions, the steady-state drive loop, and scheduler destruction all
+remain on that thread. This is required for native fibers: their coroutine may
+be polled during boot and must never move to another OS thread afterward.
+Tokio workers remain available for asynchronous I/O, signals, and shutdown
+coordination; they do not own scheduler state.
+
 `--epmd-mode auto` uses an external EPMD when one answers and otherwise starts
 the embedded host at the configured address. `embedded` requires the in-process
 host, while `external` requires a separately managed EPMD. `ERL_DIST_PORT`

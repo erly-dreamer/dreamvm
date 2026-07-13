@@ -140,8 +140,10 @@ the real scheduler (deferred fiber first-polls on the relocated thread;
 undeferred one reproduces the abort), and acceptance element 8
 (`tokenboard_fiber_tier.rs`) runs a boot-spawned, supervised fiber in a
 real DEBUG daemon. The CLI regression
-`synchronous_boot_action_can_wait_for_a_native_fiber_body` runs a real
-`-eval` action that waits for a linked native fiber to finish before halting.
+`synchronous_boot_actions_can_wait_for_a_native_fiber_body` drives the shared
+boot executor through `-eval`, `-s`, and `-run`. Each action waits for a
+monitored native fiber to finish before halting; the `-s` and `-run` cases load
+their MFA from a committed Erlang fixture.
 
 ## Decision 2: the resume protocol is an ambient per-poll channel
 

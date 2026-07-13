@@ -8,8 +8,8 @@
 
 otp_version      = "29.0.1"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-07-13T19:12:08Z"
-git_commit       = "db5b03e0a0ed65b870a4689c153fd176dce33f14"
+generated_at     = "2026-07-13T19:17:22Z"
+git_commit       = "75b373f092d48fae5186c843b7851b43f79e5964"
 
 [sources]
 alloc_pressure_probe = "97c2e4bf3ab50d50e07c8655a86987b892ffade14778dd2e76f07688b0f221d8"
@@ -26,6 +26,7 @@ bin_match = "f8daaf0fabd7ac94c784fb0ce50540ca6b4271790adef3ff1cc9e1646ee31c5d"
 bin_match_bits = "5b5f64fa16d2adb19b84c2f7c3710b8bbb5985bb44c1c67f4cd102873a217a63"
 bitstring_badarg = "a821767dd6db90ba9074115903e82a5f0b155b227e2799be4b267b7e1116304c"
 bitstring_predicates = "38f2171007a1e74a15d7a4bc0b997c949c3bb170777eed44d3995f6cff3a2145"
+boot_action_native_fiber = "9db065141a8d653239bbcdb46035ff1f49dacf00976363679288110327e8840b"
 bs_float_match = "47460e560255eab799eecac3dead409b97614f1014d8bd96c0f0b13ebe77bf55"
 bs_match_fail_restore = "c2678874dc021b0c20df19f2fbffb952de5ceff3633a24f969333006c705c79e"
 bs_skip_utf_test = "53adccb76bb754fabccf64aee84ed736f3e8dd95d47cc3cd2d7c6a889ce65f11"

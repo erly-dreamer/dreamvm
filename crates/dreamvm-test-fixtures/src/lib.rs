@@ -188,6 +188,10 @@ static FACTORIAL_BEAM: &[u8] = include_bytes!("../fixtures/factorial.beam");
 /// so the emitted `.beam` carries no typed-register operands (empty operand
 /// type-fact table on lowering). See `sources/factorial_no_type_opt.erl`.
 static FACTORIAL_NO_TYPE_OPT_BEAM: &[u8] = include_bytes!("../fixtures/factorial_no_type_opt.beam");
+// Daemon boot-action regression: both run/0 (`-run`) and run/1 (`-s`)
+// synchronously wait for a native fiber body to finish.
+static BOOT_ACTION_NATIVE_FIBER_BEAM: &[u8] =
+    include_bytes!("../fixtures/boot_action_native_fiber.beam");
 // Fiber process-home resolver callbacks. These deliberately return a pid from
 // a non-pid name so tests cannot pass without executing whereis_name/1.
 static FIBER_VIA_REGISTRY_BEAM: &[u8] = include_bytes!("../fixtures/fiber_via_registry.beam");
@@ -1837,6 +1841,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "xcache_target_gen2" => XCACHE_TARGET_GEN2_BEAM,
         "factorial" => FACTORIAL_BEAM,
         "factorial_no_type_opt" => FACTORIAL_NO_TYPE_OPT_BEAM,
+        "boot_action_native_fiber" => BOOT_ACTION_NATIVE_FIBER_BEAM,
         "fiber_via_registry" => FIBER_VIA_REGISTRY_BEAM,
         "global" => GLOBAL_BEAM,
         "zstd_probe" => ZSTD_PROBE_BEAM,
@@ -2386,6 +2391,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "bin_match_bits",
         "bitstring_badarg",
         "bitstring_predicates",
+        "boot_action_native_fiber",
         "bs_float_match",
         "bs_match_fail_restore",
         "bs_skip_utf_test",

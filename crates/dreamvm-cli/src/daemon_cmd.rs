@@ -11599,44 +11599,86 @@ mod tests {
     }
 
     #[test]
-    fn synchronous_boot_action_can_wait_for_a_native_fiber_body() {
-        let mut args = bare_daemon_args();
-        args.beam_env = BeamEnvMode::Empty;
-        args.erl_flags = vec![
-            "-noshell".to_owned(),
-            "-eval".to_owned(),
-            concat!(
-                "{ok,Pid}=dreamvm:spawn_native(boot_action_fiber,[],boot_action_fiber),",
-                "Ref=erlang:monitor(process,Pid),",
-                "Pid ! finish,",
-                "receive {'DOWN',Ref,process,Pid,normal} -> halt(0) ",
-                "after 1000 -> halt(17) end."
-            )
-            .to_owned(),
+    fn synchronous_boot_actions_can_wait_for_a_native_fiber_body() {
+        let fixture_dir = dreamvm_test_fixtures::fixture_path("boot_action_native_fiber")
+            .parent()
+            .expect("fixture path has a parent")
+            .to_string_lossy()
+            .into_owned();
+        let cases = [
+            (
+                "-eval",
+                vec![
+                    "-noshell".to_owned(),
+                    "-eval".to_owned(),
+                    concat!(
+                        "{ok,Pid}=dreamvm:spawn_native(boot_action_fiber,[],boot_action_fiber),",
+                        "Ref=erlang:monitor(process,Pid),",
+                        "Pid ! finish,",
+                        "receive {'DOWN',Ref,process,Pid,normal} -> halt(0) ",
+                        "after 1000 -> halt(17) end."
+                    )
+                    .to_owned(),
+                ],
+            ),
+            (
+                "-s",
+                vec![
+                    "-noshell".to_owned(),
+                    "-pa".to_owned(),
+                    fixture_dir.clone(),
+                    "-s".to_owned(),
+                    "boot_action_native_fiber".to_owned(),
+                    "run".to_owned(),
+                ],
+            ),
+            (
+                "-run",
+                vec![
+                    "-noshell".to_owned(),
+                    "-pa".to_owned(),
+                    fixture_dir,
+                    "-run".to_owned(),
+                    "boot_action_native_fiber".to_owned(),
+                    "run".to_owned(),
+                ],
+            ),
         ];
 
-        let mut config = VmConfig::default();
-        config.scheduler.scheduler_count = Some(1);
-        let bundle = crate::compiled_runtime_bundle(
-            dreamvm_code_server::RuntimeProfile::Elixir,
-            dreamvm_code_server::ApplicationBundle::empty(),
-        )
-        .expect("the default CLI test binary carries the OTP runtime");
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("test runtime builds");
-        let panic_backend_slot = Arc::new(std::sync::OnceLock::new());
+        for (front, erl_flags) in cases {
+            let mut args = bare_daemon_args();
+            args.beam_env = BeamEnvMode::Empty;
+            args.erl_flags = erl_flags;
 
-        let result =
-            run_node_on_scheduler_thread(runtime, args, config, None, panic_backend_slot, bundle)
-                .expect("node boot must succeed");
+            let mut config = VmConfig::default();
+            config.scheduler.scheduler_count = Some(1);
+            let bundle = crate::compiled_runtime_bundle(
+                dreamvm_code_server::RuntimeProfile::Elixir,
+                dreamvm_code_server::ApplicationBundle::empty(),
+            )
+            .expect("the default CLI test binary carries the OTP runtime");
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("test runtime builds");
+            let panic_backend_slot = Arc::new(std::sync::OnceLock::new());
 
-        assert_eq!(
-            result, 0,
-            "boot action timed out waiting for the native fiber body"
-        );
+            let result = run_node_on_scheduler_thread(
+                runtime,
+                args,
+                config,
+                None,
+                panic_backend_slot,
+                bundle,
+            )
+            .unwrap_or_else(|error| panic!("{front} node boot failed: {}", error.message));
+
+            assert_eq!(
+                result, 0,
+                "{front} boot action timed out waiting for the native fiber body"
+            );
+        }
     }
 
     #[test]
