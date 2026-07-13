@@ -14,7 +14,7 @@ selection and supervision setup, see [Where Rust code runs](01-tiers.md).
 | --- | --- | --- |
 | `TermRef::decode` | Rust value | `ConvError` |
 | Native BIF | BEAM term | BEAM exception |
-| `Node::eval` | Decoded Rust value | `EvalError` |
+| `Node::eval` or `Node::eval_terms` | Decoded Rust value or `OwnedTerm` | `EvalError` |
 | Typed BEAM import | Declared Rust return type | `ImportError` |
 | `Node::call` | `Request::Reply` | `CallError` |
 | `ProcessSpec` body | `Ok(())` exits `normal` | `Err(ExitReason)` exits the process |
@@ -234,8 +234,9 @@ is a double panic.
 
 The async `Node` methods own their explicit timeout:
 
-- `Node::eval(..., timeout)` unregisters its reply alias and kills the temporary
-  eval runner when the timeout expires or the pending Rust future is dropped.
+- `Node::eval(..., timeout)` and `Node::eval_terms(..., timeout)` unregister
+  their reply alias and kill the temporary eval runner when the timeout expires
+  or the pending Rust future is dropped.
 - `Node::compile_and_load(..., timeout)` applies one timeout to scanning,
   parsing, compiling, and loading. Dropping it cancels the active eval runner.
   Completed stages are not rolled back, so cancellation can race with a final

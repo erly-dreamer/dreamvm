@@ -58,11 +58,12 @@ Rust task or thread
 ```
 
 Calls and sends to an existing process follow this path in both feature modes.
-They do not require an interpreter. With `beam` enabled, `Node::eval` adds a
-different final leg: the BEAM scheduler creates a transient process and runs
-the requested MFA through the interpreter. Global and `via` destination
-resolution also uses BEAM eval; those destinations are absent from the
-native-only API.
+They do not require an interpreter. With `beam` enabled, `Node::eval` and
+`Node::eval_terms` add a different final leg: the BEAM scheduler creates a
+transient process and runs the requested MFA through the interpreter. The
+owned-term form accepts heterogeneous arguments and leaves the reply detached
+instead of decoding it. Global and `via` destination resolution also uses BEAM
+eval; those destinations are absent from the native-only API.
 
 `ProcessHandle` pairs a canonical pid with the `Node` that created it. This
 prevents equal pid values from independent local VMs being routed through the

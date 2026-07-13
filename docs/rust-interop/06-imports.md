@@ -112,6 +112,28 @@ If the BEAM code raises, the helper exits and the Rust caller receives
 cancels the helper. Use `eval_blocking` only from an ordinary OS thread, never
 from a Tokio worker or the scheduler thread.
 
+`eval` accepts a slice whose arguments all have the same Rust type. When the
+argument shapes differ or the reply should remain open-ended, use detached
+terms:
+
+```rust
+let reply = node
+    .eval_terms(
+        "audit",
+        "record",
+        vec![
+            OwnedTerm::encode_owned("orders".to_owned()),
+            OwnedTerm::encode(&vec![1001_u64, 1002]),
+        ],
+        std::time::Duration::from_secs(2),
+    )
+    .await?;
+```
+
+`eval_terms` consumes its `OwnedTerm` arguments and returns the result as an
+`OwnedTerm`. It has the same timeout, exception, and cancellation behavior as
+`eval`. Its blocking counterpart is `eval_blocking_terms`.
+
 An async process home can capture its `Node` and await `Node::eval`. A thread
 home can use `eval_blocking`. Fibers do not yet expose eval; see
 [Known issues](known-issues.md#the-process-home-effect-surfaces-are-incomplete).

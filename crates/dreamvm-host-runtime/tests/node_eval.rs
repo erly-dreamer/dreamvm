@@ -16,7 +16,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{EvalError, SchedulerRuntime};
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
-use dreamvm_nif::ExceptionClass;
+use dreamvm_nif::{ExceptionClass, OwnedTerm};
 use dreamvm_sched::Scheduler;
 use dreamvm_term::ReprView;
 
@@ -97,6 +97,51 @@ async fn eval_async_runs_a_real_mfa_and_decodes_the_value() {
         .await
         .expect("eval add/2");
     assert_eq!(result, 42);
+
+    drop(vm);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn eval_terms_async_accepts_different_argument_shapes_and_owns_the_reply() {
+    let vm = boot();
+
+    let reply = vm
+        .node()
+        .eval_terms(
+            "node_eval_probe",
+            "pair",
+            vec![
+                OwnedTerm::encode(&42_i64),
+                OwnedTerm::encode(&vec!["red".to_owned(), "dwarf".to_owned()]),
+            ],
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("eval pair/2");
+
+    drop(vm);
+
+    let pair: (i64, Vec<String>) = reply.decode().expect("decode the owned reply");
+    assert_eq!(pair, (42, vec!["red".to_owned(), "dwarf".to_owned()]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn eval_terms_async_uses_the_eval_timeout_contract() {
+    let vm = boot();
+
+    let outcome = vm
+        .node()
+        .eval_terms(
+            "node_eval_probe",
+            "stuck",
+            Vec::new(),
+            Duration::from_millis(150),
+        )
+        .await;
+    assert!(
+        matches!(outcome, Err(EvalError::Timeout)),
+        "a stuck owned-term eval must time out, got {outcome:?}"
+    );
 
     drop(vm);
 }

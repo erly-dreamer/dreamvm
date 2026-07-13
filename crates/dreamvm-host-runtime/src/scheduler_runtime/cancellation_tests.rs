@@ -1,8 +1,4 @@
 #[cfg(feature = "beam")]
-use std::path::{Path, PathBuf};
-#[cfg(feature = "beam")]
-use std::process::Command;
-#[cfg(feature = "beam")]
 use std::sync::Arc;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -14,6 +10,8 @@ use dreamvm_bif_erlang::BifTable;
 #[cfg(feature = "beam")]
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_messaging::Request;
+#[cfg(feature = "beam")]
+use dreamvm_nif::OwnedTerm;
 use dreamvm_nif::{Decode, Encode};
 use dreamvm_node_substrate::DreamSubstrateTx;
 use dreamvm_sched::Scheduler;
@@ -29,36 +27,8 @@ use crate::{NodeDest, spawn_gen_server};
 
 #[cfg(feature = "beam")]
 const NODE: &str = "cancel@127.0.0.1";
-#[cfg(feature = "beam")]
-const PROBE_SRC: &str = "\
--module(cancel_eval_probe).\n\
--export([stuck/0]).\n\
-stuck() -> receive after infinity -> ok end.\n";
-
 fn atom(name: &str) -> Atom {
     Atom::from_utf8(name.as_bytes()).expect("valid atom")
-}
-
-#[cfg(feature = "beam")]
-fn erlc_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let erlc = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1/bin/erlc");
-    erlc.is_file().then_some(erlc)
-}
-
-#[cfg(feature = "beam")]
-fn unique_tmpdir(tag: &str) -> PathBuf {
-    let mut path = std::env::temp_dir();
-    path.push(format!(
-        "dreamvm-cancel-on-drop-{tag}-{}-{:?}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("time after epoch")
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&path).expect("create temp directory");
-    path
 }
 
 #[cfg(feature = "beam")]
@@ -72,20 +42,10 @@ impl AtomLowerer for TableLowerer<'_> {
 }
 
 #[cfg(feature = "beam")]
-fn scheduler_with_eval_probe(dir: &Path, erlc: &Path) -> Scheduler {
-    let source = dir.join("cancel_eval_probe.erl");
-    std::fs::write(&source, PROBE_SRC).expect("write eval probe");
-    let status = Command::new(erlc)
-        .arg("-o")
-        .arg(dir)
-        .arg(&source)
-        .status()
-        .expect("run erlc");
-    assert!(status.success(), "erlc failed for cancellation probe");
-
+fn scheduler_with_eval_probe() -> Scheduler {
     let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
-    let bytes = std::fs::read(dir.join("cancel_eval_probe.beam")).expect("read probe beam");
-    let repr = dreamvm_loader::parse_beam(&bytes).expect("parse probe beam");
+    let bytes = dreamvm_test_fixtures::fixture_bytes("node_eval_probe");
+    let repr = dreamvm_loader::parse_beam(bytes).expect("parse probe beam");
     let module: DreamModule = lower(
         &repr,
         &TableLowerer(scheduler.atom_table()),
@@ -98,22 +58,20 @@ fn scheduler_with_eval_probe(dir: &Path, erlc: &Path) -> Scheduler {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[cfg(feature = "beam")]
-async fn dropping_pending_eval_reclaims_its_alias_and_runner() {
-    let Some(erlc) = erlc_path() else {
-        eprintln!("skip: pinned erlc not installed");
-        return;
-    };
-    let dir = unique_tmpdir("eval");
-    let vm = SchedulerRuntime::spawn(scheduler_with_eval_probe(&dir, &erlc));
+async fn dropping_pending_owned_term_eval_reclaims_its_alias_and_runner() {
+    let vm = SchedulerRuntime::spawn(scheduler_with_eval_probe());
     let node = vm.node().clone();
     let baseline = vm.quiesce_state().expect("scheduler running");
 
-    let args: [i64; 0] = [];
-    let mut eval =
-        Box::pin(node.eval::<i64, _>("cancel_eval_probe", "stuck", &args, Duration::from_secs(60)));
+    let mut eval = Box::pin(node.eval_terms(
+        "node_eval_probe",
+        "stuck",
+        Vec::<OwnedTerm>::new(),
+        Duration::from_secs(60),
+    ));
     assert!(
         futures_util::poll!(eval.as_mut()).is_pending(),
-        "the real stuck MFA must leave Node::eval pending"
+        "the real stuck MFA must leave Node::eval_terms pending"
     );
     assert_eq!(
         vm.quiesce_state(),
@@ -133,7 +91,6 @@ async fn dropping_pending_eval_reclaims_its_alias_and_runner() {
     );
 
     drop(vm);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 static DEFERRED_CALL: OnceLock<Mutex<Option<std::sync::mpsc::SyncSender<GenCallEnvelope>>>> =

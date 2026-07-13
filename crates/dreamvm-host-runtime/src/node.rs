@@ -436,6 +436,41 @@ impl Node {
         T::decode(TermRef::new(&outcome)).map_err(EvalError::Decode)
     }
 
+    /// Evaluate an MFA with heterogeneous owned term arguments, awaiting the
+    /// reply for at most `timeout`.
+    ///
+    /// This is the owned-term twin of [`Self::eval`]. Use it when one call has
+    /// arguments of different shapes or when the result should remain an
+    /// open-ended BEAM term. The method consumes the arguments and transfers
+    /// their detached storage into the eval request.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::Raised`] when the target raises,
+    /// [`EvalError::Timeout`] when the reply deadline expires, and otherwise
+    /// preserves the same [`EvalError`] variants as [`Self::eval`]. The success
+    /// value is returned as a detached [`OwnedTerm`] and is not decoded into a
+    /// Rust protocol type.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping the returned future unregisters its reply alias and cancels the
+    /// transient runner, including while the request is waiting for ingress
+    /// capacity.
+    #[cfg(feature = "beam")]
+    pub async fn eval_terms(
+        &self,
+        module: &str,
+        function: &str,
+        args: Vec<OwnedTerm>,
+        timeout: Duration,
+    ) -> Result<OwnedTerm, EvalError> {
+        let args = args.into_iter().map(OwnedTerm::into_raw).collect();
+        self.eval_outcome(module, function, args, timeout)
+            .await
+            .map(|term| OwnedTerm::from_raw(&term))
+    }
+
     /// The eval flow returning the raw success value (not decoded): mint alias,
     /// request, await under `timeout`, and decode the tagged eval wire. Backs both
     /// [`Self::eval`] (which then decodes) and the `{global,_}`/`{via,_,_}`
@@ -528,10 +563,11 @@ impl Node {
 
     /// Evaluate an MFA with heterogeneous owned term arguments.
     ///
-    /// This is the owned-term twin of [`Self::eval_blocking`]. The generic
-    /// method is preferable when all arguments share a Rust type; use this
-    /// form when one call needs already-built terms of different shapes, such
-    /// as an abstract-forms list and a compiler options list.
+    /// This is the blocking counterpart to [`Self::eval_terms`]. The generic
+    /// [`Self::eval_blocking`] method is preferable when all arguments share a
+    /// Rust type; use this form when one call needs already-built terms of
+    /// different shapes, such as an abstract-forms list and a compiler options
+    /// list.
     ///
     /// The arguments and result are detached [`OwnedTerm`] values, never bare
     /// VM term words. Crash classification and blocking behavior match

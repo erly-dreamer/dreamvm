@@ -164,6 +164,18 @@ pub async fn beam_length(
     beam::length_async(node, values, timeout).await
 }
 
+/// Evaluate a dynamic MFA whose argument and reply shapes are not fixed by a
+/// Rust protocol type.
+pub async fn eval_open_terms(
+    node: &Node,
+    module: &str,
+    function: &str,
+    args: Vec<OwnedTerm>,
+    timeout: std::time::Duration,
+) -> Result<OwnedTerm, EvalError> {
+    node.eval_terms(module, function, args, timeout).await
+}
+
 /// Run an explicitly inline import from a native BIF context.
 pub fn inline_abs(env: &mut dyn EnvOps, value: i64) -> Result<i64, ImportError> {
     beam::abs(&EnvImportHost::new(env), value)
