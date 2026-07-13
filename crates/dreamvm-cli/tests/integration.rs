@@ -544,6 +544,9 @@ fn namespaced_elixir_help_is_self_contained() {
         .success()
         .stderr(predicate::str::contains("Usage: dreamvm elixir [options]"))
         .stderr(predicate::str::contains("--rpc-eval NODE"))
+        .stderr(predicate::str::contains(
+            "--pipe-to option is not yet supported",
+        ))
         .stderr(predicate::str::contains("-extra").not())
         .stderr(predicate::str::contains("ADR").not());
 }

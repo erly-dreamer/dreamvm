@@ -21,9 +21,11 @@ enum CompatTool {
     Mix,
 }
 
-/// Print standalone Elixir-family launcher help before Clap or the VM consumes
-/// it. Compatibility basenames retain Elixir's stderr/exit-1 contract;
-/// namespaced DREAM commands use the conventional successful help exit.
+/// Print compatibility launcher help before Clap or the VM consumes it.
+///
+/// Compatibility basenames retain the pinned launcher's stream and exit
+/// contract. Namespaced DREAM commands use a conventional successful help exit
+/// and can state DREAM-specific support limits.
 pub(crate) fn dispatch() -> Option<ExitCode> {
     let args: Vec<String> = std::env::args().collect();
     let basename = super::argv0_basename(args.first()?);
@@ -89,7 +91,16 @@ fn print_help(tool: CompatTool, invocation: &str) {
 
 fn print_namespaced_help(tool: CompatTool, invocation: &str) {
     match tool {
-        CompatTool::Elixir | CompatTool::Elixirc | CompatTool::Iex => print_help(tool, invocation),
+        CompatTool::Elixir | CompatTool::Elixirc => {
+            print_help(tool, invocation);
+            eprintln!("\nDREAM note: the release-only --pipe-to option is not yet supported.");
+        }
+        CompatTool::Iex => {
+            print_help(tool, invocation);
+            eprintln!(
+                "\nDREAM note: --pipe-to is not yet supported, and DREAM's --remsh client role is not yet verified."
+            );
+        }
         CompatTool::Erl => eprintln!("Usage: {invocation}{ERL_HELP}"),
         CompatTool::Erlc => eprintln!("Usage: {invocation}{ERLC_HELP}"),
         CompatTool::Escript => eprintln!("Usage: {invocation}{ESCRIPT_HELP}"),
@@ -356,5 +367,11 @@ mod tests {
             assert!(help.lines().count() >= 5, "{tool:?} help is too thin");
         }
         assert!(CompatTool::from_name("gleam").is_none());
+    }
+
+    #[test]
+    fn namespaced_elixir_help_can_state_dream_specific_limits() {
+        assert!(ELIXIR_HELP.contains("--pipe-to"));
+        assert!(IEX_HELP_PREFIX.contains("--remsh"));
     }
 }
