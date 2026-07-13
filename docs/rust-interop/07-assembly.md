@@ -106,6 +106,13 @@ Acceptance coverage exercises both a custom Mix alias that starts a second
 path removed. Child standard input, output, exit status, and executable
 discovery all stay inside the assembled application.
 
+This routing covers DREAM's BEAM tool entry points. A Mix task or alias that
+starts another program, such as `git`, `make`, or an application-specific port
+executable, still depends on that program unless the application packages and
+exposes it deliberately. Prefer doing build-only orchestration before assembly.
+Runtime tools should be treated as application resources with an explicit
+target and provenance, not inferred from shell commands in `mix.exs`.
+
 `project` defaults to the manifest directory and `tool` defaults to `mix`.
 Both can be set explicitly:
 

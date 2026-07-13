@@ -182,6 +182,11 @@ subprocess tasks, and dependencies find the same embedded application binary
 without requiring a system BEAM installation. `--beam-env empty` remains
 strictly hermetic and adds no implicit `PATH`.
 
+The private path contains DREAM's compatibility entry points, not arbitrary
+host programs. Mix aliases that call tools such as `git`, `make`, or a custom
+port executable retain those runtime dependencies unless the application
+packages the tools itself. Build-only commands belong in the producer phase.
+
 ### Application assembly
 
 `dreamvm build` is an orchestrator, not a replacement for Cargo, Mix, rebar3,
