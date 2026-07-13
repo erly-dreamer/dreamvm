@@ -26,6 +26,18 @@
 [profile.default]
 slow-timeout = { period = "60s", terminate-after = 3 }
 
+# CLI integration tests frequently launch several DREAM, OTP, Mix, or rebar3
+# subprocesses apiece. Running 32 of those test binaries at once makes the
+# suite slower and can trip their own wall-clock guards even though each test
+# passes in isolation. Keep ordinary unit tests fully parallel while bounding
+# this process-heavy lane.
+[test-groups.cli-subprocesses]
+max-threads = 8
+
+[[profile.default.overrides]]
+filter = 'package(dreamvm-cli)'
+test-group = 'cli-subprocesses'
+
 # Per-test slow-timeout overrides for known-heavy tests that legitimately
 # exceed the default 180s cap. The global 180s cap above is unchanged; each
 # override is a right-sized exception for one test that does minutes of
