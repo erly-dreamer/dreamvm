@@ -129,6 +129,11 @@ static TPROF_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/tprof_driver.beam"
 // conversion BIFs end-to-end and asserts the dense local channel number (0)
 // and round-trip identity against OTP 29.0.1.
 static CONV_BIF_ORACLE_BEAM: &[u8] = include_bytes!("../fixtures/conv_bif_oracle.beam");
+// Two-live-VM CA-cache isolation probe. The public_key calls resolve to
+// DREAM's native leaves; the fixture supplies a normal bytecode entry point so
+// the regression runs through the scheduler's current-VM installation.
+static CACERTS_VM_ISOLATION_PROBE_BEAM: &[u8] =
+    include_bytes!("../fixtures/cacerts_vm_isolation_probe.beam");
 // Exception-surface differential sweep: every auto-generated exception class
 // caught with C:R:Stk, returning {Class, Reason, {M, F, ArgsOrArity}} so the
 // reason term and top stacktrace frame can be diffed against OTP 29.0.1.
@@ -1839,6 +1844,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "fprof_driver" => FPROF_DRIVER_BEAM,
         "tprof_driver" => TPROF_DRIVER_BEAM,
         "conv_bif_oracle" => CONV_BIF_ORACLE_BEAM,
+        "cacerts_vm_isolation_probe" => CACERTS_VM_ISOLATION_PROBE_BEAM,
         "exc_sweep" => EXC_SWEEP_BEAM,
         "exceptions" => EXCEPTIONS_BEAM,
         "export_table_gate" => EXPORT_TABLE_GATE_BEAM,
@@ -2419,6 +2425,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "bs_test_tail2_fixture",
         "bs_u64_fastpath",
         "c12_sup_gen_server_driver",
+        "cacerts_vm_isolation_probe",
         "cfg_reload_cb",
         "cfg_reload_cb_v2",
         "cfg_reload_driver",

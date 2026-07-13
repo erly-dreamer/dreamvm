@@ -130,9 +130,10 @@ verification adapters, and the certificate operations required by TLS and SSH.
 Pure-BEAM `public_key` code builds higher-level path validation on these leaves.
 
 `cacerts_get/0` rebuilds `#cert{}` terms from cached DER bytes so the cache never
-retains VM heap terms. The cache is currently process-wide, however, which is
-the wrong ownership for multiple embedded VMs: a load or clear in one VM affects
-the others. The multi-VM backlog owns that migration.
+retains VM heap terms. Each VM owns its cache through `VmRegistries`; sibling
+VMs in one Rust process can load and clear their trust stores independently.
+Readers take an `Arc` snapshot before decoding, keeping certificate work outside
+the cache lock.
 
 ## Error semantics
 
@@ -165,7 +166,6 @@ requires reviewing zeroization behavior.
 - The pinned OTP build advertises `sm4_gcm`, `sm4_ccm`, `rsa_x931_padding`,
   X448, and SRP. DREAM still has explicit unsupported paths for these.
 - SLH-DSA waits on a stable safe backend.
-- The OS CA cache is process-wide rather than VM-owned.
 - Reduction costs are mostly class baselines rather than proportional to input
   bytes, PBKDF2 iterations, or key-generation work. The crypto performance and
   accounting sweep remains open.

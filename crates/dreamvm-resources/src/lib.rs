@@ -47,6 +47,7 @@ pub mod alias_trace;
 pub mod async_bif;
 pub mod blocking_pool;
 pub mod build_info;
+pub mod cacerts_cache;
 pub mod cancel;
 pub mod connect_queue;
 pub mod cross_sched;

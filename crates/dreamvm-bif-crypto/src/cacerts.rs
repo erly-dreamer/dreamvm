@@ -6,9 +6,8 @@
 //!
 //! - `public_key:cacerts_get/0 -> [#cert{}]` -- the OS CA bundle as a list of
 //!   `combined_cert()` records (`{cert, Der, OtpCert}`). Loads lazily on first
-//!   call and caches the result process-wide (OTP caches in a `persistent_term`;
-//!   DREAM uses a static cache of the raw DERs and rebuilds the record list per
-//!   call, sidestepping any cross-call `Term` lifetime concern).
+//!   call and caches the raw DER bytes for the current VM. The record list is
+//!   rebuilt for each call so cached state never retains a process-heap term.
 //! - `public_key:cacerts_load/0 -> ok | {error, Reason}` -- (re)load from the
 //!   platform default paths and refresh the cache.
 //! - `public_key:cacerts_load/1 -> ok | {error, Reason}` -- (re)load from an
@@ -41,35 +40,16 @@
 //! plus the `/etc/ssl/certs` directory form (`load_from_files/1`, `*.pem`).
 //!
 //! Non-Linux OS trust stores (Windows cert store, macOS keychain export) are an
-//! honest `{error, {enotsup, _}}` from `cacerts_load/0` -- promote per consumer.
+//! `{error, {enotsup, _}}` from `cacerts_load/0` -- promote per consumer.
 
 use std::path::Path;
-use std::sync::OnceLock;
-use std::sync::RwLock;
 
 use dreamvm_error::Exception;
+use dreamvm_resources::cacerts_cache::CaCertsCache;
 use dreamvm_term::Term;
 use erly_symbols::Atom;
 
 use crate::pki::{cert_ders_from_pem, combined_cert_from_der, t_list};
-
-// ---------------------------------------------------------------------------
-// Cache
-// ---------------------------------------------------------------------------
-
-/// Process-wide cache of the loaded CA DERs.
-///
-/// `None` == not yet loaded (the `not_loaded` sentinel in OTP's `get/0`).
-/// `Some(ders)` == loaded (possibly empty, but `load` rejects an empty result
-/// as `{error, no_cacerts_found}`, so a cached `Some` is always non-empty).
-///
-/// Caching the DERs rather than the `[#cert{}]` `Term`s keeps the cache free of
-/// any in-VM heap reference: each `cacerts_get/0` rebuilds the record list from
-/// the DER bytes, which decode cheaply relative to a TLS handshake.
-fn cache() -> &'static RwLock<Option<Vec<Vec<u8>>>> {
-    static CACHE: OnceLock<RwLock<Option<Vec<Vec<u8>>>>> = OnceLock::new();
-    CACHE.get_or_init(|| RwLock::new(None))
-}
 
 // ---------------------------------------------------------------------------
 // Atom helpers
@@ -214,7 +194,7 @@ fn load_default() -> Result<Vec<Vec<u8>>, Term> {
 fn do_load(result: Result<Vec<Vec<u8>>, Term>) -> Term {
     match result {
         Ok(ders) => {
-            *cache().write().expect("cacerts cache poisoned") = Some(ders);
+            dreamvm_resources::vm_settings::with_current_cacerts(|cache| cache.replace(ders));
             atom_ok()
         }
         Err(reason) => error_tuple(reason),
@@ -235,15 +215,16 @@ fn do_load(result: Result<Vec<Vec<u8>>, Term>) -> Term {
 #[dreamvm_bif_macro::bif(module = "public_key", name = "cacerts_get", arity = 0, cost = 50)]
 pub fn bif_cacerts_get_0() -> Result<Term, Exception> {
     // Fast path: already cached.
-    if let Some(ders) = cache().read().expect("cacerts cache poisoned").as_ref() {
-        return Ok(ders_to_cert_list(ders));
+    if let Some(ders) = dreamvm_resources::vm_settings::with_current_cacerts(CaCertsCache::snapshot)
+    {
+        return Ok(ders_to_cert_list(&ders));
     }
 
     // Slow path: load the default paths and cache.
     match load_default() {
         Ok(ders) => {
             let list = ders_to_cert_list(&ders);
-            *cache().write().expect("cacerts cache poisoned") = Some(ders);
+            dreamvm_resources::vm_settings::with_current_cacerts(|cache| cache.replace(ders));
             Ok(list)
         }
         Err(reason) => {
@@ -286,11 +267,7 @@ pub fn bif_cacerts_load_1(paths_term: Term) -> Result<Term, Exception> {
 /// (`persistent_term:erase` returns whether the key existed).
 #[dreamvm_bif_macro::bif(module = "public_key", name = "cacerts_clear", arity = 0, cost = 5)]
 pub fn bif_cacerts_clear_0() -> Result<Term, Exception> {
-    let had = cache()
-        .write()
-        .expect("cacerts cache poisoned")
-        .take()
-        .is_some();
+    let had = dreamvm_resources::vm_settings::with_current_cacerts(CaCertsCache::clear);
     Ok(atom(if had { "true" } else { "false" }))
 }
 

@@ -76,6 +76,8 @@ becomes a priority.
   `net_kernel` producers and by the distribution driver. See below.
 - `vm_settings` module: VM-owned scalar policies shared by synchronous BIF
   crates. See below.
+- `cacerts_cache` module: VM-owned raw DER snapshots for
+  `public_key:cacerts_*`. See below.
 - `cross_sched` module (multi-scheduler R1, v0.6): the cross-scheduler signal
   payload `CrossSchedSignal` (the transport envelope for a send/signal to a
   process owned by another scheduler: `Send`, `Link`, `Unlink`, `Monitor`,
@@ -294,6 +296,22 @@ that call BIFs without a scheduler.
 
 The CLI seeds an explicit scheduler handle. Host standard file descriptors and
 the tracing subscriber do not live here; they remain process-wide brokers.
+
+## `cacerts_cache` -- per-VM CA certificate bytes
+
+`CaCertsCache` stores one VM's loaded operating-system CA certificates as raw
+DER bytes. `VmRegistries` owns the handle and installs it with the rest of the
+current-VM context before synchronous BIF dispatch. `public_key:cacerts_load/*`
+and `cacerts_clear/0` therefore affect only the VM that made the call, matching
+OTP's node-local `persistent_term` ownership when several DREAM VMs share a
+Rust process.
+
+The cache uses `Arc<[Vec<u8>]>` snapshots. A reader clones the `Arc` under the
+lock, releases the lock, and then decodes certificates and builds fresh BEAM
+terms for the calling process. No process-heap term can outlive its heap through
+this cache. Direct synchronous-BIF tests that do not construct a scheduler use
+a per-thread standalone cache; production runtimes always use the installed
+VM-owned handle.
 
 ## `os_monitor` -- typed per-VM counter baseline
 

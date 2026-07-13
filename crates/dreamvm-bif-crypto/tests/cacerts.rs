@@ -46,22 +46,10 @@
 //! load/decode shape. Subjects are fixed; serials/keys are random but
 //! irrelevant to the assertions (count, tags, subject-CN ordering).
 
-use std::sync::{Mutex, MutexGuard, OnceLock};
-
 use dreamvm_bif_crypto::BifTable;
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
-
-/// The cacerts cache is process-global, so these tests must not run their
-/// mutating sequences concurrently. A shared lock serialises them (the test
-/// binary still runs other crate tests in parallel).
-fn cache_guard() -> MutexGuard<'static, ()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-}
 
 // ---------------------------------------------------------------------------
 // Dispatch helper
@@ -207,9 +195,8 @@ fn charlist_to_string(t: &Term) -> Option<String> {
 /// `[#cert{}]` list with OTP's exact shape and reverse-of-bundle ordering.
 #[test]
 fn cacerts_load_then_get_matches_otp_shape_and_order() {
-    let _guard = cache_guard();
     let tbl = BifTable::new();
-    // Clear first so the global cache from any prior test does not leak.
+    // Clear first so a prior direct call on this test thread cannot leak.
     let _ = term_ok(&tbl, "cacerts_clear", &[]);
 
     let load = term_ok(&tbl, "cacerts_load", &[pathlist(&[&fixture_path()])]);
@@ -264,7 +251,6 @@ fn cacerts_load_then_get_matches_otp_shape_and_order() {
 /// matching OTP's `load/1` default running error.
 #[test]
 fn cacerts_load_missing_path_returns_enoent() {
-    let _guard = cache_guard();
     let tbl = BifTable::new();
     let res = term_ok(
         &tbl,
@@ -288,7 +274,6 @@ fn cacerts_load_missing_path_returns_enoent() {
 /// Matches OTP's `persistent_term:erase/1` boolean.
 #[test]
 fn cacerts_clear_boolean_semantics() {
-    let _guard = cache_guard();
     let tbl = BifTable::new();
     // Ensure a clean slate.
     let _ = term_ok(&tbl, "cacerts_clear", &[]);
@@ -313,7 +298,6 @@ fn cacerts_clear_boolean_semantics() {
 /// (not a charlist/binary list).
 #[test]
 fn cacerts_load_badarg_on_non_path_list() {
-    let _guard = cache_guard();
     let tbl = BifTable::new();
     let bad = Term::atom(Atom::from_utf8(b"not_a_list").unwrap());
     match dispatch(&tbl, "cacerts_load", &[bad]) {

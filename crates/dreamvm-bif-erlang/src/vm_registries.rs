@@ -246,6 +246,9 @@ pub struct VmRegistries {
     /// environment. Synchronous BIFs reach this handle through the current-VM
     /// installation; off-slot boot code receives an explicit clone.
     pub settings: Arc<dreamvm_resources::vm_settings::VmSettings>,
+    /// Raw operating-system CA certificate bytes cached by this VM. Terms are
+    /// rebuilt on demand for the calling process heap.
+    pub cacerts: Arc<dreamvm_resources::cacerts_cache::CaCertsCache>,
     /// CPU-counter sampling history owned by this VM. Synchronous BIFs borrow
     /// it through the current-VM context; async samplers capture an explicit
     /// clone rather than relying on scheduler-thread context.
@@ -678,6 +681,7 @@ impl VmRegistries {
             connect_state: Arc::new(dreamvm_resources::connect_queue::ConnectState::new()),
             environment,
             settings: Arc::new(dreamvm_resources::vm_settings::VmSettings::new()),
+            cacerts: Arc::new(dreamvm_resources::cacerts_cache::CaCertsCache::default()),
             os_monitor: Arc::new(dreamvm_resources::os_monitor::OsMonitorState::default()),
             io_accounting: Arc::new(dreamvm_resources::io_accounting::IoAccounting::default()),
             os_signal_inbox: Arc::new(dreamvm_resources::os_signal_inbox::OsSignalInbox::new()),
@@ -794,6 +798,7 @@ pub fn set_current_vm(vm: Arc<VmRegistries>) {
     dreamvm_resources::vm_settings::set_current(
         Arc::clone(&vm.settings),
         Arc::clone(&vm.services),
+        Arc::clone(&vm.cacerts),
         Arc::clone(&vm.os_monitor),
         Arc::clone(&vm.io_accounting),
     );
@@ -872,7 +877,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn registry_and_scalar_settings_slots_move_together() {
+    fn registry_and_vm_context_slots_move_together() {
         let a = Arc::new(VmRegistries::new());
         let b = Arc::new(VmRegistries::new());
 
@@ -886,6 +891,10 @@ mod tests {
             &dreamvm_resources::vm_settings::current_services().expect("current services A"),
             &a.services
         ));
+        assert!(Arc::ptr_eq(
+            &dreamvm_resources::vm_settings::current_cacerts().expect("current CA cache A"),
+            &a.cacerts
+        ));
 
         set_current_vm(Arc::clone(&b));
         assert!(Arc::ptr_eq(&current_vm().expect("current VM B"), &b));
@@ -897,10 +906,15 @@ mod tests {
             &dreamvm_resources::vm_settings::current_services().expect("current services B"),
             &b.services
         ));
+        assert!(Arc::ptr_eq(
+            &dreamvm_resources::vm_settings::current_cacerts().expect("current CA cache B"),
+            &b.cacerts
+        ));
 
         clear_current_vm();
         assert!(current_vm().is_none());
         assert!(dreamvm_resources::vm_settings::current().is_none());
         assert!(dreamvm_resources::vm_settings::current_services().is_none());
+        assert!(dreamvm_resources::vm_settings::current_cacerts().is_none());
     }
 }

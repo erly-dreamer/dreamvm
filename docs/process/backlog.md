@@ -499,11 +499,6 @@ erly FIRST when authorized.
   against the pinned build instead of relying on the old "honest absence"
   rationale. The optional `c-openssl` backend already closes DSS, Ed448, and
   the brainpool/binary-curve families; SLH-DSA remains separately contingent.
-- **[Crypto/multi-VM]** Move the `public_key:cacerts_*` cache out of the static
-  process-wide `OnceLock<RwLock<...>>`. OTP stores it in node-local
-  `persistent_term`; today `cacerts_load/1` or `cacerts_clear/0` in one
-  embedded DREAM changes every sibling VM in the Rust process. Put the raw DER
-  cache under VM-owned registries and add a two-VM isolation regression.
 - **[Port]** Complete non-Unix child-spawn option parity. Unix now matches the
   pinned OTP and Elixir for `{arg0, ...}`, `nouse_stdio` / `use_stdio: false`,
   and fd-level `stderr_to_stdout` merging. Other targets still need native
