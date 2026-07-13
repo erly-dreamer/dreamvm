@@ -6097,7 +6097,7 @@ impl ProcessTable {
             } else {
                 reason.term_clone(&self.atom_table)
             };
-            if self.try_route_cross_sched(CrossSchedSignal::Exit {
+            let exit_signal = CrossSchedSignal::Exit {
                 target: Pid::new(link_pid.clone()),
                 from: exit_pid_term.clone(),
                 reason: detach_remote_msg(&reason_term),
@@ -6109,7 +6109,17 @@ impl ProcessTable {
                 // `priority_links` half (EEP-76 `link(Peer, [priority])`); it is
                 // not carried on the envelope.
                 priority: false,
-            }) {
+            };
+            // The directory is the live-placement authority. Check it before
+            // the static-home route so a peer that migrated away from the
+            // scheduler its pid hashes to still receives the linked EXIT. The
+            // static resolver can report this table as home while the process
+            // is physically resident on a sibling; a direct lookup then misses
+            // and would silently lose the signal. Keep the older route as the
+            // fallback for N>1 unit configurations without a directory.
+            if self.route_delivery_via_directory(exit_signal.clone())
+                || self.try_route_cross_sched(exit_signal)
+            {
                 continue;
             }
             // ADR 0022 point 4 (single visibility point): fold any cross-scheduler
@@ -11498,6 +11508,69 @@ mod tests {
             vec!['m', 's'],
             "the monitor-DOWN folds BEHIND the earlier staged message (per-sender \
              message+signal FIFO across the co-residency flip), never ahead of it"
+        );
+    }
+
+    /// A linked peer can migrate away from the scheduler its pid hashes to. The
+    /// exit walk must use the live inbox directory in that case; the static home
+    /// resolver still points back at this table, where the peer is no longer
+    /// resident. Dropping the linked EXIT here leaves trapping supervisors and
+    /// OTP protocols such as `mod_esi` waiting forever for a child that is gone.
+    #[test]
+    fn link_exit_reaches_peer_migrated_away_from_its_static_home() {
+        use crate::inbox_directory::InboxDirectory;
+        use dreamvm_resources::cross_sched::Channel;
+
+        let atoms = Arc::new(AtomTable::default());
+        let mut sched_a = ProcessTable::new(Arc::clone(&atoms));
+        let mut sched_b = ProcessTable::with_arc_pid_gen(sched_a.arc_pid_gen(), atoms);
+
+        let child = sched_a.spawn(SpawnOpts::default());
+        let parent = sched_b.spawn(SpawnOpts::default());
+        sched_a
+            .get_mut(&child)
+            .expect("child on A")
+            .rare_mut()
+            .links
+            .insert(parent.clone());
+        sched_b
+            .get_mut(&parent)
+            .expect("parent on B")
+            .rare_mut()
+            .links
+            .insert(child.clone());
+
+        let directory = Arc::new(InboxDirectory::new());
+        let parent_producer = sched_b.get(&parent).expect("parent on B").inbox.producer();
+        directory.set(parent.clone(), 1, parent_producer);
+
+        let (a_tx, _a_rx) = Channel::<CrossSchedSignal>::new();
+        let (b_tx, b_rx) = Channel::<CrossSchedSignal>::new();
+        // The migration-blind resolver says every pid belongs on A. The parent
+        // has moved to B, and only the directory records that live placement.
+        sched_a.install_cross_sched_outbox(0, vec![a_tx, b_tx], Box::new(|_| 0));
+        sched_a.install_inbox_directory(directory);
+
+        sched_a.exit_process(&child, ExitReason::Normal);
+
+        assert_eq!(
+            b_rx.drain().len(),
+            1,
+            "the parent's current scheduler must receive a wake hint"
+        );
+        sched_b.ingest(&parent);
+        assert!(
+            matches!(
+                sched_b
+                    .get(&parent)
+                    .expect("parent remains alive")
+                    .inbox
+                    .signal_iter()
+                    .next(),
+                Some(crate::signal_queue::Signal::Exit { from, .. })
+                    if from.inner() == &child
+            ),
+            "the migrated parent must receive the linked child's EXIT signal"
         );
     }
 
