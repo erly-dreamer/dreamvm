@@ -670,7 +670,7 @@ fn daemon_help_is_written_for_operators() {
             "Erlang runtime flags that a release wrapper may pass",
         ))
         .stdout(predicate::str::contains(
-            "currently stored and logged, but does not yet enforce",
+            "kernel application's `shutdown_timeout` setting may supply",
         ))
         .stdout(predicate::str::contains("ADR").not())
         .stdout(predicate::str::contains("Phase").not())

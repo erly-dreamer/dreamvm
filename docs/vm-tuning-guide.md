@@ -371,8 +371,8 @@ indefinitely for each application's `stop/1` callback).
 
 DREAM: the flag is passed through the OTP-compatible Erlang-flags surface
 (`-- -shutdown_time N`) and applied to the application shutdown drain. With no
-flag, shutdown has no deadline. A value of `0` skips the wait; a positive value
-sets the maximum drain time before DREAM forces exit.
+flag, shutdown has no deadline. A value of `0` also means no deadline; a
+positive value sets the maximum drain time before DREAM forces exit.
 
 **vm.args**
 
@@ -383,7 +383,7 @@ sets the maximum drain time before DREAM forces exit.
 None at the `dream.toml` file rung. Set via `vm.args` or as a kernel
 env entry in `sys.config`:
 
-    [{kernel, [{shutdown_time, 30000}]}]
+    [{kernel, [{shutdown_timeout, 30000}]}]
 
 **Production recommendation**
 
@@ -562,7 +562,7 @@ a hard boot error rather than a silent auto-mint.
 | `+zdbbl N` | none yet | vm.args / trailing flags only |
 | `+Bd / +Bi / +Bc` | none yet (STORED) | vm.args / trailing flags only |
 | `+W i/w/e` | none (honored via `error_logger` mapping) | vm.args / trailing flags only |
-| `-shutdown_time N` | `{kernel, [{shutdown_time, N}]}` in sys.config | sys.config |
+| `-shutdown_time N` | `{kernel, [{shutdown_timeout, N}]}` in sys.config | sys.config |
 | `-mode embedded` | none (erl-flags / vm.args only) | vm.args / trailing flags |
 | `-config path` | via `--sys-config` flag | `--sys-config` beats vm.args |
 | `-name name@host` | `node = "name@host"` | CLI / vm.args beat dream.toml |

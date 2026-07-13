@@ -315,12 +315,10 @@ pub struct DaemonArgs {
     #[arg(long = "epmd-mode", value_name = "MODE")]
     pub epmd_mode: Option<String>,
 
-    /// Maximum milliseconds to wait for applications to shut down cleanly when
-    /// `init:stop/1` or `init:reboot/0` is called before force-halting.
-    /// OTP's `-shutdown_time` equivalent. `0` (the default) means no timeout:
-    /// the daemon exits as soon as the init intercept fires without waiting for
-    /// application teardown. A non-zero value is currently stored and logged,
-    /// but does not yet enforce the teardown deadline.
+    /// Maximum milliseconds to wait for applications to shut down cleanly.
+    /// OTP's `-shutdown_time` equivalent. When omitted, the kernel application's
+    /// `shutdown_timeout` setting may supply the deadline; without either value,
+    /// DREAM waits indefinitely. `0` also means no deadline.
     #[arg(long = "shutdown-time", value_name = "MS")]
     pub shutdown_time: Option<u64>,
 
@@ -2655,7 +2653,8 @@ async fn run_node(
     // Health probe (#77): spawn the probe listener task before the boot script
     // so /healthz returns 200 as soon as the listener is bound (independent of
     // application startup). /readyz stays 503 until `ready.set_ready()` is
-    // called below, after all start_apps have been started.
+    // called at the final branch handoff. For a distributed node that includes
+    // binding distribution, sync_nodes, and deferred distributed applications.
     //
     // The task is fire-and-forget on the tokio runtime; it runs until the
     // runtime shuts down. A bind failure is logged and tolerated (the probe is
@@ -2692,19 +2691,17 @@ async fn run_node(
     );
 
     // Boot-time SIGTERM watchdog: catch SIGTERM during the boot phase and
-    // exit cleanly. The orderly-drain SIGTERM handler lives inside
-    // `wait_for_shutdown`, called from `drive_scheduler_until_signal` AFTER
-    // boot. During boot there is nothing to drain (the scheduler is being
-    // primed; the app tree is half-up), so exit(0) is the right action --
-    // the boot-time semantics of "stop now" are "stop now".
+    // exit cleanly. The orderly-drain receiver is created at the final boot
+    // handoff and passed into the serve loop. Before readiness, cancellation
+    // deliberately abandons partial startup rather than attempting to drain a
+    // scheduler and application tree that may still be under construction.
     //
-    // The watchdog is aborted once boot completes, just before
-    // `drive_scheduler_until_signal` so `wait_for_shutdown` can install
-    // its own handler for the orderly-drain path. tokio's kernel-level
-    // sigaction stays installed across the swap; each `signal()` call
-    // returns its own Stream over the same registry.
+    // The persistent orderly-drain streams are registered before this watcher
+    // is aborted, so there is no signal-loss window at the handoff.
+    let boot_sigterm_active = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let boot_sigterm_watch = {
         use tokio::signal::unix::{SignalKind, signal};
+        let active = Arc::clone(&boot_sigterm_active);
         // Register the SIGTERM sigaction SYNCHRONOUSLY here -- not inside the
         // spawned task. `signal()` installs the kernel-level disposition the
         // moment it is called; deferring it into the task body means a
@@ -2721,6 +2718,13 @@ async fn run_node(
                 Err(_) => return,
             };
             term.recv().await;
+            // At the boot-to-serve handoff a persistent ShutdownSignals stream
+            // is registered first, then this flag is cleared. A signal racing
+            // that handoff is therefore owned by exactly one policy: immediate
+            // boot exit before the store, orderly drain after it.
+            if !active.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
             daemon_enote!("dreamvm daemon: SIGTERM during boot -- exiting");
             // Restore cooked tty before the destructor-skipping exit, in case an
             // interactive shell booted into raw mode before this fired.
@@ -2818,11 +2822,6 @@ async fn run_node(
     // no-TTY server unless an interactive or custom user process already owns
     // it. Each registration is guarded, so this is safe after a boot script.
     register_kernel_io_processes(&mut scheduler)?;
-
-    // Mark the VM ready for traffic: /readyz now returns 200. Called after
-    // all start_apps have been started (or immediately if there are none).
-    // This mirrors sd_notify_ready's semantics: "all apps running".
-    health_ready.set_ready();
 
     // OTP erl-shim flags: `-s M F [Args...]`, `-run M F [Args...]`, `-eval Expr`.
     // These are executed in source order after boot, before the node enters its
@@ -3019,19 +3018,6 @@ async fn run_node(
     // missing an imported export is a configuration error and stops boot.
     validate_native_boot_registrations(&mut scheduler)?;
 
-    // Boot complete: hand SIGTERM off from the boot watchdog (exit-immediately
-    // semantics) to `wait_for_shutdown` inside `drive_scheduler_until_signal`,
-    // which runs the orderly drain. tokio's kernel-level handler stays
-    // installed across the abort; the next `signal(SIGTERM)` call returns a
-    // fresh Stream that receives future SIGTERMs.
-    boot_sigterm_watch.abort();
-
-    // Emit `READY=1` on `$NOTIFY_SOCKET` (systemd sd_notify protocol). Called
-    // after all applications are started so a `Type=notify` service unit reports
-    // ready only after OTP boot completes. The call is a no-op when
-    // `NOTIFY_SOCKET` is unset (not under systemd).
-    sd_notify_ready();
-
     // Tokio/epoll cannot register `/dev/null` (EPERM), so prim_tty's ordinary
     // readiness watcher never reaches read_nif to report its immediate EOF.
     // This is the stdin shape used by non-TTY subprocess launchers. Seed the
@@ -3052,7 +3038,7 @@ async fn run_node(
     // making progress. With a name, bring up distribution.
     //
     // Historical note: the original path here was a bare
-    // `wait_for_shutdown().await`, which froze the scheduler instantly --
+    // a bare signal wait, which froze the scheduler instantly --
     // no `run_one` calls ran, so any spawned process (e.g. a Bandit
     // acceptor) sat parked indefinitely. The acceptance harness worked
     // around this by always supplying a node name in the single-daemon
@@ -3077,6 +3063,14 @@ async fn run_node(
         // dist_ac leaves them loaded-not-running, matching C BEAM on a node
         // started without `-name`/`-sname`).
         run_deferred_distributed_apps(&mut scheduler, &deferred_distributed_apps)?;
+        // Boot is now complete on the non-distributed path. Hand SIGTERM from
+        // the boot watchdog to the orderly-shutdown loop before advertising
+        // readiness, then publish both readiness mechanisms together.
+        let shutdown_signals = ShutdownSignals::new();
+        boot_sigterm_active.store(false, std::sync::atomic::Ordering::Release);
+        boot_sigterm_watch.abort();
+        health_ready.set_ready();
+        sd_notify_ready();
         // Multi-scheduler R6 + K-A chunk 6: the BEAM-scheduler count is `+S`
         // (config `scheduler_count`); when unset it DEFAULTS to the logical-core
         // count, matching C BEAM (`resolve_scheduler_count`). At N>1 the
@@ -3095,6 +3089,7 @@ async fn run_node(
             args.shutdown_time,
             shim_siblings,
             on_demand_dist,
+            shutdown_signals,
         )
         .await;
         daemon_note!("dreamvm daemon: shutdown complete");
@@ -3427,10 +3422,28 @@ async fn run_node(
     // path on the non-distributed branch handles its own exit above).
     spawn_erl_shim_flags_concurrent(&mut scheduler, &args, effective_vm_args)?;
 
+    // Distribution is bound, the sync_nodes barrier has completed, and every
+    // deferred application/startup process is installed. Only now is the node
+    // ready for service-manager or HTTP traffic. Keep the boot-time SIGTERM
+    // watcher alive until this exact handoff so a signal during distribution
+    // setup cannot be swallowed between Tokio signal streams.
+    let shutdown_signals = ShutdownSignals::new();
+    boot_sigterm_active.store(false, std::sync::atomic::Ordering::Release);
+    boot_sigterm_watch.abort();
+    health_ready.set_ready();
+    sd_notify_ready();
+
     // Run the accept + poll + seed-dial loop until a shutdown signal arrives,
     // then tear the node down cleanly (drop peer connections; EPMD is not
     // registered in ERL_DIST_PORT mode, so no deregistration needed there).
-    let exit_code = run_until_signal(&mut node, &mut scheduler, &seeds, args.shutdown_time).await;
+    let exit_code = run_until_signal(
+        &mut node,
+        &mut scheduler,
+        &seeds,
+        args.shutdown_time,
+        shutdown_signals,
+    )
+    .await;
 
     node.stop_listening();
     for peer in node.nodes_connected() {
@@ -7796,6 +7809,7 @@ async fn drive_scheduler_until_signal(
     shutdown_time_ms: Option<u64>,
     shim_siblings: ShimSiblings,
     boot_on_demand_dist: Option<OnDemandDist>,
+    mut shutdown_signals: ShutdownSignals,
 ) -> u8 {
     use dreamvm_sched::{RunResult, SchedulerSet};
     use std::sync::Arc;
@@ -8271,8 +8285,8 @@ async fn drive_scheduler_until_signal(
     // it, a halt left the process alive until an external SIGTERM arrived
     // -- the REPL printed "halt requested" and hung. OTP correspondence:
     // `init:stop/0` terminates the emulator without any external signal.
-    tokio::select! {
-        _ = wait_for_shutdown() => {}
+    let shutdown_signal = tokio::select! {
+        _ = shutdown_signals.recv() => true,
         _ = async {
             loop {
                 if drive_done.load(Ordering::Acquire) {
@@ -8280,7 +8294,10 @@ async fn drive_scheduler_until_signal(
                 }
                 tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
             }
-        } => {}
+        } => false,
+    };
+    if shutdown_signal {
+        arm_forced_shutdown_signal(shutdown_signals);
     }
 
     // Drain pre-step: emit STOPPING=1 on $NOTIFY_SOCKET so systemd records the
@@ -8558,11 +8575,10 @@ fn drain_on_signal_shutdown(scheduler: &mut Scheduler, mut shutdown_time_ms: Opt
 /// ticking and stay connected. Do not make `poll_all`/the tick event-driven on
 /// inbound readiness, or idle nodes would spuriously nodedown each other.
 ///
-/// The SIGTERM/SIGINT handler is installed for the duration of the loop. Once it
-/// returns, the caller runs the disconnect drain with no signal handler armed,
-/// so a SECOND SIGTERM during that drain hard-kills the process mid-drain -- an
-/// accepted operator double-tap (a single signal drains cleanly; insisting twice
-/// means "stop now").
+/// The first SIGTERM/SIGINT leaves the loop for an orderly drain. Before that
+/// drain begins, [`arm_forced_shutdown_signal`] makes a second signal terminate
+/// immediately: a single signal means "drain", while insisting twice means
+/// "stop now".
 /// Returns the OS exit code: 0 for clean signal, 1 for application crash or
 /// reboot, N for `init:stop(N)`.
 async fn run_until_signal(
@@ -8570,6 +8586,7 @@ async fn run_until_signal(
     scheduler: &mut Scheduler,
     seeds: &[String],
     shutdown_time_ms: Option<u64>,
+    mut shutdown_signals: ShutdownSignals,
 ) -> u8 {
     use dreamvm_node::InboundAcceptor;
     use dreamvm_sched::RunResult;
@@ -8960,7 +8977,7 @@ async fn run_until_signal(
             // immediately, leaving the IO driver unrun.
             tokio::select! {
                 biased;
-                _ = wait_for_shutdown() => break,
+                _ = shutdown_signals.recv() => break,
                 joined = async { accept_task.as_mut().unwrap().await }, if accept_task.is_some() => {
                     accept_task = None;
                     handle_accept_join(node, joined).await;
@@ -9008,7 +9025,7 @@ async fn run_until_signal(
             };
             tokio::select! {
                 biased;
-                _ = wait_for_shutdown() => break,
+                _ = shutdown_signals.recv() => break,
                 joined = async { accept_task.as_mut().unwrap().await }, if accept_task.is_some() => {
                     accept_task = None;
                     handle_accept_join(node, joined).await;
@@ -9018,6 +9035,13 @@ async fn run_until_signal(
                 _ = tokio::time::sleep(idle_wait) => {}
             }
         }
+    }
+
+    // Tokio retains its process-wide signal handler after the first stream is
+    // dropped. Explicitly listen for the operator's second TERM/INT before any
+    // teardown step that could block.
+    if forced_exit_code.is_none() {
+        arm_forced_shutdown_signal(shutdown_signals);
     }
 
     // Settle the in-flight off-tick accept task (if any). On a clean signal we
@@ -9404,8 +9428,7 @@ async fn serve_on_demand_dist_step(dist: &mut OnDemandDist, scheduler: &mut Sche
     }
 }
 
-/// Resolve when SIGTERM or SIGINT (Ctrl-C) is received -- the orderly-shutdown
-/// trigger. On non-unix platforms, resolves on Ctrl-C alone.
+/// Persistent SIGTERM/SIGINT receivers for the orderly-shutdown trigger.
 ///
 /// Interactive-shell exception: when SIGINT arrives while a raw interactive tty
 /// REPL is up ([`dreamvm_bif_erlang::prim_tty::raw_tty_active`] -- `dream erl`,
@@ -9413,51 +9436,65 @@ async fn serve_on_demand_dist_step(dist: &mut OnDemandDist, scheduler: &mut Sche
 /// raises the ERTS break handler (the `BREAK:` menu) the way OTP does -- the
 /// menu's `c`ontinue returns to the prompt (so we keep waiting), and its
 /// `a`bort halts the VM directly (the process exits inside the handler, so this
-/// future never resumes). SIGTERM always resolves (a daemon-style shutdown),
+/// receiver keeps waiting). SIGTERM always resolves (a daemon-style shutdown),
 /// matching OTP where Ctrl+C is a break but SIGTERM still terminates the node.
 ///
-/// The raw-tty check is made WHEN the signal arrives, not up front: the tty is
+/// The raw-tty check is made when the signal arrives, not up front: the tty is
 /// not put into raw mode until `user_drv` starts well after boot, so the
 /// routing decision must be dynamic. When no raw tty is up (daemon, `-noshell`
 /// pipe, non-tty), SIGINT resolves and drives the orderly drain exactly as
-/// before -- the daemon shutdown path is unchanged.
-async fn wait_for_shutdown() {
-    #[cfg(unix)]
-    {
+/// before.
+///
+/// The streams are created before the boot watchdog is aborted and then kept
+/// for the whole serve loop. This closes both signal-loss windows: the boot to
+/// serve handoff and the repeated cancellation of a short-lived signal future
+/// by the serve loop's polling timer.
+#[cfg(unix)]
+struct ShutdownSignals {
+    term: Option<tokio::signal::unix::Signal>,
+    intr: Option<tokio::signal::unix::Signal>,
+}
+
+#[cfg(unix)]
+impl ShutdownSignals {
+    fn new() -> Self {
         use tokio::signal::unix::{SignalKind, signal};
-        let mut term = match signal(SignalKind::terminate()) {
-            Ok(s) => s,
-            Err(_) => {
-                // No SIGTERM handler available: fall back to Ctrl-C only, still
-                // honouring the break-menu routing when a raw tty is up.
-                loop {
-                    let _ = tokio::signal::ctrl_c().await;
-                    if dreamvm_bif_erlang::prim_tty::raw_tty_active() {
-                        handle_break_signal();
-                        continue;
-                    }
-                    return;
-                }
-            }
-        };
-        let mut intr = match signal(SignalKind::interrupt()) {
-            Ok(s) => s,
-            Err(_) => {
-                // No dedicated SIGINT stream: plain shutdown-on-signal.
-                tokio::select! {
-                    _ = term.recv() => {}
-                    _ = tokio::signal::ctrl_c() => {}
-                }
-                return;
-            }
-        };
+
+        Self {
+            term: signal(SignalKind::terminate()).ok(),
+            intr: signal(SignalKind::interrupt()).ok(),
+        }
+    }
+
+    async fn recv(&mut self) {
+        enum Received {
+            Terminate,
+            Interrupt,
+        }
+
         loop {
-            tokio::select! {
-                _ = term.recv() => return,
-                _ = intr.recv() => {
-                    // SIGINT while a raw interactive tty REPL is up -> ERTS break
-                    // menu (loop; `c`ontinue returns to the prompt, `a`bort exits
-                    // the process inside the handler). Otherwise it is a shutdown.
+            let received = match (&mut self.term, &mut self.intr) {
+                (Some(term), Some(intr)) => tokio::select! {
+                    _ = term.recv() => Received::Terminate,
+                    _ = intr.recv() => Received::Interrupt,
+                },
+                (Some(term), None) => {
+                    term.recv().await;
+                    Received::Terminate
+                }
+                (None, Some(intr)) => {
+                    intr.recv().await;
+                    Received::Interrupt
+                }
+                (None, None) => {
+                    let _ = tokio::signal::ctrl_c().await;
+                    Received::Interrupt
+                }
+            };
+
+            match received {
+                Received::Terminate => return,
+                Received::Interrupt => {
                     if dreamvm_bif_erlang::prim_tty::raw_tty_active() {
                         handle_break_signal();
                     } else {
@@ -9467,10 +9504,66 @@ async fn wait_for_shutdown() {
             }
         }
     }
-    #[cfg(not(unix))]
-    {
+
+    /// Receive the next termination signal without interactive Ctrl-C routing.
+    /// Once shutdown has begun, either TERM or INT means "stop now".
+    async fn recv_forced(&mut self) -> i32 {
+        match (&mut self.term, &mut self.intr) {
+            (Some(term), Some(intr)) => tokio::select! {
+                _ = term.recv() => 143,
+                _ = intr.recv() => 130,
+            },
+            (Some(term), None) => {
+                term.recv().await;
+                143
+            }
+            (None, Some(intr)) => {
+                intr.recv().await;
+                130
+            }
+            (None, None) => {
+                let _ = tokio::signal::ctrl_c().await;
+                130
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct ShutdownSignals;
+
+#[cfg(not(unix))]
+impl ShutdownSignals {
+    fn new() -> Self {
+        Self
+    }
+
+    async fn recv(&mut self) {
         let _ = tokio::signal::ctrl_c().await;
     }
+
+    async fn recv_forced(&mut self) -> i32 {
+        let _ = tokio::signal::ctrl_c().await;
+        1
+    }
+}
+
+/// After graceful shutdown has started, make a second termination signal an
+/// immediate operator override.
+///
+/// Tokio keeps its process-wide Unix signal handler installed after a
+/// [`Signal`](tokio::signal::unix::Signal) stream is dropped, so merely leaving
+/// [`ShutdownSignals::recv`] does not restore the operating system's default
+/// disposition. Move the persistent streams into a task that consumes the next
+/// signal and terminates the process explicitly; re-registering here would add
+/// another signal-loss window.
+fn arm_forced_shutdown_signal(mut signals: ShutdownSignals) {
+    tokio::spawn(async move {
+        let code = signals.recv_forced().await;
+        daemon_enote!("dreamvm daemon: second shutdown signal -- forcing exit");
+        dreamvm_bif_erlang::prim_tty::force_restore_tty();
+        std::process::exit(code);
+    });
 }
 
 /// The scheduler's [`dreamvm_sched::SubstrateQuery`] sender, published by
@@ -9623,7 +9716,7 @@ fn run_process_killer(write: &dyn Fn(&[u8]), deadline: std::time::Instant) {
 /// this handler (not to the shell process); the menu lets the user abort,
 /// continue, or inspect the VM.
 ///
-/// Called only in interactive-shell mode (see [`wait_for_shutdown`]). The tty
+/// Called only in interactive-shell mode (see [`ShutdownSignals::recv`]). The tty
 /// is in raw mode (VMIN=1) owned by `user_drv`'s `prim_tty` reader; we set the
 /// break-active gate (`prim_tty::set_break_active`) around the read so the BEAM
 /// reader yields and does not steal the menu keystroke -- the analogue of OTP
@@ -11223,7 +11316,7 @@ pub fn install_signal_handlers(
 // sd_notify / NOTIFY_SOCKET readiness signal
 // ---------------------------------------------------------------------------
 
-/// Send a single `sd_notify(3)` datagram to the file-path Unix socket at
+/// Send a single `sd_notify(3)` datagram to the Unix socket named by
 /// `socket_path` (the resolved value of `$NOTIFY_SOCKET`).
 ///
 /// Returns silently on success or transport error (no-op semantics: a daemon
@@ -11243,17 +11336,6 @@ pub fn install_signal_handlers(
 fn sd_notify_send(socket_path: &str, payload: &[u8], label: &str) {
     use std::os::unix::net::UnixDatagram;
 
-    // Abstract sockets (prefixed '@') are not yet supported. The abstract-
-    // socket path is uncommon in practice; document the gap.
-    if socket_path.starts_with('@') {
-        tracing::info!(
-            "NOTIFY_SOCKET is an abstract socket ({socket_path}); \
-             sd_notify {label} skipped (abstract sockets not yet supported -- \
-             use a file-path socket or the sd-notify crate)"
-        );
-        return;
-    }
-
     let sock = match UnixDatagram::unbound() {
         Ok(s) => s,
         Err(e) => {
@@ -11261,7 +11343,27 @@ fn sd_notify_send(socket_path: &str, payload: &[u8], label: &str) {
             return;
         }
     };
-    match sock.send_to(payload, socket_path) {
+    let result = if let Some(name) = socket_path.strip_prefix('@') {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::linux::net::SocketAddrExt;
+
+            std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes())
+                .and_then(|address| sock.send_to_addr(payload, &address))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = name;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "abstract Unix sockets are only available on Linux",
+            ))
+        }
+    } else {
+        sock.send_to(payload, socket_path)
+    };
+
+    match result {
         Ok(_) => tracing::info!("sd_notify: {label} sent to {socket_path}"),
         Err(e) => tracing::warn!("sd_notify: send to {socket_path} failed: {e}"),
     }
@@ -11270,8 +11372,8 @@ fn sd_notify_send(socket_path: &str, payload: &[u8], label: &str) {
 /// Emit `READY=1` on `$NOTIFY_SOCKET` (systemd `sd_notify(3)` protocol).
 ///
 /// Called once after OTP boot completes and all start_apps have started.
-/// Required for `Type=notify` systemd units; also used by k8s readiness
-/// probes configured via the systemd socket protocol.
+/// Required for `Type=notify` systemd units. The HTTP readiness probe changes
+/// state at the same point through its own [`ReadyFlag`].
 ///
 /// If `NOTIFY_SOCKET` is unset or the send fails, the call is a silent no-op
 /// (a daemon not running under systemd must not fail to start because
@@ -14934,8 +15036,8 @@ port_please(_Name, _Ip) -> {{port, {PORT}, 6}}.
     // The production path:
     //   sd_notify_stopping()  ->  env::var("NOTIFY_SOCKET")  ->  sd_notify_send()
     //
-    // The interesting logic (create an unbound datagram socket, send to a Unix
-    // path) lives entirely in `sd_notify_send` and is exercised here directly.
+    // The interesting logic (create an unbound datagram socket, resolve the
+    // Unix address, and send) lives in `sd_notify_send` and is exercised here.
 
     /// `sd_notify_send` delivers `STOPPING=1\n` to a Unix datagram socket.
     ///
@@ -15002,6 +15104,32 @@ port_please(_Name, _Ip) -> {{port, {PORT}, 6}}.
             payload, "READY=1\n",
             "sd_notify_send must deliver exactly \"READY=1\\n\", got: {payload:?}"
         );
+    }
+
+    /// Linux systemd may supply an abstract `NOTIFY_SOCKET`, written as
+    /// `@name` in the environment. It uses the same wire payload as a
+    /// filesystem-backed socket.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sd_notify_send_delivers_to_abstract_socket() {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::{SocketAddr, UnixDatagram};
+
+        let name = format!("dreamvm-notify-test-{}", std::process::id());
+        let address = SocketAddr::from_abstract_name(name.as_bytes())
+            .expect("create abstract notify address");
+        let receiver = UnixDatagram::bind_addr(&address).expect("bind abstract notify socket");
+        receiver
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .expect("set recv timeout");
+
+        sd_notify_send(&format!("@{name}"), b"READY=1\n", "READY=1");
+
+        let mut buf = [0u8; 256];
+        let n = receiver
+            .recv(&mut buf)
+            .expect("must receive an abstract-socket datagram within 5 s");
+        assert_eq!(&buf[..n], b"READY=1\n");
     }
 
     /// `sd_notify_stopping` is a no-op (does not panic) when NOTIFY_SOCKET is unset.

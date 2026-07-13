@@ -77,7 +77,7 @@ Common options include:
 | `--start APP` | Start an OTP application. Repeat as needed. |
 | `--epmd-mode auto\|embedded\|external` | Choose how EPMD is provided. |
 | `--healthz-addr HOST:PORT` | Serve `/healthz` and `/readyz` HTTP probes. |
-| `--check` | Validate the launch configuration without starting the node. |
+| `--check` | Parse configuration and application metadata without starting the node. |
 
 The full command also covers release discovery, code paths, distribution
 ports, logging, crashdumps, and shell startup. See `dreamvm daemon --help` and
@@ -91,8 +91,10 @@ $ dreamvm daemon -- -name api@127.0.0.1 -setcookie local-dev \
     -config releases/0.1.0/sys
 ```
 
-`SIGTERM` and `SIGINT` begin a graceful shutdown. A second signal during
-shutdown terminates the process immediately.
+After readiness, `SIGTERM` and `SIGINT` begin a graceful shutdown. Before
+readiness, `SIGTERM` cancels boot immediately. A second signal during shutdown
+terminates the process immediately. See the [deployment guide](deploy-guide.md)
+for the complete process contract.
 
 ## Use Erlang and Elixir tools
 
