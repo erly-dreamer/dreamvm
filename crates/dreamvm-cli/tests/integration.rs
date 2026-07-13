@@ -494,7 +494,15 @@ fn version_flag_exits_0() {
 
 #[test]
 fn help_flag_exits_0() {
-    dreamvm_cli().arg("--help").assert().success();
+    dreamvm_cli()
+        .arg("--help")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Run Elixir code"))
+        .stdout(predicate::str::contains("Compile Erlang source files"))
+        .stdout(predicate::str::contains("CB-").not())
+        .stdout(predicate::str::contains("DT-").not())
+        .stdout(predicate::str::contains("E1 assembly").not());
 }
 
 #[test]
@@ -505,6 +513,47 @@ fn run_help_exits_0() {
 #[test]
 fn inspect_help_exits_0() {
     dreamvm_cli().args(["inspect", "--help"]).assert().success();
+}
+
+#[test]
+fn namespaced_elixir_help_is_self_contained() {
+    dreamvm_cli()
+        .args(["elixir", "--help"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("Usage: dreamvm elixir [options]"))
+        .stderr(predicate::str::contains("--rpc-eval NODE"))
+        .stderr(predicate::str::contains("-extra").not())
+        .stderr(predicate::str::contains("ADR").not());
+}
+
+#[cfg(unix)]
+#[test]
+fn elixir_family_basename_help_matches_the_launcher_contract() {
+    let symlinks = compat_path_symlink_dir();
+    let path = path_with_prepended(symlinks.path());
+
+    for (tool, usage) in [
+        ("elixir", "Usage: elixir [options]"),
+        ("elixirc", "Usage: elixirc [elixir switches]"),
+        ("iex", "Usage: iex [options]"),
+    ] {
+        let mut command = dream_path_command(tool, &path);
+        command.arg("--help");
+        let output = command.output().expect("run compatibility help");
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{tool} launcher help exits 1"
+        );
+        assert!(output.stdout.is_empty(), "{tool} help writes to stderr");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(usage), "{tool} help:\n{stderr}");
+        assert!(
+            !stderr.starts_with("--help : Standalone options can't be combined"),
+            "{tool} must print help instead of passing a standalone flag into the VM"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

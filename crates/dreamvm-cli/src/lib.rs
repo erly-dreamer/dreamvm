@@ -1136,6 +1136,7 @@ mod build_cmd;
 pub(crate) mod lint_cmd;
 // The `cluster` operator-probe subcommand (v0.5 Z1).
 mod cluster_cmd;
+mod compat_help;
 // The `daemon` node-runner subcommand (v0.5 Z1): the long-lived process G1
 // spawns x3 to form a cluster.
 mod daemon_cmd;
@@ -1225,165 +1226,72 @@ enum Command {
         #[command(subcommand)]
         what: InspectWhat,
     },
-    /// Read a DREAM CBOR crashdump and print it as JSON (v0.5 Z2).
-    ///
-    /// Z1 (CLI growth) owns the top-level command surface; this variant is the
-    /// minimal Z2 seam (one variant + one match arm) so `dream crashdump <file>`
-    /// works today. The behaviour lives in `crashdump_cmd`.
+    /// Read a DREAM CBOR crashdump and print it as JSON.
     Crashdump(crashdump_cmd::CrashdumpArgs),
-    /// Run as a long-lived distributed node (v0.5 Z1).
-    ///
-    /// Resolves config (`dream.toml` + env + flags), initialises logging, boots
-    /// the VM substrate, seeds the application-env table, brings up distribution
-    /// (EPMD register, optionally over TLS), and runs until SIGTERM/SIGINT.
-    /// `--check` resolves config + prints the banner and exits 0. The behaviour
-    /// lives in `daemon_cmd`.
+    /// Run DREAM as a long-lived node.
     Daemon(daemon_cmd::DaemonArgs),
-    /// Inspect / probe the cluster (v0.5 Z1): `ping` / `nodes` / `status`.
-    /// The behaviour lives in `cluster_cmd`.
+    /// Inspect or probe a DREAM cluster.
     Cluster(cluster_cmd::ClusterArgs),
-    /// Run local health checks: EPMD reachable, cookie file, OTP toolchain,
-    /// /etc/services. Prints PASS/FAIL for each; exits non-zero on any FAIL.
+    /// Check the local configuration and runtime prerequisites.
     Doctor(doctor_cmd::DoctorArgs),
-    /// Boot DREAM as an interactive Erlang shell (`erl`-style REPL).
-    ///
-    /// Equivalent to `dream daemon --shell` and matches OTP's discoverability:
-    /// running `erl` with no extra args opens an interactive shell. Suppresses
-    /// the default `-user dreamvm_user_io` injection so OTP's `user_sup` boots
-    /// the real `user_drv` / `prim_tty` stack. See Phase 2 of
-    /// `docs/design/interactive-erl-shell.md`.
+    /// Start DREAM with an interactive Erlang shell.
     Erl(daemon_cmd::DaemonArgs),
-    /// Compile Erlang source with OTP's `erl_compile` (CB-1).
-    ///
-    /// A faithful `erlc`: boots the emulator with `-mode minimal -boot
-    /// no_dot_erlang -s erl_compile compile_cmdline` and forwards the compile
-    /// args (source files, `-o`/`-I`/`-D`/`-W`, `+term`). Per ADR 0012, DREAM
-    /// runs OTP's own `erl_compile.beam` -- it does not reimplement the
-    /// compiler. Equivalent to invoking the `erlc` symlink to `dream`.
+    /// Compile Erlang source files.
     Erlc {
-        /// The `erlc` arguments, forwarded verbatim after `-extra` (e.g.
-        /// `-o out/ foo.erl`, `-I include/ -DDEBUG bar.erl`).
+        /// Erlang compiler options and source files.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
     },
-    /// Run an escript with OTP's `escript` runtime (CB-2).
-    ///
-    /// A faithful `escript`: boots the emulator with `-noshell -boot
-    /// no_dot_erlang -run escript start` and forwards the script path and its
-    /// arguments after `-extra`. Per ADR 0012, DREAM runs OTP's own
-    /// `escript.beam` -- it does not reimplement the escript runtime. Handles
-    /// all three script kinds (source `.erl`-style, precompiled `.beam`,
-    /// archive). Equivalent to invoking the `escript` symlink to `dream`.
+    /// Run an escript.
     Escript {
-        /// The escript path followed by its arguments, forwarded verbatim after
-        /// `-extra` (e.g. `hello.escript foo bar`). The first token is the
-        /// script; `escript:start/0` reads the rest as `Module:main(Args)`.
+        /// The escript path followed by its arguments.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
     },
-    /// Run a Common Test suite with OTP's `ct_run` / `common_test` (DT-CT-1).
-    ///
-    /// A faithful `ct_run`: boots a distributed node (`-sname ct` by default)
-    /// with `-s ct_run script_start -s erlang halt` and forwards the translated
-    /// CT control flags (`-dir`, `-suite`, `-group`, `-logdir`, `-no_auto_compile`,
-    /// `-pa`, ...) as ordinary `erl` flags so they reach `init:get_arguments/0`.
-    /// Applies the `ct_run.c` flag-rename pass (`-config` -> `-ct_config`,
-    /// `-decrypt_key`/`-decrypt_file` -> `-ct_*`, `-erl_args` -> the
-    /// `-ct_erl_args` marker, `-name`/`-sname` -> the node flag). Per ADR 0012
-    /// DREAM runs OTP's own `ct_run.beam` + the `common_test` app -- it does not
-    /// reimplement common_test. The exit code is ct_run's contract (0 success /
-    /// 1 test-case failed / 2 run failed). Equivalent to invoking the `ct_run`
-    /// symlink to `dream`.
+    /// Run Common Test suites.
     #[command(name = "ct_run")]
     CtRun {
-        /// The ct_run arguments, forwarded after the flag-rename pass (e.g.
-        /// `-dir suites -suite trivial_SUITE -logdir logs -no_auto_compile`).
+        /// Common Test options, suite paths, groups, and cases.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
     },
-    /// Run the discrepancy analyzer with OTP's `dialyzer` (DT-1).
-    ///
-    /// A faithful `dialyzer`: boots the emulator with `-noinput -boot
-    /// no_dot_erlang -run dialyzer plain_cl` and forwards the dialyzer args
-    /// (`--plt`, `--build_plt`, `--apps`, source/`.beam` files, ...) after
-    /// `-extra`. Per ADR 0012, DREAM runs OTP's own `dialyzer.beam` -- it does
-    /// not reimplement the analyzer. The exit code is dialyzer's contract
-    /// (0 clean / 2 discrepancies / 1 internal). Equivalent to invoking the
-    /// `dialyzer` symlink to `dream`.
+    /// Find discrepancies in Erlang code with Dialyzer.
     Dialyzer {
-        /// The dialyzer arguments, forwarded verbatim after `-extra`. `--shell`
-        /// is consumed (opts into an interactive session, suppressing
-        /// `-noinput`), matching `erts/etc/common/dialyzer.c`.
+        /// Dialyzer options, applications, source files, and BEAM files.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
     },
-    /// Annotate Erlang source with inferred specs via OTP's `typer` (DT-1).
-    ///
-    /// A faithful `typer`: boots the emulator with `-noinput -boot
-    /// no_dot_erlang -run typer start` and forwards the typer args (source
-    /// files, `--plt`, `--show`/`--annotate`, ...) after `-extra`. Per ADR 0012,
-    /// DREAM runs OTP's own `typer.beam` -- it does not reimplement the
-    /// annotator. Equivalent to invoking the `typer` symlink to `dream`.
+    /// Show or write inferred type specifications with TypEr.
     Typer {
-        /// The typer arguments, forwarded verbatim after `-extra`. `--shell` is
-        /// consumed (suppresses `-noinput`), matching `erts/etc/common/typer.c`.
+        /// TypEr options and Erlang source files.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
     },
-    /// Run Elixir code with Elixir's own runtime (CB-3).
-    ///
-    /// A faithful `elixir`: boots the emulator with `-noshell -elixir_root
-    /// <root>/lib -pa <root>/lib/elixir/ebin -s elixir start_cli` and forwards
-    /// the Elixir CLI args (`-e`, `-r`, a script path, ...) after `-extra`. Per
-    /// ADR 0012, DREAM runs Elixir's own `.beam` set -- it does not reimplement
-    /// the Elixir runtime. The install root is `DREAM_ELIXIR_ROOT` or the
-    /// `elixir`/`iex` on PATH. Equivalent to invoking the `elixir` symlink to
-    /// `dream`.
+    /// Run Elixir code.
     Elixir {
-        /// The Elixir CLI arguments, forwarded verbatim after `-extra` (e.g.
-        /// `-e 'IO.puts(:ok)'`, `script.exs`).
+        /// Elixir options, a script path, and script arguments.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
     },
-    /// Batch-compile Elixir source with Elixir's own runtime (CB-3).
-    ///
-    /// A faithful `elixirc`: the compiler variant of `elixir`. `bin/elixirc` is
-    /// `elixir +elixirc <args>`, so this assembles the same `-noshell
-    /// -elixir_root ... -s elixir start_cli -extra +elixirc` prefix and forwards
-    /// the user's compiler switches (`-o <dir>`, `--no-docs`,
-    /// `--ignore-module-conflict`, ...) and `.ex` files. Per ADR 0012, DREAM
-    /// runs Elixir's own `.beam` set -- it does not reimplement the compiler.
-    /// Equivalent to invoking the `elixirc` symlink to `dream`.
+    /// Compile Elixir source files.
     Elixirc {
-        /// The elixirc arguments, forwarded verbatim after `+elixirc` (e.g.
-        /// `-o _build foo.ex`).
+        /// Elixir compiler options and source files.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
     },
-    /// Start the IEx interactive shell with Elixir's own runtime (CB-3).
-    ///
-    /// A faithful `iex`: the interactive variant of `elixir` (`-user elixir
-    /// +iex`). Per ADR 0012, DREAM runs Elixir's own `.beam` set. IEx is
-    /// genuinely interactive; for a non-interactive eval use `dream elixir -e`.
-    /// Equivalent to invoking the `iex` symlink to `dream`.
+    /// Start the interactive Elixir shell.
     Iex {
-        /// The IEx arguments, forwarded verbatim after `-extra` (e.g. `-S mix`).
+        /// IEx and Elixir options, such as `-S mix` or `--remsh NAME`.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
     },
-    /// Run the Mix build tool with Elixir's own runtime.
-    ///
-    /// A faithful `mix`: evaluates the real `bin/mix` body,
-    /// `Mix.CLI.main()`, and forwards the user's Mix arguments verbatim after
-    /// `--`. Per ADR 0012, DREAM runs Elixir's own `.beam` set -- it does not
-    /// reimplement Mix. Equivalent to invoking the `mix` symlink to `dream`.
+    /// Run a Mix task.
     Mix {
-        /// The Mix arguments, forwarded verbatim after `--` (e.g. `test`,
-        /// `compile`, `deps.get`).
+        /// A Mix task followed by its options and arguments.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
     },
-    /// Create compat basename symlinks next to the `dreamvm` binary (CB-4).
+    /// Create language-tool compatibility symlinks for this executable.
     ///
     /// Creates a RELATIVE symlink `<name> -> dreamvm` in DIR (default: the
     /// directory of the running binary) for every compat basename the
@@ -1398,22 +1306,9 @@ enum Command {
     /// (wrong target) is an error unless `--force` is given. A non-symlink
     /// file of the same name is always an error.
     Link(link_cmd::LinkArgs),
-    /// Assemble a `dreamvm` binary with third-party native crates compiled in
-    /// (E1 assembly).
-    ///
-    /// Reads a `dream.build.toml` manifest, refuses `panic = "abort"`, emits a
-    /// thin bin crate (one `use <crate> as _;` link line per declared native
-    /// crate around `dreamvm_cli::run()`), runs `cargo build --release`, commits
-    /// the resolved lockfile, and stamps `dreamvm:build_info/0` with the
-    /// manifest + lockfile hashes. See `docs/rust-interop/07-assembly.md`.
+    /// Build a self-contained DREAM executable from `dream.build.toml`.
     Build(build_cmd::BuildArgs),
-    /// Scan native crates for the DVM-L0xx footgun catalog (E6).
-    ///
-    /// The Tier-A syn scanner over the `.rs` sources at the given paths
-    /// (default: the current directory). Warn-by-default; `--deny-lints` exits
-    /// nonzero for CI; `--advisory` opts in the allow-by-default lints;
-    /// `--explain <ID>` / `--list` are catalog queries. Every lint cites its
-    /// design section. See `docs/rust-interop/13-lints.md`.
+    /// Check native Rust code for DREAM-specific mistakes.
     Lint(lint_cmd::LintArgs),
 }
 
@@ -1481,6 +1376,10 @@ pub fn compiled_runtime_bundle(
 /// bundle is installed only into VMs created by this invocation; no
 /// process-global bundle registry is used.
 pub fn run_with_bundle(bundle: RuntimeBundle) -> ExitCode {
+    if let Some(exit) = compat_help::dispatch() {
+        return exit;
+    }
+
     // HOP 11 serving-flip repro instrument: arm the per-ref alias-reply timeline
     // capture if `DREAM_ALIAS_TRACE` is set (a sink path, or any non-path value
     // for stderr). Zero-cost when the env var is absent -- the gate stays a
