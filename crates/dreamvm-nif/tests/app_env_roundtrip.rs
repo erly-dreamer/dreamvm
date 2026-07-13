@@ -73,7 +73,11 @@ fn an_unset_key_is_undefined_not_a_crash() {
 fn a_wrong_typed_value_is_a_decode_error() {
     // `pool_size` is declared `u32` but the stored value is a string.
     let h = host(vec![(("skutter", "pool_size"), enc(&"sixteen".to_owned()))]);
-    assert!(matches!(config::pool_size(&h), Err(AppEnvError::Decode(_))));
+    assert!(matches!(
+        config::pool_size(&h),
+        Err(AppEnvError::Decode { app, key, .. })
+            if app == "skutter" && key == "pool_size"
+    ));
 }
 
 #[test]

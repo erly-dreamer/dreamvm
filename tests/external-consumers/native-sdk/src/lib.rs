@@ -160,6 +160,22 @@ pub mod config {
     pub fn pool_size() -> u64;
 }
 
+/// Read typed application configuration from an ordinary native BIF context.
+#[bif(
+    module = "Elixir.NativeSdkConsumer.Nif",
+    name = "configured_pool_size",
+    arity = 0,
+    cost = 1,
+    wants_env = true
+)]
+fn configured_pool_size(env: &mut dyn EnvOps) -> Term {
+    match config::pool_size(env) {
+        Ok(size) => Term::int(size as i64),
+        Err(AppEnvError::Undefined { .. }) => Term::atom(Atom::known("undefined")),
+        Err(AppEnvError::Decode { .. }) => Term::atom(Atom::known("bad_config")),
+    }
+}
+
 #[resource(name = "native_sdk_consumer_cache")]
 pub struct Cache;
 
@@ -352,6 +368,18 @@ mod tests {
         let conversion = ConvError::wrong_type("integer", TermRef::new(&float));
         let import = ImportError::Decode(conversion);
         assert!(import.source().is_some_and(|error| error.is::<ConvError>()));
+
+        let app_env = AppEnvError::Decode {
+            app: "native_sdk_consumer",
+            key: "pool_size",
+            source: ConvError::wrong_type("integer", TermRef::new(&float)),
+        };
+        assert!(
+            app_env
+                .source()
+                .is_some_and(|error| error.is::<ConvError>())
+        );
+        assert!(app_env.to_string().contains("native_sdk_consumer.pool_size"));
 
         let import_dispatch = ImportError::Dispatch {
             source: Box::new(EvalDispatchError::Full),

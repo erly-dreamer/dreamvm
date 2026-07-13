@@ -99,15 +99,17 @@ the accepted variants and received tag rather than growing the atom table.
 
 The import and application-environment modules collect macro registrations at
 link time. Runtime hosts implement separate doc-hidden seams for blocking
-isolated calls, asynchronous isolated calls, and inline apply. Generated plain
-imports provide blocking and `_async` wrappers; generated inline imports accept
-only an in-scheduler host. The immutable import inventory is process-wide;
-every VM owns a separate `NativeImportState` for strict posture and
-dangling-import diagnostics. Boot validates through the target scheduler, and
-every module visibility path (explicit load, autoload, atomic load, and reload)
-revalidates that VM's state. Embedded applications set the policy through
-`DreamConfig::strict_imports`; `DREAM_STRICT_IMPORTS` remains the fallback when
-the builder is not used.
+isolated calls, asynchronous isolated calls, inline apply, and component-level
+application environment reads. Through `dreamvm-native`, generated application
+environment accessors instead accept the same `&mut dyn EnvOps` as an
+environment-aware BIF. Generated plain imports provide blocking and `_async`
+wrappers; generated inline imports accept only an in-scheduler host. The
+immutable import inventory is process-wide; every VM owns a separate
+`NativeImportState` for strict posture and dangling-import diagnostics. Boot
+validates through the target scheduler, and every module visibility path
+(explicit load, autoload, atomic load, and reload) revalidates that VM's state.
+Embedded applications set the policy through `DreamConfig::strict_imports`;
+`DREAM_STRICT_IMPORTS` remains the fallback when the builder is not used.
 
 An import always returns `Result<T, ImportError>`. The declared return type is
 the BEAM function's success value. `Result<T, E>` declarations are rejected

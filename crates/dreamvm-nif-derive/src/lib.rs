@@ -48,14 +48,18 @@ enum ExpansionTarget {
     NativeFacade,
 }
 
+fn native_facade_path() -> TokenStream2 {
+    crate_name("dreamvm-native")
+        .map(|found| found_crate_path(found, "dreamvm_native"))
+        .unwrap_or_else(|_| quote!(::dreamvm_native))
+}
+
 /// Resolve a generated-code path through `dreamvm-native` when the caller uses
 /// the SDK facade, falling back to the component crate for direct consumers.
 /// `proc-macro-crate` also preserves Cargo dependency renames.
 fn sdk_component_path(component: SdkComponent, target: ExpansionTarget) -> TokenStream2 {
     if matches!(target, ExpansionTarget::NativeFacade) {
-        let facade = crate_name("dreamvm-native")
-            .map(|found| found_crate_path(found, "dreamvm_native"))
-            .unwrap_or_else(|_| quote!(::dreamvm_native));
+        let facade = native_facade_path();
         return match component {
             SdkComponent::Nif => quote!(#facade::__private::nif),
             SdkComponent::Messaging => quote!(#facade::__private::messaging),
@@ -1761,18 +1765,35 @@ fn expand_app_env(
             }
         };
 
+        let accessor = match target {
+            ExpansionTarget::Component => quote! {
+                #(#fn_docs)*
+                #fn_vis fn #fn_name<__H: dreamvm_nif::app_env::AppEnvHost>(
+                    host: &__H,
+                ) -> ::core::result::Result<#ty, dreamvm_nif::app_env::AppEnvError> {
+                    dreamvm_nif::app_env::read_and_decode(host, &#reg_name)
+                }
+            },
+            ExpansionTarget::NativeFacade => {
+                let facade = native_facade_path();
+                quote! {
+                    #(#fn_docs)*
+                    #fn_vis fn #fn_name(
+                        env: &mut dyn #facade::env::EnvOps,
+                    ) -> ::core::result::Result<#ty, dreamvm_nif::app_env::AppEnvError> {
+                        #facade::__private::read_app_env(env, &#reg_name)
+                    }
+                }
+            }
+        };
+
         items.push(quote! {
             #[allow(non_upper_case_globals)]
             static #reg_name: dreamvm_nif::app_env::AppEnvRegistration = #reg_init;
 
             dreamvm_nif::inventory::submit! { #reg_init }
 
-            #(#fn_docs)*
-            #fn_vis fn #fn_name<__H: dreamvm_nif::app_env::AppEnvHost>(
-                host: &__H,
-            ) -> ::core::result::Result<#ty, dreamvm_nif::app_env::AppEnvError> {
-                dreamvm_nif::app_env::read_and_decode(host, &#reg_name)
-            }
+            #accessor
         });
     }
 

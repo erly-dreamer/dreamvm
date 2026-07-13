@@ -80,6 +80,8 @@ pub trait EnvOps {
 
     /// See [`Env::persistent_term_get`].
     fn persistent_term_get(&mut self, key: &Term) -> Option<Term>;
+    /// See [`Env::application_env`].
+    fn application_env(&mut self, app: &'static str, key: &'static str) -> Option<Term>;
     /// See [`Env::register`].
     fn register(&mut self, name: &Atom, pid: &Pid) -> Result<(), RegisterError>;
     /// See [`Env::whereis`].
@@ -186,6 +188,10 @@ impl<Proc: BifProcess, S: Pole> EnvOps for Env<'_, '_, Proc, S> {
     #[inline]
     fn persistent_term_get(&mut self, key: &Term) -> Option<Term> {
         Env::persistent_term_get(self, key)
+    }
+    #[inline]
+    fn application_env(&mut self, app: &'static str, key: &'static str) -> Option<Term> {
+        Env::application_env(self, app, key)
     }
     #[inline]
     fn register(&mut self, name: &Atom, pid: &Pid) -> Result<(), RegisterError> {

@@ -62,9 +62,9 @@ dreamvm-nif = { path = "../dreamvm-nif" }
 # are owned by this crate. `dreamvm-sched` already depends on messaging, so the
 # edge remains downward and acyclic.
 dreamvm-messaging = { path = "../dreamvm-messaging" }
-# v0.8 C6: the typed ETS table facade composes the codec (dreamvm-nif) with the
-# bare-Term registry. dreamvm-ets is layer 7; this crate is layer 8, so the edge
-# is downward + acyclic (dreamvm-sched already depends on dreamvm-ets too).
+# Native registration validation reads OTP's live `ac_tab` through the ETS
+# registry. dreamvm-ets is layer 7; this crate is layer 8, so the edge is
+# downward and acyclic.
 dreamvm-ets = { path = "../dreamvm-ets", optional = true }
 # The shared BEAM-triggered connect queue (`connect_queue`): the native
 # net_kernel host parks a `{connect, _, Node}` dial here, drained by the daemon

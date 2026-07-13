@@ -8358,6 +8358,95 @@ fn process_to_priority(p: dreamvm_process::ProcessPriority) -> dreamvm_bif_trait
     }
 }
 
+fn application_env_value(
+    atom_table: &AtomTable,
+    ets_registry: &Arc<RwLock<EtsRegistry>>,
+    caller: &erly_symbols::Pid,
+    app: &'static str,
+    key: &'static str,
+) -> Option<Term> {
+    let table = Term::atom_indexed(atom_table.intern("ac_tab").ok()?);
+    let row_key = Term::tuple3(
+        Term::atom_indexed(atom_table.intern("env").ok()?),
+        Term::atom_indexed(atom_table.intern(app).ok()?),
+        Term::atom_indexed(atom_table.intern(key).ok()?),
+    );
+    let rows = ets_registry
+        .read()
+        .ok()?
+        .lookup(&table, caller, row_key)
+        .ok()?;
+    let ReprView::Cons(row, _) = rows.view() else {
+        return None;
+    };
+    let ReprView::Tuple(fields) = row.view() else {
+        return None;
+    };
+    fields.get(1).cloned()
+}
+
+#[cfg(test)]
+mod application_env_tests {
+    use super::*;
+    use dreamvm_ets::{AccessMode, TableOptions};
+
+    #[test]
+    fn native_application_env_reads_the_live_ac_tab_value() {
+        let atoms = AtomTable::default();
+        let owner = erly_symbols::Pid::new("nonode@nohost".parse().expect("node atom"), 1, 0, 0);
+        let registry = Arc::new(RwLock::new(EtsRegistry::new()));
+        let table = Term::atom_indexed(atoms.intern("ac_tab").unwrap());
+        registry
+            .write()
+            .unwrap()
+            .new_table(
+                table.clone(),
+                TableOptions {
+                    access: AccessMode::Public,
+                    named_table: true,
+                    ..TableOptions::default()
+                },
+                owner.clone(),
+            )
+            .unwrap();
+
+        let row = |value| {
+            Term::tuple2(
+                Term::tuple3(
+                    Term::atom_indexed(atoms.intern("env").unwrap()),
+                    Term::atom_indexed(atoms.intern("sample_app").unwrap()),
+                    Term::atom_indexed(atoms.intern("pool_size").unwrap()),
+                ),
+                Term::int(value),
+            )
+        };
+        registry
+            .read()
+            .unwrap()
+            .insert(&table, &owner, row(4))
+            .unwrap();
+        assert_eq!(
+            application_env_value(&atoms, &registry, &owner, "sample_app", "pool_size"),
+            Some(Term::int(4))
+        );
+
+        registry
+            .read()
+            .unwrap()
+            .insert(&table, &owner, row(8))
+            .unwrap();
+        assert_eq!(
+            application_env_value(&atoms, &registry, &owner, "sample_app", "pool_size"),
+            Some(Term::int(8)),
+            "the accessor must not cache an earlier application value"
+        );
+        assert_eq!(
+            application_env_value(&atoms, &registry, &owner, "sample_app", "missing"),
+            None
+        );
+    }
+}
+
 impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
     type Ctx<'a> = ProcessBifCtx<'a>;
 
@@ -8630,6 +8719,21 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         // performs -- no cheaper. A context with no per-VM store (off-slot /
         // boot-eval) reads nothing.
         ctx.persistent_term_table.as_ref()?.get(key)
+    }
+
+    fn application_env(
+        &mut self,
+        ctx: &mut ProcessBifCtx<'_>,
+        app: &'static str,
+        key: &'static str,
+    ) -> Option<Term> {
+        application_env_value(
+            ctx.atom_table,
+            ctx.ets_registry.as_ref()?,
+            self.pid.inner(),
+            app,
+            key,
+        )
     }
 
     fn register_name(

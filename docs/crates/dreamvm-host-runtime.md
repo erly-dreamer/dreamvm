@@ -11,7 +11,7 @@ codec, and erly host primitives into:
 - the `Dream` embedding facade and an off-VM `Node` handle;
 - supervised Rust services with ordinary BEAM pids and mailboxes;
 - fiber, Tokio-task, and bounded OS-thread process homes;
-- typed gen_server, messaging, and ETS conveniences;
+- typed gen_server and messaging conveniences;
 - native child registration reachable from BEAM code; and
 - runtime adapters for OTP host services such as `file_server_2`,
   `code_server`, `global_name_server`, `net_kernel`, I/O, erpc, and pg.
@@ -212,17 +212,6 @@ source for each native type.
 The registry is link-time truth. A type that is not linked into the final
 binary does not exist at runtime.
 
-### Typed ETS
-
-`TypedTable<K, V>` is a typed lens over `dreamvm-ets`. Rows have the fixed shape
-`{Key, Value}` and retain ordinary ETS ownership and access rules. Dropping the
-handle does not delete the table, and holding it does not keep a dead owner's
-table alive.
-
-The facade supports open, attach, insert, lookup, delete, size, memory, and a
-decode-then-filter scan. It does not own a second registry or alter ETS
-semantics.
-
 ### OTP host adapters
 
 The in-process adapters follow the same lifecycle shape: a scheduler-driven
@@ -325,8 +314,6 @@ whether their command was accepted by a live task. `PgHostEvents` and
   its caller times out.
 - `SupervisorSpec` rejects `simple_one_for_one` and BEAM `{M,F,A}` children.
   Native and nested Rust-defined children are supported.
-- `TypedTable::select_where` performs an O(n) scan and decodes every row. There
-  is no typed match-spec pushdown.
 - A fiber spawned during the daemon's pre-relocation boot phase reports success
   once its pid is installed and linked. ADR 0033 forbids polling its body on
   that temporary thread, so a pre-receive failure in this phase is observed as

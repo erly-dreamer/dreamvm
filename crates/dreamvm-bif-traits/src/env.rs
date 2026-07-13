@@ -288,6 +288,17 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
         self.proc.persistent_term_get(&mut *self.ctx, key)
     }
 
+    /// Read a value from OTP's live application environment.
+    ///
+    /// `app` and `key` are compile-time atom names emitted by `#[app_env]`.
+    /// The lookup is read-through: changes made by `application:set_env/3,4`
+    /// are visible to the next call. `None` is the ordinary
+    /// `application:get_env/2` `undefined` result.
+    #[inline]
+    pub fn application_env(&mut self, app: &'static str, key: &'static str) -> Option<Term> {
+        self.proc.application_env(&mut *self.ctx, app, key)
+    }
+
     // --- local name registry (C6) ----------------------------------------
 
     /// Register `name` for `pid` in the node-global local name registry

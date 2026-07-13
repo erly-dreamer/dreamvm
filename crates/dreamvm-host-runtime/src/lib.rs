@@ -39,8 +39,6 @@ mod erpc_host;
 #[cfg(feature = "beam")]
 mod error;
 #[cfg(feature = "beam")]
-mod ets_table;
-#[cfg(feature = "beam")]
 mod file_host;
 mod gen_server_host;
 mod gen_supervisor_host;
@@ -106,9 +104,6 @@ pub use erpc_host::{
 };
 #[cfg(feature = "beam")]
 pub use error::HostRuntimeError;
-// v0.8 C6: the typed ETS table facade (codec over the bare-Term registry).
-#[cfg(feature = "beam")]
-pub use ets_table::{TypedTable, TypedTableError};
 #[cfg(feature = "beam")]
 pub use file_host::{
     FileDeviceDriver, FileHostInbound, SubstrateWiring, SupervisedFileHost, install_file_server_2,

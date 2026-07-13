@@ -317,6 +317,21 @@ pub trait BifProcess {
         None
     }
 
+    /// Read one value from OTP's live application environment.
+    ///
+    /// The application controller stores these values in `ac_tab`. Implementors
+    /// must read through on every call so a later `application:set_env/3,4` is
+    /// immediately visible. The names are static because native accessors are
+    /// declared at compile time; decoded input must not become atoms here.
+    fn application_env(
+        &mut self,
+        _ctx: &mut Self::Ctx<'_>,
+        _app: &'static str,
+        _key: &'static str,
+    ) -> Option<Term> {
+        None
+    }
+
     /// Register `name` for `pid` in the node-global name registry (the
     /// substrate op backing [`Env::register`]). Default `Ok(())` for stubs
     /// with no registry; `ProcessImpl<P>` routes to `ProcessTable`, enforcing
@@ -533,6 +548,7 @@ mod tests {
         last_fun_term: Option<Term>,
         last_args: Vec<Term>,
         exception: Option<Exception>,
+        application_env: Option<Term>,
     }
 
     impl MockProcess {
@@ -542,6 +558,7 @@ mod tests {
                 last_fun_term: None,
                 last_args: Vec::new(),
                 exception: None,
+                application_env: None,
             }
         }
     }
@@ -566,6 +583,15 @@ mod tests {
             self.last_args = args.to_vec();
             // Mock returns the first arg as the result, or Nil if empty.
             Ok(args.first().cloned().unwrap_or(Term::nil()))
+        }
+
+        fn application_env(
+            &mut self,
+            _ctx: &mut (),
+            _app: &'static str,
+            _key: &'static str,
+        ) -> Option<Term> {
+            self.application_env.clone()
         }
     }
 
@@ -682,6 +708,21 @@ mod tests {
             env.set_priority(Priority::High),
             Priority::Normal,
             "the stub default reports prior priority = normal"
+        );
+    }
+
+    #[test]
+    fn env_ops_reads_application_environment_through_the_call_context() {
+        let node = "nonode@nohost".parse::<Atom>().unwrap();
+        let mut mock = MockProcess::new();
+        mock.application_env = Some(Term::int(12));
+        let mut ctx = ();
+        let mut env = Env::new_bif(&mut mock, &mut ctx, Pid::new(node, 0, 0, 0));
+        let ops: &mut dyn EnvOps = &mut env;
+
+        assert_eq!(
+            ops.application_env("sample_app", "pool_size"),
+            Some(Term::int(12))
         );
     }
 }

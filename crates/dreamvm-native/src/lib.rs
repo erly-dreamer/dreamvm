@@ -90,6 +90,26 @@ pub mod __private {
     pub use erly_symbols as symbols;
     pub use inventory;
     pub use tokio;
+
+    #[cfg(feature = "beam")]
+    pub fn read_app_env<T: nif::Decode>(
+        env: &mut dyn bif_traits::EnvOps,
+        registration: &nif::app_env::AppEnvRegistration,
+    ) -> Result<T, nif::AppEnvError> {
+        let Some(value) = env.application_env(registration.app, registration.key) else {
+            return Err(nif::AppEnvError::Undefined {
+                app: registration.app,
+                key: registration.key,
+            });
+        };
+        nif::TermRef::new(&value)
+            .decode::<T>()
+            .map_err(|source| nif::AppEnvError::Decode {
+                app: registration.app,
+                key: registration.key,
+                source,
+            })
+    }
 }
 
 #[cfg(feature = "beam")]
@@ -384,18 +404,42 @@ pub mod imports {
 pub mod config {
     //! Typed BEAM application config from Rust (from `dreamvm-nif`).
     //!
-    //! **Stability: experimental.** The C6 `#[app_env]` surface; its
-    //! boot-validation wiring lands with the first daemon-side consumer (the
-    //! same consumer gate C4's imports carry).
+    //! **Stability: experimental.**
     //!
-    //! [`macro@app_env`] over a `mod` of `#[env]` signatures turns each into a
-    //! typed `application:get_env` accessor -- the config twin of
-    //! `#[beam_module]` / `#[import]` ([`imports`](crate::imports)). Reads are
-    //! read-through (OTP's `ac_tab` is live, so a snapshot cache would hide a
-    //! post-init `set_env`); [`AppEnvError`] is what a missing key or a decode
-    //! failure surfaces as, and [`AppEnvHost`] is the read seam a call context
-    //! implements.
-    pub use dreamvm_nif::{AppEnvError, AppEnvHost};
+    //! [`macro@app_env`] turns `#[env]` signatures into typed
+    //! `application:get_env/2` readers. Call them from a native BIF that requests
+    //! [`EnvOps`](crate::env::EnvOps). Each call reads the live application
+    //! environment; it does not cache values.
+    //!
+    //! ```
+    //! use dreamvm_native::prelude::*;
+    //!
+    //! #[app_env("my_app")]
+    //! mod config {
+    //!     #[env]
+    //!     pub fn pool_size() -> u64;
+    //! }
+    //!
+    //! #[bif(
+    //!     module = "Elixir.MyApp.Native",
+    //!     name = "pool_size",
+    //!     arity = 0,
+    //!     cost = 1,
+    //!     wants_env = true
+    //! )]
+    //! fn pool_size(env: &mut dyn EnvOps) -> Term {
+    //!     match config::pool_size(env) {
+    //!         Ok(size) => Term::int(size as i64),
+    //!         Err(AppEnvError::Undefined { .. }) => Term::atom(Atom::known("undefined")),
+    //!         Err(AppEnvError::Decode { .. }) => Term::atom(Atom::known("bad_config")),
+    //!     }
+    //! }
+    //! ```
+    //!
+    //! Accessors return [`AppEnvError::Undefined`] for an unset key and
+    //! [`AppEnvError::Decode`] when the BEAM value does not match the declared
+    //! Rust type.
+    pub use dreamvm_nif::AppEnvError;
     pub use dreamvm_nif_derive::native_app_env as app_env;
 }
 
@@ -453,7 +497,7 @@ pub mod prelude {
         ExceptionClass, Inspect, IoData, OwnedTerm, TermBuilder, TermRef,
     };
     #[cfg(feature = "beam")]
-    pub use crate::config::{AppEnvError, AppEnvHost, app_env};
+    pub use crate::config::{AppEnvError, app_env};
     #[cfg(feature = "beam")]
     pub use crate::embed::{
         ApplicationBundle, ApplicationBundleError, BeamEnvironment, BeamEnvironmentError,

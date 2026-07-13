@@ -1,37 +1,14 @@
-//! Typed application-environment accessors: reading `application:get_env`
-//! config from Rust (v0.8 C6; the `06-imports.md` boot-validation analogy).
+//! Typed readers for OTP application environment values.
 //!
-//! The config twin of typed imports ([`super::imports`]). The `#[app_env]` /
-//! `#[env]` macros ([`dreamvm_nif_derive`]) turn a body-less accessor signature
-//! into a typed, read-through read of one `application:get_env(App, Key)` value,
-//! decoded through the codec into the declared Rust type.
+//! `#[app_env]` turns body-less `#[env]` declarations into typed reads of
+//! `application:get_env/2`. Each call reads the application controller's live
+//! value, so a successful `application:set_env/3,4` is visible immediately.
+//! Values are decoded through the ordinary DREAM codec.
 //!
-//! ## Read-through, not snapshot (OTP-faithful)
-//!
-//! OTP's `application:get_env/2,3` reads the application controller's live
-//! `ac_tab` on every call, so a post-init `application:set_env` is visible to
-//! the very next read. This accessor matches that exactly: it calls the host on
-//! every read and NEVER caches. Caching a snapshot at first read would make a
-//! later `set_env` invisible -- a silent BEAM divergence, the class of bug the
-//! whole design forbids. Config reads ARE boot-hot in native init, but the fix
-//! for that is a cheap host lookup (an ETS-equivalent `ac_tab` read), not
-//! accessor-side caching that breaks the mutation contract.
-//!
-//! This module is the runtime the generated code lands on:
-//!
-//! - [`AppEnvRegistration`] -- the compile-time `{app, key, type_name}` record
-//!   each accessor emits as a `static` and submits to an [`inventory`] set, so
-//!   the whole registered config surface is walkable at boot with no init call.
-//! - [`AppEnvHost`] -- the read seam a call CONTEXT implements (the C3 `Node`,
-//!   later an in-scheduler `Env` host): it reads `application:get_env(App, Key)`
-//!   and hands back the raw value term (or `None` for `undefined`). Kept
-//!   `Term`-typed and `#[doc(hidden)]` like the import host traits;
-//!   authors never name it.
-//! - The boot validation contract ([`validate_registered_app_env`]) -- the
-//!   `06-imports.md` boot-check shape, over an abstract oracle the caller
-//!   supplies so this layer needs no upward dependency. UNLIKE imports, an unset
-//!   key is a LEGAL OTP state (`get_env` returns `undefined`), so it WARNS
-//!   rather than failing boot.
+//! The generated registration records also let the boot layer report accessors
+//! whose application is not loaded or whose key is not set. An unset key is a
+//! normal OTP result; the accessor returns [`AppEnvError::Undefined`] and lets
+//! the application choose whether to provide a default or stop.
 
 use crate::__private::Term;
 use crate::ConvError;
@@ -43,32 +20,34 @@ use crate::ConvError;
 /// Why a typed app-env accessor did not produce its value.
 #[derive(Debug)]
 pub enum AppEnvError {
-    /// `application:get_env(App, Key)` returned `undefined`: the key is unset
-    /// for the application. A LEGAL OTP state, not an infrastructure failure --
-    /// the caller decides whether an unset key is fatal (a Rust `?` propagates
-    /// it; `.unwrap_or(default)` supplies a default the `get_env/3` way, so the
-    /// macro needs no `default` option of its own).
+    /// `application:get_env(App, Key)` returned `undefined`.
     Undefined {
         /// The application whose environment was read.
         app: &'static str,
         /// The unset key.
         key: &'static str,
     },
-    /// The key is set, but its value did not decode into the requested type --
-    /// a config type mismatch (a string where a `u32` was declared).
-    Decode(ConvError),
+    /// The key is set, but its value does not match the declared Rust type.
+    Decode {
+        /// The application whose environment was read.
+        app: &'static str,
+        /// The key whose value could not be decoded.
+        key: &'static str,
+        /// The codec failure, including its nested value path.
+        source: ConvError,
+    },
 }
 
 impl std::fmt::Display for AppEnvError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Undefined { app, key } => {
-                write!(
-                    f,
-                    "app_env undefined: application `{app}` has no `{key}` set"
-                )
+                write!(f, "application environment value `{app}.{key}` is not set")
             }
-            Self::Decode(e) => write!(f, "app_env decode failed: {e}"),
+            Self::Decode { app, key, source } => write!(
+                f,
+                "application environment value `{app}.{key}` could not be decoded: {source}"
+            ),
         }
     }
 }
@@ -76,7 +55,7 @@ impl std::fmt::Display for AppEnvError {
 impl std::error::Error for AppEnvError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Decode(error) => Some(error),
+            Self::Decode { source, .. } => Some(source),
             Self::Undefined { .. } => None,
         }
     }
@@ -86,13 +65,7 @@ impl std::error::Error for AppEnvError {
 // AppEnvRegistration + the inventory set
 // ---------------------------------------------------------------------------
 
-/// The compile-time registration of one accessor: `{app, key, type_name}`. The
-/// `#[env]` macro emits one as a private static (the accessor references it) and
-/// submits a copy to the [`inventory`] set so boot validation + `native_info`
-/// introspection walk the whole registered config surface with no init call.
-///
-/// `app` / `key` are the atoms the BEAM side is addressed by, minted host-side
-/// (never from decoded input).
+/// The compile-time registration of one application environment accessor.
 #[derive(Debug, Clone, Copy)]
 pub struct AppEnvRegistration {
     /// The application whose environment holds `key` (a lowercase Erlang atom).
@@ -105,8 +78,8 @@ pub struct AppEnvRegistration {
 
 inventory::collect!(AppEnvRegistration);
 
-/// Iterate every registered app-env accessor (`#[app_env]` / `#[env]`), in
-/// unspecified order. The walk boot validation and introspection run over.
+/// Iterate over registered application environment accessors in unspecified
+/// order.
 pub fn registered_app_env() -> impl Iterator<Item = &'static AppEnvRegistration> {
     inventory::iter::<AppEnvRegistration>.into_iter()
 }
@@ -115,13 +88,7 @@ pub fn registered_app_env() -> impl Iterator<Item = &'static AppEnvRegistration>
 // AppEnvHost -- the read seam
 // ---------------------------------------------------------------------------
 
-/// The read seam a native call CONTEXT implements so a generated accessor can
-/// read one `application:get_env(App, Key)` value.
-///
-/// Implementor seam, `Term`-typed and `#[doc(hidden)]` like the typed-import
-/// host traits: a call context reads the application controller's live value
-/// and hands back the raw term, or `None` for `undefined`. Read-through by
-/// contract (see the module docs): every call reads the current value.
+/// Runtime seam used by the component-level macro expansion.
 #[doc(hidden)]
 pub trait AppEnvHost {
     /// Read `application:get_env(app, key)`: the raw value term, or `None` when
@@ -138,9 +105,15 @@ pub fn read_and_decode<T: crate::Decode, H: AppEnvHost>(
     reg: &AppEnvRegistration,
 ) -> Result<T, AppEnvError> {
     match host.get_env(reg.app, reg.key) {
-        Some(value) => crate::TermRef::new(&value)
-            .decode::<T>()
-            .map_err(AppEnvError::Decode),
+        Some(value) => {
+            crate::TermRef::new(&value)
+                .decode::<T>()
+                .map_err(|source| AppEnvError::Decode {
+                    app: reg.app,
+                    key: reg.key,
+                    source,
+                })
+        }
         None => Err(AppEnvError::Undefined {
             app: reg.app,
             key: reg.key,
@@ -266,7 +239,7 @@ mod tests {
         assert!(
             matches!(
                 read_and_decode::<u32, _>(&host, &POOL_SIZE),
-                Err(AppEnvError::Decode(_))
+                Err(AppEnvError::Decode { .. })
             ),
             "a value of the wrong type must be a Decode error, not Undefined"
         );
