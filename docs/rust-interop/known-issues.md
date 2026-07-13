@@ -10,21 +10,16 @@ not keep resolved items.
 
 ## Correctness defects
 
-### Bundled Mix cannot unpack a freshly fetched Hex package
+### Zlib inflate auto-detection accepts only zlib framing
 
-The default Mix producer can resolve a locked Hex dependency, but Hex fails
-while unpacking the package with `{:inner_tarball, :eio}`. The same
-`contents.tar.gz` bytes extract through OTP's `erl_tar`; Hex's in-memory parser
-reports an invalid tar checksum on DREAM. Existing runtime-oriented Hex tests
-provision dependencies with the pinned upstream toolchain before DREAM runs,
-so they do not cover this producer path.
+OTP's `inflateInit(Z, 32 + WindowBits)` selects zlib or gzip framing from the
+input header. DREAM currently creates a zlib-framed decoder for this mode, so a
+valid gzip stream raises `data_error`. Use `inflateInit(Z, 31)` when the input
+is known to be gzip and `inflateInit(Z, 15)` when it is known to be zlib.
 
-Set the Mix producer's `tool` to a pinned upstream Mix executable when
-assembling a project with Hex dependencies. That executable is needed only on
-the build host; it is not a runtime dependency of the assembled application.
-
-Owner: Hex tar parsing differential coverage and the interpreter or BIF
-divergence it identifies.
+Owner: the streaming zlib mode representation. Auto-detection needs to choose
+the decoder from the first input bytes and preserve that choice across empty
+drain calls and resets.
 
 ## Missing runtime mechanisms
 

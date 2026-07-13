@@ -38,12 +38,6 @@ missing. A project task that invokes `git`, `make`, a native compiler, or
 another external program needs that tool on the build host. Producer failures
 include the command and its captured output.
 
-The bundled Mix launcher cannot yet unpack a freshly fetched Hex package. For
-a project with Hex dependencies, set `tool` to a pinned upstream Mix
-executable. This is a build-host workaround; the assembled executable still
-contains the compiled application graph and does not require Mix or Elixir at
-runtime. Reviewed path dependencies work with the default bundled Mix tool.
-
 This is the application-assembly path. Building a DREAM distribution with a
 different OTP or Elixir version still needs those inputs on the build host.
 Automatic pinned acquisition and finer-grained runtime-content selection are

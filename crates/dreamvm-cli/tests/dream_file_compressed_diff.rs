@@ -190,3 +190,40 @@ fn erl_tar_compressed_table_and_extract_matches_otp() {
         ),
     );
 }
+
+/// `safeInflate/2` reports one bounded output chunk at a time. The codec keeps
+/// compressed bytes that it accepted but could not process before filling that
+/// chunk, and an empty follow-up call must continue draining those bytes.
+///
+/// Hex uses this exact loop to enforce an unpacked-size limit before reading a
+/// package tar. DREAM previously opened gzip mode as a zlib-framed stream. Its
+/// pending-input accounting could also discard a buffered gzip tail after the
+/// first call. The resulting tar failed later with an invalid header checksum.
+#[test]
+fn safe_inflate_drains_buffered_input_matches_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: safe_inflate_drains_buffered_input_matches_otp requires mise OTP 29.0.1");
+        return;
+    };
+    let dir = tempdir();
+    assert_escript_matches(
+        &otp_root,
+        &dir,
+        "safe_inflate_buffered.escript",
+        "main(_) ->\n\
+         \x20\x20Data = binary:copy(<<\"DREAM-safe-inflate-boundary-\">>, 1024),\n\
+         \x20\x20Compressed = zlib:gzip(Data),\n\
+         \x20\x20Z = zlib:open(),\n\
+         \x20\x20ok = zlib:inflateInit(Z, 31, cut),\n\
+         \x20\x20Result = drain(Z, zlib:safeInflate(Z, Compressed), [], 64),\n\
+         \x20\x20ok = zlib:close(Z),\n\
+         \x20\x20io:format(\"~p~n\", [{byte_size(Data), byte_size(Compressed), Result}]).\n\
+         drain(_Z, {finished, Chunk}, Acc, _Remaining) ->\n\
+         \x20\x20Out = iolist_to_binary(lists:reverse(Acc, Chunk)),\n\
+         \x20\x20{finished, byte_size(Out), erlang:md5(Out)};\n\
+         drain(_Z, {continue, Chunk}, Acc, 0) ->\n\
+         \x20\x20{stalled, iolist_size([Chunk | Acc])};\n\
+         drain(Z, {continue, Chunk}, Acc, Remaining) ->\n\
+         \x20\x20drain(Z, zlib:safeInflate(Z, <<>>), [Chunk | Acc], Remaining - 1).\n",
+    );
+}

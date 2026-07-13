@@ -3178,9 +3178,8 @@ moves, the loop reserves more output and calls `decompress_vec` again -- even
 with input exhausted -- until zlib flushes everything. This matches OTP's
 `zlib:inflate`, which loops the driver until all output is flushed for the
 given input (`erts/emulator/nifs/common/zlib_nif.c` `zlib_codec` inflate path
-/ `erts/preloaded/src/zlib.erl`). The chunked `safeInflate` path is a separate
-loop (`FlushDecompress::Sync` + leftover `pending` tracking) and was not
-affected; the cross-call streaming contract is preserved.
+/ `erts/preloaded/src/zlib.erl`). The chunked `safeInflate` path uses a separate
+loop (`FlushDecompress::Sync` plus leftover `pending` tracking).
 
 **Differential proof** (OTP 29.0.1 oracle,
 `tests/oracles/zlib_inflate_boundary.txt`): OTP raw-deflates
@@ -3258,6 +3257,30 @@ The archive path is also covered end-to-end: `dreamvm escript rebar3 new lib
 mylib` reads its zip templates without truncation or a reused-stream panic.
 The command-level artifact differential belongs to the rebar3 test-coverage
 item in `docs/process/backlog.md`; this crate owns the codec regressions above.
+
+## `safeInflate/2` gzip framing and buffered-input accounting
+
+`inflateInit(Z, 31, cut)` selects gzip framing. DREAM previously represented
+that mode with `Decompress::new(true)`, which accepts zlib framing rather than
+gzip. `safeInflate/2` therefore raised `data_error` for a valid gzip stream.
+Hex's size-limited package extractor catches that exception and falls back to
+the original compressed bytes, which then fail tar parsing with
+`invalid_tar_checksum` or `eio`.
+
+Gzip mode now uses flate2's gzip decoder constructor. Explicit and automatic
+resets rebuild the decoder so they preserve gzip framing. The ordinary
+`inflate/2` helper uses the same stateful decoder instead of replacing it with
+a one-shot reader.
+
+The pending-input path also computes bytes consumed from the change in
+`total_in` during the current call. The counter is cumulative over the stream;
+using its absolute value against the current input length could discard bytes
+buffered after an earlier call.
+
+`safe_inflate_drains_output_after_consuming_input` covers the native BIF state
+machine. `safe_inflate_drains_buffered_input_matches_otp` runs the same
+multi-call gzip loop through DREAM and the pinned OTP and compares the exact
+result. Bundled Hex package extraction is covered by the Mix producer path.
 
 ## v0.6 cross-node BIF NOT_ALIVE / NOT_CONNECTED gate (`src/process.rs`)
 
