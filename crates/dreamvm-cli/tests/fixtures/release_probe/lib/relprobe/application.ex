@@ -24,6 +24,7 @@ defmodule Relprobe.Application do
     :io.format(~c"RELBOOT:greeting=~p~n", [Relprobe.configured_greeting()])
     :io.format(~c"RELBOOT:server_greeting=~p~n", [Relprobe.Server.greeting()])
     :io.format(~c"RELBOOT:module_call=~p~n", [Relprobe.ping()])
+    :io.format(~c"RELCONFIG:path=~ts~n", [System.fetch_env!("RELEASE_SYS_CONFIG")])
 
     # Prove the node stays up then shuts down cleanly: spawn an unlinked process
     # that lets the system settle, then `init:stop/0` (the OTP-faithful clean

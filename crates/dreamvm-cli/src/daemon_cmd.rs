@@ -1222,9 +1222,13 @@ fn run_inner(
     //     Discovery is opportunistic and never fatal: `None` means "no release
     //     tree found; use config-only mode".
     let release_layout = resolve_release_layout(&args);
-    if let Some(layout) = release_layout.as_ref() {
+    let _runtime_sys_config = if let Some(layout) = release_layout.as_ref() {
         apply_release_layout_defaults(&mut args, layout);
-    }
+        validate_beam_environment_assignments(&args.beam_env_set)?;
+        prepare_release_runtime_config(&mut args, layout)?
+    } else {
+        None
+    };
 
     // 1b. Resolve VmConfig via B2's precedence chain. The mapping logic lives in
     //     dreamvm-config; the CLI only fills the override structs and calls
@@ -1669,6 +1673,113 @@ fn apply_release_layout_defaults(
     ];
 
     prepend_missing_beam_environment_defaults(args, defaults);
+}
+
+/// Stage a writable `sys.config` when a Mix release may rewrite it at boot.
+///
+/// Mix marks rebootable Config.Provider input with `RUNTIME_CONFIG=true`. Its
+/// generated launcher copies that file under `RELEASE_TMP`, exports the copied
+/// base path as `RELEASE_SYS_CONFIG`, and passes the copy to the VM. This keeps
+/// the assembled release tree immutable while Config.Provider records its
+/// booted state. DREAM follows the same launcher contract and keeps the
+/// temporary file alive until the VM exits.
+fn prepare_release_runtime_config(
+    args: &mut DaemonArgs,
+    layout: &crate::release_layout::ReleaseLayout,
+) -> Result<Option<tempfile::NamedTempFile>, DaemonError> {
+    use std::io::Write;
+
+    let source = args
+        .sys_config
+        .last()
+        .cloned()
+        .unwrap_or_else(|| layout.sys_config.clone());
+    let contents = std::fs::read(&source).map_err(|error| {
+        DaemonError::usage(format!(
+            "cannot read release runtime configuration {}: {error}",
+            source.display()
+        ))
+    })?;
+    if !contents
+        .windows(b"RUNTIME_CONFIG=true".len())
+        .any(|window| window == b"RUNTIME_CONFIG=true")
+    {
+        return Ok(None);
+    }
+
+    let release_tmp = effective_beam_environment_value(args, "RELEASE_TMP")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| layout.release_root.join("tmp"));
+    std::fs::create_dir_all(&release_tmp).map_err(|error| {
+        DaemonError::usage(format!(
+            "cannot prepare release runtime configuration in {}: {error}. Set RELEASE_TMP to a writable directory",
+            release_tmp.display()
+        ))
+    })?;
+
+    let mut staged = tempfile::Builder::new()
+        .prefix("dreamvm-")
+        .suffix(".runtime.config")
+        .tempfile_in(&release_tmp)
+        .map_err(|error| {
+            DaemonError::usage(format!(
+                "cannot create a writable release runtime configuration in {}: {error}. Set RELEASE_TMP to a writable directory",
+                release_tmp.display()
+            ))
+        })?;
+    staged.write_all(&contents).map_err(|error| {
+        DaemonError::usage(format!(
+            "cannot copy release runtime configuration to {}: {error}. Set RELEASE_TMP to a writable directory",
+            staged.path().display()
+        ))
+    })?;
+    staged.flush().map_err(|error| {
+        DaemonError::usage(format!(
+            "cannot finish the release runtime configuration copy at {}: {error}",
+            staged.path().display()
+        ))
+    })?;
+
+    let staged_config = staged.path().to_path_buf();
+    if let Some(last) = args.sys_config.last_mut() {
+        *last = staged_config.clone();
+    } else {
+        args.sys_config.push(staged_config.clone());
+    }
+    set_beam_environment_assignment(
+        args,
+        "RELEASE_SYS_CONFIG",
+        staged_config
+            .with_extension("")
+            .to_string_lossy()
+            .into_owned(),
+    );
+
+    Ok(Some(staged))
+}
+
+fn effective_beam_environment_value(args: &DaemonArgs, name: &str) -> Option<std::ffi::OsString> {
+    let mut value = match args.beam_env {
+        BeamEnvMode::Inherit => std::env::var_os(name),
+        BeamEnvMode::Empty => None,
+    };
+    for assignment in &args.beam_env_set {
+        if let Some((key, assigned)) = assignment.split_once('=')
+            && key == name
+        {
+            value = Some(assigned.into());
+        }
+    }
+    value.filter(|value| !value.is_empty())
+}
+
+fn set_beam_environment_assignment(args: &mut DaemonArgs, name: &str, value: String) {
+    args.beam_env_set.retain(|assignment| {
+        assignment
+            .split_once('=')
+            .is_none_or(|(key, _)| key != name)
+    });
+    args.beam_env_set.push(format!("{name}={value}"));
 }
 
 /// Add release variables whose defaults depend on resolved VM settings.
@@ -13250,6 +13361,38 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(release_roots.len(), 1);
         assert_eq!(release_roots[0], "RELEASE_ROOT=/custom/root");
+    }
+
+    #[test]
+    fn release_runtime_config_reports_an_unwritable_release_tmp() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let version_dir = tmp.path().join("releases/1.2.3");
+        std::fs::create_dir_all(&version_dir).unwrap();
+        let sys_config = version_dir.join("sys.config");
+        std::fs::write(
+            &sys_config,
+            b"%% RUNTIME_CONFIG=true\n[{myapp, [{port, 8080}]}].",
+        )
+        .unwrap();
+        let blocked = tmp.path().join("not-a-directory");
+        std::fs::write(&blocked, b"occupied").unwrap();
+        let layout = crate::release_layout::ReleaseLayout {
+            release_root: tmp.path().to_path_buf(),
+            release_vsn: "1.2.3".to_owned(),
+            release_name: "myapp".to_owned(),
+            sys_config,
+            vm_args: version_dir.join("vm.args"),
+            boot: version_dir.join("start.boot"),
+        };
+        let mut args = bare_daemon_args();
+        args.beam_env = BeamEnvMode::Empty;
+        args.beam_env_set = vec![format!("RELEASE_TMP={}", blocked.display())];
+
+        let error = prepare_release_runtime_config(&mut args, &layout)
+            .expect_err("a regular file cannot serve as RELEASE_TMP");
+        assert!(error.message.contains("RELEASE_TMP"));
+        assert!(error.message.contains("writable directory"));
+        assert!(error.message.contains(&blocked.display().to_string()));
     }
 
     #[test]

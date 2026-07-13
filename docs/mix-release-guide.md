@@ -163,6 +163,23 @@ Mix stores its `Config.Provider` input in `sys.config` using
 `RELEASE_SYS_CONFIG` and `RELEASE_ROOT`. Release discovery supplies both, so a
 normal `config/runtime.exs` runs during the standard `start.boot` flow.
 
+When Mix marks `sys.config` with `RUNTIME_CONFIG=true`, its launcher expects
+the file to be writable during boot. DREAM follows the same launcher behavior:
+it copies the file to a unique path under `RELEASE_TMP`, points
+`RELEASE_SYS_CONFIG` and the VM's config argument at that copy, and removes the
+copy when the daemon exits. The release tree itself is not modified.
+
+`RELEASE_TMP` defaults to `<release-root>/tmp`. If the release is mounted read
+only, select a writable runtime directory:
+
+```bash
+RELEASE_TMP=/run/my_app \
+dreamvm daemon --release-root /opt/my_app
+```
+
+DREAM reports a startup error with the failing path when it cannot create the
+copy. It does not fall back to modifying the release tree.
+
 If deployment tooling generates a runtime copy of `sys.config`, export its base
 path through `RELEASE_SYS_CONFIG` before starting DREAM. As with Mix, omit the
 `.config` suffix:
@@ -200,6 +217,8 @@ command: its live node driver is not implemented yet.
 - Mix's generated `bin/<app>` commands still target bundled ERTS unless a
   deployment wrapper replaces them.
 - A custom `env.sh` must be sourced by the service wrapper.
+- Mix releases using `reboot_system_after_config: true` still require
+  `init:restart/0`, which DREAM does not implement yet.
 - In-place ERTS replacement is unsupported.
 - A complete multi-node rolling deployment and transparent work migration are
   not yet claimed.

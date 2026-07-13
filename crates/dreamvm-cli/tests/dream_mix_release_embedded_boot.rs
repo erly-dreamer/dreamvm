@@ -182,6 +182,13 @@ fn relboot_lines(stdout: &str) -> BTreeMap<String, String> {
         .collect()
 }
 
+fn release_config_path(stdout: &str) -> Option<PathBuf> {
+    stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("RELCONFIG:path="))
+        .map(|path| PathBuf::from(path.trim()))
+}
+
 /// Boot the release on OTP-29 `erl` directly (the oracle).
 fn boot_on_otp(rel: &Release, otp_root: &Path, lib: &Path) -> String {
     let mut cmd = Command::new(otp_root.join("bin").join("erl"));
@@ -210,6 +217,14 @@ fn boot_on_otp(rel: &Release, otp_root: &Path, lib: &Path) -> String {
 /// defaults. If this test has to spell any of those out, the release-root
 /// interface has regressed into a directory locator rather than a launcher.
 fn boot_on_dream(rel: &Release, otp_root: &Path) -> String {
+    boot_on_dream_with_env(rel, otp_root, std::iter::empty::<(&str, &Path)>())
+}
+
+fn boot_on_dream_with_env<'a>(
+    rel: &Release,
+    otp_root: &Path,
+    environment: impl IntoIterator<Item = (&'a str, &'a Path)>,
+) -> String {
     let mut cmd = Command::new(dream_bin());
     cmd.arg("daemon")
         .arg("--release-root")
@@ -222,6 +237,9 @@ fn boot_on_dream(rel: &Release, otp_root: &Path) -> String {
         .arg("embedded")
         .env("DREAM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off");
+    for (name, value) in environment {
+        cmd.env(name, value);
+    }
     let out = run_bounded(cmd, "dream daemon");
     String::from_utf8_lossy(&out).into_owned()
 }
@@ -317,6 +335,113 @@ fn mix_release_embedded_boots_on_dream() {
         "DREAM boot of the embedded mix release must match OTP-29.\n\
          DREAM: {dream:#?}\nOTP:   {otp:#?}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn mix_release_runtime_config_uses_a_writable_copy() {
+    let (Some(otp_root), Some(elixir_root)) = (mise_otp_root(), mise_elixir_root()) else {
+        eprintln!("skip: mix_release_runtime_config_uses_a_writable_copy needs mise OTP + Elixir");
+        return;
+    };
+
+    let work = tempdir();
+    let rel = build_release(work.path(), &otp_root, &elixir_root);
+    let source = rel.vsn_dir.join("sys.config");
+    // Mix's launcher makes its copy decision from this generated header. A
+    // true value normally accompanies `reboot_system_after_config`, whose
+    // in-process init restart is a separate VM concern. Flip only the launcher
+    // marker here so this test isolates copy, immutability, and cleanup while
+    // retaining the fixture's already-covered one-pass Config.Provider boot.
+    let generated = std::fs::read_to_string(&source).expect("read release sys.config");
+    let generated = generated.replace("RUNTIME_CONFIG=false", "RUNTIME_CONFIG=true");
+    std::fs::write(&source, generated).expect("enable Mix launcher runtime-copy marker");
+    let source_before = std::fs::read(&source).expect("read marked release sys.config");
+    assert!(
+        source_before
+            .windows(b"RUNTIME_CONFIG=true".len())
+            .any(|window| window == b"RUNTIME_CONFIG=true"),
+        "the real Mix release must declare runtime configuration:\n{}",
+        String::from_utf8_lossy(&source_before)
+    );
+
+    let runtime_tmp = work.path().join("runtime-tmp");
+    std::fs::create_dir(&runtime_tmp).expect("create writable RELEASE_TMP");
+    let _read_only = ReadOnlyTree::new(rel.root.clone());
+
+    let output = boot_on_dream_with_env(&rel, &otp_root, [("RELEASE_TMP", runtime_tmp.as_path())]);
+    let observed = relboot_lines(&output);
+    assert_eq!(
+        observed.get("greeting").map(String::as_str),
+        Some("runtime_hello"),
+        "the release must boot and apply config/runtime.exs:\n{output}"
+    );
+
+    let runtime_config = release_config_path(&output)
+        .unwrap_or_else(|| panic!("release did not report RELEASE_SYS_CONFIG:\n{output}"));
+    assert!(
+        runtime_config.starts_with(&runtime_tmp),
+        "RELEASE_SYS_CONFIG must point at the writable runtime copy, got {}",
+        runtime_config.display()
+    );
+    assert_eq!(
+        std::fs::read(&source).expect("re-read release sys.config"),
+        source_before,
+        "runtime configuration must not modify the release tree"
+    );
+    assert_eq!(
+        std::fs::read_dir(&runtime_tmp)
+            .expect("read RELEASE_TMP")
+            .count(),
+        0,
+        "DREAM must remove its runtime sys.config copy after shutdown"
+    );
+}
+
+#[cfg(unix)]
+struct ReadOnlyTree(PathBuf);
+
+#[cfg(unix)]
+impl ReadOnlyTree {
+    fn new(root: PathBuf) -> Self {
+        set_tree_read_only(&root, true);
+        Self(root)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ReadOnlyTree {
+    fn drop(&mut self) {
+        set_tree_read_only(&self.0, false);
+    }
+}
+
+#[cfg(unix)]
+fn set_tree_read_only(path: &Path, read_only: bool) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let metadata = std::fs::symlink_metadata(path).expect("release tree metadata");
+    if metadata.file_type().is_symlink() {
+        return;
+    }
+
+    if metadata.is_dir() && !read_only {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+            .expect("make release directory writable");
+    }
+    if metadata.is_dir() {
+        for entry in std::fs::read_dir(path).expect("walk release tree") {
+            set_tree_read_only(&entry.expect("release tree entry").path(), read_only);
+        }
+    }
+    let mode = match (metadata.is_dir(), read_only) {
+        (true, true) => 0o555,
+        (true, false) => 0o755,
+        (false, true) => 0o444,
+        (false, false) => 0o644,
+    };
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        .expect("change release tree permissions");
 }
 
 /// A unique temp dir that is cleaned on drop. Avoids a `tempfile` dep -- this
