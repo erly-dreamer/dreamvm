@@ -244,22 +244,21 @@ fn the_observability_panel_renders_the_real_native_tier_and_its_honest_sentinels
              got: {native_resources:?}"
         );
 
-        // The fourth sentinel, and the one Stage 3's crate roll will change: this
-        // daemon is a plain `cargo build -p dreamvm-cli`, NOT a `dreamvm build`
-        // output, so it never ran the generator that stamps build provenance. The
-        // honest answer is `false` + `undefined` hashes -- not a fabricated hash,
-        // and not a blank that implies "no natives".
+        // Acceptance runs the Tokenboard binary produced by `dreamvm build`, so
+        // the generator flag and manifest hash must be present. This catches a
+        // test accidentally pointed at the stock CLI as well as missing build
+        // provenance in the assembled artifact.
         let generated = scrape_div(&html, "tb-build-generated");
         assert_eq!(
-            generated, "false",
-            "panel: `build_info`'s `generated` must be `false` on a plain cargo-built \
-             daemon; got {generated:?}"
+            generated, "true",
+            "panel: the assembled Tokenboard binary must report generated=true; \
+             got {generated:?}"
         );
         let manifest = scrape_div(&html, "tb-build-manifest");
-        assert_eq!(
-            manifest, "undefined",
-            "panel: a non-generated binary must report an `undefined` manifest hash, \
-             never a plausible-looking one; got {manifest:?}"
+        assert!(
+            manifest.len() == 64 && manifest.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "panel: the assembled binary must report its SHA-256 build-manifest hash; \
+             got {manifest:?}"
         );
 
         // ---- The panel shows the REAL native tier -------------------------
