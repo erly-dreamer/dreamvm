@@ -106,7 +106,7 @@ Landed levers (detail in each bullet's LANDED note below or the experiment doc):
   count loop 46ms -> 32ms.
 - **W13**: Default logging now caps `cranelift_jit::backend` at `warn` unless
   the operator explicitly sets `DREAM_LOG` / `RUST_LOG`. The release binary no
-  longer emits full CLIF at INFO for each JIT compile, keeping `dream run`
+  longer emits full CLIF at INFO for each JIT compile, keeping `dreamvm run`
   stderr quiet and removing that cold-run measurement noise.
 - **W14**: Static `erlang:++/2` `call_ext` sites now take an early
   static-BIF path before the generic intercept chain when no debugger or

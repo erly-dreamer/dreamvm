@@ -15,7 +15,7 @@
 > File/pg were never a hang -- a promptness gap only (up to ~10ms/~1ms).
 
 Lane EV. The `socket-bulk-levers-2026-07-10.md` HIGH finding: a sustained
-one-directional stream through the `dream erl -noshell -eval` / `-run` / `-s`
+one-directional stream through the `dreamvm erl -noshell -eval` / `-run` / `-s`
 boot-eval front door wedges past ~60-80 frames ("run queue drained while boot
 driver still alive"), while the SAME workload streams cleanly via `dream
 escript`. Frame-COUNT dependent, not bytes (20 MiB in 50 frames flows; 80 x
@@ -37,7 +37,7 @@ never re-reports completion even after `is_finished()` is `true`.**
 
 ## Diagnosis (empirical, `EV_DEBUG` instrumentation)
 
-Reproduced with the perf rig's `subsys_socket:run/5` via `dream erl +S1
+Reproduced with the perf rig's `subsys_socket:run/5` via `dreamvm erl +S1
 -noshell -eval` (wedges at 80 x 64 B in 31 s = the 30 s `RETRY_SLEEP_BUDGET`)
 vs `dream escript` (600 x 64 B in 2 s). Controlling for scheduler count killed
 the "+S1 vs +S N" and "erl_eval vs Apply" theories: escript passes at BOTH

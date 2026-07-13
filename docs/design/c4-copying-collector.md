@@ -3636,7 +3636,7 @@ X rootset to the resume op's live bound drops NO live register (the BEAM
 convention holds for DREAM's lowering; a dropped register is provably dead).
 Seven new unit tests pin the bound per op shape (`resume_live_x_extent_*`).
 
-**The GC-path win is real (release, `dream run`, scheduler path, median).**
+**The GC-path win is real (release, `dreamvm run`, scheduler path, median).**
 | workload | flip-OFF | flip-ON conservative (9.11.14) | flip-ON precise (C12) |
 |---|---|---|---|
 | sieve N=5000 | 1082ms | 33.9ms (~32x) | **27.4ms (~39x)** |
@@ -3647,7 +3647,7 @@ pressure to amortise the gather over).
 
 **The decisive negative: it does NOT close the fib regression -- because the fib
 regression is NOT the rootset.** Measured both paths:
-- Scheduler path (`dream run`, exercises GC + rootset): fib(35) flip-OFF 2891ms,
+- Scheduler path (`dreamvm run`, exercises GC + rootset): fib(35) flip-OFF 2891ms,
   flip-ON conservative 3451ms (+19.4%), flip-ON precise **3461ms (+19.7%)** --
   the precise rootset moves fib by 0%.
 - Criterion path (`Vm::call`, the fib.rs / sieve.rs benches): fib/n25 flip-OFF

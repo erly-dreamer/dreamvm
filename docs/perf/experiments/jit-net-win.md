@@ -52,7 +52,7 @@ re-arms one trial slot every `JIT_REARM_SLOTS = 64` slots, so a process that lat
 turns compute-heavy recovers the JIT. The whole heuristic is a single branch per
 slot -- never anything per instruction or per call.
 
-**Verified the mechanism engages (fixture `dream run` / rig escripts, JIT build,
+**Verified the mechanism engages (fixture `dreamvm run` / rig escripts, JIT build,
 flip decisions instrumented in a debug build):**
 - `gs_pingpong.escript` (gen_server:call loop): the gen_server AND the caller-loop
   process both settle on `jit_active = false` within a few slots and stay there
@@ -303,7 +303,7 @@ Then the full `unsafe-jit` differential + workspace.
 
 ## Current snapshot 2026-07-02 (post skip-bitmap, JIT vs interp, fresh main binaries)
 
-`dream run` fixture A/B, 9-round interleaved min+median, quiet box:
+`dreamvm run` fixture A/B, 9-round interleaved min+median, quiet box:
 
 | workload            | interp min/med | jit min/med | read                          |
 |---------------------|----------------|-------------|-------------------------------|
@@ -342,7 +342,7 @@ unsafe-jit build is 89MB vs 83MB, and escript-driven runs touch far more of the
 VM than the dispatch loop; (b) `cfg(unsafe-jit)` code OUTSIDE the split
 (try_jit helpers, the hook thread-local init, sched-side paths); (c) the
 earlier "~2% residual" was measured on the `ping_pong_bench` FIXTURE via
-`dream run` -- the escript rig has always shown the larger figure (the
+`dreamvm run` -- the escript rig has always shown the larger figure (the
 definitive 7-round table above: 7.1%), so rig choice explains part of the
 apparent gap. NEXT on this lever: frame-pointer `perf` diff of new-jit vs
 new-interp on `pingpong.escript` (attribution first, no more mechanism
@@ -362,7 +362,7 @@ regression), and it delivered the compute unlock (fib 1.5x, was neutral).
 Remaining before default-on: the residual attribution above, mutual/general
 recursion (increment 2), and the Tier-2 Y-operand inline load that widens the
 recursion win. This doc is (1)'s scope; the A/B rig is the three escripts in
-`docs/perf/rigs/` plus the `dream run` fixture A/B above.
+`docs/perf/rigs/` plus the `dreamvm run` fixture A/B above.
 
 ## Residual attribution round 1 (2026-07-02, frame-pointer perf on pingpong.escript)
 

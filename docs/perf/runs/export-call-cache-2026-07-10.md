@@ -2,7 +2,7 @@
 
 Lane A of the scheduler-seam wave. Attacks LEAD 1 of
 `macro-profiles-2026-07-10.md`: `arc_swap::debt::Debt::pay_all` was the top
-self row (6.4%) of the `dream mix compile` macro profile, charged by the
+self row (6.4%) of the `dreamvm mix compile` macro profile, charged by the
 per-callsite export-call cache.
 
 ## Hypothesis

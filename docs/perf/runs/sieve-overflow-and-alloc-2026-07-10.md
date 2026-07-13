@@ -8,7 +8,7 @@ the allocation/GC row leads from `macro-profiles-2026-07-10.md`.
 
 ### Symptom
 
-`dream run sieve.beam sieve:run/1 N` aborts with `thread 'main' has overflowed
+`dreamvm run sieve.beam sieve:run/1 N` aborts with `thread 'main' has overflowed
 its stack` between N=9500 (safe) and N=10000 (crash) on the 8 MiB main thread.
 OTP handles the same input trivially. `resilience.md` rules this out.
 
@@ -64,7 +64,7 @@ an optional dep pulled in only under `unsafe-jit`. Env override
 
 ### Verification
 
-* `dream run sieve:run/1` guard-ON: N=10000 -> 1229, N=20000 -> 2262,
+* `dreamvm run sieve:run/1` guard-ON: N=10000 -> 1229, N=20000 -> 2262,
   N=50000 -> 5133, N=100000 -> 9592 primes (all == pi(N), match OTP).
 * `DREAM_JIT_STACK_RED_ZONE=0` (guard inert): N=10000 still aborts (core dump)
   -- the pre-fix behaviour, so the guard is what fixes it.
@@ -74,7 +74,7 @@ an optional dep pulled in only under `unsafe-jit`. Env override
 ### Fixture / regression test
 
 `crates/dreamvm/tests/sieve_stack_overflow.rs` -- drives `sieve:run/1` through
-`Vm::run_scheduled` (the `dream run` scheduler path) at N=30000 on an 8 MiB
+`Vm::run_scheduled` (the `dreamvm run` scheduler path) at N=30000 on an 8 MiB
 thread and asserts the prime count. **Reproduces ONLY in a release build**: a
 debug build deopt-re-runs `sieve/1` in the interpreter (a debug-only spec-miss
 path) instead of bouncing natively, so the overflow never happens. Hence a

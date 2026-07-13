@@ -37,7 +37,7 @@ what "comparable to C BEAM" must mean given that C BEAM ships BeamAsm.
 
 ### The measured gap (DREAM today)
 
-Single-scheduler `dream run` vs OTP 29.0.1 `erl`, in-process compute
+Single-scheduler `dreamvm run` vs OTP 29.0.1 `erl`, in-process compute
 ratios (`docs/perf/status.md`); correctness equality-checked on
 every workload, so these are pure performance gaps:
 
@@ -165,7 +165,7 @@ Deferring Tier 2 honors the bar; it does not deviate from it.
 Tier 2 becomes v0.6-IN if and only if, **after** the substrate wins
 (ADR 0013 N0-N5, ADR 0014 multi-scheduler, the A-series dispatch work)
 have landed and `scripts/perf-throughput.sh` has been RE-MEASURED under
-the multi-scheduler daemon runtime (not single-scheduler `dream run`):
+the multi-scheduler daemon runtime (not single-scheduler `dreamvm run`):
 
 - a named workload class still misses the 1.5x bar, **and**
 - a profile attributes the residual gap to interpreter dispatch /

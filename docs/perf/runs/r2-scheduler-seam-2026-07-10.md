@@ -13,7 +13,7 @@ Lane B. Two levers on the scheduler fast-resume seam, both in
   gated on `scheduler_count == 1`, a placeholder from the single-threaded era.
   So the same-process fast resume -- skip the park/enqueue/dequeue round-trip +
   the full pre-dispatch drain when the just-yielded process is still the best
-  candidate -- fired only on the N=1 `dream run`/`run_entry` path and was
+  candidate -- fired only on the N=1 `dreamvm run`/`run_entry` path and was
   DISABLED in the N=cores daemon (the config real workloads run under). Relaxing
   the count gate to the already-present per-worker facts unlocks it at the
   default `+S N`.
@@ -86,9 +86,9 @@ Correctness verified each build: ring -> 50, ping_pong -> 10000, mutual ->
   only SHORTENS its gate. Within the +/-0.13-0.44% layout band the
   CurrentProcessSlot run documented.
 
-### R2a at N>1 is not measurable on `dream run`
+### R2a at N>1 is not measurable on `dreamvm run`
 
-`dream run` (`cmd_run` -> `Vm::run_scheduled` -> `Scheduler::new` -> `run_entry`)
+`dreamvm run` (`cmd_run` -> `Vm::run_scheduled` -> `Scheduler::new` -> `run_entry`)
 is hardwired to a SINGLE scheduler, where same-process continuation was already
 on. So the perf-harness rows do NOT exercise R2a's relaxation -- the harness
 measures the N=1 fast path, not the N=cores daemon a user actually runs. R2a's
@@ -184,7 +184,7 @@ Implementation:
 - **mutual** unchanged (codegen jitter; the compute path never reaches the gate).
 
 The bigger structural payoff -- R2a firing under a real, timer-bearing daemon --
-is the same mechanism but is NOT visible on the N=1 `dream run` rows.
+is the same mechanism but is NOT visible on the N=1 `dreamvm run` rows.
 
 ### Fairness (R2c fixtures, each load-bearing by removal)
 
@@ -206,10 +206,10 @@ halt/shutdown drain, schedulers_online_park, pending_trap_resume, `dreamvm` lib
 
 ## Remaining follow-ups (not in this lane)
 
-1. **Daemon measurement rig for R2a.** The `dream run` harness is N=1, so R2a's
+1. **Daemon measurement rig for R2a.** The `dreamvm run` harness is N=1, so R2a's
    real payoff (fast resume firing under `+S cores` with far-future service
    timers, now unblocked by R2c) is unmeasured. A daemon-based counter rig --
-   `dream daemon` running a compute/pingpong workload at `+S N` under
+   `dreamvm daemon` running a compute/pingpong workload at `+S N` under
    `perf stat`, with the OTP-boot floor subtracted -- would quantify it. This is
    the honest next measurement, and it is what would show the process-row FAIL
    set actually moving in production.

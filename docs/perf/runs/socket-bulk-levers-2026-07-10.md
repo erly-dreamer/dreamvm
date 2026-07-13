@@ -10,14 +10,14 @@ the trap fast-path stretch (#44).
 
 The gen_tcp sustained-load fix (task #32) cured the ~10 ms per-op idle-poll tax,
 but a **pipeline-depth deadlock still stalls a sustained one-directional stream
-on the `dream erl -noshell -eval` / `-run` / `-s` boot-eval path** -- the exact
+on the `dreamvm erl -noshell -eval` / `-run` / `-s` boot-eval path** -- the exact
 path the subsystem rig (`scripts/perf-subsystems.sh`) drives every row through.
 `escript` and the daemon/serve path are UNAFFECTED (they run user code under the
 full `Scheduler::run` serve loop, which parks in `park_for_io`).
 
 Measured on the wave-4a release binary (`target/release/dreamvm`, slot-3 built
 at `02628de3`), `subsys_socket:run(passive, binary, 4, PktSize, Count)` via
-`dream erl +S1 -noshell -eval`:
+`dreamvm erl +S1 -noshell -eval`:
 
 | packets (Count) | outcome |
 | --- | --- |

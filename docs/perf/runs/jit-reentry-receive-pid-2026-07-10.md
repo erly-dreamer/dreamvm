@@ -114,7 +114,7 @@ head). A real body-recursive workload re-enters even harder than the tight
 callext loop, because its in-region compute between budget yields is smaller
 relative to the fixed per-slot re-entry cost. The re-entry seam is a general
 tax on every long-running compute process, and it is paid in production: both
-`run_entry` (`dream run`) and `run` (the daemon) drive
+`run_entry` (`dreamvm run`) and `run` (the daemon) drive
 `run_one_with_same_process_continuation(true)`, so R2a's fast resume is engaged
 and the continuation path is the hot loop at `+S N` too.
 
@@ -231,7 +231,7 @@ daemon).
 
 ### Daemon note
 
-The `dream run` rows are N=1, but the same run_one rebuild is paid per
+The `dreamvm run` rows are N=1, but the same run_one rebuild is paid per
 continuation slot at `+S N`. The daemon rig (task #15) is where the breakthrough's
 production payoff would be quantified -- the process-row FAIL set (ring /
 gen_server / sieve) moving under a real `+S cores` daemon.

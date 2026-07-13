@@ -39,7 +39,7 @@ data-model simplification (the SCC continuation table is owned once, not
 duplicated per budget boundary). `compile_and_run` (44), `equivalence` (75),
 `reduction_accounting` (5), `recursion_fairness` (1) all green.
 
-MEASUREMENT NOTE / hazard: the `dream run` binary is built by `dreamvm-cli`
+MEASUREMENT NOTE / hazard: the `dreamvm run` binary is built by `dreamvm-cli`
 (the leaf JIT is an OPTIONAL dep there, `unsafe-jit` default-on) -- NOT
 `-p dreamvm` (where the JIT is a TEST-ONLY dev-dep, so that binary has no JIT).
 A stretch of this lane measured `-p dreamvm --features unsafe-jit` builds against
@@ -53,7 +53,7 @@ restores it.
 ## The cliff is a CRASH, and the red-zone guard was dead on the main thread
 
 The brief framed the sieve N>9000 row as a SLOWDOWN (guard defers to interpreter,
-interpreter is slow: 38ms -> 516ms). On the `dream run` CLI main thread it is a
+interpreter is slow: 38ms -> 516ms). On the `dreamvm run` CLI main thread it is a
 CRASH: `sieve:run/1` aborts with a native stack overflow at N>=10000 (N=8000 and
 N=9000 complete; N=10000/12000/16000 SIGABRT).
 

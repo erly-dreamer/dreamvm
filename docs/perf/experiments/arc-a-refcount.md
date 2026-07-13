@@ -43,12 +43,12 @@ stored-term-outlives-arena class). See `experiments/serving-multisched-stall.md`
   schedulers raced the non-atomic refcount -> premature free -> UAF. This is the
   static-store class again, but a JIT path the `trace_config_uaf` rig (BIF/config
   stores) never reaches; it surfaced only under a JIT-heavy multi-scheduler
-  macro-workload (`dream mix compile`, ~1-in-5 aborts: `malloc(): unaligned
+  macro-workload (`dreamvm mix compile`, ~1-in-5 aborts: `malloc(): unaligned
   tcache chunk` / SIGSEGV / wrong-value compiler crashes). Fix: build the cached
   term under [`with_shared_boxes`] (the module-literal idiom -> atomic `Arc`
   box). Guard: `Term::is_atomically_boxed()` + the `store_bool_caches_thread_
   shareable_terms` unit test; end-to-end proof was the nightly ASan
-  `dream mix compile` repro (fired within 2 rounds pre-fix, 0/20 post-fix).
+  `dreamvm mix compile` repro (fired within 2 rounds pre-fix, 0/20 post-fix).
 - **Confirmed the top structural lever (2026-07-02):** `perf` of
   `docs/perf/rigs/gs_pingpong.escript` (gen_server:call, the real pingpong
   exit-criterion class, 13.8x off OTP) showed the app-path cost SPREAD, with

@@ -11,7 +11,7 @@ follow-ups (DRY extraction, boot-`-eval`-direct, `node/1` of pre-start pids).
 > escript) -- where it traps the boot driver itself, before
 > `drive_scheduler_until_signal` exists -- no longer hangs. `BootExecutor` now
 > carries an optional `BootIdleHook` (`dreamvm-sched`,
-> `controllers/boot_executor.rs`); the non-daemon `dream erl` path
+> `controllers/boot_executor.rs`); the non-daemon `dreamvm erl` path
 > (`run_erl_shim_inner`) supplies a hook that, on each run-queue drain, drains the
 > `net_kernel:start` request queue and brings distribution up via
 > `bring_up_on_demand_dist` wrapped in `tokio::task::block_in_place` +

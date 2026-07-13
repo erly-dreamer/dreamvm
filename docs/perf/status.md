@@ -361,7 +361,7 @@ Macro sampler (`scripts/perf-macro.sh`, 2026-07-10 wave-2, wall, 3 rounds):
 WAVE-4a UPDATE (2026-07-10 FINAL, all integrated + gated): the gen_tcp
 "deadlock" was TWO bugs, both FIXED -- a 10ms blind-sleep poll in the
 boot-eval driver deaf to socket wakes (per-op gen_tcp cost 10ms ->
-35-64us; the daemon/`dream run` paths were never affected) and
+35-64us; the daemon/`dreamvm run` paths were never affected) and
 accepted sockets not inheriting the listener's explicit `{active,_}`
 (a real hang from packet 1). The ssh reader-starvation entry in
 known-limitations.md is DELETED (one leg closed earlier by the

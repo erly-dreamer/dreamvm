@@ -9,7 +9,7 @@ a single fixed count. It is TWO distinct bugs, both fixed here.
 
 1. **The stall (passive + explicit-active): a ~10ms per-op latency tax.** Every
    `gen_tcp` trap op (`send`/`recv`/`accept`/`connect`) issued from an escript
-   `main/1` or `dream erl -noshell -eval/-run/-s` paid one bounded idle-poll
+   `main/1` or `dreamvm erl -noshell -eval/-run/-s` paid one bounded idle-poll
    interval (~10ms) instead of waking on the trap-completion notify. Under a
    sustained one-directional stream this compounds into a multi-second stall that
    reads as a deadlock. **Measured: send 10082us / recv 10092us median (ALL ops
@@ -45,7 +45,7 @@ the trap-waiting branch fires instead -- a 1ms blind sleep, 10x less bad but the
 same class.) The "52" the finder saw is timing-dependent (I saw stalls at ~1468 /
 ~3903); the invariant is the 10ms poll, not a fixed count.
 
-Why `dream run` and the daemon serving path are unaffected: they idle in
+Why `dreamvm run` and the daemon serving path are unaffected: they idle in
 `Scheduler::run`/`run_entry`'s `park_for_io` / `park_until_next_timer`, which
 `select!` on `socket_delivery_notify` and wake promptly. Only the boot-eval driver
 blind-polls -- it runs inside `runtime.block_on(run_node(..))`, so it cannot nest

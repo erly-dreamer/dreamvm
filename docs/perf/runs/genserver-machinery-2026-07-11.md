@@ -140,7 +140,7 @@ lever.)
 - **The tokio frames are boot + teardown, not per-hop.** The scheduler's
   `block_on(select! ...)` park path (`run_loop/mod.rs`) is gated on
   `port_table`/`multi_sched`/`sockets`/`traps` -- all absent for a pure
-  gen_server `dream run` at N=1 -- so it never fires in steady state. The
+  gen_server `dreamvm run` at N=1 -- so it never fires in steady state. The
   `OwnedTasks::bind_inner` / `close_and_shutdown_all` samples are the
   `async_loader` per-`.beam` module-load task spawns (gen/proc_lib/sys/... at
   boot) plus the one runtime shutdown at `g1_counter:stop`. Confirmed by the

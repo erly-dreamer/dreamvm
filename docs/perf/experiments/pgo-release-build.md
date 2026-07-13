@@ -21,7 +21,7 @@ profile as its one v0.7-actionable sub-item; the triage agreed.
 `just release-pgo`: instrumented `cargo build --release -p dreamvm-cli`
 (default features = JIT per ADR 0024), training runs over the committed
 gate-basket shapes (pingpong 200K, gs_pingpong 100K, parscale 8/3/200K,
-mscheduler_stress, fib(28) via `dream run`, gc_stress 5M -- message-passing,
+mscheduler_stress, fib(28) via `dreamvm run`, gc_stress 5M -- message-passing,
 gen_server, compute-parallel, cross-scheduler boxed delivery, native
 recursion, Tier-2 loops), `llvm-profdata merge` (the rustup `llvm-tools`
 component -- the SYSTEM llvm-profdata may be a different LLVM major and is not

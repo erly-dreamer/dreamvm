@@ -89,7 +89,7 @@ boot-robust).
 
 Combined over BOTH this lane's commits (W3b admission + bs_get_binary2), the
 release binary before (main) vs after (HEAD), boot-subtracted `instructions:u`,
-REPEAT=6, `dream run` on the compiled fixtures:
+REPEAT=6, `dreamvm run` on the compiled fixtures:
 
 | row | before net | after net | ratio |
 |-----|-----------:|----------:|------:|

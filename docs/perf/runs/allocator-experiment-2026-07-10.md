@@ -108,7 +108,7 @@ mimalloc consistently edges jemalloc on the instruction/speed axis by ~0.5-1.5pp
 | mix compile (app) | 784.3   | 823.9 (+5.0%)    | 777.8 (-0.8%)    |
 
 The RSS trade is workload-shaped and the two allocators split it. On small/medium
-heaps mimalloc pays +5..12% (its 32 per-scheduler-thread heaps -- `dream run`
+heaps mimalloc pays +5..12% (its 32 per-scheduler-thread heaps -- `dreamvm run`
 starts N=ncpu schedulers on this 32-core box -- each carry a resident arena),
 while jemalloc pays only +2..5% and lands BELOW baseline on the big mix-compile
 heap. On the GC-region-churn sieve BOTH allocators SAVE ~33% RSS -- they are

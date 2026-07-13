@@ -1543,37 +1543,22 @@ reduction-accounting cluster (see the K3 deferral below).
     socket feed must wake it in well under 5 s, not at the 30 s retry-sleep
     budget).
 
-  - **Boot-process group leader == `user` (B-CT-GL).** `BootExecutor::run`
-    spawns the `dreamvm_boot_driver` process parentless, so it lands with no
-    group leader and `group_leader/0` self-falls-back to its own pid. That is
-    wrong for the OTP `-run`/`-s` boot-MFA process: under C BEAM its
-    `group_leader()` is `whereis(user)` (the `user`/`user_drv` io server),
-    inherited from `init`, which OTP starts *after* the kernel io tree is up.
-    The self-GL is not cosmetic: the driver runs every `apply` directive inline
-    (stable `self()`), so a directive that spawns a child which `io:format`s
-    hands that child the driver's pid as its inherited GL; the child's
-    io_request then targets a non-io-server pid that never replies and the tree
-    wedges (the dominant Common Test blocker, and the old "B-RUN-DRAIN"
-    symptom). **Invariant:** after the spawn, `BootExecutor::run` resolves
-    `whereis(user)` (helper `resolve_user_io_server`) and sets the driver's
-    `group_leader` to it. When `user` is not yet registered -- notably the
-    `dreamvm_user_io:ensure_kernel_io` bring-up boot that *establishes* `user`
-    -- the GL is left unset so the self-fallback (-> stdout fast path) holds;
-    the daemon's `register_kernel_io_processes` runs that bring-up *before*
-    dispatching `-run`/`-s`, mirroring OTP's io-server-before-`-run` boot order.
-    The no-TTY io server itself is `dreamvm_user_io` (a `Scheduler::new`
-    fixture): its `reply/3` sends `{io_reply, ReplyAs, Reply}` to the **caller
-    pid `From`** (not the ref tag `ReplyAs`), matching OTP `group:io_reply/3`,
-    so `ProcessTable::send_with_token`'s `io_reply_waiters` interception fills
-    the caller's trap slot (a reply to the bare ref routes through the alias
-    table, misses the waiter, and is dropped -- the second half of the wedge).
-    Its stdout-side server opens the host stdin fd lazily on the first input
-    request, buffers unread bytes across `get_line`, `get_chars`, and
-    `get_until`, and reports EOF only after the fd port closes. Lazy open keeps
-    one-shot Mix and Elixir commands which never read stdin from retaining a
-    blocking host reader during runtime shutdown.
-    Regression tests: `boot_executor::tests::boot_process_group_leader_is_user`,
-    `boot_process_child_io_format_does_not_wedge_under_user_gl`,
+  - **Boot-process group leader.** `BootExecutor::run` assigns the boot driver
+    to the registered `user` I/O server, matching OTP's `-run` and `-s`
+    processes. During the kernel I/O bootstrap, where `user` does not exist
+    yet, the driver keeps its self fallback. The daemon completes that
+    bootstrap before it dispatches application boot functions.
+
+    The no-TTY `dreamvm_user_io` server sends `io_reply` to the requesting pid;
+    `ReplyAs` is only the correlation tag. Its stdout-side server opens host
+    stdin lazily on the first input request, buffers unread bytes across
+    `get_line`, `get_chars`, and `get_until`, and reports EOF after the fd port
+    closes. Lazy open lets one-shot Mix and Elixir commands which never read
+    stdin shut down without retaining a blocking host reader.
+
+    Regression coverage lives in
+    `boot_executor::tests::boot_process_group_leader_is_user`,
+    `boot_process_child_io_format_does_not_wedge_under_user_gl`, and
     `kernel_io_bring_up_boot_succeeds_with_no_user_yet`.
 
 - **Blocking-I/O BIF trap/resume (K1).** `run_one` gains an

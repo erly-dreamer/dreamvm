@@ -169,7 +169,7 @@ for a contained DREAM redundancy:
   is short-circuited behind `priority &&` (a plain `!` reply is not priority),
   so there is NO double lock/lookup to collapse.
 - `AliasRegistry` is `Arc<RwLock<_>>` because an alias must resolve node-globally
-  across schedulers (K-A chunk 5e). At N=1 (`dream run`) the `RwLock` is
+  across schedulers (K-A chunk 5e). At N=1 (`dreamvm run`) the `RwLock` is
   uncontended overhead, but special-casing N=1 would optimize only the harness,
   not the production N>cores daemon -- the exact misleading-benchmark trap lane
   B's docs warn against. Left alone.

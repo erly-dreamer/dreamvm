@@ -10,7 +10,7 @@ interpreter dispatch (~440 ins/opcode x 5 opcodes/field).
 ## Result
 
 Same-box before/after (branch binary vs a rebuild of main `761ff12d`),
-`subsys_binparse:run(1048576, Iters)` via `dream erl +S1 -eval`, boot-subtracted
+`subsys_binparse:run(1048576, Iters)` via `dreamvm erl +S1 -eval`, boot-subtracted
 `instructions:u`, REPEAT=6, vs OTP `+S1 +sbwt none`. The answer
 `{1048576,33816576,4096,4097,1044480}` is byte-identical to OTP.
 

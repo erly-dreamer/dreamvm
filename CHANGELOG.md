@@ -293,7 +293,7 @@ differential-sweep BEAM-compat fixes against the pinned OTP 29.0.1.
 - **CLI growth (Z1)**: `dreamvm-cli` gains daemon / node-runner + cluster
   subcommands.
 - **CBOR crashdump (Z2)**: a CBOR crashdump writer in `dreamvm-logging` + a
-  `dream crashdump` reader.
+  `dreamvm crashdump` reader.
 - **Differential-oracle pass (Z3)**: oracle coverage extended across the merged
   v0.5 surface (ADR 0008).
 

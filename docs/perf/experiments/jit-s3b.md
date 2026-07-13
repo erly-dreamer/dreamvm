@@ -54,7 +54,7 @@ resumes. The JIT replicates this exactly:
   -- driving the real hook with a reduction budget of 1 returns `Yielded` on the
   first iteration, not `Ran`. Without the reduction-yield this would run to
   completion (the starvation regression it guards).
-- **End-to-end** (`dream run`, unsafe-jit release): `count:run(1e6,0)=500000500000`
+- **End-to-end** (`dreamvm run`, unsafe-jit release): `count:run(1e6,0)=500000500000`
   and `count:run(2e7,0)` correct -- thousands of scheduler yield/resume cycles.
   Fairness proven on a SINGLE scheduler: a 200M-iteration JIT'd loop + a sibling ->
   the sibling runs DURING the loop ("FAIR"), so the JIT loop does not monopolise

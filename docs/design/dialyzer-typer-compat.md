@@ -222,7 +222,7 @@ pure-Erlang paths* that only a real run flushes out:
   (DT-2, above): it runs clean and matches C BEAM. The *remaining*
   GAP-2 surface is `compile:noenv_file` (source -> BEAM/Core), which
   typer (source mode) and dialyzer `--src` pull -- a wider opcode/BIF
-  surface still unproven *through dialyzer/typer*. CB-1 (`dream erlc`
+  surface still unproven *through dialyzer/typer*. CB-1 (`dreamvm erlc`
   compiling end-to-end) is strong evidence it holds, but the typer
   differential (DT-5) is the gate that proves it on the analysis path.
 - **GAP-3: PLT-build cost + ETS/process scale.** A full
@@ -376,7 +376,7 @@ pure-Erlang paths* that only a real run flushes out:
   BEAM `erl_prim_loader` starts (efile mode) before `init`/`code_server`,
   so `get_loader_config/0` always answers. FIX: seed unconditionally in
   `run_node` after `configure_code_path` (the gated `--boot` call is
-  removed). Verified failing-first: pre-fix `dream erl -noshell -pa . -run
+  removed). Verified failing-first: pre-fix `dreamvm erl -noshell -pa . -run
   relpa go x` drained (exit 3); post-fix it prints
   `relpa_loaded_from_relative_pa` byte-identical to C BEAM (exit 0).
   Regression: `daemon_cmd::tests::seed_prim_loader_config_installs_efile_undefined`.

@@ -7,7 +7,7 @@ the bottom.
 
 ## mix compile of the plug_bandit app: 3.01s vs OTP 0.372s (~8.1x)
 
-`scripts/perf-macro.sh` row; profile over one full `dream mix compile`
+`scripts/perf-macro.sh` row; profile over one full `dreamvm mix compile`
 (app-only, deps warm). Flat self%, both scheduler + main threads:
 
 | symbol | self% | reading |
