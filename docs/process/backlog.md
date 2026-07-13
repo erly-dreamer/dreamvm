@@ -188,7 +188,8 @@ Current quality-of-life candidates:
   consumers.
 - **Runtime boundary follow-ups.** Keep the maintainer detail in
   `docs/rust-interop/known-issues.md`; this queue owns the implementation work:
-  add a native suspend-and-resume context above `AwaitMailbox`; run daemon boot
+  add cancel-on-drop guards for off-VM eval and call futures; add a native
+  suspend-and-resume context above `AwaitMailbox`; run daemon boot
   on the scheduler's final thread; replace `LiveVm::drain`'s sleep with a
   quiescence barrier; republish parked fibers from mailbox and timer wake sites;
   and add resolver-backed remote destinations without forking the existing

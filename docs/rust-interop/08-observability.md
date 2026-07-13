@@ -35,12 +35,11 @@ without crashing, without special-casing, and without being lied to.
   trap | await, resources => [{TypeName, Count}]}`. `rust_memory` is
   `unknown` at v1, and `resources` is `[]`. Both are the SAME question --
   what is inside this process's Rust state -- and the VM cannot see inside
-  it: a native process's state is Rust values, not BEAM terms. The three
-  ways to get a number, their prices, and why the self-report from where
-  the state lives is the one that fits DREAM (and why the memory-budget
-  kill needs the expensive one) are worked out in `05-lifecycle.md`'s
-  "Native memory" section. Also lists currently-dangling native imports
-  after a breaking reload (`06-imports.md`).
+  it: a native process's state is Rust values, not BEAM terms. Reporting a
+  useful number therefore needs an explicit design, such as process
+  self-reporting or allocator instrumentation; the first release reports
+  `unknown`. Also lists currently-dangling native imports after a breaking
+  reload (`06-imports.md`).
 - `dreamvm:native_info/0` enumerates native pids by type;
   `dreamvm:resource_info/1` reports live resource counts by type;
   `dreamvm:build_info/0` reports the native manifest (`07-assembly.md`).

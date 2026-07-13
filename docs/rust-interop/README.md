@@ -51,8 +51,8 @@ The durable design commitments are small:
   suspension, and the borrow rules around it.
 - [04-messaging.md](04-messaging.md): typed requests, deliveries, replies, and
   selective receive.
-- [05-lifecycle.md](05-lifecycle.md): spawn, exit, panic, and supervision
-  behavior.
+- [05-lifecycle.md](05-lifecycle.md): boundary errors, BEAM exceptions,
+  process exits, panic containment, cancellation, and supervision behavior.
 - [06-imports.md](06-imports.md): calling Erlang and Elixir from Rust.
 - [07-assembly.md](07-assembly.md): linking native crates into a DREAM binary.
 - [08-observability.md](08-observability.md): process and runtime
