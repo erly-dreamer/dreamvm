@@ -310,9 +310,10 @@ fn aligned_update_unchanged_and_sub_block_buffers() {
 }
 
 #[test]
-fn crypto_final_drops_dangling_residual() {
-    // A mid-block residual at finalization is dropped (no-padding path); OTP's
-    // crypto_final on such a state returns <<>> (probed live vs OTP 29.0.1).
+fn crypto_final_discards_a_dangling_block_when_padding_is_omitted() {
+    // A boolean flag does not set the padding option. OTP deliberately drops
+    // the incomplete block in this default mode; explicit `{padding, none}`
+    // instead raises during finalization.
     let table = BifTable::new();
     let key = &[0x11; 16];
     let state = call(
@@ -325,7 +326,7 @@ fn crypto_final_drops_dangling_residual() {
     let fin = call(&table, "crypto_final", &[state]);
     assert!(
         term_bytes(&fin).is_empty(),
-        "crypto_final drops the dangling residual (<<>>)"
+        "omitted padding discards the dangling residual"
     );
 }
 

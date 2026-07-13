@@ -1514,61 +1514,6 @@ fn streaming_ctr_state_reusable_after_final() {
     eprintln!("streaming_ctr_state_reusable_after_final: passed");
 }
 
-/// A padding-bearing `crypto_init/4` option (`{padding, pkcs_padding}`) must
-/// fail loud with `notsup` rather than being silently ignored. Silently
-/// dropping the padding option would emit ciphertext OTP cannot round-trip;
-/// only the no-padding path is wired, so DREAM rejects the rest.
-#[test]
-fn crypto_init_pkcs_padding_option_is_notsup() {
-    let bt = BifTable::new();
-    let init = bt.lookup("crypto", "crypto_init", 4).unwrap();
-    let opts = cons(
-        Term::tuple(vec![atom_term("padding"), atom_term("pkcs_padding")]),
-        Term::nil(),
-    );
-    let res = bt.dispatch(
-        init,
-        &[
-            atom_term("aes_128_cbc"),
-            Term::binary(b"0123456789abcdef".to_vec()),
-            Term::binary([0u8; 16].to_vec()),
-            opts,
-        ],
-    );
-    match res {
-        Err(e) => match e.value.view() {
-            ReprView::Atom(a) => assert_eq!(
-                a.atom().as_str(),
-                "notsup",
-                "an unwired padding mode must raise error:notsup"
-            ),
-            other => panic!("expected notsup atom, got {other:?}"),
-        },
-        Ok(_) => panic!("{{padding, pkcs_padding}} must raise notsup, not silently succeed"),
-    }
-
-    // The no-padding form must still succeed.
-    let none_opts = cons(
-        Term::tuple(vec![atom_term("padding"), atom_term("none")]),
-        Term::nil(),
-    );
-    let ok = bt.dispatch(
-        init,
-        &[
-            atom_term("aes_128_cbc"),
-            Term::binary(b"0123456789abcdef".to_vec()),
-            Term::binary([0u8; 16].to_vec()),
-            none_opts,
-        ],
-    );
-    assert!(
-        ok.is_ok(),
-        "{{padding, none}} must still initialise the cipher"
-    );
-
-    eprintln!("crypto_init_pkcs_padding_option_is_notsup: passed");
-}
-
 /// One-shot AEAD decrypt with a tampered tag returns the atom `error`.
 ///
 /// OTP 29.0.1 contract: `crypto_one_time_aead/7`'s spec is

@@ -489,16 +489,26 @@ erly FIRST when authorized.
 
 - **[Crypto/P0]** Reopen the crypto `notsup` tail against the pinned OTP build.
   The current crate scope and tests treated several backend gaps as acceptable,
-  but the standing parity rule does not. Verified on OTP 29.0.1:
-  `crypto_init/4` supports `pkcs_padding`, `zero`, and `random`, and
-  `crypto_final/1` errors on a dangling no-padding block; DREAM rejects padding
-  and silently drops that tail. The pinned `crypto:supports/0` also advertises
-  `sm4_gcm`, `sm4_ccm`, `rsa_x931_padding`, `x448`, and `srp`, while DREAM has
-  explicit `notsup` paths for them. Add failing differentials before each fix,
-  then audit every remaining intentional `notsup` in `dreamvm-bif-crypto`
-  against the pinned build instead of relying on the old "honest absence"
-  rationale. The optional `c-openssl` backend already closes DSS, Ed448, and
-  the brainpool/binary-curve families; SLH-DSA remains separately contingent.
+  but the standing parity rule does not. The pinned `crypto:supports/0`
+  advertises `sm4_gcm`, `sm4_ccm`, `rsa_x931_padding`, X448, and SRP, while
+  DREAM has explicit `notsup` paths for them. Add failing differentials before
+  each fix, then audit every remaining intentional `notsup` in
+  `dreamvm-bif-crypto` against the pinned build. The optional `c-openssl`
+  backend already closes DSS, Ed448, and the brainpool/binary-curve families;
+  SLH-DSA remains separately contingent.
+- **[Crypto/cipher-lifecycle]** Add OTP differentials for
+  `crypto_get_data/1`, repeated `crypto_final/1` calls, and operations after
+  finalization. The padding implementation now preserves buffered state, but
+  these state-machine edges have not been verified. Also carry OTP's EEP-54
+  `error_info` and argument-remapping metadata rather than stopping at the
+  inner `api_ng.c` reason tuple.
+- **[Crypto/CA-parity]** Match OTP's CA discovery contract. DREAM searches the
+  additional Linux path `/etc/ssl/certs`; explicit directory loads accept
+  every regular file in host `read_dir` order, while OTP filters for PEM names
+  and defines its own traversal order. Differential-test paths, filtering,
+  ordering, malformed files, and errors. CA filesystem reads and DER decoding
+  are also synchronous work in a cost-50 BIF; move that work off scheduler
+  threads or account for it precisely.
 - **[Port]** Complete non-Unix child-spawn option parity. Unix now matches the
   pinned OTP and Elixir for `{arg0, ...}`, `nouse_stdio` / `use_stdio: false`,
   and fd-level `stderr_to_stdout` merging. Other targets still need native

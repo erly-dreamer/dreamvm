@@ -63,13 +63,12 @@
 //!
 //! ## Padding
 //!
-//! No-padding path only. Block modes (CBC/ECB) emit the block-aligned prefix
-//! and drop a trailing partial block; stream modes (CFB/OFB/CTR) accept any
-//! length -- both matching OTP's no-padding EVP semantics. Padding-bearing
-//! `{padding, _}` modes (`pkcs_padding`, `zero`, `random`) are rejected with
-//! `error:notsup` rather than silently ignored -- silently dropping the option
-//! would emit ciphertext OTP cannot round-trip. Only `{padding, none}` /
-//! `{padding, undefined}` are accepted. Documented in the scope doc.
+//! Block modes support OTP's `none`, `pkcs_padding`, `zero`, and `random`
+//! finalization modes. An omitted padding option silently discards an
+//! incomplete final block, while explicit `none` rejects it. PKCS padding is
+//! added and removed; zero and random padding are added during encryption and
+//! deliberately retained during decryption. Stream modes accept the options,
+//! but have no partial block to finalize.
 
 use std::any::Any;
 use std::sync::{Arc, Mutex};
@@ -808,6 +807,22 @@ impl CipherStateInner {
 struct StreamState {
     inner: CipherStateInner,
     residual: Vec<u8>,
+    options: CipherOptions,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CipherPadding {
+    Undefined,
+    None,
+    Pkcs,
+    Zero,
+    Random,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CipherOptions {
+    encrypt: bool,
+    padding: CipherPadding,
 }
 
 /// Streaming cipher state stored as an opaque `Repr::Resource` term.
@@ -818,11 +833,12 @@ pub(crate) struct CipherStateResource {
 }
 
 impl CipherStateResource {
-    fn new(inner: CipherStateInner) -> Arc<Self> {
+    fn new(inner: CipherStateInner, options: CipherOptions) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(Some(StreamState {
                 inner,
                 residual: Vec::new(),
+                options,
             })),
         })
     }
@@ -844,16 +860,25 @@ impl CipherStateResource {
             // OpenSSL's `EVP_CipherUpdate`, which emits only completed blocks and
             // holds the partial block on the context for the next call.
             Some(bs) => {
+                let hold_last_block =
+                    !st.options.encrypt && matches!(st.options.padding, CipherPadding::Pkcs);
                 // Aligned input with nothing buffered: the common streaming case,
                 // handled with no copy (the block loop consumes it whole).
-                if st.residual.is_empty() && data.len().is_multiple_of(bs) {
+                if !hold_last_block && st.residual.is_empty() && data.len().is_multiple_of(bs) {
                     return st.inner.update(data);
                 }
                 let mut combined = std::mem::take(&mut st.residual);
                 combined.extend_from_slice(data);
                 let whole = combined.len() / bs * bs;
-                let out = st.inner.update(&combined[..whole])?;
-                st.residual = combined[whole..].to_vec();
+                // PKCS decryption cannot release the last ciphertext block
+                // until finalization has authenticated its padding bytes.
+                let process_len = if hold_last_block {
+                    whole.saturating_sub(bs)
+                } else {
+                    whole
+                };
+                let out = st.inner.update(&combined[..process_len])?;
+                st.residual = combined[process_len..].to_vec();
                 Ok(out)
             }
         }
@@ -861,20 +886,85 @@ impl CipherStateResource {
 
     /// Finalize the cipher state.
     ///
-    /// Only non-AEAD ciphers reach the streaming API. Finalization returns
-    /// `<<>>` (no-padding path) and leaves the state usable, matching OTP -- a
-    /// later `crypto_update/2` or `crypto_final/1` continues to work (OTP
-    /// source: `lib/crypto/c_src/api_ng.c`; a non-AEAD `crypto_final` does not
-    /// free the state). Any buffered sub-block `residual` is dropped, not
-    /// emitted: with padding disabled OpenSSL discards the dangling partial
-    /// block, and OTP's `crypto_final` on a mid-block state returns `<<>>`
-    /// (probed live vs OTP 29.0.1). A stale handle (after `force_close`) raises
-    /// `badarg`.
+    /// Only non-AEAD ciphers reach the streaming API. Stream modes and aligned
+    /// no-padding block modes return `<<>>`. Block modes otherwise apply the
+    /// selected OTP finalization contract from `api_ng.c:get_final_args`.
+    /// A stale handle (after `force_close`) raises `badarg`.
     fn finalize_term(&self) -> Result<Term, Exception> {
-        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        match guard.as_ref() {
-            Some(_) => Ok(Term::binary(Vec::new())),
-            None => Err(Exception::error(Term::atom(atom_badarg().clone()))),
+        self.finalize_bytes().map(Term::binary)
+    }
+
+    fn finalize_bytes(&self) -> Result<Vec<u8>, Exception> {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let st = guard
+            .as_mut()
+            .ok_or_else(|| Exception::error(Term::atom(atom_badarg().clone())))?;
+        let Some(block_size) = st.inner.residual_block_size() else {
+            return Ok(Vec::new());
+        };
+
+        match (st.options.encrypt, st.options.padding) {
+            // OTP's default is deliberately distinct from explicit `none`:
+            // get_final_args returns no bytes and leaves an incomplete block
+            // buffered rather than asking EVP to validate it.
+            (_, CipherPadding::Undefined) => Ok(Vec::new()),
+            (true, CipherPadding::None) if !st.residual.is_empty() => Err(crypto_api_error(
+                "error",
+                608,
+                "Padding 'none' but unfilled last block",
+            )),
+            (false, CipherPadding::None | CipherPadding::Zero | CipherPadding::Random)
+                if !st.residual.is_empty() =>
+            {
+                Err(crypto_api_error("error", 636, "Can't finalize"))
+            }
+            (_, CipherPadding::None) | (false, CipherPadding::Zero | CipherPadding::Random) => {
+                Ok(Vec::new())
+            }
+            (true, CipherPadding::Zero | CipherPadding::Random) => {
+                if st.residual.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let mut block = std::mem::take(&mut st.residual);
+                let padding_len = block_size - block.len();
+                let start = block.len();
+                block.resize(block_size, 0);
+                if matches!(st.options.padding, CipherPadding::Random) {
+                    use rand::RngCore;
+                    rand::rngs::OsRng.fill_bytes(&mut block[start..start + padding_len]);
+                }
+                st.inner.update(&block)
+            }
+            (true, CipherPadding::Pkcs) => {
+                let mut block = std::mem::take(&mut st.residual);
+                let padding_len = block_size - block.len();
+                block.resize(block_size, padding_len as u8);
+                st.inner.update(&block)
+            }
+            (false, CipherPadding::Pkcs) => {
+                if st.residual.len() != block_size {
+                    return Err(crypto_api_error("error", 636, "Can't finalize"));
+                }
+                let final_block = std::mem::take(&mut st.residual);
+                let mut plaintext = st.inner.update(&final_block)?;
+                let Some(&padding_len) = plaintext.last() else {
+                    return Err(crypto_api_error("error", 636, "Can't finalize"));
+                };
+                let padding_len = padding_len as usize;
+                // Inspect a full block without an early content-dependent exit.
+                // The range check remains part of the final decision, while
+                // bytes outside the claimed padding suffix are masked out.
+                let mut mismatch = 0u8;
+                for (index, byte) in plaintext.iter().rev().take(block_size).enumerate() {
+                    let mask = ((index < padding_len) as u8).wrapping_neg();
+                    mismatch |= mask & (*byte ^ padding_len as u8);
+                }
+                if padding_len == 0 || padding_len > block_size || mismatch != 0 {
+                    return Err(crypto_api_error("error", 636, "Can't finalize"));
+                }
+                plaintext.truncate(plaintext.len() - padding_len);
+                Ok(plaintext)
+            }
         }
     }
 
@@ -913,59 +1003,170 @@ fn downcast_cipher_resource(rr: &ResourceRef) -> Result<&CipherStateResource, Ex
 // FlagOrOptions parsing
 // ---------------------------------------------------------------------------
 
-fn parse_encrypt_flag(flag: &Term) -> Result<bool, Exception> {
+fn parse_cipher_options(flag: &Term) -> Result<CipherOptions, Exception> {
+    let defaults = CipherOptions {
+        encrypt: true,
+        padding: CipherPadding::Undefined,
+    };
     match flag.view() {
         ReprView::Atom(a) => match a.atom().as_str() {
-            "true" => Ok(true),
-            "false" => Ok(false),
-            _ => Err(Exception::error(Term::atom(atom_badarg().clone()))),
+            "true" => Ok(defaults),
+            "false" | "undefined" => Ok(CipherOptions {
+                encrypt: false,
+                ..defaults
+            }),
+            _ => Err(crypto_api_error(
+                "badarg",
+                122,
+                "Options are not a boolean or a proper list",
+            )),
         },
-        ReprView::Nil => Ok(true),
+        ReprView::Nil => Ok(defaults),
         ReprView::Cons(_, _) => {
-            let mut encrypt = true;
+            // `enif_get_list_length` rejects an improper list before examining
+            // any element, so validate the spine before applying options.
             let mut cursor = flag;
             loop {
                 match cursor.view() {
                     ReprView::Nil => break,
-                    ReprView::Cons(cell_h, cell_t) => {
-                        let (head, tail) = (cell_h, cell_t);
-                        if let ReprView::Tuple(pair) = head.view()
-                            && pair.len() == 2
-                            && let (ReprView::Atom(k), ReprView::Atom(v)) =
-                                (pair[0].view(), pair[1].view())
-                        {
-                            match k.atom().as_str() {
-                                "encrypt" => encrypt = v.atom().as_str() == "true",
-                                // Only the no-padding path is wired. OTP's
-                                // padding-bearing modes (`pkcs_padding`, `zero`,
-                                // `random`) buffer partial blocks and emit/strip a
-                                // padded final block -- silently ignoring them would
-                                // produce ciphertext OTP cannot round-trip. Fail
-                                // loud with `notsup` instead (resilience doctrine:
-                                // a flagged deviation beats a silent wrong answer).
-                                // OTP padding semantics:
-                                // lib/crypto/src/crypto.erl:1522-1540,
-                                // lib/crypto/c_src/api_ng.c.
-                                "padding" => match v.atom().as_str() {
-                                    "none" | "undefined" => {}
-                                    _ => {
-                                        return Err(Exception::error(Term::atom(
-                                            atom_notsup().clone(),
-                                        )));
-                                    }
-                                },
-                                _ => {}
-                            }
-                        }
-                        cursor = tail;
+                    ReprView::Cons(_, tail) => cursor = tail,
+                    _ => {
+                        return Err(crypto_api_error(
+                            "badarg",
+                            122,
+                            "Options are not a boolean or a proper list",
+                        ));
                     }
-                    _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
                 }
             }
-            Ok(encrypt)
+
+            let mut options = defaults;
+            let mut saw_encrypt = false;
+            let mut saw_padding = false;
+            let mut cursor = flag;
+            while let ReprView::Cons(head, tail) = cursor.view() {
+                let ReprView::Tuple(pair) = head.view() else {
+                    return Err(crypto_api_error(
+                        "badarg",
+                        141,
+                        "Options must be a property list!",
+                    ));
+                };
+                if pair.len() != 2 {
+                    return Err(crypto_api_error(
+                        "badarg",
+                        141,
+                        "Options must be a property list!",
+                    ));
+                }
+                let ReprView::Atom(key) = pair[0].view() else {
+                    return Err(crypto_api_error(
+                        "badarg",
+                        176,
+                        &format!("Bad tag in option: {}", pair[0]),
+                    ));
+                };
+                match key.atom().as_str() {
+                    "encrypt" => {
+                        if saw_encrypt {
+                            return Err(crypto_api_error(
+                                "badarg",
+                                146,
+                                "'encrypt' option is present more than once!",
+                            ));
+                        }
+                        saw_encrypt = true;
+                        options.encrypt = match pair[1].view() {
+                            ReprView::Atom(value) => match value.atom().as_str() {
+                                "true" => true,
+                                "false" | "undefined" => false,
+                                _ => {
+                                    return Err(crypto_api_error(
+                                        "badarg",
+                                        154,
+                                        "The 'encrypt' option must be a boolean!",
+                                    ));
+                                }
+                            },
+                            _ => {
+                                return Err(crypto_api_error(
+                                    "badarg",
+                                    154,
+                                    "The 'encrypt' option must be a boolean!",
+                                ));
+                            }
+                        };
+                    }
+                    "padding" => {
+                        if saw_padding {
+                            return Err(crypto_api_error(
+                                "badarg",
+                                159,
+                                "The 'padding' option is present more than once!",
+                            ));
+                        }
+                        saw_padding = true;
+                        options.padding = match pair[1].view() {
+                            ReprView::Atom(value) => match value.atom().as_str() {
+                                "undefined" => CipherPadding::Undefined,
+                                "none" => CipherPadding::None,
+                                "pkcs_padding" => CipherPadding::Pkcs,
+                                "zero" => CipherPadding::Zero,
+                                "random" => CipherPadding::Random,
+                                _ => {
+                                    return Err(crypto_api_error(
+                                        "badarg",
+                                        170,
+                                        "Bad 'padding' option value",
+                                    ));
+                                }
+                            },
+                            _ => {
+                                return Err(crypto_api_error(
+                                    "badarg",
+                                    170,
+                                    "Bad 'padding' option value",
+                                ));
+                            }
+                        };
+                    }
+                    _ => {
+                        return Err(crypto_api_error(
+                            "badarg",
+                            176,
+                            &format!("Bad tag in option: {}", pair[0]),
+                        ));
+                    }
+                }
+                cursor = tail;
+            }
+            Ok(options)
         }
-        _ => Err(Exception::error(Term::atom(atom_badarg().clone()))),
+        _ => Err(crypto_api_error(
+            "badarg",
+            122,
+            "Options are not a boolean or a proper list",
+        )),
     }
+}
+
+fn crypto_api_error(id: &str, line: i64, message: &str) -> Exception {
+    let atom = |name: &str| {
+        Term::atom(
+            name.parse::<erly_symbols::Atom>()
+                .expect("crypto error atoms are valid"),
+        )
+    };
+    let charlist = |value: &str| {
+        value.bytes().rev().fold(Term::nil(), |tail, byte| {
+            Term::cons(Term::int(byte as i64), tail)
+        })
+    };
+    Exception::error(Term::tuple(vec![
+        atom(id),
+        Term::tuple(vec![charlist("api_ng.c"), Term::int(line)]),
+        charlist(message),
+    ]))
 }
 
 fn parse_bool_atom(flag: &Term) -> Result<bool, Exception> {
@@ -1456,7 +1657,7 @@ fn crypto_init_impl(
     };
     let key_bytes = flatten_iodata(&key)?;
     let iv_bytes = flatten_iodata(&iv)?;
-    let encrypt = parse_encrypt_flag(&flag_or_opts)?;
+    let options = parse_cipher_options(&flag_or_opts)?;
 
     let kind = resolve_cipher(&name, key_bytes.len())?;
     // OTP rejects AEAD ciphers in the streaming init path: `ng_crypto_init_nif`
@@ -1469,8 +1670,8 @@ fn crypto_init_impl(
     if matches!(kind, CipherKind::Aead) {
         return Err(Exception::error(Term::atom(atom_badarg().clone())));
     }
-    let inner = build_cipher_state(kind, &key_bytes, &iv_bytes, encrypt)?;
-    let arc = CipherStateResource::new(inner);
+    let inner = build_cipher_state(kind, &key_bytes, &iv_bytes, options.encrypt)?;
+    let arc = CipherStateResource::new(inner, options);
     Ok(Term::resource(arc.into_resource_ref()))
 }
 
@@ -1564,15 +1765,17 @@ fn one_time_impl(
     let key_bytes = flatten_iodata(&key)?;
     let iv_bytes = flatten_iodata(&iv)?;
     let data_bytes = flatten_iodata(&data)?;
-    let encrypt = parse_encrypt_flag(&flag_or_opts)?;
+    let options = parse_cipher_options(&flag_or_opts)?;
 
     let kind = resolve_cipher(&name, key_bytes.len())?;
     // AEAD ciphers must use crypto_one_time_aead/{6,7} for one-shot use.
     if matches!(kind, CipherKind::Aead) {
         return Err(Exception::error(Term::atom(atom_badarg().clone())));
     }
-    let mut inner = build_cipher_state(kind, &key_bytes, &iv_bytes, encrypt)?;
-    let out = inner.update(&data_bytes)?;
+    let inner = build_cipher_state(kind, &key_bytes, &iv_bytes, options.encrypt)?;
+    let state = CipherStateResource::new(inner, options);
+    let mut out = state.update(&data_bytes)?;
+    out.extend_from_slice(&state.finalize_bytes()?);
     Ok(Term::binary(out))
 }
 

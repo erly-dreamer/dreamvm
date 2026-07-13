@@ -98,8 +98,11 @@ Aliases such as `aes_cbc`, `aes_ctr`, and `aes_gcm` resolve from key length.
 Authenticated decryption returns the same failure value or exception shape as
 the corresponding OTP call; it must never release unauthenticated plaintext.
 
-The current padding implementation is incomplete. See Current limitations and
-the parity backlog rather than treating a loud `notsup` as completion.
+Block-cipher finalization supports OTP's `none`, `pkcs_padding`, `zero`, and
+`random` options. Omitting the padding option silently discards an incomplete
+last block, while explicit `none` reports an error. PKCS padding is removed on
+decryption; zero and random padding remain in the decrypted output, matching
+OTP's contract.
 
 ## Public-key and post-quantum operations
 
@@ -160,9 +163,6 @@ requires reviewing zeroization behavior.
 
 ## Current limitations
 
-- Streaming cipher padding does not match OTP yet. DREAM rejects
-  `pkcs_padding`, `zero`, and `random`; OTP 29.0.1 supports them. DREAM also
-  drops a dangling no-padding block at finalization where OTP raises an error.
 - The pinned OTP build advertises `sm4_gcm`, `sm4_ccm`, `rsa_x931_padding`,
   X448, and SRP. DREAM still has explicit unsupported paths for these.
 - SLH-DSA waits on a stable safe backend.
@@ -193,7 +193,8 @@ The most useful focused suites are:
 
 - `oracle`, `streaming_hash_oracle`, `mac_oracle`, and
   `error_class_parity` for hashes, MACs, and exception shapes;
-- `cipher_oracle`, `cipher_mode_kat`, `crypto_update_buffer`,
+- `cipher_oracle`, `cipher_mode_kat`, `cipher_padding_oracle`,
+  `crypto_update_buffer`,
   `gcm_variv_kat`, `legacy_ciphers`, and `rc4` for symmetric crypto;
 - `pbkdf2_oracle`, `hash_equals_oracle`, and `oneshot_sweep_oracle` for
   utility operations;
