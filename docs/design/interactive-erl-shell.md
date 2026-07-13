@@ -10,13 +10,11 @@ Audience: an agent picking up this work in a future session.
 
 ## Why this matters
 
-`erl -remsh n@host` (target-side) landed -- see
-`docs/process/user-drv-remsh-investigation.md`. What did NOT land is
-the symmetric client side: DREAM running its own interactive shell.
-Users of a BEAM drop-in expect to type `erl` and get a REPL. Without
-this, `dream` is invisible as a development tool -- you can run
-daemons and remote-shell into them from OTP, but you cannot drive
-DREAM interactively from DREAM itself.
+Interactive Erlang tooling is part of the runtime's compatibility surface, not
+decoration around it. Users expect `dream erl` to provide a normal REPL, and
+named DREAM nodes must participate in the same remote-shell workflows as OTP.
+Both `remsh` roles are covered; see
+`docs/process/user-drv-remsh-investigation.md`.
 
 This also unlocks `dreamvm-cli` consumers' Phoenix dev story: `iex
 -S mix phx.server` against a DREAM runtime, which is the next loop
@@ -33,7 +31,8 @@ boot-lift is wired (`init_get_argument_answer` returns `error` for
 `user_drv`/`group`/`edlin`/`edlin_expand`/`group_history`/`shell` run
 unchanged on top of it. `dream erl`/`dream iex` give a line-edited
 REPL. Differential coverage lives in `crates/dreamvm-cli/tests/`
-(ctrl-C BREAK menu, TAB completion + paged listing, ONLCR, smoke).
+(ctrl-C BREAK menu, TAB completion + paged listing, ONLCR, local smoke, and
+both remote-shell roles).
 
 The sections below are retained as the how-it-works reference: the OTP
 boot-flow trace, the NIF-surface table, and the implementation strategy

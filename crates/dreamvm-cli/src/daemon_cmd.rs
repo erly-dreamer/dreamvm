@@ -412,17 +412,13 @@ pub struct DaemonArgs {
     /// the rest are accepted-and-ignored so a stock boot script does not choke).
     /// Pass after `--`, e.g. `dreamvm-cli daemon -- -name n@h -setcookie c`.
     ///
-    /// **`-remsh n@host` (remsh target support):** DREAM is a valid *target* for
-    /// `erl -remsh dream@host` once distribution is running and the `user`
-    /// kernel process is registered. The daemon satisfies both conditions by
-    /// default: distribution starts when `-name`/`-sname` is given, and
-    /// `dreamvm_user_io` registers as `user` at boot (Phase A of
-    /// `docs/process/user-drv-remsh-investigation.md`). No special `-remsh`
-    /// handling is required on the target; the flag is accepted-and-ignored as
-    /// any other unknown OTP flag. DREAM's client path now has the required
-    /// `user_drv` and `prim_tty` substrate, but it does not yet have a PTY
-    /// differential. Use OTP's `erl` as the known-good client until that test
-    /// closes the remaining verification gap.
+    /// **`-remsh n@host`:** DREAM supports both remote-shell roles. A named
+    /// DREAM node can be the target of OTP's `erl -remsh`; `dream erl -name
+    /// client@host -remsh n@host` can also connect as the client. The client
+    /// starts its terminal driver during boot, then defers the remote-shell
+    /// connection until native distribution is ready. A real-PTY differential
+    /// covers prompt startup, remote evaluation, and history recall in both
+    /// roles (`tests/dream_remsh_target_pty.rs`).
     #[arg(
         trailing_var_arg = true,
         allow_hyphen_values = true,
@@ -2538,7 +2534,8 @@ async fn run_node(
     // `prim_inet` `eafnosupport` stub) never starts. This mirrors the
     // `daemon --name` path, where the clap flag never reaches the BEAM init args.
     let native_dist_owns = config.node.is_some();
-    configure_init_args(&mut scheduler, &args, effective_vm_args, native_dist_owns)?;
+    let deferred_remsh =
+        configure_init_args(&mut scheduler, &args, effective_vm_args, native_dist_owns)?;
 
     // Parse `+`-prefixed VM-capacity flags from the same vm.args / erl_flags
     // sources and apply them to the scheduler. Unrecognised flags are
@@ -2761,6 +2758,15 @@ async fn run_node(
         &env_tuples,
         native_dist_owns,
     )?;
+
+    // `user_sup` has now started `user_drv` in the temporary no-shell mode
+    // used to keep `-remsh` from trying to connect before DREAM's native
+    // distribution loop exists. Remove the implementation-only flag after
+    // boot so runtime code sees the arguments the operator supplied: `-remsh`,
+    // not `-noshell`.
+    if deferred_remsh.is_some() {
+        clear_deferred_remsh_noshell(&mut scheduler);
+    }
 
     // Install the kernel I/O names before any `-s`/`-run`/`-eval` dispatch.
     // `standard_error` always gets a host-backed io_server. `user` gets the
@@ -3349,6 +3355,15 @@ async fn run_node(
     // services its parked connect request.
     if let Some(user_mod) = custom_user_mod(&scheduler) {
         spawn_custom_user_process_concurrent(&mut scheduler, &user_mod)?;
+    }
+
+    // DREAM's native distribution transport is serviced by the serve loop,
+    // which does not exist while the OTP boot script is being driven. Start
+    // the remote shell concurrently only now: `user_drv:start_shell/1` may
+    // park on `net_kernel:connect_node/1`, and the immediately-following
+    // `run_until_signal` iteration can then perform that dial.
+    if let Some(target) = deferred_remsh.as_deref() {
+        spawn_remote_shell_concurrent(&mut scheduler, target)?;
     }
 
     // DIST-STARTUP ORDERING: the deferred `-eval`/`-s`/`-run` shim MFAs. Spawn
@@ -4351,7 +4366,7 @@ fn configure_init_args(
     args: &DaemonArgs,
     effective_vm_args: Option<&Path>,
     native_dist_owns: bool,
-) -> Result<(), DaemonError> {
+) -> Result<Option<String>, DaemonError> {
     let mut heart_seen = false;
     let mut pairs: Vec<(String, Vec<String>)> = Vec::new();
 
@@ -4489,11 +4504,39 @@ fn configure_init_args(
         );
     }
 
+    // OTP normally lets `user_drv:start/0` consume `-remsh` while user_sup is
+    // booting. DREAM cannot do that when its native distribution owns the
+    // node: the connection request is serviced by the daemon serve loop, and
+    // that loop starts only after the boot executor returns. Start user_drv in
+    // a temporary no-shell mode instead, then ask the live driver to start the
+    // remote shell once distribution is ready (see
+    // `spawn_remote_shell_concurrent`). Explicit user/shell-control flags keep
+    // their ordinary OTP ordering and are therefore not rewritten here.
+    let explicit_user_mode = pairs.iter().any(|(name, _)| {
+        matches!(
+            name.trim_start_matches(['-', '+']),
+            "user" | "nouser" | "noshell" | "noinput" | "oldshell" | "master"
+        )
+    });
+    let deferred_remsh = (native_dist_owns && args.shell && !explicit_user_mode)
+        .then(|| {
+            pairs
+                .iter()
+                .find(|(name, _)| name.trim_start_matches(['-', '+']) == "remsh")
+                .and_then(|(_, values)| values.first())
+                .cloned()
+        })
+        .flatten();
+    if deferred_remsh.is_some() {
+        // Appended last because user_sup uses last matching shell-control flag.
+        pairs.push(("-noshell".to_owned(), Vec::new()));
+    }
+
     let init_args = dreamvm_sched::InitArgs::from_pairs(pairs)
         .with_plain_arguments(plain_args)
         .with_interactive_shell(args.shell);
     scheduler.set_init_args(init_args);
-    Ok(())
+    Ok(deferred_remsh)
 }
 
 /// Execute the OTP erl-shim flags (`-s`, `-run`, `-eval`) that were passed on
@@ -6756,6 +6799,85 @@ fn spawn_custom_user_process_concurrent(
          (-user flag, concurrent with dist serve loop)"
     );
     Ok(())
+}
+
+/// Start an OTP remote shell after DREAM's native distribution transport is
+/// ready to service the connection.
+///
+/// The boot-time `user_drv` is already alive in no-shell mode. Spawning the
+/// `start_shell/1` call leaves its synchronous `gen_statem:call` runnable in a
+/// BEAM process while the daemon enters `run_until_signal`; that loop drains
+/// the resulting native connect request and carries the remote group protocol.
+fn spawn_remote_shell_concurrent(
+    scheduler: &mut Scheduler,
+    target: &str,
+) -> Result<(), DaemonError> {
+    use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
+    use dreamvm_sched::BootExecutor;
+    use erly_symbols::Atom;
+
+    let atom = |name: &'static [u8]| Atom::from_utf8(name).expect("static atom");
+    let target_charlist = erly_etf::Term::List {
+        elements: target
+            .chars()
+            .map(|codepoint| {
+                let codepoint = codepoint as u32;
+                if codepoint <= u8::MAX as u32 {
+                    erly_etf::Term::SmallInteger(codepoint as u8)
+                } else {
+                    erly_etf::Term::Integer(codepoint as i32)
+                }
+            })
+            .collect(),
+        tail: Box::new(erly_etf::Term::Nil),
+    };
+    let args = erly_etf::Term::Map(vec![(
+        erly_etf::Term::Atom(atom(b"initial_shell")),
+        erly_etf::Term::Tuple(vec![erly_etf::Term::Atom(atom(b"remote")), target_charlist]),
+    )]);
+    let script = BootScript {
+        name: "remsh_spawn".into(),
+        version: "1.0".into(),
+        instructions: vec![BootInstruction::Apply(ApplyEntry {
+            module: atom(b"erlang"),
+            function: atom(b"spawn"),
+            args: vec![
+                erly_etf::Term::Atom(atom(b"user_drv")),
+                erly_etf::Term::Atom(atom(b"start_shell")),
+                erly_etf::Term::List {
+                    elements: vec![args],
+                    tail: Box::new(erly_etf::Term::Nil),
+                },
+            ],
+        })],
+    };
+
+    BootExecutor::new(scheduler)
+        .run(&script)
+        .map_err(|e| DaemonError::load(format!("-remsh {target} spawn: {e}")))?;
+    Ok(())
+}
+
+/// Remove the temporary `-noshell` inserted by `configure_init_args` after
+/// user_sup has consumed it. The deferred-remsh condition excludes an
+/// operator-supplied shell-control flag, so every `noshell` entry here is the
+/// implementation-only one.
+fn clear_deferred_remsh_noshell(scheduler: &mut Scheduler) {
+    let current = Arc::clone(&*scheduler.init_args());
+    let mut flags = current.flags.clone();
+    flags.remove("noshell");
+    let updated = dreamvm_interp::InitArgs {
+        flags,
+        ordered_flags: current
+            .ordered_flags
+            .iter()
+            .filter(|(name, _)| name != "noshell")
+            .cloned()
+            .collect(),
+        plain_arguments: current.plain_arguments.clone(),
+        interactive_shell: current.interactive_shell,
+    };
+    scheduler.set_init_args(updated);
 }
 
 /// Read the custom `-user <Mod>` flag (non-default) from the scheduler's init
@@ -13351,7 +13473,7 @@ mod tests {
         );
     }
 
-    // -- configure_init_args: -remsh passthrough (Phase D) ----------------------
+    // -- configure_init_args: -remsh boot ordering ------------------------------
     //
     // `-remsh n@host` in `erl_flags` flows through to `init_args` unchanged.
     // On the *target* node (DREAM) the flag is a no-op: distribution and the
@@ -13397,6 +13519,51 @@ mod tests {
             vec!["target@host".to_string()],
             "-remsh value must be stored verbatim (OTP charlist semantics)"
         );
+    }
+
+    /// Native distribution cannot service a remote-shell connection until the
+    /// daemon serve loop starts. Interactive `-remsh` boots therefore start
+    /// user_drv in temporary no-shell mode and return the target for the later
+    /// concurrent handoff.
+    #[test]
+    fn configure_init_args_defers_remsh_until_native_distribution_is_ready() {
+        let mut args = bare_daemon_args();
+        args.shell = true;
+        args.erl_flags = vec!["-remsh".to_owned(), "target@host".to_owned()];
+        let mut sched = test_scheduler();
+
+        let deferred = configure_init_args(&mut sched, &args, None, true)
+            .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
+
+        assert_eq!(deferred.as_deref(), Some("target@host"));
+        assert_eq!(sched.init_args().get("noshell"), Some(&vec![Vec::new()]));
+
+        clear_deferred_remsh_noshell(&mut sched);
+        assert!(sched.init_args().get("noshell").is_none());
+        assert_eq!(
+            sched.init_args().get("remsh"),
+            Some(&vec![vec!["target@host".to_owned()]])
+        );
+    }
+
+    /// An explicit shell-control flag keeps OTP's source-order semantics. DREAM
+    /// does not reinterpret an operator's `-noshell -remsh` combination.
+    #[test]
+    fn configure_init_args_does_not_defer_explicit_noshell_remsh() {
+        let mut args = bare_daemon_args();
+        args.shell = true;
+        args.erl_flags = vec![
+            "-noshell".to_owned(),
+            "-remsh".to_owned(),
+            "target@host".to_owned(),
+        ];
+        let mut sched = test_scheduler();
+
+        let deferred = configure_init_args(&mut sched, &args, None, true)
+            .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
+
+        assert_eq!(deferred, None);
+        assert_eq!(sched.init_args().get("noshell"), Some(&vec![Vec::new()]));
     }
 
     // -- configure_init_args: -extra / plain_arguments routing ------------------

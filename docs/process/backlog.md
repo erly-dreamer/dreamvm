@@ -202,8 +202,8 @@ Current quality-of-life candidates:
   isolated online/offline object reuse, and filesystem development overlays
   with defined precedence and reload invalidation.
 - **CLI tooling follow-ups.** Replace the stale public CLI reference with the
-  current command and launcher surfaces, and provide a useful DREAM-native
-  remsh client story for single-binary deployments.
+  current command and launcher surfaces, and verify IEx's separate `--remsh`
+  startup path with a real PTY differential.
 - **Callback hibernation action.** Add the OTP `hibernate` action to
   `erly-genserver-core`, then expose it through DREAM's native service replies;
   `hibernate_after` already covers idle hibernation.
@@ -782,7 +782,6 @@ is a fix-now bug under the standing parity bar, never a CONTINGENT entry.
 - **[Network]** `gen_sctp:*` -- CONTINGENT parity-match: the mise-pinned OTP 29 itself returns `{error,eprotonosupport}` for `gen_sctp:open()` (no SCTP in the build/kernel), so DREAM matching `notsup` IS parity, not a surprise. Ensure DREAM returns the SAME error shape (`{error,eprotonosupport}`). Becomes a fix-now parity item only if the reference OTP ever ships SCTP.
 - **[Atom]** Atom GC -- CONTINGENT (trigger: long-running adversarial input; default `+t 1048576` is real + breachable).
 - **[Resilience]** Adversarial bytecode hardening (single-tenant resilience) -- CONTINGENT (trigger: production loading bytecode from non-trusted sources). Multi-tenant isolation is out; basic resilience against a misbehaving `.beam` is not (`resilience.md`).
-- **[Dist]** DREAM-as-remsh-client (`dream erl -remsh n@host`) -- CONTINGENT verification gap. The local `user_drv`/`prim_tty`/`group` stack now exists and the CLI passes `-remsh` through, but only OTP-client-to-DREAM-target has an end-to-end PTY test. Add a DREAM-client PTY differential before claiming support or identifying a remaining integration defect.
 - **[GUI]** wxErlang GUI bindings -- CONTINGENT on a product consumer and a deliberate wx binding/runtime integration design. They are not implemented today. This is a missing frontend capability, not a VM constraint; Rust applications may compose a separate GUI without wxErlang.
 
 # NORTHSTAR -- erly-NodeSubstrate convergence (1.x / 2.0)

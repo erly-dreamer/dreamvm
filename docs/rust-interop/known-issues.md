@@ -130,12 +130,12 @@ Evidence: `resume_completed_traps` and `poll_fiber_trap` in
 `dreamvm-sched`. Owner: experimental fiber runtime in the
 [interop backlog](../process/backlog.md#1-the-interop-buildout).
 
-### DREAM-as-remsh-client is not verified
+### IEx remote-shell startup is not verified
 
-The CLI forwards `-remsh`, and OTP-client-to-DREAM-target behavior is covered.
-There is no DREAM-client PTY differential, so client support must not be claimed
-until that test exists. This is a verification gap, not evidence of a runtime
-defect.
+`dream erl -remsh` is covered in both client and target roles. IEx uses a
+different startup path: its `-user elixir` process asks `iex:shell/0` for the
+remote shell specification. There is no DREAM-client PTY differential for that
+path yet, so `dream iex --remsh` remains unclaimed.
 
-Owner: the existing [contingent distribution backlog
-entry](../process/backlog.md#contingent--fix-on-trigger-narrowed-non-surprises-only).
+Owner: CLI interactive tooling in the
+[interop backlog](../process/backlog.md#1-the-interop-buildout).

@@ -118,7 +118,7 @@ fn namespaced_help(tool: CompatTool, invocation: &str) -> String {
             compatibility_help(tool, invocation)
         ),
         CompatTool::Iex => format!(
-            "{}\n\nDREAM note: --pipe-to is not yet supported, and DREAM's --remsh client role is not yet verified.",
+            "{}\n\nDREAM note: --pipe-to is not yet supported. `dream erl -remsh` is covered, but IEx's separate --remsh startup path is not yet verified.",
             compatibility_help(tool, invocation)
         ),
         CompatTool::Erl => format!("Usage: {invocation}{ERL_HELP}"),

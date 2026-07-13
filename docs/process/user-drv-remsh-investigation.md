@@ -38,19 +38,32 @@ recall with the pinned OTP `erl` client connected to a DREAM node.
 
 ## DREAM as a remsh client
 
-`dream erl -remsh node@host` is not currently claimed as supported. The CLI
-passes the remsh argument through, and the local `user_drv`/`prim_tty`/`group`
-stack that an earlier investigation considered missing now exists. However, the
-repository has no end-to-end PTY differential test with DREAM in the client
-role. This is a verification and possible integration gap, not an architectural
-impossibility. The backlog owns the test needed to decide its actual status.
+DREAM can also be the client:
+
+```text
+dream erl -name client@host -setcookie COOKIE -remsh node@host
+```
+
+The client boots `user_drv` without a shell, brings up native distribution,
+then starts the remote shell concurrently with the distribution loop. This
+ordering matters because `net_kernel:connect_node/1` cannot complete while the
+synchronous boot executor owns the scheduler. DREAM advertises
+`DFLAG_UNICODE_IO`, so the OTP target keeps modern encoded I/O requests instead
+of downgrading them to pre-R16 tuple shapes.
+
+The real-PTY differential runs both OTP and DREAM clients against the same
+pinned OTP target. It requires the target prompt, verifies `node()` runs on the
+target, evaluates an expression, and recalls it from shell history.
+
+This support statement is for the Erlang shell. IEx uses its own `-user elixir`
+startup path and still needs a separate PTY differential.
 
 ## Relevant implementation
 
 - `crates/dreamvm-bif-erlang/src/prim_tty.rs` implements the terminal NIFs.
 - `crates/dreamvm-sched/sources/dreamvm_user_io.erl` implements no-TTY user I/O.
 - `crates/dreamvm-interp/src/lib.rs` selects the configured user-I/O path.
-- `crates/dreamvm-cli/tests/dream_remsh_target_pty.rs` proves target-side remsh.
+- `crates/dreamvm-cli/tests/dream_remsh_target_pty.rs` proves both remsh roles.
 - `crates/dreamvm-cli/tests/dream_erl_lineedit_diff.rs` and the IEx PTY tests
   prove the local interactive stack.
 

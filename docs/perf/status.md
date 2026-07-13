@@ -159,10 +159,9 @@ coverage BIFs (-> OTP badarg), error_handler module-not-found, backtrace_depth=0
 1. This batch's validation green (full workspace + `just acceptance`).
 2. Re-run the perf meter on the final cut binary; refresh the tables below.
 3. Tag.
-(#5 rpc/erpc GL leg is already satisfied on main -- a newer, more-correct committed
-differential test `rpc_io_redirection_diff.rs` [3-probe GL identity] + the companion
-`remote_group_leader_io_sync_diff.rs`; only the separate `-remsh` pty leg remains,
-deferred.)
+(#5 rpc/erpc GL and remote-shell legs are satisfied by
+`rpc_io_redirection_diff.rs`, `remote_group_leader_io_sync_diff.rs`, and the
+two-role real-PTY differential in `dream_remsh_target_pty.rs`.)
 No category-1 surprise remains.
 
 ---

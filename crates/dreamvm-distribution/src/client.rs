@@ -77,13 +77,18 @@ use crate::transport::DistTransport;
 /// `DFLAG_FRAGMENTS` (send-side fragmentation of
 /// payloads exceeding 64 KiB into `DIST_FRAG_HEADER`/`DIST_FRAG_CONT` frames
 /// and inbound reassembly), and `DFLAG_ALTACT_SIG` (the OTP-28+ unified signal
-/// op 37 that replaces `ALIAS_SEND` for alias-targeted and priority signals)
-/// because they are negotiated automatically by `erly-erldist`.  Without
+/// op 37 that replaces `ALIAS_SEND` for alias-targeted and priority signals),
+/// and `DFLAG_UNICODE_IO` (modern I/O requests retain their explicit encoding).
+/// `erly-erldist` negotiates these advertised capabilities with the peer. Without
 /// `DFLAG_FRAGMENTS`, large Phoenix Presence state replication payloads that
 /// exceed 64 KiB are silently dropped: OTP will not send fragments to a peer
 /// that did not advertise the flag, and DREAM will not fragment its own outbound
 /// sends.  Without `DFLAG_ALTACT_SIG`, an OTP-28+ peer continues to use the
 /// legacy `ALIAS_SEND` (op 33) for `gen_server:call` replies.
+/// Without `DFLAG_UNICODE_IO`, OTP strips the encoding element from remote
+/// `get_line` / `get_until` requests for pre-R16 compatibility. DREAM ships
+/// the current OTP group server, which expects the encoded form; a remote shell
+/// consequently crashes before its first prompt if the flag is absent.
 ///
 /// `published` controls whether `DFLAG_PUBLISHED` is advertised. A published
 /// node is a *visible* node (`erl -name` / `-sname`); a node that omits it is
@@ -163,6 +168,7 @@ pub(crate) fn default_dflags(published: bool) -> DFlags {
         | DFlag::UnlinkId.bits()
         | DFlag::SendSender.bits()
         | DFlag::BigSeqTraceLabels.bits() // allow non-small seq_trace labels on the wire
+        | DFlag::UnicodeIo.bits() // preserve modern encoded remote I/O requests
         | DFlag::Alias.bits() // DOP_ALIAS_SEND (op 33): cross-node alias delivery (v0.6)
         | DFlag::Spawn.bits() // enable DOP_SPAWN_REQUEST / DOP_SPAWN_REPLY (v0.6)
         | DFlag::DistMonitor.bits() // DOP_MONITOR_P / DOP_MONITOR_P_EXIT: cross-node pid monitor (v0.6)
@@ -2275,6 +2281,19 @@ mod tests {
             flags.contains(DFlag::BigCreation),
             "DFLAG_BIG_CREATION is mandatory (OTP 25 set)"
         );
+    }
+
+    /// DREAM's OTP-29 I/O servers implement the modern encoded request
+    /// protocol. Peers must not downgrade remote-shell requests to the legacy
+    /// tuple shape by treating DREAM as a pre-R16 node.
+    #[test]
+    fn default_dflags_includes_unicode_io() {
+        for published in [false, true] {
+            assert!(
+                default_dflags(published).contains(DFlag::UnicodeIo),
+                "DFLAG_UNICODE_IO must be advertised in hidden and published modes"
+            );
+        }
     }
 
     /// The hidden default never advertises `DFLAG_PUBLISHED`; passing

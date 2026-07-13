@@ -1,9 +1,9 @@
-//! Real-PTY end-to-end test for DREAM as an `erl -remsh` target.
+//! Real-PTY end-to-end tests for both DREAM `erl -remsh` roles.
 //!
 //! A pinned OTP `erl` client connects to a named DREAM node and drives the
 //! remote shell through a real pseudoterminal. The test covers prompt startup,
-//! evaluation, and history recall. DREAM as the connecting client needs its own
-//! PTY differential and is not claimed here.
+//! evaluation, and history recall. A second test connects both OTP's `erl` and
+//! DREAM's `erl` to the same OTP target and compares the observed behavior.
 //!
 //! Both nodes use a dedicated `epmd` port. DREAM runs as a named `-noshell`
 //! target; the OTP client runs `erl -remsh` under the PTY driver.
@@ -148,6 +148,7 @@ fn epmd_names(epmd: &Path, port: u16) -> String {
 const PTY_DRIVER: &str = r#"
 import os, sys, pty, select, time, errno, re
 CMD = sys.argv[1:]
+EXPECTED_NODE = os.environ["REM_SH_EXPECTED_NODE"].encode()
 HARD_CAP = 55.0
 start = time.time()
 pid, fd = pty.fork()
@@ -170,17 +171,24 @@ def drain(t):
 def kill_child():
     try: os.kill(pid, 9)
     except OSError: pass
-# Wait for the REMOTE shell prompt: `(<node>)1>`.
+# Wait for the REMOTE shell prompt: `(<expected-node>)1>`. Requiring the target
+# name prevents a healthy local shell from masquerading as a remsh success.
 buf = b""; dl = start + 40
-while b")1>" not in buf:
+prompt = b"(" + EXPECTED_NODE + b")1>"
+while prompt not in buf:
     if time.time() > dl or time.time() - start > HARD_CAP:
-        sys.stdout.write("PROMPT_OK=0\n"); kill_child(); sys.exit(0)
+        sys.stdout.write("PROMPT_OK=0\n")
+        sys.stdout.write("TRANSCRIPT_HEX=%s\n" % buf[-16384:].hex())
+        kill_child(); sys.exit(0)
     buf += drain(1.0)
 sys.stdout.write("PROMPT_OK=1\n")
-# 1) Eval on the remote node.
+# 1) Prove evaluation is on the remote node, not the client's local shell.
+os.write(fd, b"node().\r"); time.sleep(0.4); node_eval = drain(2.0)
+sys.stdout.write("NODE_OK=%d\n" % (1 if EXPECTED_NODE in node_eval else 0))
+# 2) Eval on the remote node.
 os.write(fd, b"1+2.\r"); time.sleep(0.4); ev = drain(2.0)
 sys.stdout.write("EVAL_OK=%d\n" % (1 if b"3" in ev else 0))
-# 2) History recall: up-arrow recalls the `1+2.` line, Enter re-evaluates it.
+# 3) History recall: up-arrow recalls the `1+2.` line, Enter re-evaluates it.
 os.write(fd, b"\x1b[A"); time.sleep(0.4); recall = drain(1.5)
 os.write(fd, b"\r"); time.sleep(0.4); reeval = drain(1.5)
 sys.stdout.write("HIST_OK=%d\n" % (1 if (b"1+2." in recall and b"3" in reeval) else 0))
@@ -188,8 +196,8 @@ kill_child()
 "#;
 
 /// DREAM-as-remsh-target, end to end over a real PTY: an OTP `erl -remsh` client
-/// gets a working interactive shell running ON the DREAM node -- eval, history,
-/// and tab completion all behave.
+/// gets a working interactive shell running on the DREAM node, including
+/// evaluation and history recall.
 #[test]
 fn otp_remsh_into_dream_target_drives_an_interactive_shell() {
     let (Some(_root), Some(erl), Some(epmd), Some(py)) =
@@ -280,6 +288,7 @@ fn otp_remsh_into_dream_target_drives_an_interactive_shell() {
         .arg(&target_node)
         .env("PATH", pinned_path())
         .env("ERL_EPMD_PORT", epmd_port.to_string())
+        .env("REM_SH_EXPECTED_NODE", &target_node)
         .env("RUST_LOG", "off")
         .output()
         .expect("spawn remsh pty driver");
@@ -295,6 +304,11 @@ fn otp_remsh_into_dream_target_drives_an_interactive_shell() {
          answer a number, not {{error, unsupported}}); driver stdout:\n{stdout}"
     );
     assert_eq!(
+        line_value(&stdout, "NODE_OK").as_deref(),
+        Some("1"),
+        "the remsh prompt did not evaluate on {target_node}; stdout:\n{stdout}"
+    );
+    assert_eq!(
         line_value(&stdout, "EVAL_OK").as_deref(),
         Some("1"),
         "an eval (`1+2.`) on the remsh'd DREAM shell must return 3; stdout:\n{stdout}"
@@ -303,6 +317,145 @@ fn otp_remsh_into_dream_target_drives_an_interactive_shell() {
         line_value(&stdout, "HIST_OK").as_deref(),
         Some("1"),
         "up-arrow must recall the prior line and re-evaluate it on the remsh'd shell; \
-         stdout:\n{stdout}"
+        stdout:\n{stdout}"
+    );
+}
+
+fn shell_result(stdout: &str) -> [Option<String>; 4] {
+    [
+        line_value(stdout, "PROMPT_OK"),
+        line_value(stdout, "NODE_OK"),
+        line_value(stdout, "EVAL_OK"),
+        line_value(stdout, "HIST_OK"),
+    ]
+}
+
+/// DREAM as the connecting `erl -remsh` client, compared with OTP's client
+/// against the same pinned OTP target over real PTYs.
+#[test]
+fn dream_remsh_client_matches_otp_against_an_otp_target() {
+    let (Some(erl), Some(epmd), Some(py)) = (otp_erl(), otp_epmd(), python3()) else {
+        eprintln!("skip: remsh client differential needs pinned OTP 29.0.1 + python3");
+        return;
+    };
+    if !have_ptmx() {
+        eprintln!("skip: remsh client differential needs /dev/ptmx");
+        return;
+    }
+
+    let dir = tempdir();
+    let epmd_port = free_port();
+    let cookie = "dream_remsh_client_probe_cookie";
+    let unique = std::process::id();
+    let target_node = format!("otp_remsh_t{unique}@127.0.0.1");
+    let otp_client_node = format!("otp_remsh_c{unique}@127.0.0.1");
+    let dream_client_node = format!("dream_remsh_c{unique}@127.0.0.1");
+
+    let _epmd_guard = ChildGuard(Some(
+        Command::new(&epmd)
+            .arg("-port")
+            .arg(epmd_port.to_string())
+            .env("ERL_EPMD_PORT", epmd_port.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn epmd"),
+    ));
+    std::thread::sleep(Duration::from_millis(300));
+
+    let _target_guard = ChildGuard(Some(
+        Command::new(&erl)
+            .arg("-name")
+            .arg(&target_node)
+            .arg("-setcookie")
+            .arg(cookie)
+            .arg("-noshell")
+            .env("PATH", pinned_path())
+            .env("ERL_EPMD_PORT", epmd_port.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn OTP target node"),
+    ));
+
+    let short_name = target_node.split('@').next().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !epmd_names(&epmd, epmd_port).contains(short_name) {
+        assert!(
+            Instant::now() < deadline,
+            "OTP target {target_node} never registered with epmd"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let driver = dir.join("remsh_client_driver.py");
+    let mut file = std::fs::File::create(&driver).expect("write PTY driver");
+    file.write_all(PTY_DRIVER.as_bytes())
+        .expect("write PTY driver body");
+    drop(file);
+
+    let run_client = |argv: &[&str]| {
+        let out = Command::new("timeout")
+            .arg("90")
+            .arg(&py)
+            .arg(&driver)
+            .args(argv)
+            .env("PATH", pinned_path())
+            .env("ERL_EPMD_PORT", epmd_port.to_string())
+            .env("REM_SH_EXPECTED_NODE", &target_node)
+            .env("DREAM_SCHEDULERS", "1")
+            .env("RUST_LOG", "off")
+            .output()
+            .expect("run remsh client under PTY");
+        assert!(
+            out.status.success(),
+            "PTY driver failed: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    let erl_string = erl.to_string_lossy();
+    let otp_stdout = run_client(&[
+        erl_string.as_ref(),
+        "-name",
+        &otp_client_node,
+        "-setcookie",
+        cookie,
+        "-remsh",
+        &target_node,
+    ]);
+
+    let dream = dream_bin();
+    let dream_string = dream.to_string_lossy();
+    let dream_stdout = run_client(&[
+        dream_string.as_ref(),
+        "erl",
+        "-name",
+        &dream_client_node,
+        "-setcookie",
+        cookie,
+        "-remsh",
+        &target_node,
+    ]);
+
+    let otp_result = shell_result(&otp_stdout);
+    let dream_result = shell_result(&dream_stdout);
+    assert_eq!(
+        otp_result,
+        [
+            Some("1".to_owned()),
+            Some("1".to_owned()),
+            Some("1".to_owned()),
+            Some("1".to_owned())
+        ],
+        "OTP remsh reference failed:\n{otp_stdout}"
+    );
+    assert_eq!(
+        dream_result, otp_result,
+        "DREAM remsh client differs from OTP\nOTP:\n{otp_stdout}\nDREAM:\n{dream_stdout}"
     );
 }

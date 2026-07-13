@@ -30,9 +30,10 @@
 %%   handle_call({is_auth, _Node}, From, State) ->
 %%       async_reply({reply, yes, State}, From);
 %%
-%% This shim registers under the name `net_kernel` and handles exactly that
-%% message, returning `yes`.  All other calls return `{error, unsupported}`;
-%% all other messages are discarded.  The shim is started as a `KernelProcess`
+%% This shim registers under the name `net_kernel` and handles that query plus
+%% the connection and state calls DREAM's native distribution path needs. Other
+%% calls return `{error, unsupported}`; other messages are discarded. The shim
+%% is started as a `KernelProcess`
 %% by the daemon boot path when the node has a name (i.e. runs distributed),
 %% immediately before the dist listener binds, so incoming `is_auth` queries
 %% can be answered as soon as the first peer dials.
@@ -106,6 +107,15 @@ handle_call({connect, _Type, Node}, _From, State) when is_atom(Node) ->
 %% OTP reference: `net_kernel.erl:1256` handle_call(ticktime, ...) -> T (ms).
 handle_call(ticktime, _From, State) ->
     {reply, 60000, State};
+%% `user_drv:init_remote_shell/3` aligns the client's tick time with the remote
+%% node before it starts the shell group. The default-to-default request is a
+%% no-op, exactly as OTP's net_kernel reply for an unchanged tick time.
+%%
+%% DREAM's native transport currently uses the OTP default (60 seconds), so a
+%% request for another value stays explicitly unsupported rather than claiming
+%% to reconfigure a transport that did not change.
+handle_call({new_ticktime, 60000, _TransitionPeriod}, _From, State) ->
+    {reply, unchanged, State};
 %% `net_kernel:get_state()` (OTP `lib/kernel/src/net_kernel.erl:1322`) reports
 %% the node's static/dynamic naming state as a map.  DREAM nodes are statically
 %% named (the dynamic-node-name path is not a target), so `started` /
