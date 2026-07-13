@@ -104,7 +104,7 @@ supervised-counter: _guard-cargo-target
     cargo xtask check-supervised-counter
 
 # Strict launcher differential. Unlike the embedded-runtime tests, this needs
-# the pinned OTP and Elixir development tools installed through mise.
+# the pinned OTP, Elixir, and Gleam development tools installed through mise.
 compat-cli: _guard-cargo-target
     cargo test -p dreamvm-cli --test integration compatibility_launchers_match_the_pinned_tools -- --ignored --nocapture --test-threads=1
 

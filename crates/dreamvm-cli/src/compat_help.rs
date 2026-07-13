@@ -2,12 +2,11 @@
 // SPDX-FileCopyrightText: 2012 Plataformatec
 // SPDX-License-Identifier: Apache-2.0
 //
-// The Elixir launcher help below is adapted from Elixir 1.20.0-rc.6. The OTP
-// option descriptions mirror OTP 29.0.1. DREAM-specific notes and invocation
-// names are modifications. See licenses/elixir/LICENSE and
-// licenses/otp/LICENSE.txt. Keeping this small launcher layer in Rust lets a
-// minimal DREAM binary explain itself without finding a language tool on PATH
-// or booting the VM.
+// The option inventories below follow Elixir 1.20.0-rc.6 and OTP 29.0.1. The
+// descriptions are DREAM's and call out its support boundaries. See
+// licenses/elixir/LICENSE and licenses/otp/LICENSE.txt. Keeping this small
+// launcher layer in Rust lets a minimal DREAM binary explain itself without
+// finding a language tool on PATH or booting the VM.
 
 use std::process::ExitCode;
 
@@ -96,31 +95,24 @@ fn wants_help(tool: CompatTool, args: &[String]) -> bool {
 
 fn compatibility_help(tool: CompatTool, invocation: &str) -> String {
     match tool {
-        CompatTool::Elixir => format!("Usage: {invocation}{ELIXIR_HELP}"),
-        CompatTool::Elixirc => format!("Usage: {invocation}{ELIXIRC_HELP}"),
-        CompatTool::Iex => {
-            let other_options = if invocation == "iex" {
-                "It accepts all other options listed by \"elixir --help\".".to_owned()
-            } else {
-                let cli = invocation.strip_suffix(" iex").unwrap_or("dreamvm");
-                format!("It accepts all other options listed by \"{cli} elixir --help\".")
-            };
-            format!("Usage: {invocation}{IEX_HELP_PREFIX}\n{other_options}")
-        }
+        CompatTool::Elixir => format!(
+            "Usage: {invocation} [options] [.exs file] [data]\n\n{ELIXIR_SHARED_HELP}\n\n{ELIXIR_LIMITATIONS}"
+        ),
+        CompatTool::Elixirc => format!(
+            "Usage: {invocation} [elixir switches] [compiler switches] [.ex files]\n\n{ELIXIRC_HELP}\n\nElixir switches:\n{ELIXIR_SHARED_HELP}\n\n{ELIXIR_LIMITATIONS}"
+        ),
+        CompatTool::Iex => format!(
+            "Usage: {invocation} [options] [.exs file] [data]\n\n{IEX_HELP}\n\nElixir switches:\n{ELIXIR_SHARED_HELP}\n\n{IEX_LIMITATIONS}"
+        ),
         _ => unreachable!("basename help is intercepted only for Elixir launchers"),
     }
 }
 
 fn namespaced_help(tool: CompatTool, invocation: &str) -> String {
     match tool {
-        CompatTool::Elixir | CompatTool::Elixirc => format!(
-            "{}\n\nDREAM note: the release-only --pipe-to option is not yet supported.",
+        CompatTool::Elixir | CompatTool::Elixirc | CompatTool::Iex => {
             compatibility_help(tool, invocation)
-        ),
-        CompatTool::Iex => format!(
-            "{}\n\nDREAM note: --pipe-to is not yet supported. `dream erl -remsh` is covered, but IEx's separate --remsh startup path is not yet verified.",
-            compatibility_help(tool, invocation)
-        ),
+        }
         CompatTool::Erl => format!("Usage: {invocation}{ERL_HELP}"),
         CompatTool::Erlc => format!("Usage: {invocation}{ERLC_HELP}"),
         CompatTool::Escript => format!("Usage: {invocation}{ESCRIPT_HELP}"),
@@ -179,6 +171,10 @@ use the usual Erlang spelling, including:
   -run MOD FUN [ARGS...]       Call an exported Erlang function during boot
   -noshell, -noinput           Disable the interactive shell or standard input
 
+Recognized OTP launcher modes that DREAM does not provide yet fail with status
+2 instead of being ignored. These include -env, -configfd, -emu_type,
+-emu_flavor, -epmd, -start_epmd, -make, -compile, -man, and -master.
+
 The compatibility basename `erl` keeps OTP's launcher rules; OTP itself does
 not define a standalone `erl --help` command."#;
 
@@ -186,19 +182,37 @@ const ERLC_HELP: &str = r#" [OPTIONS] FILE...
 
 Compiles Erlang source files with the compiler bundled in the DREAM runtime.
 
-  -b TYPE                 Select the output type (normally beam)
-  -DNAME[=VALUE]          Define a preprocessor name
-  -I DIR                  Add an include directory
-  -o PATH                 Select the output directory or file
-  -pa DIR, -pz DIR        Add a compiler code path
-  -M, -MF, -MT, -MQ       Generate make dependencies
-  -MG, -MP, -MD, -MMD     Control generated dependency rules
-  -Werror, -W0, -WLEVEL   Configure warnings
-  -E, -P, -S              Emit expanded, preprocessed, or assembly listings
-  -enable-feature NAME    Enable an Erlang compiler feature
-  -disable-feature NAME   Disable an Erlang compiler feature
-  -list-features          List available compiler features
-  +TERM                   Pass an Erlang term to the compiler
+  -b type                    Select the output type (normally beam)
+  -d                         Debug erlc itself
+  -Dname                     Define a preprocessor name
+  -Dname=value               Define a preprocessor value
+  -help                      Print compiler help
+  -I path                    Add an include directory
+  -M                         Generate make dependencies
+  -MF file                   Write dependencies to file
+  -MT target                 Set the dependency target
+  -MQ target                 Set and quote the dependency target
+  -MG                        Treat missing headers as generated
+  -MP                        Add phony dependency targets
+  -MD                        Generate dependencies as a side effect
+  -MMD                       Generate user-header dependencies as a side effect
+  -o name                    Select the output directory or file
+  -pa path                   Prepend a compiler code path
+  -pz path                   Append a compiler code path
+  -v                         Print verbose compiler output
+  -Werror                    Turn warnings into errors
+  -W0                        Disable warnings
+  -Wnumber                   Set the warning level
+  -Wall                      Enable all warnings
+  -W                         Enable the default warnings
+  -E                         Emit expanded source
+  -P                         Emit preprocessed source
+  -S                         Emit assembly
+  -enable-feature <feature>   Enable a compiler feature
+  -disable-feature <feature>  Disable a compiler feature
+  -list-features              List compiler features
+  -describe-feature <feature> Describe a compiler feature
+  +term                       Pass an Erlang term to the compiler
 
 The `erlc` compatibility basename follows OTP exactly: its help spelling is
 `erlc -help`, it writes to stderr, and it exits with status 1."#;
@@ -229,6 +243,30 @@ Runs Common Test suites. Common forms include:
   -repeat N, -duration TIME    Repeat or time-bound a run
   -refresh_logs [DIR]          Rebuild HTML indexes
   -shell                       Start Common Test interactively
+
+Additional selection and execution options:
+  -step [config|keep_inactive]  Pause between test cases
+  -userconfig MOD FILE...       Load configuration through MOD
+  -decrypt_key KEY              Decrypt configuration with KEY
+  -decrypt_file FILE            Read the decryption key from FILE
+  -logopts OPT...               Configure Common Test logging
+  -verbosity LEVEL              Set general or category verbosity
+  -silent_connections TYPE...   Suppress connection logging
+  -stylesheet FILE              Use a custom HTML stylesheet
+  -cover_stop BOOL              Stop cover after the run
+  -ct_hooks_order test|config   Select hook ordering
+  -abort_if_missing_suites      Fail when selected suites are missing
+  -multiply_timetraps N         Multiply test-case timetraps
+  -scale_timetraps              Scale timetraps automatically
+  -create_priv_dir MODE         Select private-directory creation
+  -basic_html                   Generate basic HTML
+  -no_esc_chars                 Disable HTML character escaping
+  -until TIME                   Repeat until TIME
+  -force_stop [skip_rest]       Stop when a duration expires
+  -exit_status ignore_config    Ignore configuration failures in the exit status
+  -allow_user_terms             Allow user terms in test specifications
+  -join_specs                   Combine test specifications
+  -help                         Print Common Test help
 
 The `ct_run` compatibility basename follows OTP's `ct_run -help` spelling.
 `ct_run --help` is not an alias."#;
@@ -302,7 +340,8 @@ Infers type specifications for Erlang source files.
 
   -r DIR...                 Search directories recursively
   --show                    Print all inferred specifications (default)
-  --show-exported           Print exported functions only
+  --show-exported, --show_exported
+                            Print exported functions only
   --annotate                Write annotated copies under typer_ann
   --annotate-inc-files      Include header files when annotating
   --annotate-in-place       Modify source files in place
@@ -325,103 +364,84 @@ Runs Mix from the Elixir libraries bundled in the DREAM runtime.
 Task names and options are forwarded unchanged to Mix. `--help` and
 `--version` may be used instead of a task."#;
 
-const ELIXIR_HELP: &str = r#" [options] [.exs file] [data]
+const ELIXIR_SHARED_HELP: &str = r#"General options:
+  -e "COMMAND"                 Evaluate an expression (repeatable)
+  -h, --help                   Print this help (standalone)
+  -r "FILE"                    Require files or patterns (repeatable)
+  -S SCRIPT                    Find SCRIPT on PATH and run it
+  -pr "FILE"                   Require files or patterns in parallel (repeatable)
+  -pa "PATH"                   Prepend a BEAM code path (repeatable)
+  -pz "PATH"                   Append a BEAM code path (repeatable)
+  -v, --version                Print VM and Elixir versions (standalone)
+  --color, --no-color          Enable or disable ANSI color
+  --erl "SWITCHES"             Pass switches to the Erlang-compatible runtime
+  --eval "COMMAND"             Evaluate an expression (repeatable)
+  --logger-otp-reports BOOL    Enable or disable OTP reports
+  --logger-sasl-reports BOOL   Enable or disable SASL reports
+  --no-halt                    Keep the VM running after evaluation
+  --short-version              Print only the Elixir version
 
-## General options
+Distribution options:
+  --cookie COOKIE              Set the distribution cookie
+  --hidden                     Start a hidden node
+  --name NAME                  Start a long-named node
+  --rpc-eval NODE "COMMAND"    Evaluate an expression on NODE (repeatable)
+  --sname NAME                 Start a short-named node
 
-  -e "COMMAND"                 Evaluates the given command (*)
-  -h, --help                   Prints this message (standalone)
-  -r "FILE"                    Requires the given files/patterns (*)
-  -S SCRIPT                    Finds and executes the given script in $PATH
-  -pr "FILE"                   Requires the given files/patterns in parallel (*)
-  -pa "PATH"                   Prepends the given path to Erlang code path (*)
-  -pz "PATH"                   Appends the given path to Erlang code path (*)
-  -v, --version                Prints Erlang/OTP and Elixir versions (standalone)
+Release options:
+  --boot "FILE"                Use FILE.boot
+  --boot-var VAR "VALUE"       Bind VAR while reading the boot script (repeatable)
+  --erl-config "FILE"          Load FILE.config
+  --pipe-to "PIPEDIR" "LOGDIR" Request detached pipe logging
+  --vm-args "FILE"             Read runtime arguments from FILE
 
-  --color, --no-color          Enables or disables ANSI coloring
-  --erl "SWITCHES"             Switches to be passed down to Erlang (*)
-  --eval "COMMAND"             Evaluates the given command, same as -e (*)
-  --logger-otp-reports BOOL    Enables or disables OTP reporting
-  --logger-sasl-reports BOOL   Enables or disables SASL reporting
-  --no-halt                    Does not halt the Erlang VM after execution
-  --short-version              Prints Elixir version (standalone)
+Arguments after the script or `--` are passed to the executed code.
+ELIXIR_ERL_OPTIONS supplies additional runtime switches."#;
 
-Options given after the .exs file or -- are passed down to the executed code.
-Options can be passed to the Erlang runtime using $ELIXIR_ERL_OPTIONS or --erl.
+const ELIXIR_LIMITATIONS: &str = r#"DREAM limitation:
+  The --pipe-to launcher mode is unavailable and exits with status 2. Use the
+  host service manager to supervise a detached single-binary application."#;
 
-## Distribution options
+const ELIXIRC_HELP: &str = r#"Compiler options:
+  -h, --help                Print this help
+  -o                        Write compiled files to this directory
+  -v, --version             Print the Elixir version (standalone)
+  --ignore-module-conflict  Allow a module to be defined more than once
+  --no-debug-info           Omit debug information
+  --no-docs                 Omit documentation chunks
+  --profile time            Report compilation time
+  --verbose                 Print each compiled file
+  --warnings-as-errors      Return a non-zero status when warnings occur
 
-The following options are related to node distribution.
+Arguments after `--` are passed to the compiled code.
+ERL_COMPILER_OPTIONS supplies additional Erlang compiler options."#;
 
-  --cookie COOKIE              Sets a cookie for this distributed node
-  --hidden                     Makes a hidden node
-  --name NAME                  Makes and assigns a name to the distributed node
-  --rpc-eval NODE "COMMAND"    Evaluates the given command on the given remote node (*)
-  --sname NAME                 Makes and assigns a short name to the distributed node
+const IEX_HELP: &str = r#"IEx options:
+  --dbg pry           Use IEx.pry/0 as the Kernel.dbg/2 backend
+  --dot-iex "FILE"    Load FILE instead of the normal startup files
+                      Defaults to .iex.exs or ~/.iex.exs when FILE is omitted
+  --remsh NAME        Connect to NAME with a remote shell"#;
 
---name and --sname may be set to undefined so one is automatically generated.
-
-## Release options
-
-The following options are generally used under releases.
-
-  --boot "FILE"                Uses the given FILE.boot to start the system
-  --boot-var VAR "VALUE"       Makes $VAR available as VALUE to FILE.boot (*)
-  --erl-config "FILE"          Loads configuration in FILE.config written in Erlang (*)
-  --pipe-to "PIPEDIR" "LOGDIR" Starts the Erlang VM as a named PIPEDIR and LOGDIR
-  --vm-args "FILE"             Passes the contents in file as arguments to the VM
-
---pipe-to starts Elixir detached from console (Unix-like only).
-It will attempt to create PIPEDIR and LOGDIR if they don't exist.
-See run_erl to learn more. To reattach, run: to_erl PIPEDIR.
-
-** Options marked with (*) can be given more than once.
-** Standalone options can't be combined with other options."#;
-
-const ELIXIRC_HELP: &str = r#" [elixir switches] [compiler switches] [.ex files]
-
-  -h, --help                Prints this message and exits
-  -o                        The directory to output compiled files
-  -v, --version             Prints Elixir version and exits (standalone)
-
-  --ignore-module-conflict  Does not emit warnings if a module was previously defined
-  --no-debug-info           Does not attach debug info to compiled modules
-  --no-docs                 Does not attach documentation to compiled modules
-  --profile time            Profile the time to compile modules
-  --verbose                 Prints compilation status
-  --warnings-as-errors      Treats warnings as errors and return non-zero exit status
-
-Options given after -- are passed down to the executed code.
-Options can be passed to the Erlang runtime using $ELIXIR_ERL_OPTIONS.
-Options can be passed to the Erlang compiler using $ERL_COMPILER_OPTIONS."#;
-
-const IEX_HELP_PREFIX: &str = r#" [options] [.exs file] [data]
-
-The following options are exclusive to IEx:
-
-  --dbg pry           Sets the backend for Kernel.dbg/2 to IEx.pry/0
-  --dot-iex "FILE"    Evaluates FILE, line by line, to set up IEx' environment.
-                      Defaults to evaluating .iex.exs or ~/.iex.exs, if any exists.
-                      If FILE is empty, then no file will be loaded.
-  --remsh NAME        Connects to a node using a remote shell.
-"#;
+const IEX_LIMITATIONS: &str = r#"DREAM limitations:
+  The IEx --remsh startup path is not yet covered by a PTY differential.
+  The --pipe-to launcher mode is unavailable and exits with status 2."#;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn copied_help_keeps_the_pinned_launcher_options() {
+    fn help_keeps_the_pinned_launcher_options() {
         for option in [
             "--rpc-eval",
             "--boot-var",
             "--logger-otp-reports",
             "--pipe-to",
         ] {
-            assert!(ELIXIR_HELP.contains(option), "missing {option}");
+            assert!(ELIXIR_SHARED_HELP.contains(option), "missing {option}");
         }
         assert!(ELIXIRC_HELP.contains("--warnings-as-errors"));
-        assert!(IEX_HELP_PREFIX.contains("--dot-iex"));
+        assert!(IEX_HELP.contains("--dot-iex"));
     }
 
     #[test]
@@ -443,7 +463,9 @@ mod tests {
 
     #[test]
     fn namespaced_elixir_help_can_state_dream_specific_limits() {
-        assert!(ELIXIR_HELP.contains("--pipe-to"));
-        assert!(IEX_HELP_PREFIX.contains("--remsh"));
+        assert!(ELIXIR_SHARED_HELP.contains("--pipe-to"));
+        assert!(ELIXIR_LIMITATIONS.contains("unavailable"));
+        assert!(IEX_HELP.contains("--remsh"));
+        assert!(IEX_LIMITATIONS.contains("not yet covered"));
     }
 }

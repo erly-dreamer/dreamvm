@@ -190,6 +190,132 @@ fn after_vm_banner(bytes: &[u8]) -> &[u8] {
         .expect("version output contains a VM banner followed by a blank line")
 }
 
+/// The stable part of launcher help: command shape plus option names and their
+/// documented value slots. Descriptive prose is deliberately excluded so a
+/// wording change upstream does not force DREAM to copy it.
+#[cfg(unix)]
+#[derive(Debug, Eq, PartialEq)]
+struct LauncherHelpModel {
+    usage_tail: String,
+    options: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+#[cfg(unix)]
+fn launcher_help_model(help: &str, command: &str) -> LauncherHelpModel {
+    let usage_prefix = format!("Usage: {command}");
+    let usage_tail = help
+        .lines()
+        .find_map(|line| line.strip_prefix(&usage_prefix))
+        .unwrap_or_else(|| panic!("help has no `{usage_prefix}` line:\n{help}"))
+        .to_owned();
+
+    let mut options = std::collections::BTreeMap::new();
+    for line in help.lines() {
+        let trimmed = line.trim_start();
+        if !trimmed.starts_with('-') && !trimmed.starts_with('+') {
+            continue;
+        }
+        let owned_signature;
+        let signature = if let Some(signature_end) = first_double_space(trimmed) {
+            &trimmed[..signature_end]
+        } else {
+            // Some OTP help wraps the description onto the next line. Keep the
+            // option and an angle-bracketed value slot, but do not mistake a
+            // same-line verb such as `-list-features list ...` for an argument.
+            let mut words = trimmed.split_ascii_whitespace();
+            let name = words.next().expect("non-empty option row");
+            owned_signature = match words.next() {
+                Some(value) if value.starts_with('<') && value.ends_with('>') => {
+                    format!("{name} {value}")
+                }
+                _ if name == "-list-features" => name.to_owned(),
+                _ => continue,
+            };
+            &owned_signature
+        };
+        for spelling in signature.split(',') {
+            let mut words = spelling.split_ascii_whitespace();
+            let Some(name) = words.next() else {
+                continue;
+            };
+            let values = words
+                .map(|word| word.trim_matches('"').to_owned())
+                .collect::<Vec<_>>();
+            if let Some(previous) = options.insert(name.to_owned(), values.clone()) {
+                assert_eq!(
+                    previous, values,
+                    "help documents {name} with conflicting value slots"
+                );
+            }
+        }
+    }
+
+    LauncherHelpModel {
+        usage_tail,
+        options,
+    }
+}
+
+#[cfg(unix)]
+fn first_double_space(text: &str) -> Option<usize> {
+    text.as_bytes()
+        .windows(2)
+        .position(|window| window == b"  ")
+}
+
+#[cfg(unix)]
+fn merge_help_options(
+    models: &[&LauncherHelpModel],
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut merged = std::collections::BTreeMap::new();
+    for model in models {
+        for (name, values) in &model.options {
+            if let Some(previous) = merged.insert(name.clone(), values.clone()) {
+                assert_eq!(
+                    previous, *values,
+                    "upstream launchers disagree about {name}'s value slots"
+                );
+            }
+        }
+    }
+    merged
+}
+
+/// Extract option spellings from usage rows and option-definition rows. This
+/// handles tools such as Common Test and TypEr whose help is a command grammar
+/// rather than aligned option columns.
+#[cfg(unix)]
+fn launcher_flag_names(help: &str) -> std::collections::BTreeSet<String> {
+    let mut names = std::collections::BTreeSet::new();
+    for line in help.lines() {
+        let trimmed = line.trim_start();
+        if !trimmed.starts_with('-')
+            && !trimmed.starts_with("[-")
+            && !trimmed.starts_with("ct_run ")
+        {
+            continue;
+        }
+        for word in trimmed.split_ascii_whitespace() {
+            let word = word.trim_matches(|character: char| {
+                matches!(
+                    character,
+                    '[' | ']' | '(' | ')' | ',' | '|' | '*' | ':' | ';'
+                )
+            });
+            if !word.starts_with('-') || word == "-" || word == "--" {
+                continue;
+            }
+            let canonical = if word.starts_with("-D") && !word.starts_with("--") {
+                "-D"
+            } else {
+                word
+            };
+            names.insert(canonical.to_owned());
+        }
+    }
+    names
+}
+
 // ---------------------------------------------------------------------------
 // `run` subcommand: happy path
 // ---------------------------------------------------------------------------
@@ -662,10 +788,26 @@ fn namespaced_elixir_help_is_self_contained() {
         .stdout(predicate::str::contains("Usage: dreamvm elixir [options]"))
         .stdout(predicate::str::contains("--rpc-eval NODE"))
         .stdout(predicate::str::contains(
-            "--pipe-to option is not yet supported",
+            "--pipe-to launcher mode is unavailable",
         ))
+        .stdout(predicate::str::contains("run_erl").not())
+        .stdout(predicate::str::contains("to_erl").not())
         .stdout(predicate::str::contains("-extra").not())
         .stdout(predicate::str::contains("ADR").not())
+        .stderr(predicate::str::is_empty());
+}
+
+#[test]
+fn namespaced_iex_help_includes_inherited_options_without_external_cross_references() {
+    dreamvm_cli()
+        .args(["iex", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("--dot-iex \"FILE\""))
+        .stdout(predicate::str::contains("--rpc-eval NODE"))
+        .stdout(predicate::str::contains("elixir --help").not())
+        .stdout(predicate::str::contains("run_erl").not())
+        .stdout(predicate::str::contains("to_erl").not())
         .stderr(predicate::str::is_empty());
 }
 
@@ -673,7 +815,7 @@ fn namespaced_elixir_help_is_self_contained() {
 fn namespaced_compatibility_help_explains_each_launcher_without_booting_the_vm() {
     for (tool, expected) in [
         ("erl", "usual Erlang spelling"),
-        ("erlc", "-enable-feature NAME"),
+        ("erlc", "-describe-feature <feature>"),
         ("escript", "does not have a standalone help"),
         ("ct_run", "-no_auto_compile"),
         ("dialyzer", "--build_plt"),
@@ -903,6 +1045,7 @@ fn namespaced_erl_version_identifies_dream_and_the_compatible_otp_release() {
 fn compatibility_launchers_match_the_pinned_tools() {
     let otp_root = mise_otp_root_dir().expect("mise-selected OTP install is required");
     let elixir_root = mise_elixir_root_dir().expect("mise-selected Elixir install is required");
+    let gleam_root = mise_gleam_root_dir().expect("mise-selected Gleam install is required");
     let symlinks = compat_path_symlink_dir();
     let path = path_with_prepended(symlinks.path());
 
@@ -950,31 +1093,6 @@ fn compatibility_launchers_match_the_pinned_tools() {
             tool: "typer",
             args: &["--help"],
             toolchain: Toolchain::Otp,
-        },
-        ExactCase {
-            tool: "elixir",
-            args: &[],
-            toolchain: Toolchain::Elixir,
-        },
-        ExactCase {
-            tool: "elixir",
-            args: &["--help"],
-            toolchain: Toolchain::Elixir,
-        },
-        ExactCase {
-            tool: "elixirc",
-            args: &[],
-            toolchain: Toolchain::Elixir,
-        },
-        ExactCase {
-            tool: "elixirc",
-            args: &["--help"],
-            toolchain: Toolchain::Elixir,
-        },
-        ExactCase {
-            tool: "iex",
-            args: &["--help"],
-            toolchain: Toolchain::Elixir,
         },
         ExactCase {
             tool: "mix",
@@ -1032,6 +1150,197 @@ fn compatibility_launchers_match_the_pinned_tools() {
         assert_eq!(actual.stdout, expected.stdout, "{tool} {args:?} stdout");
         assert_eq!(actual.stderr, expected.stderr, "{tool} {args:?} stderr");
     }
+
+    // Elixir's shell launchers own their help in wrapper scripts. DREAM keeps
+    // the same command shape, option names, value slots, stream, and status,
+    // but uses shorter descriptions and states its unsupported modes. This
+    // structural comparison avoids vendoring an upstream prose snapshot.
+    let upstream_elixir_help = std::process::Command::new(elixir_root.join("bin/elixir"))
+        .arg("--help")
+        .output()
+        .expect("run pinned elixir --help");
+    let upstream_elixir_text = String::from_utf8_lossy(&upstream_elixir_help.stderr);
+    let upstream_elixir_model = launcher_help_model(&upstream_elixir_text, "elixir");
+
+    struct StructuredHelpCase {
+        tool: &'static str,
+        args: &'static [&'static str],
+        inherits_elixir_options: bool,
+    }
+    let structured_help_cases = [
+        StructuredHelpCase {
+            tool: "elixir",
+            args: &[],
+            inherits_elixir_options: false,
+        },
+        StructuredHelpCase {
+            tool: "elixir",
+            args: &["-h"],
+            inherits_elixir_options: false,
+        },
+        StructuredHelpCase {
+            tool: "elixir",
+            args: &["--help"],
+            inherits_elixir_options: false,
+        },
+        StructuredHelpCase {
+            tool: "elixirc",
+            args: &[],
+            inherits_elixir_options: true,
+        },
+        StructuredHelpCase {
+            tool: "elixirc",
+            args: &["-h"],
+            inherits_elixir_options: true,
+        },
+        StructuredHelpCase {
+            tool: "elixirc",
+            args: &["--help"],
+            inherits_elixir_options: true,
+        },
+        StructuredHelpCase {
+            tool: "iex",
+            args: &["-h"],
+            inherits_elixir_options: true,
+        },
+        StructuredHelpCase {
+            tool: "iex",
+            args: &["--help"],
+            inherits_elixir_options: true,
+        },
+    ];
+    for case in structured_help_cases {
+        let tool = case.tool;
+        let args = case.args;
+        let upstream = elixir_root.join("bin").join(tool);
+        let expected = std::process::Command::new(&upstream)
+            .args(args)
+            .output()
+            .unwrap_or_else(|e| panic!("run {} {args:?}: {e}", upstream.display()));
+        let actual = dream_path_command(tool, &path)
+            .args(args)
+            .output()
+            .unwrap_or_else(|e| panic!("run DREAM {tool} {args:?}: {e}"));
+
+        assert_eq!(
+            actual.status.code(),
+            expected.status.code(),
+            "{tool} {args:?} help status"
+        );
+        assert_eq!(
+            actual.stdout.is_empty(),
+            expected.stdout.is_empty(),
+            "{tool} {args:?} help stdout placement"
+        );
+        assert_eq!(
+            actual.stderr.is_empty(),
+            expected.stderr.is_empty(),
+            "{tool} {args:?} help stderr placement"
+        );
+
+        let expected_body = if expected.stdout.is_empty() {
+            &expected.stderr
+        } else {
+            &expected.stdout
+        };
+        let actual_body = if actual.stdout.is_empty() {
+            &actual.stderr
+        } else {
+            &actual.stdout
+        };
+        let expected_text = String::from_utf8_lossy(expected_body);
+        let actual_text = String::from_utf8_lossy(actual_body);
+        let expected_model = launcher_help_model(&expected_text, tool);
+        let actual_model = launcher_help_model(&actual_text, tool);
+        let expected_options = if case.inherits_elixir_options {
+            merge_help_options(&[&expected_model, &upstream_elixir_model])
+        } else {
+            expected_model.options.clone()
+        };
+
+        assert_eq!(
+            actual_model.usage_tail, expected_model.usage_tail,
+            "{tool} {args:?} usage arguments"
+        );
+        assert_eq!(
+            actual_model.options, expected_options,
+            "{tool} {args:?} option names or value slots"
+        );
+        if tool == "iex" {
+            for default in [".iex.exs", "~/.iex.exs"] {
+                assert!(
+                    expected_text.contains(default) && actual_text.contains(default),
+                    "{tool} {args:?} must document the {default} startup default"
+                );
+            }
+        }
+    }
+
+    // Namespaced commands are DREAM documentation, not byte-for-byte launcher
+    // replicas. Their option inventories must still cover the pinned tools.
+    let upstream_erlc = std::process::Command::new(otp_root.join("bin/erlc"))
+        .arg("-help")
+        .output()
+        .expect("run pinned erlc -help");
+    let dream_erlc = std::process::Command::new(assert_cmd::cargo::cargo_bin("dreamvm"))
+        .args(["erlc", "--help"])
+        .output()
+        .expect("run namespaced erlc help");
+    let upstream_erlc_text = String::from_utf8_lossy(&upstream_erlc.stderr);
+    let dream_erlc_text = String::from_utf8_lossy(&dream_erlc.stdout);
+    assert_eq!(
+        launcher_help_model(&dream_erlc_text, "dreamvm erlc").options,
+        launcher_help_model(&upstream_erlc_text, "erlc").options,
+        "namespaced erlc option names or value slots"
+    );
+
+    for (tool, upstream_arg) in [("ct_run", "-help"), ("typer", "--help")] {
+        let expected = std::process::Command::new(otp_root.join("bin").join(tool))
+            .arg(upstream_arg)
+            .output()
+            .unwrap_or_else(|e| panic!("run pinned {tool} {upstream_arg}: {e}"));
+        let actual = std::process::Command::new(assert_cmd::cargo::cargo_bin("dreamvm"))
+            .args([tool, "--help"])
+            .output()
+            .unwrap_or_else(|e| panic!("run namespaced {tool} help: {e}"));
+        let expected_body = if expected.stdout.is_empty() {
+            &expected.stderr
+        } else {
+            &expected.stdout
+        };
+        let actual_body = if actual.stdout.is_empty() {
+            &actual.stderr
+        } else {
+            &actual.stdout
+        };
+        assert_eq!(
+            launcher_flag_names(&String::from_utf8_lossy(actual_body)),
+            launcher_flag_names(&String::from_utf8_lossy(expected_body)),
+            "namespaced {tool} flag inventory"
+        );
+    }
+
+    // Gleam is a build-time producer, not a runtime launcher. Lock the one
+    // command DREAM relies on to the selected Gleam release without claiming
+    // the rest of Gleam's CLI as DREAM commands.
+    let gleam_export = std::process::Command::new(gleam_root.join("gleam"))
+        .args(["export", "--help"])
+        .output()
+        .expect("run pinned gleam export --help");
+    assert!(gleam_export.status.success());
+    let gleam_export_help = String::from_utf8_lossy(&gleam_export.stdout);
+    assert!(
+        gleam_export_help.contains("erlang-shipment"),
+        "pinned Gleam no longer exposes erlang-shipment"
+    );
+    let dream_build = std::process::Command::new(assert_cmd::cargo::cargo_bin("dreamvm"))
+        .args(["build", "--help"])
+        .output()
+        .expect("run dreamvm build --help");
+    assert!(dream_build.status.success());
+    let dream_build_help = String::from_utf8_lossy(&dream_build.stdout);
+    assert!(dream_build_help.contains("gleam export erlang-shipment"));
+    assert!(dream_build_help.contains("need Mix, rebar3, or Gleam at runtime"));
 
     // The namespaced guide is deliberately shorter than OTP's prose, but its
     // option inventory must remain a subset of the pinned parser's public
@@ -1763,6 +2072,12 @@ fn mise_otp_root_dir() -> Option<std::path::PathBuf> {
 fn mise_elixir_root_dir() -> Option<std::path::PathBuf> {
     static ROOT: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
     ROOT.get_or_init(|| mise_tool_root("elixir")).clone()
+}
+
+/// Locate the Gleam install selected by this workspace's mise configuration.
+fn mise_gleam_root_dir() -> Option<std::path::PathBuf> {
+    static ROOT: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| mise_tool_root("gleam")).clone()
 }
 
 fn mise_tool_root(tool: &str) -> Option<std::path::PathBuf> {
