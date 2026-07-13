@@ -16,6 +16,9 @@ use dreamvm_sched::{RunResult, Scheduler};
 use crate::Node;
 use crate::process_tier::{DEFAULT_THREAD_CEILING, ThreadTierPool};
 
+/// Blocking-pool ceiling configured on DREAM-owned embedded runtimes.
+const OWNED_BLOCKING_POOL_SIZE: usize = 512;
+
 /// Default upper bound for an explicit embedded shutdown drain.
 pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -79,10 +82,12 @@ impl SchedulerRuntime {
         // onto it, and a spawned gen_server's drive task rides it.
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
+            .max_blocking_threads(OWNED_BLOCKING_POOL_SIZE)
             .enable_all()
             .build()
             .expect("scheduler tokio runtime builds");
         let handle = runtime.handle().clone();
+        scheduler.configure_blocking_pool_size(Some(OWNED_BLOCKING_POOL_SIZE));
         Self::spawn_inner(scheduler, handle, Some(runtime), thread_ceiling)
     }
 
@@ -97,6 +102,7 @@ impl SchedulerRuntime {
         handle: tokio::runtime::Handle,
         thread_ceiling: usize,
     ) -> Self {
+        scheduler.configure_blocking_pool_size(None);
         Self::spawn_inner(scheduler, handle, None, thread_ceiling)
     }
 

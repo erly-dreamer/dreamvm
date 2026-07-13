@@ -31,6 +31,15 @@ without `finish_loading/1` has no finalizer and retains its image until teardown
 Canonical reference minting remains process-wide identity infrastructure; only
 the mutable loader state is VM-owned.
 
+## Blocking-pool observability
+
+`dreamvm:blocking_pool_info/0` reads the current VM's typed blocking-pool
+accounting. `in_flight` counts DREAM offload closures submitted by that VM, even
+after they move to a Tokio worker with no scheduler context. `pool_size` is the
+configured ceiling when DREAM built the runtime, and `unknown` for a host-lent
+runtime whose cap was not supplied. Work submitted independently by an embedder
+to a shared runtime is outside the VM's count.
+
 ## Scope
 
 ### BIF list (v0.1)

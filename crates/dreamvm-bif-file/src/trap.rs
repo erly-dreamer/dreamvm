@@ -336,10 +336,16 @@ mod tests {
         dreamvm_resources::socket_delivery::current_or_fallback()
             .register_waker(Arc::new(move || observer.store(true, Ordering::SeqCst)));
 
+        let blocking_pool = Arc::new(
+            dreamvm_resources::blocking_pool::BlockingPoolAccounting::with_known_pool_size(4),
+        );
+        dreamvm_resources::blocking_pool::set_current(Arc::clone(&blocking_pool));
+        let observed_pool = Arc::clone(&blocking_pool);
+
         async_bif::set_current_pid(test_pid());
         let outcome = trap_io_cancellable(move |_token| {
             assert!(
-                dreamvm_resources::blocking_pool::blocking_pool_in_flight() >= 1,
+                observed_pool.in_flight() >= 1,
                 "the blocking closure must be counted while it owns a pool thread"
             );
             std::thread::sleep(Duration::from_millis(50));
@@ -364,6 +370,7 @@ mod tests {
         );
 
         async_bif::clear_current_pid();
+        dreamvm_resources::blocking_pool::clear_current();
     }
 
     /// Off a scheduler slot (`owning_pid_attribution()` is `None`) the op runs

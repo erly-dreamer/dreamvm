@@ -799,6 +799,20 @@ pub struct ResumeFrameSnapshot {
 }
 
 impl Scheduler {
+    /// Record the blocking-pool ceiling selected by this VM's runtime
+    /// composition root.
+    ///
+    /// A host-lent runtime supplies `None`; DREAM-owned runtimes supply the exact
+    /// configured cap. The accounting handle itself remains stable so an
+    /// already-installed native offload seam cannot retain stale state.
+    #[doc(hidden)]
+    pub fn configure_blocking_pool_size(&self, pool_size: Option<usize>) {
+        self.env
+            .vm_registries
+            .blocking_pool
+            .configure_pool_size(pool_size);
+    }
+
     /// Create a new scheduler with empty pool and empty process table.
     ///
     /// `atom_table` is wrapped in `Arc` and shared with the `ProcessTable`
@@ -5602,6 +5616,17 @@ mod tests {
         assert!(Arc::ptr_eq(
             &primary.vm_registries().prepared_code,
             &sibling.vm_registries().prepared_code,
+        ));
+    }
+
+    #[test]
+    fn sibling_schedulers_share_blocking_pool_accounting() {
+        let primary = make_scheduler_with_atom_table(AtomTable::default());
+        let sibling = primary.new_sibling(SchedulerId(2));
+
+        assert!(Arc::ptr_eq(
+            &primary.vm_registries().blocking_pool,
+            &sibling.vm_registries().blocking_pool,
         ));
     }
 

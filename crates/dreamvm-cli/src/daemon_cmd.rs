@@ -1450,10 +1450,9 @@ fn run_inner(
     // POPULATION through `RuntimeMetrics`, never its ceiling, and reporting a
     // population as a size is the plausible lie `08-observability.md` forbids
     // (it reads low on an idle node and climbs under load). Setting the ceiling
-    // deliberately and stamping the SAME value makes the answer real -- and the
-    // stamp cannot drift from the runtime, because both read this one binding.
+    // deliberately makes the answer real. `run_node` builds this VM's accounting
+    // from the same binding, so the reported cap cannot drift from the runtime.
     rt_builder.max_blocking_threads(BLOCKING_POOL_SIZE);
-    dreamvm_resources::blocking_pool::stamp_blocking_pool_size(BLOCKING_POOL_SIZE);
 
     let runtime = rt_builder
         .build()
@@ -2356,6 +2355,7 @@ async fn run_node(
     };
     let mut scheduler =
         Scheduler::with_node(atom_table, crate::build_bif_table(), config.node.as_deref());
+    scheduler.configure_blocking_pool_size(Some(BLOCKING_POOL_SIZE));
     if let Some(threshold) = dreamvm_logging::Threshold::from_atom_name(&config.logging.level) {
         scheduler
             .logging_backend()

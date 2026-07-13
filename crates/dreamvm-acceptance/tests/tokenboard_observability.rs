@@ -44,7 +44,7 @@
 //!     shows, so the honest answer is available -- just not per-pid).
 //!
 //! `pool_size` USED to be on that list and no longer is (v0.8 F2): the daemon now
-//! sets the blocking pool's ceiling deliberately and stamps the same value, so the
+//! sets the blocking pool's ceiling deliberately and records it on that VM, so the
 //! panel renders a real number. It is asserted here as one, because the honesty
 //! law cuts both ways -- a sentinel standing where the VM DOES have an answer is
 //! just as much a lie about what the VM knows.

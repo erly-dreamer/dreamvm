@@ -76,6 +76,7 @@ impl Drop for VmGlobalGuard {
         #[cfg(feature = "unsafe-jit")]
         dreamvm_interp::clear_fast_resume_probe();
         dreamvm_node_substrate::clear_current_native_callback_handle();
+        dreamvm_resources::blocking_pool::clear_current();
         async_bif::clear_current_vm_state();
         inet_async_inbox::clear_current_inbox();
         dreamvm_bif_inet::clear_current_udp_registry();
@@ -476,6 +477,9 @@ impl Scheduler {
     /// off-slot `None`.
     fn emit_exit_trace(&mut self, pid: &ErlPid, reason: Term) {
         dreamvm_bif_erlang::set_current_vm(Arc::clone(&self.env.vm_registries));
+        dreamvm_resources::blocking_pool::set_current(Arc::clone(
+            &self.env.vm_registries.blocking_pool,
+        ));
         maybe_emit_exit_trace(&mut self.table, pid, reason);
         dreamvm_bif_erlang::clear_current_vm();
     }

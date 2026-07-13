@@ -134,21 +134,15 @@ pub fn bif_dreamvm_build_info_0() -> Result<Term, Exception> {
 /// closures, so unrelated async traps do not inflate the count and cancellation
 /// releases the gauge only when the closure actually returns.
 ///
-/// `pool_size` is REAL on a DREAM daemon (v0.8 F2): the daemon boot sets the
-/// blocking pool's ceiling deliberately (`max_blocking_threads`) and stamps the
-/// same value into `dreamvm_resources::blocking_pool`, so the number reported
-/// here IS the runtime's ceiling and cannot drift from it. Together with
-/// `in_flight` it answers the question that was previously unanswerable -- how
-/// close is this node to saturating its offload pool -- because the denominator
-/// is no longer a shrug.
+/// `pool_size` is the configured ceiling when DREAM built the runtime and passed
+/// that exact value into this VM's accounting. Together with `in_flight`, it
+/// shows how close this VM's DREAM work is to saturating that runtime pool.
 ///
-/// It stays the `unknown` atom in a process that never stamped one: an embedding
-/// host that built its own tokio runtime, or a unit test. That is honest rather
-/// than a fallback guess -- tokio exposes the pool's momentary POPULATION
-/// (`RuntimeMetrics::num_blocking_threads`), never its ceiling, so a process that
-/// did not build the runtime genuinely cannot find out, and reporting a
-/// population as a size is the plausible lie `08-observability.md` forbids (it
-/// reads low on an idle node and climbs under load).
+/// It is `unknown` for an embedder-supplied or shared Tokio runtime unless the
+/// host explicitly supplied a trustworthy cap through the composition seam.
+/// Tokio exposes a momentary worker population, not the configured ceiling, so
+/// DREAM does not relabel that changing value as a cap. `in_flight` still counts
+/// only this VM's DREAM closures; unrelated host jobs are outside the gauge.
 ///
 /// Cost class: O(1). Additive DREAM-native surface; pure-BEAM code never calls it.
 ///
@@ -165,8 +159,9 @@ pub fn bif_dreamvm_blocking_pool_info_0(
     _caller: &Pid,
     _table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    let in_flight = dreamvm_resources::blocking_pool::blocking_pool_in_flight();
-    let pool_size = match dreamvm_resources::blocking_pool::blocking_pool_size() {
+    let accounting = &crate::vm_registries::current_or_fallback().blocking_pool;
+    let in_flight = accounting.in_flight();
+    let pool_size = match accounting.pool_size() {
         Some(n) => Term::int(n as i64),
         None => atom("unknown"),
     };
@@ -410,24 +405,15 @@ mod tests {
         }
     }
 
-    /// `blocking_pool_info/0` on a quiet pool reports zero active work. This
-    /// covers the BIF shape + delegation; `dreamvm-resources` proves the counter
-    /// rises and falls around a tracked closure.
-    ///
-    /// `pool_size` is `unknown` HERE, and that is the point of the assertion:
-    /// nextest isolates each test in its own process, and this one builds no
-    /// DREAM daemon runtime, so nothing stamped a pool ceiling. A process that
-    /// did not build the runtime cannot find out what tokio's ceiling is (tokio
-    /// exposes only the pool's momentary population), so the sentinel is the
-    /// honest answer rather than a fallback guess. The stamped path -- where the
-    /// daemon sets `max_blocking_threads` and reports that same number -- is
-    /// covered by `blocking_pool_size_is_reported_once_stamped` below.
+    /// A VM using a host-lent runtime reports an unknown ceiling rather than
+    /// guessing from Tokio's changing worker population.
     #[test]
-    fn blocking_pool_info_reports_zero_in_flight_and_unknown_pool_size_when_unstamped() {
+    fn blocking_pool_info_reports_unknown_for_an_unspecified_runtime_ceiling() {
         use dreamvm_atom_table::AtomTable;
         use dreamvm_process::SpawnOpts;
         use std::sync::Arc;
 
+        crate::set_current_vm(Arc::new(crate::VmRegistries::new()));
         let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
         let caller = Pid::new(table.spawn(SpawnOpts::default()));
 
@@ -441,8 +427,9 @@ mod tests {
         assert_eq!(
             map_get(&info, "pool_size"),
             atom("unknown"),
-            "no runtime was built in this process, so no ceiling was stamped"
+            "the VM composition supplied no trustworthy ceiling"
         );
+        crate::clear_current_vm();
     }
 
     #[test]
@@ -467,33 +454,53 @@ mod tests {
         );
     }
 
-    /// Once a composition root stamps the ceiling it configured, `pool_size` is
-    /// a real number -- no sentinel. This is what the daemon boot does (it hands
-    /// `max_blocking_threads` and the stamp the same binding, so they cannot
-    /// drift), and it is what lets an operator read `in_flight` against a
-    /// denominator instead of against a shrug.
-    ///
-    /// Its own test (nextest gives each one a fresh process) because the stamp is
-    /// a process-global `OnceLock`: the unstamped assertion above and this one
-    /// cannot share a process.
+    /// Two live VMs can alternate on one OS thread and one local pid without
+    /// sharing their runtime ceiling or active-work gauge.
     #[test]
-    fn blocking_pool_size_is_reported_once_stamped() {
+    fn blocking_pool_info_alternates_between_known_and_unknown_vms() {
         use dreamvm_atom_table::AtomTable;
         use dreamvm_process::SpawnOpts;
         use std::sync::Arc;
 
-        dreamvm_resources::blocking_pool::stamp_blocking_pool_size(512);
-
-        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
-        let caller = Pid::new(table.spawn(SpawnOpts::default()));
-
-        let info = bif_dreamvm_blocking_pool_info_0_inner(&caller, &mut table)
-            .expect("blocking_pool_info/0 never raises");
-        assert_eq!(
-            map_get(&info, "pool_size"),
-            Term::int(512),
-            "the stamped ceiling is reported verbatim, not re-derived"
+        let mut known = crate::VmRegistries::new();
+        known.blocking_pool = Arc::new(
+            dreamvm_resources::blocking_pool::BlockingPoolAccounting::with_known_pool_size(7),
         );
+        let known = Arc::new(known);
+        let unknown = Arc::new(crate::VmRegistries::new());
+        let unknown_accounting = Arc::clone(&unknown.blocking_pool);
+
+        let mut known_table = ProcessTable::new(Arc::new(AtomTable::default()));
+        let mut unknown_table = ProcessTable::new(Arc::new(AtomTable::default()));
+        let known_caller = Pid::new(known_table.spawn(SpawnOpts::default()));
+        let unknown_caller = Pid::new(unknown_table.spawn(SpawnOpts::default()));
+        assert_eq!(
+            known_caller, unknown_caller,
+            "fresh nonode VMs deliberately collide on their first local pid"
+        );
+
+        crate::set_current_vm(Arc::clone(&known));
+        let info = known.blocking_pool.run_tracked(|| {
+            bif_dreamvm_blocking_pool_info_0_inner(&known_caller, &mut known_table)
+                .expect("blocking_pool_info/0 never raises")
+        });
+        assert_eq!(map_get(&info, "pool_size"), Term::int(7));
+        assert_eq!(map_get(&info, "in_flight"), Term::int(1));
+
+        crate::set_current_vm(unknown);
+        let info = unknown_accounting.run_tracked(|| {
+            bif_dreamvm_blocking_pool_info_0_inner(&unknown_caller, &mut unknown_table)
+                .expect("blocking_pool_info/0 never raises")
+        });
+        assert_eq!(map_get(&info, "pool_size"), atom("unknown"));
+        assert_eq!(map_get(&info, "in_flight"), Term::int(1));
+
+        crate::set_current_vm(known);
+        let info = bif_dreamvm_blocking_pool_info_0_inner(&known_caller, &mut known_table)
+            .expect("blocking_pool_info/0 never raises");
+        assert_eq!(map_get(&info, "pool_size"), Term::int(7));
+        assert_eq!(map_get(&info, "in_flight"), Term::int(0));
+        crate::clear_current_vm();
     }
 
     // nextest isolates each test in its own process, so the build-info registry

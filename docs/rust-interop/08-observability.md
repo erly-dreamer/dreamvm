@@ -47,18 +47,13 @@ without crashing, without special-casing, and without being lied to.
 - **`dreamvm:blocking_pool_info/0`** -- in-flight dirty/offload count +
   pool size. Small, honest, and the one introspection surface the
   acceptance demo's cancellation beat actually depends on ("kill the
-  request, watch the pool free"). Unlike `rust_memory`, these counts
-  are REAL -- never sentineled; the demo beat depends on that.
-  `in_flight` counts DREAM closures currently running on blocking-pool threads;
-  async socket/TLS traps are not included. `pool_size` is
-  real because the daemon DECIDES the ceiling rather than inheriting
-  tokio's implicit default and stamps the same binding it hands
-  `max_blocking_threads` (v0.8 F2): tokio exposes only the pool's
-  momentary POPULATION, never its ceiling, so a process that did not
-  build the runtime cannot find out -- and reporting a population as a
-  size is precisely the plausible lie this document forbids (it reads low
-  on an idle node and climbs under load). An embedding host that built
-  its own runtime still answers `unknown`, honestly.
+  request, watch the pool free"). `in_flight` is a real per-VM count of
+  DREAM closures currently running on blocking-pool threads; async socket/TLS
+  waits and unrelated host jobs are not included. `pool_size` is real when
+  DREAM built the runtime and supplied the same value it configured through
+  `max_blocking_threads`. A host-lent or shared runtime answers `unknown` unless
+  its host supplied a trustworthy cap. Tokio exposes only the pool's momentary
+  population, never its ceiling, and DREAM does not relabel one as the other.
 
 ## The verb contract: costs, bounds, one API
 

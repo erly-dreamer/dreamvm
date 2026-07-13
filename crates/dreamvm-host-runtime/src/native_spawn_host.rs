@@ -240,6 +240,7 @@ macro_rules! register_native_fiber {
 pub struct SchedulerNativeSpawner {
     spawn_child: std::sync::mpsc::Sender<SpawnChildRequest>,
     runtime: Handle,
+    blocking_pool: Arc<dreamvm_resources::blocking_pool::BlockingPoolAccounting>,
 }
 
 impl SchedulerNativeSpawner {
@@ -268,6 +269,7 @@ impl NativeSpawner for SchedulerNativeSpawner {
         let name = name.unwrap_or_else(|| Atom::known(child.name));
         let factory = child.factory;
         let runtime = self.runtime.clone();
+        let blocking_pool = Arc::clone(&self.blocking_pool);
 
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
         let (out_tx, out_rx) = tokio::sync::oneshot::channel();
@@ -295,7 +297,7 @@ impl NativeSpawner for SchedulerNativeSpawner {
         // this blocking task is the only thing that waits, and it is NOT the
         // scheduler thread.
         self.runtime.spawn_blocking(move || {
-            dreamvm_resources::blocking_pool::run_tracked(move || {
+            blocking_pool.run_tracked(move || {
                 let reply = match reply_rx.recv() {
                     Ok(Ok(pid)) => Ok(pid),
                     Ok(Err(e)) => Err(e.to_string()),
@@ -327,6 +329,7 @@ pub fn install_native_spawner(sched: &mut Scheduler, runtime: &Handle) {
     let spawner = Arc::new(SchedulerNativeSpawner {
         spawn_child: sched.spawn_child_sender(),
         runtime: runtime.clone(),
+        blocking_pool: Arc::clone(&sched.vm_registries().blocking_pool),
     });
     sched
         .process_table_mut()

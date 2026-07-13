@@ -152,7 +152,10 @@ fn trap_io_sendfile(
     offset: u64,
     byte_count: u64,
 ) -> Result<NativeOutcome, Exception> {
-    dreamvm_bif_inet::trap_io(async move { do_sendfile(file, socket_fd, offset, byte_count).await })
+    let blocking_pool = dreamvm_resources::blocking_pool::current();
+    dreamvm_bif_inet::trap_io(async move {
+        do_sendfile(blocking_pool, file, socket_fd, offset, byte_count).await
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -163,6 +166,7 @@ fn trap_io_sendfile(
 ///
 /// Returns the `{ok, BytesSent}` or `{error, Reason}` Term.
 async fn do_sendfile(
+    blocking_pool: Option<Arc<dreamvm_resources::blocking_pool::BlockingPoolAccounting>>,
     file: std::fs::File,
     socket_fd: Arc<OwnedFd>,
     offset: u64,
@@ -171,7 +175,7 @@ async fn do_sendfile(
     // The actual I/O is blocking; run on the tokio blocking pool so we do not
     // stall the async runtime threads.
     let result = tokio::task::spawn_blocking(move || {
-        dreamvm_resources::blocking_pool::run_tracked(move || {
+        dreamvm_resources::blocking_pool::run_tracked(blocking_pool.as_deref(), move || {
             transfer_blocking(&file, &socket_fd, offset, byte_count)
         })
     })

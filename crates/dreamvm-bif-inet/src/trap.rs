@@ -264,8 +264,11 @@ where
     let wake = socket_delivery::waker();
     let slot: Arc<Mutex<Option<T>>> = Arc::new(Mutex::new(None));
     let store = Arc::clone(&slot);
+    let blocking_pool = dreamvm_resources::blocking_pool::current();
     let join_handle = handle.spawn_blocking(move || {
-        dreamvm_resources::blocking_pool::run_tracked(move || store_and_wake(&store, &wake, op()))
+        dreamvm_resources::blocking_pool::run_tracked(blocking_pool.as_deref(), move || {
+            store_and_wake(&store, &wake, op())
+        })
     });
     tracing::trace!(target: "dreamvm_resources::trap", "trap_blocking_armed");
     finish_slot_trap(

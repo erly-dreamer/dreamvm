@@ -121,7 +121,8 @@ pub(crate) fn copy(
 /// Reason}` term; the helper owns the slot, the completion wake, the off-slot
 /// `block_on` fallback, and the `{error, closed}` dead arm.
 fn trap_io_copy(src: File, dst: File, limit: u64) -> Result<NativeOutcome, Exception> {
-    dreamvm_bif_inet::trap_io(async move { do_copy(src, dst, limit).await })
+    let blocking_pool = dreamvm_resources::blocking_pool::current();
+    dreamvm_bif_inet::trap_io(async move { do_copy(blocking_pool, src, dst, limit).await })
 }
 
 // ---------------------------------------------------------------------------
@@ -129,9 +130,16 @@ fn trap_io_copy(src: File, dst: File, limit: u64) -> Result<NativeOutcome, Excep
 // ---------------------------------------------------------------------------
 
 /// Drive the actual copy on the tokio blocking pool.
-async fn do_copy(src: File, dst: File, limit: u64) -> Term {
+async fn do_copy(
+    blocking_pool: Option<std::sync::Arc<dreamvm_resources::blocking_pool::BlockingPoolAccounting>>,
+    src: File,
+    dst: File,
+    limit: u64,
+) -> Term {
     let result = tokio::task::spawn_blocking(move || {
-        dreamvm_resources::blocking_pool::run_tracked(move || transfer_blocking(&src, &dst, limit))
+        dreamvm_resources::blocking_pool::run_tracked(blocking_pool.as_deref(), move || {
+            transfer_blocking(&src, &dst, limit)
+        })
     })
     .await;
 

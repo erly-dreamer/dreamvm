@@ -215,6 +215,22 @@ intent-named `owning_pid_attribution`. Sans-IO: only `Arc`, `RwLock`, atomics,
 and thread-local storage. This module depends on `erly-symbols` for `Pid`; it
 does not depend on `dreamvm-error`.
 
+## `blocking_pool` -- per-VM offload accounting
+
+`BlockingPoolAccounting` owns one VM's configured blocking-pool ceiling and
+active DREAM offload count. Sibling schedulers share the same `Arc`; independent
+and recreated VMs start with independent zeroed counters. Offload sites capture
+that handle before constructing an async future or `spawn_blocking` closure, so
+work remains charged to the submitting VM after scheduler thread-local context
+has been cleared.
+
+The ceiling is `Some(n)` only when the runtime composition supplied the exact
+`max_blocking_threads` value. DREAM-owned daemon and embedded runtimes do this.
+A host-lent or shared Tokio runtime reports `None` unless its host provides a
+trustworthy cap; Tokio's live blocking-thread population is not a ceiling and is
+never presented as one. The active count covers DREAM-submitted closures only,
+not unrelated work submitted by an embedding host to the same runtime.
+
 ## `cancel` -- cooperative cancellation for dirty closures (NIF-4)
 
 `CancelToken` (an `Arc<AtomicBool>`) + `CancelOnDrop` (an RAII guard whose

@@ -1,147 +1,209 @@
-//! Process-wide blocking-pool accounting: configured ceiling and active DREAM
-//! offload work (v0.8 F2).
+//! Per-VM accounting for DREAM work running on a Tokio blocking pool.
 //!
-//! # Why a stamp and not a read
+//! Tokio exposes the pool's current worker population, not its configured
+//! ceiling. [`BlockingPoolAccounting::pool_size`] is therefore known only when
+//! DREAM's composition root configured the runtime and supplied that exact
+//! value. A host-lent or shared runtime reports `None`; guessing from Tokio's
+//! live metrics would turn a changing population into a fictitious cap.
 //!
-//! DREAM's dirty/offload traps land on tokio's blocking pool
-//! (`Handle::spawn_blocking`). Tokio does not expose that pool's CAP through any
-//! runtime handle: `RuntimeMetrics` answers `num_blocking_threads()` (how many
-//! exist right now) and `num_idle_blocking_threads()`, both of which are the
-//! pool's momentary POPULATION, not its ceiling. Reporting a live population as
-//! `pool_size` would be a plausible lie of exactly the kind
-//! `08-observability.md` forbids -- it reads low on an idle node and climbs
-//! under load, so an operator would draw the wrong conclusion from every sample.
-//!
-//! The ceiling is knowable, but only at the one place that decides it: the
-//! composition root that builds the runtime. So it is STAMPED there, by the same
-//! first-write-wins `OnceLock` pattern (and for the same layering reason) as
-//! [`crate::build_info`]: the writer is the CLI's daemon boot (layer 9), the
-//! reader is `dreamvm:blocking_pool_info/0` in `dreamvm-bif-erlang` (layer 6),
-//! and a shared low crate is the only home that does not force an upward edge.
-//!
-//! An unstamped process -- an embedding host that built its own runtime, a unit
-//! test -- answers [`None`], and the BIF answers the `unknown` atom. That is
-//! honest: nobody told it, and it has no way to find out.
-//!
-//! The active count is different: DREAM owns its offload submission sites, so
-//! each blocking closure enters [`run_tracked`] on the pool thread. This measures
-//! busy DREAM work directly. Counting `Process.pending_trap` instead is wrong
-//! because the same slot also holds ordinary async socket and TLS waits.
-//! Tokio-internal work (for example an embedder's own `spawn_blocking`) is outside
-//! this gauge: DREAM cannot instrument closures it does not submit.
+//! The in-flight gauge counts DREAM closures, not every job on a shared Tokio
+//! runtime. Submission sites clone the current VM's accounting handle before
+//! crossing the async or blocking boundary, then call
+//! [`BlockingPoolAccounting::run_tracked`] inside the closure. The charge stays
+//! with the submitting VM even though scheduler thread-local state is absent on
+//! the pool worker.
 
+use std::cell::RefCell;
 use std::sync::{
-    OnceLock,
+    Arc, RwLock,
     atomic::{AtomicUsize, Ordering},
 };
 
-static BLOCKING_POOL_SIZE: OnceLock<usize> = OnceLock::new();
-static BLOCKING_POOL_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
-
-/// Record the blocking pool's configured ceiling. Called by the composition root
-/// with the SAME value it hands `tokio::runtime::Builder::max_blocking_threads`,
-/// so the stamp cannot drift from the runtime it describes.
-///
-/// First write wins; a second stamp is ignored.
-pub fn stamp_blocking_pool_size(max_blocking_threads: usize) {
-    let _ = BLOCKING_POOL_SIZE.set(max_blocking_threads);
+/// Blocking-pool observability owned by one VM/runtime composition.
+#[derive(Debug)]
+pub struct BlockingPoolAccounting {
+    pool_size: RwLock<Option<usize>>,
+    in_flight: AtomicUsize,
 }
 
-/// The blocking pool's configured ceiling, or [`None`] if nothing stamped one.
-pub fn blocking_pool_size() -> Option<usize> {
-    BLOCKING_POOL_SIZE.get().copied()
-}
-
-/// Number of DREAM blocking/offload closures currently running on pool threads.
-///
-/// This counts the work itself, not the BEAM processes parked waiting for it.
-/// Async socket traps therefore do not inflate the gauge, and a cancelled dirty
-/// closure remains counted until it actually observes cancellation and returns.
-/// Work submitted directly by an embedding host or inside tokio is not included.
-pub fn blocking_pool_in_flight() -> usize {
-    BLOCKING_POOL_IN_FLIGHT.load(Ordering::Relaxed)
-}
-
-/// Run one blocking-pool closure while accounting it as in flight.
-///
-/// Blocking/offload submission sites call this *inside* their `spawn_blocking`
-/// closure. Counting there measures active pool work rather than queued jobs.
-/// The guard decrements on ordinary return and unwind.
-#[doc(hidden)]
-pub fn run_tracked<T>(work: impl FnOnce() -> T) -> T {
-    struct InFlightGuard;
-
-    impl Drop for InFlightGuard {
-        fn drop(&mut self) {
-            let previous = BLOCKING_POOL_IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
-            debug_assert!(previous > 0, "blocking-pool in-flight counter underflow");
+impl BlockingPoolAccounting {
+    /// Create accounting for a runtime whose configured ceiling is known.
+    pub fn with_known_pool_size(pool_size: usize) -> Self {
+        Self {
+            pool_size: RwLock::new(Some(pool_size)),
+            in_flight: AtomicUsize::new(0),
         }
     }
 
-    BLOCKING_POOL_IN_FLIGHT.fetch_add(1, Ordering::Relaxed);
-    let _guard = InFlightGuard;
-    work()
+    /// Create accounting for a host-supplied runtime whose ceiling is unknown.
+    pub fn with_unknown_pool_size() -> Self {
+        Self {
+            pool_size: RwLock::new(None),
+            in_flight: AtomicUsize::new(0),
+        }
+    }
+
+    /// Configured ceiling, when the runtime composition supplied one.
+    pub fn pool_size(&self) -> Option<usize> {
+        *self
+            .pool_size
+            .read()
+            .expect("blocking-pool ceiling lock is not poisoned")
+    }
+
+    /// Apply the ceiling selected by this VM's runtime composition.
+    ///
+    /// Runtime assembly calls this before driving scheduler work. `None` is an
+    /// explicit declaration that a host-lent runtime did not provide its cap.
+    pub fn configure_pool_size(&self, pool_size: Option<usize>) {
+        *self
+            .pool_size
+            .write()
+            .expect("blocking-pool ceiling lock is not poisoned") = pool_size;
+    }
+
+    /// Number of this VM's DREAM offload closures currently executing.
+    pub fn in_flight(&self) -> usize {
+        self.in_flight.load(Ordering::Relaxed)
+    }
+
+    /// Run one closure while charging it to this VM's in-flight gauge.
+    pub fn run_tracked<T>(&self, work: impl FnOnce() -> T) -> T {
+        struct InFlightGuard<'a>(&'a AtomicUsize);
+
+        impl Drop for InFlightGuard<'_> {
+            fn drop(&mut self) {
+                let previous = self.0.fetch_sub(1, Ordering::Relaxed);
+                debug_assert!(previous > 0, "blocking-pool in-flight counter underflow");
+            }
+        }
+
+        self.in_flight.fetch_add(1, Ordering::Relaxed);
+        let _guard = InFlightGuard(&self.in_flight);
+        work()
+    }
+}
+
+impl Default for BlockingPoolAccounting {
+    fn default() -> Self {
+        Self::with_unknown_pool_size()
+    }
+}
+
+thread_local! {
+    static CURRENT: RefCell<Option<Arc<BlockingPoolAccounting>>> = const { RefCell::new(None) };
+}
+
+/// Install the current scheduler's VM accounting on this thread.
+pub fn set_current(accounting: Arc<BlockingPoolAccounting>) {
+    CURRENT.with(|slot| *slot.borrow_mut() = Some(accounting));
+}
+
+/// Clear the scheduler-thread accounting installation.
+pub fn clear_current() {
+    CURRENT.with(|slot| *slot.borrow_mut() = None);
+}
+
+/// Clone the current VM's accounting handle, if a scheduler installed one.
+///
+/// Call this before constructing an async future or `spawn_blocking` closure.
+pub fn current() -> Option<Arc<BlockingPoolAccounting>> {
+    CURRENT.with(|slot| slot.borrow().clone())
+}
+
+/// Run work against a previously captured VM handle, or untracked when no VM
+/// was installed (for example a direct off-slot unit-test call).
+pub fn run_tracked<T>(accounting: Option<&BlockingPoolAccounting>, work: impl FnOnce() -> T) -> T {
+    match accounting {
+        Some(accounting) => accounting.run_tracked(work),
+        None => work(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn counter_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    /// An unstamped process answers `None` -- the honest "nobody told me". The
-    /// BIF turns this into the `unknown` sentinel rather than guessing tokio's
-    /// default, because a DREAM binary that did not stamp is precisely a binary
-    /// whose runtime DREAM did not build.
-    ///
-    /// (Stamping is a process-global one-shot, so the positive case is proven
-    /// where it actually happens -- the daemon boot -- not by racing a `OnceLock`
-    /// against sibling tests in this binary.)
     #[test]
-    fn an_unstamped_process_reports_no_pool_size() {
+    fn known_and_unknown_ceilings_are_explicit() {
         assert_eq!(
-            blocking_pool_size(),
-            None,
-            "nothing in this test binary builds a DREAM daemon runtime, so no \
-             pool size has been stamped"
+            BlockingPoolAccounting::with_known_pool_size(17).pool_size(),
+            Some(17)
+        );
+        assert_eq!(
+            BlockingPoolAccounting::with_unknown_pool_size().pool_size(),
+            None
         );
     }
 
     #[test]
-    fn tracked_work_is_counted_only_while_the_closure_runs() {
-        let _lock = counter_lock();
-        assert_eq!(blocking_pool_in_flight(), 0);
-        let answer = run_tracked(|| {
-            assert_eq!(
-                blocking_pool_in_flight(),
-                1,
-                "the running closure occupies one pool worker"
-            );
-            42
-        });
-        assert_eq!(answer, 42);
-        assert_eq!(
-            blocking_pool_in_flight(),
-            0,
-            "returning from the closure releases the worker count"
-        );
-    }
+    fn tracked_work_is_isolated_and_releases_on_unwind() {
+        let a = BlockingPoolAccounting::with_known_pool_size(3);
+        let b = BlockingPoolAccounting::with_unknown_pool_size();
 
-    #[test]
-    fn tracked_work_releases_the_count_on_unwind() {
-        let _lock = counter_lock();
         let result = std::panic::catch_unwind(|| {
-            run_tracked(|| panic!("simulated blocking worker panic"));
+            a.run_tracked(|| {
+                assert_eq!(a.in_flight(), 1);
+                assert_eq!(b.in_flight(), 0);
+                panic!("simulated blocking worker panic");
+            });
         });
 
         assert!(result.is_err());
-        assert_eq!(
-            blocking_pool_in_flight(),
-            0,
-            "the RAII guard releases accounting while unwinding"
-        );
+        assert_eq!(a.in_flight(), 0);
+        assert_eq!(b.in_flight(), 0);
+    }
+
+    #[test]
+    fn captured_handle_survives_cleared_context_and_recreation_is_empty() {
+        let old = Arc::new(BlockingPoolAccounting::with_known_pool_size(5));
+        set_current(Arc::clone(&old));
+        let captured = current().expect("installed accounting");
+        clear_current();
+
+        let worker_accounting = Arc::clone(&captured);
+        std::thread::spawn(move || {
+            worker_accounting.run_tracked(|| {
+                assert!(current().is_none());
+                assert_eq!(worker_accounting.in_flight(), 1);
+            });
+        })
+        .join()
+        .unwrap();
+        drop(old);
+        drop(captured);
+
+        let recreated = BlockingPoolAccounting::with_known_pool_size(5);
+        assert_eq!(recreated.in_flight(), 0);
+    }
+
+    #[test]
+    fn concurrent_vms_count_only_their_own_work() {
+        let a = Arc::new(BlockingPoolAccounting::with_known_pool_size(2));
+        let b = Arc::new(BlockingPoolAccounting::with_unknown_pool_size());
+        let entered = Arc::new(std::sync::Barrier::new(3));
+        let release = Arc::new(std::sync::Barrier::new(3));
+
+        let worker = |accounting: Arc<BlockingPoolAccounting>| {
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            std::thread::spawn(move || {
+                accounting.run_tracked(|| {
+                    entered.wait();
+                    release.wait();
+                });
+            })
+        };
+        let a_worker = worker(Arc::clone(&a));
+        let b_worker = worker(Arc::clone(&b));
+
+        entered.wait();
+        assert_eq!(a.in_flight(), 1);
+        assert_eq!(b.in_flight(), 1);
+        release.wait();
+        a_worker.join().unwrap();
+        b_worker.join().unwrap();
+        assert_eq!(a.in_flight(), 0);
+        assert_eq!(b.in_flight(), 0);
     }
 }

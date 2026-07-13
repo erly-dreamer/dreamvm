@@ -170,6 +170,9 @@ pub struct ModuleTracer {
 /// The per-VM states migrated from `lifecycle.rs` + `trace.rs` statics
 /// to per-Scheduler ownership.
 pub struct VmRegistries {
+    /// DREAM offloads submitted by this VM and the ceiling declared by its
+    /// runtime composition.
+    pub blocking_pool: Arc<dreamvm_resources::blocking_pool::BlockingPoolAccounting>,
     /// Validated module images awaiting `finish_loading/1`. Sibling schedulers
     /// share this owner; independent and recreated VMs do not.
     pub prepared_code: Arc<crate::prepared_code::PreparedCodeRegistry>,
@@ -690,6 +693,9 @@ impl VmRegistries {
         environment: Arc<dreamvm_resources::env_store::EnvStore>,
     ) -> Self {
         Self {
+            blocking_pool: Arc::new(
+                dreamvm_resources::blocking_pool::BlockingPoolAccounting::default(),
+            ),
             prepared_code: Arc::new(crate::prepared_code::PreparedCodeRegistry::new()),
             gc_accounting: Arc::new(dreamvm_gc::GcAccounting::new()),
             runtime_metrics: Arc::new(dreamvm_resources::runtime_metrics::RuntimeMetrics::new()),

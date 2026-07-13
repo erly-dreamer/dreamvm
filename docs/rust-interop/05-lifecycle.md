@@ -373,17 +373,15 @@ a program, not an increment.
 question F2 asks is whether those can become real. The answer is not the same for
 both halves of it, and the honest version is worth stating plainly.
 
-**What became real: `pool_size`.** It was `unknown` because DREAM offloaded onto
-tokio's implicit default blocking pool. Tokio exposes that pool's momentary
-POPULATION (`RuntimeMetrics::num_blocking_threads`), never its ceiling -- so the
-number was not merely untracked, it was unknowable from inside a process that did
-not build the runtime. The fix is to decide it rather than inherit it: the daemon
-boot sets `max_blocking_threads` and stamps the same binding, so `pool_size` is
-the runtime's real ceiling and cannot drift from it. `in_flight` counts DREAM
-closures while they are actually running on blocking-pool threads, rather than
-counting every process parked on an async trap, so it is finally actionable and
-has a denominator. (An embedding host that built its own runtime still answers
-`unknown`, and that stays honest: it genuinely cannot find out.)
+**What became real: blocking-pool accounting.** Each VM owns its active DREAM
+offload count and carries that accounting handle across the blocking boundary.
+The daemon and DREAM-owned embedded runtime also set `max_blocking_threads` and
+record that exact value, so `pool_size` is their real ceiling. A host-lent or
+shared runtime remains `unknown` unless the host provides a trustworthy cap:
+Tokio exposes its momentary blocking-worker population, not its configured
+ceiling. `in_flight` excludes ordinary async waits and unrelated host jobs, so
+it describes this VM's pressure without pretending to describe the whole shared
+runtime.
 
 **What cannot be counted from the VM: `rust_memory` and `resources`.** Both are
 the same question wearing two hats -- *what is inside this process's Rust state* --

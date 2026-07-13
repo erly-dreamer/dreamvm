@@ -206,6 +206,7 @@ enum SockAddrOwned {
 /// OTP: `prim_net.erl getaddrinfo/2` -> `nif_getaddrinfo/3`.
 #[dreamvm_bif_macro::bif(module = "prim_net", name = "getaddrinfo", arity = 2, cost = 30)]
 pub fn bif_pn_getaddrinfo_2(host: Term, service: Term) -> Result<NativeOutcome, Exception> {
+    let blocking_pool = dreamvm_resources::blocking_pool::current();
     let host_arg = match parse_ai_arg(&host) {
         Ok(v) => v,
         Err(()) => return Ok(NativeOutcome::Return(err_atom("einval"))),
@@ -235,9 +236,10 @@ pub fn bif_pn_getaddrinfo_2(host: Term, service: Term) -> Result<NativeOutcome, 
         Ok(_) => trap_io_build(
             async move {
                 tokio::task::spawn_blocking(move || {
-                    dreamvm_resources::blocking_pool::run_tracked(move || {
-                        getaddrinfo_blocking(host_arg, service_arg)
-                    })
+                    dreamvm_resources::blocking_pool::run_tracked(
+                        blocking_pool.as_deref(),
+                        move || getaddrinfo_blocking(host_arg, service_arg),
+                    )
                 })
                 .await
             },

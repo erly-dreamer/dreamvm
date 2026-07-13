@@ -1342,10 +1342,14 @@ fn build_dirty_shim_fn(
                 .unwrap_or(false);
             if __offload && ::dreamvm_resources::async_bif::owning_pid_attribution().is_some() {
                 let __handle = ::tokio::runtime::Handle::current();
+                let __blocking_pool = ::dreamvm_resources::blocking_pool::current();
                 let __token = ::dreamvm_resources::cancel::CancelToken::new();
                 let __closure_token = __token.clone();
                 let __join_handle = __handle.spawn_blocking(move || {
-                    ::dreamvm_resources::blocking_pool::run_tracked(move || #spawn_call)
+                    ::dreamvm_resources::blocking_pool::run_tracked(
+                        __blocking_pool.as_deref(),
+                        move || #spawn_call,
+                    )
                 });
                 // Guard OUTSIDE the async block: captured at future creation,
                 // so a kill that drops the trap before it is ever polled
