@@ -4,8 +4,8 @@
 //! ## Design
 //!
 //! `tokio::net::UdpSocket` is the backing type. It is stored in a
-//! `UdpSocketState` resource -- the same `Resource<T>` + global table pattern
-//! used by TCP. Async BIFs (`send/3,4`, `recv/2,3`) trap via `trap_io`; sync
+//! `UdpSocketState` resource in a registry owned by the current VM. Async BIFs
+//! (`send/3,4`, `recv/2,3`) trap via `trap_io`; sync
 //! BIFs (`open`, `close`, `controlling_process`) do not.
 //!
 //! ## Active mode
@@ -43,10 +43,10 @@
 //! - Multicast setopts: `lib/kernel/src/inet.erl:setopts/2` +
 //!   `erts/emulator/drivers/common/inet_drv.c` multicast socket options.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Mutex as StdMutex;
-use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
 
 use dreamvm_error::{Exception, NativeOutcome};
@@ -204,32 +204,92 @@ impl UdpSocketState {
 }
 
 // ---------------------------------------------------------------------------
-// Global resource table
+// Per-VM resource table
 // ---------------------------------------------------------------------------
 
-static UDP_TABLE: OnceLock<StdMutex<HashMap<usize, Resource<UdpSocketState>>>> = OnceLock::new();
+/// Live UDP resources owned by one VM.
+pub struct UdpRegistry {
+    sockets: StdMutex<HashMap<usize, Resource<UdpSocketState>>>,
+}
 
-fn udp_table() -> &'static StdMutex<HashMap<usize, Resource<UdpSocketState>>> {
-    UDP_TABLE.get_or_init(|| StdMutex::new(HashMap::new()))
+impl UdpRegistry {
+    /// Create an empty registry for one VM.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            sockets: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    fn insert(&self, key: usize, resource: Resource<UdpSocketState>) {
+        self.sockets
+            .lock()
+            .expect("UDP registry poisoned")
+            .insert(key, resource);
+    }
+
+    fn get(&self, key: usize) -> Option<Resource<UdpSocketState>> {
+        self.sockets
+            .lock()
+            .expect("UDP registry poisoned")
+            .get(&key)
+            .cloned()
+    }
+
+    fn remove(&self, key: usize) {
+        self.sockets
+            .lock()
+            .expect("UDP registry poisoned")
+            .remove(&key);
+    }
+}
+
+impl Default for UdpRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+thread_local! {
+    static CURRENT_UDP_REGISTRY: RefCell<Option<Arc<UdpRegistry>>> = const { RefCell::new(None) };
+    static STANDALONE_UDP_REGISTRY: Arc<UdpRegistry> = Arc::new(UdpRegistry::new());
+}
+
+/// Install the UDP registry for BIFs running on this scheduler thread.
+pub fn set_current_udp_registry(registry: Arc<UdpRegistry>) {
+    CURRENT_UDP_REGISTRY.with(|current| *current.borrow_mut() = Some(registry));
+}
+
+/// Clear the scheduler thread's UDP registry.
+pub fn clear_current_udp_registry() {
+    CURRENT_UDP_REGISTRY.with(|current| *current.borrow_mut() = None);
+}
+
+/// Resolve the scheduler-installed registry.
+///
+/// The per-thread standalone registry supports direct BIF unit tests that do
+/// not construct a scheduler. Production async work must capture a typed
+/// resource or registry before leaving the scheduler thread; worker threads do
+/// not recover VM ownership from this fallback.
+fn current_or_standalone_udp_registry() -> Arc<UdpRegistry> {
+    CURRENT_UDP_REGISTRY.with(|current| {
+        current
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| STANDALONE_UDP_REGISTRY.with(Arc::clone))
+    })
 }
 
 pub(crate) fn register_udp(res: Resource<UdpSocketState>) -> (usize, dreamvm_term::ResourceRef) {
     let rref = res.as_resource_ref();
     let key = rref.as_ptr() as usize;
-    udp_table()
-        .lock()
-        .expect("udp table poisoned")
-        .insert(key, res);
+    current_or_standalone_udp_registry().insert(key, res);
     (key, rref)
 }
 
 fn lookup_udp(rref: &dreamvm_term::ResourceRef) -> Option<Resource<UdpSocketState>> {
     let key = rref.as_ptr() as usize;
-    udp_table()
-        .lock()
-        .expect("udp table poisoned")
-        .get(&key)
-        .cloned()
+    current_or_standalone_udp_registry().get(key)
 }
 
 /// Return `true` if `rref` identifies a live (open) UDP socket.
@@ -897,21 +957,18 @@ pub fn bif_udp_close_1(socket_term: Term) -> Result<Term, Exception> {
 
     let key = rref.as_ptr() as usize;
 
-    let handles = udp_table()
-        .lock()
-        .expect("udp table poisoned")
-        .get(&key)
-        .and_then(|res| {
-            res.with_value(|us| (us.clone_inner(), us.delivery_id()))
-                .ok()
-        });
+    let registry = current_or_standalone_udp_registry();
+    let handles = registry.get(key).and_then(|res| {
+        res.with_value(|us| (us.clone_inner(), us.delivery_id()))
+            .ok()
+    });
 
     if let Some((inner, delivery_id)) = handles {
         if let Some(id) = delivery_id {
             socket_delivery::deregister(id);
         }
         udp_socket_close(&inner);
-        udp_table().lock().expect("udp table poisoned").remove(&key);
+        registry.remove(key);
         crate::tcp::mark_closed(&rref);
     }
 
@@ -942,21 +999,18 @@ pub(crate) fn try_udp_close(socket_term: &Term) -> Option<Term> {
 
     let key = rref.as_ptr() as usize;
 
-    let handles = udp_table()
-        .lock()
-        .expect("udp table poisoned")
-        .get(&key)
-        .and_then(|res| {
-            res.with_value(|us| (us.clone_inner(), us.delivery_id()))
-                .ok()
-        })?;
+    let registry = current_or_standalone_udp_registry();
+    let handles = registry.get(key).and_then(|res| {
+        res.with_value(|us| (us.clone_inner(), us.delivery_id()))
+            .ok()
+    })?;
 
     let (inner, delivery_id) = handles;
     if let Some(id) = delivery_id {
         socket_delivery::deregister(id);
     }
     udp_socket_close(&inner);
-    udp_table().lock().expect("udp table poisoned").remove(&key);
+    registry.remove(key);
     crate::tcp::mark_closed(&rref);
 
     Some(Term::atom(atom_ok()))
@@ -966,18 +1020,17 @@ pub(crate) fn try_udp_close(socket_term: &Term) -> Option<Term> {
 // Owner-EOL sweep
 // ---------------------------------------------------------------------------
 
-/// Whether `owner` currently owns any live UDP socket resource (multi-scheduler
-/// K-A chunk 5h, the socket-holder migration pin -- the UDP counterpart of
-/// [`crate::tcp::any_socket_owned_by`]).
+/// Whether `owner` currently owns any live UDP socket resource.
 ///
 /// A UDP socket's active-mode reader and async inbox are bound to the origin
 /// scheduler exactly as a TCP socket's are, so a process holding one must not be
 /// stolen onto a sibling. Same owner-match scan as
 /// [`close_owned_udp_for_owner`]; short-circuits on the first match.
-pub fn any_udp_owned_by(owner: &dreamvm_term::Pid) -> bool {
-    udp_table()
+pub fn any_udp_owned_by(registry: &UdpRegistry, owner: &dreamvm_term::Pid) -> bool {
+    registry
+        .sockets
         .lock()
-        .expect("udp table poisoned")
+        .expect("UDP registry poisoned")
         .values()
         .any(|res| {
             res.with_value(|us| us.owner().as_ref() == Some(owner))
@@ -990,12 +1043,14 @@ pub fn any_udp_owned_by(owner: &dreamvm_term::Pid) -> bool {
 /// Called from the scheduler's process-exit path alongside
 /// `close_owned_sockets_for_owner` for TCP.
 pub fn close_owned_udp_for_owner(
+    registry: &UdpRegistry,
     owner: &dreamvm_term::Pid,
     _handle: &tokio::runtime::Handle,
 ) -> usize {
-    let victims: Vec<(usize, dreamvm_term::ResourceRef, UdpInner, Option<u64>)> = udp_table()
+    let victims: Vec<(usize, dreamvm_term::ResourceRef, UdpInner, Option<u64>)> = registry
+        .sockets
         .lock()
-        .expect("udp table poisoned")
+        .expect("UDP registry poisoned")
         .iter()
         .filter_map(|(key, res)| {
             res.with_value(|us| {
@@ -1020,7 +1075,7 @@ pub fn close_owned_udp_for_owner(
             socket_delivery::deregister(*id);
         }
         udp_socket_close(inner);
-        udp_table().lock().expect("udp table poisoned").remove(key);
+        registry.remove(*key);
         crate::tcp::mark_closed(rref);
     }
 
@@ -1541,11 +1596,10 @@ pub fn bif_udp_connect_3(
             match sock.connect(dest).await {
                 Ok(()) => {
                     drop(guard);
-                    // Record the connected peer for send/2. Re-lookup under the
-                    // table to avoid holding the socket lock across the store.
-                    if let Some(res) = lookup_udp(&rref) {
-                        let _ = res.with_value(|us| us.set_connected(dest));
-                    }
+                    // The task captured the typed resource before leaving the
+                    // scheduler thread; it never recovers VM ownership from a
+                    // worker-thread fallback.
+                    set_connected_peer(&res, dest);
                     return Term::atom(atom_ok());
                 }
                 Err(e) => last_err = Some(e),
@@ -1555,6 +1609,10 @@ pub fn bif_udp_connect_3(
             &last_err.expect("non-empty dest list had an error"),
         ))
     })
+}
+
+fn set_connected_peer(resource: &Resource<UdpSocketState>, peer: SocketAddr) {
+    let _ = resource.with_value(|socket| socket.set_connected(peer));
 }
 
 // ---------------------------------------------------------------------------
@@ -3204,7 +3262,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // #if-4: UDP owner-EOL sweep
+    // UDP owner-EOL sweep
     // -----------------------------------------------------------------------
 
     #[test]
@@ -3238,7 +3296,8 @@ mod tests {
 
         // Trigger the owner-EOL sweep.
         let handle = rt.handle().clone();
-        let closed = close_owned_udp_for_owner(&owner_pid, &handle);
+        let registry = current_or_standalone_udp_registry();
+        let closed = close_owned_udp_for_owner(&registry, &owner_pid, &handle);
         assert_eq!(closed, 1, "sweep must close exactly 1 socket");
 
         // After the sweep the socket must no longer be in the table.
@@ -3269,7 +3328,8 @@ mod tests {
         bif_udp_controlling_process_2_inner(open_b.clone(), Term::pid(owner_b.clone())).unwrap();
 
         let handle = rt.handle().clone();
-        let closed = close_owned_udp_for_owner(&owner_a, &handle);
+        let registry = current_or_standalone_udp_registry();
+        let closed = close_owned_udp_for_owner(&registry, &owner_a, &handle);
         assert_eq!(closed, 1, "only owner_a's socket must be closed");
 
         let rref_b = match open_b.view() {
@@ -3283,6 +3343,88 @@ mod tests {
 
         // Clean up.
         let _ = bif_udp_close_1_inner(open_b);
+    }
+
+    #[test]
+    fn two_vm_udp_registries_isolate_same_nonode_pid_and_recreation() {
+        let rt = rt();
+        let _runtime = rt.enter();
+        let vm_a = Arc::new(UdpRegistry::new());
+        let vm_b = Arc::new(UdpRegistry::new());
+        let node: erly_symbols::Atom = "nonode@nohost".parse().expect("atom");
+        let owner = dreamvm_term::Pid::new(erly_symbols::Pid::new(node, 1, 0, 0));
+
+        set_current_udp_registry(Arc::clone(&vm_a));
+        let socket_a = rref_of(&bif_udp_open_1_inner(int(0)).expect("VM A open"));
+        bif_udp_controlling_process_2_inner(socket_a.clone(), Term::pid(owner.clone()))
+            .expect("VM A owner");
+        let ref_a = match socket_a.view() {
+            ReprView::Resource(resource) => resource.clone(),
+            _ => panic!("VM A must return a resource"),
+        };
+
+        set_current_udp_registry(Arc::clone(&vm_b));
+        assert!(
+            lookup_udp(&ref_a).is_none(),
+            "VM B must not resolve VM A's socket"
+        );
+        let socket_b = rref_of(&bif_udp_open_1_inner(int(0)).expect("VM B open"));
+        bif_udp_controlling_process_2_inner(socket_b.clone(), Term::pid(owner.clone()))
+            .expect("VM B owner");
+        let ref_b = match socket_b.view() {
+            ReprView::Resource(resource) => resource.clone(),
+            _ => panic!("VM B must return a resource"),
+        };
+
+        set_current_udp_registry(Arc::clone(&vm_a));
+        assert!(lookup_udp(&ref_a).is_some());
+        assert!(lookup_udp(&ref_b).is_none());
+        assert_eq!(close_owned_udp_for_owner(&vm_a, &owner, rt.handle()), 1);
+
+        set_current_udp_registry(Arc::clone(&vm_b));
+        assert!(lookup_udp(&ref_a).is_none());
+        assert!(lookup_udp(&ref_b).is_some());
+
+        clear_current_udp_registry();
+        drop(vm_a);
+        let recreated_a = Arc::new(UdpRegistry::new());
+        set_current_udp_registry(recreated_a);
+        assert!(lookup_udp(&ref_a).is_none());
+        assert!(lookup_udp(&ref_b).is_none());
+
+        assert_eq!(close_owned_udp_for_owner(&vm_b, &owner, rt.handle()), 1);
+        clear_current_udp_registry();
+    }
+
+    #[test]
+    fn worker_peer_update_uses_the_captured_udp_resource() {
+        let rt = rt();
+        let _runtime = rt.enter();
+        let registry = Arc::new(UdpRegistry::new());
+        set_current_udp_registry(Arc::clone(&registry));
+        let socket = rref_of(&bif_udp_open_1_inner(int(0)).expect("open"));
+        let resource_ref = match socket.view() {
+            ReprView::Resource(resource) => resource.clone(),
+            _ => panic!("open must return a resource"),
+        };
+        let resource = lookup_udp(&resource_ref).expect("resource registered in owning VM");
+        let peer = SocketAddr::from(([127, 0, 0, 1], 4242));
+
+        clear_current_udp_registry();
+        rt.block_on(async move {
+            tokio::spawn(async move { set_connected_peer(&resource, peer) })
+                .await
+                .expect("worker task");
+        });
+
+        set_current_udp_registry(registry);
+        let connected = lookup_udp(&resource_ref)
+            .expect("resource remains in owning VM")
+            .with_value(UdpSocketState::connected_peer)
+            .expect("typed UDP resource");
+        assert_eq!(connected, Some(peer));
+        let _ = bif_udp_close_1_inner(socket);
+        clear_current_udp_registry();
     }
 
     // -----------------------------------------------------------------------

@@ -1,0 +1,34 @@
+//! Per-VM ownership of live UDP resource tables.
+
+use std::sync::Arc;
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_process::SpawnOpts;
+use dreamvm_sched::{Scheduler, SchedulerId};
+
+fn scheduler() -> Scheduler {
+    Scheduler::new(AtomTable::default(), BifTable::new())
+}
+
+#[test]
+fn independent_vms_own_udp_registries_despite_colliding_nonode_pids() {
+    let mut a = scheduler();
+    let mut b = scheduler();
+    let a_registry = a.udp_registry();
+    let b_registry = b.udp_registry();
+
+    assert!(!Arc::ptr_eq(&a_registry, &b_registry));
+    let pid_a = a.process_table_mut().spawn(SpawnOpts::default());
+    let pid_b = b.process_table_mut().spawn(SpawnOpts::default());
+    assert_eq!(pid_a, pid_b, "independent nonode pid spaces overlap");
+
+    let sibling = a.new_sibling(SchedulerId(2));
+    assert!(Arc::ptr_eq(&a_registry, &sibling.udp_registry()));
+    drop(sibling);
+
+    drop(a);
+    let recreated_a = scheduler();
+    assert!(!Arc::ptr_eq(&a_registry, &recreated_a.udp_registry()));
+    assert!(!Arc::ptr_eq(&b_registry, &recreated_a.udp_registry()));
+}

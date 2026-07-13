@@ -1450,15 +1450,15 @@ reduction-accounting cluster (see the K3 deferral below).
   deferral. See `docs/crates/dreamvm-timer.md`.
 
 - **Owner-EOL socket/listener sweep.** `close_owned_ports` (the
-  scheduler's process-exit cleanup helper in `crates/dreamvm-sched/src/lib.rs`)
-  now calls both `dreamvm_bif_inet::close_owned_sockets_for_owner` and
-  `dreamvm_bif_ssl::close_owned_sockets_for_owner` under the same
+  scheduler's process-exit cleanup helper) calls the TCP, UDP, and TLS owner
+  sweeps under the same
   `tokio::runtime::Handle::try_current()` guard that already protects the
   `PortTable::close_ports_for_owner` call. All three sweeps run inside the same
   guard, so the tokio `Handle` is obtained exactly once per exit. The inet sweep
-  covers `SOCKET_TABLE` + `LISTENER_TABLE` (TCP); the ssl sweep covers
-  `TLS_SOCKET_TABLE` + `TLS_LISTENER_TABLE`. Both are called on the same
-  `dreamvm_term::Pid` wrapper of the dying process's `ErlPid`.
+  covers `SOCKET_TABLE` + `LISTENER_TABLE` (TCP); the UDP sweep receives the
+  VM's `UdpRegistry` explicitly; and the ssl sweep covers `TLS_SOCKET_TABLE` +
+  `TLS_LISTENER_TABLE`. All use the same `dreamvm_term::Pid` wrapper of the
+  dying process's `ErlPid`.
 
   These calls are what make the sched crate depend on `dreamvm-bif-inet`
   (layer 6) and `dreamvm-bif-ssl` (layer 7, same-layer DAG, no cycle):

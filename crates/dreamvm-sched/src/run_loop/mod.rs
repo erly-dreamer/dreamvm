@@ -70,7 +70,7 @@ impl Default for RunningGcSnapshot {
 /// Created once by `install_vm_globals` and held alive across the entire
 /// outer scheduler loop (`run` / `run_entry`), so the per-slot
 /// `run_one_with_same_process_continuation` no longer pays the set+clear
-/// cycle for 6 thread-locals on every process slot.
+/// cycle for every registry on each process slot.
 struct VmGlobalGuard;
 
 impl Drop for VmGlobalGuard {
@@ -80,6 +80,7 @@ impl Drop for VmGlobalGuard {
         dreamvm_node_substrate::clear_current_native_callback_handle();
         async_bif::clear_current_vm_state();
         inet_async_inbox::clear_current_inbox();
+        dreamvm_bif_inet::clear_current_udp_registry();
         dreamvm_bif_erlang::clear_current_vm();
         resource_registry::clear_current_registry();
         socket_delivery::clear_current_registry();
@@ -703,7 +704,7 @@ impl Scheduler {
     ///
     /// Called once by the outer scheduler loops (`run`, `run_entry`) so the
     /// per-slot `run_one_with_same_process_continuation` does not pay the
-    /// 6-thread-local set+clear cycle on every process slot. The test path
+    /// registry set/clear cycle on every process slot. The test path
     /// (`run_one`) installs its own guard internally.
     fn install_vm_globals(&self) -> VmGlobalGuard {
         // #25 native-resume probe: install a type-erased pointer to THIS worker's
@@ -729,6 +730,7 @@ impl Scheduler {
         socket_delivery::set_current_registry(Arc::clone(&self.env.socket_delivery_registry));
         resource_registry::set_current_registry(Arc::clone(&self.env.resource_owner_registry));
         inet_async_inbox::set_current_inbox(Arc::clone(&self.env.inet_async_inbox));
+        dreamvm_bif_inet::set_current_udp_registry(Arc::clone(&self.env.udp_registry));
         dreamvm_node_substrate::set_current_native_callback_handle(
             dreamvm_node_substrate::NativeCallbackHandle::new(
                 self.io.host_op_tx.clone(),

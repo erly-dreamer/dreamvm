@@ -107,8 +107,9 @@ pub use tcp::close_owned_sockets_for_owner;
 // consults this to keep a serving-I/O process pinned to its home scheduler
 // (steal-on-idle skips it) until full socket-resource migration lands (v0.7).
 pub use tcp::any_socket_owned_by;
-// UDP counterpart of `any_socket_owned_by` (K-A chunk 5h).
+// UDP ownership queries and the per-VM registry installed by the scheduler.
 pub use udp::any_udp_owned_by;
+pub use udp::{UdpRegistry, clear_current_udp_registry, set_current_udp_registry};
 // Test-support (K-A chunk 5h): register/close a listener owned by a pid in the
 // live table, so the `dreamvm-sched` socket-holder-pin test exercises the real
 // registry and tears it down. `#[doc(hidden)]`, not a production API.

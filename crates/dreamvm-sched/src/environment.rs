@@ -415,6 +415,9 @@ pub struct Environment {
     /// cargo-test threads).
     pub inet_async_inbox: Arc<InetAsyncInbox>,
 
+    /// Live UDP resources owned by this VM.
+    pub udp_registry: Arc<dreamvm_bif_inet::UdpRegistry>,
+
     /// The parsed command-line flags `init:get_argument/1` reads back.
     ///
     /// Defaults to empty. The CLI calls `Scheduler::set_init_args` after
@@ -645,6 +648,7 @@ impl Environment {
             socket_delivery_registry: Arc::new(SocketDeliveryRegistry::new()),
             resource_owner_registry: Arc::new(ResourceOwnerRegistry::new()),
             inet_async_inbox: Arc::new(InetAsyncInbox::new()),
+            udp_registry: Arc::new(dreamvm_bif_inet::UdpRegistry::new()),
             init_args: RwLock::new(Arc::new(dreamvm_interp::InitArgs::new())),
             init_args_generation: AtomicU64::new(0),
             boot_mode: AtomicBootMode::new(BootMode::Interactive),
