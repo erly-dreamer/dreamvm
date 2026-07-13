@@ -537,6 +537,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
 
 [[package]]
+name = "command-fds"
+version = "0.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1b60b5124979fccd9addd89d8b97a1d6eebb4950694520c75ddd722535ea443f"
+dependencies = [
+ "nix",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "const-oid"
 version = "0.9.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1350,6 +1361,7 @@ dependencies = [
  "erly-erldist-tokio",
  "erly-etf",
  "erly-file-host-core",
+ "erly-release",
  "erly-rpc",
  "erly-rpc-tokio",
  "erly-symbols",
@@ -1743,6 +1755,7 @@ dependencies = [
 name = "dreamvm-port"
 version = "0.8.0-dev"
 dependencies = [
+ "command-fds",
  "dreamvm-atom-table",
  "dreamvm-bif-inet",
  "dreamvm-error",
@@ -1752,6 +1765,7 @@ dependencies = [
  "dreamvm-resources",
  "dreamvm-term",
  "erly-symbols",
+ "rustix",
  "tokio",
 ]
 
@@ -1959,6 +1973,16 @@ checksum = "877a4ace8713b0bcf2a4e7eec82529c029f1d0619886d18145fea96c3ffe5c0f"
 
 [[package]]
 name = "erly-app-resource"
+version = "0.0.0"
+dependencies = [
+ "erly-erl-term",
+ "erly-etf",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-appup"
 version = "0.0.0"
 dependencies = [
  "erly-erl-term",
@@ -2286,6 +2310,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "erly-release"
+version = "0.0.0"
+dependencies = [
+ "erly-app-resource",
+ "erly-appup",
+ "erly-beam-format",
+ "erly-boot-script",
+ "erly-erl-term",
+ "erly-etf",
+ "erly-relup",
+ "erly-symbols",
+ "flate2",
+ "tar",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-relup"
+version = "0.0.0"
+dependencies = [
+ "erly-appup",
+ "erly-erl-term",
+ "erly-etf",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
 name = "erly-rpc"
 version = "0.0.0"
 dependencies = [
@@ -2362,6 +2414,16 @@ name = "fiat-crypto"
 version = "0.2.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
+
+[[package]]
+name = "filetime"
+version = "0.2.29"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c287a33c7f0a620c38e641e7f60827713987b3c0f26e8ddc9462cc69cf75759"
+dependencies = [
+ "cfg-if",
+ "libc",
+]
 
 [[package]]
 name = "find-msvc-tools"
@@ -3976,6 +4038,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tar"
+version = "0.4.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f6221d9a6003c78398e3b239969f352578258df48c8eb051caadae0015bc840"
+dependencies = [
+ "filetime",
+ "libc",
+ "xattr",
+]
+
+[[package]]
 name = "target-lexicon"
 version = "0.13.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4665,6 +4738,16 @@ dependencies = [
  "rusticata-macros",
  "thiserror",
  "time",
+]
+
+[[package]]
+name = "xattr"
+version = "1.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32e45ad4206f6d2479085147f02bc2ef834ac85886624a23575ae137c8aa8156"
+dependencies = [
+ "libc",
+ "rustix",
 ]
 
 [[package]]
