@@ -1,5 +1,4 @@
-//! The `Node` handle: an off-VM caller's typed door into a running DREAM VM
-//! (v0.8 C3).
+//! Off-VM access to a running DREAM VM.
 //!
 //! A `Node` is the ergonomic, typed surface over the raw
 //! [`EvalHandle`](dreamvm_node_substrate::EvalHandle): where the handle deals in
@@ -22,19 +21,18 @@
 //!   `handle_info`). The async `call`/`send` resolve a `{global, Name}` /
 //!   `{via, Mod, Name}` dest to a pid via `Mod:whereis_name` eval; the blocking
 //!   `call_blocking` cannot await that eval, so those dests stay a typed
-//!   `UnresolvedDest` there.
-//! - [`Node::spawn_gen_server`] -- launch a native gen_server on the VM over the
-//!   C1 child-spawn seam and get its pid (blocking; the drive task rides the
-//!   VM's own runtime).
+//!   [`NodeDestError::NeedsAsyncResolver`] there.
+//! - [`Node::spawn_gen_server`] -- launch a native gen_server and receive a
+//!   VM-scoped [`ProcessHandle`].
 
 use std::sync::Arc;
 use std::sync::mpsc::Sender as StdSender;
 use std::time::Duration;
 
-use dreamvm_messaging::{Dest, DestError, IntoDest, ReplyHost, Request};
+use dreamvm_messaging::{ReplyHost, Request};
 use dreamvm_nif::imports::{BeamImportRegistration, ImportError, ImportHost};
 use dreamvm_nif::{
-    BeamException, ConvError, Decode, Encode, ExceptionClass, OwnedTerm, TermRef,
+    BeamException, ConvError, Decode, Encode, ExceptionClass, OwnedTerm, TermBuilder, TermRef,
     encode_owned_to_term, encode_to_term,
 };
 use dreamvm_node_substrate::{EvalDispatchError, EvalHandle, SendDest};
@@ -106,6 +104,141 @@ pub struct Node {
     thread_pool: Arc<ThreadTierPool>,
 }
 
+/// A canonical BEAM pid bound to the VM whose [`Node`] produced it.
+///
+/// Independent non-distributed VMs can mint equal canonical pid values. The
+/// private VM scope prevents an off-VM caller from accidentally using one VM's
+/// pid as a local address in another. Use [`Self::pid`] when the canonical pid
+/// is needed for logging, encoding, or an in-VM protocol.
+#[derive(Clone)]
+pub struct ProcessHandle {
+    node: Node,
+    pid: Pid,
+}
+
+impl ProcessHandle {
+    /// Borrow the canonical BEAM pid carried by this handle.
+    pub fn pid(&self) -> &Pid {
+        &self.pid
+    }
+
+    /// Consume the handle and return its canonical BEAM pid.
+    pub fn into_pid(self) -> Pid {
+        self.pid
+    }
+
+    /// Call this process and decode its typed reply.
+    pub async fn call<R: Request>(&self, req: R, timeout: Duration) -> Result<R::Reply, CallError> {
+        self.node.call(self, req, timeout).await
+    }
+
+    /// Blocking counterpart to [`Self::call`].
+    pub fn call_blocking<R: Request>(&self, req: R) -> Result<R::Reply, CallError> {
+        self.node.call_blocking(self, req)
+    }
+
+    /// Send a message to this process without waiting for a reply.
+    pub async fn send(&self, msg: impl Encode) -> Result<(), SendError> {
+        self.node.send(self, msg).await
+    }
+
+    fn belongs_to(&self, node: &Node) -> bool {
+        self.node.eval.shares_vm_ingress_with(&node.eval)
+    }
+}
+
+impl std::fmt::Debug for ProcessHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("ProcessHandle").field(&self.pid).finish()
+    }
+}
+
+impl Encode for ProcessHandle {
+    fn encode(&self, builder: &mut TermBuilder) {
+        self.pid.encode(builder);
+    }
+}
+
+/// Destinations accepted by off-VM [`Node`] calls and sends.
+///
+/// This mirrors the useful registered/global/via BEAM addressing forms while
+/// requiring local or remote pids to arrive through a VM-scoped
+/// [`ProcessHandle`]. It intentionally does not implement conversion from a raw
+/// [`Pid`] or from `dreamvm_messaging::Dest`.
+#[derive(Clone, Debug)]
+pub enum NodeDest {
+    /// A process bound to a specific VM handle.
+    Process(ProcessHandle),
+    /// A locally registered name.
+    Name(Atom),
+    /// A registered name on a specific node.
+    NameOnNode(Atom, Atom),
+    /// A name resolved through `global:whereis_name/1`.
+    Global(OffHeapTerm),
+    /// A name resolved through `Module:whereis_name/1`.
+    Via(Atom, OffHeapTerm),
+}
+
+impl NodeDest {
+    /// Address a process through `global:whereis_name/1`.
+    pub fn global(name: impl Encode) -> Self {
+        Self::Global(OffHeapTerm::detach(&encode_owned_to_term(name)))
+    }
+
+    /// Address a process through `module:whereis_name/1`.
+    pub fn via(module: Atom, name: impl Encode) -> Self {
+        Self::Via(module, OffHeapTerm::detach(&encode_owned_to_term(name)))
+    }
+}
+
+/// Convert an unambiguous host-side address into [`NodeDest`].
+///
+/// A raw canonical pid deliberately does not implement this trait:
+///
+/// ```compile_fail
+/// use dreamvm_host_runtime::IntoNodeDest;
+/// use erly_symbols::Pid;
+///
+/// fn require_scoped(_: impl IntoNodeDest) {}
+/// fn cannot_route_raw_pid(pid: Pid) {
+///     require_scoped(pid);
+/// }
+/// ```
+pub trait IntoNodeDest {
+    /// Produce the host-side destination.
+    fn into_node_dest(self) -> NodeDest;
+}
+
+impl IntoNodeDest for NodeDest {
+    fn into_node_dest(self) -> NodeDest {
+        self
+    }
+}
+
+impl IntoNodeDest for ProcessHandle {
+    fn into_node_dest(self) -> NodeDest {
+        NodeDest::Process(self)
+    }
+}
+
+impl IntoNodeDest for &ProcessHandle {
+    fn into_node_dest(self) -> NodeDest {
+        NodeDest::Process(self.clone())
+    }
+}
+
+impl IntoNodeDest for Atom {
+    fn into_node_dest(self) -> NodeDest {
+        NodeDest::Name(self)
+    }
+}
+
+impl IntoNodeDest for (Atom, Atom) {
+    fn into_node_dest(self) -> NodeDest {
+        NodeDest::NameOnNode(self.0, self.1)
+    }
+}
+
 mod sealed_process_home {
     pub trait Sealed {}
 
@@ -122,7 +255,7 @@ mod sealed_process_home {
 #[doc(hidden)]
 pub trait ProcessHome: sealed_process_home::Sealed + Sized {
     #[doc(hidden)]
-    fn spawn(node: &Node, spec: ProcessSpec<Self>) -> Result<Pid, SpawnProcessError>;
+    fn spawn(node: &Node, spec: ProcessSpec<Self>) -> Result<ProcessHandle, SpawnProcessError>;
 }
 
 impl Node {
@@ -140,6 +273,19 @@ impl Node {
             eval,
             spawn_child,
             thread_pool,
+        }
+    }
+
+    /// Explicitly bind a canonical pid to this VM's off-VM address space.
+    ///
+    /// This does not look up the pid or prove that a process is alive. It is an
+    /// explicit assertion by the caller that subsequent local routing should
+    /// use this `Node`. Spawn APIs return an already-bound [`ProcessHandle`], so
+    /// ordinary code does not need this method.
+    pub fn bind_pid(&self, pid: Pid) -> ProcessHandle {
+        ProcessHandle {
+            node: self.clone(),
+            pid,
         }
     }
 
@@ -384,24 +530,23 @@ impl Node {
         Ok(name)
     }
 
-    /// `gen_call` an EXISTING process and decode its reply, awaiting for at most
-    /// `timeout` (v0.8 C3, the direct-wire `Node::call`).
+    /// Call an existing process and decode its reply, waiting at most `timeout`.
     ///
     /// Builds the OTP 24+ alias-form envelope `{'$gen_call', {From, [alias |
     /// Ref]}, Req}` and sends it to the resolved server; the reply routes back
     /// through the channel alias (the `reply_gen_call` local-alias route). On
     /// timeout the alias is unregistered (a late reply then drops) and
-    /// [`CallError::Timeout`] returned. `{global, _}` / `{via, _, _}` dests are
-    /// not yet resolved off-VM (a follow-on resolver); they return
-    /// [`CallError::UnresolvedDest`].
+    /// [`CallError::Timeout`] returned. Global and via destinations resolve
+    /// through their ordinary `whereis_name/1` callbacks. A process handle from
+    /// another VM is rejected before dispatch.
     pub async fn call<R: Request>(
         &self,
-        to: impl IntoDest,
+        to: impl IntoNodeDest,
         req: R,
         timeout: Duration,
     ) -> Result<R::Reply, CallError> {
         let dest = self
-            .resolve_dest(to.into_dest(), timeout)
+            .resolve_dest(to.into_node_dest(), timeout)
             .await
             .map_err(CallError::Resolve)?;
         let alias = self.eval.mint_alias();
@@ -430,11 +575,12 @@ impl Node {
     /// [`Self::eval_blocking`]. Must run OFF any tokio worker.
     pub fn call_blocking<R: Request>(
         &self,
-        to: impl IntoDest,
+        to: impl IntoNodeDest,
         req: R,
     ) -> Result<R::Reply, CallError> {
-        let dest = dest_to_send_dest(to.into_dest(), self.eval.node())
-            .map_err(CallError::UnresolvedDest)?;
+        let dest = self
+            .resolve_dest_blocking(to.into_node_dest())
+            .map_err(CallError::Destination)?;
         let alias = self.eval.mint_alias();
         let envelope = build_gen_call_envelope(self.eval.caller(), &alias, req);
         let (tx, rx) = tokio::sync::oneshot::channel::<Term>();
@@ -451,13 +597,13 @@ impl Node {
         }
     }
 
-    /// `gen_server:multi_call` (v0.8 C7): send the same `req` to every dest,
-    /// gather the replies under a SINGLE shared deadline, and return
-    /// `(replies, failed)` -- `(Vec<(Dest, R::Reply)>, Vec<Dest>)`.
+    /// Send the same request to every destination, gather replies under one
+    /// shared deadline, and return
+    /// `(replies, failed)` with each [`NodeDest`] retained beside its outcome.
     ///
     /// Each dest is called through the ordinary [`Self::call`] machinery (its
     /// own alias + reply route), and the calls are awaited concurrently against
-    /// one `timeout`-derived deadline rather than N independent ones -- so a slow
+    /// one `timeout`-derived deadline rather than independent ones, so a slow
     /// server does not extend the wall time past `timeout`. A dest that does not
     /// reply in time, or whose call errors (dispatch / decode / unresolved),
     /// lands in `failed`; the OTP `multi_call` shape where `BadNodes` are the
@@ -466,10 +612,10 @@ impl Node {
     /// `req` is cloned once per dest, so `R: Clone`.
     pub async fn multi_call<R: Request + Clone>(
         &self,
-        dests: Vec<Dest>,
+        dests: Vec<NodeDest>,
         req: R,
         timeout: Duration,
-    ) -> (Vec<(Dest, R::Reply)>, Vec<Dest>) {
+    ) -> (Vec<(NodeDest, R::Reply)>, Vec<NodeDest>) {
         let deadline = tokio::time::Instant::now() + timeout;
         let calls = dests.into_iter().map(|dest| {
             let req = req.clone();
@@ -504,10 +650,10 @@ impl Node {
     /// receiver drops any late reply, exactly as [`Self::call`]'s alias cancel.
     pub fn multi_call_blocking<R: Request + Clone>(
         &self,
-        dests: Vec<Dest>,
+        dests: Vec<NodeDest>,
         req: R,
         timeout: Duration,
-    ) -> (Vec<(Dest, R::Reply)>, Vec<Dest>) {
+    ) -> (Vec<(NodeDest, R::Reply)>, Vec<NodeDest>) {
         use tokio::sync::oneshot::error::TryRecvError;
 
         let mut replies = Vec::new();
@@ -515,10 +661,9 @@ impl Node {
 
         // Scatter: sync-resolve + non-blocking send per dest, keeping each dest
         // paired with its reply receiver.
-        let mut pending: Vec<(Dest, tokio::sync::oneshot::Receiver<Term>)> = Vec::new();
+        let mut pending: Vec<(NodeDest, tokio::sync::oneshot::Receiver<Term>)> = Vec::new();
         for dest in dests {
-            let Ok(send_dest) = dest_to_send_dest(dest.clone().into_dest(), self.eval.node())
-            else {
+            let Ok(send_dest) = self.resolve_dest_blocking(dest.clone()) else {
                 failed.push(dest); // {global,_}/{via,_,_}: no blocking resolver
                 continue;
             };
@@ -565,15 +710,15 @@ impl Node {
         (replies, failed)
     }
 
-    /// Send `msg` to `to` (no reply), awaiting ingress capacity (v0.8 C3). The
-    /// fire-and-forget BEAM `!`: a bare send lands in the target's mailbox (a
-    /// gen_server sees it as `handle_info`). `{global, _}` / `{via, _, _}` dests
-    /// are resolved via `Mod:whereis_name` eval (bounded by
+    /// Send `msg` to `to` without waiting for a reply, awaiting ingress
+    /// capacity. The fire-and-forget BEAM `!`: a bare send lands in the target's
+    /// mailbox (a gen_server sees it as `handle_info`). `{global, _}` /
+    /// `{via, _, _}` dests are resolved via `Mod:whereis_name` eval (bounded by
     /// [`Self::RESOLVE_TIMEOUT`]).
-    pub async fn send(&self, to: impl IntoDest, msg: impl Encode) -> Result<(), SendError> {
+    pub async fn send(&self, to: impl IntoNodeDest, msg: impl Encode) -> Result<(), SendError> {
         let term = OffHeapTerm::detach(&encode_owned_to_term(msg)).into_term();
         let dest = self
-            .resolve_dest(to.into_dest(), Self::RESOLVE_TIMEOUT)
+            .resolve_dest(to.into_node_dest(), Self::RESOLVE_TIMEOUT)
             .await
             .map_err(SendError::Resolve)?;
         self.eval
@@ -586,18 +731,48 @@ impl Node {
     /// `Node::send` (which carries no timeout of its own).
     const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
 
-    /// Resolve a [`Dest`] to a [`SendDest`]. `Pid`/`Name`/`{Name,Node}` map
+    /// Resolve a [`NodeDest`] to a [`SendDest`]. Process handles, names, and
+    /// `{Name,Node}` map
     /// directly; `{global, Name}` / `{via, Mod, Name}` resolve to a pid via
     /// `global:whereis_name(Name)` / `Mod:whereis_name(Name)` eval (the off-VM
     /// resolver -- resolution IS eval by definition). A registry that returns a
     /// non-pid (`undefined`) is a resolution failure.
-    async fn resolve_dest(&self, dest: Dest, timeout: Duration) -> Result<SendDest, ResolveError> {
+    async fn resolve_dest(
+        &self,
+        dest: NodeDest,
+        timeout: Duration,
+    ) -> Result<SendDest, ResolveError> {
         match dest {
-            Dest::Pid(pid) => Ok(pid_to_send_dest(pid, self.eval.node())),
-            Dest::Name(name) => Ok(SendDest::LocalName(name)),
-            Dest::NameOnNode(name, node) => Ok(name_to_send_dest(name, node, self.eval.node())),
-            Dest::Global(name) => self.resolve_whereis("global", &name, timeout).await,
-            Dest::Via(module, name) => self.resolve_whereis(module.as_str(), &name, timeout).await,
+            NodeDest::Process(handle) => {
+                if !handle.belongs_to(self) {
+                    return Err(ResolveError::ForeignProcessHandle {
+                        pid: handle.into_pid(),
+                    });
+                }
+                Ok(pid_to_send_dest(handle.into_pid(), self.eval.node()))
+            }
+            NodeDest::Name(name) => Ok(SendDest::LocalName(name)),
+            NodeDest::NameOnNode(name, node) => Ok(name_to_send_dest(name, node, self.eval.node())),
+            NodeDest::Global(name) => self.resolve_whereis("global", &name, timeout).await,
+            NodeDest::Via(module, name) => {
+                self.resolve_whereis(module.as_str(), &name, timeout).await
+            }
+        }
+    }
+
+    fn resolve_dest_blocking(&self, dest: NodeDest) -> Result<SendDest, NodeDestError> {
+        match dest {
+            NodeDest::Process(handle) => {
+                if !handle.belongs_to(self) {
+                    return Err(NodeDestError::ForeignProcessHandle {
+                        pid: handle.into_pid(),
+                    });
+                }
+                Ok(pid_to_send_dest(handle.into_pid(), self.eval.node()))
+            }
+            NodeDest::Name(name) => Ok(SendDest::LocalName(name)),
+            NodeDest::NameOnNode(name, node) => Ok(name_to_send_dest(name, node, self.eval.node())),
+            NodeDest::Global(_) | NodeDest::Via(_, _) => Err(NodeDestError::NeedsAsyncResolver),
         }
     }
 
@@ -629,17 +804,18 @@ impl Node {
         }
     }
 
-    /// Spawn a native Rust gen_server `G` on the running VM, registered under
-    /// `name`, and return its pid (v0.8 C3). The C1 service home reached off-VM:
-    /// the actual spawn (mint pid + register + `G::init` + launch the drive task)
-    /// runs on the scheduler thread through the C1 `SpawnChildRequest` seam --
-    /// under `&mut Scheduler`, `catch_unwind`-guarded -- and the drive task rides
-    /// the VM's own runtime (`Handle::current()` on the entered scheduler thread).
+    /// Spawn a native Rust gen_server `G`, register it under `name`, and return
+    /// a VM-scoped [`ProcessHandle`]. Construction and registration run on the
+    /// scheduler thread; the service drive task uses the VM's runtime.
     ///
     /// Blocking: the caller parks until the scheduler runs the factory and
     /// replies. This is a blocking setup operation; call it outside a Tokio
     /// worker or use `tokio::task::spawn_blocking`.
-    pub fn spawn_gen_server<G>(&self, name: Atom, init_args: EtfTerm) -> Result<Pid, SpawnError>
+    pub fn spawn_gen_server<G>(
+        &self,
+        name: Atom,
+        init_args: EtfTerm,
+    ) -> Result<ProcessHandle, SpawnError>
     where
         G: GenServer + 'static,
     {
@@ -659,10 +835,11 @@ impl Node {
                 reply: reply_tx,
             })
             .map_err(|_| SpawnError::SchedulerGone)?;
-        reply_rx
+        let pid = reply_rx
             .recv()
             .map_err(|_| SpawnError::SchedulerGone)?
-            .map_err(map_gen_server_spawn_error)
+            .map_err(map_gen_server_spawn_error)?;
+        Ok(self.bind_pid(pid))
     }
 
     /// Spawn a [`TypedGenServer`] whose callbacks receive decoded protocol
@@ -670,7 +847,11 @@ impl Node {
     /// The caller constructs the service with ordinary Rust values before
     /// spawning it. The spawn itself has the same blocking contract as
     /// [`Node::spawn_gen_server`].
-    pub fn spawn_typed_gen_server<T>(&self, name: Atom, service: T) -> Result<Pid, SpawnError>
+    pub fn spawn_typed_gen_server<T>(
+        &self,
+        name: Atom,
+        service: T,
+    ) -> Result<ProcessHandle, SpawnError>
     where
         T: TypedGenServer,
     {
@@ -690,10 +871,11 @@ impl Node {
                 reply: reply_tx,
             })
             .map_err(|_| SpawnError::SchedulerGone)?;
-        reply_rx
+        let pid = reply_rx
             .recv()
             .map_err(|_| SpawnError::SchedulerGone)?
-            .map_err(map_gen_server_spawn_error)
+            .map_err(map_gen_server_spawn_error)?;
+        Ok(self.bind_pid(pid))
     }
 
     /// Spawn a typed native process spec in its selected home.
@@ -710,12 +892,12 @@ impl Node {
     pub fn spawn_process<H: ProcessHome>(
         &self,
         spec: ProcessSpec<H>,
-    ) -> Result<Pid, SpawnProcessError> {
+    ) -> Result<ProcessHandle, SpawnProcessError> {
         H::spawn(self, spec)
     }
 
-    /// Push a built spawn factory through the C1 [`SpawnChildRequest`] seam and
-    /// block for the minted pid (the fast half of a tier spawn: the factory
+    /// Push a built spawn factory through [`SpawnChildRequest`] and block for
+    /// the minted pid (the fast half of a tier spawn: the factory
     /// returns the pid immediately, never blocking on init).
     fn run_spawn_factory(&self, factory: SpawnChildFactory) -> Result<Pid, SpawnProcessError> {
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
@@ -781,7 +963,7 @@ impl Node {
 }
 
 impl ProcessHome for home::AsyncTask {
-    fn spawn(node: &Node, spec: ProcessSpec<Self>) -> Result<Pid, SpawnProcessError> {
+    fn spawn(node: &Node, spec: ProcessSpec<Self>) -> Result<ProcessHandle, SpawnProcessError> {
         let ProcessSpec {
             name,
             home,
@@ -794,11 +976,12 @@ impl ProcessHome for home::AsyncTask {
         let factory = async_spawn_factory(home.body, name, link_to_parent, trap_exit, latch);
         let pid = node.run_spawn_factory(factory)?;
         node.await_init(pid, ack_rx, init_timeout)
+            .map(|pid| node.bind_pid(pid))
     }
 }
 
 impl ProcessHome for home::Thread {
-    fn spawn(node: &Node, spec: ProcessSpec<Self>) -> Result<Pid, SpawnProcessError> {
+    fn spawn(node: &Node, spec: ProcessSpec<Self>) -> Result<ProcessHandle, SpawnProcessError> {
         let permit = node
             .thread_pool
             .try_acquire()
@@ -816,11 +999,12 @@ impl ProcessHome for home::Thread {
             thread_spawn_factory(home.body, name, link_to_parent, trap_exit, latch, permit);
         let pid = node.run_spawn_factory(factory)?;
         node.await_init(pid, ack_rx, init_timeout)
+            .map(|pid| node.bind_pid(pid))
     }
 }
 
 impl ProcessHome for home::Fiber {
-    fn spawn(node: &Node, spec: ProcessSpec<Self>) -> Result<Pid, SpawnProcessError> {
+    fn spawn(node: &Node, spec: ProcessSpec<Self>) -> Result<ProcessHandle, SpawnProcessError> {
         let ProcessSpec {
             name,
             home,
@@ -843,6 +1027,7 @@ impl ProcessHome for home::Fiber {
         )?;
         let pid = node.run_spawn_factory(factory)?;
         node.await_init(pid, ack_rx, init_timeout)
+            .map(|pid| node.bind_pid(pid))
     }
 }
 
@@ -978,6 +1163,11 @@ impl std::error::Error for SpawnError {
 /// Why a `{global, _}` or `{via, _, _}` destination could not be resolved.
 #[derive(Debug)]
 pub enum ResolveError {
+    /// A process handle belongs to another VM.
+    ForeignProcessHandle {
+        /// The canonical pid carried by the rejected handle.
+        pid: Pid,
+    },
     /// Calling the destination registry's `whereis_name/1` failed.
     Eval {
         /// Registry module (`global` or the requested `via` module).
@@ -997,6 +1187,9 @@ pub enum ResolveError {
 impl std::fmt::Display for ResolveError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::ForeignProcessHandle { pid } => {
+                write!(f, "process handle for {pid:?} belongs to another VM")
+            }
             Self::Eval { module, source } => {
                 write!(f, "{module}:whereis_name/1 failed: {source}")
             }
@@ -1011,10 +1204,35 @@ impl std::error::Error for ResolveError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Eval { source, .. } => Some(source),
-            Self::NotPid { .. } => None,
+            Self::ForeignProcessHandle { .. } | Self::NotPid { .. } => None,
         }
     }
 }
+
+/// Why a destination cannot be used by a blocking [`Node`] operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NodeDestError {
+    /// The process handle was created by another VM's `Node`.
+    ForeignProcessHandle {
+        /// The canonical pid carried by the rejected handle.
+        pid: Pid,
+    },
+    /// Global and via names require the async resolver.
+    NeedsAsyncResolver,
+}
+
+impl std::fmt::Display for NodeDestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ForeignProcessHandle { pid } => {
+                write!(f, "process handle for {pid:?} belongs to another VM")
+            }
+            Self::NeedsAsyncResolver => f.write_str("destination requires the async resolver"),
+        }
+    }
+}
+
+impl std::error::Error for NodeDestError {}
 
 /// Why a [`Node::call`] did not produce a decoded reply.
 #[derive(Debug)]
@@ -1032,12 +1250,12 @@ pub enum CallError {
     InvalidReply(String),
     /// A `{global,_}`/`{via,_,_}` dest could not be resolved to a pid (the
     /// `whereis_name` eval failed, or returned a non-pid). The blocking twin
-    /// `call_blocking` reports these dests as [`Self::UnresolvedDest`] instead
+    /// `call_blocking` reports these dests as [`Self::Destination`] instead
     /// (it cannot await the resolver).
     Resolve(ResolveError),
     /// The blocking-twin path was handed a `{global,_}`/`{via,_,_}` dest, which
     /// only the async `call` resolves.
-    UnresolvedDest(DestError),
+    Destination(NodeDestError),
 }
 
 impl std::fmt::Display for CallError {
@@ -1049,7 +1267,7 @@ impl std::fmt::Display for CallError {
             Self::Decode(error) => write!(f, "call reply decode failed: {error}"),
             Self::InvalidReply(detail) => write!(f, "invalid call reply: {detail}"),
             Self::Resolve(error) => write!(f, "call destination resolution failed: {error}"),
-            Self::UnresolvedDest(e) => write!(f, "call destination unresolved: {e}"),
+            Self::Destination(e) => write!(f, "call destination invalid: {e}"),
         }
     }
 }
@@ -1060,7 +1278,7 @@ impl std::error::Error for CallError {
             Self::Dispatch(error) => Some(error),
             Self::Decode(error) => Some(error),
             Self::Resolve(error) => Some(error),
-            Self::UnresolvedDest(error) => Some(error),
+            Self::Destination(error) => Some(error),
             _ => None,
         }
     }
@@ -1116,18 +1334,6 @@ fn name_to_send_dest(name: Atom, node: Atom, local_node: &Atom) -> SendDest {
         SendDest::LocalName(name)
     } else {
         SendDest::RemoteName { node, name }
-    }
-}
-
-/// Map a directly addressable [`Dest`] onto the substrate's [`SendDest`].
-/// `{global,_}` and `{via,_,_}` require async resolver calls and are rejected by
-/// the blocking path.
-fn dest_to_send_dest(dest: Dest, local_node: &Atom) -> Result<SendDest, DestError> {
-    match dest {
-        Dest::Pid(pid) => Ok(pid_to_send_dest(pid, local_node)),
-        Dest::Name(name) => Ok(SendDest::LocalName(name)),
-        Dest::NameOnNode(name, node) => Ok(name_to_send_dest(name, node, local_node)),
-        Dest::Global(_) | Dest::Via(..) => Err(DestError::NeedsResolver),
     }
 }
 

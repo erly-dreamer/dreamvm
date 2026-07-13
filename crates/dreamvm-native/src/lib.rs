@@ -105,15 +105,16 @@ pub mod codec {
 pub mod messaging {
     //! The typed mailbox vocabulary (from `dreamvm-messaging`).
     //!
-    //! **Stability: experimental.** The C-phase messaging surface, still
-    //! growing (the Node handle + kernel-event deliveries land alongside).
+    //! **Stability: experimental.** This vocabulary may change before 1.0.
     //!
     //! [`Delivery`] is the OTP envelope unwrapped exactly once -- one match
     //! for calls, casts, and (later) signals and cluster events; [`classify`]
     //! is that unwrap. [`Request`] (with the `#[reply(T)]` derive) defines a
-    //! call shape once; [`ReplyTo`] is the reply capability as DATA. [`Dest`]
-    //! / [`IntoDest`] are the OTP destination grammar; [`DestError`] /
-    //! [`ReplyError`] are what you match on when they fail.
+    //! call shape once; [`ReplyTo`] is the reply capability as data. [`Dest`]
+    //! / [`IntoDest`] are the in-VM OTP destination grammar; [`DestError`] /
+    //! [`ReplyError`] are what you match on when they fail. Off-VM
+    //! [`Node`](crate::process::Node) operations use VM-scoped
+    //! [`NodeDest`](crate::process::NodeDest) instead.
     pub use dreamvm_messaging::traits::Request;
     pub use dreamvm_messaging::{
         Delivery, Dest, DestError, IntoDest, OffHeapTerm, ReplyError, ReplyTo, classify,
@@ -167,6 +168,15 @@ pub mod process {
     //! fiber process tiers are available and still evolving. Scheduler-level
     //! host integration lives in [`crate::host`].
     //!
+    //! [`Node`] spawn methods return a VM-scoped [`ProcessHandle`]. Call or send
+    //! through the handle directly, or pass it as a [`NodeDest`] to the `Node`
+    //! that created it. Independent local VMs can mint equal canonical [`Pid`]
+    //! values, so `Node` deliberately does not accept a raw pid as a
+    //! destination. [`Node::bind_pid`] is the explicit bridge when a canonical
+    //! pid arrived through another trusted channel. `ProcessHandle::pid` and
+    //! its [`Encode`](crate::codec::Encode) implementation expose the ordinary
+    //! BEAM identity for protocols and diagnostics.
+    //!
     //! ## The bare process tiers (async + thread + fiber)
     //!
     //! For a native process that is NOT gen_server-shaped -- an I/O fan-out loop,
@@ -208,9 +218,9 @@ pub mod process {
     //! types the host API speaks.
     pub use dreamvm_host_runtime::{
         AsyncCtx, CallError, EvalDispatchError, EvalError, ExitReason, ExitReasonExt, HandleCall,
-        NativeFiber, NoMessage, Node, ProcessSpec, RecvTimeout, ResolveError, SendError,
-        SpawnError, SpawnProcessError, ThreadCtx, TypedAction, TypedCallReply, TypedGenServer,
-        calls,
+        IntoNodeDest, NativeFiber, NoMessage, Node, NodeDest, NodeDestError, ProcessHandle,
+        ProcessSpec, RecvTimeout, ResolveError, SendError, SpawnError, SpawnProcessError,
+        ThreadCtx, TypedAction, TypedCallReply, TypedGenServer, calls,
     };
     pub use dreamvm_host_runtime::{register_native_fiber, register_native_typed_gen_server};
     // The fiber (`sync`) tier's body handle + verbs (v0.8 D3). The fiber's own
@@ -362,10 +372,10 @@ pub mod prelude {
     pub use crate::process::{
         AsyncCtx, Atom, CallError, Deadline, EtfTerm, EvalDispatchError, EvalError, ExitReason,
         ExitReasonExt, Fiber, FiberCallError, FiberRecvTimeout, FiberUnroutableDest, HandleCall,
-        NativeFiber, NoMessage, Node, NodeName, Pid, Port, ProcessSpec, RecvTimeout, Ref,
-        ResolveError, SendError, SpawnError, SpawnProcessError, ThreadCtx, TypedAction,
-        TypedCallReply, TypedGenServer, calls, register_native_fiber,
-        register_native_typed_gen_server,
+        IntoNodeDest, NativeFiber, NoMessage, Node, NodeDest, NodeDestError, NodeName, Pid, Port,
+        ProcessHandle, ProcessSpec, RecvTimeout, Ref, ResolveError, SendError, SpawnError,
+        SpawnProcessError, ThreadCtx, TypedAction, TypedCallReply, TypedGenServer, calls,
+        register_native_fiber, register_native_typed_gen_server,
     };
     pub use crate::resources::{
         NifResource, OnOwnerDown, Resource, ResourceError, ResourceRef, ResourceState, resource,

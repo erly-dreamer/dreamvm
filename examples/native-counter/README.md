@@ -6,8 +6,8 @@ the smallest complete native process journey:
 - define a request and its reply type;
 - implement a typed gen server;
 - start DREAM inside the Rust application;
-- spawn the service and receive its pid;
-- make a typed call through the public `dreamvm-native` facade.
+- spawn the service and receive a VM-scoped process handle;
+- make typed calls through that handle.
 
 It does not require an Erlang or Elixir installation. From the DREAM repository
 root, run:

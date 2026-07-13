@@ -364,19 +364,22 @@ mod end_to_end {
         let vm = dreamvm_test::LiveVm::new();
         let node = vm.node().clone();
 
-        node.spawn_typed_gen_server(atom("typed_counter"), TypedCounter { total: 0 })
+        let counter = node
+            .spawn_typed_gen_server(atom("typed_counter"), TypedCounter { total: 0 })
             .expect("spawn typed counter through the Node");
 
         assert_eq!(
-            node.call_blocking(atom("typed_counter"), AddPair { a: 20, b: 22 })
+            counter
+                .call_blocking(AddPair { a: 20, b: 22 })
                 .expect("add pair"),
             42_i64
         );
         assert_eq!(
-            node.call_blocking(atom("typed_counter"), ReadTotal)
-                .expect("read total"),
+            counter.call_blocking(ReadTotal).expect("read total"),
             Total { value: 42 }
         );
+        let _: &Pid = counter.pid();
+        let _: NodeDest = counter.into_node_dest();
     }
 
     // The D1 async tier reached one-dependency-only: a `ProcessSpec::async_task`

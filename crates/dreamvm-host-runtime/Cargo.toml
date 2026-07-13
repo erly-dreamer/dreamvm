@@ -30,12 +30,13 @@ dreamvm-distribution = { path = "../dreamvm-distribution" }
 dreamvm-node-substrate = { path = "../dreamvm-node-substrate" }
 dreamvm-etf = { path = "../dreamvm-etf" }
 dreamvm-process = { path = "../dreamvm-process" }
-# v0.8 C3: the Node handle's typed surface. The codec (Encode/Decode/TermRef)
-# encodes eval args + decodes the reply into Rust values; `dreamvm-sched`
-# already depends on it, so the layer-8 -> codec edge is downward + acyclic.
+# The Node handle's typed surface. The codec encodes eval arguments, process
+# handles, and messages, then decodes replies into Rust values. `dreamvm-sched`
+# already depends on it, so the layer-8 -> codec edge is downward and acyclic.
 dreamvm-nif = { path = "../dreamvm-nif" }
-# v0.8 C3: Node::send/call speak the messaging vocabulary (IntoDest/Dest,
-# Request + its Reply). `dreamvm-sched` already depends on it -- downward + acyclic.
+# Node calls use the messaging request/reply vocabulary. Host-side destinations
+# are owned by this crate. `dreamvm-sched` already depends on messaging, so the
+# edge remains downward and acyclic.
 dreamvm-messaging = { path = "../dreamvm-messaging" }
 # v0.8 C6: the typed ETS table facade composes the codec (dreamvm-nif) with the
 # bare-Term registry. dreamvm-ets is layer 7; this crate is layer 8, so the edge

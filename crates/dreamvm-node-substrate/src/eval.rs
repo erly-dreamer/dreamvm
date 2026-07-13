@@ -106,6 +106,16 @@ pub struct EvalHandle {
 }
 
 impl EvalHandle {
+    /// Whether two handles feed the same VM-owned eval registry.
+    ///
+    /// Used by the host facade to scope process handles without exposing the
+    /// registry itself. Every `Scheduler::eval_handle` for one VM clones the
+    /// same registry `Arc`; independent VMs never do.
+    #[doc(hidden)]
+    pub fn shares_vm_ingress_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.pending, &other.pending)
+    }
+
     /// Build a handle from the scheduler's eval wiring. Called by
     /// `Scheduler::eval_handle`; not constructed directly by consumers.
     ///

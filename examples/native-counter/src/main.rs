@@ -58,11 +58,11 @@ fn run() -> Result<(Count, CurrentCount), Box<dyn std::error::Error>> {
     let node = dream.node();
     let name = Atom::from_utf8(b"counter").expect("counter is a valid atom");
 
-    // The service receives a normal BEAM pid. That same value is accepted by
-    // the typed call API without an adapter or internal VM identity type.
-    let pid = node.spawn_typed_gen_server(name, Counter { value: 0 })?;
-    let incremented = node.call_blocking(pid.clone(), Increment { by: 42 })?;
-    let current = node.call_blocking(pid, Get)?;
+    // The handle keeps off-VM routing attached to this DREAM instance. Its
+    // `pid()` remains the ordinary canonical BEAM pid used on the wire.
+    let counter = node.spawn_typed_gen_server(name, Counter { value: 0 })?;
+    let incremented = counter.call_blocking(Increment { by: 42 })?;
+    let current = counter.call_blocking(Get)?;
 
     dream.stop();
     Ok((incremented, current))

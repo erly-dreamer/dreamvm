@@ -25,6 +25,21 @@ The default configuration runs one local scheduler on a dedicated thread with
 an empty BEAM code path. It does not start distribution, EPMD, signal handling,
 or a full OTP boot sequence.
 
+## Address spawned processes
+
+`Node::spawn_gen_server`, `spawn_typed_gen_server`, and `spawn_process` return a
+`ProcessHandle`. Prefer `handle.call(...)`, `handle.call_blocking(...)`, and
+`handle.send(...)` for off-VM work. The handle binds its canonical BEAM pid to
+the DREAM instance that created it, so equal `nonode@nohost` pid values from
+independent VMs cannot be confused.
+
+Use `handle.pid()` when a protocol or log needs the canonical pid. The handle
+also implements `Encode`, so embedding it in a typed request produces the same
+BEAM pid term. If a raw pid arrives from a trusted external source,
+`node.bind_pid(pid)` explicitly binds subsequent routing to that `Node`.
+Registered names remain accepted directly; global and via names use
+`NodeDest::global(...)` and `NodeDest::via(...)`.
+
 Only one `Dream` may run in a process at a time. Starting a second instance
 returns `BootError::AlreadyRunning`. The host binary must use
 `panic = "unwind"`; `Dream::start` rejects `panic = "abort"` because native

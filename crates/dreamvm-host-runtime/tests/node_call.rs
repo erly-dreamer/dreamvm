@@ -17,9 +17,9 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_host_runtime::{CallError, SchedulerRuntime, SpawnError, spawn_gen_server};
+use dreamvm_host_runtime::{CallError, NodeDest, SchedulerRuntime, SpawnError, spawn_gen_server};
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
-use dreamvm_messaging::{Dest, Request};
+use dreamvm_messaging::Request;
 use dreamvm_nif::{Decode, Encode};
 use dreamvm_sched::Scheduler;
 use dreamvm_term::{AtomIndex, OffHeapTerm, Term};
@@ -63,9 +63,9 @@ impl AtomLowerer for TableLowerer<'_> {
 }
 
 /// A `{via, Module, Name}` dest whose registry Name is an atom.
-fn via_dest(module: &str, name: &str) -> Dest {
+fn via_dest(module: &str, name: &str) -> NodeDest {
     let name_term = OffHeapTerm::detach(&Term::atom_indexed(AtomIndex::pack(atom(name), 0, 0)));
-    Dest::Via(atom(module), name_term)
+    NodeDest::Via(atom(module), name_term)
 }
 
 fn int_of(t: &EtfTerm) -> i64 {
@@ -211,9 +211,9 @@ async fn multi_call_scatters_and_gathers_partial_results() {
     let node = vm.node().clone();
 
     let dests = vec![
-        Dest::Name(atom("sum_a")),
-        Dest::Name(atom("sum_b")),
-        Dest::Name(atom("nonexistent")),
+        NodeDest::Name(atom("sum_a")),
+        NodeDest::Name(atom("sum_b")),
+        NodeDest::Name(atom("nonexistent")),
     ];
     let (replies, failed) = node
         .multi_call(
@@ -231,14 +231,14 @@ async fn multi_call_scatters_and_gathers_partial_results() {
     let replied: Vec<&str> = replies
         .iter()
         .map(|(d, _)| match d {
-            Dest::Name(a) => a.as_str(),
+            NodeDest::Name(a) => a.as_str(),
             _ => "?",
         })
         .collect();
     assert!(replied.contains(&"sum_a") && replied.contains(&"sum_b"));
 
     assert_eq!(failed.len(), 1, "the absent dest is the only non-replier");
-    assert!(matches!(&failed[0], Dest::Name(a) if a.as_str() == "nonexistent"));
+    assert!(matches!(&failed[0], NodeDest::Name(a) if a.as_str() == "nonexistent"));
 
     drop(vm);
 }
@@ -254,11 +254,11 @@ fn multi_call_blocking_gathers_partial_results_off_the_worker() {
     }
     let vm = SchedulerRuntime::spawn(sched);
 
-    let (replies, failed): (Vec<(Dest, i64)>, Vec<Dest>) = vm.node().multi_call_blocking(
+    let (replies, failed): (Vec<(NodeDest, i64)>, Vec<NodeDest>) = vm.node().multi_call_blocking(
         vec![
-            Dest::Name(atom("msum_a")),
-            Dest::Name(atom("msum_b")),
-            Dest::Name(atom("gone")),
+            NodeDest::Name(atom("msum_a")),
+            NodeDest::Name(atom("msum_b")),
+            NodeDest::Name(atom("gone")),
         ],
         SumReq { a: 20, b: 22 },
         std::time::Duration::from_secs(2),
@@ -267,7 +267,7 @@ fn multi_call_blocking_gathers_partial_results_off_the_worker() {
     assert_eq!(replies.len(), 2, "both live servers replied");
     assert!(replies.iter().all(|(_, r)| *r == 42));
     assert_eq!(failed.len(), 1, "the absent dest is the sole non-replier");
-    assert!(matches!(&failed[0], Dest::Name(a) if a.as_str() == "gone"));
+    assert!(matches!(&failed[0], NodeDest::Name(a) if a.as_str() == "gone"));
 
     drop(vm);
     drop(rt);
@@ -396,7 +396,11 @@ fn spawn_gen_server_through_the_node_then_call_it() {
         .node()
         .spawn_gen_server::<Sum>(atom("sum2"), EtfTerm::Nil)
         .expect("spawn sum2 through the node");
-    assert_eq!(pid.node().as_str(), NODE, "the spawned pid is node-local");
+    assert_eq!(
+        pid.pid().node().as_str(),
+        NODE,
+        "the spawned pid is node-local"
+    );
 
     let reply: i64 = vm
         .node()
@@ -496,14 +500,14 @@ fn call_to_an_unresolved_global_dest_is_a_typed_error() {
     // `{global, Name}` needs an off-VM resolver (a follow-on) -- a typed error,
     // not a hang.
     let outcome: Result<i64, CallError> = vm.node().call_blocking(
-        dreamvm_messaging::Dest::Global(dreamvm_term::OffHeapTerm::detach(
+        NodeDest::Global(dreamvm_term::OffHeapTerm::detach(
             &dreamvm_term::Term::atom_indexed(dreamvm_term::AtomIndex::pack(atom("svc"), 0, 0)),
         )),
         SumReq { a: 1, b: 1 },
     );
     assert!(
-        matches!(outcome, Err(CallError::UnresolvedDest(_))),
-        "a global dest must be a typed UnresolvedDest error, got {outcome:?}"
+        matches!(outcome, Err(CallError::Destination(_))),
+        "a global dest must be a typed destination error, got {outcome:?}"
     );
 
     drop(vm);

@@ -1,17 +1,12 @@
 # dreamvm-native
 
-Status: active SDK facade
-Layer: 10 (a new TOP assembly layer; see
-`crates/xtask/src/main.rs::layer_map`).
+Layer: 10 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
 
-The author's front door. Everything the v0.8 interop design builds IS
-an Erlang/OTP interop SDK, so it ships as one: a THIN assembly crate
-that re-exports the landed author surface behind a single dependency.
-There is NO logic here -- no type is defined, no behaviour lives here,
-so it can never fork behaviour. A missing upstream piece is a bug in
-the increment that owns it, never a shim added here.
+`dreamvm-native` is the public Rust SDK for native services and embedded DREAM
+applications. It is an assembly crate: behavior lives in the lower-level owner
+crates and this crate presents a curated, one-dependency API.
 
 An author adds `dreamvm-native` to `[dependencies]` (and
 `dreamvm-test` to `[dev-dependencies]`) and reaches the whole surface
@@ -22,11 +17,12 @@ through `dreamvm_native::prelude::*`:
   `ConvError`, `BigInt`, `IoData`.
 - **messaging** (from `dreamvm-messaging`): `Delivery` + `classify`,
   `ReplyTo`, `Request` (trait + derive), `Dest` / `IntoDest`, and the
-  `DestError` / `ReplyError` an author matches on.
+  `DestError` / `ReplyError` used inside VM processes.
 - **env** (from `dreamvm-bif-traits`): `Env`, `BifEnv`, and the
   suspend poles (`CanSuspend` / `NoSuspend`, and the governing `Pole`
   / `IsSuspendable` traits).
 - **process homes** (from `dreamvm-host-runtime`): `Node`,
+  VM-scoped `ProcessHandle`, host-side `NodeDest` / `IntoNodeDest`,
   `TypedGenServer`, `calls!`, `HandleCall`, `TypedCallReply`, and
   `TypedAction`, plus the async, fiber, and bounded-thread process APIs.
   Scheduler-level gen_server and supervisor integration is available through

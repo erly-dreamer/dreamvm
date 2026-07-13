@@ -107,12 +107,12 @@ pub struct ProcessIdentity {
     pub port: Port,
 }
 
-pub fn spawned_pid_as_destination(pid: Pid) -> Dest {
-    pid.into_dest()
+pub fn spawned_process_as_destination(process: ProcessHandle) -> NodeDest {
+    process.into_node_dest()
 }
 
-pub async fn send_to_spawned(node: &Node, pid: Pid, message: &Ping) -> Result<(), SendError> {
-    node.send(pid, message).await
+pub async fn send_to_spawned(process: &ProcessHandle, message: &Ping) -> Result<(), SendError> {
+    process.send(message).await
 }
 
 pub fn exited_pid(delivery: Delivery<Ping>) -> Option<Pid> {
@@ -224,8 +224,11 @@ mod tests {
                 .is_some_and(|error| error.is::<EvalDispatchError>())
         );
 
-        let call = CallError::UnresolvedDest(DestError::NeedsResolver);
-        assert!(call.source().is_some_and(|error| error.is::<DestError>()));
+        let call = CallError::Destination(NodeDestError::NeedsAsyncResolver);
+        assert!(
+            call.source()
+                .is_some_and(|error| error.is::<NodeDestError>())
+        );
 
         let decode = EvalError::Decode(ConvError::WrongType {
             expected: "integer",

@@ -1,7 +1,5 @@
 # dreamvm-host-runtime
 
-Status: ready
-
 Layer: 8 (`crates/xtask/src/main.rs::layer_map`)
 
 ## Purpose
@@ -85,9 +83,14 @@ cooperate through the fiber receive, sleep, send, and call operations.
 - `Node::eval` and `Node::eval_blocking` execute an MFA on a transient,
   crash-isolated process. Raised exceptions retain class, reason, and
   stacktrace in `EvalError::Raised`.
-- `Node::call`, `call_blocking`, `multi_call`, and `multi_call_blocking` use the
-  ordinary OTP alias-form gen_call wire and typed `Request::Reply` decoding.
-- `Node::send` implements fire-and-forget BEAM send semantics.
+- `Node` spawn methods return a `ProcessHandle`, which binds the canonical pid
+  to that VM's off-VM ingress. The handle provides `call`, `call_blocking`, and
+  `send` methods and encodes as its canonical pid.
+- `Node::call`, `call_blocking`, `multi_call`, and `multi_call_blocking` accept
+  `NodeDest`: a VM-scoped process handle or registered/global/via address. A raw
+  pid is accepted only through the explicit `Node::bind_pid` operation.
+- `Node::send` uses the same destination rules and implements fire-and-forget
+  BEAM send semantics.
 - `Node::compile_and_load` compiles in-memory Erlang source through the OTP
   compiler running inside DREAM, then loads the resulting module.
 - `Node::spawn_gen_server`, `spawn_typed_gen_server`, and `spawn_process` expose
@@ -209,6 +212,10 @@ whether their command was accepted by a live task. `PgHostEvents` and
   process heap.
 - Atoms, pids, refs, and node names use the canonical erly identity types.
   DREAM wrappers provide VM packing; they do not fork identity.
+- Off-VM local process addresses carry a private VM scope beside the canonical
+  pid. A `Node` rejects a `ProcessHandle` created by another VM before placing
+  work on its ingress queue. In-VM `Env` and `Dest` semantics remain ordinary
+  BEAM semantics.
 - Author-facing process starts bind the registered name to the mailbox-backed
   pid before reporting success. Name collisions fail the start and release the
   newly allocated process slot. Lower-level host installers settle registration

@@ -10,6 +10,11 @@ builders include `link_to_parent`, `trap_exit`, and `init_timeout`.
 spawnable types happens via link-time inventory -- no init order, no
 manual wiring, name collisions fail at boot, loudly.
 
+The spawn result is a `ProcessHandle`, not a bare off-VM pid. It provides typed
+call and send methods while retaining the canonical pid through `pid()` and
+`Encode`. This scope exists only at the Rust host boundary; the process itself
+still has an ordinary BEAM pid and mailbox.
+
 **Remote native spawn (the homogeneous-cluster superpower).** BEAM can
 `spawn(Node, M, F, A)` because code loads anywhere; DREAM can promise
 something C BEAM cannot: in a DREAM cluster every node runs the same

@@ -104,7 +104,7 @@ fn init_ack_on_ready_for_a_loopless_body() {
     });
 
     let pid = node.spawn_process(spec).expect("spawn acked via ready()");
-    assert_eq!(pid.node().as_str(), NODE);
+    assert_eq!(pid.pid().node().as_str(), NODE);
     drop(vm);
 }
 
@@ -120,7 +120,7 @@ fn init_ack_on_completion_for_a_fire_and_forget_body() {
     let pid = node
         .spawn_process(spec)
         .expect("spawn acked via completion");
-    assert_eq!(pid.node().as_str(), NODE);
+    assert_eq!(pid.pid().node().as_str(), NODE);
     drop(vm);
 }
 
@@ -203,7 +203,7 @@ fn trapping_peer_observes_a_linked_exit_as_delivery_exit() {
         ctx.ready();
         Err(ExitReason::shutdown("worker_done".to_owned()))
     })
-    .link_to_parent(observer.clone());
+    .link_to_parent(observer.pid().clone());
     node.spawn_process(worker_spec).expect("spawn worker");
 
     let seen = rx

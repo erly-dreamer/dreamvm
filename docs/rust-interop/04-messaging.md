@@ -244,9 +244,19 @@ invalid targets. `IntoDest` covers `Pid`, registered names,
 `(name, node)`, `{global, Name}`, and via-tuples (`{via, Mod, Name}`
 resolves through the via-module exactly as OTP's `gen` does) -- the
 full OTP destination grammar, so idiomatic Elixir addressing reaches
-native processes and vice versa. Off-process contexts send through `Node` (bounded
-ingress -- external producers get backpressure, they do not grow VM
-memory). Cross-process messages are copied into receiver-owned storage
+native processes and vice versa.
+
+Off-VM Rust code uses `ProcessHandle` and `NodeDest` instead. Spawn methods
+return a handle whose private VM scope sits beside its canonical pid. Calling
+or sending through that handle cannot be redirected into an independent local
+VM that happens to mint the same pid value. Registered names, `{name, node}`,
+`NodeDest::global`, and `NodeDest::via` remain available through `Node`.
+Converting a raw canonical pid into an off-VM handle requires the explicit
+`Node::bind_pid` assertion. The handle's `pid()` accessor and `Encode`
+implementation retain the ordinary BEAM identity for messages and logs.
+
+Off-process sends use bounded ingress, so external producers receive
+backpressure rather than growing VM memory. Cross-process messages are copied into receiver-owned storage
 at the boundary (and, for fiber receivers, land off-heap by the tier's
 `message_queue_data` contract -- `03-env-and-suspend.md`).
 
