@@ -29,6 +29,8 @@ pure-Rust crate covers at the project's stable-release maturity bar:
   arithmetic; no maintained pure-Rust ECDSA backend exists.
 - **Ed448** -- `ed448-goldilocks` is pre-release.
 - **X448** -- no stable, maintained pure-Rust implementation is available.
+- **RSA X9.31 signatures** -- the stable Rust RSA crates do not implement this
+  legacy padding mode.
 - **DSS / DSA** -- `dsa` 0.7 is stable but legacy; deferred as a pure-Rust dep.
 - **SLH-DSA** (FIPS 205) -- `slh-dsa` is RC-only.
 
@@ -143,11 +145,11 @@ pure-Rust ecosystem.
   differential test suite) so the C path cannot rot silently.
 - Newly reachable under `c-openssl`: ECDSA + ECDH over the full brainpool set
   (`brainpoolP160/192/224/256/320/384/512 r1|t1`) and the binary (`sect*`/`c2*`)
-  curves; X448 key generation/agreement; Ed448 sign/verify/generate; DSS/DSA
-  sign/verify/generate. Advertised in
-  `supports(curves)` / `supports(public_keys)` (`+ ec_gf2m`, `+ dss`) only in
-  that build. (The `P160/192/224` sizes were closed after this ADR's initial
-  draft -- see the correction below.)
+  curves; X448 key generation/agreement; RSA X9.31 sign/verify; Ed448
+  sign/verify/generate; DSS/DSA sign/verify/generate. Advertised in the relevant
+  `supports` category only in that build (`+ ec_gf2m`, `+ dss`, and
+  `+ rsa_x931_padding`). (The `P160/192/224` sizes were closed after this ADR's
+  initial draft -- see the correction below.)
 - **Brainpool `P160/192/224` ARE backed** (corrects this ADR's original draft,
   which listed them as `notsup`). The `openssl` crate omits typed `Nid` constants
   for them, but `Nid::from_raw` -- a safe `const fn` -- fed the stable OpenSSL

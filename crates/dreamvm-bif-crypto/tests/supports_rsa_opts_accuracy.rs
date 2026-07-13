@@ -21,9 +21,8 @@
 //! - `rsa_oaep_label`          (OAEP label bytes)
 //! - `rsa_pss_saltlen`         (PSS sign/verify salt length)
 //!
-//! Honest absent (DREAM does not implement, correctly not advertised):
-//! - `rsa_x931_padding`        (raises notsup -- no backend)
-//! - `signature_md`            (not wired in sign/verify paths)
+//! The optional OpenSSL backend adds X9.31 signatures and advertises
+//! `rsa_x931_padding` only in that build. `signature_md` remains absent.
 //!
 //! The `supports_rsa_opts_advertises_all_wired_opts` test is RED before the
 //! supports.rs fix (only 2 opts advertised; 6 wired opts missing).
@@ -133,9 +132,9 @@ fn make_rsa_keypair(tbl: &BifTable) -> (Term, Term) {
 ///   rsa_pkcs1_oaep_padding, rsa_oaep_label, rsa_oaep_md,
 ///   signature_md, rsa_pkcs1_padding, rsa_x931_padding, rsa_no_padding
 ///
-/// DREAM wires all but rsa_x931_padding and signature_md; those two are
-/// honest-absent (notsup / not implemented). The eight wired opts must appear
-/// in the advertised list.
+/// DREAM's default build wires all but rsa_x931_padding and signature_md.
+/// X9.31 is added by `c-openssl`; these eight always-on opts must appear in
+/// every build.
 #[test]
 fn supports_rsa_opts_advertises_all_wired_opts() {
     let tbl = BifTable::new();
@@ -449,12 +448,10 @@ fn rsa_oaep_label_advertised_and_works() {
     );
 }
 
-/// `rsa_x931_padding` is NOT wired in DREAM (raises `notsup`). It is present
-/// in OTP's rsa_opts list. If DREAM advertises it in the future, a smoke test
-/// must accompany the advertisement. For now, verifying the honest-notsup
-/// behaviour: attempting to use it raises `notsup`, not a wrong answer.
+/// OTP/OpenSSL do not support X9.31 as an encryption padding in the pinned
+/// build. DREAM reserves it for signatures and rejects it on the crypt path.
 #[test]
-fn rsa_x931_padding_is_honest_notsup() {
+fn rsa_x931_crypt_path_returns_notsup() {
     let tbl = BifTable::new();
     let (pub_key, _priv_key) = make_rsa_keypair(&tbl);
     let enc4 = tbl.lookup("crypto", "public_encrypt", 4).unwrap();
@@ -472,11 +469,39 @@ fn rsa_x931_padding_is_honest_notsup() {
             let reason = e.value.into_repr_owned();
             assert!(
                 matches!(&reason, ReprOwned::Atom(a) if a.atom().as_str() == "notsup"),
-                "rsa_x931_padding must raise notsup (honest absent), got {reason:?}"
+                "X9.31 encryption must raise notsup, got {reason:?}"
             );
         }
-        Ok(_) => panic!("rsa_x931_padding must not succeed -- DREAM does not implement it"),
+        Ok(_) => panic!("X9.31 is not an encryption padding in the pinned OTP build"),
     }
+}
+
+#[test]
+#[cfg(not(feature = "c-openssl"))]
+fn rsa_x931_signature_without_openssl_returns_notsup() {
+    let tbl = BifTable::new();
+    let (_pub_key, priv_key) = make_rsa_keypair(&tbl);
+    let sign5 = tbl.lookup("crypto", "sign", 5).unwrap();
+    let opts = cons(
+        tuple2(atom_term("rsa_padding"), atom_term("rsa_x931_padding")),
+        nil(),
+    );
+    let result = tbl.dispatch(
+        sign5,
+        &[
+            atom_term("rsa"),
+            atom_term("sha256"),
+            bin_term(b"message".to_vec()),
+            priv_key,
+            opts,
+        ],
+    );
+
+    let error = result.expect_err("the default build has no X9.31 backend");
+    assert!(matches!(
+        error.value.into_repr_owned(),
+        ReprOwned::Atom(reason) if reason.atom().as_str() == "notsup"
+    ));
 }
 
 // ---------------------------------------------------------------------------

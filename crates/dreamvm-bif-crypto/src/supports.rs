@@ -360,9 +360,9 @@ fn rsa_opt_atoms() -> Vec<Term> {
     // - rsa_mgf1_md:             MGF1 digest override (PSS and OAEP)
     // - rsa_oaep_label:          OAEP label bytes
     // - rsa_pss_saltlen:         PSS sign/verify salt length
+    // - rsa_x931_padding:        sign/verify with `c-openssl`
     //
     // Honest-absent (NOT advertised):
-    // - rsa_x931_padding:   raises notsup (no backend)
     // - signature_md:       not wired in sign/verify paths
     //
     // OTP source: lib/crypto/src/crypto.erl:supports/1 (rsa_opts arm),
@@ -378,20 +378,27 @@ fn rsa_opt_atoms() -> Vec<Term> {
         OnceLock::new(),
     ];
     let names: [&str; 8] = [
-        "rsa_pkcs1_padding",
         "rsa_pkcs1_pss_padding",
-        "rsa_pkcs1_oaep_padding",
-        "rsa_no_padding",
-        "rsa_oaep_md",
-        "rsa_mgf1_md",
-        "rsa_oaep_label",
         "rsa_pss_saltlen",
+        "rsa_mgf1_md",
+        "rsa_pkcs1_oaep_padding",
+        "rsa_oaep_label",
+        "rsa_oaep_md",
+        "rsa_pkcs1_padding",
+        "rsa_no_padding",
     ];
-    names
+    let mut options: Vec<_> = names
         .iter()
         .zip(SLOTS.iter())
         .map(|(n, slot)| Term::atom(cached_atom(slot, n)))
-        .collect()
+        .collect();
+    if crate::backend::c_openssl_enabled() {
+        static X931: OnceLock<Atom> = OnceLock::new();
+        let no_padding = options.pop().expect("rsa_no_padding is present");
+        options.push(Term::atom(cached_atom(&X931, "rsa_x931_padding")));
+        options.push(no_padding);
+    }
+    options
 }
 
 fn kem_atoms() -> Vec<Term> {

@@ -661,9 +661,10 @@ fn oaep_dyn_digest(name: &str) -> Result<Box<dyn digest::DynDigest + Send + Sync
 ///   `rsa_oaep_label` sets the label binary.
 /// - `rsa_no_padding` -> raw RSA primitive.
 ///
-/// Not wired (honest `notsup`): `rsa_x931_padding`, `rsa_sslv23_padding`. OTP
-/// itself errors on x931 for the crypt direction in the pinned build; sslv23 is
-/// a legacy SSLv2 rollback padding with no DREAM consumer.
+/// Not wired for encryption (honest `notsup`): `rsa_x931_padding`,
+/// `rsa_sslv23_padding`. OTP itself errors on X9.31 in the crypt direction in
+/// the pinned build; X9.31 signatures are handled separately. SSLv23 is a
+/// legacy SSLv2 rollback padding with no DREAM consumer.
 ///
 /// OTP source: `lib/crypto/c_src/pkey.c:1173-1290` (`get_pkey_crypt_options`).
 fn parse_rsa_padding(options: &Term) -> Result<RsaPadding, Exception> {
@@ -1161,6 +1162,9 @@ fn check_prehash_len(digest_type: &str, prehash: &[u8]) -> Result<(), Exception>
 #[derive(Clone)]
 enum RsaSigPadding {
     Pkcs1,
+    /// ANSI X9.31 deterministic signature padding via the optional OpenSSL
+    /// backend. The pure-Rust `rsa` crate does not implement this legacy mode.
+    X931,
     /// PSS with a resolved salt length in bytes.
     Pss {
         /// Resolved PSS salt length semantics.
@@ -1174,6 +1178,13 @@ enum RsaSigPadding {
         /// EMSA-PSS path (`emsa_pss_sign` / `emsa_pss_verify`).
         mgf1_md: Option<String>,
     },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RsaSigPaddingSelection {
+    Pkcs1,
+    Pss,
+    X931,
 }
 
 /// PSS salt length semantics, mirroring OpenSSL's three constants.
@@ -1228,7 +1239,7 @@ fn parse_rsa_sig_options(
     for_verify: bool,
 ) -> Result<RsaSigPadding, Exception> {
     let digest_bytes = digest_len(digest_type);
-    let mut is_pss = false;
+    let mut padding = RsaSigPaddingSelection::Pkcs1;
     let mut explicit_saltlen: Option<i64> = None;
     // The MGF1 digest, if a distinct one was requested. `None` = default (MGF1
     // uses the signing digest -> fast rsa-crate path).
@@ -1252,9 +1263,11 @@ fn parse_rsa_sig_options(
                 match k.atom().as_str() {
                     "rsa_padding" | "rsa_pad" => match pair[1].view() {
                         ReprView::Atom(v) => match v.atom().as_str() {
-                            "rsa_pkcs1_padding" => is_pss = false,
-                            "rsa_pkcs1_pss_padding" => is_pss = true,
-                            // x931 / no_padding etc. are not wired for signing.
+                            "rsa_pkcs1_padding" => padding = RsaSigPaddingSelection::Pkcs1,
+                            "rsa_pkcs1_pss_padding" => padding = RsaSigPaddingSelection::Pss,
+                            "rsa_x931_padding" => padding = RsaSigPaddingSelection::X931,
+                            // no_padding and encryption-only modes are not
+                            // valid signature paddings.
                             _ => {
                                 return Err(Exception::error(Term::atom(atom_notsup().clone())));
                             }
@@ -1303,7 +1316,10 @@ fn parse_rsa_sig_options(
         }
     }
 
-    if !is_pss {
+    if padding == RsaSigPaddingSelection::X931 {
+        return Ok(RsaSigPadding::X931);
+    }
+    if padding == RsaSigPaddingSelection::Pkcs1 {
         // A salt length option is only meaningful for PSS; OTP ignores it for
         // PKCS#1 v1.5, so we do too.
         return Ok(RsaSigPadding::Pkcs1);
@@ -1882,6 +1898,21 @@ fn rsa_sign_with_options(
     reject_sha1_digest(&dt)?;
     match parse_rsa_sig_options(options, &dt, false)? {
         RsaSigPadding::Pkcs1 => rsa_sign(digest_type, data, key),
+        RsaSigPadding::X931 => {
+            use rsa::pkcs1::EncodeRsaPrivateKey;
+
+            let input = get_sign_input(data)?;
+            let prehash = emsa_mhash(&dt, &input)?;
+            let private_key = parse_rsa_private_key(key)?;
+            let der = private_key
+                .to_pkcs1_der()
+                .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+            Ok(Term::binary(crate::backend::rsa_x931_sign(
+                &dt,
+                &prehash,
+                der.as_bytes(),
+            )?))
+        }
         RsaSigPadding::Pss { salt_len, mgf1_md } => {
             let input = get_sign_input(data)?;
             let priv_key = parse_rsa_private_key(key)?;
@@ -1918,6 +1949,18 @@ fn rsa_verify_with_options(
     reject_sha1_digest(&dt)?;
     match parse_rsa_sig_options(options, &dt, true)? {
         RsaSigPadding::Pkcs1 => rsa_verify(digest_type, data, signature, key),
+        RsaSigPadding::X931 => {
+            use rsa::pkcs1::EncodeRsaPublicKey;
+
+            let input = get_sign_input(data)?;
+            let prehash = emsa_mhash(&dt, &input)?;
+            let signature = flatten_iodata(signature)?;
+            let public_key = parse_rsa_public_key(key)?;
+            let der = public_key
+                .to_pkcs1_der()
+                .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+            crate::backend::rsa_x931_verify(&dt, &prehash, signature.as_ref(), der.as_bytes())
+        }
         RsaSigPadding::Pss { salt_len, mgf1_md } => {
             let input = get_sign_input(data)?;
             let sig_bytes = flatten_iodata(signature)?;

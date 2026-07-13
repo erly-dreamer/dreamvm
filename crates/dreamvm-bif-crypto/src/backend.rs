@@ -28,6 +28,7 @@
 //! - ECDSA + ECDH over brainpool (`brainpoolP256/320/384/512 r1|t1`) and binary
 //!   (`sect*`/`c2*`) curves.
 //! - X448 key generation and agreement.
+//! - RSA X9.31 signatures.
 //! - Ed448 sign / verify / generate.
 //! - DSS/DSA sign / verify / generate.
 //!
@@ -195,6 +196,45 @@ pub(crate) fn x448_compute(others_public: &[u8], my_private: &[u8]) -> Result<Ve
 }
 
 // ---------------------------------------------------------------------------
+// RSA X9.31 signatures.
+// ---------------------------------------------------------------------------
+
+/// Sign a precomputed digest with an RSA private key encoded as PKCS#1 DER.
+pub(crate) fn rsa_x931_sign(
+    digest: &str,
+    prehash: &[u8],
+    private_der: &[u8],
+) -> Result<Vec<u8>, Exception> {
+    #[cfg(feature = "c-openssl")]
+    {
+        imp::rsa_x931_sign(digest, prehash, private_der)
+    }
+    #[cfg(not(feature = "c-openssl"))]
+    {
+        let _ = (digest, prehash, private_der);
+        Err(notsup())
+    }
+}
+
+/// Verify an RSA X9.31 signature against a PKCS#1 DER public key.
+pub(crate) fn rsa_x931_verify(
+    digest: &str,
+    prehash: &[u8],
+    signature: &[u8],
+    public_der: &[u8],
+) -> Result<bool, Exception> {
+    #[cfg(feature = "c-openssl")]
+    {
+        imp::rsa_x931_verify(digest, prehash, signature, public_der)
+    }
+    #[cfg(not(feature = "c-openssl"))]
+    {
+        let _ = (digest, prehash, signature, public_der);
+        Err(notsup())
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Ed448 (the caller has already gated `curve == ed448`).
 // ---------------------------------------------------------------------------
 
@@ -320,8 +360,11 @@ mod imp {
     use openssl::ec::{EcGroup, EcKey, EcPoint, PointConversionForm};
     use openssl::ecdsa::EcdsaSig;
     use openssl::hash::MessageDigest;
+    use openssl::md::{Md, MdRef};
     use openssl::nid::Nid;
     use openssl::pkey::{Id, PKey};
+    use openssl::pkey_ctx::PkeyCtx;
+    use openssl::rsa::{Padding, Rsa};
     use openssl::sign::{Signer, Verifier};
 
     /// Map an OTP digest atom to an OpenSSL `MessageDigest`. `None` for a name
@@ -340,6 +383,24 @@ mod imp {
             "md5" => MessageDigest::md5(),
             "ripemd160" => MessageDigest::ripemd160(),
             "sm3" => MessageDigest::sm3(),
+            _ => return None,
+        })
+    }
+
+    fn rsa_signature_digest(name: &str) -> Option<&'static MdRef> {
+        Some(match name {
+            "sha" => Md::sha1(),
+            "sha224" => Md::sha224(),
+            "sha256" => Md::sha256(),
+            "sha384" => Md::sha384(),
+            "sha512" => Md::sha512(),
+            "sha3_224" => Md::sha3_224(),
+            "sha3_256" => Md::sha3_256(),
+            "sha3_384" => Md::sha3_384(),
+            "sha3_512" => Md::sha3_512(),
+            "md5" => Md::md5(),
+            "ripemd160" => Md::ripemd160(),
+            "sm3" => Md::sm3(),
             _ => return None,
         })
     }
@@ -576,6 +637,48 @@ mod imp {
         let mut deriver = Deriver::new(&private).map_err(|_| badarg())?;
         deriver.set_peer(&public).map_err(|_| badarg())?;
         deriver.derive_to_vec().map_err(|_| badarg())
+    }
+
+    pub(super) fn rsa_x931_sign(
+        digest: &str,
+        prehash: &[u8],
+        private_der: &[u8],
+    ) -> Result<Vec<u8>, Exception> {
+        let rsa = Rsa::private_key_from_der(private_der).map_err(|_| badarg())?;
+        let key = PKey::from_rsa(rsa).map_err(|_| badarg())?;
+        let md = rsa_signature_digest(digest).ok_or_else(notsup)?;
+        let mut context = PkeyCtx::new(&key).map_err(|_| notsup())?;
+        context.sign_init().map_err(|_| notsup())?;
+        context.set_signature_md(md).map_err(|_| badarg())?;
+        // OpenSSL's public RSA_X931_PADDING constant is 5. The safe wrapper
+        // exposes `Padding::from_raw` but does not give this legacy mode a
+        // named constant.
+        context
+            .set_rsa_padding(Padding::from_raw(5))
+            .map_err(|_| notsup())?;
+        let mut signature = Vec::new();
+        context
+            .sign_to_vec(prehash, &mut signature)
+            .map_err(|_| badarg())?;
+        Ok(signature)
+    }
+
+    pub(super) fn rsa_x931_verify(
+        digest: &str,
+        prehash: &[u8],
+        signature: &[u8],
+        public_der: &[u8],
+    ) -> Result<bool, Exception> {
+        let rsa = Rsa::public_key_from_der_pkcs1(public_der).map_err(|_| badarg())?;
+        let key = PKey::from_rsa(rsa).map_err(|_| badarg())?;
+        let md = rsa_signature_digest(digest).ok_or_else(notsup)?;
+        let mut context = PkeyCtx::new(&key).map_err(|_| notsup())?;
+        context.verify_init().map_err(|_| notsup())?;
+        context.set_signature_md(md).map_err(|_| badarg())?;
+        context
+            .set_rsa_padding(Padding::from_raw(5))
+            .map_err(|_| notsup())?;
+        Ok(context.verify(prehash, signature).unwrap_or(false))
     }
 
     pub(super) fn ed448_sign(msg: &[u8], priv_be: &[u8]) -> Result<Vec<u8>, Exception> {

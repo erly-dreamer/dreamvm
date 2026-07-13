@@ -185,8 +185,9 @@ requires reviewing zeroization behavior.
 
 ## Current limitations
 
-- The pinned OTP build advertises `rsa_x931_padding` and SRP. DREAM still has
-  explicit unsupported paths for these. X448 is available with `c-openssl`.
+- SRP remains unsupported. X448 and RSA X9.31 signatures are available with
+  `c-openssl`; X9.31 encryption remains unsupported, matching the pinned OTP
+  build.
 - SLH-DSA waits on a stable safe backend.
 - Reduction costs are mostly class baselines rather than proportional to input
   bytes, PBKDF2 iterations, or key-generation work. The crypto performance and

@@ -555,4 +555,10 @@ fn supports_reflects_c_openssl_algorithms() {
         !curves.contains(&"secp112r1".to_string()),
         "must not advertise an unbacked curve"
     );
+
+    let rsa_opts = supports(&tbl, "rsa_opts");
+    assert!(
+        rsa_opts.contains(&"rsa_x931_padding".to_string()),
+        "rsa_opts must list the OpenSSL-backed X9.31 signature mode"
+    );
 }
