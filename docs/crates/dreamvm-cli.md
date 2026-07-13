@@ -583,10 +583,11 @@ surface is still future work.
   - `iex`: dedicated launcher (`iex_erl_flags`), the interactive variant
     (`-user elixir +iex`). Regression coverage pins `dream iex --version`
     exiting successfully through the real Elixir user-shell path.
-  - `mix` -- dedicated launcher (`mix_erl_flags`): `elixir -S mix <args>`,
-    i.e. `elixir_erl_flags(["-S", "mix"] + user_args)`. Byte-equivalent to
-    the real `bin/elixir -S mix` invocation (verified via
-    `ELIXIR_CLI_DRY_RUN=1`).
+  - `mix` -- dedicated launcher (`mix_erl_flags`): evaluates the real
+    `bin/mix` body, `Mix.CLI.main()`, and forwards user arguments after `--`.
+    It deliberately avoids `-S mix`: with the compat directory first on
+    `PATH`, that search would select `mix -> dreamvm` and parse the DREAM ELF
+    as Elixir source.
 
   **`bin/erl` and `bin/iex` symlinks** live at the workspace root
   `bin/` directory (pointing at `../target/debug/dreamvm`) for

@@ -15,17 +15,6 @@ defects and warts.
 
 ## Bugs / parity divergences (fix; these are wrong, not just ugly)
 
-- **An assembled binary cannot currently run `mix test`.** From
-  `examples/supervised-counter`, after `dreamvm build` and
-  `build/bin/dreamvm link build/bin`, the command
-  `PATH="$PWD/build/bin:$PATH" mix test --no-start` fails before loading the
-  application with `UnicodeConversionError` in `String.to_charlist/1`, called
-  by `Code.find_file!/2` and `Code.require_file/2`. The same generated binary's
-  `elixir -pa ... -e ...` path runs the application correctly. Next, add a
-  minimal CLI integration fixture that captures the file path immediately
-  before `Code.find_file!/2` under OTP and DREAM to distinguish launcher path
-  construction from binary-lifetime corruption.
-
 - **A BIF-tier native await has no RESUME.** `AwaitMailbox` resolves into the
   CALLER's `X[0]`, so the awaiting native body never sees its own reply. It
   therefore cannot decode a typed `Reply`, cannot populate a cache, cannot strip

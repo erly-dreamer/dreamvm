@@ -1917,14 +1917,13 @@ fn iex_symlink_otp_compat_dispatch_accepts_noshell() {
     );
 }
 
-/// CB-3: `mix` symlink dispatch routes through `mix_erl_flags` (NOT clap).
+/// The `mix` symlink dispatches through `mix_erl_flags`, not clap.
 ///
 /// When the binary is symlinked as `mix`, argv[0]-aware dispatch must route
-/// to `mix_erl_flags` -- i.e. `elixir -S mix <args>` -- rather than handing
-/// argv to clap (which would reject `-noshell` as an unrecognised argument and
-/// exit 2). This test does NOT boot Mix end-to-end (that hits the perf cliff);
-/// it proves the launcher WIRING: `-noshell` reaches the OTP flag parser, the
-/// daemon starts, and exits cleanly on SIGTERM.
+/// to `mix_erl_flags` -- i.e. direct `Mix.CLI.main()` evaluation -- rather
+/// than handing argv to clap (which would reject `-noshell` as an unrecognised
+/// argument and exit 2). It proves that `-noshell` reaches the OTP flag parser,
+/// the daemon starts, and exits cleanly on SIGTERM.
 #[cfg(unix)]
 #[test]
 fn mix_symlink_otp_compat_dispatch_accepts_noshell() {
@@ -4396,6 +4395,86 @@ fn dream_mix_compile_fresh_project_succeeds() {
         project_dir
             .join("_build/dev/lib/sample/ebin/Elixir.Sample.beam")
             .is_file()
+    );
+}
+
+/// The public `mix` symlink must survive a cold `mix test` compile and require
+/// `test/test_helper.exs` with the file bytes intact.
+///
+/// Regression: the launcher used `elixir -S mix`, whose PATH lookup found the
+/// running `mix -> dreamvm` shim itself. Elixir then read the DREAM executable
+/// as source and failed in `Code.require_file/2` with `UnicodeConversionError`.
+/// Keep the launcher basename, shim-first PATH shape, cwd, and cold isolated
+/// Mix state in the test: together they prove the executable is not recursively
+/// selected as Mix's source script.
+#[cfg(unix)]
+#[test]
+fn dream_mix_symlink_cold_test_requires_test_helper_bytes_intact() {
+    let tmp = tempfile::TempDir::new().expect("create cold Mix test tempdir");
+    let shim_dir = tmp.path().join("bin");
+    std::fs::create_dir_all(&shim_dir).expect("create shim directory");
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/supervised-counter");
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(project.join("lib/supervised_counter"))
+        .expect("create copied lib directory");
+    std::fs::create_dir_all(project.join("test")).expect("create copied test directory");
+    for relative in [
+        "mix.exs",
+        "lib/supervised_counter.ex",
+        "lib/supervised_counter/application.ex",
+        "lib/supervised_counter/demo.ex",
+        "test/test_helper.exs",
+    ] {
+        std::fs::copy(fixture.join(relative), project.join(relative))
+            .unwrap_or_else(|error| panic!("copy supervised-counter {relative}: {error}"));
+    }
+
+    let dreamvm = assert_cmd::cargo::cargo_bin("dreamvm");
+    std::os::unix::fs::symlink(&dreamvm, shim_dir.join("mix"))
+        .expect("create mix -> dreamvm symlink");
+    let path = std::env::join_paths(
+        std::iter::once(shim_dir.clone()).chain(
+            std::env::var_os("PATH")
+                .into_iter()
+                .flat_map(|value| std::env::split_paths(&value).collect::<Vec<_>>()),
+        ),
+    )
+    .expect("prepend DREAM shim directory to PATH");
+
+    let mut command = std::process::Command::new(shim_dir.join("mix"));
+    command
+        // Requiring only the helper keeps this focused on the recursive
+        // File.read -> Code.require_file path selection. The lifecycle test
+        // itself is covered by the example workflow.
+        .args(["test", "--no-start", "test/test_helper.exs"])
+        .current_dir(&project)
+        // Exercise the stock CLI's embedded-runtime shim shape: no host OTP or
+        // Elixir roots, with the compat directory first on PATH. A generated
+        // binary is covered separately by the supervised-counter workflow.
+        .env_remove("DREAM_OTP_ROOT")
+        .env_remove("DREAM_ELIXIR_ROOT")
+        .env("DREAM_LOG", "warn")
+        .env("PATH", path)
+        .env("MIX_HOME", tmp.path().join("mix-home"))
+        .env("HEX_HOME", tmp.path().join("hex-home"));
+    let output = command_output_with_timeout(
+        command,
+        std::time::Duration::from_secs(90),
+        "DREAM public mix symlink cold test",
+    );
+
+    assert!(
+        output.status.success(),
+        "public `mix -> dreamvm` cold test must preserve test-helper bytes and pass ExUnit\n\
+         stdout:\n{}\nstderr:\n{}",
+        output.stdout,
+        output.stderr
+    );
+    assert!(
+        output.stdout.contains("Result: 0 tests"),
+        "stdout:\n{}",
+        output.stdout
     );
 }
 

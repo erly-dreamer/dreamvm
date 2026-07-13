@@ -94,8 +94,9 @@ pub fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
 /// ([`escript_erl_flags`]); `elixir` prepends `-noshell -elixir_root <root>/lib
 /// -pa <root>/lib/elixir/ebin -s elixir start_cli -extra` ([`elixir_erl_flags`]);
 /// `iex` is `elixir` in interactive mode (`-user elixir +iex`,
-/// [`iex_erl_flags`]); `mix` is `elixir -S mix <args>` ([`mix_erl_flags`]).
-/// Each dispatches via its flag assembler into the same bundle-aware launcher.
+/// [`iex_erl_flags`]); `mix` evaluates `Mix.CLI.main()` directly
+/// ([`mix_erl_flags`]). Each dispatches via its flag assembler into the same
+/// bundle-aware launcher.
 const OTP_SHIM_NAMES: &[&str] = &["erl"];
 
 /// CB-1: assemble the `erl_flags` vector for an `erlc` invocation, consuming
@@ -413,27 +414,32 @@ fn iex_erl_flags(user_args: Vec<String>) -> Vec<String> {
     assemble_elixir_launcher(args)
 }
 
-/// CB-3: assemble the `erl_flags` vector for a `mix` invocation -- `mix` is
-/// `elixir -S mix <args>` (the script-search form, which locates and runs the
-/// `mix` escript from Elixir's own archive).
+/// Assemble the `erl_flags` vector for a `mix` invocation.
 ///
 /// Verified against the real Elixir `bin/mix` and `bin/elixir` launchers:
 ///
 /// ```text
-/// ELIXIR_CLI_DRY_RUN=1 elixir -S mix --version
+/// ELIXIR_CLI_DRY_RUN=1 elixir -e 'Mix.CLI.main()' -- --version
 /// erl -noshell -elixir_root <ROOT>/lib -pa <ROOT>/lib/elixir/ebin \
-///     -s elixir start_cli -extra -S mix --version
+///     -s elixir start_cli -extra -e 'Mix.CLI.main()' -- --version
 /// ```
 ///
-/// `bin/mix` itself is a one-liner Elixir script (`Mix.CLI.main()`) invoked
-/// via the `#!/usr/bin/env elixir` shebang -- i.e. it is just `elixir -S mix`.
-/// The DREAM `mix` launcher therefore reuses `elixir_erl_flags` and injects
-/// `-S mix` ahead of the user's arguments, producing a flag vector identical
-/// to `elixir -S mix <user_args>`. No additional env vars or archive-path
-/// flags are needed; `elixir:start_cli/0` locates the `mix` escript via the
-/// `-S` search path the same way `bin/elixir` does.
+/// `bin/mix` itself is a one-line Elixir script: `Mix.CLI.main()`. DREAM calls
+/// that entry point directly and puts the user's arguments after `--`, where
+/// `System.argv/0` exposes them to Mix unchanged.
+///
+/// Deliberately do not use the superficially equivalent `elixir -S mix` form.
+/// An installed DREAM distribution puts its compat shims first on `PATH`, so
+/// `-S mix` finds `mix -> dreamvm`, reads the DREAM ELF as if it were an Elixir
+/// source file, and fails in `Code.require_file/2` with invalid UTF-8. Direct
+/// dispatch is also what the real `bin/mix` script ultimately does, without a
+/// recursive path lookup.
 fn mix_erl_flags(user_args: Vec<String>) -> Vec<String> {
-    let mut args = vec!["-S".to_string(), "mix".to_string()];
+    let mut args = vec![
+        "-e".to_string(),
+        "Mix.CLI.main()".to_string(),
+        "--".to_string(),
+    ];
     args.extend(user_args);
     assemble_elixir_launcher(args)
 }
@@ -1328,16 +1334,14 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
     },
-    /// Run the Mix build tool with Elixir's own runtime (CB-3).
+    /// Run the Mix build tool with Elixir's own runtime.
     ///
-    /// A faithful `mix`: equivalent to `elixir -S mix <args>` -- boots the
-    /// emulator with the same `-noshell -elixir_root ... -s elixir start_cli
-    /// -extra -S mix` prefix that `bin/elixir` produces and forwards the
-    /// user's Mix arguments verbatim. Per ADR 0012, DREAM runs Elixir's own
-    /// `.beam` set -- it does not reimplement Mix. Equivalent to invoking the
-    /// `mix` symlink to `dream`.
+    /// A faithful `mix`: evaluates the real `bin/mix` body,
+    /// `Mix.CLI.main()`, and forwards the user's Mix arguments verbatim after
+    /// `--`. Per ADR 0012, DREAM runs Elixir's own `.beam` set -- it does not
+    /// reimplement Mix. Equivalent to invoking the `mix` symlink to `dream`.
     Mix {
-        /// The Mix arguments, forwarded verbatim after `-S mix` (e.g. `test`,
+        /// The Mix arguments, forwarded verbatim after `--` (e.g. `test`,
         /// `compile`, `deps.get`).
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
@@ -1564,9 +1568,8 @@ pub fn run_with_bundle(bundle: ApplicationBundle) -> ExitCode {
         );
     }
 
-    // CB-3: `mix` launcher. Equivalent to `elixir -S mix <args>`: the `-S`
-    // script-search form locates Mix's escript via `elixir:start_cli/0`'s
-    // plain-arg reader. Verified against `ELIXIR_CLI_DRY_RUN=1 elixir -S mix`.
+    // Evaluate the real bin/mix body directly; `-S mix` would recursively
+    // resolve the public `mix -> dreamvm` shim from PATH.
     if let Some(argv0) = std::env::args().next()
         && argv0_basename(&argv0) == "mix"
     {
@@ -3244,18 +3247,16 @@ mod unit_tests {
         assert_eq!(flags[2], "no_dot_erlang");
     }
 
-    // -- CB-3: mix launcher flag assembly --
+    // -- mix launcher flag assembly --
     //
-    // `mix` is `elixir -S mix <args>`: the flag vector is identical to
-    // `elixir_erl_flags(["-S", "mix"] + user_args)`. Verified against
-    // `ELIXIR_CLI_DRY_RUN=1 elixir -S mix --version` (see the `mix_erl_flags`
-    // doc-comment for the exact dry-run output).
+    // `mix` evaluates the one-line `bin/mix` body directly and forwards the
+    // user arguments after `--`. It must not recursively search PATH for mix.
 
     #[test]
     fn mix_is_not_a_passthrough_shim_name() {
         // `mix` dispatches via a dedicated launcher (`mix_erl_flags`), not the
         // pass-through `OTP_SHIM_NAMES` set -- it prepends the elixir flag
-        // prefix with `-S mix` injected ahead of the user's args.
+        // prefix with the Mix.CLI entry point ahead of the user's args.
         assert!(!OTP_SHIM_NAMES.contains(&"mix"));
     }
 
@@ -3270,47 +3271,56 @@ mod unit_tests {
 
     #[test]
     fn mix_erl_flags_dispatches_start_cli() {
-        // `mix` is `elixir -S mix`, so it uses `start_cli` (not `-user elixir`).
+        // `mix` uses `start_cli` (not `-user elixir`).
         let flags = mix_erl_flags(vec![]);
         let extra = flags.iter().position(|f| f == "-extra").unwrap();
         assert_eq!(&flags[extra - 3..extra], &["-s", "elixir", "start_cli"]);
     }
 
     #[test]
-    fn mix_erl_flags_injects_minus_s_mix_before_user_args() {
-        // `-S mix` is the script-search selector; it must appear immediately
-        // after `-extra` and before the user's Mix subcommand.
+    fn mix_erl_flags_injects_mix_cli_before_user_args() {
+        // The direct entry point and separator appear immediately after
+        // `-extra` and before the user's Mix subcommand.
         let flags = mix_erl_flags(vec!["test".into()]);
         let extra = flags.iter().position(|f| f == "-extra").unwrap();
-        assert_eq!(&flags[extra + 1..extra + 3], &["-S", "mix"]);
-        assert_eq!(flags[extra + 3], "test");
+        assert_eq!(
+            &flags[extra + 1..extra + 4],
+            &["-e", "Mix.CLI.main()", "--"]
+        );
+        assert_eq!(flags[extra + 4], "test");
     }
 
     #[test]
     fn mix_erl_flags_user_args_forwarded_verbatim() {
         // The user's Mix args reach `init:get_plain_arguments/0` unchanged after
-        // the injected `-S mix` selector.
+        // the injected direct entry point and separator.
         let flags = mix_erl_flags(vec!["deps.get".into(), "--force".into()]);
         let extra = flags.iter().position(|f| f == "-extra").unwrap();
-        assert_eq!(&flags[extra + 1..], &["-S", "mix", "deps.get", "--force"]);
+        assert_eq!(
+            &flags[extra + 1..],
+            &["-e", "Mix.CLI.main()", "--", "deps.get", "--force"]
+        );
     }
 
     #[test]
     fn mix_erl_flags_empty_user_args() {
-        // Bare `mix` (no subcommand) assembles the prefix with just `-S mix`.
+        // Bare `mix` calls Mix.CLI with an empty System.argv list.
         let flags = mix_erl_flags(vec![]);
         let extra = flags.iter().position(|f| f == "-extra").unwrap();
-        assert_eq!(&flags[extra + 1..], &["-S", "mix"]);
+        assert_eq!(&flags[extra + 1..], &["-e", "Mix.CLI.main()", "--"]);
     }
 
     #[test]
-    fn mix_erl_flags_matches_elixir_erl_flags_with_s_mix_prefix() {
+    fn mix_erl_flags_matches_elixir_eval_of_mix_cli() {
         // `mix_erl_flags(args)` must be byte-equivalent to
-        // `elixir_erl_flags(["-S", "mix"] + args)` -- the canonical definition
-        // of `elixir -S mix`.
+        // `elixir_erl_flags(["-e", "Mix.CLI.main()", "--"] + args)`.
         let user_args = vec!["compile".to_string(), "--warnings-as-errors".to_string()];
         let via_mix = mix_erl_flags(user_args.clone());
-        let mut elixir_args = vec!["-S".to_string(), "mix".to_string()];
+        let mut elixir_args = vec![
+            "-e".to_string(),
+            "Mix.CLI.main()".to_string(),
+            "--".to_string(),
+        ];
         elixir_args.extend(user_args);
         let via_elixir = elixir_erl_flags(elixir_args);
         assert_eq!(via_mix, via_elixir);
@@ -3571,15 +3581,15 @@ mod unit_tests {
     }
 
     #[test]
-    fn mix_name_before_s_is_translated_after_s_is_script_arg() {
-        // `mix` is `elixir -S mix <args>`: -S terminates launcher parsing, so a
-        // `mix --name x` puts --name past -extra (script-side, matching OTP's
-        // bin/mix shebang). The distributed path is `elixir --name X -S mix`.
+    fn mix_arguments_are_not_reparsed_as_elixir_launcher_flags() {
+        // The `--` separator keeps every Mix argument after -extra. A
+        // `mix --name x` therefore reaches Mix rather than becoming an
+        // emulator distribution flag.
         let flags = mix_erl_flags(vec!["--name".into(), "x".into(), "compile".into()]);
         assert!(erl_pre_of(&flags).is_empty());
         assert_eq!(
             elixir_post_of(&flags),
-            vec!["-S", "mix", "--name", "x", "compile"]
+            vec!["-e", "Mix.CLI.main()", "--", "--name", "x", "compile"]
         );
 
         // The realistic distributed-mix invocation does translate --name.
