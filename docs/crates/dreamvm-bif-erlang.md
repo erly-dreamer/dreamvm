@@ -3139,7 +3139,7 @@ sequence is asserted message-for-message against OTP 29.0.1 (both halves:
 --test trace_oracle` checks DREAM). The fixture clears the token flags at the
 end so the token does not leak into post-workload sends.
 
-## GAP-R1: `zlib:inflate/2,3` output-truncation fix (`src/zlib_mod.rs`)
+## `zlib:inflate/2,3` output-truncation fix (`src/zlib_mod.rs`)
 
 `zlib:inflate/2,3` truncated decompressed output whenever the inflated size
 exceeded the inflate working buffer. The buffer is sized
@@ -3189,10 +3189,10 @@ pre-fix, e.g. 100000 truncated to 20496):
   still reassembles correctly (it was already correct; this guards against
   regression).
 
-## GAP-R3: reused inflate/deflate stream cumulative-offset fix (`src/zlib_mod.rs`)
+## Reused inflate/deflate stream cumulative-offset fix (`src/zlib_mod.rs`)
 
-After GAP-R1, `rebar3 new` reached a *different* fault in the same inflate
-path: a panic `range start index N out of range for slice of length M`
+After the output-truncation fix, `rebar3 new` reached a different fault in the
+same inflate path: a panic `range start index N out of range for slice of length M`
 (surfaced as `error:rust_panic`). `prim_zip` (the zip-archive reader) feeds
 ONE `zlib` inflate stream MULTIPLE `inflate/2` chunks -- one per archive
 member -- WITHOUT an intervening `inflateReset`.
@@ -3211,7 +3211,7 @@ deflate helpers `compress_all_with_enc` and `compress_sync_flush`.
 this call's `input` by the DELTA `{dec,enc}.total_in() as usize -
 consumed_before_call`. The codec's cumulative counters keep advancing across
 calls (the streaming contract is preserved); only the per-call slice index is
-made relative to the input passed to *this* call. The GAP-R1 flush-loop fix is
+made relative to the input passed to *this* call. The flush-loop fix is
 untouched.
 
 **Deflate `sync`/`full` flush routing (companion fix).** Validating the
@@ -3245,12 +3245,10 @@ the oracle generator.
   == the OTP-verified concatenated input. Failed pre-routing-fix (recovered
   only the first chunk).
 
-**End-to-end status.** With GAP-R3 fixed, `dream escript rebar3 new lib mylib`
-no longer panics in `zlib`; the zip-template archive read proceeds past the
-inflate path. `rebar3 new` now advances to a *separate*, non-zlib runtime
-blocker (`run queue drained while boot driver still alive`, a boot-driver /
-scheduler liveness issue involving a Port -- owned by the interp/sched tier,
-not this crate). The GAP-R3 zlib panic is closed.
+The archive path is also covered end-to-end: `dream escript rebar3 new lib
+mylib` reads its zip templates without truncation or a reused-stream panic.
+The command-level artifact differential belongs to the rebar3 test-coverage
+item in `docs/process/backlog.md`; this crate owns the codec regressions above.
 
 ## v0.6 cross-node BIF NOT_ALIVE / NOT_CONNECTED gate (`src/process.rs`)
 

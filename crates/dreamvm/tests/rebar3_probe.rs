@@ -1,18 +1,10 @@
-//! rebar3 live probe: exercises rebar3 startup on DREAM after v0.6 BIF landings.
+//! rebar3 archive-startup regression.
 //!
 //! ## What this proves
 //!
-//! The original rebar3 investigation (`docs/process/rebar3-empirical-investigation.md`)
-//! was static analysis against DREAM v0.5. Since then:
-//!
-//! - `file:consult/1` -- now intercepted as a Rust BIF (previously the first blocker).
-//! - `file:open/2` returning a Pid (file_io_server) -- B3 landed.
-//! - `init:get_plain_arguments/0`, `init:script_id/0`, `code:objfile_extension/0` -- all wired.
-//! - `list_to_existing_atom/1`, `ensure_modules_loaded/1`, `file:copy/2,3` -- landed.
-//! - `io:format/3` with prim_file fd -- landed.
-//!
-//! This probe exercises the concrete rebar3 escript startup path and captures
-//! the first live failure, replacing the static-analysis predecessor.
+//! This probe exercises the concrete rebar3 escript archive path. The broader
+//! command differential lives in `dreamvm-cli`'s
+//! `dream_rebar3_compile_and_eunit_matches_otp` test.
 //!
 //! ## Probe design
 //!
@@ -71,6 +63,25 @@ fn mise_otp_root() -> Option<PathBuf> {
 
 fn erlc_path(otp_root: &Path) -> PathBuf {
     otp_root.join("bin/erlc")
+}
+
+fn pinned_rebar3() -> Option<PathBuf> {
+    let output = Command::new("mise")
+        .args(["where", "elixir"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let root = PathBuf::from(String::from_utf8(output.stdout).ok()?.trim());
+    let mut candidates = std::fs::read_dir(root.join(".mix/elixir"))
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path().join("rebar3"))
+        .filter(|path| path.is_file())
+        .collect::<Vec<_>>();
+    candidates.sort();
+    candidates.into_iter().next()
 }
 
 fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
@@ -238,11 +249,9 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Ter
 ///
 /// - `file:read_file/1` -- intercepted (B1)
 /// - `file:read_file_info/1` -- intercepted
-/// - `erl_prim_loader:set_primary_archive/4` -- NOT yet intercepted (expected blocker)
+/// - `erl_prim_loader:set_primary_archive/4` -- archive registration
 ///
 /// Green-state contract: the probe returns `{ok, rebar3_loaded}`.
-/// Current expected outcome: `{error, {step3_set_primary_archive, ...}}` because
-/// `erl_prim_loader:set_primary_archive/4` is not wired in DREAM.
 ///
 /// The probe deliberately does NOT boot the OTP kernel (no file_server_2).
 /// That keeps the escript/archive path isolated from the kernel-boot path.
@@ -265,38 +274,10 @@ fn rebar3_escript_startup_probe() {
         return;
     }
 
-    // Find rebar3. Try the mise-installed location first, then PATH.
-    let rebar3_path: PathBuf = {
-        // The mise-installed path (from elixir toolchain or standalone)
-        let candidates = [
-            // Commonly installed alongside Elixir
-            std::env::var("HOME").ok().map(|h| {
-                PathBuf::from(&h)
-                    .join(".local/share/mise/installs/elixir/1.19.4-otp-28/.mix/elixir/1-19-otp-28/rebar3")
-            }),
-            // Standard mise bin path
-            std::env::var("HOME").ok().map(|h| {
-                PathBuf::from(&h).join(".local/bin/rebar3")
-            }),
-        ];
-        let mut found: Option<PathBuf> = None;
-        for c in candidates.into_iter().flatten() {
-            if c.is_file() {
-                found = Some(c);
-                break;
-            }
-        }
-        // Fall back to PATH lookup
-        found.unwrap_or_else(|| which_rebar3().unwrap_or_else(|| PathBuf::from("rebar3")))
-    };
-
-    if !rebar3_path.is_file() {
-        eprintln!(
-            "SKIP: rebar3 not found (tried {:?}). Install rebar3 to run this probe.",
-            rebar3_path
-        );
+    let Some(rebar3_path) = pinned_rebar3().or_else(which_rebar3) else {
+        eprintln!("SKIP: pinned rebar3 is unavailable. Run `mise install`.");
         return;
-    }
+    };
 
     eprintln!("rebar3_probe: rebar3 = {}", rebar3_path.display());
 
@@ -351,29 +332,14 @@ fn rebar3_escript_startup_probe() {
     let outcome_str = term_to_string(&result).unwrap_or_else(|| format!("{result:?}"));
     eprintln!("rebar3_probe: decoded = {outcome_str}");
 
-    // The probe is an empirical instrument: we don't assert green-state here.
-    // Instead we report the first failure and document it in the investigation.
-    //
-    // Expected current outcome: {error, {step3_set_primary_archive, error, undef}}
-    // because erl_prim_loader:set_primary_archive/4 is not wired in DREAM.
-    //
-    // When the probe advances past step 3 (set_primary_archive wired),
-    // the next blocker will surface here. Update the investigation doc when
-    // that happens.
-    match result.view() {
+    let green = matches!(
+        result.view(),
         ReprView::Tuple(elems)
             if elems.len() == 2
-                && matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok") =>
-        {
-            eprintln!("rebar3_probe: ADVANCED to green state: {outcome_str}");
-            // Green state: rebar3_loaded. Update the investigation doc.
-        }
-        _ => {
-            eprintln!("rebar3_probe: current blocker: {outcome_str}");
-            // This is the expected outcome while rebar3 is not fully supported.
-            // The probe is NOT a failing test -- it documents the current state.
-        }
-    }
+                && matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok")
+                && matches!(elems[1].view(), ReprView::Atom(a) if a.atom().as_str() == "rebar3_loaded")
+    );
+    assert!(green, "rebar3 archive startup failed: {outcome_str}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

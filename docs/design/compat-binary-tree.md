@@ -200,14 +200,12 @@ OTP's `erl_compile.beam`.
   program's output -- the escript stdout contract every downstream tool
   (rebar3, gleam, mix shell-outs) depends on. Recoverable via `DREAM_LOG=info`.
 
-  **rebar3 headline**: `dream escript rebar3 version` now launches rebar3's own
+  **rebar3 headline**: `dream escript rebar3 version` launches rebar3's own
   code end-to-end (escript archive boot -> `rebar3:main/1` -> `init_config/0`).
-  The `erlang:phash/2` BIF gap (`dict:store/3` -> `dict:get_slot/2` ->
-  `erlang:phash(Key, N)`, hit from `rebar_state:new/1`) is closed -- a
-  bit-for-bit `make_hash` reproduction with a differential oracle against
-  OTP-29.0.1 (`dreamvm-bif-erlang/tests/phash_oracle.rs`). The next cliff is
-  `{badmatch,undefined}` in `rebar3:run_aux/2` (a fresh chunk, tracked in
-  `docs/process/rebar3-empirical-investigation.md`).
+  `dream_rebar3_compile_and_eunit_matches_otp` extends that contract through
+  compile plus green and failing eunit runs, including output and exit status.
+  The archive-loading spine has a focused regression in
+  `dreamvm/tests/rebar3_probe.rs`.
 - **`dialyzer`** / **`typer`** -> native dispatch
   (`-run dialyzer plain_cl` / `-run typer start`), but the *apps* behind
   them (`dialyzer`, `hipe`-free PLT machinery, `compiler`, `syntax_tools`)
@@ -387,11 +385,10 @@ resolver + eager-stdlib) is the shared prerequisite for most of Class A.
    <args>` and run it through `run_as_erl`, consuming OTP's `escript.beam`
    (ADR 0012). Source / beam / archive (basename + `-escript main`) all match
    OTP-29 stdout + exit code (`tests/dream_escript_run.rs`). *Unblocks:*
-   `rebar3` (it IS an escript -- now runs to completion: `rebar 3.25.1 on
-   Erlang/OTP 29 Erts 17.0.1`, exit 0, ~12s wall post-O(1)-call-win vs ~90s
-   prior; C BEAM is 0.15s; see POST-O(1)-WIN note in
-   `docs/process/rebar3-empirical-investigation.md`), Gleam's escript
-   shell-outs, any escript-packaged tool.
+   `rebar3` (it is an escript and runs through its own application code),
+   Gleam's escript shell-outs, and any escript-packaged tool. Current
+   performance numbers live in `docs/perf/status.md`; this design owns the
+   launcher contract, not historical timings.
 4. **CB-3 Elixir release-bundle boot.** **LAUNCHER DONE; ELIXIR BOOTS
    (IO.puts completes); THROUGHPUT-CONSTRAINED (11s vs 0.2s C BEAM).** `elixir`/`iex` are now dedicated launchers
    (`main.rs::elixir_erl_flags`/`iex_erl_flags`), NOT pass-through
@@ -432,19 +429,10 @@ resolver + eager-stdlib) is the shared prerequisite for most of Class A.
 
    Memory: 4G virtual cap is not hit; peak RSS under 400MB for the 11s run.
 
-   **Concrete next step for CB-3:** lift the intra-module interpreter
-   throughput (the headline v0.6 perf lever). Profiling evidence (see
-   `docs/process/rebar3-empirical-investigation.md` POST-O(1)-WIN section):
-   - Raw intra-module throughput: fib(35) 3.1s DREAM vs 0.15s C BEAM (~20x).
-   - Hot path: `erl_scan`/`erl_parse` during Elixir app loading (identical to
-     rebar3's `.app` parse path). Largest single gap: 0.75s in `erl_scan` with
-     no cross-module dispatch events.
-   - Sub-levers: (1) cons-spine clone O(n) elimination (`term_to_vec` takes
-     `&Term` and clones; should take `Term` by move); (2) `eval_operand`
-     bounds-check elision for the hot register-read path.
-   No launcher, code-path, or BIF gap remains; the wall is throughput only.
-   After that: un-ignore the DoD test. The `mix` launcher (`elixir -S mix`)
-   is **DONE** (wiring landed; boot is throughput-constrained).
+   The remaining throughput work is owned by `docs/perf/status.md` and the
+   interpreter scope document. The launcher, code-path, and BIF gaps described
+   by the original bring-up are closed. The `mix` launcher (`elixir -S mix`)
+   uses the same path.
    *Unblocks:* `iex -S mix`, `mix test`, `mix release` (the v0.6 acceptance
    first-day flow).
 

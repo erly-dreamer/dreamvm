@@ -164,7 +164,7 @@ descriptors and create no child, so they do not carry an environment handle.
   `locking` keys (some stubbed -- see BEAM-compat deviations).
 - Port message shapes: `{Port, {data, Data}}`, `{Port, eof}`, `{Port, closed}`,
   `{Port, {exit_status, N}}`.
-- **Port data list/binary mode (GAP-R4 closed)**: live ports retain
+- **Port data list/binary mode**: live ports retain
   `PortConfig::binary_mode`, and scheduler delivery uses it when converting
   `PortMessage::Data` into `{Port, {data, Data}}`. Default-mode ports deliver a
   proper byte list, matching OTP's charlist payload for

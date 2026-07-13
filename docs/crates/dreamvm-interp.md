@@ -398,7 +398,7 @@ residual:
   undef, S)` and caught again -- the round-trip is byte-identical (`S2 =:=
   S`), and the captured head frames (`c/0` raising frame, `capture/0` try
   frame; the tail-called `deep/a/b` correctly elided) match OTP 29.0.1
-  frame-for-frame. This refutes the GAP-R2 "raise/3 truncates the rethrown
+  frame-for-frame. This refutes the earlier "raise/3 truncates the rethrown
   stack" hypothesis: raise/3 does not truncate; the single-frame rebar3
   crashdump came from the `{badfun, ...}` propagating uncaught past
   `rebar_core`'s `catch error:undef:Stack` clause (a badfun is not an undef),
@@ -1308,9 +1308,8 @@ the repeat run).
 
 ### Intra-module throughput -- cons-spine clone elimination (landed)
 
-The post-O(1)-call re-probe (`docs/process/rebar3-empirical-investigation.md`)
-named intra-module opcode throughput as the next dominant lever and profiled
-two sub-levers. One landed:
+Profiling rebar3's application-loading path named intra-module opcode
+throughput as the next dominant lever and measured two sub-levers. One landed:
 
 - **`term_to_vec` no-clone walk (landed).** `dreamvm-bif-lists`'s
   `term_to_vec` helper -- the spine-to-`Vec` collector behind ~30 list BIFs
@@ -2407,6 +2406,6 @@ the relevant commits for diffs and per-iter context.
   `ModuleNotLoaded` autoload request, before writing closure env terms into
   `X[arity..]`. The old order made autoload retry non-idempotent for local
   closures: env[0] overwrote the fun register, so the replayed instruction
-  raised `badfun(env0)`. This closed the rebar3 GAP-R2
+  raised `badfun(env0)`. This closed the rebar3
   `{badfun,"<appdir>"}` failure in `rebar_compiler_erl:context/1`.
   Regression: `call_fun2_autoload_preserves_fun_register_before_retry`.
