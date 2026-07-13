@@ -820,7 +820,7 @@ fn namespaced_compatibility_help_explains_each_launcher_without_booting_the_vm()
         ("ct_run", "-no_auto_compile"),
         ("dialyzer", "--build_plt"),
         ("typer", "--annotate-in-place"),
-        ("mix", "dreamvm mix help TASK"),
+        ("mix", "dreamvm mix help --search PATTERN"),
     ] {
         dreamvm_cli()
             .args([tool, "--help"])
@@ -1097,6 +1097,16 @@ fn compatibility_launchers_match_the_pinned_tools() {
         ExactCase {
             tool: "mix",
             args: &["--help"],
+            toolchain: Toolchain::Elixir,
+        },
+        ExactCase {
+            tool: "mix",
+            args: &["-h"],
+            toolchain: Toolchain::Elixir,
+        },
+        ExactCase {
+            tool: "mix",
+            args: &["--definitely-not-an-option"],
             toolchain: Toolchain::Elixir,
         },
         ExactCase {
@@ -1416,6 +1426,24 @@ fn compatibility_launchers_match_the_pinned_tools() {
         );
         assert_eq!(actual.stderr, expected.stderr, "{tool} version stderr");
     }
+
+    // Mix accepts both short and long top-level version shortcuts. The short
+    // form is easy to omit because the usage prose only names `--version`.
+    let upstream = elixir_root.join("bin/mix");
+    let expected = std::process::Command::new(&upstream)
+        .arg("-v")
+        .output()
+        .expect("run pinned mix -v");
+    let actual = dream_path_command("mix", &path)
+        .arg("-v")
+        .output()
+        .expect("run DREAM mix -v");
+    assert_eq!(actual.status.code(), expected.status.code());
+    assert_eq!(
+        after_vm_banner(&actual.stdout),
+        after_vm_banner(&expected.stdout)
+    );
+    assert_eq!(actual.stderr, expected.stderr);
 
     // Both runtimes prepend their own VM banner to ct_run. Everything after
     // that branding boundary is exact, including the absence of an Eshell

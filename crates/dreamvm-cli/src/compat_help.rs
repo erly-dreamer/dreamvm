@@ -352,17 +352,30 @@ Infers type specifications for Erlang source files.
   --help, -h                Print help
   --version, -v             Print the TypEr version"#;
 
-const MIX_HELP: &str = r#" [TASK] [TASK OPTIONS...]
+const MIX_HELP: &str = r#" [TASK]
 
-Runs Mix from the Elixir libraries bundled in the DREAM runtime.
+Mix is a build tool for Elixir. DREAM runs it from the Elixir libraries in the
+selected runtime.
 
   dreamvm mix                 Run the project's default task
   dreamvm mix new PATH        Create a Mix project
   dreamvm mix help            List available tasks
   dreamvm mix help TASK       Show help for one task
 
-Task names and options are forwarded unchanged to Mix. `--help` and
-`--version` may be used instead of a task."#;
+Top-level shortcuts:
+  -h, --help                  Show this help
+  -v, --version               Show the DREAM runtime and Mix versions
+
+Task discovery:
+  dreamvm mix help --search PATTERN
+                              Find tasks and aliases by name
+  dreamvm mix help --names    List task names and aliases
+  dreamvm mix help --aliases  List project aliases
+  dreamvm mix help MODULE     Show module or function documentation
+  dreamvm mix help app:APP    List the public modules in an application
+
+Other arguments are a Mix task followed by that task's options. Run
+`dreamvm mix help TASK` for its complete option list."#;
 
 const ELIXIR_SHARED_HELP: &str = r#"General options:
   -e "COMMAND"                 Evaluate an expression (repeatable)
@@ -441,6 +454,15 @@ mod tests {
         }
         assert!(ELIXIRC_HELP.contains("--warnings-as-errors"));
         assert!(IEX_HELP.contains("--dot-iex"));
+        for shortcut in ["-h", "--help", "-v", "--version"] {
+            assert!(MIX_HELP.contains(shortcut), "missing Mix {shortcut}");
+        }
+        for help_option in ["--search", "--names", "--aliases"] {
+            assert!(
+                MIX_HELP.contains(help_option),
+                "missing Mix help {help_option}"
+            );
+        }
     }
 
     #[test]

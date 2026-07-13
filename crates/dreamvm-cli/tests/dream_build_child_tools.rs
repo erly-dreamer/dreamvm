@@ -3,14 +3,15 @@
 mod support;
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
-use support::{dream_bin, tempdir};
+use support::{dream_bin, mise_elixir_root, tempdir};
 
 fn build_elixir_application() -> (PathBuf, PathBuf) {
     let workspace = tempdir("child-tools-build");
     let manifest = workspace.join("dream.build.toml");
-    let output = workspace.join("dist/dreamvm");
+    let output = workspace.join("dist/guide");
     std::fs::write(&manifest, "[runtime]\nprofile = \"elixir\"\n").expect("write build manifest");
 
     let mut build = assert_cmd::Command::new(dream_bin());
@@ -162,13 +163,75 @@ fn generated_mix(binary: &Path, project: &Path, empty_path: &Path) -> assert_cmd
 #[cfg(unix)]
 #[test]
 #[ignore = "assembles an Elixir application and boots nested Mix runtimes"]
-fn generated_application_routes_mix_child_processes_to_itself() {
+fn generated_application_keeps_mix_help_and_child_tools_self_contained() {
     let (_build_workspace, built) = build_elixir_application();
     let runtime = tempdir("child-tools-runtime");
-    let binary = runtime.join("dreamvm");
+    let binary = runtime.join("guide");
     let empty_path = runtime.join("empty-path");
     std::fs::copy(&built, &binary).expect("copy generated application");
     std::fs::create_dir(&empty_path).expect("create empty host PATH");
+
+    let namespaced_help = Command::new(&binary)
+        .args(["mix", "--help"])
+        .current_dir(&runtime)
+        .env_clear()
+        .env("HOME", runtime.join(".home"))
+        .env("PATH", &empty_path)
+        .output()
+        .expect("run generated application's Mix help");
+    assert!(namespaced_help.status.success());
+    assert!(namespaced_help.stderr.is_empty());
+    let namespaced_help_bytes = namespaced_help.stdout;
+    let namespaced_help = String::from_utf8_lossy(&namespaced_help_bytes);
+    for expected in [
+        "Usage: guide mix [TASK]",
+        "-h, --help",
+        "-v, --version",
+        "guide mix help --search PATTERN",
+        "guide mix help --names",
+        "guide mix help --aliases",
+        "guide mix help app:APP",
+    ] {
+        assert!(
+            namespaced_help.contains(expected),
+            "generated Mix help omitted {expected:?}:\n{namespaced_help}"
+        );
+    }
+    assert!(!namespaced_help.contains("dreamvm mix"));
+    let short_help = Command::new(&binary)
+        .args(["mix", "-h"])
+        .current_dir(&runtime)
+        .env_clear()
+        .env("HOME", runtime.join(".home"))
+        .env("PATH", &empty_path)
+        .output()
+        .expect("run generated application's short Mix help");
+    assert_eq!(short_help.status.code(), Some(0));
+    assert_eq!(short_help.stdout, namespaced_help_bytes);
+    assert!(short_help.stderr.is_empty());
+
+    let mix_link = runtime.join("mix");
+    std::os::unix::fs::symlink(&binary, &mix_link).expect("create generated Mix basename");
+    let actual_help = Command::new(&mix_link)
+        .arg("--help")
+        .current_dir(&runtime)
+        .env_clear()
+        .env("HOME", runtime.join(".home"))
+        .env("PATH", &empty_path)
+        .output()
+        .expect("run generated Mix basename help");
+    let upstream_mix = mise_elixir_root()
+        .expect("pinned Elixir installation is required")
+        .join("bin/mix");
+    let expected_help = Command::new(&upstream_mix)
+        .arg("--help")
+        .current_dir(&runtime)
+        .env("HOME", runtime.join(".home"))
+        .output()
+        .expect("run pinned Mix help");
+    assert_eq!(actual_help.status.code(), expected_help.status.code());
+    assert_eq!(actual_help.stdout, expected_help.stdout);
+    assert_eq!(actual_help.stderr, expected_help.stderr);
 
     let alias_project = runtime.join("alias-project");
     let marker = write_alias_project(&alias_project);
