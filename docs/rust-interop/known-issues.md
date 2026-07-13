@@ -80,6 +80,21 @@ Evidence: the backlog records the `application_controller` `noproc` result and
 the working evaluator path. Owner: embedded boot profiles in the
 [interop backlog](../process/backlog.md#1-the-interop-buildout).
 
+### Assembly is not hermetic or development-aware
+
+`dreamvm build` drives host-installed Cargo, Mix, rebar3, and Gleam tools. It
+does not acquire pinned toolchains, isolate or replay their object caches, offer
+a locked offline mode, or select a Cargo target. `dream.build.lock` records the
+generated Cargo graph; each BEAM producer keeps its own native lock.
+
+The application bundle is an immutable production baseline. Loose `-pa`,
+`-pz`, `ERL_LIBS`, and configured code paths work separately, but the assembly
+model has no explicit filesystem overlay, precedence contract, watch mode, or
+invalidation path for Mix recompilation and Phoenix code reload.
+
+Owner: mixed-language assembly and code loading in the
+[interop backlog](../process/backlog.md#1-the-interop-buildout).
+
 ### Callback-requested hibernation is unavailable
 
 Native services support idle `hibernate_after`, but a callback cannot return
@@ -142,6 +157,17 @@ native observability in the
 [interop backlog](../process/backlog.md#1-the-interop-buildout).
 
 ## Test and runtime sharp edges
+
+### Assembly producers lack one combined clean-copy acceptance
+
+Strict tests separately copy and run an explicit application bundle, a locked
+Mix graph, and a combined rebar3/Gleam graph without their build inputs. No
+single acceptance build combines all three producer kinds and native Rust code,
+so duplicate identity, ordering, and provenance interactions across the whole
+manifest remain unproved.
+
+Owner: CLI assembly acceptance in the
+[interop backlog](../process/backlog.md#1-the-interop-buildout).
 
 ### Fiber parking polls every scheduler pass
 

@@ -210,6 +210,12 @@ Current quality-of-life candidates:
   configuration time, matching the eager validation already required for
   application payloads. Keep assembled and compiled-in bundle construction on
   the same checked invariant.
+- **Mixed-language assembly completion.** Add pinned toolchain acquisition,
+  isolated online/offline object reuse, a deliberate Cargo target interface,
+  and filesystem development overlays with defined precedence and reload
+  invalidation. Prove explicit applications, Mix, rebar3, Gleam, and native
+  Rust code together in one clean-copy executable with no build tools, caches,
+  or loose application files available at runtime.
 - **Environment fidelity and policy.** Decide whether Unix VM environments need
   byte-faithful `OsString` storage, and expose the embedding API's empty or
   explicit environment policy through the stock CLI.

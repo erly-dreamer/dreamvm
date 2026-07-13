@@ -529,17 +529,17 @@ fn validate_application_layout(
             )));
         }
     }
-    reject_unsupported_native_assets(root, &root.join("ebin"), label)?;
+    reject_unsupported_native_assets(&root.join("ebin"), label, false)?;
     let consolidated = root.join("consolidated");
     if consolidated.exists() {
-        reject_unsupported_native_assets(root, &consolidated, label)?;
+        reject_unsupported_native_assets(&consolidated, label, false)?;
     }
     let priv_dir = root.join("priv");
     if priv_dir.exists() {
         let canonical_priv = std::fs::canonicalize(&priv_dir).map_err(|error| {
             BuildError::BadProducer(format!("cannot resolve {}: {error}", priv_dir.display()))
         })?;
-        reject_unsupported_native_assets(&canonical_priv, &canonical_priv, label)?;
+        reject_unsupported_native_assets(&canonical_priv, label, true)?;
     }
     Ok(())
 }
@@ -666,10 +666,10 @@ fn copy_application_tree(source: &Path, destination: &Path, label: &str) -> Resu
     Ok(())
 }
 
-fn reject_unsupported_native_assets(
-    root: &Path,
+pub(super) fn reject_unsupported_native_assets(
     directory: &Path,
     label: &str,
+    reject_executables: bool,
 ) -> Result<(), BuildError> {
     if !directory.exists() {
         return Ok(());
@@ -693,7 +693,7 @@ fn reject_unsupported_native_assets(
             )));
         }
         if file_type.is_dir() {
-            reject_unsupported_native_assets(root, &entry.path(), label)?;
+            reject_unsupported_native_assets(&entry.path(), label, reject_executables)?;
             continue;
         }
         if !file_type.is_file() {
@@ -730,12 +730,7 @@ fn reject_unsupported_native_assets(
         };
         #[cfg(not(unix))]
         let executable = false;
-        let relative = entry
-            .path()
-            .strip_prefix(root)
-            .unwrap_or(&entry.path())
-            .to_path_buf();
-        if native_extension || (executable && relative.starts_with("priv")) {
+        if native_extension || (executable && reject_executables) {
             return Err(BuildError::BadProducer(format!(
                 "{label} application contains unsupported native asset or executable port {}",
                 entry.path().display()
@@ -1077,6 +1072,36 @@ mod tests {
         std::fs::write(root.join("priv/probe.so"), b"native").unwrap();
         let native = discover_mix_applications(project.path(), normalized.path()).unwrap_err();
         assert!(native.to_string().contains("unsupported native asset"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mix_discovery_rejects_an_executable_port_behind_a_priv_link() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let project = tempfile::tempdir().unwrap();
+        let normalized = tempfile::tempdir().unwrap();
+        let root = project.path().join("_build/prod/lib/probe");
+        std::fs::create_dir_all(root.join("ebin")).unwrap();
+        std::fs::write(
+            root.join("ebin/probe.app"),
+            b"{application, probe, [{vsn, \"1\"}, {modules, [probe]}]}.",
+        )
+        .unwrap();
+        std::fs::write(root.join("ebin/probe.beam"), b"FOR1fixture").unwrap();
+
+        let priv_target = project.path().join("priv-target");
+        std::fs::create_dir_all(&priv_target).unwrap();
+        let executable = priv_target.join("worker");
+        std::fs::write(&executable, b"#!/bin/sh\n").unwrap();
+        let mut permissions = std::fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&executable, permissions).unwrap();
+        symlink(&priv_target, root.join("priv")).unwrap();
+
+        let error = discover_mix_applications(project.path(), normalized.path()).unwrap_err();
+        assert!(error.to_string().contains("unsupported native asset"));
+        assert!(error.to_string().contains("worker"));
     }
 
     #[test]

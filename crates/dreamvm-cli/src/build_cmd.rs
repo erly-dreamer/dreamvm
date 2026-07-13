@@ -1179,6 +1179,18 @@ fn materialize_application_bundle(
             &canonical_root,
             &bundled_names,
         )?;
+        beam_project::reject_unsupported_native_assets(
+            &canonical_root.join("ebin"),
+            "explicit",
+            false,
+        )
+        .map_err(producer_error_as_application_error)?;
+        beam_project::reject_unsupported_native_assets(
+            &canonical_root.join("priv"),
+            "explicit",
+            true,
+        )
+        .map_err(producer_error_as_application_error)?;
         let bytes = pack_application(application, &canonical_root).map_err(|error| {
             BuildError::BadApplication(format!("cannot pack {}: {error}", canonical_root.display()))
         })?;
@@ -1238,6 +1250,13 @@ fn materialize_application_bundle(
         bundle_sha256: Some(sha256_hex(identity.as_bytes())),
         applications,
     })
+}
+
+fn producer_error_as_application_error(error: BuildError) -> BuildError {
+    match error {
+        BuildError::BadProducer(detail) => BuildError::BadApplication(detail),
+        error => error,
+    }
 }
 
 fn validate_application_resource(
@@ -2225,6 +2244,44 @@ mod tests {
         let error = materialize_application_bundle(&manifest, dir.path(), &generated).unwrap_err();
         assert!(error.to_string().contains("archive roots"));
         assert!(error.to_string().contains("overlap"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_application_rejects_an_executable_port() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("probe");
+        std::fs::create_dir_all(root.join("ebin")).unwrap();
+        std::fs::create_dir_all(root.join("priv")).unwrap();
+        std::fs::write(
+            root.join("ebin/probe.app"),
+            b"{application, probe, [{vsn, \"1.0.0\"}] }.",
+        )
+        .unwrap();
+        std::fs::write(root.join("priv/worker"), b"#!/bin/sh\n").unwrap();
+        let mut permissions = std::fs::metadata(root.join("priv/worker"))
+            .unwrap()
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(root.join("priv/worker"), permissions).unwrap();
+
+        let manifest = BuildManifest::parse(&format!(
+            "[runtime]\nprofile = \"minimal\"\n[[applications]]\nname = \"probe\"\nversion = \"1.0.0\"\npath = {:?}\n",
+            root.display().to_string()
+        ))
+        .unwrap();
+        let error = materialize_application_bundle(&manifest, dir.path(), &dir.path().join("out"))
+            .unwrap_err();
+
+        assert!(matches!(&error, BuildError::BadApplication(_)));
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported native asset or executable port")
+        );
+        assert!(error.to_string().contains("priv/worker"));
     }
 
     #[test]
