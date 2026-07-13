@@ -46,6 +46,8 @@
 //! | `aes_128_gcm`       | GCM AEAD | `crypto_one_time_aead` only   |
 //! | `aes_192_gcm`       | GCM AEAD | `crypto_one_time_aead` only   |
 //! | `aes_256_gcm`       | GCM AEAD | `crypto_one_time_aead` only   |
+//! | `sm4_gcm`           | GCM AEAD | `crypto_one_time_aead` only   |
+//! | `sm4_ccm`           | CCM AEAD | `crypto_one_time_aead` only   |
 //! | `chacha20_poly1305` | AEAD     | `crypto_one_time_aead` only   |
 //!
 //! Generic aliases `aes_cbc`, `aes_ctr`, `aes_ecb`, `aes_gcm` are resolved by
@@ -1151,6 +1153,14 @@ fn parse_cipher_options(flag: &Term) -> Result<CipherOptions, Exception> {
 }
 
 fn crypto_api_error(id: &str, line: i64, message: &str) -> Exception {
+    crypto_nif_error("api_ng.c", id, line, message)
+}
+
+fn aead_nif_error(id: &str, line: i64, message: &str) -> Exception {
+    crypto_nif_error("aead.c", id, line, message)
+}
+
+fn crypto_nif_error(file: &str, id: &str, line: i64, message: &str) -> Exception {
     let atom = |name: &str| {
         Term::atom(
             name.parse::<erly_symbols::Atom>()
@@ -1164,7 +1174,7 @@ fn crypto_api_error(id: &str, line: i64, message: &str) -> Exception {
     };
     Exception::error(Term::tuple(vec![
         atom(id),
-        Term::tuple(vec![charlist("api_ng.c"), Term::int(line)]),
+        Term::tuple(vec![charlist(file), Term::int(line)]),
         charlist(message),
     ]))
 }
@@ -1305,7 +1315,8 @@ fn resolve_cipher(name: &str, key_len: usize) -> Result<CipherKind, Exception> {
         // (`crypto_init` / `crypto_one_time`) reject these with `badarg`
         // (OTP's `AEAD_CIPHER` guard). AEAD runs through `crypto_one_time_aead`.
         "aes_128_gcm" | "aes_192_gcm" | "aes_256_gcm" | "aes_gcm" | "aes_128_ccm"
-        | "aes_192_ccm" | "aes_256_ccm" | "aes_ccm" | "chacha20_poly1305" => Ok(CipherKind::Aead),
+        | "aes_192_ccm" | "aes_256_ccm" | "aes_ccm" | "sm4_gcm" | "sm4_ccm"
+        | "chacha20_poly1305" => Ok(CipherKind::Aead),
         // Legacy block ciphers (OTP 29 crypto:supports(ciphers)). Hand-rolled
         // modes over the cipher-0.4 block function.
         "des_cbc" => Ok(CipherKind::Legacy(
@@ -1834,7 +1845,8 @@ pub fn bif_crypto_one_time_aead_7(
 fn default_aead_tag_len(cipher: &str) -> Result<usize, Exception> {
     // OTP: lib/crypto/src/crypto.erl:aead_tag_len/1.
     match cipher {
-        "aes_128_gcm" | "aes_192_gcm" | "aes_256_gcm" | "aes_gcm" | "chacha20_poly1305" => Ok(16),
+        "aes_128_gcm" | "aes_192_gcm" | "aes_256_gcm" | "aes_gcm" | "sm4_gcm" | "sm4_ccm"
+        | "chacha20_poly1305" => Ok(16),
         "aes_128_ccm" | "aes_192_ccm" | "aes_256_ccm" | "aes_ccm" => Ok(12),
         _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
     }
@@ -1856,6 +1868,13 @@ fn aead_impl(
     let iv_bytes = flatten_iodata(&iv)?;
     let data_bytes = flatten_iodata(&in_text)?;
     let aad_bytes = flatten_iodata(&aad)?;
+    // OTP accepts the authentication tag as iodata on decrypt. Normalize it
+    // once here so every AEAD backend sees the same binary representation.
+    let tag_or_len = if encrypt {
+        tag_or_len
+    } else {
+        Term::binary(flatten_iodata(&tag_or_len)?.into_owned())
+    };
 
     // Fast path: the mainline AES-128/256-GCM shape (96-bit IV, 16-byte tag)
     // runs through ring::aead (BoringSSL asm, OTP-class), consuming the
@@ -1993,6 +2012,22 @@ fn aead_impl(
             ),
             _ => Err(Exception::error(Term::atom(atom_badarg().clone()))),
         },
+        "sm4_gcm" => sm4_gcm_op(
+            &key_bytes,
+            &iv_bytes,
+            &data_bytes,
+            &aad_bytes,
+            tag_or_len,
+            encrypt,
+        ),
+        "sm4_ccm" => sm4_ccm_op(
+            &key_bytes,
+            &iv_bytes,
+            &data_bytes,
+            &aad_bytes,
+            tag_or_len,
+            encrypt,
+        ),
         _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
     }
 }
@@ -2020,19 +2055,19 @@ fn aead_decrypt_error_term() -> Term {
 }
 
 // ---------------------------------------------------------------------------
-// AES-GCM operations
+// GCM operations
 //
-// OTP delegates to OpenSSL which supports arbitrary IV lengths for AES-GCM via
+// OTP delegates to OpenSSL which supports arbitrary IV lengths for GCM via
 // EVP_CTRL_GCM_SET_IVLEN + GHASH-based J0 derivation (NIST SP 800-38D S 7.1).
 // The `aes-gcm` crate's AeadInPlace trait is structurally fixed at U12 nonces
-// and cannot be used for the non-96-bit-IV path without going through internal
-// structs.  We implement GCM directly using the `aes` block cipher and the
-// `ghash` crate's UniversalHash, which is the backend aes-gcm 0.10 already
-// uses internally.
+// and cannot serve the non-96-bit-IV path without internal structs. DREAM's
+// GCM construction uses the `ghash` crate's UniversalHash plus a caller-
+// supplied 128-bit block cipher. The same mode code therefore serves AES and
+// SM4 without treating either primitive as the construction itself.
 //
 // ## NIST SP 800-38D algorithm summary
 //
-// H = AES_K(0^128)                        (hash subkey, one block encrypt of 0)
+// H = E_K(0^128)                          (hash subkey, one block encrypt of 0)
 //
 // J0 derivation (pre-counter block):
 //   if len(IV) == 96 bits:  J0 = IV || 0^31 || 1    (32-bit counter = 1 BE)
@@ -2040,7 +2075,7 @@ fn aead_decrypt_error_term() -> Term {
 //          where s bits pad IV up to the next 128-bit block boundary.
 //
 // Encrypt:
-//   CT   = GCTR_K(inc32(J0), PT)   (AES-CTR, counter at J0 with low 32 bits +1)
+//   CT   = GCTR_K(inc32(J0), PT)   (counter at J0 with low 32 bits +1)
 //   S    = GHASH_H(A || 0^u || CT || 0^v || [len(A)]_64 || [len(CT)]_64)
 //   Tag  = MSB_t(GCTR_K(J0, S))    (encrypt S block with counter J0)
 //
@@ -2061,13 +2096,13 @@ fn gcm_inc32(block: &mut [u8; 16]) {
     block[12..16].copy_from_slice(&bytes);
 }
 
-/// AES-GCM encrypt/decrypt for any key size (16/24/32 bytes) and any IV length.
+/// GCM encrypt/decrypt over a configured 128-bit block cipher.
 ///
-/// `aes_encrypt` is a closure that encrypts one 16-byte block with the key
-/// baked in.  Parameterising this way lets us share the GCM logic across
-/// Aes128/192/256 without duplicating the algorithm.
+/// `block_encrypt` encrypts one 16-byte block with the key baked in. This keeps
+/// the GCM construction independent from the AES and SM4 primitives that use
+/// it.
 fn gcm_op_raw<F>(
-    aes_encrypt: F,
+    block_encrypt: F,
     iv: &[u8],
     data: &[u8],
     aad: &[u8],
@@ -2083,13 +2118,13 @@ where
 
     let badarg = || Exception::error(Term::atom(atom_badarg().clone()));
 
-    // OTP (via OpenSSL) rejects an empty IV.
+    // OTP's AEAD controller rejects an empty IV before setting key material.
     if iv.is_empty() {
-        return Err(badarg());
+        return Err(aead_nif_error("badarg", 276, "Bad IV length"));
     }
 
-    // Step 1: H = AES_K(0^128).
-    let h_bytes: [u8; 16] = aes_encrypt(&[0u8; 16]);
+    // Step 1: H = E_K(0^128).
+    let h_bytes: [u8; 16] = block_encrypt(&[0u8; 16]);
     let h_key = ghash::Key::from_slice(&h_bytes);
 
     // Step 2: Derive J0 (pre-counter block).
@@ -2121,7 +2156,7 @@ where
     let gctr = |mut ctr: [u8; 16], input: &[u8]| -> Vec<u8> {
         let mut out = Vec::with_capacity(input.len());
         for chunk in input.chunks(16) {
-            let ks = aes_encrypt(&ctr);
+            let ks = block_encrypt(&ctr);
             for (d, k) in chunk.iter().zip(ks.iter()) {
                 out.push(d ^ k);
             }
@@ -2154,14 +2189,15 @@ where
 
     // Tag = MSB_t(GCTR_K(J0, S)): encrypt one block at counter J0 (not inc32).
     let compute_tag = |s: &[u8; 16], tag_len: usize| -> Vec<u8> {
-        let ks = aes_encrypt(&j0);
+        let ks = block_encrypt(&j0);
         let full: Vec<u8> = s.iter().zip(ks.iter()).map(|(a, b)| a ^ b).collect();
         full[..tag_len.min(16)].to_vec()
     };
 
     if encrypt {
         let tag_len = match tag_or_len.view() {
-            ReprView::Int(n) if n > 0 => n as usize,
+            ReprView::Int(n) if (1..=16).contains(&n) => n as usize,
+            ReprView::Int(_) => return Err(aead_nif_error("error", 327, "Can't get Tag")),
             _ => return Err(badarg()),
         };
         let ct = gctr(ctr1, data);
@@ -2173,6 +2209,9 @@ where
             ReprView::Binary(b) => b.to_vec(),
             _ => return Err(badarg()),
         };
+        if tag_bytes.is_empty() {
+            return Ok(aead_decrypt_error_term());
+        }
         let s = ghash_auth(data);
         let t_prime = compute_tag(&s, tag_bytes.len());
 
@@ -2348,6 +2387,35 @@ fn aes_256_gcm_op(
     gcm_op_raw(aes_enc, iv, data, aad, tag_or_len, encrypt)
 }
 
+fn sm4_gcm_op(
+    key: &[u8],
+    iv: &[u8],
+    data: &[u8],
+    aad: &[u8],
+    tag_or_len: Term,
+    encrypt: bool,
+) -> Result<Term, Exception> {
+    use sm4::cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray};
+
+    if key.len() != 16 {
+        return Err(aead_nif_error(
+            "badarg",
+            215,
+            "Unknown cipher or invalid key size",
+        ));
+    }
+    let cipher = sm4::Sm4::new_from_slice(key)
+        .map_err(|_| aead_nif_error("badarg", 215, "Unknown cipher or invalid key size"))?;
+    let block_encrypt = move |block: &[u8; 16]| -> [u8; 16] {
+        let mut block = GenericArray::clone_from_slice(block);
+        cipher.encrypt_block(&mut block);
+        let mut out = [0u8; 16];
+        out.copy_from_slice(block.as_slice());
+        out
+    };
+    gcm_op_raw(block_encrypt, iv, data, aad, tag_or_len, encrypt)
+}
+
 // ---------------------------------------------------------------------------
 // ChaCha20-Poly1305
 // ---------------------------------------------------------------------------
@@ -2407,18 +2475,19 @@ fn chacha20_poly1305_op(
 }
 
 // ---------------------------------------------------------------------------
-// AES-CCM (Counter with CBC-MAC, NIST SP 800-38C)
+// CCM (Counter with CBC-MAC, NIST SP 800-38C)
 // ---------------------------------------------------------------------------
 
-/// Generic AES-CCM encrypt/decrypt for OTP-compatible CCM.
+/// CCM encrypt/decrypt over a 128-bit block cipher.
 ///
-/// OTP uses OpenSSL's EVP_aes_*_ccm with the default L=3 (nonce length 12
-/// means L = 15 - 12 = 3, max message 2^24 bytes). The tag length is variable
-/// (OTP accepts 4..16 in even steps; DREAM matches any caller-supplied length).
+/// OTP uses OpenSSL's AES and SM4 CCM providers. A 12-byte nonce means L=3 and
+/// permits messages below 2^24 bytes; in general, the nonce length determines
+/// the maximum message length. Tags use the CCM-defined even lengths from 4
+/// through 16 bytes.
 ///
 /// Construction (NIST SP 800-38C):
 /// 1. CBC-MAC over the formatted input (Flags || Nonce || len, AAD block, data blocks).
-/// 2. AES-CTR encryption starting at counter A_0 (flags+nonce+0000...00).
+/// 2. Block-cipher CTR encryption starting at counter A_0.
 /// 3. Tag = first `tag_len` bytes of CTR-encrypt(CBC-MAC) with A_0.
 /// 4. Ciphertext = CTR-encrypt(plaintext) starting at A_1.
 fn ccm_op<C>(
@@ -2436,17 +2505,16 @@ where
 
     let badarg = || Exception::error(Term::atom(atom_badarg().clone()));
 
-    // OTP supports nonce lengths 7..=13 (L in 2..=8); 12-byte nonce (L=3)
-    // is the default and the common case.
+    // OTP supports nonce lengths 7..=13 (L in 2..=8).
     let n_len = nonce.len();
     if !(7..=13).contains(&n_len) {
-        return Err(badarg());
+        return Err(aead_nif_error("badarg", 276, "Bad IV length"));
     }
     let l: usize = 15 - n_len; // length field size in bytes
 
     let (tag_len, tag_input) = if encrypt {
         let tl = match tag_or_len.view() {
-            ReprView::Int(n) if n > 0 => n as usize,
+            ReprView::Int(n) if n >= 0 => n as usize,
             _ => return Err(badarg()),
         };
         (tl, None)
@@ -2461,10 +2529,18 @@ where
 
     // Validate tag_len: CCM requires even values 4, 6, 8, 10, 12, 14, 16.
     if !(4..=16).contains(&tag_len) || tag_len % 2 != 0 {
-        return Err(badarg());
+        return Err(aead_nif_error("badarg", 281, "Can't set tag"));
     }
 
     let msg_len = data.len();
+    let max_msg_len = if l >= size_of::<usize>() {
+        usize::MAX
+    } else {
+        (1usize << (l * 8)) - 1
+    };
+    if msg_len > max_msg_len {
+        return Err(aead_nif_error("badarg", 310, "Can't set in-text"));
+    }
 
     // -----------------------------------------------------------------------
     // Step 1: Build the initial CBC-MAC block B_0 (flags || nonce || Q).
@@ -2506,21 +2582,18 @@ where
 
     // Process AAD (if present).
     if has_aad {
-        // Encode AAD length as 2 bytes (NIST SP 800-38C: if aad_len < 2^16 - 2^8).
-        // For longer AADs, a 6-byte or 10-byte encoding is used; DREAM handles
-        // only the common case (<=65279 bytes), matching OTP's typical usage.
+        // Encode the AAD length using the three formats from NIST SP 800-38C.
         let aad_len = aad.len();
-        if aad_len >= 0xff00 {
-            // Lengths >= 2^16 - 2^8 require the 6-byte encoding: we do not
-            // commonly encounter these, but fail loudly rather than silently
-            // compute the wrong MAC.
-            return Err(badarg());
+        let mut aad_buf: Vec<u8> = Vec::with_capacity(10 + aad_len + 15);
+        if aad_len < 0xff00 {
+            aad_buf.extend_from_slice(&(aad_len as u16).to_be_bytes());
+        } else if let Ok(aad_len) = u32::try_from(aad_len) {
+            aad_buf.extend_from_slice(&[0xff, 0xfe]);
+            aad_buf.extend_from_slice(&aad_len.to_be_bytes());
+        } else {
+            aad_buf.extend_from_slice(&[0xff, 0xff]);
+            aad_buf.extend_from_slice(&(aad_len as u64).to_be_bytes());
         }
-        // 2-byte length prefix followed by the AAD bytes, zero-padded to
-        // the next block boundary.
-        let aad_header = [(aad_len >> 8) as u8, (aad_len & 0xff) as u8];
-        let mut aad_buf: Vec<u8> = Vec::with_capacity(2 + aad_len + 15);
-        aad_buf.extend_from_slice(&aad_header);
         aad_buf.extend_from_slice(aad);
         // Pad to 16-byte boundary.
         let rem = aad_buf.len() % 16;
@@ -2643,6 +2716,24 @@ where
             Ok(Term::binary(ctr_out))
         }
     }
+}
+
+fn sm4_ccm_op(
+    key: &[u8],
+    nonce: &[u8],
+    data: &[u8],
+    aad: &[u8],
+    tag_or_len: Term,
+    encrypt: bool,
+) -> Result<Term, Exception> {
+    if key.len() != 16 {
+        return Err(aead_nif_error(
+            "badarg",
+            215,
+            "Unknown cipher or invalid key size",
+        ));
+    }
+    ccm_op::<sm4::Sm4>(key, nonce, data, aad, tag_or_len, encrypt)
 }
 
 // ---------------------------------------------------------------------------

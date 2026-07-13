@@ -97,6 +97,9 @@ offset. AEAD is one-shot, as in OTP.
 Aliases such as `aes_cbc`, `aes_ctr`, and `aes_gcm` resolve from key length.
 Authenticated decryption returns the same failure value or exception shape as
 the corresponding OTP call; it must never release unauthenticated plaintext.
+AEAD covers AES-GCM, AES-CCM, SM4-GCM, SM4-CCM, and ChaCha20-Poly1305. SM4
+uses the same generic 128-bit-block GCM and CCM constructions as AES, backed by
+RustCrypto's SM4 primitive. `supports/1` and `cipher_info/1` report both modes.
 
 Block-cipher finalization supports OTP's `none`, `pkcs_padding`, `zero`, and
 `random` options. Omitting the padding option silently discards an incomplete
@@ -173,8 +176,8 @@ requires reviewing zeroization behavior.
 
 ## Current limitations
 
-- The pinned OTP build advertises `sm4_gcm`, `sm4_ccm`, `rsa_x931_padding`,
-  X448, and SRP. DREAM still has explicit unsupported paths for these.
+- The pinned OTP build advertises `rsa_x931_padding`, X448, and SRP. DREAM
+  still has explicit unsupported paths for these.
 - SLH-DSA waits on a stable safe backend.
 - Reduction costs are mostly class baselines rather than proportional to input
   bytes, PBKDF2 iterations, or key-generation work. The crypto performance and
@@ -204,7 +207,7 @@ The most useful focused suites are:
 - `oracle`, `streaming_hash_oracle`, `mac_oracle`, and
   `error_class_parity` for hashes, MACs, and exception shapes;
 - `cipher_oracle`, `cipher_mode_kat`, `cipher_padding_oracle`,
-  `crypto_update_buffer`,
+  `crypto_update_buffer`, `sm4_aead_oracle`,
   `gcm_variv_kat`, `legacy_ciphers`, and `rc4` for symmetric crypto;
 - `pbkdf2_oracle`, `hash_equals_oracle`, and `oneshot_sweep_oracle` for
   utility operations;

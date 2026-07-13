@@ -42,9 +42,8 @@
 //! | `hashs`        | sha, sha224, sha256, sha384, sha512, sha512_224, sha512_256,               |
 //! |                | sha3_224, sha3_256, sha3_384, sha3_512, ripemd160, sm3, md5, md4,         |
 //! |                | blake2b, blake2s, shake128, shake256                                       |
-//! | `ciphers`      | aes_{128,192,256}_{cbc,ctr,ecb,cfb8,cfb128,ofb},                          |
-//! |                | aes_{128,192,256}_{gcm,ccm}, aes_{gcm,ccm,cbc,ctr,ecb,cfb8,cfb128,ofb},  |
-//! |                | chacha20, chacha20_poly1305, rc4, des_ede3_cbc (36 total)                   |
+//! | `ciphers`      | AES block, stream, GCM, and CCM modes; SM4 block, stream, GCM, and CCM;   |
+//! |                | ChaCha20, ChaCha20-Poly1305, RC4, DES/3DES, Blowfish, and RC2             |
 //! | `macs`         | hmac                                                                       |
 //! | `public_keys`  | ecdh, ecdsa, eddsa, rsa                                                    |
 //! | `curves`       | secp256r1, secp384r1, secp521r1, x25519, ed25519                           |
@@ -154,8 +153,8 @@ fn cipher_atoms() -> Vec<Term> {
     //     des_{cbc,ecb,cfb}, des_ede3_cfb, blowfish_{cbc,ecb,cfb64,ofb64},
     //     rc2_cbc, sm4_{cbc,ecb,cfb,ofb,ctr}
     // AEAD (crypto_one_time_aead only):
-    //   aes_{128,192,256}_gcm, aes_gcm, chacha20_poly1305: GCM
-    //   aes_{128,192,256}_ccm, aes_ccm: CCM
+    //   aes_{128,192,256}_gcm, aes_gcm, sm4_gcm, chacha20_poly1305: GCM
+    //   aes_{128,192,256}_ccm, aes_ccm, sm4_ccm: CCM
     // Generic key-length aliases: aes_{cbc,ctr,ecb,cfb8,cfb128,ofb,gcm,ccm}
     // TLS-1.3 gate atom: `aes_gcm` (tls_record:sufficient_crypto_support).
     //
@@ -215,6 +214,8 @@ fn cipher_atoms() -> Vec<Term> {
         "sm4_cfb",
         "sm4_ofb",
         "sm4_ctr",
+        "sm4_gcm",
+        "sm4_ccm",
     ];
     NAMES
         .iter()

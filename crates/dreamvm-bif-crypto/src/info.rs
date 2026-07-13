@@ -260,6 +260,11 @@ fn lookup_cipher_info(name: &str) -> Option<CipherInfoEntry> {
         "aes_192_ccm" => Some(CipherInfoEntry::new(Some(899), "ccm_mode", true, 24, 12, 1)),
         "aes_256_ccm" => Some(CipherInfoEntry::new(Some(902), "ccm_mode", true, 32, 12, 1)),
         // ----------------------------------------------------------------
+        // SM4 AEAD (provider ciphers have no legacy OpenSSL NID)
+        // ----------------------------------------------------------------
+        "sm4_gcm" => Some(CipherInfoEntry::new(None, "gcm_mode", true, 16, 12, 1)),
+        "sm4_ccm" => Some(CipherInfoEntry::new(None, "ccm_mode", true, 16, 12, 1)),
+        // ----------------------------------------------------------------
         // ChaCha20 (standalone, OTP type => undefined, stream_cipher)
         // ----------------------------------------------------------------
         "chacha20" => Some(CipherInfoEntry::new(
