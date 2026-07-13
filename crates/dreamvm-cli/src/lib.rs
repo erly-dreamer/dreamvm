@@ -1177,7 +1177,11 @@ const EXIT_INTERNAL: u8 = 4;
 // ---------------------------------------------------------------------------
 
 #[derive(Parser)]
-#[command(name = "dreamvm", version, about = "DREAM: a Rust BEAM-compatible VM")]
+#[command(
+    name = "dreamvm",
+    version,
+    about = "Run BEAM code and native Rust services with DREAM"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -1195,25 +1199,26 @@ enum Command {
         beam_file: PathBuf,
         /// MFA in `module:function/arity` form (e.g. `factorial:fact/1`).
         mfa: String,
-        /// Integer arguments to pass to the function.
+        /// Erlang terms to pass to the function, such as `42`, `ok`,
+        /// `[1,2,3]`, or `{ok,42}`.
         #[arg(num_args = 0..)]
         args: Vec<String>,
         /// Prepend a directory to the code search path (highest precedence).
         ///
-        /// BEAM-faithful `-pa` (`code:add_patha/1`). Repeatable; given order
-        /// preserved. Each directory is an `ebin` holding `.beam` files.
+        /// This is the `-pa` / `code:add_patha/1` behavior. Repeat to add more
+        /// directories; their order is preserved.
         #[arg(long = "pa", value_name = "DIR")]
         pa: Vec<PathBuf>,
         /// Append a directory to the code search path (lowest precedence).
         ///
-        /// BEAM-faithful `-pz` (`code:add_pathz/1`). Repeatable; given order
-        /// preserved.
+        /// This is the `-pz` / `code:add_pathz/1` behavior. Repeat to add more
+        /// directories; their order is preserved.
         #[arg(long = "pz", value_name = "DIR")]
         pz: Vec<PathBuf>,
         /// Path to a `dream.toml` VM-config file. Its `[code] paths` join the
-        /// code search path (ADR 0010 rung 3, below `-pa`/`ERL_LIBS`) and its
-        /// `[logging]` knobs configure the log backend. Absent: built-in
-        /// defaults layered under any env vars / flags.
+        /// code search path below `--pa` and `ERL_LIBS`; its `[logging]`
+        /// settings configure logging. If omitted, built-in defaults apply
+        /// beneath environment variables and command-line options.
         #[arg(long = "config", value_name = "FILE")]
         config: Option<PathBuf>,
         /// Override the primary log level (`emergency`..`debug`, or
@@ -1292,20 +1297,17 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
     },
-    /// Create language-tool compatibility symlinks for this executable.
+    /// Create Erlang and Elixir command symlinks for this executable.
     ///
-    /// Creates a RELATIVE symlink `<name> -> dreamvm` in DIR (default: the
-    /// directory of the running binary) for every compat basename the
-    /// argv[0] dispatcher recognises: erl, erlc, escript, ct_run, dialyzer,
-    /// typer, elixir, elixirc, iex, mix.
+    /// Creates a relative symlink `<name> -> dreamvm` in DIR (by default, the
+    /// directory of the running binary) for erl, erlc, escript, ct_run,
+    /// dialyzer, typer, elixir, elixirc, iex, and mix.
     ///
-    /// Relative symlinks survive a `cp -r`/`tar`/`mv` of the whole directory
-    /// without becoming dangling -- this is the "copy anywhere" property that
-    /// makes the single-binary distribution work.
+    /// Relative links remain valid when the whole directory is moved or
+    /// copied.
     ///
-    /// Idempotent: a correct symlink is left untouched. A stale symlink
-    /// (wrong target) is an error unless `--force` is given. A non-symlink
-    /// file of the same name is always an error.
+    /// Existing correct links are left untouched. A link to another target is
+    /// an error unless `--force` is given. Regular files are never replaced.
     Link(link_cmd::LinkArgs),
     /// Build a self-contained DREAM executable from `dream.build.toml`.
     Build(build_cmd::BuildArgs),

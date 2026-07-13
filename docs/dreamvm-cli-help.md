@@ -1,347 +1,261 @@
-# dreamvm-cli reference
+# Command-line guide
 
-CLI flag inventory with semantics and examples for every subcommand
-the `dreamvm-cli` binary exposes.
+The `dreamvm` command can run BEAM code, start a long-lived node, assemble a
+self-contained application, and provide familiar Erlang and Elixir tools from
+the same executable.
 
-Source of truth: `crates/dreamvm-cli/src/main.rs` and per-command
-modules (`daemon_cmd.rs`, `cluster_cmd.rs`, `crashdump_cmd.rs`).
+Run `dreamvm --help` to see every command, or `dreamvm <command> --help` for
+the complete options accepted by one command.
 
-Cross-references:
-- `docs/dream-toml-schema.md` -- config-file equivalents of flags
+## Choose a command
 
----
-
-## Exit codes (all subcommands)
-
-| Code | Meaning |
+| Task | Command |
 | ---- | ------- |
-| 0 | Success |
-| 1 | Runtime exception in the called function (`run` subcommand) |
-| 2 | Usage error: bad args, bad MFA syntax, missing or unreadable file |
-| 3 | Load error: malformed `.beam`, missing module, or missing export; also used by `crashdump` for an invalid dump |
-| 4 | Internal DREAM fault; structured diagnostic on stderr |
+| Call one exported BEAM function | `dreamvm run` |
+| Start a long-lived node | `dreamvm daemon` |
+| Open an Erlang or Elixir shell | `dreamvm erl`, `dreamvm iex` |
+| Use an Erlang or Elixir tool | `dreamvm erlc`, `escript`, `ct_run`, `dialyzer`, `typer`, `elixir`, `elixirc`, or `mix` |
+| Assemble a self-contained executable | `dreamvm build` |
+| Install compatibility command names | `dreamvm link` |
+| Inspect a BEAM file | `dreamvm inspect` |
+| Probe another node | `dreamvm cluster` |
+| Check a local installation | `dreamvm doctor` |
+| Read a DREAM crashdump | `dreamvm crashdump` |
+| Check native Rust code | `dreamvm lint` |
+
+## Run a BEAM function
+
+`dreamvm run` loads a `.beam` file or resolves a module on the code path, calls
+one exported function, and prints its return value using Erlang term syntax.
+
+```console
+$ dreamvm run factorial.beam factorial:fact/1 20
+2432902008176640000
+```
+
+The function name uses `module:function/arity` syntax. Arguments may be
+integers, atoms, lists, or tuples:
+
+```console
+$ dreamvm run example.beam example:handle/1 '{ok,[1,2,3]}'
+```
+
+Use `--pa DIR` to prepend an `ebin` directory to the code path and `--pz DIR`
+to append one. Both options may be repeated. `ERL_LIBS` and `[code].paths` in
+[`dream.toml`](dream-toml-schema.md) can also supply code paths.
+
+```console
+$ dreamvm run --pa _build/prod/lib/my_app/ebin my_app main/0
+```
+
+`run` is intended for a bounded call. Use `daemon` when the application needs
+a persistent node or OTP application lifecycle.
+
+## Start a node
+
+`dreamvm daemon` starts the VM, loads its runtime and configuration, starts the
+requested OTP applications, and serves until it receives a shutdown signal.
+
+```console
+$ dreamvm daemon --name api@127.0.0.1 --cookie local-dev --start my_app
+```
+
+Common options include:
+
+| Option | Purpose |
+| ------ | ------- |
+| `--config FILE` | Read DREAM configuration. If omitted, `dream.toml` in the current directory is used when present. |
+| `--name NODE` | Start a distributed node named `name@host`. |
+| `--cookie COOKIE` | Set the distribution cookie. |
+| `--beam-env inherit\|empty` | Choose whether BEAM code inherits the host environment. |
+| `--beam-env-set NAME=VALUE` | Set one variable in the BEAM environment. Repeat as needed. |
+| `--release-root DIR` | Discover release data, `sys.config`, and `vm.args` under an OTP release root. |
+| `--vm-args FILE` | Read an OTP `vm.args` file. |
+| `--sys-config FILE` | Read an OTP `sys.config` file. Repeat for last-file-wins overrides. |
+| `--boot FILE` | Run an OTP boot script. |
+| `--boot-var VAR VALUE` | Bind a variable used by a boot script. |
+| `--start APP` | Start an OTP application. Repeat as needed. |
+| `--epmd-mode auto\|embedded\|external` | Choose how EPMD is provided. |
+| `--healthz-addr HOST:PORT` | Serve `/healthz` and `/readyz` HTTP probes. |
+| `--check` | Validate the launch configuration without starting the node. |
+
+The full command also covers release discovery, code paths, distribution
+ports, logging, crashdumps, and shell startup. See `dreamvm daemon --help` and
+the [`dream.toml` reference](dream-toml-schema.md).
+
+Arguments after `--` use the usual Erlang runtime spelling. This lets a
+release wrapper pass its existing VM arguments without translating them:
+
+```console
+$ dreamvm daemon -- -name api@127.0.0.1 -setcookie local-dev \
+    -config releases/0.1.0/sys
+```
+
+`SIGTERM` and `SIGINT` begin a graceful shutdown. A second signal during
+shutdown terminates the process immediately.
+
+## Use Erlang and Elixir tools
+
+The language-tool commands run the modules included in the selected DREAM
+runtime. They do not shell out to a separately installed Erlang or Elixir
+runtime.
+
+```console
+$ dreamvm erl
+1> lists:sum([1, 2, 3]).
+6
+
+$ dreamvm elixir -e 'IO.puts(Enum.sum([1, 2, 3]))'
+6
 
----
+$ dreamvm mix test
+```
+
+The available commands are:
 
-## Subcommands
+| Family | Commands |
+| ------ | -------- |
+| Erlang | `erl`, `erlc`, `escript`, `ct_run`, `dialyzer`, `typer` |
+| Elixir | `elixir`, `elixirc`, `iex`, `mix` |
 
-### `run` -- execute a function from a .beam file
+Each command accepts the options of the corresponding language tool where
+DREAM supports the underlying behavior. Its `--help` output describes the
+supported surface and calls out known gaps. Exit status, standard output, and
+standard error follow the language tool when they are part of its command-line
+contract.
 
-**Synopsis**
+An Erlang shell may act as either side of a remote shell connection:
 
-    dreamvm-cli run [OPTIONS] <BEAM_FILE> <MFA> [ARGS]...
+```console
+$ dreamvm erl --name console@127.0.0.1 --cookie local-dev \
+    -- -remsh api@127.0.0.1
+```
 
-**Purpose**
+IEx uses a different startup path; see `dreamvm iex --help` for its current
+remote-shell support.
 
-Loads a `.beam` file (or resolves a module name on the code search
-path), calls a single exported function with the given arguments, and
-prints the return value to stdout in OTP `io_lib:format("~p", [T])`
-notation. The v0.1 acceptance criterion: `dreamvm-cli run factorial.beam
-factorial:fact/1 20` prints `2432902008176640000` and exits 0.
+### Compatibility command names
 
-Supports any function that does not require a persistent node: pure
-computation, multi-process workloads using spawn/send/receive, and
-single-shot scripts. For workloads that need full OTP application
-lifecycle, use `daemon`.
+`dreamvm link` creates relative symlinks such as `erl -> dreamvm` and
+`mix -> dreamvm`. This is useful for scripts and build tools that expect the
+traditional command names.
 
-**Positional arguments**
+```console
+$ dreamvm link ./bin
+$ PATH="$PWD/bin:$PATH" erl -version
+```
 
-| Argument | Description |
-| -------- | ----------- |
-| `BEAM_FILE` | Path to a `.beam` file, OR a module name (no `.beam` suffix) to resolve on the code search path the way `erl` does. If the argument names an existing file it is loaded directly; otherwise it is treated as a module name. |
-| `MFA` | Module-function-arity in `module:function/arity` form, e.g. `factorial:fact/1`. |
-| `ARGS`... | Zero or more Term arguments matching the declared arity. Supported types: integers (`20`, `-1`), atoms (`ok`, `error`, `'My Atom'`), lists (`[1,2,3]`, `[]`), tuples (`{ok,42}`). |
+Use `--list` to preview the links and `--force` to replace stale symlinks. A
+regular file is never overwritten. Because the links are relative, the whole
+directory can be moved or copied without breaking them.
 
-**Flags**
+## Assemble an executable
 
-| Flag | Type | Default | Description |
-| ---- | ---- | ------- | ----------- |
-| `--pa <DIR>` | path (repeatable) | none | Prepend a directory to the code search path (highest precedence). BEAM-faithful `-pa` / `code:add_patha/1`. Repeatable; given order preserved. |
-| `--pz <DIR>` | path (repeatable) | none | Append a directory to the code search path (lowest precedence). BEAM-faithful `-pz` / `code:add_pathz/1`. |
-| `--config <FILE>` | path | none | Path to a `dream.toml` VM-config file. Its `[code] paths` join the code search path and its `[logging]` knobs configure the log backend. See `docs/dream-toml-schema.md`. |
-| `--log-level <LEVEL>` | string | `notice` | Override the primary log level (`emergency`, `alert`, `critical`, `error`, `warning`, `notice`, `info`, `debug`, `none`, `all`). Highest precedence: beats `DREAM_LOG_LEVEL` and `dream.toml [logging] level`. |
+`dreamvm build` reads `dream.build.toml`, compiles configured Rust and BEAM
+projects, and writes one executable containing the selected runtime and
+applications.
 
-**Code path precedence (ADR 0010, highest first)**
-
-    --pa  >  ERL_LIBS (env)  >  dream.toml [code] paths  >  --pz
-
-**Examples**
-
-    # The v0.1 acceptance criterion
-    dreamvm-cli run factorial.beam factorial:fact/1 20
-
-    # Run a module by name resolved on the code path
-    dreamvm-cli run --pa _build/prod/lib/myapp/ebin myapp main/0
-
-    # Run with a config file and verbose logging
-    dreamvm-cli run --config dream.toml --log-level debug ring.beam ring:run/1 10
-
-**Exit codes**
-
-Standard exit codes apply. Exit 1 on runtime exception (the function
-raised or returned no result), exit 3 on load failure.
-
----
-
-### `inspect` -- introspect a .beam file
-
-**Synopsis**
-
-    dreamvm-cli inspect <SUBCOMMAND>
-
-**Purpose**
-
-Developer tooling for inspecting the contents of a `.beam` file or
-its DREAM IR representation. Three sub-subcommands are available.
-
-#### `inspect chunks`
-
-    dreamvm-cli inspect chunks <BEAM_FILE>
-
-Prints the IFF chunk summary for a `.beam` file: module name, number
-of atoms, functions, exports, imports, optional chunks (LocT, LitT,
-Line, Attr), and the MD5 checksum.
-
-**Example**
-
-    dreamvm-cli inspect chunks factorial.beam
-
-Output:
-
-    Module: factorial
-    Atoms: 3 atoms (AtU8/Atom chunk)
-    Code: 2 functions
-    ExpT: 1 exports
-    ImpT: 0 imports
-    MD5: 4e2b...
-
-#### `inspect atoms`
-
-    dreamvm-cli inspect atoms <BEAM_FILE>
-
-Prints the atom table for a `.beam` file, one atom per line in
-`<wire-index>: <name>` format. Wire indices are 1-based per the BEAM
-file format.
-
-**Example**
-
-    dreamvm-cli inspect atoms factorial.beam
-
-#### `inspect ir`
-
-    dreamvm-cli inspect ir <BEAM_FILE> <MFA>
-
-Lowers a single function from a `.beam` file to DREAM IR and prints
-the instruction sequence. Useful for debugging IR lowering and
-verifying that an opcode maps to the expected IR shape.
-
-**Example**
-
-    dreamvm-cli inspect ir factorial.beam factorial:fact/1
-
-Output:
-
-    factorial:fact/1:
-       0: FuncInfo { ... }
-       1: Move { src: X(0), dst: X(0) }
-       ...
-
----
-
-### `daemon` -- run as a long-lived distributed node
-
-**Synopsis**
-
-    dreamvm-cli daemon [OPTIONS] [-- ERL_FLAGS...]
-
-**Purpose**
-
-The long-lived node-runner mode. Resolves configuration via the
-precedence chain `CLI flags > env > dream.toml > defaults`, initialises
-logging, boots the VM substrate, seeds the application-environment
-table, brings up Erlang distribution (EPMD register, optionally over
-TLS), and drives the accept + poll loop until SIGTERM or SIGINT.
-
-This is the process the v0.5 acceptance harness spawns three times
-to form a cluster. One daemon can run a full Phoenix/Bandit endpoint.
-
-After the node is running it drives `application:ensure_all_started/1`
-for each app in the resolved `start_apps` list (from `dream.toml
-[boot] start_apps` and/or `--start` flags).
-
-**Flags**
-
-| Flag | Type | Default | Description |
-| ---- | ---- | ------- | ----------- |
-| `--config <FILE>` | path | `dream.toml` in cwd (if present) | Path to a `dream.toml` VM-config file. See `docs/dream-toml-schema.md`. |
-| `--name <NODE>` | string | none (non-distributed) | Node name (`name@host`). Highest precedence; beats `DREAM_NODE`, `dream.toml node`, and any `-name`/`-sname` in forward-compat flags. |
-| `--cookie <COOKIE>` | string | none | Distribution cookie. Beats `DREAM_COOKIE`, `ERL_COOKIE`, and `dream.toml cookie`. |
-| `--log-level <LEVEL>` | string | `notice` | Override the primary log level. |
-| `--vm-args <FILE>` | path | none | Path to an OTP `vm.args` file (`-args_file` equivalent). Its `-name` / `-sname` / `-setcookie` entries project into the CLI precedence rung. |
-| `--sys-config <FILE>` | path | none | Path to an OTP `sys.config` (`-config` equivalent). Seeded into the application-environment table at boot order, before any app start. |
-| `--boot-app <FILE>` | path (repeatable) | none | Path to a `.app` / `.app.src` resource whose `{env, ...}` defaults seed the env table first (below `sys.config`). |
-| `--boot <FILE>` | path | none | Path to a `.boot` release script (`-boot` equivalent). When supplied, the OTP-path boot-script executor drives it before the node idles. Absent: lazy-load-only path. |
-| `--start <APP>` | string (repeatable) | none | OTP application name to auto-start via `application:ensure_all_started/1` after the `.boot` script (if any) has run. CLI-supplied apps are appended after `dream.toml [boot] start_apps` entries. |
-| `--listen-port <PORT>` | u16 | 0 (ephemeral) | Distribution listen port. `0` binds an ephemeral port. `dream.toml [dist] port_min` is used when this is unset. |
-| `--epmd-address <ADDR>` | host:port | `127.0.0.1:4369` | EPMD daemon address. Beats `dream.toml [dist] epmd`. Use a private EPMD on an ephemeral port to avoid contending with other clusters on the well-known port. |
-| `--healthz-addr <ADDR>` | host:port | none | Bind an HTTP health probe listener. Serves `GET /healthz` (liveness: 200 as soon as bound) and `GET /readyz` (readiness: 200 after all `start_apps` are running, 503 before). Designed for k8s liveness/readiness probes. Beats `DREAM_HEALTH_BIND` and `dream.toml [health] bind`. |
-| `--crashdump-format <FORMAT>` | string | `both` | Which format(s) to write on a fatal fault: `text` (OTP-compatible `erl_crash.dump`, readable by `crashdump_viewer` and `:recon`), `cbor` (DREAM-native CBOR, readable by `dreamvm-cli crashdump`), or `both` (the default, writes both files side-by-side). Beats `dream.toml [crashdump] format`. |
-| `--check` | flag | off | Resolve config, init logging, print the banner, and exit 0 without binding any socket. The config-validation hook; used by G1 acceptance as a health-check. |
-| `-- <ERL_FLAGS>...` | trailing | none | OTP `erl`-style forward-compat flags: `-name`, `-sname`, `-setcookie`, `-config`, `-pa`, `-pz`, `-proto_dist`, `-boot`, `-mode`, etc. Recognised knobs feed the precedence chain; the rest are accepted-and-ignored so a stock boot script does not choke. |
-
-**Config-file equivalents**
-
-Most flags have a `dream.toml` equivalent at lower precedence:
-
-| Flag | dream.toml key |
-| ---- | -------------- |
-| `--name` | `node` |
-| `--cookie` | `cookie` |
-| `--log-level` | `[logging] level` |
-| `--listen-port` | `[dist] port_min` (exact port range) |
-| `--epmd-address` | `[dist] epmd` |
-| `--start` | `[boot] start_apps` |
-| `--healthz-addr` | `[health] bind` (also sets `[health] enabled = true`) |
-| `--crashdump-format` | `[crashdump] format` |
-
-See `docs/dream-toml-schema.md` for the full schema.
-
-**Environment variables**
-
-| Variable | Description |
-| -------- | ----------- |
-| `DREAM_NODE` | Node name (below CLI, above dream.toml) |
-| `DREAM_COOKIE` | Distribution cookie |
-| `ERL_COOKIE` | Distribution cookie (same rung as `DREAM_COOKIE`) |
-| `ERL_LIBS` | Additional ebin library directories (OTP-compatible) |
-| `DREAM_LOG_LEVEL` | Primary log level |
-| `DREAM_HEALTH_BIND` | Health probe bind address (`host:port`); beats `[health] bind`, below `--healthz-addr` |
-| `DREAM_COOKIE_MODE` | Cookie-missing behaviour (`auto_mint` / `warn_if_missing` / `fail_if_missing`); beats `[security] cookie_mode` |
-
-**Signals**
-
-- `SIGTERM` or `SIGINT` (Ctrl-C): graceful shutdown. Unregisters
-  from EPMD, closes all peer connections, exits 0.
-- A second signal during the disconnect drain hard-kills the process.
-
-**Examples**
-
-    # Minimal distributed node
-    dreamvm-cli daemon --name n1@127.0.0.1 --cookie mycluster
-
-    # With a config file
-    dreamvm-cli daemon --config nodes/n1.toml
-
-    # Auto-start a Phoenix app
-    dreamvm-cli daemon --config dream.toml --start my_phoenix_app
-
-    # Config validation dry-run
-    dreamvm-cli daemon --config dream.toml --check
-
-    # OTP erl-style flags (stock release boot script compatibility)
-    dreamvm-cli daemon -- -name n1@127.0.0.1 -setcookie mycluster
-
----
-
-### `cluster` -- inspect or probe the cluster
-
-**Synopsis**
-
-    dreamvm-cli cluster <SUBCOMMAND>
-
-**Purpose**
-
-Operator-facing probe commands. Brings up a transient hidden node,
-dials a named peer, and reports reachability or visible nodes. This
-exercises the real EPMD lookup and dist handshake -- it is not a
-simulated ping.
-
-Current limitation: `cluster` cannot attach to a running daemon's
-internal state (no control-plane IPC socket yet). It probes
-reachability from the outside using a fresh throwaway node.
-
-#### `cluster ping`
-
-    dreamvm-cli cluster ping [OPTIONS] <PEER>
-
-Dials `<PEER>` and prints `pong` (connected) or `pang` (unreachable),
-mirroring `net_adm:ping/1`.
-
-| Argument/Flag | Type | Default | Description |
-| ------------- | ---- | ------- | ----------- |
-| `PEER` | string | required | The peer node name to dial (`name@host`). |
-| `--name <NODE>` | string | `dream_probe@127.0.0.1` | This prober's own (transient, hidden) node name. |
-| `--cookie <COOKIE>` | string | `""` (empty) | The shared distribution cookie. Must match the peer's cookie. |
-
-Exit codes: 0 = pong (reachable), 1 = pang (unreachable, runtime exception class).
-
-**Example**
-
-    dreamvm-cli cluster ping n1@127.0.0.1 --cookie mycluster
-
-#### `cluster nodes`
-
-    dreamvm-cli cluster nodes [OPTIONS] <PEER>
-
-Dials `<PEER>` and lists the node names the connection enumerates.
-Reports the nodes visible from the prober's vantage on that connection
--- not necessarily the peer's full cluster view.
-
-Same flags as `cluster ping`.
-
-**Example**
-
-    dreamvm-cli cluster nodes n1@127.0.0.1 --cookie mycluster
-
----
-
-### `crashdump` -- read a DREAM CBOR crashdump
-
-**Synopsis**
-
-    dreamvm-cli crashdump <FILE>
-
-**Purpose**
-
-Reads a DREAM CBOR crashdump file and prints its contents as
-pretty-printed JSON on stdout. Diagnostics go to stderr.
-
-DREAM writes up to two files on a fatal fault (controlled by
-`--crashdump-format` / `[crashdump] format`):
-
-- `erl_crash.dump` -- OTP-compatible text format; read by
-  `crashdump_viewer:start/1` and `:recon` tools.
-- `<path>` (default `erl_crash.dump`) or `<path>.cbor` -- DREAM CBOR format;
-  read by this command.
-
-The `crashdump` subcommand only reads the CBOR file. To inspect the
-text format, use `crashdump_viewer` or `:recon` from an OTP shell.
-
-For the full format comparison and `jq` workflow, see
-`docs/operator-observability.md` (Crashdumps section).
-
-**Positional arguments**
-
-| Argument | Description |
-| -------- | ----------- |
-| `FILE` | Path to a DREAM CBOR crashdump file. |
-
-**Exit codes**
-
-| Code | Meaning |
-| ---- | ------- |
-| 0 | Dump read and rendered as JSON |
-| 2 | File missing or unreadable |
-| 3 | File is not a valid or compatible DREAM crashdump (bad magic, unsupported schema version, decode error) |
-
-**Examples**
-
-    # Inspect the reason for the crash
-    dreamvm-cli crashdump erl_crash.dump.cbor | jq '.reason'
-
-    # Find the process with the longest mailbox queue
-    dreamvm-cli crashdump erl_crash.dump.cbor \
-      | jq '[.processes[]] | sort_by(-.message_queue_len) | first'
-
-    # List recent log events captured at fault time
-    dreamvm-cli crashdump erl_crash.dump.cbor | jq '.recent_log[]'
+```console
+$ dreamvm build
+$ ./dreamvm daemon --start my_app
+```
+
+The manifest may include Mix, rebar3, and Gleam project producers. Those build
+tools are needed while assembling the executable, but are not needed when the
+result runs. Use `--target TRIPLE` for a configured Rust target, `--output FILE`
+to choose the destination, or `--eject DIR` to keep the generated Rust binary
+crate for customization.
+
+See [Assembling an application](rust-interop/07-assembly.md) for the manifest
+format, runtime profiles, native Rust crates, BEAM applications, and deployment
+workflow.
+
+## Inspect and diagnose
+
+### Inspect a BEAM file
+
+```console
+$ dreamvm inspect chunks example.beam
+$ dreamvm inspect atoms example.beam
+$ dreamvm inspect ir example.beam example:handle/1
+```
+
+`chunks` summarizes the file's IFF chunks, `atoms` prints its atom table, and
+`ir` lowers one function and prints DREAM's instruction representation.
+
+### Check an installation
+
+```console
+$ dreamvm doctor
+```
+
+`doctor` checks the embedded runtime, build provenance, EPMD, the distribution
+cookie, and host services used by the VM. Add `--mise-toml mise.toml` when you
+also want to check the source-development toolchain. An assembled executable
+does not need `mise` or a separate `erl` at runtime.
+
+### Read a crashdump
+
+```console
+$ dreamvm crashdump erl_crash.dump.cbor | jq '.reason'
+```
+
+This command reads DREAM's CBOR crashdump format and prints JSON. OTP-compatible
+text dumps remain available for BEAM-side crashdump tools. See
+[Operator observability](operator-observability.md) for dump configuration and
+diagnostic workflows.
+
+### Check native Rust code
+
+```console
+$ dreamvm lint crates/my_native_service
+$ dreamvm lint --deny-lints crates/my_native_service
+$ dreamvm lint --explain DVM-L001
+```
+
+By default, lints are advisory. `--deny-lints` makes findings fail the command,
+which is useful in CI. `--list` prints the catalog and `--advisory` enables
+allow-by-default checks.
+
+## Probe a cluster
+
+`dreamvm cluster` creates a transient hidden node and connects to one or more
+peers over Erlang distribution. It does not need a local DREAM daemon.
+
+| Command | Result |
+| ------- | ------ |
+| `cluster ping PEER` | Print `pong` or `pang`. |
+| `cluster nodes PEER` | List nodes visible from the probe connection. |
+| `cluster status PEER` | Report connected nodes, hidden nodes, and uptime. |
+| `cluster app-status APP PEER` | Report whether an OTP application is running, loaded, or absent. |
+| `cluster rpc NODE MODULE FUNCTION` | Make an `rpc:call` and print the returned term. |
+| `cluster global-converge N1 N2` | Check global-name convergence between two nodes. |
+
+Probes accept `--name`, `--cookie`, and `--epmd-address`. RPC arguments use
+repeatable `--arg TERM` options and currently accept integers, quoted strings,
+and atoms.
+
+```console
+$ dreamvm cluster ping api@127.0.0.1 --cookie local-dev
+pong
+
+$ dreamvm cluster rpc api@127.0.0.1 erlang system_info \
+    --arg schedulers_online --cookie local-dev
+```
+
+## Exit status
+
+Argument parsing errors exit with status 2. Commands that mirror Erlang or
+Elixir tools preserve their tool-specific status where supported. The main
+DREAM commands use these additional conventions:
+
+| Command | Status | Meaning |
+| ------- | ------ | ------- |
+| `run` | 0 | The function returned successfully. |
+| `run` | 1 | The function raised an exception or returned no result. |
+| `run` | 3 | DREAM could not load the module or export. |
+| `run` | 4 | DREAM encountered an internal fault. |
+| `cluster ping` | 0 / 1 | The peer answered / could not be reached. |
+| `crashdump` | 0 | The dump was decoded and printed. |
+| `crashdump` | 2 | The file could not be read. |
+| `crashdump` | 3 | The dump format or schema was invalid. |

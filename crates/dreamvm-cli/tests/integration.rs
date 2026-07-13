@@ -518,12 +518,37 @@ fn help_flag_exits_0() {
 
 #[test]
 fn run_help_exits_0() {
-    dreamvm_cli().args(["run", "--help"]).assert().success();
+    dreamvm_cli()
+        .args(["run", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Erlang terms to pass to the function",
+        ))
+        .stdout(predicate::str::contains("ADR").not())
+        .stdout(predicate::str::contains("dreamvm-cli").not());
 }
 
 #[test]
 fn inspect_help_exits_0() {
     dreamvm_cli().args(["inspect", "--help"]).assert().success();
+}
+
+#[test]
+fn daemon_help_is_written_for_operators() {
+    dreamvm_cli()
+        .args(["daemon", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Erlang runtime flags that a release wrapper may pass",
+        ))
+        .stdout(predicate::str::contains(
+            "currently stored and logged, but does not yet enforce",
+        ))
+        .stdout(predicate::str::contains("ADR").not())
+        .stdout(predicate::str::contains("Phase").not())
+        .stdout(predicate::str::contains("dreamvm-cli").not());
 }
 
 #[cfg(unix)]

@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use clap::Args;
 
-/// Arguments for `dreamvm-cli doctor`.
+/// Arguments for `dreamvm doctor`.
 #[derive(Args, Debug)]
 pub struct DoctorArgs {
     /// EPMD daemon address to probe (default: `127.0.0.1:4369`).

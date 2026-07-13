@@ -42,7 +42,7 @@ use erly_symbols::{Atom, NodeName};
 
 use crate::{EXIT_EXCEPTION, EXIT_SUCCESS, EXIT_USAGE};
 
-/// Arguments for `dreamvm-cli cluster`.
+/// Arguments for `dreamvm cluster`.
 #[derive(Args, Debug)]
 pub struct ClusterArgs {
     #[command(subcommand)]
@@ -60,26 +60,15 @@ pub enum ClusterWhat {
     /// and uptime. Issues real OTP `rpc:call` requests over the dist
     /// connection (no local scheduler required).
     Status(ProbeArgs),
-    /// Dial a peer and report whether an OTP application is `running` vs
-    /// `loaded`/absent on it. Issues `application:which_applications/0` +
-    /// `application:loaded_applications/0` over `rpc:call`. The R5b probe for
-    /// distributed-application placement: `my_app` must be `running` on the
-    /// primary node and `loaded` (or absent) on the standby.
+    /// Dial a peer and report whether an OTP application is running, loaded,
+    /// or absent.
     AppStatus(AppStatusArgs),
-    /// Drive OTP `global` registered-name convergence across a 2-node cluster
-    /// and report whether the registry converges. Registers a name on `n1`
-    /// (bound to a real daemon-resident pid), `global:sync/0`s both nodes, then
-    /// resolves the name on `n2` and asserts it matches the `n1` pid -- the
-    /// cross-node `global` registry convergence proof. Prints `converged` on
-    /// success.
+    /// Register a global name on one node, synchronize two nodes, and report
+    /// whether both resolve the same pid. Prints `converged` on success.
     GlobalConverge(GlobalConvergeArgs),
     /// Dial a peer and issue a generic OTP `rpc:call(Mod, Fun, Args)` over the
-    /// real dist wire, printing the reply term on stdout. The reusable building
-    /// block the fixed verbs (`status`, `app-status`, `global-converge`) are
-    /// specialisations of: a transient hidden node dials `<node>`, runs one
-    /// `rpc:call`, and renders the result. Args are zero-or-more *simple* terms
-    /// (atoms / integers / strings) supplied via repeated `--arg`; richer term
-    /// shapes (tuples / lists / maps) are a deliberate follow-up.
+    /// distribution, printing the reply term. Arguments supplied through
+    /// repeated `--arg` options may be atoms, integers, or quoted strings.
     Rpc(RpcArgs),
 }
 
@@ -109,12 +98,11 @@ pub struct RpcArgs {
     #[arg(long = "cookie", value_name = "COOKIE", default_value = "")]
     pub cookie: String,
     /// The EPMD address to resolve the peer's dist port through (`host:port`).
-    /// Defaults to the standard `127.0.0.1:4369`. Set this when the daemon runs
-    /// against a private or embedded EPMD on a non-standard port (CB-5).
+    /// Defaults to `127.0.0.1:4369`. Set this when the peer uses a private or
+    /// embedded EPMD on another port.
     #[arg(long = "epmd-address", value_name = "ADDR")]
     pub epmd_address: Option<String>,
-    /// Per-RPC timeout in milliseconds. Default 30000 (matches the
-    /// `global-converge` headroom for cluster-wide-locking calls).
+    /// Per-RPC timeout in milliseconds.
     #[arg(long = "timeout-ms", value_name = "MS", default_value_t = 30_000)]
     pub timeout_ms: u64,
 }
@@ -139,13 +127,12 @@ pub struct GlobalConvergeArgs {
     /// The shared distribution cookie. Must match the peers' cookie.
     #[arg(long = "cookie", value_name = "COOKIE", default_value = "")]
     pub cookie: String,
-    /// The EPMD address to resolve the peers' dist ports through (`host:port`).
-    /// Set this for a private / embedded EPMD on a non-standard port (CB-5).
+    /// The EPMD address used to resolve the peers' distribution ports. Set this
+    /// when the peers use a private or embedded EPMD on another port.
     #[arg(long = "epmd-address", value_name = "ADDR")]
     pub epmd_address: Option<String>,
     /// Per-RPC timeout in milliseconds. `global:register_name/2` runs a
-    /// cluster-wide `global:trans` lock that on a debug build needs more
-    /// headroom than the 5s default. Default 30000.
+    /// cluster-wide `global:trans` lock may need more time than a simple RPC.
     #[arg(long = "timeout-ms", value_name = "MS", default_value_t = 30_000)]
     pub timeout_ms: u64,
 }
@@ -168,8 +155,8 @@ pub struct AppStatusArgs {
     #[arg(long = "cookie", value_name = "COOKIE", default_value = "")]
     pub cookie: String,
     /// The EPMD address to resolve the peer's dist port through (`host:port`).
-    /// Defaults to the standard `127.0.0.1:4369`. Set this when the daemon runs
-    /// against a private or embedded EPMD on a non-standard port (CB-5).
+    /// Defaults to `127.0.0.1:4369`. Set this when the peer uses a private or
+    /// embedded EPMD on another port.
     #[arg(long = "epmd-address", value_name = "ADDR")]
     pub epmd_address: Option<String>,
 }
@@ -190,9 +177,8 @@ pub struct ProbeArgs {
     /// The shared distribution cookie. Must match the peer's cookie.
     #[arg(long = "cookie", value_name = "COOKIE", default_value = "")]
     pub cookie: String,
-    /// The EPMD address to resolve the peer's dist port through (`host:port`).
-    /// Defaults to the standard `127.0.0.1:4369`. Set this when the daemon runs
-    /// against a private or embedded EPMD on a non-standard port (CB-5).
+    /// The EPMD address used to resolve the peer's distribution port. Defaults
+    /// to `127.0.0.1:4369`; set it when the peer uses another port.
     #[arg(long = "epmd-address", value_name = "ADDR")]
     pub epmd_address: Option<String>,
 }

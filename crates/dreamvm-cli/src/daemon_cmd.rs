@@ -212,21 +212,21 @@ pub enum BeamEnvMode {
     Empty,
 }
 
-/// Arguments for `dreamvm-cli daemon`.
+/// Arguments for `dreamvm daemon` and `dreamvm erl`.
 #[derive(Args, Debug)]
 pub struct DaemonArgs {
-    /// Path to a `dream.toml` VM-config file. Absent: discovered as `dream.toml`
-    /// in the current directory, else built-in defaults under any env/flags.
+    /// Path to a `dream.toml` VM-config file. If omitted, DREAM uses
+    /// `dream.toml` in the current directory when present.
     #[arg(long = "config", value_name = "FILE")]
     pub config: Option<PathBuf>,
 
-    /// Node name (`name@host`). Highest precedence; beats `DREAM_NODE`, the
-    /// `dream.toml node`, and any `-name`/`-sname` in the forward-compat flags.
+    /// Node name (`name@host`). This overrides `DREAM_NODE`, `dream.toml`, and
+    /// `-name` or `-sname` in the trailing Erlang flags.
     #[arg(long = "name", value_name = "NODE")]
     pub name: Option<String>,
 
-    /// Distribution cookie. Highest precedence; beats `DREAM_COOKIE` /
-    /// `ERL_COOKIE`, the `dream.toml cookie`, and `-setcookie`.
+    /// Distribution cookie. This overrides `DREAM_COOKIE`, `ERL_COOKIE`,
+    /// `dream.toml`, and `-setcookie` in the trailing Erlang flags.
     #[arg(long = "cookie", value_name = "COOKIE")]
     pub cookie: Option<String>,
 
@@ -245,37 +245,27 @@ pub struct DaemonArgs {
 
     /// OTP release root directory. When set, DREAM reads
     /// `releases/start_erl.data` to find the active release version and
-    /// auto-discovers `releases/<vsn>/sys.config` + `releases/<vsn>/vm.args`
-    /// as defaults (CLI flags `--sys-config` / `--vm-args` still override).
-    /// Absent: DREAM checks `DREAM_RELEASE_ROOT`, then auto-detects by
-    /// walking up from the binary's directory looking for `releases/` + `lib/`
-    /// siblings. If none of these applies, discovery is skipped and the daemon
-    /// falls back to its current config-only behaviour.
+    /// uses `releases/<vsn>/sys.config` and `releases/<vsn>/vm.args` as
+    /// defaults. Explicit `--sys-config` and `--vm-args` options override them.
+    /// If omitted, DREAM checks `DREAM_RELEASE_ROOT`, then looks for sibling
+    /// `releases/` and `lib/` directories above the executable.
     #[arg(long = "release-root", value_name = "DIR")]
     pub release_root: Option<PathBuf>,
 
-    /// OTP root selection. A directory path uses that on-disk OTP install
-    /// (today's behaviour, the highest-precedence override). The literal
-    /// `auto` opts INTO the legacy mise/system discovery (query the `erl` on
-    /// PATH for `code:root_dir()`) -- discovery is opt-in, not the silent
-    /// default. Absent: `DREAM_OTP_ROOT` (a path) if set, else the
-    /// build-time-embedded OTP set (when this binary was built with the
-    /// `embedded-otp` feature). With no embedded OTP and no root, the daemon
-    /// fails with a clear message.
+    /// Select an OTP root. A directory uses that on-disk installation. `auto`
+    /// discovers the installation through `erl` on PATH. If omitted, DREAM
+    /// uses `DREAM_OTP_ROOT`, then the OTP runtime embedded in this executable.
+    /// The command fails if none is available.
     #[arg(long = "otp-root", value_name = "DIR|auto")]
     pub otp_root: Option<String>,
 
-    /// Path to an OTP `vm.args` file (`-args_file` equivalent). Its `-name` /
-    /// `-sname` / `-setcookie` entries project into the CLI precedence rung
-    /// (explicit `--name`/`--cookie` flags still win).
+    /// Path to an OTP `vm.args` file (`-args_file` equivalent). Explicit
+    /// `--name` and `--cookie` options override values from this file.
     #[arg(long = "vm-args", value_name = "FILE")]
     pub vm_args: Option<PathBuf>,
 
-    /// Path to an OTP `sys.config` (`-config` equivalent). Seeded into the
-    /// application-environment table at boot order, before any app start.
-    /// Repeatable: later files override earlier ones on a per-key basis
-    /// (OTP last-wins semantics -- `erl -config a -config b` loads both,
-    /// `b` overrides `a` for any key that appears in both).
+    /// Path to an OTP `sys.config` file (`-config` equivalent). Repeat to load
+    /// more files; later files override earlier ones for the same key.
     #[arg(long = "sys-config", value_name = "FILE")]
     pub sys_config: Vec<PathBuf>,
 
@@ -284,29 +274,21 @@ pub struct DaemonArgs {
     #[arg(long = "boot-app", value_name = "FILE")]
     pub boot_app: Vec<PathBuf>,
 
-    /// Path to a `.boot` release script (`-boot` equivalent). When supplied,
-    /// the OTP-path boot-script executor (ADR 0012) drives it before the node
-    /// idles/serves: primLoad + kernelProcess + apply per OTP semantics.
-    /// Absent: the daemon starts in the lazy-load-only path (apps started by
-    /// an explicit `application:start` over the wire).
+    /// Path to an OTP `.boot` release script (`-boot` equivalent). DREAM runs
+    /// it before serving traffic. If omitted, modules load on demand and
+    /// applications start only when requested.
     #[arg(long = "boot", value_name = "FILE")]
     pub boot: Option<PathBuf>,
 
-    /// Boot-script variable binding (`-boot_var VAR DIR` equivalent), as a
-    /// `VAR VALUE` pair. Repeatable. The variables expand `$VAR/...` references
-    /// in the boot script's `{path, [Dir]}` directives (OTP
-    /// `init.erl::get_boot_vars/2` + `fix_path/2`). An embedded `mix`/`rebar3`
-    /// release passes `--boot-var RELEASE_LIB <root>/lib` (the release wrapper's
-    /// `-boot_var RELEASE_LIB`); the start.script's per-app ebins
-    /// (`$RELEASE_LIB/<app>/ebin`) are placed via these. `$ROOT` is always
-    /// available (derived from the boot-file location) regardless of this flag.
+    /// Bind a variable used by an OTP boot script (`-boot_var VAR VALUE`
+    /// equivalent). Repeat as needed. `$ROOT` is always derived from the boot
+    /// file location.
     #[arg(long = "boot-var", value_names = ["VAR", "VALUE"], num_args = 2, action = clap::ArgAction::Append)]
     pub boot_var: Vec<String>,
 
-    /// OTP application name to auto-start via `application:ensure_all_started/1`
-    /// after the `.boot` script (if any) has run. Repeatable; CLI-supplied apps
-    /// are appended after `dream.toml [boot] start_apps` entries and deduplicated
-    /// (first occurrence wins).
+    /// OTP application to start after the boot script. Repeat as needed.
+    /// Applications from `dream.toml [boot].start_apps` run first; duplicates
+    /// use their first occurrence.
     #[arg(long = "start", value_name = "APP")]
     pub start: Vec<String>,
 
@@ -318,7 +300,7 @@ pub struct DaemonArgs {
     /// EPMD daemon address (`host:port`). Highest precedence; beats the
     /// `dream.toml [dist] epmd`. Absent: the standard `127.0.0.1:4369`. Point a
     /// node at a private EPMD on an ephemeral port to avoid contending for the
-    /// well-known port across parallel test clusters (#53).
+    /// well-known port across parallel clusters.
     #[arg(long = "epmd-address", value_name = "ADDR")]
     pub epmd_address: Option<String>,
 
@@ -327,9 +309,8 @@ pub struct DaemonArgs {
     /// `auto` mirrors OTP `erl`'s first-node-starts-epmd behaviour: if no
     /// external EPMD answers at the configured address, DREAM binds its own
     /// in-process EPMD daemon; otherwise it registers against the running one.
-    /// `embedded` always binds the in-process daemon (and fails to boot if the
-    /// address is already taken). `external` requires an external EPMD (the
-    /// historical pre-embed behaviour). Highest precedence; beats
+    /// `embedded` always binds the in-process daemon and fails if the address
+    /// is already taken. `external` requires an external EPMD. This option beats
     /// `DREAM_EPMD_MODE` and `dream.toml [dist] epmd_mode`. Ignored when
     /// `ERL_DIST_PORT` is set (that path bypasses EPMD entirely).
     #[arg(long = "epmd-mode", value_name = "MODE")]
@@ -339,41 +320,31 @@ pub struct DaemonArgs {
     /// `init:stop/1` or `init:reboot/0` is called before force-halting.
     /// OTP's `-shutdown_time` equivalent. `0` (the default) means no timeout:
     /// the daemon exits as soon as the init intercept fires without waiting for
-    /// application teardown. A non-zero value is stored and logged; full
-    /// teardown-deadline enforcement is a follow-on v0.6 chunk.
+    /// application teardown. A non-zero value is currently stored and logged,
+    /// but does not yet enforce the teardown deadline.
     #[arg(long = "shutdown-time", value_name = "MS")]
     pub shutdown_time: Option<u64>,
 
-    /// HTTP health probe bind address (`host:port`). When set, the daemon
-    /// spawns a lightweight HTTP listener and serves:
+    /// HTTP health probe bind address (`host:port`). When set, DREAM serves:
     ///   GET /healthz -> 200 OK (liveness: daemon is alive)
     ///   GET /readyz  -> 200 OK after apps start, 503 before (readiness)
-    /// Absent: no listener. Beats `DREAM_HEALTH_BIND` and `dream.toml
-    /// [health] bind` (highest-precedence rung). Designed for k8s liveness
-    /// and readiness probes; the systemd `sd_notify READY=1` path is wired
-    /// separately and fires at the same point in the boot sequence.
+    /// If omitted, no HTTP listener is started. This option overrides
+    /// `DREAM_HEALTH_BIND` and `dream.toml [health].bind`. Systemd readiness is
+    /// reported at the same point in the boot sequence.
     #[arg(long = "healthz-addr", value_name = "ADDR")]
     pub healthz_addr: Option<String>,
 
     /// Resolve config, init logging, print the banner, parse the same
     /// `--boot-app` / `--sys-config` env-config files the launch path reads,
-    /// and exit 0 without binding any socket. The G1 health-check /
-    /// config-validation hook -- validates the real launch config, not a subset.
+    /// and exit 0 without binding a socket. This validates the same files used
+    /// by a real launch.
     #[arg(long = "check")]
     pub check: bool,
 
     /// Boot DREAM as an interactive Erlang shell (`erl`-style REPL).
     ///
-    /// When set, DREAM suppresses its default `-user dreamvm_user_io`
-    /// injection so OTP's `user_sup:check_flags/3` falls through to its
-    /// `{user_drv, start, []}` default -- the real OTP shell stack on top
-    /// of `prim_tty`. The corresponding NIF surface lands in Phase 1 of
-    /// `docs/design/interactive-erl-shell.md`; this flag is the Phase 2
-    /// boot-flow lift.
-    ///
-    /// The top-level `dream erl` subcommand is the discoverable shortcut
-    /// for this mode (no extra flags required); `dream daemon --shell` is
-    /// the equivalent on the long-form command.
+    /// The `dreamvm erl` command enables this automatically. `dreamvm daemon
+    /// --shell` is the equivalent long form.
     #[arg(long = "shell")]
     pub shell: bool,
 
@@ -405,20 +376,14 @@ pub struct DaemonArgs {
     #[arg(long = "crashdump-format", value_name = "FORMAT")]
     pub crashdump_format: Option<String>,
 
-    /// OTP `erl`-style forward-compat flags a release boot script may pass
+    /// Erlang runtime flags that a release wrapper may pass
     /// (`-name`, `-sname`, `-setcookie`, `-config`, `-pa`, `-pz`,
-    /// `-proto_dist`, `-boot`, `-mode`, ...). Captured raw and projected through
-    /// B2's `vm.args` machinery (recognised knobs feed the precedence chain;
-    /// the rest are accepted-and-ignored so a stock boot script does not choke).
-    /// Pass after `--`, e.g. `dreamvm-cli daemon -- -name n@h -setcookie c`.
+    /// `-proto_dist`, `-boot`, and `-mode`). Recognized options participate in
+    /// the same configuration precedence as their DREAM equivalents. Pass them
+    /// after `--`, for example `dreamvm daemon -- -name n@h -setcookie c`.
     ///
-    /// **`-remsh n@host`:** DREAM supports both remote-shell roles. A named
-    /// DREAM node can be the target of OTP's `erl -remsh`; `dream erl -name
-    /// client@host -remsh n@host` can also connect as the client. The client
-    /// starts its terminal driver during boot, then defers the remote-shell
-    /// connection until native distribution is ready. A real-PTY differential
-    /// covers prompt startup, remote evaluation, and history recall in both
-    /// roles (`tests/dream_remsh_target_pty.rs`).
+    /// `-remsh n@host` connects this shell to a named remote node. A named DREAM
+    /// node can also serve remote shells from other BEAM nodes.
     #[arg(
         trailing_var_arg = true,
         allow_hyphen_values = true,

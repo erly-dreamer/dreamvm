@@ -840,13 +840,12 @@ pub struct BuildArgs {
         default_value = "dream.build.toml"
     )]
     manifest: PathBuf,
-    /// Leave the generated bin crate on disk at DIR instead of a temp dir (the
-    /// `--eject` escape hatch: a hand-maintained bin crate is ejected output,
-    /// not a second mechanism).
+    /// Keep the generated Rust binary crate at DIR for inspection or
+    /// customization instead of using a temporary directory.
     #[arg(long = "eject", value_name = "DIR")]
     eject: Option<PathBuf>,
-    /// Copy the assembled release binary to FILE. By default it is written as
-    /// `dreamvm` beside the build manifest.
+    /// Copy the assembled release binary to FILE. By default DREAM uses the
+    /// name `dreamvm` with the target's executable suffix, beside the manifest.
     #[arg(long = "output", value_name = "FILE")]
     output: Option<PathBuf>,
     /// Rust target triple for the assembled executable. The target and its

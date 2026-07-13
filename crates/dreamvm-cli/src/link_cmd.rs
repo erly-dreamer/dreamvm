@@ -18,11 +18,8 @@
 //! - If a non-symlink file of the same name exists:
 //!   always ERROR (never silently overwrite a real file).
 //!
-//! On filesystems without symlink support (rare; e.g. FAT volumes without
-//! developer mode on Windows), this command returns an error advising the user
-//! to copy the binary with the target names instead. No exec-wrapper fallback
-//! is implemented because the baseline is Unix; DREAM targets Linux/macOS for
-//! v0.6 (see `docs/stewardship/`).
+//! On filesystems without symlink support, the command returns an error and
+//! suggests copying the executable under the required command names.
 
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
@@ -38,13 +35,7 @@ use clap::Args;
 /// symlink that silently falls through to the clap subcommand parser (which
 /// will then fail with "unrecognised subcommand"). Keep them in sync.
 ///
-/// Ordering: OTP core first, then Erlang tools, then Elixir family.
-///
-/// - CB-0/CB-1: `erl`, `erlc` (interactive + scripted erl, OTP compiler)
-/// - CB-2: `escript`
-/// - DT-CT-1: `ct_run`
-/// - DT-1: `dialyzer`, `typer`
-/// - CB-3: `elixir`, `elixirc`, `iex`, `mix`
+/// Ordering: OTP core first, then Erlang tools, then the Elixir family.
 pub(crate) const COMPAT_BASENAMES: &[&str] = &[
     "erl", "erlc", "escript", "ct_run", "dialyzer", "typer", "elixir", "elixirc", "iex", "mix",
 ];
