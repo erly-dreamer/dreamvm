@@ -5700,6 +5700,7 @@ impl Scheduler {
     /// per-slot poll) and [`Self::interrupt_trap_with_exit_signal`] (the
     /// exit-interrupt poll-once, which delivers an already-completed op's REAL
     /// outcome instead of clobbering it with `{error, closed}`).
+    #[cfg_attr(feature = "unsafe-arena", allow(unsafe_code))]
     fn resolve_ready_trap(&mut self, pid: &ErlPid, outcome: Result<Term, Exception>) {
         let Some(proc) = self.table.get_mut(pid) else {
             return;
@@ -5726,7 +5727,11 @@ impl Scheduler {
                 // the caller's poll) returns the same region the poll built
                 // into -- the process is parked, no GC ran in between.
                 #[cfg(feature = "unsafe-arena")]
-                let mut dest = dreamvm_term::Arena::for_region(proc.heap.young_region_ptr());
+                // SAFETY: the copied result is installed in x0 of this same
+                // parked process before it can run or collect. The intervening
+                // socket-mode check cannot schedule a collection, and the
+                // register bank is part of this heap's GC root set.
+                let mut dest = unsafe { proc.heap.young_arena() };
                 #[cfg(not(feature = "unsafe-arena"))]
                 let mut dest = dreamvm_term::Arena::off_heap();
                 let result = result.copy_into(&mut dest);

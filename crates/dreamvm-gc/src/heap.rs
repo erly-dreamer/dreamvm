@@ -424,9 +424,10 @@ impl ProcessHeap {
     /// path ignores `current_arena` until S3b. Installing it is a pure
     /// thread-local write.
     ///
-    /// `*mut ()` rather than `*mut Region` because the consumer
-    /// (`dreamvm-term`, layer 4) cannot name `Region` (layer 6); the type is
-    /// re-derived on the S3b deref side, which lives in `dreamvm-gc`.
+    /// The scheduler's thread-local arena slot uses `*mut ()` because it also
+    /// represents the current and off-heap destination states. Bounded term
+    /// copies should use [`Self::young_arena`] instead; it retains the region's
+    /// exclusive borrow in the type system.
     #[cfg(feature = "unsafe-arena")]
     pub fn young_region_ptr(&mut self) -> *mut () {
         // `&raw mut self.regions.young` is the address of the `Region` inside
@@ -434,6 +435,30 @@ impl ProcessHeap {
         // `ProcessHeap`. The heap allocation is move-stable across a `Process`
         // relocation, which is what makes this pointer slot-stable.
         (&raw mut self.regions.young) as *mut ()
+    }
+
+    /// Borrow this process's young region as a destination for a term copy.
+    ///
+    /// The returned arena keeps the region exclusively borrowed for as long as
+    /// the copy destination exists. The raw [`Self::young_region_ptr`] seam is
+    /// reserved for scheduler context installation, whose slot lifetime is
+    /// enforced by the context-in/context-out protocol instead of a lexical
+    /// Rust borrow.
+    ///
+    /// # Safety
+    ///
+    /// Every heap term copied through the returned arena may become resident in
+    /// this heap's young region. The caller must place those terms in roots
+    /// owned by this same process before the heap can collect, and must not
+    /// inspect them across a collection unless the collector traced and rewrote
+    /// them. See [`dreamvm_term::Arena::for_region`] for the complete reclaim
+    /// contract.
+    #[cfg(feature = "unsafe-arena")]
+    #[allow(unsafe_code)]
+    pub unsafe fn young_arena(&mut self) -> dreamvm_term::Arena<'_> {
+        // SAFETY: this method forwards the same caller obligation documented
+        // above; the exclusive borrow is retained by the returned Arena.
+        unsafe { dreamvm_term::Arena::for_region(&mut self.regions.young) }
     }
 
     /// Context-IN: install this process's young cons `Region` as the calling

@@ -163,11 +163,7 @@ implementation plan.
 
 Current quality-of-life candidates:
 
-- **Term representation boundary cleanup.** `Arena::for_region(*mut ())` is a
-  safe public constructor, but `unsafe-arena` later dereferences that pointer
-  under lifetime and exclusivity assumptions. Replace it with a typed or
-  crate-private capability, or make the unsafe contract explicit in the type
-  system, before publishing the low-level crate. The public
+- **Term representation boundary cleanup.** The public
   `NodeIndexTable`/`PackedWord` surface and `AtomIndex::packed_low40` have no
   production consumers: pids and ports remain boxed, and immediate atoms
   encode only the process-wide registry index. Delete or internalize that

@@ -42,7 +42,8 @@
 /// C4 copying-collector -- the Cheney copying scan (`evacuate`,
 /// `cheney_collect`) over the `Region` bump arena. UNSAFE, behind
 /// `unsafe-arena`, Miri-gated, ISOLATED (NOT wired to the live GC -- that is the
-/// S3b flip). The single `#[allow(unsafe_code)]` module in this crate. The
+/// S3b flip). This is the crate's unsafe collector kernel;
+/// `ProcessHeap::young_arena` is the separate audited allocation boundary. The
 /// `Region` / `Slab` / `ConsPtr` bump-allocation substrate lives in
 /// `dreamvm_term::arena_kernel` (layer 4; S3b component 1). See
 /// `docs/design/c4-copying-collector.md` (S2 / S3b).

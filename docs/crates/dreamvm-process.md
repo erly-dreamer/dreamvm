@@ -609,8 +609,9 @@ The remaining heap-side per-spawn allocation was in the `unsafe-arena`
 build: `ProcessHeap::with_capacity` allocated two empty `Region` boxes
 (young and old) only to keep their addresses stable across `Process`
 moves. `dreamvm-gc` now stores both regions in one `Box<HeapRegions>`.
-The scheduler-facing `young_region_ptr` contract is unchanged and both
-region addresses remain stable, but a spawned process pays one heap
+The scheduler-facing `young_region_ptr` contract is unchanged, while bounded
+term copies use the lifetime-bound unsafe `young_arena` capability. Both region
+addresses remain stable, but a spawned process pays one heap
 allocation/free for the region pair instead of two.
 
 Measurement (powersave governor, busy shared host): the initial

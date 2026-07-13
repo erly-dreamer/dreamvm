@@ -77,5 +77,15 @@ harness = false
 name = "live_set_contains"
 harness = false
 
-[lints]
-workspace = true
+# `unsafe-arena` has one audited region-copy boundary in `Process` message
+# delivery. The default build re-forbids unsafe code in `lib.rs`; the feature
+# build permits only the locally annotated call to `ProcessHeap::young_arena`.
+# Keep these entries in sync with `[workspace.lints.rust]`.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(acceptance)',
+    'cfg(acceptance_strict_perf)',
+    'cfg(loom)',
+] }

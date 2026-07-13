@@ -3593,6 +3593,7 @@ impl Process {
     /// Under flip-OFF `Arena` is inert and `copy_into` is `clone`, so all arms
     /// are behaviour-identical there.
     #[inline]
+    #[cfg_attr(feature = "unsafe-arena", allow(unsafe_code))]
     fn copy_message_home(
         &mut self,
         msg: &dreamvm_term::Term,
@@ -3602,7 +3603,11 @@ impl Process {
         let mut dest = if self.flags.message_queue_data_off_heap {
             dreamvm_term::Arena::off_heap()
         } else {
-            dreamvm_term::Arena::for_region(self.heap.young_region_ptr())
+            // SAFETY: every caller immediately installs both returned values in
+            // this process's inbox before this parked process can collect. The
+            // inbox and live seq-trace token are part of this heap's GC root set,
+            // so collection rewrites them before reclaiming the young region.
+            unsafe { self.heap.young_arena() }
         };
         #[cfg(not(feature = "unsafe-arena"))]
         let mut dest = dreamvm_term::Arena::current();

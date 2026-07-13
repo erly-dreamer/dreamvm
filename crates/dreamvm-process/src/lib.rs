@@ -54,6 +54,8 @@
 //!
 //! `docs/crates/dreamvm-process.md`.
 
+#![cfg_attr(not(feature = "unsafe-arena"), forbid(unsafe_code))]
+
 pub mod alias_registry;
 pub mod inbox;
 pub mod inbox_directory;

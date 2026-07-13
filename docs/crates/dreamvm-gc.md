@@ -282,8 +282,8 @@ the `ResourceInner` destructor for the leftover allocation.
   crate.** `mod collector` (`crates/dreamvm-gc/src/collector.rs`, behind the
   `dreamvm-gc/unsafe-arena` feature, default OFF) is the first audited
   `#[allow(unsafe_code)]` module in `dreamvm-gc` -- the crate relaxes its
-  inlined `[lints.rust] unsafe_code` from "forbid" to "deny" + the one
-  allow-module under the feature. It builds the reachability-tracing copying
+  inlined `[lints.rust] unsafe_code` from "forbid" to "deny" for the collector
+  and the `ProcessHeap::young_arena` boundary. It builds the reachability-tracing copying
   kernel in ISOLATION: `Region` (a `Vec<Slab>` bump arena, from-space or
   to-space) + `bulk_reclaim` (drop the slabs wholesale), `evacuate(from:
   ConsPtr, &mut Region) -> ConsPtr` (forwarding-check, else bump-copy the
@@ -325,9 +325,10 @@ the `ResourceInner` destructor for the leftover allocation.
   build. The two regions now share one `Box<HeapRegions>` allocation: the boxed
   pointee keeps both region addresses stable across a by-value `Process` move,
   while spawn pays one region-pair allocation instead of two separate empty
-  `Box<Region>` allocations. `ProcessHeap::young_region_ptr` still type-erases
-  the young region's address to `*mut ()` (layer 4 `dreamvm-term` cannot name the
-  layer-6 `Region`); `ProcessHeap::install_arena` + the crate-level
+  `Box<Region>` allocations. Bounded cross-process copies obtain a
+  lifetime-bound unsafe destination through `ProcessHeap::young_arena`; the raw
+  `ProcessHeap::young_region_ptr` remains only for the scheduler's context
+  installation protocol. `ProcessHeap::install_arena` + the crate-level
   `exit_arena` are the context-IN/OUT pair the scheduler calls, forwarding to
   `dreamvm_term::{set,clear}_current_arena`. With the feature OFF the field is
   absent and `install_arena`/`exit_arena` are no-ops, so the default build is

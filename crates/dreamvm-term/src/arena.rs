@@ -1,50 +1,20 @@
-//! C4 copying-collector S1 -- the copy-into-arena seam (SAFE, RAII era).
+//! Term-copy destinations and the scheduler's current process arena.
 //!
-//! # What this is
+//! [`Arena`] selects one of three destinations for [`Term::copy_into`]: the
+//! region currently installed on the scheduler thread, a specifically borrowed
+//! process region, or heap-independent storage. A region-targeted arena carries
+//! the lifetime of its exclusive borrow, so the region cannot be moved or
+//! mutated concurrently during a copy. The returned [`Term`] does not carry
+//! that lifetime; creating such a destination is therefore unsafe and its
+//! caller remains responsible for tracing every copied term before reclaim.
 //!
-//! This module pre-wires the destination-targeted term copy that the C4
-//! copying collector needs (`docs/design/c4-copying-collector.md` section 3,
-//! 5, 8 -- step S1). It introduces two things while cons is STILL RAII /
-//! pool-owned:
-//!
-//! - [`Arena`] -- an opaque handle naming the destination a copy should land
-//!   in. In the RAII era there is exactly one thread-local cons pool per
-//!   scheduler thread (`cons_pool.rs`), so the destination is implicit and
-//!   `Arena` is a zero-sized marker. When S3 flips cons ownership to the
-//!   per-process young heap, `Arena` gains a real `&mut ProcessHeap`-shaped
-//!   payload and the call sites built on it do not move.
-//! - [`Term::copy_into`](crate::Term::copy_into) -- a term copy that targets a
-//!   *specified* `Arena`, by setting the [`current_arena`](CurrentArena)
-//!   thread-local for the duration of the copy and then performing the normal
-//!   RAII `clone`. Because `cons_alloc` already routes through the
-//!   thread-local pool, under RAII `copy_into` is **behaviourally identical to
-//!   `clone`** -- it lands green by construction. The current-arena thread-local
-//!   is the seam section 5 specifies: the place `Term::cons` will consult to
-//!   pick the destination young heap once the flip lands.
-//!
-//! # Why a thread-local destination (not a `&mut` parameter to `cons`)
-//!
-//! Section 5 of the design: `Term::cons` has no `&ProcessHeap` in scope, and
-//! its signature must not change (every cons site in the interpreter calls it
-//! bare). The slab pool already dodged this with a thread-local pool; the
-//! collector keeps the thread-local seam but carries a *destination arena*
-//! handle instead of an anonymous per-thread pool. A process runs on one
-//! scheduler thread at a time (`ProcessHeap` is `Send + !Sync`), so the
-//! current arena is set on context-in / a copy scope and cleared on the way
-//! out, and every `Term::cons` during that scope lands in the right place.
-//!
-//! # S1 is green by construction
-//!
-//! Under RAII the destination is always the calling thread's one pool, so
-//! setting `current_arena` changes nothing observable: `copy_into` allocates
-//! exactly where `clone` does. The cross-boundary copy sites (message send,
-//! ETS store/read, cross-scheduler transient) routed through `copy_into` here
-//! therefore behave byte-for-byte as the `clone()`s they replace. The value of
-//! the routing is forward-looking: when S3 makes `copy_into`'s body a real
-//! arena-copy and cons `Drop` a no-op, the change is to `copy_into`'s body
-//! ALONE, not a hunt across the codebase for every cross-boundary copy.
+//! Term constructors do not take an arena parameter. The runtime therefore
+//! installs the selected destination in thread-local state for the duration of
+//! a copy or scheduler slot. The guard used by `copy_into` always restores the
+//! previous destination, including during unwinding.
 
 use std::cell::Cell;
+use std::marker::PhantomData;
 use std::ptr::NonNull;
 
 use crate::term::Term;
@@ -55,34 +25,27 @@ use crate::term::Term;
 /// [`Arena::for_region`] for a specific process heap, and [`Arena::off_heap`]
 /// for storage that is not traced as a process GC root.
 #[derive(Debug, Default)]
-pub struct Arena {
-    // Type-erased because this crate cannot depend on the process-heap layer.
-    // Null selects the arena installed on this thread; a sentinel selects
-    // heap-independent storage; any other value names a specific Region.
+pub struct Arena<'region> {
+    // Kept type-erased because the same thread-local slot also represents
+    // current (null) and off-heap (sentinel) destinations, and `Region` is
+    // feature-gated. Any other value names the borrowed Region tracked below.
     dest: *mut (),
+    // A region destination is usable only while the exclusive borrow that
+    // minted it remains live. Current and off-heap destinations use `'static`.
+    _region: PhantomData<&'region mut ()>,
 }
 
-impl Arena {
+impl Arena<'static> {
     /// Select the process arena currently installed on this thread.
     ///
     /// If no process arena is installed, cons cells use the heap-independent
     /// fallback representation.
     #[inline]
-    pub fn current() -> Arena {
+    pub fn current() -> Arena<'static> {
         Arena {
             dest: std::ptr::null_mut(),
+            _region: PhantomData,
         }
-    }
-
-    /// Select a specific process region by its type-erased pointer.
-    ///
-    /// `dest` must be the live pointer returned by DREAM's process-heap region
-    /// accessor. It must remain valid for the copy, and the calling thread must
-    /// have exclusive access to the region. With `unsafe-arena` enabled, term
-    /// allocation dereferences this pointer.
-    #[inline]
-    pub fn for_region(dest: *mut ()) -> Arena {
-        Arena { dest }
     }
 
     /// Select heap-independent storage not owned by any process region.
@@ -92,12 +55,67 @@ impl Arena {
     /// values. [`OffHeapTerm`](crate::OffHeapTerm) is the preferred wrapper for
     /// that ownership contract.
     #[inline]
-    pub fn off_heap() -> Arena {
+    pub fn off_heap() -> Arena<'static> {
         Arena {
             dest: copy_into_sentinel(),
+            _region: PhantomData,
         }
     }
+}
 
+#[cfg(feature = "unsafe-arena")]
+impl<'region> Arena<'region> {
+    /// Select a specific process region for the duration of its exclusive borrow.
+    ///
+    /// Runtime code normally obtains this capability from the process heap. The
+    /// borrow prevents the region from being moved, reclaimed, or accessed by a
+    /// second writer while term allocation may dereference its address.
+    ///
+    /// Safe code cannot create a region-backed destination:
+    ///
+    /// ```compile_fail
+    /// # use dreamvm_term::{Arena, arena_kernel::Region};
+    /// let mut region = Region::new();
+    /// let arena = Arena::for_region(&mut region);
+    /// # drop(arena);
+    /// ```
+    ///
+    /// The exclusive borrow cannot outlive the region, even inside an unsafe
+    /// block:
+    ///
+    /// ```compile_fail
+    /// # use dreamvm_term::{Arena, arena_kernel::Region};
+    /// let arena = {
+    ///     let mut region = Region::new();
+    ///     unsafe { Arena::for_region(&mut region) }
+    /// };
+    /// # drop(arena);
+    /// ```
+    ///
+    /// # Safety
+    ///
+    /// Every non-immediate [`Term`] copied into this arena may contain pointers
+    /// owned by `dest`. Before the region is reclaimed, the caller must either:
+    ///
+    /// - include every such term and all of its copies in the owning process's
+    ///   GC root set so collection rewrites the live pointers; or
+    /// - prove that those terms can no longer be observed and discard them
+    ///   according to the collector's region-reclaim protocol.
+    ///
+    /// A copied term must never be read after its region is reclaimed. The
+    /// lifetime on `Arena` enforces exclusive access only while copying; it does
+    /// not attach the region lifetime to the returned `Term`.
+    #[inline]
+    #[allow(unsafe_code)]
+    pub unsafe fn for_region(dest: &'region mut crate::arena_kernel::Region) -> Arena<'region> {
+        Arena {
+            dest: (dest as *mut crate::arena_kernel::Region).cast(),
+            _region: PhantomData,
+        }
+    }
+}
+
+impl Arena<'_> {
     /// arc A: true when this arena is the heap-independent, table-owned off-heap
     /// form ([`Arena::off_heap`]). Terms copied here are SHARED cross-thread
     /// (ETS / persistent_term / cross-scheduler transient / detach), so their boxes
@@ -518,7 +536,7 @@ impl CurrentArena {
     /// pointer instead of the sentinel. For now it installs a non-null sentinel
     /// so the presence check is satisfied without naming a real arena.
     #[inline]
-    fn enter(dest: &mut Arena) -> CurrentArena {
+    fn enter(dest: &mut Arena<'_>) -> CurrentArena {
         // Decide what to install for the copy's duration:
         //
         // - A real destination region ([`Arena::for_region`], non-null `dest`):
@@ -568,7 +586,7 @@ impl Term {
     /// observable value semantics as [`Clone::clone`]. Immediate terms are
     /// copied directly in either configuration.
     #[inline]
-    pub fn copy_into(&self, dest: &mut Arena) -> Term {
+    pub fn copy_into(&self, dest: &mut Arena<'_>) -> Term {
         // Immediate fast path -- OTP's `is_immed(obj)` short-circuit in
         // `copy_object_x` (`erts/emulator/beam/copy.c:54`): an immediate term
         // (small int / nil / non_value -- and, in DREAM's boxed-identity layout,
@@ -780,6 +798,7 @@ mod tests {
     /// `dreamvm-gc` collector suite.
     #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
     #[cfg_attr(miri, ignore)]
+    #[allow(unsafe_code)]
     #[test]
     fn copy_tuple_with_interior_list_into_receiver_region() {
         use crate::ReprView;
@@ -793,7 +812,9 @@ mod tests {
 
         // Copy into the RECEIVER region (the `push_with_token` seam).
         let mut recv = Box::new(Region::new());
-        let mut dest = Arena::for_region((&raw mut *recv) as *mut ());
+        // SAFETY: `copy` is the only term produced in `recv`. It is inspected
+        // while `recv` is live, then forgotten before `recv.bulk_reclaim()`.
+        let mut dest = unsafe { Arena::for_region(&mut recv) };
         let copy = tup.copy_into(&mut dest);
 
         // Drop the sender region's cells out from under the original (simulate

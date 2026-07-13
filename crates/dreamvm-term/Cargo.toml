@@ -94,10 +94,10 @@ harness = false
 # wrappers: `mod tagged` (the tagged-word tag/untag/deref/alloc/dealloc kernel,
 # always compiled), `mod cons_pool` (the C4 cons-cell slab pool, the DEFAULT
 # cons path -- ADR 0009; dropped only by the `safe-cons-box` opt-out), and
-# `mod arena_kernel` (the C4 copying-collector S2 raw-cons primitives -- the
-# `unsafe-arena` perf gate, default OFF, ISOLATED until the S3 flip). No other
-# module in the crate -- or the workspace -- may write `unsafe`. Keep these
-# in sync with `[workspace.lints.rust]` in the root Cargo.toml.
+# `mod arena_kernel` (the C4 copying-collector raw-cons primitives) and the
+# lifetime-bound, explicitly unsafe `Arena::for_region` constructor. No other
+# code in the crate may use unsafe operations. Keep these in sync with
+# `[workspace.lints.rust]` in the root Cargo.toml.
 [lints.rust]
 unsafe_code = "deny"
 missing_docs = "warn"

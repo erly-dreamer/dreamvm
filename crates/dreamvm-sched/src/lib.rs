@@ -7,7 +7,10 @@
 //! the lower-level process types but have not yet completed their common-owner
 //! extraction; the design backlog tracks that convergence.
 
-#![cfg_attr(not(feature = "unsafe-jit"), forbid(unsafe_code))]
+#![cfg_attr(
+    not(any(feature = "unsafe-jit", feature = "unsafe-arena")),
+    forbid(unsafe_code)
+)]
 
 #[cfg(not(any(feature = "native-processes", feature = "beam")))]
 compile_error!("enable either the `native-processes` feature or the additive `beam` feature");

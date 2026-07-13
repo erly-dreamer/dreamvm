@@ -33,9 +33,9 @@ harness = false
 # A crate cannot both inherit `[lints] workspace = true` and override
 # `unsafe_code`, so the workspace rust lints are inlined here with `unsafe_code
 # = "deny"` (the audited-kernel posture ADR 0013 section 4 / ADR 0009 establish
-# for `dreamvm-term`). The single `#[allow(unsafe_code)] mod collector` re-opens
-# it for exactly that module; no other module in the crate writes `unsafe`.
-# Keep in sync with `[workspace.lints.rust]` in the root Cargo.toml.
+# for `dreamvm-term`). The collector module and `ProcessHeap::young_arena`
+# boundary are the only locally allowed unsafe code. Keep in sync with
+# `[workspace.lints.rust]` in the root Cargo.toml.
 [lints.rust]
 unsafe_code = "deny"
 missing_docs = "warn"

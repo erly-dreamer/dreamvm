@@ -194,10 +194,10 @@ harness = false
 # `*const Scheduler`. A crate cannot both inherit `[lints] workspace = true` and
 # override `unsafe_code`, so the workspace rust lints are inlined here with
 # `unsafe_code = "deny"` (the audited-kernel posture, mirroring `dreamvm-gc`).
-# The DEFAULT build additionally re-forbids it via
-# `#![cfg_attr(not(feature = "unsafe-jit"), forbid(unsafe_code))]` in lib.rs, so
-# a non-JIT build is byte-identical to the forbid posture. Keep in sync with
-# `[workspace.lints.rust]` in the root Cargo.toml.
+# `unsafe-arena` adds one audited call that homes a completed trap result into
+# the resuming process's region. A build with neither feature re-forbids unsafe
+# code in `lib.rs`. Keep in sync with `[workspace.lints.rust]` in the root
+# Cargo.toml.
 [lints.rust]
 unsafe_code = "deny"
 missing_docs = "warn"
