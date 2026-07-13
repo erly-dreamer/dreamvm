@@ -32,6 +32,10 @@ pure-Rust crate covers at the project's stable-release maturity bar:
 - **RSA X9.31 signatures** -- the stable Rust RSA crates do not implement this
   legacy padding mode.
 - **DSS / DSA** -- `dsa` 0.7 is stable but legacy; deferred as a pure-Rust dep.
+- **SRP-3/6/6a** -- OTP accepts caller-supplied prime sizes and marks private
+  and derived BIGNUM exponents `BN_FLG_CONSTTIME`. The current pure-Rust
+  arbitrary-precision backend has no equivalent runtime-sized constant-time
+  modular exponentiation API.
 - **SLH-DSA** (FIPS 205) -- `slh-dsa` is RC-only.
 
 Before this ADR every one of these returned an honest `notsup` (loud, never a
@@ -60,7 +64,8 @@ Cargo feature.
    `openssl` crate (OpenSSL 3.x) and routes the residual algorithms to it. Every
    algorithm the pure-Rust path already answers is untouched -- the C backend is
    consulted ONLY at the sites that would otherwise return `notsup`. The feature
-   is purely additive.
+   is purely additive. SRP uses the safe OpenSSL BIGNUM wrapper so its private
+   exponent operations retain OTP's constant-time flags.
 
 3. **Pure-Rust-first is a hard rule, not a preference.** An algorithm goes to
    the C backend ONLY if no mature, audited, stable-release pure-Rust crate
@@ -147,9 +152,9 @@ pure-Rust ecosystem.
   (`brainpoolP160/192/224/256/320/384/512 r1|t1`) and the binary (`sect*`/`c2*`)
   curves; X448 key generation/agreement; RSA X9.31 sign/verify; Ed448
   sign/verify/generate; DSS/DSA sign/verify/generate. Advertised in the relevant
-  `supports` category only in that build (`+ ec_gf2m`, `+ dss`, and
-  `+ rsa_x931_padding`). (The `P160/192/224` sizes were closed after this ADR's
-  initial draft -- see the correction below.)
+  `supports` category only in that build (`+ ec_gf2m`, `+ dss`,
+  `+ rsa_x931_padding`, and `+ srp`). (The `P160/192/224` sizes were closed
+  after this ADR's initial draft -- see the correction below.)
 - **Brainpool `P160/192/224` ARE backed** (corrects this ADR's original draft,
   which listed them as `notsup`). The `openssl` crate omits typed `Nid` constants
   for them, but `Nid::from_raw` -- a safe `const fn` -- fed the stable OpenSSL

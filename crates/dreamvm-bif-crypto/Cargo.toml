@@ -111,8 +111,8 @@ ml-kem = { workspace = true }
 ml-dsa = { workspace = true }
 # OPTIONAL C backend (ADR 0026): the `c-openssl` feature binds OpenSSL 3.x to
 # close the exotic OTP-29 parity tail that no mature pure-Rust crate reaches
-# (brainpool + binary EC curves, Ed448, DSS/DSA). DEFAULT-OFF: the default build
-# links no C, needs no toolchain, and is byte-identical to the pure-Rust surface.
+# (brainpool + binary EC curves, Ed448, DSS/DSA, SRP). DEFAULT-OFF: the default
+# build links no C, needs no toolchain, and keeps the pure-Rust surface.
 # The `openssl` crate is a safe wrapper (its FFI unsafe is internal + audited
 # upstream), so this crate keeps `unsafe_code = "forbid"`. See src/backend.rs.
 openssl = { version = "0.10", optional = true }

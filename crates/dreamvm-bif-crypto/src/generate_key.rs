@@ -120,7 +120,8 @@
 //!
 //! X448 uses the optional OpenSSL backend. Without that feature it raises
 //! `error:notsup`, matching OTP builds whose crypto backend lacks the curve.
-//! SRP remains unsupported.
+//! SRP-3, SRP-6, and SRP-6a use the optional OpenSSL backend because OTP's
+//! private-exponent operations require constant-time runtime-sized arithmetic.
 
 use std::sync::OnceLock;
 
@@ -853,6 +854,7 @@ fn dispatch_generate_key(
             rsa_generate(params)
         }
         "dh" => dh_generate(params, priv_in),
+        "srp" => crate::srp::generate(params, priv_in),
         // ML-KEM (FIPS 203 post-quantum KEM). OTP's `generate_key(Type, [],
         // PrivKey)` clause dispatches mlkem512/768/1024 to evp_generate_key_nif;
         // `Params` is `[]` and the keypair is freshly generated (PrivKeyIn is
@@ -935,6 +937,7 @@ pub fn bif_compute_key_4(
     match type_atom.as_str() {
         // DH: Params is `[P, G]`, not a curve atom.
         "dh" => dh_compute(&others_pub, &my_priv, &params),
+        "srp" => crate::srp::compute(&others_pub, &my_priv, &params),
         "ecdh" => {
             let curve = match params.view() {
                 ReprView::Atom(a) => a.atom().as_str().to_string(),

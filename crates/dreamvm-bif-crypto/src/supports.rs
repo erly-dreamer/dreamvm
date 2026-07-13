@@ -61,7 +61,7 @@ use dreamvm_error::Exception;
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
-use crate::hash::atom_badarg;
+use crate::{backend, hash::atom_badarg};
 
 /// Build a cached `Atom` once per `(slot, str)`. Reusing one slot per call
 /// site avoids per-call allocation while keeping the canonical atom
@@ -285,6 +285,7 @@ fn public_key_atoms() -> Vec<Term> {
     static E: OnceLock<Atom> = OnceLock::new();
     static F: OnceLock<Atom> = OnceLock::new();
     static G: OnceLock<Atom> = OnceLock::new();
+    static H: OnceLock<Atom> = OnceLock::new();
     let mut v = vec![
         Term::atom(cached_atom(&A, "ecdh")),
         Term::atom(cached_atom(&B, "ecdsa")),
@@ -302,6 +303,11 @@ fn public_key_atoms() -> Vec<Term> {
         static EC_GF2M: OnceLock<Atom> = OnceLock::new();
         v.push(Term::atom(cached_atom(&DSS, "dss")));
         v.push(Term::atom(cached_atom(&EC_GF2M, "ec_gf2m")));
+    }
+    // SRP requires OpenSSL's constant-time runtime-sized BIGNUM operations.
+    // OTP places the family last.
+    if backend::c_openssl_enabled() {
+        v.push(Term::atom(cached_atom(&H, "srp")));
     }
     v
 }

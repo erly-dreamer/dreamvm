@@ -924,16 +924,17 @@ fn generate_key_unknown_type_returns_notsup() {
         .lookup("crypto", "generate_key", 2)
         .expect("generate_key/2 registered");
 
-    let result = unwrap_result(bif_table.dispatch(bif_ref, &[atom_term("srp"), nil()]));
+    let result =
+        unwrap_result(bif_table.dispatch(bif_ref, &[atom_term("unsupported_key_type"), nil()]));
 
-    let err = result.expect_err("srp must raise notsup");
+    let err = result.expect_err("an unknown key type must raise notsup");
     let reason = match err.value.into_repr_owned() {
         ReprOwned::Atom(a) => a.atom().as_str().to_string(),
         other => panic!("expected atom reason, got {other:?}"),
     };
     assert_eq!(
         reason, "notsup",
-        "srp must raise error:notsup (deferred type)"
+        "an unknown key type must raise error:notsup"
     );
 
     eprintln!("generate_key_unknown_type_returns_notsup: error:notsup as expected");

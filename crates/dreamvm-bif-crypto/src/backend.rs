@@ -18,10 +18,11 @@
 //!
 //! ## Shim shape
 //!
-//! Every public function is present in EVERY build. The `imp` submodule (and all
-//! `openssl` references) exist only under `#[cfg(feature = "c-openssl")]`. The
-//! shim collapses to a `notsup` / `Ok(None)` stub without the feature, so the
-//! call sites in `pubkey.rs` / `generate_key.rs` carry no `cfg` of their own.
+//! Shared algorithm entry points are present in every build. The `imp`
+//! submodule (and all `openssl` references) exist only under
+//! `#[cfg(feature = "c-openssl")]`; shared shims collapse to `notsup` /
+//! `Ok(None)` stubs without it. SRP's whole public surface is feature-gated so
+//! its backend leaves only exist in the OpenSSL build.
 //!
 //! ## What it backs (feature on)
 //!
@@ -31,6 +32,7 @@
 //! - RSA X9.31 signatures.
 //! - Ed448 sign / verify / generate.
 //! - DSS/DSA sign / verify / generate.
+//! - SRP-3, SRP-6, and SRP-6a key generation and agreement.
 //!
 //! ## What it does NOT back (documented in ADR 0026)
 //!
@@ -344,6 +346,71 @@ pub(crate) fn dss_generate(p: &[u8], q: &[u8], g: &[u8]) -> Result<KeyPair, Exce
         let _ = (p, q, g);
         Err(notsup())
     }
+}
+
+// ---------------------------------------------------------------------------
+// SRP-3 / SRP-6 / SRP-6a modular arithmetic.
+//
+// Keep this in the optional backend rather than using `num_bigint::modpow`.
+// OTP's `lib/crypto/c_src/srp.c` sets `BN_FLG_CONSTTIME` on every secret or
+// derived exponent immediately before `BN_mod_exp`. The safe `openssl` wrapper
+// exposes the same contract through `BigNum::set_const_time`; `num-bigint` does
+// not. `crypto-bigint` 0.5 has constant-time fixed-width residues, but no
+// runtime-sized residue API suitable for SRP's caller-supplied primes. Losing
+// this property would be a security regression, not an implementation detail.
+//
+// `Some(bytes)` is a successful BIGNUM result; `None` becomes OTP's atom
+// `error` for a failed computation. The feature-off public surface returns
+// `notsup` before reaching these leaves.
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "c-openssl")]
+pub(crate) fn srp_user_public(generator: &[u8], private: &[u8], prime: &[u8]) -> Option<Vec<u8>> {
+    imp::srp_user_public(generator, private, prime)
+}
+
+#[cfg(feature = "c-openssl")]
+pub(crate) fn srp_host_public(
+    multiplier: &[u8],
+    verifier: &[u8],
+    generator: &[u8],
+    private: &[u8],
+    prime: &[u8],
+) -> Option<Vec<u8>> {
+    imp::srp_host_public(multiplier, verifier, generator, private, prime)
+}
+
+#[cfg(feature = "c-openssl")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn srp_user_secret(
+    private: &[u8],
+    scrambler: &[u8],
+    host_public: &[u8],
+    multiplier: &[u8],
+    generator: &[u8],
+    derived_key: &[u8],
+    prime: &[u8],
+) -> Option<Vec<u8>> {
+    imp::srp_user_secret(
+        private,
+        scrambler,
+        host_public,
+        multiplier,
+        generator,
+        derived_key,
+        prime,
+    )
+}
+
+#[cfg(feature = "c-openssl")]
+pub(crate) fn srp_host_secret(
+    verifier: &[u8],
+    private: &[u8],
+    scrambler: &[u8],
+    user_public: &[u8],
+    prime: &[u8],
+) -> Option<Vec<u8>> {
+    imp::srp_host_secret(verifier, private, scrambler, user_public, prime)
 }
 
 // ===========================================================================
@@ -773,6 +840,148 @@ mod imp {
         let params = Dsa::from_pqg(pbn, qbn, gbn).map_err(|_| badarg())?;
         let key = params.generate_key().map_err(|_| badarg())?;
         Ok((key.pub_key().to_vec(), key.priv_key().to_vec()))
+    }
+
+    fn srp_bn(bytes: &[u8]) -> Result<BigNum, openssl::error::ErrorStack> {
+        if bytes.is_empty() {
+            BigNum::new()
+        } else {
+            BigNum::from_slice(bytes)
+        }
+    }
+
+    pub(super) fn srp_user_public(
+        generator: &[u8],
+        private: &[u8],
+        prime: &[u8],
+    ) -> Option<Vec<u8>> {
+        let generator = srp_bn(generator).ok()?;
+        let mut private = srp_bn(private).ok()?;
+        let prime = srp_bn(prime).ok()?;
+        let mut ctx = BigNumContext::new().ok()?;
+        let mut public = BigNum::new().ok()?;
+
+        private.set_const_time();
+        public
+            .mod_exp(&generator, &private, &prime, &mut ctx)
+            .ok()?;
+        Some(public.to_vec())
+    }
+
+    pub(super) fn srp_host_public(
+        multiplier: &[u8],
+        verifier: &[u8],
+        generator: &[u8],
+        private: &[u8],
+        prime: &[u8],
+    ) -> Option<Vec<u8>> {
+        let multiplier = srp_bn(multiplier).ok()?;
+        let verifier = srp_bn(verifier).ok()?;
+        let generator = srp_bn(generator).ok()?;
+        let mut private = srp_bn(private).ok()?;
+        let prime = srp_bn(prime).ok()?;
+        let mut ctx = BigNumContext::new().ok()?;
+        let mut kv = BigNum::new().ok()?;
+        let mut powered = BigNum::new().ok()?;
+        let mut public = BigNum::new().ok()?;
+        let mut reduced = BigNum::new().ok()?;
+
+        kv.mod_mul(&multiplier, &verifier, &prime, &mut ctx).ok()?;
+        private.set_const_time();
+        powered
+            .mod_exp(&generator, &private, &prime, &mut ctx)
+            .ok()?;
+        public.mod_add(&kv, &powered, &prime, &mut ctx).ok()?;
+        reduced.nnmod(&public, &prime, &mut ctx).ok()?;
+        if reduced.num_bits() == 0 {
+            return None;
+        }
+        Some(public.to_vec())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn srp_user_secret(
+        private: &[u8],
+        scrambler: &[u8],
+        host_public: &[u8],
+        multiplier: &[u8],
+        generator: &[u8],
+        derived_key: &[u8],
+        prime: &[u8],
+    ) -> Option<Vec<u8>> {
+        let private = srp_bn(private).ok()?;
+        let scrambler = srp_bn(scrambler).ok()?;
+        let host_public = srp_bn(host_public).ok()?;
+        let multiplier = srp_bn(multiplier).ok()?;
+        let generator = srp_bn(generator).ok()?;
+        let mut derived_key = srp_bn(derived_key).ok()?;
+        let prime = srp_bn(prime).ok()?;
+        let mut ctx = BigNumContext::new().ok()?;
+        let mut reduced_peer = BigNum::new().ok()?;
+        let mut powered = BigNum::new().ok()?;
+        let mut scaled = BigNum::new().ok()?;
+        let mut base = BigNum::new().ok()?;
+        let mut product = BigNum::new().ok()?;
+        let mut exponent = BigNum::new().ok()?;
+        let mut secret = BigNum::new().ok()?;
+
+        reduced_peer.nnmod(&host_public, &prime, &mut ctx).ok()?;
+        if reduced_peer.num_bits() == 0 {
+            return None;
+        }
+
+        derived_key.set_const_time();
+        powered
+            .mod_exp(&generator, &derived_key, &prime, &mut ctx)
+            .ok()?;
+        scaled
+            .mod_mul(&multiplier, &powered, &prime, &mut ctx)
+            .ok()?;
+        base.mod_sub(&host_public, &scaled, &prime, &mut ctx).ok()?;
+
+        product
+            .checked_mul(&scrambler, &derived_key, &mut ctx)
+            .ok()?;
+        exponent.checked_add(&private, &product).ok()?;
+        exponent.set_const_time();
+        secret.mod_exp(&base, &exponent, &prime, &mut ctx).ok()?;
+        Some(secret.to_vec())
+    }
+
+    pub(super) fn srp_host_secret(
+        verifier: &[u8],
+        private: &[u8],
+        scrambler: &[u8],
+        user_public: &[u8],
+        prime: &[u8],
+    ) -> Option<Vec<u8>> {
+        let verifier = srp_bn(verifier).ok()?;
+        let mut private = srp_bn(private).ok()?;
+        let mut scrambler = srp_bn(scrambler).ok()?;
+        let user_public = srp_bn(user_public).ok()?;
+        let prime = srp_bn(prime).ok()?;
+        let mut ctx = BigNumContext::new().ok()?;
+        let mut reduced_peer = BigNum::new().ok()?;
+        let mut powered = BigNum::new().ok()?;
+        let mut base = BigNum::new().ok()?;
+        let mut secret = BigNum::new().ok()?;
+
+        reduced_peer.nnmod(&user_public, &prime, &mut ctx).ok()?;
+        if reduced_peer.num_bits() == 0 {
+            return None;
+        }
+
+        // OTP marks `u` constant-time here too. It is public, but mirroring the
+        // reference keeps the OpenSSL operation selection byte-for-byte aligned.
+        scrambler.set_const_time();
+        powered
+            .mod_exp(&verifier, &scrambler, &prime, &mut ctx)
+            .ok()?;
+        base.mod_mul(&user_public, &powered, &prime, &mut ctx)
+            .ok()?;
+        private.set_const_time();
+        secret.mod_exp(&base, &private, &prime, &mut ctx).ok()?;
+        Some(secret.to_vec())
     }
 
     #[cfg(test)]

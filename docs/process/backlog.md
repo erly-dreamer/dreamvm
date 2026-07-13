@@ -494,16 +494,16 @@ erly FIRST when authorized.
 
 ## 4. v0.8: parity residual
 
-- **[Crypto/P0]** Reopen the crypto `notsup` tail against the pinned OTP build.
-  The current crate scope and tests treated several backend gaps as acceptable,
-  but the standing parity rule does not. The pinned `crypto:supports/0`
-  advertises SRP, while DREAM has explicit `notsup` paths for it. X448 and RSA
-  X9.31 signatures are closed by the optional OpenSSL backend. Add failing
-  differentials before each fix, then audit
-  every remaining intentional `notsup` in
-  `dreamvm-bif-crypto` against the pinned build. The optional `c-openssl`
-  backend already closes DSS, Ed448, and the brainpool/binary-curve families;
-  SLH-DSA remains separately contingent.
+- **[Crypto]** Finish the intentional `notsup` audit against the pinned OTP
+  build. The optional OpenSSL backend now covers SRP-3/6/6a, X448, RSA X9.31
+  signatures, DSS, Ed448, and the brainpool/binary-curve families. SRP has an
+  OTP known-answer vector, public error-shape tests, and feature-specific
+  `supports(public_keys)` coverage. It remains absent from the default build:
+  OTP requires constant-time modular exponentiation over caller-supplied prime
+  sizes, which the current Rust big-integer stack cannot provide. Revisit that
+  boundary if a mature runtime-sized constant-time Rust backend appears. Audit
+  each remaining intentional `notsup` before deciding it is parity-by-absence;
+  SLH-DSA remains separately contingent on a stable safe backend.
 - **[Crypto/CA-scheduling]** Move CA filesystem reads and certificate decoding
   out of the scheduler-thread path. The current dirty-BIF boundary cannot carry
   the selected VM's `CaCertsCache` into its worker: calling

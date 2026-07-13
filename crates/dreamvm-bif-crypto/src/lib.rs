@@ -36,6 +36,7 @@ mod pbkdf2;
 mod pki;
 mod pubkey;
 mod rand;
+mod srp;
 mod streaming;
 mod supports;
 

@@ -38,8 +38,9 @@ The source is split by cryptographic contract:
   constant-time comparison;
 - `cipher` implements streaming and one-shot block, stream, and AEAD ciphers;
 - `rand`, `pbkdf2`, and `exor` implement random bytes/ranges, PBKDF2, and XOR;
-- `pubkey` and `generate_key` implement RSA, ECDSA/ECDH, Edwards and Montgomery
-  curves, DSA where a backend is available, and modular arithmetic;
+- `pubkey`, `generate_key`, and `srp` implement RSA, ECDSA/ECDH, Edwards and
+  Montgomery curves, DSA and SRP-3/6/6a where a backend is available, and
+  modular arithmetic;
 - `mlkem` and `mldsa` implement the FIPS 203 and FIPS 204 families;
 - `pki`, `ocsp`, and `cacerts` implement the native `public_key` leaves for
   PEM, DER, certificates, signatures, revocation data, and trust stores;
@@ -128,6 +129,14 @@ Public-key output is often randomized. Tests compare deterministic known-answer
 vectors where possible and otherwise cross-verify OTP-generated signatures,
 ciphertexts, shared secrets, and key records in both directions.
 
+SRP is available with `c-openssl` through the public `generate_key` and
+`compute_key` functions. It accepts OTP's `{user, [...]}` and `{host, [...]}`
+parameter shapes for SRP-3, SRP-6, and SRP-6a. OTP marks private and derived
+exponents for constant-time OpenSSL modular exponentiation. DREAM uses the same
+safe OpenSSL BIGNUM interface; the default `num-bigint` operations do not offer
+that security contract. The default build therefore returns `notsup` and does
+not advertise SRP rather than exposing a variable-time implementation.
+
 SLH-DSA is not implemented yet because neither the safe OpenSSL wrapper nor a
 stable pure-Rust crate exposes the complete pinned surface. That external
 dependency gate is tracked explicitly in the backlog.
@@ -185,9 +194,8 @@ requires reviewing zeroization behavior.
 
 ## Current limitations
 
-- SRP remains unsupported. X448 and RSA X9.31 signatures are available with
-  `c-openssl`; X9.31 encryption remains unsupported, matching the pinned OTP
-  build.
+- SRP, X448, and RSA X9.31 signatures are available with `c-openssl`; X9.31
+  encryption remains unsupported, matching the pinned OTP build.
 - SLH-DSA waits on a stable safe backend.
 - Reduction costs are mostly class baselines rather than proportional to input
   bytes, PBKDF2 iterations, or key-generation work. The crypto performance and
