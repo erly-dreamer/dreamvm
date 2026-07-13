@@ -178,14 +178,15 @@ implementation plan.
 
 Current quality-of-life candidates:
 
-- **Native-process compile boundary.** Implement the coarse, additive
-  `native-processes` -> `beam` capability split described in
-  `docs/design/native-process-capability-boundary.md`. Extract the shared
-  process kernel before adding Cargo features; the native-only acceptance graph
-  must omit the interpreter, IR, loader, code server, ETS, distribution, ports,
-  and BIF implementation crates. Keep runtime bundle profiles separate, retain
-  full BEAM as the default, and test default, native-only, and feature-unified
-  consumers.
+- **Finish the shared process-kernel extraction.** The coarse, additive
+  `native-processes` -> `beam` feature boundary, native-only example, forbidden
+  dependency checks, and feature-unification fixture are implemented. The
+  existing BEAM `Scheduler` must still contain and delegate common process
+  ownership, host ingress, native host/fiber driving, timers, and shutdown to
+  `ProcessKernel`. Until then the two drive paths can drift even though they use
+  the same lower-level process types. Keep the acceptance graph and public
+  surface unchanged while completing this behavior-neutral refactor. See
+  `docs/design/native-process-capability-boundary.md`.
 - **Runtime boundary follow-ups.** Keep the maintainer detail in
   `docs/rust-interop/known-issues.md`; this queue owns the implementation work:
   add a native suspend-and-resume context above `AwaitMailbox`; run daemon boot

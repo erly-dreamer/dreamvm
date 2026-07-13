@@ -20,10 +20,10 @@
 //!   ([`Child::process`]);
 //! - a **nested** Rust-defined supervisor ([`Child::supervisor`], a whole
 //!   `SupervisorSpec` subtree);
-//! - a **BEAM `{M, F, A}`** child ([`Child::beam`]) -- authorable today but not
-//!   yet startable from the native side (it needs the C3 `eval` boundary), so
-//!   [`SupervisorSpec::start`] rejects a tree containing one with a typed
-//!   [`SpecError::BeamChildNotYetSupported`].
+//!
+//! With the `beam` feature, a tree can also describe a BEAM `{M, F, A}` child.
+//! That child shape is authorable but not yet startable from Rust supervision;
+//! validation returns `SpecError::BeamChildNotYetSupported`.
 //!
 //! This is **sugar only**: no new runtime semantics. [`SupervisorSpec::start`]
 //! validates the tree against OTP's spec rules, then lowers it onto the exact
@@ -104,6 +104,7 @@ pub enum SpecError {
     SimpleOneForOneNotYetSupported,
     /// A BEAM `{M, F, A}` child. Starting arbitrary `M:F(A)` from the native
     /// side needs the C3 `eval` boundary; the child is otherwise a valid spec.
+    #[cfg(feature = "beam")]
     BeamChildNotYetSupported {
         /// The child id that carried the BEAM start.
         id: Atom,
@@ -142,6 +143,7 @@ impl std::fmt::Display for SpecError {
             SpecError::StartFailed { reason } => {
                 write!(f, "supervisor tree failed to start: {reason}")
             }
+            #[cfg(feature = "beam")]
             SpecError::BeamChildNotYetSupported { id } => write!(
                 f,
                 "BEAM {{M, F, A}} child `{}` is not yet startable from native supervision \
@@ -157,6 +159,7 @@ impl std::error::Error for SpecError {}
 /// A BEAM `{Module, Function, Args}` child start (OTP `apply(M, F, A)`),
 /// carried until the C3 `eval` boundary can run it.
 #[derive(Debug, Clone)]
+#[cfg(feature = "beam")]
 pub struct BeamMfa {
     /// The child id (kept so a validation error can name the child).
     id: Atom,
@@ -184,6 +187,7 @@ enum ChildSource {
     Nested(Box<SupervisorSpec>),
     /// A BEAM `{M, F, A}` child. Rejected at [`SupervisorSpec::start`]; kept in
     /// the source so a tree can be *authored* against the final surface today.
+    #[cfg(feature = "beam")]
     Beam(BeamMfa),
 }
 
@@ -277,6 +281,7 @@ impl Child {
     /// from native supervision -- [`SupervisorSpec::start`] rejects a tree
     /// containing one with [`SpecError::BeamChildNotYetSupported`] (rides C3).
     /// Defaults to a `worker`.
+    #[cfg(feature = "beam")]
     pub fn beam(id: Atom, module: Atom, function: Atom, args: Vec<EtfTerm>) -> Self {
         Self {
             spec: default_child_spec(id.clone(), ChildType::Worker),
@@ -452,6 +457,7 @@ impl SupervisorSpec {
                 }
             }
             match &child.source {
+                #[cfg(feature = "beam")]
                 ChildSource::Beam(mfa) => {
                     return Err(SpecError::BeamChildNotYetSupported { id: mfa.id.clone() });
                 }
@@ -526,6 +532,7 @@ impl ChildSource {
             }
             // Unreachable in a started tree (`validate` rejects BEAM children).
             // Kept as a typed start failure -- never a panic on a library path.
+            #[cfg(feature = "beam")]
             ChildSource::Beam(mfa) => beam_stub_factory(mfa.clone()),
         }
     }
@@ -558,6 +565,7 @@ fn nested_factory(
 
 /// A defensive [`ChildFactory`] for a BEAM child that slipped past validation:
 /// a typed not-yet-supported start failure. Never reached on the normal path.
+#[cfg(feature = "beam")]
 fn beam_stub_factory(mfa: BeamMfa) -> ChildFactory {
     Arc::new(move |_sched: &mut Scheduler| {
         Err(format!(

@@ -6,6 +6,20 @@ publish.workspace = true
 license.workspace = true
 description = "DREAM's Rust SDK for terms, messaging, native processes, supervision, and embedding"
 
+[features]
+default = ["beam"]
+native-processes = [
+    "dreamvm-host-runtime/native-processes",
+    "dreamvm-sched/native-processes",
+]
+beam = [
+    "native-processes",
+    "dep:dreamvm-bif-macro",
+    "dep:dreamvm-code-server",
+    "dreamvm-host-runtime/beam",
+    "dreamvm-sched/beam",
+]
+
 [dependencies]
 # The typed conversion codec (TermRef / Decode / DecodeRef / Encode + derives /
 # Bytes / ConvError / BigInt / IoData) and the resource re-exports.
@@ -20,22 +34,22 @@ dreamvm-messaging = { path = "../dreamvm-messaging" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 # Facade-owned BIF authoring. The proc macro routes its generated component
 # paths through this crate's hidden `__private` module for external consumers.
-dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
+dreamvm-bif-macro = { path = "../dreamvm-bif-macro", optional = true }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-process = { path = "../dreamvm-process" }
 # The process homes: spawn_gen_server + spawn_supervisor (L8, downward).
-dreamvm-host-runtime = { path = "../dreamvm-host-runtime" }
+dreamvm-host-runtime = { path = "../dreamvm-host-runtime", default-features = false }
 # The fiber tier's body handle + verbs (v0.8 D3): Fiber / Deadline / RecvTimeout.
 dreamvm-fiber = { path = "../dreamvm-fiber" }
 # The Scheduler + ChildSpawnError a spawn call / ChildFactory signature names
 # (L7, downward). The SDK re-exports them so a factory closure can be spelled;
 # VM construction stays the embedder's (dreamvm-test / the C3 Node handle).
-dreamvm-sched = { path = "../dreamvm-sched" }
+dreamvm-sched = { path = "../dreamvm-sched", default-features = false }
 # Link-time metadata for unchanged NIF wrapper packages. The public facade
 # exposes only the declaration macro; lookup and load policy stay in the VM.
-dreamvm-code-server = { path = "../dreamvm-code-server" }
+dreamvm-code-server = { path = "../dreamvm-code-server", optional = true }
 # The erly cores the C1 host API's signatures speak (external to the layer map).
 # The GenServer behaviour trait + reply enums + timeout leg.
 erly-genserver-core = { workspace = true }

@@ -1,0 +1,8 @@
+[package]
+name = "native-capability-requester"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+dreamvm-native = { path = "../../../crates/dreamvm-native", default-features = false, features = ["native-processes"] }

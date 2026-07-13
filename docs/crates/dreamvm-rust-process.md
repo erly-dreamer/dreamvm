@@ -1,31 +1,21 @@
 # dreamvm-rust-process
 
 Status: ready
-Milestone: v0.4 (B2)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
 
-Lets a Rust struct act as a BEAM process: the struct implements a
-trait that receives messages from its mailbox, may mutate its state,
-and returns reply terms. The process is registered in the process
-table with a real `Pid`, so other processes can address it, and it
-exits through the same `ProcessTable::exit_process` path that
-propagates exit signals to links and delivers `DOWN` to monitors.
+Lets a Rust value participate in DREAM's process model. A
+`RustProcess` receives messages from a normal process-table mailbox and exits
+through the same lifecycle path that propagates linked exits and monitor
+`DOWN`s. `RustProcessHost` wraps the value in a resource so teardown closes the
+Rust state deterministically.
 
-At v0.4 the trait body itself cannot establish links/monitors or send
-to peers from inside `handle_message`; full supervision-tree
-participation (a Rust process linking to and monitoring its own peers
-from its body) is deferred to G1 -- see *Deferred from v0.4 scope*.
-
-This is the first real consumer of `dreamvm-resources` (post-mortem
-item #9 from the v0.3 post-mortem): a Rust process wraps its state in
-a `Resource<T>` so the GC can track its lifetime and fire the drop hook
-when the process exits.
-
-Rust processes enable v0.4 integration tests that need a native Rust
-component interacting with the BEAM actor model without spawning a
-separate OS thread or green task.
+The default `beam` feature emits the ordinary BEAM receive and sequential-trace
+events while consuming a native mailbox entry. A `native-processes` build keeps
+the same message and trace-token state transitions but omits the Erlang BIF
+implementation crate. `dreamvm-sched` selects the appropriate feature and
+drives heterogeneous hosts through the object-safe `DriveRustProcess` surface.
 
 ## Scope (v0.4 deliverable)
 

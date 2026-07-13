@@ -536,7 +536,7 @@ impl ProcessSpec<crate::home::Fiber> {
     }
 
     /// Set the fiber coroutine stack size in bytes (default
-    /// [`DEFAULT_STACK_BYTES`], 1 MiB).
+    /// [`dreamvm_fiber::DEFAULT_STACK_BYTES`], 1 MiB).
     pub fn stack_size(mut self, bytes: usize) -> Self {
         self.home.stack_bytes = Some(bytes);
         self

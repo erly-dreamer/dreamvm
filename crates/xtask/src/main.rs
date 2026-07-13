@@ -711,6 +711,20 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
             ));
         }
 
+        if *name == "process-homes" {
+            let sdk = example_package
+                .dependencies
+                .iter()
+                .find(|dependency| dependency.name == "dreamvm-native")
+                .ok_or_else(|| "process-homes must depend on dreamvm-native".to_owned())?;
+            if sdk.uses_default_features || sdk.features != ["native-processes"] {
+                return Err(format!(
+                    "process-homes must request only the explicit native-processes capability; default_features={}, features={:?}",
+                    sdk.uses_default_features, sdk.features
+                ));
+            }
+        }
+
         let graph = MetadataCommand::new()
             .manifest_path(&example_manifest)
             .exec()
@@ -734,6 +748,33 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
             return Err(format!(
                 "{name} must not enable embedded runtime archives; found {archive_features:?}"
             ));
+        }
+
+        if *name == "process-homes" {
+            let forbidden_native_packages = [
+                "dreamvm",
+                "dreamvm-interp",
+                "dreamvm-ir",
+                "dreamvm-loader",
+                "dreamvm-code-server",
+                "dreamvm-ets",
+                "dreamvm-distribution",
+                "dreamvm-port",
+            ];
+            let forbidden_found = graph
+                .packages
+                .iter()
+                .map(|package| package.name.as_str())
+                .filter(|name| {
+                    forbidden_native_packages.contains(name)
+                        || (name.starts_with("dreamvm-bif-") && *name != "dreamvm-bif-traits")
+                })
+                .collect::<Vec<_>>();
+            if !forbidden_found.is_empty() {
+                return Err(format!(
+                    "native-only process-homes graph links BEAM engine packages: {forbidden_found:?}"
+                ));
+            }
         }
     }
 

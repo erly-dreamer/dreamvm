@@ -6,13 +6,37 @@ publish.workspace = true
 license.workspace = true
 description = "Runtime integration for embedding DREAM and hosting Rust services as BEAM processes"
 
+[features]
+default = ["beam"]
+native-processes = [
+    "dreamvm-rust-process/native-processes",
+    "dreamvm-sched/native-processes",
+]
+beam = [
+    "native-processes",
+    "dep:dreamvm",
+    "dep:dreamvm-code-server",
+    "dep:dreamvm-distribution",
+    "dep:dreamvm-ets",
+    "dep:erly-code-host-core",
+    "dep:erly-erpc-host-tokio",
+    "dep:erly-file-host-core",
+    "dep:erly-global-host-core",
+    "dep:erly-io-host-core",
+    "dep:erly-node-tokio",
+    "dep:erly-pg-host-tokio",
+    "dep:inventory",
+    "dreamvm-rust-process/beam",
+    "dreamvm-sched/beam",
+]
+
 [dependencies]
 # The VM crate builds a seeded Scheduler. This layer pairs it with a Node and a
 # SchedulerRuntime, which is the machinery behind `Dream::start`. The production
 # edge is downward (layer 8 -> 7); dreamvm's reciprocal dependency is test-only.
-dreamvm = { path = "../dreamvm" }
+dreamvm = { path = "../dreamvm", optional = true }
 # The RustProcess trait whose lifecycle owns the host task (start/shutdown).
-dreamvm-rust-process = { path = "../dreamvm-rust-process" }
+dreamvm-rust-process = { path = "../dreamvm-rust-process", default-features = false }
 # Term: the RustProcess::handle_message signature surface.
 dreamvm-term = { path = "../dreamvm-term" }
 # Atom table + DREAM<->ETF term conversion: SupervisedPgHost::handle_message
@@ -20,7 +44,7 @@ dreamvm-term = { path = "../dreamvm-term" }
 # it into the host's peer-broadcast state machine (C7 inbound path). Both at
 # layer 8 / 5 -- downward / same-layer, no cycle.
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
-dreamvm-distribution = { path = "../dreamvm-distribution" }
+dreamvm-distribution = { path = "../dreamvm-distribution", optional = true }
 # ADR 0015 C3 (file_server_2 drive task):
 # - dreamvm-node-substrate (layer 7): DreamSubstrateTx + HostOp, the push-only
 #   NodeSubstrate the drive task drives (downward edge).
@@ -41,7 +65,7 @@ dreamvm-messaging = { path = "../dreamvm-messaging" }
 # v0.8 C6: the typed ETS table facade composes the codec (dreamvm-nif) with the
 # bare-Term registry. dreamvm-ets is layer 7; this crate is layer 8, so the edge
 # is downward + acyclic (dreamvm-sched already depends on dreamvm-ets too).
-dreamvm-ets = { path = "../dreamvm-ets" }
+dreamvm-ets = { path = "../dreamvm-ets", optional = true }
 # The shared BEAM-triggered connect queue (`connect_queue`): the native
 # net_kernel host parks a `{connect, _, Node}` dial here, drained by the daemon
 # serve loop. Lives in dreamvm-resources (layer 5) so this host (8) and the BIF
@@ -55,7 +79,7 @@ dreamvm-resources = { path = "../dreamvm-resources" }
 # adapter stays scheduler-agnostic (push-only over the HostOp channel); the
 # install helper is the deliberate exception, since booting a host needs the
 # Scheduler it installs into.
-dreamvm-sched = { path = "../dreamvm-sched" }
+dreamvm-sched = { path = "../dreamvm-sched", default-features = false }
 # The fiber tier (v0.8 D3): the Fiber handle + FiberFuture::from_body the
 # ProcessSpec::fiber factory wraps a body into.
 dreamvm-fiber = { path = "../dreamvm-fiber" }
@@ -64,11 +88,11 @@ dreamvm-fiber = { path = "../dreamvm-fiber" }
 # build the host's read-only `get_object_code` / `all_loaded` answer table.
 # Layer 7 -> downward from layer 8; no cycle (code-server does not name
 # host-runtime).
-dreamvm-code-server = { path = "../dreamvm-code-server" }
+dreamvm-code-server = { path = "../dreamvm-code-server", optional = true }
 # The host scope server being adapted, plus the erly types its API speaks
 # (Node, AsyncMailbox, MailboxEvent / etf::Term / symbols::Pid|Ref|Atom).
-erly-pg-host-tokio = { workspace = true }
-erly-node-tokio = { workspace = true }
+erly-pg-host-tokio = { workspace = true, optional = true }
+erly-node-tokio = { workspace = true, optional = true }
 erly-node-substrate = { workspace = true }
 # v0.8 C1: the substrate-generic gen_server core -- the default service home.
 # DREAM drives this over DreamSubstrateTx (BYO-runtime; not the erly bridges).
@@ -77,23 +101,23 @@ erly-genserver-core = { workspace = true }
 erly-supervisor-host-core = { workspace = true }
 # ADR 0015 C3: the substrate-generic file_server_2 host DREAM drives directly
 # (NOT erly-file-host-tokio/-blocking; DREAM is the BYO-substrate runtime).
-erly-file-host-core = { workspace = true }
+erly-file-host-core = { workspace = true, optional = true }
 # ADR 0015 C7: the substrate-generic read-only code_server query host DREAM
 # drives directly (get_object_code / all_loaded / is_loaded), same BYO rationale
 # as the file host -- DREAM consumes erly-code-host-core, not the bridge crates.
-erly-code-host-core = { workspace = true }
+erly-code-host-core = { workspace = true, optional = true }
 # ADR 0015 C8: the substrate-generic io_protocol group-leader device host DREAM
 # drives directly (the {io_request,...} -> {io_reply,...} device protocol), same
 # BYO rationale as the file / code hosts.
-erly-io-host-core = { workspace = true }
+erly-io-host-core = { workspace = true, optional = true }
 # ADR 0015 C10: the substrate-generic local `global` name registry DREAM drives
 # directly over the seam, the first host that needs the authoritative-read hatch.
-erly-global-host-core = { workspace = true }
+erly-global-host-core = { workspace = true, optional = true }
 # ADR 0015 C9: the substrate-generic erpc:execute_call/4 spawn-request host DREAM
 # drives directly. The tokio variant's substrate-neutral handle_event /
 # drain_results API runs against DreamSubstrateTx (no erly-node-tokio bridge).
-erly-erpc-host-tokio = { workspace = true }
-inventory = { workspace = true }
+erly-erpc-host-tokio = { workspace = true, optional = true }
+inventory = { workspace = true, optional = true }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 erly-etf = { workspace = true }
 erly-symbols = { workspace = true }

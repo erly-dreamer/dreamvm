@@ -6,8 +6,8 @@ use thiserror::Error;
 /// An error from spawning or driving the supervised pg host.
 #[derive(Debug, Error)]
 pub enum HostRuntimeError {
-    /// The node name passed to [`crate::PgHostHandle::spawn`] is not a valid
-    /// Erlang node name.
+    /// The node name passed to `PgHostHandle::spawn` is not a valid Erlang node
+    /// name.
     #[error("invalid host node name `{name}`: {reason}")]
     InvalidNodeName {
         /// The offending name.

@@ -5,10 +5,11 @@ execution engine. This is a compile-time capability boundary. Runtime bundles
 remain the separate choice of which BEAM files a BEAM-capable executable
 carries or loads.
 
-Status: design ready; implementation is queued in
-[`docs/process/backlog.md`](../process/backlog.md).
+Status: the public feature boundary and dependency-graph checks are
+implemented. The BEAM scheduler still needs to delegate its common lifecycle
+work to `ProcessKernel`; see "Implementation status" below.
 
-## Current cost
+## Cost before the boundary
 
 `examples/process-homes` depends only on `dreamvm-native` and starts
 `DreamConfig::new()` without an OTP payload. A release build on 2026-07-13
@@ -47,6 +48,18 @@ bytes with a 20,563,194-byte text section and 460 unique normal dependency
 packages. SSL, crypto, password hashing, the interpreter, IR, ETS, and
 distribution all remained. The probe was reverted; it measured the seam, not a
 shippable configuration.
+
+After the feature boundary, the same example and host toolchain produced:
+
+| Measurement | Native-only build |
+|---|---:|
+| Executable | 3,513,560 bytes |
+| Text section | 2,530,253 bytes |
+| Unique normal dependency packages | 129 |
+
+These measurements explain why the boundary exists; they are not release
+gates. Rust toolchain and linker changes can move the byte counts. The forbidden
+dependency assertions below are the stable contract.
 
 ## Decision
 
@@ -102,6 +115,29 @@ BEAM-shaped scheduler.
 Keep one process table and one set of lifecycle rules. A second native-only
 scheduler implementation would duplicate the difficult semantics and drift.
 The BEAM engine should be an optional component attached to the same kernel.
+
+## Implementation status
+
+The public boundary now has the intended shape:
+
+- `dreamvm-native` defaults to `beam`, and `beam` implies `native-processes`;
+- `examples/process-homes` requests only `native-processes`;
+- native embedding starts `ProcessKernel` directly, with no placeholder BEAM
+  registries;
+- eval, code paths, runtime bundles, ETS, distribution composition, BIF
+  authoring, and native registration from BEAM are absent from the native-only
+  Rust surface; and
+- `cargo xtask check-sdk-consumer` rejects every forbidden package family from
+  the native-only normal dependency graph and builds a mixed consumer to prove
+  Cargo feature unification adds the full BEAM capability.
+
+One architectural step remains. The native-only driver owns its process table,
+host ingress, native hosts, fibers, timers, and shutdown, while the existing
+BEAM `Scheduler` still owns parallel copies of that common machinery. The two
+paths use the same lower-level process types and protocols, but the BEAM
+scheduler does not yet contain and delegate to `ProcessKernel`. This is a real
+drift risk, not cosmetic cleanup. Finish the extraction before calling the
+process-kernel design complete.
 
 ## Implementation sequence
 

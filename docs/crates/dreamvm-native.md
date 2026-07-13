@@ -8,6 +8,14 @@ Layer: 10 (see `crates/xtask/src/main.rs::layer_map`)
 applications. It is an assembly crate: behavior lives in the lower-level owner
 crates and this crate presents a curated, one-dependency API.
 
+The default `beam` feature exposes the complete VM and implies
+`native-processes`. A Rust-only application can disable default features and
+enable `native-processes` to retain local process identity, mailboxes, links,
+monitors, supervision, embedding, and all three process homes without linking
+bytecode execution, BIFs, ETS, ports, distribution, code loading, or runtime
+bundles. These are deliberately the only two public capability choices;
+language payload profiles remain runtime assembly concerns.
+
 `Dream::start` may be called more than once to host independent local VMs in
 one application. Each returned `Dream` has its own `Node`, services, and
 shutdown lifecycle. This is local composition, not Erlang distribution or a
@@ -42,6 +50,11 @@ through `dreamvm_native::prelude::*`:
   selects reload validation per VM.
 - **resources** (via `dreamvm-nif`'s re-exports): `Resource`, the
   `#[resource]` attribute macro, `OnOwnerDown`.
+
+BIF authoring and call environments are present only with `beam`. The same is
+true of typed BEAM imports, application environment access, NIF interception,
+runtime bundles, and native registration reached from BEAM code. Native-only
+rustdoc therefore describes the API the executable can actually use.
 
 ## Stability tiers
 

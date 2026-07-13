@@ -194,6 +194,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "beam-capability-requester"
+version = "0.0.0"
+dependencies = [
+ "dreamvm-native",
+]
+
+[[package]]
 name = "bit-set"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2513,6 +2520,13 @@ dependencies = [
  "ctutils",
  "hybrid-array",
  "num-traits",
+]
+
+[[package]]
+name = "native-capability-requester"
+version = "0.0.0"
+dependencies = [
+ "dreamvm-native",
 ]
 
 [[package]]

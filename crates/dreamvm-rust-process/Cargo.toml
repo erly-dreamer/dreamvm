@@ -4,7 +4,12 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "Rust-as-BEAM-process host: first real consumer of dreamvm-resources (v0.4 B2)"
+description = "Runtime host for Rust services with DREAM process identity and mailboxes"
+
+[features]
+default = ["beam"]
+native-processes = []
+beam = ["native-processes", "dep:dreamvm-bif-erlang"]
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }
@@ -14,7 +19,7 @@ dreamvm-process = { path = "../dreamvm-process" }
 # Native mailbox consumption shares the interpreter's receive-trace and
 # seq-trace finalizer from the erlang BIF layer (L6, downward from this L7
 # crate). This keeps PRESERVE / RESET / INSTALL and receive events in one owner.
-dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
+dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang", optional = true }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 erly-symbols = { workspace = true }
 # Structured logging for the drive-site panic-isolation line: a caught

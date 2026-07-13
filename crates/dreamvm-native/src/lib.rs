@@ -1,8 +1,9 @@
 //! The public Rust SDK for running Rust code as part of a DREAM node.
 //!
-//! Add this crate as the only runtime dependency for native services. It
-//! re-exports the codec, messaging, process, embedding, import, configuration,
-//! resource, and introspection APIs through [`prelude`].
+//! Add this crate as the runtime dependency for a Rust service. It re-exports
+//! the codec, messaging, process, embedding, resource, and introspection APIs
+//! through [`prelude`]. BEAM-capable builds also expose BIF authoring, typed
+//! imports, application configuration, NIF interception, and runtime bundles.
 //!
 //! ```
 //! use dreamvm_native::prelude::*;
@@ -20,6 +21,19 @@
 //! and its reply type once. The same protocol can be used by a Rust
 //! [`Node`](crate::process::Node), a native service, or an Erlang/Elixir caller.
 //!
+//! ## Features
+//!
+//! The default `beam` feature provides the complete VM and implies
+//! `native-processes`. To use only DREAM's Rust process model:
+//!
+//! ```toml
+//! dreamvm-native = { version = "...", default-features = false, features = ["native-processes"] }
+//! ```
+//!
+//! That build retains pids, mailboxes, links, monitors, supervision, and all
+//! three native process homes. It omits bytecode execution, BIFs, ETS, ports,
+//! distribution, code loading, and runtime bundles.
+//!
 //! ## Choose an API
 //!
 //! - [`codec`] converts Rust values to and from BEAM terms. Use
@@ -27,20 +41,16 @@
 //!   list.
 //! - [`messaging`] provides typed requests, destinations, deliveries, and reply
 //!   capabilities.
-//! - [`bif`] defines native functions behind BEAM module APIs, including
-//!   environment-aware and dirty work.
 //! - [`process`] provides typed services, supervision, and async,
 //!   scheduler-fiber, and bounded OS-thread process homes. Runtime-host
 //!   integration is under [`host`].
 //! - [`embed`] runs DREAM inside a Rust program.
-//! - [`imports`] calls BEAM functions through typed Rust declarations.
-//! - [`interception`] keeps an existing NIF wrapper when its Rust functions are
-//!   linked into the DREAM binary.
-//! - [`config`] reads BEAM application environment values.
 //! - [`resources`] stores shared Rust state behind BEAM resource handles.
-//! - [`introspection`] reads process, memory, and ETS information.
-//! - [`mod@env`] is the capability-bearing call context used by in-VM native
-//!   code.
+//! - [`introspection`] reads process and memory information. BEAM-capable
+//!   builds also expose ETS information.
+//!
+//! With the default `beam` feature, the `bif`, `env`, `imports`, `interception`,
+//! and `config` modules add the BEAM-facing authoring APIs.
 //!
 //! Use [`process::TypedGenServer`] for request/reply services. Use
 //! [`process::ProcessSpec`] when the work is better expressed as a receive loop,
@@ -60,6 +70,9 @@
 //! [`dreamvm-test`]: https://docs.rs/dreamvm-test
 
 #![forbid(unsafe_code)]
+
+#[cfg(not(any(feature = "native-processes", feature = "beam")))]
+compile_error!("enable either the `native-processes` feature or the additive `beam` feature");
 
 extern crate self as dreamvm_native;
 
@@ -81,8 +94,10 @@ pub mod __private {
     pub use tokio;
 }
 
+#[cfg(feature = "beam")]
 pub use dreamvm_code_server::register_nif_interception;
 
+#[cfg(feature = "beam")]
 pub mod interception {
     //! Link an unchanged NIF wrapper to native Rust implementations.
     //!
@@ -145,6 +160,7 @@ pub mod messaging {
     pub use dreamvm_nif_derive::NativeRequest as Request;
 }
 
+#[cfg(feature = "beam")]
 pub mod env {
     //! Candidate types for the native BIF call context.
     //!
@@ -156,6 +172,7 @@ pub mod env {
     pub use dreamvm_bif_traits::{BifEnv, Env, EnvOps};
 }
 
+#[cfg(feature = "beam")]
 pub mod bif {
     //! Define native functions served through an existing BEAM module.
     //!
@@ -213,18 +230,21 @@ pub mod embed {
     //!
     //! **Stability: experimental.** This API may change before 1.0.
     //!
-    //! [`Dream::start`] boots a VM from [`DreamConfig::new`], with
-    //! builders for runtime ownership, [`BeamEnvironment`], process limits, and
-    //! shutdown. [`Dream::node`] returns its typed
+    //! [`Dream::start`] boots a VM from [`DreamConfig::new`], with builders for
+    //! runtime ownership, process limits, and shutdown. BEAM-capable builds
+    //! also configure the VM environment and runtime bundle. [`Dream::node`] returns its typed
     //! [`Node`](crate::process::Node) handle, and
     //! [`Dream::stop`] runs the bounded application drain and reports a
     //! [`ShutdownOutcome`]. Concurrent instances remain local and
     //! non-distributed; stopping one does not stop its siblings.
+    #[cfg(feature = "beam")]
     pub use dreamvm_host_runtime::{
         ApplicationBundle, ApplicationBundleError, BeamEnvironment, BeamEnvironmentError,
         BootError, Dream, DreamConfig, EmbeddedApplication, RuntimeArchiveError, RuntimeBundle,
         RuntimeBundleError, RuntimeProfile, ShutdownOutcome,
     };
+    #[cfg(not(feature = "beam"))]
+    pub use dreamvm_host_runtime::{BootError, Dream, DreamConfig, ShutdownOutcome};
 }
 
 pub mod process {
@@ -293,14 +313,17 @@ pub mod process {
     //!
     //! [`Atom`], [`NodeName`], [`Pid`], [`Port`], and [`Ref`] are the identity
     //! types the host API speaks.
+    #[cfg(feature = "beam")]
+    pub use dreamvm_host_runtime::register_native_typed_gen_server;
     pub use dreamvm_host_runtime::{
-        AsyncCtx, AutoShutdown, CallError, Child, ChildType, EvalDispatchError, EvalError,
-        ExitReason, ExitReasonExt, HandleCall, IntoNodeDest, Modules, NativeFiber, NoMessage, Node,
-        NodeDest, NodeDestError, ProcessHandle, ProcessSpec, RecvTimeout, ResolveError,
-        RestartStrategy, RestartType, SendError, Shutdown, SpawnError, SpawnProcessError,
-        SpecError, SupervisorSpec, ThreadCtx, TypedAction, TypedCallReply, TypedGenServer, calls,
+        AsyncCtx, AutoShutdown, CallError, Child, ChildType, EvalDispatchError, ExitReason,
+        ExitReasonExt, HandleCall, IntoNodeDest, Modules, NoMessage, Node, NodeDest, NodeDestError,
+        ProcessHandle, ProcessSpec, RecvTimeout, ResolveError, RestartStrategy, RestartType,
+        SendError, Shutdown, SpawnError, SpawnProcessError, SpecError, SupervisorSpec, ThreadCtx,
+        TypedAction, TypedCallReply, TypedGenServer, calls,
     };
-    pub use dreamvm_host_runtime::{register_native_fiber, register_native_typed_gen_server};
+    #[cfg(feature = "beam")]
+    pub use dreamvm_host_runtime::{EvalError, NativeFiber, register_native_fiber};
     // The fiber (`sync`) tier's body handle + verbs (v0.8 D3). The fiber's own
     // receive-timeout is re-exported as `FiberRecvTimeout` to disambiguate from
     // the thread tier's channel-backed `RecvTimeout` (which also carries
@@ -321,11 +344,12 @@ pub mod host {
     //! namespace is for runtime hosts that own a [`Scheduler`] and Tokio runtime
     //! handle.
     pub use dreamvm_host_runtime::{
-        AutoShutdown, BeamMfa, Child, ChildFactory, ChildType, Hibernate, HibernateAfter, Modules,
+        AutoShutdown, Child, ChildFactory, ChildType, Hibernate, HibernateAfter, Modules,
         RestartStrategy, RestartType, Shutdown, SpecError, SupervisedChildSpec, SupervisorSpec,
-        register_native_gen_server, spawn_gen_server, spawn_hibernating_gen_server,
-        spawn_supervisor, spawn_typed_gen_server,
+        spawn_gen_server, spawn_hibernating_gen_server, spawn_supervisor, spawn_typed_gen_server,
     };
+    #[cfg(feature = "beam")]
+    pub use dreamvm_host_runtime::{BeamMfa, register_native_gen_server};
     pub use dreamvm_sched::{ChildSpawnError, Scheduler};
     pub use erly_genserver_core::{
         CallReply, CastReply, ContinueReply, GenServer, GenServerError, InfoReply, SysReply,
@@ -335,6 +359,7 @@ pub mod host {
     pub use erly_supervisor_host_core::ChildSpec;
 }
 
+#[cfg(feature = "beam")]
 pub mod imports {
     //! Calling BEAM from Rust: typed imports (from `dreamvm-nif`).
     //!
@@ -357,6 +382,7 @@ pub mod imports {
     pub use dreamvm_nif_derive::native_beam_module as beam_module;
 }
 
+#[cfg(feature = "beam")]
 pub mod config {
     //! Typed BEAM application config from Rust (from `dreamvm-nif`).
     //!
@@ -422,19 +448,27 @@ pub mod introspection {
 /// module but missing here would be surface an author cannot reach by following
 /// the documented path, which is the same as not shipping it.
 pub mod prelude {
+    #[cfg(feature = "beam")]
     pub use crate::bif::{CancelToken, EnvOps, Exception, NativeOutcome, ReprView, Term, bif};
     pub use crate::codec::{
         BeamException, BigInt, Bytes, ConvError, ConvErrorKind, Decode, DecodeRef, Encode,
         ExceptionClass, Inspect, IoData, OwnedTerm, TermBuilder, TermRef,
     };
+    #[cfg(feature = "beam")]
     pub use crate::config::{AppEnvError, AppEnvHost, app_env};
+    #[cfg(feature = "beam")]
     pub use crate::embed::{
         ApplicationBundle, ApplicationBundleError, BeamEnvironment, BeamEnvironmentError,
         BootError, Dream, DreamConfig, EmbeddedApplication, RuntimeArchiveError, RuntimeBundle,
         RuntimeBundleError, RuntimeProfile, ShutdownOutcome,
     };
+    #[cfg(not(feature = "beam"))]
+    pub use crate::embed::{BootError, Dream, DreamConfig, ShutdownOutcome};
+    #[cfg(feature = "beam")]
     pub use crate::env::{BifEnv, CanSuspend, Env, IsSuspendable, NoSuspend, Pole};
+    #[cfg(feature = "beam")]
     pub use crate::imports::{EnvImportHost, ImportError, beam_module};
+    #[cfg(feature = "beam")]
     pub use crate::interception::register_nif_interception;
     pub use crate::introspection::{IntrospectionError, MemoryStats, ProcessSummary};
     pub use crate::messaging::{
@@ -442,13 +476,16 @@ pub mod prelude {
     };
     pub use crate::process::{
         AsyncCtx, Atom, AutoShutdown, CallError, Child, ChildType, Deadline, EtfTerm,
-        EvalDispatchError, EvalError, ExitReason, ExitReasonExt, Fiber, FiberCallError,
-        FiberRecvTimeout, FiberUnroutableDest, HandleCall, IntoNodeDest, Modules, NativeFiber,
-        NoMessage, Node, NodeDest, NodeDestError, NodeName, Pid, Port, ProcessHandle, ProcessSpec,
-        RecvTimeout, Ref, ResolveError, RestartStrategy, RestartType, SendError, Shutdown,
-        SpawnError, SpawnProcessError, SpecError, SupervisorSpec, ThreadCtx, TypedAction,
-        TypedCallReply, TypedGenServer, calls, register_native_fiber,
-        register_native_typed_gen_server,
+        EvalDispatchError, ExitReason, ExitReasonExt, Fiber, FiberCallError, FiberRecvTimeout,
+        FiberUnroutableDest, HandleCall, IntoNodeDest, Modules, NoMessage, Node, NodeDest,
+        NodeDestError, NodeName, Pid, Port, ProcessHandle, ProcessSpec, RecvTimeout, Ref,
+        ResolveError, RestartStrategy, RestartType, SendError, Shutdown, SpawnError,
+        SpawnProcessError, SpecError, SupervisorSpec, ThreadCtx, TypedAction, TypedCallReply,
+        TypedGenServer, calls,
+    };
+    #[cfg(feature = "beam")]
+    pub use crate::process::{
+        EvalError, NativeFiber, register_native_fiber, register_native_typed_gen_server,
     };
     pub use crate::resources::{
         NifResource, OnOwnerDown, Resource, ResourceError, ResourceRef, ResourceState, resource,

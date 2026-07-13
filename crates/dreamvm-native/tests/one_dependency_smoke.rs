@@ -13,6 +13,8 @@
 //!    no hand-rolled `Scheduler` bootstrap, no `$gen_call` term construction (the
 //!    v0.8 C3 collapse).
 
+#![cfg(feature = "beam")]
+
 // ===========================================================================
 // Proof 1: the author surface is nameable from the prelude alone.
 // ===========================================================================

@@ -7,7 +7,33 @@ license.workspace = true
 description = "Single LatencyPolicy pool and top-level Scheduler coordinator; sans-io per ADR 0002"
 
 [features]
-default = []
+default = ["beam"]
+native-processes = []
+beam = [
+    "native-processes",
+    "dep:core_affinity",
+    "dep:crossbeam-deque",
+    "dep:dreamvm-bif-erlang",
+    "dep:dreamvm-bif-inet",
+    "dep:dreamvm-bif-lists",
+    "dep:dreamvm-bif-maps",
+    "dep:dreamvm-bif-ssl",
+    "dep:dreamvm-code-server",
+    "dep:dreamvm-config",
+    "dep:dreamvm-etf",
+    "dep:dreamvm-ets",
+    "dep:dreamvm-gc",
+    "dep:dreamvm-interp",
+    "dep:dreamvm-ir",
+    "dep:dreamvm-loader",
+    "dep:dreamvm-logging",
+    "dep:dreamvm-nif",
+    "dep:dreamvm-persistent-term",
+    "dep:dreamvm-port",
+    "dep:erly-app-resource",
+    "dep:erly-etf",
+    "dreamvm-rust-process/beam",
+]
 # Test-only race-window fault injection (HOP 8). Forwards to the resources module
 # + the process-crate stage hook so all four suspect-seam hooks (stage-vs-wake,
 # migration transit, status-flip-vs-wake, wake-vs-ingest) and the negative-control
@@ -15,6 +41,7 @@ default = []
 # Enabled by the real-thread stress rig
 # (`tests/serving_realthread_stress.rs`, `--features fault-inject`).
 fault-inject = [
+    "beam",
     "dreamvm-resources/fault-inject",
     "dreamvm-process/fault-inject",
 ]
@@ -24,6 +51,7 @@ fault-inject = [
 # Default OFF; the live VM is byte-identical with it off (the snapshot-`Vec`-
 # `=:=` GC model runs). See `docs/design/c4-copying-collector.md` (C2).
 unsafe-arena = [
+    "beam",
     "dreamvm-gc/unsafe-arena",
     "dreamvm-process/unsafe-arena",
     "dreamvm-error/unsafe-arena",
@@ -37,14 +65,14 @@ unsafe-arena = [
 # `dreamvm-cli` `unsafe-jit` features (which also turn on the Cranelift hook that
 # consults the probe). With it off, the scheduler installs no probe and the
 # accessors are absent -- the default build is byte-identical.
-unsafe-jit = ["dreamvm-interp/unsafe-jit"]
+unsafe-jit = ["beam", "dreamvm-interp/unsafe-jit"]
 
 [dependencies]
-dreamvm-config = { path = "../dreamvm-config" }
+dreamvm-config = { path = "../dreamvm-config", optional = true }
 dreamvm-error = { path = "../dreamvm-error" }
-erly-app-resource = { workspace = true }
+erly-app-resource = { workspace = true, optional = true }
 dreamvm-term = { path = "../dreamvm-term" }
-dreamvm-interp = { path = "../dreamvm-interp" }
+dreamvm-interp = { path = "../dreamvm-interp", optional = true }
 dreamvm-process = { path = "../dreamvm-process" }
 # v0.8 D3: the fiber tier (L5 -> L7 downward). The scheduler drives fiber
 # traps through the fiber-aware branch of resume_completed_traps: the ambient
@@ -58,32 +86,32 @@ dreamvm-mailbox = { path = "../dreamvm-mailbox" }
 # (running/exiting) + gc trace hooks test, and the SystemMonitorSnapshot type.
 # Downward edge (L7 -> L5).
 dreamvm-trace = { path = "../dreamvm-trace" }
-dreamvm-gc = { path = "../dreamvm-gc" }
+dreamvm-gc = { path = "../dreamvm-gc", optional = true }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
-dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
-dreamvm-bif-lists = { path = "../dreamvm-bif-lists" }
-dreamvm-bif-maps = { path = "../dreamvm-bif-maps" }
-dreamvm-ets = { path = "../dreamvm-ets" }
-dreamvm-ir = { path = "../dreamvm-ir" }
+dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang", optional = true }
+dreamvm-bif-lists = { path = "../dreamvm-bif-lists", optional = true }
+dreamvm-bif-maps = { path = "../dreamvm-bif-maps", optional = true }
+dreamvm-ets = { path = "../dreamvm-ets", optional = true }
+dreamvm-ir = { path = "../dreamvm-ir", optional = true }
 # D1b on-demand code loading: the scheduler owns the CodeServer + CodePath and
 # invokes ensure_loaded on a cross-module dispatch miss (the OTP
 # error_handler:undefined_function/3 -> code:ensure_loaded/1 auto-load hook).
 # Same layer (7); same-layer DAG, no cycle (code-server does not depend on sched).
-dreamvm-code-server = { path = "../dreamvm-code-server" }
-dreamvm-loader = { path = "../dreamvm-loader" }
-dreamvm-port = { path = "../dreamvm-port" }
+dreamvm-code-server = { path = "../dreamvm-code-server", optional = true }
+dreamvm-loader = { path = "../dreamvm-loader", optional = true }
+dreamvm-port = { path = "../dreamvm-port", optional = true }
 dreamvm-resources = { path = "../dreamvm-resources" }
 # Owner-EOL socket/listener cleanup: the scheduler's process-exit path calls
 # these crates' `close_owned_sockets_for_owner` (the socket counterpart of
 # `PortTable::close_ports_for_owner`). inet is layer 6, ssl layer 7 (same-layer
 # DAG, no cycle: neither depends on dreamvm-sched). The K1 trap/resume tests
 # also drive the real `gen_tcp:*` BIFs through these crates.
-dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
-dreamvm-bif-ssl = { path = "../dreamvm-bif-ssl" }
+dreamvm-bif-inet = { path = "../dreamvm-bif-inet", optional = true }
+dreamvm-bif-ssl = { path = "../dreamvm-bif-ssl", optional = true }
 # `dreamvm_log_handler.beam` is preloaded into every Scheduler so the OTP logger
 # handler is available as soon as `logger_server` starts. Same layer (7);
 # same-layer DAG, no cycle (dreamvm-logging does not depend on dreamvm-sched).
-dreamvm-logging = { path = "../dreamvm-logging" }
+dreamvm-logging = { path = "../dreamvm-logging", optional = true }
 dreamvm-timer = { path = "../dreamvm-timer" }
 # ADR 0015 C2: the scheduler drains the HostOp channel a DreamSubstrateTx
 # (the tokio host task, built in C3) pushes onto. dreamvm-sched names
@@ -99,17 +127,17 @@ dreamvm-node-substrate = { path = "../dreamvm-node-substrate" }
 # downward-only edge (dreamvm-rust-process depends on process/mailbox/gc, all
 # below 7, and does NOT name dreamvm-sched), so the same-layer DAG stays
 # acyclic -- verified by `cargo xtask check-layers`.
-dreamvm-rust-process = { path = "../dreamvm-rust-process" }
+dreamvm-rust-process = { path = "../dreamvm-rust-process", default-features = false }
 # OTP-path boot executor: converts ETF args from .boot apply/kernelProcess
 # directives into DREAM Terms before spawning. Now unconditional (ADR 0012:
 # the OTP path is the only path; the otp-interp-boot feature gate is gone).
-dreamvm-etf = { path = "../dreamvm-etf" }
-erly-etf = { workspace = true }
+dreamvm-etf = { path = "../dreamvm-etf", optional = true }
+erly-etf = { workspace = true, optional = true }
 erly-symbols = { workspace = true }
 # ADR 0014 R3: Chase-Lev work-stealing deque backing for the run queue. Each
 # priority level is a `Worker<ErlPid>` (owner push/pop) whose `Stealer` is held
 # for steal-on-idle at R6 (dormant at N=1). Leaf external crate -- no layer edge.
-crossbeam-deque = { workspace = true }
+crossbeam-deque = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 tokio = { workspace = true }
@@ -117,13 +145,13 @@ tokio = { workspace = true }
 # real tokio runtime context. No BIF fires Trap yet; the polling loop is
 # dead in production until chunk 5 wires trap_io. Already a workspace dep.
 futures-util = { workspace = true }
-dreamvm-persistent-term = { path = "../dreamvm-persistent-term" }
+dreamvm-persistent-term = { path = "../dreamvm-persistent-term", optional = true }
 # Per-VM native-import diagnostics owned by Environment.
-dreamvm-nif = { path = "../dreamvm-nif" }
+dreamvm-nif = { path = "../dreamvm-nif", optional = true }
 # #158 `+stbt` / `+sbt`: real OS affinity binding of scheduler threads to logical
 # CPUs (`affinity` module). Leaf external crate -- no layer edge. Safe wrapper
 # over sched_setaffinity / SetThreadAffinityMask; no `unsafe` in DREAM's use.
-core_affinity = "0.8.3"
+core_affinity = { version = "0.8.3", optional = true }
 
 [dev-dependencies]
 dreamvm-bif-file = { path = "../dreamvm-bif-file" }

@@ -9,7 +9,8 @@
 //!
 //! # The surface
 //!
-//! - [`Node::eval`] / [`Node::eval_blocking`] -- run `M:F(Args)` on a fresh,
+//! - `Node::eval` / `Node::eval_blocking` (with the `beam` feature) run
+//!   `M:F(Args)` on a fresh,
 //!   crash-isolated, BEAM-visible transient runner and decode the result (the
 //!   default import primitive, `06-imports.md` rung 0). Async awaits ingress
 //!   capacity then the reply under a caller timeout (cancelling + killing the
@@ -22,23 +23,28 @@
 //!   `handle_info`). The async `call`/`send` resolve a `{global, Name}` /
 //!   `{via, Mod, Name}` dest to a pid via `Mod:whereis_name` eval; the blocking
 //!   `call_blocking` cannot await that eval, so those dests stay a typed
-//!   [`NodeDestError::NeedsAsyncResolver`] there.
+//!   `NodeDestError::NeedsAsyncResolver` there.
 //! - [`Node::spawn_gen_server`] -- launch a native gen_server and receive a
 //!   VM-scoped [`ProcessHandle`].
 
+#[cfg(feature = "beam")]
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::mpsc::Sender as StdSender;
 use std::time::Duration;
 
 use dreamvm_messaging::{ReplyHost, Request};
+#[cfg(feature = "beam")]
+use dreamvm_nif::BeamException;
+#[cfg(feature = "beam")]
 use dreamvm_nif::imports::{
     AsyncImportHost, BeamImportRegistration, BlockingImportHost, ImportError,
 };
 use dreamvm_nif::{
-    BeamException, ConvError, Decode, Encode, ExceptionClass, OwnedTerm, TermBuilder, TermRef,
-    encode_owned_to_term, encode_to_term,
+    ConvError, Decode, Encode, OwnedTerm, TermBuilder, TermRef, encode_owned_to_term,
 };
+#[cfg(feature = "beam")]
+use dreamvm_nif::{ExceptionClass, encode_to_term};
 use dreamvm_node_substrate::{EvalDispatchError, EvalHandle, QueryError, QueryHandle, SendDest};
 use dreamvm_process::CompletionSender;
 use dreamvm_sched::{ChildSpawnError, Scheduler, SpawnChildFactory, SpawnChildRequest};
@@ -57,6 +63,7 @@ use crate::supervisor_spec::{SpecError, SupervisorSpec};
 use crate::typed_gen_server::TypedGenServer;
 
 /// Why an [`Node::eval`] did not produce a decoded value.
+#[cfg(feature = "beam")]
 #[derive(Debug)]
 pub enum EvalError {
     /// The eval could not be queued onto the VM's ingress lane (the VM is gone,
@@ -77,6 +84,7 @@ pub enum EvalError {
     Closed,
 }
 
+#[cfg(feature = "beam")]
 impl std::fmt::Display for EvalError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -90,6 +98,7 @@ impl std::fmt::Display for EvalError {
     }
 }
 
+#[cfg(feature = "beam")]
 impl std::error::Error for EvalError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -203,20 +212,25 @@ pub enum NodeDest {
     /// A locally registered name.
     Name(Atom),
     /// A registered name on a specific node.
+    #[cfg(feature = "beam")]
     NameOnNode(Atom, Atom),
     /// A name resolved through `global:whereis_name/1`.
+    #[cfg(feature = "beam")]
     Global(OffHeapTerm),
     /// A name resolved through `Module:whereis_name/1`.
+    #[cfg(feature = "beam")]
     Via(Atom, OffHeapTerm),
 }
 
 impl NodeDest {
     /// Address a process through `global:whereis_name/1`.
+    #[cfg(feature = "beam")]
     pub fn global(name: impl Encode) -> Self {
         Self::Global(OffHeapTerm::detach(&encode_owned_to_term(name)))
     }
 
     /// Address a process through `module:whereis_name/1`.
+    #[cfg(feature = "beam")]
     pub fn via(module: Atom, name: impl Encode) -> Self {
         Self::Via(module, OffHeapTerm::detach(&encode_owned_to_term(name)))
     }
@@ -264,6 +278,7 @@ impl IntoNodeDest for Atom {
     }
 }
 
+#[cfg(feature = "beam")]
 impl IntoNodeDest for (Atom, Atom) {
     fn into_node_dest(self) -> NodeDest {
         NodeDest::NameOnNode(self.0, self.1)
@@ -352,6 +367,7 @@ impl Node {
     /// Backpressure-aware: awaits ingress capacity before the eval is queued. On
     /// timeout the runner is cancelled (killed) and [`EvalError::Timeout`] is
     /// returned; a raise surfaces as [`EvalError::Raised`].
+    #[cfg(feature = "beam")]
     pub async fn eval<T: Decode, A: Encode>(
         &self,
         module: &str,
@@ -369,6 +385,7 @@ impl Node {
     /// request, await under `timeout`, and decode the tagged eval wire. Backs both
     /// [`Self::eval`] (which then decodes) and the `{global,_}`/`{via,_,_}`
     /// resolver (which inspects the outcome for a pid). Args are pre-built terms.
+    #[cfg(feature = "beam")]
     async fn eval_outcome(
         &self,
         module: &str,
@@ -423,6 +440,7 @@ impl Node {
     /// with a timeout if that is not acceptable). Must run OFF any tokio worker
     /// (it blocks); calling it inside an async context panics, exactly like
     /// every other `blocking_*`.
+    #[cfg(feature = "beam")]
     pub fn eval_blocking<T: Decode, A: Encode>(
         &self,
         module: &str,
@@ -460,6 +478,7 @@ impl Node {
     /// The arguments and result are detached [`OwnedTerm`] values, never bare
     /// VM term words. Crash classification and blocking behavior match
     /// [`Self::eval_blocking`].
+    #[cfg(feature = "beam")]
     pub fn eval_blocking_terms(
         &self,
         module: &str,
@@ -473,6 +492,7 @@ impl Node {
 
     /// Raw-term implementation for [`Self::compile_and_load`] and
     /// [`Self::eval_blocking_terms`].
+    #[cfg(feature = "beam")]
     fn eval_blocking_raw_terms(
         &self,
         module: &str,
@@ -489,6 +509,7 @@ impl Node {
     /// Execute a blocking eval after the arguments have crossed the ownership
     /// boundary. The public owned-term path can hand its storage over directly;
     /// raw internal callers detach before reaching this seam.
+    #[cfg(feature = "beam")]
     fn eval_blocking_detached_terms(
         &self,
         module: &str,
@@ -528,6 +549,7 @@ impl Node {
     /// `compile:forms/2`, which sees no `epp` file context: no `-include`
     /// resolution against the filesystem, and no source-named chunks in the
     /// image. It is for source you have in hand, at runtime.
+    #[cfg(feature = "beam")]
     pub fn compile_and_load(&self, src: &str) -> Result<String, EvalError> {
         fn decode_err(what: &str, got: &Term) -> EvalError {
             EvalError::InvalidReply(format!("{what}: unexpected {got:?}"))
@@ -650,8 +672,8 @@ impl Node {
     }
 
     /// The thread-tier twin of [`Self::call`]: block the calling thread until the
-    /// reply arrives (or the VM / reply channel closes). No timeout -- see
-    /// [`Self::eval_blocking`]. Must run OFF any tokio worker.
+    /// reply arrives (or the VM / reply channel closes). It deliberately has no
+    /// timeout. Must run off any Tokio worker.
     pub fn call_blocking<R: Request>(
         &self,
         to: impl IntoNodeDest,
@@ -792,8 +814,8 @@ impl Node {
     /// Send `msg` to `to` without waiting for a reply, awaiting ingress
     /// capacity. The fire-and-forget BEAM `!`: a bare send lands in the target's
     /// mailbox (a gen_server sees it as `handle_info`). `{global, _}` /
-    /// `{via, _, _}` dests are resolved via `Mod:whereis_name` eval (bounded by
-    /// [`Self::RESOLVE_TIMEOUT`]).
+    /// `{via, _, _}` dests are resolved via `Mod:whereis_name` eval with the
+    /// node's fixed resolver timeout.
     pub async fn send(&self, to: impl IntoNodeDest, msg: impl Encode) -> Result<(), SendError> {
         let term = OffHeapTerm::detach(&encode_owned_to_term(msg)).into_term();
         let dest = self
@@ -838,6 +860,8 @@ impl Node {
         dest: NodeDest,
         timeout: Duration,
     ) -> Result<SendDest, ResolveError> {
+        #[cfg(not(feature = "beam"))]
+        let _ = timeout;
         match dest {
             NodeDest::Process(handle) => {
                 if !handle.belongs_to(self) {
@@ -848,8 +872,11 @@ impl Node {
                 Ok(pid_to_send_dest(handle.into_pid(), self.eval.node()))
             }
             NodeDest::Name(name) => Ok(SendDest::LocalName(name)),
+            #[cfg(feature = "beam")]
             NodeDest::NameOnNode(name, node) => Ok(name_to_send_dest(name, node, self.eval.node())),
+            #[cfg(feature = "beam")]
             NodeDest::Global(name) => self.resolve_whereis("global", &name, timeout).await,
+            #[cfg(feature = "beam")]
             NodeDest::Via(module, name) => {
                 self.resolve_whereis(module.as_str(), &name, timeout).await
             }
@@ -867,12 +894,15 @@ impl Node {
                 Ok(pid_to_send_dest(handle.into_pid(), self.eval.node()))
             }
             NodeDest::Name(name) => Ok(SendDest::LocalName(name)),
+            #[cfg(feature = "beam")]
             NodeDest::NameOnNode(name, node) => Ok(name_to_send_dest(name, node, self.eval.node())),
+            #[cfg(feature = "beam")]
             NodeDest::Global(_) | NodeDest::Via(_, _) => Err(NodeDestError::NeedsAsyncResolver),
         }
     }
 
     /// Eval `module:whereis_name(Name)` and map its pid result by locality.
+    #[cfg(feature = "beam")]
     async fn resolve_whereis(
         &self,
         module: &str,
@@ -1307,6 +1337,7 @@ pub enum ResolveError {
         pid: Pid,
     },
     /// Calling the destination registry's `whereis_name/1` failed.
+    #[cfg(feature = "beam")]
     Eval {
         /// Registry module (`global` or the requested `via` module).
         module: String,
@@ -1314,6 +1345,7 @@ pub enum ResolveError {
         source: EvalError,
     },
     /// The registry returned a value other than a pid.
+    #[cfg(feature = "beam")]
     NotPid {
         /// Registry module (`global` or the requested `via` module).
         module: String,
@@ -1328,9 +1360,11 @@ impl std::fmt::Display for ResolveError {
             Self::ForeignProcessHandle { pid } => {
                 write!(f, "process handle for {pid:?} belongs to another VM")
             }
+            #[cfg(feature = "beam")]
             Self::Eval { module, source } => {
                 write!(f, "{module}:whereis_name/1 failed: {source}")
             }
+            #[cfg(feature = "beam")]
             Self::NotPid { module, returned } => {
                 write!(f, "{module}:whereis_name/1 returned {returned}, not a pid")
             }
@@ -1341,8 +1375,11 @@ impl std::fmt::Display for ResolveError {
 impl std::error::Error for ResolveError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            #[cfg(feature = "beam")]
             Self::Eval { source, .. } => Some(source),
-            Self::ForeignProcessHandle { .. } | Self::NotPid { .. } => None,
+            Self::ForeignProcessHandle { .. } => None,
+            #[cfg(feature = "beam")]
+            Self::NotPid { .. } => None,
         }
     }
 }
@@ -1356,6 +1393,7 @@ pub enum NodeDestError {
         pid: Pid,
     },
     /// Global and via names require the async resolver.
+    #[cfg(feature = "beam")]
     NeedsAsyncResolver,
 }
 
@@ -1365,6 +1403,7 @@ impl std::fmt::Display for NodeDestError {
             Self::ForeignProcessHandle { pid } => {
                 write!(f, "process handle for {pid:?} belongs to another VM")
             }
+            #[cfg(feature = "beam")]
             Self::NeedsAsyncResolver => f.write_str("destination requires the async resolver"),
         }
     }
@@ -1386,13 +1425,10 @@ pub enum CallError {
     Decode(ConvError),
     /// The reply did not have the `{Tag, Reply}` gen-call shape.
     InvalidReply(String),
-    /// A `{global,_}`/`{via,_,_}` dest could not be resolved to a pid (the
-    /// `whereis_name` eval failed, or returned a non-pid). The blocking twin
-    /// `call_blocking` reports these dests as [`Self::Destination`] instead
-    /// (it cannot await the resolver).
+    /// A destination could not be resolved to a pid. With `beam`, this also
+    /// covers failed `global` and `via` lookups.
     Resolve(ResolveError),
-    /// The blocking-twin path was handed a `{global,_}`/`{via,_,_}` dest, which
-    /// only the async `call` resolves.
+    /// The destination cannot be used by the blocking path.
     Destination(NodeDestError),
 }
 
@@ -1427,7 +1463,7 @@ impl std::error::Error for CallError {
 pub enum SendError {
     /// The send could not be queued onto the VM's ingress lane.
     Dispatch(EvalDispatchError),
-    /// A `{global,_}`/`{via,_,_}` dest could not be resolved to a pid.
+    /// A destination could not be resolved to a pid.
     Resolve(ResolveError),
     /// The blocking path was given a destination that needs async resolution,
     /// or a process handle belonging to another VM.
@@ -1472,6 +1508,7 @@ fn pid_to_send_dest(pid: Pid, local_node: &Atom) -> SendDest {
 }
 
 /// Classify a registered name for the local registry or distribution path.
+#[cfg(feature = "beam")]
 fn name_to_send_dest(name: Atom, node: Atom, local_node: &Atom) -> SendDest {
     if &node == local_node {
         SendDest::LocalName(name)
@@ -1517,6 +1554,7 @@ fn mfa_atom(name: &str) -> Atom {
 }
 
 /// Is `t` the atom `name`?
+#[cfg(feature = "beam")]
 fn is_atom(t: &Term, name: &str) -> bool {
     matches!(t.view(), dreamvm_term::ReprView::Atom(a) if a.atom().as_str() == name)
 }
@@ -1525,6 +1563,7 @@ fn is_atom(t: &Term, name: &str) -> bool {
 /// the walk: callers here are reading OTP-produced lists, so a malformed tail
 /// means the reply was not the shape we asked for, and the caller's own
 /// `{Tag, ..}` check is what reports that.
+#[cfg(feature = "beam")]
 fn cons_iter(list: &Term) -> Vec<Term> {
     let mut out = Vec::new();
     let mut cur = list.clone();
@@ -1538,6 +1577,7 @@ fn cons_iter(list: &Term) -> Vec<Term> {
 
 /// Blocking typed imports use the same isolated runner as
 /// [`Node::eval_blocking`].
+#[cfg(feature = "beam")]
 impl BlockingImportHost for Node {
     fn invoke_import(
         &self,
@@ -1557,6 +1597,7 @@ impl BlockingImportHost for Node {
 
 /// Asynchronous typed imports use the same timeout and cancellation contract
 /// as [`Node::eval`].
+#[cfg(feature = "beam")]
 impl AsyncImportHost for Node {
     fn invoke_import_async(
         &self,
@@ -1581,6 +1622,7 @@ impl AsyncImportHost for Node {
 /// Map a `Node` eval failure onto the import boundary. An `error:undef` whose
 /// first stack frame names the registered target is the stale-import case;
 /// deeper undef exceptions remain the callee's own failure.
+#[cfg(feature = "beam")]
 fn eval_error_to_import(e: EvalError, reg: &BeamImportRegistration) -> ImportError {
     match e {
         EvalError::Timeout => ImportError::Timeout,
@@ -1601,6 +1643,7 @@ fn eval_error_to_import(e: EvalError, reg: &BeamImportRegistration) -> ImportErr
 
 /// Whether an exception is `error:undef` with a first stacktrace frame naming
 /// the import's own target `M:F`.
+#[cfg(feature = "beam")]
 fn undef_names_target(exception: &BeamException, reg: &BeamImportRegistration) -> bool {
     if exception.class != ExceptionClass::Error
         || !matches!(exception.reason.borrow().raw().view(), ReprView::Atom(a)
@@ -1623,6 +1666,7 @@ fn undef_names_target(exception: &BeamException, reg: &BeamImportRegistration) -
 /// terms are heap-independent and safe to hand to the scheduler thread under the
 /// arena flip (the boundary-detach discipline; a no-op-shaped clone under the
 /// default build).
+#[cfg(feature = "beam")]
 fn encode_args<A: Encode>(args: &[A]) -> Vec<Term> {
     args.iter()
         .map(|a| OffHeapTerm::detach(&encode_to_term(a)).into_term())
@@ -1631,6 +1675,7 @@ fn encode_args<A: Encode>(args: &[A]) -> Vec<Term> {
 
 /// Decode the internal eval wire: `{Ref, {return, Value}}` or
 /// `{Ref, {raise, Class, Reason, Stacktrace}}`.
+#[cfg(feature = "beam")]
 fn outcome_of(reply: &Term) -> Result<Term, EvalError> {
     let ReprView::Tuple(outer) = reply.view() else {
         return Err(invalid_eval_reply(reply));
@@ -1663,12 +1708,14 @@ fn outcome_of(reply: &Term) -> Result<Term, EvalError> {
     }
 }
 
+#[cfg(feature = "beam")]
 fn invalid_eval_reply(reply: &Term) -> EvalError {
     EvalError::InvalidReply(format!("expected tagged eval reply, got {reply:?}"))
 }
 
 /// Unwrap + decode a `{Ref, Outcome}` eval reply into `T` (the blocking eval
 /// path; the async path uses [`outcome_of`] then decodes).
+#[cfg(feature = "beam")]
 fn decode_reply<T: Decode>(reply: &Term) -> Result<T, EvalError> {
     let outcome = outcome_of(reply)?;
     T::decode(TermRef::new(&outcome)).map_err(EvalError::Decode)

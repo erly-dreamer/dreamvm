@@ -11,12 +11,12 @@ use erly_symbols::Pid as ErlPid;
 use crate::trait_def::RustProcess;
 
 /// Remove the current message from a native process mailbox and apply the
-/// sequential receive-trace semantics shared with bytecode `remove_message`.
+/// sequential trace-token semantics shared with bytecode `remove_message`.
 ///
 /// The term and its three-state seq-trace token are consumed from the same
 /// inbox entry. Ordinary receive tracing has already fired when the message
 /// entered the mailbox. This step preserves, resets, or installs the receiver
-/// token and emits the token-carrying receive event when enabled.
+/// token. BEAM-capable builds also emit the token-carrying receive event.
 #[doc(hidden)]
 pub fn take_native_message(table: &mut ProcessTable, pid: &ErlPid) -> Option<Term> {
     let (msg, token) = {
@@ -25,7 +25,18 @@ pub fn take_native_message(table: &mut ProcessTable, pid: &ErlPid) -> Option<Ter
         let token = proc.consume_current_msg_token();
         (msg, token)
     };
+    #[cfg(feature = "beam")]
     dreamvm_bif_erlang::seq_trace::apply_native_receive_semantics(table, pid, &msg, token);
+    #[cfg(not(feature = "beam"))]
+    if let Some(proc) = table.get_mut(pid) {
+        match token {
+            dreamvm_process::MsgToken::Undefined => {}
+            dreamvm_process::MsgToken::Nil => proc.reset_seq_trace_token(),
+            dreamvm_process::MsgToken::Token(token) => {
+                proc.apply_inbound_seq_trace_token(*token);
+            }
+        }
+    }
     Some(msg)
 }
 

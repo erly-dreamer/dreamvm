@@ -142,7 +142,7 @@ impl SchedulerRuntime {
         let (quiescence_tx, quiescence_rx) = std::sync::mpsc::channel::<QuiescenceRequest>();
         let thread = std::thread::Builder::new()
             .name("dreamvm-scheduler".into())
-            .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+            .stack_size(scheduler_stack_size())
             .spawn(move || {
                 // Enter the runtime so `Handle::current()` resolves on this
                 // thread (async-BIF offload; gen_server drive-task spawn).
@@ -313,24 +313,41 @@ fn drain_for_shutdown(
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return ShutdownOutcome::TimedOut;
         }
-        match scheduler.run_one() {
-            RunResult::Drained | RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
-                return ShutdownOutcome::Drained;
-            }
-            _ => {}
+        if run_is_terminal(scheduler.run_one()) {
+            return ShutdownOutcome::Drained;
         }
     }
 }
 
 fn drain_to_quiescence(scheduler: &mut Scheduler) {
     loop {
-        match scheduler.run_one() {
-            RunResult::Drained | RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
-                return;
-            }
-            _ => {}
+        if run_is_terminal(scheduler.run_one()) {
+            return;
         }
     }
+}
+
+#[cfg(feature = "beam")]
+fn scheduler_stack_size() -> usize {
+    dreamvm_sched::BEAM_INTERP_STACK_SIZE
+}
+
+#[cfg(not(feature = "beam"))]
+fn scheduler_stack_size() -> usize {
+    dreamvm_sched::NATIVE_SCHEDULER_STACK_SIZE
+}
+
+#[cfg(feature = "beam")]
+fn run_is_terminal(result: RunResult) -> bool {
+    matches!(
+        result,
+        RunResult::Drained | RunResult::NodeTerminated(_) | RunResult::HaltRequested(_)
+    )
+}
+
+#[cfg(not(feature = "beam"))]
+fn run_is_terminal(result: RunResult) -> bool {
+    matches!(result, RunResult::Drained)
 }
 
 impl Drop for SchedulerRuntime {

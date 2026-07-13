@@ -205,8 +205,8 @@ macro_rules! calls {
 pub trait TypedGenServer: Send + Sized + 'static {
     /// The request types this service answers.
     ///
-    /// Use a single request type directly or [`calls![A, B]`](calls) for
-    /// several. Implement [`HandleCall<R>`] for every listed request.
+    /// Use a single request type directly or `calls![A, B]` for several.
+    /// Implement [`HandleCall<R>`] for every listed request.
     type Calls: CallSet<Self>;
 
     /// The typed cast protocol (decoded from the `$gen_cast` payload).

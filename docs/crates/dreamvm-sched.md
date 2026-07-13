@@ -12,6 +12,20 @@ OTP-truth flip; the daemon spawns `+S` threads, default 1 -- multi-scheduler
 runtime COMPLETE)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
+## Compile-time capabilities
+
+The default `beam` feature builds the complete scheduler. The additive
+`native-processes` feature can be selected alone to build `ProcessKernel`, the
+local native-process driver used by Rust-only embedding. That normal dependency
+graph omits the VM, interpreter, IR, loader, code server, ETS, distribution,
+ports, and BIF implementation crates.
+
+The feature boundary is live, but the common-owner refactor is not finished:
+the BEAM `Scheduler` still carries parallel process-table and native-host drive
+state rather than delegating it to `ProcessKernel`. Completing that extraction
+is tracked in `docs/design/native-process-capability-boundary.md` and the
+backlog.
+
 ## Shared init boot gate
 
 `Environment` owns one `Arc<InitStartedGate>` per VM. Every scheduler slot

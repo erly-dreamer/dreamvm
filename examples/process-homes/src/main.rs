@@ -21,7 +21,6 @@ enum JobProtocol {
 #[derive(Debug, PartialEq, Eq)]
 struct RunReport {
     result: JobResult,
-    otp_modules_unavailable: bool,
     thread_overflow_rejected: bool,
     worker_exit_observed: bool,
     worker_restarted: bool,
@@ -38,15 +37,39 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
     let dream = Dream::start(DreamConfig::new().thread_ceiling(1))?;
     let node = dream.node();
 
-    // This VM has no runtime bundle or loose code path. The job below is a
-    // native process system; it does not quietly depend on OTP modules.
-    let otp_modules_unavailable = matches!(
-        node.eval_blocking::<Vec<u64>, Vec<u64>>("lists", "reverse", &[vec![1, 2, 3]]),
-        Err(EvalError::Raised(ref exception)) if exception.to_string().contains("undef")
-    );
-    assert!(
-        otp_modules_unavailable,
-        "a minimal DREAM must not load lists from an implicit OTP tree"
+    // This pair exercises the fiber-side gen_call machinery in the native-only
+    // kernel. The fiber parks while the async process handles the request; no
+    // BEAM interpreter is linked into this example.
+    let echo_node = node.clone();
+    let echo = node.spawn_process(ProcessSpec::async_task(
+        atom("echo"),
+        move |mut ctx| async move {
+            loop {
+                match ctx.recv::<JobProtocol>().await {
+                    Some(Delivery::Call {
+                        msg: JobProtocol::Run(input),
+                        from,
+                    }) => {
+                        let _ = from.reply_via(&echo_node, JobResult { value: input + 1 });
+                    }
+                    Some(_) => {}
+                    None => return Ok(()),
+                }
+            }
+        },
+    ))?;
+    let echo_pid = echo.pid().clone();
+    let (fiber_call_tx, fiber_call_rx) = mpsc::channel();
+    let _fiber_call = node.spawn_process(ProcessSpec::fiber(atom("fiber_call"), move |fiber| {
+        let result = fiber
+            .call(echo_pid, JobProtocol::Run(41), Deadline::ms(1_000))
+            .expect("native fiber call succeeds");
+        fiber_call_tx.send(result).ok();
+        Ok(())
+    }))?;
+    assert_eq!(
+        fiber_call_rx.recv_timeout(Duration::from_secs(1))?,
+        JobResult { value: 42 }
     );
 
     let (fiber_waiting_tx, fiber_waiting_rx) = mpsc::channel();
@@ -208,7 +231,6 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
     let shutdown = dream.stop();
     Ok(RunReport {
         result: fiber_result,
-        otp_modules_unavailable,
         thread_overflow_rejected,
         worker_exit_observed: true,
         worker_restarted: true,
@@ -244,7 +266,6 @@ mod tests {
             run_job(21).expect("example job completes"),
             RunReport {
                 result: JobResult { value: 42 },
-                otp_modules_unavailable: true,
                 thread_overflow_rejected: true,
                 worker_exit_observed: true,
                 worker_restarted: true,

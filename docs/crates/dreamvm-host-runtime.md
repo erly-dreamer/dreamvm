@@ -25,6 +25,18 @@ Most application authors should depend on `dreamvm-native`, whose prelude
 curates this crate's author-facing API. Direct use of this crate is appropriate
 for runtime assembly, embedding, and lower-level host integration.
 
+## Compile-time capabilities
+
+`native-processes` owns local embedding, `Node`, native process homes,
+gen_servers, supervision, lifecycle queries, and shutdown. The default `beam`
+feature implies it and adds eval, runtime bundles, code paths, ETS, distribution
+composition, OTP host adapters, and native child registration callable from
+BEAM code. Code that selects neither capability is rejected at compile time.
+
+The native-only `Dream::start` constructs `ProcessKernel` directly. Its public
+surface contains no operations that would merely fail because a BEAM engine is
+absent.
+
 ## Runtime shape
 
 There are two main crossings.

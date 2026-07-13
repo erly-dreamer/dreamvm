@@ -9,12 +9,17 @@ This example runs one small job through DREAM's three bare Rust process homes:
   and observes the worker's exit while the scheduler continues running other
   processes.
 
-All three decode the same typed job protocol. They are ordinary BEAM processes
-with pids, mailboxes, links, and isolated failures. The example also sets the
-thread-process ceiling to one and proves that a second thread process is
-rejected immediately. `DreamConfig::new()` supplies no OTP, Elixir, or loose
-code path; the test verifies that `lists` is unavailable before running the
-pure-Rust job.
+All three decode the same typed job protocol. They use DREAM pids, mailboxes,
+links, and isolated failures without linking the BEAM execution engine. The
+example also sets the thread-process ceiling to one and proves that a second
+thread process is rejected immediately. A short fiber-to-async call exercises
+the standard local gen-call envelope on the native-only process kernel.
+
+The manifest makes the boundary explicit:
+
+```toml
+dreamvm-native = { path = "../../crates/dreamvm-native", default-features = false, features = ["native-processes"] }
+```
 
 Run it from the DREAM repository root:
 
@@ -72,16 +77,11 @@ standard OTP lifecycle callbacks, start with `TypedGenServer` instead.
 See the [process lifecycle guide](../../docs/rust-interop/05-lifecycle.md) for
 links, exit reasons, init timeouts, and supervision.
 
-## Build observations
+The repository's SDK consumer check verifies the normal dependency graph. It
+rejects the VM, interpreter, IR, loader, code server, ETS, distribution, ports,
+and BIF implementation crates. That graph check is the stable boundary;
+executable byte size still varies with the Rust toolchain and linker.
 
-These are observations from an x86-64 Linux release build, not performance
-gates. Re-run them on the target system before making deployment decisions.
-
-- `cargo build --release --frozen --manifest-path
-  examples/process-homes/Cargo.toml` produced a 29,792,088-byte executable
-  (28.4 MiB).
-
-The checked dependency graph rejects `dreamvm-cli`, `embedded-otp`, and
-`embedded-elixir`. The runtime check independently calls `lists:reverse/1` and
-expects `undef`, proving that the job did not acquire an OTP code path from the
-host environment.
+For scale, an x86-64 Linux release build on 2026-07-13 produced a 3,513,560-byte
+executable with 2,530,253 bytes of text and 129 unique normal dependency
+packages. Treat those as reproducible observations, not size promises.
