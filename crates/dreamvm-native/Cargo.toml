@@ -59,7 +59,7 @@ erly-node-substrate = { workspace = true }
 erly-etf = { workspace = true }
 # The identity types the host API speaks (Atom / Pid).
 erly-symbols = { workspace = true }
-# The supervisor spec vocabulary (ChildSpec / RestartStrategy).
+# The supervisor spec vocabulary and one-for-one runtime bridge.
 erly-supervisor-host-core = { workspace = true }
 inventory = { workspace = true }
 tokio = { workspace = true }

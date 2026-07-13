@@ -189,7 +189,7 @@ when a transient child should be restarted.
 
 Rust-authored trees use `Child::process` and `Node::spawn_supervisor`. The child
 factory must return a fresh `ProcessSpec` because every restart needs a fresh
-`FnOnce` body. The runnable
+`FnOnce` body. Rust-authored trees currently use `one_for_one`. The runnable
 [`process-homes` example](../../examples/process-homes/) demonstrates an
 abnormal thread-child exit, a trapping linked peer, and a supervisor restart.
 

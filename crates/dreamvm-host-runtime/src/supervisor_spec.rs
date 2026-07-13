@@ -1,7 +1,7 @@
 //! Build OTP-style supervision trees in Rust.
 //!
-//! [`SupervisorSpec`] is a builder carrying OTP supervisor flags (strategy,
-//! intensity, `auto_shutdown`) and a list of [`Child`]ren. Applications start
+//! [`SupervisorSpec`] is a builder carrying OTP supervisor flags (restart
+//! intensity and `auto_shutdown`) and a list of [`Child`]ren. Applications start
 //! it through [`Node::spawn_supervisor`](crate::Node::spawn_supervisor). A child
 //! may be:
 //!
@@ -32,7 +32,7 @@ use dreamvm_sched::{ChildSpawnError, Scheduler};
 use erly_etf::Term as EtfTerm;
 use erly_genserver_core::GenServer;
 use erly_supervisor_host_core::{
-    AutoShutdown, ChildSpec, ChildType, Modules, RestartStrategy, RestartType, Shutdown,
+    AutoShutdown, ChildSpec, ChildType, Modules, RestartType, Shutdown,
 };
 use erly_symbols::{Atom, Pid as ErlPid};
 use tokio::runtime::Handle;
@@ -61,8 +61,7 @@ const DEFAULT_WORKER_SHUTDOWN_MS: u64 = 5000;
 /// / [`SupervisorSpec::start`], before anything is spawned.
 ///
 /// The significant-child and duplicate-id variants mirror OTP's child-spec
-/// validation. The `SimpleOneForOneNotYetSupported` variant identifies a
-/// currently unsupported DREAM capability.
+/// validation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpecError {
     /// Two children in one supervisor share an id. OTP requires unique child
@@ -85,9 +84,6 @@ pub enum SpecError {
         /// The offending child id.
         id: Atom,
     },
-    /// A `simple_one_for_one` tree. Rust supervision does not yet expose its
-    /// dynamic-child operations.
-    SimpleOneForOneNotYetSupported,
     /// The validated tree could not start. `reason` contains the runtime's
     /// start-failure detail.
     StartFailed {
@@ -112,12 +108,6 @@ impl std::fmt::Display for SpecError {
                 "child `{}` is significant and permanent (a permanent child is always restarted)",
                 id.as_str()
             ),
-            SpecError::SimpleOneForOneNotYetSupported => {
-                write!(
-                    f,
-                    "simple_one_for_one dynamic children are not yet supported"
-                )
-            }
             SpecError::StartFailed { reason } => {
                 write!(f, "supervisor tree failed to start: {reason}")
             }
@@ -280,21 +270,25 @@ impl Child {
 #[derive(Clone)]
 pub struct SupervisorSpec {
     name: Option<Atom>,
-    strategy: RestartStrategy,
     max_restarts: u32,
     max_seconds: u64,
     auto_shutdown: AutoShutdown,
     children: Vec<Child>,
 }
 
+impl Default for SupervisorSpec {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SupervisorSpec {
-    /// A new tree with `strategy` and OTP's `?default_flags`
+    /// A new `one_for_one` tree with OTP's `?default_flags`
     /// (`supervisor.erl:442-446`): intensity 1 / period 5 /
     /// `auto_shutdown => never`, no registered name.
-    pub fn new(strategy: RestartStrategy) -> Self {
+    pub fn new() -> Self {
         Self {
             name: None,
-            strategy,
             max_restarts: DEFAULT_MAX_RESTARTS,
             max_seconds: DEFAULT_MAX_SECONDS,
             auto_shutdown: AutoShutdown::Never,
@@ -339,11 +333,6 @@ impl SupervisorSpec {
         self.name.as_ref()
     }
 
-    /// The restart strategy.
-    pub fn strategy(&self) -> RestartStrategy {
-        self.strategy
-    }
-
     /// The restart-intensity bounds `(max_restarts, max_seconds)`.
     pub fn intensity_bounds(&self) -> (u32, u64) {
         (self.max_restarts, self.max_seconds)
@@ -358,15 +347,9 @@ impl SupervisorSpec {
     /// it. [`start`](Self::start) performs the same validation first. Recurses
     /// into nested supervisors, so a bad grandchild fails the whole tree.
     ///
-    /// Rejects `simple_one_for_one` (not yet supported), duplicate child ids,
-    /// and the two `significant` bad-combinations
+    /// Rejects duplicate child ids and the two `significant` bad-combinations
     /// (`supervisor.erl:2207-2210`).
     pub fn validate(&self) -> Result<(), SpecError> {
-        // OTP allows simple_one_for_one, but native supervision has no
-        // dynamic-child path yet, so a tree that names it cannot be lowered.
-        if self.strategy == RestartStrategy::SimpleOneForOne {
-            return Err(SpecError::SimpleOneForOneNotYetSupported);
-        }
         let mut seen: HashSet<&Atom> = HashSet::new();
         for child in &self.children {
             if !seen.insert(&child.spec.id) {
@@ -401,8 +384,8 @@ impl SupervisorSpec {
     ///
     /// # Errors
     ///
-    /// Returns [`SpecError`] for invalid child specifications, unsupported
-    /// child kinds, or a runtime start failure.
+    /// Returns [`SpecError`] for invalid child specifications or a runtime
+    /// start failure.
     ///
     /// `runtime` is bound into every native child factory and nested subtree
     /// here (the tree definition is runtime-agnostic until this point). As with
@@ -423,7 +406,6 @@ impl SupervisorSpec {
         spawn_supervisor(
             sched,
             self.name.clone(),
-            self.strategy,
             self.max_restarts,
             self.max_seconds,
             self.auto_shutdown,
@@ -478,7 +460,6 @@ fn nested_factory(
         spawn_supervisor(
             sched,
             spec.name.clone(),
-            spec.strategy,
             spec.max_restarts,
             spec.max_seconds,
             spec.auto_shutdown,

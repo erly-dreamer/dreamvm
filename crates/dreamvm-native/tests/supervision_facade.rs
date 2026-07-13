@@ -57,7 +57,7 @@ fn a_minimal_native_application_restarts_a_process_spec_child() {
 
     let _supervisor: ProcessHandle = node
         .spawn_supervisor(
-            SupervisorSpec::new(RestartStrategy::OneForOne)
+            SupervisorSpec::new()
                 .named(atom("doubler_sup"))
                 .intensity(5, 60)
                 .child(child),
@@ -131,7 +131,7 @@ fn async_and_fiber_process_specs_are_restartable_children() {
 
     let _supervisor = node
         .spawn_supervisor(
-            SupervisorSpec::new(RestartStrategy::OneForOne)
+            SupervisorSpec::new()
                 .intensity(5, 60)
                 .children([async_child, fiber_child]),
         )

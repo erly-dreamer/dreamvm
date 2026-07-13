@@ -173,9 +173,7 @@ pub use gen_supervisor_host::{
     ChildFactory, StartedChild, SupervisedChildSpec, SupervisedSupervisor, spawn_supervisor,
 };
 // Rust supervision builders plus the shared OTP child-spec vocabulary.
-pub use erly_supervisor_host_core::{
-    AutoShutdown, ChildType, Modules, RestartStrategy, RestartType, Shutdown,
-};
+pub use erly_supervisor_host_core::{AutoShutdown, ChildType, Modules, RestartType, Shutdown};
 pub use supervisor_spec::{Child, SpecError, SupervisorSpec};
 // The local global_name_server registry host.
 #[cfg(feature = "beam")]

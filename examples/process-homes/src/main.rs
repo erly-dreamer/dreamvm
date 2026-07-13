@@ -151,7 +151,7 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
     })
     .restart(RestartType::Transient);
     let _supervisor = node.spawn_supervisor(
-        SupervisorSpec::new(RestartStrategy::OneForOne)
+        SupervisorSpec::new()
             .named(atom("job_supervisor"))
             .intensity(5, 60)
             .child(worker_child),

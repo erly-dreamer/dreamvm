@@ -43,13 +43,13 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_native:get_state/1` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_native:get_state/2` | `experimental` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface -- `dreamvm-native` (156 items, 12 modules)
+## The Rust SDK surface -- `dreamvm-native` (154 items, 12 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
 macro plumbing is not part of this inventory.
 
-`use dreamvm_native::prelude::*` names the 122 items from
+`use dreamvm_native::prelude::*` names the 121 items from
 non-internal modules below. Internal modules remain available through
 explicit imports. The inventory check requires the prelude and the union of
 non-internal modules to match.
@@ -137,7 +137,7 @@ non-internal modules to match.
 | `RuntimeProfile` | `dreamvm-host-runtime` |
 | `ShutdownOutcome` | `dreamvm-host-runtime` |
 
-### `dreamvm_native::process` -- tier `experimental` (53 items)
+### `dreamvm_native::process` -- tier `experimental` (52 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -177,7 +177,6 @@ non-internal modules to match.
 | `RecvTimeout` | `dreamvm-host-runtime` |
 | `Ref` | `erly-symbols` |
 | `ResolveError` | `dreamvm-host-runtime` |
-| `RestartStrategy` | `dreamvm-host-runtime` |
 | `RestartType` | `dreamvm-host-runtime` |
 | `SendError` | `dreamvm-host-runtime` |
 | `Shutdown` | `dreamvm-host-runtime` |
@@ -195,7 +194,7 @@ non-internal modules to match.
 | `register_native_fiber` | `dreamvm-host-runtime` |
 | `register_native_typed_gen_server` | `dreamvm-host-runtime` |
 
-### `dreamvm_native::host` -- tier `internal` (34 items)
+### `dreamvm_native::host` -- tier `internal` (33 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -215,7 +214,6 @@ non-internal modules to match.
 | `HibernateAfter` | `dreamvm-host-runtime` |
 | `InfoReply` | `erly-genserver-core` |
 | `Modules` | `dreamvm-host-runtime` |
-| `RestartStrategy` | `dreamvm-host-runtime` |
 | `RestartType` | `dreamvm-host-runtime` |
 | `Scheduler` | `dreamvm-sched` |
 | `Shutdown` | `dreamvm-host-runtime` |

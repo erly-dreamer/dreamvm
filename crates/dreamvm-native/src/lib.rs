@@ -331,10 +331,10 @@ pub mod process {
     //! Build a [`SupervisorSpec`] and start it with
     //! [`Node::spawn_supervisor`]. [`Child::process`] accepts a factory that
     //! returns a fresh `ProcessSpec` for every restart; this is required because
-    //! each spec owns an `FnOnce` body. Restart strategy, restart type, shutdown
-    //! policy, intensity, and nested supervisors use the ordinary OTP
-    //! supervisor vocabulary. No OTP code path is required for a Rust-only
-    //! tree.
+    //! each spec owns an `FnOnce` body. Rust-authored trees currently use
+    //! `one_for_one`; restart type, shutdown policy, intensity, and nested
+    //! supervisors use the ordinary OTP vocabulary. No OTP code path is
+    //! required for a Rust-only tree.
     //!
     //! ## Typed callbacks
     //!
@@ -365,9 +365,9 @@ pub mod process {
         AsyncCtx, AutoShutdown, CallError, Child, ChildType, EvalDispatchError, ExitReason,
         ExitReasonExt, HandleCall, IntoNodeDest, Modules, NoMessage, Node, NodeDest, NodeDestError,
         ProcessEffectError, ProcessHandle, ProcessMonitor, ProcessSpec, RecvTimeout, ResolveError,
-        RestartStrategy, RestartType, SendError, Shutdown, SpawnError, SpawnProcessError,
-        SpecError, SupervisorSpec, ThreadCtx, TypedAction, TypedCallReply, TypedDeferredReply,
-        TypedGenServer, TypedHibernate, calls,
+        RestartType, SendError, Shutdown, SpawnError, SpawnProcessError, SpecError, SupervisorSpec,
+        ThreadCtx, TypedAction, TypedCallReply, TypedDeferredReply, TypedGenServer, TypedHibernate,
+        calls,
     };
     #[cfg(feature = "beam")]
     pub use dreamvm_host_runtime::{CompileError, EvalError, NativeFiber, register_native_fiber};
@@ -393,9 +393,9 @@ pub mod host {
     pub use dreamvm_host_runtime::register_native_gen_server;
     pub use dreamvm_host_runtime::{
         AutoShutdown, Child, ChildFactory, ChildType, Hibernate, HibernateAfter, Modules,
-        RestartStrategy, RestartType, Shutdown, SpecError, SupervisedChildSpec, SupervisorSpec,
-        spawn_gen_server, spawn_hibernating_gen_server, spawn_hibernating_typed_gen_server,
-        spawn_supervisor, spawn_typed_gen_server,
+        RestartType, Shutdown, SpecError, SupervisedChildSpec, SupervisorSpec, spawn_gen_server,
+        spawn_hibernating_gen_server, spawn_hibernating_typed_gen_server, spawn_supervisor,
+        spawn_typed_gen_server,
     };
     pub use dreamvm_sched::{ChildSpawnError, Scheduler};
     pub use erly_genserver_core::{
@@ -549,9 +549,9 @@ pub mod prelude {
         EvalDispatchError, ExitReason, ExitReasonExt, Fiber, FiberCallError, FiberRecvTimeout,
         FiberUnroutableDest, HandleCall, HibernateAfter, IntoNodeDest, Modules, NoMessage, Node,
         NodeDest, NodeDestError, NodeName, Pid, Port, ProcessHandle, ProcessSpec, RecvTimeout, Ref,
-        ResolveError, RestartStrategy, RestartType, SendError, Shutdown, SpawnError,
-        SpawnProcessError, SpecError, SupervisorSpec, ThreadCtx, TypedAction, TypedCallReply,
-        TypedDeferredReply, TypedGenServer, TypedHibernate, calls,
+        ResolveError, RestartType, SendError, Shutdown, SpawnError, SpawnProcessError, SpecError,
+        SupervisorSpec, ThreadCtx, TypedAction, TypedCallReply, TypedDeferredReply, TypedGenServer,
+        TypedHibernate, calls,
     };
     #[cfg(feature = "beam")]
     pub use crate::process::{

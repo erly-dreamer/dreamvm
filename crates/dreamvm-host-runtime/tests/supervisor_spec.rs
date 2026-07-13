@@ -10,8 +10,7 @@ use dreamvm_atom_table::AtomTable;
 #[cfg(feature = "beam")]
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
-    AutoShutdown, Child, ChildType, Modules, RestartStrategy, RestartType, Shutdown, SpecError,
-    SupervisorSpec,
+    AutoShutdown, Child, ChildType, Modules, RestartType, Shutdown, SpecError, SupervisorSpec,
 };
 use dreamvm_process::{ExitReason, RegName};
 use dreamvm_sched::Scheduler;
@@ -118,14 +117,14 @@ fn mixed_tree_starts_native_and_nested_children_and_restarts_both() {
 
     // A one_for_one top supervisor owns a native gen_server and a nested
     // supervisor whose child is another gen_server.
-    let subtree = SupervisorSpec::new(RestartStrategy::OneForOne)
+    let subtree = SupervisorSpec::new()
         .named(atom("subtree"))
         .child(Child::gen_server::<Worker>(
             atom("sub_worker"),
             EtfTerm::Nil,
         ));
 
-    let spec = SupervisorSpec::new(RestartStrategy::OneForOne)
+    let spec = SupervisorSpec::new()
         .named(atom("top_sup"))
         .intensity(5, 60)
         .child(Child::gen_server::<Worker>(
@@ -217,7 +216,7 @@ fn child_and_tree_knobs_map_to_otp_values() {
     assert!(!s.significant);
 
     // A nested supervisor child defaults to a supervisor with infinity shutdown.
-    let default_sup = Child::supervisor(atom("s"), SupervisorSpec::new(RestartStrategy::OneForOne));
+    let default_sup = Child::supervisor(atom("s"), SupervisorSpec::new());
     let s = default_sup.spec();
     assert_eq!(s.child_type, ChildType::Supervisor);
     assert_eq!(s.shutdown, Shutdown::Infinity);
@@ -254,20 +253,18 @@ fn child_and_tree_knobs_map_to_otp_values() {
         assert_eq!(c.spec().shutdown, sd);
     }
 
-    // Tree-level defaults: one_for_one is what we asked for; intensity 1-in-5;
-    // auto_shutdown never (OTP ?default_flags).
-    let default_tree = SupervisorSpec::new(RestartStrategy::OneForOne);
-    assert_eq!(default_tree.strategy(), RestartStrategy::OneForOne);
+    // Tree-level defaults: one_for_one, intensity 1-in-5, and auto_shutdown
+    // never (OTP ?default_flags).
+    let default_tree = SupervisorSpec::new();
     assert_eq!(default_tree.intensity_bounds(), (1, 5));
     assert_eq!(default_tree.auto_shutdown_policy(), AutoShutdown::Never);
     assert!(default_tree.name().is_none());
 
     // Tree-level overrides.
-    let tuned_tree = SupervisorSpec::new(RestartStrategy::RestForOne)
+    let tuned_tree = SupervisorSpec::new()
         .named(atom("sup"))
         .intensity(7, 11)
         .auto_shutdown(AutoShutdown::AllSignificant);
-    assert_eq!(tuned_tree.strategy(), RestartStrategy::RestForOne);
     assert_eq!(tuned_tree.intensity_bounds(), (7, 11));
     assert_eq!(
         tuned_tree.auto_shutdown_policy(),
@@ -282,7 +279,7 @@ fn child_and_tree_knobs_map_to_otp_values() {
 fn significant_child_requires_auto_shutdown() {
     // OTP supervisor.erl:2207-2208: a significant child under auto_shutdown
     // `never` is rejected.
-    let err = SupervisorSpec::new(RestartStrategy::OneForOne)
+    let err = SupervisorSpec::new()
         .child(
             Child::gen_server::<Worker>(atom("w"), EtfTerm::Nil)
                 .restart(RestartType::Transient)
@@ -300,7 +297,7 @@ fn significant_child_requires_auto_shutdown() {
 fn significant_child_cannot_be_permanent() {
     // OTP supervisor.erl:2209-2210: a significant child that is permanent is
     // rejected (checked only once auto_shutdown != never, matching OTP order).
-    let err = SupervisorSpec::new(RestartStrategy::OneForOne)
+    let err = SupervisorSpec::new()
         .auto_shutdown(AutoShutdown::AnySignificant)
         .child(
             Child::gen_server::<Worker>(atom("w"), EtfTerm::Nil)
@@ -318,7 +315,7 @@ fn significant_child_cannot_be_permanent() {
 #[test]
 fn significant_transient_child_with_auto_shutdown_is_accepted() {
     // The valid significant shape: transient + auto_shutdown != never.
-    SupervisorSpec::new(RestartStrategy::OneForOne)
+    SupervisorSpec::new()
         .auto_shutdown(AutoShutdown::AnySignificant)
         .child(
             Child::gen_server::<Worker>(atom("w"), EtfTerm::Nil)
@@ -331,7 +328,7 @@ fn significant_transient_child_with_auto_shutdown_is_accepted() {
 
 #[test]
 fn duplicate_child_ids_are_rejected() {
-    let err = SupervisorSpec::new(RestartStrategy::OneForOne)
+    let err = SupervisorSpec::new()
         .child(Child::gen_server::<Worker>(atom("dup"), EtfTerm::Nil))
         .child(Child::gen_server::<Worker>(atom("dup"), EtfTerm::Nil))
         .validate()
@@ -340,22 +337,14 @@ fn duplicate_child_ids_are_rejected() {
 }
 
 #[test]
-fn simple_one_for_one_is_not_yet_supported() {
-    let err = SupervisorSpec::new(RestartStrategy::SimpleOneForOne)
-        .validate()
-        .expect_err("simple_one_for_one must be rejected");
-    assert_eq!(err, SpecError::SimpleOneForOneNotYetSupported);
-}
-
-#[test]
 fn nested_bad_combination_fails_the_whole_tree() {
     // A bad grandchild fails the parent's validate (recursion).
-    let bad_sub = SupervisorSpec::new(RestartStrategy::OneForOne).child(
+    let bad_sub = SupervisorSpec::new().child(
         Child::gen_server::<Worker>(atom("g"), EtfTerm::Nil)
             .restart(RestartType::Transient)
             .significant(true),
     );
-    let err = SupervisorSpec::new(RestartStrategy::OneForOne)
+    let err = SupervisorSpec::new()
         .child(Child::supervisor(atom("sub"), bad_sub))
         .validate()
         .expect_err("a bad nested child must fail the whole tree");
@@ -371,12 +360,22 @@ fn start_rejects_an_invalid_tree_without_spawning() {
     // rather than spawning a half-built supervisor.
     let rt = runtime();
     let mut sched = scheduler();
-    let err = SupervisorSpec::new(RestartStrategy::SimpleOneForOne)
+    let err = SupervisorSpec::new()
+        .child(
+            Child::gen_server::<Worker>(atom("never_started"), EtfTerm::Nil)
+                .restart(RestartType::Transient)
+                .significant(true),
+        )
         .start(&mut sched, rt.handle())
         .expect_err("start must reject an invalid tree");
-    assert_eq!(err, SpecError::SimpleOneForOneNotYetSupported);
+    assert_eq!(
+        err,
+        SpecError::SignificantRequiresAutoShutdown {
+            id: atom("never_started")
+        }
+    );
     assert!(
-        whereis(&sched, "top_sup").is_none(),
+        whereis(&sched, "never_started").is_none(),
         "nothing was spawned for the rejected tree"
     );
     drop(rt);

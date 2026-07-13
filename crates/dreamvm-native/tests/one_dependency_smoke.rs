@@ -183,7 +183,6 @@ mod raw_surface {
     type NamesGenCallEnvelope = GenCallEnvelope;
     type NamesScheduler = Scheduler;
     type NamesChildSpec = ChildSpec;
-    type NamesRestartStrategy = RestartStrategy;
     type NamesRestartType = RestartType;
     type NamesShutdown = Shutdown;
     type NamesChildType = ChildType;

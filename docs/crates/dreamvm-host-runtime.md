@@ -147,9 +147,10 @@ in with `TypedHibernate` and
 
 `SupervisorSpec` and `Child` provide Rust authoring over
 `erly-supervisor-host-core`. They apply OTP defaults, validate the tree, and
-support native services, process-home factories, and nested Rust supervisors.
-`Child::process` invokes its factory for the initial child and every restart so
-each instance receives a fresh `ProcessSpec` and `FnOnce` body.
+support `one_for_one` trees containing native services, process-home factories,
+and nested Rust supervisors. `Child::process` invokes its factory for the
+initial child and every restart so each instance receives a fresh `ProcessSpec`
+and `FnOnce` body.
 
 Rust-authored trees accept Rust children only. BEAM `{M, F, A}` child starts
 belong in an Erlang or Elixir supervisor, which owns the OTP `start_link`
@@ -280,8 +281,9 @@ runtime remains the embedder's responsibility.
 - Typed gen_servers do not expose deferred replies. Applications needing
   `CallReply::Defer` must use the raw gen_server API. A foreign typed call that
   returns `Continue` remains unanswered.
-- Rust-authored supervisors reject `simple_one_for_one` and do not author BEAM
-  `{M, F, A}` child starts.
+- Rust-authored supervisors use `one_for_one` fixed trees. Other restart
+  strategies, dynamic child operations, and `{M, F, A}` child starts remain
+  BEAM-side.
 - The BEAM scheduler still duplicates common process ownership and driving
   instead of delegating to `ProcessKernel`; the capability-boundary design
   tracks this drift risk.
@@ -330,7 +332,8 @@ The integration tests are grouped by responsibility:
   `process_handle_isolation.rs`;
 - services and supervision: `gen_server_roundtrip.rs`,
   `typed_gen_server_roundtrip.rs`, `gen_server_hibernate.rs`,
-  `gen_supervisor_restart.rs`, and `supervisor_spec.rs`;
+  `gen_supervisor_restart.rs`, `supervisor_spec.rs`, and
+  `supervisor_spec_ui.rs`;
 - process homes: `process_tier_sync.rs`, `process_tier_async.rs`,
   `process_tier_thread.rs`, `process_spec_ui.rs`, and
   `native_receive_trace.rs`;

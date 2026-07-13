@@ -80,7 +80,7 @@ fn run() -> Result<RunReport, Box<dyn std::error::Error>> {
     .restart(RestartType::Transient);
 
     let _supervisor = node.spawn_supervisor(
-        SupervisorSpec::new(RestartStrategy::OneForOne)
+        SupervisorSpec::new()
             .named(atom("job_supervisor"))
             .intensity(3, 60)
             .child(worker),

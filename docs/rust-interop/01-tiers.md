@@ -260,7 +260,7 @@ let child = Child::process(worker_id, move || {
 .restart(RestartType::Transient);
 
 let supervisor = node.spawn_supervisor(
-    SupervisorSpec::new(RestartStrategy::OneForOne).child(child),
+    SupervisorSpec::new().child(child),
 )?;
 ```
 
