@@ -26,6 +26,9 @@ dreamvm-fiber = { path = "../dreamvm-fiber" }
 # (L7, downward). The SDK re-exports them so a factory closure can be spelled;
 # VM construction stays the embedder's (dreamvm-test / the C3 Node handle).
 dreamvm-sched = { path = "../dreamvm-sched" }
+# Link-time metadata for unchanged NIF wrapper packages. The public facade
+# exposes only the declaration macro; lookup and load policy stay in the VM.
+dreamvm-code-server = { path = "../dreamvm-code-server" }
 # The erly cores the C1 host API's signatures speak (external to the layer map).
 # The GenServer behaviour trait + reply enums + timeout leg.
 erly-genserver-core = { workspace = true }

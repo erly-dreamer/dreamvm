@@ -81,6 +81,8 @@ pub mod code_path;
 pub mod embedded;
 pub mod ez_archive;
 pub mod nif_interception;
+#[doc(hidden)]
+pub use inventory;
 pub mod purger;
 pub mod registry;
 pub mod runtime_bundle;

@@ -1382,6 +1382,7 @@ dependencies = [
  "erly-config",
  "erly-etf",
  "erly-symbols",
+ "inventory",
  "sha2",
  "thiserror",
  "tokio",
@@ -1863,6 +1864,7 @@ version = "0.6.0"
 dependencies = [
  "dreamvm-bif-macro",
  "dreamvm-bif-traits",
+ "dreamvm-code-server",
  "dreamvm-error",
  "dreamvm-host-runtime",
  "dreamvm-messaging",

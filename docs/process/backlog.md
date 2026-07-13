@@ -201,9 +201,6 @@ Current quality-of-life candidates:
   setup, distribution polling and queue drains, reconnects, and shutdown behind
   host-runtime before adding named distributed `DreamConfig` or an in-process
   local-cluster facade.
-- **Extensible Tier-0 interception metadata.** Let an assembled native crate
-  declare its `load_nif/2` interception and provenance without editing
-  `dreamvm-code-server`; preserve collision and version-drift checks at load.
 - **Environment fidelity and policy.** Decide whether Unix VM environments need
   byte-faithful `OsString` storage, and expose the embedding API's empty or
   explicit environment policy through the stock CLI.

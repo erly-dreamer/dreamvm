@@ -414,6 +414,7 @@ pub struct CodeServer {
 impl CodeServer {
     /// Create an empty code server.
     pub fn new() -> Self {
+        crate::nif_interception::validate().expect("invalid link-time NIF interception registry");
         Self {
             modules: HashMap::new(),
             sticky_modules: HashSet::new(),

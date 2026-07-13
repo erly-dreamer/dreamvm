@@ -76,18 +76,13 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
   requirement. The failure-rollback semantics (restoring the previous version on
   `Fail`, leaving the module `undef` on a fresh-load `Fail`) are implemented and
   tested at v0.3.
-- Tier-0 NIF-package interception registry (`nif_interception`): the static
-  data (ADR 0025 decision 4, v0.8 E2) that says which NIF-backed packages
-  DREAM substitutes native Rust kernels for at load. One `NifInterception`
-  per package carries the intercepted module name(s), the `.so` basename
-  `erlang:load_nif/2` fakes, the `FakeLoad` response (already-loaded /
-  reload arm), the native crate, and a `verified_against` version range. The
-  `load_nif` intercept in `dreamvm-interp` reads it (`by_basename`);
-  `load_module` announces the collision loudly once, records it for the E3
-  `dreamvm:native_info` read seam (`observed_nif_interceptions`), and warns
-  (never fails) when the loaded module's `-vsn` falls outside
-  `verified_against`. This is formalization of the shipped v0.7 set as data,
-  not a change to which packages are intercepted.
+- NIF-package interception metadata (`nif_interception`): DREAM's built-ins and
+  declarations submitted by linked native crates share one lookup. Each entry
+  names the package, wrapper modules, library basename, load response, native
+  crate, and verified version range. `load_nif/2` reads it by basename;
+  `load_module` logs and records the package for `dreamvm:native_info`, then
+  warns if a comparable wrapper version is outside the declared range.
+  Duplicate packages, modules, and basenames fail when `CodeServer` starts.
 - Boot-script interpreter: reads OTP `.boot` files to seed the initial module
   set. The ETF decode + closed-set instruction grammar is **consumed from
   `erly-boot-script`** (ADR 0010); `boot.rs` is the DREAM-side projection +

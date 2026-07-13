@@ -15,6 +15,7 @@ dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-nif = { path = "../dreamvm-nif" }
 dreamvm-host-runtime = { path = "../dreamvm-host-runtime" }
 dreamvm-messaging = { path = "../dreamvm-messaging" }
+dreamvm-code-server = { path = "../dreamvm-code-server" }
 erly-etf = { workspace = true }
 erly-symbols = { workspace = true }
 inventory = { workspace = true }

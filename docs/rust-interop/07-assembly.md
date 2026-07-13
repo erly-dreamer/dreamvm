@@ -238,20 +238,38 @@ the crates and prepacked runtime assets will replace this relative source
 dependency with the exact registry version without changing the generated
 application shape.
 
-## NIF-package interception (the same-package trick)
+## Keep an existing NIF wrapper
 
-A hex package that ships a C/Rust `.so` for stock BEAM can run on DREAM
-with ZERO package changes: the interception registry fake-oks the
-`load_nif` for declared `.so` basenames and routes the stub MFAs to
-compiled-in Rust kernels at dispatch. v0.8 formalizes what v0.7 shipped
-hand-wired: interception becomes REGISTRY DATA (package name, basenames,
-MFA->kernel table, `verified_against` range) declared by the native
-crate; collisions are boot-time errors; precedence stays baked at
-table-construction (never per-call -- the law from ADR 0025).
+A package can use the same Erlang or Elixir wrapper on DREAM and stock BEAM.
+The native crate declares the wrapper module and library basename through the
+SDK:
 
-This is the ecosystem-adoption wedge: the SAME hex package runs its
-`.so` on C BEAM and its Rust kernels on DREAM, and the Elixir wrapper
-never knows.
+```rust
+use dreamvm_native::prelude::*;
+
+register_nif_interception! {
+    package: "fast_hash",
+    modules: ["Elixir.FastHash.Native"],
+    library: "fast_hash_nif",
+    load: already_loaded,
+    verified: {
+        min: "1.4.0",
+        max: "1.4.0",
+        provenance: "hex fast_hash 1.4.0",
+    },
+}
+```
+
+On stock BEAM, `load_nif/2` loads the package's shared library. In an assembled
+DREAM binary, the declaration keeps the unchanged wrapper loaded and its native
+functions dispatch to the Rust implementations linked into the binary. Package,
+wrapper-module, and library-basename collisions fail when the VM starts. The
+loaded wrapper's version is still checked against the declared range and warns
+when it has drifted.
+
+The declaration is metadata only. Register the package's functions through the
+normal native function surface as well. Tokenboard's `ex_tokenize` package is
+the end-to-end example.
 
 ## `dreamvm-test`: the out-of-tree test facade
 

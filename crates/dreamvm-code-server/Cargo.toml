@@ -24,6 +24,7 @@ erly-app-resource = { workspace = true }
 thiserror = { workspace = true }
 sha2 = { workspace = true }
 tracing = { workspace = true }
+inventory = { workspace = true }
 # Async file I/O for non-blocking module loading (G3 Item 1).
 # tokio is an allowed dep at layer 7 per ADR 0002 (the sans-io discipline
 # applies only to foundation/IR tiers at layers 4-6; runtime tier is exempt).

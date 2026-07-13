@@ -1,29 +1,27 @@
-//! `dreamvm-tokenboard`: the Rust natives behind the Tokenboard acceptance
-//! demo's ported NIF package, `ex_tokenize` (v0.8 E5, elements 1 + 3).
+//! Rust implementations for the Tokenboard example's `ex_tokenize` package.
 //!
 //! ## What this crate is
 //!
-//! `ex_tokenize` is a *pretend hex package*: an Elixir wrapper module whose
-//! source is byte-identical to what would run on stock BEAM (an `@on_load`
-//! that calls `:erlang.load_nif/2`, and function bodies that are nothing but
+//! `ex_tokenize` has the ordinary shape of a Hex package: an Elixir wrapper
+//! module that can also run on stock BEAM (an `@on_load` that calls
+//! `:erlang.load_nif/2`, and function bodies that are nothing but
 //! `:erlang.nif_error/1` stubs), plus a Rust half that supplies the real
 //! implementations. On stock BEAM the Rust half is a `.so`; on DREAM it is
 //! this crate, compiled into a native assembly binary (ADR 0025: no dynamic
 //! loading). The stock `dreamvm` CLI does not carry demo code.
 //!
-//! That the Elixir side does not change IS the wedge the acceptance test
-//! exists to prove. The wrapper lives at
+//! The wrapper does not need a DREAM-specific branch. It lives at
 //! `acceptance/phoenix_app/lib/ex_tokenize.ex`.
 //!
 //! ## How the interception works (two independent halves)
 //!
 //! 1. **The `load_nif/2` fake-ok.** `ex_tokenize`'s `@on_load` calls
 //!    `:erlang.load_nif(".../ex_tokenize", 0)`. DREAM has no `.so` to load, so
-//!    the interpreter answers `ok` for any `.so` basename registered in
-//!    `dreamvm_code_server::nif_interception::NIF_INTERCEPTIONS`. Without that
-//!    entry the `@on_load` returns `{error, {load, not_supported}}` and the
-//!    module is rolled back (undef) -- exactly as C BEAM would treat a failed
-//!    on_load. The `ex_tokenize` entry is registered there.
+//!    the [`dreamvm_code_server::register_nif_interception`] declaration below
+//!    tells the interpreter to answer `ok` for this library. Without it, `@on_load`
+//!    returns `{error, {load, not_supported}}` and the module is rolled back
+//!    (`undef`) -- exactly as C BEAM would treat a failed
+//!    on_load.
 //!
 //! 2. **The MFA dispatch.** Every function below registers as a `#[bif]` under
 //!    the module name `Elixir.ExTokenize`. The loader resolves a cross-module
@@ -36,25 +34,24 @@
 //! Tokenizing a multi-megabyte document is unbounded CPU work: run it on a
 //! scheduler thread and every other BEAM process on that scheduler stalls.
 //! `schedule = "dirty_cpu"` moves the body onto the blocking pool behind a
-//! cancellable trap, which is what makes the demo's third element observable:
+//! cancellable trap, making the work observable:
 //! `dreamvm:blocking_pool_info/0` reports the in-flight count while the job
 //! runs, and killing the calling process mid-flight frees the pool thread.
 //!
-//! Cancellation is **cooperative, not magic** (`dreamvm-resources`'s
-//! `cancel` module says so, and the demo says so out loud). Killing the caller
-//! drops the trap future, which drops the `CancelOnDrop` guard, which flips the
+//! Cancellation is cooperative. Killing the caller drops the trap future,
+//! which drops the `CancelOnDrop` guard and flips the
 //! token. A closure that never looks at its token still runs to completion. So
-//! both heavy bodies check `token.is_cancelled()` at a **chunk boundary** every
+//! both heavy bodies check `token.is_cancelled()` at a chunk boundary every
 //! [`CANCEL_CHECK_BYTES`] bytes of input consumed. That is the entire contract.
 //!
-//! ## The version rule (what Stage 3's crate upgrade will change)
+//! ## Versioned behavior
 //!
 //! `ex_tokenize` **1.2** splits tokens on ASCII whitespace and nothing else.
-//! Stage 3 rolls the crate to **1.3**, which additionally splits `camelCase`
-//! boundaries -- so `"parseHTTPResponse"` tokenizes to one token under 1.2 and
+//! Version **1.3** additionally splits `camelCase` boundaries, so
+//! `"parseHTTPResponse"` tokenizes to one token under 1.2 and
 //! three under 1.3. The rule is deliberately visible in the dashboard's own
 //! output, so the mixed-version window during a rolling restart is something
-//! the demo SHOWS rather than asserts in a log. [`version`] reports which rule
+//! the demo displays rather than hiding in a log. [`version`] reports which rule
 //! a node is carrying.
 
 use dreamvm_bif_macro::bif;
@@ -62,6 +59,18 @@ use dreamvm_error::Exception;
 use dreamvm_nif::Bytes;
 use dreamvm_resources::cancel::CancelToken;
 use dreamvm_term::Term;
+
+dreamvm_code_server::register_nif_interception! {
+    package: "ex_tokenize",
+    modules: ["Elixir.ExTokenize"],
+    library: "ex_tokenize",
+    load: already_loaded,
+    verified: {
+        min: "1.2.0",
+        max: "1.2.0",
+        provenance: "demo ex_tokenize 1.2.0",
+    },
+}
 
 pub mod config_cache;
 pub mod dispatch;

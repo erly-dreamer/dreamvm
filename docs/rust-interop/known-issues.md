@@ -43,17 +43,6 @@ Evidence: `dreamvm-tokenboard::config_cache` demonstrates the boundary and
 in-scheduler native receive context in the
 [interop backlog](../process/backlog.md#1-the-interop-buildout).
 
-### Tier-0 NIF interception is first-party static data
-
-`dreamvm-code-server::nif_interception::NIF_INTERCEPTIONS` is a fixed slice.
-Third-party native crates cannot declare the `load_nif/2` interception needed
-by their wrapper module; adding one requires editing the VM and its exact-set
-test. Native MFA registration itself is independent and remains inventory
-based.
-
-Owner: code-server and assembly metadata; tracked in the
-[interop backlog](../process/backlog.md#1-the-interop-buildout).
-
 ### Embedded distribution has no reusable driver
 
 `DreamConfig` starts local VMs. Node naming, EPMD, listeners, distribution

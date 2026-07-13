@@ -44,7 +44,7 @@ additive). Erlang-visible names are `dreamvm*` by the naming law.
 | `dreamvm:spawn_native/3` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_dist:connect_node/1` | `internal` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface -- `dreamvm-native` (137 items, 10 modules)
+## The Rust SDK surface -- `dreamvm-native` (138 items, 11 modules)
 
 `dreamvm-native` assembles its author surface from re-exports, so the
 crate an item comes FROM is the subsystem that owns it. Doc-hidden
@@ -52,9 +52,15 @@ macro plumbing is not part of this inventory.
 
 **The prelude is exactly the union of the non-internal modules -- a checked
 law, not a convention.** `use dreamvm_native::prelude::*` names the
-103 ordinary author items below. Internal modules remain available
+104 ordinary author items below. Internal modules remain available
 through explicit imports. `cargo xtask surface-inventory` fails if either set
 drifts.
+
+### `dreamvm_native::interception` -- tier `experimental` (1 items)
+
+| Item | Owning subsystem |
+| --- | --- |
+| `register_nif_interception` | `crate` |
 
 ### `dreamvm_native::codec` -- tier `candidate` (13 items)
 

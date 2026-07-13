@@ -1,39 +1,32 @@
-//! Tier-0 NIF-package interception, as registry data.
+//! Metadata for NIF packages implemented inside DREAM.
 //!
 //! A hex/OTP package that ships a C/Rust `.so` for stock BEAM runs on DREAM
-//! with zero package changes: DREAM supplies native Rust kernels for the
+//! without changing its wrapper: DREAM supplies native Rust functions for the
 //! package's functions, so the `.so` never needs to load. Two things have to
 //! happen for the wrapper module to commit cleanly and then dispatch to those
 //! kernels:
 //!
-//! 1. `erlang:load_nif/2` for the package's `.so` basename is faked as
-//!    "already loaded" (or the module's own reload arm) instead of the honest
+//! 1. `erlang:load_nif/2` for the package's `.so` basename reports
+//!    "already loaded" (or the module's own reload arm) instead of
 //!    `{error, {load, not_supported}}`, so the wrapper's `-on_load` hook does
 //!    not roll the module back. The MFA bodies are then served natively at the
 //!    dispatch level (the `nif_start` -> `NifStartBifIntercept` IR rewrite and
 //!    the module-scoped dispatch gates).
-//! 2. The interception is announced loudly at load and its provenance is
-//!    introspectable.
+//! 2. The code server logs the interception when the wrapper loads, checks the
+//!    wrapper version against the declared range, and exposes the package to
+//!    native introspection.
 //!
-//! v0.7 shipped (1) as a hand-wired `matches!` arm in the `load_nif` intercept
-//! (`dreamvm-interp`). This module is the v0.8 E2 formalization: the same set
-//! becomes static REGISTRY DATA, so the `load_nif` decision, the boot-time
-//! collision announcement, the `verified_against` provenance, and a
-//! version-drift signal all read one source of truth. ADR 0025 decision 4
-//! ("interception is registry data, collisions are a load-time signal, dispatch
-//! precedence is baked at table construction, never per call").
-//!
-//! This does NOT change which packages are intercepted or how their MFAs
-//! dispatch -- it is the same shipped set, expressed as data. The read API
-//! ([`all`], [`by_basename`], [`by_module`]) is the seam a future
-//! `dreamvm:native_info` surface (E3) reads; it is deliberately minimal and
-//! carries experimental stability until that consumer lands.
+//! DREAM's built-in packages and registrations submitted by linked native
+//! crates share the same lookups. Duplicate package names, wrapper modules, or
+//! library basenames are rejected when a code server starts. Function dispatch
+//! remains a separate table-construction concern; this metadata never adds a
+//! per-call precedence check.
 
 use std::cmp::Ordering;
 
 /// How `erlang:load_nif/2` is answered for an intercepted package's `.so`.
 ///
-/// The honest answer for a VM that cannot load native code is
+/// A VM that cannot load native code normally returns
 /// `{error, {load, not_supported}}` (the default for any basename NOT in the
 /// registry). An intercepted package needs one of these instead so its wrapper
 /// module commits with DREAM's native kernels live underneath.
@@ -110,13 +103,69 @@ pub struct NifInterception {
     pub verified_against: VerifiedAgainst,
 }
 
-/// The Tier-0 interception registry: every NIF-backed package DREAM substitutes
-/// native kernels for at load.
+/// Declare an unchanged NIF wrapper package implemented by a linked Rust crate.
 ///
-/// This IS the shipped v0.7 set, expressed as data. Adding/removing an entry
-/// changes which packages DREAM intercepts -- a deliberate act guarded by
-/// [`tests::registry_matches_shipped_set`], not an accident.
-pub static NIF_INTERCEPTIONS: &[NifInterception] = &[
+/// Application authors normally use the re-export from `dreamvm-native`.
+#[macro_export]
+macro_rules! register_nif_interception {
+    (
+        package: $package:literal,
+        modules: [$($module:literal),+ $(,)?],
+        library: $library:literal,
+        load: already_loaded,
+        verified: {
+            min: $min:literal,
+            max: $max:literal,
+            provenance: $provenance:literal $(,)?
+        } $(,)?
+    ) => {
+        $crate::register_nif_interception!(@submit
+            $package, [$($module),+], $library,
+            $crate::nif_interception::FakeLoad::AlreadyLoaded,
+            $min, $max, $provenance
+        );
+    };
+    (
+        package: $package:literal,
+        modules: [$($module:literal),+ $(,)?],
+        library: $library:literal,
+        load: reload,
+        verified: {
+            min: $min:literal,
+            max: $max:literal,
+            provenance: $provenance:literal $(,)?
+        } $(,)?
+    ) => {
+        $crate::register_nif_interception!(@submit
+            $package, [$($module),+], $library,
+            $crate::nif_interception::FakeLoad::Reload,
+            $min, $max, $provenance
+        );
+    };
+    (@submit
+        $package:literal, [$($module:literal),+], $library:literal,
+        $fake_load:expr, $min:literal, $max:literal, $provenance:literal
+    ) => {
+        $crate::inventory::submit! {
+            $crate::nif_interception::NifInterception {
+                package: $package,
+                modules: &[$($module),+],
+                so_basename: $library,
+                native_impl: env!("CARGO_PKG_NAME"),
+                fake_load: $fake_load,
+                verified_against: $crate::nif_interception::VerifiedAgainst {
+                    provenance: $provenance,
+                    min: $min,
+                    max: $max,
+                },
+            }
+        }
+    };
+}
+
+/// NIF-backed packages implemented by DREAM itself. Linked application crates
+/// add their entries through the public SDK registration macro.
+pub static BUILT_IN_INTERCEPTIONS: &[NifInterception] = &[
     NifInterception {
         package: "crypto",
         modules: &["crypto"],
@@ -189,44 +238,88 @@ pub static NIF_INTERCEPTIONS: &[NifInterception] = &[
             max: "29.0.1",
         },
     },
-    // The Tokenboard acceptance demo's ported NIF package (v0.8 E5). Unlike the
-    // OTP and Hex packages above, it is the demo's own wrapper,
-    // written to the hex SHAPE (`@on_load` -> `:erlang.load_nif/2`, bodies that
-    // are bare `:erlang.nif_error/1` stubs) precisely so that the acceptance
-    // test proves the wedge on a package whose Elixir source is byte-identical
-    // to what stock BEAM would run. Its Rust half is `dreamvm-tokenboard`.
-    NifInterception {
-        package: "ex_tokenize",
-        modules: &["Elixir.ExTokenize"],
-        so_basename: "ex_tokenize",
-        native_impl: "dreamvm-tokenboard",
-        fake_load: FakeLoad::AlreadyLoaded,
-        verified_against: VerifiedAgainst {
-            provenance: "demo ex_tokenize 1.2.0",
-            min: "1.2.0",
-            max: "1.2.0",
-        },
-    },
 ];
 
-/// All registered interceptions -- the E3 `native_info` read seam.
-///
-/// Experimental stability until that consumer lands.
-pub fn all() -> &'static [NifInterception] {
-    NIF_INTERCEPTIONS
+inventory::collect!(NifInterception);
+
+/// All built-in and linked interception declarations.
+pub fn all() -> impl Iterator<Item = &'static NifInterception> {
+    BUILT_IN_INTERCEPTIONS
+        .iter()
+        .chain(inventory::iter::<NifInterception>)
 }
 
 /// The interception for a `.so` basename, if any -- the `load_nif` lookup.
 pub fn by_basename(basename: &str) -> Option<&'static NifInterception> {
-    NIF_INTERCEPTIONS.iter().find(|i| i.so_basename == basename)
+    all().find(|i| i.so_basename == basename)
 }
 
 /// The interception whose intercepted-module set contains `module`, if any --
 /// the boot-time collision + drift lookup.
 pub fn by_module(module: &str) -> Option<&'static NifInterception> {
-    NIF_INTERCEPTIONS
-        .iter()
-        .find(|i| i.modules.contains(&module))
+    all().find(|i| i.modules.contains(&module))
+}
+
+/// A conflicting link-time interception declaration.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[error("duplicate NIF interception {kind} {value:?}: declared by {first:?} and {second:?}")]
+pub(crate) struct RegistryError {
+    kind: &'static str,
+    value: &'static str,
+    first: &'static str,
+    second: &'static str,
+}
+
+/// Check that every package, wrapper module, and native-library basename has
+/// exactly one owner.
+///
+/// [`CodeServer::new`](crate::CodeServer::new) runs this before module loading.
+/// Invalid declarations are a linked-application configuration error, not a
+/// precedence rule: DREAM never silently chooses one implementation.
+pub(crate) fn validate() -> Result<(), RegistryError> {
+    let mut entries: Vec<_> = all().collect();
+    entries.sort_unstable_by_key(|entry| (entry.package, entry.native_impl));
+    validate_entries(entries)
+}
+
+fn validate_entries(
+    entries: impl IntoIterator<Item = &'static NifInterception>,
+) -> Result<(), RegistryError> {
+    use std::collections::BTreeMap;
+
+    fn insert_unique(
+        seen: &mut BTreeMap<&'static str, &'static str>,
+        kind: &'static str,
+        value: &'static str,
+        owner: &'static str,
+    ) -> Result<(), RegistryError> {
+        if let Some(first) = seen.insert(value, owner) {
+            return Err(RegistryError {
+                kind,
+                value,
+                first,
+                second: owner,
+            });
+        }
+        Ok(())
+    }
+
+    let mut packages = BTreeMap::new();
+    let mut modules = BTreeMap::new();
+    let mut basenames = BTreeMap::new();
+    for entry in entries {
+        insert_unique(&mut packages, "package", entry.package, entry.native_impl)?;
+        insert_unique(
+            &mut basenames,
+            "library basename",
+            entry.so_basename,
+            entry.native_impl,
+        )?;
+        for module in entry.modules {
+            insert_unique(&mut modules, "wrapper module", module, entry.native_impl)?;
+        }
+    }
+    Ok(())
 }
 
 /// Extract a comparable version string from a module's `vsn` attribute.
@@ -322,32 +415,21 @@ fn parse_dotted(v: &str) -> Option<Vec<u64>> {
 mod tests {
     use super::*;
 
-    /// The registry IS the shipped v0.7 interception set. This freezes both
-    /// sides -- the `load_nif` fake-`ok` basenames and the single reload arm --
-    /// so a future edit that adds or drops an interception fails here unless the
-    /// change is intentional (and this list is updated to match).
+    /// Freeze DREAM's built-in `load_nif` behavior. Application registrations
+    /// are tested by their linked consumers instead.
     #[test]
     fn registry_matches_shipped_set() {
-        let mut already: Vec<&str> = NIF_INTERCEPTIONS
-            .iter()
+        let mut already: Vec<&str> = all()
             .filter(|i| i.fake_load == FakeLoad::AlreadyLoaded)
             .map(|i| i.so_basename)
             .collect();
         already.sort_unstable();
         assert_eq!(
             already,
-            [
-                "argon2_nif",
-                "asn1rt_nif",
-                "bcrypt_nif",
-                "crypto",
-                "ex_tokenize",
-                "zstd"
-            ]
+            ["argon2_nif", "asn1rt_nif", "bcrypt_nif", "crypto", "zstd"]
         );
 
-        let reload: Vec<&str> = NIF_INTERCEPTIONS
-            .iter()
+        let reload: Vec<&str> = all()
             .filter(|i| i.fake_load == FakeLoad::Reload)
             .map(|i| i.so_basename)
             .collect();
@@ -368,6 +450,40 @@ mod tests {
         }
         assert!(by_basename("definitely_not_a_nif").is_none());
         assert!(by_module("gen_server").is_none());
+    }
+
+    #[test]
+    fn duplicate_registration_keys_fail_loudly() {
+        static ONE: NifInterception = NifInterception {
+            package: "same-package",
+            modules: &["one_wrapper"],
+            so_basename: "one_nif",
+            native_impl: "first-crate",
+            fake_load: FakeLoad::AlreadyLoaded,
+            verified_against: VerifiedAgainst {
+                provenance: "test 1.0.0",
+                min: "1.0.0",
+                max: "1.0.0",
+            },
+        };
+        static TWO: NifInterception = NifInterception {
+            package: "same-package",
+            modules: &["two_wrapper"],
+            so_basename: "two_nif",
+            native_impl: "second-crate",
+            fake_load: FakeLoad::AlreadyLoaded,
+            verified_against: VerifiedAgainst {
+                provenance: "test 1.0.0",
+                min: "1.0.0",
+                max: "1.0.0",
+            },
+        };
+
+        let error = validate_entries([&ONE, &TWO]).unwrap_err();
+        assert_eq!(error.kind, "package");
+        assert_eq!(error.value, "same-package");
+        assert_eq!(error.first, "first-crate");
+        assert_eq!(error.second, "second-crate");
     }
 
     #[test]

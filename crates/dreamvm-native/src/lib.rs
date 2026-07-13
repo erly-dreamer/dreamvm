@@ -32,6 +32,8 @@
 //!   integration is under [`host`].
 //! - [`embed`] runs DREAM inside a Rust program.
 //! - [`imports`] calls BEAM functions through typed Rust declarations.
+//! - [`interception`] keeps an existing NIF wrapper when its Rust functions are
+//!   linked into the DREAM binary.
 //! - [`config`] reads BEAM application environment values.
 //! - [`resources`] stores shared Rust state behind BEAM resource handles.
 //! - [`introspection`] reads process, memory, and ETS information.
@@ -68,6 +70,17 @@ pub mod __private {
     pub use dreamvm_messaging as messaging;
     pub use dreamvm_nif as nif;
     pub use dreamvm_nif::__private::resources;
+}
+
+pub use dreamvm_code_server::register_nif_interception;
+
+pub mod interception {
+    //! Link an unchanged NIF wrapper to native Rust implementations.
+    //!
+    //! **Stability: experimental.** Declare package metadata with
+    //! [`register_nif_interception`]. The native functions themselves use the
+    //! ordinary DREAM registration surface.
+    pub use crate::register_nif_interception;
 }
 
 pub mod codec {
@@ -373,6 +386,7 @@ pub mod prelude {
     };
     pub use crate::env::{BifEnv, CanSuspend, Env, IsSuspendable, NoSuspend, Pole};
     pub use crate::imports::{ImportError, beam_module};
+    pub use crate::interception::register_nif_interception;
     pub use crate::introspection::{MemoryStats, ProcessSummary, TypedTable, TypedTableError};
     pub use crate::messaging::{
         Delivery, Dest, DestError, IntoDest, OffHeapTerm, ReplyError, ReplyTo, Request, classify,

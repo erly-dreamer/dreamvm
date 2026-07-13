@@ -1,5 +1,17 @@
 use sdk::prelude::*;
 
+register_nif_interception! {
+    package: "native_sdk_consumer_nif",
+    modules: ["Elixir.NativeSdkConsumer.Nif"],
+    library: "native_sdk_consumer_nif",
+    load: already_loaded,
+    verified: {
+        min: "1.0.0",
+        max: "1.0.0",
+        provenance: "native-sdk consumer fixture 1.0.0",
+    },
+}
+
 /// Configure an application archive using only the one-dependency SDK facade.
 /// The bytes are the canonical archive emitted by DREAM's assembly tooling.
 pub fn configure_application_bundle(
