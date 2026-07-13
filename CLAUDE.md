@@ -2,37 +2,17 @@
 
 ## What this project is
 
-DREAM (**D**aniel's **R**usty **E**rlang **A**bstract **M**achine) is
-a Rust BEAM-compatible VM built on top of erly primitives. Not a port
-of the C BEAM; a ground-up Rust implementation that loads `.beam`
-files, speaks Erlang distribution, and participates as a real BEAM
-node in clusters.
+DREAM (Daniel's Rusty Erlang Abstract Machine) is a Rust implementation of a
+BEAM-compatible VM built on erly primitives. It loads `.beam` files, speaks
+Erlang distribution, and lets Rust services participate in the BEAM process
+model. It is a ground-up implementation, not a port of the C BEAM.
 
-v0.1-v0.6 shipped. **v0.6.0 is tagged** (2026-06-30, an internal
-milestone gate -- not a public release): a production-grade drop-in
-BEAM replacement with full OTP parity (no known incompatibilities),
-multi-node Phoenix LiveView with cross-node presence, and an empty
-BEAM-shaped parity backlog. Perf was a REPORT for v0.6, not a gate.
-
-**v0.7 is the current target: full OTP parity.** The bar is NO SURPRISES
--- anything a standard OTP 29 build does, DREAM does too: no
-`notsup`/`badarg`/stub where the reference succeeds. That spans (a)
-BEHAVIORAL parity across the whole BIF / observability / distribution / NIF
-surface -- complete NIF coverage, the exotic-crypto / socket-net / ssh /
-native-record / jiffy / re / mnesia_frag gaps closed, tested against
-real-world NIF-using packages -- AND (b) PERFORMANCE parity (parity-or-better:
-as fast as C BEAM, or as fast as safe Rust gets, unsafe wins behind
-feature-gated variants per ADR 0023, dropping the v0.6 1.5x ceiling), via the
-type-specializing JIT + the R6 scheduler-scaling work. **The v0.7 perf program
-lives in `docs/perf/`**; the full OTP-parity gap list is version-organized in
-`docs/process/backlog.md`. The feature arc past v0.7 is **v0.8** (Rust<->BEAM
-interop quality-of-life -- the ergonomic layer over v0.7's native-call
-boundary, plus the test-suite expansion it brings: test performance, fuzzing)
-then **v0.9** (DREAM-only high-value beyond the BEAM + pre-1.0 polish /
-refactoring / crate-splitting). 1.0 is the API-stability gate that follows the
-v0.6 soak per ADR 0007, orthogonal to the feature arc. See
-`docs/design/02-roadmap.md`; `docs/process/backlog.md` buckets every item by
-milestone (v0.7 / v0.8 / v0.9 / CONTINGENT / NORTHSTAR / OUT).
+v0.7.0 is the latest tagged internal milestone. The current v0.8 work focuses
+on Rust and BEAM interoperability: a coherent public Rust SDK, runtime
+ownership, mixed-language application assembly, executable examples, and
+developer documentation. Read `docs/process/plan.md` for the current direction
+and `docs/process/backlog.md` for durable unfinished work. Release history
+belongs in `CHANGELOG.md` and the annotated tags.
 
 This workspace is the implementation home and the authoritative
 source for all design + scope decisions. Workspace docs are self-
@@ -46,18 +26,10 @@ environment prerequisites, and pointers into the rest of the doc tree.
 Then `docs/process/loop.md` for the working loop and
 `docs/process/plan.md` for the current direction.
 
-The crate map (per-crate scope docs at `docs/crates/`) covers the
-shipped tree across v0.1-v0.5: foundation (`dreamvm-term`,
-`dreamvm-atom-table`, `dreamvm-error`), loader / IR / interp,
-process / sched / GC / resources, distribution / node / port / code-
-server / ets / persistent-term, the BIF surface (`dreamvm-bif-erlang`,
-`-lists`, `-maps`, `-ssl`, `-inet`, `-crypto`, `-pg`, `-file`,
-`-jiffy`, `-asn1`, `-macro`, `-traits`), JIT (`dreamvm-jit-cranelift`,
-`-types`), the v0.5 boot-substrate set (`-config`, `-logging`,
-`-host-runtime`, `-acceptance`, `-bench`, `-timer`), and the top-level
-crates (`dreamvm`, `dreamvm-cli`). The post-v0.5 north-star seam is
-`dreamvm-node-substrate`. `dreamvm-application` was retired by ADR
-0012 (rust-ac branch preserves the shape).
+The architecture map lives in `docs/design/01-architecture.md`. Each crate has
+a scope document under `docs/crates/`; read the relevant one before changing
+that crate. `dreamvm-application` was retired by ADR 0012, and its old shape is
+preserved on the `rust-ac` branch.
 
 ## Stewardship
 
@@ -92,12 +64,12 @@ OTP source.
 
 ### Trust model
 
-Per-crate-tier. Format crates trust user-supplied bytes from the
-user's own toolchain. Runtime crates (term, interp, sched, gc) trust
-loaded bytecode that passed the loader's validation. DREAM is single-
-tenant; multi-tenant primitives are out of v0.6 scope (re-pulled from
-external sources if a multi-tenant deployment ever becomes a target).
-See `docs/stewardship/trust-model.md`.
+Per-crate-tier. Format crates trust user-supplied bytes from the user's own
+toolchain. Runtime crates (term, interp, sched, gc) trust loaded bytecode that
+passed the loader's validation. The current in-process runtime is not a
+hostile-tenant security boundary. Capability restriction and separate-process
+sandboxing require explicit designs rather than being inferred from VM-owned
+state. See `docs/stewardship/trust-model.md`.
 
 ### Resilience
 
@@ -169,9 +141,9 @@ No silent OTP-version drift -- the supported OTP is named in
   BEAM-compat is non-negotiable. Extensions are additive.
 - "Add `#[non_exhaustive]` / API hardening pre-1.0" -> decline;
   1.0 sweep (ADR 0007).
-- "Harden against malicious bytecode" -> v0.6-OUT; multi-tenant is
-  not a v0.6 scope item. Bytecode hardening for single-tenant
-  resilience stays in resilience.md.
+- Treat hostile bytecode as safely contained in-process -> decline. Resilience
+  against accidental malformed input remains required; hostile workloads need
+  a separately designed process and OS sandbox boundary.
 - "Add `unsafe` for a perf win" -> decline unless behind a per-crate
   Cargo feature gate (default off) with criterion benchmark evidence
   showing >=20% on a realistic workload (ADR 0009).
