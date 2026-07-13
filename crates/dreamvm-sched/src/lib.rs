@@ -2174,11 +2174,22 @@ impl Scheduler {
             .store(true, std::sync::atomic::Ordering::Relaxed);
         dreamvm_node_substrate::EvalHandle::new(
             self.io.host_op_bounded_tx.clone(),
+            self.io.host_op_tx.clone(),
             Arc::clone(&self.io.eval_pending),
             self.table.local_node().clone(),
             self.table.arc_pid_gen().next(),
             Arc::clone(&self.io.external_ingress_notify),
         )
+    }
+
+    /// Number of transient off-VM eval runners awaiting completion.
+    ///
+    /// Runtime-boundary cancellation tests and diagnostics use this alongside
+    /// the channel-alias registry count. It does not expose runner identities or
+    /// mutable scheduler state.
+    #[doc(hidden)]
+    pub fn off_vm_eval_runner_count(&self) -> usize {
+        self.io.eval_runners.len()
     }
 
     /// Install a supervised erly host so the scheduler drives its mailbox each

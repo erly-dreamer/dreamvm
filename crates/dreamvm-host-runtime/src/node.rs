@@ -13,7 +13,8 @@
 //!   crash-isolated, BEAM-visible transient runner and decode the result (the
 //!   default import primitive, `06-imports.md` rung 0). Async awaits ingress
 //!   capacity then the reply under a caller timeout (cancelling + killing the
-//!   runner on expiry); the blocking twin is the thread-tier idiom.
+//!   runner on expiry or future drop); the blocking twin is the thread-tier
+//!   idiom.
 //! - [`Node::call`] / [`Node::call_blocking`] -- `gen_call` an EXISTING process
 //!   over the OTP 24+ alias-form envelope, the reply routing back through the
 //!   channel alias (the `reply_gen_call` local-alias route).
@@ -321,11 +322,13 @@ impl Node {
         timeout: Duration,
     ) -> Result<Term, EvalError> {
         let alias = self.eval.mint_alias();
+        let mut cancellation = self.eval.cancel_on_drop(alias.clone());
         let (tx, rx) = tokio::sync::oneshot::channel::<Term>();
         let sender = CompletionSender::new(move |term| {
             let _ = tx.send(term);
         });
-        self.eval
+        if let Err(error) = self
+            .eval
             .request(
                 alias.clone(),
                 sender,
@@ -334,15 +337,24 @@ impl Node {
                 args,
             )
             .await
-            .map_err(EvalError::Dispatch)?;
+        {
+            cancellation.disarm();
+            return Err(EvalError::Dispatch(error));
+        }
 
         match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(reply)) => outcome_of(&reply),
-            Ok(Err(_closed)) => Err(EvalError::Closed),
+            Ok(Ok(reply)) => {
+                cancellation.disarm();
+                outcome_of(&reply)
+            }
+            Ok(Err(_closed)) => {
+                cancellation.disarm();
+                Err(EvalError::Closed)
+            }
             Err(_elapsed) => {
                 // The caller owns the timeout: unregister the alias and kill the
                 // runner so an abandoned eval does not run forever.
-                self.eval.cancel(alias).await;
+                cancellation.cancel();
                 Err(EvalError::Timeout)
             }
         }
@@ -551,21 +563,32 @@ impl Node {
             .await
             .map_err(CallError::Resolve)?;
         let alias = self.eval.mint_alias();
+        let mut cancellation = self.eval.cancel_on_drop(alias.clone());
         let envelope = build_gen_call_envelope(self.eval.caller(), &alias, req);
         let (tx, rx) = tokio::sync::oneshot::channel::<Term>();
         let sender = CompletionSender::new(move |term| {
             let _ = tx.send(term);
         });
-        self.eval
+        if let Err(error) = self
+            .eval
             .request_call(alias.clone(), sender, dest, envelope)
             .await
-            .map_err(CallError::Dispatch)?;
+        {
+            cancellation.disarm();
+            return Err(CallError::Dispatch(error));
+        }
 
         match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(reply)) => decode_call_reply::<R::Reply>(&reply),
-            Ok(Err(_closed)) => Err(CallError::Closed),
+            Ok(Ok(reply)) => {
+                cancellation.disarm();
+                decode_call_reply::<R::Reply>(&reply)
+            }
+            Ok(Err(_closed)) => {
+                cancellation.disarm();
+                Err(CallError::Closed)
+            }
             Err(_elapsed) => {
-                self.eval.cancel(alias).await;
+                cancellation.cancel();
                 Err(CallError::Timeout)
             }
         }

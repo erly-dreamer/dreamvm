@@ -10,19 +10,6 @@ not keep resolved items.
 
 ## Correctness defects
 
-### Dropping an off-VM eval or call future does not cancel it
-
-`Node::eval` and `Node::call` clean up their channel alias when their explicit
-timeout expires. If the Rust caller drops either future before that branch
-runs, no drop guard reclaims the deposited reply sender or queues
-`CancelEval`. A stuck eval runner can therefore outlive its caller, and a call
-can retain its reply route until a reply arrives or the VM stops.
-
-Evidence: `node.rs::eval_outcome` and `Node::call` invoke
-`EvalHandle::cancel(alias)` only in the elapsed-timeout match arm. Neither path
-owns a cancel-on-drop guard. Owner: host-runtime off-VM ingress; tracked in the
-[interop backlog](../process/backlog.md#1-the-interop-buildout).
-
 ### Fibers cannot run during the daemon's synchronous boot shim
 
 The daemon drives boot on one thread and later moves the scheduler to its final

@@ -207,9 +207,10 @@ is a double panic.
 The async `Node` methods own their explicit timeout:
 
 - `Node::eval(..., timeout)` unregisters its reply alias and kills the temporary
-  eval runner when the timeout expires.
+  eval runner when the timeout expires or the pending Rust future is dropped.
 - `Node::call(..., timeout)` unregisters its reply alias. A late reply is
-  dropped; the target server is not killed.
+  dropped; dropping the pending Rust future performs the same alias cleanup,
+  and the target server is not killed.
 - Fiber call deadlines remove their pending reply and monitor state. A timeout
   does not kill the target.
 
@@ -217,10 +218,11 @@ The async `Node` methods own their explicit timeout:
 thread until a reply arrives or the VM closes the channel, and they must not be
 called from a Tokio worker. Use the async methods when a bounded wait matters.
 
-Dropping a pending `Node::eval` or `Node::call` future currently does not run
-the timeout cleanup. Keep the future alive until it resolves or its supplied
-timeout fires. The missing cancel-on-drop guard is tracked in the
-[interop issue register](known-issues.md).
+Cancellation cleanup never blocks a dropping Rust task. A VM-scoped guard
+queues the alias unregister on the scheduler's cleanup ingress; eval cleanup
+also kills the transient runner. Normal reply, explicit timeout, and drop
+consume the guard once, and a reply arriving after cleanup is discarded at the
+spent alias.
 
 Cancelling a process body is cooperative except for a scheduler fiber:
 

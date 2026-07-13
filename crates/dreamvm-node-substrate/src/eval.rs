@@ -99,6 +99,7 @@ impl std::error::Error for EvalDispatchError {}
 #[derive(Clone)]
 pub struct EvalHandle {
     ingress: tokio::sync::mpsc::Sender<HostOp>,
+    cleanup: std::sync::mpsc::Sender<HostOp>,
     pending: EvalPending,
     node: Atom,
     caller: Pid,
@@ -130,6 +131,7 @@ impl EvalHandle {
     /// instead of waiting out the park backstop.
     pub fn new(
         ingress: tokio::sync::mpsc::Sender<HostOp>,
+        cleanup: std::sync::mpsc::Sender<HostOp>,
         pending: EvalPending,
         node: Atom,
         caller: Pid,
@@ -137,10 +139,25 @@ impl EvalHandle {
     ) -> Self {
         Self {
             ingress,
+            cleanup,
             pending,
             node,
             caller,
             notify,
+        }
+    }
+
+    /// Arm cancellation for one off-VM eval or call reply alias.
+    ///
+    /// The returned guard queues cleanup when dropped unless a terminal reply,
+    /// timeout, or dispatch failure consumes it first. Cleanup rides the
+    /// scheduler's VM-scoped trusted lane: `Drop` never waits for bounded
+    /// external-ingress capacity, and a saturated request lane cannot lose the
+    /// alias unregister (or an eval runner kill).
+    pub fn cancel_on_drop(&self, alias: Ref) -> EvalCancellationGuard {
+        EvalCancellationGuard {
+            handle: self.clone(),
+            alias: Some(alias),
         }
     }
 
@@ -222,22 +239,24 @@ impl EvalHandle {
         })
     }
 
-    /// Cancel the eval keyed by `alias` (the caller's timeout fired). Reclaims
-    /// any not-yet-drained reply sender so it does not leak, then queues the
+    /// Cancel the eval keyed by `alias` (the caller timed out or abandoned its
+    /// future). Reclaims any not-yet-drained reply sender, then queues the
     /// [`HostOp::CancelEval`] that unregisters the channel alias and kills the
-    /// runner. Best-effort on the ingress: a closed/full lane just means the
-    /// runner is torn down at the next drain that DOES see the op (or, if the
-    /// scheduler is gone, never -- there is nothing left to leak into).
+    /// runner. Cleanup uses the VM-scoped trusted lane, so it never waits for or
+    /// loses to saturated external-ingress capacity. A closed lane means the VM
+    /// is already gone and has no surviving alias or runner to reclaim.
     pub async fn cancel(&self, alias: Ref) {
-        self.reclaim(&alias);
-        let _ = self.ingress.send(HostOp::CancelEval { alias }).await;
-        self.wake();
+        self.queue_cancel(alias);
     }
 
     /// The non-blocking sibling of [`Self::cancel`].
     pub fn try_cancel(&self, alias: Ref) {
+        self.queue_cancel(alias);
+    }
+
+    fn queue_cancel(&self, alias: Ref) {
         self.reclaim(&alias);
-        let _ = self.ingress.try_send(HostOp::CancelEval { alias });
+        let _ = self.cleanup.send(HostOp::CancelEval { alias });
         self.wake();
     }
 
@@ -365,5 +384,96 @@ impl EvalHandle {
             .lock()
             .expect("eval registry poisoned")
             .remove(alias);
+    }
+}
+
+/// Cancel-on-drop ownership for one off-VM eval or call reply route.
+///
+/// The guard is deliberately synchronous: destructors cannot await bounded
+/// ingress capacity. Its VM-scoped [`EvalHandle`] queues one best-effort
+/// [`HostOp::CancelEval`] on the scheduler's trusted lane, which unregisters a
+/// call alias and additionally kills an eval runner. `Option::take` makes
+/// explicit cancellation and normal completion mutually exclusive with the
+/// destructor path.
+pub struct EvalCancellationGuard {
+    handle: EvalHandle,
+    alias: Option<Ref>,
+}
+
+impl EvalCancellationGuard {
+    /// A terminal reply or definitive dispatch failure leaves nothing for the
+    /// destructor to cancel.
+    pub fn disarm(&mut self) {
+        self.alias.take();
+    }
+
+    /// Queue cleanup now and disarm the destructor path.
+    pub fn cancel(&mut self) {
+        if let Some(alias) = self.alias.take() {
+            self.handle.queue_cancel(alias);
+        }
+    }
+}
+
+impl Drop for EvalCancellationGuard {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+#[cfg(test)]
+mod cancellation_guard_tests {
+    use super::*;
+
+    fn handle() -> (EvalHandle, std::sync::mpsc::Receiver<HostOp>) {
+        let (ingress, _ingress_rx) = tokio::sync::mpsc::channel(1);
+        let (cleanup, cleanup_rx) = std::sync::mpsc::channel();
+        let node = Atom::from_utf8(b"guard@localhost").expect("valid node atom");
+        let caller = Pid::new(node.clone(), 1, 0, 0);
+        (
+            EvalHandle::new(
+                ingress,
+                cleanup,
+                EvalPending::default(),
+                node,
+                caller,
+                Arc::new(tokio::sync::Notify::new()),
+            ),
+            cleanup_rx,
+        )
+    }
+
+    #[test]
+    fn explicit_cancel_disarms_drop_and_queues_once() {
+        let (handle, cleanup_rx) = handle();
+        let alias = handle.mint_alias();
+        let mut guard = handle.cancel_on_drop(alias.clone());
+
+        guard.cancel();
+        drop(guard);
+
+        assert_eq!(
+            cleanup_rx.try_recv(),
+            Ok(HostOp::CancelEval { alias }),
+            "explicit cancellation queues the cleanup op"
+        );
+        assert!(
+            cleanup_rx.try_recv().is_err(),
+            "dropping a cancelled guard must not queue a second op"
+        );
+    }
+
+    #[test]
+    fn normal_completion_disarms_drop_without_cleanup() {
+        let (handle, cleanup_rx) = handle();
+        let mut guard = handle.cancel_on_drop(handle.mint_alias());
+
+        guard.disarm();
+        drop(guard);
+
+        assert!(
+            cleanup_rx.try_recv().is_err(),
+            "a terminal reply must leave no destructor cleanup"
+        );
     }
 }

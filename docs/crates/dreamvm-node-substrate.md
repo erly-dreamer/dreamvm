@@ -64,6 +64,12 @@ Layer: 7 (finalized against the `layer_map`). It is the process-substrate
   consumer-side edge, the same way `dreamvm-host-runtime` avoids a
   `dreamvm-sched` edge by exposing a receiver the scheduler holds).
 
+Off-VM eval and call requests use the bounded external ingress lane, while
+their cancel-on-drop guards queue `CancelEval` on the same VM's trusted host-op
+lane. A destructor therefore never waits for bounded capacity and cannot lose
+cleanup when request ingress is saturated; the scheduler remains the sole
+owner that unregisters the alias and kills an eval runner.
+
 ## What this crate is (and why it is documented now, not built now)
 
 The DREAM-side implementation of erly's `NodeSubstrate` trait: DREAM's

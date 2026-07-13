@@ -42,7 +42,13 @@ struct ShutdownRequest {
 }
 
 struct QuiescenceRequest {
-    reply: std::sync::mpsc::SyncSender<()>,
+    reply: std::sync::mpsc::SyncSender<RuntimeCancellationState>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RuntimeCancellationState {
+    channel_aliases: usize,
+    eval_runners: usize,
 }
 
 /// A scheduler running on a dedicated thread, with a [`Node`] handle for
@@ -149,7 +155,16 @@ impl SchedulerRuntime {
                     }
                     if let Ok(request) = quiescence_rx.try_recv() {
                         drain_to_quiescence(&mut scheduler);
-                        let _ = request.reply.send(());
+                        let channel_aliases = scheduler
+                            .process_table()
+                            .alias_registry_handle()
+                            .read()
+                            .expect("alias registry poisoned")
+                            .len();
+                        let _ = request.reply.send(RuntimeCancellationState {
+                            channel_aliases,
+                            eval_runners: scheduler.off_vm_eval_runner_count(),
+                        });
                         continue;
                     }
                     // Idle: park briefly so an arriving eval op wakes us within the
@@ -186,6 +201,10 @@ impl SchedulerRuntime {
     /// hold it open. Returns `false` only if the scheduler stopped before it
     /// could acknowledge the fence.
     pub fn quiesce(&self) -> bool {
+        self.quiesce_state().is_some()
+    }
+
+    fn quiesce_state(&self) -> Option<RuntimeCancellationState> {
         // The marker rides the SAME FIFO lane as Node::send/eval/call. A
         // separate control channel cannot establish accepted-before-call
         // ordering: the scheduler may observe that channel before it observes
@@ -202,11 +221,11 @@ impl SchedulerRuntime {
                     marker = returned;
                     std::thread::yield_now();
                 }
-                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return false,
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return None,
             }
         }
         if !ack.wait() {
-            return false;
+            return None;
         }
 
         let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
@@ -215,9 +234,9 @@ impl SchedulerRuntime {
             .send(QuiescenceRequest { reply: reply_tx })
             .is_err()
         {
-            return false;
+            return None;
         }
-        reply_rx.recv().is_ok()
+        reply_rx.recv().ok()
     }
 
     /// Run the bounded embedded shutdown drain, then join the scheduler thread.
@@ -318,3 +337,6 @@ impl Drop for SchedulerRuntime {
         self.stop_and_join();
     }
 }
+
+#[cfg(test)]
+mod cancellation_tests;

@@ -102,9 +102,11 @@ cooperate through the fiber receive, sleep, send, and call operations.
 - `Node::spawn_gen_server`, `spawn_typed_gen_server`, and `spawn_process` expose
   native process creation to off-VM callers.
 
-Async eval and call operations wait for bounded ingress capacity and cancel
-their transient runner or reply alias on timeout. Blocking variants use the
-non-blocking ingress lane, then park the calling OS thread.
+Async eval and call operations wait for bounded ingress capacity. Timeout or
+future drop queues VM-scoped cleanup without blocking: eval unregisters its
+reply alias and kills its transient runner; call unregisters its alias so a
+late reply drops. Blocking variants use the non-blocking ingress lane, then
+park the calling OS thread.
 
 ### Rust services
 
