@@ -83,6 +83,19 @@ based.
 Owner: code-server and assembly metadata; tracked in the
 [interop backlog](../process/backlog.md#1-the-interop-buildout).
 
+### A facade-only Rust embedder cannot start a supervisor
+
+`SupervisorSpec::start` requires `&mut Scheduler` and a Tokio runtime handle,
+while `Dream` exposes a `Node`. A minimal external application can link process
+homes and observe isolated exits, but it cannot ask a public Rust supervisor to
+restart a `ProcessSpec` child. Applications should not reach through
+`dreamvm_native::host` to obtain the scheduler.
+
+The missing surface is a VM-scoped `Node::spawn_supervisor` plus a restartable
+process-spec child factory. Evidence: the checked `process-homes` example uses
+link and trap-exit lifecycle handling because no public restart path is
+available. Owner: host-runtime facade and supervision.
+
 ### Embedded distribution has no reusable driver
 
 `DreamConfig` starts local VMs. Node naming, EPMD, listeners, distribution

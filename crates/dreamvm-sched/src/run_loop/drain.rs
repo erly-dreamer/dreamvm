@@ -2175,101 +2175,107 @@ impl Scheduler {
             return;
         }
         let pids: Vec<ErlPid> = self.io.rust_hosts.iter().map(|h| h.pid().clone()).collect();
-        let at = self.arc_atom_table();
         for pid in pids {
-            loop {
-                let signal = self.table.get_mut(&pid).and_then(|p| p.next_signal());
-                let Some(signal) = signal else {
-                    break;
-                };
-                match signal {
-                    Signal::Down {
-                        ref_id,
-                        pid: watched,
-                        reason,
-                    } => {
-                        // Deliver only while the monitor is still live (interp B1):
-                        // a demonitor'd ref drops its stale DOWN.
-                        let still_subscribed = self
-                            .table
-                            .get(&pid)
-                            .map(|p| {
-                                p.rare_opt()
-                                    .is_some_and(|r| r.monitors_out.contains_key(&ref_id))
-                            })
-                            .unwrap_or(false);
-                        if still_subscribed {
-                            let msg = down_message(&ref_id, &watched, reason, &at);
-                            if let Some(proc) = self.table.get_mut(&pid) {
-                                proc.push_with_token(msg, None);
-                                proc.rare_mut().monitors_out.remove(&ref_id);
-                            }
+            self.drain_native_process_signals(&pid);
+        }
+    }
+
+    /// Fold queued signals into the mailbox of a native process that has no
+    /// interpreter loop of its own. Rust hosts and fibers share this path.
+    fn drain_native_process_signals(&mut self, pid: &ErlPid) {
+        let at = self.arc_atom_table();
+        loop {
+            let signal = self.table.get_mut(pid).and_then(|p| p.next_signal());
+            let Some(signal) = signal else {
+                break;
+            };
+            match signal {
+                Signal::Down {
+                    ref_id,
+                    pid: watched,
+                    reason,
+                } => {
+                    // Deliver only while the monitor is still live (interp B1):
+                    // a demonitor'd ref drops its stale DOWN.
+                    let still_subscribed = self
+                        .table
+                        .get(pid)
+                        .map(|p| {
+                            p.rare_opt()
+                                .is_some_and(|r| r.monitors_out.contains_key(&ref_id))
+                        })
+                        .unwrap_or(false);
+                    if still_subscribed {
+                        let msg = down_message(&ref_id, &watched, reason, &at);
+                        if let Some(proc) = self.table.get_mut(pid) {
+                            proc.push_with_token(msg, None);
+                            proc.rare_mut().monitors_out.remove(&ref_id);
                         }
                     }
-                    Signal::Exit {
-                        from,
-                        reason,
-                        link_exit,
-                        normal_kills,
-                        ..
-                    } => {
-                        // Capture the observer-visible cascade reason before
-                        // `deliver_exit_signal` consumes `reason` (kill -> killed
-                        // only on a direct, non-link exit -- interp `drain_signals`).
-                        let cascade_reason = if reason.is_kill() && !link_exit {
-                            ExitReason::Abnormal(dreamvm_term::Term::from(
-                                at.intern("killed").expect("atom cap"),
-                            ))
-                        } else if reason.is_normal() {
-                            ExitReason::Normal
-                        } else if reason.is_kill() {
-                            ExitReason::Kill
-                        } else {
-                            ExitReason::Abnormal(reason.term_clone(&at))
-                        };
-                        let died = {
-                            let table = &mut self.table;
-                            // Stale-link guard: a link-exit for a link this host no
-                            // longer holds is a no-op (interp continue arm).
-                            if link_exit
-                                && table
-                                    .get_mut(&pid)
-                                    .map(|p| !p.rare_mut().links.remove(from.inner()))
-                                    .unwrap_or(true)
-                            {
-                                continue;
-                            }
-                            let Some(proc) = table.get_mut(&pid) else {
-                                break;
-                            };
-                            SignalDispatch::deliver_exit_signal(
-                                proc,
-                                &from,
-                                reason,
-                                link_exit,
-                                normal_kills,
-                                &at,
-                            )
-                        };
-                        if died {
-                            self.table.exit_process(&pid, cascade_reason);
-                        }
-                    }
-                    Signal::Monitor { ref_id, by } => {
-                        if let Some(p) = self.table.get_mut(&pid) {
-                            p.rare_mut().monitors_in.insert(ref_id, by.inner().clone());
-                        }
-                    }
-                    Signal::Link { from } => {
-                        if let Some(p) = self.table.get_mut(&pid) {
-                            p.rare_mut().links.insert(from.inner().clone());
-                        }
-                    }
-                    // Unlink / UnlinkAck / SetGroupLeader / ... are not part of the
-                    // native host contract yet; consume + ignore (they never fire
-                    // for the current hosts).
-                    _ => {}
                 }
+                Signal::Exit {
+                    from,
+                    reason,
+                    link_exit,
+                    normal_kills,
+                    ..
+                } => {
+                    // Capture the observer-visible cascade reason before
+                    // `deliver_exit_signal` consumes `reason` (kill -> killed
+                    // only on a direct, non-link exit -- interp `drain_signals`).
+                    let cascade_reason = if reason.is_kill() && !link_exit {
+                        ExitReason::Abnormal(dreamvm_term::Term::from(
+                            at.intern("killed").expect("atom cap"),
+                        ))
+                    } else if reason.is_normal() {
+                        ExitReason::Normal
+                    } else if reason.is_kill() {
+                        ExitReason::Kill
+                    } else {
+                        ExitReason::Abnormal(reason.term_clone(&at))
+                    };
+                    let died = {
+                        let table = &mut self.table;
+                        // Stale-link guard: a link-exit for a link this host no
+                        // longer holds is a no-op (interp continue arm).
+                        if link_exit
+                            && table
+                                .get_mut(pid)
+                                .map(|p| !p.rare_mut().links.remove(from.inner()))
+                                .unwrap_or(true)
+                        {
+                            continue;
+                        }
+                        let Some(proc) = table.get_mut(pid) else {
+                            break;
+                        };
+                        SignalDispatch::deliver_exit_signal(
+                            proc,
+                            &from,
+                            reason,
+                            link_exit,
+                            normal_kills,
+                            &at,
+                        )
+                    };
+                    if died {
+                        self.table.exit_process(pid, cascade_reason);
+                    }
+                }
+                Signal::Monitor { ref_id, by } => {
+                    if let Some(p) = self.table.get_mut(pid) {
+                        p.rare_mut().monitors_in.insert(ref_id, by.inner().clone());
+                    }
+                }
+                Signal::Link { from } => {
+                    if let Some(p) = self.table.get_mut(pid) {
+                        p.rare_mut().links.insert(from.inner().clone());
+                    }
+                }
+                // Unlink / UnlinkAck / SetGroupLeader / ... are not part of the
+                // native host contract yet; consume + ignore (they never fire
+                // for the current hosts).
+                _ => {}
             }
         }
     }
@@ -5434,6 +5440,30 @@ impl Scheduler {
             // Unreachable in practice (`has_pending_fatal_exit` just said one is
             // queued), but if the queue changed under us, fall through to the
             // ordinary resume path rather than stranding the process.
+        }
+
+        // A fiber has no interpreter loop to turn a trapped exit signal into an
+        // `{'EXIT', ...}` mailbox message. Fold its native signals first, then
+        // resume through the ordinary fiber poller so the per-poll channel is
+        // installed and the waiting receive gets the lifecycle delivery.
+        if self
+            .table
+            .get(pid)
+            .is_some_and(|process| process.flags.is_fiber)
+        {
+            self.drain_native_process_signals(pid);
+            if self.defer_fiber_polls {
+                if self
+                    .table
+                    .get(pid)
+                    .is_some_and(|process| process.pending_trap.is_some())
+                {
+                    self.table.publish_pending_trap(pid);
+                }
+                return;
+            }
+            self.poll_fiber_trap(pid);
+            return;
         }
 
         let noop_waker = futures_util::task::noop_waker_ref();

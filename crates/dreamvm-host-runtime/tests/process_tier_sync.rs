@@ -228,6 +228,44 @@ fn sync_finite_init_timeout_kills_the_pid_and_reports_timeout() {
     drop(vm);
 }
 
+#[test]
+fn trapping_fiber_receives_a_linked_native_process_exit() {
+    let vm = booted_vm();
+    let node = vm.node().clone();
+    let (tx, rx) = channel::<()>();
+
+    let observer = node
+        .spawn_process(
+            ProcessSpec::fiber(atom("fiber_exit_observer"), move |fiber| {
+                loop {
+                    if let Delivery::Exit { .. } = fiber.recv::<i64>() {
+                        tx.send(()).ok();
+                        return Ok(());
+                    }
+                }
+            })
+            .trap_exit(true),
+        )
+        .expect("spawn trapping fiber");
+
+    let (release_tx, release_rx) = channel::<()>();
+
+    node.spawn_process(
+        ProcessSpec::thread(atom("failing_linked_task"), move |mut ctx| {
+            ctx.ready();
+            release_rx.recv().expect("release linked worker");
+            Err(ExitReason::shutdown("worker_failed".to_owned()))
+        })
+        .link_to_parent(observer.pid().clone()),
+    )
+    .expect("spawn linked thread process");
+    release_tx.send(()).expect("release linked worker");
+
+    rx.recv_timeout(Duration::from_secs(5))
+        .expect("the trapping fiber received its linked peer's exit");
+    drop(vm);
+}
+
 // ===========================================================================
 // A fiber name collision fails the spawn loudly (the OTP {already_started, Pid}
 // posture), BEFORE depositing a second fiber.

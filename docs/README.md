@@ -6,6 +6,7 @@ example.
 ## Build with Rust and BEAM
 
 - [Run the native counter example](../examples/native-counter/)
+- [Choose a Rust process home](../examples/process-homes/)
 - [Supervise a Rust service from Elixir](../examples/supervised-counter/)
 - [Rust and BEAM interoperability](rust-interop/README.md)
 - [Coming from Rust](rust-interop/11-coming-from-rust.md)

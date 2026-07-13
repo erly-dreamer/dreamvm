@@ -5980,16 +5980,16 @@ impl ProcessTable {
                     // own `priority_links` half, not carried on the signal.
                     priority: false,
                 });
-                // Only a Waiting (parked) process needs an explicit wakeup: it
-                // is not on the run queue, so without `pool.wake` it would never
-                // get a slot to drain the queued exit. A process that is already
-                // Runnable (or Running this slot) is already scheduled and will
-                // drain the signal at its next `LoopRec`; waking it again would
-                // double-enqueue its PID and break the run-queue/task-map
-                // invariant. (OTP `erts_proc_notify_new_sig` likewise only
-                // schedules a process that is not already in a run queue.)
+                // A parked receiver needs an explicit wakeup. Waiting processes
+                // are flipped runnable here. TrapWaiting processes stay parked,
+                // but enter the scheduler's signal-wakeup drain so an observable
+                // exit can interrupt the trap (or, for fibers, become a mailbox
+                // lifecycle delivery). Runnable/Running processes are already
+                // scheduled; waking them again would double-enqueue their pid.
                 if linked_proc.wake_eligible() {
                     linked_proc.status = ProcessStatus::Runnable;
+                    self.pending_wakeups.push(link_pid.clone());
+                } else if linked_proc.status == ProcessStatus::TrapWaiting {
                     self.pending_wakeups.push(link_pid.clone());
                 }
             }

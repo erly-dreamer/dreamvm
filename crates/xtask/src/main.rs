@@ -560,6 +560,9 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
     let example_manifest = root
         .workspace_root
         .join("examples/native-counter/Cargo.toml");
+    let process_homes_manifest = root
+        .workspace_root
+        .join("examples/process-homes/Cargo.toml");
 
     let fixture = MetadataCommand::new()
         .manifest_path(&manifest)
@@ -654,6 +657,47 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
         ));
     }
 
+    let process_homes = MetadataCommand::new()
+        .manifest_path(&process_homes_manifest)
+        .no_deps()
+        .exec()
+        .map_err(|error| format!("could not read process-homes metadata: {error}"))?;
+    let process_homes_package = process_homes
+        .packages
+        .iter()
+        .find(|package| package.name.as_str() == "dreamvm-process-homes-example")
+        .ok_or_else(|| "examples must include dreamvm-process-homes-example".to_owned())?;
+    let process_homes_dependencies = dependencies(process_homes_package);
+    if process_homes_dependencies != expected_example {
+        return Err(format!(
+            "process-homes must depend only on dreamvm-native; found {process_homes_dependencies:?}"
+        ));
+    }
+    let process_homes_graph = MetadataCommand::new()
+        .manifest_path(&process_homes_manifest)
+        .exec()
+        .map_err(|error| format!("could not resolve process-homes graph: {error}"))?;
+    if process_homes_graph
+        .packages
+        .iter()
+        .any(|package| package.name.as_str() == "dreamvm-cli")
+    {
+        return Err("process-homes must not pull in dreamvm-cli".to_owned());
+    }
+    let archive_features = process_homes_graph
+        .resolve
+        .as_ref()
+        .into_iter()
+        .flat_map(|resolve| &resolve.nodes)
+        .flat_map(|node| &node.features)
+        .filter(|feature| matches!(feature.as_str(), "embedded-otp" | "embedded-elixir"))
+        .collect::<Vec<_>>();
+    if !archive_features.is_empty() {
+        return Err(format!(
+            "process-homes must not enable embedded runtime archives; found {archive_features:?}"
+        ));
+    }
+
     // Compile this library without dev dependencies first. The fixture exists
     // to catch macros accidentally resolving through its dev-only component.
     let normal_build = Command::new("cargo")
@@ -713,6 +757,25 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
         return Err(format!(
             "native-counter example failed (exit {})",
             example_status.code().unwrap_or(-1)
+        ));
+    }
+
+    let process_homes_status = Command::new("cargo")
+        .current_dir(&root.workspace_root)
+        .env("CARGO_TARGET_DIR", root.target_directory.as_str())
+        .args([
+            "test",
+            "--frozen",
+            "--manifest-path",
+            process_homes_manifest.as_str(),
+            "--all-targets",
+        ])
+        .status()
+        .map_err(|error| format!("failed to run process-homes example: {error}"))?;
+    if !process_homes_status.success() {
+        return Err(format!(
+            "process-homes example failed (exit {})",
+            process_homes_status.code().unwrap_or(-1)
         ));
     }
 

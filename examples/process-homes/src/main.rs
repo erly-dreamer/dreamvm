@@ -1,0 +1,226 @@
+use std::sync::mpsc;
+use std::time::Duration;
+
+use dreamvm_native::prelude::*;
+
+#[derive(Clone, Debug, Decode, Encode, PartialEq, Eq)]
+#[term(tuple)]
+struct JobResult {
+    value: u64,
+}
+
+#[derive(Clone, Decode, Encode, Request)]
+#[reply(JobResult)]
+enum JobProtocol {
+    Run(u64),
+    Block(u64),
+    Await,
+    Completed(JobResult),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RunReport {
+    result: JobResult,
+    otp_modules_unavailable: bool,
+    thread_overflow_rejected: bool,
+    worker_exit_observed: bool,
+    shutdown: ShutdownOutcome,
+}
+
+fn atom(name: &str) -> Atom {
+    Atom::from_utf8(name.as_bytes()).expect("example names are valid atoms")
+}
+
+fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
+    // Thread processes are deliberately scarce. A blocking integration should
+    // meet a visible admission limit instead of quietly creating more threads.
+    let dream = Dream::start(DreamConfig::new().thread_ceiling(1))?;
+    let node = dream.node();
+
+    // This VM has no runtime bundle or loose code path. The job below is a
+    // native process system; it does not quietly depend on OTP modules.
+    let otp_modules_unavailable = matches!(
+        node.eval_blocking::<Vec<u64>, Vec<u64>>("lists", "reverse", &[vec![1, 2, 3]]),
+        Err(EvalError::Raised(ref exception)) if exception.to_string().contains("undef")
+    );
+    assert!(
+        otp_modules_unavailable,
+        "a minimal DREAM must not load lists from an implicit OTP tree"
+    );
+
+    let (fiber_waiting_tx, fiber_waiting_rx) = mpsc::channel();
+    let (worker_exit_tx, worker_exit_rx) = mpsc::channel();
+    let fiber_node = node.clone();
+    let result_board = node.spawn_process(
+        ProcessSpec::fiber(atom("result_board"), move |fiber| {
+            loop {
+                if let Delivery::Call {
+                    msg: JobProtocol::Await,
+                    from,
+                } = fiber.recv::<JobProtocol>()
+                {
+                    fiber_waiting_tx.send(()).ok();
+                    let mut result = None;
+                    let mut worker_exited = false;
+                    loop {
+                        match fiber.recv::<JobProtocol>() {
+                            Delivery::Info(JobProtocol::Completed(completed)) => {
+                                result = Some(completed);
+                            }
+                            Delivery::Exit { .. } => {
+                                worker_exited = true;
+                                worker_exit_tx.send(()).ok();
+                            }
+                            _ => {}
+                        }
+                        if let (Some(result), true) = (&result, worker_exited) {
+                            let _ = from.reply_via(&fiber_node, result.clone());
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        // Fiber stacks are cheap but finite. Size them for the straight-line
+        // work they actually perform.
+        .stack_size(128 * 1024)
+        // Links normally propagate exits. This process opts into observing the
+        // worker's exit as a typed lifecycle delivery instead.
+        .trap_exit(true)
+        .init_timeout(Duration::from_secs(1)),
+    )?;
+
+    let thread_node = node.clone();
+    let blocking_worker = node.spawn_process(
+        ProcessSpec::thread(atom("blocking_worker"), move |mut ctx| {
+            loop {
+                match ctx.recv::<JobProtocol>() {
+                    Some(Delivery::Call {
+                        msg: JobProtocol::Block(input),
+                        from,
+                    }) => {
+                        // This stands in for a blocking C library or device API.
+                        // Blocking is expected in the thread home.
+                        std::thread::sleep(Duration::from_millis(20));
+                        let result = JobResult { value: input * 2 };
+                        let _ = from.reply_via(&thread_node, result);
+
+                        // The fault is isolated to this process. Its linked,
+                        // trap-exit peer observes the lifecycle event while the
+                        // coordinator and VM continue running.
+                        return Err(ExitReason::shutdown("job_worker_retired".to_owned()));
+                    }
+                    Some(_) => {}
+                    None => return Ok(()),
+                }
+            }
+        })
+        .link_to_parent(result_board.pid().clone())
+        .init_timeout(Duration::from_secs(1)),
+    )?;
+
+    // The worker holds the only thread permit for its lifetime. Admission is
+    // immediate and explicit: this second process is rejected, not queued.
+    let overflow = ProcessSpec::thread(atom("overflow"), |mut ctx| {
+        ctx.ready();
+        Ok(())
+    });
+    let thread_overflow_rejected = matches!(
+        node.spawn_process(overflow),
+        Err(SpawnProcessError::PoolSaturated)
+    );
+
+    let async_node = node.clone();
+    let async_worker = blocking_worker.clone();
+    let async_result_board = result_board.clone();
+    let coordinator = node.spawn_process(
+        ProcessSpec::async_task(atom("coordinator"), move |mut ctx| async move {
+            loop {
+                match ctx.recv::<JobProtocol>().await {
+                    Some(Delivery::Call {
+                        msg: JobProtocol::Run(input),
+                        from,
+                    }) => {
+                        // The async home can await another process without
+                        // occupying a scheduler thread or an OS worker thread.
+                        let result = async_worker
+                            .call(JobProtocol::Block(input), Duration::from_secs(1))
+                            .await
+                            .map_err(|error| {
+                                ExitReason::shutdown(format!("blocking worker failed: {error}"))
+                            })?;
+                        async_result_board
+                            .send(JobProtocol::Completed(result.clone()))
+                            .await
+                            .map_err(|error| {
+                                ExitReason::shutdown(format!("result delivery failed: {error}"))
+                            })?;
+                        let _ = from.reply_via(&async_node, result);
+                    }
+                    Some(_) => {}
+                    None => return Ok(()),
+                }
+            }
+        })
+        .init_timeout(Duration::from_secs(1)),
+    )?;
+
+    // The fiber reads like blocking code, but its recv parks only the fiber.
+    // While this host thread waits for its reply, the VM remains free to run
+    // the coordinator and deliver the completion message.
+    let waiting_board = result_board.clone();
+    let waiting_host = std::thread::spawn(move || waiting_board.call_blocking(JobProtocol::Await));
+    fiber_waiting_rx.recv_timeout(Duration::from_secs(1))?;
+
+    let coordinator_result = coordinator.call_blocking(JobProtocol::Run(input))?;
+    let fiber_result = waiting_host
+        .join()
+        .expect("result waiter thread must not panic")?;
+    worker_exit_rx.recv_timeout(Duration::from_secs(1))?;
+    assert_eq!(coordinator_result, fiber_result);
+
+    let shutdown = dream.stop();
+    Ok(RunReport {
+        result: fiber_result,
+        otp_modules_unavailable,
+        thread_overflow_rejected,
+        worker_exit_observed: true,
+        shutdown,
+    })
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let report = run_job(21)?;
+    println!("job result: {}", report.result.value);
+    println!("runtime: minimal");
+    println!(
+        "thread overflow: {}",
+        if report.thread_overflow_rejected {
+            "rejected"
+        } else {
+            "accepted"
+        }
+    );
+    println!("worker exit: observed");
+    println!("shutdown: {:?}", report.shutdown);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_job_uses_each_process_home_and_stops_cleanly() {
+        assert_eq!(
+            run_job(21).expect("example job completes"),
+            RunReport {
+                result: JobResult { value: 42 },
+                otp_modules_unavailable: true,
+                thread_overflow_rejected: true,
+                worker_exit_observed: true,
+                shutdown: ShutdownOutcome::Drained,
+            }
+        );
+    }
+}
