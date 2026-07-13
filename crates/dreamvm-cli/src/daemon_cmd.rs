@@ -138,29 +138,12 @@ fn notes_quiet() -> bool {
         || QUIET_LAUNCHER.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Whether the SERVING scheduler set runs steal-on-idle. DEFAULT: `false`
-/// (steal-OFF) -- serving stays on the carve-out, byte-identical to the pre-flip
-/// shipped behaviour, because the +S4 saturation gate on 2026-07-04 found the ADR
-/// 0022 migration-delivery seam STILL misroutes `gen_server:call` replies under
-/// steal-on serving (a `{[alias|Ref], _}` reply landing on the wrong process --
-/// the exact smoking gun; reproduced twice, once client-visible; steal-off is
-/// clean). The message + signal FIFO folds are repaired, but the alias
-/// cross-scheduler reply-ROUTING seam is not, so the flip is BLOCKED on that fix.
+/// Whether serving schedulers steal runnable work while idle.
 ///
-/// Whether the serving path runs steal-on-idle. Default ON (2026-07-05, HOP 15):
-/// serving joins the compute steal-on-idle scaling curve now that the ADR 0022
-/// alias cross-scheduler reply-routing seam is repaired -- the spurious `noproc`
-/// DOWN that a `gen:do_call/4` monitor fired for a LIVE target migrated off its
-/// pure-`home_of` scheduler (leaking the `{alias,demonitor}` alias and orphaning
-/// the reply to `handle_info`) is fixed by the directory-authoritative monitor
-/// route (`ProcessTable::route_delivery_via_directory`), and the +S4 saturation
-/// gate (`serving_saturation_steal_on`) is deterministically clean (0 misroutes,
-/// ~15-17k cross-scheduler migrations/run, 5/5). See
-/// `docs/perf/experiments/serving-multisched-stall.md` HOP 15.
-///
-/// `DREAM_SERVING_STEAL=off` (or `0` / `false` / `no`, case-insensitive) is the
-/// escape hatch back to the serving steal carve-out (the pre-HOP-15 behaviour),
-/// for diagnosing a future serving-migration regression without a rebuild.
+/// Stealing is enabled by default. `DREAM_SERVING_STEAL=off` (also `0`,
+/// `false`, or `no`) disables it as a diagnostic escape hatch. Alias monitor
+/// and reply routing use the residency directory, so migrated serving
+/// processes are no longer a reason to disable stealing.
 fn serving_steal_enabled() -> bool {
     match std::env::var("DREAM_SERVING_STEAL") {
         Ok(v) => {
@@ -5034,11 +5017,9 @@ struct ShimSiblings {
     inbox_notifies: Vec<std::sync::Arc<tokio::sync::Notify>>,
     /// The running sibling thread join handles.
     handles: Vec<std::thread::JoinHandle<()>>,
-    /// The shared steal-enable gate for the whole scheduler set (primary +
-    /// siblings share one `Arc<AtomicBool>`). Held so the serve loop can flip
-    /// steal OFF at the shim->serve handoff -- steal is safe for the shim's
-    /// compute children but unsafe for socket-pinned serving handlers. See
-    /// `Scheduler::steal_enabled_handle` and the serving-stall fix.
+    /// The shared steal-enable gate for the whole scheduler set. Retained so
+    /// the serving loop can apply the `DREAM_SERVING_STEAL` override when it
+    /// reuses the shim's sibling threads.
     steal_enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -5054,11 +5035,8 @@ impl ShimSiblings {
         }
     }
 
-    /// Flip the shared steal gate OFF for the whole reused scheduler set. Called
-    /// at the shim->serve handoff, BEFORE the serve loop starts: the shim ran the
-    /// compute phase with steal ON, but serving must not migrate socket-pinned
-    /// connection handlers. `Relaxed` matches the idle-arm probe's load; a running
-    /// sibling observes it on its next park/probe trip.
+    /// Disable stealing for the whole reused scheduler set. `Relaxed` matches
+    /// the idle probe's load; a running sibling observes it on its next probe.
     fn disable_steal(&self) {
         self.steal_enabled
             .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -5116,11 +5094,8 @@ impl ShimSiblings {
 /// At `N <= 1` (or any caller that did not opt in) it is byte-identical to a bare
 /// `run_erl_shim_flags` call: no siblings, no steal state, inert handle returned.
 ///
-/// Steal-on-idle is the SAFE lever here: a shim-spawned compute child is a
-/// runnable, CPU-bound process owning no scheduler-pinned in-flight I/O, so
-/// re-homing it is lossless (the case `dreamvm-sched`'s `steal_on_idle` harness
-/// proves). Spawn-placement (M6) stays OFF (it deadlocks pure compute at
-/// +S4/+S8); steal alone delivers the parallel-compute win.
+/// Steal-on-idle moves only processes that pass the scheduler's migration pin
+/// checks. Fresh-child placement remains separate and disabled by default.
 fn run_erl_shim_flags_scaled(
     scheduler: &mut Scheduler,
     args: &DaemonArgs,
@@ -5140,25 +5115,10 @@ fn run_erl_shim_flags_scaled(
         return Ok((exit, ShimSiblings::none()));
     }
 
-    // Build the N-1 siblings off the borrowed primary with steal-on-idle ON, so
-    // idle siblings pull runnable compute children off the busy primary while the
-    // shim drives it synchronously below (the escript / `-eval` / `-run` / `-s`
-    // parallel-compute lever -- steal is SAFE here: the shim's children are
-    // runnable, CPU-bound, and hold no scheduler-pinned I/O).
-    //
-    // PHASE-SCOPED (serving-stall fix): these shim siblings are NOT torn down
-    // between the shim and the serve loop -- on the dist-less path they are handed
-    // to the serve loop as `shim_siblings` and REUSED as-is. Steal is unsafe for
-    // SERVING: an idle sibling steals a connection handler that carries
-    // scheduler-pinned socket I/O (active-mode reader registration + in-flight
-    // `ssl:send` traps bound to the origin scheduler) and the per-scheduler-inbox
-    // transport breaks per-sender-pair FIFO across the move -- severing the socket
-    // and misrouting the channel/gen_call replies, stalling the round-trip forever
-    // and eventually crashing the `application_controller`
-    // (`docs/perf/experiments/serving-multisched-stall.md`). So steal stays ON for
-    // the compute phase here and is flipped OFF at the shim->serve handoff via
-    // `ShimSiblings::disable_steal()` (the shared `steal_enabled` gate), BEFORE the
-    // serve loop starts. See `drive_scheduler_until_signal`'s reuse branch.
+    // Build N-1 siblings with stealing enabled so scripted workloads can spread
+    // runnable children beyond the primary. The siblings remain alive when the
+    // shim hands off to the serving loop; that loop applies the optional
+    // `DREAM_SERVING_STEAL` override to their shared gate.
     let siblings = SchedulerSet::build_siblings_for(scheduler, n, /* enable_steal */ true);
 
     // Drive each sibling on its own OS thread (entered into the live tokio runtime
@@ -8162,106 +8122,25 @@ async fn drive_scheduler_until_signal(
         // already-wired primary; the sibling threads keep running (their handles
         // live in `shim_siblings`). No fresh siblings to drive from here.
         //
-        // SERVING STEAL CARVE-OUT (still steal-OFF by default, 2026-07-04): the
-        // shim ran its compute phase with steal ON (escript / `-eval` parallel
-        // work); entering the SERVING phase we flip the shared steal gate OFF for
-        // the whole reused set (primary + siblings share one `Arc<AtomicBool>`)
-        // BEFORE serving starts. Steal-on serving was GATED on the +S4 saturation
-        // correctness run and it FAILED: the ADR 0022 alias cross-scheduler
-        // reply-ROUTING seam still misroutes `gen_server:call` replies (a
-        // `{[alias|Ref], _}` reply landing on the WRONG process -- reproduced twice
-        // at +S4, once client-visible; the message/signal FIFO folds are repaired
-        // but the alias reply-routing hop is not). So serving stays on the
-        // carve-out until that seam is fixed. See
-        // `docs/perf/experiments/serving-multisched-stall.md` "GATE EXECUTED".
-        //
-        // `DREAM_SERVING_STEAL=on` opts serving INTO steal-on-idle -- the
-        // repro/measurement gate for the seam-repair follow-up (reproduces the
-        // misroute + drives the +S serving scale-out). Default (unset) keeps the
-        // carve-out, byte-identical to the pre-2026-07-04 shipped behaviour.
+        // The reused set already has stealing enabled. Apply the diagnostic
+        // override before serving starts without rebuilding the scheduler set.
         if !serving_steal_enabled() {
             shim_siblings.disable_steal();
         }
         (scheduler, Vec::new())
     } else {
         let mut set_schedulers = SchedulerSet::build(scheduler, n).into_schedulers();
-        // K-A: ENABLE steal-on-idle at N>1 on this (NON-distributed) drive path.
-        //
-        // This is the compute/`-eval`/single-node path. With steal-on-idle on, an
-        // idle sibling pulls RUNNABLE processes off the busy primary's run queue, so
-        // a parallel-independent-compute burst (all spawned on the primary) actually
-        // spreads across the N scheduler threads -- the lever that turns `+S N` from
-        // a near-no-op into real scaling. The migration handoff itself is proven by
-        // `dreamvm-sched`'s `steal_on_idle` + `migration_handoff` harnesses (no loss
-        // / no duplication / bounded migrations).
-        //
-        // Why steal is safe HERE but spawn-PLACEMENT (M6) and the DISTRIBUTED
-        // serving path are not:
-        //   - The ADR 0014 hazard is migrating a process with *in-flight async I/O*
-        //     (a Phoenix/ThousandIsland acceptor blocked on `ssl:transport_accept`,
-        //     or a handler carrying a connection socket whose reactor registration is
-        //     bound to its origin scheduler). Re-homing such a process severs the
-        //     socket and the request hangs. That is the SERVING workload, which runs
-        //     on `run_until_signal` (the distributed path) and stays N=1 by
-        //     construction.
-        //   - On this non-distributed drive path the steal candidate is a RUNNABLE,
-        //     CPU-bound process (a compute child sitting in a run queue). It owns no
-        //     scheduler-pinned in-flight I/O, so re-homing it is lossless -- exactly
-        //     the case the steal harness exercises. Steal-on-idle only ever migrates
-        //     a runnable process probed from a sibling's run queue.
-        //   - Spawn-PLACEMENT (M6) is held OFF below: it re-homes a freshly-spawned
-        //     child at its first enqueue, which DEADLOCKS even pure compute at
-        //     +S4/+S8 (wakeup-loss/livelock in the re-home path) and severs an
-        //     inherited socket for serving. Steal-on-idle gives the parallel-compute
-        //     win WITHOUT it -- the safe lever stands alone.
-        // Inert at N=1 (no siblings, no steal state installed).
-        //
-        // SERVING STEAL CARVE-OUT (still steal-OFF by default, 2026-07-04): this
-        // (fresh-build) branch is the distributed serving daemon's scheduler set.
-        // Steal-on-idle is the COMPUTE default, but the SERVING path holds it OFF:
-        // the +S4 saturation gate FAILED with steal-on serving -- the ADR 0022
-        // alias cross-scheduler reply-ROUTING seam still misroutes
-        // `gen_server:call` replies (a `{[alias|Ref], _}` reply to the WRONG
-        // process; the message/signal FIFO folds are repaired but the alias
-        // reply-routing hop is not). Matched by the shim->serve reuse-path
-        // carve-out above. `DREAM_SERVING_STEAL=on` opts INTO steal-on serving --
-        // the repro/measurement gate for the seam-repair follow-up. Default (unset)
-        // keeps `steal_on = false`, byte-identical to the pre-2026-07-04 shipped
-        // behaviour. See `docs/perf/experiments/serving-multisched-stall.md`
-        // "GATE EXECUTED".
+        // A fresh scheduler set uses the same serving policy as a set reused
+        // from the command shim. Stealing is on by default and migration pin
+        // checks keep scheduler-bound work resident.
         let steal_on = serving_steal_enabled();
         for s in set_schedulers.iter_mut() {
             s.set_steal_enabled(steal_on);
         }
-        // Multi-scheduler M6 spawn-placement balancing is held OFF -- the SAME
-        // async-I/O-migration hazard that keeps steal-on-idle off the serving path,
-        // surfacing at spawn time. The hoped-for safe increment was to distribute
-        // freshly-spawned children across schedulers at their first enqueue (OTP's
-        // emigrate-at-enqueue, `select_enqueue_run_queue` ->
-        // `erts_check_emigration_need`, `erl_process.c:6660`), on the assumption that
-        // a never-run child owns no I/O and so re-homes cleanly. That assumption is
-        // FALSE for the serving connection-handler pattern: ThousandIsland's acceptor
-        // hands the freshly-accepted CONNECTION SOCKET to the handler process it
-        // spawns, so that child is NOT pristine -- it carries a socket resource whose
-        // reactor registration is bound to the acceptor's scheduler. Re-homing it
-        // severs the socket, and the WS upgrade never completes (MEASURED 2026-06-14:
-        // `+S 32` placement-ON => 4/4 clients error, 0 roundtrips; placement-OFF =>
-        // 0 errors, serves correctly). Placement-ON also DEADLOCKS pure compute at
-        // +S4/+S8 (K-A scoping). So the daemon keeps STATIC placement: a child stays
-        // on the scheduler it spawned on, routing kept coherent by the spawn-time
-        // override publish in `drain_spawn_intents`. The M6 mechanism is compiled +
-        // proven to spread load by `tests/spawn_placement_balancing.rs`, but it is
-        // only safe for workloads whose spawned children own no inherited I/O and do
-        // not trip the re-home deadlock; making it safe needs the socket resource to
-        // migrate WITH the process plus the deadlock fix (ADR 0014 "After R6"; see
-        // `docs/crates/dreamvm-sched.md` the M6 + R6 plan). Inert at N=1 (no sibling
-        // outbox).
-        //
-        // MEASUREMENT ESCAPE HATCH (R6 increment #2, socket-resource migration
-        // investigation). `DREAM_SPAWN_PLACEMENT=1` flips M6 spawn-placement ON so
-        // the inherited-socket hazard + deadlock can be RE-MEASURED on the real rig.
-        // Default unset => OFF => production behaviour byte-identical to before. This
-        // is a diagnostic gate, not a shipped knob.
+        // Fresh-child placement remains disabled. A new child may already own a
+        // resource inherited from its parent, and the high-scheduler-count
+        // regression still demonstrates a deadlock in this path. The environment
+        // switch exists only to reproduce and measure those failures.
         let spawn_placement_on = std::env::var_os("DREAM_SPAWN_PLACEMENT")
             .map(|v| v == "1")
             .unwrap_or(false);
@@ -8271,8 +8150,7 @@ async fn drive_scheduler_until_signal(
         if spawn_placement_on {
             tracing::warn!(
                 target: "dreamvm_cli::daemon",
-                "DREAM_SPAWN_PLACEMENT=1: M6 spawn-placement ON (diagnostic; \
-                 inherited-socket re-homing under measurement)"
+                "DREAM_SPAWN_PLACEMENT=1: fresh-child placement enabled for diagnostics"
             );
         }
         let primary = set_schedulers.remove(0); // primary = index 0
@@ -8374,28 +8252,12 @@ async fn drive_scheduler_until_signal(
                 let published = effective_ms.unwrap_or(u64::MAX - 1);
                 effective_timeout_ms_drive.store(published, Ordering::Release);
                 scheduler.begin_shutdown_drain();
-                // Serving steal-ON gate observability: report the cross-scheduler
-                // migration total since boot at wind-down. Emitted ONLY under the
-                // `DREAM_SERVING_STEAL=on` measurement mode at N>1 -- the default
-                // (steal-off) serving path keeps its shutdown output byte-identical
-                // to the pre-flip shipped behaviour. This is the authoritative
-                // gate-(c) signal for the +S serving saturation run: a nonzero
-                // count proves work actually migrated off the boot scheduler (the
-                // seam was exercised). Off the hot path (fires once, at teardown).
-                // See `docs/perf/experiments/serving-multisched-stall.md`.
+                // Report the migration count once at teardown when a
+                // multi-scheduler serving set had stealing enabled. This lets the
+                // saturation test prove that it exercised the migration path.
                 if n > 1 && serving_steal_enabled() {
-                    // GATE-CAPTURE: this measurement line MUST reach the gate's
-                    // captured log. On the serve-loop / `--sys-config` / endpoint
-                    // boot path the daemon's fd 1 is reopened (embedded-OTP io-tree
-                    // / discard sink), so a `daemon_note!` = `println!` to stdout is
-                    // LOST even under a `> log 2>&1` redirect. Route it through
-                    // `tracing::info!` instead: the subscriber writes to the
-                    // `DREAM_LOG_FILE` file sink directly (opened in Rust, not fd 1),
-                    // so the gate's `parse_migration_count` has a line to read and
-                    // the non-vacuous-log tripwire passes on a clean run. `info`-gated
-                    // (the gate sets `DREAM_LOG=info`); silent for a normal daemon.
-                    // See `serving_saturation_steal_on.rs` + the stall doc's
-                    // "KNOWN GATE-USABILITY DEFECT".
+                    // Use tracing rather than stdout: embedded OTP may reopen fd 1,
+                    // while the test's log-file subscriber remains available.
                     tracing::info!(
                         "dreamvm daemon: scheduler wind-down: {} schedulers, \
                              {} cross-scheduler migrations since boot",
