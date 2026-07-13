@@ -48,12 +48,13 @@ operations.
 - `node` exposes the application-facing host-runtime `Node` handle.
 - `stub_server` starts a typed closure under a real registered name and returns
   a `ProcessHandle` for ordinary typed calls.
-- `sink`, `assert_received`, `try_received`, and `assert_no_message` support
-  message assertions through a native sink process.
+- `sink`, `receive`, `try_receive`, and the assertion helpers inspect messages
+  delivered through a native sink process.
 - `drain` fences work accepted before the call and waits for finite runnable
   scheduler work and native mailbox delivery to quiesce. Parked processes,
   future timers, and idle services remain alive.
-- `kill` asynchronously requests normal termination of a local pid.
+- `kill` asynchronously requests normal termination of a local pid and reports
+  when the scheduler can no longer accept the request.
 - `load_erl`, `eval_erl`, and `eval_ex` run against the persistent VM, so inline
   code can call registered native services.
 
@@ -122,14 +123,18 @@ an xtask responsibility and runs against the pinned OTP version.
 
 ## Errors and assertions
 
-`TestVmError` covers VM failures, toolchain discovery, inline source, eval, and
-oracle setup. `VmError` and `EvalError` remain available for structured
-inspection where the underlying runtime provides it.
+`TestVmError` covers VM failures, toolchain discovery, inline source, eval,
+message decoding, receive deadlines, and stopped persistent runtimes. Decode
+errors retain their `ConvError` source. `VmError` and `EvalError` remain
+available for structured inspection where the underlying runtime provides it.
 
-`LiveVm::assert_received` waits one second and panics on timeout or decode
-failure. `try_received` returns `None` for both an empty channel and a stopped
-sink, and panics on decode failure. Call `drain` before negative assertions so
-accepted work has reached the sink.
+Use `assert_received` for the common case; it waits one second and prints the
+typed failure when the assertion fails. `assert_received_within` accepts an
+explicit deadline. Tests that need to inspect failures can use `receive`, which
+returns `ReceiveTimeout`, `SinkStopped`, or `Decode` through `TestVmError`.
+`try_receive` returns `Ok(None)` only when the sink is currently empty; a
+stopped sink remains distinguishable as an error. Call `drain` before a
+negative assertion when delivery may still be in flight.
 
 ## Ownership and layering
 

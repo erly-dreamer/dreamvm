@@ -6,7 +6,9 @@
 //! outside the scheduler.
 //!
 //! - [`LiveVm::sink`] is the name tests send to (`node.send(vm.sink(), &msg)`).
-//! - [`LiveVm::assert_received`] / [`LiveVm::assert_no_message`] read the sink.
+//! - [`LiveVm::receive`] and [`LiveVm::try_receive`] provide typed results.
+//! - [`LiveVm::assert_received`] / [`LiveVm::assert_no_message`] are assertion
+//!   sugar for ordinary tests.
 //! - [`LiveVm::drain`] fences accepted VM ingress and waits for finite runnable
 //!   scheduler work and native mailbox delivery to quiesce.
 //! - [`LiveVm::kill`] terminates a local pid.
@@ -26,8 +28,8 @@ use erly_symbols::{Atom, Pid};
 /// The registered name of the facade's message sink.
 const SINK_NAME: &str = "dreamvm_test_sink";
 
-/// How long [`LiveVm::assert_received`] waits for a message before failing.
-const RECV_TIMEOUT: Duration = Duration::from_secs(1);
+/// Default wait used by [`LiveVm::assert_received`].
+const DEFAULT_RECEIVE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// A native process that forwards every message it receives to a channel the
 /// facade drains. The term is detached off-heap (heap-independent, `Send`)
@@ -185,33 +187,74 @@ impl LiveVm {
 
     /// Receive the next sink message and decode it as `T`.
     ///
-    /// # Panics
+    /// This is the fallible counterpart to [`Self::assert_received`]. Use it
+    /// when a test needs to inspect timeout, shutdown, or conversion failures.
     ///
-    /// Panics when no message arrives within one second or the term cannot be
-    /// decoded as `T`.
-    pub fn assert_received<T: Decode>(&self) -> T {
+    /// # Errors
+    ///
+    /// Returns [`TestVmError::ReceiveTimeout`](crate::TestVmError::ReceiveTimeout)
+    /// when `timeout` elapses,
+    /// [`TestVmError::SinkStopped`](crate::TestVmError::SinkStopped) when the
+    /// sink has stopped, or [`TestVmError::Decode`](crate::TestVmError::Decode)
+    /// when the message does not match `T`.
+    pub fn receive<T: Decode>(&self, timeout: Duration) -> Result<T, crate::TestVmError> {
         let term = self
             .sink_rx
-            .recv_timeout(RECV_TIMEOUT)
-            .expect("assert_received: no message arrived within the timeout");
-        T::decode(TermRef::new(term.as_term()))
-            .expect("assert_received: message did not decode into the requested type")
+            .recv_timeout(timeout)
+            .map_err(|error| match error {
+                std::sync::mpsc::RecvTimeoutError::Timeout => {
+                    crate::TestVmError::ReceiveTimeout { timeout }
+                }
+                std::sync::mpsc::RecvTimeoutError::Disconnected => crate::TestVmError::SinkStopped,
+            })?;
+        T::decode(TermRef::new(term.as_term())).map_err(crate::TestVmError::Decode)
+    }
+
+    /// Receive the next sink message and decode it as `T`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when no message arrives within one second, the sink has stopped,
+    /// or the term cannot be decoded as `T`. Use [`Self::assert_received_within`]
+    /// to choose another deadline or [`Self::receive`] to inspect the error.
+    pub fn assert_received<T: Decode>(&self) -> T {
+        self.assert_received_within(DEFAULT_RECEIVE_TIMEOUT)
+    }
+
+    /// Receive the next sink message before `timeout` and decode it as `T`.
+    ///
+    /// # Panics
+    ///
+    /// Panics with the structured [`TestVmError`](crate::TestVmError) message
+    /// when the deadline elapses, the sink has stopped, or decoding fails.
+    pub fn assert_received_within<T: Decode>(&self, timeout: Duration) -> T {
+        self.receive(timeout)
+            .unwrap_or_else(|error| panic!("LiveVm::assert_received: {error}"))
     }
 
     /// Decode and return the next pending sink message.
     ///
-    /// Returns `None` when no message is pending or the sink has stopped. Call
+    /// Returns `Ok(None)` when no message is pending. A stopped sink is an
+    /// error, so an empty mailbox cannot be confused with a stopped VM. Call
     /// [`Self::drain`] first when a delivery may still be in flight.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics when a pending term cannot be decoded as `T`.
-    pub fn try_received<T: Decode>(&self) -> Option<T> {
-        let term = self.sink_rx.try_recv().ok()?;
-        Some(
-            T::decode(TermRef::new(term.as_term()))
-                .expect("try_received: message did not decode into the requested type"),
-        )
+    /// Returns [`TestVmError::SinkStopped`](crate::TestVmError::SinkStopped)
+    /// when the sink has stopped or
+    /// [`TestVmError::Decode`](crate::TestVmError::Decode) when a pending
+    /// message does not match `T`.
+    pub fn try_receive<T: Decode>(&self) -> Result<Option<T>, crate::TestVmError> {
+        let term = match self.sink_rx.try_recv() {
+            Ok(term) => term,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(None),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                return Err(crate::TestVmError::SinkStopped);
+            }
+        };
+        T::decode(TermRef::new(term.as_term()))
+            .map(Some)
+            .map_err(crate::TestVmError::Decode)
     }
 
     /// Assert that the sink has no pending message.
@@ -235,10 +278,13 @@ impl LiveVm {
     ///
     /// The request is asynchronous. Call [`Self::drain`] before asserting on
     /// process cleanup.
-    pub fn kill(&self, pid: Pid) {
-        let _ = self
-            .host_op_tx
-            .send(HostOp::TerminateLocal { pid, reason: None });
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TestVmError::SchedulerStopped`](crate::TestVmError::SchedulerStopped)
+    /// when the scheduler can no longer accept the request.
+    pub fn kill(&self, pid: Pid) -> Result<(), crate::TestVmError> {
+        request_termination(&self.host_op_tx, pid)
     }
 
     // -----------------------------------------------------------------------
@@ -334,6 +380,12 @@ impl LiveVm {
     }
 }
 
+fn request_termination(host_op_tx: &HostOpSender, pid: Pid) -> Result<(), crate::TestVmError> {
+    host_op_tx
+        .send(HostOp::TerminateLocal { pid, reason: None })
+        .map_err(|_| crate::TestVmError::SchedulerStopped)
+}
+
 /// `TermCall` over a live VM. Each apply runs in a transient process through
 /// `Node::eval_blocking_terms`. Entry modules autoload from the code path.
 struct LiveCall<'a>(&'a LiveVm);
@@ -409,7 +461,7 @@ mod tests {
 
         vm.drain();
         assert_eq!(
-            vm.try_received::<i64>(),
+            vm.try_receive::<i64>().expect("sink remains connected"),
             Some(42),
             "drain must not return while an accepted sink delivery is blocked behind host work"
         );
@@ -433,7 +485,7 @@ mod tests {
                 .expect("idle-VM sink send accepted before fence");
             vm.drain();
             assert_eq!(
-                vm.try_received::<i64>(),
+                vm.try_receive::<i64>().expect("sink remains connected"),
                 Some(value),
                 "fence returned before accepted send {value} was delivered"
             );
@@ -466,5 +518,31 @@ mod tests {
             started.elapsed() < Duration::from_secs(1),
             "future timers and idle processes are outside quiescence"
         );
+    }
+
+    #[test]
+    fn termination_reports_a_stopped_scheduler() {
+        let vm = LiveVm::new();
+        let host_op_tx = vm.host_op_tx.clone();
+        let pid = vm.sink_pid();
+        drop(vm);
+
+        assert!(matches!(
+            request_termination(&host_op_tx, pid),
+            Err(crate::TestVmError::SchedulerStopped)
+        ));
+    }
+
+    #[test]
+    fn try_receive_reports_a_disconnected_sink() {
+        let mut vm = LiveVm::new();
+        let (sink_tx, sink_rx) = std::sync::mpsc::channel();
+        drop(sink_tx);
+        vm.sink_rx = sink_rx;
+
+        assert!(matches!(
+            vm.try_receive::<i64>(),
+            Err(crate::TestVmError::SinkStopped)
+        ));
     }
 }

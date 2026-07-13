@@ -1,12 +1,14 @@
-//! The persistent-VM facade cluster (v0.8 C3): assert_received / assert_no_message
-//! / drain / kill over a REAL running scheduler, nothing mocked. A `Node::send`
-//! lands in the facade's sink process; the facade reads it back and asserts.
+//! Message assertions and process control over a running scheduler. A
+//! `Node::send` lands in the facade's native sink process; the facade reads it
+//! back through the same public API an external test uses.
 //!
 //! The tests are synchronous (`#[test]`) because the VM runtime must not be
 //! dropped inside an async context. Async `Node::send` calls are driven through
 //! a local runtime's `block_on` rather than an `#[tokio::test]` body.
 
-use dreamvm_test::{LiveVm, Vm};
+use std::time::Duration;
+
+use dreamvm_test::{LiveVm, TestVmError, Vm};
 use tokio::runtime::Runtime;
 
 fn rt() -> Runtime {
@@ -36,7 +38,36 @@ fn assert_received_reads_a_message_and_assert_no_message_confirms_quiet() {
     // A second message round-trips independently.
     rt.block_on(node.send(vm.sink(), &7_i64))
         .expect("send again");
-    assert_eq!(vm.assert_received::<i64>(), 7);
+    assert_eq!(vm.assert_received_within::<i64>(Duration::from_secs(2)), 7);
+}
+
+#[test]
+fn receive_reports_timeout_and_decode_failures_without_panicking() {
+    let vm = LiveVm::new();
+
+    let timeout = vm
+        .receive::<i64>(Duration::from_millis(10))
+        .expect_err("an idle sink should time out");
+    assert!(matches!(
+        timeout,
+        TestVmError::ReceiveTimeout { timeout }
+            if timeout == Duration::from_millis(10)
+    ));
+
+    let rt = rt();
+    rt.block_on(vm.node().send(vm.sink(), "not an integer".to_owned()))
+        .expect("send mismatched value");
+    assert!(matches!(
+        vm.receive::<i64>(Duration::from_secs(1)),
+        Err(TestVmError::Decode(_))
+    ));
+}
+
+#[test]
+fn try_receive_reports_an_empty_sink_without_an_error() {
+    let vm = LiveVm::new();
+
+    assert!(matches!(vm.try_receive::<i64>(), Ok(None)));
 }
 
 #[test]
@@ -67,13 +98,13 @@ fn kill_removes_a_process_so_messages_no_longer_reach_it() {
 
     // Kill the sink process. Its registered name is freed on exit, so a
     // subsequent send by name resolves to nothing and drops.
-    vm.kill(vm.sink_pid());
+    vm.kill(vm.sink_pid()).expect("request sink termination");
     vm.drain();
     rt.block_on(node.send(vm.sink(), &2_i64))
         .expect("send to dead");
     vm.drain();
     assert!(
-        vm.try_received::<i64>().is_none(),
+        matches!(vm.try_receive::<i64>(), Ok(None)),
         "a message to a killed process must not be delivered"
     );
 }

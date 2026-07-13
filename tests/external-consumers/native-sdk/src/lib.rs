@@ -302,6 +302,7 @@ register_native_fiber!(native_sdk_watcher, Watcher);
 #[cfg(test)]
 mod tests {
     use std::error::Error;
+    use std::time::Duration;
 
     use crate::{Ping, Pong};
     use sdk::prelude::*;
@@ -321,6 +322,16 @@ mod tests {
         let vm = dreamvm_test::LiveVm::start(configured);
 
         assert_eq!(vm.sink().as_str(), "dreamvm_test_sink");
+        assert!(matches!(vm.try_receive::<i64>(), Ok(None)));
+        assert!(matches!(
+            vm.receive::<i64>(Duration::ZERO),
+            Err(dreamvm_test::TestVmError::ReceiveTimeout { timeout })
+                if timeout == Duration::ZERO
+        ));
+        vm.kill(vm.sink_pid())
+            .expect("the running scheduler accepts process termination");
+        vm.drain();
+        assert!(matches!(vm.try_receive::<i64>(), Ok(None)));
     }
 
     #[test]
@@ -398,6 +409,13 @@ mod tests {
         );
 
         let conversion = ConvError::wrong_type("integer", TermRef::new(&float));
+        let test_decode = dreamvm_test::TestVmError::Decode(conversion.clone());
+        assert!(
+            test_decode
+                .source()
+                .is_some_and(|error| error.is::<ConvError>())
+        );
+
         let import = ImportError::Decode(conversion);
         assert!(import.source().is_some_and(|error| error.is::<ConvError>()));
 

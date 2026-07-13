@@ -76,9 +76,24 @@ pub enum TestVmError {
     #[error("VM error: {0}")]
     Vm(#[from] VmError),
 
-    /// [`Vm::decode`] could not decode a term into the requested Rust type.
+    /// A term did not match the requested Rust type.
     #[error("decode error: {0}")]
-    Decode(String),
+    Decode(#[from] ConvError),
+
+    /// No message reached a [`LiveVm`] sink before the caller's deadline.
+    #[error("no sink message arrived within {timeout:?}")]
+    ReceiveTimeout {
+        /// The deadline supplied to [`LiveVm::receive`].
+        timeout: std::time::Duration,
+    },
+
+    /// The [`LiveVm`] message sink has stopped.
+    #[error("the LiveVm message sink has stopped")]
+    SinkStopped,
+
+    /// The persistent scheduler stopped before accepting an operation.
+    #[error("the LiveVm scheduler has stopped")]
+    SchedulerStopped,
 
     /// [`Vm::with_otp`] found no OTP install: `DREAM_OTP_ROOT` is
     /// unset and no usable `erl` answered `code:root_dir()` on `PATH`.
@@ -325,7 +340,7 @@ impl Vm {
     ///
     /// [`TestVmError::Decode`] when `term` does not match `T`'s shape.
     pub fn decode<T: Decode>(&self, term: &Term) -> Result<T, TestVmError> {
-        T::decode(TermRef::new(term)).map_err(|e| TestVmError::Decode(e.to_string()))
+        T::decode(TermRef::new(term)).map_err(TestVmError::Decode)
     }
 
     /// Create a minimal VM, pass it to `f`, and return the closure's result.
