@@ -312,7 +312,7 @@ mod tests {
         // Empty root set: the resource term is dead.
         let stats = heap.gc_minor(&[], Some(&hook));
 
-        assert_eq!(stats.young_dropped, 1, "the resource term was collected");
+        assert_eq!(stats.young_dropped, 3, "the resource term was collected");
         assert_eq!(
             closes.load(Ordering::SeqCst),
             1,
@@ -339,7 +339,7 @@ mod tests {
         // but `live_copy` keeps strong_count >= 2 at hook time.
         let stats = heap.gc_minor(&[], Some(&hook));
 
-        assert_eq!(stats.young_dropped, 1, "the stale heap copy was collected");
+        assert_eq!(stats.young_dropped, 3, "the stale heap copy was collected");
         assert_eq!(
             closes.load(Ordering::SeqCst),
             0,

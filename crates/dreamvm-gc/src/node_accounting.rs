@@ -4,19 +4,16 @@
 //! scheduler in one VM. DREAM uses one typed owner shared by sibling schedulers
 //! and explicitly records each completed production collection into it.
 //!
-//! ## Reclaimed-word unit
-//!
-//! OTP counts machine words freed. DREAM currently aggregates collector
-//! implementation units instead: snapshot terms in the safe collector and cons
-//! cells in the arena collector. A cons cell is two machine words, and boxed
-//! payload storage is not included. The result is monotone accounting, not yet
-//! an OTP-exact reclaimed-word count.
+//! Counts use machine words, matching OTP's public unit. Arena collection can
+//! count reclaimed cons storage exactly and separately allocated boxed payloads
+//! when the final direct reference is released. Nested boxes released only by a
+//! parent box's destructor remain a representation-level residual.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::GcStats;
 
-/// VM-lifetime aggregate of completed collections and reclaimed heap cells.
+/// VM-lifetime aggregate of completed collections and reclaimed heap words.
 #[derive(Debug, Default)]
 pub struct GcAccounting {
     collections: AtomicU64,
@@ -60,6 +57,8 @@ mod tests {
             young_dropped: young,
             old_kept: 0,
             old_dropped: old,
+            unattributed_kept: 0,
+            unattributed_dropped: 0,
             elapsed: Duration::ZERO,
         }
     }

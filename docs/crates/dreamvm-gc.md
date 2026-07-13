@@ -190,27 +190,27 @@ path for scarce resources such as sockets; GC handles final cleanup.
 
 ## Statistics and accounting
 
-`GcStats` reports survivor and reclaimed counts plus wall-clock elapsed time.
-`reduction_cost` applies DREAM's current approximation of OTP's `gc_cost`, and
-`hibernate_reduction_cost` includes the extra hibernate resize component.
-`GcAccounting` aggregates completed collections and reclaimed units across one
-VM using relaxed atomics.
+`GcStats` uses 64-bit BEAM machine words for every survivor and reclaimed
+counter. Snapshot collection sums each candidate's flat heap size. Arena
+collection counts every cons cell as two words and counts boxed payloads reached
+by its trace using their shallow BEAM footprint. Because arena boxes are
+separate allocations rather than members of a generation region, their words
+land in `unattributed_kept` or `unattributed_dropped` instead of receiving
+invented young/old provenance. Forwarding marks preserve the exact source
+generation for cons survivors during a major collection.
 
-These counters are not yet exact OTP word accounting:
+`GcAccounting` aggregates completed collections and `total_dropped()` for
+`erlang:statistics(garbage_collection)`. `reduction_cost` applies OTP's
+`gc_cost` formula to `total_kept()`, while `hibernate_reduction_cost` includes
+the hibernate resize term.
 
-- The snapshot collector counts top-level snapshot terms.
-- The arena collector counts cons cells, while each cons cell occupies two
-  machine words.
-- Boxed payload storage is not included.
-- Arena major collection knows the exact total survivor count, but currently
-  attributes survivors to young or old generation from aggregate sizes. The
-  per-generation `young_kept` and `old_kept` fields can therefore be wrong when
-  both generations contribute survivors. Snapshot major collection tracks
-  provenance exactly.
-
-Consequently, total counts are useful for pacing and monotone observability,
-but `erlang:statistics(garbage_collection)` reclaimed words and arena reduction
-charges are not yet byte-for-byte OTP equivalents.
+The public unit now matches OTP, but the totals are not byte-for-byte OTP
+measurements in every case. Arena reclamation can count a directly held box
+when the collected reference releases its final outer owner. A nested box freed
+only by its parent box's destructor is not visible to that pass. Large HAMT maps
+also retain the lower-bound sizing documented by `Term::heap_word_size`, and
+DREAM has no separate resize-copy word count for ordinary collection. These are
+representation differences, not mixed counter units.
 
 ## Public surface
 

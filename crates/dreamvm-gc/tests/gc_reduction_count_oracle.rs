@@ -45,8 +45,57 @@
 //! reds)` after `garbage_collect`). These tests verify the cost formula is
 //! applied correctly.
 
-use dreamvm_gc::ProcessHeap;
+use dreamvm_gc::{GcStats, ProcessHeap};
 use dreamvm_term::Term;
+
+fn two_word_terms(words: usize) -> Vec<Term> {
+    assert_eq!(words % 2, 0, "fixture uses two-word one-element tuples");
+    (0..words / 2)
+        .map(|n| Term::tuple(vec![Term::from(n as i64)]))
+        .collect()
+}
+
+fn minor_stats(live_words: usize) -> GcStats {
+    let mut heap = ProcessHeap::new();
+    let roots = two_word_terms(live_words);
+
+    #[cfg(not(feature = "unsafe-arena"))]
+    {
+        for term in &roots {
+            heap.alloc(term.clone());
+        }
+        heap.gc_minor(&roots, None)
+    }
+
+    #[cfg(feature = "unsafe-arena")]
+    {
+        let mut roots = roots;
+        let mut rootset = dreamvm_gc::Rootset::with_capacity(roots.len());
+        rootset.extend(roots.iter_mut());
+        heap.gc_minor_roots(&mut rootset, None)
+    }
+}
+
+fn major_stats(live_words: usize) -> GcStats {
+    let mut heap = ProcessHeap::new();
+    let roots = two_word_terms(live_words);
+
+    #[cfg(not(feature = "unsafe-arena"))]
+    {
+        for term in &roots {
+            heap.alloc(term.clone());
+        }
+        heap.gc_major(&roots, None)
+    }
+
+    #[cfg(feature = "unsafe-arena")]
+    {
+        let mut roots = roots;
+        let mut rootset = dreamvm_gc::Rootset::with_capacity(roots.len());
+        rootset.extend(roots.iter_mut());
+        heap.gc_major_roots(&mut rootset, None)
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Formula helper (mirrors OTP gc_cost)
@@ -84,21 +133,16 @@ fn minor_gc_empty_heap_charges_one_reduction() {
     assert_eq!(stats.reduction_cost(), expected);
 }
 
-/// A minor GC that keeps 10 live terms charges `max(1, 10/10) = 1` reduction.
+/// A minor GC that keeps 10 live words charges `max(1, 10/10) = 1` reduction.
 ///
 /// OTP formula for minor GC with 10 live words and no resize:
 ///   `max(1, 10/10 + 0/100) = max(1, 1) = 1`.
 ///
 /// K3 Gap A: pinned against `GcStats::reduction_cost()`.
 #[test]
-fn minor_gc_ten_live_terms_charges_one_reduction() {
-    let mut heap = ProcessHeap::new();
-    let roots: Vec<Term> = (0..10).map(Term::from).collect();
-    for t in &roots {
-        heap.alloc(t.clone());
-    }
-    let stats = heap.gc_minor(&roots, None);
-    assert_eq!(stats.young_kept, 10);
+fn minor_gc_ten_live_words_charges_one_reduction() {
+    let stats = minor_stats(10);
+    assert_eq!(stats.total_kept(), 10);
 
     // 10 live words / 10 = 1, no resize -> cost = max(1, 1) = 1.
     let expected = otp_gc_cost(10, 0);
@@ -106,20 +150,15 @@ fn minor_gc_ten_live_terms_charges_one_reduction() {
     assert_eq!(stats.reduction_cost(), expected);
 }
 
-/// A minor GC that keeps 100 live terms charges `max(1, 100/10) = 10` reductions.
+/// A minor GC that keeps 100 live words charges `max(1, 100/10) = 10` reductions.
 ///
 /// OTP formula: `max(1, 100/10 + 0/100) = 10`.
 ///
 /// K3 Gap A: pinned against `GcStats::reduction_cost()`.
 #[test]
-fn minor_gc_hundred_live_terms_charges_ten_reductions() {
-    let mut heap = ProcessHeap::new();
-    let roots: Vec<Term> = (0..100).map(Term::from).collect();
-    for t in &roots {
-        heap.alloc(t.clone());
-    }
-    let stats = heap.gc_minor(&roots, None);
-    assert_eq!(stats.young_kept, 100);
+fn minor_gc_hundred_live_words_charges_ten_reductions() {
+    let stats = minor_stats(100);
+    assert_eq!(stats.total_kept(), 100);
 
     // 100 live words / 10 = 10, no resize -> cost = 10.
     let expected = otp_gc_cost(100, 0);
@@ -149,21 +188,16 @@ fn major_gc_empty_heap_charges_one_reduction() {
     assert_eq!(stats.reduction_cost(), expected);
 }
 
-/// A major GC that keeps 50 live terms charges `max(1, 50/10 + 50/100) = 5`.
+/// A major GC that keeps 50 live words charges `max(1, 50/10 + 50/100) = 5`.
 ///
 /// OTP: `gc_cost(size_after=50, size_after=50)` when adjusted:
 ///   `50/10 + 50/100 = 5 + 0 = 5`.
 ///
 /// K3 Gap A: pinned against `GcStats::reduction_cost()`.
 #[test]
-fn major_gc_fifty_live_terms_charges_five_reductions() {
-    let mut heap = ProcessHeap::new();
-    let roots: Vec<Term> = (0..50).map(Term::from).collect();
-    for t in &roots {
-        heap.alloc(t.clone());
-    }
-    let stats = heap.gc_major(&roots, None);
-    assert_eq!(stats.young_kept + stats.old_kept, 50);
+fn major_gc_fifty_live_words_charges_five_reductions() {
+    let stats = major_stats(50);
+    assert_eq!(stats.total_kept(), 50);
 
     // gc_cost(50, 50) = 50/10 + 50/100 = 5 + 0 = 5.
     let expected = otp_gc_cost(50, 50);
@@ -240,13 +274,8 @@ fn reduction_cost_is_proportional_to_live_heap() {
     let mut prev_cost = 0usize;
     let mut prev_size = 0usize;
     for &n in &sizes {
-        let mut heap = ProcessHeap::new();
-        let roots: Vec<Term> = (0..n as i64).map(Term::from).collect();
-        for t in &roots {
-            heap.alloc(t.clone());
-        }
-        let stats = heap.gc_minor(&roots, None);
-        assert_eq!(stats.young_kept, n, "all {n} roots are live and kept");
+        let stats = minor_stats(n);
+        assert_eq!(stats.total_kept(), n, "all {n} words are live and kept");
 
         let cost = stats.reduction_cost();
         assert_eq!(

@@ -41,52 +41,58 @@ pub fn gc_cost(live_words: usize, resize_words: usize) -> usize {
 
 /// Diagnostic counters produced by a single GC pass.
 ///
-/// Returned by [`crate::ProcessHeap::gc_minor`] and [`crate::ProcessHeap::gc_major`].
-/// Every field is zero-cost to produce; the elapsed time uses
-/// [`std::time::Instant`] and is accurate to the OS timer resolution.
+/// Returned by the minor, major, and hibernate collection methods on
+/// [`crate::ProcessHeap`].
 ///
 /// ## Interpreting the counters
 ///
-/// - `young_kept` / `old_kept`: collector units that survived. The snapshot
-///   collector records exact source-generation provenance. Arena minor
-///   collection does too, but arena major collection currently derives the
-///   split from aggregate generation sizes; only its total is exact.
-/// - `young_dropped` / `old_dropped`: collector units that were not reachable
+/// - `young_kept` / `old_kept`: machine words that survived, attributed to the
+///   generation which owned them before collection.
+/// - `young_dropped` / `old_dropped`: machine words that were not reachable
 ///   from the root set and were freed (their `Drop` impl runs).
 ///   `ResourceRef` terms among these trigger the registered drop hook
 ///   before their `Term` is dropped.
+/// - `unattributed_kept` / `unattributed_dropped`: machine words represented by
+///   arena boxed payloads. Those allocations live outside the young and old
+///   regions, so the collector does not invent generation provenance. Snapshot
+///   collection attributes the complete flat term size to its source generation
+///   and leaves these fields at zero. Arena reclamation cannot observe a nested
+///   box released only by its parent box's destructor, so `unattributed_dropped`
+///   remains a lower bound in that case.
 /// - `elapsed`: wall-clock time for the entire collection pass,
 ///   including root-set scanning, copying, and drop-hook invocations.
-///   Used by the criterion benchmark harness (C4 chunk) to build pause
-///   histograms.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GcStats {
-    /// Young-generation collector units that survived the collection.
+    /// Young-generation machine words that survived the collection.
     pub young_kept: usize,
-    /// Young-generation collector units that were freed.
+    /// Young-generation machine words that were freed.
     pub young_dropped: usize,
-    /// Old-generation collector units that survived a major collection
+    /// Old-generation machine words that survived a major collection
     /// (zero for minor collections).
     pub old_kept: usize,
-    /// Old-generation collector units freed during a major collection
+    /// Old-generation machine words freed during a major collection
     /// (zero for minor collections).
     pub old_dropped: usize,
+    /// Machine words counted without source-generation provenance.
+    pub unattributed_kept: usize,
+    /// Reclaimed machine words counted without source-generation provenance.
+    pub unattributed_dropped: usize,
     /// Wall-clock time for the entire GC pass.
     pub elapsed: Duration,
 }
 
 impl GcStats {
-    /// Total collector units that survived the collection.
+    /// Total machine words that survived the collection.
     pub fn total_kept(&self) -> usize {
-        self.young_kept + self.old_kept
+        self.young_kept + self.old_kept + self.unattributed_kept
     }
 
-    /// Total collector units that were freed.
+    /// Total machine words that were freed.
     pub fn total_dropped(&self) -> usize {
-        self.young_dropped + self.old_dropped
+        self.young_dropped + self.old_dropped + self.unattributed_dropped
     }
 
-    /// Reduction cost to charge the process for this collection (K3 Gap A).
+    /// Reduction cost to charge the process for this collection.
     ///
     /// Matches C BEAM: a GC is not free, it is charged to the running
     /// process's reduction budget proportional to the live data it moved,
@@ -95,12 +101,11 @@ impl GcStats {
     /// (`erts/emulator/beam/erl_gc.c:962` `BUMP_REDS(p, reds)` after
     /// `garbage_collect`).
     ///
-    /// `live_words` is currently approximated by
-    /// [`total_kept`](Self::total_kept). The snapshot collector counts
-    /// top-level terms; the arena collector counts cons cells, not the two words
-    /// in each cell, and neither includes boxed payload words. `resize_words`
-    /// is 0: DREAM's collector
-    /// reclaims into a fresh region rather than performing OTP's separate
+    /// `live_words` is [`total_kept`](Self::total_kept). The arena collector
+    /// counts every moved cons as two words and distinct reachable boxed
+    /// payloads reached by the trace by their shallow BEAM footprint.
+    /// `resize_words` is 0: DREAM's collector reclaims into a fresh region
+    /// rather than performing OTP's separate
     /// `grow_new_heap`/`adjust_after_fullsweep` resize-move, so there is no
     /// distinct resize-word count to charge (design:
     /// `reduction-cost-model.md` 3.3). This stays faithful in OTP's
@@ -108,15 +113,13 @@ impl GcStats {
     /// most `size_after/100` and never changes the dominant `size_after/10`
     /// component (e.g. `gc_cost(50, 50) == gc_cost(50, 0) == 5`).
     ///
-    /// The cost is independent of which collector is active: the default
-    /// snapshot collector and the `unsafe-arena` Cheney collector both
-    /// report `young_kept`/`old_kept`, so each is charged its own faithful
-    /// live-word count.
+    /// Both collectors therefore charge the same physical unit. See the crate
+    /// scope document for the remaining representation-level counting limits.
     pub fn reduction_cost(&self) -> usize {
         gc_cost(self.total_kept(), 0)
     }
 
-    /// Reduction cost to charge the process for a hibernate full-sweep (K3 residual).
+    /// Reduction cost to charge the process for a hibernate full sweep.
     ///
     /// OTP `erts_garbage_collect_hibernate` (`erl_gc.c:1098-1102`) calls
     /// `gc_cost(final_size, final_size)`, where `final_size` is the
@@ -124,10 +127,10 @@ impl GcStats {
     /// arguments equal) reflects that hibernate compacts to an exact-size
     /// heap: the live-word traversal AND the heap-copy step are both
     /// proportional to `final_size`, so OTP counts both with
-    /// `final_size/10 + final_size/100 ≈ 0.11 * final_size`.
+    /// `final_size/10 + final_size/100`, or roughly `0.11 * final_size`.
     ///
     /// DREAM's analogue of `final_size` is [`total_kept`](Self::total_kept):
-    /// the terms that survived both generations after the full sweep.  The
+    /// the terms that survived both generations after the full sweep. The
     /// stack words OTP folds into `final_size` have no direct equivalent
     /// here (DREAM's y-stack is register-file state, not heap-resident), so
     /// `total_kept` is the closest faithful approximation.
