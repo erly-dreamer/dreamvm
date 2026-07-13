@@ -1,210 +1,146 @@
-# Native-process compile boundary
+# Native process capability boundary
 
-How a Rust application can use DREAM's process model without linking the BEAM
-execution engine. This is a compile-time capability boundary. Runtime bundles
-remain the separate choice of which BEAM files a BEAM-capable executable
-carries or loads.
+DREAM can provide its Rust process model without linking the BEAM execution
+engine. This document defines that compile-time boundary and the checks that
+keep it honest.
 
-Status: the public feature boundary and dependency-graph checks are
-implemented. The BEAM scheduler still needs to delegate its common lifecycle
-work to `ProcessKernel`; see "Implementation status" below.
+Runtime bundles answer a different question: which BEAM applications and
+libraries a BEAM-capable executable carries or loads. Choosing a small runtime
+bundle does not produce a native-only executable.
 
-## Cost before the boundary
+## Capability graph
 
-`examples/process-homes` depends only on `dreamvm-native` and starts
-`DreamConfig::new()` without an OTP payload. A release build on 2026-07-13
-still had this shape:
-
-| Measurement | Current build |
-|---|---:|
-| Executable | 29,811,808 bytes |
-| Text section | 22,451,942 bytes |
-| Unique normal dependency packages | 472 |
-
-The normal dependency graph includes `dreamvm`, `dreamvm-interp`, `dreamvm-ir`,
-`dreamvm-loader`, `dreamvm-code-server`, `dreamvm-ets`,
-`dreamvm-distribution`, `dreamvm-bif-ssl`, `dreamvm-bif-crypto`, and
-`dreamvm-bif-zstd`. This is compile-time cost even though the selected runtime
-bundle contains no OTP code.
-
-The direct edge is:
+`dreamvm-native` exposes two additive feature levels:
 
 ```text
-process-homes
-  -> dreamvm-native
-    -> dreamvm-host-runtime
-      -> dreamvm
+native-processes
+  pids, mailboxes, links, monitors, names, supervision
+  async, thread, and fiber process homes
+  local Node and Dream ownership, introspection, and shutdown
+
+beam
+  everything in native-processes
+  bytecode loading and execution, BIF dispatch, ETS, ports
+  distribution, code paths, imports, and runtime bundles
 ```
 
-It is not the only edge. `dreamvm-native` and `dreamvm-host-runtime` also name
-`dreamvm-sched`, and `dreamvm-sched` unconditionally names the interpreter, IR,
-loader, code server, ETS, ports, inet, SSL, logging, and persistent terms.
-`dreamvm-host-runtime` independently names distribution.
+The default feature is `beam`, and `beam` implies `native-processes` in
+`dreamvm-native`, `dreamvm-host-runtime`, and `dreamvm-sched`. Cargo feature
+unification can therefore add BEAM capability but cannot remove native process
+behavior requested elsewhere in the graph.
 
-A local probe replaced the transient `dreamvm::Vm` used by `Dream::start` with
-`Scheduler::with_environment` and an empty `BifTable`. That removed `dreamvm`,
-zstd, and jiffy from the normal graph, but the executable was still 27,518,752
-bytes with a 20,563,194-byte text section and 460 unique normal dependency
-packages. SSL, crypto, password hashing, the interpreter, IR, ETS, and
-distribution all remained. The probe was reverted; it measured the seam, not a
-shippable configuration.
-
-After the feature boundary, the same example and host toolchain produced:
-
-| Measurement | Native-only build |
-|---|---:|
-| Executable | 3,513,560 bytes |
-| Text section | 2,530,253 bytes |
-| Unique normal dependency packages | 129 |
-
-These measurements explain why the boundary exists; they are not release
-gates. Rust toolchain and linker changes can move the byte counts. The forbidden
-dependency assertions below are the stable contract.
-
-## Decision
-
-Do not put a `native-processes` label on the current scheduler graph. Hiding
-BEAM-facing methods while retaining the complete execution engine would make
-the API promise false.
-
-Build one coarse, additive boundary:
-
-- `native-processes` provides process identities, mailboxes, links, monitors,
-  supervision, the async/thread/fiber homes, local routing, shutdown, and the
-  Rust-facing `Dream` and `Node` APIs needed to use them.
-- `beam` adds bytecode loading and execution, BIF dispatch, ETS, ports, BEAM
-  distribution, code paths, and runtime bundles.
-- `dreamvm-native` enables both by default. Existing applications keep the
-  complete VM unless they deliberately disable default features.
-- `beam` implies `native-processes`. Cargo feature unification can therefore
-  only add capability; it cannot silently remove behavior required by another
-  dependency.
-- Erlang, Elixir, Gleam, OTP profiles, and individual BIF families do not
-  become Cargo features. They are payload or assembly choices within a
-  BEAM-capable build.
-
-The public spelling should be explicit:
+A Rust-only application selects the smaller boundary explicitly:
 
 ```toml
 [dependencies]
-dreamvm-native = { path = "../dreamvm/crates/dreamvm-native", default-features = false, features = ["native-processes"] }
+dreamvm-native = {
+  path = "../dreamvm/crates/dreamvm-native",
+  default-features = false,
+  features = ["native-processes"]
+}
 ```
 
-An application that uses the default dependency declaration receives `beam`.
-This keeps the common path unsurprising and makes the smaller artifact a
-deliberate constraint.
+Erlang, Elixir, Gleam, OTP profiles, and individual BIF families are not Cargo
+features. They are payload and assembly choices within a build that already
+has `beam` enabled.
 
-## Required seam
+## Boundary contract
 
-The scheduler currently combines two things that must remain behaviorally
-coherent but need not compile together:
+The native-only build provides the common Rust-facing term, codec, messaging,
+resource, and process APIs. `Dream::start` constructs `ProcessKernel` directly;
+there are no placeholder BEAM registries and no public operations that merely
+fail because the interpreter is missing.
 
-1. A process kernel: `ProcessTable`, identity and local routing, native hosts,
-   signal delivery, links and monitors, timers needed by native homes,
-   scheduler wakeups, and shutdown.
-2. A BEAM engine: `Task<LatencyPolicy>`, `ProcessImpl`, `DreamModule`, BIF
-   dispatch tables, code loading, ETS, ports, socket registries, boot
-   controllers, and bytecode-specific run-loop branches.
+Its normal dependency graph must not include:
 
-Native hosts already do not use `Task`: `SchedulerIo::rust_hosts` stores
-`DriveRustProcess` values and `drive_rust_hosts` advances them from their
-`ProcessTable` mailboxes. That is the extraction seam. The work is to make the
-process kernel own that path instead of making it a side pass inside a
-BEAM-shaped scheduler.
+- `dreamvm`, `dreamvm-interp`, `dreamvm-ir`, or `dreamvm-loader`;
+- `dreamvm-code-server`, `dreamvm-ets`, `dreamvm-distribution`, or
+  `dreamvm-port`; or
+- any `dreamvm-bif-*` implementation crate other than the shared
+  `dreamvm-bif-traits` interface.
 
-Keep one process table and one set of lifecycle rules. A second native-only
-scheduler implementation would duplicate the difficult semantics and drift.
-The BEAM engine should be an optional component attached to the same kernel.
+This package exclusion is the stable, measurable boundary. Executable size is
+useful supporting evidence, but it varies with the target, Rust toolchain,
+linker, allocator, and build profile. The process-homes example records one
+current release-build observation without treating it as a size promise.
 
-## Implementation status
+## Runtime ownership
 
-The public boundary now has the intended shape:
+`ProcessKernel` is the native-only ownership point for:
 
-- `dreamvm-native` defaults to `beam`, and `beam` implies `native-processes`;
-- `examples/native-supervision` and `examples/process-homes` request only
-  `native-processes`;
-- native embedding starts `ProcessKernel` directly, with no placeholder BEAM
-  registries;
-- eval, code paths, runtime bundles, ETS, distribution composition, BIF
-  authoring, and native registration from BEAM are absent from the native-only
-  Rust surface; and
-- `cargo xtask check-sdk-consumer` rejects every forbidden package family from
-  the native-only normal dependency graph and builds a mixed consumer to prove
-  Cargo feature unification adds the full BEAM capability.
+- the atom and process tables;
+- local routing, mailbox and lifecycle signals, links, monitors, and timers;
+- trusted and bounded host ingress;
+- native child spawning and authoritative process queries;
+- scheduler-driven Rust hosts and fibers; and
+- local wakeups and shutdown progress.
 
-One architectural step remains. The native-only driver owns its process table,
-host ingress, native hosts, fibers, timers, and shutdown, while the existing
-BEAM `Scheduler` still owns parallel copies of that common machinery. The two
-paths use the same lower-level process types and protocols, but the BEAM
-scheduler does not yet contain and delegate to `ProcessKernel`. This is a real
-drift risk, not cosmetic cleanup. Finish the extraction before calling the
-process-kernel design complete.
+The kernel remains the sole mutable owner of that state while host tasks and
+threads communicate through handles and queued effects. This preserves the
+same ownership rule used by the BEAM-capable VM without linking the
+interpreter-side machinery.
 
-## Implementation sequence
+The boundary is about linked capability, not isolation. Native DREAM processes
+in one executable still share an OS process, allocator, native code, and
+process-wide host facilities. Hostile workloads require a separate process and
+an explicit OS sandbox policy.
 
-Each step should preserve the default build and pass `just gate` before the
-next step begins.
+## Open consolidation debt
 
-- Extract a `ProcessKernel` inside `dreamvm-sched` without feature gates. Move
-  native-host storage and driving, the process table, local ingress, lifecycle
-  signal handling, native timers, wake notification, and common shutdown into
-  it. `Scheduler` delegates to the kernel. This is a behavior-neutral refactor.
-- Separate scheduler I/O into common local ingress and BEAM I/O. Distribution,
-  ports, socket delivery, native callback into BEAM, and BEAM eval ingress
-  belong to the latter. Do not use empty placeholder registries in the native
-  build.
-- Put `Task<LatencyPolicy>`, the BEAM pool, `Environment`, controllers, module
-  loading, interpreter dispatch, and BEAM-only run-loop drains behind one
-  internal `beam` feature on `dreamvm-sched`. The native drive loop must build
-  without `dreamvm-interp`, `dreamvm-ir`, `dreamvm-loader`, `dreamvm-ets`, or
-  any `dreamvm-bif-*` crate.
-- Split `dreamvm-host-runtime` along the same boundary. The always-built side
-  owns native process homes and local `Dream`/`Node` lifecycle. Its `beam`
-  feature adds eval, code paths, runtime bundles, ETS facades, distribution
-  composition, and native-import validation that inspects BEAM exports.
-- Forward the two public features through `dreamvm-native`. Keep internal
-  component features undocumented implementation details; users choose only
-  `native-processes` or the additive `beam` capability.
-- Keep `examples/native-supervision` and `examples/process-homes` on the
-  explicit native-only declaration and retain their behavior tests. Keep a
-  small BEAM consumer on the default features so both public configurations
-  compile and run in CI.
+The BEAM `Scheduler` and `ProcessKernel` use the same lower-level process types
+and protocols, but they still own parallel copies of common process machinery.
+The BEAM scheduler has its own process table, host ingress, native-host drive
+state, timer and wake handling, and shutdown path instead of containing and
+delegating those responsibilities to `ProcessKernel`.
 
-The first extraction should not attempt to reduce every native-process
-dependency. `dreamvm-term`, messaging, codecs, fibers, process lifecycle, and
-the erly behavior cores are the product in this configuration. The acceptance
-test is removal of the BEAM engine families, not an arbitrary byte target.
+That duplication can let native lifecycle behavior drift between native-only
+and BEAM-capable builds. The intended end state is one process kernel with the
+BEAM pool, interpreter, environment, controllers, code loading, ports, ETS,
+distribution, and BEAM-specific run-loop work attached as optional engine
+state.
 
-## Compile and link checks
+Consolidation must preserve the public feature graph and observable behavior.
+It should not introduce a second native scheduler abstraction, placeholder
+BEAM services in native-only builds, or finer-grained public Cargo features.
+The unfinished work is tracked in the
+[project backlog](../process/backlog.md#1-the-interop-buildout).
 
-CI needs both positive and negative evidence:
+## Enforcement
 
-- `cargo check` and tests for `dreamvm-native` with default features;
-- `cargo check` and the native-supervision and process-homes tests with
-  `--no-default-features --features native-processes`;
-- a feature-unification fixture with one dependency requesting
-  `native-processes` and another requesting `beam`, proving the result is the
-  additive full build;
-- dependency-graph assertions that both native-only example graphs have no
-  `dreamvm`, interpreter, IR, loader, code server, ETS, distribution, ports,
-  or BIF implementation crates;
-- release artifact measurements (`stat` and `size`) recorded by the example's
-  size check. Use the dependency assertions as the stable gate; toolchain and
-  linker changes make an exact byte ceiling brittle.
+`cargo xtask check-sdk-consumer` provides the boundary's executable checks. It:
 
-Feature-gated API compile tests should also prove that code paths and runtime
-bundles are absent from the native-only surface, rather than present and
-failing at runtime. The capability choice is known at compile time, so the type
-surface should tell the truth.
+- requires `examples/native-supervision` and `examples/process-homes` to
+  disable default features and request only `native-processes`;
+- rejects the forbidden BEAM-engine packages from both examples' normal
+  dependency graphs;
+- rejects `dreamvm-cli` and embedded OTP or Elixir archives from the checked
+  Rust examples;
+- builds external consumers that request `native-processes` and `beam` in one
+  workspace, exercising additive Cargo feature unification; and
+- runs the checked Rust SDK examples through their public APIs.
 
-## Not part of this boundary
+The workspace gate includes this check. The two native-only examples also have
+behavior tests for their process homes, supervision, admission limit, restart,
+and shutdown paths.
 
-- A minimal runtime bundle does not imply a native-only executable. It remains
-  useful for a BEAM-capable program that supplies its own modules or filesystem
+Useful commands while changing the boundary are:
+
+```console
+cargo test -p dreamvm-native --no-default-features --features native-processes
+cargo test --manifest-path examples/native-supervision/Cargo.toml
+cargo test --manifest-path examples/process-homes/Cargo.toml
+cargo xtask check-sdk-consumer
+```
+
+Use the dependency assertions as the release contract. Artifact measurements
+can catch surprising growth, but an exact byte ceiling would make toolchain
+changes look like capability regressions.
+
+## Non-goals
+
+- A minimal runtime bundle is not a synonym for a native-only build. It remains
+  useful when a BEAM-capable application supplies its own modules or filesystem
   code path.
-- A native-only in-process VM is not a hostile-code sandbox. It narrows linked
-  capability and attack surface, but process isolation and OS policy remain a
-  separate design.
-- Per-subsystem Cargo switches are not a follow-up to this work. If a future
-  product needs a third coarse capability, it requires its own measured use
-  case and coherent API contract.
+- The native-only boundary is not an in-process security sandbox.
+- Per-subsystem Cargo switches are not a planned extension. A third public
+  capability level needs a measured use case and a coherent API contract.
