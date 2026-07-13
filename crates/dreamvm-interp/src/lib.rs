@@ -626,7 +626,7 @@ impl RunningSlotContext {
 /// No `&mut Process`, `&mut Inbox`, `NonNull`, or raw process pointer is
 /// cached here: the `ProcessTable` can rehash and move `Process` values
 /// mid-slot, so only the identity is stable. Every access re-borrows the
-/// process from the table by key (see [`ProcessBifCtx::with_current_process`]
+/// process from the table by key (see `ProcessBifCtx::with_current_process`
 /// and friends).
 ///
 /// The pid is held as a per-slot borrow, not an owned clone: the scheduler
@@ -953,7 +953,7 @@ pub struct ProcessBifCtx<'a> {
     ///
     /// `None` means no halt was requested this slot.
     pub halt_request: Option<&'a mut Option<i32>>,
-    /// Set by [`maybe_arm_halt_drain`] when an `erlang:halt/0,1,2` call on the
+    /// Set by `maybe_arm_halt_drain` when an `erlang:halt/0,1,2` call on the
     /// flush=true integer-status path arms the drain: the *calling* process must
     /// terminate AT the halt site (no bytecode after `halt` runs), matching OTP's
     /// `halt_2` -> `erts_halt`, which never returns to its caller.
@@ -1804,7 +1804,7 @@ pub enum InterpError {
     /// and an empty mailbox: it must park AND arm a receive-after timer.
     ///
     /// Like [`Self::WaitingForMessage`] the process parks, but the scheduler
-    /// additionally arms a [`dreamvm_timer::DeliveryKind::ReceiveTimeout`]
+    /// additionally arms a `dreamvm_timer::DeliveryKind::ReceiveTimeout`
     /// timer at `now + timeout_ms`. Two wakeup paths then exist:
     /// - a message arrives first -> resume at `resume_ip` (the `LoopRec`), retry
     ///   the match, and cancel the timer if the match succeeds;
@@ -2011,7 +2011,7 @@ pub enum InterpError {
     /// they pop the sentinel frame and observe that `pending_apply_fun` is
     /// currently installed. Signals to the scheduler that the closure finished
     /// normally; the scheduler takes the continuation, calls the HO BIF resume
-    /// hook with `result` (the closure's return value from X[0]), and either
+    /// hook with `result` (the closure's return value from `X[0]`), and either
     /// installs the next iteration or resumes the process at `resume_ip`.
     ///
     /// Distinct from `DispatchStep::Halt` so the dispatch_loop trampoline can
@@ -2019,7 +2019,7 @@ pub enum InterpError {
     /// the normal-process-exit path).
     #[error("apply_fun closure returned (result sentinel hit)")]
     ApplyFunSentinelHit {
-        /// The closure's return value (from X[0] at sentinel pop time).
+        /// The closure's return value (from `X[0]` at sentinel pop time).
         result: dreamvm_term::Term,
     },
 
@@ -2085,7 +2085,7 @@ pub enum InterpError {
 // DispatchStep -- outcome of a single dispatch_instr call
 // ---------------------------------------------------------------------------
 
-/// The outcome of a single [`Dispatcher::dispatch_instr`] call.
+/// The outcome of a single `Dispatcher::dispatch_instr` call.
 ///
 /// Most opcode arms return `Continue` (implicit fall-through to the next
 /// instruction). The remaining variants are terminal -- they leave the
@@ -2325,7 +2325,7 @@ pub struct ReturnTraceMark {
 }
 
 /// A pending `{trace, Pid, exception_from, {M,F,Arity}, {Class,Value}}` event,
-/// staged by [`raise_exception`] as it unwinds past an `{exception_trace}`-armed
+/// staged by `raise_exception` as it unwinds past an `{exception_trace}`-armed
 /// frame and drained by the dispatcher once the process table (the trace
 /// router) is back in reach.
 ///
@@ -2541,7 +2541,7 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     pub dispatch_module: Option<Arc<DreamModule>>,
     /// Nested-`apply_fun` recursion depth.
     ///
-    /// `BifProcess::apply_fun` re-enters [`dispatch_loop`] on the Rust/C
+    /// `BifProcess::apply_fun` re-enters `dispatch_loop` on the Rust/C
     /// stack to run a closure body via the synchronous fallback path.  This
     /// path is still active for:
     ///
@@ -2563,7 +2563,7 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// This counter increments on `apply_fun` entry and decrements once the
     /// nested call returns, covering both the normal-return AND the
     /// exception-unwind (`Err`) paths so a caught `system_limit` never leaves
-    /// the counter stuck high. When it would exceed [`APPLY_FUN_MAX_DEPTH`],
+    /// the counter stuck high. When it would exceed `APPLY_FUN_MAX_DEPTH`,
     /// `apply_fun` raises a catchable `error:system_limit` instead of
     /// recursing, matching OTP's "fail rather than die" stance on resource
     /// exhaustion (`erts/emulator/beam/beam_common.c` sets `freason =
@@ -2724,13 +2724,13 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// Stacktrace of the last caught exception.
     ///
     /// Set by `raise_exception` whenever a `try`/`catch` frame catches an
-    /// exception -- AFTER the stacktrace is materialised and stored in X[2]
-    /// for the catch handler.  Holds the same value as X[2] at catch time.
+    /// exception -- AFTER the stacktrace is materialised and stored in `X[2]`
+    /// for the catch handler. Holds the same value as `X[2]` at catch time.
     ///
     /// `erlang:get_stacktrace/0` (deprecated since OTP 18, removed from the
     /// export surface in OTP 24, but still called by legacy OTP preloaded code
     /// in some paths) returns this field via the interpreter intercept so the
-    /// BIF does not need to access X[2] directly (which would be overwritten
+    /// BIF does not need to access `X[2]` directly (which would be overwritten
     /// by the BIF argument marshalling).
     ///
     /// OTP source: `beam_common.c::handle_error` stores `s` (the stacktrace
@@ -2753,9 +2753,9 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// an operand: `i_raise` recovers it from the in-flight exception via
     /// `erts_sanitize_freason(c_p, raise_trace)`, which reads the freason
     /// embedded in the saved stack-trace bignum (`beam_common.c:1089`).  DREAM's
-    /// materialised stacktrace term (`caught_stacktrace`, X[2]) is a plain
+    /// materialised stacktrace term (`caught_stacktrace`, `X[2]`) is a plain
     /// `[{M,F,A,Loc}]` list and carries no embedded freason, so DREAM records
-    /// the class here at unwind time and `op_raise` reads it back when X[0] is
+    /// the class here at unwind time and `op_raise` reads it back when `X[0]` is
     /// not a live class atom (i.e. an `after` block has clobbered it).
     ///
     /// Initialised to `error`, matching OTP's `erts_sanitize_freason` fallback
@@ -2779,7 +2779,7 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// process control block (`Process.flags`).
     pub trace_flags: u32,
 
-    /// `exception_from` events staged by [`raise_exception`] as it unwinds past
+    /// `exception_from` events staged by `raise_exception` as it unwinds past
     /// `{exception_trace}`-armed frames, drained + emitted by the dispatcher at
     /// the two `raise_exception` call sites. Empty on the common (untraced)
     /// path -- a single `Vec::is_empty` check costs nothing.
@@ -9950,8 +9950,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 /// VM-owned monotonic code-load epoch.
 ///
 /// Bumped -- RELEASE-ordered, AFTER the new code is installed -- at EVERY
-/// module_table mutation: the in-slot [`splice_module_table`] /
-/// [`desplice_module_table`] (a same-slot `code:load_binary` / `code:delete`
+/// module_table mutation: the in-slot `splice_module_table` /
+/// `desplice_module_table` (a same-slot `code:load_binary` / `code:delete`
 /// reload) AND the scheduler-side `ModuleRegistry::register` / `::remove` drain
 /// of `loaded_modules` / `deleted_modules` (in the reserved `dreamvm-sched`
 /// crate, which owns the same typed handle).
@@ -11533,7 +11533,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Const-split entry: this picks the slot's dispatch monomorphization
     /// (`run_slot::<true>` -- hooks live -- or `run_slot::<false>` -- byte-
     /// identical to the non-`unsafe-jit` hot loop) with ONE branch per slot, from
-    /// the process's recent native-exec density (see [`ProcessImpl::jit_pick_slot`]
+    /// the process's recent native-exec density (see `Process::jit_pick_slot`
     /// and `docs/perf/experiments/jit-net-win.md`). Without `unsafe-jit` there is
     /// only the hook-free `run_slot::<false>`, so the interpreter build is
     /// unchanged.
@@ -28927,7 +28927,7 @@ fn serve_introspect_key_list(
 ///
 /// # Why this exists
 ///
-/// The normal cross-process serve point ([`Dispatcher::serve_pending_introspect`])
+/// The normal cross-process serve point (`Dispatcher::serve_pending_introspect`)
 /// runs INSIDE the target's dispatch slot, where its live `call_stack` / `pdict`
 /// / `ip` are in hand. That is correct for a target that still reaches its slot
 /// (a plain `Waiting` process is woken to serve). But a target parked in
@@ -28938,7 +28938,7 @@ fn serve_introspect_key_list(
 /// queue with no slot to serve from. So the requester would trap forever.
 ///
 /// The scheduler owns the parked `Task`'s saved `ProcessImpl` at the slot
-/// boundary and can build the same [`ExecStateSnapshot`] from it without running
+/// boundary and can build the same `ExecStateSnapshot` from it without running
 /// the target. This helper is the interp-side builder the scheduler's drain loop
 /// calls for exactly those off-slot statuses; ordinary `Waiting` / `Runnable`
 /// targets keep serving on the normal slot path (this is NOT called for them).

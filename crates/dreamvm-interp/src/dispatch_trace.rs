@@ -243,7 +243,7 @@ pub fn trace_call_ext_intercept(is_tail: bool, module: &str, function: &str, ari
 
 /// Emit an autoload-failure diagnostic trace event.
 ///
-/// Distinct from [`trace`]'s per-dispatch-site stream: this fires from the
+/// Distinct from `trace`'s per-dispatch-site stream: this fires from the
 /// scheduler's autoload arm when `ensure_module_loaded` returned `Err(_)`
 /// (a real load failure -- parse / lower / I/O), as opposed to `Ok(false)`
 /// (NoFile, the OTP-compat "undef without a corresponding `.beam`" path).

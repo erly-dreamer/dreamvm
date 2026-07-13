@@ -324,7 +324,7 @@ fn run_match_in_place<P: SchedulingPolicy>(
 /// nothing to write).
 ///
 /// This is the single source of `bs_match` command semantics: the interpreter's
-/// in-place fast path ([`run_match_in_place`]) and the JIT `shim_bs_match` both
+/// in-place fast path (`run_match_in_place`) and the JIT `shim_bs_match` both
 /// call it, so a native bit-syntax field walk decodes byte-identically to the
 /// interpreter. Only `bit_pos` is mutated on `ctx` (`base`/`bit_len` are
 /// invariant across a match), which is what makes the save/restore rollback
