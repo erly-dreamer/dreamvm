@@ -201,9 +201,10 @@ Current quality-of-life candidates:
   `docs/design/native-process-capability-boundary.md`.
 - **Runtime boundary follow-ups.** Keep the maintainer detail in
   `docs/rust-interop/known-issues.md`; this queue owns the implementation work:
-  run daemon boot on the scheduler's final thread, and complete the remaining
-  process-home eval and lifecycle effects without exposing scheduler-owned
-  state to host tasks.
+  run daemon boot on the scheduler's final thread; add the resumed
+  in-scheduler native call path described by the `AwaitMailbox` issue; and
+  complete the remaining process-home eval and lifecycle effects without
+  exposing scheduler-owned state to host tasks.
 - **Reusable distribution composition.** Move node identity, EPMD and listener
   setup, distribution polling and queue drains, reconnects, and shutdown behind
   host-runtime before adding named distributed `DreamConfig` or an in-process
@@ -221,11 +222,11 @@ Current quality-of-life candidates:
   can populate its private dependency path without an upstream Mix override. A
   compiled Gleam application and `gleam_stdlib` remain ordinary application
   bundles of BEAM modules; they do not need a separate runtime archive. The
-  remaining
-  virtual-resource compatibility work is narrower: `read_link_info` and the
-  raw `erl_prim_loader:read_file_info/1` facade do not yet consult embedded
-  archives. Bundles reject symlinks, so any lstat support should preserve that
-  regular-file/directory model rather than imply archive symlink support.
+  remaining virtual-resource compatibility work is narrower:
+  `read_link_info` and the raw `erl_prim_loader:read_file_info/1` facade do not
+  yet consult embedded archives. Bundles reject symlinks, so any lstat support
+  should preserve that regular-file/directory model rather than imply archive
+  symlink support.
 - **Runtime child-command policy.** `DreamConfig::child_commands` now gives a
   custom embedder the same VM-private PATH re-entry used by generated binaries.
   The remaining work is to move command resolution beyond temporary links into
