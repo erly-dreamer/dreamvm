@@ -451,6 +451,8 @@ fn cmd_preflight() -> Result<(), String> {
                 "--",
                 "lint",
                 "--deny-lints",
+                "examples/embedded-rules/src",
+                "examples/embedded-rules/tests",
                 "examples/interop-testing/src",
                 "examples/interop-testing/tests",
                 "examples/native-counter/src",
@@ -717,6 +719,11 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
         (
             "native-supervision",
             "dreamvm-native-supervision-example",
+            native_only.clone(),
+        ),
+        (
+            "embedded-rules",
+            "dreamvm-embedded-rules-example",
             native_only.clone(),
         ),
         (

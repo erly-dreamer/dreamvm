@@ -7,6 +7,7 @@ example.
 
 - [Run the native counter example](../examples/native-counter/)
 - [Choose a Rust process home](../examples/process-homes/)
+- [Embed Erlang rules in a Rust application](../examples/embedded-rules/)
 - [Supervise a Rust service from Elixir](../examples/supervised-counter/)
 - [Test Erlang and Rust together](../examples/interop-testing/)
 - [Rust and BEAM interoperability](rust-interop/README.md)

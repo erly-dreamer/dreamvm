@@ -71,6 +71,10 @@ runtime. DREAM's crates are currently source-only, so the path points into a
 checkout. See the [process homes example](examples/process-homes/) for a
 checked native-only application.
 
+The [embedded rules example](examples/embedded-rules/) adds an OTP code path,
+loads Erlang source into an application-owned VM, and demonstrates typed calls
+in both directions between Rust and Erlang.
+
 Rust services can also be linked into a DREAM command-line binary and started
 from an Erlang or Elixir supervision tree. BEAM callers use ordinary
 `gen_server:call` messages; there is no second bridge protocol.
