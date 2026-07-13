@@ -15,8 +15,10 @@ mechanism paragraph.
 `NativeOutcome::AwaitMailbox` shipped as a RESERVED, uninhabited variant
 in NIF-1 (an empty `AwaitReserved` payload, discharged with
 `match reserved {}`): the one new VM seam v0.8's Rust<->BEAM interop layer
-needs so native code can park awaiting a mailbox message -- the substrate
-under the `CanSuspend` tier's `recv_refs` surface (`04-messaging.md`).
+needs so an in-scheduler native call can park its BEAM caller awaiting a
+mailbox message. The original design expected this to sit beneath a
+`CanSuspend` `Env`; ADR 0029's 2026-07-13 amendment records why the shipped
+resumable author API is `Fiber` instead.
 The wake plumbing (`Process::wake_eligible()` + the `trap_wants_mailbox`
 bit) already shipped; the selective-receive IMPLEMENTATION was A5.
 

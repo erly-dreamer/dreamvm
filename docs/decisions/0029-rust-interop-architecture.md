@@ -37,24 +37,22 @@ citable independently of the design prose.
    call-entry shapes, not processes. THE TWO-HOME RULE: service-shaped
    Rust defaults to the erly-hosted home; the specialist exists only
    for VM-internal shapes.
-3. **The typestate `Env`.** `Env<'_, S>` with sealed
-   `CanSuspend`/`NoSuspend` markers; suspend verbs (`call`, `call_nb`,
-   `eval`, `offload`, `sleep`, `checkpoint`) exist only on the
-   `CanSuspend` pole; a `#[bif]` body cannot name them (compile
-   error). The `NoSuspend` pole is the shipped `Env` unchanged; the
-   `CanSuspend` pole carries the suspension seam (new machinery). The
-   internal outcome protocol (`NativeOutcome`) is
-   interpreter-internal, not author-facing.
-4. **The borrow law.** Borrow lifetime == backing lifetime; suspend ==
-   unique `Env` borrow. `TermRef<'a>` is the only borrowed public
-   view; `OwnedTerm` (detached, `Send`) is the only term shape that
-   crosses threads or suspends. Slot borrows cannot cross suspends
-   (compile error; `.to_owned()` is the visible escape); received
-   messages are owned by `Delivery` and their borrows survive
-   suspends -- made sound by the fiber tier setting OTP's
-   `message_queue_data = off_heap` at spawn (tier contract). A
-   suspended fiber's stack never holds a collectable heap reference
-   (checklist invariant).
+3. **Execution contexts (amended 2026-07-13).** Author-facing `Env` is the
+   non-suspending BIF context. It does not expose a future-shaped suspension
+   pole. Blocking-looking suspend-and-resume code runs as a `Fiber`, whose
+   handle provides receive, call, sleep, and related effects across explicit
+   park points. `AwaitMailbox` remains an internal, call-through outcome for
+   the in-scheduler specialist rather than a resumable Rust stack. The
+   internal outcome protocol (`NativeOutcome`) is interpreter-internal, not
+   author-facing.
+4. **The borrow law.** Borrow lifetime equals backing lifetime.
+   `TermRef<'a>` is the borrowed public view; `OwnedTerm` is detached and
+   `Send`. A BIF cannot carry a slot borrow beyond its return, and dirty work
+   accepts owned arguments. Fiber parks carry detached values: received
+   messages are owned by `Delivery`, so a fiber may retain them across later
+   parks without retaining a collectable process-heap reference. The fiber
+   tier sets OTP's `message_queue_data = off_heap` at spawn as part of that
+   contract.
 5. **Messaging.** The mailbox stays untyped; typing happens exactly
    once at receive (`Delivery<T>`, OTP envelopes unwrapped once, the
    open-world `Foreign` arm mandatory). Native selective receive is
@@ -81,6 +79,13 @@ citable independently of the design prose.
    no sandbox claims (the WASM guest tier is the named sandboxed
    horizon); no ambient authority outside `Env` (the invariant that
    keeps capability-narrowing buildable later).
+
+The execution-context amendment replaces the original accepted direction of a
+public `Env<'_, CanSuspend>` typestate. No usable suspension context was ever
+constructible through the SDK, while ADR 0033 subsequently established
+`Fiber` as the real resumable author API. The unused `CanSuspend`,
+`IsSuspendable`, and `Pole` facade exports were removed before 1.0 rather than
+preserving an unusable second route to the same capability.
 
 ## Consequences
 

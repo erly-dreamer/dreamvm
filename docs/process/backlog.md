@@ -232,18 +232,17 @@ Current quality-of-life candidates:
   drain-at-shutdown), reply_via patterns, supervision-tree recipes
   that today live scattered in 04/05 prose.
 - **The test-helper ergonomics ladder (owner discussion 2026-07-12).**
-  Rungs 1 / 13 / 15 LANDED (`dreamvm-test`: `compile_erl` / `load_erl` /
+  Rungs 1 / 3 / 13 / 15 LANDED (`dreamvm-test`: `compile_erl` / `load_erl` /
   `eval_erl` / `eval_ex` + the `_with` binding forms, on both `Vm` and
   `LiveVm`, over DREAM's OWN hosted OTP compiler -- no `erlc`, no
-  tempfiles). Rung 2 DECLINED (see below). What remains:
+  tempfiles; plus typed, runtime-backed `stub_server::<R>` responders). Rung 2
+  DECLINED (see below). What remains:
   (2) ~~`erl_beam!`/`ex_beam!` compile-time proc-macros~~ -- **DECLINED,
   not deferred.** A proc-macro cannot boot DREAM, and now that the
   RUNTIME rung compiles inline source in-VM, a build-time macro would buy
   only compile-time syntax errors over a clear runtime diagnostic, at the
   cost of making the BEAM toolchain a build dependency. Revive only with
   a fresh reason.
-  (3) stub_server::<R>(vm, name, |req| ..) closure responders (named
-  follow-on in 07; nearly free over the D1 async tier);
   (4) #[dreamvm_test::differential] -- one body run against BOTH VMs
   and diffed (our discipline packaged for third parties);
   (5) proptest Arbitrary strategies for Encode types (the codec
