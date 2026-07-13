@@ -2,7 +2,7 @@
 #
 # `just gate`      -- fast pre-commit check: formatting, clippy, architecture
 #                     and generated-surface checks, fixture provenance, trace
-#                     oracle, and the standalone Rust consumers.
+#                     oracle, standalone Rust consumers, and native SDK lints.
 # `just check`     -- gate + fast tests (lib + integration). Catches
 #                     test regressions on the local-commit workflow
 #                     without the full preflight overhead (~10s).
@@ -11,7 +11,8 @@
 #                     the full `just gate` integrity set (check-layers,
 #                     check-bif-duplicates, check-shim-callers,
 #                     check-compat-matrix, surface inventory, fixture and trace
-#                     checks, and the external Rust consumers). Run before push
+#                     checks, external Rust consumers, and native SDK lints).
+#                     Run before push
 #                     or when in doubt. Delegates to
 #                     `cargo xtask preflight`.
 # `just plt-check`: explicit release/nightly full DREAM-built PLT
@@ -48,6 +49,7 @@ gate: _guard-cargo-target
     cargo xtask check-fixture-provenance
     cargo xtask check-trace-oracle
     cargo xtask check-sdk-consumer
+    cargo run --quiet -p dreamvm-cli -- lint --deny-lints examples/native-counter/src examples/process-homes/src examples/supervised-counter/native/counter/src tests/external-consumers/native-sdk/src
 
 # Pre-commit + fast tests. Adds `cargo test --lib --tests` to `just gate`
 # so a BIF / registry / IR change that breaks an existing unit or integration

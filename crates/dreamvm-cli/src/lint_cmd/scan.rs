@@ -139,6 +139,7 @@ struct Scanner {
     // Scope depth counters (nesting-safe): a rule fires when its anchor is > 0.
     in_drop_impl: u32,
     in_fiber: u32,
+    in_process: u32,
     in_loop: u32,
     in_async_fn: u32,
     in_bif_fn: u32,
@@ -155,6 +156,7 @@ impl Scanner {
             names,
             in_drop_impl: 0,
             in_fiber: 0,
+            in_process: 0,
             in_loop: 0,
             in_async_fn: 0,
             in_bif_fn: 0,
@@ -296,17 +298,27 @@ impl<'ast> Visit<'ast> for Scanner {
     // -- Calls -------------------------------------------------------------
 
     fn visit_expr_call(&mut self, c: &'ast syn::ExprCall) {
-        // Fiber entry: `ProcessSpec::fiber(name, |env| { .. })` -- the closure
-        // argument is a fiber body. Mark the whole call so the body is scanned
-        // under `in_fiber` (the sibling name literal trips no fiber rule).
+        // Native process entries: the closure argument is process code. Fiber
+        // bodies additionally carry the suspension-specific `in_fiber` scope.
+        // Marking the whole call is harmless: the sibling arguments cannot
+        // trip a process-scoped rule.
         if let syn::Expr::Path(p) = &*c.func {
             let last = p.path.segments.last();
-            let is_fiber_spawn = last.is_some_and(|s| s.ident == "fiber")
-                && c.args.iter().any(|a| matches!(a, syn::Expr::Closure(_)));
+            let has_closure = c.args.iter().any(|a| matches!(a, syn::Expr::Closure(_)));
+            let is_fiber_spawn = last.is_some_and(|s| s.ident == "fiber") && has_closure;
+            let is_thread_spawn = last.is_some_and(|s| s.ident == "thread") && has_closure;
+            if is_fiber_spawn || is_thread_spawn {
+                self.in_process += 1;
+            }
             if is_fiber_spawn {
                 self.in_fiber += 1;
+            }
+            if is_fiber_spawn || is_thread_spawn {
                 visit::visit_expr_call(self, c);
-                self.in_fiber -= 1;
+                if is_fiber_spawn {
+                    self.in_fiber -= 1;
+                }
+                self.in_process -= 1;
                 return;
             }
 
@@ -393,12 +405,12 @@ impl Scanner {
         if self.in_fiber > 0 && is_blocking_path(&refs) {
             self.emit("DVM-L001", span, refs.join("::"));
         }
-        // L011: process-exit / abort anywhere in a native crate.
-        if is_process_exit_path(&refs) {
+        // L011: process-exit / abort inside native process code.
+        if (self.in_process > 0 || self.in_bif_fn > 0) && is_process_exit_path(&refs) {
             self.emit("DVM-L011", span, refs.join("::"));
         }
-        // L012: bare thread::spawn / runtime creation.
-        if is_spawn_path(&refs) {
+        // L012: bare thread::spawn / runtime creation inside process code.
+        if (self.in_process > 0 || self.in_bif_fn > 0) && is_spawn_path(&refs) {
             self.emit("DVM-L012", span, refs.join("::"));
         }
         // L021: ambient clock read in process code (fiber body or #[bif]).
@@ -628,20 +640,29 @@ mod tests {
 
     #[test]
     fn l011_process_exit_in_native() {
-        let pos = r#"fn f() { std::process::exit(1); }"#;
+        let pos = r#"fn f() { ProcessSpec::thread("x", |_| { std::process::exit(1); }); }"#;
         assert!(fires(pos, "DVM-L011"), "process::exit must fire");
-        // Negative: a local binding named `exit` is not a call to process::exit.
-        let neg = r#"fn f() { let exit = 3; let _ = exit; }"#;
-        assert!(!fires(neg, "DVM-L011"), "a local named exit must not fire");
+        let host = r#"fn main() { std::process::exit(1); }"#;
+        assert!(
+            !fires(host, "DVM-L011"),
+            "host exit is outside process code"
+        );
     }
 
     #[test]
     fn l012_spawn_outside_the_model() {
-        let pos = r#"fn f() { std::thread::spawn(|| {}); }"#;
+        let pos = r#"fn f() { ProcessSpec::fiber("x", |_| { std::thread::spawn(|| {}); }); }"#;
         assert!(fires(pos, "DVM-L012"), "thread::spawn must fire");
-        // Negative: a `.spawn()` method on some pool is not a bare thread::spawn.
-        let neg = r#"fn f(pool: P) { pool.spawn(|| {}); }"#;
-        assert!(!fires(neg, "DVM-L012"), "a .spawn() method must not fire");
+        let host = r#"fn main() { std::thread::spawn(|| {}); }"#;
+        assert!(
+            !fires(host, "DVM-L012"),
+            "host spawn is outside process code"
+        );
+        let method = r#"fn f() { ProcessSpec::fiber("x", |_| pool.spawn(|| {})); }"#;
+        assert!(
+            !fires(method, "DVM-L012"),
+            "a .spawn() method must not fire"
+        );
     }
 
     #[test]

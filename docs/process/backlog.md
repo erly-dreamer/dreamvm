@@ -226,8 +226,6 @@ Current quality-of-life candidates:
 - A native-crate starter template (cargo-generate or a `dreamvm new
   --native` subcommand) built from the `dreamvm build --eject` shape:
   manifest + lib skeleton + a Request protocol + a dreamvm-test test.
-- `dreamvm lint` in `just gate`/CI for the workspace's own native
-  crates (the lint pack exists; the gate does not run it yet).
 - An error-message quality pass over ConvError/decode failures (field
   path + expected-vs-got shape in every decode error; authors debug
   protocols through these strings).

@@ -6,7 +6,8 @@
 //!   cfg-gated harnesses the default clippy never compiles), test, the JIT
 //!   `unsafe-jit` stages, and the full `just gate` integrity set (check-layers,
 //!   check-bif-duplicates, check-shim-callers, check-compat-matrix,
-//!   surface-inventory, fixture/oracle checks, and the external Rust consumers).
+//!   surface-inventory, fixture/oracle checks, external Rust consumers, and
+//!   native SDK lints).
 //! - `check-sdk-consumer` -- compile the standalone projects that exercise
 //!   `dreamvm-native` with no direct dependencies on implementation crates.
 //! - `check-layers`       -- enforce the layered-architecture rule (ADR 0001).
@@ -420,6 +421,23 @@ fn cmd_preflight() -> Result<(), String> {
         (
             "external Rust consumers",
             &["xtask", "check-sdk-consumer"],
+            None,
+        ),
+        (
+            "native SDK lints",
+            &[
+                "run",
+                "--quiet",
+                "-p",
+                "dreamvm-cli",
+                "--",
+                "lint",
+                "--deny-lints",
+                "examples/native-counter/src",
+                "examples/process-homes/src",
+                "examples/supervised-counter/native/counter/src",
+                "tests/external-consumers/native-sdk/src",
+            ],
             None,
         ),
         (
