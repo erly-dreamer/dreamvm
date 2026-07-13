@@ -78,10 +78,11 @@ surfaces, but that does not imply arbitrary third-party NIF binaries can load.
 
 The Rust SDK is active pre-1.0 work. Important current limits include:
 
-- `DreamConfig::new()` starts with no BEAM code path, but `dreamvm-native`
-  still links the full BEAM execution graph. A native-process-only Cargo
-  capability for smaller dependency graphs and executables is designed but not
-  implemented; see the
+- the default `dreamvm-native` feature set links the BEAM engine. Rust-only
+  applications may disable default features and enable `native-processes` to
+  omit bytecode execution, BIF implementations, ETS, ports, distribution, and
+  code loading. The BEAM scheduler and native process kernel still have some
+  duplicated lifecycle-driving code; see the
   [native-process compile boundary](design/native-process-capability-boundary.md);
 - embedded configuration is local-only; it does not yet configure distribution
   or EPMD;

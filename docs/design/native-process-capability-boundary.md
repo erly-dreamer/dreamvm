@@ -87,7 +87,7 @@ The public spelling should be explicit:
 
 ```toml
 [dependencies]
-dreamvm-native = { version = "...", default-features = false, features = ["native-processes"] }
+dreamvm-native = { path = "../dreamvm/crates/dreamvm-native", default-features = false, features = ["native-processes"] }
 ```
 
 An application that uses the default dependency declaration receives `beam`.

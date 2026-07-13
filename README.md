@@ -47,15 +47,16 @@ engine out of the executable:
 
 ```toml
 [dependencies]
-dreamvm-native = { version = "...", default-features = false, features = ["native-processes"] }
+dreamvm-native = { path = "../dreamvm/crates/dreamvm-native", default-features = false, features = ["native-processes"] }
 ```
 
 This keeps pids, mailboxes, links, monitors, supervision, and the async,
 thread, and fiber process homes. It leaves out bytecode execution, BIFs, ETS,
 ports, distribution, code loading, and runtime bundles. The ordinary
 `dreamvm-native = "..."` declaration still enables the complete BEAM-capable
-runtime. See the [process homes example](examples/process-homes/) for a checked
-native-only application.
+runtime. DREAM's crates are currently source-only, so the path points into a
+checkout. See the [process homes example](examples/process-homes/) for a
+checked native-only application.
 
 Rust services can also be linked into a DREAM command-line binary and started
 from an Erlang or Elixir supervision tree. BEAM callers use ordinary

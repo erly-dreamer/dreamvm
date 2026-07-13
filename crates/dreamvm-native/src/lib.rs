@@ -27,7 +27,7 @@
 //! `native-processes`. To use only DREAM's Rust process model:
 //!
 //! ```toml
-//! dreamvm-native = { version = "...", default-features = false, features = ["native-processes"] }
+//! dreamvm-native = { path = "../dreamvm/crates/dreamvm-native", default-features = false, features = ["native-processes"] }
 //! ```
 //!
 //! That build retains pids, mailboxes, links, monitors, supervision, and all
@@ -58,7 +58,7 @@
 //!
 //! ## Testing
 //!
-//! [`dreamvm-test`] is the companion development dependency for VM
+//! `dreamvm-test` is the companion development dependency for VM
 //! tests, real `.beam` fixtures, and differential oracles.
 //!
 //! ## Stability
@@ -67,8 +67,6 @@
 //! `experimental`; both may still change before 1.0. The generated SDK surface
 //! inventory and the external-consumer workspace are checked by `just gate`.
 //!
-//! [`dreamvm-test`]: https://docs.rs/dreamvm-test
-
 #![forbid(unsafe_code)]
 
 #[cfg(not(any(feature = "native-processes", feature = "beam")))]

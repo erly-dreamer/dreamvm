@@ -17,9 +17,8 @@ example.
 
 ## Evaluate and run DREAM
 
-The evaluation and operator guides are being refreshed for v0.8. Verify
-version-specific support claims against the current code and tests while that
-work is in progress.
+These guides describe the current source distribution, its supported runtime
+paths, and the limitations to check before an evaluation.
 
 - [Why DREAM](why-dream.md)
 - [Installation](install.md)
