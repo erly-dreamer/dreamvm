@@ -70,6 +70,11 @@ pub fn pinned_erts_version() -> &'static str {
     dispatch::runtime_system_info::PINNED_ERTS_VERSION
 }
 
+/// The full OTP release DREAM's compatibility surface targets.
+pub fn pinned_otp_version() -> &'static str {
+    dispatch::runtime_system_info::PINNED_OTP_VERSION
+}
+
 // ---------------------------------------------------------------------------
 // Native-record construction core (shared: interpreter `op_put_record` +
 // the `dreamvm-jit-cranelift` `shim_put_record` alloc shim)

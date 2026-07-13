@@ -182,16 +182,6 @@ fn dream_path_command(name: &str, path: &std::ffi::OsStr) -> std::process::Comma
 }
 
 #[cfg(unix)]
-fn ct_run_help_tail(bytes: &[u8]) -> &[u8] {
-    let marker = b"\n\nUsage:\n";
-    bytes
-        .windows(marker.len())
-        .position(|window| window == marker)
-        .map(|index| &bytes[index..])
-        .expect("ct_run output contains its Usage section")
-}
-
-#[cfg(unix)]
 fn after_vm_banner(bytes: &[u8]) -> &[u8] {
     bytes
         .windows(2)
@@ -722,8 +712,9 @@ fn compatibility_basename_help_matches_the_pinned_launchers() {
         assert_eq!(actual.stderr, expected.stderr, "{tool} version stderr");
     }
 
-    // Both runtimes prepend their own VM banner to ct_run. The Common Test
-    // help itself, stream selection, and exit status remain byte-for-byte.
+    // Both runtimes prepend their own VM banner to ct_run. Everything after
+    // that branding boundary is exact, including the absence of an Eshell
+    // banner and prompt before Common Test's help.
     let upstream = otp_root.join("bin/ct_run");
     let ct_workdir = tempfile::TempDir::new().expect("create ct_run help workdir");
     assert!(
@@ -745,10 +736,37 @@ fn compatibility_basename_help_matches_the_pinned_launchers() {
         "ct_run status"
     );
     assert_eq!(
-        ct_run_help_tail(&actual.stdout),
-        ct_run_help_tail(&expected.stdout)
+        after_vm_banner(&actual.stdout),
+        after_vm_banner(&expected.stdout),
+        "ct_run stdout after VM banner"
     );
     assert_eq!(actual.stderr, expected.stderr, "ct_run stderr");
+
+    // `erl -help` is not a help alias. OTP starts its ordinary shell, consumes
+    // non-TTY stdin, and exits cleanly when that input is already at EOF.
+    // Bound both real subprocesses so DREAM's historical idle shell becomes a
+    // deterministic failure rather than hanging the compatibility suite.
+    let upstream = otp_root.join("bin/erl");
+    let mut expected_command = std::process::Command::new(&upstream);
+    expected_command
+        .arg("-help")
+        .stdin(std::process::Stdio::null());
+    let expected = command_output_with_timeout(
+        expected_command,
+        std::time::Duration::from_secs(10),
+        "pinned erl -help on non-TTY EOF",
+    );
+    let mut actual_command = dream_path_command("erl", &path);
+    actual_command
+        .arg("-help")
+        .stdin(std::process::Stdio::null());
+    let actual = command_output_with_timeout(
+        actual_command,
+        std::time::Duration::from_secs(10),
+        "DREAM erl -help on non-TTY EOF",
+    );
+    assert_eq!(actual.status.code(), expected.status.code(), "erl status");
+    assert_eq!(actual.stderr, expected.stderr, "erl stderr");
 }
 
 // ---------------------------------------------------------------------------

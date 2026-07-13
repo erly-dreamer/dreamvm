@@ -594,6 +594,11 @@ pub struct VmRegistries {
     /// stderr) since node start. Advanced by the `io:format` / `io:put_chars`
     /// host-fd write path. Read by `statistics(io)`.
     pub io_output_bytes: AtomicU64,
+    /// Set when this VM's `prim_tty` reader observes host-stdin EOF. The
+    /// scheduler consumes it only for an interactive-shell boot, matching
+    /// `user_drv`'s EOF -> emulator halt contract without leaking the event
+    /// across independently embedded VMs.
+    pub console_input_eof: AtomicBool,
 
     // -----------------------------------------------------------------------
     // Live per-scheduler run-queue observation
@@ -707,6 +712,7 @@ impl VmRegistries {
             module_tracers: RwLock::new(HashMap::new()),
             io_input_bytes: AtomicU64::new(0),
             io_output_bytes: AtomicU64::new(0),
+            console_input_eof: AtomicBool::new(false),
             run_queue_observer: std::sync::Mutex::new(None),
         }
     }

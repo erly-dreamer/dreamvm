@@ -81,7 +81,11 @@ cooperate through the fiber receive, sleep, send, and call operations.
   child ports share the VM-owned store; Rust `std::env` remains process-global.
 - `DreamConfig::thread_ceiling` bounds concurrent thread-home processes.
 - `SchedulerRuntime` is the lower-level wrapper for callers that already have a
-  seeded `Scheduler`.
+  seeded `Scheduler`. Its VM-scoped `quiesce` fence puts an ordered marker on
+  the same bounded HostOp lane as `Node` ingress, waits for the scheduler's
+  complete two-lane ingress pass, then drives causally admitted finite runnable
+  work to `RunResult::Drained`. Parked processes and future timers are not
+  unfinished work.
 - `Node::eval` and `Node::eval_blocking` execute an MFA on a transient,
   crash-isolated process. Raised exceptions retain class, reason, and
   stacktrace in `EvalError::Raised`.

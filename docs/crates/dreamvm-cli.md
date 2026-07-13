@@ -617,9 +617,12 @@ surface is still future work.
   The opt-in strict differential
   `compatibility_basename_help_matches_the_pinned_launchers` checks the pinned
   OTP and Elixir help and version surfaces byte-for-byte. It deliberately fails
-  when those exact installs are unavailable. Runtime-identifying banners are
-  excluded from Elixir-family version output and the `ct_run` help comparison;
-  the tool-owned content remains exact.
+  when those exact installs are unavailable. Runtime-identifying banner lines
+  are excluded from Elixir-family version output and `ct_run`; every byte after
+  the banner remains exact, including `ct_run`'s blank preamble and the absence
+  of an Eshell prompt. The same real-boundary differential verifies that
+  non-TTY `erl -help` exits cleanly when stdin is already at EOF; `-help`
+  remains an emulator argument, not a fabricated help alias.
 
   **`bin/erl` and `bin/iex` symlinks** live at the workspace root
   `bin/` directory (pointing at `../target/debug/dreamvm`) for

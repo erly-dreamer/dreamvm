@@ -556,6 +556,19 @@ pub(crate) fn run_as_erl_tool_with_bundle(
     let erl_flags = inject_scripted_boot(erl_flags, /* clap_boot_present = */ false);
     let boot = extract_boot_flag(&erl_flags).map(PathBuf::from);
     let boot_var = extract_boot_var_flags(&erl_flags);
+    let wants_shell = erl_shim_wants_shell(&erl_flags);
+    let startup_halts = erl_shim_halts_before_shell(&erl_flags);
+    if wants_shell && startup_halts {
+        // `user_drv` normally owns the emulator slogan. An init action that
+        // halts before user_sup releases the shell (ct_run's normal launcher
+        // shape) still gets OTP's emulator banner, but never an Eshell banner.
+        // Emit DREAM's corresponding slogan at the same boundary.
+        println!(
+            "DREAM {} -- BEAM-compatible VM (OTP-{} compatible)\n",
+            env!("CARGO_PKG_VERSION"),
+            dreamvm_interp::pinned_otp_version()
+        );
+    }
     let args = DaemonArgs {
         config: None,
         name: None,
@@ -575,7 +588,7 @@ pub(crate) fn run_as_erl_tool_with_bundle(
         shutdown_time: None,
         healthz_addr: None,
         check: false,
-        shell: erl_shim_wants_shell(&erl_flags),
+        shell: wants_shell && !startup_halts,
         // `erl` symlink -> evaluate `$HOME/.erlang` like OTP's default boot (see the
         // `eval_erlangrc` derivation above); every other launcher (erlc/escript/
         // iex/elixir/... and the `peer` self-spawn) resolves to `false` there.
@@ -796,6 +809,20 @@ pub(crate) fn erl_shim_wants_shell(erl_flags: &[String]) -> bool {
         i += 1 + erlexec_value_skip(erl_flags, i);
     }
     wants
+}
+
+/// Whether the ordered init actions explicitly halt before `user_sup` may
+/// expose a shell. OTP runs `-s`/`-run` actions during init and only releases
+/// the shell after they return; the canonical launcher case is ct_run's
+/// `-s ct_run script_start -s erlang halt`. Starting DREAM's shell eagerly in
+/// that case leaks an Eshell banner and prompt before the tool output.
+fn erl_shim_halts_before_shell(erl_flags: &[String]) -> bool {
+    erl_flags[..erl_flags
+        .iter()
+        .position(|token| token == "-extra")
+        .unwrap_or(erl_flags.len())]
+        .windows(3)
+        .any(|tokens| tokens[0] == "-s" && tokens[1] == "erlang" && tokens[2] == "halt")
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2883,6 +2910,19 @@ async fn run_node(
     // `NOTIFY_SOCKET` is unset (not under systemd).
     sd_notify_ready();
 
+    // Tokio/epoll cannot register `/dev/null` (EPERM), so prim_tty's ordinary
+    // readiness watcher never reaches read_nif to report its immediate EOF.
+    // This is the stdin shape used by non-TTY subprocess launchers. Seed the
+    // same per-VM EOF latch after boot has released the shell, preserving the
+    // banner/prompt ordering while letting the first scheduler slot take the
+    // normal halt path. Pipes and terminals stay owned by prim_tty.
+    if args.shell && stdin_is_dev_null() {
+        scheduler
+            .vm_registries()
+            .console_input_eof
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     // A node without a name is a non-distributed node: skip dist setup but
     // still drive the scheduler so any BEAM workload that does not require
     // distribution (a single-node Phoenix endpoint, a CLI script, a Phase 6.3
@@ -3282,6 +3322,22 @@ async fn run_node(
     };
     daemon_note!("{shutdown_msg}");
     Ok(exit_code)
+}
+
+#[cfg(unix)]
+fn stdin_is_dev_null() -> bool {
+    let Ok(stdin) = rustix::fs::fstat(rustix::stdio::stdin()) else {
+        return false;
+    };
+    let Ok(null) = rustix::fs::stat("/dev/null") else {
+        return false;
+    };
+    stdin.st_dev == null.st_dev && stdin.st_ino == null.st_ino
+}
+
+#[cfg(not(unix))]
+fn stdin_is_dev_null() -> bool {
+    false
 }
 
 /// Seed `.app` env then `sys.config` into the scheduler's `ac_tab` at boot
@@ -12644,6 +12700,28 @@ mod tests {
     #[test]
     fn erl_shim_bare_invocation_wants_shell() {
         assert!(erl_shim_wants_shell(&[]));
+    }
+
+    #[test]
+    fn terminal_init_halt_prevents_shell_release() {
+        assert!(erl_shim_halts_before_shell(&flags(&[
+            "-s",
+            "ct_run",
+            "script_start",
+            "-s",
+            "erlang",
+            "halt",
+            "-help",
+        ])));
+        assert!(!erl_shim_halts_before_shell(&flags(&[
+            "-s",
+            "ct_run",
+            "script_start",
+            "-help",
+        ])));
+        assert!(!erl_shim_halts_before_shell(&flags(&[
+            "-extra", "-s", "erlang", "halt",
+        ])));
     }
 
     /// `dream erl` computes its shell flag from `erl_shim_wants_shell` so the

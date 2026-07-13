@@ -2089,6 +2089,7 @@ impl Scheduler {
         while let Ok(op) = self.io.host_op_rx.try_recv() {
             self.apply_host_op(op);
         }
+        self.acknowledge_quiescence_fences();
     }
 
     /// Drain BOTH `HostOp` lanes -- the unbounded first-party lane and the
@@ -2131,6 +2132,13 @@ impl Scheduler {
             if !progressed {
                 break;
             }
+        }
+        self.acknowledge_quiescence_fences();
+    }
+
+    fn acknowledge_quiescence_fences(&mut self) {
+        for ack in std::mem::take(&mut self.io.pending_quiescence_acks) {
+            ack.acknowledge();
         }
     }
 
@@ -2725,6 +2733,9 @@ impl Scheduler {
                 dest,
                 envelope,
             } => self.apply_host_call(alias, from, dest, envelope),
+            HostOp::QuiescenceFence { ack } => {
+                self.io.pending_quiescence_acks.push(ack);
+            }
         }
     }
 

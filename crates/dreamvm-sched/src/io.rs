@@ -169,6 +169,10 @@ pub struct SchedulerIo {
     /// discipline, cf. `SocketDeliveryRegistry`'s registered-count gate).
     pub external_ingress_active: AtomicBool,
 
+    /// Fence acknowledgements observed during the current host-op pass. They
+    /// fire only after both ingress lanes have completed that pass.
+    pub pending_quiescence_acks: Vec<dreamvm_node_substrate::QuiescenceAck>,
+
     /// Authoritative-read query channel -- producer half (ADR 0015 C10).
     ///
     /// The mirror of `host_op_tx` for the request/reply direction: a host that
@@ -473,6 +477,7 @@ impl SchedulerIo {
             host_op_bounded_tx,
             host_op_bounded_rx,
             external_ingress_active: AtomicBool::new(false),
+            pending_quiescence_acks: Vec::new(),
             query_tx,
             query_rx,
             spawn_child_tx,

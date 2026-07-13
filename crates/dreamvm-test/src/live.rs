@@ -13,8 +13,8 @@
 //!
 //! - [`LiveVm::sink`] is the name tests send to (`node.send(vm.sink(), &msg)`).
 //! - [`LiveVm::assert_received`] / [`LiveVm::assert_no_message`] read the sink.
-//! - [`LiveVm::drain`] provides a bounded hand-off delay before a non-blocking
-//!   assertion. It is not a scheduler quiescence barrier.
+//! - [`LiveVm::drain`] fences accepted VM ingress and waits for finite runnable
+//!   scheduler work and native mailbox delivery to quiesce.
 //! - [`LiveVm::kill`] terminates a pid (owner-down sweep) via
 //!   [`HostOp::TerminateLocal`].
 
@@ -112,8 +112,10 @@ impl LiveVm {
     /// Boot a persistent VM from a loaded [`dreamvm::Vm`], installing the message
     /// sink under a well-known registered name.
     pub fn start(vm: dreamvm::Vm) -> Self {
-        let mut scheduler = vm.build_persistent_scheduler();
+        Self::start_scheduler(vm.build_persistent_scheduler())
+    }
 
+    fn start_scheduler(mut scheduler: dreamvm_sched::Scheduler) -> Self {
         // Install the sink BEFORE the scheduler moves onto its thread: mint its
         // pid, register its name, and wire it to be driven each slot.
         let (sink_tx, sink_rx) = std::sync::mpsc::channel();
@@ -158,13 +160,16 @@ impl LiveVm {
         self.sink_name.clone()
     }
 
-    /// Allow a bounded hand-off interval before a non-blocking sink read.
+    /// Fence work accepted by this VM before the call and wait until finite
+    /// runnable scheduler work and native mailbox delivery quiesce.
     ///
-    /// This is a timed delay, not a scheduler quiescence barrier. Prefer
-    /// [`Self::assert_received`] when the assertion can wait for a specific
-    /// message.
+    /// Parked processes, future timers, and long-lived idle services do not hold
+    /// the barrier open. A stopped scheduler is a test-infrastructure failure.
     pub fn drain(&self) {
-        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            self.vm.quiesce(),
+            "LiveVm::drain: scheduler stopped before acknowledging quiescence"
+        );
     }
 
     /// Assert the sink received a message and decode it as `T`. Fails if none
@@ -322,5 +327,120 @@ impl crate::source::TermCall for LiveCall<'_> {
             .eval_blocking_terms(module, function, args)
             .map(OwnedTerm::into_raw)
             .map_err(crate::TestVmError::Eval)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_atom_table::AtomTable;
+    use dreamvm_bif_erlang::BifTable;
+    use dreamvm_sched::Scheduler;
+
+    struct SlowHost {
+        started: Option<std::sync::mpsc::Sender<()>>,
+    }
+
+    impl RustProcess for SlowHost {
+        fn handle_message(&mut self, _msg: Term) -> Vec<Term> {
+            if let Some(started) = self.started.take() {
+                let _ = started.send(());
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn drain_waits_for_an_accepted_delivery_behind_saturated_host_work() {
+        let mut scheduler = Scheduler::with_node(
+            AtomTable::default(),
+            BifTable::new(),
+            Some("drain-test@localhost"),
+        );
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (slow_pid, slow_host) = spawn_rust_process(
+            SlowHost {
+                started: Some(started_tx),
+            },
+            SpawnOpts::default(),
+            scheduler.process_table_mut(),
+        );
+        scheduler.install_rust_host(Box::new(slow_host), "test_slow");
+
+        let vm = LiveVm::start_scheduler(scheduler);
+        let node = vm.node().clone();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("runtime builds");
+
+        rt.block_on(node.send(node.bind_pid(slow_pid), "occupy scheduler".to_owned()))
+            .expect("slow-host send accepted");
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("slow host entered its saturated work");
+        rt.block_on(node.send(vm.sink(), &42_i64))
+            .expect("sink delivery accepted before the barrier");
+
+        vm.drain();
+        assert_eq!(
+            vm.try_received::<i64>(),
+            Some(42),
+            "drain must not return while an accepted sink delivery is blocked behind host work"
+        );
+    }
+
+    #[test]
+    fn drain_repeatedly_fences_an_immediate_idle_vm_send() {
+        let scheduler = Scheduler::with_node(
+            AtomTable::default(),
+            BifTable::new(),
+            Some("drain-race-test@localhost"),
+        );
+        let vm = LiveVm::start_scheduler(scheduler);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("runtime builds");
+
+        for value in 0_i64..256 {
+            rt.block_on(vm.node().send(vm.sink(), &value))
+                .expect("idle-VM sink send accepted before fence");
+            vm.drain();
+            assert_eq!(
+                vm.try_received::<i64>(),
+                Some(value),
+                "fence returned before accepted send {value} was delivered"
+            );
+        }
+    }
+
+    #[test]
+    fn drain_does_not_wait_for_a_future_timer_or_idle_process() {
+        let mut scheduler = Scheduler::with_node(
+            AtomTable::default(),
+            BifTable::new(),
+            Some("drain-timer-test@localhost"),
+        );
+        let idle_pid = scheduler.process_table_mut().spawn(SpawnOpts::default());
+        scheduler
+            .process_table_mut()
+            .get_mut(&idle_pid)
+            .expect("idle process alive")
+            .status = dreamvm_process::ProcessStatus::Waiting;
+        let dest = Term::pid(dreamvm_term::Pid::new(idle_pid));
+        scheduler
+            .process_table_mut()
+            .arm_native_timer(&dest, 10_000, Term::int(1), false)
+            .expect("future timer arms");
+        let vm = LiveVm::start_scheduler(scheduler);
+
+        let started = std::time::Instant::now();
+        vm.drain();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "future timers and idle processes are outside quiescence"
+        );
     }
 }

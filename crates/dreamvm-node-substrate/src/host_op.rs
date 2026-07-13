@@ -18,6 +18,63 @@
 use dreamvm_term::Term as DreamTerm;
 use erly_symbols::{Atom, Pid, Ref};
 
+/// Scheduler acknowledgement for an ordered external-ingress fence.
+///
+/// Equality is identity equality: cloned handles name the same one-shot fence.
+#[derive(Clone)]
+pub struct QuiescenceAck(std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+
+impl QuiescenceAck {
+    /// Create an unacknowledged fence handle.
+    pub fn new() -> Self {
+        Self(std::sync::Arc::new((
+            std::sync::Mutex::new(false),
+            std::sync::Condvar::new(),
+        )))
+    }
+
+    /// Wait until the scheduler has drained every ingress operation ordered
+    /// before this fence marker.
+    pub fn wait(&self) {
+        let (state, wake) = &*self.0;
+        let mut acknowledged = state.lock().expect("quiescence fence mutex poisoned");
+        while !*acknowledged {
+            acknowledged = wake
+                .wait(acknowledged)
+                .expect("quiescence fence mutex poisoned");
+        }
+    }
+
+    /// Mark the fence observed after the scheduler's ingress pass completes.
+    pub fn acknowledge(&self) {
+        let (state, wake) = &*self.0;
+        *state.lock().expect("quiescence fence mutex poisoned") = true;
+        wake.notify_all();
+    }
+}
+
+impl Default for QuiescenceAck {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for QuiescenceAck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("QuiescenceAck")
+            .field(&std::sync::Arc::as_ptr(&self.0))
+            .finish()
+    }
+}
+
+impl PartialEq for QuiescenceAck {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for QuiescenceAck {}
+
 /// The target of a [`HostOp::Send`].
 ///
 /// Mirrors the routing distinction `erly_node_substrate::SendTarget` makes
@@ -454,6 +511,14 @@ pub enum HostOp {
         dest: SendDest,
         /// The fully-built `{'$gen_call', {From, [alias | Ref]}, Req}` term.
         envelope: DreamTerm,
+    },
+
+    /// Ordered marker on the external-ingress lane. The scheduler defers the
+    /// acknowledgement until the whole host-op pass has drained, so every op
+    /// accepted before this marker is applied before the waiter proceeds.
+    QuiescenceFence {
+        /// One-shot acknowledgement shared with the runtime boundary waiter.
+        ack: QuiescenceAck,
     },
 }
 

@@ -124,15 +124,6 @@ native observability in the
 
 ## Test and runtime sharp edges
 
-### `LiveVm::drain` is a timed delay, not a quiescence barrier
-
-The helper sleeps for 50 ms. It does not prove that host operations, scheduler
-work, and mailbox delivery are drained, so `drain` followed by `try_received`
-can still race on a saturated host.
-
-Evidence: `dreamvm-test/src/live.rs`. Owner: test support in the
-[interop backlog](../process/backlog.md#1-the-interop-buildout).
-
 ### Fiber parking polls every scheduler pass
 
 A parked fiber keeps its trap published and is polled by

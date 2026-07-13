@@ -55,7 +55,9 @@ use erly_node_substrate::{
 use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
 
 pub use eval::{EvalDispatchError, EvalHandle, EvalPending};
-pub use host_op::{HostOp, MonitorTarget as HostMonitorTarget, SendDest, SpawnReplyResponse};
+pub use host_op::{
+    HostOp, MonitorTarget as HostMonitorTarget, QuiescenceAck, SendDest, SpawnReplyResponse,
+};
 pub use native_callback::{
     NativeApplyPending, NativeCallbackError, NativeCallbackHandle,
     clear_current_native_callback_handle, current_native_callback_handle,

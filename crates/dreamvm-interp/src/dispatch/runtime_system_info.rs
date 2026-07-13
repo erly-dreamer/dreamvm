@@ -20,7 +20,7 @@ const PINNED_OTP_MAJOR: &str = "29";
 
 /// The full `mise.toml`-pinned OTP version, for the `system_version`
 /// banner string.
-const PINNED_OTP_VERSION: &str = "29.0.1";
+pub(crate) const PINNED_OTP_VERSION: &str = "29.0.1";
 
 /// The ERTS version shipped by the pinned OTP (OTP 29.0.1 -> erts-17.0.1;
 /// authority: the mise install's `releases/*/start_erl.data`, the same

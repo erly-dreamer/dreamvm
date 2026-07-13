@@ -808,6 +808,23 @@ impl Scheduler {
             };
 
             if !continuation_slot {
+                // A real `user_drv` halts the emulator after its prim_tty
+                // reader reports EOF. DREAM's init process is intercepted, so
+                // surface the same lifecycle edge through the scheduler halt
+                // path. The latch is per VM and ignored for `-noshell` users of
+                // prim_tty; only the ordinary interactive-shell boot owns it.
+                if self
+                    .env
+                    .vm_registries
+                    .console_input_eof
+                    .swap(false, std::sync::atomic::Ordering::AcqRel)
+                    && self.init_args().interactive_shell
+                    && self.io.pending_halt.is_none()
+                    && self.io.halt_drain.is_none()
+                {
+                    self.io.pending_halt = Some(0);
+                }
+
                 // R5: poll the VM-global halt cell. If a sibling scheduler (at N>1)
                 // published a halt and this scheduler has no local halt activity of its
                 // own yet, arm a drain from the shared code so this scheduler also winds

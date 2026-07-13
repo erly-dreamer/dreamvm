@@ -2251,6 +2251,8 @@ name = "dreamvm-test"
 version = "0.6.0"
 dependencies = [
  "dreamvm",
+ "dreamvm-atom-table",
+ "dreamvm-bif-erlang",
  "dreamvm-code-server",
  "dreamvm-host-runtime",
  "dreamvm-nif",

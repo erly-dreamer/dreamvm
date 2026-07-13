@@ -11,6 +11,7 @@ use std::sync::mpsc::Sender;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use dreamvm_node_substrate::{HostOp, QuiescenceAck};
 use dreamvm_sched::{RunResult, Scheduler};
 
 use crate::Node;
@@ -40,6 +41,10 @@ struct ShutdownRequest {
     reply: std::sync::mpsc::SyncSender<ShutdownOutcome>,
 }
 
+struct QuiescenceRequest {
+    reply: std::sync::mpsc::SyncSender<()>,
+}
+
 /// A scheduler running on a dedicated thread, with a [`Node`] handle for
 /// off-VM callers.
 ///
@@ -54,6 +59,8 @@ pub struct SchedulerRuntime {
     node: Node,
     stop: Arc<AtomicBool>,
     shutdown_tx: Sender<ShutdownRequest>,
+    quiescence_tx: Sender<QuiescenceRequest>,
+    ingress_tx: tokio::sync::mpsc::Sender<HostOp>,
     thread: Option<JoinHandle<()>>,
     /// The runtime the scheduler thread is entered into (async BIF offload +
     /// gen_server drive tasks). Kept alive for the VM's lifetime; torn down AFTER
@@ -115,6 +122,7 @@ impl SchedulerRuntime {
         owned_runtime: Option<tokio::runtime::Runtime>,
         thread_ceiling: usize,
     ) -> Self {
+        let ingress_tx = scheduler.host_op_bounded_sender();
         let node = Node::new(
             scheduler.eval_handle(),
             scheduler.spawn_child_sender(),
@@ -124,6 +132,7 @@ impl SchedulerRuntime {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop);
         let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel::<ShutdownRequest>();
+        let (quiescence_tx, quiescence_rx) = std::sync::mpsc::channel::<QuiescenceRequest>();
         let thread = std::thread::Builder::new()
             .name("dreamvm-scheduler".into())
             .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
@@ -138,6 +147,11 @@ impl SchedulerRuntime {
                         let _ = request.reply.send(outcome);
                         return;
                     }
+                    if let Ok(request) = quiescence_rx.try_recv() {
+                        drain_to_quiescence(&mut scheduler);
+                        let _ = request.reply.send(());
+                        continue;
+                    }
                     // Idle: park briefly so an arriving eval op wakes us within the
                     // backstop rather than busy-spinning a core.
                     if let RunResult::Drained = scheduler.run_one() {
@@ -151,6 +165,8 @@ impl SchedulerRuntime {
             node,
             stop,
             shutdown_tx,
+            quiescence_tx,
+            ingress_tx,
             thread: Some(thread),
             runtime: owned_runtime,
         }
@@ -160,6 +176,46 @@ impl SchedulerRuntime {
     /// as many tokio tasks / OS threads as need to reach the VM.
     pub fn node(&self) -> &Node {
         &self.node
+    }
+
+    /// Fence work accepted by this VM before the call and drive finite runnable
+    /// scheduler work until the run queue drains.
+    ///
+    /// This is a runtime boundary barrier, not a VM shutdown: parked processes,
+    /// future timers, and long-lived idle native hosts remain alive and do not
+    /// hold it open. Returns `false` only if the scheduler stopped before it
+    /// could acknowledge the fence.
+    pub fn quiesce(&self) -> bool {
+        // The marker rides the SAME FIFO lane as Node::send/eval/call. A
+        // separate control channel cannot establish accepted-before-call
+        // ordering: the scheduler may observe that channel before it observes
+        // an already-accepted HostOp. The scheduler acknowledges this marker
+        // only at the end of its whole host-op drain pass (including the
+        // trusted first-party lane), then the control request below drives the
+        // causally-admitted runnable work to quiescence.
+        let ack = QuiescenceAck::new();
+        let mut marker = HostOp::QuiescenceFence { ack: ack.clone() };
+        loop {
+            match self.ingress_tx.try_send(marker) {
+                Ok(()) => break,
+                Err(tokio::sync::mpsc::error::TrySendError::Full(returned)) => {
+                    marker = returned;
+                    std::thread::yield_now();
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return false,
+            }
+        }
+        ack.wait();
+
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        if self
+            .quiescence_tx
+            .send(QuiescenceRequest { reply: reply_tx })
+            .is_err()
+        {
+            return false;
+        }
+        reply_rx.recv().is_ok()
     }
 
     /// Run the bounded embedded shutdown drain, then join the scheduler thread.
@@ -238,6 +294,17 @@ fn drain_for_shutdown(
         match scheduler.run_one() {
             RunResult::Drained | RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
                 return ShutdownOutcome::Drained;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn drain_to_quiescence(scheduler: &mut Scheduler) {
+    loop {
+        match scheduler.run_one() {
+            RunResult::Drained | RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
+                return;
             }
             _ => {}
         }

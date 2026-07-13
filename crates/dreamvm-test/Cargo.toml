@@ -34,6 +34,8 @@ erly-symbols = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+dreamvm-atom-table = { path = "../dreamvm-atom-table" }
+dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 # Committed .beam bytes (factorial) for the crate's own integration test.
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 # NIF-3 dogfood: building atom-typed args (`dream:resource_info/1`) for the

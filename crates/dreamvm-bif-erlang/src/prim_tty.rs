@@ -906,6 +906,14 @@ pub fn bif_prim_tty_read_nif(tty: Term, reader_ref: Term, n: Term) -> Result<Ter
     let (result, rearm) = read_once(std_borrowed_fd(fd_in_raw), n_req);
     if rearm {
         arm_select_watcher(&tty, &reader_ref);
+    } else {
+        // `user_drv` treats a terminal reader EOF as an emulator-exit event.
+        // Publish it on the owning VM registry so the scheduler can finish an
+        // interactive non-TTY launcher; a process-global latch would break
+        // isolation when multiple VMs share one host process.
+        crate::vm_registries::current_or_fallback()
+            .console_input_eof
+            .store(true, Ordering::Release);
     }
     Ok(result)
 }

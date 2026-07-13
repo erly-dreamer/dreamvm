@@ -257,9 +257,13 @@ Recorded here so the next increment picks it up deliberately, not by surprise.
     (no reaching into `ProcessTable` off-thread).
   - `assert_received::<T>()` / `try_received::<T>()` / `assert_no_message()`
     read the sink; `sink()` is the name a test sends to
-    (`node.send(vm.sink(), &msg)`); `drain()` is the bounded quiescence wait;
-    `kill(pid)` routes a `HostOp::TerminateLocal` onto the live scheduler.
-  - Tests (`tests/live_facade.rs`, real running scheduler): a `Node::send`
+    (`node.send(vm.sink(), &msg)`); `drain()` fences VM ingress accepted before
+    the call and waits for finite runnable work plus native mailbox delivery to
+    drain; `kill(pid)` routes a `HostOp::TerminateLocal` onto the live scheduler.
+    Parked processes, idle native services, and future timers are outside the
+    fence and remain alive.
+  - Tests (`tests/live_facade.rs` plus the saturated-host and repeated
+    idle-send fence regressions in `live.rs`, real running scheduler): a `Node::send`
     round-trips to `assert_received`; a killed process's name no longer
     resolves so a further send is not delivered. The tests are synchronous and
     drive the async `send` through a local `block_on` -- `LiveVm::start` consumes
