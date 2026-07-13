@@ -33,8 +33,8 @@ fn atom(name: &str) -> Atom {
 }
 
 fn run() -> Result<RunReport, Box<dyn std::error::Error>> {
-    // This default config has no OTP bundle or filesystem code path. DREAM
-    // owns the Tokio runtime used by the async worker below.
+    // The native-processes build starts with no OTP bundle or filesystem code
+    // path. DREAM owns the Tokio runtime used by the async worker below.
     let dream = Dream::start(DreamConfig::new())?;
     let node = dream.node().clone();
     let generations = Arc::new(AtomicU64::new(0));

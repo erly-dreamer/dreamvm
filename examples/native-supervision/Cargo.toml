@@ -8,4 +8,4 @@ rust-version = "1.85"
 publish = false
 
 [dependencies]
-dreamvm-native = { path = "../../crates/dreamvm-native" }
+dreamvm-native = { path = "../../crates/dreamvm-native", default-features = false, features = ["native-processes"] }

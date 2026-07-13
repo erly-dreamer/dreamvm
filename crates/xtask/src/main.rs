@@ -752,15 +752,15 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
             ));
         }
 
-        if *name == "process-homes" {
+        if matches!(*name, "native-supervision" | "process-homes") {
             let sdk = example_package
                 .dependencies
                 .iter()
                 .find(|dependency| dependency.name == "dreamvm-native")
-                .ok_or_else(|| "process-homes must depend on dreamvm-native".to_owned())?;
+                .ok_or_else(|| format!("{name} must depend on dreamvm-native"))?;
             if sdk.uses_default_features || sdk.features != ["native-processes"] {
                 return Err(format!(
-                    "process-homes must request only the explicit native-processes capability; default_features={}, features={:?}",
+                    "{name} must request only the explicit native-processes capability; default_features={}, features={:?}",
                     sdk.uses_default_features, sdk.features
                 ));
             }
@@ -791,7 +791,7 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
             ));
         }
 
-        if *name == "process-homes" {
+        if matches!(*name, "native-supervision" | "process-homes") {
             let forbidden_native_packages = [
                 "dreamvm",
                 "dreamvm-interp",
@@ -813,7 +813,7 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
                 .collect::<Vec<_>>();
             if !forbidden_found.is_empty() {
                 return Err(format!(
-                    "native-only process-homes graph links BEAM engine packages: {forbidden_found:?}"
+                    "native-only {name} graph links BEAM engine packages: {forbidden_found:?}"
                 ));
             }
         }

@@ -34,14 +34,22 @@ typed mailbox protocol, failure reason, restart strategy, restart intensity,
 and bounded shutdown. Those rules use the same process model when an Erlang,
 Elixir, or Gleam process joins the application later.
 
-The example has one direct dependency, `dreamvm-native`, and uses only its
-public prelude. `DreamConfig::new()` installs an empty minimal runtime bundle
-and no filesystem code path, so this program does not load OTP applications or
-need an Erlang or Elixir installation.
+The example uses the SDK's Rust-only process capability:
 
-That is a runtime-content boundary, not yet a native-only build. The current
-dependency graph still links the interpreter, loader, code server,
-distribution, and BIF crates. The planned compile-time split is described in
-the [native-process capability design](../../docs/design/native-process-capability-boundary.md).
-Use [Coming from Rust](../../docs/rust-interop/11-coming-from-rust.md) to choose
-the next process API or add BEAM code deliberately.
+```toml
+dreamvm-native = {
+  path = "../../crates/dreamvm-native",
+  default-features = false,
+  features = ["native-processes"]
+}
+```
+
+This keeps pids, mailboxes, links, monitors, registered names, supervision,
+and Rust process homes. It omits BEAM bytecode loading and execution, BIF
+implementations, ETS, ports, and distribution. `DreamConfig::new()` therefore
+starts the native process kernel without an OTP bundle or filesystem code
+path, and the example needs no Erlang or Elixir installation.
+
+Use the default `dreamvm-native` features instead when the application loads
+Erlang, Elixir, or Gleam code. [Coming from Rust](../../docs/rust-interop/11-coming-from-rust.md)
+explains both feature sets and the available process APIs.

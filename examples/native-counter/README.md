@@ -28,6 +28,12 @@ The example is also an automated test:
 cargo test --manifest-path examples/native-counter/Cargo.toml
 ```
 
+This first example uses `dreamvm-native` with its default BEAM-capable feature
+set. That keeps the dependency declaration simple and leaves room to add BEAM
+modules without changing features. If the application will remain Rust-only,
+the [native supervision example](../native-supervision/) shows the smaller
+`native-processes` dependency and adds restart policy.
+
 Next, read the
 [Rust interop guide](../../docs/rust-interop/11-coming-from-rust.md) to choose
 between typed services, async processes, scheduler fibers, and bounded OS

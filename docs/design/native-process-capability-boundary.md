@@ -121,7 +121,8 @@ The BEAM engine should be an optional component attached to the same kernel.
 The public boundary now has the intended shape:
 
 - `dreamvm-native` defaults to `beam`, and `beam` implies `native-processes`;
-- `examples/process-homes` requests only `native-processes`;
+- `examples/native-supervision` and `examples/process-homes` request only
+  `native-processes`;
 - native embedding starts `ProcessKernel` directly, with no placeholder BEAM
   registries;
 - eval, code paths, runtime bundles, ETS, distribution composition, BIF
@@ -164,9 +165,10 @@ next step begins.
 - Forward the two public features through `dreamvm-native`. Keep internal
   component features undocumented implementation details; users choose only
   `native-processes` or the additive `beam` capability.
-- Change `examples/process-homes` to the explicit native-only declaration and
-  retain its behavior tests. Add a small BEAM consumer that uses the default
-  features so both public configurations compile and run in CI.
+- Keep `examples/native-supervision` and `examples/process-homes` on the
+  explicit native-only declaration and retain their behavior tests. Keep a
+  small BEAM consumer on the default features so both public configurations
+  compile and run in CI.
 
 The first extraction should not attempt to reduce every native-process
 dependency. `dreamvm-term`, messaging, codecs, fibers, process lifecycle, and
@@ -178,14 +180,14 @@ test is removal of the BEAM engine families, not an arbitrary byte target.
 CI needs both positive and negative evidence:
 
 - `cargo check` and tests for `dreamvm-native` with default features;
-- `cargo check` and the process-homes tests with
+- `cargo check` and the native-supervision and process-homes tests with
   `--no-default-features --features native-processes`;
 - a feature-unification fixture with one dependency requesting
   `native-processes` and another requesting `beam`, proving the result is the
   additive full build;
-- `cargo tree --edges normal -i <crate>` assertions that the native-only
-  process-homes graph has no `dreamvm`, interpreter, IR, loader, code server,
-  ETS, distribution, ports, or BIF implementation crates;
+- dependency-graph assertions that both native-only example graphs have no
+  `dreamvm`, interpreter, IR, loader, code server, ETS, distribution, ports,
+  or BIF implementation crates;
 - release artifact measurements (`stat` and `size`) recorded by the example's
   size check. Use the dependency assertions as the stable gate; toolchain and
   linker changes make an exact byte ceiling brittle.
