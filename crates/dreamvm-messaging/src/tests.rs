@@ -5,7 +5,7 @@
 //! `ReplyTo::reply` and `gen_call_send` need an `Env`, so they run against a
 //! recording [`MockProc`] (a `BifProcess` that captures every `send` and mints
 //! a fixed monitor ref) -- the same harness pattern `dreamvm-bif-traits`'s own
-//! `Env` tests use. The end-to-end call-over-A5-await proof lives on a real
+//! `Env` tests use. The end-to-end mailbox-await proof lives on a real
 //! scheduler in `dreamvm-sched/tests/gen_call_specialist.rs`.
 
 use dreamvm_bif_traits::{BifProcess, Env};
@@ -401,7 +401,7 @@ fn resolve_unregistered_name_and_resolver_backed_dests_report_typed_errors() {
         Dest::Name(Atom::known("gone")).resolve(&mut env),
         Err(DestError::NotRegistered),
     );
-    // {name, node} / {global, _} / {via, _, _} ride C3's resolver infra.
+    // Resolver-backed destinations need the runtime path rather than Env alone.
     assert_eq!(
         Dest::NameOnNode(Atom::known("s"), Atom::known("n@h")).resolve(&mut env),
         Err(DestError::NeedsResolver),
@@ -424,8 +424,8 @@ fn _request_assoc_type_is_pong(p: <Ping as Request>::Reply) -> Pong {
 }
 
 // ---------------------------------------------------------------------------
-// classify_with_kernel -- kernel events as Delivery (C7). Each source is
-// recognised ONLY when its KernelMask bit is set; an unsubscribed process sees
+// classify_with_kernel -- kernel events as Delivery. Each source is recognised
+// only when its KernelMask bit is set; an unsubscribed process sees
 // the same shape as ordinary Info/Foreign ("nothing arrives unrequested").
 // ---------------------------------------------------------------------------
 
@@ -449,8 +449,8 @@ fn signal_notify_classifies_as_signal_when_armed() {
 
 #[test]
 fn signal_shape_is_foreign_when_not_armed() {
-    // The keystone P1 gating case: the exact `{notify, sigterm}` shape, with no
-    // SIGNALS bit, falls through to the ordinary open-world path -- it is NOT a
+    // The exact `{notify, sigterm}` shape, with no SIGNALS bit, falls through
+    // to the ordinary open-world path. It is not a
     // Signal, because the process never opted in.
     let term = Term::tuple2(atom_term("notify"), atom_term("sigterm"));
     assert!(matches!(
@@ -539,8 +539,8 @@ fn unknown_nodedown_reason_is_foreign_reason() {
 
 #[test]
 fn nodeup_shape_is_foreign_when_not_armed() {
-    // The P1 mask-gating case for nodes: a hand-sent `{nodeup, x}` with no NODES
-    // bit is ordinary Info/Foreign, not a NodeUp.
+    // A hand-sent `{nodeup, x}` with no NODES bit is ordinary Info/Foreign,
+    // not a NodeUp.
     let term = Term::tuple2(atom_term("nodeup"), atom_term("worker@h"));
     assert!(matches!(
         classify_with_kernel::<Ping>(detach(&term), KernelMask::EMPTY),

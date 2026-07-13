@@ -277,7 +277,8 @@ fn decide<T: Decode>(term: &Term) -> Decision<T> {
             Err(_) => Decision::Foreign,
         },
         // {'DOWN', Ref, process, Pid, Reason}: process monitors only (a port
-        // DOWN is not a v0.8 Delivery arm; it falls through to Info/Foreign).
+        // Port DOWN messages have no dedicated Delivery arm and fall through
+        // to Info or Foreign.
         (5, Some("DOWN")) if tag_name(&elems[2]) == Some("process") => {
             match (elems[1].as_reference(), elems[3].as_pid()) {
                 (Some(mref), Some(pid)) => Decision::Down {

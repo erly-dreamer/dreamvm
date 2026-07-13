@@ -74,7 +74,7 @@ impl InlineImportHost for EnvImportHost<'_> {
     }
 }
 
-/// The `fun M:F/A` term [`Env::apply`] applies. An EXTERNAL fun carries no
+/// The `fun M:F/A` term [`Env::apply`] applies. An external fun carries no
 /// label (the interpreter resolves the MFA at call time), so a target that is
 /// not exported raises `undef` there rather than being mis-detected here.
 fn external_fun(reg: &BeamImportRegistration) -> Term {
@@ -147,7 +147,7 @@ fn inline_suspended(reason: &Term, reg: &BeamImportRegistration) -> Option<Impor
     })
 }
 
-/// `{undef, [{M, F, _, _} | _]}` whose HEAD stacktrace frame names this import's
+/// `{undef, [{M, F, _, _} | _]}` whose first stacktrace frame names this import's
 /// own target -- i.e. the callee is missing, not something the callee called.
 fn undef_names_target(reason: &Term, reg: &BeamImportRegistration) -> bool {
     let ReprView::Tuple(elems) = reason.view() else {
@@ -189,14 +189,14 @@ mod tests {
         Term::atom(atom(s))
     }
 
-    /// The applied term is an EXTERNAL `fun M:F/A` -- the shape `Env::apply`
+    /// The applied term is an external `fun M:F/A`, the shape `Env::apply`
     /// resolves by MFA at call time (a local fun would need a label this host
     /// has no way to know).
     #[test]
     fn the_applied_term_is_an_external_fun_naming_the_target() {
         let fun = external_fun(&WEIGHT);
         let ReprView::Fun(c) = fun.view() else {
-            panic!("an import must apply a FUN term");
+            panic!("an import must apply a fun term");
         };
         assert_eq!(c.kind, FunKind::External);
         assert_eq!(c.module.atom().as_str(), "Elixir.Tokenboard.Rules");
@@ -204,11 +204,10 @@ mod tests {
         assert_eq!(c.arity, 1);
     }
 
-    /// The R6 fault: a callee that suspended on the caller's stack becomes the
-    /// typed `InlineSuspended`, which is the caller's cue to demote the import
-    /// off `inline` -- not an opaque crash.
+    /// A callee that suspends on the caller's stack becomes the typed
+    /// `InlineSuspended` error, which tells the caller to remove `inline`.
     #[test]
-    fn an_inline_apply_suspended_reason_becomes_the_typed_r6_fault() {
+    fn an_inline_apply_suspended_reason_becomes_a_typed_error() {
         let mfa = Term::tuple(vec![
             atom_term("Elixir.Tokenboard.Rules"),
             atom_term("weight"),
@@ -219,11 +218,11 @@ mod tests {
 
         match classify(&exc, &WEIGHT) {
             ImportError::InlineSuspended { function, .. } => assert_eq!(function, "weight"),
-            other => panic!("R6 fault must be typed, got {other:?}"),
+            other => panic!("inline suspension must be typed, got {other:?}"),
         }
     }
 
-    /// An `undef` naming the target is a STALE IMPORT, matched on the reason's
+    /// An `undef` naming the target is a stale import, matched on the reason's
     /// shape.
     #[test]
     fn an_undef_naming_the_target_becomes_undef() {
@@ -240,7 +239,7 @@ mod tests {
         }
     }
 
-    /// ...but an `undef` raised DEEPER (the callee called something missing) is
+    /// An `undef` raised by something the callee called is
     /// the callee's own crash, not a stale import target. Getting this wrong
     /// would tell an author to fix an import that is perfectly fine.
     #[test]
@@ -254,7 +253,7 @@ mod tests {
         let reason = Term::tuple(vec![atom_term("undef"), Term::cons(frame, Term::nil())]);
         match classify(&Exception::error(reason), &WEIGHT) {
             ImportError::Raised(_) => {}
-            other => panic!("a deeper undef is the CALLEE's crash, got {other:?}"),
+            other => panic!("a deeper undef is the callee's crash, got {other:?}"),
         }
     }
 
