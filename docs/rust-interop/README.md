@@ -64,8 +64,8 @@ The durable design commitments are small:
   for Erlang and Elixir developers.
 - [13-lints.md](13-lints.md): interop-specific static checks.
 - [14-embedding.md](14-embedding.md): running DREAM inside a Rust program.
-- [15-performance.md](15-performance.md): boundary measurements and open
-  measurement work.
+- [15-performance.md](15-performance.md): choosing a boundary and measuring its
+  cost in an application workload.
 
 These documents are being reduced from implementation plans into current
 architecture and task guides. Verify a design claim against the tree before

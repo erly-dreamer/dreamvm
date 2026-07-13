@@ -1,143 +1,271 @@
 # Coming from Rust
 
-DREAM lets Rust code join the BEAM process model without becoming a C NIF or a
-separate sidecar. Rust processes have ordinary pids and mailboxes. Erlang and
-Elixir code can link, monitor, supervise, and call them with the protocols they
-already use.
+DREAM is useful when a Rust application needs BEAM processes and protocols, not
+when it merely needs an async runtime. It lets Rust services use ordinary BEAM
+pids, mailboxes, links, monitors, and supervision while staying in the same
+executable as Erlang, Elixir, or Gleam code.
 
-Start with the [native counter example](../../examples/native-counter/). It is
-a complete external-shaped Rust application with one production dependency:
-`dreamvm-native`.
+Tokio remains part of the picture. DREAM uses it for async process homes and
+host-runtime work; it does not replace Tokio's I/O ecosystem. The choice is
+whether the application benefits from the BEAM process model and language
+boundary enough to add a VM.
 
-## The basic model
+## Decide whether DREAM fits
 
-A BEAM process is a small sequential program with an identity and a mailbox.
-It handles one message at a time. Other processes communicate by sending terms,
-and links or monitors report when a process exits.
+An ordinary Tokio service is usually the simpler choice when:
 
-The closest Rust comparison is a task plus a channel, but the pid and failure
-relationships are part of the runtime rather than conventions added by each
-application. A supervisor can restart a Rust process in the same way it
-restarts an Erlang or Elixir process.
+- all participants are Rust tasks and Rust channels already describe the
+  required ownership;
+- task failure is handled adequately by the application's existing
+  `JoinHandle`, cancellation, and restart policy;
+- no Erlang, Elixir, or Gleam code needs to call the service; or
+- dependency count, compile time, and executable size matter more than BEAM
+  compatibility.
 
-From a Rust application, [`Dream`](14-embedding.md) owns a running VM and
-[`Node`](04-messaging.md) is the off-VM handle used to spawn processes,
-evaluate BEAM functions, and route messages. Spawn operations return a
-`ProcessHandle` scoped to that VM:
+DREAM becomes useful when the application needs one or more of these:
 
-```rust
-let dream = Dream::start(DreamConfig::new())?;
-let counter = dream
-    .node()
-    .spawn_typed_gen_server(name, Counter { value: 0 })?;
+- Rust and BEAM code exchange the same terms and address the same pids;
+- an Elixir or Erlang supervisor should restart a Rust service;
+- links and monitors should carry failure without an application-specific
+  sidecar protocol;
+- Rust should call existing BEAM modules without a separate network service;
+  or
+- several services should share BEAM naming, mailboxes, and lifecycle while
+  using the Rust libraries best suited to each service.
 
-let count: Count = counter.call_blocking(Increment { by: 1 })?;
-dream.stop();
+The rough correspondence is a task plus a channel plus lifecycle policy, but a
+BEAM process is not a Tokio task wrapper. Its pid, mailbox, links, monitors,
+registered name, and exit reason belong to the VM and are visible to both
+languages.
+
+## Run the smallest Rust-only example
+
+DREAM's crates are not published to crates.io yet, so the supported evaluation
+path starts from this source workspace. From the repository root, run:
+
+```console
+cargo run --manifest-path examples/native-counter/Cargo.toml
 ```
 
-The handle can expose its canonical BEAM pid for encoding and diagnostics, but
-host-side routing stays attached to the VM that created it. This matters when a
-process hosts more than one local VM: their canonical local pid values may be
-equal.
+Expected output:
 
-## Choose where the Rust process runs
+```text
+count: 42
+```
 
-DREAM offers several process homes because Rust libraries have different
-execution needs. Choose per service, not per application.
+The example has one direct production dependency, `dreamvm-native`, and uses
+only its public prelude. Its checked test runs the same path:
 
-| Home | API | Good fit | Important tradeoff |
-| --- | --- | --- | --- |
-| Typed service | `spawn_typed_gen_server` | Request/reply services supervised from Rust or Elixir | Callback-shaped service API |
-| Async task | `ProcessSpec::async_task` | Tokio-native I/O and async libraries | Async coloring and off-scheduler message hops |
-| OS thread | `ProcessSpec::thread` | Blocking libraries, FFI, or thread-affine state | A real thread per process; admission is bounded |
-| Scheduler fiber | `ProcessSpec::fiber` | Sequential code that needs blocking-looking mailbox operations | Experimental surface; pinned to one scheduler |
+```console
+cargo test --manifest-path examples/native-counter/Cargo.toml
+```
 
-The [process homes guide](01-tiers.md) describes the detailed contracts.
-
-Do not block a scheduler thread. Blocking system calls and libraries belong on
-the thread home. Async libraries belong on the async home. A fiber may wait
-through its provided suspension operations, which park the fiber while the
-scheduler runs other work.
-
-## Terms and Rust types
-
-`Encode` and `Decode` translate ordinary Rust values to ordinary BEAM terms.
-There is no second wire protocol.
-
-| Rust | BEAM term |
-| --- | --- |
-| `Vec<T>` | list |
-| `Bytes` or borrowed byte slice | binary |
-| `String` or `&str` | UTF-8 binary |
-| tuples | tuples |
-| `HashMap` / `BTreeMap` | map |
-| integer types and `BigInt` | integer |
-| derived structs | map or tuple, as selected by `#[term(...)]` |
-| derived enums | tagged or untagged shapes, as selected by `#[term(...)]` |
-
-`Vec<u8>` follows the generic `Vec<T>` rule and encodes as a list of integers.
-Use `Bytes` for binary data. See [terms and codecs](02-terms-and-codec.md) for
-derive attributes, borrowed decoding, and ownership across a suspend point.
-
-## Requests, messages, and the open mailbox
-
-A request type names its reply:
+The example defines a request and reply once, implements a typed service, then
+starts and calls it:
 
 ```rust
-#[derive(Encode, Decode, Request)]
+use dreamvm_native::prelude::*;
+
+#[derive(Clone, Decode, Encode, Request)]
 #[term(tuple)]
 #[reply(Count)]
 struct Increment {
     by: u64,
 }
+
+#[derive(Clone, Debug, Decode, Encode, PartialEq, Eq)]
+#[term(tuple)]
+struct Count {
+    value: u64,
+}
+
+struct Counter {
+    value: u64,
+}
+
+impl TypedGenServer for Counter {
+    type Calls = calls![Increment];
+    type Cast = NoMessage;
+    type Info = NoMessage;
+
+    fn handle_foreign(&mut self, _term: TermRef<'_>) -> TypedAction {
+        TypedAction::Continue
+    }
+}
+
+impl HandleCall<Increment> for Counter {
+    fn handle_call(&mut self, request: Increment) -> TypedCallReply<Count> {
+        self.value += request.by;
+        TypedCallReply::Reply(Count { value: self.value })
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let dream = Dream::start(DreamConfig::new())?;
+    let name = Atom::from_utf8(b"counter").expect("counter is a valid atom");
+    let counter = dream
+        .node()
+        .spawn_typed_gen_server(name, Counter { value: 0 })?;
+
+    let count = counter.call_blocking(Increment { by: 42 })?;
+    assert_eq!(count, Count { value: 42 });
+    let _ = dream.stop();
+    Ok(())
+}
 ```
 
-The same encoded request can be sent by Rust, Erlang, or Elixir. A typed Rust
-receiver still has an open BEAM mailbox, so it must account for terms outside
-its typed protocol. `Delivery::Foreign` preserves an unexpected term instead
-of pretending the mailbox is closed to other senders.
+See the [complete source](../../examples/native-counter/src/main.rs) for a
+second request that reads the service state. The source is compiled and tested
+by `just gate`.
 
-Sending to a dead pid normally succeeds, matching BEAM semantics. Use a monitor
-when the application needs a liveness result. Calls add a reply capability and
-a timeout; they are not a stronger form of process identity.
+## Know what the handles own
 
-Avoid synchronous call cycles. A process waiting for a reply is not handling
-new mailbox messages, so A calling B while B calls A can deadlock just as it can
-with ordinary `gen_server` code. Split the work or defer the reply when a
-protocol can be re-entrant.
+`Dream` owns one running local VM. By default it creates a Tokio runtime for
+native services and asynchronous VM work. `DreamConfig::tokio_handle` lets an
+async application lend its existing runtime instead.
 
-## Failure and shutdown
+`Dream::node()` returns the off-VM `Node` handle. Clone it into host threads or
+tasks that need to spawn processes, send messages, make calls, or evaluate a
+BEAM function. Spawns return a `ProcessHandle` scoped to the VM that created it.
+Call or send through that handle when possible.
 
-Rust `Result` remains useful for local, recoverable errors. A process exit is a
-separate runtime event: links propagate exits, monitors deliver `DOWN`, and a
-supervisor may restart the process.
+The canonical pid from `handle.pid()` is still the identity encoded on the
+BEAM wire. The extra VM scope prevents a host mistake: two independent local
+VMs may mint equal pid values, so passing a handle to the wrong VM is rejected
+instead of silently misrouting it.
 
-Panics at supported native boundaries are caught and converted into process
-failure when the binary uses `panic = "unwind"`. Unsafe code, aborting panics,
-out-of-memory conditions, and faults in native libraries still share the host
-process failure domain. Multiple embedded VMs provide state and lifecycle
-isolation, not a security sandbox.
+Do not call `Node::*_blocking` methods from a Tokio worker. Use the async
+methods, or move blocking calls and `Dream::stop` to
+`tokio::task::spawn_blocking`. See [Embedding DREAM](14-embedding.md) for
+runtime ownership and multiple local VMs.
 
-`Dream::stop` performs bounded VM shutdown and joins its scheduler. Dropping a
-process handle does not stop the process; process lifetime remains a VM concern.
+## Choose a Rust process home
 
-## When BEAM code is the simpler choice
+Choose per service. A single application can use several homes.
 
-Rust is a good fit for existing Rust libraries, CPU-heavy work, strict typed
-state machines, and code that benefits from Rust's ownership model. Erlang or
-Elixir is often simpler for supervision trees, frequently reloaded business
-logic, interactive operations, and orchestration built around OTP behaviors.
+| API | Runs on | Start here when |
+| --- | --- | --- |
+| `TypedGenServer` | Tokio host task | The service owns state and handles typed calls, casts, or info messages |
+| `ProcessSpec::async_task` | Tokio task | The implementation already uses async Rust libraries or I/O |
+| `ProcessSpec::thread` | Dedicated OS thread | A library blocks or requires thread affinity |
+| `ProcessSpec::fiber` | VM scheduler coroutine | A sequential receive loop benefits from blocking-looking control flow |
 
-Crossing the boundary has a real cost, so keep tight data-plane loops on one
-side when measurements say the hop matters. Use process boundaries where they
-improve ownership, failure handling, or concurrency rather than scattering
-them through a hot loop.
+Thread-home processes are admission controlled. Set
+`DreamConfig::thread_ceiling`; a spawn beyond the ceiling returns
+`SpawnProcessError::PoolSaturated` instead of creating an unbounded thread.
 
-## Continue from here
+Fibers are experimental. They are pinned to one scheduler thread and use a
+fixed stack. Their `recv`, `call`, `send`, and `sleep` methods cooperate with
+the scheduler, but an ordinary blocking Rust call does not. Put blocking work
+on a thread home and async work on an async home.
 
-- [Embedding DREAM](14-embedding.md)
-- [Process homes](01-tiers.md)
-- [Messaging](04-messaging.md)
-- [Terms and codecs](02-terms-and-codec.md)
-- [Calling Erlang and Elixir from Rust](06-imports.md)
-- [Assembly](07-assembly.md)
+Run the checked [process-homes example](../../examples/process-homes/) to see
+async, thread, and fiber processes use one typed protocol and one Rust-authored
+supervision tree:
+
+```console
+cargo run --manifest-path examples/process-homes/Cargo.toml
+cargo test --manifest-path examples/process-homes/Cargo.toml
+```
+
+The [process-home guide](01-tiers.md) covers stack, initialization, runtime,
+and supervision details.
+
+## Share protocols with BEAM code
+
+`Encode` and `Decode` translate Rust values into ordinary BEAM terms. There is
+no DREAM-specific bridge object or second wire format:
+
+| Rust value | BEAM term |
+| --- | --- |
+| `Vec<T>` | proper list |
+| `Bytes` | binary |
+| `String` | UTF-8 binary |
+| tuples | tuple |
+| `HashMap` or `BTreeMap` | map |
+| integer types and `BigInt` | integer |
+| derived struct | map, or a tuple selected with `#[term(tuple)]` |
+| derived enum | atom or tagged term selected by its variant shape |
+
+`Vec<u8>` follows the generic list rule. Use `Bytes` when the BEAM protocol
+expects a binary. Borrowed `&[u8]` and `&str` decodes avoid a payload copy while
+their source term remains alive; use owned values across suspension or thread
+boundaries.
+
+A request type associates the message with its reply through `#[reply(T)]`.
+The same encoded request can be sent by Rust, Erlang, Elixir, or Gleam. Typed
+receivers still have open BEAM mailboxes: unexpected messages arrive as
+`Delivery::Foreign`, and the service must choose whether to ignore, log, or
+stop.
+
+See [Terms and the codec](02-terms-and-codec.md) and
+[Messaging](04-messaging.md) for the supported shapes, destinations, timeouts,
+and reply rules.
+
+## Understand the minimal configuration
+
+`DreamConfig::new()` starts a local VM with no BEAM code path. It does not find
+OTP from the host, start distribution, contact EPMD, or make modules such as
+`lists`, `gen_server`, and `erl_eval` available. Native typed services,
+async/thread/fiber processes, Rust-authored supervisors, links, and monitors do
+work in this configuration.
+
+This is a runtime-content choice, not yet a native-only compile mode. The
+current `dreamvm-native` dependency still links the BEAM interpreter, loader,
+code server, distribution, and BIF implementation graph even when the VM loads
+no OTP modules. A minimal runtime therefore avoids an OTP or Elixir payload but
+does not currently produce a minimal executable or dependency graph.
+
+The planned `native-processes` Cargo capability that removes those BEAM engine
+families is not implemented. The current boundary and acceptance requirements
+are recorded in the
+[native-process compile design](../design/native-process-capability-boundary.md)
+and the [interop backlog](../process/backlog.md#1-the-interop-buildout). Do not
+configure the unshipped feature from that design document.
+
+When Rust needs BEAM modules, add an explicit filesystem code path or an
+immutable runtime bundle. Making modules loadable does not by itself boot the
+OTP application controller or start applications. Continue with
+[Embedding DREAM](14-embedding.md) and [Assembly](07-assembly.md) for those
+choices.
+
+## Treat failure as part of the protocol
+
+Rust `Result` describes a local operation. A process exit is a VM event with a
+reason. Links propagate exits, monitors deliver `DOWN`, and supervisors decide
+whether to restart a child.
+
+DREAM catches unwinding panics at supported native boundaries and turns them
+into a BEAM exception or process exit. The host binary must use
+`panic = "unwind"`; `Dream::start` rejects `panic = "abort"`. Unsafe memory
+errors, fatal signals, out-of-memory termination, and faults in native
+libraries can still terminate the whole OS process.
+
+Multiple embedded VMs isolate process tables, code paths, environments, and
+shutdown. They still share an address space, allocator, native code, and
+process-wide facilities. They are not security sandboxes or independent crash
+domains.
+
+Call `Dream::stop` for bounded graceful shutdown. Dropping a `ProcessHandle`
+does not stop its process, and dropping `Dream` is an immediate teardown
+fallback rather than the graceful application drain.
+
+See [Failures, exits, and cancellation](05-lifecycle.md) before designing a
+restart or cancellation policy.
+
+## Evaluate the mixed-language path
+
+After the Rust-only examples, the
+[supervised counter](../../examples/supervised-counter/) is the smallest
+mixed-language step. An Elixir supervisor starts a Rust typed service through
+an ordinary child specification, calls it with `GenServer.call/2`, observes a
+crash, and restarts it.
+
+Use that example to decide whether a shared process model removes real
+application plumbing. If the application would still keep Rust and BEAM behind
+an HTTP or RPC boundary for deployment or security reasons, an ordinary Rust
+service may remain the clearer architecture.
+
+Before choosing a hot-path boundary, read
+[Performance at the Rust and BEAM boundary](15-performance.md) and measure the
+application's actual request shapes and concurrency.
