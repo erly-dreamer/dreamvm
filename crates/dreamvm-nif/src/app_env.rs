@@ -9,9 +9,11 @@
 //! whose application is not loaded or whose key is not set. An unset key is a
 //! normal OTP result; the accessor returns [`AppEnvError::Undefined`] and lets
 //! the application choose whether to provide a default or stop.
+//! Runtime lookup failures remain distinct as [`AppEnvError::Lookup`].
 
 use crate::__private::Term;
 use crate::ConvError;
+pub use dreamvm_error::AppEnvLookupError;
 
 // ---------------------------------------------------------------------------
 // AppEnvError
@@ -36,6 +38,16 @@ pub enum AppEnvError {
         /// The codec failure, including its nested value path.
         source: ConvError,
     },
+    /// The VM could not read the live application environment.
+    Lookup {
+        /// The application whose environment was read.
+        app: &'static str,
+        /// The key whose lookup failed.
+        key: &'static str,
+        /// The runtime lookup failure. Its source chain retains the concrete
+        /// cause without exposing interpreter types in this API.
+        source: AppEnvLookupError,
+    },
 }
 
 impl std::fmt::Display for AppEnvError {
@@ -48,6 +60,10 @@ impl std::fmt::Display for AppEnvError {
                 f,
                 "application environment value `{app}.{key}` could not be decoded: {source}"
             ),
+            Self::Lookup { app, key, source } => write!(
+                f,
+                "application environment value `{app}.{key}` could not be read: {source}"
+            ),
         }
     }
 }
@@ -56,6 +72,7 @@ impl std::error::Error for AppEnvError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Decode { source, .. } => Some(source),
+            Self::Lookup { source, .. } => Some(source),
             Self::Undefined { .. } => None,
         }
     }
@@ -91,9 +108,11 @@ pub fn registered_app_env() -> impl Iterator<Item = &'static AppEnvRegistration>
 /// Runtime seam used by the component-level macro expansion.
 #[doc(hidden)]
 pub trait AppEnvHost {
-    /// Read `application:get_env(app, key)`: the raw value term, or `None` when
-    /// the key is unset (`undefined`).
-    fn get_env(&self, app: &str, key: &str) -> Option<Term>;
+    /// Read `application:get_env(app, key)`.
+    ///
+    /// `Ok(Some(term))` carries the raw value, `Ok(None)` means the key is
+    /// unset (`undefined`), and `Err` preserves a runtime lookup failure.
+    fn get_env(&self, app: &str, key: &str) -> Result<Option<Term>, AppEnvLookupError>;
 }
 
 /// The generated-code entry the `#[env]` macro emits its read through: read
@@ -104,7 +123,20 @@ pub fn read_and_decode<T: crate::Decode, H: AppEnvHost>(
     host: &H,
     reg: &AppEnvRegistration,
 ) -> Result<T, AppEnvError> {
-    match host.get_env(reg.app, reg.key) {
+    decode_lookup_result(host.get_env(reg.app, reg.key), reg)
+}
+
+/// Decode one runtime lookup result for a generated accessor.
+#[doc(hidden)]
+pub fn decode_lookup_result<T: crate::Decode>(
+    lookup: Result<Option<Term>, AppEnvLookupError>,
+    reg: &AppEnvRegistration,
+) -> Result<T, AppEnvError> {
+    match lookup.map_err(|source| AppEnvError::Lookup {
+        app: reg.app,
+        key: reg.key,
+        source,
+    })? {
         Some(value) => {
             crate::TermRef::new(&value)
                 .decode::<T>()
@@ -185,13 +217,14 @@ mod tests {
     struct MapHost(HashMap<(&'static str, &'static str), Term>);
 
     impl AppEnvHost for MapHost {
-        fn get_env(&self, app: &str, key: &str) -> Option<Term> {
+        fn get_env(&self, app: &str, key: &str) -> Result<Option<Term>, AppEnvLookupError> {
             // Owned lookup: the value is cloned out, exactly as a real
             // `ac_tab` read copies the term into the reader's arena.
-            self.0
+            Ok(self
+                .0
                 .iter()
                 .find(|((a, k), _)| *a == app && *k == key)
-                .map(|(_, v)| v.clone())
+                .map(|(_, v)| v.clone()))
         }
     }
 

@@ -9,7 +9,7 @@
 //!
 //! Scope doc: `docs/crates/dreamvm-bif-traits.md`.
 
-use dreamvm_error::Exception;
+use dreamvm_error::{AppEnvLookupError, Exception};
 use dreamvm_term::Term;
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 
@@ -328,8 +328,8 @@ pub trait BifProcess {
         _ctx: &mut Self::Ctx<'_>,
         _app: &'static str,
         _key: &'static str,
-    ) -> Option<Term> {
-        None
+    ) -> Result<Option<Term>, AppEnvLookupError> {
+        Ok(None)
     }
 
     /// Register `name` for `pid` in the node-global name registry (the
@@ -590,8 +590,8 @@ mod tests {
             _ctx: &mut (),
             _app: &'static str,
             _key: &'static str,
-        ) -> Option<Term> {
-            self.application_env.clone()
+        ) -> Result<Option<Term>, AppEnvLookupError> {
+            Ok(self.application_env.clone())
         }
     }
 
@@ -720,9 +720,9 @@ mod tests {
         let mut env = Env::new_bif(&mut mock, &mut ctx, Pid::new(node, 0, 0, 0));
         let ops: &mut dyn EnvOps = &mut env;
 
-        assert_eq!(
+        assert!(matches!(
             ops.application_env("sample_app", "pool_size"),
-            Some(Term::int(12))
-        );
+            Ok(Some(value)) if value == Term::int(12)
+        ));
     }
 }

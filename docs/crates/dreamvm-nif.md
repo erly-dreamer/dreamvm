@@ -111,6 +111,11 @@ validates through the target scheduler, and every module visibility path
 Embedded applications set the policy through `DreamConfig::strict_imports`;
 `DREAM_STRICT_IMPORTS` remains the fallback when the builder is not used.
 
+Application-environment accessors distinguish three outcomes: `Undefined`
+for an absent key, `Decode` for a value of the wrong Rust type, and `Lookup`
+when the VM could not read its live application state. Lookup errors retain a
+source chain without exposing interpreter or ETS types in the facade.
+
 An import always returns `Result<T, ImportError>`. The declared return type is
 the BEAM function's success value. `Result<T, E>` declarations are rejected
 because BEAM has no universal business-error wire format; model a function's

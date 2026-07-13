@@ -3,7 +3,7 @@
 //! Visibility and documentation contracts for generated import and app-env items.
 
 use dreamvm_nif::__private::Term;
-use dreamvm_nif::app_env::{AppEnvError, AppEnvHost};
+use dreamvm_nif::app_env::{AppEnvError, AppEnvHost, AppEnvLookupError};
 use dreamvm_nif::imports::{BeamImportRegistration, BlockingImportHost};
 use dreamvm_nif::{ImportError, TermRef, app_env, beam_module, encode_to_term};
 
@@ -37,8 +37,8 @@ impl BlockingImportHost for Host {
 }
 
 impl AppEnvHost for Host {
-    fn get_env(&self, _app: &str, _key: &str) -> Option<Term> {
-        Some(encode_to_term(&4_u64))
+    fn get_env(&self, _app: &str, _key: &str) -> Result<Option<Term>, AppEnvLookupError> {
+        Ok(Some(encode_to_term(&4_u64)))
     }
 }
 

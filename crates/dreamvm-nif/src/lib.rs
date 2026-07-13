@@ -71,7 +71,7 @@ pub use dreamvm_nif_derive::beam_module;
 // Rust). The `#[app_env]` / `#[env]` macros generate over this surface, the
 // config twin of `#[beam_module]` / `#[import]`.
 pub mod app_env;
-pub use app_env::{AppEnvError, AppEnvHost};
+pub use app_env::{AppEnvError, AppEnvHost, AppEnvLookupError};
 // `#[app_env]` consumes its whole `mod` body, so the inner `#[env]` is an inert
 // helper it parses -- not a separate macro (mirrors `#[import]`).
 #[cfg(feature = "derive")]

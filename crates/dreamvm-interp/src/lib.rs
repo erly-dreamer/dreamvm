@@ -28,9 +28,11 @@ use dreamvm_bif_maps::{
     resume_maps_update_with_4,
 };
 use dreamvm_bif_ssl::SslHoBifTable;
-use dreamvm_error::{ApplyFunContinuation, EtsFoldKind, Exception, NativeOutcome};
+use dreamvm_error::{
+    AppEnvLookupError, ApplyFunContinuation, EtsFoldKind, Exception, NativeOutcome,
+};
 use dreamvm_ets::resume_ets_fold;
-use dreamvm_ets::{EtsBifTable, EtsHoBifTable, EtsRegistry};
+use dreamvm_ets::{EtsBifTable, EtsError, EtsHoBifTable, EtsRegistry};
 use dreamvm_ir::{
     BsConstructSegment, BsFieldFlags, BsMatchCommand, DreamModule, ExtFunc, FReg, Instruction,
     Label, Operand, Register,
@@ -8364,25 +8366,25 @@ fn application_env_value(
     caller: &erly_symbols::Pid,
     app: &'static str,
     key: &'static str,
-) -> Option<Term> {
-    let table = Term::atom_indexed(atom_table.intern("ac_tab").ok()?);
-    let row_key = Term::tuple3(
-        Term::atom_indexed(atom_table.intern("env").ok()?),
-        Term::atom_indexed(atom_table.intern(app).ok()?),
-        Term::atom_indexed(atom_table.intern(key).ok()?),
+) -> Result<Option<Term>, AppEnvLookupError> {
+    let table = Term::atom_indexed(
+        atom_table
+            .intern("ac_tab")
+            .map_err(AppEnvLookupError::new)?,
     );
-    let rows = ets_registry
+    let row_key = Term::tuple3(
+        Term::atom_indexed(atom_table.intern("env").map_err(AppEnvLookupError::new)?),
+        Term::atom_indexed(atom_table.intern(app).map_err(AppEnvLookupError::new)?),
+        Term::atom_indexed(atom_table.intern(key).map_err(AppEnvLookupError::new)?),
+    );
+    let registry = ets_registry
         .read()
-        .ok()?
-        .lookup(&table, caller, row_key)
-        .ok()?;
-    let ReprView::Cons(row, _) = rows.view() else {
-        return None;
-    };
-    let ReprView::Tuple(fields) = row.view() else {
-        return None;
-    };
-    fields.get(1).cloned()
+        .map_err(|_| AppEnvLookupError::new(std::io::Error::other("ac_tab lock is poisoned")))?;
+    match registry.lookup_element(&table, caller, row_key, 2) {
+        Ok(value) => Ok(Some(value)),
+        Err(EtsError::BadKey) => Ok(None),
+        Err(source) => Err(AppEnvLookupError::new(source)),
+    }
 }
 
 #[cfg(test)]
@@ -8425,24 +8427,105 @@ mod application_env_tests {
             .unwrap()
             .insert(&table, &owner, row(4))
             .unwrap();
-        assert_eq!(
+        assert!(matches!(
             application_env_value(&atoms, &registry, &owner, "sample_app", "pool_size"),
-            Some(Term::int(4))
-        );
+            Ok(Some(value)) if value == Term::int(4)
+        ));
 
         registry
             .read()
             .unwrap()
             .insert(&table, &owner, row(8))
             .unwrap();
-        assert_eq!(
-            application_env_value(&atoms, &registry, &owner, "sample_app", "pool_size"),
-            Some(Term::int(8)),
+        assert!(
+            matches!(
+                application_env_value(&atoms, &registry, &owner, "sample_app", "pool_size"),
+                Ok(Some(value)) if value == Term::int(8)
+            ),
             "the accessor must not cache an earlier application value"
         );
-        assert_eq!(
+        assert!(matches!(
             application_env_value(&atoms, &registry, &owner, "sample_app", "missing"),
-            None
+            Ok(None)
+        ));
+    }
+
+    #[test]
+    fn native_application_env_does_not_report_runtime_failures_as_undefined() {
+        use std::error::Error as _;
+
+        let atoms = AtomTable::default();
+        let owner = erly_symbols::Pid::new("nonode@nohost".parse().expect("node atom"), 1, 0, 0);
+        let caller = erly_symbols::Pid::new("nonode@nohost".parse().expect("node atom"), 2, 0, 0);
+        let registry = Arc::new(RwLock::new(EtsRegistry::new()));
+
+        let missing_table =
+            application_env_value(&atoms, &registry, &caller, "sample_app", "pool_size")
+                .expect_err("a missing ac_tab is a runtime lookup failure");
+        assert!(
+            missing_table
+                .source()
+                .is_some_and(|source| source.is::<EtsError>())
+        );
+
+        let table = Term::atom_indexed(atoms.intern("ac_tab").unwrap());
+        registry
+            .write()
+            .unwrap()
+            .new_table(
+                table,
+                TableOptions {
+                    access: AccessMode::Private,
+                    named_table: true,
+                    ..TableOptions::default()
+                },
+                owner,
+            )
+            .unwrap();
+        let denied = application_env_value(&atoms, &registry, &caller, "sample_app", "pool_size")
+            .expect_err("an inaccessible ac_tab is not an unset key");
+        assert_eq!(denied.to_string(), "ETS access denied");
+    }
+
+    #[test]
+    fn native_application_env_reports_a_malformed_ac_tab_row() {
+        use std::error::Error as _;
+
+        let atoms = AtomTable::default();
+        let owner = erly_symbols::Pid::new("nonode@nohost".parse().expect("node atom"), 1, 0, 0);
+        let registry = Arc::new(RwLock::new(EtsRegistry::new()));
+        let table = Term::atom_indexed(atoms.intern("ac_tab").unwrap());
+        registry
+            .write()
+            .unwrap()
+            .new_table(
+                table.clone(),
+                TableOptions {
+                    access: AccessMode::Public,
+                    named_table: true,
+                    ..TableOptions::default()
+                },
+                owner.clone(),
+            )
+            .unwrap();
+        let row_key = Term::tuple3(
+            Term::atom_indexed(atoms.intern("env").unwrap()),
+            Term::atom_indexed(atoms.intern("sample_app").unwrap()),
+            Term::atom_indexed(atoms.intern("pool_size").unwrap()),
+        );
+        registry
+            .read()
+            .unwrap()
+            .insert(&table, &owner, Term::tuple(vec![row_key]))
+            .unwrap();
+
+        let malformed = application_env_value(&atoms, &registry, &owner, "sample_app", "pool_size")
+            .expect_err("a short ac_tab row is not an unset key");
+        assert_eq!(malformed.to_string(), "element index not found in object");
+        assert!(
+            malformed
+                .source()
+                .is_some_and(|source| source.is::<EtsError>())
         );
     }
 }
@@ -8726,14 +8809,13 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         ctx: &mut ProcessBifCtx<'_>,
         app: &'static str,
         key: &'static str,
-    ) -> Option<Term> {
-        application_env_value(
-            ctx.atom_table,
-            ctx.ets_registry.as_ref()?,
-            self.pid.inner(),
-            app,
-            key,
-        )
+    ) -> Result<Option<Term>, AppEnvLookupError> {
+        let Some(ets_registry) = ctx.ets_registry.as_ref() else {
+            return Err(AppEnvLookupError::new(std::io::Error::other(
+                "application environment state is unavailable in this BIF context",
+            )));
+        };
+        application_env_value(ctx.atom_table, ets_registry, self.pid.inner(), app, key)
     }
 
     fn register_name(

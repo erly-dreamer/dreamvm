@@ -56,6 +56,8 @@ true of typed BEAM imports, application environment access, NIF interception,
 runtime bundles, and native registration reached from BEAM code. An
 `#[app_env]` accessor takes the `&mut dyn EnvOps` supplied to a
 `#[bif(wants_env = true)]` body and reads OTP's live application environment.
+Its error distinguishes an unset key, a value that does not decode, and a VM
+lookup failure.
 Native-only rustdoc therefore describes the API the executable can actually
 use.
 

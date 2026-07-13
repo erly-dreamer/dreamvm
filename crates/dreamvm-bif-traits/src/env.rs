@@ -13,7 +13,7 @@
 //! Term construction remains independent of this handle: `Term` constructors
 //! use the active slot arena and do not require a `heap()` method.
 
-use dreamvm_error::Exception;
+use dreamvm_error::{AppEnvLookupError, Exception};
 use dreamvm_term::Term;
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 
@@ -292,10 +292,15 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
     ///
     /// `app` and `key` are compile-time atom names emitted by `#[app_env]`.
     /// The lookup is read-through: changes made by `application:set_env/3,4`
-    /// are visible to the next call. `None` is the ordinary
-    /// `application:get_env/2` `undefined` result.
+    /// are visible to the next call. `Ok(None)` is the ordinary
+    /// `application:get_env/2` `undefined` result; a runtime lookup failure is
+    /// preserved separately.
     #[inline]
-    pub fn application_env(&mut self, app: &'static str, key: &'static str) -> Option<Term> {
+    pub fn application_env(
+        &mut self,
+        app: &'static str,
+        key: &'static str,
+    ) -> Result<Option<Term>, AppEnvLookupError> {
         self.proc.application_env(&mut *self.ctx, app, key)
     }
 

@@ -180,6 +180,11 @@ native closure, run-queue fairness) belong to the NativeProcess process-tier
 chunk (substrate change #3 in `docs/perf/experiments/nif-abi.md`), which has no
 NIF-1 consumer and no settled shape -- a spawn verb now would be a costume.
 
+Application-environment reads return `Result<Option<Term>,
+AppEnvLookupError>`. `Ok(None)` means the key is genuinely unset. Atom-table,
+ETS, and runtime-context failures remain errors, with their concrete cause
+available through the opaque lookup error's source chain.
+
 ### Out of scope
 
 #### Out of domain

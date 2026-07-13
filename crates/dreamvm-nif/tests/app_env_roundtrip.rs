@@ -7,7 +7,8 @@ use std::collections::HashMap;
 
 use dreamvm_nif::__private::Term;
 use dreamvm_nif::app_env::{
-    AppEnvError, AppEnvHost, AppEnvKeyStatus, registered_app_env, validate_registered_app_env,
+    AppEnvError, AppEnvHost, AppEnvKeyStatus, AppEnvLookupError, registered_app_env,
+    validate_registered_app_env,
 };
 use dreamvm_nif::{Encode, TermBuilder};
 
@@ -27,8 +28,8 @@ mod config {
 struct MapHost(HashMap<(String, String), Term>);
 
 impl AppEnvHost for MapHost {
-    fn get_env(&self, app: &str, key: &str) -> Option<Term> {
-        self.0.get(&(app.to_owned(), key.to_owned())).cloned()
+    fn get_env(&self, app: &str, key: &str) -> Result<Option<Term>, AppEnvLookupError> {
+        Ok(self.0.get(&(app.to_owned(), key.to_owned())).cloned())
     }
 }
 
@@ -76,6 +77,25 @@ fn a_wrong_typed_value_is_a_decode_error() {
     assert!(matches!(
         config::pool_size(&h),
         Err(AppEnvError::Decode { app, key, .. })
+            if app == "skutter" && key == "pool_size"
+    ));
+}
+
+#[test]
+fn a_host_lookup_failure_is_not_undefined() {
+    struct FailingHost;
+
+    impl AppEnvHost for FailingHost {
+        fn get_env(&self, _app: &str, _key: &str) -> Result<Option<Term>, AppEnvLookupError> {
+            Err(AppEnvLookupError::new(std::io::Error::other(
+                "application environment unavailable",
+            )))
+        }
+    }
+
+    assert!(matches!(
+        config::pool_size(&FailingHost),
+        Err(AppEnvError::Lookup { app, key, .. })
             if app == "skutter" && key == "pool_size"
     ));
 }

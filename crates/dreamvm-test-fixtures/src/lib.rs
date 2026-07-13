@@ -246,6 +246,11 @@ static JIT_YTUPLE_BEAM: &[u8] = include_bytes!("../fixtures/jit_ytuple.beam");
 static JIT_ERROR_TAIL_BEAM: &[u8] = include_bytes!("../fixtures/jit_error_tail.beam");
 /// Native records (OTP 29 typed records). Source: sources/native_records.erl.
 static NATIVE_RECORDS_BEAM: &[u8] = include_bytes!("../fixtures/native_records.beam");
+/// Live typed application-config facade probe. The driver changes a kernel
+/// application value through the real application controller and calls a
+/// macro-generated native BIF after each change.
+static NATIVE_APP_ENV_FACADE_PROBE_BEAM: &[u8] =
+    include_bytes!("../fixtures/native_app_env_facade_probe.beam");
 /// Coverage-instrumented module as produced by `cover:compile_beam/1` (OTP 27+
 /// native coverage: `executable_line` opcode markers). NOT a plain-erlc
 /// fixture -- regenerate via fixtures/cover_gen/gen_cover_fixtures.escript.
@@ -1842,6 +1847,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "sieve" => SIEVE_BEAM,
         "fib" => FIB_BEAM,
         "native_records" => NATIVE_RECORDS_BEAM,
+        "native_app_env_facade_probe" => NATIVE_APP_ENV_FACADE_PROBE_BEAM,
         // Coverage-instrumentation opcode fixtures (executable_line / debug_line).
         "cover_compiled" => COVER_COMPILED_BEAM,
         "debug_line_compiled" => DEBUG_LINE_COMPILED_BEAM,
@@ -2515,6 +2521,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "max_heap_size_monitor_down",
         "max_heap_size_offheap_mailbox",
         "meck_apply_fun_trap_test",
+        "native_app_env_facade_probe",
         "native_records",
         "native_wrapper_call",
         "nested_ho_bif_test",

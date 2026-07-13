@@ -22,6 +22,10 @@ Sits at layer 5, above `dreamvm-term` (which it depends on for
 
 ## Scope
 
+- **`pub struct AppEnvLookupError`** -- an opaque, source-preserving boundary
+  error for typed application-config reads. It lets the codec and BIF
+  environment distinguish an absent key from a runtime lookup failure without
+  depending on interpreter or ETS types.
 - **`pub struct Exception`** -- the runtime exception value,
   process-local, set on raise, cleared on catch:
   - `class: Class` -- one of `Error`, `Exit`, `Throw`.

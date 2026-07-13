@@ -173,6 +173,7 @@ fn configured_pool_size(env: &mut dyn EnvOps) -> Term {
         Ok(size) => Term::int(size as i64),
         Err(AppEnvError::Undefined { .. }) => Term::atom(Atom::known("undefined")),
         Err(AppEnvError::Decode { .. }) => Term::atom(Atom::known("bad_config")),
+        Err(AppEnvError::Lookup { .. }) => Term::atom(Atom::known("config_unavailable")),
     }
 }
 
@@ -380,6 +381,18 @@ mod tests {
                 .is_some_and(|error| error.is::<ConvError>())
         );
         assert!(app_env.to_string().contains("native_sdk_consumer.pool_size"));
+
+        let app_env_lookup = AppEnvError::Lookup {
+            app: "native_sdk_consumer",
+            key: "pool_size",
+            source: AppEnvLookupError::new(std::io::Error::other("ac_tab unavailable")),
+        };
+        assert!(
+            app_env_lookup
+                .source()
+                .is_some_and(|error| error.is::<AppEnvLookupError>())
+        );
+        assert!(app_env_lookup.to_string().contains("ac_tab unavailable"));
 
         let import_dispatch = ImportError::Dispatch {
             source: Box::new(EvalDispatchError::Full),

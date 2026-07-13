@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 
-use dreamvm_error::{Exception, NativeOutcome};
+use dreamvm_error::{AppEnvLookupError, Exception, NativeOutcome};
 use dreamvm_term::Term;
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 
@@ -81,7 +81,11 @@ pub trait EnvOps {
     /// See [`Env::persistent_term_get`].
     fn persistent_term_get(&mut self, key: &Term) -> Option<Term>;
     /// See [`Env::application_env`].
-    fn application_env(&mut self, app: &'static str, key: &'static str) -> Option<Term>;
+    fn application_env(
+        &mut self,
+        app: &'static str,
+        key: &'static str,
+    ) -> Result<Option<Term>, AppEnvLookupError>;
     /// See [`Env::register`].
     fn register(&mut self, name: &Atom, pid: &Pid) -> Result<(), RegisterError>;
     /// See [`Env::whereis`].
@@ -190,7 +194,11 @@ impl<Proc: BifProcess, S: Pole> EnvOps for Env<'_, '_, Proc, S> {
         Env::persistent_term_get(self, key)
     }
     #[inline]
-    fn application_env(&mut self, app: &'static str, key: &'static str) -> Option<Term> {
+    fn application_env(
+        &mut self,
+        app: &'static str,
+        key: &'static str,
+    ) -> Result<Option<Term>, AppEnvLookupError> {
         Env::application_env(self, app, key)
     }
     #[inline]

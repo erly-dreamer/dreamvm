@@ -96,19 +96,10 @@ pub mod __private {
         env: &mut dyn bif_traits::EnvOps,
         registration: &nif::app_env::AppEnvRegistration,
     ) -> Result<T, nif::AppEnvError> {
-        let Some(value) = env.application_env(registration.app, registration.key) else {
-            return Err(nif::AppEnvError::Undefined {
-                app: registration.app,
-                key: registration.key,
-            });
-        };
-        nif::TermRef::new(&value)
-            .decode::<T>()
-            .map_err(|source| nif::AppEnvError::Decode {
-                app: registration.app,
-                key: registration.key,
-                source,
-            })
+        nif::app_env::decode_lookup_result(
+            env.application_env(registration.app, registration.key),
+            registration,
+        )
     }
 }
 
@@ -432,14 +423,16 @@ pub mod config {
     //!         Ok(size) => Term::int(size as i64),
     //!         Err(AppEnvError::Undefined { .. }) => Term::atom(Atom::known("undefined")),
     //!         Err(AppEnvError::Decode { .. }) => Term::atom(Atom::known("bad_config")),
+    //!         Err(AppEnvError::Lookup { .. }) => Term::atom(Atom::known("config_unavailable")),
     //!     }
     //! }
     //! ```
     //!
-    //! Accessors return [`AppEnvError::Undefined`] for an unset key and
+    //! Accessors return [`AppEnvError::Undefined`] for an unset key,
     //! [`AppEnvError::Decode`] when the BEAM value does not match the declared
-    //! Rust type.
-    pub use dreamvm_nif::AppEnvError;
+    //! Rust type, and [`AppEnvError::Lookup`] when the VM cannot read the live
+    //! application environment.
+    pub use dreamvm_nif::{AppEnvError, AppEnvLookupError};
     pub use dreamvm_nif_derive::native_app_env as app_env;
 }
 
@@ -497,7 +490,7 @@ pub mod prelude {
         ExceptionClass, Inspect, IoData, OwnedTerm, TermBuilder, TermRef,
     };
     #[cfg(feature = "beam")]
-    pub use crate::config::{AppEnvError, app_env};
+    pub use crate::config::{AppEnvError, AppEnvLookupError, app_env};
     #[cfg(feature = "beam")]
     pub use crate::embed::{
         ApplicationBundle, ApplicationBundleError, BeamEnvironment, BeamEnvironmentError,

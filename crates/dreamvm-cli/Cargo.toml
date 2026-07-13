@@ -230,6 +230,7 @@ alloc-jemalloc = ["dep:tikv-jemallocator"]
 zip = { workspace = true }
 
 [dev-dependencies]
+dreamvm-native = { path = "../dreamvm-native" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 # +fnl/+fnu native_name_encoding test: matches on NativeOutcome from the BIF shim.
 dreamvm-error = { path = "../dreamvm-error" }

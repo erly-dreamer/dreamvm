@@ -7,6 +7,8 @@
 //!
 //! ## What this crate owns
 //!
+//! - [`AppEnvLookupError`] -- an opaque source chain for application-config
+//!   lookup failures shared by the codec and BIF environment.
 //! - [`Exception`] -- the process-local exception value set on raise,
 //!   cleared on catch.
 //! - [`Class`] -- the three-class taxonomy.
@@ -32,6 +34,7 @@
 //! Layer 5. Depends on `dreamvm-term` (layer 4) and `erly-symbols`.
 //! Pure data and algorithms; no async, no I/O (ADR 0002).
 
+mod app_env;
 mod catch_frame;
 mod class;
 mod exception;
@@ -39,6 +42,7 @@ mod flags;
 mod interner;
 mod stack_trace;
 
+pub use app_env::AppEnvLookupError;
 pub use catch_frame::CatchFrame;
 pub use class::Class;
 pub use exception::Exception;
