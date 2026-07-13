@@ -268,7 +268,7 @@ fn usage() {
     eprintln!("subcommands:");
     eprintln!("  preflight         run the full local CI sweep");
     eprintln!(
-        "  check-preflight-prerequisites verify pinned language tools, nextest, and PTY support"
+        "  check-preflight-prerequisites verify pinned language tools, rebar3, nextest, and PTY support"
     );
     eprintln!("  check-sdk-consumer compile and run external Rust SDK consumers");
     eprintln!("  check-supervised-counter assemble and test the Elixir supervision example");

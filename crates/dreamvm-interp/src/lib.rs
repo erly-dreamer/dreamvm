@@ -24869,7 +24869,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // x_regs[0..arity) (the call_fun arg layout), so no register splat
             // is needed; call_fun is non-tail (resumes at ip+1).
             //
-            // The apply/2 + apply/3 intercepts are part of that chain: GAP-R2 --
+            // The apply/2 + apply/3 intercepts are part of that chain:
             // `erlang:apply/{2,3}` are interpreter intercepts, NOT registered
             // BIFs, so a `fun erlang:apply/2` invoked via call_fun would miss
             // the BIF lookup and fall through to module dispatch (no

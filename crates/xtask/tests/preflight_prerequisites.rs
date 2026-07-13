@@ -18,5 +18,6 @@ fn missing_release_tools_fail_instead_of_skipping() {
     );
     assert!(stderr.contains("cargo-nextest is required"), "{stderr}");
     assert!(stderr.contains("mise is required"), "{stderr}");
+    assert!(stderr.contains("pinned Elixir rebar3"), "{stderr}");
     assert!(stderr.contains("Preflight does not skip"), "{stderr}");
 }

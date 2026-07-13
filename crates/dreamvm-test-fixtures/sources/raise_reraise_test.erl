@@ -1,4 +1,4 @@
-%% GAP-R2 second-defect probe: `erlang:raise(error, undef, Stack)` must
+%% `erlang:raise(error, undef, Stack)` must
 %% re-raise the caller-supplied Stack VERBATIM -- not truncate it.
 %% `rebar_core:do/2` catches `error:undef:Stack` and re-raises with
 %% `erlang:raise(error, undef, Stack)`; a truncating raise/3 would lose the

@@ -87,11 +87,11 @@ below is cited to the actual `dreamvm-cli` source.
 | release-layout discovery | **DONE** | `release_layout.rs` (`start_erl.data` parse, `autodetect_release_root`, sys.config/vm.args resolution; OTP `erlexec.c::get_start_erl_data` cited). |
 | `.erlang` startup file | **PARTIAL** | `read_erlang_startup_file` (`daemon_cmd.rs:2620`) is a stub on the lazy-load path: stdlib not preloaded, so `c:erlangrc/0` would `{error,nofile}`. The `.boot`-path case works for free (the script ends with `{apply,{c,erlangrc,[]}}`). Blocked on eager-stdlib (Chain C). |
 | `elixir`/`iex` launcher | **DONE (launcher + code path)** | `elixir`/`iex` are now dedicated launchers (`main.rs::elixir_erl_flags`/`iex_erl_flags`), NOT pass-through `OTP_SHIM_NAMES` members. `elixir` assembles `-noshell -elixir_root <root>/lib -pa <root>/lib/elixir/ebin -s elixir start_cli -extra <args>`; `iex` is the `-user elixir +iex` interactive variant. `discover_elixir_root` resolves `<root>` (`DREAM_ELIXIR_ROOT` or the `elixir`/`iex` on PATH). `-elixir_root` is honoured via `init:get_argument` (`elixir:start/2` `code:add_pathsa`'s the sibling eex/iex/logger/mix ebins), and `configure_code_path` brings kernel/stdlib onto the path for the Elixir `-noshell` launch. Boot reachability: see CB-3 below. |
-| `mix` launcher | **DONE (launcher wiring)** | `mix` is a dedicated launcher (`main.rs::mix_erl_flags`), NOT a pass-through `OTP_SHIM_NAMES` member. It evaluates the real `bin/mix` body (`Mix.CLI.main()`) directly and forwards user args after `--`; using `-S mix` would recursively select the `mix -> dreamvm` compat symlink when its directory leads `PATH`. Basename dispatch + `dream mix` subcommand both route through `mix_erl_flags`. |
+| `mix` launcher | **DONE (launcher wiring)** | `mix` is a dedicated launcher (`main.rs::mix_erl_flags`), NOT a pass-through `OTP_SHIM_NAMES` member. It evaluates the real `bin/mix` body (`Mix.CLI.main()`) directly and forwards user args after `--`; using `-S mix` would recursively select the `mix -> dreamvm` compat symlink when its directory leads `PATH`. Basename dispatch + `dreamvm mix` subcommand both route through `mix_erl_flags`. |
 | `-heart` flag | **STUBBED (additive)** | accepted without spawning `heart(1)` -- `check_start_heart/0` sees `error` and throws `no_heart` (`dream-cli.md:220-234`). Documented divergence from C BEAM (which *attempts* the spawn). |
 | EPMD registration | **DONE (client)** | node registers via `erly-epmd-tokio` client at `[dist] epmd` / `--epmd-address` (default `127.0.0.1:4369`); requires an *external* epmd daemon. `erly-epmd` is **client-only** (verified: `erly-epmd/src/lib.rs` is a "sans-io client" -- no server/daemon). |
-| `erlc` | **DONE (compiles end-to-end)** | `dream erlc`/basename launcher + kernel IO tree + `term_to_binary` `deterministic` -> a real `.erl` compiles to a `.beam` behaviourally identical to OTP-erlc (`tests/dream_erlc_compile.rs`). |
-| `escript` | **DONE (all three script kinds run)** | `dream escript`/basename launcher (`main.rs::escript_erl_flags` + `parse_shebang_args`) runs OTP's own `escript.beam` (ADR 0012). Source, precompiled-`.beam`, and archive (basename + `-escript main`) kinds all match OTP-29 on stdout + exit code (`tests/dream_escript_run.rs`). |
+| `erlc` | **DONE (compiles end-to-end)** | `dreamvm erlc`/basename launcher + kernel IO tree + `term_to_binary` `deterministic` -> a real `.erl` compiles to a `.beam` behaviourally identical to OTP-erlc (`tests/dream_erlc_compile.rs`). |
+| `escript` | **DONE (all three script kinds run)** | `dreamvm escript`/basename launcher (`main.rs::escript_erl_flags` + `parse_shebang_args`) runs OTP's own `escript.beam` (ADR 0012). Source, precompiled-`.beam`, and archive (basename + `-escript main`) kinds all match OTP-29 on stdout + exit code (`tests/dream_escript_run.rs`). |
 | `epmd` (daemon) | **MISSING** | client only; no daemon. Decision open (see 2a). |
 | `heart` | **MISSING** | flag stubbed; the external binary is never provided. |
 | `run_erl` / `to_erl` | **MISSING** | no detached-console support. |
@@ -123,11 +123,11 @@ module on the code path. **DREAM does not write a Rust `erlc`.** It runs
 OTP's `erl_compile.beam`.
 
 - **`erlc`** -> native dispatch. **DONE (end-to-end compile).** Basename
-  `erlc` (or `dream erlc`) assembles `-noinput -mode minimal -boot
+  `erlc` (or `dreamvm erlc`) assembles `-noinput -mode minimal -boot
   no_dot_erlang -s erl_compile compile_cmdline -extra <args>`
   (`main.rs::erlc_erl_flags`, verified against `erlc.c:307-311`) and routes
   through the existing `run_as_erl` machinery, consuming OTP's own
-  `erl_compile.beam` + `compile.beam` (ADR 0012). `dream erlc foo.erl`
+  `erl_compile.beam` + `compile.beam` (ADR 0012). `dreamvm erlc foo.erl`
   produces a `.beam` whose functions return results identical to
   OTP-29.0.1-erlc's output (differential test:
   `crates/dreamvm-cli/tests/dream_erlc_compile.rs`). Two substrate fixes on
@@ -143,7 +143,7 @@ OTP's `erl_compile.beam`.
      (output routed to host stderr via `io:put_chars/2`'s BIF intercept) and
      `user` during boot (`daemon_cmd.rs::register_kernel_io_processes` ->
      `dreamvm_user_io:ensure_kernel_io/0`), idempotently (each name is
-     `whereis`-guarded, so the real `user_drv` used by interactive `dream erl`
+     `whereis`-guarded, so the real `user_drv` used by interactive `dreamvm erl`
      still wins `user`). The registered names and io_server protocol shapes
      match OTP for the compiler path.
   2. **`term_to_binary/2` `deterministic`/`local` options.** `beam_asm`'s
@@ -154,12 +154,12 @@ OTP's `erl_compile.beam`.
      DREAM's encoder is already deterministic), with OTP's `deterministic &&
      local` mutual-exclusion enforced (`external.c::parse_t2b_opts`).
 - **`escript`** -> native dispatch. **DONE (all three script kinds run).**
-  Basename `escript` (or `dream escript`) assembles `-noshell -boot
+  Basename `escript` (or `dreamvm escript`) assembles `-noshell -boot
   no_dot_erlang [%%!-row args] -run escript start -extra <script> <args>`
   (`main.rs::escript_erl_flags`, verified against `escript.c::main` +
   `append_shebang_args`) and routes through `run_as_erl`, consuming OTP's own
   `escript.beam` (ADR 0012). The shared kernel-IO bring-up (CB-1) supplies
-  `standard_error`/`user`. `dream escript foo` produces stdout + an exit code
+  `standard_error`/`user`. `dreamvm escript foo` produces stdout + an exit code
   identical to OTP-29's `escript` across all four classified forms (differential
   test: `crates/dreamvm-cli/tests/dream_escript_run.rs`):
   - **source** (`escript.erl::interpret/4` via `erl_eval`),
@@ -200,7 +200,7 @@ OTP's `erl_compile.beam`.
   program's output -- the escript stdout contract every downstream tool
   (rebar3, gleam, mix shell-outs) depends on. Recoverable via `DREAM_LOG=info`.
 
-  **rebar3 headline**: `dream escript rebar3 version` launches rebar3's own
+  **rebar3 headline**: `dreamvm escript rebar3 version` launches rebar3's own
   code end-to-end (escript archive boot -> `rebar3:main/1` -> `init_config/0`).
   `dream_rebar3_compile_and_eunit_matches_otp` extends that contract through
   compile plus green and failing eunit runs, including output and exit status.
@@ -361,12 +361,12 @@ resolver + eager-stdlib) is the shared prerequisite for most of Class A.
 1. **CB-1 `erlc` basename + launcher.** **DONE (compiles end-to-end).**
    `erlc` dispatches via `main.rs::erlc_erl_flags` (a dedicated launcher, NOT
    a member of the pass-through `OTP_SHIM_NAMES` -- it prepends the prefix)
-   and `dream erlc <args>` as a clap subcommand; both assemble `-noinput
+   and `dreamvm erlc <args>` as a clap subcommand; both assemble `-noinput
    -mode minimal -boot no_dot_erlang -s erl_compile compile_cmdline -extra
    <args>` and run it through `run_as_erl`. The boot runs to completion,
    reaches `erl_compile:compile_cmdline`, the kernel IO tree
    (`standard_error` + `user`) is registered, and the assembler's
-   `term_to_binary(_, [..,deterministic])` call succeeds -- `dream erlc
+   `term_to_binary(_, [..,deterministic])` call succeeds -- `dreamvm erlc
    foo.erl` writes a `.beam` behaviourally identical to OTP-erlc's
    (`tests/dream_erlc_compile.rs`). *Prereq:* CB-0 (named-boot resolver,
    done). *Unblocks:* compiling `.erl` -> `.beam` without a system OTP;
@@ -380,7 +380,7 @@ resolver + eager-stdlib) is the shared prerequisite for most of Class A.
 3. **CB-2 `escript` basename + launcher.** **DONE (all three script kinds
    run).** `escript` dispatches via `main.rs::escript_erl_flags` (a dedicated
    launcher with the `%%!`-row splice, NOT a pass-through `OTP_SHIM_NAMES`
-   member) and `dream escript <args>` as a clap subcommand; both assemble
+   member) and `dreamvm escript <args>` as a clap subcommand; both assemble
    `-noshell -boot no_dot_erlang [%%!-args] -run escript start -extra <script>
    <args>` and run it through `run_as_erl`, consuming OTP's `escript.beam`
    (ADR 0012). Source / beam / archive (basename + `-escript main`) all match
@@ -420,7 +420,7 @@ resolver + eager-stdlib) is the shared prerequisite for most of Class A.
    enough to boot Elixir within budget.
 
    **POST-O(1)-WIN RE-PROBE (2026-06-13, 4G / 120s cap, release build):**
-   `dream elixir -e 'IO.puts(:ok)'` **COMPLETES** -- "ok" printed, exit 0,
+   `dreamvm elixir -e 'IO.puts(:ok)'` **COMPLETES** -- "ok" printed, exit 0,
    wall time 11.2s. This is a correctness milestone: Elixir boots end-to-end
    on DREAM. C BEAM does the equivalent `elixir -e 'IO.puts(:ok)'` in ~0.2s;
    DREAM is ~56x slower. The OOM at 3G / 2s is gone; the residual wall is

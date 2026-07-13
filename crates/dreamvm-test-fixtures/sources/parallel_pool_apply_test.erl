@@ -1,4 +1,4 @@
-%% GAP-R2 reproducer: the `rebar_parallel:pool` worker shape.
+%% Regression fixture for the `rebar_parallel:pool` worker shape.
 %%
 %% `rebar_compiler_dag:populate_sources/5` builds a pool with
 %% `rebar_parallel:pool(fun erlang:apply/2, [], ...)`: WorkF is the

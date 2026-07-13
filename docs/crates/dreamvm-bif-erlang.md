@@ -3245,14 +3245,14 @@ the oracle generator.
   == the OTP-verified concatenated input. Failed pre-routing-fix (recovered
   only the first chunk).
 
-The archive path is also covered end-to-end: `dream escript rebar3 new lib
+The archive path is also covered end-to-end: `dreamvm escript rebar3 new lib
 mylib` reads its zip templates without truncation or a reused-stream panic.
 The command-level artifact differential belongs to the rebar3 test-coverage
 item in `docs/process/backlog.md`; this crate owns the codec regressions above.
 
 ## v0.6 cross-node BIF NOT_ALIVE / NOT_CONNECTED gate (`src/process.rs`)
 
-A differential sweep (`dream escript` vs OTP 29.0.1) of the cross-node spawn /
+A differential sweep (`dreamvm escript` vs OTP 29.0.1) of the cross-node spawn /
 monitor / send surface on a **non-distributed** node surfaced three real
 divergences, all rooted in the same gap: the BIFs that initiate a cross-node
 primitive queued a `pending_*` request the daemon's distribution loop drains,

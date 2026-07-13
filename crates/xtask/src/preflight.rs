@@ -55,6 +55,7 @@ pub(crate) fn check_release_prerequisites() -> Result<(), String> {
     for (tool, version, executables) in pins {
         check_mise_tool(&root, tool, &version, executables, &mut errors);
     }
+    check_pinned_rebar3(&root, &mut errors);
 
     #[cfg(unix)]
     check_pty(&root, &mut errors);
@@ -69,11 +70,11 @@ pub(crate) fn check_release_prerequisites() -> Result<(), String> {
     if errors.is_empty() {
         #[cfg(unix)]
         eprintln!(
-            "preflight prerequisites: pinned Erlang, Elixir, Gleam, cargo-nextest, and PTY support are available"
+            "preflight prerequisites: pinned Erlang, Elixir, Gleam, rebar3, cargo-nextest, and PTY support are available"
         );
         #[cfg(not(unix))]
         eprintln!(
-            "preflight prerequisites: pinned Erlang, Elixir, Gleam, and cargo-nextest are available"
+            "preflight prerequisites: pinned Erlang, Elixir, Gleam, rebar3, and cargo-nextest are available"
         );
         Ok(())
     } else {
@@ -189,6 +190,64 @@ fn check_mise_tool(
     let _ = executables;
 }
 
+fn check_pinned_rebar3(root: &Path, errors: &mut Vec<String>) {
+    let elixir_root = match command_stdout(root, "mise", &["where", "elixir"]) {
+        Ok(path) => PathBuf::from(path),
+        Err(error) => {
+            errors.push(format!(
+                "mise cannot locate the pinned Elixir rebar3 escript: {error}"
+            ));
+            return;
+        }
+    };
+    if let Err(error) = find_pinned_rebar3(&elixir_root) {
+        errors.push(error);
+    }
+}
+
+fn find_pinned_rebar3(elixir_root: &Path) -> Result<PathBuf, String> {
+    let archive_dir = elixir_root.join(".mix/elixir");
+    let entries = fs::read_dir(&archive_dir).map_err(|error| {
+        format!(
+            "pinned Elixir installation has no rebar3 archive directory at {}: {error}",
+            archive_dir.display()
+        )
+    })?;
+    let mut candidates = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            format!(
+                "could not inspect pinned Elixir rebar3 archives in {}: {error}",
+                archive_dir.display()
+            )
+        })?;
+        let candidate = entry.path().join("rebar3");
+        if candidate.is_file() {
+            candidates.push(candidate);
+        }
+    }
+    candidates.sort();
+    if candidates.len() != 1 {
+        return Err(format!(
+            "expected exactly one rebar3 escript in the pinned Elixir installation at {}, found {candidates:?}",
+            archive_dir.display()
+        ));
+    }
+    let rebar3 = candidates.pop().expect("one candidate checked above");
+    #[cfg(unix)]
+    {
+        let metadata = fs::metadata(&rebar3)
+            .map_err(|error| format!("could not inspect {}: {error}", rebar3.display()))?;
+        if !is_executable(&metadata) {
+            return Err(format!(
+                "pinned Elixir rebar3 is not executable: {}",
+                rebar3.display()
+            ));
+        }
+    }
+    Ok(rebar3)
+}
+
 #[cfg(unix)]
 fn is_executable(metadata: &fs::Metadata) -> bool {
     use std::os::unix::fs::PermissionsExt;
@@ -265,8 +324,11 @@ fn command_output(root: &Path, program: &str, args: &[&str]) -> Result<Output, S
 
 #[cfg(test)]
 mod tests {
-    use super::read_required_pins;
+    use super::{find_pinned_rebar3, read_required_pins};
     use std::fs;
+
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn all_release_language_pins_are_required() {
@@ -280,5 +342,49 @@ mod tests {
 
         let error = read_required_pins(&path).unwrap_err();
         assert!(error.contains("must pin `gleam`"), "{error}");
+    }
+
+    #[cfg(unix)]
+    fn install_rebar3(root: &std::path::Path, version: &str) -> std::path::PathBuf {
+        let path = root.join(".mix/elixir").join(version).join("rebar3");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "#!/bin/sh\n").unwrap();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&path, permissions).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pinned_elixir_must_contain_exactly_one_executable_rebar3() {
+        let directory = tempfile::tempdir().unwrap();
+        let expected = install_rebar3(directory.path(), "1-20-otp-29");
+        assert_eq!(find_pinned_rebar3(directory.path()).unwrap(), expected);
+
+        install_rebar3(directory.path(), "another-layout");
+        let error = find_pinned_rebar3(directory.path()).unwrap_err();
+        assert!(error.contains("expected exactly one rebar3"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pinned_rebar3_must_be_executable() {
+        let directory = tempfile::tempdir().unwrap();
+        let rebar3 = install_rebar3(directory.path(), "1-20-otp-29");
+        let mut permissions = fs::metadata(&rebar3).unwrap().permissions();
+        permissions.set_mode(0o644);
+        fs::set_permissions(&rebar3, permissions).unwrap();
+
+        let error = find_pinned_rebar3(directory.path()).unwrap_err();
+        assert!(error.contains("rebar3 is not executable"), "{error}");
+    }
+
+    #[test]
+    fn pinned_elixir_without_rebar3_fails_the_prerequisite() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::create_dir_all(directory.path().join(".mix/elixir")).unwrap();
+        let error = find_pinned_rebar3(directory.path()).unwrap_err();
+        assert!(error.contains("expected exactly one rebar3"), "{error}");
     }
 }

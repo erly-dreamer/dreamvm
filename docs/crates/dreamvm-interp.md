@@ -131,7 +131,7 @@ exhausted). Parallelism (`dreamvm-sched` R6) is scaling-hygiene -- it stops
 DREAM getting *worse* with cores but does not close a per-thread gap.
 
 **Data point -- compile-time dispatch cost (qlc parse transform, 2026-06-20).**
-The cliff shows at *compile* time too, not just at runtime: `dream escript`
+The cliff shows at *compile* time too, not just at runtime: `dreamvm escript`
 source-compiling a module with several `qlc:q` join-comprehensions runs the qlc
 parse transform on DREAM's interpreter at ~6s per join-query (vs milliseconds on
 C BEAM), so a multi-join driver overruns a normal test timeout. The qlc *runtime*

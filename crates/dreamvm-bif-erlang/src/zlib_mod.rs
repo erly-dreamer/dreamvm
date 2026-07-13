@@ -2586,7 +2586,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // GAP-R1: zlib:inflate must not truncate output at the working-buffer
+    // zlib:inflate must not truncate output at the working-buffer
     // boundary (~4096 bytes). Differential against OTP 29.0.1.
     //
     // The bug: the inflate loop broke on `offset >=
@@ -2775,7 +2775,7 @@ mod tests {
             .collect()
     }
 
-    /// GAP-R3: a REUSED `zlib` inflate stream (one `inflateInit`, multiple
+    /// A REUSED `zlib` inflate stream (one `inflateInit`, multiple
     /// `inflate/2` calls on the SAME stream, NO `inflateReset` between) must NOT
     /// panic and must match OTP byte-for-byte. This is the `prim_zip`
     /// multi-member archive shape that `rebar3 new` exercises.
@@ -2877,7 +2877,7 @@ mod tests {
         bif_zlib_close_inner(z).unwrap();
     }
 
-    /// GAP-R3 deflate analog: a REUSED encoder (one `deflateInit`, multiple
+    /// Deflate analog: a REUSED encoder (one `deflateInit`, multiple
     /// `deflate/2` calls with `sync` flush, then `finish`) must round-trip. With
     /// the live `z_stream` the reuse is natural -- each `deflate` feeds the same
     /// stream -- so the cumulative-offset bug that the pre-FFI flate2 path had to

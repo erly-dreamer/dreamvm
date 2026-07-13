@@ -1,4 +1,4 @@
-//! GAP-R2 regression: the `rebar_parallel:pool` worker shape -- a worker
+//! Regression for the `rebar_parallel:pool` worker shape: a worker
 //! process runs `erlang:apply(Task, Args)` where `Task` is a closure
 //! capturing an app-dir string. On DREAM this raised `{badfun, "<appdir>"}`:
 //! the captured string leaked into the fun slot of the apply.

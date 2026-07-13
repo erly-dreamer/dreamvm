@@ -6018,10 +6018,38 @@ fn dream_daemon_unknown_plus_flag_warns_and_boots() {
 /// install. rebar3 is the Erlang-side equivalent of mix: an escript that boots
 /// the OTP compiler + eunit/CT on the host VM.
 #[cfg(unix)]
-fn pinned_rebar3() -> Option<std::path::PathBuf> {
-    let elixir_root = mise_elixir_root_dir()?;
-    let rebar3 = elixir_root.join(".mix/elixir/1-20-otp-29/rebar3");
-    rebar3.is_file().then_some(rebar3)
+fn pinned_rebar3() -> Result<Option<std::path::PathBuf>, String> {
+    let Some(elixir_root) = mise_elixir_root_dir() else {
+        return Ok(None);
+    };
+    let archive_dir = elixir_root.join(".mix/elixir");
+    let entries = std::fs::read_dir(&archive_dir).map_err(|error| {
+        format!(
+            "could not inspect pinned Elixir rebar3 directory {}: {error}",
+            archive_dir.display()
+        )
+    })?;
+    let mut candidates = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            format!(
+                "could not inspect pinned Elixir rebar3 directory {}: {error}",
+                archive_dir.display()
+            )
+        })?;
+        let candidate = entry.path().join("rebar3");
+        if candidate.is_file() {
+            candidates.push(candidate);
+        }
+    }
+    candidates.sort();
+    if candidates.len() != 1 {
+        return Err(format!(
+            "expected exactly one rebar3 escript in {}, found {candidates:?}",
+            archive_dir.display()
+        ));
+    }
+    Ok(candidates.pop())
 }
 
 /// The real-world Erlang-developer flow: a tiny hand-written rebar3 project
@@ -6049,18 +6077,25 @@ fn pinned_rebar3() -> Option<std::path::PathBuf> {
 /// `badarg` (a spurious trailing `[]` from `re:run` flowed into
 /// `list_to_integer/1`) and `rebar3 eunit` never reached the test run.
 ///
-/// The rebar3 escript boots the OTP compiler + eunit, so this is `#[ignore]`
-/// by default; run with
-/// `cargo test -p dreamvm-cli -- --ignored dream_rebar3_eunit`.
+/// This test runs by default. Run it directly with `cargo test -p dreamvm-cli
+/// --test integration dream_rebar3_compile_and_eunit_matches_otp -- --nocapture
+/// --test-threads=1`.
 #[cfg(unix)]
 #[test]
 fn dream_rebar3_compile_and_eunit_matches_otp() {
-    let (Some(otp_root), Some(rebar3)) = (mise_otp_root_dir(), pinned_rebar3()) else {
-        eprintln!(
-            "skip: dream_rebar3_compile_and_eunit_matches_otp requires mise OTP 29.0.1 \
-             and the pinned rebar3 escript"
-        );
+    let Some(otp_root) = mise_otp_root_dir() else {
+        eprintln!("skip: dream_rebar3_compile_and_eunit_matches_otp requires mise OTP 29.0.1");
         return;
+    };
+    let rebar3 = match pinned_rebar3() {
+        Ok(Some(path)) => path,
+        Ok(None) => {
+            eprintln!(
+                "skip: dream_rebar3_compile_and_eunit_matches_otp requires the pinned Elixir rebar3 escript"
+            );
+            return;
+        }
+        Err(error) => panic!("invalid pinned rebar3 installation: {error}"),
     };
     let otp_escript = otp_root.join("bin/escript");
     if !otp_escript.is_file() {

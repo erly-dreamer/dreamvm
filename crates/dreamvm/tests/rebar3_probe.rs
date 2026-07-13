@@ -23,10 +23,11 @@
 //! Each step returns a tagged result. The probe run captures the first step
 //! that fails and prints it to stderr. Green-state is `{ok, rebar3_loaded}`.
 //!
-//! ## Skips cleanly when OTP 29.0.1 is not installed
+//! ## Toolchain prerequisite
 //!
-//! `mise install` provisions the pinned OTP. CI has it; local agents without
-//! `mise` get a skip notice instead of a failure.
+//! `mise install` provisions the pinned OTP and Elixir releases. The probe uses
+//! the one rebar3 escript inside mise's selected Elixir installation; it never
+//! falls back to an unrelated executable on `PATH`.
 //!
 //! ## Does NOT boot the full kernel
 //!
@@ -65,23 +66,45 @@ fn erlc_path(otp_root: &Path) -> PathBuf {
     otp_root.join("bin/erlc")
 }
 
-fn pinned_rebar3() -> Option<PathBuf> {
-    let output = Command::new("mise")
-        .args(["where", "elixir"])
-        .output()
-        .ok()?;
+fn pinned_rebar3() -> Result<Option<PathBuf>, String> {
+    let output = match Command::new("mise").args(["where", "elixir"]).output() {
+        Ok(output) => output,
+        Err(_) => return Ok(None),
+    };
     if !output.status.success() {
-        return None;
+        return Ok(None);
     }
-    let root = PathBuf::from(String::from_utf8(output.stdout).ok()?.trim());
-    let mut candidates = std::fs::read_dir(root.join(".mix/elixir"))
-        .ok()?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path().join("rebar3"))
-        .filter(|path| path.is_file())
-        .collect::<Vec<_>>();
+    let stdout = String::from_utf8(output.stdout)
+        .map_err(|error| format!("`mise where elixir` returned non-UTF-8 output: {error}"))?;
+    let root = PathBuf::from(stdout.trim());
+    let archive_dir = root.join(".mix/elixir");
+    let entries = std::fs::read_dir(&archive_dir).map_err(|error| {
+        format!(
+            "could not inspect pinned Elixir rebar3 directory {}: {error}",
+            archive_dir.display()
+        )
+    })?;
+    let mut candidates = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            format!(
+                "could not inspect pinned Elixir rebar3 directory {}: {error}",
+                archive_dir.display()
+            )
+        })?;
+        let candidate = entry.path().join("rebar3");
+        if candidate.is_file() {
+            candidates.push(candidate);
+        }
+    }
     candidates.sort();
-    candidates.into_iter().next()
+    if candidates.len() != 1 {
+        return Err(format!(
+            "expected exactly one rebar3 escript in {}, found {candidates:?}",
+            archive_dir.display()
+        ));
+    }
+    Ok(candidates.pop())
 }
 
 fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
@@ -243,9 +266,9 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Ter
 
 /// rebar3 live probe: exercises escript archive startup path on DREAM.
 ///
-/// Uses the rebar3 escript at `~/.local/bin/rebar3` (or wherever rebar3 lives
-/// on disk). The probe runs in a minimal Scheduler (no kernel boot) using only
-/// BIFs that are Rust-intercepted:
+/// Uses the sole rebar3 escript inside the mise-selected pinned Elixir
+/// installation. The probe runs in a minimal Scheduler (no kernel boot) using
+/// only BIFs that are Rust-intercepted:
 ///
 /// - `file:read_file/1` -- intercepted (B1)
 /// - `file:read_file_info/1` -- intercepted
@@ -274,9 +297,13 @@ fn rebar3_escript_startup_probe() {
         return;
     }
 
-    let Some(rebar3_path) = pinned_rebar3().or_else(which_rebar3) else {
-        eprintln!("SKIP: pinned rebar3 is unavailable. Run `mise install`.");
-        return;
+    let rebar3_path = match pinned_rebar3() {
+        Ok(Some(path)) => path,
+        Ok(None) => {
+            eprintln!("SKIP: pinned rebar3 is unavailable. Run `mise install`.");
+            return;
+        }
+        Err(error) => panic!("invalid pinned rebar3 installation: {error}"),
     };
 
     eprintln!("rebar3_probe: rebar3 = {}", rebar3_path.display());
@@ -342,22 +369,6 @@ fn rebar3_escript_startup_probe() {
     assert!(green, "rebar3 archive startup failed: {outcome_str}");
 
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-fn which_rebar3() -> Option<PathBuf> {
-    // Walk PATH looking for a rebar3 binary.
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join("rebar3");
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
 }
 
 /// Decode an Erlang term to a readable Erlang-like string for the probe report.
