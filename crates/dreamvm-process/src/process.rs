@@ -248,6 +248,10 @@ pub enum FiberPark {
         /// as monitor setup.
         server: FiberCallTarget,
     },
+    /// A transient BEAM process is running `whereis_name/1` for this fiber.
+    /// The apply-result route owns the pending send or call continuation and
+    /// publishes the fiber trap when the callback exits.
+    ResolverPending,
     /// An effect that resolved scheduler-side while the fiber parked one slot:
     /// resume on the next poll with the carried outcome (`self_pid`, a
     /// completed `send`, or a `call` that could not even monitor its server).
@@ -282,6 +286,8 @@ pub enum FiberPark {
 pub enum FiberDeliver {
     /// A `send` completed (`Resume::EffectDone`).
     EffectDone,
+    /// A resolver callback was unavailable or did not return a pid.
+    EffectUnroutable,
     /// A lifecycle target was absent (`Resume::EffectNoProcess`).
     EffectNoProcess,
     /// A demonitor completed and reports whether it was active.

@@ -10,6 +10,13 @@ use std::sync::mpsc::channel;
 use std::time::Duration;
 
 #[cfg(feature = "beam")]
+use std::path::{Path, PathBuf};
+#[cfg(feature = "beam")]
+use std::process::Command;
+#[cfg(feature = "beam")]
+use std::sync::Arc;
+
+#[cfg(feature = "beam")]
 use dreamvm_atom_table::AtomTable;
 #[cfg(feature = "beam")]
 use dreamvm_bif_erlang::BifTable;
@@ -17,10 +24,17 @@ use dreamvm_fiber::Deadline;
 use dreamvm_host_runtime::{
     ExitReason, ExitReasonExt, ProcessSpec, SchedulerRuntime, SpawnProcessError,
 };
+#[cfg(feature = "beam")]
+use dreamvm_messaging::Dest;
 use dreamvm_messaging::{Delivery, Request};
 use dreamvm_nif::{Bytes, Decode, Encode};
 use dreamvm_sched::Scheduler;
+#[cfg(feature = "beam")]
+use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Term};
 use erly_symbols::Atom;
+
+#[cfg(feature = "beam")]
+use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 
 #[cfg(feature = "beam")]
 const NODE: &str = "dream@127.0.0.1";
@@ -37,6 +51,59 @@ fn booted_vm() -> SchedulerRuntime {
     #[cfg(not(feature = "beam"))]
     let sched = Scheduler::new();
     SchedulerRuntime::spawn(sched)
+}
+
+#[cfg(feature = "beam")]
+fn erlc_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let erlc = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1/bin/erlc");
+    erlc.is_file().then_some(erlc)
+}
+
+#[cfg(feature = "beam")]
+struct TableLowerer<'a>(&'a AtomTable);
+
+#[cfg(feature = "beam")]
+impl AtomLowerer for TableLowerer<'_> {
+    fn lower_atom(&self, atom: &Atom) -> AtomIndex {
+        self.0.intern(atom.as_str()).expect("atom table cap")
+    }
+}
+
+#[cfg(feature = "beam")]
+fn compile_resolver(sched: &mut Scheduler, erlc: &Path, module: &str) {
+    let dir = tempfile::tempdir().expect("resolver tempdir");
+    let source = format!(
+        "-module({module}).\n-export([whereis_name/1]).\n\
+         whereis_name({{Pid, resolver_probe}}) when is_pid(Pid) ->\n\
+             Pid.\n"
+    );
+    let erl = dir.path().join(format!("{module}.erl"));
+    std::fs::write(&erl, source).expect("write resolver source");
+    assert!(
+        Command::new(erlc)
+            .arg("-o")
+            .arg(dir.path())
+            .arg(&erl)
+            .status()
+            .expect("run erlc")
+            .success(),
+        "erlc failed for {module}"
+    );
+    let bytes =
+        std::fs::read(dir.path().join(format!("{module}.beam"))).expect("read resolver beam");
+    let repr = dreamvm_loader::parse_beam(&bytes).expect("parse resolver beam");
+    let lowered: DreamModule = lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new())
+        .expect("lower resolver beam");
+    sched.register_module(Arc::new(lowered));
+}
+
+#[cfg(feature = "beam")]
+fn resolver_name(pid: erly_symbols::Pid) -> OffHeapTerm {
+    OffHeapTerm::detach(&Term::tuple2(
+        Term::pid(DreamPid::new(pid)),
+        Term::atom(atom("resolver_probe")),
+    ))
 }
 
 /// `{A, B}` -> `A + B` (the codec `#[term(tuple)]` tagged form). A native
@@ -147,6 +214,72 @@ fn fiber_name_on_node_send_and_call_use_the_registered_process() {
         Ok(42),
         "the tuple-addressed call reaches the same registered process"
     );
+}
+
+#[cfg(feature = "beam")]
+#[test]
+fn fiber_global_and_via_destinations_run_beam_resolvers_then_resume() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skip: pinned erlc not installed");
+        return;
+    };
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    compile_resolver(&mut sched, &erlc, "global");
+    compile_resolver(&mut sched, &erlc, "fiber_via_registry");
+    let vm = SchedulerRuntime::spawn(sched);
+    let node = vm.node().clone();
+    let reply_node = node.clone();
+    let (events_tx, events_rx) = channel();
+
+    let target = node
+        .spawn_process(ProcessSpec::async_task(
+            atom("resolver_target"),
+            move |mut ctx| async move {
+                loop {
+                    match ctx.recv::<AddReq>().await {
+                        Some(Delivery::Call { msg, from }) => {
+                            events_tx.send("call").expect("record call");
+                            from.reply_via(&reply_node, msg.a + msg.b)
+                                .expect("reply to call");
+                        }
+                        Some(Delivery::Info(_)) => events_tx.send("send").expect("record send"),
+                        Some(_) => {}
+                        None => return Ok(()),
+                    }
+                }
+            },
+        ))
+        .expect("spawn resolver target");
+    let target_pid = target.pid().clone();
+
+    let (done_tx, done_rx) = channel();
+    node.spawn_process(ProcessSpec::fiber(atom("resolver_caller"), move |fiber| {
+        let _ = fiber.try_recv::<u8>();
+        fiber
+            .send(
+                Dest::Global(resolver_name(target_pid.clone())),
+                AddReq { a: 10, b: 11 },
+            )
+            .expect("global send resolves");
+        let reply = fiber.call(
+            Dest::Via(atom("fiber_via_registry"), resolver_name(target_pid)),
+            AddReq { a: 20, b: 22 },
+            Deadline::ms(1_000),
+        );
+        done_tx.send(reply).expect("report reply");
+        Ok(())
+    }))
+    .expect("spawn resolver caller");
+
+    let reply = done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the caller resumes after the BEAM resolver");
+    let mut events = (0..2)
+        .map(|_| events_rx.recv_timeout(Duration::from_secs(5)).unwrap())
+        .collect::<Vec<_>>();
+    events.sort_unstable();
+    assert_eq!(events, vec!["call", "send"]);
+    assert_eq!(reply.expect("the gen_call completes"), 42);
 }
 
 // ===========================================================================

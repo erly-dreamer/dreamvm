@@ -95,8 +95,9 @@ impl std::error::Error for RecvTimeout {}
 ///
 /// Calls accept local and remote pids, locally registered names, and
 /// `{name, node}` destinations. A native-only runtime reports remote
-/// destinations as unroutable because it has no distribution driver. `global`
-/// and `via` need a callback into BEAM to run their resolver contracts.
+/// destinations as unroutable because it has no distribution driver. It also
+/// reports `global` and `via` as unroutable because their resolver contracts
+/// require a BEAM engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnroutableDest;
 
@@ -327,21 +328,38 @@ impl<'y> Fiber<'y> {
     /// `&mut Scheduler`, so the fiber currently parks one slot while it
     /// happens. Local and remote pids plus `{name, node}` use the scheduler's
     /// normal send routing; remote registered names become distribution
-    /// `REG_SEND` operations. `global` and `via` return
-    /// [`ProcessEffectError::UnroutableDestination`] until fibers can run their
-    /// BEAM resolver contracts.
+    /// `REG_SEND` operations. `global` and `via` run their documented
+    /// `whereis_name/1` callback in BEAM before routing to the returned pid.
     pub fn send(
         &mut self,
         dest: impl IntoDest,
         msg: impl Encode,
     ) -> Result<(), ProcessEffectError> {
-        let dest = self.send_dest_to_term(dest.into_dest())?;
         let msg = encode_owned_to_term(msg);
-        channel::record_desire(Desire::Send { dest, msg });
+        let desire = match dest.into_dest() {
+            Dest::Global(name) => Desire::ResolveSend {
+                module: erly_symbols::Atom::known("global"),
+                name,
+                msg: OffHeapTerm::detach(&msg),
+            },
+            Dest::Via(module, name) => Desire::ResolveSend {
+                module,
+                name,
+                msg: OffHeapTerm::detach(&msg),
+            },
+            dest => Desire::Send {
+                dest: self.send_dest_to_term(dest)?,
+                msg,
+            },
+        };
+        channel::record_desire(desire);
         self.yielder.suspend(());
         match channel::take_resume() {
             Resume::EffectDone => Ok(()),
-            other => unreachable!("send resumed with {other:?}, expected EffectDone"),
+            Resume::EffectUnroutable => Err(ProcessEffectError::UnroutableDestination),
+            other => {
+                unreachable!("send resumed with {other:?}, expected EffectDone | EffectUnroutable")
+            }
         }
     }
 
@@ -509,14 +527,42 @@ impl<'y> Fiber<'y> {
         req: R,
         deadline: Deadline,
     ) -> Result<R::Reply, CallError> {
-        let server = self
-            .call_dest_to_term(dest.into_dest())
-            .map_err(CallError::Unroutable)?;
         let req = encode_owned_to_term(req);
-        let reply = self.gen_call_raw(server, req, deadline)?;
+        let reply = match dest.into_dest() {
+            Dest::Global(name) => self.resolved_gen_call_raw(
+                erly_symbols::Atom::known("global"),
+                name,
+                req,
+                deadline,
+            )?,
+            Dest::Via(module, name) => self.resolved_gen_call_raw(module, name, req, deadline)?,
+            dest => {
+                let server = self
+                    .call_dest_to_term(dest)
+                    .map_err(CallError::Unroutable)?;
+                self.gen_call_raw(server, req, deadline)?
+            }
+        };
         TermRef::new(&reply)
             .decode::<R::Reply>()
             .map_err(CallError::Decode)
+    }
+
+    fn resolved_gen_call_raw(
+        &mut self,
+        module: erly_symbols::Atom,
+        name: OffHeapTerm,
+        req: Term,
+        deadline: Deadline,
+    ) -> Result<Term, CallError> {
+        channel::record_desire(Desire::ResolveGenCall {
+            module,
+            name,
+            req: OffHeapTerm::detach(&req),
+            deadline_ms: deadline.as_relative_ms(),
+        });
+        self.yielder.suspend(());
+        self.gen_call_resume()
     }
 
     /// The raw gen_call: wire out to `server` (a pid, registered-name atom, or
@@ -537,6 +583,10 @@ impl<'y> Fiber<'y> {
             deadline_ms: deadline.as_relative_ms(),
         });
         self.yielder.suspend(());
+        self.gen_call_resume()
+    }
+
+    fn gen_call_resume(&mut self) -> Result<Term, CallError> {
         match channel::take_resume() {
             Resume::Message(reply) => Ok(reply),
             Resume::CallFailed(reason) => Err(CallError::ServerDown(OffHeapTerm::detach(&reason))),
@@ -657,7 +707,7 @@ impl<'y> Fiber<'y> {
             Dest::Pid(pid) => Ok(Term::pid(DreamPid::new(pid))),
             Dest::Name(name) => Ok(Term::atom(name)),
             Dest::NameOnNode(name, node) => Ok(Term::tuple2(Term::atom(name), Term::atom(node))),
-            Dest::Global(_) | Dest::Via(..) => Err(ProcessEffectError::UnroutableDestination),
+            Dest::Global(_) | Dest::Via(..) => unreachable!("resolver destinations split above"),
         }
     }
 
@@ -676,7 +726,7 @@ impl<'y> Fiber<'y> {
             Dest::Pid(pid) => Ok(Term::pid(DreamPid::new(pid))),
             Dest::Name(name) => Ok(Term::atom(name)),
             Dest::NameOnNode(name, node) => Ok(Term::tuple2(Term::atom(name), Term::atom(node))),
-            Dest::Global(_) | Dest::Via(..) => Err(UnroutableDest),
+            Dest::Global(_) | Dest::Via(..) => unreachable!("resolver destinations split above"),
         }
     }
 }

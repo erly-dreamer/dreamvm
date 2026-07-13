@@ -252,10 +252,11 @@ that async resolver and return `NeedsAsyncResolver` for those two forms.
 ### `Dest` inside a process home
 
 Every process-home `send` and `Fiber::call` accept `IntoDest`. A `Pid`, `&Pid`,
-local registered-name `Atom`, or `(name, node)` works directly. `global` and
-`via` need a BEAM resolver callback. Sends return
-`ProcessEffectError::UnroutableDestination` for those two forms; fiber calls
-return `FiberUnroutableDest`. Concrete remote pids are supported.
+local registered-name `Atom`, or `(name, node)` works directly. Fiber sends and
+calls to `global` and `via` run the registry's `whereis_name/1` callback in a
+transient BEAM process, park cooperatively, and continue against its pid result.
+Those forms are unroutable in a native-only runtime, which has no BEAM engine.
+Concrete remote pids are supported.
 
 ## Receive with a deadline or a reference set
 

@@ -79,27 +79,14 @@ invalidation path for Mix recompilation and Phoenix code reload.
 Owner: mixed-language assembly and code loading in the
 [interop backlog](../process/backlog.md#1-the-interop-buildout).
 
-### `global` and `via` fiber destinations need callback support
-
-Fiber sends and calls use the process table's canonical route for concrete
-pids, local names, and `{Name, Node}`. A local tuple resolves through the node
-registry. A remote tuple uses a name-target distribution monitor and `REG_SEND`;
-cancellation and cleanup preserve the name on `DEMONITOR_P`.
-
-`global` and `via` still need their documented resolver callbacks to run inside
-BEAM. Fibers cannot initiate and resume from such a callback yet. This should
-reuse the BEAM contract rather than add a Rust-only resolver.
-
-Owner: callback-to-BEAM effects in the
-[interop backlog](../process/backlog.md#1-the-interop-buildout).
-
 ### The process-home effect surfaces are incomplete
 
 All three process homes provide typed sends plus local-pid `link`, `unlink`,
 `monitor`, `demonitor`, and one-shot timer effects. They do not yet expose
 remote standalone lifecycle effects, eval, or node monitoring. Async and thread
 contexts otherwise expose self and receive and use a captured `Node` for calls
-and replies. Fibers also provide sleep, call, multi-call, and PG monitoring.
+and replies. Fibers also provide sleep, call, multi-call, PG monitoring, and
+BEAM-resolved `global` and `via` destinations.
 
 Evidence: `dreamvm-fiber::handle`, `AsyncCtx`, `ThreadCtx`, and `Node` enumerate
 the current effect surfaces. Owner: native process homes in the

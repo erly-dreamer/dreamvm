@@ -3268,6 +3268,9 @@ impl Scheduler {
                     }
                 }
             }
+            crate::io::ApplyResultRoute::FiberResolver(payload) => {
+                self.continue_fiber_after_resolver(*payload, result);
+            }
             crate::io::ApplyResultRoute::ModuleTraceEnabled(payload) => {
                 self.handle_module_trace_enabled(*payload, result);
             }
@@ -3279,6 +3282,55 @@ impl Scheduler {
                 self.deliver_eval_return(alias, result);
             }
         }
+    }
+
+    fn continue_fiber_after_resolver(
+        &mut self,
+        payload: crate::io::FiberResolverPayload,
+        result: Term,
+    ) {
+        let crate::io::FiberResolverPayload { fiber, operation } = payload;
+        if !matches!(
+            self.table.get(&fiber).and_then(|process| process.fiber_park()),
+            Some(FiberPark::ResolverPending)
+        ) {
+            return;
+        }
+        let resolved = match result.view() {
+            ReprView::Pid(pid) => Some(Term::pid(DreamPid::new(pid.inner().clone()))),
+            _ => None,
+        };
+        match (operation, resolved) {
+            (crate::io::FiberResolvedOperation::Send { msg }, Some(destination)) => {
+                let msg = msg.into_term();
+                self.emit_native_send_trace(&fiber, destination.clone(), msg.clone());
+                let _ = self
+                    .table
+                    .deliver_send(&fiber, &destination, &msg, true);
+                if let Some(process) = self.table.get_mut(&fiber) {
+                    process.set_fiber_park(FiberPark::Deliver(FiberDeliver::EffectDone));
+                }
+            }
+            (crate::io::FiberResolvedOperation::Send { .. }, None) => {
+                if let Some(process) = self.table.get_mut(&fiber) {
+                    process.set_fiber_park(FiberPark::Deliver(
+                        FiberDeliver::EffectUnroutable,
+                    ));
+                }
+            }
+            (
+                crate::io::FiberResolvedOperation::Call { req, deadline_ms },
+                Some(destination),
+            ) => {
+                self.apply_fiber_gen_call(&fiber, destination, req.into_term(), deadline_ms);
+            }
+            (crate::io::FiberResolvedOperation::Call { .. }, None) => {
+                if let Some(process) = self.table.get_mut(&fiber) {
+                    process.set_fiber_park(FiberPark::Deliver(FiberDeliver::CallNoProc));
+                }
+            }
+        }
+        self.table.publish_pending_trap(&fiber);
     }
 
     /// Route a transient applier's raised exception without first collapsing
@@ -5040,10 +5092,17 @@ impl Scheduler {
                     }
                 }
             }
+            FiberPark::ResolverPending => {
+                self.table
+                    .get_mut(pid)?
+                    .set_fiber_park(FiberPark::ResolverPending);
+                None
+            }
             FiberPark::Deliver(deliver) => Some(match deliver {
                 // A non-await effect resolved scheduler-side while the fiber
                 // parked one slot: resume with its outcome.
                 FiberDeliver::EffectDone => Resume::EffectDone,
+                FiberDeliver::EffectUnroutable => Resume::EffectUnroutable,
                 FiberDeliver::EffectNoProcess => Resume::EffectNoProcess,
                 FiberDeliver::Demonitored(active) => Resume::Demonitored(active),
                 FiberDeliver::TimerAccess(remaining) => Resume::TimerAccess(remaining),
@@ -5213,6 +5272,14 @@ impl Scheduler {
                     proc.set_fiber_park(FiberPark::Deliver(FiberDeliver::EffectDone));
                 }
             }
+            Desire::ResolveSend { module, name, msg } => {
+                self.start_fiber_resolver(
+                    pid,
+                    module,
+                    name,
+                    crate::io::FiberResolvedOperation::Send { msg },
+                );
+            }
             Desire::Link { target } => {
                 let outcome = if self.table.link(pid, &target) {
                     FiberDeliver::EffectDone
@@ -5277,12 +5344,54 @@ impl Scheduler {
                 req,
                 deadline_ms,
             } => self.apply_fiber_gen_call(pid, server, req, deadline_ms),
+            Desire::ResolveGenCall {
+                module,
+                name,
+                req,
+                deadline_ms,
+            } => {
+                self.start_fiber_resolver(
+                    pid,
+                    module,
+                    name,
+                    crate::io::FiberResolvedOperation::Call { req, deadline_ms },
+                );
+            }
             Desire::MultiCall {
                 servers,
                 req,
                 deadline_ms,
             } => self.apply_fiber_multi_call(pid, servers, req, deadline_ms),
         }
+    }
+
+    /// Run a `global` or `via` destination's `whereis_name/1` callback in a
+    /// transient BEAM process. The fiber's trap becomes event-idle until the
+    /// apply-result route continues the retained send or call.
+    fn start_fiber_resolver(
+        &mut self,
+        fiber: &ErlPid,
+        module: erly_symbols::Atom,
+        name: dreamvm_term::OffHeapTerm,
+        operation: crate::io::FiberResolvedOperation,
+    ) {
+        if let Some(process) = self.table.get_mut(fiber) {
+            process.set_fiber_park(FiberPark::ResolverPending);
+        } else {
+            return;
+        }
+        let argument = name.as_term().clone();
+        self.spawn_apply_trampoline(
+            module,
+            erly_symbols::Atom::known("whereis_name"),
+            vec![argument],
+            crate::io::ApplyResultRoute::FiberResolver(Box::new(
+                crate::io::FiberResolverPayload {
+                    fiber: fiber.clone(),
+                    operation,
+                },
+            )),
+        );
     }
 
     /// Emit the ordinary sender-side `erlang:trace/3` event for a send that

@@ -12,7 +12,7 @@
 use std::cell::RefCell;
 
 use dreamvm_term::{OffHeapTerm, Pid, Ref, Term};
-use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
+use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
 
 /// The result the scheduler provides when resuming a parked fiber operation.
 #[derive(Debug)]
@@ -32,6 +32,9 @@ pub enum Resume {
     /// payload). The effect took place scheduler-side while the fiber was
     /// parked.
     EffectDone,
+    /// A destination needed BEAM resolution, but this runtime has no BEAM
+    /// engine or the resolver did not return a pid.
+    EffectUnroutable,
     /// A lifecycle target did not exist when the effect was applied.
     EffectNoProcess,
     /// A demonitor completed; `true` means the monitor was active.
@@ -116,6 +119,18 @@ pub enum Desire {
         /// The already-encoded message term.
         msg: Term,
     },
+    /// Resolve `module:whereis_name(name)` inside BEAM, then send `msg` to the
+    /// returned pid. The scheduler parks the fiber until the callback runner
+    /// exits and resumes it with [`Resume::EffectDone`] or
+    /// [`Resume::EffectUnroutable`].
+    ResolveSend {
+        /// `global` or the module from a `{via, Module, Name}` destination.
+        module: Atom,
+        /// The owned name passed to `whereis_name/1`.
+        name: OffHeapTerm,
+        /// The already-encoded message retained while the callback runs.
+        msg: OffHeapTerm,
+    },
     /// Establish a bidirectional link to a local pid.
     Link {
         /// The local peer pid.
@@ -172,6 +187,19 @@ pub enum Desire {
         /// The already-encoded request term (the `Req` of the envelope).
         req: Term,
         /// Relative reply timeout in monotonic ms, or `None` for `infinity`.
+        deadline_ms: Option<u64>,
+    },
+    /// Resolve `module:whereis_name(name)` inside BEAM, then start the ordinary
+    /// monitored gen_call against the returned pid.
+    ResolveGenCall {
+        /// `global` or the module from a `{via, Module, Name}` destination.
+        module: Atom,
+        /// The owned name passed to `whereis_name/1`.
+        name: OffHeapTerm,
+        /// The already-encoded request retained while the callback runs.
+        req: OffHeapTerm,
+        /// Relative reply timeout. It begins after destination resolution,
+        /// matching the existing fiber call contract.
         deadline_ms: Option<u64>,
     },
     /// `multi_call`: scatter the same `req` to every server (each its own

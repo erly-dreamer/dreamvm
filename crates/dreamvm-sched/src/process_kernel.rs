@@ -767,6 +767,11 @@ impl ProcessKernel {
                             fiber.resume = Resume::EffectDone;
                             NativeFiberPark::Ready
                         }
+                        Desire::ResolveSend { .. } => {
+                            let fiber = self.fibers.get_mut(&pid).expect("pending fiber exists");
+                            fiber.resume = Resume::EffectUnroutable;
+                            NativeFiberPark::Ready
+                        }
                         Desire::Link { target } => {
                             let resume = if self.table.link(&pid, &target) {
                                 Resume::EffectDone
@@ -843,6 +848,11 @@ impl ProcessKernel {
                             req,
                             deadline_ms,
                         } => self.start_fiber_gen_call(&pid, server, req, deadline_ms),
+                        Desire::ResolveGenCall { .. } => {
+                            let fiber = self.fibers.get_mut(&pid).expect("pending fiber exists");
+                            fiber.resume = Resume::CallUnroutable;
+                            NativeFiberPark::Ready
+                        }
                         Desire::MultiCall {
                             servers,
                             req,

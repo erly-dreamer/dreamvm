@@ -409,6 +409,10 @@ pub enum ApplyResultRoute {
         /// The one-shot sender the native caller awaits.
         reply: tokio::sync::oneshot::Sender<erly_etf::Term>,
     },
+    /// Fiber `global` / `via` destination resolution. The transient applier
+    /// runs the registry's `whereis_name/1`; this payload retains the original
+    /// operation until its pid result is available.
+    FiberResolver(Box<FiberResolverPayload>),
     /// Custom `erl_tracer` module `enabled/3` stage: this route is the outcome
     /// of a `Module:enabled(Tag, State, Tracee)` transient applier. When it
     /// returns the atom `trace`, the scheduler spawns the follow-on
@@ -429,6 +433,30 @@ pub enum ApplyResultRoute {
         /// The channel-alias ref the reply routes through AND the eval was keyed
         /// by (`{Ref, Outcome}`'s `Ref`, and the `eval_runners` key).
         alias: ErlRef,
+    },
+}
+
+/// A fiber operation waiting for a BEAM destination resolver callback.
+pub struct FiberResolverPayload {
+    /// The fiber whose trap must be resumed.
+    pub fiber: ErlPid,
+    /// The send or call to continue after resolution.
+    pub operation: FiberResolvedOperation,
+}
+
+/// Continuation carried across a fiber's `whereis_name/1` callback.
+pub enum FiberResolvedOperation {
+    /// Route one fire-and-forget message to the resolved pid.
+    Send {
+        /// Detached message retained across callback slots.
+        msg: dreamvm_term::OffHeapTerm,
+    },
+    /// Start the existing monitored gen_call path against the resolved pid.
+    Call {
+        /// Detached request retained across callback slots.
+        req: dreamvm_term::OffHeapTerm,
+        /// Relative reply timeout, started when the resolver completes.
+        deadline_ms: Option<u64>,
     },
 }
 

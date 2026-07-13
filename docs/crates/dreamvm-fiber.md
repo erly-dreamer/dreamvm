@@ -58,12 +58,12 @@ Fiber processes also use off-heap message queues for the same ownership reason.
 - `sleep`;
 - a cached `self_pid` query;
 - fire-and-forget `send` to local or remote pids, local registered names, and
-  local or remote `{Name, Node}` destinations;
+  local or remote `{Name, Node}`, `global`, and `via` destinations;
 - local-pid `link`, `unlink`, `monitor`, and `demonitor` lifecycle effects;
 - `start_timer`, `send_after`, `read_timer`, and `cancel_timer` for local
   one-shot timers;
 - typed `call` to local or remote pids, local names, and local or remote
-  `{Name, Node}` destinations;
+  `{Name, Node}`, `global`, and `via` destinations;
 - typed local `multi_call`;
 - `pg_monitor`, including typed membership updates through `Delivery`.
 
@@ -77,9 +77,12 @@ the owned BEAM reason; a deadline returns `CallError::Timeout`. A native-only
 runtime returns `CallError::Unroutable` for remote destinations because it has
 no distribution driver.
 
-`global` and `via` remain unavailable because their documented resolver
-callbacks must execute inside BEAM. They should use that callback contract when
-fibers gain a callback-to-BEAM effect, rather than adding a Rust-only resolver.
+`global` and `via` run their documented `whereis_name/1` callbacks in a
+transient BEAM process. The fiber stays parked while the callback runs, then
+continues the ordinary send or monitored gen_call path against the returned
+pid. A native-only runtime reports those destinations as unroutable because it
+has no BEAM engine.
+
 When send tracing is enabled for the fiber pid, `send` emits the ordinary
 sender-side `erlang:trace/3` event before delivery.
 

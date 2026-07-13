@@ -201,11 +201,9 @@ Current quality-of-life candidates:
   `docs/design/native-process-capability-boundary.md`.
 - **Runtime boundary follow-ups.** Keep the maintainer detail in
   `docs/rust-interop/known-issues.md`; this queue owns the implementation work:
-  run daemon boot on the scheduler's final thread; implement callback-to-BEAM
-  calls and the resumed in-scheduler specialist; and route `global`/`via`
-  through canonical BEAM callbacks. Complete the remaining process-home eval,
-  lifecycle, and timer effects without exposing scheduler-owned state to host
-  tasks.
+  run daemon boot on the scheduler's final thread, and complete the remaining
+  process-home eval and lifecycle effects without exposing scheduler-owned
+  state to host tasks.
 - **Reusable distribution composition.** Move node identity, EPMD and listener
   setup, distribution polling and queue drains, reconnects, and shutdown behind
   host-runtime before adding named distributed `DreamConfig` or an in-process
