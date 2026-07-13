@@ -259,7 +259,10 @@ fn pipe_eof_waits_for_child_only_when_exit_status_is_requested() {
          \x20\x20\x20\x20receive\n\
          \x20\x20\x20\x20\x20\x20\x20\x20{P, {exit_status, S}} -> collect_status(P, [{exit_status, S} | Acc], N - 1);\n\
          \x20\x20\x20\x20\x20\x20\x20\x20{P, eof} -> collect_status(P, [eof | Acc], N - 1)\n\
-         \x20\x20\x20\x20after 1500 -> lists:reverse(Acc)\n\
+         %% The child sleeps for two seconds. The first 500 ms receive above
+         %% proves no completion is reported while it is alive; allow enough
+         %% time here to observe and order both completion messages.
+         \x20\x20\x20\x20after 3000 -> lists:reverse(Acc)\n\
          \x20\x20\x20\x20end.\n",
     );
 }
