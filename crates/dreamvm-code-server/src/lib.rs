@@ -83,6 +83,7 @@ pub mod ez_archive;
 pub mod nif_interception;
 pub mod purger;
 pub mod registry;
+pub mod runtime_bundle;
 
 pub use application_bundle::{
     APPLICATION_FILE_MODE, APPLICATION_INDEX_HEADER, ApplicationBundle, ApplicationBundleError,
@@ -104,4 +105,7 @@ pub use purger::{OnLoadResult, PurgerState};
 pub use registry::{
     CodeServer, CodeServerError, EnsureLoaded, LoadResult, LoadedFilename, ModuleEntry,
     ModuleGeneration, ModuleSnapshot, RollbackResult, kill_pids_in_old,
+};
+pub use runtime_bundle::{
+    RuntimeBundle, RuntimeBundleError, RuntimeProfile, RuntimeProfileParseError,
 };

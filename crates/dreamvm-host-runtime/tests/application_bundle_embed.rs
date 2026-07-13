@@ -3,7 +3,9 @@
 use std::io::{Cursor, Write};
 
 use dreamvm_code_server::{APPLICATION_FILE_MODE, APPLICATION_INDEX_HEADER};
-use dreamvm_host_runtime::{ApplicationBundle, Dream, DreamConfig, EmbeddedApplication};
+use dreamvm_host_runtime::{
+    ApplicationBundle, Dream, DreamConfig, EmbeddedApplication, RuntimeBundle,
+};
 use sha2::{Digest, Sha256};
 
 fn sha256(bytes: &[u8]) -> String {
@@ -53,11 +55,21 @@ fn bundle() -> ApplicationBundle {
 
 #[test]
 fn dream_config_loads_a_module_from_an_immutable_bundle() {
-    let dream = Dream::start(DreamConfig::new().application_bundle(bundle())).unwrap();
+    let dream =
+        Dream::start(DreamConfig::new().runtime_bundle(RuntimeBundle::otp(empty_zip(), bundle())))
+            .unwrap();
     let result: i64 = dream
         .node()
         .eval_blocking("factorial", "fact", &[5_i64])
         .unwrap();
     assert_eq!(result, 120);
     dream.stop();
+}
+
+fn empty_zip() -> Vec<u8> {
+    let mut archive = Vec::new();
+    zip::ZipWriter::new(Cursor::new(&mut archive))
+        .finish()
+        .unwrap();
+    archive
 }

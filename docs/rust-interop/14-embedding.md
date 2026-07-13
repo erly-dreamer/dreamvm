@@ -66,13 +66,16 @@ fn config() -> Result<DreamConfig, ApplicationBundleError> {
         "1.2.3",
         include_bytes!("application.zip").as_slice(),
     )?;
-    let bundle = ApplicationBundle::new([application])?;
-    Ok(DreamConfig::new().application_bundle(bundle))
+    let applications = ApplicationBundle::new([application])?;
+    let bundle = RuntimeBundle::otp(include_bytes!("otp.zip").as_slice(), applications);
+    Ok(DreamConfig::new().runtime_bundle(bundle))
 }
 ```
 
-The archive is validated before installation and belongs to that VM
-configuration; there is no process-global application-bundle registry.
+`RuntimeBundle::minimal(applications)`, `RuntimeBundle::otp(...)`, and
+`RuntimeBundle::elixir(...)` are the same immutable profile handles consumed by
+generated CLI executables. Runtime archives and application payloads belong to
+that VM configuration; there is no process-global profile or bundle registry.
 
 Adding a code path makes modules loadable; it does not boot the OTP application
 controller or start applications. Features that depend on a normal application
@@ -148,8 +151,8 @@ remaining work.
 - Embedded operation is currently single-node; distribution is not configured
   through `DreamConfig` yet.
 - One VM per host process.
-- BEAM code must come from external OTP/Elixir library directories or a
-  validated application bundle.
+- BEAM code must come from external OTP/Elixir library directories or the
+  explicit immutable runtime bundle.
 - Adding libraries does not start OTP or Elixir applications.
 - Shutdown drains registered application masters; detached processes remain the
   host application's responsibility.

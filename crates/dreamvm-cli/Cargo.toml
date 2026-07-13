@@ -194,7 +194,7 @@ embedded-otp = []
 # `elixir`/`iex`/`mix` on PATH); served under a virtual root distinct from OTP's.
 # Build with `--no-default-features` (or without this feature) to drop the
 # build-time Elixir dependency; such a build runs Elixir only with a disk install.
-embedded-elixir = []
+embedded-elixir = ["embedded-otp"]
 # Bundle the unpublished DREAM + erly Cargo sources required by `dreamvm build`.
 # Distribution builds keep this enabled. A custom minimal CLI may disable it,
 # in which case the build subcommand fails with an actionable error.

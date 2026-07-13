@@ -23,6 +23,9 @@ The common path is a build manifest plus `dreamvm build`:
 
 ```toml
 # dream.build.toml -- the BUILD-time manifest (NOT runtime config)
+[runtime]
+profile = "elixir" # minimal | otp | elixir
+
 [native]
 crates = [
   { name = "ex_tokenize_native", version = "1.3.0" },
@@ -39,6 +42,16 @@ path = "_build/prod/lib/my_app"
 
 Local paths are resolved relative to `dream.build.toml`, not the generated
 Cargo project's temporary directory.
+
+`[runtime].profile` selects the linked runtime contents. `minimal` links no OTP
+or Elixir archive but may carry a self-contained application; `otp` links the
+pinned OTP archive and may carry the application; `elixir` links the same OTP
+archive plus the pinned Elixir archive. Omitting `[runtime]` defaults to `elixir` to preserve
+the pre-profile build workflow. Generated Cargo features are exact: none of the
+three profiles link `embedded-source`, `minimal` names neither runtime archive
+feature, and `otp` does not name `embedded-elixir`.
+Pure Rust is `minimal` with no `[application]`. A custom BEAM payload that does
+not need OTP or Elixir is `minimal` with `[application]`.
 
 When `[application]` is present, its name and literal version must match
 `ebin/<name>.app`. The builder packages `ebin/` and optional `priv/` into a
@@ -63,9 +76,9 @@ package normally, with the generator patching that facade to the bundled source
 until publication; (3) runs `cargo build --release`, emitting the
 binary as `dreamvm` beside the manifest and committing the resolved lockfile as
 `dream.build.lock`; (4) stamps
-`dreamvm:build_info/0` with manifest + lockfile hashes and, when present, the
-canonical application archive hash, so a running node records the inputs used
-to assemble that node and payload changes remain distinguishable. The generator shells out
+`dreamvm:build_info/0` with the runtime profile, manifest + lockfile hashes and,
+when present, the canonical application archive hash, so a running node records
+the inputs used to assemble that node and payload changes remain distinguishable. The generator shells out
 to Cargo rather than embedding it, and the produced binary is
 runtime-only. Generated binaries omit the source bundle, so their build
 subcommand reports that a distribution build is required instead of recursively
@@ -97,8 +110,8 @@ is boot-consumed VM configuration with a strict unknown-field-rejecting
 parser. Keeping build inputs separate preserves strict validation for both
 files:
 
-- **`dream.build.toml`** -- the `[native]` crate list, optional single
-  `[application]` payload, and prebuilt flavor config. Consumed by
+- **`dream.build.toml`** -- the explicit `[runtime]` profile, `[native]` crate
+  list, and optional single `[application]` payload. Consumed by
   `dreamvm build` only.
 - **Runtime `dream.toml`** gains one small, genuinely-runtime block:
   `[native] verified_against` -- the boot-time two-sided version

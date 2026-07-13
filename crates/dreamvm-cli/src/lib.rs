@@ -48,7 +48,9 @@ use std::process::ExitCode;
 // Build-info stamping, re-exported so a `dreamvm build`-generated bin crate
 // depends only on `dreamvm-cli` (not `dreamvm-resources` directly) to record
 // its provenance before `run()`. See `build_cmd` + `docs/rust-interop/07`.
-pub use dreamvm_code_server::{ApplicationBundle, EmbeddedApplication};
+pub use dreamvm_code_server::{
+    ApplicationBundle, EmbeddedApplication, RuntimeBundle, RuntimeBundleError, RuntimeProfile,
+};
 pub use dreamvm_resources::{BuildInfo, NativeCrate};
 
 /// Stamp the build provenance for `dreamvm:build_info/0`.
@@ -229,7 +231,7 @@ fn escript_erl_flags(user_args: Vec<String>) -> Vec<String> {
     flags
 }
 
-fn run_as_escript(user_args: Vec<String>, bundle: ApplicationBundle) -> ExitCode {
+fn run_as_escript(user_args: Vec<String>, bundle: RuntimeBundle) -> ExitCode {
     if split_escript_args(&user_args).is_none() {
         eprintln!("escript: Missing filename\n");
         return ExitCode::FAILURE;
@@ -349,8 +351,13 @@ fn parse_shebang_args(script_path: &std::path::Path) -> Vec<String> {
 /// kernel (including `application_controller`) the same way `start.boot` does,
 /// without `.erlang` evaluation (which Elixir does not want anyway). The
 /// named-boot resolver (CB-0) maps the bare name to `$ROOT/bin/no_dot_erlang.boot`.
+#[cfg(test)]
 fn elixir_erl_flags(user_args: Vec<String>) -> Vec<String> {
-    assemble_elixir_launcher(user_args)
+    assemble_elixir_launcher(user_args, true)
+}
+
+fn elixir_erl_flags_for_bundle(user_args: Vec<String>, bundle: &RuntimeBundle) -> Vec<String> {
+    assemble_elixir_launcher(user_args, bundle.has_elixir())
 }
 
 /// CB-3: assemble the `erl_flags` vector for an `elixirc` invocation -- the
@@ -369,10 +376,17 @@ fn elixir_erl_flags(user_args: Vec<String>) -> Vec<String> {
 /// So this is `elixir_erl_flags` with `+elixirc` prepended to the user args
 /// (`+elixirc` lands after `-extra` as a plain arg the `:elixir` CLI reads; the
 /// flag parser already classifies it C=1, mode word, copied).
+#[cfg(test)]
 fn elixirc_erl_flags(user_args: Vec<String>) -> Vec<String> {
     let mut args = vec!["+elixirc".to_string()];
     args.extend(user_args);
-    assemble_elixir_launcher(args)
+    assemble_elixir_launcher(args, true)
+}
+
+fn elixirc_erl_flags_for_bundle(user_args: Vec<String>, bundle: &RuntimeBundle) -> Vec<String> {
+    let mut args = vec!["+elixirc".to_string()];
+    args.extend(user_args);
+    assemble_elixir_launcher(args, bundle.has_elixir())
 }
 
 /// CB-3: assemble the `erl_flags` vector for an `iex` invocation -- the
@@ -398,6 +412,7 @@ fn elixirc_erl_flags(user_args: Vec<String>) -> Vec<String> {
 /// Like `elixir_erl_flags`, `-boot no_dot_erlang` is injected so the
 /// `application_controller` is up before `application:ensure_all_started(elixir)`
 /// runs (see `elixir_erl_flags` for the rationale).
+#[cfg(test)]
 fn iex_erl_flags(user_args: Vec<String>) -> Vec<String> {
     // `bin/iex` is literally `elixir --no-halt --erl "-user elixir" +iex "$@"`.
     // Expressing it as that exact launcher argv lets the shared parser do the
@@ -411,7 +426,18 @@ fn iex_erl_flags(user_args: Vec<String>) -> Vec<String> {
         "+iex".to_string(),
     ];
     args.extend(user_args);
-    assemble_elixir_launcher(args)
+    assemble_elixir_launcher(args, true)
+}
+
+fn iex_erl_flags_for_bundle(user_args: Vec<String>, bundle: &RuntimeBundle) -> Vec<String> {
+    let mut args = vec![
+        "--no-halt".to_string(),
+        "--erl".to_string(),
+        "-user elixir".to_string(),
+        "+iex".to_string(),
+    ];
+    args.extend(user_args);
+    assemble_elixir_launcher(args, bundle.has_elixir())
 }
 
 /// Assemble the `erl_flags` vector for a `mix` invocation.
@@ -434,6 +460,7 @@ fn iex_erl_flags(user_args: Vec<String>) -> Vec<String> {
 /// source file, and fails in `Code.require_file/2` with invalid UTF-8. Direct
 /// dispatch is also what the real `bin/mix` script ultimately does, without a
 /// recursive path lookup.
+#[cfg(test)]
 fn mix_erl_flags(user_args: Vec<String>) -> Vec<String> {
     let mut args = vec![
         "-e".to_string(),
@@ -441,7 +468,17 @@ fn mix_erl_flags(user_args: Vec<String>) -> Vec<String> {
         "--".to_string(),
     ];
     args.extend(user_args);
-    assemble_elixir_launcher(args)
+    assemble_elixir_launcher(args, true)
+}
+
+fn mix_erl_flags_for_bundle(user_args: Vec<String>, bundle: &RuntimeBundle) -> Vec<String> {
+    let mut args = vec![
+        "-e".to_string(),
+        "Mix.CLI.main()".to_string(),
+        "--".to_string(),
+    ];
+    args.extend(user_args);
+    assemble_elixir_launcher(args, bundle.has_elixir())
 }
 
 /// The two argument buckets the `bin/elixir` shell launcher's parse loop
@@ -649,7 +686,7 @@ fn push_erl_set(
 ///   default, matching OTP (which never adds its own `-boot` either).
 /// - in `iex` MODE (`+iex` seen), `-s elixir start_cli` is omitted; IEx is driven
 ///   by the `-user elixir` pair (which arrives via `--erl "-user elixir"`).
-fn assemble_elixir_launcher(user_args: Vec<String>) -> Vec<String> {
+fn assemble_elixir_launcher(user_args: Vec<String>, has_embedded_elixir: bool) -> Vec<String> {
     let parsed = parse_elixir_launcher_args(user_args);
     let user_supplied_boot = parsed.erl_pre.iter().any(|f| f == "-boot");
 
@@ -658,7 +695,7 @@ fn assemble_elixir_launcher(user_args: Vec<String>) -> Vec<String> {
         flags.push("-boot".to_string());
         flags.push("no_dot_erlang".to_string());
     }
-    flags.extend(elixir_root_flags());
+    flags.extend(elixir_root_flags(has_embedded_elixir));
     // `bin/elixir` splices `$ELIXIR_ERL_OPTIONS` into the erl args right after the
     // `-pa <ebin>` prefix and BEFORE `-s elixir start_cli` (the arg-derived dist
     // flags in `erl_pre` land AFTER `start_cli`). Verified against the launcher's
@@ -691,7 +728,7 @@ fn elixir_erl_options_env() -> Vec<String> {
 /// Shared `-elixir_root <ROOT>/lib -pa <ROOT>/lib/elixir/ebin` prefix for the
 /// `elixir`/`iex` launchers. Returns an empty vector (no `-elixir_root`/`-pa`)
 /// when no Elixir install can be discovered; the resolver emits the diagnostic.
-fn elixir_root_flags() -> Vec<String> {
+fn elixir_root_flags(has_embedded_elixir: bool) -> Vec<String> {
     if let Some(root) = discover_elixir_root() {
         let lib = elixir_root_lib(&root);
         return elixir_root_flag_pair(&lib);
@@ -705,7 +742,7 @@ fn elixir_root_flags() -> Vec<String> {
     // (registered on the code path in `daemon_cmd::configure_code_path`). The
     // embedded root uses no `bin/..` shim: archive entries are keyed `lib/...`,
     // which `Path::strip_prefix` matches only against a clean `<root>/lib`.
-    if crate::embedded_elixir::embedded_elixir().is_some() {
+    if has_embedded_elixir {
         let lib = Path::new(dreamvm_code_server::EMBEDDED_ELIXIR_ROOT).join("lib");
         return elixir_root_flag_pair(&lib);
     }
@@ -1413,15 +1450,37 @@ enum InspectWhat {
 /// and a `dreamvm_cli::register_build_info` stamp (E1 assembly,
 /// `docs/rust-interop/07-assembly.md`).
 pub fn run() -> ExitCode {
-    run_with_bundle(ApplicationBundle::empty())
+    let profile = if cfg!(feature = "embedded-elixir") {
+        RuntimeProfile::Elixir
+    } else if cfg!(feature = "embedded-otp") {
+        RuntimeProfile::Otp
+    } else {
+        RuntimeProfile::Minimal
+    };
+    let bundle = compiled_runtime_bundle(profile, ApplicationBundle::empty())
+        .expect("compiled runtime features must match their selected profile");
+    run_with_bundle(bundle)
 }
 
-/// Run the command-line application with an immutable application payload.
+/// Bind a profile to the runtime archives compiled into this executable.
+pub fn compiled_runtime_bundle(
+    profile: RuntimeProfile,
+    applications: ApplicationBundle,
+) -> Result<RuntimeBundle, RuntimeBundleError> {
+    RuntimeBundle::from_archives(
+        profile,
+        crate::embedded_otp::embedded_otp(),
+        crate::embedded_elixir::embedded_elixir(),
+        applications,
+    )
+}
+
+/// Run the command-line application with an immutable runtime payload.
 ///
 /// Generated `dreamvm build` executables pass their bundle here by value. The
 /// bundle is installed only into VMs created by this invocation; no
 /// process-global bundle registry is used.
-pub fn run_with_bundle(bundle: ApplicationBundle) -> ExitCode {
+pub fn run_with_bundle(bundle: RuntimeBundle) -> ExitCode {
     // HOP 11 serving-flip repro instrument: arm the per-ref alias-reply timeline
     // capture if `DREAM_ALIAS_TRACE` is set (a sink path, or any non-path value
     // for stderr). Zero-cost when the env var is absent -- the gate stays a
@@ -1537,7 +1596,7 @@ pub fn run_with_bundle(bundle: ApplicationBundle) -> ExitCode {
         let user_args: Vec<String> = std::env::args().skip(1).collect();
         return daemon_cmd::run_as_erl_tool_with_bundle(
             "elixir",
-            elixir_erl_flags(user_args),
+            elixir_erl_flags_for_bundle(user_args, &bundle),
             bundle.clone(),
         );
     }
@@ -1550,7 +1609,7 @@ pub fn run_with_bundle(bundle: ApplicationBundle) -> ExitCode {
         let user_args: Vec<String> = std::env::args().skip(1).collect();
         return daemon_cmd::run_as_erl_tool_with_bundle(
             "elixirc",
-            elixirc_erl_flags(user_args),
+            elixirc_erl_flags_for_bundle(user_args, &bundle),
             bundle.clone(),
         );
     }
@@ -1563,7 +1622,7 @@ pub fn run_with_bundle(bundle: ApplicationBundle) -> ExitCode {
         let user_args: Vec<String> = std::env::args().skip(1).collect();
         return daemon_cmd::run_as_erl_tool_with_bundle(
             "iex",
-            iex_erl_flags(user_args),
+            iex_erl_flags_for_bundle(user_args, &bundle),
             bundle.clone(),
         );
     }
@@ -1576,7 +1635,7 @@ pub fn run_with_bundle(bundle: ApplicationBundle) -> ExitCode {
         let user_args: Vec<String> = std::env::args().skip(1).collect();
         return daemon_cmd::run_as_erl_tool_with_bundle(
             "mix",
-            mix_erl_flags(user_args),
+            mix_erl_flags_for_bundle(user_args, &bundle),
             bundle.clone(),
         );
     }
@@ -1727,20 +1786,24 @@ pub fn run_with_bundle(bundle: ApplicationBundle) -> ExitCode {
         }
         Command::Elixir { args } => daemon_cmd::run_as_erl_tool_with_bundle(
             "elixir",
-            elixir_erl_flags(args),
+            elixir_erl_flags_for_bundle(args, &bundle),
             bundle.clone(),
         ),
         Command::Elixirc { args } => daemon_cmd::run_as_erl_tool_with_bundle(
             "elixirc",
-            elixirc_erl_flags(args),
+            elixirc_erl_flags_for_bundle(args, &bundle),
             bundle.clone(),
         ),
-        Command::Iex { args } => {
-            daemon_cmd::run_as_erl_tool_with_bundle("iex", iex_erl_flags(args), bundle.clone())
-        }
-        Command::Mix { args } => {
-            daemon_cmd::run_as_erl_tool_with_bundle("mix", mix_erl_flags(args), bundle.clone())
-        }
+        Command::Iex { args } => daemon_cmd::run_as_erl_tool_with_bundle(
+            "iex",
+            iex_erl_flags_for_bundle(args, &bundle),
+            bundle.clone(),
+        ),
+        Command::Mix { args } => daemon_cmd::run_as_erl_tool_with_bundle(
+            "mix",
+            mix_erl_flags_for_bundle(args, &bundle),
+            bundle.clone(),
+        ),
         Command::Link(args) => link_cmd::run(&args),
         Command::Build(args) => build_cmd::run(args),
         Command::Lint(args) => lint_cmd::run(args),
@@ -2055,7 +2118,7 @@ fn resolve_run_target(arg: &Path, path: &dreamvm_code_server::CodePath) -> Optio
 struct RunCodeSources {
     pa: Vec<PathBuf>,
     pz: Vec<PathBuf>,
-    bundle: ApplicationBundle,
+    bundle: RuntimeBundle,
 }
 
 fn cmd_run(
@@ -2143,7 +2206,10 @@ fn cmd_run(
 
     // Explicit user paths retain precedence. Bundled application ebins follow
     // them and precede the embedded OTP runtime appended below.
-    code_sources.bundle.install(&mut code_path);
+    code_sources
+        .bundle
+        .applications()
+        .append_code_paths(&mut code_path);
 
     // Auto-discover the OTP stdlib/kernel `ebin` dirs and append them to the
     // default code path so a pure-Erlang stdlib call (`lists:foldl/3`,
@@ -2153,7 +2219,8 @@ fn cmd_run(
     // `DREAM_OTP_ROOT` / embedded-OTP resolution rather than forking it. Native
     // higher-order BIFs (`lists:sort/2` &c.) already dispatched without a
     // `.beam`; the rest of stdlib needs its `.beam` on the path.
-    daemon_cmd::augment_run_code_path_with_otp_libs(&mut code_path);
+    daemon_cmd::augment_run_code_path_with_otp_libs(&mut code_path, &code_sources.bundle);
+    code_sources.bundle.register_archives(&mut code_path);
 
     let resolved = match resolve_run_target(&beam_file, &code_path) {
         Some(p) => p,
@@ -2221,7 +2288,11 @@ fn cmd_run(
             // trailing `~n`, so it is written raw. If io_lib is unavailable (no
             // embedded OTP) or the format call fails, fall back to the flat
             // single-line `Display` -- the prior behaviour.
-            match result_format::pretty_format_result(&mut vm, &result) {
+            match result_format::pretty_format_result(
+                &mut vm,
+                &result,
+                code_sources.bundle.otp_archive(),
+            ) {
                 Some(rendered) => print!("{rendered}"),
                 None => println!("{result}"),
             }
@@ -3177,6 +3248,21 @@ mod unit_tests {
         assert_eq!(flags[0], "-noshell");
         assert_eq!(flags[1], "-boot");
         assert_eq!(flags[2], "no_dot_erlang");
+    }
+
+    #[test]
+    fn explicit_minimal_bundle_never_emits_the_compiled_elixir_root() {
+        assert!(crate::embedded_elixir::embedded_elixir().is_some());
+        let flags = elixir_erl_flags_for_bundle(
+            vec!["-e".into(), "IO.puts(:should_not_run)".into()],
+            &RuntimeBundle::minimal(ApplicationBundle::empty()),
+        );
+        assert!(
+            flags
+                .iter()
+                .all(|flag| !flag.contains(dreamvm_code_server::EMBEDDED_ELIXIR_ROOT)),
+            "minimal launcher leaked the compiled Elixir archive: {flags:?}"
+        );
     }
 
     #[test]

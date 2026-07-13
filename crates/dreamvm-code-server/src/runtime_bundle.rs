@@ -1,0 +1,311 @@
+//! Immutable runtime content selected for one DREAM VM.
+
+use std::borrow::Cow;
+use std::fmt;
+use std::str::FromStr;
+
+use crate::{
+    ApplicationBundle, CodePath, EMBEDDED_ELIXIR_ROOT, EMBEDDED_OTP_ROOT, EmbeddedArchive,
+};
+
+/// The runtime contents linked into one assembled VM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RuntimeProfile {
+    /// No bundled OTP or Elixir. May carry a self-contained BEAM application.
+    Minimal,
+    /// The selected OTP runtime and optional assembled BEAM application.
+    Otp,
+    /// The selected OTP and Elixir runtimes and optional assembled application.
+    Elixir,
+}
+
+impl RuntimeProfile {
+    /// The stable manifest and provenance spelling.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Minimal => "minimal",
+            Self::Otp => "otp",
+            Self::Elixir => "elixir",
+        }
+    }
+}
+
+impl fmt::Display for RuntimeProfile {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// An unsupported runtime-profile spelling.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("unknown runtime profile {0:?}; expected minimal, otp, or elixir")]
+pub struct RuntimeProfileParseError(String);
+
+impl FromStr for RuntimeProfile {
+    type Err = RuntimeProfileParseError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "minimal" => Ok(Self::Minimal),
+            "otp" => Ok(Self::Otp),
+            "elixir" => Ok(Self::Elixir),
+            other => Err(RuntimeProfileParseError(other.to_owned())),
+        }
+    }
+}
+
+/// Runtime bytes that do not match their declared profile.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RuntimeBundleError {
+    /// The OTP archive is missing or rooted somewhere other than the fixed OTP root.
+    #[error("the {profile} profile requires an OTP archive rooted at {EMBEDDED_OTP_ROOT}")]
+    MissingOtp {
+        /// Profile whose runtime contents require OTP.
+        profile: RuntimeProfile,
+    },
+    /// The Elixir archive is missing or rooted somewhere other than the fixed Elixir root.
+    #[error("the elixir profile requires an Elixir archive rooted at {EMBEDDED_ELIXIR_ROOT}")]
+    MissingElixir,
+    /// The executable supplied OTP bytes to a profile that excludes them.
+    #[error("the {profile} profile must not carry an OTP archive")]
+    UnexpectedOtp {
+        /// Profile that excludes OTP.
+        profile: RuntimeProfile,
+    },
+    /// The executable supplied Elixir bytes to a profile that excludes them.
+    #[error("the {profile} profile must not carry an Elixir archive")]
+    UnexpectedElixir {
+        /// Profile that excludes Elixir.
+        profile: RuntimeProfile,
+    },
+}
+
+/// An immutable, per-VM runtime bundle.
+///
+/// Clones share archive bytes, but no selection or code-path state is global.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeBundle {
+    profile: RuntimeProfile,
+    otp: Option<EmbeddedArchive>,
+    elixir: Option<EmbeddedArchive>,
+    applications: ApplicationBundle,
+}
+
+impl RuntimeBundle {
+    /// A runtime with application payloads but no bundled OTP or Elixir.
+    pub fn minimal(applications: ApplicationBundle) -> Self {
+        Self {
+            profile: RuntimeProfile::Minimal,
+            otp: None,
+            elixir: None,
+            applications,
+        }
+    }
+
+    /// An OTP runtime and optional assembled application payloads.
+    pub fn otp(otp_zip: impl Into<Cow<'static, [u8]>>, applications: ApplicationBundle) -> Self {
+        Self {
+            profile: RuntimeProfile::Otp,
+            otp: Some(EmbeddedArchive::from_zip_bytes(otp_zip, EMBEDDED_OTP_ROOT)),
+            elixir: None,
+            applications,
+        }
+    }
+
+    /// An Elixir runtime: OTP, Elixir, and optional assembled application payloads.
+    pub fn elixir(
+        otp_zip: impl Into<Cow<'static, [u8]>>,
+        elixir_zip: impl Into<Cow<'static, [u8]>>,
+        applications: ApplicationBundle,
+    ) -> Self {
+        Self {
+            profile: RuntimeProfile::Elixir,
+            otp: Some(EmbeddedArchive::from_zip_bytes(otp_zip, EMBEDDED_OTP_ROOT)),
+            elixir: Some(EmbeddedArchive::from_zip_bytes(
+                elixir_zip,
+                EMBEDDED_ELIXIR_ROOT,
+            )),
+            applications,
+        }
+    }
+
+    /// Validate a bundle assembled from archive handles.
+    pub fn from_archives(
+        profile: RuntimeProfile,
+        otp: Option<EmbeddedArchive>,
+        elixir: Option<EmbeddedArchive>,
+        applications: ApplicationBundle,
+    ) -> Result<Self, RuntimeBundleError> {
+        match profile {
+            RuntimeProfile::Minimal => {}
+            RuntimeProfile::Otp | RuntimeProfile::Elixir
+                if otp
+                    .as_ref()
+                    .is_none_or(|archive| archive.root() != EMBEDDED_OTP_ROOT) =>
+            {
+                return Err(RuntimeBundleError::MissingOtp { profile });
+            }
+            _ => {}
+        }
+        if profile == RuntimeProfile::Minimal && otp.is_some() {
+            return Err(RuntimeBundleError::UnexpectedOtp { profile });
+        }
+        if profile != RuntimeProfile::Elixir && elixir.is_some() {
+            return Err(RuntimeBundleError::UnexpectedElixir { profile });
+        }
+        if profile == RuntimeProfile::Elixir
+            && elixir
+                .as_ref()
+                .is_none_or(|archive| archive.root() != EMBEDDED_ELIXIR_ROOT)
+        {
+            return Err(RuntimeBundleError::MissingElixir);
+        }
+        Ok(Self {
+            profile,
+            otp,
+            elixir,
+            applications,
+        })
+    }
+
+    /// The declared runtime profile.
+    pub const fn profile(&self) -> RuntimeProfile {
+        self.profile
+    }
+
+    /// Immutable assembled application payloads.
+    pub fn applications(&self) -> &ApplicationBundle {
+        &self.applications
+    }
+
+    /// Whether this VM carries OTP bytes.
+    pub const fn has_otp(&self) -> bool {
+        self.otp.is_some()
+    }
+
+    /// Whether this VM carries Elixir bytes.
+    pub const fn has_elixir(&self) -> bool {
+        self.elixir.is_some()
+    }
+
+    /// The selected OTP archive, if any.
+    pub fn otp_archive(&self) -> Option<&EmbeddedArchive> {
+        self.otp.as_ref()
+    }
+
+    /// The selected Elixir archive, if any.
+    pub fn elixir_archive(&self) -> Option<&EmbeddedArchive> {
+        self.elixir.as_ref()
+    }
+
+    /// Install all selected code paths and archive handles behind existing paths.
+    pub fn install(&self, path: &mut CodePath) {
+        self.applications.append_code_paths(path);
+        if let Some(otp) = &self.otp {
+            for ebin in otp.lib_ebin_dirs() {
+                path.add_pathz(ebin);
+            }
+        }
+        if let Some(elixir) = &self.elixir {
+            for ebin in elixir.lib_ebin_dirs() {
+                path.add_pathz(ebin);
+            }
+        }
+        self.register_archives(path);
+    }
+
+    /// Register selected immutable archives without changing path precedence.
+    pub fn register_archives(&self, path: &mut CodePath) {
+        self.applications.register_archives(path);
+        if let Some(otp) = &self.otp {
+            path.add_embedded_archive(otp.clone());
+        }
+        if let Some(elixir) = &self.elixir {
+            path.add_embedded_archive(elixir.clone());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Cursor, Write};
+
+    use super::*;
+
+    fn zip(path: &str, bytes: &[u8]) -> Vec<u8> {
+        let mut output = Vec::new();
+        {
+            let mut archive = zip::ZipWriter::new(Cursor::new(&mut output));
+            archive
+                .start_file(path, zip::write::FileOptions::default())
+                .unwrap();
+            archive.write_all(bytes).unwrap();
+            archive.finish().unwrap();
+        }
+        output
+    }
+
+    #[test]
+    fn profiles_select_only_their_declared_archives() {
+        let minimal = RuntimeBundle::minimal(ApplicationBundle::empty());
+        assert_eq!(minimal.profile(), RuntimeProfile::Minimal);
+        assert!(!minimal.has_otp());
+        assert!(!minimal.has_elixir());
+
+        let otp_zip = zip("lib/stdlib-1/ebin/lists.beam", b"OTP");
+        let elixir_zip = zip("lib/elixir-1/ebin/Elixir.Enum.beam", b"ELIXIR");
+        let otp = RuntimeBundle::otp(otp_zip.clone(), ApplicationBundle::empty());
+        assert!(otp.has_otp());
+        assert!(!otp.has_elixir());
+
+        let elixir = RuntimeBundle::elixir(otp_zip, elixir_zip, ApplicationBundle::empty());
+        assert!(elixir.has_otp());
+        assert!(elixir.has_elixir());
+    }
+
+    #[test]
+    fn installation_resolves_only_selected_archive_modules() {
+        let lists = erly_symbols::Atom::from_utf8(b"lists").unwrap();
+        let enum_module = erly_symbols::Atom::from_utf8(b"Elixir.Enum").unwrap();
+        let otp_zip = zip("lib/stdlib-1/ebin/lists.beam", b"OTP");
+        let elixir_zip = zip("lib/elixir-1/ebin/Elixir.Enum.beam", b"ELIXIR");
+
+        let mut minimal_path = CodePath::new();
+        RuntimeBundle::minimal(ApplicationBundle::empty()).install(&mut minimal_path);
+        assert!(minimal_path.read_module_bytes(&lists).is_none());
+        assert!(minimal_path.read_module_bytes(&enum_module).is_none());
+
+        let mut otp_path = CodePath::new();
+        RuntimeBundle::otp(otp_zip.clone(), ApplicationBundle::empty()).install(&mut otp_path);
+        assert_eq!(
+            otp_path.read_module_bytes(&lists).as_deref(),
+            Some(b"OTP".as_slice())
+        );
+        assert!(otp_path.read_module_bytes(&enum_module).is_none());
+
+        let mut elixir_path = CodePath::new();
+        RuntimeBundle::elixir(otp_zip, elixir_zip, ApplicationBundle::empty())
+            .install(&mut elixir_path);
+        assert_eq!(
+            elixir_path.read_module_bytes(&lists).as_deref(),
+            Some(b"OTP".as_slice())
+        );
+        assert_eq!(
+            elixir_path.read_module_bytes(&enum_module).as_deref(),
+            Some(b"ELIXIR".as_slice())
+        );
+    }
+
+    #[test]
+    fn profile_spelling_is_strict_and_stable() {
+        for (text, profile) in [
+            ("minimal", RuntimeProfile::Minimal),
+            ("otp", RuntimeProfile::Otp),
+            ("elixir", RuntimeProfile::Elixir),
+        ] {
+            assert_eq!(text.parse::<RuntimeProfile>().unwrap(), profile);
+            assert_eq!(profile.to_string(), text);
+        }
+        assert!("OTP".parse::<RuntimeProfile>().is_err());
+    }
+}

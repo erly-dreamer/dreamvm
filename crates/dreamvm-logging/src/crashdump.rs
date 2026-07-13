@@ -370,6 +370,9 @@ pub struct NativeCrateEntry {
 pub struct BuildInfoSection {
     /// Whether this binary was produced by `dreamvm build` (E1 assembly).
     pub generated: bool,
+    /// The selected generated runtime profile.
+    #[serde(default)]
+    pub runtime_profile: Option<String>,
     /// The SHA-256 of the generated Cargo manifest, if generated.
     pub manifest_sha256: Option<String>,
     /// The SHA-256 of the generated lockfile, if generated.
@@ -1053,6 +1056,7 @@ mod tests {
         let mut dump = representative_dump();
         dump.build_info = Some(BuildInfoSection {
             generated: true,
+            runtime_profile: Some("elixir".to_string()),
             manifest_sha256: Some("deadbeef".to_string()),
             lockfile_sha256: Some("cafef00d".to_string()),
             application_sha256: Some("appfeed".to_string()),

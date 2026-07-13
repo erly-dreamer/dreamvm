@@ -80,6 +80,7 @@ pub fn bif_dreamvm_resource_info_1(type_name: Term) -> Result<Term, Exception> {
 ///
 /// ```erlang
 /// #{generated => true,
+///   runtime_profile => <<"elixir">>,
 ///   manifest_sha256 => <<"...">>,
 ///   lockfile_sha256 => <<"...">>,
 ///   application_sha256 => <<"...">> | undefined,
@@ -93,7 +94,7 @@ pub fn bif_dreamvm_resource_info_1(type_name: Term) -> Result<Term, Exception> {
 /// match); pure-BEAM code never calls it.
 ///
 /// stability: experimental -- ADR 0032 records that this map's wire format
-/// (`generated` / `manifest_sha256` / `lockfile_sha256` /
+/// (`generated` / `runtime_profile` / `manifest_sha256` / `lockfile_sha256` /
 /// `application_sha256` / `natives`) was pinned
 /// by E1 as cargo/Elixir-facing precedent where the design chapter left it
 /// unpinned, and is "pre-1.0 and revisable". A format under review is not a
@@ -103,6 +104,7 @@ pub fn bif_dreamvm_build_info_0() -> Result<Term, Exception> {
     let pairs = match build_info() {
         None => vec![
             (atom("generated"), atom("false")),
+            (atom("runtime_profile"), atom("undefined")),
             (atom("manifest_sha256"), atom("undefined")),
             (atom("lockfile_sha256"), atom("undefined")),
             (atom("application_sha256"), atom("undefined")),
@@ -110,6 +112,7 @@ pub fn bif_dreamvm_build_info_0() -> Result<Term, Exception> {
         ],
         Some(info) => vec![
             (atom("generated"), atom("true")),
+            (atom("runtime_profile"), binary(&info.runtime_profile)),
             (atom("manifest_sha256"), binary(&info.manifest_sha256)),
             (atom("lockfile_sha256"), binary(&info.lockfile_sha256)),
             (

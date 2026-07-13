@@ -121,6 +121,9 @@ mod author_surface {
     type NamesApplicationBundle = ApplicationBundle;
     type NamesEmbeddedApplication = EmbeddedApplication;
     type NamesApplicationBundleError = ApplicationBundleError;
+    type NamesRuntimeBundle = RuntimeBundle;
+    type NamesRuntimeBundleError = RuntimeBundleError;
+    type NamesRuntimeProfile = RuntimeProfile;
 
     // C6: the typed BEAM-config surface (the imports' config twin).
     type NamesAppEnvError = AppEnvError;

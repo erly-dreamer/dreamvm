@@ -1,22 +1,12 @@
-//! Build a DREAM binary with native Rust crates linked into it.
+//! Assemble a self-contained DREAM executable from `dream.build.toml`.
 //!
-//! An operator who takes a third-party native crate declares it in a
-//! `dream.build.toml` manifest and runs `dreamvm build`. This generator:
-//!
-//! 1. parses the manifest (a strict `[native] crates` list);
-//! 2. refuses `panic = "abort"` (the native panic contract rides unwinding --
-//!    `05-lifecycle.md`);
-//! 3. emits a thin bin crate -- one `use <crate> as _;` link line per entry
-//!    around `dreamvm_cli::run()`, plus a `Cargo.toml` pinning
-//!    `dreamvm-cli = "=X.Y.Z"` and the entries verbatim;
-//! 4. runs `cargo generate-lockfile` and `cargo build --release`, copies the
-//!    binary to the requested output path, and commits the resolved lockfile
-//!    beside the manifest;
-//! 5. stamps `dreamvm:build_info/0` (via `register_build_info` in the generated
-//!    `main`) with the manifest + lockfile SHA-256 hashes so the running node
-//!    answers "what natives do you carry" truthfully.
-//!
-//! The command shells out to Cargo rather than embedding it.
+//! The manifest selects minimal, OTP, or Elixir runtime contents and may add
+//! one already-built BEAM application plus native Rust crates. `dreamvm build`
+//! validates those inputs, emits a small Cargo binary around the shared CLI,
+//! resolves and records its dependency lockfile, and stamps runtime profile,
+//! application, and native-crate provenance into the executable. Generated
+//! application binaries contain only their selected runtime archives; the
+//! assembly source bundle remains a build input, not runtime payload.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -40,10 +30,43 @@ const EXIT_BUILD_FAILED: u8 = 5;
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct BuildManifest {
+    /// Runtime contents selected for the generated executable.
+    pub runtime: RuntimeSection,
     /// The optional pre-built OTP application to carry in the executable.
     pub application: Option<ApplicationSection>,
     /// The `[native]` section.
     pub native: NativeSection,
+}
+
+/// Runtime selection for an assembled executable.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct RuntimeSection {
+    /// `minimal`, `otp`, or `elixir`.
+    pub profile: ManifestRuntimeProfile,
+}
+
+/// Strict manifest spelling for [`dreamvm_code_server::RuntimeProfile`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ManifestRuntimeProfile {
+    /// No bundled OTP or Elixir; may carry a self-contained application.
+    Minimal,
+    /// OTP and the optional application payload.
+    Otp,
+    /// OTP, Elixir, and the optional application payload.
+    #[default]
+    Elixir,
+}
+
+impl ManifestRuntimeProfile {
+    fn runtime_profile(self) -> dreamvm_code_server::RuntimeProfile {
+        match self {
+            Self::Minimal => dreamvm_code_server::RuntimeProfile::Minimal,
+            Self::Otp => dreamvm_code_server::RuntimeProfile::Otp,
+            Self::Elixir => dreamvm_code_server::RuntimeProfile::Elixir,
+        }
+    }
 }
 
 /// One already-built OTP application tree.
@@ -343,10 +366,15 @@ fn cli_version() -> &'static str {
 /// is deliberate: `--eject` output can be copied or checked into another
 /// repository without retaining a path to the generator's build machine.
 /// Once the crates are published this becomes a bare exact registry pin.
-fn cli_dep_line() -> String {
+fn cli_dep_line(profile: ManifestRuntimeProfile) -> String {
+    let runtime_features = match profile {
+        ManifestRuntimeProfile::Minimal => "",
+        ManifestRuntimeProfile::Otp => ", \"embedded-otp\"",
+        ManifestRuntimeProfile::Elixir => ", \"embedded-otp\", \"embedded-elixir\"",
+    };
     format!(
-        "dreamvm-cli = {{ version = \"={}\", path = \".dreamvm/source/dreamvm/crates/dreamvm-cli\", default-features = false, features = [\"unsafe-arena\", \"embedded-otp\", \"embedded-elixir\", \"unsafe-jit\", \"alloc-jemalloc\"] }}\n",
-        cli_version()
+        "dreamvm-cli = {{ version = \"={}\", path = \".dreamvm/source/dreamvm/crates/dreamvm-cli\", default-features = false, features = [\"unsafe-arena\", \"unsafe-jit\", \"alloc-jemalloc\"{runtime_features}] }}\n",
+        cli_version(),
     )
 }
 
@@ -434,7 +462,7 @@ pub fn generate_cargo_toml(
     manifest_dir: &Path,
     generated_dir: &Path,
 ) -> String {
-    let mut deps = cli_dep_line();
+    let mut deps = cli_dep_line(manifest.runtime.profile);
     for entry in &manifest.native.crates {
         deps.push_str(&format!(
             "{} = {}\n",
@@ -500,20 +528,27 @@ pub fn generate_main_rs(
         ));
     }
 
-    let run_call = match &manifest.application {
+    let applications = match &manifest.application {
         Some(application) => format!(
             r#"    let application = dreamvm_cli::EmbeddedApplication::from_zip_bytes(
         {:?},
         {:?},
         include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/.dreamvm/application.zip")),
     ).expect("generated application payload must be valid");
-    let bundle = dreamvm_cli::ApplicationBundle::new([application])
-        .expect("generated application identities must be unique");
-    dreamvm_cli::run_with_bundle(bundle)"#,
+    let applications = dreamvm_cli::ApplicationBundle::new([application])
+        .expect("generated application identities must be unique")"#,
             application.name, application.version
         ),
-        None => "    dreamvm_cli::run()".to_string(),
+        None => "    let applications = dreamvm_cli::ApplicationBundle::empty()".to_string(),
     };
+    let profile = match manifest.runtime.profile {
+        ManifestRuntimeProfile::Minimal => "Minimal",
+        ManifestRuntimeProfile::Otp => "Otp",
+        ManifestRuntimeProfile::Elixir => "Elixir",
+    };
+    let run_call = format!(
+        "{applications};\n    let bundle = dreamvm_cli::compiled_runtime_bundle(\n        dreamvm_cli::RuntimeProfile::{profile},\n        applications,\n    ).expect(\"generated runtime profile must match compiled archives\");\n    dreamvm_cli::run_with_bundle(bundle)"
+    );
     let application_sha256 = match application_sha256 {
         Some(digest) => format!("Some({digest:?}.to_string())"),
         None => "None".to_string(),
@@ -526,6 +561,7 @@ pub fn generate_main_rs(
          {uses}\n\
          fn main() -> std::process::ExitCode {{\n\
          \x20   dreamvm_cli::register_build_info(dreamvm_cli::BuildInfo {{\n\
+         \x20       runtime_profile: {runtime_profile:?}.to_string(),\n\
          \x20       manifest_sha256: {manifest_sha256:?}.to_string(),\n\
          \x20       lockfile_sha256: {lockfile_sha256:?}.to_string(),\n\
          \x20       application_sha256: {application_sha256},\n\
@@ -534,7 +570,8 @@ pub fn generate_main_rs(
          \x20       ],\n\
          \x20   }});\n\
          {run_call}\n\
-         }}\n"
+         }}\n",
+        runtime_profile = manifest.runtime.profile.runtime_profile().as_str(),
     )
 }
 
@@ -767,7 +804,7 @@ fn materialize_application_bundle(
             root.display()
         )));
     }
-    validate_application_resource(application, &root)?;
+    validate_application_resource(application, manifest.runtime.profile, &root)?;
     let bytes = pack_application(application, &root).map_err(|error| {
         BuildError::BadApplication(format!("cannot pack {}: {error}", root.display()))
     })?;
@@ -786,6 +823,7 @@ fn materialize_application_bundle(
 
 fn validate_application_resource(
     application: &ApplicationSection,
+    profile: ManifestRuntimeProfile,
     root: &Path,
 ) -> Result<(), BuildError> {
     let resource_path = root.join("ebin").join(format!("{}.app", application.name));
@@ -806,6 +844,18 @@ fn validate_application_resource(
             application.name,
             resource.name.as_str()
         )));
+    }
+    if profile == ManifestRuntimeProfile::Otp
+        && resource
+            .applications
+            .iter()
+            .chain(&resource.included_applications)
+            .any(|dependency| dependency.as_str() == "elixir")
+    {
+        return Err(BuildError::BadApplication(
+            ".app requires the elixir application, but [runtime].profile is \"otp\"; use profile = \"elixir\""
+                .to_string(),
+        ));
     }
     match resource.vsn {
         Some(erly_app_resource::Vsn::Literal(ref version)) if version == &application.version => {
@@ -1165,6 +1215,7 @@ mod tests {
     #[test]
     fn manifest_parses_both_source_shapes() {
         let m = BuildManifest::parse(SAMPLE).expect("parses");
+        assert_eq!(m.runtime.profile, ManifestRuntimeProfile::Elixir);
         assert_eq!(m.native.crates.len(), 2);
         assert_eq!(m.native.crates[0].name, "ex_tokenize_native");
         assert_eq!(m.native.crates[0].source_label(), "1.3.0");
@@ -1172,6 +1223,45 @@ mod tests {
             m.native.crates[1].source_label(),
             "git:https://example.com/acme_hsm.git#abc123"
         );
+    }
+
+    #[test]
+    fn runtime_profiles_generate_exact_archive_features() {
+        for (profile, present, absent) in [
+            ("minimal", vec![], vec!["embedded-otp", "embedded-elixir"]),
+            ("otp", vec!["embedded-otp"], vec!["embedded-elixir"]),
+            ("elixir", vec!["embedded-otp", "embedded-elixir"], vec![]),
+        ] {
+            let manifest =
+                BuildManifest::parse(&format!("[runtime]\nprofile = {profile:?}\n")).unwrap();
+            let generated = generate_cargo_toml(&manifest, Path::new("/tmp"), Path::new("/tmp"));
+            let dependency = generated
+                .lines()
+                .find(|line| line.starts_with("dreamvm-cli ="))
+                .unwrap();
+            for feature in present {
+                assert!(
+                    dependency.contains(&format!("\"{feature}\"")),
+                    "{dependency}"
+                );
+            }
+            for feature in absent {
+                assert!(
+                    !dependency.contains(&format!("\"{feature}\"")),
+                    "{dependency}"
+                );
+            }
+            assert!(!dependency.contains("embedded-source"), "{dependency}");
+        }
+    }
+
+    #[test]
+    fn minimal_profile_accepts_a_self_contained_beam_application() {
+        let manifest = BuildManifest::parse(
+            "[runtime]\nprofile = \"minimal\"\n[application]\nname = \"probe\"\nversion = \"1\"\npath = \"probe\"\n",
+        )
+        .unwrap();
+        assert!(manifest.application.is_some());
     }
 
     #[test]
@@ -1421,7 +1511,9 @@ mod tests {
             "dreamvm_cli::NativeCrate { name: \"ex_tokenize_native\".to_string(), source: \"1.3.0\".to_string() }"
         ));
         // Delegation to the shared entry point closes the generated main.
-        assert!(main.contains("dreamvm_cli::run()"));
+        assert!(main.contains("RuntimeProfile::Elixir"));
+        assert!(main.contains("dreamvm_cli::run_with_bundle(bundle)"));
+        assert!(main.contains("runtime_profile: \"elixir\".to_string()"));
     }
 
     #[test]
@@ -1461,6 +1553,7 @@ mod tests {
         );
 
         let manifest = BuildManifest {
+            runtime: RuntimeSection::default(),
             application: Some(application),
             native: NativeSection::default(),
         };
@@ -1504,7 +1597,9 @@ mod tests {
             path: dir.path().to_path_buf(),
         };
 
-        let error = validate_application_resource(&application, dir.path()).unwrap_err();
+        let error =
+            validate_application_resource(&application, ManifestRuntimeProfile::Elixir, dir.path())
+                .unwrap_err();
         let message = error.to_string();
         assert!(message.contains("probe.app"));
         assert!(message.contains(".app resource limit"));
@@ -1533,8 +1628,30 @@ mod tests {
             version: "1.0.0".to_string(),
             path: dir.path().to_path_buf(),
         };
-        let error = validate_application_resource(&application, dir.path()).unwrap_err();
+        let error =
+            validate_application_resource(&application, ManifestRuntimeProfile::Elixir, dir.path())
+                .unwrap_err();
         assert!(error.to_string().contains("does not match .app version"));
+    }
+
+    #[test]
+    fn otp_profile_rejects_an_elixir_application_dependency() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("ebin")).unwrap();
+        std::fs::write(
+            dir.path().join("ebin/probe.app"),
+            b"{application, probe, [{vsn, \"1.0.0\"}, {applications, [kernel, stdlib, elixir]}]}.",
+        )
+        .unwrap();
+        let application = ApplicationSection {
+            name: "probe".to_string(),
+            version: "1.0.0".to_string(),
+            path: dir.path().to_path_buf(),
+        };
+        let error =
+            validate_application_resource(&application, ManifestRuntimeProfile::Otp, dir.path())
+                .unwrap_err();
+        assert!(error.to_string().contains("use profile = \"elixir\""));
     }
 
     #[test]

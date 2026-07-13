@@ -466,6 +466,11 @@ impl ApplicationBundle {
         &self.applications
     }
 
+    /// Whether this bundle carries no application payloads.
+    pub fn is_empty(&self) -> bool {
+        self.applications.is_empty()
+    }
+
     /// Add application ebins and archives behind existing user paths.
     pub fn install(&self, path: &mut crate::CodePath) {
         self.append_code_paths(path);

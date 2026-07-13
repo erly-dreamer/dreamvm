@@ -26,7 +26,7 @@ fn assembled_binary_runs_bundled_application_without_loose_files() {
     std::fs::write(
         &manifest,
         format!(
-            "[application]\nname = \"bundle_probe\"\nversion = \"1.0.0\"\npath = {:?}\n",
+            "[runtime]\nprofile = \"otp\"\n\n[application]\nname = \"bundle_probe\"\nversion = \"1.0.0\"\npath = {:?}\n",
             fixture_root().display().to_string()
         ),
     )
@@ -56,7 +56,7 @@ fn assembled_binary_runs_bundled_application_without_loose_files() {
             "erl",
             "-noshell",
             "-eval",
-            "Info = dreamvm:build_info(), io:format(\"APP_SHA=~s~n\", [maps:get(application_sha256, Info)]), io:format(\"~p~n\", [bundle_probe:probe()]), halt(0).",
+            "Info = dreamvm:build_info(), io:format(\"PROFILE=~s~n\", [maps:get(runtime_profile, Info)]), io:format(\"APP_SHA=~s~n\", [maps:get(application_sha256, Info)]), io:format(\"~p~n\", [bundle_probe:probe()]), halt(0).",
         ])
         .current_dir(&clean)
         .env_remove("DREAM_OTP_ROOT")
@@ -81,6 +81,7 @@ fn assembled_binary_runs_bundled_application_without_loose_files() {
         "fixture did not complete its bundled metadata/resource probe"
     );
     let stdout = String::from_utf8_lossy(&runtime.stdout);
+    assert!(stdout.lines().any(|line| line == "PROFILE=otp"));
     let digest = stdout
         .lines()
         .find_map(|line| line.strip_prefix("APP_SHA="))

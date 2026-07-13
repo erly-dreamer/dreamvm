@@ -220,6 +220,8 @@ whether their command was accepted by a live task. `PgHostEvents` and
 - User callbacks that run during scheduler-owned spawn are protected with
   `catch_unwind`. The crate requires `panic = "unwind"`; embedded boot refuses
   `panic = "abort"`.
+- `DreamConfig::runtime_bundle` owns one immutable `RuntimeBundle`; embedding
+  never consults process-global runtime-profile or archive-selection state.
 - Gen_call replies preserve alias routing. Cancelling a timed-out call removes
   the alias so late replies are dropped instead of becoming mailbox garbage.
 - Installer call sites must avoid replacing an already registered OTP service.

@@ -55,10 +55,14 @@ use dreamvm_code_server::{CodePath, CodePathSources};
 /// `vm` is the same VM that produced `result`; its code path is replaced with an
 /// embedded-OTP path for the format call. This is safe because the user MFA has
 /// already returned by the time this runs.
-pub(crate) fn pretty_format_result(vm: &mut Vm, result: &Term) -> Option<String> {
+pub(crate) fn pretty_format_result(
+    vm: &mut Vm,
+    result: &Term,
+    embedded_otp: Option<&dreamvm_code_server::EmbeddedArchive>,
+) -> Option<String> {
     // Build a code path over the embedded OTP stdlib blob so `io_lib` and its
     // callees (`io_lib_format`, `io_lib_pretty`, `unicode`, ...) resolve.
-    let embedded = crate::embedded_otp::embedded_otp()?;
+    let embedded = embedded_otp?.clone();
     let mut code_path = CodePath::from_sources(&CodePathSources::default());
     code_path.set_path(embedded.lib_ebin_dirs());
     code_path.add_embedded_archive(embedded);

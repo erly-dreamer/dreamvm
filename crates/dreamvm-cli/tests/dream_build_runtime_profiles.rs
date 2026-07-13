@@ -1,0 +1,134 @@
+//! Strict generated-runtime profile acceptance.
+
+mod support;
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::time::Duration;
+
+use support::{dream_bin, tempdir};
+
+fn fixture_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/application_bundle/bundle_probe-1.0.0")
+}
+
+fn build(profile: &str, application: bool) -> (PathBuf, PathBuf) {
+    let project = tempdir(&format!("runtime-profile-{profile}"));
+    let manifest = project.join("dream.build.toml");
+    let output = project.join("dist/dreamvm");
+    let application = application.then(|| {
+        format!(
+            "\n[application]\nname = \"bundle_probe\"\nversion = \"1.0.0\"\npath = {:?}\n",
+            fixture_root().display().to_string()
+        )
+    });
+    std::fs::write(
+        &manifest,
+        format!(
+            "[runtime]\nprofile = {profile:?}\n{}",
+            application.unwrap_or_default()
+        ),
+    )
+    .unwrap();
+    let mut command = assert_cmd::Command::new(dream_bin());
+    let built = command
+        .args(["build", "--manifest"])
+        .arg(&manifest)
+        .args(["--output"])
+        .arg(&output)
+        .timeout(Duration::from_secs(1800))
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{profile} build failed:\n{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    (project, output)
+}
+
+fn run_clean(binary: &Path, arguments: &[&str]) -> Output {
+    let clean = tempdir("runtime-profile-clean-copy");
+    let copied = clean.join("dreamvm");
+    std::fs::copy(binary, &copied).unwrap();
+    Command::new(copied)
+        .args(arguments)
+        .current_dir(&clean)
+        .env_clear()
+        .env("PATH", &clean)
+        .env("HOME", &clean)
+        .env("ERL_LIBS", "")
+        .output()
+        .unwrap()
+}
+
+#[test]
+#[ignore = "assembles three release executables; run in the strict acceptance lane"]
+fn generated_profiles_carry_only_their_selected_runtime_contents() {
+    let (_minimal_dir, minimal) = build("minimal", true);
+    let (_otp_dir, otp) = build("otp", true);
+    let (_elixir_dir, elixir) = build("elixir", true);
+
+    let minimal_app = run_clean(&minimal, &["run", "bundle_probe", "bundle_probe:ping/0"]);
+    assert!(
+        minimal_app.status.success(),
+        "{}",
+        String::from_utf8_lossy(&minimal_app.stderr)
+    );
+    assert!(String::from_utf8_lossy(&minimal_app.stdout).contains("pong"));
+
+    let minimal_run = run_clean(&minimal, &["erl", "-noshell", "-eval", "halt(0)."]);
+    assert!(!minimal_run.status.success());
+    assert!(
+        String::from_utf8_lossy(&minimal_run.stderr).contains("no embedded OTP"),
+        "minimal unexpectedly resolved OTP:\n{}",
+        String::from_utf8_lossy(&minimal_run.stderr)
+    );
+
+    let otp_run = run_clean(
+        &otp,
+        &[
+            "erl",
+            "-noshell",
+            "-eval",
+            "I=dreamvm:build_info(),io:format(\"PROFILE=~s APP=~p~n\",[maps:get(runtime_profile,I),bundle_probe:ping()]),halt(0).",
+        ],
+    );
+    assert!(
+        otp_run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&otp_run.stderr)
+    );
+    assert!(String::from_utf8_lossy(&otp_run.stdout).contains("PROFILE=otp APP=pong"));
+    let otp_elixir = run_clean(&otp, &["elixir", "--eval", "IO.puts(Enum.sum([1,2]))"]);
+    assert!(!otp_elixir.status.success());
+    assert!(String::from_utf8_lossy(&otp_elixir.stderr).contains("no Elixir installation"));
+
+    let elixir_run = run_clean(
+        &elixir,
+        &[
+            "elixir",
+            "--eval",
+            "IO.puts(\"ELIXIR=#{Enum.sum([1,2,3])}\")",
+        ],
+    );
+    assert!(
+        elixir_run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&elixir_run.stderr)
+    );
+    assert!(String::from_utf8_lossy(&elixir_run.stdout).contains("ELIXIR=6"));
+
+    let minimal_size = std::fs::metadata(minimal).unwrap().len();
+    let otp_size = std::fs::metadata(otp).unwrap().len();
+    let elixir_size = std::fs::metadata(elixir).unwrap().len();
+    assert!(
+        minimal_size < otp_size,
+        "minimal must not carry the OTP archive"
+    );
+    assert!(
+        otp_size < elixir_size,
+        "otp must not carry the Elixir archive"
+    );
+}

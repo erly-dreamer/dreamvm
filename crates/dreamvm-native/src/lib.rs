@@ -154,7 +154,7 @@ pub mod embed {
     //! (`docs/crates/dreamvm-host-runtime.md`).
     pub use dreamvm_host_runtime::{
         ApplicationBundle, ApplicationBundleError, BootError, Dream, DreamConfig,
-        EmbeddedApplication, ShutdownOutcome,
+        EmbeddedApplication, RuntimeBundle, RuntimeBundleError, RuntimeProfile, ShutdownOutcome,
     };
 }
 
@@ -348,7 +348,7 @@ pub mod prelude {
     pub use crate::config::{AppEnvError, AppEnvHost, app_env};
     pub use crate::embed::{
         ApplicationBundle, ApplicationBundleError, BootError, Dream, DreamConfig,
-        EmbeddedApplication, ShutdownOutcome,
+        EmbeddedApplication, RuntimeBundle, RuntimeBundleError, RuntimeProfile, ShutdownOutcome,
     };
     pub use crate::env::{BifEnv, CanSuspend, Env, IsSuspendable, NoSuspend, Pole};
     pub use crate::imports::{ImportError, beam_module};

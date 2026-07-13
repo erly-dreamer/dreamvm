@@ -47,6 +47,8 @@ pub struct NativeCrate {
 /// present, every field is populated by the generator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildInfo {
+    /// Runtime profile selected by the build manifest.
+    pub runtime_profile: String,
     /// SHA-256 (lowercase hex) of the `dream.build.toml` the binary was built
     /// from.
     pub manifest_sha256: String,
@@ -90,6 +92,7 @@ mod tests {
         );
 
         set_build_info(BuildInfo {
+            runtime_profile: "otp".into(),
             manifest_sha256: "aa".into(),
             lockfile_sha256: "bb".into(),
             application_sha256: Some("app".into()),
@@ -101,6 +104,7 @@ mod tests {
 
         let got = build_info().expect("stamped");
         assert_eq!(got.manifest_sha256, "aa");
+        assert_eq!(got.runtime_profile, "otp");
         assert_eq!(got.lockfile_sha256, "bb");
         assert_eq!(got.application_sha256.as_deref(), Some("app"));
         assert_eq!(
@@ -114,6 +118,7 @@ mod tests {
         // A second stamp is a no-op: the composition root wins, a stray later
         // call cannot rewrite the answer a running node gives.
         set_build_info(BuildInfo {
+            runtime_profile: "minimal".into(),
             manifest_sha256: "cc".into(),
             lockfile_sha256: "dd".into(),
             application_sha256: None,

@@ -3,11 +3,27 @@ use sdk::prelude::*;
 /// Configure an application archive using only the one-dependency SDK facade.
 /// The bytes are the canonical archive emitted by DREAM's assembly tooling.
 pub fn configure_application_bundle(
+    otp_bytes: &'static [u8],
     bytes: &'static [u8],
 ) -> Result<DreamConfig, ApplicationBundleError> {
     let application = EmbeddedApplication::from_zip_bytes("consumer", "1.0.0", bytes)?;
-    let bundle = ApplicationBundle::new([application])?;
-    Ok(DreamConfig::new().application_bundle(bundle))
+    let applications = ApplicationBundle::new([application])?;
+    let bundle = RuntimeBundle::otp(otp_bytes, applications);
+    Ok(DreamConfig::new().runtime_bundle(bundle))
+}
+
+/// Every runtime profile is constructible through the one-dependency facade.
+pub fn configure_profiles(otp: &'static [u8], elixir: &'static [u8]) -> [DreamConfig; 3] {
+    [
+        DreamConfig::new().runtime_bundle(RuntimeBundle::minimal(ApplicationBundle::empty())),
+        DreamConfig::new()
+            .runtime_bundle(RuntimeBundle::otp(otp, ApplicationBundle::empty())),
+        DreamConfig::new().runtime_bundle(RuntimeBundle::elixir(
+            otp,
+            elixir,
+            ApplicationBundle::empty(),
+        )),
+    ]
 }
 
 #[derive(Clone, Debug, Decode, Encode, Request)]

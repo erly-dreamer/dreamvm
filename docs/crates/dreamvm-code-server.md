@@ -138,12 +138,15 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
   semantics. `CodePath::read_module_bytes` is the read primitive (replaces
   `std::fs::read` for callers that may encounter archive-backed paths).
   OTP reference: `init:archive_extension/0`, `erl_prim_loader.erl:1509-1553`.
-- **Embedded archive registry** (`embedded` and `application_bundle` modules,
-  `EmbeddedArchive`, `ApplicationBundle`): `CodePath` owns an ordered registry
+- **Embedded archive registry** (`embedded`, `application_bundle`, and
+  `runtime_bundle` modules, `EmbeddedArchive`, `ApplicationBundle`,
+  `RuntimeBundle`): `CodePath` owns an ordered registry
   of immutable in-memory ZIP handles. OTP and Elixir runtime archives retain
   their existing virtual roots and path precedence; assembled applications add
   one virtual `<name>-<version>/ebin` entry without hard-coding another archive
   slot into `CodePath`. Archive absence falls through to the filesystem.
+  `RuntimeBundle` binds `minimal`, `otp`, or `elixir` selection, runtime
+  archives, and application payloads into one immutable per-VM handle.
   A self-contained OTP `lib/` tree therefore remains served from an in-memory
   deflate ZIP blob, so a `dreamvm` binary
   built with the `embedded-otp` feature boots with no OTP install on disk. The

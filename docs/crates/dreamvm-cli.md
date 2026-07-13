@@ -702,7 +702,8 @@ surface is still future work.
 
 - **`dreamvm build [--manifest FILE] [--eject DIR]` (v0.8 E1).** The thin
   native-assembly generator (ADR 0032, `docs/rust-interop/07-assembly.md`).
-  Reads a `dream.build.toml` manifest (a strict `[native] crates` list and an
+  Reads a `dream.build.toml` manifest (a strict `[runtime] profile`, a
+  `[native] crates` list, and an
   optional single `[application]` with explicit name, version, and already-built
   application path),
   refuses `panic = "abort"`, emits a thin bin crate (one `use <crate> as _;`
@@ -710,7 +711,7 @@ surface is still future work.
   pinning `dreamvm-cli` exact, preserving registry/git entries, and rebasing
   local native paths relative to the generated crate), resolves + commits
   the lockfile, hashes the manifest + lockfile + optional canonical application
-  archive, and stamps
+  archive, and stamps the selected runtime profile plus
   `dreamvm:build_info/0` via a generated `register_build_info` call. Shells
   out to `cargo build --release`; never links cargo. Because the workspace is
   not published yet, distribution builds embed the DREAM + erly compilation
@@ -728,8 +729,11 @@ surface is still future work.
   paths, duplicate destinations, index mismatches, and bounded-size violations
   fail the build or runtime validation. Container normalization does not rewrite
   payload internals such as BEAM compile-info paths; producers must compile
-  reproducibly. Assembly makes the application loadable
-  but does not automatically start it. Exit 2
+  reproducibly. `minimal` carries neither OTP nor Elixir but may carry a
+  self-contained application payload; `otp` carries OTP only; `elixir` carries
+  OTP and Elixir.
+  Omitting `[runtime]` defaults to `elixir` for compatibility. Assembly makes
+  the application loadable but does not automatically start it. Exit 2
   for a manifest/usage error, 5 for a build or
   missing-packaging-prerequisite failure. Lives in `build_cmd`. After a
   successful build it runs the E6

@@ -414,7 +414,7 @@ pub struct DaemonArgs {
 /// Run a daemon with immutable applications supplied by the embedding binary.
 pub(crate) fn run_with_bundle(
     args: DaemonArgs,
-    bundle: dreamvm_code_server::ApplicationBundle,
+    bundle: dreamvm_code_server::RuntimeBundle,
 ) -> std::process::ExitCode {
     let result = run_inner(args, bundle);
     // The VM is done. Restore cooked tty unconditionally before returning the
@@ -465,7 +465,7 @@ pub(crate) fn run_with_bundle(
 pub(crate) fn run_as_erl_tool_with_bundle(
     tool: &'static str,
     erl_flags: Vec<String>,
-    bundle: dreamvm_code_server::ApplicationBundle,
+    bundle: dreamvm_code_server::RuntimeBundle,
 ) -> std::process::ExitCode {
     // OTP-tool launcher: suppress the DREAM banner + daemon progress notes.
     // `erl`/`erlc`/`escript`/`iex`/`elixir`/`mix` all reach the VM through this
@@ -1188,7 +1188,7 @@ fn validate_native_boot_registrations(scheduler: &mut Scheduler) -> Result<(), D
 
 fn run_inner(
     args: DaemonArgs,
-    bundle: dreamvm_code_server::ApplicationBundle,
+    bundle: dreamvm_code_server::RuntimeBundle,
 ) -> Result<u8, DaemonError> {
     // 0. Expand any -args_file tokens in the trailing erl_flags before any flag
     //    interpretation. OTP's erlexec.c::initial_argv_massage does this before
@@ -2271,7 +2271,7 @@ async fn run_node(
     config: VmConfig,
     release_layout: Option<crate::release_layout::ReleaseLayout>,
     panic_backend_slot: Arc<std::sync::OnceLock<Arc<dreamvm_logging::Backend>>>,
-    bundle: dreamvm_code_server::ApplicationBundle,
+    bundle: dreamvm_code_server::RuntimeBundle,
 ) -> Result<u8, DaemonError> {
     // Effective vm.args path: CLI `--vm-args` wins; fall back to the
     // release-discovered vm.args (when a layout was found). This is the same
@@ -2628,7 +2628,7 @@ async fn run_node(
     // ADR 0012: the OTP path is canonical. Drive the `.boot`-script executor
     // when a boot file is configured; otherwise continue with lazy-load-only.
     let boot_script_ran = args.boot.is_some();
-    run_boot_script(&mut scheduler, &args, &config, &env_tuples)?;
+    run_boot_script(&mut scheduler, &args, &config, &env_tuples, &bundle)?;
 
     // Phase 6.0: auto-start apps via `application:ensure_all_started/1`.
     // The list is the union of `dream.toml [boot] start_apps` (file rung) and
@@ -3419,7 +3419,7 @@ fn configure_code_path(
     args: &DaemonArgs,
     config: &VmConfig,
     effective_vm_args: Option<&Path>,
-    bundle: &dreamvm_code_server::ApplicationBundle,
+    bundle: &dreamvm_code_server::RuntimeBundle,
 ) -> Result<(), DaemonError> {
     use dreamvm_code_server::{CodePath, CodePathSources, vm_args_code_dirs};
 
@@ -3457,7 +3457,7 @@ fn configure_code_path(
         boot_paths: Vec::new(),
     };
     let mut path = CodePath::from_sources(&sources);
-    bundle.append_code_paths(&mut path);
+    bundle.applications().append_code_paths(&mut path);
     let mut entries: Vec<PathBuf> = path.get_path().to_vec();
 
     // Interactive-shell mode boots the real OTP user_drv/group/shell
@@ -3497,7 +3497,7 @@ fn configure_code_path(
         // any erl_flags). Resolve the OTP source per the `--otp-root` / env /
         // embedded precedence; a hard error here (no embedded OTP and no root)
         // is correct -- such a run cannot find kernel/stdlib and would wedge.
-        let ebins = match resolve_otp_source(args)? {
+        let ebins = match resolve_otp_source(args, bundle)? {
             OtpSource::OnDisk(root) => {
                 let ebins = otp_lib_ebins_on_disk(&root).ok_or_else(|| {
                     DaemonError::usage(format!(
@@ -3552,27 +3552,9 @@ fn configure_code_path(
         );
     }
 
-    // Register the embedded set so virtual `<EMBEDDED_OTP_ROOT>/lib/...` entries
-    // resolve from the in-memory blob (after `set_path`, which replaces the
-    // dir list but leaves the embedded source untouched).
-    if let Some(embedded) = &embedded_otp {
-        scheduler
-            .code_path_mut()
-            .add_embedded_archive(embedded.clone());
-    }
+    // The runtime bundle is the sole implicit archive authority. Register its
+    // selected application/runtime archives after path precedence is complete.
     bundle.register_archives(&mut scheduler.code_path_mut());
-
-    // Register the embedded Elixir set so virtual `<EMBEDDED_ELIXIR_ROOT>/...`
-    // entries -- added to the path at runtime by `elixir:start/2`'s
-    // `code:add_pathsa`, and named by the `-elixir_root`/`-pa` flags
-    // `elixir_root_flags` emits when no on-disk Elixir is found -- resolve from
-    // the in-memory blob. Independent of the OTP source: Elixir runs on top of
-    // whichever OTP is in play, and the archive only ever serves its own
-    // disjoint virtual root, so registering it unconditionally is safe (and
-    // cheap: the central directory is parsed lazily on first lookup).
-    if let Some(elixir) = crate::embedded_elixir::embedded_elixir() {
-        scheduler.code_path_mut().add_embedded_archive(elixir);
-    }
 
     // Sticky-dir and preloaded-module initialisation for OTP lib dirs.
     //
@@ -3685,13 +3667,13 @@ fn is_app_ebin(path: &Path, app: &str) -> bool {
 ///
 /// Resolution precedence (see [`resolve_otp_source`]):
 ///
-/// | `--otp-root` / env / config | embedded-otp feature | source                |
-/// |-----------------------------|----------------------|-----------------------|
-/// | a path                      | (either)             | `OnDisk(path)`        |
-/// | `auto`                      | (either)             | `OnDisk(discovered)`  |
-/// | unset, `DREAM_OTP_ROOT` set | (either)             | `OnDisk(env path)`    |
-/// | unset                       | ON                   | `Embedded`            |
-/// | unset                       | OFF                  | resolution fails      |
+/// | `--otp-root` / env / config | bundle OTP | source               |
+/// |-----------------------------|------------|----------------------|
+/// | a path                      | (either)   | `OnDisk(path)`       |
+/// | `auto`                      | (either)   | `OnDisk(discovered)` |
+/// | unset, `DREAM_OTP_ROOT` set | (either)   | `OnDisk(env path)`   |
+/// | unset                       | present    | `Embedded`           |
+/// | unset                       | absent     | resolution fails     |
 #[derive(Clone)]
 enum OtpSource {
     /// An on-disk OTP install root (today's behaviour): an explicit
@@ -3707,17 +3689,23 @@ enum OtpSource {
 ///
 /// `--otp-root` (a path) and `DREAM_OTP_ROOT` are on-disk overrides;
 /// `--otp-root auto` opts into the legacy mise/system discovery
-/// ([`discover_otp_root_auto`]); an unset root with the `embedded-otp` feature
-/// uses the embedded set; an unset root without the feature is a hard error.
-fn resolve_otp_source(args: &DaemonArgs) -> Result<OtpSource, DaemonError> {
-    resolve_otp_source_opt(args.otp_root.as_deref())
+/// ([`discover_otp_root_auto`]); an unset root with OTP in the runtime bundle
+/// uses that immutable archive; an unset root without it is a hard error.
+fn resolve_otp_source(
+    args: &DaemonArgs,
+    bundle: &dreamvm_code_server::RuntimeBundle,
+) -> Result<OtpSource, DaemonError> {
+    resolve_otp_source_opt(args.otp_root.as_deref(), bundle)
 }
 
 /// [`resolve_otp_source`] over a bare `--otp-root` value rather than the whole
 /// `DaemonArgs`, so the `run` subcommand -- which has no `--otp-root` flag but
 /// must honour `DREAM_OTP_ROOT` + the embedded set the same way -- can reuse the
 /// identical precedence instead of forking a second copy.
-fn resolve_otp_source_opt(otp_root: Option<&str>) -> Result<OtpSource, DaemonError> {
+fn resolve_otp_source_opt(
+    otp_root: Option<&str>,
+    bundle: &dreamvm_code_server::RuntimeBundle,
+) -> Result<OtpSource, DaemonError> {
     // 1. Explicit `--otp-root`.
     if let Some(raw) = otp_root {
         if raw == "auto" {
@@ -3752,7 +3740,7 @@ fn resolve_otp_source_opt(otp_root: Option<&str>) -> Result<OtpSource, DaemonErr
     }
 
     // 3. Unset root: prefer the embedded set if this build carries one.
-    if let Some(embedded) = crate::embedded_otp::embedded_otp() {
+    if let Some(embedded) = implicit_otp_source(bundle) {
         return Ok(OtpSource::Embedded(embedded));
     }
 
@@ -3763,6 +3751,12 @@ fn resolve_otp_source_opt(otp_root: Option<&str>) -> Result<OtpSource, DaemonErr
          via the `erl` on PATH"
             .to_string(),
     ))
+}
+
+fn implicit_otp_source(
+    bundle: &dreamvm_code_server::RuntimeBundle,
+) -> Option<dreamvm_code_server::EmbeddedArchive> {
+    bundle.otp_archive().cloned()
 }
 
 /// Locate an OTP installation's `lib/*/ebin` dirs for interactive-shell
@@ -3802,7 +3796,10 @@ fn otp_lib_ebins_on_disk(root: &Path) -> Option<Vec<PathBuf>> {
 /// If the code path already carries an OTP tree (a user-supplied `kernel` ebin),
 /// or this build has neither an embedded OTP nor a `DREAM_OTP_ROOT`, the path is
 /// left untouched (the prior behaviour).
-pub(crate) fn augment_run_code_path_with_otp_libs(code_path: &mut dreamvm_code_server::CodePath) {
+pub(crate) fn augment_run_code_path_with_otp_libs(
+    code_path: &mut dreamvm_code_server::CodePath,
+    bundle: &dreamvm_code_server::RuntimeBundle,
+) {
     // A user-supplied OTP tree (`--pa .../kernel/ebin`) already satisfies the
     // stdlib lookup; do not double-add. Mirrors the daemon's `is_app_ebin`
     // "kernel" guard in `configure_code_path`.
@@ -3813,7 +3810,7 @@ pub(crate) fn augment_run_code_path_with_otp_libs(code_path: &mut dreamvm_code_s
     {
         return;
     }
-    match resolve_otp_source_opt(None) {
+    match resolve_otp_source_opt(None, bundle) {
         Ok(OtpSource::OnDisk(root)) => {
             if let Some(ebins) = otp_lib_ebins_on_disk(&root) {
                 code_path.add_paths(ebins);
@@ -5753,6 +5750,7 @@ fn run_boot_script(
     args: &DaemonArgs,
     _config: &VmConfig,
     env_tuples: &[EnvTuple],
+    bundle: &dreamvm_code_server::RuntimeBundle,
 ) -> Result<(), DaemonError> {
     use dreamvm_code_server::parse_boot_script;
 
@@ -5787,7 +5785,7 @@ fn run_boot_script(
     // (`no_dot_erlang`/`start_clean`/...) resolves to `$ROOT/bin/<name>.boot`,
     // where `$ROOT` is the chosen OTP source (on-disk install or the embedded
     // virtual root).
-    let otp = resolve_otp_source(args)?;
+    let otp = resolve_otp_source(args, bundle)?;
     let path: PathBuf = if raw.is_file() {
         raw.clone()
     } else {
@@ -10488,6 +10486,7 @@ pub fn write_crashdump_now(
     dump.build_info = Some(match dreamvm_resources::build_info() {
         Some(bi) => dreamvm_logging::crashdump::BuildInfoSection {
             generated: true,
+            runtime_profile: Some(bi.runtime_profile.clone()),
             manifest_sha256: Some(bi.manifest_sha256.clone()),
             lockfile_sha256: Some(bi.lockfile_sha256.clone()),
             application_sha256: bi.application_sha256.clone(),
@@ -10502,6 +10501,7 @@ pub fn write_crashdump_now(
         },
         None => dreamvm_logging::crashdump::BuildInfoSection {
             generated: false,
+            runtime_profile: None,
             manifest_sha256: None,
             lockfile_sha256: None,
             application_sha256: None,
@@ -10960,6 +10960,24 @@ mod tests {
     /// Serialises the process-global `std::panic::set_hook` swap so P6 hook tests
     /// do not race each other (the hook is process-wide).
     static PANIC_HOOK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn explicit_minimal_bundle_hides_default_feature_archives() {
+        assert!(
+            crate::embedded_otp::embedded_otp().is_some(),
+            "regression must run in the default-feature CLI test binary"
+        );
+        assert!(
+            crate::embedded_elixir::embedded_elixir().is_some(),
+            "regression must run in the default-feature CLI test binary"
+        );
+
+        let minimal = dreamvm_code_server::RuntimeBundle::minimal(
+            dreamvm_code_server::ApplicationBundle::empty(),
+        );
+        assert!(implicit_otp_source(&minimal).is_none());
+        assert!(!minimal.has_elixir());
+    }
 
     /// P6 (the bar): the daemon panic hook must SKIP the crashdump path for a
     /// panic that is caught + isolated by a synchronous native dispatch
