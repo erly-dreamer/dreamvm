@@ -41,7 +41,7 @@ pub fn gc_cost(live_words: usize, resize_words: usize) -> usize {
 
 /// Diagnostic counters produced by a single GC pass.
 ///
-/// Returned by [`ProcessHeap::gc_minor`] and [`ProcessHeap::gc_major`].
+/// Returned by [`crate::ProcessHeap::gc_minor`] and [`crate::ProcessHeap::gc_major`].
 /// Every field is zero-cost to produce; the elapsed time uses
 /// [`std::time::Instant`] and is accurate to the OS timer resolution.
 ///

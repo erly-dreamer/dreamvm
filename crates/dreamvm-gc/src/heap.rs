@@ -186,7 +186,7 @@ pub fn heap_sizes_slice() -> &'static [usize] {
 ///
 /// `process_flag(min_bin_vheap_size, N)` does not store `N` verbatim. OTP runs
 /// the requested value through `erts_next_heap_size` (`erl_gc.c:310-337`), which
-/// returns the smallest [`HEAP_SIZES`] entry `>= N` -- the same Fibonacci/20%
+/// returns the smallest internal heap-size table entry `>= N` -- the same Fibonacci/20%
 /// growth table that backs `system_info(heap_sizes)`. Combined with the
 /// `BIN_VH_MIN_SIZE` floor (itself a table entry, `46422`), the stored value is
 /// the smallest table entry `>= max(N, BIN_VH_MIN_SIZE)`.
