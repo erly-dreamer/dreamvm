@@ -72,16 +72,15 @@ limits of that drain.
 
 This section requires the default `beam` feature.
 
-`DreamConfig::erl_libs` accepts an `ERL_LIBS`-style, colon-separated set of
-library directories. Each directory contains application directories with
-`ebin` children:
+`DreamConfig::library_dir` accepts an OTP-style library directory. Each one
+contains application directories with `ebin` children:
 
 ```rust,no_run
 use dreamvm_native::prelude::*;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dream = Dream::start(
-        DreamConfig::new().erl_libs("/usr/lib/erlang/lib"),
+        DreamConfig::new().library_dir("/usr/lib/erlang/lib"),
     )?;
 
     let total: i64 = dream
@@ -107,7 +106,10 @@ use dreamvm_native::prelude::*;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dream = Dream::start(
         DreamConfig::new()
-            .erl_libs("/usr/lib/erlang/lib:/usr/lib/elixir/lib")
+            .library_dirs([
+                "/usr/lib/erlang/lib",
+                "/usr/lib/elixir/lib",
+            ])
             .start_application("elixir"),
     )?;
 
@@ -124,6 +126,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `start_application` uses OTP's `application:ensure_all_started/1`, so declared
 dependencies start first. Repeated calls retain the first requested order.
+
+When a host already receives an `ERL_LIBS` environment value,
+`DreamConfig::erl_libs` can parse that platform-separated string. Prefer the
+typed path builders in ordinary Rust code.
 
 ## Install immutable runtime contents
 

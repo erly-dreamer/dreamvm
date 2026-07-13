@@ -1877,7 +1877,7 @@ fn build_code_path(
     let sources = CodePathSources {
         pa,
         pz,
-        erl_libs: std::env::var("ERL_LIBS").ok(),
+        erl_libs: std::env::var_os("ERL_LIBS"),
         dream_toml_paths,
         ..Default::default()
     };

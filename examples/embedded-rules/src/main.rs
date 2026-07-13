@@ -99,7 +99,7 @@ fn find_otp_root() -> Result<PathBuf, io::Error> {
 
 fn run() -> Result<Quote, Box<dyn std::error::Error>> {
     let otp_lib = find_otp_root()?.join("lib");
-    let dream = Dream::start(DreamConfig::new().erl_libs(otp_lib.to_string_lossy()))?;
+    let dream = Dream::start(DreamConfig::new().library_dir(otp_lib))?;
     let node = dream.node();
 
     // BEAM code sees this as an ordinary registered gen_server. The derive

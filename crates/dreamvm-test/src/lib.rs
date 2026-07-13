@@ -590,13 +590,8 @@ impl Vm {
 }
 
 fn code_path_from_library_dirs(library_dirs: &[PathBuf]) -> CodePath {
-    let erl_libs = library_dirs
-        .iter()
-        .map(|path| path.to_string_lossy())
-        .collect::<Vec<_>>()
-        .join(":");
     CodePath::from_sources(&CodePathSources {
-        erl_libs: Some(erl_libs),
+        library_dirs: library_dirs.to_vec(),
         ..Default::default()
     })
 }

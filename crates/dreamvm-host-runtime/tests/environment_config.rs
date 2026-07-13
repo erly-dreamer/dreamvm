@@ -10,7 +10,7 @@ const KEY: &str = "DREAMVM_EMBED_ENVIRONMENT_CONFIG_7D3A";
 
 fn config(environment: BeamEnvironment) -> DreamConfig {
     DreamConfig::new()
-        .erl_libs(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures"))
+        .library_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures"))
         .beam_environment(environment)
 }
 

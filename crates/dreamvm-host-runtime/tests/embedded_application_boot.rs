@@ -60,16 +60,11 @@ fn elixir_libs() -> Option<PathBuf> {
     .map(PathBuf::from)
 }
 
-fn erl_libs() -> Option<String> {
+fn library_dirs() -> Option<[PathBuf; 2]> {
     let (Some(otp), Some(elixir)) = (otp_root(), elixir_libs()) else {
         return None;
     };
-    Some(
-        std::env::join_paths([otp.join("lib"), elixir])
-            .expect("OTP and Elixir paths are valid")
-            .to_string_lossy()
-            .into_owned(),
-    )
+    Some([otp.join("lib"), elixir])
 }
 
 fn runtime_archive(path: &str) -> Vec<u8> {
@@ -127,14 +122,14 @@ fn compile_probe(dream: &Dream, module: &str, value: i64) {
 
 #[test]
 fn embedded_elixir_code_can_compile_a_module() {
-    let Some(erl_libs) = erl_libs() else {
+    let Some(library_dirs) = library_dirs() else {
         eprintln!("SKIP: embedded Elixir boot needs OTP and Elixir");
         return;
     };
 
     let dream = Dream::start(
         DreamConfig::new()
-            .erl_libs(erl_libs)
+            .library_dirs(library_dirs)
             .start_application("elixir"),
     )
     .expect("embedded DREAM boots OTP and Elixir applications");
@@ -151,20 +146,20 @@ fn embedded_elixir_code_can_compile_a_module() {
 
 #[test]
 fn elixir_profile_boot_is_isolated_per_vm() {
-    let Some(erl_libs) = erl_libs() else {
+    let Some(library_dirs) = library_dirs() else {
         eprintln!("SKIP: embedded Elixir boot needs OTP and Elixir");
         return;
     };
     let runtime = elixir_profile();
     let alpha = Dream::start(
         DreamConfig::new()
-            .erl_libs(erl_libs.clone())
+            .library_dirs(library_dirs.clone())
             .runtime_bundle(runtime.clone()),
     )
     .expect("the first Elixir profile boots");
     let beta = Dream::start(
         DreamConfig::new()
-            .erl_libs(erl_libs)
+            .library_dirs(library_dirs)
             .runtime_bundle(runtime),
     )
     .expect("the second Elixir profile boots independently");

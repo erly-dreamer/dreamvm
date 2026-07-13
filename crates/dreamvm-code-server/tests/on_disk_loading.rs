@@ -87,7 +87,7 @@ fn loads_a_real_otp_module_from_disk_via_the_code_path() {
     // Treat <otp>/lib as an ERL_LIBS entry: its <app>-<vsn>/ebin children are
     // the code path, exactly as a release's ERL_LIBS would be.
     let sources = CodePathSources {
-        erl_libs: Some(lib.to_string_lossy().into_owned()),
+        erl_libs: Some(lib.clone().into_os_string()),
         ..Default::default()
     };
     let path = CodePath::from_sources(&sources);
@@ -204,7 +204,7 @@ fn pa_dir_takes_precedence_and_loads_from_there() {
         ..Default::default()
     };
     if let Some(lib) = otp_lib_dir() {
-        sources.erl_libs = Some(lib.to_string_lossy().into_owned());
+        sources.erl_libs = Some(lib.into_os_string());
     }
     let path = CodePath::from_sources(&sources);
 

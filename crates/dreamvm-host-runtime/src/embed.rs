@@ -20,8 +20,8 @@
 //! ```
 //!
 //! [`DreamConfig::new`] starts one local scheduler with an empty BEAM code path.
-//! Add OTP-style library directories with [`DreamConfig::erl_libs`] when BEAM
-//! modules need to be loadable, or install an immutable runtime payload
+//! Add OTP-style library directories with [`DreamConfig::library_dir`] when
+//! BEAM modules need to be loadable, or install an immutable runtime payload
 //! with [`DreamConfig::runtime_bundle`]. The VM takes a one-time host
 //! environment snapshot by default; [`DreamConfig::beam_environment`] selects
 //! an empty or explicit environment instead. [`DreamConfig::child_commands`]
@@ -44,6 +44,7 @@
 //! - [`Dream::stop`] drains registered application masters, but detached and
 //!   unsupervised processes are outside that contract.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -279,10 +280,10 @@ pub struct DreamConfig {
     /// The thread-tier pool ceiling: the maximum number of concurrent
     /// [`Node::spawn_process`] OS-thread processes before a spawn is refused.
     thread_ceiling: usize,
-    /// `:`-separated OTP-style library directories (the `ERL_LIBS` rule).
-    /// `None` (the default) adds no filesystem code path; a runtime bundle may
+    /// OTP-style library directories whose `<app>/ebin` children feed the code
+    /// path. An empty list adds no filesystem code path; a runtime bundle may
     /// still supply BEAM modules.
-    erl_libs: Option<String>,
+    library_dirs: Vec<PathBuf>,
     /// Immutable runtime content linked into or supplied by the host.
     runtime_bundle: RuntimeBundle,
     /// Applications the embedder explicitly asked OTP to start after the
@@ -310,7 +311,7 @@ impl DreamConfig {
         Self {
             tokio_handle: None,
             thread_ceiling: DEFAULT_THREAD_CEILING,
-            erl_libs: None,
+            library_dirs: Vec::new(),
             runtime_bundle: RuntimeBundle::minimal(ApplicationBundle::empty()),
             start_applications: Vec::new(),
             beam_environment: BeamEnvironment::default(),
@@ -327,20 +328,23 @@ impl DreamConfig {
     /// [`Self::runtime_bundle`] is the immutable alternative to a filesystem
     /// code path.
     ///
-    /// `erl_libs` is a `:`-separated list of OTP-style LIBRARY directories -- the
-    /// `ERL_LIBS` rule, where each entry holds `<app>/ebin` children. So an OTP
-    /// install is `<root>/lib`, and Elixir rides the same path:
+    /// Each directory contains application directories with `<app>/ebin`
+    /// children. For example, an OTP installation contributes its `<root>/lib`
+    /// directory. Elixir can contribute its own `lib` directory alongside it:
     ///
     /// ```no_run
     /// # use dreamvm_host_runtime::{Dream, DreamConfig};
     /// // OTP only: `lists`, `gen_server`, `compile`, `erl_eval` all resolve.
     /// let dream = Dream::start(
-    ///     DreamConfig::new().erl_libs("/usr/lib/erlang/lib"),
+    ///     DreamConfig::new().library_dir("/usr/lib/erlang/lib"),
     /// ).unwrap();
     ///
     /// // OTP + Elixir.
     /// let dream = Dream::start(
-    ///     DreamConfig::new().erl_libs("/usr/lib/erlang/lib:/usr/lib/elixir/lib"),
+    ///     DreamConfig::new().library_dirs([
+    ///         "/usr/lib/erlang/lib",
+    ///         "/usr/lib/elixir/lib",
+    ///     ]),
     /// ).unwrap();
     /// # let _ = dream;
     /// ```
@@ -349,8 +353,34 @@ impl DreamConfig {
     /// This does not boot the application controller or any OTP application by
     /// itself. Add [`Self::start_application`] when a filesystem-backed
     /// application should start before [`Dream::start`] returns.
+    pub fn library_dir(mut self, directory: impl Into<PathBuf>) -> Self {
+        self.library_dirs.push(directory.into());
+        self
+    }
+
+    /// Add several OTP-style library directories to the filesystem code path.
+    ///
+    /// Directories are expanded in the supplied order. Within each directory,
+    /// application `ebin` children are sorted so startup is reproducible.
+    pub fn library_dirs<I, P>(mut self, directories: I) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: Into<PathBuf>,
+    {
+        self.library_dirs
+            .extend(directories.into_iter().map(Into::into));
+        self
+    }
+
+    /// Replace the filesystem library directories from an `ERL_LIBS` value.
+    ///
+    /// This compatibility helper accepts the environment-variable shape and
+    /// splits it with the current platform's path separator. Rust applications
+    /// should normally use [`Self::library_dir`] or [`Self::library_dirs`] so
+    /// paths remain typed and non-Unicode paths are preserved.
     pub fn erl_libs(mut self, erl_libs: impl Into<String>) -> Self {
-        self.erl_libs = Some(erl_libs.into());
+        let erl_libs = erl_libs.into();
+        self.library_dirs = std::env::split_paths(&erl_libs).collect();
         self
     }
 
@@ -370,7 +400,7 @@ impl DreamConfig {
     ///
     /// DREAM starts dependencies through `application:ensure_all_started/1`.
     /// The application and its `.app` resource must be available through the
-    /// runtime bundle or [`Self::erl_libs`]. Repeating a name is harmless; the
+    /// runtime bundle or [`Self::library_dir`]. Repeating a name is harmless; the
     /// first occurrence determines startup order.
     ///
     /// OTP and Elixir runtime profiles already start their base applications.
@@ -536,7 +566,7 @@ impl Dream {
         // thread keeps that drop off any caller's async context. `Scheduler` is
         // `Send` (SchedulerRuntime already moves it onto its drive thread), so it
         // returns across the join.
-        let erl_libs = config.erl_libs.clone();
+        let library_dirs = config.library_dirs.clone();
         let runtime_bundle = config.runtime_bundle.clone();
         let runtime_profile = runtime_bundle.profile();
         let start_applications = config.start_applications.clone();
@@ -551,11 +581,11 @@ impl Dream {
         let mut scheduler = std::thread::spawn(move || {
             let mut vm = dreamvm::Vm::new();
             let mut code_path = dreamvm_code_server::CodePath::new();
-            if let Some(erl_libs) = erl_libs {
-                // The code server owns the ERL_LIBS rule: each library dir's
+            if !library_dirs.is_empty() {
+                // The code server owns the library-dir rule: each root's
                 // `<app>/ebin` children. Do not fork that lookup here.
                 let sources = dreamvm_code_server::CodePathSources {
-                    erl_libs: Some(erl_libs),
+                    library_dirs,
                     ..Default::default()
                 };
                 code_path = dreamvm_code_server::CodePath::from_sources(&sources);

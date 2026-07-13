@@ -3889,7 +3889,8 @@ fn configure_code_path(
     let sources = CodePathSources {
         pa,
         pz,
-        erl_libs: std::env::var("ERL_LIBS").ok(),
+        library_dirs: Vec::new(),
+        erl_libs: std::env::var_os("ERL_LIBS"),
         dream_toml_paths: config.code_paths.clone(),
         // Boot-script `{path,...}` dirs are applied at boot by
         // `BootExecutor::apply_path_directives` (which expands `$ROOT`/`$<Var>`

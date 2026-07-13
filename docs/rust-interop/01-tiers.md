@@ -204,7 +204,7 @@ let node = dream.node();
 It does not implicitly install OTP, Elixir, distribution, EPMD, or signal
 handling. Typed services, async processes, thread processes, fibers, and
 Rust-authored supervisors work in this configuration. Add a `RuntimeBundle` or
-an `erl_libs` code path only when the application needs BEAM modules.
+filesystem library directories only when the application needs BEAM modules.
 
 This runtime-content choice does not yet remove the unused interpreter and OTP
 support code from the compiled Rust dependency graph. See

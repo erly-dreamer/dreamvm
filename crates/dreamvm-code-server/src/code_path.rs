@@ -22,7 +22,8 @@
 //! the path in this order:
 //!
 //! 1. `-pa` CLI flags (prepended, in given order).
-//! 2. `ERL_LIBS` environment variable (`lib/*/ebin` of each entry).
+//! 2. Configured library directories and `ERL_LIBS` (`lib/*/ebin` of each
+//!    entry).
 //! 3. `dream.toml` `[code] paths`.
 //! 4. The `.boot` / `.script` `{path, [Dir]}` directives.
 //! 5. `-pz` CLI flags (appended, in given order).
@@ -41,7 +42,8 @@
 //!
 //! # ERL_LIBS handling
 //!
-//! `ERL_LIBS` is a colon-separated (Unix) list of *library* directories.
+//! `ERL_LIBS` is a platform-separated list of *library* directories (`:` on
+//! Unix and `;` on Windows).
 //! Each entry is NOT itself an `ebin`; OTP scans each entry's immediate
 //! sub-directories and keeps only those whose basename is `ebin`
 //! (`code_server.erl::get_user_lib_dirs_1/1`, lines 141-151: "Only add paths
@@ -55,6 +57,7 @@
 //! not layer 7, so synchronous `std::fs` lookups here are fine; the async
 //! file-read step for the actual load lives in [`crate::async_loader`].
 
+use std::ffi::{OsStr, OsString};
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
@@ -111,11 +114,17 @@ pub struct CodePathSources {
     pub pa: Vec<PathBuf>,
     /// `-pz` CLI directories (appended to the path, in order).
     pub pz: Vec<PathBuf>,
-    /// The `ERL_LIBS` environment value (colon-separated library dirs), if set.
+    /// Programmatic OTP-style library directories, in order.
+    ///
+    /// Each entry contains application directories such as
+    /// `<library>/<app>/ebin`; it is not itself an `ebin` directory.
+    pub library_dirs: Vec<PathBuf>,
+    /// The raw `ERL_LIBS` environment value, if set.
     ///
     /// Each entry is a *library* directory; its `<app>/ebin` children are
-    /// added (OTP `get_user_lib_dirs_1/1`).
-    pub erl_libs: Option<String>,
+    /// added (OTP `get_user_lib_dirs_1/1`). The platform path separator is
+    /// used, matching OTP.
+    pub erl_libs: Option<OsString>,
     /// `dream.toml` `[code] paths` (each is an `ebin` directory).
     pub dream_toml_paths: Vec<PathBuf>,
     /// `.boot` / `.script` `{path, [Dir]}` directives (each is an `ebin` dir).
@@ -142,8 +151,9 @@ impl CodePath {
 
     /// Assemble a code path from the BEAM-faithful precedence of sources.
     ///
-    /// Order: `-pa` ++ `ERL_LIBS`(`*/ebin`) ++ `dream.toml` ++ `.boot {path}`
-    /// ++ `-pz`. See module docs for the OTP citation.
+    /// Order: `-pa` ++ programmatic library directories (`*/ebin`) ++
+    /// `ERL_LIBS` (`*/ebin`) ++ `dream.toml` ++ `.boot {path}` ++ `-pz`.
+    /// See module docs for the OTP citation.
     ///
     /// `ERL_LIBS` entries are expanded to their `<app>/ebin` children that
     /// exist on disk (`code_server.erl::get_user_lib_dirs_1/1`).
@@ -153,7 +163,9 @@ impl CodePath {
         // 1. -pa: prepend (highest precedence), in given order.
         dirs.extend(sources.pa.iter().cloned());
 
-        // 2. ERL_LIBS: each library dir's <app>/ebin children.
+        // 2. Programmatic library roots and ERL_LIBS: each library dir's
+        // <app>/ebin children.
+        dirs.extend(expand_library_dirs(&sources.library_dirs));
         if let Some(libs) = &sources.erl_libs {
             dirs.extend(expand_erl_libs(libs));
         }
@@ -670,17 +682,26 @@ fn is_or_contains_archive(dir: &Path) -> bool {
 
 /// Expand an `ERL_LIBS` value into the `<app>/ebin` directories that exist.
 ///
-/// `ERL_LIBS` is colon-separated on Unix. For each library directory, OTP
-/// keeps only the immediate children whose basename is `ebin`
+/// `ERL_LIBS` uses the platform path separator. For each library directory,
+/// OTP keeps only the immediate children whose basename is `ebin`
 /// (`code_server.erl::get_user_lib_dirs_1/1`, lines 141-151). We mirror that:
 /// for `<lib>`, every `<lib>/<app>/ebin` that exists on disk is added.
 ///
 /// Entries that do not exist or are not directories are silently skipped, as
 /// OTP does (`list_dir` returns `error`, the entry is dropped).
-fn expand_erl_libs(erl_libs: &str) -> Vec<PathBuf> {
+fn expand_erl_libs(erl_libs: &OsStr) -> Vec<PathBuf> {
+    expand_library_dirs(std::env::split_paths(erl_libs))
+}
+
+/// Expand programmatic library directories into their `<app>/ebin` children.
+fn expand_library_dirs<I, P>(library_dirs: I) -> Vec<PathBuf>
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<Path>,
+{
     let mut out = Vec::new();
-    for lib in erl_libs.split(':').filter(|s| !s.is_empty()) {
-        let lib_dir = Path::new(lib);
+    for lib_dir in library_dirs {
+        let lib_dir = lib_dir.as_ref();
         let Ok(read) = std::fs::read_dir(lib_dir) else {
             continue;
         };
@@ -775,6 +796,7 @@ mod tests {
         let sources = CodePathSources {
             pa: vec![PathBuf::from("/pa1"), PathBuf::from("/pa2")],
             pz: vec![PathBuf::from("/pz1")],
+            library_dirs: Vec::new(),
             erl_libs: None,
             dream_toml_paths: vec![PathBuf::from("/dt")],
             boot_paths: vec![PathBuf::from("/boot")],
@@ -997,7 +1019,7 @@ mod tests {
         fs::create_dir_all(&no_ebin).unwrap();
 
         let sources = CodePathSources {
-            erl_libs: Some(lib.to_string_lossy().into_owned()),
+            erl_libs: Some(lib.into_os_string()),
             ..Default::default()
         };
         let path = CodePath::from_sources(&sources);
@@ -1010,9 +1032,55 @@ mod tests {
     }
 
     #[test]
-    fn erl_libs_skips_nonexistent_entries() {
+    fn programmatic_library_dirs_expand_without_string_conversion() {
+        let tmp = tempdir();
+        let first = tmp.join("first");
+        let second = tmp.join("second");
+        let first_ebin = first.join("alpha-1.0").join("ebin");
+        let second_ebin = second.join("beta-1.0").join("ebin");
+        fs::create_dir_all(&first_ebin).unwrap();
+        fs::create_dir_all(&second_ebin).unwrap();
+
         let sources = CodePathSources {
-            erl_libs: Some("/no/such/lib/dir:/also/missing".to_string()),
+            library_dirs: vec![first, second],
+            ..Default::default()
+        };
+
+        assert_eq!(
+            CodePath::from_sources(&sources).get_path(),
+            &[first_ebin, second_ebin]
+        );
+        cleanup(&tmp);
+    }
+
+    #[test]
+    fn erl_libs_uses_the_platform_path_separator() {
+        let tmp = tempdir();
+        let first = tmp.join("first");
+        let second = tmp.join("second");
+        let first_ebin = first.join("alpha-1.0").join("ebin");
+        let second_ebin = second.join("beta-1.0").join("ebin");
+        fs::create_dir_all(&first_ebin).unwrap();
+        fs::create_dir_all(&second_ebin).unwrap();
+        let erl_libs = std::env::join_paths([first, second]).unwrap();
+
+        let sources = CodePathSources {
+            erl_libs: Some(erl_libs),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            CodePath::from_sources(&sources).get_path(),
+            &[first_ebin, second_ebin]
+        );
+        cleanup(&tmp);
+    }
+
+    #[test]
+    fn erl_libs_skips_nonexistent_entries() {
+        let erl_libs = std::env::join_paths(["/no/such/lib/dir", "/also/missing"]).unwrap();
+        let sources = CodePathSources {
+            erl_libs: Some(erl_libs),
             ..Default::default()
         };
         let path = CodePath::from_sources(&sources);

@@ -100,7 +100,8 @@ deadline.
 
 The `beam` configuration additionally owns:
 
-- an optional `ERL_LIBS`-style code path;
+- optional OTP-style library directories whose `<app>/ebin` children feed the
+  filesystem code path;
 - one immutable runtime and application bundle;
 - ordered application startup requests;
 - a VM-local BEAM environment;
@@ -112,6 +113,10 @@ code paths are load-only unless `DreamConfig::start_application` names an
 application. An OTP runtime bundle starts `kernel` and `stdlib`; an Elixir
 runtime bundle starts those applications and `elixir`. Additional bundled
 applications start only when named explicitly.
+
+Rust embedders add filesystem roots with `DreamConfig::library_dir` or
+`library_dirs`, keeping paths as `PathBuf`s. `DreamConfig::erl_libs` remains as
+compatibility sugar for a platform-separated `ERL_LIBS` value.
 
 `DreamConfig::child_commands` is the embedding counterpart to the CLI's
 self-tool path. It gives one VM a private directory whose selected command

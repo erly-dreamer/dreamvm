@@ -106,6 +106,13 @@ pub fn configure_strict_imports() -> DreamConfig {
     DreamConfig::new().strict_imports(true)
 }
 
+/// Filesystem library roots remain typed through the public facade.
+pub fn configure_library_dirs() -> DreamConfig {
+    DreamConfig::new()
+        .library_dir("/opt/dream/lib")
+        .library_dirs(["/opt/otp/lib", "/opt/elixir/lib"])
+}
+
 #[derive(Clone, Debug, Decode, Encode, Request)]
 #[term(tuple)]
 #[reply(Pong)]

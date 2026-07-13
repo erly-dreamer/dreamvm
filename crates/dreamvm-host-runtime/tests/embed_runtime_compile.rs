@@ -5,7 +5,7 @@
 //! goes through the PUBLIC embedding surface (`Dream::start` / `DreamConfig` /
 //! `Dream::node`), which is what a `main()` that links DREAM would write:
 //!
-//! 1. Boot an embedded DREAM with an OTP code path (`DreamConfig::erl_libs`).
+//! 1. Boot an embedded DREAM with an OTP code path (`DreamConfig::library_dir`).
 //! 2. Register a native Rust gen_server on it, by name.
 //! 3. DEFINE an Erlang module at runtime -- `erl_scan` -> `erl_parse` ->
 //!    `compile:forms/2` -> `erlang:load_module/2`, the OTP compiler executing
@@ -239,11 +239,10 @@ fn a_rust_binary_writes_erlang_into_its_embedded_vm_and_the_erlang_calls_rust_ba
     };
     let _vm = exclusive_vm();
 
-    // 1. Boot the embedded VM WITH a code path. Without `erl_libs` the module
-    //    set is empty and not even `lists` resolves -- native processes only.
-    let dream =
-        Dream::start(DreamConfig::new().erl_libs(otp.join("lib").to_string_lossy().into_owned()))
-            .expect("embedded DREAM boots");
+    // 1. Boot the embedded VM with an OTP code path. Without a library
+    //    directory the module set is empty and not even `lists` resolves.
+    let dream = Dream::start(DreamConfig::new().library_dir(otp.join("lib")))
+        .expect("embedded DREAM boots");
     let node = dream.node();
 
     // 2. The Rust service, registered under a name BEAM code can reach.
@@ -268,12 +267,9 @@ fn a_rust_binary_writes_erlang_into_its_embedded_vm_and_the_erlang_calls_rust_ba
     dream.stop();
 }
 
-/// The floor this makes explicit: a bare `DreamConfig::new()` (no
-/// `erl_libs`) can reach NO BEAM module at all -- not `lists`, not `erl_scan`.
-/// Native processes only. That is the intended "Lua mode", but it is a surprise
-/// if you do not know it, so it is pinned here.
+/// A bare `DreamConfig::new()` has no filesystem or bundled BEAM modules.
 #[test]
-fn default_config_without_erl_libs_reaches_no_beam_module() {
+fn default_config_without_library_dirs_reaches_no_beam_module() {
     let _vm = exclusive_vm();
     let dream = Dream::start(DreamConfig::new()).expect("embedded DREAM boots");
     let node = dream.node();
@@ -281,7 +277,7 @@ fn default_config_without_erl_libs_reaches_no_beam_module() {
     let outcome: Result<i64, _> = node.eval_blocking("lists", "sum", &[vec![1i64, 2, 3]]);
     assert!(
         outcome.is_err(),
-        "a embedded VM with no erl_libs must not resolve `lists` (got {outcome:?})"
+        "an embedded VM with no code source must not resolve `lists` (got {outcome:?})"
     );
 
     dream.stop();
@@ -301,9 +297,8 @@ fn compile_and_load_is_the_whole_round_trip_in_one_call() {
     };
     let _vm = exclusive_vm();
 
-    let dream =
-        Dream::start(DreamConfig::new().erl_libs(otp.join("lib").to_string_lossy().into_owned()))
-            .expect("embedded DREAM boots with a code path");
+    let dream = Dream::start(DreamConfig::new().library_dir(otp.join("lib")))
+        .expect("embedded DREAM boots with a code path");
     let node = dream.node();
 
     node.spawn_gen_server::<Adder>("adder".parse().unwrap(), EtfTerm::Nil)
@@ -339,9 +334,8 @@ fn compile_and_load_surfaces_compiler_errors() {
     };
     let _vm = exclusive_vm();
 
-    let dream =
-        Dream::start(DreamConfig::new().erl_libs(otp.join("lib").to_string_lossy().into_owned()))
-            .expect("embedded DREAM boots");
+    let dream = Dream::start(DreamConfig::new().library_dir(otp.join("lib")))
+        .expect("embedded DREAM boots");
     let node = dream.node();
 
     let err = node
@@ -363,7 +357,7 @@ fn dream_config_controls_breaking_import_reloads() {
         return;
     };
     let _vm = exclusive_vm();
-    let erl_libs = otp.join("lib").to_string_lossy().into_owned();
+    let otp_lib = otp.join("lib");
     let good = "-module(strict_config_import_probe).\n\
                 -export([value/0]).\n\
                 value() -> 1.\n";
@@ -373,7 +367,7 @@ fn dream_config_controls_breaking_import_reloads() {
 
     let strict = Dream::start(
         DreamConfig::new()
-            .erl_libs(erl_libs.clone())
+            .library_dir(otp_lib.clone())
             .strict_imports(true),
     )
     .expect("strict embedded DREAM boots");
@@ -399,8 +393,12 @@ fn dream_config_controls_breaking_import_reloads() {
     );
     strict.stop();
 
-    let permissive = Dream::start(DreamConfig::new().erl_libs(erl_libs).strict_imports(false))
-        .expect("permissive embedded DREAM boots");
+    let permissive = Dream::start(
+        DreamConfig::new()
+            .library_dir(otp_lib)
+            .strict_imports(false),
+    )
+    .expect("permissive embedded DREAM boots");
     permissive
         .node()
         .compile_and_load(good)
