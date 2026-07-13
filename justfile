@@ -206,26 +206,26 @@ acceptance: _acceptance-runtime
     DREAM_ACCEPTANCE_STRICT=1 bash scripts/strict-test.sh just _acceptance-suite
 
 _acceptance-suite:
-    RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test cluster -- --test-threads=1
-    cargo test -p dreamvm-acceptance --test multi_peer_remote_monitor -- --test-threads=1
-    RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test channels -- --test-threads=1
-    RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test liveview_wire -- --test-threads=1
-    RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test liveview_deep_wire -- --test-threads=1
-    RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test phoenix_features -- --test-threads=1
-    RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test http2 -- --test-threads=1
-    RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test live_dashboard_os_data -- --test-threads=1
+    RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test cluster -- --show-output --test-threads=1
+    cargo test -p dreamvm-acceptance --test multi_peer_remote_monitor -- --show-output --test-threads=1
+    RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test channels -- --show-output --test-threads=1
+    RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test liveview_wire -- --show-output --test-threads=1
+    RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test liveview_deep_wire -- --show-output --test-threads=1
+    RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test phoenix_features -- --show-output --test-threads=1
+    RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test http2 -- --show-output --test-threads=1
+    RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test live_dashboard_os_data -- --show-output --test-threads=1
     # Tokenboard drives each Rust/BEAM seam through real LiveView handlers. These
     # tests depend on the `mix compile` above.
-    target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAM_CLI_BIN="$target_dir/release/dreamvm-tokenboard" RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_seams -- --test-threads=1
-    target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAM_CLI_BIN="$target_dir/release/dreamvm-tokenboard" RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_native_gen_server -- --test-threads=1
+    target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAM_CLI_BIN="$target_dir/release/dreamvm-tokenboard" RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_seams -- --show-output --test-threads=1
+    target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAM_CLI_BIN="$target_dir/release/dreamvm-tokenboard" RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_native_gen_server -- --show-output --test-threads=1
     # In-scheduler native call and timeout behavior.
-    target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAM_CLI_BIN="$target_dir/release/dreamvm-tokenboard" RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_native_gen_call -- --test-threads=1
+    target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAM_CLI_BIN="$target_dir/release/dreamvm-tokenboard" RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_native_gen_call -- --show-output --test-threads=1
     # Typed inline import and suspend rejection.
-    target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAM_CLI_BIN="$target_dir/release/dreamvm-tokenboard" RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_imports -- --test-threads=1
+    target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAM_CLI_BIN="$target_dir/release/dreamvm-tokenboard" RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_imports -- --show-output --test-threads=1
     # Rust-armed send_after and gen-server receive timeout.
-    target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAM_CLI_BIN="$target_dir/release/dreamvm-tokenboard" RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_timers -- --test-threads=1
+    target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAM_CLI_BIN="$target_dir/release/dreamvm-tokenboard" RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_timers -- --show-output --test-threads=1
     # Native, resource, and build information rendered through LiveView.
-    target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAM_CLI_BIN="$target_dir/release/dreamvm-tokenboard" RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_observability -- --test-threads=1
+    target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAM_CLI_BIN="$target_dir/release/dreamvm-tokenboard" RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_observability -- --show-output --test-threads=1
     # Run fiber changes against a debug daemon at least once so hard scheduler
     # thread-affinity checks remain active:
     #
@@ -233,25 +233,26 @@ _acceptance-suite:
     #   DREAM_CLI_BIN=<target>/debug/dreamvm RUSTFLAGS="--cfg acceptance" \
     #     cargo test -p dreamvm-acceptance --test tokenboard_fiber_tier
     #
-    target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAM_CLI_BIN="$target_dir/release/dreamvm-tokenboard" RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_fiber_tier -- --test-threads=1
-    # Daemon-spawn / OTP-oracle tests: gated #[ignore] in default cargo test to avoid
-    # parallel-load flakes; run serially here under their own --test-threads=1.
-    cargo test -p dreamvm-cli --test dream_build_application_bundle -- --ignored --test-threads=1
-    cargo test -p dreamvm-cli --test dream_build_child_tools -- --ignored --test-threads=1
-    cargo test -p dreamvm-cli --test dream_build_mix_producer -- --ignored --test-threads=1
-    cargo test -p dreamvm-cli --test dream_build_beam_projects -- --ignored --test-threads=1
-    cargo test -p dreamvm-cli --test dream_build_runtime_profiles -- --ignored --test-threads=1
-    cargo test -p dreamvm-cli --test dream_erl_smoke -- --ignored --test-threads=1
-    cargo test -p dreamvm-cli --test dream_application_crash_node_down_diff -- --ignored --test-threads=1
-    cargo test -p dreamvm-cli --test dream_dets_advanced_diff -- --ignored --test-threads=1
-    cargo test -p dreamvm-cli --test dream_dets_integrity_diff -- dream_dets_dirty_recovery_matches_otp --ignored --test-threads=1
-    cargo test -p dreamvm-cli --test dream_dist_bif_diff -- --ignored --test-threads=1
-    cargo test -p dreamvm-cli --test dream_erl_eval_diff -- dream_erl_eval_values_match_otp --ignored --test-threads=1
-    cargo test -p dreamvm-cli --test dream_profiler_trace_diff -- --ignored --test-threads=1
-    cargo test -p dreamvm-cli --test dream_logger_surface_diff -- --ignored --test-threads=1
-    cargo test -p dreamvm-cli --test dream_logger_handler_runtime_diff -- --ignored --test-threads=1
-    cargo test -p dreamvm-cli --test dream_logger_internals_diff -- --ignored --test-threads=1
-    cargo test -p dreamvm-acceptance --test mnesia_dist -- --ignored --test-threads=1
+    target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAM_CLI_BIN="$target_dir/release/dreamvm-tokenboard" RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_fiber_tier -- --show-output --test-threads=1
+    # Daemon-spawn / OTP-oracle tests are ignored in the default Cargo run to
+    # avoid parallel-load flakes. Run them serially and expose their output so
+    # the strict wrapper can reject an internal skip.
+    cargo test -p dreamvm-cli --test dream_build_application_bundle -- --ignored --show-output --test-threads=1
+    cargo test -p dreamvm-cli --test dream_build_child_tools -- --ignored --show-output --test-threads=1
+    cargo test -p dreamvm-cli --test dream_build_mix_producer -- --ignored --show-output --test-threads=1
+    cargo test -p dreamvm-cli --test dream_build_beam_projects -- --ignored --show-output --test-threads=1
+    cargo test -p dreamvm-cli --test dream_build_runtime_profiles -- --ignored --show-output --test-threads=1
+    cargo test -p dreamvm-cli --test dream_erl_smoke -- --ignored --show-output --test-threads=1
+    cargo test -p dreamvm-cli --test dream_application_crash_node_down_diff -- --ignored --show-output --test-threads=1
+    cargo test -p dreamvm-cli --test dream_dets_advanced_diff -- --ignored --show-output --test-threads=1
+    cargo test -p dreamvm-cli --test dream_dets_integrity_diff -- dream_dets_dirty_recovery_matches_otp --ignored --show-output --test-threads=1
+    cargo test -p dreamvm-cli --test dream_dist_bif_diff -- --ignored --show-output --test-threads=1
+    cargo test -p dreamvm-cli --test dream_erl_eval_diff -- dream_erl_eval_values_match_otp --ignored --show-output --test-threads=1
+    cargo test -p dreamvm-cli --test dream_profiler_trace_diff -- --ignored --show-output --test-threads=1
+    cargo test -p dreamvm-cli --test dream_logger_surface_diff -- --ignored --show-output --test-threads=1
+    cargo test -p dreamvm-cli --test dream_logger_handler_runtime_diff -- --ignored --show-output --test-threads=1
+    cargo test -p dreamvm-cli --test dream_logger_internals_diff -- --ignored --show-output --test-threads=1
+    cargo test -p dreamvm-acceptance --test mnesia_dist -- --ignored --show-output --test-threads=1
     # Cross-node {alias, demonitor} differential vs a real C BEAM peer, both legs:
     # the outbound DOP_ALIAS_SEND leg AND the full 4-direction differential
     # (DREAM-as-alias-owner inbound + cross-node monitor DOWN both directions). The
@@ -259,16 +260,16 @@ _acceptance-suite:
     # handshake; without them a real C peer downgrades cross-node monitors to
     # connection-supervision-only and never sends DOP_MONITOR_P / DOP_MONITOR_P_EXIT
     # (erts_dsig_send_monitor / erts_dsig_send_m_exit early-return). Now GREEN.
-    cargo test -p dreamvm-acceptance --test cross_node_alias_demonitor_diff -- cross_node_alias_send_dream_to_cbeam_matches_otp --ignored --test-threads=1
-    cargo test -p dreamvm-acceptance --test cross_node_alias_demonitor_diff -- cross_node_alias_demonitor_matches_cbeam --ignored --test-threads=1
+    cargo test -p dreamvm-acceptance --test cross_node_alias_demonitor_diff -- cross_node_alias_send_dream_to_cbeam_matches_otp --ignored --show-output --test-threads=1
+    cargo test -p dreamvm-acceptance --test cross_node_alias_demonitor_diff -- cross_node_alias_demonitor_matches_cbeam --ignored --show-output --test-threads=1
     # Cross-node exit/2 (DOP_EXIT2 / DOP_ALTACT_SIG_SEND) differential vs a real C BEAM
     # peer: NAMED + ALIASED exit targets, both directions. Exercises the exit-signal
     # From-pid identity round-trip plus exit(Alias, Reason) routing (OTP 24+ accepts a
     # process alias as an exit/2 target -> ALTACT_SIG exit). OTP 29.0.1 oracle:
     # {exit_named_probe, true, custom_named_reason} / {exit_alias_probe, true,
     # custom_alias_reason}. Now GREEN.
-    cargo test -p dreamvm-acceptance --test cross_node_exit_named_alias_diff -- cross_node_exit_named_alias_matches_cbeam --ignored --test-threads=1
-    cargo test -p dreamvm-acceptance --test global_converge -- global_cluster_survives_dist_churn_and_converges_when_gap_closes --ignored --test-threads=1
+    cargo test -p dreamvm-acceptance --test cross_node_exit_named_alias_diff -- cross_node_exit_named_alias_matches_cbeam --ignored --show-output --test-threads=1
+    cargo test -p dreamvm-acceptance --test global_converge -- global_cluster_survives_dist_churn_and_converges_when_gap_closes --ignored --show-output --test-threads=1
 
 # Profile-guided-optimization release build (docs/perf/experiments/
 # pgo-release-build.md). Two-phase: an instrumented build trains on the
